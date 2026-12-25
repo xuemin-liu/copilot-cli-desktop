@@ -19,7 +19,7 @@ export async function prepareSessionWorktree(
   const flag = args.find(argument => argument.startsWith('--worktree='))
   if (!flag) return { args, options }
   const name = flag.slice('--worktree='.length)
-  const cwd = await createLocalSessionWorktree(name, options, undefined, runGit)
+  const cwd = await createLocalSessionWorktree(name, options, undefined, runGit, options.worktreeStart)
   return { args: args.filter(argument => argument !== flag), options: { ...options, cwd } }
 }
 
@@ -36,7 +36,7 @@ export async function createOtherCliWorktree(name: string, options: CheckoutOpti
 async function createLocalSessionWorktree(name: string, options: CheckoutOptions, trust?: GitTrustStore, runGit?: RunGit, start?: string): Promise<string> {
   // Only intercept worktrees named by the desktop, never arbitrary paths or CLI options.
   if (!DESKTOP_WORKTREE_NAME.test(name)) throw new Error('Invalid session worktree name')
-  if (runGit) return createSessionWorktree(options, name, runGit)
+  if (runGit) return createSessionWorktree(options, name, runGit, start)
   const executable = await resolveGitExecutable({ env: options.env })
   if (!executable) throw new Error('Git is required to create a session worktree')
   // A folder of our own for this call: a fixed name in a shared temp folder could already exist, made by someone else

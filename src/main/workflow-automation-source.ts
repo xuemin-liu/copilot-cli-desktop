@@ -198,6 +198,20 @@ async function assignedIssues(api:GithubApi,root:string,repository:string,fullNa
   }
   return result
 }
+/** A renamed repository still answers to its old name, but its issues carry the new one. */
+const fullName=(repo:Record<string,unknown>,repository:string):string=>typeof repo.full_name==='string'?repo.full_name:repository
+/**
+ * Whether the assignment that started a launch still stands, asked once its worktree exists. The default branch must keep its
+ * name, but its commit is not read: other work merges while a launch prepares, and that is no reason to give this one up.
+ * Only this issue is read, because trouble with another one would cost the start.
+ */
+export async function assignmentStillCurrent(api:GithubApi,repository:string,event:AutomationEvent):Promise<boolean> {
+  if(!validGithubRepository(repository)||!event.key.startsWith(`github/${repository.toLowerCase()}/issue/`))return false
+  const root=`repos/${repository}`,repo=object(await api(root))
+  if(repo.default_branch!==event.branch)return false
+  const found=await assignedIssues(api,root,repository,fullName(repo,repository),event.head,event.branch,{only:event.key})
+  return found.some(now=>now.key===event.key&&now.version===event.version&&now.actorId===event.actorId)
+}
 /**
  * Current eligible evidence only; assignment history is rechecked against the current open issue. `expected` gives the keys of
  * pull requests whose absence would count as closed.
@@ -211,8 +225,7 @@ export async function readAutomationEvents(api:GithubApi,repository:string,templ
   if(template==='opened-pr')return openPullRequests(await listPullRequests(api,root,repository,expected),repository,head,branch)
   let result:AutomationEvent[]=[]
   if(template==='assigned-issue') {
-    // A renamed repository still answers to its old name, but its issues carry the new one.
-    result=await assignedIssues(api,root,repository,typeof repo.full_name==='string'?repo.full_name:repository,head,branch,assigned)
+    result=await assignedIssues(api,root,repository,fullName(repo,repository),head,branch,assigned)
   }else {
     const checks=await pages(api,`${root}/commits/${head}/check-runs?per_page=100`,'check_runs')
     const latest=new Map<string,Record<string,unknown>>()

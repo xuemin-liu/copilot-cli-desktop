@@ -6,7 +6,7 @@ import {mkdtemp,rm,readFile} from 'node:fs/promises'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {WorkflowAutomations,AutomationLaunchRefused,type AutomationHost} from './workflow-automations.js'
-import {AssignmentMemory,readAutomationEvents} from './workflow-automation-source.js'
+import {AssignmentMemory,assignmentStillCurrent,readAutomationEvents} from './workflow-automation-source.js'
 import {GithubReadFailed} from './workflow-github.js'
 import {deliveryScope} from './automation-delivery.js'
 const head='a'.repeat(40)
@@ -761,6 +761,35 @@ test('queued previews share source-failure backoff instead of one request per pr
   h.advance(120001);await h.store.tick();assert.equal(failed,2)
   h.advance(120001);await h.store.tick();assert.equal(failed,2,'second failure uses exponential shared backoff')
 }))
+
+test('an assignment is asked about again without reading the default branch\'s commit, which may move',async()=>{
+  const reads:string[]=[]
+  let assignment=1,actor=7,assignee=8,state='open',branch='main',head='a'.repeat(40)
+  const issue=()=>({number:1,state,title:'Title',body:'Body',assignees:[{id:assignee}],updated_at:'2026-12-01T00:00:00Z',repository_url:'https://api.github.com/repos/owner/repo'})
+  const api=async(path:string):Promise<unknown>=>{
+    reads.push(path)
+    if(path==='user')return {id:8,login:'viewer'}
+    if(path==='repos/owner/repo')return {default_branch:branch}
+    if(path==='repos/owner/repo/commits/main')return {sha:head}
+    if(path.includes('issues?'))return [[issue()]]
+    if(path.includes('/issues/1/events?'))return [[{id:assignment,event:'assigned',actor:{id:actor},assignee:{id:8},created_at:'2026-12-01T00:00:00Z'}]]
+    if(path==='repos/owner/repo/issues/1')return issue()
+    throw new Error('Unexpected GitHub read '+path)
+  }
+  const [event]=await readAutomationEvents(api,'owner/repo','assigned-issue')
+  const current=()=>assignmentStillCurrent(api,'owner/repo',event!)
+  head='b'.repeat(40);reads.length=0
+  assert.equal(await current(),true)
+  assert.deepEqual(reads,['repos/owner/repo','user','repos/owner/repo/issues/1/events?per_page=100','repos/owner/repo/issues/1'],'this issue alone, and no commit')
+  assignment=2;assert.equal(await current(),false,'assigned again');assignment=1
+  actor=9;assert.equal(await current(),false,'another actor');actor=7
+  assignee=9;assert.equal(await current(),false,'no longer assigned');assignee=8
+  state='closed';assert.equal(await current(),false,'closed');state='open'
+  branch='next';assert.equal(await current(),false,'another default branch');branch='main'
+  assert.equal(await current(),true)
+  assert.equal(await assignmentStillCurrent(api,'owner/other',event!),false)
+  assert.equal(await assignmentStillCurrent(api,'owner/repo',{...event!,key:'github/owner/repo/pull/1'}),false)
+})
 
 const issueList='repos/owner/repo/issues?assignee=viewer&state=open&per_page=100'
 /** The fixture's rule on automatic, with the paths it reads. `intercept` can answer in place of the fixture. */

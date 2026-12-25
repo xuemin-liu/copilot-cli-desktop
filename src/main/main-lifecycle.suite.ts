@@ -199,6 +199,8 @@ interface Harness {
   trustIssueRepo(root:string):Promise<void>
   launchIssue(projectId:string,cli:'copilot'|'codex'|'antigravity',head:string):Promise<{deliveryBranch:string}>
   launchInvestigation(projectId:string,head:string,authorized:()=>boolean):Promise<{sessionId:string;taskId:string}>
+  /** Sends a rule's fetch from github.com/owner/repo to this folder instead. `fetching` runs first, once per fetch. */
+  serveRuleFetch(folder:string,fetching?:()=>void):Promise<void>
   launchRuleEvent(rule:{id:string;revision:string;projectId:string;repository:string;scopeKey?:string},eventKey:string,version:string,title:string,head:string,authorized:()=>boolean):Promise<{sessionId:string;taskId:string}>
   interruptAutomaticTurn(tabId:string):void
   pauseAutomaticProject(projectId?:string):void
@@ -362,7 +364,7 @@ interface Harness {
   blockBrowserDispose(work: Promise<void>, started: () => void): void
   request<T = DesktopState>(name: string, ...args: unknown[]): Promise<T>
   cleanup(): Promise<void>
-  spawns: { args: string[]; cwd: string; env: NodeJS.ProcessEnv; cols: number; rows: number; worktreeTimeoutMinutes?: number; stopped: boolean; written: string[]; resized: number[][]; emitData(data: string): void; emitExit(): void }[]
+  spawns: { args: string[]; cwd: string; env: NodeJS.ProcessEnv; cols: number; rows: number; worktreeTimeoutMinutes?: number; worktreeStart?: string; stopped: boolean; written: string[]; resized: number[][]; emitData(data: string): void; emitExit(): void }[]
 }
 
 // Compile once per test process. Each fixture still imports its own copy from a
@@ -557,7 +559,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           options.signal?.throwIfAborted();
           const exits = new Set();
           const dataListeners = new Set();
-          const record = { args, cwd: options.cwd, env: options.env, cols: options.cols, rows: options.rows, worktreeTimeoutMinutes: options.worktreeTimeoutMinutes, stopped: false, written: [], resized: [], emitExit() { for (const fn of exits) fn({exitCode:0}); }, emitData(data) { for (const fn of dataListeners) fn(data); } };
+          const record = { args, cwd: options.cwd, env: options.env, cols: options.cols, rows: options.rows, worktreeTimeoutMinutes: options.worktreeTimeoutMinutes, worktreeStart: options.worktreeStart, stopped: false, written: [], resized: [], emitExit() { for (const fn of exits) fn({exitCode:0}); }, emitData(data) { for (const fn of dataListeners) fn(data); } };
           spawns.push(record);
           return { pid: undefined, onData(fn) { dataListeners.add(fn); }, onExit(fn) { exits.add(fn); if (args.includes('--fixture-early-exit')) fn({ exitCode: 1 }); }, write(data) { record.written.push(data); }, resize(cols, rows) { record.resized.push([cols, rows]); },
             kill() { record.stopped = true; for (const fn of exits) fn({ exitCode: 0 }); } };
@@ -704,6 +706,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       stdin: { contents: testSource + `
         let quitCleanupForTest, quitWorkForTest, deferredTaskEnter;
         import { spawns, setNextSpawn } from './node-pty-backend.js';
+        import { readAutomationEvents } from './workflow-automation-source.js';
+        import { scanRepoConfig } from './git-trust.js';
         import { maintenanceCalls, holdCopilotCommand } from './copilot-maintenance.js';
         import { holdCodexUpdate } from './codex-npm-update.js';
         import { sessionFolders, installedForSwitch, allowTerminalMcp } from './agent-cli.js';
@@ -1184,6 +1188,15 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const api=await githubCliApi(app.getPath('userData'));
             const [event]=await readAutomationEvents(api,rule.repository,rule.template);
             return launchAutomationTask(rule,{...event,head},()=>true);
+          },
+          serveRuleFetch: async (folder, fetching) => {
+            const runner = await meetingGitRunner(), instead = 'url.' + folder.replaceAll(String.fromCharCode(92), '/') + '.insteadOf=https://github.com/owner/repo.git';
+            const redirected = Object.create(runner, { run: { value: options => {
+              if (options.args[0] !== 'fetch') return runner.run(options);
+              fetching?.();
+              return runner.run({ ...options, args: ['-c', instead, ...options.args] });
+            } } });
+            meetingGitRunner = async () => redirected;
           },
           launchInvestigation: (projectId,head,authorized) => {
             app.isReady=()=>true;state.resolution.version='1.0.105';refreshCopilotResolutionIfChanged=async()=>{};workflows();deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
@@ -11611,7 +11624,8 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
     assert.equal(await readFile(config,'utf8'),disabled)
     await writeFile(config,JSON.stringify({mcpServers:{'copilot-meeting':{serverUrl}}}))
   }
-  await assert.rejects(h.launchIssue(profile.id,cli,'0'.repeat(40)),{name:'Error',message:/clean, current/})
+  await h.serveRuleFetch(repo)
+  await assert.rejects(h.launchIssue(profile.id,cli,'0'.repeat(40)),err=>err instanceof Error&&err.constructor.name==='AutomationLaunchRefused'&&/Could not fetch the default branch/.test(err.message))
   assert.equal(h.spawns.length,0)
   if(cli==='copilot'){
     plain(repo,'config','core.hooksPath','.husky/_')
@@ -11660,7 +11674,7 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
       h.configure({...config,profiles:[profile]},capabilities)
       plain(repo,'config','remote.origin.pushurl','https://github.com/owner/repo.git')
       plain(repo,'config','--add','remote.origin.url','https://github.com/owner/other.git')
-      await retryRefused(/one fetch and one push/)
+      await retryRefused(/one fetch URL and one push URL/)
       plain(repo,'config','--unset','remote.origin.url','other')
       // From the reservation to the session, only the issue that starts may matter.
       otherHidden=true
@@ -11718,6 +11732,101 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
     await assert.rejects(h.launchIssue(profile.id,cli,head),error=>error instanceof Error&&error.constructor.name!=='AutomationLaunchRefused'&&/meeting tools/.test(error.message))
     assert.equal(h.spawns.length,1)
   }
+}))
+
+/** A project behind its GitHub repository, on the person's own branch with unsaved work. */
+async function behindRepository(directory: string, git: string) {
+  await mkdir(join(directory, 'github'), { recursive: true })
+  const { repo: origin, plain } = await worktreeRepository(join(directory, 'github'), git)
+  const repo = join(directory, 'project')
+  plain(directory, 'clone', '-q', origin, repo)
+  plain(repo, 'remote', 'set-url', 'origin', 'https://github.com/owner/repo.git')
+  plain(repo, 'switch', '-q', '-c', 'my-work')
+  await writeFile(join(repo, 'a.txt'), 'unsaved work\n')
+  const merge = () => { plain(origin, 'commit', '-q', '--allow-empty', '-m', 'merged'); return plain(origin, 'rev-parse', 'HEAD').trim() }
+  const checkout = () => [plain(repo, 'status', '--porcelain=v1', '--branch'), plain(repo, 'for-each-ref', 'refs/heads/main', 'refs/heads/my-work'), plain(repo, 'diff')]
+  const worktrees = () => plain(repo, 'worktree', 'list', '--porcelain').match(/^worktree /gm)?.length
+  return { origin, repo, plain, head: merge(), merge, checkout, worktrees }
+}
+
+test('issue delivery starts from GitHub\'s commit while the project is behind, dirty and on another branch, and main moves on', async t => fixture(async (h, directory) => {
+  const git = await findGitForTests()
+  if (!git) { t.skip('Git unavailable'); return }
+  const { origin, repo, plain, head, merge, checkout, worktrees } = await behindRepository(directory, git.path)
+  const { capabilities } = configure(h, directory), profile = createWorkspaceProfile(repo, 'default')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.mockSwitchClis(); h.mockOtherCliSideChat(); h.mockMeetingArgs(['--mcp-config', 'fixture'])
+  let assigned = false, assignment = 1, tip = head, tipReads = 0
+  h.setGithubApi(async path => {
+    if (path === 'user') return { id: 8, login: 'viewer' }
+    if (path === 'users/assigner') return { id: 7, login: 'assigner' }
+    if (path === 'repos/owner/repo') return { default_branch: 'main' }
+    if (path === 'repos/owner/repo/commits/main') { tipReads++; return { sha: tip } }
+    const issue = { number: 1, repository_url: 'https://api.github.com/repos/owner/repo', updated_at: new Date().toISOString(), state: 'open', title: 'Title', body: 'Body', assignees: [{ id: 8 }] }
+    if (path.includes('issues?')) return [assigned ? [issue] : []]
+    if (path.includes('/events?')) return [[{ id: assignment, event: 'assigned', actor: { id: 7 }, assignee: { id: 8 }, created_at: new Date().toISOString() }]]
+    if (path.endsWith('/issues/1')) return issue
+    throw new Error('Unexpected GitHub read ' + path)
+  })
+  const before = checkout()
+  assigned = true
+  // GitHub cannot be reached: nothing is made, and an older commit is not used instead.
+  await h.serveRuleFetch(join(directory, 'unreachable'))
+  await assert.rejects(h.launchIssue(profile.id, 'copilot', head), error => error instanceof Error && error.constructor.name === 'AutomationLaunchRefused' && /Could not fetch/.test(error.message))
+  assert.equal(worktrees(), 1)
+  assigned = false
+  const rules = await h.issueController()
+  try {
+    await rules.configure(profile.id, 'owner/repo', 'assigned-issue', ['assigner'], undefined, { cli: 'copilot', model: 'model', reasoningEffort: 'high', requireMergeApproval: false })
+    await rules.setMode(rules.rules()[0]!.id, 'automatic', rules.rules()[0]!.revision)
+    assigned = true
+    await rules.tick()
+    assert.equal(rules.previews()[0]?.state, 'preview')
+    assert.match(rules.previews()[0]?.refusal ?? '', /Could not fetch the default branch/)
+    assert.equal(rules.rules()[0]?.dayLaunches, 0, 'refunded')
+    assert.equal(worktrees(), 1)
+    assert.equal(h.spawns.length, 0)
+
+    // Someone merges while this launch is under way. It goes on from the commit it chose.
+    await h.serveRuleFetch(origin, () => { tip = merge(); tipReads = 0 })
+    await rules.startPreview(rules.previews()[0]!.id)
+    assert.equal(rules.previews()[0]?.state, 'started')
+    assert.notEqual(tip, head)
+    assert.equal(tipReads, 0, 'the moved default branch is not read again')
+    assert.equal(h.spawns.length, 1)
+    assert.equal(plain(h.spawns[0]!.cwd, 'rev-parse', 'HEAD').trim(), head)
+    assert.match(h.spawns[0]!.args.at(-1)!, new RegExp('from the default branch at ' + head))
+    assert.deepEqual(checkout(), before, 'the project itself is untouched')
+
+    // A new assignment during the launch is a different event, so this one does not start a session.
+    await h.serveRuleFetch(origin, () => { assignment++ })
+    const next = merge()
+    tip = next
+    await assert.rejects(h.launchIssue(profile.id, 'copilot', next), /Issue assignment changed/)
+    assert.equal(h.spawns.length, 1)
+  } finally { rules.close() }
+}))
+
+test('an investigation of a project that is behind starts from GitHub\'s commit, and a pause during its fetch makes nothing', async t => fixture(async (h, directory) => {
+  const git = await findGitForTests()
+  if (!git) { t.skip('Git unavailable'); return }
+  const { origin, repo, head, checkout, worktrees } = await behindRepository(directory, git.path)
+  const { capabilities } = configure(h, directory), profile = createWorkspaceProfile(repo, 'default')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  const before = checkout()
+  let authorized = true
+  await h.serveRuleFetch(origin, () => { authorized = false })
+  await assert.rejects(h.launchInvestigation(profile.id, head, () => authorized), error => error instanceof Error && error.constructor.name === 'AutomationLaunchRefused' && /paused/.test(error.message))
+  assert.equal(h.spawns.length, 0)
+  assert.equal(worktrees(), 1)
+  authorized = true
+  const launch = h.launchInvestigation(profile.id, head, () => authorized)
+  void launch.catch(() => {})
+  try {
+    await waitFor(async () => h.spawns.length, count => count === 1, 'the investigation starts one CLI')
+    assert.equal(h.spawns[0]!.worktreeStart, head)
+    assert.deepEqual(checkout(), before)
+  } finally { authorized = false; await launch.catch(() => {}) }
 }))
 
 /** GitHub for a rule on new pull requests: `open` adds one that opened just now. */
@@ -12053,10 +12162,10 @@ for(const unverifiedBeforeEnter of [false,true])test(`a rule investigation throu
   plain('init','-q');await writeFile(join(repo,'a.txt'),'one');plain('add','.');plain('commit','-qm','init');plain('remote','add','origin','https://github.com/owner/repo.git')
   const {capabilities}=configure(h,directory),profile=createWorkspaceProfile(repo,'default')
   h.configure({...DEFAULT_DESKTOP_CONFIG,profiles:[profile],activeProfileId:profile.id},capabilities)
-  await writeFile(join(repo,'a.txt'),'dirty')
+  plain('remote','set-url','origin','https://github.com/owner/other.git')
   await assert.rejects(h.launchInvestigation(profile.id,plain('rev-parse','HEAD').trim(),()=>true),error=>error instanceof Error&&error.constructor.name==='AutomationLaunchRefused')
   assert.equal(h.spawns.length,0,'a checkout refusal is proven before session/worktree creation')
-  await writeFile(join(repo,'a.txt'),'one')
+  plain('remote','set-url','origin','https://github.com/owner/repo.git')
   let authorized=true
   if(unverifiedBeforeEnter)h.deferTaskEnter()
   const launch=h.launchInvestigation(profile.id,plain('rev-parse','HEAD').trim(),()=>authorized)
