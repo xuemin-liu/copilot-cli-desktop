@@ -209,6 +209,27 @@ test('a cursor-dependent erase before home cannot establish redraw coverage', as
   await expectState(screen, 'idle')
 })
 
+test('restoring an unsynchronized cursor invalidates coverage even after home', async t => {
+  for (const [save, restore] of [['\x1b7', '\x1b8'], ['\x1b[s', '\x1b[u'], ['\x1b[?1048h', '\x1b[?1048l']] as const) {
+    const screen = new TerminalActivity('codex', normal, () => {})
+    t.after(() => screen.dispose())
+    screen.resize(tooWide)
+    screen.output('\x1b[H' + working + '\x1b[131G\x1b[80D')
+    screen.resize(normal)
+    const idle = '\x1b[2;1H' + box('›', '? for shortcuts').join('\r\n') + '\x1b[3;3H'
+    screen.output(save + '\x1b[H' + restore + '\x1b[J' + idle)
+    await delay(150)
+    unavailable(screen)
+    screen.output(redraw + idle)
+    await expectState(screen, 'idle')
+    screen.output(restore)
+    await delay(150)
+    unavailable(screen)
+    screen.output(redraw + save + restore + idle)
+    await expectState(screen, 'idle')
+  }
+})
+
 test('positioned ConPTY rows do not inherit wraps from the bounded screen', async t => {
   const screen = new TerminalActivity('claude', tooWide, () => {})
   t.after(() => screen.dispose())
@@ -297,11 +318,38 @@ test('history Enter before the first recovered classification still waits for a 
   assert.equal(screen.composer, null)
 })
 
-test('a continuous stream of writes cannot hide a submitted turn', async t => {
+test('a queued idle sample keeps a history submission guarded through the next write', async t => {
+  const idle = boxFrame(['❯'], '? for shortcuts')
+  const screen = await shownIn(t, 'claude', idle)
+  await expectState(screen, 'idle')
+  screen.input('\x1b[A')
+  screen.output(boxFrame(['❯ run tests'], '? for shortcuts', [0, 11]))
+  for (let i = 0; !screen.currentRows() && i < 100; i++) await delay(5)
+  // Make the timer due at the first of two write boundaries.
+  screen.output('\x1b[?25h')
+  screen.output('\x1b[2;12H')
+  screen['sampleDue'] = true
+  assert.equal(screen.composer, null)
+  for (let i = 0; !screen.currentRows() && i < 100; i++) await delay(5)
+  assert.equal(screen.activity, 'idle')
+  assert.deepEqual(screen.composer, { state: 'text', text: 'runtests', cursorAtEnd: true })
+  screen.input('\r')
+  screen.output(idle)
+  await delay(150)
+  assert.equal(screen.diagnostic, 'submitted')
+  assert.equal(screen.activity, null)
+  assert.equal(screen.composer, null)
+})
+
+for (const resize of [false, true]) test('continuous writes cannot hide a submitted turn, resize=' + resize, async t => {
   const idle = boxFrame(['❯'], '? for shortcuts')
   const screen = await shownIn(t, 'claude', idle)
   await expectState(screen, 'idle')
   screen.input('do it\r')
+  if (resize) {
+    screen.resize(tooWide)
+    screen.resize(normal)
+  }
   const busy = boxFrame(['❯'], 'esc to interrupt')
   // Feed the next frame while xterm is still processing the previous one.
   const term = screen['term']

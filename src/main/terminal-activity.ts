@@ -207,6 +207,7 @@ export class TerminalActivity {
   private disposed: StopReason | undefined
   private unsupported = false
   private readonly stale = new Set<headless.IBuffer['type']>()
+  private readonly staleCursor = new Set<headless.IBuffer['type']>()
   private redraw: 'waiting' | 'cleared' | 'homed' = 'waiting'
   private pendingResizes = 0
   private timer: NodeJS.Timeout | undefined
@@ -250,9 +251,33 @@ export class TerminalActivity {
       }
       return false
     })
+    // Home aligns only the current cursor. Restoring a position saved
+    // at the wrong width can put a later erase on a different cell.
+    const save = () => {
+      const type = this.term.buffer.active.type
+      if (this.unsupported || (this.awaitingRedraw && this.redraw !== 'homed')) this.staleCursor.add(type)
+      else this.staleCursor.delete(type)
+      return false
+    }
+    const restore = (type = this.term.buffer.active.type) => {
+      if (this.staleCursor.has(type)) {
+        this.stale.add(type)
+        this.redraw = 'waiting'
+        this.publish(null)
+      }
+      return false
+    }
+    this.term.parser.registerEscHandler({ final: '7' }, save)
+    this.term.parser.registerEscHandler({ final: '8' }, () => restore())
+    this.term.parser.registerCsiHandler({ final: 's' }, save)
+    this.term.parser.registerCsiHandler({ final: 'u' }, () => restore())
     for (const final of ['h', 'l']) {
       this.term.parser.registerCsiHandler({ prefix: '?', final }, params => {
         if (params.includes(25)) this.cursorHidden = final === 'l'
+        if (params.includes(1048) || params.includes(1049)) {
+          if (final === 'h') save()
+          else restore(params.includes(1049) ? 'normal' : this.term.buffer.active.type)
+        }
         return false
       })
     }
@@ -375,7 +400,8 @@ export class TerminalActivity {
       } else {
         // The old prompt can be echoed or repainted after Enter. Wait for
         // actual turn controls before trusting that same idle layout again.
-        if (this.value === 'idle' || (this.value === null && this.draft) || this.awaitingRedraw) {
+        const idle = this.value === 'idle' || (this.value === null && this.complete && classifyScreen(this.cli, this.logicalTail()) === 'idle')
+        if (idle || (this.value === null && this.draft) || this.awaitingRedraw) {
           const command = local || LOCAL_COMMANDS.has(this.typed?.trim() ?? '')
           // An earlier Enter still waiting for its turn is not explained by this command.
           this.localCommand = command && (!this.submitted || this.localCommand)
@@ -426,6 +452,8 @@ export class TerminalActivity {
     this.unsupported = true
     this.stale.add('normal')
     this.stale.add('alternate')
+    this.staleCursor.add('normal')
+    this.staleCursor.add('alternate')
     this.publish(null)
   }
 
@@ -437,13 +465,13 @@ export class TerminalActivity {
     return true
   }
 
-  private checkRedraw(): void {
-    if (this.redraw !== 'homed' || this.queue.length || !this.awaitingRedraw) return
+  private fullyRedrawn(): boolean {
+    if (this.redraw !== 'homed' || this.pendingResizes) return false
     const buffer = this.term.buffer.active
     for (let i = 0; i < this.term.rows; i++) {
-      if (buffer.getLine(buffer.baseY + i)?.translateToString().includes(unseen) !== false) return
+      if (buffer.getLine(buffer.baseY + i)?.translateToString().includes(unseen) !== false) return false
     }
-    this.stale.delete(buffer.type)
+    return true
   }
 
   private drain(): void {
@@ -526,11 +554,15 @@ export class TerminalActivity {
       if (this.unsupported || this.term.modes.synchronizedOutputMode) return this.publish(null)
       // Keep the submission guard through the first classification, even
       // when a history recall produces no printable input before Enter.
-      this.checkRedraw()
-      if (this.awaitingRedraw) return this.publish(null)
+      if (this.awaitingRedraw && !this.fullyRedrawn()) return this.publish(null)
       const result = classifyScreen(this.cli, this.logicalTail())
+      // A complete working frame can prove a turn between queued writes.
+      // Keep the last badge through a queued idle repaint, but never grant
+      // new readiness until the whole queue has drained.
+      if (this.queue.length && result === 'idle') return
+      if (!this.queue.length) this.stale.delete(this.term.buffer.active.type)
       if (this.drawnSinceEnter && (result === 'working' || result === 'approval-needed')) this.submitted = false
-      this.publish((this.submitted || this.queue.length) && result === 'idle' ? null : result)
+      this.publish(this.submitted && result === 'idle' ? null : result)
     } catch { this.dispose('error') }
   }
 
