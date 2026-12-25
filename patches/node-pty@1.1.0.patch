@@ -18,9 +18,9 @@ diff --git a/lib/windowsPtyAgent.js b/lib/windowsPtyAgent.js
                  this._inSocket.readable = false;
                  this._outSocket.readable = false;
 -                this._getConsoleProcessList().then(function (consoleProcessList) {
-+                // Desktop's Electron main process cannot fork the console helper
++                // Desktop's Electron process cannot fork the console helper
 +                // with RunAsNode disabled. Close just this console instead.
-+                var desktop = process.versions.electron && process.type === 'browser';
++                var desktop = process.versions.electron && (process.type === 'browser' || process.type === 'utility');
 +                if (!desktop) this._getConsoleProcessList().then(function (consoleProcessList) {
                      consoleProcessList.forEach(function (pid) {
                          try {
@@ -37,6 +37,19 @@ diff --git a/lib/windowsPtyAgent.js b/lib/windowsPtyAgent.js
                  this._conoutSocketWorker.dispose();
              }
              else {
+@@ -237,6 +250,12 @@
+     WindowsPtyAgent.prototype._cleanUpProcess = function () {
+         if (this._useConptyDll) {
+             return;
+         }
++        // Time spent waiting for Desktop to accept more output is not
++        // silence from the shell. Let the remaining data through first.
++        if (process.type === 'utility' && this._outSocket.isPaused() && !this._outSocket.destroyed) {
++            this._flushDataAndCleanUp();
++            return;
++        }
+         this._inSocket.readable = false;
+         this._outSocket.readable = false;
 diff --git a/lib/windowsTerminal.js b/lib/windowsTerminal.js
 --- a/lib/windowsTerminal.js
 +++ b/lib/windowsTerminal.js

@@ -10,6 +10,10 @@ export interface PtyLike {
   write(data: string): void
   resize(cols: number, rows: number): void
   kill(signal?: string): void
+  /** Stop the session tree and wait for the owner to finish cleanup. */
+  stopTree?(): Promise<void>
+  /** Normal console close, including the helper's acknowledgment. */
+  readonly closed?: Promise<void> | undefined
   /** Release native/process handles after either natural exit or termination. */
   dispose?(): void
   /**
