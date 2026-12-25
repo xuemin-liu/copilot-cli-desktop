@@ -94,6 +94,28 @@ test('composeNoteQuestionPrompt stays under PROMPT_BUDGET, preserves tail IDs/co
   assert.match(wslPrompt, /Do NOT edit or add comments to any source code files/)
 })
 
+test('the request to add notes never asks the CLI to compare with a shortened path as if it were whole', () => {
+  const step = (folder: string, path = 'src/a.ts') => {
+    const prompt = composeAddDiffNotesPrompt({ repoName: 'demo', folder, path, staged: false, wsl: true })
+    assert.ok(prompt.length <= PROMPT_BUDGET)
+    assert.match(prompt, /Never copy secrets into notes\.$/, 'the end is never cut off')
+    return prompt.split('\n').find(line => line.startsWith('2. '))!
+  }
+  const long = (length: number) => '/home/u/' + 'abcdefg/'.repeat(600).slice(0, length - 9) + 'z'
+  for (const length of [400, 401, 460, 4_096]) {
+    assert.equal(long(length).length, length)
+    assert.ok(step(long(length)).includes(`its \`repoFolder\` is \`${long(length)}\`. If not`), `${length} characters`)
+  }
+  const path = long(460).slice(1)
+  assert.ok(step('/repo', path).includes(`matches \`${path}\` (working tree)`))
+  const both = step(long(4_096), 'p'.repeat(20_000))
+  assert.ok(both.includes(`is a longer path that starts with \`${long(4_096).slice(0, 400)}\`. If not`), 'too long for one request')
+  assert.ok(both.includes(`matches a longer path that starts with \`${'p'.repeat(400)}\` (working tree)`))
+  const secret = step('/home/u/ghp_123456789012345678901234567890123456')
+  assert.doesNotMatch(secret, /ghp_/)
+  assert.match(secret, /`repoFolder` is `[^`]*REDACTED[^`]*` \(apart from text hidden in this request\)\. If not/)
+})
+
 test('Host HTTP /git-notes route enforces POST, authorization, size cap, and policy gates', async () => {
   let allowed = true
   const received: Array<{ ownerId: string; body: unknown }> = []
