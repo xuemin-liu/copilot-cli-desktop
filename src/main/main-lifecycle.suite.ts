@@ -168,8 +168,8 @@ interface Harness {
   reviewRules(): Promise<import('./workflow-automations.js').WorkflowAutomations>
   /** Project slots that automatic work uses now. */
   reviewSlots(projectId: string): number
-  linuxStopFixture(tabId:string,projectId:string,working:boolean):{id:string;canStart:()=>boolean;manualInterrupts:()=>number;loseProof():void;observe():void}
-  linuxFollowupFixture(tabId:string,projectId:string):Promise<ReturnType<Harness['linuxStopFixture']> & {authorized():boolean}>
+  linuxStopFixture(tabId:string,projectId:string,working:boolean):{id:string;canStart:()=>boolean;manualInterrupts:()=>number;loseProof():void;observe(activity?:'idle'|'working'):void}
+  linuxFollowupFixture(tabId:string,projectId:string):Promise<ReturnType<Harness['linuxStopFixture']> & {authorized():boolean;block():void;outcome():string;sends():number;tick():Promise<void>}>
   linuxChatFixture(tabId:string,kind:'scheduled'|'delivery'|'fix'):Promise<{ok:boolean;message:string}>
   linuxQueueFixture(projectId:string,kind:'hidden'|'follow-up',open:()=>void):Promise<{waiting:number[];started:string[]}>
   linuxDiscovery(): Promise<import('./pr-review-queue.js').PrReviewQueue>
@@ -190,6 +190,7 @@ interface Harness {
     id: string; close(): void; join(): void; state(): { stage: string; lifecycle: string; tabId: string | null; error: string | null; notice: string | null }
   }>
   scheduleBeforeRestore(projectId: string, cli: 'codex' | 'copilot', cancel?: boolean): Promise<void>
+  runOnceSchedule(projectId:string):Promise<{status:string;history:{result:string;sessionId?:string}[]}>
   addBackgroundReviewer(profileId: string, hostTabId: string | null, id?: string): Promise<string>
   setUnresolvedCopilot(): void
   enableTasks(tabId: string,supported?:boolean | string): void
@@ -1045,33 +1046,45 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           },
           async linuxFollowupFixture(tabId,projectId) {
             const {tab}=this.prepareLinuxTab(tabId)
-            const slot=this.linuxStopFixture(tabId,projectId,false)
+            let comment=null,sends=0,deliveryId
             const task=workflows().submitted(tab.lastSessionId,projectId,'inspect',{...taskContext(tab),origin:'automation'})
             if(task.origin!=='automation')throw new Error('Expected an issue delivery task')
             const controller=new WorkflowFollowups(join(app.getPath('userData'),'test-hold.sqlite'),{
               journal:deliveryJournal,task:()=>workflows().active(tab.lastSessionId),permissionKey:followupPermission,
-              verifyRepository:async()=>{},send:async()=>'busy',interrupt:interruptAutomatic,changed(){},
+              verifyRepository:async()=>{},interrupt:interruptAutomatic,changed(){},
+              send:async(delivery,grant)=>{
+                deliveryJournal.begin(delivery.id,()=>controller.authorized(grant))
+                deliveryId=delivery.id
+                sends++
+                return 'sent'
+              },
               api:async path=>{
                 if(path==='users/reviewer')return {id:7,login:'reviewer'}
                 if(path==='repos/owner/repo/pulls/1')return {state:'open',head:{sha:'a'.repeat(40),ref:'feature',repo:{full_name:'owner/repo'}},base:{sha:'b'.repeat(40)}}
+                if(path.includes('/issues/1/comments?') && comment)return [[comment]]
                 return path.includes('/check-runs?')?[{check_runs:[]}]:[[]]
               }
             })
             followups=controller
             const grant=await controller.enroll(task.id,'https://github.com/owner/repo/pull/1',['reviewer'],false)
+            comment={id:1,user:{id:7},body:'Please check this',updated_at:new Date().toISOString()}
+            await controller.tick()
+            if(!deliveryId)throw new Error('Expected the initial feedback batch')
+            const slot=this.linuxStopFixture(tabId,projectId,false,deliveryId)
             const run=automaticTurns.get(tabId)
             delete run.ruleId
             run.grant=grant
             run.authorized=()=>controller.authorized(grant)
-            return {...slot,authorized:run.authorized}
+            return {...slot,authorized:run.authorized,block:()=>workflows().manualOutcome(task.id,'blocked'),
+              outcome:()=>workflows().active(tab.lastSessionId).outcome,sends:()=>sends,tick:()=>controller.tick()}
           },
-          linuxStopFixture(tabId,projectId,working) {
+          linuxStopFixture(tabId,projectId,working,submittedId) {
             const session=managedTabs.get(tabId).session
             const sessionId=tabsState.tabs.find(t=>t.id===tabId).lastSessionId
-            const item=deliveryJournal.enqueue({sessionId,source:'github/owner/repo/issue/1',scope:randomUUID(),revision:'a'.repeat(64),text:'inspect'})
-            deliveryJournal.begin(item.id,()=>true)
-            deliveryJournal.submitted(item.id)
-            linuxProof=async()=>working?{digest:'test',activity:'working',offset:1,owner:'fixture'}:null
+            const item=submittedId?deliveryJournal.get(submittedId):deliveryJournal.enqueue({sessionId,source:'github/owner/repo/issue/1',scope:randomUUID(),revision:'a'.repeat(64),text:'inspect'})
+            if(!submittedId){deliveryJournal.begin(item.id,()=>true);deliveryJournal.submitted(item.id)}
+            let activity='working'
+            linuxProof=async()=>working?{digest:'test',activity,offset:1,owner:'fixture'}:null
             let interrupts=0
             linuxReviews={slots:()=>[],count:()=>0,has:()=>false,interrupt:()=>{interrupts++},close:()=>{}}
             const grant={id:item.id,projectId,sessionId,taskId:randomUUID()}
@@ -1082,7 +1095,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             if(automaticTurns.get(tabId).stopping)throw new Error('Unrelated rule interrupted investigation')
             return {id:item.id,canStart:()=>automaticProjectReady(projectId),manualInterrupts:()=>interrupts,
               loseProof:()=>holdLinuxTurn(tabId,false),
-              observe:()=>{working=true;automaticTurns.get(tabId)?.checkHeld?.()}}
+              observe:(state='working')=>{activity=state;working=true;automaticTurns.get(tabId)?.checkHeld?.()}}
           },
           sessionActivity(tabId, activity) {
             const { session } = managedTabs.get(tabId);
@@ -1172,6 +1185,17 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             tools.terminals.write = (_, id, text) => writes.push(id + ':' + text);
             broadcastState();
             return state;
+          },
+          async runOnceSchedule(projectId) {
+            const {snapshot}=projectTarget(projectId,'copilot')
+            const schedules=new ProjectSchedules(':memory:',{paused:()=>false,busy:()=>false,launch:launchProjectSchedule,changed(){}})
+            try {
+              const at=Date.now()
+              schedules.create({projectId,cli:'copilot',text:'inspect CI',timing:{kind:'once',at}},snapshot,'',at-1)
+              await schedules.tick(at)
+              await schedules.tick(at+1)
+              return schedules.list()[0]
+            } finally {schedules.close()}
           },
           async scheduleBeforeRestore(projectId, cli, cancel) {
             if (cli !== 'copilot') state.resolution.version = null;
@@ -12519,6 +12543,31 @@ test('Linux chat resolves an implicit fix on the current branch despite an activ
   assert.equal(asked.length,1)
 }))
 
+for(const decision of ['retry','hold','idle'])test('Linux follow-up retry respects the task outcome after lost evidence, '+decision,async()=>fixture(async(h,directory)=>{
+  const hold=decision==='hold'
+  const {project}=await linuxReviews(h,directory)
+  const id=await h.createWslCopilot(project.id)
+  const slot=await h.linuxFollowupFixture(id,project.id)
+  assert.equal(slot.sends(),1)
+  slot.loseProof()
+  await pause(25)
+  if(hold)slot.block()
+  if(decision==='idle'){
+    slot.observe('idle')
+    await pause(25)
+    assert.equal(h.reviewSlots(project.id),0)
+    assert.equal((await h.request('desktop:get-state')).workflowDeliveries?.find(d=>d.id===slot.id)?.state,'uncertain')
+  }
+  await h.request('desktop:delivery-action',slot.id,'retry')
+  assert.equal(h.reviewSlots(project.id),0)
+  assert.equal(slot.outcome(),hold?'blocked':'working')
+  assert.equal(slot.authorized(),!hold)
+  await slot.tick()
+  assert.equal(slot.sends(),hold?1:2)
+  const state=await h.request('desktop:get-state')
+  assert.equal(state.workflowDeliveries?.find(d=>d.id===slot.id)?.state,hold?'queued':'submitted')
+}))
+
 test('Linux follow-up retains authorization while proof is missing, and Pause still interrupts once',async()=>fixture(async(h,directory)=>{
   const {project}=await linuxReviews(h,directory)
   const id=await h.createWslCopilot(project.id)
@@ -12625,6 +12674,23 @@ test('a WSL schedule session action activates the matching tab and never uses ho
   const closed=workflowSessionAction(task.sessionId,(await h.request('desktop:get-state')).tabs,task)
   assert.equal(closed.open,undefined)
   assert.match(closed.recovery!,/original WSL project/)
+}))
+
+test('a WSL schedule keeps its launch receipt when saving the task fails',async()=>fixture(async(h,directory)=>{
+  const {project,answers,start}=await linuxReviews(h,directory)
+  answers['code-pin']=()=>({identity:'a'.repeat(64),head:start})
+  answers.launch=()=>({program:'/usr/bin/copilot',args:['--linux'],version:'1.0.105',warning:null,sessionId:SOURCE})
+  h.failNextTaskSave()
+  const result=await h.runOnceSchedule(project.id)
+  assert.equal(h.spawns.length,1)
+  assert.match(h.spawns[0]!.args.at(-1)!,/inspect CI$/)
+  assert.equal(result.status,'finished')
+  assert.equal(result.history[0]?.result,'Session opened')
+  assert.equal(result.history[0]?.sessionId,SOURCE)
+  const state=await h.request('desktop:get-state')
+  const warning=state.taskWarnings?.find(w=>w.tabId===state.tabs.find(t=>t.lastSessionId===SOURCE)?.id)
+  assert.match(warning?.message??'',/save/)
+  assert.doesNotMatch(warning!.message,/private-write-error/)
 }))
 
 test('a WSL schedule checks the Linux folder twice and launches without a GitHub read',async()=>fixture(async(h,directory)=>{

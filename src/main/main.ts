@@ -2511,11 +2511,16 @@ function interruptAutomatic(grant:FollowupGrant):void {
     if(managedTabs.get(tabId)?.session===run.session&&tabsState.tabs.find(t=>t.id===tabId)?.lastSessionId===run.grant.sessionId&&run.session.lastSessionId===run.grant.sessionId&&run.session.bindingDiagnostic.kind==='bound'&&run.session.sessionBindingReady)run.session.write('\x03')
   }
 }
-function endAutomatic(tabId:string,answered:boolean,linux?:PtySession):void {
+function releaseAutomatic(tabId:string) {
   const run=automaticTurns.get(tabId)
   if(!run)return
   clearTimeout(run.heldTimer);clearTimeout(run.timer);automaticTurns.delete(tabId)
   meetingReaders.get(tabId)?.cancelExpectedDesktopPrompt()
+  return run
+}
+function endAutomatic(tabId:string,answered:boolean,linux?:PtySession):void {
+  const run=releaseAutomatic(tabId)
+  if(!run)return
   const delivery=deliveryJournal?.get(run.deliveryId)
   const bound=managedTabs.get(tabId)?.session===run.session&&tabsState.tabs.find(t=>t.id===tabId)?.lastSessionId===run.grant.sessionId&&(run.digest ? linux===run.session : run.session.bindingDiagnostic.kind==='bound')
   if(answered&&bound&&!run.stopping&&delivery?.state==='submitted'){
@@ -2524,7 +2529,9 @@ function endAutomatic(tabId:string,answered:boolean,linux?:PtySession):void {
   }
   else {
     deliveryJournal?.uncertain(run.deliveryId)
-    if (run.digest && workflowStore?.active(run.grant.sessionId)?.id===run.grant.taskId)
+    // A follow-up's journal already blocks delivery until reconciliation. Changing
+    // its task here would also block an explicit retry after the slot is released.
+    if (run.digest && run.ruleId && workflowStore?.active(run.grant.sessionId)?.id===run.grant.taskId)
       workflowStore.automationStatus(run.grant.taskId,'needs-input','Check the Linux conversation and reconcile the handoff in Tasks.')
   }
   broadcastState()
@@ -7109,7 +7116,12 @@ async function launchProjectSchedule(row: ProjectSchedule, occurrence: string, c
     const tab=tabsState.tabs.find(t=>t.id===scheduleTab)
     if (cli==='copilot' && tab?.lastSessionId && session && linuxTabProfile(tab,session)) {
       const store=workflows()
-      if (store && !store.active(tab.lastSessionId)) store.submitted(tab.lastSessionId,projectId,row.text,{...taskContext(tab),origin:'automation'})
+      // The prompt is already running. A tracking failure must not offer to launch it again.
+      try {
+        if (store && !store.active(tab.lastSessionId)) store.submitted(tab.lastSessionId,projectId,row.text,{...taskContext(tab),origin:'automation'})
+      } catch (error) {
+        taskWarnings.warn(tab, error instanceof WorkflowTaskLimitError ? 'capacity' : 'save')
+      }
     }
     return session?.lastSessionId ?? null
   }
@@ -18203,8 +18215,9 @@ ipcMain.handle('desktop:delivery-action', async (event, id: unknown, action: unk
     deliveryJournal.discard(id)
     if (ref && tabId) meetingHub.hostDeliveryDiscarded(tabId, ref.meetingId, ref.deliveryId)
   }
+  // The journal now reflects the person's decision. Only release the held turn.
   for (const [idOfTab,run] of automaticTurns)
-    if (run.deliveryId===id && run.digest && run.checkHeld) endAutomatic(idOfTab,false,run.session)
+    if (run.deliveryId===id && run.digest && run.checkHeld) releaseAutomatic(idOfTab)
   scheduleMeetingPump(0)
   broadcastState()
 })

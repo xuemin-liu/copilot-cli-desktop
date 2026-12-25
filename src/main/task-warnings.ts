@@ -1,5 +1,5 @@
 import type { DesktopSessionTab } from './types.js'
-import { tabSupportsTaskReporting } from './workflow-capabilities.js'
+import { isTaskConversation, tabSupportsTaskReporting } from './workflow-capabilities.js'
 
 const messages = {
   prompt: 'Desktop could not read a submitted prompt. Check the session and track the work manually.',
@@ -12,6 +12,12 @@ const messages = {
 }
 type Reason = keyof typeof messages
 
+// Desktop saves scheduled Linux tasks itself. CLI task reporting remains native-only.
+function canWarn(tab: DesktopSessionTab, reason: Reason): boolean {
+  return tabSupportsTaskReporting(tab) || (Boolean(tab.wslDistro) && isTaskConversation(tab)
+    && (reason === 'save' || reason === 'capacity'))
+}
+
 /** At most one entry per open tab, with a fixed set of reasons. Never log helper input or exception text. */
 export class TaskWarnings {
   private readonly entries = new Map<string, { sessionId: string; reasons: Set<Reason> }>()
@@ -19,7 +25,7 @@ export class TaskWarnings {
   constructor(private readonly log: (message: string) => void) {}
 
   warn(tab: DesktopSessionTab, reason: Reason): boolean {
-    if (!tab.lastSessionId || !tabSupportsTaskReporting(tab)) return false
+    if (!tab.lastSessionId || !canWarn(tab, reason)) return false
     let entry = this.entries.get(tab.id)
     if (entry?.sessionId !== tab.lastSessionId) {
       entry = { sessionId: tab.lastSessionId, reasons: new Set() }
@@ -45,8 +51,9 @@ export class TaskWarnings {
   views(tabs: readonly DesktopSessionTab[]): { tabId: string; message: string }[] {
     return tabs.flatMap(tab => {
       const entry = this.entries.get(tab.id)
-      if (!entry || entry.sessionId !== tab.lastSessionId || !tabSupportsTaskReporting(tab)) return []
-      return [{ tabId: tab.id, message: Array.from(entry.reasons, reason => messages[reason]).join(' ') }]
+      if (!entry || entry.sessionId !== tab.lastSessionId) return []
+      const reasons = [...entry.reasons].filter(reason => canWarn(tab, reason))
+      return reasons.length ? [{ tabId: tab.id, message: reasons.map(reason => messages[reason]).join(' ') }] : []
     })
   }
 }
