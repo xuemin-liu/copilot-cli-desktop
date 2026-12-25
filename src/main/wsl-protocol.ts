@@ -149,7 +149,8 @@ interface Responses {
   packs: SkillPackList
   'change-pack': null
   plugins: PluginList
-  'change-plugin': null
+  /** What Copilot warned about, or empty. It exits 0 with only a warning when no plugin has the name. */
+  'change-plugin': string
   'attachment-stage': string[]
   'attachment-check': string[]
   'attachment-remove': null

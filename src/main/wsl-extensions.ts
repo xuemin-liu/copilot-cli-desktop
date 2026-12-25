@@ -134,6 +134,6 @@ export async function linuxPlugins(root: string, request: PluginRequest, environ
   const args = action === 'install' ? buildPluginInstallArgs(value) : buildResourceMutationArgs(action, 'plugin', value)
   if (args[2] !== value || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)) throw new Error('Invalid plugin name or source.')
   await checkPluginPaths(baseDir)
-  await runCopilotCommand(resolution, args, { ...options, timeout: 120_000 })
-  return null
+  const result = await runCopilotCommand(resolution, args, { ...options, timeout: 120_000 })
+  return result.stderr.trim().slice(0, 2048)
 }

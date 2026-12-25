@@ -1024,9 +1024,13 @@ function LinuxPluginsSettings({ id, location }: { id: string; location: WslLocat
     try {
       if (action) {
         const value = (action === 'install' ? source : name).trim()
-        if (!list || !await api.changeLinuxPlugin(id, key, list.target, action, value)) return
+        if (!list) return
+        const warning = await api.changeLinuxPlugin(id, key, list.target, action, value)
+        if (warning === false) return
         changed = true
-        setNotice('Plugin change succeeded. Restart running Linux Copilot sessions to load the change.')
+        setNotice(warning
+          ? 'Copilot CLI finished with a warning. Check the plugin list. If the plugin changed, restart running Linux Copilot sessions. ' + warning
+          : 'Plugin change succeeded. Restart running Linux Copilot sessions to load the change.')
       }
       setList(await api.linuxPlugins(id, key))
     } catch (cause) {

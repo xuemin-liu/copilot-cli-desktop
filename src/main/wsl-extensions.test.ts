@@ -30,6 +30,7 @@ async function fixture(t: TestContext) {
     '  plugins) test "$PWD" = "$HOME" || exit 91',
     '    if test "$2" = list; then echo "[]"; exit; fi',
     '    if test "$3" = broken; then echo "install failed" >&2; exit 1; fi',
+    '    if test "$3" = unlisted; then echo "Warning: no plugin named unlisted" >&2; exit; fi',
     '    printf "%s\\n" "$*" >> "$COPILOT_HOME.log" ;;',
     '  *) exit 92 ;;',
     'esac',
@@ -129,7 +130,8 @@ test('Linux plugin commands use only the selected workspace, scrub credentials a
   await assert.rejects(a.plugin({ action: 'install', value: 'broken' }), /install failed/)
   await assert.rejects(a.plugin({ action: 'remove', value: '--all' }), /dash/)
   await assert.rejects(a.plugin({ action: 'install', value: 'owner/repo' }, b.base), /home changed/)
-  await a.plugin({ action: 'install', value: 'owner/repo' })
+  assert.equal(await a.plugin({ action: 'disable', value: 'unlisted' }), 'Warning: no plugin named unlisted')
+  assert.equal(await a.plugin({ action: 'install', value: 'owner/repo' }), '')
   for (const action of ['enable', 'disable', 'remove'] as const) await a.plugin({ action, value: 'demo' })
   assert.equal(await readFile(a.base + '.log', 'utf8'), 'plugins install owner/repo\nplugins enable demo\nplugins disable demo\nplugins remove demo\n')
   assert.deepEqual(await readdir(b.home), ['copilot'])

@@ -19673,8 +19673,7 @@ ipcMain.handle('desktop-settings:change-linux-plugin', async (event, id: unknown
   if (response !== 1) return false
   check()
   const change: PluginChange = { action, value }
-  await client().call({ op: 'change-plugin', explicitOnly, target, change }, check)
-  return true
+  return client().call({ op: 'change-plugin', explicitOnly, target, change }, check)
 })
 
 ipcMain.handle('desktop-settings:refresh-copilot-resources', async (event) => {

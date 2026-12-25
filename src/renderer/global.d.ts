@@ -404,7 +404,8 @@ export interface CopilotDesktopSettingsBridge {
   setCopilotAutoUpdate(enabled: boolean, channel: CopilotUpdateChannel): Promise<DesktopSettingsSnapshot>
   recheckCopilotCapabilities(): Promise<DesktopSettingsSnapshot>
   linuxPlugins(id: string, key: string): Promise<import('../main/wsl-protocol.js').PluginList>
-  changeLinuxPlugin(id: string, key: string, target: string, action: 'install' | CopilotResourceAction, value: string): Promise<boolean>
+  /** False when the person cancelled, otherwise the CLI's warning, which is empty when it had none. */
+  changeLinuxPlugin(id: string, key: string, target: string, action: 'install' | CopilotResourceAction, value: string): Promise<string | false>
   refreshCopilotResources(): Promise<DesktopSettingsSnapshot>
   mutateCopilotResource(action: CopilotResourceAction, kind: CopilotResourceKind, name: string): Promise<DesktopSettingsSnapshot>
   installCopilotPlugin(source: string): Promise<DesktopSettingsSnapshot>
