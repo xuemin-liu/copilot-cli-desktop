@@ -6814,6 +6814,44 @@ for (const { confirmedFirst, original, closing } of [
   }))
 }
 
+for (const during of [true, false]) {
+  test('history rename survives confirmation of a typed command ' + (during ? 'during generation' : 'after generation'), async () => fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    profile.defaultResumeMode = 'new'
+    h.createTestWindow()
+    const tab = (await h.createMain()).tabs[0]!
+    const spawn = h.spawns[0]!
+    const id = tab.lastSessionId!
+    await writeSessionName(directory, id, 'Initial')
+    spawn.emitData('> \r\n <- open sidebar | / commands\r\n')
+    const keys = ['/rename Earlier title', '\r']
+    for (const key of keys) await h.request('desktop:write-tab', tab.id, key)
+    const started = titleGate<AbortSignal>()
+    const reply = titleGate<string>()
+    h.setCloseSummaryGenerator(async signal => {
+      started.resolve(signal)
+      return { source: 'local', text: await reply.promise }
+    })
+    const click = h.request('desktop:rename-from-history', tab.id)
+    const signal = await started.promise
+    const confirm = async () => {
+      await writeFile(join(directory, 'session-state', id, 'workspace.yaml'), 'name: Earlier title\nuser_named: true\n')
+      await h.refreshNames()
+      await h.refreshNames()
+    }
+    if (during) await confirm()
+    assert.ok(!signal.aborted)
+    reply.resolve('Repair login')
+    assert.equal(await click, null)
+    if (!during) await confirm()
+    assert.equal((await h.request('desktop:get-state')).tabs[0]!.title, 'Repair login')
+    await pause(2_200)
+    await h.refreshNames()
+    await waitFor(() => spawn.written, writes => writes.length >= 4, 'new name submitted')
+    assert.deepEqual(spawn.written, [...keys, '/rename Repair login', '\r'])
+  }))
+}
+
 test('history rename after a recalled prompt finishes exactly once when closed before Enter', async () => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
   profile.defaultResumeMode = 'new'

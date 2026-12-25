@@ -6151,6 +6151,13 @@ const skillProvisioningFailed = new Map<SessionCli, string>()
 const copilotNames = new Map<string, { sessionId: string; mtimeMs: number; value: CopilotSessionName | null }>()
 // Only submitted commands can produce a late user_named acknowledgement.
 const renamesSent = new Map<string, { title: string; at: number; awaiting: Set<string> }>()
+function recordSubmittedRename(tabId: string, title: string): void {
+  const awaiting = renamesSent.get(tabId)?.awaiting ?? new Set<string>()
+  awaiting.delete(title)
+  awaiting.add(title)
+  renamesSent.set(tabId, { title, at: Date.now(), awaiting })
+}
+
 const renameInPrompt = new WeakMap<string[], { title: string; entered: Promise<void> }>()
 
 // Once the command text is in the prompt, preserve its guarded Enter during
@@ -6219,9 +6226,12 @@ function cancelHeldInput(tabId: string,conversationChanged=false): void {
 function trackSessionName(tabId: string, env: NodeJS.ProcessEnv, picker: boolean): void {
   cancelGeneratedRename(tabId)
   sessionNameRoots.set(tabId, copilotSessionRoot(env))
-  promptDrafts.set(tabId, new PromptDraft({ awaitingFirstEnter: picker }, () => {
+  promptDrafts.set(tabId, new PromptDraft({ awaitingFirstEnter: picker }, submittedName => {
     titleRequests.get(tabId)?.abort()
-    renamesSent.delete(tabId)
+    // Enter supersedes an older click. A later click must still recognize
+    // this command when Copilot eventually confirms it in workspace.yaml.
+    if (submittedName) recordSubmittedRename(tabId, submittedName)
+    else renamesSent.delete(tabId)
     if (generatedRenames.has(tabId)) {
       cancelGeneratedRename(tabId, true)
       syncTabState()
@@ -6369,10 +6379,7 @@ function typeSessionRename(tabId: string, closing: boolean, generated: Generated
       if (holding()) {
         session.write('\r', 'rename')
         draft.commandOpensNoDialog()
-        const awaiting = sent?.awaiting ?? new Set<string>()
-        awaiting.delete(action.title)
-        awaiting.add(action.title)
-        renamesSent.set(tabId, { title: action.title, at: Date.now(), awaiting })
+        recordSubmittedRename(tabId, action.title)
       }
       release()
     }, 200)
