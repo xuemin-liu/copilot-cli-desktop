@@ -6763,6 +6763,68 @@ for (const sent of [false, true]) {
   }))
 }
 
+for (const confirmedFirst of [true, false]) {
+  test('history rename survives a prior Desktop acknowledgement ' + (confirmedFirst ? 'before' : 'after') + ' the click', async () => fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    profile.defaultResumeMode = 'new'
+    h.createTestWindow()
+    const tab = (await h.createMain()).tabs[0]!
+    const spawn = h.spawns[0]!
+    const file = join(directory, 'session-state', tab.lastSessionId!, 'workspace.yaml')
+    const confirmEarlier = async () => {
+      await writeFile(file, 'name: Earlier title\nuser_named: true\n')
+      await h.refreshNames()
+    }
+    await writeSessionName(directory, tab.lastSessionId!, 'Initial')
+    spawn.emitData('> \r\n <- open sidebar | / commands\r\n')
+    await h.request('desktop:rename-tab', tab.id, 'Earlier title')
+    await waitFor(() => spawn.written, keys => keys.at(-1) === '\r', 'earlier rename submitted')
+    assert.deepEqual(spawn.written, ['/rename Earlier title', '\r'])
+    if (confirmedFirst) await confirmEarlier()
+    await h.request('desktop:write-tab', tab.id, 'draft')
+    h.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Repair login' }))
+    assert.equal(await h.request('desktop:rename-from-history', tab.id), null)
+    if (!confirmedFirst) await confirmEarlier()
+    await h.refreshNames()
+    assert.equal((await h.request('desktop:get-state')).tabs[0]!.title, 'Repair login')
+    await h.request('desktop:write-tab', tab.id, '\x03')
+    await pause(2_200)
+    await h.refreshNames()
+    await waitFor(() => spawn.written, keys => keys.at(-1) === '\r', 'newer rename submitted')
+    assert.deepEqual(spawn.written.slice(-2), ['/rename Repair login', '\r'])
+  }))
+}
+
+test('history rename after a recalled prompt finishes exactly once when closed before Enter', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.defaultResumeMode = 'new'
+  h.createTestWindow()
+  const tab = (await h.createMain()).tabs[0]!
+  const spawn = h.spawns[0]!
+  const id = tab.lastSessionId!
+  await writeSessionName(directory, id, 'Initial')
+  const folder = join(directory, 'session-state', id)
+  await writeFile(join(folder, 'events.jsonl'), JSON.stringify({ type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString() } }) + '\n')
+  await writeFile(join(folder, 'inuse.11.lock'), '')
+  h.configureBinding(tab.id, 10, [10, 11])
+  await h.refreshRecords(tab.id)
+  spawn.emitData('> \r\n <- open sidebar | / commands\r\n')
+  const keys = ['\x1b[A', '\r', 'ordinary prompt', '\r']
+  for (const key of keys) await h.request('desktop:write-tab', tab.id, key)
+  await h.refreshRecords(tab.id)
+  await pause(2_200)
+  h.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Repair login' }))
+  assert.equal(await h.request('desktop:rename-from-history', tab.id), null)
+  await h.refreshNames()
+  await waitFor(() => spawn.written, writes => writes.length > keys.length, 'rename text')
+  assert.deepEqual(spawn.written, [...keys, '/rename Repair login'])
+  const closing = h.request('desktop:close-tab', tab.id)
+  await waitFor(() => spawn.written, writes => writes.at(-1) === '\r', 'one guarded Enter')
+  await writeSessionName(directory, id, 'Repair login')
+  await closing
+  assert.deepEqual(spawn.written, [...keys, '/rename Repair login', '\r'])
+}))
+
 test('history rename requires the terminal owner and ignores late results after a transition', async () => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
   profile.tabs = [{ title: 'Before', lastSessionId: SOURCE }]

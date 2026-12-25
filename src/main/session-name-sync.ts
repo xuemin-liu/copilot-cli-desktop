@@ -142,7 +142,7 @@ export class PromptDraft {
 
   /** `awaitingFirstEnter`: the session may open on a screen of its own (the resume picker), where typed text would pick
    * something; it counts as a draft until the first Enter. */
-  constructor({ awaitingFirstEnter = false }: { awaitingFirstEnter?: boolean } = {}, private readonly onPossibleRename?: () => void) {
+  constructor({ awaitingFirstEnter = false }: { awaitingFirstEnter?: boolean } = {}, private readonly onTitleInvalidated?: () => void) {
     this.content = awaitingFirstEnter ? 'typed' : 'empty'
     this.typedChars = awaitingFirstEnter ? null : 0
     this.pickerShowing = awaitingFirstEnter
@@ -196,11 +196,13 @@ export class PromptDraft {
       // Edits or recall can hide a /rename until Copilot confirms it on disk.
       // A single input chunk can also include editing keys just before Enter.
       if (last === '\r' && ((mayBeCommand && (sentText === null || /^\/rename(?:\s|$)/i.test(sentText)))
-        || /[\x00-\x1f\x7f]/.test(prefix.replace(/\x1b\[20[01]~/g, '')))) this.onPossibleRename?.()
+        || /[\x00-\x1f\x7f]/.test(prefix.replace(/\x1b\[20[01]~/g, '')))) this.onTitleInvalidated?.()
       if (last === '\r' && mayBeCommand && (sentText === null || /^\/(?:resume|continue|sessions?|history)\b/i.test(sentText))) {
         // Unknown text (e.g. a history recall) must never downgrade a known switch.
-        if (sentText !== null) this.resumePending = 'explicit'
-        else this.resumePending ??= 'possible'
+        if (sentText !== null) {
+          this.onTitleInvalidated?.()
+          this.resumePending = 'explicit'
+        } else this.resumePending ??= 'possible'
       }
       if (last === '\x03') { this.panelOpen = false; submission = null }
       else if (mayBeCommand) this.panelOpen = true

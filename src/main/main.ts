@@ -4281,6 +4281,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
     if (previous && previous !== sessionId) {
       titleRequests.get(id)?.abort()
       cancelGeneratedRename(id, true)
+      renamesSent.delete(id)
       wslLocalConversations.delete(session)
       // The tab switched to another conversation: a turn of the earlier one never ends here.
       noteTurn((turns) => turns.tabClosed(id))
@@ -6108,7 +6109,6 @@ const generatedRenames = new Map<string, GeneratedRename>()
 
 function cancelGeneratedRename(tabId: string, followCopilot = false): void {
   if (!generatedRenames.delete(tabId)) return
-  renamesSent.delete(tabId)
   tabsState = confirmTabRename(tabsState, tabId, followCopilot)
 }
 
@@ -6149,7 +6149,16 @@ const otherCliInput = new Map<string, { session: PtySession; draft: PromptDraft;
 /** CLIs whose last skills provisioning failed; a later success clears the entry. */
 const skillProvisioningFailed = new Map<SessionCli, string>()
 const copilotNames = new Map<string, { sessionId: string; mtimeMs: number; value: CopilotSessionName | null }>()
-const renamesSent = new Map<string, { title: string; at: number }>()
+// Only submitted commands can produce a late user_named acknowledgement.
+const renamesSent = new Map<string, { title: string; at: number; awaiting: Set<string> }>()
+const renameInPrompt = new WeakSet<string[]>()
+
+// Once the command text is in the prompt, preserve its guarded Enter during
+// close or unload. The closing flush will wait for that exact submission.
+function cancelInputBeforeClose(tabId: string): void {
+  const held = heldInput.get(tabId)
+  if (!held || !renameInPrompt.has(held)) cancelHeldInput(tabId)
+}
 /**
  * Terminal input that arrived while the desktop was typing into that tab's session (`/rename`, a task, a command or a Git
  * context paste), waiting for its Enter. Each typist holds its own array and presses Enter only while it is still the one
@@ -6212,6 +6221,7 @@ function trackSessionName(tabId: string, env: NodeJS.ProcessEnv, picker: boolean
   sessionNameRoots.set(tabId, copilotSessionRoot(env))
   promptDrafts.set(tabId, new PromptDraft({ awaitingFirstEnter: picker }, () => {
     titleRequests.get(tabId)?.abort()
+    renamesSent.delete(tabId)
     if (generatedRenames.has(tabId)) {
       cancelGeneratedRename(tabId, true)
       syncTabState()
@@ -6250,11 +6260,23 @@ async function readSessionName(tabId: string): Promise<void> {
   if (current?.lastSessionId !== sessionId || copilotNames.get(tabId) !== known) return
   copilotNames.set(tabId, { sessionId, ...read })
   const generated = generatedRenames.get(tabId)
+  const request = titleRequests.get(tabId)
+  const sent = renamesSent.get(tabId)
+  if (read.value && sent?.awaiting.has(read.value.name)) {
+    // The file may acknowledge an earlier Desktop action after another click.
+    // Consume it once and move the baseline forward for subsequent polls.
+    for (const title of sent.awaiting) {
+      sent.awaiting.delete(title)
+      if (title === read.value.name) break
+    }
+    if (generated) generated.previous = read.value
+    if (request) request.copilotName = read.value
+    return
+  }
   if (generated && read.value?.userNamed && read.value.name !== current.title
     && (!generated.previous?.userNamed || generated.previous.name !== read.value.name)) {
     cancelGeneratedRename(tabId, true)
   }
-  const request = titleRequests.get(tabId)
   const before = request?.copilotName
   // A user name newly confirmed by Copilot takes priority. Automatic names
   // and confirmation of Desktop's own pending rename can arrive at any time.
@@ -6271,10 +6293,12 @@ async function sendSessionRename(tabId: string, closing = false): Promise<boolea
   if (generated) {
     const { session, sessionId } = generated
     const draft = promptDrafts.get(tabId)
-    if (!draft || draft.awaitingConversation || !sameSessionRecipient(tabId, session, sessionId)
+    // PromptDraft invalidates this request on new switch commands. An older
+    // recall or cancelled picker does not override a fresh recipient check.
+    if (!draft || !sameSessionRecipient(tabId, session, sessionId)
       || (!closing && (!draft.empty || !draft.quiet() || inputTransitionPending(tabId)))) return false
     const ready = await session.prepareMeetingDelivery(sessionId)
-    if (!ready() || generatedRenames.get(tabId) !== generated || draft.awaitingConversation
+    if (!ready() || generatedRenames.get(tabId) !== generated || promptDrafts.get(tabId) !== draft
       || !sameSessionRecipient(tabId, session, sessionId)) return false
   }
   return typeSessionRename(tabId, closing, generated)
@@ -6297,7 +6321,7 @@ function typeSessionRename(tabId: string, closing: boolean, generated: Generated
   const session = managed.session
   const recipientId=tab.lastSessionId
   const valid = () => !generated || (generatedRenames.get(tabId) === generated
-    && session.sessionBindingReady && !draft.awaitingConversation)
+    && session.sessionBindingReady && promptDrafts.get(tabId) === draft)
   // Idle by its event log, or (before any turn) showing the prompt's footer.
   const ready = session.activity === 'idle' || (session.activity === null && session.recentOutputText.includes('open sidebar'))
   if (!ready || (!closing && (!draft.empty || !draft.quiet() || sessionDialogMayBeOpen(tabId)))) return false
@@ -6305,8 +6329,7 @@ function typeSessionRename(tabId: string, closing: boolean, generated: Generated
   if (closing && draft.beforeFirstEnter) return false
   if (heldInput.has(tabId)) return false
   const sent = renamesSent.get(tabId)
-  if (!closing && sent?.title === action.title && Date.now() - sent.at < 15_000) return false
-  renamesSent.set(tabId, { title: action.title, at: Date.now() })
+  if (sent?.title === action.title && sent.awaiting.has(action.title) && Date.now() - sent.at < 15_000) return closing
   // From here until its Enter, keys the person presses are held back, then passed on in order: typed into the command
   // they would become part of the name (or of a prompt sent with it).
   const held: string[] = []
@@ -6324,6 +6347,7 @@ function typeSessionRename(tabId: string, closing: boolean, generated: Generated
     if (!holding()) return
     if (!sameSessionRecipient(tabId, session, recipientId)) { cancelHeldInput(tabId, true); return }
     if (!valid()) { release(); return }
+    renameInPrompt.add(held)
     session.write(command, 'rename')
     scheduleHeldInput(held,() => {
       if (holding() && !sameSessionRecipient(tabId, session, recipientId)) { cancelHeldInput(tabId, true); return }
@@ -6332,7 +6356,14 @@ function typeSessionRename(tabId: string, closing: boolean, generated: Generated
         release()
         return
       }
-      if (holding()) { session.write('\r', 'rename'); draft.commandOpensNoDialog() }
+      if (holding()) {
+        session.write('\r', 'rename')
+        draft.commandOpensNoDialog()
+        const awaiting = sent?.awaiting ?? new Set<string>()
+        awaiting.delete(action.title)
+        awaiting.add(action.title)
+        renamesSent.set(tabId, { title: action.title, at: Date.now(), awaiting })
+      }
       release()
     }, 200)
   }, closing ? 300 : 0)
@@ -12286,7 +12317,9 @@ async function refreshSessionNames(): Promise<void> {
 async function flushSessionName(tabId: string): Promise<void> {
   await readSessionName(tabId)
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
-  if (!tab || nameSyncAction(tab, knownSessionName(tab)).kind !== 'rename' || !await sendSessionRename(tabId, true)) return
+  if (!tab || nameSyncAction(tab, knownSessionName(tab)).kind !== 'rename') return
+  const held = heldInput.get(tabId)
+  if ((!held || !renameInPrompt.has(held)) && !await sendSessionRename(tabId, true)) return
   const end = Date.now() + 4_000
   while (Date.now() < end) {
     await new Promise((resolve) => setTimeout(resolve, 250))
@@ -12303,7 +12336,7 @@ async function unloadSessionTab(tabId: string, update?: {
   target: UpdateSleepTarget
 }): Promise<DesktopState> {
   const requested = tabsState.tabs.find(tab => tab.id === tabId)
-  if (!update && requested && !requested.remote && !requested.tempReviewer && !requested.reviewer && requested.status !== 'dormant') cancelHeldInput(tabId)
+  if (!update && requested && !requested.remote && !requested.tempReviewer && !requested.reviewer && requested.status !== 'dormant') cancelInputBeforeClose(tabId)
   const transition = queueTabTransition(tabId, async (): Promise<DesktopState> => {
     update?.check(transition)
     const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
@@ -12319,7 +12352,7 @@ async function unloadSessionTab(tabId: string, update?: {
     }
     try {
       update?.check(transition)
-      if (!update) cancelHeldInput(tabId)
+      if (!update) cancelInputBeforeClose(tabId)
       const managed = managedTabs.get(tabId)
       if (managed) {
         // A closing rename types into the PTY. Keep renamePending for Resume instead during updates.
@@ -12473,7 +12506,7 @@ async function closeSessionTab(tabId: string, options: SessionCloseOptions = {})
 
 async function queueSessionClose(tabId: string, options: SessionCloseOptions, early?: () => Promise<ToolRelease> | undefined): Promise<DesktopState> {
   const preview = takeCloseSummary(tabId, options.summaryToken, options.sender)
-  cancelHeldInput(tabId)
+  cancelInputBeforeClose(tabId)
   // The running turn is only ended once the close goes ahead (below): a page can still refuse it (`beforeunload`).
   // Share the queue with restartSessionTab: closing a tab while its restart
   // is still in flight could otherwise stop the very session the restart is
@@ -12504,7 +12537,7 @@ async function queueSessionClose(tabId: string, options: SessionCloseOptions, ea
           }
         }
       }
-      cancelHeldInput(tabId)
+      cancelInputBeforeClose(tabId)
       await projectToolService?.stopBridge(tabId)
       const managed = managedTabs.get(tabId)
       const previewMatches = preview && managed?.session === preview.session && await matchesCloseSummarySession(preview).catch(() => false)
