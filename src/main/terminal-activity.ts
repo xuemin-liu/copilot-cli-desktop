@@ -173,7 +173,19 @@ function showsRunningTurn(rows: string[]): boolean {
 const overflowRow = /^↑ \d+ more lines?$/
 
 type Size = { cols: number; rows: number }
-const validSize = ({ cols, rows }: Size) => cols >= 2 && rows >= 1 && cols <= 512 && rows <= 256
+const maxRows = 256
+const validSize = ({ cols, rows }: Size) => cols >= 2 && rows >= 1 && cols <= 512 && rows <= maxRows
+
+// xterm 6.0.0 retains the largest height while the alternate buffer is
+// empty. Once active, it trims hidden rows on resize only if the capacity
+// exceeds the new height. Otherwise baseY can point past the visible rows
+// even after ED 2. One slot beyond every supported height is sufficient.
+function noteSkippedHeight(term: headless.Terminal, rows: number): void {
+  const lines = (term as unknown as {
+    _core: { _bufferService: { buffers: { alt: { lines: { length: number; maxLength: number } } } } }
+  })._core._bufferService.buffers.alt.lines
+  if (!lines.length && rows > lines.maxLength) lines.maxLength = Math.min(maxRows + 1, rows)
+}
 
 // ConPTY can redraw with home + text + erase-to-end on each line, without
 // clearing the display. Mark every cell in the passive copy so even a missed
@@ -283,7 +295,6 @@ export class TerminalActivity {
   constructor(private readonly cli: SessionCli, size: Size, private readonly changed: () => void) {
     this.term = new headless.Terminal({ ...(validSize(size) ? size : { cols: 80, rows: 24 }),
       allowProposedApi: true, scrollback: 0, convertEol: false, logLevel: 'off' })
-    if (!validSize(size)) this.suspend()
     let restoringNormal = false
     this.term.buffer.onBufferChange(buffer => {
       const restored = restoringNormal && buffer.type === 'normal'
@@ -351,6 +362,7 @@ export class TerminalActivity {
         return false
       })
     }
+    if (!validSize(size)) this.resize(size)
   }
 
   get activity(): ScreenActivity | null { return this.value }
@@ -602,11 +614,21 @@ export class TerminalActivity {
       if (this.term.buffer.active.type === 'alternate' && this.uncertainLayout.has('alternate')) this.invalidate('alternate')
       return false
     }
-    for (const id of [{ final: '@' }, { intermediates: ' ', final: 'A' }, { intermediates: "'", final: '}' }]) {
+    for (const id of [{ final: '@' }, { intermediates: ' ', final: 'A' }]) {
       this.term.parser.registerCsiHandler(id, shiftRight)
     }
-    for (const id of [{ final: 'P' }, { intermediates: ' ', final: '@' }, { intermediates: "'", final: '~' }]) {
+    for (const id of [{ final: 'P' }, { intermediates: ' ', final: '@' }]) {
       this.term.parser.registerCsiHandler(id, shiftLeft)
+    }
+    // DECIC and DECDC pass a pending wrap position to xterm unchanged.
+    // It takes the position modulo the backing width, which can differ
+    // from the visible width on the alternate screen even after ED 2.
+    for (const final of ['}', '~']) {
+      this.term.parser.registerCsiHandler({ intermediates: "'", final }, () => {
+        const buffer = this.term.buffer.active
+        if (buffer.type === 'alternate' && buffer.cursorX >= this.term.cols) this.invalidate('alternate')
+        return final === '}' ? shiftRight() : shiftLeft()
+      })
     }
     observeRecovery(this.term, () => {
       if (this.term.modes.insertMode) shiftRight()
@@ -669,7 +691,8 @@ export class TerminalActivity {
           // Keep parsing at the last bounded size while suspended. Only
           // the newest queued resize can start a fresh observation.
           this.pendingResizes--
-          if (validSize(next)) {
+          if (!validSize(next)) noteSkippedHeight(this.term, next.rows)
+          else {
             this.beforeResize(next)
             // Reflow updates saved rows in both buffers. On an incomplete
             // screen even the coverage markers can change those positions.

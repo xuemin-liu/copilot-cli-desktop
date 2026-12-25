@@ -355,6 +355,20 @@ for (const cols of [80, 200]) {
   }
 }
 
+for (const edit of ["\x1b[40'~", "\x1b[80'}"]) {
+  test('column edit at a pending alternate wrap cannot erase progress after ED 2: ' + edit.slice(2), async t => {
+    const { screen, resize, write, checkProgress } = pairedScreens(t)
+    await write('\x1b[?1049h')
+    resize(513)
+    resize(80)
+    const prompt = '\x1b[2;1H' + emptyBox.join('\r\n') + '\x1b[3;3H'
+    await write(redraw + prompt)
+    await expectState(screen, 'idle')
+    await write('\x1b[H' + working.padEnd(80) + edit + prompt)
+    await checkProgress(1)
+  })
+}
+
 for (const action of ['reflow', 'reverse wrap', 'progress after reflow']) {
   test('a visible repaint leaves wrap flags uncertain on ' + action, async t => {
     const { screen, resize, write, checkProgress } = pairedScreens(t)
@@ -435,6 +449,30 @@ for (const action of ['restore', 'grow']) {
       await write('\x1b[5A' + working + '\x1b[19;1H\x1b[K\x1b[26;1H' + emptyBox.join('\r\n') + '\x1b[27;3H')
       await checkProgress(25)
     }
+  })
+}
+
+for (const rows of [257, 1000]) {
+  test('alternate rows stay aligned after a skipped height of ' + rows + ' and growth following scroll', async t => {
+    const { screen, reference, resize, write } = pairedScreens(t)
+    const frame = redraw + emptyBox.join('\r\n') + '\x1b[2;3H'
+    resize(80, rows)
+    resize(80)
+    await write(frame)
+    await expectState(screen, 'idle')
+    resize(80, 20)
+    await write(frame)
+    await write('\x1b[?1049h' + frame + '\x1b[20;1H\r\n' + frame)
+    resize(80, 24)
+    await write(redraw + '\x1b[17;1H' + working + '\r\n' + emptyBox.join('\r\n') + '\x1b[19;3H')
+    await expectState(screen, 'working')
+    await write('\x1b[H\x1bM\x1b[16;1H\x1b[2M\x1b[17;3H')
+    await delay(150)
+    const buffer = reference.buffer.active
+    assert.equal(buffer.getLine(buffer.baseY + 15)?.translateToString(true), working)
+    assert.equal(screen.currentRows()?.[15], working)
+    assert.equal(screen.activity, 'working')
+    assert.equal(screen.composer, null)
   })
 }
 
