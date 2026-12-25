@@ -16,7 +16,7 @@ import type { GitResolveBarProps } from '../renderer/components/GitResolveBar.js
 import { GitSyncBar, pullBlocker, pushBlocker } from '../renderer/components/GitSyncBar.js'
 import type { GitSyncBarProps } from '../renderer/components/GitSyncBar.js'
 import { GitBranchList, upstreamLabel } from '../renderer/components/GitBranchList.js'
-import { GitWorktreeList, removeBlocker, worktreeFlags } from '../renderer/components/GitWorktreeList.js'
+import { GitWorktreeList, StorageReport, removeBlocker, worktreeFlags } from '../renderer/components/GitWorktreeList.js'
 import type { GitBranchListProps } from '../renderer/components/GitBranchList.js'
 import { GIT_PANEL_MIN_WIDTH, ProjectDock, SESSION_MIN_WIDTH, dockLayout } from '../renderer/components/ProjectDock.js'
 import type { GitBranchView, GitDiffView as GitDiff, GitProjectView, GitRepoSummary, GitWorktreeView } from './git-types.js'
@@ -562,6 +562,24 @@ test('Remove is offered only for a merged, unlocked, unused worktree that is not
   const busy = renderToStaticMarkup(<GitWorktreeList worktrees={[main, base]} error={null} sessions={sessions} onRemove={() => undefined} locked />)
   assert.match(busy, /disabled="" aria-label="Remove worktree desktop-done-abc123"/, 'everything is locked while a write runs')
   assert.doesNotMatch(renderToStaticMarkup(<GitWorktreeList worktrees={[main, base]} error={null} sessions={sessions} />), /git-worktree-remove/, 'without a handler nothing is offered')
+})
+
+test('storage preview is independent of removal eligibility and distinguishes incomplete and shared data', () => {
+  const row: GitWorktreeView = { path: '/wip', head: 'b'.repeat(40), branch: 'wip', detached: false, bare: false,
+    locked: null, prunable: null, main: false, current: false, merged: false, eligibility: { kind: 'blocked', reason: 'Local changes' } }
+  const worktrees = [{ ...row, main: true, path: '/main' }, row, { ...row, path: '/busy' }, { ...row, path: '/lock', locked: 'locked' }]
+  const html = renderToStaticMarkup(<GitWorktreeList storage={{ profileId: 'profile', repoId: 'repo-1' }} worktrees={worktrees}
+    error={null} sessions={[{ path: '/busy', title: 'Busy' }]} />)
+  assert.equal(html.match(/Inspect storage/g)?.length, 1)
+  assert.doesNotMatch(html, /Inspecting|Remove worktree/)
+  const report = renderToStaticMarkup(<StorageReport report={{ incomplete: true,
+    candidates: [{ path: 'node_modules', kind: 'dependencies', bytes: 42, hardLinkedBytes: 31, skippedLinks: 2 }],
+    excluded: [{ path: 'build', reason: 'No valid CACHEDIR.TAG.' }] }} />)
+  assert.match(report, /Inspection incomplete/)
+  assert.match(report, /42 B/)
+  assert.match(report, /31 B in hard-linked/)
+  assert.match(report, /Links skipped: 2/)
+  assert.match(report, /No valid CACHEDIR.TAG/)
 })
 
 test('worktree rows show GitHub merge evidence and refuse unverified removal', () => {

@@ -118,6 +118,8 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   gitDiscard: (profileId, repoId, entryIds, generation) => ipcRenderer.invoke('desktop:git-discard', profileId, repoId, entryIds, generation),
   gitBranches: (profileId, repoId) => ipcRenderer.invoke('desktop:git-branches', profileId, repoId),
   gitWorktrees: (profileId, repoId, priorityPath, request) => ipcRenderer.invoke('desktop:git-worktrees', profileId, repoId, priorityPath, request),
+  gitWorktreeStorage: (profileId, repoId, request, path, expected) => ipcRenderer.invoke('desktop:git-worktree-storage', profileId, repoId, request, path, expected),
+  gitWorktreeStorageCancel: (profileId, repoId, request) => ipcRenderer.invoke('desktop:git-worktree-storage-cancel', profileId, repoId, request),
   gitWorktreeRemove: (profileId, repoId, path, expected) => ipcRenderer.invoke('desktop:git-worktree-remove', profileId, repoId, path, expected),
   gitBranch: (profileId, repoId, action, name, expected) => ipcRenderer.invoke('desktop:git-branch', profileId, repoId, action, name, expected),
   gitCancel: (profileId, repoId) => ipcRenderer.invoke('desktop:git-cancel', profileId, repoId),
