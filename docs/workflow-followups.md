@@ -15,7 +15,13 @@ The existing review loop uses private Linux checkouts and the project’s review
 ### Known WSL review limitations
 
 - **Extra reviews on the same commit** ([#759](https://github.com/xuemin-liu/copilot-cli-desktop/issues/759)). The Linux reviewer counts up to 30 review attempts per PR, including the initial review. It does not enforce the three-continuation limit per head. A fourth marked author reply on the same commit can trigger more model calls and another findings comment without asking you to extend the allowance. Choose **End tracking** in Tasks before posting another marked reply if you want reviews to stop.
-- **Updates during a review** ([#760](https://github.com/xuemin-liu/copilot-cli-desktop/issues/760)). Desktop can accept an update while a Linux reviewer is still running. Wait for the review to finish in Tasks, then pause automatic work before choosing **Restart to update**. If an update interrupted a review, inspect the PR and the private checkout path shown in Tasks before retrying or cleaning up.
+- **Updates during a review** ([#760](https://github.com/xuemin-liu/copilot-cli-desktop/issues/760)). Desktop can accept an update while a Linux reviewer is still running. Wait for the review to finish in Tasks, then pause automatic work before choosing **Restart to update**.
+
+If Tasks shows **Review interrupted** after a restart, Desktop has already recorded the attempt, even if the reviewer posted nothing.
+
+1. Check the PR for a posted review and inspect any private Linux checkout shown in Tasks. Save any work you need before cleanup.
+2. Choose **End tracking** for the interrupted review. This releases the PR but keeps the record of the attempt.
+3. If you still need a review, wait for new input. For example, push a new commit or add a reply starting with `🤖 ` from the PR author's account. Resume automatic work if paused, then request the review again. Desktop refuses an unchanged head, base and set of marked replies.
 
 ## Enrolling a task
 
