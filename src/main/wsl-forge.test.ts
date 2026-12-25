@@ -9,6 +9,7 @@ import { repository } from './test/meeting-repository.js'
 import { linuxForge } from './wsl-forge.js'
 import { linuxGithubPages } from './pr-forge-evidence.js'
 import { LinuxReviewSeat } from './wsl-linux-review.js'
+import { meetingHeadChange } from './wsl-local-review.js'
 import { reviewerEnvironment } from './wsl-review-command.js'
 import { exactLinuxPost, linuxVerdict, validLinuxPull } from './wsl-verdict.js'
 import type { CodePin, PullCheck, WslRequest } from './wsl-protocol.js'
@@ -71,7 +72,7 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
   assert.equal(code.head, base)
   const turn = { kind: 'post', post: 'check', round: 1, snapshot: '', replies: '', changes: '+patch' } as const
   const reviewer = { id: 'seat', cli: 'copilot' } as const
-  async function review(pin: CodePin) {
+  async function review(pin: CodePin, hostHead?: string) {
     const script = [
       "const input = require('fs').readFileSync(0, 'utf8')",
       "const { context, changes } = JSON.parse(input.split('\\n').at(-2))",
@@ -86,7 +87,7 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
     ].join('\n')
     const seat = new LinuxReviewSeat(root, repo, async () => ({ cli: 'copilot', program: process.execPath, args: ['-e', script], env: {} }))
     t.after(() => seat.close())
-    const dir = await seat.request({ op: 'reviewer-open', code: pin, reviewer })
+    const dir = await seat.request({ op: 'reviewer-open', code: pin, reviewer, ...(hostHead ? { hostHead } : {}) })
     assert.ok(typeof dir === 'string')
     assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim(), pin.head)
     assert.equal(execFileSync('git', ['remote'], { cwd: dir, encoding: 'utf8' }), '')
@@ -158,6 +159,12 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
   git('remote', 'set-url', '--push', 'origin', url + '.git')
   git('switch', '--detach', '-q', base)
   base = await commit('other.txt', 'target-only')
+  // A replacement meeting seat still sees the original source, not the host commit.
+  const movedPin = await run({ op: 'code-pin' }) as CodePin
+  assert.equal(meetingHeadChange(code, movedPin, false), base)
+  assert.throws(() => meetingHeadChange(code, movedPin, true), /changed/)
+  assert.throws(() => meetingHeadChange(code, { ...movedPin, identity: 'other' }, false), /changed/)
+  await review(code, base)
   await assert.rejects(run(check))
   git('update-ref', 'refs/remotes/origin/main', base)
   git('update-ref', 'refs/remotes/origin/feat/task', head)

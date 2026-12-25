@@ -27,7 +27,7 @@ import { createContinuation, verifyContinuation, type SwitchDestination } from '
 import { WslMeeting, type WslHost } from './wsl-meeting.js'
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
 import { askLocalSharing, driveLinuxReviewer, LinuxReview, localReviewNeedsTools, selectionKey } from './wsl-local-review.js'
-import type { LinuxMeeting } from './wsl-local-review.js'
+import { meetingHeadChange, type LinuxMeeting } from './wsl-local-review.js'
 import type { CodePin, LinuxPull, PullCheck } from './wsl-protocol.js'
 import { localReviewGuards, WslReviewIntent } from './wsl-review-intent.js'
 import { watchQuestion, WSL_QUESTION_CLOSED } from './wsl-question.js'
@@ -7825,13 +7825,12 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
           postsReason = error instanceof Error ? error.message : 'Check Linux Git and repository trust.'
           if (request.requireCode || delivering) return postsReason
         }
-        const validate = async () => {
+        const validate = async (attaching = false) => {
           if (!meetingCurrent()) throw new Error('The WSL session ended.')
           if (!code) return
           const live = await read()
-          if (!meetingCurrent() || live.identity !== code.identity || live.head !== code.head || live.repository !== code.repository || live.actorId !== code.actorId) {
-            throw new Error('The Linux repository or revision changed. Start a new meeting.')
-          }
+          if (!meetingCurrent()) throw new Error('The WSL session ended.')
+          return meetingHeadChange(code, live, delivering || attaching)
         }
         if (target && sessionId && code?.repository) {
           prepared = { checkout: code, grant: { target, origin: code.repository, profileId: profile.id, sessionId, checkout: project } }
@@ -7862,7 +7861,7 @@ function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessio
         : 'Posts and patches only. Reviewers have no checkout. ' + (pin.postsReason ? pin.postsReason + ' ' : '')
       return scope + message
     },
-    validateUnattended: async () => pin.meeting?.validate(),
+    validateUnattended: async () => { await pin.meeting?.validate(true) },
     validateLocal: async (local, patch) => {
       if (!pin.local) throw new Error('Missing local review approval.')
       try { await pin.local.validate(local, patch) } catch (error) {
@@ -10221,7 +10220,7 @@ async function launchLinuxReviewer(group: MeetingReviewerGroup, seat: MeetingRev
   review: LinuxReview | LinuxMeeting, cancelled: () => boolean) {
   const local = 'code' in review ? undefined : review.attached(guestMailbox)
   const validate = () => 'code' in review ? review.validate() : review.validate(local!)
-  await validate()
+  const hostHead = await validate()
   if (!profile.wsl || cancelled()) throw new Error('The WSL review was cancelled.')
   const controller = new AbortController()
   const { signal } = controller
@@ -10255,7 +10254,7 @@ async function launchLinuxReviewer(group: MeetingReviewerGroup, seat: MeetingRev
   seat.stopLinux = () => stopping ??= close()
   const { model, reasoningEffort } = seat.cli === 'copilot' ? seat.launch : seat.config
   const reviewer = { id: seat.id, cli: seat.cli, ...(model ? { model } : {}), ...(reasoningEffort ? { reasoningEffort } : {}) }
-  const path = await client.call('code' in review ? { op: 'reviewer-open', code: review.code, reviewer }
+  const path = await client.call('code' in review ? { op: 'reviewer-open', code: review.code, reviewer, ...(hostHead ? { hostHead } : {}) }
     : { op: 'reviewer-open', pin: review.pin, local: local!, reviewer }, () => {
     if (cancelled() || signal.aborted) throw new Error('Linux reviewer startup cancelled.')
     sent = true

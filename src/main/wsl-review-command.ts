@@ -138,6 +138,7 @@ export async function runLinuxReview(command: ReviewCommand, cwd: string, turn: 
     ...(turn.mode ? ['For additional pinned source, instead of a final response return exactly READ followed by a space and a JSON array of up to 10 tracked paths, e.g. READ ["src/file.ts"]. Use ":" for a tree listing or ":log" for history. Append the receipt as usual.'] : []),
     ...(turn.mode === 'meeting' ? [
       turn.kind === 'vote' ? VOTE_EVIDENCE_RULE : EVIDENCE_RULE,
+      ...(turn.hostHead ? ['The host HEAD has moved. Your checkout and READ remain at context.head. Report that you cannot verify the new commit.'] : []),
       'Use source evidence. You cannot execute checks. Read the topic and earlier posts in transcript and compare patches by round. Report missing context.',
     ] : []),
     task, 'Return your review as plain text. Append the receipt below the data on a separate final line.',

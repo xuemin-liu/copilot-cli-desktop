@@ -45,9 +45,19 @@ export function checkLocalAttachment(patch: string, head: string, selection: str
   }
 }
 
+// A detached meeting can continue on its approved commit. An unattended
+// patch or delivery still depends on the host being at that exact revision.
+export function meetingHeadChange(code: CodePin, live: CodePin, requireSameHead: boolean) {
+  if (live.identity !== code.identity || live.repository !== code.repository || live.actorId !== code.actorId
+    || (requireSameHead && live.head !== code.head)) {
+    throw new Error('The Linux repository or revision changed. Start a new meeting.')
+  }
+  return live.head === code.head ? undefined : live.head
+}
+
 export interface LinuxMeeting {
   code: CodePin | null
-  validate(): Promise<void>
+  validate(attaching?: boolean): Promise<string | void>
 }
 
 export class LinuxReview {
@@ -127,13 +137,14 @@ export async function driveLinuxReviewer(mailbox: GuestMailbox, deps: GuestDeps,
       : await deps.material(meetingId, 'replies', kind === 'discussion' ? round : round - 1)
     if (replies === null) throw new Error('Missing review replies. Start a fresh round.')
     const validate = () => 'code' in review ? review.validate() : review.validate(local!, changes)
-    await validate()
+    const hostHead = await validate()
     const pending = () => active() && mailbox.given(guest.id) === delivery
       && ('code' in review || review.attached(mailbox).snapshot === local!.snapshot)
     if (!pending()) continue
     const reply = await run({ kind, round, post, replies, changes, snapshot: local?.snapshot ?? '',
       // Only seats that answered this round receive its discussion.
       ...(kind === 'discussion' ? { ownReview: previous } : {}),
+      ...(hostHead ? { hostHead } : {}),
       ...(delivery.deferral ? { deferral: true } : {}),
       ...(transcript ? { mode: 'meeting', transcript, earlierPatches, ...(changesRound ? { changesRound } : {}) } : {}) })
     if (!pending()) continue

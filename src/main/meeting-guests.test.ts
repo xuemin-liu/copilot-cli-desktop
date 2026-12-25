@@ -66,7 +66,13 @@ test('Linux follow-up posts include peer replies without discussion, even for a 
         : name === 'changes' ? ({ 1: '+first patch', 3: '+updated' } as Record<number, string>)[round] ?? null : null,
       turnCompleted: (_seat, item) => { if (item.kind === 'vote') controller.abort() },
     }
-    await driveLinuxReviewer(mailbox, deps, seat, { code: null, validate: async () => {} }, controller.signal, () => true, async turn => {
+    const original = 'a'.repeat(40)
+    let live = replacement ? 'b'.repeat(40) : original
+    const review = { code: { identity: 'repo', head: original }, validate: async () => live === original ? undefined : live }
+    await driveLinuxReviewer(mailbox, deps, seat, review, controller.signal, () => true, async turn => {
+      assert.equal(turn.hostHead, turn.round === 1 ? undefined : turn.round === 4 ? 'c'.repeat(40) : 'b'.repeat(40))
+      if (turn.round === 1) live = 'b'.repeat(40)
+      if (turn.round === 3) live = 'c'.repeat(40)
       assert.equal(turn.replies, turn.round === 1 ? '' : 'Peer objection ' + (turn.round - 1))
       assert.equal(!!turn.deferral, turn.round > 1)
       assert.equal(turn.transcript, 'Topic: limits\nOriginal plan')

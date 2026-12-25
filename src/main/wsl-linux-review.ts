@@ -87,7 +87,9 @@ export class LinuxReviewSeat {
       if (request.code) {
         const { identity, head, base } = request.code
         const live = await codePin(this.root, this.deps)
-        if (live.identity !== identity || !fullCommit(head) || (base === undefined ? head !== live.head : !fullCommit(base))) {
+        // Retry can reopen the original detached meeting commit after a host
+        // commit. Check the observed live tip, but pack only the approved pin.
+        if (live.identity !== identity || !fullCommit(head) || (base === undefined ? (request.hostHead ?? head) !== live.head : !fullCommit(base))) {
           throw new Error('The Linux checkout changed. Start again.')
         }
       }

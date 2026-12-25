@@ -55,6 +55,7 @@ export interface PullCheck {
 export const MAX_LINUX_REVIEW_STEPS = 12
 
 export interface LinuxReviewTurn {
+  hostHead?: string
   ownReview?: string
   transcript?: string
   changesRound?: number
@@ -142,7 +143,7 @@ export type WslRequest =
   | { op: 'meeting-changes'; localReview?: LocalReview }
   | { op: 'local-pin'; local: LocalReview }
   | { op: 'reviewer-open'; pin: LinuxReviewPin; local: LocalReview; reviewer: ReviewerEntry }
-  | { op: 'reviewer-open'; code: CodePin | null; reviewer: ReviewerEntry }
+  | { op: 'reviewer-open'; code: CodePin | null; reviewer: ReviewerEntry; hostHead?: string }
   | { op: 'code-pin'; target?: DeliveryTarget; beforePush?: CodePin }
   | { op: 'pull-check'; pull: LinuxPull; inspect?: boolean; metadata?: boolean; handoff?: boolean }
   | { op: 'pull-publish'; pull: LinuxPull; actor: string; body: string }

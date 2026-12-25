@@ -36,8 +36,8 @@ function mockProvider() {
       'set -o pipefail', 'read -r url base head fixed delivery < "$COPILOT_HOME/targets"',
       ...(delivery ? [
         run + 'start -Topic wsl-deliver-check -Reviewers -File "$COPILOT_HOME/plan"',
-        run + 'next | grep -F "Stub review"', run + 'propose-close -File "$COPILOT_HOME/plan"',
-        run + 'next | grep -i agreed',
+        reviewNext + ' | grep -F "Stub review"', run + 'propose-close -File "$COPILOT_HOME/plan"',
+        reviewNext + ' | grep -i agreed',
         'git switch -c feat/task "$delivery"', action + 'before-push',
         action + 'start -Pr "$url/pulls/13" -Head "$delivery" -Base "$base"',
       ] : [
@@ -61,8 +61,11 @@ function mockProvider() {
     ].join(' && ') : ['node "$COPILOT_DESKTOP_PR_TOOLS/pr-poll.mjs" --guide deliver-pr | grep -F "name: deliver-pr"',
       run + 'join', run + 'join', run + 'status', run + 'next | grep -F wsl-meeting-post',
       run + 'show -Name post -Round 1 | grep -F wsl-meeting-post', 'printf "%s\\n" wsl-meeting-reply | ' + run + 'reply'].join(' && ')
+    // The combined reviewer waits can exceed Bash's 30s default. Keep the
+    // host turn alive for the full PR/delivery check, including before-push.
+    const wait = delivery || pull ? { mode: 'sync', initial_wait: 120 } : {}
     return { role: 'assistant', content: null, tool_calls: [{ id: 'wsl-' + Date.now(), type: 'function',
-      function: { name: 'bash', arguments: JSON.stringify({ command, description: 'Check the disposable WSL meeting' }) } }] }
+      function: { name: 'bash', arguments: JSON.stringify({ command, ...wait, description: 'Check the disposable WSL meeting' }) } }] }
   } })
   model.listen(0, '127.0.0.1', () => console.log(model.address().port))
   process.stdin.resume().once('end', () => { model.closeAllConnections(); model.close() })
