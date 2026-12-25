@@ -6703,7 +6703,7 @@ function wslPromptReady(tabId: string, session: PtySession, phase: 'paste' | 'en
     && tabsState.tabs.find(tab => tab.id === tabId)?.status === 'running'
     && session.bracketedPaste && quoteTrust.get(session)?.blocked() === false && !sessionDialogMayBeOpen(tabId)
     && !draft.approvalPending && !draft.panelMayBeOpen && !draft.awaitingConversation && !draft.beforeFirstEnter
-    && session.screenActivity === 'idle'
+    && session.screenActivity === 'idle' && !session.copilotApprovalOutsidePrompt
     && (phase === 'enter' ? session.idleCopilotPrompt === 'draft'
       : session.idleCopilotPrompt === 'empty' && draft.empty && draft.quiet()
         && Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) >= MEETING_SETTLE_MS)
@@ -7350,7 +7350,17 @@ async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Pro
       forgetDesktopSendTurn(tabId)
     }
     if (status.end || status.takeover) broadcastState()
-  } else if (loop?.active && status?.idle) loop.idle(Date.now())
+  } else if (loop?.active && status) {
+    // An idle sample can predate a manual Enter, and a whole turn can
+    // finish between probes. Start the wait from the latest completion.
+    const latest = draft && wslPromptRecovery.get(draft)
+    const waiting = !status.idle || session?.screenActivity === 'working'
+      || (latest && !hasWslReceipts(latest, status.userMessages))
+    const before = loop.dueAt
+    if (waiting || (old && old.userMessages !== status.userMessages)) loop.dueAt = null
+    if (!waiting) loop.idle(Date.now())
+    if (loop.dueAt !== before) scheduleActivityBroadcast()
+  }
   if (!!old !== !!status || old?.mode !== status?.mode || old?.version !== status?.version) scheduleActivityBroadcast()
 }
 
@@ -7461,7 +7471,8 @@ function enableKeepGoing(tabId: string, options: { delaySeconds?: unknown; budge
     message: typeof options.message === 'string' ? options.message : '', assignment: reporting, now: Date.now() })
   keepGoingLoops.set(tabId, loop)
   // Only a session seen idle after a turn has one to continue; a fresh one is never nudged.
-  if ((tab.wslDistro ? promptRelay(tab)?.status?.idle : session.activity === 'idle') && !desktopSendTurns.has(tabId)) loop.idle(Date.now())
+  // WSL starts the timer on its next verified poll, never from a cached idle sample.
+  if (!tab.wslDistro && session.activity === 'idle' && !desktopSendTurns.has(tabId)) loop.idle(Date.now())
 }
 
 /** A task report reached the desktop: a loop on its assignment stops (keep going only; schedules end on the marker). */
@@ -17494,7 +17505,8 @@ function notePromptInput(tabId: string, input: string, dialogShown = sessionDial
     }
     return
   }
-  const empty = prompt.empty && !(track && input === '\r' && session?.copilotInputFrame?.empty === false)
+  const empty = prompt.empty && !(track && input === '\r'
+    && (prompt.mayHaveRecalled || session?.copilotInputFrame?.empty === false))
   // PromptDraft tracks edits and picker navigation. Recovery still requires a known
   // empty composer, and a nonempty submission must earn new log evidence.
   const editing = pending && pending.revision === prompt.revision

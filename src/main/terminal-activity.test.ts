@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { classifyScreen, TerminalActivity, type Composer } from './terminal-activity.js'
@@ -422,6 +423,27 @@ test('the composer reports a paste as each CLI shows it, taller than the rows th
     const text = (cli === 'copilot' ? 'first' : '') + rows.join('').replace(/\s+/g, '')
     assert.deepEqual(screen.composer, { state: 'text', text, cursorAtEnd: true }, cli)
   }
+})
+
+test('the Copilot cursor reaches the end in cells, including combined and wide characters', async t => {
+  for (const [text, end] of [['Check cafe\u0301', 12], ['Check café', 12], ['Check 界', 10], ['Check ⚠️', 10],
+    ['सभी परीक्षण रिपोर्ट की जाँच करें', 21], ['সব পরীক্ষার রিপোর্ট দেখুন', 17], ['ตรวจสอบรายงานการทดสอบทั้งหมด', 28]] as const) {
+    for (const x of [end - 1, end]) {
+      const frame = boxFrame(['❯ ' + text], 'Interactive · Manual Approval · @ files · # issues', [0, x])
+      const screen = await shownIn(t, 'copilot', frame)
+      assert.deepEqual(screen.composer, { state: 'text', text: text.replaceAll(' ', ''), cursorAtEnd: x === end })
+    }
+  }
+})
+
+test('the Copilot terminal starts with an already used Node buffer pool', () => {
+  // Force a nonzero offset for the first decoded trie, before the first
+  // import. The default pool sometimes masks this by starting a new slab.
+  execFileSync(process.execPath, ['--input-type=module', '-e', 'Buffer.poolSize = 1024 * 1024; ' +
+    'Buffer.allocUnsafe(65536).fill(0); Buffer.allocUnsafe(65536).fill(0); ' +
+    'const { TerminalActivity } = await import(process.argv[1]); ' +
+    'new TerminalActivity("copilot", { cols: 80, rows: 24 }, () => {}).dispose()',
+  new URL('./terminal-activity.js', import.meta.url).href], { windowsHide: true })
 })
 
 test('ConPTY repaints the entire old Copilot divider under a wrapped WSL emoji paste', async t => {

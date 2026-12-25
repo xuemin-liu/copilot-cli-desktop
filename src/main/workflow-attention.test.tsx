@@ -31,6 +31,18 @@ test('WSL toolbar and Needs you separate Linux prompts from a local conversation
   assert.match(form, /Save changes/)
 })
 
+test('WSL schedules explain uncertain character widths before saving the prompt', () => {
+  const form = (recipient: string, text: string) => renderToStaticMarkup(<ScheduleForm tabId="tab" recipient={recipient}
+    now={0} onDone={() => {}} onError={() => {}}
+    edit={{ id: 's', kind: 'every', everyMs: 600000, nextAt: 600000, sent: 0, revision: 'r', text, end: { kind: 'count', count: 1 } }} />)
+  const linux = 'wsl:' + 'a'.repeat(64)
+  for (const text of ['परीक्षण', 'পরীক্ষার', 'ทั้งหมด', '🇺🇸', '👍🏽', '1️⃣', 'cafe\u0301']) {
+    assert.match(form(linux, text), /leaves the prompt unsent/)
+    assert.doesNotMatch(form('local', text), /leaves the prompt unsent/)
+  }
+  assert.doesNotMatch(form(linux, 'Check CI'), /leaves the prompt unsent/)
+})
+
 test('scheduled prompt controls describe missed times and the result of discarding a handoff', () => {
   const form = renderToStaticMarkup(<ScheduleForm tabId={tab.id} now={0} onDone={() => {}} onError={() => {}} />)
   assert.match(form, /A one-time prompt more than two minutes late waits in Needs you\. Repeating prompts skip missed times\./)

@@ -212,7 +212,7 @@ export class PromptDraft {
       const prefix = text.slice(0, -1)
       // An Up taken as a dialog's or an approval's may have recalled a prompt instead, whatever the screen says now: its Enter
       // may send it.
-      const mayHaveRecalled = this.recallDepth > 0
+      const mayHaveRecalled = this.mayHaveRecalled
       // Keys that only move the caret leave the text unknown, but not an empty box: an Enter there sends nothing.
       const sentNothing = this.content === 'empty' && !prefix && !mayHaveRecalled
       this.content = 'empty'
@@ -338,6 +338,8 @@ export class PromptDraft {
   }
 
   get empty(): boolean { return this.content === 'empty' }
+  /** Up under a possible dialog can recall history even before the PTY echoes it. */
+  get mayHaveRecalled(): boolean { return this.recallDepth > 0 }
 
   /** It holds only a prompt recalled from history, with nothing the person wrote: Ctrl+C clears it and loses nothing. */
   get recalled(): boolean { return this.content === 'recalled' }

@@ -1,11 +1,12 @@
 import headless from '@xterm/headless'
-import { UnicodeGraphemesAddon } from '@xterm/addon-unicode-graphemes'
+import { UnicodeGraphemesAddon } from './copilot-unicode.js'
 import type { SessionCli } from './session-cli.js'
 import type { ScreenActivity } from './types.js'
 import { startupTrustPromptOnScreen } from './bundled-skills.js'
 import { isPassiveTerminalInput } from './session-task.js'
 
 const divider = /^[─━]{4,}$/
+const graphemes = new Intl.Segmenter()
 const interrupt = /\b(?:esc|ctrl\+c) (?:to )?(?:interrupt|stop)\b/i
 const menu = /\b(?:enter (?:to )?(?:select|confirm)|esc (?:to )?(?:cancel|back|close)|navigate · enter)\b/i
 const shortcuts = /\? for shortcuts/i
@@ -252,9 +253,7 @@ export class TerminalActivity {
       const current = screen.getLine(row), next = screen.getLine(row + 1)
       if (!current || !next || !body[index]?.trim() || !body[index + 1]?.trim()) return false
       if (next.isWrapped) return true
-      let last = this.term.cols - 1
-      while (last >= 0 && !current.getCell(last)?.getChars().trim()) last--
-      const used = last + (current.getCell(last)?.getWidth() ?? 1) - 2
+      const used = this.endColumn(current) - 2
       const available = this.term.cols - 5
       if (!spaces) return used >= available - 1
       let word = 0
@@ -352,6 +351,8 @@ export class TerminalActivity {
     body[0] = ' ' + body[0]!.slice(1)
     const last = body.findLastIndex(row => row.trim())
     if (last < 0) return null
+    const lastRow = top + 1 + last
+    const line = screen.getLine(screen.baseY + lastRow)
     return {
       state: 'text',
       // Copilot 1.0.105 shows only the tail at its height limit, without
@@ -359,8 +360,38 @@ export class TerminalActivity {
       ...(this.cli === 'copilot' && body.length === Math.max(3, Math.floor((this.term.rows - 4) / 2))
         ? { clipped: true as const } : {}),
       text: body.slice(overflowRow.test(first) ? 1 : 0).join('').replace(/\s+/g, ''),
-      cursorAtEnd: this.cursorHidden || (screen.cursorY === top + 1 + last && screen.cursorX >= body[last]!.trimEnd().length),
+      cursorAtEnd: this.cursorHidden || (screen.cursorY === lastRow && !!line && screen.cursorX >= this.endColumn(line)),
     }
+  }
+
+  /** The cursor and wrapping both use terminal columns, including wide and combined glyphs. */
+  private endColumn(line: headless.IBufferLine): number {
+    for (let x = line.length - 1; x >= 0; x--) {
+      const cell = line.getCell(x)
+      if (!cell?.getChars().trim()) continue
+      const end = x + cell.getWidth()
+      if (this.cli !== 'copilot') return end
+      // Copilot counts an Indic conjunct as one grapheme. The add-on's
+      // Unicode 15 tables can still split it across several narrow cells.
+      const text = line.translateToString(true, 0, end)
+      if (!/\p{M}/u.test(text)) return end
+      let column = 0, offset = 0, width = 0
+      for (const { segment } of graphemes.segment(text)) {
+        let span = 0
+        const next = offset + segment.length
+        while (column < end && offset < next) {
+          const part = line.getCell(column)
+          if (!part?.getChars()) return end
+          span = Math.max(span, part.getWidth())
+          offset += part.getChars().length
+          column += Math.max(1, part.getWidth())
+        }
+        if (offset !== next) return end
+        width += span
+      }
+      return column === end ? width : end
+    }
+    return 0
   }
 
   /** Whether the prompt row holds nothing but the CLI's own hint, told apart from typed text by its colour. */

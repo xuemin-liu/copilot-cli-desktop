@@ -27,6 +27,18 @@ export function detectApprovalPrompt(chunk: string): boolean {
   return APPROVAL_PATTERNS.some((pattern) => pattern.test(chunk))
 }
 
+/** Only for the transcript above a verified idle WSL composer. A phrase
+ * embedded in a declarative sentence can be quoted documentation. Preserve
+ * standalone questions, response hints, and every match in the controls. */
+export function approvalOutsideIdleComposer(outside: string, controls: string): boolean {
+  return detectApprovalPrompt(controls) || outside.split('\n').some(line => {
+    if (!detectApprovalPrompt(line)) return false
+    const quote = line.search(/\bdo you want to (?:proceed|continue|allow)\b/i)
+    if (quote < 0 || !/\p{L}/u.test(line.slice(0, quote)) || line.includes('?') || !line.trimEnd().endsWith('.')) return true
+    return detectApprovalPrompt(line.slice(0, quote) + line.slice(quote).replace(/^do you want to /i, ''))
+  })
+}
+
 const SESSION_ID_PATTERNS: readonly RegExp[] = [
   /\bsession[\s_-]?id\b\s*[:=]\s*([A-Za-z0-9._-]{4,64})(?=\s|\u001b)/i,
   /\bresume(?:\s+this\s+session)?\s+with\b[^\n]*--resume[= ]([A-Za-z0-9._-]{4,64})(?=\s|\u001b)/i,

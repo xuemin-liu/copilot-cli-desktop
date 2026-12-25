@@ -8,6 +8,11 @@ import { sendHeldPrompt } from '../held-prompt.js'
 
 const message = (error: unknown): string => error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '') : String(error)
 
+function WslPasteNotice({ text }: { text: string }): JSX.Element | null {
+  if (!/[\p{M}\p{Emoji_Modifier}\p{Regional_Indicator}\u200d]/u.test(text)) return null
+  return <p className="keep-going-note" role="status">If this text wraps, WSL may display some characters at a different width. Desktop leaves the prompt unsent if it can’t verify the paste. Check the terminal before sending it manually.</p>
+}
+
 /** Keep going and scheduled prompts for one Copilot session (docs/keep-going.md, docs/scheduled-prompts.md). */
 export function KeepGoingBar({ tab, loop, schedules, availability, storeError = null, now: fixedNow }: {
   tab: DesktopSessionTab
@@ -70,6 +75,7 @@ export function KeepGoingBar({ tab, loop, schedules, availability, storeError = 
       <button type="button" className="meeting-bar-button" aria-expanded={!!scheduling} disabled={!scheduling && scheduleReason !== null}
         title={scheduleReason ?? undefined} onClick={() => setScheduling(open => open ? false : 'new')}>Schedule a prompt…</button>
     </div>
+    {tab.wslDistro && !active && <WslPasteNotice text={extra} />}
     {reasons.map(reason => reason && reason !== storeError && <p className="keep-going-error" role="status" key={reason}>{reason}</p>)}
     {mine.length > 0 && <ul className="keep-going-schedules" aria-label="Scheduled prompts">
       {mine.map(schedule => <li key={schedule.id}>
@@ -145,6 +151,7 @@ export function ScheduleForm({ tabId, edit = null, recipient, now, blocked = nul
   return <form className="keep-going-form" onSubmit={submit} aria-label="Schedule a prompt" data-now={now}>
     {edit && <p className="keep-going-note">Editing schedule · {edit.sent} sent · Next run {new Date(edit.nextAt).toLocaleString()}</p>}
     <textarea value={text} maxLength={4_000} rows={3} required placeholder="What to send to the session" aria-label="Prompt to send" onChange={event => setText(event.target.value)} />
+    {recipient?.startsWith('wsl:') && <WslPasteNotice text={text} />}
     <div className="keep-going-row">
       <select value={when} onChange={event => setWhen(event.target.value as When)} aria-label="When">
         <option value="in">In</option>
