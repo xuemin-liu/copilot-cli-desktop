@@ -49,7 +49,7 @@ export interface GitProcessHooks {
 }
 
 const MAX_STDERR_BYTES = 64 * 1024
-/** Upper bound on waiting for a killed tree: taskkill's own 5 s limit plus a second for the pipes to close. */
+/** Upper bound on waiting for a killed tree: its own 5 s limit plus a second for the pipes to close. */
 const KILL_GRACE_MS = 6_000
 /** Drain the commit summary and hook diagnostics without waiting for background jobs to close inherited pipes. */
 const COMMIT_DRAIN_MS = 250

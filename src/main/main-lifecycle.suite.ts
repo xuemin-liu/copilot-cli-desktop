@@ -11168,12 +11168,13 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
     if(path==='users/assigner')return {id:7,login:'assigner'}
     if(path==='repos/owner/repo')return {default_branch:'main'}
     if(path.endsWith('/commits/main'))return {sha:head}
-    if(path.includes('issues?'))return [assigned?[{number:1}]:[]]
-    if(path.includes('/events?'))return [[{id:1,event:'assigned',actor:{id:7},assignee:{id:8},created_at:new Date().toISOString()}]]
-    if(path.endsWith('/issues/1')){
+    const issue=()=>{
       const previous=body;body='edited-untrusted-text'
-      return {state:'open',title:'untrusted-title',body:previous,assignees:[{id:8}]}
+      return {number:1,repository_url:'https://api.github.com/repos/owner/repo',updated_at:new Date().toISOString(),state:'open',title:'untrusted-title',body:previous,assignees:[{id:8}]}
     }
+    if(path.includes('issues?'))return [assigned?[issue()]:[]]
+    if(path.endsWith('/issues/1'))return issue()
+    if(path.includes('/events?'))return [[{id:1,event:'assigned',actor:{id:7},assignee:{id:8},created_at:new Date().toISOString()}]]
     throw new Error('Unexpected GitHub read')
   })
   if(cli==='codex'){

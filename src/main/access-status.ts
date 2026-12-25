@@ -1,9 +1,6 @@
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
+import { runProbe } from './background-exec.js'
 import { windowsSystemExecutable } from './resolve-copilot.js'
 import { PERMISSION_PRESET_INFO, permissionCompatibilityWarning, type PermissionPreset } from './permission-presets.js'
-
-const execFileAsync = promisify(execFile)
 
 export type ElevationStatus = 'standard-user' | 'administrator' | 'unknown'
 
@@ -26,7 +23,8 @@ async function detectElevation(): Promise<ElevationStatus> {
     return typeof process.getuid === 'function' && process.getuid() === 0 ? 'administrator' : 'standard-user'
   }
   try {
-    const { stdout } = await execFileAsync(windowsSystemExecutable('whoami.exe'), ['/groups', '/fo', 'csv', '/nh'], {
+    const { stdout } = await runProbe(windowsSystemExecutable('whoami.exe'), ['/groups', '/fo', 'csv', '/nh'], {
+      env: process.env,
       windowsHide: true,
       timeout: 3_000,
     })
