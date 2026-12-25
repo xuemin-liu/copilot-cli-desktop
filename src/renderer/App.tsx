@@ -34,6 +34,7 @@ import { OTHER_CLI_UPDATES, OTHER_CLIS, otherCliLaunchKey, sessionCliLabel, type
 import { emptyCliQuotasState, type CliQuotasState } from '../main/cli-quota-types.js'
 import { isSideChatOtherCli, otherCliSideChatWarning } from '../main/side-chat.js'
 import { isShortcutModifier, isWindows } from './platform.js'
+import { WslFiles } from './components/WslFiles.js'
 import { WslPicker } from './components/WslPicker.js'
 import { workspaceLabel, type WslDistribution } from '../main/wsl-location.js'
 import { tabShortcutOwner } from './tab-shortcuts.js'
@@ -131,6 +132,7 @@ export function App(): JSX.Element {
     void window.copilotDesktop.refreshCliQuotas?.(cli).then((next) => { if (next) setCliQuotas(next) }).catch(() => {})
   }, [])
   const [inputDialog, setInputDialog] = useState<InputDialog | null>(null)
+  const [fileTarget, setFileTarget] = useState<import('../main/wsl-attachments.js').FileTarget | null>(null)
   const pickingImport = useRef(false)
   const [importNotice, setImportNotice] = useState<string | null>(null)
   const [switchSourceId, setSwitchSourceId] = useState<string | null>(null)
@@ -255,7 +257,7 @@ export function App(): JSX.Element {
     window.addEventListener(TERMINAL_PULL_PREVIEW_MODAL, changed)
     return () => window.removeEventListener(TERMINAL_PULL_PREVIEW_MODAL, changed)
   }, [])
-  const otherModalOpen = Boolean(packTab) || inputDialog !== null || history !== null || closeConfirm !== null || switchSourceId !== null || pullPreviewTab !== null
+  const otherModalOpen = Boolean(packTab) || fileTarget !== null || inputDialog !== null || history !== null || closeConfirm !== null || switchSourceId !== null || pullPreviewTab !== null
   /** A main-window dialog is open: the session and Settings shortcuts wait until it closes. The close dialog's ref is set
    * as it opens, before the render that updates `anyModalOpenRef`. */
   const shortcutsBlocked = useCallback(() => anyModalOpenRef.current || closeConfirmRef.current !== null, [])
@@ -714,6 +716,11 @@ export function App(): JSX.Element {
         ...(newSessionStart?.options ?? {}),
         ...(inputDialog.sharedOverrides === null ? {} : { sharedOverrides: inputDialog.sharedOverrides }),
         ...(inputDialog.cli !== 'copilot' ? { cli: inputDialog.cli } : {}),
+      }
+      if (inputDialog.attachments && newSessionProfile?.wsl) {
+        setInputDialog(null)
+        setFileTarget({ profileId: newSessionProfile.id, title: value || null, options })
+        return
       }
       finish(inputDialog.attachments
         ? window.copilotDesktop.createTabWithAttachments(value || null, options)
@@ -1247,7 +1254,7 @@ export function App(): JSX.Element {
                   current?.kind === 'add-workspace' && current.mode === 'wsl' && !current.pending
                     ? { ...current, distro, value, error: null } : current)} />
             )}
-            {inputDialog.kind === 'new-session' && newSessionDefault !== null && !inputDialog.attachments && (
+            {inputDialog.kind === 'new-session' && newSessionDefault !== null && (!inputDialog.attachments || newSessionProfile?.wsl) && (
               <>
                 <label htmlFor="new-session-cli">Run</label>
                 <select id="new-session-cli" name="cli" disabled={inputDialog.pending} value={inputDialog.cli}
@@ -1340,7 +1347,7 @@ export function App(): JSX.Element {
             )}
             {inputDialog.kind === 'new-session' && newSessionProfile?.wsl && <p className="fork-hint">
               {workspaceLabel(newSessionProfile)}<br />{sessionClis === null ? 'Checking Linux CLIs…'
-                : 'Uses Linux sign-in and CLI settings. Attachments are unavailable. Select the WSL badge to see which toolbar features you can use.'}
+                : 'Uses Linux sign-in and CLI settings. Select Attach files at the prompt to insert Linux paths.'}
               {newSessionWslWorktree && <><br />Desktop creates the worktree and its branch, <code>{worktreeNamePrefix(inputDialog.value.trim() || newSessionProfile.name)}-…</code>,
                 in Linux next to the repository, and the session starts there as a tab of this workspace. A large repository can take a while.
                 Desktop does not remove the worktree.</>}
@@ -1372,6 +1379,7 @@ export function App(): JSX.Element {
           </form>
         </div>
       )}
+      {fileTarget && <WslFiles target={fileTarget} close={() => setFileTarget(null)} />}
       </ImportedSessions>
     </div>
   )

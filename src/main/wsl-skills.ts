@@ -78,6 +78,14 @@ async function installGuide(skillsDir: string, name: PrWorkflowSkillName, source
   return true
 }
 
+export const bundledGuideHash = (bundle: WslSkillBundle, name: PrWorkflowSkillName) => hash(bundle.files[guide(name)]!)
+
+/** What a guide in this CLI's Linux home holds now. Null when it is missing, linked or not this user's own file. */
+export async function installedGuideHash(cli: SessionCli, name: PrWorkflowSkillName, env = process.env, home = homedir()): Promise<string | null> {
+  const text = await regular(join(cliSkillsLocations(cli, env, home).skillsDir, name, 'SKILL.md')).catch(() => null)
+  return text === null ? null : hash(text)
+}
+
 // Workspaces have independent workers. A Linux abstract socket is an exclusive lock which the
 // kernel releases on exit, including a killed worker. It has no filesystem entry or stale PID.
 async function lockHome(skillsDir: string): Promise<() => void> {
