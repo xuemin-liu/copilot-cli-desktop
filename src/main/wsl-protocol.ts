@@ -183,6 +183,8 @@ export type WslRequest =
   | { op: 'reviewer-close' }
   | { op: 'review-revision'; deliveryBranch?: string; meeting?: boolean }
   | { op: 'clis' }
+  | { op: 'usage'; cursor: import('./wsl-usage.js').UsageCursor | null }
+  | { op: 'quota'; cli: 'copilot' | 'codex'; check?: string }
   | { op: 'switch-read'; source: LinuxSwitchSource }
   | { op: 'switch-create'; source: LinuxSwitchSource; revision: string; destination: SwitchDestination; existingId?: string }
   | { op: 'import-skills'; skills: PersonalSkill[]; explicitOnly: boolean }
@@ -239,6 +241,8 @@ interface Responses {
   'reviewer-close': null
   'review-revision': WslRevision | { problem: ReviewProblem }
   clis: SessionCliChoice[]
+  usage: import('./wsl-usage.js').UsagePage | null
+  quota: import('./wsl-linux-quota.js').LinuxQuota | null
   'switch-read': { revision: string; transfer: SessionTransfer }
   'switch-create': { id: string; verified: boolean }
   'import-skills': CopyResult[]

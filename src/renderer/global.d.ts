@@ -177,6 +177,8 @@ export interface CopilotDesktopBridge {
   continueWslSession(filter: DesktopSessionQuery): Promise<DesktopState>
   openDesktopSession(id: string, collectionId?: string | null): Promise<DesktopState>
   saveSessionSummary(id: string, summary: string): Promise<void>
+  reopenSession(): Promise<void>
+  onReopenSessionRequest(listener: () => void): () => void
   onSessionHistoryRequest(listener: () => void): () => void
   /** The View menu picked a sidebar grouping or order. */
   onSidebarViewRequest(listener: (change: Partial<SidebarView>) => void): () => void
@@ -305,7 +307,7 @@ export interface CopilotDesktopBridge {
   retryResolution(): Promise<DesktopState>
   installCopilot(): Promise<DesktopState>
   getCliQuotas(): Promise<import('../main/cli-quota-types.js').CliQuotasState>
-  refreshCliQuotas(cli?: SessionCli | null): Promise<import('../main/cli-quota-types.js').CliQuotasState>
+  refreshCliQuotas(cli?: SessionCli | null, guid?: string): Promise<import('../main/cli-quota-types.js').CliQuotasState>
   onCliQuotasChanged(listener: (state: import('../main/cli-quota-types.js').CliQuotasState) => void): () => void
   onStateChanged(listener: (state: DesktopState) => void): () => void
   onTabOutput(listener: (payload: TabOutputPayload) => void): () => void
@@ -363,7 +365,7 @@ export interface CopilotDesktopSettingsBridge {
   exportUsage(): Promise<boolean>
   restoreUsage(): Promise<boolean>
   getCliQuotas(): Promise<import('../main/cli-quota-types.js').CliQuotasState>
-  refreshCliQuotas(cli?: SessionCli | null): Promise<import('../main/cli-quota-types.js').CliQuotasState>
+  refreshCliQuotas(cli?: SessionCli | null, guid?: string): Promise<import('../main/cli-quota-types.js').CliQuotasState>
   onCliQuotasChanged(listener: (state: import('../main/cli-quota-types.js').CliQuotasState) => void): () => void
   get(): Promise<DesktopSettingsSnapshot>
   measureLocalStorage(): Promise<import('../main/local-storage.js').LocalStorageResult>

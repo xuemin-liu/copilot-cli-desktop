@@ -200,6 +200,12 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   continueWslSession: (filter) => ipcRenderer.invoke('desktop:continue-wsl-session', filter),
   openDesktopSession: (id, collectionId) => ipcRenderer.invoke('desktop:open-desktop-session', id, collectionId),
   saveSessionSummary: (id, summary) => ipcRenderer.invoke('desktop:save-session-summary', id, summary),
+  reopenSession: () => ipcRenderer.invoke('desktop:reopen-session'),
+  onReopenSessionRequest: (listener) => {
+    const handler = () => listener()
+    ipcRenderer.on('desktop:reopen-session-request', handler)
+    return () => ipcRenderer.removeListener('desktop:reopen-session-request', handler)
+  },
   onSessionHistoryRequest: (listener) => {
     const handler = () => listener()
     ipcRenderer.on('desktop:session-history-request', handler)
@@ -295,7 +301,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   retryResolution: () => ipcRenderer.invoke('desktop:retry-resolution'),
   installCopilot: () => ipcRenderer.invoke('desktop:install-copilot'),
   getCliQuotas: () => ipcRenderer.invoke('desktop:cli-quotas'),
-  refreshCliQuotas: (cli) => ipcRenderer.invoke('desktop:refresh-cli-quotas', cli ?? null),
+  refreshCliQuotas: (cli, guid) => ipcRenderer.invoke('desktop:refresh-cli-quotas', cli ?? null, guid),
   onCliQuotasChanged: (listener) => {
     const handler = (_event, state) => listener(state)
     ipcRenderer.on('desktop:cli-quotas-changed', handler)

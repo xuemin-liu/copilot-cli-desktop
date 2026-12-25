@@ -9,7 +9,10 @@ import { WslRecovery } from './wsl-recovery.js'
 import { realpathSync } from 'node:fs'
 import { mkdtemp, opendir, realpath, rmdir, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { copilotSessionRoot } from './session-fork.js'
+import { readUsagePage } from './wsl-usage.js'
+import { linuxQuota } from './wsl-linux-quota.js'
 import { readFileView } from './file-view.js'
 import { proveWslFile } from './wsl-file-copy.js'
 import { listWorkspaceFolder, workspaceFolderEntry } from './workspace-folder.js'
@@ -383,6 +386,10 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
         {op:'pull-check',pull:request.pull,inspect:true}, async()=>false, meter).catch(()=>null)
       return { ...meter, check }
     }
+    case 'usage':
+      try { return readUsagePage(join(dirname(copilotSessionRoot(process.env)), 'session-store.db'), request.cursor) }
+      catch { return null }
+    case 'quota': return linuxQuota(request.cli, request.check).catch(() => null)
     case 'code-pin':
     case 'pull-check':
     case 'pull-publish': {

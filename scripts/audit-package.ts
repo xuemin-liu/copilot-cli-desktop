@@ -75,7 +75,7 @@ const executables = applicationExecutables()
 if (executables.length === 0) throw new Error(`No application executable was found in ${unpackedRoot}`)
 
 const archiveEntries = listPackage(asarPath, { isPack: false })
-for (const name of ['background-exec-host', 'background-exec-worker', 'background-exec-git', 'git-process', 'piped-process', 'piped-process-host']) {
+for (const name of ['background-exec-host', 'background-exec-worker', 'background-exec-git', 'git-process', 'piped-process', 'piped-process-host', 'windows-pty', 'windows-pty-host']) {
   if (!archiveEntries.some(entry => entry.replaceAll('\\', '/') === `/dist/src/main/${name}.js`)) {
     throw new Error('Packaged application is missing ' + name)
   }

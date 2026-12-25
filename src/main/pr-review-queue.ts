@@ -86,6 +86,10 @@ export class PrReviewQueue {
     } catch { /* No queue yet, or an unreadable one: nothing is enabled. */ }
   }
   views(): Record<string, QueueState> { return structuredClone(this.state) }
+  discoveryError(profileId: string): string | null {
+    const state = this.state[profileId]
+    return state?.enabled ? state.lastError : null
+  }
   /** Whether any project's queue reviews this repository's new PRs. Only meaningful after `load`. */
   reviews(repository: string): boolean {
     return Object.entries(this.state).some(([id, state]) => state.enabled && state.repository === repository.toLowerCase() && this.host.exists?.(id) !== false)

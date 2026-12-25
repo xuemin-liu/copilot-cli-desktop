@@ -48,6 +48,34 @@ function mockPty(): PtyLike & { data(text: string): void; exit(): void; writes: 
     write(text) { this.writes.push(text) }, resize() {}, kill() { this.kills++ }, dispose() { this.disposed++ } }
 }
 
+test('a slow terminal starts with its latest size and its replacement waits for close', async () => {
+  const sizes: number[][] = []
+  let built!: () => void, reaped!: () => void
+  const launching = new Promise<void>(resolve => { built = resolve })
+  const closed = new Promise<void>(resolve => { reaped = resolve })
+  let launches = 0
+  const manager = new ToolTerminals(async () => {
+    launches++
+    await launching
+    return { ...mockPty(), closed, resize(cols, rows) { sizes.push([cols, rows]) } }
+  })
+  const start = () => manager.start('p', 't', 'local', {}, '.', {})
+  const started = start()
+  manager.resize('p', 't', 96, 34)
+  manager.resize('p', 't', 120, 36)
+  built()
+  await started
+  assert.deepEqual(sizes, [[120, 36]])
+  manager.close('p', 't')
+  const next = start()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(launches, 1)
+  reaped()
+  await next
+  assert.equal(launches, 2)
+  manager.dispose()
+})
+
 test('background lifecycle distinguishes transport failure from explicit close and cancelled startup', async () => {
   const ended: boolean[] = [], pty = mockPty()
   let spawn: () => Promise<PtyLike> = async () => { throw new Error('SSH unavailable') }

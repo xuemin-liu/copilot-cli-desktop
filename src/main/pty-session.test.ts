@@ -52,6 +52,24 @@ function fakeSpawnPty(pty: FakePty): SpawnPtyFn {
   return () => pty
 }
 
+test('a discarded restart preparation acquires no observer and process cleanup outlives tab listeners', async () => {
+  const pty = new FakePty()
+  let holds = 0
+  const prepare = () => new PtySession({
+    file: 'test', cwd: tmpdir(), args: [], spawnPty: fakeSpawnPty(pty),
+    onProcessStarted: () => { holds++; return () => { holds-- } },
+  })
+  prepare()
+  const session = prepare()
+  assert.equal(holds, 0)
+  await session.start()
+  assert.equal(holds, 1)
+  session.removeAllListeners()
+  pty.emit('exit', { exitCode: 0 })
+  await session.stop()
+  assert.equal(holds, 0)
+})
+
 test('interactive reviewer trust requires the live exact folder and one-time choice before any other input', async t => {
   const cwd = join(tmpdir(), 'private review', 'checkout')
   const frame = (path: string, selected = true) => [
@@ -373,6 +391,26 @@ test('initial no-lock delivery requires a deterministic untouched launch and fre
     await writeFile(join(root, a, 'inuse.12.lock'), '')
     assert.equal((await (await create()).prepareMeetingDelivery(a))(), false, 'multiple owners of the initial session are not a startup fallback')
   } finally { await Promise.all(sessions.map(session => session.stop())); await rm(home, { recursive: true, force: true }) }
+})
+
+test('concurrent stops join the cancellation of an in-flight terminal launch', async () => {
+  let release!: () => void
+  const gone = new Promise<void>(resolve => { release = resolve })
+  const session = new PtySession({ file: 'shell', args: [], cwd: '.', spawnPty: async (_, __, options) => {
+    await gone
+    options.signal!.throwIfAborted()
+    return new FakePty()
+  } })
+  const start = assert.rejects(session.start(), /abort/i)
+  const stop = session.stop()
+  assert.equal(session.stop(), stop)
+  let finished = false
+  void stop.then(() => { finished = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(finished, false)
+  release()
+  await Promise.all([stop, start])
+  assert.equal(session.status, 'completed')
 })
 
 test('closing a session aborts a pending worktree preparation before a PTY starts', async () => {

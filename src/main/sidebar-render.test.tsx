@@ -91,8 +91,9 @@ test('sidebar distinguishes an open process, active work, idle, and approval', (
 test('compact navigation honors saved ordering and workspace grouping', () => {
   const storageDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
   let group = 'list'
+  let order = 'last-updated'
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
-    getItem: (key: string) => key === 'sidebar-group-mode' ? group : key === 'sidebar-order-mode' ? 'last-updated' : null,
+    getItem: (key: string) => key === 'sidebar-group-mode' ? group : key === 'sidebar-order-mode' ? order : null,
   } })
   try {
     const profiles: WorkspaceProfile[] = ['one', 'two'].map((id) => ({
@@ -120,6 +121,15 @@ test('compact navigation honors saved ordering and workspace grouping', () => {
     assert.match(grouped, /aria-label="1: Middle/)
     assert.match(grouped, /aria-label="2: Older/)
     assert.match(grouped, /aria-label="3: Newest/)
+    order = 'manual'
+    const manualGrouped = renderAccess(profiles, older, true, tabs)
+    assert.match(manualGrouped, /aria-label="1: Older/)
+    assert.match(manualGrouped, /aria-label="2: Middle/)
+    group = 'list'
+    const manualList = renderAccess(profiles, older, true, tabs)
+    assert.match(manualList, /aria-label="1: Older/)
+    assert.match(manualList, /aria-label="2: Newest/)
+    assert.match(manualList, /aria-label="3: Middle/)
   } finally {
     if (storageDescriptor) Object.defineProperty(globalThis, 'localStorage', storageDescriptor)
     else Reflect.deleteProperty(globalThis, 'localStorage')

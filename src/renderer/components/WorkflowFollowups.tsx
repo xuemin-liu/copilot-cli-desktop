@@ -67,7 +67,7 @@ export function ReviewPrForm({ profiles = [], activeProfileId, defaults }: {
   </details>
 }
 
-export function TaskFollowups({taskId,grant,projectId,createdAt,projectDefault,posts=[]}:{taskId:string;grant?:FollowupGrant|undefined;projectId?:string;createdAt?:number|undefined;projectDefault?:FollowupDefault|undefined;posts?:readonly PrPostView[]}):JSX.Element {
+export function TaskFollowups({linux=false,taskId,grant,projectId,createdAt,projectDefault,posts=[]}:{linux?:boolean;taskId:string;grant?:FollowupGrant|undefined;projectId?:string;createdAt?:number|undefined;projectDefault?:FollowupDefault|undefined;posts?:readonly PrPostView[]}):JSX.Element {
   const [url,setUrl]=useState(''),[reviewers,setReviewers]=useState(''),[checks,setChecks]=useState(false)
   const [completeOnMerge,setCompleteOnMerge]=useState(false)
   const [role,setRole]=useState<'follow-up'|'author'>('follow-up'),[existing,setExisting]=useState(false)
@@ -101,6 +101,7 @@ export function TaskFollowups({taskId,grant,projectId,createdAt,projectDefault,p
       <fieldset><legend>What should happen on new feedback?</legend>
         <label><input type="radio" name={`role-${taskId}`} checked={role==='follow-up'} onChange={()=>setRole('follow-up')} />Continue this task (follow-ups)</label>
         <label><input type="radio" name={`role-${taskId}`} checked={role==='author'} onChange={()=>setRole('author')} />Fix review feedback (fix loop)</label>
+        {linux && <p>In WSL the fix loop asks for your permission before pushing or posting replies. Check the PR, thread and Linux GitHub account before you agree.</p>}
       </fieldset>
       {eligible&&<button disabled={pending} type="button" onClick={()=>{if(!url.startsWith(`https://github.com/${projectDefault.repository}/pull/`))setUrl('');setReviewers(projectDefault.reviewers.map(actor=>actor.login).join(', '));setChecks(projectDefault.failedChecks);setCompleteOnMerge(projectDefault.completeOnMerge)}}>Use project defaults for this task</button>}
       <label>PR URL<input required type="url" value={url} onChange={event=>setUrl(event.target.value)} placeholder={`https://github.com/${projectDefault?.repository??'owner/repo'}/pull/123`} /></label>
@@ -110,7 +111,9 @@ export function TaskFollowups({taskId,grant,projectId,createdAt,projectDefault,p
       <label><input type="checkbox" checked={completeOnMerge} onChange={event=>setCompleteOnMerge(event.target.checked)} />Mark this task complete when this PR is verified merged</label>
       {projectId&&role==='follow-up'&&<button disabled={pending} type="button" onClick={()=>run(()=>window.copilotDesktop.saveFollowupDefault(projectId,url,reviewers.split(/[\s,]+/).filter(Boolean),checks,completeOnMerge))}>Save these settings for future tasks</button>}
       {role==='author'
-        ?<p>The fix loop continues this task's session on new review feedback, with this session's own tool permissions: they govern its edits, commits and pushes. Unlike follow-ups, it may also post replies on this PR, only through Desktop, which checks the PR, the thread and your GitHub account first; replies start with 🤖. It ends when you confirm an approval of the PR's current head, or when the PR is merged or closed. Limits: three continuations per PR head, thirty in all (you can allow more), thirty minutes per turn. Tool approvals still apply; model costs are not capped. Keep Desktop and the session running.</p>
+        ?<p>The fix loop continues this session on new review feedback using its current permissions. {linux
+          ? 'The Linux session handles replies after you approve them.'
+          : 'Replies go only through Desktop, which checks the PR, thread and GitHub account first.'} Replies start with 🤖. The loop ends when you confirm approval of the current head or the PR is merged or closed. It allows three continuations per head, thirty in all (you can allow more), and thirty minutes per turn. Tool approvals still apply and model costs are uncapped. Keep Desktop and the session running.</p>
         :<p>Uses this task’s current local session and permissions. Only new feedback is accepted. Limits: three continuations per PR head, ten total, ten minutes per turn, shared project slots configured in Automation. Tool approvals still apply; unmeasured model costs are not capped. Keep Desktop and the session running.</p>}
       <button disabled={pending} type="submit">{role==='author'?'Start the fix loop for this task':'Enable follow-ups for this task'}</button>
     </form>}

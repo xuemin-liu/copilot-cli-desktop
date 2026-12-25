@@ -33,6 +33,8 @@ test('a WSL task opens an existing tab and offers Linux recovery after close',as
   const tab={id:'open-tab',lastSessionId:task.sessionId,workspaceProfileId:task.projectId,wslDistro:'Ubuntu',cliVersion:'1.0.105'} as import('./types.js').DesktopSessionTab
   const open=renderToStaticMarkup(<WorkflowTasks tasks={store.list()} tabs={[tab]} />)
   assert.match(open,/Open session/)
+  assert.match(open,/permission before pushing or posting replies/)
+  assert.doesNotMatch(open,/only through Desktop/)
   assert.doesNotMatch(open,/original WSL project/)
   const closed=renderToStaticMarkup(<WorkflowTasks tasks={store.list()} />)
   assert.doesNotMatch(closed,/Open session|Open it from History/)
@@ -161,6 +163,7 @@ test('untrusted artifact destinations and earlier report references remain visib
 test('a fix loop shows its consent, a pending approval, a spent budget and an unsettled reply', () => {
   const form=renderToStaticMarkup(<TaskFollowups taskId="t" />)
   assert.match(form,/Fix review feedback \(fix loop\)/)
+  assert.doesNotMatch(form,/permission before pushing or posting replies/)
   const grant={id:'11111111-1111-4111-8111-111111111111',taskId:'t',sessionId:'s',projectId:'p',scopeRevision:1,permissionKey:'a'.repeat(64),repository:'owner/repo',number:5,
     reviewers:[{id:7,login:'reviewer'}],failedChecks:false,enabled:true,activatedAt:0,seen:{},head:'a'.repeat(40),headCounts:{},total:4,health:'approval-pending' as const,checks:'absent' as const,
     role:'author' as const,marker:'🤖 ',accountId:42,limit:30,approval:{kind:'review' as const,head:'a'.repeat(40),base:'b'.repeat(40),ref:'9',at:1}}

@@ -116,7 +116,7 @@ export interface SidebarProps {
   activeTabId: string | null
   peekTabId?: string | null
   cliQuotas?: CliQuotasState
-  onRefreshCliQuota?: (cli: SessionCli) => void
+  onRefreshCliQuota?: (cli: SessionCli, guid?: string) => void
   canOpenTab: boolean
   canOpenWslTab?: boolean
   collapsed: boolean
@@ -139,6 +139,7 @@ export interface SidebarProps {
   onResumePicker: () => void
   onOpenRecent?: (opener: HTMLElement | null) => void
   onOpenHistory: () => void
+  onReopenSession?: () => void
   onConnectRemote: () => void
   onOpenSettings: () => void
 }
@@ -182,6 +183,7 @@ export function Sidebar({
   onResumePicker,
   onOpenRecent,
   onOpenHistory,
+  onReopenSession,
   onConnectRemote,
   onOpenSettings,
 }: SidebarProps): JSX.Element {
@@ -372,6 +374,7 @@ export function Sidebar({
     { label: 'Fan out into sessions', icon: '⫶', title: 'Start the same task in several sessions, each in its own worktree', disabled: noProject, run: onFanOut },
     { label: 'Resume a session', icon: '☰', title: 'Resume a Copilot session', disabled: noProject, run: onResumePicker },
     ...(onOpenRecent ? [{ label: 'Recent open sessions', icon: '↹', title: 'Recent open sessions (Ctrl+Tab)', run: () => onOpenRecent(moreButton.current) }] : []),
+    ...(onReopenSession ? [{ label: 'Reopen last closed session', icon: '\u21b6', run: onReopenSession }] : []),
     { label: 'Session history', icon: '◷', title: 'Find a closed session by its prompts and reopen it (Ctrl+Shift+H)', run: onOpenHistory },
     { label: 'Connect to remote', icon: '⇄', title: 'Connect to a remote Copilot session', disabled: noProject, run: onConnectRemote },
   ]
@@ -411,7 +414,7 @@ export function Sidebar({
     if (!cliQuotas?.enabled) return undefined
     const currentMs = Date.now()
     let earliestResetMs: number | null = null
-    for (const snap of Object.values(cliQuotas.snapshots)) {
+    for (const snap of [...Object.values(cliQuotas.snapshots), ...(cliQuotas.wsl?.map(q => q.snapshot) ?? [])]) {
       if (snap.provisional) continue
       for (const win of snap.windows) {
         if (!win.resetsAt || win.unlimited || win.disabled || win.usedPercent === null || win.usedPercent < CLI_QUOTA_WARN_PERCENT) continue
@@ -460,9 +463,12 @@ export function Sidebar({
       ? `Meeting ${meeting.id} · ${hosting ? 'host' : seat && meeting.waitingFor.includes(seat.tabId) ? 'reviewing' : 'reviewer'}${seat?.role ? ` as ${seat.role}` : ''} · round ${meeting.round}${meeting.stage === 'paused' ? ' · paused' : ''}`
       : null
     const cliLabel = tab.cli ? sessionCliLabel(tab.cli) : null
-    const quotaEligible = Boolean(cliQuotas?.enabled && usesHostCliQuota(tab))
+    const linux = tab.wslDistro && !tab.remote && !tab.reviewer && !tab.tempReviewer
+      ? cliQuotas?.wsl?.find(entry => entry.tabIds.includes(tab.id) && entry.snapshot.cli === (tab.cli ?? 'copilot') && entry.name === tab.wslDistro)
+      : undefined
+    const quotaEligible = Boolean(cliQuotas?.enabled && (linux || usesHostCliQuota(tab)))
     const tabCli: SessionCli = tab.cli ?? 'copilot'
-    const quotaSnapshot = quotaEligible ? cliQuotas?.snapshots[tabCli] : undefined
+    const quotaSnapshot = quotaEligible ? (tab.wslDistro ? linux?.snapshot : cliQuotas?.snapshots[tabCli]) : undefined
     const quotaNow = Math.max(now, Date.now())
     const quotaAlert = quotaEligible && tab.status !== 'crashed'
       ? evaluateCliQuotaSeverity(quotaSnapshot, quotaNow)
@@ -500,16 +506,16 @@ export function Sidebar({
       </div>
     )
     const tabQuotaSnapshot = quotaSnapshot
-      ? applyTabQuotaDiagnostic(quotaSnapshot, cliQuotas?.tabDiagnostics?.[tab.id])
+      ? linux?.snapshot ?? applyTabQuotaDiagnostic(quotaSnapshot, cliQuotas?.tabDiagnostics?.[tab.id])
       : undefined
     const quotaRegion = tabQuotaSnapshot ? (
       <div className="sidebar-session-quota-region">
         <SessionQuotaDetails
           snapshot={tabQuotaSnapshot}
-          refreshing={cliQuotas?.refreshing[tabCli] === true}
+          refreshing={linux?.refreshing ?? cliQuotas?.refreshing[tabCli] === true}
           nowMs={now}
           compact
-          onRefresh={onRefreshCliQuota ? () => onRefreshCliQuota(tabCli) : undefined}
+          onRefresh={onRefreshCliQuota ? () => onRefreshCliQuota(tabCli, linux?.guid) : undefined}
         />
       </div>
     ) : null

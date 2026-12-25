@@ -87,7 +87,7 @@ export function WorkflowTasks({ tasks, error, notice, followups=[],prPosts=[],de
         })()}
         <button type="button" onClick={() => finish(task.id, 'completed')}>Mark complete</button>
         <button type="button" title={task.reviewOnly ? 'Stop this review and monitoring' : 'End task tracking; the CLI session keeps running'} onClick={() => finish(task.id, 'cancelled')}>End tracking</button>
-        {!task.reviewOnly && <TaskFollowups taskId={task.id} projectId={task.projectId} createdAt={task.createdAt} projectDefault={defaults.find(value=>value.projectId===task.projectId)} grant={followups.find(g=>g.taskId===task.id)} posts={prPosts} />}
+        {!task.reviewOnly && <TaskFollowups linux={!!linux} taskId={task.id} projectId={task.projectId} createdAt={task.createdAt} projectDefault={defaults.find(value=>value.projectId===task.projectId)} grant={followups.find(g=>g.taskId===task.id)} posts={prPosts} />}
       </>}
       {['completed','cancelled'].includes(task.outcome)&&<button type="button" title="Deletes only this local task record; sessions, files, worktrees and handoff evidence are kept" onClick={()=>{if(window.confirm(`Delete local task history for "${task.title}"? Its request copy and report history will be removed. Sessions, files, worktrees and handoff evidence are kept.`))finish(task.id,'delete')}}>Delete task history</button>}
     </li>})}</ul>

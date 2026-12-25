@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
+import { readUsagePage } from './wsl-usage.js'
 import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync, readdirSync, readFileSync, copyFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -29,6 +30,20 @@ async function fixture(action: (f: { root: string; home: string; path: string; s
   try { await action({ root, home, path, source, ledger, request, shutdown }) }
   finally { try { ledger.close() } catch {} try { source.close() } catch {} rmSync(root, { recursive: true, force: true }) }
 }
+
+test('Linux requests never absorb same-ID host shutdown residuals or inherit a host fork association', () =>
+  fixture(async ({ ledger, home, request, shutdown, source }) => {
+    request('2026-08-26T00:00:00Z')
+    const page = readUsagePage(join(home, 'session-store.db'), null)
+    ledger.importWsl({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555' }, null, page)
+    source.exec('DELETE FROM assistant_usage_events')
+    shutdown('2026-08-27T00:00:00Z', 100)
+    await ledger.collect(home)
+    assert.equal(ledger.report('2026-08', 'all', 'UTC').totals.input, 100)
+    ledger.associate(SESSION, true)
+    assert.equal(ledger.report('2026-08', 'app').totals.input, 0)
+    assert.equal(ledger.report('2026-08').totals.input, 50)
+  }))
 
 test('imports a live WAL store, separates gross input, and rescans without duplicates', () => fixture(async ({ ledger, home, request }) => {
   request(); await ledger.collect(home); await ledger.collect(home)
@@ -161,6 +176,39 @@ test('failed backup validation rolls back the entire merge', () => fixture(async
   db.close()
   assert.throws(() => ledger.restoreFrom(backup))
   assert.equal(ledger.report('2026-09').models[0]?.requests, 1)
+}))
+
+test('a backup with incomplete distribution metadata is rejected before it can break the month', () => fixture(async ({ ledger, root, home, request }) => {
+  request(); await ledger.collect(home)
+  for (const [index, distribution] of [{ name: 'Ubuntu' }, null, { name: 'Ubuntu', guid: 7 }].entries()) {
+    const backup = join(root, `bad-distribution-${index}.sqlite`); ledger.exportTo(backup)
+    const db = new DatabaseSync(backup)
+    const sample = JSON.parse(String(db.prepare('SELECT payload FROM samples').get()!.payload)) as Record<string, unknown>
+    db.prepare('INSERT INTO samples VALUES (?,?)').run('bad', JSON.stringify({ ...sample, key: 'bad', distribution }))
+    db.close()
+    assert.throws(() => ledger.restoreFrom(backup), /Invalid backup usage record/)
+  }
+  assert.equal(ledger.report('2026-09').models[0]?.requests, 1)
+}))
+
+test('recovering a damaged ledger from a backup with incomplete distribution metadata keeps the month readable', () => fixture(async ({ ledger, root, home, request, path }) => {
+  request(); await ledger.collect(home)
+  const backup = join(root, 'recovery-distribution.sqlite'); ledger.exportTo(backup)
+  const db = new DatabaseSync(backup)
+  const sample = JSON.parse(String(db.prepare('SELECT payload FROM samples').get()!.payload)) as Record<string, unknown>
+  db.prepare('INSERT INTO samples VALUES (?,?)').run('bad', JSON.stringify({ ...sample, key: 'bad', session: 'unlabelled', distribution: { name: 'Ubuntu' } }))
+  db.close(); ledger.close()
+  for (const suffix of ['-wal', '-shm']) rmSync(path + suffix, { force: true })
+  writeFileSync(path, 'damaged')
+  recoverUsageDatabase(path, backup)
+  for (let i = 0; i < 2; i++) {
+    const reopened = new UsageLedger(path)
+    try {
+      const report = reopened.report('2026-09')
+      assert.equal(report.models[0]?.requests, 2)
+      assert.ok(report.sessions.some(session => session.name === 'unlabelled'))
+    } finally { reopened.close() }
+  }
 }))
 
 test('a full destination disk leaves previously committed usage intact', () => fixture(async ({ ledger, home, request, source }) => {
