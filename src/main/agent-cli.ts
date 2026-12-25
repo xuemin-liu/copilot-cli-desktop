@@ -478,7 +478,7 @@ export async function claudeSessionSelection(sessionId: string, env: NodeJS.Proc
  * The selection in a transcript, or in its end when it is not `whole`. It is `settled` when an earlier part could not
  * change it: the last turn is there from its start, and the effort and model are known.
  */
-function claudeSelectionIn(
+export function claudeSelectionIn(
   transcript: string, whole: boolean, sessionId: string, env: NodeJS.ProcessEnv,
 ): { selection: ClaudeSessionSelection; settled: boolean } {
   const selection: ClaudeSessionSelection = { ...NO_CLAUDE_SELECTION }

@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { cleanCloseSummary, extractCloseSummaryContext, generateCloseSummary, generateSessionTitle } from './session-close-summary.js'
+import { readTitleContext } from './session-summary-history.js'
 import { ownsDiscoveredCloseSummary, storedId } from './session-close-summary-owner.js'
 import { codexOwnerIds } from './codex-rollout.js'
 import { checkSourceOwner } from './switch-history.js'
@@ -53,6 +54,57 @@ test('Claude uses the native model record and ignores tool content and other con
   assert.deepEqual(extractCloseSummaryContext('claude', claude, claude, id), {
     model: 'claude-model', local: {}, messages: [{ role: 'user', text: 'Check the fixtures.' }, { role: 'assistant', text: 'One fixture needs updating.' }],
   })
+})
+
+test('Claude titles ignore command records and stay local across a model switch until the next reply', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'claude-title-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const project = join(home, 'projects', 'workspace')
+  await mkdir(project, { recursive: true })
+  const env = { CLAUDE_CONFIG_DIR: home }
+  const signal = AbortSignal.timeout(5_000)
+  const file = join(project, id + '.jsonl')
+  const user = (content: string) => ({ type: 'user', sessionId: id, message: { role: 'user', content } })
+  const reply = (model: string) => ({ type: 'assistant', sessionId: id, message: { role: 'assistant', model, content: 'Done' } })
+  const output = '<local-command-stdout>Set model to `Sonnet 5.5` for this session only</local-command-stdout>'
+  const controls = [
+    user('<command-name>/effort</command-name>'), user('<local-command-stdout>Set effort level to low</local-command-stdout>'),
+    user('<bash-stdout>On branch main nothing to commit</bash-stdout>'), user('<system-reminder>System context</system-reminder>'),
+    user('<task-notification>Background task completed</task-notification>'),
+    { ...user('This session is being continued'), isCompactSummary: true },
+  ]
+  const read = () => readTitleContext('claude', id, env, signal)
+  await writeFile(file, jsonl(...controls))
+  assert.equal((await read())?.local.request, undefined)
+  const task = 'Fix the login redirect loop'
+  const history = jsonl(...controls, user(task), reply('claude-opus-4-8'))
+  await writeFile(file, history)
+  assert.equal((await read())?.model, 'claude-opus-4-8')
+  for (const change of [
+    jsonl(user('<command-name>/model</command-name><command-args>sonnet</command-args>'), user(output)),
+    jsonl({ type: 'system', sessionId: id, subtype: 'local_command', content: output, commandRun: { command: 'model', args: 'sonnet' } }),
+  ]) {
+    await writeFile(file, history + change)
+    const context = await read()
+    assert.deepEqual(context?.messages, [{ role: 'user', text: task }, { role: 'assistant', text: 'Done' }])
+    assert.equal(context?.model, null)
+    const launch = { command: 'unused', prefixArgs: [], cwd: home, env, version: '1.0' }
+    assert.equal(await generateSessionTitle('claude', id, launch, signal), 'Fix login redirect')
+    await writeFile(file, history + change + jsonl(user('Check again'), reply('claude-sonnet-5-5')))
+    assert.equal((await read())?.model, 'claude-sonnet-5-5')
+  }
+})
+
+test('Copilot title context excludes nested messages and models', () => {
+  const log = jsonl(
+    { type: 'session.start', data: { sessionId: id, selectedModel: 'main-model' } },
+    { type: 'user.message', data: { agentId: 'other', content: 'Child goal' } },
+    { type: 'assistant.message', data: { detachedFromSpawningParentSessionId: id, model: 'child-model', content: 'Child text' } },
+    { type: 'user.message', data: { content: 'Real goal' } },
+  )
+  const context = extractCloseSummaryContext('copilot', log, log, id, true)
+  assert.deepEqual(context?.messages, [{ role: 'user', text: 'Real goal' }])
+  assert.equal(context?.model, 'main-model')
 })
 
 test('the preview is redacted before clipping and fits the archive without splitting emoji', () => {
@@ -779,6 +831,8 @@ test('Claude sends a conversation only to the selected model after verifying its
   const request = JSON.parse(requests[0]!.body)
   assert.equal(request.model, 'claude-model')
   assert.match(request.message.content[0].text, /Sensitive fixture text/)
+  assert.equal(await generateSessionTitle('claude', id, launch('clear'), signal), 'A verified summary')
+  assert.equal(JSON.parse(requests[1]!.body).model, 'claude-model')
 })
 
 test('cancelling a close summary during the help check ends what the CLI started too', async t => {

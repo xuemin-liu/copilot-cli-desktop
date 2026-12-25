@@ -2,10 +2,11 @@
 import { lstat, open } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { antigravityDataRoot, codexSessionRollouts } from './agent-cli.js'
+import { antigravityDataRoot, claudeSelectionIn, codexSessionRollouts } from './agent-cli.js'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
 import { normalizeSessionSummary } from './desktop-session-catalog.js'
 import { antigravitySteps, transcriptPath } from './session-transcript.js'
+import { messageOf, nestedCopilotRecord } from './session-transfer.js'
 import { localSessionTitle } from './session-title.js'
 import { MAX_SESSION_SUMMARY } from './session-name.js'
 import type { CloseSummaryResult } from './session-close-summary.js'
@@ -118,7 +119,8 @@ export function extractCloseSummaryContext(cli: ModelSummaryCli, head: string, t
     const event = parse(line)
     if (cli === 'copilot') {
       const data = row(event.data)
-      if (data.parentToolCallId || event.parentToolCallId || event.agentId) continue
+      if (forTitle ? nestedCopilotRecord(event) || event.isMeta || event.isSidechain
+        : data.parentToolCallId || event.parentToolCallId || event.agentId) continue
       if (event.type === 'session.start' || event.type === 'session.resume') {
         if (typeof data.selectedModel === 'string') model = modelId(data.selectedModel)
       } else if (event.type === 'session.model_change' || event.type === 'session.model_changed') {
@@ -129,6 +131,10 @@ export function extractCloseSummaryContext(cli: ModelSummaryCli, head: string, t
         if (data.model) model = modelId(data.model)
         if (typeof data.content === 'string') add('assistant', data.content)
       }
+    } else if (forTitle) {
+      // Claude also writes command output and compaction summaries as user records.
+      const message = messageOf(cli, event, sessionId)
+      if (message) add(message.role, message.text)
     } else {
       if (event.isSidechain || event.isMeta || event.sessionId !== sessionId) continue
       const message = row(event.message)
@@ -371,6 +377,11 @@ export async function readModelContext(cli: ModelSummaryCli, sessionId: string, 
   if (!log) return null
   const context = extractCloseSummaryContext(cli, log.head, log.tail, sessionId, forTitle)
   if (!context) return null
+  if (forTitle && cli === 'claude') {
+    // Use the same snapshot as the title. A /model change clears askedModel until the
+    // next ordinary reply confirms the new choice, so that interval stays local.
+    context.model = modelId(claudeSelectionIn(log.tail, !log.truncated, sessionId, env).selection.askedModel)
+  }
   if ((forTitle || cli === 'copilot') && log.truncated) {
     const headEnd = log.head.lastIndexOf('\n')
     const complete = headEnd >= 0 ? log.head.slice(0, headEnd) : ''

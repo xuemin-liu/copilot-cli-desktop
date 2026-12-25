@@ -3,6 +3,7 @@ import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { SessionTitleButton } from '../renderer/components/SessionTitleButton.js'
 import type { DesktopSessionTab } from './types.js'
+import { nameSyncAction, renameCommand } from './session-name-sync.js'
 import { localSessionTitle, modelSessionTitle, validSessionTitle } from './session-title.js'
 
 test('local session names skip introductions, commands and private tokens', () => {
@@ -23,6 +24,14 @@ test('a generated title is a single short line, never a truncated explanation', 
   for (const text of ['', '   ', '---', 'Title:\nLogin', 'Fix\nLogin', 'Fix the Login Loop', 'Fix [REDACTED]',
     'a'.repeat(41), 'x\u202Ey', 'Token=secret', '/rename test', 'x\x1by']) assert.equal(modelSessionTitle(text), null, text)
   assert.equal(validSessionTitle({ text: 'unexpected' }), false)
+})
+
+test('a generated title matches the name Copilot confirms after normalizing spaces', () => {
+  const title = modelSessionTitle('Login\u00a0\u2002Redirects')!
+  assert.equal(title, 'Login Redirects')
+  const name = renameCommand(title)!.slice('/rename '.length)
+  const tab = { title, renamePending: true, remote: false, lastSessionId: 'id' }
+  assert.deepEqual(nameSyncAction(tab, { name, userNamed: true }), { kind: 'confirmed' })
 })
 
 test('session title button describes the applicable route and excludes special tabs', () => {

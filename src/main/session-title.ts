@@ -14,7 +14,7 @@ export function validSessionTitle(value: unknown): value is string {
 export function modelSessionTitle(raw: string): string | null {
   if (/[\r\n\u2028\u2029]/.test(raw.trim())) return null
   const title = raw.trim().replace(/^title:[ \t]*/i, '').replace(/^["“'‘\x60]+|["”'’\x60.]+$/g, '').trim()
-  return validSessionTitle(title) ? title.replace(/ +/g, ' ') : null
+  return validSessionTitle(title) ? title.replace(/\s+/g, ' ') : null
 }
 
 /** Input is a redacted user excerpt, never terminal output, tool results or the reply. */
