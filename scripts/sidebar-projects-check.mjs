@@ -270,8 +270,12 @@ if (!process.versions.electron) {
         { ...codex, id: 'codex-version', cliVersion: '1.1.0' },
         { ...codex, id: 'codex-fanout', fanOutLabel: 'fan-out · long task name' },
       ]
-      await ui(`window.setAttentionTabs(${JSON.stringify(worktreeTabs)})`)
-      await until(`document.querySelectorAll('.sidebar-session-activity .session-worktree-chip').length === ${worktreeTabs.length}`, 'Codex worktree sessions')
+      const working = { ...codex, activity: 'working', activityDetail: { kind: 'tools', since: Date.now() - 130_000,
+        tools: [{ title: 'Running command', detail: null }, { title: 'Viewing', detail: 'styles.css' }] } }
+      const tabs = [...worktreeTabs, { ...working, id: 'codex-plain', worktree: null },
+        { ...working, id: 'codex-short', worktree: { ...codex.worktree, branch: 'main' } }]
+      await ui(`window.setAttentionTabs(${JSON.stringify(tabs)})`)
+      await until(`document.querySelectorAll('.sidebar-session-activity').length === ${tabs.length}`, 'Codex sidebar sessions')
       const originalSize = window.getContentSize()
 
       // At the app's 280px sidebar and the narrow window's 224px one, the header keeps its label and
@@ -306,22 +310,28 @@ if (!process.versions.electron) {
             const rect = element.getBoundingClientRect();
             return rect.left >= bounds.left - 0.5 && rect.right <= bounds.right + 0.5 && rect.height > 0;
           };
-          const probe = branch.cloneNode(false);
-          probe.textContent = '⎇ …';
-          probe.style.cssText = 'position:absolute; visibility:hidden; width:max-content; min-width:0; max-width:none';
-          row.append(probe);
-          const minimum = probe.getBoundingClientRect().width;
-          probe.remove();
-          return { text: row.textContent, cliFits: fits(cli) && cli.scrollWidth <= cli.clientWidth,
-            branchFits: fits(branch) && branch.getBoundingClientRect().width >= minimum,
+          let branchFits = true;
+          if (branch) {
+            const probe = branch.cloneNode(false);
+            probe.textContent = branch.textContent === '⎇ main' ? '⎇ main' : '⎇ …';
+            probe.style.cssText = 'position:absolute; visibility:hidden; width:max-content; min-width:0; max-width:none';
+            row.append(probe);
+            branchFits = fits(branch) && branch.getBoundingClientRect().width >= probe.getBoundingClientRect().width;
+            probe.remove();
+          }
+          return { text: row.textContent, branch: branch?.textContent ?? null, branchFits,
+            cliFits: fits(cli) && cli.scrollWidth <= cli.clientWidth,
             statusHidden: getComputedStyle(row.parentElement.querySelector('.sidebar-session-status')).display === 'none' };
         })`)
         for (const expected of ['Thinking', 'ABCD host', 'CLI changed', 'fan-out']) {
           assert.ok(badges.some(badge => badge.text.includes(expected)), `rendered ${expected}`)
         }
+        const workingBadges = badges.filter(badge => badge.text.includes('Running command'))
+        assert.deepEqual(workingBadges.map(badge => badge.branch), [null, '⎇ main'])
+        assert.equal(badges.filter(badge => badge.branch === '⎇ ' + branch).length, worktreeTabs.length)
         for (const badge of badges) {
-          assert.ok(badge.text.includes('Codex CLI') && badge.text.includes('⎇ ' + branch) && badge.cliFits && badge.branchFits,
-            `CLI and worktree badges fit the ${width} sidebar: ${JSON.stringify(badge)}`)
+          assert.ok(badge.text.includes('Codex CLI') && badge.cliFits && badge.branchFits,
+            `Session badges fit the ${width} sidebar: ${JSON.stringify(badge)}`)
           assert.equal(badge.statusHidden, width === '224px')
         }
         await ui('document.querySelector(".sidebar-session").scrollIntoView({block:"nearest"})')

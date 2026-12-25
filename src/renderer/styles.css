@@ -525,13 +525,14 @@ button:disabled {
   text-overflow: ellipsis;
 }
 
-.sidebar-session-activity .session-activity-detail { flex-shrink: 3; }
+/* Activity uses only the space left by the badges, regardless of how long the tool names are. */
+.sidebar-session-activity .session-activity-detail { flex: 1 1 0; }
+.sidebar-session-activity .session-cli-chip { flex-shrink: 0; }
 .sidebar-session-activity .session-fanout-chip { flex-shrink: 2; }
 
 /* Keep the CLI and branch together ahead of optional labels, even if their padding alone fills the row. */
 .sidebar-session-activity:has(.session-worktree-chip) .session-cli-chip {
   order: -2;
-  flex-shrink: 0;
   max-width: calc(100% - 4em - 6px);
 }
 
