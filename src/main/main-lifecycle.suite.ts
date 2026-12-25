@@ -6695,8 +6695,11 @@ test('history rename yields to typed and confirmed Copilot renames but allows a 
   h.createTestWindow()
   const tab = (await h.createMain()).tabs[0]!
   const file = join(directory, 'session-state', tab.lastSessionId!, 'workspace.yaml')
+  // Multiple saves can share one filesystem timestamp on Windows.
+  const stamp = new Date(Date.now() + 1000)
   const confirm = async (title: string) => {
     await writeFile(file, 'name: ' + title + '\nuser_named: true\n')
+    await utimes(file, stamp, stamp)
     await h.refreshNames()
     assert.equal((await h.request('desktop:get-state')).tabs[0]!.title, title)
   }
@@ -6942,6 +6945,47 @@ for (const during of [true, false]) {
       await confirm(name)
       await h.refreshNames()
       assert.equal((await h.request('desktop:get-state')).tabs[0]!.title, 'Repair login')
+    }
+    await pause(2_200)
+    await h.refreshNames()
+    await waitFor(() => spawn.written, writes => writes.length >= keys.length + 2, 'new name submitted')
+    assert.deepEqual(spawn.written, [...keys, '/rename Repair login', '\r'])
+  }))
+}
+
+for (const refreshed of [false, true]) {
+  const timing = refreshed ? 'after a metadata update' : 'on first read'
+  test('history rename ignores a saved name older than the submitted commands ' + timing, async () => fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    profile.defaultResumeMode = 'new'
+    h.createTestWindow()
+    const tab = (await h.createMain()).tabs[0]!
+    const spawn = h.spawns[0]!
+    const id = tab.lastSessionId!
+    const root = join(directory, 'session-state', id)
+    await mkdir(root, { recursive: true })
+    const save = async (name: string, count: number, modified: number) => {
+      const file = join(root, 'workspace.yaml')
+      await writeFile(file, 'name: ' + name + '\nuser_named: true\nsummary_count: ' + count + '\n')
+      await utimes(file, new Date(modified), new Date(modified))
+    }
+    await save('Alpha', 0, Date.now() - 30_000)
+    if (refreshed) {
+      await h.refreshNames()
+      await save('Alpha', 1, Date.now() - 15_000)
+    }
+    spawn.emitData('> \r\n <- open sidebar | / commands\r\n')
+    const keys = ['/rename Beta', '\r', '/rename Alpha', '\r']
+    for (const key of keys) await h.request('desktop:write-tab', tab.id, key)
+    h.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Repair login' }))
+    assert.equal(await h.request('desktop:rename-from-history', tab.id), null)
+    const stamp = Date.now() + 1000
+    for (const [index, name] of ['Beta', 'Alpha'].entries()) {
+      await save(name, 1, stamp + index * 1000)
+      await h.refreshNames()
+      const current = (await h.request('desktop:get-state')).tabs[0]!
+      assert.equal(current.title, 'Repair login')
+      assert.equal(current.renamePending, true)
     }
     await pause(2_200)
     await h.refreshNames()

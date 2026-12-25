@@ -6138,7 +6138,9 @@ function renameSessionTab(tabId: string, title: string, generated?: GeneratedRen
   persistProfileTabs()
   broadcastState()
   refreshMenus()
-  if (sync) observe(syncSessionName(tabId), 'Could not rename the Copilot session')
+  // Generation just refreshed the name. Starting another background read
+  // here can race the first confirmation after the click.
+  if (sync) observe(generated ? applySessionName(tabId) : syncSessionName(tabId), 'Could not rename the Copilot session')
   return snapshot()
 }
 
@@ -6164,14 +6166,15 @@ const otherCliInput = new Map<string, { session: PtySession; draft: PromptDraft;
 const skillProvisioningFailed = new Map<SessionCli, string>()
 const copilotNames = new Map<string, { sessionId: string; mtimeMs: number; value: CopilotSessionName | null }>()
 // Only submitted commands can produce a late user_named acknowledgement.
-const renamesSent = new Map<string, { title: string; at: number; awaiting: string[] }>()
-function recordSubmittedRename(tabId: string, title: string): void {
+interface SubmittedRename { title: string; at: number }
+const renamesSent = new Map<string, SubmittedRename[]>()
+function recordSubmittedRename(tabId: string, title: string, at = Date.now()): void {
   // A name may recur with other commands in between. Bound the queue in
   // case a CLI never acknowledges retries during a long-running session.
-  const awaiting = renamesSent.get(tabId)?.awaiting ?? []
+  const awaiting = renamesSent.get(tabId) ?? []
   if (awaiting.length >= 256) awaiting.shift()
-  awaiting.push(title)
-  renamesSent.set(tabId, { title, at: Date.now(), awaiting })
+  awaiting.push({ title, at })
+  renamesSent.set(tabId, awaiting)
 }
 
 const renameInPrompt = new WeakMap<string[], { title: string; entered: Promise<void> }>()
@@ -6282,7 +6285,7 @@ function knownSessionName(tab: DesktopSessionTab): CopilotSessionName | null | u
 }
 
 function sessionNameAction(tab: DesktopSessionTab) {
-  const awaiting = renamesSent.get(tab.id)?.awaiting
+  const awaiting = renamesSent.get(tab.id)?.map(entry => entry.title)
   const held = heldInput.get(tab.id)
   const typing = held && renameInPrompt.get(held)
   return nameSyncAction(tab, knownSessionName(tab), typing ? [...(awaiting ?? []), typing.title] : awaiting)
@@ -6294,18 +6297,29 @@ async function readSessionName(tabId: string): Promise<void> {
   if (!tab || tab.remote || !tab.lastSessionId || !root) return
   const sessionId = tab.lastSessionId
   const known = copilotNames.get(tabId)
-  const read = await readCopilotSessionName(root, sessionId, known?.sessionId === sessionId ? known : undefined)
+  // Two writes can share an mtime. During a rename compare the actual name
+  // as well, even when the timestamp cache would skip the read.
+  const previous = known?.sessionId === sessionId ? known : undefined
+  const tracking = titleRequests.has(tabId) || tab.renamePending || renamesSent.has(tabId)
+  const read = await readCopilotSessionName(root, sessionId, tracking ? undefined : previous)
   const current = tabsState.tabs.find(candidate => candidate.id === tabId)
   if (current?.lastSessionId !== sessionId || copilotNames.get(tabId) !== known) return
   copilotNames.set(tabId, { sessionId, ...read })
   const generated = generatedRenames.get(tabId)
   const request = titleRequests.get(tabId)
   const sent = renamesSent.get(tabId)
-  const match = sent && read !== known && read.value?.userNamed ? sent.awaiting.indexOf(read.value.name) : -1
+  const changed = previous?.mtimeMs !== read.mtimeMs || previous.value?.name !== read.value?.name
+    || previous.value?.userNamed !== read.value?.userNamed
+  // A first read or a change to unrelated metadata may reveal a matching
+  // name saved before Enter. It cannot acknowledge a later submission.
+  const match = sent && changed && read.value?.userNamed
+    ? sent.findIndex(entry => entry.title === read.value?.name && entry.at <= read.mtimeMs)
+    : -1
   if (sent && read.value && match >= 0) {
     // Polling can skip acknowledgements. Advance only through the earliest
     // match so the first Alpha in Alpha, Beta, Alpha cannot discard Beta.
-    sent.awaiting.splice(0, match + 1)
+    sent.splice(0, match + 1)
+    if (!sent.length) renamesSent.delete(tabId)
     if (generated) generated.previous = read.value
     if (request) request.copilotName = read.value
     return
@@ -6365,8 +6379,8 @@ function typeSessionRename(tabId: string, closing: boolean, generated: Generated
   // Ctrl+C on the resume picker would leave it, not clear a prompt.
   if (closing && draft.beforeFirstEnter) return false
   if (heldInput.has(tabId)) return false
-  const sent = renamesSent.get(tabId)
-  if (sent?.title === action.title && sent.awaiting.length && Date.now() - sent.at < 15_000) return closing
+  const sent = renamesSent.get(tabId)?.at(-1)
+  if (sent?.title === action.title && Date.now() - sent.at < 15_000) return closing
   // From here until its Enter, keys the person presses are held back, then passed on in order: typed into the command
   // they would become part of the name (or of a prompt sent with it).
   const held: string[] = []
@@ -6397,9 +6411,10 @@ function typeSessionRename(tabId: string, closing: boolean, generated: Generated
         return
       }
       if (holding()) {
+        const submittedAt = Date.now()
         session.write('\r', 'rename')
         draft.commandOpensNoDialog()
-        recordSubmittedRename(tabId, action.title)
+        recordSubmittedRename(tabId, action.title, submittedAt)
       }
       release()
     }, 200)
@@ -12675,6 +12690,10 @@ function forgetMeetingSession(tabId: string): void {
 /** Reads the session's name and acts on it: an unnamed tab takes Copilot's name, and a named one renames the session. */
 async function syncSessionName(tabId: string): Promise<boolean> {
   await readSessionName(tabId)
+  return applySessionName(tabId)
+}
+
+async function applySessionName(tabId: string): Promise<boolean> {
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
   if (!tab) return false
   const action = sessionNameAction(tab)
@@ -14339,9 +14358,9 @@ async function renameFromHistory(event: IpcMainInvokeEvent, tabId: string): Prom
         controller.copilotName = knownSessionName(live) ?? null
       }
       title = await generateSessionTitle(cli, sessionId, launch, signal)
-      if (cli === 'copilot' && matches()) await readSessionName(tabId)
       if (!matches()) return null
       if (!await matchesCloseSummarySession(target, signal)) return titleUnavailable
+      if (cli === 'copilot' && matches()) await readSessionName(tabId)
     }
     if (!matches()) return null
     if (!validSessionTitle(title)) return noTitle

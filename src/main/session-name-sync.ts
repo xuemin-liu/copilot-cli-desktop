@@ -50,8 +50,17 @@ export async function readCopilotSessionName(root: string, sessionId: string, kn
   let mtimeMs: number
   try { mtimeMs = (await stat(file)).mtimeMs } catch { return { mtimeMs: 0, value: null } }
   if (known && known.mtimeMs === mtimeMs) return known
-  try { return { mtimeMs, value: parseWorkspaceName((await readFile(file, 'utf8')).slice(0, 64 * 1024)) } }
-  catch { return { mtimeMs: 0, value: null } }
+  try {
+    // Do not pair newly written contents with the timestamp of an older
+    // command. Retry once if Copilot replaced the file during the read.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const value = parseWorkspaceName((await readFile(file, 'utf8')).slice(0, 64 * 1024))
+      const after = (await stat(file)).mtimeMs
+      if (after === mtimeMs) return { mtimeMs, value }
+      mtimeMs = after
+    }
+  } catch { /* The session file may be disappearing. */ }
+  return { mtimeMs: 0, value: null }
 }
 
 /** Copilot stores the bounded, single-line name that was actually typed. */
