@@ -1215,7 +1215,6 @@ test('Add notes pastes only when nothing was typed and the panel still shows the
       clearCursor: () => { log.push('clear') },
       setNotice: message => { log.push('notice:' + message) },
       setError: message => { log.push('error:' + message) },
-      showUnsent: text => { log.push('unsent:' + text) },
     })
     return log
   }
@@ -1227,9 +1226,7 @@ test('Add notes pastes only when nothing was typed and the panel still shows the
   assert.match(landed[1]!, /^notice:.*Check the terminal and press Enter to send it\.$/)
   const long = 'x'.repeat(5_000) + ' my words'
   for (const result of ['pasted', 'changed'] as const) {
-    const log = await run({ result, typed: long })
-    assert.equal(log[0], 'unsent:' + long)
-    assert.match(log.at(-1)!, /not sent; it is shown above the terminal\.$/)
+    assert.match((await run({ result, typed: true })).at(-1)!, /not sent; it is shown above the terminal\.$/)
   }
   assert.ok(renderToStaticMarkup(<UnsentText text={long} dismiss={() => undefined} />).includes(long + '</textarea>'), 'all of it can be copied')
   const changed = await run({ result: 'changed' })

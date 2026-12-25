@@ -53,10 +53,10 @@ export interface GitDiffContextReport {
 }
 
 /** What became of **Add notes**. With `paste` nothing was typed: the panel pastes the prompt for the person to send.
- * `typed` is what the person typed while the outcome was open, which was not passed on. */
+ * `typed` when the person typed meanwhile: that was not passed on, and is shown with the session. */
 export type GitNotesRequestOutcome =
   | { result: 'sent' }
-  | { result: 'pasted' | 'changed'; typed?: string }
+  | { result: 'pasted' | 'changed'; typed?: true }
   | { result: 'paste'; prompt: string; reason: 'busy' | 'draft' | 'unverified' | 'detached' }
   | { result: 'refused'; message: string }
 

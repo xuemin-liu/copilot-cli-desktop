@@ -168,6 +168,10 @@ export interface CopilotDesktopBridge {
   startSessionTransfer(profileId: string, cli: SessionCli, data: SessionTransfer): Promise<string>
   pasteSessionTransfer(tabId: string, data: SessionTransfer, promptConfirmed: boolean): Promise<void>
   dismissSessionTransfer(tabId: string): Promise<void>
+  /** Typed text that was held back and not passed on to this session. */
+  unsentInput(tabId: string): Promise<string>
+  /** Forgets it, unless more was added after `revision`. */
+  dismissUnsentInput(tabId: string, revision: number): Promise<void>
   listDesktopSessions(filter: DesktopSessionQuery): Promise<DesktopSessionsPage>
   editSessionCollection(action: import('../main/session-collections.js').CollectionAction): Promise<void>
   openDesktopSession(id: string, collectionId?: string | null): Promise<DesktopState>

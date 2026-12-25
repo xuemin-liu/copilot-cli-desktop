@@ -192,6 +192,8 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   importSessionTransfer: () => ipcRenderer.invoke('desktop:import-session-transfer'),
   startSessionTransfer: (profileId, cli, data) => ipcRenderer.invoke('desktop:start-session-transfer', profileId, cli, data),
   pasteSessionTransfer: (tabId, data, promptConfirmed) => ipcRenderer.invoke('desktop:paste-session-transfer', tabId, data, promptConfirmed),
+  unsentInput: (tabId) => ipcRenderer.invoke('desktop:unsent-input', tabId),
+  dismissUnsentInput: (tabId, revision) => ipcRenderer.invoke('desktop:dismiss-unsent-input', tabId, revision),
   dismissSessionTransfer: (tabId) => ipcRenderer.invoke('desktop:dismiss-session-transfer', tabId),
   listDesktopSessions: (filter) => ipcRenderer.invoke('desktop:list-desktop-sessions', filter),
   editSessionCollection: (action) => ipcRenderer.invoke('desktop:edit-session-collection', action),

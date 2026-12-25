@@ -8536,9 +8536,20 @@ for (const where of ['host', 'wsl'] as const) {
     await h.request('desktop:write-tab', id, `\x1b[200~${paste}\x1b[201~`)
     await h.request('desktop:write-tab', id, ' please also explain the tests')
     h.updateSessionId(id, '22222222-2222-4222-8222-222222222222')
-    assert.deepEqual(await outcome, { result: 'changed', typed: `${paste} please also explain the tests` })
+    assert.deepEqual(await outcome, { result: 'changed', typed: true })
     await pause(200)
     assert.equal(spawn.written.length, 1, 'nothing reaches the other conversation')
+    const all = `${paste} please also explain the tests`
+    const shown = async () => (await h.request('desktop:get-state')).tabs.find(tab => tab.id === id)?.unsentInput
+    const revision = await shown()
+    assert.equal(typeof revision, 'number', 'the session says it has unsent text')
+    assert.ok(!JSON.stringify(await h.request('desktop:get-state')).includes(paste), 'the text itself is not broadcast')
+    assert.equal(await h.request('desktop:unsent-input', id), all)
+    await h.request('desktop:dismiss-unsent-input', id, revision! - 1)
+    assert.equal(await h.request('desktop:unsent-input', id), all, 'text added after the shown one is not dismissed')
+    await h.request('desktop:dismiss-unsent-input', id, revision)
+    assert.equal(await shown(), undefined)
+    assert.equal(await h.request('desktop:unsent-input', id), '')
   }))
 
   // It waits in real time, so once: the submit controller has its own tests.
@@ -8547,7 +8558,8 @@ for (const where of ['host', 'wsl'] as const) {
     const outcome = ask()
     await typed()
     await h.request('desktop:write-tab', id, 'also explain the tests')
-    assert.deepEqual(await outcome, { result: 'pasted', typed: 'also explain the tests' })
+    assert.deepEqual(await outcome, { result: 'pasted', typed: true })
+    assert.equal(await h.request('desktop:unsent-input', id), 'also explain the tests')
     assert.equal(spawn.written.length, 1, 'no Enter and no Ctrl+C')
     await h.request('desktop:write-tab', id, '\r')
     assert.deepEqual(spawn.written.slice(1), ['\r'], 'the keyboard works again')

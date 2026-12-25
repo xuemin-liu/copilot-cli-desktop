@@ -2944,13 +2944,28 @@ function syncWorkspaceState(): void {
   state.maxSessionTabs = desktopConfig.maxSessionTabs
 }
 
+/** Typed text that was held back and not passed on, by session tab. This is the only copy, and stays out of saved and broadcast state. */
+const unsentInputs = new Map<string, { revision: number; text: string }>()
+let unsentInputRevision = 0
+
+function keepUnsentInput(tabId: string, text: string): void {
+  if (!tabsState.tabs.some(tab => tab.id === tabId)) return
+  const earlier = unsentInputs.get(tabId)?.text
+  unsentInputs.set(tabId, { revision: ++unsentInputRevision, text: earlier ? `${earlier}\n${text}` : text })
+  syncTabState()
+  broadcastState()
+}
+
 function syncTabState(): void {
   noteWslWorktrees()
+  for (const id of unsentInputs.keys()) if (!tabsState.tabs.some(tab => tab.id === id)) unsentInputs.delete(id)
   state.tabs = tabsState.tabs.map(tab => {
     const session = managedTabs.get(tab.id)?.session
-    if (session?.displayReady) return { ...tab, displayReady: true }
-    if (session?.screenActivity) return { ...tab, screenActivity: session.screenActivity }
-    return { ...tab }
+    const unsent = unsentInputs.get(tab.id)
+    const view = unsent ? { ...tab, unsentInput: unsent.revision } : { ...tab }
+    if (session?.displayReady) return { ...view, displayReady: true }
+    if (session?.screenActivity) return { ...view, screenActivity: session.screenActivity }
+    return view
   })
   state.activeTabId = tabsState.activeTabId
   const active = tabsState.tabs.find((tab) => tab.id === tabsState.activeTabId)
@@ -16456,6 +16471,17 @@ ipcMain.handle('desktop:start-session-transfer', async (event, profileId: unknow
   if (!createdId || !managedTabs.has(createdId)) throw new Error('The new session is no longer open.')
   return createdId
 })
+ipcMain.handle('desktop:unsent-input', (event, tabId: unknown): string => {
+  assertTrustedIpcSender(event)
+  return (typeof tabId === 'string' && unsentInputs.get(tabId)?.text) || ''
+})
+ipcMain.handle('desktop:dismiss-unsent-input', (event, tabId: unknown, revision: unknown): void => {
+  assertTrustedIpcSender(event)
+  if (typeof tabId !== 'string' || unsentInputs.get(tabId)?.revision !== revision) return
+  unsentInputs.delete(tabId)
+  syncTabState()
+  broadcastState()
+})
 ipcMain.handle('desktop:dismiss-session-transfer', (event, tabId: unknown) => {
   transferWindow(event)
   const session = typeof tabId === 'string' && managedTabs.get(tabId)?.session
@@ -17929,7 +17955,11 @@ ipcMain.handle('desktop:git-notes-request', async (event, report: unknown, tabId
   gitNotesRequests.add(tabId)
   try {
     const outcome = await submitGitNotesRequest(tabId, session, prompt, () => ownsActiveSession(event, tabId, asked.profileId), diff)
-    return outcome.result === 'paste' ? { ...outcome, prompt } : outcome
+    if (outcome.result === 'paste') return { ...outcome, prompt }
+    if (outcome.result === 'sent' || !outcome.typed) return { result: outcome.result }
+    // Kept here, because the Git panel and any window can move or close before this answer arrives.
+    keepUnsentInput(tabId, outcome.typed)
+    return { result: outcome.result, typed: true }
   } finally { gitNotesRequests.delete(tabId) }
 })
 

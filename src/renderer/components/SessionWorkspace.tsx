@@ -224,7 +224,7 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
             </header>
             {terminalError?.id === tab.id && <OperationError message={terminalError.message} onDismiss={() => setTerminalError(null)} />}
             <ImportedContext tab={tab} poppedOut={poppedOutTabIds.includes(tab.id)} />
-            <UnsentInput tabId={tab.id} />
+            <UnsentInput tab={tab} />
             {tab.cli && tab.otherCliBlocked && tab.otherCliBlocked.length > 0 && (
               <div className="other-cli-blocked" role="alert">
                 <p>

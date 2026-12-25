@@ -28,7 +28,7 @@ if (!process.versions.electron) {
     import { GitPanel } from './src/renderer/components/GitPanel';
     import { ToolPanelWorkspace } from './src/renderer/components/ToolPanelWorkspace';
     import { TerminalPane } from './src/renderer/components/TerminalPane';
-    import { UnsentInput, UnsentInputs } from './src/renderer/components/UnsentInput';
+    import { UnsentInput } from './src/renderer/components/UnsentInput';
     import { readGitCursorContext, requestGitCursorContext } from './src/renderer/git-cursor-context';
     import './src/renderer/styles.css';
     window.__inserted = [];
@@ -51,10 +51,8 @@ if (!process.versions.electron) {
       const [tool, setTool] = useState('git');
       const [profile, setProfile] = useState('${PROFILE}');
       window.__setProfile = setProfile;
-      const [moved, setMoved] = useState(false);
-      window.__setMoved = setMoved;
-      const [sessions, setSessions] = useState([{ id: 'tab-1' }, { id: 'tab-2' }]);
-      window.__setSessions = setSessions;
+      const [unsent, setUnsent] = useState();
+      window.__setUnsent = setUnsent;
       window.__setTarget = setTarget;
       window.__setAvailability = setAvailability;
       window.__setWorktree = setSessionWorktree;
@@ -69,9 +67,9 @@ if (!process.versions.electron) {
           tabs:[{id:'git',kind:'git',title:'Git'},{id:'browser',kind:'browser',title:'Browser',resource:'tool:browser',pageId:1}]}],connections:[]}}
         obscured={false} act={()=>{}}><div data-active-session={target ?? ''} data-active-profile={profile}>CLI</div></ToolPanelWorkspace>;
       return open
-        ? <UnsentInputs tabs={sessions}><div style={{ width: '100%', minWidth: 0, display: 'flex' }}>{!moved && <GitPanel active={tool === 'git'} wsl={${wslResubscribe}} toolTabId={${wslResubscribe} ? "git" : undefined} profileId="${PROFILE}" promptTarget={{ id: target, title: 'Main session', gitNotesReady: ${wslResubscribe} }} onClose={() => setOpen(false)} sessionWorktreePath={sessionWorktree} />}</div>
-            <UnsentInput tabId="tab-1" />
-            {terminal && <div style={{ width: 480, flexShrink: 0, position: 'relative' }}><TerminalPane tabId={target} active sessionProcessId={1} /></div>}</UnsentInputs>
+        ? <><div style={{ width: '100%', minWidth: 0, display: 'flex' }}><GitPanel active={tool === 'git'} wsl={${wslResubscribe}} toolTabId={${wslResubscribe} ? "git" : undefined} profileId="${PROFILE}" promptTarget={{ id: target, title: 'Main session', gitNotesReady: ${wslResubscribe} }} onClose={() => setOpen(false)} sessionWorktreePath={sessionWorktree} /></div>
+            <UnsentInput tab={{ id: 'tab-1', unsentInput: unsent }} />
+            {terminal && <div style={{ width: 480, flexShrink: 0, position: 'relative' }}><TerminalPane tabId={target} active sessionProcessId={1} /></div>}</>
         : <p id="closed">closed</p>;
     }
     createRoot(document.getElementById('root')).render(<Harness />);
@@ -232,6 +230,7 @@ if (!process.versions.electron) {
       preload: join(process.cwd(), 'dist', 'src', 'preload', 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false } })
     let drafts, holdStatus, prepared, removeNote
     let sends = 0, preparing = false, notesRequest
+    let unsentText = '', dismissedUnsent
     if (wslResubscribe || activeSession) {
       window.webContents.setBackgroundThrottling(false)
       ipcMain.handle('desktop:git-diff-context', () => null)
@@ -267,6 +266,8 @@ if (!process.versions.electron) {
         return notes.getFileNotes(profileId, event.sender.id, repoId, path, staged, wholeFile)
       })
       removeNote = notes.deleteNoteFromUi.bind(notes)
+      ipcMain.handle('desktop:unsent-input', () => unsentText)
+      ipcMain.handle('desktop:dismiss-unsent-input', (_event, _id, revision) => { dismissedUnsent = revision; return window.webContents.executeJavaScript('window.__setUnsent(undefined)') })
       ipcMain.handle('desktop:git-notes-request', (_event, report, tabId) => {
         notesRequest = { report, tabId, ...Promise.withResolvers() }
         return notesRequest.promise
@@ -1688,27 +1689,17 @@ ${point.missing}`)
       assert.deepEqual(await addNotes({ result: 'sent' }, 'will appear on this diff'), [])
       assert.deepEqual(await addNotes({ result: 'pasted' }, 'Check the terminal and press Enter'), [])
       assert.deepEqual(await addNotes({ result: 'changed' }, 'not submitted'), [])
-      const unsent = 'p'.repeat(4_200) + ' and my words'
-      const shown = () => ui('document.querySelector(".unsent-input textarea")?.value ?? null')
-      assert.deepEqual(await addNotes({ result: 'changed', typed: unsent }, 'What you typed meanwhile was not sent'), [])
-      assert.equal(await shown(), unsent)
+      assert.deepEqual(await addNotes({ result: 'changed', typed: true }, 'it is shown above the terminal'), [])
+      const shown = label => until(`document.querySelector(".unsent-input textarea")?.value === ${JSON.stringify(unsentText)}`, label)
+      unsentText = 'p'.repeat(4_200) + ' and my words'
+      await ui('window.__setUnsent(1)')
+      await shown('all the unsent text')
+      unsentText += '\nand more'
+      await ui('window.__setUnsent(2)')
+      await shown('text added later')
       await clickByText('.unsent-input button', 'Dismiss')
       await until('!document.querySelector(".unsent-input")', 'unsent text dismissed')
-      // The Git tab moves to its own window, or closes, before the outcome arrives.
-      notesRequest = undefined
-      await click('.git-diff-add-notes')
-      await waitFor(() => notesRequest, 'notes request before the move')
-      await ui('window.__setMoved(true)')
-      await until('!document.querySelector(".git-diff-add-notes")', 'Git panel moved away')
-      notesRequest.resolve({ result: 'pasted', typed: unsent })
-      await until('!!document.querySelector(".unsent-input textarea")', 'unsent text outlives the panel')
-      assert.equal(await shown(), unsent)
-      await ui('window.__setSessions([{ id: "tab-2" }])')
-      await until('!document.querySelector(".unsent-input")', 'unsent text goes with its session tab')
-      await ui('window.__setSessions([{ id: "tab-1" }, { id: "tab-2" }])')
-      await ui('window.__setMoved(false)')
-      await choose()
-      await until('!!document.querySelector(".git-diff-note")', 'note shown after the move')
+      assert.equal(dismissedUnsent, 2)
       assert.deepEqual(await addNotes({ result: 'refused', message: 'Refused by main.' }, 'Refused by main.'), [])
       const pastedNotes = await addNotes({ result: 'paste', reason: 'busy', prompt: 'Notes prompt' }, 'because it is busy')
       assert.deepEqual(pastedNotes.map(({ tabId, text }) => ({ tabId, text })), [{ tabId: 'tab-1', text: 'Notes prompt' }])

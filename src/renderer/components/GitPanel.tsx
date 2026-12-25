@@ -1,7 +1,6 @@
 import { GitHistory, type HistoryNavigation } from './GitHistory.js'
 import { GitTurns } from './GitTurns.js'
 import { GitOutput } from './GitOutput.js'
-import { useShowUnsent } from './UnsentInput.js'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { JSX, KeyboardEvent } from 'react'
 import type { GitBranchView, GitDiffView as GitDiff, GitHeadCommitView, GitEntryView, GitOperationResult, GitProjectChange, GitProjectView, GitRepoStatusView, GitRepoSummary, GitWorktreeView } from '../../main/git-types.js'
@@ -240,14 +239,10 @@ export async function applyGitNotesRequestOutcome(
     clearCursor(): void
     setNotice(message: string): void
     setError(message: string): void
-    /** Show what the person typed meanwhile, also when this panel has moved or closed. */
-    showUnsent(text: string): void
   },
 ): Promise<void> {
   if (outcome.result === 'refused') { actions.setError(outcome.message); return }
-  const typed = (outcome.result === 'changed' || outcome.result === 'pasted') && outcome.typed
-  if (typed) actions.showUnsent(typed)
-  const unsent = typed ? ' What you typed meanwhile was not sent; it is shown above the terminal.' : ''
+  const unsent = (outcome.result === 'changed' || outcome.result === 'pasted') && outcome.typed ? ' What you typed meanwhile was not sent; it is shown above the terminal.' : ''
   if (outcome.result === 'changed') {
     actions.setError(`The session or the open file changed, so the request for ${path} was not submitted. Check the prompt box of “${targetTitle}” for leftover text.${unsent}`)
     return
@@ -973,7 +968,6 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const [focusReload, setFocusReload] = useState(0)
   const wslRepos = wsl ? view?.repos : undefined
   const stateKeys = useMemo(() => wslRepos && gitPanelStateKeys(profileId, wslRepos), [profileId, wslRepos])
-  const showUnsent = useShowUnsent()
   const [feedbackByRepo, setFeedbackByRepo] = useState<ReadonlyMap<string, RepoFeedback>>(() => new Map())
   const updateFeedback = useCallback((repoId: string, feedback: RepoFeedback): void => {
     // Capture the mapping of the initiating render, including for writes that settle while hidden.
@@ -1401,7 +1395,6 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
         clearCursor: () => setCursor(current => current?.id === cursorId ? null : current),
         setNotice: notice => updateFeedback(owner.id, { area: 'diff', notice }),
         setError: error => updateFeedback(owner.id, { area: 'diff', error }),
-        showUnsent: text => showUnsent?.(targetId, text),
       }))
       .catch((cause: unknown) => reportActionError(cause, owner, 'diff'))
       .finally(() => setRequestingNotes(false))
