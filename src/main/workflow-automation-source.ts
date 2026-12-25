@@ -132,20 +132,26 @@ async function assignedIssues(api:GithubApi,root:string,repository:string,fullNa
     }catch(error){if(!gone(error))throw error}
     return undefined
   }
-  const newest=async(number:number):Promise<Assignment|undefined>=>{
+  /** Null without an assignment, and undefined when GitHub does not show the issue. */
+  const newest=async(number:number):Promise<Assignment|null|undefined>=>{
     let events:Record<string,unknown>[]
     try{events=await pages(api,`${root}/issues/${number}/events?per_page=100`)}catch(error){if(gone(error))return undefined;throw error}
     const assignments=events.filter(e=>e.event==='assigned'&&e.assignee&&object(e.assignee).id===viewer)
     const event=assignments.reduce<Record<string,unknown>|null>((latest,next)=>!latest||id(next.id)>id(latest.id)?next:latest,null)
-    return event?{id:id(event.id),actorId:id(object(event.actor).id),at:at(event.created_at)}:undefined
+    return event?{id:id(event.id),actorId:id(object(event.actor).id),at:at(event.created_at)}:null
+  }
+  /**
+   * GitHub also answers 404 for what this account cannot read just now. Taking that as a deleted issue would drop a waiting
+   * one for good, or let a baseline miss one that then starts. So a list read afterwards has to agree that it is gone.
+   */
+  const confirmGone=(number:number,after:Map<number,unknown>):void=>{
+    if(after.has(number))throw new Error('GitHub lists an assigned issue that it does not show')
   }
   const issues=new Map<number,Record<string,unknown>|undefined>(),assigned=new Set<number>()
   if(only!==undefined){
     if(!only.startsWith(prefix))throw new Error('Invalid issue source')
-    const number=id(Number(only.slice(prefix.length))),event=await newest(number),issue=event&&await single(number)
-    // GitHub also answers 404 for what this account cannot read just now. A start that then gives up would lose the issue
-    // for good, so the list has to agree that it is gone.
-    if(!issue&&(await list()).has(number))throw new Error('GitHub lists an assigned issue that it does not show')
+    const number=id(Number(only.slice(prefix.length))),event=await newest(number),issue=event?await single(number):undefined
+    if(!issue)confirmGone(number,await list())
     if(event){memory.learn(slot(number),event);assigned.add(number);issues.set(number,issue)}
   }else{
     const before=await list()
@@ -157,7 +163,7 @@ async function assignedIssues(api:GithubApi,root:string,repository:string,fullNa
       else unread.push(number)
     }
     if(unread.length){
-      const asked=new Map<number,number>()
+      const asked=new Map<number,number>(),hidden:number[]=[]
       // A few at a time, so Desktop's other GitHub reads still get their turn.
       await Promise.all(Array.from({length:4},async()=>{
         for(let number:number|undefined;(number=unread.shift())!==undefined;){
@@ -165,10 +171,12 @@ async function assignedIssues(api:GithubApi,root:string,repository:string,fullNa
           // One failure fails the reading, so ask GitHub nothing more, such as when it limits requests.
           const event=await newest(number).catch(error=>{unread.length=0;throw error})
           if(event){memory.learn(slot(number),event);assigned.add(number)}
+          else if(event===undefined)hidden.push(number)
         }
       }))
       // The issues as they are now, after their events.
       const after=await list()
+      for(const number of hidden)confirmGone(number,after)
       for(const number of assigned){
         const issue=after.get(number)
         // Closing one issue moves the others, and can move one past the page being read.

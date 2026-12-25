@@ -822,6 +822,36 @@ for(const [what,hidden] of [['events',(path:string)=>path===issueEvents()],['iss
   assert.equal(h.launches(),1)
 }))
 
+for(const action of ['enabling','resuming'] as const)test(`${action} a rule fails while GitHub hides the events of an assigned issue, and starts nothing old`,async()=>fixture(async h=>{
+  let hide=false
+  const api=h.host.api
+  h.host.api=async(path,paged)=>{if(hide&&path===issueEvents())throw new GithubReadFailed(404,false);return api(path,paged)}
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  const id=h.store.rules()[0]!.id
+  if(action==='resuming'){await h.store.setMode(id,'automatic');await h.store.setPaused(true)}
+  // GitHub's clock is ahead of this computer's, so the time of the assignment does not tell that it is old.
+  h.assign(5);h.setClock(-30_000)
+  if(action==='enabling'){h.advance(0);await h.store.tick()}
+  const before=h.store.rules()[0]!
+  hide=true
+  await assert.rejects(action==='enabling'?h.store.setMode(id,'automatic'):h.store.setPaused(false))
+  assert.deepEqual([h.store.rules()[0]!.mode,h.store.rules()[0]!.revision],[before.mode,before.revision])
+  hide=false
+  await (action==='enabling'?h.store.setMode(id,'automatic'):h.store.setPaused(false))
+  for(let poll=0;poll<3;poll++){h.advance();await h.store.tick()}
+  assert.equal(h.launches(),0)
+}))
+
+test('an issue deleted while a poll reads its events is no failure',async()=>fixture(async h=>{
+  h.assign(5)
+  let gone=false
+  const {take}=await assignedRule(h,path=>{if(path===issueEvents()&&gone){h.issue.state='closed';throw new GithubReadFailed(404,false)}})
+  gone=true
+  take();h.advance();await h.store.tick()
+  assert.ok(take().includes(issueEvents()))
+  assert.equal(h.store.rules()[0]!.health,'automatic')
+}))
+
 test('an outdated history at the poll that settles an assignment hides a newer one for a limited time',async()=>fixture(async h=>{
   h.assign(5)
   let outdated:unknown
