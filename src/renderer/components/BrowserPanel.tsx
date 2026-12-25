@@ -73,7 +73,7 @@ export function deliverBrowserPrompt(options: {
     return { ok: false, error: 'Open or resume a session in this window to attach browser context.' }
   }
   if (options.independent && options.requestedTarget !== undefined && options.requestedTarget !== options.currentTarget) {
-    return { ok: false, error: 'The session in front changed before the screenshot was ready. Attach it again.' }
+    return { ok: false, error: 'The session in front changed before this was ready. Nothing was added. Try again.' }
   }
   if (options.textOnly && 'image' in options.detail) return { ok: false, error: SCREENSHOT_IN_WSL }
   const destination = options.independent ? options.currentTarget! : options.tabId
@@ -279,8 +279,9 @@ export function BrowserPanel({
     if (picking) { void window.copilotDesktop.browserPickCancel(tabId).catch(() => {}); return }
     if (several) { selectElements(); return }
     setError(null); setNotice(null); setPicking(true)
+    const requestedTarget = promptDestination.current ?? null
     void window.copilotDesktop.browserPick(tabId).then(text => {
-      if (text) toPrompt({ text }, 'Element added to the prompt box. Review it and press Enter to send.')
+      if (text) toPrompt({ text }, 'Element added to the prompt box. Review it and press Enter to send.', requestedTarget)
     }).catch(error => setError(errorMessage(error))).finally(() => setPicking(false))
   }
   const closeControls = (): void => {

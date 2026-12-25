@@ -1034,6 +1034,11 @@ test('deliverBrowserPrompt reports failure when no terminal accepts the prompt i
     tabId: 'tool:browser', detail: { image: true }, done: 'Attached.', attachImage: dest => dest === 'tab-windows' || assert.fail('another session got the image') })
   assert.match(JSON.stringify(late('tab-wsl')), /session in front changed/)
   assert.deepEqual(late('tab-windows'), { ok: true, notice: 'Attached.' })
+  const latePick = (currentTarget: string) => deliverBrowserPrompt({ independent: true, requestedTarget: 'tab-windows', currentTarget,
+    textOnly: currentTarget === 'tab-wsl', tabId: 'tool:browser', detail: { text: '[Browser element]' }, done: 'Added.',
+    insertText: dest => dest === 'tab-windows' || assert.fail('another session got the element') })
+  assert.match(JSON.stringify(latePick('tab-wsl')), /session in front changed/)
+  assert.deepEqual(latePick('tab-windows'), { ok: true, notice: 'Added.' })
 
   const accepted = deliverBrowserPrompt({
     independent: true,
