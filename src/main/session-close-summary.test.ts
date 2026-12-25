@@ -275,6 +275,16 @@ test('Codex summarizes real user and final reply records in its configured store
     { source: 'local', text: 'Find the archived report. · Latest reply — Found the report.' })
 })
 
+test('Copilot has no title before the first log and rejects unreadable history', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'title-empty-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const env = { COPILOT_HOME: home }
+  const read = () => readTitleContext('copilot', id, env, AbortSignal.timeout(5_000))
+  assert.equal(await read(), null)
+  await mkdir(join(home, 'session-state', id, 'events.jsonl'), { recursive: true })
+  await assert.rejects(read(), /regular file/)
+})
+
 test('Copilot titles recover a task spanning the 256 KiB head limit before a long tool turn', async t => {
   const home = await mkdtemp(join(tmpdir(), 'title-copilot-'))
   t.after(() => rm(home, { recursive: true, force: true }))
@@ -828,7 +838,20 @@ test('Copilot sends conversation only to the worker with the verified account, p
   await writeFile(join(home, 'config.json'), JSON.stringify({ lastLoggedInUser: native, loggedInUsers: [native],
     copilotTokens: { 'github.com:fixture-user': 'gho_fixture_native', 'github.com:other-user': 'gho_fixture_other' } }))
   assert.deepEqual(await generateCloseSummary('copilot', id, launch, signal), model)
+  const events = join(path, 'events.jsonl')
+  const original = await readFile(events, 'utf8')
+  const other = { type: 'session.start', data: { sessionId: '32345678-1234-4234-8234-123456789012', selectedModel: 'fixture-model' } }
+  const nested = { ...other, agentId: 'child' }
+  const padding = jsonl({ type: 'tool.execution_complete', data: { content: 'x'.repeat(2_200_000) } })
+  const second = jsonl(other, { type: 'user.message', data: { content: 'Other chat' } })
+  for (const invalid of [jsonl(nested), second, original + second, original + padding + second, original + second + padding]) {
+    await writeFile(events, invalid)
+    await assert.rejects(generateSessionTitle('copilot', id, launch, signal), /Copilot session/)
+  }
+  assert.equal(await readFile(called, 'utf8'), 'prompt\n')
+  await writeFile(events, original + jsonl(nested))
   assert.equal(await generateSessionTitle('copilot', id, launch, signal), 'Pinned Login')
+  await writeFile(events, original)
   const codespaces = { ...launch, env: { ...launch.env, CODESPACES: 'true', GITHUB_TOKEN: 'github_pat_fixture', COPILOT_GH_HOST: 'github.com' } }
   assert.deepEqual(await generateCloseSummary('copilot', id, codespaces, signal), model)
   for (const policy of ['protocol', 'server', 'unverified', 'session', 'model', 'tool']) {

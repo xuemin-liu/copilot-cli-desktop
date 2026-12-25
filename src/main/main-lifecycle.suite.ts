@@ -6661,12 +6661,20 @@ test('history rename yields to typed and confirmed Copilot renames but allows a 
   await confirm('My new title')
   typed.finish()
   await typed.result
+  const edited = await start()
+  const keys = ['/rename Manual name', '\x1b[D', '\x1b[C', '\r']
+  for (const key of keys) await h.request('desktop:write-tab', tab.id, key)
+  assert.ok(edited.signal.aborted)
+  edited.finish()
+  assert.equal(await edited.result, null)
+  // Copilot only confirms the edited command after the stale result arrived.
+  await confirm('Manual name')
   const observed = await start()
   await confirm('Another manual title')
   assert.ok(observed.signal.aborted)
   observed.finish()
   await observed.result
-  assert.deepEqual(h.spawns[0]!.written, ['/rename My new title', '\r'])
+  assert.deepEqual(h.spawns[0]!.written, ['/rename My new title', '\r', ...keys])
   const next = await start()
   await h.refreshNames()
   assert.ok(!next.signal.aborted)

@@ -457,9 +457,20 @@ async function readCopilotTitle(path: string, id: string, signal: AbortSignal) {
   let head = ''
   let request = ''
   const { recent } = await visitTitleHistory(path, signal, (line, offset) => {
-    if (!offset) head = line
+    // Check every root, even after finding the goal. A second independent
+    // session could otherwise supply the model or recent messages.
+    const event = row(JSON.parse(line))
+    if (offset === 0) {
+      if (event.type !== 'session.start' || row(event.data).sessionId !== id || nestedCopilotRecord(event)) {
+        throw new Error('Invalid Copilot session')
+      }
+      head = line
+      return
+    }
+    if (nestedCopilotRecord(event)) return
+    if (!head || event.type === 'session.start') throw new Error('Ambiguous Copilot session')
     if (request) return
-    const message = messageOf('copilot', parse(line), id)
+    const message = messageOf('copilot', event, id)
     if (message?.role !== 'user') return
     const excerpt = titleExcerpt(message.text)
     if (localSessionTitle(excerpt)) request = excerpt
@@ -538,5 +549,12 @@ export async function readTitleContext(cli: 'codex' | 'antigravity' | ModelSumma
   }
   const path = await transcriptPath(cli, id, env)
   if (!path) return null
-  return cli === 'claude' ? readClaudeTitle(path, id, env, signal) : readCopilotTitle(path, id, signal)
+  if (cli === 'claude') return readClaudeTitle(path, id, env, signal)
+  try {
+    return await readCopilotTitle(path, id, signal)
+  } catch (error) {
+    // Copilot may create events.jsonl only after the first request.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
 }

@@ -142,7 +142,7 @@ export class PromptDraft {
 
   /** `awaitingFirstEnter`: the session may open on a screen of its own (the resume picker), where typed text would pick
    * something; it counts as a draft until the first Enter. */
-  constructor({ awaitingFirstEnter = false }: { awaitingFirstEnter?: boolean } = {}, private readonly onRename?: () => void) {
+  constructor({ awaitingFirstEnter = false }: { awaitingFirstEnter?: boolean } = {}, private readonly onPossibleRename?: () => void) {
     this.content = awaitingFirstEnter ? 'typed' : 'empty'
     this.typedChars = awaitingFirstEnter ? null : 0
     this.pickerShowing = awaitingFirstEnter
@@ -189,11 +189,14 @@ export class PromptDraft {
       // What it submitted is not known when the caret moved: that may have been a command too.
       this.commandSubmitted = last === '\r' && !text.startsWith('\x1b[200~[meeting ') && (before === null || (before + text).trimStart().startsWith('/'))
       const sentText = sentNothing ? '' : before === null ? null : (before + prefix).replace(/\x1b\[20[01]~/g, '').trim()
-      if (last === '\r' && sentText && /^\/rename(?:\s|$)/i.test(sentText)) this.onRename?.()
       // Text whose caret moved is not known, but its first key is: it was a command only if that was "/" (or a recall).
       const mayBeCommand = sentText === null
         ? this.lineStart !== 'other'
         : sentText.startsWith('/') && !isPrWorkflowSkillName(sentText.slice(1).split(/\s/)[0] ?? '')
+      // Edits or recall can hide a /rename until Copilot confirms it on disk.
+      // A single input chunk can also include editing keys just before Enter.
+      if (last === '\r' && ((mayBeCommand && (sentText === null || /^\/rename(?:\s|$)/i.test(sentText)))
+        || /[\x00-\x1f\x7f]/.test(prefix.replace(/\x1b\[20[01]~/g, '')))) this.onPossibleRename?.()
       if (last === '\r' && mayBeCommand && (sentText === null || /^\/(?:resume|continue|sessions?|history)\b/i.test(sentText))) {
         // Unknown text (e.g. a history recall) must never downgrade a known switch.
         if (sentText !== null) this.resumePending = 'explicit'
