@@ -84,9 +84,14 @@ test('a Linux queue waits for capacity, then persists a refused inspection witho
   const taskPath=join(dir,'tasks.sqlite'), jobPath=join(dir,'jobs.sqlite')
   let tasks=new WorkflowStore(taskPath),attempts=0,listed=false
   const repo={full_name:repository}
-  const client={call:async()=>{attempts++;throw new Error('Fetch the missing branch')}} as unknown as WslClient
+  let now=0
+  const budget=new GithubPollBudget(()=>now)
+  const client={call:async()=>{
+    if (++attempts===1) return {calls:5,rateLimited:true,check:null}
+    throw new Error('Fetch the missing branch')
+  }} as unknown as WslClient
   const host:ConstructorParameters<typeof LinuxReviewJobs>[1]={
-    get tasks(){return tasks}, allowed:()=>true,capacity:()=>true,confirm:async()=>false,changed(){},
+    budget,get tasks(){return tasks}, allowed:()=>true,capacity:()=>true,confirm:async()=>false,changed(){},
     project:async()=>({workspace:wslKey(location),settings:'one',reviewers:[{cli:'codex',id:'review'}],client:()=>client,
       reviewer:()=>{throw new Error('No launch expected')}}),
     source:async()=>({owner:identity,api:async path=>path==='user'?{id:7}:
@@ -107,12 +112,19 @@ test('a Linux queue waits for capacity, then persists a refused inspection witho
   assert.equal(tasks.list().length,0)
   host.capacity=()=>true
   await queue().tick()
+  assert.equal(attempts,1)
+  assert.equal(tasks.list().length,0,'a rate limit before launch is transient')
+  now=RATE_LIMIT_BACKOFF_MS-1
+  await queue().tick()
+  assert.equal(attempts,1)
+  now++
+  await queue().tick()
   jobs.close();tasks.close()
   tasks=new WorkflowStore(taskPath)
   jobs=new LinuxReviewJobs(jobPath,host)
   await queue().tick()
   await jobs.tick()
-  assert.equal(attempts,1)
+  assert.equal(attempts,2)
   assert.equal(jobs.count(),0)
   const [notice]=tasks.list()
   assert.equal(notice?.outcome,'blocked')

@@ -116,8 +116,8 @@ export class LinuxReviewJobs {
     if (!result.check) throw new Error('Check Linux GitHub access and fetch both PR branches.')
     return result.check
   }
-  /** Discovery records the PR before launching. Only a verified pre-claim
-   * capacity refusal can be deferred. Other failures need a durable task. */
+  /** Only defer a verified pre-claim wait for capacity or GitHub cooldown.
+   * Other failures need a durable task because discovery already recorded the PR. */
   async startQueued(project:string,url:string,owner:string,workspace:string) {
     const {repository,number}=parseGithubPullUrl(url)
     if (this.budget.limited() || !this.host.capacity(project,repository,number))
@@ -126,6 +126,8 @@ export class LinuxReviewJobs {
       await this.start(project,url,owner)
     } catch (error) {
       if (error instanceof ReviewCapacityBusy) throw error
+      if (error instanceof GithubReadFailed && error.rateLimited)
+        throw new ReviewCapacityBusy('Waiting for the GitHub rate limit to reset.')
       if (!this.closed && !this.has(repository,number)) {
         const task=this.host.tasks.submitted(randomUUID(),project,'Queued Linux review of '+repository+' #'+number,
           {repositoryPath:workspace,pullUrl:url,origin:'automation',reviewOnly:true})

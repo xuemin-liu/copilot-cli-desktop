@@ -171,6 +171,7 @@ interface Harness {
   linuxStopFixture(tabId:string,projectId:string,working:boolean):{id:string;canStart:()=>boolean;manualInterrupts:()=>number;loseProof():void;observe():void}
   linuxFollowupFixture(tabId:string,projectId:string):Promise<ReturnType<Harness['linuxStopFixture']> & {authorized():boolean}>
   linuxChatFixture(tabId:string,kind:'scheduled'|'delivery'|'fix'):Promise<{ok:boolean;message:string}>
+  linuxQueueFixture(projectId:string,kind:'hidden'|'follow-up',open:()=>void):Promise<{waiting:number[];started:string[]}>
   changeLinuxPermissions(projectId:string):void
   /** Whether the CLI's installed review-pr skill is the bundled one. */
   setReviewSkillBundled(bundled: boolean): void
@@ -998,6 +999,22 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           },
           changeLinuxPermissions(projectId) {
             desktopConfig.profiles.find(p=>p.id===projectId).permissionPreset='default'
+          },
+          async linuxQueueFixture(projectId,kind,open) {
+            const started=[]
+            const queue=new PrReviewQueue(join(app.getPath('userData'),'test-queue.json'),{
+              candidates:reviewCandidates,start:async url=>{started.push(url)}
+            })
+            const original=followups,active=tempReviewers.activeForPull
+            try {
+              tempReviewers.activeForPull=(repo,n)=>kind==='hidden'&&n===1?{}:null
+              followups={list:()=>kind==='follow-up'?[{repository:'owner/repo',number:1,enabled:true,role:'follow-up'}]:[]}
+              await queue.enable(projectId)
+              open()
+              await queue.tick()
+              await queue.tick()
+              return {waiting:queue.views()[projectId].waiting,started}
+            } finally {followups=original;tempReviewers.activeForPull=active}
           },
           linuxChatFixture(tabId,kind) {
             const {session,tab}=this.prepareLinuxTab(tabId)
@@ -12088,6 +12105,18 @@ for(const kind of ['scheduled','delivery'] as const) test('Linux chat asks for a
   const changed=h.answerMessageBoxes(1,()=>h.changeLinuxPermissions(project.id))
   assert.equal((await h.linuxChatFixture(id,kind)).message,'Linux automation was not approved.')
   assert.equal(changed.length,1)
+}))
+
+for(const kind of ['hidden','follow-up'] as const) test('Linux queue passes a PR reserved by '+kind+' work',async()=>fixture(async(h,directory)=>{
+  const {project,answers}=await linuxReviews(h,directory)
+  const repo={full_name:'owner/repo'}
+  let listed=false
+  answers['review-revision']=()=>({repository:'https://github.com/owner/repo.git'})
+  answers['workflow-read']=({path})=>({owner:'f'.repeat(64),data:path==='user'?{id:8,login:'viewer'}:
+    [listed?[1,2].map(number=>({number,user:{id:8},head:{repo},base:{repo},created_at:new Date().toISOString()})):[]]})
+  const result=await h.linuxQueueFixture(project.id,kind,()=>{listed=true})
+  assert.deepEqual(result.waiting,[1])
+  assert.deepEqual(result.started,['https://github.com/owner/repo/pull/2'])
 }))
 
 test('Linux chat resolves an implicit fix on the current branch despite an active reviewer',async()=>fixture(async(h,directory)=>{

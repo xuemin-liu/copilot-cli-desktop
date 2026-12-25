@@ -2907,8 +2907,7 @@ function openLinuxReviews() {
       const grants=followups?.list().filter(g=>g.enabled)??[]
       return automaticProjectReady(id) && hiddenReviewerSlotsInUse()<MAX_TEMP_REVIEWER_TABS
         && grants.length+tempReviewers.activeCount()*2+jobs.count() <= (jobs.has(repo,number)?5:4)
-        && !tempReviewers.activeForPull(repo,number)
-        && !grants.some(g=>g.role!=='author' && g.repository.toLowerCase()===repo.toLowerCase() && g.number===number)
+        && !linuxPullReserved(repo,number,grants)
     },
     async confirm(id,url,body,current) {
       const p=profile(id)
@@ -3207,13 +3206,21 @@ async function reviewCandidates(profileId:string,advisory=false):Promise<import(
   const {api,owner}=await projectSource(profileId,repository,undefined,false,githubPollBudget.record).catch(error=>{githubPollBudget.backoff(error);throw error})
   const [pages,me]=await Promise.all([api(`repos/${repository}/pulls?state=open&per_page=100`,true),api('user')]).catch(error=>{githubPollBudget.backoff(error);throw error}) as [unknown,{id?:unknown}]
   if(!Array.isArray(pages)||!pages.every(Array.isArray)||!me||!Number.isSafeInteger(me.id))throw new Error('GitHub did not list the pull requests')
-  const loops=new Set((followups?.list()??[]).filter(g=>g.enabled&&g.role==='reviewer'&&g.repository.toLowerCase()===repository).map(g=>g.number))
+  const grants=followups?.list().filter(g=>g.enabled)??[]
+  // A reservation on one PR must leave other candidates eligible for the same pass.
+  const reserved=(number:number)=>!!linuxReviews?.has(repository,number) || (profile.wsl
+    ? linuxPullReserved(repository,number,grants)
+    : grants.some(g=>g.role==='reviewer' && g.repository.toLowerCase()===repository && g.number===number))
   const pulls=(pages as unknown[][]).flat().filter((pull):pull is Record<string,any>=>!!pull&&typeof pull==='object'&&Number.isSafeInteger((pull as {number?:unknown}).number))
   return {repository,...(owner?{owner}:{}),pulls:pulls.map(pull=>({
     number:pull.number,title:typeof pull.title==='string'?pull.title.slice(0,200):'',author:typeof pull.user?.login==='string'?pull.user.login:'',
-    url:`https://github.com/${repository}/pull/${pull.number}`,reason:reviewCandidateReason(pull,me.id as number,!advisory&&(loops.has(pull.number)||!!linuxReviews?.has(repository,pull.number))),
+    url:`https://github.com/${repository}/pull/${pull.number}`,reason:reviewCandidateReason(pull,me.id as number,!advisory&&reserved(pull.number)),
     // An unreadable date counts as old: it never starts a review by itself.
     createdAt:Number.isFinite(Date.parse(pull.created_at))?Date.parse(pull.created_at):0}))}
+}
+function linuxPullReserved(repository:string,number:number,enabled:readonly FollowupGrant[]):boolean {
+  return !!tempReviewers.activeForPull(repository,number)
+    || enabled.some(g=>g.role!=='author' && g.repository.toLowerCase()===repository.toLowerCase() && g.number===number)
 }
 /** New PRs reviewed by themselves (Stage C): opened on first use, polled every two minutes with gh, no model involved. */
 /** Rules that cannot be read may include one for this repository: discover nothing rather than review twice. */
