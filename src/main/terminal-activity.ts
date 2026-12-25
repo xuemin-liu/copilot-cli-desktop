@@ -182,13 +182,16 @@ const validSize = ({ cols, rows }: Size) => cols >= 2 && rows >= 1 && cols <= 51
 const unseen = '\ufdd0'
 function markUnseen(term: headless.Terminal): void {
   const buffer = term.buffer.active
-  // @xterm/headless 6.0.0 exposes read-only lines. Isolate the two internal
+  // @xterm/headless 6.0.0 exposes read-only lines. Isolate the internal
   // operations here. A changed API must fail closed in the observer.
   const cell = buffer.getNullCell() as headless.IBufferCell & { setFromCharData(data: [number, string, number, number]): void }
   cell.setFromCharData([0, unseen, 1, unseen.charCodeAt(0)])
   for (let i = 0; i < term.rows; i++) {
-    const line = buffer.getLine(buffer.baseY + i) as headless.IBufferLine & { _line: { fill(cell: headless.IBufferCell): void } }
+    const line = buffer.getLine(buffer.baseY + i) as headless.IBufferLine & {
+      _line: { fill(cell: headless.IBufferCell): void; isWrapped: boolean }
+    }
     line._line.fill(cell)
+    line._line.isWrapped = false
   }
 }
 
@@ -204,9 +207,10 @@ export class TerminalActivity {
   private disposed: StopReason | undefined
   private unsupported = false
   private readonly stale = new Set<headless.IBuffer['type']>()
-  private homed = false
+  private redraw: 'waiting' | 'cleared' | 'homed' = 'waiting'
   private pendingResizes = 0
   private timer: NodeJS.Timeout | undefined
+  private sampleDue = false
   private pasting = false
   private submitted = false
   private draft = false
@@ -227,13 +231,23 @@ export class TerminalActivity {
     if (!validSize(size)) this.suspend()
     this.term.buffer.onBufferChange(() => {
       if (this.disposed || this.unsupported || !this.awaitingRedraw) return
-      try {
-        this.beginRedraw()
-        this.publish(null)
-      } catch { this.dispose('error') }
+      this.redraw = 'waiting'
+      this.publish(null)
+    })
+    this.term.parser.registerCsiHandler({ final: 'J' }, params => {
+      if (params[0] === 2 && this.redraw === 'waiting' && this.awaitingRedraw && !this.unsupported) this.redraw = 'cleared'
+      return false
     })
     this.term.parser.registerCsiHandler({ final: 'H' }, params => {
-      if (params.length <= 2 && params.every(p => p === 0 || p === 1)) this.homed = true
+      if (!this.unsupported && this.awaitingRedraw && this.redraw !== 'homed'
+        && params.length <= 2 && params.every(p => p === 0 || p === 1)) {
+        try {
+          // Until home, wrapping at the bounded width can leave the cursor
+          // elsewhere. Only a full display erase is independent of it.
+          if (this.redraw !== 'cleared' || !this.blankScreen()) markUnseen(this.term)
+          this.redraw = 'homed'
+        } catch { this.dispose('error') }
+      }
       return false
     })
     for (const final of ['h', 'l']) {
@@ -415,13 +429,16 @@ export class TerminalActivity {
     this.publish(null)
   }
 
-  private beginRedraw(): void {
-    this.homed = false
-    markUnseen(this.term)
+  private blankScreen(): boolean {
+    const buffer = this.term.buffer.active
+    for (let i = 0; i < this.term.rows; i++) {
+      if (buffer.getLine(buffer.baseY + i)?.translateToString(true) !== '') return false
+    }
+    return true
   }
 
   private checkRedraw(): void {
-    if (this.unsupported || !this.homed || !this.awaitingRedraw || this.term.modes.synchronizedOutputMode) return
+    if (this.redraw !== 'homed' || this.queue.length || !this.awaitingRedraw) return
     const buffer = this.term.buffer.active
     for (let i = 0; i < this.term.rows; i++) {
       if (buffer.getLine(buffer.baseY + i)?.translateToString().includes(unseen) !== false) return
@@ -442,7 +459,7 @@ export class TerminalActivity {
             this.term.resize(next.cols, next.rows)
             if (!this.pendingResizes && this.awaitingRedraw) {
               this.unsupported = false
-              this.beginRedraw()
+              this.redraw = 'waiting'
             }
           }
           continue
@@ -454,11 +471,12 @@ export class TerminalActivity {
           this.writing = false
           if (next.length > this.pendingAtEnter) this.drawnSinceEnter = true
           this.pendingAtEnter = Math.max(0, this.pendingAtEnter - next.length)
+          if (this.sampleDue) this.sample()
+          this.schedule()
           this.drain()
         })
         return
       }
-      this.checkRedraw()
       this.schedule()
     } catch { this.dispose('error') }
   }
@@ -490,19 +508,30 @@ export class TerminalActivity {
   }
 
   private schedule(): void {
-    if (this.timer) return
+    if (this.timer || this.disposed) return
     this.timer = setTimeout(() => {
       this.timer = undefined
       if (this.disposed) return
-      try {
-        if (this.writing || this.queue.length) return
-        if (!this.complete) return this.publish(null)
-        const result = classifyScreen(this.cli, this.logicalTail())
-        if (this.drawnSinceEnter && (result === 'working' || result === 'approval-needed')) this.submitted = false
-        this.publish(this.submitted && result === 'idle' ? null : result)
-      } catch { this.dispose('error') }
+      // Continuous output may never empty the queue. Sample at the next
+      // write boundary, without publishing idle from an intermediate frame.
+      if (this.writing) this.sampleDue = true
+      else this.sample()
     }, 80)
     this.timer.unref()
+  }
+
+  private sample(): void {
+    this.sampleDue = false
+    try {
+      if (this.unsupported || this.term.modes.synchronizedOutputMode) return this.publish(null)
+      // Keep the submission guard through the first classification, even
+      // when a history recall produces no printable input before Enter.
+      this.checkRedraw()
+      if (this.awaitingRedraw) return this.publish(null)
+      const result = classifyScreen(this.cli, this.logicalTail())
+      if (this.drawnSinceEnter && (result === 'working' || result === 'approval-needed')) this.submitted = false
+      this.publish((this.submitted || this.queue.length) && result === 'idle' ? null : result)
+    } catch { this.dispose('error') }
   }
 
   dispose(reason: StopReason = 'closed'): void {

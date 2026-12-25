@@ -189,6 +189,38 @@ test('ConPTY home + erase to end on every row must replace even the first column
   assert.deepEqual(screen.composer, { state: 'empty' })
 })
 
+test('a cursor-dependent erase before home cannot establish redraw coverage', async t => {
+  const screen = new TerminalActivity('codex', tooWide, () => {})
+  t.after(() => screen.dispose())
+  // At 513 columns this leaves the cursor after the working indicator.
+  // The bounded copy clamps the move to column 80 and backs up to column 1.
+  screen.output('\x1b[H' + working + '\x1b[131G\x1b[80D')
+  screen.resize(normal)
+  const prompt = '\x1b[H\x1b[2;1H' + box('›', '? for shortcuts').join('\r\n') + '\x1b[3;3H'
+  screen.output('\x1b[J' + prompt)
+  await delay(150)
+  unavailable(screen)
+  screen.output('\x1b[2J' + prompt)
+  await expectState(screen, 'idle')
+  assert.deepEqual(screen.composer, { state: 'empty' })
+  screen.resize(tooWide)
+  screen.resize(normal)
+  screen.output('\x1b[H\x1b[2J' + ready)
+  await expectState(screen, 'idle')
+})
+
+test('positioned ConPTY rows do not inherit wraps from the bounded screen', async t => {
+  const screen = new TerminalActivity('claude', tooWide, () => {})
+  t.after(() => screen.dispose())
+  screen.output('a'.repeat(100))
+  screen.resize(normal)
+  const rows = box('❯', '? for shortcuts')
+  screen.output(Array.from({ length: normal.rows }, (_, i) =>
+    '\x1b[' + (i + 1) + ';1H' + (rows[i] ?? '') + '\x1b[K').join('') + '\x1b[2;3H')
+  await expectState(screen, 'idle')
+  assert.deepEqual(screen.composer, { state: 'empty' })
+})
+
 test('queued generations, split control sequences, synchronized output and alternate buffers stay isolated', async t => {
   const screen = new TerminalActivity('codex', normal, () => {})
   t.after(() => screen.dispose())
@@ -248,6 +280,41 @@ test('a resize cannot clear a pending submission, including history recall while
     await expectState(screen, 'idle')
     assert.deepEqual(screen.composer, { state: 'empty' })
   }
+})
+
+test('history Enter before the first recovered classification still waits for a turn', async t => {
+  const screen = new TerminalActivity('claude', tooWide, () => {})
+  t.after(() => screen.dispose())
+  screen.input('\x1b[A')
+  screen.resize(normal)
+  screen.output(boxFrame(['❯ run tests'], '? for shortcuts'))
+  for (let i = 0; i < 100 && screen.diagnostic === 'updating'; i++) await delay(2)
+  screen.input('\r')
+  screen.output(boxFrame(['❯'], '? for shortcuts'))
+  await delay(150)
+  assert.equal(screen.diagnostic, 'submitted')
+  assert.equal(screen.activity, null)
+  assert.equal(screen.composer, null)
+})
+
+test('a continuous stream of writes cannot hide a submitted turn', async t => {
+  const idle = boxFrame(['❯'], '? for shortcuts')
+  const screen = await shownIn(t, 'claude', idle)
+  await expectState(screen, 'idle')
+  screen.input('do it\r')
+  const busy = boxFrame(['❯'], 'esc to interrupt')
+  // Feed the next frame while xterm is still processing the previous one.
+  const term = screen['term']
+  const write = term.write.bind(term)
+  let streaming = true
+  t.mock.method(term, 'write', (data: string, done: () => void) => write(data, () => {
+    if (streaming) screen.output(busy)
+    done()
+  }))
+  screen.output(busy)
+  try { await expectState(screen, 'working') } finally { streaming = false }
+  screen.output(idle)
+  await expectState(screen, 'idle')
 })
 
 test('pre-Enter writes cannot confirm a local command and queue overflow remains terminal', async t => {
