@@ -254,7 +254,7 @@ export class LinuxSessionRelay {
       return { tool }
     }
     const joining = args[0] === 'join' && (this.cli !== 'copilot' || args.length === 1)
-    const starting = args[0] === 'start' || (args[0] === 'pr-reviewers' && args[1] === '-Action' && args[2] === 'start')
+    const starting = args[0] === 'start' || (args[0] === 'pr-reviewers' && args[1] === '-Action' && (args[2] === 'start' || args[2] === 'before-push'))
     const prompt = await this.binding.verify(this.launchPid, pid, sessionId, joining ? 'join' : starting ? 'host' : null)
     if (prompt && 'command' in prompt) return prompt
     return parseWslMeetingCommand(this.cwd, args, text, prompt)

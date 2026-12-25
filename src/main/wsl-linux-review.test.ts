@@ -22,6 +22,38 @@ const responder = fixture(String.raw`
   })
 `)
 
+test('only posts-only Codex meetings run outside Git and keep the read-only sandbox', linux, async t => {
+  const repo = await repository()
+  t.after(repo.cleanup)
+  const reviewer = { cli: 'codex', id: 'codex' } as const
+  const normal = reviewArgs(reviewer)
+  assert.ok(!normal.includes('--skip-git-repo-check'))
+  const seat = new LinuxReviewSeat(repo.folder, repo, async (entry, _signal, postsOnly) => {
+    const args = reviewArgs(entry, postsOnly)
+    assert.ok(args.includes('--skip-git-repo-check'))
+    assert.deepEqual(args.filter(arg => arg !== '--skip-git-repo-check'), normal)
+    assert.ok(args.includes('read-only'))
+    return { cli: 'codex', program: 'codex', args, env: {} }
+  })
+  t.after(() => seat.close())
+  const dir = await seat.request({ op: 'reviewer-open', code: null, reviewer })
+  assert.ok(typeof dir === 'string')
+  await assert.rejects(access(join(dir, '.git')))
+})
+
+test('Linux meetings include the trusted post and vote deferral rules only when active', linux, async () => {
+  const echo = fixture("console.log(require('node:fs').readFileSync(0, 'utf8').replace('Receipt: ', ''))")
+  for (const kind of ['post', 'vote'] as const) {
+    const turn = { mode: 'meeting', kind, round: 6, post: 'Check', replies: '', changes: '', snapshot: '' } as const
+    const prompt = (deferral: boolean) => runLinuxReview(echo, '/', { ...turn, deferral }, new AbortController().signal)
+    const plain = await prompt(false)
+    assert.doesNotMatch(plain, /Deferring minor findings is on/)
+    assert.match(plain, kind === 'post' ? /For each finding, say what supports it/ : /After OBJECT, name each open item and what supports it/)
+    assert.match(plain, /Use source evidence/)
+    assert.match(await prompt(true), kind === 'post' ? /record eligible minor points/ : /you may AGREE/)
+  }
+})
+
 test('Linux reviewer arguments are independent of workspace permission presets', () => {
   for (const cli of ['codex', 'copilot', 'claude', 'antigravity'] as const) {
     const args = reviewArgs({ cli, id: cli, model: 'test' })

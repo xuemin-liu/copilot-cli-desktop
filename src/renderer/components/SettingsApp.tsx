@@ -741,8 +741,8 @@ function WorkspaceProfileEditor({
       <div className="profile-path">{workspaceLabel(profile)}</div>
       {profile.wsl && <p className="settings-disclaimer">Sessions use the Linux CLI’s sign-in and settings. Use a custom model ID to override its default.
         To start a session in a new or an existing Git worktree, choose it under Start in when you start the session. The session opens as a tab of this workspace and runs in the worktree.
-        Reviewers run on Windows with their own sign-in.
-        They can review meeting posts and shared patches, or use an approved matching Windows clone for code and pull requests.</p>}
+        Install and sign in to reviewer CLIs in this distribution. Reviewers use private Linux checkouts.
+        For pull requests, configure Git and forge access in Linux.</p>}
       <div className="settings-form-grid">
         <label>Profile name
           <input type="text" maxLength={100} value={name} onChange={(event) => setName(event.target.value)} />

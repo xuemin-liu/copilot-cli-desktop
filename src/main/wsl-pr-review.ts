@@ -21,6 +21,7 @@ export function wslPull(pr: string) {
 
 export function validWslPr(action: WslPrAction, validPost: (text: unknown) => boolean): boolean {
   switch (action.action) {
+    case 'before-push': return action.prompt?.intent === 'deliver-pr' && Number.isSafeInteger(action.prompt.offset) && action.prompt.offset >= 0
     case 'start': {
       const { prompt } = action
       const pr = wslPull(action.pr)
