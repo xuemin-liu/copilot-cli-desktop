@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
 import { cleanSendText } from './keep-going.js'
 import type { DeliveryState } from './workflow-deliveries.js'
@@ -47,7 +47,7 @@ export interface Schedule {
   /** The session's folder, CLI version and permissions when it was set: a change means it is not sent. */
   snapshot: string
 }
-export type OccurrenceHold = 'missed' | 'target'
+export type OccurrenceHold = 'missed' | 'target' | 'receipt'
 export interface Occurrence {
   id: string
   scheduleId: string
@@ -160,6 +160,10 @@ function validEnd(end: ScheduleEnd | undefined, kind: Schedule['kind'], now: num
   throw new ScheduleRejected('Choose a valid end for the schedule.')
 }
 
+export type ScheduleEdit = Pick<Schedule, 'id' | 'kind' | 'text' | 'everyMs' | 'end' | 'sent'> & { nextAt: number; revision: string }
+const revision = (row: Schedule) => createHash('sha256').update(JSON.stringify(row)).digest('hex')
+const recipient = (value: unknown): value is string => id(value) || typeof value === 'string' && /^wsl:[0-9a-f]{64}$/.test(value)
+
 const id = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f-]{36}$/.test(value)
 
 export class WorkflowSchedules {
@@ -183,11 +187,33 @@ export class WorkflowSchedules {
   }
   close(): void { this.db.close() }
 
-  create(input: ScheduleInput): Schedule {
+  editDetails(scheduleId: string, sessionId: string, snapshot: string): ScheduleEdit {
+    const row = this.get(scheduleId)
+    if (!row || row.state !== 'active' || row.sessionId !== sessionId || row.snapshot !== snapshot
+      || row.nextAt === null || this.pending(scheduleId)) throw new ScheduleRejected('This schedule changed or has a pending prompt.')
+    const { id, kind, text, everyMs, end, sent, nextAt } = row
+    return { id, kind, text, everyMs, end, sent, nextAt, revision: revision(row) }
+  }
+
+  edit(scheduleId: string, expected: string, input: ScheduleInput): void {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const row = this.editDetails(scheduleId, input.sessionId, input.snapshot)
+      if (row.revision !== expected || row.nextAt <= this.clock()) throw new ScheduleRejected('This schedule changed or is due. Reopen it to edit.')
+      const { text, kind, everyMs, end, nextAt } = this.validate(input)
+      if (end.kind === 'count' && end.count <= row.sent) throw new ScheduleRejected('Choose a total greater than the number already sent.')
+      if (end.kind === 'until' && end.at < nextAt) throw new ScheduleRejected('Choose an end time at or after the next prompt.')
+      this.db.prepare('UPDATE schedules SET body=?,kind=?,every_ms=?,end_json=?,next_at=? WHERE id=?')
+        .run(text, kind, everyMs, JSON.stringify(end), nextAt, scheduleId)
+      this.db.exec('COMMIT')
+    } catch (error) { this.db.exec('ROLLBACK'); throw error }
+  }
+
+  private validate(input: ScheduleInput) {
     const now = this.clock()
     const text = redactDiagnosticText(cleanSendText(String(input.text ?? ''), SCHEDULE_TEXT_CHARS))
     if (!text) throw new ScheduleRejected('Write the message to send.')
-    if (!id(input.sessionId) || typeof input.projectId !== 'string' || !input.projectId || typeof input.snapshot !== 'string') throw new ScheduleRejected('This session cannot take scheduled prompts.')
+    if (!recipient(input.sessionId) || typeof input.projectId !== 'string' || !input.projectId || typeof input.snapshot !== 'string') throw new ScheduleRejected('This session cannot take scheduled prompts.')
     if (input.kind !== 'once' && input.kind !== 'every') throw new ScheduleRejected('Choose when to send it.')
     if (!Number.isFinite(input.at)) throw new ScheduleRejected('Choose when to send it.')
     const at = Math.round(input.at)
@@ -200,6 +226,11 @@ export class WorkflowSchedules {
     }
     if (at < now - 1_000 || at - now > SCHEDULE_MAX_AHEAD_MS) throw new ScheduleRejected('Choose a time from now to 30 days ahead.')
     const end = validEnd(input.end, input.kind, now)
+    return { text, kind: input.kind, everyMs, end, nextAt: Math.max(at, now), now }
+  }
+
+  create(input: ScheduleInput): Schedule {
+    const { text, everyMs, end, nextAt, now } = this.validate(input)
     const active = this.list().filter(schedule => schedule.state === 'active')
     if (active.length >= SCHEDULE_MAX_ACTIVE) throw new ScheduleRejected(`At most ${SCHEDULE_MAX_ACTIVE} schedules can be active.`)
     if (active.filter(schedule => schedule.sessionId === input.sessionId).length >= SCHEDULE_MAX_PER_SESSION) throw new ScheduleRejected(`At most ${SCHEDULE_MAX_PER_SESSION} schedules per session.`)
@@ -207,7 +238,7 @@ export class WorkflowSchedules {
     if (this.count() >= MAX_ROWS) throw new ScheduleRejected('Schedule history is full; delete ended schedules first.')
     const schedule: Schedule = {
       id: randomUUID(), sessionId: input.sessionId, projectId: input.projectId, title: redactDiagnosticText(cleanSendText(String(input.title ?? ''), 120)) || 'Copilot session',
-      text, kind: input.kind, everyMs, end, createdAt: now, nextAt: Math.max(at, now), sent: 0, state: 'active', endReason: null, snapshot: input.snapshot,
+      text, kind: input.kind, everyMs, end, createdAt: now, nextAt, sent: 0, state: 'active', endReason: null, snapshot: input.snapshot,
     }
     this.db.prepare('INSERT INTO schedules(id,session,project,title,body,kind,every_ms,end_json,created_at,next_at,sent,state,end_reason,snapshot) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
       .run(schedule.id, schedule.sessionId, schedule.projectId, schedule.title, schedule.text, schedule.kind, schedule.everyMs, JSON.stringify(schedule.end),
@@ -368,7 +399,7 @@ export class WorkflowSchedules {
 
   private decodeSchedule(row: Record<string, unknown>): Schedule {
     const end = JSON.parse(String(row.end_json)) as ScheduleEnd
-    if (!id(row.id) || !id(row.session) || !['once', 'every'].includes(String(row.kind)) || !['active', 'ended'].includes(String(row.state)) || typeof row.body !== 'string')
+    if (!id(row.id) || !recipient(row.session) || !['once', 'every'].includes(String(row.kind)) || !['active', 'ended'].includes(String(row.state)) || typeof row.body !== 'string')
       throw new Error('Invalid stored schedule')
     return {
       id: row.id, sessionId: row.session, projectId: String(row.project), title: String(row.title), text: row.body, kind: row.kind as Schedule['kind'],

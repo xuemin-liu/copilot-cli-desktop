@@ -71,9 +71,20 @@ A session can have 10 active schedules, and Desktop 50 in all; each schedule kee
 prompts. A prompt the session recorded counts towards **a number of times** even if its answer failed. Schedules
 belong to the conversation: they follow it if its tab is reopened, and are listed in the session's bar with **Delete**.
 
-Scheduled prompts have the same requirements as [keep going](keep-going.md): a local Copilot session on the verified
+Scheduled prompts have the same requirements as [keep going](keep-going.md). Use a local or WSL Copilot session on the verified
 CLI version, whose conversation the desktop has bound. A schedule also stays tied to the folder, CLI version and
 permissions the session had when it was created.
+
+Choose **Edit** beside an active schedule to change its message, timing or end condition. Editing just the message
+keeps the next run and the number already sent. A new total includes those earlier sends. A changed repeat interval
+starts one interval after saving. Finish or discard a pending run before editing. If a run occurs or is skipped while
+you edit, reopen the editor to see the updated schedule.
+
+In WSL, use a Copilot session with shell access and a connected helper. The schedule belongs to that Linux user,
+distribution, project, folder and conversation. Switching to a different conversation or distribution cannot redirect
+it. Desktop does not start WSL to run a prompt. Reopen the original conversation to review held runs in **Needs you**
+or to check an uncertain handoff. If a connection drops during a paste, inspect the prompt for unsent text first.
+For a scheduled handoff, **Discard handoff** needs the connected conversation to check whether the prompt ran.
 
 ## Sending
 

@@ -9,19 +9,31 @@ export function desktopSendDelivery(delivery: Pick<WorkflowDelivery, 'scope'>): 
   return delivery.scope.startsWith('keep-going:') || delivery.scope.startsWith('schedule:')
 }
 
+export async function actOnHandoff(id: string, action: 'retry' | 'discard'): Promise<string | null> {
+  try {
+    const result = await window.copilotDesktop.deliveryAction(id, action)
+    return result === 'checking-history'
+      ? 'This conversation has a large history. Keep the tab open and choose Discard handoff again to continue checking it.'
+      : null
+  } catch { return 'The handoff changed or could not be updated.' }
+}
+
 export function DeliveryQueue({ deliveries, error, tabs, tasks }: WorkflowSessions & { deliveries: readonly WorkflowDelivery[]; error: string | null }): JSX.Element | null {
   const [failure, setFailure] = useState<string | null>(null)
   const pending = deliveries.filter(d => !['answered','cancelled'].includes(d.state))
   if (!pending.length && !error) return null
   const act = (id: string, action: 'retry' | 'discard'): void => {
     setFailure(null)
-    void window.copilotDesktop.deliveryAction(id, action).catch(() => setFailure('The handoff changed or could not be updated.'))
+    void actOnHandoff(id, action).then(setFailure)
   }
   return <details className="needs-you" open><summary>Handoffs · {pending.length}</summary>
     {(error || failure) && <p role="status">{error || failure}</p>}
     <ul>{pending.map(d => <li key={d.id}><strong>{d.source}</strong><span>{d.state}</span>
       <WorkflowSessionLink sessionId={d.sessionId} tabs={tabs} tasks={tasks} onError={setFailure} />
-      {d.state === 'uncertain' && (isRuleInvestigation(d.source) ? <>
+      {d.state === 'uncertain' && (d.retryUnavailable ? <>
+        <p>The original follow-up enrollment is unavailable. Check the session and continue manually if needed before discarding this handoff.</p>
+        <button type="button" onClick={() => act(d.id, 'discard')}>Discard handoff</button>
+      </> : isRuleInvestigation(d.source) ? <>
         <p>This investigation may have already run. Inspect the linked session and continue there manually if needed. Discard this handoff to release its slot.</p>
         <button type="button" onClick={() => act(d.id, 'discard')}>Discard handoff</button>
       </> : desktopSendDelivery(d) ? <>

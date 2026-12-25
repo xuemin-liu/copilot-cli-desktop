@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { join } from 'node:path'
 import { killWindowsProcessTree } from './process-tree.js'
-import { detectApprovalPrompt, extractSessionId } from './approval-heuristic.js'
+import { approvalOutsideIdleComposer, detectApprovalPrompt, extractSessionId } from './approval-heuristic.js'
 import { copilotSessionRoot } from './session-fork.js'
 import { SessionPermissionMonitor, readSessionLogBoundary, statSessionLog } from './session-permission-monitor.js'
 import { isValidSessionId } from './session-id.js'
@@ -143,8 +143,46 @@ export class PtySession extends EventEmitter {
 
   private screen?: TerminalActivity
   get screenActivity() { return this.screen?.activity ?? null }
+  get currentScreenRows(): string[] | null { return this.screen?.currentRows() ?? null }
+  get screenDiagnostic() {
+    if (this.screen) return `activity=${this.screen.diagnostic}` as const
+    if (this.composerScreen) return `composer=${this.composerScreen.diagnostic}` as const
+    return 'none' as const
+  }
 
   get idleCopilotPrompt() { return this.screen?.idleCopilotPrompt ?? null }
+  get wslPasteComposer() { return this.screen?.wslPasteComposer ?? null }
+  get copilotApprovalVisible() { return this.screen?.copilotApprovalVisible === true }
+  get copilotQuestionStep() { return this.screen?.copilotQuestionStep ?? null }
+  get copilotInputFrame() { return this.screen?.copilotInputFrame ?? null }
+  get copilotApprovalOutsidePrompt(): boolean {
+    const frame = this.copilotInputFrame
+    return !!frame && approvalOutsideIdleComposer(frame.outside, frame.controls)
+  }
+  /** A verified paste can repaint the transcript as well as the draft. */
+  clearEchoApproval(): boolean {
+    if (this.statusValue !== 'approval-needed' || this.screenActivity !== 'idle') return false
+    const frame = this.copilotInputFrame
+    if (!frame || !detectApprovalPrompt([...frame.body, frame.outside].join('\n'))
+      || approvalOutsideIdleComposer(frame.outside, frame.controls)) return false
+    this.heuristicBuffer = ''
+    this.setStatus('running')
+    return true
+  }
+  /** Called only after a fresh idle Linux log read over a quiet screen. */
+  clearStaleApproval(confirmedReceipt = false): boolean {
+    if (this.statusValue !== 'approval-needed') return false
+    const frame = this.copilotInputFrame
+    if (!frame?.empty || approvalOutsideIdleComposer(frame.outside, frame.controls)) return false
+    // A fast reply can skip the sampled working frame. Retire the Enter
+    // only after excluding an actual approval and verifying its receipt.
+    if (confirmedReceipt) this.confirmEmptyCopilotPrompt()
+    if (this.idleCopilotPrompt !== 'empty') return false
+    this.heuristicBuffer = ''
+    this.setStatus('running')
+    return true
+  }
+  confirmEmptyCopilotPrompt(): void { this.screen?.confirmEmptyCopilotPrompt() }
 
   /** Host Copilot's screen, read only to check its prompt box. Its status comes from the event log, never from here. */
   private composerScreen: TerminalActivity | undefined
@@ -655,11 +693,13 @@ export class PtySession extends EventEmitter {
       throw error
     } finally { settled?.() }
     this.pty = pty
+    const spawnSize = { cols: spawnCols, rows: spawnRows }
     if (this.options.screenCli && !this.options.monitorSessionPermissions) {
-      this.screen = new TerminalActivity(this.options.screenCli, this.dimensions, () => this.emit('screen-activity'))
+      this.screen = new TerminalActivity(this.options.screenCli, spawnSize, () => this.emit('screen-activity'))
     } else if (this.options.monitorSessionPermissions) {
-      this.composerScreen = new TerminalActivity('copilot', this.dimensions, () => {})
+      this.composerScreen = new TerminalActivity('copilot', spawnSize, () => {})
     }
+    if (this.options.watchMeetingTrust) this.trustScreen = new TerminalActivity('copilot', spawnSize, () => {})
     if (this.options.monitorSessionPermissions && !this.options.args.includes('--resume') && this.activity === null) {
       this.startupTail = ''
       for (const event of ['activity', 'session-record-reset', 'session-id']) {
@@ -687,10 +727,10 @@ export class PtySession extends EventEmitter {
     // so the new pty doesn't stay stuck at a size it was told to abandon
     // before it ever existed.
     if (this.options.cols !== spawnCols || this.options.rows !== spawnRows) {
+      this.resizeScreens()
       pty.resize(this.options.cols, this.options.rows)
     }
 
-    if (this.options.watchMeetingTrust) this.trustScreen = new TerminalActivity('copilot', this.dimensions, () => {})
     pty.onData((data: string) => {
       this.trustScreen?.output(data)
       this.screen?.output(data)
@@ -805,10 +845,14 @@ export class PtySession extends EventEmitter {
     if (cols === this.options.cols && rows === this.options.rows) return
     this.options.cols = cols
     this.options.rows = rows
-    this.screen?.resize({ cols, rows })
-    this.composerScreen?.resize({ cols, rows })
-    this.trustScreen?.resize({ cols, rows })
+    this.resizeScreens()
     this.pty?.resize(cols, rows)
+  }
+
+  private resizeScreens(): void {
+    this.screen?.resize(this.dimensions)
+    this.composerScreen?.resize(this.dimensions)
+    this.trustScreen?.resize(this.dimensions)
   }
 
   stop(options?: { skipDiscovery: boolean }): Promise<void> {

@@ -22,6 +22,9 @@ test('Linux reviews expose the PR and tracking controls without a fictitious con
   assert.match(markup,/Open PR/)
   assert.match(markup,/Watching new revisions/)
   assert.match(markup,/End tracking/)
+  assert.doesNotMatch(markup,/Allow ten more/)
+  const capped=renderToStaticMarkup(<WorkflowTasks tasks={[{...task,reviewExtension:'linux-review:offer'}]} />)
+  assert.match(capped,/Allow ten more/)
   assert.doesNotMatch(markup,/Open session|Open it from History|CLI session keeps running|Structured reports/)
 })
 
@@ -46,6 +49,12 @@ test('a WSL task opens an existing tab and offers Linux recovery after close',as
   assert.match(handoffs,/continue there manually/)
   assert.match(handoffs,/Discard handoff/)
   assert.doesNotMatch(handoffs,/Send again/)
+  const expired=renderToStaticMarkup(<DeliveryQueue tasks={[task]} error={null} deliveries={[{
+    id:'expired',sessionId:task.sessionId,source:'github/batch/old',revision:'one',scope:'previous',text:'',state:'uncertain',retryUnavailable:true,
+  }]} />)
+  assert.match(expired,/original follow-up enrollment is unavailable/)
+  assert.match(expired,/Discard handoff/)
+  assert.doesNotMatch(expired,/Send again/)
   const history=renderToStaticMarkup(<WorkflowAutomations tasks={store.list()} profiles={[]} rules={[]} paused={false} pausedProjects={[]} previews={[{
     id:'item',ruleId:'rule',sessionId:task.sessionId,key:'source',revision:'one',version:'v',title:'Investigation',summary:'',createdAt:1,state:'started',
   }]} />)

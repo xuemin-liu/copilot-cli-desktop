@@ -4,18 +4,18 @@
 
 Open the project and sign in to GitHub CLI in its distribution. Use a writable Copilot 1.0.105 conversation on the clean PR branch and track it in Tasks. Enrollment is tied to the distribution, checkout, session and account. Re-enroll after changing the process or account. Leave an empty prompt for automatic delivery.
 
-**Known limitation after a WSL session relaunch.** In **Handoffs**, **Send again** can still appear for an uncertain GitHub follow-up after the original enrollment has expired. Choosing it leaves the batch queued under the old enrollment. Re-enrolling does not transfer the queued batch.
+**Recovering a follow-up after a WSL session relaunch.** Check the linked conversation and PR before acting on an uncertain handoff. Use **Send again** only if the work has not already run. Desktop checks the original enrollment again before accepting a retry.
 
-Check the linked conversation and PR first. If the original session and enrollment are still active, use **Send again** only if the work has not already run. If the session was relaunched or the enrollment was replaced, finish any missing work manually and choose **Discard handoff**. If you already retried, choose **Discard queued handoff** to clear the stranded batch.
+If that enrollment is unavailable, **Handoffs** offers **Discard handoff**. Finish any missing work manually first. Re-enrolling does not transfer earlier feedback. If an older version left a retry queued under an expired enrollment, use **Discard queued handoff** to clear it.
 
 Ask Copilot to review a named PR, fix PR feedback, or review new PRs. Confirm the action in Desktop. The Linux helper uses `pr-start` without arguments in the original chat. Use Settings to choose a project review tier. Tiered reviews share the diff and relevant code with the configured Linux providers and show advisory results in Tasks.
 
 The existing review loop uses private Linux checkouts and the project’s reviewers for your own open PRs. Fetch both branches in Linux before review. Findings are posted through Linux GitHub CLI. Desktop asks before posting a clean review comment. A review comment grants no merge permission. The loop watches new revisions and marked replies. A lost response is checked against the exact comment on the PR and never triggers an automatic repost.
 
-### Known WSL review limitations
+### WSL review limits and recovery
 
-- **Extra reviews on the same commit** ([#759](https://github.com/xuemin-liu/copilot-cli-desktop/issues/759)). The Linux reviewer counts up to 30 review attempts per PR, including the initial review. It does not enforce the three-continuation limit per head. A fourth marked author reply on the same commit can trigger more model calls and another findings comment without asking you to extend the allowance. Choose **End tracking** in Tasks before posting another marked reply if you want reviews to stop.
-- **Updates during a review** ([#760](https://github.com/xuemin-liu/copilot-cli-desktop/issues/760)). Desktop can accept an update while a Linux reviewer is still running. Wait for the review to finish in Tasks, then pause automatic work before choosing **Restart to update**.
+- **Review allowance.** The Linux review loop starts with three continuations per PR head and 30 attempts in total, including the initial review. A fourth marked reply on the same commit waits for your decision. In Tasks, choose **Allow ten more** to increase the overall allowance and any exhausted allowance for that head, up to 100. The pending input stays eligible across restarts. Choose **End tracking** to stop monitoring.
+- **Desktop updates.** Desktop waits for active Linux reviewers to finish before installing an update. An idle monitor does not prevent installation. If you see a warning, let the review finish in Tasks and choose **Restart to update** again.
 
 If Tasks shows **Review interrupted** after a restart, Desktop has already recorded the attempt, even if the reviewer posted nothing.
 
@@ -108,7 +108,7 @@ permissions, which govern its edits, commits and pushes, and, unlike a follow-up
   queued, in flight or unsettled. A changes-requested review after it, a dismissal or a push clears it.
 - Both PR loops read their PR every twenty seconds, so a review comment reaches the author, and a push reaches the
   reviewer, within about twenty seconds. Reading uses no model; a model runs only when there is something to act on.
-- The fix loop and native review loop start with three continuations per PR head and thirty in total. The [WSL review loop has different limits](#known-wsl-review-limitations). **Allow ten more** increases the total allowance and, when the current head has reached its own allowance, increases that allowance too. The ceiling is one hundred. A spent
+- The fix loop and native review loop start with three continuations per PR head and thirty in total. See [WSL review limits and recovery](#wsl-review-limits-and-recovery). **Allow ten more** increases the total allowance and, when the current head has reached its own allowance, increases that allowance too. The ceiling is one hundred. A spent
   loop still notices approvals and merges. Each turn may run for thirty minutes. CI is read only when you ask for it.
 
 ## Review loop (PR reviewer)

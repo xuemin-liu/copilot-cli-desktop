@@ -55,7 +55,7 @@ export function markerInFinal(finalMessage: string | null): boolean {
 
 export type KeepGoingStop =
   | 'off' | 'reported' | 'marker' | 'no-progress' | 'model-error' | 'budget' | 'interrupted' | 'person-typed'
-  | 'changed' | 'closed' | 'paused' | 'store-error' | 'lost' | 'unavailable'
+  | 'changed' | 'closed' | 'paused' | 'store-error' | 'lost' | 'unavailable' | 'receipt'
 
 /** Stops the person caused: they need no Needs-you item. */
 export const PERSON_STOPS: readonly KeepGoingStop[] = ['off', 'person-typed', 'interrupted']
@@ -75,6 +75,7 @@ export function keepGoingStopLabel(reason: KeepGoingStop, reportPending = false)
     case 'paused': return 'Automatic work is paused.'
     case 'store-error': return 'Handoff history is unavailable.'
     case 'lost': return 'The session did not record a nudge as sent. Check Handoffs.'
+    case 'receipt': return 'Desktop could not verify your last input. Check the Copilot prompt before restarting Keep going.'
     case 'unavailable': return 'Keep going is unavailable for this session now.'
   }
 }

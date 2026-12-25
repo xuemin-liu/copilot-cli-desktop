@@ -728,6 +728,8 @@ test('a slow start keeps its launch connection for usage and limits, and a faile
   }
   await build({ stdin: { contents: 'export { prepareWslSession } from "./wsl-session.ts"; export { terminal } from "./node-pty-backend.js"', resolveDir: resolve('src/main') },
     outfile, bundle: true, packages: 'external', platform: 'node', format: 'esm', plugins: [{ name: 'boundaries', setup(builder) {
+      // This test bundles source files. Load the same generated Unicode tables as Electron.
+      builder.onResolve({ filter: /^\.\/copilot-unicode\.js$/ }, () => ({ path: resolve('dist/src/main/copilot-unicode.js') }))
       builder.onResolve({ filter: /^\.\/(node-pty-backend|wsl-process)\.js$/ }, args => ({ path: args.path, namespace: 'boundary' }))
       builder.onLoad({ filter: /.*/, namespace: 'boundary' }, args => ({ loader: 'js', contents: boundaries[args.path]!, resolveDir: resolve('src/main') }))
     } }] })

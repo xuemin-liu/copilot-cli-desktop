@@ -103,6 +103,14 @@ test('interactive reviewer trust requires the live exact folder and one-time cho
   assert.equal(session.acceptMeetingFolderOnce(), false)
   await paint(frame(cwd))
   assert.equal(session.meetingFolderTrust, 'once')
+  session.resize(513, 30)
+  assert.equal(session.acceptMeetingFolderOnce(), false)
+  session.resize(200, 42)
+  pty.emit('data', '\x1b[H' + frame(cwd))
+  await new Promise(resolve => setTimeout(resolve, 120))
+  assert.equal(session.meetingFolderTrust, null)
+  await paint(frame(cwd))
+  assert.equal(session.meetingFolderTrust, 'once')
   pty.emit('data', '\x1b[2J') // A repaint in flight invalidates a pending decision.
   assert.equal(session.acceptMeetingFolderOnce(), false)
   await paint(frame(cwd))
@@ -834,6 +842,60 @@ test('a resize() that arrives while spawnPty() is still resolving is still appli
   // spawned with.
   assert.deepEqual(pty.resized, [[167, 57]])
   assert.deepEqual(session.dimensions, { cols: 167, rows: 57 })
+})
+
+test('an oversized spawn reconciles a pending resize without trusting a partial composer', async t => {
+  const pty = new FakePty()
+  pty.pid = 0
+  const session = new PtySession({ file: 'copilot', args: [], cwd: '.', cols: 513, rows: 30,
+    monitorSessionPermissions: true, spawnPty: fakeSpawnPty(pty) })
+  t.after(() => session.stop())
+  const start = session.start()
+  session.resize(80, 24)
+  await start
+  assert.deepEqual(pty.resized, [[80, 24]])
+  const prompt = '\x1b[H────────\r\n❯\r\n────────\r\nInteractive · Manual Approval · / commands\x1b[2;3H'
+  pty.emit('data', prompt)
+  await new Promise(resolve => setTimeout(resolve, 120))
+  assert.equal(session.screenDiagnostic, 'composer=awaiting-redraw')
+  assert.equal(session.composer, null)
+  pty.emit('data', '\x1b[2J' + prompt)
+  for (let i = 0; !session.composer && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(session.composer, { state: 'empty' })
+  assert.equal(session.screenActivity, null)
+  assert.deepEqual(pty.written, [])
+})
+
+test('a shared large resize lets each background tab recover independently', async t => {
+  const tabs = await Promise.all((['codex', 'claude'] as const).map(async cli => {
+    const pty = new FakePty()
+    const session = new PtySession({ file: cli, args: [], cwd: '.', screenCli: cli, spawnPty: fakeSpawnPty(pty) })
+    await session.start()
+    t.after(() => session.stop())
+    const redraw = async () => {
+      const changed = once(session, 'screen-activity', { signal: AbortSignal.timeout(3000) })
+      pty.emit('data', '\x1b[2J\x1b[H────────\r\n' + (cli === 'claude' ? '❯' : '›') + '\r\n────────\r\n? for shortcuts')
+      await changed
+      assert.equal(session.screenActivity, 'idle')
+    }
+    await redraw()
+    return { session, pty, redraw }
+  }))
+  for (const { session } of tabs) session.resize(513, 30)
+  for (const { session, pty } of tabs) {
+    assert.equal(session.screenDiagnostic, 'activity=unsupported-size')
+    assert.equal(session.screenActivity, null)
+    session.resize(80, 24)
+    assert.deepEqual(pty.resized, [[513, 30], [80, 24]])
+  }
+  await tabs[0]!.redraw()
+  assert.equal(tabs[1]!.session.screenDiagnostic, 'activity=awaiting-redraw')
+  await tabs[1]!.redraw()
+  for (const { session, pty } of tabs) {
+    assert.equal(session.activity, null)
+    assert.equal(session.status, 'running')
+    assert.deepEqual(pty.written, [])
+  }
 })
 
 test('write() and resize() safely ignore a session that has already exited', async () => {

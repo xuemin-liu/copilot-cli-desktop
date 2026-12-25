@@ -105,6 +105,8 @@ export interface CopilotDesktopBridge {
   gitDiscard(profileId: string, repoId: string, entryIds: string[], generation: number): Promise<GitOperationResult>
   gitBranches(profileId: string, repoId: string): Promise<GitBranchView[]>
   gitWorktrees(profileId: string, repoId: string, priorityPath?: string, request?: string): Promise<GitWorktreeView[]>
+  gitWorktreeStorage(profileId: string, repoId: string, request: string, path: string, expected: { branch: string | null; headOid: string }): Promise<import('../main/git-types.js').WorktreeStorageReport>
+  gitWorktreeStorageCancel(profileId: string, repoId: string, request: string): Promise<void>
   gitWorktreeRemove(profileId: string, repoId: string, path: string, expected: { branch: string | null; headOid: string }): Promise<GitOperationResult>
   gitBranch(profileId: string, repoId: string, action: 'create' | 'switch', name: string, expected: { branch: string | null; headOid: string }): Promise<GitOperationResult>
   gitCancel(profileId: string, repoId: string): Promise<void>
@@ -249,20 +251,21 @@ export interface CopilotDesktopBridge {
   setAutomationLimits(id:string,revision:string,version:string,daily:number|null,concurrency:number,confirmed:boolean):Promise<void>
   automationAction(id:string,action:'off'|'preview'|'automatic'|'start'|'delete',revision?:string,version?:string,confirmed?:boolean):Promise<void>
   pauseAutomatic(paused:boolean,projectId?:string):Promise<void>
-  deliveryAction(id: string, action: 'retry' | 'discard'): Promise<void>
+  deliveryAction(id: string, action: 'retry' | 'discard'): Promise<void | 'checking-history'>
   /** Keep going for one Copilot tab (docs/keep-going.md). */
-  setKeepGoing(tabId: string, enabled: boolean, options?: { delaySeconds?: number; budget?: number; message?: string }): Promise<void>
+  setKeepGoing(tabId: string, enabled: boolean, options?: { recipient?: string | null | undefined; delaySeconds?: number; budget?: number; message?: string; confirmation?: string }): Promise<void>
   keepGoingAction(tabId: string, action: 'more' | 'dismiss'): Promise<void>
   createProjectSchedule(input: import('../main/project-schedules.js').ProjectScheduleInput): Promise<void>
   projectScheduleAction(id: string, action: import('../main/project-schedules.js').ScheduleAction): Promise<void>
   /** Scheduled prompts (docs/scheduled-prompts.md). `at`: epoch ms of the one shot or the first repeat. */
-  createSchedule(tabId: string, input: { text: string; kind: 'once' | 'every'; at: number; everyMinutes?: number; end?: import('../main/workflow-schedules.js').ScheduleEnd }): Promise<void>
+  scheduleEdit(tabId: string, id: string): Promise<import('../main/workflow-schedules.js').ScheduleEdit>
+  createSchedule(tabId: string, input: { recipient?: string | null | undefined; editId?: string; revision?: string; text: string; kind: 'once' | 'every'; at: number; everyMinutes?: number; end?: import('../main/workflow-schedules.js').ScheduleEnd }): Promise<void>
   deleteSchedule(id: string): Promise<void>
   /** `send-now-here`: the person confirmed sending it, and the later repeats, to the session they saw (`token`). */
   scheduleOccurrenceAction(id: string, action: 'send-now' | 'send-now-here' | 'discard', token?: string): Promise<void>
   /** How the session of a held prompt changed since it was scheduled (folder, CLI, permissions), with the token that
    * confirms exactly that recipient; null when it did not change. */
-  scheduleRecipient(id: string): Promise<{ change: string; token: string } | null>
+  scheduleRecipient(id: string): Promise<{ change: string; token: string; unconfirmed?: boolean } | null>
   meetingAction(meetingId: string, action: 'stop' | 'resume' | 'join' | 'remove' | 'transcript' | 'use-answer', tabId?: string, role?: string): Promise<void>
   /** Remove finished items from the meeting strip: a closed meeting with all its runs, or finished runs. Display only. */
   hideStripItems(request: { meetings: string[]; groups: string[] }): Promise<void>

@@ -278,3 +278,40 @@ test('a version 1 schedule file gains the recorded column', async () => {
     assert.equal(store.pending(schedule.id)?.recorded, false)
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }) }
 })
+
+test('Linux schedules retain their target, history and next slot across edits and missed repeats', () => fixture((store, clock) => {
+  const key = 'wsl:' + 'a'.repeat(64)
+  const input = base(clock, { sessionId: key, kind: 'every', everyMinutes: 10 })
+  const { id } = store.create(input)
+  const edit = () => store.editDetails(id, key, 'snap')
+  const original = edit()
+  assert.throws(() => store.editDetails(id, session, 'snap'), ScheduleRejected)
+  store.edit(id, original.revision, { ...input, text: 'Recheck CI' })
+  assert.equal(edit().nextAt, original.nextAt)
+  assert.equal(edit().text, 'Recheck CI')
+  assert.throws(() => store.edit(id, original.revision, input), ScheduleRejected)
+  const beforeSkip = edit()
+  clock.now += 15 * MIN
+  tick(store, clock.now)
+  assert.equal(store.pending(id), null)
+  assert.equal(edit().nextAt, original.nextAt + 10 * MIN)
+  assert.throws(() => store.edit(id, beforeSkip.revision, { ...input, at: edit().nextAt }), ScheduleRejected)
+  const before = edit()
+  clock.now = before.nextAt
+  tick(store, clock.now)
+  assert.throws(edit, ScheduleRejected)
+  const occurrence = store.pending(id)!
+  assert.ok(store.begun(occurrence.id))
+  store.recorded(occurrence.id)
+  store.settle(occurrence.id, 'answered')
+  const updated = { ...input, at: edit().nextAt }
+  assert.throws(() => store.edit(id, before.revision, updated), ScheduleRejected)
+  assert.throws(() => store.edit(id, edit().revision, { ...updated, end: { kind: 'count', count: 1 } }), ScheduleRejected)
+  store.edit(id, edit().revision, { ...updated, end: { kind: 'until', at: updated.at } })
+  assert.equal(edit().sent, 1)
+  assert.equal(store.occurrences().filter(o => o.scheduleId === id && o.outcome === 'answered').length, 1)
+  store.edit(id, edit().revision, { ...updated, kind: 'once' })
+  assert.equal(edit().kind, 'once')
+  store.end(id, 'deleted')
+  assert.throws(edit, ScheduleRejected)
+}))

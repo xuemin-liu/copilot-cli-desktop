@@ -7,6 +7,8 @@ export type DeliveryState = 'queued' | 'submitting' | 'submitted' | 'answered' |
 export interface DeliveryBatch {reservation:string;head:string;members:{source:string;version:string}[]}
 export interface WorkflowDelivery {
   batch?:DeliveryBatch;
+  /** View only. Retry is rechecked against the original enrollment by the main process. */
+  retryUnavailable?:true;
   id: string; sessionId: string; source: string; revision: string; scope: string; text: string; state: DeliveryState
 }
 const identifier = (value: string): boolean => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/.test(value)

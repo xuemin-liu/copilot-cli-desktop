@@ -241,7 +241,9 @@ for (const pauseAt of ['inspection','account check']) test('a paused Linux revie
   assert.equal(restored.views().project?.expected.length,0)
 })
 
-for (const pause of [false,true]) test('unpublished clean Linux reviews keep watching across restart, paused='+pause,async t=>{
+for (const scenario of ['declined','paused','limit']) test('unpublished clean Linux reviews keep watching across restart, '+scenario,async t=>{
+  const pause=scenario==='paused'
+  const items:object[]=[]
   const dir=await mkdtemp(join(tmpdir(),'linux-decline-'))
   const tasks=new WorkflowStore(join(dir,'tasks.sqlite'))
   const file=join(dir,'jobs.sqlite')
@@ -252,7 +254,7 @@ for (const pause of [false,true]) test('unpublished clean Linux reviews keep wat
       case 'workflow-pull-check': return {calls:5,rateLimited:false,check:{
         inspection:{complete:true,modifiedAgentConfigs:[]},
         pin:{identity,repository:'https://github.com/'+repository,head,base},
-        snapshot:{head,base,items:[],actorId:7,open:true,merged:false,sameRepo:true,
+        snapshot:{head,base,items,actorId:7,open:true,merged:false,sameRepo:true,
           pull:{headRepo:repository,baseRepo:repository,headRef:'topic',baseRef:'main',number:1}}}}
       case 'reviewer-open': opens++;return '/tmp/copilot-local-review-ABC123'
       case 'reviewer-turn': return JSON.stringify({verdict:'approved',summary:'Looks good',findings:[],followUps:[]})
@@ -285,6 +287,35 @@ for (const pause of [false,true]) test('unpublished clean Linux reviews keep wat
   assert.equal(questions,1)
   assert.equal(tasks.list()[0]?.outcome,'ready')
   assert.match(tasks.list()[0]!.summary,/not posted/)
+  if (scenario==='limit') {
+    for(let i=1;i<=4;i++){
+      items.push({id:i,kind:'issue',userId:'7',body:'🤖 Author reply '+i})
+      if(i===4){
+        jobs.close()
+        jobs=new LinuxReviewJobs(file,host)
+      }
+      await jobs.tick()
+    }
+    assert.equal(opens,4,'initial review plus three continuations')
+    const task=tasks.list()[0]!
+    assert.equal(task.outcome,'needs-input')
+    const offer=jobs.extensions().get(task.id)!
+    assert.ok(offer)
+    jobs.close()
+    jobs=new LinuxReviewJobs(file,host)
+    await jobs.tick()
+    assert.equal(opens,4)
+    jobs.extendLimit(offer)
+    assert.throws(()=>jobs.extendLimit(offer),/limit changed/)
+    await jobs.tick()
+    await jobs.tick()
+    assert.equal(opens,5,'only the waiting input runs')
+    assert.equal(jobs.extensions().size,0)
+    head='c'.repeat(40)
+    await jobs.tick()
+    assert.equal(opens,6,'a new head gets a separate allowance')
+    return
+  }
   head='c'.repeat(40)
   await jobs.tick()
   assert.equal(opens,2)

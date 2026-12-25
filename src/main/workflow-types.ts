@@ -27,6 +27,7 @@ export interface WorkflowTask {
   validation: TaskValidation[]
   awaitingSubmission?: boolean; createdAt?: number; origin?: NonNullable<TaskContext['origin']>; comparisonGroup?: string;
   reviewOnly?: true;
+  reviewExtension?: string;
   repositoryPath?: string; worktreePath?: string; branch?: string; pullUrl?: string;
   meetingIds?: string[]; question?: string; artifacts?: TaskArtifact[]; reports?: TaskReport[]
 }

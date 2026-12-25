@@ -146,7 +146,7 @@ export class LinuxSessionRelay {
   codexNode: string | undefined
 
   constructor(private readonly cwd: string, sessionId: string | null, private readonly send: (message: unknown) => void, private readonly cli: SessionCli = 'copilot',
-    private readonly tools?: WslToolBundle) {
+    private readonly tools?: WslToolBundle, private readonly launchId?: string) {
     this.binding = new LinuxMeetingBinding(cwd, sessionId, cli)
   }
 
@@ -259,23 +259,39 @@ export class LinuxSessionRelay {
     })
   }
 
+  private async pid(): Promise<number> {
+    if (this.launchPid !== undefined) return this.launchPid
+    const path = join(this.directory, 'pid')
+    const info = await lstat(path)
+    if (!info.isFile() || info.size > 12) throw new Error('Invalid WSL session PID.')
+    const pid = Number(await readFile(path, 'utf8'))
+    if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error('Invalid WSL session PID.')
+    return this.launchPid ??= pid
+  }
+
+  private probing = false
+  async probe(request: import('./wsl-protocol.js').WslProbe) {
+    if (!this.launchId || this.tools || this.cli !== 'copilot') return null
+    // A Windows read timeout does not cancel the outstanding Linux read.
+    if (this.probing) return 'partial' as const
+    this.probing = true
+    try {
+      return await this.binding.probe(await this.pid(), this.launchId, request)
+    } finally { this.probing = false }
+  }
+
   private async request(line: string): Promise<WslMeetingRequest | { tool: unknown }> {
     const { secret, args, pid, sessionId, text, tool } = JSON.parse(line)
     if (secret !== this.secret || !Array.isArray(args) || args.length > 20
       || args.some(arg => typeof arg !== 'string' || arg.length > 4096 || arg.includes('\0'))) throw new Error('Invalid meeting request.')
-    if (this.launchPid === undefined) {
-      const path = join(this.directory, 'pid')
-      const info = await lstat(path)
-      if (!info.isFile() || info.size > 12) throw new Error('Invalid WSL session PID.')
-      this.launchPid = Number(await readFile(path, 'utf8'))
-    }
+    const launchPid = await this.pid()
     if (this.tools) {
-      await this.binding.verify(this.launchPid, pid, sessionId, null)
+      await this.binding.verify(launchPid, pid, sessionId, null)
       return { tool }
     }
     const joining = args[0] === 'join' && (this.cli !== 'copilot' || args.length === 1)
     const starting = args[0] === 'pr-start' || args[0] === 'start' || (args[0] === 'pr-reviewers' && args[1] === '-Action' && (args[2] === 'start' || args[2] === 'before-push'))
-    const prompt = await this.binding.verify(this.launchPid, pid, sessionId, joining ? 'join' : starting ? 'host' : null)
+    const prompt = await this.binding.verify(launchPid, pid, sessionId, joining ? 'join' : starting ? 'host' : null)
     if (prompt && 'command' in prompt) return prompt
     return parseWslMeetingCommand(this.cwd, args, text, prompt)
   }

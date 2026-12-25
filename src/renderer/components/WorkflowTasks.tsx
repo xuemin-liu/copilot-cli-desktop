@@ -85,6 +85,13 @@ export function WorkflowTasks({ tasks, error, notice, followups=[],prPosts=[],de
           if (tabSupportsTaskReporting(tab)) return null
           return <p>Structured reports are unavailable. Set the outcome manually.</p>
         })()}
+        {task.reviewOnly && task.reviewExtension && <button type="button" disabled={pending} onClick={async()=>{
+          setFailure(null)
+          setPending(true)
+          try { await window.copilotDesktop.extendFollowup(task.reviewExtension!) }
+          catch { setFailure('Could not extend this review. Check Tasks and try again.') }
+          finally { setPending(false) }
+        }}>Allow ten more</button>}
         <button type="button" onClick={() => finish(task.id, 'completed')}>Mark complete</button>
         <button type="button" title={task.reviewOnly ? 'Stop this review and monitoring' : 'End task tracking; the CLI session keeps running'} onClick={() => finish(task.id, 'cancelled')}>End tracking</button>
         {!task.reviewOnly && <TaskFollowups linux={!!linux} taskId={task.id} projectId={task.projectId} createdAt={task.createdAt} projectDefault={defaults.find(value=>value.projectId===task.projectId)} grant={followups.find(g=>g.taskId===task.id)} posts={prPosts} />}

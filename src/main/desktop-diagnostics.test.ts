@@ -129,7 +129,7 @@ test('formatDesktopDiagnostics includes resolution, tabs, and redacted logs', ()
     desktopVersion: '0.1.0',
     resolution: { kind: 'direct', command: 'copilot', prefixArgs: [], resolvedPath: null, version: '0.9.1', error: null },
     activeWorkspace: 'C:\\work\\project',
-    tabs: [{ title: 'Copilot', status: 'running', processId: 4242 }],
+    tabs: [{ title: 'Copilot', status: 'running', processId: 4242, screen: 'composer=awaiting-redraw' }],
     recentLogs: ['GH_TOKEN=gho_1234567890abcdefgh should be redacted'],
     error: null,
   }, new Date('2026-08-24T00:00:00.000Z'))
@@ -137,7 +137,7 @@ test('formatDesktopDiagnostics includes resolution, tabs, and redacted logs', ()
   assert.match(text, /Desktop version: 0\.1\.0/)
   assert.match(text, /Copilot CLI resolution: direct \(copilot\) version 0\.9\.1/)
   assert.match(text, /Active workspace: C:\\work\\project/)
-  assert.match(text, /Copilot: running \(pid 4242\)/)
+  assert.match(text, /Copilot: running \(pid 4242\) screen: composer=awaiting-redraw/)
   assert.doesNotMatch(text, /gho_1234567890abcdefgh/)
 })
 

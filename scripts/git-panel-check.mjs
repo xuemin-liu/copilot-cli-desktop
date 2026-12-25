@@ -9,11 +9,12 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+const storageOnly = process.argv.includes('--worktree-storage')
 const cursorOnly = process.argv.includes('--cursor-context')
 const activeSession = process.argv.includes('--active-session')
 const wslResubscribe = process.argv.includes('--wsl-resubscribe')
 const subscriptionOnly = process.argv.includes('--subscription-recovery')
-const artifacts = resolve(activeSession ? 'test-results/git-active-session' : cursorOnly ? 'test-results/git-cursor-context'
+const artifacts = resolve(storageOnly ? 'test-results/git-worktree-storage' : activeSession ? 'test-results/git-active-session' : cursorOnly ? 'test-results/git-cursor-context'
   : wslResubscribe ? 'test-results/git-wsl-resubscribe' : subscriptionOnly ? 'test-results/git-subscription-recovery' : 'test-results/git-panel')
 const delay = ms => new Promise(accept => setTimeout(accept, ms))
 const PROFILE = '0123456789abcdef'
@@ -78,14 +79,14 @@ if (!process.versions.electron) {
   const directory = await mkdtemp(join(tmpdir(), 'git-panel-check-'))
   const env = { ...process.env, GIT_PANEL_CHECK_DIR: directory, GIT_PANEL_CHECK_ARTIFACTS: artifacts }
   delete env.ELECTRON_RUN_AS_NODE
-  const flags = process.argv.slice(2).filter(flag => ['--cursor-context', '--active-session', '--subscription-recovery', '--wsl-resubscribe'].includes(flag))
+  const flags = process.argv.slice(2).filter(flag => ['--worktree-storage', '--cursor-context', '--active-session', '--subscription-recovery', '--wsl-resubscribe'].includes(flag))
   const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...flags], { env, stdio: 'inherit', windowsHide: true })
   const timer = setTimeout(() => child.kill(), subscriptionOnly ? 120_000 : 360_000)
   try {
     const code = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', accept) })
     assert.equal(code, 0, 'Git panel check failed')
     assert.equal(JSON.parse(await readFile(join(artifacts, 'result.json'), 'utf8')).passed, true)
-    console.log(activeSession ? 'Project tools: current-session prompt delivery, session switching, no destination UI and unavailable-session guards passed.' : cursorOnly ? 'Git cursor context: native pointer, terminal Enter, preload IPC, target isolation and invalidation passed.'
+    console.log(storageOnly ? 'Git panel: on-demand worktree storage, cancellation and dismissal passed.' : activeSession ? 'Project tools: current-session prompt delivery, session switching, no destination UI and unavailable-session guards passed.' : cursorOnly ? 'Git cursor context: native pointer, terminal Enter, preload IPC, target isolation and invalidation passed.'
       : wslResubscribe ? 'Git panel: saved WSL comments and failed write feedback survive resubscription.'
       : subscriptionOnly ? 'Git panel: navigation lifecycle and subscription recovery work in Electron.'
         : 'Git panel: repositories, changes, diffs, history, trust review, add-to-prompt, live refresh, subscription recovery and teardown all work in Electron.')
@@ -164,6 +165,7 @@ if (!process.versions.electron) {
     // A branch switch rewrites files: the check plays the session-activity gate and the native confirmation.
     let agentBusy = false
     const reportedWorktrees = []
+    let storageTools
     let confirmAnswer = true
     const confirmations = []
     // Discard saves copies here and "trashes" into a folder (the check never touches the real Recycle Bin).
@@ -181,6 +183,8 @@ if (!process.versions.electron) {
       },
       sessionActivity: () => agentBusy ? { busy: true, detail: '"Main session" is working' } : { busy: false, detail: '' },
       sessionWorktrees: () => reportedWorktrees,
+      liveSessionFolders: () => reportedWorktrees,
+      storageTerminalFolders: () => storageTools?.storageTerminalFolders() ?? [],
       confirm: async (_profileId, request) => { confirmations.push(request); return confirmAnswer },
       snapshotDirectory: copies,
       trash: async absolute => { await rename(absolute, join(bin, `${Date.now()}-${absolute.split(/[\\\\/]/).pop()}`)) },
@@ -340,8 +344,9 @@ ${point.missing}`)
 
     // 1. The panel opens on the repository with changes and lists the others.
     await until('!!document.querySelector(".git-repo-selected")', 'repositories listed')
-    if (subscriptionOnly || wslResubscribe) {
-      if (wslResubscribe) await checkWslResubscribe()
+    if (subscriptionOnly || wslResubscribe || storageOnly) {
+      if (storageOnly) await checkStorage()
+      else if (wslResubscribe) await checkWslResubscribe()
       else await checkSubscriptionRecovery()
       await service.dispose()
       await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))
@@ -1237,7 +1242,7 @@ ${point.missing}`)
     git(alpha, 'commit', '-q', '--allow-empty', '-m', 'topic work')
     service.requestRefresh(PROFILE)
     await until('[...document.querySelectorAll(".git-sync-row button")].some(element => element.innerText === "Publish\u2026")', 'a branch without an upstream offers Publish')
-    await clickByText('.git-tabs button', 'Branches')
+    await checkStorage()
     await until('document.querySelector(".git-branch-current")?.innerText.includes("no upstream")', 'topic has no upstream')
     await clickByText('.git-sync-row button', 'Publish')
     await until('!!document.querySelector(".git-publish")', 'publishing asks first')
@@ -1904,6 +1909,63 @@ ${point.missing}`)
         }
         assert.equal(attempts, success ? 2 : 1, 'one request per explicit click')
       }
+    }
+
+    async function checkStorage() {
+      const storageTree = join(realpathSync.native(directory), 'storage-preview')
+      git(alpha, 'worktree', 'add', '-q', '--detach', storageTree)
+      await writeFile(join(storageTree, '.gitignore'), 'cache/\n')
+      await mkdir(join(storageTree, 'cache'))
+      await writeFile(join(storageTree, 'cache', 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55')
+      const { plainFs } = await import('../dist/src/main/plain-fs.js')
+      const archive = join(storageTree, 'cache', 'default_app.asar')
+      await plainFs.promises.copyFile(join(process.resourcesPath, 'default_app.asar'), archive)
+      const bytes = (await plainFs.promises.stat(archive)).size + 43
+      const { formatFileSize } = await import('../dist/src/renderer/file-viewers.js')
+      await clickByText('.git-tabs button', 'Branches')
+      await until('!!document.querySelector(".git-worktree-storage button")', 'dirty linked checkout offers Inspect storage')
+      assert.equal(await ui('!!document.querySelector(".git-storage-report")'), false)
+      // A different workspace uses this checkout as its default terminal folder, without a session owner.
+      const { ProjectToolService } = await import('../dist/src/main/project-tools.js')
+      const { ToolTerminals } = await import('../dist/src/main/tool-terminal.js')
+      storageTools = new ProjectToolService({
+        userData: join(directory, 'storage-tools'), owner: () => window, project: () => ({ name: 'other', path: storageTree }),
+        session: () => undefined, currentSession: () => null, defaults: () => ({ shared: false, overrides: 'private' }),
+        browserOptions: () => ({}), changed() {}, error(error) { throw error },
+      })
+      storageTools.terminalEnvironment = async () => ({})
+      storageTools.terminals = new ToolTerminals((_file, _args, { cwd }) => {
+        assert.equal(cwd, storageTree)
+        return { onData() {}, onExit() {}, write() {}, resize() {}, kill() {}, dispose() {} }
+      })
+      try {
+        for (const kind of process.platform === 'win32' ? ['local', 'wsl'] : ['local']) {
+          const shell = await storageTools.terminalAction('other', { action: 'create', kind })
+          assert.equal(shell.status, 'running')
+          await clickByText('.git-worktree-storage button', 'Inspect storage')
+          await until('!!document.querySelector(".git-worktree-storage [role=alert]")', kind + ' terminal blocks the scan')
+          assert.equal(await text('.git-worktree-storage [role=alert]'), 'A Desktop session or terminal uses this worktree.')
+          await clickByText('.git-worktree-storage button', 'Dismiss')
+          await until('!document.querySelector(".git-worktree-storage [role=alert]")', 'refusal dismissed')
+          await storageTools.terminalAction('other', { action: 'close', id: shell.id })
+          assert.deepEqual(storageTools.storageTerminalFolders(), [])
+        }
+      } finally {
+        await storageTools.dispose()
+        storageTools = undefined
+      }
+      await clickByText('.git-worktree-storage button', 'Inspect storage')
+      await until('!!document.querySelector(".git-worktree-storage [role=status]")', 'inspection started')
+      await clickByText('.git-worktree-storage button', 'Cancel')
+      await until('!document.querySelector(".git-worktree-storage [role=status]")', 'cancel stopped the inspection')
+      await clickByText('.git-worktree-storage button', 'Inspect storage')
+      await until(`document.querySelector(".git-storage-report")?.innerText.includes(${JSON.stringify(formatFileSize(bytes))})`, 'archive counted as a file')
+      await plainFs.promises.unlink(archive) // Electron must not retain an archive handle.
+      await screenshot('storage.png')
+      await clickByText('.git-worktree-storage button', 'Dismiss')
+      await until('!document.querySelector(".git-storage-report")', 'storage snapshot dismissed')
+      git(alpha, 'worktree', 'remove', '--force', storageTree)
+      results.worktreeStorage = true
     }
 
     async function checkSubscriptionRecovery() {

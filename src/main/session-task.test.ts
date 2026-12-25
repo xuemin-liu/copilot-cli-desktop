@@ -605,6 +605,10 @@ test('a paste counts as landed only when the box shows exactly that text or a ma
   assert.equal(pasteLanded(shown(notesPrompt, false), notesPrompt), false, 'the cursor is elsewhere')
   assert.equal(pasteLanded({ state: 'empty' }, notesPrompt), false)
   assert.equal(pasteLanded(null, notesPrompt), false)
+  const suffix = shown(notesPrompt.slice(30))
+  assert.equal(pasteLanded(suffix, notesPrompt, { requireClipEvidence: true }), false)
+  assert.ok(suffix.state === 'text')
+  assert.equal(pasteLanded({ ...suffix, clipped: true }, notesPrompt, { requireClipEvidence: true }), true)
 })
 
 test('a notes request says why it cannot be typed now', () => {

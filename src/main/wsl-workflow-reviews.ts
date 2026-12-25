@@ -9,7 +9,7 @@ import { ReviewCapacityBusy } from './pr-review-queue.js'
 import { BUSY_CALLS_PER_HOUR, GithubPollBudget } from './workflow-followups.js'
 import { readTieredRevision } from './tiered-review-input.js'
 import { validLinuxPull, exactLinuxPost, linuxVerdict } from './wsl-verdict.js'
-import { PR_LOOP_LIMIT, DEFAULT_PR_MARKER, isMarked } from './pr-loop-rules.js'
+import { PR_LOOP_LIMIT, PR_LOOP_EXTENSION, PR_LOOP_MAX_LIMIT, DEFAULT_PR_MARKER, isMarked } from './pr-loop-rules.js'
 import type { OpenSource } from './wsl-workflow-source.js'
 
 interface Job {
@@ -25,6 +25,11 @@ interface Job {
   identity:string
   actor:string
   history:string[]
+  /** The first review is free of the per-head continuation charge. Claims consume budget even on interruption. */
+  headCounts?:Record<string,number>
+  headLimits?:Record<string,number>
+  limit?:number
+  extension?:{id:string;head:string}
   state:'watching'|'running'|'publishing'|'held'|'ended'
   /** Only a verified publication proves completion. Legacy claims without a receipt remain reserved. */
   published?:string[]
@@ -100,6 +105,24 @@ export class LinuxReviewJobs {
   }
   count() {return this.list().filter(job=>this.active(job)).length}
   slots(project?:string) {return [...this.running.entries()].filter(([,v])=>!project||v.project===project).map(([id])=>id)}
+  extensions():Map<string,string> {
+    const offers=new Map<string,string>()
+    for (const job of this.list()) if (job.extension && this.active(job)) offers.set(job.task,job.extension.id)
+    return offers
+  }
+  extendLimit(id:string) {
+    const job=this.list().find(j=>j.extension?.id===id)
+    if (!job?.extension || !this.active(job) || job.state!=='watching') throw new Error('This review limit changed.')
+    if (this.polling.has(job.id)) throw new Error('Review check in progress. Try again shortly.')
+    const {head}=job.extension
+    const headLimit=job.headLimits?.[head]??3
+    job.limit=Math.min(PR_LOOP_MAX_LIMIT,(job.limit??PR_LOOP_LIMIT)+PR_LOOP_EXTENSION)
+    if ((job.headCounts?.[head]??0)>=headLimit)
+      job.headLimits={...job.headLimits,[head]:Math.min(PR_LOOP_MAX_LIMIT,headLimit+PR_LOOP_EXTENSION)}
+    delete job.extension
+    this.save(job)
+    this.note(job,'Review allowance increased. Watching for updates.','ready')
+  }
   cancel(task:string) {
     const job=this.list().find(job=>job.task===task)
     if (job) this.running.get(job.id)?.stop()
@@ -181,7 +204,9 @@ export class LinuxReviewJobs {
     const task=this.host.tasks.submitted(session,project,'Linux review of '+repository+' #'+number,
       {repositoryPath:target.workspace,pullUrl:url,origin:'automation',reviewOnly:true})
     const job:Job={id,project,session,task:task.id,workspace:target.workspace,settings:target.settings,owner:source.owner,
-      identity:checked.pin.identity,url,refs,actor:String(me.id),state:'watching',history:previous?.history??[],unpublished:previous?.unpublished??[],published:previous?.published??[]}
+      identity:checked.pin.identity,url,refs,actor:String(me.id),state:'watching',history:previous?.history??[],
+      headCounts:previous?.headCounts??{},headLimits:previous?.headLimits??{},limit:previous?.limit??PR_LOOP_LIMIT,
+      unpublished:previous?.unpublished??[],published:previous?.published??[]}
     try {this.save(job)} catch(error){this.host.tasks.finish(task.id,'cancelled');throw error}
     this.host.changed()
     void this.poll(job).catch(()=>this.host.changed())
@@ -267,14 +292,26 @@ export class LinuxReviewJobs {
       }
       const first=await read()
       const key=keyOf(first)
+      if (job.extension && (job.extension.head!==pull.head || job.history.includes(key))) {
+        delete job.extension
+        this.save(job)
+      }
       if (job.history.includes(key)) {
         if (job.unpublished?.includes(key)) this.note(job,'No findings. Comment not posted. Watching for updates.','ready')
         else if (!job.published?.includes(key)) this.note(job,'Review completion is unverified. Check the PR. Watching for new input.','needs-input')
         else this.note(job,'Reviewed '+pull.head.slice(0,12)+'. Watching for updates and marked replies.','ready')
         return
       }
-      if (job.history.length>=PR_LOOP_LIMIT) {
-        this.note(job,'Review limit reached. Check the PR.','needs-input')
+      const count=job.headCounts?.[pull.head]??0
+      const headLimit=job.headLimits?.[pull.head]??3
+      if (job.history.length>=(job.limit??PR_LOOP_LIMIT) || count>=headLimit) {
+        const extendable=job.history.length<PR_LOOP_MAX_LIMIT
+        if (extendable && !job.extension) {
+          job.extension={id:'linux-review:'+randomUUID(),head:pull.head}
+          this.save(job)
+        }
+        this.note(job,extendable ? 'Review limit reached for '+pull.head.slice(0,12)+'. Waiting for your decision.' :
+          'Review limit reached. Check the PR.','needs-input')
         return
       }
       if (!this.host.capacity(job.project,repository,number)) return
@@ -285,6 +322,8 @@ export class LinuxReviewJobs {
         if (keyOf(checked)!==key) throw new Error('PR input changed.')
         return checked
       }
+      // Save the budget and deduplication key in the same durable claim, before opening a reviewer.
+      if (job.history.length) job.headCounts={...job.headCounts,[pull.head]:count+1}
       job.history.push(key)
       job.state='running'
       this.save(job)

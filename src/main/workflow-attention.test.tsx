@@ -5,13 +5,78 @@ import { workflowAttention, attentionTitle } from './workflow-attention.js'
 import type { DesktopSessionTab } from './types.js'
 import type { MeetingView } from './meeting.js'
 import { NeedsYou } from '../renderer/components/NeedsYou.js'
+import { keepGoingAvailable, scheduleRecipient } from '../renderer/keep-going-format.js'
 import { ScheduleForm } from '../renderer/components/KeepGoingBar.js'
-import { DeliveryQueue } from '../renderer/components/WorkflowDeliveries.js'
+import { actOnHandoff, DeliveryQueue } from '../renderer/components/WorkflowDeliveries.js'
 import type {WorkflowTask} from './workflow-types.js'
 
 const tab: DesktopSessionTab = { id: 'a', title: 'Task', workspaceProfileId: 'other', lastSessionId: null,
   status: 'running', processId: 1, cliVersion: '1.0.105', sessionPermissionPreset: 'default', sessionPermissionMode: null,
   permissionWarning: null, remote: false, lastActivityAt: 1 }
+test('WSL toolbar and Needs you separate Linux prompts from a local conversation with the same ID', () => {
+  const local = { ...tab, lastSessionId: 'same' }
+  const wsl = { ...local, id: 'linux', wslDistro: 'Ubuntu', wslPromptRecipient: 'wsl:' + 'a'.repeat(64) }
+  assert.ok(keepGoingAvailable(wsl))
+  assert.equal(keepGoingAvailable({ ...wsl, cli: 'codex' }), false)
+  assert.equal(keepGoingAvailable({ ...wsl, sessionPermissionPreset: 'read-only' }), false)
+  assert.notEqual(scheduleRecipient(local), scheduleRecipient(wsl))
+  const items = workflowAttention([local, wsl], [], [], [], [{
+    id: 'one', sessionId: wsl.wslPromptRecipient, source: 'schedule', revision: 'one', scope: 'schedule:one', text: '', state: 'uncertain',
+  }])
+  assert.deepEqual(items.map(item => item.tabId), ['linux'])
+  const form = renderToStaticMarkup(<ScheduleForm tabId={wsl.id} now={0} onDone={() => {}} onError={() => {}}
+    edit={{ id: 's', kind: 'every', nextAt: 600000, everyMs: 600000, sent: 2, revision: 'r', text: 'Check CI', end: { kind: 'count', count: 4 } }} />)
+  assert.match(form, /Check CI/)
+  assert.match(form, /2 sent/)
+  assert.match(form, /Save changes/)
+})
+
+test('a held repeat can be deleted even without a verified WSL recipient', () => {
+  const items = workflowAttention([{ ...tab, wslDistro: 'Ubuntu', cliVersion: '1.0.106', wslPromptRecipient: null }],
+    [], [], [], [], [], 100, { schedules: [{
+      id: 'repeat', sessionId: 'wsl:' + 'a'.repeat(64), title: 'Old task', preview: 'Check CI', kind: 'every',
+      everyMinutes: 5, end: { kind: 'none' }, nextAt: 300000, sent: 0, state: 'active', endReason: null,
+      pending: { id: 'occurrence', dueAt: 0, state: 'minted', hold: 'target', sendBlocked: 'Unsupported version' },
+    }] })
+  assert.equal(items[0]?.held?.[0]?.repeatId, 'repeat')
+  const markup = renderToStaticMarkup(<NeedsYou items={items} compact={false} onExpand={() => {}} onActivate={() => {}} />)
+  assert.match(markup, /Send now: Check CI" disabled/)
+  assert.match(markup, /Delete schedule: Check CI/)
+})
+
+test('WSL schedules explain uncertain character widths before saving the prompt', () => {
+  const form = (recipient: string, text: string) => renderToStaticMarkup(<ScheduleForm tabId="tab" recipient={recipient}
+    now={0} onDone={() => {}} onError={() => {}}
+    edit={{ id: 's', kind: 'every', everyMs: 600000, nextAt: 600000, sent: 0, revision: 'r', text, end: { kind: 'count', count: 1 } }} />)
+  const linux = 'wsl:' + 'a'.repeat(64)
+  for (const text of ['परीक्षण', 'পরীক্ষার', 'ทั้งหมด', '🇺🇸', '👍🏽', '1️⃣', 'cafe\u0301',
+    'ทำงานตามคำแนะนำ', 'ກຳ', 'ﾃｽﾄﾚﾎﾟｰﾄ', '한국어'.normalize('NFD')]) {
+    assert.match(form(linux, text), /leaves the prompt unsent/)
+    assert.doesNotMatch(form('local', text), /leaves the prompt unsent/)
+  }
+  assert.doesNotMatch(form(linux, 'Check CI'), /leaves the prompt unsent/)
+  assert.doesNotMatch(form(linux, '한국어 🚀'), /leaves the prompt unsent/)
+})
+
+test('Discard handoff shows the safe continuation result and clears it on success', async t => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'window', original)
+    else Reflect.deleteProperty(globalThis, 'window')
+  })
+  let calls = 0
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { copilotDesktop: {
+    async deliveryAction(id: string, action: string) {
+      assert.deepEqual([id, action], ['one', 'discard'])
+      if (++calls === 1) return 'checking-history'
+      if (calls === 3) throw new Error('private details')
+    },
+  } } })
+  assert.match((await actOnHandoff('one', 'discard'))!, /Keep the tab open.*Discard handoff again/)
+  assert.equal(await actOnHandoff('one', 'discard'), null)
+  assert.equal(await actOnHandoff('one', 'discard'), 'The handoff changed or could not be updated.')
+})
+
 test('scheduled prompt controls describe missed times and the result of discarding a handoff', () => {
   const form = renderToStaticMarkup(<ScheduleForm tabId={tab.id} now={0} onDone={() => {}} onError={() => {}} />)
   assert.match(form, /A one-time prompt more than two minutes late waits in Needs you\. Repeating prompts skip missed times\./)
@@ -38,6 +103,10 @@ test('closed tasks remain actionable and failures and questions sort ahead of re
   const [open]=workflowAttention([{...tab,wslDistro:'Ubuntu',lastSessionId:linux.sessionId}],[],[linux])
   assert.equal(open?.tabId,tab.id)
   assert.equal(open?.recovery,undefined)
+  const same={...tab,lastSessionId:linux.sessionId}
+  const mixed=workflowAttention([same,{...same,id:'wsl-task',wslDistro:'Ubuntu',wslPromptRecipient:'wsl:'+'a'.repeat(64)}],[],[linux])
+  assert.deepEqual(mixed.map(item=>item.tabId),['wsl-task'])
+  assert.ok(workflowAttention([same],[],[linux])[0]?.recovery)
   const changed=workflowAttention([],[],tasks.map(task=>({...task,updatedAt:99,worktreePath:'/new-observation'})))
   assert.deepEqual(changed.map(item=>item.key),items.map(item=>item.key),'a resource refresh is not new outcome evidence')
   assert.equal(workflowAttention([{...tab,lastSessionId:'failure'}],[],tasks).filter(item=>item.reasons.includes('Task blocked or failed')).length,1)

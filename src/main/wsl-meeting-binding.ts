@@ -1,5 +1,7 @@
 // Runs only in the dedicated Linux relay. Event log contents never cross into Windows.
-import { lstat, realpath } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { WslPromptLog } from './wsl-prompt-log.js'
+import { lstat, readFile, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { isForkSessionId } from './copilot-rpc.js'
@@ -56,6 +58,8 @@ export class WslJoinLog {
     }
   }
 
+  get size(): number { return this.file?.size ?? 0 }
+
   async checkIdentity(): Promise<void> {
     const info = await logIdentity(this.path)
     if (this.file && (info.dev !== this.file.dev || info.ino !== this.file.ino || info.size < this.file.size)) {
@@ -106,7 +110,53 @@ export class LinuxMeetingBinding {
     this.log = cli === 'copilot' && id ? new WslJoinLog(join(this.store, id, 'events.jsonl')) : null
   }
 
-  async snapshot(): Promise<void> { await this.log?.snapshot() }
+  private monitor?: WslPromptLog
+  private recovery?: { nonce: string; reader: WslPromptLog }
+  private sender?: SessionBindingReader
+  private boundary = 0
+
+  async snapshot(): Promise<void> {
+    await this.log?.snapshot()
+    this.boundary = this.log?.size ?? 0
+  }
+
+  async probe(pid: number, launchId: string, request: import('./wsl-protocol.js').WslProbe) {
+    if (!this.log || !this.id || !isForkSessionId(launchId) || !process.getuid) return null
+    const env = await readFile('/proc/' + pid + '/environ', 'utf8')
+    if (!env.split('\0').includes('COPILOT_DESKTOP_LAUNCH=' + launchId + ':' + pid)) return null
+    const dir = join(this.store, this.id)
+    if (!(await lstat(dir)).isDirectory() || await realpath(this.cwd) !== this.cwd) return null
+    const workspace = await lstat(join(dir, 'workspace.yaml')).catch(error => {
+      if (error.code !== 'ENOENT') throw error
+      return null
+    })
+    if (workspace && !workspace.isFile()) return null
+    await this.log.checkIdentity()
+    let reader: WslPromptLog
+    if (request.recover) {
+      if (!request.nonce) return null
+      reader = this.recovery?.nonce === request.nonce ? this.recovery.reader : new WslPromptLog(this.id, this.boundary, true)
+      // Preserve only an unfinished scan for this launch and exact prompt.
+      delete this.recovery
+    } else reader = this.monitor ??= new WslPromptLog(this.id, this.boundary)
+    const result = await reader.read(join(dir, 'events.jsonl'), request.nonce, request.manualDigest)
+    if (reader.partial) {
+      await this.log.checkIdentity()
+      if (request.recover && request.nonce) this.recovery = { nonce: request.nonce, reader }
+      return reader.more ? 'more' as const : 'partial' as const
+    }
+    if (!result?.cwd || await realpath(result.cwd) !== this.cwd) return null
+    const folder = await copilotFolder(this.store, this.id)
+    if (!folder || await realpath(folder) !== this.cwd) return null
+    const owner = this.sender ?? new SessionBindingReader(this.store, pid)
+    const bound = await owner.read(this.id, this.id, request.fresh || request.recover)
+    if (bound.kind !== 'bound' || bound.sessionId !== this.id || !bound.deliveryReady) return null
+    this.sender = owner
+    await this.log.checkIdentity()
+    if (result.status.offset !== this.log.size) return 'partial' as const
+    const identity = createHash('sha256').update(JSON.stringify([process.getuid(), this.store, this.id, result.history])).digest('hex')
+    return { ...result.status, identity }
+  }
 
   async verify(launchPid: number, callerPid: number, sessionId: unknown, need: 'host' | 'join' | null): Promise<Join | WslHostPrompt | null> {
     if (!Number.isSafeInteger(launchPid) || launchPid <= 1

@@ -185,6 +185,13 @@ export class WorkflowFollowups {
   list():FollowupGrant[] {
     return (this.db.prepare('SELECT value FROM followups ORDER BY rowid DESC LIMIT 1000').all() as {value:string}[]).map(row=>this.decode(row.value))
   }
+  canRetryBatch(scope:string,sessionId:string):boolean {
+    const grant=this.grant(scope)
+    if(!grant?.enabled || grant.sessionId!==sessionId || this.failed || this.stopped)return false
+    const task=this.host.task(grant.taskId)
+    if(!task || terminal(task) || task.sessionId!==sessionId || task.scopeRevision!==grant.scopeRevision)return false
+    return !task.repositoryPath?.startsWith('wsl:') || this.host.permissionKey(task)===grant.permissionKey
+  }
   grant(id:string):FollowupGrant|null {
     const row=this.db.prepare('SELECT value FROM followups WHERE id=?').get(id) as {value:string}|undefined
     return row?this.decode(row.value):null
