@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
+import headless from '@xterm/headless'
 import { classifyScreen, TerminalActivity, type Composer } from './terminal-activity.js'
 import type { ScreenActivity } from './types.js'
 
@@ -113,13 +114,877 @@ test('resizes stay ordered with writes and overflow or disposal permanently clea
   screen.output(redraw + ready)
   await expectState(screen, 'idle')
   screen.output('x'.repeat(600_000))
+  assert.equal(screen.diagnostic, 'output-overflow')
   screen.output(redraw + ready)
   assert.equal(screen.activity, null)
   const next = new TerminalActivity('codex', { cols: 80, rows: 24 }, () => assert.fail('late update'))
   next.output(ready)
   next.dispose()
+  assert.equal(next.diagnostic, 'closed')
   await delay(150)
   assert.equal(screen.activity, null)
+})
+
+const normal = { cols: 80, rows: 24 }
+const tooWide = { cols: 513, rows: 30 }
+const tooTall = { cols: 120, rows: 257 }
+
+function unavailable(screen: TerminalActivity): void {
+  assert.equal(screen.activity, null)
+  assert.equal(screen.currentRows(), null)
+  assert.equal(screen.composer, null)
+  assert.equal(screen.idleCopilotPrompt, null)
+}
+
+for (const cli of ['codex', 'claude'] as const) {
+  test(cli + ' recovers after either size limit, only on a complete fresh frame', async t => {
+    const idle = cli === 'codex' ? ready : box('❯', '? for shortcuts').join('\r\n')
+    const busy = cli === 'codex' ? working + '\r\n' + ready : box('❯', 'esc to interrupt').join('\r\n')
+    const screen = new TerminalActivity(cli, normal, () => {})
+    t.after(() => screen.dispose())
+    screen.output(idle)
+    await expectState(screen, 'idle')
+    screen.resize({ cols: 512, rows: 256 })
+    assert.equal(screen.currentRows()?.length, 256)
+    for (const size of [tooWide, tooTall]) {
+      screen.resize(size)
+      unavailable(screen)
+      assert.equal(screen.diagnostic, 'unsupported-size')
+      screen.output(redraw + idle)
+      screen.resize(normal)
+      screen.output('\x1b[H' + idle)
+      await delay(150)
+      unavailable(screen)
+      assert.equal(screen.diagnostic, 'awaiting-redraw')
+      screen.output('\x1b[2J\x1b[3J')
+      await delay(100)
+      screen.output('\x1b[1;1H' + busy)
+      await expectState(screen, 'working')
+      assert.equal(screen.currentRows()?.length, normal.rows)
+      screen.output(redraw + idle)
+      await expectState(screen, 'idle')
+    }
+  })
+}
+
+test('ConPTY home + erase to end on every row must replace even the first column', async t => {
+  const screen = new TerminalActivity('copilot', tooWide, () => {})
+  t.after(() => screen.dispose())
+  screen.resize({ cols: 80, rows: 6 })
+  const rows = box('❯', 'Interactive · Manual Approval · / commands')
+  const paint = (row: string) => row + '\x1b[K'
+  screen.output('\x1b[?25l\x1b[H' + rows.map(paint).join('\r\n') + '\r\n\x1b[2G\x1b[K')
+  await delay(150)
+  unavailable(screen)
+  screen.output('\r\n\x1b[K')
+  await delay(150)
+  unavailable(screen)
+  screen.output('\x1b[5;1H\x1b[K')
+  await expectState(screen, 'idle')
+  assert.equal(screen.idleCopilotPrompt, 'empty')
+  assert.deepEqual(screen.composer, { state: 'empty' })
+  screen.resize(tooTall)
+  screen.resize({ cols: 80, rows: 6 })
+  screen.output('\x1b[?25l\x1b[H' + [...rows, '', ''].map(paint).join('\r\n') + '\x1b[2;3H\x1b[?25h')
+  await expectState(screen, 'idle')
+  assert.deepEqual(screen.composer, { state: 'empty' })
+})
+
+test('a cursor-dependent erase before home cannot establish redraw coverage', async t => {
+  const screen = new TerminalActivity('codex', tooWide, () => {})
+  t.after(() => screen.dispose())
+  // At 513 columns this leaves the cursor after the working indicator.
+  // The bounded copy clamps the move to column 80 and backs up to column 1.
+  screen.output('\x1b[H' + working + '\x1b[131G\x1b[80D')
+  screen.resize(normal)
+  const prompt = '\x1b[H\x1b[2;1H' + box('›', '? for shortcuts').join('\r\n') + '\x1b[3;3H'
+  screen.output('\x1b[J' + prompt)
+  await delay(150)
+  unavailable(screen)
+  screen.output('\x1b[2J' + prompt)
+  await expectState(screen, 'idle')
+  assert.deepEqual(screen.composer, { state: 'empty' })
+  screen.resize(tooWide)
+  screen.resize(normal)
+  screen.output('\x1b[H\x1b[2J' + ready)
+  await expectState(screen, 'idle')
+})
+
+test('text between clear and home invalidates the clear even if the bounded screen looks blank', async t => {
+  const screen = new TerminalActivity('codex', normal, () => {})
+  t.after(() => screen.dispose())
+  screen.resize({ cols: 513, rows: 24 })
+  screen.output('\x1b[H\x1b[131G\x1b[90D')
+  screen.resize(normal)
+  const prompt = '\x1b[H\x1b[2;1H' + box('›', '? for shortcuts').join('\r\n') + '\x1b[3;3H'
+  // The real cursor is at column 41, so erasing columns 1–40 misses the progress row.
+  screen.output('\x1b[2J' + working + '\r\x1b[40X' + prompt)
+  await delay(150)
+  unavailable(screen)
+  screen.output('\x1b[2J\x1b[3J\x1b[?25l' + prompt)
+  await expectState(screen, 'idle')
+})
+
+test('a same-size return resets scroll margins before the first recovered turn', async t => {
+  for (const buffer of ['', '\x1b[?1049h']) {
+    const screen = new TerminalActivity('codex', normal, () => {})
+    t.after(() => screen.dispose())
+    screen.output(buffer + '\x1b[1;23r')
+    screen.resize({ cols: 513, rows: 24 })
+    screen.resize(normal)
+    screen.output(redraw + working + '\x1b[23;1H\r\n\x1b[2;1H' + box('›', '? for shortcuts').join('\r\n') + '\x1b[3;3H')
+    await expectState(screen, 'working')
+    assert.equal(screen.composer, null)
+  }
+})
+
+test('restoring an unsynchronized cursor invalidates coverage even after home', async t => {
+  for (const [save, restore] of [['\x1b7', '\x1b8'], ['\x1b[s', '\x1b[u'], ['\x1b[?1048h', '\x1b[?1048l']] as const) {
+    const screen = new TerminalActivity('codex', normal, () => {})
+    t.after(() => screen.dispose())
+    screen.resize(tooWide)
+    screen.output('\x1b[H' + working + '\x1b[131G\x1b[80D')
+    screen.resize(normal)
+    const idle = '\x1b[2;1H' + box('›', '? for shortcuts').join('\r\n') + '\x1b[3;3H'
+    screen.output(save + '\x1b[H' + restore + '\x1b[J' + idle)
+    await delay(150)
+    unavailable(screen)
+    screen.output(redraw + idle)
+    await expectState(screen, 'idle')
+    screen.output(restore)
+    await delay(150)
+    unavailable(screen)
+    screen.output(redraw + save + restore + idle)
+    await expectState(screen, 'idle')
+  }
+})
+
+test('switching away from a stale cursor invalidates a previously recovered alternate screen', async t => {
+  const screen = new TerminalActivity('codex', normal, () => {})
+  t.after(() => screen.dispose())
+  screen.resize({ cols: 513, rows: 24 })
+  screen.output('\x1b[H\x1b[131G\x1b[90D\x1b[?1049h')
+  screen.resize(normal)
+  const prompt = '\x1b[2;1H' + box('›', '? for shortcuts').join('\r\n') + '\x1b[3;3H'
+  screen.output(redraw + working + prompt)
+  await expectState(screen, 'working')
+  screen.output('\x1b[?1049l\x1b[?1049h' + working + '\r\x1b[40X' + prompt)
+  await delay(150)
+  unavailable(screen)
+  screen.output(redraw + prompt)
+  await expectState(screen, 'idle')
+  assert.deepEqual(screen.composer, { state: 'empty' })
+})
+
+test('a second resize invalidates cursors saved during incomplete coverage', async t => {
+  const screen = new TerminalActivity('codex', normal, () => {})
+  t.after(() => screen.dispose())
+  screen.resize(tooWide)
+  screen.resize(normal)
+  screen.output('\x1b[H\x1b7')
+  await delay(100)
+  unavailable(screen)
+  screen.resize({ cols: 60, rows: 24 })
+  const prompt = working + '\x1b[2;1H\x1b[J' + box('›', '? for shortcuts').join('\r\n') + '\x1b[3;3H'
+  screen.output(redraw + '\x1b8' + prompt)
+  await delay(150)
+  unavailable(screen)
+  screen.output(redraw + prompt)
+  await expectState(screen, 'working')
+  assert.equal(screen.composer, null)
+})
+
+test('a narrower alternate screen recovers from a ConPTY erase-to-end repaint', async t => {
+  const screen = new TerminalActivity('claude', { cols: 200, rows: 24 }, () => {})
+  t.after(() => screen.dispose())
+  screen.output('\x1b[?1049h' + 'x'.repeat(190))
+  screen.resize({ cols: 600, rows: 24 })
+  screen.resize(normal)
+  const rows = box('❯', '? for shortcuts')
+  screen.output('\x1b[H' + Array.from({ length: normal.rows }, (_, i) =>
+    (rows[i] ?? '') + '\x1b[K').join('\r\n') + '\x1b[2;3H')
+  await expectState(screen, 'idle')
+  assert.deepEqual(screen.currentRows()?.slice(0, 4), rows)
+  assert.deepEqual(screen.composer, { state: 'empty' })
+})
+
+// Replay the same stream at the actual PTY dimensions, including the
+// renderer's scrollback. The observer deliberately bounds both resources.
+function pairedScreens(t: test.TestContext, cols = 80) {
+  const size = { cols, rows: 24 }
+  const screen = new TerminalActivity('codex', size, () => {})
+  const reference = new headless.Terminal({ ...size, allowProposedApi: true, scrollback: 1000 })
+  t.after(() => { screen.dispose(); reference.dispose() })
+  const resize = (cols: number, rows = 24) => {
+    screen.resize({ cols, rows })
+    reference.resize(cols, rows)
+  }
+  const write = async (data: string) => {
+    screen.output(data)
+    await new Promise<void>(done => reference.write(data, done))
+  }
+  const checkProgress = async (row: number) => {
+    const buffer = reference.buffer.active
+    assert.ok(buffer.getLine(buffer.baseY + row - 1)?.translateToString(true).includes(working))
+    await delay(150)
+    unavailable(screen)
+    await write(redraw + ready)
+    await expectState(screen, 'idle')
+  }
+  return { screen, reference, resize, write, checkProgress }
+}
+
+const emptyBox = box('›', '? for shortcuts')
+for (const cols of [80, 200]) {
+  for (const action of ['widen', 'delete']) {
+    test('alternate repaint at ' + cols + ' columns cannot certify hidden cells on ' + action, async t => {
+      const { screen, resize, write, checkProgress } = pairedScreens(t, 200)
+      await write('\x1b[?1049h')
+      resize(600)
+      await write('\x1b[1;' + (cols + 1) + 'H' + working)
+      resize(cols)
+      await write('\x1b[H' + Array.from({ length: 24 }, (_, i) =>
+        (emptyBox[i - 1] ?? '') + '\x1b[K').join('\r\n') + '\x1b[3;3H')
+      await expectState(screen, 'idle')
+      assert.deepEqual(screen.composer, { state: 'empty' })
+      if (action === 'widen') resize(cols + 40)
+      else await write('\x1b[H\x1b[' + cols + 'P')
+      await write('\x1b[3;3H')
+      await checkProgress(1)
+    })
+  }
+}
+
+for (const edit of ["\x1b[40'~", "\x1b[80'}"]) {
+  test('column edit at a pending alternate wrap cannot erase progress after ED 2: ' + edit.slice(2), async t => {
+    const { screen, resize, write, checkProgress } = pairedScreens(t)
+    await write('\x1b[?1049h')
+    resize(513)
+    resize(80)
+    const prompt = '\x1b[2;1H' + emptyBox.join('\r\n') + '\x1b[3;3H'
+    await write(redraw + prompt)
+    await expectState(screen, 'idle')
+    await write('\x1b[H' + working.padEnd(80) + edit + prompt)
+    await checkProgress(1)
+  })
+}
+
+for (const action of ['reflow', 'reverse wrap', 'progress after reflow']) {
+  test('a visible repaint leaves wrap flags uncertain on ' + action, async t => {
+    const { screen, resize, write, checkProgress } = pairedScreens(t)
+    resize(80, 257)
+    await write('\x1b[H' + 'x'.repeat(81))
+    resize(80)
+    const prompt = emptyBox.join('\r\n')
+    if (action === 'progress after reflow') {
+      await write('\x1b[H\x1b[K\x1b[2;1Hnote\x1b[K\x1b[3;1H\x1b[J\x1b[10;1H' + prompt + '\x1b[11;3H')
+      await expectState(screen, 'idle')
+      resize(120)
+      await write('\x1b[5A\r' + working + '\x1b[6;1H\x1b[J\x1b[7;1H' + prompt + '\x1b[8;3H')
+      await checkProgress(5)
+    } else {
+      await write('\x1b[H\x1b[K\x1b[2;1H' + working + '\x1b[K\x1b[3;1H\x1b[J' + prompt + '\x1b[4;3H')
+      await expectState(screen, 'working')
+      if (action === 'reflow') resize(120)
+      else await write('\x1b[?45h\x1b[2;1H\b\r' + working)
+      await write('\x1b[2;1H\x1b[J' + prompt + '\x1b[3;3H')
+      await checkProgress(1)
+    }
+  })
+}
+
+test('growing a recovered pane can restore scrollback and move the cursor even after ED 2', async t => {
+  const { screen, resize, write, checkProgress } = pairedScreens(t)
+  resize(80, 257)
+  await write('\x1b[257;1H')
+  resize(80)
+  await write(redraw + ready + '\x1b[24;1H')
+  await expectState(screen, 'idle')
+  resize(80, 30)
+  unavailable(screen)
+  await write('\x1b[5A' + working + '\x1b[19;1H\x1b[K\x1b[26;1H' + emptyBox.join('\r\n') + '\x1b[27;3H')
+  await checkProgress(25)
+})
+
+for (const action of ['scroll', 'clear scrollback']) {
+  test('restoring an absolute cursor after ' + action + ' can land on a different row', async t => {
+    const { screen, resize, write, checkProgress } = pairedScreens(t)
+    resize(80, 257)
+    if (action === 'clear scrollback') await write('\x1b[25;1H')
+    resize(80)
+    const prompt = '\x1b[3;1H' + emptyBox.join('\r\n') + '\x1b[4;3H'
+    await write(redraw + prompt)
+    await expectState(screen, 'idle')
+    if (action === 'scroll') {
+      await write('\x1b[2;1H\x1b7\x1b[24;1H\r\n\x1b8' + working + '\x1b[2;1H\x1b[J' + prompt)
+      await checkProgress(1)
+    } else {
+      await write('\x1b[H\x1b7\x1b[3J\x1b8' + working + '\x1b[H\x1b[K' + prompt)
+      await checkProgress(2)
+    }
+    // A new save and an ordinary line feed above the bottom remain safe.
+    await write(redraw + '\x1b7\r\n\x1b8' + prompt)
+    await delay(150)
+    assert.deepEqual(screen.composer, { state: 'empty' })
+  })
+}
+
+for (const action of ['restore', 'grow']) {
+  test('a previously inactive alternate screen can retain scrollback on ' + action, async t => {
+    const { screen, resize, write, checkProgress } = pairedScreens(t)
+    resize(80, 257)
+    resize(80)
+    const prompt = '\x1b[3;1H' + emptyBox.join('\r\n') + '\x1b[4;3H'
+    await write(redraw + prompt)
+    await expectState(screen, 'idle')
+    await write('\x1b[?1049h' + redraw + prompt)
+    await delay(150)
+    assert.deepEqual(screen.composer, { state: 'empty' })
+    if (action === 'restore') {
+      await write('\x1b[2;1H\x1b7\x1b[24;1H\r\n\x1b8' + working + '\x1b[2;1H\x1b[J' + prompt)
+      await checkProgress(1)
+    } else {
+      await write('\x1b[24;1H' + '\r\n'.repeat(6) + redraw + prompt + '\x1b[24;1H')
+      resize(80, 30)
+      await write('\x1b[5A' + working + '\x1b[19;1H\x1b[K\x1b[26;1H' + emptyBox.join('\r\n') + '\x1b[27;3H')
+      await checkProgress(25)
+    }
+  })
+}
+
+for (const rows of [257, 1000]) {
+  test('alternate rows stay aligned after a skipped height of ' + rows + ' and growth following scroll', async t => {
+    const { screen, reference, resize, write } = pairedScreens(t)
+    const frame = redraw + emptyBox.join('\r\n') + '\x1b[2;3H'
+    resize(80, rows)
+    resize(80)
+    await write(frame)
+    await expectState(screen, 'idle')
+    resize(80, 20)
+    await write(frame)
+    await write('\x1b[?1049h' + frame + '\x1b[20;1H\r\n' + frame)
+    resize(80, 24)
+    await write(redraw + '\x1b[17;1H' + working + '\r\n' + emptyBox.join('\r\n') + '\x1b[19;3H')
+    await expectState(screen, 'working')
+    await write('\x1b[H\x1bM\x1b[16;1H\x1b[2M\x1b[17;3H')
+    await delay(150)
+    const buffer = reference.buffer.active
+    assert.equal(buffer.getLine(buffer.baseY + 15)?.translateToString(true), working)
+    assert.equal(screen.currentRows()?.[15], working)
+    assert.equal(screen.activity, 'working')
+    assert.equal(screen.composer, null)
+  })
+}
+
+for (const [cols, rows, enterDuring] of [[513, 30, false], [80, 257, false], [513, 30, true]] as const) {
+  test('alternate exit at ' + cols + 'x' + rows + ' keeps PTY height in order, enter during=' + enterDuring, async t => {
+    const { screen, reference, resize, write } = pairedScreens(t)
+    if (!enterDuring) await write('\x1b[?1049h')
+    resize(cols, rows)
+    await write((enterDuring ? '\x1b[?1049h' : '') + '\x1b[?1049l')
+    resize(80, 20)
+    await write('\x1b[?1049h\x1b[20;1H\r\n\x1b[H')
+    resize(80)
+    await write(redraw + '\x1b[17;1H' + working + '\r\n' + emptyBox.join('\r\n') + '\x1b[19;3H')
+    await expectState(screen, 'working')
+    await write('\x1b[H\x1bM\x1b[16;1H\x1b[2M\x1b[17;3H')
+    await delay(150)
+    const buffer = reference.buffer.active
+    assert.equal(buffer.getLine(buffer.baseY + 15)?.translateToString(true), working)
+    assert.equal(screen.currentRows()?.[15], working)
+    assert.equal(screen.activity, 'working')
+    assert.equal(screen.composer, null)
+  })
+}
+
+for (const cols of [79, 80, 81]) {
+  test('normal reflow before suspension leaves distinct rows on return to ' + cols + ' columns', async t => {
+    const { screen, reference, resize, write } = pairedScreens(t, 200)
+    await write('a'.repeat(180) + '\x1b[23;1H')
+    resize(80)
+    resize(513)
+    resize(cols)
+    await write(redraw + '\x1b[17;1H' + working + '\r\n' + emptyBox.join('\r\n') + '\x1b[19;3H')
+    await expectState(screen, 'working')
+    await write('\x1b[H\x1bM\x1b[16;1H\x1b[2M\x1b[17;3H')
+    await delay(150)
+    const buffer = reference.buffer.normal
+    assert.equal(buffer.getLine(buffer.baseY + 15)?.translateToString(true), working)
+    assert.equal(screen.currentRows()?.[15], working)
+    assert.equal(screen.activity, 'working')
+    assert.equal(screen.composer, null)
+    await write(redraw + ready)
+    await expectState(screen, 'idle')
+  })
+}
+
+async function checkHiddenProgress({ screen, reference, write }: ReturnType<typeof pairedScreens>) {
+  const prompt = emptyBox.join('\r\n') + '\x1b[19;3H'
+  await write(redraw + '\x1b[17;1H' + working + '\r\n' + prompt)
+  await write('\x1b[H\x1bM\x1b[18;1H\x1b[J' + prompt)
+  await delay(150)
+  const buffer = reference.buffer.alternate
+  assert.equal(buffer.baseY, 1)
+  assert.equal(buffer.getLine(buffer.baseY + 16)?.translateToString(true), working)
+  unavailable(screen)
+}
+
+for (const recovery of ['shrink', 'partial trim', 'leave']) {
+  test('a renderer-only alternate scroll blocks readiness across clears until ' + recovery, async t => {
+    const pair = pairedScreens(t)
+    const { screen, reference, resize, write } = pair
+    resize(513, 20)
+    // Only the observer queues resizes behind an asynchronous write.
+    const partial = recovery === 'partial trim'
+    const pending = write('\x1b[?1049h\x1b[20;1H' + '\r\n'.repeat(partial ? 2 : 1) + '\x1b[H')
+    screen.resize(normal)
+    await pending
+    reference.resize(normal.cols, normal.rows)
+    if (partial) {
+      assert.equal(reference.buffer.alternate.baseY, 2)
+      resize(80, 23) // One row trimmed, one still hidden in the renderer.
+    }
+    await checkHiddenProgress(pair)
+    await write(redraw + ready)
+    await delay(150)
+    unavailable(screen)
+    if (recovery === 'leave') await write('\x1b[?1049l')
+    else {
+      resize(80, 20)
+      assert.equal(reference.buffer.alternate.baseY, 0)
+    }
+    await write(redraw + ready)
+    await expectState(screen, 'idle')
+  })
+}
+
+for (const [action, data] of [['line feed', '\r\n'], ['index', '\x1bD'], ['wrap', 'x'.repeat(81)]]) {
+  test('alternate ' + action + ' before cursor alignment can scroll only the renderer', async t => {
+    const pair = pairedScreens(t)
+    const { screen, reference, resize, write } = pair
+    resize(513, 30)
+    await write('\x1b[30;1H\x1b[10A')
+    resize(80, 20)
+    // The normal cursor is on row 20 in the renderer and row 14 in the
+    // observer. The alternate buffer inherits it before the first home.
+    await write('\x1b[?1049h' + data + '\x1b[H')
+    assert.equal(reference.buffer.alternate.baseY, 1)
+    resize(80, 30)
+    await checkHiddenProgress(pair)
+    await write('\x1b[?1049l' + redraw + ready)
+    await expectState(screen, 'idle')
+  })
+}
+
+for (const [lines, cursor] of [[1, 20], [1, 24], [2, 24]] as const) {
+  test('a skipped growth preserves alternate history: lines=' + lines + ', cursor=' + cursor, async t => {
+    const pair = pairedScreens(t)
+    const { screen, reference, resize, write } = pair
+    resize(80, 20)
+    await write('\x1b[?1049h\x1b[20;1H' + '\r\n'.repeat(lines) + '\x1b[H')
+    assert.equal(reference.buffer.alternate.baseY, lines)
+    resize(513, 24)
+    await write('\x1b[' + cursor + ';1H')
+    resize(80)
+    if (lines === 2) resize(80, 23)
+    await checkHiddenProgress(pair)
+    resize(80, 20)
+    await write(redraw + ready)
+    await expectState(screen, 'idle')
+  })
+}
+
+for (const scenario of ['full ring', 'active tall', 'active wide', 'recreated']) {
+  test('hidden alternate rows prevent trust after growth and a full erase: ' + scenario, async t => {
+    const { screen, reference, resize, write } = pairedScreens(t)
+    const frame = redraw + emptyBox.join('\r\n') + '\x1b[2;3H'
+    const paint = (row: number) => write(redraw + '\x1b[' + row + ';1H' + working + '\r\n'
+      + emptyBox.join('\r\n') + '\x1b[' + (row + 2) + ';3H')
+    if (scenario === 'recreated') {
+      await write('\x1b[?1049h')
+      resize(513, 30)
+      await write('\x1b[?1049l')
+      resize(80)
+      await write('\x1b[?1049h\x1b[24;1H\r\n' + frame)
+      resize(80, 30)
+      await paint(17)
+      assert.equal(reference.buffer.active.baseY, 1)
+    } else {
+      const full = scenario === 'full ring'
+      resize(80, full ? 300 : 40)
+      resize(80)
+      await write(frame)
+      await write('\x1b[?1049h' + frame + '\x1b[24;1H' + '\r\n'.repeat(full ? 240 : 3) + frame)
+      if (!full) resize(scenario === 'active tall' ? 80 : 600, scenario === 'active tall' ? 257 : 24)
+      resize(80, full ? 30 : 40)
+      await paint(full ? 23 : 34)
+      await write(full ? '\x1b[2T\x1b[27;3H' : '\x1b[1T\x1b[?25l')
+      const buffer = reference.buffer.active
+      assert.equal(buffer.getLine(buffer.baseY + (full ? 24 : 34))?.translateToString(true), working)
+    }
+    await delay(150)
+    unavailable(screen)
+    await write('\x1b[?1049l' + frame)
+    await expectState(screen, 'idle')
+    await write('\x1b[?1049h' + frame)
+    await delay(150)
+    assert.deepEqual(screen.composer, { state: 'empty' })
+  })
+}
+
+for (const mode of ['normal', 'alternate']) {
+  test('a skipped width can repopulate tab stops on the ' + mode + ' screen', async t => {
+    const { screen, resize, write, checkProgress } = pairedScreens(t)
+    await write((mode === 'alternate' ? '\x1b[?1049h' : '') + '\x1b[3g\x1b[45G\x1bH')
+    resize(40, 257)
+    resize(80)
+    const prompt = '\x1b[2;1H' + emptyBox.join('\r\n') + '\x1b[3;3H'
+    await write(redraw + prompt)
+    await expectState(screen, 'idle')
+    await write('\x1b[H\t' + working + '\x1b[45G\x1b[K' + prompt)
+    await checkProgress(1)
+    await write('\x1b[3g\x1b[9G\x1bH' + redraw + '\t' + working + prompt)
+    await expectState(screen, 'working')
+  })
+}
+
+test('narrowing a partial repaint does not reflow unseen cells into scrollback', async t => {
+  const { screen, reference, resize, write } = pairedScreens(t, 100)
+  resize(600)
+  resize(100)
+  await write('\x1b[Hhello')
+  resize(60)
+  await write(redraw + '\x1b[16;1H' + working + '\r\n' + emptyBox.join('\r\n') + '\x1b[18;3H')
+  await expectState(screen, 'working')
+  await write('\x1b[H\x1bM\x1b[15;1H\x1b[2M\x1b[17;3H\x1b[?25l')
+  await delay(150)
+  const buffer = reference.buffer.active
+  assert.equal(buffer.getLine(buffer.baseY + 14)?.translateToString(true), working)
+  assert.equal(screen.currentRows()?.[14], working)
+  assert.equal(screen.activity, 'working')
+  assert.equal(screen.composer, null)
+})
+
+test('a full display erase synchronizes hidden cells and wraps before widening', async t => {
+  for (const mode of ['', '\x1b[?1049h']) {
+    const { screen, resize, write } = pairedScreens(t)
+    await write(mode + '\x1b[H')
+    resize(600)
+    await write('\x1b[1;81H' + working)
+    resize(80)
+    await write(redraw + emptyBox.join('\r\n') + '\x1b[2;3H')
+    await expectState(screen, 'idle')
+    resize(120)
+    await write('\x1b[2;3H')
+    await delay(150)
+    assert.deepEqual(screen.composer, { state: 'empty' })
+  }
+})
+
+test('selective erases cannot certify an unseen protected working row', async t => {
+  for (const erase of ['\x1b[?2J', '\x1b[?2K\x1b[2;1H\x1b[J']) {
+    const screen = new TerminalActivity('codex', normal, () => {})
+    t.after(() => screen.dispose())
+    screen.resize(tooWide)
+    screen.output('\x1b[H\x1b[1"q' + working + '\x1b[0"q')
+    screen.resize(normal)
+    const prompt = '\x1b[2;1H' + box('›', '? for shortcuts').join('\r\n') + '\x1b[3;3H'
+    screen.output('\x1b[H' + erase + prompt)
+    await delay(150)
+    unavailable(screen)
+    screen.output('\x1b[H\x1b[2J' + prompt)
+    await expectState(screen, 'idle')
+    assert.deepEqual(screen.composer, { state: 'empty' })
+  }
+})
+
+test('custom tab stops set at an unknown cursor cannot validate a partial erase', async t => {
+  for (const move of ['\t', '\x1b[I', '\x1b[70G\x1b[Z']) {
+    const screen = new TerminalActivity('codex', normal, () => {})
+    t.after(() => screen.dispose())
+    screen.resize({ cols: 513, rows: 24 })
+    screen.output('\x1b[3g\x1b[131G\x1b[90D\x1bH')
+    screen.resize(normal)
+    const prompt = '\x1b[2;1H' + box('›', '? for shortcuts').join('\r\n') + '\x1b[3;3H'
+    screen.output(redraw + move + working + '\r\x1b[40X' + prompt)
+    await delay(150)
+    unavailable(screen)
+    screen.output(redraw + prompt)
+    await expectState(screen, 'idle')
+    screen.output('\x1b[3g\x1b[41G\x1bH' + redraw + move + working + '\r\x1b[40X' + prompt)
+    await expectState(screen, 'working')
+    assert.equal(screen.composer, null)
+  }
+})
+
+test('HVP must address home for recovery', async t => {
+  const screen = new TerminalActivity('codex', tooWide, () => {})
+  t.after(() => screen.dispose())
+  screen.resize(normal)
+  screen.output('\x1b[2J\x1b[2;1f' + ready)
+  await delay(150)
+  unavailable(screen)
+  screen.output('\x1b[2J\x1b[1;1f' + working + '\r\n' + ready)
+  await expectState(screen, 'working')
+  screen.resize(tooWide)
+  screen.resize(normal)
+  screen.output('\x1b[2J\x1b[f' + ready)
+  await expectState(screen, 'idle')
+})
+
+test('a brief alternate visit restores the recovered normal prompt and saved cursor', async t => {
+  const screen = new TerminalActivity('claude', tooWide, () => {})
+  t.after(() => screen.dispose())
+  screen.resize(normal)
+  screen.output(boxFrame(['❯'], '? for shortcuts'))
+  await expectState(screen, 'idle')
+  screen.output('\x1b[?1049hpartial\x1b[?1049l')
+  await delay(150)
+  assert.equal(screen.activity, 'idle')
+  assert.deepEqual(screen.composer, { state: 'empty' })
+  screen.output('\x1b[?1049h\x1b[Hpartial')
+  await delay(150)
+  unavailable(screen)
+  screen.output('\x1b[?1049l')
+  await expectState(screen, 'idle')
+  assert.deepEqual(screen.composer, { state: 'empty' })
+})
+
+test('a parser exception after alternate-screen growth stops only the affected observer', async t => {
+  const screen = new TerminalActivity('codex', { cols: 80, rows: 22 }, () => {})
+  t.after(() => screen.dispose())
+  screen.resize({ cols: 80, rows: 14 })
+  screen.output('\x1b[?1049h\x1b[14;1H' + '\r\n'.repeat(6) + '\x1b[7;1H')
+  screen.resize({ cols: 513, rows: 16 })
+  for (const rows of [18, 20, 29]) {
+    screen.resize({ cols: 80, rows })
+    // Repaint at the bottom so LF reaches a missing line on the last growth.
+    screen.output(redraw + '\x1b[' + (rows - 3) + ';1H' + emptyBox.join('\r\n'))
+  }
+  for (let i = 0; i < 100 && screen.diagnostic !== 'error'; i++) await delay(10)
+  assert.equal(screen.diagnostic, 'error')
+  unavailable(screen)
+  screen.output(redraw + ready)
+  const next = new TerminalActivity('codex', normal, () => {})
+  t.after(() => next.dispose())
+  next.output(redraw + ready)
+  await expectState(next, 'idle')
+  unavailable(screen)
+})
+
+test('erase to start at the last cell after a shrink is safe even while oversized', async t => {
+  const screen = new TerminalActivity('codex', normal, () => {})
+  t.after(() => screen.dispose())
+  screen.resize({ cols: 80, rows: 23 })
+  screen.resize(tooWide)
+  screen.output('\x1b[?1049h\x1b[23;80H\x1b[1J')
+  screen.resize({ cols: 80, rows: 23 })
+  screen.output(redraw + working + '\x1b[23;80H\x1b[1J\x1b[H' + ready)
+  await expectState(screen, 'idle')
+  assert.equal(screen.currentRows()?.[0], ready.split('\r\n')[0])
+})
+
+test('combined buffer and cursor modes cannot certify a stale normal save', async t => {
+  const screen = new TerminalActivity('codex', tooWide, () => {})
+  t.after(() => screen.dispose())
+  screen.output('\x1b[131G\x1b[90D\x1b7')
+  screen.resize(normal)
+  screen.output(redraw + ready)
+  await expectState(screen, 'idle')
+  screen.output('\x1b[?47;1049h\x1b[?1049l')
+  await delay(150)
+  unavailable(screen)
+  screen.output(redraw + ready)
+  await expectState(screen, 'idle')
+})
+
+test('positioned ConPTY rows do not inherit wraps from the bounded screen', async t => {
+  const screen = new TerminalActivity('claude', tooWide, () => {})
+  t.after(() => screen.dispose())
+  screen.output('a'.repeat(100))
+  screen.resize(normal)
+  const rows = box('❯', '? for shortcuts')
+  screen.output(Array.from({ length: normal.rows }, (_, i) =>
+    '\x1b[' + (i + 1) + ';1H' + (rows[i] ?? '') + '\x1b[K').join('') + '\x1b[2;3H')
+  await expectState(screen, 'idle')
+  assert.deepEqual(screen.composer, { state: 'empty' })
+})
+
+test('queued generations, split control sequences, synchronized output and alternate buffers stay isolated', async t => {
+  const screen = new TerminalActivity('codex', normal, () => {})
+  t.after(() => screen.dispose())
+  screen.output(ready)
+  await expectState(screen, 'idle')
+  screen.output(redraw + ready)
+  screen.resize(tooWide)
+  screen.resize(normal)
+  screen.output(redraw + ready)
+  screen.resize(tooTall)
+  unavailable(screen)
+  screen.output('\x1b[?2026h\x1b[2')
+  screen.resize(normal)
+  screen.output('J\x1b[H' + ready)
+  await delay(150)
+  unavailable(screen)
+  assert.equal(screen.diagnostic, 'synchronized-output')
+  screen.output('\x1b[?2026l')
+  await expectState(screen, 'idle')
+
+  screen.resize(tooWide)
+  screen.resize(normal)
+  screen.output('\x1b[2J\x1b[?1049h\x1b[H' + ready)
+  await delay(150)
+  unavailable(screen)
+  screen.output(redraw + ready)
+  await expectState(screen, 'idle')
+  screen.output('\x1b[?1049l')
+  await delay(150)
+  unavailable(screen)
+  screen.output('\x1b[2')
+  await delay(20)
+  screen.output('J\x1b[H' + ready)
+  await expectState(screen, 'idle')
+})
+
+test('a resize cannot clear a pending submission, including history recall while oversized', async t => {
+  const idle = boxFrame(['❯'], '? for shortcuts')
+  const busy = boxFrame(['❯'], 'esc to interrupt')
+  for (const keys of ['before\r', 'during\r', '\x1b[A\r']) {
+    const screen = await shownIn(t, 'claude', idle)
+    await expectState(screen, 'idle')
+    if (keys === 'before\r') screen.input(keys)
+    screen.resize(tooWide)
+    if (keys !== 'before\r') screen.input(keys)
+    screen.output(busy)
+    await delay(150)
+    screen.resize(normal)
+    screen.output(idle)
+    await delay(150)
+    assert.equal(screen.diagnostic, 'submitted')
+    assert.equal(screen.activity, null)
+    assert.equal(screen.composer, null)
+    screen.output(busy)
+    await expectState(screen, 'working')
+    screen.output(idle)
+    await expectState(screen, 'idle')
+    assert.deepEqual(screen.composer, { state: 'empty' })
+  }
+})
+
+test('history Enter before the first recovered classification still waits for a turn', async t => {
+  const screen = new TerminalActivity('claude', tooWide, () => {})
+  t.after(() => screen.dispose())
+  screen.input('\x1b[A')
+  screen.resize(normal)
+  screen.output(boxFrame(['❯ run tests'], '? for shortcuts'))
+  for (let i = 0; i < 100 && screen.diagnostic === 'updating'; i++) await delay(2)
+  screen.input('\r')
+  screen.output(boxFrame(['❯'], '? for shortcuts'))
+  await delay(150)
+  assert.equal(screen.diagnostic, 'submitted')
+  assert.equal(screen.activity, null)
+  assert.equal(screen.composer, null)
+})
+
+test('history Enter during a queued resize keeps the recovered prompt guarded', async t => {
+  for (const size of [{ cols: 72, rows: 24 }, { cols: 100, rows: 24 }, { cols: 80, rows: 30 }]) {
+    const screen = new TerminalActivity('codex', tooWide, () => {})
+    t.after(() => screen.dispose())
+    screen.resize(normal)
+    const prompt = redraw + emptyBox.join('\r\n') + '\x1b[2;3H'
+    screen.output(prompt)
+    await expectState(screen, 'idle')
+    screen.input('\x1b[A')
+    screen.output('\x1b[2;1H› run tests')
+    await delay(150)
+    assert.equal(screen.activity, 'idle')
+    screen.output('\x1b[?25h')
+    screen.resize(size)
+    screen.input('\r')
+    screen.output(prompt)
+    await delay(150)
+    assert.equal(screen.diagnostic, 'submitted')
+    assert.equal(screen.composer, null)
+    screen.output(redraw + working + '\r\n' + ready)
+    await expectState(screen, 'working')
+  }
+})
+
+test('a queued idle sample keeps a history submission guarded through the next write', async t => {
+  const idle = boxFrame(['❯'], '? for shortcuts')
+  const screen = await shownIn(t, 'claude', idle)
+  await expectState(screen, 'idle')
+  screen.input('\x1b[A')
+  screen.output(boxFrame(['❯ run tests'], '? for shortcuts', [0, 11]))
+  for (let i = 0; !screen.currentRows() && i < 100; i++) await delay(5)
+  // Make the timer due at the first of two write boundaries.
+  screen.output('\x1b[?25h')
+  screen.output('\x1b[2;12H')
+  screen['sampleDue'] = true
+  assert.equal(screen.composer, null)
+  for (let i = 0; !screen.currentRows() && i < 100; i++) await delay(5)
+  assert.equal(screen.activity, 'idle')
+  assert.deepEqual(screen.composer, { state: 'text', text: 'runtests', cursorAtEnd: true })
+  screen.input('\r')
+  screen.output(idle)
+  await delay(150)
+  assert.equal(screen.diagnostic, 'submitted')
+  assert.equal(screen.activity, null)
+  assert.equal(screen.composer, null)
+})
+
+for (const resize of [false, true]) test('continuous writes cannot hide a submitted turn, resize=' + resize, async t => {
+  const idle = boxFrame(['❯'], '? for shortcuts')
+  const screen = await shownIn(t, 'claude', idle)
+  await expectState(screen, 'idle')
+  screen.input('do it\r')
+  if (resize) {
+    screen.resize(tooWide)
+    screen.resize(normal)
+  }
+  const busy = boxFrame(['❯'], 'esc to interrupt')
+  // Feed the next frame while xterm is still processing the previous one.
+  const term = screen['term']
+  const write = term.write.bind(term)
+  let streaming = true
+  t.mock.method(term, 'write', (data: string, done: () => void) => write(data, () => {
+    if (streaming) screen.output(busy)
+    done()
+  }))
+  screen.output(busy)
+  try { await expectState(screen, 'working') } finally { streaming = false }
+  screen.output(idle)
+  await expectState(screen, 'idle')
+})
+
+test('a blank Enter after a local command preserves the composer, a recalled command still waits', async t => {
+  const idle = boxFrame(['❯'], '? for shortcuts')
+  const screen = await shownIn(t, 'claude', idle)
+  await expectState(screen, 'idle')
+  for (const input of ['/usage\r', '\r', '\x1b[A\r']) {
+    screen.input(input)
+    screen.output(idle)
+    await delay(150)
+    assert.deepEqual(screen.composer, input.startsWith('\x1b') ? null : { state: 'empty' })
+  }
+})
+
+test('pre-Enter writes cannot confirm a local command and queue overflow remains terminal', async t => {
+  const idle = boxFrame(['❯'], '? for shortcuts')
+  const screen = await shownIn(t, 'claude', idle)
+  await expectState(screen, 'idle')
+  screen.output(idle)
+  screen.input('/usage\r')
+  await delay(150)
+  assert.equal(screen.composer, null)
+  screen.output(idle)
+  await delay(150)
+  assert.deepEqual(screen.composer, { state: 'empty' })
+  screen.output(idle)
+  for (let i = 0; i < 130; i++) screen.resize(normal)
+  screen.output(idle)
+  assert.equal(screen.diagnostic, 'resize-overflow')
+  unavailable(screen)
 })
 
 test('boxed multiline drafts separate prompt text from the progress row and footer', () => {

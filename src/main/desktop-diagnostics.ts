@@ -1,4 +1,5 @@
 import type { CopilotResolution, DesktopSessionTab } from './types.js'
+import type { PtySession } from './pty-session.js'
 
 const marker = '[REDACTED]'
 const assignment = /\b(?:[A-Z][A-Z0-9_]*_)?(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_?KEY|ACCESS_?KEY)\s*[:=]\s*/gi
@@ -135,7 +136,7 @@ export interface DiagnosticsInput {
   desktopVersion: string
   resolution: CopilotResolution | null
   activeWorkspace: string | null
-  tabs: readonly Pick<DesktopSessionTab, 'title' | 'status' | 'processId'>[]
+  tabs: readonly (Pick<DesktopSessionTab, 'title' | 'status' | 'processId'> & { screen?: PtySession['screenDiagnostic'] })[]
   recentLogs: readonly string[]
   error: string | null
 }
@@ -154,7 +155,7 @@ export function formatDesktopDiagnostics(input: DiagnosticsInput, generatedAt = 
     '',
     'Session tabs:',
     ...(input.tabs.length > 0
-      ? input.tabs.map((tab) => `  - ${tab.title}: ${tab.status} (pid ${tab.processId ?? 'n/a'})`)
+      ? input.tabs.map((tab) => `  - ${tab.title}: ${tab.status} (pid ${tab.processId ?? 'n/a'})${tab.screen ? ' screen: ' + tab.screen : ''}`)
       : ['  (none)']),
     '',
     'Recent output:',

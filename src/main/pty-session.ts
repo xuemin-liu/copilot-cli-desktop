@@ -143,6 +143,11 @@ export class PtySession extends EventEmitter {
 
   private screen?: TerminalActivity
   get screenActivity() { return this.screen?.activity ?? null }
+  get screenDiagnostic() {
+    if (this.screen) return `activity=${this.screen.diagnostic}` as const
+    if (this.composerScreen) return `composer=${this.composerScreen.diagnostic}` as const
+    return 'none' as const
+  }
 
   get idleCopilotPrompt() { return this.screen?.idleCopilotPrompt ?? null }
 
@@ -655,11 +660,13 @@ export class PtySession extends EventEmitter {
       throw error
     } finally { settled?.() }
     this.pty = pty
+    const spawnSize = { cols: spawnCols, rows: spawnRows }
     if (this.options.screenCli && !this.options.monitorSessionPermissions) {
-      this.screen = new TerminalActivity(this.options.screenCli, this.dimensions, () => this.emit('screen-activity'))
+      this.screen = new TerminalActivity(this.options.screenCli, spawnSize, () => this.emit('screen-activity'))
     } else if (this.options.monitorSessionPermissions) {
-      this.composerScreen = new TerminalActivity('copilot', this.dimensions, () => {})
+      this.composerScreen = new TerminalActivity('copilot', spawnSize, () => {})
     }
+    if (this.options.watchMeetingTrust) this.trustScreen = new TerminalActivity('copilot', spawnSize, () => {})
     if (this.options.monitorSessionPermissions && !this.options.args.includes('--resume') && this.activity === null) {
       this.startupTail = ''
       for (const event of ['activity', 'session-record-reset', 'session-id']) {
@@ -687,10 +694,10 @@ export class PtySession extends EventEmitter {
     // so the new pty doesn't stay stuck at a size it was told to abandon
     // before it ever existed.
     if (this.options.cols !== spawnCols || this.options.rows !== spawnRows) {
+      this.resizeScreens()
       pty.resize(this.options.cols, this.options.rows)
     }
 
-    if (this.options.watchMeetingTrust) this.trustScreen = new TerminalActivity('copilot', this.dimensions, () => {})
     pty.onData((data: string) => {
       this.trustScreen?.output(data)
       this.screen?.output(data)
@@ -805,10 +812,14 @@ export class PtySession extends EventEmitter {
     if (cols === this.options.cols && rows === this.options.rows) return
     this.options.cols = cols
     this.options.rows = rows
-    this.screen?.resize({ cols, rows })
-    this.composerScreen?.resize({ cols, rows })
-    this.trustScreen?.resize({ cols, rows })
+    this.resizeScreens()
     this.pty?.resize(cols, rows)
+  }
+
+  private resizeScreens(): void {
+    this.screen?.resize(this.dimensions)
+    this.composerScreen?.resize(this.dimensions)
+    this.trustScreen?.resize(this.dimensions)
   }
 
   stop(options?: { skipDiscovery: boolean }): Promise<void> {
