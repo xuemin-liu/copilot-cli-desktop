@@ -67,14 +67,15 @@ export class BackgroundGit {
         const helper = this.helper ?? this.start()
         helper.ref?.()
         // process.env itself cannot be sent.
-        helper.send({ id: job.id, git: { ...job.spec, env: { ...job.spec.env } } })
+        helper.send({ id: job.id, git: { ...job.spec, env: { ...job.spec.env } }, output: job.onOutput !== undefined })
         this.active.set(job.id, job)
       } catch (error) {
         job.cleanup()
         job.reject(error as Error)
       }
     }
-    this.watchSilence()
+    // A deadline already running stays: only the helper's own messages show that it is alive, not more requests to it.
+    if (!this.silence) this.watchSilence()
   }
 
   /** A launch that has begun has its own guard. Until one has, only silence shows that the helper is stuck. */
@@ -130,6 +131,7 @@ export class BackgroundGit {
     if (!this.helper || this.ending) return
     this.ending = reason
     clearTimeout(this.silence)
+    this.silence = undefined
     for (const job of this.active.values()) clearTimeout(job.guard)
     this.helper.terminate()
   }

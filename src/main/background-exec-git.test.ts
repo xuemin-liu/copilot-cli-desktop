@@ -68,33 +68,59 @@ test('a blocked launch leaves this thread running, and a command withdrawn behin
   assert.equal(existsSync(join(folder, 'started')), false)
 })
 
-test('a backlog of slow launches neither times out a finished command nor holds back a cancel', async t => {
-  const git = pool(t, () => slowThread('Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 900)'))
+test('a backlog of launches neither hides a finished command nor holds back a cancel', async t => {
+  // No real processes, so the result does not depend on how fast this computer starts them.
+  const [LAUNCHED, RELEASE, AT_EXIT, AT_CANCEL] = [0, 1, 2, 3]
+  const state = new Int32Array(new SharedArrayBuffer(16))
+  const release = (): void => { Atomics.store(state, RELEASE, 1); Atomics.notify(state, RELEASE) }
+  const git = pool(t, () => launchThread(new Worker(`
+    const { workerData: { entry, state } } = require('node:worker_threads')
+    const { ChildProcess } = require('node:child_process')
+    const end = child => { child.emit('exit', 0); child.emit('close', 0) }
+    let first
+    ChildProcess.prototype.spawn = function () {
+      const launch = Atomics.add(state, ${LAUNCHED}, 1)
+      if (launch === 0) { first = this; return 0 }
+      if (launch === 1) Atomics.wait(state, ${RELEASE}, 0, 30000)
+      setImmediate(() => { if (launch === 1) Atomics.store(state, ${AT_EXIT}, Atomics.load(state, ${LAUNCHED})); end(this) })
+      return 0
+    }
+    const abort = AbortController.prototype.abort
+    AbortController.prototype.abort = function () {
+      Atomics.store(state, ${AT_CANCEL}, Atomics.load(state, ${LAUNCHED}))
+      abort.call(this)
+      end(first)
+    }
+    import(entry)
+  `, { eval: true, workerData: { entry: new URL('./background-exec-worker.js', import.meta.url).href, state } })))
+  t.after(release)
   const controller = new AbortController()
-  const order: string[] = []
-  let started!: () => void
-  const running = new Promise<void>(resolve => { started = resolve })
-  const long = git.run(spec("console.log('up'); setInterval(() => {}, 1000)"), { signal: controller.signal, onOutput: () => started() })
-    .then(result => { order.push('cancelled'); return result })
-  await running
-  // Together these launches take far longer than one command's time limit, which starts when its own launch returns.
-  const backlog = Array.from({ length: 8 }, (_, i) => git.run(spec('0', { timeoutMs: 4_000 })).then(result => { order.push(String(i)); return result }))
-  await turn()
+  const long = git.run(spec(''), { signal: controller.signal })
+  await until(() => Atomics.load(state, LAUNCHED) === 1, 'the running command')
+  const backlog = Array.from({ length: 8 }, () => git.run(spec('')))
+  await until(() => Atomics.load(state, LAUNCHED) === 2, 'the first launch of the backlog')
   controller.abort()
+  release()
   assert.equal((await long).cancelled, true)
-  const results = await Promise.all(backlog)
-  assert.deepEqual(results.map(result => [result.exitCode, result.timedOut]), results.map(() => [0, false]))
-  assert.ok(order.indexOf('cancelled') < order.length - 1, `the cancel waited for the whole backlog: ${order.join(' ')}`)
+  assert.deepEqual((await Promise.all(backlog)).map(result => result.exitCode), backlog.map(() => 0))
+  const seen = { launched: state[LAUNCHED]!, atExit: state[AT_EXIT]!, atCancel: state[AT_CANCEL]! }
+  assert.equal(seen.launched, 9)
+  assert.ok(seen.atExit >= 2 && seen.atExit < 9, `the first exit waited for the whole backlog: ${JSON.stringify(seen)}`)
+  assert.ok(seen.atCancel >= 2 && seen.atCancel < 9, `the cancel waited for the whole backlog: ${JSON.stringify(seen)}`)
 })
 
 test('input, output, environment, folder and limits are the same as without the helper', async t => {
-  const git = pool(t)
+  const helper = launchThread()
+  let progress = 0
+  helper.events.on('message', message => { if (message.event === 'output') progress++ })
+  const git = pool(t, () => helper)
   const folder = await realpath(await mkdtemp(join(tmpdir(), 'git helper ')))
   t.after(() => rm(folder, { recursive: true, force: true }))
   const bytes = Buffer.alloc(1024 * 1024, Buffer.from(Array.from({ length: 256 }, (_, i) => i)))
   const echoed = await git.run(spec('process.stdin.pipe(process.stdout)', { stdin: bytes }))
   assert.ok(Buffer.isBuffer(echoed.stdout))
   assert.ok(echoed.stdout.equals(bytes), 'binary data changed on the way')
+  assert.equal(progress, 0, 'output nobody listens to is sent only once, in the result')
 
   const seen = { stdout: '', stderr: '' }
   const text = '名前 — café\n'.repeat(20_000)
@@ -195,6 +221,21 @@ test('a silent helper is ended, and nothing settles or moves on until it has exi
   helpers[1]!.reply(2)
   await turn()
   assert.deepEqual(settled, ['second write: 0'])
+})
+
+test('more requests do not keep a silent helper alive, and its replacement is watched too', async t => {
+  const { helpers, settled, run } = scripted(t)
+  for (const round of [0, 1]) {
+    for (let minute = 0; minute < 5; minute++) {
+      assert.equal(helpers[round]?.terminated ?? 0, 0)
+      run(`${round}-${minute}`)
+      t.mock.timers.tick(60_000)
+    }
+    assert.equal(helpers[round]!.terminated, 1)
+    helpers[round]!.events.emit('exit', 1)
+    await turn()
+    assert.deepEqual(settled.splice(0), [0, 1, 2, 3, 4].map(minute => `${round}-${minute}: The Git helper did not respond`))
+  }
 })
 
 test('time spent queued behind other launches does not count, and a launch that never returns does', async t => {

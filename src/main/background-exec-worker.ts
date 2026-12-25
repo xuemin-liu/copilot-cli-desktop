@@ -46,13 +46,14 @@ const launches: GitLaunch[] = []
 function launchNext(): void {
   const launch = launches.shift()!
   if (launches.length) setImmediate(launchNext)
-  const { id, git, cancelled } = launch
+  const { id, git, output, cancelled } = launch
   if (Atomics.load(cancelled, 0)) return post({ id, git: emptyResult({ cancelled: true }) })
   const controller = new AbortController()
   running.set(id, controller)
   // Said before the launch, which blocks this thread until Windows has created the process.
   post({ event: 'launching', id })
-  void runGitProcess(git, { signal: controller.signal, onOutput: (stream, text) => post({ event: 'output', id, stream, text }) })
+  const onOutput = output ? (stream: 'stdout' | 'stderr', text: string): void => post({ event: 'output', id, stream, text }) : undefined
+  void runGitProcess(git, { signal: controller.signal, onOutput })
     .then(result => post({ id, git: result }), (cause: unknown) => post(failure(id, cause)))
     .finally(() => running.delete(id))
 }

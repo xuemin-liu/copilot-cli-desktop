@@ -23,7 +23,8 @@ interface Command {
   args: string[]
   options: Omit<Options, 'signal'>
 }
-interface GitCommand { id: number; git: GitProcessSpec }
+/** `output`: the caller listens to output as it arrives. The result holds it either way, so it is not sent twice for nothing. */
+interface GitCommand { id: number; git: GitProcessSpec; output: boolean }
 type Request = Command | GitCommand | { cancel: number } | { close: true }
 /** The flag withdraws a launch that has not begun, even while the launch thread is inside Windows. */
 export type Launch = Command & { cancelled: Int32Array }
