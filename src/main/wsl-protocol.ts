@@ -111,11 +111,11 @@ export interface WslHostPrompt {
 
 export type WslPrAction =
   | { action: 'before-push'; prompt: WslHostPrompt }
-  | { action: 'start'; pr: string; head: string; base: string; prompt: WslHostPrompt }
+  | { action: 'start'; pr: string; head: string; base: string; prompt: WslHostPrompt; retryOf?: string }
   | { action: 'round'; head: string; base: string; text: string }
   | { action: 'status' | 'finish' | 'stop' }
   | { action: 'wait'; seconds: number }
-  | { action: 'round-limit'; recordId: string }
+  | { action: 'round-limit'; recordId: string; blockingHead?: string }
 
 /** Only the private relay for a live launch can send these messages. */
 export type WslMeetingRequest =

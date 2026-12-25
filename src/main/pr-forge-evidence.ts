@@ -132,7 +132,7 @@ const reviewWebHosts = new Map([
 ])
 
 /** Check the URL independently: the evidence endpoint takes its repository path from origin when both are supplied. */
-export function reviewOriginMatchesPull(origin: string, prUrl: string, number: number, mode: 'strict' | 'allow-custom-path' = 'strict'): boolean {
+export function reviewOriginMatchesPull(origin: string, prUrl: string, number: number, mode: 'strict' | 'allow-custom-path' | 'numeric-retry' = 'strict'): boolean {
   let url: URL
   try { url = new URL(prUrl) } catch { return false }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return false
@@ -151,7 +151,8 @@ export function reviewOriginMatchesPull(origin: string, prUrl: string, number: n
       && webPath === azure[1] + '/' + azure[2] + '/_git/' + azure[3]
   }
   if (remote.scheme === 'ssh') {
-    const webHost = reviewWebHosts.get(remote.host)
+    // A numeric review on an SSH clone uses the default HTTPS endpoint.
+    const webHost = reviewWebHosts.get(remote.host) ?? (mode === 'numeric-retry' ? remote.hostname : undefined)
     if (webHost ? url.origin !== 'https://' + webHost : remote.hostname !== url.hostname) return false
   } else if (remote.scheme + ':' !== url.protocol || remote.host !== url.host) return false
   if (webPath === clonePath) return true

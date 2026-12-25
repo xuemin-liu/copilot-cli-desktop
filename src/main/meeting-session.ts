@@ -42,6 +42,8 @@ param(
   [switch]$CoWork,
   [switch]$ConfirmedRemoteTags,
   [string]$RecordId = '',
+  [string]$RetryOf = '',
+  [string]$BlockingHead = '',
   [switch]$ConfirmedRemoteRecord,
   [switch]$Changes,
   [string]$Name = '',
@@ -157,6 +159,18 @@ try {
     if ($Command -ne 'pr-reviewers' -or $meetingBody.action -ne 'finish') { throw 'Use -ConfirmedRemoteTags only with pr-reviewers -Action finish.' }
     $meetingBody.confirmed_remote_tags = '1'
   }
+  if ($PSBoundParameters.ContainsKey('RetryOf')) {
+    if ($Command -ne 'pr-reviewers' -or $meetingBody.action -ne 'start' -or $RetryOf -notmatch '\A[0-9A-Za-z_-]{1,64}\z') {
+      throw 'Use -RetryOf <note id> only with pr-reviewers -Action start.'
+    }
+    $meetingBody.retry_of = $RetryOf
+  }
+  if ($PSBoundParameters.ContainsKey('BlockingHead')) {
+    if ($Command -ne 'pr-reviewers' -or $meetingBody.action -ne 'round-limit' -or $BlockingHead -cnotmatch '\A(?:[a-f0-9]{40}|[a-f0-9]{64})\z') {
+      throw 'Use -BlockingHead <live SHA> only with pr-reviewers -Action round-limit.'
+    }
+    $meetingBody.blocking_head = $BlockingHead
+  }
   if ($Command -eq 'pr-reviewers' -and $meetingBody.action -eq 'round-limit') {
     if ($RecordId -notmatch '\A[0-9A-Za-z_-]{1,64}\z') { throw 'Use pr-reviewers -Action round-limit -RecordId <note id>.' }
     $meetingBody.record_id = $RecordId
@@ -226,6 +240,7 @@ quote() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\r\n\t' '
 command=status
 seat_id=''
 if [ $# -gt 0 ]; then command=$1; shift; fi
+retry_of=''; blocking_head=''
 topic=''; file=''; changes=0; force=0; reviewers=0; co_work=0; confirmed_remote_tags=0; record_id=''; confirmed_remote_record=0; to=''; page=''; action=''; pr=''; head_rev=''; base_rev=''; wait_sec=''
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -238,6 +253,8 @@ while [ $# -gt 0 ]; do
     -CoWork) co_work=1; shift ;;
     -ConfirmedRemoteTags) confirmed_remote_tags=1; shift ;;
     -RecordId) [ $# -ge 2 ] || fail 'Usage: -RecordId <note id>'; record_id=$2; shift 2 ;;
+    -RetryOf) [ $# -ge 2 ] && [ -n "$2" ] || fail 'Usage: -RetryOf <note id>'; retry_of=$2; shift 2 ;;
+    -BlockingHead) [ $# -ge 2 ] && [ -n "$2" ] || fail 'Usage: -BlockingHead <live SHA>'; blocking_head=$2; shift 2 ;;
     -ConfirmedRemoteRecord) confirmed_remote_record=1; shift ;;
     -Page) [ $# -ge 2 ] || fail 'Usage: pr-read -Page <number>'; page=$2; shift 2 ;;
     -To) [ $# -ge 2 ] || fail 'Usage: -To <comment id>|conversation'; to=$2; shift 2 ;;
@@ -299,6 +316,15 @@ if [ "$co_work" -eq 1 ] && { [ "$command" != start ] || [ "$reviewers" -eq 1 ]; 
 fi
 if [ "$confirmed_remote_tags" -eq 1 ] && { [ "$command" != pr-reviewers ] || [ "$action" != finish ]; }; then
   fail 'Use -ConfirmedRemoteTags only with pr-reviewers -Action finish.'
+fi
+if [ -n "$retry_of" ]; then
+  case "$retry_of" in *[!0-9A-Za-z_-]*) fail 'Invalid retry note ID.' ;; esac
+  [ "$command" = pr-reviewers ] && [ "$action" = start ] && [ "$(printf '%s' "$retry_of" | wc -c)" -le 64 ] || fail 'Use -RetryOf <note id> only with pr-reviewers -Action start.'
+fi
+if [ -n "$blocking_head" ]; then
+  case "$blocking_head" in *[!0-9a-f]*) fail 'Invalid blocker head SHA.' ;; esac
+  size=$(printf '%s' "$blocking_head" | wc -c)
+  [ "$command" = pr-reviewers ] && [ "$action" = round-limit ] && { [ "$size" -eq 40 ] || [ "$size" -eq 64 ]; } || fail 'Use -BlockingHead <live SHA> only with pr-reviewers -Action round-limit.'
 fi
 if [ "$command" = pr-reviewers ] && [ "$action" = round-limit ]; then
   case "$record_id" in ''|*[!0-9A-Za-z_-]*) fail 'Use pr-reviewers -Action round-limit -RecordId <note id>.' ;; esac
@@ -371,6 +397,8 @@ if [ "$reviewers" -eq 1 ]; then printf 'form-string = "reviewers=1"\n' >> "$work
 if [ "$co_work" -eq 1 ]; then printf 'form-string = "coWork=1"\n' >> "$work/config"; fi
 if [ "$confirmed_remote_tags" -eq 1 ]; then printf 'form-string = "confirmed_remote_tags=1"\n' >> "$work/config"; fi
 if [ -n "$record_id" ]; then printf 'form-string = "record_id=%s"\n' "$record_id" >> "$work/config"; fi
+if [ -n "$retry_of" ]; then printf 'form-string = "retry_of=%s"\n' "$retry_of" >> "$work/config"; fi
+if [ -n "$blocking_head" ]; then printf 'form-string = "blocking_head=%s"\n' "$blocking_head" >> "$work/config"; fi
 if [ "$confirmed_remote_record" -eq 1 ]; then printf 'form-string = "confirmed_remote_record=1"\n' >> "$work/config"; fi
 if [ "$changes" -eq 1 ]; then
   git rev-parse --is-inside-work-tree >/dev/null 2>&1 || fail '-Changes needs a Git repository in the current folder.'
@@ -527,6 +555,7 @@ export async function prepareMeetingSessionEnvironment(directory: string, contro
 }
 
 export interface MeetingRequest extends PrReviewerFinishOptions { changesRoot?: string; topic: string; text: string; changes: string | null; sessionId?: string
+  retryOf?: string
   seatId?: string
   /** pr-reply: the inline comment id to answer, or "conversation". */
   page?: string; to?: string
@@ -682,6 +711,8 @@ export class MeetingControlServer {
             ...(wait !== undefined ? { wait } : {}), ...(force ? { force: true } : {}),
             ...(confirmedRemoteTags ? { confirmedRemoteTags: true } : {}), ...(reviewers ? { reviewers: true } : {}),
             ...(body.record_id !== undefined ? { recordId: text('record_id') } : {}), ...(confirmedRemoteRecord ? { confirmedRemoteRecord: true } : {}),
+            ...(body.retry_of !== undefined ? { retryOf: text('retry_of') } : {}),
+            ...(body.blocking_head !== undefined ? { blockingHead: text('blocking_head') } : {}),
             ...(coWork ? { coWork: true } : {}), ...(show ? { show } : {}),
             ...(body.localReview !== undefined ? { localReview: descriptor(body.localReview) } : {}) }, gone.signal, startReceipt)
           const rawJsonCommand = command === 'pr-read' || command === 'pr-reviewers'

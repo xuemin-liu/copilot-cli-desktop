@@ -317,6 +317,18 @@ test('deliver-pr brings in a moved target by merging it, within the review, and 
   assert.equal(guide.split('**When the target branch moves**').length - 1, 2)
 })
 
+test('author fixes verified blockers before one linked review and stops at a second blocking handoff', async () => {
+  const guide = (name: string) => readFile(join(BUNDLED_PR_TOOLS, 'skills', name, 'SKILL.md'), 'utf8')
+  const author = await guide('review-and-fix-pr')
+  assert.match(author, /independently verified blocking findings.*blocking_head.*-BlockingHead.*coverage gap.*does not qualify/)
+  assert.match(author, /retryOf.*second run.*any blocker.*stop.*Leave the PR open/)
+  assert.match(author, /Fix the verified blockers.*push normally[\s\S]+fresh author state file.*retry_of.*-RetryOf.*No approval carries over/)
+  assert.doesNotMatch(author, /Start a new review run only if the user requests one/)
+  const delivery = await guide('deliver-pr')
+  assert.match(delivery, /automatically start one linked review.*second limit.*stop with the PR open.*minor-only exception/)
+  assert.doesNotMatch(delivery, /After a round-limit handoff, start nothing/)
+})
+
 test('round-limit delivery requires completed minor-only coverage and a fresh merge check', async () => {
   const guide = (name: string) => readFile(join(BUNDLED_PR_TOOLS, 'skills', name, 'SKILL.md'), 'utf8')
   const delivery = await guide('deliver-pr')

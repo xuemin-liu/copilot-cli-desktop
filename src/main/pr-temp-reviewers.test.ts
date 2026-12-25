@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { GitRunner, resolveGitExecutable } from './git-runner.js'
+import { MeetingTurnReader } from './meeting-turns.js'
 import {
   githubPullUrlKey,
   inspectReviewCommitAgentConfigs,
@@ -692,6 +693,116 @@ test('TempReviewerRegistry refuses local-only / PR-less runs, tracks hidden revi
   assert.equal(finished.seats.length, 2)
 })
 
+function blockerReview() {
+  return {
+    hostTabId: 'host', hostSessionId: 'session', profileId: 'profile', projectPath: '/tmp/repo',
+    repository: 'owner/repo', origin: 'https://github.com/owner/repo.git',
+    prLabel: 'PR #51', prNumber: 51, prUrl: 'https://github.com/owner/repo/pull/51',
+    head: HEAD, base: BASE, maxRounds: 1, reviewers: resolvedReviewers(['copilot']), allowAll: true,
+  }
+}
+
+function settleFindings(group: ReturnType<TempReviewerRegistry['createGroup']>['group']) {
+  group.stage = 'active'
+  group.consentGranted = true
+  group.requiredSeats.get('copilot')!.lifecycle = 'findings'
+}
+
+test('retry accepts the first discovered conversation on the same launch and equivalent PR links', () => {
+  for (const [origin, input, url] of [
+    ['https://github.com/Owner/Repo.git', '51', 'https://github.com/Owner/Repo/pull/51'],
+    ['https://github.com/Owner/Repo.git', 'https://github.com/Owner/Repo/pull/51', 'https://github.com/owner/repo/pull/51/files'],
+    ['https://gitea.example.com/Owner/Repo.git', '51', 'https://gitea.example.com/Owner/Repo/pulls/51'],
+    ['ssh://git@gitea.example.com:2222/Owner/Repo.git', '51', 'https://gitea.example.com/Owner/Repo/pulls/51'],
+    ['ssh://git@gitea.example.com:2222/Owner/Repo.git', 'https://gitea.example.com/Owner/Repo/pulls/51', '51'],
+    ['ssh://git@ssh.github.com:443/Owner/Repo.git', '51', 'https://github.com/Owner/Repo/pull/51'],
+    ['ssh://git@ssh.github.com:443/Owner/Repo.git', 'https://github.com/Owner/Repo/pull/51', '51'],
+  ] as const) {
+    const registry = new TempReviewerRegistry()
+    const session = {}
+    const link = (value: string) => {
+      const parsed = parseAnyPullRequestInput(value)
+      return { origin, repository: parsed.repository ?? repositoryLabelFromOrigin(origin, 'fallback'),
+        prUrl: parsed.prUrl ?? (new URL(origin).hostname === 'github.com' ? 'https://github.com/owner/repo/pull/51' : null) }
+    }
+    const init = { ...blockerReview(), ...link(input), hostSessionId: null, hostLaunch: registry.hostLaunch(session, null) }
+    const first = registry.createGroup(init).group
+    settleFindings(first)
+    registry.finishByHost(first.id, 'round-limit', '41', HEAD)
+    const retry = { ...init, ...link(url), head: HEAD2, retryOf: '41', hostSessionId: 'discovered' }
+    assert.throws(() => registry.createGroup({ ...retry, hostLaunch: registry.hostLaunch({}, 'discovered') }), /handoff/)
+    const launch = registry.hostLaunch(session, 'discovered')
+    assert.equal(launch, init.hostLaunch)
+    if (init.prUrl === null) {
+      for (const other of [url.replace('/Repo/', '/Other/'), url.replace('.com/', '.com:444/'), url.replace('51', '52')]) {
+        assert.throws(() => registry.createGroup({ ...retry, ...link(other), hostLaunch: launch }), /handoff/)
+      }
+    }
+    assert.equal(registry.createGroup({ ...retry, hostLaunch: launch }).group.hostSessionId, 'discovered')
+    assert.notEqual(registry.hostLaunch(session, 'another'), launch)
+    assert.notEqual(registry.hostLaunch(session, 'discovered'), launch)
+  }
+})
+
+test('a linked retry spends the native prompt even if stopped or its last failed seat is dismissed', () => {
+  for (const end of ['stop', 'dismiss', 'failed'] as const) {
+    const registry = new TempReviewerRegistry()
+    const init = { ...blockerReview(), personTurn: {} }
+    const first = registry.createGroup(init).group
+    settleFindings(first)
+    registry.finishByHost(first.id, 'round-limit', '41', HEAD)
+    const retry = registry.createGroup({ ...init, retryOf: '41', head: HEAD2 }).group
+    if (end === 'stop') registry.finishByHost(retry.id, 'stopped')
+    else {
+      if (end === 'failed') registry.revokeSeat(retry.requiredSeats.get('copilot')!, 'failed')
+      assert.ok(registry.dismissSeat(retry.id, 'copilot').groupEnded)
+    }
+    registry.forgetEnded(retry.id)
+    assert.throws(() => registry.createGroup({ ...init, head: HEAD2 }), /new user message/)
+    assert.ok(registry.createGroup({ ...init, head: HEAD2, personTurn: {} }))
+  }
+})
+
+test('a verified blocker handoff allows one linked review of the fix, even at a one-round limit', () => {
+  const registry = new TempReviewerRegistry()
+  const reader = new MeetingTurnReader()
+  const message = JSON.stringify({ type: 'user.message', data: { content: '/review-and-fix-pr 51' } })
+  reader.consume(message, true, 100)
+  const init = { ...blockerReview(), personTurn: reader.activePersonTurn! }
+  const first = registry.createGroup(init).group
+  settleFindings(first)
+  const fix = { ...init, retryOf: '41', head: 'd'.repeat(40), base: 'e'.repeat(40) }
+  assert.throws(() => registry.createGroup(fix), /handoff/)
+  assert.throws(() => registry.finishByHost(first.id, 'round-limit', '41', 'HEAD'), /full live head/)
+  registry.finishByHost(first.id, 'round-limit', '41', HEAD2)
+  assert.throws(() => registry.createGroup(init), /new user message/)
+  assert.throws(() => registry.createGroup({ ...fix, personTurn: {} }), /handoff/)
+  assert.equal(JSON.parse(registry.statusPayload(first)).roundLimit.blockingHead, HEAD2)
+  assert.equal(registry.finishByHost(first.id, 'round-limit', '41', HEAD2).seats.length, 0)
+  assert.throws(() => registry.finishByHost(first.id, 'round-limit', '41', HEAD), /cannot be changed/)
+  for (const mismatch of [{ retryOf: '42' }, { hostTabId: 'other' }, { hostSessionId: 'other' },
+    { profileId: 'other' }, { projectPath: '/other' }, { prNumber: 52 }, { prUrl: init.prUrl + '2' },
+    { origin: 'other' }, { wsl: true }, { deliveryTarget: { repository: init.repository, head: 'fix', base: 'main' } }]) {
+    assert.throws(() => registry.createGroup({ ...fix, ...mismatch }), /handoff/)
+  }
+  for (const head of [HEAD, HEAD2]) assert.throws(() => registry.createGroup({ ...fix, head }), /Push the blocker fix/)
+  const retry = registry.createGroup(fix).group
+  assert.notEqual(retry.id, first.id)
+  assert.equal(retry.round, 1)
+  assert.equal(retry.base, fix.base)
+  assert.equal(registry.allApprovedCurrentHead(retry), false)
+  assert.equal(JSON.parse(registry.statusPayload(retry)).retryOf, '41')
+  assert.throws(() => registry.createGroup(fix), /handoff/)
+  settleFindings(retry)
+  registry.finishByHost(retry.id, 'round-limit', '42', fix.head)
+  assert.throws(() => registry.createGroup({ ...init, retryOf: '42' }), /handoff/)
+  assert.throws(() => registry.createGroup(init), /new user message/)
+  registry.forgetEnded(retry.id)
+  assert.throws(() => registry.createGroup(init), /new user message/)
+  reader.consume(message, true, 200)
+  assert.equal(registry.createGroup({ ...init, personTurn: reader.activePersonTurn! }).group.retryOf, undefined)
+})
+
 test('a capped reviewer run refuses another round but retains its confirmed handoff', () => {
   const registry = new TempReviewerRegistry()
   const start = (prNumber: number, maxRounds: number | null) => registry.createGroup({
@@ -724,6 +835,7 @@ test('a capped reviewer run refuses another round but retains its confirmed hand
   assert.throws(() => registry.finishByHost(capped.id, 'round-limit'), /confirmed PR note/)
   assert.equal(registry.finishByHost(capped.id, 'round-limit', '41').seats.length, 1)
   assert.equal(registry.finishByHost(capped.id, 'round-limit', '41').seats.length, 0)
+  assert.throws(() => registry.finishByHost(capped.id, 'round-limit', '41', HEAD), /cannot be changed/)
   const finished = JSON.parse(registry.statusPayload(capped))
   assert.equal(finished.outcome, 'round-limit')
   assert.equal(finished.allApprovedCurrentHead, false)
