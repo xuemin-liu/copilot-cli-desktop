@@ -6626,7 +6626,8 @@ function desktopSendAvailability(tasks: ReturnType<typeof workflowViews>): Recor
 function wslPromptReady(tabId: string, session: PtySession, phase: 'paste' | 'enter'): boolean {
   const draft = promptDrafts.get(tabId)
   const pending = draft && wslPromptRecovery.get(draft)
-  if (pending && !hasWslReceipts(pending, wslPromptRelays.get(session)?.status?.userMessages)) return false
+  if (pending && (pending.relay !== wslPromptRelays.get(session) || !pending.recipient
+    || !hasWslReceipts(pending, pending.relay.status?.userMessages))) return false
   return !!draft && !inputTransitionPending(tabId) && session.status === 'running' && session.acceptsInput
     && tabsState.tabs.find(tab => tab.id === tabId)?.status === 'running'
     && session.bracketedPaste && quoteTrust.get(session)?.blocked() === false && !sessionDialogMayBeOpen(tabId)
@@ -6691,7 +6692,7 @@ function pasteWslPrompt(tabId: string, session: PtySession, relay: WslPromptRela
       draft.commandOpensNoDialog()
       const run = desktopSendTurns.get(tabId)
       if (run?.session === session) {
-        reserveWslReceipt(draft, run.sessionId, output, result.userMessages, run.deliveryId)
+        reserveWslReceipt(draft, relay, run.sessionId, output, result.userMessages, run.deliveryId)
       }
     } else hooks.aborted()
     if (!holding()) return
@@ -7106,11 +7107,13 @@ async function sendOccurrence(store: WorkflowSchedules, occurrence: import('./wo
 interface WslPromptRecovery {
   revision: number
   output: number
-  recipient: string
+  relay: WslPromptRelay
+  recipient: string | null
   requiredMessages: number
-  desktopFloor: number
-  manualFloor: number
-  expectedManual: number
+  minimumMessages: number
+  canCancel: boolean
+  canReconcile: boolean
+  answeredAt: number | undefined
   sawWorking: boolean
   deliveryId?: string
 }
@@ -7118,22 +7121,21 @@ const wslPromptRecovery = new WeakMap<PromptDraft, WslPromptRecovery>()
 
 // Reserve at Enter, before any poll can observe the receipt. A single poll can cover
 // a Desktop prompt and several manual submissions. Each needs its own root message.
-function reserveWslReceipt(draft: PromptDraft, recipient: string, output: number, observed?: number, deliveryId?: string, ordinary = false): void {
+function reserveWslReceipt(draft: PromptDraft, relay: WslPromptRelay, recipient: string | null, output: number,
+  observed?: number, deliveryId?: string, speculative = false, answeredAt?: number): void {
   const prior = wslPromptRecovery.get(draft)
-  const previous = prior?.recipient === recipient ? prior : undefined
+  const previous = prior?.relay === relay && (!prior.recipient || prior.recipient === recipient) ? prior : undefined
   const requiredMessages = observed === undefined ? previous?.requiredMessages ?? 0
     : Math.max(previous?.requiredMessages ?? 0, observed) + 1
-  const desktopFloor = deliveryId ? requiredMessages : previous?.desktopFloor ?? 0
-  // Picker answers, shell commands and dropped queue entries need not become
-  // user messages. A later sampled turn may supersede those guesses, but its
-  // message must be newer than both the last observation and Desktop's own Enter.
-  // Two ordinary questions can precede the same poll. A working frame and
-  // receipt for the earlier question alone cannot acknowledge the later one.
-  const manualFloor = observed === undefined || deliveryId ? Infinity
-    : Math.max(desktopFloor, observed, previous?.expectedManual ?? 0)
-  const expectedManual = observed === undefined ? previous?.expectedManual ?? 0
-    : ordinary ? Math.max(desktopFloor, observed) + 1 : 0
-  wslPromptRecovery.set(draft, { revision: draft.revision, output, recipient, requiredMessages, desktopFloor, manualFloor, expectedManual, sawWorking: false,
+  // Even a recalled, edited or slash-prefixed question owns a separate slot.
+  // Only an identifiable control or cancellation may leave a gap. A later
+  // working frame can retire that gap, never an earlier question's slot.
+  const minimumMessages = deliveryId ? requiredMessages : observed === undefined ? previous?.minimumMessages ?? 0
+    : Math.max(previous?.minimumMessages ?? 0, observed) + (speculative ? 0 : 1)
+  const manual = observed !== undefined && !deliveryId && !speculative
+  wslPromptRecovery.set(draft, { revision: draft.revision, output, relay, recipient, requiredMessages, minimumMessages,
+    canCancel: manual, canReconcile: manual && minimumMessages < requiredMessages, sawWorking: false,
+    answeredAt: answeredAt ?? previous?.answeredAt,
     ...(deliveryId ? { deliveryId } : {}) })
 }
 
@@ -7154,14 +7156,19 @@ async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Pro
   const loop = keepGoingLoops.get(tabId)
   if (relay.awaitingRefresh) return
   const session = managedTabs.get(tabId)?.session
+  // The log counts from this launch's start/resume boundary, even for input
+  // before its first successful read. Bind only the relay that saw that input.
+  if (pending && pending.relay === relay && !pending.recipient && status) pending.recipient = desktopRecipient(current)
   if (!run && reconcile && draft === promptDrafts.get(tabId) && draft.empty && draft.quiet() && status?.idle
-    && (!pending || hasWslReceipts(pending, status.userMessages)
-      || (recover && pending.sawWorking && !pending.deliveryId && (status.userMessages ?? 0) > pending.manualFloor
-        && pending.revision === draft.revision && session?.idleCopilotPrompt === 'empty' && desktopSendBound(tabId, pending.recipient)))
+    && (!pending || (wslPromptRecovery.get(draft) === pending && pending.relay === relay && pending.recipient
+      && desktopSendBound(tabId, pending.recipient) && pending.revision === draft.revision
+      && (hasWslReceipts(pending, status.userMessages)
+        || (recover && pending.canReconcile && pending.sawWorking && (status.userMessages ?? 0) >= pending.minimumMessages
+          && session?.idleCopilotPrompt === 'empty'))))
     && session && !heldInput.has(tabId) && !sessionDialogMayBeOpen(tabId)
     && !draft.approvalPending && !inputTransitionPending(tabId) && !relay.meeting
     && Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) >= MEETING_SETTLE_MS) {
-    if (recover && pending.revision === draft.revision && desktopSendBound(tabId, pending.recipient)) {
+    if (recover) {
       session.confirmEmptyCopilotPrompt()
     }
     if (session.idleCopilotPrompt === 'empty') {
@@ -16842,8 +16849,9 @@ function notePromptInput(tabId: string, input: string, dialogShown = sessionDial
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
   const session = managedTabs.get(tabId)?.session
   const prompt = promptDrafts.get(tabId)
-  const track = tab?.wslDistro && prompt && !prompt.approvalPending && !prompt.beforeFirstEnter
-  const pending = track && wslPromptRecovery.get(prompt)
+  if (!prompt) return
+  const track = tab?.wslDistro && !prompt.approvalPending && !prompt.beforeFirstEnter
+  const pending = track ? wslPromptRecovery.get(prompt) : undefined
   // PromptDraft tracks edits and picker navigation. Recovery still requires a known
   // empty composer, and a nonempty submission must earn new log evidence.
   const editing = pending && pending.revision === prompt.revision
@@ -16851,19 +16859,32 @@ function notePromptInput(tabId: string, input: string, dialogShown = sessionDial
   const emptyEnter = track && input === '\r' && prompt.empty && !prompt.panelMayBeOpen && session?.idleCopilotPrompt === 'empty'
   const panelKey = track && prompt.panelCommand && ((input === '\x1b' && (!prompt.awaitingConversation || prompt.panelCommand === '/resume'))
     || (input === '\r' && prompt.empty && !prompt.awaitingConversation))
-  const submission = prompt?.note(input, Date.now(), dialogShown)
+  const picker = track && prompt.modelSelection(input)
+  const completing = prompt.completingCommand
+  const submission = prompt.note(input, Date.now(), dialogShown)
   // Cursor movement and history recall can make the text unknowable without
   // making the Enter any less real. Only the log can confirm these submissions.
   const manual = track && input.endsWith('\r') && !input.endsWith('\x1b\r') && !emptyEnter && !panelKey
     && !editing && !prompt.panelCommand
-  const relay = manual && promptRelay(tab)
-  const observed = relay ? relay.status?.userMessages ?? relay.observedMessages : undefined
-  if (track && (observed !== undefined || emptyEnter || panelKey || (input.endsWith('\r') && prompt.panelCommand && !prompt.awaitingConversation))) {
+  const relay = track && promptRelay(tab)
+  if (track && relay && (manual || emptyEnter || panelKey || (input.endsWith('\r') && prompt.panelCommand
+    && (!prompt.awaitingConversation || /^\/sessions?(?:\s|$)/i.test(prompt.panelCommand))))) {
     const recipient = desktopRecipient(tab)
-    const ordinary = typeof submission === 'string' && !submission.startsWith('!') && !dialogShown && session?.screenActivity !== 'working'
-    if (recipient) reserveWslReceipt(prompt, recipient, sessionOutputSequences.get(tabId) ?? 0, observed, undefined, ordinary)
+    const status = relay.status
+    // A choice or free-form answer belongs to the active turn. The same
+    // question frame cannot exempt a second Enter while the log is catching up.
+    const answering = manual && status?.idle === false && pending?.answeredAt !== status.offset
+      && (dialogShown || dialogOnScreen(session?.currentScreenRows?.join('\n') ?? ''))
+    const observed = manual && !answering ? status?.userMessages ?? relay.observedMessages ?? 0 : undefined
+    const speculative = !!completing || !!picker || submission?.startsWith('!') === true
+    reserveWslReceipt(prompt, relay, recipient, sessionOutputSequences.get(tabId) ?? 0, observed, undefined, speculative,
+      answering ? status.offset : undefined)
   } else if (editing && prompt.revision !== pending.revision) {
-    if (input === '\x1b' || input === '\x03') pending.expectedManual = 0
+    if ((input === '\x1b' || input === '\x03') && pending.canCancel) {
+      pending.minimumMessages--
+      pending.canCancel = false
+      pending.canReconcile = false
+    }
     pending.revision = prompt.revision
     pending.output = sessionOutputSequences.get(tabId) ?? 0
   }

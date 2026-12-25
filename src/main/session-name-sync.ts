@@ -74,6 +74,16 @@ const MAX_UNRECORDED = 32
 /** A prompt's text as typed and as the session records it, compared whole: line endings and surrounding space aside. */
 const recordedText = (text: string): string => text.replace(/\r\n?/g, '\n').trim()
 
+// Built-in controls that can complete without a root user message. Keep skills,
+// agent prompts and commands that start a new conversation out of this set.
+const PANEL_COMMANDS = new Set([
+  '/add-dir', '/agent', '/allow-all', '/bug', '/cd', '/compact', '/config', '/context', '/copy', '/cwd',
+  '/diff', '/env', '/experimental', '/export', '/feedback', '/find', '/help', '/ide', '/instructions',
+  '/list-dirs', '/lsp', '/mcp', '/model', '/permissions', '/plugin', '/reset-allowed-tools', '/resume',
+  '/search', '/session', '/sessions', '/settings', '/share', '/skills', '/status', '/tasks', '/terminal-setup',
+  '/theme', '/usage', '/user', '/version', '/vim', '/yolo',
+])
+
 /**
  * What the prompt box holds, as far as the keys pressed can tell. The desktop types into the session only while it is empty,
  * since a draft would be sent to the model with the typed text appended. A key that adds nothing leaves it as it was, and text
@@ -113,9 +123,17 @@ export class PromptDraft {
   get panelCommand(): string | null {
     const entry = this.unrecorded.at(-1)
     if (!this.panelOpen || !entry || entry.id !== this.commandEntry || !entry.text) return null
-    return /^\/(?:usage|model|help|theme|settings|permissions|context|status|add-dir|cwd|resume)(?:\s|$)/i.test(entry.text)
-      ? entry.text : null
+    const name = entry.text.split(/\s/, 1)[0]!.toLowerCase()
+    return PANEL_COMMANDS.has(name) ? entry.text : null
   }
+  /** A picker may accept a typed name. Never classify a recall or a new slash command as a choice. */
+  modelSelection(input: string): boolean {
+    return this.panelCommand === '/model' && this.contextText !== null && input.endsWith('\r')
+      && /^[\w.-]+$/.test((this.contextText + input.slice(0, -1)).trim())
+  }
+  /** Tab completion can leave a command whose final name we never saw. */
+  get completingCommand(): boolean { return this.lineStart === 'slash' && this.completedWithTab }
+  private completedWithTab = false
   /**
    * A `/command` other than a bundled skill went in (or text not known that may have been one), which may have opened a panel
    * that has the keys, with or without arguments. Kept apart from `commandSubmitted`: an Enter inside the panel (a setting
@@ -211,6 +229,7 @@ export class PromptDraft {
       else if (mayBeCommand) this.panelOpen = true
       // Anything else leaves a panel as it was: an Enter, or text and an Enter, may have gone to the panel itself.
       this.lineStart = 'none'
+      this.completedWithTab = false
       this.caretMoved = false
       if (last === '\r' && !toDialog) {
         const submitted = sentNothing ? '' : before !== null && !/[\x00-\x1f\x7f]/.test(prefix) ? recordedText(before + prefix) : null
@@ -233,7 +252,8 @@ export class PromptDraft {
       if (!NO_TEXT_KEYS.test(text) && !RECALL_KEYS.test(text)) this.typedSinceEnter = true
       this.noteLineStart(text)
       this.noteContent(text, dialogShown)
-      if (this.content === 'empty') { this.lineStart = 'none'; this.caretMoved = false }
+      if (this.content === 'empty') { this.lineStart = 'none'; this.caretMoved = false; this.completedWithTab = false }
+      else if (text === '\t' && this.lineStart === 'slash') this.completedWithTab = true
     }
     if (last === '\r') this.pickerShowing = false
     return submission

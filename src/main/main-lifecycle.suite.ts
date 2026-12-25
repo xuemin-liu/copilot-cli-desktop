@@ -14771,6 +14771,9 @@ test('a model read from the conversation never stops a Claude Code tab from rest
 
 for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'double Esc', '/usage', 'cleared command', 'erased draft', 'retained draft',
   'manual quick', 'manual slow', 'manual abort', 'manual double', 'manual double sampled', 'manual caret', 'manual recalled', 'manual read gap',
+  'manual double caret', 'manual double recall', 'manual double skill', 'manual triple',
+  'answer choice', 'answer typed', 'answer then queue', 'queued while working', 'first quick', 'first abort', 'first missing',
+  '/compact', '/mcp', '/diff', '/session',
   'manual after command', 'manual skill', 'manual after autocomplete', 'manual after picker', 'manual after shell', 'manual after dropped prompt',
   'skill after command', 'project skill',
   'model selected', 'model sub-menu', 'model navigation', 'open picker', 'stale echo', 'changed recipient', '/clear', '/new']) {
@@ -14781,19 +14784,28 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     h.stubWsl(() => { throw new Error('Must not launch Linux') }, path => path)
     const tab = await h.createWslCopilot(project.id)
     const spawn = h.spawns.at(-1)!
-    let userMessages = 1
+    const first = action.startsWith('first ')
+    let userMessages = first ? 0 : 1
+    let idle = true
     const { WslPromptRelay } = await import('./wsl-desktop-send.js')
     let unavailable = false
     const control = h.simulateLinuxPrompt(tab, async () => {
       if (unavailable) throw new Error('Temporary read gap')
       return { identity: '1'.repeat(64), offset: 12, userMessages, version: null, mode: null,
-        idle: true, end: null, tool: false, done: false, takeover: false, recorded: false }
-    }, true, action === 'manual read gap' ? WslPromptRelay : undefined)
+        idle, end: null, tool: false, done: false, takeover: false, recorded: false }
+    }, true, first || action === 'manual read gap' ? WslPromptRelay : undefined)
     const frame = (text = '', footer = 'Interactive · Manual Approval · / commands') =>
       spawn.emitData('\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ ' + text + '\r\n────────\r\n' + footer)
     const write = (data: string) => h.request('desktop:write-tab', tab, data)
     const pasted = () => spawn.written.filter(chunk => chunk.includes('Copilot CLI Desktop'))
     frame()
+    if (first) {
+      assert.equal(control.recipient, null)
+      await write('first question\r')
+      if (action === 'first abort') await write('\x1b')
+      if (action !== 'first missing') userMessages++
+      frame()
+    }
     h.desktopSendTick()
     await pause(250)
     await h.request('desktop:schedule-create', tab, { recipient: control.recipient, text: 'Check CI', kind: 'once', at: Date.now() })
@@ -14815,22 +14827,41 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       await write('/review-pr 5')
     }
     if (action === 'project skill') await write('/my-project-skill 5')
-    if (action === 'manual skill') await write('/review-pr 5')
-    else if (action === 'manual recalled') await write('\x1b[A')
+    if (action.startsWith('answer ') || action === 'queued while working') {
+      await write('original question\r')
+      userMessages++
+      idle = false
+      frame('', '● Working esc esc edit prompt')
+      h.desktopSendTick()
+      await pause(300)
+      if (action.startsWith('answer ')) {
+        frame('', 'Enter to select · Esc to cancel')
+        await pause(200)
+        await write(action === 'answer choice' ? '\x1b[B' : 'my answer')
+      } else await write('queued question')
+    }
+    if (action === 'manual double skill') await write('/my-project-skill 5')
+    else if (action === 'manual skill') await write('/review-pr 5')
+    else if (action === 'manual recalled' || action === 'manual double recall') await write('\x1b[A')
     else if (action === 'stale echo' || action.startsWith('manual')) await write('real prompt')
-    if (action === 'manual caret') { await write('\x1b[D'); await write('\x1b[C') }
+    if (action === 'manual caret' || action === 'manual double caret') { await write('\x1b[D'); await write('\x1b[C') }
+    if (['/compact', '/mcp', '/diff', '/session'].includes(action)) await write(action)
     if (action === '/usage' || action.endsWith('draft') || action === 'cleared command') await write('/usage')
     if (action === '/clear' || action === '/new') await write(action)
     if (action.startsWith('model')) await write('/model')
     if (['cancelled /resume', 'double Esc', 'open picker'].includes(action)) await write('/resume')
-    await write('\r')
+    if (!first) await write('\r')
+    if (action === 'answer then queue') await write('queued question\r')
+    idle = true
+    if (action === '/diff') await write('\x1b')
     if (action === 'double Enter') await write('\r')
     if (action === 'cleared command') { await write('x'); await write('\x03') }
     if (action.startsWith('manual')) {
       if (action.startsWith('manual double')) await write('second prompt\r')
+      if (action === 'manual triple') { await write('second prompt\r'); await write('third prompt\r'); userMessages++ }
       if (action === 'manual abort' || action === 'manual skill') await write('\x1b')
       else frame('', '● Working esc esc edit prompt')
-      if (action === 'manual slow' || action === 'manual double sampled' || action.startsWith('manual after')) await pause(300)
+      if (action === 'manual slow' || action.startsWith('manual double ') || action === 'manual triple' || action.startsWith('manual after')) await pause(300)
       userMessages++
     }
     if (['cancelled /resume', 'double Esc', 'open picker'].includes(action) || action.startsWith('model')) {
@@ -14866,7 +14897,12 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       userMessages++
       for (let tick = 0; tick < 3; tick++) { h.desktopSendTick(); await pause(60) }
     }
-    if (action.startsWith('manual double') || ['open picker', 'stale echo', 'changed recipient', 'retained draft', '/clear', '/new'].includes(action)) {
+    if (action.startsWith('manual double') || ['manual triple', 'queued while working', 'answer then queue', 'first missing'].includes(action)) {
+      assert.deepEqual(pasted(), [], 'the last submission still needs its own receipt')
+      userMessages++
+      for (let tick = 0; tick < 3; tick++) { h.desktopSendTick(); await pause(60) }
+    }
+    if (['open picker', 'stale echo', 'changed recipient', 'retained draft', '/clear', '/new'].includes(action)) {
       assert.deepEqual(pasted(), [])
       return
     }
@@ -15004,7 +15040,7 @@ test('WSL desktop sends recheck the recipient after paste, cancel on manual inpu
   let resume: (() => void) | undefined
   let defer = false
   const status: import('./wsl-protocol.js').WslPromptStatus = { identity: '1'.repeat(64), offset: 12, version: null, mode: null,
-    idle: true, end: null, tool: false, done: false, takeover: false, recorded: false }
+    userMessages: 0, idle: true, end: null, tool: false, done: false, takeover: false, recorded: false }
   const control = h.simulateLinuxPrompt(tab, async () => {
     if (defer) await new Promise<void>(resolve => { resume = resolve })
     return status
@@ -15059,6 +15095,10 @@ test('WSL desktop sends recheck the recipient after paste, cancel on manual inpu
   await h.request('desktop:write-tab', tab, '\r')
   const priorInputs = spawn.written.length
   await pause(2100) // PromptDraft requires two seconds without input.
+  h.desktopSendTick()
+  await pause(50)
+  assert.equal(pasted().length, 1, 'the recalled prompt is still unacknowledged')
+  status.userMessages = 1
   h.desktopSendTick()
   await pause(50)
   await h.request('desktop:schedule-occurrence', held.id, 'send-now')
