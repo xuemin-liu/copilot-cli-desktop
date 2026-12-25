@@ -518,15 +518,20 @@ for (const cols of [79, 80, 81]) {
   })
 }
 
-for (const recovery of ['shrink', 'leave']) {
+for (const recovery of ['shrink', 'partial trim', 'leave']) {
   test('a renderer-only alternate scroll blocks readiness across clears until ' + recovery, async t => {
     const { screen, reference, resize, write } = pairedScreens(t)
     resize(513, 20)
     // Only the observer queues resizes behind an asynchronous write.
-    const pending = write('\x1b[?1049h\x1b[20;1H\r\n\x1b[H')
+    const partial = recovery === 'partial trim'
+    const pending = write('\x1b[?1049h\x1b[20;1H' + '\r\n'.repeat(partial ? 2 : 1) + '\x1b[H')
     screen.resize(normal)
     await pending
     reference.resize(normal.cols, normal.rows)
+    if (partial) {
+      assert.equal(reference.buffer.alternate.baseY, 2)
+      resize(80, 23) // One row trimmed, one still hidden in the renderer.
+    }
     const prompt = emptyBox.join('\r\n') + '\x1b[19;3H'
     await write(redraw + '\x1b[17;1H' + working + '\r\n' + prompt)
     await write('\x1b[H\x1bM\x1b[18;1H\x1b[J' + prompt)
@@ -538,8 +543,11 @@ for (const recovery of ['shrink', 'leave']) {
     await write(redraw + ready)
     await delay(150)
     unavailable(screen)
-    if (recovery === 'shrink') resize(80, 20)
-    else await write('\x1b[?1049l')
+    if (recovery === 'leave') await write('\x1b[?1049l')
+    else {
+      resize(80, 20)
+      assert.equal(reference.buffer.alternate.baseY, 0)
+    }
     await write(redraw + ready)
     await expectState(screen, 'idle')
   })

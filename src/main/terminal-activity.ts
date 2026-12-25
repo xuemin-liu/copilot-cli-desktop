@@ -287,7 +287,8 @@ export class TerminalActivity {
   private ptySize: Size
   private alternateCapacity: number
   private hiddenAlternateRows = false
-  private unseenAlternateScroll = false
+  // Upper bound on hidden renderer rows the bounded observer cannot see.
+  private unseenAlternateRows = 0
   private readonly stale = new Set<headless.IBuffer['type']>()
   // A row-by-row repaint proves visible cells only. The renderer may
   // still have different wrap flags or hidden alternate-screen columns.
@@ -326,7 +327,7 @@ export class TerminalActivity {
       // retain the saved absolute row across visits.
       if (buffer.type === 'normal') {
         this.hiddenAlternateRows = false
-        this.unseenAlternateScroll = false
+        this.unseenAlternateRows = 0
         this.alternateCapacity = this.ptySize.rows
         if (this.observingRecovery) {
           this.staleCursor.add('alternate')
@@ -678,9 +679,10 @@ export class TerminalActivity {
     if (this.term.buffer.active.type === 'normal') {
       this.alternateCapacity = Math.max(this.alternateCapacity, next.rows)
     } else if (next.rows !== previous.rows || next.cols !== previous.cols) {
-      // An active resize trims retained rows when the line capacity
-      // decreases without growing the viewport. ED 2 alone cannot do it.
-      if (next.rows <= previous.rows && next.rows < this.alternateCapacity) this.unseenAlternateScroll = false
+      // Shrinking by one row can leave earlier scrolls hidden. Only
+      // credit the capacity removed, including across successive trims.
+      const trimmed = Math.max(0, this.alternateCapacity - next.rows)
+      this.unseenAlternateRows = Math.max(0, this.unseenAlternateRows - trimmed)
       this.alternateCapacity = next.rows
     }
   }
@@ -762,7 +764,7 @@ export class TerminalActivity {
               syncAlternateCapacity(this.term, this.alternateCapacity)
               // With hidden rows after resize, xterm can alias visible
               // lines to the same storage. Even ED 2 cannot fix that.
-              this.hiddenAlternateRows = this.unseenAlternateScroll || this.term.buffer.alternate.baseY > 0
+              this.hiddenAlternateRows = this.unseenAlternateRows > 0 || this.term.buffer.alternate.baseY > 0
               if (this.hiddenAlternateRows) this.invalidate('alternate')
             }
             if (!this.pendingResizes && this.awaitingRedraw) {
@@ -777,8 +779,10 @@ export class TerminalActivity {
           if (this.disposed) return
           // The renderer can scroll without the bounded copy scrolling.
           // Track the actual size at this write, not a later queued resize.
-          if (!validSize(this.ptySize) && this.term.buffer.active.type === 'alternate'
-            && this.ptySize.rows < this.alternateCapacity) this.unseenAlternateScroll = true
+          if (!validSize(this.ptySize) && this.term.buffer.active.type === 'alternate') {
+            // Multiple writes share the same spare rows in the line list.
+            this.unseenAlternateRows = Math.max(this.unseenAlternateRows, this.alternateCapacity - this.ptySize.rows)
+          }
           this.pending -= next.length
           this.writing = false
           if (next.length > this.pendingAtEnter) this.drawnSinceEnter = true
