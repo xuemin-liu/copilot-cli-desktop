@@ -31,6 +31,11 @@ import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, normalizeMaxSessionTabs
 import type { CliUpdatePreferences } from './cli-update-preferences.js'
 import { normalizeCatalogId } from './desktop-session-catalog.js'
 
+export type ReopenShortcut = 't' | 'j' | 'off'
+export function isReopenShortcut(value: unknown): value is ReopenShortcut {
+  return value === 't' || value === 'j' || value === 'off'
+}
+
 export interface DesktopConfig extends CliUpdatePreferences {
   workspaceDefaultsVersion: 1
   workspaceDefaults: WorkspaceDefaults
@@ -49,6 +54,7 @@ export interface DesktopConfig extends CliUpdatePreferences {
   notifications: boolean
   automaticUpdateChecks: boolean
   globalShortcutEnabled: boolean
+  reopenShortcut: ReopenShortcut
   launchAtLogin: boolean
   browserProfile: BrowserProfileMode
   /** Whether a new session's browser uses the DevTools settings and Local Overrides every session shares, or its own. */
@@ -96,7 +102,7 @@ function tieredProfileFields(value: unknown): { tieredReview?: TieredReviewSetti
 export type DesktopPreferences = CliUpdatePreferences & Pick<
   DesktopConfig,
   'prVerificationMode' |
-  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
+  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
 >
 
 function sameReviewerEntries(left: readonly ReviewerEntry[], right: readonly ReviewerEntry[]): boolean {
@@ -188,6 +194,7 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   allowAntigravityAutoUpdate: true,
   autoUpdateCodex: false,
   globalShortcutEnabled: false,
+  reopenShortcut: 't',
   launchAtLogin: false,
   browserProfile: 'separate',
   browserOverrides: 'shared',
@@ -605,6 +612,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     allowClaudeAutoUpdate: value.allowClaudeAutoUpdate !== false,
     allowAntigravityAutoUpdate: value.allowAntigravityAutoUpdate !== false,
     autoUpdateCodex: value.autoUpdateCodex === true,
+    reopenShortcut: isReopenShortcut(value.reopenShortcut) ? value.reopenShortcut : 't',
     globalShortcutEnabled: typeof value.globalShortcutEnabled === 'boolean' ? value.globalShortcutEnabled : false,
     launchAtLogin: typeof value.launchAtLogin === 'boolean' ? value.launchAtLogin : false,
     browserProfile: isBrowserProfileMode(value.browserProfile) ? value.browserProfile : 'separate',

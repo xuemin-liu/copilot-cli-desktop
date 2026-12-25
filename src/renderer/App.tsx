@@ -37,7 +37,7 @@ import { isShortcutModifier, isWindows } from './platform.js'
 import { WslFiles } from './components/WslFiles.js'
 import { WslPicker } from './components/WslPicker.js'
 import { workspaceLabel, type WslDistribution } from '../main/wsl-location.js'
-import { tabShortcutOwner } from './tab-shortcuts.js'
+import { isNewTabKey, isReopenKey, tabShortcutOwner } from './tab-shortcuts.js'
 import { bindChatTabSelection, editChatDraft, chatTabSelected, closeChatTab, dockToggleSendsTools, openChatTab, pruneChatTabs, replayPendingDockShow, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
 import { buildSessionClosePromptContext, type SessionCloseOptions, type SessionCloseSource } from './session-close-confirm.js'
 import type { CloseSummaryPreview } from '../main/session-close-summary.js'
@@ -844,6 +844,24 @@ export function App(): JSX.Element {
     restoreCloseDialogFocus(target)
   }, [closeConfirm, switchSourceId])
 
+  const reopenSession = useCallback(() => {
+    if (shortcutsBlocked()) return
+    setOperationError(null)
+    void window.copilotDesktop.reopenSession().catch(error => setOperationError(errorMessage(error)))
+  }, [shortcutsBlocked])
+  useEffect(() => window.copilotDesktop.onReopenSessionRequest(reopenSession), [reopenSession])
+  useEffect(() => {
+    const reopenKey = (event: KeyboardEvent): void => {
+      if (state.windowSessionId && !state.multipleDocuments) return
+      if (!isReopenKey(event, state.reopenShortcut) || shortcutsBlocked()) return
+      event.preventDefault()
+      event.stopPropagation()
+      reopenSession()
+    }
+    window.addEventListener('keydown', reopenKey, true)
+    return () => window.removeEventListener('keydown', reopenKey, true)
+  }, [reopenSession, shortcutsBlocked, state.reopenShortcut, state.windowSessionId, state.multipleDocuments])
+
   const sessionShortcut = useCallback((key: 'w' | 't'): void => {
     if (shortcutsBlocked()) return
     if (key === 't') { if (canOpenTab) openNewSession(); return }
@@ -887,6 +905,7 @@ export function App(): JSX.Element {
       const modifier = isShortcutModifier(event)
       if (!modifier) return
       const key = event.key.toLowerCase()
+      if (key === 't' && !isNewTabKey(event)) return
       if (shortcutsBlocked() && (key === 't' || key === 'w' || event.key === ',')) {
         event.preventDefault()
         event.stopPropagation()
@@ -1105,6 +1124,7 @@ export function App(): JSX.Element {
         onResumePicker={() => handleOperation(window.copilotDesktop.createTab('picker'))}
         onOpenRecent={recent.open}
         onOpenHistory={openHistory}
+        onReopenSession={reopenSession}
         onConnectRemote={() => setInputDialog({ kind: 'remote', value: '', pending: false, error: null })}
       />
       <ImportedSessions desktop={state} reveal={revealImport}>
@@ -1124,6 +1144,7 @@ export function App(): JSX.Element {
             onCopyDiagnostics={() => window.copilotDesktop.copyDiagnostics()}
           />
         )}
+        {operationError && <OperationError message={operationError} onDismiss={() => setOperationError(null)} />}
         {state.activeProfileId === null ? (
           <div className="empty-state welcome-state">
             <div className="welcome-mark" aria-hidden="true">C</div>
@@ -1135,7 +1156,6 @@ export function App(): JSX.Element {
           </div>
         ) : (
           <>
-          {operationError && <OperationError message={operationError} onDismiss={() => setOperationError(null)} />}
           {importNotice && <div className="agent-switch-notice" role="status">
             <span>{importNotice}</span>
             <button type="button" className="icon-button" aria-label="Dismiss import notice" onClick={() => setImportNotice(null)}>×</button>

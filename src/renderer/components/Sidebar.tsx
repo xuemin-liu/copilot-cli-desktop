@@ -139,6 +139,7 @@ export interface SidebarProps {
   onResumePicker: () => void
   onOpenRecent?: (opener: HTMLElement | null) => void
   onOpenHistory: () => void
+  onReopenSession?: () => void
   onConnectRemote: () => void
   onOpenSettings: () => void
 }
@@ -182,6 +183,7 @@ export function Sidebar({
   onResumePicker,
   onOpenRecent,
   onOpenHistory,
+  onReopenSession,
   onConnectRemote,
   onOpenSettings,
 }: SidebarProps): JSX.Element {
@@ -372,6 +374,7 @@ export function Sidebar({
     { label: 'Fan out into sessions', icon: '⫶', title: 'Start the same task in several sessions, each in its own worktree', disabled: noProject, run: onFanOut },
     { label: 'Resume a session', icon: '☰', title: 'Resume a Copilot session', disabled: noProject, run: onResumePicker },
     ...(onOpenRecent ? [{ label: 'Recent open sessions', icon: '↹', title: 'Recent open sessions (Ctrl+Tab)', run: () => onOpenRecent(moreButton.current) }] : []),
+    ...(onReopenSession ? [{ label: 'Reopen last closed session', icon: '\u21b6', run: onReopenSession }] : []),
     { label: 'Session history', icon: '◷', title: 'Find a closed session by its prompts and reopen it (Ctrl+Shift+H)', run: onOpenHistory },
     { label: 'Connect to remote', icon: '⇄', title: 'Connect to a remote Copilot session', disabled: noProject, run: onConnectRemote },
   ]

@@ -179,6 +179,8 @@ export interface CopilotDesktopBridge {
   continueWslSession(filter: DesktopSessionQuery): Promise<DesktopState>
   openDesktopSession(id: string, collectionId?: string | null): Promise<DesktopState>
   saveSessionSummary(id: string, summary: string): Promise<void>
+  reopenSession(): Promise<void>
+  onReopenSessionRequest(listener: () => void): () => void
   onSessionHistoryRequest(listener: () => void): () => void
   /** The View menu picked a sidebar grouping or order. */
   onSidebarViewRequest(listener: (change: Partial<SidebarView>) => void): () => void
