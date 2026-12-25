@@ -2098,6 +2098,9 @@ button:disabled {
 .git-message { margin: 8px 10px 0; padding: 7px 9px; border-radius: 6px; background: #151a24; color: #c8d3e3; line-height: 1.45; overflow-wrap: anywhere; }
 .git-message-error { background: #3a1c28; color: #ffb3bb; }
 .git-message-info { background: #1b293d; color: #c4d2e3; }
+.git-unsent { margin: 6px 10px 0; color: #c8d3e3; }
+.git-unsent > div { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.git-unsent textarea { display: block; box-sizing: border-box; width: 100%; margin-top: 4px; resize: vertical; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 11px; }
 .git-note { margin: 6px 10px 0; color: #929baa; font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
 
 .git-repo-switch { display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; margin-right: auto; padding: 3px 8px; }

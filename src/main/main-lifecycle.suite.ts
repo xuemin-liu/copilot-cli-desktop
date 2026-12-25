@@ -8527,6 +8527,20 @@ for (const where of ['host', 'wsl'] as const) {
     assert.equal(spawn.written.length, 1)
   }))
 
+  if (where === 'host') test(`Add notes returns all held typing when the conversation switches (${where})`, async () => fixture(async (h, directory) => {
+    const { id, spawn, ask, typed } = await notesPanel(h, directory)
+    h.updateSessionId(id, '11111111-1111-4111-8111-111111111111')
+    const outcome = ask()
+    await typed()
+    const paste = 'p'.repeat(4_200)
+    await h.request('desktop:write-tab', id, `\x1b[200~${paste}\x1b[201~`)
+    await h.request('desktop:write-tab', id, ' please also explain the tests')
+    h.updateSessionId(id, '22222222-2222-4222-8222-222222222222')
+    assert.deepEqual(await outcome, { result: 'changed', typed: `${paste} please also explain the tests` })
+    await pause(200)
+    assert.equal(spawn.written.length, 1, 'nothing reaches the other conversation')
+  }))
+
   // It waits in real time, so once: the submit controller has its own tests.
   if (where === 'wsl') test(`Add notes leaves an unconfirmed request for the person to send (${where})`, async () => fixture(async (h, directory) => {
     const { id, spawn, ask, typed } = await notesPanel(h, directory)

@@ -358,16 +358,18 @@ export function pasteLanded(composer: Composer | null, pasted: string): boolean 
   return whole !== '' && (composer.text === whole || (composer.text.length >= MIN_PASTE_EVIDENCE && whole.endsWith(composer.text)))
 }
 
-/** The text of held keys, for the person to copy: without cursor keys, terminal replies and other controls. */
+/** The whole text of held keys, for the person to copy: without cursor keys, terminal replies and other controls. */
 export function heldKeysText(held: readonly string[]): string {
-  let text = ''
-  for (const char of held.join('').replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1bO[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')) {
-    if (char === '\x7f' || char === '\b') text = [...text].slice(0, -1).join('')
-    else if (char === '\x03') text = ''
-    else if (char === '\r' || char === '\n') text += '\n'
-    else if (char >= ' ') text += char
+  // An Alt shortcut arrives as one input of its own.
+  const input = held.filter(data => !/^\x1b[^\x1b]$/.test(data)).join('')
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1bO[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '').replace(/\r\n?/g, '\n')
+  let text: string[] = []
+  for (const char of input) {
+    if (char === '\x7f' || char === '\b') text.pop()
+    else if (char === '\x03') text = []
+    else if (char >= ' ' || char === '\n' || char === '\t') text.push(char)
   }
-  return text.trim().slice(0, 4_000)
+  return text.join('').trimEnd()
 }
 
 export type NotesRequestPasteReason = 'busy' | 'draft' | 'unverified'
@@ -435,7 +437,8 @@ export interface NotesRequestController {
   writePaste(sequence: string): void
   writeEnter(): void
   releaseHeld(): void
-  /** Stop holding without passing the keys on: they were meant for a box that did not hold this text. Returns their text. */
+  /** Stop holding without passing the keys on: they were meant for a box that did not hold this text. Returns their text, also
+   * after something else ended the hold, such as a conversation switch. */
   discardHeld(): string
   now?(): number
 }
@@ -462,7 +465,7 @@ export async function runNotesRequestSubmit(text: string, controller: NotesReque
       const state = controller.read()
       const diff = controller.diff()
       if (!controller.holding() || !notesRequestUnchanged(state) || diff === 'different') {
-        const typed = controller.holding() ? controller.discardHeld() : ''
+        const typed = controller.discardHeld()
         resolve({ result: 'changed', ...(typed && { typed }) })
       } else if (diff === 'same' && pasteLanded(state.composer, pasted)) {
         controller.writeEnter()

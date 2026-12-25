@@ -17890,7 +17890,11 @@ async function submitGitNotesRequest(
       heldInput.delete(tabId)
       for (const data of held) type(data)
     },
-    discardHeld: () => { cancelHeldInput(tabId); return heldKeysText(held) },
+    discardHeld: () => {
+      // A hold that began after this one was cancelled is not ours to end.
+      if (holding()) cancelHeldInput(tabId)
+      return heldKeysText(held)
+    },
   })
   if (outcome.result !== 'sent') noteTurn(turns => turns.sendWithheld(tabId, turn))
   return outcome

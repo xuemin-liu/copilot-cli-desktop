@@ -312,7 +312,7 @@ your repository under Desktop's app data.
   with an empty prompt box, and only after it sees the request in that box. Otherwise the request is left in the prompt box
   and a message says why: the session is busy, the box already has text, the prompt could not be recognized, or the Git tab is
   in its own window. Press Enter to send it. If you switch file or session meanwhile, nothing is submitted.
-  Keys you type during this moment are passed on after the request, or shown in the message if it could not be confirmed.
+  Keys you type during this moment are passed on after the request, or shown below the message to copy if it could not be confirmed.
 - **Ask follow-up questions inline.** Click **Ask** on any AI Note card, type your question, and click **Confirm & Send**.
   For an idle, empty docked Host or WSL Copilot session, Desktop submits the question directly (falling back to pasting
   when busy, non-empty, or unrecognized); for other CLIs and detached Host Git windows, Desktop pastes the prompt for
