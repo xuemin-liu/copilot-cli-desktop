@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { DeliveryGrant } from './deliver-pr.js'
+import { parseWslMeetingCommand } from './wsl-meeting-commands.js'
 import { WslDelivery, validWslPr, wslPrStatus, wslPull } from './wsl-pr-review.js'
 import type { WslPrAction } from './wsl-protocol.js'
 
@@ -27,6 +28,17 @@ test('WSL reviews require an exact PR identity and full commit hashes, never a r
   assert.equal(valid({ action: 'round-limit', recordId: '../other' }), false)
 })
 
+test('WSL transports the live blocker head and linked note ID', async () => {
+  const finish = await parseWslMeetingCommand('/repo', ['pr-reviewers', '-Action', 'round-limit', '-RecordId', '41', '-BlockingHead', head], '', null)
+  assert.deepEqual(finish, { command: 'pr-reviewers', action: 'round-limit', recordId: '41', blockingHead: head })
+  assert.ok(valid(finish))
+  assert.equal(valid({ ...finish, blockingHead: 'HEAD' }), false)
+  const retry = await parseWslMeetingCommand('/repo', ['pr-reviewers', '-Action', 'start', '-Pr', pr, '-Head', head, '-Base', base, '-RetryOf', '41'], '', prompt)
+  assert.deepEqual(retry, { command: 'pr-reviewers', ...start, retryOf: '41' })
+  assert.ok(valid(retry))
+  assert.equal(valid({ ...retry, retryOf: '../other' }), false)
+})
+
 test('only a live agreed grant for this private host, plan, profile, session and prompt authorizes the delivery review', () => {
   const grants = new Map<string, DeliveryGrant>()
   const delivery = new WslDelivery(grants)
@@ -48,6 +60,11 @@ test('only a live agreed grant for this private host, plan, profile, session and
   assert.equal(delivery.authorized(host, 'cli', 'different'), null)
   assert.equal(delivery.authorized({ ...host, offset: 6 }, 'cli', 'linux'), null)
   assert.equal(delivery.authorized(prompt, 'cli', 'linux'), null)
+  grant.review = { outcome: 'round-limit', endedAt: Date.now(), roundLimitRecordId: '41', blockingHead: head }
+  assert.equal(authorized(), null, 'initial start and before-push are spent')
+  assert.equal(delivery.authorized(host, 'cli', 'linux', '41'), grant)
+  assert.equal(delivery.authorized({ ...host, offset: 6 }, 'cli', 'linux', '41'), null)
+  assert.equal(delivery.authorized(host, 'cli', 'linux', '42'), null)
   grants.set('guest:1', { ...grant })
   assert.equal(authorized(), null)
   delivery.arm({ ...grant, expiresAt: Date.now() }, 'guest:2', 5)
@@ -59,11 +76,12 @@ test('only a live agreed grant for this private host, plan, profile, session and
 
 test('WSL status carries review evidence but omits Desktop control keys, tab ids and paths', () => {
   const secret = 'do-not-forward'
-  const payload = wslPrStatus(JSON.stringify({ hostKey: secret, expectedReviewerTags: ['one'], allApprovedCurrentHead: false,
+  const payload = wslPrStatus(JSON.stringify({ hostKey: secret, retryOf: '41', expectedReviewerTags: ['one'], allApprovedCurrentHead: false,
     group: { prUrl: pr, head, base, notice: secret, hostTabId: secret, seats: [
       { id: 'seat', tag: 'one', checkedOut: head, verdict: 'pending', tabId: secret, error: secret, keptCheckoutPath: secret },
     ] } }))
   assert.ok(!payload.includes(secret))
+  assert.equal(JSON.parse(payload).retryOf, '41')
   assert.deepEqual(JSON.parse(payload).expectedReviewerTags, ['one'])
   assert.equal(JSON.parse(payload).group.seats[0].checkedOut, head)
 })

@@ -692,6 +692,47 @@ test('TempReviewerRegistry refuses local-only / PR-less runs, tracks hidden revi
   assert.equal(finished.seats.length, 2)
 })
 
+test('a verified blocker handoff allows one linked review of the fix, even at a one-round limit', () => {
+  const registry = new TempReviewerRegistry()
+  const init = {
+    hostTabId: 'host', hostSessionId: 'session', profileId: 'profile', projectPath: '/tmp/repo',
+    repository: 'owner/repo', origin: 'https://github.com/owner/repo.git',
+    prLabel: 'PR #51', prNumber: 51, prUrl: 'https://github.com/owner/repo/pull/51',
+    head: HEAD, base: BASE, maxRounds: 1, reviewers: resolvedReviewers(['copilot']), allowAll: true,
+  }
+  const first = registry.createGroup(init).group
+  const settle = (group: typeof first) => {
+    group.stage = 'active'
+    group.consentGranted = true
+    group.requiredSeats.get('copilot')!.lifecycle = 'findings'
+  }
+  settle(first)
+  const fix = { ...init, retryOf: '41', head: 'd'.repeat(40), base: 'e'.repeat(40) }
+  assert.throws(() => registry.createGroup(fix), /handoff/)
+  assert.throws(() => registry.finishByHost(first.id, 'round-limit', '41', 'HEAD'), /full live head/)
+  registry.finishByHost(first.id, 'round-limit', '41', HEAD2)
+  assert.equal(JSON.parse(registry.statusPayload(first)).roundLimit.blockingHead, HEAD2)
+  assert.equal(registry.finishByHost(first.id, 'round-limit', '41', HEAD2).seats.length, 0)
+  assert.throws(() => registry.finishByHost(first.id, 'round-limit', '41', HEAD), /cannot be changed/)
+  for (const mismatch of [{ retryOf: '42' }, { hostTabId: 'other' }, { hostSessionId: 'other' },
+    { profileId: 'other' }, { projectPath: '/other' }, { prNumber: 52 }, { prUrl: init.prUrl + '2' },
+    { origin: 'other' }, { wsl: true }, { deliveryTarget: { repository: init.repository, head: 'fix', base: 'main' } }]) {
+    assert.throws(() => registry.createGroup({ ...fix, ...mismatch }), /handoff/)
+  }
+  for (const head of [HEAD, HEAD2]) assert.throws(() => registry.createGroup({ ...fix, head }), /Push the blocker fix/)
+  const retry = registry.createGroup(fix).group
+  assert.notEqual(retry.id, first.id)
+  assert.equal(retry.round, 1)
+  assert.equal(retry.base, fix.base)
+  assert.equal(registry.allApprovedCurrentHead(retry), false)
+  assert.equal(JSON.parse(registry.statusPayload(retry)).retryOf, '41')
+  assert.throws(() => registry.createGroup(fix), /handoff/)
+  settle(retry)
+  registry.finishByHost(retry.id, 'round-limit', '42', fix.head)
+  assert.throws(() => registry.createGroup({ ...init, retryOf: '42' }), /handoff/)
+  assert.equal(registry.createGroup(init).group.retryOf, undefined, 'a new user request can start normally')
+})
+
 test('a capped reviewer run refuses another round but retains its confirmed handoff', () => {
   const registry = new TempReviewerRegistry()
   const start = (prNumber: number, maxRounds: number | null) => registry.createGroup({
@@ -724,6 +765,7 @@ test('a capped reviewer run refuses another round but retains its confirmed hand
   assert.throws(() => registry.finishByHost(capped.id, 'round-limit'), /confirmed PR note/)
   assert.equal(registry.finishByHost(capped.id, 'round-limit', '41').seats.length, 1)
   assert.equal(registry.finishByHost(capped.id, 'round-limit', '41').seats.length, 0)
+  assert.throws(() => registry.finishByHost(capped.id, 'round-limit', '41', HEAD), /cannot be changed/)
   const finished = JSON.parse(registry.statusPayload(capped))
   assert.equal(finished.outcome, 'round-limit')
   assert.equal(finished.allApprovedCurrentHead, false)

@@ -22,9 +22,15 @@ export function prReviewerTimeoutOverrideMs(value: string | undefined): number |
 export type PrReviewerFinishOutcome = 'approved' | 'stopped' | 'round-limit'
 
 export interface PrReviewerFinishOptions {
+  /** Author attestation of a verified blocker on the note's live revision. */
+  blockingHead?: string
   confirmedRemoteTags?: boolean
   recordId?: string
   confirmedRemoteRecord?: boolean
+}
+
+export function isBlockingHead(value: unknown): value is string {
+  return typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value)
 }
 
 export function isPrReviewRecordId(value: unknown): value is string {

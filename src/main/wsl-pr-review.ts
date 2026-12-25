@@ -1,6 +1,6 @@
-import { readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
+import { deliveryStartAllowed, readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
 import { parseAnyPullRequestInput } from './pr-temp-reviewers.js'
-import { isPrReviewRecordId } from './pr-review-limit.js'
+import { isBlockingHead, isPrReviewRecordId } from './pr-review-limit.js'
 import type { TempReviewerGroupView } from './types.js'
 import type { WslHostPrompt, WslPrAction } from './wsl-protocol.js'
 import { fullCommit, reviewRepository } from './wsl-review-repo.js'
@@ -26,6 +26,7 @@ export function validWslPr(action: WslPrAction, validPost: (text: unknown) => bo
       const { prompt } = action
       const pr = wslPull(action.pr)
       if (!pr || !fullCommit(action.head) || !fullCommit(action.base)
+        || (action.retryOf !== undefined && !isPrReviewRecordId(action.retryOf))
         || !Number.isSafeInteger(prompt?.offset) || prompt.offset < 0) return false
       if (prompt.intent !== 'review-and-fix-pr') return (prompt.intent === 'deliver-pr' || prompt.intent === 'confirm') && !prompt.asked
       const asked = prompt.asked
@@ -34,7 +35,7 @@ export function validWslPr(action: WslPrAction, validPost: (text: unknown) => bo
         && (asked.prUrl == null || wslPull(asked.prUrl)?.url === pr.url)
     }
     case 'round': return fullCommit(action.head) && fullCommit(action.base) && validPost(action.text)
-    case 'round-limit': return isPrReviewRecordId(action.recordId)
+    case 'round-limit': return isPrReviewRecordId(action.recordId) && (action.blockingHead === undefined || isBlockingHead(action.blockingHead))
     case 'wait': return Number.isSafeInteger(action.seconds) && action.seconds >= 1 && action.seconds <= 45
     case 'status': case 'finish': case 'stop': return true
     default: return false
@@ -49,8 +50,8 @@ export function matchesWslPlan(target: DeliveryTarget, post: string): boolean {
 /** The foreground WSL host stays in its original turn. Bind the hub's actual agreed proposal
  * to that prompt, retrieved using the private guest seat. Desktop never sends a wake to WSL. */
 export function wslDeliveryMatches(grant: DeliveryGrant, offset: number, prompt: WslHostPrompt,
-  sessionId: string | null | undefined, profileId: string, now: number): boolean {
-  return prompt.intent === 'deliver-pr' && prompt.offset === offset && grant.expiresAt > now
+  sessionId: string | null | undefined, profileId: string, now: number, retryOf?: string): boolean {
+  return prompt.intent === 'deliver-pr' && prompt.offset === offset && deliveryStartAllowed(grant, now, retryOf)
     && grant.sessionId === sessionId && grant.profileId === profileId
     && !!grant.agreedPost && matchesWslPlan(grant.target, grant.agreedPost)
 }
@@ -67,10 +68,10 @@ export class WslDelivery {
     this.grants.set(seat, grant)
   }
 
-  authorized(prompt: WslHostPrompt, sessionId: string | null | undefined, profileId: string): DeliveryGrant | null {
+  authorized(prompt: WslHostPrompt, sessionId: string | null | undefined, profileId: string, retryOf?: string): DeliveryGrant | null {
     const active = this.active
     return active && this.grants.get(active.seat) === active.grant
-      && wslDeliveryMatches(active.grant, active.offset, prompt, sessionId, profileId, Date.now()) ? active.grant : null
+      && wslDeliveryMatches(active.grant, active.offset, prompt, sessionId, profileId, Date.now(), retryOf) ? active.grant : null
   }
 
   clear(): void {
@@ -81,10 +82,10 @@ export class WslDelivery {
 
 /** Exclude Windows paths, host credentials, tab references and free-form diagnostics. */
 export function wslPrStatus(payload: string): string {
-  const { done, outcome, roundLimit, dismissedReviewerTags, allSeatsSettledForRound, allApprovedCurrentHead,
+  const { done, outcome, retryOf, roundLimit, dismissedReviewerTags, allSeatsSettledForRound, allApprovedCurrentHead,
     skippedSeatsForHead, expectedReviewerTags, requireExactReviewerTags, minorDeferral, group } = JSON.parse(payload)
   const { repository, prLabel, prNumber, prUrl, head, base, stage, round, seats, awaitingConsent } = group as TempReviewerGroupView
-  return JSON.stringify({ done, outcome, roundLimit, dismissedReviewerTags, allSeatsSettledForRound, allApprovedCurrentHead,
+  return JSON.stringify({ done, outcome, retryOf, roundLimit, dismissedReviewerTags, allSeatsSettledForRound, allApprovedCurrentHead,
     skippedSeatsForHead, expectedReviewerTags, requireExactReviewerTags, minorDeferral,
     group: { repository, prLabel, prNumber, prUrl, head, base, stage, round, outcome, awaitingConsent,
       seats: seats.map(({ id, label, tag, cli, verdict, checkedOut, needsAttention, error }) => ({

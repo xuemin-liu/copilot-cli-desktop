@@ -1031,6 +1031,7 @@ test('pr_reviewers_* MCP tools drive forge-agnostic PR review rounds and preserv
     if (key !== hostKey) return { ok: false, message: 'Invalid host_key.' }
     if (outcome === 'round-limit') {
       assert.equal(options.recordId, 'note-41')
+      assert.equal(options.blockingHead, 'c'.repeat(40))
       assert.equal(options.confirmedRemoteRecord, true)
     }
     recorded.push(`finish:${outcome}`)
@@ -1070,8 +1071,14 @@ test('pr_reviewers_* MCP tools drive forge-agnostic PR review rounds and preserv
   assert.equal(finished.isError, false)
   const missingRecord = await tool(reconnected, 'pr_reviewers_finish', { outcome: 'round-limit' })
   assert.equal(missingRecord.isError, true)
-  const handedOff = await tool(reconnected, 'pr_reviewers_finish', { outcome: 'round-limit', record_id: 'note-41', confirmed_remote_record: true })
+  const handoff = { outcome: 'round-limit', record_id: 'note-41', confirmed_remote_record: true, blocking_head: 'c'.repeat(40) }
+  assert.ok((await tool(reconnected, 'pr_reviewers_finish', { ...handoff, blocking_head: 'HEAD' })).isError)
+  assert.ok((await tool(reconnected, 'pr_reviewers_finish', { ...handoff, outcome: 'approved' })).isError)
+  const handedOff = await tool(reconnected, 'pr_reviewers_finish', handoff)
   assert.equal(handedOff.isError, false)
+  deps.prReviewersStart = async opts => ({ ok: opts.retryOf === 'note-41', message: 'retry' })
+  assert.ok((await tool(reconnected, 'pr_reviewers_start', { retry_of: '../other' })).isError)
+  assert.equal((await tool(reconnected, 'pr_reviewers_start', { retry_of: 'note-41' })).isError, false)
 
   assert.deepEqual(recorded, [
     `start:D:\\daq-service:12:http://omaha:3001/daq/daq-service/pulls/12:${'a'.repeat(40)}:${'b'.repeat(40)}`,

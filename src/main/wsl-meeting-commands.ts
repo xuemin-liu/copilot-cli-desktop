@@ -64,14 +64,20 @@ export async function parseWslMeetingCommand(root: string, args: string[], text:
     const params = args.slice(2)
     if (action === 'before-push' && prompt && params.length === 1) return { command, action, prompt }
     if (action === 'start' && prompt) {
-      const options = flags(params, ['-Pr', '-Head', '-Base'])
-      return { command, action, pr: options.get('-Pr') ?? '', head: options.get('-Head') ?? '', base: options.get('-Base') ?? '', prompt }
+      const options = flags(params, ['-Pr', '-Head', '-Base', '-RetryOf'])
+      const retryOf = options.get('-RetryOf')
+      return { command, action, pr: options.get('-Pr') ?? '', head: options.get('-Head') ?? '', base: options.get('-Base') ?? '', prompt,
+        ...(retryOf !== undefined ? { retryOf } : {}) }
     }
     if (action === 'round') {
       const options = flags(params, ['-File', '-Head', '-Base'])
       return { command, action, head: options.get('-Head') ?? '', base: options.get('-Base') ?? '', text: await post(root, options.get('-File')) }
     }
-    if (action === 'round-limit') return { command, action, recordId: flags(params, ['-RecordId']).get('-RecordId') ?? '' }
+    if (action === 'round-limit') {
+      const options = flags(params, ['-RecordId', '-BlockingHead'])
+      const blockingHead = options.get('-BlockingHead')
+      return { command, action, recordId: options.get('-RecordId') ?? '', ...(blockingHead !== undefined ? { blockingHead } : {}) }
+    }
     if (action === 'wait') {
       const seconds = flags(params, ['-Wait']).get('-Wait') ?? '45'
       if (/^(?:[1-9]|[1-3]\d|4[0-5])$/.test(seconds)) return { command, action, seconds: Number(seconds) }

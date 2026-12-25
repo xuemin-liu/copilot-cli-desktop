@@ -942,6 +942,7 @@ export interface GuestDeps {
   checkFolder(path: string): Promise<string | null>
   /** Forge-agnostic temporary PR reviewer host operations exposed over MCP to any CLI session. */
   prReviewersStart?(options: {
+    retryOf?: string
     desktopTag: string | null
     folder?: string
     pr?: string

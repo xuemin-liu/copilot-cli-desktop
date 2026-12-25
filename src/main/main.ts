@@ -318,7 +318,7 @@ import type { SkillPackPreview } from './skill-pack-format.js'
 import { bundledSkillsPickerShown, bundledSkillProblem, TrustScreenTracker, isPrWorkflowSkillName, skillInsertDecision, type PrWorkflowSkillName, type SkillInsertDecision, type SkillInsertOptions } from './bundled-skills.js'
 import { MeetingError, MeetingHub, joinRequest, MAX_MEETING_PARTICIPANTS, MEETING_ID_PATTERN, MEETING_STATE_FILE, realMeetingTimers, type MeetingDelivery, type MeetingView } from './meeting.js'
 import { MAX_SESSION_CHAT_POST_CHARS } from './session-chat-types.js'
-import { deliveryGrantMatches, deliveryPullUrlMatches, isDeliverPrRequest, matchesDeliveryPull, readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
+import { DELIVERY_GRANT_MS, deliveryExpiresAt, deliveryGrantMatches, deliveryPullUrlMatches, isDeliverPrRequest, matchesDeliveryPull, readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
 import { FollowUpMeetingConfirmations, type FollowUpMatchContext, type FollowUpMeetingConfirmation } from './meeting-follow-up.js'
 import { isMeetingMaxRounds, isMeetingRoundTimeoutMinutes } from './meeting-settings.js'
 import { isMinorDeferralRounds, minorDeferralActive, minorDeferralRounds } from './review-deferral.js'
@@ -6361,7 +6361,6 @@ const meetingWrites = new MeetingWrites(
 const deferredHostReceipts = new Set<{ meetingId: string; sessionId: string; ids: Set<string> }>()
 const meetingCommands = new Map<string, Promise<unknown>>()
 const deliveryGrants = new Map<string, DeliveryGrant>()
-const DELIVERY_GRANT_MS = 2 * 60 * 60_000
 /** A one-time Desktop confirmation for a follow-up from a native meeting's agreed close. */
 const followUpConfirmations = new FollowUpMeetingConfirmations()
 let meetingPumpTimer: NodeJS.Timeout | null = null
@@ -7457,7 +7456,7 @@ const meetingHub = new MeetingHub(meetingRoot, {
     // Not while meetings are being restored one by one: a guest's meeting may simply not be back yet.
     if (guestsReady) guestMailbox.closeEnded((id) => meetingHub.isOpen(id))
     for (const [tabId, grant] of deliveryGrants) {
-      if (Date.now() >= grant.expiresAt) deliveryGrants.delete(tabId)
+      if (Date.now() >= deliveryExpiresAt(grant)) deliveryGrants.delete(tabId)
       else if (grant.agreedPost === undefined && !meetingHub.isOpen(grant.meetingId)) {
         const post = meetingHub.agreedPost(grant.meetingId, tabId)
         if (post === null) deliveryGrants.delete(tabId)
@@ -7659,7 +7658,7 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
   let approved: WslReviewGuard | undefined
   let pushed: { grant: DeliveryGrant; head: string } | undefined
   const grantFor = (request: Extract<WslPrAction, { action: 'start' | 'before-push' }>) =>
-    delivery.authorized(request.prompt, tabForLaunch()?.lastSessionId, profile.id)
+    delivery.authorized(request.prompt, tabForLaunch()?.lastSessionId, profile.id, request.action === 'start' ? request.retryOf : undefined)
   const failure = (message: string) => ({ ok: false, message })
   const status = (review: TempReviewerGroup) => ({ ok: true, message: wslPrStatus(tempGroupStatusPayload(review)) })
   const closed = 'There is no active PR review for this WSL launch.'
@@ -7682,10 +7681,14 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
         const url = request.action === 'start' ? request.pr : group!.prUrl
         const pull = url && wslPull(url)
         if (!pull) return invalid
-        const previous = request.action === 'round' && group ? linuxPulls.get(group) : undefined
+        const retry = request.action === 'start' && request.retryOf !== undefined
+        const previous = (request.action === 'round' || retry) && group ? linuxPulls.get(group) : undefined
+        if (retry && (!previous || previous.pull.url !== pull.url)) return invalid
         const grant = request.action === 'start' ? grantFor(request) : null
-        if (grant && (grant.checkout !== project || grant.origin !== pull.repository || planned()?.head !== request.base
-          || pushed?.grant !== grant || pushed.head !== request.head)) return 'Check the approved Linux branch and run before-push in the delivery turn.'
+        if (grant && (grant.checkout !== project || grant.origin !== pull.repository)) return invalid
+        if (grant && !retry && (planned()?.head !== request.base || pushed?.grant !== grant || pushed.head !== request.head)) {
+          return 'Check the approved Linux branch and run before-push in the delivery turn.'
+        }
         const identity = previous?.checked.pin.identity ?? (grant ? planned()?.identity : undefined)
         const target = previous?.pull.target ?? grant?.target
         const spec = { url: pull.url, head: request.head, base: request.base, ...(identity ? { identity } : {}), ...(target ? { target } : {}) }
@@ -7724,13 +7727,19 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
         const wsl = { ...selected, current }
         if (request.action === 'start') {
           const grant = grantFor(request)
-          if (request.prompt.intent === 'deliver-pr' && (!grant || pushed?.grant !== grant)) return failure('Delivery authorization expired.')
+          if (request.prompt.intent === 'deliver-pr' && (!grant || (!request.retryOf && pushed?.grant !== grant))) return failure('Delivery authorization expired.')
           const result = await startTempReviewersFlow({
             profile, hostTabId: tab.id, hostSessionId: tab.lastSessionId, checkoutFolder: project,
             nestedCheckout: true, prInput: request.pr, headInput: request.head, baseInput: request.base,
             includeHostKey: true, askedFromPrompt: request.prompt.asked ?? null,
             ...(grant ? { delivery: { grant, current: () => current() && grantFor(request) === grant } } : {}),
-            wsl: { ...wsl, bind: created => { group = created; linuxPulls.set(created, wsl); delivery.clear() } },
+            retryOf: request.retryOf,
+            wsl: { ...wsl, bind: created => {
+              group = created
+              linuxPulls.set(created, wsl)
+              pushed = undefined
+              if (!grant || created.retryOf) delivery.clear()
+            } },
           }).catch(() => null)
           return result?.ok && group && current() ? status(group) : failure(result?.message ?? invalid)
         }
@@ -7744,7 +7753,8 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
       else {
         if (tempReviewers.activeForHost(tab.id) !== group) return failure(closed)
         const result = await finishGroupTempReviewers(group, request.action === 'finish' ? 'approved' : request.action === 'stop' ? 'stopped' : 'round-limit',
-          request.action === 'round-limit' ? { recordId: request.recordId } : {}, current)
+          request.action === 'round-limit' ? { recordId: request.recordId,
+            ...(request.blockingHead ? { blockingHead: request.blockingHead } : {}) } : {}, current)
         if (!result.ok) return failure('Check the current reviewer verdicts, exact head and base, and required PR evidence in Desktop before finishing.')
       }
       return status(group)
@@ -9288,6 +9298,7 @@ async function startTempReviewersFlow(options: {
   nestedCheckout?: boolean
   prInput?: string | undefined
   prUrlInput?: string | undefined
+  retryOf?: string | undefined
   headInput?: string | undefined
   baseInput?: string | undefined
   context?: string | undefined
@@ -9395,6 +9406,7 @@ async function startTempReviewersFlow(options: {
       || (prUrl !== null && existingForHost.prUrl !== null && normalizePullUrlKey(existingForHost.prUrl) === normalizePullUrlKey(prUrl))
     )
     if (existingForHost && samePull) {
+      if (options.retryOf !== undefined) return { ok: false, message: 'A review is already active. Check status or wait to recover the running review.' }
       if (deliveryTarget) return { ok: false, message: 'Stop the existing PR review before starting the agreed delivery review.' }
       if (options.nestedCheckout && !await isSameFolder(existingForHost.projectPath, checkoutRoot)) {
         return { ok: false, message: 'This tab is already reviewing the pull request from a different checkout.' }
@@ -9540,6 +9552,7 @@ async function startTempReviewersFlow(options: {
       head: revisions.head,
       base: revisions.base,
       maxRounds: desktopConfig.prReviewRoundLimit ? desktopConfig.prReviewMaxRounds : null,
+      retryOf: options.retryOf,
       verificationMode: options.profile.prVerificationMode ?? desktopConfig.prVerificationMode,
       reviewers,
       allowAll,
@@ -9551,6 +9564,7 @@ async function startTempReviewersFlow(options: {
   }
 
   const { group, hostKey } = created
+  if (options.delivery) options.delivery.grant.review = group
   options.wsl?.bind(group)
   broadcastState()
 
@@ -9591,7 +9605,7 @@ async function startTempReviewersFlow(options: {
 async function startTempReviewersCommand(
   tab: DesktopSessionTab,
   sessionId: string | undefined,
-  request: Pick<MeetingRequest, 'pr' | 'head' | 'base' | 'text'>,
+  request: Pick<MeetingRequest, 'pr' | 'head' | 'base' | 'text' | 'retryOf'>,
 ): Promise<MeetingResponse> {
   if (tab.remote || tab.sideChat || tab.tempReviewer || tab.reviewer) {
     return { ok: false, message: 'Start temporary PR reviewers from a local foreground session.' }
@@ -9628,7 +9642,7 @@ async function startTempReviewersCommand(
           && journal.promptsBefore !== undefined && reader.desktopPromptCount > journal.promptsBefore
           && reader.activePersonPrompt === null
           && deliveryGrantMatches({
-            grant, sessionId, profileId: tab.workspaceProfileId, checkout: resolve(cwd),
+            grant, sessionId, profileId: tab.workspaceProfileId, checkout: resolve(cwd), retryOf: request.retryOf,
             wake: meetingOutbox.inTurn(tab.id), agreedPost: grant.agreedPost ?? null, now: Date.now(),
           })
       }
@@ -9646,6 +9660,7 @@ async function startTempReviewersCommand(
     hostCurrent,
     checkoutFolder: folder,
     prInput: request.pr,
+    retryOf: request.retryOf,
     headInput: request.head,
     baseInput: request.base,
     context: request.text,
@@ -9653,7 +9668,7 @@ async function startTempReviewersCommand(
     askedFromPrompt: asked,
     ...(delivery ? { delivery } : {}),
   })
-  if (res.ok && delivery && deliveryGrants.get(tab.id) === delivery.grant) deliveryGrants.delete(tab.id)
+  if (res.ok && request.retryOf && delivery && deliveryGrants.get(tab.id) === delivery.grant) deliveryGrants.delete(tab.id)
   return { ok: res.ok, message: res.message }
 }
 
@@ -9812,6 +9827,7 @@ function resolveMcpHostGroup(hostKey: string | null, desktopTag: string | null):
 }
 
 async function startTempReviewersMcp(options: {
+  retryOf?: string
   desktopTag: string | null
   folder?: string
   pr?: string
@@ -9837,6 +9853,7 @@ async function startTempReviewersMcp(options: {
     nestedCheckout: resolved.nestedCheckout === true,
     prInput: options.pr,
     prUrlInput: options.prUrl,
+    retryOf: options.retryOf,
     headInput: options.head,
     baseInput: options.base,
     context: options.context,
@@ -11162,7 +11179,8 @@ async function verifyTempReviewerRoundLimitRecord(group: TempReviewerGroup, opti
     // A moved revision still needs a handoff, but the PR's agreed repository, refs and author must match.
     requireDeliveryEvidence(group, loaded, snapshot.head, snapshot.base)
     if (!snapshot.open || snapshot.merged) throw new Error('The PR is no longer open. Stop reviewers and report the PR status.')
-    if (!hasPrReviewLimitRecord(snapshot, recordId, prReviewRoundLimitHeading(group))) {
+    if ((options.blockingHead !== undefined && options.blockingHead !== snapshot.head)
+      || !hasPrReviewLimitRecord(snapshot, recordId, prReviewRoundLimitHeading(group))) {
       throw new Error('The PR host did not confirm that note for this review and live PR revision. Check the note and retry.')
     }
     // Comment pagination can outlast the first metadata read. Recheck before accepting the note.
@@ -11250,7 +11268,7 @@ async function finishGroupTempReviewers(group: TempReviewerGroup, outcome: PrRev
       }
     }
     if (wslCurrent && !wslCurrent()) return { ok: false, message: 'The WSL session ended.' }
-    const { seats } = tempReviewers.finishByHost(group.id, outcome, options.recordId)
+    const { seats } = tempReviewers.finishByHost(group.id, outcome, options.recordId, options.blockingHead)
     await teardownTempReviewerSeats(seats)
     const payload = tempGroupStatusPayload(group)
     if (outcome === 'stopped') {

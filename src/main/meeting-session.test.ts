@@ -444,11 +444,17 @@ test('pr-reviewers and pr-wait pass actions, PR targets, wait timeouts, and JSON
       assert.equal(finished.code, 0, finished.stderr)
       assert.deepEqual(JSON.parse(finished.stdout.trim()), { done: false, command: 'pr-reviewers', action: 'finish', pr: null, head: null, base: null, text: null, wait: null })
 
-      const capped = await run('pr-reviewers', '-Action', 'round-limit', '-RecordId', 'note-41', '-ConfirmedRemoteRecord')
+      const capped = await run('pr-reviewers', '-Action', 'round-limit', '-RecordId', 'note-41', '-ConfirmedRemoteRecord', '-BlockingHead', 'a'.repeat(40))
       assert.equal(capped.code, 0, capped.stderr)
       assert.equal(calls.at(-1)?.request.action, 'round-limit')
       assert.equal(calls.at(-1)?.request.recordId, 'note-41')
       assert.equal(calls.at(-1)?.request.confirmedRemoteRecord, true)
+      assert.equal(calls.at(-1)?.request.blockingHead, 'a'.repeat(40))
+      const retry = await run('pr-reviewers', '-Action', 'start', '-Pr', '12', '-RetryOf', 'note-41')
+      assert.equal(retry.code, 0, retry.stderr)
+      assert.equal(calls.at(-1)?.request.retryOf, 'note-41')
+      assert.notEqual((await run('pr-reviewers', '-Action', 'start', '-Pr', '12', '-RetryOf', '../other')).code, 0)
+      assert.notEqual((await run('pr-reviewers', '-Action', 'round-limit', '-RecordId', '41', '-BlockingHead', 'HEAD')).code, 0)
       assert.notEqual((await run('pr-reviewers', '-Action', 'round-limit')).code, 0)
       for (const invalid of ['note-41\nextra', 'note-41\n', 'n'.repeat(65)]) {
         assert.notEqual((await run('pr-reviewers', '-Action', 'round-limit', '-RecordId', invalid)).code, 0)
@@ -457,7 +463,7 @@ test('pr-reviewers and pr-wait pass actions, PR targets, wait timeouts, and JSON
       assert.notEqual((await run('pr-reviewers', '-Action', 'bogus')).code, 0)
       assert.notEqual((await run('pr-reviewers', '-Action', 'round', '-Head', 'c'.repeat(40))).code, 0, 'round requires -File')
       assert.notEqual((await run('pr-reviewers', '-Action', 'wait', '-Wait', '999')).code, 0)
-      assert.equal(calls.length, 5)
+      assert.equal(calls.length, 6)
   } finally {
     await server.close()
     await rm(directory, { recursive: true, force: true })

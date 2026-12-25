@@ -13,7 +13,7 @@ import type { ReviewerArea } from './pr-review-launch.js'
 import type { ReviewReservation, ReviewReservations } from './pr-review-reservations.js'
 import { sessionCliLabel, type ReviewerCli } from './session-cli.js'
 import { minorDeferralActive, prReviewerDeferralSection, prReviewerPendingFollowUpsSection } from './review-deferral.js'
-import { DEFAULT_PR_REVIEW_ROUNDS, isPrReviewRecordId, type PrReviewerFinishOutcome } from './pr-review-limit.js'
+import { DEFAULT_PR_REVIEW_ROUNDS, isBlockingHead, isPrReviewRecordId, type PrReviewerFinishOutcome } from './pr-review-limit.js'
 import type { ResolvedReviewer } from './reviewer-settings.js'
 import { DEFAULT_PR_VERIFICATION, prVerificationInstructions, type PrVerificationMode } from './pr-verification.js'
 import type {
@@ -769,6 +769,9 @@ export interface TempReviewerGroup {
   stage: 'starting' | 'active' | 'ended'
   outcome: TempReviewerGroupView['outcome']
   roundLimitRecordId: string | null
+  blockingHead?: string
+  /** Note ID from the first run. A linked run cannot itself have a successor. */
+  retryOf?: string
   dismissedReviewerTags: string[]
   notice: string | null
   /** When the run first ended; kept if it is ended again, so the strip's display expiry does not restart. */
@@ -927,6 +930,7 @@ export class TempReviewerRegistry {
     allowAll: boolean
     origin: string
     deliveryTarget?: DeliveryTarget
+    retryOf?: string | undefined
   }): { group: TempReviewerGroup; hostKey: string } {
     if (init.reviewers.length === 0) throw new Error('Choose at least one PR reviewer')
     if (!init.origin.trim()) {
@@ -937,6 +941,22 @@ export class TempReviewerRegistry {
     }
     if (!SHA_RE.test(init.head) || !SHA_RE.test(init.base)) {
       throw new Error('head and base must be full 40..64-character lowercase hex commit SHAs.')
+    }
+    const projectPath = init.wsl ? init.projectPath : resolve(init.projectPath)
+    // Check the handoff after all asynchronous start checks, before replacing the ended group.
+    if (init.retryOf !== undefined) {
+      const prior = init.hostTabId && this.latestForHost(init.hostTabId)
+      if (!prior || prior.stage !== 'ended' || prior.outcome !== 'round-limit' || prior.retryOf || !prior.blockingHead
+        || prior.roundLimitRecordId !== init.retryOf || prior.hostTabClosedAt !== null
+        || prior.hostSessionId !== init.hostSessionId || prior.profileId !== init.profileId
+        || prior.projectPath !== projectPath || !!prior.wsl !== !!init.wsl || prior.origin !== init.origin
+        || prior.deliveryTarget !== init.deliveryTarget || prior.prNumber !== init.prNumber || prior.prUrl !== init.prUrl
+        || prior.repository.toLowerCase() !== init.repository.toLowerCase()) {
+        throw new Error('Retry requires the first verified blocker handoff for this PR in the same session.')
+      }
+      if (init.head === prior.head || init.head === prior.blockingHead) {
+        throw new Error('Push the blocker fix before starting fresh reviewers.')
+      }
     }
     if (init.hostTabId !== null) {
       const existingHost = this.activeForHost(init.hostTabId)
@@ -1003,7 +1023,8 @@ export class TempReviewerRegistry {
       hostSessionId: init.hostSessionId,
       hostKeyHash: hashHostKey(hostKey),
       profileId: init.profileId,
-      projectPath: init.wsl ? init.projectPath : resolve(init.projectPath),
+      projectPath,
+      ...(init.retryOf ? { retryOf: init.retryOf } : {}),
       ...(init.wsl ? { wsl: true } : {}),
       repository: init.repository,
       prLabel: init.prLabel,
@@ -1261,10 +1282,13 @@ export class TempReviewerRegistry {
     return true
   }
 
-  finishByHost(groupId: string, outcome: PrReviewerFinishOutcome, recordId?: string): { seats: TempReviewerSeat[]; view: TempReviewerGroupView } {
+  finishByHost(groupId: string, outcome: PrReviewerFinishOutcome, recordId?: string, blockingHead?: string): { seats: TempReviewerSeat[]; view: TempReviewerGroupView } {
     const group = this.groups.get(groupId)
     if (!group) throw new Error('Unknown temporary review group.')
     if (group.stage === 'ended') {
+      if (outcome === 'round-limit' && (group.outcome !== outcome || group.roundLimitRecordId !== recordId || group.blockingHead !== blockingHead)) {
+        throw new Error('The completed round-limit handoff cannot be changed.')
+      }
       return { seats: [], view: this.view(group) }
     }
     if (outcome === 'stopped') {
@@ -1274,6 +1298,10 @@ export class TempReviewerRegistry {
     if (outcome === 'round-limit') {
       if (!group.consentGranted || !prReviewRoundLimitReached(group) || !this.allSeatsSettledForRound(group) || !isPrReviewRecordId(recordId)) {
         throw new Error('Finishing at the PR review round limit requires a settled final round and a confirmed PR note.')
+      }
+      if (blockingHead !== undefined) {
+        if (!isBlockingHead(blockingHead)) throw new Error('Pass the full live head SHA for verified blockers.')
+        group.blockingHead = blockingHead
       }
       group.roundLimitRecordId = recordId
       const seats = this.endGroup(groupId, outcome, `Reached the ${group.maxRounds}-round review limit. Remaining findings are recorded on the PR (note ${recordId}).`)
@@ -1381,12 +1409,14 @@ export class TempReviewerRegistry {
     const expectedReviewerTags = [...group.requiredSeats.values()].map((seat) => seat.tag)
     return JSON.stringify({
       done: group.stage === 'ended',
+      retryOf: group.retryOf ?? null,
       outcome: group.outcome,
       roundLimit: group.maxRounds === null ? null : {
         maxRounds: group.maxRounds,
         atLimit: prReviewRoundLimitReached(group),
         recordHeading: prReviewRoundLimitHeading(group),
         recordId: group.roundLimitRecordId,
+        blockingHead: group.blockingHead ?? null,
       },
       dismissedReviewerTags: group.dismissedReviewerTags,
       allSeatsSettledForRound: this.allSeatsSettledForRound(group),

@@ -1762,8 +1762,9 @@ export function SettingsApp(): JSX.Element | null {
           <span>rounds</span>
         </div>
         <p className="settings-disclaimer">
-          On by default with 9 rounds. When another review round would be needed, the author records the remaining findings
-          on the pull request and proceeds with the remaining workflow steps. Changes apply to new pull request reviews.
+          Each run allows 9 rounds by default. At the limit, the author records outstanding findings on the PR.
+          Fixing a verified blocker starts one fresh run (up to 18 rounds total by default).
+          If blockers remain at the second limit, the PR stays open. Changes apply to new runs.
         </p>
         <label className="settings-row settings-row-number">
           PR reviewer timeout (minutes)
