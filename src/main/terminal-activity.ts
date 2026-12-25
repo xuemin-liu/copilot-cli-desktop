@@ -185,7 +185,23 @@ function syncAlternateCapacity(term: headless.Terminal, capacity: number): void 
     _core: { _bufferService: { buffers: { alt: { lines: { length: number; maxLength: number } } } } }
   })._core._bufferService.buffers.alt.lines
   // A switch during suspension still fills the bounded viewport.
-  if (!lines.length) lines.maxLength = Math.max(term.rows, capacity)
+  if (!lines.length) lines.maxLength = Math.max(term.rows, Math.min(maxRows + 1, capacity))
+}
+
+// Reflow before the first oversized resize can leave xterm 6.0.0 with
+// fewer lines than the viewport offset plus its height. A circular lookup
+// then aliases the last row to an earlier one, even after a full erase.
+// Replace the storage without resetting modes, margins or tab stops.
+function realignNormal(term: headless.Terminal): boolean {
+  const view = term.buffer.normal
+  if (view.baseY + term.rows <= view.length) return false
+  type Normal = { lines: { length: number }; ybase: number; ydisp: number; fillViewportRows(): void }
+  const normal = (term as unknown as { _core: { _bufferService: { buffers: { normal: Normal } } } })._core._bufferService.buffers.normal
+  normal.lines.length = 0
+  normal.ybase = normal.ydisp = 0
+  normal.fillViewportRows()
+  if (view.baseY + term.rows > view.length) throw new Error('Incomplete terminal viewport')
+  return true
 }
 
 // ConPTY can redraw with home + text + erase-to-end on each line, without
@@ -268,9 +284,10 @@ export class TerminalActivity {
   private disposed: StopReason | undefined
   private unsupported = false
   private observingRecovery = false
-  private ptyRows: number
+  private ptySize: Size
   private alternateCapacity: number
   private hiddenAlternateRows = false
+  private unseenAlternateScroll = false
   private readonly stale = new Set<headless.IBuffer['type']>()
   // A row-by-row repaint proves visible cells only. The renderer may
   // still have different wrap flags or hidden alternate-screen columns.
@@ -297,7 +314,8 @@ export class TerminalActivity {
   private value: ScreenActivity | null = null
 
   constructor(private readonly cli: SessionCli, size: Size, private readonly changed: () => void) {
-    this.ptyRows = this.alternateCapacity = Math.min(maxRows + 1, size.rows)
+    this.ptySize = size
+    this.alternateCapacity = size.rows
     this.term = new headless.Terminal({ ...(validSize(size) ? size : { cols: 80, rows: 24 }),
       allowProposedApi: true, scrollback: 0, convertEol: false, logLevel: 'off' })
     let restoringNormal = false
@@ -308,7 +326,8 @@ export class TerminalActivity {
       // retain the saved absolute row across visits.
       if (buffer.type === 'normal') {
         this.hiddenAlternateRows = false
-        this.alternateCapacity = this.ptyRows
+        this.unseenAlternateScroll = false
+        this.alternateCapacity = this.ptySize.rows
         if (this.observingRecovery) {
           this.staleCursor.add('alternate')
           try { syncAlternateCapacity(this.term, this.alternateCapacity) } catch { this.dispose('error') }
@@ -653,6 +672,19 @@ export class TerminalActivity {
     })
   }
 
+  private trackPtySize(next: Size): void {
+    const previous = this.ptySize
+    this.ptySize = next
+    if (this.term.buffer.active.type === 'normal') {
+      this.alternateCapacity = Math.max(this.alternateCapacity, next.rows)
+    } else if (next.rows !== previous.rows || next.cols !== previous.cols) {
+      // An active resize trims retained rows when the line capacity
+      // decreases without growing the viewport. ED 2 alone cannot do it.
+      if (next.rows <= previous.rows && next.rows < this.alternateCapacity) this.unseenAlternateScroll = false
+      this.alternateCapacity = next.rows
+    }
+  }
+
   private beforeResize({ cols, rows }: Size): void {
     if (!this.observingRecovery || (cols === this.term.cols && rows === this.term.rows)) return
     for (const type of this.uncertainLayout) this.stale.add(type)
@@ -706,10 +738,7 @@ export class TerminalActivity {
           this.pendingResizes--
           // Track the PTY in write order. Leaving the alternate screen
           // recreates its line list at this height, even while suspended.
-          this.ptyRows = Math.min(maxRows + 1, next.rows)
-          if (this.term.buffer.active.type === 'normal') {
-            this.alternateCapacity = Math.max(this.alternateCapacity, this.ptyRows)
-          }
+          this.trackPtySize(next)
           if (!validSize(next)) syncAlternateCapacity(this.term, this.alternateCapacity)
           else {
             this.beforeResize(next)
@@ -725,10 +754,15 @@ export class TerminalActivity {
             }
             this.term.resize(next.cols, next.rows)
             if (this.observingRecovery) {
+              if (realignNormal(this.term)) {
+                this.staleCursor.add('normal')
+                this.stale.add('normal')
+                if (this.term.buffer.active.type === 'normal') this.invalidate('normal')
+              }
               syncAlternateCapacity(this.term, this.alternateCapacity)
               // With hidden rows after resize, xterm can alias visible
               // lines to the same storage. Even ED 2 cannot fix that.
-              this.hiddenAlternateRows = this.term.buffer.alternate.baseY > 0
+              this.hiddenAlternateRows = this.unseenAlternateScroll || this.term.buffer.alternate.baseY > 0
               if (this.hiddenAlternateRows) this.invalidate('alternate')
             }
             if (!this.pendingResizes && this.awaitingRedraw) {
@@ -741,6 +775,10 @@ export class TerminalActivity {
         this.writing = true
         this.term.write(next, () => {
           if (this.disposed) return
+          // The renderer can scroll without the bounded copy scrolling.
+          // Track the actual size at this write, not a later queued resize.
+          if (!validSize(this.ptySize) && this.term.buffer.active.type === 'alternate'
+            && this.ptySize.rows < this.alternateCapacity) this.unseenAlternateScroll = true
           this.pending -= next.length
           this.writing = false
           if (next.length > this.pendingAtEnter) this.drawnSinceEnter = true

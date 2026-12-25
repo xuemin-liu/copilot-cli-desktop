@@ -497,6 +497,54 @@ for (const [cols, rows, enterDuring] of [[513, 30, false], [80, 257, false], [51
   })
 }
 
+for (const cols of [79, 80, 81]) {
+  test('normal reflow before suspension leaves distinct rows on return to ' + cols + ' columns', async t => {
+    const { screen, reference, resize, write } = pairedScreens(t, 200)
+    await write('a'.repeat(180) + '\x1b[23;1H')
+    resize(80)
+    resize(513)
+    resize(cols)
+    await write(redraw + '\x1b[17;1H' + working + '\r\n' + emptyBox.join('\r\n') + '\x1b[19;3H')
+    await expectState(screen, 'working')
+    await write('\x1b[H\x1bM\x1b[16;1H\x1b[2M\x1b[17;3H')
+    await delay(150)
+    const buffer = reference.buffer.normal
+    assert.equal(buffer.getLine(buffer.baseY + 15)?.translateToString(true), working)
+    assert.equal(screen.currentRows()?.[15], working)
+    assert.equal(screen.activity, 'working')
+    assert.equal(screen.composer, null)
+    await write(redraw + ready)
+    await expectState(screen, 'idle')
+  })
+}
+
+for (const recovery of ['shrink', 'leave']) {
+  test('a renderer-only alternate scroll blocks readiness across clears until ' + recovery, async t => {
+    const { screen, reference, resize, write } = pairedScreens(t)
+    resize(513, 20)
+    // Only the observer queues resizes behind an asynchronous write.
+    const pending = write('\x1b[?1049h\x1b[20;1H\r\n\x1b[H')
+    screen.resize(normal)
+    await pending
+    reference.resize(normal.cols, normal.rows)
+    const prompt = emptyBox.join('\r\n') + '\x1b[19;3H'
+    await write(redraw + '\x1b[17;1H' + working + '\r\n' + prompt)
+    await write('\x1b[H\x1bM\x1b[18;1H\x1b[J' + prompt)
+    await delay(150)
+    const buffer = reference.buffer.alternate
+    assert.equal(buffer.baseY, 1)
+    assert.equal(buffer.getLine(buffer.baseY + 16)?.translateToString(true), working)
+    unavailable(screen)
+    await write(redraw + ready)
+    await delay(150)
+    unavailable(screen)
+    if (recovery === 'shrink') resize(80, 20)
+    else await write('\x1b[?1049l')
+    await write(redraw + ready)
+    await expectState(screen, 'idle')
+  })
+}
+
 for (const scenario of ['full ring', 'active tall', 'active wide', 'recreated']) {
   test('hidden alternate rows prevent trust after growth and a full erase: ' + scenario, async t => {
     const { screen, reference, resize, write } = pairedScreens(t)
