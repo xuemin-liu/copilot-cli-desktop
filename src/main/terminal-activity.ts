@@ -49,8 +49,9 @@ function matchesCopilotClippedIdle(rest: string): boolean {
 
 // A split redraw or narrow pane can cut off the interrupt hint. It is
 // neither an indented tool continuation nor evidence of an idle prompt.
+const clippedInterrupt = /\besc to i\w{0,7}(?:…|\.{3})?$/i
 function hasCodexInterrupt(row: string): boolean {
-  return interrupt.test(row) || /\besc to i\w{0,7}(?:…|\.{3})?$/i.test(row)
+  return interrupt.test(row) || clippedInterrupt.test(row)
 }
 
 /** Only inspect the controls adjacent to the last composer. In particular, Codex
@@ -162,8 +163,12 @@ export type Composer = { state: 'empty' } | { state: 'text'; text: string; curso
 
 /** Commands that only show or change something in the CLI. Everything else that starts with `/` may start a turn. */
 const LOCAL_COMMANDS = new Set(['/usage', '/clear', '/help', '/model', '/status'])
-/** A progress row's hint, in rows joined without the space or the line break where a narrow pane split it. */
-const splitInterrupt = /\besc\s*to\s*interrupt/i
+/** Signs of a running turn in rows joined without the space or the line break where a narrow pane split them: the hint, or
+ * the elapsed time before it when the hint itself is cut off. `Ctrl+C to stop` is not one: servers print it. */
+const splitProgress = /(?:esc|ctrl\+c)\s*to\s*interrupt|esc\s*to\s*stop|\((?:\d+[hms]\s*)+[•·]/i
+function showsRunningTurn(rows: string[]): boolean {
+  return rows.some(row => clippedInterrupt.test(row)) || splitProgress.test(rows.map(row => row.trim()).join(''))
+}
 /** Antigravity's first row of a draft too tall for its box. */
 const overflowRow = /^↑ \d+ more lines?$/
 
@@ -231,11 +236,12 @@ export class TerminalActivity {
     const glyph = { codex: /^[›»](?:\s|$)/, claude: /^❯(?:\s|$)/, antigravity: /^>(?:\s|$)/, copilot: /^❯(?:\s|$)/ }[this.cli]
     if (top < 0 || bottom < top + 2 || !glyph.test(rows[top + 1]!)) return null
     // The box itself can be taller than the rows `classifyScreen` reads, so it judges the controls around an empty one.
-    const above = this.logicalRows(rows, 0, top).slice(-6)
+    const transcript = this.logicalRows(rows, 0, top)
+    const above = transcript.slice(-6)
     const footer = this.logicalRows(rows, bottom + 1, rows.length)
-    // The badge above is up to 80 ms old, and a narrow pane can split the hint that a turn is running.
-    const progress = above.slice(-3)
-    if (progress.some(hasCodexInterrupt) && this.cli === 'codex' || splitInterrupt.test(progress.map(row => row.trim()).join(''))) return null
+    // The badge above is up to 80 ms old and reads whole rows only. Details and queued input can stand between a progress row and
+    // the box, so look everywhere: taking old text for a running turn only means that the person presses Enter.
+    if (showsRunningTurn(transcript) || showsRunningTurn(footer) || (this.cli === 'codex' && above.slice(-3).some(hasCodexInterrupt))) return null
     const controls = (below: string[]) => classifyScreen(this.cli, [...above, rows[top]!, rows[top + 1]![0]!, rows[bottom]!, ...below])
     const idle = controls(footer) === 'idle'
 

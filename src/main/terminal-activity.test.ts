@@ -476,7 +476,13 @@ test('a turn whose interrupt hint is split over two rows keeps the composer clos
   const progress = 'Inspecting files (1h 02m 03s · esc to interrupt) · 1 background terminal running'
   const size = { cols: 44, rows: 20 }
   const empty = ['› ' + dim('Ask Codex to do anything')], marker = ['› [Pasted Content 1642 chars]']
-  for (const above of [[progress], ['• Working (12s · esc to inter', 'rupt)'], ['• Working (12s · esc', '  to interrupt)']]) {
+  const details = ['  └ Reading', '    configuration', '    and tests']
+  for (const above of [
+    [progress], ['• Working (12s · esc to inter', 'rupt)'], ['• Working (12s · esc', '  to interrupt)'],
+    ['• Reviewing grouped changes (2s • esc to', '  interrupt)', ...details],
+    ['• Reviewing grouped changes (2s • esc to', '  interrupt)', ...details, '• Queued follow-up inputs', '  ↳ and then', '  ↳ run the tests'],
+    ['• Reviewing all of the grouped changes (1m', '  02s • esc…', ...details],
+  ]) {
     const lines = (body: string[], footer: string) => redraw + [...above, '─'.repeat(44), ...body, '─'.repeat(44), footer].join('\r\n')
     assert.equal((await shownIn(t, 'codex', lines(empty, '? for shortcuts') + '\x1b[?25l', size)).composer, null, above.join(' | '))
     assert.equal((await shownIn(t, 'codex', lines(marker, '') + '\x1b[?25l', size)).composer, null, `${above.join(' | ')}, pasted`)
