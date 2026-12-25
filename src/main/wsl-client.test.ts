@@ -563,3 +563,62 @@ test('a private Linux reviewer stays connected between review rounds until expli
   client.close()
   exit(0)
 })
+
+test('a Linux source read renews the invocation timer once and replayed progress cannot keep it alive', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { child, client, result } = await start('reviewer')
+  t.after(() => client.close())
+  child.stdout.write(Buffer.concat([compatible, ready]))
+  await Promise.resolve()
+  child.stdout.write(encodeFrame({ id: 1, result: [] }))
+  await result
+  const request = { op: 'reviewer-turn', turn: { mode: 'pr', kind: 'post', round: 1,
+    post: '', replies: '', changes: '', snapshot: '' } } as const
+  for (const id of [2, 3]) {
+    const answer = client.call(request)
+    await new Promise(resolve => setImmediate(resolve))
+    t.mock.timers.tick(360_000)
+    const progress = encodeFrame({ event: 'review-step', id, step: 1 })
+    child.stdout.write(progress)
+    t.mock.timers.tick(360_000)
+    assert.equal(client.closed, false)
+    if (id === 2) {
+      child.stdout.write(encodeFrame({ id, result: 'done' }))
+      assert.equal(await answer, 'done')
+    } else {
+      child.stdout.write(progress)
+      t.mock.timers.tick(310_000)
+      await assert.rejects(answer, /timed out/)
+    }
+  }
+})
+
+test('Linux publication checks the live reviewer after the forge read and ignores stale requests', async t => {
+  const { child, client, result } = await start('0123456789abcdef')
+  t.after(() => client.close())
+  child.stdout.write(Buffer.concat([compatible, ready]))
+  await Promise.resolve()
+  child.stdout.write(encodeFrame({ id: 1, result: [] }))
+  await result
+  child.stdin.read()
+  const request = { op: 'pull-publish', actor: '7', body: 'review', pull: { url: 'https://example.org/org/app/pulls/1',
+    head: 'a'.repeat(40), base: 'b'.repeat(40) } } as const
+  await assert.rejects(client.call(request), /authorization/)
+  const frames: unknown[] = []
+  const reader = new FrameReader(value => frames.push(value))
+  child.stdin.on('data', bytes => reader.push(bytes))
+  let active = true
+  const write = client.call(request, undefined, async () => active)
+  await new Promise(resolve => setImmediate(resolve))
+  active = false
+  child.stdout.write(encodeFrame({ event: 'publish', id: 2 }))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(frames.at(-1), { id: 2, publishResult: false })
+  child.stdout.write(encodeFrame({ id: 2, error: 'cancelled' }))
+  await assert.rejects(write, /cancelled/)
+  active = true
+  frames.length = 0
+  child.stdout.write(encodeFrame({ event: 'publish', id: 2 }))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(frames, [{ id: 2, publishResult: false }])
+})
