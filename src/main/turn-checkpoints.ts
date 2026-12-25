@@ -104,8 +104,15 @@ export class TurnCheckpoints {
   }
 
   /** The desktop is about to paste a task it composed into the session: the turn starts now, before the paste. */
-  preSend(tabId: string): void {
-    if (!this.open.has(tabId)) this.begin(tabId, '')
+  preSend(tabId: string): object | undefined {
+    if (this.open.has(tabId)) return undefined
+    this.begin(tabId, '')
+    return this.open.get(tabId)
+  }
+
+  /** The desktop did not press Enter after all. Only the turn that `preSend` opened for it is closed. */
+  sendWithheld(tabId: string, opened: object | undefined): void {
+    if (opened && this.open.get(tabId) === opened) this.sendAborted(tabId)
   }
 
   /** The paste was taken back before Enter: no turn ran. */
