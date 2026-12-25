@@ -3734,7 +3734,7 @@ function copyDiagnosticsToClipboard(): void {
     desktopVersion: snap.desktopVersion,
     resolution: snap.resolution,
     activeWorkspace: activeWorkspaceProfile(desktopConfig)?.path ?? null,
-    tabs: snap.tabs,
+    tabs: snap.tabs.map(tab => ({ ...tab, screen: managedTabs.get(tab.id)?.session.screenDiagnostic ?? 'none' })),
     recentLogs: snap.recentLogs,
     error: snap.error,
   }))
