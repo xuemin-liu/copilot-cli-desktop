@@ -1,4 +1,3 @@
-import type { ExecException } from 'node:child_process'
 import { lstat, mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -10,6 +9,7 @@ import { readJsonLines } from './cli-model-catalog.js'
 import { CopilotRpc, isForkSessionId } from './copilot-rpc.js'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
 import { normalizeSessionSummary } from './desktop-session-catalog.js'
+import { startPipedProcess } from './piped-process.js'
 import { windowsSystemExecutable, withCopilotPathAdditions } from './resolve-copilot.js'
 import { antigravitySteps, transcriptPath } from './session-transcript.js'
 import { copilotSessionRoot } from './session-fork.js'
@@ -542,16 +542,30 @@ async function summarizeWithGitHubCopilot(launch: CloseSummaryLaunch, directory:
   }
 }
 
-/** Both outputs of `--help`, also when the CLI then exits with an error, as some versions do. */
+/** Both outputs of `--help`, also when the CLI then exits with an error, as some versions do. An abort ends everything it started. */
 async function helpText(launch: CloseSummaryLaunch & { pathAdditions?: string[] | undefined }, cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<string> {
-  const { stdout, stderr } = await runProbe(launch.command, [...launch.prefixArgs, '--help'], {
-    cwd, env: withCopilotPathAdditions(env, launch.pathAdditions), windowsHide: true, timeout: 30_000, maxBuffer: 1_000_000, signal, closeStdin: true,
-  }).catch((error: ExecException) => {
-    // An exit code is a number. Anything else means that the CLI did not run to its end.
-    if (typeof error.code !== 'number') throw error
-    return { stdout: error.stdout ?? '', stderr: error.stderr ?? '' }
+  signal.throwIfAborted()
+  const child = startPipedProcess({
+    file: launch.command, args: [...launch.prefixArgs, '--help'], cwd, env: withCopilotPathAdditions(env, launch.pathAdditions), printsOnly: true,
   })
-  return `${stdout}${stderr}`
+  const stop = (): Promise<void> => child.stop().catch(() => {})
+  signal.addEventListener('abort', stop, { once: true })
+  try {
+    await child.started
+    const output: Buffer[] = []
+    let size = 0
+    for await (const chunk of child.stdout as AsyncIterable<Buffer>) {
+      size += chunk.length
+      if (size > 1_000_000) throw new Error('The CLI help is too long')
+      output.push(chunk)
+    }
+    await child.exited
+    signal.throwIfAborted()
+    return Buffer.concat(output).toString('utf8')
+  } finally {
+    signal.removeEventListener('abort', stop)
+    await stop()
+  }
 }
 
 async function summarizeWithClaude(launch: CloseSummaryLaunch, args: string[], directory: string, env: NodeJS.ProcessEnv, input: string, signal: AbortSignal): Promise<string | null> {

@@ -69,6 +69,8 @@ const gone=(error:unknown):boolean=>error instanceof GithubReadFailed&&(error.st
 interface Assignment {id:number;actorId:number;at:number}
 /** How long GitHub may take to show an event after it has shown the issue's new `updated_at`. */
 const SETTLED_MS=120_000
+/** How long an assignment stays certain. GitHub can answer with an outdated history at any time, and this bounds what that can hide. */
+const CERTAIN_MS=600_000
 /**
  * The newest assignment of each issue, so that a poll need not read the events of an issue that has not changed.
  *
@@ -76,7 +78,7 @@ const SETTLED_MS=120_000
  * when the events were asked for long after this process first saw that value. Entries are kept per account.
  */
 export class AssignmentMemory {
-  private readonly entries=new Map<string,{updated:string;since:number;settled?:true;latest?:Assignment}>()
+  private readonly entries=new Map<string,{updated:string;since:number;settled?:number;latest?:Assignment}>()
   /** `clock` must not follow the computer's time, which a person or a time server can move. */
   constructor(private readonly clock:()=>number=()=>performance.now()){}
   now():number {return this.clock()}
@@ -86,8 +88,11 @@ export class AssignmentMemory {
     if(entry?.updated===updated)return
     this.entries.set(key,{...(entry?.latest?{latest:entry.latest}:{}),updated,since:this.clock()})
   }
-  /** Whether the newest known assignment is certainly the issue's newest one, as long as its `updated_at` stays the same. */
-  certain(key:string):boolean {return this.entries.get(key)?.settled===true}
+  /** Whether the newest known assignment can stand for the issue's newest one without asking again. */
+  certain(key:string):boolean {
+    const settled=this.entries.get(key)?.settled
+    return settled!==undefined&&this.clock()-settled<CERTAIN_MS
+  }
   /** Event IDs only grow, so a slow or outdated answer can never replace a newer assignment. */
   learn(key:string,found:Assignment):void {
     const entry=this.entries.get(key)??{updated:'',since:this.clock()}
@@ -98,7 +103,7 @@ export class AssignmentMemory {
   /** `asked` is when the events were asked for. Call it after the list that follows them: if that shows another value, the wait starts again. */
   settle(key:string,asked:number):void {
     const entry=this.entries.get(key)
-    if(entry?.latest&&asked-entry.since>=SETTLED_MS)entry.settled=true
+    if(entry?.latest&&asked-entry.since>=SETTLED_MS)entry.settled=asked
   }
 }
 export interface AssignedIssueRead {

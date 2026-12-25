@@ -20,6 +20,8 @@ export interface PipedCommand {
   env: NodeJS.ProcessEnv
   /** Read and discard what it writes to stderr, instead of giving it none. */
   drainStderr?: boolean
+  /** For a program that only prints: its input is closed at once, and `stdout` also carries what it writes to stderr. */
+  printsOnly?: boolean
 }
 
 export interface PipedProcess {
@@ -37,19 +39,24 @@ export interface PipedProcess {
 }
 
 /** Run it as a child of the calling process. */
-export function startPipedProcessHere({ file, args, cwd, env, drainStderr }: PipedCommand): PipedProcess {
+export function startPipedProcessHere({ file, args, cwd, env, drainStderr, printsOnly }: PipedCommand): PipedProcess {
   const child = spawn(file, args, {
-    cwd, env, windowsHide: true, detached: detachedGroup(), stdio: ['pipe', 'pipe', drainStderr ? 'pipe' : 'ignore'],
+    cwd, env, windowsHide: true, detached: detachedGroup(), stdio: ['pipe', 'pipe', drainStderr || printsOnly ? 'pipe' : 'ignore'],
   })
   const watchdog = child.pid ? startProcessWatchdog(child.pid) : null
-  const stdin = child.stdin!, output = child.stdout!
+  const stdin = child.stdin!, outputs = printsOnly ? [child.stdout!, child.stderr!] : [child.stdout!]
   const stdout = new PassThrough()
   const close = (): void => { if (stdout.writable) stdout.end() }
   // Keep reading after nobody listens any more, or a program that still writes could never finish.
-  output.on('data', (chunk: Buffer) => { if (stdout.writable) stdout.write(chunk) })
-  for (const event of ['end', 'close', 'error']) output.on(event, close)
-  stdin.on('error', close)
-  child.stderr?.resume()
+  const open = new Set(outputs)
+  for (const output of outputs) {
+    output.on('data', (chunk: Buffer) => { if (stdout.writable) stdout.write(chunk) })
+    for (const event of ['end', 'close', 'error']) output.on(event, () => { open.delete(output); if (!open.size) close() })
+  }
+  // A program that only prints may exit without having read its input.
+  stdin.on('error', () => { if (!printsOnly) close() })
+  if (printsOnly) stdin.end()
+  else child.stderr?.resume()
 
   const started = new Promise<void>((resolve, reject) => {
     child.once('spawn', resolve)
@@ -74,7 +81,7 @@ export function startPipedProcessHere({ file, args, cwd, env, drainStderr }: Pip
     return stopping ??= (async () => {
       close()
       stdin.destroy()
-      output.destroy()
+      for (const output of outputs) output.destroy()
       try {
         if (alive()) await killProcessTree(child.pid!)
       } finally { watchdog?.release() }

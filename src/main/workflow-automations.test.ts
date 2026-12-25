@@ -805,6 +805,24 @@ test('setting the computer clock forward does not make a young assignment certai
   }
 }))
 
+test('an outdated history at the poll that settles an assignment hides a newer one for a limited time',async()=>fixture(async h=>{
+  h.assign(5)
+  let outdated:unknown
+  const {take}=await assignedRule(h,path=>path===issueEvents()?outdated:undefined)
+  outdated=structuredClone(await h.host.api(issueEvents(),true))
+  h.host.ready=()=>false
+  // The list already shows the change, and the history does not.
+  h.assign(7);h.issue.updated_at='2026-11-02T15:00:00Z'
+  h.advance();await h.store.tick()
+  h.advance();await h.store.tick()
+  outdated=undefined;take()
+  let polls=0
+  for(;!h.store.previews().length&&polls<20;polls++){h.advance(60_000);await h.store.tick()}
+  assert.equal(h.store.previews().length,1)
+  assert.equal(polls,10)
+  assert.equal(take().filter(path=>path===issueEvents()).length,1,'the polls until then read no history')
+}))
+
 test('an issue that changes between the two lists stays uncertain',async()=>fixture(async h=>{
   h.assign(5)
   let comments=0

@@ -86,6 +86,22 @@ for (const [where, start] of ways) {
     await program.stop()
   })
 
+  test(`a program ${where} that only prints gets no input, and both its outputs arrive to the end`, async () => {
+    // Its stdout ends when it exits, with an error. Its stderr ends later, with a child that still writes there.
+    const program = start(command(`
+      process.stdin.resume().on('end', () => {
+        fs.writeSync(1, 'out ')
+        const late = "setTimeout(() => fs.writeSync(2, 'x'.repeat(200000) + ' err'), 500)"
+        require('node:child_process').spawn(process.execPath, ['-e', late], { stdio: ['ignore', 'ignore', 'inherit'], detached: true, windowsHide: true }).unref()
+        process.exitCode = 3
+      })
+    `, { printsOnly: true }))
+    const output = await text(program.stdout)
+    assert.deepEqual([output.length, output.slice(0, 5), output.slice(-4)], [200_008, 'out x', ' err'])
+    await program.exited
+    await program.stop()
+  })
+
   test(`a program that is missing ${where} rejects, and settles everything else`, async t => {
     const program = start(command('', { file: join(await folder(t), 'missing.exe') }))
     await assert.rejects(program.started, { code: 'ENOENT' })
