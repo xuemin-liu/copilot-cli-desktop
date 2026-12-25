@@ -9,11 +9,12 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+const storageOnly = process.argv.includes('--worktree-storage')
 const cursorOnly = process.argv.includes('--cursor-context')
 const activeSession = process.argv.includes('--active-session')
 const wslResubscribe = process.argv.includes('--wsl-resubscribe')
 const subscriptionOnly = process.argv.includes('--subscription-recovery')
-const artifacts = resolve(activeSession ? 'test-results/git-active-session' : cursorOnly ? 'test-results/git-cursor-context'
+const artifacts = resolve(storageOnly ? 'test-results/git-worktree-storage' : activeSession ? 'test-results/git-active-session' : cursorOnly ? 'test-results/git-cursor-context'
   : wslResubscribe ? 'test-results/git-wsl-resubscribe' : subscriptionOnly ? 'test-results/git-subscription-recovery' : 'test-results/git-panel')
 const delay = ms => new Promise(accept => setTimeout(accept, ms))
 const PROFILE = '0123456789abcdef'
@@ -78,14 +79,14 @@ if (!process.versions.electron) {
   const directory = await mkdtemp(join(tmpdir(), 'git-panel-check-'))
   const env = { ...process.env, GIT_PANEL_CHECK_DIR: directory, GIT_PANEL_CHECK_ARTIFACTS: artifacts }
   delete env.ELECTRON_RUN_AS_NODE
-  const flags = process.argv.slice(2).filter(flag => ['--cursor-context', '--active-session', '--subscription-recovery', '--wsl-resubscribe'].includes(flag))
+  const flags = process.argv.slice(2).filter(flag => ['--worktree-storage', '--cursor-context', '--active-session', '--subscription-recovery', '--wsl-resubscribe'].includes(flag))
   const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...flags], { env, stdio: 'inherit', windowsHide: true })
   const timer = setTimeout(() => child.kill(), subscriptionOnly ? 120_000 : 360_000)
   try {
     const code = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', accept) })
     assert.equal(code, 0, 'Git panel check failed')
     assert.equal(JSON.parse(await readFile(join(artifacts, 'result.json'), 'utf8')).passed, true)
-    console.log(activeSession ? 'Project tools: current-session prompt delivery, session switching, no destination UI and unavailable-session guards passed.' : cursorOnly ? 'Git cursor context: native pointer, terminal Enter, preload IPC, target isolation and invalidation passed.'
+    console.log(storageOnly ? 'Git panel: on-demand worktree storage, cancellation and dismissal passed.' : activeSession ? 'Project tools: current-session prompt delivery, session switching, no destination UI and unavailable-session guards passed.' : cursorOnly ? 'Git cursor context: native pointer, terminal Enter, preload IPC, target isolation and invalidation passed.'
       : wslResubscribe ? 'Git panel: saved WSL comments and failed write feedback survive resubscription.'
       : subscriptionOnly ? 'Git panel: navigation lifecycle and subscription recovery work in Electron.'
         : 'Git panel: repositories, changes, diffs, history, trust review, add-to-prompt, live refresh, subscription recovery and teardown all work in Electron.')
@@ -181,6 +182,7 @@ if (!process.versions.electron) {
       },
       sessionActivity: () => agentBusy ? { busy: true, detail: '"Main session" is working' } : { busy: false, detail: '' },
       sessionWorktrees: () => reportedWorktrees,
+      liveSessionFolders: () => reportedWorktrees,
       confirm: async (_profileId, request) => { confirmations.push(request); return confirmAnswer },
       snapshotDirectory: copies,
       trash: async absolute => { await rename(absolute, join(bin, `${Date.now()}-${absolute.split(/[\\\\/]/).pop()}`)) },
@@ -340,8 +342,9 @@ ${point.missing}`)
 
     // 1. The panel opens on the repository with changes and lists the others.
     await until('!!document.querySelector(".git-repo-selected")', 'repositories listed')
-    if (subscriptionOnly || wslResubscribe) {
-      if (wslResubscribe) await checkWslResubscribe()
+    if (subscriptionOnly || wslResubscribe || storageOnly) {
+      if (storageOnly) await checkStorage()
+      else if (wslResubscribe) await checkWslResubscribe()
       else await checkSubscriptionRecovery()
       await service.dispose()
       await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))
@@ -1237,7 +1240,7 @@ ${point.missing}`)
     git(alpha, 'commit', '-q', '--allow-empty', '-m', 'topic work')
     service.requestRefresh(PROFILE)
     await until('[...document.querySelectorAll(".git-sync-row button")].some(element => element.innerText === "Publish\u2026")', 'a branch without an upstream offers Publish')
-    await clickByText('.git-tabs button', 'Branches')
+    await checkStorage()
     await until('document.querySelector(".git-branch-current")?.innerText.includes("no upstream")', 'topic has no upstream')
     await clickByText('.git-sync-row button', 'Publish')
     await until('!!document.querySelector(".git-publish")', 'publishing asks first')
@@ -1904,6 +1907,28 @@ ${point.missing}`)
         }
         assert.equal(attempts, success ? 2 : 1, 'one request per explicit click')
       }
+    }
+
+    async function checkStorage() {
+      const storageTree = join(realpathSync.native(directory), 'storage-preview')
+      git(alpha, 'worktree', 'add', '-q', '--detach', storageTree)
+      await writeFile(join(storageTree, '.gitignore'), 'cache/\n')
+      await mkdir(join(storageTree, 'cache'))
+      await writeFile(join(storageTree, 'cache', 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55')
+      await clickByText('.git-tabs button', 'Branches')
+      await until('!!document.querySelector(".git-worktree-storage button")', 'dirty linked checkout offers Inspect storage')
+      assert.equal(await ui('!!document.querySelector(".git-storage-report")'), false)
+      await clickByText('.git-worktree-storage button', 'Inspect storage')
+      await until('!!document.querySelector(".git-worktree-storage [role=status]")', 'inspection started')
+      await clickByText('.git-worktree-storage button', 'Cancel')
+      await until('!document.querySelector(".git-worktree-storage [role=status]")', 'cancel stopped the inspection')
+      await clickByText('.git-worktree-storage button', 'Inspect storage')
+      await until('document.querySelector(".git-storage-report")?.innerText.includes("43 B")', 'tagged folder measured on request')
+      await screenshot('storage.png')
+      await clickByText('.git-worktree-storage button', 'Dismiss')
+      await until('!document.querySelector(".git-storage-report")', 'storage snapshot dismissed')
+      git(alpha, 'worktree', 'remove', '--force', storageTree)
+      results.worktreeStorage = true
     }
 
     async function checkSubscriptionRecovery() {

@@ -2194,6 +2194,13 @@ button:disabled {
 .git-worktree-flags { color: #aab1bd; }
 .git-worktree-eligibility { grid-column: 1 / -1; color: #aab1bd; font-size: 11px; overflow-wrap: anywhere; }
 .git-worktree-pr { margin-inline-start: 6px; padding: 1px 4px; font-size: inherit; }
+.git-worktree-storage { grid-column: 1 / -1; font-size: 11px; overflow-wrap: anywhere; }
+.git-worktree-storage button { padding: 2px 6px; font-size: inherit; margin-right: 4px; }
+.git-storage-report { margin-top: 6px; color: #aab1bd; }
+.git-storage-report p { margin: 3px 0; }
+.git-storage-report > div { padding: 6px 0; border-top: 1px solid #252a33; }
+.git-storage-report strong { color: #d9e1ee; }
+.git-storage-report summary { cursor: pointer; }
 .git-worktree-remove { grid-column: 2; grid-row: 1; justify-self: end; padding: 2px 8px; font-size: 11px; }
 .git-branch-track, .git-branch-subject { color: #929baa; font-size: 11px; overflow-wrap: anywhere; }
 

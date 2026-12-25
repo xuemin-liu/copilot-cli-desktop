@@ -1,6 +1,7 @@
-import { useState, type JSX, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react'
 import { formatReviewText } from '../../main/git-review-format.js'
-import type { GitWorktreePull, GitWorktreeView } from '../../main/git-types.js'
+import { formatFileSize } from '../file-viewers.js'
+import type { GitWorktreePull, GitWorktreeView, WorktreeStorageReport } from '../../main/git-types.js'
 
 export interface WorktreeSession {
   /** Canonical worktree folder the session runs in. */
@@ -9,6 +10,7 @@ export interface WorktreeSession {
 }
 
 export interface GitWorktreeListProps {
+  storage?: { profileId: string; repoId: string }
   feedback?: ReactNode
   /** Null while loading. */
   worktrees: readonly GitWorktreeView[] | null
@@ -66,8 +68,75 @@ export function removeBlocker(worktree: GitWorktreeView, sessions: readonly Work
   return null
 }
 
+export function StorageReport({ report }: { report: WorktreeStorageReport }): JSX.Element {
+  return <div className="git-storage-report">
+    <p>Read-only snapshot of top-level folders. Sizes estimate logical file data. Disk space freed would vary. External processes cannot be ruled out.</p>
+    {report.incomplete && <p role="alert">Inspection incomplete. Some folders could not be measured.</p>}
+    {!report.candidates.length && <p>No verified cache candidates found.</p>}
+    {report.candidates.map(item => <div key={item.path}>
+      <strong><bdi>{formatReviewText(item.path)}/</bdi> · {formatFileSize(item.bytes)}</strong>
+      <p>{item.kind === 'dependencies'
+        ? 'Ignored local dependencies with an install marker. Reinstall with the project’s package manager.'
+        : 'Ignored folder marked by CACHEDIR.TAG. Verify that its tool can regenerate the contents.'}</p>
+      {item.hardLinkedBytes > 0 && <p>Includes {formatFileSize(item.hardLinkedBytes)} in hard-linked files, possibly shared.</p>}
+      {item.skippedLinks > 0 && <p>Links skipped: {item.skippedLinks}</p>}
+    </div>)}
+    {!!report.excluded.length && <details>
+      <summary>Excluded ({report.excluded.length})</summary>
+      {report.excluded.map(item => <p key={item.path}><bdi>{formatReviewText(item.path)}</bdi> — {item.reason}</p>)}
+    </details>}
+  </div>
+}
+
+interface Inspection {
+  path: string
+  request: string
+  report?: WorktreeStorageReport
+  error?: string
+}
+
+function canInspect(row: GitWorktreeView, sessions: readonly WorktreeSession[]): boolean {
+  return !row.main && !row.current && !row.bare && row.locked === null && row.prunable === null && !!row.head
+    && !sessions.some(session => samePath(session.path, row.path))
+}
+
+const rowKey = (row: GitWorktreeView): string => JSON.stringify([row.path, row.head, row.branch])
+
 /** The repository's worktrees: where each is, what it has checked out, which session uses it, and Remove for a merged, unused one. */
-export function GitWorktreeList({ worktrees, error, feedback, sessions, locked = false, onRemove, onCheckGithub }: GitWorktreeListProps): JSX.Element {
+export function GitWorktreeList({ worktrees, error, storage, feedback, sessions, locked = false, onRemove, onCheckGithub }: GitWorktreeListProps): JSX.Element {
+  const [inspection, setInspection] = useState<Inspection | null>(null)
+  const pending = useRef<{ request: string; cancel: () => void } | null>(null)
+  const clear = (): void => {
+    pending.current?.cancel()
+    pending.current = null
+    setInspection(null)
+  }
+  useEffect(() => () => {
+    pending.current?.cancel()
+    pending.current = null
+  }, [])
+  useEffect(() => {
+    if (inspection && (error || !storage || !worktrees?.some(row => rowKey(row) === inspection.path && canInspect(row, sessions)))) clear()
+  }, [worktrees, inspection, sessions, storage, error])
+  const inspect = (row: GitWorktreeView): void => {
+    if (!storage || !row.head) return
+    const { profileId, repoId } = storage
+    const request = crypto.randomUUID()
+    const current = { request, path: rowKey(row) }
+    setInspection(current)
+    pending.current = { request, cancel: () => {
+      void window.copilotDesktop.gitWorktreeStorageCancel(profileId, repoId, request).catch(() => {})
+    } }
+    const finish = (result: Inspection): void => {
+      if (pending.current?.request !== request) return
+      pending.current = null
+      setInspection(result)
+    }
+    void window.copilotDesktop.gitWorktreeStorage(profileId, repoId, request, row.path, { branch: row.branch, headOid: row.head })
+      .then(report => finish({ ...current, report }), (cause: unknown) => finish({ ...current,
+        error: cause instanceof Error ? cause.message : 'Storage inspection failed.' }))
+  }
+  const busy = !!inspection && !inspection.report && !inspection.error
   return (
     <section className="git-worktrees" aria-label="Worktrees">
       <h3 className="git-section-title">Worktrees</h3>
@@ -91,6 +160,15 @@ export function GitWorktreeList({ worktrees, error, feedback, sessions, locked =
                 {worktree.eligibility.kind === 'unverified' && worktree.eligibility.canCheckGithub && onCheckGithub
                   && <button type="button" className="git-worktree-pr" disabled={locked} onClick={() => onCheckGithub(worktree.path)}>Check GitHub</button>}
               </span>}
+              {storage && !error && canInspect(worktree, sessions) && <div className="git-worktree-storage">
+                <button type="button" disabled={locked || busy} onClick={() => inspect(worktree)}>Inspect storage</button>
+                {inspection?.path === rowKey(worktree) && <>
+                  <button type="button" onClick={clear}>{busy ? 'Cancel' : 'Dismiss'}</button>
+                  {busy && <span role="status"> Inspecting…</span>}
+                  {inspection.error && <p role="alert">{formatReviewText(inspection.error)}</p>}
+                  {inspection.report && <StorageReport report={inspection.report} />}
+                </>}
+              </div>}
               {onRemove && !worktree.main && (() => {
                 const blocker = removeBlocker(worktree, sessions)
                 return <button type="button" className="git-worktree-remove" disabled={locked || blocker !== null} aria-label={`Remove worktree ${worktree.branch ?? worktree.path}`}

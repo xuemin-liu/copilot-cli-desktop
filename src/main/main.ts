@@ -1369,6 +1369,7 @@ function gitServiceInstance(): GitService | null {
       const cwd = tab.sessionCwd ?? tab.launchWorktreePath
       return tab.workspaceProfileId === profileId && cwd ? [cwd] : []
     }),
+    storageTerminalFolders: () => projectToolService?.localTerminalFolders() ?? [],
     // A dormant CLI may have only a saved checkout path. Keep it protected even before its first restart.
     liveSessionFolders: () => tabsState.tabs.flatMap((tab) => {
       if (tab.status !== 'dormant') return tab.status !== 'completed' && tab.status !== 'crashed' ? [tab.sessionCwd ?? null] : []
@@ -12547,14 +12548,18 @@ function cleanUpSessionWorktree(tab: DesktopSessionTab): void {
     if (decision === 'keep' || (asked && !await askToRemoveWorktree(state))) return
     // The prompt can stay open a long time: a tab may have started there, or the worktree changed, since it was read.
     if (shuttingDown() || await openTabUsesFolder(folder)) return
-    const current = await inspectDesktopWorktree(folder, runGit)
-    if (!current || current.locked || current.head !== state.head || current.branch !== state.branch || current.changes !== state.changes
-      || (!asked && !removalIsSafe(current))) {
-      log(`Kept the worktree of a closed session; it changed while it was being checked: ${folder}`)
-      return
+    const remove = async (): Promise<void> => {
+      const current = await inspectDesktopWorktree(folder, runGit)
+      if (!current || current.locked || current.head !== state.head || current.branch !== state.branch || current.changes !== state.changes
+        || (!asked && !removalIsSafe(current))) {
+        log(`Kept the worktree of a closed session; it changed while it was being checked: ${folder}`)
+        return
+      }
+      const { branchDeleted } = await withLocalGitWorktreeLock(runner, current.mainPath, () => removeDesktopWorktree(current, runGit, { trash: (path) => shell.trashItem(path) }))
+      log(`Removed the worktree of a closed session${branchDeleted ? ' and its branch' : ''}: ${current.path}`)
     }
-    const { branchDeleted } = await withLocalGitWorktreeLock(runner, current.mainPath, () => removeDesktopWorktree(current, runGit, { trash: (path) => shell.trashItem(path) }))
-    log(`Removed the worktree of a closed session${branchDeleted ? ' and its branch' : ''}: ${current.path}`)
+    if (gitService) await gitService.withWorktreeRemoval(folder, remove)
+    else await remove()
   }).catch((error: unknown) => {
     log(`Could not remove the worktree of a closed session (${folder}): ${String(error)}`)
     // A rejected queue would skip every later cleanup, so a failing notification must not reject it.

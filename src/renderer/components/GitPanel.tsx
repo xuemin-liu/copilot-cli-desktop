@@ -2147,7 +2147,9 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                     newName={newBranch} commitDraft={suggestionDraft}
                     onNewNameChange={value => setBranchDrafts(current => ({ ...current, [branchDraftKey]: value }))}
                     onCreate={() => changeBranch('create', newBranch.trim())} onSwitch={name => changeBranch('switch', name)} />
-                  {!wsl && <GitWorktreeList feedback={feedbackAt('worktree')} worktrees={worktrees && worktrees.repoId === repo.id ? worktrees.items : null} error={worktreeError?.repoId === repoId ? worktreeError.message : null} sessions={worktreeSessions}
+                  {wsl && <p className="git-note">Worktree storage inspection and cache cleanup are unavailable in WSL.</p>}
+                  {!wsl && <GitWorktreeList key={JSON.stringify([profileId, repo.id])} {...(active ? { storage: { profileId, repoId: repo.id } } : {})}
+                    feedback={feedbackAt('worktree')} worktrees={worktrees && worktrees.repoId === repo.id ? worktrees.items : null} error={worktreeError?.repoId === repoId ? worktreeError.message : null} sessions={worktreeSessions}
                     locked={writesLocked} onRemove={removeWorktree}
                     onCheckGithub={path => setWorktreePriority({ repoId: repo.id, path, request: crypto.randomUUID() })} />}
                 </>
