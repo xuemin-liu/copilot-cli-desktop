@@ -183,14 +183,22 @@ export function activateTab(state: TabsState, tabId: string): TabsState {
   return {
     ...state,
     activeTabId: tabId,
-    tabs: state.tabs.map((tab) => (tab.id === tabId ? { ...tab, lastActivityAt: Date.now() } : tab)),
+    // Restoring the selected WSL tab only displays it. No conversation has resumed yet.
+    tabs: state.tabs.map(tab => tab.id !== tabId || (tab.wslDistro && tab.status === 'dormant')
+      ? tab : { ...tab, lastActivityAt: Date.now() }),
   }
+}
+
+// WSL Continue ranks conversation activity. Process transitions and ID discovery (including a final
+// scan at shutdown) are bookkeeping, even when a launch fails or several tabs stop in succession.
+function lifecycleTimestamp(tab: DesktopSessionTab): number {
+  return tab.wslDistro ? tab.lastActivityAt : Date.now()
 }
 
 export function setTabStatus(state: TabsState, tabId: string, status: SessionLifecycleStatus): TabsState {
   return {
     ...state,
-    tabs: state.tabs.map((tab) => (tab.id === tabId ? { ...tab, status, lastActivityAt: Date.now() } : tab)),
+    tabs: state.tabs.map((tab) => (tab.id === tabId ? { ...tab, status, lastActivityAt: lifecycleTimestamp(tab) } : tab)),
   }
 }
 
@@ -204,7 +212,7 @@ export function setTabProcessId(state: TabsState, tabId: string, processId: numb
 export function setTabSessionId(state: TabsState, tabId: string, lastSessionId: string | null): TabsState {
   return {
     ...state,
-    tabs: state.tabs.map((tab) => (tab.id === tabId ? { ...tab, lastSessionId, lastActivityAt: Date.now() } : tab)),
+    tabs: state.tabs.map((tab) => (tab.id === tabId ? { ...tab, lastSessionId, lastActivityAt: lifecycleTimestamp(tab) } : tab)),
   }
 }
 

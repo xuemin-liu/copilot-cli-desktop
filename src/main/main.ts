@@ -4200,7 +4200,8 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
     if (otherInput?.session === session) otherInput.trust.noteOutput(chunk)
     const sequence = (sessionOutputSequences.get(id) ?? 0) + 1
     sessionOutputSequences.set(id, sequence)
-    tabsState = touchTab(tabsState, id)
+    // A Linux CLI may flush terminal output while being stopped or unloaded.
+    if (!wiredTab?.wslDistro || session.acceptsInput) tabsState = touchTab(tabsState, id)
     scheduleActivityBroadcast()
     // The PTY emits the redraw before parsing its session banner, which may span several chunks.
     const draft = otherInput?.draft ?? promptDrafts.get(id)
@@ -12282,10 +12283,8 @@ async function queueSessionClose(tabId: string, options: SessionCloseOptions, ea
       }
       // Read before the tab is dropped: its worktree is cleaned up once it is gone.
       const closing = tabsState.tabs.find((tab) => tab.id === tabId)
-      // Stopping the PTY changes the tab's status timestamp. Keep the last conversation activity for Continue.
-      const catalogTab = closing?.wslDistro && closingBeforeStop ? { ...closing, lastActivityAt: closingBeforeStop.lastActivityAt } : closing
-      const catalogClose = !options.failedCatalogResume && catalogTab && isCatalogTab(catalogTab, knownReviewerSessionIds)
-        ? await closedCatalogSession(catalogTab, managed?.session.lastSessionId ?? catalogTab.lastSessionId, managed?.session.sessionCwd, copilotRoot)
+      const catalogClose = !options.failedCatalogResume && closing && isCatalogTab(closing, knownReviewerSessionIds)
+        ? await closedCatalogSession(closing, managed?.session.lastSessionId ?? closing.lastSessionId, managed?.session.sessionCwd, copilotRoot)
         : null
       const reportBrowserError = (message: string): void => { void writeAppLog(message).catch(() => {}) }
       try {

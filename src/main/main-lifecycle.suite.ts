@@ -9371,6 +9371,80 @@ test('a WSL folder can refresh deliberately but repeated passive listings never 
   assert.deepEqual(asked, ['list'])
 }))
 
+test('WSL Sessions ranks output ahead of unload, quit order and restoring the selected tab', async () => {
+  const project = createWorkspaceProfile({ name: 'Ubuntu', guid: randomUUID(), root: '/home/u/project' })
+  const filter = { text: '', workspaceId: project.id, cli: null, status: null, offset: 0 }
+  let saved = ''
+  let latest = ''
+  await fixture(async (h, directory) => {
+    h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+    h.createTestWindow()
+    const first = await h.createWslCopilot(project.id)
+    const idle = await h.createWslCopilot(project.id)
+    const selected = await h.createWslCopilot(project.id)
+    h.registerAndSaveTab(project.id)
+    const list = () => h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', filter)
+    const before = (await list()).rows.find(row => row.tabId === selected)!
+    await waitFor(() => Date.now(), now => now > before.lastActivityAt!, 'distinct output timestamp')
+    h.spawns[0]!.emitData('newer output')
+    const active = (await list()).rows.find(row => row.tabId === first)!
+    latest = active.id
+    assert.equal((await list()).latestWslId, latest)
+    await waitFor(() => Date.now(), now => now > active.lastActivityAt!, 'distinct stop timestamp')
+    await h.request('desktop:unload-tab', idle)
+    assert.equal((await list()).latestWslId, latest)
+    h.beginQuit()
+    await h.waitForQuit()
+    await h.flushConfig()
+    const config = await readDesktopConfig(join(directory, 'desktop.json'))
+    const tabs = config.profiles.find(p => p.id === project.id)!.tabs
+    assert.equal(tabs.length, 3)
+    assert.equal(tabs.find(tab => tab.active)?.catalogId, before.id)
+    assert.equal(tabs.find(tab => tab.catalogId === latest)?.lastActivityAt, active.lastActivityAt)
+    saved = JSON.stringify(config)
+  })
+  await fixture(async h => {
+    h.configure(JSON.parse(saved), EMPTY_COPILOT_CAPABILITIES)
+    h.createTestWindow()
+    await h.restoreSaved()
+    assert.equal((await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', filter)).latestWslId, latest)
+    assert.equal(h.spawns.length, 0)
+  })
+})
+
+test('WSL Sessions Continue launches the newest ID after passive selection and focuses it after failed validation', async () => fixture(async h => {
+  const project = createWorkspaceProfile({ name: 'Ubuntu', guid: randomUUID(), root: '/home/u/project' }, 'read-only')
+  project.tabs = [
+    { title: 'Older', lastSessionId: SOURCE, lastActivityAt: 1000, active: true },
+    { title: 'Newer', lastSessionId: FORK, lastActivityAt: 2000 },
+  ]
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const requests: (string | null)[] = []
+  h.stubWsl((_id, request) => {
+    assert.equal(request.op, 'launch')
+    const { session } = request as unknown as { session: import('./wsl-protocol.js').WslSession }
+    requests.push(session.id)
+    if (session.id === SOURCE) throw new Error('missing conversation')
+    return { program: '/bin/copilot', args: ['--resume=' + session.id], sessionId: session.id, warning: null, version: '1' }
+  }, path => path)
+  h.startableWsl()
+  const filter = { text: '', workspaceId: project.id, cli: null, status: null, offset: 0 }
+  const list = () => h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', filter)
+  const latest = () => h.request('desktop:continue-wsl-session', filter)
+  await h.restoreSaved()
+  const rows = (await list()).rows
+  const older = rows.find(row => row.title === 'Older')!
+  const newer = rows.find(row => row.title === 'Newer')!
+  assert.deepEqual(requests, [])
+  assert.equal((await latest()).activeTabId, newer.tabId)
+  assert.deepEqual(requests, [FORK])
+  await assert.rejects(h.request('desktop:open-desktop-session', older.id), /missing conversation/)
+  assert.equal((await list()).rows.find(row => row.id === older.id)?.lastActivityAt, 1000)
+  assert.equal((await latest()).activeTabId, newer.tabId)
+  assert.deepEqual(requests, [FORK, SOURCE])
+}))
+
 test('WSL Sessions keeps the most recently active conversation when an older tab closes', async () => fixture(async h => {
   const project = createWorkspaceProfile({ name: 'Ubuntu', guid: randomUUID(), root: '/home/u/project' })
   h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
