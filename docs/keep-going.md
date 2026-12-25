@@ -13,10 +13,16 @@ Open the ⟳ control in a Copilot session's header and choose **Start**. Choose:
   **Allow 10 more** continues it, up to 50 in all.
 - **Extra words** (optional): added to each nudge, for instance "Run the tests after each item."
 
-It works in local Copilot CLI sessions on the verified CLI version (1.0.105) whose conversation the desktop has bound. It
+It works in local and WSL Copilot CLI sessions on the verified CLI version (1.0.105) whose conversation Desktop has verified. It
 is not offered in side chats, remote sessions, temporary reviewers, other CLIs, or sessions in a review meeting, and it
 waits while automatic work is paused. If the session is idle when you start it, the first nudge goes after one wait; a
 session that has not started a conversation cannot use it.
+
+In WSL, start Copilot with shell access and finish a turn in the folder where Desktop launched the session.
+Keep only that conversation open in the CLI. Desktop checks the Linux process, conversation and folder again
+before it pastes and before it presses Enter. If you switch conversations, change folders or stop the distribution,
+check the prompt for unsent text. Reopen the original conversation and turn Keep going on again when ready.
+Desktop never starts a stopped distribution to send a nudge.
 
 ## What is sent
 

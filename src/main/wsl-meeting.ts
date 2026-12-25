@@ -198,12 +198,15 @@ export class WslMeeting implements WslRelayEndpoint {
     }
     const { seat, consent } = this.starting
     if (this.mailbox.startRunning(seat.id)) return refuse('A start is pending. Repeat the same command to finish.')
+    // A manual host may take time to answer an active question. Only bound the wait between retries.
+    if (!consent) this.starting.expires = Infinity
     const result = await handleGuestRequest(this.mailbox, this.hostDeps(signal, value), seat, 'start', { topic, text, coWork,
       ...(value.localReview ? { localReview: value.localReview } : { changes }) }, signal)
     if (this.starting?.seat !== seat) return refuse('This start was superseded.')
     if (!result.ok || !seat.meetingId) {
       const changed = reviewers && (consent?.current() === false || this.host.reviewersCurrent?.(value) === false)
-      if (consent && (!result.retryStart || changed || signal.aborted || Date.now() >= this.starting.expires)) this.abandonStart()
+      if (!result.retryStart || changed || signal.aborted || Date.now() >= this.starting.expires) this.abandonStart()
+      else if (!consent) this.starting.expires = Date.now() + REVIEW_START_MS
       if (changed) return refuse('The request or reviewer settings changed. Ask again in a new message.')
       return { ok: result.ok, message: result.message }
     }
@@ -223,12 +226,22 @@ export class WslMeeting implements WslRelayEndpoint {
     return result
   }
 
+  private requesting = 0
+  get meetingActive(): boolean {
+    return this.requesting > 0 || (!!this.starting && Date.now() < this.starting.expires) || this.seat?.closed === null
+  }
+
   async request(value: unknown, signal: AbortSignal): Promise<WslMeetingResponse> {
+    this.requesting++
+    try { return await this.dispatch(value, signal) } finally { this.requesting-- }
+  }
+
+  private async dispatch(value: unknown, signal: AbortSignal): Promise<WslMeetingResponse> {
     if (!validRequest(value)) return refuse('Invalid WSL meeting command.')
     const tab = this.current()
     if (!tab || this.disposed || signal.aborted) return refuse('This WSL session is no longer available. Restart the tab.')
     if (value.command === 'join' || (value.command === 'pr-reviewers' && value.action === 'start')) {
-      if (this.starting?.consent) this.abandonStart()
+      if (this.starting) this.abandonStart()
       if (this.question && Number.isFinite(this.question.expires)) this.question = undefined
     }
     if (value.command === 'pr-reviewers') {

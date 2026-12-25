@@ -125,6 +125,7 @@ export interface DesktopSessionTab {
   wslAttachmentError?: boolean
   /** Set from the owning profile, never from a saved session or renderer. */
   wslDistro?: string
+  wslPromptRecipient?: string | null
   /** Derived for renderer snapshots from the current Linux launch only. */
   wslSessionTools?: 'ready' | 'restart' | 'restricted'
   /** Derived for renderer snapshots only: whether this session has a live git-notes tool bridge. */
@@ -387,6 +388,7 @@ export interface DesktopControlTabView {
 /** Reasons the selected session cannot accept each action. Null means it can. */
 export interface DesktopSendAvailability {
   start: string | null
+  confirmation?: string
   allowMore: string | null
   schedule: string | null
 }

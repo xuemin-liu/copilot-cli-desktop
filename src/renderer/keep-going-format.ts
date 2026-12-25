@@ -5,7 +5,11 @@ import type { ScheduleEnd, ScheduleView } from '../main/workflow-schedules.js'
 
 /** Tabs that can take keep going and scheduled prompts at all: local, foreground Copilot sessions. Main checks the rest. */
 export function keepGoingAvailable(tab: DesktopSessionTab): boolean {
-  return !tab.wslDistro && !tab.cli && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer
+  return (!tab.wslDistro || tab.sessionPermissionPreset !== 'read-only') && !tab.cli && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer
+}
+
+export function scheduleRecipient(tab: DesktopSessionTab): string | null {
+  return tab.wslDistro ? tab.wslPromptRecipient ?? null : tab.lastSessionId
 }
 
 export function clockTime(at: number): string {
@@ -49,6 +53,7 @@ export function scheduleLabel(view: ScheduleView): string {
   const when = view.kind === 'once' ? 'Once' : `Every ${view.everyMinutes} min${endLabel(view.end)}`
   if (view.state === 'ended') return `${when} · ${END_REASONS[view.endReason ?? 'deleted']}${view.sent ? ` · sent ${view.sent}` : ''}`
   if (view.pending?.hold === 'missed') return `${when} · missed its time (${clockTime(view.pending.dueAt)})`
+  if (view.pending?.hold === 'receipt') return `${when} · waiting for you to check the last input in Copilot`
   if (view.pending?.hold === 'target') return `${when} · not sent: the session could not take it`
   if (view.pending) return `${when} · ${view.pending.state === 'begun' ? 'sending' : 'due, waits for the session to be idle'}`
   return `${when}${view.nextAt !== null ? ` · next ${clockTime(view.nextAt)}` : ''}${view.sent ? ` · sent ${view.sent}` : ''}`

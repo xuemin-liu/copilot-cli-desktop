@@ -18,8 +18,8 @@ export class SessionHistoryValidationError extends Error {
 export async function visitSessionHistoryLines(
   path: string,
   visit: (line: string, offset: number) => void,
-  options: { snapshotPath?: string; allowPartial?: boolean; allowEmpty?: boolean; offset?: number; limitFromOffset?: boolean; checkpoint?: (completeBytes: number) => void } = {},
-): Promise<{ completeBytes: number; size: number }> {
+  options: { snapshotPath?: string; allowPartial?: boolean; allowEmpty?: boolean; offset?: number; limitFromOffset?: boolean; livePage?: boolean; checkpoint?: (completeBytes: number) => void } = {},
+): Promise<{ completeBytes: number; size: number; more?: true }> {
   const { snapshotPath } = options
   const info = await lstat(path)
   if (!info.isFile()) throw new SessionHistoryValidationError('History must be a regular file')
@@ -32,7 +32,11 @@ export async function visitSessionHistoryLines(
     const offset = options.offset ?? 0
     if (!Number.isSafeInteger(offset) || offset < 0 || offset > size || (snapshotPath && offset)) throw new SessionHistoryValidationError('Invalid history offset')
     // A live reader with a verified pre-launch cursor can bound just the new bytes. Snapshots always start at zero.
-    const bytes = options.limitFromOffset ? size - offset : size
+    // A page can split a record. Resume at completeBytes, leaving room for
+    // even a maximum-length record and its newline on the next page.
+    const paged = options.livePage && options.allowPartial && !snapshotPath
+    const stop = paged ? Math.min(size, offset + 2 * MAX_RECORD_BYTES) : size
+    const bytes = paged || options.limitFromOffset ? stop - offset : size
     if ((!size && !options.allowEmpty) || bytes > MAX_HISTORY_BYTES) throw new SessionHistoryValidationError('History must contain saved records and be no larger than 128 MiB')
     if (offset === size && options.allowEmpty) return { completeBytes: offset, size }
     if (snapshotPath) output = await open(snapshotPath, 'wx')
@@ -47,7 +51,7 @@ export async function visitSessionHistoryLines(
     }
     // Let async iteration observe stream-close failures too. The outer
     // finally still covers failures before stream creation and is idempotent.
-    const stream = input.createReadStream({ autoClose: true, start: offset, end: size - 1, highWaterMark: 64 * 1024 })
+    const stream = input.createReadStream({ autoClose: true, start: offset, end: stop - 1, highWaterMark: 64 * 1024 })
     try {
       for await (const chunk of stream) {
         const buffer = chunk as Buffer
@@ -70,7 +74,8 @@ export async function visitSessionHistoryLines(
     } finally { stream.destroy() }
     if (!snapshotPath && !options.allowPartial && recordBytes) throw new SessionHistoryValidationError('Fork history ends with an incomplete record')
     if (output) await output.truncate(completeBytes)
-    return { completeBytes, size }
+    if (paged && bytesRead !== stop) throw new SessionHistoryValidationError('History changed while reading')
+    return stop < size ? { completeBytes, size, more: true } : { completeBytes, size }
   } finally {
     try { await output?.close() }
     finally { await input.close() }

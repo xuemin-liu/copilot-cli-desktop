@@ -12,7 +12,8 @@ import test, { type TestContext } from 'node:test'
 import { promisify } from 'node:util'
 import { copilotSessionRoot } from './session-fork.js'
 import { visitSessionHistoryLines } from './session-history.js'
-import { WslJoinLog } from './wsl-meeting-binding.js'
+import { desktopNonceLine } from './keep-going.js'
+import { LinuxMeetingBinding, WslJoinLog } from './wsl-meeting-binding.js'
 import { MAX_MEETING_REPLY_CHARS } from './meeting-messages.js'
 import { localReviewGuards, WslReviewIntent } from './wsl-review-intent.js'
 import { PromptDraft } from './session-name-sync.js'
@@ -356,6 +357,79 @@ test('only the live WSL scan can skip an oversized saved history while retaining
   assert.equal((await log.latest())?.offset, offset)
   await truncate(path, 2 * offset + 1024)
   await assert.rejects(log.latest(), /128 MiB/)
+})
+
+test('Linux desktop prompts require the launch PID, its sole lock and the exact folder', { skip: process.platform !== 'linux' }, async t => {
+  const home = await directory(t)
+  const original = process.env.COPILOT_HOME
+  process.env.COPILOT_HOME = join(home, 'isolated')
+  t.after(() => {
+    if (original === undefined) delete process.env.COPILOT_HOME
+    else process.env.COPILOT_HOME = original
+  })
+  const id = randomUUID(), launchId = randomUUID()
+  const relay = new LinuxSessionRelay(home, id, () => {}, 'copilot', undefined, launchId)
+  const folder = await relay.open()
+  t.after(() => relay.close())
+  const child = spawn('/bin/sh', ['-c', 'export COPILOT_DESKTOP_LAUNCH="$1:$$"; exec "$2" -e "console.log(1);setInterval(()=>{},1000)"', 'sh', launchId, process.execPath])
+  t.after(() => { child.kill() })
+  await once(child.stdout, 'data')
+  await writeFile(join(folder, 'pid'), String(child.pid))
+  const store = copilotSessionRoot(process.env)
+  const create = async (sessionId: string) => {
+    const dir = join(store, sessionId)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'events.jsonl'), record('session.start', {
+      sessionId, context: { cwd: home }, startTime: new Date().toISOString(), copilotVersion: '1.0.105',
+    }))
+    await writeFile(join(dir, 'inuse.' + child.pid + '.lock'), '')
+    return dir
+  }
+  const dir = await create(id)
+  const probe = () => relay.probe({ op: 'prompt-status', fresh: true })
+  const first = probe()
+  assert.equal(await probe(), 'partial', 'overlap with a slow read waits without invalidating the owner')
+  const verified = await first
+  assert.ok(verified && verified !== 'partial' && verified !== 'more')
+  assert.equal(verified.version, '1.0.105')
+  const path = join(dir, 'events.jsonl')
+  const nonce = desktopNonceLine('scheduled', '0123456789ab')
+  const recover = (nonce: string) => relay.probe({ op: 'prompt-status', recover: true, nonce })
+  await appendFile(path, record('user.message', { content: nonce, interactionId: 'abc' }))
+  const tool = Buffer.from(record('tool.execution_complete', { result: 'x'.repeat(1024 * 1024) }))
+  for (let i = 0; i < 17; i++) await appendFile(path, tool)
+  assert.equal(await recover(nonce), 'more')
+  const other = desktopNonceLine('scheduled', '9876543210ab')
+  assert.equal(await recover(other), 'more', 'a different nonce must start its own scan')
+  assert.equal(await recover(nonce), 'more')
+  const receipt = await recover(nonce)
+  assert.ok(receipt && typeof receipt === 'object' && receipt.recorded)
+  assert.equal(receipt.identity, verified.identity)
+  assert.equal(receipt.offset, (await lstat(path)).size)
+  assert.equal(await probe(), 'more', 'recovery does not advance the live cursor')
+  await mkdir(join(home, 'sub'))
+  await writeFile(join(dir, 'workspace.yaml'), 'cwd: ' + home + '/sub\n')
+  assert.equal(await probe(), null)
+  await writeFile(join(dir, 'workspace.yaml'), 'cwd: ' + home + '\n')
+  assert.ok(await probe())
+  const retained = await create(randomUUID())
+  assert.equal(await probe(), null, 'a retained conversation blocks automatic input')
+  await rm(join(retained, 'inuse.' + child.pid + '.lock'))
+
+  const restart = async (resume: boolean) => {
+    if (!resume) await rename(path, path + '.old')
+    const binding = new LinuxMeetingBinding(home, id)
+    await binding.snapshot()
+    if (resume) await appendFile(path, record('session.resume', { context: { cwd: home }, copilotVersion: '1.0.105' }))
+    else await create(id)
+    const read = () => binding.probe(child.pid!, launchId, { op: 'prompt-status', fresh: true })
+    const firstPage = await read()
+    const result = firstPage === 'more' ? await read() : firstPage
+    assert.ok(result && typeof result === 'object')
+    return result.identity
+  }
+  assert.equal(await restart(true), verified.identity)
+  assert.notEqual(await restart(false), verified.identity, 'a fresh history cannot inherit the old recipient')
 })
 
 test('Linux sh helper requires the bound caller and private socket, forwards no paths and cancels a lost poll',

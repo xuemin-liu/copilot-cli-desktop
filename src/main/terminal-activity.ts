@@ -1,10 +1,12 @@
 import headless from '@xterm/headless'
+import { UnicodeGraphemesAddon } from './copilot-unicode.js'
 import type { SessionCli } from './session-cli.js'
 import type { ScreenActivity } from './types.js'
 import { startupTrustPromptOnScreen } from './bundled-skills.js'
 import { isPassiveTerminalInput } from './session-task.js'
 
 const divider = /^[─━]{4,}$/
+const graphemes = new Intl.Segmenter()
 const interrupt = /\b(?:esc|ctrl\+c) (?:to )?(?:interrupt|stop)\b/i
 const menu = /\b(?:enter (?:to )?(?:select|confirm)|esc (?:to )?(?:cancel|back|close)|navigate · enter)\b/i
 const shortcuts = /\? for shortcuts/i
@@ -159,7 +161,7 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
 
 /** What the prompt box shows on the current screen. `text` has no whitespace, so the CLI's own line wrapping does not matter.
  * `cursorAtEnd` is false only when a visible cursor is somewhere else. */
-export type Composer = { state: 'empty' } | { state: 'text'; text: string; cursorAtEnd: boolean }
+export type Composer = { state: 'empty' } | { state: 'text'; text: string; cursorAtEnd: boolean; clipped?: true }
 
 /** Commands that only show or change something in the CLI. Everything else that starts with `/` may start a turn. */
 const LOCAL_COMMANDS = new Set(['/usage', '/clear', '/help', '/model', '/status'])
@@ -353,6 +355,9 @@ export class TerminalActivity {
     this.alternateCapacity = size.rows
     this.term = new headless.Terminal({ ...(validSize(size) ? size : { cols: 80, rows: 24 }),
       allowProposedApi: true, scrollback: 0, convertEol: false, logLevel: 'off' })
+    // ConPTY overwrites a previous divider with a space-padded row. Match
+    // Copilot's emoji widths during the repaint so no old cells survive.
+    if (cli === 'copilot') this.term.loadAddon(new UnicodeGraphemesAddon())
     try { guardParser(this.term, () => this.dispose('error')) }
     catch { this.dispose('error'); return }
     let restoringNormal = false
@@ -436,6 +441,11 @@ export class TerminalActivity {
 
   get activity(): ScreenActivity | null { return this.value }
 
+  /** The debounced activity can still describe a menu that just disappeared. */
+  get copilotApprovalVisible(): boolean {
+    return this.cli === 'copilot' && this.complete && classifyScreen('copilot', this.logicalTail()) === 'approval-needed'
+  }
+
   get diagnostic() {
     if (this.disposed) return this.disposed
     if (this.unsupported) return 'unsupported-size'
@@ -454,7 +464,88 @@ export class TerminalActivity {
 
   /** An Enter can arrive before the debounced activity update. Check the same logical lines on a complete frame. */
   get idleCopilotPrompt(): 'empty' | 'draft' | null {
-    if (this.cli !== 'copilot' || this.value !== 'idle' || !this.complete) return null
+    return this.value === 'idle' ? this.copilotFrame() : null
+  }
+
+  /** Keep the transcript, composer and current controls separate, even on
+   * narrow terminals where the sidebar hint is omitted. */
+  get copilotInputFrame() {
+    if (this.cli !== 'copilot') return null
+    const rows = this.currentRows()
+    if (!rows) return null
+    const bottom = rows.findLastIndex(row => divider.test(row.trim()))
+    const top = rows.slice(0, bottom).findLastIndex(row => divider.test(row.trim()))
+    if (top < 0 || bottom < top + 2 || !/^❯(?:\s|$)/.test(rows[top + 1]!.trimStart())) return null
+    const controls = this.logicalRows(rows, bottom + 1, rows.length).join(' ').trim().toLowerCase()
+    const body = rows.slice(top + 1, bottom)
+    body[0] = body[0]!.trimStart().replace(/^❯ ?/, '')
+    for (let i = 1; i < body.length; i++) {
+      if (!this.term.buffer.active.getLine(this.term.buffer.active.baseY + top + 1 + i)?.isWrapped) {
+        body[i] = body[i]!.replace(/^  /, '')
+      }
+    }
+    // Copilot 1.0.105 wraps text five cells short of the terminal width.
+    // Count terminal cells, including wide characters, rather than UTF-16
+    // units. Only inspect these cells when checking a multi-row paste.
+    const canWrap = (index: number, spaces: number) => {
+      const screen = this.term.buffer.active
+      const row = screen.baseY + top + index + 1
+      const current = screen.getLine(row), next = screen.getLine(row + 1)
+      if (!current || !next || !body[index]?.trim() || !body[index + 1]?.trim()) return false
+      if (next.isWrapped) return true
+      const used = this.endColumn(current) - 2
+      const available = this.term.cols - 5
+      if (!spaces) return used >= available - 1
+      let word = 0
+      for (let x = 2; x < this.term.cols; x++) {
+        const cell = next.getCell(x)
+        if (!cell || (cell.getWidth() && !cell.getChars().trim())) break
+        word++
+      }
+      return used + spaces + word >= available
+    }
+    return { empty: bottom === top + 2 && rows[top + 1]!.trim() === '❯', controls, body, canWrap,
+      outside: this.logicalRows(rows, 0, top).join('\n') }
+  }
+
+  get copilotQuestionStep(): string | null {
+    if (this.cli !== 'copilot') return null
+    const rows = this.currentRows()?.map(row => row.trim()).filter(Boolean)
+    if (!rows) return null
+    // Copilot 1.0.105 asks inside a box, without the ordinary composer.
+    // Require the bottom of the live dialog, so an example in the transcript
+    // or a quoted question above an ordinary composer is never an answer.
+    const top = rows.findLastIndex(row => /^[╭┌][─━]/.test(row))
+    if (top >= 0 && /^[╰└][─━]+[╯┘]$/.test(rows.at(-1)!)) {
+      const body = rows.slice(top + 1, -1)
+      if (body.every(row => /^[│┃].*[│┃]$/.test(row))) {
+        const lines = body.map(row => row.slice(1, -1).trim()).filter(line => line && !/^[─━]+$/.test(line))
+        const title = rows[top]!.slice(1, -1).replace(/[─━]/g, '').trim() || lines.shift()
+        if (title === 'Question' && lines.length >= 2) {
+          const question = lines[0]!
+          // The hints wrap inside the border. "Other" keeps the selection
+          // controls in front of the multiline editor's submit hints.
+          const hint = lines.slice(1).join(' ').toLowerCase()
+          if (/(?:^| )↑\/↓ to select · enter to confirm · esc to cancel$/.test(hint)) return 'choices:' + question
+          if (/(?:^| )enter to add new line · ctrl\+enter to submit(?: · ctrl\+s to submit \(fallback\))?(?: · ctrl\+g to edit in editor)?(?: · esc to cancel)?$/.test(hint)) return 'text:' + question
+        }
+      }
+    }
+    const controls = this.copilotInputFrame?.controls
+    if (!controls) return null
+    const match = /^(?:[↑↓/]+ (?:to )?navigate · )?enter (?:to )?(select|confirm|submit) · esc (?:to )?(?:cancel|back|close)$/.exec(controls)
+    return match?.[1] ?? null
+  }
+
+  /** The caller verified that this Enter did not start a turn and a new frame has settled. */
+  confirmEmptyCopilotPrompt(): void {
+    if (!this.submitted || this.timer || this.copilotFrame() !== 'empty') return
+    this.submitted = false
+    this.publish('idle')
+  }
+
+  private copilotFrame(): 'empty' | 'draft' | null {
+    if (this.cli !== 'copilot' || !this.complete) return null
     const lines = this.logicalTail().map(row => row.trim())
     if (classifyScreen('copilot', lines) !== 'idle') return null
     const bottom = lines.findLastIndex(line => divider.test(line))
@@ -466,7 +557,15 @@ export class TerminalActivity {
    * frame shows a box with nothing else holding the keys (a turn, an approval, a menu, a trust screen). After an Enter it stays
    * null until a turn has been seen, because the old box can be drawn again first; only a known local command is let through.
    */
-  get composer(): Composer | null {
+  get composer(): Composer | null { return this.readComposer(false) }
+
+  /** WSL automatic sends check the Linux log and current Copilot controls
+   * at both stages. The empty prompt's cursor can still be in the footer. */
+  get wslPasteComposer(): Composer | null {
+    return this.cli === 'copilot' && this.value === 'idle' ? this.readComposer(true) : null
+  }
+
+  private readComposer(wslPaste: boolean): Composer | null {
     if (this.submitted && !(this.localCommand && this.drawnSinceEnter)) return null
     if (this.value === 'working' || this.value === 'approval-needed') return null
     const rows = this.currentRows()
@@ -481,14 +580,20 @@ export class TerminalActivity {
     const footer = this.logicalRows(rows, bottom + 1, rows.length)
     // The badge above is up to 80 ms old and reads whole rows only. Details and queued input can stand between a progress row and
     // the box, so look everywhere: taking old text for a running turn only means that the person presses Enter.
-    if (showsRunningTurn(transcript) || showsRunningTurn(footer) || (this.cli === 'codex' && above.slice(-3).some(hasCodexInterrupt))) return null
+    // Copilot can quote interrupt instructions or elapsed times in an answer.
+    // Under the WSL log guard, keep actual progress controls above the box
+    // blocking without interpreting all transcript prose as live progress.
+    const progress = wslPaste
+      ? above.some(row => clippedInterrupt.test(row.trim()) || /(?:esc|ctrl\+c) (?:to )?(?:interrupt|stop)\)?$/i.test(row.trim()))
+      : showsRunningTurn(transcript)
+    if (progress || showsRunningTurn(footer) || (this.cli === 'codex' && above.slice(-3).some(hasCodexInterrupt))) return null
     const controls = (below: string[]) => classifyScreen(this.cli, [...above, rows[top]!, rows[top + 1]![0]!, rows[bottom]!, ...below])
     const idle = controls(footer) === 'idle'
 
     const screen = this.term.buffer.active
     const first = rows[top + 1]!.slice(1).trim()
     if (bottom === top + 2 && !overflowRow.test(first) && this.placeholderOnly(top + 1)) {
-      return idle && (this.cursorHidden || (screen.cursorY === top + 1 && screen.cursorX === 2)) ? { state: 'empty' } : null
+      return idle && (wslPaste || this.cursorHidden || (screen.cursorY === top + 1 && screen.cursorX === 2)) ? { state: 'empty' } : null
     }
 
     // With a paste in the box, Claude replaces its hints and Codex drops its footer.
@@ -499,11 +604,47 @@ export class TerminalActivity {
     body[0] = ' ' + body[0]!.slice(1)
     const last = body.findLastIndex(row => row.trim())
     if (last < 0) return null
+    const lastRow = top + 1 + last
+    const line = screen.getLine(screen.baseY + lastRow)
     return {
       state: 'text',
+      // Copilot 1.0.105 shows only the tail at its height limit, without
+      // the overflow indicator that Antigravity uses.
+      ...(this.cli === 'copilot' && body.length === Math.max(3, Math.floor((this.term.rows - 4) / 2))
+        ? { clipped: true as const } : {}),
       text: body.slice(overflowRow.test(first) ? 1 : 0).join('').replace(/\s+/g, ''),
-      cursorAtEnd: this.cursorHidden || (screen.cursorY === top + 1 + last && screen.cursorX >= body[last]!.trimEnd().length),
+      cursorAtEnd: this.cursorHidden || (screen.cursorY === lastRow && !!line && screen.cursorX >= this.endColumn(line)),
     }
+  }
+
+  /** The cursor and wrapping both use terminal columns, including wide and combined glyphs. */
+  private endColumn(line: headless.IBufferLine): number {
+    for (let x = line.length - 1; x >= 0; x--) {
+      const cell = line.getCell(x)
+      if (!cell?.getChars().trim()) continue
+      const end = x + cell.getWidth()
+      if (this.cli !== 'copilot') return end
+      // Copilot counts an Indic conjunct as one grapheme. The add-on's
+      // Unicode 15 tables can still split it across several narrow cells.
+      const text = line.translateToString(true, 0, end)
+      if (!/\p{M}/u.test(text)) return end
+      let column = 0, offset = 0, width = 0
+      for (const { segment } of graphemes.segment(text)) {
+        let span = 0
+        const next = offset + segment.length
+        while (column < end && offset < next) {
+          const part = line.getCell(column)
+          if (!part?.getChars()) return end
+          span = Math.max(span, part.getWidth())
+          offset += part.getChars().length
+          column += Math.max(1, part.getWidth())
+        }
+        if (offset !== next) return end
+        width += span
+      }
+      return column === end ? width : end
+    }
+    return 0
   }
 
   /** Whether the prompt row holds nothing but the CLI's own hint, told apart from typed text by its colour. */
@@ -863,7 +1004,10 @@ export class TerminalActivity {
   private logicalTail(): string[] {
     const screen = this.term.buffer.active
     const rows: string[] = []
-    for (let i = screen.baseY + this.term.rows - 1; i >= screen.baseY && rows.length < 15; i--) {
+    // The Copilot composer can occupy half a tall terminal. Its top border
+    // and the status just above it must survive classification.
+    const limit = this.cli === 'copilot' ? this.term.rows : 15
+    for (let i = screen.baseY + this.term.rows - 1; i >= screen.baseY && rows.length < limit; i--) {
       const line = screen.getLine(i)
       if (!line) break
       let text = line.translateToString(true)

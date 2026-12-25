@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { join } from 'node:path'
 import { killWindowsProcessTree } from './process-tree.js'
-import { detectApprovalPrompt, extractSessionId } from './approval-heuristic.js'
+import { approvalOutsideIdleComposer, detectApprovalPrompt, extractSessionId } from './approval-heuristic.js'
 import { copilotSessionRoot } from './session-fork.js'
 import { SessionPermissionMonitor, readSessionLogBoundary, statSessionLog } from './session-permission-monitor.js'
 import { isValidSessionId } from './session-id.js'
@@ -143,6 +143,7 @@ export class PtySession extends EventEmitter {
 
   private screen?: TerminalActivity
   get screenActivity() { return this.screen?.activity ?? null }
+  get currentScreenRows(): string[] | null { return this.screen?.currentRows() ?? null }
   get screenDiagnostic() {
     if (this.screen) return `activity=${this.screen.diagnostic}` as const
     if (this.composerScreen) return `composer=${this.composerScreen.diagnostic}` as const
@@ -150,6 +151,38 @@ export class PtySession extends EventEmitter {
   }
 
   get idleCopilotPrompt() { return this.screen?.idleCopilotPrompt ?? null }
+  get wslPasteComposer() { return this.screen?.wslPasteComposer ?? null }
+  get copilotApprovalVisible() { return this.screen?.copilotApprovalVisible === true }
+  get copilotQuestionStep() { return this.screen?.copilotQuestionStep ?? null }
+  get copilotInputFrame() { return this.screen?.copilotInputFrame ?? null }
+  get copilotApprovalOutsidePrompt(): boolean {
+    const frame = this.copilotInputFrame
+    return !!frame && approvalOutsideIdleComposer(frame.outside, frame.controls)
+  }
+  /** A verified paste can repaint the transcript as well as the draft. */
+  clearEchoApproval(): boolean {
+    if (this.statusValue !== 'approval-needed' || this.screenActivity !== 'idle') return false
+    const frame = this.copilotInputFrame
+    if (!frame || !detectApprovalPrompt([...frame.body, frame.outside].join('\n'))
+      || approvalOutsideIdleComposer(frame.outside, frame.controls)) return false
+    this.heuristicBuffer = ''
+    this.setStatus('running')
+    return true
+  }
+  /** Called only after a fresh idle Linux log read over a quiet screen. */
+  clearStaleApproval(confirmedReceipt = false): boolean {
+    if (this.statusValue !== 'approval-needed') return false
+    const frame = this.copilotInputFrame
+    if (!frame?.empty || approvalOutsideIdleComposer(frame.outside, frame.controls)) return false
+    // A fast reply can skip the sampled working frame. Retire the Enter
+    // only after excluding an actual approval and verifying its receipt.
+    if (confirmedReceipt) this.confirmEmptyCopilotPrompt()
+    if (this.idleCopilotPrompt !== 'empty') return false
+    this.heuristicBuffer = ''
+    this.setStatus('running')
+    return true
+  }
+  confirmEmptyCopilotPrompt(): void { this.screen?.confirmEmptyCopilotPrompt() }
 
   /** Host Copilot's screen, read only to check its prompt box. Its status comes from the event log, never from here. */
   private composerScreen: TerminalActivity | undefined

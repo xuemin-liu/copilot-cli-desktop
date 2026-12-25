@@ -4,6 +4,16 @@ import { cp, readFile, rm, writeFile } from 'node:fs/promises'
 
 // Keep local builds debuggable. Packaged windows use React's production build.
 const release = process.argv.includes('--release')
+// xterm's grapheme add-on reads its trie header at byte zero, ignoring
+// Buffer.byteOffset. Electron can put it partway into a shared pool.
+// Select the add-on's own atob + standalone Uint8Array path in this bundle.
+await esbuild.build({
+  entryPoints: ['@xterm/addon-unicode-graphemes'],
+  outfile: 'dist/src/main/copilot-unicode.js',
+  bundle: true, platform: 'browser', format: 'esm', target: 'node24',
+  define: { Buffer: 'undefined' }, minify: release, logLevel: 'info',
+})
+
 // The Linux side runs from the app's bytes over wsl.exe stdin, without a project install or guest files.
 for (const name of ['wsl-worker', 'wsl-tool-helper']) {
   await esbuild.build({
