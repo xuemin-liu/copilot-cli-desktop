@@ -2388,8 +2388,10 @@ async function sendLinuxFollowup(controller:WorkflowFollowups,delivery:{id:strin
   const id=tab.id, draft=promptDrafts.get(id), journal=deliveryJournal, store=workflows()
   if (!grant.owner || !draft || !store || !journal || !followupReady(grant)) return 'busy'
   const recipient=desktopRecipient(tab)
+  const relay=promptRelay(tab)
+  if (!relay || !recipient) return 'busy'
   const current=()=>controller.authorized(grant) && !!linuxTabProfile(tab,session) && !meetingHub.meetingOf(id)
-    && !!recipient && desktopRecipient(tab)===recipient && !workflowDestinationBlocked(recipient)
+    && promptRelay(tab)===relay && desktopRecipient(tab)===recipient && !workflowDestinationBlocked(recipient)
     && store.active(grant.sessionId)?.id===grant.taskId && !inputTransitionPending(id)
   const verify=async()=>{
     const fresh=await controller.linuxPullMetadata(grant)
@@ -2399,6 +2401,8 @@ async function sendLinuxFollowup(controller:WorkflowFollowups,delivery:{id:strin
   }
   const proof=await verify()
   if (proof.activity!=='idle' || !current() || !followupReady(grant)) return 'busy'
+  const initial=await relay.probe({fresh:true})
+  if (!initial?.idle || initial.userMessages===undefined || !current() || !followupReady(grant)) return 'busy'
   const paste=taskPasteSequence(delivery.text)
   if (!journal.begin(delivery.id,current)) return 'busy'
   const held:string[]=[]
@@ -2418,15 +2422,21 @@ async function sendLinuxFollowup(controller:WorkflowFollowups,delivery:{id:strin
       await new Promise(resolve=>setTimeout(resolve,100))
     }
     const beforeEnter=await verify()
+    const status=await relay.probe({fresh:true})
     const run=automaticTurns.get(id)
     if (run?.deliveryId!==delivery.id || run.stopping || !current() || heldInput.get(id)!==held
       || beforeEnter.owner!==proof.owner || beforeEnter.offset!==proof.offset || beforeEnter.activity!=='idle'
-      || !wslPromptReady(id,session,'enter') || !wslPasteLanded(session,delivery.text))
+      || !status?.idle || status.offset!==initial.offset || status.userMessages!==initial.userMessages
+      || !wslPasteReadyToEnter(id,session,delivery.text,draft))
       throw new Error('Linux prompt changed before submission.')
+    const output=sessionOutputSequences.get(id)??0
     session.write('\r')
     submitted=true
     draft.note('\r')
     draft.commandOpensNoDialog()
+    // Reserve this Enter before replaying keys. The next question may arrive
+    // before the Linux history shows the follow-up, so it needs a separate receipt.
+    reserveWslReceipt(draft,relay,recipient,output,status.userMessages)
     void watchLinuxPrompt(id,session,delivery.id,proof.offset,proof.owner)
     return 'sent'
   } catch(error) {
@@ -2436,7 +2446,7 @@ async function sendLinuxFollowup(controller:WorkflowFollowups,delivery:{id:strin
     const owned=heldInput.get(id)===held
     if (owned) heldInput.delete(id)
     const replay=owned && submitted && linuxTabProfile(tab,session) && automaticTurns.get(id)?.deliveryId===delivery.id
-    if (held.length || !submitted) void releaseLinuxTyping(held,replay ? input=>{draft.note(input);session.write(input)} : undefined)
+    if (held.length || !submitted) void releaseLinuxTyping(held,replay ? input=>{notePromptInput(id,input);quoteTrust.get(session)?.noteInput(input);session.write(input)} : undefined)
       .catch(()=>{ workflowNotice='Could not copy the unsent typing. Check the Linux prompt.';broadcastState() })
   }
 }
@@ -7382,6 +7392,14 @@ function wslPasteLanded(session: PtySession, text: string): boolean {
     && pasteLanded(session.wslPasteComposer, text, { requireClipEvidence: true, visibleRows: frame.body, canWrap: frame.canWrap })
 }
 
+/** A quoted question in a verified paste can trip the approval detector.
+ * Never clear an approval displayed outside the composer. */
+function wslPasteReadyToEnter(tabId: string, session: PtySession, text: string, draft: PromptDraft): boolean {
+  if (!wslPasteLanded(session, text)) return false
+  if (session.clearEchoApproval()) draft.approvalEnded()
+  return wslPromptReady(tabId, session, 'enter') && wslPasteLanded(session, text)
+}
+
 /** Hold keys across the asynchronous second Linux check. Never send even a clear to an unverified recipient. */
 function pasteWslPrompt(tabId: string, session: PtySession, relay: WslPromptRelay, offset: number,
   text: string, hooks: { beforePaste(): boolean; beforeEnter(): boolean; aborted(): void }): SessionTaskSend {
@@ -7400,10 +7418,9 @@ function pasteWslPrompt(tabId: string, session: PtySession, relay: WslPromptRela
   const settle = async (): Promise<void> => {
     const result = holding() && await relay.probe({ nonce: promptFirstLine(text), fresh: true })
     const current = tabsState.tabs.find(tab => tab.id === tabId)
-    if (holding() && landed() && session.clearEchoApproval()) draft.approvalEnded()
     if (!result || !holding() || !current || promptRelay(current) !== relay || !relay.connected
       || !result.idle || result.offset !== offset || result.recorded || result.takeover
-      || !wslPromptReady(tabId, session, 'enter') || !landed()) {
+      || !wslPasteReadyToEnter(tabId, session, text, draft)) {
       if (holding()) cancelHeldInput(tabId)
       hooks.aborted()
       return

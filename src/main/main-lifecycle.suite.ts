@@ -1070,7 +1070,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             await relay.probe({fresh:true})
             const task=workflows().submitted(tab.lastSessionId,tab.workspaceProfileId,'inspect',{...taskContext(tab),origin:'automation'})
             const grant={id:randomUUID(),taskId:task.id,projectId:task.projectId,sessionId:tab.lastSessionId,owner:'a'.repeat(64)}
-            const text='Continue the existing task\\nReview the last comment'
+            const question=scenario==='quoted'||scenario==='approval'
+            const text='Continue the existing task\\n'+(question?'The dialog says "Do you want to continue?"':'Review the last comment')
             const make=(sessionId,source)=>deliveryJournal.enqueue({sessionId,source,scope:randomUUID(),revision:'a'.repeat(64),text})
             const hold=item=>{
               deliveryJournal.begin(item.id,()=>true)
@@ -1086,19 +1087,21 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             Object.defineProperties(session,{
               bracketedPaste:{get:()=>true},screenActivity:{get:()=>'idle'},
               idleCopilotPrompt:{get:()=>echo?'draft':'empty'},
-              copilotInputFrame:{get:()=>echo?{body:echo.split('\\n'),empty:false,controls:'',outside:''}:null},
+              copilotInputFrame:{get:()=>echo?{body:echo.split('\\n'),empty:false,controls:'',outside:scenario==='approval'?'Allow this command?':''}:null},
               wslPasteComposer:{get:()=>echo?{state:'text',cursorAtEnd:true,text:echo.replace(/\\s+/g,'')}:{state:'empty'}}
             })
             const write=session.write.bind(session)
             session.write=data=>{
               write(data)
               if(data.includes(text.split('\\n')[0]))echo=scenario==='other'?'Unrelated unsent draft':scenario==='partial'?text.split('\\n')[0]:text
+              if(question && data.includes('Continue the existing task'))session.setStatus('approval-needed')
             }
             linuxProof=async()=>({owner:'test',offset:1,activity:'idle'})
             const pr={open:true,head:'a',base:'b'}
             let calls=0
             const controller={authorized:()=>true,linuxPullMetadata:async()=>{
               if(++calls===2 && scenario==='changed') echo='A different draft'
+              if(calls===2 && scenario==='buffered')heldInput.get(tabId).push('next question','\\r')
               return pr
             }}
             if(scenario==='handoff'){
@@ -1128,7 +1131,32 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               await relay.probe({fresh:true})
             }
             try {
-              return await sendLinuxFollowup(controller,delivery,grant,pr,tab,session)
+              const sent=await sendLinuxFollowup(controller,delivery,grant,pr,tab,session)
+              if(sent==='sent' && ['buffered','immediate','alone','refreshed'].includes(scenario)){
+                deliveryJournal.submitted(delivery.id)
+                echo=''
+                if(scenario==='refreshed'){
+                  status.userMessages=3
+                  await relay.probe({fresh:true})
+                }
+                if(scenario==='immediate'||scenario==='refreshed'){
+                  await this.request('desktop:write-tab',tabId,'next question')
+                  await this.request('desktop:write-tab',tabId,'\\r')
+                }
+                endAutomatic(tabId,true,session)
+                if(deliveryJournal.get(delivery.id).state!=='answered')throw new Error('Follow-up still active')
+                status.userMessages=3
+                await relay.probe({fresh:true})
+                const check=ready=>{
+                  if(followupReady(grant)!==ready||desktopSendQuiet(tabId,control.recipient)!==ready)
+                    throw new Error('Unexpected readiness at count '+status.userMessages+' in '+scenario)
+                }
+                check(scenario==='alone')
+                status.userMessages=4
+                await relay.probe({fresh:true})
+                check(true)
+              }
+              return sent
             } catch(error) {
               if(deliveryJournal.get(delivery.id).state!=='uncertain')throw error
               return 'uncertain'
@@ -12781,16 +12809,17 @@ test('Linux chat resolves an implicit fix on the current branch despite an activ
   assert.equal(asked.length,1)
 }))
 
-for(const scenario of ['other','partial','changed','matching','handoff','receipts'])test('Linux follow-up verifies its recipient and pasted draft, '+scenario,async()=>fixture(async(h,directory)=>{
+for(const scenario of ['other','partial','changed','matching','handoff','receipts','buffered','immediate','alone','refreshed','quoted','approval'])test('Linux follow-up verifies its recipient and pasted draft, '+scenario,async()=>fixture(async(h,directory)=>{
   const {project}=await linuxReviews(h,directory)
   const id=await h.createWslCopilot(project.id)
   const writes=h.spawns.at(-1)!.written
   const start=writes.length
-  const expected=scenario==='matching'||scenario==='handoff'||scenario==='receipts'
+  const manual=['buffered','immediate','refreshed'].includes(scenario)
+  const expected=!['other','partial','changed','approval'].includes(scenario)
   assert.equal(await h.checkLinuxDelivery(id,scenario),expected?'sent':'uncertain')
   const sent=writes.slice(start)
   assert.equal(sent.filter(data=>data.includes('Continue the existing task')).length,1)
-  assert.deepEqual(sent.filter(data=>data==='\r'||data==='\x03'),expected?['\r']:[])
+  assert.deepEqual(sent.filter(data=>data==='\r'||data==='\x03'),manual?['\r','\r']:expected?['\r']:[])
 }))
 
 test('Linux follow-up retry preserves uncertain feedback when the launch changes',async()=>fixture(async(h,directory)=>{
