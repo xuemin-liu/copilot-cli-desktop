@@ -213,23 +213,26 @@ type StopReason = 'closed' | 'output-overflow' | 'resize-overflow' | 'error'
 // The public parser API has no event for printable text or HT/HTS. Observe the
 // pinned xterm 6.0.0 input handler, including repeated characters, without
 // scanning raw bytes (which can contain split escapes and string controls).
-function observeRecovery(term: headless.Terminal, printed: () => void, setTab: () => void, moveTab: () => void): void {
+function observeRecovery(term: headless.Terminal, printed: () => void, setTab: () => void, moveTab: () => void, backspace: () => void): void {
   type Input = {
     print(data: Uint32Array, start: number, end: number): void
     tabSet(): boolean
     tab(): boolean
+    backspace(): boolean
     eraseInDisplay(params: { params: ArrayLike<number> }, selective?: boolean): boolean
   }
   const input = (term as unknown as { _core: { _inputHandler: Input } })._core._inputHandler
   const print = input.print.bind(input)
   const tabSet = input.tabSet.bind(input)
   const tab = input.tab.bind(input)
+  const bs = input.backspace.bind(input)
   input.print = (data, start, end) => {
     if (end > start) printed()
     print(data, start, end)
   }
   input.tabSet = () => { setTab(); return tabSet() }
   input.tab = () => { moveTab(); return tab() }
+  input.backspace = () => { backspace(); return bs() }
   // At the last cell ED 1 covers the entire display. xterm 6.0.0 also
   // tries to unwrap a nonexistent next line there, which can throw from
   // its asynchronous parser after a shrink. ED 2 avoids the extra lookup.
@@ -252,6 +255,9 @@ export class TerminalActivity {
   private unsupported = false
   private observingRecovery = false
   private readonly stale = new Set<headless.IBuffer['type']>()
+  // A row-by-row repaint proves visible cells only. The renderer may
+  // still have different wrap flags or hidden alternate-screen columns.
+  private readonly uncertainLayout = new Set<headless.IBuffer['type']>()
   private readonly staleCursor = new Set<headless.IBuffer['type']>()
   private readonly staleTabs = new Set<headless.IBuffer['type']>()
   private redraw: 'waiting' | 'cleared' | 'homed' = 'waiting'
@@ -287,7 +293,10 @@ export class TerminalActivity {
       this.invalidate(buffer.type)
     })
     this.term.parser.registerCsiHandler({ final: 'J' }, params => {
-      if (params[0] === 2 && this.awaitingRedraw && !this.unsupported && this.redraw !== 'homed') this.redraw = 'cleared'
+      if (params[0] === 2 && !this.unsupported) {
+        this.uncertainLayout.delete(this.term.buffer.active.type)
+        if (this.awaitingRedraw && this.redraw !== 'homed') this.redraw = 'cleared'
+      }
       return false
     })
     const home = (params: (number | number[])[]) => {
@@ -296,7 +305,10 @@ export class TerminalActivity {
         try {
           // Until home, wrapping at the bounded width can leave the cursor
           // elsewhere. Only a full display erase is independent of it.
-          if (this.redraw !== 'cleared') markUnseen(this.term)
+          if (this.redraw !== 'cleared') {
+            this.uncertainLayout.add(this.term.buffer.active.type)
+            markUnseen(this.term)
+          }
           this.redraw = 'homed'
         } catch { this.dispose('error') }
       }
@@ -499,6 +511,7 @@ export class TerminalActivity {
     this.pendingResizes++
     this.queue.push(size)
     if (!validSize(size)) this.suspend()
+    else if (this.observingRecovery && this.writing && (size.cols !== this.term.cols || size.rows !== this.term.rows)) this.publish(null)
     this.drain()
   }
 
@@ -516,6 +529,8 @@ export class TerminalActivity {
   private invalidateBuffers(): void {
     this.stale.add('normal')
     this.stale.add('alternate')
+    this.uncertainLayout.add('normal')
+    this.uncertainLayout.add('alternate')
     this.staleCursor.add('normal')
     this.staleCursor.add('alternate')
     this.redraw = 'waiting'
@@ -545,11 +560,53 @@ export class TerminalActivity {
       return false
     })
     for (const final of ['I', 'Z']) this.term.parser.registerCsiHandler({ final }, moveTab)
+    // Insertions can push text into a longer alternate line even after
+    // a full clear. A subsequent deletion can pull that text back in.
+    const shiftRight = () => {
+      if (this.term.buffer.active.type === 'alternate') this.uncertainLayout.add('alternate')
+      return false
+    }
+    const shiftLeft = () => {
+      if (this.term.buffer.active.type === 'alternate' && this.uncertainLayout.has('alternate')) this.invalidate('alternate')
+      return false
+    }
+    for (const id of [{ final: '@' }, { intermediates: ' ', final: 'A' }, { intermediates: "'", final: '}' }]) {
+      this.term.parser.registerCsiHandler(id, shiftRight)
+    }
+    for (const id of [{ final: 'P' }, { intermediates: ' ', final: '@' }, { intermediates: "'", final: '~' }]) {
+      this.term.parser.registerCsiHandler(id, shiftLeft)
+    }
     observeRecovery(this.term, () => {
+      if (this.term.modes.insertMode) shiftRight()
       // An erase after printing at an unsynchronized cursor can leave
       // just the bounded copy blank. Require another clear.
       if (this.redraw === 'cleared') this.redraw = 'waiting'
-    }, editTab, moveTab)
+    }, editTab, moveTab, () => {
+      const { type, cursorX } = this.term.buffer.active
+      if (!cursorX && this.term.modes.reverseWraparoundMode && this.uncertainLayout.has(type)) this.invalidate(type)
+    })
+  }
+
+  private beforeResize({ cols, rows }: Size): void {
+    if (!this.observingRecovery || (cols === this.term.cols && rows === this.term.rows)) return
+    for (const type of this.uncertainLayout) this.stale.add(type)
+    // ED 2 leaves scrollback intact. The renderer can pull those rows
+    // back on height growth or reflow, moving even a freshly homed cursor.
+    const normal = this.term.buffer.normal
+    if (rows > this.term.rows || cols < this.term.cols) this.stale.add('normal')
+    if (cols > this.term.cols && !this.stale.has('normal')) {
+      for (let i = 0; i < this.term.rows; i++) {
+        if (normal.getLine(normal.baseY + i)?.isWrapped) {
+          this.stale.add('normal')
+          break
+        }
+      }
+    }
+    if (cols < this.term.cols) {
+      this.uncertainLayout.add('alternate')
+      this.stale.add('alternate')
+    }
+    if (this.awaitingRedraw) this.invalidate(this.term.buffer.active.type)
   }
 
   private fullyRedrawn(): boolean {
@@ -571,6 +628,7 @@ export class TerminalActivity {
           // the newest queued resize can start a fresh observation.
           this.pendingResizes--
           if (validSize(next)) {
+            this.beforeResize(next)
             // Reflow updates saved rows in both buffers. On an incomplete
             // screen even the coverage markers can change those positions.
             for (const type of this.stale) this.staleCursor.add(type)

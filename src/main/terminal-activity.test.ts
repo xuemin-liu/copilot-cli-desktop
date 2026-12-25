@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
+import headless from '@xterm/headless'
 import { classifyScreen, TerminalActivity, type Composer } from './terminal-activity.js'
 import type { ScreenActivity } from './types.js'
 
@@ -305,6 +306,106 @@ test('a narrower alternate screen recovers from a ConPTY erase-to-end repaint', 
   await expectState(screen, 'idle')
   assert.deepEqual(screen.currentRows()?.slice(0, 4), rows)
   assert.deepEqual(screen.composer, { state: 'empty' })
+})
+
+// Replay the same stream at the actual PTY dimensions, including the
+// renderer's scrollback. The observer deliberately bounds both resources.
+function pairedScreens(t: test.TestContext, cols = 80) {
+  const size = { cols, rows: 24 }
+  const screen = new TerminalActivity('codex', size, () => {})
+  const reference = new headless.Terminal({ ...size, allowProposedApi: true, scrollback: 1000 })
+  t.after(() => { screen.dispose(); reference.dispose() })
+  const resize = (cols: number, rows = 24) => {
+    screen.resize({ cols, rows })
+    reference.resize(cols, rows)
+  }
+  const write = async (data: string) => {
+    screen.output(data)
+    await new Promise<void>(done => reference.write(data, done))
+  }
+  const checkProgress = async (row: number) => {
+    const buffer = reference.buffer.active
+    assert.ok(buffer.getLine(buffer.baseY + row - 1)?.translateToString(true).includes(working))
+    await delay(150)
+    unavailable(screen)
+    await write(redraw + ready)
+    await expectState(screen, 'idle')
+  }
+  return { screen, resize, write, checkProgress }
+}
+
+const emptyBox = box('›', '? for shortcuts')
+for (const cols of [80, 200]) {
+  for (const action of ['widen', 'delete']) {
+    test('alternate repaint at ' + cols + ' columns cannot certify hidden cells on ' + action, async t => {
+      const { screen, resize, write, checkProgress } = pairedScreens(t, 200)
+      await write('\x1b[?1049h')
+      resize(600)
+      await write('\x1b[1;' + (cols + 1) + 'H' + working)
+      resize(cols)
+      await write('\x1b[H' + Array.from({ length: 24 }, (_, i) =>
+        (emptyBox[i - 1] ?? '') + '\x1b[K').join('\r\n') + '\x1b[3;3H')
+      await expectState(screen, 'idle')
+      assert.deepEqual(screen.composer, { state: 'empty' })
+      if (action === 'widen') resize(cols + 40)
+      else await write('\x1b[H\x1b[' + cols + 'P')
+      await write('\x1b[3;3H')
+      await checkProgress(1)
+    })
+  }
+}
+
+for (const action of ['reflow', 'reverse wrap', 'progress after reflow']) {
+  test('a visible repaint leaves wrap flags uncertain on ' + action, async t => {
+    const { screen, resize, write, checkProgress } = pairedScreens(t)
+    resize(80, 257)
+    await write('\x1b[H' + 'x'.repeat(81))
+    resize(80)
+    const prompt = emptyBox.join('\r\n')
+    if (action === 'progress after reflow') {
+      await write('\x1b[H\x1b[K\x1b[2;1Hnote\x1b[K\x1b[3;1H\x1b[J\x1b[10;1H' + prompt + '\x1b[11;3H')
+      await expectState(screen, 'idle')
+      resize(120)
+      await write('\x1b[5A\r' + working + '\x1b[6;1H\x1b[J\x1b[7;1H' + prompt + '\x1b[8;3H')
+      await checkProgress(5)
+    } else {
+      await write('\x1b[H\x1b[K\x1b[2;1H' + working + '\x1b[K\x1b[3;1H\x1b[J' + prompt + '\x1b[4;3H')
+      await expectState(screen, 'working')
+      if (action === 'reflow') resize(120)
+      else await write('\x1b[?45h\x1b[2;1H\b\r' + working)
+      await write('\x1b[2;1H\x1b[J' + prompt + '\x1b[3;3H')
+      await checkProgress(1)
+    }
+  })
+}
+
+test('growing a recovered pane can restore scrollback and move the cursor even after ED 2', async t => {
+  const { screen, resize, write, checkProgress } = pairedScreens(t)
+  resize(80, 257)
+  await write('\x1b[257;1H')
+  resize(80)
+  await write(redraw + ready + '\x1b[24;1H')
+  await expectState(screen, 'idle')
+  resize(80, 30)
+  unavailable(screen)
+  await write('\x1b[5A' + working + '\x1b[19;1H\x1b[K\x1b[26;1H' + emptyBox.join('\r\n') + '\x1b[27;3H')
+  await checkProgress(25)
+})
+
+test('a full display erase synchronizes hidden cells and wraps before widening', async t => {
+  for (const mode of ['', '\x1b[?1049h']) {
+    const { screen, resize, write } = pairedScreens(t)
+    await write(mode + '\x1b[H')
+    resize(600)
+    await write('\x1b[1;81H' + working)
+    resize(80)
+    await write(redraw + emptyBox.join('\r\n') + '\x1b[2;3H')
+    await expectState(screen, 'idle')
+    resize(120)
+    await write('\x1b[2;3H')
+    await delay(150)
+    assert.deepEqual(screen.composer, { state: 'empty' })
+  }
 })
 
 test('selective erases cannot certify an unseen protected working row', async t => {
