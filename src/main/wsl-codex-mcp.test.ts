@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import test from 'node:test'
@@ -104,12 +104,9 @@ async function relayFor(t: test.TestContext, cli: 'codex' | 'claude', bundle: { 
 test('each Linux launch gets only the helper files of its CLI and permissions', linux, async t => {
   const { dir: claude } = await relayFor(t, 'claude', { terminal: false })
   const { dir: codex } = await relayFor(t, 'codex', { terminal: true })
-  const { stdout } = await promisify(execFile)('/bin/ls', ['-A', claude, codex])
-  const [first, second] = stdout.split('\n\n')
-  assert.match(first!, /browser\.sh/)
-  assert.doesNotMatch(first!, /terminal|git-notes|github/)
-  assert.match(second!, /terminal\.sh/)
-  assert.doesNotMatch(second!, /git-notes|github/)
+  const common = ['browser.md', 'browser.sh', 'helper.mjs', 'socket', 'state.json']
+  assert.deepEqual((await readdir(claude)).sort(), common)
+  assert.deepEqual((await readdir(codex)).sort(), [...common, 'terminal.md', 'terminal.sh'])
 })
 
 test('the Codex server is offered only when that Codex accepts it, and runs only the bytes of its launch', linux, async t => {

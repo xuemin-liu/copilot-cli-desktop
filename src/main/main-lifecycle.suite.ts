@@ -773,7 +773,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const tab = tabsState.tabs.find(t => t.id === tabId);
             if (!tab.wslDistro) { gitServiceInstance().repoFolder = () => folder; return; }
             wsl.repoFolder = () => folder;
-            wslToolsFor(desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId))(managedTabs.get(tabId).session);
+            wslToolsFor(desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId), tab.cli ?? 'copilot')(managedTabs.get(tabId).session);
           },
           simulateDocumentGit() {
             const state = { writing: false, writeDuringFlush: false, flushes: [] }
