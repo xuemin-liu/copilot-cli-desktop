@@ -435,6 +435,9 @@ export function readRestoredTabs(value: unknown, wslRoot?: string): RestoredTab[
           ...((cliFields.cli || (tab.cli === undefined && tab.launchWorktree === false)) && !sideChat && tab.ownsLaunchWorktree === true ? { ownsLaunchWorktree: true as const, ...(typeof tab.issueDelivery==='boolean' ? { issueDelivery: tab.issueDelivery } : {}) } : {}),
         } : {}),
       ...(wslWorktree ? { wslWorktree } : {}),
+      // Keep invalid metadata distinct from a session started in the workspace itself.
+      ...(wslRoot !== undefined && (tab.invalidWslWorktree || (tab.wslWorktree !== undefined && !wslWorktree))
+        ? { invalidWslWorktree: true as const } : {}),
       ...(tab.privateOverrides === true ? { privateOverrides: true as const } : {}),
       ...(tab.active === true ? { active: true as const } : {}),
       ...(sideChat ? {

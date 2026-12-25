@@ -24,8 +24,8 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
   const [refresh, setRefresh] = useState(0)
   // Terminal output updates desktop state frequently. Refresh for changes to the session list, not each output chunk.
   const revision = JSON.stringify([
-    desktop.tabs.map(tab => [tab.id, tab.title, tab.status, tab.workspaceProfileId, tab.lastSessionId, tab.catalogId]),
-    desktop.profiles.map(profile => [profile.id, profile.name, profile.path, profile.tabs.length]),
+    desktop.tabs.map(tab => [tab.id, tab.title, tab.status, tab.workspaceProfileId, tab.lastSessionId, tab.catalogId, tab.wslWorktree?.path]),
+    desktop.profiles.map(profile => [profile.id, profile.name, profile.path, profile.wsl, profile.tabs.length]),
   ])
   useEffect(() => {
     if (!active) return
@@ -68,10 +68,13 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
     finally { setPending(null) }
   }
 
-  const open = async (id: string): Promise<void> => {
-    setPending(id)
+  const open = async (id?: string): Promise<void> => {
+    setPending(id ?? 'latest')
     setActionError(null)
-    try { await window.copilotDesktop.openDesktopSession(id, query.collectionId) }
+    try {
+      if (id) await window.copilotDesktop.openDesktopSession(id, query.collectionId)
+      else await window.copilotDesktop.continueWslSession(query)
+    }
     catch (error) { setActionError(errorMessage(error)) }
     finally { setPending(null) }
   }
@@ -126,6 +129,12 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
         <option value="closed">Closed</option>
       </select>
     </div>
+    {page?.rows.some(row => row.wsl) && <div className="desktop-session-details">
+      {page.latestWslId && <button type="button" disabled={busy || !!editing}
+        onClick={() => void open()}>Continue most recent WSL session</button>}
+      {' '}{!query.workspaceId && 'Filter by WSL workspace to continue its most recent session. '}
+      Resume connects to the original distribution. If unavailable, open the WSL workspace to reconnect and retry.
+    </div>}
     {notice && <p className="transfer-notice" role="status">{notice}</p>}
     {(loadError || page?.archiveError || actionError) && <div className="desktop-sessions-errors">
       {loadError && <p role="alert">{loadError} <button type="button" onClick={() => setRefresh(value => value + 1)}>Retry</button></p>}
@@ -142,15 +151,16 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
         ? 'This collection is empty. Choose All sessions to add members.' : 'No matching sessions.'}</p>}
       {page && page.rows.length > 0 && <ul aria-label="Session list">
         {page.rows.map(row => {
-          const timestamp = row.closedAt ?? row.lastActivityAt
-          const action = row.status === 'closed' ? 'Resume' : 'Open'
+          const live = row.tabId && tabs.get(row.tabId)
+          const timestamp = row.wsl ? (live && live.lastActivityAt) || row.lastActivityAt || row.closedAt : row.closedAt ?? row.lastActivityAt
+          const action = row.status === 'closed' || (row.wsl && ['dormant', 'completed', 'crashed'].includes(row.status)) ? 'Resume' : 'Open'
           return <li key={row.id}>
             <div className="desktop-session-row-heading">
               <strong title={row.title}>{row.title}</strong>
               <button type="button" aria-label={`${action} ${row.title}`} disabled={busy || Boolean(row.openBlocked)}
                 title={row.openBlocked ?? undefined} onClick={() => void open(row.id)}>{action}</button>
             </div>
-            <p className="desktop-session-details">{row.workspaceName} · {sessionCliLabel(row.cli)} · <CatalogStatus row={row} tabs={tabs} />
+            <p className="desktop-session-details">{row.workspaceName}{row.wsl && ` · WSL · ${row.wsl.distro} · ${row.wsl.cwd}`} · {sessionCliLabel(row.cli)} · <CatalogStatus row={row} tabs={tabs} />
               {timestamp !== null && <> · <time dateTime={new Date(timestamp).toISOString()} title={new Date(timestamp).toLocaleString()}>{formatLastUsed(timestamp, now)}</time></>}
             </p>
             {row.openBlocked && <p className="desktop-session-details">{row.openBlocked}</p>}
@@ -164,8 +174,8 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
               <button type="button" className="desktop-session-edit" disabled={busy || !!page.archiveError}
                 aria-label={`${row.summary ? 'Edit' : 'Add'} summary for ${row.title}`}
                 onClick={() => { setEditing({ id: row.id, text: row.summary }); setActionError(null) }}>{row.summary ? 'Edit summary' : 'Add summary'}</button>
-              <button type="button" className="desktop-session-edit" disabled={busy || !!editing}
-                aria-label={`Export session ${row.title}`} onClick={() => void transfer(row.id)}>Export…</button>
+              {!row.wsl && <button type="button" className="desktop-session-edit" disabled={busy || !!editing}
+                aria-label={`Export session ${row.title}`} onClick={() => void transfer(row.id)}>Export…</button>}
               <SessionMembership {...collectionProps} id={row.id} title={row.title} />
             </>}
           </li>
