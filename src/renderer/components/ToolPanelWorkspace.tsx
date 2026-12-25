@@ -80,8 +80,7 @@ function resolveProjectPrompt(project: ProjectTools, desktop: DesktopState, visi
   const promptTarget = gitSession ? { id: gitSession.id, title: gitSession.title, cwd: (profile?.wsl ? gitSession.wslWorktree?.path : gitSession.sessionCwd) ?? profile?.wsl?.root ?? profile?.path ?? null,
     manualOnly: !!profile?.wsl && !!gitSession.cli,
     gitNotesReady: Boolean(gitSession.gitNotesReady),
-    taskBlocker: profile?.wsl ? 'Automatic tasks are unavailable for WSL sessions.'
-      : sessionTaskBlocker({ cli: gitSession.cli, status: gitSession.status, preset: gitSession.sessionPermissionPreset, sideChat: gitSession.sideChat === true, remote: gitSession.remote }) } : null
+    taskBlocker: sessionTaskBlocker({ cli: gitSession.cli, status: gitSession.status, preset: gitSession.sessionPermissionPreset, sideChat: gitSession.sideChat === true, remote: gitSession.remote }) } : null
   return { profile, sessions, launcher, prompt, promptTarget }
 }
 
@@ -375,7 +374,7 @@ function ToolLauncher({ documentPanel, tabId, profileId, folder, wsl, general, r
       }}>
         <type.icon size={16} strokeWidth={1.5} aria-hidden="true" focusable="false" />
         <strong>{type.label}</strong>
-        <span>{wsl && type.kind === 'wsl' ? 'Open a shell here in ' + wsl : wsl && type.kind === 'git' ? 'Linux changes, staging and commits' : type.description}</span>
+          <span>{wsl && type.kind === 'wsl' ? 'Open a shell here in ' + wsl : wsl && type.kind === 'git' ? 'Linux changes, commits, sync and branches' : type.description}</span>
       </button>)}</div>
     {connection === 'ssh' && <MyTerminalConnections profileId={profileId} connect={terminal => action({ type: 'add', kind: 'ssh', replaceId: tabId, terminal })} />}
     {connection && <form className="tool-connection-form" aria-label={connection === 'ssh' ? 'SSH connection' : 'WSL connection'} onSubmit={event => {

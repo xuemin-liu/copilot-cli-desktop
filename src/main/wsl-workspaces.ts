@@ -3,7 +3,7 @@ import { GIT_SUBSCRIPTION_MISSING } from './git-types.js'
 import { disconnectedWorkspace } from './wsl-process.js'
 import { GitTrustStore } from './git-trust.js'
 import type { WorkspaceProfile } from './types.js'
-import { WslClient, type WslDiscardHost } from './wsl-client.js'
+import { WslClient, type WslGitHost } from './wsl-client.js'
 import { trimLinuxPath, validDistribution, validLinuxRoot, wslKey, type WslDirectory, type WslDistribution, type WslLocation } from './wsl-location.js'
 import type { WslDiscoverySource } from './wsl-session.js'
 import { wslWorktreeChoice } from './wsl-worktree-workspace.js'
@@ -26,7 +26,7 @@ export class WslWorkspaces {
   private stopped = false
 
   constructor(private readonly options: {
-    discard: WslDiscardHost
+    gitHost: WslGitHost
     userData(): string
     profile(id: string): WorkspaceProfile | undefined
     notify(sender: number, profileId: string, event: 'changed' | 'progress' | 'disconnected', value: unknown): void
@@ -104,7 +104,7 @@ export class WslWorkspaces {
     this.closeSessions(id, target.name + '\0' + wslKey(target))
     const client: WslClient = this.createClient(id, target, {
       trust: this.trust(target),
-      discard: this.options.discard,
+      gitHost: this.options.gitHost,
       notify: (sender, event, value) => {
         if (this.projects.get(id) === client) this.options.notify(sender, id, event, value)
       },

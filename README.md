@@ -1156,7 +1156,7 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   `~/.copilot-desktop-git-discarded` in that distribution. They stay until you remove them. Discard is unavailable
   in your home folder or a folder that contains it, and when your home folder path goes through a link. Untracked
   files on a Windows drive (`/mnt/c`) cannot be discarded. The folder picker notes these limits.
-  Use the WSL terminal to sync, amend or change branches.
+  The [Git panel](docs/git-panel.md) also syncs and publishes branches, switches and creates branches, and amends unpublished commits using Linux Git.
 - **Skills** offers all nine [bundled skills](#bundled-skills-picker). Desktop installs them in the Linux CLI’s user skills
   directory when a session starts. The matching PR tools and state live under `.copilot-desktop-workflows` in
   the CLI home. Keep that home in native Linux storage. Desktop preserves edited and independently installed

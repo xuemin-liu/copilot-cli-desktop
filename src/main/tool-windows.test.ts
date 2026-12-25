@@ -16,7 +16,7 @@ test('tool window placement accepts normal bounds and keeps them reachable after
   assert.equal(readToolWindowBounds({ ...saved, height: 0 }), null)
 })
 import { GIT_HANDOFF_LIMITS, validGitHandoff, type GitHandoff } from './tool-tabs.js'
-import { gitHandoffOf, gitPanelStateKeys, withoutMergingAmends } from '../renderer/components/GitPanel.js'
+import { amendLostBy, gitHandoffOf, gitPanelStateKeys, withoutMergingAmends } from '../renderer/components/GitPanel.js'
 import type { DiffCommentBucket } from '../renderer/diff-comments.js'
 import type { GitRepoSummary } from './git-types.js'
 
@@ -205,6 +205,15 @@ test('a WSL Git panel keeps comments and late write failures when hiding release
   assert.notEqual(gitPanelStateKeys('other', [repo('repo-2', 'app')]).key('repo-2'), id)
   assert.equal(handoff(before.drafts).comments[0]?.repo, 'app')
   assert.deepEqual(handoff(after.drafts).comments, handoff(before.drafts).comments)
+  const target = { headOid: HEAD, branch: 'feature' }
+  const restored = gitHandoffOf({ repos: after.drafts, messages: { app: 'edited' }, untouched: new Map(),
+    amendRepoId: id, amendTarget: { current: target }, comments })
+  assert.deepEqual(restored.amend, { repo: 'app', ...target })
+  assert.equal(restored.messages.app, 'edited')
+  const app = { ...after.drafts[1]!, ...target }
+  assert.equal(amendLostBy(app, target), null)
+  assert.equal(amendLostBy({ ...app, headOid: 'd'.repeat(40) }, target), 'commit')
+  assert.equal(amendLostBy({ ...app, branch: 'other' }, target), 'branch')
 })
 
 test('a Git panel hands off its amend target and comments by repository path, not by its own repo ids', () => {
