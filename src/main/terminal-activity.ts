@@ -260,12 +260,15 @@ function guardParser(term: headless.Terminal, failed: () => void): void {
   }
 }
 
-// The public parser API has no event for printable text or HT/HTS. Observe the
-// pinned xterm 6.0.0 input handler, including repeated characters, without
-// scanning raw bytes (which can contain split escapes and string controls).
-function observeRecovery(term: headless.Terminal, printed: () => void, setTab: () => void, moveTab: () => void, backspace: () => void): void {
+// Observe the pinned xterm 6.0.0 input handler without scanning raw
+// bytes, which can contain split escapes and string controls. Public
+// scroll events cannot report a scroll that only the renderer made.
+function observeRecovery(term: headless.Terminal, printed: () => void, setTab: () => void,
+  moveTab: () => void, backspace: () => void, mayScroll: () => void): void {
   type Input = {
     print(data: Uint32Array, start: number, end: number): void
+    lineFeed(): boolean
+    index(): boolean
     tabSet(): boolean
     tab(): boolean
     backspace(): boolean
@@ -276,8 +279,17 @@ function observeRecovery(term: headless.Terminal, printed: () => void, setTab: (
   const tabSet = input.tabSet.bind(input)
   const tab = input.tab.bind(input)
   const bs = input.backspace.bind(input)
+  // LF, VT and FF use lineFeed. IND and NEL use index. Printing can
+  // scroll via autowrap, including when a character is repeated.
+  for (const method of ['lineFeed', 'index'] as const) {
+    const advance = input[method].bind(input)
+    input[method] = () => { mayScroll(); return advance() }
+  }
   input.print = (data, start, end) => {
-    if (end > start) printed()
+    if (end > start) {
+      mayScroll()
+      printed()
+    }
     print(data, start, end)
   }
   input.tabSet = () => { setTab(); return tabSet() }
@@ -315,6 +327,8 @@ export class TerminalActivity {
   private readonly uncertainLayout = new Set<headless.IBuffer['type']>()
   private readonly staleCursor = new Set<headless.IBuffer['type']>()
   private readonly staleTabs = new Set<headless.IBuffer['type']>()
+  // Absolute positioning aligns the cursor without proving a full repaint.
+  private cursorAligned = false
   private redraw: 'waiting' | 'cleared' | 'homed' = 'waiting'
   private pendingResizes = 0
   private idleBeforeResize = false
@@ -369,9 +383,10 @@ export class TerminalActivity {
       }
       return false
     })
-    const home = (params: (number | number[])[]) => {
-      if (!this.unsupported && this.awaitingRedraw && this.redraw !== 'homed'
-        && params.length <= 2 && params.every(p => p === 0 || p === 1)) {
+    const position = (params: (number | number[])[]) => {
+      if (this.unsupported || !this.awaitingRedraw || params.length > 2 || params.some(Array.isArray)) return false
+      this.cursorAligned = true
+      if (this.redraw !== 'homed' && params.every(p => p === 0 || p === 1)) {
         try {
           // Until home, wrapping at the bounded width can leave the cursor
           // elsewhere. Only a full display erase is independent of it.
@@ -384,7 +399,7 @@ export class TerminalActivity {
       }
       return false
     }
-    for (const final of ['H', 'f']) this.term.parser.registerCsiHandler({ final }, home)
+    for (const final of ['H', 'f']) this.term.parser.registerCsiHandler({ final }, position)
     // Home aligns only the current cursor. Restoring a position saved
     // at the wrong width can put a later erase on a different cell.
     const save = () => {
@@ -614,12 +629,14 @@ export class TerminalActivity {
     this.uncertainLayout.add('alternate')
     this.staleCursor.add('normal')
     this.staleCursor.add('alternate')
+    this.cursorAligned = false
     this.redraw = 'waiting'
     this.publish(null)
   }
 
   private invalidate(type: headless.IBuffer['type']): void {
     this.stale.add(type)
+    this.cursorAligned = false
     this.redraw = 'waiting'
     this.publish(null)
   }
@@ -692,6 +709,15 @@ export class TerminalActivity {
     }, editTab, moveTab, () => {
       const { type, cursorX } = this.term.buffer.active
       if (!cursorX && this.term.modes.reverseWraparoundMode && this.uncertainLayout.has(type)) this.invalidate(type)
+    }, () => {
+      // An alternate screen can inherit an unaligned cursor even at a
+      // supported size. Account for possible history before a later home
+      // in this same write makes the visible cursor trustworthy again.
+      const spare = this.alternateCapacity - this.ptySize.rows
+      if (spare > 0 && this.term.buffer.active.type === 'alternate'
+        && (!validSize(this.ptySize) || (this.awaitingRedraw && !this.cursorAligned))) {
+        this.unseenAlternateRows = Math.max(this.unseenAlternateRows, spare)
+      }
     })
   }
 
@@ -800,6 +826,7 @@ export class TerminalActivity {
             }
             if (!this.pendingResizes && this.awaitingRedraw) {
               this.unsupported = false
+              this.cursorAligned = false
               this.redraw = 'waiting'
             }
           }
@@ -808,12 +835,6 @@ export class TerminalActivity {
         this.writing = true
         this.term.write(next, () => {
           if (this.disposed) return
-          // The renderer can scroll without the bounded copy scrolling.
-          // Track the actual size at this write, not a later queued resize.
-          if (!validSize(this.ptySize) && this.term.buffer.active.type === 'alternate') {
-            // Multiple writes share the same spare rows in the line list.
-            this.unseenAlternateRows = Math.max(this.unseenAlternateRows, this.alternateCapacity - this.ptySize.rows)
-          }
           this.pending -= next.length
           this.writing = false
           if (next.length > this.pendingAtEnter) this.drawnSinceEnter = true

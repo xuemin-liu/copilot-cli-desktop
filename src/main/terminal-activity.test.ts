@@ -558,6 +558,24 @@ for (const recovery of ['shrink', 'partial trim', 'leave']) {
   })
 }
 
+for (const [action, data] of [['line feed', '\r\n'], ['index', '\x1bD'], ['wrap', 'x'.repeat(81)]]) {
+  test('alternate ' + action + ' before cursor alignment can scroll only the renderer', async t => {
+    const pair = pairedScreens(t)
+    const { screen, reference, resize, write } = pair
+    resize(513, 30)
+    await write('\x1b[30;1H\x1b[10A')
+    resize(80, 20)
+    // The normal cursor is on row 20 in the renderer and row 14 in the
+    // observer. The alternate buffer inherits it before the first home.
+    await write('\x1b[?1049h' + data + '\x1b[H')
+    assert.equal(reference.buffer.alternate.baseY, 1)
+    resize(80, 30)
+    await checkHiddenProgress(pair)
+    await write('\x1b[?1049l' + redraw + ready)
+    await expectState(screen, 'idle')
+  })
+}
+
 for (const [lines, cursor] of [[1, 20], [1, 24], [2, 24]] as const) {
   test('a skipped growth preserves alternate history: lines=' + lines + ', cursor=' + cursor, async t => {
     const pair = pairedScreens(t)
