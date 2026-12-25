@@ -193,8 +193,8 @@ import { checkpointGate, resolveCheckpointTarget } from './turn-checkpoint-targe
 import { GitTrustStore, scanRepoConfig } from './git-trust.js'
 import { registerGitIpc } from './git-ipc.js'
 import type { GitIpcEvent } from './git-ipc.js'
-import { GitDiffNotesService, removeWorkspaceGitDiffNotes, type GitDiffContextReport, type GitDiffNotesChangedEvent } from './git-diff-notes.js'
-import { composeNoteQuestionPrompt } from './git-prompt.js'
+import { GitDiffNotesService, removeWorkspaceGitDiffNotes, type GitDiffContextReport, type GitDiffNotesChangedEvent, type GitNotesRequestOutcome } from './git-diff-notes.js'
+import { composeAddDiffNotesPrompt, composeNoteQuestionPrompt } from './git-prompt.js'
 import type { GitDiffView, GitRepoStatusView } from './git-types.js'
 import { configureWindowsProcessWatchdogReporter } from './windows-process-watchdog.js'
 import { describeProcessExit, observeProcessFailures, ReloadBudget } from './process-diagnostics.js'
@@ -296,7 +296,9 @@ import {
   sessionTaskBlocker,
   sessionTaskDecision,
   taskPasteSequence,
+  runNotesRequestSubmit,
   runWslNoteAskSubmit,
+  type NotesRequestState,
   type SessionTaskSend,
   type WslNoteAskAutoSendState,
   type WslNoteAskEnterState,
@@ -17622,6 +17624,24 @@ function broadcastGitNotesChanged(payload: GitDiffNotesChangedEvent): void {
   }
 }
 
+function gitNotesRepo(profileId: string, senderId: number, repoId: string): { folder: string; name: string } | null {
+  const profile = desktopConfig.profiles.find(candidate => candidate.id === profileId)
+  if (profile?.wsl) {
+    const folder = wsl.repoFolder(profileId, repoId)
+    if (!folder) return null
+    const parts = folder.split('/').filter(Boolean)
+    return { folder, name: parts.at(-1) ?? profile.name }
+  }
+  const service = gitServiceInstance()
+  if (!service) return null
+  try {
+    const folder = service.repoFolder(senderId, profileId, repoId)
+    return { folder, name: basename(folder) || profile?.name || folder }
+  } catch {
+    return null
+  }
+}
+
 function gitDiffNotes(): GitDiffNotesService {
   return gitDiffNotesService ??= new GitDiffNotesService({
     userData: app.getPath('userData'),
@@ -17641,23 +17661,7 @@ function gitDiffNotes(): GitDiffNotesService {
       if (!service) throw new Error('The Git panel is not available while the app is closing')
       return service.getDiff(senderId, profileId, repoId, entryId, staged, wholeFile)
     },
-    resolveRepoFolder: async (profileId, senderId, repoId): Promise<{ folder: string; name: string } | null> => {
-      const profile = desktopConfig.profiles.find(candidate => candidate.id === profileId)
-      if (profile?.wsl) {
-        const folder = wsl.repoFolder(profileId, repoId)
-        if (!folder) return null
-        const parts = folder.split('/').filter(Boolean)
-        return { folder, name: parts.at(-1) ?? profile.name }
-      }
-      const service = gitServiceInstance()
-      if (!service) return null
-      try {
-        const folder = service.repoFolder(senderId, profileId, repoId)
-        return { folder, name: basename(folder) || profile?.name || folder }
-      } catch {
-        return null
-      }
-    },
+    resolveRepoFolder: async (profileId, senderId, repoId) => gitNotesRepo(profileId, senderId, repoId),
     onChanged: broadcastGitNotesChanged,
   })
 }
@@ -17818,6 +17822,134 @@ async function sendWslGitNoteQuestion(
   })
 }
 
+/** Type the request into the session and press Enter once its prompt box is seen holding it, on this computer or in WSL. */
+async function submitGitNotesRequest(
+  tabId: string, session: PtySession, prompt: string, isActiveOwner: () => boolean, diff: () => 'same' | 'missing' | 'different',
+): Promise<Awaited<ReturnType<typeof runNotesRequestSubmit>>> {
+  const recipientId = tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId ?? null
+  // The other CLIs' prompt boxes and trust screens are followed apart from Copilot's.
+  const input = () => {
+    const other = otherCliInput.get(tabId)
+    return tabsState.tabs.find(tab => tab.id === tabId)?.cli
+      ? other?.session === session ? { draft: other.draft, trust: other.trust } : undefined
+      : { draft: promptDrafts.get(tabId), trust: quoteTrust.get(session) }
+  }
+  const read = (): NotesRequestState => {
+    const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+    const draft = input()?.draft
+    return {
+      turnRunning: !tab?.cli && !tab?.wslDistro && session.activity !== 'idle' && session.activity !== null,
+      tabStatus: tab?.status ?? null,
+      sessionStatus: session.status,
+      acceptsInput: session.acceptsInput,
+      bracketedPaste: session.bracketedPaste,
+      activeOwner: isActiveOwner(),
+      sameRecipient: sameSessionRecipient(tabId, session, recipientId),
+      composer: session.composer,
+      trustBlocked: input()?.trust?.blocked() !== false,
+      draftEmpty: draft?.empty === true,
+      draftQuiet: draft?.quiet() === true,
+      beforeFirstEnter: draft?.beforeFirstEnter === true,
+      approvalPending: draft?.approvalPending === true,
+      awaitingConversation: draft?.awaitingConversation === true,
+      dialogOpen: !tab?.cli && sessionDialogMayBeOpen(tabId),
+      inputTransitionPending: inputTransitionPending(tabId),
+      heldInput: heldInput.has(tabId),
+      reservedTurn: hasActiveReservedTurn(tabId),
+      bridgeReady: projectTools().hasGitNotesBridge(tabId),
+    }
+  }
+  const type = (data: string): void => {
+    quoteTrust.get(session)?.noteInput(data)
+    promptDrafts.get(tabId)?.note(data, Date.now(), sessionDialogMayBeOpen(tabId))
+    noteOtherCliInput(tabId, data)
+    session.write(data)
+  }
+  const held: string[] = []
+  const holding = (): boolean => heldInput.get(tabId) === held
+  let turn: object | undefined
+  const outcome = await runNotesRequestSubmit(prompt, {
+    read,
+    diff,
+    beginHold: () => { heldInput.set(tabId, held) },
+    holding,
+    schedule: (action, delayMs) => scheduleHeldInput(held, action, delayMs),
+    writePaste: sequence => {
+      wslReviewIntents.get(session)?.invalidate()
+      noteTurn(turns => { turn = turns.preSend(tabId) })
+      writePromptPaste(tabId, session, sequence)
+    },
+    writeEnter: () => {
+      type('\r')
+      promptDrafts.get(tabId)?.commandOpensNoDialog()
+    },
+    releaseHeld: () => {
+      heldInput.delete(tabId)
+      for (const data of held) type(data)
+    },
+    discardHeld: () => cancelHeldInput(tabId, true),
+  })
+  if (outcome.result !== 'sent') noteTurn(turns => turns.sendWithheld(tabId, turn))
+  return outcome
+}
+
+const gitNotesRequests = new Set<string>()
+
+ipcMain.handle('desktop:git-notes-request', async (event, report: unknown, tabId: unknown): Promise<GitNotesRequestOutcome> => {
+  const asked = validGitDiffContext(event, report)
+  if (!isSessionTabId(tabId)) throw new Error('Invalid notes request')
+  const refused = (message: string): GitNotesRequestOutcome => ({ result: 'refused', message })
+  const tab = tabsState.tabs.find(candidate => candidate.id === tabId && candidate.workspaceProfileId === asked.profileId)
+  const session = managedTabs.get(tabId)?.session
+  if (!tab || !session?.acceptsInput || (tab.status !== 'running' && tab.status !== 'approval-needed')) {
+    return refused('The target session is no longer running in this workspace.')
+  }
+  projectTools().refreshConnections()
+  const ownerId = projectTools().gitNotesOwner(tabId, asked.profileId)
+  if (!ownerId || !projectTools().hasGitNotesBridge(tabId)) {
+    return refused('This session does not have an active Git notes bridge. Use a running local or WSL Copilot session.')
+  }
+  const detached = toolWindows.forSender(event.sender)?.kind === 'git'
+  if (detached && tab.wslDistro) return refused('Return this Git tab to the panel to send to a WSL session.')
+  if (gitNotesRequests.has(tabId)) return refused('A request for notes is already being sent to this session.')
+  const senderId = event.sender.id
+  const repo = gitNotesRepo(asked.profileId, senderId, asked.repoId)
+  if (!repo) return refused('This repository is no longer available. Rescan repositories and try again.')
+  const diff = () => gitDiffNotes().openDiffMatches(tabId, ownerId, senderId, asked)
+  if (diff() !== 'same') return refused('This session would read another open diff. Close its other Git tab, or select this file there, and try again.')
+  const prompt = composeAddDiffNotesPrompt({ repoName: repo.name, folder: repo.folder, path: asked.path, staged: asked.staged, wsl: Boolean(tab.wslDistro) })
+  if (detached) return { result: 'paste', reason: 'detached', prompt }
+  gitNotesRequests.add(tabId)
+  try {
+    const outcome = await submitGitNotesRequest(tabId, session, prompt, () => ownsActiveSession(event, tabId, asked.profileId), diff)
+    return outcome.result === 'paste' ? { ...outcome, prompt } : outcome
+  } finally { gitNotesRequests.delete(tabId) }
+})
+
+function validGitDiffContext(event: IpcMainInvokeEvent, report: unknown): GitDiffContextReport {
+  if (!report || typeof report !== 'object' || Array.isArray(report)) throw new Error('Invalid diff context')
+  const r = report as Record<string, unknown>
+  const profileId = assertGitNotesSender(event, r.profileId)
+  if (typeof r.toolTabId !== 'string' || !/^[a-f0-9-]{36}$/.test(r.toolTabId)) throw new Error('Invalid Git tab')
+  return {
+    profileId,
+    toolTabId: r.toolTabId,
+    repoId: validGitRepoId(r.repoId),
+    path: validGitFilePath(r.path),
+    staged: r.staged === true,
+    wholeFile: r.wholeFile === true,
+  }
+}
+
+/** Whether this window shows the session's terminal, as the active session of its workspace. */
+function ownsActiveSession(event: IpcMainInvokeEvent, tabId: string, profileId: string): boolean {
+  if (event.sender.isDestroyed() || toolWindows.forSender(event.sender)?.kind === 'git' || !ownsSessionTerminal(event, tabId)) return false
+  const actor = documentActor(event.sender)
+  return multipleDocuments
+    ? actor?.sessionId === tabId && actor.profileId === profileId
+    : activeWorkspaceRegularTabId() === tabId && desktopConfig.activeProfileId === profileId
+}
+
 ipcMain.handle('desktop:git-diff-context', (event, report: unknown, clearTarget?: unknown): void => {
   if (report === null) {
     if (!clearTarget || typeof clearTarget !== 'object' || Array.isArray(clearTarget)) return
@@ -17827,19 +17959,7 @@ ipcMain.handle('desktop:git-diff-context', (event, report: unknown, clearTarget?
     gitDiffNotes().reportDiffContext(event.sender.id, null, { profileId, toolTabId: target.toolTabId })
     return
   }
-  if (!report || typeof report !== 'object' || Array.isArray(report)) throw new Error('Invalid diff context')
-  const r = report as Record<string, unknown>
-  const profileId = assertGitNotesSender(event, r.profileId)
-  if (typeof r.toolTabId !== 'string' || !/^[a-f0-9-]{36}$/.test(r.toolTabId)) throw new Error('Invalid Git tab')
-  const valid: GitDiffContextReport = {
-    profileId,
-    toolTabId: r.toolTabId,
-    repoId: validGitRepoId(r.repoId),
-    path: validGitFilePath(r.path),
-    staged: r.staged === true,
-    wholeFile: r.wholeFile === true,
-  }
-  gitDiffNotes().reportDiffContext(event.sender.id, valid)
+  gitDiffNotes().reportDiffContext(event.sender.id, validGitDiffContext(event, report))
 })
 
 ipcMain.handle('desktop:git-notes-get', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, wholeFile?: unknown) => {
@@ -17940,15 +18060,7 @@ ipcMain.handle('desktop:git-notes-ask', async (event, profileId: unknown, repoId
     question,
     wsl: Boolean(liveTab.wslDistro),
   })
-  const isActiveOwner = (): boolean => {
-    if (event.sender.isDestroyed()) return false
-    if (Boolean(toolWindows.forSender(event.sender)?.kind === 'git')) return false
-    if (!ownsSessionTerminal(event, tabId)) return false
-    const actor = documentActor(event.sender)
-    return multipleDocuments
-      ? actor?.sessionId === tabId && actor.profileId === pid
-      : activeWorkspaceRegularTabId() === tabId && desktopConfig.activeProfileId === pid
-  }
+  const isActiveOwner = (): boolean => ownsActiveSession(event, tabId, pid)
   if (liveTab.wslDistro) {
     const wslOutcome = await sendWslGitNoteQuestion(
       tabId,

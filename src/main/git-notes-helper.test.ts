@@ -202,6 +202,9 @@ test('composeAddDiffNotesPrompt works without a Node process global (sandboxed r
     assert.match(prompt, /one focused note for each distinct changed hunk or logical code block/i)
     assert.match(prompt, /up to 50 notes per `add` call/i)
     assert.match(prompt, /Do NOT collapse multiple changes into a single file-wide summary note/i)
+    assert.match(prompt, /its `repoFolder` is `/)
+    // Antigravity drops other characters from a paste, which then never matches what was typed.
+    assert.match(prompt, /^[\n\x20-\x7e]+$/)
     assert.match(prompt, /side: "old"` only for deleted `old:<line>` lines/i)
   }
   assert.match(GIT_NOTES_HELPER_SH, /gsub\(\/\\\\\/, "&&"\)/)

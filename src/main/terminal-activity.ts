@@ -11,6 +11,9 @@ const shortcuts = /\? for shortcuts/i
 const codexProgress = /^[•◦●○◉◌] .{1,120}\([^)]{0,100}esc to interrupt\)(?: · .{1,120})?$/i
 const codexReducedMotion = /^(?![└›»↳] ).{1,120} \((?:\d+h )?(?:\d+m )?\d+s [•·] esc to interrupt\)(?: · .{1,120})?$/i
 const copilotModelSlug = /(?:^| )(?:auto|[a-z0-9]+(?:[-./:][a-z0-9._:/-]*[a-z0-9]|\d(?:[a-z0-9._:/-]*[a-z0-9])?))(?: \((?:none|minimal|low|medium|high|xhigh|max|fast)\))?(?: \(\d+(?:\.\d+)?x\))?$/i
+// The model at the right edge of the footer, as newer versions name it: `Claude Sonnet 5.5 · Medium`, also clipped (`· M…`).
+// Only a known family counts, so status words are never taken for a model.
+const copilotModelName = /(?:^| )(?:claude|gpt|gemini|grok|o\d)(?:(?=[^…]*\d)(?:[ -][\w.]+){0,5}(?: · (?:none|minimal|low|medium|high|xhigh|extra high|max|fast))?|(?:[ -][\w.]+){0,5}(?: ·(?: [a-z ]{0,10})?)?…)$/i
 const copilotApprovalLabels = ['manual approval', 'assisted approval', 'allow all'] as const
 const copilotClippedHintTargets = [
   '/ commands · ? help · tab next tab',
@@ -118,7 +121,9 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
     case 'claude':
       return shortcuts.test(footer) || /shift\+tab to cycle|← for agents/i.test(footer) ? 'idle' : null
     case 'antigravity':
-      return shortcuts.test(footer) || /^(?:auto|accept edits|plan) · .+/i.test(footer) ? 'idle' : null
+      return shortcuts.test(footer) || /^(?:auto|accept edits|plan) · .+/i.test(footer)
+        // A narrow pane drops the mode, and a draft drops the shortcuts hint.
+        || /^gemini [\w. -]+ · (?:minimal|low|medium|high)$/i.test(footer) ? 'idle' : null
     case 'copilot': {
       // Beside the Git panel Copilot drops `open sidebar`, clips hints (with `…` in 1.0.129+),
       // omits hints in Plan/Autopilot drafts, drops approval at <=42 cols, and cycles ○/◎/◉/● while working.
@@ -127,6 +132,14 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
       if (/^(?:← )?open sidebar · .*\/ commands · \? help/i.test(footer)
         || /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) · [\w -]+ · (?:\/ commands|@ files(?:\/sessions)? · # issues)(?: |$)/i.test(footer)) {
         return 'idle'
+      }
+      const mode = footer.replace(copilotModelName, '').trim()
+      if (mode !== footer) {
+        // Too narrow for anything but the mode and the model.
+        if (/^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot)$/i.test(mode)) return 'idle'
+        const named = /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) · ([\w -]+?)(?: ·(?: (.*))?)?$/i.exec(mode)
+        if (named && isCopilotKnownApproval(named[1]!, named[2] !== undefined)
+          && isCopilotClippedHint((named[2] ?? '').toLowerCase())) return 'idle'
       }
       const withSep = /^(?:(?:← )?open sidebar · )?(?:Interactive|Plan|Autopilot) · ([\w -]+) ·(?: (.*))?$/i.exec(footer)
       if (withSep) {
@@ -143,6 +156,15 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
   }
 }
 
+/** What the prompt box shows on the current screen. `text` has no whitespace, so the CLI's own line wrapping does not matter.
+ * `cursorAtEnd` is false only when a visible cursor is somewhere else. */
+export type Composer = { state: 'empty' } | { state: 'text'; text: string; cursorAtEnd: boolean }
+
+/** Commands that only show or change something in the CLI. Everything else that starts with `/` may start a turn. */
+const LOCAL_COMMANDS = new Set(['/usage', '/clear', '/help', '/model', '/status'])
+/** Antigravity's first row of a draft too tall for its box. */
+const overflowRow = /^↑ \d+ more lines?$/
+
 type Size = { cols: number; rows: number }
 const validSize = ({ cols, rows }: Size) => cols >= 2 && rows >= 1 && cols <= 512 && rows <= 256
 
@@ -158,12 +180,26 @@ export class TerminalActivity {
   private pasting = false
   private submitted = false
   private draft = false
+  /** The keys typed since the last Enter, while they are plain text at the end of the line; null once that is not certain. */
+  private typed: string | null = ''
+  /** The Enter that set `submitted` sent a known local command, which starts no turn. */
+  private localCommand = false
+  /** The screen was drawn again after the last Enter. */
+  private drawnSinceEnter = true
+  /** Copilot hides its cursor while the terminal is not focused, as after a click in the Git panel, and leaves it anywhere. */
+  private cursorHidden = false
   private value: ScreenActivity | null = null
 
   constructor(private readonly cli: SessionCli, size: Size, private readonly changed: () => void) {
     this.term = new headless.Terminal({ ...(validSize(size) ? size : { cols: 80, rows: 24 }),
       allowProposedApi: true, scrollback: 0, convertEol: false, logLevel: 'off' })
     if (!validSize(size)) this.dispose()
+    for (const final of ['h', 'l']) {
+      this.term.parser.registerCsiHandler({ prefix: '?', final }, params => {
+        if (params.includes(25)) this.cursorHidden = final === 'l'
+        return false
+      })
+    }
   }
 
   get activity(): ScreenActivity | null { return this.value }
@@ -177,6 +213,63 @@ export class TerminalActivity {
     const bottom = lines.findLastIndex(line => divider.test(line))
     return lines[bottom - 1] === '❯' && divider.test(lines[bottom - 2] ?? '') ? 'empty' : 'draft'
   }
+
+  /**
+   * The prompt box on the whole visible screen, for a caller that types into it and checks what arrived. Null unless a complete
+   * frame shows a box with nothing else holding the keys (a turn, an approval, a menu, a trust screen). After an Enter it stays
+   * null until a turn has been seen, because the old box can be drawn again first; only a known local command is let through.
+   */
+  get composer(): Composer | null {
+    if (this.submitted && !(this.localCommand && this.drawnSinceEnter)) return null
+    const rows = this.currentRows()
+    if (!rows) return null
+    const bottom = rows.findLastIndex(row => divider.test(row.trim()))
+    const top = bottom > 0 ? rows.slice(0, bottom).findLastIndex(row => divider.test(row.trim())) : -1
+    const glyph = { codex: /^[›»](?:\s|$)/, claude: /^❯(?:\s|$)/, antigravity: /^>(?:\s|$)/, copilot: /^❯(?:\s|$)/ }[this.cli]
+    if (top < 0 || bottom < top + 2 || !glyph.test(rows[top + 1]!)) return null
+    // The box itself can be taller than the rows `classifyScreen` reads, so it judges the controls around an empty one.
+    const above = rows.slice(0, top).filter(row => row.trim()).slice(-6)
+    const footer = rows.slice(bottom + 1).filter(row => row.trim())
+    const controls = (below: string[]) => classifyScreen(this.cli, [...above, rows[top]!, rows[top + 1]![0]!, rows[bottom]!, ...below])
+    const idle = controls(footer) === 'idle'
+
+    const screen = this.term.buffer.active
+    const first = rows[top + 1]!.slice(1).trim()
+    if (idle && bottom === top + 2 && (this.cursorHidden || (screen.cursorY === top + 1 && screen.cursorX === 2))
+      && !overflowRow.test(first) && this.placeholderOnly(top + 1)) return { state: 'empty' }
+
+    // With a paste in the box, Claude replaces its hints and Codex drops its footer.
+    const pasteFooter = this.cli === 'claude' ? /^paste again to expand$/i.test(footer.join(' ').trim())
+      : this.cli === 'codex' && footer.length === 0
+    if (!idle && !(pasteFooter && !above.slice(-3).some(row => interrupt.test(row)) && controls(['? for shortcuts']) === 'idle')) return null
+    const body = rows.slice(top + 1, bottom)
+    body[0] = ' ' + body[0]!.slice(1)
+    const last = body.findLastIndex(row => row.trim())
+    if (last < 0) return null
+    return {
+      state: 'text',
+      text: body.slice(overflowRow.test(first) ? 1 : 0).join('').replace(/\s+/g, ''),
+      cursorAtEnd: this.cursorHidden || (screen.cursorY === top + 1 + last && screen.cursorX >= body[last]!.trimEnd().length),
+    }
+  }
+
+  /** Whether the prompt row holds nothing but the CLI's own hint, told apart from typed text by its colour. */
+  private placeholderOnly(row: number): boolean {
+    const screen = this.term.buffer.active
+    const line = screen.getLine(screen.baseY + row)
+    if (!line) return false
+    for (let x = 1; x < this.term.cols; x++) {
+      const cell = line.getCell(x)
+      if (!cell?.getChars().trim()) continue
+      const hint = this.cli === 'antigravity' ? cell.isFgPalette() && cell.getFgColor() === 8
+        : this.cli !== 'copilot' && Boolean(cell.isDim())
+      if (!hint) return false
+    }
+    return true
+  }
+
+  /** A structured log says a turn is running: the Enter that `submitted` waits on has been taken. */
+  turnStarted(): void { this.submitted = false }
 
   /** Only a complete, current frame can identify the selected option in a startup dialog. */
   currentRows(): string[] | null {
@@ -194,6 +287,7 @@ export class TerminalActivity {
   input(data: string): void {
     if (this.disposed || isPassiveTerminalInput(data)) return
     for (const [key] of data.matchAll(/\x1b\[20[01]~|\x1b\r|\x1b\[[0-?]*[ -/]*[@-~]|\r|[^\x1b\r]+/g)) {
+      this.noteTyped(key)
       if (key === '\x1b[200~') this.pasting = true
       else if (key === '\x1b[201~') this.pasting = false
       else if (key === '\x1b\r') continue
@@ -204,11 +298,28 @@ export class TerminalActivity {
         // The old prompt can be echoed or repainted after Enter. Wait for
         // actual turn controls before trusting that same idle layout again.
         if (this.value === 'idle' || (this.value === null && this.draft)) {
+          const command = LOCAL_COMMANDS.has(this.typed?.trim() ?? '')
+          // An earlier Enter still waiting for its turn is not explained by this command.
+          this.localCommand = command && (!this.submitted || this.localCommand)
           this.submitted = true
           this.publish(null)
-        }
+        } else if (this.submitted && this.typed?.trim() !== '') this.localCommand = false
+        this.typed = ''
+        this.drawnSinceEnter = false
         this.draft = false
       }
+    }
+  }
+
+  private noteTyped(key: string): void {
+    if (this.typed === null) { if (key === '\x03') this.typed = ''; return }
+    if (key === '\r' || key === '\x1b' || key === '\x1b[13u' || key === '\x1b[13;1u') return
+    if (this.pasting || key.startsWith('\x1b')) { this.typed = null; return }
+    for (const char of key) {
+      if (char === '\x7f' || char === '\b') this.typed = this.typed.slice(0, -1)
+      else if (char === '\x03') this.typed = ''
+      else if (char >= ' ') this.typed += char
+      else { this.typed = null; return }
     }
   }
 
@@ -244,6 +355,7 @@ export class TerminalActivity {
           if (this.disposed) return
           this.pending -= next.length
           this.writing = false
+          this.drawnSinceEnter = true
           this.schedule()
           this.drain()
         })

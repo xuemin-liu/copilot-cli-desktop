@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { classifyScreen, TerminalActivity } from './terminal-activity.js'
+import { classifyScreen, TerminalActivity, type Composer } from './terminal-activity.js'
 import type { ScreenActivity } from './types.js'
 
 const rule = '─'.repeat(32)
@@ -343,4 +343,131 @@ test('TerminalActivity tracks narrow Linux Copilot empty -> clipped draft -> Ent
     await expectState(screen, 'idle')
     assert.equal(promptState(), 'empty', `return to idle: ${emptyFooter}`)
   }
+})
+
+// Prompt boxes captured from Copilot 1.0.129 (Windows and WSL), Claude Code 2.1.358, Codex 0.180.0 and Antigravity 1.6.4.
+const dim = (text: string) => `\x1b[2m${text}\x1b[22m`
+const grey = (text: string) => `\x1b[90m${text}\x1b[39m`
+/** A whole frame; the cursor is left `[row, column]` from the top of the box, or on its first row. */
+function boxFrame(body: string[], footer: string, cursor: [number, number] = [0, 2], above: string[] = []): string {
+  const lines = [...above, rule, ...body, rule, footer]
+  return redraw + lines.join('\r\n') + `\x1b[${above.length + 2 + cursor[0]};${cursor[1] + 1}H`
+}
+async function shownIn(t: { after(fn: () => void): void }, cli: ConstructorParameters<typeof TerminalActivity>[0], frame: string, size = { cols: 100, rows: 36 }) {
+  const screen = new TerminalActivity(cli, size, () => {})
+  t.after(() => screen.dispose())
+  screen.output(frame)
+  for (let i = 0; i < 100 && !screen.currentRows(); i++) await delay(10)
+  return screen
+}
+
+const emptyBoxes = [
+  ['copilot', '❯', ' Interactive             Claude Sonnet 5.5 · M…'],
+  ['copilot', '❯', ' Interactive                  Claude Sonnet 5.5'],
+  ['copilot', '❯', ' Interactive · Manual Approval · / … Claude Sonnet 5.5 · Medium'],
+  ['copilot', '❯', ' Interactive · Manual Approval · / commands          Claude Sonnet 5.5 · Medium'],
+  ['copilot', '❯', ' ← open sidebar · Interactive · Manual Approval · / commands · tab next tab       Claude Sonnet 5.5'],
+  ['claude', '❯\u00a0' + dim('Try "fix lint errors"'), '  ⏵⏵ auto mode on (shift+tab to cycle)'],
+  ['codex', '› ' + dim('Ask Codex to do anything'), '  ? for shortcuts'],
+  ['antigravity', '> ' + grey('Auto mode: edits & safe commands auto-appr...'), '? for shortcuts        auto · Gemini Neon · high'],
+] as const
+
+test('the composer is empty only with nothing but the hint of its CLI in it', async t => {
+  for (const [cli, prompt, footer] of emptyBoxes) {
+    assert.deepEqual((await shownIn(t, cli, boxFrame([prompt], footer))).composer, { state: 'empty' }, `${cli}: ${footer}`)
+  }
+  // Text the person can see but Desktop did not type, such as a prompt that Esc brought back.
+  for (const [cli, prompt, footer] of [
+    ['copilot', '❯ restored', ' Interactive · Manual Approval · @ files/sessions ·… Claude Sonnet 5.5 · Medium'],
+    ['claude', '❯\u00a0restored', '  ⏵⏵ auto mode on (shift+tab to cycle)'],
+    ['codex', '› restored', '  ? for shortcuts'],
+    ['antigravity', '> restored', '? for shortcuts        auto · Gemini Neon · high'],
+  ] as const) {
+    assert.deepEqual((await shownIn(t, cli, boxFrame([prompt], footer, [0, 10]))).composer, { state: 'text', text: 'restored', cursorAtEnd: true }, cli)
+    assert.equal((await shownIn(t, cli, boxFrame([prompt], footer))).composer?.state, 'text', `${cli}, cursor moved to the start`)
+  }
+  const overflow = await shownIn(t, 'antigravity', boxFrame(['> ' + grey('↑ 9 more lines')], 'auto · Gemini Neon · high'))
+  assert.notEqual(overflow.composer?.state, 'empty', 'the same grey marks a draft taller than the box')
+})
+
+test('a composer that does not have the keys is never read', async t => {
+  for (const [cli, frame, why] of [
+    ['claude', boxFrame(['❯'], '⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt'), 'a turn'],
+    ['copilot', boxFrame(['❯'], '◉ Working ctrl+c interrupt   ui-check-model'), 'a turn'],
+    ['codex', boxFrame(['› ' + dim('Ask Codex to do anything')], '? for shortcuts', [0, 2], [working]), 'a turn above the box'],
+    ['codex', boxFrame(['› [Pasted Content 10 chars]'], '', [0, 27], [working]), 'a turn above a box without a footer'],
+    ['claude', boxFrame(['❯'], 'Enter to select · Esc to cancel'), 'a menu'],
+    ['copilot', boxFrame(['❯'], ' esc again to rewind          Claude Sonnet 5.5'), 'a pending rewind'],
+    ['copilot', boxFrame(['❯'], ' Interactive · Manual Approval · Loading… Claude Sonnet 5.5 · Medium'), 'loading'],
+    ['claude', redraw + ['Do you want to proceed?', '❯ 1. Yes', '2. No', 'Esc to cancel'].join('\r\n'), 'an approval'],
+    ['codex', redraw + ['› 1. gpt-6', '  2. gpt-5', 'enter to select · esc to cancel'].join('\r\n'), 'a menu row that looks like the prompt'],
+    ['antigravity', redraw + ['Do you trust the contents of this project?', '> Yes, I trust this folder', 'No, exit'].join('\r\n'), 'a trust screen'],
+  ] as const) {
+    assert.equal((await shownIn(t, cli, frame)).composer, null, `${cli}: ${why}`)
+  }
+})
+
+test('the composer reports a paste as each CLI shows it, taller than the rows the activity badge reads', async t => {
+  const body = (await shownIn(t, 'claude', boxFrame(['❯\u00a0[Pasted text #1 +10 lines]'], '  paste again to expand', [0, 28]))).composer
+  assert.deepEqual(body, { state: 'text', text: '[Pastedtext#1+10lines]', cursorAtEnd: true })
+  assert.deepEqual((await shownIn(t, 'codex', boxFrame(['› [Pasted Content 1642 chars]'], '', [0, 29]))).composer,
+    { state: 'text', text: '[PastedContent1642chars]', cursorAtEnd: true })
+  const rows = Array.from({ length: 22 }, (_, i) => `  row ${i}`)
+  for (const [cli, first, footer] of [
+    ['copilot', '❯ first', ' Interactive · Manual Approval · @ files/sessions · # issues             Claude Sonnet 5.5 · Medium'],
+    ['antigravity', '> ' + grey('↑ 9 more lines'), '                              Gemini Neon · high'],
+  ] as const) {
+    const screen = await shownIn(t, cli, boxFrame([first, ...rows], footer, [22, 8]))
+    const text = (cli === 'copilot' ? 'first' : '') + rows.join('').replace(/\s+/g, '')
+    assert.deepEqual(screen.composer, { state: 'text', text, cursorAtEnd: true }, cli)
+  }
+})
+
+test('after an Enter the old empty box is not trusted, except after a known local command', async t => {
+  const [, prompt, footer] = emptyBoxes[5]
+  const idle = boxFrame([prompt], footer)
+  const type = (screen: TerminalActivity, ...keys: string[]) => { for (const key of keys) for (const char of key.startsWith('\x1b') ? [key] : key) screen.input(char) }
+  const settled = async (screen: TerminalActivity) => { await delay(120); for (let i = 0; i < 100 && !screen.currentRows(); i++) await delay(10) }
+  for (const [keys, state] of [
+    [['/usage', '\r'], 'empty'],
+    [['/usage', '\r', '\x1b'], 'empty'],
+    [['/clear', '\r'], 'empty'],
+    [['/usagee', '\x7f', '\r'], 'empty'],
+    [['explain this', '\r'], undefined],
+    [['/review-pr 42', '\r'], undefined],
+    [['/resume', '\r'], undefined],
+    [['/usage now', '\r'], undefined],
+    [['ordinary', '\x1b[D', '\r'], undefined],
+    [['/usage', '\x1b[D', '\r'], undefined],
+    [['explain this', '\r', '/usage', '\r'], undefined],
+    [['/usage', '\r', 'explain this', '\r'], undefined],
+  ] as const) {
+    const screen = await shownIn(t, 'claude', idle)
+    await expectState(screen, 'idle')
+    type(screen, ...keys)
+    assert.equal(screen.composer, null, `${JSON.stringify(keys)}: nothing drawn since`)
+    screen.output(idle)
+    await settled(screen)
+    assert.equal((screen.composer as Composer | null)?.state, state, JSON.stringify(keys))
+    if (state) continue
+    screen.output(boxFrame(['❯'], '? for shortcuts · esc to interrupt'))
+    await expectState(screen, 'working')
+    screen.output(idle)
+    await expectState(screen, 'idle')
+    assert.deepEqual(screen.composer, { state: 'empty' }, 'the turn was seen, then ended')
+  }
+})
+
+test('Copilot without the focus hides its cursor and leaves it outside the prompt box', async t => {
+  const idle = ' ← open sidebar · Interactive · Manual Approval · / commands · tab next tab         Copilot Fusion'
+  const typing = ' Interactive · Manual Approval · @ files/sessions · # issues            Claude Sonnet 5.5'
+  // Clicking in the Git panel takes the focus: the frame ends in the footer and the cursor stays there.
+  const unfocused = (body: string[], footer: string) => '\x1b[?25l' + boxFrame(body, footer, [body.length + 1, 40])
+  assert.deepEqual((await shownIn(t, 'copilot', unfocused(['❯'], idle))).composer, { state: 'empty' })
+  assert.deepEqual((await shownIn(t, 'copilot', unfocused(['❯ restored', '  text'], typing))).composer,
+    { state: 'text', text: 'restoredtext', cursorAtEnd: true })
+  // A visible cursor still counts, also once it is shown again.
+  assert.notEqual((await shownIn(t, 'copilot', boxFrame(['❯'], idle, [2, 40]))).composer?.state, 'empty')
+  const back = await shownIn(t, 'copilot', unfocused(['❯ restored'], typing) + '\x1b[?25h' + boxFrame(['❯ restored'], typing, [0, 4]))
+  assert.deepEqual(back.composer, { state: 'text', text: 'restored', cursorAtEnd: false })
 })

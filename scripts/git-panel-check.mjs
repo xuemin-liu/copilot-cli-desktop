@@ -225,7 +225,7 @@ if (!process.versions.electron) {
     window = new BrowserWindow({ width: activeSession ? 1200 : cursorOnly ? 1_000 : 460, height: 900, show: false, webPreferences: {
       preload: join(process.cwd(), 'dist', 'src', 'preload', 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false } })
     let drafts, holdStatus, prepared, removeNote
-    let sends = 0, preparing = false
+    let sends = 0, preparing = false, notesRequest
     if (wslResubscribe || activeSession) {
       window.webContents.setBackgroundThrottling(false)
       ipcMain.handle('desktop:git-diff-context', () => null)
@@ -261,6 +261,10 @@ if (!process.versions.electron) {
         return notes.getFileNotes(profileId, event.sender.id, repoId, path, staged, wholeFile)
       })
       removeNote = notes.deleteNoteFromUi.bind(notes)
+      ipcMain.handle('desktop:git-notes-request', (_event, report, tabId) => {
+        notesRequest = { report, tabId, ...Promise.withResolvers() }
+        return notesRequest.promise
+      })
       ipcMain.handle('desktop:git-notes-ask', async (event, profileId, repoId, path, staged, wholeFile, noteId, targetSessionId, question) => {
         sends++
         prepared = await notes.createQuestionFromUi({ profileId, senderId: event.sender.id, repoId, path, staged, wholeFile, noteId, question, targetSessionId })
@@ -1657,6 +1661,36 @@ ${point.missing}`)
 
       await choose()
       await until('!!document.querySelector(".git-diff-note")', 'note seeded')
+
+      // Add notes asks main once, says what became of the request, and pastes only when main typed nothing.
+      const addNotes = async (outcome, message, meanwhile) => {
+        const before = await ui('window.__inserted.length')
+        notesRequest = undefined
+        await click('.git-diff-add-notes')
+        await waitFor(() => notesRequest, 'notes request reached main')
+        assert.equal(notesRequest.tabId, 'tab-1')
+        const { repoId, ...report } = notesRequest.report
+        assert.match(repoId, /^repo-/)
+        assert.deepEqual(report, { profileId: PROFILE, toolTabId: 'git', path: 'a.txt', staged: false, wholeFile: false })
+        await until('document.querySelector(".git-diff-add-notes").disabled && document.querySelector(".git-diff-add-notes").innerText === "Asking…"', 'one request at a time')
+        await meanwhile?.()
+        notesRequest.resolve(outcome)
+        await until(`document.body.innerText.includes(${JSON.stringify(message)})`, `notes request ${outcome.result}`)
+        await until('!document.querySelector(".git-diff-add-notes").disabled', 'ready again')
+        return (await ui('window.__inserted')).slice(before)
+      }
+      assert.deepEqual(await addNotes({ result: 'sent' }, 'will appear on this diff'), [])
+      assert.deepEqual(await addNotes({ result: 'pasted' }, 'Check the terminal and press Enter'), [])
+      assert.deepEqual(await addNotes({ result: 'changed' }, 'not submitted'), [])
+      assert.deepEqual(await addNotes({ result: 'refused', message: 'Refused by main.' }, 'Refused by main.'), [])
+      const pastedNotes = await addNotes({ result: 'paste', reason: 'busy', prompt: 'Notes prompt' }, 'because it is busy')
+      assert.deepEqual(pastedNotes.map(({ tabId, text }) => ({ tabId, text })), [{ tabId: 'tab-1', text: 'Notes prompt' }])
+      assert.deepEqual(await addNotes({ result: 'paste', reason: 'busy', prompt: 'Notes prompt' }, 'nothing was sent', async () => {
+        await clickByText('.git-entry', 'b.txt')
+        await until('document.querySelector(".git-diff-lines")?.innerText.includes("buzz")', 'another file opened meanwhile')
+      }), [])
+      await choose()
+      await until('!!document.querySelector(".git-diff-note")', 'note shown again')
       await click('.git-diff-add .git-diff-gutter')
       await until('!!document.querySelector(".git-diff-comment-input")', 'comment editor')
       window.webContents.insertText('Keep this addition')

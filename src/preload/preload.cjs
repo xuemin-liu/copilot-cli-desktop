@@ -133,6 +133,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   gitNotesDelete: (profileId, repoId, path, staged, noteId) => ipcRenderer.invoke('desktop:git-notes-delete', profileId, repoId, path, staged, noteId),
   gitNotesClear: (profileId, repoId, path, staged) => ipcRenderer.invoke('desktop:git-notes-clear', profileId, repoId, path, staged),
   gitNotesDeleteQuestion: (profileId, repoId, path, staged, noteId, questionId) => ipcRenderer.invoke('desktop:git-notes-delete-question', profileId, repoId, path, staged, noteId, questionId),
+  gitNotesRequest: (report, tabId) => ipcRenderer.invoke('desktop:git-notes-request', report, tabId),
   gitNotesAsk: (profileId, repoId, path, staged, wholeFile, noteId, tabId, question) => ipcRenderer.invoke('desktop:git-notes-ask', profileId, repoId, path, staged, wholeFile, noteId, tabId, question),
   onGitNotesChanged: (listener) => listen('desktop:git-notes-changed', listener),
   gitCommitDetails: (profileId, repoId, oid) => ipcRenderer.invoke('desktop:git-commit-details', profileId, repoId, oid),

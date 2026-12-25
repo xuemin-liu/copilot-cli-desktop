@@ -2,6 +2,7 @@ import type { PermissionPreset } from './permission-presets.js'
 import type { SessionActivity } from './session-activity.js'
 import type { ScreenActivity, SessionLifecycleStatus } from './types.js'
 import { sessionCliLabel, type OtherCli } from './session-cli.js'
+import type { Composer } from './terminal-activity.js'
 
 /**
  * A task the desktop composed (the Git panel's "Resolve with Copilot") is typed into the session and sent only when that
@@ -335,5 +336,130 @@ export async function runWslNoteAskSubmit(
       })
     }
     controller.scheduleStage(tick, initialDelayMs)
+  })
+}
+
+/** Enough of a pasted task to recognise it when the CLI shows only its end. */
+const MIN_PASTE_EVIDENCE = 60
+
+/**
+ * Whether the prompt box shows exactly the text just pasted into a box that was empty: the CLI's own marker for a long paste,
+ * with the size it reports, or the text itself. A box too small for the text shows its end.
+ */
+export function pasteLanded(composer: Composer | null, pasted: string): boolean {
+  if (composer?.state !== 'text' || !composer.cursorAtEnd) return false
+  const text = pasted.replace(/\r\n?/g, '\n').replace(CONTROL_CHARS, '')
+  const breaks = text.split('\n').length - 1
+  const lines = /^\[Past(?:e|edtext)#\d+(?:[+-](\d+)lines?)?\]$/i.exec(composer.text)
+  if (lines) return lines[1] === undefined || Number(lines[1]) === breaks || Number(lines[1]) === breaks + 1
+  const chars = /^\[PastedContent(\d+)chars\]$/i.exec(composer.text)
+  if (chars) return Number(chars[1]) === text.length || Number(chars[1]) === [...text].length
+  const whole = text.replace(/\s+/g, '')
+  return whole !== '' && (composer.text === whole || (composer.text.length >= MIN_PASTE_EVIDENCE && whole.endsWith(composer.text)))
+}
+
+export type NotesRequestPasteReason = 'busy' | 'draft' | 'unverified'
+
+export interface NotesRequestState {
+  /** The session's own log, for host Copilot; other sessions are judged by their screen alone. */
+  turnRunning: boolean
+  tabStatus: SessionLifecycleStatus | null
+  sessionStatus: SessionLifecycleStatus
+  acceptsInput: boolean
+  bracketedPaste: boolean
+  activeOwner: boolean
+  sameRecipient: boolean
+  composer: Composer | null
+  trustBlocked: boolean
+  draftEmpty: boolean
+  draftQuiet: boolean
+  beforeFirstEnter: boolean
+  approvalPending: boolean
+  awaitingConversation: boolean
+  dialogOpen: boolean
+  inputTransitionPending: boolean
+  heldInput: boolean
+  reservedTurn: boolean
+  bridgeReady: boolean
+}
+
+/** Why a request for diff notes cannot be typed and sent now, or null when it can. A `/command` that may have left a panel
+ * open does not count: the box is seen empty and in use before the paste, and seen holding the paste before Enter. */
+export function notesRequestBlocker(state: NotesRequestState): NotesRequestPasteReason | null {
+  if (state.turnRunning || state.tabStatus !== 'running' || state.sessionStatus !== 'running' || state.approvalPending
+    || state.inputTransitionPending || state.heldInput || state.reservedTurn) return 'busy'
+  if (!state.draftEmpty || state.composer?.state === 'text') return 'draft'
+  if (state.composer?.state !== 'empty' || !state.acceptsInput || !state.bracketedPaste || !state.activeOwner || !state.sameRecipient
+    || state.trustBlocked || !state.draftQuiet || state.beforeFirstEnter || state.awaitingConversation || state.dialogOpen
+    || !state.bridgeReady) return 'unverified'
+  return null
+}
+
+/** Whether Enter would still reach the session, conversation and window the paste went to. */
+export function notesRequestUnchanged(state: NotesRequestState): boolean {
+  return !state.turnRunning && state.tabStatus === 'running' && state.sessionStatus === 'running' && state.acceptsInput
+    && state.bracketedPaste && state.activeOwner && state.sameRecipient && !state.trustBlocked && !state.approvalPending
+    && !state.dialogOpen && !state.inputTransitionPending && !state.reservedTurn && state.bridgeReady
+}
+
+export type NotesRequestSubmit =
+  | { result: 'sent' }
+  /** The text is in the box, but was not seen there in time: the person checks it and presses Enter. */
+  | { result: 'pasted' }
+  /** The session, its window or the open diff changed after the paste: nothing was submitted. */
+  | { result: 'changed' }
+  /** Nothing was typed. */
+  | { result: 'paste'; reason: NotesRequestPasteReason }
+
+export interface NotesRequestController {
+  read(): NotesRequestState
+  /** The diff the session would read now, against the one asked about. `missing` while the panel is loading it again. */
+  diff(): 'same' | 'missing' | 'different'
+  /** Hold back the person's keys until the outcome is known. */
+  beginHold(): void
+  holding(): boolean
+  schedule(action: () => void, delayMs: number): void
+  writePaste(sequence: string): void
+  writeEnter(): void
+  releaseHeld(): void
+  /** Drop the held keys: they were meant for a box that did not hold this text. */
+  discardHeld(): void
+  now?(): number
+}
+
+const NOTES_REQUEST_STEP_MS = 50
+/** How long the box may take to show the paste. A Copilot that has just started needed 3.5 s in the app, and more on a busy computer. */
+const NOTES_REQUEST_SETTLE_MS = 15_000
+
+/**
+ * Types a request for diff notes and presses Enter only once the box is seen holding it. It never clears the box: whatever is
+ * there after a doubtful paste is the person's to look at.
+ */
+export async function runNotesRequestSubmit(text: string, controller: NotesRequestController): Promise<NotesRequestSubmit> {
+  const reason = notesRequestBlocker(controller.read())
+  if (reason) return { result: 'paste', reason }
+  const now = controller.now ?? Date.now
+  const sequence = taskPasteSequence(text)
+  const pasted = sequence.slice('\u001b[200~'.length, -'\u001b[201~'.length)
+  controller.beginHold()
+  controller.writePaste(sequence)
+  const deadline = now() + NOTES_REQUEST_SETTLE_MS
+  return new Promise(resolve => {
+    const check = (): void => {
+      const state = controller.read()
+      const diff = controller.diff()
+      if (!controller.holding() || !notesRequestUnchanged(state) || diff === 'different') {
+        if (controller.holding()) controller.discardHeld()
+        resolve({ result: 'changed' })
+      } else if (diff === 'same' && pasteLanded(state.composer, pasted)) {
+        controller.writeEnter()
+        controller.releaseHeld()
+        resolve({ result: 'sent' })
+      } else if (now() >= deadline) {
+        controller.discardHeld()
+        resolve({ result: 'pasted' })
+      } else controller.schedule(check, NOTES_REQUEST_STEP_MS)
+    }
+    controller.schedule(check, NOTES_REQUEST_STEP_MS)
   })
 }

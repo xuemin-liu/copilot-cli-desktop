@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { GitDiffView, createNoteDrafts, diffChangeSignature, diffCommentKey, diffLineKind, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
-import { GitMarkedBar, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
+import { GitMarkedBar, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, applyGitNotesRequestOutcome, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
 import { GitRepoOverview, groupOverviewRepos, overviewBranchLabel, overviewStatus } from '../renderer/components/GitRepoOverview.js'
 import type { GitMarkedBarProps, GitPanelIpcClient } from '../renderer/components/GitPanel.js'
 import { deliverBrowserPrompt } from '../renderer/components/BrowserPanel.js'
@@ -1203,4 +1203,36 @@ test('applyGitNoteAskOutcome skips second paste and clears cursor on pasted, and
     paste: async () => { calls.push('paste:false'); return false },
   }), false)
   assert.deepEqual(calls, ['paste:false', 'delete:q-33333333'])
+})
+
+test('Add notes pastes only when nothing was typed and the panel still shows the same file and session', async () => {
+  const run = async (outcome: Parameters<typeof applyGitNotesRequestOutcome>[0], same = true, pasted = true) => {
+    const log: string[] = []
+    await applyGitNotesRequestOutcome(outcome, 'Claude', 'src/a.ts', {
+      isSame: () => same,
+      paste: async prompt => { log.push('paste:' + prompt); return pasted },
+      clearCursor: () => { log.push('clear') },
+      setNotice: message => { log.push('notice:' + message) },
+      setError: message => { log.push('error:' + message) },
+    })
+    return log
+  }
+  const sent = await run({ result: 'sent' })
+  assert.equal(sent[0], 'clear')
+  assert.match(sent[1]!, /^notice:Asked “Claude”.*will appear on this diff/)
+  const landed = await run({ result: 'pasted' })
+  assert.equal(landed.length, 2)
+  assert.match(landed[1]!, /^notice:.*Check the terminal and press Enter/)
+  const changed = await run({ result: 'changed' })
+  assert.equal(changed.length, 1)
+  assert.match(changed[0]!, /^error:.*not submitted/)
+  assert.doesNotMatch(changed[0]!, /press Enter/)
+  const busy = await run({ result: 'paste', prompt: 'P', reason: 'busy' })
+  assert.equal(busy[0], 'paste:P')
+  assert.match(busy[1]!, /^notice:.*because it is busy\. Press Enter/)
+  assert.deepEqual(await run({ result: 'paste', prompt: 'P', reason: 'busy' }, true, false), ['paste:P'])
+  const moved = await run({ result: 'paste', prompt: 'P', reason: 'draft' }, false)
+  assert.equal(moved.length, 1)
+  assert.match(moved[0]!, /^error:.*nothing was sent/)
+  assert.deepEqual(await run({ result: 'refused', message: 'No' }), ['error:No'])
 })
