@@ -8,8 +8,12 @@ import { sendHeldPrompt } from '../held-prompt.js'
 
 const message = (error: unknown): string => error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '') : String(error)
 
+const graphemes = new Intl.Segmenter()
 function WslPasteNotice({ text }: { text: string }): JSX.Element | null {
-  if (!/[\p{M}\p{Emoji_Modifier}\p{Regional_Indicator}\u200d]/u.test(text)) return null
+  // A single display cell can include multiple letters, not just marks.
+  const combined = Array.from(graphemes.segment(text)).some(({ segment }) =>
+    segment !== '\r\n' && segment.length > 1 && [...segment].length > 1)
+  if (!combined && !/[\p{Grapheme_Extend}\p{M}\p{Emoji_Modifier}\p{Regional_Indicator}\u200d]/u.test(text)) return null
   return <p className="keep-going-note" role="status">If this text wraps, WSL may display some characters at a different width. Desktop leaves the prompt unsent if it can’t verify the paste. Check the terminal before sending it manually.</p>
 }
 

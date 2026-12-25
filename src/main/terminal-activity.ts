@@ -265,7 +265,7 @@ export class TerminalActivity {
       return used + spaces + word >= available
     }
     return { empty: bottom === top + 2 && rows[top + 1]!.trim() === '❯', controls, body, canWrap,
-      outside: [...rows.slice(0, top), controls].join('\n') }
+      outside: this.logicalRows(rows, 0, top).join('\n') }
   }
 
   get copilotQuestionStep(): string | null {
@@ -318,7 +318,15 @@ export class TerminalActivity {
    * frame shows a box with nothing else holding the keys (a turn, an approval, a menu, a trust screen). After an Enter it stays
    * null until a turn has been seen, because the old box can be drawn again first; only a known local command is let through.
    */
-  get composer(): Composer | null {
+  get composer(): Composer | null { return this.readComposer(false) }
+
+  /** WSL automatic sends check the Linux log and current Copilot controls
+   * at both stages. The empty prompt's cursor can still be in the footer. */
+  get wslPasteComposer(): Composer | null {
+    return this.cli === 'copilot' && this.value === 'idle' ? this.readComposer(true) : null
+  }
+
+  private readComposer(wslPaste: boolean): Composer | null {
     if (this.submitted && !(this.localCommand && this.drawnSinceEnter)) return null
     if (this.value === 'working' || this.value === 'approval-needed') return null
     const rows = this.currentRows()
@@ -333,14 +341,20 @@ export class TerminalActivity {
     const footer = this.logicalRows(rows, bottom + 1, rows.length)
     // The badge above is up to 80 ms old and reads whole rows only. Details and queued input can stand between a progress row and
     // the box, so look everywhere: taking old text for a running turn only means that the person presses Enter.
-    if (showsRunningTurn(transcript) || showsRunningTurn(footer) || (this.cli === 'codex' && above.slice(-3).some(hasCodexInterrupt))) return null
+    // Copilot can quote interrupt instructions or elapsed times in an answer.
+    // Under the WSL log guard, keep actual progress controls above the box
+    // blocking without interpreting all transcript prose as live progress.
+    const progress = wslPaste
+      ? above.some(row => clippedInterrupt.test(row.trim()) || /(?:esc|ctrl\+c) (?:to )?(?:interrupt|stop)\)?$/i.test(row.trim()))
+      : showsRunningTurn(transcript)
+    if (progress || showsRunningTurn(footer) || (this.cli === 'codex' && above.slice(-3).some(hasCodexInterrupt))) return null
     const controls = (below: string[]) => classifyScreen(this.cli, [...above, rows[top]!, rows[top + 1]![0]!, rows[bottom]!, ...below])
     const idle = controls(footer) === 'idle'
 
     const screen = this.term.buffer.active
     const first = rows[top + 1]!.slice(1).trim()
     if (bottom === top + 2 && !overflowRow.test(first) && this.placeholderOnly(top + 1)) {
-      return idle && (this.cursorHidden || (screen.cursorY === top + 1 && screen.cursorX === 2)) ? { state: 'empty' } : null
+      return idle && (wslPaste || this.cursorHidden || (screen.cursorY === top + 1 && screen.cursorX === 2)) ? { state: 'empty' } : null
     }
 
     // With a paste in the box, Claude replaces its hints and Codex drops its footer.

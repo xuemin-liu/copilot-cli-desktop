@@ -6707,7 +6707,7 @@ function wslPromptReady(tabId: string, session: PtySession, phase: 'paste' | 'en
     && !draft.approvalPending && !draft.panelMayBeOpen && !draft.awaitingConversation && !draft.beforeFirstEnter
     && session.screenActivity === 'idle' && !session.copilotApprovalOutsidePrompt
     && (phase === 'enter' ? session.idleCopilotPrompt === 'draft'
-      : session.idleCopilotPrompt === 'empty' && draft.empty && draft.quiet()
+      : session.idleCopilotPrompt === 'empty' && session.wslPasteComposer?.state === 'empty' && draft.empty && draft.quiet()
         && Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) >= MEETING_SETTLE_MS)
 }
 
@@ -6750,7 +6750,7 @@ function pasteWslPrompt(tabId: string, session: PtySession, relay: WslPromptRela
   const landed = () => {
     const frame = session.copilotInputFrame
     return session.idleCopilotPrompt === 'draft' && !!frame
-      && pasteLanded(session.composer, text, { requireClipEvidence: true, visibleRows: frame.body, canWrap: frame.canWrap })
+      && pasteLanded(session.wslPasteComposer, text, { requireClipEvidence: true, visibleRows: frame.body, canWrap: frame.canWrap })
   }
   wslReviewIntents.get(session)?.invalidate()
   notePromptInput(tabId, sequence)
@@ -7335,6 +7335,9 @@ async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Pro
     broadcastState()
     return
   }
+  // The schedule owns this turn. Even if the first poll sees its final
+  // answer, the previous countdown cannot carry across it.
+  if (run?.kind === 'schedule' && loop?.active) loop.dueAt = null
   if (run && status) {
     if (status.recorded && !run.recorded) {
       desktopSendRecorded(tabId, run.nonceLine)
@@ -7352,7 +7355,8 @@ async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Pro
       forgetDesktopSendTurn(tabId)
     }
     if (status.end || status.takeover) broadcastState()
-  } else if (loop?.active && status) {
+  }
+  if (loop?.active && status && (!run || (run.kind === 'schedule' && status.end))) {
     // An idle sample can predate a manual Enter, and a whole turn can
     // finish between probes. Start the wait from the latest completion.
     const latest = draft && wslPromptRecovery.get(draft)
@@ -17666,8 +17670,11 @@ async function insertBundledSkill(event: IpcMainInvokeEvent, tabId: string, skil
     otherInput.draft.promptConfirmed()
   }
   const data = session.bracketedPaste ? taskPasteSequence(decision.text) : decision.text
-  draft?.note(data, Date.now(), false)
-  session.write(data)
+  if (tab.wslDistro && !tab.cli) writePromptPaste(tabId, session, data)
+  else {
+    draft?.note(data, Date.now(), false)
+    session.write(data)
+  }
   return decision
 }
 

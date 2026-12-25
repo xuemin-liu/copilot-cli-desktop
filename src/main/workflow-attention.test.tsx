@@ -36,11 +36,13 @@ test('WSL schedules explain uncertain character widths before saving the prompt'
     now={0} onDone={() => {}} onError={() => {}}
     edit={{ id: 's', kind: 'every', everyMs: 600000, nextAt: 600000, sent: 0, revision: 'r', text, end: { kind: 'count', count: 1 } }} />)
   const linux = 'wsl:' + 'a'.repeat(64)
-  for (const text of ['परीक्षण', 'পরীক্ষার', 'ทั้งหมด', '🇺🇸', '👍🏽', '1️⃣', 'cafe\u0301']) {
+  for (const text of ['परीक्षण', 'পরীক্ষার', 'ทั้งหมด', '🇺🇸', '👍🏽', '1️⃣', 'cafe\u0301',
+    'ทำงานตามคำแนะนำ', 'ກຳ', 'ﾃｽﾄﾚﾎﾟｰﾄ', '한국어'.normalize('NFD')]) {
     assert.match(form(linux, text), /leaves the prompt unsent/)
     assert.doesNotMatch(form('local', text), /leaves the prompt unsent/)
   }
   assert.doesNotMatch(form(linux, 'Check CI'), /leaves the prompt unsent/)
+  assert.doesNotMatch(form(linux, '한국어 🚀'), /leaves the prompt unsent/)
 })
 
 test('scheduled prompt controls describe missed times and the result of discarding a handoff', () => {

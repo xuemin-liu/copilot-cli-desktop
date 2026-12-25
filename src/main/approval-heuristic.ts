@@ -27,16 +27,14 @@ export function detectApprovalPrompt(chunk: string): boolean {
   return APPROVAL_PATTERNS.some((pattern) => pattern.test(chunk))
 }
 
-/** Only for the transcript above a verified idle WSL composer. A phrase
- * embedded in a declarative sentence can be quoted documentation. Preserve
- * standalone questions, response hints, and every match in the controls. */
-export function approvalOutsideIdleComposer(outside: string, controls: string): boolean {
-  return detectApprovalPrompt(controls) || outside.split('\n').some(line => {
-    if (!detectApprovalPrompt(line)) return false
-    const quote = line.search(/\bdo you want to (?:proceed|continue|allow)\b/i)
-    if (quote < 0 || !/\p{L}/u.test(line.slice(0, quote)) || line.includes('?') || !line.trimEnd().endsWith('.')) return true
-    return detectApprovalPrompt(line.slice(0, quote) + line.slice(quote).replace(/^do you want to /i, ''))
-  })
+/** Only after a verified idle WSL turn. Menus already prevent an idle
+ * classification. Check the live controls and the prompt immediately above
+ * the box, without treating earlier messages as unanswered questions. */
+export function approvalOutsideIdleComposer(transcript: string, controls: string): boolean {
+  if (detectApprovalPrompt(controls)) return true
+  const last = transcript.trimEnd().split('\n').at(-1)!.trimStart()
+  if (/\[y\/n\]$|\(y\/n\)$|press\s+enter\s+to\s+(?:approve|allow|continue)\b/i.test(last)) return true
+  return /^(?:[❯›>●•]\s*)?(?:allow\b|approve\b|do you want to\b)/i.test(last) && detectApprovalPrompt(last)
 }
 
 const SESSION_ID_PATTERNS: readonly RegExp[] = [

@@ -146,6 +146,7 @@ export class PtySession extends EventEmitter {
   get currentScreenRows(): string[] | null { return this.screen?.currentRows() ?? null }
 
   get idleCopilotPrompt() { return this.screen?.idleCopilotPrompt ?? null }
+  get wslPasteComposer() { return this.screen?.wslPasteComposer ?? null }
   get copilotApprovalVisible() { return this.screen?.copilotApprovalVisible === true }
   get copilotQuestionStep() { return this.screen?.copilotQuestionStep ?? null }
   get copilotInputFrame() { return this.screen?.copilotInputFrame ?? null }

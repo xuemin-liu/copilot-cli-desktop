@@ -1293,12 +1293,13 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               bracketedPaste: { get: () => true },
               screenActivity: { get: () => control.screen === 'approval' ? 'approval-needed' : 'idle' },
               idleCopilotPrompt: { get: () => control.screen },
+              wslPasteComposer: { get: () => control.screen === 'empty' ? { state: 'empty' } : session.composer },
               copilotInputFrame: { get: () => control.screen === 'draft' ? { empty: false, controls: '', outside: '',
                 body: spawns.at(-1).written.findLast(data => data.includes('Copilot CLI Desktop'))?.slice(6, -6).split('\\n') ?? [] } : null },
               composer: { get: () => control.screen === 'draft' ? { state: 'text', cursorAtEnd: true,
                 text: spawns.at(-1).written.findLast(data => data.includes('Copilot CLI Desktop'))?.slice(6, -6).replace(/\\s+/g, '') ?? '' } : null }
             });
-            tabsState = { ...tabsState, tabs: tabsState.tabs.map(t => t.id === tabId ? { ...t, cliVersion: '1.0.105' } : t) };
+            tabsState = { ...tabsState, tabs: tabsState.tabs.map(t => t.id === tabId ? { ...t, cliVersion: '1.0.105', wslSkills: ['review-pr'] } : t) };
             syncTabState();
             sessionLastOutputAt.delete(tabId);
             return control;
@@ -15938,6 +15939,9 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
   'queued approval words immediate', 'queued approval words synchronized',
   'queued recall immediate', 'queued recall synchronized', 'queued recall settled',
   'delivery quoted reply retained', 'delivery quoted reply ambiguous', 'delivery quoted reply unbadged',
+  'delivery quoted wrapped retained', 'delivery quoted question retained', 'delivery quoted earlier retained',
+  'delivery quoted interrupt retained', 'delivery quoted elapsed retained', 'delivery quoted progress',
+  'delivery skill picker',
   'delivery wait after Enter', 'delivery wait after busy',
   'delivery combining accent',
   'delivery quoted reply', 'delivery quoted reply typing', 'delivery quoted reply still working', 'delivery visible approval',
@@ -15989,6 +15993,19 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     await pause(250)
     const schedule = (text: string) => h.request('desktop:schedule-create', tab, { recipient: control.recipient, text, kind: 'once', at: Date.now() })
     const longText = 'Do not run the release job until all of the following checks have completed and the person has confirmed.'
+    if (action === 'delivery skill picker') {
+      await h.request('desktop:keep-going-set', tab, true, { recipient: control.recipient })
+      const insert = (confirmed: boolean) => h.request<{ ok: boolean; overridable?: boolean }>('desktop:insert-skill', tab, 'review-pr', confirmed)
+      const reason = async () => (await h.request('desktop:get-state')).keepGoing![0]!.stopReason
+      const before = spawn.written.length
+      assert.equal((await insert(false)).overridable, true)
+      assert.equal(await reason(), null)
+      assert.equal(spawn.written.length, before)
+      assert.equal((await insert(true)).ok, true)
+      assert.deepEqual(spawn.written.slice(before), ['\x1b[200~/review-pr \x1b[201~'])
+      assert.equal(await reason(), 'person-typed')
+      return
+    }
     if (action.startsWith('delivery wait')) {
       const due = async () => (await h.request('desktop:get-state')).keepGoing![0]!.dueAt
       const tick = async () => { h.desktopSendTick(); await pause(100) }
@@ -16022,15 +16039,24 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       else await schedule('Check CI')
       idle = !action.endsWith('still working')
       // A CSI immediately before the question can hide the raw word boundary.
-      const quote = action.endsWith('ambiguous') ? ' Do you want to continue?' :
-        action.endsWith('unbadged') ? 'Do you want to continue?' : 'The label says Do you want to continue in the docs.'
+      const examples: Record<string, string> = {
+        'delivery quoted reply ambiguous': ' Do you want to continue?',
+        'delivery quoted reply unbadged': 'Do you want to continue?',
+        'delivery quoted wrapped retained': 'The label says Do you want to continue in the docs,\r\nand opens settings.',
+        'delivery quoted question retained': 'The dialog now says "Do you want to continue?" and has two buttons.',
+        'delivery quoted earlier retained': 'Does the release policy allow a merge today?\r\nYes, it does.',
+        'delivery quoted interrupt retained': 'The guide says to press Esc to interrupt the command.',
+        'delivery quoted elapsed retained': 'CI completed (21s · 41 checks).',
+        'delivery quoted progress': '● Working (21s · esc to interrupt)',
+      }
+      const quote = examples[action] ?? 'The label says Do you want to continue in the docs.'
       const quoted = (text = '') => spawn.emitData('\x1b[2J\x1b[H' + quote + '\r\n────────\r\n❯ ' + text + '\r\n────────\r\nInteractive · Manual Approval · / commands')
       quoted()
       const state = async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === tab)
-      const expected = action.endsWith('unbadged') ? 'running' : 'approval-needed'
+      const expected = /unbadged|interrupt retained|elapsed retained|progress/.test(action) ? 'running' : 'approval-needed'
       await waitFor(state, t => t?.status === expected && t.screenActivity === 'idle', 'completed reply with approval wording')
       if (action === 'delivery visible approval') spawn.emitData('\x1b[2J\x1b[HAllow this command?\r\n❯ 1. Yes\r\n2. No')
-      else if (!action.endsWith('retained') && !action.endsWith('ambiguous') && !action.endsWith('unbadged')) frame()
+      else if (!action.endsWith('retained') && !examples[action]) frame()
       if (typing) {
         await pause(200)
         assert.equal((await state())?.status, 'approval-needed')
@@ -16042,6 +16068,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       for (let i = 0; i < 3; i++) { h.desktopSendTick(); await pause(80) }
       if (action !== 'delivery quoted reply' && !action.endsWith('retained')) {
         assert.deepEqual(pasted(), [])
+        assert.deepEqual((await h.request('desktop:get-state')).workflowDeliveries, [])
         assert.equal((await state())?.status, expected)
         return
       }
@@ -16461,7 +16488,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
   }))
 }
 
-for (const interveningInput of ['none', 'submitted before', 'submitted after', 'erased before', 'erased after', 'buffered manual']) {
+for (const interveningInput of ['none', 'submitted before', 'submitted after', 'erased before', 'erased after', 'buffered manual', 'schedule during countdown']) {
   test('WSL desktop sends after a brief working frame respect intervening input = ' + interveningInput, async () => fixture(async h => {
     const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
     h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
@@ -16481,8 +16508,15 @@ for (const interveningInput of ['none', 'submitted before', 'submitted after', '
     spawn.emitData(frame())
     await tick()
     await pause(1650)
+    const countdown = interveningInput === 'schedule during countdown'
+    const due = async () => (await h.request('desktop:get-state')).keepGoing![0]!.dueAt
+    if (countdown) {
+      await h.request('desktop:keep-going-set', tab, true, { recipient: control.recipient, delaySeconds: 20 })
+      await tick()
+      assert.ok((await due())! > Date.now())
+    }
     await schedule('First')
-    await schedule('Second')
+    if (!countdown) await schedule('Second')
     await tick()
     await waitFor(pasted, messages => messages.length === 1, 'first paste')
     const echo = () => spawn.emitData('\x1b[?25l' + frame(pasted().at(-1)!.slice(6, -6).replace(/\n/g, '\r\n  ')))
@@ -16504,6 +16538,24 @@ for (const interveningInput of ['none', 'submitted before', 'submitted after', '
       return
     }
     await waitFor(() => spawn.written.includes('\r'), Boolean, 'first Enter')
+    if (countdown) {
+      status.userMessages = 2
+      status.idle = false
+      status.recorded = true
+      spawn.emitData(frame('', '● Working esc esc edit prompt'))
+      await pause(200)
+      await tick()
+      assert.equal(await due(), null)
+      status.idle = true
+      status.end = 'final'
+      spawn.emitData(frame())
+      await pause(200)
+      const finished = Date.now()
+      await tick()
+      assert.ok((await due())! >= finished + 20_000, 'a scheduled turn starts a fresh full delay')
+      assert.equal(pasted().length, 1)
+      return
+    }
     spawn.emitData(frame('', '● Working esc esc edit prompt') + frame())
     status.userMessages = 2
     status.recorded = true
