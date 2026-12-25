@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import test, { type TestContext } from 'node:test'
-import { enrollDescendants, startWindowsProcessWatchdog } from './windows-process-watchdog.js'
+import { endProcessTree, endWindowsProcessTree, enrollDescendants, startWindowsProcessWatchdog, type ProcessTreeSystem } from './windows-process-watchdog.js'
 
 test('invalid process IDs are rejected before opening a process', () => {
   for (const pid of [0, -1, 1.5, 2 ** 32]) assert.throws(() => startWindowsProcessWatchdog(pid), /Invalid watchdog process ID/)
@@ -183,3 +183,156 @@ test('abrupt owner death kills the tracked Windows tree and preserves a released
     assert.equal(released.exitCode, null)
     assert.equal(released.signalCode, null)
   })
+
+interface FakeProcess { pid: number; parent: number; created: bigint; ended?: boolean; stubborn?: boolean; protected?: boolean; onEnd?: () => void }
+/** Windows as `endProcessTree` sees it. Handles are the process objects, so one whose ID was reused stays the old one. */
+function fakeWindows(...list: FakeProcess[]) {
+  const open = new Map<FakeProcess, number>()
+  const log: number[] = []
+  const state = {
+    list, log, inventories: 0, failAt: 0, leaked: () => [...open.values()].some(count => count !== 0),
+    /** What the inventory says, when that is not the truth any more. */
+    listed: undefined as FakeProcess[] | undefined,
+  }
+  const system: ProcessTreeSystem = {
+    open(pid) {
+      const found = state.list.find(process => process.pid === pid)
+      if (!found || found.protected) return null
+      open.set(found, (open.get(found) ?? 0) + 1)
+      return found
+    },
+    created: process => (process as FakeProcess).created,
+    ending: process => (process as FakeProcess).ended === true,
+    ended: process => (process as FakeProcess).ended === true,
+    terminate(handle) {
+      const process = handle as FakeProcess
+      assert.ok(open.get(process), 'the handle is still open')
+      log.push(process.pid)
+      if (process.stubborn) return false
+      process.ended = true
+      process.onEnd?.()
+      return true
+    },
+    close(handle) { open.set(handle as FakeProcess, open.get(handle as FakeProcess)! - 1) },
+    processes() {
+      if (++state.inventories === state.failAt) throw new Error('inventory failed')
+      const children = new Map<number, { pid: number; created: bigint }[]>()
+      for (const { pid, parent, created, ended } of state.listed ?? state.list) {
+        if (!ended) children.set(parent, [...children.get(parent) ?? [], { pid, created }])
+      }
+      return children
+    },
+  }
+  return Object.assign(state, { system })
+}
+
+test('a process tree is ended from its root, without older or unrelated processes', async () => {
+  const windows = fakeWindows(
+    { pid: 10, parent: 1, created: 100n }, { pid: 11, parent: 10, created: 101n }, { pid: 12, parent: 11, created: 102n },
+    { pid: 13, parent: 10, created: 50n }, { pid: 14, parent: 13, created: 200n }, { pid: 20, parent: 2, created: 103n })
+  assert.equal(await endProcessTree(10, windows.system), true)
+  assert.deepEqual(windows.log, [10, 11, 12], '13 is older than 10, so 10 only has the ID of its real parent')
+  assert.equal(windows.leaked(), false)
+})
+
+test('a root that has exited, is missing or cannot be ended leaves its children alone, as taskkill does', async () => {
+  const child = { pid: 11, parent: 10, created: 101n }
+  for (const [root, tried] of [
+    [{ pid: 10, parent: 1, created: 100n, ended: true }, []],
+    [{ pid: 10, parent: 1, created: 100n, protected: true }, []],
+    [{ pid: 10, parent: 1, created: 100n, stubborn: true }, [10]],
+    [undefined, []],
+  ] as const) {
+    const windows = fakeWindows(...(root ? [root] : []), child)
+    assert.equal(await endProcessTree(10, windows.system), false)
+    assert.deepEqual(windows.log, tried)
+    assert.equal(windows.leaked(), false)
+  }
+})
+
+test('an ID that was reused after the inventory is not ended, nor anything below it', async () => {
+  const windows = fakeWindows({ pid: 10, parent: 1, created: 100n }, { pid: 11, parent: 9, created: 300n })
+  windows.listed = [{ pid: 11, parent: 10, created: 101n }, { pid: 12, parent: 11, created: 102n }]
+  windows.list.push({ pid: 12, parent: 11, created: 102n })
+  assert.equal(await endProcessTree(10, windows.system), true)
+  assert.deepEqual(windows.log, [10])
+  assert.equal(windows.leaked(), false)
+})
+
+test('processes born while the tree is being ended are found, but not without end', async () => {
+  const root: FakeProcess = { pid: 10, parent: 1, created: 100n }
+  const windows = fakeWindows(root, { pid: 11, parent: 10, created: 101n, onEnd: () => windows.list.push({ pid: 12, parent: 11, created: 102n }) })
+  assert.equal(await endProcessTree(10, windows.system), true)
+  assert.deepEqual(windows.log, [10, 11, 12])
+
+  let next = 11
+  const born = (parent: number): void => { const pid = next++; endless.list.push({ pid, parent, created: BigInt(pid), onEnd: () => born(pid) }) }
+  const endless = fakeWindows({ pid: 10, parent: 1, created: 1n, onEnd: () => born(10) })
+  assert.equal(await endProcessTree(10, endless.system), true)
+  assert.equal(endless.log.length, 11)
+  assert.equal(endless.leaked(), false)
+})
+
+test('a failed inventory is reported only while nothing has been ended', async () => {
+  const tree = (): FakeProcess[] => [{ pid: 10, parent: 1, created: 100n }, { pid: 11, parent: 10, created: 101n }]
+  const before = fakeWindows(...tree())
+  before.failAt = 1
+  await assert.rejects(endProcessTree(10, before.system), /inventory failed/)
+  assert.deepEqual(before.log, [])
+  assert.equal(before.leaked(), false)
+  // Looking the tree up again by number could now reach a process that has nothing to do with it.
+  const after = fakeWindows(...tree())
+  after.failAt = 2
+  assert.equal(await endProcessTree(10, after.system), true)
+  assert.deepEqual(after.log, [10, 11])
+  assert.equal(after.leaked(), false)
+})
+
+test('a process that does not end in time is not reported as ended', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let time = 0
+  t.mock.method(performance, 'now', () => time)
+  const windows = fakeWindows({ pid: 10, parent: 1, created: 100n })
+  windows.system.terminate = () => true
+  let result: boolean | undefined
+  void endProcessTree(10, windows.system).then(value => { result = value })
+  for (; time <= 5_000; time += 10) {
+    assert.equal(result, undefined)
+    await new Promise(resolve => setImmediate(resolve))
+    t.mock.timers.tick(10)
+  }
+  await new Promise(resolve => setImmediate(resolve))
+  t.mock.timers.tick(10)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(result, false)
+  assert.equal(windows.leaked(), false)
+})
+
+test('Windows ends a real tree, but not the child of a root that has already exited', { skip: process.platform !== 'win32' }, async t => {
+  const forever = 'setInterval(() => {}, 1000)'
+  const parent = (then: string): string => `
+    const child = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(forever)}], { stdio: 'ignore', windowsHide: true, detached: true })
+    child.unref()
+    process.stdout.write(String(child.pid), () => { ${then} })
+  `
+  const start = async (then: string) => {
+    const root = spawn(process.execPath, ['-e', parent(then)], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true })
+    const [pid] = await once(root.stdout!, 'data')
+    const child = Number(pid)
+    t.after(() => { try { process.kill(child) } catch { /* already ended */ } })
+    return { root, child }
+  }
+  const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true } catch { return false } }
+  const running = await start(forever)
+  const exit = once(running.root, 'exit')
+  assert.equal(await endWindowsProcessTree(running.root.pid!), true)
+  await exit
+  assert.equal(alive(running.child), false)
+  assert.equal(await endWindowsProcessTree(running.root.pid!), false)
+
+  const exited = await start('process.exit(0)')
+  if (exited.root.exitCode === null) await once(exited.root, 'exit')
+  assert.equal(await endWindowsProcessTree(exited.root.pid!), false)
+  await delay(200)
+  assert.equal(alive(exited.child), true)
+})

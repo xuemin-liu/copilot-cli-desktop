@@ -356,6 +356,7 @@ import {
 import { resolveCopilotBinary, windowsSystemDirectory, windowsSystemExecutable, withCopilotPathAdditions } from './resolve-copilot.js'
 import { runProbe, stopBackgroundExec } from './background-exec.js'
 import { stopBackgroundGit } from './background-exec-git.js'
+import { stopPipedProcesses } from './piped-process.js'
 import { buildResumeArgs, isResumeMode, type ResumeMode } from './resume-args.js'
 import {
   checkedSessionLaunchArgs,
@@ -1889,7 +1890,8 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
       if (linked?.branch !== branch) throw new Error('Issue branch changed')
       await verify(cwd, branch)
     }
-    const events = await readAutomationEvents(await githubCliApi(app.getPath('userData')), repository, rule.template)
+    // This issue alone, as for the reservation. The checkout exists, so trouble with another issue would cost the start.
+    const events = await readAutomationEvents(await githubCliApi(app.getPath('userData')), repository, rule.template, undefined, {only:event.key})
     if (!events.some(e => e.key===event.key && e.version===event.version && e.actorId===event.actorId && e.head===event.head && e.branch===event.branch))
       throw new Error('Issue assignment or base changed')
     await createSessionTab(profile, 'new', null, [], null, title, {
@@ -20343,7 +20345,7 @@ app.on('before-quit', (event) => {
       // Open meetings are saved as they stand, for the next start to restore.
       await Promise.allSettled([commandsStopped, projectToolService?.dispose(), service?.stop(), quotaService?.stop(), meetingControl.close(), guestMcp.close(), ...meetingWrites.values(), guestSeatsWrite, desktopControl?.dispose()])
       // After everything above, which can still use git, and inside the deadline.
-      await stopBackgroundGit()
+      await Promise.all([stopBackgroundGit(), stopPipedProcesses()])
       desktopOverlay?.dispose()
       await removeBrowserLaunch(app.getPath('userData'), launchId)
         .catch(error => writeAppLog(`Could not remove browser helpers on quit: ${String(error)}`))
