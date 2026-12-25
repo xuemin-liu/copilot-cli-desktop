@@ -6151,7 +6151,7 @@ const skillProvisioningFailed = new Map<SessionCli, string>()
 const copilotNames = new Map<string, { sessionId: string; mtimeMs: number; value: CopilotSessionName | null }>()
 // Only submitted commands can produce a late user_named acknowledgement.
 const renamesSent = new Map<string, { title: string; at: number; awaiting: Set<string> }>()
-const renameInPrompt = new WeakSet<string[]>()
+const renameInPrompt = new WeakMap<string[], { title: string; entered: Promise<void> }>()
 
 // Once the command text is in the prompt, preserve its guarded Enter during
 // close or unload. The closing flush will wait for that exact submission.
@@ -6249,6 +6249,13 @@ function knownSessionName(tab: DesktopSessionTab): CopilotSessionName | null | u
   return known && known.sessionId === tab.lastSessionId ? known.value : undefined
 }
 
+function sessionNameAction(tab: DesktopSessionTab) {
+  const awaiting = renamesSent.get(tab.id)?.awaiting
+  const held = heldInput.get(tab.id)
+  const typing = held && renameInPrompt.get(held)
+  return nameSyncAction(tab, knownSessionName(tab), typing ? [...(awaiting ?? []), typing.title] : awaiting)
+}
+
 async function readSessionName(tabId: string): Promise<void> {
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
   const root = sessionNameRoots.get(tabId)
@@ -6262,7 +6269,7 @@ async function readSessionName(tabId: string): Promise<void> {
   const generated = generatedRenames.get(tabId)
   const request = titleRequests.get(tabId)
   const sent = renamesSent.get(tabId)
-  if (read.value && sent?.awaiting.has(read.value.name)) {
+  if (read !== known && read.value && sent?.awaiting.has(read.value.name)) {
     // The file may acknowledge an earlier Desktop action after another click.
     // Consume it once and move the baseline forward for subsequent polls.
     for (const title of sent.awaiting) {
@@ -6315,7 +6322,7 @@ function typeSessionRename(tabId: string, closing: boolean, generated: Generated
   const managed = managedTabs.get(tabId)
   const draft = promptDrafts.get(tabId)
   if (!tab || tab.wslDistro || !managed || !draft || tab.status !== 'running') return false
-  const action = nameSyncAction(tab, knownSessionName(tab))
+  const action = sessionNameAction(tab)
   const command = action.kind === 'rename' ? renameCommand(action.title) : null
   if (!command || action.kind !== 'rename') return false
   const session = managed.session
@@ -6347,9 +6354,12 @@ function typeSessionRename(tabId: string, closing: boolean, generated: Generated
     if (!holding()) return
     if (!sameSessionRecipient(tabId, session, recipientId)) { cancelHeldInput(tabId, true); return }
     if (!valid()) { release(); return }
-    renameInPrompt.add(held)
+    let finish!: () => void
+    const entered = new Promise<void>(resolve => { finish = resolve })
+    renameInPrompt.set(held, { title: action.title, entered })
     session.write(command, 'rename')
     scheduleHeldInput(held,() => {
+      finish() // Closing resumes after this synchronous Enter or cancellation.
       if (holding() && !sameSessionRecipient(tabId, session, recipientId)) { cancelHeldInput(tabId, true); return }
       if (holding() && !valid()) {
         session.write('\x03')
@@ -12286,7 +12296,7 @@ async function syncSessionName(tabId: string): Promise<boolean> {
   await readSessionName(tabId)
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
   if (!tab) return false
-  const action = nameSyncAction(tab, knownSessionName(tab))
+  const action = sessionNameAction(tab)
   if (action.kind === 'adopt') {
     tabsState = adoptCopilotTitle(tabsState, tabId, action.title)
     return true
@@ -12315,16 +12325,17 @@ async function refreshSessionNames(): Promise<void> {
 /** Before a tab closes: a rename that is still waiting goes to Copilot now, so the session keeps the tab's name. Skipped
  * while Copilot is mid-turn, since only Ctrl+C would make room and that would cancel the turn. */
 async function flushSessionName(tabId: string): Promise<void> {
-  await readSessionName(tabId)
-  const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
-  if (!tab || nameSyncAction(tab, knownSessionName(tab)).kind !== 'rename') return
   const held = heldInput.get(tabId)
-  if ((!held || !renameInPrompt.has(held)) && !await sendSessionRename(tabId, true)) return
+  if (held) await renameInPrompt.get(held)?.entered
+  await readSessionName(tabId)
+  const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+  if (!tab || sessionNameAction(tab).kind !== 'rename' || !await sendSessionRename(tabId, true)) return
   const end = Date.now() + 4_000
   while (Date.now() < end) {
     await new Promise((resolve) => setTimeout(resolve, 250))
     await readSessionName(tabId)
-    if (knownSessionName(tab)?.name === tab.title) return
+    const current = tabsState.tabs.find(candidate => candidate.id === tabId)
+    if (!current || current.lastSessionId !== tab.lastSessionId || sessionNameAction(current).kind !== 'rename') return
   }
   void writeAppLog(`Copilot did not confirm the new name for ${tabId} before it closed`).catch(() => {})
 }

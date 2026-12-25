@@ -54,9 +54,13 @@ export async function readCopilotSessionName(root: string, sessionId: string, kn
   catch { return { mtimeMs: 0, value: null } }
 }
 
-/** The command that renames the session in Copilot: one line, no control characters, bounded. */
+/** Copilot stores the bounded, single-line name that was actually typed. */
+function nativeName(title: string): string {
+  return title.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_COPILOT_NAME_CHARS)
+}
+
 export function renameCommand(title: string): string | null {
-  const name = title.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_COPILOT_NAME_CHARS)
+  const name = nativeName(title)
   return name ? `/rename ${name}` : null
 }
 
@@ -421,9 +425,16 @@ export class PromptDraft {
 export function nameSyncAction(
   tab: { title: string; autoTitle?: boolean; renamePending?: boolean; remote: boolean; lastSessionId: string | null },
   copilot: CopilotSessionName | null | undefined,
+  outstanding: Iterable<string> = [],
 ): { kind: 'none' } | { kind: 'adopt'; title: string } | { kind: 'rename'; title: string } | { kind: 'confirmed' } {
   if (tab.remote || !tab.lastSessionId || copilot === undefined) return { kind: 'none' }
   if (tab.autoTitle) return copilot && copilot.name !== tab.title ? { kind: 'adopt', title: copilot.name.slice(0, MAX_COPILOT_NAME_CHARS) } : { kind: 'none' }
   if (!tab.renamePending) return { kind: 'none' }
-  return copilot?.name === tab.title ? { kind: 'confirmed' } : { kind: 'rename', title: tab.title }
+  const title = nativeName(tab.title)
+  // A previous command can still replace a matching value on disk.
+  if (copilot?.name === title) {
+    for (const other of outstanding) if (other !== title) return { kind: 'rename', title }
+    return { kind: 'confirmed' }
+  }
+  return { kind: 'rename', title }
 }

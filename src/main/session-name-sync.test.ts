@@ -211,6 +211,14 @@ test('a tab follows Copilot\'s name until someone names it, and then Copilot is 
   assert.deepEqual(nameSyncAction(named, { name: 'Say hello please', userNamed: false }), { kind: 'rename', title: 'Fix login' })
   assert.deepEqual(nameSyncAction(named, null), { kind: 'rename', title: 'Fix login' }, 'a session Copilot has not named yet')
   assert.deepEqual(nameSyncAction(named, { name: 'Fix login', userNamed: true }), { kind: 'confirmed' })
+  const spaced = { ...named, title: 'Fix  login' }
+  assert.deepEqual(nameSyncAction(spaced, null), { kind: 'rename', title: 'Fix login' })
+  for (const userNamed of [false, true]) {
+    const stored = { name: 'Fix login', userNamed }
+    assert.deepEqual(nameSyncAction(spaced, stored), { kind: 'confirmed' })
+    assert.deepEqual(nameSyncAction(spaced, stored, ['Earlier title']), { kind: 'rename', title: 'Fix login' })
+    assert.deepEqual(nameSyncAction(spaced, stored, ['Earlier title', 'Fix login']), { kind: 'rename', title: 'Fix login' })
+  }
   assert.deepEqual(nameSyncAction({ ...named, remote: true }, null), { kind: 'none' })
   assert.deepEqual(nameSyncAction({ ...named, lastSessionId: null }, null), { kind: 'none' })
   // A tab saved by an older release, or named when it started: nothing is typed into it unasked.

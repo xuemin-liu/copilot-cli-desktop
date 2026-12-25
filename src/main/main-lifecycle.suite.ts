@@ -6763,8 +6763,14 @@ for (const sent of [false, true]) {
   }))
 }
 
-for (const confirmedFirst of [true, false]) {
-  test('history rename survives a prior Desktop acknowledgement ' + (confirmedFirst ? 'before' : 'after') + ' the click', async () => fixture(async (h, directory) => {
+for (const { confirmedFirst, original, closing } of [
+  { confirmedFirst: true, original: 'Initial', closing: false },
+  { confirmedFirst: false, original: 'Initial', closing: false },
+  { confirmedFirst: false, original: 'Repair login', closing: false },
+  { confirmedFirst: false, original: 'Repair login', closing: true },
+]) {
+  const when = confirmedFirst ? 'before' : 'after'
+  test(`history rename survives acknowledgement ${when} click from ${original}, closing=${closing}`, async () => fixture(async (h, directory) => {
     const { profile } = configure(h, directory)
     profile.defaultResumeMode = 'new'
     h.createTestWindow()
@@ -6775,15 +6781,28 @@ for (const confirmedFirst of [true, false]) {
       await writeFile(file, 'name: Earlier title\nuser_named: true\n')
       await h.refreshNames()
     }
-    await writeSessionName(directory, tab.lastSessionId!, 'Initial')
+    await writeSessionName(directory, tab.lastSessionId!, original)
     spawn.emitData('> \r\n <- open sidebar | / commands\r\n')
-    await h.request('desktop:rename-tab', tab.id, 'Earlier title')
+    await h.request('desktop:rename-tab', tab.id, 'Earlier  title')
     await waitFor(() => spawn.written, keys => keys.at(-1) === '\r', 'earlier rename submitted')
     assert.deepEqual(spawn.written, ['/rename Earlier title', '\r'])
     if (confirmedFirst) await confirmEarlier()
     await h.request('desktop:write-tab', tab.id, 'draft')
     h.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Repair login' }))
     assert.equal(await h.request('desktop:rename-from-history', tab.id), null)
+    await h.refreshNames()
+    assert.equal((await h.request('desktop:get-state')).tabs[0]!.renamePending, true)
+    if (closing) {
+      // The on-disk name still matches, but the first command can overwrite it.
+      const close = h.request('desktop:close-tab', tab.id)
+      await waitFor(() => spawn.written, keys => keys.includes('/rename Repair login'), 'corrective rename at close')
+      await confirmEarlier()
+      await waitFor(() => spawn.written, keys => keys.at(-1) === '\r', 'corrective Enter')
+      await writeSessionName(directory, tab.lastSessionId!, 'Repair login')
+      await close
+      assert.deepEqual(spawn.written.slice(-2), ['/rename Repair login', '\r'])
+      return
+    }
     if (!confirmedFirst) await confirmEarlier()
     await h.refreshNames()
     assert.equal((await h.request('desktop:get-state')).tabs[0]!.title, 'Repair login')
