@@ -6,17 +6,18 @@ import {mkdtemp,rm,readFile} from 'node:fs/promises'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {WorkflowAutomations,AutomationLaunchRefused,type AutomationHost} from './workflow-automations.js'
-import {assignmentStillCurrent,readAutomationEvents} from './workflow-automation-source.js'
+import {AssignmentMemory,assignmentStillCurrent,readAutomationEvents} from './workflow-automation-source.js'
+import {GithubReadFailed} from './workflow-github.js'
 import {deliveryScope} from './automation-delivery.js'
 const head='a'.repeat(40)
 async function fixture(action:(h:Awaited<ReturnType<typeof setup>>)=>Promise<void>):Promise<void>{const h=await setup();try{await action(h)}finally{h.close();await rm(h.dir,{recursive:true,force:true})}}
 async function setup(){
   const dir=await mkdtemp(join(tmpdir(),'workflow-rules-')),path=join(dir,'rules.sqlite')
-  let now=Date.parse('2026-11-02T12:00:00Z'),launches=0,interrupts=0,scope='a'.repeat(64),reads=0
+  let now=Date.parse('2026-11-02T12:00:00Z'),elapsed=0,launches=0,interrupts=0,scope='a'.repeat(64),reads=0
   const checks:object[]=[],assignments:object[]=[]
-  const issue={state:'open',title:'Bug token=fixture-secret',body:'Please investigate',assignees:[{id:8}]}
+  const issue={number:1,repository_url:'https://api.github.com/repos/owner/repo',updated_at:'2026-11-02T11:00:00Z',state:'open',title:'Bug token=fixture-secret',body:'Please investigate',assignees:[{id:8}]}
   let wait:(()=>Promise<void>)|null=null
-  const host:AutomationHost={changed:()=>{},interrupt:()=>{interrupts++},ready:()=>true,scopeKey:()=>scope,now:()=>now,
+  const host:AutomationHost={changed:()=>{},interrupt:()=>{interrupts++},ready:()=>true,scopeKey:()=>scope,now:()=>now,elapsed:()=>elapsed,
     api:async(path)=>{
       reads++
       if(wait){const w=wait;wait=null;await w()}
@@ -27,7 +28,7 @@ async function setup(){
       if(path==='repos/owner/repo/commits/main')return {sha:head}
       if(path.endsWith('/check-runs?per_page=100'))return [{check_runs:checks}]
       if(path.endsWith('/issues/events?per_page=100'))return [assignments]
-      if(path==='repos/owner/repo/issues?assignee=viewer&state=open&per_page=100')return [[{number:1}]]
+      if(path==='repos/owner/repo/issues?assignee=viewer&state=open&per_page=100')return [issue.state==='open'&&issue.assignees.some(a=>a.id===8)?[{...issue}]:[]]
       if(path==='repos/owner/repo/issues/1/events?per_page=100')return [assignments]
       if(path==='repos/owner/repo/issues/1')return issue
       throw new Error('Unexpected fixture path')
@@ -35,12 +36,12 @@ async function setup(){
   }
   let store=new WorkflowAutomations(path,host)
   return {dir,path,host,issue,get store(){return store},close:()=>store.close(),reopen:()=>{store.close();store=new WorkflowAutomations(path,host)},
-    advance:(milliseconds=120001)=>{now+=milliseconds},launches:()=>launches,interrupts:()=>interrupts,reads:()=>reads,revoke:()=>{scope='b'.repeat(64)},
+    advance:(milliseconds=120001)=>{now+=milliseconds;elapsed+=milliseconds},setClock:(milliseconds:number)=>{now+=milliseconds},launches:()=>launches,interrupts:()=>interrupts,reads:()=>reads,revoke:()=>{scope='b'.repeat(64)},
     block:(fn:()=>Promise<void>)=>{wait=fn},
     clearChecks:()=>{checks.length=0},
     fail:(id:number,{actor=9,completedAt=now+1,runId=id}={})=>{checks.push({id:runId,name:`unit-${id} token=fixture-secret`,app:{id:actor},status:'completed',conclusion:'failure',completed_at:new Date(completedAt).toISOString()})},
     pass:(id:number)=>{const index=checks.findIndex(check=>(check as {id:number}).id===id);if(index>=0)checks.splice(index,1)},
-    assign:(id=assignments.length+1)=>{assignments.push({id,event:'assigned',actor:{id:7},assignee:{id:8},issue:{number:1},created_at:new Date(now+1).toISOString()})},
+    assign:(id=assignments.length+1)=>{issue.updated_at=new Date(now+1).toISOString();assignments.push({id,event:'assigned',actor:{id:7},assignee:{id:8},issue:{number:1},created_at:new Date(now+1).toISOString()})},
   }
 }
 test('edited issue text replaces the selected preview atomically and only the latest ID can start',async()=>fixture(async h=>{
@@ -192,12 +193,12 @@ for(const nextIntake of [false,true])test(nextIntake
   ?'new intake after a replacement preserves queued assignments at capacity'
   :'replacing a preview at capacity preserves the other queued assignment',async()=>fixture(async h=>{
   const api=h.host.api
-  const second={...h.issue,body:'Unchanged'}
-  const issues=[{number:1},{number:2}]
+  const second={...h.issue,number:2,body:'Unchanged'},third={...second,number:3,body:'New issue'}
+  const issues=[h.issue,second]
   h.host.api=async(path,paged)=>{
     if(path.includes('/issues?assignee='))return [issues]
     if(path.endsWith('/issues/2'))return second
-    if(path.endsWith('/issues/3'))return {...second,body:'New issue'}
+    if(path.endsWith('/issues/3'))return third
     return api(path.replace(/\/issues\/[23]\/events/,'/issues/1/events'),paged)
   }
   await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
@@ -210,7 +211,7 @@ for(const nextIntake of [false,true])test(nextIntake
     second.body='Edited'
     const queued=h.store.previews().find(p=>p.key.endsWith('/issue/2'))!
     await h.store.startPreview(queued.id)
-    issues.push({number:3})
+    issues.push(third)
     h.advance()
   }else h.issue.body='Edited'
   await h.store.tick()
@@ -647,7 +648,8 @@ test('full pending history survives age pruning, obsolete revisions no longer bl
 test('assignment source requires current open assignment and default-branch reads are consistent',async()=>fixture(async h=>{
   h.assign();assert.equal((await readAutomationEvents(h.host.api,'owner/repo','assigned-issue')).length,1)
   const api=h.host.api
-  h.host.api=async(path,paged)=>path==='repos/owner/repo/issues/1'?{state:'closed',assignees:[{id:8}]}:api(path,paged)
+  // Closed while its events are read.
+  h.host.api=async(path,paged)=>{if(path.endsWith('/issues/1/events?per_page=100'))h.issue.state='closed';return api(path,paged)}
   assert.equal((await readAutomationEvents(h.host.api,'owner/repo','assigned-issue')).length,0)
   let reads=0
   await assert.rejects(readAutomationEvents(async(path,paged)=>path==='repos/owner/repo/commits/main'&&++reads===2?{sha:'b'.repeat(40)}:api(path,paged),'owner/repo','default-ci'),/changed/)
@@ -763,21 +765,22 @@ test('queued previews share source-failure backoff instead of one request per pr
 test('an assignment is asked about again without reading the default branch\'s commit, which may move',async()=>{
   const reads:string[]=[]
   let assignment=1,actor=7,assignee=8,state='open',branch='main',head='a'.repeat(40)
+  const issue=()=>({number:1,state,title:'Title',body:'Body',assignees:[{id:assignee}],updated_at:'2026-12-01T00:00:00Z',repository_url:'https://api.github.com/repos/owner/repo'})
   const api=async(path:string):Promise<unknown>=>{
     reads.push(path)
     if(path==='user')return {id:8,login:'viewer'}
     if(path==='repos/owner/repo')return {default_branch:branch}
     if(path==='repos/owner/repo/commits/main')return {sha:head}
-    if(path.includes('issues?'))return [[{number:1}]]
+    if(path.includes('issues?'))return [[issue()]]
     if(path.includes('/issues/1/events?'))return [[{id:assignment,event:'assigned',actor:{id:actor},assignee:{id:8},created_at:'2026-12-01T00:00:00Z'}]]
-    if(path==='repos/owner/repo/issues/1')return {state,title:'Title',body:'Body',assignees:[{id:assignee}]}
+    if(path==='repos/owner/repo/issues/1')return issue()
     throw new Error('Unexpected GitHub read '+path)
   }
   const [event]=await readAutomationEvents(api,'owner/repo','assigned-issue')
   const current=()=>assignmentStillCurrent(api,'owner/repo',event!)
   head='b'.repeat(40);reads.length=0
   assert.equal(await current(),true)
-  assert.deepEqual(reads.filter(path=>path.includes('/commits/')),[])
+  assert.deepEqual(reads,['repos/owner/repo','user','repos/owner/repo/issues/1/events?per_page=100','repos/owner/repo/issues/1'],'this issue alone, and no commit')
   assignment=2;assert.equal(await current(),false,'assigned again');assignment=1
   actor=9;assert.equal(await current(),false,'another actor');actor=7
   assignee=9;assert.equal(await current(),false,'no longer assigned');assignee=8
@@ -787,3 +790,264 @@ test('an assignment is asked about again without reading the default branch\'s c
   assert.equal(await assignmentStillCurrent(api,'owner/other',event!),false)
   assert.equal(await assignmentStillCurrent(api,'owner/repo',{...event!,key:'github/owner/repo/pull/1'}),false)
 })
+
+const issueList='repos/owner/repo/issues?assignee=viewer&state=open&per_page=100'
+/** The fixture's rule on automatic, with the paths it reads. `intercept` can answer in place of the fixture. */
+async function assignedRule(h:Awaited<ReturnType<typeof setup>>,intercept:(path:string)=>unknown=()=>undefined):Promise<{paths:string[];take:()=>string[]}>{
+  const paths:string[]=[],api=h.host.api
+  h.host.api=async(path,paged)=>{paths.push(path);const answer=await intercept(path);return answer===undefined?api(path,paged):answer}
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  await h.store.setMode(h.store.rules()[0]!.id,'automatic')
+  return {paths,take:()=>paths.splice(0)}
+}
+const issueEvents=(number=1):string=>`repos/owner/repo/issues/${number}/events?per_page=100`
+const frame=['repos/owner/repo','repos/owner/repo/commits/main','user']
+
+test('a poll reads the events of an issue only until its assignment is certain, and a baseline always does',async()=>fixture(async h=>{
+  h.assign(5)
+  const {take}=await assignedRule(h)
+  assert.deepEqual(take(),['users/assigner',...frame,issueList,issueEvents(),issueList,frame[1],...frame,issueList,issueEvents(),issueList,frame[1]])
+  h.advance(119_999);await h.store.tick()
+  assert.ok(take().includes(issueEvents()),'119 seconds after the first sight is too early')
+  h.advance();await h.store.tick()
+  assert.ok(take().includes(issueEvents()),'read once more, and now it is certain')
+  h.advance();await h.store.tick()
+  assert.deepEqual(take(),[...frame,issueList,frame[1]])
+  // A rule made now has to see the same version that the polls see, from GitHub itself.
+  await h.store.setMode(h.store.rules()[0]!.id,'automatic')
+  assert.ok(take().includes(issueEvents()))
+  await h.store.setPaused(true);await h.store.setPaused(false)
+  assert.ok(take().includes(issueEvents()))
+  // A comment changes the issue, not its assignment.
+  h.issue.updated_at='2026-11-02T13:00:00Z';h.advance();await h.store.tick()
+  assert.ok(take().includes(issueEvents()))
+  assert.equal(h.store.previews().length,0)
+  assert.equal(h.launches(),0)
+}))
+
+test('setting the computer clock forward does not make a young assignment certain',async()=>fixture(async h=>{
+  h.assign(5)
+  const {take}=await assignedRule(h)
+  for(let poll=0;poll<3;poll++){
+    h.setClock(3_600_000);take();await h.store.tick()
+    assert.ok(take().includes(issueEvents()))
+  }
+}))
+
+for(const [what,hidden] of [['events',(path:string)=>path===issueEvents()],['issue',(path:string)=>path.endsWith('/issues/1')],
+  ['issues',(path:string)=>path.includes('/issues')]] as const)test(`a start keeps its preview while GitHub hides the ${what} of an issue that is still assigned`,async()=>fixture(async h=>{
+  let hide=false
+  await assignedRule(h,path=>{if(hide&&hidden(path))throw new GithubReadFailed(404,false)})
+  h.host.ready=()=>false
+  h.assign(5);h.advance();await h.store.tick()
+  assert.equal(h.store.previews()[0]?.state,'preview')
+  h.host.ready=()=>true;hide=true
+  h.advance(10_000);await h.store.tick()
+  assert.equal(h.store.previews()[0]?.state,'preview')
+  assert.equal(h.store.rules()[0]?.health,'source unavailable')
+  hide=false
+  for(let poll=0;poll<3;poll++){h.advance();await h.store.tick()}
+  assert.deepEqual(h.store.previews().map(p=>p.state),['started'])
+  assert.equal(h.launches(),1)
+}))
+
+for(const action of ['enabling','resuming'] as const)test(`${action} a rule fails while GitHub hides the events of an assigned issue, and starts nothing old`,async()=>fixture(async h=>{
+  let hide=false
+  const api=h.host.api
+  h.host.api=async(path,paged)=>{if(hide&&path===issueEvents())throw new GithubReadFailed(404,false);return api(path,paged)}
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  const id=h.store.rules()[0]!.id
+  if(action==='resuming'){await h.store.setMode(id,'automatic');await h.store.setPaused(true)}
+  // GitHub's clock is ahead of this computer's, so the time of the assignment does not tell that it is old.
+  h.assign(5);h.setClock(-30_000)
+  if(action==='enabling'){h.advance(0);await h.store.tick()}
+  const before=h.store.rules()[0]!
+  hide=true
+  await assert.rejects(action==='enabling'?h.store.setMode(id,'automatic'):h.store.setPaused(false))
+  assert.deepEqual([h.store.rules()[0]!.mode,h.store.rules()[0]!.revision],[before.mode,before.revision])
+  hide=false
+  await (action==='enabling'?h.store.setMode(id,'automatic'):h.store.setPaused(false))
+  for(let poll=0;poll<3;poll++){h.advance();await h.store.tick()}
+  assert.equal(h.launches(),0)
+}))
+
+test('an issue deleted while a poll reads its events is no failure',async()=>fixture(async h=>{
+  h.assign(5)
+  let gone=false
+  const {take}=await assignedRule(h,path=>{if(path===issueEvents()&&gone){h.issue.state='closed';throw new GithubReadFailed(404,false)}})
+  gone=true
+  take();h.advance();await h.store.tick()
+  assert.ok(take().includes(issueEvents()))
+  assert.equal(h.store.rules()[0]!.health,'automatic')
+}))
+
+test('an outdated history at the poll that settles an assignment hides a newer one for a limited time',async()=>fixture(async h=>{
+  h.assign(5)
+  let outdated:unknown
+  const {take}=await assignedRule(h,path=>path===issueEvents()?outdated:undefined)
+  outdated=structuredClone(await h.host.api(issueEvents(),true))
+  h.host.ready=()=>false
+  // The list already shows the change, and the history does not.
+  h.assign(7);h.issue.updated_at='2026-11-02T15:00:00Z'
+  h.advance();await h.store.tick()
+  h.advance();await h.store.tick()
+  outdated=undefined;take()
+  let polls=0
+  for(;!h.store.previews().length&&polls<20;polls++){h.advance(60_000);await h.store.tick()}
+  assert.equal(h.store.previews().length,1)
+  assert.equal(polls,10)
+  assert.equal(take().filter(path=>path===issueEvents()).length,1,'the polls until then read no history')
+}))
+
+test('an issue that changes between the two lists stays uncertain',async()=>fixture(async h=>{
+  h.assign(5)
+  let comments=0
+  const {take}=await assignedRule(h,path=>{if(path===issueEvents())h.issue.updated_at=new Date(Date.parse('2026-11-02T14:00:00Z')+1000*++comments).toISOString()})
+  for(let poll=0;poll<4;poll++){
+    h.advance();take();await h.store.tick()
+    assert.ok(take().includes(issueEvents()))
+  }
+}))
+
+test('the title and text of a certain issue are still the current ones',async()=>fixture(async h=>{
+  h.assign(5)
+  const memory=new AssignmentMemory((()=>{let time=0;return()=>time+=200_000})())
+  const read=(reuse:boolean)=>readAutomationEvents(h.host.api,'owner/repo','assigned-issue',undefined,{memory,reuse})
+  const [first]=await read(true)
+  await read(true)
+  const reads=h.reads()
+  h.issue.title='New title'
+  const [later]=await read(true)
+  assert.equal(h.reads()-reads,5)
+  assert.match(later!.body,/^Issue #1: New title\n/)
+  assert.deepEqual({...later,body:''},{...first,body:''})
+}))
+
+test('a new assignment starts once, and an outdated answer of GitHub afterwards starts nothing',async()=>fixture(async h=>{
+  h.assign(5)
+  let outdated:unknown
+  const {take}=await assignedRule(h,path=>path===issueEvents()?outdated:undefined)
+  for(let poll=0;poll<3;poll++){h.advance();await h.store.tick()}
+  outdated=await h.host.api(issueEvents(),true)
+  outdated=structuredClone(outdated)
+  const before=outdated;outdated=undefined
+  h.advance();h.assign(6);take();await h.store.tick()
+  assert.equal(h.launches(),1)
+  assert.deepEqual(take().slice(-6),[...frame,issueEvents(),'repos/owner/repo/issues/1',frame[1]],'a start asks for its own issue only')
+  h.host.changed=()=>{}
+  const versions=()=>h.store.previews().map(p=>p.version)
+  const started=versions()
+  // The same assignment under an older time and an older history, then under the right ones again.
+  const now=h.issue.updated_at
+  outdated=before;h.issue.updated_at='2026-11-02T11:00:00Z'
+  for(let poll=0;poll<3;poll++){h.advance();await h.store.tick()}
+  outdated=undefined;h.issue.updated_at=now
+  for(let poll=0;poll<3;poll++){h.advance();await h.store.tick()}
+  assert.deepEqual(versions(),started)
+  assert.equal(h.launches(),1)
+}))
+
+test('a slow reading that finishes after a newer one reports the newer assignment',async()=>fixture(async h=>{
+  const memory=new AssignmentMemory(),api=h.host.api
+  h.assign(5)
+  let release=()=>{},slow=true
+  const held=new Promise<void>(resolve=>{release=resolve})
+  const read=()=>readAutomationEvents(async(path,paged)=>{
+    const answer=structuredClone(await api(path,paged))
+    if(slow&&path===issueEvents()){slow=false;await held}
+    return answer
+  },'owner/repo','assigned-issue',undefined,{memory})
+  const older=read()
+  while(slow)await new Promise(resolve=>setImmediate(resolve))
+  h.assign(6)
+  const newer=await read()
+  release()
+  assert.equal((await older)[0]!.version,newer[0]!.version)
+}))
+
+test('a list whose pages shift hides no issue, also when the person selects Start',async()=>fixture(async h=>{
+  let lists=0,hide=false
+  const {take}=await assignedRule(h,path=>path===issueList&&(++lists,hide)?[[]]:undefined)
+  h.host.ready=()=>false
+  h.advance();h.assign(5)
+  lists=0
+  const api=h.host.api
+  h.host.api=async(path,paged)=>{if(path===issueEvents())hide=true;return api(path,paged)}
+  take();await h.store.tick()
+  assert.equal(lists,2)
+  assert.ok(take().includes('repos/owner/repo/issues/1'),'missing from the second list, so asked for by number')
+  assert.deepEqual(h.store.previews().map(p=>p.state),['preview'])
+  h.host.ready=()=>true
+  await h.store.startPreview(h.store.previews()[0]!.id)
+  assert.equal(lists,2)
+  assert.equal(h.launches(),1)
+}))
+
+for(const [what,answer] of [
+  ['answers 410',()=>{throw new GithubReadFailed(410,false)}],
+  ['answers 404',()=>{throw new GithubReadFailed(404,false)}],
+  ['is now in another repository',(issue:object)=>({...issue,repository_url:'https://api.github.com/repos/owner/other'})],
+  ['has another number after a move',(issue:object)=>({...issue,number:40})],
+] as const)test(`a waiting issue that ${what} goes stale and does not hold up the next one`,async()=>fixture(async h=>{
+  let removed=false
+  const second={...h.issue,number:2}
+  await assignedRule(h,path=>{
+    if(path===issueList)return [removed?[second]:[h.issue,second]]
+    if(path===issueEvents(2))return [[{id:Date.parse(h.issue.updated_at),event:'assigned',actor:{id:7},assignee:{id:8},created_at:new Date(Date.parse(h.issue.updated_at)).toISOString()}]]
+    if(path.endsWith('/issues/2'))return second
+    if(removed&&path.endsWith('/issues/1'))return answer(h.issue)
+    return undefined
+  })
+  h.host.ready=()=>false
+  h.advance();h.assign(5)
+  await h.store.setMode(h.store.rules()[0]!.id,'automatic')
+  h.advance();h.assign(6);second.updated_at=h.issue.updated_at
+  await h.store.tick()
+  const waiting=()=>Object.fromEntries(h.store.previews().map(p=>[p.key.at(-1),p.state]))
+  assert.deepEqual(waiting(),{1:'preview',2:'preview'})
+  removed=true;h.host.ready=()=>true
+  h.advance();await h.store.tick()
+  assert.deepEqual(waiting(),{1:'stale',2:'started'})
+}))
+
+test('a repository GitHub does not show is a failure of the source, not of the issue, and a renamed one still works',async()=>fixture(async h=>{
+  let fail=false,renamed=false
+  await assignedRule(h,path=>{
+    if(path!=='repos/owner/repo')return undefined
+    if(fail)throw new GithubReadFailed(404,false)
+    return renamed?{default_branch:'main',full_name:'Owner/New-name'}:undefined
+  })
+  h.host.ready=()=>false
+  h.advance();h.assign(5);await h.store.tick()
+  h.host.ready=()=>true
+  fail=true
+  await h.store.startPreview(h.store.previews()[0]!.id)
+  assert.equal(h.store.previews()[0]!.state,'preview')
+  assert.equal(h.store.rules()[0]!.health,'source unavailable')
+  fail=false;renamed=true;h.issue.repository_url='https://api.github.com/repos/owner/new-name'
+  h.advance(300_000);await h.store.startPreview(h.store.previews()[0]!.id)
+  assert.equal(h.launches(),1)
+}))
+
+test('events of many issues are read four at a time, and one failure fails the reading',async()=>fixture(async h=>{
+  const issues=Array.from({length:20},(_,index)=>({...h.issue,number:index+1}))
+  let open=0,most=0,calls=0,broken=false
+  const api:typeof h.host.api=async(path,paged)=>{
+    calls++
+    if(path===issueList)return [issues]
+    const number=/issues\/(\d+)\/events/.exec(path)?.[1]
+    if(!number)return h.host.api(path,paged)
+    most=Math.max(most,++open)
+    await new Promise(resolve=>setImmediate(resolve))
+    open--
+    if(broken&&number==='7')throw new GithubReadFailed(502,false)
+    return [[{id:100+Number(number),event:'assigned',actor:{id:7},assignee:{id:8},created_at:h.issue.updated_at}]]
+  }
+  const events=await readAutomationEvents(api,'owner/repo','assigned-issue')
+  assert.deepEqual(events.map(e=>e.key),issues.map(issue=>`github/owner/repo/issue/${issue.number}`))
+  assert.deepEqual([most,calls],[4,26])
+  broken=true;calls=0
+  await assert.rejects(readAutomationEvents(api,'owner/repo','assigned-issue'),/unavailable/)
+  for(let turn=0;turn<50;turn++)await new Promise(resolve=>setImmediate(resolve))
+  assert.ok(calls<=4+10,`${calls} requests: nothing more is asked after the failure`)
+}))
