@@ -744,6 +744,7 @@ export interface TempReviewerGroup {
   id: string
   hostTabId: string | null
   hostSessionId: string | null
+  hostLaunch?: symbol
   hostKeyHash: string
   profileId: string
   projectPath: string
@@ -840,6 +841,21 @@ export const MAX_RETAINED_ENDED_GROUPS = 8
 
 export class TempReviewerRegistry {
   private readonly groups = new Map<string, TempReviewerGroup>()
+  private readonly turns = new WeakMap<object, TempReviewerGroup>()
+  private readonly launches = new WeakMap<object, { key: symbol; conversation: string | null }>()
+
+  /** An existing process can discover its first conversation late. Switching away
+   * and back, or restarting the process, must never restore its old binding. */
+  hostLaunch(session: object, conversation: string | null): symbol {
+    const prior = this.launches.get(session)
+    if (prior && (prior.conversation === null || prior.conversation === conversation)) {
+      prior.conversation = conversation
+      return prior.key
+    }
+    const key = Symbol()
+    this.launches.set(session, { key, conversation })
+    return key
+  }
   private endedCount = 0
   private readonly waiters = new Set<Waiter>()
 
@@ -913,6 +929,8 @@ export class TempReviewerRegistry {
   createGroup(init: {
     hostTabId: string | null
     hostSessionId: string | null
+    hostLaunch?: symbol | undefined
+    personTurn?: object | undefined
     profileId: string
     projectPath: string
     /** Already canonical in the session distribution. Windows cannot resolve it. */
@@ -943,14 +961,21 @@ export class TempReviewerRegistry {
       throw new Error('head and base must be full 40..64-character lowercase hex commit SHAs.')
     }
     const projectPath = init.wsl ? init.projectPath : resolve(init.projectPath)
+    const turnReview = init.personTurn && this.turns.get(init.personTurn)
+    if (turnReview?.outcome === 'round-limit' && init.retryOf === undefined) {
+      throw new Error('Use the linked blocker retry if available. An independent review requires a new user message.')
+    }
     // Check the handoff after all asynchronous start checks, before replacing the ended group.
     if (init.retryOf !== undefined) {
       const prior = init.hostTabId && this.latestForHost(init.hostTabId)
       if (!prior || prior.stage !== 'ended' || prior.outcome !== 'round-limit' || prior.retryOf || !prior.blockingHead
         || prior.roundLimitRecordId !== init.retryOf || prior.hostTabClosedAt !== null
-        || prior.hostSessionId !== init.hostSessionId || prior.profileId !== init.profileId
+        || (init.personTurn && turnReview !== prior) || prior.hostLaunch !== init.hostLaunch
+        || (prior.hostSessionId !== init.hostSessionId && !(prior.hostSessionId === null && prior.hostLaunch))
+        || prior.profileId !== init.profileId
         || prior.projectPath !== projectPath || !!prior.wsl !== !!init.wsl || prior.origin !== init.origin
-        || prior.deliveryTarget !== init.deliveryTarget || prior.prNumber !== init.prNumber || prior.prUrl !== init.prUrl
+        || prior.deliveryTarget !== init.deliveryTarget || prior.prNumber !== init.prNumber
+        || (prior.prUrl && init.prUrl && normalizePullUrlKey(prior.prUrl) !== normalizePullUrlKey(init.prUrl))
         || prior.repository.toLowerCase() !== init.repository.toLowerCase()) {
         throw new Error('Retry requires the first verified blocker handoff for this PR in the same session.')
       }
@@ -1021,6 +1046,7 @@ export class TempReviewerRegistry {
       id,
       hostTabId: init.hostTabId,
       hostSessionId: init.hostSessionId,
+      ...(init.hostLaunch ? { hostLaunch: init.hostLaunch } : {}),
       hostKeyHash: hashHostKey(hostKey),
       profileId: init.profileId,
       projectPath,
@@ -1060,6 +1086,7 @@ export class TempReviewerRegistry {
       skippedSeatsForHead: new Set<string>(),
     }
     this.groups.set(id, group)
+    if (init.personTurn) this.turns.set(init.personTurn, group)
     this.wakeAll()
     return { group, hostKey }
   }

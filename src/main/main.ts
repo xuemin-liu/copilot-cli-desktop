@@ -4260,6 +4260,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
   })
   session.on('session-id', (sessionId: string) => {
     if (managedTabs.get(id)?.session !== session) return
+    tempReviewers.hostLaunch(session, sessionId)
     if (sessionId && isProtectedSession(sessionId)) switchRecipients.add(id)
     if (!wiredTab?.cli && desktopConfig.pendingCopilotImports?.length) switchRecipients.add(id)
     if (isForkSessionId(sessionId)) {
@@ -9299,6 +9300,7 @@ async function startTempReviewersFlow(options: {
   prInput?: string | undefined
   prUrlInput?: string | undefined
   retryOf?: string | undefined
+  personTurn?: object | undefined
   headInput?: string | undefined
   baseInput?: string | undefined
   context?: string | undefined
@@ -9307,6 +9309,8 @@ async function startTempReviewersFlow(options: {
   askedFromPrompt?: { number: number | null; repository: string | null; prUrl?: string | null } | null
   delivery?: { grant: DeliveryGrant; current: () => boolean }
 }): Promise<{ ok: boolean; message: string; hostKey?: string }> {
+  const session = options.hostTabId ? managedTabs.get(options.hostTabId)?.session : undefined
+  const hostLaunch = session && tempReviewers.hostLaunch(session, options.hostSessionId)
   const runner = options.wsl ? null : await meetingGitRunner()
   if ((!runner && !options.wsl) || options.profile.general) {
     return { ok: false, message: 'Start temporary PR reviewers in a Git workspace project.' }
@@ -9532,6 +9536,12 @@ async function startTempReviewersFlow(options: {
     return { ok: false, message: `Cannot start ${clis.length} temporary reviewer session(s): ${seatsNow}/${MAX_TEMP_REVIEWER_TABS} temporary reviewer slots are already in use. Stop existing reviewers or reduce the reviewer list.` }
   }
   if (options.hostCurrent && !options.hostCurrent()) return { ok: false, message: 'The review host changed.' }
+  if (session && options.hostTabId) {
+    const live = tabsState.tabs.find(tab => tab.id === options.hostTabId)
+    if (managedTabs.get(options.hostTabId)?.session !== session || !live || tempReviewers.hostLaunch(session, live.lastSessionId) !== hostLaunch) {
+      return { ok: false, message: 'The review host changed.' }
+    }
+  }
   if ((options.delivery && !options.delivery.current()) || (options.wsl && !options.wsl.current())) {
     return { ok: false, message: 'The authorized delivery turn is no longer active.' }
   }
@@ -9541,6 +9551,8 @@ async function startTempReviewersFlow(options: {
     created = tempReviewers.createGroup({
       hostTabId: options.hostTabId,
       hostSessionId: options.hostSessionId,
+      hostLaunch,
+      personTurn: options.personTurn,
       profileId: options.profile.id,
       projectPath: checkoutRoot,
       wsl: !!options.wsl,
@@ -9617,7 +9629,9 @@ async function startTempReviewersCommand(
   const host = managedTabs.get(tab.id)?.session
   const folder = host?.sessionCwd ?? tab.worktree?.path ?? tab.launchWorktreePath ?? profile.path
   const conversation = sessionId ?? tab.lastSessionId ?? null
+  const personTurn = !tab.cli ? meetingReader(tab.id).activePersonTurn ?? undefined : undefined
   const hostCurrent = () => {
+    if (personTurn && meetingReader(tab.id).activePersonTurn !== personTurn) return false
     const live = resolveMeetingHostTab(tab.id)
     if (!host || managedTabs.get(tab.id)?.session !== host || host.status !== 'running' || !live.ok
       || live.profile.id !== profile.id || live.checkoutFolder !== folder) return false
@@ -9657,6 +9671,7 @@ async function startTempReviewersCommand(
     profile,
     hostTabId: tab.id,
     hostSessionId: conversation,
+    personTurn,
     hostCurrent,
     checkoutFolder: folder,
     prInput: request.pr,
