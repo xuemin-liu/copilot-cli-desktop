@@ -476,6 +476,65 @@ for (const rows of [257, 1000]) {
   })
 }
 
+for (const [cols, rows, enterDuring] of [[513, 30, false], [80, 257, false], [513, 30, true]] as const) {
+  test('alternate exit at ' + cols + 'x' + rows + ' keeps PTY height in order, enter during=' + enterDuring, async t => {
+    const { screen, reference, resize, write } = pairedScreens(t)
+    if (!enterDuring) await write('\x1b[?1049h')
+    resize(cols, rows)
+    await write((enterDuring ? '\x1b[?1049h' : '') + '\x1b[?1049l')
+    resize(80, 20)
+    await write('\x1b[?1049h\x1b[20;1H\r\n\x1b[H')
+    resize(80)
+    await write(redraw + '\x1b[17;1H' + working + '\r\n' + emptyBox.join('\r\n') + '\x1b[19;3H')
+    await expectState(screen, 'working')
+    await write('\x1b[H\x1bM\x1b[16;1H\x1b[2M\x1b[17;3H')
+    await delay(150)
+    const buffer = reference.buffer.active
+    assert.equal(buffer.getLine(buffer.baseY + 15)?.translateToString(true), working)
+    assert.equal(screen.currentRows()?.[15], working)
+    assert.equal(screen.activity, 'working')
+    assert.equal(screen.composer, null)
+  })
+}
+
+for (const scenario of ['full ring', 'active tall', 'active wide', 'recreated']) {
+  test('hidden alternate rows prevent trust after growth and a full erase: ' + scenario, async t => {
+    const { screen, reference, resize, write } = pairedScreens(t)
+    const frame = redraw + emptyBox.join('\r\n') + '\x1b[2;3H'
+    const paint = (row: number) => write(redraw + '\x1b[' + row + ';1H' + working + '\r\n'
+      + emptyBox.join('\r\n') + '\x1b[' + (row + 2) + ';3H')
+    if (scenario === 'recreated') {
+      await write('\x1b[?1049h')
+      resize(513, 30)
+      await write('\x1b[?1049l')
+      resize(80)
+      await write('\x1b[?1049h\x1b[24;1H\r\n' + frame)
+      resize(80, 30)
+      await paint(17)
+      assert.equal(reference.buffer.active.baseY, 1)
+    } else {
+      const full = scenario === 'full ring'
+      resize(80, full ? 300 : 40)
+      resize(80)
+      await write(frame)
+      await write('\x1b[?1049h' + frame + '\x1b[24;1H' + '\r\n'.repeat(full ? 240 : 3) + frame)
+      if (!full) resize(scenario === 'active tall' ? 80 : 600, scenario === 'active tall' ? 257 : 24)
+      resize(80, full ? 30 : 40)
+      await paint(full ? 23 : 34)
+      await write(full ? '\x1b[2T\x1b[27;3H' : '\x1b[1T\x1b[?25l')
+      const buffer = reference.buffer.active
+      assert.equal(buffer.getLine(buffer.baseY + (full ? 24 : 34))?.translateToString(true), working)
+    }
+    await delay(150)
+    unavailable(screen)
+    await write('\x1b[?1049l' + frame)
+    await expectState(screen, 'idle')
+    await write('\x1b[?1049h' + frame)
+    await delay(150)
+    assert.deepEqual(screen.composer, { state: 'empty' })
+  })
+}
+
 for (const mode of ['normal', 'alternate']) {
   test('a skipped width can repopulate tab stops on the ' + mode + ' screen', async t => {
     const { screen, resize, write, checkProgress } = pairedScreens(t)

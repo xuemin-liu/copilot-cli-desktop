@@ -177,14 +177,15 @@ const maxRows = 256
 const validSize = ({ cols, rows }: Size) => cols >= 2 && rows >= 1 && cols <= 512 && rows <= maxRows
 
 // xterm 6.0.0 retains the largest height while the alternate buffer is
-// empty. Once active, it trims hidden rows on resize only if the capacity
-// exceeds the new height. Otherwise baseY can point past the visible rows
-// even after ED 2. One slot beyond every supported height is sufficient.
-function noteSkippedHeight(term: headless.Terminal, rows: number): void {
+// empty. Keep the trim threshold above all supported heights for taller
+// panes, without allocating arbitrary scrollback. A full ring can still
+// leave hidden rows after a resize, so check alignment separately.
+function syncAlternateCapacity(term: headless.Terminal, capacity: number): void {
   const lines = (term as unknown as {
     _core: { _bufferService: { buffers: { alt: { lines: { length: number; maxLength: number } } } } }
   })._core._bufferService.buffers.alt.lines
-  if (!lines.length && rows > lines.maxLength) lines.maxLength = Math.min(maxRows + 1, rows)
+  // A switch during suspension still fills the bounded viewport.
+  if (!lines.length) lines.maxLength = Math.max(term.rows, capacity)
 }
 
 // ConPTY can redraw with home + text + erase-to-end on each line, without
@@ -267,6 +268,9 @@ export class TerminalActivity {
   private disposed: StopReason | undefined
   private unsupported = false
   private observingRecovery = false
+  private ptyRows: number
+  private alternateCapacity: number
+  private hiddenAlternateRows = false
   private readonly stale = new Set<headless.IBuffer['type']>()
   // A row-by-row repaint proves visible cells only. The renderer may
   // still have different wrap flags or hidden alternate-screen columns.
@@ -293,6 +297,7 @@ export class TerminalActivity {
   private value: ScreenActivity | null = null
 
   constructor(private readonly cli: SessionCli, size: Size, private readonly changed: () => void) {
+    this.ptyRows = this.alternateCapacity = Math.min(maxRows + 1, size.rows)
     this.term = new headless.Terminal({ ...(validSize(size) ? size : { cols: 80, rows: 24 }),
       allowProposedApi: true, scrollback: 0, convertEol: false, logLevel: 'off' })
     let restoringNormal = false
@@ -301,7 +306,14 @@ export class TerminalActivity {
       restoringNormal = false
       // Leaving the alternate buffer clears its history, but xterm can
       // retain the saved absolute row across visits.
-      if (this.observingRecovery && buffer.type === 'normal') this.staleCursor.add('alternate')
+      if (buffer.type === 'normal') {
+        this.hiddenAlternateRows = false
+        this.alternateCapacity = this.ptyRows
+        if (this.observingRecovery) {
+          this.staleCursor.add('alternate')
+          try { syncAlternateCapacity(this.term, this.alternateCapacity) } catch { this.dispose('error') }
+        }
+      }
       if (this.disposed || this.unsupported || !this.stale.size) return
       // xterm copies the outgoing cursor, except that ?1049l restores
       // the saved normal cursor. A bad save is handled by restore below.
@@ -676,6 +688,7 @@ export class TerminalActivity {
   private fullyRedrawn(): boolean {
     if (this.redraw !== 'homed' || this.pendingResizes) return false
     const buffer = this.term.buffer.active
+    if (this.hiddenAlternateRows && buffer.type === 'alternate') return false
     for (let i = 0; i < this.term.rows; i++) {
       if (buffer.getLine(buffer.baseY + i)?.translateToString().includes(unseen) !== false) return false
     }
@@ -691,7 +704,13 @@ export class TerminalActivity {
           // Keep parsing at the last bounded size while suspended. Only
           // the newest queued resize can start a fresh observation.
           this.pendingResizes--
-          if (!validSize(next)) noteSkippedHeight(this.term, next.rows)
+          // Track the PTY in write order. Leaving the alternate screen
+          // recreates its line list at this height, even while suspended.
+          this.ptyRows = Math.min(maxRows + 1, next.rows)
+          if (this.term.buffer.active.type === 'normal') {
+            this.alternateCapacity = Math.max(this.alternateCapacity, this.ptyRows)
+          }
+          if (!validSize(next)) syncAlternateCapacity(this.term, this.alternateCapacity)
           else {
             this.beforeResize(next)
             // Reflow updates saved rows in both buffers. On an incomplete
@@ -705,6 +724,13 @@ export class TerminalActivity {
               }
             }
             this.term.resize(next.cols, next.rows)
+            if (this.observingRecovery) {
+              syncAlternateCapacity(this.term, this.alternateCapacity)
+              // With hidden rows after resize, xterm can alias visible
+              // lines to the same storage. Even ED 2 cannot fix that.
+              this.hiddenAlternateRows = this.term.buffer.alternate.baseY > 0
+              if (this.hiddenAlternateRows) this.invalidate('alternate')
+            }
             if (!this.pendingResizes && this.awaitingRedraw) {
               this.unsupported = false
               this.redraw = 'waiting'
