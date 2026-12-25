@@ -3,7 +3,7 @@ import { lstatSync } from 'node:fs'
 import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
-import { branchListArgs, commitArgs, commitOid, commitDiffTreeArgs, configGetArgs, headMessageArgs, headParentsArgs, headTreesArgs, publishedRefsArgs, createBranchArgs, diffArgs, fastForwardArgs, fetchArgs, fetchRefspecsArgs, headRefArgs, logArgs, pushArgs, refFormatArgs, remoteListArgs, remoteUrlArgs, restoreArgs, stageArgs, stagedRawArgs, statusArgs, switchArgs, trackingArgs, unstageArgs, upstreamConfigArgs, upstreamRefArgs, worktreeListArgs, defaultBranchRefArgs, isAncestorArgs, verifyRefArgs, worktreeRemoveArgs, worktreeStatusArgs } from './git-commands.js'
+import { branchListArgs, commitArgs, commitOid, commitDiffTreeArgs, configGetArgs, headMessageArgs, headParentsArgs, headTreesArgs, publicationBranchesArgs, publishedRefsArgs, createBranchArgs, diffArgs, fastForwardArgs, fetchArgs, fetchRefspecsArgs, headRefArgs, logArgs, pushArgs, refFormatArgs, remoteListArgs, remoteUrlArgs, restoreArgs, stageArgs, stagedRawArgs, statusArgs, switchArgs, trackingArgs, unstageArgs, upstreamConfigArgs, worktreeListArgs, defaultBranchRefArgs, isAncestorArgs, verifyRefArgs, worktreeRemoveArgs, worktreeStatusArgs } from './git-commands.js'
 import { branchNameProblem, describeSwitchFailure } from './git-branch.js'
 import { DiscardRefused, checkSnapshotable, checkTrashable, pruneSnapshots, saveSnapshot, stampFiles } from './git-discard.js'
 import type { Snapshot } from './git-discard.js'
@@ -239,21 +239,26 @@ export interface ExpectedHead {
 }
 
 /** Missing remote refs are inconclusive when a narrow clone cannot resolve its configured upstream. */
-async function publicationRefs(run: (args: string[]) => Promise<GitRunResult>, oid?: string): Promise<string[] | null> {
+async function publicationRefs(run: (args: string[]) => Promise<GitRunResult>, oid: string, pushedTo?: string): Promise<string[] | null> {
   const published = await run(publishedRefsArgs(oid))
   if (!gitSucceeded(published)) return null
   const names = parsePublishedRefs(published.stdout.toString('utf8'))
   if (names.length > 0) return names
-  const absent = (result: GitRunResult) => result.exitCode === 1 && !result.timedOut && !result.cancelled && !result.stdoutTruncated && !result.stderr
-  const head = await run(headRefArgs())
-  if (absent(head)) return [] // Detached HEAD has no configured upstream.
-  const ref = head.stdout.toString('utf8').trim()
-  if (!gitSucceeded(head) || !ref.startsWith('refs/heads/')) return null
-  const branch = ref.slice('refs/heads/'.length)
-  const merge = await run(configGetArgs(`branch.${branch}.merge`))
-  if (absent(merge)) return []
-  if (!gitSucceeded(merge) || !gitSucceeded(await run(upstreamRefArgs(branch)))) return null
-  return []
+  if (pushedTo) return [pushedTo]
+  // A new branch at a published tip has no tracking config of its own. Check all branches at this commit.
+  // A mapped ref that hasn't been created or was pruned is different from an upstream with no fetch mapping.
+  const branches = await run(publicationBranchesArgs(oid))
+  if (!gitSucceeded(branches)) return null
+  const unmapped = new Set<string>()
+  for (const line of branches.stdout.toString('utf8').split(/\r?\n/)) {
+    const [ref, tracking] = line.split('\0')
+    if (ref?.startsWith('refs/heads/') && !tracking) unmapped.add(`branch.${ref.slice('refs/heads/'.length)}.merge`)
+  }
+  if (!unmapped.size) return []
+  const merges = await run(['config', '--null', '--name-only', '--get-regexp', '^branch[.].+[.]merge$'])
+  if (merges.exitCode === 1 && !merges.timedOut && !merges.cancelled && !merges.stdoutTruncated && !merges.stderr) return []
+  if (!gitSucceeded(merges)) return null
+  return merges.stdout.toString('utf8').split('\0').some(key => unmapped.has(key)) ? null : []
 }
 
 /** What git and its hooks printed, redacted and cut to the last few thousand characters. */
@@ -271,6 +276,8 @@ async function mapLimit<T>(items: readonly T[], limit: number, task: (item: T) =
 }
 
 export class GitService {
+  // Successful publishes are evidence even when the fetch mapping omits the branch or saving its config failed.
+  private readonly recentPublications = new Map<string, string>()
   private readonly projects = new Map<string, ProjectRuntime>()
   /** subscriber (a webContents id) -> profile id -> project */
   private readonly subscriptions = new Map<number, Map<string, ProjectRuntime>>()
@@ -1252,6 +1259,8 @@ export class GitService {
       if (!gitSucceeded(pushed)) return syncFailure(pushed)
       let upstreamNote = ''
       if (setUpstream) {
+        this.recentPublications.set(`${root}\0${branch.oid}`, `${remote}/${remoteBranch}`)
+        if (this.recentPublications.size > 512) this.recentPublications.delete(this.recentPublications.keys().next().value!)
         // `push --set-upstream` needs a branch name as its source, so the upstream is written by name once the push has succeeded.
         for (const args of upstreamConfigArgs(head, remote, remoteBranch)) {
           // The push is done either way: a folder that stopped being the project's meanwhile only loses the saved upstream.
@@ -1943,7 +1952,7 @@ export class GitService {
     const message = await run(headMessageArgs(oid))
     // A read that failed, timed out or was cut short is an error, never "nothing": an empty list would mean "not published".
     if (!gitSucceeded(message)) throw new Error('Could not read the message of the last commit')
-    const publishedTo = await publicationRefs(run, oid)
+    const publishedTo = await publicationRefs(run, oid, this.recentPublications.get(`${root}\0${oid}`))
     if (!publishedTo) throw new Error('Could not tell where the last commit is published. Check the upstream and fetch settings or make a new commit.')
     // The message becomes the editable text of the amend, so it is loaded whole or not at all: a shortened copy would silently replace it.
     const full = message.stdout.toString('utf8').replace(/\r\n/g, '\n').trimEnd()
@@ -1993,7 +2002,7 @@ export class GitService {
       // ordinary commit. Each of these is checked again before every attempt below.
       const run = (args: string[]): Promise<GitRunResult> => runtime.runner.run({ cwd: root, args, signal, timeoutMs: 15_000 })
       // Null when Git could not answer: an unknown publication status is never treated as "not published".
-      const publishedRefs = () => publicationRefs(run)
+      const publishedRefs = (oid: string) => publicationRefs(run, oid, this.recentPublications.get(`${root}\0${oid}`))
       const publicationUnknown = (): GitOperationResult =>
         refused('failed', 'Git could not say whether the last commit has been published, so it will not be amended. Check the upstream and fetch settings or make a new commit.')
       const publishedRefusal = (names: string[]): GitOperationResult =>
@@ -2005,7 +2014,7 @@ export class GitService {
         const parents = await run(headParentsArgs())
         if (!gitSucceeded(parents)) return refused('failed', 'Git could not read the last commit, so it will not be amended. Try again.')
         if (parents.stdout.toString('utf8').trim().split(' ').length > 2) return refused('failed', 'The last commit is a merge. Amend it from a terminal.')
-        const names = await publishedRefs()
+        const names = await publishedRefs(amend.headOid)
         if (names === null) return publicationUnknown()
         if (names.length > 0) return publishedRefusal(names)
         const trees = await run(headTreesArgs())
@@ -2070,7 +2079,7 @@ export class GitService {
             : mergeTarget ? new GitStaleError('The first parent or branch of the merge changed. Review the merge again.') : branchStale()
         }
         if (amend) {
-          const names = await publishedRefs()
+          const names = await publishedRefs(amend.headOid)
           if (names === null) throw new WriteRefused(publicationUnknown())
           if (names.length > 0) throw new WriteRefused(publishedRefusal(names))
         }

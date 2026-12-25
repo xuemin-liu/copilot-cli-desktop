@@ -832,3 +832,26 @@ test('single add call persists multiple non-overlapping notes across multiple hu
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('openDiffMatches compares the clicked diff with the one the session would read, and never writes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'git-notes-test-'))
+  try {
+    const { service } = makeFixture(dir)
+    const asked = { profileId: PROFILE, toolTabId: TAB_SHARED, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false }
+    const match = (value = asked) => service.openDiffMatches('session-a', 'owner-a', 10, value)
+    assert.equal(match(), 'missing')
+    assert.equal(match(), 'missing', 'asking reports nothing')
+    service.reportDiffContext(10, asked)
+    assert.equal(match(), 'same')
+    assert.equal(service.openDiffMatches('session-b', 'owner-b', 10, asked), 'missing', 'a session that cannot read the shared tab')
+    for (const patch of [{ path: 'src/b.ts' }, { staged: true }, { wholeFile: true }, { repoId: 'repo-2' }]) assert.equal(match({ ...asked, ...patch }), 'different')
+    // The session's own tab comes first, whichever was reported last.
+    service.reportDiffContext(10, { ...asked, toolTabId: TAB_A, repoId: 'repo-2' })
+    service.reportDiffContext(10, asked)
+    assert.equal(match(), 'different', 'the same relative path in another repository')
+    service.reportDiffContext(10, { ...asked, toolTabId: TAB_A })
+    assert.equal(match(), 'same')
+    service.reportDiffContext(10, null, { profileId: PROFILE, toolTabId: TAB_SHARED })
+    assert.equal(match(), 'missing', 'the panel is loading the diff again')
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})

@@ -29,6 +29,7 @@ import { MAX_TRANSFER_CHARS, transferPrompt, type SessionTransfer } from './sess
 import type { AgentSwitchPreview, AgentSwitchResult } from './session-agent-switch.js'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
+import type { GitNotesRequestOutcome } from './git-diff-notes.js'
 import { bundledGuideHash, readWslSkillBundle } from './wsl-skills.js'
 import { repository } from './test/meeting-repository.js'
 import type { CompletedTurn } from './meeting-turns.js'
@@ -63,6 +64,8 @@ interface Harness {
   folderRevision(profileId: string, id: string, owner: string): number
   simulateDocumentGit(): { writing: boolean; writeDuringFlush: boolean; flushes: string[] }
   mockDocumentRepo(tabId: string): void
+  /** The Git panel's repository is in `folder`. A WSL session also gets its notes bridge, as its launch opens it. */
+  notesRepo(tabId: string, folder: string): void
   observeGitRefresh(): string[]
   hasLiveTab(id: string): boolean
   /** Make the next Settings page loads fail, or succeed again. */
@@ -757,6 +760,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               if (sender !== sessionWindows.get(tabId).webContents.id) throw new Error('Unknown Git subscriber')
               return app.getPath('userData')
             }
+          },
+          notesRepo(tabId, folder) {
+            const tab = tabsState.tabs.find(t => t.id === tabId);
+            if (!tab.wslDistro) { gitServiceInstance().repoFolder = () => folder; return; }
+            wsl.repoFolder = () => folder;
+            wslToolsFor(desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId))(managedTabs.get(tabId).session);
           },
           simulateDocumentGit() {
             const state = { writing: false, writeDuringFlush: false, flushes: [] }
@@ -8456,6 +8465,119 @@ test('Enter appends Git cursor context once to an ordinary prompt and holds subs
   assert.deepEqual(await harness.request('desktop:write-tab', id, '\r', context), { gitCursorContextAttached: false })
   assert.deepEqual(spawn.written.slice(approval), ['\r'], 'approval input never receives code context')
 }))
+
+for (const where of ['host', 'wsl'] as const) {
+  /** An idle Copilot session with `src/a.ts` open in its Git panel. */
+  const notesPanel = async (h: Harness, directory: string) => {
+    const wsl = where === 'wsl'
+    const { profile, capabilities } = configure(h, directory)
+    const project = wsl ? createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default') : profile
+    project.defaultResumeMode = 'new'
+    h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [project], activeProfileId: project.id }, capabilities)
+    h.createTestWindow()
+    const id = wsl ? await h.createWslCopilot(project.id) : (await h.createMain()).activeTabId!
+    h.notesRepo(id, wsl ? '/home/u/repo' : 'C:\\work\\repo')
+    const tools = await h.request<any>('desktop:tools-action', project.id, { type: 'add', kind: 'git' })
+    const report = { profileId: project.id, toolTabId: tools.projects[0].tabs.at(-1).id, repoId: 'repo-1', path: 'src/a.ts', staged: false, wholeFile: false }
+    await h.request('desktop:git-diff-context', report)
+    const spawn = h.spawns.at(-1)!
+    const rule = '─'.repeat(78)
+    const draw = (rows: string[], hint: string) => spawn.emitData('\x1b[2J\x1b[H' + [rule, `❯ ${rows[0] ?? ''}`, ...rows.slice(1).map(row => '  ' + row), rule,
+      ` Interactive · Manual Approval · ${hint}   Claude Sonnet 5.5 · Medium`].join('\r\n')
+      // The click on Add notes took the focus, so Copilot hides its cursor and leaves it after the footer.
+      + '\x1b[?25l')
+    spawn.emitData('\x1b[?2004h')
+    draw([], '/ commands')
+    await pause(400)
+    return {
+      id, spawn, report,
+      ask: (asked: unknown = report) => h.request<GitNotesRequestOutcome>('desktop:git-notes-request', asked, id),
+      typed: () => waitFor(() => spawn.written.length, count => count > 0, 'the request is typed'),
+      /** The end of the paste, as a box shorter than it shows it. */
+      echo: () => draw(/\x1b\[200~([\s\S]*)\x1b\[201~/.exec(spawn.written.join(''))![1]!.replace(/\s+/g, ' ').match(/.{1,70}/g)!.slice(-6), '@ files/sessions'),
+    }
+  }
+
+  test(`Add notes types and submits the request itself (${where})`, async () => fixture(async (h, directory) => {
+    const { id, spawn, ask, typed, echo } = await notesPanel(h, directory)
+    const outcome = ask()
+    await typed()
+    assert.equal(spawn.written.length, 1)
+    assert.match(spawn.written[0]!, /^\x1b\[200~[\s\S]*src\/a\.ts[\s\S]*\x1b\[201~$/)
+    assert.ok(spawn.written[0]!.includes(where === 'wsl' ? '/home/u/repo' : 'C:\\work\\repo'))
+    assert.equal(spawn.written[0]!.includes('sh "$COPILOT_DESKTOP_GIT_NOTES_HELPER"'), where === 'wsl' || process.platform !== 'win32')
+    const second = await ask()
+    assert.equal(second.result, 'refused', 'a double click sends one request')
+    await h.request('desktop:write-tab', id, 'next')
+    await pause(200)
+    assert.equal(spawn.written.length, 1, 'no Enter before the box shows the request, and typed keys wait')
+    echo()
+    assert.deepEqual(await outcome, { result: 'sent' })
+    assert.deepEqual(spawn.written.slice(1), ['\r', 'next'])
+  }))
+
+  test(`Add notes never submits after the panel moves to another diff (${where})`, async () => fixture(async (h, directory) => {
+    const { spawn, report, ask, typed, echo } = await notesPanel(h, directory)
+    const outcome = ask()
+    await typed()
+    await h.request('desktop:git-diff-context', { ...report, path: 'src/b.ts' })
+    echo()
+    assert.deepEqual(await outcome, { result: 'changed' })
+    await pause(200)
+    assert.equal(spawn.written.length, 1)
+  }))
+
+  if (where === 'host') test(`Add notes returns all held typing when the conversation switches (${where})`, async () => fixture(async (h, directory) => {
+    const { id, spawn, ask, typed } = await notesPanel(h, directory)
+    h.updateSessionId(id, '11111111-1111-4111-8111-111111111111')
+    const outcome = ask()
+    await typed()
+    const paste = 'p'.repeat(4_200)
+    await h.request('desktop:write-tab', id, `\x1b[200~${paste}\x1b[201~`)
+    await h.request('desktop:write-tab', id, ' please also explain the tests')
+    h.updateSessionId(id, '22222222-2222-4222-8222-222222222222')
+    assert.deepEqual(await outcome, { result: 'changed', typed: true })
+    await pause(200)
+    assert.equal(spawn.written.length, 1, 'nothing reaches the other conversation')
+    const all = `${paste} please also explain the tests`
+    const shown = async () => (await h.request('desktop:get-state')).tabs.find(tab => tab.id === id)?.unsentInput
+    const revision = await shown()
+    assert.equal(typeof revision, 'number', 'the session says it has unsent text')
+    assert.ok(!JSON.stringify(await h.request('desktop:get-state')).includes(paste), 'the text itself is not broadcast')
+    assert.equal(await h.request('desktop:unsent-input', id), all)
+    await h.request('desktop:dismiss-unsent-input', id, revision! - 1)
+    assert.equal(await h.request('desktop:unsent-input', id), all, 'text added after the shown one is not dismissed')
+    await h.request('desktop:dismiss-unsent-input', id, revision)
+    assert.equal(await shown(), undefined)
+    assert.equal(await h.request('desktop:unsent-input', id), '')
+  }))
+
+  // It waits in real time, so once: the submit controller has its own tests.
+  if (where === 'wsl') test(`Add notes leaves an unconfirmed request for the person to send (${where})`, async () => fixture(async (h, directory) => {
+    const { id, spawn, ask, typed } = await notesPanel(h, directory)
+    const outcome = ask()
+    await typed()
+    await h.request('desktop:write-tab', id, 'also explain the tests')
+    assert.deepEqual(await outcome, { result: 'pasted', typed: true })
+    assert.equal(await h.request('desktop:unsent-input', id), 'also explain the tests')
+    assert.equal(spawn.written.length, 1, 'no Enter and no Ctrl+C')
+    await h.request('desktop:write-tab', id, '\r')
+    assert.deepEqual(spawn.written.slice(1), ['\r'], 'the keyboard works again')
+  }))
+
+  test(`Add notes types nothing over a draft or for a diff the session would not read (${where})`, async () => fixture(async (h, directory) => {
+    const { id, spawn, report, ask } = await notesPanel(h, directory)
+    assert.equal((await ask({ ...report, path: 'src/b.ts' })).result, 'refused')
+    await assert.rejects(async () => ask({ ...report, repoId: '../x' }), /Invalid repository/)
+    await assert.rejects(async () => h.request('desktop:git-notes-request', report, 'nope'), /Invalid notes request/)
+    await h.request('desktop:write-tab', id, 'my draft')
+    const outcome = await ask()
+    assert.ok(outcome.result === 'paste')
+    assert.equal(outcome.reason, 'draft')
+    assert.match(outcome.prompt, /src\/a\.ts/)
+    assert.deepEqual(spawn.written, ['my draft'])
+  }))
+}
 
 test('only the owning document can submit Git context to a WSL session', async () => fixture(async (h, directory) => {
   const { profile, capabilities } = configure(h, directory)

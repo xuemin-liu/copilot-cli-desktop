@@ -80,8 +80,10 @@ parent and author, and the history is no longer.
 - **If Git cannot answer, the answer is no.** A failed, timed-out or cut-short read of "is it published?" (or of whether the commit is a
   merge) refuses the amend rather than assuming the commit is local; the Amend control shows the error. A remote branch whose name merely
   ends in `HEAD` (`origin/feature/HEAD`) counts as a published branch. Only the remote's own `HEAD` pointer is ignored.
-  In a single-branch clone, Git may have no tracking ref for another branch you publish. If the configured upstream
-  cannot be resolved, Amend stays unavailable. You can still make a new commit and publish it.
+  In a single-branch clone, the fetch settings may omit another branch you publish. If Git cannot map its upstream
+  to a tracking ref, Amend stays unavailable for that tip, even on a new branch at the same commit. You can still
+  make a new commit and publish it. A tracking ref that is mapped but absent, as in a newly cloned empty repository,
+  does not by itself block Amend.
 - **The message is loaded whole or not at all.** The box is prefilled with the complete last message; one longer than the 100,000
   characters an amend accepts is refused ("too long to edit here") instead of being shortened and then silently saved that way.
 - It needs something to change: stage files or change the message. A message-only amend works with nothing staged. Git's refusal
@@ -277,8 +279,8 @@ In WSL, the docked Git panel uses the active session in the same workspace and d
 an idle Linux Copilot prompt on screen before attaching a line. During a turn, or if the prompt is uncertain after a
 command, Enter goes through unchanged. Use **Add to prompt** beside the selected line to paste the excerpt manually
 when the CLI is ready. Other WSL CLIs always use that manual action. All eligible WSL sessions can paste diffs,
-comments and commit-message requests for review. Unattended automatic tasks remain unavailable in WSL; user-confirmed
-AI Note follow-up questions auto-submit when the docked WSL Copilot prompt is idle and empty.
+comments and commit-message requests for review. Unattended automatic tasks remain unavailable in WSL; **Add notes** and
+user-confirmed AI Note follow-up questions are sent directly when the docked WSL Copilot prompt is idle and empty.
 
 - **Add to prompt** puts the selected diff in the prompt box of the active session. Nothing is sent: review it and press
   Enter. The text is kept under 11,000 characters and says how many lines were left out. With **Whole file** on, it still
@@ -321,6 +323,13 @@ your repository under Desktop's app data.
   (up to 50 notes per `add` call, splitting larger diffs across additional calls), skips code ranges that already have an
   anchored note (Desktop also enforces overlap deduplication server-side and returns `already-noted`), and never touches
   any source files.
+- **Add notes sends the request for you.** The session writes the notes, so the request appears in its terminal like any
+  prompt, and its usual approvals apply. In a docked panel Desktop types it and presses Enter by itself, for Copilot on this
+  computer and in WSL, and for Claude Code, Codex and Antigravity on this computer. It does so only when the session is idle
+  with an empty prompt box, and only after it sees the request in that box. Otherwise the request is left in the prompt box
+  and a message says why: the session is busy, the box already has text, the prompt could not be recognized, or the Git tab is
+  in its own window. Press Enter to send it. If you switch file or session meanwhile, nothing is submitted.
+  Keys you type during this moment are passed on after the request, or shown above the terminal to copy if it could not be confirmed.
 - **Ask follow-up questions inline.** Click **Ask** on any AI Note card, type your question, and click **Confirm & Send**.
   For an idle, empty docked Host or WSL Copilot session, Desktop submits the question directly (falling back to pasting
   when busy, non-empty, or unrecognized); for other CLIs and detached Host Git windows, Desktop pastes the prompt for

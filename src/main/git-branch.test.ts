@@ -119,8 +119,8 @@ test('branches are read from one line each and parsed with their upstream distan
 })
 
 test('branch commands never force or merge, never recurse into submodules, and refuse option-like names', () => {
-  assert.deepEqual(switchArgs('feature'), ['switch', '--no-guess', '--no-recurse-submodules', 'feature'])
-  assert.deepEqual(createBranchArgs('idea'), ['switch', '--no-guess', '--no-recurse-submodules', '--no-track', '--create', 'idea'])
+  assert.deepEqual(switchArgs('feature'), ['switch', '--no-guess', '--no-recurse-submodules', '--no-overwrite-ignore', 'feature'])
+  assert.deepEqual(createBranchArgs('idea'), ['switch', '--no-guess', '--no-recurse-submodules', '--no-overwrite-ignore', '--no-track', '--create', 'idea'])
   for (const args of [switchArgs('x'), createBranchArgs('x')]) {
     assert.equal(args.some(arg => /^(--force|-f|--merge|-m|--discard-changes|--detach|-d|--orphan)$/.test(arg)), false, args.join(' '))
   }

@@ -173,8 +173,23 @@ test('Linux Git panel sync, publish, amend and switch against a disposable bare 
     git(peer, 'commit', '-am', text)
     git(peer, 'push', 'origin', 'main')
   }
+  // An ignored file is still the user's data. Both commands must stop before replacing it.
+  await writeFile(join(root, '.git/info/exclude'), '.env\n')
+  await writeFile(join(root, '.env'), 'local only\n')
+  await writeFile(join(peer, '.env'), 'tracked template\n')
+  git(peer, 'add', '.env')
   await advance('upstream')
   assert.equal((await success(sync('fetch'))).summary.behind, 1)
+  git(root, 'branch', 'template', 'origin/main')
+  const beforeCollision = expected()
+  for (const attempt of [() => branch('template'), () => sync('pull')]) {
+    const result = await attempt()
+    assert.equal(result.reason, 'local-changes', result.message + ' ' + result.output)
+    assert.match(result.message, /move/i)
+    assert.deepEqual(expected(), beforeCollision)
+    assert.equal(await readFile(join(root, '.env'), 'utf8'), 'local only\n')
+  }
+  await rm(join(root, '.env'))
   await change(root, 'blocks pull')
   assert.equal((await sync('pull')).reason, 'local-changes')
   await change(root, 'base')
@@ -195,7 +210,10 @@ test('Linux Git panel sync, publish, amend and switch against a disposable bare 
   const single = join(home, 'single')
   git(home, 'clone', '--single-branch', '--branch', 'main', remote, single)
   git(single, 'switch', '-c', 'narrow')
-  const narrow = new LinuxClient(profile, { ...client.target, root: single }, { trust: new GitTrustStore(join(home, 'single-trust.json')) })
+  const narrow = new LinuxClient(profile, { ...client.target, root: single }, {
+    trust: new GitTrustStore(join(home, 'single-trust.json')),
+    gitHost: { idle: () => true, confirm: async () => true },
+  })
   t.after(() => narrow.close())
   const view = await narrow.git(7, 'open', [profile]) as GitProjectView
   const repo = view.repos.find(item => item.folder === single)
@@ -209,10 +227,17 @@ test('Linux Git panel sync, publish, amend and switch against a disposable bare 
     assert.equal((await publish(null)).reason, 'needs-upstream')
     const published = await success(publish('origin'))
     assert.equal(published.summary.upstream, null)
-    await assert.rejects(narrow.git(7, 'head-commit', [profile, repo.id]), /Could not tell where the last commit is published/)
-    const amend = await narrow.git(7, 'amend', [profile, repo.id, 'rewrite', published.generation, null, seen]) as GitOperationResult
-    assert.equal(amend.ok, false)
-    assert.match(amend.message, /could not say whether the last commit has been published/)
+    const checkPublished = async (branch: string, generation: number) => {
+      const info = await narrow.git(7, 'head-commit', [profile, repo.id]) as { publishedTo: string[] }
+      assert.deepEqual(info.publishedTo, ['origin/narrow'])
+      const amend = await narrow.git(7, 'amend', [profile, repo.id, 'rewrite', generation, null, { branch, headOid: seen.headOid }]) as GitOperationResult
+      assert.equal(amend.reason, 'published', amend.message)
+    }
+    await checkPublished('narrow', published.generation)
+    if (message === 'second') {
+      const next = await success(narrow.git(7, 'branch', [profile, repo.id, 'create', 'next', seen]) as Promise<GitOperationResult>)
+      await checkPublished('next', next.generation)
+    }
     assert.equal(git(single, 'rev-parse', 'HEAD'), seen.headOid)
     assert.equal(git(remote, 'rev-parse', 'narrow'), seen.headOid)
   }

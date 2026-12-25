@@ -2645,6 +2645,7 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .imported-context-actions button { padding:5px 9px; font-size:12px; }
 .imported-context p { margin:6px 0; color:#c6d4eb; }
 .imported-context pre { max-height:5.6em; overflow:auto; margin:0; padding:6px 8px; border-radius:5px; background:#0d1118; white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.4; user-select:text; }
+.unsent-input textarea { display:block; box-sizing:border-box; width:100%; padding:6px 8px; border:1px solid #364b70; border-radius:5px; background:#0d1118; color:#c6d4eb; resize:vertical; font-family:Consolas, 'Cascadia Mono', monospace; font-size:11px; }
 .imported-context [role="alert"] { color:#ffb1ac; }
 .session-transfer { padding:12px; overflow:auto; overflow-wrap:anywhere; }
 .session-transfer h3, .session-transfer p { margin:0 0 10px; }

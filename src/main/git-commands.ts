@@ -160,10 +160,9 @@ export function trackingArgs(branch: string): string[] {
   return ['for-each-ref', '--format=%(refname)%00%(upstream)%00%(upstream:short)%00%(upstream:remotename)%00%(upstream:remoteref)', `refs/heads/${branch}`]
 }
 
-/** The remote-tracking branch a local branch follows, as a full ref name. */
-export function upstreamRefArgs(branch: string): string[] {
-  assertGitArgument(branch, 'branch name')
-  return ['rev-parse', '--symbolic-full-name', `${branch}@{upstream}`]
+/** Local branches at a commit and their mapped tracking refs, even if those refs are currently absent. */
+export function publicationBranchesArgs(oid: string): string[] {
+  return ['for-each-ref', '--points-at', commitOid(oid), '--format=%(refname)%00%(upstream)', 'refs/heads']
 }
 
 /** The ref `HEAD` points at (fails when it is detached). */
@@ -179,7 +178,7 @@ export function headRefArgs(): string[] {
 export function fastForwardArgs(upstreamRef: string): string[] {
   assertGitArgument(upstreamRef, 'upstream')
   if (!upstreamRef.startsWith('refs/remotes/')) throw new Error('A pull can only follow a remote-tracking branch')
-  return ['merge', '--ff-only', '--no-edit', '--no-autostash', '--no-verify', upstreamRef]
+  return ['merge', '--ff-only', '--no-overwrite-ignore', '--no-edit', '--no-autostash', '--no-verify', upstreamRef]
 }
 
 /**
@@ -226,14 +225,14 @@ export function refFormatArgs(name: string): string[] {
 export function switchArgs(branch: string): string[] {
   assertGitArgument(branch, 'branch name')
   if (branch.startsWith('-')) throw new Error('A branch name cannot start with "-"')
-  return ['switch', '--no-guess', '--no-recurse-submodules', branch]
+  return ['switch', '--no-guess', '--no-recurse-submodules', '--no-overwrite-ignore', branch]
 }
 
 /** A new branch at the current commit, without tracking anything, then switch to it. */
 export function createBranchArgs(name: string): string[] {
   assertGitArgument(name, 'branch name')
   if (name.startsWith('-')) throw new Error('A branch name cannot start with "-"')
-  return ['switch', '--no-guess', '--no-recurse-submodules', '--no-track', '--create', name]
+  return ['switch', '--no-guess', '--no-recurse-submodules', '--no-overwrite-ignore', '--no-track', '--create', name]
 }
 
 /** Put tracked files' working-tree content back to the staged (or committed) version. Never touches the index and never recurses. */

@@ -2782,6 +2782,45 @@ shardedTest('a message-only amend works with nothing staged, and nothing to chan
   assert.notEqual(localHead(h), before)
 })
 
+shardedTest('amend allows local commits with a mapped but absent upstream before first push and after pruning', { skip }, async (t) => {
+  for (const pruned of [false, true]) {
+    const h = await harness(t, (f, project) => {
+      const remote = join(f.root, 'empty.git')
+      f.plain(f.root, 'init', '-q', '--bare', remote)
+      f.plain(f.root, 'clone', '-q', remote, project)
+      if (pruned) {
+        f.plain(project, 'commit', '-q', '--allow-empty', '-m', 'base')
+        f.plain(project, 'push', '-q', 'origin', 'main')
+        f.plain(remote, 'update-ref', '-d', 'refs/heads/main')
+        f.plain(project, 'remote', 'prune', 'origin')
+      }
+      writeFileSync(join(project, 'a.txt'), 'local\n')
+      f.plain(project, 'add', 'a.txt')
+      f.plain(project, 'commit', '-qm', 'local')
+    })
+    const { repoId, status } = await open(h)
+    assert.equal(seen(h).upstream, 'origin/main')
+    assert.deepEqual((await h.service.getHeadCommit(SUBSCRIBER, PROFILE, repoId)).publishedTo, [])
+    const result = await h.service.amend(SUBSCRIBER, PROFILE, repoId, 'reword', (await status()).generation, null, seen(h))
+    assert.ok(result.ok, result.message)
+  }
+})
+
+shardedTest('amend checks unmapped upstreams of sibling branches after a fresh open', { skip }, async (t) => {
+  const h = await withOrigin(t, (f, project) => {
+    f.plain(project, 'config', 'remote.origin.fetch', '+refs/heads/main:refs/remotes/origin/main')
+    f.plain(project, 'switch', '-qc', 'narrow')
+    f.plain(project, 'commit', '-q', '--allow-empty', '-m', 'narrow')
+    f.plain(project, 'push', '-qu', 'origin', 'narrow')
+    f.plain(project, 'switch', '-qc', 'next', '--no-track')
+  })
+  const { repoId, status } = await open(h)
+  await assert.rejects(h.service.getHeadCommit(SUBSCRIBER, PROFILE, repoId), /Could not tell where/)
+  const result = await h.service.amend(SUBSCRIBER, PROFILE, repoId, 'rewrite', (await status()).generation, null, seen(h))
+  assert.match(result.message, /could not say whether/)
+  assert.equal(localHead(h), remoteHead(h, 'narrow'))
+})
+
 shardedTest('a commit that is already on a remote branch is never amended', { skip }, async (t) => {
   const h = await withOrigin(t, (f, project) => { writeFileSync(join(project, 'extra.txt'), 'e\n'); f.plain(project, 'add', '.') })
   const { repoId, status } = await open(h)
