@@ -160,6 +160,8 @@ export interface DesktopSessionTab {
   displayReady?: boolean
   /** Terminal UI hint only. Never evidence for automation, approvals or notifications. */
   screenActivity?: ScreenActivity
+  /** Main holds typed text that was not passed on to this session. A new number means other text. Runtime-only. */
+  unsentInput?: number
   /** Observed task activity; absent when this process has no reliable evidence. */
   activity?: SessionActivity | null
   /** Running tools or thinking inside the current turn, for the sidebar's activity line. Runtime-only. */

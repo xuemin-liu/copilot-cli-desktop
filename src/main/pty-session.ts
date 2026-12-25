@@ -145,6 +145,10 @@ export class PtySession extends EventEmitter {
 
   get idleCopilotPrompt() { return this.screen?.idleCopilotPrompt ?? null }
 
+  /** Host Copilot's screen, read only to check its prompt box. Its status comes from the event log, never from here. */
+  private composerScreen: TerminalActivity | undefined
+  get composer() { return (this.composerScreen ?? this.screen)?.composer ?? null }
+
   private trustScreen: TerminalActivity | undefined
   get meetingFolderTrust(): 'once' | 'peek' | null {
     if (!this.acceptsInput) return null
@@ -524,6 +528,7 @@ export class PtySession extends EventEmitter {
       (activity) => {
         if (this.permissionMonitor !== monitor || this.stopping || this.exitHandled) return
         this.activityValue = activity
+        if (activity === 'working') this.composerScreen?.turnStarted()
         if (activity === 'idle' && this.statusValue === 'approval-needed') {
           this.heuristicBuffer = ''
           this.setStatus('running')
@@ -643,6 +648,8 @@ export class PtySession extends EventEmitter {
     this.pty = pty
     if (this.options.screenCli && !this.options.monitorSessionPermissions) {
       this.screen = new TerminalActivity(this.options.screenCli, this.dimensions, () => this.emit('screen-activity'))
+    } else if (this.options.monitorSessionPermissions) {
+      this.composerScreen = new TerminalActivity('copilot', this.dimensions, () => {})
     }
     if (this.options.monitorSessionPermissions && !this.options.args.includes('--resume') && this.activity === null) {
       this.startupTail = ''
@@ -678,6 +685,7 @@ export class PtySession extends EventEmitter {
     pty.onData((data: string) => {
       this.trustScreen?.output(data)
       this.screen?.output(data)
+      this.composerScreen?.output(data)
       this.recordOutput(data)
       const hadBracketedPaste = this.bracketedPaste
       this.bracketedPasteTracker.note(data)
@@ -716,6 +724,7 @@ export class PtySession extends EventEmitter {
       this.processEnded()
       if (this.exitHandled) return
       this.screen?.dispose()
+      this.composerScreen?.dispose()
       this.stopWatchingMeetingTrust()
       this.endStartupPrompt()
       this.exitHandled = true
@@ -760,10 +769,10 @@ export class PtySession extends EventEmitter {
   /** Terminal replies and known non-switching commands preserve the initial recipient. Prompts and all other input revoke
    * that anchor, including the first automatic meeting prompt. Attachment shortcuts do not answer approvals. */
   write(data: string, source?: 'add-dir' | 'rename'): void {
-    this.writeInput(data, source !== undefined)
+    this.writeInput(data, source !== undefined, source !== undefined)
   }
 
-  private writeInput(data: string, preserveRecipient: boolean): void {
+  private writeInput(data: string, preserveRecipient: boolean, desktopCommand = false): void {
     if (!this.pty || !data || data === '\u001b[200~\u001b[201~') return
     this.deliveryRevision++
     if (!isTerminalReply(data)) {
@@ -776,7 +785,8 @@ export class PtySession extends EventEmitter {
       if (this.statusValue === 'approval-needed') this.setStatus('running')
       this.heuristicBuffer = ''
     }
-    this.screen?.input(data)
+    this.screen?.input(data, desktopCommand)
+    this.composerScreen?.input(data, desktopCommand)
     this.pty.write(data)
   }
 
@@ -787,6 +797,7 @@ export class PtySession extends EventEmitter {
     this.options.cols = cols
     this.options.rows = rows
     this.screen?.resize({ cols, rows })
+    this.composerScreen?.resize({ cols, rows })
     this.trustScreen?.resize({ cols, rows })
     this.pty?.resize(cols, rows)
   }
@@ -800,6 +811,7 @@ export class PtySession extends EventEmitter {
     this.stopping = true
     this.stopWatchingMeetingTrust()
     this.screen?.dispose()
+    this.composerScreen?.dispose()
     this.stopBindingWatch()
     this.startupAbort.abort()
     this.storeDiscovery?.cancel()
