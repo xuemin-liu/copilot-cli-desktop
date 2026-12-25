@@ -133,6 +133,53 @@ test('a rule never starts from an older commit when its own one cannot be fetche
   } finally { git.cleanup() }
 })
 
+test('a tracking branch that is an alias is never fetched into, so the person\'s branch and files stay', async t => {
+  const git = await createGitFixture()
+  if (!git) return t.skip('Git unavailable')
+  try {
+    const p = behindProject(git)
+    p.run('switch', '-q', '-c', 'backup')
+    writeFileSync(join(p.root, 'a.txt'), 'my own commit\n')
+    p.run('commit', '-q', '-am', 'mine')
+    const mine = p.run('rev-parse', 'HEAD')
+    for (const target of ['refs/heads/backup', 'refs/heads/not-made-yet']) {
+      p.run('symbolic-ref', 'refs/remotes/origin/main', target)
+      await assert.rejects(p.prepare(), refused('alias'))
+      assert.equal(p.run('rev-parse', 'HEAD'), mine)
+      assert.equal(p.run('status', '--porcelain=v1'), '')
+      assert.equal(p.run('for-each-ref', '--format=%(refname)', 'refs/heads'), 'refs/heads/backup\nrefs/heads/main')
+    }
+    assert.equal(p.calls.length, 0)
+    // The advice in the message works, and a missing tracking branch is no alias.
+    p.run('symbolic-ref', '--delete', 'refs/remotes/origin/main')
+    assert.equal((await p.prepare()).start, p.head)
+  } finally { git.cleanup() }
+})
+
+test('a partial clone starts with all files of the commit, or is refused before anything is made', async t => {
+  const git = await createGitFixture()
+  if (!git) return t.skip('Git unavailable')
+  try {
+    const p = behindProject(git)
+    git.plain(p.origin, 'config', 'uploadpack.allowFilter', 'true')
+    p.run('config', 'remote.origin.promisor', 'true')
+    p.run('config', 'remote.origin.partialclonefilter', 'blob:none')
+    assert.equal((await p.prepare()).start, p.head)
+    const target = join(p.root + '.worktrees', 'desktop-fix-issue-1-abcdef')
+    await addSessionWorktree(options => git.runner.run(options), p.root, 'desktop-fix-issue-1-abcdef', target, 5, p.head)
+    assert.equal(readFileSync(join(target, 'a.txt'), 'utf8').trim(), 'merged by someone else')
+
+    // The person's own fetch keeps the filter, so the next commit is here without its file.
+    writeFileSync(join(p.origin, 'a.txt'), 'merged later\n')
+    git.plain(p.origin, 'commit', '-q', '-am', 'later')
+    const later = git.plain(p.origin, 'rev-parse', 'HEAD').trim()
+    p.run('-c', 'protocol.file.allow=always', '-c', `url.${p.origin.replace(/\\/g, '/')}.insteadOf=https://github.com/Owner/Repo.git`, 'fetch', '-q', 'origin')
+    assert.equal(p.run('rev-parse', 'refs/remotes/origin/main'), later)
+    await assert.rejects(p.prepare({ head: later }), refused('partial'))
+    assert.equal(p.calls.length, 1)
+  } finally { git.cleanup() }
+})
+
 test('the network is used only for the rule\'s own repository, after everything a person may have to fix', async t => {
   const git = await createGitFixture()
   if (!git) return t.skip('Git unavailable')
