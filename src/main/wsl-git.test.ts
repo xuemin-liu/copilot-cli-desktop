@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { GitTrustStore } from './git-trust.js'
 import type { GitOperationResult, GitProjectView, GitRepoStatusView } from './git-types.js'
 import { WslClient } from './wsl-client.js'
@@ -14,14 +16,10 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
-// Run the real host protocol and bundled worker in Linux, replacing only wsl.exe and the distro lookup.
-test('Linux Git panel sync, publish, amend and switch against a disposable bare remote', {
-  skip: process.platform !== 'linux', timeout: 120_000,
-}, async t => {
+// Run the real host protocol and bundled worker in Linux, replacing wsl.exe and the distro lookup.
+async function linuxGit(t: TestContext) {
   const home = await mkdtemp(join(tmpdir(), 'desktop-wsl-git-'))
   const root = join(home, 'project')
-  const peer = join(home, 'peer')
-  const remote = join(home, 'origin.git')
   const env = { HOME: home, PATH: '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1' }
   const git = (cwd: string, ...args: string[]) =>
     execFileSync('git', args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
@@ -29,6 +27,95 @@ test('Linux Git panel sync, publish, amend and switch against a disposable bare 
   await mkdir(join(home, '.local/bin'), { recursive: true })
   await symlink(process.execPath, join(home, '.local/bin/node'))
   await writeFile(join(home, '.gitconfig'), '[user]\n name = Panel Test\n email = panel@example.test\n')
+  class LinuxClient extends WslClient {
+    protected override async prepareWorker() {
+      const bundle = await readFile(new URL('./wsl-worker.bundle.mjs', import.meta.url))
+      const { args } = this.workerLaunch(bundle.length)
+      return { bundle, spawnWorker: () => spawn('/bin/sh', args.slice(6), { cwd: '/', env }) }
+    }
+  }
+  const profile = '0123456789abcdef'
+  return { home, root, git, LinuxClient, profile }
+}
+
+test('Linux branch cancellation during preflight, the write and lock retry', {
+  skip: process.platform !== 'linux', timeout: 60_000,
+}, async t => {
+  const { home, root, git, LinuxClient, profile } = await linuxGit(t)
+  git(home, 'init', '-b', 'main', root)
+  git(root, 'commit', '--allow-empty', '-m', 'base')
+  git(root, 'branch', 'other')
+  const head = { branch: 'main', headOid: git(root, 'rev-parse', 'HEAD') }
+  // Only the worker sees this wrapper. The runner's abort kills the blocked process.
+  // A missed cancellation times out without ever executing the blocked switch.
+  await writeFile(join(home, '.local/bin/git'), `#!/bin/sh
+case " $* " in
+  *" config --file "*)
+    if test -f "$HOME/gate"; then rm "$HOME/gate"; else exec /usr/bin/git "$@"; fi ;;
+  *" check-ref-format refs/heads/format "*) ;;
+  *" switch "*" --create running "*) ;;
+  *" switch "*" other ") touch "$HOME/gate"; exec /usr/bin/git "$@" ;;
+  *) exec /usr/bin/git "$@" ;;
+esac
+touch "$HOME/entered"
+sleep 8
+exit 1
+`, { mode: 0o755 })
+  const client = new LinuxClient(profile, { name: 'Linux', guid: '11111111-2222-3333-4444-555555555555', root }, {
+    trust: new GitTrustStore(join(home, 'trust.json')),
+    gitHost: { idle: () => true, confirm: async () => true },
+  })
+  t.after(() => client.close())
+  // Only the branch request should be able to reach the armed config scan.
+  await client.call({ op: 'pause', paused: true })
+  const view = await client.git(7, 'open', [profile]) as GitProjectView
+  const repo = view.repos.find(item => item.folder === root)
+  assert.ok(repo && repo.state === 'ready')
+  const branch = (name: string, action = 'create') =>
+    client.git(7, 'branch', [profile, repo.id, action, name, head]) as Promise<GitOperationResult>
+  const cancelAtBarrier = async (name: string, action = 'create') => {
+    const marker = join(home, 'entered')
+    await rm(marker, { force: true })
+    const operation = branch(name, action)
+    let settled = false
+    const done = () => { settled = true }
+    void operation.then(done, done)
+    const deadline = Date.now() + 10_000
+    while (!existsSync(marker)) {
+      assert.ok(!settled && Date.now() < deadline, 'Missed barrier for ' + name)
+      await delay(10)
+    }
+    assert.ok(!settled, 'Operation finished before cancellation for ' + name)
+    await client.git(7, 'cancel', [profile, repo.id])
+    return operation
+  }
+  const unchanged = () => {
+    assert.equal(git(root, 'branch', '--show-current'), head.branch)
+    assert.equal(git(root, 'rev-parse', 'HEAD'), head.headOid)
+    assert.equal(git(root, 'branch', '--list', 'early', 'format', 'running'), '')
+  }
+  await writeFile(join(home, 'gate'), '')
+  await assert.rejects(cancelAtBarrier('early'), /cancel/i)
+  unchanged()
+  await assert.rejects(cancelAtBarrier('format'), /cancel/i)
+  unchanged()
+  const running = await cancelAtBarrier('running')
+  assert.equal(running.reason, 'cancelled')
+  assert.equal(running.status?.summary.branch, 'main')
+  unchanged()
+  assert.match((await branch('other')).message, /already exists/)
+  // The first switch hits the lock and arms the next attempt's validation.
+  await writeFile(join(root, '.git/index.lock'), '')
+  await assert.rejects(cancelAtBarrier('other', 'switch'), /cancel/i)
+  unchanged()
+})
+
+test('Linux Git panel sync, publish, amend and switch against a disposable bare remote', {
+  skip: process.platform !== 'linux', timeout: 120_000,
+}, async t => {
+  const { home, root, git, LinuxClient, profile } = await linuxGit(t)
+  const peer = join(home, 'peer')
+  const remote = join(home, 'origin.git')
   git(home, 'init', '--bare', '-b', 'main', remote)
   git(home, 'clone', remote, root)
   const change = async (folder: string, text: string) => writeFile(join(folder, 'file'), text + '\n')
@@ -38,14 +125,6 @@ test('Linux Git panel sync, publish, amend and switch against a disposable bare 
   git(root, 'push', '-u', 'origin', 'main')
   git(home, 'clone', remote, peer)
   git(root, 'worktree', 'add', '-b', 'occupied', join(home, 'other'))
-  class LinuxClient extends WslClient {
-    protected override async prepareWorker() {
-      const bundle = await readFile(new URL('./wsl-worker.bundle.mjs', import.meta.url))
-      const { args } = this.workerLaunch(bundle.length)
-      return { bundle, spawnWorker: () => spawn('/bin/sh', args.slice(6), { cwd: '/', env }) }
-    }
-  }
-  const profile = '0123456789abcdef'
   let idle = true
   let confirm = async () => true
   const hookStarted = deferred<void>()
@@ -152,10 +231,6 @@ test('Linux Git panel sync, publish, amend and switch against a disposable bare 
   await call('cancel')
   assert.equal((await switching).reason, 'cancelled')
   decision.resolve(true)
-  assert.equal(expected().branch, 'topic')
-  const early = branch('early', 'create')
-  const cancelled = assert.rejects(early, /cancel/i)
-  await Promise.all([cancelled, call('cancel')])
   assert.equal(expected().branch, 'topic')
   const closing = deferred<void>()
   confirm = () => { closing.resolve(); return new Promise<boolean>(() => {}) }

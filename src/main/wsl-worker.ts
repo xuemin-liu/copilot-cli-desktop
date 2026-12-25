@@ -15,6 +15,7 @@ import { listWorkspaceFolder, workspaceFolderEntry } from './workspace-folder.js
 import { discoverRepos } from './git-discovery.js'
 import { registerGitIpc } from './git-ipc.js'
 import { GitService, type GitServiceOptions } from './git-service.js'
+import type { GitOperationResult } from './git-types.js'
 import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import { linuxClis, LinuxDiscoveries, linuxSession, nativeProgram, resolveCli } from './wsl-linux-session.js'
@@ -304,11 +305,23 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       if (writes.has(folder)) throw new Error('Git is still working in this repository. Wait for it to finish and try again.')
       const controller = new AbortController()
       const write = { id, sender, repoId, controller, started: false }
+      const branchPreflightCancelled = () => channel === 'branch' && controller.signal.aborted && !write.started
       writes.set(folder, write)
       try {
         await verifyRoot()
         if (controller.signal.aborted || stopping) throw new Error('Cancelled.')
-        return await writeRequest.run(write, invoke)
+        const result = await writeRequest.run(write, invoke)
+        // Branch preflight can reject (config scan) or resolve a refusal (name or activity
+        // check). Preserve confirmation results and let a started Git command speak for itself.
+        if (branchPreflightCancelled()) {
+          const branch = result as GitOperationResult
+          if (!branch.ok && args[2] === 'create') throw new Error('Cancelled.')
+          if (!branch.ok && branch.reason !== 'cancelled') return { ...branch, reason: 'cancelled', message: 'Cancelled.' }
+        }
+        return result
+      } catch (error) {
+        if (branchPreflightCancelled()) throw new Error('Cancelled.')
+        throw error
       } finally {
         writes.delete(folder)
       }
