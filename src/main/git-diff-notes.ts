@@ -52,6 +52,14 @@ export interface GitDiffContextReport {
   wholeFile: boolean
 }
 
+/** What became of **Add notes**. With `paste` nothing was typed: the panel pastes the prompt for the person to send.
+ * `typed` when the person typed meanwhile: that was not passed on, and is shown with the session. */
+export type GitNotesRequestOutcome =
+  | { result: 'sent' }
+  | { result: 'pasted' | 'changed'; typed?: true }
+  | { result: 'paste'; prompt: string; reason: 'busy' | 'draft' | 'unverified' | 'detached' }
+  | { result: 'refused'; message: string }
+
 export interface GitDiffNoteDraftInput {
   side: DiffNoteSide
   startLine: number
@@ -541,6 +549,20 @@ export class GitDiffNotesService {
       wholeFile: report.wholeFile,
       updatedAt: ++this.contextSeq,
     })
+  }
+
+  /**
+   * Whether the diff a session would read with `current` is the one shown in this Git tab. Read-only: the panel reports what it
+   * shows, and a tab the session owns comes before a shared one. `missing` while either is not reported, as during a reload.
+   */
+  openDiffMatches(sessionId: string, ownerId: string, senderId: number, asked: GitDiffContextReport): 'same' | 'missing' | 'different' {
+    const same = (entry: ActiveDiffContext): boolean => entry.senderId === senderId && entry.repoId === asked.repoId
+      && entry.path === asked.path && entry.staged === asked.staged && entry.wholeFile === asked.wholeFile
+    const shown = this.activeContexts.get(this.contextKey(asked.profileId, asked.toolTabId))
+    if (!shown) return 'missing'
+    if (!same(shown)) return 'different'
+    const read = this.resolveSessionActiveContext(sessionId, asked.profileId, ownerId)
+    return !read ? 'missing' : same(read) ? 'same' : 'different'
   }
 
   /** Clear contexts owned by a closed/reloaded renderer webContents. */

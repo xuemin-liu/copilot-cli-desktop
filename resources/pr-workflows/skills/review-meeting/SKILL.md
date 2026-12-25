@@ -25,13 +25,13 @@ Never start reviewer CLIs yourself, and never answer for a reviewer.
 
 ## WSL sessions
 
-If `COPILOT_DESKTOP_MEETING_HELPER` points into `/tmp/copilot-meeting-*`, use the Linux shell helper. Write regular UTF-8 post files in your project or `/tmp`. Configured reviewers run on Windows.
+If `COPILOT_DESKTOP_MEETING_HELPER` points into `/tmp/copilot-meeting-*`, use the Linux shell helper. Write regular UTF-8 post files in your project or `/tmp`. Install and sign in to the configured reviewer CLIs in the session distribution.
 
 Add `-RequireCode` to `start -Reviewers` when reviewers must inspect the repository, for example to review commits. If that fails, report the reason and stop. Do not retry without the flag. For a plan or self-contained patch, omit it. Report the exact commit or tell the person why reviewers only have posts and patches.
 
 Desktop shares requested source and changes automatically with configured reviewers across all workspaces and worktrees. Only start a review the person requested.
 
-Desktop selects a matching trusted Windows project automatically. It can fetch missing branches from a unique matching origin for ordinary meetings. Verified local reviews never fetch.
+Desktop uses the trusted Linux Git root or linked worktree and copies its exact HEAD and history into private detached Linux repositories. Reviewers can request committed files through a read-only channel. They receive uncommitted changes only when attached. No Windows clone or origin is needed. A post-only meeting uses an empty private directory. Verified local reviews keep their separate snapshot rules and never fetch.
 
 Stay in this turn. If a checkout or patch read is pending, retry the same command as instructed. After sharing the ID, run `sh "$COPILOT_DESKTOP_MEETING_HELPER" next` serially with at least 40 seconds per command, repeating when nothing has arrived. Answer each digest before polling again. Continue through the closing vote, using `status` after an interruption. Restarting the host tab ends the meeting.
 
