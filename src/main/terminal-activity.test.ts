@@ -331,7 +331,7 @@ function pairedScreens(t: test.TestContext, cols = 80) {
     await write(redraw + ready)
     await expectState(screen, 'idle')
   }
-  return { screen, resize, write, checkProgress }
+  return { screen, reference, resize, write, checkProgress }
 }
 
 const emptyBox = box('›', '? for shortcuts')
@@ -390,6 +390,46 @@ test('growing a recovered pane can restore scrollback and move the cursor even a
   unavailable(screen)
   await write('\x1b[5A' + working + '\x1b[19;1H\x1b[K\x1b[26;1H' + emptyBox.join('\r\n') + '\x1b[27;3H')
   await checkProgress(25)
+})
+
+for (const action of ['scroll', 'clear scrollback']) {
+  test('restoring an absolute cursor after ' + action + ' can land on a different row', async t => {
+    const { screen, resize, write, checkProgress } = pairedScreens(t)
+    resize(80, 257)
+    if (action === 'clear scrollback') await write('\x1b[25;1H')
+    resize(80)
+    const prompt = '\x1b[3;1H' + emptyBox.join('\r\n') + '\x1b[4;3H'
+    await write(redraw + prompt)
+    await expectState(screen, 'idle')
+    if (action === 'scroll') {
+      await write('\x1b[2;1H\x1b7\x1b[24;1H\r\n\x1b8' + working + '\x1b[2;1H\x1b[J' + prompt)
+      await checkProgress(1)
+    } else {
+      await write('\x1b[H\x1b7\x1b[3J\x1b8' + working + '\x1b[H\x1b[K' + prompt)
+      await checkProgress(2)
+    }
+    // A new save and an ordinary line feed above the bottom remain safe.
+    await write(redraw + '\x1b7\r\n\x1b8' + prompt)
+    await delay(150)
+    assert.deepEqual(screen.composer, { state: 'empty' })
+  })
+}
+
+test('narrowing a partial repaint does not reflow unseen cells into scrollback', async t => {
+  const { screen, reference, resize, write } = pairedScreens(t, 100)
+  resize(600)
+  resize(100)
+  await write('\x1b[Hhello')
+  resize(60)
+  await write(redraw + '\x1b[16;1H' + working + '\r\n' + emptyBox.join('\r\n') + '\x1b[18;3H')
+  await expectState(screen, 'working')
+  await write('\x1b[H\x1bM\x1b[15;1H\x1b[2M\x1b[17;3H\x1b[?25l')
+  await delay(150)
+  const buffer = reference.buffer.active
+  assert.equal(buffer.getLine(buffer.baseY + 14)?.translateToString(true), working)
+  assert.equal(screen.currentRows()?.[14], working)
+  assert.equal(screen.activity, 'working')
+  assert.equal(screen.composer, null)
 })
 
 test('a full display erase synchronizes hidden cells and wraps before widening', async t => {
@@ -589,6 +629,30 @@ test('history Enter before the first recovered classification still waits for a 
   assert.equal(screen.diagnostic, 'submitted')
   assert.equal(screen.activity, null)
   assert.equal(screen.composer, null)
+})
+
+test('history Enter during a queued resize keeps the recovered prompt guarded', async t => {
+  for (const size of [{ cols: 72, rows: 24 }, { cols: 100, rows: 24 }, { cols: 80, rows: 30 }]) {
+    const screen = new TerminalActivity('codex', tooWide, () => {})
+    t.after(() => screen.dispose())
+    screen.resize(normal)
+    const prompt = redraw + emptyBox.join('\r\n') + '\x1b[2;3H'
+    screen.output(prompt)
+    await expectState(screen, 'idle')
+    screen.input('\x1b[A')
+    screen.output('\x1b[2;1H› run tests')
+    await delay(150)
+    assert.equal(screen.activity, 'idle')
+    screen.output('\x1b[?25h')
+    screen.resize(size)
+    screen.input('\r')
+    screen.output(prompt)
+    await delay(150)
+    assert.equal(screen.diagnostic, 'submitted')
+    assert.equal(screen.composer, null)
+    screen.output(redraw + working + '\r\n' + ready)
+    await expectState(screen, 'working')
+  }
 })
 
 test('a queued idle sample keeps a history submission guarded through the next write', async t => {

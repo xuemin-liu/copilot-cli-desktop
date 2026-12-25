@@ -180,18 +180,19 @@ const validSize = ({ cols, rows }: Size) => cols >= 2 && rows >= 1 && cols <= 51
 // prefix keeps the frame ineligible. Writing markers as escape sequences
 // would corrupt a split control sequence, the cursor and terminal modes.
 const unseen = '\ufdd0'
-function markUnseen(term: headless.Terminal): void {
-  const buffer = term.buffer.active
+function resetLines(term: headless.Terminal, buffer: headless.IBuffer, fill: 'unseen' | 'blank'): void {
   // @xterm/headless 6.0.0 exposes read-only lines. Isolate the internal
   // operations here. A changed API must fail closed in the observer.
   const cell = buffer.getNullCell() as headless.IBufferCell & {
     setFromCharData(data: [number, string, number, number]): void
     bg: number
   }
-  cell.setFromCharData([0, unseen, 1, unseen.charCodeAt(0)])
-  // Unknown cells might be protected. Selective ED/EL cannot prove that
-  // they were cleared. Ordinary erases and printing still overwrite them.
-  cell.bg |= 0x20000000 // xterm 6.0.0 BgFlags.PROTECTED
+  if (fill === 'unseen') {
+    cell.setFromCharData([0, unseen, 1, unseen.charCodeAt(0)])
+    // Unknown cells might be protected. Selective ED/EL cannot prove that
+    // they were cleared. Ordinary erases and printing still overwrite them.
+    cell.bg |= 0x20000000 // xterm 6.0.0 BgFlags.PROTECTED
+  }
   for (let i = 0; i < term.rows; i++) {
     const line = buffer.getLine(buffer.baseY + i) as headless.IBufferLine & {
       _line: {
@@ -262,6 +263,7 @@ export class TerminalActivity {
   private readonly staleTabs = new Set<headless.IBuffer['type']>()
   private redraw: 'waiting' | 'cleared' | 'homed' = 'waiting'
   private pendingResizes = 0
+  private idleBeforeResize = false
   private timer: NodeJS.Timeout | undefined
   private sampleDue = false
   private pasting = false
@@ -307,7 +309,7 @@ export class TerminalActivity {
           // elsewhere. Only a full display erase is independent of it.
           if (this.redraw !== 'cleared') {
             this.uncertainLayout.add(this.term.buffer.active.type)
-            markUnseen(this.term)
+            resetLines(this.term, this.term.buffer.active, 'unseen')
           }
           this.redraw = 'homed'
         } catch { this.dispose('error') }
@@ -467,13 +469,14 @@ export class TerminalActivity {
         // actual turn controls before trusting that same idle layout again.
         const idle = this.value === 'idle' || (this.value === null && (!this.submitted || this.typed?.trim() !== '')
           && this.complete && classifyScreen(this.cli, this.logicalTail()) === 'idle')
-        if (idle || (this.value === null && this.draft) || this.awaitingRedraw) {
+        if (idle || this.idleBeforeResize || (this.value === null && this.draft) || this.awaitingRedraw) {
           const command = local || LOCAL_COMMANDS.has(this.typed?.trim() ?? '')
           // An earlier Enter still waiting for its turn is not explained by this command.
           this.localCommand = command && (!this.submitted || this.localCommand)
           this.submitted = true
           this.publish(null)
         } else if (this.submitted && this.typed?.trim() !== '') this.localCommand = false
+        this.idleBeforeResize = false
         this.typed = ''
         this.drawnSinceEnter = false
         this.pendingAtEnter = this.pending
@@ -511,7 +514,12 @@ export class TerminalActivity {
     this.pendingResizes++
     this.queue.push(size)
     if (!validSize(size)) this.suspend()
-    else if (this.observingRecovery && this.writing && (size.cols !== this.term.cols || size.rows !== this.term.rows)) this.publish(null)
+    else if (this.observingRecovery && this.writing && (size.cols !== this.term.cols || size.rows !== this.term.rows)) {
+      // Enter can arrive before the resize drains, including after a
+      // history recall with no printable input. Keep that evidence private.
+      this.idleBeforeResize ||= this.value === 'idle'
+      this.publish(null)
+    }
     this.drain()
   }
 
@@ -544,6 +552,17 @@ export class TerminalActivity {
   }
 
   private watchRecovery(): void {
+    // xterm saves the absolute row, then subtracts the current scrollback
+    // length on restore. Only the renderer's length changes. ED 3 raises
+    // no scroll event when the observer has no history to clear.
+    const scrolled = () => {
+      if (this.term.buffer.active.type === 'normal') this.staleCursor.add('normal')
+    }
+    this.term.onScroll(scrolled)
+    for (const prefix of ['', '?']) this.term.parser.registerCsiHandler({ prefix, final: 'J' }, params => {
+      if (params[0] === 3) scrolled()
+      return false
+    })
     // Tab stops set or removed at an uncertain cursor can outlive even a
     // full erase. A tab-dependent move then requires a fresh home and paint.
     const editTab = () => {
@@ -593,6 +612,7 @@ export class TerminalActivity {
     // ED 2 leaves scrollback intact. The renderer can pull those rows
     // back on height growth or reflow, moving even a freshly homed cursor.
     const normal = this.term.buffer.normal
+    this.staleCursor.add('normal')
     if (rows > this.term.rows || cols < this.term.cols) this.stale.add('normal')
     if (cols > this.term.cols && !this.stale.has('normal')) {
       for (let i = 0; i < this.term.rows; i++) {
@@ -603,6 +623,10 @@ export class TerminalActivity {
       }
     }
     if (cols < this.term.cols) {
+      // Reflowing rows full of coverage markers can leave xterm 6.0.0
+      // with a nonzero baseY even with zero scrollback. Discard these
+      // untrusted rows before reflow. The next home starts coverage anew.
+      resetLines(this.term, normal, 'blank')
       this.uncertainLayout.add('alternate')
       this.stale.add('alternate')
     }
@@ -715,6 +739,7 @@ export class TerminalActivity {
       // Keep the last badge through a queued idle repaint, but never grant
       // new readiness until the whole queue has drained.
       if (this.queue.length && result === 'idle') return
+      this.idleBeforeResize = false
       if (!this.queue.length) this.stale.delete(this.term.buffer.active.type)
       if (this.drawnSinceEnter && (result === 'working' || result === 'approval-needed')) this.submitted = false
       this.publish(this.submitted && result === 'idle' ? null : result)
