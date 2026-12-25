@@ -171,6 +171,61 @@ for (const restart of [false,true]) test('stopping Linux discovery during inspec
   assert.equal(tasks.list().length,0)
 })
 
+for (const pause of [false,true]) test('unpublished clean Linux reviews keep watching across restart, paused='+pause,async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'linux-decline-'))
+  const tasks=new WorkflowStore(join(dir,'tasks.sqlite'))
+  const file=join(dir,'jobs.sqlite')
+  const repo={full_name:repository},base='b'.repeat(40)
+  let head='a'.repeat(40),closed=false,allowed=true,opens=0,posts=0,questions=0
+  const client={async call(req:WslRequest){
+    switch(req.op){
+      case 'workflow-pull-check': return {calls:5,rateLimited:false,check:{
+        inspection:{complete:true,modifiedAgentConfigs:[]},
+        pin:{identity,repository:'https://github.com/'+repository,head,base},
+        snapshot:{head,base,items:[],actorId:7,open:true,merged:false,sameRepo:true,
+          pull:{headRepo:repository,baseRepo:repository,headRef:'topic',baseRef:'main',number:1}}}}
+      case 'reviewer-open': opens++;return '/tmp/copilot-local-review-ABC123'
+      case 'reviewer-turn': return JSON.stringify({verdict:'approved',summary:'Looks good',findings:[],followUps:[]})
+      case 'reviewer-close': return null
+      case 'pull-publish': posts++;throw new Error('Unexpected post')
+      default: throw new Error('Unexpected request')
+    }
+  },close(){}} as unknown as WslClient
+  const host:ConstructorParameters<typeof LinuxReviewJobs>[1]={
+    tasks,allowed:()=>allowed,capacity:()=>true,changed(){},
+    confirm:async()=>{
+      questions++
+      if (pause && questions===1) {allowed=false;jobs.interrupt('project')}
+      return false
+    },
+    project:async()=>({workspace:wslKey(location),settings:'one',reviewers:[{cli:'codex',id:'review'}],client:()=>client,reviewer:()=>client}),
+    source:async()=>({owner:identity,api:async path=>path==='user'?{id:7}:
+      {state:closed?'closed':'open',number:1,user:{id:7},head:{sha:head,ref:'topic',repo},base:{sha:base,ref:'main',repo}}}),
+  }
+  let jobs=new LinuxReviewJobs(file,host)
+  t.after(async()=>{jobs.close();tasks.close();await rm(dir,{recursive:true,force:true})})
+  await jobs.start('project',url)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(questions,1)
+  jobs.close()
+  allowed=true
+  jobs=new LinuxReviewJobs(file,host)
+  await jobs.tick()
+  assert.equal(opens,1)
+  assert.equal(questions,1)
+  assert.equal(tasks.list()[0]?.outcome,'ready')
+  assert.match(tasks.list()[0]!.summary,/not posted/)
+  head='c'.repeat(40)
+  await jobs.tick()
+  assert.equal(opens,2)
+  assert.equal(questions,2)
+  closed=true
+  await jobs.tick()
+  assert.equal(posts,0)
+  assert.equal(jobs.count(),0)
+  assert.equal(jobs.has(repository,1),false)
+})
+
 test('Linux reviews reconcile lost posts, superseded revisions and interrupted seats across restart',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'linux-review-'))
   const tasks=new WorkflowStore(join(dir,'tasks.sqlite'))
@@ -266,6 +321,7 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
   retargeted=true
   await jobs.tick()
   assert.equal(tasks.list()[0]?.outcome,'blocked')
+  assert.match(tasks.list()[0]!.summary,/end tracking and start a new review/i)
   assert.equal(receiptReads,1)
   await jobs.tick()
   assert.equal(receiptReads,1,'a verified receipt is durable even on a changed target')

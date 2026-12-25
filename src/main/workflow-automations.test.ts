@@ -500,6 +500,23 @@ test('pause during refreshed evidence prevents a launch; scope changes and unkno
   assert.equal(h.launches(),0)
   await h.store.setPaused(false);h.revoke();h.advance();h.fail(3);await h.store.tick();assert.equal(h.launches(),0)
 }))
+test('one dispatch exhausting the daily limit stops further GitHub checks in this pass',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','default-ci',['actions'])
+  const rule=h.store.rules()[0]!
+  await h.store.setMode(rule.id,'automatic')
+  h.store.setLimits(rule.id,h.store.rules()[0]!.revision,h.store.projectLimits('project').version,1,2,true)
+  const launch=h.host.launch
+  let readsAtLaunch=0
+  h.host.launch=async(...args)=>{readsAtLaunch=h.reads();return launch(...args)}
+  h.advance()
+  for(let i=1;i<=8;i++)h.fail(i)
+  await h.store.tick()
+  assert.equal(h.launches(),1)
+  assert.equal(h.reads(),readsAtLaunch)
+  const waiting=h.store.previews().filter(p=>p.state==='preview')
+  assert.equal(waiting.length,7)
+  assert.ok(waiting.every(p=>p.waitUntil===Date.parse('2026-11-03T00:00:00Z')))
+}))
 test('three daily starts bound automatic work and an ambiguous launch never retries',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','default-ci',['actions']);await h.store.setMode(h.store.rules()[0]!.id,'automatic')
   h.host.launch=async()=>{throw new Error('crash after creating session')}

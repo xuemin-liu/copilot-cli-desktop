@@ -28,6 +28,8 @@ interface Job {
   state:'watching'|'running'|'publishing'|'held'|'ended'
   /** Only a verified publication proves completion. Legacy claims without a receipt remain reserved. */
   published?:string[]
+  /** A clean review finished but we did not get permission to post it. */
+  unpublished?:string[]
   path?:string
   pending?:{key:string;body:string;pull:LinuxPull}
 }
@@ -172,7 +174,7 @@ export class LinuxReviewJobs {
     const task=this.host.tasks.submitted(session,project,'Linux review of '+repository+' #'+number,
       {repositoryPath:target.workspace,pullUrl:url,origin:'automation',reviewOnly:true})
     const job:Job={id,project,session,task:task.id,workspace:target.workspace,settings:target.settings,owner:source.owner,
-      identity:checked.pin.identity,url,refs,actor:String(me.id),state:'watching',history:previous?.history??[],published:previous?.published??[]}
+      identity:checked.pin.identity,url,refs,actor:String(me.id),state:'watching',history:previous?.history??[],unpublished:previous?.unpublished??[],published:previous?.published??[]}
     try {this.save(job)} catch(error){this.host.tasks.finish(task.id,'cancelled');throw error}
     this.host.changed()
     void this.poll(job).catch(()=>this.host.changed())
@@ -238,7 +240,7 @@ export class LinuxReviewJobs {
       }
       guard()
       if (metadata.branch!==job.refs.head || metadata.baseBranch!==job.refs.base) {
-        this.note(job,'The PR branches changed. Check the PR and start a new review if needed.','blocked')
+        this.note(job,'The PR branches changed. Check the PR, then end tracking and start a new review if needed.','blocked')
         return
       }
       const target=await this.host.project(job.project)
@@ -259,7 +261,8 @@ export class LinuxReviewJobs {
       const first=await read()
       const key=keyOf(first)
       if (job.history.includes(key)) {
-        if (!job.published?.includes(key)) this.note(job,'Review completion is unverified. Check the PR. Watching for new input.','needs-input')
+        if (job.unpublished?.includes(key)) this.note(job,'No findings. Comment not posted. Watching for updates.','ready')
+        else if (!job.published?.includes(key)) this.note(job,'Review completion is unverified. Check the PR. Watching for new input.','needs-input')
         else this.note(job,'Reviewed '+pull.head.slice(0,12)+'. Watching for updates and marked replies.','ready')
         return
       }
@@ -310,9 +313,10 @@ export class LinuxReviewJobs {
       const body='Linux PR review\n\n'+comments.join('\n\n')
       await fresh()
       if (clean && !await this.host.confirm(job.project,job.url,body,current)) {
-        job.state='held'
+        job.unpublished=[...job.unpublished??[],key]
+        job.state='watching'
         this.save(job)
-        this.note(job,'No findings. Publication was declined.','needs-input')
+        this.note(job,'No findings. Comment not posted. Watching for updates.','ready')
         return
       }
       await fresh()

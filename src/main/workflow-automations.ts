@@ -308,7 +308,10 @@ export class WorkflowAutomations {
             // A preceding dispatch may have pruned or closed another preview in this snapshot.
             const row=saved.get(preview.id) as {value:string}|undefined
             if(!row||(JSON.parse(row.value) as AutomationPreview).state!=='preview')continue
-            await this.dispatch(rule,preview)
+            // A previous start in this pass can exhaust the daily allowance without changing the revision.
+            const latest=this.rules().find(r=>r.id===rule.id)
+            if(latest?.revision!==rule.revision)break
+            await this.dispatch(latest,preview)
           }
         }finally{this.checking.delete(rule.id)}
       }
