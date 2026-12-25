@@ -238,6 +238,25 @@ test('more requests do not keep a silent helper alive, and its replacement is wa
   }
 })
 
+test('the replacement of a helper that crashed before its first launch gets a deadline of its own', async t => {
+  const { helpers, settled, run } = scripted(t)
+  // Asked again just before, and long after, the crashed helper's deadline.
+  for (const [round, wait] of [299_999, 1_000_000].entries()) {
+    const crashed = round * 2
+    run('crashed')
+    helpers[crashed]!.events.emit('exit', 1)
+    t.mock.timers.tick(wait)
+    run('retried')
+    t.mock.timers.tick(299_999)
+    assert.equal(helpers[crashed + 1]!.terminated, 0)
+    t.mock.timers.tick(1)
+    assert.equal(helpers[crashed + 1]!.terminated, 1)
+    helpers[crashed + 1]!.events.emit('exit', 1)
+    await turn()
+    assert.deepEqual(settled.splice(0), ['crashed: The Git helper stopped before git finished (1)', 'retried: The Git helper did not respond'])
+  }
+})
+
 test('time spent queued behind other launches does not count, and a launch that never returns does', async t => {
   const { helpers, settled, run } = scripted(t)
   run('slow'); run('stuck')

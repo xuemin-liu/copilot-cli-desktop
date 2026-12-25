@@ -130,8 +130,6 @@ export class BackgroundGit {
   private end(reason: Error): void {
     if (!this.helper || this.ending) return
     this.ending = reason
-    clearTimeout(this.silence)
-    this.silence = undefined
     for (const job of this.active.values()) clearTimeout(job.guard)
     this.helper.terminate()
   }
@@ -141,6 +139,9 @@ export class BackgroundGit {
     const error = this.ending ?? reason
     this.helper = undefined
     this.ending = undefined
+    // Every helper ends here, also one that crashed. The next one must not inherit its deadline.
+    clearTimeout(this.silence)
+    this.silence = undefined
     const lost = [...this.active.values()]
     this.active.clear()
     for (const job of lost) {
