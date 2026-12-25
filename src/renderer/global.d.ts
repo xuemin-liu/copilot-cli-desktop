@@ -207,6 +207,7 @@ export interface CopilotDesktopBridge {
   desktopControlFullScreen(tabId: string, allowed: boolean): Promise<DesktopState>
   /** From a session's browser window: paste into that session's prompt box in the window that shows its terminal. */
   /** Answer whether a terminal pane in this window took the insert. */
+  renameFromHistory(tabId: string): Promise<string | null>
   renameTab(tabId: string, title: string): Promise<DesktopState>
   closeTab(tabId: string, summaryToken?: string): Promise<DesktopState>
   prepareCloseSummary(tabId: string, requestId: string): Promise<import('../main/session-close-summary.js').CloseSummaryPreview | null>

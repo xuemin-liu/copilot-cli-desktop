@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
-import { cleanCloseSummary, extractCloseSummaryContext, generateCloseSummary } from './session-close-summary.js'
+import { cleanCloseSummary, extractCloseSummaryContext, generateCloseSummary, generateSessionTitle } from './session-close-summary.js'
 import { ownsDiscoveredCloseSummary, storedId } from './session-close-summary-owner.js'
 import { codexOwnerIds } from './codex-rollout.js'
 import { checkSourceOwner } from './switch-history.js'
@@ -111,6 +111,8 @@ test('unsupported CLI modes and mismatched provider settings never launch a summ
   assert.equal(await generateCloseSummary('codex', id, { ...launch, env: { CODEX_HOME: codex } }, signal), null)
   assert.equal(await generateCloseSummary('antigravity', id, { ...launch, env: { ANTIGRAVITY_GEMINI_DIR: home } }, signal), null)
   assert.equal(await generateCloseSummary('claude', id, { ...launch, env: { CLAUDE_CONFIG_DIR: claude } }, signal), null)
+  assert.equal(await generateSessionTitle('claude', id, { ...launch, env: { CLAUDE_CONFIG_DIR: claude } }, signal), 'Sensitive fixture text')
+  assert.equal(await generateSessionTitle('codex', id, { ...launch, env: { CODEX_HOME: codex } }, signal), null)
   assert.equal(existsSync(called), false)
 })
 
@@ -143,6 +145,7 @@ test('Codex summarizes real user and final reply records in its configured store
     message('assistant', 'Internal status, keep waiting.', 'commentary'),
   )
   await writeFile(rollout, head + tail)
+  assert.equal(await generateSessionTitle('codex', id, launch, signal), 'Check report')
   assert.deepEqual(await generateCloseSummary('codex', id, launch, signal),
     { source: 'local', text: 'Check the report [REDACTED] · Latest reply — The report is ready.' })
   await writeFile(join(day, 'rollout-duplicate-' + id + '.jsonl'), jsonl({ type: 'session_meta', payload: { id } }))
@@ -154,6 +157,10 @@ test('Codex summarizes real user and final reply records in its configured store
   )
   await writeFile(rollout, jsonl({ type: 'session_meta', payload: { id: other } }) + legacy)
   assert.equal(await generateCloseSummary('codex', id, launch, signal), null)
+  await writeFile(rollout, jsonl({ type: 'session_meta', payload: { id } },
+    { type: 'event_msg', payload: { type: 'user_message', message: 'Hello!' } },
+    { type: 'event_msg', payload: { type: 'user_message', message: '[REDACTED]' } }) + legacy)
+  assert.equal(await generateSessionTitle('codex', id, launch, signal), 'Find archived report')
   await writeFile(rollout, jsonl({ type: 'session_meta', payload: { id } }) + legacy)
   assert.deepEqual(await generateCloseSummary('codex', id, launch, signal),
     { source: 'local', text: 'Find the archived report. · Latest reply — Found the report.' })
@@ -214,6 +221,7 @@ test('Antigravity reads indexed text by UUID and byte offset and falls back when
     ])
     assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
       { source: 'local', text: 'Find the first note. · Latest reply — The café note is ready.' })
+    assert.equal(await generateSessionTitle('antigravity', id, launch, signal), 'Find first note')
     chunk(id, 2, latest, '', [[7, 0]], [])
     for (let index = 3; index < 13; index++) {
       chunk(id, index, '', 'Checked chunk ' + index + '.', [], [[index + 5, 0]])
@@ -650,7 +658,7 @@ test('Copilot sends conversation only to the worker with the verified account, p
           'session.model.getCurrent': { modelId: mode === 'model' ? 'unexpected-model' : 'fixture-model' },
           'session.tools.initializeAndValidate': {},
           'session.tools.getCurrentMetadata': { tools: mode === 'tool' ? [{ name: 'unexpected-tool' }] : [] },
-          'session.sendAndWait': { aborted: false, response: { type: 'assistant.message', data: { content: 'Summary from pinned login.' } } },
+          'session.sendAndWait': { aborted: false, response: { type: 'assistant.message', data: { content: request.params?.prompt?.includes('Name this chat') ? 'Pinned Login' : 'Summary from pinned login.' } } },
         }
         if (request.method === 'session.create') {
           assert.deepEqual(request.params.policy.allowedModels, ['fixture-model'])
@@ -680,6 +688,7 @@ test('Copilot sends conversation only to the worker with the verified account, p
   await writeFile(join(home, 'config.json'), JSON.stringify({ lastLoggedInUser: native, loggedInUsers: [native],
     copilotTokens: { 'github.com:fixture-user': 'gho_fixture_native', 'github.com:other-user': 'gho_fixture_other' } }))
   assert.deepEqual(await generateCloseSummary('copilot', id, launch, signal), model)
+  assert.equal(await generateSessionTitle('copilot', id, launch, signal), 'Pinned Login')
   const codespaces = { ...launch, env: { ...launch.env, CODESPACES: 'true', GITHUB_TOKEN: 'github_pat_fixture', COPILOT_GH_HOST: 'github.com' } }
   assert.deepEqual(await generateCloseSummary('copilot', id, codespaces, signal), model)
   for (const policy of ['protocol', 'server', 'unverified', 'session', 'model', 'tool']) {
@@ -701,7 +710,7 @@ test('Copilot sends conversation only to the worker with the verified account, p
   const keychain = (login: string) => ({ ...launch, env: { ...launch.env, SUMMARY_FIXTURE_ACCOUNT: login } })
   assert.deepEqual(await generateCloseSummary('copilot', id, keychain('different-user'), signal), local)
   assert.deepEqual(await generateCloseSummary('copilot', id, keychain(native.login), signal), model)
-  assert.equal(await readFile(called, 'utf8'), 'prompt\nprompt\nprompt\n')
+  assert.equal(await readFile(called, 'utf8'), 'prompt\nprompt\nprompt\nprompt\n')
 })
 
 test('Claude sends a conversation only to the selected model after verifying its effective settings', async t => {

@@ -679,6 +679,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       './session-close-summary.js': `
         let generate = async () => null;
         export function setCloseSummaryGenerator(fn) { generate = fn; }
+        export async function generateSessionTitle(cli, id, launch, signal) { return (await generate(signal, cli, id))?.text ?? null; }
         export function generateCloseSummary(_cli, _id, _launch, signal) { return generate(signal, _cli, _id); }
       `,
       './resolve-copilot.js': `
@@ -1040,6 +1041,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               ...(worktree ? { wslWorktree: worktree } : {}) }, desktopConfig.maxSessionTabs);
             managedTabs.set(id, { session });
             if (worktree) wslTabWorktrees.set(id, { profileId, root: worktree.path });
+            wslLaunchIds.set(session, randomUUID());
             if (intent) wslReviewIntents.set(session, intent);
             wireSessionEvents(id, session);
             await session.start();
@@ -6574,6 +6576,146 @@ test('a confirmed close saves the preview and discards it after a browser veto',
   assert.equal((await list())[0]?.summary, 'Reviewed and edited')
 }))
 
+function titleGate<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(done => { resolve = done })
+  return { promise, resolve }
+}
+
+test('history rename respects manual edits, automatic adoption, duplicates and the close preview', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.defaultResumeMode = 'new'
+  h.createTestWindow()
+  const tab = (await h.createMain()).tabs[0]!
+  const title = async () => (await h.request('desktop:get-state')).tabs[0]!.title
+  const rename = () => h.request<string | null>('desktop:rename-from-history', tab.id)
+  const manual = (name: string) => h.request('desktop:rename-tab', tab.id, name)
+  let calls = 0
+  async function start() {
+    const started = titleGate<AbortSignal>()
+    const reply = titleGate<string>()
+    h.setCloseSummaryGenerator(async signal => {
+      calls++
+      started.resolve(signal)
+      return { text: await reply.promise, source: 'model' }
+    })
+    const result = rename()
+    const signal = await started.promise
+    return { result, signal, finish: () => reply.resolve('Fix Login Redirects') }
+  }
+  const first = await start()
+  assert.equal(await rename(), null)
+  assert.equal(calls, 1)
+  await writeSessionName(directory, tab.lastSessionId!, 'Automatic name')
+  await h.refreshNames()
+  assert.equal(await title(), 'Automatic name')
+  h.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Separate preview' }))
+  const preview = await h.request<{ token: string }>('desktop:prepare-close-summary', tab.id, SOURCE)
+  first.finish()
+  assert.equal(await first.result, null)
+  assert.equal(await title(), 'Fix Login Redirects')
+  for (const edits of [['Fix Login Redirects'], ['New title', 'Fix Login Redirects']]) {
+    const pending = await start()
+    for (const edit of edits) await manual(edit)
+    assert.ok(pending.signal.aborted)
+    assert.equal(await pending.result, null)
+    pending.finish()
+  }
+  const late = await start()
+  await h.request('desktop:close-tab', tab.id, preview.token)
+  assert.ok(late.signal.aborted)
+  late.finish()
+  assert.equal(await late.result, null)
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const page = await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)
+  assert.equal(page.rows[0]?.summary, 'Separate preview')
+}))
+
+test('history rename requires the terminal owner and ignores late results after a transition', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.tabs = [{ title: 'Before', lastSessionId: SOURCE }]
+  h.createTestWindow()
+  await h.restore()
+  const current = async () => (await h.request('desktop:get-state')).tabs[0]!
+  const { id } = await current()
+  const action = 'desktop:rename-from-history'
+  h.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Popout title' }))
+  await h.request('desktop:pop-out-tab', id)
+  await assert.rejects(async () => h.request(action, id), /Invalid session title request/)
+  await assert.rejects(async () => h.requestIn(id, action, 'tab-99'), /Invalid session title request/)
+  assert.equal(await h.requestIn(id, action, id), null)
+  assert.equal((await current()).title, 'Popout title')
+  for (const transition of ['dock', 'restart', 'switch']) {
+    const started = titleGate<AbortSignal>()
+    const finish = titleGate<void>()
+    h.setCloseSummaryGenerator(async signal => {
+      started.resolve(signal)
+      await finish.promise
+      return { source: 'local', text: 'Should be ignored' }
+    })
+    const request = transition === 'dock' ? h.requestIn(id, action, id) : h.request(action, id)
+    const signal = await started.promise
+    if (transition === 'dock') await h.request('desktop:dock-tab', id)
+    else if (transition === 'restart') await h.request('desktop:restart-tab', id)
+    else h.updateSessionId(id, FORK)
+    assert.ok(signal.aborted, transition)
+    finish.resolve()
+    assert.equal(await request, null)
+    assert.equal((await current()).title, 'Popout title')
+  }
+}))
+
+test('history rename verifies WSL results and never prompts the terminal', async () => fixture(async h => {
+  const profile = configureWsl(h)
+  h.createTestWindow()
+  let reply = 'Too many words here'
+  const requests: unknown[] = []
+  h.stubWsl((_id, request) => {
+    if (request.op === 'session-title') {
+      requests.push(request)
+      return reply
+    }
+  }, path => path)
+  const id = await h.createWslCopilot(profile.id)
+  const current = async () => (await h.request('desktop:get-state')).tabs[0]!
+  const before = await current()
+  const rename = () => h.request<string | null>('desktop:rename-from-history', id)
+  assert.ok(await rename())
+  assert.equal((await current()).title, before.title)
+  reply = 'WSL title'
+  assert.equal(await rename(), null)
+  assert.equal((await current()).title, reply)
+  assert.equal(requests.length, 2)
+  const { source } = requests[0] as { source: { id: string; launchId: string } }
+  assert.equal(source.id, before.lastSessionId)
+  assert.ok(source.launchId)
+  assert.deepEqual(h.spawns[0]!.written, [])
+}))
+
+test('history rename times out even when generation ignores cancellation', async t => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.tabs = [{ title: 'First', lastSessionId: SOURCE }]
+  h.createTestWindow()
+  await h.restore()
+  const id = (await h.request('desktop:get-state')).tabs[0]!.id
+  const timeout = new AbortController()
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal)
+  const timer = t.mock.method(AbortSignal, 'timeout', (ms: number) => ms === 30_000 ? timeout.signal : realTimeout(ms))
+  const finish = titleGate<void>()
+  h.setCloseSummaryGenerator(async () => {
+    timeout.abort()
+    await finish.promise
+    return { source: 'model', text: 'Too Late' }
+  })
+  assert.match(await h.request<string>('desktop:rename-from-history', id), /timed out/)
+  timer.mock.restore()
+  h.setCloseSummaryGenerator(async () => ({ source: 'model', text: 'New name' }))
+  assert.equal(await h.request('desktop:rename-from-history', id), null)
+  finish.resolve()
+  await pause(10)
+  assert.equal((await h.request('desktop:get-state')).tabs[0]!.title, 'New name')
+}))
+
 test('canceling a close summary aborts generation and an edit after preview wins on close', async () => fixture(async (harness, directory) => {
   const { profile } = configure(harness, directory)
   profile.tabs = [{ title: 'Login recovery', lastSessionId: SOURCE }]
@@ -6669,14 +6811,16 @@ test('close summary requires ownership for fresh Codex tabs and remembers it aft
       return state.tabs.find(tab => tab.title === title)!
     }
     const calls: string[][] = []
-    harness.setCloseSummaryGenerator(async (_signal, cli, id) => {
+    const generate: Parameters<Harness['setCloseSummaryGenerator']>[0] = async (_signal, cli, id) => {
       calls.push([cli, id])
       return { source: 'local', text: 'Checked the release notes.' }
-    })
+    }
+    harness.setCloseSummaryGenerator(generate)
     const unowned = await create('Unowned')
     assert.equal(unowned.lastSessionId, null)
     await store(SOURCE)
     assert.equal(await harness.request('desktop:prepare-close-summary', unowned.id, SOURCE), null)
+    assert.match(await harness.request<string>('desktop:rename-from-history', unowned.id), /verify/)
     assert.equal((await harness.request('desktop:get-state')).tabs.find(tab => tab.id === unowned.id)?.lastSessionId, SOURCE)
     assert.deepEqual(calls, [], 'a workspace match alone does not read the transcript')
     harness.spawns.at(-1)!.emitExit()
@@ -6691,6 +6835,24 @@ test('close summary requires ownership for fresh Codex tabs and remembers it aft
     await store(ownedId)
     const storedId = async (tabId: string) => (await harness.request('desktop:get-state')).tabs.find(tab => tab.id === tabId)?.lastSessionId
     await waitFor(() => storedId(owned.id), id => id === ownedId, 'the running PTY discovers its ID before exit')
+    const checking = titleGate<void>()
+    const resume = titleGate<void>()
+    harness.setCloseSummaryGenerator(async () => {
+      harness.setCloseSummaryOwnershipHook(async () => {
+        checking.resolve()
+        await resume.promise
+        return true
+      })
+      return { source: 'local', text: 'Stale title' }
+    })
+    const naming = harness.request('desktop:rename-from-history', owned.id)
+    await checking.promise
+    await harness.request('desktop:rename-tab', owned.id, 'Manual title')
+    resume.resolve()
+    assert.equal(await naming, null)
+    harness.setCloseSummaryOwnershipHook(null)
+    assert.equal((await harness.request('desktop:get-state')).tabs.find(tab => tab.id === owned.id)?.title, 'Manual title')
+    harness.setCloseSummaryGenerator(generate)
     harness.spawns.at(-1)!.emitExit()
     harness.ownedCloseSummarySessions().delete(ownedId)
     const completed = await harness.request<import('./session-close-summary.js').CloseSummaryPreview>('desktop:prepare-close-summary', owned.id, FORK)
@@ -7064,6 +7226,11 @@ test('multiple-document close summary authorizes only the owning window and isol
   await harness.requestSettings('desktop-settings:update-preferences', { multipleDocuments: true })
   await harness.request('desktop:activate-tab', tabA)
   await harness.request('desktop:activate-tab', tabB)
+
+  await assert.rejects(async () => harness.requestIn(tabB, 'desktop:rename-from-history', tabA), /Invalid session title request/)
+  harness.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Session A' }))
+  assert.equal(await harness.requestIn(tabA, 'desktop:rename-from-history', tabA), null)
+  harness.setCloseSummaryGenerator(async (_signal, _cli, id) => ({ source: 'local', text: 'Summary for ' + id }))
 
   // Cross-window summary preparation is rejected; sibling cancel cannot abort another window's request.
   await assert.rejects(async () => harness.requestIn(tabB, 'desktop:prepare-close-summary', tabA, SOURCE), /Invalid session summary request/)

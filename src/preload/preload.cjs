@@ -253,6 +253,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   desktopControlPreview: (tabId, frame) => ipcRenderer.invoke('desktop:desktop-control-preview', tabId, frame),
   desktopControlRevoke: (tabId, key) => ipcRenderer.invoke('desktop:desktop-control-revoke', tabId, key),
   desktopControlFullScreen: (tabId, allowed) => ipcRenderer.invoke('desktop:desktop-control-full-screen', tabId, allowed),
+  renameFromHistory: tabId => ipcRenderer.invoke('desktop:rename-from-history', tabId),
   renameTab: (tabId, title) => ipcRenderer.invoke('desktop:rename-tab', tabId, title),
   closeTab: (tabId, summaryToken) => ipcRenderer.invoke('desktop:close-tab', tabId, summaryToken),
   prepareCloseSummary: (tabId, requestId) => ipcRenderer.invoke('desktop:prepare-close-summary', tabId, requestId),

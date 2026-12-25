@@ -46,7 +46,8 @@ import { isWslShare, localFolder, workspaceLabel, wslKey, wslKeyRoot, type WslLo
 import { TieredReviews } from './tiered-review.js'
 import { openTieredReviewStorage, prepareTieredInput, readTieredRevision, sameTieredRevision } from './tiered-review-input.js'
 import { tieredProvider } from './tiered-review-provider.js'
-import { generateCloseSummary, type CloseSummaryPreview } from './session-close-summary.js'
+import { validSessionTitle } from './session-title.js'
+import { generateCloseSummary, generateSessionTitle, type CloseSummaryPreview } from './session-close-summary.js'
 import { readTransfer } from './session-transfer.js'
 import { importTransfer, writeTransfer } from './session-transfer-file.js'
 import { cleanTransferText, transferPrompt, validateTransfer, type SessionTransfer } from './session-transfer-format.js'
@@ -1436,6 +1437,7 @@ function gitServiceInstance(): GitService | null {
 const tabTransitionQueue = new Map<string, Promise<unknown>>()
 
 function queueTabTransition<T>(tabId: string, fn: () => Promise<T>): Promise<T> {
+  titleRequests.get(tabId)?.abort()
   const previous = tabTransitionQueue.get(tabId) ?? Promise.resolve()
   const next = previous.catch(() => {}).then(fn)
   tabTransitionQueue.set(tabId, next)
@@ -3137,6 +3139,7 @@ function destroySessionWindow(id: string): void {
     const actor = documentActor(sender)
     if (actor) projectToolService?.resetDocument(actor.ownerId)
   }
+  titleRequests.get(id)?.abort()
   sessionWindows.delete(id)
   windowPeeks.delete(id)
   window.destroy()
@@ -3227,6 +3230,7 @@ function popOutSessionTab(tabId: string, focus = true): void {
   })
   const sender = window.webContents
   sessionWindows.set(tabId, window)
+  titleRequests.get(tabId)?.abort()
   hardenPopoutWindow(window)
   installGitShortcut(window)
   window.webContents.on('render-process-gone', () => {
@@ -3278,6 +3282,7 @@ function popOutSessionTab(tabId: string, focus = true): void {
   window.on('closed', () => {
     cancelCloseSummaryForSender(sender)
     if (sessionWindows.get(tabId) !== window) return
+    titleRequests.get(tabId)?.abort()
     sessionWindows.delete(tabId)
     windowPeeks.delete(tabId)
     if (!shuttingDown()) refreshMenus()
@@ -4131,6 +4136,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
   }
   session.on('session-record-reset', (reason: string) => {
     if (managedTabs.get(id)?.session !== session) return
+    titleRequests.get(id)?.abort()
     wslReviewIntents.get(session)?.invalidate()
     deliveryGrants.delete(id)
     endDesktopSends(id, 'changed')
@@ -4273,6 +4279,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
       taskWarnings.clear(id)
     }
     if (previous && previous !== sessionId) {
+      titleRequests.get(id)?.abort()
       wslLocalConversations.delete(session)
       // The tab switched to another conversation: a turn of the earlier one never ends here.
       noteTurn((turns) => turns.tabClosed(id))
@@ -6090,6 +6097,7 @@ function followActiveTabWorkspace(): void {
 }
 
 function renameSessionTab(tabId: string, title: string): DesktopState {
+  titleRequests.get(tabId)?.abort()
   tabsState = renameTab(tabsState, tabId, title)
   // Another CLI's session has no name the desktop keeps in step: the tab's title is all there is to change.
   const otherCli = tabsState.tabs.find((tab) => tab.id === tabId)?.cli !== undefined
@@ -6188,6 +6196,7 @@ function trackSessionName(tabId: string, env: NodeJS.ProcessEnv, picker: boolean
 }
 
 function forgetSessionName(tabId: string): void {
+  titleRequests.get(tabId)?.abort()
   cancelHeldInput(tabId)
   sessionNameRoots.delete(tabId)
   promptDrafts.delete(tabId)
@@ -13769,6 +13778,93 @@ async function matchesCloseSummarySession(
   return matches
 }
 
+// A request's controller is also its revision. Even renaming to the same text invalidates it.
+const titleRequests = new Map<string, AbortController>()
+const titleUnavailable = 'Could not verify this chat. Wait until the session is idle and try again.'
+const noTitle = 'No usable chat history yet. Send a request first.'
+
+async function renameFromHistory(event: IpcMainInvokeEvent, tabId: string): Promise<string | null> {
+  const { sender } = event
+  const tab = tabsState.tabs.find(item => item.id === tabId)
+  const session = managedTabs.get(tabId)?.session
+  if (!tab || !session || !isCatalogTab(tab, knownReviewerSessionIds) || configWritesBlocked
+    || inputTransitionPending(tabId) || ambiguousCloseSummarySessions.has(session)) return titleUnavailable
+  if (titleRequests.has(tabId)) return null
+
+  const controller = new AbortController()
+  titleRequests.set(tabId, controller)
+  const cancel = () => controller.abort()
+  const timeout = AbortSignal.timeout(30_000)
+  const signal = AbortSignal.any([controller.signal, timeout])
+  const current = () => !signal.aborted && titleRequests.get(tabId) === controller && !sender.isDestroyed()
+    && ownsSessionTerminal(event, tabId) && !inputTransitionPending(tabId) && !configWritesBlocked
+    && managedTabs.get(tabId)?.session === session && !ambiguousCloseSummarySessions.has(session)
+  const run = async (): Promise<string | null> => {
+    if (!session.lastSessionId && (tab.cli === 'codex' || tab.cli === 'antigravity')) {
+      await session.refreshDiscoveredSessionId(signal)
+    }
+    if (!current()) return null
+    const sessionId = session.lastSessionId
+    if (!isForkSessionId(sessionId)) return noTitle
+    const live = tabsState.tabs.find(item => item.id === tabId)
+    if (!live || !isCatalogTab(live, knownReviewerSessionIds) || live.lastSessionId !== sessionId) return titleUnavailable
+    const catalogId = desktopCatalogId(live)
+    const cli = live.cli ?? 'copilot'
+    const matches = () => {
+      const next = tabsState.tabs.find(item => item.id === tabId)
+      return current() && session.lastSessionId === sessionId && next?.lastSessionId === sessionId
+        && next.catalogId === catalogId && next.cli === live.cli && next.workspaceProfileId === live.workspaceProfileId
+        && next.wslDistro === live.wslDistro && next.wslWorktree?.path === live.wslWorktree?.path
+        && isCatalogTab(next, knownReviewerSessionIds)
+    }
+    let title: string | null
+    if (live.wslDistro) {
+      const profile = desktopConfig.profiles.find(item => item.id === live.workspaceProfileId)
+      const launchId = wslLaunchIds.get(session)
+      if (!launchId || !profile?.wsl || profile.wsl.name !== live.wslDistro || !session.acceptsInput) return titleUnavailable
+      const location = wslKey(profile.wsl)
+      const linuxCurrent = () => {
+        const target = desktopConfig.profiles.find(item => item.id === profile.id)?.wsl
+        return matches() && session.acceptsInput && wslLaunchIds.get(session) === launchId
+          && target && target.name === live.wslDistro && wslKey(target) === location
+      }
+      const client = await wslSessionClient(profile, live.wslWorktree?.path, tabId)
+      if (!linuxCurrent()) return null
+      title = await client.call({ op: 'session-title', source: { cli, id: sessionId, launchId } })
+      if (!linuxCurrent()) return null
+    } else {
+      const launch = session.closeSummaryLaunch
+      const nativeKey = catalogNativeKey(live)
+      if (!launch || !nativeKey) return titleUnavailable
+      const target = { tabId, catalogId, session, sessionId, nativeKey }
+      if (!await matchesCloseSummarySession(target, signal)) return titleUnavailable
+      if (!matches()) return null
+      title = await generateSessionTitle(cli, sessionId, launch, signal)
+      if (!matches()) return null
+      if (!await matchesCloseSummarySession(target, signal)) return titleUnavailable
+    }
+    if (!matches()) return null
+    if (!validSessionTitle(title)) return noTitle
+    titleRequests.delete(tabId)
+    renameSessionTab(tabId, title)
+    return null
+  }
+  sender.on('did-navigate', cancel)
+  sender.on('destroyed', cancel)
+  sender.on('render-process-gone', cancel)
+  try {
+    // An ownership probe may still be awaiting filesystem IO after cancellation.
+    const stopped = new Promise<null>(resolve => signal.addEventListener('abort', () => resolve(null), { once: true }))
+    const result = await Promise.race([run().catch(() => titleUnavailable), stopped])
+    return timeout.aborted ? 'Naming the session timed out. Try again.' : controller.signal.aborted ? null : result
+  } finally {
+    sender.removeListener('did-navigate', cancel)
+    sender.removeListener('destroyed', cancel)
+    sender.removeListener('render-process-gone', cancel)
+    if (titleRequests.get(tabId) === controller) titleRequests.delete(tabId)
+  }
+}
+
 async function prepareCloseSummary(sender: CloseSummarySender, tabId: string, requestId: string): Promise<CloseSummaryPreview | null> {
   cancelCloseSummaryForSender(sender)
   if (sender.isDestroyed() || shuttingDown()) return null
@@ -16809,6 +16905,11 @@ ipcMain.handle('desktop:navigate-session', (event, direction: unknown) => {
   }
   const tabId = sessionNavigation.move(direction, navigableSessionIds())
   return tabId === null ? snapshot() : activateSessionTab(tabId)
+})
+ipcMain.handle('desktop:rename-from-history', (event, tabId: unknown) => {
+  assertTrustedIpcSender(event)
+  if (!isSessionTabId(tabId) || !ownsSessionTerminal(event, tabId)) throw new Error('Invalid session title request')
+  return renameFromHistory(event, tabId)
 })
 ipcMain.handle('desktop:rename-tab', (event, tabId: unknown, title: unknown) => {
   assertTrustedIpcSender(event)
@@ -20630,6 +20731,7 @@ if (!app.requestSingleInstanceLock()) {
 app.on('before-quit', (event) => {
   explicitQuitRequested = true
   cancelAllCloseSummaries()
+  for (const request of titleRequests.values()) request.abort()
   followUpConfirmations.clearAll()
   // npm may be replacing the package. Let it finish or reach its own deadline before releasing the process watchdog.
   if (codexUpdateState.status === 'updating' && codexStartupUpdate) {

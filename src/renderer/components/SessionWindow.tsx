@@ -2,6 +2,7 @@ import { SessionStatus } from './SessionStatus.js'
 import { useState } from 'react'
 import type { JSX, ReactNode } from 'react'
 import type { DesktopControlTabView, DesktopSendAvailability, DesktopSessionTab } from '../../main/types.js'
+import { SessionTitleButton } from './SessionTitleButton.js'
 import { CodexTerminalControl } from './CodexTerminalControl.js'
 import { DesktopControlPanel, DesktopControlToggle } from './DesktopControlPanel.js'
 import { SessionTerminal } from './SessionTerminal.js'
@@ -49,6 +50,7 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
   return <main className="session-window" aria-label={`Session window: ${tab.title}`}>
     <header className="session-pane-header">
       <span className="session-pane-title" title={tab.title}>{tab.title}</span>
+      <SessionTitleButton key={tab.id} tab={tab} onError={setToolError} />
       {tab.wslDistro && <WslSessionInfo distro={tab.wslDistro} tools={tab.wslSessionTools} cli={tab.cli ?? 'copilot'} allowAll={tab.otherCliConfig?.approval === 'allow-all'} shellOnly={tab.terminalShellOnly === true} detached />}
       {tab.wslDistro && <AttachFiles tab={tab} />}
       {toolsControl}
