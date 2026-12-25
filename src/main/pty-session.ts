@@ -137,6 +137,16 @@ export class PtySession extends EventEmitter {
   get idleCopilotPrompt() { return this.screen?.idleCopilotPrompt ?? null }
   get copilotQuestionStep() { return this.screen?.copilotQuestionStep ?? null }
   get copilotInputFrame() { return this.screen?.copilotInputFrame ?? null }
+  /** After a verified paste echo, ignore a raw approval phrase only if the
+   * idle composer contains it and no such prompt appears outside the box. */
+  clearEchoApproval(): boolean {
+    if (this.statusValue !== 'approval-needed' || this.screenActivity !== 'idle') return false
+    const frame = this.copilotInputFrame
+    if (!frame || !detectApprovalPrompt(frame.body.join('\n')) || detectApprovalPrompt(frame.outside)) return false
+    this.heuristicBuffer = ''
+    this.setStatus('running')
+    return true
+  }
   confirmEmptyCopilotPrompt(): void { this.screen?.confirmEmptyCopilotPrompt() }
 
   /** Host Copilot's screen, read only to check its prompt box. Its status comes from the event log, never from here. */

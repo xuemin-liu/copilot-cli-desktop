@@ -19,6 +19,21 @@ const finish = line('assistant.turn_start', { turnId: '1' }) + line('tool.execut
   + line('assistant.message', { interactionId: 'abc', content: 'private answer\n' + KEEP_GOING_MARKER, phase: 'final_answer' })
   + line('assistant.turn_end', { turnId: '1' })
 
+test('a completed WSL turn without an interaction ID retains only its receipt', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'linux-prompt-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'events.jsonl')
+  await writeFile(path, start + prompt('original') + finish)
+  const log = new WslPromptLog(id, 0)
+  await log.read(path, nonce)
+  await appendFile(path, line('user.message', { content: nonce + '\nmessage' }) + finish)
+  for (const reader of [log, new WslPromptLog(id, 0, true)]) {
+    const s = (await reader.read(path, nonce))!.status
+    assert.deepEqual([s.recorded, s.interrupted, s.end, s.done], [true, true, null, false])
+  }
+  assert.equal((await log.read(path))!.status.interrupted, undefined)
+})
+
 test('Linux cursor arms only new receipts, retains the completed turn across takeover and supports restart reconciliation', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'linux-prompt-'))
   t.after(() => rm(dir, { recursive: true, force: true }))

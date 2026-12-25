@@ -218,7 +218,7 @@ export class TerminalActivity {
 
   /** Keep the transcript, composer and current controls separate, even on
    * narrow terminals where the sidebar hint is omitted. */
-  get copilotInputFrame(): { empty: boolean; controls: string } | null {
+  get copilotInputFrame(): { empty: boolean; controls: string; body: string[]; outside: string } | null {
     if (this.cli !== 'copilot') return null
     const rows = this.currentRows()
     if (!rows) return null
@@ -226,7 +226,15 @@ export class TerminalActivity {
     const top = rows.slice(0, bottom).findLastIndex(row => divider.test(row.trim()))
     if (top < 0 || bottom < top + 2 || !/^❯(?:\s|$)/.test(rows[top + 1]!.trimStart())) return null
     const controls = this.logicalRows(rows, bottom + 1, rows.length).join(' ').trim().toLowerCase()
-    return { empty: bottom === top + 2 && rows[top + 1]!.trim() === '❯', controls }
+    const body = rows.slice(top + 1, bottom)
+    body[0] = body[0]!.trimStart().replace(/^❯ ?/, '')
+    for (let i = 1; i < body.length; i++) {
+      if (!this.term.buffer.active.getLine(this.term.buffer.active.baseY + top + 1 + i)?.isWrapped) {
+        body[i] = body[i]!.replace(/^  /, '')
+      }
+    }
+    return { empty: bottom === top + 2 && rows[top + 1]!.trim() === '❯', controls, body,
+      outside: [...rows.slice(0, top), controls].join('\n') }
   }
 
   get copilotQuestionStep(): string | null {
@@ -314,7 +322,10 @@ export class TerminalActivity {
     if (last < 0) return null
     return {
       state: 'text',
-      ...(this.cli === 'copilot' && overflowRow.test(first) ? { clipped: true as const } : {}),
+      // Copilot 1.0.105 shows only the tail at its height limit, without
+      // the overflow indicator that Antigravity uses.
+      ...(this.cli === 'copilot' && body.length === Math.max(3, Math.floor((this.term.rows - 4) / 2))
+        ? { clipped: true as const } : {}),
       text: body.slice(overflowRow.test(first) ? 1 : 0).join('').replace(/\s+/g, ''),
       cursorAtEnd: this.cursorHidden || (screen.cursorY === top + 1 + last && screen.cursorX >= body[last]!.trimEnd().length),
     }

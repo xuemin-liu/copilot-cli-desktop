@@ -6715,12 +6715,17 @@ function pasteWslPrompt(tabId: string, session: PtySession, relay: WslPromptRela
   const sequence = taskPasteSequence(text)
   // Wait for the intended paste, then check again after the async probe.
   // An unrelated draft must receive neither Enter nor Ctrl+C.
-  const landed = () => session.idleCopilotPrompt === 'draft' && pasteLanded(session.composer, text, { requireClipEvidence: true })
+  const landed = () => {
+    const frame = session.copilotInputFrame
+    return session.idleCopilotPrompt === 'draft' && !!frame
+      && pasteLanded(session.composer, text, { requireClipEvidence: true, visibleRows: frame.body })
+  }
   wslReviewIntents.get(session)?.invalidate()
   notePromptInput(tabId, sequence)
   const settle = async (): Promise<void> => {
     const result = holding() && await relay.probe({ nonce: promptFirstLine(text), fresh: true })
     const current = tabsState.tabs.find(tab => tab.id === tabId)
+    if (holding() && landed() && session.clearEchoApproval()) draft.approvalEnded()
     if (!result || !holding() || !current || promptRelay(current) !== relay || !relay.connected
       || !result.idle || result.offset !== offset || result.recorded || result.takeover
       || !wslPromptReady(tabId, session, 'enter') || !landed()) {
@@ -7010,7 +7015,9 @@ function desktopSendTakenOver(tabId: string): void {
 function noteDesktopSendInput(tabId: string, data: string): void {
   if (isPassiveTerminalInput(data)) return
   const interrupt = data === '\x03' || data === '\x1b'
-  if (tabsState.tabs.find(t => t.id === tabId)?.status === 'approval-needed' && !interrupt) return
+  const tab = tabsState.tabs.find(t => t.id === tabId)
+  const approval = tab?.wslDistro && managedTabs.get(tabId)?.session.screenActivity === 'approval-needed'
+  if (!interrupt && (tab?.status === 'approval-needed' || (approval && /^(?:[1-9yYnN]|\r|\x1b[[O][AB])$/.test(data)))) return
   let changed = false
   const loop = keepGoingLoops.get(tabId)
   if (loop?.active) { stopKeepGoing(loop, interrupt ? 'interrupted' : 'person-typed'); changed = true }
@@ -7284,7 +7291,10 @@ async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Pro
       desktopSendRecorded(tabId, run.nonceLine)
       run.recorded = true
     }
-    if (status.end) {
+    if (status.interrupted) {
+      settleDesktopSendLost(tabId, run)
+      broadcastState()
+    } else if (status.end) {
       if (pending?.deliveryId === run.deliveryId && status.recorded) delete pending.deliveryId
       settleDesktopSend(tabId, { nonce: run.nonceLine, interactionId: run.deliveryId, end: status.end,
         rootTool: status.tool, finalMessage: status.done ? KEEP_GOING_MARKER : null }, false)
@@ -17252,7 +17262,7 @@ function notePromptInput(tabId: string, input: string, dialogShown = sessionDial
   // PromptDraft tracks edits and picker navigation. Recovery still requires a known
   // empty composer, and a nonempty submission must earn new log evidence.
   const editing = pending && pending.revision === prompt.revision
-    && (prompt.approvalPending || !input.includes('\r') || (input === '\r' && empty))
+    && (prompt.approvalPending || !input.endsWith('\r') || input.endsWith('\x1b\r') || (input === '\r' && empty))
   const emptyEnter = track && input === '\r' && empty && !prompt.panelMayBeOpen
     && (session?.idleCopilotPrompt === 'empty' || session?.screenActivity === 'working')
   const panelKey = track && prompt.panelCommand && ((input === '\x1b' && (!prompt.awaitingConversation || prompt.panelCommand === '/resume'))

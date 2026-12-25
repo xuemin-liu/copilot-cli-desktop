@@ -27,6 +27,7 @@ export class WslPromptLog {
   private arm(nonce?: string): void {
     this.expected = nonce
     this.watching = false
+    delete this.status.interrupted
     Object.assign(this.status, { recorded: false, takeover: false, end: null, tool: false, done: false })
   }
 
@@ -79,7 +80,11 @@ export class WslPromptLog {
     if (!this.watching || activity !== 'idle') return
     this.watching = false
     const turn = this.turns.finish()
-    if (!turn?.interactionId || turn.nonce !== this.expected) return
+    if (!turn?.interactionId || turn.nonce !== this.expected) {
+      // Keep the receipt, but never attribute an uncorrelated answer.
+      status.interrupted = true
+      return
+    }
     status.end = turn.end
     status.tool = turn.rootTool
     status.done = turn.end === 'final' && markerInFinal(turn.finalMessage)

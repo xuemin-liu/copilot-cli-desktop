@@ -1293,6 +1293,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               bracketedPaste: { get: () => true },
               screenActivity: { get: () => control.screen === 'approval' ? 'approval-needed' : 'idle' },
               idleCopilotPrompt: { get: () => control.screen },
+              copilotInputFrame: { get: () => control.screen === 'draft' ? { empty: false, controls: '', outside: '',
+                body: spawns.at(-1).written.findLast(data => data.includes('Copilot CLI Desktop'))?.slice(6, -6).split('\\n') ?? [] } : null },
               composer: { get: () => control.screen === 'draft' ? { state: 'text', cursorAtEnd: true,
                 text: spawns.at(-1).written.findLast(data => data.includes('Copilot CLI Desktop'))?.slice(6, -6).replace(/\\s+/g, '') ?? '' } : null }
             });
@@ -15566,6 +15568,10 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
   'answer boxed numbers', 'answer boxed down number', 'answer boxed down cancel', 'answer boxed other',
   'erased unknown draft', 'unrelated echo', 'partial echo', 'collapsed echo', 'probe timeout', 'echo changed during probe',
   'delivery suffix', 'delivery suffix takeover', 'delivery tall', 'delivery lost paste', 'delivery lost Enter', 'delivery erased insertion',
+  'delivery filename', 'delivery filename takeover', 'delivery joined', 'delivery multiline', 'delivery newline',
+  'delivery approval words', 'delivery approval menu', 'delivery missing interaction',
+  'delivery loop choice', 'delivery loop navigation', 'delivery loop interrupt', 'delivery loop manual',
+  'delivery capped', 'delivery capped filename', 'delivery below cap',
   'answer boxed other number', 'answer boxed multiline', 'answer unknown layout', 'answer unknown keep going',
   'answer before poll', 'answer read gap', 'answer two steps', '/rename New name', '/changelog', '/undo', '/login', '/statusline',
   'answer choice', 'answer typed', 'answer then queue', 'queued while working', 'first quick', 'first abort', 'first missing',
@@ -15586,12 +15592,14 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     const { WslPromptRelay } = await import('./wsl-desktop-send.js')
     let unavailable = false
     let delayProbe = false, releaseProbe: (() => void) | undefined
+    let interrupted = false
     const control = h.simulateLinuxPrompt(tab, async () => {
       if (delayProbe) await new Promise<void>(resolve => { releaseProbe = resolve })
       if (unavailable) throw new Error('Temporary read gap')
       return { identity: '1'.repeat(64), offset: 12, userMessages, version: null, mode: null,
+        ...(interrupted ? { interrupted: true as const } : {}),
         ...((action.startsWith('manual after ') || action.startsWith('manual double repeat')) && userMessages === 2 ? { manualMatch: true as const } : {}),
-        idle, end: null, tool: false, done: false, takeover: false, recorded: false }
+        idle, end: null, tool: false, done: false, takeover: false, recorded: interrupted }
     }, true, first || action.endsWith('read gap') || action === 'probe timeout' ? WslPromptRelay : undefined)
     const frame = (text = '', footer = 'Interactive · Manual Approval · / commands') =>
       spawn.emitData('\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ ' + text + '\r\n────────\r\n' + footer)
@@ -15609,7 +15617,24 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     await pause(250)
     const schedule = (text: string) => h.request('desktop:schedule-create', tab, { recipient: control.recipient, text, kind: 'once', at: Date.now() })
     const longText = 'Do not run the release job until all of the following checks have completed and the person has confirmed.'
+    if (action.startsWith('delivery loop')) {
+      await h.request('desktop:keep-going-set', tab, true, { recipient: control.recipient })
+      if (action !== 'delivery loop manual') {
+        spawn.emitData('\x1b[2J\x1b[HAllow this command?\r\n❯ 1. Yes\r\n2. No')
+        await waitFor(async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === tab)?.screenActivity,
+          value => value === 'approval-needed', 'visible approval menu')
+      }
+      if (action.endsWith('navigation')) { await write('\x1b[B'); await write('\r') }
+      else await write(action.endsWith('interrupt') ? '\x03' : '1')
+      const loop = (await h.request('desktop:get-state')).keepGoing![0]!
+      assert.equal(loop.state === 'stopped', action.endsWith('interrupt') || action.endsWith('manual'))
+      return
+    }
     if (!action.endsWith('keep going')) await schedule(action.startsWith('delivery suffix') ? longText :
+      action.startsWith('delivery filename') ? 'Check the file "release notes.md"' :
+      action.startsWith('delivery approval') ? 'Find the string Do you want to continue in the docs' :
+      ['delivery capped', 'delivery capped filename', 'delivery below cap'].includes(action)
+        ? 'Check each test report. '.repeat(60) + 'Read "release notes.md".' :
       action === 'delivery tall' ? 'Check each test report. '.repeat(31).trim() : 'Check CI')
     if (action === 'manual read gap') {
       unavailable = true
@@ -15797,6 +15822,12 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       await write('\x15')
       frame()
     }
+    if (action === 'delivery multiline' || action === 'delivery newline') {
+      await write('a')
+      await write(action === 'delivery multiline' ? '\x1b[200~b\rc\x1b[201~' : '\x1b\r')
+      await write('\x7f\x7f\x7f\x7f')
+      frame()
+    }
     if (action === 'manual quick') await write('\x1b[I') // A focus report is not an edit.
     if (action.endsWith('draft')) {
       await pause(200)
@@ -15837,7 +15868,8 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       await waitFor(pasted, messages => messages.length === 1, 'confirmed restart can nudge again')
       return
     }
-    if (['unknown control', 'unlisted approval', 'answer unknown layout', 'erased unknown draft', 'delivery erased insertion'].includes(action)) {
+    if (['unknown control', 'unlisted approval', 'answer unknown layout', 'erased unknown draft', 'delivery erased insertion',
+      'delivery multiline', 'delivery newline'].includes(action)) {
       assert.deepEqual(pasted(), [])
       h.expireReceiptWait(tab)
       h.desktopSendTick()
@@ -15868,11 +15900,13 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     const echo = pasted()[0]!.slice(6, -6).replace(/\n/g, '\r\n  ')
     delayProbe = action === 'probe timeout' || action === 'echo changed during probe'
     spawn.emitData('\x1b[?25l')
-    if (action.startsWith('delivery suffix')) {
-      frame(longText.slice(7))
+    if (action.startsWith('delivery suffix') || action.startsWith('delivery filename') || action === 'delivery joined' || action === 'delivery approval menu') {
+      if (action === 'delivery approval menu') spawn.emitData('\x1b[2J\x1b[HDo you want to allow this command?\r\n❯ 1. Yes\r\n2. No')
+      else frame(action === 'delivery joined' ? echo.replace('\r\n  ', ' ') :
+        action.startsWith('delivery filename') ? echo.replace('release notes', 'releasenotes') : longText.slice(7))
       if (action.endsWith('takeover')) await write('x')
       await pause(2000)
-      assert.deepEqual(spawn.written.slice(inputs), [], 'a long suffix without the opening instruction is never submitted or cleared')
+      assert.deepEqual(spawn.written.slice(inputs), [], 'mismatched prompts and approvals are never submitted or cleared')
       if (action.endsWith('takeover')) assert.equal(await h.request<string>('desktop:unsent-input', tab), 'x')
       return
     }
@@ -15907,8 +15941,33 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       assert.deepEqual(spawn.written.slice(inputs), [], 'neither submit nor clear an unverified paste')
       return
     }
-    frame(action === 'collapsed echo' ? '[Paste #1 +2 lines]' : action === 'delivery tall'
-      ? echo.split('\r\n').flatMap(line => line.match(/.{1,48}/g)!).join('\r\n  ') : echo)
+    if (action.startsWith('delivery capped') || action === 'delivery below cap') {
+      const height = Math.max(3, Math.floor((spawn.rows - 4) / 2))
+      const rows = pasted()[0]!.slice(6, -6).split('\n').flatMap(line => line.match(/.{1,68}/g)!)
+      assert.ok(rows.length > height)
+      const suffix = rows.slice(action === 'delivery below cap' ? 1 - height : -height).join('\r\n  ')
+      assert.ok(suffix.includes('release notes.md'))
+      frame(action.endsWith('filename') ? suffix.replace('release notes', 'releasenotes') : suffix)
+      if (action !== 'delivery capped') {
+        await pause(1900)
+        assert.deepEqual(spawn.written.slice(inputs), [], 'only an intact height-limited suffix is accepted')
+        return
+      }
+    } else frame(action === 'collapsed echo' ? '[Paste #1 +2 lines]' : action === 'delivery tall'
+      ? pasted()[0]!.slice(6, -6).split('\n').flatMap(line => line.match(/.{1,48}/g)!).join('\r\n  ') : echo)
+    if (action === 'delivery missing interaction') {
+      await waitFor(() => spawn.written.slice(inputs).includes('\r'), Boolean, 'submitted once')
+      userMessages++
+      interrupted = true
+      frame()
+      h.desktopSendTick()
+      const handoff = async () => (await h.request('desktop:get-state')).workflowDeliveries!.find(row => row.state === 'uncertain')
+      await waitFor(handoff, Boolean, 'turn without an ID is uncertain')
+      await h.request('desktop:delivery-action', (await handoff())!.id, 'discard')
+      assert.equal((await h.request('desktop:get-state')).schedules![0]!.sent, 1)
+      assert.equal(pasted().length, 1)
+      return
+    }
     if (delayProbe) {
       await waitFor(() => !!releaseProbe, Boolean, 'probe pending after the matching echo')
       await write('my unsaved question')

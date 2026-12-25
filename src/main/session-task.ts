@@ -346,7 +346,8 @@ const MIN_PASTE_EVIDENCE = 60
  * Whether the prompt box shows exactly the text just pasted into a box that was empty: the CLI's own marker for a long paste,
  * with the size it reports, or the text itself. A box too small for the text shows its end.
  */
-export function pasteLanded(composer: Composer | null, pasted: string, { requireClipEvidence = false } = {}): boolean {
+export function pasteLanded(composer: Composer | null, pasted: string,
+  { requireClipEvidence = false, visibleRows }: { requireClipEvidence?: boolean; visibleRows?: readonly string[] } = {}): boolean {
   if (composer?.state !== 'text' || !composer.cursorAtEnd) return false
   const text = pasted.replace(/\r\n?/g, '\n').replace(CONTROL_CHARS, '')
   const breaks = text.split('\n').length - 1
@@ -354,9 +355,33 @@ export function pasteLanded(composer: Composer | null, pasted: string, { require
   if (lines) return lines[1] === undefined || Number(lines[1]) === breaks || Number(lines[1]) === breaks + 1
   const chars = /^\[PastedContent(\d+)chars\]$/i.exec(composer.text)
   if (chars) return Number(chars[1]) === text.length || Number(chars[1]) === [...text].length
+  // A WSL delivery identifier occupies its own logical line. Compare the
+  // actual displayed rows in order, allowing the CLI to wrap a line and
+  // trim trailing blanks, never to remove spaces inside a filename.
   const whole = text.replace(/\s+/g, '')
-  return whole !== '' && (composer.text === whole || ((!requireClipEvidence || composer.clipped === true)
-    && composer.text.length >= MIN_PASTE_EVIDENCE && whole.endsWith(composer.text)))
+  if (!whole || (composer.text !== whole && ((requireClipEvidence && !composer.clipped)
+    || composer.text.length < MIN_PASTE_EVIDENCE || !whole.endsWith(composer.text)))) return false
+  if (visibleRows) {
+    // For a height-limited box, locate the displayed suffix in the original
+    // text before comparing the spaces and line boundaries within it.
+    let start = 0
+    if (composer.text !== whole) {
+      let hidden = whole.length - composer.text.length
+      while (hidden > 0 && start < text.length) if (!/\s/.test(text[start++]!)) hidden--
+      while (start < text.length && /\s/.test(text[start]!)) start++
+    }
+    let rest = text.slice(start)
+    for (const [index, row] of visibleRows.entries()) {
+      const shown = start && index === 0 ? row.trimStart() : row
+      if (!rest.startsWith(shown)) return false
+      rest = rest.slice(shown.length)
+      // At a wrap the space may be displayed at the start of the next row.
+      if (!rest.startsWith(visibleRows[index + 1] ?? '\n')) rest = rest.replace(/^ +/, '')
+      if (rest.startsWith('\n')) rest = rest.slice(1)
+    }
+    return rest === '' && text !== ''
+  }
+  return true
 }
 
 /** The whole text of held keys, for the person to copy: without cursor keys, terminal replies and other controls. */
