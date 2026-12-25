@@ -174,6 +174,7 @@ export interface CopilotDesktopBridge {
   dismissUnsentInput(tabId: string, revision: number): Promise<void>
   listDesktopSessions(filter: DesktopSessionQuery): Promise<DesktopSessionsPage>
   editSessionCollection(action: import('../main/session-collections.js').CollectionAction): Promise<void>
+  continueWslSession(filter: DesktopSessionQuery): Promise<DesktopState>
   openDesktopSession(id: string, collectionId?: string | null): Promise<DesktopState>
   saveSessionSummary(id: string, summary: string): Promise<void>
   onSessionHistoryRequest(listener: () => void): () => void

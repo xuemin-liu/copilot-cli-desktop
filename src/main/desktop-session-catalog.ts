@@ -1,4 +1,5 @@
 import { readCollections, resolveMembers, type SessionCollection } from './session-collections.js'
+import { readWslLocation, validLinuxRoot, type WslLocation } from './wsl-location.js'
 import { isAbsolute } from 'node:path'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { MAX_SESSION_SUMMARY } from './session-name.js'
@@ -7,11 +8,10 @@ import type { DesktopSessionTab, RestoredTab, SessionLifecycleStatus } from './t
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const PAGE_SIZE = 80
 
-export interface ClosedDesktopSession {
+export type ClosedDesktopSession = ({ workspacePath: string; wsl?: never } | { workspacePath: null; wsl: WslLocation }) & {
   id: string
   workspaceId: string
   workspaceName: string
-  workspacePath: string
   /** Null when Desktop could not establish the folder of an automatically created worktree. */
   cwd: string | null
   tab: RestoredTab
@@ -36,6 +36,7 @@ export interface DesktopSessionRow {
   lastActivityAt: number | null
   closedAt: number | null
   summary: string
+  wsl?: { distro: string; cwd: string }
   openBlocked: string | null
 }
 
@@ -58,23 +59,24 @@ export interface DesktopSessionsPage {
   previousOffset: number | null
   nextOffset: number | null
   archiveError: string | null
+  latestWslId: string | null
 }
 
 export function normalizeCatalogId(value: unknown): string | undefined {
   return typeof value === 'string' && UUID.test(value) ? value.toLowerCase() : undefined
 }
 
-export function catalogNativeKey(tab: Pick<RestoredTab, 'cli' | 'lastSessionId'>): string | null {
+export function catalogNativeKey(tab: Pick<RestoredTab, 'cli' | 'lastSessionId'>, wsl?: WslLocation): string | null {
   const id = tab.lastSessionId
-  return id ? `${tab.cli ?? 'copilot'}:${UUID.test(id) ? id.toLowerCase() : id}` : null
+  return id ? `${wsl ? `wsl:${wsl.guid}:` : ''}${tab.cli ?? 'copilot'}:${UUID.test(id) ? id.toLowerCase() : id}` : null
 }
 
 type CatalogCandidate = Pick<DesktopSessionTab, 'sideChat' | 'lastSessionId'>
   & Partial<Pick<DesktopSessionTab, 'wslDistro' | 'remote' | 'reviewer' | 'tempReviewer'>>
 
 export function isCatalogTab(tab: CatalogCandidate, knownReviewerIds: ReadonlySet<string>): boolean {
-  return !tab.wslDistro && !tab.remote && !tab.sideChat && !tab.reviewer && !tab.tempReviewer
-    && !(tab.lastSessionId && knownReviewerIds.has(tab.lastSessionId))
+  return !tab.remote && !tab.sideChat && !tab.reviewer && !tab.tempReviewer
+    && (!!tab.wslDistro || !(tab.lastSessionId && knownReviewerIds.has(tab.lastSessionId)))
 }
 
 export function normalizeSessionSummary(value: unknown): string {
@@ -91,7 +93,7 @@ function validPath(value: unknown): value is string {
 }
 
 /** Refuse to overwrite an archive we cannot interpret. Other Desktop settings can still be written. */
-export function readDesktopSessionArchive(value: unknown, readTabs: (input: unknown) => RestoredTab[]): DesktopSessionArchive {
+export function readDesktopSessionArchive(value: unknown, readTabs: (input: unknown, wslRoot?: string) => RestoredTab[]): DesktopSessionArchive {
   if (value === undefined) return { version: 1, closed: [], summaries: {}, collections: [] }
   const source = object(value)
   const notes = object(source?.summaries)
@@ -111,23 +113,32 @@ export function readDesktopSessionArchive(value: unknown, readTabs: (input: unkn
     if (!row || !id || ids.has(id) || !input || input.sideChat || (input.cli !== undefined && !SESSION_CLIS.includes(input.cli as SessionCli))
       || typeof row.workspaceId !== 'string' || !row.workspaceId || row.workspaceId.length > 128
       || typeof row.workspaceName !== 'string' || row.workspaceName.length > 200
-      || !validPath(row.workspacePath) || (row.cwd !== null && !validPath(row.cwd))
       || typeof row.closedAt !== 'number' || !Number.isFinite(new Date(row.closedAt).getTime()) || row.closedAt < 1) return corrupt()
-    const tab = readTabs([input])[0]
+    const wsl = readWslLocation(row.wsl)
+    const tab = readTabs([input], wsl?.root)[0]
     if (!tab) return corrupt()
     delete tab.browserProfileId
     ids.add(id)
-    closed.push({ id, workspaceId: row.workspaceId, workspaceName: row.workspaceName, workspacePath: row.workspacePath,
-      cwd: row.cwd, tab, closedAt: row.closedAt })
+    const common = { id, workspaceId: row.workspaceId, workspaceName: row.workspaceName, tab, closedAt: row.closedAt }
+    if (row.workspacePath === null) {
+      if (!wsl || !validLinuxRoot(row.cwd) || row.cwd !== (tab.wslWorktree?.path ?? wsl.root)
+        || tab.invalidWslWorktree || (input.wslWorktree !== undefined && !tab.wslWorktree)
+        || input.launchWorktree || input.launchWorktreePath !== undefined || input.ownsLaunchWorktree || input.issueDelivery !== undefined) return corrupt()
+      closed.push({ ...common, workspacePath: null, wsl, cwd: row.cwd })
+    } else {
+      if (row.wsl !== undefined || input.wslWorktree !== undefined || input.invalidWslWorktree
+        || !validPath(row.workspacePath) || (row.cwd !== null && !validPath(row.cwd))) return corrupt()
+      closed.push({ ...common, workspacePath: row.workspacePath, cwd: row.cwd })
+    }
   }
   try { return { version: 1, closed, summaries, collections: readCollections(source.collections) } }
   catch { return corrupt() }
 }
 
 export function recordDesktopSessionClose(archive: DesktopSessionArchive, row: ClosedDesktopSession): void {
-  const native = catalogNativeKey(row.tab)
+  const native = catalogNativeKey(row.tab, row.wsl)
   // A history resume may have assigned a new Desktop ID to the same native conversation.
-  const matches = native ? archive.closed.filter(previous => catalogNativeKey(previous.tab) === native) : []
+  const matches = native ? archive.closed.filter(previous => catalogNativeKey(previous.tab, previous.wsl) === native) : []
   const oldId = matches.length === 1 ? matches[0]!.id : null
   if (oldId && oldId !== row.id) {
     archive.collections = archive.collections.map(item => !item.sessionIds.includes(oldId) ? item
@@ -135,7 +146,7 @@ export function recordDesktopSessionClose(archive: DesktopSessionArchive, row: C
   }
   archive.closed = archive.closed.filter(previous => {
     if (previous.id === row.id) return false
-    if (native === null || catalogNativeKey(previous.tab) !== native) return true
+    if (native === null || catalogNativeKey(previous.tab, previous.wsl) !== native) return true
     if (!Object.hasOwn(archive.summaries, row.id) && Object.hasOwn(archive.summaries, previous.id)) {
       archive.summaries[row.id] = archive.summaries[previous.id]!
     }
@@ -167,7 +178,7 @@ export function pageDesktopSessions(rows: DesktopSessionRow[], query: DesktopSes
   const members = collection && new Set(collection.sessionIds)
   const visible = new Set(rows.map(row => row.id))
   const unavailable = collection?.sessionIds.filter(id => !visible.has(id)) ?? []
-  const workspaces = [...new Map(rows.map(row => [row.workspaceId, { id: row.workspaceId, name: row.workspaceName }])).values()]
+  const workspaces = [...new Map(rows.map(row => [row.workspaceId, { id: row.workspaceId, name: row.wsl ? `${row.workspaceName} (WSL · ${row.wsl.distro})` : row.workspaceName }])).values()]
     .sort((a, b) => a.name.localeCompare(b.name))
   const terms = query.text.toLowerCase().trim().split(/\s+/).filter(Boolean)
   const matching = rows.filter(row => {
@@ -175,7 +186,7 @@ export function pageDesktopSessions(rows: DesktopSessionRow[], query: DesktopSes
     if (query.workspaceId !== null && row.workspaceId !== query.workspaceId) return false
     if (query.cli !== null && row.cli !== query.cli) return false
     if (query.status !== null && (row.status === 'closed' ? 'closed' : 'open') !== query.status) return false
-    const text = `${row.title}\n${row.summary}\n${row.workspaceName}`.toLowerCase()
+    const text = `${row.title}\n${row.summary}\n${row.workspaceName}\n${row.wsl?.distro ?? ''}\n${row.wsl?.cwd ?? ''}`.toLowerCase()
     return terms.every(term => text.includes(term))
   }).sort((a, b) => Number(a.status === 'closed') - Number(b.status === 'closed')
     || (b.closedAt ?? b.lastActivityAt ?? 0) - (a.closedAt ?? a.lastActivityAt ?? 0)
@@ -183,7 +194,11 @@ export function pageDesktopSessions(rows: DesktopSessionRow[], query: DesktopSes
   const lastPage = Math.floor(Math.max(0, matching.length - 1) / PAGE_SIZE) * PAGE_SIZE
   const offset = query.collectionId && !collection ? 0 : query.offset >= matching.length ? lastPage : query.offset
   const end = offset + PAGE_SIZE
-  return { collections, collectionId: collection?.id ?? null, unavailable, offset,
+  // The panel orders open tabs first. Continue uses activity across every matching page.
+  const activity = (row: DesktopSessionRow) => row.lastActivityAt ?? row.closedAt ?? 0
+  const latest = query.workspaceId && (!query.collectionId || collection) ? matching.reduce<DesktopSessionRow | undefined>(
+    (best, row) => row.wsl && !row.openBlocked && (!best || activity(row) > activity(best)) ? row : best, undefined) : undefined
+  return { latestWslId: latest?.id ?? null, collections, collectionId: collection?.id ?? null, unavailable, offset,
     rows: matching.slice(offset, end), workspaces, previousOffset: offset > 0 ? Math.max(0, offset - PAGE_SIZE) : null,
     nextOffset: end < matching.length ? end : null, archiveError }
 }
