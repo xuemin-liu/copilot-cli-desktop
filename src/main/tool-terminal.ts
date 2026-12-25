@@ -18,6 +18,7 @@ interface Runtime {
   profileId: string; state: TerminalSnapshot; pty?: PtyLike; closed: boolean; abort: AbortController
   kind: TerminalKind; inputRevision: number
   prompt?: BashPrompt; identity?: ShellIdentity; exited?: Promise<void>
+  pendingSize?: [number, number]
 }
 const MAX_OUTPUT = 512 * 1024
 
@@ -60,6 +61,7 @@ export function terminalLaunch(kind: TerminalKind, config: TerminalConfig = {}, 
 /** PTYs belong to tool IDs, never to the selected tab. Output is bounded and addressed by an absolute cursor. */
 export class ToolTerminals {
   private readonly runtimes = new Map<string, Runtime>()
+  private readonly closing = new Map<string, Promise<void>>()
   constructor(private readonly spawn: SpawnPtyFn = spawnNodePty, private readonly hooks?: {
     managed(profileId: string, id: string, config: TerminalConfig, signal: AbortSignal): Promise<PtyLike>
     started(profileId: string, id: string): void
@@ -112,6 +114,11 @@ export class ToolTerminals {
     const runtime: Runtime = { profileId, kind, inputRevision: 0, state: { id, generation: randomUUID(), status: 'starting', output: '', cursor: 0, start: 0 }, closed: false, abort: new AbortController() }
     this.runtimes.set(id, runtime)
     try {
+      const closing = this.closing.get(id)
+      if (closing) {
+        await closing
+        if (runtime.closed) throw new Error('Terminal closed during startup')
+      }
       const prompt = kind === 'local' && BashPrompt.forLaunch(launch.file, env)
       if (prompt) {
         runtime.prompt = prompt
@@ -122,6 +129,7 @@ export class ToolTerminals {
         : await spawnMyTerminal(this.spawn, launch.file, launch.args, { cwd: launch.cwd, env, cols: 80, rows: 24, signal: runtime.abort.signal })
       if (runtime.closed) { pty.kill('SIGKILL'); pty.dispose?.(); throw new Error('Terminal closed during startup') }
       runtime.pty = pty; runtime.state.status = 'running'
+      if (runtime.pendingSize) pty.resize(...runtime.pendingSize)
       if (pty.pid !== undefined) runtime.state.pid = pty.pid
       if (prompt) void shellIdentity(pty.pid).then(identity => { if (identity) runtime.identity = identity })
       let confirmExit!: () => void
@@ -178,12 +186,18 @@ export class ToolTerminals {
     // A shell can change its own console grid between two identical refits.
     const runtime = this.get(profileId, id)
     runtime.prompt?.resize()
-    runtime.pty?.resize(cols, rows)
+    if (runtime.pty) runtime.pty.resize(cols, rows)
+    else runtime.pendingSize = [cols, rows]
   }
   close(profileId: string, id: string): void {
     const runtime = this.runtimes.get(id)
     if (!runtime || runtime.profileId !== profileId) return
     runtime.closed = true; runtime.abort.abort(); this.runtimes.delete(id)
+    const closed = runtime.pty?.closed
+    if (closed) {
+      this.closing.set(id, closed)
+      void closed.then(() => { if (this.closing.get(id) === closed) this.closing.delete(id) })
+    }
     this.hooks?.closed(profileId, id, false)
     // Close means terminate; Ctrl+C is the separate interrupt action. A shell trapping HUP/TERM must not survive its tab.
     try { runtime.pty?.kill('SIGKILL') } finally { runtime.pty?.dispose?.() }

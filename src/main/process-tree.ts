@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { runProbe } from './background-exec.js'
+import { BackgroundExec, runProbe, windowsDesktop } from './background-exec.js'
 import { startPosixProcessWatchdog } from './posix-process-watchdog.js'
 import { windowsSystemExecutable } from './resolve-copilot.js'
-import { endWindowsProcessTree, startWindowsProcessWatchdog, type ProcessWatchdogLease } from './windows-process-watchdog.js'
+import { endWindowsProcessTree, pinWindowsProcess, startWindowsProcessWatchdog, type ProcessWatchdogLease } from './windows-process-watchdog.js'
 
 /** Numeric process ancestry only. Never inspect command lines or process environments. */
 export async function ownedProcessIds(rootPid: number): Promise<Set<number>> {
@@ -84,9 +84,26 @@ export function processRows(snapshot: string, pids: readonly number[]): string[]
  */
 export async function killWindowsProcessTree(pid: number): Promise<boolean> {
   try { return await endWindowsProcessTree(pid) } catch { /* Nothing has been ended yet. */ }
-  return new Promise(resolve => {
-    execFile(windowsSystemExecutable('taskkill.exe'), ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5_000 }, error => resolve(!error))
-  })
+  return taskkill(pid)
+}
+
+/** Probes may already have shut down when a caller needs the fallback. Never queue a bare PID. */
+export async function taskkill(pid: number): Promise<boolean> {
+  if (!Number.isInteger(pid) || pid <= 1 || pid > 0xffffffff) return false
+  const runner = windowsDesktop ? new BackgroundExec(1) : undefined
+  let release: (() => void) | undefined
+  try {
+    if (runner) {
+      release = pinWindowsProcess(pid)
+      if (!release) return false
+    }
+    await (runner?.run ?? runProbe)(windowsSystemExecutable('taskkill.exe'), ['/PID', String(pid), '/T', '/F'],
+      { windowsHide: true, timeout: 5_000, env: process.env })
+    return true
+  } catch { return false } finally {
+    await runner?.stop()
+    release?.()
+  }
 }
 
 /** Kill a process and its descendants at once. Resolves when the kill has been sent (Windows: when they have ended, at most 5 s). */

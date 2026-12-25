@@ -4,6 +4,8 @@ export interface ProcessWatchdogLease {
   release(): void
   /** Terminate the job even if its original child has already exited. */
   terminate?(): boolean
+  /** Present on an armed Windows job. Includes the helper and its console host. */
+  members?(): number[]
 }
 
 let failureReported = false
@@ -85,7 +87,26 @@ function loadJobApi() {
   const lastError = kernel.func('uint32_t __stdcall GetLastError()')
   const wait = kernel.func('uint32_t __stdcall WaitForSingleObject(void *handle, uint32_t timeout)')
   const exitCode = kernel.func('int __stdcall GetExitCodeProcess(void *process, void *code)')
+  const jobInfo = kernel.func('int __stdcall QueryInformationJobObject(void *job, int infoClass, void *info, uint32_t size, void *written)')
+  const processInfo = koffi.load('ntdll.dll').func('int32 __stdcall NtQueryInformationProcess(void *process, uint32 infoClass, void *info, uint32 size, void *written)')
+  const stride = koffi.sizeof('uintptr')
   return {
+    members(job: unknown): number[] {
+      for (let count = 32; count <= 65536; count *= 2) {
+        const data = Buffer.alloc(8 + stride * count)
+        if (jobInfo(job, 3 /* JobObjectBasicProcessIdList */, data, data.length, null)) {
+          return Array.from({ length: data.readUInt32LE(4) }, (_, i) => data.readUInt32LE(8 + i * stride))
+        }
+        if (lastError() !== 234 /* ERROR_MORE_DATA */) break
+      }
+      throw new Error('Cannot list the terminal job')
+    },
+    consoleHost(handle: unknown): number {
+      // ProcessConsoleHostProcess stores flags in the two low bits of the PID.
+      const data = Buffer.alloc(stride)
+      if (processInfo(handle, 49, data, stride, null) < 0) throw new Error('Cannot query the terminal console')
+      return data.readUInt32LE() & ~3
+    },
     create: kernel.func('void * __stdcall CreateJobObjectW(void *attributes, void *name)'),
     open: kernel.func('void * __stdcall OpenProcess(uint32_t access, int inherit, uint32_t pid)'),
     assign: kernel.func('int __stdcall AssignProcessToJobObject(void *job, void *process)'),
@@ -144,6 +165,30 @@ function loadJobApi() {
 }
 
 let jobApi: ReturnType<typeof loadJobApi> | undefined
+
+/** Keep Windows from reusing a PID while an asynchronous tree stop is pending. */
+export function pinWindowsProcess(pid: number): (() => void) | undefined {
+  const api = jobApi ??= loadJobApi()
+  const handle = api.open(0x1000, 0, pid)
+  if (handle) return () => { api.close(handle) }
+  return undefined
+}
+
+/** ConPTY itself stays in the job until its owner exits. Only an attached client needs that owner to stay alive. */
+export function hasConsoleClient(members: readonly number[], helper: number): boolean {
+  const api = jobApi ??= loadJobApi()
+  for (const pid of members) {
+    if (pid === helper) continue
+    const handle = api.open(0x1000, 0, pid)
+    if (!handle) continue
+    try {
+      const consolePid = api.consoleHost(handle)
+      // The console host itself can report its creator (the helper).
+      if (consolePid && consolePid !== helper && consolePid !== pid && members.includes(consolePid)) return true
+    } finally { api.close(handle) }
+  }
+  return false
+}
 
 export interface ProcessIdentity { pid: number; created: bigint }
 
@@ -308,7 +353,7 @@ export function startWindowsProcessWatchdog(pid: number): ProcessWatchdogLease {
       // complete enrollment; closing this armed job here would kill the session.
       try { assignExistingDescendants(api, job, pid, processHandle) } catch (error) { reportFailure(error) }
       let released = false
-      return { terminate: () => !released && api.terminate(job, 1) !== 0, release() {
+      return { members: () => released ? [] : api.members(job), terminate: () => !released && api.terminate(job, 1) !== 0, release() {
         if (released) return
         // Disarm before closing so that a normal release preserves surviving descendants.
         if (!api.setKillOnClose(job, false)) { reportFailure(`Could not disarm the job (${api.lastError()})`); return }
