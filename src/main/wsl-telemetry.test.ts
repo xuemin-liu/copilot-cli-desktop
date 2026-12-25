@@ -146,6 +146,75 @@ test('same-home switch invalidates an in-flight probe and old root results canno
   } finally { stop(); stopNext(); stopOther() }
 })
 
+test('a failed quota probe waits for the interval, a manual refresh or an account change', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.parse('2026-09-01T00:00:00Z') })
+  let full = 0, context: string | null = 'a'.repeat(64)
+  const { client } = channel(ubuntu, request => {
+    if (request.op !== 'quota') return null
+    if ('check' in request) return context && { context }
+    full++
+    return null
+  })
+  const service = new WslTelemetry(() => null, () => {})
+  service.setEnabled(true)
+  const stop = service.attach('one', client, 'codex', id)
+  t.after(stop)
+  const wait = async (ticks: number) => { for (let i = 0; i < ticks; i++) { t.mock.timers.tick(30_000); await tick() } }
+  await tick()
+  assert.equal(full, 1)
+  await wait(9)
+  assert.equal(full, 1)
+  await wait(1)
+  assert.equal(full, 2)
+  await service.refresh('codex')
+  assert.equal(full, 3)
+  context = 'b'.repeat(64)
+  await wait(1)
+  assert.equal(full, 4)
+  // Signed out: only file metadata is checked, however long it lasts.
+  context = null
+  await wait(20)
+  assert.equal(full, 4)
+  context = 'c'.repeat(64)
+  await wait(1)
+  assert.equal(full, 5)
+})
+
+test('a refresh keeps the last reading only while the account is unchanged and the probe succeeds', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.parse('2026-09-01T00:00:00Z') })
+  let context = 'a'.repeat(64), reply: unknown = { ...result(97), context }
+  const { client } = channel(ubuntu, request => request.op !== 'quota' ? null : 'check' in request ? { context } : reply)
+  const service = new WslTelemetry(() => null, () => {})
+  service.setEnabled(true)
+  const stops = [service.attach('one', client, 'copilot', id)]
+  t.after(() => stops.forEach(stop => stop()))
+  const used = () => service.entries()[0]?.snapshot.windows[0]?.usedPercent
+  const hold = () => { let done!: (value: unknown) => void; reply = new Promise(resolve => { done = resolve }); return done }
+  await tick()
+  assert.equal(used(), 97)
+  let answer = hold()
+  for (let i = 0; i < 10; i++) { t.mock.timers.tick(30_000); await tick() }
+  assert.deepEqual([used(), service.entries()[0]?.refreshing], [97, true])
+  answer({ ...result(98), context })
+  await tick()
+  assert.deepEqual([used(), service.entries()[0]?.refreshing], [98, false])
+  answer = hold()
+  stops.push(service.attach('two', client, 'copilot', id))
+  await tick()
+  assert.equal(used(), 98)
+  answer(null)
+  await tick()
+  assert.equal(used(), undefined)
+  reply = { ...result(50), context }
+  await service.refresh('copilot')
+  assert.equal(used(), 50)
+  context = 'b'.repeat(64)
+  hold()
+  t.mock.timers.tick(30_000)
+  await tick()
+  assert.equal(used(), undefined)
+})
+
 test('a stalled distribution gets one bounded drain across simultaneous tab exits and late replies are ignored', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { path, cleanup, add } = fixture()

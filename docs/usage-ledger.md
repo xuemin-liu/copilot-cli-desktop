@@ -36,7 +36,9 @@ via their native quota RPCs. Each distribution and CLI has its own in-memory
 reading. Desktop checks for account file changes every 30 seconds and across
 each probe, using file metadata only (Copilot `config.json`, Codex `auth.json`).
 Changes outside those files may only become visible on the next full refresh
-(every five minutes or manually). Missing account files, unsupported RPCs,
+(every five minutes or manually). A refresh keeps the last reading while the
+account file is unchanged. A failed probe clears it and waits for the next full
+refresh or an account file change. Missing account files, unsupported RPCs,
 disconnection and Linux Claude or Antigravity sessions have no live limits.
 Windows quota never fills a gap in Linux coverage.
 

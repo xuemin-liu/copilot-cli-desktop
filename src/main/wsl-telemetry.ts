@@ -13,8 +13,13 @@ interface Observation {
   owner: LiveSession
   snapshot: CliQuotaSnapshot
   context?: string
+  /** When the last full probe started, successful or not. */
+  attempted?: number
   refreshing: boolean
 }
+
+const REFRESH_MS = 300_000
+const CONTEXT = /^[0-9a-f]{64}$/
 
 function unavailable(cli: SessionCli): CliQuotaSnapshot {
   return { ...emptyCliQuotaSnapshot(cli, true), staleReason: 'unsupported', error: 'Live limits unavailable in this Linux session.' }
@@ -178,30 +183,43 @@ export class WslTelemetry {
     const previous = this.quotas.get(key)
     const supported = cli === 'copilot' || cli === 'codex'
     if (!force && previous?.refreshing) return
-    const check = !force && previous?.owner === owner && previous.context && previous.snapshot.updatedAt
-      && Date.now() - Date.parse(previous.snapshot.updatedAt) < 300_000 ? previous.context : undefined
+    const due = force || !previous?.attempted || Date.now() - previous.attempted >= REFRESH_MS
     // Each new observation supersedes all older replies for this distribution, across roots.
-    const current: Observation = { owner, snapshot: check ? previous!.snapshot : unavailable(cli), refreshing: supported }
+    const current: Observation = { owner, snapshot: previous?.snapshot ?? unavailable(cli), refreshing: supported,
+      ...(previous?.context ? { context: previous.context } : {}), ...(previous?.attempted ? { attempted: previous.attempted } : {}) }
     this.quotas.set(key, current)
-    if (!check) this.changed()
+    if (due) this.changed()
     if (!supported) return
     const valid = () => this.quotas.get(key) === current && client.started && this.live.has(owner)
+    let probing = false
     try {
-      if (check) {
-        const result = await client.call({ op: 'quota', cli, check })
-        if (!valid()) return
-        if (result?.context === check) { current.context = check; return }
+      // The stamp reads file metadata only. A saved reading survives a refresh while the account is unchanged.
+      const stamp = (await client.call({ op: 'quota', cli, check: current.context ?? '' }))?.context
+      if (!valid()) return
+      const known = typeof stamp === 'string' && CONTEXT.test(stamp)
+      const same = known && stamp === current.context
+      if (!same) {
         current.snapshot = unavailable(cli)
+        if (known) current.context = stamp
+        else delete current.context
         this.changed()
       }
+      // Without an account file there is nothing to probe. A failed probe waits for the interval or an account change.
+      if (!known || (same && !due)) return
+      probing = true
+      current.attempted = Date.now()
       const result = await client.call({ op: 'quota', cli })
       if (!valid()) return
-      if (result?.snapshot && typeof result.context === 'string' && /^[0-9a-f]{64}$/.test(result.context)
+      if (result?.snapshot && typeof result.context === 'string' && CONTEXT.test(result.context)
         && validSnapshot(result.snapshot, cli)) {
         current.snapshot = result.snapshot
         current.context = result.context
-      }
-    } catch { current.snapshot = unavailable(cli) }
+      } else current.snapshot = unavailable(cli)
+    } catch {
+      current.snapshot = unavailable(cli)
+      // An unanswered stamp proves nothing about the account, so the next check starts over.
+      if (!probing) delete current.context
+    }
     finally {
       current.refreshing = false
       if (valid()) this.changed()

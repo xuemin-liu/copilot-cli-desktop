@@ -583,7 +583,8 @@ export class UsageLedger {
       const sampleMonth = monthOf(sample.at)
       if (sampleMonth !== month) return
       add(totals, value)
-      const distro = sample.distribution
+      // Recovery installs a whole backup without reading its records. Keep the month readable if one is malformed.
+      const distro = validDistribution(sample.distribution) ? sample.distribution : undefined
       const session = distro ? `WSL · ${distro.name} (${distro.guid.slice(0, 8)}) · ${sample.session.slice(41)}` : sample.session
       for (const [map, name] of [[models, sample.model], [sessions, session]] as const) {
         const group = map.get(name) ?? { name, ...emptyUsage(), requests: 0, source: 'requests' as const }

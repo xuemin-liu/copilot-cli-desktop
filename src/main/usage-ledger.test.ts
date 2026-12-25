@@ -191,6 +191,26 @@ test('a backup with incomplete distribution metadata is rejected before it can b
   assert.equal(ledger.report('2026-09').models[0]?.requests, 1)
 }))
 
+test('recovering a damaged ledger from a backup with incomplete distribution metadata keeps the month readable', () => fixture(async ({ ledger, root, home, request, path }) => {
+  request(); await ledger.collect(home)
+  const backup = join(root, 'recovery-distribution.sqlite'); ledger.exportTo(backup)
+  const db = new DatabaseSync(backup)
+  const sample = JSON.parse(String(db.prepare('SELECT payload FROM samples').get()!.payload)) as Record<string, unknown>
+  db.prepare('INSERT INTO samples VALUES (?,?)').run('bad', JSON.stringify({ ...sample, key: 'bad', session: 'unlabelled', distribution: { name: 'Ubuntu' } }))
+  db.close(); ledger.close()
+  for (const suffix of ['-wal', '-shm']) rmSync(path + suffix, { force: true })
+  writeFileSync(path, 'damaged')
+  recoverUsageDatabase(path, backup)
+  for (let i = 0; i < 2; i++) {
+    const reopened = new UsageLedger(path)
+    try {
+      const report = reopened.report('2026-09')
+      assert.equal(report.models[0]?.requests, 2)
+      assert.ok(report.sessions.some(session => session.name === 'unlabelled'))
+    } finally { reopened.close() }
+  }
+}))
+
 test('a full destination disk leaves previously committed usage intact', () => fixture(async ({ ledger, home, request, source }) => {
   request(); await ledger.collect(home)
   // SQLite's real page limit simulates SQLITE_FULL without filling the host drive.
