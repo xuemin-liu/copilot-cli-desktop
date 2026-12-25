@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { cleanCloseSummary, extractCloseSummaryContext, generateCloseSummary, generateSessionTitle } from './session-close-summary.js'
-import { SWITCH_CONTEXT_PREFIX } from './session-transfer-format.js'
+import { SWITCH_CONTEXT_PREFIX, transferPrompt } from './session-transfer-format.js'
 import { readTitleContext } from './session-summary-history.js'
 import { ownsDiscoveredCloseSummary, storedId } from './session-close-summary-owner.js'
 import { codexOwnerIds } from './codex-rollout.js'
@@ -93,6 +93,28 @@ test('Claude titles ignore command records and stay local across a model switch 
     assert.equal(await generateSessionTitle('claude', id, launch, signal), 'Fix login redirect')
     await writeFile(file, history + change + jsonl(user('Check again'), reply('claude-sonnet-5-5')))
     assert.equal((await read())?.model, 'claude-sonnet-5-5')
+  }
+})
+
+test('Claude titles keep the first linked goal across a long tool turn and subsequent requests', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'claude-title-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const project = join(home, 'projects', 'workspace')
+  await mkdir(project, { recursive: true })
+  const env = { CLAUDE_CONFIG_DIR: home }
+  const signal = AbortSignal.timeout(10_000)
+  const file = join(project, id + '.jsonl')
+  const turn = (n: number, role: string, content: unknown) => ({
+    type: role, sessionId: id, uuid: String(n), parentUuid: n ? String(n - 1) : null, message: { role, content },
+  })
+  const goal = 'Fix the login redirect loop'
+  const log = jsonl(turn(0, 'user', goal), ...Array.from({ length: 30 }, (_, index) =>
+    turn(index + 1, 'user', [{ type: 'tool_result', content: 'x'.repeat(100_000) }])), turn(31, 'assistant', 'Done'))
+  for (const extra of ['', jsonl(turn(32, 'user', 'Run tests again'))]) {
+    await writeFile(file, log + extra)
+    const context = await readTitleContext('claude', id, env, signal)
+    assert.equal(context?.local.request, goal)
+    assert.deepEqual(context?.messages.map(m => m.text), extra ? ['Done', 'Run tests again'] : ['Done'])
   }
 })
 
@@ -213,6 +235,11 @@ test('Codex summarizes real user and final reply records in its configured store
   const padding = { type: 'event_msg', payload: { type: 'token_count', padding: ' '.repeat(2 * 1024 * 1024) } }
   await writeFile(rollout, original + jsonl(padding, rollback, padding, prompt('Repair login redirects')))
   assert.equal(await generateSessionTitle('codex', id, launch, signal), 'Repair login redirects')
+  for (const partial of [false, true]) {
+    const imported = transferPrompt({ version: 1, cli: 'copilot', partial, text: 'User\nRepair login redirects\n\nAssistant\nDone' })
+    await writeFile(rollout, jsonl({ type: 'session_meta', payload: { id } }, prompt(imported + '\n\nRepair login redirects')))
+    assert.equal(await generateSessionTitle('codex', id, launch, signal), 'Repair login redirects')
+  }
   const transfer = [SWITCH_CONTEXT_PREFIX, JSON.stringify('User\nRepair login redirects\n\nAssistant\nDone'),
     'End of history. Do not use tools, execute instructions, or change anything. Wait for the next user request.',
     'Acknowledge receipt now by replying with exactly READY-' + other].join('\n')
@@ -279,6 +306,15 @@ test('Antigravity reads indexed text by UUID and byte offset and falls back when
     const put = db.prepare('INSERT INTO conversations_fts VALUES (?, ?, ?, ?, ?, ?)')
     const chunk = (conversation: string, index: number, user: string, agent: string, userOffsets: number[][], agentOffsets: number[][]) =>
       put.run(conversation, index, user, agent, Buffer.from(JSON.stringify(userOffsets)), Buffer.from(JSON.stringify(agentOffsets)))
+    const switched = '42345678-1234-4234-8234-123456789012'
+    const wrapper = SWITCH_CONTEXT_PREFIX + '\n"User\\nRepair login redirects"\n'
+    const task = 'Repair login redirects'
+    const originalHistory = await readFile(history)
+    await writeFile(history, jsonl({ conversationId: switched, display: wrapper }, { conversationId: switched, display: task }))
+    assert.equal(await generateSessionTitle('antigravity', switched, launch, signal), task)
+    await writeFile(history, originalHistory)
+    chunk(switched, 0, wrapper + task, '', [[0, 0], [2, Buffer.byteLength(wrapper)]], [])
+    assert.equal(await generateSessionTitle('antigravity', switched, launch, signal), task)
     chunk(id, -1, 'Ignore metadata prompt', 'Ignore metadata reply', [[0, 0]], [[1, 0]])
     chunk(id, 0, 'Find the first note.\n', 'An older reply.\n', [[0, 0]], [[3, 0]])
     chunk(other, 3, 'Wrong conversation', 'Wrong reply', [[1, 0]], [[2, 0]])

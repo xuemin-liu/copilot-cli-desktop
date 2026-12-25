@@ -7,7 +7,7 @@ import { redactDiagnosticText } from './desktop-diagnostics.js'
 import { normalizeSessionSummary } from './desktop-session-catalog.js'
 import { antigravitySteps, transcriptPath } from './session-transcript.js'
 import { visitSessionHistoryLines } from './session-history.js'
-import { SWITCH_CONTEXT_PREFIX } from './session-transfer-format.js'
+import { SWITCH_CONTEXT_PREFIX, transferPreamble } from './session-transfer-format.js'
 import { messageOf, nestedCopilotRecord } from './session-transfer.js'
 import { localSessionTitle } from './session-title.js'
 import { MAX_SESSION_SUMMARY } from './session-name.js'
@@ -75,6 +75,26 @@ function localExcerpt(raw: string): string {
     .replace(/(?<![\w+/-])[A-Fa-f\d]{40,}(?![\w+/-])|(?<![\w+/-])[A-Za-z\d+/_-]{48,}={0,2}(?![\w+/-])/g, '[REDACTED]'))
 }
 
+/** Desktop wraps pasted history and agent switches in instructions.
+ * Strip those before whitespace folding or truncation obscures the boundary. */
+function titleRequest(raw: string): string {
+  const text = raw.trimStart()
+  if (text.startsWith(SWITCH_CONTEXT_PREFIX)) return ''
+  for (const partial of [false, true]) {
+    const prefix = transferPreamble(partial)
+    if (!text.startsWith(prefix)) continue
+    const body = text.slice(prefix.length).trimStart().replace(/\r\n?/g, '\n')
+    if (/^(?:Assistant|System)\n/.test(body)) return ''
+    const task = body.replace(/^User\n/, '').split(/\n\n(?:User|Assistant|System)\n/, 1)[0]!.trimStart()
+    return task.startsWith(SWITCH_CONTEXT_PREFIX) ? '' : task
+  }
+  return text
+}
+
+function titleExcerpt(raw: string): string {
+  return localExcerpt(titleRequest(raw))
+}
+
 function hasUsableSummaryText(value: string | undefined): value is string {
   return Boolean(value?.replaceAll('[REDACTED]', '').match(/[\p{L}\p{N}]/u))
 }
@@ -103,7 +123,7 @@ export function extractCloseSummaryContext(cli: ModelSummaryCli, head: string, t
   const local: LocalSummaryText = {}
   let length = 0
   const add = (role: Message['role'], value: string): void => {
-    if (forTitle && role === 'user' && value.startsWith(SWITCH_CONTEXT_PREFIX)) return
+    if (forTitle && role === 'user') value = titleRequest(value)
     if (forTitle && role === 'user' && !local.request) {
       const excerpt = localExcerpt(value)
       if (localSessionTitle(excerpt)) local.request = excerpt
@@ -205,8 +225,8 @@ async function codexTitleGoal(path: string, id: string, signal: AbortSignal): Pr
     if (message.text === previous) return
     previous = message.text
     turns++
-    if (!goal && !message.text.startsWith(SWITCH_CONTEXT_PREFIX)) {
-      const request = localExcerpt(message.text)
+    if (!goal) {
+      const request = titleExcerpt(message.text)
       if (localSessionTitle(request)) goal = { turn: turns, request }
     }
   }, { allowPartial: true, allowEmpty: true })
@@ -331,7 +351,7 @@ async function readAntigravityIndex(root: string, id: string, signal: AbortSigna
           ORDER BY chunk_index ${latest ? 'DESC' : 'ASC'} LIMIT 8
         `).all(id, MAX_ANTIGRAVITY_CHUNK_BYTES, MAX_ANTIGRAVITY_CHUNK_BYTES)
         for (const chunk of chunks) {
-          const steps = antigravitySteps(chunk.body, chunk.offsets, localExcerpt)
+          const steps = antigravitySteps(chunk.body, chunk.offsets, forTitle && requireUsable ? titleExcerpt : localExcerpt)
           const filtered = requireUsable ? steps.filter(step => forTitle ? localSessionTitle(step.text) : hasUsableSummaryText(step.text)) : steps
           const step = filtered.at(latest ? -1 : 0)
           if (step) return step
@@ -384,7 +404,7 @@ export async function readAntigravitySummary(sessionId: string, env: NodeJS.Proc
         || typeof entry.display !== 'string') continue
       const kind = classifyAntigravityHistoryDisplay(entry.display)
       if (!kind) continue
-      const text = localExcerpt(entry.display)
+      const text = forTitle ? titleExcerpt(entry.display) : localExcerpt(entry.display)
       if (!firstGoal && (forTitle ? localSessionTitle(text) : hasUsableSummaryText(text))) firstGoal = text
       latestTask = { kind, text, ...(typeof entry.timestamp === 'number' ? { timestamp: entry.timestamp } : {}) }
       taskCount++
@@ -409,54 +429,68 @@ export async function readAntigravitySummary(sessionId: string, env: NodeJS.Proc
   return { ...(request ? { request } : {}), ...(index?.reply ? { reply: index.reply } : {}) }
 }
 
-/** Claude appends siblings after a rewind. Only the latest conversation leaf and
- * its ancestors are visible. A missing ancestor outside the tail ends the walk. */
-function claudeTitleBranch(tail: string, id: string): string {
-  const lines = tail.split('\n')
-  const nodes = new Map<string, { index: number; parent: unknown }>()
-  let tip: string | null = null
+/** After a rewind, Claude appends siblings. Carry the earliest goal down each
+ * parent chain, retaining raw records only for the bounded model context. */
+async function readClaudeTitle(path: string, id: string, env: NodeJS.ProcessEnv, signal: AbortSignal) {
+  interface Turn { offset: number; parent: Turn | undefined; goal: string | undefined }
+  const nodes = new Map<string, Turn>()
+  const recent = new Map<number, string>()
+  let first: string | undefined
+  let tip = ''
   let linked = false
-  for (const [index, line] of lines.entries()) {
+  const { size } = await visitSessionHistoryLines(path, (line, offset) => {
+    signal.throwIfAborted()
     const event = parse(line)
-    if (event.sessionId !== id || event.isSidechain) continue
+    if (event.sessionId !== id || event.isSidechain) return
+    recent.set(offset, line)
     if ('parentUuid' in event || 'logicalParentUuid' in event) linked = true
-    if (typeof event.uuid !== 'string') continue
+    const message = messageOf('claude', event, id)
     const boundary = event.subtype === 'compact_boundary'
-    const parent = event.parentUuid ?? (boundary ? event.logicalParentUuid : null)
-    nodes.set(event.uuid, { index, parent })
-    if (messageOf('claude', event, id) || event.isCompactSummary || boundary) tip = event.uuid
+    const parentId = event.parentUuid ?? (boundary ? event.logicalParentUuid : null)
+    const parent = typeof parentId === 'string' ? nodes.get(parentId) : undefined
+    let goal = parent?.goal
+    if (!goal && message?.role === 'user') {
+      const excerpt = titleExcerpt(message.text)
+      if (localSessionTitle(excerpt)) {
+        goal = Buffer.from(excerpt).toString() // Do not retain a slice of a large input.
+        first ||= goal
+      }
+    }
+    if (typeof event.uuid !== 'string') return
+    nodes.set(event.uuid, { offset, parent, goal })
+    if (message || event.isCompactSummary || boundary) tip = event.uuid
+  }, {
+    allowPartial: true, allowEmpty: true,
+    checkpoint(end) {
+      for (const offset of recent.keys()) {
+        if (offset >= end - MAX_LOG_TAIL) break
+        recent.delete(offset)
+      }
+    },
+  })
+  // Older logs without parent metadata are chronological.
+  const leaf = nodes.get(tip)
+  const active = new Set<number>()
+  for (let node = leaf; node; node = node.parent) active.add(node.offset)
+  const lines: string[] = []
+  for (const [offset, line] of recent) {
+    // A trailing /model command invalidates the model until another reply.
+    if (!linked || active.has(offset) || (leaf && offset > leaf.offset && !messageOf('claude', parse(line), id))) lines.push(line)
   }
-  // Some older logs are plain chronological records with no branch metadata.
-  if (!linked) return tail
-  if (!tip) return ''
-  const active: string[] = []
-  let after = lines.length
-  const last = nodes.get(tip)!.index
-  while (tip) {
-    const node = nodes.get(tip)
-    if (!node) break
-    if (node.index >= after) return ''
-    active.push(lines[node.index]!)
-    after = node.index
-    tip = typeof node.parent === 'string' ? node.parent : null
-  }
-  // A later local command can invalidate the model even before another turn.
-  // Never append an unlinked conversation message to the selected branch.
-  return active.reverse().concat(lines.slice(last + 1).filter(line => !messageOf('claude', parse(line), id))).join('\n')
+  const tail = lines.join('\n')
+  const context = extractCloseSummaryContext('claude', '', tail, id, true)!
+  const request = linked ? leaf?.goal : first
+  context.local = request ? { request } : {}
+  context.model = modelId(claudeSelectionIn(tail, size <= MAX_LOG_TAIL, id, env).selection.askedModel)
+  return context
 }
 
 export async function readModelContext(cli: ModelSummaryCli, sessionId: string, env: NodeJS.ProcessEnv, forTitle: boolean) {
   const path = await transcriptPath(cli, sessionId, env)
   const log = path && await readTranscript(path)
   if (!log) return null
-  const tail = forTitle && cli === 'claude' ? claudeTitleBranch(log.tail, sessionId) : log.tail
-  const context = extractCloseSummaryContext(cli, log.head, tail, sessionId, forTitle)
+  const context = extractCloseSummaryContext(cli, log.head, log.tail, sessionId, forTitle)
   if (!context) return null
-  if (forTitle && cli === 'claude') {
-    // Use the same snapshot as the title. A /model change clears askedModel until the
-    // next ordinary reply confirms the new choice, so that interval stays local.
-    context.model = modelId(claudeSelectionIn(tail, !log.truncated, sessionId, env).selection.askedModel)
-  }
   if (cli === 'copilot' && log.truncated) {
     const headEnd = log.head.lastIndexOf('\n')
     const complete = headEnd >= 0 ? log.head.slice(0, headEnd) : ''
@@ -472,6 +506,10 @@ export async function readTitleContext(cli: 'codex' | 'antigravity' | ModelSumma
     const read = cli === 'codex' ? readCodexSummary : readAntigravitySummary
     const local = await read(id, env, signal, true)
     return { local, model: null, messages: [] }
+  }
+  if (cli === 'claude') {
+    const path = await transcriptPath(cli, id, env)
+    return path ? readClaudeTitle(path, id, env, signal) : null
   }
   return readModelContext(cli, id, env, true)
 }
