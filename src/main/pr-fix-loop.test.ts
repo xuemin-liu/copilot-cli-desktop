@@ -151,6 +151,35 @@ test('a Linux rate limit applies the five-minute cooldown to both fix loops',()=
   assert.ok(worker.calls()>before)
 }))
 
+for (const pasted of [false,true]) test('Linux final verification shares cooldown and retains journal state, pasted='+pasted,()=>fixture(async h=>{
+  const worker=await linuxLoops(h)
+  let sends=0
+  h.host.send=async(delivery,grant)=>{
+    sends++
+    if (pasted) {
+      await h.controller.linuxPullMetadata(grant)
+      assert.ok(h.journal.begin(delivery.id,()=>h.controller.authorized(grant)))
+    }
+    worker.limit()
+    await h.controller.linuxPullMetadata(grant)
+    throw new Error('Expected a rate limit')
+  }
+  h.advance(20_000)
+  h.inline(1)
+  await h.controller.tick()
+  assert.equal(sends,1)
+  assert.equal(h.journal.list()[0]?.state,pasted?'uncertain':'queued')
+  const before=worker.calls()
+  assert.equal(h.controller.callsLastHour(),before)
+  h.advance(299_999)
+  await h.controller.tick()
+  assert.equal(worker.calls(),before)
+  assert.equal(sends,1)
+  h.advance(1)
+  await h.controller.tick()
+  assert.ok(worker.calls()>before)
+}))
+
 test('the polling budget counts Linux identity checks and pagination below the relay',()=>fixture(async h=>{
   const {calls}=await linuxLoops(h)
   assert.equal(h.controller.callsLastHour(),calls())

@@ -34,7 +34,7 @@ export interface QueueListing { owner?: string; repository: string; pulls: Revie
 export interface QueueHost {
   /** Every open PR of the project's repository (all pages), and that repository as its origin names it now. */
   candidates(profileId: string): Promise<QueueListing>
-  start(url: string, profileId: string, owner?: string): Promise<void>
+  start(url: string, profileId: string, owner: string | undefined, current: () => boolean): Promise<void>
   /** Automatic work paused for this project (or everywhere): the queue starts nothing, and catches up on resume. */
   paused?(profileId: string): boolean
   /** An Automation rule set to Automatic reviews this repository's new PRs: the queue then discovers none itself. */
@@ -209,7 +209,7 @@ export class PrReviewQueue {
         }
         if (this.host.paused?.(profileId)) { await defer(); continue }
         try {
-          await this.host.start(started.url, profileId, listing.owner)
+          await this.host.start(started.url, profileId, listing.owner, () => this.revision(profileId) === revision)
           const expected = latest.expected.find(item => item.number === started.number)
           if (!latest.enabled && expected && expected.discover !== false && !this.ruleReviews(listing.repository) && this.apply(profileId, revision, state => {
             if (state.repository !== listing.repository) return state

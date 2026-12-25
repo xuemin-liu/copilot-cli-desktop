@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import { createHash, randomUUID } from 'node:crypto'
-import { GithubReadFailed, readGithubPull, parseGithubPullUrl, validGithubRepository, type GithubApi, type GithubSnapshot,type GithubFeedback } from './workflow-github.js'
+import { GithubReadFailed, readGithubPull, readGithubPullMetadata, parseGithubPullUrl, validGithubRepository, type GithubApi, type GithubSnapshot,type GithubFeedback } from './workflow-github.js'
 import type { WorkflowTask } from './workflow-types.js'
 import {WorkflowDeliveryRejected,type WorkflowDeliveries,type WorkflowDelivery} from './workflow-deliveries.js'
 import {githubBatchInput, type BatchRole} from './workflow-feedback-batch.js'
@@ -412,7 +412,7 @@ export class WorkflowFollowups {
         const grant=this.grant(delivery.scope)
         if(!grant?.enabled)continue
         if(!this.authorized(grant)||this.stopped)continue
-        if(blocked.has(delivery.sessionId)||Math.max(this.retryAt.get(grant.id)??0,this.deliveryRetryAt.get(grant.id)??0)>this.now()||this.host.ready?.(grant)===false)continue
+        if(this.budget.limited()||blocked.has(delivery.sessionId)||Math.max(this.retryAt.get(grant.id)??0,this.deliveryRetryAt.get(grant.id)??0)>this.now()||this.host.ready?.(grant)===false)continue
         // One refreshed, consistent observation immediately precedes every proposed submission.
         if(!observations.has(grant.id)){
           try{observations.set(grant.id,await this.read(grant))}catch{observations.set(grant.id,null);this.health(grant,'source-unavailable')}
@@ -438,7 +438,16 @@ export class WorkflowFollowups {
             this.host.journal.submitted(delivery.id);blocked.add(delivery.sessionId)
             this.busyAttempts.delete(grant.id);this.deliveryRetryAt.delete(grant.id);this.host.changed()
           }else this.deliveryBusy(grant)
-        } catch {if(!this.stopped){this.host.journal.uncertain(delivery.id);blocked.add(delivery.sessionId);this.health(grant,'needs-person')}}
+        } catch (error) {
+          if(this.stopped) return
+          blocked.add(delivery.sessionId)
+          if(this.budget.backoff(error) && this.host.journal.get(delivery.id)?.state==='queued') {
+            this.health(grant,'source-unavailable')
+            continue
+          }
+          this.host.journal.uncertain(delivery.id)
+          this.health(grant,'needs-person')
+        }
       }
     } finally {this.busy=false}
   }
@@ -606,6 +615,14 @@ export class WorkflowFollowups {
   }
   /** GitHub calls in the last hour across controllers sharing this budget. */
   callsLastHour():number {return this.budget.lastHour()}
+
+  /** The checks before paste and Enter share the account and budget used for polling. */
+  async linuxPullMetadata(grant:FollowupGrant) {
+    if (!grant.owner || this.budget.limited()) throw new Error('Linux GitHub verification is unavailable.')
+    const source=await this.host.source?.(grant.projectId,grant.repository,grant.owner,false,this.recordCalls)
+    if (!source || source.owner!==grant.owner) throw new Error('The Linux account or project changed.')
+    return readGithubPullMetadata(this.counted(source.api,source.metered),grant.repository,grant.number)
+  }
   private snapshot(repository:string,number:number,checks:boolean,fresh:boolean):Promise<GithubSnapshot> {
     const key=`${repository.toLowerCase()}#${number}#${checks?'checks':'plain'}`,now=this.now()
     for(const [k,v] of this.snapshots)if(now-v.at>=SNAPSHOT_CACHE_MS)this.snapshots.delete(k)

@@ -118,13 +118,16 @@ export class LinuxReviewJobs {
   }
   /** Only defer a verified pre-claim wait for capacity or GitHub cooldown.
    * Other failures need a durable task because discovery already recorded the PR. */
-  async startQueued(project:string,url:string,owner:string,workspace:string) {
+  async startQueued(project:string,url:string,owner:string,workspace:string,current:()=>boolean) {
+    if (!current()) return
     const {repository,number}=parseGithubPullUrl(url)
     if (this.budget.limited() || !this.host.capacity(project,repository,number))
       throw new ReviewCapacityBusy('Waiting for Linux reviewer capacity.')
     try {
-      await this.start(project,url,owner)
+      await this.start(project,url,owner,current)
     } catch (error) {
+      // Stopping discovery or taking a new baseline cancels unclaimed work.
+      if (!current()) return
       if (error instanceof ReviewCapacityBusy) throw error
       if (error instanceof GithubReadFailed && error.rateLimited)
         throw new ReviewCapacityBusy('Waiting for the GitHub rate limit to reset.')
@@ -142,8 +145,9 @@ export class LinuxReviewJobs {
     try { await this.prepare(project,url,expected,current) }
     catch (error) { this.budget.backoff(error); throw error }
   }
-  private async prepare(project:string,url:string,expected:string|undefined,current:()=>boolean) {
-    const {repository,number}=parseGithubPullUrl(url)
+  private async prepare(project:string,requestedUrl:string,expected:string|undefined,current:()=>boolean) {
+    const {repository,number}=parseGithubPullUrl(requestedUrl)
+    const url='https://github.com/'+repository.toLowerCase()+'/pull/'+number
     const id=repository.toLowerCase()+'/'+number
     const target=await this.host.project(project)
     const source=await this.host.source(project,repository,expected,false,this.budget.record)
@@ -152,6 +156,7 @@ export class LinuxReviewJobs {
     const refs={head:revision.headRef,base:revision.baseRef}
     const pull={url,head:revision.head,base:revision.base,refs}
     const checked=await this.check(target,pull)
+    if (!current()) throw new Error('Linux review request changed.')
     const me=await source.api('user') as {id:number}
     if (this.closed || !validLinuxPull(pull,checked) || !checked.inspection || String(me.id)!==String(checked.snapshot.actorId)
       || !current() || !this.host.allowed(project,target.workspace,target.settings)
@@ -205,27 +210,25 @@ export class LinuxReviewJobs {
         return
       }
       const {repository,number}=parseGithubPullUrl(job.url)
-      if (receiptOnly) {
-        const source=await this.host.source(job.project,repository,job.owner,false,this.budget.record)
-        guard()
-        if (!job.pending || source.owner!==job.owner) return
+      const source=await this.host.source(job.project,repository,job.owner,false,this.budget.record)
+      guard()
+      if (source.owner!==job.owner) throw new Error('Linux account changed.')
+      // A posted comment belongs to the PR, independent of the current checkout,
+      // branch names or open state. Reconcile it before checking for new work.
+      if (job.pending) {
         const receipt=await readGithubReceipt(source.api,repository,number,job.actor,job.pending.body)
         guard()
-        // After End tracking a complete negative lookup releases the PR, never the claim.
-        // A delayed post must not cause a second attempt at this input.
         if (receipt==='published') job.published=[...job.published??[],job.pending.key]
+        else if (!receiptOnly) throw new Error('Unknown publication outcome.')
+        // End tracking can release a complete negative lookup, never the claim.
         delete job.pending
-        job.state='ended'
+        job.state=receiptOnly?'ended':'watching'
         this.save(job)
         this.host.changed()
-        return
+        if (receiptOnly) return
       }
-      const target=await this.host.project(job.project)
-      guard()
-      if (target.workspace!==job.workspace || target.settings!==job.settings) throw new Error('Linux settings changed.')
-      const source=await this.host.source(job.project,repository,job.owner,false,this.budget.record)
       const metadata=await readGithubPullMetadata(source.api,repository,number)
-      if (!metadata.open && !job.pending) {
+      if (!metadata.open) {
         guard()
         job.state='ended'
         this.save(job)
@@ -233,6 +236,14 @@ export class LinuxReviewJobs {
         this.host.changed()
         return
       }
+      guard()
+      if (metadata.branch!==job.refs.head || metadata.baseBranch!==job.refs.base) {
+        this.note(job,'The PR branches changed. Check the PR and start a new review if needed.','blocked')
+        return
+      }
+      const target=await this.host.project(job.project)
+      guard()
+      if (target.workspace!==job.workspace || target.settings!==job.settings) throw new Error('Linux settings changed.')
       const pull:LinuxPull={url:job.url,identity:job.identity,refs:job.refs,head:metadata.head,base:metadata.base}
       const read=async()=>{
         guard()
@@ -246,15 +257,6 @@ export class LinuxReviewJobs {
         return check
       }
       const first=await read()
-      if (job.pending) {
-        const pending=job.pending
-        const found=first.snapshot.items.filter(item=>item.kind==='issue' && item.body===pending.body && String(item.userId)===job.actor)
-        if (found.length!==1) throw new Error('Unknown publication outcome.')
-        job.published=[...job.published??[],pending.key]
-        delete job.pending
-        job.state='watching'
-        this.save(job)
-      }
       const key=keyOf(first)
       if (job.history.includes(key)) {
         if (!job.published?.includes(key)) this.note(job,'Review completion is unverified. Check the PR. Watching for new input.','needs-input')

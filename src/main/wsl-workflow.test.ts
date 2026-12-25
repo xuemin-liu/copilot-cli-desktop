@@ -101,7 +101,7 @@ test('a Linux queue waits for capacity, then persists a refused inspection witho
   t.after(async()=>{jobs.close();tasks.close();await rm(dir,{recursive:true,force:true})})
   const queue=()=>new PrReviewQueue(join(dir,'queue.json'),{
     candidates:async()=>({repository,owner:identity,pulls:listed?[{url,author:'me',title:'PR',number:1,reason:null,createdAt:Date.now()}]:[]}),
-    start:(url,id,owner)=>jobs.startQueued(id,url,owner!,wslKey(location))
+    start:(url,id,owner,current)=>jobs.startQueued(id,url,owner!,wslKey(location),current)
   })
   const initial=queue()
   await initial.enable('project')
@@ -133,6 +133,44 @@ test('a Linux queue waits for capacity, then persists a refused inspection witho
   assert.match(notice!.summary,/Fetch both PR branches.*review PR 1/)
 })
 
+for (const restart of [false,true]) test('stopping Linux discovery during inspection cancels an unclaimed review, re-enable='+restart,async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'linux-stop-'))
+  const tasks=new WorkflowStore(join(dir,'tasks.sqlite'))
+  const repo={full_name:repository},head='a'.repeat(40),base='b'.repeat(40)
+  let listed=false,inspections=0,opens=0
+  const client={async call(){
+    inspections++
+    await queue.disable('project')
+    if (restart) await queue.enable('project')
+    return {calls:5,rateLimited:false,check:{
+      inspection:{complete:true,modifiedAgentConfigs:[]},
+      pin:{identity,repository:'https://github.com/'+repository,head,base},
+      snapshot:{head,base,items:[],actorId:7,open:true,merged:false,sameRepo:true,
+        pull:{headRepo:repository,baseRepo:repository,headRef:'topic',baseRef:'main',number:1}}}}
+  }} as unknown as WslClient
+  const jobs=new LinuxReviewJobs(join(dir,'jobs.sqlite'),{
+    tasks,allowed:()=>true,capacity:()=>true,confirm:async()=>false,changed(){},
+    project:async()=>({workspace:wslKey(location),settings:'one',reviewers:[{cli:'codex',id:'review'}],client:()=>client,
+      reviewer:()=>{opens++;throw new Error('Unexpected launch')}}),
+    source:async()=>({owner:identity,api:async path=>path==='user'?{id:7}:
+      {state:'open',number:1,user:{id:7},head:{sha:head,ref:'topic',repo},base:{sha:base,ref:'main',repo}}}),
+  })
+  t.after(async()=>{jobs.close();tasks.close();await rm(dir,{recursive:true,force:true})})
+  const queue=new PrReviewQueue(join(dir,'queue.json'),{
+    candidates:async()=>({repository,owner:identity,pulls:listed?[{url,author:'me',title:'PR',number:1,reason:null,createdAt:Date.now()}]:[]}),
+    start:(url,id,owner,current)=>jobs.startQueued(id,url,owner!,wslKey(location),current)
+  })
+  await queue.enable('project')
+  listed=true
+  await queue.tick()
+  await queue.tick()
+  await jobs.tick()
+  assert.equal(inspections,1)
+  assert.equal(opens,0)
+  assert.equal(jobs.count(),0)
+  assert.equal(tasks.list().length,0)
+})
+
 test('Linux reviews reconcile lost posts, superseded revisions and interrupted seats across restart',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'linux-review-'))
   const tasks=new WorkflowStore(join(dir,'tasks.sqlite'))
@@ -143,6 +181,7 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
   let pushDuringReview=false
   let onTurn:(()=>void)|undefined, denyPost=false, disconnected=false
   let latePush=false, settings='one', actor=7, retargeted=false
+  let closed=false,receiptReads=0
   let untilStale=0, replacement='b'
   let now=0,limited=false,checks=0
   const budget=new GithubPollBudget(()=>now)
@@ -152,6 +191,7 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
     switch(req.op){
       case 'workflow-pull-check':
         checks++
+        assert.equal(req.pull.url,url)
         if (limited) return {calls:5,rateLimited:true,check:null}
         if(untilStale>0 && --untilStale===0) {
           head=replacement.repeat(40)
@@ -202,8 +242,8 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
     source:async(_project,_repo,_owner,_explicit,record)=>({owner:identity,api:async path=>{
       record?.(path==='user'?2:3)
       return path==='user'?{id:actor}:
-      path.endsWith('/issues/1/comments?per_page=100')?(incomplete?[]:[items]):
-      {state:'open',number:1,user:{id:7},head:{sha:head,ref:'topic',repo},base:{sha:base,ref:retargeted?'release':'main',repo}}}}),
+      path.endsWith('/issues/1/comments?per_page=100')?(receiptReads++,incomplete?[]:[items]):
+      {state:closed?'closed':'open',number:1,user:{id:7},head:{sha:head,ref:'topic',repo},base:{sha:base,ref:retargeted?'release':'main',repo}}}}),
   }
   let jobs=new LinuxReviewJobs(file,host)
   t.after(async()=>{jobs.close();tasks.close();await rm(dir,{recursive:true,force:true})})
@@ -215,17 +255,22 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
   await assert.rejects(competing,/capacity/)
   assert.equal(jobs.count(),0)
   otherSources=4
-  await jobs.start('project',url)
+  await jobs.start('project',url+'#discussion_r1234')
+  assert.equal(tasks.list()[0]?.pullUrl,url)
   await new Promise(resolve=>setImmediate(resolve))
   assert.equal(posts,1)
   assert.equal(tasks.list()[0]?.outcome,'needs-input')
   assert.equal(tasks.list()[0]?.reviewOnly,true)
   jobs.close()
   jobs=new LinuxReviewJobs(file,host)
-  running=false
+  retargeted=true
   await jobs.tick()
+  assert.equal(tasks.list()[0]?.outcome,'blocked')
+  assert.equal(receiptReads,1)
+  await jobs.tick()
+  assert.equal(receiptReads,1,'a verified receipt is durable even on a changed target')
   assert.equal(opens,1)
-  running=true
+  retargeted=false
   loseReply=false
   await jobs.tick()
   assert.equal(posts,1)
@@ -390,7 +435,7 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
   assert.equal(posts,5)
   missingPost=false
   head='9'.repeat(40)
-  await jobs.start('project',url)
+  await jobs.start('project',url+'#issuecomment-1234')
   await new Promise(resolve=>setImmediate(resolve))
   assert.equal(posts,6)
   head='8'.repeat(20)+'0'.repeat(20)
@@ -403,4 +448,15 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
   await jobs.tick()
   assert.equal(opens,15)
   assert.equal(posts,7,'one review of the replacement head after restart')
+  loseReply=true
+  head='ab'.repeat(20)
+  await jobs.tick()
+  assert.equal(posts,8)
+  jobs.close()
+  jobs=new LinuxReviewJobs(file,host)
+  closed=true
+  await jobs.tick()
+  assert.equal(jobs.count(),0,'a verified receipt on a closed PR releases the source')
+  assert.equal(jobs.has(repository,1),false)
+  assert.equal(posts,8)
 })

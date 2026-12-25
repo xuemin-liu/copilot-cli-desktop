@@ -2389,8 +2389,7 @@ async function sendLinuxFollowup(controller:WorkflowFollowups,delivery:{id:strin
   const current=()=>controller.authorized(grant) && !!linuxTabProfile(tab,session) && !meetingHub.meetingOf(id)
     && store.active(grant.sessionId)?.id===grant.taskId && !inputTransitionPending(id)
   const verify=async()=>{
-    const source=await projectSource(grant.projectId,grant.repository,grant.owner)
-    const fresh=await readGithubPullMetadata(source.api,grant.repository,grant.number)
+    const fresh=await controller.linuxPullMetadata(grant)
     if (!fresh.open || fresh.head!==pr.head || fresh.base!==pr.base || fresh.author!==pr.author
       || fresh.baseBranch!==pr.baseBranch || fresh.branch!==pr.branch || fresh.headRepository!==pr.headRepository) throw new Error('PR changed.')
     return linuxProof(tab,session,pr)
@@ -3039,12 +3038,12 @@ async function linuxChatRequest(tab:DesktopSessionTab,profile:WorkspaceProfile,s
   } catch(error) {return {ok:false,message:error instanceof Error?error.message:'Check Linux sign-in and repository access.'}}
 }
 
-async function startPrReview(url:string,profileId?:string,owner?:string):Promise<{profileId:string}>{
+async function startPrReview(url:string,profileId?:string,owner?:string,current=()=>true):Promise<{profileId:string}>{
   const project=desktopConfig.profiles.find(candidate=>candidate.id===profileId)
   if (project?.wsl) {
     await openFollowups()
     const jobs=openLinuxReviews()
-    if (owner) await jobs.startQueued(project.id,url,owner,wslKey(project.wsl))
+    if (owner) await jobs.startQueued(project.id,url,owner,wslKey(project.wsl),current)
     else await jobs.start(project.id,url)
     return {profileId:project.id}
   }
@@ -3276,7 +3275,7 @@ function workflowNoticeWithDiscovery():string|null {
   return [workflowNotice,...problems].filter(Boolean).join(' · ') || null
 }
 async function openReviewQueue():Promise<PrReviewQueue>{
-  if(!reviewQueue)reviewQueue=new PrReviewQueue(join(app.getPath('userData'),QUEUE_FILE),{candidates:reviewCandidates,start:(url,profileId,owner)=>startPrReview(url,profileId,owner).then(()=>{}),
+  if(!reviewQueue)reviewQueue=new PrReviewQueue(join(app.getPath('userData'),QUEUE_FILE),{candidates:reviewCandidates,start:(url,profileId,owner,current)=>startPrReview(url,profileId,owner,current).then(()=>{}),
       paused:profileId=>workflowsPaused(profileId) || githubPollBudget.limited(),
       ruleReviews:ruleReviewsNewPulls,exists:profileId=>desktopConfig.profiles.some(profile=>profile.id===profileId)})
   // Every caller waits for the one read of the file, also a second one that comes while the first still reads.
