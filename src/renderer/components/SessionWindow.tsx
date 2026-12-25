@@ -14,7 +14,7 @@ import { OperationError } from './OperationError.js'
 import { BundledSkillsMenu } from './BundledSkillsMenu.js'
 import { bundledSkillsPickerShown } from '../../main/bundled-skills.js'
 import { KeepGoingBar } from './KeepGoingBar.js'
-import { keepGoingAvailable } from '../keep-going-format.js'
+import { keepGoingAvailable, scheduleRecipient } from '../keep-going-format.js'
 import { sessionCloseButtonLabel, sessionCloseButtonTitle, shouldSkipCloseConfirm, type SessionCloseOptions } from '../session-close-confirm.js'
 import type { KeepGoingView } from '../../main/keep-going.js'
 import type { ScheduleView } from '../../main/workflow-schedules.js'
@@ -45,7 +45,7 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
   const [desktopPanel, setDesktopPanel] = useState(false)
   const [keepGoingPanel, setKeepGoingPanel] = useState(false)
   const keepGoingShown = keepGoingAvailable(tab) && (keepGoingPanel || keepGoing !== undefined
-    || schedules.some(view => view.sessionId === tab.lastSessionId && (view.state === 'active' || view.pending !== null)))
+    || schedules.some(view => view.sessionId === scheduleRecipient(tab) && (view.state === 'active' || view.pending !== null)))
   const showDesktop = !tab.wslDistro && desktopControl !== undefined && !tab.sideChat && !tab.remote && !tab.cli && !tab.reviewer && !tab.tempReviewer && (desktopControl.allowed || desktopControl.view?.enabled === true)
   return <main className="session-window" aria-label={`Session window: ${tab.title}`}>
     <header className="session-pane-header">
@@ -75,7 +75,7 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
         title={sessionCloseButtonTitle(tab, tabs)}>{sessionCloseButtonLabel(tab)}</button>}
     </header>
     {showDesktop && desktopPanel && <DesktopControlPanel tab={tab} allowed={desktopControl!.allowed} ready={desktopControl!.ready} view={desktopControl!.view} />}
-    {keepGoingShown && <KeepGoingBar tab={tab} loop={keepGoing} availability={desktopSendAvailability} schedules={schedules} storeError={scheduleError} />}
+    {keepGoingShown && <KeepGoingBar key={scheduleRecipient(tab) ?? tab.id} tab={tab} loop={keepGoing} availability={desktopSendAvailability} schedules={schedules} storeError={scheduleError} />}
     {toolError && <OperationError message={toolError} onDismiss={() => setToolError(null)} />}
     {error && <OperationError message={error} {...(onDismissError ? { onDismiss: onDismissError } : {})} />}
     <UnsentInput tab={tab} />

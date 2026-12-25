@@ -45,10 +45,13 @@ export function NeedsYou({ items, compact, onExpand, onActivate, onOpenSession }
     {open && <ul className="needs-you-list">{items.map(item => <li key={item.key}><button type="button" onClick={() => activate(item)}><strong title={item.title}>{item.title}</strong><span>{item.reasons.join(' · ')}</span></button>
       {item.held?.map(prompt => <span key={prompt.id} className="needs-you-actions">
         <span className="needs-you-held" title={prompt.preview}>{prompt.preview} · {prompt.hold === 'missed' ? 'missed' : 'due'} {clockTime(prompt.dueAt)}</span>
+        {prompt.hold === 'receipt' && <span>Check the last input in Copilot before sending.</span>}
         <button type="button" className="meeting-bar-button" aria-label={`Send now: ${prompt.preview}`} disabled={Boolean(prompt.sendBlocked)} title={prompt.sendBlocked}
           onClick={() => { setFailure(null); void sendHeldPrompt(prompt.id).catch((error: unknown) => setFailure(heldPromptError(error))) }}>Send now</button>
         <button type="button" className="meeting-bar-button" aria-label={`Discard: ${prompt.preview}`}
           onClick={() => { setFailure(null); void window.copilotDesktop.scheduleOccurrenceAction(prompt.id, 'discard').catch((error: unknown) => setFailure(heldPromptError(error))) }}>Discard</button>
+        {prompt.repeatId && <button type="button" className="meeting-bar-button" aria-label={`Delete schedule: ${prompt.preview}`}
+          onClick={() => { setFailure(null); void window.copilotDesktop.deleteSchedule(prompt.repeatId!).catch((error: unknown) => setFailure(heldPromptError(error))) }}>Delete schedule</button>}
         {prompt.sendBlocked && <span>{prompt.sendBlocked}</span>}
       </span>)}</li>)}</ul>}
   </section>

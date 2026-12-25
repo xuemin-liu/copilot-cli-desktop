@@ -147,11 +147,32 @@ export interface WslRelayResponse extends WslMeetingResponse { rejected?: true }
 export const WSL_WORKTREE_PARTIAL = 'It may be partly created. In a WSL terminal, check "git worktree list" and the repository\'s .worktrees folder, '
   + 'and remove what remains before trying again.'
 
+/** Summaries only. Event text, paths in the session store and user names stay on Linux. */
+export interface WslPromptStatus {
+  identity: string
+  offset: number
+  /** Root user messages observed since this launch. No prompt text or interaction IDs leave Linux. */
+  userMessages?: number
+  /** Only set when the latest root message matches the manual input in this probe. */
+  manualMatch?: true
+  idle: boolean
+  version: string | null
+  mode: import('./permission-modes.js').SessionPermissionMode | null
+  recorded: boolean
+  interrupted?: boolean
+  takeover: boolean
+  end: 'final' | 'error' | 'abort' | null
+  tool: boolean
+  done: boolean
+}
+export type WslProbe = { op: 'prompt-status'; nonce?: string; recover?: boolean; fresh?: boolean; manualDigest?: string }
+
 export type PackChange = { action: 'install'; source: string } | { action: 'remove' | 'forget'; id: string; token: string }
 export interface PluginChange { action: 'install' | CopilotResourceAction; value: string }
 export interface PluginList { target: string; output: string }
 
 export type WslRequest =
+  | WslProbe
   | { op: 'packs'; cli: SessionCli; explicitOnly: boolean }
   | { op: 'change-pack'; cli: SessionCli; explicitOnly: boolean; target: string; change: PackChange }
   | { op: 'plugins'; explicitOnly: boolean }
@@ -161,7 +182,7 @@ export type WslRequest =
   | { op: 'attachment-remove'; key: string }
   | { op: 'browse'; path: string | null }
   | { op: 'tools'; cli: SessionCli; sessionId: string | null; bundle: WslToolBundle }
-  | { op: 'meeting'; sessionId: string | null; cli: SessionCli }
+  | { op: 'meeting'; launchId?: string; sessionId: string | null; cli: SessionCli }
   | { op: 'meeting-changes'; localReview?: LocalReview }
   | { op: 'local-pin'; local: LocalReview }
   | { op: 'reviewer-open'; pin: LinuxReviewPin; local: LocalReview; reviewer: ReviewerEntry }
@@ -214,6 +235,7 @@ interface Responses {
   browse: WslDirectory
   tools: WslToolFolder
   meeting: string
+  'prompt-status': WslPromptStatus | 'partial' | 'more' | null
   'meeting-changes': string
   'local-pin': LinuxReviewPin
   'code-pin': CodePin

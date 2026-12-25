@@ -22,7 +22,7 @@ import { bundledSkillsPickerShown } from '../../main/bundled-skills.js'
 import { BundledSkillsMenu } from './BundledSkillsMenu.js'
 import { sessionCloseButtonTitle, shouldSkipCloseConfirm, type SessionCloseOptions } from '../session-close-confirm.js'
 import { KeepGoingBar } from './KeepGoingBar.js'
-import { keepGoingAvailable } from '../keep-going-format.js'
+import { keepGoingAvailable, scheduleRecipient } from '../keep-going-format.js'
 import type { KeepGoingView } from '../../main/keep-going.js'
 import type { ScheduleView } from '../../main/workflow-schedules.js'
 
@@ -100,7 +100,7 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
   const toggleKeepGoingPanel = (tabId: string): void => setKeepGoingPanels(previous => { const next = new Set(previous); if (next.has(tabId)) next.delete(tabId); else next.add(tabId); return next })
   /** Shown when opened, and always while the session has a loop or a schedule. */
   const keepGoingShown = (tab: DesktopSessionTab): boolean => keepGoingAvailable(tab) && (keepGoingPanels.has(tab.id)
-    || keepGoing.some(view => view.tabId === tab.id) || schedules.some(view => view.sessionId === tab.lastSessionId && (view.state === 'active' || view.pending !== null)))
+    || keepGoing.some(view => view.tabId === tab.id) || schedules.some(view => view.sessionId === scheduleRecipient(tab) && (view.state === 'active' || view.pending !== null)))
   const toggleDesktopPanel = (tabId: string): void => setDesktopPanels(open => {
     const next = new Set(open)
     if (!next.delete(tabId)) next.add(tabId)
@@ -246,7 +246,7 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
             {desktopPanels.has(tab.id) && !tab.sideChat && !tab.remote && !tab.cli && !tab.tempReviewer && !tab.reviewer && (desktopControlAllowed || desktopControl[tab.id]?.enabled) && (
               <DesktopControlPanel tab={tab} allowed={desktopControlAllowed} ready={desktopControlReadyTabIds.includes(tab.id)} view={desktopControl[tab.id]} />
             )}
-            {keepGoingShown(tab) && !poppedOutTabIds.includes(tab.id) && <KeepGoingBar tab={tab} loop={keepGoing.find(view => view.tabId === tab.id)}
+            {keepGoingShown(tab) && !poppedOutTabIds.includes(tab.id) && <KeepGoingBar key={scheduleRecipient(tab) ?? tab.id} tab={tab} loop={keepGoing.find(view => view.tabId === tab.id)}
               availability={desktopSendAvailability[tab.id]} schedules={schedules} storeError={scheduleError} />}
             {/* A popped-out session shows its terminal and its stopped notice in its own window only. */}
             {poppedOutTabIds.includes(tab.id) ? (

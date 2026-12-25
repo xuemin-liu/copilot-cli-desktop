@@ -78,6 +78,17 @@ const MAX_UNRECORDED = 32
 /** A prompt's text as typed and as the session records it, compared whole: line endings and surrounding space aside. */
 const recordedText = (text: string): string => text.replace(/\r\n?/g, '\n').trim()
 
+// Built-in controls that can complete without a root user message. Keep skills,
+// agent prompts and commands that start a new conversation out of this set.
+const PANEL_COMMANDS = new Set([
+  '/add-dir', '/agent', '/allow-all', '/bug', '/cd', '/compact', '/config', '/context', '/copy', '/cwd',
+  '/diff', '/env', '/experimental', '/export', '/feedback', '/find', '/help', '/ide', '/instructions',
+  '/list-dirs', '/lsp', '/mcp', '/model', '/permissions', '/plugin', '/reset-allowed-tools', '/resume',
+  '/search', '/session', '/sessions', '/settings', '/share', '/skills', '/status', '/tasks', '/terminal-setup',
+  '/theme', '/usage', '/user', '/version', '/vim', '/yolo',
+  '/changelog', '/login', '/logout', '/rename', '/rewind', '/undo', '/statusline', '/footer',
+])
+
 /**
  * What the prompt box holds, as far as the keys pressed can tell. The desktop types into the session only while it is empty,
  * since a draft would be sent to the model with the typed text appended. A key that adds nothing leaves it as it was, and text
@@ -111,6 +122,38 @@ export class PromptDraft {
   get awaitingConversation(): boolean { return this.resumePending !== null }
   get explicitResumePending(): boolean { return this.resumePending === 'explicit' }
   conversationIdentified(): void { this.resumePending = null }
+
+  /** Only built-in controls can open a panel without starting a turn. Unknown slash
+   * commands may be project skills, even if an earlier panel is still being tracked. */
+  get panelCommand(): string | null {
+    const entry = this.unrecorded.at(-1)
+    if (!this.panelOpen || !entry || entry.id !== this.commandEntry || !entry.text) return null
+    const name = entry.text.split(/\s/, 1)[0]!.toLowerCase()
+    return PANEL_COMMANDS.has(name) ? entry.text : null
+  }
+  /** A picker may accept a typed name. Never classify a recall or a new slash command as a choice. */
+  modelSelection(input: string): boolean {
+    return this.panelCommand === '/model' && this.contextText !== null && input.endsWith('\r')
+      && /^[\w.-]+$/.test((this.contextText + input.slice(0, -1)).trim())
+  }
+  /** Tab completion can leave a command whose final name we never saw. */
+  private completionPrefix: string | null = null
+  get completingCommand(): boolean { return this.completionPrefix !== null }
+
+  /** Only an observed single command matching the prefix can replace the unknown input. */
+  confirmCompletion(text: string): void {
+    if (!this.completionPrefix || !text.startsWith(this.completionPrefix) || !/^\/[\w-]+$/.test(text)) return
+    this.contextText = text
+    this.completionPrefix = null
+  }
+
+  /** A later ordinary submission can be checked against the Linux log without
+   * assuming it was a picker choice just because a previous command opened a panel. */
+  manualLine(input: string): string | undefined {
+    if (this.contextText === null || !input.endsWith('\r')) return
+    const line = (this.contextText + input.slice(0, -1)).trim()
+    return !line || /^[!\/]/.test(line) || /[\x00-\x1f\x7f]/.test(line) ? undefined : line
+  }
   /**
    * A `/command` other than a bundled skill went in (or text not known that may have been one), which may have opened a panel
    * that has the keys, with or without arguments. Kept apart from `commandSubmitted`: an Enter inside the panel (a setting
@@ -162,6 +205,7 @@ export class PromptDraft {
     if (!text) return
     let submission: string | null | undefined = /^\x1b+$/.test(text) ? null : undefined
     const before = this.contextText
+    this.completionPrefix = text === '\t' && before && /^\/[\w-]+$/.test(before) ? before : null
     this.noteContextText(text)
     this.lastInputAt = now
     this.inputRevision++
@@ -172,7 +216,7 @@ export class PromptDraft {
       const prefix = text.slice(0, -1)
       // An Up taken as a dialog's or an approval's may have recalled a prompt instead, whatever the screen says now: its Enter
       // may send it.
-      const mayHaveRecalled = this.recallDepth > 0
+      const mayHaveRecalled = this.mayHaveRecalled
       // Keys that only move the caret leave the text unknown, but not an empty box: an Enter there sends nothing.
       const sentNothing = this.content === 'empty' && !prefix && !mayHaveRecalled
       this.content = 'empty'
@@ -285,7 +329,7 @@ export class PromptDraft {
       // The approval may be ordinary output read as one, though, so how far they would have gone back through history is kept.
       if (this.answeringApproval) { this.countRecall(text); return }
       // In a dialog these move its selection, and clearing the box would close it.
-      if (this.commandSubmitted && dialogShown) {
+      if ((this.commandSubmitted || this.panelOpen) && dialogShown) {
         this.recallUnderHints = true
         this.countRecall(text)
         return
@@ -309,6 +353,8 @@ export class PromptDraft {
   }
 
   get empty(): boolean { return this.content === 'empty' }
+  /** Up under a possible dialog can recall history even before the PTY echoes it. */
+  get mayHaveRecalled(): boolean { return this.recallDepth > 0 }
 
   /** It holds only a prompt recalled from history, with nothing the person wrote: Ctrl+C clears it and loses nothing. */
   get recalled(): boolean { return this.content === 'recalled' }
@@ -370,11 +416,23 @@ export class PromptDraft {
 
   get approvalPending(): boolean { return this.answeringApproval }
 
+  /** Question controls edit the dialog, leaving any underlying composer draft untouched. */
+  noteDialogKey(): void {
+    this.lastInputAt = Date.now()
+    this.inputRevision++
+  }
+
   /** A single key answered the approval and the CLI shows an empty prompt. Clear only
    * its input. An empty prompt says nothing about which conversation is active. */
   clearApprovalInput(): void {
     if (!this.answeringApproval) return
     this.answeringApproval = false
+    this.confirmEmptyInput()
+  }
+
+  /** Reset local tracking only after verifying an empty composer. Never write to the terminal. */
+  confirmEmptyInput(): void {
+    this.completionPrefix = null
     this.content = 'empty'
     this.typedChars = 0
     this.contextText = ''
@@ -400,6 +458,7 @@ export class PromptDraft {
   }
 
   private noteContextText(text: string): void {
+    if (text === '\x1b' && this.empty && this.contextText === '') return
     if (text === '\r' || text === '\x03') { this.contextText = ''; return }
     if (this.contextText === null) return
     if (text.startsWith('\x1b[200~') && text.endsWith('\x1b[201~')) {

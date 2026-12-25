@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import headless from '@xterm/headless'
 import { classifyScreen, TerminalActivity, type Composer } from './terminal-activity.js'
+import { pasteLanded } from './session-task.js'
 import type { ScreenActivity } from './types.js'
 
 const rule = '─'.repeat(32)
@@ -1285,6 +1287,83 @@ test('the composer reports a paste as each CLI shows it, taller than the rows th
     const screen = await shownIn(t, cli, boxFrame([first, ...rows], footer, [22, 8]))
     const text = (cli === 'copilot' ? 'first' : '') + rows.join('').replace(/\s+/g, '')
     assert.deepEqual(screen.composer, { state: 'text', text, cursorAtEnd: true }, cli)
+  }
+})
+
+test('the Copilot cursor reaches the end in cells, including combined and wide characters', async t => {
+  for (const [text, end] of [['Check cafe\u0301', 12], ['Check café', 12], ['Check 界', 10], ['Check ⚠️', 10],
+    ['सभी परीक्षण रिपोर्ट की जाँच करें', 21], ['সব পরীক্ষার রিপোর্ট দেখুন', 17], ['ตรวจสอบรายงานการทดสอบทั้งหมด', 28]] as const) {
+    for (const x of [end - 1, end]) {
+      const frame = boxFrame(['❯ ' + text], 'Interactive · Manual Approval · @ files · # issues', [0, x])
+      const screen = await shownIn(t, 'copilot', frame)
+      assert.deepEqual(screen.composer, { state: 'text', text: text.replaceAll(' ', ''), cursorAtEnd: x === end })
+    }
+  }
+})
+
+test('the Copilot terminal starts with an already used Node buffer pool', () => {
+  // Force a nonzero offset for the first decoded trie, before the first
+  // import. The default pool sometimes masks this by starting a new slab.
+  execFileSync(process.execPath, ['--input-type=module', '-e', 'Buffer.poolSize = 1024 * 1024; ' +
+    'Buffer.allocUnsafe(65536).fill(0); Buffer.allocUnsafe(65536).fill(0); ' +
+    'const { TerminalActivity } = await import(process.argv[1]); ' +
+    'new TerminalActivity("copilot", { cols: 80, rows: 24 }, () => {}).dispose()',
+  new URL('./terminal-activity.js', import.meta.url).href], { windowsHide: true })
+})
+
+test('ConPTY repaints the entire old Copilot divider under a wrapped WSL emoji paste', async t => {
+  // Reduced from Copilot 1.0.105 through wsl.exe at 80 × 24. Rows 19 and
+  // 21 end with spaces instead of erase-to-end. Row 21 was the top rule.
+  const id = '[Copilot CLI Desktop · scheduled · 001122334455]'
+  const line = '─'.repeat(80)
+  for (const mark of ['✅', '⚠️']) {
+    const output = '\x1b[21;1H' + line + '\r\n❯ \r\n' + line + '\x1b[17;1H' + [
+      line,
+      '❯ ' + id + '\x1b[K',
+      '  Check the ✅ row then deploy. Check the ✅ row then deploy. Check the ✅' + ' '.repeat(6),
+      '  row then deploy. Check the ✅ row then deploy. Check the ✅ row then\x1b[K',
+      '  deploy. Check the ✅ row then deploy. Check the ✅ row then deploy. Check' + ' '.repeat(5),
+      '  the ✅ row then deploy.\x1b[K',
+    ].join('\r\n').replaceAll('✅', mark) +
+      '\x1b[24;1H Interactive · Manual Approval · @ files · # issues\x1b[K\x1b[22;26H\x1b[?25h'
+    const screen = await shownIn(t, 'copilot', output, { cols: 80, rows: 24 })
+    const frame = screen.copilotInputFrame!
+    const message = id + '\n' + ('Check the ' + mark + ' row then deploy. ').repeat(8).trim()
+    const matches = (text: string) => pasteLanded(screen.composer, text, {
+      requireClipEvidence: true, visibleRows: frame.body, canWrap: frame.canWrap,
+    })
+    assert.ok(matches(message), mark)
+    assert.equal(matches(message.replace(mark, '─')), false)
+  }
+})
+
+test('WSL paste checks accept the wrapped rows of Copilot 1.0.105 without accepting a changed filename', async t => {
+  // Body rows captured at 80 × 24 from the signed-out Linux CLI.
+  const id = '[Copilot CLI Desktop · scheduled · 001122334455]'
+  const examples: [string, string[]][] = [
+    ['Check the file "release notes.md". '.repeat(8).trim(), Array<string>(4).fill('Check the file "release notes.md". Check the file "release notes.md".')],
+    ['Check the ✅ row then deploy. '.repeat(8).trim(), [
+      'Check the ✅ row then deploy. Check the ✅ row then deploy. Check the ✅',
+      'row then deploy. Check the ✅ row then deploy. Check the ✅ row then',
+      'deploy. Check the ✅ row then deploy. Check the ✅ row then deploy. Check',
+      'the ✅ row then deploy.',
+    ]],
+    ['Run this:\n\tnpm test', ['Run this:', '    npm test']],
+    ['First do this. \n\nThen do that.', ['First do this.', '', 'Then do that.']],
+    ['When every item is done, or you are blocked or need the person: end your final answer with a line that says exactly KEEP-GOING: DONE and stop.', [
+      'When every item is done, or you are blocked or need the person: end your      ',
+      'final answer with a line that says exactly KEEP-GOING: DONE and stop.',
+    ]],
+  ]
+  for (const [text, rows] of examples) {
+    const screen = await shownIn(t, 'copilot', '\x1b[?25l' + boxFrame(['❯ ' + id, ...rows.map(row => '  ' + row)],
+      'Interactive · Manual Approval · @ files · # issues'), { cols: 80, rows: 24 })
+    const frame = screen.copilotInputFrame!
+    const matches = (message: string) => pasteLanded(screen.composer, id + '\n' + message, {
+      requireClipEvidence: true, visibleRows: frame.body, canWrap: frame.canWrap,
+    })
+    assert.ok(matches(text), text)
+    if (text.includes('release notes')) assert.equal(matches(text.replace('release notes', 'releasenotes')), false)
   }
 })
 

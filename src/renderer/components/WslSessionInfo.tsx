@@ -66,13 +66,13 @@ export function WslSessionInfo({ distro, cli, tools, allowAll = false, shellOnly
           {cli === 'claude' && <p>The helpers are not supported with Claude Code’s shell sandbox (<code>/sandbox</code>).</p>}
           {cli === 'antigravity' && <p>The helpers are not supported with the <code>--sandbox</code> option of Antigravity.</p>}
         </>}
+      {cli === 'copilot' && <p>⟳ Keep going and scheduled prompts require the verified CLI version, shell access and a connected helper for this conversation.</p>}
       <h4>Unavailable in WSL</h4>
       <p>These features rely on Windows files or helpers. Use a supported CLI in a local Windows project.</p>
       <ul>
         <li><strong>Chat</strong> with reviewers</li>
         {cli === 'copilot' && <>
           <li><DesktopControlIcon /> Desktop control (requires permission in Settings)</li>
-          <li><span aria-hidden="true">⟳</span> Keep going and scheduled prompts</li>
         </>}
         {!detached && (cli === 'copilot' || isSideChatOtherCli(cli)) && <li><SideChatIcon /> Fork into side chat</li>}
         {cli !== 'copilot' && <li>AI notes in the Git diff</li>}

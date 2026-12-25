@@ -8,6 +8,7 @@ import type { SessionIdDiscovery } from './agent-cli.js'
 import { spawnNodePty } from './node-pty-backend.js'
 import { PtySession } from './pty-session.js'
 import { sessionCliLabel } from './session-cli.js'
+import { WslPromptRelay, wslPromptRelays } from './wsl-desktop-send.js'
 import { WslClient, WslReadTimeout, type WslRelayEndpoint, type WslToolsEndpoint } from './wsl-client.js'
 import { wslCodexMcpArgs } from './wsl-codex-mcp.js'
 import { isForkSessionId } from './copilot-rpc.js'
@@ -291,7 +292,13 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
       try {
         options.signal?.throwIfAborted()
         const meetings = meeting?.(session)
-        const dir = meetings && await connect('meeting', meetings, relay => relay.call({ op: 'meeting', sessionId: command.sessionId, cli }))
+        const dir = meetings && await connect('meeting', meetings, async relay => {
+          const folder = await relay.call({ op: 'meeting', sessionId: command.sessionId, cli, launchId })
+          if (cli === 'copilot' && command.sessionId) {
+            wslPromptRelays.set(session, new WslPromptRelay(relay, meetings, command.sessionId))
+          }
+          return folder
+        })
         options.signal?.throwIfAborted()
         const endpoint = sessionTools?.(session)
         const opened = endpoint && await openTools(endpoint)

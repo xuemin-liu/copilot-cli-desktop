@@ -950,9 +950,36 @@ function wslHost() {
   return { ...fixture, send: call, endpoint, start, approvals, deny: () => { allowed = false }, replace: () => { live = false } }
 }
 
+test('failed manual WSL meeting starts release the prompt, and a pending retry expires', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  for (const reason of ['declined', 'read failed', 'retry']) {
+    const { mailbox, deps, start, timers } = wslHost()
+    let release!: (value: boolean) => void
+    const answer = new Promise<boolean>(resolve => { release = resolve })
+    const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'Linux', tag: 'private' }), {
+      approve: async request => request.command === 'share-changes' ? answer : true,
+      changes: async () => { throw new Error('Patch unavailable') },
+    })
+    const result = endpoint.request({ ...start, changes: true }, new AbortController().signal)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(endpoint.meetingActive, true)
+    if (reason === 'retry') timers.advance(20_001)
+    else release(reason === 'read failed')
+    assert.equal((await result).ok, false)
+    if (reason === 'retry') {
+      assert.equal(endpoint.meetingActive, true)
+      t.mock.timers.tick(300_001)
+      release(true)
+    }
+    assert.equal(endpoint.meetingActive, false, reason)
+    endpoint.close()
+  }
+})
+
 test('a Linux host receives the replies and agreed post, without a reusable invitation or a host filesystem path', async () => {
   const { send, call, start, mailbox, hub, approvals, endpoint } = wslHost()
   assert.match((await send({ ...start, changes: true })).message, /Meeting K7QF is open/)
+  assert.equal(endpoint.meetingActive, true)
   const host = mailbox.seatsOf('K7QF')[0]!
   assert.equal(host.kind, 'host')
   assert.equal(host.folder, null)

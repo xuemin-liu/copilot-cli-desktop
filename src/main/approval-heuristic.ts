@@ -27,6 +27,16 @@ export function detectApprovalPrompt(chunk: string): boolean {
   return APPROVAL_PATTERNS.some((pattern) => pattern.test(chunk))
 }
 
+/** Only after a verified idle WSL turn. Menus already prevent an idle
+ * classification. Check the live controls and the prompt immediately above
+ * the box, without treating earlier messages as unanswered questions. */
+export function approvalOutsideIdleComposer(transcript: string, controls: string): boolean {
+  if (detectApprovalPrompt(controls)) return true
+  const last = transcript.trimEnd().split('\n').at(-1)!.trimStart()
+  if (/\[y\/n\]$|\(y\/n\)$|press\s+enter\s+to\s+(?:approve|allow|continue)\b/i.test(last)) return true
+  return /^(?:[❯›>●•]\s*)?(?:allow\b|approve\b|do you want to\b)/i.test(last) && detectApprovalPrompt(last)
+}
+
 const SESSION_ID_PATTERNS: readonly RegExp[] = [
   /\bsession[\s_-]?id\b\s*[:=]\s*([A-Za-z0-9._-]{4,64})(?=\s|\u001b)/i,
   /\bresume(?:\s+this\s+session)?\s+with\b[^\n]*--resume[= ]([A-Za-z0-9._-]{4,64})(?=\s|\u001b)/i,
