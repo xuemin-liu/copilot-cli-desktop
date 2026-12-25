@@ -201,12 +201,19 @@ test('Linux Git panel sync, publish, amend and switch against a disposable bare 
   const repo = view.repos.find(item => item.folder === single)
   assert.ok(repo)
   for (const message of ['first', 'second']) {
-    git(single, 'commit', '--allow-empty', '-m', message)
+    await change(single, message)
+    git(single, 'commit', '-am', message)
     const seen = { branch: 'narrow', headOid: git(single, 'rev-parse', 'HEAD'), upstream: null }
     const publish = (to: string | null): Promise<GitOperationResult> =>
       narrow.git(7, 'sync', [profile, repo.id, 'push', to, seen]) as Promise<GitOperationResult>
     assert.equal((await publish(null)).reason, 'needs-upstream')
-    assert.equal((await success(publish('origin'))).summary.upstream, null)
+    const published = await success(publish('origin'))
+    assert.equal(published.summary.upstream, null)
+    await assert.rejects(narrow.git(7, 'head-commit', [profile, repo.id]), /Could not tell where the last commit is published/)
+    const amend = await narrow.git(7, 'amend', [profile, repo.id, 'rewrite', published.generation, null, seen]) as GitOperationResult
+    assert.equal(amend.ok, false)
+    assert.match(amend.message, /could not say whether the last commit has been published/)
+    assert.equal(git(single, 'rev-parse', 'HEAD'), seen.headOid)
     assert.equal(git(remote, 'rev-parse', 'narrow'), seen.headOid)
   }
   await narrow.git(7, 'close', [profile])

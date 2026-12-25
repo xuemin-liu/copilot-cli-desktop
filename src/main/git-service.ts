@@ -3,7 +3,7 @@ import { lstatSync } from 'node:fs'
 import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
-import { branchListArgs, commitArgs, commitOid, commitDiffTreeArgs, configGetArgs, headMessageArgs, headParentsArgs, headTreesArgs, publishedRefsArgs, createBranchArgs, diffArgs, fastForwardArgs, fetchArgs, fetchRefspecsArgs, headRefArgs, logArgs, pushArgs, refFormatArgs, remoteListArgs, remoteUrlArgs, restoreArgs, stageArgs, stagedRawArgs, statusArgs, switchArgs, unstageArgs, upstreamConfigArgs, upstreamRefArgs, worktreeListArgs, defaultBranchRefArgs, isAncestorArgs, verifyRefArgs, worktreeRemoveArgs, worktreeStatusArgs } from './git-commands.js'
+import { branchListArgs, commitArgs, commitOid, commitDiffTreeArgs, configGetArgs, headMessageArgs, headParentsArgs, headTreesArgs, publishedRefsArgs, createBranchArgs, diffArgs, fastForwardArgs, fetchArgs, fetchRefspecsArgs, headRefArgs, logArgs, pushArgs, refFormatArgs, remoteListArgs, remoteUrlArgs, restoreArgs, stageArgs, stagedRawArgs, statusArgs, switchArgs, trackingArgs, unstageArgs, upstreamConfigArgs, upstreamRefArgs, worktreeListArgs, defaultBranchRefArgs, isAncestorArgs, verifyRefArgs, worktreeRemoveArgs, worktreeStatusArgs } from './git-commands.js'
 import { branchNameProblem, describeSwitchFailure } from './git-branch.js'
 import { DiscardRefused, checkSnapshotable, checkTrashable, pruneSnapshots, saveSnapshot, stampFiles } from './git-discard.js'
 import type { Snapshot } from './git-discard.js'
@@ -236,6 +236,24 @@ export interface ExpectedBranch {
 export interface ExpectedHead {
   branch: string | null
   headOid: string
+}
+
+/** Missing remote refs are inconclusive when a narrow clone cannot resolve its configured upstream. */
+async function publicationRefs(run: (args: string[]) => Promise<GitRunResult>, oid?: string): Promise<string[] | null> {
+  const published = await run(publishedRefsArgs(oid))
+  if (!gitSucceeded(published)) return null
+  const names = parsePublishedRefs(published.stdout.toString('utf8'))
+  if (names.length > 0) return names
+  const absent = (result: GitRunResult) => result.exitCode === 1 && !result.timedOut && !result.cancelled && !result.stdoutTruncated && !result.stderr
+  const head = await run(headRefArgs())
+  if (absent(head)) return [] // Detached HEAD has no configured upstream.
+  const ref = head.stdout.toString('utf8').trim()
+  if (!gitSucceeded(head) || !ref.startsWith('refs/heads/')) return null
+  const branch = ref.slice('refs/heads/'.length)
+  const merge = await run(configGetArgs(`branch.${branch}.merge`))
+  if (absent(merge)) return []
+  if (!gitSucceeded(merge) || !gitSucceeded(await run(upstreamRefArgs(branch)))) return null
+  return []
 }
 
 /** What git and its hooks printed, redacted and cut to the last few thousand characters. */
@@ -1123,30 +1141,34 @@ export class GitService {
         }
       }
       const head = branch.head ?? ''
-      const upstreamRemote = onBranch ? await read(configGetArgs(`branch.${head}.remote`)) : null
-      const upstreamMerge = onBranch ? await read(configGetArgs(`branch.${head}.merge`)) : null
 
       let remote: string | null
       let remoteBranch = head
       let setUpstream = false
       let upstreamRef: string | null = null
       if (operation === 'fetch') {
+        const upstreamRemote = onBranch ? await read(configGetArgs(`branch.${head}.remote`)) : null
         remote = upstreamRemote && remotes.includes(upstreamRemote) ? upstreamRemote
           : remotes.includes('origin') ? 'origin'
           : remotes.length === 1 ? remotes[0] ?? null : null
         if (!remote) return refused('no-remote', remotes.length === 0 ? 'This repository has no remote to fetch from.' : 'This repository has several remotes and none is this branch\'s upstream. Fetch from a terminal.')
-      } else if (branch.upstream !== null && upstreamRemote && upstreamMerge?.startsWith('refs/heads/')) {
-        remote = remotes.includes(upstreamRemote) ? upstreamRemote : null
-        if (!remote) return refused('no-remote', `This branch's upstream is on "${upstreamRemote}", which is not a remote of this repository.`)
+      } else if (branch.upstream !== null) {
+        // Git may disambiguate a short name or map it through a custom fetch refspec.
+        // Pin the ref and its remote together so a config edit cannot redirect the fetch, merge or push.
+        const [local, ref, shown, upstreamRemote, upstreamMerge] = (await read(trackingArgs(head)))?.split('\0') ?? []
+        if (local !== `refs/heads/${head}` || shown !== branch.upstream) {
+          throw new GitStaleError('The upstream destination changed. Check it, then try again.')
+        }
+        if (!upstreamRemote || !remotes.includes(upstreamRemote) || !ref?.startsWith(`refs/remotes/${upstreamRemote}/`) || !upstreamMerge?.startsWith('refs/heads/')) {
+          return refused('no-remote', 'The upstream is not a tracking branch of a configured remote. Check the tracking settings in a terminal.')
+        }
+        upstreamRef = ref
+        remote = upstreamRemote
         remoteBranch = upstreamMerge.slice('refs/heads/'.length)
         if (operation === 'push' && remoteBranch !== head) {
           return refused('failed', `This branch tracks "${remoteBranch}" on ${remote}, a differently named branch. Push from a terminal, where you can see exactly what goes where.`)
         }
         if (operation === 'push') {
-          // Config was read separately from status. Only push if the actual destination matches the displayed tracking name.
-          if (branch.upstream !== `${remote}/${remoteBranch}`) {
-            return refused('failed', 'The push destination does not match the upstream shown. Check the tracking settings or push from a terminal.')
-          }
           // `git push` sends a branch to its push remote, which these two settings can make a different remote from the one
           // it pulls from (a fork). Pushing to the upstream here would send the commit somewhere a terminal would not.
           const branchPushRemote = await read(configGetArgs(`branch.${head}.pushRemote`))
@@ -1156,7 +1178,7 @@ export class GitService {
           }
         }
       } else if (operation === 'pull') {
-        return refused('no-remote', upstreamRemote === '.' ? 'This branch tracks a local branch, so there is nothing to pull from a remote.' : 'This branch has no upstream to pull from.')
+        return refused('no-remote', 'This branch has no upstream to pull from.')
       } else if (publishTo === null) {
         return refused(remotes.length === 0 ? 'no-remote' : 'needs-upstream',
           remotes.length === 0 ? 'This repository has no remote to publish to.' : `The branch "${head}" has not been published yet. Choose where to publish it.`, { remotes })
@@ -1172,11 +1194,6 @@ export class GitService {
       for (const address of addresses.split(/\r?\n/)) {
         const verdict = checkRemoteUrl(address)
         if (!verdict.ok) return refused('no-remote', `The remote "${remote}" ${verdict.reason}, so the panel will not contact it. Use a terminal if you trust it.`)
-      }
-      if (operation === 'pull') {
-        // The remote-tracking branch of the confirmed branch, named now: the merge must not resolve `@{upstream}` for whatever is current later.
-        upstreamRef = await read(upstreamRefArgs(head))
-        if (!upstreamRef?.startsWith('refs/remotes/')) return refused('no-remote', 'This branch\'s upstream is not a remote-tracking branch, so there is nothing to pull from.')
       }
       if (operation !== 'push') {
         // A fetch writes wherever the repository's refspecs say, so they must say "only my own remote-tracking branches".
@@ -1926,12 +1943,12 @@ export class GitService {
     const message = await run(headMessageArgs(oid))
     // A read that failed, timed out or was cut short is an error, never "nothing": an empty list would mean "not published".
     if (!gitSucceeded(message)) throw new Error('Could not read the message of the last commit')
-    const published = await run(publishedRefsArgs(oid))
-    if (!gitSucceeded(published)) throw new Error('Could not tell where the last commit is published')
+    const publishedTo = await publicationRefs(run, oid)
+    if (!publishedTo) throw new Error('Could not tell where the last commit is published. Check the upstream and fetch settings or make a new commit.')
     // The message becomes the editable text of the amend, so it is loaded whole or not at all: a shortened copy would silently replace it.
     const full = message.stdout.toString('utf8').replace(/\r\n/g, '\n').trimEnd()
     if (full.length > 100_000) throw new Error('The last commit message is too long to edit here. Amend it from a terminal.')
-    return { oid, isMerge: parentIds.length > 1, message: full, publishedTo: parsePublishedRefs(published.stdout.toString('utf8')) }
+    return { oid, isMerge: parentIds.length > 1, message: full, publishedTo }
   }
 
   commitSelected(subscriberId: number, profileId: string, repoId: string, entryIds: readonly string[], message: string, generation: number, approvedHooksHash: string | null, expected: GitCommitHead): Promise<GitOperationResult> {
@@ -1976,12 +1993,9 @@ export class GitService {
       // ordinary commit. Each of these is checked again before every attempt below.
       const run = (args: string[]): Promise<GitRunResult> => runtime.runner.run({ cwd: root, args, signal, timeoutMs: 15_000 })
       // Null when Git could not answer: an unknown publication status is never treated as "not published".
-      const publishedRefs = async (): Promise<string[] | null> => {
-        const found = await run(publishedRefsArgs())
-        return gitSucceeded(found) ? parsePublishedRefs(found.stdout.toString('utf8')) : null
-      }
+      const publishedRefs = () => publicationRefs(run)
       const publicationUnknown = (): GitOperationResult =>
-        refused('failed', 'Git could not say whether the last commit has been published, so it will not be amended. Try again.')
+        refused('failed', 'Git could not say whether the last commit has been published, so it will not be amended. Check the upstream and fetch settings or make a new commit.')
       const publishedRefusal = (names: string[]): GitOperationResult =>
         refused('published', `This commit is already on ${names.slice(0, 3).join(', ')}${names.length > 3 ? ` and ${names.length - 3} more` : ''}. Amending it would rewrite history others may have, and a push of it would need a force push, which the panel never does. Make a new commit instead.`)
       let headIsEmpty = false

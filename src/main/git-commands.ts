@@ -154,6 +154,12 @@ export function fetchArgs(remote: string): string[] {
   return ['fetch', '--no-recurse-submodules', '--no-prune', '--no-prune-tags', '--no-tags', '--', remote]
 }
 
+/** Read the tracking ref, its display name and the actual remote destination together. */
+export function trackingArgs(branch: string): string[] {
+  assertGitArgument(branch, 'branch name')
+  return ['for-each-ref', '--format=%(refname)%00%(upstream)%00%(upstream:short)%00%(upstream:remotename)%00%(upstream:remoteref)', `refs/heads/${branch}`]
+}
+
 /** The remote-tracking branch a local branch follows, as a full ref name. */
 export function upstreamRefArgs(branch: string): string[] {
   assertGitArgument(branch, 'branch name')

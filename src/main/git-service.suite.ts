@@ -2095,10 +2095,45 @@ shardedTest('a push refuses a different remote selected between status and the c
   const { repoId } = await open(h)
   const confirmed = seen(h)
   h.afterCommand(options => options.args[0] === 'remote', () => h.fixture.plain(h.project, 'config', 'branch.main.remote', 'fork'))
-  const result = await h.service.push(SUBSCRIBER, PROFILE, repoId, null, confirmed)
-  assert.equal(result.ok, false)
-  assert.match(result.message, /destination/)
+  await assert.rejects(h.service.push(SUBSCRIBER, PROFILE, repoId, null, confirmed), /upstream destination changed/)
   assert.equal(h.calls.includes('push'), false)
+})
+
+shardedTest('a pull refuses a changed remote even when its tracking ref is already fetched', { skip }, async (t) => {
+  const h = await withOrigin(t, (f, project) => {
+    const fork = join(f.root, 'fork')
+    f.plain(f.root, 'clone', '-q', project, fork)
+    writeFileSync(join(fork, 'a.txt'), 'fork work\n')
+    f.plain(fork, 'commit', '-qam', 'fork work')
+    f.plain(project, 'remote', 'add', 'fork', fork)
+    f.plain(project, 'fetch', '-q', 'fork')
+  })
+  const { repoId } = await open(h)
+  const confirmed = seen(h)
+  assert.notEqual(h.fixture.plain(h.project, 'rev-parse', 'refs/remotes/fork/main').trim(), confirmed.headOid)
+  h.afterCommand(options => options.args[0] === 'remote', () => h.fixture.plain(h.project, 'config', 'branch.main.remote', 'fork'))
+  await assert.rejects(h.service.pull(SUBSCRIBER, PROFILE, repoId, confirmed), /upstream destination changed/)
+  assert.equal(h.calls.includes('fetch') || h.calls.includes('merge'), false)
+  assert.equal(localHead(h), confirmed.headOid)
+  assert.equal(readFileSync(join(h.project, 'a.txt'), 'utf8'), 'one\n')
+})
+
+shardedTest('a push accepts disambiguated and custom tracking names', { skip }, async (t) => {
+  for (const collision of ['branch', 'tag', 'refspec']) {
+    const h = await withOrigin(t, (f, project) => {
+      if (collision === 'refspec') {
+        f.plain(project, 'config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/heads/*')
+        f.plain(project, 'fetch', '-q', 'origin')
+      } else f.plain(project, collision, 'origin/main')
+      f.plain(project, 'commit', '-q', '--allow-empty', '-m', 'local')
+    })
+    const { repoId } = await open(h)
+    const confirmed = seen(h)
+    assert.equal(confirmed.upstream, collision === 'refspec' ? 'origin/heads/main' : 'remotes/origin/main')
+    const pushed = await h.service.push(SUBSCRIBER, PROFILE, repoId, null, confirmed)
+    assert.ok(pushed.ok, pushed.message)
+    assert.equal(remoteHead(h), confirmed.headOid)
+  }
 })
 
 shardedTest('a push sends the commit that was confirmed, not one added to the branch afterwards', { skip }, async (t) => {

@@ -79,7 +79,9 @@ parent and author, and the history is no longer.
   hooks that are listed and approved.
 - **If Git cannot answer, the answer is no.** A failed, timed-out or cut-short read of "is it published?" (or of whether the commit is a
   merge) refuses the amend rather than assuming the commit is local; the Amend control shows the error. A remote branch whose name merely
-  ends in `HEAD` (`origin/feature/HEAD`) counts as a published branch; only the remote's own `HEAD` pointer is ignored.
+  ends in `HEAD` (`origin/feature/HEAD`) counts as a published branch. Only the remote's own `HEAD` pointer is ignored.
+  In a single-branch clone, Git may have no tracking ref for another branch you publish. If the configured upstream
+  cannot be resolved, Amend stays unavailable. You can still make a new commit and publish it.
 - **The message is loaded whole or not at all.** The box is prefilled with the complete last message; one longer than the 100,000
   characters an amend accepts is refused ("too long to edit here") instead of being shortened and then silently saved that way.
 - It needs something to change: stage files or change the message. A message-only amend works with nothing staged. Git's refusal
