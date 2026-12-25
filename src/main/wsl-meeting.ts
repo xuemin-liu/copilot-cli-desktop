@@ -4,7 +4,7 @@ import { MEETING_ID_PATTERN } from './meeting.js'
 import { GUEST_MATERIAL, handleGuestRequest, type GuestDeps, type GuestMailbox, type GuestSeat } from './meeting-guests.js'
 import { MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS, MAX_MEETING_ROLE_CHARS, MAX_MEETING_TOPIC_CHARS } from './meeting-messages.js'
 import type { WslRelayEndpoint } from './wsl-client.js'
-import type { WslMeetingRequest, WslMeetingResponse, WslPrAction } from './wsl-protocol.js'
+import type { WslHostPrompt, WslMeetingRequest, WslMeetingResponse, WslPrAction } from './wsl-protocol.js'
 import { matchesWslPlan, validWslPr } from './wsl-pr-review.js'
 import { readDeliveryTarget, type DeliveryTarget } from './deliver-pr.js'
 
@@ -70,6 +70,7 @@ export interface WslHost {
 export class WslMeeting implements WslRelayEndpoint {
   private seat: GuestSeat | undefined
   private consumed = -1
+  private reviewPrompt?: WslHostPrompt | undefined
   private plan: DeliveryTarget | null = null
   private disposed = false
   private question: { key: string; result: Promise<boolean | string>; expires: number; waiting: number } | undefined
@@ -249,7 +250,10 @@ export class WslMeeting implements WslRelayEndpoint {
       if (value.action === 'start') {
         if ((value.prompt.intent === 'confirm') !== !!this.host.external) return refuse('Invalid launch for this review.')
         if (this.seat?.closed === null) return refuse('Finish the current meeting first.')
-        if (!this.host.external && (value.prompt.intent === 'deliver-pr'
+        if (value.retryOf !== undefined) {
+          if (this.reviewPrompt?.offset !== value.prompt.offset || this.reviewPrompt.intent !== value.prompt.intent
+            || value.prompt.offset !== this.consumed) return refuse('Retry in the original review turn.')
+        } else if (!this.host.external && (value.prompt.intent === 'deliver-pr'
           ? !this.plan || value.prompt.offset !== this.consumed : value.prompt.offset <= this.consumed)) {
           return refuse('Ask for a new review or complete the agreed delivery in its original turn.')
         }
@@ -260,6 +264,7 @@ export class WslMeeting implements WslRelayEndpoint {
       }
       const result = await this.host.prReviewers(value, () => this.live() && !signal.aborted, signal)
       if (result.ok && value.action === 'start') {
+        this.reviewPrompt = value.retryOf ? undefined : value.prompt
         this.consumed = value.prompt.offset
         this.plan = null
       }

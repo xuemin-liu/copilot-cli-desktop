@@ -506,6 +506,12 @@ test('a native delivery resumes from the voted plan in its own meeting wake', ()
   assert.equal(deliveryGrantMatches({ ...attempt, agreedPost: votedPlan.replace('"main"', '"release"') }), false)
   assert.equal(deliveryGrantMatches({ ...attempt, sessionId: SESSIONS['tab-c'] }), false)
   assert.equal(deliveryGrantMatches({ ...attempt, now: 2_000 }), false)
+  const review = { outcome: 'round-limit' as const, endedAt: 3_000, roundLimitRecordId: '41', blockingHead: 'a'.repeat(40) }
+  const retry = { ...attempt, now: 3_001, grant: { ...grant, review }, retryOf: '41' }
+  assert.ok(deliveryGrantMatches(retry))
+  assert.equal(deliveryGrantMatches({ ...retry, wake: null }), false)
+  assert.equal(deliveryGrantMatches({ ...retry, checkout: 'another' }), false)
+  assert.equal(deliveryGrantMatches({ ...retry, sessionId: SESSIONS['tab-c'] }), false)
 })
 
 test('a meeting opens with an id, waits for someone to join, and gives each session the meeting folder', () => {

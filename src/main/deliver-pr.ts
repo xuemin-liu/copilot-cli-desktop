@@ -1,4 +1,5 @@
 import type { MeetingDelivery } from './meeting.js'
+import type { TempReviewerGroup } from './pr-temp-reviewers.js'
 import { resolveTrustedForgeEndpoint, type ForgePullEvidenceSnapshot } from './pr-forge-evidence.js'
 
 export interface DeliveryTarget {
@@ -16,6 +17,25 @@ export interface DeliveryGrant {
   target: DeliveryTarget
   expiresAt: number
   agreedPost?: string
+  /** Once bound, the initial start (including WSL before-push) is spent. */
+  review?: Pick<TempReviewerGroup, 'endedAt' | 'outcome' | 'roundLimitRecordId' | 'blockingHead' | 'retryOf'>
+}
+
+export const DELIVERY_GRANT_MS = 2 * 60 * 60_000
+
+// A long first review may outlive its start grant. Keep its turn binding while it
+// runs, then allow only the linked continuation for two hours from handoff.
+export function deliveryExpiresAt(grant: DeliveryGrant): number {
+  const review = grant.review
+  if (!review) return grant.expiresAt
+  if (review.endedAt === null) return Infinity
+  return review.outcome === 'round-limit' && review.blockingHead && !review.retryOf
+    ? review.endedAt + DELIVERY_GRANT_MS : 0
+}
+
+export function deliveryStartAllowed(grant: DeliveryGrant, now: number, retryOf?: string): boolean {
+  if (!grant.review) return retryOf === undefined && now < grant.expiresAt
+  return grant.review.endedAt !== null && grant.review.roundLimitRecordId === retryOf && now < deliveryExpiresAt(grant)
 }
 
 export function isDeliverPrRequest(prompt: string | null): boolean {
@@ -46,6 +66,7 @@ export function readDeliveryTarget(post: string): DeliveryTarget | null {
 
 export function deliveryGrantMatches(options: {
   grant: DeliveryGrant
+  retryOf?: string | undefined
   sessionId: string | undefined
   profileId: string
   checkout: string
@@ -55,7 +76,7 @@ export function deliveryGrantMatches(options: {
 }): boolean {
   const { grant, sessionId, profileId, checkout, wake, agreedPost, now } = options
   const agreed = agreedPost === null ? null : readDeliveryTarget(agreedPost)
-  return grant.expiresAt > now && grant.sessionId === sessionId && grant.profileId === profileId && grant.checkout === checkout
+  return deliveryStartAllowed(grant, now, options.retryOf) && grant.sessionId === sessionId && grant.profileId === profileId && grant.checkout === checkout
     && wake?.meetingId === grant.meetingId && wake.kind === 'agreed'
     && agreed?.repository === grant.target.repository && agreed.base === grant.target.base && agreed.head === grant.target.head
 }
