@@ -62,6 +62,7 @@ export async function parseWslMeetingCommand(root: string, args: string[], text:
   if (command === 'pr-reviewers' && args[1] === '-Action') {
     const action = args[2]
     const params = args.slice(2)
+    if (action === 'before-push' && prompt && params.length === 1) return { command, action, prompt }
     if (action === 'start' && prompt) {
       const options = flags(params, ['-Pr', '-Head', '-Base'])
       return { command, action, pr: options.get('-Pr') ?? '', head: options.get('-Head') ?? '', base: options.get('-Base') ?? '', prompt }
