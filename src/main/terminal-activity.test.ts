@@ -209,6 +209,34 @@ test('a cursor-dependent erase before home cannot establish redraw coverage', as
   await expectState(screen, 'idle')
 })
 
+test('text between clear and home invalidates the clear even if the bounded screen looks blank', async t => {
+  const screen = new TerminalActivity('codex', normal, () => {})
+  t.after(() => screen.dispose())
+  screen.resize({ cols: 513, rows: 24 })
+  screen.output('\x1b[H\x1b[131G\x1b[90D')
+  screen.resize(normal)
+  const prompt = '\x1b[H\x1b[2;1H' + box('›', '? for shortcuts').join('\r\n') + '\x1b[3;3H'
+  // The real cursor is at column 41, so erasing columns 1–40 misses the progress row.
+  screen.output('\x1b[2J' + working + '\r\x1b[40X' + prompt)
+  await delay(150)
+  unavailable(screen)
+  screen.output('\x1b[2J\x1b[3J\x1b[?25l' + prompt)
+  await expectState(screen, 'idle')
+})
+
+test('a same-size return resets scroll margins before the first recovered turn', async t => {
+  for (const buffer of ['', '\x1b[?1049h']) {
+    const screen = new TerminalActivity('codex', normal, () => {})
+    t.after(() => screen.dispose())
+    screen.output(buffer + '\x1b[1;23r')
+    screen.resize({ cols: 513, rows: 24 })
+    screen.resize(normal)
+    screen.output(redraw + working + '\x1b[23;1H\r\n\x1b[2;1H' + box('›', '? for shortcuts').join('\r\n') + '\x1b[3;3H')
+    await expectState(screen, 'working')
+    assert.equal(screen.composer, null)
+  }
+})
+
 test('restoring an unsynchronized cursor invalidates coverage even after home', async t => {
   for (const [save, restore] of [['\x1b7', '\x1b8'], ['\x1b[s', '\x1b[u'], ['\x1b[?1048h', '\x1b[?1048l']] as const) {
     const screen = new TerminalActivity('codex', normal, () => {})
@@ -363,6 +391,18 @@ for (const resize of [false, true]) test('continuous writes cannot hide a submit
   try { await expectState(screen, 'working') } finally { streaming = false }
   screen.output(idle)
   await expectState(screen, 'idle')
+})
+
+test('a blank Enter after a local command preserves the composer, a recalled command still waits', async t => {
+  const idle = boxFrame(['❯'], '? for shortcuts')
+  const screen = await shownIn(t, 'claude', idle)
+  await expectState(screen, 'idle')
+  for (const input of ['/usage\r', '\r', '\x1b[A\r']) {
+    screen.input(input)
+    screen.output(idle)
+    await delay(150)
+    assert.deepEqual(screen.composer, input.startsWith('\x1b') ? null : { state: 'empty' })
+  }
 })
 
 test('pre-Enter writes cannot confirm a local command and queue overflow remains terminal', async t => {

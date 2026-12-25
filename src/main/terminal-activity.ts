@@ -197,6 +197,19 @@ function markUnseen(term: headless.Terminal): void {
 
 type StopReason = 'closed' | 'output-overflow' | 'resize-overflow' | 'error'
 
+// The public parser API has no event for printable text. Observe the
+// pinned xterm 6.0.0 input handler, including repeated characters, without
+// scanning raw bytes (which can contain split escapes and string controls).
+function observePrint(term: headless.Terminal, printed: () => void): void {
+  type Input = { print(data: Uint32Array, start: number, end: number): void }
+  const input = (term as unknown as { _core: { _inputHandler: Input } })._core._inputHandler
+  const print = input.print.bind(input)
+  input.print = (data, start, end) => {
+    if (end > start) printed()
+    print(data, start, end)
+  }
+}
+
 /** A passive copy of a single PTY. No scrollback, terminal replies or renderer
  * dependency. Writes are asynchronous, so resizes must join the same queue. */
 export class TerminalActivity {
@@ -206,6 +219,7 @@ export class TerminalActivity {
   private writing = false
   private disposed: StopReason | undefined
   private unsupported = false
+  private observingPrint = false
   private readonly stale = new Set<headless.IBuffer['type']>()
   private readonly staleCursor = new Set<headless.IBuffer['type']>()
   private redraw: 'waiting' | 'cleared' | 'homed' = 'waiting'
@@ -236,7 +250,7 @@ export class TerminalActivity {
       this.publish(null)
     })
     this.term.parser.registerCsiHandler({ final: 'J' }, params => {
-      if (params[0] === 2 && this.redraw === 'waiting' && this.awaitingRedraw && !this.unsupported) this.redraw = 'cleared'
+      if (params[0] === 2 && this.awaitingRedraw && !this.unsupported && this.redraw !== 'homed') this.redraw = 'cleared'
       return false
     })
     this.term.parser.registerCsiHandler({ final: 'H' }, params => {
@@ -245,7 +259,7 @@ export class TerminalActivity {
         try {
           // Until home, wrapping at the bounded width can leave the cursor
           // elsewhere. Only a full display erase is independent of it.
-          if (this.redraw !== 'cleared' || !this.blankScreen()) markUnseen(this.term)
+          if (this.redraw !== 'cleared') markUnseen(this.term)
           this.redraw = 'homed'
         } catch { this.dispose('error') }
       }
@@ -400,7 +414,8 @@ export class TerminalActivity {
       } else {
         // The old prompt can be echoed or repainted after Enter. Wait for
         // actual turn controls before trusting that same idle layout again.
-        const idle = this.value === 'idle' || (this.value === null && this.complete && classifyScreen(this.cli, this.logicalTail()) === 'idle')
+        const idle = this.value === 'idle' || (this.value === null && (!this.submitted || this.typed?.trim() !== '')
+          && this.complete && classifyScreen(this.cli, this.logicalTail()) === 'idle')
         if (idle || (this.value === null && this.draft) || this.awaitingRedraw) {
           const command = local || LOCAL_COMMANDS.has(this.typed?.trim() ?? '')
           // An earlier Enter still waiting for its turn is not explained by this command.
@@ -457,14 +472,6 @@ export class TerminalActivity {
     this.publish(null)
   }
 
-  private blankScreen(): boolean {
-    const buffer = this.term.buffer.active
-    for (let i = 0; i < this.term.rows; i++) {
-      if (buffer.getLine(buffer.baseY + i)?.translateToString(true) !== '') return false
-    }
-    return true
-  }
-
   private fullyRedrawn(): boolean {
     if (this.redraw !== 'homed' || this.pendingResizes) return false
     const buffer = this.term.buffer.active
@@ -484,6 +491,21 @@ export class TerminalActivity {
           // the newest queued resize can start a fresh observation.
           this.pendingResizes--
           if (validSize(next)) {
+            if (this.unsupported && !this.pendingResizes) {
+              // xterm resets both buffers' scroll margins on a real resize.
+              // Returning to the retained dimensions would otherwise skip it.
+              if (this.term.cols === next.cols && this.term.rows === next.rows) {
+                this.term.resize(next.cols, next.rows === 1 ? 2 : next.rows - 1)
+              }
+              if (!this.observingPrint) {
+                observePrint(this.term, () => {
+                  // An erase after printing at an unsynchronized cursor can
+                  // leave just the bounded copy blank. Require another clear.
+                  if (this.redraw === 'cleared') this.redraw = 'waiting'
+                })
+                this.observingPrint = true
+              }
+            }
             this.term.resize(next.cols, next.rows)
             if (!this.pendingResizes && this.awaitingRedraw) {
               this.unsupported = false
