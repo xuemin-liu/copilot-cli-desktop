@@ -2098,9 +2098,6 @@ button:disabled {
 .git-message { margin: 8px 10px 0; padding: 7px 9px; border-radius: 6px; background: #151a24; color: #c8d3e3; line-height: 1.45; overflow-wrap: anywhere; }
 .git-message-error { background: #3a1c28; color: #ffb3bb; }
 .git-message-info { background: #1b293d; color: #c4d2e3; }
-.git-unsent { margin: 6px 10px 0; color: #c8d3e3; }
-.git-unsent > div { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.git-unsent textarea { display: block; box-sizing: border-box; width: 100%; margin-top: 4px; resize: vertical; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 11px; }
 .git-note { margin: 6px 10px 0; color: #929baa; font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
 
 .git-repo-switch { display: flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; margin-right: auto; padding: 3px 8px; }
@@ -2648,6 +2645,7 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .imported-context-actions button { padding:5px 9px; font-size:12px; }
 .imported-context p { margin:6px 0; color:#c6d4eb; }
 .imported-context pre { max-height:5.6em; overflow:auto; margin:0; padding:6px 8px; border-radius:5px; background:#0d1118; white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.4; user-select:text; }
+.unsent-input textarea { display:block; box-sizing:border-box; width:100%; padding:6px 8px; border:1px solid #364b70; border-radius:5px; background:#0d1118; color:#c6d4eb; resize:vertical; font-family:Consolas, 'Cascadia Mono', monospace; font-size:11px; }
 .imported-context [role="alert"] { color:#ffb1ac; }
 .session-transfer { padding:12px; overflow:auto; overflow-wrap:anywhere; }
 .session-transfer h3, .session-transfer p { margin:0 0 10px; }

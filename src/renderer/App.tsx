@@ -8,6 +8,7 @@ import { Sidebar } from './components/Sidebar.js'
 import { SessionArrowIcon } from './components/Icons.js'
 import { SessionWorkspace } from './components/SessionWorkspace.js'
 import { ImportedSessions } from './components/ImportedContext.js'
+import { UnsentInputs } from './components/UnsentInput.js'
 import { SessionTransferPanel } from './components/SessionTransferPanel.js'
 import type { SessionTransfer } from '../main/session-transfer-format.js'
 import { SessionWindow } from './components/SessionWindow.js'
@@ -1106,7 +1107,7 @@ export function App(): JSX.Element {
         onOpenHistory={openHistory}
         onConnectRemote={() => setInputDialog({ kind: 'remote', value: '', pending: false, error: null })}
       />
-      <ImportedSessions desktop={state} reveal={revealImport}>
+      <ImportedSessions desktop={state} reveal={revealImport}><UnsentInputs tabs={state.tabs}>
       <main className="main-content">
         {state.resolution?.version === null && !activeProfile?.wsl && (
           <DiagnosticsView
@@ -1379,7 +1380,7 @@ export function App(): JSX.Element {
         </div>
       )}
       {fileTarget && <WslFiles target={fileTarget} close={() => setFileTarget(null)} />}
-      </ImportedSessions>
+      </UnsentInputs></ImportedSessions>
     </div>
   )
 }

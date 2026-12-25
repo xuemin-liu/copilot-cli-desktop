@@ -2,8 +2,9 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { GitDiffView, createNoteDrafts, diffChangeSignature, diffCommentKey, diffLineKind, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
-import { GitMarkedBar, GitPanel, RepoRow, UnsentText, acquireGitProjectSubscription, applyGitNoteAskOutcome, applyGitNotesRequestOutcome, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
+import { GitMarkedBar, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, applyGitNotesRequestOutcome, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
 import { GitRepoOverview, groupOverviewRepos, overviewBranchLabel, overviewStatus } from '../renderer/components/GitRepoOverview.js'
+import { UnsentText } from '../renderer/components/UnsentInput.js'
 import type { GitMarkedBarProps, GitPanelIpcClient } from '../renderer/components/GitPanel.js'
 import { deliverBrowserPrompt } from '../renderer/components/BrowserPanel.js'
 import { markedEntries, nextMarks } from '../renderer/git-marks.js'
@@ -1212,8 +1213,9 @@ test('Add notes pastes only when nothing was typed and the panel still shows the
       isSame: () => same,
       paste: async prompt => { log.push('paste:' + prompt); return pasted },
       clearCursor: () => { log.push('clear') },
-      setNotice: (message, unsent) => { log.push('notice:' + message, ...(unsent ? ['unsent:' + unsent] : [])) },
-      setError: (message, unsent) => { log.push('error:' + message, ...(unsent ? ['unsent:' + unsent] : [])) },
+      setNotice: message => { log.push('notice:' + message) },
+      setError: message => { log.push('error:' + message) },
+      showUnsent: text => { log.push('unsent:' + text) },
     })
     return log
   }
@@ -1224,9 +1226,12 @@ test('Add notes pastes only when nothing was typed and the panel still shows the
   assert.equal(landed.length, 2)
   assert.match(landed[1]!, /^notice:.*Check the terminal and press Enter to send it\.$/)
   const long = 'x'.repeat(5_000) + ' my words'
-  assert.equal((await run({ result: 'pasted', typed: long }))[2], 'unsent:' + long)
-  assert.equal((await run({ result: 'changed', typed: long }))[1], 'unsent:' + long)
-  assert.ok(renderToStaticMarkup(<UnsentText text={long} />).includes(long + '</textarea>'), 'all of it can be copied')
+  for (const result of ['pasted', 'changed'] as const) {
+    const log = await run({ result, typed: long })
+    assert.equal(log[0], 'unsent:' + long)
+    assert.match(log.at(-1)!, /not sent; it is shown above the terminal\.$/)
+  }
+  assert.ok(renderToStaticMarkup(<UnsentText text={long} dismiss={() => undefined} />).includes(long + '</textarea>'), 'all of it can be copied')
   const changed = await run({ result: 'changed' })
   assert.equal(changed.length, 1)
   assert.match(changed[0]!, /^error:.*not submitted/)

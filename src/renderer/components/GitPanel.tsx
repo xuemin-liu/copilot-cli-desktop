@@ -1,6 +1,7 @@
 import { GitHistory, type HistoryNavigation } from './GitHistory.js'
 import { GitTurns } from './GitTurns.js'
 import { GitOutput } from './GitOutput.js'
+import { useShowUnsent } from './UnsentInput.js'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { JSX, KeyboardEvent } from 'react'
 import type { GitBranchView, GitDiffView as GitDiff, GitHeadCommitView, GitEntryView, GitOperationResult, GitProjectChange, GitProjectView, GitRepoStatusView, GitRepoSummary, GitWorktreeView } from '../../main/git-types.js'
@@ -93,7 +94,7 @@ type Tab = 'changes' | 'turns' | 'history' | 'branches'
 interface Selection { repoId: string; path: string; staged: boolean }
 interface RepoError { repoId: string; message: string }
 type FeedbackArea = 'sync' | 'files' | 'commit' | 'branch' | 'worktree' | 'diff' | 'trust'
-interface RepoFeedback { area: FeedbackArea; amendLost?: AmendLost; notice?: string; error?: string; warning?: string | undefined; output?: string; unsent?: string | undefined }
+interface RepoFeedback { area: FeedbackArea; amendLost?: AmendLost; notice?: string; error?: string; warning?: string | undefined; output?: string }
 type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'discard' | 'worktree' | GitSyncKind
 interface CommitAttempt {
   repoId: string
@@ -117,23 +118,11 @@ const writeArea: Record<WriteKind, FeedbackArea> = {
   commit: 'commit', branch: 'branch', worktree: 'worktree',
 }
 
-/** Keys held back while a request was open. This is the only copy, so all of it can be read and copied. */
-export function UnsentText({ text }: { text: string }): JSX.Element {
-  const [copied, setCopied] = useState('')
-  return <div className="git-unsent">
-    <div><span>What you typed meanwhile was not sent:</span>
-      <button type="button" onClick={() => void window.copilotDesktop.copyText(text).then(() => setCopied('Copied.'), () => setCopied('Could not copy. Select the text instead.'))}>Copy</button>
-      <span role="status">{copied}</span></div>
-    <textarea readOnly rows={3} aria-label="Text that was not sent" value={text} />
-  </div>
-}
-
 function GitFeedback({ feedback }: { feedback: RepoFeedback }): JSX.Element {
   return <div className="git-feedback" data-area={feedback.area}>
     {feedback.error && <p className="git-message git-message-error" role="alert">{feedback.error}</p>}
     {feedback.notice && <p className="git-message git-message-info" role="status">{feedback.notice}</p>}
     {feedback.warning && <p className="git-message git-message-warning" role="alert">{feedback.warning}</p>}
-    {feedback.unsent && <UnsentText key={feedback.unsent} text={feedback.unsent} />}
     {feedback.output && <GitOutput text={feedback.output} />}
   </div>
 }
@@ -249,14 +238,18 @@ export async function applyGitNotesRequestOutcome(
     isSame(): boolean
     paste(prompt: string): Promise<boolean>
     clearCursor(): void
-    /** `unsent` is text the person typed meanwhile, shown for copying. */
-    setNotice(message: string, unsent?: string): void
-    setError(message: string, unsent?: string): void
+    setNotice(message: string): void
+    setError(message: string): void
+    /** Show what the person typed meanwhile, also when this panel has moved or closed. */
+    showUnsent(text: string): void
   },
 ): Promise<void> {
   if (outcome.result === 'refused') { actions.setError(outcome.message); return }
+  const typed = (outcome.result === 'changed' || outcome.result === 'pasted') && outcome.typed
+  if (typed) actions.showUnsent(typed)
+  const unsent = typed ? ' What you typed meanwhile was not sent; it is shown above the terminal.' : ''
   if (outcome.result === 'changed') {
-    actions.setError(`The session or the open file changed, so the request for ${path} was not submitted. Check the prompt box of “${targetTitle}” for leftover text.`, outcome.typed)
+    actions.setError(`The session or the open file changed, so the request for ${path} was not submitted. Check the prompt box of “${targetTitle}” for leftover text.${unsent}`)
     return
   }
   if (outcome.result === 'paste') {
@@ -268,7 +261,7 @@ export async function applyGitNotesRequestOutcome(
   }
   actions.clearCursor()
   if (outcome.result === 'sent') actions.setNotice(`Asked “${targetTitle}” to add AI notes for ${path}. They will appear on this diff.`)
-  else actions.setNotice(`Added the request for ${path} to the prompt box of “${targetTitle}”, but could not confirm it there. Check the terminal and press Enter to send it.`, outcome.typed)
+  else actions.setNotice(`Added the request for ${path} to the prompt box of “${targetTitle}”, but could not confirm it there. Check the terminal and press Enter to send it.${unsent}`)
 }
 
 /** Apply a `desktop:git-notes-ask` outcome without ever double-pasting on `'pasted'` and always clearing stale cursor selection. */
@@ -980,6 +973,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const [focusReload, setFocusReload] = useState(0)
   const wslRepos = wsl ? view?.repos : undefined
   const stateKeys = useMemo(() => wslRepos && gitPanelStateKeys(profileId, wslRepos), [profileId, wslRepos])
+  const showUnsent = useShowUnsent()
   const [feedbackByRepo, setFeedbackByRepo] = useState<ReadonlyMap<string, RepoFeedback>>(() => new Map())
   const updateFeedback = useCallback((repoId: string, feedback: RepoFeedback): void => {
     // Capture the mapping of the initiating render, including for writes that settle while hidden.
@@ -1405,8 +1399,9 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
         isSame: () => currentNotesScope.current === notesScope,
         paste: prompt => pasteContext(targetId, prompt, 'diff'),
         clearCursor: () => setCursor(current => current?.id === cursorId ? null : current),
-        setNotice: (notice, unsent) => updateFeedback(owner.id, { area: 'diff', notice, unsent }),
-        setError: (error, unsent) => updateFeedback(owner.id, { area: 'diff', error, unsent }),
+        setNotice: notice => updateFeedback(owner.id, { area: 'diff', notice }),
+        setError: error => updateFeedback(owner.id, { area: 'diff', error }),
+        showUnsent: text => showUnsent?.(targetId, text),
       }))
       .catch((cause: unknown) => reportActionError(cause, owner, 'diff'))
       .finally(() => setRequestingNotes(false))
@@ -1752,7 +1747,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     setSelection({ repoId: stateKey, path: entry.path, staged })
     setMarks(current => ({ repoId: stateKey, ...nextMarks(current?.repoId === stateKey ? current : null,
       staged ? 'staged' : 'working', entry.path, list, mode) }))
-    if (feedback?.area === 'diff' && !feedback.unsent) updateFeedback(repoId, { area: 'diff' })
+    if (feedback?.area === 'diff') updateFeedback(repoId, { area: 'diff' })
   }
   // Two or more selected files on one side: the bar acts on them, and so does a row's own button when that row is one of them.
   const query = pathFilter.trim().toLowerCase()
