@@ -154,6 +154,12 @@ handle, only input/output/resize events.
   including when closing a tab brings another forward. Background output never moves a session up.
   Unvisited tabs come last. Reloading the window resets the order. Popped-out tabs and hidden reviewers are excluded.
   Tool terminals and embedded web pages keep their own keys.
+- **Reopen last closed session** in the sidebar **⋯** menu or **File** restores the last CLI conversation you
+  closed. Press **Ctrl+Shift+T** (**Cmd+Shift+T** on macOS) again to step back through up to 20 closes across
+  workspaces. In **Settings → General**, choose **Shift+J** with the same modifier or turn the shortcut off.
+  Use the menu when a terminal, browser or workspace tool has focus. Desktop focuses an already open conversation.
+  For WSL, check the distribution and folder, then choose **Resume** to connect. If the original conversation or
+  worktree is unavailable, check **Sessions**. Reopening never recreates a worktree or resends a draft.
 - **Session history** (◷ in the sidebar, or Ctrl+Shift+H) lists the sessions Copilot has stored, newest first, by their
   first and latest prompt, project, branch and last use, with a search box. Opening one shows its tab when it is open, or
   resumes it in a new tab in its project (or that project's worktree), adding the project when it is not open yet.

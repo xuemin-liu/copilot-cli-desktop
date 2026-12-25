@@ -581,6 +581,7 @@ test('a failed preference save restores the values it changed but not a newer ch
     allowAntigravityAutoUpdate: config.allowAntigravityAutoUpdate,
     autoUpdateCodex: config.autoUpdateCodex,
     globalShortcutEnabled: config.globalShortcutEnabled,
+    reopenShortcut: config.reopenShortcut,
     browserProfile: config.browserProfile,
     browserOverrides: config.browserOverrides,
     worktreeTimeoutMinutes: config.worktreeTimeoutMinutes,

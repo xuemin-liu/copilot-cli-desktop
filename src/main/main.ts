@@ -281,11 +281,11 @@ import { buildOtherCliLaunchArgs, conversationProcessArgs, helpListsFlag, incomp
 import { codexSideChatRootArgs, forkCodexThread } from './codex-side-chat.js'
 import { supportsSessionFork, isForkSessionId } from './copilot-rpc.js'
 import {
-  catalogNativeKey, isCatalogTab, normalizeCatalogId, normalizeSessionSummary, pageDesktopSessions,
+  catalogNativeKey, closeBinding, type CloseIntent, type RecentClose, isCatalogTab, normalizeCatalogId, normalizeSessionSummary, pageDesktopSessions,
   readDesktopSessionArchive, readDesktopSessionQuery, recordDesktopSessionClose,
   type ClosedDesktopSession, type DesktopSessionArchive, type DesktopSessionRow, type DesktopSessionsPage,
 } from './desktop-session-catalog.js'
-import { readRestoredTabs, workspaceRoomProblem } from './desktop-config.js'
+import { isReopenShortcut, readRestoredTabs, workspaceRoomProblem } from './desktop-config.js'
 import { copilotSessionRoot, forkSessionSnapshot } from './session-fork.js'
 import { readSessionStart, worktreeNameFor } from './session-store-discovery.js'
 import { listStoredSessions, readStoredSession, storedSessionCwd, type SessionCatalogCache, type StoredSession } from './session-catalog.js'
@@ -2902,6 +2902,7 @@ function snapshot(windowSessionId?: string, windowData = sessionWindowData()): D
     profiles: state.profiles.map((profile) => ({ ...profile, tabs: profile.tabs.map((tab) => ({ ...tab })) })),
     ...sessionWindowChatState(windowSessionId ?? mainChatOwnerTabId(), windowData),
     recentLogs: [...state.recentLogs],
+    reopenShortcut: desktopConfig.reopenShortcut,
     newSessionPrivateOverrides: desktopConfig.browserOverrides === 'private',
     // The strip's history leaves out closed meetings the person removed; other readers use meetingViews() itself.
     meetings: stripRetention.meetings(meetingViews()),
@@ -4082,6 +4083,8 @@ async function refreshWslWorktreeBranches(): Promise<void> {
   } finally { readingWslBranches = false }
 }
 
+const startedSessions = new WeakSet<PtySession>()
+
 /** Wires a session's lifecycle events to tab state for the given tab id.
  * Shared by session creation and restart, since a restarted tab keeps its
  * id but is backed by a brand-new `PtySession` instance. */
@@ -4189,6 +4192,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
     observe(applySessionCwd(id, session, cwd, generation), 'Could not inspect the session folder')
   })
   session.on('status', (status) => {
+    if (status === 'running' || status === 'approval-needed') startedSessions.add(session)
     const pidBeforeStatus = managedTabs.get(id)?.session === session ? session.processId : null
     if (status === 'approval-needed') promptDrafts.get(id)?.suppressContext()
     tabsState = setTabStatus(tabsState, id, status)
@@ -6411,6 +6415,8 @@ const scheduledTabs = new WeakMap<PtySession, string>()
 
 // The config reader caps each project's list separately from the limit on live sessions.
 // Check before preparation and again immediately before creating a persistent tab.
+class SessionCapacityError extends Error {}
+
 function assertSavedTabCapacity(profileId: string): void {
   const profile = desktopConfig.profiles.find(p => p.id === profileId)
   if (!profile) return
@@ -6418,7 +6424,7 @@ function assertSavedTabCapacity(profileId: string): void {
   if (!pending) return
   const live = tabsState.tabs.filter(tab => tab.workspaceProfileId === profileId && !tab.remote && !tab.reviewer && !tab.tempReviewer)
   if (pending + live.length >= MAX_MAX_SESSION_TABS) {
-    throw new Error(`This workspace already has ${MAX_MAX_SESSION_TABS} saved tabs. Close a tab in this workspace before opening another.`)
+    throw new SessionCapacityError(`This workspace already has ${MAX_MAX_SESSION_TABS} saved tabs. Close a tab in this workspace before opening another.`)
   }
 }
 
@@ -12278,7 +12284,40 @@ interface WorktreeClose {
 }
 const worktreeCloses = new Map<string, WorktreeClose>()
 
+// Close commands keep their own per-tab queues (including early checkout cancellation).
+// Reopen waits only for explicit closes requested before it, never for its own rollback.
+let closeSequence = 0
+const explicitCloses = new Set<Promise<DesktopState>>()
+let reopenQueue = Promise.resolve()
+const provisionalCatalogTabs = new Set<string>()
+
+function currentCloseSequence(): number {
+  return Math.max(closeSequence, desktopSessionArchive().recentCloses?.[0]?.sequence ?? 0)
+}
+
+// Match Sidebar's regularTabs before grouping. Every visible tab can anchor
+// a position, even when it is not itself eligible for the close history.
+function sidebarOrder(tabs: DesktopSessionTab[]): DesktopSessionTab[] {
+  return tabs.filter(tab => !tab.tempReviewer)
+}
+
+function closeByUser(tabId: string, options: SessionCloseOptions = {}): Promise<DesktopState> {
+  const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+  if (!tab || !isCatalogTab(tab, knownReviewerSessionIds)) return closeSessionTab(tabId, options)
+  try { closeSequence = currentCloseSequence() + 1 }
+  catch { return closeSessionTab(tabId, options) } // An unreadable archive must not prevent closing.
+  const siblings = sidebarOrder(tabsState.tabs)
+  const position = siblings.indexOf(tab)
+  const following = siblings.slice(position + 1).map(desktopCatalogId)
+  const result = closeSessionTab(tabId, { ...options, intent: { sequence: closeSequence, position, following } })
+  explicitCloses.add(result)
+  const settled = () => explicitCloses.delete(result)
+  void result.then(settled, settled)
+  return result
+}
+
 interface SessionCloseOptions {
+  intent?: CloseIntent
   /** Discard a temporary tab without archiving it. Return a saved tab to the pending list on removal. */
   failedCatalogResume?: true | RestoredTab
   summaryToken?: string
@@ -12394,7 +12433,7 @@ async function queueSessionClose(tabId: string, options: SessionCloseOptions, ea
       }
       // Read before the tab is dropped: its worktree is cleaned up once it is gone.
       const closing = tabsState.tabs.find((tab) => tab.id === tabId)
-      const catalogClose = !options.failedCatalogResume && closing && isCatalogTab(closing, knownReviewerSessionIds)
+      const catalogClose = !options.failedCatalogResume && !provisionalCatalogTabs.has(tabId) && closing && isCatalogTab(closing, knownReviewerSessionIds)
         ? await closedCatalogSession(closing, managed?.session.lastSessionId ?? closing.lastSessionId, managed?.session.sessionCwd, copilotRoot)
         : null
       const reportBrowserError = (message: string): void => { void writeAppLog(message).catch(() => {}) }
@@ -12415,10 +12454,13 @@ async function queueSessionClose(tabId: string, options: SessionCloseOptions, ea
       catch (error) { reportBrowserError(`Failed to remove browser helper for ${tabId}: ${String(error)}`) }
       let summarySaveFailed = false
       if (catalogClose) {
+        // A nonzero exit can end a long-running conversation. Exclude only a launch that never ran.
+        const eligible = closingBeforeStop?.status === 'dormant' || (managed && startedSessions.has(managed.session))
+        const intent = eligible && !catalogClose.tab.unverifiedDiscovery ? options.intent : undefined
         const confirmed = previewMatches && catalogClose.id === preview.catalogId && closedNativeKey(catalogClose) === preview.nativeKey
         if (confirmed) {
           try {
-            await saveClosedSessionPreview(catalogClose, preview)
+            await saveClosedSessionPreview(catalogClose, preview, intent)
           } catch (error) {
             summarySaveFailed = true
             void writeAppLog(`Could not save the close summary: ${String(error)}`).catch(() => {})
@@ -12426,7 +12468,7 @@ async function queueSessionClose(tabId: string, options: SessionCloseOptions, ea
         }
         if (!confirmed || summarySaveFailed) {
           try {
-            await saveClosedSessionArchive(catalogClose, tabId)
+            await saveClosedSessionArchive(catalogClose, tabId, intent)
           } catch (error) {
             void writeAppLog(`Could not save the closed session record: ${String(error)}`).catch(() => {})
           }
@@ -12553,7 +12595,12 @@ function cleanUpSessionWorktree(tab: DesktopSessionTab): void {
       log(`Kept the worktree of a closed session; it changed while it was being checked: ${folder}`)
       return
     }
-    const { branchDeleted } = await withLocalGitWorktreeLock(runner, current.mainPath, () => removeDesktopWorktree(current, runGit, { trash: (path) => shell.trashItem(path) }))
+    const removed = await withSessionWorktree(folder, () => withLocalGitWorktreeLock(runner, current.mainPath, async () => {
+      if (shuttingDown() || await openTabUsesFolder(folder)) return null
+      return removeDesktopWorktree(current, runGit, { trash: (path) => shell.trashItem(path) })
+    }))
+    if (!removed) return
+    const { branchDeleted } = removed
     log(`Removed the worktree of a closed session${branchDeleted ? ' and its branch' : ''}: ${current.path}`)
   }).catch((error: unknown) => {
     log(`Could not remove the worktree of a closed session (${folder}): ${String(error)}`)
@@ -12561,6 +12608,19 @@ function cleanUpSessionWorktree(tab: DesktopSessionTab): void {
     try { showNotification('Worktree cleanup failed', `${error instanceof Error ? error.message : ''}\n${folder}`.trim()) }
     catch (notifyError) { log(`Could not show a notification: ${String(notifyError)}`) }
   })
+}
+
+// Serialize only the last removal check and the launch for this checkout. A cleanup
+// prompt can stay open indefinitely without blocking a reopen or another checkout.
+const worktreeOperations = new Map<string, Promise<void>>()
+async function withSessionWorktree<T>(folder: string, operation: () => Promise<T>): Promise<T> {
+  const path = await realPathNative(folder).catch(() => folder)
+  const key = [...worktreeOperations.keys()].find(other => samePath(other, path)) ?? path
+  const result = (worktreeOperations.get(key) ?? Promise.resolve()).then(operation)
+  const done = result.then(() => {}, () => {})
+  worktreeOperations.set(key, done)
+  try { return await result }
+  finally { if (worktreeOperations.get(key) === done) worktreeOperations.delete(key) }
 }
 
 interface WslCatalogLaunch {
@@ -13752,13 +13812,13 @@ async function prepareCloseSummary(sender: CloseSummarySender, tabId: string, re
   }
 }
 
-async function saveClosedSessionPreview(row: ClosedDesktopSession, request: CloseSummaryReady): Promise<void> {
+async function saveClosedSessionPreview(row: ClosedDesktopSession, request: CloseSummaryReady, intent?: CloseIntent): Promise<void> {
   let fallback: DesktopSessionArchive | undefined
   let updated: ReturnType<typeof editDesktopSessionArchive> | undefined
   await persistConfig(() => {
     if (configWritesBlocked) throw new Error('Desktop settings are read-only until configuration recovery is complete.')
     const archive = editDesktopSessionArchive()
-    recordDesktopSessionClose(archive, row)
+    recordDesktopSessionClose(archive, row, intent)
     fallback = { ...archive, summaries: { ...archive.summaries } }
     if (summaryNoteRevisions.get(request.nativeKey) === request.noteRevision
       && summaryNoteRevisions.get(row.id) === request.catalogNoteRevision) archive.summaries[row.id] = request.preview.text
@@ -13772,10 +13832,10 @@ async function saveClosedSessionPreview(row: ClosedDesktopSession, request: Clos
 }
 
 // Closing a live process must still remove the tab in memory during recovery.
-async function saveClosedSessionArchive(row: ClosedDesktopSession, tabId: string): Promise<void> {
+async function saveClosedSessionArchive(row: ClosedDesktopSession, tabId: string, intent?: CloseIntent): Promise<void> {
   await persistConfig(() => {
     const archive = editDesktopSessionArchive()
-    recordDesktopSessionClose(archive, row)
+    recordDesktopSessionClose(archive, row, intent)
     desktopConfig.sessionArchive = archive
     tabsState = closeTab(tabsState, tabId)
     writeProfileTabsIntoConfig()
@@ -14342,16 +14402,16 @@ async function saveDesktopSessionSummary(id: string, input: unknown): Promise<vo
   })
 }
 
-async function openExistingCatalogSession(entry: OpenCatalogSession): Promise<DesktopState> {
+async function openExistingCatalogSession(entry: OpenCatalogSession, recent?: RecentClose): Promise<DesktopState> {
   if (entry.kind === 'live') return activateSessionTab(entry.tab.id)
   await pendingProfileRestores.get(entry.profile.id)
-  const current = openCatalogSessions().find(row => row.id === entry.id)
+  const current = recent ? recentTarget(recent).open : openCatalogSessions().find(row => row.id === entry.id)
   if (!current) throw new Error('That session is no longer in the list.')
   if (current.kind === 'live') return activateSessionTab(current.tab.id)
   if (isAmbiguousUnboundReviewerTabForProfile(localFolder(current.profile), current.tab, copilotSessionRoot(process.env))) {
     throw new Error('This saved tab may be a legacy reviewer session.')
   }
-  if (regularTabCount(tabsState) >= MAX_MAX_SESSION_TABS) throw new Error('Close a session tab to open this saved session.')
+  if (regularTabCount(tabsState) >= MAX_MAX_SESSION_TABS) throw new SessionCapacityError('Close a session tab to open this saved session.')
   const remaining = coldCatalogTabs(current.profile).filter(tab => tab !== current.tab)
   const tabId = addDormantSessionTab(current.profile, current.tab, false)
   if (remaining.length) unrestoredProfileTabs.set(current.profile.id, remaining)
@@ -14390,11 +14450,105 @@ async function requireCatalogFolder(profile: WorkspaceProfile, workspacePath: st
   if (!isSameOrInside(realCwd, realRoot)) throw new Error('The original working folder is outside this workspace.')
 }
 
+function recentTarget(recent: RecentClose) {
+  const archive = desktopSessionArchive()
+  const row = archive.closed.find(item => item.id === recent.id)
+  if (!row || closeBinding(row) !== recent.binding || !archive.recentCloses?.some(item =>
+    item.id === recent.id && item.sequence === recent.sequence && item.binding === recent.binding)) {
+    throw new Error('The closed session changed or is no longer saved.')
+  }
+  const profile = catalogWorkspace(row)
+  if (!profile || (row.wsl && profile.wsl?.name !== row.wsl.name)) throw new Error('The original workspace is unavailable.')
+  const native = closedNativeKey(row)
+  if (!native || !isForkSessionId(row.tab.lastSessionId) || row.tab.unverifiedDiscovery ||
+    archive.closed.some(other => other !== row && closedNativeKey(other) === native)) {
+    throw new Error('The saved conversation cannot be verified.')
+  }
+  const matches = openCatalogSessions().filter(entry => entry.id === row.id || openNativeKey(entry) === native)
+  const open = matches[0]
+  if (matches.length > 1 || (open && (openNativeKey(open) !== native || open.profile !== profile))) {
+    throw new Error('The conversation is ambiguous or already open in another workspace.')
+  }
+  if (open) {
+    const worktree = open.tab.launchWorktreePath ?? (open.kind === 'live' ? open.tab.worktree?.path : undefined)
+    const original = row.tab.launchWorktreePath
+    if (open.tab.invalidWslWorktree || open.tab.wslWorktree?.path !== row.tab.wslWorktree?.path ||
+      (worktree && original ? !samePath(worktree, original) : worktree !== original) ||
+      (open.tab.launchWorktree && !worktree)) throw new Error('The open session uses a different worktree.')
+  }
+  return { row, native, open, profile }
+}
+
+function restoreClosePosition(tabId: string, recent?: RecentClose): void {
+  if (!recent) return
+  const tab = tabsState.tabs.find(item => item.id === tabId)!
+  const tabs = tabsState.tabs.filter(item => item !== tab)
+  const siblings = sidebarOrder(tabs)
+  const next = siblings.find(other => other.catalogId && recent.following?.includes(other.catalogId)) ?? siblings[recent.position]
+  if (!next) return
+  tabs.splice(tabs.indexOf(next), 0, tab)
+  tabsState = { ...tabsState, tabs }
+}
+
+async function reopenRecent(recent: RecentClose): Promise<boolean> {
+  const { row, open, native, profile } = recentTarget(recent)
+  // A Sessions launch may have published its tab while the PTY is still starting.
+  // Let that operation finish or roll back before treating the tab as open.
+  const pendingOpen = () => pendingCatalogOpens.get(native) ?? pendingCatalogOpens.get(row.id)
+  if (row.wsl && open?.kind !== 'live' && !pendingOpen()) {
+    const owner = mainWindow
+    if (!owner || owner.isDestroyed()) return false
+    const answer = await dialog.showMessageBox(owner, {
+      type: 'question', title: 'Reopen last closed session', message: row.tab.title,
+      detail: [sessionCliLabel(row.tab.cli ?? 'copilot'), profile.name, row.wsl.name, row.cwd,
+        '', 'Resume will connect to WSL and verify the original conversation.'].join('\n'),
+      buttons: ['Resume', 'Cancel'], defaultId: 1, cancelId: 1, noLink: true,
+    })
+    if (answer.response !== 0 || owner.isDestroyed() || owner !== mainWindow || shuttingDown()) return false
+  }
+  const pending = pendingOpen()
+  if (pending) await pending
+  const current = recentTarget(recent)
+  if (current.open?.kind === 'live') activateSessionTab(current.open.tab.id)
+  else if (pending) throw new Error('The requested session did not finish opening.')
+  else await openDesktopCatalogSession(row.id, recent)
+  return true
+}
+
+async function reopenThrough(cutoff: number): Promise<void> {
+  if (shuttingDown()) throw new Error('Desktop is closing.')
+  const recent = desktopSessionArchive().recentCloses?.find(item => item.sequence <= cutoff)
+  if (!recent) throw new Error('No recently closed CLI session to reopen. Find earlier conversations in Sessions.')
+  let consume = true
+  try {
+    consume = await reopenRecent(recent)
+  } catch (error) {
+    if (error instanceof SessionCapacityError || shuttingDown()) consume = false
+    throw new Error((error instanceof Error ? error.message : String(error)) + ' Check the original workspace and retry from Sessions.')
+  } finally {
+    // Another close may have replaced this same identity while the launch was pending.
+    if (consume) await persistConfig(() => {
+      const archive = editDesktopSessionArchive()
+      archive.recentCloses = (archive.recentCloses ?? []).filter(item => item.sequence !== recent.sequence || item.id !== recent.id)
+      desktopConfig.sessionArchive = archive
+    }, undefined, 'memory')
+  }
+}
+
+function reopenLastClosedSession(): Promise<void> {
+  const cutoff = currentCloseSequence()
+  const ready = Promise.allSettled([...explicitCloses, reopenQueue])
+  const operation = ready.then(() => reopenThrough(cutoff))
+  reopenQueue = operation.catch(() => {})
+  return operation
+}
+
 async function resumeWslCatalogSession(id: string, profile: WorkspaceProfile, tab: RestoredTab | DesktopSessionTab,
-  native: string, location: WslLocation): Promise<DesktopState> {
+  native: string, location: WslLocation, recent?: RecentClose): Promise<DesktopState> {
   const launch: WslCatalogLaunch = { profile, native, location: { ...location }, cwd: tab.wslWorktree?.path ?? location.root }
   const resolve = () => {
     if (shuttingDown()) throw new Error('Desktop is closing.')
+    if (recent) recentTarget(recent)
     const matches = openCatalogSessions().filter(entry => entry.id === id || openNativeKey(entry) === native)
     const entry = matches[0]
     if (matches.length > 1 || (entry && openNativeKey(entry) !== native)) throw new Error('The saved conversation is ambiguous.')
@@ -14421,16 +14575,23 @@ async function resumeWslCatalogSession(id: string, profile: WorkspaceProfile, ta
     }
     if (entry?.kind === 'live') {
       const current = entry.tab
+      if (recent) return activateSessionTab(current.id)
       if (inputTransitionPending(current.id) || current.status === 'stopping') throw new Error('Wait for the session transition to finish.')
       if (['running', 'starting', 'approval-needed'].includes(current.status)) return activateSessionTab(current.id)
       await restartSessionTab(current.id, undefined, launch)
       return activateSessionTab(current.id)
     }
-    if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error('Close a session tab to resume this conversation.')
+    if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new SessionCapacityError('Close a session tab to resume this conversation.')
     if (!entry) assertSavedTabCapacity(profile.id)
     const saved = entry?.tab ?? desktopSessionArchive().closed.find(row => row.id === id)!.tab
     const remaining = coldCatalogTabs(profile).filter(candidate => candidate !== saved)
     const tabId = addDormantSessionTab(profile, { ...saved, catalogId: entry?.id ?? id }, false)
+    // A saved tab can be the only record of this conversation. If a user close
+    // wins the race with rollback, it must still archive that tab in Sessions.
+    if (!entry) {
+      restoreClosePosition(tabId, recent)
+      provisionalCatalogTabs.add(tabId)
+    }
     if (remaining.length) unrestoredProfileTabs.set(profile.id, remaining)
     else unrestoredProfileTabs.delete(profile.id)
     try {
@@ -14438,9 +14599,10 @@ async function resumeWslCatalogSession(id: string, profile: WorkspaceProfile, ta
     } catch (error) {
       await closeSessionTab(tabId, { failedCatalogResume: entry?.tab ?? true })
       throw error
-    }
+    } finally { provisionalCatalogTabs.delete(tabId) }
     return activateSessionTab(tabId)
   } catch (error) {
+    if (error instanceof SessionCapacityError) throw error
     throw new Error(`${error instanceof Error ? error.message : String(error)} Check ${location.name}, open the original WSL workspace to reconnect, then retry.`)
   } finally {
     pendingSessionCreations--
@@ -14448,7 +14610,7 @@ async function resumeWslCatalogSession(id: string, profile: WorkspaceProfile, ta
   }
 }
 
-function openDesktopCatalogSession(id: string): Promise<DesktopState> {
+function openDesktopCatalogSession(id: string, recent?: RecentClose): Promise<DesktopState> {
   const current = openCatalogSessions().find(row => row.id === id)
   const closed = current ? undefined : desktopSessionArchive().closed.find(row => row.id === id)
   if (!current && !closed) throw new Error('That session is no longer in the list.')
@@ -14460,7 +14622,7 @@ function openDesktopCatalogSession(id: string): Promise<DesktopState> {
     if (!native || !isForkSessionId(tab.lastSessionId) || tab.invalidWslWorktree) throw new Error('No valid saved Linux conversation or worktree.')
     const pending = pendingCatalogOpens.get(native) ?? pendingCatalogOpens.get(id)
     if (pending) return pending
-    const operation = resumeWslCatalogSession(id, profile, tab, native, profile.wsl)
+    const operation = resumeWslCatalogSession(id, profile, tab, native, profile.wsl, recent)
       .finally(() => { pendingCatalogOpens.delete(native); pendingCatalogOpens.delete(id) })
     pendingCatalogOpens.set(native, operation)
     pendingCatalogOpens.set(id, operation)
@@ -14471,18 +14633,21 @@ function openDesktopCatalogSession(id: string): Promise<DesktopState> {
   const key = current ? current.id : catalogNativeKey(closed!.tab) ?? id
   const pending = pendingCatalogOpens.get(key)
   if (pending) return pending
-  const operation = (current ? openExistingCatalogSession(current) : resumeClosedCatalogSession(closed!))
+  const launch = () => current ? openExistingCatalogSession(current, recent) : resumeClosedCatalogSession(closed!, recent)
+  const folder = closed?.tab.launchWorktreePath
+  const operation = (recent && folder ? withSessionWorktree(folder, launch) : launch())
     .finally(() => pendingCatalogOpens.delete(key))
   pendingCatalogOpens.set(key, operation)
   return operation
 }
 
-async function resumeClosedCatalogSession(row: ClosedDesktopSession): Promise<DesktopState> {
+async function resumeClosedCatalogSession(row: ClosedDesktopSession, recent?: RecentClose): Promise<DesktopState> {
   if (shuttingDown()) throw new Error('Desktop is closing.')
   const id = row.tab.lastSessionId
   if (!isForkSessionId(id) || knownReviewerSessionIds.has(id)) throw new Error('Desktop has no saved conversation ID.')
   const native = closedNativeKey(row)
   const opened = () => {
+    if (recent) return recentTarget(recent).open
     const matches = openCatalogSessions().filter(entry => entry.id === row.id || openNativeKey(entry) === native)
     if (matches.length > 1 || (matches[0] && openNativeKey(matches[0]) !== native)) {
       throw new Error('The saved conversation is ambiguous.')
@@ -14490,7 +14655,7 @@ async function resumeClosedCatalogSession(row: ClosedDesktopSession): Promise<De
     return matches[0]
   }
   const existing = opened()
-  if (existing) return openExistingCatalogSession(existing)
+  if (existing) return openExistingCatalogSession(existing, recent)
   const profile = catalogWorkspace(row)
   if (!profile || row.wsl) throw new Error('The original workspace is unavailable.')
   const cwd = row.cwd
@@ -14506,20 +14671,22 @@ async function resumeClosedCatalogSession(row: ClosedDesktopSession): Promise<De
   await requireCatalogConversation(cli, id, cwd)
   await pendingProfileRestores.get(profile.id)
   const nowOpen = opened()
-  if (nowOpen) return openExistingCatalogSession(nowOpen)
+  if (nowOpen) return openExistingCatalogSession(nowOpen, recent)
   if (shuttingDown() || catalogWorkspace(row) !== profile) throw new Error('The original workspace is unavailable.')
   if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) {
-    throw new Error(`Close a session tab first: no more than ${desktopConfig.maxSessionTabs} can be open.`)
+    throw new SessionCapacityError(`Close a session tab first: no more than ${desktopConfig.maxSessionTabs} can be open.`)
   }
   assertSavedTabCapacity(profile.id)
   const remaining = coldCatalogTabs(profile)
   const tabId = addDormantSessionTab(profile, { ...row.tab, catalogId: row.id }, false)
+  restoreClosePosition(tabId, recent)
+  provisionalCatalogTabs.add(tabId)
   if (remaining.length) unrestoredProfileTabs.set(profile.id, remaining)
   try { await restartSessionTab(tabId, { id, cwd, workspacePath: row.workspacePath }) }
   catch (error) {
     await closeSessionTab(tabId, { failedCatalogResume: true })
     throw error
-  }
+  } finally { provisionalCatalogTabs.delete(tabId) }
   return activateSessionTab(tabId)
 }
 
@@ -15433,7 +15600,7 @@ function installApplicationMenu(): void {
               return
             }
             const closeTarget = activeWorkspaceRegularTabId()
-            if (closeTarget) observe(closeSessionTab(closeTarget), 'Could not close session tab')
+            if (closeTarget) observe(closeByUser(closeTarget), 'Could not close session tab')
           },
         },
         {
@@ -15451,6 +15618,12 @@ function installApplicationMenu(): void {
           accelerator: 'CmdOrCtrl+Shift+R',
           enabled: !shuttingDown() && tabIsRestartable(menuTabId),
           click: () => menuTabId && observe(restartFromWindow(menuTabId), 'Could not restart session tab'),
+        },
+        {
+          label: 'Reopen Last Closed Session',
+          // A native accelerator would also fire inside a browser or a tool terminal.
+          enabled: !shuttingDown(),
+          click: () => requestReopenInMain(),
         },
         {
           label: 'Session History…',
@@ -15781,6 +15954,7 @@ function settingsPreferences(): DesktopPreferences {
     allowAntigravityAutoUpdate: desktopConfig.allowAntigravityAutoUpdate,
     autoUpdateCodex: desktopConfig.autoUpdateCodex,
     globalShortcutEnabled: desktopConfig.globalShortcutEnabled,
+    reopenShortcut: desktopConfig.reopenShortcut,
     browserProfile: desktopConfig.browserProfile,
     browserOverrides: desktopConfig.browserOverrides,
     worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
@@ -16624,7 +16798,7 @@ ipcMain.handle('desktop:close-tab', async (event, tabId: unknown, summaryToken: 
     throw new Error('Invalid session summary preview')
   }
   try {
-    return await closeSessionTab(tabId, {
+    return await closeByUser(tabId, {
       sender: event.sender,
       ...(typeof summaryToken === 'string' ? { summaryToken } : {}),
     })
@@ -16650,6 +16824,18 @@ ipcMain.handle('desktop:cancel-close-summary', (event, requestId: unknown) => {
 ipcMain.handle('desktop:list-session-history', (event) => {
   assertTrustedIpcSender(event)
   return listSessionHistory()
+})
+function requestReopenInMain(): void {
+  if (!mainWindow || mainWindow.isDestroyed() || shuttingDown()) return
+  restoreMainWindow()
+  mainWindow.webContents.send('desktop:reopen-session-request')
+}
+
+ipcMain.handle('desktop:reopen-session', event => {
+  assertTrustedIpcSender(event)
+  if (event.sender === mainWindow?.webContents) return reopenLastClosedSession()
+  if (multipleDocuments && sessionWindowId(event.sender)) return requestReopenInMain()
+  throw new Error('Sessions belong to the main window')
 })
 ipcMain.handle('desktop:list-desktop-sessions', (event, filter: unknown) => {
   assertTrustedIpcSender(event)
@@ -19229,6 +19415,7 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
     'allowAntigravityAutoUpdate',
     'autoUpdateCodex',
     'globalShortcutEnabled',
+    'reopenShortcut',
     'browserProfile',
     'browserOverrides',
     'worktreeTimeoutMinutes',
@@ -19264,6 +19451,7 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
     || ('allowClaudeAutoUpdate' in values && typeof values.allowClaudeAutoUpdate !== 'boolean')
     || ('allowAntigravityAutoUpdate' in values && typeof values.allowAntigravityAutoUpdate !== 'boolean')
     || ('autoUpdateCodex' in values && typeof values.autoUpdateCodex !== 'boolean')
+    || ('reopenShortcut' in values && !isReopenShortcut(values.reopenShortcut))
     || ('globalShortcutEnabled' in values && typeof values.globalShortcutEnabled !== 'boolean')
     || ('browserProfile' in values && !isBrowserProfileMode(values.browserProfile))
     || ('browserOverrides' in values && !isBrowserOverridesMode(values.browserOverrides))
@@ -19330,6 +19518,7 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
     if (typeof values.allowClaudeAutoUpdate === 'boolean') desktopConfig.allowClaudeAutoUpdate = values.allowClaudeAutoUpdate
     if (typeof values.allowAntigravityAutoUpdate === 'boolean') desktopConfig.allowAntigravityAutoUpdate = values.allowAntigravityAutoUpdate
     if (typeof values.autoUpdateCodex === 'boolean') desktopConfig.autoUpdateCodex = values.autoUpdateCodex
+    if (isReopenShortcut(values.reopenShortcut)) desktopConfig.reopenShortcut = values.reopenShortcut
     if (typeof values.globalShortcutEnabled === 'boolean') {
       desktopConfig.globalShortcutEnabled = values.globalShortcutEnabled
     }
@@ -19388,7 +19577,7 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
     broadcastSettingsPreferences()
   })
   broadcastSettingsPreferences()
-  if (overridesChanged) broadcastState()
+  if (overridesChanged || isReopenShortcut(values.reopenShortcut)) broadcastState()
   if (typeof values.multipleDocuments === 'boolean') await changeDocumentMode(values.multipleDocuments)
   if (maxTabsChanged) { syncWorkspaceState(); broadcastState(); refreshMenus() }
   if (desktopControlChanged) {
