@@ -591,7 +591,7 @@ test('SessionWorkspace strips right-panel/tool/pop-out controls from tempReviewe
       assert.doesNotMatch(local, /wsl-info-toggle/)
       assert.match(wsl, /bundled-skills-toggle/)
       assert.match(wsl, /Insert a bundled skill in WSL/)
-      assert.doesNotMatch(wsl, /or manage skill packs/)
+      assert.match(wsl, /or manage skill packs/)
       assert.match(local, /session-keep-going-toggle/)
       assert.match(wsl, /session-keep-going-toggle/)
       assert.doesNotMatch(toolbar({ ...host, wslDistro: 'Rocky10', sessionPermissionPreset: 'read-only' }, label), /session-keep-going-toggle/)

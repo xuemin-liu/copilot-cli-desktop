@@ -12,6 +12,7 @@ import { listWorkspaceFolder, workspaceFolderEntry } from './workspace-folder.js
 import { discoverRepos } from './git-discovery.js'
 import { registerGitIpc } from './git-ipc.js'
 import { GitService, type GitServiceOptions } from './git-service.js'
+import type { GitOperationResult } from './git-types.js'
 import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import { linuxClis, LinuxDiscoveries, linuxSession, nativeProgram, resolveCli } from './wsl-linux-session.js'
@@ -25,6 +26,7 @@ import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { rulePreflight } from './wsl-rule-preflight.js'
 import { readRuleWorktree } from './rule-checkout.js'
 import { importPersonalSkills, installedGuideHash, installWslSkills } from './wsl-skills.js'
+import { linuxPacks, linuxPlugins } from './wsl-extensions.js'
 import { readReviewRepo, reviewProblem } from './wsl-review-repo.js'
 import { LinuxReviewSeat, linuxReviewPin } from './wsl-linux-review.js'
 import { folderChanges } from './meeting-folder-changes.js'
@@ -305,11 +307,23 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       if (writes.has(folder)) throw new Error('Git is still working in this repository. Wait for it to finish and try again.')
       const controller = new AbortController()
       const write = { id, sender, repoId, controller, started: false }
+      const branchPreflightCancelled = () => channel === 'branch' && controller.signal.aborted && !write.started
       writes.set(folder, write)
       try {
         await verifyRoot()
         if (controller.signal.aborted || stopping) throw new Error('Cancelled.')
-        return await writeRequest.run(write, invoke)
+        const result = await writeRequest.run(write, invoke)
+        // Branch preflight can reject (config scan) or resolve a refusal (name or activity
+        // check). Preserve confirmation results and let a started Git command speak for itself.
+        if (branchPreflightCancelled()) {
+          const branch = result as GitOperationResult
+          if (!branch.ok && args[2] === 'create') throw new Error('Cancelled.')
+          if (!branch.ok && branch.reason !== 'cancelled') return { ...branch, reason: 'cancelled', message: 'Cancelled.' }
+        }
+        return result
+      } catch (error) {
+        if (branchPreflightCancelled()) throw new Error('Cancelled.')
+        throw error
       } finally {
         writes.delete(folder)
       }
@@ -346,6 +360,10 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       return linuxReviewPin(root, { runner: runtime.runner, trust: trustStore }, request.local)
     }
     case 'import-skills': return importPersonalSkills(request.skills, request.explicitOnly)
+    case 'packs':
+    case 'change-pack': return linuxPacks(request)
+    case 'plugins':
+    case 'change-plugin': return linuxPlugins(root, request)
     case 'review-revision': {
       const runtime = await gitRuntime()
       if (!runtime) return { problem: 'git' }
@@ -411,10 +429,13 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
 }
 
 let stopping = false
+const packWrites = new Set<Promise<unknown>>()
 async function stop(): Promise<void> {
   if (stopping) return
   stopping = true
   for (const write of writes.values()) write.controller.abort()
+  // Give receipt and file changes time to finish before the host's eight-second shutdown deadline.
+  if (packWrites.size) await Promise.race([Promise.allSettled(packWrites), new Promise(resolve => setTimeout(resolve, 6000))])
   await transferring?.catch(() => {})
   await attachments?.close().catch(() => {})
   await opening?.catch(() => {})
@@ -450,9 +471,12 @@ const reader = new FrameReader(({ id, request, publishResult, approvalResult, ch
     approvals.get(id)?.(typeof approvalResult === 'boolean' ? approvalResult : null)
     return
   }
-  void handle(request as WslRequest, id).then(result => send({ id, result })).catch(error => {
+  if (stopping) return
+  const work = handle(request as WslRequest, id)
+  if ((request as WslRequest).op === 'change-pack') packWrites.add(work)
+  void work.then(result => send({ id, result })).catch(error => {
     send({ id, error: (error instanceof Error ? error.message : 'WSL request failed.').slice(0, 2048) })
-  })
+  }).finally(() => packWrites.delete(work))
 })
 process.stdin.on('data', (chunk: Buffer) => { try { reader.push(chunk) } catch { void stop() } })
 process.stdin.on('end', stop).on('error', stop)

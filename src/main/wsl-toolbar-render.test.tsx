@@ -57,7 +57,7 @@ test('WSL toolbar help describes the controls for this CLI and window without of
       assert.match(html, /popover="auto"/)
       assert.equal(html.match(/<button\b/g)?.length, 1, label)
       const text = html.replace(/<[^>]*>/g, '')
-      assert.match(text, /Skills.*Unavailable in WSL.*Manage skill packs/)
+      assert.match(text, /Skills.*Manage skill packs.*Unavailable in WSL/)
       assert.match(text, /host-meeting.*review-meeting.*co-work.*To join.*K7QF.*Unavailable in WSL/)
       assert.equal(text.includes('COPILOT_DESKTOP_MEETING_HELPER'), cli !== 'copilot', label)
       if (cli === 'copilot') assert.match(text, /Keep going and scheduled prompts.*connected helper.*Unavailable in WSL/)

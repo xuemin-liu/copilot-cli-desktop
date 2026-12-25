@@ -216,9 +216,9 @@ export interface CopilotDesktopBridge {
   /** Put a bundled skill's invocation in the session's prompt box, never submitting it; or say why not. */
   /** `promptConfirmed`: the person saw the CLI's prompt showing, so a refusal that is `overridable` is set aside. */
   copyWslSkills(tabId: string): Promise<string | null>
-  skillPacks(tabId: string): Promise<SkillPackList>
-  previewSkillPack(tabId: string): Promise<SkillPackPreview | null>
-  changeSkillPack(tabId: string, action: 'install' | 'remove' | 'forget', token: string): Promise<boolean>
+  skillPacks(tabId: string): Promise<SkillPackList & { key: string }>
+  previewSkillPack(tabId: string, key: string): Promise<SkillPackPreview | null>
+  changeSkillPack(tabId: string, action: 'install' | 'remove' | 'forget', token: string, key: string): Promise<boolean>
   insertSkill(tabId: string, skill: PrWorkflowSkillName, promptConfirmed?: boolean): Promise<SkillInsertDecision>
   /** Give the session the task of resolving a pull in the repository, and claim the repository for it until it has finished.
    * Typed and sent when that is safe; otherwise `busy`, and the caller pastes it. */
@@ -405,6 +405,9 @@ export interface CopilotDesktopSettingsBridge {
   updateCopilot(): Promise<DesktopSettingsSnapshot>
   setCopilotAutoUpdate(enabled: boolean, channel: CopilotUpdateChannel): Promise<DesktopSettingsSnapshot>
   recheckCopilotCapabilities(): Promise<DesktopSettingsSnapshot>
+  linuxPlugins(id: string, key: string): Promise<import('../main/wsl-protocol.js').PluginList>
+  /** False when the person cancelled, otherwise the CLI's warning, which is empty when it had none. */
+  changeLinuxPlugin(id: string, key: string, target: string, action: 'install' | CopilotResourceAction, value: string): Promise<string | false>
   refreshCopilotResources(): Promise<DesktopSettingsSnapshot>
   mutateCopilotResource(action: CopilotResourceAction, kind: CopilotResourceKind, name: string): Promise<DesktopSettingsSnapshot>
   installCopilotPlugin(source: string): Promise<DesktopSettingsSnapshot>
