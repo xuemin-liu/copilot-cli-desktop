@@ -2559,6 +2559,15 @@ function workflowDestinationBlocked(sessionId:string|null):boolean {
   const deliveries=deliveryViews()
   return Boolean(deliveryError)||deliveries.some(d=>d.sessionId===sessionId&&['submitting','submitted','uncertain'].includes(d.state))
 }
+function taskHandoffBlocked(sessionId:string,projectId:string,linux:boolean):boolean {
+  if (workflowDestinationBlocked(sessionId)) return true
+  if (!linux) return false
+  // Also recognize pre-upgrade rows while their original conversation is open.
+  const tab=tabsState.tabs.find(t=>t.wslDistro && t.workspaceProfileId===projectId && t.lastSessionId===sessionId)
+  const recipient=tab && desktopRecipient(tab)
+  if (recipient && workflowDestinationBlocked(recipient)) return true
+  return !deliveryJournal || deliveryJournal.hasWslHandoff(projectId,sessionId)
+}
 function followupReady(grant:FollowupGrant):boolean {
   const task=workflowViews().find(task=>task.id===grant.taskId),tab=task?followupTab(task):null
   return Boolean(tab&&!automaticTurns.has(tab.id)&&!desktopSendTurns.has(tab.id)&&!desktopSendsStarting.has(tab.id)&&!meetingOutbox.inTurn(tab.id)&&!meetingOutbox.readyTabs().includes(tab.id)
@@ -7507,6 +7516,11 @@ async function startDesktopSend(request: DesktopSendRequest): Promise<'sent' | '
       const hooks = {
         beforePaste: () => {
           if (!ready() || !ok()) return false
+          if (relay) {
+            const tab=tabsState.tabs.find(t=>t.id===tabId)
+            if (!tab?.lastSessionId || desktopRecipient(tab)!==sessionId) return false
+            journal.bindWslTarget(sessionId,tab.workspaceProfileId,tab.lastSessionId)
+          }
           if (request.beforeBegin) {
             if (!request.beforeBegin()) return false
             scheduleBegun = true
@@ -7951,6 +7965,11 @@ async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Pro
     fresh: !!reconcile || !!badge || relay.awaitingRefresh })
   const current = tabsState.tabs.find(t => t.id === tabId)
   if (!current || promptRelay(current) !== relay || desktopSendTurns.get(tabId) !== run) return
+  if (!old && status && current.lastSessionId && deliveryJournal && !deliveryError) {
+    const recipient=desktopRecipient(current)
+    if (recipient && workflowDestinationBlocked(recipient))
+      deliveryJournal.bindWslTarget(recipient,current.workspaceProfileId,current.lastSessionId)
+  }
   const loop = keepGoingLoops.get(tabId)
   if (relay.awaitingRefresh) return
   const session = managedTabs.get(tabId)?.session
@@ -18848,10 +18867,12 @@ ipcMain.handle('desktop:task-create', async (event,tabId:unknown,title:unknown,r
   if (tab.wslDistro && (!evidence || workflows()!==store)) throw new Error('Verify the Linux Copilot session first.')
   const verifiedIdle=evidence ? evidence.activity==='idle' && !!recipient && linuxPromptReady(tab,recipient) : recipient?.sessionBindingReady&&recipient.bindingDiagnostic.kind==='bound'&&recipient.bindingDiagnostic.sessionId===tab.lastSessionId&&recipient.lastSessionId===tab.lastSessionId&&recipient.activity==='idle'
   // Adoption is bookkeeping. Replacement additionally requires proof that no old worker/input is in flight.
-  if(replace&&(!verifiedIdle||meetingHub.meetingOf(tabId)||automaticTurns.has(tabId)||meetingJournalTurns.has(tabId)||desktopSendTurns.has(tabId)||desktopSendsStarting.has(tabId)||(meetingOutbox.inTurn(tabId)||meetingOutbox.next(tabId))||workflowDestinationBlocked(tab.lastSessionId)
+  if(replace&&(!verifiedIdle||meetingHub.meetingOf(tabId)||automaticTurns.has(tabId)||meetingJournalTurns.has(tabId)||desktopSendTurns.has(tabId)||desktopSendsStarting.has(tabId)||(meetingOutbox.inTurn(tabId)||meetingOutbox.next(tabId))||taskHandoffBlocked(tab.lastSessionId,tab.workspaceProfileId,!!tab.wslDistro)
     ||!tab.wslDistro && (sessionTaskAvailability(tabId,false).result!=='sent'||managedTabs.get(tabId)?.session.sessionBindingPending)))throw new Error('Finish the meeting, wait for a verified idle, empty prompt and reconcile handoffs before starting another task')
   const previous=store.active(tab.lastSessionId)
   if(Boolean(previous)!==replace)throw new Error('Task state changed; refresh the task list')
+  const scoped=tab.wslDistro && desktopRecipient(tab)
+  if (scoped) deliveryJournal?.bindWslTarget(scoped,tab.workspaceProfileId,tab.lastSessionId)
   store.manual(tab.lastSessionId,tab.workspaceProfileId,title,replace,taskContext(tab))
   if(previous)for(const grant of followupViews().filter(g=>g.taskId===previous.id&&g.enabled))followups?.pause(grant.id)
   taskWarnings.clear(tabId);broadcastState()
@@ -18863,7 +18884,7 @@ ipcMain.handle('desktop:task-action', (event, id: unknown, action: unknown): voi
   if (!store) throw new Error('Task tracking is unavailable')
   if(action==='delete'){
     const task=store.list().find(task=>task.id===id)
-    if(!task||workflowDestinationBlocked(task.sessionId)||[...automaticTurns.values()].some(run=>run.grant.taskId===id))throw new Error('Reconcile active work and handoffs before deleting its task history')
+    if(!task||taskHandoffBlocked(task.sessionId,task.projectId,!!task.repositoryPath?.startsWith('wsl:'))||[...automaticTurns.values()].some(run=>run.grant.taskId===id))throw new Error('Reconcile active work and handoffs before deleting its task history')
     store.remove(id);broadcastState();return
   }
   const sessionId = store.sessionIdForTask(id)

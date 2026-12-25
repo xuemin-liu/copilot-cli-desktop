@@ -1104,6 +1104,25 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               if(calls===2 && scenario==='buffered')heldInput.get(tabId).push('next question','\\r')
               return pr
             }}
+            if(scenario==='replace'||scenario==='delete'){
+              const earlier=make(control.recipient,'keep-going')
+              hold(earlier)
+              status.userMessages++
+              await relay.probe({fresh:true})
+              if(scenario==='delete'){
+                await this.request('desktop:task-action',task.id,'completed')
+                deliveryJournal.bindWslTarget(control.recipient,task.projectId,task.sessionId)
+                wslPromptRelays.delete(session)
+              }
+              const act=()=>scenario==='delete'?this.request('desktop:task-action',task.id,'delete')
+                :this.request('desktop:task-create',tabId,'Another task',true)
+              let refused=false
+              try {await act()}catch(error){if(!/reconcile/i.test(error.message))throw error;refused=true}
+              if(!refused||!workflows().list().some(t=>t.id===task.id))throw new Error('Lost unreconciled task')
+              deliveryJournal.discard(earlier.id)
+              await act()
+              return 'reconciled'
+            }
             if(scenario==='handoff'){
               const earlier=make(control.recipient,'keep-going')
               hold(earlier)
@@ -12807,6 +12826,12 @@ test('Linux chat resolves an implicit fix on the current branch despite an activ
   pr.user.id=9
   assert.match((await h.linuxChatFixture(id,'fix')).message,/Name one open PR/)
   assert.equal(asked.length,1)
+}))
+
+for(const action of ['replace','delete'])test('Linux task history waits for handoff reconciliation before '+action,async()=>fixture(async(h,directory)=>{
+  const {project}=await linuxReviews(h,directory)
+  const id=await h.createWslCopilot(project.id)
+  assert.equal(await h.checkLinuxDelivery(id,action),'reconciled')
 }))
 
 for(const scenario of ['other','partial','changed','matching','handoff','receipts','buffered','immediate','alone','refreshed','quoted','approval'])test('Linux follow-up verifies its recipient and pasted draft, '+scenario,async()=>fixture(async(h,directory)=>{
