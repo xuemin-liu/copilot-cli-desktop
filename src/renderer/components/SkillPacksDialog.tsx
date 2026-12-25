@@ -6,7 +6,7 @@ import { errorMessage } from '../errors.js'
 
 export function SkillPacksDialog({ tab, close }: { tab: DesktopSessionTab; close: () => void }): JSX.Element {
   const dialog = useRef<HTMLDialogElement>(null)
-  const [list, setList] = useState<SkillPackList>()
+  const [list, setList] = useState<SkillPackList & { key: string }>()
   const [preview, setPreview] = useState<SkillPackPreview | null>(null)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
@@ -36,8 +36,9 @@ export function SkillPacksDialog({ tab, close }: { tab: DesktopSessionTab; close
 
   function change(action: 'install' | 'remove' | 'forget', token: string): void {
     void run(async () => {
-      if (!await api.changeSkillPack(tab.id, action, token)) return
+      if (!list || !await api.changeSkillPack(tab.id, action, token, list.key)) return
       setPreview(null)
+      setList(undefined)
       setNotice(action === 'forget' ? 'Desktop stopped tracking this pack. Its files are still in place.'
         : (action === 'install' ? 'Pack installed.' : 'Pack removed.') + ' If needed, reload skills or start a new session.')
       setList(await api.skillPacks(tab.id))
@@ -47,7 +48,7 @@ export function SkillPacksDialog({ tab, close }: { tab: DesktopSessionTab; close
   return (
     <dialog ref={dialog} className="input-dialog skill-packs" aria-label="Desktop skill packs"
       onCancel={event => { event.preventDefault(); if (!pending) close() }}>
-      <h2>Skill packs · {label}</h2>
+      <h2>Skill packs · {label}{tab.wslDistro && ' · ' + tab.wslDistro}</h2>
       <p>Skills apply to all projects for this CLI and may become active immediately.</p>
       {list && <p><code>{list.target}</code></p>}
       {list?.unreadable.map(file => <p key={file} role="alert">Cannot read pack record <bdi>{file}</bdi>. Check the file in .copilot-desktop-skill-packs.</p>)}
@@ -80,7 +81,7 @@ export function SkillPacksDialog({ tab, close }: { tab: DesktopSessionTab; close
         <div className="input-dialog-actions">
           <button disabled={pending} onClick={close}>Close</button>
           <button className="primary-button" disabled={pending || !list}
-            onClick={() => void run(async () => setPreview(await api.previewSkillPack(tab.id)))}>Choose pack…</button>
+            onClick={() => list && void run(async () => setPreview(await api.previewSkillPack(tab.id, list.key)))}>Choose pack…</button>
         </div>
       </>}
     </dialog>)

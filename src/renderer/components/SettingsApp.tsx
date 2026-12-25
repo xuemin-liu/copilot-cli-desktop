@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { JSX } from 'react'
-import { workspaceLabel } from '../../main/wsl-location.js'
+import { workspaceLabel, wslKey, type WslLocation } from '../../main/wsl-location.js'
+import type { PluginList } from '../../main/wsl-protocol.js'
 import type { CredentialName } from '../../main/secure-credentials.js'
 import { PERMISSION_PRESET_INFO, PERMISSION_PRESETS, type PermissionPreset } from '../../main/permission-presets.js'
 import type { ResumeMode } from '../../main/resume-args.js'
@@ -1019,6 +1020,65 @@ export function ProviderSettings({
   )
 }
 
+function LinuxPluginsSettings({ id, location }: { id: string; location: WslLocation }): JSX.Element {
+  const [list, setList] = useState<PluginList>()
+  const [source, setSource] = useState('')
+  const [name, setName] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [notice, setNotice] = useState('')
+  const [error, setError] = useState('')
+  const key = wslKey(location)
+
+  async function run(action?: 'install' | CopilotResourceAction) {
+    const api = window.copilotDesktopSettings
+    setBusy(true)
+    setError('')
+    setNotice('')
+    let changed = false
+    try {
+      if (action) {
+        const value = (action === 'install' ? source : name).trim()
+        if (!list) return
+        const warning = await api.changeLinuxPlugin(id, key, list.target, action, value)
+        if (warning === false) return
+        changed = true
+        setNotice(warning
+          ? 'Copilot CLI finished with a warning. Check the plugin list. If the plugin changed, restart running Linux Copilot sessions. ' + warning
+          : 'Plugin change succeeded. Restart running Linux Copilot sessions to load the change.')
+      }
+      setList(await api.linuxPlugins(id, key))
+    } catch (cause) {
+      setList(undefined)
+      setError((changed ? 'Could not refresh plugins. ' : '') + errorMessage(cause))
+    } finally { setBusy(false) }
+  }
+
+  return <section>
+    <h2>Copilot extensions · {location.name}</h2>
+    <p>Linux Copilot CLI · <code>{list?.target ?? 'Refresh to check the installation in this distribution.'}</code></p>
+    <button type="button" disabled={busy} onClick={() => void run()}>{busy ? 'Working…' : 'Refresh plugins'}</button>
+    {notice && <p role="status">{notice}</p>}
+    {error && <p role="alert">{error}</p>}
+    {list && <>
+      <pre className="resource-output">{list.output || 'No plugins reported.'}</pre>
+      <div className="settings-card">
+        <div className="settings-form-grid">
+          <label>Plugin source<input value={source} placeholder="owner/repo" onChange={event => setSource(event.target.value)} /></label>
+          <button type="button" disabled={busy || !source.trim()} onClick={() => void run('install')}>Install plugin</button>
+        </div>
+      </div>
+      <div className="settings-card">
+        <label>Plugin name<input value={name} onChange={event => setName(event.target.value)} /></label>
+        <div className="settings-actions">
+          <button type="button" disabled={busy || !name.trim()} onClick={() => void run('enable')}>Enable</button>
+          <button type="button" disabled={busy || !name.trim()} onClick={() => void run('disable')}>Disable</button>
+          <button type="button" disabled={busy || !name.trim()} onClick={() => void run('remove')}>Remove</button>
+        </div>
+      </div>
+    </>}
+  </section>
+}
+
 function CopilotResourcesSettings({
   snapshot,
   onSaved,
@@ -1046,6 +1106,8 @@ function CopilotResourcesSettings({
     if (action === 'remove' && !window.confirm(`Remove ${resourceKind} "${resourceName}" from Copilot?`)) return
     run(window.copilotDesktopSettings.mutateCopilotResource(action, resourceKind, resourceName), `Resource ${action} completed.`)
   }
+  const active = snapshot.profiles.find(profile => profile.id === snapshot.activeProfileId)
+  if (active?.wsl) return <LinuxPluginsSettings key={active.id + wslKey(active.wsl)} id={active.id} location={active.wsl} />
 
   return (
     <section>

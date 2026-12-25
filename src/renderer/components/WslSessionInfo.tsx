@@ -37,6 +37,7 @@ export function WslSessionInfo({ distro, cli, tools, allowAll = false, shellOnly
         <span>Attach files</span>
         <span><span aria-hidden="true">↻</span> Restart</span>
       </div>
+      <p>Choose <strong>Skills → Manage skill packs</strong> for this CLI in {distro}.</p>
       <p>Use Attach files at an idle prompt to insert Linux paths without sending. The CLI may ask permission to read them.</p>
       <p>With shell access, choose <strong>host-meeting</strong>, <strong>review-meeting</strong> or <strong>co-work</strong> in Skills.</p>
       {cli === 'copilot'
@@ -69,7 +70,6 @@ export function WslSessionInfo({ distro, cli, tools, allowAll = false, shellOnly
       <p>These features rely on Windows files or helpers. Use a supported CLI in a local Windows project.</p>
       <ul>
         <li><strong>Chat</strong> with reviewers</li>
-        <li>Manage skill packs</li>
         {cli === 'copilot' && <>
           <li><DesktopControlIcon /> Desktop control (requires permission in Settings)</li>
           <li><span aria-hidden="true">⟳</span> Keep going and scheduled prompts</li>
