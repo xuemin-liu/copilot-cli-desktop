@@ -1120,7 +1120,7 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
 - **Starting and resuming.** After Desktop restarts, saved WSL tabs stay dormant until you choose **Resume session**
   or **Start session**, even if the distribution is running. Background checks only reuse an existing connection.
   Open the workspace, use **Rescan repositories** in Git, **Refresh** in Workspace Folder or **Reload** in File to reconnect.
-  The **Choose a saved session** and **Continue the most recent session** resume modes are unavailable, because the Linux picker can change workspaces.
+  Use the **Sessions** panel for saved conversations. The native Linux picker can change workspaces and stays disabled.
   Desktop refuses a Linux Copilot CLI without `--session-id` and `--name`. It shows no **Old CLI** or **CLI changed**
   badge for Linux CLIs. Update the CLI in a WSL terminal, then restart the tab.
   If you changed folder with Copilot's `/cwd`, restarting the tab returns the session to the workspace folder. This
@@ -1128,10 +1128,17 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
 - **Names.** A new Linux Copilot session takes the tab’s title at launch, unless the title contains a double quote or
   control character. Renaming the tab later changes only the Desktop label, and names changed inside the Linux CLI
   are not read back. Other Linux CLIs keep their own names.
-- **Closed sessions.** WSL sessions are absent from the **Sessions** panel, open or closed, and closing one saves no
-  summary. Desktop does not read the Linux conversation store into that panel. An unloaded tab, or one kept open when
-  Desktop restarts, resumes its conversation. After you close a WSL tab, Desktop cannot reopen that conversation.
-  Resume it with the Linux CLI in a WSL terminal.
+- **Session history.** In **New tab → Sessions**, find a Desktop conversation by title, distribution or Linux folder.
+  Choose **Open** to focus a running tab or **Resume** to restart a saved or closed conversation, even after Desktop
+  restarts. Filter by a WSL workspace and choose **Continue most recent WSL session** to use the most recently
+  active eligible conversation across all matching pages. You can narrow the results by CLI, status or collection.
+  Listing saved details leaves stopped distributions asleep. Resume connects to the original distribution.
+  If it fails, check that the distribution is available, open the original WSL workspace to reconnect, and retry.
+- **Resume support.** Copilot CLI, Claude Code, Codex CLI and Antigravity CLI need a saved conversation ID and
+  a verifiable record in that distribution's Linux store. Restore a missing linked worktree at its original path
+  before retrying. Desktop won't substitute another folder, distribution or conversation. History covers tabs
+  tracked by Desktop, excluding sessions closed before this feature or started outside Desktop. You can add and
+  edit summaries in Sessions. Automatic close summaries and session export are unavailable for WSL.
 - **[Joining meetings](#joining-meetings-from-wsl)** is available in shell-enabled Copilot CLI tabs.
 - **WSL terminal** opens your interactive Linux shell in the workspace. A Windows project can still open a standalone
   WSL terminal. That leaves the Windows project’s sessions and Git panel on Windows.

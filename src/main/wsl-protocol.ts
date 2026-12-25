@@ -75,6 +75,8 @@ export interface LinuxReviewTurn {
 export interface LinuxSwitchSource { cli: SessionCli; id: string; launchId: string | null }
 
 export interface WslSession {
+  /** A Sessions action must never create a fresh conversation. */
+  requireStored?: true
   imported?: boolean
   cli: SessionCli
   title: string | null

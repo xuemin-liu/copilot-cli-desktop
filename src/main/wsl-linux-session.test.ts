@@ -52,6 +52,9 @@ test('Linux CLI launch and resume use native settings and verified guest stores'
   assert.ok(copilot.args.includes('--name=Linux $project'))
   assert.ok(copilot.args.includes('--session-id=' + id))
   assert.ok(copilot.args.includes('test-model'))
+  for (const cli of ['copilot', 'claude'] as const) {
+    await assert.rejects(linuxSession(cwd, { ...request, id, cli, requireStored: true }), /verify/)
+  }
   const empty = await linuxSession(cwd, { ...request, id, title: 'Project "two"' })
   assert.ok(empty.args.includes('--session-id=' + id))
   assert.ok(!empty.args.some(arg => arg.startsWith('--name=')))
@@ -59,6 +62,7 @@ test('Linux CLI launch and resume use native settings and verified guest stores'
   await assert.rejects(linuxSession(cwd, { ...request, launch: { ...request.launch, worktree: true } }), /Worktrees/)
   await write(join(copilotSessionRoot(process.env), id, 'events.jsonl'),
     JSON.stringify({ type: 'session.start', data: { startTime: '2026-01-01T00:00:00Z', context: { cwd } } }) + '\n')
+  await assert.rejects(linuxSession(cwd, { ...request, id, requireStored: true }), /verify/)
   const resumed = await linuxSession(cwd, { ...request, id })
   assert.ok(resumed.args.includes('--resume=' + id) && resumed.args.includes(cwd))
   assert.ok(!resumed.args.includes('test-model'))
@@ -73,7 +77,7 @@ test('Linux CLI launch and resume use native settings and verified guest stores'
   await began(cwd)
   for (const folder of [cwd + '/packages', '/elsewhere', '/' + 'x'.repeat(2000)]) {
     await write(join(state, 'workspace.yaml'), 'cwd: ' + folder + '\n')
-    const back = await linuxSession(cwd, { ...request, id })
+    const back = await linuxSession(cwd, { ...request, id, requireStored: true })
     assert.ok(back.args.includes('--resume=' + id))
     assert.equal(back.args[back.args.indexOf('-C') + 1], cwd)
   }
@@ -113,6 +117,12 @@ test('Linux CLI launch and resume use native settings and verified guest stores'
     assert.deepEqual((await linuxSession(cwd, { ...request, cli: 'claude', id: claude.sessionId })).args, ['--effort', 'high', '--resume', claude.sessionId])
   } finally { if (variable === undefined) delete process.env.ANTHROPIC_MODEL; else process.env.ANTHROPIC_MODEL = variable }
 
+  const strictClaude = { ...request, cli: 'claude', id: claude.sessionId, requireStored: true } as const
+  assert.ok((await linuxSession(cwd, strictClaude)).args.includes('--resume'))
+  await write(join(claudeConfigRoot(), 'projects', 'duplicate', claude.sessionId + '.jsonl'),
+    JSON.stringify({ cwd, sessionId: claude.sessionId }) + '\n')
+  await assert.rejects(linuxSession(cwd, strictClaude), /verify/)
+
   const scans = new LinuxDiscoveries()
   for (const cli of ['codex', 'antigravity'] as const) {
     const scan = { op: 'discovery', cli, key: randomUUID() } as const
@@ -136,9 +146,17 @@ test('Linux CLI launch and resume use native settings and verified guest stores'
     assert.equal(await scans.run(cwd, { ...scan, action: 'check' }), id)
     await scans.run(cwd, { ...scan, action: 'cancel' })
     await assert.rejects(scans.run(cwd, { ...scan, action: 'check' }), /disconnected/)
-    const saved = await linuxSession(cwd, { ...request, cli, id, ...(cli === 'codex' ? { config: { model: 'test-model' } } : {}) })
+    const saved = await linuxSession(cwd, { ...request, cli, id, requireStored: true, ...(cli === 'codex' ? { config: { model: 'test-model' } } : {}) })
     assert.deepEqual(saved.args, cli === 'codex' ? ['--no-daemon', '--no-alt-screen', 'resume', id] : ['--no-server', '--conversation', id])
     await assert.rejects(linuxSession(cwd.toLowerCase(), { ...request, cli, id }), /could not verify/i)
+    if (cli === 'codex') {
+      const dir = join(codexSessionsRoot(), '1999', '01', '01')
+      const wrong = randomUUID()
+      for (const key of [wrong, id]) {
+        await write(join(dir, 'rollout-copy-' + key + '.jsonl'), JSON.stringify({ type: 'session_meta', payload: { id, cwd } }) + '\n')
+        await assert.rejects(linuxSession(cwd, { ...request, cli, id: key, requireStored: true }), /verify/)
+      }
+    }
   }
 })
 

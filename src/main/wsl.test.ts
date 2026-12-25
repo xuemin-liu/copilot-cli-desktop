@@ -220,7 +220,7 @@ test('unsupported actions cannot start a helper. Closed or unsubscribed clients 
   const tab = { wslDistro: distro.name, remote: false, lastSessionId: 'native-id' }
   assert.equal(usesHostCliQuota({ remote: false }), true)
   assert.equal(usesHostCliQuota(tab), false)
-  assert.equal(isCatalogTab(tab, new Set()), false)
+  assert.equal(isCatalogTab(tab, new Set(['native-id'])), true)
   assert.equal(bundledSkillsPickerShown(tab), true)
   assert.equal(sessionBrowserAllowed(tab), false)
   assert.equal(sessionTerminalAllowed(tab), false)
