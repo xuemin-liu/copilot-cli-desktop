@@ -716,7 +716,7 @@ if (!process.versions.electron) {
       assert.equal(await ui(`${select(header)}.querySelectorAll('.session-chat-toggle, .session-desktop-toggle, .session-keep-going-toggle, .session-fork').length`), 0)
     }
     await expectButtons()
-    await assert.rejects(ipc('skillPacks', tab.id), /local session/)
+    assert.equal((await ipc('skillPacks', tab.id)).target, temporary + '/copilot-home/skills')
     await click(header + ' .bundled-skills-toggle')
     await element(header + ' .bundled-skills-menu')
     assert.deepEqual(await ui("[...document.querySelectorAll('.bundled-skills-item:enabled .bundled-skills-name')].map(n => n.textContent)"), PR_WORKFLOW_SKILL_NAMES)

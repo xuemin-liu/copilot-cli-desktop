@@ -19,14 +19,14 @@ async function nativePath(path: string) {
   if (await realpath(path) !== path || (await statfs(path)).type === 0x01021997) throw new Error('Use native Linux storage without links.')
 }
 
-function owned(info: Stats) {
-  if (info.uid !== process.getuid?.() || (info.mode & 0o022)) throw new Error('Use Linux files owned and writable only by this user.')
+function owned(path: string, info: Stats) {
+  if (info.uid !== process.getuid?.() || (info.mode & 0o022)) throw new Error('Use Linux files owned and writable only by this user. Check the owner and permissions of ' + path)
 }
 
 async function directory(path: string) {
   const info = await lstat(path)
   if (!info.isDirectory()) throw new Error('Expected a Linux directory without links.')
-  owned(info)
+  owned(path, info)
   await nativePath(path)
 }
 
@@ -55,7 +55,7 @@ async function checkedHome(cli: SessionCli, explicitOnly: boolean, environment: 
 }
 
 async function packFile(path: string, info: Stats, registry: string) {
-  owned(info)
+  owned(path, info)
   await nativePath(path)
   if (info.nlink === 1) return
   // An interrupted publish can leave the exclusive staging link in this same registry.
@@ -109,7 +109,7 @@ async function checkPluginPaths(base: string) {
     if (!info) continue
     if (name.endsWith('.json')) {
       if (!info.isFile() || info.nlink !== 1) throw new Error('Use a Linux Copilot configuration without links.')
-      owned(info)
+      owned(path, info)
       await nativePath(path)
     } else await directory(path)
   }

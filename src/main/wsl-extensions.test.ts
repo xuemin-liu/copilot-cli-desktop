@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { link, mkdir, mkdtemp, readFile, readdir, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { chmod, link, mkdir, mkdtemp, readFile, readdir, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -121,6 +121,15 @@ test('missing CLI, relative and implicit test homes fail before changing storage
     await assert.rejects(a.plugins(), /home/)
   }
   assert.deepEqual(await readdir(a.home), [])
+})
+
+test('a CLI home that others can write is refused by name', linux, async t => {
+  const a = await fixture(t)
+  await mkdir(a.base)
+  await chmod(a.base, 0o775)
+  for (const run of [a.list, a.plugins]) {
+    await assert.rejects(run(), (error: Error) => error.message.endsWith('permissions of ' + a.base))
+  }
 })
 
 test('Linux plugin commands use only the selected workspace, scrub credentials and report failures', linux, async t => {
