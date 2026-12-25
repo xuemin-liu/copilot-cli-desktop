@@ -15,6 +15,7 @@ import { visitSessionHistoryLines } from './session-history.js'
 import { copilotFolder, worksInFolder } from './wsl-copilot-folder.js'
 import { WslCommandError } from './wsl-meeting-commands.js'
 import type { WslHostPrompt, WslMeetingRequest } from './wsl-protocol.js'
+import { prLoopRequest, prQueueRequest } from './pr-loop-request.js'
 
 type Join = Extract<WslMeetingRequest, { command: 'join' }>
 
@@ -27,7 +28,8 @@ function hostPrompt(content: string, offset: number): WslHostPrompt {
   if (/^\/host-meeting(?=\s|$)/i.test(first)) return { intent: 'host-meeting', offset }
   const asked = prReviewAndFixRequest(content)
   if (asked && !/[?#%\\\s]/.test(asked.prUrl ?? '')) return { intent: 'review-and-fix-pr', offset, asked }
-  return { intent: 'other', offset }
+  const loop = prQueueRequest(content) ?? prLoopRequest(content)
+  return { intent: 'other', offset, ...(loop ? { loop } : {}) }
 }
 
 async function logIdentity(path: string) {

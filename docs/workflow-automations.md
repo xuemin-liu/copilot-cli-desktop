@@ -1,7 +1,7 @@
 # Preview-first automation rules
 
 Open **Automation** in the sidebar. Choose a project, `owner/repository`, one of three built-in templates,
-and allowed actor identities. WSL projects can use the pull request template. The others need a local project. Creating a rule or changing its trigger, actors, project or action puts it in Preview. There is no executable rule language.
+and allowed actor identities. Local and WSL Git projects support all three triggers. Creating a rule or changing its trigger, actors, project or action puts it in Preview. There is no executable rule language.
 
 - **New issue assigned to my GitHub account** accepts assignment events from explicitly named GitHub users/bots.
   The issue must currently be open and assigned to the authenticated account. Editing its title or body does not count as a new assignment.
@@ -68,8 +68,11 @@ and shows as Uncertain with its worktree name.
 **Starting point.** Desktop fetches nothing. It uses GitHub's current default-branch commit if the project has it, or else
 the newest one the project fetched.
 
-**In WSL**, the session runs in Linux and posts as the account signed in to Linux `gh`. Watching for pull requests uses
-the Windows `gh` account. Starting a review can start the distribution.
+**WSL setup.** Open the distribution, trust the Git project in Linux and set a matching GitHub origin. Install Git, Node.js 24 or newer, your chosen CLI and GitHub CLI inside the distribution. Run `gh auth login` there. Discovery, source checks and reviews use that Linux account. After upgrading, edit and save existing WSL PR rules to establish a fresh Preview baseline. Repeat this if the account or distribution changes.
+
+Desktop skips background polling while the distribution is stopped. Start it and check the rule status to resume. If a baseline cannot be refreshed during Resume, that rule waits for a fresh baseline while other projects continue. Work that arrived during the pause is skipped.
+
+Investigations require Linux Copilot 1.0.105 with the explicit read-only tool allowlist. WSL issue delivery requires Copilot and the deliver-pr skill so Desktop can verify permission before a push. Keep the project on the clean current default branch. Open Tasks to check progress. If a handoff is uncertain, inspect the original session and checkout before taking further action.
 
 **Slots.** A review uses a project slot until its CLI was seen working and then idle, or its tab ends. One that waits for a
 permission, or whose screen Desktop cannot read, keeps its slot. A restarted or restored tab does not get the prompt again

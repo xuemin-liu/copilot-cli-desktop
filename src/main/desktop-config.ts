@@ -434,7 +434,7 @@ export function readRestoredTabs(value: unknown, wslRoot?: string): RestoredTab[
           launchWorktreePath: tab.launchWorktreePath,
           ...((cliFields.cli || (tab.cli === undefined && tab.launchWorktree === false)) && !sideChat && tab.ownsLaunchWorktree === true ? { ownsLaunchWorktree: true as const, ...(typeof tab.issueDelivery==='boolean' ? { issueDelivery: tab.issueDelivery } : {}) } : {}),
         } : {}),
-      ...(wslWorktree ? { wslWorktree } : {}),
+      ...(wslWorktree ? { wslWorktree, ...(tab.issueDelivery === true && !sideChat ? { issueDelivery: true } : {}) } : {}),
       ...(tab.privateOverrides === true ? { privateOverrides: true as const } : {}),
       ...(tab.active === true ? { active: true as const } : {}),
       ...(sideChat ? {

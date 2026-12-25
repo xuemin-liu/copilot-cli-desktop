@@ -54,11 +54,11 @@ export function ReviewPrForm({ profiles = [], activeProfileId, defaults }: {
       </select></label>}
       <label>PR URL<input required type="url" value={url} onChange={event=>setUrl(event.target.value)} placeholder="https://github.com/owner/repo/pull/123" /></label>
       {tier === 'existing'
-        ? <p>The existing workflow runs in Copilot's sandbox and posts reviews through Desktop. It reviews again when the author replies or pushes.</p>
+        ? workspace?.wsl ? <p>Linux reviewers read isolated copies in {workspace.wsl.name} and post comments through Linux gh. They review updates and marked replies.</p> : <p>The existing workflow runs in Copilot's sandbox and posts reviews through Desktop. It reviews again when the author replies or pushes.</p>
         : <p>{REVIEW_TIER_LABEL[tier]} review runs once. Assigned providers receive the diff and, during verification, relevant source code. Results appear here in Tasks.</p>}
       <label className="workflow-review-consent">
         <input type="checkbox" checked={confirmed} onChange={event => { setConsent(event.target.checked); setAcceptedMode(mode) }} />
-        <span>{tier === 'existing' ? "Allow the reviewer to run the PR’s code in Copilot’s sandbox with network access" : 'Allow the assigned providers to analyze this PR'}</span>
+        <span>{tier === 'existing' ? workspace?.wsl ? "Allow Linux reviewers to analyze this PR and publish comments on updates" : "Allow the reviewer to run the PR’s code in Copilot’s sandbox with network access" : 'Allow the assigned providers to analyze this PR'}</span>
       </label>
       <p>Use an open PR you authored in the workspace's GitHub repository.</p>
       <button disabled={pending||!confirmed} type="submit">{tier === 'existing' ? 'Start the review loop' : `Start ${REVIEW_TIER_LABEL[tier]} review`}</button>
@@ -90,6 +90,7 @@ export function TaskFollowups({taskId,grant,projectId,createdAt,projectDefault,p
     {projectDefault&&<p>Project default: {projectDefault.repository}. Offered only to tasks created after it was saved; no existing task is enrolled automatically.</p>}
     {projectDefault&&projectId&&<button disabled={pending} type="button" onClick={()=>run(()=>window.copilotDesktop.removeFollowupDefault(projectId))}>Remove project default</button>}
     {grant?.completeOnMerge&&<p>Verified PR merge completes this task. Desktop does not merge the PR.</p>}
+    {grant?.owner && ['source-unavailable','paused'].includes(grant.health) && <p>Start the original WSL distribution, check Linux gh auth status and the PR branch, then re-enroll if paused.</p>}
     {grant?.health==='scope-changed'&&<p>Session permissions or scope changed. Reconcile the checkout and re-enroll to continue.</p>}
     {grant?.health==='needs-person'&&<p>Open the linked session and resolve its input, binding or permission state before continuing.</p>}
     {grant?.enabled?<button disabled={pending} type="button" onClick={()=>run(()=>window.copilotDesktop.pauseFollowup(grant.id))}>{fixLoop?'Stop the fix loop':reviewLoop?'Stop the review loop':'Pause follow-ups'}</button>:reviewLoop?null:<form onSubmit={event=>{

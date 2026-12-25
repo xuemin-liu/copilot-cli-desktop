@@ -562,6 +562,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         let absent = false;
         export function removeWsl() { absent = true; }
         export async function checkDistribution(target) { if (!absent) await real.checkDistribution(target); }
+        export async function distributionRunning(target) { return absent || real.distributionRunning(target); }
         export function wslLaunch(target, program, args = [], ...rest) {
           return absent ? { file: 'desktop-test-no-wsl', args: [program, ...args], cwd: process.cwd(), env: {} } : real.wslLaunch(target, program, args, ...rest);
         }
@@ -11303,15 +11304,16 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
 function pullRequestGithub(h: Harness, head: () => string) {
   const pulls: { id: number; number: number; state: string; title: string; draft: boolean; created_at: string; user: { id: number }; head: { repo: { id: number } } }[] = []
   let read = (): void => {}
-  h.setGithubApi(async path => {
+  const api = async (path:string) => {
     if (path === 'user') return { id: 8, login: 'viewer' }
     if (path === 'users/author') return { id: 7, login: 'author' }
     if (path === 'repos/owner/repo') return { default_branch: 'main' }
     if (path === 'repos/owner/repo/commits/main') return { sha: head() }
     if (path === 'repos/owner/repo/pulls?state=open&per_page=100') { read(); return [structuredClone(pulls)] }
     throw new Error('Unexpected GitHub read ' + path)
-  })
-  return { pulls, onRead(work: () => void) { read = work }, open(...numbers: number[]) {
+  }
+  h.setGithubApi(api)
+  return { api, pulls, onRead(work: () => void) { read = work }, open(...numbers: number[]) {
     for (const number of numbers) pulls.push({ id: number, number, state: 'open', title: 'untrusted-title', draft: false,
       created_at: new Date(Date.now() + 5_000).toISOString(), user: { id: 7 }, head: { repo: { id: 99 } } })
   } }
@@ -11460,8 +11462,13 @@ async function linuxReviews(h: Harness, directory: string, preset: 'default' | '
         workflows: { tools: '/home/u/.copilot-desktop-workflows/' + 'd'.repeat(64), installed: ['review-pr'] } }
     },
   }
-  h.stubWsl((id, request, root) => {
+  h.stubWsl(async (id, request, root) => {
     assert.equal(id, project.id)
+    if (request.op === 'workflow-read') {
+      const handler=answers[request.op]
+      if (handler) return handler(request)
+      return {owner:'f'.repeat(64),data:await github.api(request.path!)}
+    }
     asked.push({ op: request.op, ...(root ? { root } : {}), request: request as unknown as Record<string, unknown> })
     const answer = answers[request.op] ?? usual[request.op]
     if (!answer) throw new Error('No Linux here')
@@ -11469,13 +11476,46 @@ async function linuxReviews(h: Harness, directory: string, preset: 'default' | '
   }, path => path)
   h.startableWsl()
   const github = pullRequestGithub(h, () => tip), rules = await h.reviewRules()
+  h.setGithubApi(async () => { throw new Error('Windows gh must not be used for WSL rules') })
   return { active, project, asked, answers, github, rules, start, tip, guide }
 }
+
+test('a WSL schedule checks the Linux folder twice and launches without a GitHub read',async()=>fixture(async(h,directory)=>{
+  const {project,asked,answers,start}=await linuxReviews(h,directory)
+  answers['workflow-read']=()=>{throw new Error('GitHub unavailable')}
+  answers['code-pin']=()=>({identity:'a'.repeat(64),head:start})
+  await h.scheduleBeforeRestore(project.id,'copilot')
+  assert.equal(h.spawns.length,1)
+  assert.equal(asked.filter(item=>item.op==='code-pin').length,2)
+  assert.match(h.spawns[0]!.args.at(-1)!,/^--interactive=.*scheduled.*run.*\ninspect CI$/)
+  assert.equal((asked.find(item=>item.op==='launch')!.request.session as {automatic:string}).automatic,'schedule')
+}))
+
+test('a WSL schedule refuses a changed Linux identity before spawn',async()=>fixture(async(h,directory)=>{
+  const {project,answers,start}=await linuxReviews(h,directory)
+  let checks=0
+  answers['code-pin']=()=>({identity:(++checks===1?'a':'b').repeat(64),head:start})
+  await assert.rejects(h.scheduleBeforeRestore(project.id,'copilot'),/changed/)
+  assert.equal(h.spawns.length,0)
+}))
+
+test('a WSL rule refuses an account change between preflight and checkout',async()=>fixture(async(h,directory)=>{
+  const {project,rules,answers,github,start}=await linuxReviews(h,directory)
+  await automaticReviews(rules,project.id,'copilot')
+  github.open(1)
+  answers['rule-preflight']=()=>{
+    answers['workflow-read']=()=>({problem:'account'})
+    return {repository:'owner/repo',start}
+  }
+  await rules.tick()
+  assert.equal(h.spawns.length,0)
+  assert.equal(rules.previews()[0]?.state,'preview')
+}))
 
 for (const cli of ['copilot', 'codex'] as const) test(`a new pull request starts one ${cli} review in a WSL project, in the background`, async () => fixture(async (h, directory) => {
   const { active, project, asked, github, rules, start, tip } = await linuxReviews(h, directory, 'full-access')
   await automaticReviews(rules, project.id, cli)
-  assert.equal(asked.length, 0, 'saving and enabling a rule start no distribution')
+  assert.equal(asked.length, 0, 'saving and enabling only read Linux GitHub sources')
   github.open(1)
   await rules.tick()
   const [preview] = rules.previews()

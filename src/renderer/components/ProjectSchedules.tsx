@@ -35,7 +35,7 @@ function suggestedTime(): string {
 
 export function ScheduleDialog({ rows, profiles, activeProfileId, paused, pausedProjects, error, close }: Props & { close(): void }): JSX.Element {
   const dialog = useRef<HTMLDialogElement>(null)
-  const projects = profiles.filter(p => !p.general && !p.wsl)
+  const projects = profiles.filter(p => !p.general)
   const [projectId, setProject] = useState(projects.find(p => p.id === activeProfileId)?.id ?? projects[0]?.id ?? '')
   const [cli, setCli] = useState<SessionCli>('copilot')
   const [choices, setChoices] = useState<SessionCliChoice[]>([])
@@ -100,7 +100,7 @@ export function ScheduleDialog({ rows, profiles, activeProfileId, paused, paused
           : <label>Every (minutes)<input type="number" required min={15} max={10080} value={minutes} onChange={e => setMinutes(e.target.value)} /></label>}
       </div>
       <label>Prompt<textarea required rows={4} maxLength={4000} value={text} onChange={e => setText(e.target.value)} placeholder="Check the latest CI run and summarize failures" /></label>
-      {project ? <p>{project.path} · {schedulePermissions(project, cli)}</p> : <p>Add or select a local project first.</p>}
+      {project ? <p>{project.wsl ? project.wsl.name + ' · ' + project.wsl.root : project.path} · {schedulePermissions(project, cli)}</p> : <p>Add or select a project first.</p>}
       <p>CLI settings and usage charges apply. Prompts are saved locally and visible in process arguments. Leave out secrets.</p>
       {blocked(projectId) && <p>Automatic work is paused. Resume it under Automation to run schedules.</p>}
       <div className="input-dialog-actions">

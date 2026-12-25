@@ -40,11 +40,11 @@ export function supportsTaskReporting(capability: TaskReportingCapability | unde
 }
 
 export function isTaskConversation(tab: DesktopSessionTab): boolean {
-  return !tab.cli && !tab.wslDistro && !tab.tempReviewer && !!tab.lastSessionId
+  return !tab.cli && (!tab.wslDistro || isWorkflowCliVersion(tab.cliVersion)) && !tab.tempReviewer && !!tab.lastSessionId
 }
 
 export function tabSupportsTaskReporting(tab: DesktopSessionTab): boolean {
-  return isTaskConversation(tab) && supportsTaskReporting({
+  return !tab.wslDistro && isTaskConversation(tab) && supportsTaskReporting({
     version: tab.cliVersion, sideChat: Boolean(tab.sideChat), remote: tab.remote, preset: tab.sessionPermissionPreset,
   })
 }

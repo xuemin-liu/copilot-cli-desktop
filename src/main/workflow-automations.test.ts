@@ -43,6 +43,38 @@ async function setup(){
     assign:(id=assignments.length+1)=>{assignments.push({id,event:'assigned',actor:{id:7},assignee:{id:8},issue:{number:1},created_at:new Date(now+1).toISOString()})},
   }
 }
+test('Linux baseline failure holds only its rule and does not replay paused events after restart',async()=>fixture(async h=>{
+  const owner='1'.repeat(64)
+  let available=true
+  h.host.source=async project=>{
+    if (project==='linux'&&!available) throw new Error('Distribution not running')
+    return project==='linux'?{api:h.host.api,owner}:{api:h.host.api}
+  }
+  await h.store.configure('linux','owner/repo','assigned-issue',['assigner'])
+  await h.store.configure('native','owner/repo','default-ci',['actions'])
+  for(const rule of h.store.rules()) await h.store.setMode(rule.id,'automatic')
+  await h.store.setPaused(true)
+  available=false
+  h.reopen()
+  h.assign()
+  await h.store.setPaused(false)
+  assert.equal(h.store.rules().find(r=>r.owner)?.held,true)
+  h.fail(1)
+  h.advance()
+  await h.store.tick()
+  assert.equal(h.launches(),1)
+  available=true
+  h.advance(3600000)
+  await h.store.tick()
+  assert.equal(h.store.rules().find(r=>r.owner)?.held,false)
+  assert.equal(h.launches(),1)
+  h.host.source=async project=>project==='linux'?{api:h.host.api,owner:'2'.repeat(64)}:{api:h.host.api}
+  h.assign()
+  h.advance()
+  await h.store.tick()
+  assert.equal(h.launches(),1)
+}))
+
 test('edited issue text replaces the selected preview atomically and only the latest ID can start',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
   h.assign();await h.store.tick()

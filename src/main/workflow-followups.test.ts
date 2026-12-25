@@ -53,6 +53,33 @@ async function setup(repository='owner/repo') {
     comment:(id:number,actor=7,commit=head)=>comments.push({id,user:{id:actor},body:`Feedback ${id}`,updated_at:new Date(now+1).toISOString(),commit_id:commit}),
   }
 }
+test('Linux enrollment rejects a replaced branch, isolates native reads and pauses on failed resume',async()=>fixture(async h=>{
+  const owner='a'.repeat(64)
+  let branch='feature',available=true
+  const linux=h.host.api
+  h.host.api=async()=>{throw new Error('unexpected native read')}
+  h.host.source=async()=>({owner,api:async(path,paged)=>{
+    if (!available) throw new Error('Linux signed out')
+    if (path.endsWith('/pulls/1'))return {state:'open',user:{id:7},
+      head:{sha:head,ref:branch,repo:{full_name:'owner/repo'}},base:{sha:base,ref:'main',repo:{full_name:'owner/repo'}}}
+    return linux(path,paged)
+  }})
+  const grant=await h.controller.enroll(h.task.id,'https://github.com/owner/repo/pull/1',['reviewer'],false)
+  assert.equal(grant.owner,owner)
+  h.comment(1)
+  branch='other'
+  await h.controller.tick()
+  assert.equal(h.injected.length,0)
+  assert.equal(h.controller.list()[0]?.health,'source-unavailable')
+  branch='feature'
+  h.advance(3600000)
+  await h.controller.tick()
+  assert.equal(h.injected.length,1)
+  available=false
+  await h.controller.rebaseline()
+  assert.equal(h.controller.list()[0]?.enabled,false)
+}))
+
 test('a repository owned by batch can receive ordinary feedback in a batch',async()=>fixture(async h=>{
   await h.controller.enroll(h.task.id,'https://github.com/batch/repo/pull/1',['reviewer'],false)
   h.comment(1);await h.controller.tick()

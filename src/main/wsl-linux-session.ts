@@ -4,7 +4,7 @@ import { realpath, stat, statfs } from 'node:fs/promises'
 import { join } from 'node:path'
 import { resolveCopilotBinary } from './resolve-copilot.js'
 import { discoverCopilotCapabilities } from './copilot-command.js'
-import { agentCliHelp, antigravityConversationInFolder, antigravityDataRoot, AntigravitySessionDiscovery,
+import { agentCliHelp, claudeProjectTrusted, antigravityConversationInFolder, antigravityDataRoot, AntigravitySessionDiscovery,
   buildAgentCliArgs, claudeSessionCwd, codexSessionCwd, codexSessionsRoot, CodexSessionDiscovery, resolveAgentCli,
   storedOtherCliConfig } from './agent-cli.js'
 import { buildOtherCliLaunchArgs, conversationProcessArgs, helpListsFlag, incompatibleOtherCliFields, withoutUnusableSelection } from './agent-cli-settings.js'
@@ -16,6 +16,7 @@ import { copilotSessionRoot } from './session-fork.js'
 import { copilotFolder, copilotStartedIn } from './wsl-copilot-folder.js'
 import { isForkSessionId } from './copilot-rpc.js'
 import { linuxLaunchPid } from './switch-history.js'
+import { isWorkflowCliVersion } from './workflow-capabilities.js'
 import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
 import { validSnapshot, type DiscoveryStart, type LinuxCommand, type WslRequest, type WslSession } from './wsl-protocol.js'
 
@@ -72,6 +73,10 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
     }
     const caps = await discoverCopilotCapabilities(resolution)
     if (!caps.sessionIdentity) throw new Error('Update Linux Copilot CLI to a version supporting --session-id and --name.')
+    if (session.automatic && (caps.probeFailed || !caps.supportedOptions.includes('--interactive')))
+      throw new Error('Linux Copilot must support an interactive starting prompt.')
+    if (session.automatic === 'investigation' && (session.preset !== 'read-only' || !isWorkflowCliVersion(version) || !caps.toolAllowlist))
+      throw new Error('Install the verified Linux Copilot CLI with an explicit tool allowlist.')
     const sessionId = id ?? randomUUID()
     const stored = id === null ? null : await storedCopilot(id, cwd)
     if (stored === 'moved' && !caps.changeDirectory) {
@@ -96,9 +101,13 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
     if (!stored && !(cli === 'claude' && recorded === undefined)) throw new Error('Could not verify the saved Linux conversation in this folder.')
   }
   // The saved model and effort are only for a new conversation: a stored one keeps what it last used.
+  if (session.automatic && cli === 'claude' && !await claudeProjectTrusted([cwd]))
+    throw new Error('Open Claude Code and review Linux folder trust first.')
   const resumed = stored && id !== null ? await storedOtherCliConfig(cli, config, id) : null
   const wanted = resumed ?? config ?? {}
   const help = cli !== 'claude' || Object.keys(wanted).length > 0 ? await agentCliHelp(resolution) : null
+  if (session.automatic && cli === 'antigravity' && !helpListsFlag(help ?? '', '--prompt-interactive'))
+    throw new Error('Update Antigravity in Linux to support interactive prompts.')
   const launchConfig = resumed ? withoutUnusableSelection(cli, resumed, help) : wanted
   const unsupported = incompatibleOtherCliFields(cli, launchConfig, help)
   if (unsupported.length) throw new Error('Check the Linux ' + sessionCliLabel(cli) + ' settings for ' + unsupported.map(f => f.label).join(', ') + '.')

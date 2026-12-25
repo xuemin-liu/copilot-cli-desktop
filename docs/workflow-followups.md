@@ -1,5 +1,13 @@
 # GitHub task follow-ups
 
+## WSL projects
+
+Open the project and sign in to GitHub CLI in its distribution. Use a writable Copilot 1.0.105 conversation on the clean PR branch and track it in Tasks. Enrollment is tied to the distribution, checkout, session and account. Re-enroll after changing the process or account. Leave an empty prompt for automatic delivery. Resolve uncertain handoffs in Tasks after checking the session.
+
+Ask Copilot to review a named PR, fix PR feedback, or review new PRs. Confirm the action in Desktop. The Linux helper uses `pr-start` without arguments in the original chat. Use Settings to choose a project review tier. Tiered reviews share the diff and relevant code with the configured Linux providers and show advisory results in Tasks.
+
+The existing review loop uses private Linux checkouts and the project’s reviewers for your own open PRs. Fetch both branches in Linux before review. Findings are posted through Linux GitHub CLI. Desktop asks before posting a clean review comment. A review comment grants no merge permission. The loop watches new revisions and marked replies. Use Pause or End tracking to stop work. A lost response is checked against the exact comment on the PR and never triggers an automatic repost. An interrupted reviewer can leave a private checkout in Linux. Inspect the path shown in Tasks before cleanup.
+
 In Tasks, expand **GitHub follow-ups**, name a github.com PR and reviewer logins, optionally select failed CI,
 then enable it for that task. GitHub CLI must be installed and authenticated. This is a per-task grant, not a
 project default. Enrollment records the current source baseline; it does not execute existing feedback.

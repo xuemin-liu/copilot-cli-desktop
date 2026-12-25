@@ -707,8 +707,9 @@ test('the panel offers the trigger for WSL projects and says what a review does'
   assert.doesNotMatch(linuxForm, /merge approval/)
   const panel = renderToStaticMarkup(<WorkflowAutomations profiles={[linux]} rules={[]} previews={[]} paused={false} pausedProjects={[]} />)
   assert.match(panel, /New pull request opened/)
-  assert.match(panel, /only “New pull request opened” is available/)
-  assert.match(panel, /<button disabled="" type="submit">/)
+  assert.match(panel, /Rules use GitHub CLI in Ubuntu/)
+  assert.match(panel, /WSL issue delivery requires Copilot/)
+  assert.match(panel, /<button type="submit">Create Preview rule/)
   assert.equal(resolveAutomationProject([linux, local], ''), 'local', 'a new rule starts with a project every trigger supports')
 })
 

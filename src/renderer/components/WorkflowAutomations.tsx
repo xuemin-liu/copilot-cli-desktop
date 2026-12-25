@@ -165,8 +165,7 @@ export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjec
   const profile=profiles.find(p=>p.id===selectedProject)
   const cli=(delivery??pullReview)?.cli
   const linux=!!profile?.wsl
-  // Only a pull request review runs in Linux. The other rules have no Linux launch yet.
-  const wrongProject=linux&&!pullReview
+  const wrongProject=linux&&!!delivery&&delivery.cli!=='copilot'
   useEffect(()=>{
     setModels([])
     setAvailable([])
@@ -180,7 +179,7 @@ export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjec
   },[cli,selectedProject,linux,wrongProject])
   const run=(action:()=>Promise<unknown>):void=>{setPending(true);setFailure(null);void action().catch(e=>setFailure(e instanceof Error?e.message:'Automation settings could not be saved')).finally(()=>setPending(false))}
   return <details className="workflow-automations"><summary>Automation · {paused?'Paused':`${rules.length} ${rules.length===1?'rule':'rules'}`}</summary>
-    {installedCliVersion && !isWorkflowCliVersion(installedCliVersion) && <p role="note">
+    {!linux && installedCliVersion && !isWorkflowCliVersion(installedCliVersion) && <p role="note">
       Automatic Copilot investigations and PR follow-ups in new Copilot sessions require CLI {WORKFLOW_CLI_VERSION}. Task tracking remains available.
     </p>}
     {(failure||error)&&<p role="alert">{failure||error}</p>}
@@ -191,7 +190,7 @@ export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjec
     <form onSubmit={event=>{event.preventDefault();if(!selectedProject)return;run(async()=>{await window.copilotDesktop.configureAutomation(selectedProject,repository,template,actors.split(/[\s,]+/).filter(Boolean),editing,delivery,pullReview);resetEditor()})}}>
       <label>GitHub repository<input required value={repository} placeholder="owner/repository" onChange={event=>setRepository(event.target.value)} /></label>
       <label>Trigger<select value={template} onChange={event=>{setTemplate(event.target.value as typeof template);setDelivery('investigate')}}>{(Object.keys(TRIGGERS) as AutomationTemplate[]).map(key=><option key={key} value={key}>{TRIGGERS[key].label}</option>)}</select></label>
-      {wrongProject&&<p role="status">In a WSL project, only “New pull request opened” is available. Issue and CI rules need a local project.</p>}
+      {linux&&<p role="status">Rules use GitHub CLI in {profile?.wsl?.name}. Start the distribution to poll. WSL issue delivery requires Copilot to verify permission before pushing.</p>}
       <label>{TRIGGERS[template].actors}<input required value={actors} onChange={event=>setActors(event.target.value)} placeholder={TRIGGERS[template].placeholder} /></label>
       {template==='assigned-issue'&&<label>Action<select value={delivery?'deliver-pr':'investigate'} onChange={event=>{
         setDelivery(event.target.value==='deliver-pr'?'deliver-pr':'investigate')

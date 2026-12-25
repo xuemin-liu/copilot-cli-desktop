@@ -53,7 +53,7 @@ export async function rulePreflight(root: string, request: Request, steps: RuleP
     await step(25_000, 'cli', () => (steps.cli ?? checkCli)(root, request.session))
     await step(15_000, 'gh-auth', signal => (steps.github ?? checkGithub)(signal))
     // Last, because it is the only step that writes. Installing again over the same files changes nothing.
-    if (!await step(15_000, 'skill', () => (steps.skill ?? installSkill)(request))) throw new RuleRefusal('skill')
+    if (request.session.automatic !== 'investigation' && !await step(15_000, 'skill', () => (steps.skill ?? installSkill)(request))) throw new RuleRefusal('skill')
     return found
   } catch (error) { return { problem: error instanceof RuleRefusal ? error.problem : 'git' } }
 }
@@ -88,5 +88,5 @@ async function checkGithub(signal: AbortSignal): Promise<void> {
 }
 
 async function installSkill({ session, skills }: Request): Promise<boolean> {
-  return (await installWslSkills(session.cli, skills))?.installed.includes('review-pr') === true
+  return (await installWslSkills(session.cli, skills))?.installed.includes(session.automatic === 'delivery' ? 'deliver-pr' : 'review-pr') === true
 }

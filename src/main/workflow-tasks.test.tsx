@@ -63,6 +63,9 @@ test('Tasks distinguish manual controls, excluded sessions and observed reportin
       const markup = renderToStaticMarkup(<WorkflowTasks tasks={store.list()} tabs={[{...tab, cliVersion}]} />)
       assert.doesNotMatch(markup, /Resume with task support|reports off|Structured reports|Check tracking/)
     }
+    const linux={...tab,wslDistro:'Ubuntu',cliVersion:'1.0.105'}
+    assert.match(renderToStaticMarkup(<WorkflowTasks tasks={[]} tabs={[linux]} />),/Track this conversation/)
+    assert.match(renderToStaticMarkup(<WorkflowTasks tasks={store.list()} tabs={[linux]} />),/Structured reports are unavailable/)
     for (const excluded of [{tempReviewer:{} as never}, {wslDistro:'Ubuntu'}]) {
       assert.equal(renderToStaticMarkup(<WorkflowTasks tasks={[]} tabs={[{...tab,...excluded}]} />), '')
     }

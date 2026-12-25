@@ -20,6 +20,15 @@ import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { parseWslMeetingCommand } from './wsl-meeting-commands.js'
 import { encodeFrame, FrameReader, type WslMeetingRequest } from './wsl-protocol.js'
 
+test('pr-start accepts only the current Linux prompt classification and no helper-selected target',async()=>{
+  const loop={kind:'review' as const,repository:'owner/repo',number:7}
+  const prompt={intent:'other' as const,offset:42,loop}
+  assert.deepEqual(await parseWslMeetingCommand('/r',['pr-start'],null,prompt),{command:'pr-start',offset:42,loop})
+  await assert.rejects(parseWslMeetingCommand('/r',['pr-start','8'],null,prompt))
+  await assert.rejects(parseWslMeetingCommand('/r',['pr-start'],null,{intent:'confirm',offset:0}))
+  await assert.rejects(parseWslMeetingCommand('/r',['pr-start'],null,null))
+})
+
 async function directory(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), 'wsl-binding-'))
   t.after(() => rm(dir, { recursive: true, force: true }))

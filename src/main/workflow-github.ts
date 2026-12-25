@@ -23,6 +23,7 @@ export interface GithubSnapshot {
   author?: number | null
   /** The base branch's repository: a PR whose head lives elsewhere comes from a fork. */
   baseRepository?: string
+  baseBranch?: string
   reviews?: GithubReview[]
 }
 export interface GithubReadOptions {
@@ -85,6 +86,7 @@ export async function readGithubPullMetadata(api: GithubApi, repository: string,
     repository, headRepository: head.repo ? string(record(head.repo).full_name) : '',
     branch: string(head.ref), head: headSha, base: baseSha, open: pull.state === 'open', merged: pull.merged === true, author,
     baseRepository: base.repo ? string(record(base.repo).full_name) : '',
+    ...(typeof base.ref==='string'?{baseBranch:base.ref}:{}),
   }
 }
 
@@ -201,12 +203,12 @@ export function readFailure(stderr: string): GithubReadFailed {
 }
 
 /** Uses an absolute gh executable and a non-project cwd, never a shell or repository command. */
-export async function githubCliApi(cwd: string, signal?: AbortSignal): Promise<GithubApi> {
+export async function githubCliApi(cwd: string, signal?: AbortSignal, linuxGh?: string): Promise<GithubApi> {
   const cancellation = signal ? { signal } : {}
   signal?.throwIfAborted()
   const executable = process.platform === 'win32'
     ? await findWindowsExecutable('gh', process.env, (file, args, options) => runGithubRead(file, args, { ...options, ...cancellation }))
-    : await findPosixExecutable('gh')
+    : linuxGh ?? await findPosixExecutable('gh')
   signal?.throwIfAborted()
   if (!executable || !isAbsolute(executable)) throw new Error('Install GitHub CLI and sign in before enabling follow-ups')
   return async (path, paged = false) => {

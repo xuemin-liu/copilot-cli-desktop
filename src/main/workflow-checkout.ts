@@ -5,14 +5,14 @@ import type { GitRunner } from './git-runner.js'
 import { githubRemoteRepository, type GithubSnapshot } from './workflow-github.js'
 
 /** Use the Git panel's filesystem/config trust checks before inspecting a checkout for unattended work. */
-export async function verifyWorkflowCheckout(folder:string, snapshot:GithubSnapshot, runner:GitRunner, trust:GitTrustStore):Promise<void> {
+export async function verifyWorkflowCheckout(folder:string, snapshot:GithubSnapshot, runner:GitRunner, trust:Pick<GitTrustStore, 'isTrusted'|'areIncludesApproved'>):Promise<void> {
   const repo=await enclosingRepository(folder)
   if(repo.kind!=='found'||repo.issue)throw new Error('Open a local Git checkout before enabling follow-ups')
   const scan=await scanRepoConfig(runner,repo.root,undefined,trust)
   if(scan.items.length&&!await trust.isTrusted(repo.root,scan.hash))throw new Error('Review this repository’s settings in the Git panel first')
   const ceiling=ceilingDirectories(repo.root)
   const read=async(args:readonly string[]):Promise<string>=>{
-    const result=await runner.run({cwd:repo.root,args,kind:'read',timeoutMs:30_000,maxStdoutBytes:64_000,
+    const result=await runner.run({cwd:repo.root,disableHooks:true,args,kind:'read',timeoutMs:30_000,maxStdoutBytes:64_000,
       environment:ceiling?{extra:{GIT_CEILING_DIRECTORIES:ceiling}}:undefined})
     if(result.exitCode!==0||result.timedOut||result.cancelled||result.stdoutTruncated)throw new Error('Could not verify the current checkout')
     return result.stdout.toString('utf8').trim()

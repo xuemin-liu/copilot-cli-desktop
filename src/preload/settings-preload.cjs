@@ -31,7 +31,7 @@ contextBridge.exposeInMainWorld('copilotDesktopSettings', {
   },
   get: () => ipcRenderer.invoke('desktop-settings:get'),
   measureLocalStorage: () => ipcRenderer.invoke('desktop-settings:measure-local-storage'),
-  getModelCatalog: (cli, reload) => ipcRenderer.invoke('desktop-settings:model-catalog', cli, reload),
+  getModelCatalog: (cli, reload, profileId) => ipcRenderer.invoke('desktop-settings:model-catalog', cli, reload, ...(profileId === undefined ? [] : [profileId])),
   updatePreferences: (preferences) => ipcRenderer.invoke('desktop-settings:update-preferences', preferences),
   saveTieredReview: (profileId, settings) => ipcRenderer.invoke('desktop-settings:save-tiered-review', profileId, settings),
   setLaunchAtLogin: (enabled) => ipcRenderer.invoke('desktop-settings:set-launch-at-login', enabled),

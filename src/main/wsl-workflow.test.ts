@@ -1,0 +1,125 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {mkdtemp,rm} from 'node:fs/promises'
+import {join} from 'node:path'
+import {tmpdir} from 'node:os'
+import type { WslClient } from './wsl-client.js'
+import type { WslRequest } from './wsl-protocol.js'
+import { LinuxReviewJobs } from './wsl-workflow-reviews.js'
+import { workflowRoute } from './wsl-workflow.js'
+import { wslSource } from './wsl-workflow-source.js'
+import { WorkflowStore } from './workflow-store.js'
+import {wslKey} from './wsl-location.js'
+
+const location={name:'Ubuntu',guid:'12345678-1234-1234-1234-123456789123',root:'/home/me/work'}
+const repository='owner/repo'
+const url='https://github.com/'+repository+'/pull/1'
+const identity='a'.repeat(64)
+
+test('only project GitHub reads are relayed, and background polling cannot start a stopped distro',async()=>{
+  const route=(path:string,paged=false)=>workflowRoute({op:'workflow-read',repository,path,paged})
+  assert.ok(route('repos/owner/repo/issues/1/events?per_page=100',true))
+  assert.ok(route('repos/owner/repo/pulls?state=open&per_page=100',true))
+  for(const path of ['repos/other/repo/pulls/1','repos/owner/repo/../secret','repos/owner/repo/actions/secrets','user?foo','--method=POST'])
+    assert.equal(route(path),false)
+  let running=false, calls=0, owner=identity
+  const client={call:async()=>{calls++;return {owner,data:{id:1}}}} as unknown as WslClient
+  const source=(expected?:string)=>wslSource(location,repository,()=>client,()=>location,expected,false,async()=>running)
+  await assert.rejects(source(),/not running/)
+  assert.equal(calls,0)
+  running=true
+  const live=await source()
+  assert.deepEqual(await live.api('user'),{id:1})
+  owner='b'.repeat(64)
+  await assert.rejects((await source(live.owner)).api('user'),/changed/)
+  const second={...location,guid:'other'}
+  owner=identity
+  const different=await wslSource(second,repository,()=>client,()=>second,live.owner,false,async()=>true)
+  await assert.rejects(different.api('user'),/changed/)
+  await assert.rejects(wslSource(location,repository,()=>({call:async()=>({problem:'auth'})} as unknown as WslClient),
+    ()=>location,undefined,false,async()=>true),/gh auth login/)
+})
+
+test('task ownership survives restart and rejects the same conversation in a different Linux workspace',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'linux-task-'))
+  const file=join(dir,'tasks.sqlite')
+  let tasks=new WorkflowStore(file)
+  t.after(async()=>{tasks.close();await rm(dir,{recursive:true,force:true})})
+  tasks.submitted('conversation','first','task',{repositoryPath:wslKey(location)})
+  tasks.close()
+  tasks=new WorkflowStore(file)
+  assert.throws(()=>tasks.submitted('conversation','other','other'),/another project/)
+  assert.throws(()=>tasks.manual('conversation','first','other',true,{repositoryPath:wslKey({...location,guid:'new'})}),/another project/)
+  assert.equal(tasks.active('conversation')?.projectId,'first')
+})
+
+test('Linux review grants reserve revisions and reconcile a lost POST response after restart',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'linux-review-'))
+  const tasks=new WorkflowStore(join(dir,'tasks.sqlite'))
+  const file=join(dir,'jobs.sqlite')
+  const repo={full_name:repository}
+  let head='a'.repeat(40),base='b'.repeat(40),running=true,posts=0,opens=0,closes=0,allowed=true
+  let loseReply=true
+  const items:object[]=[]
+  const client={close(){},async call(req:WslRequest,before?:()=>void,authorize?:()=>Promise<boolean>){
+    before?.()
+    switch(req.op){
+      case 'pull-check':return {
+        inspection:{complete:true,modifiedAgentConfigs:[]},
+        pin:{identity,repository:'https://github.com/'+repository,head,base},
+        snapshot:{head,base,items,actorId:7,open:true,merged:false,sameRepo:true,
+          pull:{headRepo:repository,baseRepo:repository,headRef:'topic',baseRef:'main',number:1}}}
+      case 'reviewer-open': opens++;return '/tmp/copilot-local-review-ABC123'
+      case 'reviewer-turn':return JSON.stringify({verdict:'findings',summary:'Check input',findings:['Blocking: missing validation'],followUps:[]})
+      case 'reviewer-close':closes++;return null
+      case 'pull-publish':{
+        assert.ok(await authorize!())
+        posts++
+        items.push({id:posts,kind:'issue',body:req.body,userId:'7'})
+        if (loseReply) throw new Error('Interrupted after posting')
+        return posts
+      }
+      default:throw new Error('unexpected operation')
+    }
+  }} as unknown as WslClient
+  const host:ConstructorParameters<typeof LinuxReviewJobs>[1]={
+    tasks,allowed:()=>allowed,capacity:()=>true,confirm:async()=>false,changed(){},
+    project:async()=>{
+      if (!running) throw new Error('stopped')
+      return {workspace:wslKey(location),settings:'one',reviewers:[{cli:'codex',id:'review'}],client:()=>client,reviewer:()=>client}
+    },
+    source:async()=>({owner:identity,api:async path=>path==='user'?{id:7}:
+      {state:'open',number:1,user:{id:7},head:{sha:head,ref:'topic',repo},base:{sha:base,ref:'main',repo}}}),
+  }
+  let jobs=new LinuxReviewJobs(file,host)
+  t.after(async()=>{jobs.close();tasks.close();await rm(dir,{recursive:true,force:true})})
+  await jobs.start('project',url)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(posts,1)
+  assert.equal(tasks.list()[0]?.outcome,'needs-input')
+  jobs.close()
+  jobs=new LinuxReviewJobs(file,host)
+  running=false
+  await jobs.tick()
+  assert.equal(opens,1)
+  running=true
+  loseReply=false
+  await jobs.tick()
+  assert.equal(posts,1)
+  assert.equal(tasks.list()[0]?.outcome,'ready')
+  head='c'.repeat(40)
+  allowed=false
+  await jobs.tick()
+  assert.equal(opens,1)
+  allowed=true
+  await Promise.all([jobs.tick(),jobs.tick()])
+  assert.equal(posts,2)
+  assert.equal(closes,2)
+  base='d'.repeat(40)
+  await jobs.tick()
+  assert.equal(posts,3)
+  tasks.finish(tasks.list()[0]!.id,'cancelled')
+  head='e'.repeat(40)
+  await jobs.tick()
+  assert.equal(opens,3)
+})

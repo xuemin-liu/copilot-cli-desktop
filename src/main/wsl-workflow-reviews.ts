@@ -1,0 +1,257 @@
+import { DatabaseSync } from 'node:sqlite'
+import { randomUUID, createHash } from 'node:crypto'
+import type { ReviewerEntry } from './reviewer-settings.js'
+import type { WorkflowStore } from './workflow-store.js'
+import type { WslClient } from './wsl-client.js'
+import type { LinuxPull, PullCheck } from './wsl-protocol.js'
+import { parseGithubPullUrl, readGithubPullMetadata } from './workflow-github.js'
+import { readTieredRevision } from './tiered-review-input.js'
+import { validLinuxPull, exactLinuxPost, linuxVerdict } from './wsl-verdict.js'
+import { PR_LOOP_LIMIT, DEFAULT_PR_MARKER, isMarked } from './pr-loop-rules.js'
+import type { OpenSource } from './wsl-workflow-source.js'
+
+interface Job {
+  id:string
+  project:string
+  workspace:string
+  settings:string
+  owner:string
+  url:string
+  session:string
+  task:string
+  refs:{head:string;base:string}
+  identity:string
+  actor:string
+  history:string[]
+  state:'watching'|'running'|'publishing'|'held'|'ended'
+  path?:string
+  pending?:{key:string;body:string;pull:LinuxPull}
+}
+
+interface Project {
+  workspace:string
+  settings:string
+  reviewers:ReviewerEntry[]
+  client():Pick<WslClient,'call'>
+  reviewer():Pick<WslClient,'call'|'close'>
+}
+interface Host {
+  tasks:WorkflowStore
+  source:OpenSource
+  project(id:string):Promise<Project>
+  allowed(id:string,workspace:string,settings:string):boolean
+  capacity(id:string,repository:string,number:number):boolean
+  confirm(project:string,url:string,body:string,current:()=>boolean):Promise<boolean>
+  changed():void
+}
+
+function keyOf(checked:PullCheck) {
+  const {head,base,items,actorId}=checked.snapshot
+  const replies=items.filter(item=>String(item.userId)===String(actorId) && typeof item.body==='string' && isMarked(item.body,DEFAULT_PR_MARKER))
+    .map(item=>[item.kind,item.id,item.body]).sort()
+  return createHash('sha256').update(JSON.stringify([head,base,replies])).digest('hex')
+}
+
+// A durable grant belongs to a Tasks row, never a terminal. A crash after a claim cannot
+// replay a provider invocation or a POST. Only the Linux worker may remove its checkout.
+export class LinuxReviewJobs {
+  private readonly db:DatabaseSync
+  private readonly polling=new Set<string>()
+  private readonly running=new Map<string,{project:string;stop():void}>()
+  private closed=false
+  constructor(path:string,private readonly host:Host) {
+    this.db=new DatabaseSync(path)
+    this.db.exec('CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, value TEXT NOT NULL)')
+  }
+  private list():Job[] {
+    if (this.closed) return []
+    return this.db.prepare('SELECT value FROM jobs').all().map(row=>JSON.parse(String(row.value)) as Job)
+  }
+  private save(job:Job) {
+    if (this.closed) throw new Error('Workflow storage closed.')
+    this.db.prepare('INSERT OR REPLACE INTO jobs VALUES (?,?)').run(job.id,JSON.stringify(job))
+  }
+  private active(job:Job) {
+    return !this.closed && job.state!=='ended' && this.host.tasks.active(job.session)?.id===job.task
+  }
+  private note(job:Job,message:string,status:'working'|'ready'|'blocked'|'needs-input'='working') {
+    if (!this.active(job)) return
+    this.host.tasks.automationStatus(job.task,status,message)
+    this.host.changed()
+  }
+  has(repository:string,number:number) {
+    return this.list().some(job=>job.id===repository.toLowerCase()+'/'+number && (this.active(job)||!!job.path||!!job.pending||job.state==='running'))
+  }
+  count() {return this.list().filter(job=>this.active(job)).length}
+  slots(project?:string) {return [...this.running.entries()].filter(([,v])=>!project||v.project===project).map(([id])=>id)}
+  cancel(task:string) {
+    const job=this.list().find(job=>job.task===task)
+    if (job) this.running.get(job.id)?.stop()
+  }
+  interrupt(project?:string) {
+    for (const run of this.running.values()) if (!project || run.project===project) run.stop()
+  }
+  close() {
+    this.closed=true
+    this.interrupt()
+    this.db.close()
+  }
+  async start(project:string,url:string,expected?:string,current=()=>true) {
+    const {repository,number}=parseGithubPullUrl(url)
+    const id=repository.toLowerCase()+'/'+number
+    const target=await this.host.project(project)
+    const source=await this.host.source(project,repository,expected)
+    const revision=await readTieredRevision(source.api,url)
+    if (!revision || !source.owner || !target.reviewers.length) throw new Error('Choose your own open same-repository PR and configure Linux reviewers.')
+    const refs={head:revision.headRef,base:revision.baseRef}
+    const pull={url,head:revision.head,base:revision.base,refs}
+    const checked=await target.client().call({op:'pull-check',pull,inspect:true})
+    const me=await source.api('user') as {id:number}
+    if (this.closed || !validLinuxPull(pull,checked) || !checked.inspection || String(me.id)!==String(checked.snapshot.actorId)
+      || !current() || !this.host.allowed(project,target.workspace,target.settings)
+      || !this.host.capacity(project,repository,number) || this.has(repository,number))
+      throw new Error('Check GitHub identity, Linux reviewer capacity, existing reservations and automatic work.')
+    const previous=this.list().find(job=>job.id===id)
+    const key=keyOf(checked)
+    if (previous?.history.includes(key)) throw new Error('This revision already has a Linux review claim. Check Tasks and the PR.')
+    const session=randomUUID()
+    const task=this.host.tasks.submitted(session,project,'Linux review of '+repository+' #'+number,
+      {repositoryPath:target.workspace,pullUrl:url,origin:'automation'})
+    const job:Job={id,project,session,task:task.id,workspace:target.workspace,settings:target.settings,owner:source.owner,
+      identity:checked.pin.identity,url,refs,actor:String(me.id),state:'watching',history:previous?.history??[]}
+    try {this.save(job)} catch(error){this.host.tasks.finish(task.id,'cancelled');throw error}
+    this.host.changed()
+    void this.poll(job).catch(()=>this.host.changed())
+  }
+  async tick() {
+    await Promise.all(this.list().map(job=>this.poll(job)))
+  }
+  private async poll(job:Job) {
+    if (this.polling.has(job.id) || job.state==='held' || !this.active(job)) return
+    this.polling.add(job.id)
+    let stopped=false
+    let worker:ReturnType<Project['reviewer']>|undefined
+    const current=()=>!stopped && this.active(job) && this.host.allowed(job.project,job.workspace,job.settings)
+    const guard=()=>{if(!current()) throw new Error('Review paused or changed.')}
+    try {
+      if (!current()) return
+      if (job.state==='running' || job.path) {
+        job.state='held'
+        this.save(job)
+        this.note(job,'Review interrupted. Inspect the Linux checkout and PR before continuing. '+(job.path??''),'needs-input')
+        return
+      }
+      const {repository,number}=parseGithubPullUrl(job.url)
+      const target=await this.host.project(job.project)
+      guard()
+      if (target.workspace!==job.workspace || target.settings!==job.settings) throw new Error('Linux settings changed.')
+      const source=await this.host.source(job.project,repository,job.owner)
+      const metadata=await readGithubPullMetadata(source.api,repository,number)
+      if (!metadata.open && !job.pending) {
+        guard()
+        job.state='ended'
+        this.save(job)
+        this.host.tasks.automationStatus(job.task,'ready','The PR closed. Review monitoring has stopped.')
+        this.host.changed()
+        return
+      }
+      const pull:LinuxPull={url:job.url,identity:job.identity,refs:job.refs,head:metadata.head,base:metadata.base}
+      const read=async()=>{
+        guard()
+        const revision=await readTieredRevision(source.api,job.url)
+        if (!revision || revision.head!==pull.head || revision.base!==pull.base || revision.headRef!==job.refs.head || revision.baseRef!==job.refs.base)
+          throw new Error('PR changed.')
+        const check=await target.client().call({op:'pull-check',pull,inspect:true},guard)
+        guard()
+        if (!check.inspection || !validLinuxPull(pull,check) || String(check.snapshot.actorId)!==job.actor) throw new Error('Linux identity changed.')
+        return check
+      }
+      const first=await read()
+      if (job.pending) {
+        const pending=job.pending
+        const found=first.snapshot.items.filter(item=>item.kind==='issue' && item.body===pending.body && String(item.userId)===job.actor)
+        if (found.length!==1) throw new Error('Unknown publication outcome.')
+        delete job.pending
+        job.state='watching'
+        this.save(job)
+      }
+      const key=keyOf(first)
+      if (job.history.includes(key)) {
+        this.note(job,'Reviewed '+pull.head.slice(0,12)+'. Watching for updates and marked replies.','ready')
+        return
+      }
+      if (job.history.length>=PR_LOOP_LIMIT) {
+        this.note(job,'Review limit reached. Check the PR.','needs-input')
+        return
+      }
+      if (!this.host.capacity(job.project,repository,number)) return
+      guard()
+      this.running.set(job.id,{project:job.project,stop(){stopped=true;worker?.close()}})
+      const fresh=async()=>{
+        const checked=await read()
+        if (keyOf(checked)!==key) throw new Error('PR changed during review.')
+        return checked
+      }
+      job.history.push(key)
+      job.state='running'
+      this.save(job)
+      this.note(job,'Reviewing '+pull.head.slice(0,12)+' in Linux.')
+      const comments:string[]=[]
+      let clean=true
+      for (const reviewer of target.reviewers) {
+        const {pin,snapshot}=await fresh()
+        guard()
+        worker=target.reviewer()
+        try {
+          const path=await worker.call({op:'reviewer-open',code:pin,reviewer},guard)
+          if (!/^\/tmp\/copilot-local-review-[A-Za-z0-9]{6}$/.test(path)) throw new Error('Invalid checkout.')
+          job.path=path
+          this.save(job)
+          await fresh()
+          const reply=await worker.call({op:'reviewer-turn',turn:{mode:'pr',kind:'post',round:1,changes:'',snapshot:'',
+            post:JSON.stringify({url:job.url,head:pull.head,base:pull.base,reviewContext:snapshot.reviewContext}),
+            replies:JSON.stringify(snapshot.items)}},guard)
+          const verdict=linuxVerdict(reply,'['+reviewer.cli+']',pull.head,pull.base,randomUUID(),false)
+          if (verdict.kind!=='approved') clean=false
+          comments.push(verdict.body.replace(/^Approved at [a-f0-9]+/,'No findings'))
+        } finally {
+          try {
+            await worker.call({op:'reviewer-close'})
+            delete job.path
+            this.save(job)
+          } finally {worker.close();worker=undefined}
+        }
+      }
+      const body='Linux PR review\n\n'+comments.join('\n\n')
+      await fresh()
+      if (clean && !await this.host.confirm(job.project,job.url,body,current)) {
+        job.state='held'
+        this.save(job)
+        this.note(job,'No findings. Publication was declined.','needs-input')
+        return
+      }
+      await fresh()
+      guard()
+      job.pending={body,pull,key}
+      job.state='publishing'
+      this.save(job)
+      const remote=await target.client().call({op:'pull-publish',pull,actor:job.actor,body},guard,async()=>current())
+      if (!exactLinuxPost((await read()).snapshot,remote,body)) throw new Error('Unverified publication.')
+      delete job.pending
+      job.state='watching'
+      this.save(job)
+      this.note(job,'Review posted. Watching for updates and marked replies.','ready')
+    } catch {
+      if (this.closed) return
+      if (job.pending) this.note(job,'Publication uncertain. Check the PR. Desktop will reconcile without posting again.','needs-input')
+      else if (job.state==='running') {
+        job.state='held'
+        this.save(job)
+        this.note(job,'Review stopped after the claim. Check Linux reviewers and the PR. '+(job.path??''),'needs-input')
+      } else this.note(job,'Start WSL, run gh auth login, check project trust and fetch both PR branches.','blocked')
+    } finally {
+      this.running.delete(job.id)
+      this.polling.delete(job.id)
+    }
+  }
+}

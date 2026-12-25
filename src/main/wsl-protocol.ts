@@ -75,6 +75,7 @@ export interface LinuxReviewTurn {
 export interface LinuxSwitchSource { cli: SessionCli; id: string; launchId: string | null }
 
 export interface WslSession {
+  automatic?: 'schedule' | 'investigation' | 'delivery' | 'review'
   imported?: boolean
   cli: SessionCli
   title: string | null
@@ -96,6 +97,7 @@ export interface LinuxCommand {
 
 /** Only relay the classification and position of a Linux user prompt, never the session log. */
 export interface WslHostPrompt {
+  loop?: import('./pr-loop-request.js').PrLoopRequest | import('./pr-loop-request.js').PrQueueRequest
   intent: 'host-meeting' | 'co-work' | 'review-meeting' | 'review-and-fix-local' | 'deliver-pr' | 'review-and-fix-pr' | 'other' | 'confirm'
   offset: number
   asked?: PrReviewAndFixRequest
@@ -111,6 +113,7 @@ export type WslPrAction =
 
 /** Only the private relay for a live launch can send these messages. */
 export type WslMeetingRequest =
+  | { command: 'pr-start'; offset: number; loop: NonNullable<WslHostPrompt['loop']> }
   | ({ command: 'pr-reviewers' } & WslPrAction)
   | { command: 'join'; id: string; role: string | null; offset: number }
   | { command: 'status' | 'next' | 'leave' | 'end' }
@@ -142,6 +145,10 @@ export type WslRequest =
   | { op: 'meeting'; sessionId: string | null; cli: SessionCli }
   | { op: 'meeting-changes'; localReview?: LocalReview }
   | { op: 'local-pin'; local: LocalReview }
+  | { op: 'tier-catalog'; cli: 'claude' | 'codex' }
+  | { op: 'tier-prepare'; revision: import('./tiered-review.js').ReviewRevision }
+  | { op: 'tier-run'; entry: ReviewerEntry; instruction: string; packet: object }
+  | { op: 'tier-context'; findings: import('./tiered-review.js').ReviewFindingGroup[] }
   | { op: 'reviewer-open'; pin: LinuxReviewPin; local: LocalReview; reviewer: ReviewerEntry }
   | { op: 'reviewer-open'; code: CodePin | null; reviewer: ReviewerEntry; hostHead?: string }
   | { op: 'code-pin'; target?: DeliveryTarget; beforePush?: CodePin }
@@ -159,7 +166,10 @@ export type WslRequest =
   | { op: 'worktree'; name: string; timeoutMinutes: number; start?: string }
   /** `rule-worktree`: what this folder is on, and the hash of the CLI's review guide, read just before a rule's session starts in it.
    * `rule-preflight`: whether a rule can review a pull request here, before anything is made. It installs the skill, so it is no read. */
-  | { op: 'rule-worktree'; cli: SessionCli }
+  | { op: 'rule-worktree'; cli: SessionCli; skill?: "deliver-pr" | "review-pr" }
+  | { op: 'workflow-observe'; sessionId: string; launch: string }
+  | { op: 'workflow-checkout'; repository: string; branch: string; head: string }
+  | { op: 'workflow-read'; repository: string; path: string; paged: boolean; owner?: string }
   | { op: 'rule-preflight'; session: WslSession; head: string; branch: string; skills: WslSkillBundle }
   /** The repository's existing linked worktrees, or with `path` only that folder if it is one. Changes nothing. */
   | { op: 'worktrees'; path?: string }
@@ -189,6 +199,10 @@ interface Responses {
   'code-pin': CodePin
   'pull-check': PullCheck
   'pull-publish': number
+  'tier-catalog': import('./cli-model-catalog.js').CliModelOption[]
+  'tier-prepare': string
+  'tier-run': { message:string; usage?:import('./tiered-review.js').ProviderUsage }
+  'tier-context': Record<string,string>
   'reviewer-open': string
   'reviewer-turn': string
   'reviewer-close': null
@@ -201,6 +215,9 @@ interface Responses {
   worktree: { path: string }
   'rule-worktree': { repository: string; head: string; branch: string; guide: string | null }
   'rule-preflight': RuleCheckout | { problem: RuleProblem }
+  'workflow-observe': import('./wsl-workflow-observer.js').ConversationProof | null
+  'workflow-checkout': boolean
+  'workflow-read': import('./wsl-workflow.js').WorkflowRead
   worktrees: LinuxWorktree[]
   /** `start` answers with the pre-launch snapshot (null when too large to keep on the host); `check` with an ID or null. */
   discovery: string | null | DiscoveryStart

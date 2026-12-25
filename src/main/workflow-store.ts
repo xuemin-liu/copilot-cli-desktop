@@ -137,6 +137,7 @@ export class WorkflowStore {
   submitted(sessionId: string, projectId: string, request: string, metadata:TaskContext = {}): WorkflowTask {
     if (!isValidSessionId(sessionId)) throw new Error('Invalid session')
     const current = this.active(sessionId)
+    if (current && (current.projectId !== projectId || (current.repositoryPath?.startsWith('wsl:') && (current.repositoryPath!==metadata.repositoryPath || current.worktreePath!==metadata.worktreePath)))) throw new Error('This conversation already has a task in another project.')
     if (current) { const next: WorkflowTask = { ...current, ...context(metadata), outcome: 'working', question:'',...(current.awaitingSubmission?{request:text(request.slice(0,16_000),4000),awaitingSubmission:false}:{}), updatedAt: Date.now() }; this.save(next); return next }
     this.db.exec('BEGIN IMMEDIATE')
     try {
@@ -160,6 +161,7 @@ export class WorkflowStore {
   manual(sessionId:string,projectId:string,title:string,replace:boolean,metadata:TaskContext={}):WorkflowTask {
     if(!isValidSessionId(sessionId)||typeof replace!=='boolean'||!text(title,120).trim())throw new Error('Invalid task choice')
     const previous=this.active(sessionId)
+    if (previous && (previous.projectId !== projectId || (previous.repositoryPath?.startsWith('wsl:') && (previous.repositoryPath!==metadata.repositoryPath || previous.worktreePath!==metadata.worktreePath)))) throw new Error('This conversation already has a task in another project.')
     if(previous&&!replace)throw new Error('This session already has an active task')
     if(!previous&&replace)throw new Error('The original task is no longer active')
     this.db.exec('BEGIN IMMEDIATE')
@@ -174,6 +176,12 @@ export class WorkflowStore {
     const task=this.list().find(task=>task.id===id)
     if(!task||!['completed','cancelled'].includes(task.outcome))throw new Error('Only completed or ended task history can be deleted')
     this.db.prepare('DELETE FROM tasks WHERE id=?').run(id);this.cachedTasks=null
+  }
+  automationStatus(id:string,outcome:'working'|'blocked'|'ready'|'needs-input',summary:string):void {
+    const task=this.list().find(t=>t.id===id)
+    if (!task || task.origin!=='automation' || this.active(task.sessionId)?.id!==id) return
+    if (task.outcome!==outcome || task.summary!==summary)
+      this.save({...task,outcome,summary:text(summary,4000),updatedAt:Date.now()})
   }
   manualOutcome(id:string,outcome:import('./workflow-types.js').TaskOutcome):void {
     const task=this.list().find(task=>task.id===id)

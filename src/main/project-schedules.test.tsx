@@ -473,6 +473,33 @@ test('input validation, masking, schedule limits and launch errors', async () =>
   store.close()
 })
 
+test('a due WSL schedule passes the exact occurrence once across concurrent ticks and restart',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'wsl-schedule-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const file=join(dir,'schedules.sqlite')
+  const location={name:'Ubuntu',guid:'11111111-2222-3333-4444-555555555555',root:'/home/u/repo'}
+  const workspace={...createWorkspaceProfile('.'),path:null,wsl:location,id:input.projectId}
+  const markup=renderToStaticMarkup(<ScheduleDialog rows={[]} profiles={[workspace]} activeProfileId={workspace.id}
+    paused={false} pausedProjects={[]} error={null} close={()=>{}} />)
+  assert.match(markup,/Ubuntu.*home\/u\/repo/)
+  const calls:string[][]=[]
+  const linux:ScheduleHost={...host,launch:async(row,occurrence,current)=>{
+    assert.equal(current(),true)
+    assert.equal(row.snapshot,'a'.repeat(64))
+    calls.push(scheduledArgs(row.cli,occurrence,row.text,'/usr/bin/copilot'))
+    return 'linux-session'
+  }}
+  let store=new ProjectSchedules(file,linux)
+  store.create({...input,cli:'copilot'},'a'.repeat(64),'default',0)
+  await Promise.all([store.tick(1000),store.tick(1000)])
+  store.close()
+  store=new ProjectSchedules(file,linux)
+  await store.tick(1200)
+  assert.deepEqual(calls,[scheduledArgs('copilot',store.list()[0]!.history[0]!.id,input.text,'/usr/bin/copilot')])
+  assert.equal(store.list()[0]?.history[0]?.sessionId,'linux-session')
+  store.close()
+})
+
 test('creation dialog offers four CLIs and all timing modes with disclosure', () => {
   const markup = renderToStaticMarkup(<ScheduleDialog rows={[]} profiles={[createWorkspaceProfile('.')]} activeProfileId={null}
     paused={false} pausedProjects={[]} error={null} close={() => {}} />)
