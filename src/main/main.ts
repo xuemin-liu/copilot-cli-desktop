@@ -6720,7 +6720,7 @@ function pasteWslPrompt(tabId: string, session: PtySession, relay: WslPromptRela
   const landed = () => {
     const frame = session.copilotInputFrame
     return session.idleCopilotPrompt === 'draft' && !!frame
-      && pasteLanded(session.composer, text, { requireClipEvidence: true, visibleRows: frame.body })
+      && pasteLanded(session.composer, text, { requireClipEvidence: true, visibleRows: frame.body, canWrap: frame.canWrap })
   }
   wslReviewIntents.get(session)?.invalidate()
   notePromptInput(tabId, sequence)
@@ -7019,7 +7019,11 @@ function noteDesktopSendInput(tabId: string, data: string): void {
   const interrupt = data === '\x03' || data === '\x1b'
   const tab = tabsState.tabs.find(t => t.id === tabId)
   const approval = tab?.wslDistro && managedTabs.get(tabId)?.session.screenActivity === 'approval-needed'
-  if (!interrupt && (tab?.status === 'approval-needed' || (approval && /^(?:[1-9yYnN]|\r|\x1b[[O][AB])$/.test(data)))) return
+  const held = heldInput.get(tabId)
+  // Input buffered during the second Linux check always takes over the
+  // delivery. The scheduled text itself might have raised the raw badge.
+  if (!interrupt && !(held && wslDeliveryHolds.has(held))
+    && (tab?.status === 'approval-needed' || (approval && /^(?:[1-9yYnN]|\r|\x1b[[O][AB])$/.test(data)))) return
   let changed = false
   const loop = keepGoingLoops.get(tabId)
   if (loop?.active) { stopKeepGoing(loop, interrupt ? 'interrupted' : 'person-typed'); changed = true }
@@ -17233,6 +17237,10 @@ function notePromptInput(tabId: string, input: string, dialogShown = sessionDial
   const session = managedTabs.get(tabId)?.session
   const prompt = promptDrafts.get(tabId)
   if (!prompt) return
+  // A question quoted in the person's draft can set the raw approval
+  // badge. A submission from a populated composer still needs a receipt.
+  if (tab?.wslDistro && prompt.approvalPending && input.endsWith('\r') && session?.screenActivity !== 'approval-needed'
+    && session?.copilotInputFrame?.empty === false) prompt.approvalEnded()
   const track = tab?.wslDistro && !prompt.approvalPending && !prompt.beforeFirstEnter
   const pending = tab?.wslDistro ? wslPromptRecovery.get(prompt) : undefined
   const relay = track && promptRelay(tab)

@@ -15572,6 +15572,8 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
   'delivery approval words', 'delivery approval menu', 'delivery missing interaction',
   'delivery loop choice', 'delivery loop navigation', 'delivery loop interrupt', 'delivery loop manual',
   'delivery capped', 'delivery capped filename', 'delivery below cap',
+  'delivery approval takeover', 'queued approval words', 'idle approval words',
+  'delivery split ID takeover', 'delivery split filename', 'delivery short marker takeover', 'delivery unsized marker',
   'answer boxed other number', 'answer boxed multiline', 'answer unknown layout', 'answer unknown keep going',
   'answer before poll', 'answer read gap', 'answer two steps', '/rename New name', '/changelog', '/undo', '/login', '/statusline',
   'answer choice', 'answer typed', 'answer then queue', 'queued while working', 'first quick', 'first abort', 'first missing',
@@ -15631,11 +15633,12 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       return
     }
     if (!action.endsWith('keep going')) await schedule(action.startsWith('delivery suffix') ? longText :
-      action.startsWith('delivery filename') ? 'Check the file "release notes.md"' :
+      action.startsWith('delivery filename') || action.startsWith('delivery split') ? 'Check the file "release notes.md"' :
+      action.includes('marker') || action === 'collapsed echo' ? Array.from({ length: 20 }, (_, i) => 'Item ' + i).join('\n') :
       action.startsWith('delivery approval') ? 'Find the string Do you want to continue in the docs' :
       ['delivery capped', 'delivery capped filename', 'delivery below cap'].includes(action)
         ? 'Check each test report. '.repeat(60) + 'Read "release notes.md".' :
-      action === 'delivery tall' ? 'Check each test report. '.repeat(31).trim() : 'Check CI')
+      action === 'delivery tall' ? 'Check each test report. '.repeat(48).trim() : 'Check CI')
     if (action === 'manual read gap') {
       unavailable = true
       h.desktopSendTick()
@@ -15728,6 +15731,11 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
         frame('', 'Enter to select · Esc to cancel')
         await pause(200)
         await write(action === 'answer choice' ? '\x1b[B' : 'my answer')
+      } else if (action === 'queued approval words') {
+        const text = 'Find the string Do you want to continue in the docs'
+        await write(text)
+        frame(text, '● Working esc esc edit prompt')
+        await pause(200)
       } else if (action === 'queued draft hints' || action === 'queued transcript hints') {
         const text = action === 'queued draft hints' ? 'Show Enter to select in the UI' : 'queued question'
         await write(text)
@@ -15735,6 +15743,12 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
         spawn.emitData('\x1b[2J\x1b[H' + above + '────────\r\n❯ ' + text + '\r\n────────\r\n● Working esc esc edit prompt')
         await pause(200)
       } else await write('queued question')
+    }
+    if (action === 'idle approval words') {
+      const text = 'Find the string Do you want to continue in the docs'
+      await write(text)
+      frame(text)
+      await pause(200)
     }
     if (action === 'manual double completed skill' || action === 'manual double polled skill') {
       await write('/my-pro'); await write('\t'); frame('/my-project-skill'); await pause(200)
@@ -15886,7 +15900,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       await h.request('desktop:schedule-occurrence', held.id, 'send-now-here', (await confirmation()).token)
       await waitFor(pasted, messages => messages.length === 1, 'the person confirmed the last input')
     }
-    if (action.startsWith('manual double') || action.startsWith('queued ') || ['panel transcript recall', 'manual triple', 'answer then queue', 'answer cursor queue', 'first missing'].includes(action)) {
+    if (action.startsWith('manual double') || action.startsWith('queued ') || ['idle approval words', 'panel transcript recall', 'manual triple', 'answer then queue', 'answer cursor queue', 'first missing'].includes(action)) {
       assert.deepEqual(pasted(), [], 'the last submission still needs its own receipt')
       userMessages++
       for (let tick = 0; tick < 3; tick++) { h.desktopSendTick(); await pause(60) }
@@ -15898,10 +15912,14 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     assert.equal(pasted().length, 1)
     const inputs = spawn.written.length
     const echo = pasted()[0]!.slice(6, -6).replace(/\n/g, '\r\n  ')
-    delayProbe = action === 'probe timeout' || action === 'echo changed during probe'
+    delayProbe = action === 'probe timeout' || action === 'echo changed during probe' || action === 'delivery approval takeover'
     spawn.emitData('\x1b[?25l')
-    if (action.startsWith('delivery suffix') || action.startsWith('delivery filename') || action === 'delivery joined' || action === 'delivery approval menu') {
+    if (action.startsWith('delivery suffix') || action.startsWith('delivery filename') || action === 'delivery joined'
+        || action === 'delivery approval menu' || action.startsWith('delivery split') || action.includes('marker')) {
       if (action === 'delivery approval menu') spawn.emitData('\x1b[2J\x1b[HDo you want to allow this command?\r\n❯ 1. Yes\r\n2. No')
+      else if (action.startsWith('delivery split ID')) frame(echo.replace('Desktop', 'Desk\r\n  top'))
+      else if (action === 'delivery split filename') frame(echo.replace('release notes', 'release\r\n  notes'))
+      else if (action.includes('marker')) frame(action.endsWith('takeover') ? '[Paste #1 - 20 lines]' : '[Paste #1]')
       else frame(action === 'delivery joined' ? echo.replace('\r\n  ', ' ') :
         action.startsWith('delivery filename') ? echo.replace('release notes', 'releasenotes') : longText.slice(7))
       if (action.endsWith('takeover')) await write('x')
@@ -15943,7 +15961,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     }
     if (action.startsWith('delivery capped') || action === 'delivery below cap') {
       const height = Math.max(3, Math.floor((spawn.rows - 4) / 2))
-      const rows = pasted()[0]!.slice(6, -6).split('\n').flatMap(line => line.match(/.{1,68}/g)!)
+      const rows = [...Array<string>(20).fill('Check each test report. '.repeat(3).trim()), 'Read "release notes.md".']
       assert.ok(rows.length > height)
       const suffix = rows.slice(action === 'delivery below cap' ? 1 - height : -height).join('\r\n  ')
       assert.ok(suffix.includes('release notes.md'))
@@ -15953,8 +15971,8 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
         assert.deepEqual(spawn.written.slice(inputs), [], 'only an intact height-limited suffix is accepted')
         return
       }
-    } else frame(action === 'collapsed echo' ? '[Paste #1 +2 lines]' : action === 'delivery tall'
-      ? pasted()[0]!.slice(6, -6).split('\n').flatMap(line => line.match(/.{1,48}/g)!).join('\r\n  ') : echo)
+    } else frame(action === 'collapsed echo' ? '[Paste #1 - 21 lines]' : action === 'delivery tall'
+      ? [echo.split('\r\n')[0]!, ...Array<string>(16).fill('Check each test report. '.repeat(3).padEnd(75))].join('\r\n  ') : echo)
     if (action === 'delivery missing interaction') {
       await waitFor(() => spawn.written.slice(inputs).includes('\r'), Boolean, 'submitted once')
       userMessages++
@@ -15971,6 +15989,13 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     if (delayProbe) {
       await waitFor(() => !!releaseProbe, Boolean, 'probe pending after the matching echo')
       await write('my unsaved question')
+      if (action === 'delivery approval takeover') {
+        delayProbe = false
+        releaseProbe!()
+        await waitFor(() => spawn.written.at(-1), value => value === 'my unsaved question', 'takeover text replayed')
+        assert.deepEqual(spawn.written.slice(inputs), ['\x03', 'my unsaved question'])
+        return
+      }
       if (action === 'probe timeout') unavailable = true
       else { frame('some other draft'); await pause(200) }
       delayProbe = false

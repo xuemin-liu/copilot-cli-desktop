@@ -347,10 +347,16 @@ const MIN_PASTE_EVIDENCE = 60
  * with the size it reports, or the text itself. A box too small for the text shows its end.
  */
 export function pasteLanded(composer: Composer | null, pasted: string,
-  { requireClipEvidence = false, visibleRows }: { requireClipEvidence?: boolean; visibleRows?: readonly string[] } = {}): boolean {
+  { requireClipEvidence = false, visibleRows, canWrap }: {
+    requireClipEvidence?: boolean; visibleRows?: readonly string[]; canWrap?: (row: number, spaces: number) => boolean
+  } = {}): boolean {
   if (composer?.state !== 'text' || !composer.cursorAtEnd) return false
   const text = pasted.replace(/\r\n?/g, '\n').replace(CONTROL_CHARS, '')
   const breaks = text.split('\n').length - 1
+  if (requireClipEvidence && composer.text.startsWith('[Paste')) {
+    const marker = /^\[Paste#\d+-(\d+)lines\]$/.exec(composer.text)
+    return !!marker && breaks >= 10 && Number(marker[1]) === breaks + 1
+  }
   const lines = /^\[Past(?:e|edtext)#\d+(?:[+-](\d+)lines?)?\]$/i.exec(composer.text)
   if (lines) return lines[1] === undefined || Number(lines[1]) === breaks || Number(lines[1]) === breaks + 1
   const chars = /^\[PastedContent(\d+)chars\]$/i.exec(composer.text)
@@ -370,14 +376,19 @@ export function pasteLanded(composer: Composer | null, pasted: string,
       while (hidden > 0 && start < text.length) if (!/\s/.test(text[start++]!)) hidden--
       while (start < text.length && /\s/.test(text[start]!)) start++
     }
-    let rest = text.slice(start)
+    let rest = text.slice(start).replace(/\t/g, '    ').replace(/ +$/gm, '')
+    let continuation = false
     for (const [index, row] of visibleRows.entries()) {
-      const shown = start && index === 0 ? row.trimStart() : row
+      const shown = (continuation || (start && index === 0) ? row.trimStart() : row).trimEnd()
       if (!rest.startsWith(shown)) return false
       rest = rest.slice(shown.length)
-      // At a wrap the space may be displayed at the start of the next row.
-      if (!rest.startsWith(visibleRows[index + 1] ?? '\n')) rest = rest.replace(/^ +/, '')
-      if (rest.startsWith('\n')) rest = rest.slice(1)
+      continuation = !!rest && !rest.startsWith('\n')
+      if (continuation) {
+        const spaces = /^ */.exec(rest)![0].length
+        if (!canWrap?.(index, spaces)) return false
+        rest = rest.slice(spaces)
+      } else if (rest) rest = rest.slice(1)
+      else if (index !== visibleRows.length - 1) return false
     }
     return rest === '' && text !== ''
   }

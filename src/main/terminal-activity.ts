@@ -218,7 +218,7 @@ export class TerminalActivity {
 
   /** Keep the transcript, composer and current controls separate, even on
    * narrow terminals where the sidebar hint is omitted. */
-  get copilotInputFrame(): { empty: boolean; controls: string; body: string[]; outside: string } | null {
+  get copilotInputFrame() {
     if (this.cli !== 'copilot') return null
     const rows = this.currentRows()
     if (!rows) return null
@@ -233,7 +233,35 @@ export class TerminalActivity {
         body[i] = body[i]!.replace(/^  /, '')
       }
     }
-    return { empty: bottom === top + 2 && rows[top + 1]!.trim() === '❯', controls, body,
+    // Copilot 1.0.105 wraps text five cells short of the terminal width.
+    // Count terminal cells, including wide characters, rather than UTF-16
+    // units. Only inspect these cells when checking a multi-row paste.
+    const canWrap = (index: number, spaces: number) => {
+      const screen = this.term.buffer.active
+      const row = screen.baseY + top + index + 1
+      const current = screen.getLine(row), next = screen.getLine(row + 1)
+      if (!current || !next || !body[index]?.trim() || !body[index + 1]?.trim()) return false
+      if (next.isWrapped) return true
+      let last = this.term.cols - 1
+      while (last >= 0 && !current.getCell(last)?.getChars().trim()) last--
+      // xterm's default Unicode tables count e.g. ✅ and ⚠️ as one
+      // cell, but Copilot reserves two when deciding where to wrap.
+      let used = last + (current.getCell(last)?.getWidth() ?? 1) - 2
+      for (let x = 2; x <= last; x++) {
+        const cell = current.getCell(x)
+        if (cell?.getWidth() === 1 && /\p{Emoji_Presentation}|\uFE0F/u.test(cell.getChars())) used++
+      }
+      const available = this.term.cols - 5
+      if (!spaces) return used >= available - 1
+      let word = 0
+      for (let x = 2; x < this.term.cols; x++) {
+        const cell = next.getCell(x)
+        if (!cell || (cell.getWidth() && !cell.getChars().trim())) break
+        word++
+      }
+      return used + spaces + word >= available
+    }
+    return { empty: bottom === top + 2 && rows[top + 1]!.trim() === '❯', controls, body, canWrap,
       outside: [...rows.slice(0, top), controls].join('\n') }
   }
 

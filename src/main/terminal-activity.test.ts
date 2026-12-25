@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { classifyScreen, TerminalActivity, type Composer } from './terminal-activity.js'
+import { pasteLanded } from './session-task.js'
 import type { ScreenActivity } from './types.js'
 
 const rule = '─'.repeat(32)
@@ -420,6 +421,36 @@ test('the composer reports a paste as each CLI shows it, taller than the rows th
     const screen = await shownIn(t, cli, boxFrame([first, ...rows], footer, [22, 8]))
     const text = (cli === 'copilot' ? 'first' : '') + rows.join('').replace(/\s+/g, '')
     assert.deepEqual(screen.composer, { state: 'text', text, cursorAtEnd: true }, cli)
+  }
+})
+
+test('WSL paste checks accept the wrapped rows of Copilot 1.0.105 without accepting a changed filename', async t => {
+  // Body rows captured at 80 × 24 from the signed-out Linux CLI.
+  const id = '[Copilot CLI Desktop · scheduled · 001122334455]'
+  const examples: [string, string[]][] = [
+    ['Check the file "release notes.md". '.repeat(8).trim(), Array<string>(4).fill('Check the file "release notes.md". Check the file "release notes.md".')],
+    ['Check the ✅ row then deploy. '.repeat(8).trim(), [
+      'Check the ✅ row then deploy. Check the ✅ row then deploy. Check the ✅',
+      'row then deploy. Check the ✅ row then deploy. Check the ✅ row then',
+      'deploy. Check the ✅ row then deploy. Check the ✅ row then deploy. Check',
+      'the ✅ row then deploy.',
+    ]],
+    ['Run this:\n\tnpm test', ['Run this:', '    npm test']],
+    ['First do this. \n\nThen do that.', ['First do this.', '', 'Then do that.']],
+    ['When every item is done, or you are blocked or need the person: end your final answer with a line that says exactly KEEP-GOING: DONE and stop.', [
+      'When every item is done, or you are blocked or need the person: end your      ',
+      'final answer with a line that says exactly KEEP-GOING: DONE and stop.',
+    ]],
+  ]
+  for (const [text, rows] of examples) {
+    const screen = await shownIn(t, 'copilot', '\x1b[?25l' + boxFrame(['❯ ' + id, ...rows.map(row => '  ' + row)],
+      'Interactive · Manual Approval · @ files · # issues'), { cols: 80, rows: 24 })
+    const frame = screen.copilotInputFrame!
+    const matches = (message: string) => pasteLanded(screen.composer, id + '\n' + message, {
+      requireClipEvidence: true, visibleRows: frame.body, canWrap: frame.canWrap,
+    })
+    assert.ok(matches(text), text)
+    if (text.includes('release notes')) assert.equal(matches(text.replace('release notes', 'releasenotes')), false)
   }
 })
 
