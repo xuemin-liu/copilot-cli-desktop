@@ -13,7 +13,7 @@ import { promisify } from 'node:util'
 import { copilotSessionRoot } from './session-fork.js'
 import { visitSessionHistoryLines } from './session-history.js'
 import { desktopNonceLine } from './keep-going.js'
-import { WslJoinLog } from './wsl-meeting-binding.js'
+import { LinuxMeetingBinding, WslJoinLog } from './wsl-meeting-binding.js'
 import { MAX_MEETING_REPLY_CHARS } from './meeting-messages.js'
 import { localReviewGuards, WslReviewIntent } from './wsl-review-intent.js'
 import { PromptDraft } from './session-name-sync.js'
@@ -412,8 +412,24 @@ test('Linux desktop prompts require the launch PID, its sole lock and the exact 
   assert.equal(await probe(), null)
   await writeFile(join(dir, 'workspace.yaml'), 'cwd: ' + home + '\n')
   assert.ok(await probe())
-  await create(randomUUID())
+  const retained = await create(randomUUID())
   assert.equal(await probe(), null, 'a retained conversation blocks automatic input')
+  await rm(join(retained, 'inuse.' + child.pid + '.lock'))
+
+  const restart = async (resume: boolean) => {
+    if (!resume) await rename(path, path + '.old')
+    const binding = new LinuxMeetingBinding(home, id)
+    await binding.snapshot()
+    if (resume) await appendFile(path, record('session.resume', { context: { cwd: home }, copilotVersion: '1.0.105' }))
+    else await create(id)
+    const read = () => binding.probe(child.pid!, launchId, { op: 'prompt-status', fresh: true })
+    const firstPage = await read()
+    const result = firstPage === 'more' ? await read() : firstPage
+    assert.ok(result && typeof result === 'object')
+    return result.identity
+  }
+  assert.equal(await restart(true), verified.identity)
+  assert.notEqual(await restart(false), verified.identity, 'a fresh history cannot inherit the old recipient')
 })
 
 test('Linux sh helper requires the bound caller and private socket, forwards no paths and cancels a lost poll',

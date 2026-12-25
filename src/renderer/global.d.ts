@@ -251,7 +251,7 @@ export interface CopilotDesktopBridge {
   setAutomationLimits(id:string,revision:string,version:string,daily:number|null,concurrency:number,confirmed:boolean):Promise<void>
   automationAction(id:string,action:'off'|'preview'|'automatic'|'start'|'delete',revision?:string,version?:string,confirmed?:boolean):Promise<void>
   pauseAutomatic(paused:boolean,projectId?:string):Promise<void>
-  deliveryAction(id: string, action: 'retry' | 'discard'): Promise<void>
+  deliveryAction(id: string, action: 'retry' | 'discard'): Promise<void | 'checking-history'>
   /** Keep going for one Copilot tab (docs/keep-going.md). */
   setKeepGoing(tabId: string, enabled: boolean, options?: { recipient?: string | null | undefined; delaySeconds?: number; budget?: number; message?: string; confirmation?: string }): Promise<void>
   keepGoingAction(tabId: string, action: 'more' | 'dismiss'): Promise<void>

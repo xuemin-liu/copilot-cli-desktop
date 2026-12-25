@@ -14,6 +14,7 @@ export class WslPromptLog {
   private expected: string | undefined
   private watching = false
   private started = false
+  private history: string | undefined
   private lastManualDigest?: string
   partial = false
   more = false
@@ -37,8 +38,15 @@ export class WslPromptLog {
     if (typeof event?.type !== 'string') throw new Error('Invalid event')
     if (event.agentId || event.data?.parentToolCallId) return
     const status = this.status
+    // Restart can reuse a saved session ID after its log has disappeared.
+    // Only the original root start record identifies the history across resumes.
+    if (event.type === 'session.start') {
+      if (offset !== 0 || event.data?.sessionId !== this.id) throw new Error('Changed session')
+      const started = event.data.startTime
+      if (typeof started !== 'string' || !Number.isFinite(Date.parse(started))) throw new Error('Missing session start time')
+      this.history = createHash('sha256').update(line).digest('hex')
+    }
     if (event.type === 'session.start' || event.type === 'session.resume') {
-      if (event.type === 'session.start' && event.data?.sessionId !== this.id) throw new Error('Changed session')
       if (offset >= this.boundary) {
         if (this.started) throw new Error('Changed launch')
         this.started = true
@@ -107,10 +115,10 @@ export class WslPromptLog {
     this.invalid = false
     this.more = snapshot.more === true
     this.partial = this.cursor !== snapshot.size
-    if (this.partial || !this.started) return null
+    if (this.partial || !this.started || !this.history) return null
     if (nonce !== this.expected) this.arm(nonce)
     const status = { ...this.status, offset: this.cursor }
     if (manualDigest && manualDigest === this.lastManualDigest) status.manualMatch = true
-    return { status, cwd: this.activity.sessionCwd }
+    return { status, cwd: this.activity.sessionCwd, history: this.history }
   }
 }

@@ -13,12 +13,34 @@ import type { WslPromptStatus } from './wsl-protocol.js'
 
 const id = randomUUID()
 const line = (type: string, data: object = {}) => JSON.stringify({ type, data }) + '\n'
-const start = line('session.start', { sessionId: id, context: { cwd: '/project' }, copilotVersion: '1.0.105' })
+const start = line('session.start', { sessionId: id, startTime: '2026-01-01T00:00:00Z', context: { cwd: '/project' }, copilotVersion: '1.0.105' })
 const nonce = desktopNonceLine('scheduled', '0123456789ab')
 const prompt = (content: string) => line('user.message', { interactionId: 'abc', content })
 const finish = line('assistant.turn_start', { turnId: '1' }) + line('tool.execution_start', { toolCallId: 'x' })
   + line('assistant.message', { interactionId: 'abc', content: 'private answer\n' + KEEP_GOING_MARKER, phase: 'final_answer' })
   + line('assistant.turn_end', { turnId: '1' })
+
+test('only a resume of the original history keeps the WSL prompt identity', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'linux-restart-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'events.jsonl')
+  await writeFile(path, start + prompt('original') + finish)
+  const original = (await new WslPromptLog(id, 0).read(path))!
+  const resume = line('session.resume', { context: { cwd: '/project' } })
+  await appendFile(path, resume)
+  for (const recover of [false, true]) {
+    const reader = new WslPromptLog(id, original.status.offset, recover)
+    assert.equal((await reader.read(path, nonce))?.history, original.history)
+  }
+  await rm(path)
+  await writeFile(path, start.replace('2026-01-01', '2026-01-02') + prompt('replacement') + finish)
+  const replacement = (await new WslPromptLog(id, 0).read(path))!
+  assert.notEqual(replacement.history, original.history)
+  await writeFile(path, resume)
+  assert.equal(await new WslPromptLog(id, 0).read(path), null)
+  await writeFile(path, line('session.start', { sessionId: id }))
+  await assert.rejects(new WslPromptLog(id, 0).read(path), /start time/)
+})
 
 test('a completed WSL turn without an interaction ID retains only its receipt', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'linux-prompt-'))
@@ -181,7 +203,7 @@ test('a recovery probe follows bounded pages for the same nonce and stops at a t
   assert.equal(await relay.probe(options), status)
   assert.equal(calls.length, 5)
   assert.equal(relay.status, null, 'recovery cannot authorize live input')
-  await assert.rejects(relay.probe(options), /Keep the tab open.*Discard again/)
+  assert.equal(await relay.probe(options), 'checking-history')
   assert.equal(calls.length, 5 + 32)
   replies.push(status)
   assert.equal(await relay.probe(options), status)

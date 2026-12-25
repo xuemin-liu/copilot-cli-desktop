@@ -50,6 +50,8 @@ export function NeedsYou({ items, compact, onExpand, onActivate, onOpenSession }
           onClick={() => { setFailure(null); void sendHeldPrompt(prompt.id).catch((error: unknown) => setFailure(heldPromptError(error))) }}>Send now</button>
         <button type="button" className="meeting-bar-button" aria-label={`Discard: ${prompt.preview}`}
           onClick={() => { setFailure(null); void window.copilotDesktop.scheduleOccurrenceAction(prompt.id, 'discard').catch((error: unknown) => setFailure(heldPromptError(error))) }}>Discard</button>
+        {prompt.repeatId && <button type="button" className="meeting-bar-button" aria-label={`Delete schedule: ${prompt.preview}`}
+          onClick={() => { setFailure(null); void window.copilotDesktop.deleteSchedule(prompt.repeatId!).catch((error: unknown) => setFailure(heldPromptError(error))) }}>Delete schedule</button>}
         {prompt.sendBlocked && <span>{prompt.sendBlocked}</span>}
       </span>)}</li>)}</ul>}
   </section>

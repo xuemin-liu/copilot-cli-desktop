@@ -52,7 +52,9 @@ export class WslPromptRelay {
     return 'wsl:' + createHash('sha256').update(JSON.stringify(scope)).digest('hex')
   }
 
-  async probe(options: Omit<WslProbe, 'op'>): Promise<WslPromptStatus | null> {
+  probe(options: Omit<WslProbe, 'op'> & { recover?: false }): Promise<WslPromptStatus | null>
+  probe(options: Omit<WslProbe, 'op'>): Promise<WslPromptStatus | 'checking-history' | null>
+  async probe(options: Omit<WslProbe, 'op'>): Promise<WslPromptStatus | 'checking-history' | null> {
     if (this.busy || !this.connected) return null
     this.busy = true
     try {
@@ -67,9 +69,7 @@ export class WslPromptRelay {
         start = Date.now()
         reply = await this.client.call({ op: 'prompt-status', ...options }).catch(() => 'unanswered' as const)
       } while (reply === 'more' && this.connected && ++pages < 32 && Date.now() < deadline)
-      if (reply === 'more' && options.recover && this.connected) {
-        throw new Error('This conversation has a large history. Keep the tab open and choose Discard again to continue checking it.')
-      }
+      if (reply === 'more' && options.recover && this.connected) return 'checking-history'
       const result = reply
       const missing = result === 'partial' || result === 'more' || result === 'unanswered'
       const verified = !missing && this.connected && validStatus(result) && (!this.identity || result.identity === this.identity)

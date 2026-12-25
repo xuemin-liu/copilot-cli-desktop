@@ -152,7 +152,7 @@ export class LinuxMeetingBinding {
     this.sender = owner
     await this.log.checkIdentity()
     if (result.status.offset !== this.log.size) return 'partial' as const
-    const identity = createHash('sha256').update(JSON.stringify([process.getuid(), this.store, this.id])).digest('hex')
+    const identity = createHash('sha256').update(JSON.stringify([process.getuid(), this.store, this.id, result.history])).digest('hex')
     return { ...result.status, identity }
   }
 

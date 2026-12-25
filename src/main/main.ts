@@ -6985,12 +6985,13 @@ function abortDesktopSend(tabId: string, deliveryId: string): void {
  * What the session's own log says about the prompt whose first line is `nonceLine`: whether the CLI received it,
  * answered or not, and whether its final answer carried the done marker.
  */
-async function sessionRecordedPrompt(sessionId: string, nonceLine: string): Promise<{ recorded: boolean; done: boolean }> {
+async function sessionRecordedPrompt(sessionId: string, nonceLine: string): Promise<{ recorded: boolean; done: boolean } | 'checking-history'> {
   const none = { recorded: false, done: false }
   if (sessionId.startsWith('wsl:')) {
     const tabs = recipientTabs(sessionId)
     const relay = tabs.length === 1 && promptRelay(tabs[0]!)
     const status = relay && await relay.probe({ nonce: nonceLine, recover: true })
+    if (status === 'checking-history') return status
     if (!status || !relay || promptRelay(tabs[0]!) !== relay || !relay.connected || recipientTabs(sessionId).length !== 1
       || (status.recorded && !status.end && !status.takeover && !status.interrupted)) {
       throw new Error('Reopen the original WSL conversation and wait for the prompt to finish before discarding this handoff.')
@@ -18075,7 +18076,7 @@ ipcMain.handle('desktop:schedule-occurrence', (event, id: unknown, action: unkno
   broadcastState()
   desktopSendTick()
 })
-ipcMain.handle('desktop:delivery-action', async (event, id: unknown, action: unknown): Promise<void> => {
+ipcMain.handle('desktop:delivery-action', async (event, id: unknown, action: unknown): Promise<void | 'checking-history'> => {
   assertTrustedIpcSender(event)
   if (typeof id !== 'string' || !isValidSessionId(id) || (action !== 'retry' && action !== 'discard')) throw new Error('Invalid handoff action')
   if (!deliveryJournal || deliveryError) throw new Error('Handoff history is unavailable')
@@ -18086,6 +18087,7 @@ ipcMain.handle('desktop:delivery-action', async (event, id: unknown, action: unk
     const ref = parseScheduleScope(target.scope)
     // A prompt the CLI recorded while Desktop was not reading its log (a restart in between) still used its slot.
     const log = ref ? await sessionRecordedPrompt(target.sessionId, promptFirstLine(target.text)) : { recorded: false, done: false }
+    if (log === 'checking-history') return log
     const journal = deliveryJournal
     if (!journal || deliveryError) throw new Error('Handoff history is unavailable')
     // It may have moved on while the log was read: only a handoff still waiting for a decision is discarded.

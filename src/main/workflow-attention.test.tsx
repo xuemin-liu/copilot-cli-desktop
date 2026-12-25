@@ -7,7 +7,7 @@ import type { MeetingView } from './meeting.js'
 import { NeedsYou } from '../renderer/components/NeedsYou.js'
 import { keepGoingAvailable, scheduleRecipient } from '../renderer/keep-going-format.js'
 import { ScheduleForm } from '../renderer/components/KeepGoingBar.js'
-import { DeliveryQueue } from '../renderer/components/WorkflowDeliveries.js'
+import { actOnHandoff, DeliveryQueue } from '../renderer/components/WorkflowDeliveries.js'
 import type {WorkflowTask} from './workflow-types.js'
 
 const tab: DesktopSessionTab = { id: 'a', title: 'Task', workspaceProfileId: 'other', lastSessionId: null,
@@ -31,6 +31,19 @@ test('WSL toolbar and Needs you separate Linux prompts from a local conversation
   assert.match(form, /Save changes/)
 })
 
+test('a held repeat can be deleted even without a verified WSL recipient', () => {
+  const items = workflowAttention([{ ...tab, wslDistro: 'Ubuntu', cliVersion: '1.0.106', wslPromptRecipient: null }],
+    [], [], [], [], [], 100, { schedules: [{
+      id: 'repeat', sessionId: 'wsl:' + 'a'.repeat(64), title: 'Old task', preview: 'Check CI', kind: 'every',
+      everyMinutes: 5, end: { kind: 'none' }, nextAt: 300000, sent: 0, state: 'active', endReason: null,
+      pending: { id: 'occurrence', dueAt: 0, state: 'minted', hold: 'target', sendBlocked: 'Unsupported version' },
+    }] })
+  assert.equal(items[0]?.held?.[0]?.repeatId, 'repeat')
+  const markup = renderToStaticMarkup(<NeedsYou items={items} compact={false} onExpand={() => {}} onActivate={() => {}} />)
+  assert.match(markup, /Send now: Check CI" disabled/)
+  assert.match(markup, /Delete schedule: Check CI/)
+})
+
 test('WSL schedules explain uncertain character widths before saving the prompt', () => {
   const form = (recipient: string, text: string) => renderToStaticMarkup(<ScheduleForm tabId="tab" recipient={recipient}
     now={0} onDone={() => {}} onError={() => {}}
@@ -43,6 +56,25 @@ test('WSL schedules explain uncertain character widths before saving the prompt'
   }
   assert.doesNotMatch(form(linux, 'Check CI'), /leaves the prompt unsent/)
   assert.doesNotMatch(form(linux, '한국어 🚀'), /leaves the prompt unsent/)
+})
+
+test('Discard handoff shows the safe continuation result and clears it on success', async t => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'window', original)
+    else Reflect.deleteProperty(globalThis, 'window')
+  })
+  let calls = 0
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { copilotDesktop: {
+    async deliveryAction(id: string, action: string) {
+      assert.deepEqual([id, action], ['one', 'discard'])
+      if (++calls === 1) return 'checking-history'
+      if (calls === 3) throw new Error('private details')
+    },
+  } } })
+  assert.match((await actOnHandoff('one', 'discard'))!, /Keep the tab open.*Discard handoff again/)
+  assert.equal(await actOnHandoff('one', 'discard'), null)
+  assert.equal(await actOnHandoff('one', 'discard'), 'The handoff changed or could not be updated.')
 })
 
 test('scheduled prompt controls describe missed times and the result of discarding a handoff', () => {
