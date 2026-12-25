@@ -120,9 +120,16 @@ export class WorkflowFollowups {
   private rateLimitedUntil=0
   /** The host's API, counted: what PR loops cost per hour decides how often they poll. */
   private readonly api:GithubApi
+  private counted(api:GithubApi):GithubApi {
+    return (path,paged)=>{
+      this.calls.push(this.now())
+      if(this.calls.length>20_000)this.calls.splice(0,this.calls.length-20_000)
+      return api(path,paged)
+    }
+  }
   constructor(path:string,private readonly host:FollowupHost) {
     this.now=host.now??Date.now
-    this.api=(path,paged)=>{this.calls.push(this.now());if(this.calls.length>20_000)this.calls.splice(0,this.calls.length-20_000);return host.api(path,paged)}
+    this.api=this.counted((path,paged)=>host.api(path,paged))
     this.db=new DatabaseSync(path)
     try {
       const version=(this.db.prepare('PRAGMA user_version').get() as {user_version:number}).user_version
@@ -208,7 +215,7 @@ export class WorkflowFollowups {
     if(this.list().filter(g=>g.enabled).length+(this.host.externalActiveSources?.()??0)>=5)throw new Error('Pause an enrollment before adding another (five active sources maximum)')
     const pull=parseGithubPullUrl(url)
     const source=await this.host.source?.(task.projectId,pull.repository,options.owner,true)
-    const api=source?.api??this.host.api
+    const api=source?.owner ? this.counted(source.api) : source?.api??this.host.api
     const taken=():boolean=>this.list().some(g=>g.enabled&&g.repository.toLowerCase()===pull.repository.toLowerCase()&&g.number===pull.number&&conflicts(roleOf(g),role))
       ||((role==='reviewer'||role==='follow-up')&&this.host.externalReviewerActive?.(pull.repository,pull.number)===true)
     if(taken())throw new Error(role==='follow-up'?'This PR already belongs to an enrolled task':'This PR already has a loop of this kind')
@@ -593,7 +600,7 @@ export class WorkflowFollowups {
     try {
       const source=await this.host.source?.(grant.projectId,grant.repository,grant.owner)
       if(source?.owner!==grant.owner)throw new Error('The GitHub account or project changed.')
-      const snapshot=source?.owner?await readGithubPull(source.api,grant.repository,grant.number,{checks:!!grant.failedChecks||roleOf(grant)==='follow-up'})
+      const snapshot=source?.owner?await readGithubPull(this.counted(source.api),grant.repository,grant.number,{checks:!!grant.failedChecks||roleOf(grant)==='follow-up'})
         :await this.snapshot(grant.repository,grant.number,Boolean(grant.failedChecks||roleOf(grant)==='follow-up'),fresh)
       if (grant.owner && (snapshot.author!==grant.linuxPull?.author || snapshot.branch!==grant.linuxPull?.branch
         || snapshot.baseBranch!==grant.linuxPull?.baseBranch || snapshot.headRepository.toLowerCase()!==grant.repository.toLowerCase()

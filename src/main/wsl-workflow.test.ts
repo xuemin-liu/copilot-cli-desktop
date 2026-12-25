@@ -63,11 +63,17 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
   let pushDuringReview=false
   let onTurn:(()=>void)|undefined, denyPost=false, disconnected=false
   let latePush=false, settings='one', actor=7, retargeted=false
+  let untilStale=0
   const items:object[]=[]
   const client={close(){},async call(req:WslRequest,before?:()=>void,authorize?:()=>Promise<boolean>){
     before?.()
     switch(req.op){
-      case 'pull-check':return {
+      case 'pull-check':
+        if(untilStale>0 && --untilStale===0) {
+          head='b'.repeat(40)
+          throw new Error('Revision changed before first checkout')
+        }
+        return {
         inspection:{complete:true,modifiedAgentConfigs:[]},
         pin:{identity,repository:'https://github.com/'+repository,head,base},
         snapshot:{head,base,items,actorId:7,open:true,merged:false,sameRepo:true,
@@ -241,4 +247,14 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
   await jobs.start('project',url)
   await new Promise(resolve=>setImmediate(resolve))
   assert.equal(posts,6)
+  head='0'.repeat(40)
+  untilStale=2
+  await jobs.tick()
+  assert.equal(opens,14,'a late refusal opened no checkout')
+  jobs.close()
+  jobs=new LinuxReviewJobs(file,host)
+  await jobs.tick()
+  await jobs.tick()
+  assert.equal(opens,15)
+  assert.equal(posts,7,'one review of the replacement head after restart')
 })

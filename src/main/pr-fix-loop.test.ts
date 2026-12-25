@@ -112,6 +112,29 @@ test('a queued batch is carried to the new head after a push instead of being dr
   assert.equal(h.journal.get(h.injected[0]!)?.batch?.head, second)
 }))
 
+test('Linux follow-up reads share the busy polling budget without sharing snapshots', () => fixture(async h => {
+  let calls=0
+  const linux=h.host.api
+  h.host.source=async()=>({owner:'a'.repeat(64),api:async(path,paged)=>{
+    calls++
+    if (/\/pulls\/\d+$/.test(path)) return {state:'open',user:{id:AUTHOR},
+      head:{sha:first,ref:'feature',repo:{full_name:'owner/repo'}},base:{sha:base,ref:'main',repo:{full_name:'owner/repo'}}}
+    return linux(path,paged)
+  }})
+  for(let i=1;i<=5;i++){
+    const task=h.tasks.submitted('linux-'+i,'project','Fix feedback')
+    await h.controller.enroll(task.id,URL.slice(0,-1)+i,['reviewer'],false,false,{role:'author'})
+  }
+  for(let i=0;i<102;i++){h.advance(20_000);await h.controller.tick()}
+  h.advance(30_000);await h.controller.tick()
+  assert.ok(h.controller.callsLastHour()>2400)
+  const before=calls
+  h.advance(20_000);await h.controller.tick()
+  assert.equal(calls,before)
+  h.advance(10_000);await h.controller.tick()
+  assert.ok(calls>before)
+}))
+
 test('a Linux author can confirm a verified approval without a native post journal', () => fixture(async h => {
   const linux = h.host.api
   h.host.api = async () => { throw new Error('Windows gh unavailable') }

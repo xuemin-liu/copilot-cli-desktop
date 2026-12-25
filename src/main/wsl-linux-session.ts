@@ -17,6 +17,7 @@ import { copilotFolder, copilotStartedIn } from './wsl-copilot-folder.js'
 import { isForkSessionId } from './copilot-rpc.js'
 import { linuxLaunchPid } from './switch-history.js'
 import { isWorkflowCliVersion } from './workflow-capabilities.js'
+import { resolveProjectWorktree } from './git-discovery.js'
 import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
 import { validSnapshot, type DiscoveryStart, type LinuxCommand, type WslRequest, type WslSession } from './wsl-protocol.js'
 
@@ -101,8 +102,17 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
     if (!stored && !(cli === 'claude' && recorded === undefined)) throw new Error('Could not verify the saved Linux conversation in this folder.')
   }
   // The saved model and effort are only for a new conversation: a stored one keeps what it last used.
-  if (session.automatic && cli === 'claude' && !await claudeProjectTrusted([cwd]))
-    throw new Error('Open Claude Code and review Linux folder trust first.')
+  if (session.automatic && cli === 'claude') {
+    let project = cwd
+    if (session.automatic === 'review') {
+      const root = session.reviewRoot
+      const linked = root && await resolveProjectWorktree(root, cwd)
+      if (!linked || linked.root !== cwd || linked.mainRoot !== root)
+        throw new Error('The Claude review worktree no longer belongs to the original Linux project.')
+      project = linked.mainRoot
+    }
+    if (!await claudeProjectTrusted([project])) throw new Error('Open Claude Code and review Linux folder trust first.')
+  }
   const resumed = stored && id !== null ? await storedOtherCliConfig(cli, config, id) : null
   const wanted = resumed ?? config ?? {}
   const help = cli !== 'claude' || Object.keys(wanted).length > 0 ? await agentCliHelp(resolution) : null

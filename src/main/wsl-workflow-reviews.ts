@@ -46,7 +46,6 @@ interface Host {
   changed():void
 }
 
-class SupersededReview extends Error {}
 
 function keyOf(checked:PullCheck) {
   const {head,base,items,actorId}=checked.snapshot
@@ -142,7 +141,8 @@ export class LinuxReviewJobs {
     this.polling.add(job.id)
     let stopped=false
     let worker:ReturnType<Project['reviewer']>|undefined
-    let cleaned=false
+    // No checkout exists until we send reviewer-open. A failed close leaves ownership uncertain.
+    let checkoutOutstanding=false
     const current=()=>!stopped && (receiptOnly ? !this.closed : this.active(job)) && this.host.allowed(job.project,job.workspace,receiptOnly ? undefined : job.settings)
     const guard=()=>{if(!current()) throw new Error('Review paused or changed.')}
     try {
@@ -188,7 +188,7 @@ export class LinuxReviewJobs {
         const revision=await readTieredRevision(source.api,job.url)
         if (!revision || revision.headRef!==job.refs.head || revision.baseRef!==job.refs.base)
           throw new Error('PR changed.')
-        if (revision.head!==pull.head || revision.base!==pull.base) throw new SupersededReview()
+        if (revision.head!==pull.head || revision.base!==pull.base) throw new Error('PR revision changed.')
         const check=await target.client().call({op:'pull-check',pull,inspect:true},guard)
         guard()
         if (!check.inspection || !validLinuxPull(pull,check) || String(check.snapshot.actorId)!==job.actor) throw new Error('Linux identity changed.')
@@ -218,7 +218,7 @@ export class LinuxReviewJobs {
       this.running.set(job.id,{project:job.project,stop(){stopped=true;worker?.close()}})
       const fresh=async()=>{
         const checked=await read()
-        if (keyOf(checked)!==key) throw new SupersededReview()
+        if (keyOf(checked)!==key) throw new Error('PR input changed.')
         return checked
       }
       job.history.push(key)
@@ -230,8 +230,8 @@ export class LinuxReviewJobs {
       for (const reviewer of target.reviewers) {
         const {pin,snapshot}=await fresh()
         guard()
-        cleaned=false
         worker=target.reviewer()
+        checkoutOutstanding=true
         try {
           const path=await worker.call({op:'reviewer-open',code:pin,reviewer},guard)
           if (!/^\/tmp\/copilot-local-review-[A-Za-z0-9]{6}$/.test(path)) throw new Error('Invalid checkout.')
@@ -248,7 +248,7 @@ export class LinuxReviewJobs {
           try {
             await worker.call({op:'reviewer-close'})
             delete job.path
-            cleaned=true
+            checkoutOutstanding=false
             this.save(job)
           } finally {worker.close();worker=undefined}
         }
@@ -276,10 +276,10 @@ export class LinuxReviewJobs {
       job.state='watching'
       this.save(job)
       this.note(job,'Review posted. Watching for updates and marked replies.','ready')
-    } catch(error) {
+    } catch {
       if (this.closed) return
       if (job.pending) this.note(job,'Publication uncertain. Check the PR. Desktop will reconcile without posting again.','needs-input')
-      else if (!job.path && job.state==='running' && (cleaned || error instanceof SupersededReview)) {
+      else if (!job.path && !checkoutOutstanding && job.state==='running') {
         // A worker can reject a late push before it asks for authorization. Poll the live key again,
         // without replaying the failed claim or assuming the old review was ever published.
         job.interruptedKey=job.history.at(-1)!

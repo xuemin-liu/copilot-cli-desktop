@@ -76,6 +76,8 @@ export interface LinuxSwitchSource { cli: SessionCli; id: string; launchId: stri
 
 export interface WslSession {
   automatic?: 'schedule' | 'investigation' | 'delivery' | 'review'
+  /** Original project of a newly created Claude review worktree, verified again in Linux. */
+  reviewRoot?: string
   imported?: boolean
   cli: SessionCli
   title: string | null

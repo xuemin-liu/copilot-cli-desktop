@@ -5083,7 +5083,9 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
   pendingSessionCreations++
   let prepared: Awaited<ReturnType<typeof prepareWslSession>>
   try {
-    prepared = await prepareWslSession(wsl.forSession(profile.id, worktree?.path), request, wslDiscovery(profile.id, worktree?.path), undefined,
+    const launchRequest = rule && (rule.action ?? 'review') === 'review' && request.cli === 'claude' && worktree
+      ? { ...request, reviewRoot: target.root } : request
+    prepared = await prepareWslSession(wsl.forSession(profile.id, worktree?.path), launchRequest, wslDiscovery(profile.id, worktree?.path), undefined,
       wslMeetingFor(profile, request.cli, worktree?.path), wslWorkflows(), wslToolsFor(profile), checkSwitch, rule)
     if (checkSwitch) await checkSwitch(worktree?.path ?? target.root)
     await files?.check(worktree)
