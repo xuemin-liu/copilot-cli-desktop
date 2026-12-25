@@ -184,8 +184,14 @@ function markUnseen(term: headless.Terminal): void {
   const buffer = term.buffer.active
   // @xterm/headless 6.0.0 exposes read-only lines. Isolate the internal
   // operations here. A changed API must fail closed in the observer.
-  const cell = buffer.getNullCell() as headless.IBufferCell & { setFromCharData(data: [number, string, number, number]): void }
+  const cell = buffer.getNullCell() as headless.IBufferCell & {
+    setFromCharData(data: [number, string, number, number]): void
+    bg: number
+  }
   cell.setFromCharData([0, unseen, 1, unseen.charCodeAt(0)])
+  // Unknown cells might be protected. Selective ED/EL cannot prove that
+  // they were cleared. Ordinary erases and printing still overwrite them.
+  cell.bg |= 0x20000000 // xterm 6.0.0 BgFlags.PROTECTED
   for (let i = 0; i < term.rows; i++) {
     const line = buffer.getLine(buffer.baseY + i) as headless.IBufferLine & {
       _line: {
@@ -204,16 +210,34 @@ function markUnseen(term: headless.Terminal): void {
 
 type StopReason = 'closed' | 'output-overflow' | 'resize-overflow' | 'error'
 
-// The public parser API has no event for printable text. Observe the
+// The public parser API has no event for printable text or HT/HTS. Observe the
 // pinned xterm 6.0.0 input handler, including repeated characters, without
 // scanning raw bytes (which can contain split escapes and string controls).
-function observePrint(term: headless.Terminal, printed: () => void): void {
-  type Input = { print(data: Uint32Array, start: number, end: number): void }
+function observeRecovery(term: headless.Terminal, printed: () => void, setTab: () => void, moveTab: () => void): void {
+  type Input = {
+    print(data: Uint32Array, start: number, end: number): void
+    tabSet(): boolean
+    tab(): boolean
+    eraseInDisplay(params: { params: ArrayLike<number> }, selective?: boolean): boolean
+  }
   const input = (term as unknown as { _core: { _inputHandler: Input } })._core._inputHandler
   const print = input.print.bind(input)
+  const tabSet = input.tabSet.bind(input)
+  const tab = input.tab.bind(input)
   input.print = (data, start, end) => {
     if (end > start) printed()
     print(data, start, end)
+  }
+  input.tabSet = () => { setTab(); return tabSet() }
+  input.tab = () => { moveTab(); return tab() }
+  // At the last cell ED 1 covers the entire display. xterm 6.0.0 also
+  // tries to unwrap a nonexistent next line there, which can throw from
+  // its asynchronous parser after a shrink. ED 2 avoids the extra lookup.
+  const erase = input.eraseInDisplay.bind(input)
+  input.eraseInDisplay = (params, selective) => {
+    const screen = term.buffer.active
+    const whole = params.params[0] === 1 && screen.cursorY === term.rows - 1 && screen.cursorX >= term.cols - 1
+    return erase(whole ? { params: [2] } : params, selective)
   }
 }
 
@@ -226,9 +250,10 @@ export class TerminalActivity {
   private writing = false
   private disposed: StopReason | undefined
   private unsupported = false
-  private observingPrint = false
+  private observingRecovery = false
   private readonly stale = new Set<headless.IBuffer['type']>()
   private readonly staleCursor = new Set<headless.IBuffer['type']>()
+  private readonly staleTabs = new Set<headless.IBuffer['type']>()
   private redraw: 'waiting' | 'cleared' | 'homed' = 'waiting'
   private pendingResizes = 0
   private timer: NodeJS.Timeout | undefined
@@ -251,19 +276,21 @@ export class TerminalActivity {
     this.term = new headless.Terminal({ ...(validSize(size) ? size : { cols: 80, rows: 24 }),
       allowProposedApi: true, scrollback: 0, convertEol: false, logLevel: 'off' })
     if (!validSize(size)) this.suspend()
+    let restoringNormal = false
     this.term.buffer.onBufferChange(buffer => {
+      const restored = restoringNormal && buffer.type === 'normal'
+      restoringNormal = false
       if (this.disposed || this.unsupported || !this.stale.size) return
-      // xterm copies the outgoing cursor in both directions. Even a
-      // previously recovered buffer can now inherit an unknown position.
-      this.stale.add(buffer.type)
-      this.redraw = 'waiting'
-      this.publish(null)
+      // xterm copies the outgoing cursor, except that ?1049l restores
+      // the saved normal cursor. A bad save is handled by restore below.
+      if (!this.awaitingRedraw && (restored || this.redraw === 'homed')) return
+      this.invalidate(buffer.type)
     })
     this.term.parser.registerCsiHandler({ final: 'J' }, params => {
       if (params[0] === 2 && this.awaitingRedraw && !this.unsupported && this.redraw !== 'homed') this.redraw = 'cleared'
       return false
     })
-    this.term.parser.registerCsiHandler({ final: 'H' }, params => {
+    const home = (params: (number | number[])[]) => {
       if (!this.unsupported && this.awaitingRedraw && this.redraw !== 'homed'
         && params.length <= 2 && params.every(p => p === 0 || p === 1)) {
         try {
@@ -274,7 +301,8 @@ export class TerminalActivity {
         } catch { this.dispose('error') }
       }
       return false
-    })
+    }
+    for (const final of ['H', 'f']) this.term.parser.registerCsiHandler({ final }, home)
     // Home aligns only the current cursor. Restoring a position saved
     // at the wrong width can put a later erase on a different cell.
     const save = () => {
@@ -284,11 +312,7 @@ export class TerminalActivity {
       return false
     }
     const restore = (type = this.term.buffer.active.type) => {
-      if (this.staleCursor.has(type)) {
-        this.stale.add(type)
-        this.redraw = 'waiting'
-        this.publish(null)
-      }
+      if (this.staleCursor.has(type)) this.invalidate(type)
       return false
     }
     this.term.parser.registerEscHandler({ final: '7' }, save)
@@ -298,8 +322,13 @@ export class TerminalActivity {
     for (const final of ['h', 'l']) {
       this.term.parser.registerCsiHandler({ prefix: '?', final }, params => {
         if (params.includes(25)) this.cursorHidden = final === 'l'
+        restoringNormal = final === 'l' && params.includes(1049) && this.term.buffer.active.type === 'alternate'
         if (params.includes(1048) || params.includes(1049)) {
-          if (final === 'h') save()
+          // One callback precedes the whole mode list. A buffer switch
+          // in that list can change which cursor a later mode uses.
+          if (this.observingRecovery && params.filter(p => p === 47 || p === 1047 || p === 1048 || p === 1049).length > 1) {
+            this.invalidateBuffers()
+          } else if (final === 'h') save()
           else restore(params.includes(1049) ? 'normal' : this.term.buffer.active.type)
         }
         return false
@@ -475,11 +504,52 @@ export class TerminalActivity {
 
   private suspend(): void {
     this.unsupported = true
+    if (!this.observingRecovery) {
+      try {
+        this.watchRecovery()
+        this.observingRecovery = true
+      } catch { return this.dispose('error') }
+    }
+    this.invalidateBuffers()
+  }
+
+  private invalidateBuffers(): void {
     this.stale.add('normal')
     this.stale.add('alternate')
     this.staleCursor.add('normal')
     this.staleCursor.add('alternate')
+    this.redraw = 'waiting'
     this.publish(null)
+  }
+
+  private invalidate(type: headless.IBuffer['type']): void {
+    this.stale.add(type)
+    this.redraw = 'waiting'
+    this.publish(null)
+  }
+
+  private watchRecovery(): void {
+    // Tab stops set or removed at an uncertain cursor can outlive even a
+    // full erase. A tab-dependent move then requires a fresh home and paint.
+    const editTab = () => {
+      if (this.unsupported || (this.awaitingRedraw && this.redraw !== 'homed')) this.staleTabs.add(this.term.buffer.active.type)
+    }
+    const moveTab = () => {
+      const type = this.term.buffer.active.type
+      if (this.staleTabs.has(type)) this.invalidate(type)
+      return false
+    }
+    this.term.parser.registerCsiHandler({ final: 'g' }, params => {
+      if (params[0] === 3) this.staleTabs.delete(this.term.buffer.active.type)
+      else if (params[0] === 0) editTab()
+      return false
+    })
+    for (const final of ['I', 'Z']) this.term.parser.registerCsiHandler({ final }, moveTab)
+    observeRecovery(this.term, () => {
+      // An erase after printing at an unsynchronized cursor can leave
+      // just the bounded copy blank. Require another clear.
+      if (this.redraw === 'cleared') this.redraw = 'waiting'
+    }, editTab, moveTab)
   }
 
   private fullyRedrawn(): boolean {
@@ -509,14 +579,6 @@ export class TerminalActivity {
               // Returning to the retained dimensions would otherwise skip it.
               if (this.term.cols === next.cols && this.term.rows === next.rows) {
                 this.term.resize(next.cols, next.rows === 1 ? 2 : next.rows - 1)
-              }
-              if (!this.observingPrint) {
-                observePrint(this.term, () => {
-                  // An erase after printing at an unsynchronized cursor can
-                  // leave just the bounded copy blank. Require another clear.
-                  if (this.redraw === 'cleared') this.redraw = 'waiting'
-                })
-                this.observingPrint = true
               }
             }
             this.term.resize(next.cols, next.rows)

@@ -307,6 +307,101 @@ test('a narrower alternate screen recovers from a ConPTY erase-to-end repaint', 
   assert.deepEqual(screen.composer, { state: 'empty' })
 })
 
+test('selective erases cannot certify an unseen protected working row', async t => {
+  for (const erase of ['\x1b[?2J', '\x1b[?2K\x1b[2;1H\x1b[J']) {
+    const screen = new TerminalActivity('codex', normal, () => {})
+    t.after(() => screen.dispose())
+    screen.resize(tooWide)
+    screen.output('\x1b[H\x1b[1"q' + working + '\x1b[0"q')
+    screen.resize(normal)
+    const prompt = '\x1b[2;1H' + box('›', '? for shortcuts').join('\r\n') + '\x1b[3;3H'
+    screen.output('\x1b[H' + erase + prompt)
+    await delay(150)
+    unavailable(screen)
+    screen.output('\x1b[H\x1b[2J' + prompt)
+    await expectState(screen, 'idle')
+    assert.deepEqual(screen.composer, { state: 'empty' })
+  }
+})
+
+test('custom tab stops set at an unknown cursor cannot validate a partial erase', async t => {
+  for (const move of ['\t', '\x1b[I', '\x1b[70G\x1b[Z']) {
+    const screen = new TerminalActivity('codex', normal, () => {})
+    t.after(() => screen.dispose())
+    screen.resize({ cols: 513, rows: 24 })
+    screen.output('\x1b[3g\x1b[131G\x1b[90D\x1bH')
+    screen.resize(normal)
+    const prompt = '\x1b[2;1H' + box('›', '? for shortcuts').join('\r\n') + '\x1b[3;3H'
+    screen.output(redraw + move + working + '\r\x1b[40X' + prompt)
+    await delay(150)
+    unavailable(screen)
+    screen.output(redraw + prompt)
+    await expectState(screen, 'idle')
+    screen.output('\x1b[3g\x1b[41G\x1bH' + redraw + move + working + '\r\x1b[40X' + prompt)
+    await expectState(screen, 'working')
+    assert.equal(screen.composer, null)
+  }
+})
+
+test('HVP must address home for recovery', async t => {
+  const screen = new TerminalActivity('codex', tooWide, () => {})
+  t.after(() => screen.dispose())
+  screen.resize(normal)
+  screen.output('\x1b[2J\x1b[2;1f' + ready)
+  await delay(150)
+  unavailable(screen)
+  screen.output('\x1b[2J\x1b[1;1f' + working + '\r\n' + ready)
+  await expectState(screen, 'working')
+  screen.resize(tooWide)
+  screen.resize(normal)
+  screen.output('\x1b[2J\x1b[f' + ready)
+  await expectState(screen, 'idle')
+})
+
+test('a brief alternate visit restores the recovered normal prompt and saved cursor', async t => {
+  const screen = new TerminalActivity('claude', tooWide, () => {})
+  t.after(() => screen.dispose())
+  screen.resize(normal)
+  screen.output(boxFrame(['❯'], '? for shortcuts'))
+  await expectState(screen, 'idle')
+  screen.output('\x1b[?1049hpartial\x1b[?1049l')
+  await delay(150)
+  assert.equal(screen.activity, 'idle')
+  assert.deepEqual(screen.composer, { state: 'empty' })
+  screen.output('\x1b[?1049h\x1b[Hpartial')
+  await delay(150)
+  unavailable(screen)
+  screen.output('\x1b[?1049l')
+  await expectState(screen, 'idle')
+  assert.deepEqual(screen.composer, { state: 'empty' })
+})
+
+test('erase to start at the last cell after a shrink is safe even while oversized', async t => {
+  const screen = new TerminalActivity('codex', normal, () => {})
+  t.after(() => screen.dispose())
+  screen.resize({ cols: 80, rows: 23 })
+  screen.resize(tooWide)
+  screen.output('\x1b[?1049h\x1b[23;80H\x1b[1J')
+  screen.resize({ cols: 80, rows: 23 })
+  screen.output(redraw + working + '\x1b[23;80H\x1b[1J\x1b[H' + ready)
+  await expectState(screen, 'idle')
+  assert.equal(screen.currentRows()?.[0], ready.split('\r\n')[0])
+})
+
+test('combined buffer and cursor modes cannot certify a stale normal save', async t => {
+  const screen = new TerminalActivity('codex', tooWide, () => {})
+  t.after(() => screen.dispose())
+  screen.output('\x1b[131G\x1b[90D\x1b7')
+  screen.resize(normal)
+  screen.output(redraw + ready)
+  await expectState(screen, 'idle')
+  screen.output('\x1b[?47;1049h\x1b[?1049l')
+  await delay(150)
+  unavailable(screen)
+  screen.output(redraw + ready)
+  await expectState(screen, 'idle')
+})
+
 test('positioned ConPTY rows do not inherit wraps from the bounded screen', async t => {
   const screen = new TerminalActivity('claude', tooWide, () => {})
   t.after(() => screen.dispose())
