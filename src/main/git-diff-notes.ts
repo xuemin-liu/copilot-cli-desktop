@@ -52,11 +52,11 @@ export interface GitDiffContextReport {
   wholeFile: boolean
 }
 
-/** What became of **Add notes**. With `paste` nothing was typed: the panel pastes the prompt for the person to send. */
+/** What became of **Add notes**. With `paste` nothing was typed: the panel pastes the prompt for the person to send.
+ * `typed` is what the person typed while the outcome was open, which was not passed on. */
 export type GitNotesRequestOutcome =
   | { result: 'sent' }
-  | { result: 'pasted' }
-  | { result: 'changed' }
+  | { result: 'pasted' | 'changed'; typed?: string }
   | { result: 'paste'; prompt: string; reason: 'busy' | 'draft' | 'unverified' | 'detached' }
   | { result: 'refused'; message: string }
 

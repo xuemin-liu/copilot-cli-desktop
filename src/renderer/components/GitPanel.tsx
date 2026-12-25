@@ -242,8 +242,9 @@ export async function applyGitNotesRequestOutcome(
   },
 ): Promise<void> {
   if (outcome.result === 'refused') { actions.setError(outcome.message); return }
+  const typed = (outcome.result === 'changed' || outcome.result === 'pasted') && outcome.typed ? ` What you typed meanwhile was not sent: “${outcome.typed}”` : ''
   if (outcome.result === 'changed') {
-    actions.setError(`The session or the open file changed, so the request for ${path} was not submitted. Check the prompt box of “${targetTitle}” for leftover text.`)
+    actions.setError(`The session or the open file changed, so the request for ${path} was not submitted. Check the prompt box of “${targetTitle}” for leftover text.${typed}`)
     return
   }
   if (outcome.result === 'paste') {
@@ -256,7 +257,7 @@ export async function applyGitNotesRequestOutcome(
   actions.clearCursor()
   actions.setNotice(outcome.result === 'sent'
     ? `Asked “${targetTitle}” to add AI notes for ${path}. They will appear on this diff.`
-    : `Added the request for ${path} to the prompt box of “${targetTitle}”, but could not confirm it there. Check the terminal and press Enter to send it.`)
+    : `Added the request for ${path} to the prompt box of “${targetTitle}”, but could not confirm it there. Check the terminal and press Enter to send it.${typed}`)
 }
 
 /** Apply a `desktop:git-notes-ask` outcome without ever double-pasting on `'pasted'` and always clearing stale cursor selection. */

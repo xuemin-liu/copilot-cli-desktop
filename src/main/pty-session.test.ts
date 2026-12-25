@@ -1221,3 +1221,29 @@ test('host Copilot exposes its prompt box without a screen activity of its own',
   assert.equal(await composer(false), null)
   assert.equal(screenEvents, 0)
 })
+
+test('a command Desktop types itself leaves the prompt box readable', async () => {
+  const rule = '─'.repeat(60)
+  const idle = `\x1b[2J\x1b[H${rule}\r\n❯\r\n${rule}\r\n Interactive · Manual Approval · / commands   Claude Sonnet 5.5\x1b[2;3H`
+  const settle = () => new Promise(resolve => setTimeout(resolve, 150))
+  for (const [command, source, before, state] of [
+    ['/rename My Session', 'rename', '', 'empty'],
+    ['/add-dir C:\\work', 'add-dir', '', 'empty'],
+    // An earlier Enter still waits for its turn.
+    ['/rename My Session', 'rename', 'explain this', undefined],
+  ] as const) {
+    const pty = new FakePty()
+    pty.pid = 0
+    const session = new PtySession({ file: 'copilot', args: [], cwd: '.', monitorSessionPermissions: true, spawnPty: fakeSpawnPty(pty) })
+    await session.start()
+    pty.emit('data', idle)
+    await settle()
+    if (before) { session.write(before); session.write('\r') }
+    session.write(command, source)
+    session.write('\r', source)
+    pty.emit('data', idle)
+    await settle()
+    assert.equal(session.composer?.state, state, `${command} after ${JSON.stringify(before)}`)
+    pty.emit('exit', { exitCode: 0 })
+  }
+})

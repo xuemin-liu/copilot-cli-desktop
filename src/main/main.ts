@@ -296,6 +296,7 @@ import {
   sessionTaskBlocker,
   sessionTaskDecision,
   taskPasteSequence,
+  heldKeysText,
   runNotesRequestSubmit,
   runWslNoteAskSubmit,
   type NotesRequestState,
@@ -17839,7 +17840,8 @@ async function submitGitNotesRequest(
     const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
     const draft = input()?.draft
     return {
-      turnRunning: !tab?.cli && !tab?.wslDistro && session.activity !== 'idle' && session.activity !== null,
+      turnRunning: tab?.cli || tab?.wslDistro ? session.screenActivity === 'working' || session.screenActivity === 'approval-needed'
+        : session.activity !== 'idle' && session.activity !== null,
       tabStatus: tab?.status ?? null,
       sessionStatus: session.status,
       acceptsInput: session.acceptsInput,
@@ -17888,7 +17890,7 @@ async function submitGitNotesRequest(
       heldInput.delete(tabId)
       for (const data of held) type(data)
     },
-    discardHeld: () => cancelHeldInput(tabId, true),
+    discardHeld: () => { cancelHeldInput(tabId); return heldKeysText(held) },
   })
   if (outcome.result !== 'sent') noteTurn(turns => turns.sendWithheld(tabId, turn))
   return outcome

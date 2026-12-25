@@ -11,6 +11,7 @@ import {
   wslNoteAskAutoSendReady,
   wslNoteAskEnterDecision,
   runWslNoteAskSubmit,
+  heldKeysText,
   notesRequestBlocker,
   pasteLanded,
   runNotesRequestSubmit,
@@ -620,7 +621,7 @@ test('a notes request says why it cannot be typed now', () => {
   for (const [patch, reason] of cases) assert.equal(notesRequestBlocker({ ...notesReady, ...patch }), reason, JSON.stringify(patch))
 })
 
-function notesHarness(ready: Partial<NotesRequestState> = {}) {
+function notesHarness(ready: Partial<NotesRequestState> = {}, typed = '') {
   let clock = 0, held = false, stage: (() => void) | null = null
   let state: NotesRequestState = { ...notesReady, ...ready }, diff: 'same' | 'missing' | 'different' = 'same'
   const log: string[] = []
@@ -631,7 +632,7 @@ function notesHarness(ready: Partial<NotesRequestState> = {}) {
     writePaste: sequence => { log.push(sequence); state = { ...state, draftEmpty: false, draftQuiet: false } },
     writeEnter: () => { log.push('enter') },
     releaseHeld: () => { held = false; log.push('release') },
-    discardHeld: () => { held = false; log.push('discard') },
+    discardHeld: () => { held = false; log.push('discard'); return typed },
   })
   return {
     outcome, log,
@@ -693,4 +694,17 @@ test('a notes request is not submitted once its session, window or diff changed'
   const busy = notesHarness({ turnRunning: true })
   assert.deepEqual(await busy.outcome, { result: 'paste', reason: 'busy' })
   assert.deepEqual(busy.log, [], 'nothing typed')
+})
+
+test('keys typed during an unconfirmed notes request come back as text', async () => {
+  const late = notesHarness({}, 'also explain the tests')
+  late.step(400)
+  assert.deepEqual(await late.outcome, { result: 'pasted', typed: 'also explain the tests' })
+  const moved = notesHarness({}, 'also explain the tests')
+  moved.setDiff('different')
+  moved.step()
+  assert.deepEqual(await moved.outcome, { result: 'changed', typed: 'also explain the tests' })
+  assert.equal(heldKeysText(['a', 'b', '\x7f', 'c', '\x1b[D', '\x1bOA', '\x1b[I', '\x1b[200~pasted\r\x1b[201~', ' é😀', '\x7f']), 'acpasted\n é')
+  assert.equal(heldKeysText(['wrong', '\x03', 'right', '\r']), 'right')
+  assert.equal(heldKeysText(['\x1b[O', '\x1b[12;5R']), '')
 })

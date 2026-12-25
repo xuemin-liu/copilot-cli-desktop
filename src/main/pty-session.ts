@@ -758,10 +758,10 @@ export class PtySession extends EventEmitter {
   /** Terminal replies and known non-switching commands preserve the initial recipient. Prompts and all other input revoke
    * that anchor, including the first automatic meeting prompt. Attachment shortcuts do not answer approvals. */
   write(data: string, source?: 'add-dir' | 'rename'): void {
-    this.writeInput(data, source !== undefined)
+    this.writeInput(data, source !== undefined, source !== undefined)
   }
 
-  private writeInput(data: string, preserveRecipient: boolean): void {
+  private writeInput(data: string, preserveRecipient: boolean, desktopCommand = false): void {
     if (!this.pty || !data || data === '\u001b[200~\u001b[201~') return
     this.deliveryRevision++
     if (!isTerminalReply(data)) {
@@ -774,8 +774,8 @@ export class PtySession extends EventEmitter {
       if (this.statusValue === 'approval-needed') this.setStatus('running')
       this.heuristicBuffer = ''
     }
-    this.screen?.input(data)
-    this.composerScreen?.input(data)
+    this.screen?.input(data, desktopCommand)
+    this.composerScreen?.input(data, desktopCommand)
     this.pty.write(data)
   }
 

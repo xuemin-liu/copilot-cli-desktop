@@ -471,3 +471,23 @@ test('Copilot without the focus hides its cursor and leaves it outside the promp
   const back = await shownIn(t, 'copilot', unfocused(['❯ restored'], typing) + '\x1b[?25h' + boxFrame(['❯ restored'], typing, [0, 4]))
   assert.deepEqual(back.composer, { state: 'text', text: 'restored', cursorAtEnd: false })
 })
+
+test('a turn whose interrupt hint is split over two rows keeps the composer closed', async t => {
+  const progress = 'Inspecting files (1h 02m 03s · esc to interrupt) · 1 background terminal running'
+  const size = { cols: 44, rows: 20 }
+  const empty = ['› ' + dim('Ask Codex to do anything')], marker = ['› [Pasted Content 1642 chars]']
+  for (const above of [[progress], ['• Working (12s · esc to inter', 'rupt)'], ['• Working (12s · esc', '  to interrupt)']]) {
+    const lines = (body: string[], footer: string) => redraw + [...above, '─'.repeat(44), ...body, '─'.repeat(44), footer].join('\r\n')
+    assert.equal((await shownIn(t, 'codex', lines(empty, '? for shortcuts') + '\x1b[?25l', size)).composer, null, above.join(' | '))
+    assert.equal((await shownIn(t, 'codex', lines(marker, '') + '\x1b[?25l', size)).composer, null, `${above.join(' | ')}, pasted`)
+  }
+  // An answer that ends with how to stop a server is not a turn.
+  const answer = boxFrame(['❯'], ' Interactive · Manual Approval · / commands   Claude Sonnet 5.5', [0, 2], ['Press Ctrl+C to stop the server.'])
+  assert.deepEqual((await shownIn(t, 'copilot', answer)).composer, { state: 'empty' })
+})
+
+test('a hint in a box without the cursor is not a draft', async t => {
+  for (const [cli, prompt, footer] of emptyBoxes) {
+    assert.equal((await shownIn(t, cli, boxFrame([prompt], footer, [2, 40]))).composer, null, `${cli}: ${footer}`)
+  }
+})

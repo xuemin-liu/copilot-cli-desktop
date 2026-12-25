@@ -162,6 +162,8 @@ export type Composer = { state: 'empty' } | { state: 'text'; text: string; curso
 
 /** Commands that only show or change something in the CLI. Everything else that starts with `/` may start a turn. */
 const LOCAL_COMMANDS = new Set(['/usage', '/clear', '/help', '/model', '/status'])
+/** A progress row's hint, in rows joined without the space or the line break where a narrow pane split it. */
+const splitInterrupt = /\besc\s*to\s*interrupt/i
 /** Antigravity's first row of a draft too tall for its box. */
 const overflowRow = /^↑ \d+ more lines?$/
 
@@ -221,6 +223,7 @@ export class TerminalActivity {
    */
   get composer(): Composer | null {
     if (this.submitted && !(this.localCommand && this.drawnSinceEnter)) return null
+    if (this.value === 'working' || this.value === 'approval-needed') return null
     const rows = this.currentRows()
     if (!rows) return null
     const bottom = rows.findLastIndex(row => divider.test(row.trim()))
@@ -228,20 +231,24 @@ export class TerminalActivity {
     const glyph = { codex: /^[›»](?:\s|$)/, claude: /^❯(?:\s|$)/, antigravity: /^>(?:\s|$)/, copilot: /^❯(?:\s|$)/ }[this.cli]
     if (top < 0 || bottom < top + 2 || !glyph.test(rows[top + 1]!)) return null
     // The box itself can be taller than the rows `classifyScreen` reads, so it judges the controls around an empty one.
-    const above = rows.slice(0, top).filter(row => row.trim()).slice(-6)
-    const footer = rows.slice(bottom + 1).filter(row => row.trim())
+    const above = this.logicalRows(rows, 0, top).slice(-6)
+    const footer = this.logicalRows(rows, bottom + 1, rows.length)
+    // The badge above is up to 80 ms old, and a narrow pane can split the hint that a turn is running.
+    const progress = above.slice(-3)
+    if (progress.some(hasCodexInterrupt) && this.cli === 'codex' || splitInterrupt.test(progress.map(row => row.trim()).join(''))) return null
     const controls = (below: string[]) => classifyScreen(this.cli, [...above, rows[top]!, rows[top + 1]![0]!, rows[bottom]!, ...below])
     const idle = controls(footer) === 'idle'
 
     const screen = this.term.buffer.active
     const first = rows[top + 1]!.slice(1).trim()
-    if (idle && bottom === top + 2 && (this.cursorHidden || (screen.cursorY === top + 1 && screen.cursorX === 2))
-      && !overflowRow.test(first) && this.placeholderOnly(top + 1)) return { state: 'empty' }
+    if (bottom === top + 2 && !overflowRow.test(first) && this.placeholderOnly(top + 1)) {
+      return idle && (this.cursorHidden || (screen.cursorY === top + 1 && screen.cursorX === 2)) ? { state: 'empty' } : null
+    }
 
     // With a paste in the box, Claude replaces its hints and Codex drops its footer.
     const pasteFooter = this.cli === 'claude' ? /^paste again to expand$/i.test(footer.join(' ').trim())
       : this.cli === 'codex' && footer.length === 0
-    if (!idle && !(pasteFooter && !above.slice(-3).some(row => interrupt.test(row)) && controls(['? for shortcuts']) === 'idle')) return null
+    if (!idle && !(pasteFooter && controls(['? for shortcuts']) === 'idle')) return null
     const body = rows.slice(top + 1, bottom)
     body[0] = ' ' + body[0]!.slice(1)
     const last = body.findLastIndex(row => row.trim())
@@ -284,7 +291,8 @@ export class TerminalActivity {
     this.changed()
   }
 
-  input(data: string): void {
+  /** `local`: Desktop types one of its own commands, which starts no turn. */
+  input(data: string, local = false): void {
     if (this.disposed || isPassiveTerminalInput(data)) return
     for (const [key] of data.matchAll(/\x1b\[20[01]~|\x1b\r|\x1b\[[0-?]*[ -/]*[@-~]|\r|[^\x1b\r]+/g)) {
       this.noteTyped(key)
@@ -298,7 +306,7 @@ export class TerminalActivity {
         // The old prompt can be echoed or repainted after Enter. Wait for
         // actual turn controls before trusting that same idle layout again.
         if (this.value === 'idle' || (this.value === null && this.draft)) {
-          const command = LOCAL_COMMANDS.has(this.typed?.trim() ?? '')
+          const command = local || LOCAL_COMMANDS.has(this.typed?.trim() ?? '')
           // An earlier Enter still waiting for its turn is not explained by this command.
           this.localCommand = command && (!this.submitted || this.localCommand)
           this.submitted = true
@@ -363,6 +371,17 @@ export class TerminalActivity {
       }
       this.schedule()
     } catch { this.dispose() }
+  }
+
+  /** The rows with text from `start` up to `end`, each joined with the rows the terminal wrapped it onto. */
+  private logicalRows(rows: string[], start: number, end: number): string[] {
+    const screen = this.term.buffer.active
+    const joined: string[] = []
+    for (let i = start; i < end; i++) {
+      if (i > start && screen.getLine(screen.baseY + i)?.isWrapped) joined.push((joined.pop() ?? '') + rows[i]!)
+      else joined.push(rows[i]!)
+    }
+    return joined.filter(row => row.trim())
   }
 
   private logicalTail(): string[] {

@@ -358,10 +358,22 @@ export function pasteLanded(composer: Composer | null, pasted: string): boolean 
   return whole !== '' && (composer.text === whole || (composer.text.length >= MIN_PASTE_EVIDENCE && whole.endsWith(composer.text)))
 }
 
+/** The text of held keys, for the person to copy: without cursor keys, terminal replies and other controls. */
+export function heldKeysText(held: readonly string[]): string {
+  let text = ''
+  for (const char of held.join('').replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1bO[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')) {
+    if (char === '\x7f' || char === '\b') text = [...text].slice(0, -1).join('')
+    else if (char === '\x03') text = ''
+    else if (char === '\r' || char === '\n') text += '\n'
+    else if (char >= ' ') text += char
+  }
+  return text.trim().slice(0, 4_000)
+}
+
 export type NotesRequestPasteReason = 'busy' | 'draft' | 'unverified'
 
 export interface NotesRequestState {
-  /** The session's own log, for host Copilot; other sessions are judged by their screen alone. */
+  /** From the session's own log for host Copilot, and from the screen for other sessions. */
   turnRunning: boolean
   tabStatus: SessionLifecycleStatus | null
   sessionStatus: SessionLifecycleStatus
@@ -402,12 +414,13 @@ export function notesRequestUnchanged(state: NotesRequestState): boolean {
     && !state.dialogOpen && !state.inputTransitionPending && !state.reservedTurn && state.bridgeReady
 }
 
+/** `typed` is what the person typed meanwhile, which was not passed on. */
 export type NotesRequestSubmit =
   | { result: 'sent' }
   /** The text is in the box, but was not seen there in time: the person checks it and presses Enter. */
-  | { result: 'pasted' }
+  | { result: 'pasted'; typed?: string }
   /** The session, its window or the open diff changed after the paste: nothing was submitted. */
-  | { result: 'changed' }
+  | { result: 'changed'; typed?: string }
   /** Nothing was typed. */
   | { result: 'paste'; reason: NotesRequestPasteReason }
 
@@ -422,8 +435,8 @@ export interface NotesRequestController {
   writePaste(sequence: string): void
   writeEnter(): void
   releaseHeld(): void
-  /** Drop the held keys: they were meant for a box that did not hold this text. */
-  discardHeld(): void
+  /** Stop holding without passing the keys on: they were meant for a box that did not hold this text. Returns their text. */
+  discardHeld(): string
   now?(): number
 }
 
@@ -449,15 +462,15 @@ export async function runNotesRequestSubmit(text: string, controller: NotesReque
       const state = controller.read()
       const diff = controller.diff()
       if (!controller.holding() || !notesRequestUnchanged(state) || diff === 'different') {
-        if (controller.holding()) controller.discardHeld()
-        resolve({ result: 'changed' })
+        const typed = controller.holding() ? controller.discardHeld() : ''
+        resolve({ result: 'changed', ...(typed && { typed }) })
       } else if (diff === 'same' && pasteLanded(state.composer, pasted)) {
         controller.writeEnter()
         controller.releaseHeld()
         resolve({ result: 'sent' })
       } else if (now() >= deadline) {
-        controller.discardHeld()
-        resolve({ result: 'pasted' })
+        const typed = controller.discardHeld()
+        resolve({ result: 'pasted', ...(typed && { typed }) })
       } else controller.schedule(check, NOTES_REQUEST_STEP_MS)
     }
     controller.schedule(check, NOTES_REQUEST_STEP_MS)
