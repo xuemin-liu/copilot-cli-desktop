@@ -9,6 +9,7 @@ import { helpListsFlag, otherCliModelSelection, type PerCliConfig } from './agen
 import type { DeliveryTarget } from './deliver-pr.js'
 import type { PermissionPreset } from './permission-presets.js'
 import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
+import { resolveTrustedForgeEndpoint, reviewOriginMatchesPull } from './pr-forge-evidence.js'
 import type { ReviewerArea } from './pr-review-launch.js'
 import type { ReviewReservation, ReviewReservations } from './pr-review-reservations.js'
 import { sessionCliLabel, type ReviewerCli } from './session-cli.js'
@@ -832,6 +833,22 @@ export function normalizePullUrlKey(url: string): string {
     .replace(/(\/(?:pull|pulls|merge_requests|pull-requests)\/\d+)\/(?:files|commits|checks|diffs|diff|changes|overview|pipelines)(\/.*)?$/, '$1')
 }
 
+type RetryPull = Pick<TempReviewerGroup, 'origin' | 'prNumber' | 'prUrl' | 'repository'>
+
+function sameRetryPull(prior: RetryPull, next: RetryPull): boolean {
+  if (prior.origin !== next.origin || prior.prNumber !== next.prNumber) return false
+  const sameLabel = prior.repository.toLowerCase() === next.repository.toLowerCase()
+  if (prior.prUrl && next.prUrl) return sameLabel && normalizePullUrlKey(prior.prUrl) === normalizePullUrlKey(next.prUrl)
+  const url = prior.prUrl ?? next.prUrl
+  if (!url) return sameLabel
+  // A numeric start derives its label from the clone URL, which can include an
+  // SSH port. Check the web path independently and compare the HTTP endpoints.
+  if (prior.prNumber === null || !reviewOriginMatchesPull(prior.origin, url, prior.prNumber)) return false
+  const numeric = resolveTrustedForgeEndpoint({ origin: prior.origin, prNumber: prior.prNumber, prUrl: null })
+  const web = resolveTrustedForgeEndpoint({ origin: prior.origin, prNumber: prior.prNumber, prUrl: url })
+  return numeric && web ? numeric.httpOrigin === web.httpOrigin : sameLabel
+}
+
 /**
  * Ended groups kept per workspace once no open tab can start a new run that replaces them: untagged runs, and runs whose
  * host tab closed. A host key can outlive its tab (an untagged MCP caller matched to a Desktop tab), so those keep their
@@ -962,7 +979,7 @@ export class TempReviewerRegistry {
     }
     const projectPath = init.wsl ? init.projectPath : resolve(init.projectPath)
     const turnReview = init.personTurn && this.turns.get(init.personTurn)
-    if (turnReview?.outcome === 'round-limit' && init.retryOf === undefined) {
+    if ((turnReview?.outcome === 'round-limit' || turnReview?.retryOf) && init.retryOf === undefined) {
       throw new Error('Use the linked blocker retry if available. An independent review requires a new user message.')
     }
     // Check the handoff after all asynchronous start checks, before replacing the ended group.
@@ -973,10 +990,8 @@ export class TempReviewerRegistry {
         || (init.personTurn && turnReview !== prior) || prior.hostLaunch !== init.hostLaunch
         || (prior.hostSessionId !== init.hostSessionId && !(prior.hostSessionId === null && prior.hostLaunch))
         || prior.profileId !== init.profileId
-        || prior.projectPath !== projectPath || !!prior.wsl !== !!init.wsl || prior.origin !== init.origin
-        || prior.deliveryTarget !== init.deliveryTarget || prior.prNumber !== init.prNumber
-        || (prior.prUrl && init.prUrl && normalizePullUrlKey(prior.prUrl) !== normalizePullUrlKey(init.prUrl))
-        || prior.repository.toLowerCase() !== init.repository.toLowerCase()) {
+        || prior.projectPath !== projectPath || !!prior.wsl !== !!init.wsl
+        || prior.deliveryTarget !== init.deliveryTarget || !sameRetryPull(prior, init)) {
         throw new Error('Retry requires the first verified blocker handoff for this PR in the same session.')
       }
       if (init.head === prior.head || init.head === prior.blockingHead) {

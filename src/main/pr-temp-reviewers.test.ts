@@ -713,6 +713,8 @@ test('retry accepts the first discovered conversation on the same launch and equ
     ['https://github.com/Owner/Repo.git', '51', 'https://github.com/Owner/Repo/pull/51'],
     ['https://github.com/Owner/Repo.git', 'https://github.com/Owner/Repo/pull/51', 'https://github.com/owner/repo/pull/51/files'],
     ['https://gitea.example.com/Owner/Repo.git', '51', 'https://gitea.example.com/Owner/Repo/pulls/51'],
+    ['ssh://git@gitea.example.com:2222/Owner/Repo.git', '51', 'https://gitea.example.com/Owner/Repo/pulls/51'],
+    ['ssh://git@gitea.example.com:2222/Owner/Repo.git', 'https://gitea.example.com/Owner/Repo/pulls/51', '51'],
   ] as const) {
     const registry = new TempReviewerRegistry()
     const session = {}
@@ -729,9 +731,33 @@ test('retry accepts the first discovered conversation on the same launch and equ
     assert.throws(() => registry.createGroup({ ...retry, hostLaunch: registry.hostLaunch({}, 'discovered') }), /handoff/)
     const launch = registry.hostLaunch(session, 'discovered')
     assert.equal(launch, init.hostLaunch)
+    if (init.prUrl === null) {
+      for (const other of [url.replace('/Repo/', '/Other/'), url.replace('.com/', '.com:444/'), url.replace('51', '52')]) {
+        assert.throws(() => registry.createGroup({ ...retry, ...link(other), hostLaunch: launch }), /handoff/)
+      }
+    }
     assert.equal(registry.createGroup({ ...retry, hostLaunch: launch }).group.hostSessionId, 'discovered')
     assert.notEqual(registry.hostLaunch(session, 'another'), launch)
     assert.notEqual(registry.hostLaunch(session, 'discovered'), launch)
+  }
+})
+
+test('a linked retry spends the native prompt even if stopped or its last failed seat is dismissed', () => {
+  for (const end of ['stop', 'dismiss', 'failed'] as const) {
+    const registry = new TempReviewerRegistry()
+    const init = { ...blockerReview(), personTurn: {} }
+    const first = registry.createGroup(init).group
+    settleFindings(first)
+    registry.finishByHost(first.id, 'round-limit', '41', HEAD)
+    const retry = registry.createGroup({ ...init, retryOf: '41', head: HEAD2 }).group
+    if (end === 'stop') registry.finishByHost(retry.id, 'stopped')
+    else {
+      if (end === 'failed') registry.revokeSeat(retry.requiredSeats.get('copilot')!, 'failed')
+      assert.ok(registry.dismissSeat(retry.id, 'copilot').groupEnded)
+    }
+    registry.forgetEnded(retry.id)
+    assert.throws(() => registry.createGroup({ ...init, head: HEAD2 }), /new user message/)
+    assert.ok(registry.createGroup({ ...init, head: HEAD2, personTurn: {} }))
   }
 })
 
