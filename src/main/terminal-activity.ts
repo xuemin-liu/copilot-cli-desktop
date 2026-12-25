@@ -679,6 +679,15 @@ export class TerminalActivity {
     if (this.term.buffer.active.type === 'normal') {
       this.alternateCapacity = Math.max(this.alternateCapacity, next.rows)
     } else if (next.rows !== previous.rows || next.cols !== previous.cols) {
+      // A skipped growth can retain history in the renderer that the
+      // observer later pulls into view at a different cursor position.
+      // Capture the offset before the two resize sequences diverge.
+      if (validSize(previous) && !validSize(next)) {
+        const offset = this.term.buffer.alternate.baseY
+        // A full bounded line list may have discarded further history.
+        const bound = offset + previous.rows >= maxRows + 1 ? this.alternateCapacity - previous.rows : offset
+        this.unseenAlternateRows = Math.max(this.unseenAlternateRows, offset, bound)
+      }
       // Shrinking by one row can leave earlier scrolls hidden. Only
       // credit the capacity removed, including across successive trims.
       const trimmed = Math.max(0, this.alternateCapacity - next.rows)

@@ -518,9 +518,21 @@ for (const cols of [79, 80, 81]) {
   })
 }
 
+async function checkHiddenProgress({ screen, reference, write }: ReturnType<typeof pairedScreens>) {
+  const prompt = emptyBox.join('\r\n') + '\x1b[19;3H'
+  await write(redraw + '\x1b[17;1H' + working + '\r\n' + prompt)
+  await write('\x1b[H\x1bM\x1b[18;1H\x1b[J' + prompt)
+  await delay(150)
+  const buffer = reference.buffer.alternate
+  assert.equal(buffer.baseY, 1)
+  assert.equal(buffer.getLine(buffer.baseY + 16)?.translateToString(true), working)
+  unavailable(screen)
+}
+
 for (const recovery of ['shrink', 'partial trim', 'leave']) {
   test('a renderer-only alternate scroll blocks readiness across clears until ' + recovery, async t => {
-    const { screen, reference, resize, write } = pairedScreens(t)
+    const pair = pairedScreens(t)
+    const { screen, reference, resize, write } = pair
     resize(513, 20)
     // Only the observer queues resizes behind an asynchronous write.
     const partial = recovery === 'partial trim'
@@ -532,14 +544,7 @@ for (const recovery of ['shrink', 'partial trim', 'leave']) {
       assert.equal(reference.buffer.alternate.baseY, 2)
       resize(80, 23) // One row trimmed, one still hidden in the renderer.
     }
-    const prompt = emptyBox.join('\r\n') + '\x1b[19;3H'
-    await write(redraw + '\x1b[17;1H' + working + '\r\n' + prompt)
-    await write('\x1b[H\x1bM\x1b[18;1H\x1b[J' + prompt)
-    await delay(150)
-    const buffer = reference.buffer.alternate
-    assert.equal(buffer.baseY, 1)
-    assert.equal(buffer.getLine(buffer.baseY + 16)?.translateToString(true), working)
-    unavailable(screen)
+    await checkHiddenProgress(pair)
     await write(redraw + ready)
     await delay(150)
     unavailable(screen)
@@ -548,6 +553,24 @@ for (const recovery of ['shrink', 'partial trim', 'leave']) {
       resize(80, 20)
       assert.equal(reference.buffer.alternate.baseY, 0)
     }
+    await write(redraw + ready)
+    await expectState(screen, 'idle')
+  })
+}
+
+for (const [lines, cursor] of [[1, 20], [1, 24], [2, 24]] as const) {
+  test('a skipped growth preserves alternate history: lines=' + lines + ', cursor=' + cursor, async t => {
+    const pair = pairedScreens(t)
+    const { screen, reference, resize, write } = pair
+    resize(80, 20)
+    await write('\x1b[?1049h\x1b[20;1H' + '\r\n'.repeat(lines) + '\x1b[H')
+    assert.equal(reference.buffer.alternate.baseY, lines)
+    resize(513, 24)
+    await write('\x1b[' + cursor + ';1H')
+    resize(80)
+    if (lines === 2) resize(80, 23)
+    await checkHiddenProgress(pair)
+    resize(80, 20)
     await write(redraw + ready)
     await expectState(screen, 'idle')
   })
