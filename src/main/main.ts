@@ -7014,17 +7014,20 @@ function desktopSendTakenOver(tabId: string): void {
   broadcastState()
 }
 
+function wslApprovalKey(session: PtySession | undefined, data: string): boolean {
+  return /^(?:[1-9yYnN]|\r|\x1b[[O][AB])$/.test(data) && session?.copilotApprovalVisible === true
+}
+
 /** Keys from the person's terminal. Passive input (focus, mouse moves, terminal replies) and approval answers are not. */
 function noteDesktopSendInput(tabId: string, data: string): void {
   if (isPassiveTerminalInput(data)) return
   const interrupt = data === '\x03' || data === '\x1b'
   const tab = tabsState.tabs.find(t => t.id === tabId)
-  const approval = tab?.wslDistro && managedTabs.get(tabId)?.session.screenActivity === 'approval-needed'
+  const approval = tab?.wslDistro ? wslApprovalKey(managedTabs.get(tabId)?.session, data) : tab?.status === 'approval-needed'
   const held = heldInput.get(tabId)
   // Input buffered during the second Linux check always takes over the
   // delivery. The scheduled text itself might have raised the raw badge.
-  if (!interrupt && !(held && wslDeliveryHolds.has(held))
-    && (tab?.status === 'approval-needed' || (approval && /^(?:[1-9yYnN]|\r|\x1b[[O][AB])$/.test(data)))) return
+  if (!interrupt && approval && !(held && wslDeliveryHolds.has(held))) return
   let changed = false
   const loop = keepGoingLoops.get(tabId)
   if (loop?.active) { stopKeepGoing(loop, interrupt ? 'interrupted' : 'person-typed'); changed = true }
@@ -7247,9 +7250,14 @@ async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Pro
   const pending = draft && wslPromptRecovery.get(draft)
   const recover = pending && pending.revision === draft?.revision && (sessionOutputSequences.get(tabId) ?? 0) > pending.output
   const reconcile = draft && (draft.awaitingConversation || recover) && draft.empty && draft.quiet()
+  // Raw output can quote an approval question. Linux sessions have no host
+  // permission monitor to retire that badge when the answer finishes.
+  const badge = tab.status === 'approval-needed' && !run && draft?.empty && draft.quiet()
+    && Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) >= MEETING_SETTLE_MS
+    ? { revision: draft.revision, output: sessionOutputSequences.get(tabId) } : null
   const status = await relay.probe({ ...(run ? { nonce: run.nonceLine } : {}),
     ...(reconcile && pending?.confirmDigest ? { manualDigest: pending.confirmDigest } : {}),
-    fresh: !!reconcile || relay.awaitingRefresh })
+    fresh: !!reconcile || !!badge || relay.awaitingRefresh })
   const current = tabsState.tabs.find(t => t.id === tabId)
   if (!current || promptRelay(current) !== relay || desktopSendTurns.get(tabId) !== run) return
   const loop = keepGoingLoops.get(tabId)
@@ -7258,6 +7266,11 @@ async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Pro
   // The log counts from this launch's start/resume boundary, even for input
   // before its first successful read. Bind only the relay that saw that input.
   if (pending && pending.relay === relay && !pending.recipient && status) pending.recipient = desktopRecipient(current)
+  if (badge && status?.idle && draft && draft === promptDrafts.get(tabId) && draft.revision === badge.revision
+    && sessionOutputSequences.get(tabId) === badge.output && !heldInput.has(tabId) && !relay.meeting
+    && !inputTransitionPending(tabId) && !sessionDialogMayBeOpen(tabId) && session?.clearStaleApproval()) {
+    draft.approvalEnded()
+  }
   if (pending && draft && pending === wslPromptRecovery.get(draft)) {
     // A lost paste may produce no output at all. A redraw is required for
     // automatic recovery below, but not to offer a manual confirmation.
@@ -17240,10 +17253,12 @@ function notePromptInput(tabId: string, input: string, dialogShown = sessionDial
   const session = managedTabs.get(tabId)?.session
   const prompt = promptDrafts.get(tabId)
   if (!prompt) return
-  // A question quoted in the person's draft can set the raw approval
-  // badge. A submission from a populated composer still needs a receipt.
-  if (tab?.wslDistro && prompt.approvalPending && input.endsWith('\r') && session?.screenActivity !== 'approval-needed'
-    && session?.copilotInputFrame?.empty === false) prompt.approvalEnded()
+  // A quoted question can raise the raw badge mid-redraw. Only a visible
+  // approval menu can exempt Enter from reserving a manual receipt.
+  if (tab?.wslDistro && input.endsWith('\r') && !input.endsWith('\x1b\r')) {
+    if (wslApprovalKey(session, input)) prompt.suppressContext()
+    else if (prompt.approvalPending) prompt.approvalEnded()
+  }
   const track = tab?.wslDistro && !prompt.approvalPending && !prompt.beforeFirstEnter
   const pending = tab?.wslDistro ? wslPromptRecovery.get(prompt) : undefined
   const relay = track && promptRelay(tab)

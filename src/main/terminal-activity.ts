@@ -1,4 +1,5 @@
 import headless from '@xterm/headless'
+import { UnicodeGraphemesAddon } from '@xterm/addon-unicode-graphemes'
 import type { SessionCli } from './session-cli.js'
 import type { ScreenActivity } from './types.js'
 import { startupTrustPromptOnScreen } from './bundled-skills.js'
@@ -200,6 +201,9 @@ export class TerminalActivity {
   constructor(private readonly cli: SessionCli, size: Size, private readonly changed: () => void) {
     this.term = new headless.Terminal({ ...(validSize(size) ? size : { cols: 80, rows: 24 }),
       allowProposedApi: true, scrollback: 0, convertEol: false, logLevel: 'off' })
+    // ConPTY overwrites a previous divider with a space-padded row. Match
+    // Copilot's emoji widths during the repaint so no old cells survive.
+    if (cli === 'copilot') this.term.loadAddon(new UnicodeGraphemesAddon())
     if (!validSize(size)) this.dispose()
     for (const final of ['h', 'l']) {
       this.term.parser.registerCsiHandler({ prefix: '?', final }, params => {
@@ -210,6 +214,12 @@ export class TerminalActivity {
   }
 
   get activity(): ScreenActivity | null { return this.value }
+
+  /** The debounced activity can still describe a menu that just disappeared. */
+  get copilotApprovalVisible(): boolean {
+    return this.cli === 'copilot' && !this.disposed && !this.writing && !this.queue.length
+      && !this.term.modes.synchronizedOutputMode && classifyScreen('copilot', this.logicalTail()) === 'approval-needed'
+  }
 
   /** An Enter can arrive before the debounced activity update. Check the same logical lines on a complete frame. */
   get idleCopilotPrompt(): 'empty' | 'draft' | null {
@@ -244,13 +254,7 @@ export class TerminalActivity {
       if (next.isWrapped) return true
       let last = this.term.cols - 1
       while (last >= 0 && !current.getCell(last)?.getChars().trim()) last--
-      // xterm's default Unicode tables count e.g. ✅ and ⚠️ as one
-      // cell, but Copilot reserves two when deciding where to wrap.
-      let used = last + (current.getCell(last)?.getWidth() ?? 1) - 2
-      for (let x = 2; x <= last; x++) {
-        const cell = current.getCell(x)
-        if (cell?.getWidth() === 1 && /\p{Emoji_Presentation}|\uFE0F/u.test(cell.getChars())) used++
-      }
+      const used = last + (current.getCell(last)?.getWidth() ?? 1) - 2
       const available = this.term.cols - 5
       if (!spaces) return used >= available - 1
       let word = 0

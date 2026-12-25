@@ -424,6 +424,32 @@ test('the composer reports a paste as each CLI shows it, taller than the rows th
   }
 })
 
+test('ConPTY repaints the entire old Copilot divider under a wrapped WSL emoji paste', async t => {
+  // Reduced from Copilot 1.0.105 through wsl.exe at 80 × 24. Rows 19 and
+  // 21 end with spaces instead of erase-to-end. Row 21 was the top rule.
+  const id = '[Copilot CLI Desktop · scheduled · 001122334455]'
+  const line = '─'.repeat(80)
+  for (const mark of ['✅', '⚠️']) {
+    const output = '\x1b[21;1H' + line + '\r\n❯ \r\n' + line + '\x1b[17;1H' + [
+      line,
+      '❯ ' + id + '\x1b[K',
+      '  Check the ✅ row then deploy. Check the ✅ row then deploy. Check the ✅' + ' '.repeat(6),
+      '  row then deploy. Check the ✅ row then deploy. Check the ✅ row then\x1b[K',
+      '  deploy. Check the ✅ row then deploy. Check the ✅ row then deploy. Check' + ' '.repeat(5),
+      '  the ✅ row then deploy.\x1b[K',
+    ].join('\r\n').replaceAll('✅', mark) +
+      '\x1b[24;1H Interactive · Manual Approval · @ files · # issues\x1b[K\x1b[22;26H\x1b[?25h'
+    const screen = await shownIn(t, 'copilot', output, { cols: 80, rows: 24 })
+    const frame = screen.copilotInputFrame!
+    const message = id + '\n' + ('Check the ' + mark + ' row then deploy. ').repeat(8).trim()
+    const matches = (text: string) => pasteLanded(screen.composer, text, {
+      requireClipEvidence: true, visibleRows: frame.body, canWrap: frame.canWrap,
+    })
+    assert.ok(matches(message), mark)
+    assert.equal(matches(message.replace(mark, '─')), false)
+  }
+})
+
 test('WSL paste checks accept the wrapped rows of Copilot 1.0.105 without accepting a changed filename', async t => {
   // Body rows captured at 80 × 24 from the signed-out Linux CLI.
   const id = '[Copilot CLI Desktop · scheduled · 001122334455]'

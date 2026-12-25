@@ -1943,7 +1943,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       banner: { js: `import { createRequire as createFixtureRequire } from 'node:module'; const require = createFixtureRequire(${JSON.stringify(import.meta.url)});` },
       plugins: [{ name: 'inert-os-boundaries', setup(builder) {
         // The temporary ESM entry is outside node_modules' search path.
-        builder.onResolve({ filter: /^(@xterm\/headless|js-yaml|jsonc-parser)$/ }, args => ({ path: import.meta.resolve(args.path), external: true }))
+        builder.onResolve({ filter: /^(@xterm\/(headless|addon-unicode-graphemes)|js-yaml|jsonc-parser)$/ }, args => ({ path: import.meta.resolve(args.path), external: true }))
         builder.onResolve({ filter: /^(electron|electron-updater|\.\/(switch-destination|agent-cli|codex-side-chat|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|background-exec-git|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|wsl-process|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
         builder.onLoad({ filter: /.*/, namespace: 'test-boundary' }, (args) => ({ contents: mocks[args.path]!, loader: 'js', resolveDir: dirname(mainPath) }))
       } }],
@@ -15573,6 +15573,8 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
   'delivery loop choice', 'delivery loop navigation', 'delivery loop interrupt', 'delivery loop manual',
   'delivery capped', 'delivery capped filename', 'delivery below cap',
   'delivery approval takeover', 'queued approval words', 'idle approval words',
+  'queued approval words immediate', 'queued approval words synchronized',
+  'delivery quoted reply', 'delivery quoted reply typing', 'delivery quoted reply still working', 'delivery visible approval',
   'delivery split ID takeover', 'delivery split filename', 'delivery short marker takeover', 'delivery unsized marker',
   'answer boxed other number', 'answer boxed multiline', 'answer unknown layout', 'answer unknown keep going',
   'answer before poll', 'answer read gap', 'answer two steps', '/rename New name', '/changelog', '/undo', '/login', '/statusline',
@@ -15602,7 +15604,8 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
         ...(interrupted ? { interrupted: true as const } : {}),
         ...((action.startsWith('manual after ') || action.startsWith('manual double repeat')) && userMessages === 2 ? { manualMatch: true as const } : {}),
         idle, end: null, tool: false, done: false, takeover: false, recorded: interrupted }
-    }, true, first || action.endsWith('read gap') || action === 'probe timeout' ? WslPromptRelay : undefined)
+    }, true, first || action.endsWith('read gap') || action === 'probe timeout' || action.includes('approval words')
+      || action.startsWith('delivery quoted') || action === 'delivery visible approval' ? WslPromptRelay : undefined)
     const frame = (text = '', footer = 'Interactive · Manual Approval · / commands') =>
       spawn.emitData('\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ ' + text + '\r\n────────\r\n' + footer)
     const write = (data: string) => h.request('desktop:write-tab', tab, data)
@@ -15619,6 +15622,42 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     await pause(250)
     const schedule = (text: string) => h.request('desktop:schedule-create', tab, { recipient: control.recipient, text, kind: 'once', at: Date.now() })
     const longText = 'Do not run the release job until all of the following checks have completed and the person has confirmed.'
+    if (action.startsWith('delivery quoted') || action === 'delivery visible approval') {
+      idle = false
+      frame('', '● Working esc esc edit prompt')
+      h.desktopSendTick()
+      await pause(250)
+      const typing = action.endsWith('typing')
+      if (typing) await h.request('desktop:keep-going-set', tab, true, { recipient: control.recipient })
+      else await schedule('Check CI')
+      idle = !action.endsWith('still working')
+      spawn.emitData('\x1b[2J\x1b[HThe label says Do you want to continue in the docs.\r\n────────\r\n❯ \r\n────────\r\nInteractive · Manual Approval · / commands')
+      const state = async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === tab)
+      await waitFor(state, t => t?.status === 'approval-needed' && t.screenActivity === 'idle', 'raw badge on a completed reply')
+      if (action === 'delivery visible approval') spawn.emitData('\x1b[2J\x1b[HAllow this command?\r\n❯ 1. Yes\r\n2. No')
+      else frame()
+      if (typing) {
+        await pause(200)
+        assert.equal((await state())?.status, 'approval-needed')
+        await write('x')
+        assert.equal((await h.request('desktop:get-state')).keepGoing![0]!.stopReason, 'person-typed')
+        return
+      }
+      await pause(2150)
+      for (let i = 0; i < 3; i++) { h.desktopSendTick(); await pause(80) }
+      if (action !== 'delivery quoted reply') {
+        assert.deepEqual(pasted(), [])
+        assert.equal((await state())?.status, 'approval-needed')
+        return
+      }
+      assert.equal((await state())?.status, 'running')
+      assert.equal(pasted().length, 1)
+      const inputs = spawn.written.length
+      spawn.emitData('\x1b[?25l')
+      frame(pasted()[0]!.slice(6, -6).replace(/\n/g, '\r\n  '))
+      await waitFor(() => spawn.written.slice(inputs), keys => keys.includes('\r'), 'submission after stale badge clears')
+      return
+    }
     if (action.startsWith('delivery loop')) {
       await h.request('desktop:keep-going-set', tab, true, { recipient: control.recipient })
       if (action !== 'delivery loop manual') {
@@ -15731,11 +15770,12 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
         frame('', 'Enter to select · Esc to cancel')
         await pause(200)
         await write(action === 'answer choice' ? '\x1b[B' : 'my answer')
-      } else if (action === 'queued approval words') {
+      } else if (action.startsWith('queued approval words')) {
         const text = 'Find the string Do you want to continue in the docs'
         await write(text)
+        if (action.endsWith('synchronized')) spawn.emitData('\x1b[?2026h')
         frame(text, '● Working esc esc edit prompt')
-        await pause(200)
+        if (!action.endsWith('immediate')) await pause(action.endsWith('synchronized') ? 35 : 200)
       } else if (action === 'queued draft hints' || action === 'queued transcript hints') {
         const text = action === 'queued draft hints' ? 'Show Enter to select in the UI' : 'queued question'
         await write(text)
@@ -15765,6 +15805,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     if (action.startsWith('model')) await write('/model')
     if (['cancelled /resume', 'double Esc', 'open picker'].includes(action)) await write('/resume')
     if (!first && !action.startsWith('delivery ') && !['panel transcript idle', 'erased unknown draft'].includes(action) && !/^answer (boxed|unknown) /.test(action)) await write('\r')
+    if (action === 'queued approval words synchronized') spawn.emitData('\x1b[?2026l')
     if (action === 'answer two steps') {
       frame('Other', 'Enter to confirm · Esc to cancel')
       h.desktopSendTick()

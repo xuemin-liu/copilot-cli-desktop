@@ -137,6 +137,7 @@ export class PtySession extends EventEmitter {
   get currentScreenRows(): string[] | null { return this.screen?.currentRows() ?? null }
 
   get idleCopilotPrompt() { return this.screen?.idleCopilotPrompt ?? null }
+  get copilotApprovalVisible() { return this.screen?.copilotApprovalVisible === true }
   get copilotQuestionStep() { return this.screen?.copilotQuestionStep ?? null }
   get copilotInputFrame() { return this.screen?.copilotInputFrame ?? null }
   /** After a verified paste echo, ignore a raw approval phrase only if the
@@ -145,6 +146,15 @@ export class PtySession extends EventEmitter {
     if (this.statusValue !== 'approval-needed' || this.screenActivity !== 'idle') return false
     const frame = this.copilotInputFrame
     if (!frame || !detectApprovalPrompt(frame.body.join('\n')) || detectApprovalPrompt(frame.outside)) return false
+    this.heuristicBuffer = ''
+    this.setStatus('running')
+    return true
+  }
+  /** Called only after a fresh idle Linux log read over a quiet screen. */
+  clearStaleApproval(): boolean {
+    if (this.statusValue !== 'approval-needed' || this.idleCopilotPrompt !== 'empty') return false
+    const frame = this.copilotInputFrame
+    if (!frame?.empty || detectApprovalPrompt(frame.outside)) return false
     this.heuristicBuffer = ''
     this.setStatus('running')
     return true
