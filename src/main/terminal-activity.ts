@@ -288,6 +288,9 @@ export class TerminalActivity {
     this.term.buffer.onBufferChange(buffer => {
       const restored = restoringNormal && buffer.type === 'normal'
       restoringNormal = false
+      // Leaving the alternate buffer clears its history, but xterm can
+      // retain the saved absolute row across visits.
+      if (this.observingRecovery && buffer.type === 'normal') this.staleCursor.add('alternate')
       if (this.disposed || this.unsupported || !this.stale.size) return
       // xterm copies the outgoing cursor, except that ?1049l restores
       // the saved normal cursor. A bad save is handled by restore below.
@@ -525,6 +528,10 @@ export class TerminalActivity {
 
   private suspend(): void {
     this.unsupported = true
+    // xterm can repopulate stops on either buffer during a skipped
+    // resize, even if no tab controls appear in the output.
+    this.staleTabs.add('normal')
+    this.staleTabs.add('alternate')
     if (!this.observingRecovery) {
       try {
         this.watchRecovery()
@@ -553,14 +560,20 @@ export class TerminalActivity {
 
   private watchRecovery(): void {
     // xterm saves the absolute row, then subtracts the current scrollback
-    // length on restore. Only the renderer's length changes. ED 3 raises
-    // no scroll event when the observer has no history to clear.
+    // length on restore. Even the alternate buffer can accumulate history
+    // if it grew while inactive. ED 3 raises no scroll event in a buffer
+    // that has no history to clear.
     const scrolled = () => {
-      if (this.term.buffer.active.type === 'normal') this.staleCursor.add('normal')
+      this.staleCursor.add(this.term.buffer.active.type)
     }
     this.term.onScroll(scrolled)
     for (const prefix of ['', '?']) this.term.parser.registerCsiHandler({ prefix, final: 'J' }, params => {
       if (params[0] === 3) scrolled()
+      // xterm 6.0.0 clears the next wrap flag by absolute row on ED 1.
+      // Different scrollback lengths can leave different wraps behind.
+      if (params[0] === 1 && this.term.buffer.active.cursorX >= this.term.cols - 1) {
+        this.uncertainLayout.add(this.term.buffer.active.type)
+      }
       return false
     })
     // Tab stops set or removed at an uncertain cursor can outlive even a
@@ -574,7 +587,7 @@ export class TerminalActivity {
       return false
     }
     this.term.parser.registerCsiHandler({ final: 'g' }, params => {
-      if (params[0] === 3) this.staleTabs.delete(this.term.buffer.active.type)
+      if (params[0] === 3 && !this.unsupported) this.staleTabs.delete(this.term.buffer.active.type)
       else if (params[0] === 0) editTab()
       return false
     })
@@ -613,7 +626,11 @@ export class TerminalActivity {
     // back on height growth or reflow, moving even a freshly homed cursor.
     const normal = this.term.buffer.normal
     this.staleCursor.add('normal')
-    if (rows > this.term.rows || cols < this.term.cols) this.stale.add('normal')
+    this.staleCursor.add('alternate')
+    if (rows > this.term.rows) {
+      this.stale.add('normal')
+      this.stale.add('alternate')
+    }
     if (cols > this.term.cols && !this.stale.has('normal')) {
       for (let i = 0; i < this.term.rows; i++) {
         if (normal.getLine(normal.baseY + i)?.isWrapped) {
@@ -623,6 +640,7 @@ export class TerminalActivity {
       }
     }
     if (cols < this.term.cols) {
+      this.stale.add('normal')
       // Reflowing rows full of coverage markers can leave xterm 6.0.0
       // with a nonzero baseY even with zero scrollback. Discard these
       // untrusted rows before reflow. The next home starts coverage anew.

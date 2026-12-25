@@ -415,6 +415,45 @@ for (const action of ['scroll', 'clear scrollback']) {
   })
 }
 
+for (const action of ['restore', 'grow']) {
+  test('a previously inactive alternate screen can retain scrollback on ' + action, async t => {
+    const { screen, resize, write, checkProgress } = pairedScreens(t)
+    resize(80, 257)
+    resize(80)
+    const prompt = '\x1b[3;1H' + emptyBox.join('\r\n') + '\x1b[4;3H'
+    await write(redraw + prompt)
+    await expectState(screen, 'idle')
+    await write('\x1b[?1049h' + redraw + prompt)
+    await delay(150)
+    assert.deepEqual(screen.composer, { state: 'empty' })
+    if (action === 'restore') {
+      await write('\x1b[2;1H\x1b7\x1b[24;1H\r\n\x1b8' + working + '\x1b[2;1H\x1b[J' + prompt)
+      await checkProgress(1)
+    } else {
+      await write('\x1b[24;1H' + '\r\n'.repeat(6) + redraw + prompt + '\x1b[24;1H')
+      resize(80, 30)
+      await write('\x1b[5A' + working + '\x1b[19;1H\x1b[K\x1b[26;1H' + emptyBox.join('\r\n') + '\x1b[27;3H')
+      await checkProgress(25)
+    }
+  })
+}
+
+for (const mode of ['normal', 'alternate']) {
+  test('a skipped width can repopulate tab stops on the ' + mode + ' screen', async t => {
+    const { screen, resize, write, checkProgress } = pairedScreens(t)
+    await write((mode === 'alternate' ? '\x1b[?1049h' : '') + '\x1b[3g\x1b[45G\x1bH')
+    resize(40, 257)
+    resize(80)
+    const prompt = '\x1b[2;1H' + emptyBox.join('\r\n') + '\x1b[3;3H'
+    await write(redraw + prompt)
+    await expectState(screen, 'idle')
+    await write('\x1b[H\t' + working + '\x1b[45G\x1b[K' + prompt)
+    await checkProgress(1)
+    await write('\x1b[3g\x1b[9G\x1bH' + redraw + '\t' + working + prompt)
+    await expectState(screen, 'working')
+  })
+}
+
 test('narrowing a partial repaint does not reflow unseen cells into scrollback', async t => {
   const { screen, reference, resize, write } = pairedScreens(t, 100)
   resize(600)
