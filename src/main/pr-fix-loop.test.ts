@@ -112,6 +112,25 @@ test('a queued batch is carried to the new head after a push instead of being dr
   assert.equal(h.journal.get(h.injected[0]!)?.batch?.head, second)
 }))
 
+test('a Linux author can confirm a verified approval without a native post journal', () => fixture(async h => {
+  const linux = h.host.api
+  h.host.api = async () => { throw new Error('Windows gh unavailable') }
+  h.host.source = async () => ({ owner: 'a'.repeat(64), api: async (path, paged) => {
+    if (path === 'repos/owner/repo/pulls/1') return {state:'open', user:{id:AUTHOR},
+      head:{sha:first,ref:'feature',repo:{full_name:'owner/repo'}}, base:{sha:base,ref:'main',repo:{full_name:'owner/repo'}}}
+    return linux(path, paged)
+  } })
+  h.unsettle()
+  const grant = await enrollFix(h)
+  assert.ok(grant.owner)
+  h.advance()
+  h.review(10, REVIEWER, 'APPROVED')
+  await h.controller.tick()
+  const pending = h.controller.grant(grant.id)!
+  assert.equal(pending.health, 'approval-pending')
+  assert.equal((await h.controller.confirmApproval(grant.id, pending.approval!)).health, 'approved')
+}))
+
 test('a formal approval waits for the person, who confirms it only for the current head', () => fixture(async (h) => {
   const grant = await enrollFix(h)
   h.advance(); h.review(10, REVIEWER, 'APPROVED'); await h.controller.tick()

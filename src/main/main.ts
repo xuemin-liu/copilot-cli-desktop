@@ -2845,7 +2845,7 @@ function openLinuxReviews() {
     },
     allowed(id,workspace,settings) {
       const p=profile(id)
-      return !!p?.wsl && wslKey(p.wsl)===workspace && reviewSettings(p)===settings
+      return !!p?.wsl && wslKey(p.wsl)===workspace && (settings===undefined || reviewSettings(p)===settings)
         && !workflowsPaused(id) && !shuttingDown() && !migrationService?.exclusive
     },
     capacity(id,repo,number) {

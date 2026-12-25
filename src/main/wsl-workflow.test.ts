@@ -59,9 +59,10 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
   const file=join(dir,'jobs.sqlite')
   const repo={full_name:repository}
   let head='a'.repeat(40),base='b'.repeat(40),running=true,posts=0,opens=0,closes=0,allowed=true
-  let loseReply=true
+  let loseReply=true, missingPost=false, incomplete=false
   let pushDuringReview=false
   let onTurn:(()=>void)|undefined, denyPost=false, disconnected=false
+  let latePush=false, settings='one', actor=7, retargeted=false
   const items:object[]=[]
   const client={close(){},async call(req:WslRequest,before?:()=>void,authorize?:()=>Promise<boolean>){
     before?.()
@@ -81,14 +82,20 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
         closes++
         return null
       case 'pull-publish':{
+        if (latePush) {
+          latePush=false
+          head='7'.repeat(40)
+          throw new Error('Revision changed before authorization')
+        }
         if (denyPost) {
           allowed=false
           assert.equal(await authorize!(),false)
           throw new Error('Publication refused')
         }
         assert.ok(await authorize!())
+        if (missingPost) throw new Error('Lost after authorization')
         posts++
-        items.push({id:posts,kind:'issue',body:req.body,userId:'7'})
+        items.push({id:posts,kind:'issue',body:req.body,userId:'7',user:{id:7}})
         if (loseReply) throw new Error('Interrupted after posting')
         return posts
       }
@@ -96,14 +103,15 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
     }
   }} as unknown as WslClient
   const host:ConstructorParameters<typeof LinuxReviewJobs>[1]={
-    tasks,allowed:()=>allowed,capacity:()=>true,confirm:async()=>false,changed(){},
+    tasks,allowed:(_id,_workspace,expected)=>allowed && (!expected || expected===settings),capacity:()=>true,confirm:async()=>false,changed(){},
     project:async()=>{
-      if (!running) throw new Error('stopped')
+      if (!running || retargeted) throw new Error('stopped')
       disconnected=false
-      return {workspace:wslKey(location),settings:'one',reviewers:[{cli:'codex',id:'review'}],client:()=>client,reviewer:()=>({call:client.call,close(){disconnected=true}})}
+      return {workspace:wslKey(location),settings,reviewers:[{cli:'codex',id:'review'}],client:()=>client,reviewer:()=>({call:client.call,close(){disconnected=true}})}
     },
-    source:async()=>({owner:identity,api:async path=>path==='user'?{id:7}:
-      {state:'open',number:1,user:{id:7},head:{sha:head,ref:'topic',repo},base:{sha:base,ref:'main',repo}}}),
+    source:async()=>({owner:identity,api:async path=>path==='user'?{id:actor}:
+      path.endsWith('/issues/1/comments?per_page=100')?(incomplete?[]:[items]):
+      {state:'open',number:1,user:{id:7},head:{sha:head,ref:'topic',repo},base:{sha:base,ref:retargeted?'release':'main',repo}}}),
   }
   let jobs=new LinuxReviewJobs(file,host)
   t.after(async()=>{jobs.close();tasks.close();await rm(dir,{recursive:true,force:true})})
@@ -149,12 +157,19 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
   jobs.close()
   jobs=new LinuxReviewJobs(file,host)
   head='1'.repeat(40)
+  settings='two'
+  retargeted=true
+  actor=8
+  await jobs.tick()
+  assert.equal(jobs.has(repository,1),true,'a different actor cannot settle a receipt')
+  actor=7
   assert.equal(jobs.has(repository,1),true)
   await jobs.tick()
   await jobs.tick()
   assert.equal(opens,5)
   assert.equal(posts,4)
   assert.equal(jobs.has(repository,1),false,'verified receipt releases the cancelled reservation')
+  retargeted=false
   for(const [index,stop] of (['end','pause','quit','deny'] as const).entries()){
     head=String(index+2).repeat(40)
     const active=()=>tasks.list().find(t=>tasks.active(t.sessionId)?.id===t.id)!
@@ -183,4 +198,47 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
     assert.equal(posts,4)
   }
   assert.equal(opens,9)
+  loseReply=denyPost=false
+  head='6'.repeat(40)
+  onTurn=()=>{
+    items.push({id:101,kind:'issue',body:'🤖 Updated the implementation',userId:'7',user:{id:7}})
+    onTurn=undefined
+  }
+  await jobs.start('project',url)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(posts,4,'a marked reply superseded the turn')
+  jobs.close()
+  jobs=new LinuxReviewJobs(file,host)
+  latePush=true
+  await jobs.tick()
+  assert.equal(opens,11,'marked reply starts one new turn')
+  assert.equal(posts,4,'late push prevented authorization')
+  jobs.close()
+  jobs=new LinuxReviewJobs(file,host)
+  await jobs.tick()
+  await jobs.tick()
+  assert.equal(opens,12,'late push starts one new turn')
+  assert.equal(posts,5)
+  head='8'.repeat(40)
+  missingPost=true
+  await jobs.tick()
+  const stopped=tasks.list().find(t=>tasks.active(t.sessionId)?.id===t.id)!
+  tasks.finish(stopped.id,'cancelled')
+  jobs.cancel(stopped.id)
+  jobs.close()
+  jobs=new LinuxReviewJobs(file,host)
+  incomplete=true
+  await jobs.tick()
+  assert.equal(jobs.has(repository,1),true,'an incomplete page cannot settle the reservation')
+  incomplete=false
+  await jobs.tick()
+  assert.equal(jobs.has(repository,1),false,'complete negative receipt check releases only the PR')
+  await assert.rejects(jobs.start('project',url),/already has a Linux review claim/)
+  assert.equal(opens,13)
+  assert.equal(posts,5)
+  missingPost=false
+  head='9'.repeat(40)
+  await jobs.start('project',url)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(posts,6)
 })

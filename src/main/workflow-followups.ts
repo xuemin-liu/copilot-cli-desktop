@@ -312,7 +312,8 @@ export class WorkflowFollowups {
       this.save({...current,approval:evidence,health:evidence?'approval-pending':'watching'});throw new Error('The approval or the PR\'s base changed on GitHub; look again')
     }
     if(this.host.journal.list().some(d=>d.scope===id&&['queued','submitting','submitted','uncertain'].includes(d.state)))throw new Error('Feedback for this loop is still queued or in progress')
-    if(this.host.postsSettled?.(id)===false)throw new Error('A reply of this loop has not been confirmed on GitHub yet')
+    // Linux author grants have no native post journal. Replies there are posted by the person.
+    if(!current.owner&&this.host.postsSettled?.(id)===false)throw new Error('A reply of this loop has not been confirmed on GitHub yet')
     if(snapshot.feedback.some(event=>this.eligible(event,current,snapshot.head)
       &&current.seen[event.source]!==event.version&&(event.source in current.seen||event.at>=Math.floor(current.activatedAt/1000)*1000))){
       this.nextPoll.delete(id)

@@ -63,7 +63,9 @@ const string = (value: unknown): string => { if (typeof value !== 'string') thro
 const hash = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const timestamp = (value: unknown): number => typeof value==='string' && Number.isFinite(Date.parse(value)) ? Date.parse(value) : 0
 async function rows(api: GithubApi, path: string, field?: string): Promise<Record<string, unknown>[]> {
-  const pages = await api(path,true)
+  return githubRows(await api(path,true),field)
+}
+function githubRows(pages:unknown,field?:string):Record<string,unknown>[] {
   if (!Array.isArray(pages)) throw new Error('Incomplete GitHub pagination')
   const result = pages.flatMap(page => {
     const items: unknown = field ? record(page)[field] : page
@@ -73,6 +75,24 @@ async function rows(api: GithubApi, path: string, field?: string): Promise<Recor
   if (result.length > 1000) throw new Error('GitHub source exceeds its read limit')
   return result
 }
+/** Verify only an earlier write. Neither the current diff nor the branch names identify an issue comment. */
+export async function readGithubReceipt(api:GithubApi,repository:string,number:number,actor:string,body:string) {
+  if (!validGithubRepository(repository) || !Number.isSafeInteger(number) || number<1) throw new Error('Invalid PR.')
+  const me=record(await api('user'))
+  if (!Number.isSafeInteger(me.id) || String(me.id)!==actor) throw new Error('Account changed.')
+  const pages=await api(`repos/${repository}/issues/${number}/comments?per_page=100`,true)
+  if (!Array.isArray(pages) || !pages.length) throw new Error('Incomplete comment history.')
+  const comments=githubRows(pages)
+  let match=false
+  for (const item of comments) {
+    if (!Number.isSafeInteger(item.id) || Number(item.id)<=0 || typeof item.body!=='string') throw new Error('Incomplete comment.')
+    if (item.body!==body) continue
+    if (match || record(item.user).id!==me.id) throw new Error('Ambiguous receipt.')
+    match=true
+  }
+  return match ? 'published' : 'absent'
+}
+
 /** Reviewer startup needs the PR itself even when comments or reviews cannot be listed. */
 export async function readGithubPullMetadata(api: GithubApi, repository: string, number: number) {
   if (!validGithubRepository(repository) || !Number.isSafeInteger(number) || number < 1) throw new Error('Invalid GitHub source')

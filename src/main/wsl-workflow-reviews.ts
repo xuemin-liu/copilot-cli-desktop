@@ -4,7 +4,7 @@ import type { ReviewerEntry } from './reviewer-settings.js'
 import type { WorkflowStore } from './workflow-store.js'
 import type { WslClient } from './wsl-client.js'
 import type { LinuxPull, PullCheck } from './wsl-protocol.js'
-import { parseGithubPullUrl, readGithubPullMetadata } from './workflow-github.js'
+import { readGithubReceipt, parseGithubPullUrl, readGithubPullMetadata } from './workflow-github.js'
 import { readTieredRevision } from './tiered-review-input.js'
 import { validLinuxPull, exactLinuxPost, linuxVerdict } from './wsl-verdict.js'
 import { PR_LOOP_LIMIT, DEFAULT_PR_MARKER, isMarked } from './pr-loop-rules.js'
@@ -24,6 +24,7 @@ interface Job {
   actor:string
   history:string[]
   state:'watching'|'running'|'publishing'|'held'|'ended'
+  interruptedKey?:string
   path?:string
   pending?:{key:string;body:string;pull:LinuxPull}
 }
@@ -39,7 +40,7 @@ interface Host {
   tasks:WorkflowStore
   source:OpenSource
   project(id:string):Promise<Project>
-  allowed(id:string,workspace:string,settings:string):boolean
+  allowed(id:string,workspace:string,settings?:string):boolean
   capacity(id:string,repository:string,number:number):boolean
   confirm(project:string,url:string,body:string,current:()=>boolean):Promise<boolean>
   changed():void
@@ -141,7 +142,8 @@ export class LinuxReviewJobs {
     this.polling.add(job.id)
     let stopped=false
     let worker:ReturnType<Project['reviewer']>|undefined
-    const current=()=>!stopped && (receiptOnly ? !this.closed : this.active(job)) && this.host.allowed(job.project,job.workspace,job.settings)
+    let cleaned=false
+    const current=()=>!stopped && (receiptOnly ? !this.closed : this.active(job)) && this.host.allowed(job.project,job.workspace,receiptOnly ? undefined : job.settings)
     const guard=()=>{if(!current()) throw new Error('Review paused or changed.')}
     try {
       if (!current()) return
@@ -152,6 +154,21 @@ export class LinuxReviewJobs {
         return
       }
       const {repository,number}=parseGithubPullUrl(job.url)
+      if (receiptOnly) {
+        const source=await this.host.source(job.project,repository,job.owner)
+        guard()
+        if (!job.pending || source.owner!==job.owner) return
+        const receipt=await readGithubReceipt(source.api,repository,number,job.actor,job.pending.body)
+        guard()
+        // After End tracking a complete negative lookup releases the PR, never the claim.
+        // A delayed post must not cause a second attempt at this input.
+        if (receipt==='absent') job.interruptedKey=job.pending.key
+        delete job.pending
+        job.state='ended'
+        this.save(job)
+        this.host.changed()
+        return
+      }
       const target=await this.host.project(job.project)
       guard()
       if (target.workspace!==job.workspace || target.settings!==job.settings) throw new Error('Linux settings changed.')
@@ -183,13 +200,13 @@ export class LinuxReviewJobs {
         const found=first.snapshot.items.filter(item=>item.kind==='issue' && item.body===pending.body && String(item.userId)===job.actor)
         if (found.length!==1) throw new Error('Unknown publication outcome.')
         delete job.pending
-        job.state=receiptOnly ? 'ended' : 'watching'
+        job.state='watching'
         this.save(job)
-        if (receiptOnly) { this.host.changed(); return }
       }
       const key=keyOf(first)
       if (job.history.includes(key)) {
-        this.note(job,'Reviewed '+pull.head.slice(0,12)+'. Watching for updates and marked replies.','ready')
+        if (key===job.interruptedKey) this.note(job,'Review stopped before publication. Check the PR. Watching for new input.','needs-input')
+        else this.note(job,'Reviewed '+pull.head.slice(0,12)+'. Watching for updates and marked replies.','ready')
         return
       }
       if (job.history.length>=PR_LOOP_LIMIT) {
@@ -201,7 +218,7 @@ export class LinuxReviewJobs {
       this.running.set(job.id,{project:job.project,stop(){stopped=true;worker?.close()}})
       const fresh=async()=>{
         const checked=await read()
-        if (keyOf(checked)!==key) throw new Error('PR changed during review.')
+        if (keyOf(checked)!==key) throw new SupersededReview()
         return checked
       }
       job.history.push(key)
@@ -213,6 +230,7 @@ export class LinuxReviewJobs {
       for (const reviewer of target.reviewers) {
         const {pin,snapshot}=await fresh()
         guard()
+        cleaned=false
         worker=target.reviewer()
         try {
           const path=await worker.call({op:'reviewer-open',code:pin,reviewer},guard)
@@ -230,6 +248,7 @@ export class LinuxReviewJobs {
           try {
             await worker.call({op:'reviewer-close'})
             delete job.path
+            cleaned=true
             this.save(job)
           } finally {worker.close();worker=undefined}
         }
@@ -260,11 +279,13 @@ export class LinuxReviewJobs {
     } catch(error) {
       if (this.closed) return
       if (job.pending) this.note(job,'Publication uncertain. Check the PR. Desktop will reconcile without posting again.','needs-input')
-      else if (error instanceof SupersededReview && !job.path && job.state==='running') {
-        // Keep the claim on the old revision. A new head must pass the entire preflight again.
+      else if (!job.path && job.state==='running' && (cleaned || error instanceof SupersededReview)) {
+        // A worker can reject a late push before it asks for authorization. Poll the live key again,
+        // without replaying the failed claim or assuming the old review was ever published.
+        job.interruptedKey=job.history.at(-1)!
         job.state='watching'
         this.save(job)
-        this.note(job,'PR updated during review. Waiting to check the new revision.')
+        this.note(job,'Review stopped before publication. Watching for PR updates.','needs-input')
       } else if (job.state==='running') {
         job.state='held'
         this.save(job)
