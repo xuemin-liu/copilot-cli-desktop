@@ -11578,18 +11578,20 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
   const {capabilities}=configure(h,directory),profile=createWorkspaceProfile(repo,'default')
   h.configure({...DEFAULT_DESKTOP_CONFIG,profiles:[profile],activeProfileId:profile.id},capabilities)
   h.mockSwitchClis();h.mockOtherCliSideChat();h.mockMeetingArgs(['--mcp-config','fixture'])
-  let body='original',assigned=true
+  let body='original',assigned=true,otherHidden=false
   h.setGithubApi(async path=>{
     if(path==='user')return {id:8,login:'viewer'}
     if(path==='users/assigner')return {id:7,login:'assigner'}
     if(path==='repos/owner/repo')return {default_branch:'main'}
     if(path.endsWith('/commits/main'))return {sha:head}
-    if(path.includes('issues?'))return [assigned?[{number:1}]:[]]
-    if(path.includes('/events?'))return [[{id:1,event:'assigned',actor:{id:7},assignee:{id:8},created_at:new Date().toISOString()}]]
-    if(path.endsWith('/issues/1')){
+    const issue=()=>{
       const previous=body;body='edited-untrusted-text'
-      return {state:'open',title:'untrusted-title',body:previous,assignees:[{id:8}]}
+      return {number:1,repository_url:'https://api.github.com/repos/owner/repo',updated_at:new Date().toISOString(),state:'open',title:'untrusted-title',body:previous,assignees:[{id:8}]}
     }
+    if(path.includes('issues?'))return [assigned?[issue(),...(otherHidden?[{...issue(),number:2}]:[])]:[]]
+    if(path.includes('/issues/2/'))throw new Error('GitHub hides the other issue')
+    if(path.endsWith('/issues/1'))return issue()
+    if(path.includes('/events?'))return [[{id:1,event:'assigned',actor:{id:7},assignee:{id:8},created_at:new Date().toISOString()}]]
     throw new Error('Unexpected GitHub read')
   })
   if(cli==='codex'){
@@ -11660,7 +11662,10 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
       plain(repo,'config','--add','remote.origin.url','https://github.com/owner/other.git')
       await retryRefused(/one fetch and one push/)
       plain(repo,'config','--unset','remote.origin.url','other')
+      // From the reservation to the session, only the issue that starts may matter.
+      otherHidden=true
       await controller.startPreview(preview)
+      otherHidden=false
       assert.equal(controller.previews()[0]?.state,'started')
       assert.equal(controller.rules()[0]?.launches,1)
       result={deliveryBranch:controller.previews()[0]!.deliveryBranch!}
