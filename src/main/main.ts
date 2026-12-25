@@ -6164,11 +6164,13 @@ const otherCliInput = new Map<string, { session: PtySession; draft: PromptDraft;
 const skillProvisioningFailed = new Map<SessionCli, string>()
 const copilotNames = new Map<string, { sessionId: string; mtimeMs: number; value: CopilotSessionName | null }>()
 // Only submitted commands can produce a late user_named acknowledgement.
-const renamesSent = new Map<string, { title: string; at: number; awaiting: Set<string> }>()
+const renamesSent = new Map<string, { title: string; at: number; awaiting: string[] }>()
 function recordSubmittedRename(tabId: string, title: string): void {
-  const awaiting = renamesSent.get(tabId)?.awaiting ?? new Set<string>()
-  awaiting.delete(title)
-  awaiting.add(title)
+  // A name may recur with other commands in between. Bound the queue in
+  // case a CLI never acknowledges retries during a long-running session.
+  const awaiting = renamesSent.get(tabId)?.awaiting ?? []
+  if (awaiting.length >= 256) awaiting.shift()
+  awaiting.push(title)
   renamesSent.set(tabId, { title, at: Date.now(), awaiting })
 }
 
@@ -6299,13 +6301,11 @@ async function readSessionName(tabId: string): Promise<void> {
   const generated = generatedRenames.get(tabId)
   const request = titleRequests.get(tabId)
   const sent = renamesSent.get(tabId)
-  if (read !== known && read.value && sent?.awaiting.has(read.value.name)) {
-    // The file may acknowledge an earlier Desktop action after another click.
-    // Consume it once and move the baseline forward for subsequent polls.
-    for (const title of sent.awaiting) {
-      sent.awaiting.delete(title)
-      if (title === read.value.name) break
-    }
+  const match = sent && read !== known && read.value?.userNamed ? sent.awaiting.indexOf(read.value.name) : -1
+  if (sent && read.value && match >= 0) {
+    // Polling can skip acknowledgements. Advance only through the earliest
+    // match so the first Alpha in Alpha, Beta, Alpha cannot discard Beta.
+    sent.awaiting.splice(0, match + 1)
     if (generated) generated.previous = read.value
     if (request) request.copilotName = read.value
     return
@@ -6366,7 +6366,7 @@ function typeSessionRename(tabId: string, closing: boolean, generated: Generated
   if (closing && draft.beforeFirstEnter) return false
   if (heldInput.has(tabId)) return false
   const sent = renamesSent.get(tabId)
-  if (sent?.title === action.title && sent.awaiting.has(action.title) && Date.now() - sent.at < 15_000) return closing
+  if (sent?.title === action.title && sent.awaiting.length && Date.now() - sent.at < 15_000) return closing
   // From here until its Enter, keys the person presses are held back, then passed on in order: typed into the command
   // they would become part of the name (or of a prompt sent with it).
   const held: string[] = []

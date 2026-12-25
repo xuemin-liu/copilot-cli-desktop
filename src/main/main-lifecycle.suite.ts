@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { access, appendFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { access, appendFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { existsSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -6903,6 +6903,46 @@ for (const moved of [false, true]) for (const during of [true, false]) {
     assert.equal(await click, null)
     if (!during) await confirm()
     assert.equal((await h.request('desktop:get-state')).tabs[0]!.title, 'Repair login')
+    await pause(2_200)
+    await h.refreshNames()
+    await waitFor(() => spawn.written, writes => writes.length >= keys.length + 2, 'new name submitted')
+    assert.deepEqual(spawn.written, [...keys, '/rename Repair login', '\r'])
+  }))
+}
+
+for (const during of [true, false]) {
+  const timing = during ? 'across generation' : 'after generation'
+  test('history rename survives repeated name confirmations ' + timing, async () => fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    profile.defaultResumeMode = 'new'
+    h.createTestWindow()
+    const tab = (await h.createMain()).tabs[0]!
+    const spawn = h.spawns[0]!
+    const id = tab.lastSessionId!
+    await writeSessionName(directory, id, 'Initial')
+    spawn.emitData('> \r\n <- open sidebar | / commands\r\n')
+    const names = ['Alpha', 'Beta', 'Alpha']
+    const keys = names.flatMap(name => ['/rename ' + name, '\r'])
+    for (const key of keys) await h.request('desktop:write-tab', tab.id, key)
+    const file = join(directory, 'session-state', id, 'workspace.yaml')
+    let stamp = Date.now()
+    const confirm = async (name: string) => {
+      await writeFile(file, 'name: ' + name + '\nuser_named: true\n')
+      const modified = new Date(stamp += 1000)
+      await utimes(file, modified, modified)
+    }
+    // Exercise both reads by the click itself and independent name polling.
+    if (during) await confirm('Alpha')
+    h.setCloseSummaryGenerator(async () => {
+      if (during) await confirm('Beta')
+      return { source: 'local', text: 'Repair login' }
+    })
+    assert.equal(await h.request('desktop:rename-from-history', tab.id), null)
+    for (const name of during ? ['Alpha'] : names) {
+      await confirm(name)
+      await h.refreshNames()
+      assert.equal((await h.request('desktop:get-state')).tabs[0]!.title, 'Repair login')
+    }
     await pause(2_200)
     await h.refreshNames()
     await waitFor(() => spawn.written, writes => writes.length >= keys.length + 2, 'new name submitted')
