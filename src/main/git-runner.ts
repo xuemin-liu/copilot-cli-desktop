@@ -1,11 +1,12 @@
-import { execFile, spawn } from 'node:child_process'
-import type { ChildProcess, SpawnOptions } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { statSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
-import { StringDecoder } from 'node:string_decoder'
 import { posix, win32 } from 'node:path'
 import { hostPath } from './host-path.js'
 import { runProbe } from './background-exec.js'
+import { runGitInHelper } from './background-exec-git.js'
+import { emptyResult, runGitProcess } from './git-process.js'
+import type { GitProcessHooks, GitProcessSpec, GitRunResult, KillProcessTree, SpawnFn, TrackProcess } from './git-process.js'
 import { POSIX_PROBE_DIRECTORY, findPosixExecutable } from './posix-executables.js'
 import { assertGitArgument, buildGitEnvironment, DISABLE_HOOK_EVENTS, gitArgsPrefix, gitCommandIndex } from './git-env.js'
 import type { GitCommandKind, GitEnvironmentOptions } from './git-env.js'
@@ -13,8 +14,8 @@ import { isSupportedGitVersion, parseGitVersion } from './git-parse.js'
 import type { GitVersion } from './git-parse.js'
 import { isLocalFilesystemPath } from './external-targets.js'
 import { findWindowsExecutable, windowsSystemDirectory, windowsSystemExecutable } from './resolve-copilot.js'
-import { detachedGroup, killProcessTree, startProcessWatchdog } from './process-tree.js'
-import type { ProcessWatchdogLease } from './windows-process-watchdog.js'
+
+export type { GitRunResult } from './git-process.js'
 
 export class GitUnavailableError extends Error {
   constructor(message: string) {
@@ -99,13 +100,6 @@ async function resolvePosixGit(env: NodeJS.ProcessEnv, platform: NodeJS.Platform
   return null
 }
 
-export type KillProcessTree = (pid: number) => Promise<void>
-export type TrackProcess = (pid: number) => ProcessWatchdogLease
-export type SpawnFn = (file: string, args: string[], options: SpawnOptions) => ChildProcess
-
-/** Kill git and everything it started: ssh, credential helpers and hooks do not die with `git.exe`. */
-export const killGitProcessTree: KillProcessTree = (pid) => killProcessTree(pid)
-
 export interface GitRunnerOptions {
   gitPath: string
   gitVersion: Pick<GitVersion, 'major' | 'minor'>
@@ -134,29 +128,12 @@ export interface GitRunOptions {
   onOutput?: ((stream: 'stdout' | 'stderr', text: string) => void) | undefined
 }
 
-export interface GitRunResult {
-  exitCode: number | null
-  stdout: Buffer
-  stderr: string
-  /** Output passed the cap; the process was stopped and `stdout` holds only what arrived before. */
-  stdoutTruncated: boolean
-  timedOut: boolean
-  cancelled: boolean
-  durationMs: number
-}
-
 export function gitSucceeded(result: GitRunResult): boolean {
   return result.exitCode === 0 && !result.timedOut && !result.cancelled && !result.stdoutTruncated
 }
 
 const DEFAULT_TIMEOUT_MS: Record<GitCommandKind, number> = { read: 15_000, network: 120_000, write: 600_000 }
 const DEFAULT_MAX_STDOUT_BYTES = 4 * 1024 * 1024
-const MAX_STDERR_BYTES = 64 * 1024
-/** Upper bound on waiting for a killed tree: taskkill's own 5 s limit plus a second for the pipes to close. */
-const KILL_GRACE_MS = 6_000
-/** Drain the commit summary and hook diagnostics without waiting for background jobs to close inherited pipes. */
-const COMMIT_DRAIN_MS = 250
-
 function isDirectory(path: string): boolean {
   try { return statSync(path).isDirectory() } catch { return false }
 }
@@ -211,147 +188,19 @@ export class GitRunner {
     const env = buildGitEnvironment(this.options.baseEnvironment ?? process.env, options.environment)
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS[kind]
     const maxStdout = options.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES
-    const spawnFn = this.options.spawn ?? spawn
-    const kill = this.options.killProcessTree ?? killGitProcessTree
-    const track = this.options.trackProcess === undefined ? defaultTrack : this.options.trackProcess
-    const hasInput = options.stdin !== undefined
-    const started = Date.now()
-
-    return new Promise<GitRunResult>((resolve, reject) => {
-      let child: ChildProcess
-      try {
-        child = spawnFn(this.options.gitPath, args, {
-          cwd: options.cwd, env, shell: false, windowsHide: true, detached: detachedGroup(), stdio: [hasInput ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-        })
-      } catch (error) {
-        // Thrown before there is a child to listen to (a working path that is a file, outside Windows).
-        reject(spawnFailure(error, options.cwd))
-        return
-      }
-      const stdout: Buffer[] = []
-      const stderr: Buffer[] = []
-      let stdoutBytes = 0
-      let stderrBytes = 0
-      let truncated = false
-      let timedOut = false
-      let cancelled = false
-      let settled = false
-      let exitCode: number | null = null
-      let exited = false
-      let graceTimer: NodeJS.Timeout | undefined
-      let killing: Promise<void> | null = null
-      const lease = child.pid && track ? track(child.pid) : null
-
-      const finish = (): void => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        clearTimeout(graceTimer)
-        options.signal?.removeEventListener('abort', onAbort)
-        lease?.release()
-        if (options.onOutput) {
-          const tailOut = decoders.stdout.end()
-          if (tailOut) try { options.onOutput('stdout', tailOut) } catch { /* ignored */ }
-          const tailErr = decoders.stderr.end()
-          if (tailErr) try { options.onOutput('stderr', tailErr) } catch { /* ignored */ }
-        }
-        child.stdin?.destroy()
-        if (!hookCommit || !exited || killing) {
-          child.stdout?.destroy()
-          child.stderr?.destroy()
-        }
-        resolve({
-          exitCode, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr).toString('utf8'),
-          stdoutTruncated: truncated, timedOut, cancelled, durationMs: Date.now() - started,
-        })
-      }
-      // Resolve only after the tree is gone: a hook's child left running would still hold the folder open.
-      const finishAfterKill = (): void => { void (killing ?? Promise.resolve()).then(finish, finish) }
-      const stop = (): void => {
-        if (child.pid) killing ??= kill(child.pid)
-        graceTimer ??= setTimeout(finish, KILL_GRACE_MS)
-      }
-      const onAbort = (): void => { cancelled = true; stop() }
-      const timer = setTimeout(() => { timedOut = true; stop() }, timeoutMs)
-      options.signal?.addEventListener('abort', onAbort, { once: true })
-
-      const onError = (error: Error): void => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        clearTimeout(graceTimer)
-        options.signal?.removeEventListener('abort', onAbort)
-        lease?.release()
-        reject(spawnFailure(error, options.cwd))
-      }
-      child.once('error', onError)
-      const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') }
-      const emit = (stream: 'stdout' | 'stderr', chunk: Buffer): void => {
-        if (!options.onOutput) return
-        const text = decoders[stream].write(chunk)
-        // A listener that throws must never break the command it is watching.
-        if (text) try { options.onOutput(stream, text) } catch { /* ignored */ }
-      }
-      const onStdout = (chunk: Buffer): void => {
-        if (settled) return
-        emit('stdout', chunk)
-        if (options.captureStdout === false || truncated) return
-        const room = maxStdout - stdoutBytes
-        if (chunk.length > room) {
-          if (room > 0) stdout.push(chunk.subarray(0, room))
-          stdoutBytes = maxStdout
-          // Late hook output cannot stop a finished commit or change its result.
-          if (hookCommit && exited) return
-          truncated = true
-          stop()
-        } else {
-          stdout.push(chunk)
-          stdoutBytes += chunk.length
-        }
-      }
-      const onStderr = (chunk: Buffer): void => {
-        if (settled) return
-        emit('stderr', chunk)
-        const room = MAX_STDERR_BYTES - stderrBytes
-        if (room > 0) { stderr.push(chunk.subarray(0, room)); stderrBytes += Math.min(room, chunk.length) }
-      }
-      child.stdout?.on('data', onStdout)
-      child.stderr?.on('data', onStderr)
-      const onClose = (code: number | null): void => {
-        if (!exited) exitCode = code
-        if (killing) finishAfterKill()
-        else finish()
-      }
-      child.once('close', onClose)
-      child.once('exit', code => {
-        if (settled) return
-        exited = true
-        exitCode = code
-        if (timedOut || cancelled || truncated) finishAfterKill()
-        else if (hookCommit) {
-          clearTimeout(timer)
-          options.signal?.removeEventListener('abort', onAbort)
-          graceTimer = setTimeout(() => {
-            // Closing an inherited pipe can break a background job's next write. Discard output
-            // until EOF without retaining this run's buffers or keeping Desktop alive.
-            child.off('close', onClose)
-            child.off('error', onError)
-            child.stdout?.off('data', onStdout)
-            child.stderr?.off('data', onStderr)
-            for (const pipe of [child.stdout, child.stderr]) {
-              if (!pipe) continue
-              pipe.resume()
-              if ('unref' in pipe && typeof pipe.unref === 'function') pipe.unref()
-            }
-            finish()
-          }, COMMIT_DRAIN_MS)
-        }
-      })
-      if (hasInput && child.stdin) {
-        child.stdin.on('error', () => undefined)
-        child.stdin.end(options.stdin)
-      }
-    })
+    const { spawn, killProcessTree, trackProcess } = this.options
+    const spec: GitProcessSpec = {
+      gitPath: this.options.gitPath, args, cwd: options.cwd, env, timeoutMs, maxStdoutBytes: maxStdout,
+      stdin: options.stdin, captureStdout: options.captureStdout, hookCommit,
+    }
+    const hooks: GitProcessHooks = { signal: options.signal, onOutput: options.onOutput, spawn, killProcessTree, trackProcess }
+    // Functions cannot be sent to the helper, so a runner with its own process functions runs git here.
+    const own = spawn !== undefined || killProcessTree !== undefined || trackProcess !== undefined
+    try {
+      return await (own || !runGitInHelper ? runGitProcess(spec, hooks) : runGitInHelper(spec, hooks))
+    } catch (error) {
+      throw spawnFailure(error, options.cwd)
+    }
   }
 
   /** Git 2.54 only has per-name switches. Query keys only, using the same repository and
@@ -395,12 +244,4 @@ export class GitRunner {
     ready.catch(() => { if (this.hooksReady === ready) this.hooksReady = null })
     return ready
   }
-}
-
-function defaultTrack(pid: number): ProcessWatchdogLease {
-  return startProcessWatchdog(pid)
-}
-
-function emptyResult(overrides: Partial<GitRunResult>): GitRunResult {
-  return { exitCode: null, stdout: Buffer.alloc(0), stderr: '', stdoutTruncated: false, timedOut: false, cancelled: false, durationMs: 0, ...overrides }
 }
