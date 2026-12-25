@@ -128,7 +128,7 @@ export async function runLinuxReview(command: ReviewCommand, cwd: string, turn: 
   ].join(' ') : turn.kind === 'post' && turn.mode === 'meeting' ? 'Review the meeting post and any attached changes. Inspect the pinned source as needed.'
     : turn.kind === 'post' ? 'Check all four layers, even if combined is empty. Identify actionable findings with paths and lines, coverage or gaps.'
     : turn.kind === 'vote' ? 'Vote on the closing proposal. Start your reply with AGREE or OBJECT and give reasons. Object to any unresolved finding or coverage gap.'
-    : 'Discuss the other reviewers’ findings. State what you agree with or dispute and why.'
+    : 'The ownReview field is your answer in the shared replies. Discuss the other reviewers’ findings. State what you agree with or dispute and why.'
   const prompt = [
     ...(turn.mode === 'pr' ? [
       ...(turn.deferral ? minorDeferralRules(turn.round) : ['Do not defer any new findings.']),

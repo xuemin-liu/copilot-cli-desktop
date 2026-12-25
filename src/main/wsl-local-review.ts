@@ -132,6 +132,8 @@ export async function driveLinuxReviewer(mailbox: GuestMailbox, deps: GuestDeps,
       && ('code' in review || review.attached(mailbox).snapshot === local!.snapshot)
     if (!pending()) continue
     const reply = await run({ kind, round, post, replies, changes, snapshot: local?.snapshot ?? '',
+      // Only seats that answered this round receive its discussion.
+      ...(kind === 'discussion' ? { ownReview: previous } : {}),
       ...(delivery.deferral ? { deferral: true } : {}),
       ...(transcript ? { mode: 'meeting', transcript, earlierPatches, ...(changesRound ? { changesRound } : {}) } : {}) })
     if (!pending()) continue

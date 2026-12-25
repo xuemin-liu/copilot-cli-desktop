@@ -316,6 +316,7 @@ interface Harness {
   restoreSaved(): Promise<void>
   beginQuit(): boolean
   waitForQuit(): Promise<void>
+  configureGitHelperStop(stop: () => Promise<void>): void
   configureUsageStop(stop: () => Promise<void>): void
   updateSession(id: string, mode: 'idle' | 'busy' | 'fail' | 'stuck' | 'refuse' | 'blocked' | 'write'
     | 'retained' | 'pending' | 'picker' | 'approval' | 'omit'): void
@@ -529,6 +530,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         export async function installCopilotCli() { maintenanceCalls.push('install'); const work = held; held = null; await work; return ''; }
         export async function updateCopilotCli() { maintenanceCalls.push('update'); const work = held; held = null; await work; return ''; }
       `,
+      // The helper itself is covered by background-exec-git.test.ts. Here git runs in this process and a test sees the stop.
+      './background-exec-git.js': `
+        export const runGitInHelper = undefined;
+        export const gitHelper = { stop: null };
+        export function stopBackgroundGit() { return gitHelper.stop?.(); }
+      `,
       './node-pty-backend.js': `
         export const spawns = [];
         let nextSpawn;
@@ -696,6 +703,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { holdDesktopConfigWrite } from './desktop-config.js';
         import { setTestGithubApi } from './workflow-github.js';
         import { removeWsl } from './wsl-process.js';
+        import { gitHelper } from './background-exec-git.js';
         import { reviewSkill } from './pr-workflow-skills.js';
         import { setTestProjectOrigin } from './pr-review-launch.js';
         import { setCloseSummaryGenerator } from './session-close-summary.js';
@@ -1675,6 +1683,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           restoreSaved: restoreSavedWorkspaceTabs,
           beginQuit() { let prevented = false; app.emit('before-quit', { preventDefault() { prevented = true; } }); return prevented; },
           waitForQuit: async () => { await quitCleanupForTest; },
+          configureGitHelperStop(stop) { gitHelper.stop = stop; },
           configureUsageStop(stop) { usageService = { stop, abort: async () => {} }; },
           configureBlockedConfig(work) { configWriteQueue = work; },
           updateSessionId(id, sessionId, atStop = false) {
@@ -1822,7 +1831,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       plugins: [{ name: 'inert-os-boundaries', setup(builder) {
         // The temporary ESM entry is outside node_modules' search path.
         builder.onResolve({ filter: /^(@xterm\/headless|js-yaml|jsonc-parser)$/ }, args => ({ path: import.meta.resolve(args.path), external: true }))
-        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(switch-destination|agent-cli|codex-side-chat|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|wsl-process|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
+        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(switch-destination|agent-cli|codex-side-chat|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|background-exec-git|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|wsl-process|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
         builder.onLoad({ filter: /.*/, namespace: 'test-boundary' }, (args) => ({ contents: mocks[args.path]!, loader: 'js', resolveDir: dirname(mainPath) }))
       } }],
     })
@@ -4115,6 +4124,45 @@ test('repeated quit requests wait for the usage backup even with no running sess
     assert.equal(harness.beginQuit(), false)
   })
 })
+
+test('quitting stops the Git helper last, after the sessions, the config write and everything else that can use git', async () => {
+  await fixture(async (harness) => {
+    const calls: string[] = []
+    let saveConfig!: () => void
+    harness.configureBlockedConfig(new Promise<void>((resolve) => { saveConfig = () => { calls.push('config'); resolve() } }))
+    harness.configureUsageStop(async () => { await new Promise<void>((resolve) => setImmediate(resolve)); calls.push('usage') })
+    harness.configureGitHelperStop(async () => { calls.push('git') })
+    assert.equal(harness.beginQuit(), true)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.deepEqual(calls, [])
+    saveConfig()
+    await harness.waitForQuit()
+    assert.deepEqual(calls, ['config', 'usage', 'git'])
+    assert.equal(harness.beginQuit(), false)
+  })
+})
+
+test('a Git helper that never exits cannot hold up quitting past the deadline', async (t) => fixture(async (harness) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let entered!: () => void
+  const stopping = new Promise<void>((resolve) => { entered = resolve })
+  let finish!: () => void
+  harness.configureUsageStop(async () => {})
+  harness.configureGitHelperStop(() => { entered(); return new Promise<void>((resolve) => { finish = resolve }) })
+  try {
+    assert.equal(harness.beginQuit(), true)
+    await stopping
+    assert.equal(harness.beginQuit(), true)
+    t.mock.timers.tick(30_001)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(harness.beginQuit(), false)
+  } finally { finish(); t.mock.timers.reset() }
+}))
+
+test('with nothing but the Git helper left, quitting does not wait: it ends with the app', async () => fixture(async (harness) => {
+  harness.configureGitHelperStop(() => assert.fail('the helper needs no separate stop'))
+  assert.equal(harness.beginQuit(), false)
+}))
 
 test('desktop updater cannot spawn its installer before usage flush completes', async () => fixture(async (harness) => {
   const calls: string[] = []

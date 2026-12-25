@@ -55,6 +55,7 @@ export interface PullCheck {
 export const MAX_LINUX_REVIEW_STEPS = 12
 
 export interface LinuxReviewTurn {
+  ownReview?: string
   transcript?: string
   changesRound?: number
   earlierPatches?: { round: number; patch: string }[]

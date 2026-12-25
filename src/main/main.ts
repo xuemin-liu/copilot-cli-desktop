@@ -352,6 +352,7 @@ import {
 } from './side-chat.js'
 import { resolveCopilotBinary, windowsSystemDirectory, windowsSystemExecutable, withCopilotPathAdditions } from './resolve-copilot.js'
 import { runProbe, stopBackgroundExec } from './background-exec.js'
+import { stopBackgroundGit } from './background-exec-git.js'
 import { buildResumeArgs, isResumeMode, type ResumeMode } from './resume-args.js'
 import {
   checkedSessionLaunchArgs,
@@ -20020,6 +20021,8 @@ app.on('before-quit', (event) => {
       meetingHub.dispose()
       // Open meetings are saved as they stand, for the next start to restore.
       await Promise.allSettled([commandsStopped, projectToolService?.dispose(), service?.stop(), quotaService?.stop(), meetingControl.close(), guestMcp.close(), ...meetingWrites.values(), guestSeatsWrite, desktopControl?.dispose()])
+      // After everything above, which can still use git, and inside the deadline.
+      await stopBackgroundGit()
       desktopOverlay?.dispose()
       await removeBrowserLaunch(app.getPath('userData'), launchId)
         .catch(error => writeAppLog(`Could not remove browser helpers on quit: ${String(error)}`))

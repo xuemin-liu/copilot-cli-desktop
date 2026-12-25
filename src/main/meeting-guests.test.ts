@@ -23,6 +23,7 @@ import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { promisify } from 'node:util'
 import { WslMeeting } from './wsl-meeting.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
+import { runLinuxReview } from './wsl-review-command.js'
 
 const MEETINGS = join('C:', 'meetings')
 const GUESTS = join('C:', 'guests')
@@ -75,6 +76,33 @@ test('Linux follow-up posts include peer replies without discussion, even for a 
       return 'My own response'
     })
   }
+})
+
+test('Linux discussion prompts identify the individual review in shared replies', { skip: process.platform !== 'linux' }, async () => {
+  const mailbox = new GuestMailbox(clock())
+  const answers = ['B violates the minimum', 'B is valid']
+  const shared = answers.join('\n')
+  const echo = { cli: 'copilot' as const, program: process.execPath, env: process.env,
+    args: ['-e', "console.log(require('node:fs').readFileSync(0, 'utf8').replace('Receipt: ', ''))"] }
+  const prompts = await Promise.all(answers.map(async (answer, index) => {
+    const { seat } = mailbox.invite('K7QF', 'Linux ' + index, null, { managed: true, granted: true, wsl: true })
+    mailbox.enqueue(seat.id, delivery(1))
+    mailbox.enqueue(seat.id, delivery(1, 'Discuss', 'discussion'))
+    const controller = new AbortController()
+    let prompt = ''
+    await driveLinuxReviewer(mailbox, {
+      ...meeting().deps,
+      material: async (_id, name) => name === 'replies' ? shared : name === 'changes' ? null : 'Check retention',
+      turnCompleted: (_seat, item) => { if (item.kind === 'discussion') controller.abort() },
+    }, seat, { code: null, validate: async () => {} }, controller.signal, () => true, async turn => {
+      if (turn.kind === 'post') return answer
+      prompt = await runLinuxReview(echo, '/', turn, controller.signal)
+      return 'Discussed'
+    })
+    return JSON.parse(prompt.split('\n').at(-1)!)
+  }))
+  assert.deepEqual(prompts.map(turn => turn.ownReview), answers)
+  assert.deepEqual(prompts.map(turn => turn.replies), [shared, shared])
 })
 
 test('a seat gets one message at a time, and the same one again until it answers', () => {
