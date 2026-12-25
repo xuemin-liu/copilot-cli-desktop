@@ -1,6 +1,6 @@
 import { spawn, type IPty } from 'node-pty'
 import { killWindowsProcessTree } from './process-tree.js'
-import { pinWindowsProcess } from './windows-process-watchdog.js'
+import { pinWindowsProcess, windowsProcessInventory } from './windows-process-watchdog.js'
 import type { PtyEvent, PtyRequest } from './windows-pty.js'
 
 // One console per process. The browser owns the job before we can create ConPTY.
@@ -38,7 +38,17 @@ port.on('message', ({ data }: { data: PtyRequest }) => {
           post({ exit: event })
         })
       })
-      post({ pid: pty.pid })
+      // This dedicated owner creates exactly two processes: the pseudoconsole
+      // host and the shell. The shell can start independent consoles of its
+      // own. Its console association can also still be changing during startup.
+      const inventory = windowsProcessInventory()
+      const owner = inventory.get(process.ppid)?.find(child => child.pid === process.pid)
+      const hosts = inventory.get(process.pid)?.filter(child => child.pid !== pty.pid && (!owner || child.created >= owner.created))
+      const consoleHost = hosts?.length === 1 ? hosts[0]!.pid : undefined
+      // Keep the host's PID reserved until this helper exits.
+      const unpin = consoleHost && pinWindowsProcess(consoleHost)
+      if (unpin) process.once('exit', unpin)
+      post({ pid: pty.pid, consoleHost: unpin ? consoleHost : undefined })
     } catch (error) {
       post({ failed: error instanceof Error ? error.message : String(error) })
     }

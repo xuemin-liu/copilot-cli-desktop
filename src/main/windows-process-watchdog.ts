@@ -175,16 +175,15 @@ export function pinWindowsProcess(pid: number): (() => void) | undefined {
 }
 
 /** ConPTY itself stays in the job until its owner exits. Only an attached client needs that owner to stay alive. */
-export function hasConsoleClient(members: readonly number[], helper: number): boolean {
+export function hasConsoleClient(members: readonly number[], consoleHost: number): boolean {
+  if (!members.includes(consoleHost)) return false
   const api = jobApi ??= loadJobApi()
   for (const pid of members) {
-    if (pid === helper) continue
+    if (pid === consoleHost) continue
     const handle = api.open(0x1000, 0, pid)
     if (!handle) continue
     try {
-      const consolePid = api.consoleHost(handle)
-      // The console host itself can report its creator (the helper).
-      if (consolePid && consolePid !== helper && consolePid !== pid && members.includes(consolePid)) return true
+      if (api.consoleHost(handle) === consoleHost) return true
     } finally { api.close(handle) }
   }
   return false

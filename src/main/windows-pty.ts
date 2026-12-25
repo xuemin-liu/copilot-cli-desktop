@@ -8,7 +8,7 @@ type Exit = { exitCode: number; signal?: number | undefined }
 export type PtyRequest =
   | { start: { file: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv; cols: number; rows: number } }
   | { input: string } | { cols: number; rows: number } | { read: number } | { stop: 'console' | 'tree' }
-export type PtyEvent = { ready: true } | { pid: number } | { output: string } | { exit: Exit } | { failed: string }
+export type PtyEvent = { ready: true } | { pid: number; consoleHost?: number | undefined } | { output: string } | { exit: Exit } | { failed: string }
 
 export interface PtyHost extends NodeJS.EventEmitter {
   readonly pid: number | undefined
@@ -39,6 +39,7 @@ export function spawnWindowsPty(file: string, args: string[], { cwd, env, cols, 
   if (quitting) throw new Error('Desktop is shutting down')
   const host = create()
   let job: ProcessWatchdogLease | undefined
+  let consoleHost: number | undefined
   let terminal: PtyLike | undefined
   let failure: Error | undefined
   let ending = false
@@ -88,9 +89,9 @@ export function spawnWindowsPty(file: string, args: string[], { cwd, env, cols, 
   function reap(): void {
     if (reaping || failure) return
     clearTimeout(poll)
-    if (!ending && !quitting) {
+    if (!ending && !quitting && consoleHost) {
       try {
-        if (hasConsoleClient(job!.members!(), host.pid!)) {
+        if (hasConsoleClient(job!.members!(), consoleHost)) {
           poll = setTimeout(reap, 1_000).unref()
           return
         }
@@ -142,7 +143,10 @@ export function spawnWindowsPty(file: string, args: string[], { cwd, env, cols, 
         send({ start: { file, args: argv, cwd, env: { ...env }, cols, rows } })
       } catch (error) { fail(error as Error) }
     } else if ('failed' in message) fail(new Error(message.failed))
-    else if ('pid' in message) handoff(message.pid)
+    else if ('pid' in message) {
+      consoleHost = message.consoleHost
+      handoff(message.pid)
+    }
     else if ('output' in message) {
       // Withhold credit until a listener consumes it. This also bounds early output.
       if (output.size || ending) deliver(message.output)

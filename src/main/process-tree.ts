@@ -94,7 +94,23 @@ export async function taskkill(pid: number): Promise<boolean> {
   let release: (() => void) | undefined
   try {
     if (runner) {
-      release = pinWindowsProcess(pid)
+      const requested = Date.now()
+      try { release = pinWindowsProcess(pid) } catch {
+        // Without koffi, have Windows PowerShell pin the target before invoking
+        // taskkill. Reject a replacement born while the helper was starting.
+        const script = `
+          $ErrorActionPreference = 'Stop'
+          $target = [Diagnostics.Process]::GetProcessById(${pid})
+          try {
+            $null = $target.Handle
+            if ($target.HasExited -or ([DateTimeOffset]$target.StartTime).ToUnixTimeMilliseconds() -gt ${requested}) { exit 1 }
+            & "$env:SystemRoot\\System32\\taskkill.exe" /PID ${pid} /T /F
+            exit $LASTEXITCODE
+          } finally { $target.Dispose() }`
+        await runner.run(windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe'),
+          ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true, timeout: 10_000, env: process.env })
+        return true
+      }
       if (!release) return false
     }
     await (runner?.run ?? runProbe)(windowsSystemExecutable('taskkill.exe'), ['/PID', String(pid), '/T', '/F'],
@@ -106,7 +122,7 @@ export async function taskkill(pid: number): Promise<boolean> {
   }
 }
 
-/** Kill a process and its descendants at once. Resolves when the kill has been sent (Windows: when they have ended, at most 5 s). */
+/** Kill a process and its descendants. On Windows also wait for tree cleanup or the fallback command. */
 export function killProcessTree(pid: number, platform: NodeJS.Platform = process.platform, system: ProcessGroupSystem = posixSystem): Promise<void> {
   if (platform === 'win32') return killWindowsProcessTree(pid).then(() => undefined)
   return killProcessGroup(pid, system)

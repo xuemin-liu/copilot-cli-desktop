@@ -1,11 +1,13 @@
 import { app } from 'electron'
 import assert from 'node:assert/strict'
-import { existsSync, renameSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { spawnNodePty } from '../node-pty-backend.js'
 import { stopBackgroundExec } from '../background-exec.js'
-import { taskkill } from '../process-tree.js'
+import { killWindowsProcessTree, taskkill } from '../process-tree.js'
 import { windowsSystemExecutable } from '../resolve-copilot.js'
 import { hasWindowsPtys, stopWindowsPtys } from '../windows-pty.js'
 import { windowsProcessInventory } from '../windows-process-watchdog.js'
@@ -42,6 +44,15 @@ async function check(): Promise<void> {
     report({ helper, pid: pty.pid })
     return
   }
+  // Before any successful native lookup populates the browser's job API.
+  const koffi = createRequire(import.meta.url)('koffi') as typeof import('koffi').default
+  const load = koffi.load
+  const target = spawn(node, ['-e', 'setInterval(()=>{},1000)'], { windowsHide: true, stdio: 'ignore' })
+  try {
+    koffi.load = () => { throw new Error('Native library unavailable') }
+    assert.ok(await killWindowsProcessTree(target.pid!))
+    await until(() => !alive(target.pid!), 'fallback left a child running without koffi')
+  } finally { koffi.load = load; target.kill() }
   await assert.rejects(spawnNodePty(join(root, 'missing.exe'), [], options))
   const plain = await shell()
   const children = windowsProcessInventory().get(plain.helper)!
@@ -65,6 +76,23 @@ async function check(): Promise<void> {
   assert.equal(await survivor.done, 37)
   assert.ok(alive(client) && alive(survivor.helper))
   await until(() => !hasWindowsPtys(), 'owner retained after last client left')
+
+  // Unlike start /b, this child has its own console. Its host and the child
+  // are both in the job, but neither needs the original PTY to stay open.
+  writeFileSync(join(root, 'separate.cjs'), "require('fs').writeFileSync('independent', String(process.pid));setTimeout(()=>{},60000)")
+  const ps = windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe')
+  const separate = await spawnNodePty(ps, ['-NoProfile', '-NonInteractive', '-Command',
+    "Start-Process -FilePath $env:TEST_NODE -ArgumentList separate.cjs -WindowStyle Hidden; exit 37"],
+    { ...options, env: { ...process.env, TEST_NODE: node } })
+  separate.onData(() => {})
+  const done = new Promise<number>(resolve => separate.onExit(event => resolve(event.exitCode)))
+  await until(() => existsSync(join(root, 'independent')) && !!readFileSync(join(root, 'independent'), 'utf8'), 'missing independent console')
+  const separatePid = Number(readFileSync(join(root, 'independent'), 'utf8'))
+  try {
+    assert.equal(await done, 37)
+    assert.ok(!hasWindowsPtys(), 'separate console retained the PTY helper')
+    assert.ok(alive(separatePid))
+  } finally { if (alive(separatePid)) process.kill(separatePid) }
 
   // Withhold credits by attaching no listener, then stop the paused program.
   const flood = await spawnNodePty(node, ['-e', "require('fs').writeFileSync('printing','');process.stdout.write('A'.repeat(2000000));setInterval(()=>{},1000)"], options)
