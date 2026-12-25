@@ -17,13 +17,14 @@ export function parseSessionCommand(value: unknown): ToolCommand {
   const tool = fields(value, ['tool']).tool
   const { kind } = tool as { kind?: unknown } ?? {}
   if (kind === 'terminal') {
-    const request = fields(fields(tool, ['kind', 'request']).request, ['action', 'id', 'cursor', 'text'])
-    const { action, id, cursor, text } = request
+    const request = fields(fields(tool, ['kind', 'request']).request, ['action', 'id', 'cursor', 'text', 'generation'])
+    const { action, id, cursor, text, generation } = request
     if (action !== 'list' && action !== 'read' && action !== 'write' && action !== 'interrupt') {
       throw new Error('Session terminal access permits only list, read, write and interrupt.')
     }
     if ((action === 'list' ? id !== undefined : typeof id !== 'string' || !id || id.length > 128)
       || (action === 'write' ? typeof text !== 'string' || text.length > 64000 : text !== undefined)
+      || (generation !== undefined && (action !== 'read' || typeof generation !== 'string' || generation.length > 128))
       || (cursor !== undefined && (action !== 'read' || typeof cursor !== 'number' || !Number.isSafeInteger(cursor) || cursor < 0))) throw invalid()
     return { kind, request }
   }
@@ -39,7 +40,6 @@ export function parseSessionCommand(value: unknown): ToolCommand {
     return { kind, command, args, plan }
   }
   if (plan !== undefined) throw invalid()
-  if (command === 'recordings' || command === 'recording') throw new Error('Recording sharing is unavailable in WSL. Use snapshot or test-targets.')
   if (BROWSER_READ_COMMANDS.some(c => command === c)) validateBrowserReadCommand(command, args)
   else if (command === 'request' ? args.length !== 1 || !/^\d+$/.test(args[0]) : !['status', 'console', 'network'].includes(command) || args.length) throw invalid()
   return { kind, command, args }

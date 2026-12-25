@@ -1025,6 +1025,21 @@ test('deliverBrowserPrompt reports failure when no terminal accepts the prompt i
     error: 'Open or focus the session terminal in this window to attach browser context.',
   })
 
+  assert.match(JSON.stringify(deliverBrowserPrompt({ independent: true, textOnly: true, currentTarget: 'tab-wsl', tabId: 'tool:browser',
+    detail: { image: true }, done: '', attachImage: () => assert.fail('the Windows clipboard is not offered to a Linux CLI') })), /cannot be attached to a WSL session/)
+  assert.deepEqual(deliverBrowserPrompt({ independent: true, textOnly: true, currentTarget: 'tab-wsl', tabId: 'tool:browser',
+    detail: { text: 'ok' }, done: 'Added.', insertText: dest => dest === 'tab-wsl' }), { ok: true, notice: 'Added.' })
+
+  const late = (currentTarget: string | null) => deliverBrowserPrompt({ independent: true, requestedTarget: 'tab-windows', currentTarget,
+    tabId: 'tool:browser', detail: { image: true }, done: 'Attached.', attachImage: dest => dest === 'tab-windows' || assert.fail('another session got the image') })
+  assert.match(JSON.stringify(late('tab-wsl')), /session in front changed/)
+  assert.deepEqual(late('tab-windows'), { ok: true, notice: 'Attached.' })
+  const latePick = (currentTarget: string) => deliverBrowserPrompt({ independent: true, requestedTarget: 'tab-windows', currentTarget,
+    textOnly: currentTarget === 'tab-wsl', tabId: 'tool:browser', detail: { text: '[Browser element]' }, done: 'Added.',
+    insertText: dest => dest === 'tab-windows' || assert.fail('another session got the element') })
+  assert.match(JSON.stringify(latePick('tab-wsl')), /session in front changed/)
+  assert.deepEqual(latePick('tab-windows'), { ok: true, notice: 'Added.' })
+
   const accepted = deliverBrowserPrompt({
     independent: true,
     currentTarget: 'tab-1',

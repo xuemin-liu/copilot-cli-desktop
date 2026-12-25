@@ -103,10 +103,17 @@ if [ "$1" = meeting ]; then
 fi
 if [ "$1" = session-tools ]; then
   if (umask 077 && set -C && printf '%s\\n' "$$" > "$2/pid"); then
-    export COPILOT_DESKTOP_BROWSER_HELPER="$2/browser.sh" COPILOT_DESKTOP_TERMINAL_HELPER="$2/terminal.sh" COPILOT_DESKTOP_GIT_NOTES_HELPER="$2/git-notes.sh"
-    export COPILOT_DESKTOP_BROWSER_GUIDE="$2/browser.md" COPILOT_DESKTOP_TERMINAL_GUIDE="$2/terminal.md" COPILOT_DESKTOP_GIT_NOTES_GUIDE="$2/git-notes.md"
-    export COPILOT_DESKTOP_BROWSER_STATE="$2/state.json" COPILOT_DESKTOP_TERMINAL_STATE="$2/state.json" COPILOT_DESKTOP_GIT_NOTES_STATE="$2/state.json"
-    export COPILOT_CUSTOM_INSTRUCTIONS_DIRS="\${COPILOT_CUSTOM_INSTRUCTIONS_DIRS:+$COPILOT_CUSTOM_INSTRUCTIONS_DIRS,}$2"
+    # The relay writes only the helpers that this CLI and launch may use.
+    export COPILOT_DESKTOP_BROWSER_HELPER="$2/browser.sh" COPILOT_DESKTOP_BROWSER_GUIDE="$2/browser.md" COPILOT_DESKTOP_BROWSER_STATE="$2/state.json"
+    if [ -f "$2/terminal.sh" ]; then
+      export COPILOT_DESKTOP_TERMINAL_HELPER="$2/terminal.sh" COPILOT_DESKTOP_TERMINAL_GUIDE="$2/terminal.md" COPILOT_DESKTOP_TERMINAL_STATE="$2/state.json"
+    fi
+    if [ -f "$2/git-notes.sh" ]; then
+      export COPILOT_DESKTOP_GIT_NOTES_HELPER="$2/git-notes.sh" COPILOT_DESKTOP_GIT_NOTES_GUIDE="$2/git-notes.md" COPILOT_DESKTOP_GIT_NOTES_STATE="$2/state.json"
+    fi
+    if [ -d "$2/.github" ]; then
+      export COPILOT_CUSTOM_INSTRUCTIONS_DIRS="\${COPILOT_CUSTOM_INSTRUCTIONS_DIRS:+$COPILOT_CUSTOM_INSTRUCTIONS_DIRS,}$2"
+    fi
   else
     echo 'WSL session tools unavailable. Restart this session.' >&2
   fi

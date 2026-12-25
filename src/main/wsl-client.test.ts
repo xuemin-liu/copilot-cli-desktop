@@ -57,7 +57,7 @@ function createFixture(profile: string, meeting?: WslRelayEndpoint, discard?: Ws
 async function start(profile = 'picker', meeting?: WslRelayEndpoint, discard?: WslGitHost) {
   const fixture = createFixture(profile, meeting, discard)
   const { client } = fixture
-  const result = profile === 'tools' ? client.call({ op: 'tools', sessionId: '11111111-2222-4333-8444-555555555555', bundle: { program: '', browserGuide: '' } })
+  const result = profile === 'tools' ? client.call({ op: 'tools', cli: 'copilot', sessionId: '11111111-2222-4333-8444-555555555555', bundle: { program: '', browserGuide: '' } })
     : meeting ? client.call({ op: 'meeting', cli: 'copilot', sessionId: '11111111-2222-4333-8444-555555555555' })
     : profile === 'picker' ? client.call(browse) : client.call({ op: 'clis' })
   await Promise.resolve() // prepareWorker resolves before any child events.

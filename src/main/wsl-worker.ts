@@ -270,11 +270,12 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       throw new Error('Only one matching helper can run on this connection.')
     }
     const helper = request.op === 'tools'
-      ? new LinuxSessionRelay(root, request.sessionId, send, 'copilot', request.bundle)
+      ? new LinuxSessionRelay(root, request.sessionId, send, request.cli, request.bundle)
       : new LinuxSessionRelay(root, request.sessionId, send, request.cli)
     relay = helper
     opening = verifyRoot().then(() => helper.open())
-    return opening
+    const dir = await opening
+    return request.op === 'meeting' ? dir : { dir, ...(helper.codexNode ? { node: helper.codexNode } : {}) }
   }
   if (picker && request.op === 'browse') return browse(request.path)
   if (picker || request.op === 'browse') throw new Error('The WSL folder picker cannot access project tools.')

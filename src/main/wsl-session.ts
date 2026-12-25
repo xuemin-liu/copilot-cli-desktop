@@ -1,14 +1,15 @@
 import { readFile } from 'node:fs/promises'
 import { browserInstructions } from './browser-session.js'
 import { WSL_GIT_NOTES_GUIDE } from './git-notes-helper.js'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 // The global timer, so tests can drive the polling with mocked timers.
 const delay = (ms: number) => new Promise<void>(resolve => { setTimeout(resolve, ms).unref() })
 import type { SessionIdDiscovery } from './agent-cli.js'
 import { spawnNodePty } from './node-pty-backend.js'
 import { PtySession } from './pty-session.js'
 import { sessionCliLabel } from './session-cli.js'
-import { WslClient, WslReadTimeout, type WslRelayEndpoint } from './wsl-client.js'
+import { WslClient, WslReadTimeout, type WslRelayEndpoint, type WslToolsEndpoint } from './wsl-client.js'
+import { wslCodexMcpArgs } from './wsl-codex-mcp.js'
 import { isForkSessionId } from './copilot-rpc.js'
 import { validLinuxRoot } from './wsl-location.js'
 import { checkDistribution, wslLaunch } from './wsl-process.js'
@@ -187,7 +188,7 @@ export const wslLaunchIds = new WeakMap<PtySession, string>()
 
 export async function prepareWslSession(client: WslClient, request: WslSession, discovery: WslDiscoverySource, dimensions?: { cols: number; rows: number },
   meeting?: (session: PtySession) => WslRelayEndpoint, bundle?: { tools: string; explicitOnly: boolean },
-  sessionTools?: (session: PtySession) => WslRelayEndpoint | undefined, checkSwitch?: ((cwd: string) => Promise<void>) | undefined, rule?: WslRuleLaunch) {
+  sessionTools?: (session: PtySession) => WslToolsEndpoint | undefined, checkSwitch?: ((cwd: string) => Promise<void>) | undefined, rule?: WslRuleLaunch) {
   const { cli } = request
   if (rule && (checkSwitch || request.id !== null)) throw new Error('A rule starts a new Linux session.')
   const restricted = cli === 'copilot' && request.preset === 'read-only'
@@ -244,37 +245,48 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
       let stopping = false
       const stop = () => { stopping = true; for (const relay of relays) relay.close() }
       options.signal?.addEventListener('abort', stop, { once: true })
-      const connect = async (kind: 'meeting' | 'tools', endpoint?: WslRelayEndpoint) => {
-        if (!endpoint) return
+      const connect = async <T>(kind: 'meeting' | 'tools', endpoint: WslRelayEndpoint, open: (relay: WslClient) => Promise<T>): Promise<T | undefined> => {
         const label = kind === 'meeting' ? 'meetings' : 'browser and terminal helpers'
         const relay = new WslClient(kind, client.target, { relay: endpoint, disconnected: () => {
           if (!stopping) session.emit('log', '\r\nWSL ' + label + ' are unavailable. Restart this tab to reconnect.\r\n')
         } })
         relays.push(relay)
-        const timeout = setTimeout(() => relay.close(), 15_000)
+        // Codex is also asked, for up to 8 seconds, whether it takes the session tools.
+        const timeout = setTimeout(() => relay.close(), kind === 'tools' && cli === 'codex' ? 25_000 : 15_000)
         try {
           options.signal?.throwIfAborted()
-          return kind === 'meeting'
-            ? await relay.call({ op: 'meeting', sessionId: command.sessionId, cli })
-            : await relay.call({ op: 'tools', sessionId: command.sessionId!, bundle: {
-              program: await readFile(new URL('./wsl-tool-helper.bundle.mjs', import.meta.url), 'utf8'),
-              browserGuide: 'Use absolute paths on Linux storage. Recording sharing is unavailable in WSL.\n\n'
-                + browserInstructions('linux').split('## Workflow recordings')[0],
-              gitNotesGuide: WSL_GIT_NOTES_GUIDE,
-            } })
+          return await open(relay)
         } catch {
           relay.close()
           options.signal?.throwIfAborted()
           await checkDistribution(client.target)
         } finally { clearTimeout(timeout) }
       }
+      const openTools = (endpoint: WslToolsEndpoint) => connect('tools', endpoint, async relay => {
+        const program = await readFile(new URL('./wsl-tool-helper.bundle.mjs', import.meta.url), 'utf8')
+        // A new name each time cannot replace a server in the person's own Codex settings.
+        const server = 'desktop-session-' + randomBytes(10).toString('hex')
+        const folder = await relay.call({ op: 'tools', cli, sessionId: command.sessionId, bundle: {
+          program, terminal: endpoint.terminal,
+          browserGuide: 'Use absolute paths on Linux storage.\n\n' + browserInstructions('linux'),
+          ...(cli === 'copilot' ? { gitNotesGuide: WSL_GIT_NOTES_GUIDE } : {}),
+          ...(cli === 'codex' ? { codex: { program: command.program, server } } : {}),
+        } })
+        const mcp = cli === 'codex' && folder.node
+          ? wslCodexMcpArgs(folder.dir, folder.node, server, createHash('sha256').update(program).digest('hex')) : []
+        if (cli === 'codex') endpoint.codexTools(mcp.length > 0)
+        return { dir: folder.dir, mcp }
+      })
       try {
         options.signal?.throwIfAborted()
-        const dir = await connect('meeting', meeting?.(session))
+        const meetings = meeting?.(session)
+        const dir = meetings && await connect('meeting', meetings, relay => relay.call({ op: 'meeting', sessionId: command.sessionId, cli }))
         options.signal?.throwIfAborted()
-        const sessionDir = cli === 'copilot' ? await connect('tools', sessionTools?.(session)) : undefined
+        const endpoint = sessionTools?.(session)
+        const opened = endpoint && await openTools(endpoint)
         options.signal?.throwIfAborted()
-        args = wslLaunch(client.target, command.program, command.args, dir, tools, sessionDir, launchId).args
+        // Codex takes its overrides before a subcommand such as resume.
+        args = wslLaunch(client.target, command.program, [...opened?.mcp ?? [], ...command.args], dir, tools, opened?.dir, launchId).args
         if (request.requireStored) await checkDistribution(client.target)
         await checkSwitch?.(client.target.root)
         await rule?.guard(client.target.root)

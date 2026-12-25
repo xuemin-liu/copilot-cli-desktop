@@ -28,6 +28,7 @@ import type { ClosedDesktopSession, DesktopSessionsPage } from './desktop-sessio
 import { MAX_TRANSFER_CHARS, transferPrompt, type SessionTransfer } from './session-transfer-format.js'
 import type { AgentSwitchPreview, AgentSwitchResult } from './session-agent-switch.js'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
+import { RecordingLog } from './browser-recording.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
 import type { GitNotesRequestOutcome } from './git-diff-notes.js'
 import { bundledGuideHash, readWslSkillBundle } from './wsl-skills.js'
@@ -148,6 +149,13 @@ interface Harness {
   /** `worktree`: the tab runs in that Linux worktree, as one Linux has just confirmed. */
   createWslCopilot(profileId: string, intent?: WslReviewIntent, worktree?: { path: string; name: string; branch: string | null }): Promise<string>
   createWslCli(profileId: string, cli: SessionCli): Promise<string>
+  /** The browser and terminal connection that a launch of this tab opens, with fake panes. Null when it gets none. */
+  wslTools(tabId: string, launch?: { config?: Record<string, string>; sessionId?: string | null; cli?: SessionCli; root?: string }): {
+    ask(tool: object): Promise<{ ok: boolean; message: string; rejected?: true }>
+    terminal: boolean; writes: string[]; during: (() => void) | undefined
+    codexTools(ready: boolean): void; close(): void; replaceProcess(): void
+    record(log: RecordingLog): { prompt(): string; share(): void }
+  } | null
   wslAttachmentDraft(id: string): { empty: boolean; confirmRecipient: boolean }
   /** Answers in place of a Linux worker and the WSL folder picker, which no test machine is asked to have. `root` is
    * set when the request went through a session's connection rooted in a worktree. */
@@ -765,7 +773,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const tab = tabsState.tabs.find(t => t.id === tabId);
             if (!tab.wslDistro) { gitServiceInstance().repoFolder = () => folder; return; }
             wsl.repoFolder = () => folder;
-            wslToolsFor(desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId))(managedTabs.get(tabId).session);
+            wslToolsFor(desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId), tab.cli ?? 'copilot')(managedTabs.get(tabId).session);
           },
           simulateDocumentGit() {
             const state = { writing: false, writeDuringFlush: false, flushes: [] }
@@ -1032,6 +1040,32 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             wireSessionEvents(id, session);
             await session.start();
             return id;
+          },
+          wslTools(tabId, { config, sessionId, cli, root } = {}) {
+            const found = tabsState.tabs.find(t => t.id === tabId), { session } = managedTabs.get(tabId), own = found.cli ?? 'copilot';
+            if (sessionId !== undefined) session.lastKnownSessionId = sessionId;
+            tabsState = { ...tabsState, tabs: tabsState.tabs.map(t => t.id !== tabId ? t : { ...t, lastSessionId: session.lastSessionId,
+              ...(t.cli ? { sessionPermissionPreset: null } : {}), ...(config ? { otherCliConfig: config } : {}) }) };
+            syncTabState();
+            const profile = desktopConfig.profiles.find(p => p.id === found.workspaceProfileId), tools = projectTools();
+            const endpoint = wslToolsFor(profile, cli ?? own, root)(session);
+            if (!endpoint) return null;
+            const ownerId = tools.ownerFor(tabId, profile.id), pane = { kind: 'wsl', terminal: { distro: 'Ubuntu' } }, writes = [];
+            tools.project(profile.id).tabs.push({ ...pane, id: 'own', ownerId }, { ...pane, id: 'shared' }, { ...pane, id: 'foreign', ownerId: 'other' },
+              { id: 'ssh', kind: 'ssh', ownerId }, { id: 'windows', kind: 'local', ownerId }, { ...pane, id: 'rocky', terminal: { distro: 'Rocky10' }, ownerId });
+            tools.splits.set('pane', { profileId: profile.id, parentId: 'own', tab: { ...pane, id: 'pane', ownerId } });
+            const state = { writes, during: undefined, terminal: endpoint.terminal, codexTools: endpoint.codexTools, close: endpoint.close,
+              ask: tool => endpoint.request({ tool }, new AbortController().signal),
+              replaceProcess() { managedTabs.set(tabId, { session: Object.create(session) }); },
+              record(log) {
+                tools.recordingOwner = () => ({ profileId: profile.id, owner: ownerId });
+                tools.recordings.add(profile.id, ownerId, log);
+                return { prompt: () => tools.recordingPromptFor('tool:page', log.id, tabId, true), share: () => tools.shareRecording('tool:page', log.id, tabId, true) };
+              } };
+            tools.terminals.read = (_, id) => { state.during?.(); return { id, output: 'ready', status: 'running' }; };
+            tools.terminals.write = (_, id, text) => writes.push(id + ':' + text);
+            broadcastState();
+            return state;
           },
           async scheduleBeforeRestore(projectId, cli, cancel) {
             if (cli !== 'copilot') state.resolution.version = null;
@@ -5371,6 +5405,144 @@ test('WSL terminal helper scopes saved panes to one session and distribution and
     { id: 'other', status: 'disconnected', generation: '', cursor: 0, start: 0, output: '' })
   await assert.rejects(request('second', { action: 'write', id: 'other', text: 'ls -A\r' }), /not connected/)
   await assert.rejects(request('second', { action: 'restart', id: 'other' }), /permits only/)
+}))
+
+function configureWsl(h: Harness): WorkspaceProfile {
+  const profile = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  return profile
+}
+const wslTerminal = (action: string, id?: string, text?: string) => ({ kind: 'terminal', request: { action, ...(id ? { id } : {}), ...(text === undefined ? {} : { text }) } })
+const wslBrowser = (command: string, ...args: string[]) => ({ kind: 'browser', command, args })
+
+for (const cli of SESSION_CLIS) test(`WSL ${cli} tools follow its own permissions, whichever raw request a process sends`, async () => fixture(async h => {
+  const profile = configureWsl(h)
+  const id = await h.createWslCli(profile.id, cli)
+  const tab = async () => (await h.request<DesktopState>('desktop:get-state')).tabs.find(t => t.id === id)!
+  assert.equal((await tab()).wslSessionTools, cli === 'copilot' ? 'restart' : 'restricted', 'the harness tab starts with a Copilot permission preset')
+  for (const launch of [{ cli: cli === 'claude' ? 'codex' as const : 'claude' as const }, { root: '/home/u/repo.worktrees/other' }]) {
+    assert.equal(h.wslTools(id, launch), null, 'a launch of another CLI or folder gets no tools')
+  }
+  const tools = h.wslTools(id)!
+  assert.equal((await tab()).wslSessionTools, 'ready')
+  assert.equal(tools.terminal, cli === 'copilot' || cli === 'codex')
+  assert.match((await tools.ask(wslBrowser('tabs'))).message, /Open a Browser tab/)
+  assert.deepEqual(JSON.parse((await tools.ask(wslBrowser('recordings'))).message).recordings, [])
+  const listed = await tools.ask(wslTerminal('list'))
+  if (cli === 'copilot') assert.deepEqual(JSON.parse(listed.message).map((t: { id: string }) => t.id), ['own', 'pane'])
+  else {
+    assert.deepEqual([listed.ok, listed.rejected], [false, true])
+    assert.match(listed.message, cli === 'codex' ? /Allow terminal.*Ubuntu/ : /launched it with Allow all/)
+    assert.equal((await tools.ask(wslTerminal('write', 'own', 'pwd\r'))).ok, false)
+    assert.deepEqual(tools.writes, [])
+  }
+  // Notes on the Git diff stay with Copilot, also for a raw request and for what Desktop offers.
+  const notes = await tools.ask({ kind: 'git-notes', request: { action: 'current' } })
+  assert.equal(/available only to Copilot/.test(notes.message), cli !== 'copilot')
+  assert.equal((await tab()).gitNotesReady, cli === 'copilot')
+  await assert.doesNotReject(tools.ask(wslTerminal('close', 'own')))
+  tools.close()
+  assert.equal((await tab()).wslSessionTools, 'restart')
+  assert.match((await tools.ask(wslBrowser('recordings'))).message, /original running WSL session/)
+}))
+
+for (const cli of ['codex', 'claude', 'antigravity'] as const) test(`WSL ${cli} launched with Allow all reaches only its own panes, and nothing after its process or conversation changed`, async () => fixture(async h => {
+  const profile = configureWsl(h)
+  const launch = async (sessionId?: string | null) => {
+    const id = await h.createWslCli(profile.id, cli)
+    return { id, tools: h.wslTools(id, { config: { approval: 'allow-all' }, ...(sessionId === undefined ? {} : { sessionId }) })! }
+  }
+  const { id, tools } = await launch(null)
+  assert.equal(tools.terminal, true)
+  assert.deepEqual(JSON.parse((await tools.ask(wslTerminal('list'))).message).map((t: { id: string }) => t.id), ['own', 'pane'])
+  for (const target of ['shared', 'foreign', 'ssh', 'windows', 'rocky']) {
+    assert.match((await tools.ask(wslTerminal('write', target, 'bad'))).message, /does not belong/)
+  }
+  for (const action of ['create', 'close', 'restart', 'broadcast', 'split']) assert.equal((await tools.ask(wslTerminal(action, 'own'))).ok, false)
+  assert.equal((await tools.ask(wslTerminal('write', 'pane', 'pwd\r'))).ok, true)
+  assert.deepEqual(tools.writes, ['pane:pwd\r'])
+  // The first ID of a new conversation belongs to this process. Any other ends its access for good.
+  h.updateSessionId(id, FORK)
+  assert.equal((await tools.ask(wslTerminal('list'))).ok, true)
+  h.updateSessionId(id, SOURCE)
+  assert.equal((await tools.ask(wslTerminal('list'))).ok, false)
+  h.updateSessionId(id, FORK)
+  assert.equal((await tools.ask(wslTerminal('list'))).ok, false, 'returning to the first conversation restores nothing')
+
+  const second = await launch()
+  second.tools.during = () => { second.tools.replaceProcess(); second.tools.during = undefined }
+  const late = await second.tools.ask(wslTerminal('read', 'own'))
+  assert.deepEqual([late.ok, late.rejected], [false, undefined])
+  assert.doesNotMatch(late.message, /ready/, 'output read while the process was replaced stays in Desktop')
+  assert.equal((await second.tools.ask(wslTerminal('write', 'own', 'bad'))).ok, false)
+  assert.deepEqual(second.tools.writes, [])
+}))
+
+test('a WSL Codex terminal grant names its distribution and ends with revoke, disconnect or a replaced process', async () => fixture(async h => {
+  const profile = configureWsl(h)
+  h.createTestWindow()
+  const id = await h.createWslCli(profile.id, 'codex')
+  const tools = h.wslTools(id, { sessionId: null })!
+  const access = async () => (await h.request<DesktopState>('desktop:get-state')).tabs.find(t => t.id === id)!.terminalAccess
+  const set = (enabled: boolean) => h.request('desktop:codex-terminal-access', id, enabled)
+  const list = async () => (await tools.ask(wslTerminal('list'))).ok
+  assert.equal(await access(), 'available')
+  tools.codexTools(false)
+  assert.equal((await h.request<DesktopState>('desktop:get-state')).tabs.find(t => t.id === id)!.terminalShellOnly, true)
+  h.answerMessageBoxes(0)
+  await set(true)
+  assert.equal(await list(), false)
+  const asked = h.answerMessageBoxes(1) as { message: string; detail: string }[]
+  await set(true)
+  assert.match(asked[0]!.message, /WSL terminals in Ubuntu/)
+  assert.match(asked[0]!.detail, /outside its sandbox.*\/clear, \/resume or \/permissions.*does not revoke/)
+  assert.equal(await access(), 'granted')
+  assert.equal(await list(), true)
+  assert.match((await tools.ask(wslTerminal('write', 'shared', 'bad'))).message, /does not belong/)
+  h.updateSessionId(id, FORK)
+  assert.equal(await list(), true, 'finding the first conversation keeps the grant')
+  tools.during = () => { tools.during = undefined; void set(false) }
+  assert.equal((await tools.ask(wslTerminal('read', 'own'))).ok, false, 'a revoke during a read withholds its output')
+  assert.equal(await list(), false)
+  await set(true)
+  assert.equal(await list(), true)
+  h.updateSessionId(id, SOURCE)
+  assert.equal(await list(), false)
+  assert.equal(await access(), 'restart')
+  await assert.rejects(set(true), /cannot be changed/)
+
+  const other = await h.createWslCli(profile.id, 'codex')
+  const replaced = h.wslTools(other)!
+  h.answerMessageBoxes(1, () => { replaced.replaceProcess() })
+  await assert.rejects(h.request('desktop:codex-terminal-access', other, true), /connection changed|Invalid terminal access target/)
+  assert.equal((await replaced.ask(wslTerminal('list'))).ok, false)
+}))
+
+test('a WSL session reads only the recording added to its prompt, also with no page open, and not after a restart', async () => fixture(async h => {
+  const profile = configureWsl(h)
+  const recording = (id: string) => new RecordingLog(id, { labels: true, includeText: false }, Date.now(), 'Open a study')
+  for (const cli of SESSION_CLIS) {
+    const id = await h.createWslCli(profile.id, cli)
+    const tools = h.wslTools(id)!
+    tools.codexTools(cli === 'codex')
+    const { prompt, share } = tools.record(recording('r100001'))
+    const read = () => tools.ask(wslBrowser('recording', 'r100001'))
+    assert.match((await read()).message, /Only recordings the user added/)
+    assert.throws(share, /restarted before the recording was shared/, 'nothing is shared before its text went to this process')
+    assert.match(prompt(), cli === 'codex' ? /session_browser_inspect with command recording and args \["r100001"\]/ : /COPILOT_DESKTOP_BROWSER_HELPER with recording r100001/)
+    assert.equal((await read()).ok, false)
+    share()
+    assert.equal(JSON.parse((await read()).message).name, 'Open a study')
+    assert.deepEqual(JSON.parse((await tools.ask(wslBrowser('recordings'))).message).recordings.map((r: { id: string }) => r.id), ['r100001'])
+    const late = tools.record(recording('r100002'))
+    late.prompt()
+    tools.close()
+    const next = h.wslTools(id)!
+    assert.throws(late.share, /restarted before the recording was shared/)
+    for (const id of ['r100001', 'r100002']) assert.equal((await next.ask(wslBrowser('recording', id))).ok, false, 'the next process did not get it')
+    assert.deepEqual(JSON.parse((await next.ask(wslBrowser('recordings'))).message).recordings, [])
+    next.close()
+  }
 }))
 
 test('Windows Codex General terminal discovery and input follow the live grant across restarts', { skip: process.platform !== 'win32' }, async () => fixture(async (h, directory) => {
