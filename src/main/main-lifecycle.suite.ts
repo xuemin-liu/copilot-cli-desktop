@@ -7931,16 +7931,28 @@ for (const interleave of [true, false]) test('Reopen last closed session orders 
   await closing
   await Promise.all([early ?? reopen(), reopen()])
   const state = await h.request('desktop:get-state')
-  const order = interleave ? [first, last] : [last, first]
-  assert.deepEqual(state.tabs.map(tab => tab.lastSessionId), order.map(tab => tab.lastSessionId))
+  const launchOrder = interleave ? [first, last] : [last, first]
+  assert.deepEqual(state.tabs.map(tab => tab.lastSessionId), [first.lastSessionId, last.lastSessionId])
+  assert.deepEqual(state.tabs.map(tab => tab.workspaceProfileId), [profile.id, other.id])
   assert.deepEqual(state.tabs.map(tab => tab.title), ['Same name', 'Same name'])
   assert.equal(state.activeProfileId, interleave ? other.id : profile.id)
-  for (const [index, tab] of order.entries()) {
-    assert.equal(state.tabs[index]!.workspaceProfileId, tab.workspaceProfileId)
+  for (const [index, tab] of launchOrder.entries()) {
     assert.ok(h.spawns[index + 2]!.args.includes('--resume=' + tab.lastSessionId))
   }
   await assert.rejects(reopen(), /No recently closed/)
   assert.equal(h.spawns.length, 4)
+}))
+
+for (const group of ['list', 'workspace']) test('Reopen last closed session preserves manual sidebar order in ' + group, async () => fixture(async (h, directory) => {
+  const { first, last, profile, create, reopen } = await reopenFixture(h, directory)
+  const third = await create(profile)
+  await h.request('desktop:sidebar-view-changed', { group, order: 'manual' })
+  await h.request('desktop:close-tab', first.id)
+  await reopen()
+  const { tabs } = await h.request('desktop:get-state')
+  assert.deepEqual(tabs.map(tab => tab.lastSessionId), [first.lastSessionId, last.lastSessionId, third.lastSessionId])
+  assert.deepEqual(tabs.filter(tab => tab.workspaceProfileId === profile.id).map(tab => tab.lastSessionId),
+    [first.lastSessionId, third.lastSessionId])
 }))
 
 test('Reopen last closed session keeps a conversation that ran before a nonzero exit', async () => fixture(async (h, directory) => {
