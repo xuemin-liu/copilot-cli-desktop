@@ -9,7 +9,7 @@ import { createWorkspaceProfile } from './desktop-config.js'
 import { ProjectSchedules, nextDaily, scheduledArgs, scheduleSessionIds, type ProjectScheduleInput, type ScheduleHost } from './project-schedules.js'
 import { SESSION_CLIS, sessionCliLabel } from './session-cli.js'
 import { scheduledProfile } from './project-schedule-policy.js'
-import { ScheduleDialog } from '../renderer/components/ProjectSchedules.js'
+import { ScheduleDialog, loadScheduleClis } from '../renderer/components/ProjectSchedules.js'
 
 const input: ProjectScheduleInput = { projectId: 'project', cli: 'codex', timing: { kind: 'once', at: 1000 }, text: 'inspect CI' }
 const host: ScheduleHost = { paused: () => false, busy: () => false, launch: async () => 'session', changed: () => {} }
@@ -471,6 +471,23 @@ test('input validation, masking, schedule limits and launch errors', async () =>
   assert.equal(store.list()[0]?.status, 'held')
   assert.doesNotMatch(JSON.stringify(store.list()), /private/)
   store.close()
+})
+
+test('project switch drops delayed CLI availability from the previous environment',async()=>{
+  const ids:string[]=[], accepted:string[]=[]
+  let late!:()=>void
+  const list=async(id:string)=>{
+    ids.push(id)
+    if(id==='windows')await new Promise<void>(resolve=>{late=resolve})
+    return []
+  }
+  const cancel=loadScheduleClis('windows',list,()=>accepted.push('windows'),error=>{throw error})
+  cancel()
+  loadScheduleClis('ubuntu',list,()=>accepted.push('ubuntu'),error=>{throw error})
+  late()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(ids,['windows','ubuntu'])
+  assert.deepEqual(accepted,['ubuntu'])
 })
 
 test('a due WSL schedule passes the exact occurrence once across concurrent ticks and restart',async t=>{

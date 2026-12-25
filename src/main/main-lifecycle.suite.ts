@@ -115,6 +115,7 @@ interface Harness {
   blockSessionStop(tabId:string,work:Promise<void>,started:()=>void):void
   mockOtherCliForQuotaRestart(options: { holdQuotaSetup: Promise<void>; onQuotaSetupEntered: () => void }): void
   mockSwitchClis(): { writes: string[]; ids: string[]; text: string; owned: boolean }
+  releaseLinuxTyping(held:string[], replay?:(text:string)=>void):Promise<void>
   mockFileClipboard(): { writes: number; ignore: boolean; uri: string }
   /** Claude Code and Codex resolve to an inert PTY. `folders` says where a session
    * ran (`claude:<id>` or `codex:<id>`); `codex` records the Codex probe and fork and answers the fork's id. */
@@ -867,6 +868,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             clipboard.read = async () => [{ types: ['text/uri-list'], getType: async () => new Blob([state.uri]) }]
             return state
           },
+          releaseLinuxTyping,
           mockSwitchClis() {
             copilotCapabilities.supportedOptions.push('--model', '--effort')
             for (const cli of OTHER_CLIS) installedForSwitch.add(cli)
@@ -11479,6 +11481,20 @@ async function linuxReviews(h: Harness, directory: string, preset: 'default' | '
   h.setGithubApi(async () => { throw new Error('Windows gh must not be used for WSL rules') })
   return { active, project, asked, answers, github, rules, start, tip, guide }
 }
+
+test('aborted Linux follow-ups offer recovery without replaying typing into a stale paste',async()=>fixture(async h=>{
+  const clipboard=h.mockSwitchClis()
+  const questions=h.answerMessageBoxes(1)
+  await h.releaseLinuxTyping(['my ', '\x1b[200~draft\x1b[201~','\r'])
+  assert.equal(questions.length,1)
+  assert.deepEqual(clipboard.writes,['my draft'])
+  h.answerMessageBoxes(0)
+  await h.releaseLinuxTyping(['private'])
+  assert.deepEqual(clipboard.writes,['my draft'])
+  const delivered:string[]=[]
+  await h.releaseLinuxTyping(['next'],text=>delivered.push(text))
+  assert.deepEqual(delivered,['next'])
+}))
 
 test('a WSL schedule checks the Linux folder twice and launches without a GitHub read',async()=>fixture(async(h,directory)=>{
   const {project,asked,answers,start}=await linuxReviews(h,directory)

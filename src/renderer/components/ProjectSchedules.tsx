@@ -33,12 +33,20 @@ function suggestedTime(): string {
   return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
 }
 
+export function loadScheduleClis(projectId:string, list:(id:string)=>Promise<SessionCliChoice[]>,
+  accept:(choices:SessionCliChoice[])=>void, fail:(error:unknown)=>void) {
+  let active=true
+  if (projectId) void list(projectId).then(choices=>{if(active)accept(choices)},error=>{if(active)fail(error)})
+  return ()=>{active=false}
+}
+
 export function ScheduleDialog({ rows, profiles, activeProfileId, paused, pausedProjects, error, close }: Props & { close(): void }): JSX.Element {
   const dialog = useRef<HTMLDialogElement>(null)
   const projects = profiles.filter(p => !p.general)
   const [projectId, setProject] = useState(projects.find(p => p.id === activeProfileId)?.id ?? projects[0]?.id ?? '')
   const [cli, setCli] = useState<SessionCli>('copilot')
-  const [choices, setChoices] = useState<SessionCliChoice[]>([])
+  const [available, setAvailable] = useState<{projectId:string; choices:SessionCliChoice[]}>()
+  const choices = available?.projectId === projectId ? available.choices : []
   const [kind, setKind] = useState<ProjectScheduleInput['timing']['kind']>('once')
   const [when, setWhen] = useState(suggestedTime)
   const [time, setTime] = useState('09:00')
@@ -56,8 +64,11 @@ export function ScheduleDialog({ rows, profiles, activeProfileId, paused, paused
     return () => element.close()
   }, [])
   useEffect(() => {
-    void window.copilotDesktop.listSessionClis().then(setChoices, e => setFailure(errorMessage(e)))
-  }, [])
+    setFailure('')
+    setAvailable(undefined)
+    return loadScheduleClis(projectId, id => window.copilotDesktop.listSessionClis(id),
+      choices => setAvailable({projectId, choices}), e => setFailure(errorMessage(e)))
+  }, [projectId])
 
   async function execute(work: () => Promise<void>) {
     setPending(true)
@@ -105,7 +116,7 @@ export function ScheduleDialog({ rows, profiles, activeProfileId, paused, paused
       {blocked(projectId) && <p>Automatic work is paused. Resume it under Automation to run schedules.</p>}
       <div className="input-dialog-actions">
         {rows.length > 0 && <button type="button" onClick={() => setCreating(false)}>Cancel</button>}
-        <button type="submit" className="primary-button" disabled={!project || !!error || pending || !text.trim() || !!choices.find(c => c.cli === cli)?.error}>Create schedule</button>
+        <button type="submit" className="primary-button" disabled={!project || !!error || pending || !text.trim() || !choices.some(c => c.cli === cli && !c.error)}>Create schedule</button>
       </div>
     </form> : <button type="button" className="primary-button" onClick={() => setCreating(true)}>New schedule</button>}
     {[...rows].sort((a, b) => (a.next ?? Infinity) - (b.next ?? Infinity)).map(row => <article key={row.id}>

@@ -53,13 +53,15 @@ test('task ownership survives restart and rejects the same conversation in a dif
   assert.equal(tasks.active('conversation')?.projectId,'first')
 })
 
-test('Linux review grants reserve revisions and reconcile a lost POST response after restart',async t=>{
+test('Linux reviews reconcile lost posts, superseded revisions and interrupted seats across restart',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'linux-review-'))
   const tasks=new WorkflowStore(join(dir,'tasks.sqlite'))
   const file=join(dir,'jobs.sqlite')
   const repo={full_name:repository}
   let head='a'.repeat(40),base='b'.repeat(40),running=true,posts=0,opens=0,closes=0,allowed=true
   let loseReply=true
+  let pushDuringReview=false
+  let onTurn:(()=>void)|undefined, denyPost=false, disconnected=false
   const items:object[]=[]
   const client={close(){},async call(req:WslRequest,before?:()=>void,authorize?:()=>Promise<boolean>){
     before?.()
@@ -70,9 +72,20 @@ test('Linux review grants reserve revisions and reconcile a lost POST response a
         snapshot:{head,base,items,actorId:7,open:true,merged:false,sameRepo:true,
           pull:{headRepo:repository,baseRepo:repository,headRef:'topic',baseRef:'main',number:1}}}
       case 'reviewer-open': opens++;return '/tmp/copilot-local-review-ABC123'
-      case 'reviewer-turn':return JSON.stringify({verdict:'findings',summary:'Check input',findings:['Blocking: missing validation'],followUps:[]})
-      case 'reviewer-close':closes++;return null
+      case 'reviewer-turn':
+        onTurn?.()
+        if(pushDuringReview){head='f'.repeat(40);pushDuringReview=false}
+        return JSON.stringify({verdict:'findings',summary:'Check input',findings:['Blocking: missing validation'],followUps:[]})
+      case 'reviewer-close':
+        if(disconnected)throw new Error('Worker closed')
+        closes++
+        return null
       case 'pull-publish':{
+        if (denyPost) {
+          allowed=false
+          assert.equal(await authorize!(),false)
+          throw new Error('Publication refused')
+        }
         assert.ok(await authorize!())
         posts++
         items.push({id:posts,kind:'issue',body:req.body,userId:'7'})
@@ -86,7 +99,8 @@ test('Linux review grants reserve revisions and reconcile a lost POST response a
     tasks,allowed:()=>allowed,capacity:()=>true,confirm:async()=>false,changed(){},
     project:async()=>{
       if (!running) throw new Error('stopped')
-      return {workspace:wslKey(location),settings:'one',reviewers:[{cli:'codex',id:'review'}],client:()=>client,reviewer:()=>client}
+      disconnected=false
+      return {workspace:wslKey(location),settings:'one',reviewers:[{cli:'codex',id:'review'}],client:()=>client,reviewer:()=>({call:client.call,close(){disconnected=true}})}
     },
     source:async()=>({owner:identity,api:async path=>path==='user'?{id:7}:
       {state:'open',number:1,user:{id:7},head:{sha:head,ref:'topic',repo},base:{sha:base,ref:'main',repo}}}),
@@ -118,8 +132,55 @@ test('Linux review grants reserve revisions and reconcile a lost POST response a
   base='d'.repeat(40)
   await jobs.tick()
   assert.equal(posts,3)
-  tasks.finish(tasks.list()[0]!.id,'cancelled')
+  pushDuringReview=true
   head='e'.repeat(40)
   await jobs.tick()
-  assert.equal(opens,3)
+  assert.equal(posts,3,'superseded review is not posted')
+  assert.equal(closes,4)
+  jobs.close()
+  jobs=new LinuxReviewJobs(file,host)
+  loseReply=true
+  await jobs.tick()
+  assert.equal(opens,5,'a new revision after a mid-review push is reviewed once')
+  assert.equal(posts,4)
+  const task=tasks.list()[0]!.id
+  tasks.finish(task,'cancelled')
+  jobs.cancel(task)
+  jobs.close()
+  jobs=new LinuxReviewJobs(file,host)
+  head='1'.repeat(40)
+  assert.equal(jobs.has(repository,1),true)
+  await jobs.tick()
+  await jobs.tick()
+  assert.equal(opens,5)
+  assert.equal(posts,4)
+  assert.equal(jobs.has(repository,1),false,'verified receipt releases the cancelled reservation')
+  for(const [index,stop] of (['end','pause','quit','deny'] as const).entries()){
+    head=String(index+2).repeat(40)
+    const active=()=>tasks.list().find(t=>tasks.active(t.sessionId)?.id===t.id)!
+    onTurn=()=>{
+      if(stop==='end'){
+        const id=active().id
+        tasks.finish(id,'cancelled')
+        jobs.cancel(id)
+      }else if(stop==='pause')jobs.interrupt()
+      else if(stop==='quit')jobs.close()
+    }
+    denyPost=stop==='deny'
+    await jobs.start('project',url)
+    await new Promise(resolve=>setImmediate(resolve))
+    if(stop==='quit')jobs=new LinuxReviewJobs(file,host)
+    if(stop!=='end'){
+      const id=active().id
+      tasks.finish(id,'cancelled')
+      jobs.cancel(id)
+    }
+    allowed=true
+    jobs.close()
+    jobs=new LinuxReviewJobs(file,host)
+    await jobs.tick()
+    assert.equal(jobs.has(repository,1),false,stop)
+    assert.equal(posts,4)
+  }
+  assert.equal(opens,9)
 })

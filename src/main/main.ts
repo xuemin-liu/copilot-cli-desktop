@@ -2334,6 +2334,27 @@ async function watchLinuxPrompt(id:string,session:PtySession,receipt:string,offs
   if (automaticTurns.get(id)===run) endAutomatic(id,false)
 }
 
+/** Held keystrokes belong to the person. Never append them to an unsubmitted paste or a new session. */
+async function releaseLinuxTyping(held:string[], replay?: (input:string)=>void) {
+  if (replay) {
+    for (const input of held) replay(input)
+    return
+  }
+  workflowNotice='The Linux follow-up stopped. Inspect and clear any unsent automatic prompt before continuing.'
+  broadcastState()
+  // Offer plain text only, without terminal commands, navigation sequences or a trailing submission.
+  const text=held.join('').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,'').replace(/\r\n?/g,'\n')
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g,'').replace(/\n+$/,'')
+  if (!text) return
+  const options:Electron.MessageBoxOptions={
+    type:'question',title:'Recover unsent typing',message:'Copy your unsent typing to the clipboard?',
+    detail:'The Linux follow-up stopped before your typing could be delivered. Clear any automatic prompt and check the copied text before submitting it. Editing keys are omitted.',
+    buttons:['Discard typing','Copy text'],defaultId:1,cancelId:0,noLink:true,
+  }
+  const result=mainWindow && !mainWindow.isDestroyed() ? await dialog.showMessageBox(mainWindow,options) : await dialog.showMessageBox(options)
+  if (result.response===1) clipboard.writeText(text)
+}
+
 async function sendLinuxFollowup(controller:WorkflowFollowups,delivery:{id:string;text:string},grant:FollowupGrant,
   pr:import('./workflow-github.js').GithubSnapshot,tab:DesktopSessionTab,session:PtySession):Promise<'sent'|'busy'> {
   const id=tab.id, draft=promptDrafts.get(id), journal=deliveryJournal, store=workflows()
@@ -2352,6 +2373,7 @@ async function sendLinuxFollowup(controller:WorkflowFollowups,delivery:{id:strin
   const paste=taskPasteSequence(delivery.text)
   if (!journal.begin(delivery.id,current)) return 'busy'
   const held:string[]=[]
+  let submitted=false
   heldInput.set(id,held)
   const timer=setTimeout(()=>interruptAutomatic(grant),automaticTurnLimit(grant))
   timer.unref()
@@ -2368,6 +2390,7 @@ async function sendLinuxFollowup(controller:WorkflowFollowups,delivery:{id:strin
       || session.idleCopilotPrompt!=='draft' || sessionDialogMayBeOpen(id) || !session.acceptsInput)
       throw new Error('Linux prompt changed before submission.')
     session.write('\r')
+    submitted=true
     draft.note('\r')
     draft.commandOpensNoDialog()
     void watchLinuxPrompt(id,session,delivery.id,proof.offset,proof.owner)
@@ -2376,11 +2399,11 @@ async function sendLinuxFollowup(controller:WorkflowFollowups,delivery:{id:strin
     if (automaticTurns.get(id)?.deliveryId===delivery.id) endAutomatic(id,false)
     throw error
   } finally {
-    if (heldInput.get(id)===held) {
-      heldInput.delete(id)
-      if (linuxTabProfile(tab,session) && automaticTurns.get(id)?.deliveryId===delivery.id)
-        for (const input of held) { draft.note(input);session.write(input) }
-    }
+    const owned=heldInput.get(id)===held
+    if (owned) heldInput.delete(id)
+    const replay=owned && submitted && linuxTabProfile(tab,session) && automaticTurns.get(id)?.deliveryId===delivery.id
+    if (held.length || !submitted) void releaseLinuxTyping(held,replay ? input=>{draft.note(input);session.write(input)} : undefined)
+      .catch(()=>{ workflowNotice='Could not copy the unsent typing. Check the Linux prompt.';broadcastState() })
   }
 }
 

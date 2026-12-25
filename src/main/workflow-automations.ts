@@ -16,6 +16,9 @@ export class AutomationLaunchRefused extends Error {
 }
 /** Refused because what the rule was about to work on is gone. It is refunded like any refusal, and never tried again. */
 export class AutomationSourceClosed extends AutomationLaunchRefused {}
+class InvestigationEdited extends AutomationLaunchRefused {
+  constructor(readonly latest:AutomationEvent){super('The issue changed. Review its updated text before starting.')}
+}
 
 const EXHAUSTED_NOTICE='Review this previously exhausted rule before enabling Automatic again.'
 export interface AutomationRule {owner?:string;held?:boolean;upgradeCutoff?:number;exhaustedOnUpgrade?:true;dailyLimit:DailyLimit;capacity?:ProjectCapacity;delivery?:IssueDelivery;pullReview?:PullReview;id:string;revision:string;projectId:string;scopeKey:string;repository:string;template:AutomationTemplate;actors:AutomationActor[];mode:'off'|'preview'|'automatic';seen:Record<string,string>;activatedAt:number;health:string;launches:number;day:number;dayLaunches:number}
@@ -405,7 +408,13 @@ export class WorkflowAutomations {
         this.savePreview({...preview,state:'launching'})
       },async()=>{
         const latest=(await this.read(rule,manual).catch(()=>{throw new AutomationLaunchRefused('GitHub could not be read')})).find(current)
-        if(!latest||starting.closed||(!rule.pullReview&&(latest.head!==event.head||latest.branch!==event.branch))||(!rule.delivery&&!rule.pullReview&&investigationDigest(latest)!==investigationDigest(event)))throw new AutomationSourceClosed('The pull request was closed while Desktop checked the project')
+        if(!latest||starting.closed)throw new AutomationSourceClosed(rule.pullReview
+          ? 'The pull request was closed while Desktop checked the project'
+          : 'The source is no longer available for this rule')
+        if(rule.template==='assigned-issue'&&!rule.delivery&&investigationDigest(latest)!==investigationDigest(event))
+          throw new InvestigationEdited(latest)
+        if(!rule.pullReview&&(latest.head!==event.head||latest.branch!==event.branch))
+          throw new AutomationLaunchRefused('The default branch changed. Check the updated checkout before retrying.')
         if(latest.draft)throw new AutomationLaunchRefused('The pull request became a draft while Desktop checked the project')
       })
       if(!this.stopped)this.savePreview({...preview,...receipt,state:'started'})
@@ -420,9 +429,15 @@ export class WorkflowAutomations {
           this.db.prepare('DELETE FROM owners WHERE source=? AND preview=?').run(preview.key,preview.id)
           const current=this.rules().find(r=>r.id===rule.id)
           if(!current)throw new Error('Launch rule is missing')
-          this.writeRule({...current,launches:Math.max(0,current.launches-1),dayLaunches:current.day===day?Math.max(0,current.dayLaunches-1):current.dayLaunches})
-          const {worktreeName:_unused,needsPerson:_earlier,...rest}=preview,closed=starting.closed||error instanceof AutomationSourceClosed
+          const refunded={...current,launches:Math.max(0,current.launches-1),dayLaunches:current.day===day?Math.max(0,current.dayLaunches-1):current.dayLaunches}
+          this.writeRule(refunded)
+          const {worktreeName:_unused,needsPerson:_earlier,...rest}=preview
+          const closed=starting.closed||error instanceof AutomationSourceClosed||error instanceof InvestigationEdited
           this.writePreview({...rest,state:closed?'stale':'preview',refusal:clean(error.message,300),...(rule.pullReview&&error.needsPerson?{needsPerson:error.needsPerson}:{})})
+          if(error instanceof InvestigationEdited && current.revision===rule.revision && current.mode!=='off'){
+            if(this.historyCapacity(rule.projectId,preview.id)())this.writePreview(this.makePreview(rule,error.latest,'changed'))
+            else this.writeRule({...refunded,health:'history limit'})
+          }
           this.db.exec('COMMIT')
           if(closed)this.nextLaunch.delete(preview.id)
           else this.nextLaunch.set(preview.id,this.now()+120000)

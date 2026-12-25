@@ -75,6 +75,47 @@ test('Linux baseline failure holds only its rule and does not replay paused even
   assert.equal(h.launches(),1)
 }))
 
+test('a new default branch commit during issue preflight retries the assignment at its new head',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  h.assign();await h.store.tick()
+  const id=h.store.previews()[0]!.id
+  const launch=h.host.launch,api=h.host.api
+  let moved=false
+  h.host.api=async(path,paged)=>moved&&path.endsWith('/commits/main')?{sha:'b'.repeat(40)}:api(path,paged)
+  h.host.launch=async(...args)=>{
+    moved=true
+    await args[4]()
+    assert.equal(args[1].head,'b'.repeat(40))
+    return launch(...args)
+  }
+  await h.store.startPreview(id)
+  h.reopen();h.advance()
+  assert.equal(h.store.previews()[0]!.state,'preview')
+  await h.store.startPreview(id)
+  assert.equal(h.launches(),1)
+}))
+
+test('an edit during Linux preflight refunds the claim and leaves a manual replacement across restart',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  h.assign();await h.store.tick()
+  const original=h.store.previews()[0]!
+  const launch=h.host.launch
+  h.host.launch=async(...args)=>{
+    h.issue.body='New text during preflight'
+    await args[4]()
+    return launch(...args)
+  }
+  await h.store.startPreview(original.id)
+  h.reopen();await h.store.tick()
+  assert.equal(h.launches(),0)
+  assert.equal(h.store.rules()[0]!.launches,0)
+  const edited=h.store.previews().find(p=>p.state==='preview')!
+  assert.equal(edited.reviewRequired,'changed')
+  assert.match(edited.summary,/New text during preflight/)
+  await h.store.startPreview(edited.id)
+  assert.equal(h.launches(),1)
+}))
+
 test('edited issue text replaces the selected preview atomically and only the latest ID can start',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
   h.assign();await h.store.tick()

@@ -45,6 +45,8 @@ interface Host {
   changed():void
 }
 
+class SupersededReview extends Error {}
+
 function keyOf(checked:PullCheck) {
   const {head,base,items,actorId}=checked.snapshot
   const replies=items.filter(item=>String(item.userId)===String(actorId) && typeof item.body==='string' && isMarked(item.body,DEFAULT_PR_MARKER))
@@ -62,6 +64,9 @@ export class LinuxReviewJobs {
   constructor(path:string,private readonly host:Host) {
     this.db=new DatabaseSync(path)
     this.db.exec('CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    // A disconnected worker may already have removed this path. Keep the ownership record
+    // separate from the PR grant. Never ask Windows to inspect, reuse or delete Linux paths.
+    this.db.exec('CREATE TABLE IF NOT EXISTS interrupted (session TEXT PRIMARY KEY, workspace TEXT, identity TEXT, path TEXT)')
   }
   private list():Job[] {
     if (this.closed) return []
@@ -80,7 +85,8 @@ export class LinuxReviewJobs {
     this.host.changed()
   }
   has(repository:string,number:number) {
-    return this.list().some(job=>job.id===repository.toLowerCase()+'/'+number && (this.active(job)||!!job.path||!!job.pending||job.state==='running'))
+    const id=repository.toLowerCase()+'/'+number
+    return this.running.has(id) || this.list().some(job=>job.id===id && (this.active(job)||!!job.pending))
   }
   count() {return this.list().filter(job=>this.active(job)).length}
   slots(project?:string) {return [...this.running.entries()].filter(([,v])=>!project||v.project===project).map(([id])=>id)}
@@ -115,6 +121,8 @@ export class LinuxReviewJobs {
     const key=keyOf(checked)
     if (previous?.history.includes(key)) throw new Error('This revision already has a Linux review claim. Check Tasks and the PR.')
     const session=randomUUID()
+    if (previous?.path) this.db.prepare('INSERT OR IGNORE INTO interrupted VALUES (?,?,?,?)')
+      .run(previous.session,previous.workspace,previous.identity,previous.path)
     const task=this.host.tasks.submitted(session,project,'Linux review of '+repository+' #'+number,
       {repositoryPath:target.workspace,pullUrl:url,origin:'automation'})
     const job:Job={id,project,session,task:task.id,workspace:target.workspace,settings:target.settings,owner:source.owner,
@@ -127,11 +135,13 @@ export class LinuxReviewJobs {
     await Promise.all(this.list().map(job=>this.poll(job)))
   }
   private async poll(job:Job) {
-    if (this.polling.has(job.id) || job.state==='held' || !this.active(job)) return
+    // End tracking revokes permission to work, but an outstanding receipt still needs a read-only check.
+    const receiptOnly = !this.active(job) && !!job.pending
+    if (this.polling.has(job.id) || job.state==='held' || (!receiptOnly && !this.active(job))) return
     this.polling.add(job.id)
     let stopped=false
     let worker:ReturnType<Project['reviewer']>|undefined
-    const current=()=>!stopped && this.active(job) && this.host.allowed(job.project,job.workspace,job.settings)
+    const current=()=>!stopped && (receiptOnly ? !this.closed : this.active(job)) && this.host.allowed(job.project,job.workspace,job.settings)
     const guard=()=>{if(!current()) throw new Error('Review paused or changed.')}
     try {
       if (!current()) return
@@ -159,8 +169,9 @@ export class LinuxReviewJobs {
       const read=async()=>{
         guard()
         const revision=await readTieredRevision(source.api,job.url)
-        if (!revision || revision.head!==pull.head || revision.base!==pull.base || revision.headRef!==job.refs.head || revision.baseRef!==job.refs.base)
+        if (!revision || revision.headRef!==job.refs.head || revision.baseRef!==job.refs.base)
           throw new Error('PR changed.')
+        if (revision.head!==pull.head || revision.base!==pull.base) throw new SupersededReview()
         const check=await target.client().call({op:'pull-check',pull,inspect:true},guard)
         guard()
         if (!check.inspection || !validLinuxPull(pull,check) || String(check.snapshot.actorId)!==job.actor) throw new Error('Linux identity changed.')
@@ -172,8 +183,9 @@ export class LinuxReviewJobs {
         const found=first.snapshot.items.filter(item=>item.kind==='issue' && item.body===pending.body && String(item.userId)===job.actor)
         if (found.length!==1) throw new Error('Unknown publication outcome.')
         delete job.pending
-        job.state='watching'
+        job.state=receiptOnly ? 'ended' : 'watching'
         this.save(job)
+        if (receiptOnly) { this.host.changed(); return }
       }
       const key=keyOf(first)
       if (job.history.includes(key)) {
@@ -232,19 +244,28 @@ export class LinuxReviewJobs {
       }
       await fresh()
       guard()
-      job.pending={body,pull,key}
-      job.state='publishing'
-      this.save(job)
-      const remote=await target.client().call({op:'pull-publish',pull,actor:job.actor,body},guard,async()=>current())
+      const remote=await target.client().call({op:'pull-publish',pull,actor:job.actor,body},guard,async()=>{
+        if (!current() || job.pending) return false
+        // Persist before granting the single write. A refusal before this point cannot have posted.
+        job.pending={body,pull,key}
+        job.state='publishing'
+        this.save(job)
+        return true
+      })
       if (!exactLinuxPost((await read()).snapshot,remote,body)) throw new Error('Unverified publication.')
       delete job.pending
       job.state='watching'
       this.save(job)
       this.note(job,'Review posted. Watching for updates and marked replies.','ready')
-    } catch {
+    } catch(error) {
       if (this.closed) return
       if (job.pending) this.note(job,'Publication uncertain. Check the PR. Desktop will reconcile without posting again.','needs-input')
-      else if (job.state==='running') {
+      else if (error instanceof SupersededReview && !job.path && job.state==='running') {
+        // Keep the claim on the old revision. A new head must pass the entire preflight again.
+        job.state='watching'
+        this.save(job)
+        this.note(job,'PR updated during review. Waiting to check the new revision.')
+      } else if (job.state==='running') {
         job.state='held'
         this.save(job)
         this.note(job,'Review stopped after the claim. Check Linux reviewers and the PR. '+(job.path??''),'needs-input')
