@@ -46,6 +46,7 @@ interface Host {
   budget?:GithubPollBudget
   source:OpenSource
   project(id:string):Promise<Project>
+  paused(id:string):boolean
   allowed(id:string,workspace:string,settings?:string):boolean
   capacity(id:string,repository:string,number:number):boolean
   confirm(project:string,url:string,body:string,current:()=>boolean):Promise<boolean>
@@ -118,7 +119,7 @@ export class LinuxReviewJobs {
     if (!result.check) throw new Error('Check Linux GitHub access and fetch both PR branches.')
     return result.check
   }
-  /** Only defer a verified pre-claim wait for capacity or GitHub cooldown.
+  /** A pause, capacity wait or GitHub cooldown before the claim can safely defer the start.
    * Other failures need a durable task because discovery already recorded the PR. */
   async startQueued(project:string,url:string,owner:string,workspace:string,current:()=>boolean) {
     if (!current()) return
@@ -157,11 +158,17 @@ export class LinuxReviewJobs {
     if (!revision || !source.owner || !target.reviewers.length) throw new Error('Choose your own open same-repository PR and configure Linux reviewers.')
     const refs={head:revision.headRef,base:revision.baseRef}
     const pull={url,head:revision.head,base:revision.base,refs}
+    const checkRequest=()=>{
+      if (!current()) throw new Error('Linux review request changed.')
+      // Pause keeps the queue revision valid. Return this unclaimed PR to the queue for resume.
+      if (this.host.paused(project)) throw new ReviewCapacityBusy('Automatic work is paused.')
+    }
     const checked=await this.check(target,pull)
-    if (!current()) throw new Error('Linux review request changed.')
+    checkRequest()
     const me=await source.api('user') as {id:number}
+    checkRequest()
     if (this.closed || !validLinuxPull(pull,checked) || !checked.inspection || String(me.id)!==String(checked.snapshot.actorId)
-      || !current() || !this.host.allowed(project,target.workspace,target.settings)
+      || !this.host.allowed(project,target.workspace,target.settings)
       || this.has(repository,number))
       throw new Error('Check GitHub identity, Linux reviewer capacity, existing reservations and automatic work.')
     if (!this.host.capacity(project,repository,number)) throw new ReviewCapacityBusy('Waiting for Linux reviewer capacity.')

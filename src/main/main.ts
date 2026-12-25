@@ -2910,7 +2910,7 @@ function openLinuxReviews() {
   if (!tasks) throw new Error('Task storage is unavailable.')
   const profile=(id:string)=>desktopConfig.profiles.find(p=>p.id===id)
   const jobs=new LinuxReviewJobs(join(app.getPath('userData'),'linux-reviews.sqlite'),{
-    tasks,budget:githubPollBudget,source:projectSource,changed:()=>broadcastState(),
+    tasks,budget:githubPollBudget,source:projectSource,paused:workflowsPaused,changed:()=>broadcastState(),
     async project(id) {
       const p=profile(id)
       if (!p?.wsl || !await distributionRunning(p.wsl)) throw new Error('Start the original WSL distribution before reviewing.')

@@ -91,7 +91,7 @@ test('a Linux queue waits for capacity, then persists a refused inspection witho
     throw new Error('Fetch the missing branch')
   }} as unknown as WslClient
   const host:ConstructorParameters<typeof LinuxReviewJobs>[1]={
-    budget,get tasks(){return tasks}, allowed:()=>true,capacity:()=>true,confirm:async()=>false,changed(){},
+    budget,get tasks(){return tasks}, paused:()=>false,allowed:()=>true,capacity:()=>true,confirm:async()=>false,changed(){},
     project:async()=>({workspace:wslKey(location),settings:'one',reviewers:[{cli:'codex',id:'review'}],client:()=>client,
       reviewer:()=>{throw new Error('No launch expected')}}),
     source:async()=>({owner:identity,api:async path=>path==='user'?{id:7}:
@@ -149,7 +149,7 @@ for (const restart of [false,true]) test('stopping Linux discovery during inspec
         pull:{headRepo:repository,baseRepo:repository,headRef:'topic',baseRef:'main',number:1}}}}
   }} as unknown as WslClient
   const jobs=new LinuxReviewJobs(join(dir,'jobs.sqlite'),{
-    tasks,allowed:()=>true,capacity:()=>true,confirm:async()=>false,changed(){},
+    tasks,paused:()=>false,allowed:()=>true,capacity:()=>true,confirm:async()=>false,changed(){},
     project:async()=>({workspace:wslKey(location),settings:'one',reviewers:[{cli:'codex',id:'review'}],client:()=>client,
       reviewer:()=>{opens++;throw new Error('Unexpected launch')}}),
     source:async()=>({owner:identity,api:async path=>path==='user'?{id:7}:
@@ -169,6 +169,76 @@ for (const restart of [false,true]) test('stopping Linux discovery during inspec
   assert.equal(opens,0)
   assert.equal(jobs.count(),0)
   assert.equal(tasks.list().length,0)
+})
+
+for (const pauseAt of ['inspection','account check']) test('a paused Linux review survives a queue reload and starts once after resume, pause during '+pauseAt,async t=>{
+  const expected=pauseAt==='account check'
+  const dir=await mkdtemp(join(tmpdir(),'linux-pause-'))
+  const tasks=new WorkflowStore(join(dir,'tasks.sqlite'))
+  const repo={full_name:repository},head='a'.repeat(40),base='b'.repeat(40)
+  let listed=false,paused=false,inspections=0,opens=0,turns=0
+  let pauseOnAccountCheck=expected
+  const client={async call(req:WslRequest){
+    switch(req.op){
+      case 'workflow-pull-check':
+        if (++inspections===1 && !expected) paused=true
+        return {calls:5,rateLimited:false,check:{
+          inspection:{complete:true,modifiedAgentConfigs:[]},
+          pin:{identity,repository:'https://github.com/'+repository,head,base},
+          snapshot:{head,base,items:[],actorId:7,open:true,merged:false,sameRepo:true,
+            pull:{headRepo:repository,baseRepo:repository,headRef:'topic',baseRef:'main',number:1}}}}
+      case 'reviewer-open': opens++;return '/tmp/copilot-local-review-ABC123'
+      case 'reviewer-turn': turns++;return JSON.stringify({verdict:'approved',summary:'Looks good',findings:[],followUps:[]})
+      case 'reviewer-close': return null
+      default: throw new Error('Unexpected request')
+    }
+  },close(){}} as unknown as WslClient
+  const host={
+    tasks,paused:()=>paused,allowed:()=>!paused,capacity:()=>!paused,confirm:async()=>false,changed(){},
+    project:async()=>({workspace:wslKey(location),settings:'one',reviewers:[{cli:'codex' as const,id:'review'}],client:()=>client,reviewer:()=>client}),
+    source:async()=>({owner:identity,api:async(path:string)=>{
+      if (path==='user') {
+        if (pauseOnAccountCheck && inspections===1) {
+          pauseOnAccountCheck=false
+          paused=true
+        }
+        return {id:7}
+      }
+      return {state:'open',number:1,user:{id:7},head:{sha:head,ref:'topic',repo},base:{sha:base,ref:'main',repo}}
+    }}),
+  }
+  const jobs=new LinuxReviewJobs(join(dir,'jobs.sqlite'),host)
+  t.after(async()=>{jobs.close();tasks.close();await rm(dir,{recursive:true,force:true})})
+  const queue=()=>new PrReviewQueue(join(dir,'queue.json'),{
+    paused:host.paused,
+    candidates:async()=>({repository,owner:identity,pulls:listed?[{url,author:'me',title:'PR',number:1,reason:null,createdAt:Date.now()}]:[]}),
+    start:(url,id,owner,current)=>jobs.startQueued(id,url,owner!,wslKey(location),current)
+  })
+  const initial=queue()
+  await initial.enable('project')
+  if (expected) await initial.expect('project',repository,1)
+  listed=true
+  await initial.tick()
+  assert.equal(paused,true)
+  assert.equal(tasks.list().length,0)
+  assert.equal(jobs.count(),0)
+  const restored=queue()
+  await restored.tick()
+  assert.deepEqual(restored.views().project?.seen,[])
+  assert.equal(restored.views().project?.expected.length,expected?1:0)
+  assert.equal(restored.discoveryError('project'),null)
+  assert.equal(inspections,1)
+  assert.equal(opens,0)
+  paused=false
+  await restored.tick()
+  await new Promise(resolve=>setImmediate(resolve))
+  await queue().tick()
+  await jobs.tick()
+  assert.equal(tasks.list().length,1)
+  assert.equal(opens,1)
+  assert.equal(turns,1)
+  assert.deepEqual(restored.views().project?.seen,[1])
+  assert.equal(restored.views().project?.expected.length,0)
 })
 
 for (const pause of [false,true]) test('unpublished clean Linux reviews keep watching across restart, paused='+pause,async t=>{
@@ -192,7 +262,7 @@ for (const pause of [false,true]) test('unpublished clean Linux reviews keep wat
     }
   },close(){}} as unknown as WslClient
   const host:ConstructorParameters<typeof LinuxReviewJobs>[1]={
-    tasks,allowed:()=>allowed,capacity:()=>true,changed(){},
+    tasks,paused:()=>false,allowed:()=>allowed,capacity:()=>true,changed(){},
     confirm:async()=>{
       questions++
       if (pause && questions===1) {allowed=false;jobs.interrupt('project')}
@@ -288,7 +358,7 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
     }
   }} as unknown as WslClient
   const host:ConstructorParameters<typeof LinuxReviewJobs>[1]={
-    tasks,budget,allowed:(_id,_workspace,expected)=>allowed && (!expected || expected===settings),capacity:()=>true,confirm:async()=>false,changed(){},
+    tasks,budget,paused:()=>false,allowed:(_id,_workspace,expected)=>allowed && (!expected || expected===settings),capacity:()=>true,confirm:async()=>false,changed(){},
     project:async()=>{
       if (!running || retargeted) throw new Error('stopped')
       disconnected=false

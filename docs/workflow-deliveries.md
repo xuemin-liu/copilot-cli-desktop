@@ -14,6 +14,7 @@ until the person inspects the session and chooses Send again or Discard handoff.
 cannot make those choices. Queued work retains its identity, and the same source/revision/scope/session tuple cannot
 create another delivery. A scope cancellation removes only queued work; interrupting an already running worker is
 the caller's responsibility. An explicit retry still needs current authorization before it can begin.
+For an expired WSL follow-up enrollment, see [how to recover a stranded handoff](workflow-followups.md#wsl-projects).
 
 Use one host owner for this database. SQLite transactions and a uniqueness constraint enforce one unresolved
 submission per session. All text is normalized and credential-redacted before it reaches disk; invalid persisted

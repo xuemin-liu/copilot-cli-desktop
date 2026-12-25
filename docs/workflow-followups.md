@@ -2,7 +2,11 @@
 
 ## WSL projects
 
-Open the project and sign in to GitHub CLI in its distribution. Use a writable Copilot 1.0.105 conversation on the clean PR branch and track it in Tasks. Enrollment is tied to the distribution, checkout, session and account. Re-enroll after changing the process or account. Leave an empty prompt for automatic delivery. Resolve uncertain handoffs in Tasks after checking the session.
+Open the project and sign in to GitHub CLI in its distribution. Use a writable Copilot 1.0.105 conversation on the clean PR branch and track it in Tasks. Enrollment is tied to the distribution, checkout, session and account. Re-enroll after changing the process or account. Leave an empty prompt for automatic delivery.
+
+**Known limitation after a WSL session relaunch.** In **Handoffs**, **Send again** can still appear for an uncertain GitHub follow-up after the original enrollment has expired. Choosing it leaves the batch queued under the old enrollment. Re-enrolling does not transfer the queued batch.
+
+Check the linked conversation and PR first. If the original session and enrollment are still active, use **Send again** only if the work has not already run. If the session was relaunched or the enrollment was replaced, finish any missing work manually and choose **Discard handoff**. If you already retried, choose **Discard queued handoff** to clear the stranded batch.
 
 Ask Copilot to review a named PR, fix PR feedback, or review new PRs. Confirm the action in Desktop. The Linux helper uses `pr-start` without arguments in the original chat. Use Settings to choose a project review tier. Tiered reviews share the diff and relevant code with the configured Linux providers and show advisory results in Tasks.
 
@@ -42,8 +46,8 @@ Re-enrollment requires the person and creates a new ID and source baseline. Comp
 ending tracking alone does not stop unrelated CLI work. Closed PRs disable their grant on the next observation.
 
 The journal commits intent before typing. A live desktop turn ending in the same bound session answers that delivery;
-this is activity evidence, not task success. After restart, submitting/submitted entries become uncertain. Use Handoffs
-to inspect the session and choose Send again or Discard; there is no automatic resend of possibly executed input.
+this is activity evidence, not task success. After restart, submitting/submitted entries become uncertain. Inspect the
+session before retrying or discarding a handoff. For Linux sessions, see [WSL recovery](#wsl-projects).
 Keep Desktop and the linked CLI session running. Tray operation works; quitting stops polling.
 
 Workflow-owned prompt copies are cleaned, bounded and redacted before journal persistence. Raw GitHub bodies are not
