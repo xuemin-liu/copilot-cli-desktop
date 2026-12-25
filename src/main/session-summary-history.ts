@@ -7,7 +7,7 @@ import { redactDiagnosticText } from './desktop-diagnostics.js'
 import { normalizeSessionSummary } from './desktop-session-catalog.js'
 import { antigravitySteps, transcriptPath } from './session-transcript.js'
 import { visitSessionHistoryLines } from './session-history.js'
-import { SWITCH_CONTEXT_PREFIX, TRANSFER_GAP, transferPreamble } from './session-transfer-format.js'
+import { SWITCH_CONTEXT_PREFIX, TRANSFER_END, TRANSFER_GAP, transferPreamble } from './session-transfer-format.js'
 import { messageOf, nestedCopilotRecord } from './session-transfer.js'
 import { localSessionTitle } from './session-title.js'
 import { MAX_SESSION_SUMMARY } from './session-name.js'
@@ -75,24 +75,27 @@ function localExcerpt(raw: string): string {
     .replace(/(?<![\w+/-])[A-Fa-f\d]{40,}(?![\w+/-])|(?<![\w+/-])[A-Za-z\d+/_-]{48,}={0,2}(?![\w+/-])/g, '[REDACTED]'))
 }
 
+const transferPrefixes = [transferPreamble(false), transferPreamble(true)]
+
 /** Desktop wraps pasted history and agent switches in instructions.
  * Strip those before whitespace folding or truncation obscures the boundary. */
 function titleRequest(raw: string): string {
   const text = raw.trimStart()
   if (text.startsWith(SWITCH_CONTEXT_PREFIX)) return ''
-  for (const partial of [false, true]) {
-    const prefix = transferPreamble(partial)
-    if (!text.startsWith(prefix)) continue
-    const body = text.slice(prefix.length).trimStart().replace(/\r\n?/g, '\n').replaceAll(TRANSFER_GAP, '\n\n')
-    if (!/^(?:User|Assistant|System)\n/.test(body)) return body.startsWith(SWITCH_CONTEXT_PREFIX) ? '' : body
-    for (const block of body.split(/\n\n(?=(?:User|Assistant|System)\n)/)) {
-      if (!block.startsWith('User\n')) continue
-      const task = block.slice(5).trimStart()
-      if (!task.startsWith(SWITCH_CONTEXT_PREFIX) && localSessionTitle(localExcerpt(task))) return task
-    }
-    return ''
+  const prefix = transferPrefixes.find(p => text.startsWith(p))
+  if (!prefix) return text
+  // An import can itself contain pasted history. Each end marker returns to the
+  // user's own input, even when the last quoted speaker was the assistant.
+  const body = text.slice(prefix.length).trimStart().replace(/\r\n?/g, '\n')
+    .replaceAll(TRANSFER_GAP, '\n\n').replaceAll(TRANSFER_END, '\n\nUser\n')
+  const labeled = /^(?:User|Assistant|System)\n/.test(body) ? body : 'User\n' + body
+  for (const block of labeled.split(/\n\n(?=(?:User|Assistant|System)\n)/)) {
+    if (!block.startsWith('User\n')) continue
+    const task = block.slice(5).trimStart()
+    if (task.startsWith(SWITCH_CONTEXT_PREFIX) || transferPrefixes.some(p => task.startsWith(p))) continue
+    if (localSessionTitle(localExcerpt(task))) return task
   }
-  return text
+  return ''
 }
 
 function titleExcerpt(raw: string): string {

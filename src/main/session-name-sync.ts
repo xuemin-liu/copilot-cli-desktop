@@ -71,6 +71,17 @@ const NON_TEXT_INPUT = /\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[[IO]|\x1b\][^\x07\x1b]*(?:\
 
 // Keys that put nothing in the prompt box: Esc, and moving the caret or the view (Left, Right, Home, End, PageUp, PageDown).
 const NO_TEXT_KEYS = /^(?:\x1b(?:\[(?:1;\d+)?[CDHF]|O[CDHF]|\[[1456789](?:;\d+)?~)|\x1b)+$/
+// These move the caret without changing an already typed name. Exclude Esc, paging and history navigation.
+const CARET_KEYS = /^(?:\x1b(?:\[(?:1;\d+)?[CDHF]|O[CDHF]|\[[1478](?:;\d+)?~))+$/
+
+function renameAfterMovement(before: string | null, keys: string, previous?: string): string | undefined {
+  const move = keys.indexOf('\x1b')
+  if (move < 0 || !CARET_KEYS.test(keys.slice(move))) return
+  if (before === null) return move === 0 ? previous : undefined
+  const line = (before + keys.slice(0, move)).trimStart()
+  if (/^\/rename\s/i.test(line) && !/[\x00-\x1f\x7f]/.test(line)) return nativeName(line.slice('/rename'.length)) || undefined
+}
+
 // Up and Down: these recall an earlier prompt into the box.
 const RECALL_KEYS = /^(?:\x1b(?:\[[AB]|O[AB]))+$/
 /** Submissions kept while the session has not recorded them. */
@@ -101,6 +112,7 @@ export class PromptDraft {
   /** Characters in the box when it holds `typed` text; null once that can no longer be followed for certain. */
   private typedChars: number | null = 0
   private contextText: string | null = ''
+  private caretRename: string | undefined
   private lastInputAt = 0
   private lastSubmitAt = 0
   private inputRevision = 0
@@ -206,6 +218,10 @@ export class PromptDraft {
     let submission: string | null | undefined = /^\x1b+$/.test(text) ? null : undefined
     const before = this.contextText
     this.completionPrefix = text === '\t' && before && /^\/[\w-]+$/.test(before) ? before : null
+    // Only the acknowledgement tracker can use this name. Draft and context checks
+    // still treat the caret position as unknown, and edits or recall drop the name.
+    const previousName = this.caretRename
+    this.caretRename = undefined
     this.noteContextText(text)
     this.lastInputAt = now
     this.inputRevision++
@@ -245,8 +261,9 @@ export class PromptDraft {
       // A single input chunk can also include editing keys just before Enter.
       if (last === '\r') {
         const edited = /[\x00-\x1f\x7f]/.test(prefix.replace(/\x1b\[20[01]~/g, ''))
-        if (edited || (mayBeCommand && sentText === null)) this.onTitleInvalidated?.()
-        else if (sentText && /^\/rename(?:\s|$)/i.test(sentText)) {
+        if (edited || (mayBeCommand && sentText === null)) {
+          this.onTitleInvalidated?.(prefix ? renameAfterMovement(before, prefix, previousName) : previousName)
+        } else if (sentText && /^\/rename(?:\s|$)/i.test(sentText)) {
           this.onTitleInvalidated?.(nativeName(sentText.slice('/rename'.length)) || undefined)
         }
       }
@@ -281,6 +298,7 @@ export class PromptDraft {
       this.recallUnderHints = false
     } else {
       if (!NO_TEXT_KEYS.test(text) && !RECALL_KEYS.test(text)) this.typedSinceEnter = true
+      if (this.onTitleInvalidated) this.caretRename = renameAfterMovement(before, text, previousName)
       this.noteLineStart(text)
       this.noteContent(text, dialogShown)
       if (this.content === 'empty') { this.lineStart = 'none'; this.caretMoved = false }
@@ -412,7 +430,7 @@ export class PromptDraft {
 
   /** Approval input can clear the CLI's badge before its Enter arrives. Keep that entire response free of context, and its
    * Enter, which answers the approval, from counting as a prompt sent. */
-  suppressContext(): void { this.contextText = null; this.answeringApproval = true }
+  suppressContext(): void { this.caretRename = undefined; this.contextText = null; this.answeringApproval = true }
 
   get approvalPending(): boolean { return this.answeringApproval }
 
@@ -432,6 +450,7 @@ export class PromptDraft {
 
   /** Reset local tracking only after verifying an empty composer. Never write to the terminal. */
   confirmEmptyInput(): void {
+    this.caretRename = undefined
     this.completionPrefix = null
     this.content = 'empty'
     this.typedChars = 0

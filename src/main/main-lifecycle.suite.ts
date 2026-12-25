@@ -6872,8 +6872,8 @@ for (const { confirmedFirst, original, closing } of [
   }))
 }
 
-for (const during of [true, false]) {
-  test('history rename survives confirmation of a typed command ' + (during ? 'during generation' : 'after generation'), async () => fixture(async (h, directory) => {
+for (const moved of [false, true]) for (const during of [true, false]) {
+  test('history rename survives confirmation of a typed command ' + (moved ? 'with caret movement ' : '') + (during ? 'during generation' : 'after generation'), async () => fixture(async (h, directory) => {
     const { profile } = configure(h, directory)
     profile.defaultResumeMode = 'new'
     h.createTestWindow()
@@ -6882,7 +6882,7 @@ for (const during of [true, false]) {
     const id = tab.lastSessionId!
     await writeSessionName(directory, id, 'Initial')
     spawn.emitData('> \r\n <- open sidebar | / commands\r\n')
-    const keys = ['/rename Earlier title', '\r']
+    const keys = ['/rename Earlier title', ...(moved ? ['\x1b[D', '\x1b[C'] : []), '\r']
     for (const key of keys) await h.request('desktop:write-tab', tab.id, key)
     const started = titleGate<AbortSignal>()
     const reply = titleGate<string>()
@@ -6905,7 +6905,7 @@ for (const during of [true, false]) {
     assert.equal((await h.request('desktop:get-state')).tabs[0]!.title, 'Repair login')
     await pause(2_200)
     await h.refreshNames()
-    await waitFor(() => spawn.written, writes => writes.length >= 4, 'new name submitted')
+    await waitFor(() => spawn.written, writes => writes.length >= keys.length + 2, 'new name submitted')
     assert.deepEqual(spawn.written, [...keys, '/rename Repair login', '\r'])
   }))
 }

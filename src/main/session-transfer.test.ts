@@ -143,7 +143,7 @@ test('transfer file and edited preview reject unknown authority, controls, overs
     await assert.rejects(importTransfer(path), /Invalid/)
   }
   assert.throws(() => transferPrompt({ ...example, text: 'unsafe\x00' }))
-  assert.match(transferPrompt(example), /background.*\n\nCheck the fixtures\.$/)
+  assert.match(transferPrompt(example), /background.*\n\nCheck the fixtures\.\n\n\[End of imported conversation\]$/)
   await writeFile(path, Buffer.alloc(MAX_TRANSFER_BYTES + 1))
   await assert.rejects(importTransfer(path), /256 KiB/)
   await writeFile(path, '{bad')

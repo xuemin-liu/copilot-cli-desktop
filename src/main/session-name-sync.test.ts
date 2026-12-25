@@ -81,8 +81,9 @@ test('a session\'s name is read again only when its file changes', async () => {
 test('the name tracker records only known submitted rename targets', () => {
   const edits: Array<string | undefined> = []
   const draft = new PromptDraft({}, name => edits.push(name))
-  for (const key of ['/rename Earlier  title', '\r', '/rename Cancelled', '\x03', '/rename Unknown', '\x1b[D', '\r', '/resume', '\r']) draft.note(key)
-  assert.deepEqual(edits, ['Earlier title', undefined, undefined])
+  for (const key of ['/rename Earlier  title', '\r', '/rename Cancelled', '\x03', '/rename Known', '\x1b[D', '\x1b[C', '\r',
+    '/rename Unknown', '\x1b[D', 'x', '\r', '/rename Recalled', '\x1b[D', '\x1b[A', '\r', '/rename Combined\x1b[D\r', '/resume', '\r']) draft.note(key)
+  assert.deepEqual(edits, ['Earlier title', 'Known', undefined, undefined, 'Combined', undefined])
 })
 
 test('the rename command is one bounded line', () => {
