@@ -155,10 +155,16 @@ export class WslTelemetry {
 
   private invalidate(s: LiveSession): void {
     const key = this.key(s)
-    if (this.quotas.get(key)?.owner === s) {
+    const observed = this.quotas.get(key)
+    if (observed?.owner === s) {
       this.quotas.delete(key)
-      const replacement = [...this.live].find(other => this.key(other) === key)
-      if (replacement) void this.probe(replacement, true)
+      const replacement = [...this.live].find(other => this.key(other) === key && other.client.started)
+      if (replacement && s.client.started) {
+        // Closing one tab says nothing about the account. Hand the reading over as a new observation, so a reply
+        // still on its way to the closed tab is dropped, and confirm the account through the surviving tab.
+        this.quotas.set(key, { ...observed, owner: replacement, refreshing: false })
+        void this.probe(replacement, observed.refreshing)
+      } else if (replacement) void this.probe(replacement, true)
     }
     this.changed()
   }

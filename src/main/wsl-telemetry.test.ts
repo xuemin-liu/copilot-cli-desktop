@@ -215,6 +215,48 @@ test('a refresh keeps the last reading only while the account is unchanged and t
   assert.equal(used(), undefined)
 })
 
+test('closing any tab keeps the shared reading, drops its late reply, and a disconnect clears it', async t => {
+  const context = 'a'.repeat(64)
+  // Another tab closes first, then the one that owns the reading; and the owner closes first.
+  for (const [first, owner] of [[0, 2], [2, 1]] as const) {
+    let full = 0, reply: unknown = { ...result(97), context }
+    const { client, disconnect } = channel(ubuntu, request => {
+      if (request.op !== 'quota') return null
+      if ('check' in request) return { context }
+      full++
+      return reply
+    })
+    const service = new WslTelemetry(() => null, () => {})
+    service.setEnabled(true)
+    const stops = ['one', 'two', 'three'].map(tab => service.attach(tab, client, 'copilot', id))
+    t.after(() => stops.forEach(stop => stop()))
+    const used = () => service.entries()[0]?.snapshot.windows[0]?.usedPercent
+    await tick()
+    assert.equal(used(), 97)
+    const before = full
+    stops[first]!()
+    assert.equal(used(), 97)
+    await tick()
+    assert.deepEqual([used(), full, service.entries()[0]?.tabIds.length], [97, before, 2])
+
+    // The owner closes while its probe is in flight: the survivor probes again and the old reply is ignored.
+    let late!: (value: unknown) => void
+    reply = new Promise(resolve => { late = resolve })
+    void service.refresh('copilot')
+    await tick()
+    reply = { ...result(98), context }
+    stops[owner]!()
+    assert.equal(used(), 97)
+    await tick()
+    assert.equal(used(), 98)
+    late({ ...result(5), context })
+    await tick()
+    assert.equal(used(), 98)
+    disconnect()
+    assert.deepEqual(service.entries(), [])
+  }
+})
+
 test('a stalled distribution gets one bounded drain across simultaneous tab exits and late replies are ignored', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { path, cleanup, add } = fixture()
