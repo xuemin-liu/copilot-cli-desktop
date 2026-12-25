@@ -732,6 +732,28 @@ test('a brief alternate visit restores the recovered normal prompt and saved cur
   assert.deepEqual(screen.composer, { state: 'empty' })
 })
 
+test('a parser exception after alternate-screen growth stops only the affected observer', async t => {
+  const screen = new TerminalActivity('codex', { cols: 80, rows: 22 }, () => {})
+  t.after(() => screen.dispose())
+  screen.resize({ cols: 80, rows: 14 })
+  screen.output('\x1b[?1049h\x1b[14;1H' + '\r\n'.repeat(6) + '\x1b[7;1H')
+  screen.resize({ cols: 513, rows: 16 })
+  for (const rows of [18, 20, 29]) {
+    screen.resize({ cols: 80, rows })
+    // Repaint at the bottom so LF reaches a missing line on the last growth.
+    screen.output(redraw + '\x1b[' + (rows - 3) + ';1H' + emptyBox.join('\r\n'))
+  }
+  for (let i = 0; i < 100 && screen.diagnostic !== 'error'; i++) await delay(10)
+  assert.equal(screen.diagnostic, 'error')
+  unavailable(screen)
+  screen.output(redraw + ready)
+  const next = new TerminalActivity('codex', normal, () => {})
+  t.after(() => next.dispose())
+  next.output(redraw + ready)
+  await expectState(next, 'idle')
+  unavailable(screen)
+})
+
 test('erase to start at the last cell after a shrink is safe even while oversized', async t => {
   const screen = new TerminalActivity('codex', normal, () => {})
   t.after(() => screen.dispose())

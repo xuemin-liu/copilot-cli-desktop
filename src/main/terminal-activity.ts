@@ -240,6 +240,26 @@ function resetLines(term: headless.Terminal, buffer: headless.IBuffer, fill: 'un
 
 type StopReason = 'closed' | 'output-overflow' | 'resize-overflow' | 'error'
 
+// xterm 6.0.0 calls parse from its write timer, outside the try around
+// term.write. A failed parse loses stream alignment. Stop this observer
+// and ignore any continuation scheduled by xterm for the same write.
+function guardParser(term: headless.Terminal, failed: () => void): void {
+  type Parser = { parse(data: string | Uint8Array, resume?: boolean): void | Promise<boolean> }
+  const input = (term as unknown as { _core: { _inputHandler: Parser } })._core._inputHandler
+  const parse = input.parse.bind(input)
+  let stopped = false
+  const stop = () => {
+    stopped = true
+    failed()
+    return false
+  }
+  input.parse = (data, resume) => {
+    if (stopped) return
+    try { return parse(data, resume)?.catch(stop) }
+    catch { stop() }
+  }
+}
+
 // The public parser API has no event for printable text or HT/HTS. Observe the
 // pinned xterm 6.0.0 input handler, including repeated characters, without
 // scanning raw bytes (which can contain split escapes and string controls).
@@ -319,6 +339,8 @@ export class TerminalActivity {
     this.alternateCapacity = size.rows
     this.term = new headless.Terminal({ ...(validSize(size) ? size : { cols: 80, rows: 24 }),
       allowProposedApi: true, scrollback: 0, convertEol: false, logLevel: 'off' })
+    try { guardParser(this.term, () => this.dispose('error')) }
+    catch { this.dispose('error'); return }
     let restoringNormal = false
     this.term.buffer.onBufferChange(buffer => {
       const restored = restoringNormal && buffer.type === 'normal'
