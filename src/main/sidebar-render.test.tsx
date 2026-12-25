@@ -336,13 +336,13 @@ test('running sessions show which tools run now with an elapsed clock; compact r
   const approval = { ...base, id: 'approval', title: 'Approval', status: 'approval-needed' as const }
   const idle = { ...base, id: 'idle', title: 'Idle', activity: 'idle' as const, activityDetail: null }
   const markup = renderAccess([profile], base, false, [base, thinking, approval, idle])
-  assert.match(markup, /sidebar-session-activity">Running command, Viewing x\.ts \+1 · 2m \d{1,2}s</)
+  assert.match(markup, /session-activity-detail">Running command, Viewing x\.ts \+1 · 2m \d{1,2}s</)
   assert.match(markup, /aria-label="Tools — Working · Running command, Viewing x\.ts \+1 · 2m \d{1,2}s"/)
   assert.match(markup, /sidebar-session-status">Working</)
-  assert.match(markup, /sidebar-session-activity">Thinking · \d+s</)
+  assert.match(markup, /session-activity-detail">Thinking · \d+s</)
   assert.match(markup, /aria-label="Approval — Needs approval"/, 'a pending approval hides the tool detail')
   assert.match(markup, /aria-label="Idle — Idle"/)
-  assert.equal((markup.match(/sidebar-session-activity/g) ?? []).length, 2)
+  assert.equal((markup.match(/class="sidebar-session-activity"/g) ?? []).length, 2)
   const compact = renderAccess([profile], base, true, [base, thinking])
   assert.doesNotMatch(compact, /sidebar-session-activity/)
   assert.match(compact, /aria-label="1: Tools — Working · Running command, Viewing x\.ts \+1 · 2m \d{1,2}s — one"/, 'the compact tooltip still carries the detail')

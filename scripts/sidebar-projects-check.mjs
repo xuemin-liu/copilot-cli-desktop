@@ -68,6 +68,8 @@ if (!process.versions.electron) {
       window.setCollapsed = setCollapsed;
       return <>
         <Sidebar profiles={profileList} tabs={attentionTabs} workflowTasks={tasks} workflowFollowupDefaults={defaults} workflowAutomation={automation} workflowPausedProjects={pausedProjects} activeProfileId="project-1" activeTabId={activeTabId}
+          meetings={[{id:'ABCD', hostTabId:'codex-meeting', stage:'reviewing', participants:[], waitingFor:[], round:12}]}
+          installedOtherCliVersions={{codex:'1.2.0'}}
           installedCliVersion={null} workflowDeliveries={deliveries} canOpenTab collapsed={collapsed}
           onProjectsOpenChange={recordOpen} onToggleCollapsed={() => setCollapsed(value => !value)}
           onSelectWorkspace={() => window.fixture.calls.push('add')}
@@ -255,12 +257,32 @@ if (!process.versions.electron) {
       await ui(`window.setAttentionTabs([{id:'open',title:'Open',workspaceProfileId:'project-2',status:'running',lastSessionId:null,lastActivityAt:1}])`)
       await until(`document.querySelector(${JSON.stringify(removeRow)}).disabled`, 'open session blocks remove')
       assert.match(await ui(`document.querySelector(${JSON.stringify(removeRow)}).title`), /^Close the session open in Project 2/)
-      await ui('window.setAttentionTabs([])')
       checks.push('Expanded workspace row removes the workspace, and an open session blocks it')
+
+      // A branch badge can be in the DOM but clipped entirely by the activity row after the CLI badge.
+      const branch = 'desktop-codex-cli-abc123'
+      const codex = { title: 'Codex CLI', cli: 'codex', workspaceProfileId: 'project-1', status: 'running',
+        lastSessionId: null, lastActivityAt: 1, worktree: { path: 'D:/projects/project-1.worktrees/' + branch, name: branch, branch } }
+      const worktreeTabs = [
+        { ...codex, id: 'codex' },
+        { ...codex, id: 'codex-active', activity: 'working', activityDetail: { kind: 'thinking', since: Date.now() } },
+        { ...codex, id: 'codex-meeting' },
+        { ...codex, id: 'codex-version', cliVersion: '1.1.0' },
+        { ...codex, id: 'codex-fanout', fanOutLabel: 'fan-out · long task name' },
+      ]
+      const working = { ...codex, activity: 'working', activityDetail: { kind: 'tools', since: Date.now() - 130_000,
+        tools: [{ title: 'Running command', detail: null }, { title: 'Viewing', detail: 'styles.css' }] } }
+      const tabs = [...worktreeTabs, { ...working, id: 'codex-plain', worktree: null },
+        { ...working, id: 'codex-short', worktree: { ...codex.worktree, branch: 'main' } }]
+      await ui(`window.setAttentionTabs(${JSON.stringify(tabs)})`)
+      await until(`document.querySelectorAll('.sidebar-session-activity').length === ${tabs.length}`, 'Codex sidebar sessions')
+      const originalSize = window.getContentSize()
 
       // At the app's 280px sidebar and the narrow window's 224px one, the header keeps its label and
       // three actions, and none may reach past the heading's padding.
       for (const [width, padding] of [['280px', ''], ['224px', '8px']]) {
+        window.setContentSize(width === '224px' ? 740 : 900, 650)
+        await until(`matchMedia('(max-width: 780px)').matches === ${width === '224px'}`, 'sidebar breakpoint')
         const heading = await ui(`(() => {
           const sidebar = document.querySelector('.sidebar');
           sidebar.style.width = ${JSON.stringify(width)};
@@ -280,7 +302,48 @@ if (!process.versions.electron) {
         for (const action of heading.actions) {
           assert.ok(action.left >= heading.left && action.right <= heading.contentRight + 0.5, `${action.label} fits the ${width} sidebar`)
         }
+        const badges = await ui(`[...document.querySelectorAll('.sidebar-session-activity')].map(row => {
+          const cli = row.querySelector('.session-cli-chip');
+          const branch = row.querySelector('.session-worktree-chip');
+          const bounds = row.getBoundingClientRect();
+          const fits = element => {
+            const rect = element.getBoundingClientRect();
+            return rect.left >= bounds.left - 0.5 && rect.right <= bounds.right + 0.5 && rect.height > 0;
+          };
+          let branchFits = true;
+          if (branch) {
+            const probe = branch.cloneNode(false);
+            probe.textContent = branch.textContent === '⎇ main' ? '⎇ main' : '⎇ …';
+            probe.style.cssText = 'position:absolute; visibility:hidden; width:max-content; min-width:0; max-width:none';
+            row.append(probe);
+            branchFits = fits(branch) && branch.getBoundingClientRect().width >= probe.getBoundingClientRect().width;
+            probe.remove();
+          }
+          return { text: row.textContent, branch: branch?.textContent ?? null, branchFits,
+            cliFits: fits(cli) && cli.scrollWidth <= cli.clientWidth,
+            statusHidden: getComputedStyle(row.parentElement.querySelector('.sidebar-session-status')).display === 'none' };
+        })`)
+        for (const expected of ['Thinking', 'ABCD host', 'CLI changed', 'fan-out']) {
+          assert.ok(badges.some(badge => badge.text.includes(expected)), `rendered ${expected}`)
+        }
+        const workingBadges = badges.filter(badge => badge.text.includes('Running command'))
+        assert.deepEqual(workingBadges.map(badge => badge.branch), [null, '⎇ main'])
+        assert.equal(badges.filter(badge => badge.branch === '⎇ ' + branch).length, worktreeTabs.length)
+        for (const badge of badges) {
+          assert.ok(badge.text.includes('Codex CLI') && badge.cliFits && badge.branchFits,
+            `Session badges fit the ${width} sidebar: ${JSON.stringify(badge)}`)
+          assert.equal(badge.statusHidden, width === '224px')
+        }
+        await ui('document.querySelector(".sidebar-session").scrollIntoView({block:"nearest"})')
+        await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+        await writeFile(join(artifacts, `worktree-${width}.png`), (await window.webContents.capturePage()).toPNG())
       }
+      // The More menu closes on resize, which can arrive after the viewport dimensions change.
+      await ui('window.fixture.lastResizeAt = performance.now()')
+      window.setContentSize(...originalSize)
+      await until(`innerWidth === ${originalSize[0]} && innerHeight === ${originalSize[1]} && performance.now() - window.fixture.lastResizeAt >= 300`, 'original viewport settled')
+      await ui('window.setAttentionTabs([])')
+      checks.push('Codex CLI and the worktree badge stay visible at both sidebar widths')
       await ui(`(() => { const sidebar = document.querySelector('.sidebar'); sidebar.style.width = '280px'; sidebar.style.paddingInline = '' })()`)
       checks.push('Header label and actions fit both the 280px and the narrow 224px sidebar')
 

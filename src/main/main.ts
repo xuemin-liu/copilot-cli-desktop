@@ -2323,12 +2323,9 @@ async function linuxProof(tab:DesktopSessionTab,session:PtySession,pr?:Pick<impo
 }
 
 function linuxPromptReady(tab:DesktopSessionTab,session:PtySession) {
-  const draft = promptDrafts.get(tab.id)
-  return !!linuxTabProfile(tab,session) && tab.status==='running' && session.status==='running' && session.acceptsInput
-    && session.bracketedPaste && session.idleCopilotPrompt==='empty' && draft?.empty && draft.quiet()
-    && !draft.beforeFirstEnter && !draft.panelMayBeOpen && !sessionDialogMayBeOpen(tab.id)
-    && quoteTrust.get(session)?.blocked()===false && !inputTransitionPending(tab.id) && !heldInput.has(tab.id)
-    && Date.now()-(sessionLastOutputAt.get(tab.id)??0)>=300 && !meetingHub.meetingOf(tab.id)
+  // All senders must wait for every manual prompt to appear in the Linux history.
+  return !!linuxTabProfile(tab,session) && !meetingHub.meetingOf(tab.id) && !heldInput.has(tab.id)
+    && wslPromptReady(tab.id,session,'paste')
 }
 
 function promptHash(text:string) {
@@ -2424,7 +2421,7 @@ async function sendLinuxFollowup(controller:WorkflowFollowups,delivery:{id:strin
     const run=automaticTurns.get(id)
     if (run?.deliveryId!==delivery.id || run.stopping || !current() || heldInput.get(id)!==held
       || beforeEnter.owner!==proof.owner || beforeEnter.offset!==proof.offset || beforeEnter.activity!=='idle'
-      || !wslPasteLanded(session,delivery.text) || sessionDialogMayBeOpen(id) || !session.acceptsInput)
+      || !wslPromptReady(id,session,'enter') || !wslPasteLanded(session,delivery.text))
       throw new Error('Linux prompt changed before submission.')
     session.write('\r')
     submitted=true

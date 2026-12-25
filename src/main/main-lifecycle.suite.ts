@@ -1117,6 +1117,16 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               if(!desktopSendQuiet(tabId,control.recipient))throw new Error('Desktop send still held after reconciliation')
             }
             const delivery=make(tab.lastSessionId,'github/owner/repo/issue/1')
+            if(scenario==='receipts'){
+              // Both manual prompts were entered before the first receipt appeared.
+              reserveWslReceipt(draft,relay,control.recipient,0,1)
+              reserveWslReceipt(draft,relay,control.recipient,1,1)
+              const held=await sendLinuxFollowup(controller,delivery,grant,pr,tab,session)
+              if(held!=='busy'||deliveryJournal.get(delivery.id).state!=='queued'||echo||calls)
+                throw new Error('Follow-up started with a missing manual receipt')
+              status.userMessages=3
+              await relay.probe({fresh:true})
+            }
             try {
               return await sendLinuxFollowup(controller,delivery,grant,pr,tab,session)
             } catch(error) {
@@ -12771,15 +12781,15 @@ test('Linux chat resolves an implicit fix on the current branch despite an activ
   assert.equal(asked.length,1)
 }))
 
-for(const scenario of ['other','partial','changed','matching','handoff'])test('Linux follow-up verifies its recipient and pasted draft, '+scenario,async()=>fixture(async(h,directory)=>{
+for(const scenario of ['other','partial','changed','matching','handoff','receipts'])test('Linux follow-up verifies its recipient and pasted draft, '+scenario,async()=>fixture(async(h,directory)=>{
   const {project}=await linuxReviews(h,directory)
   const id=await h.createWslCopilot(project.id)
   const writes=h.spawns.at(-1)!.written
   const start=writes.length
-  const expected=scenario==='matching'||scenario==='handoff'
+  const expected=scenario==='matching'||scenario==='handoff'||scenario==='receipts'
   assert.equal(await h.checkLinuxDelivery(id,scenario),expected?'sent':'uncertain')
   const sent=writes.slice(start)
-  assert.ok(sent.some(data=>data.includes('Continue the existing task')))
+  assert.equal(sent.filter(data=>data.includes('Continue the existing task')).length,1)
   assert.deepEqual(sent.filter(data=>data==='\r'||data==='\x03'),expected?['\r']:[])
 }))
 
