@@ -188,8 +188,15 @@ function markUnseen(term: headless.Terminal): void {
   cell.setFromCharData([0, unseen, 1, unseen.charCodeAt(0)])
   for (let i = 0; i < term.rows; i++) {
     const line = buffer.getLine(buffer.baseY + i) as headless.IBufferLine & {
-      _line: { fill(cell: headless.IBufferCell): void; isWrapped: boolean }
+      _line: {
+        resize(cols: number, cell: headless.IBufferCell): void
+        fill(cell: headless.IBufferCell): void
+        isWrapped: boolean
+      }
     }
+    // Alternate lines can retain their old width after a shrink. Cells
+    // beyond the viewport would never be replaced by erase-to-end.
+    if (line.length > term.cols) line._line.resize(term.cols, cell)
     line._line.fill(cell)
     line._line.isWrapped = false
   }
@@ -244,8 +251,11 @@ export class TerminalActivity {
     this.term = new headless.Terminal({ ...(validSize(size) ? size : { cols: 80, rows: 24 }),
       allowProposedApi: true, scrollback: 0, convertEol: false, logLevel: 'off' })
     if (!validSize(size)) this.suspend()
-    this.term.buffer.onBufferChange(() => {
-      if (this.disposed || this.unsupported || !this.awaitingRedraw) return
+    this.term.buffer.onBufferChange(buffer => {
+      if (this.disposed || this.unsupported || !this.stale.size) return
+      // xterm copies the outgoing cursor in both directions. Even a
+      // previously recovered buffer can now inherit an unknown position.
+      this.stale.add(buffer.type)
       this.redraw = 'waiting'
       this.publish(null)
     })
@@ -491,6 +501,9 @@ export class TerminalActivity {
           // the newest queued resize can start a fresh observation.
           this.pendingResizes--
           if (validSize(next)) {
+            // Reflow updates saved rows in both buffers. On an incomplete
+            // screen even the coverage markers can change those positions.
+            for (const type of this.stale) this.staleCursor.add(type)
             if (this.unsupported && !this.pendingResizes) {
               // xterm resets both buffers' scroll margins on a real resize.
               // Returning to the retained dimensions would otherwise skip it.

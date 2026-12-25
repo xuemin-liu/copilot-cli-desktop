@@ -258,6 +258,55 @@ test('restoring an unsynchronized cursor invalidates coverage even after home', 
   }
 })
 
+test('switching away from a stale cursor invalidates a previously recovered alternate screen', async t => {
+  const screen = new TerminalActivity('codex', normal, () => {})
+  t.after(() => screen.dispose())
+  screen.resize({ cols: 513, rows: 24 })
+  screen.output('\x1b[H\x1b[131G\x1b[90D\x1b[?1049h')
+  screen.resize(normal)
+  const prompt = '\x1b[2;1H' + box('›', '? for shortcuts').join('\r\n') + '\x1b[3;3H'
+  screen.output(redraw + working + prompt)
+  await expectState(screen, 'working')
+  screen.output('\x1b[?1049l\x1b[?1049h' + working + '\r\x1b[40X' + prompt)
+  await delay(150)
+  unavailable(screen)
+  screen.output(redraw + prompt)
+  await expectState(screen, 'idle')
+  assert.deepEqual(screen.composer, { state: 'empty' })
+})
+
+test('a second resize invalidates cursors saved during incomplete coverage', async t => {
+  const screen = new TerminalActivity('codex', normal, () => {})
+  t.after(() => screen.dispose())
+  screen.resize(tooWide)
+  screen.resize(normal)
+  screen.output('\x1b[H\x1b7')
+  await delay(100)
+  unavailable(screen)
+  screen.resize({ cols: 60, rows: 24 })
+  const prompt = working + '\x1b[2;1H\x1b[J' + box('›', '? for shortcuts').join('\r\n') + '\x1b[3;3H'
+  screen.output(redraw + '\x1b8' + prompt)
+  await delay(150)
+  unavailable(screen)
+  screen.output(redraw + prompt)
+  await expectState(screen, 'working')
+  assert.equal(screen.composer, null)
+})
+
+test('a narrower alternate screen recovers from a ConPTY erase-to-end repaint', async t => {
+  const screen = new TerminalActivity('claude', { cols: 200, rows: 24 }, () => {})
+  t.after(() => screen.dispose())
+  screen.output('\x1b[?1049h' + 'x'.repeat(190))
+  screen.resize({ cols: 600, rows: 24 })
+  screen.resize(normal)
+  const rows = box('❯', '? for shortcuts')
+  screen.output('\x1b[H' + Array.from({ length: normal.rows }, (_, i) =>
+    (rows[i] ?? '') + '\x1b[K').join('\r\n') + '\x1b[2;3H')
+  await expectState(screen, 'idle')
+  assert.deepEqual(screen.currentRows()?.slice(0, 4), rows)
+  assert.deepEqual(screen.composer, { state: 'empty' })
+})
+
 test('positioned ConPTY rows do not inherit wraps from the bounded screen', async t => {
   const screen = new TerminalActivity('claude', tooWide, () => {})
   t.after(() => screen.dispose())
