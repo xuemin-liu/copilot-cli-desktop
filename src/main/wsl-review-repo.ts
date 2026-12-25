@@ -63,7 +63,7 @@ export function validRevision(value: unknown, meeting = false): value is WslRevi
 }
 
 export async function readReviewRepo(folder: string, runner: GitRunner, trust: Pick<GitTrustStore, 'isTrusted' | 'areIncludesApproved'>,
-  purpose?: string | { meeting: true }): Promise<{ revision: WslRevision; origin: string; root: string }> {
+  purpose?: string | { meeting: true } | { code: true }): Promise<{ revision: WslRevision; origin: string; root: string }> {
   const repository = await enclosingRepository(folder)
   if (repository.kind !== 'found' || repository.issue || repository.root !== repository.folder) {
     throw new ReviewRepoError('root')
@@ -77,8 +77,8 @@ export async function readReviewRepo(folder: string, runner: GitRunner, trust: P
     return result.stdout.toString('utf8').replace(/\r?\n$/, '')
   }
   const origin = await git(['remote', 'get-url', '--all', 'origin']).catch(() => '')
-  const name = reviewRepository(origin, typeof purpose === 'object' && purpose.meeting)
-  if (!name) throw new ReviewRepoError('origin')
+  const name = reviewRepository(origin, typeof purpose === 'object' && 'meeting' in purpose)
+  if (!name && !(typeof purpose === 'object' && 'code' in purpose)) throw new ReviewRepoError('origin')
   const head = await git(['rev-parse', '--verify', 'HEAD^{commit}']).catch(() => '')
   if (!fullCommit(head)) throw new ReviewRepoError('head')
   if (typeof purpose === 'string') {
@@ -90,5 +90,5 @@ export async function readReviewRepo(folder: string, runner: GitRunner, trust: P
       throw new Error('Delivery requires a matching push origin and a new local task branch.')
     }
   }
-  return { revision: { repository: name, head }, origin, root }
+  return { revision: { repository: name ?? '', head }, origin, root }
 }

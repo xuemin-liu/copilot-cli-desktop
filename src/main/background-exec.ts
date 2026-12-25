@@ -3,6 +3,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { isMainThread, Worker } from 'node:worker_threads'
+import type { GitProcessSpec, GitRunResult } from './git-process.js'
 
 interface Options {
   env: NodeJS.ProcessEnv
@@ -12,6 +13,7 @@ interface Options {
   maxBuffer?: number
   signal?: AbortSignal
   closeStdin?: boolean
+  windowsVerbatimArguments?: boolean
 }
 type Output = { stdout: string; stderr: string }
 type RunFile = (file: string, args: string[], options: Options) => Promise<Output>
@@ -21,11 +23,21 @@ interface Command {
   args: string[]
   options: Omit<Options, 'signal'>
 }
-type Request = Command | { cancel: number } | { close: true }
+/** `output`: the caller listens to output as it arrives. The result holds it either way, so it is not sent twice for nothing. */
+interface GitCommand { id: number; git: GitProcessSpec; output: boolean }
+type Request = Command | GitCommand | { cancel: number } | { close: true }
+/** The flag withdraws a launch that has not begun, even while the launch thread is inside Windows. */
 export type Launch = Command & { cancelled: Int32Array }
+export type GitLaunch = GitCommand & { cancelled: Int32Array }
+/** What a helper says besides its one reply to each command. None of these ends a command. */
+export type GitEvent =
+  | { event: 'launching'; id: number }
+  | { event: 'output'; id: number; stream: 'stdout' | 'stderr'; text: string }
+  | { event: 'watchdog'; message: string }
 type ErrorField = 'name' | 'message' | 'code' | 'killed' | 'signal' | 'cmd' | 'stdout' | 'stderr'
 export type Reply = { id: number } & (
   | { output: Output }
+  | { git: GitRunResult }
   | { cancelled: true }
   | { error: { [K in ErrorField]: ExecException[K] } }
 )
@@ -38,7 +50,7 @@ interface Job {
   guard?: NodeJS.Timeout
 }
 
-interface Executor {
+export interface Executor {
   events: NodeJS.EventEmitter
   send: (request: Request) => void
   terminate: () => void
@@ -50,13 +62,13 @@ interface Executor {
 // The flag can only be shared within the helper, not over Electron's process IPC.
 export function launchThread(worker = new Worker(new URL('./background-exec-worker.js', import.meta.url))): Executor {
   const flags = new Map<number, Int32Array>()
-  worker.on('message', (reply: Reply) => flags.delete(reply.id))
+  worker.on('message', (message: Reply | GitEvent) => { if (!('event' in message)) flags.delete(message.id) })
   return {
     events: worker,
     send(request) {
       if ('id' in request) {
         const cancelled = new Int32Array(new SharedArrayBuffer(4))
-        worker.postMessage({ ...request, cancelled } satisfies Launch)
+        worker.postMessage({ ...request, cancelled } satisfies Launch | GitLaunch)
         flags.set(request.id, cancelled)
         return
       }
@@ -75,7 +87,7 @@ export function launchThread(worker = new Worker(new URL('./background-exec-work
 // Windows libuv launches inherit handles. Two concurrent CreateProcessW calls
 // in one process can leak a pipe writer into an unrelated, long-lived child.
 // Each queue needs a private handle table, also separate from Desktop's PTYs.
-function isolatedExecutor(serviceName = 'Background CLI'): Executor {
+export function isolatedExecutor(serviceName = 'Background CLI'): Executor {
   const { utilityProcess } = createRequire(import.meta.url)('electron') as typeof import('electron')
   const entry = fileURLToPath(new URL('./background-exec-host.js', import.meta.url))
   const child = utilityProcess.fork(entry, [], { serviceName, stdio: 'ignore', execArgv: [] })
@@ -215,7 +227,7 @@ export class BackgroundExec {
 
 // The resolver is shared with plain Node, the CLI daemon and WSL. Only Desktop's
 // Windows UI thread needs workers. A PR's five reads must not hold up version probes.
-const windowsDesktop = process.platform === 'win32' && process.type === 'browser' && isMainThread
+export const windowsDesktop = process.platform === 'win32' && process.type === 'browser' && isMainThread
 const probes = windowsDesktop ? new BackgroundExec(3, () => isolatedExecutor('CLI discovery')) : undefined
 const github = windowsDesktop ? new BackgroundExec(5, () => isolatedExecutor('GitHub reads')) : undefined
 export const runProbe = probes?.run ?? direct

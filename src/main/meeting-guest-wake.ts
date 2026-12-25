@@ -1,6 +1,6 @@
-import { execFile } from 'node:child_process'
 import { homedir } from 'node:os'
 import { win32 } from 'node:path'
+import { runProbe } from './background-exec.js'
 import { windowsSystemExecutable } from './resolve-copilot.js'
 import type { GuestSeat, GuestWatchEnd } from './meeting-guests.js'
 
@@ -70,9 +70,10 @@ export interface CodexQueueDeps {
 const realDeps: CodexQueueDeps = {
   env: process.env,
   platform: process.platform,
-  run: (file, args, options) => new Promise((resolve, reject) => {
-    execFile(file, [...args], { cwd: homedir(), timeout: CODEX_QUEUE_TIMEOUT_MS, windowsHide: true, ...options }, (error, stdout) => { if (error) reject(error); else resolve(stdout) })
-  }),
+  // Off the UI thread: starting these can take Windows seconds, and a wake-up comes while the person is working.
+  run: async (file, args, options) => (await runProbe(file, [...args], {
+    cwd: homedir(), env: process.env, timeout: CODEX_QUEUE_TIMEOUT_MS, windowsHide: true, ...options,
+  })).stdout,
 }
 
 /** `codex` on the PATH first, then on Windows the one inside the Codex app, which puts nothing on the PATH. */

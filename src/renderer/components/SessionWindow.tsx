@@ -5,6 +5,7 @@ import type { DesktopControlTabView, DesktopSendAvailability, DesktopSessionTab 
 import { CodexTerminalControl } from './CodexTerminalControl.js'
 import { DesktopControlPanel, DesktopControlToggle } from './DesktopControlPanel.js'
 import { SessionTerminal } from './SessionTerminal.js'
+import { UnsentInput } from './UnsentInput.js'
 import { terminalPullActionSlot } from '../terminal-pr-preview-events.js'
 import { WslSessionInfo } from './WslSessionInfo.js'
 import { AttachFiles } from './WslFiles.js'
@@ -75,6 +76,7 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
     {keepGoingShown && <KeepGoingBar key={scheduleRecipient(tab) ?? tab.id} tab={tab} loop={keepGoing} availability={desktopSendAvailability} schedules={schedules} storeError={scheduleError} />}
     {toolError && <OperationError message={toolError} onDismiss={() => setToolError(null)} />}
     {error && <OperationError message={error} {...(onDismissError ? { onDismiss: onDismissError } : {})} />}
+    <UnsentInput tab={tab} />
     <SessionTerminal tab={tab} active={active} focused={focused} onRestart={onRestart} onShowLog={onShowLog} onChooseFolder={onChooseFolder} />
 
   </main>

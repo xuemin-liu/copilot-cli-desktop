@@ -28,9 +28,9 @@ export async function nativeProgram(name: string, env: NodeJS.ProcessEnv): Promi
   return candidate
 }
 
-export function resolveCli(cli: SessionCli) {
-  return cli === 'copilot' ? resolveCopilotBinary(process.env, undefined, 'linux', undefined, undefined, nativeProgram)
-    : resolveAgentCli(cli, { findExecutable: nativeProgram })
+export function resolveCli(cli: SessionCli, env = process.env) {
+  return cli === 'copilot' ? resolveCopilotBinary(env, undefined, 'linux', undefined, undefined, nativeProgram)
+    : resolveAgentCli(cli, { env, findExecutable: nativeProgram })
 }
 
 export function linuxClis(): Promise<SessionCliChoice[]> {
