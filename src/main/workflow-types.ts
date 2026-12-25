@@ -1,3 +1,9 @@
+/** Investigation prompts use a rule revision, not a retryable follow-up grant.
+ * Recognize existing journal entries as well as new ones. */
+export function isRuleInvestigation(source: string): boolean {
+  return /^github\/[^/]+\/[^/]+\/(?:issue|ci)\//.test(source)
+}
+
 export type TaskOutcome = 'unknown' | 'working' | 'needs-input' | 'ready' | 'blocked' | 'failed' | 'completed' | 'cancelled'
 export type TaskAction = TaskOutcome | 'delete'
 export interface TaskArtifact { label: string; kind: 'url' | 'path'; value: string }

@@ -375,6 +375,14 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       if (!runtime) return { problem: 'repository' }
       return linuxWorkflowRead(root, { runner: runtime.runner, trust: trustStore }, request)
     }
+    case 'workflow-pull-check': {
+      const runtime = await gitRuntime()
+      const meter = { calls: 0, rateLimited: false }
+      if (!runtime) return { ...meter, check: null }
+      const check = await linuxForge(root, { runner:runtime.runner, trust:trustStore },
+        {op:'pull-check',pull:request.pull,inspect:true}, async()=>false, meter).catch(()=>null)
+      return { ...meter, check }
+    }
     case 'code-pin':
     case 'pull-check':
     case 'pull-publish': {

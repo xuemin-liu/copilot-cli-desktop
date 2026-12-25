@@ -41,7 +41,7 @@ type GitRequest = Extract<WslRequest, { op: 'git' }>
 /** A read that timed out on its own. The channel stays open and the next poll may simply ask again. */
 export class WslReadTimeout extends Error {}
 
-const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['packs', 'plugins', 'browse', 'list', 'open', 'read', 'file-proof', 'clis', 'switch-read', 'worktrees', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'rule-worktree', 'workflow-read', 'workflow-observe', 'workflow-checkout'])
+const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['packs', 'plugins', 'browse', 'list', 'open', 'read', 'file-proof', 'clis', 'switch-read', 'worktrees', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'workflow-pull-check', 'rule-worktree', 'workflow-read', 'workflow-observe', 'workflow-checkout'])
 const READ_GIT = new Set(['status', 'diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'head-commit', 'branches', 'rescan'])
 // Room for timed-out reads whose answers may still arrive. Past it, the channel is closed as before.
 const MAX_EXPIRED = 64

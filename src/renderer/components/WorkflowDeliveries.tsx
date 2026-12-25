@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { JSX } from 'react'
 import type { WorkflowDelivery } from '../../main/workflow-deliveries.js'
+import { isRuleInvestigation } from '../../main/workflow-types.js'
 import { WorkflowSessionLink, type WorkflowSessions } from './WorkflowSessionLink.js'
 
 /** Keep-going nudges and scheduled prompts are never sent again from here: Discard, then turn keep going on or use Send now. */
@@ -20,7 +21,10 @@ export function DeliveryQueue({ deliveries, error, tabs, tasks }: WorkflowSessio
     {(error || failure) && <p role="status">{error || failure}</p>}
     <ul>{pending.map(d => <li key={d.id}><strong>{d.source}</strong><span>{d.state}</span>
       <WorkflowSessionLink sessionId={d.sessionId} tabs={tabs} tasks={tasks} onError={setFailure} />
-      {d.state === 'uncertain' && (desktopSendDelivery(d) ? <>
+      {d.state === 'uncertain' && (isRuleInvestigation(d.source) ? <>
+        <p>This investigation may have already run. Inspect the linked session and continue there manually if needed. Discard this handoff to release its slot.</p>
+        <button type="button" onClick={() => act(d.id, 'discard')}>Discard handoff</button>
+      </> : desktopSendDelivery(d) ? <>
         <p>This {d.scope.startsWith('schedule:') ? 'scheduled prompt' : 'keep-going nudge'} may have already run. Inspect the linked session, then discard it here.
           {d.scope.startsWith('schedule:') ? ' Discarding resolves this occurrence and may end its schedule.' : ' Turn keep going on again to continue.'}</p>
         <button type="button" onClick={() => act(d.id, 'discard')}>Discard handoff</button>

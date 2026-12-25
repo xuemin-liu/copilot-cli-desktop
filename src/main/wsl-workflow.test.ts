@@ -6,6 +6,8 @@ import {tmpdir} from 'node:os'
 import type { WslClient } from './wsl-client.js'
 import type { WslRequest } from './wsl-protocol.js'
 import { LinuxReviewJobs } from './wsl-workflow-reviews.js'
+import { BUSY_CALLS_PER_HOUR, GithubPollBudget, RATE_LIMIT_BACKOFF_MS } from './workflow-followups.js'
+import { PrReviewQueue } from './pr-review-queue.js'
 import { readWorkflowAccount, workflowRoute } from './wsl-workflow.js'
 import { GithubReadFailed } from './workflow-github.js'
 import { wslSource } from './wsl-workflow-source.js'
@@ -72,6 +74,51 @@ test('task ownership survives restart and rejects the same conversation in a dif
   assert.throws(()=>tasks.submitted('conversation','other','other'),/another project/)
   assert.throws(()=>tasks.manual('conversation','first','other',true,{repositoryPath:wslKey({...location,guid:'new'})}),/another project/)
   assert.equal(tasks.active('conversation')?.projectId,'first')
+  const local=tasks.submitted('local','parent','local request',{repositoryPath:'/repo'})
+  assert.equal(tasks.submitted('local','nested','continue',{repositoryPath:'/repo/src'}).id,local.id)
+  assert.throws(()=>tasks.submitted('local','nested','switch',{repositoryPath:wslKey(location)}),/another project/)
+})
+
+test('a Linux queue waits for capacity, then persists a refused inspection without replay',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'linux-queue-'))
+  const taskPath=join(dir,'tasks.sqlite'), jobPath=join(dir,'jobs.sqlite')
+  let tasks=new WorkflowStore(taskPath),attempts=0,listed=false
+  const repo={full_name:repository}
+  const client={call:async()=>{attempts++;throw new Error('Fetch the missing branch')}} as unknown as WslClient
+  const host:ConstructorParameters<typeof LinuxReviewJobs>[1]={
+    get tasks(){return tasks}, allowed:()=>true,capacity:()=>true,confirm:async()=>false,changed(){},
+    project:async()=>({workspace:wslKey(location),settings:'one',reviewers:[{cli:'codex',id:'review'}],client:()=>client,
+      reviewer:()=>{throw new Error('No launch expected')}}),
+    source:async()=>({owner:identity,api:async path=>path==='user'?{id:7}:
+      {state:'open',number:1,user:{id:7},head:{sha:'a'.repeat(40),ref:'topic',repo},base:{sha:'b'.repeat(40),ref:'main',repo}}}),
+  }
+  let jobs=new LinuxReviewJobs(jobPath,host)
+  t.after(async()=>{jobs.close();tasks.close();await rm(dir,{recursive:true,force:true})})
+  const queue=()=>new PrReviewQueue(join(dir,'queue.json'),{
+    candidates:async()=>({repository,owner:identity,pulls:listed?[{url,author:'me',title:'PR',number:1,reason:null,createdAt:Date.now()}]:[]}),
+    start:(url,id,owner)=>jobs.startQueued(id,url,owner!,wslKey(location))
+  })
+  const initial=queue()
+  await initial.enable('project')
+  listed=true
+  host.capacity=()=>false
+  await initial.tick()
+  assert.equal(attempts,0)
+  assert.equal(tasks.list().length,0)
+  host.capacity=()=>true
+  await queue().tick()
+  jobs.close();tasks.close()
+  tasks=new WorkflowStore(taskPath)
+  jobs=new LinuxReviewJobs(jobPath,host)
+  await queue().tick()
+  await jobs.tick()
+  assert.equal(attempts,1)
+  assert.equal(jobs.count(),0)
+  const [notice]=tasks.list()
+  assert.equal(notice?.outcome,'blocked')
+  assert.equal(notice?.reviewOnly,true)
+  assert.equal(notice?.pullUrl,url)
+  assert.match(notice!.summary,/Fetch both PR branches.*review PR 1/)
 })
 
 test('Linux reviews reconcile lost posts, superseded revisions and interrupted seats across restart',async t=>{
@@ -85,20 +132,24 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
   let onTurn:(()=>void)|undefined, denyPost=false, disconnected=false
   let latePush=false, settings='one', actor=7, retargeted=false
   let untilStale=0, replacement='b'
+  let now=0,limited=false,checks=0
+  const budget=new GithubPollBudget(()=>now)
   const items:object[]=[]
   const client={close(){},async call(req:WslRequest,before?:()=>void,authorize?:()=>Promise<boolean>){
     before?.()
     switch(req.op){
-      case 'pull-check':
+      case 'workflow-pull-check':
+        checks++
+        if (limited) return {calls:5,rateLimited:true,check:null}
         if(untilStale>0 && --untilStale===0) {
           head=replacement.repeat(40)
           throw new Error('Revision changed before first checkout')
         }
-        return {
+        return {calls:5,rateLimited:false,check:{
         inspection:{complete:true,modifiedAgentConfigs:[]},
         pin:{identity,repository:'https://github.com/'+repository,head,base},
         snapshot:{head,base,items,actorId:7,open:true,merged:false,sameRepo:true,
-          pull:{headRepo:repository,baseRepo:repository,headRef:'topic',baseRef:'main',number:1}}}
+          pull:{headRepo:repository,baseRepo:repository,headRef:'topic',baseRef:'main',number:1}}}}
       case 'reviewer-open': opens++;return '/tmp/copilot-local-review-ABC123'
       case 'reviewer-turn':
         onTurn?.()
@@ -130,15 +181,17 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
     }
   }} as unknown as WslClient
   const host:ConstructorParameters<typeof LinuxReviewJobs>[1]={
-    tasks,allowed:(_id,_workspace,expected)=>allowed && (!expected || expected===settings),capacity:()=>true,confirm:async()=>false,changed(){},
+    tasks,budget,allowed:(_id,_workspace,expected)=>allowed && (!expected || expected===settings),capacity:()=>true,confirm:async()=>false,changed(){},
     project:async()=>{
       if (!running || retargeted) throw new Error('stopped')
       disconnected=false
       return {workspace:wslKey(location),settings,reviewers:[{cli:'codex',id:'review'}],client:()=>client,reviewer:()=>({call:client.call,close(){disconnected=true}})}
     },
-    source:async()=>({owner:identity,api:async path=>path==='user'?{id:actor}:
+    source:async(_project,_repo,_owner,_explicit,record)=>({owner:identity,api:async path=>{
+      record?.(path==='user'?2:3)
+      return path==='user'?{id:actor}:
       path.endsWith('/issues/1/comments?per_page=100')?(incomplete?[]:[items]):
-      {state:'open',number:1,user:{id:7},head:{sha:head,ref:'topic',repo},base:{sha:base,ref:retargeted?'release':'main',repo}}}),
+      {state:'open',number:1,user:{id:7},head:{sha:head,ref:'topic',repo},base:{sha:base,ref:retargeted?'release':'main',repo}}}}),
   }
   let jobs=new LinuxReviewJobs(file,host)
   t.after(async()=>{jobs.close();tasks.close();await rm(dir,{recursive:true,force:true})})
@@ -165,6 +218,26 @@ test('Linux reviews reconcile lost posts, superseded revisions and interrupted s
   await jobs.tick()
   assert.equal(posts,1)
   assert.equal(tasks.list()[0]?.outcome,'ready')
+  const before=budget.lastHour()
+  await jobs.tick()
+  assert.equal(budget.lastHour()-before,13,'eight relayed reads and five evidence reads')
+  limited=true
+  await jobs.tick()
+  assert.equal(budget.limited(),true)
+  assert.match(tasks.list()[0]!.summary,/rate limit/)
+  const stoppedAt=checks
+  now+=RATE_LIMIT_BACKOFF_MS-1
+  limited=false
+  await jobs.tick()
+  assert.equal(checks,stoppedAt)
+  now++
+  await jobs.tick()
+  assert.equal(checks,stoppedAt+1)
+  budget.record(BUSY_CALLS_PER_HOUR)
+  await jobs.tick()
+  await jobs.tick()
+  assert.equal(checks,stoppedAt+2,'busy monitoring skips every other minute')
+  now+=3_600_001
   // Both revisions are claimed and then superseded before a checkout. Neither has a receipt.
   head='0'.repeat(40)
   for (replacement of ['1','0']) {

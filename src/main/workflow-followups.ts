@@ -71,6 +71,30 @@ export const BUSY_CALLS_PER_HOUR=2400
 export const BUSY_POLL_MS=30_000
 /** After a rate-limit answer, no grant reads GitHub for this long. */
 export const RATE_LIMIT_BACKOFF_MS=5*60_000
+
+/** One rolling GitHub budget for follow-ups and Linux review monitors. */
+export class GithubPollBudget {
+  private readonly calls:number[]=[]
+  limitedUntil=0
+  constructor(private readonly now:()=>number=Date.now) {}
+  readonly record=(count:number)=>{
+    if (!Number.isSafeInteger(count) || count<1) return
+    const now=this.now()
+    for(let i=0;i<Math.min(count,20_000);i++)this.calls.push(now)
+    if(this.calls.length>20_000)this.calls.splice(0,this.calls.length-20_000)
+  }
+  lastHour():number {
+    const since=this.now()-3_600_000
+    while(this.calls.length&&this.calls[0]!<=since)this.calls.shift()
+    return this.calls.length
+  }
+  limited():boolean {return this.now()<this.limitedUntil}
+  backoff(error:unknown):boolean {
+    if (!(error instanceof GithubReadFailed && error.rateLimited))return false
+    this.limitedUntil=Math.max(this.limitedUntil,this.now()+RATE_LIMIT_BACKOFF_MS)
+    return true
+  }
+}
 const roleOf=(grant:Pick<FollowupGrant,'role'>):PrLoopRole=>grant.role??'follow-up'
 /** The evidence the person is shown: the same source, kind, head and base. */
 const sameApproval=(a:ApprovalEvidence,b:ApprovalEvidence):boolean=>a.ref===b.ref&&a.kind===b.kind&&a.head===b.head&&a.base===b.base
@@ -78,6 +102,7 @@ const limitOf=(grant:Pick<FollowupGrant,'limit'>):number=>grant.limit??10
 /** A legacy follow-up shares a PR with nothing; a fix loop and a review loop may share one, one of each. */
 const conflicts=(a:PrLoopRole,b:PrLoopRole):boolean=>a==='follow-up'||b==='follow-up'||a===b
 export interface FollowupHost {
+  budget?: GithubPollBudget
   source?: import('./wsl-workflow-source.js').OpenSource
   api: GithubApi; journal: WorkflowDeliveries; task(id:string): WorkflowTask|null;
   permissionKey(task:WorkflowTask): string|null;
@@ -116,15 +141,10 @@ export class WorkflowFollowups {
   private readonly defaultWrites=new Map<string,string>()
   private readonly busyAttempts=new Map<string,number>()
   private readonly snapshots=new Map<string,{at:number;read:Promise<GithubSnapshot>}>()
-  private readonly calls:number[]=[]
-  private rateLimitedUntil=0
+  private readonly budget:GithubPollBudget
   /** The host's API, counted: what PR loops cost per hour decides how often they poll. */
   private readonly api:GithubApi
-  private readonly recordCalls=(count:number)=>{
-    const now=this.now()
-    for(let i=0;i<Math.min(count,20_000);i++)this.calls.push(now)
-    if(this.calls.length>20_000)this.calls.splice(0,this.calls.length-20_000)
-  }
+  private readonly recordCalls=(count:number)=>this.budget.record(count)
   private counted(api:GithubApi,metered=false):GithubApi {
     if(metered)return api
     return (path,paged)=>{
@@ -134,6 +154,7 @@ export class WorkflowFollowups {
   }
   constructor(path:string,private readonly host:FollowupHost) {
     this.now=host.now??Date.now
+    this.budget=host.budget??new GithubPollBudget(this.now)
     this.api=this.counted((path,paged)=>host.api(path,paged))
     this.db=new DatabaseSync(path)
     try {
@@ -443,7 +464,7 @@ export class WorkflowFollowups {
     if(!this.intakeAuthorized(grant,task))return
     // A spent PR loop still reads the PR, so an approval or a merge is not missed; it only takes no new feedback.
     if(grant.total>=limitOf(grant)&&!grant.completeOnMerge&&!loop){this.health(grant,'limit');return}
-    if(Math.max(this.nextPoll.get(grant.id)??0,this.retryAt.get(grant.id)??0,this.rateLimitedUntil)>this.now())return
+    if(Math.max(this.nextPoll.get(grant.id)??0,this.retryAt.get(grant.id)??0,this.budget.limitedUntil)>this.now())return
     this.nextPoll.set(grant.id,this.now()+(loop?(this.callsLastHour()>BUSY_CALLS_PER_HOUR?BUSY_POLL_MS:PR_LOOP_POLL_MS):FOLLOWUP_POLL_MS))
     let snapshot:GithubSnapshot
     try{snapshot=await this.read(grant,false)}catch{this.health(grant,'source-unavailable');return}
@@ -583,12 +604,8 @@ export class WorkflowFollowups {
       for(const grant of retired.slice(-100))this.db.prepare('DELETE FROM followups WHERE id=?').run(grant.id)
     }
   }
-  /** GitHub calls in the last hour, by this controller. */
-  callsLastHour():number {
-    const since=this.now()-3_600_000
-    while(this.calls.length&&this.calls[0]!<=since)this.calls.shift()
-    return this.calls.length
-  }
+  /** GitHub calls in the last hour across controllers sharing this budget. */
+  callsLastHour():number {return this.budget.lastHour()}
   private snapshot(repository:string,number:number,checks:boolean,fresh:boolean):Promise<GithubSnapshot> {
     const key=`${repository.toLowerCase()}#${number}#${checks?'checks':'plain'}`,now=this.now()
     for(const [k,v] of this.snapshots)if(now-v.at>=SNAPSHOT_CACHE_MS)this.snapshots.delete(k)
@@ -621,7 +638,7 @@ export class WorkflowFollowups {
       const failures=(this.failures.get(grant.id)??0)+1
       this.failures.set(grant.id,failures)
       this.retryAt.set(grant.id,this.now()+Math.min(1_800_000,120_000*2**Math.min(failures-1,4)))
-      if(error instanceof GithubReadFailed&&error.rateLimited)this.rateLimitedUntil=Math.max(this.rateLimitedUntil,this.now()+RATE_LIMIT_BACKOFF_MS)
+      this.budget.backoff(error)
       throw error
     }
   }

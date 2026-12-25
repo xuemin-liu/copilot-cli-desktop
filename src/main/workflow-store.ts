@@ -138,10 +138,15 @@ export class WorkflowStore {
     const row = this.db.prepare('SELECT value FROM tasks WHERE session=? AND active=1').get(sessionId) as { value: string } | undefined
     return row ? decode(row.value) : null
   }
+  private checkLinuxOwner(task:WorkflowTask|null,projectId:string,metadata:TaskContext):void {
+    if (!task || (!task.repositoryPath?.startsWith('wsl:') && !metadata.repositoryPath?.startsWith('wsl:'))) return
+    if (task.projectId!==projectId || task.repositoryPath!==metadata.repositoryPath || task.worktreePath!==metadata.worktreePath)
+      throw new Error('This conversation already has a task in another project.')
+  }
   submitted(sessionId: string, projectId: string, request: string, metadata:TaskContext = {}): WorkflowTask {
     if (!isValidSessionId(sessionId)) throw new Error('Invalid session')
     const current = this.active(sessionId)
-    if (current && (current.projectId !== projectId || (current.repositoryPath?.startsWith('wsl:') && (current.repositoryPath!==metadata.repositoryPath || current.worktreePath!==metadata.worktreePath)))) throw new Error('This conversation already has a task in another project.')
+    this.checkLinuxOwner(current,projectId,metadata)
     if (current) { const next: WorkflowTask = { ...current, ...context(metadata), outcome: 'working', question:'',...(current.awaitingSubmission?{request:text(request.slice(0,16_000),4000),awaitingSubmission:false}:{}), updatedAt: Date.now() }; this.save(next); return next }
     this.db.exec('BEGIN IMMEDIATE')
     try {
@@ -165,7 +170,7 @@ export class WorkflowStore {
   manual(sessionId:string,projectId:string,title:string,replace:boolean,metadata:TaskContext={}):WorkflowTask {
     if(!isValidSessionId(sessionId)||typeof replace!=='boolean'||!text(title,120).trim())throw new Error('Invalid task choice')
     const previous=this.active(sessionId)
-    if (previous && (previous.projectId !== projectId || (previous.repositoryPath?.startsWith('wsl:') && (previous.repositoryPath!==metadata.repositoryPath || previous.worktreePath!==metadata.worktreePath)))) throw new Error('This conversation already has a task in another project.')
+    this.checkLinuxOwner(previous,projectId,metadata)
     if(previous&&!replace)throw new Error('This session already has an active task')
     if(!previous&&replace)throw new Error('The original task is no longer active')
     this.db.exec('BEGIN IMMEDIATE')

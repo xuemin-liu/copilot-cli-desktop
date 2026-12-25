@@ -10,7 +10,7 @@ import { TaskWarnings } from './task-warnings.js'
 import { KEEP_GOING_MARKER, KeepGoingLoop, PERSON_STOPS, desktopNonceLine, keepGoingView, markerInFinal, newNonce, nudgeText, type KeepGoingStop, type KeepGoingView } from './keep-going.js'
 import { SCHEDULE_LATE_MS, ScheduleRejected, WorkflowSchedules, parseScheduleScope, recoverOccurrence, scheduleScope, scheduleTick, scheduleViews, scheduledText, type ScheduleView } from './workflow-schedules.js'
 import { randomBytes, randomUUID, createHash } from 'node:crypto'
-import { WorkflowFollowups, type FollowupGrant } from './workflow-followups.js'
+import { GithubPollBudget, WorkflowFollowups, type FollowupGrant } from './workflow-followups.js'
 import { PrLoopPosts, PrPostRejected } from './pr-loop-posts.js'
 import { prLoopRequest, prQueueRequest } from './pr-loop-request.js'
 import { PrReviewQueue, QUEUE_FILE, QueueBlocked, startupReopens } from './pr-review-queue.js'
@@ -41,8 +41,9 @@ import { attachmentDraft, AttachmentBatch, SessionAttachments, sessionAttachment
   type FileAction, type FileChoice, type FileTarget } from './wsl-attachments.js'
 import { snapshotSkills } from './wsl-personal-skills.js'
 import { checkDistribution, distributionRunning, listWslDistributions } from './wsl-process.js'
-import { wslSource, WorkflowSourceError, type OpenSource } from './wsl-workflow-source.js'
+import { wslCheckerContext, wslSource, WorkflowSourceError, type OpenSource } from './wsl-workflow-source.js'
 import { LinuxReviewJobs } from './wsl-workflow-reviews.js'
+import { isRuleInvestigation } from './workflow-types.js'
 import { isWslShare, localFolder, workspaceLabel, wslKey, wslKeyRoot, type WslLocation } from './wsl-location.js'
 import { TieredReviews } from './tiered-review.js'
 import { openTieredReviewStorage, prepareTieredInput, reviewDiffLocations, readTieredRevision, sameTieredRevision } from './tiered-review-input.js'
@@ -2821,7 +2822,7 @@ async function startLinuxTieredReview(profile:WorkspaceProfile,url:string,settin
           signal.throwIfAborted()
           const diff=await client.call({op:'tier-prepare',revision},current)
           return {revision,diff,locate:reviewDiffLocations(diff),
-            checkerContext:(findings)=>client.call({op:'tier-context',findings:[...findings]},current),
+            checkerContext:wslCheckerContext(client,current),
             async dispose(){try{await client.call({op:'reviewer-close'})}finally{client.close()}}}
         } catch(error){client.close();throw error}
       },
@@ -2876,6 +2877,7 @@ async function startTieredPrReview(url: string, profile: WorkspaceProfile, setti
  * a project whose origin is that repository, the desktop's own clone at the PR head, a sandboxed session there with the
  * first review as its first prompt, and then the review loop.
  */
+const githubPollBudget=new GithubPollBudget()
 let linuxReviews:LinuxReviewJobs|undefined
 function openLinuxReviews() {
   if (linuxReviews) return linuxReviews
@@ -2883,7 +2885,7 @@ function openLinuxReviews() {
   if (!tasks) throw new Error('Task storage is unavailable.')
   const profile=(id:string)=>desktopConfig.profiles.find(p=>p.id===id)
   const jobs=new LinuxReviewJobs(join(app.getPath('userData'),'linux-reviews.sqlite'),{
-    tasks,source:projectSource,changed:()=>broadcastState(),
+    tasks,budget:githubPollBudget,source:projectSource,changed:()=>broadcastState(),
     async project(id) {
       const p=profile(id)
       if (!p?.wsl || !await distributionRunning(p.wsl)) throw new Error('Start the original WSL distribution before reviewing.')
@@ -2954,7 +2956,8 @@ async function linuxChatRequest(tab:DesktopSessionTab,profile:WorkspaceProfile,s
     const me=await source.api('user') as {login:string}
     let number='number' in loop?loop.number:null
     if (number===null && loop.kind!=='queue-on') {
-      const listing=await reviewCandidates(profile.id,tier.tier!=='existing')
+      // An author loop may run alongside a reviewer. Still require an owned, same-repository PR.
+      const listing=await reviewCandidates(profile.id,loop.kind==='fix' || tier.tier!=='existing')
       let mine=listing.pulls.filter(p=>!p.reason)
       if (loop.kind==='fix') {
         const client=await wslSessionClient(profile,tab.wslWorktree?.path,tab.id)
@@ -3007,7 +3010,9 @@ async function startPrReview(url:string,profileId?:string,owner?:string):Promise
   const project=desktopConfig.profiles.find(candidate=>candidate.id===profileId)
   if (project?.wsl) {
     await openFollowups()
-    await openLinuxReviews().start(project.id,url,owner)
+    const jobs=openLinuxReviews()
+    if (owner) await jobs.startQueued(project.id,url,owner,wslKey(project.wsl))
+    else await jobs.start(project.id,url)
     return {profileId:project.id}
   }
   if (owner) throw new Error('Restore the original Linux workspace.')
@@ -3199,8 +3204,8 @@ async function reviewCandidates(profileId:string,advisory=false):Promise<import(
   }
   const repository=await origin()
   if(!repository)throw new Error('Check the GitHub origin.')
-  const {api,owner}=await projectSource(profileId,repository)
-  const [pages,me]=await Promise.all([api(`repos/${repository}/pulls?state=open&per_page=100`,true),api('user')]) as [unknown,{id?:unknown}]
+  const {api,owner}=await projectSource(profileId,repository,undefined,false,githubPollBudget.record).catch(error=>{githubPollBudget.backoff(error);throw error})
+  const [pages,me]=await Promise.all([api(`repos/${repository}/pulls?state=open&per_page=100`,true),api('user')]).catch(error=>{githubPollBudget.backoff(error);throw error}) as [unknown,{id?:unknown}]
   if(!Array.isArray(pages)||!pages.every(Array.isArray)||!me||!Number.isSafeInteger(me.id))throw new Error('GitHub did not list the pull requests')
   const loops=new Set((followups?.list()??[]).filter(g=>g.enabled&&g.role==='reviewer'&&g.repository.toLowerCase()===repository).map(g=>g.number))
   const pulls=(pages as unknown[][]).flat().filter((pull):pull is Record<string,any>=>!!pull&&typeof pull==='object'&&Number.isSafeInteger((pull as {number?:unknown}).number))
@@ -3223,7 +3228,7 @@ async function retireReviewQueue(profileId:string):Promise<void> {
 let reviewQueueTimer:NodeJS.Timeout|null=null
 async function openReviewQueue():Promise<PrReviewQueue>{
   if(!reviewQueue)reviewQueue=new PrReviewQueue(join(app.getPath('userData'),QUEUE_FILE),{candidates:reviewCandidates,start:(url,profileId,owner)=>startPrReview(url,profileId,owner).then(()=>{}),
-      paused:profileId=>workflowsPaused(profileId),
+      paused:profileId=>workflowsPaused(profileId) || githubPollBudget.limited(),
       ruleReviews:ruleReviewsNewPulls,exists:profileId=>desktopConfig.profiles.some(profile=>profile.id===profileId)})
   // Every caller waits for the one read of the file, also a second one that comes while the first still reads.
   await reviewQueue.load()
@@ -3272,7 +3277,7 @@ async function openFollowups():Promise<WorkflowFollowups> {
     if(shuttingDown())throw new Error('Desktop is closing')
     await ensurePrLoopPosts().catch(()=>{})
     const controller=new WorkflowFollowups(join(app.getPath('userData'),'workflow-followups.sqlite'),{
-      api,source:projectSource,journal:deliveryJournal,projectAvailable:id=>desktopConfig.profiles.some(profile=>profile.id===id),
+      api,budget:githubPollBudget,source:projectSource,journal:deliveryJournal,projectAvailable:id=>desktopConfig.profiles.some(profile=>profile.id===id),
       postsSettled:id=>prPosts?.settled(id)??false,
       externalReviewerActive:(repo,num)=>tempReviewers.activeForPull(repo,num)!==null || !!linuxReviews?.has(repo,num),
       externalActiveSources:()=>tempReviewers.activeCount()*2+(linuxReviews?.count()??0),
@@ -3357,7 +3362,12 @@ function linkTaskContext(tabId:string,extra:import('./workflow-types.js').TaskCo
   if (!tab?.lastSessionId || !isTaskConversation(tab) || !workflowStore) return
   try {
     const active=workflowStore.active(tab.lastSessionId)
-    if (!active || active.projectId!==tab.workspaceProfileId || (tab.wslDistro && active.repositoryPath!==taskContext(tab).repositoryPath)) return
+    if (!active) return
+    if (tab.wslDistro || active.repositoryPath?.startsWith('wsl:')) {
+      const context=taskContext(tab)
+      if (!tab.wslDistro || active.projectId!==tab.workspaceProfileId || active.repositoryPath!==context.repositoryPath
+        || active.worktreePath!==context.worktreePath) return
+    }
     workflowStore.link(tab.lastSessionId, { ...taskContext(tab), ...extra })
     if (taskWarnings.clear(tabId, 'context')) broadcastState()
   } catch {
@@ -12416,7 +12426,7 @@ async function runMeetingCommand(tabId: string, command: Exclude<MeetingCommand,
           return { ok: false, message: workflowError ?? 'Task tracking is unavailable.' }
         }
         const tracked=store.active(request.sessionId)
-        if (tracked && (tracked.projectId!==currentTab.workspaceProfileId || tracked.repositoryPath?.startsWith('wsl:')))
+        if (tracked?.repositoryPath?.startsWith('wsl:'))
           return {ok:false,message:'Open the original task conversation.'}
         const reporting = command === 'task-report'
         let task
@@ -17911,6 +17921,8 @@ ipcMain.handle('desktop:delivery-action', async (event, id: unknown, action: unk
   if (typeof id !== 'string' || !isValidSessionId(id) || (action !== 'retry' && action !== 'discard')) throw new Error('Invalid handoff action')
   if (!deliveryJournal || deliveryError) throw new Error('Handoff history is unavailable')
   const target = deliveryJournal.get(id)
+  if (action==='retry' && target && isRuleInvestigation(target.source))
+    throw new Error('Inspect the investigation session, continue there manually if needed, then discard the handoff.')
   const desktopSend = target !== null && (target.scope.startsWith('keep-going:') || parseScheduleScope(target.scope) !== null)
   if (action === 'retry' && desktopSend) throw new Error('A keep-going or scheduled prompt is never sent again by itself. Discard it, then use Send now on the schedule or turn keep going on again.')
   if (action === 'discard' && desktopSend && target) {

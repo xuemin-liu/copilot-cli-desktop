@@ -7,6 +7,16 @@ import { distributionRunning } from './wsl-process.js'
 
 export class WorkflowSourceError extends Error {}
 export type ProjectSource = { api: GithubApi; owner?: string; metered?: boolean }
+
+export function wslCheckerContext(client: Pick<WslClient,'call'>, current: () => void): import('./tiered-review.js').ReviewInput['checkerContext'] {
+  return async (findings, signal, warn) => {
+    signal.throwIfAborted()
+    const result = await client.call({op:'tier-context',findings:[...findings]},current)
+    signal.throwIfAborted()
+    if (result.warning) warn?.(result.warning)
+    return result.context
+  }
+}
 export type OpenSource = (projectId: string, repository: string, owner?: string, explicit?: boolean, recordCalls?: (count: number) => void) => Promise<ProjectSource>
 
 const problems = {

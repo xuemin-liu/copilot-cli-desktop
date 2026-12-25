@@ -39,8 +39,11 @@ test('a WSL task opens an existing tab and offers Linux recovery after close',as
   assert.match(closed,/original WSL project/)
   assert.ok(closed.includes(task.sessionId))
   const handoffs=renderToStaticMarkup(<DeliveryQueue tasks={store.list()} error={null} deliveries={[{
-    id:'handoff',sessionId:task.sessionId,source:'issue',revision:'one',scope:'rule',text:'',state:'uncertain',
+    id:'handoff',sessionId:task.sessionId,source:'github/owner/repo/ci/head/check',revision:'one',scope:'rule',text:'',state:'uncertain',
   }]} />)
+  assert.match(handoffs,/continue there manually/)
+  assert.match(handoffs,/Discard handoff/)
+  assert.doesNotMatch(handoffs,/Send again/)
   const history=renderToStaticMarkup(<WorkflowAutomations tasks={store.list()} profiles={[]} rules={[]} paused={false} pausedProjects={[]} previews={[{
     id:'item',ruleId:'rule',sessionId:task.sessionId,key:'source',revision:'one',version:'v',title:'Investigation',summary:'',createdAt:1,state:'started',
   }]} />)

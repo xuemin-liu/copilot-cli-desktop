@@ -170,7 +170,7 @@ interface Harness {
   reviewSlots(projectId: string): number
   linuxStopFixture(tabId:string,projectId:string,working:boolean):{id:string;canStart:()=>boolean;manualInterrupts:()=>number;loseProof():void;observe():void}
   linuxFollowupFixture(tabId:string,projectId:string):Promise<ReturnType<Harness['linuxStopFixture']> & {authorized():boolean}>
-  linuxChatFixture(tabId:string,kind:'scheduled'|'delivery'):Promise<{ok:boolean;message:string}>
+  linuxChatFixture(tabId:string,kind:'scheduled'|'delivery'|'fix'):Promise<{ok:boolean;message:string}>
   changeLinuxPermissions(projectId:string):void
   /** Whether the CLI's installed review-pr skill is the bundled one. */
   setReviewSkillBundled(bundled: boolean): void
@@ -1002,10 +1002,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           linuxChatFixture(tabId,kind) {
             const {session,tab}=this.prepareLinuxTab(tabId)
             const project=linuxTabProfile(tab,session)
-            const launch=kind==='scheduled'?scheduledProfile(project,'copilot'):deliveryProfile(project,{cli:'copilot',model:'model',reasoningEffort:'high'})
+            const launch=kind!=='delivery'?scheduledProfile(project,'copilot'):deliveryProfile(project,{cli:'copilot',model:'model',reasoningEffort:'high'})
             if(launch.permissionPreset==='full-access')throw new Error('Unattended launch retained full access')
             linuxProof=async()=>{throw new Error('Reached post-confirmation verification')}
-            return linuxChatRequest(tab,launch,session,{command:'pr-start',loop:{kind:'review',number:1},offset:1},()=>true)
+            if(kind==='fix')linuxReviews={has:()=>true,slots:()=>[],count:()=>1,close(){},interrupt(){}}
+            const loop=kind==='fix'?{kind:'fix',number:null}:{kind:'review',number:1}
+            return linuxChatRequest(tab,launch,session,{command:'pr-start',loop,offset:1},()=>true)
           },
           async linuxFollowupFixture(tabId,projectId) {
             const {tab}=this.prepareLinuxTab(tabId)
@@ -12088,6 +12090,23 @@ for(const kind of ['scheduled','delivery'] as const) test('Linux chat asks for a
   assert.equal(changed.length,1)
 }))
 
+test('Linux chat resolves an implicit fix on the current branch despite an active reviewer',async()=>fixture(async(h,directory)=>{
+  const {project,answers,tip,start}=await linuxReviews(h,directory,'full-access')
+  const repo={full_name:'owner/repo'}
+  const pr={number:1,state:'open',user:{id:8},head:{repo,ref:'topic',sha:tip},base:{repo,ref:'main',sha:start}}
+  answers['review-revision']=()=>({repository:'https://github.com/owner/repo.git'})
+  answers['rule-worktree']=()=>({repository:'owner/repo',branch:'topic',head:tip})
+  answers['workflow-read']=({path})=>({owner:'f'.repeat(64),data:path==='user'?{id:8,login:'viewer'}:path==='repos/owner/repo/pulls/1'?pr:[[pr]]})
+  h.createTestWindow()
+  const id=await h.createWslCopilot(project.id)
+  const asked=h.answerMessageBoxes(1)
+  assert.equal((await h.linuxChatFixture(id,'fix')).message,'Reached post-confirmation verification')
+  assert.match(asked[0]!.message,/owner\/repo\/pull\/1/)
+  pr.user.id=9
+  assert.match((await h.linuxChatFixture(id,'fix')).message,/Name one open PR/)
+  assert.equal(asked.length,1)
+}))
+
 test('Linux follow-up retains authorization while proof is missing, and Pause still interrupts once',async()=>fixture(async(h,directory)=>{
   const {project}=await linuxReviews(h,directory)
   const id=await h.createWslCopilot(project.id)
@@ -12130,6 +12149,7 @@ for(const heldFirst of [false,true])test('a WSL rule still interrupts once when 
   await pause(25)
   assert.equal(h.spawns.at(-1)!.written.filter(text=>text==='\x03').length,1)
   assert.equal(h.reviewSlots(project.id),1)
+  await assert.rejects(h.request('desktop:delivery-action',slot.id,'retry'),/continue there manually/)
   await h.request('desktop:delivery-action',slot.id,'discard')
   assert.equal(h.reviewSlots(project.id),0)
 }))

@@ -47,6 +47,9 @@ export interface QueueHost {
 }
 
 /** The queue's file in the desktop's data folder. */
+/** A transient refusal before a review task, claim or checkout exists. */
+export class ReviewCapacityBusy extends Error {}
+
 export const QUEUE_FILE = 'pr-review-queue.json'
 /**
  * What startup reopens from the data folder. The queue reopens from its own file: turning it on (or waiting for a PR
@@ -195,12 +198,12 @@ export class PrReviewQueue {
         if (!started) continue
         // The save awaited: a Stop that came meanwhile wins, and a pause holds the start for the next pass.
         if (this.revision(profileId) !== revision) continue
-        if (this.host.paused?.(profileId)) {
+        const defer = async () => {
           const wasExpected = latest.expected.find((e) => e.number === started.number)
           if (this.apply(profileId, revision, (state) => ({ ...state, seen: state.seen.filter((n) => n !== started.number),
             expected: wasExpected ? [...state.expected, wasExpected] : state.expected }))) await this.save()
-          continue
         }
+        if (this.host.paused?.(profileId)) { await defer(); continue }
         try {
           await this.host.start(started.url, profileId, listing.owner)
           const expected = latest.expected.find(item => item.number === started.number)
@@ -209,6 +212,7 @@ export class PrReviewQueue {
             return { ...state, enabled: true, activatedAt: now, seen: listing.pulls.map(pull => pull.number).slice(-5000) }
           })) await this.save()
         } catch (error) {
+          if (error instanceof ReviewCapacityBusy) { await defer(); continue }
           if (this.apply(profileId, revision, (state) => ({ ...state, lastError: `#${started.number}: ${message(error)}` }))) await this.save()
         }
       }

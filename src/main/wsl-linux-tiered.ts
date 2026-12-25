@@ -31,7 +31,11 @@ export class LinuxTieredInput {
     }
     const input=await this.input
     if (!input) throw new Error('Missing Linux review input.')
-    if (request.op==='tier-context') return input.checkerContext(request.findings,signal)
+    if (request.op==='tier-context') {
+      let warning: string | undefined
+      const context=await input.checkerContext(request.findings,signal,message=>{warning=message})
+      return {context,warning}
+    }
     return this.run(request.entry,request.instruction,{...request.packet,diff:input.diff,revision:input.revision},signal)
   }
   async close() {

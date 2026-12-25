@@ -4,7 +4,9 @@ import type { ReviewerEntry } from './reviewer-settings.js'
 import type { WorkflowStore } from './workflow-store.js'
 import type { WslClient } from './wsl-client.js'
 import type { LinuxPull, PullCheck } from './wsl-protocol.js'
-import { readGithubReceipt, parseGithubPullUrl, readGithubPullMetadata } from './workflow-github.js'
+import { GithubReadFailed, readGithubReceipt, parseGithubPullUrl, readGithubPullMetadata } from './workflow-github.js'
+import { ReviewCapacityBusy } from './pr-review-queue.js'
+import { BUSY_CALLS_PER_HOUR, GithubPollBudget } from './workflow-followups.js'
 import { readTieredRevision } from './tiered-review-input.js'
 import { validLinuxPull, exactLinuxPost, linuxVerdict } from './wsl-verdict.js'
 import { PR_LOOP_LIMIT, DEFAULT_PR_MARKER, isMarked } from './pr-loop-rules.js'
@@ -39,6 +41,7 @@ interface Project {
 }
 interface Host {
   tasks:WorkflowStore
+  budget?:GithubPollBudget
   source:OpenSource
   project(id:string):Promise<Project>
   allowed(id:string,workspace:string,settings?:string):boolean
@@ -62,7 +65,10 @@ export class LinuxReviewJobs {
   private readonly polling=new Set<string>()
   private readonly running=new Map<string,{project:string;stop():void}>()
   private closed=false
+  private readonly budget:GithubPollBudget
+  private skipBusyTick=false
   constructor(path:string,private readonly host:Host) {
+    this.budget=host.budget??new GithubPollBudget()
     this.db=new DatabaseSync(path)
     this.db.exec('CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, value TEXT NOT NULL)')
     // A disconnected worker may already have removed this path. Keep the ownership record
@@ -103,21 +109,53 @@ export class LinuxReviewJobs {
     this.interrupt()
     this.db.close()
   }
+  private async check(target:Project,pull:LinuxPull,guard?:()=>void):Promise<PullCheck> {
+    const result=await target.client().call({op:'workflow-pull-check',pull},guard)
+    this.budget.record(result.calls)
+    if (result.rateLimited) throw new GithubReadFailed(null,true)
+    if (!result.check) throw new Error('Check Linux GitHub access and fetch both PR branches.')
+    return result.check
+  }
+  /** Discovery records the PR before launching. Only a verified pre-claim
+   * capacity refusal can be deferred. Other failures need a durable task. */
+  async startQueued(project:string,url:string,owner:string,workspace:string) {
+    const {repository,number}=parseGithubPullUrl(url)
+    if (this.budget.limited() || !this.host.capacity(project,repository,number))
+      throw new ReviewCapacityBusy('Waiting for Linux reviewer capacity.')
+    try {
+      await this.start(project,url,owner)
+    } catch (error) {
+      if (error instanceof ReviewCapacityBusy) throw error
+      if (!this.closed && !this.has(repository,number)) {
+        const task=this.host.tasks.submitted(randomUUID(),project,'Queued Linux review of '+repository+' #'+number,
+          {repositoryPath:workspace,pullUrl:url,origin:'automation',reviewOnly:true})
+        this.host.tasks.automationStatus(task.id,'blocked',
+          'Review did not start. Check the PR, Linux sign-in and reviewer capacity. Fetch both PR branches from origin in WSL, then ask to review PR '+number+' in that project. End tracking here to dismiss this notice.')
+        this.host.changed()
+      }
+      throw error
+    }
+  }
   async start(project:string,url:string,expected?:string,current=()=>true) {
+    try { await this.prepare(project,url,expected,current) }
+    catch (error) { this.budget.backoff(error); throw error }
+  }
+  private async prepare(project:string,url:string,expected:string|undefined,current:()=>boolean) {
     const {repository,number}=parseGithubPullUrl(url)
     const id=repository.toLowerCase()+'/'+number
     const target=await this.host.project(project)
-    const source=await this.host.source(project,repository,expected)
+    const source=await this.host.source(project,repository,expected,false,this.budget.record)
     const revision=await readTieredRevision(source.api,url)
     if (!revision || !source.owner || !target.reviewers.length) throw new Error('Choose your own open same-repository PR and configure Linux reviewers.')
     const refs={head:revision.headRef,base:revision.baseRef}
     const pull={url,head:revision.head,base:revision.base,refs}
-    const checked=await target.client().call({op:'pull-check',pull,inspect:true})
+    const checked=await this.check(target,pull)
     const me=await source.api('user') as {id:number}
     if (this.closed || !validLinuxPull(pull,checked) || !checked.inspection || String(me.id)!==String(checked.snapshot.actorId)
       || !current() || !this.host.allowed(project,target.workspace,target.settings)
-      || !this.host.capacity(project,repository,number) || this.has(repository,number))
+      || this.has(repository,number))
       throw new Error('Check GitHub identity, Linux reviewer capacity, existing reservations and automatic work.')
+    if (!this.host.capacity(project,repository,number)) throw new ReviewCapacityBusy('Waiting for Linux reviewer capacity.')
     const previous=this.list().find(job=>job.id===id)
     const key=keyOf(checked)
     if (previous?.history.includes(key)) throw new Error('This revision already has a Linux review claim. Check Tasks and the PR.')
@@ -133,6 +171,10 @@ export class LinuxReviewJobs {
     void this.poll(job).catch(()=>this.host.changed())
   }
   async tick() {
+    if (this.budget.limited()) return
+    // The monitor ticks every minute. At high usage, skip every other background pass.
+    this.skipBusyTick=this.budget.lastHour()>BUSY_CALLS_PER_HOUR && !this.skipBusyTick
+    if (this.skipBusyTick) return
     await Promise.all(this.list().map(job=>this.poll(job)))
   }
   private async poll(job:Job) {
@@ -162,7 +204,7 @@ export class LinuxReviewJobs {
       }
       const {repository,number}=parseGithubPullUrl(job.url)
       if (receiptOnly) {
-        const source=await this.host.source(job.project,repository,job.owner)
+        const source=await this.host.source(job.project,repository,job.owner,false,this.budget.record)
         guard()
         if (!job.pending || source.owner!==job.owner) return
         const receipt=await readGithubReceipt(source.api,repository,number,job.actor,job.pending.body)
@@ -179,7 +221,7 @@ export class LinuxReviewJobs {
       const target=await this.host.project(job.project)
       guard()
       if (target.workspace!==job.workspace || target.settings!==job.settings) throw new Error('Linux settings changed.')
-      const source=await this.host.source(job.project,repository,job.owner)
+      const source=await this.host.source(job.project,repository,job.owner,false,this.budget.record)
       const metadata=await readGithubPullMetadata(source.api,repository,number)
       if (!metadata.open && !job.pending) {
         guard()
@@ -196,7 +238,7 @@ export class LinuxReviewJobs {
         if (!revision || revision.headRef!==job.refs.head || revision.baseRef!==job.refs.base)
           throw new Error('PR changed.')
         if (revision.head!==pull.head || revision.base!==pull.base) throw new Error('PR revision changed.')
-        const check=await target.client().call({op:'pull-check',pull,inspect:true},guard)
+        const check=await this.check(target,pull,guard)
         guard()
         if (!check.inspection || !validLinuxPull(pull,check) || String(check.snapshot.actorId)!==job.actor) throw new Error('Linux identity changed.')
         return check
@@ -285,7 +327,8 @@ export class LinuxReviewJobs {
       job.state='watching'
       this.save(job)
       this.note(job,'Review posted. Watching for updates and marked replies.','ready')
-    } catch {
+    } catch (error) {
+      const limited=this.budget.backoff(error)
       if (this.closed) return
       if (job.pending) this.note(job,'Publication uncertain. Check the PR. Desktop will reconcile without posting again.','needs-input')
       else if (!job.path && !checkoutOutstanding && job.state==='running') {
@@ -298,7 +341,8 @@ export class LinuxReviewJobs {
         job.state='held'
         this.save(job)
         this.note(job,'Review stopped after the claim. Check Linux reviewers and the PR. '+(job.path??''),'needs-input')
-      } else this.note(job,'Start WSL, run gh auth login, check project trust and fetch both PR branches.','blocked')
+      } else if (limited) this.note(job,'GitHub rate limit reached. Review polling will resume in five minutes.','blocked')
+      else this.note(job,'Start WSL, run gh auth login, check project trust and fetch both PR branches.','blocked')
     } finally {
       this.running.delete(job.id)
       this.polling.delete(job.id)

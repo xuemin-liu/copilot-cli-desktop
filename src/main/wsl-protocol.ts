@@ -177,6 +177,7 @@ export type WslRequest =
   | { op: 'reviewer-open'; code: CodePin | null; reviewer: ReviewerEntry; hostHead?: string }
   | { op: 'code-pin'; target?: DeliveryTarget; beforePush?: CodePin }
   | { op: 'pull-check'; pull: LinuxPull; inspect?: boolean; metadata?: boolean; handoff?: boolean }
+  | { op: 'workflow-pull-check'; pull: LinuxPull }
   | { op: 'pull-publish'; pull: LinuxPull; actor: string; body: string }
   | { op: 'reviewer-turn'; turn: LinuxReviewTurn }
   | { op: 'reviewer-close' }
@@ -227,11 +228,12 @@ interface Responses {
   'local-pin': LinuxReviewPin
   'code-pin': CodePin
   'pull-check': PullCheck
+  'workflow-pull-check': { calls:number; rateLimited:boolean; check:PullCheck|null }
   'pull-publish': number
   'tier-catalog': import('./cli-model-catalog.js').CliModelOption[]
   'tier-prepare': string
   'tier-run': { message:string; usage?:import('./tiered-review.js').ProviderUsage }
-  'tier-context': Record<string,string>
+  'tier-context': { context: Record<string,string>; warning?: string }
   'reviewer-open': string
   'reviewer-turn': string
   'reviewer-close': null
