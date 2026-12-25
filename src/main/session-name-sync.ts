@@ -142,7 +142,7 @@ export class PromptDraft {
 
   /** `awaitingFirstEnter`: the session may open on a screen of its own (the resume picker), where typed text would pick
    * something; it counts as a draft until the first Enter. */
-  constructor({ awaitingFirstEnter = false }: { awaitingFirstEnter?: boolean } = {}) {
+  constructor({ awaitingFirstEnter = false }: { awaitingFirstEnter?: boolean } = {}, private readonly onRename?: () => void) {
     this.content = awaitingFirstEnter ? 'typed' : 'empty'
     this.typedChars = awaitingFirstEnter ? null : 0
     this.pickerShowing = awaitingFirstEnter
@@ -189,6 +189,7 @@ export class PromptDraft {
       // What it submitted is not known when the caret moved: that may have been a command too.
       this.commandSubmitted = last === '\r' && !text.startsWith('\x1b[200~[meeting ') && (before === null || (before + text).trimStart().startsWith('/'))
       const sentText = sentNothing ? '' : before === null ? null : (before + prefix).replace(/\x1b\[20[01]~/g, '').trim()
+      if (last === '\r' && sentText && /^\/rename(?:\s|$)/i.test(sentText)) this.onRename?.()
       // Text whose caret moved is not known, but its first key is: it was a command only if that was "/" (or a recall).
       const mayBeCommand = sentText === null
         ? this.lineStart !== 'other'

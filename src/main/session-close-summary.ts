@@ -278,7 +278,7 @@ export async function generateCloseSummary(cli: SessionCli, sessionId: string, l
     return formatLocalSummary(local)
   }
   if (cli === 'claude' && (!launch.version || !await routeSupported(cli, launch, signal))) return null
-  const context = await readModelContext(cli, sessionId, launch.env, false)
+  const context = await readModelContext(cli, sessionId, launch.env)
   if (!context) return null
   const local = cli === 'copilot' ? formatLocalSummary(context.local) : null
   signal.throwIfAborted()

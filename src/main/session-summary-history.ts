@@ -7,7 +7,7 @@ import { redactDiagnosticText } from './desktop-diagnostics.js'
 import { normalizeSessionSummary } from './desktop-session-catalog.js'
 import { antigravitySteps, transcriptPath } from './session-transcript.js'
 import { visitSessionHistoryLines } from './session-history.js'
-import { SWITCH_CONTEXT_PREFIX, transferPreamble } from './session-transfer-format.js'
+import { SWITCH_CONTEXT_PREFIX, TRANSFER_GAP, transferPreamble } from './session-transfer-format.js'
 import { messageOf, nestedCopilotRecord } from './session-transfer.js'
 import { localSessionTitle } from './session-title.js'
 import { MAX_SESSION_SUMMARY } from './session-name.js'
@@ -83,10 +83,14 @@ function titleRequest(raw: string): string {
   for (const partial of [false, true]) {
     const prefix = transferPreamble(partial)
     if (!text.startsWith(prefix)) continue
-    const body = text.slice(prefix.length).trimStart().replace(/\r\n?/g, '\n')
-    if (/^(?:Assistant|System)\n/.test(body)) return ''
-    const task = body.replace(/^User\n/, '').split(/\n\n(?:User|Assistant|System)\n/, 1)[0]!.trimStart()
-    return task.startsWith(SWITCH_CONTEXT_PREFIX) ? '' : task
+    const body = text.slice(prefix.length).trimStart().replace(/\r\n?/g, '\n').replaceAll(TRANSFER_GAP, '\n\n')
+    if (!/^(?:User|Assistant|System)\n/.test(body)) return body.startsWith(SWITCH_CONTEXT_PREFIX) ? '' : body
+    for (const block of body.split(/\n\n(?=(?:User|Assistant|System)\n)/)) {
+      if (!block.startsWith('User\n')) continue
+      const task = block.slice(5).trimStart()
+      if (!task.startsWith(SWITCH_CONTEXT_PREFIX) && localSessionTitle(localExcerpt(task))) return task
+    }
+    return ''
   }
   return text
 }
@@ -429,20 +433,53 @@ export async function readAntigravitySummary(sessionId: string, env: NodeJS.Proc
   return { ...(request ? { request } : {}), ...(index?.reply ? { reply: index.reply } : {}) }
 }
 
+/** Keep a bounded tail for the model while following complete user records
+ * across the log. The goal and model come from the same read boundary. */
+async function visitTitleHistory(path: string, signal: AbortSignal, visit: (line: string, offset: number) => void) {
+  const recent = new Map<number, string>()
+  const { size } = await visitSessionHistoryLines(path, (line, offset) => {
+    signal.throwIfAborted()
+    visit(line, offset)
+    recent.set(offset, line)
+  }, {
+    allowPartial: true, allowEmpty: true,
+    checkpoint(end) {
+      for (const offset of recent.keys()) {
+        if (offset >= end - MAX_LOG_TAIL) break
+        recent.delete(offset)
+      }
+    },
+  })
+  return { recent, size }
+}
+
+async function readCopilotTitle(path: string, id: string, signal: AbortSignal) {
+  let head = ''
+  let request = ''
+  const { recent } = await visitTitleHistory(path, signal, (line, offset) => {
+    if (!offset) head = line
+    if (request) return
+    const message = messageOf('copilot', parse(line), id)
+    if (message?.role !== 'user') return
+    const excerpt = titleExcerpt(message.text)
+    if (localSessionTitle(excerpt)) request = excerpt
+  })
+  const context = extractCloseSummaryContext('copilot', head, [...recent.values()].join('\n'), id, true)
+  if (context && request) context.local.request = request
+  return context
+}
+
 /** After a rewind, Claude appends siblings. Carry the earliest goal down each
  * parent chain, retaining raw records only for the bounded model context. */
 async function readClaudeTitle(path: string, id: string, env: NodeJS.ProcessEnv, signal: AbortSignal) {
   interface Turn { offset: number; parent: Turn | undefined; goal: string | undefined }
   const nodes = new Map<string, Turn>()
-  const recent = new Map<number, string>()
   let first: string | undefined
   let tip = ''
   let linked = false
-  const { size } = await visitSessionHistoryLines(path, (line, offset) => {
-    signal.throwIfAborted()
+  const { recent, size } = await visitTitleHistory(path, signal, (line, offset) => {
     const event = parse(line)
     if (event.sessionId !== id || event.isSidechain) return
-    recent.set(offset, line)
     if ('parentUuid' in event || 'logicalParentUuid' in event) linked = true
     const message = messageOf('claude', event, id)
     const boundary = event.subtype === 'compact_boundary'
@@ -459,14 +496,6 @@ async function readClaudeTitle(path: string, id: string, env: NodeJS.ProcessEnv,
     if (typeof event.uuid !== 'string') return
     nodes.set(event.uuid, { offset, parent, goal })
     if (message || event.isCompactSummary || boundary) tip = event.uuid
-  }, {
-    allowPartial: true, allowEmpty: true,
-    checkpoint(end) {
-      for (const offset of recent.keys()) {
-        if (offset >= end - MAX_LOG_TAIL) break
-        recent.delete(offset)
-      }
-    },
   })
   // Older logs without parent metadata are chronological.
   const leaf = nodes.get(tip)
@@ -485,16 +514,16 @@ async function readClaudeTitle(path: string, id: string, env: NodeJS.ProcessEnv,
   return context
 }
 
-export async function readModelContext(cli: ModelSummaryCli, sessionId: string, env: NodeJS.ProcessEnv, forTitle: boolean) {
+export async function readModelContext(cli: ModelSummaryCli, sessionId: string, env: NodeJS.ProcessEnv) {
   const path = await transcriptPath(cli, sessionId, env)
   const log = path && await readTranscript(path)
   if (!log) return null
-  const context = extractCloseSummaryContext(cli, log.head, log.tail, sessionId, forTitle)
+  const context = extractCloseSummaryContext(cli, log.head, log.tail, sessionId)
   if (!context) return null
   if (cli === 'copilot' && log.truncated) {
     const headEnd = log.head.lastIndexOf('\n')
     const complete = headEnd >= 0 ? log.head.slice(0, headEnd) : ''
-    const request = complete ? extractCloseSummaryContext(cli, log.head, complete, sessionId, forTitle)?.local.request : undefined
+    const request = complete ? extractCloseSummaryContext(cli, log.head, complete, sessionId)?.local.request : undefined
     if (request) context.local.request = request
   }
   return context
@@ -507,9 +536,7 @@ export async function readTitleContext(cli: 'codex' | 'antigravity' | ModelSumma
     const local = await read(id, env, signal, true)
     return { local, model: null, messages: [] }
   }
-  if (cli === 'claude') {
-    const path = await transcriptPath(cli, id, env)
-    return path ? readClaudeTitle(path, id, env, signal) : null
-  }
-  return readModelContext(cli, id, env, true)
+  const path = await transcriptPath(cli, id, env)
+  if (!path) return null
+  return cli === 'claude' ? readClaudeTitle(path, id, env, signal) : readCopilotTitle(path, id, signal)
 }

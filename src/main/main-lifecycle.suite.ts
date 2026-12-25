@@ -6631,6 +6631,50 @@ test('history rename respects manual edits, automatic adoption, duplicates and t
   assert.equal(page.rows[0]?.summary, 'Separate preview')
 }))
 
+test('history rename yields to typed and confirmed Copilot renames but allows a pre-existing name', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.defaultResumeMode = 'new'
+  h.createTestWindow()
+  const tab = (await h.createMain()).tabs[0]!
+  const file = join(directory, 'session-state', tab.lastSessionId!, 'workspace.yaml')
+  const confirm = async (title: string) => {
+    await writeFile(file, 'name: ' + title + '\nuser_named: true\n')
+    await h.refreshNames()
+    assert.equal((await h.request('desktop:get-state')).tabs[0]!.title, title)
+  }
+  const start = async () => {
+    const started = titleGate<AbortSignal>()
+    const reply = titleGate<string>()
+    h.setCloseSummaryGenerator(async signal => {
+      started.resolve(signal)
+      return { text: await reply.promise, source: 'model' }
+    })
+    const result = h.request('desktop:rename-from-history', tab.id)
+    return { result, signal: await started.promise, finish: () => reply.resolve('Generated title') }
+  }
+  await writeSessionName(directory, tab.lastSessionId!, 'Automatic name')
+  await h.refreshNames()
+  const typed = await start()
+  await h.request('desktop:write-tab', tab.id, '/rename My new title')
+  await h.request('desktop:write-tab', tab.id, '\r')
+  assert.ok(typed.signal.aborted)
+  await confirm('My new title')
+  typed.finish()
+  await typed.result
+  const observed = await start()
+  await confirm('Another manual title')
+  assert.ok(observed.signal.aborted)
+  observed.finish()
+  await observed.result
+  assert.deepEqual(h.spawns[0]!.written, ['/rename My new title', '\r'])
+  const next = await start()
+  await h.refreshNames()
+  assert.ok(!next.signal.aborted)
+  next.finish()
+  assert.equal(await next.result, null)
+  assert.equal((await h.request('desktop:get-state')).tabs[0]!.title, 'Generated title')
+}))
+
 test('history rename requires the terminal owner and ignores late results after a transition', async () => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
   profile.tabs = [{ title: 'Before', lastSessionId: SOURCE }]

@@ -6191,7 +6191,7 @@ function cancelHeldInput(tabId: string,conversationChanged=false): void {
 /** A new process for the tab: its prompt starts empty, or on the resume picker. */
 function trackSessionName(tabId: string, env: NodeJS.ProcessEnv, picker: boolean): void {
   sessionNameRoots.set(tabId, copilotSessionRoot(env))
-  promptDrafts.set(tabId, new PromptDraft({ awaitingFirstEnter: picker }))
+  promptDrafts.set(tabId, new PromptDraft({ awaitingFirstEnter: picker }, () => titleRequests.get(tabId)?.abort()))
   renamesSent.delete(tabId)
 }
 
@@ -6218,7 +6218,17 @@ async function readSessionName(tabId: string): Promise<void> {
   const sessionId = tab.lastSessionId
   const known = copilotNames.get(tabId)
   const read = await readCopilotSessionName(root, sessionId, known?.sessionId === sessionId ? known : undefined)
-  if (tabsState.tabs.find((candidate) => candidate.id === tabId)?.lastSessionId === sessionId) copilotNames.set(tabId, { sessionId, ...read })
+  const current = tabsState.tabs.find(candidate => candidate.id === tabId)
+  if (current?.lastSessionId !== sessionId) return
+  copilotNames.set(tabId, { sessionId, ...read })
+  const request = titleRequests.get(tabId)
+  const before = request?.copilotName
+  // A user name newly confirmed by Copilot takes priority. Automatic names
+  // and confirmation of Desktop's own pending rename can arrive at any time.
+  if (request && before !== undefined && read.value?.userNamed && (!before?.userNamed || before.name !== read.value.name)) {
+    if (current.renamePending && current.title === read.value.name) request.copilotName = read.value
+    else request.abort()
+  }
 }
 
 /**
@@ -13779,7 +13789,8 @@ async function matchesCloseSummarySession(
 }
 
 // A request's controller is also its revision. Even renaming to the same text invalidates it.
-const titleRequests = new Map<string, AbortController>()
+type TitleRequest = AbortController & { copilotName?: CopilotSessionName | null }
+const titleRequests = new Map<string, TitleRequest>()
 const titleUnavailable = 'Could not verify this chat. Wait until the session is idle and try again.'
 const noTitle = 'No usable chat history yet. Send a request first.'
 
@@ -13791,7 +13802,7 @@ async function renameFromHistory(event: IpcMainInvokeEvent, tabId: string): Prom
     || inputTransitionPending(tabId) || ambiguousCloseSummarySessions.has(session)) return titleUnavailable
   if (titleRequests.has(tabId)) return null
 
-  const controller = new AbortController()
+  const controller: TitleRequest = new AbortController()
   titleRequests.set(tabId, controller)
   const cancel = () => controller.abort()
   const timeout = AbortSignal.timeout(30_000)
@@ -13839,7 +13850,13 @@ async function renameFromHistory(event: IpcMainInvokeEvent, tabId: string): Prom
       const target = { tabId, catalogId, session, sessionId, nativeKey }
       if (!await matchesCloseSummarySession(target, signal)) return titleUnavailable
       if (!matches()) return null
+      if (cli === 'copilot') {
+        await readSessionName(tabId)
+        if (!matches()) return null
+        controller.copilotName = knownSessionName(live) ?? null
+      }
       title = await generateSessionTitle(cli, sessionId, launch, signal)
+      if (cli === 'copilot' && matches()) await readSessionName(tabId)
       if (!matches()) return null
       if (!await matchesCloseSummarySession(target, signal)) return titleUnavailable
     }
