@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict'
 import { execFileSync, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { EventEmitter } from 'node:events'
+import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import test from 'node:test'
+import { pathToFileURL } from 'node:url'
+import { build } from 'esbuild'
+import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import { WslClient, WslReadTimeout, type WslRelayEndpoint, type WslGitHost } from './wsl-client.js'
 import { wslLaunch } from './wsl-process.js'
-import { encodeFrame, FrameReader, WSL_WORKTREE_PARTIAL } from './wsl-protocol.js'
+import { encodeFrame, FrameReader, WSL_WORKTREE_PARTIAL, type WslRequest, type WslSession } from './wsl-protocol.js'
+import { WslTelemetry } from './wsl-telemetry.js'
 
 const target = { name: 'Rocky10', guid: '11111111-2222-3333-4444-555555555555', root: '/' }
 const bundle = Buffer.from('workspace helper')
@@ -695,4 +700,78 @@ test('Linux publication checks the live reviewer after the forge read and ignore
   child.stdout.write(encodeFrame({ event: 'publish', id: 2 }))
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(frames, [{ id: 2, publishResult: false }])
+})
+
+test('a slow start keeps its launch connection for usage and limits, and a failed or cancelled one lets it go', async t => {
+  // The real preparation and session. Only the terminal and the look for an installed distribution are replaced.
+  const outfile = resolve('test-results/wsl-slow-start', randomUUID() + '.mjs')
+  t.after(() => rm(outfile, { force: true }))
+  const boundaries: Record<string, string> = {
+    './node-pty-backend.js': 'export const terminal = {}; export const spawnNodePty = (...args) => terminal.spawn(...args)',
+    './wsl-process.js': `export * from ${JSON.stringify(resolve('src/main/wsl-process.ts'))}; export async function checkDistribution() {}`,
+  }
+  await build({ stdin: { contents: 'export { prepareWslSession } from "./wsl-session.ts"; export { terminal } from "./node-pty-backend.js"', resolveDir: resolve('src/main') },
+    outfile, bundle: true, packages: 'external', platform: 'node', format: 'esm', plugins: [{ name: 'boundaries', setup(builder) {
+      builder.onResolve({ filter: /^\.\/(node-pty-backend|wsl-process)\.js$/ }, args => ({ path: args.path, namespace: 'boundary' }))
+      builder.onLoad({ filter: /.*/, namespace: 'boundary' }, args => ({ loader: 'js', contents: boundaries[args.path]!, resolveDir: resolve('src/main') }))
+    } }] })
+  const { prepareWslSession, terminal } = await import(pathToFileURL(outfile).href) as {
+    prepareWslSession: typeof import('./wsl-session.js').prepareWslSession
+    terminal: { spawn: () => Promise<unknown> }
+  }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(done => setImmediate(done)) }
+  const id = '45e2a568-f602-49c7-952b-00ce0012cd89'
+  const request: WslSession = { cli: 'codex', title: null, preset: 'default', launch: DEFAULT_SESSION_LAUNCH_CONFIG, resumeMode: 'auto-resume', id }
+
+  for (const ending of ['started', 'failed', 'cancelled'] as const) {
+    const { client, child } = createFixture('0123456789abcdef')
+    t.after(() => client.close())
+    const asked: string[] = []
+    const reader = new FrameReader(message => {
+      const { id: call, request } = message as { id: number; request: WslRequest }
+      asked.push(request.op)
+      child.stdout.write(encodeFrame({ id: call, result: request.op === 'launch'
+        ? { program: '/usr/bin/codex', args: ['resume', id], sessionId: id, version: '1', warning: null } : null }))
+    })
+    const opening = client.open()
+    await Promise.resolve()
+    child.stdout.write(Buffer.concat([compatible, ready]))
+    await opening
+    // The bootstrap and bundle come before the first frame.
+    child.stdin.read()
+    child.stdin.on('data', bytes => reader.push(bytes))
+    const telemetry = new WslTelemetry(() => null, () => {})
+    telemetry.setEnabled(true)
+    let exit = () => {}
+    let open!: (pty: unknown) => void, fail!: (error: Error) => void
+    terminal.spawn = () => new Promise((resolve, reject) => { open = resolve; fail = reject })
+    const { session } = await prepareWslSession(client, request, undefined as never, undefined, undefined, undefined, undefined, undefined, undefined,
+      (_session, live, cli) => telemetry.attach('tab', live, cli, id))
+    const starting = session.start()
+    starting.catch(() => {})
+    await settle()
+    t.mock.timers.tick(31_000)
+    assert.equal(client.closed, false, 'still starting: ' + ending)
+
+    if (ending === 'cancelled') void session.stop()
+    if (ending === 'failed') fail(new Error('No terminal'))
+    else {
+      const exits: (() => void)[] = []
+      exit = () => { for (const listener of exits) listener() }
+      open({ pid: undefined, onData() {}, onExit(listener: (event: object) => void) { exits.push(() => listener({ exitCode: 0 })) }, write() {}, resize() {}, kill() {}, dispose() {} })
+    }
+    if (ending === 'started') {
+      await starting
+      await settle()
+      assert.ok(asked.includes('quota'))
+      t.mock.timers.tick(31_000)
+      assert.equal(client.closed, false)
+      exit()
+    } else await assert.rejects(starting)
+    await settle()
+    t.mock.timers.tick(31_000)
+    assert.equal(client.closed, true, ending)
+    assert.equal(asked.includes('quota'), ending === 'started')
+  }
 })
