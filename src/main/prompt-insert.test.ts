@@ -19,6 +19,7 @@ test('a prompt insert is delivered only when a pane for that tab acknowledges it
 test('prompt text is bounded and never carries a bare Enter without bracketed paste', () => {
   assert.equal(promptInsertText('a\r\nb\nc', true), 'a\nb\nc')
   assert.equal(promptInsertText('a\r\nb\nc', false), 'a | b | c')
+  assert.equal(promptInsertText('odd\rname \r\r\n x', false), 'odd | name | x', 'a lone carriage return is an Enter too')
   assert.equal(promptInsertText('x'.repeat(20_000), true).length, 12_000)
   assert.equal(promptInsertText('tab\there\u0007bell\u001b[31mred', true), 'tab\therebell[31mred', 'control characters other than tab are stripped')
 })
