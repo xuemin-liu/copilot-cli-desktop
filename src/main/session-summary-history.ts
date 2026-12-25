@@ -6,6 +6,8 @@ import { antigravityDataRoot, claudeSelectionIn, codexSessionRollouts } from './
 import { redactDiagnosticText } from './desktop-diagnostics.js'
 import { normalizeSessionSummary } from './desktop-session-catalog.js'
 import { antigravitySteps, transcriptPath } from './session-transcript.js'
+import { visitSessionHistoryLines } from './session-history.js'
+import { SWITCH_CONTEXT_PREFIX } from './session-transfer-format.js'
 import { messageOf, nestedCopilotRecord } from './session-transfer.js'
 import { localSessionTitle } from './session-title.js'
 import { MAX_SESSION_SUMMARY } from './session-name.js'
@@ -101,6 +103,7 @@ export function extractCloseSummaryContext(cli: ModelSummaryCli, head: string, t
   const local: LocalSummaryText = {}
   let length = 0
   const add = (role: Message['role'], value: string): void => {
+    if (forTitle && role === 'user' && value.startsWith(SWITCH_CONTEXT_PREFIX)) return
     if (forTitle && role === 'user' && !local.request) {
       const excerpt = localExcerpt(value)
       if (localSessionTitle(excerpt)) local.request = excerpt
@@ -172,12 +175,51 @@ async function readTranscript(path: string) {
   }
 }
 
+/** A rollback can occur between the head and tail. Stream the bounded log,
+ * retaining just the first usable goal, its turn number and one deduplication key. */
+async function codexTitleGoal(path: string, id: string, signal: AbortSignal): Promise<LocalSummaryText> {
+  let turns = 0
+  let goal: { turn: number; request: string } | undefined
+  let previous: string | undefined
+  await visitSessionHistoryLines(path, (line, offset) => {
+    signal.throwIfAborted()
+    const event = parse(line)
+    const payload = row(event.payload)
+    if (offset === 0) {
+      if (event.type !== 'session_meta' || typeof payload.id !== 'string' || payload.id.toLowerCase() !== id.toLowerCase()
+        || row(payload.source).subagent) throw new Error('Invalid Codex session')
+      return
+    }
+    if (event.type === 'event_msg' && payload.type === 'thread_rolled_back') {
+      const count = payload.num_turns
+      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1 || count > turns) throw new Error('Invalid Codex rollback')
+      turns -= count
+      if (goal && goal.turn > turns) goal = undefined
+      previous = undefined
+      return
+    }
+    if (event.type === 'event_msg' && payload.type === 'task_started') previous = undefined
+    const message = messageOf('codex', event, id)
+    if (!message) return
+    if (message.role === 'assistant') { previous = undefined; return }
+    if (message.text === previous) return
+    previous = message.text
+    turns++
+    if (!goal && !message.text.startsWith(SWITCH_CONTEXT_PREFIX)) {
+      const request = localExcerpt(message.text)
+      if (localSessionTitle(request)) goal = { turn: turns, request }
+    }
+  }, { allowPartial: true, allowEmpty: true })
+  return goal ? { request: goal.request } : {}
+}
+
 export async function readCodexSummary(sessionId: string, env: NodeJS.ProcessEnv, signal: AbortSignal, forTitle = false): Promise<LocalSummaryText> {
   let path: string | undefined
   for await (const candidate of codexSessionRollouts(sessionId, env, signal)) {
     if (path) return {}
     path = candidate
   }
+  if (forTitle) return path ? codexTitleGoal(path, sessionId, signal) : {}
   const log = path && await readTranscript(path)
   if (!log) return {}
   const first = firstRecord(log.head)
@@ -187,10 +229,6 @@ export async function readCodexSummary(sessionId: string, env: NodeJS.ProcessEnv
     ? value.map(row).filter(part => part.type === type && typeof part.text === 'string').map(part => part.text).join('\n')
     : ''
   const local: LocalSummaryText = {}
-  const request = (value: string) => {
-    const excerpt = localExcerpt(value)
-    return !forTitle || localSessionTitle(excerpt) ? excerpt : ''
-  }
   // Do not use response_item user text: that stream also contains context supplied by the harness.
   const scan = (records: string, includeReplies: boolean): void => {
     for (const line of records.split('\n')) {
@@ -199,9 +237,9 @@ export async function readCodexSummary(sessionId: string, env: NodeJS.ProcessEnv
       const item = row(payload.item)
       if (event.type === 'event_msg') {
         if (payload.type === 'user_message' && typeof payload.message === 'string') {
-          local.request ||= request(payload.message)
+          local.request ||= localExcerpt(payload.message)
         } else if (payload.type === 'item_completed' && item.type === 'UserMessage') {
-          local.request ||= request(content(item.content, 'text'))
+          local.request ||= localExcerpt(content(item.content, 'text'))
         }
       } else if (includeReplies && event.type === 'response_item' && payload.type === 'message'
         && payload.role === 'assistant' && (payload.phase === 'final_answer' || payload.phase === undefined)) {
@@ -371,18 +409,55 @@ export async function readAntigravitySummary(sessionId: string, env: NodeJS.Proc
   return { ...(request ? { request } : {}), ...(index?.reply ? { reply: index.reply } : {}) }
 }
 
+/** Claude appends siblings after a rewind. Only the latest conversation leaf and
+ * its ancestors are visible. A missing ancestor outside the tail ends the walk. */
+function claudeTitleBranch(tail: string, id: string): string {
+  const lines = tail.split('\n')
+  const nodes = new Map<string, { index: number; parent: unknown }>()
+  let tip: string | null = null
+  let linked = false
+  for (const [index, line] of lines.entries()) {
+    const event = parse(line)
+    if (event.sessionId !== id || event.isSidechain) continue
+    if ('parentUuid' in event || 'logicalParentUuid' in event) linked = true
+    if (typeof event.uuid !== 'string') continue
+    const boundary = event.subtype === 'compact_boundary'
+    const parent = event.parentUuid ?? (boundary ? event.logicalParentUuid : null)
+    nodes.set(event.uuid, { index, parent })
+    if (messageOf('claude', event, id) || event.isCompactSummary || boundary) tip = event.uuid
+  }
+  // Some older logs are plain chronological records with no branch metadata.
+  if (!linked) return tail
+  if (!tip) return ''
+  const active: string[] = []
+  let after = lines.length
+  const last = nodes.get(tip)!.index
+  while (tip) {
+    const node = nodes.get(tip)
+    if (!node) break
+    if (node.index >= after) return ''
+    active.push(lines[node.index]!)
+    after = node.index
+    tip = typeof node.parent === 'string' ? node.parent : null
+  }
+  // A later local command can invalidate the model even before another turn.
+  // Never append an unlinked conversation message to the selected branch.
+  return active.reverse().concat(lines.slice(last + 1).filter(line => !messageOf('claude', parse(line), id))).join('\n')
+}
+
 export async function readModelContext(cli: ModelSummaryCli, sessionId: string, env: NodeJS.ProcessEnv, forTitle: boolean) {
   const path = await transcriptPath(cli, sessionId, env)
   const log = path && await readTranscript(path)
   if (!log) return null
-  const context = extractCloseSummaryContext(cli, log.head, log.tail, sessionId, forTitle)
+  const tail = forTitle && cli === 'claude' ? claudeTitleBranch(log.tail, sessionId) : log.tail
+  const context = extractCloseSummaryContext(cli, log.head, tail, sessionId, forTitle)
   if (!context) return null
   if (forTitle && cli === 'claude') {
     // Use the same snapshot as the title. A /model change clears askedModel until the
     // next ordinary reply confirms the new choice, so that interval stays local.
-    context.model = modelId(claudeSelectionIn(log.tail, !log.truncated, sessionId, env).selection.askedModel)
+    context.model = modelId(claudeSelectionIn(tail, !log.truncated, sessionId, env).selection.askedModel)
   }
-  if ((forTitle || cli === 'copilot') && log.truncated) {
+  if (cli === 'copilot' && log.truncated) {
     const headEnd = log.head.lastIndexOf('\n')
     const complete = headEnd >= 0 ? log.head.slice(0, headEnd) : ''
     const request = complete ? extractCloseSummaryContext(cli, log.head, complete, sessionId, forTitle)?.local.request : undefined

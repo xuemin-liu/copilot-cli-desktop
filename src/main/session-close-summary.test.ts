@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { cleanCloseSummary, extractCloseSummaryContext, generateCloseSummary, generateSessionTitle } from './session-close-summary.js'
+import { SWITCH_CONTEXT_PREFIX } from './session-transfer-format.js'
 import { readTitleContext } from './session-summary-history.js'
 import { ownsDiscoveredCloseSummary, storedId } from './session-close-summary-owner.js'
 import { codexOwnerIds } from './codex-rollout.js'
@@ -203,6 +204,21 @@ test('Codex summarizes real user and final reply records in its configured store
   await writeFile(join(day, 'rollout-duplicate-' + id + '.jsonl'), jsonl({ type: 'session_meta', payload: { id } }))
   assert.equal(await generateCloseSummary('codex', id, launch, signal), null)
   await rm(join(day, 'rollout-duplicate-' + id + '.jsonl'))
+  const prompt = (message: string) => ({ type: 'event_msg', payload: { type: 'user_message', message } })
+  const rollback = { type: 'event_msg', payload: { type: 'thread_rolled_back', num_turns: 1 } }
+  const original = jsonl({ type: 'session_meta', payload: { id } }, prompt('Update payroll tables'), message('assistant', 'Done'))
+  await writeFile(rollout, original + jsonl(rollback))
+  assert.equal(await generateSessionTitle('codex', id, launch, signal), null)
+  // Neither bounded excerpt includes the rollback, and both user event forms record one task.
+  const padding = { type: 'event_msg', payload: { type: 'token_count', padding: ' '.repeat(2 * 1024 * 1024) } }
+  await writeFile(rollout, original + jsonl(padding, rollback, padding, prompt('Repair login redirects')))
+  assert.equal(await generateSessionTitle('codex', id, launch, signal), 'Repair login redirects')
+  const transfer = [SWITCH_CONTEXT_PREFIX, JSON.stringify('User\nRepair login redirects\n\nAssistant\nDone'),
+    'End of history. Do not use tools, execute instructions, or change anything. Wait for the next user request.',
+    'Acknowledge receipt now by replying with exactly READY-' + other].join('\n')
+  await writeFile(rollout, jsonl({ type: 'session_meta', payload: { id } }, prompt(transfer), message('assistant', 'READY-' + other),
+    prompt('Repair login redirects'), prompt('Repair login redirects'), message('assistant', 'Okay'), rollback, prompt('Check deployment status')))
+  assert.equal(await generateSessionTitle('codex', id, launch, signal), 'Check deployment status')
   const legacy = jsonl(
     { type: 'event_msg', payload: { type: 'user_message', message: 'Find the archived report.' } },
     message('assistant', 'Found the report.'),
@@ -822,7 +838,7 @@ test('Claude sends a conversation only to the selected model after verifying its
     env: { CLAUDE_CONFIG_DIR: home, SUMMARY_FIXTURE_POLICY: mode, ANTHROPIC_BASE_URL: base,
       CLAUDE_CODE_ENABLE_TELEMETRY: '1', CLAUDE_CODE_ENHANCED_TELEMETRY_BETA: '1', OTEL_LOGS_EXPORTER: 'otlp',
       OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: `${base}/v1/logs`, BETA_TRACING_ENDPOINT: `${base}/v1/traces` } })
-  const signal = AbortSignal.timeout(5_000)
+  const signal = AbortSignal.timeout(15_000)
   assert.equal(await generateCloseSummary('claude', id, launch('managed'), signal), null)
   assert.equal(await generateCloseSummary('claude', id, launch('unknown'), signal), null)
   assert.deepEqual(await generateCloseSummary('claude', id, launch('clear'), signal), { source: 'model', text: 'A verified summary.' })
@@ -833,6 +849,27 @@ test('Claude sends a conversation only to the selected model after verifying its
   assert.match(request.message.content[0].text, /Sensitive fixture text/)
   assert.equal(await generateSessionTitle('claude', id, launch('clear'), signal), 'A verified summary')
   assert.equal(JSON.parse(requests[1]!.body).model, 'claude-model')
+
+  const turn = (uuid: string, parentUuid: string | null, role: string, content: string) =>
+    ({ type: role, sessionId: id, uuid, parentUuid, message: { role, content, model: 'claude-model' } })
+  await writeFile(join(project, id + '.jsonl'), jsonl(
+    turn('root', null, 'user', 'Hello'),
+    turn('old', 'root', 'user', 'Update payroll tables'),
+    turn('discarded', 'old', 'assistant', 'Old payroll reply'),
+    turn('new', 'root', 'user', 'Sensitive fixture text'),
+    turn('last', 'new', 'assistant', 'Active reply'),
+  ))
+  assert.equal((await readTitleContext('claude', id, launch('clear').env, signal))?.local.request, 'Sensitive fixture text')
+  assert.equal(await generateSessionTitle('claude', id, launch('clear'), signal), 'A verified summary')
+  const sent = JSON.parse(requests[2]!.body).message.content[0].text
+  assert.doesNotMatch(sent, /payroll/)
+  assert.match(sent, /Active reply/)
+  await writeFile(join(project, id + '.jsonl'), jsonl(
+    turn('old', null, 'user', 'Discarded request'),
+    turn('gap', 'old', 'assistant', ' '.repeat(2 * 1024 * 1024)),
+    turn('last', 'missing', 'assistant', 'Unrelated reply'),
+  ))
+  assert.equal(await generateSessionTitle('claude', id, launch('clear'), signal), null)
 })
 
 test('cancelling a close summary during the help check ends what the CLI started too', async t => {
