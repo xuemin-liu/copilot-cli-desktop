@@ -14960,6 +14960,8 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
   'manual double repeat caret', 'manual double repeat recalled', 'manual double repeat polled',
   'queued draft hints', 'queued transcript hints', 'answer cursor queue',
   'manual after shell approval', 'manual after shell key', 'unlisted approval', 'unlisted keep going',
+  'queued after key approval', 'queued after enter approval', 'panel transcript recall', 'panel transcript idle',
+  'answer boxed choice', 'answer boxed twice', 'answer boxed number', 'answer boxed typed', 'manual after two shells',
   'answer before poll', 'answer read gap', 'answer two steps', '/rename New name', '/changelog', '/undo', '/login', '/statusline',
   'answer choice', 'answer typed', 'answer then queue', 'queued while working', 'first quick', 'first abort', 'first missing',
   '/compact', '/mcp', '/diff', '/session',
@@ -15011,9 +15013,21 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       await write('/usa'); await write('\t'); frame('/usage'); await pause(200)
     }
     if (action === 'unknown control') await write('/unknown-control')
+    const hintFrame = (draft = '') => spawn.emitData('\x1b[2J\x1b[HThe help should say Enter to select · Esc to cancel\r\n────────\r\n❯ ' + draft + '\r\n────────\r\nInteractive · Manual Approval · / commands')
+    if (action.startsWith('panel transcript')) {
+      await write('/usage\r')
+      hintFrame()
+      await pause(200)
+      if (action === 'panel transcript recall') {
+        await write('\x1b[A')
+        hintFrame('recalled question')
+        await pause(200)
+      }
+    }
     if (action.startsWith('unlisted ')) { await write('/unlisted\r'); frame(); await write('real prompt') }
     if (action === 'manual after picker') { await write('/model\r'); await write('opus\r'); frame() }
     if (action.startsWith('manual after shell')) { await write('!ls\r'); frame() }
+    if (action === 'manual after two shells') { await write('!ls\r'); frame(); await write('!pwd\r'); frame() }
     if (action === 'manual after dropped prompt') { await write('queued\r'); await write('\x1b'); frame() }
     if (action === 'skill after command') {
       await write('/usage\r')
@@ -15030,7 +15044,35 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       unavailable = action === 'answer read gap'
       if (action !== 'answer before poll') h.desktopSendTick()
       await pause(300)
-      if (action.startsWith('answer ')) {
+      if (action.endsWith(' approval') && action.startsWith('queued ')) {
+        const screen = async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === tab)?.screenActivity
+        spawn.emitData('\x1b[2J\x1b[HAllow this command?\r\n❯ 1. Yes\r\n2. No')
+        await waitFor(screen, value => value === 'approval-needed', 'approval before queued question')
+        await write(action === 'queued after key approval' ? '1' : '\r')
+        frame('', '● Working esc esc edit prompt')
+        await waitFor(screen, value => value === 'working', 'return to the ordinary composer')
+        await write('queued question')
+      } else if (action.startsWith('answer boxed ')) {
+        const dialog = async (question: string) => {
+          const typed = action === 'answer boxed typed'
+          const lines = ['Question', question, ...(typed
+            ? ['❯', 'enter to add new line · ctrl+enter to submit · ctrl+s to submit (fallback)']
+            : ['❯ 1. Yes', '  2. No', '↑/↓ to select · enter to confirm · esc to cancel'])]
+          spawn.emitData('\x1b[2J\x1b[H' + ['╭' + '─'.repeat(76) + '╮',
+            ...lines.map(line => '│ ' + line.padEnd(74) + ' │'), '╰' + '─'.repeat(76) + '╯'].join('\r\n'))
+          await pause(200)
+        }
+        await dialog('Check the build?')
+        if (action === 'answer boxed twice') {
+          await write('\x1b[B')
+          await write('\r')
+          await dialog('Check the tests?')
+        }
+        if (action === 'answer boxed typed') {
+          await write('my answer')
+          await write('\x13')
+        } else await write(action === 'answer boxed number' ? '2' : '\x1b[B')
+      } else if (action.startsWith('answer ')) {
         frame('', 'Enter to select · Esc to cancel')
         await pause(200)
         await write(action === 'answer choice' ? '\x1b[B' : 'my answer')
@@ -15056,7 +15098,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     if (action === '/clear' || action === '/new') await write(action)
     if (action.startsWith('model')) await write('/model')
     if (['cancelled /resume', 'double Esc', 'open picker'].includes(action)) await write('/resume')
-    if (!first) await write('\r')
+    if (!first && !['panel transcript idle', 'answer boxed number', 'answer boxed typed'].includes(action)) await write('\r')
     if (action === 'answer two steps') {
       frame('Other', 'Enter to confirm · Esc to cancel')
       h.desktopSendTick()
@@ -15121,7 +15163,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       }
     }
     if (action === 'changed recipient') control.recipient = 'wsl:' + 'b'.repeat(64)
-    if (action !== 'open picker') frame()
+    if (action !== 'open picker' && action !== 'panel transcript idle') frame()
     if (action === 'manual quick') await write('\x1b[I') // A focus report is not an edit.
     if (action.endsWith('draft')) {
       await pause(200)
@@ -15173,7 +15215,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       await h.request('desktop:schedule-occurrence', held.id, 'send-now-here', (await confirmation()).token)
       await waitFor(pasted, messages => messages.length === 1, 'the person confirmed the last input')
     }
-    if (action.startsWith('manual double') || action.startsWith('queued ') || ['manual triple', 'answer then queue', 'answer cursor queue', 'first missing'].includes(action)) {
+    if (action.startsWith('manual double') || action.startsWith('queued ') || ['panel transcript recall', 'manual triple', 'answer then queue', 'answer cursor queue', 'first missing'].includes(action)) {
       assert.deepEqual(pasted(), [], 'the last submission still needs its own receipt')
       userMessages++
       for (let tick = 0; tick < 3; tick++) { h.desktopSendTick(); await pause(60) }

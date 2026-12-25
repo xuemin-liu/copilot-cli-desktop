@@ -216,9 +216,9 @@ export class TerminalActivity {
     return this.value === 'idle' ? this.copilotFrame() : null
   }
 
-  /** Only the controls beneath the current prompt can identify a question step.
-   * Draft text, transcript lines and cursor visibility are not controls. */
-  get copilotQuestionStep(): string | null {
+  /** Keep the transcript, composer and current controls separate, even on
+   * narrow terminals where the sidebar hint is omitted. */
+  get copilotInputFrame(): { empty: boolean; controls: string } | null {
     if (this.cli !== 'copilot') return null
     const rows = this.currentRows()
     if (!rows) return null
@@ -226,6 +226,32 @@ export class TerminalActivity {
     const top = rows.slice(0, bottom).findLastIndex(row => divider.test(row.trim()))
     if (top < 0 || bottom < top + 2 || !/^❯(?:\s|$)/.test(rows[top + 1]!.trimStart())) return null
     const controls = this.logicalRows(rows, bottom + 1, rows.length).join(' ').trim().toLowerCase()
+    return { empty: bottom === top + 2 && rows[top + 1]!.trim() === '❯', controls }
+  }
+
+  get copilotQuestionStep(): string | null {
+    if (this.cli !== 'copilot') return null
+    const rows = this.currentRows()?.map(row => row.trim()).filter(Boolean)
+    if (!rows) return null
+    // Copilot 1.0.105 asks inside a box, without the ordinary composer.
+    // Require the bottom of the live dialog, so an example in the transcript
+    // or a quoted question above an ordinary composer is never an answer.
+    const top = rows.findLastIndex(row => /^[╭┌][─━]/.test(row))
+    if (top >= 0 && /^[╰└][─━]+[╯┘]$/.test(rows.at(-1)!)) {
+      const body = rows.slice(top + 1, -1)
+      if (body.every(row => /^[│┃].*[│┃]$/.test(row))) {
+        const lines = body.map(row => row.slice(1, -1).trim()).filter(Boolean)
+        const title = rows[top]!.slice(1, -1).replace(/[─━]/g, '').trim() || lines.shift()
+        if (title === 'Question' && lines.length >= 2) {
+          const hint = lines.at(-1)!.toLowerCase()
+          const question = lines[0]!
+          if (/^↑\/↓ to select · enter to confirm · esc to cancel$/.test(hint)) return 'choices:' + question
+          if (/^enter to add new line · ctrl\+enter to submit(?: · |$)/.test(hint)) return 'text:' + question
+        }
+      }
+    }
+    const controls = this.copilotInputFrame?.controls
+    if (!controls) return null
     const match = /^(?:[↑↓/]+ (?:to )?navigate · )?enter (?:to )?(select|confirm|submit) · esc (?:to )?(?:cancel|back|close)$/.exec(controls)
     return match?.[1] ?? null
   }

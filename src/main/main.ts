@@ -4131,14 +4131,15 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
       }
       if (session.screenActivity === 'approval-needed') draft?.suppressContext()
       // A single key may answer a Linux approval without Enter. Discard those keys only for a visibly empty box.
-      if (session.idleCopilotPrompt === 'empty' && draft?.approvalPending) {
+      const workingFrame = draft?.approvalPending && session.screenActivity === 'working' && session.copilotInputFrame
+      if (draft?.approvalPending && (session.idleCopilotPrompt === 'empty' || (workingFrame && workingFrame.empty))) {
         const pending = wslPromptRecovery.get(draft)
         const revision = draft.revision
         draft.clearApprovalInput()
         // This empty frame is itself the redraw after the last approval key.
         if (pending?.revision === revision) pending.revision = draft.revision
       }
-      else if (session.screenActivity === 'idle') draft?.approvalEnded()
+      else if (workingFrame || session.screenActivity === 'idle') draft?.approvalEnded()
     }
     scheduleActivityBroadcast()
   })
@@ -7149,11 +7150,14 @@ interface WslPromptRecovery {
   recipient: string | null
   requiredMessages: number
   skippable: boolean
+  shellCount: number
+  expectedMatchCount: number
   canCancel: boolean
   lastInputDigest: string | undefined
   confirmDigest: string | undefined
   answeredStep: string | undefined
   waitingSince?: number
+  notified?: boolean
   sawWorking: boolean
   deliveryId?: string
 }
@@ -7170,7 +7174,7 @@ function receiptOverdue(tab: DesktopSessionTab): boolean {
 // Reserve at Enter, before any poll can observe the receipt. A single poll can cover
 // a Desktop prompt and several manual submissions. Each needs its own root message.
 function reserveWslReceipt(draft: PromptDraft, relay: WslPromptRelay, recipient: string | null, output: number,
-  observed?: number, deliveryId?: string, speculative = false, answeredStep?: string, line?: string): void {
+  observed?: number, deliveryId?: string, speculative = false, answeredStep?: string, line?: string, shell = false): void {
   const prior = wslPromptRecovery.get(draft)
   const previous = prior?.relay === relay && (!prior.recipient || prior.recipient === recipient) ? prior : undefined
   const requiredMessages = observed === undefined ? previous?.requiredMessages ?? 0
@@ -7179,11 +7183,14 @@ function reserveWslReceipt(draft: PromptDraft, relay: WslPromptRelay, recipient:
   // Never retire a gap using a working frame. A control or cancelled input
   // can be skipped only when Linux confirms a distinct later submission.
   const lastInputDigest = observed === undefined ? previous?.lastInputDigest : line ? createHash('sha256').update(line).digest('hex') : undefined
-  // At most one gap, immediately before a known distinct question. Never
-  // transfer that exception to a third submission or an unknown cancellation.
+  // Only consecutive shell commands can form a longer gap. Never skip a
+  // question before the commands or count one of their receipts as the reply.
+  const shellCount = shell ? (previous?.shellCount ?? 0) + 1 : 0
+  const expectedMatchCount = observed === undefined ? previous?.expectedMatchCount ?? 0 : observed + 1
   const confirmDigest = observed === undefined ? previous?.confirmDigest : !speculative && previous?.skippable
-    && previous.requiredMessages === observed + 1 && previous.lastInputDigest !== lastInputDigest ? lastInputDigest : undefined
-  wslPromptRecovery.set(draft, { revision: draft.revision, output, relay, recipient, requiredMessages,
+    && previous.requiredMessages === observed + Math.max(1, previous.shellCount)
+    && previous.lastInputDigest !== lastInputDigest ? lastInputDigest : undefined
+  wslPromptRecovery.set(draft, { revision: draft.revision, output, relay, recipient, requiredMessages, shellCount, expectedMatchCount,
     canCancel: observed !== undefined && !!lastInputDigest && !speculative,
     skippable: observed === undefined ? previous?.skippable ?? false : speculative,
     lastInputDigest, confirmDigest, sawWorking: false,
@@ -7217,14 +7224,18 @@ async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Pro
     if (recover && reconcile && status?.idle && !pending.deliveryId && !hasWslReceipts(pending, status.userMessages)
       && !draft.approvalPending && !sessionDialogMayBeOpen(tabId) && !relay.meeting && !run
       && session?.screenActivity !== 'working') pending.waitingSince ??= Date.now()
-    else delete pending.waitingSince
+    else { delete pending.waitingSince; delete pending.notified }
+    if (!pending.notified && receiptOverdue(current)) {
+      pending.notified = true
+      scheduleActivityBroadcast()
+    }
   }
   if (!run && reconcile && draft === promptDrafts.get(tabId) && draft.empty && draft.quiet() && status?.idle
     && (!pending || (wslPromptRecovery.get(draft) === pending && pending.relay === relay && pending.recipient
       && desktopSendBound(tabId, pending.recipient) && pending.revision === draft.revision
       && (hasWslReceipts(pending, status.userMessages)
         || (recover && pending.confirmDigest && status.manualMatch === true
-          && (status.userMessages ?? 0) === pending.requiredMessages - 1))))
+          && status.userMessages === pending.expectedMatchCount))))
     && session && !heldInput.has(tabId) && !sessionDialogMayBeOpen(tabId)
     && !draft.approvalPending && !inputTransitionPending(tabId) && !relay.meeting
     && Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) >= MEETING_SETTLE_MS) {
@@ -7431,6 +7442,8 @@ function sessionDialogMayBeOpen(tabId: string): boolean {
   const draft = promptDrafts.get(tabId)
   if (!session || !draft) return false
   if (draft.panelMayBeOpen && wslPromptRelays.has(session)) {
+    const frame = session.copilotInputFrame
+    if (frame) return dialogOnScreen(frame.controls)
     // A narrow Copilot prompt omits "open sidebar". Look for picker hints on the
     // current frame, since the output history can still contain a closed menu.
     const rows = session.currentScreenRows
@@ -16997,14 +17010,34 @@ function notePromptInput(tabId: string, input: string, dialogShown = sessionDial
   if (!prompt) return
   const track = tab?.wslDistro && !prompt.approvalPending && !prompt.beforeFirstEnter
   const pending = tab?.wslDistro ? wslPromptRecovery.get(prompt) : undefined
+  const relay = track && promptRelay(tab)
+  const status = relay && relay.status
+  const seen = status ? status.userMessages ?? 0 : relay ? relay.observedMessages ?? 0 : 0
+  const turn = Math.max(seen, pending?.requiredMessages ?? 0)
+  const step = relay && session?.copilotQuestionStep
+  const question = step && turn > 0 && ((status && !status.idle) || pending?.sawWorking || (pending?.requiredMessages ?? 0) > seen)
+    ? turn + '/' + createHash('sha256').update(step).digest('hex') : undefined
+  const answering = question && pending?.answeredStep !== question
+  // A number selects an answer immediately. Typed answers use Ctrl+Enter
+  // (or Ctrl+S); plain Enter in that dialog inserts a newline.
+  if (track && relay && answering && step && (
+    (step.startsWith('choices:') && /^[1-9]$/.test(input) && prompt.empty)
+    || (step.startsWith('text:') && ['\x1b[13;5u', '\x1b[27;5;13~', '\x13', '\n'].includes(input)))) {
+    prompt.note('\r')
+    reserveWslReceipt(prompt, relay, desktopRecipient(tab), sessionOutputSequences.get(tabId) ?? 0, undefined, undefined, false, question)
+    if (session) wslReviewIntents.get(session)?.invalidate()
+    return
+  }
+  if (answering && step && step.startsWith('text:') && input === '\r') input = '\x1b\r'
+  const empty = prompt.empty && !(track && input === '\r' && session?.copilotInputFrame?.empty === false)
   // PromptDraft tracks edits and picker navigation. Recovery still requires a known
   // empty composer, and a nonempty submission must earn new log evidence.
   const editing = pending && pending.revision === prompt.revision
-    && (prompt.approvalPending || !input.includes('\r') || (input === '\r' && prompt.empty))
-  const emptyEnter = track && input === '\r' && prompt.empty && !prompt.panelMayBeOpen
+    && (prompt.approvalPending || !input.includes('\r') || (input === '\r' && empty))
+  const emptyEnter = track && input === '\r' && empty && !prompt.panelMayBeOpen
     && (session?.idleCopilotPrompt === 'empty' || session?.screenActivity === 'working')
   const panelKey = track && prompt.panelCommand && ((input === '\x1b' && (!prompt.awaitingConversation || prompt.panelCommand === '/resume'))
-    || (input === '\r' && prompt.empty && !prompt.awaitingConversation))
+    || (input === '\r' && empty && !prompt.awaitingConversation))
   const picker = track && prompt.modelSelection(input)
   if (track && prompt.completingCommand && input === '\r') {
     const composer = session?.composer
@@ -17018,23 +17051,13 @@ function notePromptInput(tabId: string, input: string, dialogShown = sessionDial
   // making the Enter any less real. Only the log can confirm these submissions.
   const manual = track && input.endsWith('\r') && !input.endsWith('\x1b\r') && !emptyEnter && !panelKey
     && !editing && !prompt.panelCommand
-  const relay = track && promptRelay(tab)
   if (track && relay && (manual || emptyEnter || panelKey || (input.endsWith('\r') && prompt.panelCommand
     && (!prompt.awaitingConversation || /^\/sessions?(?:\s|$)/i.test(prompt.panelCommand))))) {
     const recipient = desktopRecipient(tab)
-    const status = relay.status
-    // A choice or free-form answer belongs to the active turn. The same
-    // question frame cannot exempt a second Enter while the log is catching up.
-    const seen = status?.userMessages ?? relay.observedMessages ?? 0
-    const turn = Math.max(seen, pending?.requiredMessages ?? 0)
-    const step = manual && session?.copilotQuestionStep
-    const question = step ? turn + '/' + step : undefined
-    const answering = question && turn > 0 && pending?.answeredStep !== question
-      && (status?.idle === false || pending?.sawWorking || (pending?.requiredMessages ?? 0) > seen)
     const observed = manual && !answering ? seen : undefined
     const speculative = !!completing || !!picker || submission?.startsWith('!') === true
     reserveWslReceipt(prompt, relay, recipient, sessionOutputSequences.get(tabId) ?? 0, observed, undefined, speculative,
-      answering ? question : undefined, line)
+      answering ? question : undefined, line, submission?.startsWith('!') === true)
   } else if (editing && prompt.revision !== pending.revision) {
     if (track && cancelSubmission && pending.canCancel) {
       pending.skippable = true

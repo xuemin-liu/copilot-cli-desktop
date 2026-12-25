@@ -137,6 +137,7 @@ export class PtySession extends EventEmitter {
 
   get idleCopilotPrompt() { return this.screen?.idleCopilotPrompt ?? null }
   get copilotQuestionStep() { return this.screen?.copilotQuestionStep ?? null }
+  get copilotInputFrame() { return this.screen?.copilotInputFrame ?? null }
   confirmEmptyCopilotPrompt(): void { this.screen?.confirmEmptyCopilotPrompt() }
 
   /** Host Copilot's screen, read only to check its prompt box. Its status comes from the event log, never from here. */
