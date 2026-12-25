@@ -219,26 +219,37 @@ test('Linux Git panel sync, publish, amend and switch against a disposable bare 
   const repo = view.repos.find(item => item.folder === single)
   assert.ok(repo)
   for (const message of ['first', 'second']) {
+    if (message === 'second') {
+      // This parent has no upstream and has never been published on its own.
+      git(single, 'commit', '--allow-empty', '-m', 'part one')
+      git(single, 'branch', 'part-one')
+    }
     await change(single, message)
     git(single, 'commit', '-am', message)
     const seen = { branch: 'narrow', headOid: git(single, 'rev-parse', 'HEAD'), upstream: null }
     const publish = (to: string | null): Promise<GitOperationResult> =>
       narrow.git(7, 'sync', [profile, repo.id, 'push', to, seen]) as Promise<GitOperationResult>
-    assert.equal((await publish(null)).reason, 'needs-upstream')
+    const offer = await publish(null)
+    assert.equal(offer.reason, 'needs-upstream')
+    assert.match(offer.message, /cannot determine the upstream/)
     const published = await success(publish('origin'))
     assert.equal(published.summary.upstream, null)
-    const checkPublished = async (branch: string, generation: number) => {
+    const checkPublished = async (branch: string, generation: number, headOid = seen.headOid) => {
       const info = await narrow.git(7, 'head-commit', [profile, repo.id]) as { publishedTo: string[] }
       assert.deepEqual(info.publishedTo, ['origin/narrow'])
-      const amend = await narrow.git(7, 'amend', [profile, repo.id, 'rewrite', generation, null, { branch, headOid: seen.headOid }]) as GitOperationResult
+      const amend = await narrow.git(7, 'amend', [profile, repo.id, 'rewrite', generation, null, { branch, headOid }]) as GitOperationResult
       assert.equal(amend.reason, 'published', amend.message)
+      assert.equal(git(single, 'rev-parse', 'HEAD'), headOid)
     }
     await checkPublished('narrow', published.generation)
     if (message === 'second') {
       const next = await success(narrow.git(7, 'branch', [profile, repo.id, 'create', 'next', seen]) as Promise<GitOperationResult>)
       await checkPublished('next', next.generation)
+      const parent = git(remote, 'rev-parse', 'narrow^')
+      const part = await success(narrow.git(7, 'branch', [profile, repo.id, 'switch', 'part-one', { branch: 'next', headOid: seen.headOid }]) as Promise<GitOperationResult>)
+      assert.equal(part.summary.headOid, parent)
+      await checkPublished('part-one', part.generation, parent)
     }
-    assert.equal(git(single, 'rev-parse', 'HEAD'), seen.headOid)
     assert.equal(git(remote, 'rev-parse', 'narrow'), seen.headOid)
   }
   await narrow.git(7, 'close', [profile])

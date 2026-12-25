@@ -2803,6 +2803,11 @@ shardedTest('amend allows local commits with a mapped but absent upstream before
     assert.deepEqual((await h.service.getHeadCommit(SUBSCRIBER, PROFILE, repoId)).publishedTo, [])
     const result = await h.service.amend(SUBSCRIBER, PROFILE, repoId, 'reword', (await status()).generation, null, seen(h))
     assert.ok(result.ok, result.message)
+    assert.equal(result.status?.summary.ahead, null)
+    const pushed = await h.service.push(SUBSCRIBER, PROFILE, repoId, null, seen(h))
+    assert.ok(pushed.ok, pushed.message)
+    assert.equal(pushed.status?.summary.ahead, 0)
+    assert.equal(h.fixture.plain(join(h.fixture.root, 'empty.git'), 'rev-parse', 'main').trim(), localHead(h))
   }
 })
 
@@ -2810,6 +2815,8 @@ shardedTest('amend checks unmapped upstreams of sibling branches after a fresh o
   const h = await withOrigin(t, (f, project) => {
     f.plain(project, 'config', 'remote.origin.fetch', '+refs/heads/main:refs/remotes/origin/main')
     f.plain(project, 'switch', '-qc', 'narrow')
+    f.plain(project, 'commit', '-q', '--allow-empty', '-m', 'parent')
+    f.plain(project, 'branch', 'parent')
     f.plain(project, 'commit', '-q', '--allow-empty', '-m', 'narrow')
     f.plain(project, 'push', '-qu', 'origin', 'narrow')
     f.plain(project, 'switch', '-qc', 'next', '--no-track')
@@ -2819,6 +2826,11 @@ shardedTest('amend checks unmapped upstreams of sibling branches after a fresh o
   const result = await h.service.amend(SUBSCRIBER, PROFILE, repoId, 'rewrite', (await status()).generation, null, seen(h))
   assert.match(result.message, /could not say whether/)
   assert.equal(localHead(h), remoteHead(h, 'narrow'))
+  h.fixture.plain(h.project, 'switch', '-q', 'parent')
+  await assert.rejects(h.service.getHeadCommit(SUBSCRIBER, PROFILE, repoId), /Could not tell where/)
+  const parent = await h.service.amend(SUBSCRIBER, PROFILE, repoId, 'rewrite parent', (await status()).generation, null, seen(h))
+  assert.match(parent.message, /could not say whether/)
+  assert.equal(localHead(h), h.fixture.plain(h.project, 'rev-parse', 'narrow^').trim())
 })
 
 shardedTest('a commit that is already on a remote branch is never amended', { skip }, async (t) => {

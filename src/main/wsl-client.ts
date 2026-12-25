@@ -6,7 +6,7 @@ import { checkDistribution, wslLaunch } from './wsl-process.js'
 import { safeRepoSegments } from './git-untracked.js'
 import { normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
 import { validLinuxRoot, WSL_RECOVERY, type WslLocation } from './wsl-location.js'
-import { MAX_TOOL_REPLY, MAX_WSL_SESSION_WORKTREES, WSL_WORKTREE_PARTIAL, encodeFrame, FrameReader, trustActions, validSessionWorktrees, wslGitCommands, wslGitWrites, type TrustAction, type WslRelayResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
+import { MAX_LINUX_REVIEW_STEPS, MAX_TOOL_REPLY, MAX_WSL_SESSION_WORKTREES, WSL_WORKTREE_PARTIAL, encodeFrame, FrameReader, trustActions, validSessionWorktrees, wslGitCommands, wslGitWrites, type TrustAction, type WslRelayResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
 
 // Report the actual runtime before the host writes the bundle. In particular, let stdout drain
 // normally on old Node versions. Only the installed app's bytes may reach the module loader.
@@ -41,13 +41,14 @@ type GitRequest = Extract<WslRequest, { op: 'git' }>
 /** A read that timed out on its own. The channel stays open and the next poll may simply ask again. */
 export class WslReadTimeout extends Error {}
 
-const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['browse', 'list', 'open', 'read', 'file-proof', 'clis', 'switch-read', 'worktrees', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin', 'rule-worktree'])
+const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['browse', 'list', 'open', 'read', 'file-proof', 'clis', 'switch-read', 'worktrees', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'rule-worktree'])
 const READ_GIT = new Set(['status', 'diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'head-commit', 'branches', 'rescan'])
 // Room for timed-out reads whose answers may still arrive. Past it, the channel is closed as before.
 const MAX_EXPIRED = 64
 
 /** What to say when a change was sent and its answer never came: it may have happened in Linux all the same. */
 function unknownResult(request: WslRequest, ending: 'timed out' | 'disconnected'): Error {
+  if (request.op === 'pull-publish') return new Error('Linux reviewer publication was interrupted. Inspect the PR before retrying.')
   if (request.op.startsWith('attachment-')) return new Error('The attachment transfer was interrupted. Select the files again.')
   if (request.op === 'switch-create') return new Error(`WSL ${ending}. Check the destination CLI's history before switching again.`)
   // Git may have been stopped part-way, leaving a folder, a branch or both. There is nothing to rescan for this one.
@@ -67,7 +68,7 @@ function isRead(request: WslRequest): boolean {
 /** Changes in Linux. Losing one leaves its outcome unknown. */
 function isWrite(request: WslRequest): boolean {
   if (request.op === 'attachment-stage' || request.op === 'attachment-remove') return true
-  return request.op === 'switch-create' || request.op === 'import-skills' || request.op === 'worktree' || (request.op === 'git' && wslGitWrites.has(request.channel))
+  return request.op === 'pull-publish' || request.op === 'switch-create' || request.op === 'import-skills' || request.op === 'worktree' || (request.op === 'git' && wslGitWrites.has(request.channel))
 }
 
 /** An approval must belong to the repository the person reviewed, with the exact displayed hash.
@@ -127,6 +128,7 @@ function switchPrompt(value: unknown, repo: string, args: unknown[], distro: str
 }
 
 interface Pending {
+  reviewStep?: number
   confirmation?: { subscription: symbol; controller: AbortController; prompted: boolean }
   resolve(value: unknown): void
   reject(error: Error): void
@@ -311,6 +313,26 @@ export class WslClient {
       void this.answerRelay(this.options.relay, id, message.request)
       return
     }
+    if (event === 'review-step' && typeof id === 'number') {
+      const turn = this.pending.get(id)
+      const step = (turn?.reviewStep ?? 0) + 1
+      if (this.profileId === 'reviewer' && turn?.request.op === 'reviewer-turn' && turn.request.turn.mode
+        && message.step === step && step < MAX_LINUX_REVIEW_STEPS) {
+        turn.reviewStep = step
+        clearTimeout(turn.timer)
+        turn.timer = this.requestTimer(id, turn.request)
+      }
+      return
+    }
+    if (event === 'publish' && typeof message.id === 'number') {
+      const check = this.publications.get(message.id)
+      const id = message.id
+      void (check?.().catch(() => false) ?? Promise.resolve(false)).then(ok => {
+        const publishResult = ok && !!check && this.publications.get(id) === check
+        if (!this.stopped) this.child?.stdin.write(encodeFrame({ id, publishResult }))
+      })
+      return
+    }
     if (event === 'git-check') { void this.checkGitWrite(message); return }
     if (event === 'approval') { void this.approval(message); return }
     if (event === 'changed' || event === 'progress') {
@@ -327,6 +349,7 @@ export class WslClient {
       throw new Error('Unknown WSL response.')
     }
     clearTimeout(pending.timer)
+    this.publications.delete(id as number)
     this.pending.delete(id as number)
     pending.confirmation?.controller.abort()
     if (typeof error === 'string') pending.reject(new Error(error))
@@ -432,7 +455,7 @@ export class WslClient {
   }
 
   private requestTimer(id: number, request: WslRequest): NodeJS.Timeout {
-    const writing = request.op === 'git' && wslGitWrites.has(request.channel)
+    const writing = request.op === 'pull-publish' || (request.op === 'git' && wslGitWrites.has(request.channel))
     const message = request.op === 'browse' ? `Timed out reading folders in ${this.target.name}. Try again.` : 'WSL did not answer in time. Try again.'
     return setTimeout(() => {
       const pending = this.pending.get(id)
@@ -463,8 +486,11 @@ export class WslClient {
     }
   }
 
-  async call<T extends WslRequest>(request: T, beforeSend?: () => void): Promise<WslResponse<T>> {
+  private readonly publications = new Map<number, () => Promise<boolean>>()
+
+  async call<T extends WslRequest>(request: T, beforeSend?: () => void, authorizePublish?: () => Promise<boolean>): Promise<WslResponse<T>> {
     if (this.stopped) throw this.stopped
+    if (request.op === 'pull-publish' && !authorizePublish) throw new Error('Missing reviewer publication authorization.')
     const subscription = request.op === 'git' && request.args[0] === this.profileId
       && (request.channel === 'discard' || (request.channel === 'branch' && request.args[2] === 'switch'))
       ? this.subscriptions.get(request.sender) : undefined
@@ -482,6 +508,7 @@ export class WslClient {
       return await new Promise<WslResponse<T>>((resolve, reject) => {
         const timer = this.requestTimer(id, request)
         const state = subscription ? { confirmation: { subscription, controller: new AbortController(), prompted: false } } : {}
+        if (request.op === 'pull-publish' && authorizePublish) this.publications.set(id, authorizePublish)
         this.pending.set(id, { timer, request, ...state, resolve: result => resolve(result as WslResponse<T>), reject })
         this.child!.stdin.write(frame)
       })
@@ -587,6 +614,7 @@ export class WslClient {
       confirmation?.controller.abort()
       reject(isWrite(request) ? unknownResult(request, 'disconnected') : reason)
     }
+    this.publications.clear()
     this.pending.clear()
     this.expired.clear()
     const child = this.child

@@ -1,4 +1,5 @@
 // Bundled as a single ESM module, streamed into Linux Node. Nothing here may import Electron.
+import { linuxForge } from './wsl-forge.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { WslRecovery } from './wsl-recovery.js'
 import { realpathSync } from 'node:fs'
@@ -214,6 +215,20 @@ async function linuxSwitch(request: Extract<WslRequest, { op: 'switch-read' | 's
   }
 }
 let relay: LinuxSessionRelay | undefined
+const publications = new Map<number, (ok: boolean) => void>()
+function authorizePublish(id: number): Promise<boolean> {
+  if (stopping) return Promise.resolve(false)
+  return new Promise(resolve => {
+    const timeout = setTimeout(() => finish(false), 10_000)
+    const finish = (ok: boolean) => {
+      clearTimeout(timeout)
+      publications.delete(id)
+      resolve(ok && !stopping)
+    }
+    publications.set(id, finish)
+    send({ event: 'publish', id })
+  })
+}
 let seat: LinuxReviewSeat | undefined
 let closingSeat = false
 let opening: Promise<string> | undefined
@@ -248,7 +263,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       seat = new LinuxReviewSeat(root, { runner: runtime.runner, trust: trustStore })
     }
     if (!seat || (request.op !== 'reviewer-open' && request.op !== 'reviewer-turn')) throw new Error('Invalid reviewer request.')
-    return seat.request(request)
+    return seat.request(request, step => send({ event: 'review-step', id, step }))
   }
   if (isRelay) {
     if ((request.op !== 'meeting' && request.op !== 'tools') || request.op !== profileId || relay) {
@@ -313,6 +328,13 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     case 'switch-create':
       return linuxSwitch(request).catch(() => { throw new Error('Could not verify the Linux conversation. Check the session and its history before retrying.') })
     case 'clis': return linuxClis()
+    case 'code-pin':
+    case 'pull-check':
+    case 'pull-publish': {
+      const runtime = await gitRuntime()
+      if (!runtime) throw new Error('Install Git in this Linux distribution.')
+      return linuxForge(root, { runner: runtime.runner, trust: trustStore }, request, () => authorizePublish(id))
+    }
     case 'local-pin': {
       const runtime = await gitRuntime()
       if (!runtime) throw new Error('Install Git in this WSL distribution and Retry.')
@@ -393,6 +415,7 @@ async function stop(): Promise<void> {
   await opening?.catch(() => {})
   await relay?.close().catch(() => {})
   for (const done of approvals.values()) done(null)
+  for (const done of publications.values()) done(false)
   for (const done of checks.values()) done(false)
   await seat?.close().catch(() => {})
   await git.dispose().catch(() => {})
@@ -400,7 +423,7 @@ async function stop(): Promise<void> {
   process.exit()
 }
 
-const reader = new FrameReader(({ id, request, approvalResult, checkResult, relayResult, toolChunk }) => {
+const reader = new FrameReader(({ id, request, publishResult, approvalResult, checkResult, relayResult, toolChunk }) => {
   if (typeof id !== 'number' || !Number.isSafeInteger(id)) throw new Error('Invalid request.')
   if (profileId === 'tools' && typeof toolChunk === 'string') {
     relay?.chunk(id, toolChunk)
@@ -408,6 +431,10 @@ const reader = new FrameReader(({ id, request, approvalResult, checkResult, rela
   }
   if (isRelay && relayResult !== undefined) {
     relay?.answer(id, relayResult as WslRelayResponse)
+    return
+  }
+  if (publishResult !== undefined) {
+    publications.get(id)?.(publishResult === true)
     return
   }
   if (checkResult !== undefined) {

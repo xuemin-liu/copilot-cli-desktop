@@ -1,127 +1,55 @@
-// Offline Gitea and a local Desktop workspace for the WSL smoke test. All requests stay on Windows loopback.
+// This forge runs in the disposable distribution home alongside Linux Git.
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { createServer } from 'node:http'
-import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { wslLaunch } from '../dist/src/main/wsl-process.js'
 
-export async function startReviewForge(workdir, linux, temporary) {
-  const project = join(workdir, 'matching-clone')
-  await mkdir(project)
-  Object.assign(process.env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(workdir, 'test.gitconfig'), GIT_TERMINAL_PROMPT: '0' })
-  const git = (...args) => execFileSync('git', args, { cwd: project, windowsHide: true, encoding: 'utf8' }).trim()
-  git('init', '-q', '-b', 'main')
-  // Even if matching or pinning regresses, this disposable fixture must never contact Bitbucket.
-  git('config', '--global', 'protocol.https.allow', 'never')
-  git('config', '--global', 'protocol.ssh.allow', 'never')
-  git('config', 'user.name', 'Review check')
-  git('config', 'user.email', 'check@example.invalid')
-  let base, head, fixed, delivery
-  const user = { id: 7, login: 'e2e-user' }
+function linuxServer() {
+  const { createServer } = require('node:http')
+  const fs = require('node:fs')
+  const root = process.argv[1]
+  const notes = []
   const repo = { id: 42, full_name: 'org/repo' }
-  const notes = [], reviews = []
+  const user = { id: 7, login: 'tester' }
   const server = createServer(async (req, res) => {
-    const path = new URL(req.url, 'http://localhost/').pathname
-    const respond = (value, code = 200) => {
-      res.writeHead(code, { 'content-type': 'application/json', connection: 'close' })
-      res.end(JSON.stringify(value))
+    const [base, first, fixed, delivery] = fs.readFileSync(root + '/../refs', 'utf8').trim().split(' ')
+    const path = req.url.split('?')[0]
+    const reply = value => res.end(JSON.stringify(value))
+    if (path.endsWith('/info/refs')) return res.end(base + '\trefs/heads/main\n')
+    if (path.endsWith('/HEAD')) return res.end('ref: refs/heads/main\n')
+    if (path === '/api/v1/version') return reply({ version: '1.22.0' })
+    if (path === '/swagger.v1.json') return reply({ info: { title: 'Gitea API' } })
+    if (path === '/api/v1/user') return reply(req.headers.authorization ? user : {})
+    const number = path.includes('/12') ? 12 : 13
+    if (path.endsWith('/reviews')) return reply([])
+    if (path.endsWith('/comments')) {
+      if (req.method !== 'POST') return reply(notes.filter(n => n.number === number))
+      let content = ''
+      for await (const chunk of req) content += chunk
+      const item = { number, id: 100 + notes.length, user, body: JSON.parse(content).body, created_at: new Date().toISOString() }
+      notes.push(item)
+      fs.writeFileSync(root + '/../notes', JSON.stringify(notes))
+      return reply(item)
     }
-    if (path === '/org/repo.git/info/refs') {
-      res.writeHead(200, { 'content-type': 'text/plain' })
-      return res.end(base + '\trefs/heads/main\n')
-    }
-    if (path === '/org/repo.git/HEAD') return res.end('ref: refs/heads/main\n')
-    if (path === '/api/v1/version') return respond({ version: '1.22.0' })
-    if (path === '/swagger.v1.json') return respond({ info: { title: 'Gitea API' } })
-    if (path === '/api/v1/user') return respond(user)
-    if (path === '/api/v1/repos/org/repo') return respond(repo)
-    const match = /^\/api\/v1\/repos\/org\/repo\/(?:pulls|issues)\/(12|13)(.*)$/.exec(path)
-    const number = Number(match?.[1]), sub = match?.[2]
-    // Publish the simulated push only when the host has observed the first finding.
-    if (number === 12 && fixed && head !== fixed && sub === '' && linux('found', temporary) === 'true') head = fixed
-    const target = number === 12 ? head : delivery
-    if (sub === '') return respond({ number, state: 'open', merged: false, user,
-      head: { ref: number === 12 ? 'feat/review' : 'feat/task', sha: target, repo },
+    const sha = number === 13 ? delivery : fs.existsSync(root + '/found') ? fixed : first
+    reply({ number, state: 'open', user, head: { ref: number === 13 ? 'feat/task' : 'feat/review', sha, repo },
       base: { ref: 'main', sha: base, repo } })
-    if (sub === '/files') return respond([{ filename: 'version.txt' }])
-    if (sub === '/reviews' || sub === '/comments') {
-      const list = sub === '/reviews' ? reviews : notes
-      if (req.method === 'POST') {
-        const chunks = []
-        for await (const chunk of req) chunks.push(chunk)
-        const { body, event, commit_id } = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-        const timestamp = new Date().toISOString()
-        const item = { number, body, user, id: 100 + notes.length + reviews.length, created_at: timestamp, updated_at: timestamp,
-          ...(list === reviews ? { commit_id, state: event === 'APPROVE' ? 'APPROVED' : 'COMMENT', submitted_at: timestamp } : {}) }
-        list.push(item)
-        return respond(item, 201)
-      }
-      return respond(list.filter(item => item.number === number))
-    }
-    if (sub?.endsWith('/comments')) return respond([])
-    const byId = [...reviews, ...notes].find(item => path.endsWith('/' + item.id))
-    return byId ? respond(byId) : respond({}, 404)
   })
-  server.listen(0, '127.0.0.1')
-  await once(server, 'listening')
-  server.unref()
-  const origin = 'http://127.0.0.1:' + server.address().port
-  const url = origin + '/org/repo'
-  Object.assign(process.env, { GITEA_URL: origin, GITEA_TOKEN: 'e2e-tok' })
-  git('remote', 'add', 'origin', url + '.git')
-  linux('origin', temporary, url + '.git')
+  server.listen(0, '127.0.0.1', () => console.log('http://127.0.0.1:' + server.address().port))
+  process.stdin.on('end', () => server.close()).resume()
+}
+
+export async function startReviewForge(distro, linux, temporary, root) {
+  const cmd = wslLaunch({ ...distro, root: '/' }, 'node', ['-e', '(' + linuxServer.toString() + ')()', root])
+  const child = spawn(cmd.file, cmd.args, { cwd: cmd.cwd, env: cmd.env, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] })
+  const origin = String((await Promise.race([once(child.stdout, 'data'), once(child, 'exit')]))[0]).trim()
+  assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/)
+  child.unref()
+  child.stdin.unref()
+  child.stdout.unref()
   return {
-    project,
-    async prepare() {
-      // The Git UI check created two different-case paths on Linux. Import its revision after
-      // separating those names, so a native Windows worktree can represent the exact same tree.
-      const bundle = join(workdir, 'linux.bundle')
-      await writeFile(bundle, Buffer.from(linux('bundle', temporary), 'base64'))
-      git('fetch', '-q', bundle, 'refs/heads/main:refs/remotes/origin/main')
-      git('switch', '-q', '-C', 'main', 'refs/remotes/origin/main')
-      base = git('rev-parse', 'HEAD')
-      const commit = async (name, value) => {
-        await writeFile(join(project, 'version.txt'), value)
-        git('add', 'version.txt')
-        git('commit', '-q', '-m', value)
-        const sha = git('rev-parse', 'HEAD')
-        git('update-ref', 'refs/remotes/origin/' + name, sha)
-        return sha
-      }
-      git('switch', '-q', '-c', 'stage')
-      head = await commit('feat/review', 'one')
-      fixed = await commit('feat/review', 'two')
-      git('switch', '-q', '-c', 'second', 'main')
-      delivery = await commit('feat/task', 'three')
-      git('switch', '-q', 'main')
-      linux('review-input', temporary, [url, base, head, fixed, delivery].join(' '))
-    },
-    async checkBitbucket(review) {
-      const history = linux('history', temporary).trim().split(/\r?\n/)
-      assert.equal(history.length, 7)
-      assert.equal(history[0], base)
-      const windowsOrigin = 'https://fixture-user@bitbucket.org/org/repo.git'
-      git('remote', 'set-url', 'origin', windowsOrigin)
-      try {
-        const modes = ['required', 'mismatch', 'code']
-        for (const mode of modes) {
-          const slug = mode === 'code' ? 'repo' : 'other'
-          linux('review-origin', temporary, 'ssh://git@altssh.bitbucket.org:443/org/' + slug + '.git')
-          await writeFile(process.env.E2E_STUB_BEHAVIOR_FILE, JSON.stringify({ inspectHistory: mode }))
-          await review(mode)
-          if (mode === 'required') continue
-          const actual = await readFile(join(process.env.E2E_STUB_DUMP_DIR, mode + '.json'), 'utf8')
-          assert.deepEqual(JSON.parse(actual), mode === 'code' ? history : [])
-          assert.equal(git('remote', 'get-url', 'origin'), windowsOrigin)
-        }
-        console.log('Verified Bitbucket mismatch guidance, explicit fallback, and all seven WSL commits in a private Windows checkout.')
-      } finally {
-        git('remote', 'set-url', 'origin', url + '.git')
-        linux('review-origin', temporary, url + '.git')
-      }
-    },
+    prepare() { linux('review-setup', temporary, origin) },
     async check(ipc, tab, until) {
       const submit = async text => {
         await delay(1600)
@@ -129,16 +57,15 @@ export async function startReviewForge(workdir, linux, temporary) {
         await delay(400)
         await ipc('writeTab', tab.id, '\r')
       }
-      await submit('/review-and-fix-pr ' + url + '/pulls/12')
-      await until(() => notes.some(n => n.number === 12 && n.body.includes('Blocking:')), 'a first-round finding on the local forge', 45_000)
-      await until(() => linux('found', temporary) === 'true', 'WSL host to see the settled finding', 30_000)
-      await until(() => linux('pr-reviewed', temporary) === 'true', 'approval after the WSL host advances and finishes round 2', 60_000)
-      assert.ok([...reviews, ...notes].some(r => r.number === 12 && r.body.includes(fixed)))
-      console.log('Verified WSL review-and-fix-pr, a posted finding, a new revision and current-head approval.')
+      await submit('/review-and-fix-pr ' + origin + '/org/repo/pulls/12')
+      await until(() => linux('pr-reviewed', temporary) === 'true', 'approval after Linux re-review', 120_000)
       await submit('/deliver-pr wsl-deliver-check')
-      await until(() => linux('delivered', temporary) === 'true', 'WSL delivery plan, vote and PR review in the original turn', 75_000)
-      assert.ok([...reviews, ...notes].some(r => r.number === 13 && r.body.includes(delivery)))
-      console.log('Verified WSL deliver-pr plan, agreed close and review of the matching PR with a local forge.')
+      await until(() => linux('delivered', temporary) === 'true', 'Linux delivery vote and PR review', 120_000)
+      const notes = JSON.parse(linux('notes', temporary))
+      assert.deepEqual(notes.map(note => note.number), [12, 12, 13])
+      assert.match(notes[0].body, /Blocking:/)
+      for (const note of notes.slice(1)) assert.match(note.body, /^Approved at [0-9a-f]{40}/)
+      console.log('Verified WSL PR review, fix, re-review, delivery vote and approved PR.')
     },
   }
 }

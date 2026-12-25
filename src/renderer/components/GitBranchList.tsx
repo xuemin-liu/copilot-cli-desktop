@@ -25,7 +25,7 @@ export interface GitBranchListProps {
 /** The distance from the upstream, as `↑2 ↓1`, or a note when there is none. */
 export function upstreamLabel(branch: Pick<GitBranchView, 'upstream' | 'ahead' | 'behind' | 'upstreamGone'>): string {
   if (branch.upstreamGone) return 'upstream gone'
-  if (branch.upstream === null) return 'local only'
+  if (branch.upstream === null) return 'no upstream'
   const parts = [(branch.ahead ?? 0) > 0 ? `↑${branch.ahead}` : '', (branch.behind ?? 0) > 0 ? `↓${branch.behind}` : ''].filter(Boolean)
   return parts.length > 0 ? `${branch.upstream} ${parts.join(' ')}` : `${branch.upstream} · in sync`
 }

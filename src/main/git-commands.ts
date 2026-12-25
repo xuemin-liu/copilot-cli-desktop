@@ -160,9 +160,9 @@ export function trackingArgs(branch: string): string[] {
   return ['for-each-ref', '--format=%(refname)%00%(upstream)%00%(upstream:short)%00%(upstream:remotename)%00%(upstream:remoteref)', `refs/heads/${branch}`]
 }
 
-/** Local branches at a commit and their mapped tracking refs, even if those refs are currently absent. */
+/** Local branches containing a commit and their mapped tracking refs, even if those refs are currently absent. */
 export function publicationBranchesArgs(oid: string): string[] {
-  return ['for-each-ref', '--points-at', commitOid(oid), '--format=%(refname)%00%(upstream)', 'refs/heads']
+  return ['for-each-ref', '--contains', commitOid(oid), '--format=%(refname)%00%(upstream)%00%(objectname)', 'refs/heads']
 }
 
 /** The ref `HEAD` points at (fails when it is detached). */

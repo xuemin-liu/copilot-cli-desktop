@@ -1922,7 +1922,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
           )}
 
           {ready && (
-            <GitSyncBar upstream={repo.upstream} ahead={repo.ahead ?? 0} behind={repo.behind ?? 0}
+            <GitSyncBar upstream={repo.upstream} ahead={repo.ahead} behind={repo.behind ?? 0}
               noBranch={repo.detached || repo.branch === null || repo.headOid === null}
               locked={writesLocked} running={visibleOperation && (visibleOperation.kind === 'fetch' || visibleOperation.kind === 'pull' || visibleOperation.kind === 'push') ? visibleOperation.kind : null}
               progress={visibleOperation ? progress : ''}

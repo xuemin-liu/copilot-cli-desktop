@@ -2,7 +2,7 @@
 import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
@@ -10,7 +10,6 @@ import { stripVTControlCharacters as stripScreen } from 'node:util'
 import { listWslDistributions, wslLaunch } from '../dist/src/main/wsl-process.js'
 import { PR_WORKFLOW_SKILL_NAMES } from '../dist/src/main/bundled-skills.js'
 import { checkHosting, checkMeeting, checkReviewHosting, startMeetingModel } from './wsl-meeting-check.mjs'
-import { installMeetingReviewerStub } from './review-meeting-stub.mjs'
 import { startReviewForge } from './wsl-pr-check.mjs'
 import { checkSessionTools, startToolsModel } from './wsl-session-tools-check.mjs'
 
@@ -143,25 +142,70 @@ function fixture() {
       untracked: fs.readdirSync(root).filter(file => file.startsWith('keep-')).sort(),
     }))
   }
-  if (action === 'origin') return git('remote', 'add', 'origin', process.argv[4])
-  if (action === 'review-origin') return git('remote', 'set-url', 'origin', process.argv[4])
-  if (action === 'history') return process.stdout.write(git('rev-list', '-7', 'HEAD'))
   if (action === 'review-tree') {
     git('add', 'A.txt', 'a.txt', 'large.txt')
     git('commit', '-q', '-m', 'Linux test tree')
     return fs.appendFileSync(root + '/A.txt', 'Patch for review\n')
   }
-  if (action === 'bundle') {
-    git('mv', 'a.txt', 'lower.txt')
-    git('commit', '-q', '-m', 'Windows-compatible test tree', '--only', 'a.txt', 'lower.txt')
+  if (action === 'review-setup') {
+    const origin = process.argv[4]
+    if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw Error('Invalid test origin')
+    const url = origin + '/org/repo'
+    git('remote', 'add', 'origin', url + '.git')
+    git('config', '--global', 'credential.helper', 'store')
+    fs.writeFileSync(base + '/.git-credentials', origin.replace('://', '://tester:fixture@') + '\n', { mode: 0o600 })
     for (let i = 1; i <= 6; i++) git('commit', '--allow-empty', '-q', '-m', 'review history ' + i)
-    git('bundle', 'create', base + '/test.bundle', 'main')
-    return process.stdout.write(fs.readFileSync(base + '/test.bundle').toString('base64'))
+    const start = git('rev-parse', 'HEAD').toString().trim()
+    const make = (value, parent, ref) => {
+      fs.writeFileSync(root + '/version.txt', value + '\n')
+      git('add', 'version.txt')
+      const sha = git('commit-tree', git('write-tree').toString().trim(), '-p', parent, '-m', value).toString().trim()
+      if (ref) git('update-ref', 'refs/remotes/origin/' + ref, sha)
+      return sha
+    }
+    const first = make('bug', start)
+    const fixed = make('fix', first, 'feat/review')
+    const delivery = make('delivery', start, 'feat/task')
+    git('restore', '--staged', 'version.txt')
+    fs.unlinkSync(root + '/version.txt')
+    git('update-ref', 'refs/remotes/origin/main', start)
+    const refs = [start, first, fixed, delivery].join(' ')
+    fs.writeFileSync(base + '/refs', refs)
+    fs.writeFileSync(base + '/copilot-home/targets', url + ' ' + refs + '\n')
+    fs.writeFileSync(base + '/copilot-home/plan', '<!-- deliver-pr {"repository":"org/repo","base":"main","head":"feat/task"} -->\nTest plan')
+    const reviewer = function () {
+      const fs = require('node:fs')
+      const assert = require('node:assert/strict')
+      const git = (...args) => require('node:child_process').execFileSync('git', args, { encoding: 'utf8' }).trim()
+      if (process.argv.includes('--version')) return console.log('codex-cli 1.0.0')
+      if (process.argv.includes('--help')) return console.log('--ignore-user-config --sandbox --disable --ephemeral --json')
+      assert.equal(git('remote'), '')
+      assert.ok(Number(git('rev-list', '--count', 'HEAD')) >= 7)
+      const input = fs.readFileSync(0, 'utf8')
+      const turn = JSON.parse(input.split('\n').at(-2))
+      assert.equal(turn.context.head, git('rev-parse', 'HEAD'))
+      let reply = turn.kind === 'vote' ? 'AGREE' : 'Stub review'
+      if (turn.mode === 'pr') {
+        const bug = turn.context.diff.includes('+bug')
+        if (!bug) assert.match(turn.context.diff, /\+(fix|delivery)/)
+        if (turn.round > 1) assert.match(turn.replies, /Blocking:/)
+        reply = JSON.stringify({ verdict: bug ? 'findings' : 'approved', summary: 'Checked version.txt',
+          findings: bug ? ['Blocking: version.txt:1 incorrect version'] : [], followUps: [] })
+      }
+      const text = reply + '\n' + input.split('Receipt: ').at(-1)
+      console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text } }))
+      console.log('{"type":"turn.completed"}')
+    }
+    return fs.writeFileSync(base + '/.local/bin/codex', '#!/usr/bin/env node\n(' + reviewer.toString() + ')()', { mode: 0o700 })
   }
-  if (action === 'review-input') {
-    fs.writeFileSync(base + '/copilot-home/targets', process.argv[4] + '\n')
-    return fs.writeFileSync(base + '/copilot-home/plan', '<!-- deliver-pr {"repository":"org/repo","base":"main","head":"feat/task"} -->\nTest plan')
+  if (action === 'diagnostic') {
+    for (const file of ['verdict1', 'verdict2']) {
+      const log = root + '/' + file
+      if (fs.existsSync(log)) process.stdout.write(fs.readFileSync(log, 'utf8').slice(-4000))
+    }
+    return
   }
+  if (action === 'notes') return process.stdout.write(fs.readFileSync(base + '/notes'))
   if (['found', 'pr-reviewed', 'delivered'].includes(action)) return process.stdout.write(String(fs.existsSync(root + '/' + action)))
   if (action === 'hook') return process.stdout.write(String(fs.existsSync(root + '/.git/ran-hook')))
   if (action === 'voted') return process.stdout.write(String(fs.existsSync(root + '/vote')))
@@ -228,13 +272,12 @@ if (!process.versions.electron) {
       model = await startToolsModel(distro)
     }
     if (phase === '--meetings' || reviewOnly) {
-      await installMeetingReviewerStub(directory)
       model = await startMeetingModel(distro)
     }
     for (const step of gitPrompts || reviewOnly ? ['open'] : toolsOnly ? ['open', 'restore', 'restricted'] : ['open', 'restore', 'unavailable']) {
       if (step === 'unavailable') linux('move', base, await readFile(join(directory, 'session-id'), 'utf8'))
       const child = spawn(electron, [fileURLToPath(import.meta.url), name, step, directory, base, model?.port ?? '', phase ?? ''], { env, stdio: 'inherit', windowsHide: true })
-      // Sequential review meetings each start and tear down a real Windows reviewer.
+      // Sequential review meetings each start and tear down a private Linux reviewer.
       const timeout = step === 'open' && (reviewOnly || phase === '--meetings') ? 600_000 : model || step === 'open' ? 300_000 : 180_000
       const timer = setTimeout(() => {
         console.error('Timed out waiting for WSL check phase ' + step)
@@ -309,24 +352,17 @@ if (!process.versions.electron) {
   // Simulate a Windows host with no Copilot. Keep the actual distro and its native tools.
   process.env.COPILOT_HOME = join(workdir, 'copilot-home')
   process.env.COPILOT_DISABLE_KEYTAR = '1'
-  const gitBin = port ? dirname(execFileSync('where.exe', ['git.exe'], { encoding: 'utf8', windowsHide: true }).split(/\r?\n/)[0]) : ''
   process.env.PATH = join(process.env.SystemRoot, 'System32')
   if (port) {
-    process.env.PATH = join(workdir, 'bin') + ';' + gitBin + ';' + process.env.PATH
-    process.env.E2E_STUB_DUMP_DIR = join(workdir, 'stub-dumps')
-    process.env.E2E_STUB_BEHAVIOR_FILE = join(workdir, 'review-mode.json')
-    process.env.ANTIGRAVITY_GEMINI_DIR = join(workdir, 'gemini-home')
     process.env.COPILOT_DESKTOP_MEETING_MCP_PORT = '0'
-    await mkdir(process.env.ANTIGRAVITY_GEMINI_DIR, { recursive: true })
   }
   for (const key of ['APPDATA', 'ProgramFiles', 'ProgramW6432']) process.env[key] = workdir
   await mkdir(process.env.COPILOT_HOME, { recursive: true })
   const { DEFAULT_DESKTOP_CONFIG, writeDesktopConfig, createWorkspaceProfile } = await import('../dist/src/main/desktop-config.js')
-  const forge = !toolsOnly && port && phase === 'open' ? await startReviewForge(workdir, linux, temporary) : null
+  const forge = !toolsOnly && port && phase === 'open' ? await startReviewForge(distro, linux, temporary, location(temporary)) : null
   if (phase === 'open' || restricted) await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
-    ...(forge ? { profiles: [{ ...createWorkspaceProfile(forge.project), manualSessionStart: true }] } : {}),
     ...(toolsOnly ? { profiles: [{ ...createWorkspaceProfile({ ...distro, root: location(temporary) }), manualSessionStart: true, permissionPreset: restricted ? 'read-only' : 'default' }] }
-      : port ? { reviewerEntries: [{ id: 'fixture', cli: 'antigravity' }], reviewerStartPrompt: true } : {}),
+      : port ? { reviewerEntries: [{ id: 'fixture', cli: 'codex' }], reviewerStartPrompt: true } : {}),
     closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false, openFilesOutsideWorkspace: true })
   dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
   const question = dialog.showMessageBox.bind(dialog)
@@ -364,15 +400,6 @@ if (!process.versions.electron) {
       const answer = discardAnswer
       discardAnswer = null
       return { response: answer(options), checkboxChecked: false }
-    }
-    if (forge) assert.doesNotMatch(options.detail ?? '', /fixture-user/)
-    if (forge && options?.title === 'Temporary PR reviewers' && options.message.includes('org/repo')) {
-      approvals.push(options.title)
-      return { response: 1, checkboxChecked: false }
-    }
-    if (port && options?.title === 'Hidden meeting reviewers' && options.detail.includes('Antigravity CLI')) {
-      approvals.push(options.title)
-      return { response: 1, checkboxChecked: false }
     }
     if (port && options?.title === 'WSL meeting' && options.detail.includes(temporary)) {
       approvals.push(options.message)
@@ -641,35 +668,13 @@ if (!process.versions.electron) {
     assert.deepEqual(approvals.slice(2), [])
     assert.match(linux('review-result', temporary), /Reviewing Linux commit [0-9a-f]{40}/)
     await checkRepeat()
-    await until(async () => (await readdir(join(workdir, 'userdata-pr-reviewers'))).length === 0, 'WSL reviewer area cleanup')
-    if (!reviewOnly) {
-      await forge.check(ipc, tab, until)
-      assert.deepEqual(approvals.slice(2), [])
-      await until(async () => (await readdir(join(workdir, 'userdata-pr-reviewers'))).length === 0, 'PR worktree cleanup')
-    }
-    await forge.checkBitbucket(async mode => {
-      const before = approvals.length
-      await review(mode)
-      if (mode === 'required') {
-        await until(() => linux('review-failed-' + mode, temporary) === 'true', 'Linux host received refusal', 90_000)
-        assert.ok(!(await ipc('getState')).meetings.some(m => m.topic === 'wsl-review-check-' + mode))
-        assert.ok(!(await ipc('getState')).tabs.some(t => t.tempReviewer))
-      } else await until(() => linux('reviewed-' + mode, temporary) === 'true', 'Linux host received the closing vote')
-      {
-        const result = linux('review-result', temporary, '-' + mode)
-        assert.doesNotMatch(result, /fixture-user/)
-        if (mode === 'required') assert.match(result, /No Windows project matched|No trusted match|Open the matching Windows clone/)
-        if (mode === 'mismatch') assert.match(result, /Posts and patches only\. Reviewers have no checkout\./)
-        if (mode === 'code') assert.match(result, /Reviewing Linux commit [0-9a-f]{40}/)
-      }
-      assert.deepEqual(approvals.slice(before), [])
-      console.log('Verified ' + mode + ' without dialogs')
-      await until(async () => (await readdir(join(workdir, 'userdata-pr-reviewers'))).length === 0, 'Bitbucket reviewer cleanup')
-    })
+    await review('code')
+    await until(() => linux('reviewed-code', temporary) === 'true', 'Linux -RequireCode review')
+    assert.match(linux('review-result', temporary, '-code'), /Reviewing Linux commit [0-9a-f]{40}/)
+    await forge.check(ipc, tab, until)
+    assert.deepEqual(approvals.slice(2), [])
     if (reviewOnly) {
       const setup = approvals.length
-      // The loopback forge is back in use. Drop the preceding Bitbucket private-copy assertions.
-      await writeFile(process.env.E2E_STUB_BEHAVIOR_FILE, '{}')
       await review('auto')
       await until(() => linux('reviewed-auto', temporary) === 'true', 'unattended review vote')
       assert.match(linux('review-result', temporary, '-auto'), /Reviewing Linux commit [0-9a-f]{40}/)
@@ -1054,7 +1059,9 @@ if (!process.versions.electron) {
   }
   void run().catch(async error => {
     console.error(error)
-    if (forge) console.error(approvals)
+    if (forge) {
+      try { console.error(linux('diagnostic', temporary)) } catch { /* preserve original error */ }
+    }
     if (win) await capture('failure').catch(() => {})
     app.exit(1)
   })

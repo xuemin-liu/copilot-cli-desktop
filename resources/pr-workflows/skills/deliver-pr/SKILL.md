@@ -28,7 +28,9 @@ In every final report, including after a merge, a blocked delivery or an early s
 
 ## WSL sessions
 
-When `COPILOT_DESKTOP_MEETING_HELPER` points into `/tmp/copilot-meeting-*`, run Git and forge commands in Linux with the person's Linux sign-in. On GitHub, verify that Linux `gh` is installed and signed in. Use the Linux repository root. Desktop also needs a trusted local Windows project at the same origin, with its own forge access and the exact starting commit on an origin branch. Ask the person to open that clone in Desktop if it is missing.
+When `COPILOT_DESKTOP_MEETING_HELPER` points into `/tmp/copilot-meeting-*`, run Git and forge commands in Linux with the person's Linux sign-in. On GitHub, verify that Linux `gh` is installed and signed in. Use the Linux repository root. Start at the exact remote base in a trusted Linux checkout or linked worktree. Install and sign in to the configured reviewer CLIs in that distribution. No Windows project or Windows forge login is needed.
+
+After the positive vote, implementation and validation, immediately before the first push run `sh "$COPILOT_DESKTOP_MEETING_HELPER" pr-reviewers -Action before-push`. Require success and match the returned SHA to your local task branch. Set `tip` to that full SHA and `task` to the agreed branch name. Run `git push --force-with-lease="refs/heads/$task:" origin "$tip:refs/heads/$task"` to create the branch only if it is still absent. Stop on a moved base or branch collision. Start PR review on the same head and agreed base in the original turn.
 
 Use `sh "$COPILOT_DESKTOP_MEETING_HELPER"` for the **review-meeting** and **review-and-fix-pr** commands. Use regular UTF-8 files you own in the project or `/tmp`. If Desktop is waiting for approval, repeat the same command when instructed. Keep the original turn active through the vote and review. Run `next` after the opening, replies and proposal until the helper reports the agreed outcome. WSL receives the result directly. The instructions about ending a turn and waiting for a wake apply only outside WSL.
 

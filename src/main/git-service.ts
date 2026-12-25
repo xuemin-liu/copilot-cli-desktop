@@ -239,20 +239,29 @@ export interface ExpectedHead {
 }
 
 /** Missing remote refs are inconclusive when a narrow clone cannot resolve its configured upstream. */
-async function publicationRefs(run: (args: string[]) => Promise<GitRunResult>, oid: string, pushedTo?: string): Promise<string[] | null> {
+async function publicationRefs(run: (args: string[]) => Promise<GitRunResult>, oid: string, pushed: ReadonlyMap<string, string>): Promise<string[] | null> {
   const published = await run(publishedRefsArgs(oid))
   if (!gitSucceeded(published)) return null
   const names = parsePublishedRefs(published.stdout.toString('utf8'))
   if (names.length > 0) return names
+  const pushedTo = pushed.get(oid)
   if (pushedTo) return [pushedTo]
-  // A new branch at a published tip has no tracking config of its own. Check all branches at this commit.
+  // Publishing a branch also publishes its ancestors, even on branches without tracking config of their own.
   // A mapped ref that hasn't been created or was pruned is different from an upstream with no fetch mapping.
   const branches = await run(publicationBranchesArgs(oid))
   if (!gitSucceeded(branches)) return null
   const unmapped = new Set<string>()
   for (const line of branches.stdout.toString('utf8').split(/\r?\n/)) {
-    const [ref, tracking] = line.split('\0')
+    const [ref, tracking, tip] = line.split('\0')
+    const destination = tip && pushed.get(tip)
+    if (destination) return [destination]
     if (ref?.startsWith('refs/heads/') && !tracking) unmapped.add(`branch.${ref.slice('refs/heads/'.length)}.merge`)
+  }
+  // Even after a branch has moved, a successful push still covers the history of the old tip.
+  // Exclude all known published histories in one walk. An empty result means the candidate was included.
+  if (pushed.size) {
+    const local = await run(['rev-list', '-1', '--ignore-missing', oid, '--not', ...pushed.keys()])
+    if (!gitSucceeded(local) || local.stdout.toString('utf8').trim() !== oid) return null
   }
   if (!unmapped.size) return []
   const merges = await run(['config', '--null', '--name-only', '--get-regexp', '^branch[.].+[.]merge$'])
@@ -278,6 +287,14 @@ async function mapLimit<T>(items: readonly T[], limit: number, task: (item: T) =
 export class GitService {
   // Successful publishes are evidence even when the fetch mapping omits the branch or saving its config failed.
   private readonly recentPublications = new Map<string, string>()
+  private publishedTips(root: string): Map<string, string> {
+    const tips = new Map<string, string>()
+    for (const [key, destination] of this.recentPublications) {
+      if (key.startsWith(root + '\0')) tips.set(key.slice(root.length + 1), destination)
+    }
+    return tips
+  }
+
   private readonly projects = new Map<string, ProjectRuntime>()
   /** subscriber (a webContents id) -> profile id -> project */
   private readonly subscriptions = new Map<number, Map<string, ProjectRuntime>>()
@@ -1188,7 +1205,7 @@ export class GitService {
         return refused('no-remote', 'This branch has no upstream to pull from.')
       } else if (publishTo === null) {
         return refused(remotes.length === 0 ? 'no-remote' : 'needs-upstream',
-          remotes.length === 0 ? 'This repository has no remote to publish to.' : `The branch "${head}" has not been published yet. Choose where to publish it.`, { remotes })
+          remotes.length === 0 ? 'This repository has no remote to publish to.' : `Git cannot determine the upstream for "${head}". Choose where to publish it.`, { remotes })
       } else {
         if (!remotes.includes(publishTo)) throw new Error('That is not a remote of this repository')
         remote = publishTo
@@ -1260,7 +1277,7 @@ export class GitService {
       let upstreamNote = ''
       if (setUpstream) {
         this.recentPublications.set(`${root}\0${branch.oid}`, `${remote}/${remoteBranch}`)
-        if (this.recentPublications.size > 512) this.recentPublications.delete(this.recentPublications.keys().next().value!)
+        if (this.recentPublications.size > 128) this.recentPublications.delete(this.recentPublications.keys().next().value!)
         // `push --set-upstream` needs a branch name as its source, so the upstream is written by name once the push has succeeded.
         for (const args of upstreamConfigArgs(head, remote, remoteBranch)) {
           // The push is done either way: a folder that stopped being the project's meanwhile only loses the saved upstream.
@@ -1952,7 +1969,7 @@ export class GitService {
     const message = await run(headMessageArgs(oid))
     // A read that failed, timed out or was cut short is an error, never "nothing": an empty list would mean "not published".
     if (!gitSucceeded(message)) throw new Error('Could not read the message of the last commit')
-    const publishedTo = await publicationRefs(run, oid, this.recentPublications.get(`${root}\0${oid}`))
+    const publishedTo = await publicationRefs(run, oid, this.publishedTips(root))
     if (!publishedTo) throw new Error('Could not tell where the last commit is published. Check the upstream and fetch settings or make a new commit.')
     // The message becomes the editable text of the amend, so it is loaded whole or not at all: a shortened copy would silently replace it.
     const full = message.stdout.toString('utf8').replace(/\r\n/g, '\n').trimEnd()
@@ -2002,7 +2019,7 @@ export class GitService {
       // ordinary commit. Each of these is checked again before every attempt below.
       const run = (args: string[]): Promise<GitRunResult> => runtime.runner.run({ cwd: root, args, signal, timeoutMs: 15_000 })
       // Null when Git could not answer: an unknown publication status is never treated as "not published".
-      const publishedRefs = (oid: string) => publicationRefs(run, oid, this.recentPublications.get(`${root}\0${oid}`))
+      const publishedRefs = (oid: string) => publicationRefs(run, oid, this.publishedTips(root))
       const publicationUnknown = (): GitOperationResult =>
         refused('failed', 'Git could not say whether the last commit has been published, so it will not be amended. Check the upstream and fetch settings or make a new commit.')
       const publishedRefusal = (names: string[]): GitOperationResult =>
