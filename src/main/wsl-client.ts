@@ -41,13 +41,14 @@ type GitRequest = Extract<WslRequest, { op: 'git' }>
 /** A read that timed out on its own. The channel stays open and the next poll may simply ask again. */
 export class WslReadTimeout extends Error {}
 
-const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['browse', 'list', 'open', 'read', 'file-proof', 'clis', 'switch-read', 'worktrees', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin'])
+const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['browse', 'list', 'open', 'read', 'file-proof', 'clis', 'switch-read', 'worktrees', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin', 'rule-worktree'])
 const READ_GIT = new Set(['status', 'diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'head-commit', 'branches', 'rescan'])
 // Room for timed-out reads whose answers may still arrive. Past it, the channel is closed as before.
 const MAX_EXPIRED = 64
 
 /** What to say when a change was sent and its answer never came: it may have happened in Linux all the same. */
 function unknownResult(request: WslRequest, ending: 'timed out' | 'disconnected'): Error {
+  if (request.op.startsWith('attachment-')) return new Error('The attachment transfer was interrupted. Select the files again.')
   if (request.op === 'switch-create') return new Error(`WSL ${ending}. Check the destination CLI's history before switching again.`)
   // Git may have been stopped part-way, leaving a folder, a branch or both. There is nothing to rescan for this one.
   if (request.op === 'worktree') {
@@ -65,6 +66,7 @@ function isRead(request: WslRequest): boolean {
 
 /** Changes in Linux. Losing one leaves its outcome unknown. */
 function isWrite(request: WslRequest): boolean {
+  if (request.op === 'attachment-stage' || request.op === 'attachment-remove') return true
   return request.op === 'switch-create' || request.op === 'import-skills' || request.op === 'worktree' || (request.op === 'git' && wslGitWrites.has(request.channel))
 }
 
@@ -427,7 +429,7 @@ export class WslClient {
   }
 
   private armIdle(): void {
-    if (!this.stopped && this.profileId !== 'reviewer' && !this.options.relay && !this.pending.size && !this.subscriptions.size && !this.discoveries.size) {
+    if (!this.stopped && this.profileId !== 'reviewer' && this.profileId !== 'attachments' && !this.options.relay && !this.pending.size && !this.subscriptions.size && !this.discoveries.size) {
       clearTimeout(this.idle)
       this.idle = setTimeout(() => this.close(), 30_000).unref()
     }

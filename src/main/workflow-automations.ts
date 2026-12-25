@@ -1,24 +1,48 @@
 import { DEFAULT_CONCURRENCY, DEFAULT_DAILY_LIMIT, UTC_DAY, increasedLimit, startsToday, validConcurrency, validDailyLimit, type DailyLimit, type ProjectCapacity } from './automation-limits.js'
-import { validDelivery, type IssueDelivery } from './automation-delivery.js'
+import { validDelivery, validPullReview, type IssueDelivery, type PullReview } from './automation-delivery.js'
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
 import { validGithubRepository, type GithubApi } from './workflow-github.js'
-import { investigationDigest,readAutomationEvents,replacementVersion,resolveAutomationActors,type AutomationActor,type AutomationEvent,type AutomationTemplate } from './workflow-automation-source.js'
+import { AUTOMATION_TEMPLATES,automationActorKind,investigationDigest,readAutomationEvents,replacementVersion,resolveAutomationActors,type AutomationActor,type AutomationEvent,type AutomationTemplate } from './workflow-automation-source.js'
 /** Only the host may assert that it refused before creating a session, checkout or submitting input. */
-export class AutomationLaunchRefused extends Error {}
+export class AutomationLaunchRefused extends Error {
+  /**
+   * `needsPerson` stops automatic retries, because only the person can fix it: `start` when Start then works, `rule` when the
+   * fix is in the rule or its project settings, which gives the rule a new revision and leaves this preview behind.
+   */
+  constructor(message:string,readonly needsPerson?:'start'|'rule'){super(message)}
+}
+/** Refused because what the rule was about to work on is gone. It is refunded like any refusal, and never tried again. */
+export class AutomationSourceClosed extends AutomationLaunchRefused {}
 
 const EXHAUSTED_NOTICE='Review this previously exhausted rule before enabling Automatic again.'
-export interface AutomationRule {upgradeCutoff?:number;exhaustedOnUpgrade?:true;dailyLimit:DailyLimit;capacity?:ProjectCapacity;delivery?:IssueDelivery;id:string;revision:string;projectId:string;scopeKey:string;repository:string;template:AutomationTemplate;actors:AutomationActor[];mode:'off'|'preview'|'automatic';seen:Record<string,string>;activatedAt:number;health:string;launches:number;day:number;dayLaunches:number}
-export interface AutomationPreview {delivery?:IssueDelivery;deliveryBranch?:string;id:string;ruleId:string;revision:string;key:string;version:string;title:string;summary:string;createdAt:number;state:'preview'|'launching'|'started'|'uncertain'|'stale'|'overlap'|'limit';refusal?:string;sessionId?:string;taskId?:string;
+export interface AutomationRule {upgradeCutoff?:number;exhaustedOnUpgrade?:true;dailyLimit:DailyLimit;capacity?:ProjectCapacity;delivery?:IssueDelivery;pullReview?:PullReview;id:string;revision:string;projectId:string;scopeKey:string;repository:string;template:AutomationTemplate;actors:AutomationActor[];mode:'off'|'preview'|'automatic';seen:Record<string,string>;activatedAt:number;health:string;launches:number;day:number;dayLaunches:number}
+export interface AutomationPreview {delivery?:IssueDelivery;deliveryBranch?:string;pullReview?:PullReview;
+  /** The worktree of a pull request review, saved before it is made, so an interrupted start still names it. */
+  worktreeName?:string
+  /** Refused for something only the person can fix. Nothing retries it until they select Start. */
+  needsPerson?:'start'|'rule';id:string;ruleId:string;revision:string;key:string;version:string;title:string;summary:string;createdAt:number;state:'preview'|'launching'|'started'|'uncertain'|'stale'|'overlap'|'limit';refusal?:string;sessionId?:string;taskId?:string;
   issueDigest?:string
   /** A replacement always requires an explicit start, including after refusal or restart. */
   reviewRequired?:'changed'|'legacy'
   /** The rule had used its starts for the day: this one waits until then, and its evidence is read again before it starts. */
   waitUntil?:number}
 export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectId?:string):void;ready(projectId:string):boolean; capacity?(projectId:string):{active:number;tabLimit:number};
-  scopeKey(projectId:string,delivery?:IssueDelivery):string|null;
-  launch(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean):Promise<{sessionId:string;taskId:string}|{deliveryBranch:string}>;now?:()=>number}
+  scopeKey(projectId:string,delivery?:IssueDelivery,pullReview?:PullReview):string|null;
+  /** The chat queue that reviews new pull requests: loaded first, then asked in the same turn as the write it guards. */
+  loadReviewQueue?():Promise<void>;reviewQueueOn?(repository:string):boolean;
+  /**
+   * `reserve` saves the name of the worktree about to be made. Call it before making one. `recheck` reads the source again
+   * and refuses when the event is gone or a draft: the last check, for a host whose own checks took a while.
+   */
+  launch(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean,reserve:(worktreeName:string)=>void,recheck:()=>Promise<void>):Promise<{sessionId:string;taskId:string}|{deliveryBranch:string}|{worktreeName:string}>;now?:()=>number}
+/** A rule whose sessions can act: they open a normal session in their own worktree instead of a restricted investigation. */
+export const sessionAction=(rule:Pick<AutomationRule,'delivery'|'pullReview'>):IssueDelivery|PullReview|undefined=>rule.delivery??rule.pullReview
+const WORKTREE_NAME=/^desktop-[a-z0-9-]{1,60}$/
+const DRAFT_RECHECK_MS=120_000
+/** Observed instead of a version: a new pull request that has no preview yet, and one that was closed before it got one. */
+const PENDING='pending',CLOSED='closed'
 const clean=(value:string,max:number):string=>{
   let result=redactDiagnosticText(value.replace(/[\p{Cf}\p{Cc}]/gu,' '))
   // Cutting a redaction placeholder in half can expand again on decode. Keep stored values bounded and idempotent.
@@ -31,6 +55,13 @@ export class WorkflowAutomations {
   private next=new Map<string,number>();private failures=new Map<string,number>();private now:()=>number
   private pauseEpoch=0
   private readonly nextLaunch=new Map<string,number>()
+  /** The last reading of open pull requests that is under way or waiting, by repository. */
+  private readonly listings=new Map<string,Promise<unknown>>()
+  /**
+   * The source being started. Its preview is no longer waiting, so nothing else notes what a reading shows meanwhile: that it
+   * was closed, which stays so, or whether it is a draft, where the newest reading counts.
+   */
+  private starting:{key:string;closed:boolean;draft:boolean}|null=null
   private readonly sourceRetryAt=new Map<string,number>()
   failed=false
   constructor(path:string,private host:AutomationHost){
@@ -138,53 +169,60 @@ export class WorkflowAutomations {
     const epoch=++this.pauseEpoch
     // Keep paused throughout a refresh. Resuming never executes accumulated source backlog.
     if(!paused)for(const rule of this.rules().filter(r=>r.mode!=='off'&&(!projectId||r.projectId===projectId))){
-      const events=await this.read(rule);if(this.stopped)return
+      const asked=this.now(),events=await this.read(rule);if(this.stopped)return
       const current=this.rules().find(r=>r.id===rule.id)
       if(epoch!==this.pauseEpoch||current?.revision!==rule.revision)throw new Error('Pause or rule changed while resuming; try again')
-      this.saveRule({...current,revision:randomUUID(),seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.now()})
+      this.saveRule({...current,revision:randomUUID(),seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.activation(asked,rule.pullReview)})
     }
     if(epoch!==this.pauseEpoch)throw new Error('Pause changed while resuming; try again')
     this.db.prepare('INSERT OR REPLACE INTO switches VALUES(?,?)').run(projectId?`project/${projectId}`:'all',paused?'paused':'running')
     if(paused)this.host.interrupt(projectId)
     this.host.changed()
   }
-  async configure(projectId:string,repository:string,template:AutomationTemplate,names:string[],id?:string,delivery?:IssueDelivery):Promise<void>{
+  async configure(projectId:string,repository:string,template:AutomationTemplate,names:string[],id?:string,delivery?:IssueDelivery,pullReview?:PullReview):Promise<void>{
     if(delivery!==undefined&&(template!=='assigned-issue'||!validDelivery(delivery)))throw new Error('Invalid issue delivery settings')
-    if(typeof projectId!=='string'||!projectId||projectId.length>200||!validGithubRepository(repository)||!['assigned-issue','default-ci'].includes(template))throw new Error('Invalid automation settings')
+    if((template==='opened-pr')!==(pullReview!==undefined)||(pullReview!==undefined&&!validPullReview(pullReview)))throw new Error('Invalid pull request review settings')
+    if(typeof projectId!=='string'||!projectId||projectId.length>200||!validGithubRepository(repository)||!AUTOMATION_TEMPLATES.includes(template))throw new Error('Invalid automation settings')
     const previous=id?this.rules().find(r=>r.id===id):undefined
-    const scopeKey=this.host.scopeKey(projectId,delivery)
-    if(!scopeKey)throw new Error('Select a supported local project first')
+    const scopeKey=this.host.scopeKey(projectId,delivery,pullReview)
+    if(!scopeKey)throw new Error(pullReview?'Select a repository project whose settings allow edits. Read-only and plan mode cannot review':'Select a supported local project first')
     if(id&&!previous)throw new Error('Unknown automation rule')
     if(!previous&&this.rules().length>=5)throw new Error('Five rules maximum')
     const actors=await resolveAutomationActors(this.host.api,template,names)
-    const events=await readAutomationEvents(this.host.api,repository,template)
+    const asked=this.now()
+    const events=pullReview?await this.listOpen(repository.toLowerCase(),()=>readAutomationEvents(this.host.api,repository,template,()=>this.waitingFor(repository.toLowerCase())))
+      :await readAutomationEvents(this.host.api,repository,template)
     if(this.stopped)return
-    if(this.host.scopeKey(projectId,delivery)!==scopeKey)throw new Error('Project settings changed; try again')
+    if(this.host.scopeKey(projectId,delivery,pullReview)!==scopeKey)throw new Error('Project settings changed; try again')
     const current=previous?this.rules().find(r=>r.id===id):undefined
     if(previous&&current?.revision!==previous.revision)throw new Error('Rule changed; try again')
     if(!previous&&this.rules().length>=5)throw new Error('Five rules maximum')
     if(previous)this.host.interrupt(previous.projectId)
-    this.saveRule({dailyLimit:current ? current.dailyLimit : DEFAULT_DAILY_LIMIT,...(delivery?{delivery}:{}),id:previous?.id??randomUUID(),revision:randomUUID(),projectId,scopeKey,repository:repository.toLowerCase(),template,actors,mode:'preview',
-      seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.now(),health:'preview',launches:current?.launches??0,day:current?.day??Math.floor(this.now()/86400000),dayLaunches:current?.dayLaunches??0})
+    this.saveRule({dailyLimit:current ? current.dailyLimit : DEFAULT_DAILY_LIMIT,...(delivery?{delivery}:{}),...(pullReview?{pullReview}:{}),id:previous?.id??randomUUID(),revision:randomUUID(),projectId,scopeKey,repository:repository.toLowerCase(),template,actors,mode:'preview',
+      seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.activation(asked,pullReview),health:'preview',launches:current?.launches??0,day:current?.day??Math.floor(this.now()/86400000),dayLaunches:current?.dayLaunches??0})
   }
   async setMode(id:string,mode:AutomationRule['mode'],expectedRevision?:string,version='',confirmed=false):Promise<void>{
     if(!['off','preview','automatic'].includes(mode))throw new Error('Invalid rule mode')
     const rule=this.rules().find(r=>r.id===id);if(!rule)throw new Error('Unknown rule')
-    if((expectedRevision!==undefined||rule.delivery&&mode==='automatic')&&expectedRevision!==rule.revision)
+    if((expectedRevision!==undefined||sessionAction(rule)&&mode==='automatic')&&expectedRevision!==rule.revision)
       throw new Error('Rule changed. Review it again before enabling automatic work.')
     const limits=this.projectLimits(rule.projectId)
     if (mode==='automatic' && (limits.version!==version ||
         ((increasedLimit(DEFAULT_DAILY_LIMIT,rule.dailyLimit) || limits.limit>DEFAULT_CONCURRENCY) && confirmed!==true)))
       throw new Error('Review and confirm the current limits before enabling Automatic.')
-    const events=mode==='off'?[]:await this.read(rule)
+    if(mode==='automatic'&&rule.pullReview)await this.host.loadReviewQueue?.()
+    const asked=this.now(),events=mode==='off'?[]:await this.read(rule)
     if(this.stopped)return
     const current=this.rules().find(r=>r.id===id)
     if(current?.revision!==rule.revision)throw new Error('Rule changed; try again')
+    // Nothing is awaited between this and the save, so the queue cannot turn on in between.
+    if(mode==='automatic'&&rule.pullReview&&this.host.reviewQueueOn?.(rule.repository))
+      throw new Error('“Review new PRs” is already on for this repository. Say “stop reviewing new PRs” in that project first, then enable Automatic.')
     if(mode==='automatic' && this.projectLimits(rule.projectId).version!==version)throw new Error('Limits changed. Try again.')
-    if(mode==='automatic'&&rule.delivery&&this.host.scopeKey(rule.projectId,rule.delivery)!==rule.scopeKey)
+    if(mode==='automatic'&&sessionAction(rule)&&this.scope(rule)!==rule.scopeKey)
       throw new Error('Project settings changed. Edit and save this rule before enabling it.')
     const {exhaustedOnUpgrade:_notice,...updated}=current
-    this.saveRule({...updated,mode,revision:randomUUID(),seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.now(),health:mode})
+    this.saveRule({...updated,mode,revision:randomUUID(),seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.activation(asked,rule.pullReview),health:mode})
     if(mode!=='automatic')this.host.interrupt(rule.projectId)
   }
   /**
@@ -216,10 +254,15 @@ export class WorkflowAutomations {
     await this.dispatch(rule,preview,true)
     }finally{this.busy=false}
   }
+  private scope(rule:AutomationRule):string|null {return this.host.scopeKey(rule.projectId,rule.delivery,rule.pullReview)}
+  /** Whether a rule set to Automatic reviews this repository's new pull requests. The chat queue then leaves them alone. */
+  reviewsNewPulls(repository:string):boolean {
+    return this.rules().some(rule=>rule.pullReview&&rule.mode==='automatic'&&rule.repository===repository.toLowerCase())
+  }
   private permitted(rule:AutomationRule,manual=false):boolean {
     if(this.stopped||this.failed)return false
     const current=this.rules().find(r=>r.id===rule.id)
-    return !this.stopped&&!this.failed&&!this.paused(rule.projectId)&&this.host.scopeKey(rule.projectId,rule.delivery)===rule.scopeKey&&current?.revision===rule.revision&&(manual?current.mode!=='off':current.mode==='automatic')
+    return !this.stopped&&!this.failed&&!this.paused(rule.projectId)&&this.scope(rule)===rule.scopeKey&&current?.revision===rule.revision&&(manual?current.mode!=='off':current.mode==='automatic')
   }
   async tick():Promise<void>{
     if(this.stopped||this.busy||this.failed)return
@@ -233,15 +276,18 @@ export class WorkflowAutomations {
         if(this.stopped)return
         const current=this.rules().find(r=>r.id===rule.id)
         if(current?.revision!==rule.revision||current.mode==='off'||this.paused(rule.projectId))continue
-        const changed=current.delivery&&this.host.scopeKey(current.projectId,current.delivery)!==current.scopeKey
+        const changed=sessionAction(current)&&this.scope(current)!==current.scopeKey
         const health=current.exhaustedOnUpgrade ? EXHAUSTED_NOTICE : current.mode
         this.collect(current,events,changed?'Project settings changed. Edit and save the rule.':health)
       }
-      for(const preview of this.previews().filter(p=>p.state==='preview'&&!p.reviewRequired).reverse()){
+      const saved=this.db.prepare('SELECT value FROM previews WHERE id=?')
+      for(const preview of this.previews().filter(p=>p.state==='preview'&&!p.reviewRequired&&!p.needsPerson).reverse()){
         const rule=this.rules().find(r=>r.id===preview.ruleId)
         if(!rule||rule.revision!==preview.revision||rule.mode!=='automatic')continue
         // Replacing an earlier preview may have pruned another row from this snapshot.
-        if(!this.db.prepare('SELECT 1 FROM previews WHERE id=?').get(preview.id))continue
+        // Reading for an earlier one can also have shown that this one closed. Only this row is read: a full project skips many.
+        const row=saved.get(preview.id) as {value:string}|undefined
+        if(!row||(JSON.parse(row.value) as AutomationPreview).state!=='preview')continue
         await this.dispatch(rule,preview)
       }
     }finally{this.busy=false}
@@ -257,6 +303,7 @@ export class WorkflowAutomations {
     return {
       id,ruleId:rule.id,revision:rule.revision,key:event.key,
       ...(rule.delivery?{delivery:rule.delivery}:{}),
+      ...(rule.pullReview?{pullReview:rule.pullReview}:{}),
       ...(rule.template==='assigned-issue'&&!rule.delivery?{issueDigest:investigationDigest(event)}:{}),
       ...(reviewRequired?{reviewRequired,version:replacementVersion(event,id)}:{version:event.version}),
       title:clean(event.title,120),summary:clean(`Matched ${rule.template}; allowed actor ${event.actorId}. ${event.body}`,2000),
@@ -284,9 +331,18 @@ export class WorkflowAutomations {
     let events:AutomationEvent[]
     try{events=await this.read(rule)}catch{return}
     if(!this.permitted(rule,manual))return
-    const event=events.find(e=>e.key===preview.key&&rule.actors.some(a=>a.id===e.actorId)
-      &&(preview.reviewRequired?replacementVersion(e,preview.id):e.version)===preview.version)
+    const current=(e:AutomationEvent)=>e.key===preview.key&&rule.actors.some(a=>a.id===e.actorId)
+      &&(preview.reviewRequired?replacementVersion(e,preview.id):e.version)===preview.version
+    const event=events.find(current)
+    // Saving another rule may have read the repository meanwhile, and seen this one closed.
+    if(rule.pullReview&&this.previews().find(p=>p.id===preview.id)?.state!=='preview')return
     if(!event){this.savePreview({...preview,state:'stale'});return}
+    if(event.draft){
+      // Every waiting preview reads the source again, so a draft is asked about no more often than the source is polled.
+      this.nextLaunch.set(preview.id,this.now()+DRAFT_RECHECK_MS)
+      if(manual)throw new Error('This pull request is a draft. It can start when it is ready for review.')
+      return
+    }
     const needsReview=rule.template==='assigned-issue'&&!rule.delivery&&preview.issueDigest!==investigationDigest(event)
     // Re-read usage after the network call. UTC midnight may have passed in the meantime.
     this.db.exec('BEGIN IMMEDIATE')
@@ -323,9 +379,20 @@ export class WorkflowAutomations {
       this.host.changed()
       return
     }
+    const starting={key:preview.key,closed:false,draft:false}
+    this.starting=starting
     try{
       this.host.changed()
-      const receipt=await this.host.launch(rule,event,()=>this.permitted(rule,manual))
+      const receipt=await this.host.launch(rule,event,()=>!starting.closed&&!starting.draft&&this.permitted(rule,manual),worktreeName=>{
+        if(!rule.pullReview||!WORKTREE_NAME.test(worktreeName))throw new Error('Invalid worktree name')
+        // Every later write starts from `preview`, so the name also stays when the start fails.
+        preview={...preview,worktreeName}
+        this.savePreview({...preview,state:'launching'})
+      },async()=>{
+        const latest=(await this.read(rule).catch(()=>{throw new AutomationLaunchRefused('GitHub could not be read')})).find(current)
+        if(!latest||starting.closed)throw new AutomationSourceClosed('The pull request was closed while Desktop checked the project')
+        if(latest.draft)throw new AutomationLaunchRefused('The pull request became a draft while Desktop checked the project')
+      })
       if(!this.stopped)this.savePreview({...preview,...receipt,state:'started'})
     }catch(error){
       if(this.stopped)return
@@ -339,20 +406,84 @@ export class WorkflowAutomations {
           const current=this.rules().find(r=>r.id===rule.id)
           if(!current)throw new Error('Launch rule is missing')
           this.writeRule({...current,launches:Math.max(0,current.launches-1),dayLaunches:current.day===day?Math.max(0,current.dayLaunches-1):current.dayLaunches})
-          this.writePreview({...preview,state:'preview',refusal:clean(error.message,300)})
+          const {worktreeName:_unused,needsPerson:_earlier,...rest}=preview,closed=starting.closed||error instanceof AutomationSourceClosed
+          this.writePreview({...rest,state:closed?'stale':'preview',refusal:clean(error.message,300),...(rule.pullReview&&error.needsPerson?{needsPerson:error.needsPerson}:{})})
           this.db.exec('COMMIT')
-          this.nextLaunch.set(preview.id,this.now()+120000)
+          if(closed)this.nextLaunch.delete(preview.id)
+          else this.nextLaunch.set(preview.id,this.now()+120000)
         }catch(failure){this.db.exec('ROLLBACK');throw failure}
         this.host.changed()
       }else this.savePreview({...preview,state:'uncertain'})
-    }
+    }finally{this.starting=null}
   }
   private async read(rule:AutomationRule):Promise<AutomationEvent[]>{
-    try{
-      const events=await readAutomationEvents(this.host.api,rule.repository,rule.template)
-      if(!this.stopped&&this.rules().find(r=>r.id===rule.id)?.revision===rule.revision){this.failures.delete(rule.id);this.sourceRetryAt.delete(rule.id)}
+    const events=await(rule.pullReview?this.listOpen(rule.repository,()=>this.readSource(rule)):this.readSource(rule))
+    if(!this.stopped&&this.rules().find(r=>r.id===rule.id)?.revision===rule.revision){this.failures.delete(rule.id);this.sourceRetryAt.delete(rule.id)}
+    return events
+  }
+  /** One reading of a repository at a time, settled before the next one asks, so none can overtake another and bring back an older state. */
+  private async listOpen(repository:string,list:()=>Promise<AutomationEvent[]>):Promise<AutomationEvent[]>{
+    const turn=async()=>{
+      const events=await list()
+      if(!this.stopped)this.settleClosed(repository,events)
       return events
-    }catch(error){
+    }
+    const listing=(this.listings.get(repository)??Promise.resolve()).then(turn,turn)
+    this.listings.set(repository,listing)
+    try{return await listing}finally{if(this.listings.get(repository)===listing)this.listings.delete(repository)}
+  }
+  /**
+   * GitHub gives the second a pull request opened, and one can open while the baseline is being read. So these rules count from
+   * the second the baseline was asked for: what it lists is already known, and is not new work.
+   */
+  private activation(asked:number,pullReview?:PullReview):number {return pullReview?Math.floor(asked/1000)*1000:this.now()}
+  /** The pull request rules at work. An Off or paused rule collects nothing, and starts from a new baseline when it is back. */
+  private pullRules(repository:string):Map<string,AutomationRule>{
+    return new Map(this.rules().filter(r=>r.pullReview&&r.repository===repository&&r.mode!=='off'&&!this.paused(r.projectId)).map(r=>[r.id,r]))
+  }
+  /** Every pull request of the repository that has not started yet, or is starting: what `settleClosed` looks for. */
+  private waitingFor(repository:string):string[]{
+    const rules=this.pullRules(repository),prefix=`github/${repository}/pull/`
+    const pending=this.db.prepare('SELECT source FROM observations WHERE rule=? AND version=?')
+    const keys=[...this.previews().filter(p=>p.state==='preview'&&rules.get(p.ruleId)?.revision===p.revision).map(p=>p.key),
+      ...[...rules.keys()].flatMap(rule=>(pending.all(rule,PENDING) as {source:string}[]).map(row=>row.source)),
+      ...(this.starting?[this.starting.key]:[])]
+    return [...new Set(keys)].filter(key=>key.startsWith(prefix))
+  }
+  /**
+   * The listing is every open pull request, drafts included, so one that is missing was closed before it started. Every
+   * successful reading settles that at once for every rule of the repository, and remembers each new one it is the first to
+   * see: whichever reading sees it closed, it does not start when it reopens.
+   */
+  private settleClosed(repository:string,events:AutomationEvent[]):void {
+    const open=new Set(events.map(e=>e.key))
+    if(this.starting?.key.startsWith(`github/${repository}/pull/`)){
+      if(!open.has(this.starting.key))this.starting.closed=true
+      this.starting.draft=events.some(e=>e.key===this.starting?.key&&e.draft)
+    }
+    const rules=this.pullRules(repository)
+    if(!rules.size)return
+    const closed=this.previews().filter(p=>p.state==='preview'&&rules.get(p.ruleId)?.revision===p.revision&&!open.has(p.key))
+    const pending=this.db.prepare('SELECT source FROM observations WHERE rule=? AND version=?')
+    const known=this.db.prepare('SELECT 1 FROM observations WHERE rule=? AND source=?')
+    const observed=[...rules.values()].map(rule=>{
+      const waiting=pending.all(rule.id,PENDING) as {source:string}[]
+      const seen:Record<string,string>=Object.fromEntries(waiting.filter(row=>!open.has(row.source)).map(row=>[row.source,CLOSED]))
+      for(const e of events)if(e.at>=rule.activatedAt&&rule.actors.some(a=>a.id===e.actorId)&&!known.get(rule.id,e.key))seen[e.key]=PENDING
+      return [rule.id,seen] as const
+    }).filter(([,seen])=>Object.keys(seen).length)
+    if(!closed.length&&!observed.length)return
+    this.db.exec('BEGIN IMMEDIATE')
+    try{
+      for(const p of closed)this.writePreview({...p,state:'stale'})
+      for(const [id,seen] of observed)this.observe(id,seen)
+      this.db.exec('COMMIT')
+    }catch(error){this.db.exec('ROLLBACK');throw error}
+    for(const p of closed)this.nextLaunch.delete(p.id)
+  }
+  private async readSource(rule:AutomationRule):Promise<AutomationEvent[]>{
+    try{return await readAutomationEvents(this.host.api,rule.repository,rule.template,()=>this.waitingFor(rule.repository))}
+    catch(error){
       if(!this.stopped){
         const current=this.rules().find(r=>r.id===rule.id)
         // Failure is evidence about this observation, never authority to restore a captured rule revision.
@@ -367,14 +498,19 @@ export class WorkflowAutomations {
   }
   private collect(rule:AutomationRule,events:AutomationEvent[],health:string):void {
     const previous=this.db.prepare('SELECT version FROM observations WHERE rule=? AND source=?')
+    const seen=(key:string)=>{
+      const row=previous.get(rule.id,key) as {version:string}|undefined
+      return row?.version===PENDING?undefined:row
+    }
     const observed:Record<string,string>={}
     const hasPreview=this.db.prepare('SELECT id FROM previews WHERE rule=? AND revision=? AND source=? AND version=?')
     let reserveSpace:(()=>boolean)|undefined
     this.db.exec('BEGIN IMMEDIATE')
     try {
       for (const event of events) {
-        const prior=previous.get(rule.id,event.key)
-        if (prior?.version===event.version) continue
+        if(event.draft)continue
+        const prior=seen(event.key)
+        if (prior?.version===event.version || prior?.version===CLOSED) continue
         // A changed version of a known source can also predate migration.
         const eligible=rule.upgradeCutoff!==undefined ? event.at>=rule.upgradeCutoff : prior || event.at>=rule.activatedAt
         if (eligible && rule.actors.some(a=>a.id===event.actorId)
@@ -447,9 +583,9 @@ export class WorkflowAutomations {
   private savePreview(p:AutomationPreview):void {this.writePreview(p);this.host.changed()}
   private ruleValue(value:string):AutomationRule {
     const r=JSON.parse(value) as AutomationRule
-    if(!r||(r.delivery!==undefined&&(r.template!=='assigned-issue'||!validDelivery(r.delivery)))||!/^[-a-f0-9]{36}$/.test(r.id)||!/^[-a-f0-9]{36}$/.test(r.revision)||typeof r.projectId!=='string'||!validGithubRepository(r.repository)
-      ||!['assigned-issue','default-ci'].includes(r.template)||!['off','preview','automatic'].includes(r.mode)||!Array.isArray(r.actors)||r.actors.length>10
-      ||!r.actors.every(a=>Number.isSafeInteger(a.id)&&a.id>0&&typeof a.login==='string'&&/^[a-zA-Z0-9-]+(?:\[bot\])?$/.test(a.login)&&a.kind===(r.template==='assigned-issue'?'user':'app'))
+    if(!r||(r.template==='opened-pr')!==(r.pullReview!==undefined)||(r.pullReview!==undefined&&!validPullReview(r.pullReview))||(r.delivery!==undefined&&(r.template!=='assigned-issue'||!validDelivery(r.delivery)))||!/^[-a-f0-9]{36}$/.test(r.id)||!/^[-a-f0-9]{36}$/.test(r.revision)||typeof r.projectId!=='string'||!validGithubRepository(r.repository)
+      ||!AUTOMATION_TEMPLATES.includes(r.template)||!['off','preview','automatic'].includes(r.mode)||!Array.isArray(r.actors)||r.actors.length>10
+      ||!r.actors.every(a=>Number.isSafeInteger(a.id)&&a.id>0&&typeof a.login==='string'&&/^[a-zA-Z0-9-]+(?:\[bot\])?$/.test(a.login)&&a.kind===automationActorKind(r.template))
       ||typeof r.scopeKey!=='string'||!/^[a-f0-9]{64}$/.test(r.scopeKey)||!r.seen||Object.keys(r.seen).length>1000||!Object.entries(r.seen).every(([k,v])=>k.startsWith('github/')&&k.length<=300&&/^[a-f0-9]{64}$/.test(v))
       || (r.upgradeCutoff!==undefined&&!Number.isFinite(r.upgradeCutoff)) || (r.exhaustedOnUpgrade!==undefined&&r.exhaustedOnUpgrade!==true)
       ||!Number.isFinite(r.activatedAt)||typeof r.health!=='string'||r.health.length>100||!validDailyLimit(r.dailyLimit)||!Number.isSafeInteger(r.launches)||r.launches<0||!Number.isSafeInteger(r.day)||!Number.isSafeInteger(r.dayLaunches)||r.dayLaunches<0||r.dayLaunches>r.launches)throw new Error('Invalid automation record')
@@ -458,9 +594,12 @@ export class WorkflowAutomations {
   private previewValue(value:string):AutomationPreview {
     const p=JSON.parse(value) as AutomationPreview
     if(!p||(p.delivery!==undefined&&!validDelivery(p.delivery))
+      ||(p.pullReview!==undefined&&(!!p.delivery||!validPullReview(p.pullReview)))
+      ||(p.worktreeName!==undefined&&(!p.pullReview||typeof p.worktreeName!=='string'||!WORKTREE_NAME.test(p.worktreeName)))
+      ||(p.needsPerson!==undefined&&(!p.pullReview||!['start','rule'].includes(p.needsPerson)))
       ||(p.issueDigest!==undefined&&(typeof p.issueDigest!=='string'||!/^[a-f0-9]{64}$/.test(p.issueDigest)))
-      ||(p.reviewRequired!==undefined&&(!p.issueDigest||p.delivery||!['changed','legacy'].includes(p.reviewRequired)))
-      ||(p.deliveryBranch!==undefined&&(!p.delivery||typeof p.deliveryBranch!=='string'||!/^desktop-[a-z0-9-]{1,60}$/.test(p.deliveryBranch)))
+      ||(p.reviewRequired!==undefined&&(!p.issueDigest||p.delivery||p.pullReview||!['changed','legacy'].includes(p.reviewRequired)))
+      ||(p.deliveryBranch!==undefined&&(!p.delivery||typeof p.deliveryBranch!=='string'||!WORKTREE_NAME.test(p.deliveryBranch)))
       ||!/^[-a-f0-9]{36}$/.test(p.id)||!/^[-a-f0-9]{36}$/.test(p.ruleId)||!/^[-a-f0-9]{36}$/.test(p.revision)||typeof p.key!=='string'||!p.key.startsWith('github/')||p.key.length>300||!/^[a-f0-9]{64}$/.test(p.version)
       ||typeof p.title!=='string'||p.title!==clean(p.title,120)||typeof p.summary!=='string'||p.summary!==clean(p.summary,2000)||!Number.isFinite(p.createdAt)
       ||(p.refusal!==undefined&&(typeof p.refusal!=='string'||p.refusal!==clean(p.refusal,300)))

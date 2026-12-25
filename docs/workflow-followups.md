@@ -59,7 +59,7 @@ In the project’s Copilot sessions, type **fix-pr** in the author chat and **re
 
 The reviewer posts findings on GitHub. The author validates feedback, pushes fixes and replies on the thread. The reviewer checks the updated revision and posts inline approval for the exact commit. The author finishes when it verifies that approval and has addressed outstanding feedback.
 
-The Tasks panel also supports manually configured follow-ups. To opt into repository-wide discovery, ask “review new PRs in this repo.” Say “stop reviewing new PRs” to stop discovery.
+The Tasks panel also supports manually configured follow-ups. To opt into repository-wide discovery, ask “review new PRs in this repo.” Say “stop reviewing new PRs” to stop discovery. An [Automation rule](workflow-automations.md#pull-request-reviews) can start one review of each new pull request instead. Only one of the two discovers a repository’s new pull requests.
 
 ## Fix loop (PR author)
 
