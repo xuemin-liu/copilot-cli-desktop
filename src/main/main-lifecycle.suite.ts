@@ -6683,6 +6683,86 @@ test('history rename yields to typed and confirmed Copilot renames but allows a 
   assert.equal((await h.request('desktop:get-state')).tabs[0]!.title, 'Generated title')
 }))
 
+test('history rename waiting for an idle prompt yields to a newer Copilot command or confirmation', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.defaultResumeMode = 'new'
+  h.createTestWindow()
+  const tab = (await h.createMain()).tabs[0]!
+  const file = join(directory, 'session-state', tab.lastSessionId!, 'workspace.yaml')
+  const current = async () => (await h.request('desktop:get-state')).tabs[0]!
+  const spawn = h.spawns[0]!
+  spawn.emitData('> \r\n <- open sidebar | / commands\r\n')
+  await writeSessionName(directory, tab.lastSessionId!, 'Original')
+  await h.refreshNames()
+  h.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Payroll task' }))
+  for (const typed of [true, false]) {
+    const name = typed ? 'Newer name' : 'Other manual name'
+    await h.request('desktop:write-tab', tab.id, typed ? '/rename ' + name : 'draft')
+    assert.equal(await h.request('desktop:rename-from-history', tab.id), null)
+    assert.equal((await current()).title, 'Payroll task')
+    await h.request('desktop:write-tab', tab.id, typed ? '\r' : '\x03')
+    if (typed) assert.equal((await current()).renamePending, undefined)
+    await writeFile(file, 'name: ' + name + '\nuser_named: true\n')
+    await h.refreshNames()
+    assert.equal((await current()).title, name)
+    assert.equal((await current()).renamePending, undefined)
+  }
+  await h.request('desktop:close-tab', tab.id)
+  assert.deepEqual(spawn.written, ['/rename Newer name', '\r', 'draft', '\x03'])
+}))
+
+for (const sent of [false, true]) {
+  test('history rename cannot follow a conversation switch ' + (sent ? 'on retry' : 'before first delivery'), async () => fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    profile.defaultResumeMode = 'new'
+    h.createTestWindow()
+    const tab = (await h.createMain()).tabs[0]!
+    const first = tab.lastSessionId!
+    const current = async () => (await h.request('desktop:get-state')).tabs[0]!
+    const spawn = h.spawns[0]!
+    const lock = (id: string) => join(directory, 'session-state', id, 'inuse.11.lock')
+    for (const id of [first, FORK]) {
+      await writeSessionName(directory, id, id === first ? 'Original' : 'Other conversation')
+      await writeFile(join(dirname(lock(id)), 'events.jsonl'), JSON.stringify({
+        type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString() },
+      }) + '\n')
+    }
+    await writeFile(lock(first), '')
+    h.configureBinding(tab.id, 10, [10, 11])
+    await h.refreshRecords(tab.id)
+    spawn.emitData('> \r\n <- open sidebar | / commands\r\n')
+    h.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Payroll task' }))
+    await h.request('desktop:write-tab', tab.id, 'draft')
+    assert.equal(await h.request('desktop:rename-from-history', tab.id), null)
+    assert.equal((await current()).title, 'Payroll task')
+    const saved = profile.tabs?.find(candidate => candidate.lastSessionId === first)
+    assert.equal(saved?.title, 'Payroll task')
+    assert.equal(saved?.renamePending, undefined)
+    await h.request('desktop:write-tab', tab.id, '\x03')
+    if (sent) {
+      await pause(2_200)
+      await h.refreshNames()
+      await waitFor(() => spawn.written, keys => keys.at(-1) === '\r', 'delivery to the original chat')
+      assert.deepEqual(spawn.written.slice(-2), ['/rename Payroll task', '\r'])
+    }
+    // No native confirmation yet. Neither a retry nor a close may send this command to B.
+    await h.request('desktop:write-tab', tab.id, '/resume')
+    await h.request('desktop:write-tab', tab.id, '\r')
+    await rename(lock(first), lock(FORK))
+    const binding = await h.bindingReader(tab.id).read(first, undefined, true)
+    assert.equal(binding.kind === 'bound' && binding.sessionId, FORK)
+    await h.refreshRecords(tab.id)
+    assert.equal((await current()).lastSessionId, FORK)
+    await pause(2_200)
+    await h.refreshNames()
+    assert.equal((await current()).title, 'Other conversation')
+    assert.equal((await current()).renamePending, undefined)
+    await h.request('desktop:close-tab', tab.id)
+    assert.deepEqual(spawn.written.slice(-2), ['/resume', '\r'])
+    assert.equal(spawn.written.filter(key => key === '/rename Payroll task').length, sent ? 1 : 0)
+  }))
+}
+
 test('history rename requires the terminal owner and ignores late results after a transition', async () => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
   profile.tabs = [{ title: 'Before', lastSessionId: SOURCE }]

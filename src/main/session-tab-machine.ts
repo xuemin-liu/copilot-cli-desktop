@@ -258,11 +258,11 @@ export function renameTab(state: TabsState, tabId: string, title: string): TabsS
 }
 
 /** Copilot reports the name the tab was given: nothing more to send. */
-export function confirmTabRename(state: TabsState, tabId: string): TabsState {
+export function confirmTabRename(state: TabsState, tabId: string, followCopilot = false): TabsState {
   return { ...state, tabs: state.tabs.map((tab) => {
     if (tab.id !== tabId || !tab.renamePending) return tab
     const { renamePending: _done, ...rest } = tab
-    return rest
+    return followCopilot ? { ...rest, autoTitle: true } : rest
   }) }
 }
 

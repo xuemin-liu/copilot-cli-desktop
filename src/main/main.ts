@@ -3401,7 +3401,7 @@ function writeProfileTabsIntoConfig(): void {
           ...(tab.invalidWslWorktree ? { invalidWslWorktree: true as const } : {}),
           ...(tab.privateOverrides ? { privateOverrides: true as const } : {}),
           ...(tab.autoTitle !== undefined ? { autoTitle: tab.autoTitle } : {}),
-          ...(tab.renamePending ? { renamePending: true as const } : {}),
+          ...(tab.renamePending && !generatedRenames.has(tab.id) ? { renamePending: true as const } : {}),
           ...(tab.withholdAutoStart ? { withholdAutoStart: true as const } : {}),
           ...(switchRecipients.has(tab.id) ? { switched: true as const } : {}),
           ...(unverifiedSwitchSources.get(tab.id) === tab.lastSessionId ? { unverifiedDiscovery: true as const } : {}),
@@ -4280,6 +4280,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
     }
     if (previous && previous !== sessionId) {
       titleRequests.get(id)?.abort()
+      cancelGeneratedRename(id, true)
       wslLocalConversations.delete(session)
       // The tab switched to another conversation: a turn of the earlier one never ends here.
       noteTurn((turns) => turns.tabClosed(id))
@@ -6096,17 +6097,34 @@ function followActiveTabWorkspace(): void {
   void persistConfig().catch((error) => void writeAppLog(`Failed to save the active workspace: ${String(error)}`))
 }
 
-function renameSessionTab(tabId: string, title: string): DesktopState {
+// A generated command belongs to one live conversation. Persist its label,
+// never an unbound command that could be replayed by a replacement process.
+interface GeneratedRename {
+  session: PtySession
+  sessionId: string
+  previous: CopilotSessionName | null
+}
+const generatedRenames = new Map<string, GeneratedRename>()
+
+function cancelGeneratedRename(tabId: string, followCopilot = false): void {
+  if (!generatedRenames.delete(tabId)) return
+  renamesSent.delete(tabId)
+  tabsState = confirmTabRename(tabsState, tabId, followCopilot)
+}
+
+function renameSessionTab(tabId: string, title: string, generated?: GeneratedRename): DesktopState {
   titleRequests.get(tabId)?.abort()
+  cancelGeneratedRename(tabId)
   tabsState = renameTab(tabsState, tabId, title)
-  // Another CLI's session has no name the desktop keeps in step: the tab's title is all there is to change.
-  const otherCli = tabsState.tabs.find((tab) => tab.id === tabId)?.cli !== undefined
-  if (otherCli) tabsState = confirmTabRename(tabsState, tabId)
+  const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+  const sync = tab && !tab.cli && !tab.wslDistro
+  if (sync && generated) generatedRenames.set(tabId, generated)
+  if (!sync) tabsState = confirmTabRename(tabsState, tabId)
   syncTabState()
   persistProfileTabs()
   broadcastState()
   refreshMenus()
-  if (!otherCli) observe(syncSessionName(tabId), 'Could not rename the Copilot session')
+  if (sync) observe(syncSessionName(tabId), 'Could not rename the Copilot session')
   return snapshot()
 }
 
@@ -6190,12 +6208,22 @@ function cancelHeldInput(tabId: string,conversationChanged=false): void {
 
 /** A new process for the tab: its prompt starts empty, or on the resume picker. */
 function trackSessionName(tabId: string, env: NodeJS.ProcessEnv, picker: boolean): void {
+  cancelGeneratedRename(tabId)
   sessionNameRoots.set(tabId, copilotSessionRoot(env))
-  promptDrafts.set(tabId, new PromptDraft({ awaitingFirstEnter: picker }, () => titleRequests.get(tabId)?.abort()))
+  promptDrafts.set(tabId, new PromptDraft({ awaitingFirstEnter: picker }, () => {
+    titleRequests.get(tabId)?.abort()
+    if (generatedRenames.has(tabId)) {
+      cancelGeneratedRename(tabId, true)
+      syncTabState()
+      persistProfileTabs()
+      broadcastState()
+    }
+  }))
   renamesSent.delete(tabId)
 }
 
 function forgetSessionName(tabId: string): void {
+  cancelGeneratedRename(tabId)
   titleRequests.get(tabId)?.abort()
   cancelHeldInput(tabId)
   sessionNameRoots.delete(tabId)
@@ -6219,8 +6247,13 @@ async function readSessionName(tabId: string): Promise<void> {
   const known = copilotNames.get(tabId)
   const read = await readCopilotSessionName(root, sessionId, known?.sessionId === sessionId ? known : undefined)
   const current = tabsState.tabs.find(candidate => candidate.id === tabId)
-  if (current?.lastSessionId !== sessionId) return
+  if (current?.lastSessionId !== sessionId || copilotNames.get(tabId) !== known) return
   copilotNames.set(tabId, { sessionId, ...read })
+  const generated = generatedRenames.get(tabId)
+  if (generated && read.value?.userNamed && read.value.name !== current.title
+    && (!generated.previous?.userNamed || generated.previous.name !== read.value.name)) {
+    cancelGeneratedRename(tabId, true)
+  }
   const request = titleRequests.get(tabId)
   const before = request?.copilotName
   // A user name newly confirmed by Copilot takes priority. Automatic names
@@ -6231,12 +6264,28 @@ async function readSessionName(tabId: string): Promise<void> {
   }
 }
 
+/** A retry or close can be much later than the click. Verify the original
+ * recipient afresh, then recheck the queue and prompt after the async probe. */
+async function sendSessionRename(tabId: string, closing = false): Promise<boolean> {
+  const generated = generatedRenames.get(tabId)
+  if (generated) {
+    const { session, sessionId } = generated
+    const draft = promptDrafts.get(tabId)
+    if (!draft || draft.awaitingConversation || !sameSessionRecipient(tabId, session, sessionId)
+      || (!closing && (!draft.empty || !draft.quiet() || inputTransitionPending(tabId)))) return false
+    const ready = await session.prepareMeetingDelivery(sessionId)
+    if (!ready() || generatedRenames.get(tabId) !== generated || draft.awaitingConversation
+      || !sameSessionRecipient(tabId, session, sessionId)) return false
+  }
+  return typeSessionRename(tabId, closing, generated)
+}
+
 /**
  * Types `/rename` into the session when that cannot disturb anything: it is running and not mid-turn, its prompt box
  * holds nothing the person typed (a draft would be sent to the model with the command appended), and no key was pressed
  * just now. `closing` allows clearing a draft with Ctrl+C first, since closing discards it anyway.
  */
-function sendSessionRename(tabId: string, closing = false): boolean {
+function typeSessionRename(tabId: string, closing: boolean, generated: GeneratedRename | undefined): boolean {
   if(!closing&&inputTransitionPending(tabId))return false
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
   const managed = managedTabs.get(tabId)
@@ -6247,6 +6296,8 @@ function sendSessionRename(tabId: string, closing = false): boolean {
   if (!command || action.kind !== 'rename') return false
   const session = managed.session
   const recipientId=tab.lastSessionId
+  const valid = () => !generated || (generatedRenames.get(tabId) === generated
+    && session.sessionBindingReady && !draft.awaitingConversation)
   // Idle by its event log, or (before any turn) showing the prompt's footer.
   const ready = session.activity === 'idle' || (session.activity === null && session.recentOutputText.includes('open sidebar'))
   if (!ready || (!closing && (!draft.empty || !draft.quiet() || sessionDialogMayBeOpen(tabId)))) return false
@@ -6271,10 +6322,16 @@ function sendSessionRename(tabId: string, closing = false): boolean {
   if (!draft.empty) { session.write('\x03'); draft.note('\x03') }
   scheduleHeldInput(held,() => {
     if (!holding()) return
-    if(!sameSessionRecipient(tabId,session,recipientId)){cancelHeldInput(tabId,true);return}
+    if (!sameSessionRecipient(tabId, session, recipientId)) { cancelHeldInput(tabId, true); return }
+    if (!valid()) { release(); return }
     session.write(command, 'rename')
     scheduleHeldInput(held,() => {
-      if(holding()&&!sameSessionRecipient(tabId,session,recipientId)){cancelHeldInput(tabId,true);return}
+      if (holding() && !sameSessionRecipient(tabId, session, recipientId)) { cancelHeldInput(tabId, true); return }
+      if (holding() && !valid()) {
+        session.write('\x03')
+        release()
+        return
+      }
       if (holding()) { session.write('\r', 'rename'); draft.commandOpensNoDialog() }
       release()
     }, 200)
@@ -12204,10 +12261,11 @@ async function syncSessionName(tabId: string): Promise<boolean> {
     return true
   }
   if (action.kind === 'confirmed') {
+    generatedRenames.delete(tabId)
     tabsState = confirmTabRename(tabsState, tabId)
     return true
   }
-  if (action.kind === 'rename') sendSessionRename(tabId)
+  if (action.kind === 'rename') await sendSessionRename(tabId)
   return false
 }
 
@@ -12228,7 +12286,7 @@ async function refreshSessionNames(): Promise<void> {
 async function flushSessionName(tabId: string): Promise<void> {
   await readSessionName(tabId)
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
-  if (!tab || nameSyncAction(tab, knownSessionName(tab)).kind !== 'rename' || !sendSessionRename(tabId, true)) return
+  if (!tab || nameSyncAction(tab, knownSessionName(tab)).kind !== 'rename' || !await sendSessionRename(tabId, true)) return
   const end = Date.now() + 4_000
   while (Date.now() < end) {
     await new Promise((resolve) => setTimeout(resolve, 250))
@@ -13863,7 +13921,8 @@ async function renameFromHistory(event: IpcMainInvokeEvent, tabId: string): Prom
     if (!matches()) return null
     if (!validSessionTitle(title)) return noTitle
     titleRequests.delete(tabId)
-    renameSessionTab(tabId, title)
+    renameSessionTab(tabId, title, cli === 'copilot' && !live.wslDistro
+      ? { session, sessionId, previous: controller.copilotName ?? null } : undefined)
     return null
   }
   sender.on('did-navigate', cancel)
