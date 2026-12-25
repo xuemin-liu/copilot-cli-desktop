@@ -115,6 +115,7 @@ export interface CopilotDesktopBridge {
   gitNotesDelete(profileId: string, repoId: string, path: string, staged: boolean, noteId: string): Promise<boolean>
   gitNotesClear(profileId: string, repoId: string, path: string, staged: boolean): Promise<boolean>
   gitNotesDeleteQuestion(profileId: string, repoId: string, path: string, staged: boolean, noteId: string, questionId: string): Promise<boolean>
+  gitNotesRequest(report: import('../main/git-diff-notes.js').GitDiffContextReport, tabId: string): Promise<import('../main/git-diff-notes.js').GitNotesRequestOutcome>
   gitNotesAsk(profileId: string, repoId: string, path: string, staged: boolean, wholeFile: boolean, noteId: string, tabId: string, question: string): Promise<
     | { result: 'sent'; questionId: string }
     | { result: 'pasted'; questionId: string }
@@ -167,8 +168,13 @@ export interface CopilotDesktopBridge {
   startSessionTransfer(profileId: string, cli: SessionCli, data: SessionTransfer): Promise<string>
   pasteSessionTransfer(tabId: string, data: SessionTransfer, promptConfirmed: boolean): Promise<void>
   dismissSessionTransfer(tabId: string): Promise<void>
+  /** Typed text that was held back and not passed on to this session. */
+  unsentInput(tabId: string): Promise<string>
+  /** Forgets it, unless more was added after `revision`. */
+  dismissUnsentInput(tabId: string, revision: number): Promise<void>
   listDesktopSessions(filter: DesktopSessionQuery): Promise<DesktopSessionsPage>
   editSessionCollection(action: import('../main/session-collections.js').CollectionAction): Promise<void>
+  continueWslSession(filter: DesktopSessionQuery): Promise<DesktopState>
   openDesktopSession(id: string, collectionId?: string | null): Promise<DesktopState>
   saveSessionSummary(id: string, summary: string): Promise<void>
   onSessionHistoryRequest(listener: () => void): () => void

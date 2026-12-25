@@ -29,6 +29,7 @@ import { MAX_TRANSFER_CHARS, transferPrompt, type SessionTransfer } from './sess
 import type { AgentSwitchPreview, AgentSwitchResult } from './session-agent-switch.js'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
+import type { GitNotesRequestOutcome } from './git-diff-notes.js'
 import { bundledGuideHash, readWslSkillBundle } from './wsl-skills.js'
 import { repository } from './test/meeting-repository.js'
 import type { CompletedTurn } from './meeting-turns.js'
@@ -63,6 +64,8 @@ interface Harness {
   folderRevision(profileId: string, id: string, owner: string): number
   simulateDocumentGit(): { writing: boolean; writeDuringFlush: boolean; flushes: string[] }
   mockDocumentRepo(tabId: string): void
+  /** The Git panel's repository is in `folder`. A WSL session also gets its notes bridge, as its launch opens it. */
+  notesRepo(tabId: string, folder: string): void
   observeGitRefresh(): string[]
   hasLiveTab(id: string): boolean
   /** Make the next Settings page loads fail, or succeed again. */
@@ -318,6 +321,7 @@ interface Harness {
   restoreSaved(): Promise<void>
   beginQuit(): boolean
   waitForQuit(): Promise<void>
+  configureGitHelperStop(stop: () => Promise<void>): void
   configureUsageStop(stop: () => Promise<void>): void
   updateSession(id: string, mode: 'idle' | 'busy' | 'fail' | 'stuck' | 'refuse' | 'blocked' | 'write'
     | 'retained' | 'pending' | 'picker' | 'approval' | 'omit'): void
@@ -531,6 +535,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         export async function installCopilotCli() { maintenanceCalls.push('install'); const work = held; held = null; await work; return ''; }
         export async function updateCopilotCli() { maintenanceCalls.push('update'); const work = held; held = null; await work; return ''; }
       `,
+      // The helper itself is covered by background-exec-git.test.ts. Here git runs in this process and a test sees the stop.
+      './background-exec-git.js': `
+        export const runGitInHelper = undefined;
+        export const gitHelper = { stop: null };
+        export function stopBackgroundGit() { return gitHelper.stop?.(); }
+      `,
       './node-pty-backend.js': `
         export const spawns = [];
         let nextSpawn;
@@ -543,7 +553,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           const dataListeners = new Set();
           const record = { args, cwd: options.cwd, env: options.env, cols: options.cols, rows: options.rows, worktreeTimeoutMinutes: options.worktreeTimeoutMinutes, worktreeStart: options.worktreeStart, stopped: false, written: [], resized: [], emitExit() { for (const fn of exits) fn({exitCode:0}); }, emitData(data) { for (const fn of dataListeners) fn(data); } };
           spawns.push(record);
-          return { pid: undefined, onData(fn) { dataListeners.add(fn); }, onExit(fn) { exits.add(fn); }, write(data) { record.written.push(data); }, resize(cols, rows) { record.resized.push([cols, rows]); },
+          return { pid: undefined, onData(fn) { dataListeners.add(fn); }, onExit(fn) { exits.add(fn); if (args.includes('--fixture-early-exit')) fn({ exitCode: 1 }); }, write(data) { record.written.push(data); }, resize(cols, rows) { record.resized.push([cols, rows]); },
             kill() { record.stopped = true; for (const fn of exits) fn({ exitCode: 0 }); } };
         }
       `,
@@ -700,6 +710,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { holdDesktopConfigWrite } from './desktop-config.js';
         import { setTestGithubApi } from './workflow-github.js';
         import { removeWsl } from './wsl-process.js';
+        import { gitHelper } from './background-exec-git.js';
         import { reviewSkill } from './pr-workflow-skills.js';
         import { setTestProjectOrigin } from './pr-review-launch.js';
         import { setCloseSummaryGenerator } from './session-close-summary.js';
@@ -753,6 +764,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               if (sender !== sessionWindows.get(tabId).webContents.id) throw new Error('Unknown Git subscriber')
               return app.getPath('userData')
             }
+          },
+          notesRepo(tabId, folder) {
+            const tab = tabsState.tabs.find(t => t.id === tabId);
+            if (!tab.wslDistro) { gitServiceInstance().repoFolder = () => folder; return; }
+            wsl.repoFolder = () => folder;
+            wslToolsFor(desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId))(managedTabs.get(tabId).session);
           },
           simulateDocumentGit() {
             const state = { writing: false, writeDuringFlush: false, flushes: [] }
@@ -965,6 +982,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           skipWslDistributionCheck() { projectTools().distributionCheck = async () => {}; },
           wslFacts: profileId => ({ worktrees: wslSessionWorktrees(profileId), busy: wslFolderActivity(profileId) }),
           async startWslReviewer(profileId, tabId, snapshot) {
+            let openReviewer;
+            if (!snapshot) wsl.reviewer = () => ({
+              call: async request => {
+                if (request.op === 'reviewer-open') return new Promise(resolve => { openReviewer = () => resolve('/tmp/copilot-local-review-abcdef') });
+                if (request.op === 'reviewer-close') openReviewer?.();
+                return 'reviewed';
+              }, close() {},
+            });
             if (snapshot) wsl.reviewer = (_target, disconnected) => ({
               call: async () => { disconnected(); throw new Error('Install Linux Node.js in Ubuntu.') },
               close: disconnected,
@@ -983,10 +1008,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             return {
               id: group.id, close: () => relay.close(),
               state: () => ({ stage: group.stage, lifecycle: seat.lifecycle, tabId: seat.tabId, error: seat.error, notice: group.notice }),
-              join() {
-                if (!meetingReviewers.markJoined(seat, seat.generation)) throw new Error('Reviewer did not join');
-                settleMeetingReviewerGate(group);
-              },
+              join() { openReviewer() },
             };
           },
           reviewerTrust: async (prompt, active) => {
@@ -1683,6 +1705,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           restoreSaved: restoreSavedWorkspaceTabs,
           beginQuit() { let prevented = false; app.emit('before-quit', { preventDefault() { prevented = true; } }); return prevented; },
           waitForQuit: async () => { await quitCleanupForTest; },
+          configureGitHelperStop(stop) { gitHelper.stop = stop; },
           configureUsageStop(stop) { usageService = { stop, abort: async () => {} }; },
           configureBlockedConfig(work) { configWriteQueue = work; },
           updateSessionId(id, sessionId, atStop = false) {
@@ -1830,7 +1853,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       plugins: [{ name: 'inert-os-boundaries', setup(builder) {
         // The temporary ESM entry is outside node_modules' search path.
         builder.onResolve({ filter: /^(@xterm\/headless|js-yaml|jsonc-parser)$/ }, args => ({ path: import.meta.resolve(args.path), external: true }))
-        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(switch-destination|agent-cli|codex-side-chat|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|wsl-process|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
+        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(switch-destination|agent-cli|codex-side-chat|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|background-exec-git|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|wsl-process|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
         builder.onLoad({ filter: /.*/, namespace: 'test-boundary' }, (args) => ({ contents: mocks[args.path]!, loader: 'js', resolveDir: dirname(mainPath) }))
       } }],
     })
@@ -4123,6 +4146,45 @@ test('repeated quit requests wait for the usage backup even with no running sess
     assert.equal(harness.beginQuit(), false)
   })
 })
+
+test('quitting stops the Git helper last, after the sessions, the config write and everything else that can use git', async () => {
+  await fixture(async (harness) => {
+    const calls: string[] = []
+    let saveConfig!: () => void
+    harness.configureBlockedConfig(new Promise<void>((resolve) => { saveConfig = () => { calls.push('config'); resolve() } }))
+    harness.configureUsageStop(async () => { await new Promise<void>((resolve) => setImmediate(resolve)); calls.push('usage') })
+    harness.configureGitHelperStop(async () => { calls.push('git') })
+    assert.equal(harness.beginQuit(), true)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.deepEqual(calls, [])
+    saveConfig()
+    await harness.waitForQuit()
+    assert.deepEqual(calls, ['config', 'usage', 'git'])
+    assert.equal(harness.beginQuit(), false)
+  })
+})
+
+test('a Git helper that never exits cannot hold up quitting past the deadline', async (t) => fixture(async (harness) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let entered!: () => void
+  const stopping = new Promise<void>((resolve) => { entered = resolve })
+  let finish!: () => void
+  harness.configureUsageStop(async () => {})
+  harness.configureGitHelperStop(() => { entered(); return new Promise<void>((resolve) => { finish = resolve }) })
+  try {
+    assert.equal(harness.beginQuit(), true)
+    await stopping
+    assert.equal(harness.beginQuit(), true)
+    t.mock.timers.tick(30_001)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(harness.beginQuit(), false)
+  } finally { finish(); t.mock.timers.reset() }
+}))
+
+test('with nothing but the Git helper left, quitting does not wait: it ends with the app', async () => fixture(async (harness) => {
+  harness.configureGitHelperStop(() => assert.fail('the helper needs no separate stop'))
+  assert.equal(harness.beginQuit(), false)
+}))
 
 test('desktop updater cannot spawn its installer before usage flush completes', async () => fixture(async (harness) => {
   const calls: string[] = []
@@ -8422,6 +8484,119 @@ test('Enter appends Git cursor context once to an ordinary prompt and holds subs
   assert.deepEqual(spawn.written.slice(approval), ['\r'], 'approval input never receives code context')
 }))
 
+for (const where of ['host', 'wsl'] as const) {
+  /** An idle Copilot session with `src/a.ts` open in its Git panel. */
+  const notesPanel = async (h: Harness, directory: string) => {
+    const wsl = where === 'wsl'
+    const { profile, capabilities } = configure(h, directory)
+    const project = wsl ? createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default') : profile
+    project.defaultResumeMode = 'new'
+    h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [project], activeProfileId: project.id }, capabilities)
+    h.createTestWindow()
+    const id = wsl ? await h.createWslCopilot(project.id) : (await h.createMain()).activeTabId!
+    h.notesRepo(id, wsl ? '/home/u/repo' : 'C:\\work\\repo')
+    const tools = await h.request<any>('desktop:tools-action', project.id, { type: 'add', kind: 'git' })
+    const report = { profileId: project.id, toolTabId: tools.projects[0].tabs.at(-1).id, repoId: 'repo-1', path: 'src/a.ts', staged: false, wholeFile: false }
+    await h.request('desktop:git-diff-context', report)
+    const spawn = h.spawns.at(-1)!
+    const rule = '─'.repeat(78)
+    const draw = (rows: string[], hint: string) => spawn.emitData('\x1b[2J\x1b[H' + [rule, `❯ ${rows[0] ?? ''}`, ...rows.slice(1).map(row => '  ' + row), rule,
+      ` Interactive · Manual Approval · ${hint}   Claude Sonnet 5.5 · Medium`].join('\r\n')
+      // The click on Add notes took the focus, so Copilot hides its cursor and leaves it after the footer.
+      + '\x1b[?25l')
+    spawn.emitData('\x1b[?2004h')
+    draw([], '/ commands')
+    await pause(400)
+    return {
+      id, spawn, report,
+      ask: (asked: unknown = report) => h.request<GitNotesRequestOutcome>('desktop:git-notes-request', asked, id),
+      typed: () => waitFor(() => spawn.written.length, count => count > 0, 'the request is typed'),
+      /** The end of the paste, as a box shorter than it shows it. */
+      echo: () => draw(/\x1b\[200~([\s\S]*)\x1b\[201~/.exec(spawn.written.join(''))![1]!.replace(/\s+/g, ' ').match(/.{1,70}/g)!.slice(-6), '@ files/sessions'),
+    }
+  }
+
+  test(`Add notes types and submits the request itself (${where})`, async () => fixture(async (h, directory) => {
+    const { id, spawn, ask, typed, echo } = await notesPanel(h, directory)
+    const outcome = ask()
+    await typed()
+    assert.equal(spawn.written.length, 1)
+    assert.match(spawn.written[0]!, /^\x1b\[200~[\s\S]*src\/a\.ts[\s\S]*\x1b\[201~$/)
+    assert.ok(spawn.written[0]!.includes(where === 'wsl' ? '/home/u/repo' : 'C:\\work\\repo'))
+    assert.equal(spawn.written[0]!.includes('sh "$COPILOT_DESKTOP_GIT_NOTES_HELPER"'), where === 'wsl' || process.platform !== 'win32')
+    const second = await ask()
+    assert.equal(second.result, 'refused', 'a double click sends one request')
+    await h.request('desktop:write-tab', id, 'next')
+    await pause(200)
+    assert.equal(spawn.written.length, 1, 'no Enter before the box shows the request, and typed keys wait')
+    echo()
+    assert.deepEqual(await outcome, { result: 'sent' })
+    assert.deepEqual(spawn.written.slice(1), ['\r', 'next'])
+  }))
+
+  test(`Add notes never submits after the panel moves to another diff (${where})`, async () => fixture(async (h, directory) => {
+    const { spawn, report, ask, typed, echo } = await notesPanel(h, directory)
+    const outcome = ask()
+    await typed()
+    await h.request('desktop:git-diff-context', { ...report, path: 'src/b.ts' })
+    echo()
+    assert.deepEqual(await outcome, { result: 'changed' })
+    await pause(200)
+    assert.equal(spawn.written.length, 1)
+  }))
+
+  if (where === 'host') test(`Add notes returns all held typing when the conversation switches (${where})`, async () => fixture(async (h, directory) => {
+    const { id, spawn, ask, typed } = await notesPanel(h, directory)
+    h.updateSessionId(id, '11111111-1111-4111-8111-111111111111')
+    const outcome = ask()
+    await typed()
+    const paste = 'p'.repeat(4_200)
+    await h.request('desktop:write-tab', id, `\x1b[200~${paste}\x1b[201~`)
+    await h.request('desktop:write-tab', id, ' please also explain the tests')
+    h.updateSessionId(id, '22222222-2222-4222-8222-222222222222')
+    assert.deepEqual(await outcome, { result: 'changed', typed: true })
+    await pause(200)
+    assert.equal(spawn.written.length, 1, 'nothing reaches the other conversation')
+    const all = `${paste} please also explain the tests`
+    const shown = async () => (await h.request('desktop:get-state')).tabs.find(tab => tab.id === id)?.unsentInput
+    const revision = await shown()
+    assert.equal(typeof revision, 'number', 'the session says it has unsent text')
+    assert.ok(!JSON.stringify(await h.request('desktop:get-state')).includes(paste), 'the text itself is not broadcast')
+    assert.equal(await h.request('desktop:unsent-input', id), all)
+    await h.request('desktop:dismiss-unsent-input', id, revision! - 1)
+    assert.equal(await h.request('desktop:unsent-input', id), all, 'text added after the shown one is not dismissed')
+    await h.request('desktop:dismiss-unsent-input', id, revision)
+    assert.equal(await shown(), undefined)
+    assert.equal(await h.request('desktop:unsent-input', id), '')
+  }))
+
+  // It waits in real time, so once: the submit controller has its own tests.
+  if (where === 'wsl') test(`Add notes leaves an unconfirmed request for the person to send (${where})`, async () => fixture(async (h, directory) => {
+    const { id, spawn, ask, typed } = await notesPanel(h, directory)
+    const outcome = ask()
+    await typed()
+    await h.request('desktop:write-tab', id, 'also explain the tests')
+    assert.deepEqual(await outcome, { result: 'pasted', typed: true })
+    assert.equal(await h.request('desktop:unsent-input', id), 'also explain the tests')
+    assert.equal(spawn.written.length, 1, 'no Enter and no Ctrl+C')
+    await h.request('desktop:write-tab', id, '\r')
+    assert.deepEqual(spawn.written.slice(1), ['\r'], 'the keyboard works again')
+  }))
+
+  test(`Add notes types nothing over a draft or for a diff the session would not read (${where})`, async () => fixture(async (h, directory) => {
+    const { id, spawn, report, ask } = await notesPanel(h, directory)
+    assert.equal((await ask({ ...report, path: 'src/b.ts' })).result, 'refused')
+    await assert.rejects(async () => ask({ ...report, repoId: '../x' }), /Invalid repository/)
+    await assert.rejects(async () => h.request('desktop:git-notes-request', report, 'nope'), /Invalid notes request/)
+    await h.request('desktop:write-tab', id, 'my draft')
+    const outcome = await ask()
+    assert.ok(outcome.result === 'paste')
+    assert.equal(outcome.reason, 'draft')
+    assert.match(outcome.prompt, /src\/a\.ts/)
+    assert.deepEqual(spawn.written, ['my draft'])
+  }))
+}
+
 test('only the owning document can submit Git context to a WSL session', async () => fixture(async (h, directory) => {
   const { profile, capabilities } = configure(h, directory)
   h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
@@ -9336,6 +9511,250 @@ test('a WSL folder can refresh deliberately but repeated passive listings never 
   assert.deepEqual(asked, ['list'])
 }))
 
+test('WSL Sessions ranks output ahead of unload, quit order and restoring the selected tab', async () => {
+  const project = createWorkspaceProfile({ name: 'Ubuntu', guid: randomUUID(), root: '/home/u/project' })
+  const filter = { text: '', workspaceId: project.id, cli: null, status: null, offset: 0 }
+  let saved = ''
+  let latest = ''
+  await fixture(async (h, directory) => {
+    h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+    h.createTestWindow()
+    const first = await h.createWslCopilot(project.id)
+    const idle = await h.createWslCopilot(project.id)
+    const selected = await h.createWslCopilot(project.id)
+    h.registerAndSaveTab(project.id)
+    const list = () => h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', filter)
+    const before = (await list()).rows.find(row => row.tabId === selected)!
+    await waitFor(() => Date.now(), now => now > before.lastActivityAt!, 'distinct output timestamp')
+    h.spawns[0]!.emitData('newer output')
+    const active = (await list()).rows.find(row => row.tabId === first)!
+    latest = active.id
+    assert.equal((await list()).latestWslId, latest)
+    await waitFor(() => Date.now(), now => now > active.lastActivityAt!, 'distinct stop timestamp')
+    await h.request('desktop:unload-tab', idle)
+    assert.equal((await list()).latestWslId, latest)
+    h.beginQuit()
+    await h.waitForQuit()
+    await h.flushConfig()
+    const config = await readDesktopConfig(join(directory, 'desktop.json'))
+    const tabs = config.profiles.find(p => p.id === project.id)!.tabs
+    assert.equal(tabs.length, 3)
+    assert.equal(tabs.find(tab => tab.active)?.catalogId, before.id)
+    assert.equal(tabs.find(tab => tab.catalogId === latest)?.lastActivityAt, active.lastActivityAt)
+    saved = JSON.stringify(config)
+  })
+  await fixture(async h => {
+    h.configure(JSON.parse(saved), EMPTY_COPILOT_CAPABILITIES)
+    h.createTestWindow()
+    await h.restoreSaved()
+    assert.equal((await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', filter)).latestWslId, latest)
+    assert.equal(h.spawns.length, 0)
+  })
+})
+
+test('WSL Sessions Continue launches the newest ID after passive selection and focuses it after failed validation', async () => fixture(async h => {
+  const project = createWorkspaceProfile({ name: 'Ubuntu', guid: randomUUID(), root: '/home/u/project' }, 'read-only')
+  project.tabs = [
+    { title: 'Older', lastSessionId: SOURCE, lastActivityAt: 1000, active: true },
+    { title: 'Newer', lastSessionId: FORK, lastActivityAt: 2000 },
+  ]
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const requests: (string | null)[] = []
+  h.stubWsl((_id, request) => {
+    assert.equal(request.op, 'launch')
+    const { session } = request as unknown as { session: import('./wsl-protocol.js').WslSession }
+    requests.push(session.id)
+    if (session.id === SOURCE) throw new Error('missing conversation')
+    return { program: '/bin/copilot', args: ['--resume=' + session.id], sessionId: session.id, warning: null, version: '1' }
+  }, path => path)
+  h.startableWsl()
+  const filter = { text: '', workspaceId: project.id, cli: null, status: null, offset: 0 }
+  const list = () => h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', filter)
+  const latest = () => h.request('desktop:continue-wsl-session', filter)
+  await h.restoreSaved()
+  const rows = (await list()).rows
+  const older = rows.find(row => row.title === 'Older')!
+  const newer = rows.find(row => row.title === 'Newer')!
+  assert.deepEqual(requests, [])
+  assert.equal((await latest()).activeTabId, newer.tabId)
+  assert.deepEqual(requests, [FORK])
+  await assert.rejects(h.request('desktop:open-desktop-session', older.id), /missing conversation/)
+  assert.equal((await list()).rows.find(row => row.id === older.id)?.lastActivityAt, 1000)
+  assert.equal((await latest()).activeTabId, newer.tabId)
+  assert.deepEqual(requests, [FORK, SOURCE])
+}))
+
+test('WSL Sessions keeps the most recently active conversation when an older tab closes', async () => fixture(async h => {
+  const project = createWorkspaceProfile({ name: 'Ubuntu', guid: randomUUID(), root: '/home/u/project' })
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const older = await h.createWslCopilot(project.id)
+  const newer = await h.createWslCopilot(project.id)
+  const filter = { text: '', workspaceId: project.id, cli: null, status: null, offset: 0 }
+  const list = () => h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', filter)
+  const initial = (await list()).rows.find(row => row.tabId === older)!
+  await waitFor(() => Date.now(), now => now > initial.lastActivityAt!, 'separate activity times')
+  h.spawns[1]!.emitData('new output')
+  const latest = (await list()).rows.find(row => row.tabId === newer)!
+  assert.ok(latest.lastActivityAt! > initial.lastActivityAt!)
+  await h.request('desktop:close-tab', older)
+  const page = await list()
+  assert.equal(page.rows.find(row => row.id === initial.id)?.lastActivityAt, initial.lastActivityAt)
+  assert.equal(page.latestWslId, latest.id)
+  assert.equal((await h.request('desktop:continue-wsl-session', filter)).activeTabId, newer)
+  assert.equal(h.spawns.length, 2)
+}))
+
+test('WSL Sessions failed resume during startup retains only the still pending tabs', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  profile.tabs = [{ title: 'Original', lastSessionId: SOURCE }]
+  const project = createWorkspaceProfile({ name: 'Ubuntu', guid: randomUUID(), root: '/home/u/project' }, 'read-only')
+  project.tabs = [{ title: 'A', lastSessionId: SOURCE, active: true }, { title: 'B', lastSessionId: FORK }]
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile, project], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.stubWsl((_id, request) => {
+    assert.equal(request.op, 'launch')
+    const { session } = request as unknown as { session: import('./wsl-protocol.js').WslSession }
+    return { program: '/bin/copilot', args: ['--resume=' + session.id], sessionId: session.id, warning: null, version: '1' }
+  }, path => path)
+  h.startableWsl()
+  let release!: () => void, started!: () => void
+  const starting = new Promise<void>(resolve => { started = resolve })
+  h.setNextSpawn(() => { started(); return new Promise<void>(resolve => { release = resolve }) })
+  const restore = h.restoreSaved()
+  await starting
+  const filter = { text: '', workspaceId: project.id, cli: null, status: null, offset: 0 }
+  const list = () => h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', filter)
+  const { rows } = await list()
+  const a = rows.find(row => row.title === 'A')!
+  const b = rows.find(row => row.title === 'B')!
+  let fail!: (error: Error) => void, entered!: () => void
+  const pending = new Promise<void>(resolve => { entered = resolve })
+  h.setNextSpawn(() => { entered(); return new Promise<void>((_, reject) => { fail = reject }) })
+  const launch = assert.rejects(h.request('desktop:open-desktop-session', a.id), /failed launch/)
+  await pending
+  release()
+  await restore
+  fail(new Error('failed launch'))
+  await launch
+  await h.flushConfig()
+  const saved = (await readDesktopConfig(join(directory, 'desktop.json'))).profiles.find(p => p.id === project.id)!.tabs
+  assert.deepEqual(saved.map(tab => tab.catalogId).sort(), [a.id, b.id].sort())
+  assert.equal(saved.find(tab => tab.active)?.catalogId, a.id)
+  assert.equal((await list()).rows.length, 2)
+  await h.request('desktop:open-desktop-session', b.id)
+  assert.equal((await list()).rows.find(row => row.id === b.id)?.status, 'running')
+}))
+
+test('WSL Sessions keeps cold collections and dormant tabs separate from host History and other distributions', async () => fixture(async (h, directory) => {
+  const projects = ['Ubuntu', 'Debian'].map(name => {
+    const project = createWorkspaceProfile({ name, guid: randomUUID(), root: '/home/u/project' })
+    project.tabs = [{ title: 'Same name', lastSessionId: SOURCE }]
+    return project
+  })
+  const primary = projects[0]!
+  const host = createWorkspaceProfile(directory)
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [...projects, host], activeProfileId: primary.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const calls: string[] = []
+  h.stubWsl(id => { calls.push(id); throw new Error('Disconnected') }, path => path)
+  h.startableWsl()
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = () => h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)
+  const edit = (action: unknown) => h.request('desktop:edit-session-collection', action)
+  const { rows } = await list()
+  assert.equal(rows.length, 2)
+  await edit({ type: 'create', name: 'Review' })
+  const id = (await list()).collections[0]!.id
+  for (const row of rows) await edit({ type: 'add', id, sessionId: row.id })
+  await h.restore()
+  const live = (await list()).rows.find(row => row.workspaceId === primary.id)!
+  assert.equal(live.id, rows.find(row => row.workspaceId === primary.id)!.id)
+  assert.equal(live.status, 'dormant')
+  await assert.rejects(async () => h.request('desktop:open-session-history', SOURCE), /no longer stored/)
+  assert.deepEqual(calls, [])
+  await assert.rejects(async () => h.request('desktop:open-desktop-session', live.id, id), /reconnect/)
+  assert.deepEqual(calls, [primary.id])
+  const retry = (await list()).rows.find(row => row.id === live.id)!
+  assert.equal(retry.tabId, live.tabId)
+  assert.equal(retry.wsl?.distro, 'Ubuntu')
+}))
+
+test('WSL Sessions keeps history asleep and resumes one exact worktree conversation after close and restart', async () => {
+  const location = { name: 'CatalogFixture', guid: randomUUID(), root: '/home/u/repo' }
+  const project = createWorkspaceProfile(location, 'read-only', 'continue')
+  const feature = { path: '/home/u/Feature', name: 'Feature', branch: 'feature' }
+  const query = { text: '', workspaceId: project.id, cli: null, status: null, offset: 0 }
+  const config = { ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }
+  let saved = ''
+  await fixture(async h => {
+    h.configure(config, EMPTY_COPILOT_CAPABILITIES)
+    h.createTestWindow()
+    const tab = await h.createWslCopilot(project.id, undefined, feature)
+    const [row] = (await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)).rows
+    assert.equal(row?.tabId, tab)
+    await h.request('desktop:save-session-summary', row!.id, 'Continue here')
+    await h.request('desktop:close-tab', tab)
+    await h.flushConfig()
+    const closed = (await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)).rows[0]!
+    assert.equal(closed.status, 'closed')
+    assert.equal(closed.id, row!.id)
+    assert.equal(closed.summary, 'Continue here')
+    saved = JSON.stringify(config)
+  })
+  await fixture(async h => {
+    const restored = JSON.parse(saved)
+    const closed = restored.sessionArchive.closed[0] as ClosedDesktopSession
+    h.configure(restored, EMPTY_COPILOT_CAPABILITIES)
+    h.createTestWindow()
+    let available = false
+    let mode = 'fresh'
+    let calls = 0
+    h.stubWsl((profileId, request, root) => {
+      calls++
+      assert.equal(profileId, project.id)
+      if (request.op === 'worktrees') return available ? [feature] : []
+      assert.equal(request.op, 'launch')
+      assert.equal(root, feature.path)
+      const { session } = request as unknown as { session: import('./wsl-protocol.js').WslSession }
+      assert.equal(session.id, closed.tab.lastSessionId)
+      assert.equal(session.requireStored, true)
+      const args = [mode === 'fresh' ? '--session-id=' + session.id : '--resume=' + session.id]
+      if (mode === 'exit') args.push('--fixture-early-exit')
+      return { program: '/bin/copilot', args, sessionId: session.id, warning: null, version: '1' }
+    }, path => path)
+    await h.restore()
+    const list = async () => (await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)).rows
+    h.startableWsl()
+    const open = async () => h.request('desktop:open-desktop-session', closed.id)
+    const latest = async () => h.request('desktop:continue-wsl-session', query)
+    assert.deepEqual((await list())[0]?.wsl, { distro: location.name, cwd: feature.path })
+    await assert.rejects(async () => h.request('desktop:preview-session-transfer', closed.id), /WSL/)
+    assert.equal(calls, 0)
+    await assert.rejects(latest(), /no longer a worktree/)
+    available = true
+    await assert.rejects(open(), /could not resume/)
+    mode = 'exit'
+    await assert.rejects(open(), /exited|failed/)
+    mode = 'resume'
+    h.setNextSpawn(async () => { throw new Error('spawn failed') })
+    await assert.rejects(open(), /spawn failed/)
+    assert.equal((await list())[0]?.status, 'closed')
+    assert.equal((await h.request('desktop:get-state')).tabs.length, 0)
+    const before = calls
+    await Promise.all([open(), latest()])
+    await open()
+    assert.equal(calls, before + 2)
+    const rows = await list()
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0]?.id, closed.id)
+    assert.equal(rows[0]?.status, 'running')
+    assert.equal(rows[0]?.summary, 'Continue here')
+    assert.ok(h.spawns.at(-1)?.args.includes('--resume=' + closed.tab.lastSessionId))
+  })
+})
+
 test('a WSL tab saved in a worktree starts there only after Linux confirms the folder again', async () => fixture(async (harness) => {
   const distro = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555' }
   const project = createWorkspaceProfile({ ...distro, root: '/home/u/repo' }, 'default', 'continue')
@@ -9383,10 +9802,10 @@ test('a WSL tab saved in a worktree starts there only after Linux confirms the f
   asked.length = 0
   await assert.rejects(async () => harness.request('desktop:restart-tab', saved.id), { message: 'No Linux here' })
   assert.deepEqual(asked, [{ op: 'worktrees', path: feature.path, root: undefined }, { op: 'launch', root: feature.path }])
-  // A tab at the workspace's folder is not asked about any worktree.
+  // Invalid worktree metadata cannot silently turn a saved conversation into a workspace-root launch.
   asked.length = 0
-  await assert.rejects(async () => harness.request('desktop:restart-tab', listed[1]!.id), { message: 'No Linux here' })
-  assert.deepEqual(asked, [{ op: 'launch', root: undefined }])
+  await assert.rejects(async () => harness.request('desktop:restart-tab', listed[1]!.id), /cannot be started/)
+  assert.deepEqual(asked, [])
   assert.deepEqual(harness.wslFacts(project.id).worktrees, [], 'a launch that failed runs nowhere')
 
   // What is written for the next start: the worktree with the tab that names it, and nothing for the others.
@@ -9527,8 +9946,11 @@ test('clearing manual grants leaves configured WSL reviewers running before and 
     const tabId = await h.createWslCopilot(project.id)
     const review = await h.startWslReviewer(project.id, tabId)
     try {
-      await waitFor(review.state, s => !!s.tabId && s.lifecycle === 'starting', 'Copilot reviewer started')
-      if (joined) review.join()
+      await waitFor(review.state, s => s.stage === 'starting' && s.lifecycle === 'starting', 'Linux reviewer started')
+      if (joined) {
+        review.join()
+        await waitFor(review.state, s => s.lifecycle === 'joined', 'Linux reviewer joined')
+      }
       const before = review.state()
       await h.requestSettings('desktop-settings:clear-meeting-permissions')
       assert.deepEqual(review.state(), before)
@@ -9616,7 +10038,7 @@ test('configured WSL reviews share source, later changes and selected files with
     let worktrees = [feature]
     h.stubWsl((_id, request) => {
       if (request.op === 'local-pin') return { head, identity: 'f'.repeat(64), index: 'b'.repeat(64) }
-      if (request.op === 'review-revision') return revision
+      if (request.op === 'code-pin') return { head: revision.head, identity: 'f'.repeat(64) }
       if (request.op === 'worktrees') return worktrees
       throw new Error('Unexpected Linux operation')
     }, path => path)
@@ -9648,7 +10070,7 @@ test('configured WSL reviews share source, later changes and selected files with
     await assert.rejects(tree.changes(undefined, local.localReview), /worktree/)
     revision = { repository: repository + 'Other', head }
     assert.equal(await host.approve(local, live), true, 'local approval is independent of Windows and the origin')
-    assert.notEqual(await host.approve({ ...start, requireCode: true }, live), true)
+    assert.equal(await host.approve({ ...start, requireCode: true }, live), true, 'ordinary reviews pin Linux HEAD independently of origin')
     assert.equal(await host.approve(start, live), true)
     assert.equal(host.reviewConsent!(start)?.share, true)
     assert.equal(prompts.length, 0)

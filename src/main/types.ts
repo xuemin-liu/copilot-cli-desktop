@@ -68,6 +68,7 @@ export interface RestoredTab {
    * read from it. The Windows worktree fields above stay unset for a WSL tab, so nothing treats this as a Windows path.
    */
   wslWorktree?: SessionWorktreeInfo
+  invalidWslWorktree?: true
   /** The session's browser keeps DevTools settings and Local Overrides to itself. */
   privateOverrides?: true
   /** The title follows Copilot's name for the session. Absent in config files written by older releases. */
@@ -160,6 +161,8 @@ export interface DesktopSessionTab {
   displayReady?: boolean
   /** Terminal UI hint only. Never evidence for automation, approvals or notifications. */
   screenActivity?: ScreenActivity
+  /** Main holds typed text that was not passed on to this session. A new number means other text. Runtime-only. */
+  unsentInput?: number
   /** Observed task activity; absent when this process has no reliable evidence. */
   activity?: SessionActivity | null
   /** Running tools or thinking inside the current turn, for the sidebar's activity line. Runtime-only. */
@@ -204,6 +207,7 @@ export interface DesktopSessionTab {
    * read from it. The Windows worktree fields above stay unset for a WSL tab, so nothing treats this as a Windows path.
    */
   wslWorktree?: SessionWorktreeInfo
+  invalidWslWorktree?: true
   /** The session's browser keeps DevTools settings and Local Overrides (its folder and its on/off switch) to itself instead
    * of using the ones every session shares. Chosen when the session starts; saved. */
   privateOverrides?: true

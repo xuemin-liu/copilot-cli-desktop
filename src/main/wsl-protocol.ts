@@ -1,3 +1,6 @@
+import type { DeliveryTarget } from './deliver-pr.js'
+import type { ForgePullEvidenceSnapshot } from './pr-forge-evidence.js'
+import type { PrVerificationMode } from './pr-verification.js'
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
 import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
@@ -26,7 +29,41 @@ export interface LinuxReviewPin {
   index: string
 }
 
+export interface CodePin {
+  actorId?: number
+  identity: string
+  head: string
+  repository?: string
+  base?: string
+}
+
+export interface LinuxPull {
+  refs?: { head: string; base: string }
+  url: string
+  head: string
+  base: string
+  target?: DeliveryTarget
+  identity?: string
+}
+
+export interface PullCheck {
+  pin: CodePin
+  snapshot: ForgePullEvidenceSnapshot
+  inspection?: Awaited<ReturnType<typeof import('./pr-review-launch.js').inspectReviewCommitAgentConfigs>>
+}
+
+export const MAX_LINUX_REVIEW_STEPS = 12
+
 export interface LinuxReviewTurn {
+  hostHead?: string
+  ownReview?: string
+  transcript?: string
+  changesRound?: number
+  earlierPatches?: { round: number; patch: string }[]
+  deferral?: boolean
+  pendingFollowUps?: string[]
+  mode?: 'meeting' | 'pr'
+  verification?: PrVerificationMode
   kind: 'post' | 'discussion' | 'vote'
   round: number
   post: string
@@ -38,6 +75,8 @@ export interface LinuxReviewTurn {
 export interface LinuxSwitchSource { cli: SessionCli; id: string; launchId: string | null }
 
 export interface WslSession {
+  /** A Sessions action must never create a fresh conversation. */
+  requireStored?: true
   imported?: boolean
   cli: SessionCli
   title: string | null
@@ -65,6 +104,7 @@ export interface WslHostPrompt {
 }
 
 export type WslPrAction =
+  | { action: 'before-push'; prompt: WslHostPrompt }
   | { action: 'start'; pr: string; head: string; base: string; prompt: WslHostPrompt }
   | { action: 'round'; head: string; base: string; text: string }
   | { action: 'status' | 'finish' | 'stop' }
@@ -105,6 +145,10 @@ export type WslRequest =
   | { op: 'meeting-changes'; localReview?: LocalReview }
   | { op: 'local-pin'; local: LocalReview }
   | { op: 'reviewer-open'; pin: LinuxReviewPin; local: LocalReview; reviewer: ReviewerEntry }
+  | { op: 'reviewer-open'; code: CodePin | null; reviewer: ReviewerEntry; hostHead?: string }
+  | { op: 'code-pin'; target?: DeliveryTarget; beforePush?: CodePin }
+  | { op: 'pull-check'; pull: LinuxPull; inspect?: boolean; metadata?: boolean; handoff?: boolean }
+  | { op: 'pull-publish'; pull: LinuxPull; actor: string; body: string }
   | { op: 'reviewer-turn'; turn: LinuxReviewTurn }
   | { op: 'reviewer-close' }
   | { op: 'review-revision'; deliveryBranch?: string; meeting?: boolean }
@@ -144,6 +188,9 @@ interface Responses {
   meeting: string
   'meeting-changes': string
   'local-pin': LinuxReviewPin
+  'code-pin': CodePin
+  'pull-check': PullCheck
+  'pull-publish': number
   'reviewer-open': string
   'reviewer-turn': string
   'reviewer-close': null

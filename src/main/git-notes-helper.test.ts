@@ -1,3 +1,4 @@
+import { promptInsertText } from '../renderer/prompt-insert.js'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { EventEmitter } from 'node:events'
@@ -92,6 +93,37 @@ test('composeNoteQuestionPrompt stays under PROMPT_BUDGET, preserves tail IDs/co
   assert.ok(wslPrompt.length <= PROMPT_BUDGET)
   assert.match(wslPrompt, /sh "\$COPILOT_DESKTOP_GIT_NOTES_HELPER" current/)
   assert.match(wslPrompt, /Do NOT edit or add comments to any source code files/)
+})
+
+test('the request to add notes never asks the CLI to compare with a shortened path as if it were whole', () => {
+  const step = (folder: string, path = 'src/a.ts') => {
+    const prompt = composeAddDiffNotesPrompt({ repoName: 'demo', folder, path, staged: false, wsl: true })
+    assert.ok(prompt.length <= PROMPT_BUDGET)
+    assert.match(prompt, /Never copy secrets into notes\.$/, 'the end is never cut off')
+    return prompt.split('\n').find(line => line.startsWith('2. '))!
+  }
+  const long = (length: number) => '/home/u/' + 'abcdefg/'.repeat(600).slice(0, length - 9) + 'z'
+  for (const length of [400, 401, 460, 4_096]) {
+    assert.equal(long(length).length, length)
+    assert.ok(step(long(length)).includes(`its \`repoFolder\` is \`${long(length)}\`. If not`), `${length} characters`)
+  }
+  const path = long(460).slice(1)
+  assert.ok(step('/repo', path).includes(`matches \`${path}\` (working tree)`))
+  const both = step(long(4_096), 'p'.repeat(20_000))
+  assert.ok(both.includes(`is a longer path that starts with \`${long(4_096).slice(0, 400)}\`. If not`), 'too long for one request')
+  assert.ok(both.includes(`matches a longer path that starts with \`${'p'.repeat(400)}\` (working tree)`))
+  // Raw, a carriage return in a name would be an Enter in a terminal without bracketed paste.
+  const name = 'src/odd\rname\n\t"x"\u007f\u0085.txt'
+  for (const [folder, path] of [['/repo', name], ['/home/u/odd\rname', 'src/a.ts']] as const) {
+    const prompt = composeAddDiffNotesPrompt({ repoName: 'demo', folder, path, staged: false, wsl: true })
+    assert.doesNotMatch(prompt, /[^\n\x20-\x7e]/)
+    assert.equal(prompt.split('\n').length, composeAddDiffNotesPrompt({ repoName: 'demo', folder: '/repo', path: 'a', staged: false, wsl: true }).split('\n').length)
+    assert.doesNotMatch(promptInsertText(prompt, false), /[\r\n]/, 'nothing presses Enter for the person')
+  }
+  assert.equal(JSON.parse(/matches the JSON string (".*") \(working tree\)/.exec(step('/repo', name))![1]!), name)
+  const secret = step('/home/u/ghp_123456789012345678901234567890123456')
+  assert.doesNotMatch(secret, /ghp_/)
+  assert.match(secret, /`repoFolder` is `[^`]*REDACTED[^`]*` \(apart from text hidden in this request\)\. If not/)
 })
 
 test('Host HTTP /git-notes route enforces POST, authorization, size cap, and policy gates', async () => {
@@ -202,6 +234,9 @@ test('composeAddDiffNotesPrompt works without a Node process global (sandboxed r
     assert.match(prompt, /one focused note for each distinct changed hunk or logical code block/i)
     assert.match(prompt, /up to 50 notes per `add` call/i)
     assert.match(prompt, /Do NOT collapse multiple changes into a single file-wide summary note/i)
+    assert.match(prompt, /its `repoFolder` is `/)
+    // Antigravity drops other characters from a paste, which then never matches what was typed.
+    assert.match(prompt, /^[\n\x20-\x7e]+$/)
     assert.match(prompt, /side: "old"` only for deleted `old:<line>` lines/i)
   }
   assert.match(GIT_NOTES_HELPER_SH, /gsub\(\/\\\\\/, "&&"\)/)

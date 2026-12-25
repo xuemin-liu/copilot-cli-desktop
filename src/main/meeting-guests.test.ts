@@ -23,6 +23,7 @@ import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { promisify } from 'node:util'
 import { WslMeeting } from './wsl-meeting.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
+import { runLinuxReview } from './wsl-review-command.js'
 
 const MEETINGS = join('C:', 'meetings')
 const GUESTS = join('C:', 'guests')
@@ -48,6 +49,67 @@ function clock(): MeetingTimers & { advance(ms: number): void } {
 }
 
 const delivery = (round: number, text = `message ${round}`, kind: MeetingDelivery['kind'] = 'post'): MeetingDelivery => ({ meetingId: 'K7QF', round, kind, text })
+
+test('Linux follow-up posts include peer replies without discussion, even for a replacement seat', async () => {
+  for (const replacement of [false, true]) {
+    const mailbox = new GuestMailbox(clock())
+    const { seat } = mailbox.invite('K7QF', 'Linux', null, { managed: true, granted: true, wsl: true })
+    if (!replacement) mailbox.enqueue(seat.id, delivery(1))
+    mailbox.enqueue(seat.id, { ...delivery(2), deferral: true })
+    mailbox.enqueue(seat.id, { ...delivery(3), deferral: true })
+    mailbox.enqueue(seat.id, { ...delivery(4, 'Close', 'vote'), deferral: true })
+    const controller = new AbortController()
+    const deps: GuestDeps = {
+      ...meeting().deps,
+      material: async (_id, name, round) => name === 'replies' ? 'Peer objection ' + round : name === 'post' ? 'Check'
+        : name === 'transcript' ? 'Topic: limits\nOriginal plan'
+        : name === 'changes' ? ({ 1: '+first patch', 3: '+updated' } as Record<number, string>)[round] ?? null : null,
+      turnCompleted: (_seat, item) => { if (item.kind === 'vote') controller.abort() },
+    }
+    const original = 'a'.repeat(40)
+    let live = replacement ? 'b'.repeat(40) : original
+    const review = { code: { identity: 'repo', head: original }, validate: async () => live === original ? undefined : live }
+    await driveLinuxReviewer(mailbox, deps, seat, review, controller.signal, () => true, async turn => {
+      assert.equal(turn.hostHead, turn.round === 1 ? undefined : turn.round === 4 ? 'c'.repeat(40) : 'b'.repeat(40))
+      if (turn.round === 1) live = 'b'.repeat(40)
+      if (turn.round === 3) live = 'c'.repeat(40)
+      assert.equal(turn.replies, turn.round === 1 ? '' : 'Peer objection ' + (turn.round - 1))
+      assert.equal(!!turn.deferral, turn.round > 1)
+      assert.equal(turn.transcript, 'Topic: limits\nOriginal plan')
+      assert.equal(turn.changesRound, turn.round < 3 ? 1 : 3)
+      assert.equal(turn.changes, turn.round < 3 ? '+first patch' : '+updated')
+      assert.deepEqual(turn.earlierPatches, turn.round < 3 ? [] : [{ round: 1, patch: '+first patch' }])
+      return 'My own response'
+    })
+  }
+})
+
+test('Linux discussion prompts identify the individual review in shared replies', { skip: process.platform !== 'linux' }, async () => {
+  const mailbox = new GuestMailbox(clock())
+  const answers = ['B violates the minimum', 'B is valid']
+  const shared = answers.join('\n')
+  const echo = { cli: 'copilot' as const, program: process.execPath, env: process.env,
+    args: ['-e', "console.log(require('node:fs').readFileSync(0, 'utf8').replace('Receipt: ', ''))"] }
+  const prompts = await Promise.all(answers.map(async (answer, index) => {
+    const { seat } = mailbox.invite('K7QF', 'Linux ' + index, null, { managed: true, granted: true, wsl: true })
+    mailbox.enqueue(seat.id, delivery(1))
+    mailbox.enqueue(seat.id, delivery(1, 'Discuss', 'discussion'))
+    const controller = new AbortController()
+    let prompt = ''
+    await driveLinuxReviewer(mailbox, {
+      ...meeting().deps,
+      material: async (_id, name) => name === 'replies' ? shared : name === 'changes' ? null : 'Check retention',
+      turnCompleted: (_seat, item) => { if (item.kind === 'discussion') controller.abort() },
+    }, seat, { code: null, validate: async () => {} }, controller.signal, () => true, async turn => {
+      if (turn.kind === 'post') return answer
+      prompt = await runLinuxReview(echo, '/', turn, controller.signal)
+      return 'Discussed'
+    })
+    return JSON.parse(prompt.split('\n').at(-1)!)
+  }))
+  assert.deepEqual(prompts.map(turn => turn.ownReview), answers)
+  assert.deepEqual(prompts.map(turn => turn.replies), [shared, shared])
+})
 
 test('a seat gets one message at a time, and the same one again until it answers', () => {
   const mailbox = new GuestMailbox(clock())

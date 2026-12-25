@@ -473,6 +473,13 @@ test('SessionWorkspace strips right-panel/tool/pop-out controls from tempReviewe
     assert.match(hostedHtml, /data-terminal-for="tab-host"[^>]*data-focused="false"/, 'host terminal is unfocused while reviewer is focused')
     assert.match(hostedHtml, /data-terminal-for="tab-rev"[^>]*data-focused="true"/, 'reviewer terminal receives focused=true')
 
+    const unsentHtml = renderToStaticMarkup(
+      <SessionWorkspace tabs={[{ ...host, unsentInput: 1 }]} activeTabId="tab-host" activeProfileId={PROFILE.id} canOpenTab
+        onActivate={noop} onFork={noop} onClose={noop} onRestart={noop} onChooseFolder={noop} onShowLog={noop} onCreate={noop} />,
+    )
+    assert.match(unsentHtml, /aria-label="Text that was not sent"[\s\S]*data-terminal-for="tab-host"/)
+    assert.doesNotMatch(hostedHtml, /Text that was not sent/)
+
     const returnedToHostHtml = renderToStaticMarkup(
       <SessionWorkspace
         tabs={[host, reviewer]}
