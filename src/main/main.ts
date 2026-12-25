@@ -361,6 +361,7 @@ import { resolveCopilotBinary, windowsSystemDirectory, windowsSystemExecutable, 
 import { runProbe, stopBackgroundExec } from './background-exec.js'
 import { stopBackgroundGit } from './background-exec-git.js'
 import { stopPipedProcesses } from './piped-process.js'
+import { hasWindowsPtys, stopWindowsPtys } from './windows-pty.js'
 import { buildResumeArgs, isResumeMode, type ResumeMode } from './resume-args.js'
 import {
   checkedSessionLaunchArgs,
@@ -4336,7 +4337,7 @@ function settleEndedTempSeat(tempSeat: { group: TempReviewerGroup; seat: TempRev
   // Keep the deadline armed until verification settles, even if exit cleanup or the forge stalls.
   if (lastSessionId) seat.lastSessionId = lastSessionId
   void (async () => {
-    if (pidToKill && pidToKill > 1) await killProcessTree(pidToKill).catch(() => {})
+    if (process.platform !== 'win32' && pidToKill && pidToKill > 1) await killProcessTree(pidToKill).catch(() => {})
     // In the seat's area queue: a round or Retry that takes the seat over (a new generation, perhaps in the same area)
     // runs either before, and this leaves its files alone, or after this has finished.
     await shutdownActiveReviewerSeats([snapshot], reviewReservations(), undefined, withTempSeatArea)
@@ -8685,7 +8686,8 @@ function stopAndCloseTempReviewerTabOnly(seat: TempReviewerSeat): Promise<void> 
       seat.lastSessionId = managed.session.lastSessionId
     }
     const pid = managed?.session.processId ?? tabsState.tabs.find((t) => t.id === tabId)?.processId ?? null
-    if (pid && pid > 1) {
+    if (process.platform === 'win32') await managed?.session.stop().catch(() => {})
+    else if (pid && pid > 1) {
       await killProcessTree(pid).catch(() => {})
     }
     if (tabsState.tabs.some((tab) => tab.id === tabId)) {
@@ -9515,7 +9517,7 @@ async function launchTempReviewerSeatNow(
       if (seat.generation === expectedGeneration && seat.tabId === allocatedTabId) seat.tabId = null
       const managed = managedTabs.get(allocatedTabId)
       const pid = managed?.session.processId ?? null
-      if (pid && pid > 1) await killProcessTree(pid).catch(() => {})
+      if (process.platform !== 'win32' && pid && pid > 1) await killProcessTree(pid).catch(() => {})
       if (managed) {
         await managed.session.stop().catch(() => {})
         managed.session.removeAllListeners()
@@ -10258,9 +10260,10 @@ function closeMeetingReviewerSeatTabOnly(seat: MeetingReviewerSeat): Promise<voi
     const managed = managedTabs.get(tabId)
     // A session that has not spawned yet has no process to kill, and closing its tab waits behind its start. Stopping it
     // here aborts that start, so its CLI is not launched for a seat that is already over.
-    void managed?.session.stop().catch(() => {})
+    const stopping = managed?.session.stop().catch(() => {})
     const pid = managed?.session.processId ?? tabsState.tabs.find((tab) => tab.id === tabId)?.processId ?? null
-    if (pid && pid > 1) await killProcessTree(pid).catch(() => {})
+    if (process.platform === 'win32') await stopping
+    else if (pid && pid > 1) await killProcessTree(pid).catch(() => {})
     if (tabsState.tabs.some((tab) => tab.id === tabId)) await closeSessionTab(tabId).catch(() => {})
   })
   meetingSeatTabCloses.set(key, next)
@@ -16294,7 +16297,7 @@ async function stopAllSessions(): Promise<void> {
   for (const tabId of tabIds) {
     cancelHeldInput(tabId)
     worktreeCloses.get(tabId)?.quit()
-    managedTabs.get(tabId)?.session.cancelWorktreeStart()
+    managedTabs.get(tabId)?.session.cancelStart()
   }
   const tabStops = [...tabIds].map((tabId) => queueTabTransition(tabId, async () => {
     cancelHeldInput(tabId)
@@ -20923,7 +20926,7 @@ app.on('before-quit', (event) => {
   }
   clearTimeout(updateQuitTimer)
   const commandsStopped = stopBackgroundExec()
-  if (!commandsStopped && managedTabs.size === 0 && tempReviewers.list().length === 0 && !tieredReviews.hasActive() && !usageService && !cliQuotaService && !projectToolService && !desktopControl) return
+  if (!commandsStopped && !hasWindowsPtys() && managedTabs.size === 0 && tempReviewers.list().length === 0 && !tieredReviews.hasActive() && !usageService && !cliQuotaService && !projectToolService && !desktopControl) return
   event.preventDefault()
   quittingAllSessions = true
   // Each stopped session's 'exit' handler persists its final resume id via
@@ -20944,7 +20947,7 @@ app.on('before-quit', (event) => {
       // Open meetings are saved as they stand, for the next start to restore.
       await Promise.allSettled([commandsStopped, projectToolService?.dispose(), service?.stop(), quotaService?.stop(), meetingControl.close(), guestMcp.close(), ...meetingWrites.values(), guestSeatsWrite, desktopControl?.dispose()])
       // After everything above, which can still use git, and inside the deadline.
-      await Promise.all([stopBackgroundGit(), stopPipedProcesses()])
+      await Promise.all([stopBackgroundGit(), stopPipedProcesses(), stopWindowsPtys()])
       desktopOverlay?.dispose()
       await removeBrowserLaunch(app.getPath('userData'), launchId)
         .catch(error => writeAppLog(`Could not remove browser helpers on quit: ${String(error)}`))

@@ -92,6 +92,8 @@ export class PtySession extends EventEmitter {
   private sessionCwdValue: string | null = null
   private stopping = false
   private readonly startupAbort = new AbortController()
+  private pendingSpawn?: Promise<void>
+  private stopPromise?: Promise<void>
   private readonly outputLines: string[] = []
   private pendingLine = ''
   private heuristicBuffer = ''
@@ -596,7 +598,11 @@ export class PtySession extends EventEmitter {
   }
 
   cancelWorktreeStart(): void {
-    if (this.preparingWorktree) this.startupAbort.abort(new Error('Session startup cancelled'))
+    if (this.preparingWorktree) this.cancelStart()
+  }
+
+  cancelStart(): void {
+    if (!this.pty && this.status === 'starting') this.startupAbort.abort(new Error('Session startup cancelled'))
   }
 
   async start(beforeSpawn?: (cwd: string) => Promise<void>): Promise<void> {
@@ -612,12 +618,14 @@ export class PtySession extends EventEmitter {
     const spawnCols = this.options.cols
     const spawnRows = this.options.rows
     let pty: PtyLike
+    let settled: (() => void) | undefined
     try {
       // Store discovery can outlive the folder or the source of a reviewed agent switch.
       this.startupAbort.signal.throwIfAborted()
       if (beforeSpawn) await beforeSpawn(this.options.cwd)
       this.startupAbort.signal.throwIfAborted()
       this.bindingStartedAt = Date.now()
+      this.pendingSpawn = new Promise(resolve => { settled = resolve })
       pty = await this.options.spawnPty(this.options.file, this.options.args, {
         cwd: this.options.cwd,
         env: sessionToolsSpawnEnvironment({ ...process.env, ...this.options.env }, this.options.toolEnv),
@@ -628,7 +636,8 @@ export class PtySession extends EventEmitter {
         ...(this.options.worktreeStart ? { worktreeStart: this.options.worktreeStart } : {}),
       })
       if (this.stopping || this.startupAbort.signal.aborted) {
-        pty.kill()
+        if (pty.stopTree) await pty.stopTree()
+        else pty.kill()
         pty.dispose?.()
         throw new Error('Session startup cancelled')
       }
@@ -649,7 +658,7 @@ export class PtySession extends EventEmitter {
       this.storeDiscovery?.cancel()
       await this.drainPermissionMonitor()
       throw error
-    }
+    } finally { settled?.() }
     this.pty = pty
     if (this.options.screenCli && !this.options.monitorSessionPermissions) {
       this.screen = new TerminalActivity(this.options.screenCli, this.dimensions, () => this.emit('screen-activity'))
@@ -805,7 +814,11 @@ export class PtySession extends EventEmitter {
     this.pty?.resize(cols, rows)
   }
 
-  async stop(options?: { skipDiscovery: boolean }): Promise<void> {
+  stop(options?: { skipDiscovery: boolean }): Promise<void> {
+    return this.stopPromise ??= this.stopOnce(options)
+  }
+
+  private async stopOnce(options?: { skipDiscovery: boolean }): Promise<void> {
     this.stopping = true
     this.stopWatchingMeetingTrust()
     this.screen?.dispose()
@@ -818,6 +831,7 @@ export class PtySession extends EventEmitter {
     if (options?.skipDiscovery) this.storeDiscovery = null
     const pty = this.pty
     if (!pty) {
+      if (this.pendingSpawn) await this.pendingSpawn
       await this.exitCompletion
       await this.drainPermissionMonitor()
       this.setStatus('completed')
@@ -836,7 +850,9 @@ export class PtySession extends EventEmitter {
     this.setStatus('stopping')
     const exited = new Promise<void>((resolve) => this.once('exit', resolve))
 
-    if (process.platform === 'win32' && pty.pid) {
+    if (pty.stopTree) {
+      await pty.stopTree()
+    } else if (process.platform === 'win32' && pty.pid) {
       if (!await killWindowsProcessTree(pty.pid)) {
         try { pty.kill() } catch { pty.dispose?.() }
       }
