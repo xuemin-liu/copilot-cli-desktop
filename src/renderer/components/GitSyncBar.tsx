@@ -7,7 +7,8 @@ export type GitSyncKind = 'fetch' | 'pull' | 'push'
 export interface GitSyncBarProps {
   /** The branch's upstream, or null when it has none. */
   upstream: string | null
-  ahead: number
+  /** Null when Git has no comparison yet, including the first push to an empty remote. */
+  ahead: number | null
   behind: number
   /** No current branch (detached HEAD) or no commits yet: nothing to pull or push. */
   noBranch: boolean
@@ -37,7 +38,7 @@ export function pullBlocker(upstream: string | null, noBranch: boolean): string 
 }
 
 /** Why Push is unavailable, or null when it is available. A branch with no upstream can be published. */
-export function pushBlocker(upstream: string | null, ahead: number, noBranch: boolean): string | null {
+export function pushBlocker(upstream: string | null, ahead: number | null, noBranch: boolean): string | null {
   if (noBranch) return 'There is no current branch to push.'
   if (upstream !== null && ahead === 0) return 'Nothing to push.'
   return null
@@ -59,15 +60,15 @@ export function GitSyncBar(props: GitSyncBarProps): JSX.Element {
           {running === 'pull' ? 'Pulling…' : behind > 0 ? `Pull ↓${behind}` : 'Pull'}
         </button>
         <button type="button" disabled={locked || push !== null} onClick={() => props.onSync('push')}
-          title={push ?? (upstream === null ? 'Publish this branch to a remote' : `Send the ${ahead} new commit${ahead === 1 ? '' : 's'} to ${upstream}. Never forced.`)}>
-          {running === 'push' ? 'Pushing…' : upstream === null ? 'Publish…' : ahead > 0 ? `Push ↑${ahead}` : 'Push'}
+          title={push ?? (upstream === null ? 'Publish this branch to a remote' : ahead === null ? `Push this branch to ${upstream}. Never forced.` : `Send the ${ahead} new commit${ahead === 1 ? '' : 's'} to ${upstream}. Never forced.`)}>
+          {running === 'push' ? 'Pushing…' : upstream === null ? 'Publish…' : ahead !== null && ahead > 0 ? `Push ↑${ahead}` : 'Push'}
         </button>
         {running !== null && <button type="button" onClick={props.onCancel} title="Stop what Git is doing now">Cancel</button>}
       </div>
 
       {publish && (
         <div className="git-publish" role="alertdialog" aria-label="Publish this branch">
-          <p><strong>Publish &ldquo;{formatReviewText(publish.branch)}&rdquo;?</strong> It is not on any remote yet. This sends the branch&rsquo;s commits to the remote you choose and makes it this branch&rsquo;s upstream.</p>
+          <p><strong>Publish &ldquo;{formatReviewText(publish.branch)}&rdquo;?</strong> Git cannot determine the upstream. Choose a remote to receive this branch&rsquo;s commits and set as its upstream.</p>
           <label className="git-publish-remote">Remote
             <select value={publish.remote} onChange={event => props.onChooseRemote(event.target.value)}>
               {publish.remotes.map(name => <option key={name} value={name}>{formatReviewText(name)}</option>)}

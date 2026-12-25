@@ -503,7 +503,7 @@ export interface AmendTarget { headOid: string; branch: string | null }
 type AmendLost = 'commit' | 'branch' | 'merge'
 const branchOf = (repo: GitRepoSummary): string | null => repo.detached ? null : repo.branch
 /** What changed under Amend: its commit first, then its branch (a switch to another branch at the same commit). */
-const amendLostBy = (repo: GitRepoSummary, target: AmendTarget): AmendLost | null =>
+export const amendLostBy = (repo: GitRepoSummary, target: AmendTarget): AmendLost | null =>
   repo.merging ? 'merge' : repo.headOid !== target.headOid ? 'commit' : branchOf(repo) !== target.branch ? 'branch' : null
 const amendLostMessage = (what: AmendLost): string =>
   what === 'merge' ? 'Amend was turned off because a merge started.' :
@@ -989,6 +989,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     repoId: string; headOid: string | null; branch: string | null; reload: number; items: GitBranchView[] | null; error: string | null
   } | null>(null)
   const [branchDrafts, setBranchDrafts] = useState<Record<string, string>>({})
+  const [branchTitles, setBranchTitles] = useState<Record<string, string | null>>({})
   const [branchReload, setBranchReload] = useState(0)
   // Worktrees of the selected repository (read-only), shown under the branches.
   const [worktrees, setWorktrees] = useState<{ repoId: string; items: GitWorktreeView[] } | null>(null)
@@ -1037,8 +1038,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     notes: createNoteDrafts(),
   }),
     [profileId, selectionKey, picked?.repoId, picked?.path, picked?.staged, wholeFile])
-  const amending = !wsl && amend !== null && amend.repoId === repoId
-  const amendRepo = amend && view?.repos.find(item => item.id === amend.repoId)
+  const amending = amend !== null && amend.repoId === stateKey
+  const amendRepo = amend && (stateKeys?.drafts ?? view?.repos)?.find(item => item.id === amend.repoId)
   const amendReady = amendRepo?.state === 'ready' && amendRepo.statusLoaded !== false
   const lost = amend && amendReady ? amendLostBy(amendRepo, amend.target) : null
   const target = amending && amendReady && !lost ? amend.target : null
@@ -1577,14 +1578,14 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       const output = readableOutput(result.output).trimEnd()
       if (kind === 'worktree' && result.reason !== 'cancelled') setBranchReload(count => count + 1)
       if (result.ok) {
-        if (kind === 'fetch' || kind === 'pull') setBranchReload(count => count + 1)
         updateFeedback(owner.id, { area, notice: result.message, warning: result.warning, output })
         // The draft that was committed belongs to the repository that committed it, whichever one is on screen now.
         if (kind === 'commit') {
           untouchedAmendDrafts.current.delete(owner.key)
           setMessages(current => options.attempt?.entryIds && current[owner.key] !== options.attempt.message
             ? current : { ...current, [owner.key]: '' })
-          setAmend(current => current?.repoId === owner.id ? null : current)
+          const committedKey = stateKeys?.key(owner.id) ?? owner.id
+          setAmend(current => current?.repoId === committedKey ? null : current)
         }
       } else if (result.reason === 'cancelled' && (kind === 'discard' || kind === 'branch' || kind === 'worktree')) {
         updateFeedback(owner.id, { area, notice: result.message, output })
@@ -1604,7 +1605,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     }).finally(() => {
       operationRepo.current = null
       setOperation(null)
-      if (kind === 'branch') setBranchReload(count => count + 1)
+      // A pull can update tracking refs even when it cannot fast-forward.
+      if (kind === 'branch' || kind === 'fetch' || kind === 'pull' || kind === 'push') setBranchReload(count => count + 1)
     })
   }
 
@@ -1617,10 +1619,11 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       { indexMove: { paths: entries.map(entry => entry.path), staged: kind === 'stage' } })
   }
 
-  // A pull or push is for the branch, at the commit, that was on screen when the person clicked; if it has changed since, main refuses.
+  // Keep a publish confirmation tied to the original local-only branch.
   const sync = (kind: GitSyncKind, publishTo: string | null = null, seen?: { branch: string; headOid: string }): void => {
     if (!repo) return
-    const expected = kind === 'fetch' ? null : seen ?? (repo.branch !== null && repo.headOid !== null ? { branch: repo.branch, headOid: repo.headOid } : null)
+    const expected = kind === 'fetch' ? null : seen ? { branch: seen.branch, headOid: seen.headOid, upstream: null }
+      : repo.branch !== null && repo.headOid !== null ? { branch: repo.branch, headOid: repo.headOid, upstream: repo.upstream } : null
     if (kind !== 'fetch' && expected === null) return
     runWrite(kind, { id: repo.id, key: repo.relativePath }, () => window.copilotDesktop.gitSync(profileId, repo.id, kind, publishTo, expected), { seen: expected })
   }
@@ -1681,7 +1684,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       const { amendLost: _lost, ...previous } = feedback
       updateFeedback(repo.id, previous)
     }
-    setAmend(next ? { repoId: repo.id, target: next } : null)
+    setAmend(next && stateKey ? { repoId: stateKey, target: next } : null)
     setHooks(null)
     amendPrefill.current = message.trim() === '' ? next : null
     if (!on && untouchedAmendDrafts.current.get(messageKey) === message) setMessage('')
@@ -1710,7 +1713,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       return new Map(current).set(amend.repoId, next)
     })
   }, [amend, amendLost, operation])
-  const amendState: AmendState | null = !wsl && !merging && repo && repo.headOid !== null ? {
+  const amendState: AmendState | null = !merging && repo && repo.headOid !== null ? {
     on: amending,
     loading: amending && !loadedTarget,
     lastMessage: amendInfo?.message ?? null,
@@ -1791,7 +1794,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     : conflicted ? (repo.merging ? 'conflicts' : null) : merging ? null : failure?.reason ?? null
   // The claim lives in main: closing and reopening the panel does not forget it, and main refuses the writes it covers.
   const resolver = repo?.resolver ?? null
-  const publishOffer = publish && publish.repoId === repoId && publish.branch === repo?.branch && publish.headOid === repo.headOid ? publish : null
+  const publishOffer = publish && publish.repoId === repoId && publish.branch === repo?.branch && publish.headOid === repo.headOid && repo.upstream === null ? publish : null
+  useEffect(() => {
+    if (publish && !publishOffer) setPublish(null)
+  }, [publish, publishOffer])
   const copilotWriting = resolver?.working === true
   const writesLocked = operation !== null || copilotWriting
   const lockedReason = copilotWriting ? `Copilot is working on this repository in “${resolver.title}”. Wait for it to finish.`
@@ -1810,6 +1816,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
 
   const resolveWithCopilot = (): void => {
     if (!repo || !repo.branch || !situation || !promptTarget || !currentStatus) return
+    if (wsl && (detached || !active || promptTarget.taskBlocker || promptTarget.manualOnly)) return
     const target = promptTarget
     const text = composeResolvePullPrompt({
       repoName: repo.name, folder: repo.folder, branch: repo.branch, upstream: repo.upstream, ahead: repo.ahead ?? 0, behind: repo.behind ?? 0, situation,
@@ -1823,7 +1830,16 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     resolveInFlight.current = true
     setResolveSending(true)
     updateFeedback(owner, { area: 'sync' })
-    deliver(owner, target.id, text).finally(() => { resolveInFlight.current = false; setResolveSending(false) }).then(outcome => {
+    // WSL has no native resolver claim. Only insert into the current prompt, never submit.
+    const paste = async (): Promise<TaskDelivery> => {
+      if (!isCurrent() || currentPromptTarget.current?.id !== target.id || await insert(target.id, text, owner) === false) {
+        return { result: 'refused', message: 'The session could not receive the prompt.' }
+      }
+      setCursor(null)
+      return { result: 'pasted', message: 'Review the request before sending.' }
+    }
+    const delivery = wsl ? keepSubscribed(paste()) : deliver(owner, target.id, text)
+    delivery.finally(() => { resolveInFlight.current = false; setResolveSending(false) }).then(outcome => {
       if (outcome.result === 'cancelled') return
       if (outcome.result === 'refused') { updateFeedback(owner, { area: 'sync', error: outcome.message }); return }
       setPullFailure(current => current === failure ? null : current)
@@ -1905,8 +1921,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
             </div>
           )}
 
-          {ready && !wsl && (
-            <GitSyncBar upstream={repo.upstream} ahead={repo.ahead ?? 0} behind={repo.behind ?? 0}
+          {ready && (
+            <GitSyncBar upstream={repo.upstream} ahead={repo.ahead} behind={repo.behind ?? 0}
               noBranch={repo.detached || repo.branch === null || repo.headOid === null}
               locked={writesLocked} running={visibleOperation && (visibleOperation.kind === 'fetch' || visibleOperation.kind === 'pull' || visibleOperation.kind === 'push') ? visibleOperation.kind : null}
               progress={visibleOperation ? progress : ''}
@@ -1916,9 +1932,9 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
           )}
 
           {feedbackAt('sync')}
-          {ready && !wsl && situation && repo.branch && !copilotWriting && (
-            <GitResolveBar situation={situation} branch={repo.branch} upstream={repo.upstream} folder={repo.folder} target={promptTarget}
-              outside={promptTarget?.cwd ? !folderWithin(repo.folder, promptTarget.cwd) : false}
+          {ready && (!wsl || (active && !detached && promptTarget && !promptTarget.taskBlocker && !promptTarget.manualOnly)) && situation && repo.branch && !copilotWriting && (
+            <GitResolveBar manual={wsl} situation={situation} branch={repo.branch} upstream={repo.upstream} folder={repo.folder} target={promptTarget}
+              outside={promptTarget?.cwd ? !folderWithin(repo.folder, promptTarget.cwd, wsl) : false}
               blocker={!promptTarget && promptUnavailable ? `${promptUnavailable}.` : resolveBlocker(promptTarget, operation !== null, resolveSending)} onResolve={resolveWithCopilot} />
           )}
           {copilotWriting && <p className="git-message git-message-info" role="status">{lockedReason}</p>}
@@ -2124,8 +2140,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
               {tab === 'branches' && (
                 <>
                   <GitBranchList key={repo.id} feedback={feedbackAt('branch')} branches={currentBranches?.items ?? null} error={currentBranches?.error ?? null}
-                    locked={wsl || writesLocked || repo.headOid === null}
-                    lockedReason={wsl ? 'Create or switch branches in the WSL terminal.' : repo.headOid === null ? 'There are no commits yet. Make the first commit before creating or switching branches.' : null}
+                    locked={writesLocked || repo.headOid === null}
+                    lockedReason={repo.headOid === null ? 'There are no commits yet. Make the first commit before creating or switching branches.' : null}
+                    taskTitle={branchTitles[branchDraftKey] ?? null}
+                    onTaskTitleChange={value => setBranchTitles(current => ({ ...current, [branchDraftKey]: value }))}
                     newName={newBranch} commitDraft={suggestionDraft}
                     onNewNameChange={value => setBranchDrafts(current => ({ ...current, [branchDraftKey]: value }))}
                     onCreate={() => changeBranch('create', newBranch.trim())} onSwitch={name => changeBranch('switch', name)} />

@@ -205,11 +205,20 @@ test('WSL trust is per distro and Linux folder. Writes need the specific outstan
   assert.equal(permitsWslApproval(request('commit', 'message', 1, null), 'approveHooks', hash), false)
   assert.equal(permitsWslApproval(request('commit', 'message', 1, hash), 'approveHooks', hash), true)
   assert.equal(permitsWslApproval(request('commit-selected', ['file'], 'message', 1, hash), 'approveHooks', hash), true)
+  assert.equal(permitsWslApproval(request('amend', 'message', 1, hash), 'approveHooks', hash), true)
+  for (const action of ['sync', 'branch', 'amend']) {
+    assert.equal(permitsWslApproval(request(action, hash, 1, null), 'approveHooks', hash), false)
+    assert.equal(permitsWslApproval(request(action, hash, 1, hash), 'trust', hash), false)
+  }
 })
 
 test('unsupported actions cannot start a helper. Closed or unsubscribed clients never silently reconnect', async () => {
   const client = new WslClient(profileId, guest)
-  for (const action of ['sync', 'branch', 'amend', 'worktrees', 'worktree-remove', 'turn-files', 'turn-diff']) {
+  for (const action of ['sync', 'branch', 'amend']) {
+    assert.ok(wslGitCommands.has(action))
+    await assert.rejects(client.git(1, action, [profileId]), (error: Error) => error.message === GIT_SUBSCRIPTION_MISSING)
+  }
+  for (const action of ['worktrees', 'worktree-remove', 'turn-files', 'turn-diff']) {
     assert.equal(wslGitCommands.has(action), false)
     await assert.rejects(client.git(1, action, [profileId]), /unavailable in WSL/)
   }
