@@ -538,7 +538,7 @@ export function Sidebar({
         {meetingLabel && <span className={`session-meeting-chip${meeting?.stage === 'paused' ? ' session-meeting-paused' : ''}`} title={meetingLabel}>⇄ {meeting!.id}{hosting ? ' host' : ''} · R{meeting!.round}</span>}
         {fanOutLabel && <span className="session-fanout-chip" title={`Started together: ${fanOutLabel}`}>{fanOutLabel}</span>}
         {worktreeLabel && <span className="session-worktree-chip" title={`Worktree ${worktree?.path ?? ''}`}>⎇ {worktreeLabel}</span>}
-        {secondary}
+        {secondary && <span className="session-activity-detail">{secondary}</span>}
       </span>}
     </button>
     <button
