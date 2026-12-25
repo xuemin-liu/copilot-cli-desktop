@@ -13,14 +13,15 @@ import { randomBytes, randomUUID, createHash } from 'node:crypto'
 import { WorkflowFollowups, type FollowupGrant } from './workflow-followups.js'
 import { PrLoopPosts, PrPostRejected } from './pr-loop-posts.js'
 import { prLoopRequest, prQueueRequest } from './pr-loop-request.js'
-import { PrReviewQueue, QUEUE_FILE, startupReopens } from './pr-review-queue.js'
+import { PrReviewQueue, QUEUE_FILE, QueueBlocked, startupReopens } from './pr-review-queue.js'
 import { cloneForReview, endedReviewNote, firstReviewPrompt, githubPullUrlKey, inspectReviewCommitAgentConfigs, makeReviewerArea, planReviewerArea, prepareAgnosticReviewWorktree, prepareMeetingReviewWorktree, privateMeetingProject, projectCredentialSettings, projectOrigin, pruneReviewerAreas, refreshAgnosticReviewWorktree, reviewCandidateReason, refreshReviewCheckout, removeReviewerAreaDetailed, reviewCheckoutState, verifyReviewerPolicy, withLocalGitWorktreeLock, writeReviewerPolicy, type ReviewerArea, type ReviewerAreaRemovalResult, type ReviewerPolicy } from './pr-review-launch.js'
 import { reviewerEnvironment, reviewerLaunchArguments } from './pr-reviewer-sandbox.js'
 import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
 import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,parseGithubPullUrl,readGithubPull,readGithubPullMetadata } from './workflow-github.js'
 import { parseTerminalPullUrl, type TerminalPullPreview } from './terminal-pr-preview-types.js'
 import { authorizeTerminalPullPreview, readTerminalPullPreview, terminalPullRepository } from './terminal-pr-preview.js'
-import { prepareWslSession, wslLaunchIds } from './wsl-session.js'
+import { prepareWslSession, wslLaunchIds, type WslRuleLaunch } from './wsl-session.js'
+import { bundledGuideHash, readWslSkillBundle } from './wsl-skills.js'
 import { switchHistory, type SwitchProgram } from './switch-history.js'
 import { createContinuation, verifyContinuation, type SwitchDestination } from './switch-destination.js'
 import { WslMeeting, type WslHost } from './wsl-meeting.js'
@@ -29,12 +30,14 @@ import { askLocalSharing, driveLinuxReviewer, LinuxReview, localReviewNeedsTools
 import { checkoutHelp, chooseWslCheckout, linuxCheckoutHelp, sameWslCheckout, type CheckoutProblem, type WslCheckout } from './wsl-review-checkout.js'
 import { localReviewGuards, WslReviewIntent } from './wsl-review-intent.js'
 import { watchQuestion, WSL_QUESTION_CLOSED } from './wsl-question.js'
-import { validRevision, type WslRevision } from './wsl-review-repo.js'
+import { fullCommit, validRevision, type WslRevision } from './wsl-review-repo.js'
 import type { WslSession, WslPrAction } from './wsl-protocol.js'
 import { WslDelivery, wslPrStatus, wslPull } from './wsl-pr-review.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
 import type { WslClient } from './wsl-client.js'
 import { WslTelemetry } from './wsl-telemetry.js'
+import { attachmentDraft, AttachmentBatch, SessionAttachments, sessionAttachments, WindowsChoices, wslPromptActivity,
+  type FileAction, type FileChoice, type FileTarget } from './wsl-attachments.js'
 import { snapshotSkills } from './wsl-personal-skills.js'
 import { checkDistribution, listWslDistributions } from './wsl-process.js'
 import { isWslShare, localFolder, workspaceLabel, wslKey, wslKeyRoot, type WslLocation } from './wsl-location.js'
@@ -52,11 +55,12 @@ import { invalidTieredModel, tieredReviewPlan, validateTieredReview, REVIEW_TIER
 import { ReviewReservations } from './pr-review-reservations.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
 import { interactivePromptArgs, LaunchBlocked, ProjectSchedules, scheduledArgs, scheduleSessionIds, type ProjectSchedule, type ProjectScheduleInput, type ScheduleAction } from './project-schedules.js'
-import { deliveryProfile, deliveryPrompt, deliveryScope, validDelivery, validateDeliveryModel, type IssueDelivery } from './automation-delivery.js'
+import { deliveryProfile, deliveryPrompt, deliveryScope, pullRequestNumber, pullReviewProfile, pullReviewPrompt, pullReviewScope, validDelivery, validPullReview, validateDeliveryModel, type IssueDelivery, type PullReview } from './automation-delivery.js'
+import { isRuleProblem, readRuleCheckout, readRuleWorktree, ruleProblemNeeds, RuleRefusal } from './rule-checkout.js'
 import { scheduledProfile, schedulePermissions } from './project-schedule-policy.js'
 import { DEFAULT_CONCURRENCY } from './automation-limits.js'
 import { WorkflowAutomations, AutomationLaunchRefused, type AutomationRule, type AutomationPreview } from './workflow-automations.js'
-import { investigationText, readAutomationEvents, type AutomationEvent } from './workflow-automation-source.js'
+import { AUTOMATION_TEMPLATES, investigationText, readAutomationEvents, type AutomationEvent, type AutomationTemplate } from './workflow-automation-source.js'
 import { journalMeetingDelivery, meetingDeliverySource, settleClosedMeeting, settleHostDelivery, settleSupersededHostDeliveries } from './workflow-meeting-journal.js'
 import { WorkflowStore, WorkflowTaskLimitError } from './workflow-store.js'
 import { WorkflowDeliveries, WorkflowDeliveryRejected } from './workflow-deliveries.js'
@@ -210,7 +214,7 @@ import { createOtherCliCache } from './agent-cli-cache.js'
 import { ModelCatalogCache } from './model-catalog-cache.js'
 import { readCopilotModelCatalog, readOtherCliModelCatalog, type CliModelOption } from './cli-model-catalog.js'
 import { configureAntigravityMeetingMcp } from './antigravity-mcp.js'
-import { cliHasExplicitEnvOverride, cliSkillsLocations, provisionExistingCliPrWorkflowSkills, provisionPrWorkflowSkillsForCli } from './pr-workflow-skills.js'
+import { bundledSkillInstalled, cliHasExplicitEnvOverride, cliSkillsLocations, provisionExistingCliPrWorkflowSkills, provisionPrWorkflowSkillsForCli } from './pr-workflow-skills.js'
 import {
   desktopReviewerWorkspaces, resolveReviewerEntries, reviewerCatalogClis, reviewerWorkspaceModels, saveWithReviewerCatalogs,
   validateDesktopReviewerModels, validateReviewerEntries, validateReviewerModelOverrides,
@@ -347,6 +351,7 @@ import {
 } from './side-chat.js'
 import { resolveCopilotBinary, windowsSystemDirectory, windowsSystemExecutable, withCopilotPathAdditions } from './resolve-copilot.js'
 import { runProbe, stopBackgroundExec } from './background-exec.js'
+import { stopBackgroundGit } from './background-exec-git.js'
 import { buildResumeArgs, isResumeMode, type ResumeMode } from './resume-args.js'
 import {
   checkedSessionLaunchArgs,
@@ -1636,7 +1641,19 @@ let automationError:string|null=null
 let automaticPauseRequest=0
 interface PendingAutomation {projectId:string;tabId?:string;path?:string}
 const pendingAutomaticLaunches=new Set<PendingAutomation>()
-function automationScope(projectId:string, delivery?:IssueDelivery):string|null {
+function automationScope(projectId:string, delivery?:IssueDelivery, pullReview?:PullReview):string|null {
+  if (pullReview) {
+    try {
+      const original = desktopConfig.profiles.find(p => p.id === projectId)
+      if (shuttingDown() || !original) return null
+      const profile = pullReviewProfile(original, pullReview)
+      const { cli } = pullReview
+      const snapshot = original.wsl
+        ? [profile.id, original.wsl.name, wslKey(original.wsl), cli, cli === 'copilot' ? [profile.permissionPreset, profile.launch] : profile.otherCli?.[cli]]
+        : projectTarget(projectId, cli).snapshot
+      return createHash('sha256').update(JSON.stringify(pullReviewScope(snapshot, pullReview))).digest('hex')
+    } catch { return null }
+  }
   if (delivery) {
     try {
       if (shuttingDown()) return null
@@ -1665,12 +1682,30 @@ function automationViews():{rules:AutomationRule[];previews:AutomationPreview[]}
   try {if(automations?.failed)automationError='Automatic work stopped after a storage failure. Restart Desktop to recover.';return {rules:automations?.views()??[],previews:automations?.previews()??[]}}
   catch {automationError='Automation history is unavailable; automatic work is disabled.';automations?.stop();return {rules:[],previews:[]}}
 }
+/**
+ * A rule's pull request review, by the process that got its prompt. It uses a project slot until that process was seen
+ * working and then idle. A restarted or restored tab runs another process without the prompt, so it holds none.
+ */
+const reviewRuns=new Map<string,{session:PtySession;projectId:string;worked:boolean;finished:boolean}>()
+function noteReviewActivity(tabId:string,session:PtySession):void {
+  const run=reviewRuns.get(tabId)
+  if(!run||run.session!==session)return
+  // Unknown, starting and waiting for an approval are none of these: they keep the slot.
+  const activity=session.activity??session.screenActivity
+  if(activity==='working')run.worked=true
+  else if(activity==='idle'&&run.worked)run.finished=true
+}
 function automaticSlots(projectId:string):Set<string|PendingAutomation> {
   const slots=new Set<string|PendingAutomation>()
   for (const [id,run] of automaticTurns) if (run.grant.projectId===projectId) slots.add(id)
   for (const tab of tabsState.tabs) {
     if (tab.workspaceProfileId===projectId && tab.issueDelivery && !tab.sideChat &&
         !['dormant','completed','crashed'].includes(tab.status)) slots.add(tab.id)
+  }
+  for (const [id,run] of reviewRuns) {
+    if (managedTabs.get(id)?.session!==run.session) { reviewRuns.delete(id); continue }
+    const tab=tabsState.tabs.find(candidate=>candidate.id===id)
+    if (run.projectId===projectId && !run.finished && tab && !['dormant','completed','crashed'].includes(tab.status)) slots.add(id)
   }
   for (const pending of pendingAutomaticLaunches) {
     if (pending.projectId!==projectId) continue
@@ -1708,6 +1743,8 @@ function openAutomations():WorkflowAutomations {
     changed:()=>broadcastState(),interrupt:interruptAutomaticProject,scopeKey:automationScope,ready:automaticProjectReady,
     capacity:projectId=>({active:automaticSlots(projectId).size,tabLimit:desktopConfig.maxSessionTabs}),
     launch:launchAutomationTask,
+    loadReviewQueue:async()=>{if(reviewQueue||existsSync(join(app.getPath('userData'),QUEUE_FILE)))await openReviewQueue()},
+    reviewQueueOn:repository=>reviewQueue?.reviews(repository)===true,
   })
   automations=controller
   automationError=null
@@ -1737,27 +1774,32 @@ function restoreDeliveryMarkers(controller:WorkflowAutomations|null):void {
     else if (receipts) tab.issueDelivery=false
   }
 }
+/** Whether a CLI can start on its own with a prompt here. The messages are for the person saving a rule. */
+async function checkUnattendedCli(profile:WorkspaceProfile, cli:SessionCli, meetings:boolean):Promise<void> {
+  if (cli === 'copilot') {
+    if (!isCopilotResolved() || copilotCapabilities.probeFailed || !copilotCapabilities.supportedOptions.includes('--interactive'))
+      throw new RuleRefusal('prompt', 'Install Copilot CLI with interactive prompt support')
+    validatedLaunchArgs(profile.launch, null, true)
+    interactivePromptArgs(cli, '', resolvedCopilot().command)
+  } else {
+    const resolution = await otherCliResolution(cli, true)
+    if (!resolution.version || (meetings && !guestMcp.url())) throw new RuleRefusal('cli', meetings ? 'Check the selected CLI and Desktop meeting tools' : 'Install the selected CLI')
+    interactivePromptArgs(cli, '', resolution.command)
+    const help = await otherCliHelp(resolution)
+    checkedOtherCliArgs(cli, profile.otherCli?.[cli], help)
+    if (cli === 'antigravity' && !helpListsFlag(help ?? '', '--prompt-interactive'))
+      throw new RuleRefusal('prompt', 'Antigravity needs interactive prompt support')
+    if (cli === 'claude' && !await claudeProjectTrusted([profile.path])) throw new RuleRefusal('claude-trust', 'Review project trust in Claude Code first')
+  }
+}
+
 async function checkIssueDelivery(projectId:string, delivery:IssueDelivery) {
   const {cli} = delivery
   const original = desktopConfig.profiles.find(p => p.id === projectId)
   if (!original || original.wsl || original.general) throw new Error('Select a local repository')
   const profile = deliveryProfile(original, delivery)
   if (profile.wsl) throw new Error('Select a local repository')
-  if (cli === 'copilot') {
-    if (!isCopilotResolved() || copilotCapabilities.probeFailed || !copilotCapabilities.supportedOptions.includes('--interactive'))
-      throw new Error('Install Copilot CLI with interactive prompt support')
-    validatedLaunchArgs(profile.launch, null, true)
-    interactivePromptArgs(cli, '', resolvedCopilot().command)
-  } else {
-    const resolution = await otherCliResolution(cli, true)
-    if (!resolution.version || !guestMcp.url()) throw new Error('Check the selected CLI and Desktop meeting tools')
-    interactivePromptArgs(cli, '', resolution.command)
-    const help = await otherCliHelp(resolution)
-    checkedOtherCliArgs(cli, profile.otherCli?.[cli], help)
-    if (cli === 'antigravity' && !helpListsFlag(help ?? '', '--prompt-interactive'))
-      throw new Error('Antigravity needs interactive prompt support')
-    if (cli === 'claude' && !await claudeProjectTrusted([profile.path])) throw new Error('Review project trust in Claude Code first')
-  }
+  await checkUnattendedCli(profile, cli, true)
   validateDeliveryModel(profile, delivery, await getModelCatalog(cli))
   return profile
 }
@@ -1765,6 +1807,15 @@ async function checkIssueDelivery(projectId:string, delivery:IssueDelivery) {
 async function prepareIssueSkills(cli: SessionCli) {
   if (!shouldProvisionCliSkills(cli)) throw new Error('Delivery skills unavailable')
   await provisionPrWorkflowSkillsForCli(cli, bundledPrWorkflows().tools)
+}
+
+/** An unattended review relies on the bundled guide for its safety rules, so an emptied or edited copy refuses, as in WSL. */
+async function requireReviewSkill(cli: SessionCli) {
+  if (!await bundledSkillInstalled(cli, bundledPrWorkflows().tools, 'review-pr')) throw new Error('The review-pr skill was changed')
+}
+async function prepareReviewSkill(cli: SessionCli) {
+  await prepareIssueSkills(cli)
+  await requireReviewSkill(cli)
 }
 
 async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, event:AutomationEvent, authorized:()=>boolean) {
@@ -1866,8 +1917,180 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
   }
 }
 
-async function launchAutomationTask(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean) {
+/** The project for a rule's review, with what can be checked while the rule is saved. A WSL project is checked in Linux at each start. */
+async function checkPullReview(projectId:string, choice:PullReview):Promise<WorkspaceProfile> {
+  const original = desktopConfig.profiles.find(p => p.id === projectId)
+  if (!original) throw new RuleRefusal('settings', 'Select an existing project')
+  let profile: WorkspaceProfile
+  try { profile = pullReviewProfile(original, choice) }
+  catch (error) { throw new RuleRefusal('settings', error instanceof Error ? error.message : undefined) }
+  if (profile.wsl) return profile
+  await checkUnattendedCli(profile, choice.cli, false)
+  const models = await getModelCatalog(choice.cli).catch(() => { throw new RuleRefusal('cli', 'Could not load this CLI’s models') })
+  validateDeliveryModel(profile, choice, models)
+  return profile
+}
+
+/** Its messages are fixed or come from the project's own settings, never from a pull request or a command's output. */
+function ruleRefused(error:unknown):AutomationLaunchRefused {
+  const refusal = error instanceof RuleRefusal ? error : new RuleRefusal('git')
+  return new AutomationLaunchRefused(refusal.message, ruleProblemNeeds(refusal.problem))
+}
+
+/** Everything about this computer's project that can refuse a review, and the commit its worktree starts from. */
+async function checkLocalReview(projectId:string, choice:PullReview, event:AutomationEvent, runner:GitRunner) {
+  let profile: WorkspaceProfile
+  try { profile = await checkPullReview(projectId, choice) }
+  catch (error) { throw error instanceof RuleRefusal ? error : new RuleRefusal('settings') }
+  if (!profile.path) throw new RuleRefusal('root')
+  await prepareReviewSkill(choice.cli).catch(() => { throw new RuleRefusal('skill') })
+  return readRuleCheckout(profile.path, runner, gitTrustStore(), event)
+}
+
+/** The same in Linux. This is the first step that can start a stopped distribution. */
+async function checkWslReview(projectId:string, choice:PullReview, event:AutomationEvent, title:string) {
+  const profile = await checkPullReview(projectId, choice)
+  const { cli } = choice, { tools, explicitOnly } = wslWorkflows()
+  const skills = await readWslSkillBundle(tools, explicitOnly).catch(() => { throw new RuleRefusal('skill') })
+  let answer: unknown
+  try {
+    answer = await wsl.forProfile(projectId).call({ op: 'rule-preflight', head: event.head, branch: event.branch, skills, session: {
+      cli, title, launch: { ...profile.launch, worktree: false }, preset: profile.permissionPreset,
+      ...(cli === 'copilot' ? {} : { config: profile.otherCli?.[cli] }), resumeMode: 'new', id: null,
+    } })
+  } catch {
+    // It may be slow or broken: asking again every two minutes would keep starting it.
+    throw new AutomationLaunchRefused('This WSL distribution did not answer. Check that it opens', 'start')
+  }
+  const { problem, repository, start } = (answer ?? {}) as { problem?: unknown; repository?: unknown; start?: unknown }
+  if (problem !== undefined || typeof repository !== 'string' || !fullCommit(start)) throw new RuleRefusal(isRuleProblem(problem) ? problem : 'git')
+  return { repository, start }
+}
+
+/** Starts one review of a new pull request, in its own worktree of the default branch. It never contains the pull request's code. */
+async function launchPullReview(rule:AutomationRule, choice:PullReview, event:AutomationEvent, authorized:()=>boolean, reserve:(worktreeName:string)=>void, recheck:()=>Promise<void>) {
+  const { projectId, repository } = rule
+  const { cli } = choice
+  const title = 'Review PR #' + pullRequestNumber(repository, event.key)
+  const prompt = pullReviewPrompt(choice, repository, event.key)
+  const current = () => authorized() && !shuttingDown() && !migrationService?.exclusive
+  const project = desktopConfig.profiles.find(p => p.id === projectId)
+  if (!project) throw new AutomationLaunchRefused('Select an existing project for this rule', 'rule')
+  /** What passes by itself. It is checked first, so waiting for a slot never starts a WSL distribution. */
+  const free = () => {
+    if (!current() || !automaticProjectReady(projectId)) throw new AutomationLaunchRefused('Automatic work is paused or busy')
+    if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new AutomationLaunchRefused('Close a session tab and retry')
+    try { assertSavedTabCapacity(projectId) }
+    catch { throw new AutomationLaunchRefused('Close a saved tab in this project and retry') }
+    if (!project.wsl && cli === 'copilot' && copilotBeingReplaced) throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
+  }
+  free()
+  const runner = project.wsl ? null : await meetingGitRunner()
+  if (!project.wsl && !runner) throw ruleRefused(new RuleRefusal('git'))
+  let start: string
+  try {
+    const found = runner ? await checkLocalReview(projectId, choice, event, runner) : await checkWslReview(projectId, choice, event, title)
+    if (found.repository !== repository) throw new RuleRefusal('origin')
+    start = found.start
+  } catch (error) {
+    if (error instanceof AutomationLaunchRefused) throw error
+    throw ruleRefused(error)
+  }
+  // The checks can take a while. The pull request must still be the one that was chosen, open and ready.
+  await recheck()
+  free()
+  const pending = beginAutomaticLaunch(projectId)
+  pendingSessionCreations++
+  // From here on a worktree may exist, so nothing is refunded or tried again by itself.
+  try {
+    const name = worktreeNameFor(title)
+    reserve(name)
+    let consumed = false
+    const initialArgs = (file:string) => {
+      if (consumed || !current()) throw new LaunchBlocked('Pull request review cancelled')
+      consumed = true
+      return interactivePromptArgs(cli, prompt, file)
+    }
+    const onCreated = (id:string, session:PtySession) => {
+      pending.tabId = id
+      reviewRuns.set(id, { session, projectId, worked:false, finished:false })
+    }
+    const verify = (at:{ repository:string; head:string; branch:string }) => {
+      if (!current() || at.repository !== repository || at.head !== start || at.branch !== name) throw new Error('The review worktree changed')
+    }
+    if (runner) await startLocalReview(projectId, choice, title, name, start, runner, { current, initialArgs, onCreated, verify })
+    else await startWslReview(project, choice, title, name, start, { current, initialArgs, onCreated, verify })
+    if (!consumed) throw new Error('The review session did not start')
+    return { worktreeName:name }
+  } catch (error) {
+    void writeAppLog('A pull request review did not start: ' + (error instanceof Error ? error.message : String(error))).catch(() => {})
+    if (error instanceof AutomationLaunchRefused) throw new Error('Check the review worktree and session')
+    throw error
+  } finally {
+    pendingSessionCreations--
+    pendingAutomaticLaunches.delete(pending)
+    broadcastState()
+  }
+}
+
+interface ReviewLaunch {
+  current(): boolean
+  initialArgs(file: string): string[]
+  onCreated(id: string, session: PtySession): void
+  verify(at: { repository: string; head: string; branch: string }): void
+}
+
+async function startLocalReview(projectId:string, choice:PullReview, title:string, name:string, start:string, runner:GitRunner, launch:ReviewLaunch):Promise<void> {
+  const { cli } = choice
+  const original = desktopConfig.profiles.find(p => p.id === projectId)
+  if (!original || original.wsl) throw new Error('The project changed')
+  const profile = pullReviewProfile(original, choice), root = profile.path
+  if (!root) throw new Error('The project changed')
+  const path = await createOtherCliWorktree(name, {
+    cwd:root, env:process.env, worktreeTimeoutMinutes:desktopConfig.worktreeTimeoutMinutes,
+  }, gitTrustStore(), start)
+  const scheduledSpawn: typeof spawnNodePty = (file, args, options) => spawnNodePty(file, args, options, () => {
+    if (!sameRealPath(path, options.cwd)) throw new LaunchBlocked('Pull request review cancelled')
+    return launch.initialArgs(file)
+  })
+  const checkSwitch = async (cwd:string) => {
+    if (!sameRealPath(path, cwd) || sameRealPath(root, cwd) || !await resolveLinkedWorktree(root, cwd)) throw new Error('The review worktree changed')
+    launch.verify(await readRuleWorktree(cwd, runner, gitTrustStore()))
+    // The guide passed before the worktree was made, and can have been edited since. This runs right before the CLI starts.
+    await requireReviewSkill(cli)
+  }
+  await createSessionTab(profile, 'new', null, [], null, title, {
+    ...(cli === 'copilot' ? {} : { cli }), scheduledSpawn, worktreePath:path, authorizeAutomatic:launch.current, checkSwitch,
+  }, null, null, launch.onCreated)
+}
+
+async function startWslReview(project:WorkspaceProfile, choice:PullReview, title:string, name:string, start:string, launch:ReviewLaunch):Promise<void> {
+  const { cli } = choice, { tools, explicitOnly } = wslWorkflows()
+  const guide = bundledGuideHash(await readWslSkillBundle(tools, explicitOnly), 'review-pr')
+  await wslWorktreeSession(project, title, { name, start }, {
+    check() { if (!launch.current()) throw new Error('Automatic work was paused') },
+    derive: profile => pullReviewProfile(profile, choice),
+    options: worktree => ({ ...(cli === 'copilot' ? {} : { cli }), ruleLaunch: {
+      authorized: launch.current, initialArgs: launch.initialArgs,
+      async guard(root) {
+        // A WSL terminal starts in a Windows system folder, so this is the Linux folder the connection is rooted in.
+        if (root !== worktree.path || !await confirmWslWorktree(project, root)) throw new Error('The review worktree changed')
+        const found = await wsl.forSession(project.id, root).call({ op: 'rule-worktree', cli })
+        launch.verify(found)
+        // It passed when the session was prepared, and can have been edited since.
+        if (found.guide !== guide) throw new Error('The review-pr skill was changed')
+      },
+    } }),
+    onCreated: launch.onCreated,
+  })
+}
+
+async function launchAutomationTask(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean,reserve?:(worktreeName:string)=>void,recheck?:()=>Promise<void>) {
   if (rule.delivery) return launchIssueDelivery(rule, rule.delivery, event, authorized)
+  if (rule.pullReview) {
+    if (!reserve || !recheck) throw new AutomationLaunchRefused('Pull request review is unavailable')
+    return launchPullReview(rule, rule.pullReview, event, authorized, reserve, recheck)
+  }
   const profile=desktopConfig.profiles.find(p=>p.id===rule.projectId),runner=await meetingGitRunner()
   const versionRefusal=automaticWorkVersionRefusal(state.resolution?.version)
   if(versionRefusal)throw new AutomationLaunchRefused(versionRefusal)
@@ -2438,15 +2661,15 @@ async function startPrLoopFromChat(tab:DesktopSessionTab,sessionId:string,asked:
         return {ok:false,message:`PR #${number} does not exist in ${repository} yet, and this project is not that repository; ask again from its project once the PR is open.`}
       try{await (await openReviewQueue()).expect(profile.id,repository,number);broadcastState()}
       catch(error){return {ok:false,message:`PR #${number} does not exist yet, and could not be waited for: ${error instanceof Error?error.message:'unknown error'}`}}
-      return {ok:true,message:`PR #${number} does not exist in ${repository} yet. The desktop checks every thirty seconds for the next hour and starts its review as soon as it opens. After the review starts, Desktop also reviews new pull requests of yours in this project. Say "stop reviewing new PRs" to turn off discovery.`}
+      return {ok:true,message:`PR #${number} does not exist in ${repository} yet. The desktop checks every thirty seconds for the next hour and starts its review as soon as it opens. ${ruleReviewsNewPulls(repository)?'An Automation rule reviews other new pull requests there.':'After the review starts, Desktop also reviews new pull requests of yours in this project. Say "stop reviewing new PRs" to turn off discovery.'}`}
     }
     void startPrReview(url,profile?.id).then(async({profileId})=>{
       workflowNotice=`Review loop started for PR #${number}.`
       // Like /review-pr's Stage C: once a review started, the next new PRs of the project it used are reviewed too.
-      try{await (await openReviewQueue()).enable(profileId,repository!)}catch{workflowNotice+=' New pull requests could not be watched: GitHub did not list them.'}
+      try{await (await openReviewQueue()).enable(profileId,repository!)}catch(error){workflowNotice+=error instanceof QueueBlocked?` ${error.message}`:' New pull requests could not be watched: GitHub did not list them.'}
       broadcastState()
     },(error:unknown)=>{workflowNotice=`The review of PR #${number} did not start: ${error instanceof Error?error.message:'unknown error'}`;broadcastState()})
-    return {ok:true,message:`Starting a sandboxed review of ${url} in a new tab. It posts its review on the PR and reviews again when the author pushes or replies; you confirm any approval. Once it starts, new pull requests in that project are reviewed the same way as they open (say "stop reviewing new PRs" to turn that off). If it cannot start, the Tasks section says why.`}
+    return {ok:true,message:`Starting a sandboxed review of ${url} in a new tab. It posts its review on the PR and reviews again when the author pushes or replies; you confirm any approval. ${ruleReviewsNewPulls(repository)?'An Automation rule reviews other new pull requests there.':'Once it starts, new pull requests in that project are reviewed the same way as they open (say "stop reviewing new PRs" to turn that off).'} If it cannot start, the Tasks section says why.`}
   }
   try{
     const controller=await openFollowups(),store=workflows()
@@ -2481,14 +2704,22 @@ async function reviewCandidates(profileId:string,advisory=false):Promise<import(
     createdAt:Number.isFinite(Date.parse(pull.created_at))?Date.parse(pull.created_at):0}))}
 }
 /** New PRs reviewed by themselves (Stage C): opened on first use, polled every two minutes with gh, no model involved. */
+/** Rules that cannot be read may include one for this repository: discover nothing rather than review twice. */
+function ruleReviewsNewPulls(repository:string|null):boolean {
+  try{return repository!==null&&automations?.reviewsNewPulls(repository)===true}catch{return true}
+}
 let reviewQueue:PrReviewQueue|null=null
+/** A removed project has no chat left to turn its queue off in. */
+async function retireReviewQueue(profileId:string):Promise<void> {
+  if(reviewQueue||existsSync(join(app.getPath('userData'),QUEUE_FILE)))await (await openReviewQueue()).disable(profileId)
+}
 let reviewQueueTimer:NodeJS.Timeout|null=null
 async function openReviewQueue():Promise<PrReviewQueue>{
-  if(!reviewQueue){
-    reviewQueue=new PrReviewQueue(join(app.getPath('userData'),QUEUE_FILE),{candidates:reviewCandidates,start:(url,profileId)=>startPrReview(url,profileId).then(()=>{}),
-      paused:profileId=>workflowsPaused(profileId)})
-    await reviewQueue.load()
-  }
+  if(!reviewQueue)reviewQueue=new PrReviewQueue(join(app.getPath('userData'),QUEUE_FILE),{candidates:reviewCandidates,start:(url,profileId)=>startPrReview(url,profileId).then(()=>{}),
+      paused:profileId=>workflowsPaused(profileId),
+      ruleReviews:ruleReviewsNewPulls,exists:profileId=>desktopConfig.profiles.some(profile=>profile.id===profileId)})
+  // Every caller waits for the one read of the file, also a second one that comes while the first still reads.
+  await reviewQueue.load()
   if(!reviewQueueTimer){reviewQueueTimer=setInterval(()=>{if(shuttingDown())return;void reviewQueue?.tick().then(()=>broadcastState()).catch(()=>{})},30_000);reviewQueueTimer.unref()}
   return reviewQueue
 }
@@ -2639,6 +2870,9 @@ function navigableSessionIds(): ReadonlySet<string> {
 function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups: TempReviewerGroupView[] } {
   stripRetentionPass()
   return { tabs: state.tabs.map(tab => {
+    const liveSession = tab.wslDistro && managedTabs.get(tab.id)?.session
+    const attachments = liveSession && sessionAttachments.get(liveSession)
+    if (attachments) tab = { ...tab, wslAttachmentCount: attachments.pending?.pending.length ?? 0, wslAttachmentError: !!attachments.error }
     const gitNotesReady = projectToolService?.hasGitNotesBridge(tab.id) ?? false
     return tab.cli === 'codex'
       ? { ...tab, gitNotesReady, terminalShellOnly: projectToolService?.codexTerminalShellOnly(tab.id) ?? false,
@@ -2982,17 +3216,21 @@ function popOutSessionTab(tabId: string, focus = true): void {
   window.on('hide', recomputeGitPause)
   window.on('minimize', recomputeGitPause)
   window.on('restore', recomputeGitPause)
-  window.on('focus', () => {
-    if (!multipleDocuments || switchingDocuments || shuttingDown() || sessionWindows.get(tabId) !== window) return
+  let closing = false
+  const onDocumentFocus = (): void => {
+    if (closing || !multipleDocuments || switchingDocuments || shuttingDown() || sessionWindows.get(tabId) !== window) return
+    // Archiving can remove the tab before its window finishes closing.
+    const current = tabsState.tabs.find(candidate => candidate.id === tabId)
+    if (!current) return
     if (activeWorkspaceRegularTabId() !== tabId) selectSessionInMain(tabId, false)
-    gitService?.requestRefresh(tab.workspaceProfileId)
-  })
+    gitService?.requestRefresh(current.workspaceProfileId)
+  }
+  window.on('focus', onDocumentFocus)
   revealOnStartup(window, process.platform, () => {
     if (shuttingDown() || sessionWindows.get(tabId) !== window) return
     if (focus && (!multipleDocuments || activeWorkspaceRegularTabId() === tabId)) focusSessionWindow(window)
     else window.showInactive()
   })
-  let closing = false
   const busy = (): boolean => {
     if (!projectToolService?.documentGitBusy(tab.browserProfileId ?? tabId)) return false
     window.webContents.send('desktop:tool-window-notice', GIT_BUSY_MESSAGE)
@@ -3005,7 +3243,11 @@ function popOutSessionTab(tabId: string, focus = true): void {
     closing = true
     void requestToolWindowFlush({ window, kind: 'panel' }).then(saved => {
       closing = false
-      if (window.isDestroyed() || busy()) return
+      if (window.isDestroyed()) return
+      if (busy()) {
+        if (window.isFocused()) onDocumentFocus()
+        return
+      }
       if (!saved) operationNotice('Some terminal history or Git drafts could not be transferred.')
       window.destroy()
     })
@@ -3871,14 +4113,18 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
   })
   session.on('screen-activity', () => {
     if (managedTabs.get(id)?.session !== session) return
+    noteReviewActivity(id, session)
+    if (wiredTab?.wslDistro) {
+      const other = otherCliInput.get(id)
+      wslPromptActivity(wiredTab.cli ?? 'copilot', session.screenActivity, promptDrafts.get(id),
+        other?.session === session ? other.draft : undefined)
+    }
     // Linux Copilot has no host event log to end approval suppression.
     if (wiredTab?.wslDistro && !wiredTab.cli) {
       const draft = promptDrafts.get(id)
-      // A real turn after a recall or command proves the previous Enter didn't leave a picker open.
-      if (session.screenActivity === 'working') draft?.commandOpensNoDialog()
       if (session.screenActivity === 'approval-needed') draft?.suppressContext()
       // A single key may answer a Linux approval without Enter. Discard those keys only for a visibly empty box.
-      if (draft?.approvalPending && session.idleCopilotPrompt === 'empty') promptDrafts.set(id, new PromptDraft())
+      if (session.idleCopilotPrompt === 'empty') draft?.clearApprovalInput()
       else if (session.screenActivity === 'idle') draft?.approvalEnded()
     }
     scheduleActivityBroadcast()
@@ -3891,6 +4137,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
   })
   session.on('activity', () => {
     if (managedTabs.get(id)?.session !== session) return
+    noteReviewActivity(id, session)
     // The detail event follows this broadcast. Drop the prior turn's tools immediately.
     tabsState = { ...tabsState, tabs: tabsState.tabs.map(tab => tab.id === id
       ? { ...tab, activity: session.activity, activityDetail: session.activity === 'working' ? tab.activityDetail ?? null : null }
@@ -4286,8 +4533,27 @@ async function wslSessionClient(profile: WorkspaceProfile, root: string | undefi
  * or selected. Nothing made here is removed again on a failure: a result that is unknown or half applied is for the
  * person to look at, not for a second change to guess about.
  */
-async function startWslWorktreeSession(event: IpcMainInvokeEvent, source: WorkspaceProfile, title: string | null, choices: NewSessionOptions): Promise<DesktopState> {
-  assertMainWindowSender(event)
+async function startWslWorktreeSession(event: IpcMainInvokeEvent, source: WorkspaceProfile, title: string | null, choices: NewSessionOptions,
+  files?: WslLaunchFiles): Promise<DesktopState> {
+  // Both are spent: the session is told its folder, and takes no other worktree choice.
+  const { worktree: _made, worktreePath, ...rest } = choices
+  return wslWorktreeSession(source, title, worktreePath === undefined ? {} : { path: worktreePath }, {
+    check: () => assertMainWindowSender(event), derive: profile => profile, options: () => ({ ...dialogChoices(rest), ...(files ? { wslFiles: files } : {}) }),
+  })
+}
+
+type SessionTabOptions = NonNullable<Parameters<typeof startSessionTab>[6]>
+
+/** `where`: an existing worktree's `path`, or the `name` and `start` commit of a new one. */
+async function wslWorktreeSession(source: WorkspaceProfile, title: string | null, where: { path?: string; name?: string; start?: string }, starter: {
+  /** Throws when whoever asked may not start this any more. */
+  check(): void
+  /** The settings this session uses, made again from the project's settings each time those are read. */
+  derive(profile: WorkspaceProfile): WorkspaceProfile
+  options(worktree: SessionWorktreeInfo): SessionTabOptions
+  onCreated?(tabId: string, session: PtySession): void
+}): Promise<DesktopState> {
+  starter.check()
   const target = source.wsl
   if (!target) throw new Error('Choose a WSL workspace.')
   /** The project as it is now: its settings may be edited while Linux works. */
@@ -4297,11 +4563,11 @@ async function startWslWorktreeSession(event: IpcMainInvokeEvent, source: Worksp
     const current = desktopConfig.profiles.find((profile) => profile.id === source.id)
     if (!current?.wsl || current.wsl.name !== target.name || wslKey(current.wsl) !== wslKey(target)) throw new Error('This WSL workspace changed. Try again.')
     assertSavedTabCapacity(current.id)
-    return current
+    return starter.derive(current)
   }
   const reason = (error: unknown): string => (error instanceof Error ? error.message : String(error)).replace(/[.\s]+$/, '')
   ready()
-  const chosen = choices.worktreePath
+  const chosen = where.path
   if (chosen !== undefined && !wslWorktreeChoice(chosen, target.root)) throw new Error(NOT_A_PROJECT_WORKTREE)
   // Held for the whole flow, like a session that is starting: the workspace cannot be removed, and an update waits.
   const release = holdStartingWorkspace(source.id)
@@ -4311,22 +4577,21 @@ async function startWslWorktreeSession(event: IpcMainInvokeEvent, source: Worksp
     let made: string | undefined
     let path: string | null
     if (chosen === undefined) {
-      const name = worktreeNameFor(title ?? source.name)
-      const answer = await wsl.forProfile(source.id).call({ op: 'worktree', name, timeoutMinutes: desktopConfig.worktreeTimeoutMinutes })
+      const name = where.name ?? worktreeNameFor(title ?? source.name)
+      const answer = await wsl.forProfile(source.id).call({ op: 'worktree', name, timeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
+        ...(where.start === undefined ? {} : { start: where.start }) })
       path = wslWorktreeFolder(answer, name, target.root)
       made = `The worktree ${name} was created${path ? ` at ${path}` : ''}, but its session did not start`
     } else path = chosen
     try {
       if (!path) throw new Error('Linux reported a folder Desktop cannot use')
-      assertMainWindowSender(event)
+      starter.check()
       // Exactly the folder that was made or chosen, and that folder is where the session runs: never one Linux names instead.
       const worktree = await confirmWslWorktree(ready(), path)
-      assertMainWindowSender(event)
+      starter.check()
       const project = ready()
       if (!worktree) throw new Error(NOT_A_PROJECT_WORKTREE)
-      // Both are spent: the session is told its folder below, and takes no other worktree choice.
-      const { worktree: _made, worktreePath: _chosen, ...rest } = choices
-      return await createSessionTab(project, 'new', null, [], null, title, { ...dialogChoices(rest), wslWorktree: worktree })
+      return await createSessionTab(project, 'new', null, [], null, title, { ...starter.options(worktree), wslWorktree: worktree }, null, null, starter.onCreated ?? null)
     } catch (error) {
       if (made === undefined) throw error
       throw new Error(`${made}: ${reason(error)}. To use it, choose it under Start in for a new session.`)
@@ -4337,18 +4602,22 @@ async function startWslWorktreeSession(event: IpcMainInvokeEvent, source: Worksp
   }
 }
 
+/** A rule's new WSL session. It is spent by this start, and no restart sees it. */
+interface RuleLaunch extends WslRuleLaunch { authorized(): boolean }
+
 /** `worktree`: the linked worktree the session runs in instead of the workspace's folder. The caller has just had Linux confirm it. */
 async function startWslTab(profile: WorkspaceProfile, request: WslSession, privateOverrides: boolean, expectedActiveProfileId?: string | null,
   worktree?: SessionWorktreeInfo, checkSwitch?: (cwd: string) => Promise<void>,
-  onCreated?: ((tabId: string, session: PtySession) => void) | null): Promise<DesktopState> {
+  onCreated?: ((tabId: string, session: PtySession) => void) | null, files?: WslLaunchFiles, rule?: RuleLaunch): Promise<DesktopState> {
   const target = profile.wsl
   if (!target) throw new Error('Choose a WSL workspace.')
   pendingSessionCreations++
   let prepared: Awaited<ReturnType<typeof prepareWslSession>>
   try {
     prepared = await prepareWslSession(wsl.forSession(profile.id, worktree?.path), request, wslDiscovery(profile.id, worktree?.path), undefined,
-      wslMeetingFor(profile, request.cli, worktree?.path), wslWorkflows(), wslToolsFor(profile), checkSwitch, observeWslSession)
+      wslMeetingFor(profile, request.cli, worktree?.path), wslWorkflows(), wslToolsFor(profile), checkSwitch, rule, observeWslSession)
     if (checkSwitch) await checkSwitch(worktree?.path ?? target.root)
+    await files?.check(worktree)
   } finally { pendingSessionCreations-- }
   if (shuttingDown()) throw new Error('The app is shutting down or updating.')
   if (expectedActiveProfileId !== undefined && desktopConfig.activeProfileId !== expectedActiveProfileId) return snapshot()
@@ -4359,7 +4628,8 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
   const previousProfileId = desktopConfig.activeProfileId
   assertSavedTabCapacity(profile.id)
   const before = selectionBeforeLaunch(profile.id)
-  tabsState = createTab(tabsState, {
+  if (rule && !rule.authorized()) throw new Error('Automatic work was paused')
+  const withTab = createTab(tabsState, {
     id, title: request.title || (cli === 'copilot' ? profile.name : sessionCliLabel(cli)),
     ...(cli !== 'copilot' ? { cli, ...(request.config ? { otherCliConfig: request.config } : {}) } : {}),
     browserProfileId: selectBrowserProfileId(undefined, tabsState.tabs.map(tab => tab.browserProfileId)),
@@ -4368,20 +4638,25 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
     launchWorktree: false, autoTitle: false, ...config,
     ...(worktree ? { wslWorktree: worktree } : {}),
   }, desktopConfig.maxSessionTabs)
+  // A rule starts in the background: the person stays in the project and tab they are using.
+  tabsState = rule ? { ...withTab, activeTabId: tabsState.activeTabId } : withTab
   managedTabs.set(id, { session })
+  if (files) sessionAttachments.set(session, files.attachments)
   onCreated?.(id, session)
   if (worktree) wslTabWorktrees.set(id, { profileId: profile.id, root: worktree.path })
   registerNewProfileTab(profile.id)
-  desktopConfig.activeProfileId = profile.id
+  if (!rule) desktopConfig.activeProfileId = profile.id
   syncWorkspaceState()
   syncTabState()
   broadcastState()
   refreshMenus()
   wireSessionEvents(id, session)
-  openDocument(id)
+  openDocument(id, !rule)
   try {
     await queueTabTransition(id, async () => {
       if (shuttingDown()) throw new Error('The app is shutting down or updating.')
+      await files?.check(worktree)
+      if (rule && !rule.authorized()) throw new Error('Automatic work was paused')
       await session.start()
       if (shuttingDown()) {
         await session.stop()
@@ -4423,8 +4698,11 @@ async function startSessionTab(
     newWorktree?: true
     /** WSL only: the linked worktree, just confirmed in Linux, that the session runs in instead of the workspace's folder. */
     wslWorktree?: SessionWorktreeInfo
+    wslFiles?: WslLaunchFiles
     /** A reviewed agent switch must still refer to the same source, folder and launch settings. */
     checkSwitch?: (cwd: string) => Promise<void>
+    /** WSL only: a rule starts this session, in the background and with its own first prompt. */
+    ruleLaunch?: RuleLaunch
     /** A fresh tab offered by workspace restoration is only wanted while this workspace is still selected. */
     expectedActiveProfileId?: string | null
     /** A review loop's session: sandboxed, in the desktop's own clone of the PR, with its own Copilot home (pr-review-launch.ts). */
@@ -4438,7 +4716,7 @@ async function startSessionTab(
   if (!sideOptions.reviewer && !connectSessionId) assertSavedTabCapacity(profile.id)
   if (profile.wsl) {
     if (sideOptions.sideChat || sideOptions.scheduledSpawn || sideOptions.authorizeAutomatic || sideOptions.reviewer ||
-      sideOptions.worktreePath || connectSessionId || attachmentPaths.length || (onCreated && !sideOptions.checkSwitch) || sessionPermissionModeOverride) {
+      sideOptions.worktreePath || connectSessionId || attachmentPaths.length || (onCreated && !sideOptions.checkSwitch && !sideOptions.ruleLaunch) || sessionPermissionModeOverride) {
       throw new Error('This session action is unavailable in a WSL workspace.')
     }
     if (shuttingDown()) throw new Error('The app is shutting down or updating.')
@@ -4450,8 +4728,9 @@ async function startSessionTab(
       resumeMode: resumeModeOverride ?? 'new', id: restoreLastSessionId,
       ...(sideOptions.checkSwitch ? { imported: true } : {}),
     }, sideOptions.privateOverrides ?? desktopConfig.browserOverrides === 'private', sideOptions.expectedActiveProfileId, sideOptions.wslWorktree,
-    sideOptions.checkSwitch, onCreated)
+    sideOptions.checkSwitch, onCreated, sideOptions.wslFiles, sideOptions.ruleLaunch)
   }
+  if (sideOptions.ruleLaunch) throw new Error('Only a WSL session starts this way.')
   if (sideOptions.wslWorktree) throw new Error('Only a WSL session runs in a Linux worktree.')
   if (sideOptions.reviewer && (sideOptions.sideChat || sideOptions.cli || sideOptions.worktreePath || connectSessionId || attachmentPaths.length)) throw new Error('A review session takes no other session options')
   if (sideOptions.sideChat) profile = sideChatProfile(profile, copilotCapabilities)
@@ -5482,6 +5761,170 @@ async function forkSideChat(tabId: string, sourceSessionId: string, title: strin
   return operation
 }
 
+interface WslLaunchFiles { attachments: SessionAttachments; check(worktree?: SessionWorktreeInfo): Promise<void> }
+
+function attachmentPrompt(tabId: string, session: PtySession) {
+  const tab = tabsState.tabs.find(item => item.id === tabId)
+  const other = tab?.cli ? otherCliInput.get(tabId) : undefined
+  const draft = tab?.cli ? other?.draft : promptDrafts.get(tabId)
+  const ready = tab?.cli ? other?.session === session && !other.trust.blocked() && session.screenActivity === 'idle'
+    : tab?.lastSessionId && session.idleCopilotPrompt && !sessionDialogMayBeOpen(tabId) && quoteTrust.get(session)?.blocked() === false
+  if (!ready || !draft || !session.acceptsInput || !session.bracketedPaste
+    || session.status !== 'running' || tab?.status !== 'running' || inputTransitionPending(tabId) || heldInput.has(tabId)
+    || automaticTurns.has(tabId) || desktopSendTurns.has(tabId) || meetingJournalTurns.has(tabId)
+    || !sessionIsFocused(tabId) || Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) < 300) {
+    throw new Error('Wait for an idle prompt with bracketed paste enabled. Close menus and put the cursor at the end of your draft.')
+  }
+  return attachmentDraft(draft, sessionOutputSequences.get(tabId))
+}
+
+const filePickers = new WeakMap<Electron.WebContents, ReturnType<typeof openAttachmentPicker>>()
+
+function openAttachmentPicker(event: IpcMainInvokeEvent, target: FileTarget) {
+  const token = randomUUID()
+  const sender = event.sender
+  const run = 'tabId' in target ? target : null
+  const created = 'profileId' in target && !run ? { id: target.profileId, title: newSessionTitle(target.title), options: newSessionOptions(target.options) } : null
+  const tab = run && terminalPullContext(event, run.tabId)?.tab
+  const session = tab ? managedTabs.get(tab.id)?.session : undefined
+  const profile = desktopConfig.profiles.find(p => p.id === (created?.id ?? tab?.workspaceProfileId))
+  const location = profile?.wsl
+  if (!profile || !location || (!created && (!tab?.wslDistro || !session || tab.tempReviewer || tab.reviewer || tab.remote || tab.sideChat))) {
+    throw new Error('Choose a WSL workspace or running session.')
+  }
+  const root = created?.options.worktreePath ?? tab?.wslWorktree?.path
+  const source = { ...location, root: root ?? location.root }
+  const attachments = session && sessionAttachments.get(session) || new SessionAttachments()
+  if (session) sessionAttachments.set(session, attachments)
+  const windows = new WindowsChoices()
+  let busy = false
+  const current = () => {
+    assertTrustedIpcSender(event)
+    const now = desktopConfig.profiles.find(item => item.id === profile.id)?.wsl
+    if (shuttingDown() || !now || now.name !== location.name || wslKey(now) !== wslKey(location)
+      || sender.isDestroyed() || filePickers.get(sender)?.token !== token) throw new Error('The WSL selection changed. Reopen Attach files.')
+    if (created) {
+      assertMainWindowSender(event)
+      if (desktopConfig.activeProfileId !== profile.id) throw new Error('Return to the selected workspace.')
+    } else if (!run || !session || run.processId === null || run.processId !== session.processId
+      || !sameSessionRecipient(run.tabId, session, run.sessionId) || !session.acceptsInput
+      || terminalPullContext(event, run.tabId)?.tab.id !== run.tabId) {
+      throw new Error('The session changed. Reopen Attach files at its prompt.')
+    }
+  }
+  const verify = async () => {
+    current()
+    const client = await wslSessionClient(profile, root, tab?.id)
+    current()
+    return client
+  }
+  const stage = async (files: FileChoice[]) => {
+    attachments.checkCapacity()
+    const input = await windows.resolve(files)
+    await verify()
+    const batch = new AttachmentBatch(source, () => {
+      if (attachments.disconnected(batch) && !shuttingDown()) broadcastState()
+    })
+    try {
+      await batch.stage(input, current)
+      await verify()
+      attachments.begin(batch)
+      if (!created) return
+      const wslFiles: WslLaunchFiles = { attachments, check: async worktree => {
+        await verify()
+        if (worktree && !root && !await confirmWslWorktree(profile, worktree.path)) throw new Error(NOT_A_PROJECT_WORKTREE)
+        await batch.verify()
+        current()
+      } }
+      // Only a completely validated batch may create a branch. Its source remains the original workspace.
+      if (created.options.worktree || root) {
+        await startWslWorktreeSession(event, profile, created.title, created.options, wslFiles)
+      } else {
+        await createSessionTab(profile, 'new', null, [], null, created.title, { ...dialogChoices(created.options), wslFiles })
+      }
+    } catch (error) {
+      if (attachments.pending === batch) attachments.discard()
+      else batch.close()
+      throw error
+    }
+  }
+  const view = () => ({
+    token, folder: source.name + ' · ' + source.root,
+    pending: attachments.pending?.pending ?? [], error: attachments.error,
+  })
+  const act = async (action: FileAction) => {
+    if (busy) throw new Error('Wait for the current attachment operation.')
+    busy = true
+    try {
+      current()
+      if (action.kind === 'cancel') {
+        filePickers.delete(sender)
+        return
+      }
+      if (action.kind === 'list') {
+        const listing = await (await verify()).call({ op: 'list', path: action.path }, current)
+        current()
+        return listing
+      }
+      const owner = BrowserWindow.fromWebContents(sender)
+      if (!owner) throw new Error('The session window closed.')
+      if (action.kind === 'windows') {
+        const picked = await dialog.showOpenDialog(owner, {
+          title: 'Select Windows files for ' + source.name, properties: ['openFile', 'multiSelections', 'noResolveAliases'],
+        })
+        current()
+        return picked.canceled ? [] : windows.choose(picked.filePaths)
+      }
+      if (action.kind === 'stage') {
+        await stage(action.files)
+        if (created) filePickers.delete(sender)
+      } else {
+        const batch = attachments.pending
+        if (!run || !session || !batch) throw new Error('Select the files again.')
+        if (action.kind === 'remove') {
+          await batch.remove(action.path)
+          if (!batch.pending.length) attachments.discard()
+        } else if (action.kind === 'insert') {
+          const inserted = await attachments.confirmInsert(batch, () => {
+            current()
+            return attachmentPrompt(run.tabId, session)
+          }, async (selected, confirmRecipient) => {
+            const answer = await dialog.showMessageBox(owner, {
+              type: 'question', title: 'Insert files', message: confirmRecipient
+                ? 'The conversation may have changed. Is the visible idle prompt in “' + tab!.title + '” the intended recipient?'
+                : 'Is the idle CLI prompt visible in “' + tab!.title + '”?',
+              detail: 'Check that no menu or approval is open. Desktop will append these paths without sending the prompt.\n\n'
+                + selected.map(file => file.label + ' → ' + file.path).join('\n'),
+              buttons: ['Cancel', 'Insert paths'], cancelId: 0, defaultId: 0, noLink: true,
+            })
+            return answer.response === 1
+          }, verify, paste => writePromptPaste(run.tabId, session, paste))
+          if (!inserted) return view()
+          filePickers.delete(sender)
+        } else throw new Error('Invalid attachment request.')
+      }
+      broadcastState()
+      return view()
+    } finally { busy = false }
+  }
+  return { token, current, view, act, get busy() { return busy } }
+}
+
+ipcMain.handle('desktop:wsl-files', (event, target: FileTarget) => {
+  assertTrustedIpcSender(event)
+  if (filePickers.get(event.sender)?.busy) throw new Error('An attachment operation is already in progress.')
+  const picker = openAttachmentPicker(event, target)
+  filePickers.set(event.sender, picker)
+  picker.current()
+  return picker.view()
+})
+ipcMain.handle('desktop:wsl-file-action', (event, token: string, action: FileAction) => {
+  assertTrustedIpcSender(event)
+  const picker = filePickers.get(event.sender)
+  if (!picker || picker.token !== token) throw new Error('Reopen Attach files.')
+  return picker.act(action)
+})
+
 async function createSessionWithAttachments(title: string | null = null, options: NewSessionOptions = {}): Promise<DesktopState> {
   if (!mainWindow) return snapshot()
   if (activeWorkspaceProfile(desktopConfig)?.wsl) throw new Error('Windows attachments are unavailable in WSL workspaces.')
@@ -5642,7 +6085,7 @@ const promptDrafts = new Map<string, PromptDraft>()
 const wslLocalConversations = new WeakMap<PtySession, object>()
 const wslReviewIntents = new WeakMap<PtySession, WslReviewIntent>()
 /**
- * Another CLI's prompt box and startup trust screen, for the skills picker only. Kept apart from `promptDrafts` so nothing
+ * Another CLI's prompt box and startup trust screen. Kept apart from `promptDrafts` so nothing
  * that acts on Copilot drafts (the Git cursor context, tasks, renames) starts acting on these tabs.
  */
 const otherCliInput = new Map<string, { session: PtySession; draft: PromptDraft; trust: TrustScreenTracker }>()
@@ -12030,7 +12473,7 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
     cli: tab.cli ?? 'copilot', title: tab.title, config: tab.otherCliConfig,
     launch: { ...profile.launch, worktree: false }, preset: tab.sessionPermissionPreset ?? profile.permissionPreset,
     resumeMode: 'auto-resume', id: previous?.lastSessionId ?? tab.lastSessionId,
-  }, wslDiscovery(profile.id, root), previous?.dimensions, wslMeetingFor(profile, tab.cli ?? 'copilot', root), wslWorkflows(), wslToolsFor(profile), undefined, observeWslSession)
+  }, wslDiscovery(profile.id, root), previous?.dimensions, wslMeetingFor(profile, tab.cli ?? 'copilot', root), wslWorkflows(), wslToolsFor(profile), undefined, undefined, observeWslSession)
   }
   // Keep a working PTY if the distribution, folder, CLI or saved conversation fails validation.
   let prepared = await prepare()
@@ -14220,6 +14663,7 @@ async function removeWorkspace(profileId: string): Promise<void> {
   })
   wsl.remove(profileId)
   removeProjectSchedules(profileId)
+  void retireReviewQueue(profileId).catch(() => {})
   lastFocusedWorkspaceTab.delete(profileId)
   if (fallbackProfileId && desktopConfig.activeProfileId === fallbackProfileId && tabsState.activeTabId === null) {
     const tab = workspaceTabToShow(fallbackProfileId)
@@ -14747,7 +15191,7 @@ function installApplicationMenu(): void {
         },
         {
           label: 'New Session with Attachments…',
-          enabled: !activeWorkspaceProfile(desktopConfig)?.wsl && !installInProgress && desktopConfig.activeProfileId !== null && regularTabCount(tabsState) < desktopConfig.maxSessionTabs,
+          enabled: !installInProgress && desktopConfig.activeProfileId !== null && regularTabCount(tabsState) < desktopConfig.maxSessionTabs,
           click: () => requestNewSession(true),
         },
         {
@@ -16208,17 +16652,19 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
     return { gitCursorContextAttached: true }
   }
   noteInput(data, sessionDialogMayBeOpen(tabId))
-  noteOtherCliInput(tabId, data)
+  noteOtherCliInput(tabId, data, Boolean(tab?.wslDistro && session?.screenActivity === 'approval-needed'))
   managedTabs.get(tabId)?.session.write(data)
   return { gitCursorContextAttached: false }
 })
 
 /** Keys for another CLI's tab, for the skills picker's view of its prompt box and trust screen. Copilot's dialog hints mean
  * nothing there. */
-function noteOtherCliInput(tabId: string, data: string): void {
+function noteOtherCliInput(tabId: string, data: string, wslApproval = false): void {
   const input = otherCliInput.get(tabId)
   if (!input || managedTabs.get(tabId)?.session !== input.session) return
-  input.draft.note(data, Date.now(), false)
+  // The approval owns its whole response, including free-form feedback and editing keys.
+  // Keep the underlying prompt intact until the CLI leaves the approval screen.
+  if (!wslApproval) input.draft.note(data, Date.now(), false)
   input.trust.noteInput(data)
 }
 
@@ -16900,14 +17346,18 @@ ipcMain.handle('desktop:automation-models', (event, cli:unknown) => {
   if (!SESSION_CLIS.includes(cli as SessionCli)) throw new Error('Unknown CLI')
   return getModelCatalog(cli as SessionCli)
 })
-ipcMain.handle('desktop:automation-configure',async(event,projectId:unknown,repository:unknown,template:unknown,names:unknown,id:unknown,delivery:unknown):Promise<void>=>{
+ipcMain.handle('desktop:automation-configure',async(event,projectId:unknown,repository:unknown,template:unknown,names:unknown,id:unknown,delivery:unknown,pullReview:unknown):Promise<void>=>{
   assertTrustedIpcSender(event)
-  if(typeof projectId!=='string'||typeof repository!=='string'||!['assigned-issue','default-ci'].includes(String(template))||!Array.isArray(names)||!names.every(n=>typeof n==='string')||(id!==undefined&&typeof id!=='string'))throw new Error('Invalid automation settings')
+  if(typeof projectId!=='string'||typeof repository!=='string'||!AUTOMATION_TEMPLATES.includes(template as AutomationTemplate)||!Array.isArray(names)||!names.every(n=>typeof n==='string')||(id!==undefined&&typeof id!=='string'))throw new Error('Invalid automation settings')
   if (delivery !== undefined) {
     if (!validDelivery(delivery) || template !== 'assigned-issue') throw new Error('Invalid issue delivery settings')
     await checkIssueDelivery(projectId, delivery)
   }
-  await openAutomations().configure(projectId,repository,template as 'assigned-issue'|'default-ci',names,id as string|undefined,delivery);broadcastState()
+  if (pullReview !== undefined) {
+    if (!validPullReview(pullReview) || template !== 'opened-pr') throw new Error('Invalid pull request review settings')
+    await checkPullReview(projectId, pullReview)
+  }
+  await openAutomations().configure(projectId,repository,template as AutomationTemplate,names,id as string|undefined,delivery,pullReview);broadcastState()
 })
 ipcMain.handle('desktop:automation-limits',(event,id:unknown,revision:unknown,version:unknown,daily:unknown,concurrency:unknown,confirmed:unknown)=>{
   assertTrustedIpcSender(event)
@@ -16930,7 +17380,7 @@ ipcMain.handle('desktop:automation-action',async(event,id:unknown,action:unknown
 })
 ipcMain.handle('desktop:automation-pause',async(event,paused:unknown,projectId:unknown):Promise<void>=>{
   assertTrustedIpcSender(event)
-  if(typeof paused!=='boolean'||(projectId!==undefined&&(typeof projectId!=='string'||!desktopConfig.profiles.some(p=>p.id===projectId&&!p.wsl))))throw new Error('Invalid pause control')
+  if(typeof paused!=='boolean'||(projectId!==undefined&&(typeof projectId!=='string'||!desktopConfig.profiles.some(p=>p.id===projectId))))throw new Error('Invalid pause control')
   const request=++automaticPauseRequest,controller=openAutomations(),project=projectId as string|undefined
   if(paused)followups?.hold(project)
   else await followups?.rebaseline(project)
@@ -19402,6 +19852,29 @@ if (!app.requestSingleInstanceLock()) {
             cliQuotaService = null
             // Desktop control's workers load koffi's native addon from app.asar.unpacked.
             if (process.platform === 'win32') {
+              // Exercise PTY shutdown under the packaged RunAsNode fuse, without a CLI install.
+              const terminal = await spawnNodePty(windowsSystemExecutable('cmd.exe'), ['/d', '/q', '/k', 'echo', 'pty-ready'], {
+                cwd: windowsSystemDirectory(), env: process.env, cols: 80, rows: 24,
+              })
+              try {
+                await new Promise<void>((resolve, reject) => {
+                  let output = ''
+                  let stopping = false
+                  const timer = setTimeout(() => reject(new Error('Packaged PTY did not stop')), 10_000)
+                  terminal.onExit(() => {
+                    clearTimeout(timer)
+                    if (stopping) resolve()
+                    else reject(new Error('Packaged PTY exited before the stop request'))
+                  })
+                  terminal.onData(data => {
+                    output += data
+                    if (!stopping && output.includes('pty-ready')) {
+                      stopping = true
+                      terminal.kill()
+                    }
+                  })
+                })
+              } finally { terminal.dispose?.() }
               // Exercise a real worker launch from app.asar without requiring a CLI installation.
               await runProbe(windowsSystemExecutable('where.exe'), ['where.exe'], {
                 cwd: windowsSystemDirectory(), env: process.env, windowsHide: true, timeout: 8_000,
@@ -19505,6 +19978,8 @@ app.on('before-quit', (event) => {
       meetingHub.dispose()
       // Open meetings are saved as they stand, for the next start to restore.
       await Promise.allSettled([commandsStopped, projectToolService?.dispose(), service?.stop(), quotaService?.stop(), meetingControl.close(), guestMcp.close(), ...meetingWrites.values(), guestSeatsWrite, desktopControl?.dispose()])
+      // After everything above, which can still use git, and inside the deadline.
+      await stopBackgroundGit()
       desktopOverlay?.dispose()
       await removeBrowserLaunch(app.getPath('userData'), launchId)
         .catch(error => writeAppLog(`Could not remove browser helpers on quit: ${String(error)}`))

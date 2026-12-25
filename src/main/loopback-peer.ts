@@ -1,9 +1,36 @@
 import { execFile } from 'node:child_process'
 import { readdir, readFile, readlink } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { promisify } from 'node:util'
-import { windowsSystemExecutable } from './resolve-copilot.js'
 
 const run = promisify(execFile)
+
+function loadTcpTable() {
+  const koffi = createRequire(import.meta.url)('koffi') as typeof import('koffi').default
+  return koffi.load('iphlpapi.dll').func('uint32_t __stdcall GetExtendedTcpTable(void *table, void *size, int order, uint32_t family, int tableClass, uint32_t reserved)')
+}
+let tcpTable: ReturnType<typeof loadTcpTable> | undefined
+
+/** Read in this process: starting netstat can take seconds on a busy or heavily scanned computer. */
+function windowsLoopbackOwner(clientPort: number, serverPort: number): number | null {
+  const query = tcpTable ??= loadTcpTable()
+  const size = Buffer.alloc(4)
+  let table = Buffer.alloc(64 * 1024)
+  for (let attempt = 0; attempt < 5; attempt++) {
+    size.writeUInt32LE(table.length)
+    const status = query(table, size, 0, 2 /* AF_INET */, 4 /* TCP_TABLE_OWNER_PID_CONNECTIONS */, 0)
+    if (status === 122 /* ERROR_INSUFFICIENT_BUFFER */) { table = Buffer.alloc(size.readUInt32LE() + 16 * 1024); continue }
+    if (status !== 0) return null
+    // MIB_TCPROW_OWNER_PID: state, local address, local port, remote address, remote port, owner. Addresses and ports are big-endian.
+    const rows = table.readUInt32LE(0)
+    for (let row = 4; row < 4 + rows * 24; row += 24) {
+      if (table.readUInt32BE(row + 4) === 0x7f000001 && table.readUInt16BE(row + 8) === clientPort
+        && table.readUInt32BE(row + 12) === 0x7f000001 && table.readUInt16BE(row + 16) === serverPort) return table.readUInt32LE(row + 20)
+    }
+    return null
+  }
+  return null
+}
 
 /** Identify the client end of an established IPv4 loopback connection among the supplied processes. */
 export async function loopbackPeerPid(clientPort: number, serverPort: number, pids: readonly number[]): Promise<number | null> {
@@ -12,11 +39,8 @@ export async function loopbackPeerPid(clientPort: number, serverPort: number, pi
   const server = `127.0.0.1:${serverPort}`
   try {
     if (process.platform === 'win32') {
-      const { stdout } = await run(windowsSystemExecutable('netstat.exe'), ['-ano', '-p', 'tcp'], { windowsHide: true, timeout: 2_000 })
-      for (const line of stdout.split(/\r?\n/)) {
-        const [protocol, local, remote, , pid] = line.trim().split(/\s+/)
-        if (protocol === 'TCP' && local === client && remote === server && pids.includes(Number(pid))) return Number(pid)
-      }
+      const pid = windowsLoopbackOwner(clientPort, serverPort)
+      if (pid !== null && pids.includes(pid)) return pid
     } else if (process.platform === 'darwin') {
       const { stdout } = await run('/usr/sbin/lsof', ['-nP', '-a', '-p', pids.join(','), `-iTCP@${server}`, '-sTCP:ESTABLISHED', '-Fpn'], { timeout: 2_000 })
       let pid = 0

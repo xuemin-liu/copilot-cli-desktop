@@ -17,13 +17,16 @@ import { GitService, type GitServiceOptions } from './git-service.js'
 import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import { linuxClis, LinuxDiscoveries, linuxSession, nativeProgram, resolveCli } from './wsl-linux-session.js'
+import { LinuxAttachments } from './wsl-linux-attachments.js'
 import { createContinuation, verifyContinuation } from './switch-destination.js'
 import { linuxLaunchPid, switchHistory } from './switch-history.js'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { isForkSessionId } from './copilot-rpc.js'
 import { createLinuxWorktree, linuxWorktrees, sessionWorktreeCheck } from './wsl-linux-worktree.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
-import { importPersonalSkills, installWslSkills } from './wsl-skills.js'
+import { rulePreflight } from './wsl-rule-preflight.js'
+import { readRuleWorktree } from './rule-checkout.js'
+import { importPersonalSkills, installedGuideHash, installWslSkills } from './wsl-skills.js'
 import { readReviewRepo, reviewProblem } from './wsl-review-repo.js'
 import { LinuxReviewSeat, linuxReviewPin } from './wsl-linux-review.js'
 import { folderChanges } from './meeting-folder-changes.js'
@@ -35,7 +38,9 @@ const root = process.argv[3]!
 const picker = profileId === 'picker'
 const isRelay = profileId === 'meeting' || profileId === 'tools'
 const reviewer = profileId === 'reviewer'
-if (process.platform !== 'linux' || (!picker && !isRelay && !reviewer && !/^[0-9a-f]{16}$/.test(profileId)) || !validLinuxRoot(root)) {
+const attachments = profileId === 'attachments' ? new LinuxAttachments() : null
+let transferring: Promise<unknown> | undefined
+if (process.platform !== 'linux' || (!picker && !isRelay && !reviewer && !attachments && !/^[0-9a-f]{16}$/.test(profileId)) || !validLinuxRoot(root)) {
   throw new Error('Invalid Linux workspace.')
 }
 
@@ -199,6 +204,22 @@ let closingSeat = false
 let opening: Promise<string> | undefined
 
 async function handle(request: WslRequest): Promise<unknown> {
+  if (attachments) {
+    if (transferring || stopping) throw new Error('The attachment transfer is busy.')
+    transferring = (async () => {
+      if (request.op === 'attachment-stage') {
+        await verifyRoot()
+        return attachments.stage(root, request.id, request.files)
+      }
+      if (request.op === 'attachment-check') return attachments.verify()
+      if (request.op === 'attachment-remove') {
+        await attachments.remove(request.key)
+        return null
+      }
+      throw new Error('Invalid attachment operation.')
+    })()
+    try { return await transferring } finally { transferring = undefined }
+  }
   if (reviewer) {
     if (request.op === 'reviewer-close') {
       closingSeat = true
@@ -298,6 +319,16 @@ async function handle(request: WslRequest): Promise<unknown> {
       const runtime = await gitRuntime()
       return createLinuxWorktree(root, request, runtime && { supported: runtime.executable.supported, runner: runtime.runner }, trustStore)
     }
+    case 'rule-worktree': {
+      const runtime = await gitRuntime()
+      if (!runtime) throw new Error('Install Git in this WSL distribution.')
+      const found = await readRuleWorktree(root, runtime.runner, trustStore, true)
+      return { ...found, guide: await installedGuideHash(request.cli, 'review-pr') }
+    }
+    case 'rule-preflight': return rulePreflight(root, request, { trust: trustStore, git: async () => {
+      const runtime = await gitRuntime()
+      return runtime && { supported: runtime.executable.supported, runner: runtime.runner }
+    } })
     case 'worktrees': return linuxWorktrees(root, request.path)
     case 'discovery': return discoveries.run(root, request)
     case 'list': return listWorkspaceFolder(root, request.path)
@@ -321,6 +352,8 @@ let stopping = false
 async function stop(): Promise<void> {
   if (stopping) return
   stopping = true
+  await transferring?.catch(() => {})
+  await attachments?.close().catch(() => {})
   await opening?.catch(() => {})
   await relay?.close().catch(() => {})
   for (const done of approvals.values()) done(null)

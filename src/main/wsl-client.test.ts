@@ -64,6 +64,19 @@ async function start(profile = 'picker', meeting?: WslRelayEndpoint, discard?: W
   return { ...fixture, result }
 }
 
+test('attachment channel outlives workspace idle expiry and ends its worker on close', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, child } = createFixture('attachments')
+  const opening = client.open()
+  await Promise.resolve()
+  child.stdout.write(Buffer.concat([compatible, ready]))
+  await opening
+  t.mock.timers.tick(60_000)
+  assert.equal(client.closed, false)
+  client.close()
+  assert.equal(child.stdin.writableEnded, true)
+})
+
 test('a request joining workspace startup keeps the channel alive until it settles, then idle cleanup resumes', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { client, child } = createFixture('0123456789abcdef')

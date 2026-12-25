@@ -368,7 +368,7 @@ export function Sidebar({
   // The header keeps only Search, Add workspace and this menu, so new actions belong here and can never push it wider.
   const noProject = activeProfileId === null || !!activeProfile?.wsl || !canOpenTab
   const moreActions: HeaderAction[] = [
-    { label: 'New session with attachments', icon: '＋⃞', disabled: noProject, run: onCreateTabWithAttachments },
+    { label: 'New session with attachments', icon: '＋⃞', disabled: activeProfile?.wsl ? !canOpenWslTab : noProject, run: onCreateTabWithAttachments },
     { label: 'Fan out into sessions', icon: '⫶', title: 'Start the same task in several sessions, each in its own worktree', disabled: noProject, run: onFanOut },
     { label: 'Resume a session', icon: '☰', title: 'Resume a Copilot session', disabled: noProject, run: onResumePicker },
     ...(onOpenRecent ? [{ label: 'Recent open sessions', icon: '↹', title: 'Recent open sessions (Ctrl+Tab)', run: () => onOpenRecent(moreButton.current) }] : []),
@@ -678,13 +678,15 @@ export function Sidebar({
         ))}
       </div>, document.body)}
 
-      <NeedsYou items={workflowAttention(tabs, meetings, workflowTasks,workflowFollowups,workflowDeliveries,workflowPrPosts,Date.now(),{keepGoing,schedules})} compact={collapsed} onExpand={onToggleCollapsed} onActivate={onActivateTab} />
-      {!collapsed && <WorkflowTasks tasks={workflowTasks} tabs={tabs} warnings={taskWarnings} notice={workflowNotice ?? null} followups={workflowFollowups} prPosts={workflowPrPosts} defaults={workflowFollowupDefaults} error={workflowError ?? workflowFollowupError ?? workflowPrPostsError ?? null}
-        profiles={profiles.filter(p => !p.wsl)} activeProfileId={activeProfileId} tieredReviewDefault={tieredReviewDefault} tieredReviews={tieredReviews} />}
-      {!collapsed && <ProjectSchedules rows={projectSchedules} profiles={profiles} activeProfileId={activeProfileId}
-        paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={projectScheduleError} />}
-      {!collapsed && <WorkflowAutomations installedCliVersion={installedCliVersion} profiles={profiles.filter(p => !p.wsl && !p.general)} rules={workflowAutomation.rules} previews={workflowAutomation.previews} paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={workflowAutomationError??null} />}
-      {!collapsed && <DeliveryQueue deliveries={workflowDeliveries} error={workflowDeliveryError ?? null} />}
+      <div className="sidebar-workflows">
+        <NeedsYou items={workflowAttention(tabs, meetings, workflowTasks,workflowFollowups,workflowDeliveries,workflowPrPosts,Date.now(),{keepGoing,schedules})} compact={collapsed} onExpand={onToggleCollapsed} onActivate={onActivateTab} />
+        {!collapsed && <WorkflowTasks tasks={workflowTasks} tabs={tabs} warnings={taskWarnings} notice={workflowNotice ?? null} followups={workflowFollowups} prPosts={workflowPrPosts} defaults={workflowFollowupDefaults} error={workflowError ?? workflowFollowupError ?? workflowPrPostsError ?? null}
+          profiles={profiles.filter(p => !p.wsl)} activeProfileId={activeProfileId} tieredReviewDefault={tieredReviewDefault} tieredReviews={tieredReviews} />}
+        {!collapsed && <ProjectSchedules rows={projectSchedules} profiles={profiles} activeProfileId={activeProfileId}
+          paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={projectScheduleError} />}
+        {!collapsed && <WorkflowAutomations installedCliVersion={installedCliVersion} profiles={profiles.filter(p => !p.general)} rules={workflowAutomation.rules} previews={workflowAutomation.previews} paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={workflowAutomationError??null} />}
+        {!collapsed && <DeliveryQueue deliveries={workflowDeliveries} error={workflowDeliveryError ?? null} />}
+      </div>
       {searchOpen && (
         <input
           className="sidebar-search"

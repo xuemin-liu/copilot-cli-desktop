@@ -143,6 +143,8 @@ export interface CopilotDesktopBridge {
   createTab(resumeMode?: ResumeMode | null, profileId?: string, title?: string | null, options?: NewSessionOptions | null): Promise<DesktopState>
   forkSideChat(tabId: string, sourceSessionId: string, title: string): Promise<DesktopState>
   createTabWithAttachments(title?: string | null, options?: NewSessionOptions | null): Promise<DesktopState>
+  wslFiles(target: import('../main/wsl-attachments.js').FileTarget): Promise<import('../main/wsl-attachments.js').FilePicker>
+  wslFileAction(token: string, action: import('../main/wsl-attachments.js').FileAction): Promise<unknown>
   /** The project's existing linked worktrees a new session can start in, read from the filesystem. */
   listSessionWorktrees(profileId: string): Promise<SessionWorktreeInfo[]>
   /** The CLIs a new session tab can run, and whether each was found on this computer. */
@@ -235,7 +237,7 @@ export interface CopilotDesktopBridge {
     payload?: string,
   ): Promise<DesktopState>
   automationModels(cli: SessionCli): Promise<CliModelOption[]>
-  configureAutomation(projectId:string,repository:string,template:'assigned-issue'|'default-ci',actors:string[],id?:string,delivery?:import('../main/automation-delivery.js').IssueDelivery):Promise<void>
+  configureAutomation(projectId:string,repository:string,template:import('../main/workflow-automation-source.js').AutomationTemplate,actors:string[],id?:string,delivery?:import('../main/automation-delivery.js').IssueDelivery,pullReview?:import('../main/automation-delivery.js').PullReview):Promise<void>
   setAutomationLimits(id:string,revision:string,version:string,daily:number|null,concurrency:number,confirmed:boolean):Promise<void>
   automationAction(id:string,action:'off'|'preview'|'automatic'|'start'|'delete',revision?:string,version?:string,confirmed?:boolean):Promise<void>
   pauseAutomatic(paused:boolean,projectId?:string):Promise<void>

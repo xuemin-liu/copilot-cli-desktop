@@ -64,7 +64,7 @@ test('collapsed sidebar exposes the Projects flyout trigger, named session navig
   assert.doesNotMatch(markup, /workspace-sessions-flat/)
 })
 
-test('automation offers local projects only, even with a WSL workspace first and active', () => {
+test('automation offers local and WSL projects and selects a local one first, even with a WSL workspace first and active', () => {
   const defaults = { permissionPreset: 'default', defaultResumeMode: 'new', launch: DEFAULT_SESSION_LAUNCH_CONFIG } as const
   const local: WorkspaceProfile = { ...defaults, tabs: [], id: 'one', name: 'Local', path: 'D:/one' }
   const guest: WorkspaceProfile = { ...defaults, tabs: [], id: 'two', name: 'Linux', path: null,
@@ -74,8 +74,8 @@ test('automation offers local projects only, even with a WSL workspace first and
     permissionWarning: null, remote: false, lastSessionId: null, lastActivityAt: 1 }
   const form = renderAccess([guest, local], tab).match(/<details class="workflow-automations".*?<\/details>/s)?.[0]
   assert.ok(form)
-  assert.match(form, /<option value="one"[^>]*>Local<\/option>/)
-  assert.doesNotMatch(form, /<option value="two"/)
+  assert.match(form, /<option value="one" selected="">Local<\/option>/)
+  assert.match(form, /<option value="two">Linux \(WSL\)<\/option>/)
 })
 
 test('sidebar distinguishes an open process, active work, idle, and approval', () => {
