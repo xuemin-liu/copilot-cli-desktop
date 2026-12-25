@@ -1519,7 +1519,6 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       const output = readableOutput(result.output).trimEnd()
       if (kind === 'worktree' && result.reason !== 'cancelled') setBranchReload(count => count + 1)
       if (result.ok) {
-        if (kind === 'fetch' || kind === 'pull' || kind === 'push') setBranchReload(count => count + 1)
         updateFeedback(owner.id, { area, notice: result.message, warning: result.warning, output })
         // The draft that was committed belongs to the repository that committed it, whichever one is on screen now.
         if (kind === 'commit') {
@@ -1547,7 +1546,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     }).finally(() => {
       operationRepo.current = null
       setOperation(null)
-      if (kind === 'branch') setBranchReload(count => count + 1)
+      // A pull can update tracking refs even when it cannot fast-forward.
+      if (kind === 'branch' || kind === 'fetch' || kind === 'pull' || kind === 'push') setBranchReload(count => count + 1)
     })
   }
 
@@ -1560,10 +1560,11 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       { indexMove: { paths: entries.map(entry => entry.path), staged: kind === 'stage' } })
   }
 
-  // A pull or push is for the branch, at the commit, that was on screen when the person clicked; if it has changed since, main refuses.
+  // Keep a publish confirmation tied to the original local-only branch.
   const sync = (kind: GitSyncKind, publishTo: string | null = null, seen?: { branch: string; headOid: string }): void => {
     if (!repo) return
-    const expected = kind === 'fetch' ? null : seen ?? (repo.branch !== null && repo.headOid !== null ? { branch: repo.branch, headOid: repo.headOid } : null)
+    const expected = kind === 'fetch' ? null : seen ? { branch: seen.branch, headOid: seen.headOid, upstream: null }
+      : repo.branch !== null && repo.headOid !== null ? { branch: repo.branch, headOid: repo.headOid, upstream: repo.upstream } : null
     if (kind !== 'fetch' && expected === null) return
     runWrite(kind, { id: repo.id, key: repo.relativePath }, () => window.copilotDesktop.gitSync(profileId, repo.id, kind, publishTo, expected), { seen: expected })
   }

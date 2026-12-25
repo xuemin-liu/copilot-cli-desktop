@@ -76,7 +76,12 @@ test('Linux Git panel sync, publish, amend and switch against a disposable bare 
     return result.status
   }
   const branch = (name: string, action = 'switch') => write('branch', action, name, expected())
-  const sync = (action: string, publish: string | null = null) => write('sync', action, publish, action === 'fetch' ? null : expected())
+  const sync = (action: string, publish: string | null = null) => {
+    if (action === 'fetch') return write('sync', action, null, null)
+    const seen = expected()
+    const upstream = git(root, 'for-each-ref', '--format=%(upstream:short)', 'refs/heads/' + seen.branch) || null
+    return write('sync', action, publish, { ...seen, upstream })
+  }
   const before = expected()
   const created = await success(branch('topic', 'create'))
   assert.equal(created.summary.branch, 'topic')
@@ -90,10 +95,12 @@ test('Linux Git panel sync, publish, amend and switch against a disposable bare 
   const other = join(home, 'other.git')
   git(home, 'init', '--bare', '-b', 'main', other)
   git(root, 'remote', 'add', 'other', other)
+  const unpublished = { ...expected(), upstream: null }
   assert.equal((await sync('push')).reason, 'needs-upstream')
   git(root, 'config', 'branch.topic.remote', 'other')
   git(root, 'config', 'branch.topic.merge', 'refs/heads/topic')
-  await assert.rejects(sync('push', 'origin'), /gained an upstream/)
+  await assert.rejects(write('sync', 'push', null, unpublished), /upstream changed/)
+  await assert.rejects(write('sync', 'push', 'origin', unpublished), /upstream changed/)
   for (const destination of [remote, other]) assert.equal(git(destination, 'branch', '--list', 'topic'), '')
   git(root, 'branch', '--unset-upstream')
   assert.equal((await sync('push')).reason, 'needs-upstream')
@@ -120,6 +127,12 @@ test('Linux Git panel sync, publish, amend and switch against a disposable bare 
   const amended = await success(write('amend', 'edited', local.generation, null, expected()))
   assert.equal(amended.unstaged.length, 1)
   assert.equal(git(root, 'log', '-1', '--format=%s'), 'edited')
+  const tracked = { ...expected(), upstream: 'origin/topic' }
+  git(root, 'config', 'branch.topic.remote', 'other')
+  await assert.rejects(write('sync', 'push', null, tracked), /upstream changed/)
+  assert.equal(git(other, 'branch', '--list', 'topic'), '')
+  assert.equal(git(remote, 'rev-parse', 'topic'), unpublished.headOid)
+  git(root, 'config', 'branch.topic.remote', 'origin')
   assert.equal((await success(sync('push'))).summary.ahead, 0)
   assert.equal(git(remote, 'rev-parse', 'topic'), expected().headOid)
   assert.equal((await branch('main')).ok, false)
@@ -177,4 +190,24 @@ test('Linux Git panel sync, publish, amend and switch against a disposable bare 
   assert.deepEqual(conflict.conflicted.map(item => item.path), ['file'])
   await client.git(7, 'close', [profile])
   client.close()
+
+  // The fetch refspec only covers main. Publishing another branch sets remote/merge but leaves its upstream unresolved.
+  const single = join(home, 'single')
+  git(home, 'clone', '--single-branch', '--branch', 'main', remote, single)
+  git(single, 'switch', '-c', 'narrow')
+  const narrow = new LinuxClient(profile, { ...client.target, root: single }, { trust: new GitTrustStore(join(home, 'single-trust.json')) })
+  t.after(() => narrow.close())
+  const view = await narrow.git(7, 'open', [profile]) as GitProjectView
+  const repo = view.repos.find(item => item.folder === single)
+  assert.ok(repo)
+  for (const message of ['first', 'second']) {
+    git(single, 'commit', '--allow-empty', '-m', message)
+    const seen = { branch: 'narrow', headOid: git(single, 'rev-parse', 'HEAD'), upstream: null }
+    const publish = (to: string | null): Promise<GitOperationResult> =>
+      narrow.git(7, 'sync', [profile, repo.id, 'push', to, seen]) as Promise<GitOperationResult>
+    assert.equal((await publish(null)).reason, 'needs-upstream')
+    assert.equal((await success(publish('origin'))).summary.upstream, null)
+    assert.equal(git(remote, 'rev-parse', 'narrow'), seen.headOid)
+  }
+  await narrow.git(7, 'close', [profile])
 })

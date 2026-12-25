@@ -226,15 +226,19 @@ test('cancel takes only a workspace and a repository, and the write channels are
 })
 
 const OID = 'a'.repeat(40)
-const SEEN = { branch: 'main', headOid: OID }
+const SEEN = { branch: 'main', headOid: OID, upstream: 'origin/main' }
 
 test('sync accepts only the three operations, a remote only for a push, and the branch a pull or push was asked for', () => {
   const { call, sender, calls } = setup()
   call('desktop:git-sync', sender(), PROFILE, 'repo-1', 'fetch', null, null)
   call('desktop:git-sync', sender(), PROFILE, 'repo-1', 'pull', null, SEEN)
   call('desktop:git-sync', sender(), PROFILE, 'repo-1', 'push', null, SEEN)
-  call('desktop:git-sync', sender(), PROFILE, 'repo-1', 'push', 'origin', { branch: 'feature/x', headOid: 'b'.repeat(64) })
-  assert.deepEqual(calls, [['fetch', 1, PROFILE, 'repo-1'], ['pull', 1, PROFILE, 'repo-1', SEEN], ['push', 1, PROFILE, 'repo-1', null, SEEN], ['push', 1, PROFILE, 'repo-1', 'origin', { branch: 'feature/x', headOid: 'b'.repeat(64) }]])
+  const local = { branch: 'feature/x', headOid: 'b'.repeat(64), upstream: null }
+  call('desktop:git-sync', sender(), PROFILE, 'repo-1', 'push', 'origin', local)
+  assert.deepEqual(calls, [['fetch', 1, PROFILE, 'repo-1'], ['pull', 1, PROFILE, 'repo-1', SEEN], ['push', 1, PROFILE, 'repo-1', null, SEEN], ['push', 1, PROFILE, 'repo-1', 'origin', local]])
+  for (const upstream of [undefined, 1, '', 'a\nb', 'x'.repeat(4_097)]) {
+    assert.throws(() => call('desktop:git-sync', sender(), PROFILE, 'repo-1', 'push', null, { ...SEEN, upstream }), /Invalid upstream/)
+  }
   calls.length = 0
   for (const bad of ['force-push', 'clone', '', 5, null, undefined]) {
     assert.throws(() => call('desktop:git-sync', sender(), PROFILE, 'repo-1', bad, null, SEEN), /Invalid operation/, String(bad))

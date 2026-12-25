@@ -225,11 +225,11 @@ export function isIndexLockFailure(result: GitRunResult): boolean {
   return result.exitCode !== 0 && result.stderr.includes('index.lock') && /File exists|another git process/i.test(result.stderr)
 }
 
-/** What git and its hooks printed, redacted and cut to the last few thousand characters. */
-/** The branch, and the commit on it, that a pull or push was asked for. */
+/** The branch, commit and upstream shown when a pull or push was requested. */
 export interface ExpectedBranch {
   branch: string
   headOid: string
+  upstream: string | null
 }
 
 /** What a branch change was asked from: the current branch (null while detached) and its commit. */
@@ -238,6 +238,7 @@ export interface ExpectedHead {
   headOid: string
 }
 
+/** What git and its hooks printed, redacted and cut to the last few thousand characters. */
 function tailOutput(result: GitRunResult): string {
   const text = redactDiagnosticText(`${result.stdout.toString('utf8')}${result.stderr}`).replace(/\r\n/g, '\n').trim()
   return text.length > 4_000 ? `…${text.slice(-3_999)}` : text
@@ -1115,14 +1116,15 @@ export class GitService {
         if (!expected || expected.branch !== branch.head || expected.headOid !== branch.oid) {
           throw new GitStaleError('The branch changed since you last looked. Check it, then try again.')
         }
+        // Publish starts with a read-only request for remotes. A new upstream must never turn that click into a push.
+        // Single-branch clones can have remote/merge settings with no tracking ref, so compare the displayed upstream.
+        if (expected.upstream !== branch.upstream || (publishTo !== null && branch.upstream !== null)) {
+          throw new GitStaleError('The upstream changed since you last looked. Check it, then try again.')
+        }
       }
       const head = branch.head ?? ''
       const upstreamRemote = onBranch ? await read(configGetArgs(`branch.${head}.remote`)) : null
       const upstreamMerge = onBranch ? await read(configGetArgs(`branch.${head}.merge`)) : null
-      // A publish confirmation names one remote. Never reinterpret it as a push to a new upstream.
-      if (publishTo !== null && (branch.upstream !== null || (upstreamRemote && upstreamMerge))) {
-        throw new GitStaleError('The branch gained an upstream while you were deciding. Nothing was pushed. Check the upstream and try again.')
-      }
 
       let remote: string | null
       let remoteBranch = head
@@ -1141,6 +1143,10 @@ export class GitService {
           return refused('failed', `This branch tracks "${remoteBranch}" on ${remote}, a differently named branch. Push from a terminal, where you can see exactly what goes where.`)
         }
         if (operation === 'push') {
+          // Config was read separately from status. Only push if the actual destination matches the displayed tracking name.
+          if (branch.upstream !== `${remote}/${remoteBranch}`) {
+            return refused('failed', 'The push destination does not match the upstream shown. Check the tracking settings or push from a terminal.')
+          }
           // `git push` sends a branch to its push remote, which these two settings can make a different remote from the one
           // it pulls from (a fork). Pushing to the upstream here would send the commit somewhere a terminal would not.
           const branchPushRemote = await read(configGetArgs(`branch.${head}.pushRemote`))

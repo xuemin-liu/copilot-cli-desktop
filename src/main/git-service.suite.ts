@@ -991,7 +991,7 @@ shardedTest('while a session asked to resolve a pull works on the repository, th
   assert.deepEqual([refused.ok, refused.reason], [false, 'agent-working'])
   assert.match(refused.message, /Copilot is working on this repository in "Fix login"/)
   assert.equal((await status()).staged.length, 0, 'nothing was staged')
-  const pulled = await h.service.pull(SUBSCRIBER, PROFILE, repoId, { branch: 'main', headOid: before.summary.headOid! })
+  const pulled = await h.service.pull(SUBSCRIBER, PROFILE, repoId, { branch: 'main', headOid: before.summary.headOid!, upstream: before.summary.upstream })
   assert.equal(pulled.reason, 'agent-working')
   assert.ok(asked.length > 0 && asked.every(folder => folder === before.summary.folder), 'asked about this repository\'s folder')
   working = false
@@ -1702,11 +1702,15 @@ function colleaguePushes(f: GitFixture, name: string, text: string): void {
   f.plain(other, 'add', '.'); f.plain(other, 'commit', '-q', '-m', `add ${name}`); f.plain(other, 'push', '-q', 'origin', 'HEAD')
 }
 
-/** The branch and commit a person looking at the panel right now would be acting on. */
-const seen = (h: Harness): { branch: string; headOid: string } => ({
-  branch: h.fixture.plain(h.project, 'branch', '--show-current').trim(),
-  headOid: h.fixture.plain(h.project, 'rev-parse', 'HEAD').trim(),
-})
+/** The branch, commit and upstream a person looking at the panel right now would be acting on. */
+const seen = (h: Harness) => {
+  const branch = h.fixture.plain(h.project, 'branch', '--show-current').trim()
+  return {
+    branch,
+    headOid: h.fixture.plain(h.project, 'rev-parse', 'HEAD').trim(),
+    upstream: branch && h.fixture.plain(h.project, 'for-each-ref', '--format=%(upstream:short)', `refs/heads/${branch}`).trim() || null,
+  }
+}
 
 const remoteHead = (h: Harness, branch = 'main'): string => h.fixture.plain(join(h.fixture.root, 'remote.git'), 'rev-parse', `refs/heads/${branch}`).trim()
 const localHead = (h: Harness): string => h.fixture.plain(h.project, 'rev-parse', 'HEAD').trim()
@@ -2080,6 +2084,21 @@ shardedTest('a commit made while a pull fetches also stops the merge, and the me
   assert.ok(merge, fresh.message)
   assert.equal(merge.args.at(-1), 'refs/remotes/origin/main')
   assert.equal(merge.args.includes('@{upstream}'), false)
+})
+
+shardedTest('a push refuses a different remote selected between status and the config read', { skip }, async (t) => {
+  const h = await withOrigin(t, (f, project) => {
+    f.plain(f.root, 'init', '-q', '--bare', 'fork.git')
+    f.plain(project, 'remote', 'add', 'fork', join(f.root, 'fork.git'))
+    f.plain(project, 'commit', '-q', '--allow-empty', '-m', 'local')
+  })
+  const { repoId } = await open(h)
+  const confirmed = seen(h)
+  h.afterCommand(options => options.args[0] === 'remote', () => h.fixture.plain(h.project, 'config', 'branch.main.remote', 'fork'))
+  const result = await h.service.push(SUBSCRIBER, PROFILE, repoId, null, confirmed)
+  assert.equal(result.ok, false)
+  assert.match(result.message, /destination/)
+  assert.equal(h.calls.includes('push'), false)
 })
 
 shardedTest('a push sends the commit that was confirmed, not one added to the branch afterwards', { skip }, async (t) => {
