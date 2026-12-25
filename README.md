@@ -1248,6 +1248,9 @@ To test file copying after `pnpm build`, run `node scripts/wsl-file-clipboard-ch
 Windows with a test distribution that has Linux Node.js 24 or later. The check creates a private folder under
 `/tmp`, opens an isolated Desktop window and replaces the Windows clipboard with synthetic test data.
 
+To test the browser and terminal connection of Codex, Claude Code and Antigravity, run
+`node scripts/wsl-cli-tools-check.mjs <distribution>` the same way. It uses the installed Codex and sends no prompt to any model.
+
 ### WSL session toolbar
 
 Select **WSL · distribution** in the session header to see which controls are available for your CLI and window.
@@ -1268,7 +1271,11 @@ The following controls are unavailable in WSL. To use them, start a compatible C
 | Monitor | Opens **Desktop control** for Copilot CLI when allowed in Settings. |
 | **⟳** | Opens **Keep going and scheduled prompts** for Copilot CLI. |
 | Overlapping speech bubbles | Opens **Fork into side chat** for Copilot CLI, Claude Code or Codex in the main window. |
-| **Allow terminal** | Gives an eligible Codex session access to its local terminals. **Terminal off** in WSL refers to this access. You can still open a WSL terminal yourself. |
+
+Copilot, Codex, Claude Code and Antigravity can inspect the page in **Browser**, run UI tests and read recordings you add to the prompt.
+**Allow terminal** lets an eligible Codex session use its own WSL terminals. Claude Code and Antigravity need Desktop
+**Allow all** for that. See which launches qualify for [browser](docs/browser-debug.md#native-wsl-workspaces) and
+[terminal](docs/workspace-terminals.md#native-wsl-workspaces) access.
 
 ### Joining meetings from WSL
 

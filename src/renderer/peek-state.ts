@@ -101,7 +101,7 @@ export function resolveToolPanelPromptTarget(input: {
   sessions: readonly DesktopSessionTab[]
   visibleMain: DesktopSessionTab | null
   poppedOutTabIds?: readonly string[] | undefined
-  /** Only the docked Git panel accepts a Linux destination. */
+  /** Only the docked Git and Browser panels accept a Linux destination, for text. */
   wslDistro?: string | undefined
 }): DesktopSessionTab | undefined {
   if (input.activeProfileId !== input.projectProfileId) return undefined

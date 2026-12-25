@@ -241,7 +241,8 @@ async function handle(request: WslRequest): Promise<unknown> {
       : new LinuxSessionRelay(root, request.sessionId, send, request.cli)
     relay = helper
     opening = verifyRoot().then(() => helper.open())
-    return opening
+    const dir = await opening
+    return request.op === 'meeting' ? dir : { dir, ...(helper.codexNode ? { node: helper.codexNode } : {}) }
   }
   if (picker && request.op === 'browse') return browse(request.path)
   if (picker || request.op === 'browse') throw new Error('The WSL folder picker cannot access project tools.')

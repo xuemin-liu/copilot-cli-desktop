@@ -54,8 +54,12 @@ function CertificateWarning({ warning, popup, banner, answer }: { warning: Brows
   </section>
 }
 
+const SCREENSHOT_IN_WSL = 'Screenshots cannot be attached to a WSL session. Ask the CLI to take one with its browser helper.'
+
 export function deliverBrowserPrompt(options: {
   independent: boolean
+  /** A WSL session cannot read the Windows clipboard, so an image never reaches its prompt. */
+  textOnly?: boolean
   currentTarget: string | null
   tabId: string
   detail: { text: string } | { image: true }
@@ -66,6 +70,7 @@ export function deliverBrowserPrompt(options: {
   if (options.independent && !options.currentTarget) {
     return { ok: false, error: 'Open or resume a session in this window to attach browser context.' }
   }
+  if (options.textOnly && 'image' in options.detail) return { ok: false, error: SCREENSHOT_IN_WSL }
   const destination = options.independent ? options.currentTarget! : options.tabId
   const delivered = 'image' in options.detail
     ? (options.attachImage ?? attachClipboardImage)(destination)
@@ -77,10 +82,10 @@ export function deliverBrowserPrompt(options: {
 }
 
 export function BrowserPanel({
-  tabId, obscured, active, unloaded = false, sessionTitle = 'Browser', independent = false, promptTargetId = null, dock,
+  tabId, obscured, active, unloaded = false, sessionTitle = 'Browser', independent = false, promptTargetId = null, promptTextOnly = false, dock,
 }: {
   tabId: string; obscured: boolean; active: boolean; unloaded?: boolean; sessionTitle?: string; independent?: boolean
-  promptTargetId?: string | null; dock?: { openInWindow: () => void; settings: JSX.Element }
+  promptTargetId?: string | null; promptTextOnly?: boolean; dock?: { openInWindow: () => void; settings: JSX.Element }
 }): JSX.Element {
   const [state, setState] = useState(EMPTY_BROWSER)
   const [addressDraft, setAddressDraft] = useState<string | null>(null)
@@ -238,6 +243,7 @@ export function BrowserPanel({
   const toPrompt = (detail: { text: string } | { image: true }, done: string): boolean => {
     const outcome = deliverBrowserPrompt({
       independent: Boolean(independent),
+      textOnly: promptTextOnly,
       currentTarget: promptDestination.current ?? null,
       tabId,
       detail,
@@ -367,8 +373,8 @@ export function BrowserPanel({
         <RecordButton tabId={tabId} recording={state.recording} options={recordingOptions} setOptions={setRecordingOptions}
           disabled={!state.url || !showingPage || picking || Boolean(state.testing?.running)} onError={setError}
           onStarted={() => { closeControls(); setNotice(null); refreshRecording() }} />
-        <button type="button" className="browser-pick" title="Attach a screenshot of the page to the prompt (form fields, credentials, frames and canvases are masked)" aria-label="Attach screenshot to the prompt"
-          disabled={!state.url || !showingPage || capturing} onClick={addScreenshot}><ScreenshotIcon /> Attach screenshot</button>
+        <button type="button" className="browser-pick" title={promptTextOnly ? SCREENSHOT_IN_WSL : 'Attach a screenshot of the page to the prompt (form fields, credentials, frames and canvases are masked)'} aria-label="Attach screenshot to the prompt"
+          disabled={promptTextOnly || !state.url || !showingPage || capturing} onClick={addScreenshot}><ScreenshotIcon /> Attach screenshot</button>
         <button type="button" className="browser-pick" title="Add this page's console errors and failed requests to the prompt" aria-label="Add console errors to the prompt"
           disabled={!state.url} onClick={() => { closeControls(); addConsole() }}><ConsoleErrorsIcon /> Add console errors</button>
         <button type="button" className="browser-zoom" aria-label={`Browser zoom ${Math.round(state.zoomFactor * 100)}%, select to reset`} title="Page zoom: Ctrl+= zooms in, Ctrl+- zooms out, Ctrl+0 or this button resets"

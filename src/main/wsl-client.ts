@@ -119,6 +119,14 @@ export interface WslRelayEndpoint {
   close(): void
 }
 
+/** The browser and terminal relay of one launch. */
+export interface WslToolsEndpoint extends WslRelayEndpoint {
+  /** Whether this launch gets the terminal helper. Every request is still checked on its own. */
+  terminal: boolean
+  /** Told once whether this launch's Codex took the MCP server. */
+  codexTools(ready: boolean): void
+}
+
 interface ClientOptions {
   discard?: WslDiscardHost
   trust?: GitTrustStore

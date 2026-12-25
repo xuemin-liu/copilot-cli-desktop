@@ -74,21 +74,41 @@ from revision `3de4e4a`, plus its SSH/tunnel managers, service handlers, dialogs
 The imported source, original tests, history notes and explicit adapter patch are
 tracked in [vendor/myterminal](../vendor/myterminal/UPSTREAM.md).
 
-## Copilot in a native WSL workspace
+## Native WSL workspaces
 
-Open a **WSL terminal** in a Copilot session with shell access. Try asking “Run `ls -A` in my
+A CLI in a WSL workspace can use the WSL terminals and splits of its own session, in its own distribution:
+
+| CLI | Terminal access |
+| --- | --- |
+| Copilot | Any launch except read-only |
+| Codex | Desktop **Allow all**, or **Allow terminal** in the session header, which asks for confirmation. Excludes a read-only sandbox. |
+| Claude Code | Desktop **Allow all** only |
+| Antigravity | Desktop **Allow all** only |
+
+Remote sessions, side chats and reviewers never get access. Shared workspace terminals, other sessions’ panes, other
+distributions, SSH connections and Windows shells are always excluded. Terminal input runs outside the CLI’s sandbox and
+approval prompts. **Revoke terminal**, a restart or a disconnection ends the Codex grant, but does not stop commands already
+sent. Using `/clear`, `/resume` or `/permissions` in Codex does not revoke it unless Desktop sees the conversation
+change. The Linux account is the trust boundary: another program of the same Linux user is not kept out by
+the socket’s file permissions, only by the process check.
+
+Codex uses its `session_terminal` tool, because its shell sandbox blocks the shell helper. Claude Code and Antigravity
+do not load the guide by themselves: ask them to read `$COPILOT_DESKTOP_TERMINAL_GUIDE`. Claude Code’s `/sandbox` and
+Antigravity’s `--sandbox` are not supported. Browser access is described in
+[Browser: native WSL workspaces](browser-debug.md#native-wsl-workspaces).
+
+Open a **WSL terminal** in an eligible session. Try asking “Run `ls -A` in my
 session terminal and read back the result.” If more than one pane is open, name the tab and say
 whether to use the main pane or its split. The helper lists eligible panes without reporting focus.
 
-Select **WSL · distribution** in the session header to check helper availability. For a restricted
-session, start a regular Copilot session with shell access. If the helpers are disconnected, restart
-the Copilot session. If the terminal itself is disconnected, click **Connect** on its tab. After
+Select **WSL · distribution** in the session header to check helper availability and what a restricted
+session needs. If the helpers are disconnected, restart the session. If the terminal itself is disconnected, click **Connect** on its tab. After
 an exit or error, click **Reconnect**. A shared workspace terminal (including one moved out of the
 session), another session’s pane, an SSH connection or a Windows shell is outside this helper’s scope.
 
-Copilot calls the helper from its Linux shell tool. The command runs in the chosen Desktop pane.
-The pane itself needs no helper or Windows token. The following example applies only to native WSL
-Copilot sessions. Substitute the intended pane ID from `list` and the cursor from the pre-send `read`.
+Copilot, Claude Code and Antigravity call the helper from their Linux shell tool. The command runs in the chosen
+Desktop pane. The pane itself needs no helper or Windows token. The following example applies only to sessions in
+a native WSL workspace. Substitute the intended pane ID from `list` and the cursor from the pre-send `read`.
 
 ```sh
 cat "$COPILOT_DESKTOP_TERMINAL_GUIDE"
@@ -123,8 +143,8 @@ Windows Codex process. It works even when sandboxed PowerShell reports **Access 
 helper or its guide. The protected session files stay private.
 
 Choose **Allow terminal** for this session’s **Local terminal** tabs and splits. An empty list means
-there are no eligible panes. This grant excludes WSL, SSH and shared tabs. For a Rocky Linux WSL
-pane, use a native WSL Copilot session in that distribution. Windows Codex can also use WSL panes
+there are no eligible panes. This grant excludes WSL, SSH and shared tabs. For a WSL pane, use a session
+in a [native WSL workspace](#native-wsl-workspaces) of that distribution. Windows Codex can also use WSL panes
 when launched with Desktop **Allow all**, which grants much broader permissions. Changing Codex
 `/permissions` alone does not change Desktop’s grant.
 
@@ -181,7 +201,7 @@ use its own terminals in the background and shared workspace terminals while act
 full terminal access at launch for eligible Codex, Claude Code and Antigravity sessions. Claude Code and Antigravity
 receive the helper only in that mode.
 
-For other eligible Codex sessions, open a **Local terminal** in the session, choose **Allow terminal** in the session
+For other eligible Codex sessions in a local project, open a **Local terminal** in the session, choose **Allow terminal** in the session
 header and confirm. Codex can list, read, write to and interrupt its own local terminals and their splits. This excludes
 shared workspace terminals, other sessions, WSL and SSH tabs. Input can run commands outside Codex's sandbox and
 approval prompts. Choose **Revoke terminal** to stop further access. Commands already sent can keep running.

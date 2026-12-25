@@ -1012,6 +1012,11 @@ test('deliverBrowserPrompt reports failure when no terminal accepts the prompt i
     error: 'Open or focus the session terminal in this window to attach browser context.',
   })
 
+  assert.match(JSON.stringify(deliverBrowserPrompt({ independent: true, textOnly: true, currentTarget: 'tab-wsl', tabId: 'tool:browser',
+    detail: { image: true }, done: '', attachImage: () => assert.fail('the Windows clipboard is not offered to a Linux CLI') })), /cannot be attached to a WSL session/)
+  assert.deepEqual(deliverBrowserPrompt({ independent: true, textOnly: true, currentTarget: 'tab-wsl', tabId: 'tool:browser',
+    detail: { text: 'ok' }, done: 'Added.', insertText: dest => dest === 'tab-wsl' }), { ok: true, notice: 'Added.' })
+
   const accepted = deliverBrowserPrompt({
     independent: true,
     currentTarget: 'tab-1',

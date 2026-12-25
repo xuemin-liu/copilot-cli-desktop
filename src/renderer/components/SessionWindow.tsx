@@ -48,7 +48,7 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
   return <main className="session-window" aria-label={`Session window: ${tab.title}`}>
     <header className="session-pane-header">
       <span className="session-pane-title" title={tab.title}>{tab.title}</span>
-      {tab.wslDistro && <WslSessionInfo distro={tab.wslDistro} tools={tab.wslSessionTools} cli={tab.cli ?? 'copilot'} detached />}
+      {tab.wslDistro && <WslSessionInfo distro={tab.wslDistro} tools={tab.wslSessionTools} cli={tab.cli ?? 'copilot'} allowAll={tab.otherCliConfig?.approval === 'allow-all'} shellOnly={tab.terminalShellOnly === true} detached />}
       {tab.wslDistro && <AttachFiles tab={tab} />}
       {toolsControl}
       <span className="terminal-pull-action-slot" id={terminalPullActionSlot(tab.id)} />

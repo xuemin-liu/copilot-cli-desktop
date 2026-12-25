@@ -82,7 +82,17 @@ export type WslMeetingRequest =
   | { command: 'round' | 'propose-close'; text: string; changes: boolean; localReview?: LocalReview }
   | { command: 'retry-reviewer'; seatId: string }
 
-export interface WslToolBundle { program: string; browserGuide: string; gitNotesGuide?: string }
+export interface WslToolBundle {
+  program: string
+  browserGuide: string
+  gitNotesGuide?: string
+  /** False when this launch can never use session terminals: no terminal helper is written. */
+  terminal?: boolean
+  /** The Codex that this launch runs, asked whether it takes the session's MCP server under this name. */
+  codex?: { program: string; server: string }
+}
+/** `node` runs the Codex MCP server. It is there only when that Codex accepted the server. */
+export interface WslToolFolder { dir: string; node?: string }
 export const MAX_TOOL_REPLY = 40 * 1024 * 1024
 export interface WslMeetingResponse { ok: boolean; message: string }
 /** Only an explicit refusal before dispatch allows the CLI to discard reserved evidence. */
@@ -140,7 +150,7 @@ interface Responses {
   'attachment-check': string[]
   'attachment-remove': null
   browse: WslDirectory
-  tools: string
+  tools: WslToolFolder
   meeting: string
   'meeting-changes': string
   'local-pin': LinuxReviewPin

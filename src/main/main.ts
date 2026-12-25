@@ -400,7 +400,7 @@ import { withShutdownDeadline } from './shutdown-deadline.js'
 import { BrowserDebug } from './browser-debug.js'
 import { browserSessionPaths, prepareBrowserSessionEnvironment, protectBrowserSessionsRoot } from './browser-session.js'
 import { prepareCodexTerminalMcp } from './codex-terminal-mcp.js'
-import { canCopyWslSkills, sessionBrowserAllowed, sessionDesktopAllowed, sessionTerminalAllowed, wslSessionToolsAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
+import { canCopyWslSkills, sessionBrowserAllowed, sessionDesktopAllowed, sessionTerminalAllowed, wslBrowserAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
 import { LinuxDesktopControl, prepareLinuxDesktopSession } from './linux-desktop-control.js'
 import { DesktopControl, DesktopControlError, type DesktopControlHost } from './desktop-control.js'
 import { prepareDesktopControlSessionEnvironment } from './desktop-control-session.js'
@@ -2856,14 +2856,16 @@ function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups: TempR
     const attachments = liveSession && sessionAttachments.get(liveSession)
     if (attachments) tab = { ...tab, wslAttachmentCount: attachments.pending?.pending.length ?? 0, wslAttachmentError: !!attachments.error }
     const gitNotesReady = projectToolService?.hasGitNotesBridge(tab.id) ?? false
-    return tab.cli === 'codex'
-      ? { ...tab, gitNotesReady, terminalShellOnly: projectToolService?.codexTerminalShellOnly(tab.id) ?? false,
-        terminalAccess: tab.wslDistro ? 'ineligible' : projectToolService?.codexTerminalAccess(tab.id)
-        ?? (sessionBrowserAllowed(tab) && (tab.status === 'running' || tab.status === 'approval-needed') ? 'restart' : 'ineligible') }
-      : tab.wslDistro && !tab.cli
-        ? { ...tab, gitNotesReady, wslSessionTools: !wslSessionToolsAllowed(tab) ? 'restricted'
-          : projectToolService?.hasSessionBridge(tab.id) && (tab.status === 'running' || tab.status === 'approval-needed') ? 'ready' : 'restart' }
-        : { ...tab, gitNotesReady }
+    const running = tab.status === 'running' || tab.status === 'approval-needed'
+    const eligible = tab.wslDistro ? wslBrowserAllowed(tab) : sessionBrowserAllowed(tab)
+    return { ...tab, gitNotesReady,
+      ...(tab.cli === 'codex' ? {
+        terminalShellOnly: projectToolService?.codexTerminalShellOnly(tab.id) ?? false,
+        terminalAccess: projectToolService?.codexTerminalAccess(tab.id) ?? (eligible && running ? 'restart' as const : 'ineligible' as const),
+      } : {}),
+      ...(tab.wslDistro ? {
+        wslSessionTools: !eligible ? 'restricted' as const : running && projectToolService?.wslToolsReady(tab.id) ? 'ready' as const : 'restart' as const,
+      } : {}) }
   }), reviewerGroups: [...tempReviewers.views(), ...meetingReviewers.views()] }
 }
 
@@ -4594,7 +4596,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
   let prepared: Awaited<ReturnType<typeof prepareWslSession>>
   try {
     prepared = await prepareWslSession(wsl.forSession(profile.id, worktree?.path), request, wslDiscovery(profile.id, worktree?.path), undefined,
-      wslMeetingFor(profile, request.cli, worktree?.path), wslWorkflows(), wslToolsFor(profile), checkSwitch, rule)
+      wslMeetingFor(profile, request.cli, worktree?.path), wslWorkflows(), wslToolsFor(profile, request.cli, worktree?.path), checkSwitch, rule)
     if (checkSwitch) await checkSwitch(worktree?.path ?? target.root)
     await files?.check(worktree)
   } finally { pendingSessionCreations-- }
@@ -7564,18 +7566,32 @@ async function readWslRevision(profile: WorkspaceProfile, deliveryBranch?: strin
   return validRevision(revision) ? revision : null
 }
 
-function wslToolsFor(profile: WorkspaceProfile) {
+/** The browser and terminal connection of one launch: this process, CLI, folder and conversation. `root`: as for `wslMeetingFor`. */
+function wslToolsFor(profile: WorkspaceProfile, cli: WslSession['cli'], root?: string) {
   const target = profile.wsl!
   return (session: PtySession) => {
-    const tab = tabsState.tabs.find(t => t.workspaceProfileId === profile.id && managedTabs.get(t.id)?.session === session)
-    if (!tab || !wslSessionToolsAllowed(tab)) return
-    const conversation = session.lastSessionId
+    const matches = (tab: DesktopSessionTab | undefined): tab is DesktopSessionTab => !!tab && tab.workspaceProfileId === profile.id
+      && tab.wslDistro === target.name && (tab.cli ?? 'copilot') === cli && !tab.remote && tab.wslWorktree?.path === root
+      && managedTabs.get(tab.id)?.session === session
+    const tab = tabsState.tabs.find(matches)
+    if (!tab || !wslBrowserAllowed(tab)) return
+    let conversation = session.lastSessionId
+    let changed = false
+    // A new Codex or Antigravity conversation gets its ID only after the start. Take that first one. Any other ID
+    // ends the access of this process, even if it later returns to the first conversation.
+    if (cli !== 'copilot') session.on('session-id', (id: string) => {
+      if (conversation === null) conversation = id
+      else if (id !== conversation) changed = true
+    })
     return projectTools().openWslBridge(tab.id, profile.id, target.name, () => {
       const current = desktopConfig.profiles.find(p => p.id === profile.id)?.wsl
       const live = tabsState.tabs.find(t => t.id === tab.id)
-      return Boolean(!shuttingDown() && current && current.name === target.name && wslKey(current) === wslKey(target)
-        && conversation && live?.lastSessionId === conversation && session.lastSessionId === conversation
-        && managedTabs.get(tab.id)?.session === session && (session.status === 'running' || session.status === 'approval-needed'))
+      if (shuttingDown() || !current || current.name !== target.name || wslKey(current) !== wslKey(target) || !matches(live)
+        || (session.status !== 'running' && session.status !== 'approval-needed')) return false
+      const id = session.lastSessionId
+      if (cli === 'copilot') return !!conversation && id === conversation && live.lastSessionId === conversation
+      // The tab hears of the first ID just after the session, or not at all when it cannot take it.
+      return !changed && (conversation === null || id === conversation) && (live.lastSessionId === null || live.lastSessionId === id)
     })
   }
 }
@@ -12452,7 +12468,7 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
     cli: tab.cli ?? 'copilot', title: tab.title, config: tab.otherCliConfig,
     launch: { ...profile.launch, worktree: false }, preset: tab.sessionPermissionPreset ?? profile.permissionPreset,
     resumeMode: 'auto-resume', id: previous?.lastSessionId ?? tab.lastSessionId,
-  }, wslDiscovery(profile.id, root), previous?.dimensions, wslMeetingFor(profile, tab.cli ?? 'copilot', root), wslWorkflows(), wslToolsFor(profile))
+  }, wslDiscovery(profile.id, root), previous?.dimensions, wslMeetingFor(profile, tab.cli ?? 'copilot', root), wslWorkflows(), wslToolsFor(profile, tab.cli ?? 'copilot', root))
   }
   // Keep a working PTY if the distribution, folder, CLI or saved conversation fails validation.
   let prepared = await prepare()
@@ -16106,8 +16122,13 @@ ipcMain.handle('desktop:codex-terminal-access', async (event, id: unknown, enabl
       const tab = tabsState.tabs.find(t => t.id === id)!
       const { response } = await dialog.showMessageBox(owner!, {
         type: 'warning', buttons: ['Cancel', 'Allow terminal'], defaultId: 0, cancelId: 0,
-        message: `Allow Codex in “${tab.title}” to control its local terminals?`,
-        detail: 'Codex can read output, interrupt programs and run commands outside its sandbox and approval prompts in local terminals owned by this session. Changing /permissions does not revoke access. Use Revoke terminal or end the session process.',
+        ...(tab.wslDistro ? {
+          message: `Allow Codex in “${tab.title}” to control its WSL terminals in ${tab.wslDistro}?`,
+          detail: `Codex can read output, interrupt programs and run commands as your Linux user, outside its sandbox and approval prompts, in ${tab.wslDistro} terminals owned by this session. Other processes of this session can use the same connection. Using /clear, /resume or /permissions in Codex does not revoke access. Use Revoke terminal or end the session process.`,
+        } : {
+          message: `Allow Codex in “${tab.title}” to control its local terminals?`,
+          detail: 'Codex can read output, interrupt programs and run commands outside its sandbox and approval prompts in local terminals owned by this session. Changing /permissions does not revoke access. Use Revoke terminal or end the session process.',
+        }),
       })
       if (response !== 1) return false
       validate()
