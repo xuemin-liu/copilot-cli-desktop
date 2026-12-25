@@ -175,6 +175,25 @@ const overflowRow = /^↑ \d+ more lines?$/
 type Size = { cols: number; rows: number }
 const validSize = ({ cols, rows }: Size) => cols >= 2 && rows >= 1 && cols <= 512 && rows <= 256
 
+// ConPTY can redraw with home + text + erase-to-end on each line, without
+// clearing the display. Mark every cell in the passive copy so even a missed
+// prefix keeps the frame ineligible. Writing markers as escape sequences
+// would corrupt a split control sequence, the cursor and terminal modes.
+const unseen = '\ufdd0'
+function markUnseen(term: headless.Terminal): void {
+  const buffer = term.buffer.active
+  // @xterm/headless 6.0.0 exposes read-only lines. Isolate the two internal
+  // operations here. A changed API must fail closed in the observer.
+  const cell = buffer.getNullCell() as headless.IBufferCell & { setFromCharData(data: [number, string, number, number]): void }
+  cell.setFromCharData([0, unseen, 1, unseen.charCodeAt(0)])
+  for (let i = 0; i < term.rows; i++) {
+    const line = buffer.getLine(buffer.baseY + i) as headless.IBufferLine & { _line: { fill(cell: headless.IBufferCell): void } }
+    line._line.fill(cell)
+  }
+}
+
+type StopReason = 'closed' | 'output-overflow' | 'resize-overflow' | 'error'
+
 /** A passive copy of a single PTY. No scrollback, terminal replies or renderer
  * dependency. Writes are asynchronous, so resizes must join the same queue. */
 export class TerminalActivity {
@@ -182,7 +201,11 @@ export class TerminalActivity {
   private readonly queue: (string | Size)[] = []
   private pending = 0
   private writing = false
-  private disposed = false
+  private disposed: StopReason | undefined
+  private unsupported = false
+  private readonly stale = new Set<headless.IBuffer['type']>()
+  private homed = false
+  private pendingResizes = 0
   private timer: NodeJS.Timeout | undefined
   private pasting = false
   private submitted = false
@@ -193,6 +216,7 @@ export class TerminalActivity {
   private localCommand = false
   /** The screen was drawn again after the last Enter. */
   private drawnSinceEnter = true
+  private pendingAtEnter = 0
   /** Copilot hides its cursor while the terminal is not focused, as after a click in the Git panel, and leaves it anywhere. */
   private cursorHidden = false
   private value: ScreenActivity | null = null
@@ -200,7 +224,18 @@ export class TerminalActivity {
   constructor(private readonly cli: SessionCli, size: Size, private readonly changed: () => void) {
     this.term = new headless.Terminal({ ...(validSize(size) ? size : { cols: 80, rows: 24 }),
       allowProposedApi: true, scrollback: 0, convertEol: false, logLevel: 'off' })
-    if (!validSize(size)) this.dispose()
+    if (!validSize(size)) this.suspend()
+    this.term.buffer.onBufferChange(() => {
+      if (this.disposed || this.unsupported || !this.awaitingRedraw) return
+      try {
+        this.beginRedraw()
+        this.publish(null)
+      } catch { this.dispose('error') }
+    })
+    this.term.parser.registerCsiHandler({ final: 'H' }, params => {
+      if (params.length <= 2 && params.every(p => p === 0 || p === 1)) this.homed = true
+      return false
+    })
     for (const final of ['h', 'l']) {
       this.term.parser.registerCsiHandler({ prefix: '?', final }, params => {
         if (params.includes(25)) this.cursorHidden = final === 'l'
@@ -211,10 +246,25 @@ export class TerminalActivity {
 
   get activity(): ScreenActivity | null { return this.value }
 
+  get diagnostic() {
+    if (this.disposed) return this.disposed
+    if (this.unsupported) return 'unsupported-size'
+    if (this.writing || this.queue.length) return 'updating'
+    if (this.term.modes.synchronizedOutputMode) return 'synchronized-output'
+    if (this.awaitingRedraw) return 'awaiting-redraw'
+    if (this.submitted) return 'submitted'
+    return this.value ?? 'unclassified'
+  }
+
+  private get awaitingRedraw(): boolean { return this.stale.has(this.term.buffer.active.type) }
+
+  private get complete(): boolean {
+    return !this.disposed && !this.writing && !this.queue.length && !this.awaitingRedraw && !this.term.modes.synchronizedOutputMode
+  }
+
   /** An Enter can arrive before the debounced activity update. Check the same logical lines on a complete frame. */
   get idleCopilotPrompt(): 'empty' | 'draft' | null {
-    if (this.cli !== 'copilot' || this.value !== 'idle' || this.disposed || this.writing || this.queue.length
-      || this.term.modes.synchronizedOutputMode) return null
+    if (this.cli !== 'copilot' || this.value !== 'idle' || !this.complete) return null
     const lines = this.logicalTail().map(row => row.trim())
     if (classifyScreen('copilot', lines) !== 'idle') return null
     const bottom = lines.findLastIndex(line => divider.test(line))
@@ -286,7 +336,7 @@ export class TerminalActivity {
 
   /** Only a complete, current frame can identify the selected option in a startup dialog. */
   currentRows(): string[] | null {
-    if (this.disposed || this.writing || this.queue.length || this.term.modes.synchronizedOutputMode) return null
+    if (!this.complete) return null
     const screen = this.term.buffer.active
     return Array.from({ length: this.term.rows }, (_, i) => screen.getLine(screen.baseY + i)?.translateToString(true) ?? '')
   }
@@ -311,7 +361,7 @@ export class TerminalActivity {
       } else {
         // The old prompt can be echoed or repainted after Enter. Wait for
         // actual turn controls before trusting that same idle layout again.
-        if (this.value === 'idle' || (this.value === null && this.draft)) {
+        if (this.value === 'idle' || (this.value === null && this.draft) || this.awaitingRedraw) {
           const command = local || LOCAL_COMMANDS.has(this.typed?.trim() ?? '')
           // An earlier Enter still waiting for its turn is not explained by this command.
           this.localCommand = command && (!this.submitted || this.localCommand)
@@ -320,6 +370,7 @@ export class TerminalActivity {
         } else if (this.submitted && this.typed?.trim() !== '') this.localCommand = false
         this.typed = ''
         this.drawnSinceEnter = false
+        this.pendingAtEnter = this.pending
         this.draft = false
       }
     }
@@ -341,7 +392,7 @@ export class TerminalActivity {
     if (!chunk || this.disposed) return
     this.pending += chunk.length
     // Dropping bytes would make subsequent differential repaints unreliable.
-    if (this.pending > 512 * 1024) return this.dispose()
+    if (this.pending > 512 * 1024) return this.dispose('output-overflow')
     const last = this.queue.at(-1)
     if (typeof last === 'string') this.queue[this.queue.length - 1] = last + chunk
     else this.queue.push(chunk)
@@ -350,9 +401,32 @@ export class TerminalActivity {
 
   resize(size: Size): void {
     if (this.disposed) return
-    if (!validSize(size) || this.queue.length >= 128) return this.dispose()
+    if (this.queue.length >= 128) return this.dispose('resize-overflow')
+    this.pendingResizes++
     this.queue.push(size)
+    if (!validSize(size)) this.suspend()
     this.drain()
+  }
+
+  private suspend(): void {
+    this.unsupported = true
+    this.stale.add('normal')
+    this.stale.add('alternate')
+    this.publish(null)
+  }
+
+  private beginRedraw(): void {
+    this.homed = false
+    markUnseen(this.term)
+  }
+
+  private checkRedraw(): void {
+    if (this.unsupported || !this.homed || !this.awaitingRedraw || this.term.modes.synchronizedOutputMode) return
+    const buffer = this.term.buffer.active
+    for (let i = 0; i < this.term.rows; i++) {
+      if (buffer.getLine(buffer.baseY + i)?.translateToString().includes(unseen) !== false) return
+    }
+    this.stale.delete(buffer.type)
   }
 
   private drain(): void {
@@ -361,7 +435,16 @@ export class TerminalActivity {
       while (this.queue.length) {
         const next = this.queue.shift()!
         if (typeof next !== 'string') {
-          this.term.resize(next.cols, next.rows)
+          // Keep parsing at the last bounded size while suspended. Only
+          // the newest queued resize can start a fresh observation.
+          this.pendingResizes--
+          if (validSize(next)) {
+            this.term.resize(next.cols, next.rows)
+            if (!this.pendingResizes && this.awaitingRedraw) {
+              this.unsupported = false
+              this.beginRedraw()
+            }
+          }
           continue
         }
         this.writing = true
@@ -369,14 +452,15 @@ export class TerminalActivity {
           if (this.disposed) return
           this.pending -= next.length
           this.writing = false
-          this.drawnSinceEnter = true
-          this.schedule()
+          if (next.length > this.pendingAtEnter) this.drawnSinceEnter = true
+          this.pendingAtEnter = Math.max(0, this.pendingAtEnter - next.length)
           this.drain()
         })
         return
       }
+      this.checkRedraw()
       this.schedule()
-    } catch { this.dispose() }
+    } catch { this.dispose('error') }
   }
 
   /** The rows with text from `start` up to `end`, each joined with the rows the terminal wrapped it onto. */
@@ -411,18 +495,19 @@ export class TerminalActivity {
       this.timer = undefined
       if (this.disposed) return
       try {
-        if (this.term.modes.synchronizedOutputMode) return this.publish(null)
+        if (this.writing || this.queue.length) return
+        if (!this.complete) return this.publish(null)
         const result = classifyScreen(this.cli, this.logicalTail())
-        if (result === 'working' || result === 'approval-needed') this.submitted = false
+        if (this.drawnSinceEnter && (result === 'working' || result === 'approval-needed')) this.submitted = false
         this.publish(this.submitted && result === 'idle' ? null : result)
-      } catch { this.dispose() }
+      } catch { this.dispose('error') }
     }, 80)
     this.timer.unref()
   }
 
-  dispose(): void {
+  dispose(reason: StopReason = 'closed'): void {
     if (this.disposed) return
-    this.disposed = true
+    this.disposed = reason
     clearTimeout(this.timer)
     this.queue.length = 0
     this.term.dispose()
