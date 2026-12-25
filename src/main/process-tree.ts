@@ -3,7 +3,7 @@ import { promisify } from 'node:util'
 import { runProbe } from './background-exec.js'
 import { startPosixProcessWatchdog } from './posix-process-watchdog.js'
 import { windowsSystemExecutable } from './resolve-copilot.js'
-import { startWindowsProcessWatchdog, type ProcessWatchdogLease } from './windows-process-watchdog.js'
+import { endWindowsProcessTree, startWindowsProcessWatchdog, type ProcessWatchdogLease } from './windows-process-watchdog.js'
 
 /** Numeric process ancestry only. Never inspect command lines or process environments. */
 export async function ownedProcessIds(rootPid: number): Promise<Set<number>> {
@@ -34,7 +34,7 @@ export function processDescendants(snapshot: string, rootPid: number): Set<numbe
 }
 
 /**
- * A child process and everything it starts, on every platform. On Windows the tree is found by `taskkill /T`. Elsewhere a
+ * A child process and everything it starts, on every platform. On Windows the tree is found by parent process. Elsewhere a
  * child the desktop owns leads its own process group (`detachedGroup()` when spawning it, or a terminal session), so the
  * group is the tree.
  */
@@ -78,13 +78,20 @@ export function processRows(snapshot: string, pids: readonly number[]): string[]
   return rows
 }
 
-/** Kill a process and its descendants at once. Resolves when the kill has been sent (Windows: when taskkill finished). */
+/**
+ * End a Windows process tree. False when the process was not there any more, or could not be ended. `taskkill` does the same,
+ * but starting it blocks the calling thread for as long as Windows takes, so it is only for when the direct way is unavailable.
+ */
+export async function killWindowsProcessTree(pid: number): Promise<boolean> {
+  try { return await endWindowsProcessTree(pid) } catch { /* Nothing has been ended yet. */ }
+  return new Promise(resolve => {
+    execFile(windowsSystemExecutable('taskkill.exe'), ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5_000 }, error => resolve(!error))
+  })
+}
+
+/** Kill a process and its descendants at once. Resolves when the kill has been sent (Windows: when they have ended, at most 5 s). */
 export function killProcessTree(pid: number, platform: NodeJS.Platform = process.platform, system: ProcessGroupSystem = posixSystem): Promise<void> {
-  if (platform === 'win32') {
-    return new Promise(resolve => {
-      execFile(windowsSystemExecutable('taskkill.exe'), ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5_000 }, () => resolve())
-    })
-  }
+  if (platform === 'win32') return killWindowsProcessTree(pid).then(() => undefined)
   return killProcessGroup(pid, system)
 }
 

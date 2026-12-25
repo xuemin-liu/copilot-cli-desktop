@@ -90,6 +90,7 @@ function loadJobApi() {
     open: kernel.func('void * __stdcall OpenProcess(uint32_t access, int inherit, uint32_t pid)'),
     assign: kernel.func('int __stdcall AssignProcessToJobObject(void *job, void *process)'),
     terminate: kernel.func('int __stdcall TerminateJobObject(void *job, uint32_t exitCode)'),
+    terminateProcess: kernel.func('int __stdcall TerminateProcess(void *process, uint32_t exitCode)'),
     close: kernel.func('int __stdcall CloseHandle(void *handle)'),
     lastError,
     mayHaveChildren(pid: number): boolean {
@@ -130,6 +131,7 @@ function loadJobApi() {
       const code = Buffer.alloc(4)
       return exitCode(process, code) !== 0 && code.readUInt32LE() !== 259 /* STILL_ACTIVE */
     },
+    ended: (process: unknown): boolean => wait(process, 0) === 0,
     contains(job: unknown, process: unknown): boolean {
       const result = Buffer.alloc(4)
       if (!inJob(process, job, result)) throw new Error(`IsProcessInJob failed (${lastError()})`)
@@ -193,6 +195,88 @@ function assignExistingDescendants(api: ReturnType<typeof loadJobApi>, job: unkn
       } catch (error) { reportFailure(error); return false }
     })
   } finally { for (const handle of handles) api.close(handle) }
+}
+
+/** What ending a process tree needs from Windows. Tests stand in for it. */
+export interface ProcessTreeSystem {
+  /** A handle, or null when the process does not exist or may not be ended. */
+  open(pid: number): unknown
+  created(process: unknown): bigint
+  /** Exited, or on its way out. */
+  ending(process: unknown): boolean
+  ended(process: unknown): boolean
+  terminate(process: unknown): boolean
+  close(process: unknown): void
+  processes(): Map<number, ProcessIdentity[]>
+}
+
+/** Rounds of looking for processes that were born while the tree was being ended. */
+const MAX_KILL_ROUNDS = 10
+const KILL_WAIT_MS = 5_000
+
+/**
+ * End a process and its descendants, as `taskkill /T /F` does, without having to start a program. Like `taskkill`, it does
+ * nothing for a root that has already exited, even if children of it are still running.
+ *
+ * True only when the root is gone because of this. It throws only while nothing has been ended yet: after that, looking the
+ * tree up again by number could reach an unrelated process that was given the same ID.
+ */
+export async function endProcessTree(pid: number, system: ProcessTreeSystem): Promise<boolean> {
+  // Every handle stays open until the end. Windows does not reuse the ID of a process while someone holds a handle to it.
+  const tree: (ProcessIdentity & { handle: unknown })[] = []
+  const stillThere = (handle: unknown, created: bigint): boolean => {
+    try { return system.created(handle) === created && !system.ending(handle) } catch { return false }
+  }
+  const findNew = (): typeof tree => {
+    const children = system.processes()
+    const known = tree.length
+    // The loop also visits what it adds.
+    for (const parent of tree) {
+      for (const child of children.get(parent.pid) ?? []) {
+        if (child.created < parent.created || tree.some(({ pid }) => pid === child.pid)) continue
+        const handle = system.open(child.pid)
+        if (!handle) continue
+        // The ID may belong to another process by now.
+        if (stillThere(handle, child.created)) tree.push({ ...child, handle })
+        else system.close(handle)
+      }
+    }
+    return tree.slice(known)
+  }
+  const root = system.open(pid)
+  if (!root) return false
+  try {
+    // A process that exited can still be opened while anyone, such as the Node object that started it, holds a handle.
+    if (system.ending(root)) return false
+    tree.push({ pid, created: system.created(root), handle: root })
+    let found = findNew()
+    if (!system.terminate(root)) return false
+    try {
+      for (let round = 0; round === 0 || found.length; round++) {
+        for (const { handle } of found) system.terminate(handle)
+        if (round === MAX_KILL_ROUNDS) break
+        await new Promise(resolve => setImmediate(resolve))
+        found = findNew()
+      }
+    } catch { /* The inventory failed. Finish with the processes already found. */ }
+    const deadline = performance.now() + KILL_WAIT_MS
+    while (tree.some(({ handle }) => !system.ended(handle)) && performance.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
+    return system.ended(root)
+  } finally {
+    for (const { handle } of tree) system.close(handle)
+    if (!tree.length) system.close(root)
+  }
+}
+
+/** See `endProcessTree`. Throws, with nothing ended, when the Windows functions are unavailable. */
+export async function endWindowsProcessTree(pid: number): Promise<boolean> {
+  if (!Number.isInteger(pid) || pid <= 1 || pid > 0xffffffff) return false
+  const { open, created, ending, ended, terminateProcess, close, processes } = jobApi ??= loadJobApi()
+  return endProcessTree(pid, {
+    open: id => open(0x101001 /* query limited + synchronize + terminate */, 0, id),
+    created, ending, ended, close, processes,
+    terminate: process => terminateProcess(process, 1) !== 0,
+  })
 }
 
 /** The owner keeps the sole job handle. Windows closes it even on abrupt owner death. */

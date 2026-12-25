@@ -77,6 +77,8 @@ export interface LinuxReviewTurn {
 export interface LinuxSwitchSource { cli: SessionCli; id: string; launchId: string | null }
 
 export interface WslSession {
+  /** A Sessions action must never create a fresh conversation. */
+  requireStored?: true
   imported?: boolean
   cli: SessionCli
   title: string | null
@@ -122,7 +124,17 @@ export type WslMeetingRequest =
   | { command: 'round' | 'propose-close'; text: string; changes: boolean; localReview?: LocalReview }
   | { command: 'retry-reviewer'; seatId: string }
 
-export interface WslToolBundle { program: string; browserGuide: string; gitNotesGuide?: string }
+export interface WslToolBundle {
+  program: string
+  browserGuide: string
+  gitNotesGuide?: string
+  /** False when this launch can never use session terminals: no terminal helper is written. */
+  terminal?: boolean
+  /** The Codex that this launch runs, asked whether it takes the session's MCP server under this name. */
+  codex?: { program: string; server: string }
+}
+/** `node` runs the Codex MCP server. It is there only when that Codex accepted the server. */
+export interface WslToolFolder { dir: string; node?: string }
 export const MAX_TOOL_REPLY = 40 * 1024 * 1024
 export interface WslMeetingResponse { ok: boolean; message: string }
 /** Only an explicit refusal before dispatch allows the CLI to discard reserved evidence. */
@@ -148,7 +160,7 @@ export type WslRequest =
   | { op: 'attachment-check' }
   | { op: 'attachment-remove'; key: string }
   | { op: 'browse'; path: string | null }
-  | { op: 'tools'; sessionId: string; bundle: WslToolBundle }
+  | { op: 'tools'; cli: SessionCli; sessionId: string | null; bundle: WslToolBundle }
   | { op: 'meeting'; sessionId: string | null; cli: SessionCli }
   | { op: 'meeting-changes'; localReview?: LocalReview }
   | { op: 'local-pin'; local: LocalReview }
@@ -197,7 +209,7 @@ interface Responses {
   'attachment-check': string[]
   'attachment-remove': null
   browse: WslDirectory
-  tools: string
+  tools: WslToolFolder
   meeting: string
   'meeting-changes': string
   'local-pin': LinuxReviewPin
@@ -230,7 +242,7 @@ interface Responses {
 export type WslResponse<T extends WslRequest> = Responses[T['op']]
 export type TrustAction = keyof GitTrustStore
 export const trustActions: readonly TrustAction[] = ['isTrusted', 'trust', 'areIncludesApproved', 'approveIncludes', 'areHooksApproved', 'approveHooks']
-export const wslGitWrites = new Set(['stage', 'unstage', 'commit', 'commit-selected', 'discard'])
+export const wslGitWrites = new Set(['stage', 'unstage', 'commit', 'commit-selected', 'discard', 'sync', 'branch', 'amend'])
 export const wslGitCommands = new Set([...wslGitWrites, 'open', 'close', 'rescan', 'trust', 'status', 'diff', 'branches',
   'head-commit', 'log', 'log-page', 'commit-details', 'commit-diff', 'cancel'])
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
-import { fastForwardArgs, fetchArgs, fetchRefspecsArgs, pushArgs, remoteUrlArgs, upstreamConfigArgs, upstreamRefArgs } from './git-commands.js'
+import { fastForwardArgs, fetchArgs, fetchRefspecsArgs, pushArgs, remoteUrlArgs, trackingArgs, upstreamConfigArgs } from './git-commands.js'
 import { ALLOWED_PROTOCOLS, checkFetchRefspecs, checkRemoteUrl, describeSyncFailure, filesInTheWay } from './git-sync.js'
 import type { GitRunResult } from './git-runner.js'
 
@@ -115,7 +115,8 @@ test('a push names the commit it sends by id, and a pull names the upstream it m
   assert.ok(fastForwardArgs('refs/remotes/origin/main').includes('refs/remotes/origin/main'))
   assert.equal(fastForwardArgs('refs/remotes/origin/main').includes('@{upstream}'), false)
   for (const bad of ['@{upstream}', 'origin/main', 'refs/heads/main', '']) assert.throws(() => fastForwardArgs(bad), /remote-tracking/, bad)
-  assert.deepEqual(upstreamRefArgs('feature/x'), ['rev-parse', '--symbolic-full-name', 'feature/x@{upstream}'])
+  assert.equal(trackingArgs('feature/x').at(-1), 'refs/heads/feature/x')
+  assert.ok(fastForwardArgs('refs/remotes/origin/main').includes('--no-overwrite-ignore'))
   assert.deepEqual(upstreamConfigArgs('feature/x', 'origin', 'feature/x'), [['config', 'branch.feature/x.remote', 'origin'], ['config', 'branch.feature/x.merge', 'refs/heads/feature/x']])
 })
 

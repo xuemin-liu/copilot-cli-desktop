@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { WslSessionInfo } from '../renderer/components/WslSessionInfo.js'
 import { AttachFiles } from '../renderer/components/WslFiles.js'
 import type { DesktopSessionTab } from './types.js'
-import { SESSION_CLIS, sessionCliLabel } from './session-cli.js'
+import { SESSION_CLIS, sessionCliLabel, type SessionCli } from './session-cli.js'
 
 test('the WSL paperclip shows pending files only in compatible sessions', () => {
   const render = (changes: Partial<DesktopSessionTab>) => renderToStaticMarkup(
@@ -21,17 +21,28 @@ test('the WSL paperclip shows pending files only in compatible sessions', () => 
 
 test('WSL helper guidance distinguishes a missing bridge, a restricted session and a disconnected pane', () => {
   for (const detached of [false, true]) {
-    const render = (tools: 'ready' | 'restricted' | 'restart', cli: 'copilot' | 'codex' = 'copilot') =>
-      renderToStaticMarkup(<WslSessionInfo distro="Rocky10" cli={cli} tools={tools} detached={detached} />)
+    const render = (tools: 'ready' | 'restricted' | 'restart', cli: SessionCli = 'copilot', more: { allowAll?: boolean; shellOnly?: boolean } = {}) =>
+      renderToStaticMarkup(<WslSessionInfo distro="Rocky10" cli={cli} tools={tools} detached={detached} {...more} />)
         .replace(/<[^>]*>/g, '')
     const ready = render('ready')
     assert.match(ready, /WSL terminal.*Connect.*Reconnect.*ls -A.*session terminal/)
     assert.match(ready, /tab or split.*Shared workspace and SSH/)
     assert.match(render('restricted'), /restricted.*shell access/)
     assert.match(render('restart'), /Restart this Copilot session.*launch log/)
-    assert.match(render('ready', 'codex'), /require Copilot CLI with shell access/)
-    for (const unavailable of [render('restart'), render('restricted'), render('ready', 'codex')]) {
-      assert.doesNotMatch(unavailable, /ls -A/)
+    for (const cli of SESSION_CLIS) {
+      for (const unavailable of [render('restart', cli), render('restricted', cli)]) assert.doesNotMatch(unavailable, /ls -A|Browser,/)
+      assert.match(render('ready', cli), /inspect the page.*UI test.*Add to prompt.*recordings/)
+      assert.match(render('ready', cli, { allowAll: true }), /ls -A/)
+    }
+    assert.match(render('restricted', 'codex'), /writable sandbox/)
+    assert.match(render('restricted', 'claude'), /plan mode/)
+    assert.match(render('ready', 'codex'), /Allow terminal.*Rocky10.*outside its sandbox.*\/clear.*Revoke terminal/)
+    assert.doesNotMatch(render('ready', 'codex', { allowAll: true }), /Revoke terminal/)
+    assert.doesNotMatch(render('ready', 'codex'), /did not accept/)
+    assert.match(render('ready', 'codex', { shellOnly: true }), /did not accept the session tools/)
+    for (const cli of ['claude', 'antigravity'] as const) {
+      assert.doesNotMatch(render('ready', cli), /ls -A/)
+      assert.match(render('ready', cli), /launched with Desktop Allow all.*sandbox/)
     }
   }
 })
@@ -51,12 +62,12 @@ test('WSL toolbar help describes the controls for this CLI and window without of
       assert.equal(text.includes('COPILOT_DESKTOP_MEETING_HELPER'), cli !== 'copilot', label)
       assert.doesNotMatch(text.split('Unavailable in WSL')[1]!, /Skills menu/)
       for (const term of ['Chat', 'Skills', 'Restart', sessionCliLabel(cli)]) assert.ok(text.includes(term), label)
-      for (const term of ['Show tabs', 'Hide tabs', 'Git']) assert.equal(text.includes(term), !detached, label)
+      for (const term of ['Show tabs', 'Hide tabs', ' Git<']) assert.equal((term.endsWith('<') ? html : text).includes(term), !detached, label)
       assert.equal(text.includes('Fork into side chat'), !detached && cli !== 'antigravity', label)
       for (const term of ['Desktop control', 'Keep going', 'scheduled prompts', 'join meeting']) {
         assert.equal(text.includes(term), cli === 'copilot', label)
       }
-      assert.equal(text.includes('Terminal off'), cli === 'codex', label)
+      assert.equal(text.includes('AI notes in the Git diff'), cli !== 'copilot', label)
     }
   }
 })

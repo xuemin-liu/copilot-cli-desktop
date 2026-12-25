@@ -264,6 +264,10 @@ test('the sync bar offers Fetch, Pull and Push with the commit counts, and says 
   assert.equal(pullBlocker('origin/main', false), null)
   assert.equal(pullBlocker(null, false), 'This branch has no upstream to pull from.')
   assert.equal(pushBlocker('origin/main', 0, false), 'Nothing to push.')
+  const firstPush = syncBar({ ahead: null, behind: 0 })
+  assert.equal(pushBlocker('origin/main', null, false), null)
+  assert.match(firstPush, /Push this branch to origin\/main.*>Push</)
+  assert.doesNotMatch(firstPush, /<button[^>]*disabled[^>]*>Push<|null new commit|Nothing to push/)
   assert.match(pullBlocker('origin/main', true) ?? '', /no current branch/)
   assert.match(pushBlocker(null, 0, true) ?? '', /no current branch/)
 })
@@ -326,7 +330,8 @@ test('while a network command runs everything is locked except Cancel, which com
 test('publishing a branch names the branch and the remote, and is a separate confirmation', () => {
   const asking = syncBar({ upstream: null, publish: { branch: 'feature/x', remotes: ['origin', 'fork'], remote: 'fork' } })
   assert.match(asking, /Publish “feature\/x”\?/)
-  assert.match(asking, /not on any remote yet/)
+  assert.match(asking, /cannot determine the upstream/)
+  assert.doesNotMatch(asking, /not on any remote yet/)
   assert.match(asking, /<option value="fork" selected="">fork<\/option>/)
   assert.match(asking, /Publish to fork</)
   assert.match(asking, />Not now</)
@@ -336,19 +341,20 @@ test('publishing a branch names the branch and the remote, and is a separate con
 const branch = (extra: Partial<GitBranchView> = {}): GitBranchView => ({ name: 'main', current: false, oid: 'a'.repeat(40), upstream: 'origin/main', ahead: 0, behind: 0, upstreamGone: false, subject: 'work', committedAt: 1, ...extra })
 const branchList = (extra: Partial<GitBranchListProps> = {}): string => renderToStaticMarkup(
   <GitBranchList branches={[branch({ name: 'main', current: true }), branch({ name: 'feature/x', upstream: null, ahead: null, behind: null, subject: 'in progress' })]} error={null}
-    locked={false} lockedReason={null} newName="" commitDraft="" onNewNameChange={() => undefined} onCreate={() => undefined} onSwitch={() => undefined} {...extra} />)
+    locked={false} lockedReason={null} newName="" commitDraft="" taskTitle={null} onTaskTitleChange={() => undefined}
+    onNewNameChange={() => undefined} onCreate={() => undefined} onSwitch={() => undefined} {...extra} />)
 
 test('the branch list marks the current branch, offers Switch for the others, and shows how far each is from its upstream', () => {
   const list = branchList()
   assert.match(list, /git-branch-current[^>]*>.*main.*current/s)
   assert.equal((list.match(/>Switch</g) ?? []).length, 1, 'no Switch for the current branch')
   assert.match(list, /aria-label="Switch to feature\/x"/)
-  assert.match(list, /local only/)
+  assert.match(list, /no upstream/)
   assert.match(list, /origin\/main · in sync/)
   assert.equal(upstreamLabel(branch({ ahead: 2, behind: 1 })), 'origin/main ↑2 ↓1')
   assert.equal(upstreamLabel(branch({ ahead: 0, behind: 3 })), 'origin/main ↓3')
   assert.equal(upstreamLabel(branch({ upstreamGone: true })), 'upstream gone')
-  assert.equal(upstreamLabel(branch({ upstream: null, ahead: null, behind: null })), 'local only')
+  assert.equal(upstreamLabel(branch({ upstream: null, ahead: null, behind: null })), 'no upstream')
 })
 
 test('branch names from a repository are shown as text, never as markup', () => {
@@ -581,6 +587,12 @@ const resolveBar = (overrides: Partial<GitResolveBarProps> = {}): string => rend
 
 test('Resolve with Copilot says what Copilot will do, and where', () => {
   const ready = resolveBar()
+  assert.match(resolveBar({ manual: true }), /Add resolution request to prompt/)
+  assert.equal(folderWithin('/app/repo', '/App', true), false)
+  assert.equal(folderWithin('/app/repo', '/', true), true)
+  assert.equal(folderWithin('/app/repo', '/app/', true), true)
+  assert.equal(folderWithin('/app-other', '/app', true), false)
+  assert.match(branchList({ taskTitle: 'Keep this draft' }), /Keep this draft/)
   assert.match(ready, /merge origin\/main into main and resolve any conflicts/)
   assert.doesNotMatch(ready, /<button[^>]*disabled[^>]*>Resolve with Copilot/)
   assert.match(ready, /title="Ask “Fix login” to do it in D:\\one\. It merges and commits, but never pushes/)
@@ -1012,6 +1024,21 @@ test('deliverBrowserPrompt reports failure when no terminal accepts the prompt i
     ok: false,
     error: 'Open or focus the session terminal in this window to attach browser context.',
   })
+
+  assert.match(JSON.stringify(deliverBrowserPrompt({ independent: true, textOnly: true, currentTarget: 'tab-wsl', tabId: 'tool:browser',
+    detail: { image: true }, done: '', attachImage: () => assert.fail('the Windows clipboard is not offered to a Linux CLI') })), /cannot be attached to a WSL session/)
+  assert.deepEqual(deliverBrowserPrompt({ independent: true, textOnly: true, currentTarget: 'tab-wsl', tabId: 'tool:browser',
+    detail: { text: 'ok' }, done: 'Added.', insertText: dest => dest === 'tab-wsl' }), { ok: true, notice: 'Added.' })
+
+  const late = (currentTarget: string | null) => deliverBrowserPrompt({ independent: true, requestedTarget: 'tab-windows', currentTarget,
+    tabId: 'tool:browser', detail: { image: true }, done: 'Attached.', attachImage: dest => dest === 'tab-windows' || assert.fail('another session got the image') })
+  assert.match(JSON.stringify(late('tab-wsl')), /session in front changed/)
+  assert.deepEqual(late('tab-windows'), { ok: true, notice: 'Attached.' })
+  const latePick = (currentTarget: string) => deliverBrowserPrompt({ independent: true, requestedTarget: 'tab-windows', currentTarget,
+    textOnly: currentTarget === 'tab-wsl', tabId: 'tool:browser', detail: { text: '[Browser element]' }, done: 'Added.',
+    insertText: dest => dest === 'tab-windows' || assert.fail('another session got the element') })
+  assert.match(JSON.stringify(latePick('tab-wsl')), /session in front changed/)
+  assert.deepEqual(latePick('tab-windows'), { ok: true, notice: 'Added.' })
 
   const accepted = deliverBrowserPrompt({
     independent: true,

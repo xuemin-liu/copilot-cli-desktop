@@ -12,7 +12,7 @@ import { fileTabKey } from './file-view.js'
 import { GitTrustStore, heldIncludesHash } from './git-trust.js'
 import { portableDesktop } from './migration-inventory.js'
 import { parseSessionCommand } from './wsl-session-command.js'
-import { sessionBrowserAllowed, sessionTerminalAllowed, wslSessionToolsAllowed } from './session-tools-policy.js'
+import { sessionBrowserAllowed, sessionTerminalAllowed, wslBrowserAllowed, wslSessionToolsAllowed, wslTerminalAllowed } from './session-tools-policy.js'
 import { bundledSkillsPickerShown } from './bundled-skills.js'
 import { permitsWslApproval, WslClient } from './wsl-client.js'
 import { isWslShare, localFolder, readWslLocation, trimLinuxPath, validLinuxRoot, workspaceLabel, wslKey, type WslLocation } from './wsl-location.js'
@@ -205,11 +205,20 @@ test('WSL trust is per distro and Linux folder. Writes need the specific outstan
   assert.equal(permitsWslApproval(request('commit', 'message', 1, null), 'approveHooks', hash), false)
   assert.equal(permitsWslApproval(request('commit', 'message', 1, hash), 'approveHooks', hash), true)
   assert.equal(permitsWslApproval(request('commit-selected', ['file'], 'message', 1, hash), 'approveHooks', hash), true)
+  assert.equal(permitsWslApproval(request('amend', 'message', 1, hash), 'approveHooks', hash), true)
+  for (const action of ['sync', 'branch', 'amend']) {
+    assert.equal(permitsWslApproval(request(action, hash, 1, null), 'approveHooks', hash), false)
+    assert.equal(permitsWslApproval(request(action, hash, 1, hash), 'trust', hash), false)
+  }
 })
 
 test('unsupported actions cannot start a helper. Closed or unsubscribed clients never silently reconnect', async () => {
   const client = new WslClient(profileId, guest)
-  for (const action of ['sync', 'branch', 'amend', 'worktrees', 'worktree-remove', 'turn-files', 'turn-diff']) {
+  for (const action of ['sync', 'branch', 'amend']) {
+    assert.ok(wslGitCommands.has(action))
+    await assert.rejects(client.git(1, action, [profileId]), (error: Error) => error.message === GIT_SUBSCRIPTION_MISSING)
+  }
+  for (const action of ['worktrees', 'worktree-remove', 'turn-files', 'turn-diff']) {
     assert.equal(wslGitCommands.has(action), false)
     await assert.rejects(client.git(1, action, [profileId]), /unavailable in WSL/)
   }
@@ -220,7 +229,7 @@ test('unsupported actions cannot start a helper. Closed or unsubscribed clients 
   const tab = { wslDistro: distro.name, remote: false, lastSessionId: 'native-id' }
   assert.equal(usesHostCliQuota({ remote: false }), true)
   assert.equal(usesHostCliQuota(tab), false)
-  assert.equal(isCatalogTab(tab, new Set()), false)
+  assert.equal(isCatalogTab(tab, new Set(['native-id'])), true)
   assert.equal(bundledSkillsPickerShown(tab), true)
   assert.equal(sessionBrowserAllowed(tab), false)
   assert.equal(sessionTerminalAllowed(tab), false)
@@ -239,16 +248,34 @@ test('Linux session tools require a shell-enabled WSL Copilot session, separate 
   assert.equal(wslSessionToolsAllowed(undefined), false)
 })
 
+test('WSL browser and terminal eligibility follows each CLI, and never reaches restricted, remote or reviewer sessions', () => {
+  const wsl = { wslDistro: 'Ubuntu' }
+  for (const cli of ['codex', 'claude', 'antigravity'] as const) {
+    assert.deepEqual([wslBrowserAllowed({ ...wsl, cli }), wslTerminalAllowed({ ...wsl, cli })], [true, false])
+    const all = { ...wsl, cli, otherCliConfig: { approval: 'allow-all' } }
+    assert.deepEqual([wslBrowserAllowed(all), wslTerminalAllowed(all), wslSessionToolsAllowed(all)], [true, true, false])
+    for (const extra of [{ wslDistro: '' }, { remote: true }, { sideChat: true }, { reviewer: true }, { tempReviewer: true }, { cli: 'unknown' },
+      { sessionPermissionPreset: 'default' }, { otherCliConfig: { approval: 'invented' } }, { otherCliConfig: [] }, { otherCliConfig: { approval: 'plan' } }]) {
+      assert.equal(wslBrowserAllowed(Object.assign({}, all, extra)), false, cli + JSON.stringify(extra))
+      assert.equal(wslTerminalAllowed(Object.assign({}, all, extra)), false, cli + JSON.stringify(extra))
+    }
+  }
+  assert.equal(wslTerminalAllowed({ ...wsl, cli: 'codex', otherCliConfig: { approval: 'allow-all', sandbox: 'read-only' } }), false)
+  assert.equal(wslTerminalAllowed({ ...wsl, sessionPermissionPreset: 'default' }), true)
+  assert.equal(wslTerminalAllowed({ ...wsl, sessionPermissionPreset: 'read-only' }), false)
+})
+
 test('WSL command boundary rejects file routes, extra authority and malformed input', () => {
   const browser = { kind: 'browser', command: 'snapshot', args: [] }
   const terminal = (request: unknown) => ({ kind: 'terminal', request })
   const write = { action: 'write', id: 'pane', text: 'pwd\r' }
-  for (const tool of [browser, terminal(write), terminal({ action: 'list' }), terminal({ action: 'read', id: 'pane', cursor: 0 }),
+  for (const tool of [browser, terminal(write), terminal({ action: 'list' }), terminal({ action: 'read', id: 'pane', cursor: 0, generation: 'g1' }),
+    { ...browser, command: 'recordings' }, { ...browser, command: 'recording', args: ['r123456'] },
     terminal({ action: 'interrupt', id: 'pane' })]) assert.deepEqual(parseSessionCommand({ tool }), tool)
   for (const tool of [null, { ...browser, save: 'C:/file' }, { ...browser, command: 'test', plan: {}, output: 'C:/result.json' },
     { ...browser, command: 'recording' }, { ...browser, command: 'constructor' }, { ...browser, command: 'request', args: ['../secret'] },
     terminal({ ...write, ownerId: 'other' }), terminal({ ...write, text: 'x'.repeat(64001) }),
-    terminal({ action: 'read', id: 'pane', cursor: -1 }), ...['broadcast', 'split', 'create', 'close', 'restart', 'resize'].map(action => terminal({ action }))]) {
+    terminal({ action: 'read', id: 'pane', cursor: -1 }), terminal({ ...write, generation: 'g1' }), ...['broadcast', 'split', 'create', 'close', 'restart', 'resize'].map(action => terminal({ action }))]) {
     assert.throws(() => parseSessionCommand({ tool }))
   }
 })

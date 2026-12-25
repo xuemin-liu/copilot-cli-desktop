@@ -6,14 +6,19 @@ import { isSideChatOtherCli } from '../../main/side-chat.js'
 import { BrowserIcon, DesktopControlIcon, GitBranchIcon, SideChatIcon } from './Icons.js'
 
 /** Explain the local counterpart of this CLI's toolbar, without offering actions the Linux session can't use. */
-export function WslSessionInfo({ distro, cli, tools, detached = false }: {
+export function WslSessionInfo({ distro, cli, tools, allowAll = false, shellOnly = false, detached = false }: {
   distro: string
   cli: SessionCli
   tools?: DesktopSessionTab['wslSessionTools']
+  /** Desktop launched the CLI with Allow all. */
+  allowAll?: boolean
+  /** This Codex did not take the session tools. */
+  shellOnly?: boolean
   detached?: boolean
 }): JSX.Element {
   const id = useId()
   const [open, setOpen] = useState(false)
+  const name = cli === 'copilot' ? 'Copilot' : sessionCliLabel(cli)
 
   return <>
     <button type="button" className="wsl-info-toggle" popoverTarget={id}
@@ -39,14 +44,27 @@ export function WslSessionInfo({ distro, cli, tools, detached = false }: {
         ? <p>To join, type <strong>join meeting K7QF</strong> using the host’s meeting ID.</p>
         : <p>To join, ask the CLI to run <code>sh "$COPILOT_DESKTOP_MEETING_HELPER" join K7QF</code> with the host’s ID. Confirm in Desktop.</p>}
       <h4>Browser and terminal helpers</h4>
-      {cli !== 'copilot' ? <p>These helpers require Copilot CLI with shell access in WSL.</p>
-        : tools === 'restricted' ? <p>This session is restricted. Start a regular Copilot session with shell access to enable the helpers.</p>
-        : tools !== 'ready' ? <p>Helpers disconnected. Restart this Copilot session to reconnect. If that fails, check the launch log.</p>
+      {tools === 'restricted' ? <p>This session is restricted. Start a regular {name} session {cli === 'copilot' ? 'with shell access'
+        : cli === 'codex' ? 'with a writable sandbox' : 'outside plan mode'} to enable the helpers.</p>
+        : tools !== 'ready' ? <p>Helpers disconnected. Restart this {name} session to reconnect. If that fails, check the launch log.</p>
         : <>
-          <p>Open a <strong>WSL terminal</strong> in this session. Choose <strong>Connect</strong> or <strong>Reconnect</strong> if shown.
-            Ask Copilot to “Run <code>ls -A</code> in my session terminal and read back the result.”</p>
-          <p>If several panes are open, name the tab or split. Shared workspace and SSH terminals are excluded.</p>
-          <p>Open the web app in Browser, then ask Copilot to inspect the page or run a UI test.</p>
+          <p>Open the web app in Browser, then ask {name} to {cli === 'copilot' || cli === 'codex' ? 'inspect the page or run a UI test.'
+            : <>“Read <code>$COPILOT_DESKTOP_BROWSER_GUIDE</code> and inspect the page” or run a UI test.</>}</p>
+          <p>In Browser, <strong>Add to prompt</strong> takes page elements, console errors and recordings. Screenshots can’t be attached in WSL.</p>
+          {cli !== 'copilot' && cli !== 'codex' && !allowAll
+            ? <p>Session terminals need a {name} session launched with Desktop <strong>Allow all</strong>.</p>
+            : <>
+              {cli === 'codex' && !allowAll && <p>Choose <strong>Allow terminal</strong> to let Codex use this session’s WSL terminals in {distro}.
+                It runs commands there outside its sandbox. Using /clear, /resume or /permissions in Codex keeps the access.
+                Choose <strong>Revoke terminal</strong> or restart to end it.</p>}
+              <p>Open a <strong>WSL terminal</strong> in this session. Choose <strong>Connect</strong> or <strong>Reconnect</strong> if shown.
+                Ask {name} to “Run <code>ls -A</code> in my session terminal and read back the result.”</p>
+              <p>If several panes are open, name the tab or split. Shared workspace and SSH terminals are excluded.</p>
+            </>}
+          {cli === 'codex' && shellOnly && <p>This Codex did not accept the session tools. Its shell sandbox blocks the helpers. Update Codex or
+            check its MCP support, then restart the session.</p>}
+          {cli === 'claude' && <p>The helpers are not supported with Claude Code’s shell sandbox (<code>/sandbox</code>).</p>}
+          {cli === 'antigravity' && <p>The helpers are not supported with the <code>--sandbox</code> option of Antigravity.</p>}
         </>}
       <h4>Unavailable in WSL</h4>
       <p>These features rely on Windows files or helpers. Use a supported CLI in a local Windows project.</p>
@@ -57,7 +75,7 @@ export function WslSessionInfo({ distro, cli, tools, detached = false }: {
           <li><span aria-hidden="true">⟳</span> Keep going and scheduled prompts</li>
         </>}
         {!detached && (cli === 'copilot' || isSideChatOtherCli(cli)) && <li><SideChatIcon /> Fork into side chat</li>}
-        {cli === 'codex' && <li><strong>Allow terminal</strong> gives Codex access to local terminals. In WSL it shows <strong>Terminal off</strong>.</li>}
+        {cli !== 'copilot' && <li>AI notes in the Git diff</li>}
       </ul>
     </div>
   </>

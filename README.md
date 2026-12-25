@@ -29,7 +29,7 @@ handle, only input/output/resize events.
   and update the outcome manually. See [task diagnostics](docs/workflow-capabilities.md#task-diagnostics).
 - **Review and fix pull requests from chat**. Type __fix-pr__ in one project chat and __review-pr__ in another. Each uses the current branch’s PR, or you can supply its number or URL. The reviewer posts findings, the author pushes fixes and replies, and the reviewer checks the updated commit. Desktop includes both commands and their watcher. [PR workflows](docs/workflow-followups.md#starting-from-chat)
 - **Automation → Fix issue with deliver-pr** starts an interactive CLI session in a new worktree for a newly assigned GitHub issue. Pick a local repository project, enter `owner/repo`, choose the assignment trigger and list trusted assigners. Select an available CLI, model and supported reasoning effort, then save in **Preview**. Start a matching preview yourself or choose **Enable Automatic for new events**. Existing assignments are skipped. Editing returns the rule to Preview.
-  - Desktop must be running with GitHub CLI signed in. Keep the checkout clean on the current default branch with matching fetch and push destinations. Check **Preview history** for a blocked start or the session branch. Review changes to project settings by editing and saving the rule again.
+  - Desktop must be running with GitHub CLI signed in. Each session starts from the default branch's current commit on GitHub, fetched when needed, so your own checkout can be behind or have unsaved work. Its `origin` needs matching fetch and push destinations. Check **Preview history** for a blocked start or the session branch. Review changes to project settings by editing and saving the rule again.
   - **Require separate merge approval** is off for new delivery rules. The session may merge its PR after plan review, PR review and successful checks. Turn it on to have the session stop until you ask it to merge. Rules saved before this setting was added keep requiring approval until you uncheck it.
   - The session uses the same permission limits as project schedules. It can edit files, test, push a task branch and open a PR. Watch the session for approval requests. Pausing prevents new launches and leaves existing delivery tabs open. Open **Limits** on a saved rule to change its daily starts (default three per UTC day, or choose Unlimited) and shared project concurrency (default two). Rules have no lifetime start limit. A live delivery tab uses a project slot and a regular session tab until stopped or closed.
   - **Investigate** remains the default read-only action. Failed CI checks support investigation only.
@@ -1120,7 +1120,7 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
 - **Starting and resuming.** After Desktop restarts, saved WSL tabs stay dormant until you choose **Resume session**
   or **Start session**, even if the distribution is running. Background checks only reuse an existing connection.
   Open the workspace, use **Rescan repositories** in Git, **Refresh** in Workspace Folder or **Reload** in File to reconnect.
-  The **Choose a saved session** and **Continue the most recent session** resume modes are unavailable, because the Linux picker can change workspaces.
+  Use the **Sessions** panel for saved conversations. The native Linux picker can change workspaces and stays disabled.
   Desktop refuses a Linux Copilot CLI without `--session-id` and `--name`. It shows no **Old CLI** or **CLI changed**
   badge for Linux CLIs. Update the CLI in a WSL terminal, then restart the tab.
   If you changed folder with Copilot's `/cwd`, restarting the tab returns the session to the workspace folder. This
@@ -1128,10 +1128,17 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
 - **Names.** A new Linux Copilot session takes the tab’s title at launch, unless the title contains a double quote or
   control character. Renaming the tab later changes only the Desktop label, and names changed inside the Linux CLI
   are not read back. Other Linux CLIs keep their own names.
-- **Closed sessions.** WSL sessions are absent from the **Sessions** panel, open or closed, and closing one saves no
-  summary. Desktop does not read the Linux conversation store into that panel. An unloaded tab, or one kept open when
-  Desktop restarts, resumes its conversation. After you close a WSL tab, Desktop cannot reopen that conversation.
-  Resume it with the Linux CLI in a WSL terminal.
+- **Session history.** In **New tab → Sessions**, find a Desktop conversation by title, distribution or Linux folder.
+  Choose **Open** to focus a running tab or **Resume** to restart a saved or closed conversation, even after Desktop
+  restarts. Filter by a WSL workspace and choose **Continue most recent WSL session** to use the most recently
+  active eligible conversation across all matching pages. You can narrow the results by CLI, status or collection.
+  Listing saved details leaves stopped distributions asleep. Resume connects to the original distribution.
+  If it fails, check that the distribution is available, open the original WSL workspace to reconnect, and retry.
+- **Resume support.** Copilot CLI, Claude Code, Codex CLI and Antigravity CLI need a saved conversation ID and
+  a verifiable record in that distribution's Linux store. Restore a missing linked worktree at its original path
+  before retrying. Desktop won't substitute another folder, distribution or conversation. History covers tabs
+  tracked by Desktop, excluding sessions closed before this feature or started outside Desktop. You can add and
+  edit summaries in Sessions. Automatic close summaries and session export are unavailable for WSL.
 - **[Joining meetings](#joining-meetings-from-wsl)** is available in shell-enabled Copilot CLI tabs.
 - **WSL terminal** opens your interactive Linux shell in the workspace. A Windows project can still open a standalone
   WSL terminal. That leaves the Windows project’s sessions and Git panel on Windows.
@@ -1149,7 +1156,7 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   `~/.copilot-desktop-git-discarded` in that distribution. They stay until you remove them. Discard is unavailable
   in your home folder or a folder that contains it, and when your home folder path goes through a link. Untracked
   files on a Windows drive (`/mnt/c`) cannot be discarded. The folder picker notes these limits.
-  Use the WSL terminal to sync, amend or change branches.
+  The [Git panel](docs/git-panel.md) also syncs and publishes branches, switches and creates branches, and amends unpublished commits using Linux Git.
 - **Skills** offers all nine [bundled skills](#bundled-skills-picker). Desktop installs them in the Linux CLI’s user skills
   directory when a session starts. The matching PR tools and state live under `.copilot-desktop-workflows` in
   the CLI home. Keep that home in native Linux storage. Desktop preserves edited and independently installed
@@ -1260,6 +1267,9 @@ To test file copying after `pnpm build`, run `node scripts/wsl-file-clipboard-ch
 Windows with a test distribution that has Linux Node.js 24 or later. The check creates a private folder under
 `/tmp`, opens an isolated Desktop window and replaces the Windows clipboard with synthetic test data.
 
+To test the browser and terminal connection of Codex, Claude Code and Antigravity, run
+`node scripts/wsl-cli-tools-check.mjs <distribution>` the same way. It uses the installed Codex and sends no prompt to any model.
+
 ### WSL session toolbar
 
 Select **WSL · distribution** in the session header to see which controls are available for your CLI and window.
@@ -1279,7 +1289,11 @@ The following controls are unavailable in WSL. To use them, start a compatible C
 | Monitor | Opens **Desktop control** for Copilot CLI when allowed in Settings. |
 | **⟳** | Opens **Keep going and scheduled prompts** for Copilot CLI. |
 | Overlapping speech bubbles | Opens **Fork into side chat** for Copilot CLI, Claude Code or Codex in the main window. |
-| **Allow terminal** | Gives an eligible Codex session access to its local terminals. **Terminal off** in WSL refers to this access. You can still open a WSL terminal yourself. |
+
+Copilot, Codex, Claude Code and Antigravity can inspect the page in **Browser**, run UI tests and read recordings you add to the prompt.
+**Allow terminal** lets an eligible Codex session use its own WSL terminals. Claude Code and Antigravity need Desktop
+**Allow all** for that. See which launches qualify for [browser](docs/browser-debug.md#native-wsl-workspaces) and
+[terminal](docs/workspace-terminals.md#native-wsl-workspaces) access.
 
 ### Joining meetings from WSL
 
