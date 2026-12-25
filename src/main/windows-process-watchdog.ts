@@ -19,6 +19,11 @@ function reportFailure(error: unknown): void {
   failureReporter(`Windows child-process watchdog is unavailable: ${error instanceof Error ? error.message : String(error)}`)
 }
 
+/** Pass on what a helper process, whose own watchdog failed, already worded. */
+export function reportWindowsProcessWatchdogFailure(message: string): void {
+  failureReporter(message)
+}
+
 function loadJobApi() {
   const koffi = createRequire(import.meta.url)('koffi') as typeof import('koffi').default
   const kernel = koffi.load('kernel32.dll')
