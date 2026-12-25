@@ -1,8 +1,6 @@
 import { EventEmitter } from 'node:events'
-import { execFile } from 'node:child_process'
 import { join } from 'node:path'
-import { promisify } from 'node:util'
-import { windowsSystemExecutable } from './resolve-copilot.js'
+import { killWindowsProcessTree } from './process-tree.js'
 import { detectApprovalPrompt, extractSessionId } from './approval-heuristic.js'
 import { copilotSessionRoot } from './session-fork.js'
 import { SessionPermissionMonitor, readSessionLogBoundary, statSessionLog } from './session-permission-monitor.js'
@@ -24,7 +22,6 @@ import { sessionToolsSpawnEnvironment } from './session-tools-policy.js'
 // Copilot may include the current mode and approval policy between the navigation hints.
 const PROMPT_FOOTER = /(?:^|\s)open sidebar · (?:[\w -]{1,40} · ){0,2}\/ commands · \? help · tab next tab(?: [\w./:-]{1,80}(?: \(\d+(?:\.\d+)?x\))?)?$/i
 
-const execFileAsync = promisify(execFile)
 const MAX_OUTPUT_LINES = 500
 // Bounds on top of the line count: a single newline-free burst (or one very
 // long line) could otherwise grow `pendingLine`/`outputLines` without limit
@@ -49,6 +46,8 @@ export interface PtySessionOptions {
   rows?: number
   spawnPty: SpawnPtyFn
   worktreeTimeoutMinutes?: number
+  /** The full commit a new worktree starts from, for a rule. Without it, that is the project's own `HEAD`. */
+  worktreeStart?: string
   forceKillTimeoutMs?: number
   sessionId?: string | null
   discoverSessionIdFromOutput?: boolean
@@ -616,6 +615,7 @@ export class PtySession extends EventEmitter {
         rows: spawnRows,
         signal: this.startupAbort.signal,
         worktreeTimeoutMinutes: this.options.worktreeTimeoutMinutes,
+        ...(this.options.worktreeStart ? { worktreeStart: this.options.worktreeStart } : {}),
       })
       if (this.stopping || this.startupAbort.signal.aborted) {
         pty.kill()
@@ -827,12 +827,7 @@ export class PtySession extends EventEmitter {
     const exited = new Promise<void>((resolve) => this.once('exit', resolve))
 
     if (process.platform === 'win32' && pty.pid) {
-      try {
-        await execFileAsync(windowsSystemExecutable('taskkill.exe'), ['/PID', String(pty.pid), '/T', '/F'], {
-          windowsHide: true,
-          timeout: 5_000,
-        })
-      } catch {
+      if (!await killWindowsProcessTree(pty.pid)) {
         try { pty.kill() } catch { pty.dispose?.() }
       }
     } else {

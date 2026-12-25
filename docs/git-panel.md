@@ -79,7 +79,11 @@ parent and author, and the history is no longer.
   hooks that are listed and approved.
 - **If Git cannot answer, the answer is no.** A failed, timed-out or cut-short read of "is it published?" (or of whether the commit is a
   merge) refuses the amend rather than assuming the commit is local; the Amend control shows the error. A remote branch whose name merely
-  ends in `HEAD` (`origin/feature/HEAD`) counts as a published branch; only the remote's own `HEAD` pointer is ignored.
+  ends in `HEAD` (`origin/feature/HEAD`) counts as a published branch. Only the remote's own `HEAD` pointer is ignored.
+  In a single-branch clone, the fetch settings may omit another branch you publish. If Git cannot map its upstream
+  to a tracking ref, Amend stays unavailable for that tip and its ancestors, even on another branch. You can still
+  make a new commit and publish it. A tracking ref that is mapped but absent, as in a newly cloned empty repository,
+  does not by itself block Amend.
 - **The message is loaded whole or not at all.** The box is prefilled with the complete last message; one longer than the 100,000
   characters an amend accepts is refused ("too long to edit here") instead of being shortened and then silently saved that way.
 - It needs something to change: stage files or change the message. A message-only amend works with nothing staged. Git's refusal
@@ -87,6 +91,19 @@ parent and author, and the history is no longer.
 - The same checks as a commit apply: unresolved conflicts, an unseen staged submodule update, and Git needing to know who you are.
 
 ## Fetch, pull and push
+
+In a WSL workspace the panel runs Git in the selected distribution, in the repository or linked worktree
+shown in the header. Fetch, pull, push, publish, branch changes and amend use that distribution’s Git
+configuration and repository approvals. Set up noninteractive credentials there. If Git needs you to
+sign in or accept an SSH host key, do that in the distribution’s terminal, then retry.
+If Desktop loses contact during a write, rescan and check the local and remote branches before retrying.
+Cancelling a push cannot undo changes already accepted by the remote.
+
+Switching branches opens a confirmation in Desktop and checks again for active sessions before changing
+files. Git refuses to switch to a branch checked out in another worktree. To resolve a failed pull or
+merge conflict with a writable WSL Copilot session, open the docked panel and choose **Add resolution
+request to prompt**. Review and send the request yourself. Desktop does not lock the repository during
+this manual task. Wait for Copilot to finish and check the result before pushing.
 
 Under the branch name are **Fetch**, **Pull** and **Push**. Expand **Live Git output** beside these controls to follow a running command. **Cancel** stops the whole process tree. Two minutes is the limit.
 
@@ -101,8 +118,9 @@ Under the branch name are **Fetch**, **Pull** and **Push**. Expand **Live Git ou
 - **Push** sends the confirmed commit of the current branch to the branch of the same name on its upstream, with an explicit refspec,
   so a push the remote would have to overwrite is refused (the panel never forces, and ignores a configured `+` refspec). A branch that tracks a
   differently named branch is not pushed from the panel.
-- **Publish…** replaces Push for a branch with no upstream. It asks which remote, says what it will do, and sends nothing until you
-  confirm; then the branch is pushed and becomes that branch's upstream.
+- **Publish…** replaces Push when Git cannot determine the upstream. Choose a remote and confirm to send the branch
+  and set its upstream. A restricted fetch mapping may leave the upstream unresolved even after a successful publish.
+  With a known upstream and no ahead count, Push remains available for the first commit in a clone of an empty remote.
 - **A click is for the branch and commit on screen.** Pull, Push and the Publish confirmation carry the branch and its commit; if
   another terminal or Copilot has switched branches or committed since, the request is refused and nothing is sent, so a
   confirmation for one branch can never publish another. The check is repeated while the command runs: a pull looks again after
@@ -219,7 +237,7 @@ the files that changed between the start and the end of that turn, and open a fi
 ## Branches
 
 The **Branches** tab lists the local branches of the selected repository, newest commit first: the current one is marked, and each
-shows its upstream (`↑` commits to push, `↓` to pull, "local only", or "upstream gone") and its last commit.
+shows its upstream (`↑` commits to push, `↓` to pull, "no upstream", or "upstream gone") and its last commit.
 
 - **Suggest name** fills the editable branch field from the first line of the repository's commit draft outside amend mode. If
   the draft cannot supply a name, enter a short **Task title** and click **Suggest from title**. The suggestion uses an established

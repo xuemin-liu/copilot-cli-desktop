@@ -83,9 +83,9 @@ export class RecordingRegistry {
     for (const key of [...this.entries.keys()]) if (key.startsWith(`${profileId}\u0000`)) this.entries.delete(key)
   }
 
-  /** What the owner's CLI may list: only recordings the user added to the prompt. */
-  shared(profileId: string, owner: string, now: number): (Pick<RecordingSummary, 'id' | 'name' | 'actionCount' | 'pageCount' | 'gapCount'> & { durationMs: number; startedAt: string })[] {
-    return (this.entries.get(this.key(profileId, owner)) ?? []).filter(entry => entry.log.shared).map(entry => {
+  /** What the owner's CLI may list: only recordings the user added to the prompt. `readable` narrows them to one process. */
+  shared(profileId: string, owner: string, now: number, readable: (log: RecordingLog) => boolean = () => true): (Pick<RecordingSummary, 'id' | 'name' | 'actionCount' | 'pageCount' | 'gapCount'> & { durationMs: number; startedAt: string })[] {
+    return (this.entries.get(this.key(profileId, owner)) ?? []).filter(entry => entry.log.shared && readable(entry.log)).map(entry => {
       const summary = entry.log.summary(now)
       return { id: summary.id, name: summary.name, actionCount: summary.actionCount, pageCount: summary.pageCount, gapCount: summary.gapCount,
         durationMs: summary.elapsedMs, startedAt: new Date(entry.log.startedAt).toISOString() }
@@ -93,8 +93,8 @@ export class RecordingRegistry {
   }
 
   /** One shared recording as the CLI reads it, with the label choice made when it was shared. */
-  sharedExport(profileId: string, owner: string, id: string, now: number): RecordingExport {
-    const entry = (this.entries.get(this.key(profileId, owner)) ?? []).find(item => item.log.id === id && item.log.shared)
+  sharedExport(profileId: string, owner: string, id: string, now: number, readable: (log: RecordingLog) => boolean = () => true): RecordingExport {
+    const entry = (this.entries.get(this.key(profileId, owner)) ?? []).find(item => item.log.id === id && item.log.shared && readable(item.log))
     if (!entry) throw new Error('Recording not found. Only recordings the user added to this session\'s prompt can be read; run recordings to list them.')
     return entry.log.export(now, { labels: entry.sharedLabels })
   }

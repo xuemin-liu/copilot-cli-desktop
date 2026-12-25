@@ -1,4 +1,4 @@
-// Bundled and run by Linux Node in the calling Copilot shell. Only structured commands
+// Bundled and run by Linux Node in the calling CLI's shell, or as the MCP server that Codex starts. Only structured commands
 // and PNG bytes cross to Desktop. All user-selected files stay on this side of the socket.
 import { constants } from 'node:fs'
 import { open, readFile, realpath, statfs, writeFile } from 'node:fs/promises'
@@ -9,6 +9,11 @@ import { MAX_BASELINE_BYTES, MAX_TEST_BYTES } from './browser-test-plan.js'
 import { MAX_TOOL_REPLY } from './wsl-protocol.js'
 import { terminalLineRequest } from './wsl-terminal-line.js'
 import { MAX_GIT_NOTES_STDIN, readBoundedStdin } from './git-notes-helper.js'
+import { serveCodexMcp } from './wsl-codex-mcp.js'
+
+// Codex's loader runs the bytes it has checked. Those have no file of their own, so it names the folder.
+const mcp = import.meta.dirname === undefined
+const directory = import.meta.dirname ?? process.argv[1]!
 
 async function linuxPath(path: string, extension: string): Promise<string> {
   if (!path.startsWith('/') || path !== resolve(path) || /[\\\x00-\x1f]/.test(path) || /^\/mnt\/[a-z]\//i.test(path)
@@ -37,13 +42,16 @@ async function input(path: string, extension: string, limit: number): Promise<Bu
   } finally { await file.close() }
 }
 
-async function send(tool: unknown) {
+async function send(tool: unknown, signal?: AbortSignal) {
   let secret: string
-  try { secret = JSON.parse(await readFile(import.meta.dirname + '/state.json', 'utf8')).secret }
+  try { secret = JSON.parse(await readFile(directory + '/state.json', 'utf8')).secret }
   catch { throw new BrowserTestRejectedError('Missing WSL helper state. Restart the session to reconnect.') }
   const line = JSON.stringify({ secret, pid: process.pid, sessionId: process.env.COPILOT_AGENT_SESSION_ID, args: [], tool }) + '\n'
   if (Buffer.byteLength(line) > 15 * 1024 * 1024) throw new BrowserTestRejectedError('Session request too large.')
-  const socket = connect(import.meta.dirname + '/socket')
+  signal?.throwIfAborted()
+  const socket = connect(directory + '/socket')
+  const abort = () => { socket.destroy() }
+  signal?.addEventListener('abort', abort, { once: true })
   const chunks: Buffer[] = []
   let bytes = 0
   let result
@@ -56,9 +64,17 @@ async function send(tool: unknown) {
       chunks.push(chunk)
     }
     result = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-  } catch {
+  } catch (error) {
+    // The connection itself was refused, so Desktop received nothing.
+    if (['EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException | undefined)?.code ?? '')) {
+      throw new BrowserTestRejectedError('The shell sandbox of this CLI blocks the Desktop helper. Nothing was sent. In Codex, use the '
+        + 'session_terminal and session_browser tools. In another CLI, ask the user to run this session without its shell sandbox.')
+    }
     throw new Error('WSL helper disconnected. Check the outcome before repeating any input. Restart the session to reconnect.')
-  } finally { socket.destroy() }
+  } finally {
+    signal?.removeEventListener('abort', abort)
+    socket.destroy()
+  }
   if (!result.ok && result.rejected === true) throw new BrowserTestRejectedError(result.message)
   if (!result.ok) throw new Error(result.message)
   return JSON.parse(result.message)
@@ -138,5 +154,7 @@ async function run(kind: string, command: string, args: string[]) {
 
 process.umask(0o077)
 const [kind, command = 'status', ...args] = process.argv.slice(2)
-try { console.log(JSON.stringify(await run(kind!, command, args))) }
-catch (error) { console.error(error instanceof Error ? error.message : 'Session tool failed.'); process.exitCode = 1 }
+try {
+  if (mcp) await serveCodexMcp(process.stdin, process.stdout, send, () => readFile(directory + '/browser.md', 'utf8'))
+  else console.log(JSON.stringify(await run(kind!, command, args)))
+} catch (error) { console.error(error instanceof Error ? error.message : 'Session tool failed.'); process.exitCode = 1 }

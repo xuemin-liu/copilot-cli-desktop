@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
@@ -770,6 +770,38 @@ test('Claude sends a conversation only to the selected model after verifying its
   const request = JSON.parse(requests[0]!.body)
   assert.equal(request.model, 'claude-model')
   assert.match(request.message.content[0].text, /Sensitive fixture text/)
+})
+
+test('cancelling a close summary during the help check ends what the CLI started too', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'summary-claude-cancel-test-'))
+  t.after(() => rm(home, { recursive: true, force: true, maxRetries: 5 }))
+  const project = join(home, 'projects', 'workspace'), ready = join(home, 'ready')
+  await mkdir(project, { recursive: true })
+  await writeFile(join(project, `${id}.jsonl`), jsonl(
+    { type: 'user', sessionId: id, message: { role: 'user', content: 'Fixture text' } },
+    { type: 'assistant', sessionId: id, message: { role: 'assistant', model: 'claude-model', content: 'Work complete' } },
+  ))
+  const fakeCli = join(home, 'fake-claude.cjs')
+  await writeFile(fakeCli, `
+    // Detached on Windows, or Node itself would end it together with its parent.
+    const child = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true, detached: process.platform === 'win32' })
+    require('node:fs').writeFileSync(${JSON.stringify(ready)}, String(child.pid))
+    setInterval(() => {}, 1000)
+  `)
+  const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true } catch { return false } }
+  const until = async (done: () => boolean, what: string, ms: number): Promise<void> => {
+    for (const end = Date.now() + ms; !done(); await new Promise(resolve => setTimeout(resolve, 50))) assert.ok(Date.now() < end, `timed out waiting for ${what}`)
+  }
+  const cancel = new AbortController()
+  const launch = { command: process.execPath, prefixArgs: [fakeCli], version: '1.0.0', cwd: home, env: { CLAUDE_CONFIG_DIR: home } }
+  const refused = assert.rejects(generateCloseSummary('claude', id, launch, cancel.signal), { name: 'AbortError' })
+  await until(() => existsSync(ready) && Number(readFileSync(ready, 'utf8')) > 1, 'the CLI to start its child', 60_000)
+  const child = Number(readFileSync(ready, 'utf8'))
+  t.after(() => { if (alive(child)) process.kill(child) })
+  assert.ok(alive(child))
+  cancel.abort()
+  await refused
+  await until(() => !alive(child), 'the child of the CLI to end', 5_000)
 })
 
 test('Antigravity supports substantive slash tasks, ignores control commands, and separates goal usability from reply freshness', async t => {

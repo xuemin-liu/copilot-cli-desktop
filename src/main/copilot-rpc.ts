@@ -1,12 +1,17 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createConnection, type Socket } from 'node:net'
 import type { CopilotResolution } from './types.js'
 import { withCopilotPathAdditions } from './resolve-copilot.js'
 import { secretEnvArgs } from './secure-credentials.js'
-import { detachedGroup, killProcessTree, startProcessWatchdog } from './process-tree.js'
-import type { ProcessWatchdogLease } from './windows-process-watchdog.js'
+import { startPipedProcess, type PipedProcess } from './piped-process.js'
 
 const MAX_FRAME_BYTES = 8 * 1024 * 1024
+
+interface PendingRequest {
+  method: string
+  resolve: (value: unknown) => void
+  reject: (error: Error) => void
+  timer?: NodeJS.Timeout
+}
 
 export class CopilotRpcError extends Error {
   constructor(
@@ -25,23 +30,20 @@ export class CopilotRpcError extends Error {
  * Protocol reference: github/copilot-sdk nodejs/src/generated/rpc.ts.
  */
 export class CopilotRpc {
-  private readonly child: ChildProcessWithoutNullStreams | null
+  private readonly child: PipedProcess | null
   private readonly socket: Socket | null
-  private readonly watchdog: ProcessWatchdogLease | null
   private buffer = Buffer.alloc(0)
   private sequence = 0
   private closed = false
-  private readonly pending = new Map<number, {
-    method: string
-    resolve: (value: unknown) => void
-    reject: (error: Error) => void
-    timer: NodeJS.Timeout
-  }>()
+  private started = false
+  /** Time limits of requests made before the helper runs. The time Windows takes to start it is not part of them. */
+  private readonly waiting: (() => void)[] = []
+  private readonly pending = new Map<number, PendingRequest>()
 
   constructor(resolution: CopilotResolution | { port: number }, cwd = process.cwd(), env: NodeJS.ProcessEnv = process.env) {
     if ('port' in resolution) {
       this.child = null
-      this.watchdog = null
+      this.started = true
       this.socket = createConnection({ host: '127.0.0.1', port: resolution.port })
       this.socket.on('data', (chunk: Buffer) => this.read(chunk))
       this.socket.on('error', () => this.fail(new CopilotRpcError('The session control connection is not ready. Wait for Copilot to finish starting, or restart this tab.')))
@@ -49,45 +51,49 @@ export class CopilotRpc {
       return
     }
     this.socket = null
-    this.child = spawn(resolution.command, [
-      ...resolution.prefixArgs,
-      ...secretEnvArgs(env),
-      '--headless', '--stdio', '--no-auto-update',
-    ], {
+    this.child = startPipedProcess({
+      file: resolution.command,
+      args: [...resolution.prefixArgs, ...secretEnvArgs(env), '--headless', '--stdio', '--no-auto-update'],
       cwd,
       env: withCopilotPathAdditions({ ...env, NODE_DEBUG: '' }, resolution.pathAdditions),
-      windowsHide: true,
-      detached: detachedGroup(),
-      stdio: 'pipe',
+      // Drain logs without exposing credentials or session contents to the UI.
+      drainStderr: true,
     })
-    this.watchdog = this.child.pid ? startProcessWatchdog(this.child.pid) : null
     this.child.stdout.on('data', (chunk: Buffer) => this.read(chunk))
-    // Drain logs without exposing credentials or session contents to the UI.
-    this.child.stderr.resume()
-    this.child.stdin.on('error', () => this.fail(new CopilotRpcError('Copilot RPC connection closed')))
-    this.child.on('error', () => this.fail(new CopilotRpcError('Could not start the Copilot RPC helper')))
-    this.child.on('exit', () => {
-      this.watchdog?.release()
-      this.fail(new CopilotRpcError('Copilot RPC helper exited. Update Copilot CLI if background RPC is unavailable.'))
-    })
+    this.child.started.then(() => {
+      this.started = true
+      for (const start of this.waiting.splice(0)) start()
+    }, () => this.fail(new CopilotRpcError('Could not start the Copilot RPC helper')))
+    // A helper that could not start also counts as exited, but has its own message above.
+    const ended = (): void => {
+      this.child!.started.then(() => this.fail(new CopilotRpcError('Copilot RPC helper exited. Update Copilot CLI if background RPC is unavailable.')), () => {})
+    }
+    void this.child.exited.then(ended)
+    this.child.stdout.once('end', ended)
   }
 
   request(method: string, params: Record<string, unknown> = {}, timeoutMs = 30_000): Promise<unknown> {
     if (this.closed) return Promise.reject(new CopilotRpcError('Copilot RPC connection is closed', undefined, method))
     return new Promise((resolve, reject) => {
       const id = ++this.sequence
-      const timer = setTimeout(() => {
-        this.pending.delete(id)
-        reject(new CopilotRpcError(`Copilot ${method} timed out`, undefined, method))
-      }, timeoutMs)
-      this.pending.set(id, { method, resolve, reject, timer })
+      const request: PendingRequest = { method, resolve, reject }
+      const start = (): void => {
+        if (!this.pending.has(id)) return
+        request.timer = setTimeout(() => {
+          this.pending.delete(id)
+          reject(new CopilotRpcError(`Copilot ${method} timed out`, undefined, method))
+        }, timeoutMs)
+      }
+      this.pending.set(id, request)
+      if (this.started) start()
+      else this.waiting.push(start)
       this.send({ jsonrpc: '2.0', id, method, params })
     })
   }
 
   private send(message: object): void {
     const body = JSON.stringify(message)
-    const stream = this.socket ?? this.child?.stdin
+    const stream = this.socket ?? this.child
     stream?.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`)
   }
 
@@ -144,15 +150,8 @@ export class CopilotRpc {
   async stop(): Promise<void> {
     this.fail(new CopilotRpcError('Copilot RPC helper stopped'))
     this.socket?.destroy()
-    if (!this.child) return
-    this.child.stdin.destroy()
-    try {
-      if (this.child.exitCode !== null || this.child.signalCode !== null || !this.child.pid) return
-      // Stop the whole helper tree, never any of the independent interactive PTYs.
-      await killProcessTree(this.child.pid)
-    } finally {
-      this.watchdog?.release()
-    }
+    // Stop the whole helper tree, never any of the independent interactive PTYs.
+    await this.child?.stop()
   }
 }
 
