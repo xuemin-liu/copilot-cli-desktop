@@ -346,7 +346,7 @@ const MIN_PASTE_EVIDENCE = 60
  * Whether the prompt box shows exactly the text just pasted into a box that was empty: the CLI's own marker for a long paste,
  * with the size it reports, or the text itself. A box too small for the text shows its end.
  */
-export function pasteLanded(composer: Composer | null, pasted: string): boolean {
+export function pasteLanded(composer: Composer | null, pasted: string, { requireClipEvidence = false } = {}): boolean {
   if (composer?.state !== 'text' || !composer.cursorAtEnd) return false
   const text = pasted.replace(/\r\n?/g, '\n').replace(CONTROL_CHARS, '')
   const breaks = text.split('\n').length - 1
@@ -355,7 +355,8 @@ export function pasteLanded(composer: Composer | null, pasted: string): boolean 
   const chars = /^\[PastedContent(\d+)chars\]$/i.exec(composer.text)
   if (chars) return Number(chars[1]) === text.length || Number(chars[1]) === [...text].length
   const whole = text.replace(/\s+/g, '')
-  return whole !== '' && (composer.text === whole || (composer.text.length >= MIN_PASTE_EVIDENCE && whole.endsWith(composer.text)))
+  return whole !== '' && (composer.text === whole || ((!requireClipEvidence || composer.clipped === true)
+    && composer.text.length >= MIN_PASTE_EVIDENCE && whole.endsWith(composer.text)))
 }
 
 /** The whole text of held keys, for the person to copy: without cursor keys, terminal replies and other controls. */

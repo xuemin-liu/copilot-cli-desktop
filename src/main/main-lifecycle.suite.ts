@@ -219,6 +219,7 @@ interface Harness {
   /** One pass of the keep-going and schedule timer, which the app runs every second. */
   desktopSendTick():void
   expireReceiptWait(tabId: string): void
+  insertDesktopText(tabId: string, text: string): void
   refuseNextDesktopJournalBegin(beforeRefusal: () => void): void
   /** The tab's keep-going loop is due now instead of after its wait. */
   keepGoingDue(tabId:string):void
@@ -1254,6 +1255,9 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           seedHeldInputForTest: (tabId, items) => { heldInput.set(tabId, [...items]); },
           readHeldInputForTest: (tabId) => heldInput.get(tabId),
           desktopSendTick: () => desktopSendTick(),
+          insertDesktopText(tabId, text) {
+            writePromptPaste(tabId, managedTabs.get(tabId).session, taskPasteSequence(text));
+          },
           expireReceiptWait(tabId) {
             const pending = wslPromptRecovery.get(promptDrafts.get(tabId));
             if (pending?.waitingSince === undefined) throw new Error('Missing receipt wait');
@@ -15561,6 +15565,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
   'answer boxed choice', 'answer boxed twice', 'answer boxed number', 'answer boxed typed', 'manual after two shells',
   'answer boxed numbers', 'answer boxed down number', 'answer boxed down cancel', 'answer boxed other',
   'erased unknown draft', 'unrelated echo', 'partial echo', 'collapsed echo', 'probe timeout', 'echo changed during probe',
+  'delivery suffix', 'delivery suffix takeover', 'delivery tall', 'delivery lost paste', 'delivery lost Enter', 'delivery erased insertion',
   'answer boxed other number', 'answer boxed multiline', 'answer unknown layout', 'answer unknown keep going',
   'answer before poll', 'answer read gap', 'answer two steps', '/rename New name', '/changelog', '/undo', '/login', '/statusline',
   'answer choice', 'answer typed', 'answer then queue', 'queued while working', 'first quick', 'first abort', 'first missing',
@@ -15602,7 +15607,10 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     }
     h.desktopSendTick()
     await pause(250)
-    if (!action.endsWith('keep going')) await h.request('desktop:schedule-create', tab, { recipient: control.recipient, text: 'Check CI', kind: 'once', at: Date.now() })
+    const schedule = (text: string) => h.request('desktop:schedule-create', tab, { recipient: control.recipient, text, kind: 'once', at: Date.now() })
+    const longText = 'Do not run the release job until all of the following checks have completed and the person has confirmed.'
+    if (!action.endsWith('keep going')) await schedule(action.startsWith('delivery suffix') ? longText :
+      action === 'delivery tall' ? 'Check each test report. '.repeat(31).trim() : 'Check CI')
     if (action === 'manual read gap') {
       unavailable = true
       h.desktopSendTick()
@@ -15717,7 +15725,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     if (action === '/clear' || action === '/new') await write(action)
     if (action.startsWith('model')) await write('/model')
     if (['cancelled /resume', 'double Esc', 'open picker'].includes(action)) await write('/resume')
-    if (!first && !['panel transcript idle', 'erased unknown draft'].includes(action) && !/^answer (boxed|unknown) /.test(action)) await write('\r')
+    if (!first && !action.startsWith('delivery ') && !['panel transcript idle', 'erased unknown draft'].includes(action) && !/^answer (boxed|unknown) /.test(action)) await write('\r')
     if (action === 'answer two steps') {
       frame('Other', 'Enter to confirm · Esc to cancel')
       h.desktopSendTick()
@@ -15783,6 +15791,12 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     }
     if (action === 'changed recipient') control.recipient = 'wsl:' + 'b'.repeat(64)
     if (action !== 'open picker' && action !== 'panel transcript idle') frame()
+    if (action === 'delivery erased insertion') {
+      await write('a')
+      h.insertDesktopText(tab, ' example.txt')
+      await write('\x15')
+      frame()
+    }
     if (action === 'manual quick') await write('\x1b[I') // A focus report is not an edit.
     if (action.endsWith('draft')) {
       await pause(200)
@@ -15823,7 +15837,7 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
       await waitFor(pasted, messages => messages.length === 1, 'confirmed restart can nudge again')
       return
     }
-    if (['unknown control', 'unlisted approval', 'answer unknown layout', 'erased unknown draft'].includes(action)) {
+    if (['unknown control', 'unlisted approval', 'answer unknown layout', 'erased unknown draft', 'delivery erased insertion'].includes(action)) {
       assert.deepEqual(pasted(), [])
       h.expireReceiptWait(tab)
       h.desktopSendTick()
@@ -15854,13 +15868,47 @@ for (const action of ['empty Enter', 'double Enter', 'cancelled /resume', 'doubl
     const echo = pasted()[0]!.slice(6, -6).replace(/\n/g, '\r\n  ')
     delayProbe = action === 'probe timeout' || action === 'echo changed during probe'
     spawn.emitData('\x1b[?25l')
+    if (action.startsWith('delivery suffix')) {
+      frame(longText.slice(7))
+      if (action.endsWith('takeover')) await write('x')
+      await pause(2000)
+      assert.deepEqual(spawn.written.slice(inputs), [], 'a long suffix without the opening instruction is never submitted or cleared')
+      if (action.endsWith('takeover')) assert.equal(await h.request<string>('desktop:unsent-input', tab), 'x')
+      return
+    }
+    if (action.startsWith('delivery lost')) {
+      if (action.endsWith('Enter')) {
+        frame(echo)
+        await waitFor(() => spawn.written.slice(inputs).includes('\r'), Boolean, 'first Enter')
+        frame()
+        h.expireDesktopSend(tab)
+      }
+      const uncertain = async () => (await h.request('desktop:get-state')).workflowDeliveries!.find(row => row.state === 'uncertain')
+      await waitFor(uncertain, Boolean, 'uncertain handoff')
+      await h.request('desktop:delivery-action', (await uncertain())!.id, 'discard')
+      frame()
+      await schedule('Next prompt')
+      await pause(2150)
+      for (let i = 0; i < 3; i++) { h.desktopSendTick(); await pause(80) }
+      assert.equal(pasted().length, 1)
+      h.expireReceiptWait(tab)
+      h.desktopSendTick()
+      const held = (await h.request('desktop:get-state')).schedules!.find(row => row.pending?.hold === 'receipt')?.pending
+      assert.ok(held)
+      const confirmation = await h.request<{ token: string }>('desktop:schedule-recipient', held.id)
+      await h.request('desktop:schedule-occurrence', held.id, 'send-now-here', confirmation.token)
+      await waitFor(pasted, messages => messages.length === 2, 'the next prompt can proceed after confirmation')
+      assert.ok(pasted()[1]!.includes('Next prompt'))
+      return
+    }
     if (action === 'unrelated echo' || action === 'partial echo') {
       frame(action === 'unrelated echo' ? 'unrelated draft' : echo.split('\r\n')[0]!)
       await pause(1900)
       assert.deepEqual(spawn.written.slice(inputs), [], 'neither submit nor clear an unverified paste')
       return
     }
-    frame(action === 'collapsed echo' ? '[Paste #1 +2 lines]' : echo)
+    frame(action === 'collapsed echo' ? '[Paste #1 +2 lines]' : action === 'delivery tall'
+      ? echo.split('\r\n').flatMap(line => line.match(/.{1,48}/g)!).join('\r\n  ') : echo)
     if (delayProbe) {
       await waitFor(() => !!releaseProbe, Boolean, 'probe pending after the matching echo')
       await write('my unsaved question')

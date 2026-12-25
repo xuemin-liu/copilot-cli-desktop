@@ -159,7 +159,7 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
 
 /** What the prompt box shows on the current screen. `text` has no whitespace, so the CLI's own line wrapping does not matter.
  * `cursorAtEnd` is false only when a visible cursor is somewhere else. */
-export type Composer = { state: 'empty' } | { state: 'text'; text: string; cursorAtEnd: boolean }
+export type Composer = { state: 'empty' } | { state: 'text'; text: string; cursorAtEnd: boolean; clipped?: true }
 
 /** Commands that only show or change something in the CLI. Everything else that starts with `/` may start a turn. */
 const LOCAL_COMMANDS = new Set(['/usage', '/clear', '/help', '/model', '/status'])
@@ -314,6 +314,7 @@ export class TerminalActivity {
     if (last < 0) return null
     return {
       state: 'text',
+      ...(this.cli === 'copilot' && overflowRow.test(first) ? { clipped: true as const } : {}),
       text: body.slice(overflowRow.test(first) ? 1 : 0).join('').replace(/\s+/g, ''),
       cursorAtEnd: this.cursorHidden || (screen.cursorY === top + 1 + last && screen.cursorX >= body[last]!.trimEnd().length),
     }
@@ -446,7 +447,10 @@ export class TerminalActivity {
   private logicalTail(): string[] {
     const screen = this.term.buffer.active
     const rows: string[] = []
-    for (let i = screen.baseY + this.term.rows - 1; i >= screen.baseY && rows.length < 15; i--) {
+    // The Copilot composer can occupy half a tall terminal. Its top border
+    // and the status just above it must survive classification.
+    const limit = this.cli === 'copilot' ? this.term.rows : 15
+    for (let i = screen.baseY + this.term.rows - 1; i >= screen.baseY && rows.length < limit; i--) {
       const line = screen.getLine(i)
       if (!line) break
       let text = line.translateToString(true)

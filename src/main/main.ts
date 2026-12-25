@@ -852,7 +852,7 @@ async function deliverPromptToSession(window: BaseWindow, profileId: string, tar
 }
 function writePromptPaste(tabId: string, session: PtySession, paste: string): void {
   if (keepGoingLoops.has(tabId) || desktopSendTurns.has(tabId)) noteDesktopSendInput(tabId, paste)
-  promptDrafts.get(tabId)?.note(paste)
+  notePromptInput(tabId, paste)
   noteOtherCliInput(tabId, paste)
   session.write(paste)
 }
@@ -6715,9 +6715,9 @@ function pasteWslPrompt(tabId: string, session: PtySession, relay: WslPromptRela
   const sequence = taskPasteSequence(text)
   // Wait for the intended paste, then check again after the async probe.
   // An unrelated draft must receive neither Enter nor Ctrl+C.
-  const landed = () => session.idleCopilotPrompt === 'draft' && pasteLanded(session.composer, text)
+  const landed = () => session.idleCopilotPrompt === 'draft' && pasteLanded(session.composer, text, { requireClipEvidence: true })
   wslReviewIntents.get(session)?.invalidate()
-  draft.note(sequence)
+  notePromptInput(tabId, sequence)
   const settle = async (): Promise<void> => {
     const result = holding() && await relay.probe({ nonce: promptFirstLine(text), fresh: true })
     const current = tabsState.tabs.find(tab => tab.id === tabId)
@@ -6732,14 +6732,17 @@ function pasteWslPrompt(tabId: string, session: PtySession, relay: WslPromptRela
     const key = enter ? '\r' : '\x03'
     const output = sessionOutputSequences.get(tabId) ?? 0
     session.write(key)
-    draft.note(key)
     if (enter) {
+      draft.note(key)
       draft.commandOpensNoDialog()
       const run = desktopSendTurns.get(tabId)
       if (run?.session === session) {
         reserveWslReceipt(draft, relay, run.sessionId, output, result.userMessages, run.deliveryId)
       }
-    } else hooks.aborted()
+    } else {
+      notePromptInput(tabId, key)
+      hooks.aborted()
+    }
     if (!holding()) return
     heldInput.delete(tabId)
     for (const data of held) {
@@ -6866,10 +6869,10 @@ function desktopSendConfirmExpired(tabId: string, deliveryId: string): void {
 function forgetDesktopSendTurn(tabId: string): void {
   const draft = promptDrafts.get(tabId)
   const pending = draft && wslPromptRecovery.get(draft)
-  // Lost sends are governed by the uncertain handoff. A later Discard must
-  // not leave an orphaned delivery ID permanently blocking the composer.
+  // Drop the delivery ownership, but keep the outstanding log count. After
+  // Discard, a late receipt or explicit confirmation can release the prompt.
   if (draft && pending?.deliveryId && pending.deliveryId === desktopSendTurns.get(tabId)?.deliveryId) {
-    wslPromptRecovery.delete(draft)
+    delete pending.deliveryId
   }
   desktopSendTurns.delete(tabId)
   clearTimeout(desktopSendChecks.get(tabId)); desktopSendChecks.delete(tabId)
@@ -7242,7 +7245,9 @@ async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Pro
   // before its first successful read. Bind only the relay that saw that input.
   if (pending && pending.relay === relay && !pending.recipient && status) pending.recipient = desktopRecipient(current)
   if (pending && draft && pending === wslPromptRecovery.get(draft)) {
-    if (recover && draft.quiet() && status?.idle && !pending.deliveryId && unconfirmedWslInput(tabId, draft, pending)
+    // A lost paste may produce no output at all. A redraw is required for
+    // automatic recovery below, but not to offer a manual confirmation.
+    if (pending.revision === draft.revision && draft.quiet() && status?.idle && !pending.deliveryId && unconfirmedWslInput(tabId, draft, pending)
       && !draft.approvalPending && !sessionDialogMayBeOpen(tabId) && !relay.meeting && !run
       && session?.screenActivity !== 'working') pending.waitingSince ??= Date.now()
     else { delete pending.waitingSince; delete pending.notified }
