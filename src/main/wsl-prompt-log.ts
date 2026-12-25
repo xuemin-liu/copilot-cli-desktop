@@ -1,4 +1,5 @@
 // Linux relay only. Never send raw events, prompts, answers or parser errors to the host.
+import { createHash } from 'node:crypto'
 import { MeetingTurnReader, promptFirstLine } from './meeting-turns.js'
 import { SessionActivityTracker } from './session-activity.js'
 import { parsePermissionChangedEvent } from './permission-modes.js'
@@ -13,6 +14,7 @@ export class WslPromptLog {
   private expected: string | undefined
   private watching = false
   private started = false
+  private lastManualDigest?: string
   partial = false
   private invalid = false
   private readonly status: WslPromptStatus = {
@@ -61,6 +63,7 @@ export class WslPromptLog {
       status.idle = false
       this.watching = false
       if (typeof event.data?.content !== 'string') throw new Error('Invalid prompt')
+      if (this.started) this.lastManualDigest = createHash('sha256').update(event.data.content.trim()).digest('hex')
       if (this.expected && !status.recorded && promptFirstLine(event.data.content) === this.expected && !status.takeover) {
         this.turns.expectExactDesktopPrompt(this.expected)
         status.recorded = true
@@ -82,7 +85,7 @@ export class WslPromptLog {
     status.done = turn.end === 'final' && markerInFinal(turn.finalMessage)
   }
 
-  async read(path: string, nonce?: string) {
+  async read(path: string, nonce?: string, manualDigest?: string) {
     if (this.invalid) return null
     if (this.recovery) this.arm(nonce)
     // A partial read that threw must never be replayed into the same state machine.
@@ -95,6 +98,8 @@ export class WslPromptLog {
     this.partial = this.cursor !== snapshot.size
     if (this.partial || !this.started) return null
     if (nonce !== this.expected) this.arm(nonce)
-    return { status: { ...this.status, offset: this.cursor }, cwd: this.activity.sessionCwd }
+    const status = { ...this.status, offset: this.cursor }
+    if (manualDigest && manualDigest === this.lastManualDigest) status.manualMatch = true
+    return { status, cwd: this.activity.sessionCwd }
   }
 }

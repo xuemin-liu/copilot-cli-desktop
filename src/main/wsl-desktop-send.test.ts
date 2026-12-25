@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { appendFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -73,6 +73,10 @@ test('manual turn evidence counts only new root prompts and requires completion 
   assert.deepEqual(await state(), [1, true])
   await appendFile(path, prompt('stop') + line('abort'))
   assert.deepEqual(await state(), [2, true])
+  const check = (text: string) => log.read(path, undefined, createHash('sha256').update(text).digest('hex'))
+  assert.equal((await check('quick'))?.status.manualMatch, undefined)
+  assert.equal((await check('stop'))?.status.manualMatch, true)
+  assert.equal((await log.read(path))?.status.manualMatch, undefined)
 })
 
 test('only a completed turn is idle across historical shutdown and verified resume', async t => {

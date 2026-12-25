@@ -2925,7 +2925,7 @@ function snapshot(windowSessionId?: string, windowData = sessionWindowData()): D
     keepGoing: keepGoingViews(),
     desktopSendAvailability: availability,
     schedules: schedules.map(schedule => {
-      if (schedule.pending?.hold !== 'target') return schedule
+      if (schedule.pending?.hold !== 'target' && schedule.pending?.hold !== 'receipt') return schedule
       const reason = heldRecipientRefusal(schedule.sessionId, availability).reason
       return reason ? { ...schedule, pending: { ...schedule.pending, sendBlocked: reason } } : schedule
     }),
@@ -7111,7 +7111,18 @@ async function sendOccurrence(store: WorkflowSchedules, occurrence: import('./wo
   const block = desktopSendBlocker(tabId)
   if (block) { if (!scheduleWaitsFor(block)) holdForPerson(); return }
   if (desktopSendSnapshot(tabId) !== schedule.snapshot) { holdForPerson(); return }
-  if (!desktopSendBound(tabId, schedule.sessionId) || !desktopSendQuiet(tabId, schedule.sessionId)) return
+  if (!desktopSendBound(tabId, schedule.sessionId)) return
+  if (!desktopSendQuiet(tabId, schedule.sessionId)) {
+    const draft = promptDrafts.get(tabId)
+    const pending = draft && wslPromptRecovery.get(draft)
+    if (pending?.waitingSince !== undefined && Date.now() - pending.waitingSince >= 30_000
+      && pending.relay === promptRelay(tabs[0]!) && pending.relay.status?.idle && draft?.empty
+      && pending.revision === draft.revision && !hasWslReceipts(pending, pending.relay.status.userMessages)) {
+      store.hold(occurrence.id, 'receipt')
+      broadcastState()
+    }
+    return
+  }
   const nonce = newNonce()
   await startDesktopSend({
     kind: 'schedule', tabId, sessionId: schedule.sessionId, scope: scheduleScope(schedule.id, occurrence.id), revision: nonce,
@@ -7133,8 +7144,10 @@ interface WslPromptRecovery {
   requiredMessages: number
   minimumMessages: number
   canCancel: boolean
-  canReconcile: boolean
+  lastInputDigest: string | undefined
+  confirmDigest: string | undefined
   answeredAt: number | undefined
+  waitingSince?: number
   sawWorking: boolean
   deliveryId?: string
 }
@@ -7143,19 +7156,22 @@ const wslPromptRecovery = new WeakMap<PromptDraft, WslPromptRecovery>()
 // Reserve at Enter, before any poll can observe the receipt. A single poll can cover
 // a Desktop prompt and several manual submissions. Each needs its own root message.
 function reserveWslReceipt(draft: PromptDraft, relay: WslPromptRelay, recipient: string | null, output: number,
-  observed?: number, deliveryId?: string, speculative = false, answeredAt?: number): void {
+  observed?: number, deliveryId?: string, speculative = false, answeredAt?: number, line?: string): void {
   const prior = wslPromptRecovery.get(draft)
   const previous = prior?.relay === relay && (!prior.recipient || prior.recipient === recipient) ? prior : undefined
   const requiredMessages = observed === undefined ? previous?.requiredMessages ?? 0
     : Math.max(previous?.requiredMessages ?? 0, observed) + 1
   // Even a recalled, edited or slash-prefixed question owns a separate slot.
-  // Only an identifiable control or cancellation may leave a gap. A later
-  // working frame can retire that gap, never an earlier question's slot.
+  // Never retire a gap using a working frame. A control or cancelled input
+  // can be skipped only when Linux confirms a distinct later submission.
   const minimumMessages = deliveryId ? requiredMessages : observed === undefined ? previous?.minimumMessages ?? 0
     : Math.max(previous?.minimumMessages ?? 0, observed) + (speculative ? 0 : 1)
   const manual = observed !== undefined && !deliveryId && !speculative
+  const lastInputDigest = manual && line ? createHash('sha256').update(line).digest('hex') : undefined
+  const confirmDigest = minimumMessages < requiredMessages && lastInputDigest !== previous?.lastInputDigest
+    ? lastInputDigest : undefined
   wslPromptRecovery.set(draft, { revision: draft.revision, output, relay, recipient, requiredMessages, minimumMessages,
-    canCancel: manual, canReconcile: manual && minimumMessages < requiredMessages, sawWorking: false,
+    canCancel: manual, lastInputDigest, confirmDigest, sawWorking: false,
     answeredAt: answeredAt ?? previous?.answeredAt,
     ...(deliveryId ? { deliveryId } : {}) })
 }
@@ -7171,7 +7187,9 @@ async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Pro
   const pending = draft && wslPromptRecovery.get(draft)
   const recover = pending && pending.revision === draft?.revision && (sessionOutputSequences.get(tabId) ?? 0) > pending.output
   const reconcile = draft && (draft.awaitingConversation || recover) && draft.empty && draft.quiet()
-  const status = await relay.probe({ ...(run ? { nonce: run.nonceLine } : {}), fresh: !!reconcile || relay.awaitingRefresh })
+  const status = await relay.probe({ ...(run ? { nonce: run.nonceLine } : {}),
+    ...(reconcile && pending?.confirmDigest ? { manualDigest: pending.confirmDigest } : {}),
+    fresh: !!reconcile || relay.awaitingRefresh })
   const current = tabsState.tabs.find(t => t.id === tabId)
   if (!current || promptRelay(current) !== relay || desktopSendTurns.get(tabId) !== run) return
   const loop = keepGoingLoops.get(tabId)
@@ -7180,12 +7198,18 @@ async function pollWslPrompt(tab: DesktopSessionTab, relay: WslPromptRelay): Pro
   // The log counts from this launch's start/resume boundary, even for input
   // before its first successful read. Bind only the relay that saw that input.
   if (pending && pending.relay === relay && !pending.recipient && status) pending.recipient = desktopRecipient(current)
+  if (pending && draft && pending === wslPromptRecovery.get(draft)) {
+    if (recover && reconcile && status?.idle && !pending.deliveryId && !hasWslReceipts(pending, status.userMessages)
+      && !draft.approvalPending && !sessionDialogMayBeOpen(tabId) && !relay.meeting && !run
+      && session?.screenActivity !== 'working') pending.waitingSince ??= Date.now()
+    else delete pending.waitingSince
+  }
   if (!run && reconcile && draft === promptDrafts.get(tabId) && draft.empty && draft.quiet() && status?.idle
     && (!pending || (wslPromptRecovery.get(draft) === pending && pending.relay === relay && pending.recipient
       && desktopSendBound(tabId, pending.recipient) && pending.revision === draft.revision
       && (hasWslReceipts(pending, status.userMessages)
-        || (recover && pending.canReconcile && pending.sawWorking && (status.userMessages ?? 0) >= pending.minimumMessages
-          && session?.idleCopilotPrompt === 'empty'))))
+        || (recover && pending.confirmDigest && status.manualMatch === true
+          && (status.userMessages ?? 0) >= pending.minimumMessages))))
     && session && !heldInput.has(tabId) && !sessionDialogMayBeOpen(tabId)
     && !draft.approvalPending && !inputTransitionPending(tabId) && !relay.meeting
     && Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) >= MEETING_SETTLE_MS) {
@@ -16962,11 +16986,18 @@ function notePromptInput(tabId: string, input: string, dialogShown = sessionDial
   // empty composer, and a nonempty submission must earn new log evidence.
   const editing = pending && pending.revision === prompt.revision
     && (!input.includes('\r') || (input === '\r' && prompt.empty))
-  const emptyEnter = track && input === '\r' && prompt.empty && !prompt.panelMayBeOpen && session?.idleCopilotPrompt === 'empty'
+  const emptyEnter = track && input === '\r' && prompt.empty && !prompt.panelMayBeOpen
+    && (session?.idleCopilotPrompt === 'empty' || session?.screenActivity === 'working')
   const panelKey = track && prompt.panelCommand && ((input === '\x1b' && (!prompt.awaitingConversation || prompt.panelCommand === '/resume'))
     || (input === '\r' && prompt.empty && !prompt.awaitingConversation))
   const picker = track && prompt.modelSelection(input)
+  if (track && prompt.completingCommand && input === '\r') {
+    const composer = session?.composer
+    if (composer?.state === 'text') prompt.confirmCompletion(composer.text)
+  }
   const completing = prompt.completingCommand
+  const line = track ? prompt.manualLine(input) : undefined
+  const cancelSubmission = prompt.empty && (input === '\x1b' || input === '\x03')
   const submission = prompt.note(input, Date.now(), dialogShown)
   // Cursor movement and history recall can make the text unknowable without
   // making the Enter any less real. Only the log can confirm these submissions.
@@ -16979,18 +17010,22 @@ function notePromptInput(tabId: string, input: string, dialogShown = sessionDial
     const status = relay.status
     // A choice or free-form answer belongs to the active turn. The same
     // question frame cannot exempt a second Enter while the log is catching up.
-    const answering = manual && status?.idle === false && pending?.answeredAt !== status.offset
+    const seen = status?.userMessages ?? relay.observedMessages ?? 0
+    const turn = Math.max(seen, pending?.requiredMessages ?? 0)
+    const frame = sessionOutputSequences.get(tabId) ?? 0
+    const answering = manual && turn > 0 && pending?.answeredAt !== frame
+      && (status?.idle === false || pending?.sawWorking || (pending?.requiredMessages ?? 0) > seen)
       && (dialogShown || dialogOnScreen(session?.currentScreenRows?.join('\n') ?? ''))
-    const observed = manual && !answering ? status?.userMessages ?? relay.observedMessages ?? 0 : undefined
+    const observed = manual && !answering ? seen : undefined
     const speculative = !!completing || !!picker || submission?.startsWith('!') === true
     reserveWslReceipt(prompt, relay, recipient, sessionOutputSequences.get(tabId) ?? 0, observed, undefined, speculative,
-      answering ? status.offset : undefined)
+      answering ? frame : undefined, line)
   } else if (editing && prompt.revision !== pending.revision) {
-    if ((input === '\x1b' || input === '\x03') && pending.canCancel) {
+    if (cancelSubmission && pending.canCancel) {
       pending.minimumMessages--
-      pending.canCancel = false
-      pending.canReconcile = false
+      pending.confirmDigest = undefined
     }
+    pending.canCancel = false
     pending.revision = prompt.revision
     pending.output = sessionOutputSequences.get(tabId) ?? 0
   }
@@ -17362,7 +17397,7 @@ function heldRecipientRefusal(sessionId: string, availability?: Record<string, D
   return reason ? { reason } : { tab, reason: null }
 }
 
-function heldRecipient(store: WorkflowSchedules, scheduleId: string): { snapshot: string; change: string | null } {
+function heldRecipient(store: WorkflowSchedules, scheduleId: string): { snapshot: string; change: string | null; tabId: string } {
   const schedule = store.get(scheduleId)
   if (!schedule) throw new Error('This schedule no longer exists.')
   const recipient = heldRecipientRefusal(schedule.sessionId)
@@ -17370,22 +17405,42 @@ function heldRecipient(store: WorkflowSchedules, scheduleId: string): { snapshot
   const { tab } = recipient, tabId = tab.id
   const snapshot = desktopSendSnapshot(tabId)
   if (!snapshot) throw new Error('The desktop has not verified this conversation yet. Try again in a moment.')
-  if (snapshot === schedule.snapshot) return { snapshot, change: null }
+  if (snapshot === schedule.snapshot) return { snapshot, change: null, tabId }
   // `snapshot` is a digest of the conversation, folder, CLI version and permissions: the confirmation token.
   const relay = promptRelay(tab)
   const permissions = [tab.sessionPermissionPreset ?? 'default permissions', relay?.status?.mode ?? tab.sessionPermissionMode].filter(Boolean).join(', ')
-  return { snapshot, change: `Folder ${relay?.target.root ?? managedTabs.get(tabId)?.session.sessionCwd ?? 'unknown'} · Copilot CLI ${tab.cliVersion ?? 'unknown'} · ${permissions}` }
+  return { snapshot, tabId, change: `Folder ${relay?.target.root ?? managedTabs.get(tabId)?.session.sessionCwd ?? 'unknown'} · Copilot CLI ${tab.cliVersion ?? 'unknown'} · ${permissions}` }
+}
+
+/** Confirmation applies only to the input, process and conversation the person checked. */
+function receiptConfirmation(id: string, { tabId, snapshot }: ReturnType<typeof heldRecipient>) {
+  const draft = promptDrafts.get(tabId)
+  const pending = draft && wslPromptRecovery.get(draft)
+  if (!pending || !draft || hasWslReceipts(pending, pending.relay.status?.userMessages)) return null
+  const session = managedTabs.get(tabId)?.session
+  const status = pending.relay.status
+  if (!session || pending.relay !== wslPromptRelays.get(session) || !status?.idle || pending.deliveryId
+    || pending.revision !== draft.revision || !draft.empty || !draft.quiet() || draft.approvalPending
+    || draft.explicitResumePending || sessionDialogMayBeOpen(tabId) || heldInput.has(tabId)
+    || inputTransitionPending(tabId) || pending.relay.meeting || desktopSendTurns.has(tabId)) {
+    throw new Error('Wait for an empty Copilot prompt and try Send now again.')
+  }
+  const token = createHash('sha256').update(JSON.stringify([id, tabId, snapshot, pending.revision,
+    sessionOutputSequences.get(tabId), status.offset, pending.waitingSince])).digest('hex')
+  return { token, session, draft }
 }
 /** What Send now would change for a held prompt: the session as it is now, if it differs from the scheduled one. */
-ipcMain.handle('desktop:schedule-recipient', (event, id: unknown): { change: string; token: string } | null => {
+ipcMain.handle('desktop:schedule-recipient', (event, id: unknown): { change: string; token: string; unconfirmed?: boolean } | null => {
   assertTrustedIpcSender(event)
   if (typeof id !== 'string' || !isValidSessionId(id)) throw new Error('Invalid scheduled prompt')
   const store = workflowSchedules()
   if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable.')
   const occurrence = store.occurrence(id)
   if (!occurrence || occurrence.state !== 'minted') throw new Error('This scheduled prompt has already been sent or settled.')
-  if (occurrence.hold !== 'target') return null
+  if (occurrence.hold !== 'target' && occurrence.hold !== 'receipt') return null
   const recipient = heldRecipient(store, occurrence.scheduleId)
+  const check = occurrence.hold === 'receipt' && receiptConfirmation(id, recipient)
+  if (check) return { change: recipient.change ?? '', token: check.token, unconfirmed: true }
   return recipient.change === null ? null : { change: recipient.change, token: recipient.snapshot }
 })
 ipcMain.handle('desktop:schedule-occurrence', (event, id: unknown, action: unknown, token: unknown): void => {
@@ -17397,15 +17452,27 @@ ipcMain.handle('desktop:schedule-occurrence', (event, id: unknown, action: unkno
   const occurrence = store.occurrence(id)
   if (!occurrence || occurrence.state !== 'minted') throw new Error('This scheduled prompt has already been sent or settled.')
   if (action === 'send-now' || action === 'send-now-here') {
-    if (occurrence.hold === 'target') {
+    let confirmed: PromptDraft | undefined
+    if (occurrence.hold === 'target' || occurrence.hold === 'receipt') {
       const recipient = heldRecipient(store, occurrence.scheduleId)
-      if (recipient.change !== null && action !== 'send-now-here') throw new Error('The session changed since this prompt was scheduled. Confirm the change to send it.')
+      const check = occurrence.hold === 'receipt' ? receiptConfirmation(id, recipient) : null
+      if ((check || recipient.change !== null) && action !== 'send-now-here') throw new Error('Confirm the session and its last input before sending.')
       // Only the recipient the person saw and confirmed, even if the session has since returned to the scheduled one:
       // a confirmation of anything else needs a fresh one.
-      if (action === 'send-now-here' && recipient.snapshot !== token) throw new Error('The session changed again since you confirmed. Check it and use Send now again.')
+      if (action === 'send-now-here' && (check?.token ?? recipient.snapshot) !== token) throw new Error('The session changed again since you confirmed. Check it and use Send now again.')
+      if (check) {
+        check.session.confirmEmptyCopilotPrompt()
+        if (check.session.idleCopilotPrompt !== 'empty') throw new Error('Wait for an empty Copilot prompt and try Send now again.')
+        confirmed = check.draft
+      }
       if (recipient.change !== null) store.retarget(occurrence.scheduleId, recipient.snapshot)
     } else if (action === 'send-now-here') throw new Error('This scheduled prompt is not waiting for a changed session. Use Send now.')
     if (!store.release(id)) throw new Error('This scheduled prompt is not waiting for you.')
+    if (confirmed) {
+      wslPromptRecovery.delete(confirmed)
+      confirmed.conversationIdentified()
+      confirmed.commandOpensNoDialog()
+    }
   } else {
     const scope = scheduleScope(occurrence.scheduleId, id)
     store.settle(id, 'discarded')

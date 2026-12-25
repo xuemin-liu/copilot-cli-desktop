@@ -47,7 +47,7 @@ export interface Schedule {
   /** The session's folder, CLI version and permissions when it was set: a change means it is not sent. */
   snapshot: string
 }
-export type OccurrenceHold = 'missed' | 'target'
+export type OccurrenceHold = 'missed' | 'target' | 'receipt'
 export interface Occurrence {
   id: string
   scheduleId: string

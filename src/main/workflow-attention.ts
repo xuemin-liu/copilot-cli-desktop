@@ -6,19 +6,20 @@ import type { FollowupGrant } from './workflow-followups.js'
 import type { WorkflowDelivery } from './workflow-deliveries.js'
 import type { PrPostView } from './types.js'
 import type { KeepGoingView } from './keep-going.js'
-import type { ScheduleView } from './workflow-schedules.js'
+import type { OccurrenceHold, ScheduleView } from './workflow-schedules.js'
 
 export const ATTENTION_REASONS = ['Session stopped unexpectedly', 'Needs approval', 'Review meeting paused', 'Co-work waiting for the host', 'Task needs input', 'Ready for review', 'Task blocked or failed',
   'Follow-ups need attention', 'Handoff needs reconciliation', 'Task resource unavailable', 'Task outcome needs review', 'PR post needs checking',
   'Keep going stopped', 'Scheduled prompt missed', 'Scheduled prompt not sent'] as const
 export type AttentionReason = typeof ATTENTION_REASONS[number]
 /** A scheduled prompt held for the person, shown with its preview and due time beside Send now and Discard. */
-export interface HeldPrompt { id: string; preview: string; dueAt: number; hold: 'missed' | 'target'; sendBlocked?: string }
+export interface HeldPrompt { id: string; preview: string; dueAt: number; hold: OccurrenceHold; sendBlocked?: string }
 export interface AttentionItem { tabId: string; sessionId?: string; subjectId?:string; evidence?:string[]; title: string; reasons: AttentionReason[]; key: string; held?: HeldPrompt[] }
 /** Desktop sends that may need the person: a loop that stopped by itself, a scheduled prompt held for them. */
 export interface AttentionExtras { keepGoing?: readonly KeepGoingView[]; schedules?: readonly ScheduleView[] }
 const heldOccurrences=(schedules:readonly ScheduleView[],sessionId:string|null|undefined,hold:'missed'|'target'):ScheduleView[]=>
-  schedules.filter(schedule=>schedule.sessionId===sessionId&&schedule.pending?.hold===hold)
+  schedules.filter(schedule=>schedule.sessionId===sessionId&&(schedule.pending?.hold===hold
+    || (hold==='target' && schedule.pending?.hold==='receipt')))
 function scheduleActions(held:readonly ScheduleView[]):HeldPrompt[]{
   return held.map(schedule => {
     const pending = schedule.pending!

@@ -82,6 +82,7 @@ const PANEL_COMMANDS = new Set([
   '/list-dirs', '/lsp', '/mcp', '/model', '/permissions', '/plugin', '/reset-allowed-tools', '/resume',
   '/search', '/session', '/sessions', '/settings', '/share', '/skills', '/status', '/tasks', '/terminal-setup',
   '/theme', '/usage', '/user', '/version', '/vim', '/yolo',
+  '/changelog', '/login', '/logout', '/rename', '/rewind', '/undo', '/statusline', '/footer',
 ])
 
 /**
@@ -132,8 +133,23 @@ export class PromptDraft {
       && /^[\w.-]+$/.test((this.contextText + input.slice(0, -1)).trim())
   }
   /** Tab completion can leave a command whose final name we never saw. */
-  get completingCommand(): boolean { return this.lineStart === 'slash' && this.completedWithTab }
-  private completedWithTab = false
+  private completionPrefix: string | null = null
+  get completingCommand(): boolean { return this.completionPrefix !== null }
+
+  /** Only an observed single command matching the prefix can replace the unknown input. */
+  confirmCompletion(text: string): void {
+    if (!this.completionPrefix || !text.startsWith(this.completionPrefix) || !/^\/[\w-]+$/.test(text)) return
+    this.contextText = text
+    this.completionPrefix = null
+  }
+
+  /** A later ordinary submission can be checked against the Linux log without
+   * assuming it was a picker choice just because a previous command opened a panel. */
+  manualLine(input: string): string | undefined {
+    if (this.contextText === null || !input.endsWith('\r')) return
+    const line = (this.contextText + input.slice(0, -1)).trim()
+    return !line || /^[!\/]/.test(line) || /[\x00-\x1f\x7f]/.test(line) ? undefined : line
+  }
   /**
    * A `/command` other than a bundled skill went in (or text not known that may have been one), which may have opened a panel
    * that has the keys, with or without arguments. Kept apart from `commandSubmitted`: an Enter inside the panel (a setting
@@ -185,6 +201,7 @@ export class PromptDraft {
     if (!text) return
     let submission: string | null | undefined = /^\x1b+$/.test(text) ? null : undefined
     const before = this.contextText
+    this.completionPrefix = text === '\t' && before && /^\/[\w-]+$/.test(before) ? before : null
     this.noteContextText(text)
     this.lastInputAt = now
     this.inputRevision++
@@ -229,7 +246,6 @@ export class PromptDraft {
       else if (mayBeCommand) this.panelOpen = true
       // Anything else leaves a panel as it was: an Enter, or text and an Enter, may have gone to the panel itself.
       this.lineStart = 'none'
-      this.completedWithTab = false
       this.caretMoved = false
       if (last === '\r' && !toDialog) {
         const submitted = sentNothing ? '' : before !== null && !/[\x00-\x1f\x7f]/.test(prefix) ? recordedText(before + prefix) : null
@@ -252,8 +268,7 @@ export class PromptDraft {
       if (!NO_TEXT_KEYS.test(text) && !RECALL_KEYS.test(text)) this.typedSinceEnter = true
       this.noteLineStart(text)
       this.noteContent(text, dialogShown)
-      if (this.content === 'empty') { this.lineStart = 'none'; this.caretMoved = false; this.completedWithTab = false }
-      else if (text === '\t' && this.lineStart === 'slash') this.completedWithTab = true
+      if (this.content === 'empty') { this.lineStart = 'none'; this.caretMoved = false }
     }
     if (last === '\r') this.pickerShowing = false
     return submission
@@ -414,6 +429,7 @@ export class PromptDraft {
   }
 
   private noteContextText(text: string): void {
+    if (text === '\x1b' && this.empty && this.contextText === '') return
     if (text === '\r' || text === '\x03') { this.contextText = ''; return }
     if (this.contextText === null) return
     if (text.startsWith('\x1b[200~') && text.endsWith('\x1b[201~')) {

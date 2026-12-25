@@ -139,6 +139,8 @@ export interface WslPromptStatus {
   offset: number
   /** Root user messages observed since this launch. No prompt text or interaction IDs leave Linux. */
   userMessages?: number
+  /** Only set when the latest root message matches the manual input in this probe. */
+  manualMatch?: true
   idle: boolean
   version: string | null
   mode: import('./permission-modes.js').SessionPermissionMode | null
@@ -149,7 +151,7 @@ export interface WslPromptStatus {
   tool: boolean
   done: boolean
 }
-export type WslProbe = { op: 'prompt-status'; nonce?: string; recover?: boolean; fresh?: boolean }
+export type WslProbe = { op: 'prompt-status'; nonce?: string; recover?: boolean; fresh?: boolean; manualDigest?: string }
 
 export type WslRequest =
   | WslProbe

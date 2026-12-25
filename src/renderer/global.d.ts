@@ -260,7 +260,7 @@ export interface CopilotDesktopBridge {
   scheduleOccurrenceAction(id: string, action: 'send-now' | 'send-now-here' | 'discard', token?: string): Promise<void>
   /** How the session of a held prompt changed since it was scheduled (folder, CLI, permissions), with the token that
    * confirms exactly that recipient; null when it did not change. */
-  scheduleRecipient(id: string): Promise<{ change: string; token: string } | null>
+  scheduleRecipient(id: string): Promise<{ change: string; token: string; unconfirmed?: boolean } | null>
   meetingAction(meetingId: string, action: 'stop' | 'resume' | 'join' | 'remove' | 'transcript' | 'use-answer', tabId?: string, role?: string): Promise<void>
   /** Remove finished items from the meeting strip: a closed meeting with all its runs, or finished runs. Display only. */
   hideStripItems(request: { meetings: string[]; groups: string[] }): Promise<void>

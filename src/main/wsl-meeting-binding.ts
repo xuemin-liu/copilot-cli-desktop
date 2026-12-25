@@ -131,7 +131,7 @@ export class LinuxMeetingBinding {
     await this.log.checkIdentity()
     const reader = request.recover ? new WslPromptLog(this.id, this.boundary, true)
       : this.monitor ??= new WslPromptLog(this.id, this.boundary)
-    const result = await reader.read(join(dir, 'events.jsonl'), request.nonce)
+    const result = await reader.read(join(dir, 'events.jsonl'), request.nonce, request.manualDigest)
     if (reader.partial) return 'partial' as const
     if (!result?.cwd || await realpath(result.cwd) !== this.cwd) return null
     const folder = await copilotFolder(this.store, this.id)
