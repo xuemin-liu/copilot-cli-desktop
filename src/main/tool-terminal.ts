@@ -16,7 +16,7 @@ export interface TerminalSnapshot {
 export interface TerminalViewHandoff { id: string; generation: string; cursor: number; content: string }
 interface Runtime {
   profileId: string; state: TerminalSnapshot; pty?: PtyLike; closed: boolean; abort: AbortController
-  kind: TerminalKind; inputRevision: number; launchFolder: string
+  kind: TerminalKind; inputRevision: number; hostFolder: string | null
   prompt?: BashPrompt; identity?: ShellIdentity; exited?: Promise<void>
   pendingSize?: [number, number]
 }
@@ -73,8 +73,8 @@ export class ToolTerminals {
     return [...this.runtimes.values()].filter(({ state, pty }) => state.status === 'starting' || state.status === 'running' || (state.status === 'error' && pty))
   }
   /** Includes default workspace launches and split panes, even when the tab has no explicit cwd. */
-  activeLocalFolders(): string[] {
-    return this.active().filter(runtime => runtime.kind === 'local').map(runtime => runtime.launchFolder)
+  activeHostFolders(): string[] {
+    return this.active().flatMap(runtime => runtime.hostFolder ? [runtime.hostFolder] : [])
   }
   hasActive(): boolean {
     return this.active().length > 0
@@ -115,7 +115,10 @@ export class ToolTerminals {
     // Native OpenSSH still runs on Windows in a WSL project. Supply system and profile paths
     // without inheriting credentials or Desktop's terminal helper from the host.
     else if (target && kind === 'ssh') env = wslEnvironment()
-    const runtime: Runtime = { profileId, kind, launchFolder: launch.cwd, inputRevision: 0, state: { id, generation: randomUUID(), status: 'starting', output: '', cursor: 0, start: 0 }, closed: false, abort: new AbortController() }
+    // A standalone wsl.exe or OpenSSH PTY starts in the host workspace too. Guest workspaces
+    // use system launch paths and managed SSH connections have no local PTY.
+    const hostFolder = target || (kind === 'ssh' && config.transport === 'managed') ? null : launch.cwd
+    const runtime: Runtime = { profileId, kind, hostFolder, inputRevision: 0, state: { id, generation: randomUUID(), status: 'starting', output: '', cursor: 0, start: 0 }, closed: false, abort: new AbortController() }
     this.runtimes.set(id, runtime)
     try {
       const closing = this.closing.get(id)

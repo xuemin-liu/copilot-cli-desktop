@@ -1939,11 +1939,17 @@ ${point.missing}`)
         return { onData() {}, onExit() {}, write() {}, resize() {}, kill() {}, dispose() {} }
       })
       try {
-        const shell = await storageTools.terminalAction('other', { action: 'create', kind: 'local' })
-        assert.equal(shell.status, 'running')
-        await clickByText('.git-worktree-storage button', 'Inspect storage')
-        await until('!!document.querySelector(".git-worktree-storage [role=alert]")', 'workspace terminal blocks the scan')
-        assert.equal(await text('.git-worktree-storage [role=alert]'), 'A Desktop session or terminal uses this worktree.')
+        for (const kind of process.platform === 'win32' ? ['local', 'wsl'] : ['local']) {
+          const shell = await storageTools.terminalAction('other', { action: 'create', kind })
+          assert.equal(shell.status, 'running')
+          await clickByText('.git-worktree-storage button', 'Inspect storage')
+          await until('!!document.querySelector(".git-worktree-storage [role=alert]")', kind + ' terminal blocks the scan')
+          assert.equal(await text('.git-worktree-storage [role=alert]'), 'A Desktop session or terminal uses this worktree.')
+          await clickByText('.git-worktree-storage button', 'Dismiss')
+          await until('!document.querySelector(".git-worktree-storage [role=alert]")', 'refusal dismissed')
+          await storageTools.terminalAction('other', { action: 'close', id: shell.id })
+          assert.deepEqual(storageTools.storageTerminalFolders(), [])
+        }
       } finally {
         await storageTools.dispose()
         storageTools = undefined
