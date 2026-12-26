@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { FileViewResult } from './file-view.js'
-import { runFileTabRead, type FileTabReadDeps } from '../renderer/components/FilePanel.js'
+import { runFileTabRead, watchWslPreview, type FileTabReadDeps } from '../renderer/components/FilePanel.js'
 
 const textResult = (revision: string, text = 'hello\n'): FileViewResult => ({
   status: 'ok',
@@ -54,6 +54,69 @@ function createHarness() {
     deps,
   }
 }
+
+test('WSL previews pause when hidden, refresh on return and stop when no longer active', t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const page = Object.assign(new EventTarget(), { hidden: true })
+  let reads = 0
+  const stop = watchWslPreview(page, () => { reads++ })
+  t.mock.timers.tick(2_000)
+  assert.equal(reads, 0)
+  page.hidden = false
+  page.dispatchEvent(new Event('visibilitychange'))
+  assert.equal(reads, 1)
+  t.mock.timers.tick(2_000)
+  assert.equal(reads, 2)
+  stop()
+  page.dispatchEvent(new Event('visibilitychange'))
+  t.mock.timers.tick(2_000)
+  assert.equal(reads, 2)
+})
+
+test('WSL ticks do not supersede a slow read, a manual Reload or its pending email retry', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const h = createHarness()
+  const reading = { current: false }
+  const first = deferred<FileViewResult>()
+  const manual = deferred<FileViewResult>()
+  const tick = () => runFileTabRead({ ...h.deps(async () => textResult('poll')), reading, poll: true })
+  const background = runFileTabRead({ ...h.deps(() => first.promise), reading, poll: true })
+  await tick()
+  assert.equal(h.request.current, 1)
+  const reload = runFileTabRead({ ...h.deps((known, forced) => {
+    assert.equal(known, null)
+    return forced ? manual.promise : Promise.resolve(textResult('fresh'))
+  }, { force: true }), reading })
+  first.resolve(textResult('old'))
+  await background
+  await tick()
+  assert.equal(h.request.current, 2)
+  manual.resolve({ status: 'busy' })
+  await reload
+  await tick()
+  assert.equal(h.request.current, 2)
+  t.mock.timers.tick(250)
+  await Promise.resolve()
+  assert.deepEqual(h.applied, [textResult('fresh')])
+  await runFileTabRead({ ...h.deps(async known => {
+    assert.equal(known, 'fresh')
+    return { status: 'missing' }
+  }), reading, poll: true })
+  assert.equal(h.shown.current, null)
+  assert.deepEqual(h.applied.at(-1), { status: 'missing' })
+})
+
+test('an email parser retry stops while the WSL window is hidden', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const h = createHarness()
+  let visible = true
+  await runFileTabRead({ ...h.deps(async () => ({ status: 'busy' })), poll: true, wslVisible: () => visible })
+  assert.match(h.failure!, /Waiting/)
+  visible = false
+  t.mock.timers.tick(250)
+  assert.equal(h.retryRead.current, undefined)
+  assert.equal(h.request.current, 1)
+})
 
 test('an unchanged read clears a prior transient read failure without replacing displayed content', async () => {
   const h = createHarness()

@@ -4,11 +4,12 @@ import { formatFileSize, type TextViewer } from '../file-viewers.js'
 
 interface Props {
   email: EmailPreview
+  disabled?: boolean
   viewer: TextViewer | null
   openAttachment(index: number): Promise<void>
 }
 
-export function FileEmail({ email, viewer, openAttachment }: Props): JSX.Element {
+export function FileEmail({ email, viewer, openAttachment, disabled }: Props): JSX.Element {
   const [opening, setOpening] = useState(false)
   const srcDoc = useMemo(() => viewer && email.html ? viewer.email(email.html) : null, [email.html, viewer])
   const headers = [['From', email.from], ['To', email.to], ['Cc', email.cc], ['Date', email.date], ['Subject', email.subject]] as const
@@ -21,7 +22,7 @@ export function FileEmail({ email, viewer, openAttachment }: Props): JSX.Element
       <ul>
         {email.attachments.map((attachment, index) => <li key={index}>
           <bdi>{attachment.name}</bdi><span>{formatFileSize(attachment.size)}</span>
-          {attachment.openable && <button type="button" disabled={opening}
+          {attachment.openable && <button type="button" disabled={disabled || opening}
             aria-label={`Open ${attachment.name} with default app`}
             onClick={() => {
               setOpening(true)
