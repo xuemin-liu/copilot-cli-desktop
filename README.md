@@ -456,7 +456,9 @@ Meetings appear above the terminal in each participating session. The host windo
 
 Use **New tab** beside the CLI for that session’s tools. Git, files, folders, terminals and Chat stay with their session. Each window has its own panel width and selected tab. Browser pages open in separate browser windows. Shared workspace tabs, including Sessions, stay in the main window. **Move to workspace** moves a private tool there. Agents can use their own eligible tools but cannot access shared workspace pages or terminals in this mode.
 
-With the CLI focused, **Ctrl+T** opens the new-session dialog in the main window. **Close window** or **Ctrl+W** leaves the CLI running. Select the session in the sidebar to reopen it. **Close session** stops the CLI. Switching back to **Single document** returns sessions to the main window without restarting them. Quitting the app stops all sessions.
+In the session toolbar, the branch icon toggles **Git**, the globe brings the session’s browser page forward, and the speech bubble opens **Chat**.
+
+With the CLI focused, **Ctrl+T** opens the new-session dialog in the main window. Click the **X** in the title bar or press **Ctrl+W** with the CLI focused to close the window and leave the CLI running. Select the session in the sidebar to reopen it. **Close session** stops the CLI. Switching back to **Single document** returns sessions to the main window without restarting them. Quitting the app stops all sessions.
 
 Run `pnpm documents:check` for the isolated Electron check of both modes, window ownership and tool state.
 
@@ -1325,8 +1327,8 @@ Select **WSL · distribution** in the session header to see which controls are a
 Neither window width nor tab visibility changes which features the session supports.
 
 In the main window, the branch icon opens **Git**, the globe opens **Browser**, and **↻** restarts the session.
-You can also open the session in a separate window or close it. The separate window has **Show browser**,
-**Restart** and **Return to main window**. Both windows offer **Skills**. Choose a skill, confirm that
+You can also open the session in a separate window or close it. In the separate window, the globe brings the session’s browser page forward.
+You can also choose **Restart** or **Return to main window**. Both windows offer **Skills**. Choose a skill, confirm that
 the prompt is visible, add your request and press Enter when ready.
 
 **Chat** opens a private conversation with the reviewers configured for this workspace. Start a regular

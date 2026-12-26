@@ -473,7 +473,11 @@ test('Sidebar and SessionWorkspace render focus-restoration markers and Shift+cl
         onShowLog={noop}
       />,
     )
-    assert.match(multiDocMainHtml, />Close window</)
+    assert.doesNotMatch(multiDocMainHtml, /Close window|Return to main window/)
+    for (const html of [singleDocWindowHtml, multiDocMainHtml]) {
+      assert.match(html, /aria-label="Show browser"[^>]*><svg\b/)
+      assert.doesNotMatch(html, />Show browser</)
+    }
     assert.match(multiDocMainHtml, /data-close-session-id="tab-main"/)
     assert.match(multiDocMainHtml, /aria-label="Close session Main session"/)
     assert.match(multiDocMainHtml, /title="Close session \(Shift\+click to skip confirmation\)"/)
@@ -501,6 +505,7 @@ test('Sidebar and SessionWorkspace render focus-restoration markers and Shift+cl
         onShowLog={noop}
       />,
     )
+    assert.doesNotMatch(multiDocSideHtml, /aria-label="Show browser"/)
     assert.match(multiDocSideHtml, /data-close-session-id="tab-side"/)
     assert.match(multiDocSideHtml, /aria-label="Close side chat Side chat"/)
     assert.match(multiDocSideHtml, /title="Close side chat — keep the main session running \(Shift\+click to skip confirmation\)"/)

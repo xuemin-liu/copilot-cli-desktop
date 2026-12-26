@@ -1,11 +1,12 @@
 import { insertIntoPrompt } from './prompt-insert.js'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { FormEvent, JSX } from 'react'
+import { MessageCircle } from 'lucide-react'
 import type { DesktopSessionTab, DesktopState, FanOutResult, SessionHistoryEntry, SessionWorktreeInfo } from '../main/types.js'
 import { DiagnosticsView } from './components/DiagnosticsView.js'
 import { useRecentSessions } from './components/RecentSessionsDialog.js'
 import { Sidebar } from './components/Sidebar.js'
-import { SessionArrowIcon } from './components/Icons.js'
+import { GitBranchIcon, SessionArrowIcon } from './components/Icons.js'
 import { SessionWorkspace } from './components/SessionWorkspace.js'
 import { ImportedSessions } from './components/ImportedContext.js'
 import { SessionTransferPanel } from './components/SessionTransferPanel.js'
@@ -215,8 +216,12 @@ export function App(): JSX.Element {
     target?.focus()
   }, [currentChatTab])
   const chatControl = chatOwnerId && chatOwner && canStartChat(chatOwner) ? (
-    <button type="button" aria-expanded={chatVisible} aria-label="Open session chat" className="session-chat-toggle"
-      aria-controls={currentChatTab ? `tool-content-${SESSION_CHAT_TOOL_ID}` : undefined} onClick={() => showChat(true)}>Chat</button>
+    <button type="button" aria-expanded={chatVisible} aria-label="Open session chat"
+      className={state.windowSessionId ? 'icon-button session-chat-toggle' : 'session-chat-toggle'}
+      title={state.windowSessionId ? 'Open session chat' : undefined}
+      aria-controls={currentChatTab ? `tool-content-${SESSION_CHAT_TOOL_ID}` : undefined} onClick={() => showChat(true)}>
+      {state.windowSessionId ? <MessageCircle size={16} aria-hidden="true" focusable="false" /> : 'Chat'}
+    </button>
   ) : null
   const chat = state.sessionChats?.find(view => view.ownerTabId === chatOwner?.id)
   const chatPanel = currentChatTab && chatOwner ? (
@@ -1001,7 +1006,8 @@ export function App(): JSX.Element {
     gitPanelAvailable.current = documentTools && !activeProfile?.general
     const renderSession = (active: boolean, focused: boolean) => <SessionWindow active={active} focused={focused} multipleDocuments={Boolean(state.multipleDocuments)}
       toolsControl={documentTools && <>{toolsControl}{!activeProfile?.general &&
-        <button type="button" aria-pressed={gitOpen} title="Git (Ctrl+Shift+G)" onClick={toggleGit}>Git</button>}</>}
+        <button type="button" className="icon-button session-git-toggle" aria-pressed={gitOpen} aria-label={gitOpen ? 'Hide Git panel' : 'Show Git panel'}
+          title="Git (Ctrl+Shift+G)" onClick={toggleGit}><GitBranchIcon /></button>}</>}
       onManageSkillPacks={setPackSource} tab={tab} tabs={state.tabs} error={operationError} chatControl={chatControl}
       keepGoing={state.keepGoing?.find(view => view.tabId === tab.id)} desktopSendAvailability={state.desktopSendAvailability?.[tab.id]}
       schedules={state.schedules ?? []} scheduleError={state.scheduleError ?? null}
