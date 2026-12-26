@@ -1,9 +1,9 @@
 import { emptyCliQuotaSnapshot, type CliQuotaSnapshot, type WslQuotaEntry } from './cli-quota-types.js'
 import type { SessionCli } from './session-cli.js'
 import type { UsageService } from './usage-service.js'
-import type { WslClient } from './wsl-client.js'
+import { WslReadTimeout, type WslClient } from './wsl-client.js'
 import type { WslDistribution } from './wsl-location.js'
-import { validUsagePage } from './wsl-usage.js'
+import { validUsagePage, type UsagePage } from './wsl-usage.js'
 import { withShutdownDeadline } from './shutdown-deadline.js'
 
 type Channel = Pick<WslClient, 'target' | 'started' | 'call' | 'retainSession'>
@@ -40,7 +40,7 @@ function validSnapshot(value: CliQuotaSnapshot, cli: SessionCli): boolean {
 /** All sources come from successful PTYs. There is deliberately no connection factory here. */
 export class WslTelemetry {
   private readonly live = new Set<LiveSession>()
-  private readonly pending = new Map<string, { next: Channel | undefined; work: Promise<void> }>()
+  private readonly pending = new Map<string, { next: Set<Channel>; work: Promise<void> }>()
   private readonly coverage = new Map<string, string>()
   private readonly quotas = new Map<string, Observation>()
   private timer?: NodeJS.Timeout
@@ -78,22 +78,34 @@ export class WslTelemetry {
     await Promise.all([...clients.values()].map(client => this.collect(client)))
   }
 
+  // A missing root rejects the request without disconnecting the client. Several tabs can share a client.
+  private *alternatives(guid: string, tried: Set<Channel>, cli?: SessionCli) {
+    for (const session of [...this.live].reverse()) {
+      const { client } = session
+      if (client.target.guid !== guid || (cli && session.cli !== cli) || tried.has(client)) continue
+      if (!this.live.has(session) || !client.started) continue
+      tried.add(client)
+      yield session
+    }
+  }
+
   private collect(client: Channel): Promise<void> {
     const { guid } = client.target
     const active = this.pending.get(guid)
     if (active) {
-      // One follow-up captures writes made during the current scan, regardless of tab count.
-      active.next = client
+      // Keep one follow-up scan, including each closing client even if all tabs exit together.
+      active.next.delete(client)
+      active.next.add(client)
       return active.work
     }
-    const job = { next: client as Channel | undefined, work: Promise.resolve() }
+    const job = { next: new Set([client]), work: Promise.resolve() }
     const current = () => this.pending.get(guid) === job
     this.pending.set(guid, job)
     job.work = Promise.resolve().then(async () => {
-      while (current() && job.next) {
-        const channel = job.next
-        job.next = undefined
-        try { await this.scan(channel, current) }
+      while (current() && job.next.size) {
+        const queued = job.next
+        job.next = new Set()
+        try { await this.scan(guid, queued, current) }
         catch {
           if (current()) this.coverage.set(guid, 'Request data unavailable or unsupported. Saved usage retained.')
         }
@@ -103,17 +115,33 @@ export class WslTelemetry {
     return job.work
   }
 
-  private async scan(client: Channel, current: () => boolean): Promise<void> {
-    const { guid, name } = client.target
+  private *usageClients(guid: string, queued: Set<Channel>) {
+    yield* [...queued].reverse()
+    for (const { client } of this.alternatives(guid, queued)) yield client
+  }
+
+  private async scan(guid: string, queued: Set<Channel>, current: () => boolean): Promise<void> {
     const ledger = this.ledger()
     if (!ledger) return
     let cursor = await ledger.wslCursor(guid)
-    for (let i = 0; i < 8; i++) {
-      if (!current() || !client.started) throw new Error()
-      const page = await client.call({ op: 'usage', cursor })
-      if (!current() || !page || !validUsagePage(page, cursor)) throw new Error()
-      await ledger.importWsl({ guid, name }, cursor, page)
+    const clients = this.usageClients(guid, queued)
+    let client = clients.next().value
+    for (let pages = 0; pages < 8;) {
       if (!current()) return
+      while (client && !client.started) client = clients.next().value
+      if (!client) throw new Error()
+      let page: UsagePage | null
+      try { page = await client.call({ op: 'usage', cursor }) }
+      catch (error) {
+        if (!current()) return
+        if (error instanceof WslReadTimeout) throw error
+        client = clients.next().value
+        continue
+      }
+      if (!current() || !page || !validUsagePage(page, cursor)) throw new Error()
+      await ledger.importWsl({ guid, name: client.target.name }, cursor, page)
+      if (!current()) return
+      pages++
       cursor = page.next
       if (!page.more) {
         this.coverage.set(guid, cursor.skipped ? cursor.skipped + ' invalid request records skipped.'
@@ -189,29 +217,32 @@ export class WslTelemetry {
     const previous = this.quotas.get(key)
     const supported = cli === 'copilot' || cli === 'codex'
     if (!force && previous?.refreshing) return
-    const due = force || !previous?.attempted || Date.now() - previous.attempted >= REFRESH_MS
+    let due = force || !previous?.attempted || Date.now() - previous.attempted >= REFRESH_MS
     // Each new observation supersedes all older replies for this distribution, across roots.
     const current: Observation = { owner, snapshot: previous?.snapshot ?? unavailable(cli), refreshing: supported,
       ...(previous?.context ? { context: previous.context } : {}), ...(previous?.attempted ? { attempted: previous.attempted } : {}) }
     this.quotas.set(key, current)
     if (due) this.changed()
     if (!supported) return
-    const valid = () => this.quotas.get(key) === current && client.started && this.live.has(owner)
+    const valid = () => this.quotas.get(key) === current && current.owner.client.started && this.live.has(current.owner)
+    const alternatives = this.alternatives(client.target.guid, new Set([client]), cli)
     let probing = false
-    try {
+    const read = async (client: Channel) => {
+      probing = false
       // The stamp reads file metadata only. A saved reading survives a refresh while the account is unchanged.
       const stamp = (await client.call({ op: 'quota', cli, check: current.context ?? '' }))?.context
       if (!valid()) return
       const known = typeof stamp === 'string' && CONTEXT.test(stamp)
-      const same = known && stamp === current.context
-      if (!same) {
+      if (!known || stamp !== current.context) {
+        // A new account still needs a full read if this root disappears between the two calls.
+        due = true
         current.snapshot = unavailable(cli)
         if (known) current.context = stamp
         else delete current.context
         this.changed()
       }
       // Without an account file there is nothing to probe. A failed probe waits for the interval or an account change.
-      if (!known || (same && !due)) return
+      if (!known || !due || !valid()) return
       probing = true
       current.attempted = Date.now()
       const result = await client.call({ op: 'quota', cli })
@@ -221,12 +252,25 @@ export class WslTelemetry {
         current.snapshot = result.snapshot
         current.context = result.context
       } else current.snapshot = unavailable(cli)
-    } catch {
-      current.snapshot = unavailable(cli)
-      // An unanswered stamp proves nothing about the account, so the next check starts over.
-      if (!probing) delete current.context
     }
-    finally {
+    try {
+      while (valid()) {
+        try { return await read(current.owner.client) }
+        catch (error) {
+          if (!valid()) return
+          const next = error instanceof WslReadTimeout ? undefined : alternatives.next().value
+          if (next) {
+            // Closing the tab doing the read must hand off the observation and invalidate its late reply.
+            current.owner = next
+            continue
+          }
+          current.snapshot = unavailable(cli)
+          // An unanswered stamp proves nothing about the account, so the next check starts over.
+          if (!probing) delete current.context
+          return
+        }
+      }
+    } finally {
       current.refreshing = false
       if (valid()) this.changed()
     }

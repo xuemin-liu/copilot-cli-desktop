@@ -7,7 +7,7 @@ import test from 'node:test'
 import { parseCopilotQuotaResult } from './cli-quota-parse.js'
 import { UsageLedger } from './usage-ledger.js'
 import { UsageService } from './usage-service.js'
-import type { WslClient } from './wsl-client.js'
+import { WslReadTimeout, type WslClient } from './wsl-client.js'
 import { linuxQuota } from './wsl-linux-quota.js'
 import { WslTelemetry } from './wsl-telemetry.js'
 import { readUsagePage, validUsagePage, type UsageCursor } from './wsl-usage.js'
@@ -112,6 +112,188 @@ test('last short-lived PTY drains a request written after polling through the re
 const result = (used: number) => ({
   context: 'a'.repeat(64),
   snapshot: parseCopilotQuotaResult({ quotaSnapshots: { chat: { usedRequests: used, entitlementRequests: 100 } } }, new Date().toISOString()),
+})
+
+for (const missingLast of [true, false]) {
+  test('a missing ' + (missingLast ? 'newer' : 'older') + ' root leaves usage and limits available through the other tab', async t => {
+    t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.parse('2026-09-01T00:00:00Z') })
+    const { path, add, ledgerPath, cleanup } = fixture()
+    const ledger = new UsageLedger(ledgerPath)
+    const service = new WslTelemetry(() => ({
+      associate: () => {}, wslCursor: async guid => ledger.wslCursor(guid),
+      importWsl: async (...args) => ledger.importWsl(...args),
+    }), () => {})
+    const reads: string[] = []
+    let missing = false, failures = 0, used = 97
+    const tab = (root: string) => channel({ ...ubuntu, root }, request => {
+      if (missing && root === '/gone') { failures++; throw new Error('Linux workspace folder is missing') }
+      if (request.op === 'usage') {
+        reads.push('usage ' + (request.cursor?.id ?? 0))
+        return readUsagePage(path, request.cursor)
+      }
+      reads.push('check' in request ? 'stamp' : 'full')
+      return result(used)
+    })
+    const roots = missingLast ? ['/ok', '/gone'] : ['/gone', '/ok']
+    const stops = roots.map(root => service.attach(root, tab(root).client, 'copilot', id))
+    t.after(async () => { stops.forEach(stop => stop()); await service.drain(); ledger.close(); cleanup() })
+    service.setEnabled(true)
+    await service.drain()
+    await tick()
+    const limits = () => service.entries()[0]?.snapshot.windows[0]?.usedPercent
+    const total = () => ledger.report('2026-09', 'all', 'UTC').totals.input
+    assert.equal(limits(), 97)
+    missing = true
+    reads.length = 0
+    add()
+    t.mock.timers.tick(30_000)
+    await service.drain()
+    await tick()
+    assert.deepEqual(reads.sort(), ['stamp', 'usage 0'])
+    assert.deepEqual([total(), limits()], [10, 97])
+
+    reads.length = 0
+    add()
+    used = 98
+    await Promise.all([service.collectAll(), service.refresh('copilot', true, ubuntu.guid)])
+    assert.deepEqual(reads.sort(), ['full', 'stamp', 'usage 1'])
+    assert.deepEqual([total(), limits(), failures], [20, 98, missingLast ? 4 : 0])
+    assert.match(service.warnings([ubuntu])[0]!, /Direct Copilot/)
+
+    // Both tabs leave before the final scan starts. The last one to close may have lost its root.
+    add()
+    stops.forEach(stop => stop())
+    await service.drain()
+    assert.equal(total(), 30)
+  })
+}
+
+test('a rejected page resumes on another CLI in the same distribution within the original scan budget', async t => {
+  const calls: string[] = []
+  let cursor: UsageCursor | null = null
+  const service = new WslTelemetry(() => ({
+    associate: () => {}, wslCursor: async () => cursor,
+    importWsl: async (_, previous, page) => { assert.equal(previous, cursor); cursor = page.next },
+  }), () => {})
+  const tab = (root: string) => channel({ ...ubuntu, root }, request => {
+    const id = request.cursor?.id ?? 0
+    calls.push(root + id)
+    if (root === '/gone' && id) throw new Error('Missing root')
+    return { rows: [], more: true, reset: !id, next: { id: id + 1, generation: 'a'.repeat(64), last: 'b'.repeat(64), skipped: 0 } }
+  })
+  const gone = tab('/gone')
+  const stops = [service.attach('one', tab('/ok').client, 'codex', null),
+    service.attach('two', gone.client, 'copilot', id), service.attach('three', gone.client, 'copilot', id)]
+  t.after(async () => { stops.forEach(stop => stop()); await service.drain() })
+  await service.drain()
+  assert.deepEqual(calls, ['/gone0', '/gone1', '/ok1', '/ok2', '/ok3', '/ok4', '/ok5', '/ok6', '/ok7'])
+  assert.match(service.warnings([ubuntu])[0]!, /Import incomplete/)
+})
+
+test('usage stops at an unavailable store, a timeout or a failed import without trying another client', async t => {
+  const { path, cleanup } = fixture()
+  let mode = 'unavailable', retries = 0, imports = 0
+  const service = new WslTelemetry(() => ({
+    associate: () => {}, wslCursor: async () => null,
+    importWsl: async () => { imports++; throw new Error('Stale WSL usage page') },
+  }), () => {})
+  const other = channel(ubuntu, () => { retries++; return null })
+  const preferred = channel({ ...ubuntu, root: '/preferred' }, () => {
+    if (mode === 'timeout') throw new WslReadTimeout()
+    return mode === 'unavailable' ? null : readUsagePage(path, null)
+  })
+  service.attach('one', other.client, 'copilot', id)
+  service.attach('two', preferred.client, 'copilot', id)
+  t.after(() => { other.disconnect(); preferred.disconnect(); cleanup() })
+  await service.drain()
+  mode = 'timeout'
+  await service.collectAll()
+  mode = 'stale'
+  await service.collectAll()
+  assert.deepEqual([retries, imports], [0, 1])
+  assert.match(service.warnings([ubuntu])[0]!, /Saved usage retained/)
+})
+
+test('a changed account still gets a full probe if the first root disappears after its stamp check', async t => {
+  const service = new WslTelemetry(() => null, () => {})
+  const calls: string[] = []
+  const original = result(97)
+  let context = original.context
+  const healthy = channel(ubuntu, request => {
+    calls.push('check' in request ? 'stamp' : 'full')
+    return { ...result(35), context }
+  })
+  const gone = channel({ ...ubuntu, root: '/gone' }, request => {
+    if ('check' in request) return { context }
+    if (context !== original.context) throw new Error('Missing root')
+    return original
+  })
+  const stops = [service.attach('first', healthy.client, 'copilot', id), service.attach('last', gone.client, 'copilot', id)]
+  t.after(() => stops.forEach(stop => stop()))
+  service.setEnabled(true)
+  await tick()
+  const used = () => service.entries()[0]?.snapshot.windows[0]?.usedPercent
+  assert.equal(used(), 97)
+  context = 'b'.repeat(64)
+  await service.refresh('copilot', false, ubuntu.guid)
+  assert.deepEqual(calls, ['stamp', 'full'])
+  assert.equal(used(), 35)
+  gone.disconnect()
+  assert.equal(used(), 35)
+  await tick()
+  assert.deepEqual(calls, ['stamp', 'full'])
+})
+
+test('closing the fallback tab during a probe hands off to a survivor and drops the late reply', async t => {
+  const service = new WslTelemetry(() => null, () => {})
+  let finish!: (value: ReturnType<typeof result>) => void
+  const pending = new Promise<ReturnType<typeof result>>(resolve => { finish = resolve })
+  const survivor = channel(ubuntu, () => result(45))
+  const fallback = channel({ ...ubuntu, root: '/second' }, request => 'check' in request ? result(10) : pending)
+  const gone = channel({ ...ubuntu, root: '/gone' }, () => { throw new Error('Missing root') })
+  const stops = [survivor, fallback, gone].map(({ client }, i) => service.attach(String(i), client, 'copilot', id))
+  t.after(() => stops.forEach(stop => stop()))
+  service.setEnabled(true)
+  await tick()
+  assert.equal(service.entries()[0]?.refreshing, true)
+  stops[1]!()
+  await tick()
+  const used = () => service.entries()[0]?.snapshot.windows[0]?.usedPercent
+  assert.equal(used(), 45)
+  finish(result(10))
+  await tick()
+  assert.equal(used(), 45)
+})
+
+test('limits never retry through a different CLI or registration, or on sign-out or timeout', async t => {
+  const service = new WslTelemetry(() => null, () => {})
+  let mode = 'missing'
+  const reads: string[] = []
+  const preferred = channel(ubuntu, () => {
+    if (mode === 'signed out') return null
+    if (mode === 'timeout') throw new WslReadTimeout()
+    throw new Error('Missing root')
+  })
+  const other = channel(rocky, () => { reads.push('other registration'); return result(9) })
+  const codex = channel({ ...ubuntu, root: '/codex' }, () => { reads.push('other CLI'); return null })
+  const stops = [service.attach('other', other.client, 'copilot', id), service.attach('codex', codex.client, 'codex', null),
+    service.attach('preferred', preferred.client, 'copilot', id)]
+  t.after(() => stops.forEach(stop => stop()))
+  service.setEnabled(true)
+  await tick()
+  reads.length = 0
+  await service.refresh('copilot', true, ubuntu.guid)
+  assert.equal(reads.length, 0)
+  const healthy = channel({ ...ubuntu, root: '/ok' }, () => { reads.push('healthy'); return result(70) })
+  stops.push(service.attach('healthy', healthy.client, 'copilot', id))
+  await tick()
+  for (mode of ['signed out', 'timeout']) {
+    reads.length = 0
+    stops.push(service.attach(mode, preferred.client, 'copilot', id))
+    await tick()
+    assert.deepEqual(reads, [])
+    assert.equal(service.entries().find(e => e.tabIds.includes('preferred'))?.snapshot.windows.length, 0)
+  }
 })
 
 test('same-home switch invalidates an in-flight probe and old root results cannot overwrite another account', async () => {
@@ -255,6 +437,29 @@ test('closing any tab keeps the shared reading, drops its late reply, and a disc
     disconnect()
     assert.deepEqual(service.entries(), [])
   }
+})
+
+test('a late rejection cannot start a fallback after the shutdown deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let reject!: (error: Error) => void
+  const blocked = new Promise<never>((_, fail) => { reject = fail })
+  let calls = 0
+  const healthy = channel(ubuntu, () => { calls++; return null })
+  const stalled = channel({ ...ubuntu, root: '/stalled' }, () => blocked)
+  const service = new WslTelemetry(() => ({
+    associate: () => {}, wslCursor: async () => null, importWsl: async () => {},
+  }), () => {})
+  service.attach('one', healthy.client, 'copilot', id)
+  service.attach('two', stalled.client, 'copilot', id)
+  t.after(() => { healthy.disconnect(); stalled.disconnect() })
+  await tick()
+  const drain = service.drain()
+  t.mock.timers.tick(4100)
+  await drain
+  reject(new Error('Missing root'))
+  await tick()
+  assert.equal(calls, 0)
+  assert.match(service.warnings([ubuntu])[0]!, /timed out/)
 })
 
 test('a stalled distribution gets one bounded drain across simultaneous tab exits and late replies are ignored', async t => {
