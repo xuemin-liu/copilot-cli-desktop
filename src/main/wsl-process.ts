@@ -43,6 +43,22 @@ export async function listWslDistributions(signal?: AbortSignal): Promise<WslDis
   return registeredDistributions(list.stdout, registry.stdout)
 }
 
+/** Resolve Default for this process only. A saved standalone tab follows the next default on reconnect. */
+export async function terminalDistribution(name?: string): Promise<WslDistribution | undefined> {
+  if (name) {
+    const matches = (await listWslDistributions()).filter(d => d.name.toLowerCase() === name.toLowerCase())
+    return matches.length === 1 ? matches[0] : undefined
+  }
+  const [installed, { stdout }] = await Promise.all([
+    listWslDistributions(),
+    run(windowsSystemExecutable('reg.exe'), ['query', registrations, '/v', 'DefaultDistribution'],
+      { cwd: windowsSystemDirectory(), env: wslEnvironment(), timeout: 10_000, windowsHide: true }),
+  ])
+  const guid = /^\s*DefaultDistribution\s+REG_SZ\s+\{([a-f0-9-]+)\}\s*$/im.exec(stdout)?.[1]?.toLowerCase()
+  const matches = installed.filter(d => d.guid === guid)
+  return matches.length === 1 ? matches[0] : undefined
+}
+
 export async function checkDistribution(target: WslDistribution, signal?: AbortSignal): Promise<void> {
   if (!validDistribution(target)) throw new Error('Invalid WSL distribution.')
   const installed = await listWslDistributions(signal)

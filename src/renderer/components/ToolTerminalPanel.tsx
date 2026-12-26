@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { JSX } from 'react'
 import TerminalTab from '../../../vendor/myterminal/renderer.mjs'
-import type { ToolTab } from '../../main/tool-tabs.js'
+import { terminalEnvironmentLabel, type ToolTab } from '../../main/tool-tabs.js'
+import { isWindows } from '../platform.js'
 import { createMyTerminalHost } from '../myterminal-host.js'
 import type { Snapshot } from '../myterminal-host.js'
 import { insertIntoPrompt } from '../prompt-insert.js'
@@ -35,7 +36,13 @@ export function ToolTerminalPanel({ profileId, tab, active, promptTargetId, prom
       if (!inserted && insert === insertIntoPrompt) setError('The current session is unavailable')
     }).catch(cause => setError(cause instanceof Error ? cause.message : String(cause)))
   }
+  const environment = terminalEnvironmentLabel(tab, isWindows, state?.distro)
+  const split = state?.splitId && terminalEnvironmentLabel(tab, isWindows, state.splitDistro)
   return <section className="tool-terminal-panel myterminal-embedded" aria-label="Terminal">
+    <div className="tool-terminal-environment">
+      <span title={environment}>{split && 'Main · '}{environment}</span>
+      {split && <span title={split}>Split · {split}</span>}
+    </div>
     {attached && <div className="tool-terminal-screen">
       <TerminalTab tab={descriptor} isActive={active} host={{ ...host, status: state?.status, generation: state?.generation, reconnectCountdown: state?.reconnectCountdown, remoteTools: tab.terminal?.transport === 'managed', toolbar: <>
         <button type="button" title="Terminal settings and backup" onClick={() => setSettingsOpen(true)}>⚙</button>

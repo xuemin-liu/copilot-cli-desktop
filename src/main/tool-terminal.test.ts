@@ -1,11 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { ToolTerminals, terminalLaunch } from './tool-terminal.js'
-import { terminalUpdateBlocked } from './terminal-update.js'
+import { ToolTerminals, terminalLaunch, windowsShellEnvironment } from './tool-terminal.js'
 import type { PtyLike } from './pty-backend.js'
 import { spawnMyTerminal } from './myterminal-backend.js'
 import { mkdtemp, writeFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 test('SSH uses argument boundaries, native config, and validates host/options', () => {
@@ -17,7 +16,15 @@ test('SSH uses argument boundaries, native config, and validates host/options', 
   assert.deepEqual(terminalLaunch('wsl', { distro: 'Ubuntu-24.04' }, 'D:\\work', 'win32').args, ['--distribution', 'Ubuntu-24.04', '--cd', 'D:\\work'])
 })
 
-test('a WSL project uses Windows OpenSSH with system and profile paths but no helper bridge', { skip: process.platform !== 'win32' }, async t => {
+test('Windows host shell keeps host tools without forwarding Desktop capabilities', () => {
+  const clean = { Path: 'C:\\Tools', SystemRoot: 'C:\\Windows', USERPROFILE: 'C:\\Users\\me' }
+  assert.deepEqual(windowsShellEnvironment({ ...clean, WSLENV: 'COPILOT_DESKTOP_PR_TOOLS', COPILOT_CUSTOM_INSTRUCTIONS_DIRS: 'instructions',
+    COPILOT_DESKTOP_MEETING_HELPER: 'meeting', COPILOT_DESKTOP_PR_STATE: 'pr', copilot_desktop_launch: 'launch',
+    COPILOT_DESKTOP_CONTROL_STATE: 'control', COPILOT_DESKTOP_GIT_NOTES_HELPER: 'notes', COPILOT_DESKTOP_TERMINAL_STATE: 'terminal',
+    COPILOT_DESKTOP_BROWSER_HELPER: 'browser' }), clean)
+})
+
+test('a WSL project launches Windows OpenSSH and explicit PowerShell without a helper bridge', { skip: process.platform !== 'win32' }, async t => {
   const launches: { file: string; args: string[]; env: NodeJS.ProcessEnv; cwd: string }[] = []
   const manager = new ToolTerminals((file, args, { env, cwd }) => {
     launches.push({ file, args, env, cwd })
@@ -38,7 +45,51 @@ test('a WSL project uses Windows OpenSSH with system and profile paths but no he
   assert.match(launch.env.PATH!, /\\System32$/i)
   for (const key of Object.keys(host)) assert.equal(launch.env[key], undefined)
   await assert.rejects(manager.start('p', 'local', 'local', {}, null, host, target), /Linux shell/)
-  assert.equal(launches.length, 1)
+  await manager.start('p', 'explicit', 'local', {}, '/home/user/repo', host, target, true)
+  const windows = launches[1]!
+  assert.equal(windows.cwd, homedir())
+  assert.match(windows.file, /System32\\WindowsPowerShell\\v1\.0\\powershell\.exe$/i)
+  assert.deepEqual(windows.args, ['-NoLogo'])
+  assert.ok(Object.keys(windows.env).some(key => /^path$/i.test(key)))
+  assert.ok(!Object.keys(windows.env).some(key => /^COPILOT_DESKTOP_|^WSLENV$/i.test(key)))
+  assert.deepEqual(manager.activeHostFolders(), [])
+})
+
+test('a standalone WSL pane pins Default only for this launch and keeps unresolved shells manual', { skip: process.platform !== 'win32' }, async t => {
+  const launches: { args: string[]; env: NodeJS.ProcessEnv }[] = []
+  const defaults = ['Ubuntu', 'Fedora']
+  const manager = new ToolTerminals((_file, args, { env }) => {
+    launches.push({ args, env })
+    return mockPty()
+  }, undefined, {
+    resolve: async name => {
+      assert.equal(name, undefined)
+      const distro = defaults.shift()
+      if (!distro) throw new Error('Registration unavailable')
+      return { name: distro, guid: '11111111-2222-3333-4444-555555555555' }
+    },
+    verify: async () => assert.fail('no confirmed prompt'),
+  })
+  t.after(() => manager.dispose())
+  const config = {}, env = { WSLENV: 'X/u', X: 'helper' }, cwd = 'C:\\Project'
+  for (const name of ['Ubuntu', 'Fedora', undefined]) {
+    const state = await manager.start('p', 't', 'wsl', config, cwd, env)
+    assert.equal(state.status, 'running')
+    assert.equal(state.distro, name)
+    assert.deepEqual(config, {})
+    const launch = launches.at(-1)!
+    assert.deepEqual(launch.args, [...(name ? ['--distribution', name] : []), '--cd', cwd])
+    assert.equal(launch.env.WSLENV, name ? 'X/u:PROMPT_COMMAND/u' : 'X/u')
+    assert.equal(launch.env.X, 'helper')
+    assert.equal(!!launch.env.PROMPT_COMMAND, !!name)
+    assert.throws(() => manager.updateTargets(() => 'pane'), /pane.*WSL Bash prompt/)
+    manager.close('p', 't')
+  }
+  assert.notEqual(launches[0]!.env.PROMPT_COMMAND, launches[1]!.env.PROMPT_COMMAND)
+  const pending = manager.start('p', 't', 'wsl', config, cwd, env)
+  manager.close('p', 't')
+  await assert.rejects(pending, /closed during startup/)
+  assert.equal(launches.length, 3)
 })
 
 function mockPty(): PtyLike & { data(text: string): void; exit(): void; writes: string[]; kills: number; disposed: number } {
@@ -89,7 +140,7 @@ test('background lifecycle distinguishes transport failure from explicit close a
   spawn = async () => pty
   await manager.start('p', 't', 'ssh', config, '/work', {})
   assert.equal(manager.hasActive(), true)
-  assert.throws(() => manager.updateTargets(), { message: terminalUpdateBlocked }, 'managed SSH cannot establish remote idleness')
+  assert.throws(() => manager.updateTargets(), /Close the SSH connection manually/, 'managed SSH cannot establish remote idleness')
   pty.exit(); assert.equal(ended.at(-1), true)
   assert.equal(manager.hasActive(), false)
   assert.deepEqual(manager.updateTargets().targets, [])
@@ -122,7 +173,7 @@ test('unverified processes and SSH clients cannot authorize an update with promp
     pty.data('\x1b]133;B\x07\x1b[?2004h$ ')
     if (kind === 'local' && process.platform === 'win32') {
       assert.equal(manager.updateTargets().mode, 'powershell', 'prompt-looking output never authorizes an idle close')
-    } else assert.throws(() => manager.updateTargets(), { message: terminalUpdateBlocked })
+    } else assert.throws(() => manager.updateTargets(), kind === 'ssh' ? /SSH connection/ : /Bash prompt/)
     assert.equal(pty.kills, 0)
     manager.dispose()
   }
@@ -130,14 +181,16 @@ test('unverified processes and SSH clients cannot authorize an update with promp
 
 test('PowerShell consent covers output but not new input, replacements or mixed connections', { skip: process.platform !== 'win32' }, async () => {
   const pty = mockPty()
-  const manager = new ToolTerminals(() => pty)
+  const manager = new ToolTerminals(() => pty, undefined, { resolve: async () => undefined, verify: async () => assert.fail('missing distro') })
   const start = () => manager.start('p', 'tab', 'local', {}, null, {})
   await start()
   const batch = manager.updateTargets()
   await batch.verify()
   pty.data('progress...')
+  manager.write('p', 'tab', '\x1b[O')
+  manager.write('p', 'tab', '\x1b[I')
   batch.check()
-  manager.write('p', 'tab', 'draft')
+  manager.write('p', 'tab', '\x1b[Odraft')
   assert.throws(batch.check, /activity changed/)
   const replacement = manager.updateTargets()
   manager.close('p', 'tab')
@@ -145,7 +198,8 @@ test('PowerShell consent covers output but not new input, replacements or mixed 
   assert.throws(replacement.check, /activity changed/, 'even when a PID is reused')
   for (const kind of ['wsl', 'ssh'] as const) {
     await manager.start('q', 'other', kind, { host: 'example' }, null, {})
-    assert.throws(() => manager.updateTargets(), /WSL and SSH/)
+    assert.throws(() => manager.updateTargets((profile, id) => profile + '/' + id),
+      kind === 'wsl' ? /q\/other.*WSL Bash prompt/ : /q\/other.*SSH connection/)
     manager.close('q', 'other')
   }
   manager.dispose()

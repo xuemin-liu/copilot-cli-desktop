@@ -3,7 +3,7 @@ import { buildAboutPanelOptions, REPOSITORY_URL, resolveAboutPanelIconPath } fro
 import { readPrFeedbackPage } from './pr-feedback-page.js'
 import { ProjectToolService, toolWindowActor, type PreparedSessionBridge } from './project-tools.js'
 import { ToolWindows, type ToolWindowEntry } from './tool-windows.js'
-import { GIT_BUSY_MESSAGE, isTerminalKind, type ToolFile, type ToolsAction } from './tool-tabs.js'
+import { GIT_BUSY_MESSAGE, isTerminalKind, toolWindowTabTitle, type ToolFile, type ToolsAction } from './tool-tabs.js'
 import { fitToolWindow, type ToolWindowBounds } from './tool-window-placement.js'
 import { automaticWorkVersionRefusal, desktopSendVersionRefusal, isWorkflowCliVersion, isTaskConversation, tabSupportsTaskReporting } from './workflow-capabilities.js'
 import { TaskWarnings } from './task-warnings.js'
@@ -731,7 +731,7 @@ function operationNotice(message: string): void {
 }
 function toolWindowTitle(profileId: string, tabId: string): string {
   const tab = projectToolService?.detachedTab(profileId, tabId)
-  return `${tab?.label || tab?.title || 'Tab'} — Copilot CLI Desktop`
+  return `${tab ? toolWindowTabTitle(tab, process.platform === 'win32') : 'Tab'} — Copilot CLI Desktop`
 }
 
 function toolPromptTarget(profileId: string, ownerId: string | undefined): DesktopSessionTab | undefined {
@@ -21758,9 +21758,10 @@ function verifyUpdateTabSaved(target: UpdateSleepTarget): void {
 
 async function prepareUpdateSessions(slept: string[], disconnected: string[], terminalClosed: () => void): Promise<boolean> {
   const pending = updateSleepTargets()
-  let terminals = projectToolService?.terminalsForUpdate()
+  let terminals = projectToolService?.terminalsForUpdate((profile, owner) => sessionForTools(profile, owner)?.title)
   const shellCount = terminals?.count ?? 0
-  const powerShell = shellCount > 0 && terminals?.mode === 'powershell'
+  const powerShell = shellCount > 0 && (terminals?.mode === 'powershell' || terminals?.mode === 'mixed')
+  const wslShell = terminals?.mode === 'wsl' || terminals?.mode === 'mixed'
   let expired = false
   function check(owned?: Promise<unknown>): void {
     if (expired) throw new Error('Update preparation expired.')
@@ -21793,17 +21794,20 @@ async function prepareUpdateSessions(slept: string[], disconnected: string[], te
       : local ? 'Sleep sessions and update' : 'Disconnect and update'
     const confirmation: Electron.MessageBoxOptions = {
       type: 'warning', buttons: ['Cancel', action], defaultId: 0, cancelId: 0,
-      message: shellCount ? `${powerShell ? 'Stop' : 'Close'} ${shellCount} ${powerShell ? 'PowerShell' : 'idle'} terminal${shellCount === 1 ? '' : 's'} and update Desktop?`
+      message: terminals?.mode === 'mixed' ? `Stop ${shellCount} PowerShell and WSL terminals and update Desktop?`
+        : shellCount ? `${powerShell ? 'Stop' : 'Close'} ${shellCount} ${powerShell ? 'PowerShell' : wslShell ? 'idle WSL' : 'idle'} terminal${shellCount === 1 ? '' : 's'} and update Desktop?`
         : local ? 'Put running sessions to sleep and update Desktop?' : 'Disconnect remote sessions and update Desktop?',
       detail: [
-        powerShell && 'This includes hidden tabs and split panes across all workspaces. Commands may be interrupted. Programs started from these terminals may keep running.',
-        shellCount && !powerShell && 'Desktop will close idle shells across all workspaces, including split panes.',
-        shellCount && 'Saved terminal tabs can reconnect. You will lose unsent input, split layouts, shell state and unsaved command history.',
+        shellCount && 'This includes hidden tabs and split panes across all workspaces.',
+        powerShell && 'PowerShell commands may be interrupted. Programs started from these terminals may keep running.',
+        wslShell && 'Desktop will close only verified idle WSL Bash shells. Closing a terminal can interrupt work. Detached Linux programs may keep running.',
+        shellCount && 'New input cancels the update. You will lose unsent input, split layouts, shell state and unsaved command history. Connect starts a fresh shell in each saved tab.',
         shellCount && local && 'Running local sessions will go to sleep.',
         pending.length > 0 && 'Updating interrupts work and discards unsent input.',
         local && 'Desktop keeps local tabs and saved conversations across all workspaces. If Desktop cannot identify a saved conversation, the tab will start fresh. Check your CLI history for missing conversations.',
         pending.some(tab => tab.holdSideChat) && 'Some side chats will stay asleep. You may need to fork them again.',
         pending.some(tab => tab.remote) && 'Remote tabs will disconnect and will not reopen after the update.',
+        terminals?.labels.join('\n'),
       ].filter(Boolean).join('\n\n'),
     }
     const answer = parent ? await dialog.showMessageBox(parent, confirmation) : await dialog.showMessageBox(confirmation)

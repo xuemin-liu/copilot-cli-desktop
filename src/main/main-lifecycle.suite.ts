@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { access, appendFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { existsSync, realpathSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { shardedTest as test } from './fixtures/sharded-test.js'
@@ -12,6 +12,7 @@ import { detectApprovalPrompt } from './approval-heuristic.js'
 import { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, type DesktopConfig } from './desktop-config.js'
 import { EMPTY_COPILOT_CAPABILITIES, type CopilotCapabilities } from './copilot-command.js'
 import type { DesktopState, FanOutResult, RestoredTab, SessionHistoryEntry, WorkspaceProfile } from './types.js'
+import type { ToolsState, ToolTab } from './tool-tabs.js'
 import { workflowSessionAction } from './workflow-capabilities.js'
 import { MigrationService } from './migration-service.js'
 import { readMigrationArchive, writeMigrationArchive } from './migration-archive.js'
@@ -152,7 +153,7 @@ interface Harness {
   configure(config: DesktopConfig, capabilities: CopilotCapabilities): void
   createMain(): Promise<DesktopState>
   /** `worktree`: the tab runs in that Linux worktree, as one Linux has just confirmed. */
-  createWslCopilot(profileId: string, intent?: WslReviewIntent, worktree?: { path: string; name: string; branch: string | null }): Promise<string>
+  createWslCopilot(profileId: string, intent?: WslReviewIntent, worktree?: { path: string; name: string; branch: string | null }, browserProfileId?: string): Promise<string>
   createWslCli(profileId: string, cli: SessionCli): Promise<string>
   connectWslMeeting(tabId: string, policy?: 'read-only' | 'delivery' | 'review'): import('./wsl-meeting.js').WslMeeting
   startInvitationHost(tabId: string, reserved: number): string
@@ -362,6 +363,9 @@ interface Harness {
   mockSessionTerminals(profileId: string, tabId: string): string[]
   savedWslTerminals(profileId: string): (ownerId: string, request: object) => Promise<unknown>
   mockToolTerminalPids(): void
+  mockWslTerminalProbes(): { calls: number; blockAt: number }
+  reloadToolPanels(): Promise<void>
+  wslPaneRequest(profileId: string, ownerId: string, request: object): Promise<unknown>
   updateTerminals(): {
     probes: number; blockProbe: number; changed: boolean; closed: string[]; splitOpen(): boolean
     transition(mode: 'starting' | 'retry' | 'none'): void
@@ -1335,8 +1339,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             });
             return calls;
           },
-          createWslCopilot(profileId, intent, worktree) { return this.createWslCli(profileId, 'copilot', intent, worktree) },
-          async createWslCli(profileId, cli, intent, worktree) {
+          createWslCopilot(profileId, intent, worktree, browserProfileId) { return this.createWslCli(profileId, 'copilot', intent, worktree, browserProfileId) },
+          async createWslCli(profileId, cli, intent, worktree, browserProfileId) {
             const id = 'tab-' + nextTabSequence++, sessionId = randomUUID();
             const session = new PtySession({ file: 'inert-pty', args: [], cwd: app.getPath('userData'), spawnPty: spawnNodePty,
               sessionId, screenCli: cli, monitorSessionPermissions: false, detectApprovals: true });
@@ -1344,7 +1348,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               cli: cli === 'copilot' ? undefined : cli, wslDistro: 'Ubuntu', workspaceProfileId: profileId,
               remote: false, lastSessionId: sessionId, sessionPermissionPreset: 'default', sessionPermissionMode: null,
               permissionWarning: null, cliVersion: '1.0.104', canFork: false, launchWorktree: false, autoTitle: false,
-              ...(worktree ? { wslWorktree: worktree } : {}) }, desktopConfig.maxSessionTabs);
+              ...(browserProfileId ? { browserProfileId } : {}), ...(worktree ? { wslWorktree: worktree } : {}) }, desktopConfig.maxSessionTabs);
             managedTabs.set(id, { session });
             if (worktree) wslTabWorktrees.set(id, { profileId, root: worktree.path });
             wslLaunchIds.set(session, randomUUID());
@@ -2169,6 +2173,20 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             // sessions must remain PID-less to avoid real OS process cleanup.
             projectTools().terminals.spawn = async (...args) => ({ ...await spawnNodePty(...args), pid: 10000 + spawns.length })
           },
+          mockWslTerminalProbes() {
+            const probes = { calls: 0, blockAt: 0 }
+            projectTools().terminals.wsl.verify = async prompts => ++probes.calls === probes.blockAt
+              ? new Map([[prompts.at(-1), 'WSL job still running']]) : new Map()
+            return probes
+          },
+          async reloadToolPanels() {
+            await projectToolService.dispose()
+            projectToolService = null
+            projectTools().showProject(desktopConfig.activeProfileId)
+          },
+          wslPaneRequest(profileId, ownerId, request) {
+            return projectTools().terminalAction(profileId, request, { ownerId, ownWslDistro: 'Ubuntu' })
+          },
           updateTerminals() {
             const tools = projectTools(), profileId = desktopConfig.activeProfileId
             let exited = Promise.resolve(), onClose = () => {}
@@ -2188,10 +2206,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
                 if (mode === 'retry') tools.terminalLifecycles.set('retry', { retry: { remaining: 3 } })
               },
             }
+            tools.project(profileId).tabs.push({ id: 'root', kind: 'local', title: 'Local terminal' })
             tools.splits.set('split', { profileId, parentId: 'root', tab: { id: 'split', kind: 'local' } })
             tools.terminals.hasActive = () => state.closed.length < 2
-            tools.terminals.updateTargets = () => ({
-              mode: 'bash', targets: ['root', 'split'].map(id => ({ profileId, id, exited })),
+            tools.terminals.updateTargets = describe => ({
+              mode: 'bash', targets: ['root', 'split'].filter(id => !state.closed.includes(id)).map(id => ({ profileId, id, exited, label: describe(profileId, id) })),
               check() { if (state.changed) throw new Error('Terminal activity changed') },
               async verify() { if (++state.probes === state.blockProbe) throw new Error('Terminal job running') },
             })
@@ -4870,6 +4889,11 @@ test('Windows terminal update includes a hidden shell in quiet session consent',
   await assert.rejects(install(), /activity changed/)
   assert.equal(installed, false)
   assert.ok(h.spawns.every(spawn => !spawn.stopped))
+  h.answerMessageBoxes(1, async () => {
+    await h.request('desktop:tools-action', profile.id, { type: 'promote', id: shell.id })
+  })
+  await assert.rejects(install(), /ownership or location changed/)
+  assert.ok(h.spawns.every(spawn => !spawn.stopped))
   const accepted = h.answerMessageBoxes(1, () => h.spawns[1]!.emitData('progress'))
   await install()
   assert.equal(accepted.length, 1)
@@ -4877,6 +4901,62 @@ test('Windows terminal update includes a hidden shell in quiet session consent',
   assert.ok(h.spawns.every(spawn => spawn.stopped))
   const result = await h.request<{ status: string }>('desktop:tool-terminal', profile.id, { action: 'read', id: shell.id })
   assert.equal(result.status, 'disconnected')
+}))
+
+test('WSL terminal update identifies mixed hidden panes and rechecks every shell before closing any', { skip: process.platform !== 'win32' }, async () => fixture(async h => {
+  const profile = configureWsl(h)
+  h.createTestWindow()
+  h.skipWslDistributionCheck()
+  h.mockToolTerminalPids()
+  const probes = h.mockWslTerminalProbes()
+  const act = (action: object) => h.request<ToolsState>('desktop:tools-action', profile.id, action)
+  const term = (request: object) => h.request<{ id: string; status: string }>('desktop:tool-terminal', profile.id, request)
+  const { id } = await term({ action: 'create', kind: 'wsl' })
+  await act({ type: 'metadata', id, label: 'Linux build' })
+  const split = await term({ action: 'split', id })
+  const prompt = (index: number): void => {
+    const proc = h.spawns[index]!
+    const nonce = proc.env.PROMPT_COMMAND!.match(/[0-9a-f-]{36}/)![0]
+    proc.emitData(`\x1b]697;${nonce};${701 + index}\x07\x1b[?2004h$ `)
+  }
+  let installed = false
+  h.configureUpdate(async () => {}, () => { installed = true })
+  const install = () => h.requestSettings('desktop-settings:install-update')
+  const cancelled = h.answerMessageBoxes(0)
+  await assert.rejects(install(), /Linux build.*main.*empty WSL Bash prompt[\s\S]*Linux build.*split.*empty WSL Bash prompt/)
+  assert.equal(cancelled.length, 0)
+  prompt(0); prompt(1)
+  await new Promise(resolve => setTimeout(resolve, 600))
+  await install()
+  assert.match(cancelled[0]!.message, /Close 2 idle WSL terminals/)
+  assert.doesNotMatch(cancelled[0]!.detail, /PowerShell/)
+  const added = await act({ type: 'add', kind: 'local', windowsShell: true })
+  const windows = added.projects[0]!.tabs.find(tab => tab.windowsShell)!
+  await act({ type: 'visible', visible: false })
+  await install()
+  const mixed = cancelled[1]!
+  assert.equal(mixed.defaultId, 0)
+  assert.match(mixed.message, /3 PowerShell and WSL terminals/)
+  assert.match(mixed.detail, /PowerShell commands may be interrupted/)
+  assert.match(mixed.detail, /Detached Linux programs may keep running/)
+  assert.match(mixed.detail, /Linux build.*Ubuntu.*main/)
+  assert.match(mixed.detail, /Linux build.*Ubuntu.*split/)
+  assert.ok(mixed.detail.includes(profile.name) && mixed.detail.includes(windows.id.slice(0, 8)))
+  h.answerMessageBoxes(1, async () => { await term({ action: 'write', id: split.id, text: 'draft' }) })
+  await assert.rejects(install(), /activity changed/)
+  await term({ action: 'write', id: split.id, text: '\x03' })
+  prompt(1)
+  await new Promise(resolve => setTimeout(resolve, 600))
+  h.answerMessageBoxes(1)
+  probes.blockAt = probes.calls + 2
+  await assert.rejects(install(), /Linux build.*split.*job still running/)
+  assert.equal(installed, false)
+  assert.ok(h.spawns.every(p => !p.stopped))
+  await install()
+  assert.equal(installed, true)
+  assert.ok(h.spawns.every(p => p.stopped))
+  for (const pane of [id, windows.id]) assert.equal((await term({ action: 'read', id: pane })).status, 'disconnected')
+  await assert.rejects(term({ action: 'read', id: split.id }), /does not belong/)
 }))
 
 test('an exited terminal does not interrupt a silent Desktop update during session sleep', async () => fixture(async (h, directory) => {
@@ -11650,6 +11730,64 @@ test('a WSL tab saved in a worktree starts there only after Linux confirms the f
   const written = config.profiles[0]!.tabs
   assert.deepEqual(written.map(tab => tab.wslWorktree?.path), [feature.path, undefined, undefined, undefined, undefined])
   assert.equal(written.some(tab => tab.launchWorktreePath !== undefined), false)
+}))
+
+test('Windows shells in WSL preserve worktree ownership, isolate broadcasts and restore disconnected', { skip: process.platform !== 'win32' }, async () => fixture(async h => {
+  const project = configureWsl(h)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const feature = { path: '/home/u/repo.worktrees/feature-login', name: 'feature-login', branch: 'feature/login' }
+  h.stubWsl((_id, request) => {
+    assert.equal(request.op, 'worktrees')
+    return [feature]
+  }, path => path)
+  const owner = randomUUID()
+  const session = await h.createWslCopilot(project.id, new WslReviewIntent(), feature, owner)
+  const term = <T = { id: string }>(request: object) => h.request<T>('desktop:tool-terminal', project.id, request)
+  const act = (action: object) => h.request<ToolsState>('desktop:tools-action', project.id, action)
+  const agent = (request: object) => h.wslPaneRequest(project.id, owner, request)
+  await h.request('desktop:tools-state', 800)
+  // The fixture hasn't enabled a distribution check. Even an unavailable distro must allow this launch.
+  const added = await act({ type: 'add', kind: 'local', windowsShell: true, terminal: { distro: 'Ignored' } })
+  const host = added.projects[0]!.tabs.find(t => t.windowsShell)!
+  assert.equal(added.windowsHome, homedir())
+  assert.deepEqual([host.kind, host.ownerId, host.localCwd, host.wslCwd], ['local', owner, undefined, undefined])
+  const windows = h.spawns.at(-1)!
+  assert.deepEqual([windows.cwd, windows.args], [homedir(), ['-NoLogo']])
+  const child = await term({ action: 'split', id: host.id })
+  assert.equal(h.spawns.at(-1)!.cwd, homedir())
+  h.skipWslDistributionCheck()
+  const linux = await term<ToolTab>({ action: 'create', kind: 'local', config: { windowsShell: true } })
+  assert.deepEqual([linux.kind, linux.ownerId, linux.wslCwd], ['wsl', owner, feature.path])
+  const shell = h.spawns.at(-1)!
+  assert.ok(shell.args.includes(feature.path))
+  assert.deepEqual((await agent({ action: 'list' }) as ToolTab[]).map(t => t.id), [linux.id])
+  for (const id of [host.id, child.id]) {
+    for (const action of ['write', 'read', 'interrupt']) await assert.rejects(agent({ action, id, text: 'test' }), /does not belong/)
+  }
+  await act({ type: 'broadcast', enabled: true })
+  await term({ action: 'broadcast', id: linux.id, text: 'linux' })
+  await act({ type: 'select', id: host.id })
+  await term({ action: 'broadcast', id: host.id, text: 'windows' })
+  assert.deepEqual(shell.written, ['linux'])
+  assert.deepEqual(windows.written, ['windows'])
+  await act({ type: 'promote', id: host.id })
+  await act({ type: 'visible', visible: false })
+  assert.deepEqual((await agent({ action: 'list' }) as ToolTab[]).map(t => t.id), [linux.id])
+  const before = h.spawns.length
+  await h.reloadToolPanels()
+  const list = await term<(ToolTab & { status: string })[]>({ action: 'list' })
+  const saved = list.find(t => t.id === host.id)!
+  assert.deepEqual([saved.status, saved.windowsShell, saved.ownerId, saved.localCwd], ['disconnected', true, undefined, undefined])
+  assert.equal(list.find(t => t.id === linux.id)?.ownerId, owner)
+  assert.ok(!list.some(t => t.id === child.id))
+  assert.equal(h.spawns.length, before)
+  await term({ action: 'start', id: host.id })
+  assert.equal(h.spawns.at(-1)!.cwd, homedir())
+  h.skipWslDistributionCheck()
+  await term({ action: 'start', id: linux.id })
+  assert.ok(h.spawns.at(-1)!.args.includes(feature.path))
+  assert.deepEqual((await h.request<DesktopState>('desktop:get-state')).tabs.find(t => t.id === session)!.wslWorktree, feature)
 }))
 
 // A WSL shell is opened on Windows only: elsewhere the request is refused before any folder is chosen.
