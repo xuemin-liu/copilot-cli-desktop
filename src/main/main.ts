@@ -19280,11 +19280,14 @@ function wslInputKind(tab: DesktopSessionTab | undefined, session: PtySession, d
   if (session.emptyCopilotInput || (session.idleCopilotPrompt === 'empty' && session.wslPasteComposer?.state === 'empty'
     && session.copilotInputFrame?.empty !== false)) return relay ? 'empty-enter' : 'empty-enter-no-relay'
   if (session.copilotInputFrame) return
-  // Startup can briefly show only a loading line. A second Enter can also race the first repaint.
-  if (trust?.blocked()) return 'folder-trust'
+  // A second Enter can arrive mid-repaint while the earlier trust answer is still settling.
+  // Keep it with the pending draft so the next idle check sees the updated revision.
   const pending = wslPromptRecovery.get(draft)
   if (pending && pending.relay === relay && pending.revision === draft.revision && !pending.deliveryId
     && pending.requiredMessages === 0) return 'empty-enter'
+  // A static loading line can outlast the trust timer without showing a composer.
+  const last = session.currentScreenRows?.findLast(row => row.trim())?.trim()
+  if (trust?.blocked() || (grant?.linux && /^(?:loading|connecting|starting|reconnecting)(?:\.{1,3}|…)?$/i.test(last ?? ''))) return 'folder-trust'
 }
 
 ipcMain.handle('desktop:paste-session-transfer', async (event, tabId: unknown, value: unknown, promptConfirmed: unknown) => {

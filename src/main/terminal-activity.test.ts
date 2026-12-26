@@ -68,6 +68,22 @@ async function expectState(screen: TerminalActivity, expected: ScreenActivity | 
   assert.equal(screen.activity, expected)
 }
 
+test('an empty Copilot box while loading identifies Enter but cannot authorize a paste', async t => {
+  const screen = new TerminalActivity('copilot', { cols: 80, rows: 24 }, () => {})
+  t.after(() => screen.dispose())
+  const prompt = redraw + box('❯ ', 'Interactive · Manual Approval · / commands').join('\r\n')
+  screen.output(prompt.replace('/ commands', 'Loading…'))
+  for (let i = 0; i < 100 && !screen.currentRows(); i++) await delay(10)
+  assert.equal(screen.emptyCopilotInput, true)
+  assert.equal(screen.wslPasteComposer, null)
+  screen.input('\r', false, 'receipt')
+  screen.output(prompt)
+  await delay(150)
+  assert.equal(screen.idleCopilotPrompt, null, 'the first idle redraw still needs the Linux check')
+  screen.confirmEmptyCopilotPrompt()
+  assert.equal(screen.idleCopilotPrompt, 'empty')
+})
+
 test('a relay-less Copilot empty Enter waits for a fresh redraw and cannot clear a submitted turn', async t => {
   const screen = new TerminalActivity('copilot', { cols: 80, rows: 24 }, () => {})
   t.after(() => screen.dispose())

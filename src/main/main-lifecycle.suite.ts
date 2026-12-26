@@ -9204,12 +9204,16 @@ for (const { keys, composer, enter } of [
   { keys: ['2'], enter: 'once' }, { keys: ['\r'], enter: 'once' },
   { keys: ['2'], enter: 'during loading' }, { keys: ['2'], enter: 'before the activity sample' },
   { keys: ['2'], enter: 'twice' }, { keys: ['2'], enter: 'without a relay' },
+  { keys: ['2'], enter: 'during a synchronized repaint' }, { keys: ['2'], enter: 'with a loading footer' },
+  { keys: ['2'], enter: 'with a loading footer without a relay' },
   { keys: ['2'], enter: 'then a real submission' },
   { keys: ['1', '\r'], composer: true },
 ]) test('WSL session transfer handles Copilot ' + JSON.stringify(keys)
   + (composer ? ' in the composer' : enter ? ' then Enter ' + enter : ' at folder trust'), () => fixture(async h => {
   const profile = configureWsl(h)
-  const readOnly = enter === 'without a relay'
+  const readOnly = enter?.endsWith('without a relay')
+  const repaint = enter === 'during a synchronized repaint'
+  const early = enter === 'before the activity sample' || repaint
   if (readOnly) profile.permissionPreset = 'read-only'
   h.createTestWindow()
   let verified = !readOnly
@@ -9250,19 +9254,28 @@ for (const { keys, composer, enter } of [
   if (enter === 'during loading') {
     pty.emitData('\x1b[2J\x1b[HLoading...')
     await waitFor(() => h.screenRows(id), rows => !!rows?.includes('Loading...'), 'loading screen')
+    await pause(350) // The static line outlives the startup trust settle period.
     await pressEnter()
   }
-  pty.emitData('\x1b[2J\x1b[H' + prompt)
-  if (enter === 'before the activity sample') {
+  const loading = enter?.startsWith('with a loading footer')
+  pty.emitData('\x1b[2J\x1b[H' + (loading ? prompt.replace('/ commands', 'Loading…') : prompt))
+  if (early) {
     // Wait for the live xterm buffer, without waiting an entire activity sample.
     for (let i = 0; i < 100 && !h.screenRows(id); i++) await pause(1)
     assert.ok(h.screenRows(id)?.includes('Interactive · Manual Approval · / commands'))
   } else await pause(2200)
   if (enter && enter !== 'during loading') {
     const activity = async () => (await h.request('desktop:get-state')).tabs.find(tab => tab.id === id)?.screenActivity
-    if (enter !== 'before the activity sample') await waitFor(activity, value => value === 'idle', 'empty prompt after trust')
+    if (loading) await assert.rejects(paste(), /empty CLI prompt/)
+    else if (!early) await waitFor(activity, value => value === 'idle', 'empty prompt after trust')
     idle = false
     await pressEnter()
+    if (repaint) {
+      pty.emitData('\x1b[?2026h\x1b[2J')
+      await pause(10)
+      assert.equal(h.screenRows(id), null)
+      await pressEnter()
+    }
     if (enter === 'twice' || enter === 'then a real submission') await pressEnter()
     if (enter === 'then a real submission') {
       await h.request('desktop:write-tab', id, 'hi')
@@ -9271,7 +9284,7 @@ for (const { keys, composer, enter } of [
       return
     }
     await assert.rejects(paste(), /empty CLI prompt/)
-    pty.emitData('\x1b[2J\x1b[H' + prompt)
+    pty.emitData('\x1b[2J\x1b[H' + prompt + (repaint ? '\x1b[?2026l' : ''))
     await pause(2200)
     if (readOnly) {
       await assert.rejects(paste(), /Could not verify the empty Linux conversation/)

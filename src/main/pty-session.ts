@@ -847,7 +847,8 @@ export class PtySession extends EventEmitter {
     // A numbered trust selection followed by Enter is not a submitted Copilot prompt.
     if (source !== 'folder-trust') {
       // A verified /rename and a known empty Enter start no turn. Where available, the prompt relay confirms the latter.
-      const wait = source === 'empty-enter-no-relay' || source === 'wsl-rename' ? 'redraw' : 'turn'
+      const wait = source === 'empty-enter-no-relay' || source === 'wsl-rename' ? 'redraw'
+        : source === 'empty-enter' ? 'receipt' : 'turn'
       this.screen?.input(data, desktopCommand, wait)
       this.composerScreen?.input(data, desktopCommand)
     }
