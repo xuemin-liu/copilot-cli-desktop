@@ -12,7 +12,7 @@ import { visitSessionHistoryLines } from './session-history.js'
 import { SWITCH_CONTEXT_PREFIX, TRANSFER_END, TRANSFER_GAP, transferPreamble } from './session-transfer-format.js'
 import { messageOf, nestedCopilotRecord } from './session-transfer.js'
 import { localSessionTitle } from './session-title.js'
-import { TitleCandidates } from './session-title-ranker.js'
+import { isLikelyTask, TitleCandidates } from './session-title-ranker.js'
 import { MAX_SESSION_SUMMARY } from './session-name.js'
 import type { CloseSummaryResult } from './session-close-summary.js'
 
@@ -117,13 +117,23 @@ function titleClauses(task: string): string[] {
 
 function titleExcerpt(raw: string): string {
   const choices = new TitleCandidates()
-  for (const task of titleRequests(redactText(withoutCode(raw)).replace(/\d{7,}/g, '[REDACTED]'))) {
+  // A truncated import can end in an open fence. Bound redaction to each
+  // speaker block so it cannot swallow or expose the user's appended text.
+  for (const task of titleRequests(raw)) {
     if (task.startsWith(SWITCH_CONTEXT_PREFIX) || task.startsWith(MEETING_MARKER_PREFIX)
       || /^\[Request interrupted by user\b/i.test(task)) continue
-    for (const clause of titleClauses(task)) {
+    const clean = redactText(withoutCode(task)).replace(/\d{7,}/g, '[REDACTED]')
+    // Within one request, skip a conversational lead-in but stop at the
+    // first substantive clause. A checklist or pasted output is not a pivot.
+    let goal = ''
+    for (const clause of titleClauses(clean)) {
+      if (goal && /^\s*(?:[-*+•]|\d+[.)])(?:\s|$)/u.test(clause)) break
       const text = cleanCloseSummary(clause)
-      if (localSessionTitle(text)) choices.add(text)
+      if (!localSessionTitle(text)) continue
+      goal ||= text
+      if (isLikelyTask(text)) { goal = text; break }
     }
+    choices.add(goal)
   }
   // Do not keep a slice of a large record alive while following a branch.
   return Buffer.from(choices.request).toString()
@@ -396,16 +406,24 @@ async function readAntigravityIndex(root: string, id: string, signal: AbortSigna
             AND length(${offsets}) <= ? AND length(trim(${body}, char(9, 10, 13, 32))) > 0
           ORDER BY chunk_index ${latest ? 'DESC' : 'ASC'} LIMIT 8
         `).all(id, MAX_ANTIGRAVITY_CHUNK_BYTES, MAX_ANTIGRAVITY_CHUNK_BYTES)
-        const format = forTitle ? (value: string) => classifyAntigravityHistoryDisplay(value) ? titleExcerpt(value) : '' : localExcerpt
         let selected: { step: number; text: string } | undefined
         for (const chunk of chunks) {
-          const steps = antigravitySteps(chunk.body, chunk.offsets, format)
-          if (forTitle) for (const step of steps) indexedRequests.set(step.step, step.text)
-          const filtered = requireUsable ? steps.filter(step => hasUsableSummaryText(step.text)) : steps
+          const steps = antigravitySteps(chunk.body, chunk.offsets, forTitle ? value => value.trim() : localExcerpt)
+          // Acknowledgements and controls still prove how far indexing got.
+          // Only the title candidates need to pass the stricter text filter.
+          if (forTitle) {
+            for (const { step, text } of steps) {
+              if (indexedRequests.has(step) || !classifyAntigravityHistoryDisplay(text)) continue
+              const excerpt = titleExcerpt(text)
+              if (excerpt) indexedRequests.set(step, excerpt)
+            }
+          }
+          const filtered = requireUsable ? steps.filter(step => forTitle ? indexedRequests.has(step.step) : hasUsableSummaryText(step.text)) : steps
           selected ??= filtered.at(latest ? -1 : 0)
           if (selected && !forTitle) break
         }
-        return selected
+        if (!forTitle || !selected) return selected
+        return { step: selected.step, text: indexedRequests.get(selected.step) ?? '' }
       }
       const request = indexedStep('user', false, true)?.text
       const latestUser = indexedStep('user', true)

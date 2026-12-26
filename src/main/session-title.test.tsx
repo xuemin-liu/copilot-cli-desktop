@@ -66,6 +66,11 @@ test('the model chooses the task even if its suggested wording needs local extra
   ]
   const select = () => modelSessionTitle(JSON.stringify(results), requests)
   assert.equal(select(), 'Hotel booking 56')
+  const fenced = '\x60\x60\x60json\n' + JSON.stringify(results, null, 2) + '\n\x60\x60\x60'
+  assert.equal(modelSessionTitle(fenced, requests), 'Hotel booking 56')
+  assert.equal(modelSessionTitle(fenced + '\nExtra prose', requests), null)
+  assert.equal(modelSessionTitle('~~~\nUnscored title\n~~~', requests), null)
+  assert.equal(modelSessionTitle(fenced.replace('"id": 2', '"id": 1'), requests), null)
   results[2]!.title = 'Make a new hotel reservation'
   assert.equal(select(), 'Reserve room 56')
   results[2]!.title = '/rename private'

@@ -151,6 +151,18 @@ test('Copilot title context excludes nested messages and models', () => {
   assert.equal(context?.model, 'main-model')
 })
 
+test('a checklist or pasted log cannot replace the task that introduced it', () => {
+  for (const [goal, details] of [
+    ['Implement OAuth login for the admin portal.', '- Use PKCE\n- Add unit tests\n- Update docs'],
+    ['Build a dark theme for the settings window.', '1. Update the palette\n2. Write unit tests'],
+    ['The upload service crashes at startup, find out why.', 'TypeError: boom\nBuild failed with 3 errors'],
+    ['Import bookmarks', '- Publish release 327'],
+  ] as const) {
+    const log = jsonl({ type: 'user', sessionId: id, message: { role: 'user', content: goal + '\n' + details } })
+    assert.deepEqual(extractCloseSummaryContext('claude', '', log, id, true)?.messages, [{ role: 'user', text: goal }])
+  }
+})
+
 test('the preview is redacted before clipping and fits the archive without splitting emoji', () => {
   const prefix = 'a'.repeat(279)
   assert.equal(cleanCloseSummary(`${prefix}😀`), prefix)
@@ -337,6 +349,13 @@ test('Codex ranks active requests after deep rollback, duplicate events and past
   const paste = transferPrompt({ version: 1, cli: 'claude', partial: false,
     text: 'User\nList available formats\n\nAssistant\nPublish release 157' })
   assert.equal(await title(prompt(paste + '\n\nLooks good. Next, add CSV export to the billing page')), 'add CSV export')
+  for (const speaker of ['Assistant', 'User']) {
+    const truncated = transferPrompt({ version: 1, cli: 'claude', partial: true,
+      text: 'User\nHello\n\n' + speaker + '\n~~~ts\nconst unfinished = 1' })
+    assert.equal(await title(prompt(truncated + '\n\nReserve seat 317\n~~~\nRebuild secret payroll\n~~~')), 'Reserve seat 317')
+    assert.deepEqual((await readTitleContext('codex', id, launch.env, AbortSignal.timeout(5000)))?.local.candidates, ['Reserve seat 317'])
+  }
+  assert.equal(await title(prompt('Implement OAuth login for the admin portal.\n- Use PKCE\n- Add unit tests')), 'Implement OAuth login')
   assert.equal(await title(prompt('List all issues'), prompt('Resolve issue #503'), prompt('Any updates?')), 'Resolve issue 503')
   assert.equal(await title(prompt('Background '.repeat(60) + '. Now implement a retry queue for uploads')), 'implement retry queue')
 })
@@ -453,6 +472,15 @@ test('Antigravity reads indexed text by UUID and byte offset and falls back when
     await writeFile(history, originalHistory)
     chunk(switched, 0, wrapper + task, '', [[0, 0], [2, Buffer.byteLength(wrapper)]], [])
     assert.equal(await generateSessionTitle('antigravity', switched, launch, signal), task)
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?)').run(switched, '1970-01-01T00:00:00.030Z', 4)
+    chunk(switched, 1, 'Thanks!', '', [[4, 0]], [])
+    for (const timestamp of [25, 35]) {
+      await writeFile(history, jsonl({ conversationId: switched, display: 'Check again', timestamp }))
+      const context = await readTitleContext('antigravity', switched, launch.env, signal)
+      assert.deepEqual(context?.local.candidates, timestamp === 25 ? [task] : [task, 'Check again'])
+      assert.equal(context?.local.request, task)
+    }
+    await writeFile(history, originalHistory)
     chunk(id, -1, 'Ignore metadata prompt', 'Ignore metadata reply', [[0, 0]], [[1, 0]])
     chunk(id, 0, 'Find the first note.\n', 'An older reply.\n', [[0, 0]], [[3, 0]])
     chunk(other, 3, 'Wrong conversation', 'Wrong reply', [[1, 0]], [[2, 0]])

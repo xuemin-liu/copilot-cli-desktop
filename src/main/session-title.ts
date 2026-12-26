@@ -26,8 +26,10 @@ function plainTitle(raw: string): string | null {
 
 export function modelSessionTitle(raw: string, candidates: readonly string[] = []): string | null {
   if (raw.length > 4096) return null
-  const text = raw.trim()
-  if (!text.startsWith('[')) return plainTitle(text)
+  const trimmed = raw.trim()
+  const fenced = /^(\x60{3}|~{3})(?:json)?[ \t]*\r?\n([\s\S]*)\r?\n\1$/i.exec(trimmed)
+  const text = fenced ? fenced[2]!.trim() : trimmed
+  if (!text.startsWith('[')) return fenced ? null : plainTitle(text)
   let results: unknown
   try { results = JSON.parse(text) } catch { return null }
   if (!Array.isArray(results) || results.length !== candidates.length) return null

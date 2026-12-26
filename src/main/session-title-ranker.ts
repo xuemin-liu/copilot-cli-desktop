@@ -94,6 +94,10 @@ function score(text: string): number {
 const positive = 0.2
 const closeMargin = 0.3
 
+export function isLikelyTask(text: string): boolean {
+  return score(text) >= positive
+}
+
 /** Keep the opening, strongest alternatives and last request in conversation
  * order. Prefer a recent goal on a close call only with positive evidence. */
 export class TitleCandidates {
