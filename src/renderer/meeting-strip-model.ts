@@ -194,9 +194,11 @@ export function stripAttention(item: StripItem, now: number): string | null {
   if (count > 1) return `${count} agents quiet`
   if (hostQuiet) return 'host quiet'
   if (!quiet.length) return null
-  // Keep the meeting ID and “quiet” visible. The details show the full seat name and model.
-  const name = Array.from(quiet[0]!.title.split(' (')[0]!.trim() || 'agent')
-  return `${name.length > 12 ? name.slice(0, 11).join('') + '…' : name.join('')} quiet`
+  // Parentheses can distinguish two guests. Remove only the suffix Desktop adds.
+  const name = quiet[0]!.title.replace(/ \(guest\)$/, '').trim() || 'agent'
+  const chars = Array.from(name)
+  const label = chars.length > 12 ? chars.slice(0, 11).join('').trimEnd() + '…' : name
+  return `${label} quiet`
 }
 
 function meetingShortStage(meeting: MeetingView): string {

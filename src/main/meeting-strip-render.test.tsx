@@ -541,7 +541,10 @@ test('what needs the person is written on the chip, and those chips come first',
   assert.equal(at(quiet), 'Codex quiet')
   const guest = quiet.participants[0]!
   const claude = { ...guest, title: 'Claude Code (opus, high effort) (guest)' }
-  assert.equal(at({ ...quiet, participants: [claude] }), 'Claude Code quiet')
+  assert.equal(at({ ...quiet, participants: [claude] }), 'Claude Code… quiet')
+  for (const name of ['Dev (Mac)', 'Dev (Win)']) {
+    assert.equal(at({ ...quiet, participants: [{ ...guest, title: `${name} (guest)` }] }), `${name} quiet`)
+  }
   assert.equal(at({ ...quiet, participants: [{ ...guest, title: 'W'.repeat(40) + ' (guest)' }] }), 'WWWWWWWWWWW… quiet')
   assert.equal(at({ ...meeting, hostGuest: guest.guest! }), 'host quiet')
   assert.equal(at({ ...quiet, hostGuest: guest.guest! }), '2 agents quiet')
