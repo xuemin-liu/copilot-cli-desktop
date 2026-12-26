@@ -139,7 +139,7 @@ if (!process.versions.electron) {
       id, hostTabId: 'host', hostTitle: 'host', topic: 'plan', stage: 'reviewing', round: 1, maxRounds: 6, vote: false, discussing: false,
       participants: [
         { tabId: 'rev', title: 'reviewer one', role: 'security reviewer', replied: false },
-        { tabId: 'guest:0123456789abcdef', title: 'Claude Code (guest)', role: null, replied: false, guest: { lastSeenAt: Date.now(), waiting: true, holding: false } },
+        { tabId: 'guest:0123456789abcdef', title: 'Claude Code (guest)', role: null, replied: false, guest: { lastSeenAt: Date.now(), waiting: true, holding: false, reviewPending: false } },
       ],
       waitingFor: ['rev', 'guest:0123456789abcdef'], pauseReason: null, outcome: null, folder: 'C:\\\\m\\\\' + id, cost: { aiCredits: 0.5, premiumRequests: 0 }, ...extra,
     })
@@ -168,6 +168,25 @@ if (!process.versions.electron) {
       assert.equal(first.height, 30)
       assert.equal(await sizeChanges(), 1, 'the strip appearing is the one resize')
       done.push('the strip appears once')
+
+      const quiet = meeting('K7QF')
+      const reviewer = quiet.participants[1]
+      reviewer.title = 'W'.repeat(40) + ' (guest)'
+      reviewer.guest.waiting = false
+      reviewer.guest.lastSeenAt -= 10 * 60_000
+      await set({ meetings: [quiet] })
+      assert.match((await strip()).chips.join(' '), /W+… quiet/)
+      assert.ok(await ui(`(() => {
+        const chip = document.querySelector('.meeting-strip-chips .meeting-strip-chip')
+        const name = chip.querySelector('.meeting-strip-chip-name')
+        const reason = chip.querySelector('.meeting-strip-chip-reason')
+        const range = document.createRange()
+        range.setStart(name.firstChild, 0)
+        range.setEnd(name.firstChild, 'Meeting K7QF'.length)
+        return range.getBoundingClientRect().right <= name.getBoundingClientRect().right
+          && reason.getBoundingClientRect().right <= chip.getBoundingClientRect().right
+      })()`), 'the meeting ID and quiet warning both fit')
+      done.push('a long quiet name leaves the meeting ID and warning visible')
 
       // 2. A meeting runs: replies, cost, seats and notes change; the terminal keeps its size.
       const replies = [

@@ -538,7 +538,15 @@ test('what needs the person is written on the chip, and those chips come first',
   const failedSeat = { ...run('r').seats[0]!, id: 'codex', verdict: 'failed' as const, needsAttention: true }
   assert.equal(at(meeting, [run('r', { seats: [...run('r').seats, failedSeat] })]), '1 failed')
   const quiet: MeetingView = { ...meeting, participants: [{ tabId: 'guest:0123456789abcdef', title: 'Codex (guest)', role: null, replied: false, guest: { lastSeenAt: now - 10 * 60_000, waiting: false, holding: false, reviewPending: false } }] }
-  assert.equal(at(quiet), 'agent quiet')
+  assert.equal(at(quiet), 'Codex quiet')
+  const guest = quiet.participants[0]!
+  const claude = { ...guest, title: 'Claude Code (opus, high effort) (guest)' }
+  assert.equal(at({ ...quiet, participants: [claude] }), 'Claude Code quiet')
+  assert.equal(at({ ...quiet, participants: [{ ...guest, title: 'W'.repeat(40) + ' (guest)' }] }), 'WWWWWWWWWWW… quiet')
+  assert.equal(at({ ...meeting, hostGuest: guest.guest! }), 'host quiet')
+  assert.equal(at({ ...quiet, hostGuest: guest.guest! }), '2 agents quiet')
+  assert.equal(at(quiet, [run('r', { awaitingConsent: true })]), 'needs approval')
+  assert.equal(stripAnnouncement(buildStripModel(context([quiet], [], { now })).live, now), 'Meeting K7QF: Codex quiet.')
   assert.equal(stripAttention({ kind: 'run', key: 'group:x', group: prRun('x', { seats: [{ ...failedSeat, verdict: 'timed-out' }] }) }, now), '1 failed')
 
   const calm: MeetingView = { ...meeting, id: 'AAAA' }
