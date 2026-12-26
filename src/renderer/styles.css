@@ -2631,6 +2631,8 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .myterminal-embedded .sftp-new-folder { display:flex; gap:4px; padding:6px; }
 .myterminal-embedded .sftp-new-folder input { min-width:0; flex:1; }
 .tool-terminal-panel { display:flex; flex-direction:column; flex:1; min-height:0; min-width:0; }
+.tool-terminal-environment { display:flex; flex:none; gap:10px; padding:4px 8px; background:#151c26; color:#c2ccda; font-size:11px; }
+.tool-terminal-environment span { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .tool-terminal-screen { flex:1; min-height:0; min-width:0; overflow:hidden; background:#0b1020; padding:6px; }
 .tool-terminal-screen .xterm { height:100%; }
 .tool-terminal-toolbar, .tool-terminal-footer { display:flex; align-items:center; gap:4px; padding:4px 6px; flex:none; font-size:11px; }

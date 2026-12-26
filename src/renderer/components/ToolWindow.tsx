@@ -4,8 +4,8 @@ import { GitPanel } from './GitPanel.js'
 import { FilePanel } from './FilePanel.js'
 import { ToolTerminalPanel } from './ToolTerminalPanel.js'
 import { OperationError } from './OperationError.js'
-import { isTerminalKind } from '../../main/tool-tabs.js'
-import { isShortcutModifier } from '../platform.js'
+import { isTerminalKind, toolWindowTabTitle } from '../../main/tool-tabs.js'
+import { isShortcutModifier, isWindows } from '../platform.js'
 import { errorMessage } from '../errors.js'
 import { flushGitDrafts } from '../git-drafts.js'
 import { flushTerminalHandoff } from '../tool-terminal-handoff.js'
@@ -46,7 +46,7 @@ export function ToolWindow({ initial }: { initial: ToolWindowState }): JSX.Eleme
     window.addEventListener('keydown', keydown, true)
     return () => window.removeEventListener('keydown', keydown, true)
   }, [act])
-  const title = tab.label || tab.title
+  const title = toolWindowTabTitle(tab, isWindows)
   const insert = async (tabId: string, text: string, repoId?: string): Promise<boolean> => {
     const result = await window.copilotDesktop.insertToolPrompt({ tabId, text, ...(repoId ? { repoId } : {}) })
     if (result.result === 'refused') throw new Error(result.message)

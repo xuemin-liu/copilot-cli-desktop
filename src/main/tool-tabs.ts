@@ -129,6 +129,8 @@ export interface ToolTab {
   global?: true
   gitSelectionKey?: string
   localCwd?: string
+  /** Explicit Windows host shell in a WSL project. Its cwd is always chosen by main. */
+  windowsShell?: true
   /** The worktree a WSL shell of a WSL workspace started in. Kept when the tab moves to the workspace; confirmed before each launch. */
   wslCwd?: string
   terminal?: TerminalConfig
@@ -165,9 +167,9 @@ export interface GlobalTools {
   tabs: ToolTab[]
 }
 export interface BrowserConnection { sessionId: string; profileId: string; pageId: number | null }
-export interface ToolsState { global: GlobalTools; projects: ProjectTools[]; connections: BrowserConnection[]; recent?: string[] }
+export interface ToolsState { global: GlobalTools; projects: ProjectTools[]; connections: BrowserConnection[]; recent?: string[]; windowsHome?: string }
 export type ToolsAction = { expectedOwnerId?: string | null } & (
-  | { type: 'add'; kind: ToolTabKind; scope?: 'global'; replaceId?: string; url?: string; terminal?: TerminalConfig }
+  | { type: 'add'; kind: ToolTabKind; scope?: 'global'; replaceId?: string; url?: string; terminal?: TerminalConfig; windowsShell?: true }
   | { type: 'select' | 'close' | 'promote' | 'promote-global' | 'return'; id: string }
   | { type: 'cancel-folder-open'; id: string }
   | { type: 'pop-out'; id: string; atCursor?: boolean }
@@ -180,6 +182,18 @@ export type ToolsAction = { expectedOwnerId?: string | null } & (
   | { type: 'overrides'; mode: 'shared' | 'private' }
   | { type: 'global-overrides'; mode: 'shared' | 'private' }
 )
+
+/** Keep the environment separate from the editable name, even on renamed or shared tabs. */
+export function terminalEnvironmentLabel(tab: ToolTab, windows: boolean, distro?: string): string {
+  if (tab.kind === 'wsl') return 'WSL · ' + (distro || tab.terminal?.distro || 'Default distribution')
+  if (tab.kind === 'ssh') return 'SSH · ' + (tab.terminal?.host || tab.title)
+  return windows ? 'Windows PowerShell' : 'Local shell'
+}
+
+export function toolWindowTabTitle(tab: ToolTab, windows: boolean): string {
+  const title = tab.label || tab.title
+  return tab.label && isTerminalKind(tab.kind) ? `${title} — ${terminalEnvironmentLabel(tab, windows)}` : title
+}
 
 /** Global tabs precede workspace tabs, which precede the selected main session's tabs in the strip. */
 export function panelTabs(project: ProjectTools, globalTabs: readonly ToolTab[] = []): ToolTab[] {

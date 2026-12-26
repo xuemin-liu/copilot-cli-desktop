@@ -2193,8 +2193,8 @@ export function SettingsApp(): JSX.Element | null {
           Installing puts local CLI sessions and side chats to sleep across all workspaces.
           Desktop asks before interrupting work or disconnecting remote tabs. Tabs without a saved
           conversation may start fresh. Finish meetings, chats, reviews and automatic tasks first.
-          Desktop asks before stopping local Windows PowerShell or verified idle Linux Bash terminals.
-          Save input, finish jobs and close other terminals first.
+          Desktop asks before stopping PowerShell or closing verified idle Bash shells on Linux or WSL.
+          Save input, finish jobs and close SSH or unverified terminals when safe. New terminal input cancels the update.
           {snapshot.update.deb && <> Desktop will save the .deb in a new Copilot-CLI-Desktop folder in Downloads.
             Wait for Desktop to quit before approving the installation, then reopen Desktop.
             If no installer opens, use your system package manager to install the saved file.</>}
