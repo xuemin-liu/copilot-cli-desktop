@@ -237,6 +237,9 @@ test('close waits for the last turn in this checkout and rechecks users before p
   })
   const closing = lifecycle.closed(creator)
   await started
+  // Let the mock distribution check and preview run if cleanup skipped the wait.
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(calls.includes('worktree-preview'), false, 'the final turn is still reading the checkout')
   assert.equal(wsl.reservations.busy(guid, path), false)
   state.files = [path]
   finish()
