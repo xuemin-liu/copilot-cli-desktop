@@ -368,6 +368,10 @@ It is never sent: add your input and press Enter.
   reviewer tabs have no menu.
 - If the desktop could not install its skills for that CLI at launch, the menu says so; the app log has the reason.
 
+When you ask `deliver-pr` to resolve a GitHub issue, it skips work already in progress. Before plan review, it marks
+the issue `In Progress` in GitHub Projects or adds the existing `in-progress` label when available. It keeps the issue
+open while the PR awaits approval and verifies closure after the full fix merges into the default branch.
+
 Select `work-issue` to claim an open repository issue atomically before coding so multiple agents across machines do not
 work on the same issue simultaneously. It checks live remote claim branches, open PRs, and existing Project status or
 labels, publishes a create-only `issue-<number>` claim ref before editing, marks the issue `In Progress` when the
