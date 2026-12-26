@@ -1,7 +1,7 @@
 import { join } from 'node:path'
 import { GIT_SUBSCRIPTION_MISSING } from './git-types.js'
 import { checkDistribution, disconnectedWorkspace } from './wsl-process.js'
-import { PROFILE_GIT_STATES, validSessionWorktrees, wslGitWrites, type WslProfileCheck } from './wsl-protocol.js'
+import { PROFILE_GIT_STATES, validSessionWorktrees, wslGitWrites, wslTurnReads, type WslProfileCheck } from './wsl-protocol.js'
 import { GitTrustStore } from './git-trust.js'
 import type { WorkspaceProfile } from './types.js'
 import { WslClient, type WslGitHost } from './wsl-client.js'
@@ -31,6 +31,7 @@ export class WslWorkspaces {
 
   constructor(private readonly options: {
     gitHost: WslGitHost
+    readTurns?(client: WslClient, sender: number, channel: string, args: unknown[]): Promise<unknown>
     userData(): string
     profile(id: string): WorkspaceProfile | undefined
     notify(sender: number, profileId: string, event: 'changed' | 'progress' | 'disconnected', value: unknown): void
@@ -224,13 +225,13 @@ export class WslWorkspaces {
     }
     const client = this.existing(id)
     if (client) {
+      if (wslTurnReads.has(channel) && this.options.readTurns) return this.options.readTurns(client, sender, channel, args)
       if (!wslGitWrites.has(channel)) return client.git(sender, channel, args)
       // A branch write in a different workspace may still mutate this repository's shared refs.
       const release = this.reservations.reserve(target.guid, '/')
       return client.git(sender, channel, args).finally(release)
     }
     if (channel === 'close' || channel === 'cancel') return Promise.resolve()
-    if (channel === 'turns') return Promise.resolve({ available: false, turns: [] })
     return Promise.reject(new Error(GIT_SUBSCRIPTION_MISSING))
   }
 
@@ -242,8 +243,13 @@ export class WslWorkspaces {
   busy(id: string): boolean {
     return !!this.projects.get(id)?.busy || [...this.sessions.values()].some(entry => entry.profileId === id && entry.client.busy)
   }
+  /** A final turn reads the linked checkout through the workspace connection, even after the tab goes away. */
+  pendingCheckpoints(guid: string, path: string): Promise<void>[] {
+    return [...this.projects.values()].flatMap(client => client.target.guid === guid ? client.pendingCheckpoints(path) : [])
+  }
   /** Once reserved no new use can start. Drop idle per-checkout clients without disturbing active sessions. */
   releaseWorktree(guid: string, path: string): void {
+    if (this.pendingCheckpoints(guid, path).length) throw new Error('A Linux turn checkpoint is using the worktree.')
     for (const { client } of [...this.sessions.values()]) {
       if (client.target.guid !== guid || !linuxFoldersOverlap(client.target.root, path)) continue
       if (client.inUse) throw new Error('A Linux session is still using the worktree.')

@@ -15,6 +15,9 @@ test('saved limits show current UTC usage, shared capacity and unlimited daily s
   assert.match(html,/Unlimited daily starts/)
   assert.match(html,/Concurrent workers in My Project/)
   assert.match(html,/All project slots are in use/)
+  assert.match(html,/mark it complete in Tasks/)
+  assert.match(html,/History and worktrees are kept/)
+  assert.match(html,/A tab can stay open after its slot is free/)
   assert.doesNotMatch(html,/\/10 starts|ten per rule/)
 })
 

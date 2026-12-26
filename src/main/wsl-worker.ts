@@ -1,4 +1,6 @@
 // Bundled as a single ESM module, streamed into Linux Node. Nothing here may import Electron.
+import { LinuxCheckpoints } from './wsl-linux-checkpoints.js'
+import { checkpointOffset } from './wsl-checkpoint-log.js'
 import { linuxForge } from './wsl-forge.js'
 import { linuxWorkflowRead } from './wsl-workflow.js'
 import { observeConversation } from './wsl-workflow-observer.js'
@@ -110,11 +112,11 @@ const trustStore: GitServiceOptions['trustStore'] = {
 }
 
 let hooks: string | undefined
-async function gitRuntime() {
+async function gitRuntime(signal?: AbortSignal) {
   const executable = await resolveGitExecutable({ findExecutable: nativeProgram })
   if (!executable) return null
   hooks ??= await mkdtemp(join(tmpdir(), 'copilot-desktop-hooks-'))
-  return { executable, runner: new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: hooks }) }
+  return { executable, runner: new GitRunner({ signal, gitPath: executable.path, gitVersion: executable.version, hooksDirectory: hooks }) }
 }
 // Preserve the originating request across GitService's per-repository write queue.
 interface PendingWrite {
@@ -157,6 +159,10 @@ function checkGitWrite(prompt?: object, signal = writeRequest.getStore()?.contro
 let sessionFolders: readonly string[] = []
 const sessionWorktree = sessionWorktreeCheck(root, () => sessionFolders)
 
+const checkpoints = new LinuxCheckpoints({
+  root, profile: profileId, guid: process.argv[4]!, worktrees: () => sessionFolders, runtime: gitRuntime, trust: trustStore,
+})
+
 const git = new GitService({
   writeSignal: () => writeRequest.getStore()?.controller.signal,
   onWriteStart: () => {
@@ -191,6 +197,7 @@ const git = new GitService({
 const handlers = new Map<string, (event: never, ...args: unknown[]) => unknown>()
 registerGitIpc({
   ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
+  checkpoints: async () => checkpoints.store(),
   service: () => git, assertTrustedSender() {}, isMainWindowSender: () => true,
 })
 
@@ -318,6 +325,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
   }
   if (picker && request.op === 'browse') return browse(request.path)
   if (picker || request.op === 'browse') throw new Error('The WSL folder picker cannot access project tools.')
+  if (request.op === 'checkpoints') return checkpoints.request(request)
   if (request.op === 'pause') return git.setPaused(request.paused)
   if (request.op === 'session-worktrees') {
     // Set before anything is awaited: a Git request sent after this one must already see the list.
@@ -374,7 +382,11 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     if (channel === 'open') {
       if (realpathSync.native(root) !== root) throw new Error('The Linux workspace folder has changed.')
     } else if (channel !== 'close' && channel !== 'cancel') await verifyRoot()
-    return invoke()
+    const result = await invoke()
+    if (channel === 'turns' && typeof args[1] === 'string' && checkpoints.problem(git.repoRootFor(sender, profileId, args[1]))) {
+      return { ...result as object, warning: 'Linux turn capture was interrupted. Restart the affected session to resume capture.' }
+    }
+    return result
   }
   if (request.op === 'read' || request.op === 'file-worktree') {
     try { await verifyRoot() } catch { return request.op === 'read' ? { status: 'root-missing' } : [] }
@@ -466,6 +478,10 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       if (request.skills && (cli !== 'copilot' || preset !== 'read-only')) {
         const workflows = await installWslSkills(cli, request.skills).catch(() => undefined)
         if (workflows) command.workflows = workflows
+      }
+      if (cli === 'copilot' && command.sessionId) {
+        try { command.checkpointBoundary = await checkpointOffset(copilotSessionRoot(process.env), command.sessionId) }
+        catch { /* A missing boundary must not block launching Copilot. */ }
       }
       return command
     }
@@ -572,6 +588,7 @@ async function stop(): Promise<void> {
   for (const done of checks.values()) done(false)
   await seat?.close().catch(() => {})
   await tier?.close().catch(()=>{})
+  await checkpoints.stop().catch(() => {})
   await git.dispose().catch(() => {})
   if (hooks) await rmdir(hooks).catch(() => {})
   process.exit()

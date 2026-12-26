@@ -217,11 +217,11 @@ test('unsupported actions cannot start a helper. Closed or unsubscribed clients 
   const client = new WslClient(profileId, guest)
   // Only listing goes through the subscribed Git panel. Cleanup needs a separate host authorization.
   assert.equal(wslGitWrites.has('worktrees'), false)
-  for (const action of ['sync', 'branch', 'amend', 'worktrees']) {
+  for (const action of ['sync', 'branch', 'amend', 'worktrees', 'turns', 'turn-files', 'turn-diff']) {
     assert.ok(wslGitCommands.has(action))
     await assert.rejects(client.git(1, action, [profileId]), (error: Error) => error.message === GIT_SUBSCRIPTION_MISSING)
   }
-  for (const action of ['worktree-remove', 'worktree-cleanup', 'worktree-storage', 'worktree-storage-cancel', 'worktree-storage-recover', 'turn-files', 'turn-diff']) {
+  for (const action of ['worktree-remove', 'worktree-cleanup', 'worktree-storage', 'worktree-storage-cancel', 'worktree-storage-recover']) {
     assert.equal(wslGitCommands.has(action), false)
     await assert.rejects(client.git(1, action, [profileId]), /unavailable in WSL/)
   }

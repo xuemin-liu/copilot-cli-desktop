@@ -221,6 +221,12 @@ export class WslWorktreeLifecycle {
       if (used) throw new Error(used)
     }
     check()
+    // The PTY can exit before Linux finishes reading the last turn. Never reserve a folder while waiting for it.
+    const pending = wsl.pendingCheckpoints(location.guid, plan.path)
+    if (pending.length) {
+      await Promise.all(pending)
+      check()
+    }
     if (wsl.reservations.busy(location.guid, plan.path)) throw new Error('A WSL session or Git operation is starting.')
     const distribution = this.options.distribution ?? checkDistribution
     await distribution(location)

@@ -101,7 +101,7 @@ async function harness(t: TestContext, failWrite = 0) {
   })
   const calls: string[] = [], warnings: string[] = []
   const state = { profile, registered: true, mode: 'safe' as 'safe' | 'ask' | 'keep', confirm: async () => true,
-    files: [] as string[], saved: [] as RestoredTab[],
+    files: [] as string[], saved: [] as RestoredTab[], worktrees: [] as string[],
     evidence: { directory: false, registration: false, locked: false, linked: false, owned: false, branch: true } }
   class Client extends WslClient {
     override get started() { return !this.closed }
@@ -129,6 +129,7 @@ async function harness(t: TestContext, failWrite = 0) {
   }
   const wsl = new WslWorkspaces({
     profile: () => state.profile, userData: () => tmpdir(), gitHost: { idle: () => true, confirm: async () => false },
+    sessionWorktrees: () => state.worktrees,
     notify: () => {}, createClient: (...args) => new Client(...args),
   })
   t.after(() => wsl.dispose())
@@ -211,6 +212,59 @@ test('a File tab can outlive its session or open during confirmation and still p
   assert.equal(calls.includes('worktree-preview'), true)
   assert.equal(calls.includes('worktree-cleanup'), false)
   assert.equal((await store.list(target)).length, 1)
+})
+
+test('close waits for the last turn in this checkout and rechecks users before preview', async t => {
+  const { state, lifecycle, calls, create, wsl } = await harness(t)
+  const owner = await create()
+  assert.ok(owner)
+  const creator = { ...tab, wslWorktreeOwner: owner }
+  const client = wsl.forProfile(id)
+  state.worktrees = [path, path.toLowerCase()]
+  const finish = client.retainCheckpointFolder(path)
+  const other = client.retainCheckpointFolder(path.toLowerCase())
+  state.worktrees = []
+  assert.equal(wsl.pendingCheckpoints(guid, path).length, 1)
+  assert.equal(wsl.pendingCheckpoints(foreign.wsl!.guid, path).length, 0)
+  assert.throws(() => wsl.releaseWorktree(guid, path), /checkpoint/)
+
+  let waiting!: () => void
+  const started = new Promise<void>(resolve => { waiting = resolve })
+  const pending = wsl.pendingCheckpoints.bind(wsl)
+  t.mock.method(wsl, 'pendingCheckpoints', (guid: string, folder: string) => {
+    waiting()
+    return pending(guid, folder)
+  })
+  const closing = lifecycle.closed(creator)
+  await started
+  assert.equal(wsl.reservations.busy(guid, path), false)
+  state.files = [path]
+  finish()
+  await assert.rejects(closing, /File tab/)
+  assert.equal(calls.includes('worktree-preview'), false)
+
+  state.files = []
+  await lifecycle.closed(creator)
+  assert.equal(calls.at(-1), 'worktree-cleanup')
+  other()
+})
+
+test('a final turn started during confirmation prevents removal until Linux releases that folder', async t => {
+  const { state, lifecycle, calls, create, wsl } = await harness(t)
+  const owner = await create()
+  assert.ok(owner)
+  state.mode = 'ask'
+  let finish!: () => void
+  state.confirm = async () => {
+    state.worktrees = [path]
+    finish = wsl.forProfile(id).retainCheckpointFolder(path)
+    state.worktrees = []
+    return true
+  }
+  await assert.rejects(lifecycle.closed({ ...tab, wslWorktreeOwner: owner }), /checkpoint/)
+  assert.equal(calls.includes('worktree-cleanup'), false)
+  assert.equal(wsl.reservations.busy(guid, path), false)
+  finish()
 })
 
 test('queued closes cannot turn a pending Ask into automatic removal when preferences change', async t => {
