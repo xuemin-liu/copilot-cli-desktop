@@ -18997,12 +18997,14 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
   if (session) {
     transferGrants.get(session)?.trust?.noteInput(data)
     const trust = quoteTrust.get(session)
-    // Check before noteInput: Enter restarts the tracker's settle period. A trust-menu key
+    // Check before noteInput: a selection restarts the tracker's settle period. A trust-menu key
     // belongs to neither the prompt draft nor the Linux message log. A real composer wins
     // even if text above it happens to mention folder trust.
     const selectingTrust = wslFanOutPastes.has(session) && trust?.blocked() && !session.copilotInputFrame
-      && /^(?:[1-9yYnN]|\r|\x1b[[O][AB])+$/.test(data)
-    trust?.noteInput(data)
+      && /^(?:[1-9yYnN]|\r|\x1b(?:\[|O)[AB])+$/.test(data)
+    // Copilot accepts either Yes option by number alone, without a following Enter.
+    if (selectingTrust && (data === '1' || data === '2')) trust?.noteSelection()
+    else trust?.noteInput(data)
     if (selectingTrust) {
       session.write(data, 'folder-trust')
       return { gitCursorContextAttached: false }

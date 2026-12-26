@@ -11467,7 +11467,7 @@ for (const multiple of [false, true]) test('WSL fan-out groups the exact session
   for (const spawn of h.spawns) assert.deepEqual(spawn.written, ['\x1b[200~Compare\x1b[201~'])
 }))
 
-for (const selection of ['', '\x1b[B', '2']) test('WSL fan-out waits through folder trust with a worktree relay: ' + JSON.stringify(selection) + ' then Enter', () => fixture(async h => {
+for (const keys of [['\r'], ['\x1b[B', '\r'], ['2', '\r'], ['1'], ['2']]) test('WSL fan-out waits through folder trust with a worktree relay: ' + JSON.stringify(keys), () => fixture(async h => {
   const { start, run } = wslFanOutFixture(h)
   const result = await start()
   assert.equal(result.stopped, null)
@@ -11477,13 +11477,10 @@ for (const selection of ['', '\x1b[B', '2']) test('WSL fan-out waits through fol
   const paste = () => h.request<string>('desktop:paste-wsl-fan-out', run.runId, id, 'Compare')
   spawn.emitData('\x1b[?2004hDo you trust the files in this folder?\r\n❯ 1. Yes\r\n2. Yes, and remember')
   assert.equal(await paste(), 'waiting')
-  if (selection) {
-    await h.request('desktop:write-tab', id, selection)
+  for (const key of keys) {
+    await h.request('desktop:write-tab', id, key)
     assert.equal(await paste(), 'waiting')
   }
-  await h.request('desktop:write-tab', id, '\r')
-  assert.equal(await paste(), 'waiting')
-  const keys = selection ? [selection, '\r'] : ['\r']
   assert.deepEqual(spawn.written, keys)
   spawn.emitData('\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ \r\n────────\r\nInteractive · Manual Approval · / commands')
   await waitFor(paste, outcome => outcome === 'pasted', 'one task after answering folder trust')
