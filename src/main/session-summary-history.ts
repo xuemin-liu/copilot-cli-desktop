@@ -12,7 +12,7 @@ import { visitSessionHistoryLines } from './session-history.js'
 import { SWITCH_CONTEXT_PREFIX, TRANSFER_END, TRANSFER_GAP, transferPreamble } from './session-transfer-format.js'
 import { messageOf, nestedCopilotRecord } from './session-transfer.js'
 import { localSessionTitle } from './session-title.js'
-import { isLikelyIntroduction, TitleCandidates } from './session-title-ranker.js'
+import { clearlyStrongerGoal, TitleCandidates } from './session-title-ranker.js'
 import { MAX_SESSION_SUMMARY } from './session-name.js'
 import type { CloseSummaryResult } from './session-close-summary.js'
 
@@ -115,9 +115,12 @@ function titleClauses(task: string): string[] {
   return clauses.length <= 32 ? clauses : [...clauses.slice(0, 16), ...clauses.slice(-16)]
 }
 
-// Keep context after the opening clause for the model. The line break
-// separates the local title source from supporting details, including any
-// references in a pasted log or a checklist.
+// A low score on its own does not make a sentence a preamble. Only compare
+// clauses when the user signals a new request. Keep lists and logs together.
+const heading = /^(?:(?:please )?(?:do )?(?:the following|these things)|tasks?|steps?|instructions?|context|background|(?:here is )?(?:my |the )?request)[:：.。]?$/iu
+const acknowledgement = /^(?:(?:thanks|thank you|looks good|sounds good|got it|great|okay|ok)\b|谢谢|好的)/iu
+const requestLead = /^(?:(?:now|next|instead|actually|please|kindly|could you|can you|would you)\b|请|接下来|现在)/iu
+
 function requestExcerpt(clean: string): string {
   const clauses = titleClauses(clean)
   const item = /^\s*(?:[-*+•]|\d+[.)])\s+/u
@@ -126,20 +129,20 @@ function requestExcerpt(clean: string): string {
   for (const [i, clause] of clauses.entries()) {
     const text = cleanCloseSummary(clause.replace(item, ''))
     if (!localSessionTitle(text)) continue
-    const listItem = item.test(clause)
-    if (opening && listItem && !/[:：]$/.test(opening)) break
-    // An actual question may score below a pasted error. Skip only a
-    // likely introduction, and stop at the first item after a heading.
-    const intro = !listItem && isLikelyIntroduction(text)
-    if (!opening || !intro) {
-      start = i
-      opening = text
+    if (opening && !heading.test(opening) && !acknowledgement.test(opening)) {
+      if (item.test(clause) || !requestLead.test(text) || !clearlyStrongerGoal(text, opening)) break
     }
-    if (!intro) break
+    start = i
+    opening = text
+    if (item.test(clause) || /[?？]$/.test(text) || (/[:：]$/.test(text) && !heading.test(text))) break
   }
-  if (!opening || opening.length >= MAX_SESSION_SUMMARY) return opening
-  const rest = cleanCloseSummary(clauses.slice(start + 1).join(' '))
-  return rest ? clip(opening + '\n' + rest, MAX_SESSION_SUMMARY) : opening
+  if (!opening) return ''
+  // Local extraction uses only the first line. Preserve the surrounding
+  // redacted text for the model even when the local choice was mistaken.
+  const context = cleanCloseSummary(clauses.filter((_, i) => i !== start).join(' '))
+  if (!context) return opening
+  const reserved = start > 0 ? Math.min(context.length + 1, MAX_SESSION_SUMMARY / 2) : 0
+  return clip(clip(opening, MAX_SESSION_SUMMARY - reserved) + '\n' + context, MAX_SESSION_SUMMARY)
 }
 
 function titleExcerpt(raw: string): string {

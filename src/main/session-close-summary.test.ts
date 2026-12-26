@@ -165,8 +165,17 @@ test('model excerpts keep the question or goal and its bounded, redacted context
     ['', 'The upload service crashes at startup, find out why.', '\nTypeError: boom\nBuild failed with 3 errors', 'upload service crashes'],
     ['', 'Import bookmarks', '\n- Publish release #327', 'Import bookmarks'],
     ['', 'Why does the checkout page time out?', '\nError: request aborted\nBuild failed with 3 errors', 'Why does checkout'],
+    ['', 'Check why CI is failing:', '\nRun pnpm test\nBuild failed with 3 errors', 'Check why CI'],
+    ['', 'Here is the crash log from production, find the cause.', '\nTypeError: boom\nBuild failed', 'Here crash log'],
+    ['', 'Looks like the parser drops the last token.', ' Add a test.', 'Looks parser drops'],
+    ['', 'We have a memory leak in the upload worker.', ' Add a regression test.', 'have memory leak'],
+    ['', 'I have a bug in the login form.', ' Clicking submit does nothing.', 'have bug login'],
+    ['', 'Repair the race condition.', ' Please make sure the tests pass.', 'Repair race condition'],
+    ['', 'Resolve issue #325.', ' Now run the unit tests.', 'Resolve issue 325'],
+    ['', 'Review this log:', '\nBuild #527 errors\nThe session failed', 'Review log'],
     ['Please do the following:\n1. ', 'Rename accounts table', '\n2. Update docs', 'Rename accounts table'],
     ['We have a React app with a slow dashboard. ', 'Please add caching to the API.', '', 'add caching API'],
+    ['Thanks for the detailed summary. ', 'Now add CSV export to billing.', ' Include dates.', 'add CSV export'],
     ['', 'Fix navigation', '\nSee ticket #733 token=not-for-model\n' + 'detail '.repeat(100), 'Fix navigation'],
   ] as const) {
     const content = intro + goal + details
@@ -177,6 +186,7 @@ test('model excerpts keep the question or goal and its bounded, redacted context
     assert.ok(excerpt && excerpt.length <= 280)
     assert.equal(excerpt.split('\n')[0], goal)
     assert.doesNotMatch(excerpt, /not-for-model/)
+    if (intro) assert.ok(excerpt.includes(intro.split('\n')[0]!.trim()), excerpt)
     if (details) assert.ok(excerpt.includes(cleanCloseSummary(details).slice(0, 20)))
     assert.equal(await generateSessionTitle('claude', id, launch, signal), title)
   }

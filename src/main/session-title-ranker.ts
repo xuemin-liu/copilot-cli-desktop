@@ -112,8 +112,11 @@ function score(text: string): number {
 const positive = 0.2
 const closeMargin = 0.3
 
-export function isLikelyIntroduction(text: string): boolean {
-  return !/[?？]$/.test(text) && score(text) <= 0
+// Within a single request a close call should preserve the original goal.
+// Recency is useful across turns, but details often follow a specification.
+export function clearlyStrongerGoal(candidate: string, opening: string): boolean {
+  const next = score(candidate)
+  return next >= positive && next - score(opening) > closeMargin
 }
 
 /** Keep the opening, strongest alternatives and last request in conversation
