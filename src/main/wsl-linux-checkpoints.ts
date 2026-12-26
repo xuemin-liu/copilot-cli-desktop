@@ -13,7 +13,7 @@ import { isSameOrInside } from './host-path.js'
 import { copilotSessionRoot } from './session-fork.js'
 import { checkpointGate, resolveCheckpointTarget, type CheckpointTrust } from './turn-checkpoint-target.js'
 import { TurnCheckpoints, type TurnTarget } from './turn-checkpoints.js'
-import { checkpointOffset, WslCheckpointLog, type LinuxTurnTarget } from './wsl-checkpoint-log.js'
+import { checkpointEnvironment, checkpointOffset, WslCheckpointLog, type LinuxTurnTarget } from './wsl-checkpoint-log.js'
 import { validLinuxRoot } from './wsl-location.js'
 import type { WslCheckpointRequest, WslCheckpointWatch } from './wsl-protocol.js'
 
@@ -61,11 +61,8 @@ async function recover(directory: string): Promise<void> {
     const proc = '/proc/' + pid
     if ((await lstat(proc).catch(() => null))?.uid !== process.getuid?.()) continue
     if (!(await readFile(proc + '/comm', 'utf8').catch(() => '')).startsWith('git')) continue
-    const env = await readFile(proc + '/environ', 'utf8').catch(error => {
-      if (error.code === 'ENOENT' || error.code === 'ESRCH') return ''
-      throw error
-    })
-    if (env.split('\0').some(entry => entry.startsWith('GIT_DIR=' + directory + '/'))) throw new Error('Linux Git is still saving a checkpoint. Retry shortly.')
+    const env = await checkpointEnvironment(Number(pid))
+    if (env?.split('\0').some(entry => entry.startsWith('GIT_DIR=' + directory + '/'))) throw new Error('Linux Git is still saving a checkpoint. Retry shortly.')
   }
   for (const entry of await readdir(directory, { withFileTypes: true })) {
     if (!/^[a-f0-9]{24}$/.test(entry.name)) continue

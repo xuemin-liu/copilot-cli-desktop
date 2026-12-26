@@ -178,6 +178,39 @@ test('Linux turn checkpoints follow two simultaneous linked sessions without tou
   assert.deepEqual(first.fingerprint(), before[0])
 })
 
+// Keep a child in state Z until the test releases it. This is the exit window where Linux can deny
+// access to /proc/<pid>/environ even to the child's owner. Use a private parent, never pause the test runner.
+async function delayedReap(t: TestContext, home: string, command: string, args: string[]) {
+  const release = join(home, 'reap-' + randomUUID())
+  const parent = spawn(process.execPath, ['-e', `
+    const fs = require('node:fs')
+    const [release, command, ...args] = process.argv.slice(1)
+    const child = require('node:child_process').spawn(command, args, { stdio: ['inherit', 'ignore', 'ignore'] })
+    fs.writeSync(1, String(child.pid))
+    const word = new Int32Array(new SharedArrayBuffer(4))
+    const end = Date.now() + 20000
+    while (!fs.existsSync(release) && fs.existsSync(process.cwd()) && Date.now() < end) Atomics.wait(word, 0, 0, 40)
+  `, release, command, ...args], { cwd: home })
+  const done = once(parent, 'exit')
+  const reap = async () => {
+    parent.stdin.end()
+    if (parent.exitCode === null && existsSync(home)) await writeFile(release, '')
+    await done
+  }
+  t.after(reap)
+  const pid = Number(String((await once(parent.stdout, 'data'))[0]))
+  assert.ok(Number.isSafeInteger(pid) && pid > 1)
+  return { pid, reap, async exit() {
+    parent.stdin.end()
+    for (let i = 0; i < 100; i++) {
+      const info = await readFile('/proc/' + pid + '/stat', 'utf8')
+      if (info.slice(info.lastIndexOf(')') + 2).startsWith('Z ')) return
+      await delay(30)
+    }
+    assert.fail('Expected a child waiting to be reaped')
+  } }
+}
+
 test('Linux turn checkpoints drain a verified owner at exit and clear a failed launch on restart', {
   skip: process.platform !== 'linux', timeout: 45_000,
 }, async t => {
@@ -189,7 +222,16 @@ test('Linux turn checkpoints drain a verified owner at exit and clear a failed l
   t.after(() => client.close())
   const owner = await client.call({ op: 'checkpoints', action: 'identity' })
   const scope = 'c'.repeat(64)
-  await client.call({ op: 'checkpoints', action: 'open', scope, owner })
+  const open = { op: 'checkpoints', action: 'open', scope, owner } as const
+  const prior = new LinuxClient(profile, target)
+  try { await prior.call(open) } finally { prior.close() }
+  const gitProcess = await delayedReap(t, home, '/usr/bin/git', ['--version'])
+  await gitProcess.exit()
+  // A new worker must be able to delete an inactive store, then reopen it, despite an unrelated defunct Git.
+  try {
+    await client.call({ ...open, action: 'clear' })
+    await client.call(open)
+  } finally { await gitProcess.reap() }
   const view = await client.git(7, 'open', [profile]) as GitProjectView
   const repo = view.repos.find(r => r.folder === root)!
   const list = () => client.git(7, 'turns', [profile, repo.id]) as Promise<GitTurnsView>
@@ -200,10 +242,8 @@ test('Linux turn checkpoints drain a verified owner at exit and clear a failed l
   }
   const launchSession = async (label?: string) => {
     const launch = randomUUID(), sessionId = randomUUID()
-    const child = spawn('/bin/sh', ['-c', 'export COPILOT_DESKTOP_LAUNCH="$1:$$"; exec "$2" -e "$3"', 'sh',
-      launch, process.execPath, 'console.log("ready"); process.stdin.resume()'], { cwd: root })
-    t.after(() => { child.kill() })
-    await once(child.stdout, 'data')
+    const child = await delayedReap(t, home, '/bin/sh', ['-c',
+      'export COPILOT_DESKTOP_LAUNCH="$1:$$"; exec "$2" -e "$3"', 'sh', launch, process.execPath, 'process.stdin.resume()'])
     const dir = join(home, '.copilot/session-state', sessionId)
     await mkdir(dir, { recursive: true })
     const path = join(dir, 'events.jsonl'), lock = join(dir, 'inuse.' + child.pid + '.lock')
@@ -223,12 +263,11 @@ test('Linux turn checkpoints drain a verified owner at exit and clear a failed l
     const exit = async (tail = '') => {
       await appendFile(path, tail + record('session.shutdown'))
       await rm(lock, { force: true })
-      const exited = once(child, 'exit')
-      child.kill()
-      await exited
+      await child.exit()
       // Linux can observe the shutdown and missing lock before Windows reports the PTY exit.
       await delay(350)
-      await client.call({ op: 'checkpoints', action: 'end', launch })
+      try { await client.call({ op: 'checkpoints', action: 'end', launch }) }
+      finally { await child.reap() }
     }
     return { path, exit, sessionId }
   }

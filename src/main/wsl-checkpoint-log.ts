@@ -19,6 +19,30 @@ export interface LinuxTurnTarget extends TurnTarget {
   boundary: Boundary
 }
 
+/** An exited process can retain its PID and name until reaped. Linux may then deny access to
+ * environ even to the same user. Only a confirmed exit may bypass the live ownership checks. */
+export async function checkpointEnvironment(pid: number): Promise<string | null> {
+  const proc = '/proc/' + pid
+  const gone = (error: NodeJS.ErrnoException) => error.code === 'ENOENT' || error.code === 'ESRCH'
+  let denied: unknown
+  try {
+    const env = await readFile(proc + '/environ', 'utf8')
+    if (env) return env
+  } catch (error) {
+    if (gone(error as NodeJS.ErrnoException)) return null
+    if ((error as NodeJS.ErrnoException).code !== 'EACCES') throw error
+    denied = error
+  }
+  const stat = await readFile(proc + '/stat', 'utf8').catch(error => {
+    if (gone(error)) return null
+    throw error
+  })
+  // Field 3 follows the final ')', even when the process name contains spaces or parentheses.
+  if (stat === null || /^\) [ZX] /.test(stat.slice(stat.lastIndexOf(')')))) return null
+  if (denied) throw denied
+  return ''
+}
+
 /** Start just past the saved history. A relaunch must never turn old prompts into new snapshots. */
 export async function checkpointOffset(store: string, id: string): Promise<number> {
   try {
@@ -64,11 +88,8 @@ export class WslCheckpointLog {
 
   /** A disappearing process is normal at exit. A reused PID must never authorize the final read. */
   private async running(pid: number): Promise<boolean> {
-    const env = await readFile('/proc/' + pid + '/environ', 'utf8').catch(error => {
-      if (error.code === 'ENOENT' || error.code === 'ESRCH') return ''
-      throw error
-    })
-    if (!env) { this.exited = true; return false }
+    const env = await checkpointEnvironment(pid)
+    if (env === null) { this.exited = true; return false }
     if (!env.split('\0').includes('COPILOT_DESKTOP_LAUNCH=' + this.watch.launch + ':' + pid)) throw new Error(changed)
     return true
   }
