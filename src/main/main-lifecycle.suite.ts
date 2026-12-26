@@ -7528,7 +7528,7 @@ for (const scenario of ['return to baseline', 'first metadata update', 'outside 
   }))
 }
 
-for (const scenario of ['wide', 'filtered', 'narrow', 'another command', 'immediate close']) {
+for (const scenario of ['wide', 'filtered', 'narrow', 'another command', 'immediate close', 'arrows before click', 'arrows after click']) {
   test('history rename syncs after selecting the current session with Enter, ' + scenario, async () => fixture(async (h, directory) => {
     const { profile } = configure(h, directory)
     profile.defaultResumeMode = 'new'
@@ -7540,12 +7540,16 @@ for (const scenario of ['wide', 'filtered', 'narrow', 'another command', 'immedi
     const footer = '> \r\n <- open sidebar | / commands\r\n'
     spawn.emitData(footer)
     h.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Repair login' }))
-    const keys = ['/session', '\r', ...(scenario === 'filtered' ? ['Al'] : []), '\r']
+    const navigation = scenario.startsWith('arrows') ? ['\x1b[B', '\x1b[A'] : scenario === 'filtered' ? ['Al'] : []
+    const keys = ['/session', '\r', ...navigation, '\r']
     const write = (key: string) => h.request('desktop:write-tab', tab.id, key)
     await write(keys[0]!)
     await write(keys[1]!)
     spawn.emitData('↑/↓ to navigate · Enter to select · Esc to cancel\r\n')
-    for (const key of keys.slice(2)) await write(key)
+    const click = () => h.request('desktop:rename-from-history', tab.id)
+    if (scenario === 'arrows after click') assert.equal(await click(), null)
+    for (const key of navigation) await write(key)
+    await write('\r')
     const immediate = scenario === 'immediate close'
     if (scenario === 'wide') await pause(2_200)
     else if (scenario === 'narrow') {
@@ -7558,7 +7562,8 @@ for (const scenario of ['wide', 'filtered', 'narrow', 'another command', 'immedi
       spawn.emitData(footer)
     }
     if (!immediate && scenario !== 'wide') await pause(2_200)
-    assert.equal(await h.request('desktop:rename-from-history', tab.id), null)
+    if (scenario !== 'arrows after click') assert.equal(await click(), null)
+    assert.equal((await h.request('desktop:get-state')).tabs[0]!.title, 'Repair login')
     if (scenario === 'wide') {
       // The old footer is insufficient. Wait for the prompt to return after Enter.
       await h.refreshNames()

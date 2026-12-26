@@ -266,6 +266,11 @@ export class PromptDraft {
       const mayHaveRecalled = this.mayHaveRecalled
       // Keys that only move the caret leave the text unknown, but not an empty box: an Enter there sends nothing.
       const sentNothing = this.content === 'empty' && !prefix && !mayHaveRecalled
+      // The first Enter after navigating a visible session picker selects
+      // a row. Keep normal recall tracking for every other consumer. The
+      // title still waits for a fresh idle prompt and the original binding.
+      const pickerNavigation = this.sessionPanelOpen && this.selectionOutput === undefined
+        && this.recallUnderHints && dialogShown && text === '\r'
       if (this.sessionPanelOpen && last === '\r') this.selectionOutput ??= ''
       this.content = 'empty'
       this.typedChars = 0
@@ -293,13 +298,13 @@ export class PromptDraft {
       // A single input chunk can also include editing keys just before Enter.
       if (last === '\r') {
         const edited = /[\x00-\x1f\x7f]/.test(prefix.replace(/\x1b\[20[01]~/g, ''))
-        if (edited || (mayBeCommand && sentText === null)) {
+        if (edited || (mayBeCommand && sentText === null && !pickerNavigation)) {
           this.noteRename(prefix ? renameAfterMovement(before, prefix, previousName) : previousName, now)
         } else if (sentText && /^\/rename(?:\s|$)/i.test(sentText)) {
           this.noteRename(nativeName(sentText.slice('/rename'.length)), now)
         }
       }
-      if (last === '\r' && mayBeCommand && (sentText === null || /^\/(?:resume|continue|sessions?|history)\b/i.test(sentText))) {
+      if (last === '\r' && mayBeCommand && !pickerNavigation && (sentText === null || /^\/(?:resume|continue|sessions?|history)\b/i.test(sentText))) {
         this.selectionOutput = undefined
         // Unknown text (e.g. a history recall) must never downgrade a known switch.
         if (sentText !== null) {

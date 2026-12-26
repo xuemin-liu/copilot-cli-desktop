@@ -89,6 +89,24 @@ test('the name tracker records only known submitted rename targets', () => {
   ])
 })
 
+test('only arrows and Enter under session picker hints preserve a queued title', () => {
+  for (const [arrows, enter] of [[true, true], [false, true], [true, false], [false, false]] as const) {
+    const edits: TitleInput[] = []
+    const draft = new PromptDraft({}, input => edits.push(input))
+    draft.note('/session')
+    draft.note('\r')
+    draft.note('\x1b[B', 1000, arrows)
+    draft.note('\x1b[A', 1001, arrows)
+    draft.note('\r', 1002, enter)
+    draft.noteSessionPanelOutput('open sidebar')
+    assert.deepEqual(edits.map(edit => edit.kind), arrows && enter ? ['panel'] : ['panel', 'uncertain'])
+    assert.equal(draft.sessionSelectionOutput, arrows && enter ? 'open sidebar' : undefined)
+    draft.note('\x1b[A', 2000, true)
+    draft.note('\r', 2001, false)
+    assert.equal(edits.at(-1)?.kind, 'uncertain')
+  }
+})
+
 test('only an uncertain command delays a history rename, including recall and completion', () => {
   for (const keys of [['/rename Bea', '\x1b[D', 't'], ['/ren', '\t', 'Beta'], ['/rename Beta', '\x01', 'text'], ['\x1b[A']]) {
     const draft = new PromptDraft({}, () => {})
