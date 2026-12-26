@@ -12,10 +12,12 @@ const dividerFragment = /^[─━]+$/
  * front. Prose can look the same, so the caller also checks the row's width and that the prompt is directly below. */
 const titledRule = /^(?:[─━]+)? \S.* [─━]+$/
 const claudePrompt = /^❯(?:\s|$)/
-/** What Claude starts in the first column: its progress row, replies, and what the person sent. */
-const claudeMarker = /^[·✢✳✶✻✽*●❯]/
-/** `✻ Simmering… (15s · ↓ 516 tokens)`, at first without the brackets. A finished turn leaves `✻ Simmered for 16s`. */
-const claudeProgress = /^[·✢✳✶✻✽*●] \S[^…]*…(?: \(.*)?$/
+/** `✻ Simmering… (15s · ↓ 516 tokens)`, at first without the brackets. A finished turn leaves `✻ Simmered for 16s`.
+ * A row padded to the full width can be joined with the tip or task below it, after at least two spaces. */
+const claudeProgress = /^[·✢✳✶✻✽*●] \S[^…]*…(?:\s*$| \(| {2})/
+/** What Claude starts in the first column: its progress row, replies, and what the person sent. `·` also separates the
+ * details of the progress row, so a row that wraps there does not start a new one. */
+const startsClaudeRow = (row: string) => /^[✢✳✶✻✽*●❯]/.test(row) || claudeProgress.test(row)
 const claudeElapsed = /… \((?:.* · )?\d+[hms]\b/
 /** The mode that starts Claude's footer. A narrow pane or a background shell leaves no other sign of an idle prompt. */
 const claudeMode = /^(?:⏵⏵|⏸) (?:manual mode|accept edits|plan mode|auto mode|bypass permissions) on(?: |$)/i
@@ -77,7 +79,7 @@ function hasCodexModelOrContext(footer: string): boolean {
  * column decides, so a reply, a new prompt or a finished turn ends an earlier progress row. With reduced motion Claude marks
  * its progress row with the `●` of a reply: only the elapsed time tells it from a reply that ends in an ellipsis. */
 function claudeTurn(above: string[]): 'running' | 'unclear' | 'none' {
-  const row = above.findLast(row => claudeMarker.test(row))?.trimEnd() ?? ''
+  const row = above.findLast(startsClaudeRow) ?? ''
   if (!claudeProgress.test(row)) return 'none'
   return row.startsWith('●') && !claudeElapsed.test(row) ? 'unclear' : 'running'
 }
@@ -1045,16 +1047,12 @@ export class TerminalActivity {
     const screen = this.term.buffer.active
     const joined: string[] = []
     for (let i = start; i < end; i++) {
-      if (i > start && screen.getLine(screen.baseY + i)?.isWrapped && !this.startsClaudeRow(rows[i]!)) joined.push((joined.pop() ?? '') + rows[i]!)
+      if (i > start && screen.getLine(screen.baseY + i)?.isWrapped 
+        // ConPTY also marks the row below a row padded to the full width as wrapped. Claude indents the text it wraps itself.
+        && !(this.cli === 'claude' && startsClaudeRow(rows[i]!))) joined.push((joined.pop() ?? '') + rows[i]!)
       else joined.push(rows[i]!)
     }
     return joined.filter(row => row.trim())
-  }
-
-  /** ConPTY also marks the row below a row padded to the full width as wrapped. Claude indents the text it wraps itself, so a
-   * marker in the first column always starts a row of its own. */
-  private startsClaudeRow(text: string): boolean {
-    return this.cli === 'claude' && claudeMarker.test(text)
   }
 
   private titledRuleAt(row: number): boolean {
@@ -1085,7 +1083,7 @@ export class TerminalActivity {
         split = true
       }
       while (i > screen.baseY && screen.getLine(i)?.isWrapped) {
-        if (splitRules && this.startsClaudeRow(text)) {
+        if (splitRules && this.cli === 'claude' && startsClaudeRow(screen.getLine(i)!.translateToString(true))) {
           split = true
           break
         }
