@@ -1,5 +1,6 @@
 // Opt in with a registered distribution name: node scripts/wsl-worktree-session-check.mjs Ubuntu
 // Add --turns to run a real CLI edit using a Linux loopback model and check Git → Turns and deletion.
+// Pass --fan-out as the second argument to exercise the sidebar and two new worktree tabs instead.
 // Runs the built app against real WSL and the Linux Copilot CLI found there, with a disposable Linux home and project.
 // It proves that a new session started in an existing Linux worktree is a tab of the same WSL workspace: the session,
 // its files, its Git panel entry, its owned shell and its restored tab all use the worktree, and no workspace is added.
@@ -16,7 +17,7 @@ import { fileURLToPath } from 'node:url'
 import { listWslDistributions, wslLaunch } from '../dist/src/main/wsl-process.js'
 
 const [name, phase, workdir, temporary, port] = process.argv.slice(2)
-const turns = phase === '--turns' || !!port
+const turns = process.versions.electron ? !!port : phase === '--turns'
 const distro = (await listWslDistributions()).find(d => d.name === name)
 if (!distro) throw new Error('Pass the name of a registered WSL distribution.')
 
@@ -146,7 +147,8 @@ if (!process.versions.electron) {
   let model
   try {
     if (turns) { linux('trust', base); model = await startModel() }
-    for (const step of turns ? ['open'] : ['open', 'restore']) {
+    const steps = phase === '--fan-out' ? ['fan-out'] : turns ? ['open'] : ['open', 'restore']
+    for (const step of steps) {
       if (step === 'restore') {
         // A session's own tools belong to its own window: the second start uses one window per session.
         const file = join(directory, 'userdata', 'desktop.json')
@@ -163,6 +165,7 @@ if (!process.versions.electron) {
       await until(() => JSON.parse(linux('processes', base)).length === 0, 'Linux sessions and helpers to stop', 30_000)
     }
     if (turns) console.log('PASS: Linux CLI turn and worktree diff in ' + name)
+    else if (phase === '--fan-out') console.log('PASS: WSL sidebar fan-out in ' + name)
     else console.log('PASS: a WSL worktree session is a tab of the workspace it was started from in ' + name + ' (session, files, Git panel, branch, shell, restore)')
   } finally { await model?.close(); linux('cleanup', base) }
 } else {
@@ -211,7 +214,7 @@ if (!process.versions.electron) {
   await mkdir(process.env.COPILOT_HOME, { recursive: true })
   const root = temporary + '/repo', feature = temporary + '/repo.worktrees/feature', other = temporary + '/repo.worktrees/other'
   const { DEFAULT_DESKTOP_CONFIG, writeDesktopConfig, createWorkspaceProfile } = await import('../dist/src/main/desktop-config.js')
-  if (phase === 'open') await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
+  if (phase !== 'restore') await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
     profiles: [{ ...createWorkspaceProfile({ ...distro, root }, turns ? 'full-auto' : 'default'), manualSessionStart: true }],
     closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
   dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
@@ -254,6 +257,38 @@ if (!process.versions.electron) {
     const id = profile.id
     assert.deepEqual(profile.wsl, { ...distro, root })
     const workspaces = async () => (await state()).profiles.map(p => ({ id: p.id, root: p.wsl?.root ?? p.path }))
+
+    if (phase === 'fan-out') {
+      await click('[aria-label="More workspace actions"]')
+      await element('.sidebar-more-menu')
+      await ui(`[...document.querySelectorAll('.sidebar-more-menu [role="menuitem"]')].find(item => item.textContent.includes('Fan out into sessions')).click()`)
+      await element('#fan-out-count')
+      await set('#fan-out-count', '2')
+      await set('#input-dialog-value', 'Compare the two implementations')
+      assert.match(await ui('document.querySelector(".input-dialog").innerText'), /Preview for 2 sessions/)
+      await delay(500) // Let the native window paint the dialog before capturing it.
+      await capture('fan-out-dialog')
+      await click('.input-dialog-actions button[type=submit]:enabled')
+      const report = await until(() => ui('document.querySelector(".wsl-fan-out-report, .input-dialog-error")?.innerText'), 'fan-out report', 120_000)
+      console.log(report)
+      assert.match(report, /Started 2 of 2 sessions/)
+      const tabs = (await state()).tabs
+      assert.equal(tabs.length, 2)
+      assert.equal(new Set(tabs.map(t => t.wslWorktree.path)).size, 2)
+      assert.ok(tabs[0].fanOutGroupId)
+      for (const tab of tabs) {
+        assert.equal(tab.fanOutGroupId, tabs[0].fanOutGroupId)
+        assert.equal(tab.workspaceProfileId, id)
+        assert.equal(tab.wslDistro, name)
+        assert.equal(tab.wslWorktree.branch, tab.wslWorktree.name)
+        assert.ok(report.includes(tab.wslWorktree.path))
+        await until(() => clis(tab.wslWorktree.path).length, 'Linux CLI in ' + tab.wslWorktree.path, 60_000)
+      }
+      assert.deepEqual(await workspaces(), [{ id, root }])
+      await capture('fan-out-results')
+      app.quit()
+      return
+    }
 
     if (phase === 'open') {
       assert.deepEqual(await workspaces(), [{ id, root }])
