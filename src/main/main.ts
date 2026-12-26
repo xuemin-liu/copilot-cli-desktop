@@ -6875,7 +6875,12 @@ function trackSessionName(tabId: string, env: NodeJS.ProcessEnv, picker: boolean
     if (input.kind === 'uncertain') renamesSent.delete(tabId)
     if (input.kind === 'rename') recordSubmittedRename(tabId, input.name)
     const generated = generatedRenames.has(tabId)
-    const sidebar = input.kind === 'rename' && tabsState.tabs.some(tab => tab.id === tabId && tab.renamePending)
+    const pending = tabsState.tabs.find(tab => tab.id === tabId && tab.renamePending)
+    // Before an edit, polling may already have seen the requested sidebar
+    // name while still waiting for older commands. Do not resend it on top
+    // of the edit after dropping that queue.
+    const sidebar = pending && (input.kind === 'rename' || (input.kind === 'uncertain'
+      && renameCommand(pending.title) === '/rename ' + knownSessionName(pending)?.name))
     if (generated || sidebar) {
       // A later typed command supersedes either source. Preserve a manually
       // chosen sidebar label, while a generated label follows Copilot again.
@@ -6959,7 +6964,8 @@ async function readSessionName(tabId: string): Promise<void> {
   }
   // A newer manual change outside the tracked sequence supersedes it.
   // Reusing a skipped name later is not proof of a delayed confirmation.
-  if (previous?.value && changed && read.value?.userNamed && last && read.mtimeMs >= last.at) {
+  if (changed && read.value?.userNamed && last && read.mtimeMs >= last.at
+    && !sent?.some(entry => entry.title === name)) {
     renamesSent.delete(tabId)
   }
   if (generated && read.value?.userNamed && read.value.name !== current.title
@@ -15037,6 +15043,24 @@ async function matchesCloseSummarySession(
 // A request's controller is also its revision. Even renaming to the same text invalidates it.
 type TitleRequest = AbortController & { copilotName?: CopilotSessionName | null }
 const titleRequests = new Map<string, TitleRequest>()
+const retryTitle = 'Wait for the last command to finish, then try again.'
+
+// A poll can jump from A to C over B, or see the first C of C, B, C.
+// Once the observed name is also a later outstanding target there is no
+// way to tell which happened. Give the commands time to settle, then use
+// the saved name as the baseline instead of guessing that a future B is old.
+function readyForHistoryTitle(tabId: string): boolean {
+  const saved = copilotNames.get(tabId)
+  const pending = renamesSent.get(tabId)
+  if (!saved?.value?.userNamed || !pending?.length) return true
+  const latest = pending.findLastIndex(entry => entry.title === saved.value?.name && entry.at <= saved.mtimeMs)
+  if (latest < 1) return true
+  if (Date.now() - pending[latest]!.at < 2_000) return false
+  pending.splice(0, latest + 1)
+  if (!pending.length) renamesSent.delete(tabId)
+  return true
+}
+
 const titleUnavailable = 'Could not verify this chat. Wait until the session is idle and try again.'
 const noTitle = 'No usable chat history yet. Send a request first.'
 
@@ -15048,7 +15072,7 @@ async function renameFromHistory(event: IpcMainInvokeEvent, tabId: string): Prom
     || inputTransitionPending(tabId) || ambiguousCloseSummarySessions.has(session)) return titleUnavailable
   if (titleRequests.has(tabId)) return null
   if (!tab.cli && !tab.wslDistro && promptDrafts.get(tabId)?.canNameFromHistory() === false) {
-    return 'Wait for the last command to finish, then try again.'
+    return retryTitle
   }
 
   const controller: TitleRequest = new AbortController()
@@ -15102,6 +15126,7 @@ async function renameFromHistory(event: IpcMainInvokeEvent, tabId: string): Prom
       if (cli === 'copilot') {
         await readSessionName(tabId)
         if (!matches()) return null
+        if (!readyForHistoryTitle(tabId)) return retryTitle
         controller.copilotName = knownSessionName(live) ?? null
       }
       title = await generateSessionTitle(cli, sessionId, launch, signal)
