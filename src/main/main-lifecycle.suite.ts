@@ -178,6 +178,8 @@ interface Harness {
   startableWsl(): void
   /** The app's own rules, without their timer. */
   reviewRules(): Promise<import('./workflow-automations.js').WorkflowAutomations>
+  advanceRuleClock(ms: number): void
+  endInvestigation(id: string): void
   stubDeliveryHelpers(): void
   /** Project slots that automatic work uses now. */
   reviewSlots(projectId: string): number
@@ -1062,6 +1064,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             return openAutomations();
           },
           reviewSlots: projectId => automaticSlots(projectId).size,
+          advanceRuleClock(ms) {
+            const now = automationCloses.now() + ms;
+            automationCloses.now = () => now;
+            for (const [id, time] of sessionLastOutputAt) sessionLastOutputAt.set(id, time - ms);
+          },
+          endInvestigation: id => endAutomatic(id, true),
           prepareLinuxTab(tabId) {
             const session=managedTabs.get(tabId).session,tab=tabsState.tabs.find(t=>t.id===tabId)
             tab.cliVersion='1.0.105'
@@ -1630,8 +1638,9 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const session = managedTabs.get(tabId).session;
             const tab = tabsState.tabs.find(t => t.id === tabId);
             const control = { screen: 'empty', connected: true, partial: false, expired: false, recipient: 'wsl:' + 'a'.repeat(64) };
+            const location = desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId).wsl;
             const relay = {
-              sessionId: tab.lastSessionId, target: desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId).wsl,
+              sessionId: tab.lastSessionId, target: tab.wslWorktree ? { ...location, root: tab.wslWorktree.path } : location,
               get connected() { return control.connected; },
               get partial() { return control.partial; },
               get awaitingRefresh() { return control.connected && (control.partial || control.expired); },
@@ -11450,6 +11459,176 @@ async function linkedWorktree(directory: string, name: string, branch: string): 
 
 const sameFolderText = (left: string | null, right: string): boolean => left !== null && left.replace(/[\\/]+$/, '').toLowerCase() === right.replace(/[\\/]+$/, '').toLowerCase()
 
+function wslFanOutFixture(h: Harness, multipleDocuments = false) {
+  const target = { name: 'Ubuntu', guid: randomUUID(), root: '/home/u/repo' }
+  const project = createWorkspaceProfile(target, 'read-only')
+  const run = { runId: randomUUID(), target }
+  const head = 'a'.repeat(40)
+  const starts: string[] = []
+  const hooks: { checkout?: () => Promise<void> } = {}
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), multipleDocuments, profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  h.stubWsl(async (id, request, root) => {
+    assert.equal(id, project.id)
+    const { name, start, session } = request as unknown as { name: string; start: string; session: import('./wsl-protocol.js').WslSession }
+    const path = target.root + '.worktrees/' + name
+    switch (request.op) {
+      case 'fan-out-base':
+        assert.equal(session.launch.worktree, false)
+        return { main: target.root, head }
+      case 'fan-out-inspect': return { path, branch: false, folder: false, registered: false }
+      case 'worktree':
+        assert.equal(start, head)
+        starts.push(path)
+        await hooks.checkout?.()
+        return { path }
+      case 'worktrees': {
+        const branch = request.path?.split('/').at(-1)
+        return [{ path: request.path, name: branch, branch }]
+      }
+      case 'launch': {
+        assert.equal(root, starts.at(-1))
+        assert.equal(session.preset, 'read-only')
+        assert.equal(session.automatic, undefined)
+        const sessionId = randomUUID()
+        return { program: '/bin/copilot', args: ['--session-id=' + sessionId], sessionId, warning: null, version: '1.0.129' }
+      }
+      default: throw new Error('Unexpected request: ' + request.op)
+    }
+  }, path => path)
+  h.startableWsl()
+  const start = async () => h.request<FanOutResult>('desktop:fan-out', project.id, 'fan-out · Compare', 2, run)
+  return { project, run, hooks, starts, start }
+}
+
+for (const multiple of [false, true]) test('WSL fan-out groups the exact sessions and pastes once without Enter, multiple documents ' + multiple, () => fixture(async h => {
+  const { project, run, starts, start } = wslFanOutFixture(h, multiple)
+  const result = await start()
+  assert.equal(result.stopped, null)
+  const tabs = (await h.request('desktop:get-state')).tabs
+  assert.equal(new Set(starts).size, 2)
+  assert.deepEqual(tabs.map(tab => tab.wslWorktree?.path), starts)
+  assert.deepEqual(tabs.map(tab => tab.id), result.tabIds)
+  assert.ok(tabs[0]?.fanOutGroupId)
+  for (const tab of tabs) {
+    assert.equal(tab.workspaceProfileId, project.id)
+    assert.equal(tab.fanOutLabel, result.label)
+    assert.equal(tab.fanOutGroupId, tabs[0]?.fanOutGroupId)
+    assert.equal(tab.wslDistro, 'Ubuntu')
+    const control = h.simulateLinuxPrompt(tab.id, async () => null)
+    const paste = (id: string) => h.request<string>('desktop:paste-wsl-fan-out', id, tab.id, 'Compare')
+    assert.equal(await paste(randomUUID()), 'skipped')
+    control.screen = 'approval'
+    assert.equal(await paste(run.runId), 'waiting')
+    control.screen = 'empty'
+    assert.equal(await paste(run.runId), 'pasted')
+    assert.equal(await paste(run.runId), 'skipped')
+  }
+  for (const spawn of h.spawns) assert.deepEqual(spawn.written, ['\x1b[200~Compare\x1b[201~'])
+}))
+
+for (const keys of [['\r'], ['\x1b[B', '\r'], ['2', '\r'], ['1'], ['2']]) test('WSL fan-out waits through folder trust with a worktree relay: ' + JSON.stringify(keys), () => fixture(async h => {
+  const { start, run } = wslFanOutFixture(h)
+  const result = await start()
+  assert.equal(result.stopped, null)
+  const id = result.tabIds[0]!
+  const spawn = h.spawns[0]!
+  h.simulateLinuxPrompt(id, async () => null, true)
+  const paste = () => h.request<string>('desktop:paste-wsl-fan-out', run.runId, id, 'Compare')
+  spawn.emitData('\x1b[?2004hDo you trust the files in this folder?\r\n❯ 1. Yes\r\n2. Yes, and remember')
+  assert.equal(await paste(), 'waiting')
+  for (const key of keys) {
+    await h.request('desktop:write-tab', id, key)
+    assert.equal(await paste(), 'waiting')
+  }
+  assert.deepEqual(spawn.written, keys)
+  spawn.emitData('\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ \r\n────────\r\nInteractive · Manual Approval · / commands')
+  await waitFor(paste, outcome => outcome === 'pasted', 'one task after answering folder trust')
+  assert.equal(await paste(), 'skipped')
+  assert.deepEqual(spawn.written, [...keys, '\x1b[200~Compare\x1b[201~'])
+}))
+
+test('WSL fan-out treats a digit in a real composer as user input even when the transcript mentions folder trust', () => fixture(async h => {
+  const { start, run } = wslFanOutFixture(h)
+  const result = await start()
+  const id = result.tabIds[0]!
+  h.simulateLinuxPrompt(id, async () => null, true)
+  h.spawns[0]!.emitData('\x1b[?2004h\x1b[2J\x1b[HExample: Do you trust the files in this folder?\r\n────────\r\n❯ \r\n────────\r\nInteractive · Manual Approval · / commands')
+  await waitFor(async () => (await h.request('desktop:get-state')).tabs.find(tab => tab.id === id)?.screenActivity, value => value === 'idle', 'real prompt')
+  await h.request('desktop:write-tab', id, '2')
+  assert.equal(await h.request<string>('desktop:paste-wsl-fan-out', run.runId, id, 'Compare'), 'skipped')
+  assert.deepEqual(h.spawns[0]!.written, ['2'])
+}))
+
+test('WSL fan-out skips a user-edited draft and never follows a popped-out terminal', () => fixture(async h => {
+  const { start, run } = wslFanOutFixture(h)
+  const result = await start()
+  assert.equal(result.stopped, null)
+  const [first, second] = result.tabIds
+  h.simulateLinuxPrompt(first!, async () => null)
+  h.simulateLinuxPrompt(second!, async () => null)
+  await h.request('desktop:write-tab', first, 'My own task')
+  await h.request('desktop:write-tab', first, '\x03')
+  await h.request('desktop:pop-out-tab', second)
+  const paste = (id: string) => h.request<string>('desktop:paste-wsl-fan-out', run.runId, id, 'Compare')
+  assert.equal(await paste(first!), 'skipped')
+  assert.equal(await paste(second!), 'elsewhere')
+  assert.ok(!h.spawns.some(spawn => spawn.written.join('').includes('Compare')))
+}))
+
+test('WSL fan-out records a created checkout when PTY startup rolls back after registration', () => fixture(async h => {
+  const { start, starts, hooks } = wslFanOutFixture(h)
+  hooks.checkout = async () => {
+    if (starts.length === 2) h.setNextSpawn(async () => { throw new Error('Launch failed') })
+  }
+  const result = await start()
+  assert.match(result.stopped ?? '', /Launch failed/)
+  assert.deepEqual(result.wsl?.attempts.map(row => row.path), starts)
+  assert.deepEqual(result.wsl?.attempts.map(row => row.status), ['started', 'created'])
+  assert.equal(result.tabIds.length, 1)
+  assert.deepEqual((await h.request('desktop:get-state')).tabs.map(t => t.id), result.tabIds)
+}))
+
+test('WSL fan-out checks saved capacity before the first checkout', () => fixture(async h => {
+  const target = { name: 'Ubuntu', guid: randomUUID(), root: '/home/u/repo' }
+  const project = createWorkspaceProfile(target)
+  project.tabs = Array.from({ length: MAX_MAX_SESSION_TABS - 1 }, () => ({ title: 'Saved', lastSessionId: randomUUID() }))
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.stubWsl(() => { throw new Error('Unexpected Linux call') }, path => path)
+  await assert.rejects(h.request('desktop:fan-out', project.id, 'Compare', 2, { runId: randomUUID(), target }), /room for 1 more saved tab/)
+}))
+
+test('WSL fan-out ignores stale Stop and waits for an in-flight checkout', () => fixture(async h => {
+  const { run, hooks, starts, start } = wslFanOutFixture(h)
+  hooks.checkout = async () => {
+    await h.request('desktop:stop-wsl-fan-out', randomUUID())
+    await assert.rejects(start(), /already starting/)
+    if (starts.length === 2) await h.request('desktop:stop-wsl-fan-out', run.runId)
+  }
+  const result = await start()
+  assert.match(result.stopped ?? '', /Stopped at your request/)
+  assert.deepEqual(result.wsl?.attempts.map(row => row.status), ['started', 'created'])
+  assert.equal(h.spawns.length, 1)
+}))
+
+test('WSL fan-out ignores stale scrollback at folder trust and recognizes a live narrow prompt', () => fixture(async h => {
+  const { start, run } = wslFanOutFixture(h)
+  const result = await start()
+  assert.equal(result.stopped, null)
+  const [first, second] = result.tabIds
+  const paste = (id: string) => h.request<string>('desktop:paste-wsl-fan-out', run.runId, id, 'Compare')
+  h.spawns[0]!.emitData('open sidebar\r\nDo you trust this folder?')
+  h.spawns[1]!.emitData('\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ \r\n────────\r\nInteractive · Manual Approval · / commands')
+  await waitFor(() => paste(second!), result => result === 'pasted', 'narrow WSL prompt')
+  assert.equal(await paste(first!), 'waiting')
+  assert.deepEqual(h.spawns[0]!.written, [])
+  h.spawns[0]!.emitExit(1)
+  assert.equal(await paste(first!), 'gone')
+  assert.deepEqual(h.spawns[1]!.written, ['\x1b[200~Compare\x1b[201~'])
+}))
+
 test('a WSL new session in a worktree starts as a tab of the same workspace, in the folder Linux confirms', async () => fixture(async (harness) => {
   const distro = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555' }
   const project = createWorkspaceProfile({ ...distro, root: '/home/u/repo' }, 'read-only', 'continue')
@@ -14884,12 +15063,13 @@ for (const cli of ['copilot', 'codex'] as const) test(`a new pull request starts
   assert.equal(h.reviewSlots(project.id), 0)
 }))
 
-for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limits']) test(`issue delivery releases one worker without closing the tab (${kind})`, async t => fixture(async (h, directory) => {
+for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limits']) test(`issue delivery releases one worker before safely closing the tab (${kind})`, async t => fixture(async (h, directory) => {
   const linux = kind.startsWith('WSL'), slots = kind === 'WSL with four workers' ? 4 : 1
   const limited = kind === 'WSL with limits'
   const cli = kind === 'codex' ? 'codex' : 'copilot'
   h.stubDeliveryHelpers()
   let assigned = false, closed = false, head: string
+  const closedAt = new Date().toISOString()
   const api = async (path: string) => {
     if (path === 'user') return { id: 8, login: 'viewer' }
     if (path === 'users/assigner') return { id: 7, login: 'assigner' }
@@ -14898,7 +15078,7 @@ for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limi
     const issue = (number: number) => ({
       number, repository_url: 'https://api.github.com/repos/owner/repo', title: 'Bug', assignees: [{id:8}],
       updated_at: new Date().toISOString(), state: 'open',
-      ...(closed && number === 1 ? { state:'closed', state_reason:'completed', closed_at:new Date().toISOString() } : {}),
+      ...(closed && number === 1 ? { state:'closed', state_reason:'completed', closed_at:closedAt } : {}),
     })
     if (path.includes('issues?')) return [assigned ? Array.from({length:slots+1},(_,i)=>issue(i+1)).filter(i=>i.state==='open') : []]
     const number = Number(path.match(/\/issues\/(\d+)/)?.[1])
@@ -14927,7 +15107,7 @@ for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limi
     head = plain(repo,'rev-parse','HEAD').trim()
     const {capabilities} = configure(h,directory)
     project = createWorkspaceProfile(repo,'default')
-    h.configure({...DEFAULT_DESKTOP_CONFIG,profiles:[project],activeProfileId:project.id},capabilities)
+    h.configure({...DEFAULT_DESKTOP_CONFIG,worktreeCleanup:cli === 'codex' ? 'ask' : 'safe',profiles:[project],activeProfileId:project.id},capabilities)
     h.mockSwitchClis()
     h.mockOtherCliSideChat()
     h.mockMeetingArgs(['--mcp-config','fixture'])
@@ -14946,6 +15126,7 @@ for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limi
   const tabs = (await h.request('desktop:get-state')).tabs.filter(t => t.issueDelivery)
   const tab = tabs.find(t => t.title === 'Fix issue #1')!
   assert.equal(tab.issueDelivery,true)
+  if (!tab.lastSessionId) h.updateSessionId(tab.id, SOURCE)
   const activity = linux || cli === 'codex' ? h.sessionScreen : h.sessionActivity
   for (const worker of tabs) activity(worker.id,'working')
   if (linux) {
@@ -14953,6 +15134,7 @@ for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limi
     await rules.tick()
     assert.equal(h.spawns.length,slots)
   }
+  h.advanceRuleClock(5000)
   activity(tab.id,'idle')
   closed = true
   await rules.tick()
@@ -14966,6 +15148,10 @@ for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limi
     assert.match(rules.previews()[0]?.refusal ?? '',/Close a session tab/)
     assert.equal(rules.rules()[0]?.dayLaunches,1)
     assert.equal(h.spawns.length,1)
+    h.advanceRuleClock(11000)
+    await rules.tick()
+    assert.equal(h.spawns[0]?.stopped, true)
+    assert.ok(!(await h.request('desktop:get-state')).tabs.some(t => t.id === tab.id))
     return
   }
   assert.deepEqual(history(),Array(slots+1).fill('started'))
@@ -14977,6 +15163,97 @@ for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limi
   const live = (await h.request('desktop:get-state')).tabs.find(t => t.id === tab.id)!
   assert.equal(live.status,'running')
   assert.deepEqual(live.wslWorktree ?? live.launchWorktreePath,tab.wslWorktree ?? tab.launchWorktreePath)
+  h.advanceRuleClock(11000)
+  await rules.tick()
+  assert.equal(h.spawns[0]!.stopped, true)
+  assert.ok(h.spawns.slice(1).every(spawn => !spawn.stopped))
+  assert.ok(!(await h.request('desktop:get-state')).tabs.some(t => t.id === tab.id))
+  await h.worktreeCleanups()
+  if (!linux) assert.ok(existsSync(tab.launchWorktreePath!))
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8'))
+  assert.equal(saved.sessionArchive.closed[0].tab.lastSessionId, live.lastSessionId)
+  assert.deepEqual(saved.sessionArchive.recentCloses ?? [], [])
+}))
+
+for (const scenario of ['idle', 'permission', 'boxed permission', 'quoted permission', 'queued', 'new turn', 'veto', 'typing', 'browser']) test(`a WSL rule verifies the submitted review before closing (${scenario})`, async () => fixture(async (h, directory) => {
+  const { project, github, rules, answers } = await linuxReviews(h, directory)
+  const boxed = scenario === 'boxed permission' || scenario === 'quoted permission'
+  const takeover = scenario === 'queued' || scenario === 'quoted permission'
+  await automaticReviews(rules, project.id, boxed ? 'copilot' : 'codex')
+  github.open(1)
+  await rules.tick()
+  const spawn = h.spawns[0]!
+  const marker = spawn.args.at(-1)?.match(/desktop-review:[0-9a-f]{32}/)?.[0]
+  assert.ok(marker)
+  const tab = (await h.request('desktop:get-state')).tabs.find(t => t.title === 'Review PR #1')!
+  h.updateSessionId(tab.id, SOURCE)
+  h.sessionScreen(tab.id, 'working')
+  if (boxed || scenario === 'queued' || scenario === 'permission') {
+    h.createTestWindow()
+    h.focusMainWindow(false)
+    if (boxed) {
+      const frame = ['╭────────╮', '│ Do you want to run this command? │', '│ ❯ 1. Yes │', '│ 2. No │',
+        '│ ↑/↓ to navigate · enter to select · esc to cancel │', '╰────────╯']
+      if (takeover) frame.push('The earlier prompt is shown above.')
+      spawn.emitData('\x1b[2J\x1b[H' + frame.join('\r\n'))
+      await pause(200)
+    } else if (scenario === 'permission') h.sessionScreen(tab.id, 'approval-needed')
+    else await h.request('desktop:write-tab', tab.id, 'Explain the second finding to me')
+    await h.request('desktop:write-tab', tab.id, '\r')
+    assert.ok(spawn.written.includes('\r'))
+    if (boxed) spawn.emitData('\x1b[2J\x1b[HWorking')
+    h.sessionScreen(tab.id, 'working')
+    await pause(2100) // An emptied draft alone cannot tell whether the person took over.
+  }
+  h.sessionScreen(tab.id, 'idle')
+  h.advanceRuleClock(11000)
+  let submitted = false, reads = 0
+  answers['workflow-read'] = async ({ path }) => {
+    const respond = (data:unknown) => ({owner:'f'.repeat(64),data})
+    if (path === 'repos/owner/repo/issues/1/comments?per_page=100') return respond([[]])
+    if (path !== 'repos/owner/repo/pulls/1/reviews?per_page=100') return respond(await github.api(String(path)))
+    reads++
+    if (!submitted) return respond([[]])
+    if (scenario === 'new turn') {
+      h.sessionScreen(tab.id, 'working')
+      h.sessionScreen(tab.id, 'idle')
+    }
+    return respond([[{ state:'COMMENTED', user:{id:8}, commit_id:'a'.repeat(40), submitted_at:new Date().toISOString(),
+      pull_request_url:'https://api.github.com/repos/owner/repo/pulls/1',
+      body:'Review complete with findings\nFound a problem.\n<!-- ' + marker + ' -->' }]])
+  }
+  await rules.tick()
+  assert.equal(reads, takeover ? 0 : 1)
+  assert.equal(spawn.stopped, false)
+  submitted = true
+  let requests = 0
+  if (scenario === 'veto' || scenario === 'typing') {
+    h.createTestWindow()
+    h.focusMainWindow(false)
+    h.onToolRelease(async () => {
+      requests++
+      if (scenario === 'veto') return null
+      await h.request('desktop:write-tab', tab.id, 'draft')
+      return () => {}
+    })
+  }
+  if (scenario === 'browser') {
+    h.createTestWindow()
+    await h.request('desktop:activate-tab', tab.id)
+    await h.request('desktop:tools-action', project.id, {type:'add',kind:'browser'})
+    h.focusMainWindow(false)
+    h.onToolRelease(async () => { requests++; return null })
+  }
+  h.advanceRuleClock(120000)
+  await rules.tick()
+  h.advanceRuleClock(120000)
+  await rules.tick()
+  assert.equal(reads, takeover ? 0 : scenario === 'browser' ? 1 : 2)
+  assert.equal(requests, scenario === 'veto' || scenario === 'typing' ? 1 : 0)
+  if (scenario === 'typing') assert.ok(spawn.written.includes('draft'))
+  const shouldClose = scenario === 'idle' || scenario === 'permission' || scenario === 'boxed permission'
+  assert.equal(spawn.stopped, shouldClose)
+  assert.equal((await h.request('desktop:get-state')).tabs.some(t => t.id === tab.id), !shouldClose)
 }))
 
 test('a WSL review waits for a free slot without asking Linux, and the next one starts when a review is done', async () => fixture(async (h, directory) => {
@@ -15141,6 +15418,20 @@ for(const unverifiedBeforeEnter of [false,true])test(`a rule investigation throu
       assert.equal((await h.request('desktop:get-state')).workflowDeliveries?.[0]?.state,'uncertain')
     }else{await pause(350);assert.equal(spawn.written.at(-1),'\r')}
     assert.equal((await h.meetingCommand(tabId,'start',sessionId)).ok,false,'a rule turn is not person authorization')
+    const rules = await h.reviewRules()
+    if (!unverifiedBeforeEnter) {
+      h.endInvestigation(tabId)
+      await pause(2100) // Allow the last guarded Enter to settle.
+    }
+    h.sessionActivity(tabId,'idle')
+    h.advanceRuleClock(11000)
+    await rules.tick()
+    assert.equal(spawn.stopped, false, 'an idle investigation is not proof of completion')
+    await h.request('desktop:task-action', receipt.taskId, 'completed')
+    await rules.tick()
+    assert.equal(spawn.stopped, !unverifiedBeforeEnter, 'only the clean answered turn can close')
+    await h.worktreeCleanups()
+    assert.ok(existsSync(worktree))
   }finally{authorized=false;await launch.catch(()=>{})}
 }))
 

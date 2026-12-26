@@ -74,12 +74,12 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
       {!tab.remote && <button type="button" className="icon-button" aria-label={`Restart ${tab.title}`} title="Restart session"
         disabled={tab.status === 'starting' || tab.status === 'stopping'} onClick={onRestart}>↻</button>}
       {!multipleDocuments && <button type="button" onClick={onReturn} title="Close window without stopping the session (Ctrl+W)">Return to main window</button>}
-      {multipleDocuments && onClose && <button type="button" className="session-close"
+      {multipleDocuments && onClose && <button type="button" className="icon-button session-close"
         data-close-session-id={tab.id}
         onMouseDown={(event) => { if (event.shiftKey) event.preventDefault() }}
         onClick={(event) => onClose({ skipConfirm: shouldSkipCloseConfirm(event), source: 'window' })}
         aria-label={`${sessionCloseButtonLabel(tab)} ${tab.title}`}
-        title={sessionCloseButtonTitle(tab, tabs)}>{sessionCloseButtonLabel(tab)}</button>}
+        title={sessionCloseButtonTitle(tab, tabs)}>×</button>}
     </header>
     {showDesktop && desktopPanel && <DesktopControlPanel tab={tab} allowed={desktopControl!.allowed} ready={desktopControl!.ready} view={desktopControl!.view} />}
     {keepGoingShown && <KeepGoingBar key={scheduleRecipient(tab) ?? tab.id} tab={tab} loop={keepGoing} availability={desktopSendAvailability} schedules={schedules} storeError={scheduleError} />}

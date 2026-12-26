@@ -93,6 +93,37 @@ export async function readGithubReceipt(api:GithubApi,repository:string,number:n
   return match ? 'published' : 'absent'
 }
 
+/** A rule reviews once. A later push need not match the revision in its submitted result. */
+export async function hasRuleReview(api: GithubApi, receipt: {
+  repository: string; number: number; viewer: number; marker: string; started: number
+}, current: () => boolean): Promise<boolean> {
+  const { repository, number, viewer, marker, started } = receipt
+  const root = 'repos/' + repository
+  const account = async () => record(await api('user')).id === viewer
+  if (!current() || !await account() || !current()) return false
+  const matches = (item: Record<string, unknown>, review: boolean) => {
+    const date = timestamp(review ? item.submitted_at : item.created_at)
+    const url = review ? item.pull_request_url : item.issue_url
+    const target = root + (review ? '/pulls/' : '/issues/') + number
+    if (typeof url !== 'string' || url.toLowerCase() !== 'https://api.github.com/' + target
+      || !date || date < Math.floor(started / 1000) * 1000 || !item.user || record(item.user).id !== viewer
+      || typeof item.body !== 'string' || /Approved at/i.test(item.body)) return false
+    const lines = item.body.trimEnd().split(/\r?\n/)
+    if (lines.pop()?.match(/^<!--\s*(desktop-review:[a-f0-9]{32})\s*-->$/)?.[1] !== marker) return false
+    const body = lines.join('\n').trim()
+    if (!body || body.includes(marker)) return false
+    return review
+      ? item.state === 'COMMENTED' && typeof item.commit_id === 'string' && /^[a-f0-9]{40,64}$/.test(item.commit_id)
+        && /^Review complete with findings\b[\s\S]*\w/.test(body)
+      : /^No findings\b/.test(body) && (body.match(/\b[a-f0-9]{40,64}\b/g)?.length ?? 0) >= 2
+  }
+  const reviews = await rows(api, root + '/pulls/' + number + '/reviews?per_page=100')
+  if (!current()) return false
+  const posted = reviews.some(row => matches(row, true)) ||
+    (await rows(api, root + '/issues/' + number + '/comments?per_page=100')).some(row => matches(row, false))
+  return posted && current() && await account()
+}
+
 /** Reviewer startup needs the PR itself even when comments or reviews cannot be listed. */
 export async function readGithubPullMetadata(api: GithubApi, repository: string, number: number) {
   if (!validGithubRepository(repository) || !Number.isSafeInteger(number) || number < 1) throw new Error('Invalid GitHub source')

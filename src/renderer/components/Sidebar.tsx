@@ -119,6 +119,7 @@ export interface SidebarProps {
   onRefreshCliQuota?: (cli: SessionCli, guid?: string) => void
   canOpenTab: boolean
   canOpenWslTab?: boolean
+  canFanOutWsl?: boolean
   collapsed: boolean
   sessionNavigation?: ReactNode
   onProjectsOpenChange?: (open: boolean) => void
@@ -163,6 +164,7 @@ export function Sidebar({
   onRefreshCliQuota,
   canOpenTab,
   canOpenWslTab = canOpenTab,
+  canFanOutWsl = canOpenWslTab,
   collapsed,
   sessionNavigation,
   onProjectsOpenChange,
@@ -371,7 +373,7 @@ export function Sidebar({
   const noProject = activeProfileId === null || !!activeProfile?.wsl || !canOpenTab
   const moreActions: HeaderAction[] = [
     { label: 'New session with attachments', icon: '＋⃞', disabled: activeProfile?.wsl ? !canOpenWslTab : noProject, run: onCreateTabWithAttachments },
-    { label: 'Fan out into sessions', icon: '⫶', title: 'Start the same task in several sessions, each in its own worktree', disabled: noProject, run: onFanOut },
+    { label: 'Fan out into sessions', icon: '⫶', title: 'Start the same task in several sessions, each in its own worktree', disabled: activeProfile?.wsl ? !canFanOutWsl : noProject, run: onFanOut },
     { label: 'Resume a session', icon: '☰', title: 'Resume a Copilot session', disabled: noProject, run: onResumePicker },
     ...(onOpenRecent ? [{ label: 'Recent open sessions', icon: '↹', title: 'Recent open sessions (Ctrl+Tab)', run: () => onOpenRecent(moreButton.current) }] : []),
     ...(onReopenSession ? [{ label: 'Reopen last closed session', icon: '\u21b6', run: onReopenSession }] : []),

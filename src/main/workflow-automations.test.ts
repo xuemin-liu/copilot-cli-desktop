@@ -9,6 +9,7 @@ import {WorkflowAutomations,AutomationLaunchRefused,type AutomationHost} from '.
 import {AssignmentMemory,assignmentStillCurrent,readAutomationEvents} from './workflow-automation-source.js'
 import {GithubReadFailed} from './workflow-github.js'
 import {deliveryScope} from './automation-delivery.js'
+import {AutomationSessionCloses} from './automation-session-close.js'
 import {createTab, EMPTY_TABS_STATE} from './session-tab-machine.js'
 import type {LiveDelivery} from './issue-delivery-workers.js'
 const head='a'.repeat(40)
@@ -419,6 +420,53 @@ for (const linux of [false,true]) {
     assert.equal(h.store.workers.released({...tab,issueDelivery:false}),false)
   }))
 }
+
+for (const change of ['pause another', 'resume another', 'pause own']) {
+  test('close tracking during an issue check when asked to ' + change + ' project', async () => fixture(async h => {
+    const {screen, live, rule, poll} = await startedDelivery(h)
+    const closes = new AutomationSessionCloses(h.host.now)
+    const closed: string[] = []
+    h.host.interrupt = (project, id) => closes.interrupt(project, id)
+    h.host.closeCompleted = allowed => closes.poll(allowed, () => true, async (id, valid) => {
+      if (valid()) closed.push(id)
+    })
+    const own = change === 'pause own', pause = change !== 'resume another'
+    if (!pause) await h.store.setPaused(true, 'other')
+    const session: LiveDelivery['session'] = {...live.session, screenActivity:'working'}
+    closes.started('review', session, {id:'review-rule', projectId:rule.projectId}, {kind:'review', verify:async () => true})
+    Object.assign(session, {screenActivity:'idle'})
+    closes.note('review', session, 'activity')
+    screen('working'); screen('idle')
+    h.block(() => h.store.setPaused(pause, own ? rule.projectId : 'other'))
+    await poll()
+    assert.equal(h.store.paused(own ? rule.projectId : 'other'), pause)
+    assert.deepEqual(closed, [], 'the interrupted tick cannot close a tab')
+    if (own) await h.store.setPaused(false, rule.projectId)
+    await poll()
+    assert.deepEqual(closed, own ? [] : ['review'])
+  }))
+}
+
+test('only a newly saved completed closure arms a fresh check for the same closure',async()=>fixture(async h=>{
+  const {screen,closed,poll,live}=await startedDelivery(h)
+  const events:import('./issue-delivery-workers.js').CompletedDelivery[]=[]
+  h.host.deliveryCompleted=(item,event)=>{assert.equal(item.session,live.session);events.push(event)}
+  screen('working');screen('idle')
+  await poll()
+  Object.assign(h.issue,closed)
+  await poll()
+  assert.equal(events.length,1)
+  const event=events[0]!
+  assert.equal(event.sawOpen,true)
+  assert.equal(await event.verify(()=>true),true)
+  h.issue.state='open'
+  assert.equal(await event.verify(()=>true),false)
+  Object.assign(h.issue,closed,{closed_at:'2026-11-03T12:01:00Z'})
+  assert.equal(await event.verify(()=>true),false)
+  h.reopen()
+  await poll()
+  assert.equal(events.length,1,'no replay of released rows')
+}))
 
 test('a resumed process can bind to the original conversation after its first idle frame',async()=>fixture(async h=>{
   const {screen,live,tab,closed,released,rule}=await startedDelivery(h)

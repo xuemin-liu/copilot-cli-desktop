@@ -283,16 +283,16 @@ export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows
   const closeConfirmWin = await documentFor(closeConfirmId)
   const closeBtnSel = `.session-window button.session-close[data-close-session-id="${closeConfirmId}"]`
   await until(`document.querySelector(${JSON.stringify(closeBtnSel)})`, 'Close session button shown in document window', closeConfirmWin.webContents)
-  assert.equal(await run(closeConfirmWin.webContents, `document.querySelector(${JSON.stringify(closeBtnSel)}).textContent`), 'Close session')
+  assert.equal(await run(closeConfirmWin.webContents, `document.querySelector(${JSON.stringify(closeBtnSel)}).textContent`), '×')
   closeConfirmWin.focus()
   await waitFor(() => closeConfirmWin.isFocused(), 'focus close-confirm document')
 
-  // Normal click opens confirmation dialog with window-specific Shift+click hint; Escape and Cancel restore focus.
+  // Normal click opens confirmation dialog with the Shift+click hint; Escape and Cancel restore focus.
   await clickIn(closeConfirmWin, closeBtnSel)
   await until('document.querySelector(".close-session-dialog")', 'Close session opens confirmation dialog', closeConfirmWin.webContents)
   assert.match(
     await run(closeConfirmWin.webContents, 'document.querySelector(".close-session-dialog .fork-hint").textContent'),
-    /Hold Shift while clicking Close session to skip this confirmation\./,
+    /Hold Shift while clicking × to skip this confirmation\./,
   )
   assert.equal(await run(closeConfirmWin.webContents, 'document.activeElement?.textContent'), 'Cancel')
   pressIn(closeConfirmWin, 'Escape')

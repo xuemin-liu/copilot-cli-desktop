@@ -1174,8 +1174,7 @@ test('a wrapped divider alone or quoted prompt is not new Codex activity evidenc
   const claude = new TerminalActivity('claude', { cols: 60, rows: 20 }, () => {})
   t.after(() => claude.dispose())
   claude.output(bar + '❯ Ask\r\n' + bar + '? for shortcuts')
-  await delay(150)
-  assert.equal(claude.diagnostic, 'unclassified')
+  await expectState(claude, 'idle')
 })
 
 test('Codex follows cursor-positioned Windows-style repaints through submission and completion', async t => {
@@ -1569,4 +1568,226 @@ test('a hint in a box without the cursor is not a draft', async t => {
   for (const [cli, prompt, footer] of emptyBoxes) {
     assert.equal((await shownIn(t, cli, boxFrame([prompt], footer, [2, 40]))).composer, null, `${cli}: ${footer}`)
   }
+})
+
+// Screens captured from Claude Code 2.1.358 through ConPTY.
+const claudeModeLine = '  ⏵⏵ bypass permissions on (shift+tab to cycle)'
+const claudeBusyLine = claudeModeLine + ' · esc to interrupt'
+const claudeProgressRow = '✻ Simmering… (15s · ↓ 516 tokens)'
+/** The rule above Claude's composer with a session's name in it, `width` cells wide. */
+const titleRule = (name: string, cols: number, width = name.length) => '─'.repeat(cols - width - 3) + ` ${name} ─`
+
+test('Claude ConPTY rules keep the prompt and footer apart through a turn, with a draft typed during it', async t => {
+  for (const cols of [80, 151]) {
+    const bar = '─'.repeat(cols)
+    for (const top of [bar, titleRule('My named session', cols), titleRule('修复状态', cols, 8), titleRule('Fix 🚀 now', cols, 10)]) {
+      for (const [afterTop, afterBottom] of [['', '\r\n'], ['\r\n', ''], ['', ''], ['\r\n', '\r\n']]) {
+        const screen = new TerminalActivity('claude', { cols, rows: 24 }, () => {})
+        t.after(() => screen.dispose())
+        const frame = (above: string, draft: string, footer: string) =>
+          redraw + above + '\r\n' + top + afterTop + '❯\u00a0' + draft + '\r\n' + bar + afterBottom + footer
+        screen.output(frame('', '', claudeModeLine + ' · ← for agents'))
+        await expectState(screen, 'idle')
+        screen.input('question\r')
+        screen.output(frame('', 'question', claudeModeLine))
+        await delay(100)
+        assert.equal(screen.diagnostic, 'submitted', 'the echoed prompt cannot answer its own submission')
+        screen.output(frame('❯ question\r\n· Simmering…', '', claudeBusyLine))
+        await expectState(screen, 'working')
+        screen.output(frame('❯ question\r\n' + claudeProgressRow, 'my draft', claudeModeLine))
+        await delay(100)
+        assert.equal(screen.activity, 'working', 'typing a draft removes the interrupt hint, not the turn')
+        assert.equal(screen.composer, null)
+        screen.output(frame('❯ question\r\n● done\r\n✻ Simmered for 16s · done 1:38 PM', 'my draft', claudeModeLine))
+        await expectState(screen, 'idle')
+      }
+    }
+  }
+})
+
+test('Claude names a session in a narrow pane without leading dashes, also below a full-width row', async t => {
+  const cols = 60
+  const bar = '─'.repeat(cols)
+  const clipped = ' A rather long session name that cannot fit inside a narr… ─'
+  assert.equal(clipped.length, cols)
+  for (const top of [clipped, ' ' + 'n'.repeat(cols - 3) + ' ─', titleRule('Short', cols)]) {
+    for (const above of ['x'.repeat(cols), 'text\r\n']) {
+      for (const seam of ['', '\r\n']) {
+        const screen = new TerminalActivity('claude', { cols, rows: 24 }, () => {})
+        t.after(() => screen.dispose())
+        screen.output(above + top + seam + '❯\u00a0\r\n' + bar + '\r\n  ⏵⏵ bypass permissions on · esc to interrupt')
+        await expectState(screen, 'working')
+        screen.output(redraw + above + top + seam + '❯\u00a0\r\n' + bar + '\r\n' + claudeModeLine)
+        await expectState(screen, 'idle')
+      }
+    }
+  }
+})
+
+test('a titled row is only a Claude rule at full width, directly above the prompt of a complete box', async t => {
+  const cols = 60
+  const bar = '─'.repeat(cols)
+  const title = titleRule('name', cols)
+  for (const text of [
+    '── name ─\r\n❯ x\r\n' + bar + '\r\n' + claudeModeLine,
+    title + '\r\n\r\n❯ x\r\n' + bar + '\r\n' + claudeModeLine,
+    title + '❯ example\r\ntext\r\n' + claudeModeLine,
+    'x'.repeat(cols - 2) + ' ─❯ example\r\nanswer\r\n' + claudeModeLine,
+    title + '❯ example\r\n' + bar + '\r\nquoted\r\none\r\ntwo\r\nthree\r\n' + claudeModeLine,
+    bar + '❯ example\r\nmore text\r\n? for shortcuts',
+  ]) {
+    const screen = new TerminalActivity('claude', { cols, rows: 24 }, () => {})
+    t.after(() => screen.dispose())
+    screen.output(text)
+    await delay(150)
+    assert.equal(screen.diagnostic, 'unclassified', text)
+  }
+  // Nothing on the screen tells a complete quoted box at the very bottom from a live one, wrapped or not.
+  for (const seam of ['', '\r\n']) {
+    const screen = new TerminalActivity('claude', { cols, rows: 24 }, () => {})
+    t.after(() => screen.dispose())
+    screen.output(bar + seam + '❯ example\r\n' + bar + seam + 'quoted ? for shortcuts\r\nactual response')
+    await expectState(screen, 'idle')
+  }
+})
+
+test('the last first-column marker above the box decides whether Claude is working', () => {
+  const classify = (above: string[], footer = claudeModeLine) => classifyScreen('claude', [...above, ...box('❯', footer)])
+  for (const row of ['· Gusting…', claudeProgressRow, '* Gusting… (running PostToolUse hook · 1m 4s · ↓ 1.2k tokens · thinking)',
+    '✢ Fixing the status tests… (2s)', '✽ Sock-hopping… (running PostToolUse']) {
+    assert.equal(classify(['● Ran it', row]), 'working', row)
+    assert.equal(classify([row, '  ⎿  Tip: Run /install-slack-app', '     ☐ Next task']), 'working', row)
+    // Claude indents whatever it quotes.
+    assert.equal(classify(['● It printed:', '  ' + row]), 'idle', row)
+    for (const later of ['● done', '❯ next question', '✻ Worked for 15s · done 1:38 PM · 1 shell still running']) {
+      assert.equal(classify([row, later]), 'idle', later)
+    }
+  }
+})
+
+test('a Claude turn with reduced motion is never idle once a draft is typed', () => {
+  const classify = (above: string[], footer = claudeModeLine) => classifyScreen('claude', [...above, ...box('❯ my draft', footer)])
+  for (const row of ["● Beboppin'… (6s · ↓ 13 tokens)", '● Gusting… (running UserPromptSubmit hook · 0s)', '● Gusting… (1m 4s · thinking)']) {
+    assert.equal(classify(['❯ question', row]), 'working', row)
+    assert.equal(classify([row, '● done']), 'idle', row)
+  }
+  // Without a time it can also be a reply that ends in an ellipsis.
+  for (const row of ['● Gusting…', '● Reading 1 file… (ctrl+o to expand)']) {
+    assert.equal(classify(['❯ question', row]), null, row)
+    assert.equal(classify(['❯ question', row], claudeBusyLine), 'working', row)
+    assert.equal(classify([row, '✻ Worked for 15s · done 1:38 PM']), 'idle', row)
+  }
+})
+
+test('a clipped Claude interrupt hint is never idle, while a bare mode label is', () => {
+  const hint = 'esc to interrupt'
+  for (let length = 0; length < hint.length; length++) {
+    for (const mode of ['⏵⏵ bypass permissions on', '⏵⏵ accept edits on (shift+tab to cycle)']) {
+      const footer = `  ${mode} · ${hint.slice(0, length)}…`
+      assert.equal(classifyScreen('claude', box('❯', footer)), null, footer)
+      assert.equal(classifyScreen('claude', [claudeProgressRow, ...box('❯', footer)]), 'working', footer)
+    }
+  }
+  // Also cut inside an earlier hint, at the separator, or above a second footer row.
+  for (const footer of ['  ⏵⏵ bypass permissions on …', '  ⏵⏵ bypass permissions on ·…', '  ⏵⏵ bypass permissions on · PR #795 ·',
+    '  ⏵⏵ bypass permissions on (shift+tab to cycl…', '  ⏵⏵ accept edits on (shift+tab to cycle) …', '  ⏵⏵ bypass permissions on · 1 shell …',
+    '  ⏵⏵ bypass permissions on · 1 shell ·…']) {
+    assert.equal(classifyScreen('claude', box('❯', footer)), null, footer)
+  }
+  for (const hint of ['esc to inter…', 'e…', '…']) {
+    assert.equal(classifyScreen('claude', [...box('❯', '  ⏵⏵ bypass permissions on · ' + hint), '  Context left until auto-compact: 5%']), null, hint)
+  }
+  assert.equal(classifyScreen('claude', [...box('❯', '  ⏸ manual mode on'), '  ~/repo · a status line that is cut o…']), 'idle')
+  assert.equal(classifyScreen('claude', box('❯', '  ⏵⏵ bypass permissions on · 1 shell · ↓ to ma…')), 'idle')
+  for (const footer of ['  ⏸ manual mode on', '  ⏸ manual mode on · PR #786', '  ⏸ plan mode on', '  ⏵⏵ auto mode on', '  ⏵⏵ accept edits on',
+    '  ⏵⏵ bypass permissions on', '  ⏵⏵ bypass permissions on · ← for agen…', '  ⏵⏵ bypass permissions on · 1 shell · ↓ to manage']) {
+    assert.equal(classifyScreen('claude', box('❯', footer)), 'idle', footer)
+  }
+  assert.equal(classifyScreen('claude', box('❯', '  bypass permissions on the server')), null)
+  assert.equal(classifyScreen('claude', box('❯', '  ⏵⏵ bypass permissions on · 1 shell · esc to interrupt · ↓ to manage')), 'working')
+})
+
+test('a tall Claude draft or task list leaves the turn readable and the composer closed', async t => {
+  const cols = 80
+  const bar = '─'.repeat(cols)
+  const screen = new TerminalActivity('claude', { cols, rows: 40 }, () => {})
+  t.after(() => screen.dispose())
+  const lines = Array.from({ length: 18 }, (_, i) => `  line ${i}`)
+  screen.output(redraw + bar + '❯\u00a0first\r\n' + lines.join('\r\n') + '\r\n' + bar + '\r\n' + claudeModeLine)
+  await expectState(screen, 'idle')
+  const tasks = Array.from({ length: 18 }, (_, i) => `     ☐ Task ${i}`)
+  screen.output(redraw + '✻ Simmering…\r\n' + tasks.join('\r\n') + '\r\n' + bar + '❯\u00a0my draft\r\n' + bar + '\r\n' + claudeModeLine)
+  await expectState(screen, 'working')
+  assert.equal(screen.composer, null)
+})
+
+test('the Claude composer is closed below a long task list before the first sample', async t => {
+  const tasks = Array.from({ length: 8 }, (_, i) => `     ☐ Task ${i}`)
+  for (const progress of ['✻ Simmering…', '● Simmering…']) {
+    for (const [draft, footer] of [['', '  ⏸ manual mode on'], ['mynote', claudeModeLine], ['mynote', '  ⏵⏵ bypass permissions on']] as const) {
+      const screen = new TerminalActivity('claude', { cols: 80, rows: 36 }, () => {})
+      t.after(() => screen.dispose())
+      screen.output(boxFrame(['❯\u00a0' + draft], footer, [0, 2 + draft.length], [progress, ...tasks]))
+      for (let i = 0; i < 100 && !screen.currentRows(); i++) await delay(1)
+      assert.equal(screen.activity, null, 'not sampled yet')
+      assert.equal(screen.composer, null, `${progress} ${footer}`)
+    }
+  }
+})
+
+test('a Claude progress row that ConPTY wraps out of a padded row still means working', async t => {
+  const cols = 34
+  // The row above the progress row is padded to the last column, so the terminal wraps into the progress row, the rule and
+  // the prompt in turn, as Claude 2.1.358 draws them in a narrow pane.
+  const frame = (progress: string, footer: string) => redraw + '❯ Run the tests\r\n' + ' '.repeat(cols) + progress.padEnd(cols)
+    + '─'.repeat(cols) + '❯\r\n' + '─'.repeat(cols) + '\r\n' + footer + '\x1b[5;3H'
+  for (const [progress, expected] of [['✢ Beboppin\'…', 'working'], ['✻ Nesting… (5s · ↓ 93 tokens)', 'working'],
+    ['● Nesting… (5s · ↓ 93 tokens)', 'working'], ['✻ Worked for 15s · done 1:38 PM', 'idle']] as const) {
+    const screen = new TerminalActivity('claude', { cols, rows: 30 }, () => {})
+    t.after(() => screen.dispose())
+    screen.output(frame(progress, '  ⏵⏵ bypass permissions on · PR'))
+    for (let i = 0; i < 100 && !screen.currentRows(); i++) await delay(1)
+    assert.equal(screen.composer === null, expected === 'working', 'composer: ' + progress)
+    await expectState(screen, expected)
+  }
+})
+
+test('a Claude progress row means working wherever a narrow pane wraps it', async t => {
+  const rows = ['✻ Simmering… (15s · ↓ 1.2k tokens · thinking)', '· Simmering… (running PostToolUse hook · 1m 4s · ↓ 1.2k tokens)',
+    "● Beboppin'… (running PostToolUse · 15s · ↓ 1.2k tokens)"]
+  const footer = '  ⏵⏵ bypass permissions on'
+  // One terminal at a time for each width, so that the sampling timers are not starved.
+  await Promise.all(Array.from({ length: 41 }, (_, i) => 26 + i).map(async cols => {
+    const rule = '─'.repeat(cols)
+    for (const row of rows) {
+      // Wrapped by the terminal, below a row padded to the last column, and padded itself above a tip.
+      const padded = ' '.repeat(cols) + row.padEnd(Math.ceil(row.length / cols) * cols)
+      for (const above of [row + '\r\n', padded, padded + '  ⎿  Tip: ask\r\n']) {
+        for (const draft of ['', 'draft']) {
+          const screen = new TerminalActivity('claude', { cols, rows: 30 }, () => {})
+          t.after(() => screen.dispose())
+          screen.output(redraw + '❯ Run\r\n' + above + rule + '❯ ' + draft + '\r\n' + rule + '\r\n' + footer + '\x1b[3A\r\x1b[' + (2 + draft.length) + 'C')
+          for (let i = 0; i < 500 && !screen.currentRows(); i++) await delay(1)
+          assert.ok(screen.currentRows(), 'the frame is drawn')
+          assert.equal(screen.composer, null, 'composer at ' + cols + ': ' + row)
+          for (let i = 0; i < 500 && screen.activity === null; i++) await delay(10)
+          assert.equal(screen.activity, 'working', cols + ': ' + row)
+          screen.dispose()
+        }
+      }
+    }
+  }))
+  // Claude can also break the row itself.
+  assert.equal(classifyScreen('claude', ['✻ Simmering… (running PostToolUse hook', '· 1m 4s · ↓ 1.2k tokens)', ...box('❯ draft', footer)]), 'working')
+})
+
+test('a Claude permission menu under a wrapped rule still needs approval', async t => {
+  const cols = 90
+  const screen = new TerminalActivity('claude', { cols, rows: 36 }, () => {})
+  t.after(() => screen.dispose())
+  const dashes = '╌'.repeat(cols)
+  screen.output('❯ Make a folder\r\n' + '─'.repeat(cols) + ' PowerShell command\r\n Create probe directory\r\n' + dashes + '\r\n mkdir probe\r\n' + dashes
+    + '\r\n Do you want to proceed?\r\n ❯ 1. Yes\r\n   2. Yes, and always allow access to\r\n      D:\\work\\repo from this\r\n      project\r\n   3. No\r\n'
+    + ' tab to amend · ctrl+x r to report unwanted prompt · esc to cancel')
+  await expectState(screen, 'approval-needed')
 })

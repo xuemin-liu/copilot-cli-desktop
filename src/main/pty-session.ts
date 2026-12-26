@@ -72,6 +72,8 @@ export interface PtySessionOptions {
   sessionBindingReader?: Pick<SessionBindingReader, 'read'> & Partial<Pick<SessionBindingReader, 'diagnostic' | 'initialRecipientReady'>>
 }
 
+type InputSource = 'add-dir' | 'rename' | 'folder-trust'
+
 export interface PtySessionExit {
   exitCode: number
   signal: number | undefined
@@ -144,7 +146,7 @@ export class PtySession extends EventEmitter {
   private screen?: TerminalActivity
   get screenActivity() { return this.screen?.activity ?? null }
   get codexVoiceFrame() { return this.screen?.codexVoiceFrame ?? null }
-  get currentScreenRows(): string[] | null { return this.screen?.currentRows() ?? null }
+  get currentScreenRows(): string[] | null { return (this.screen ?? this.composerScreen)?.currentRows() ?? null }
   get screenDiagnostic() {
     if (this.screen) return `activity=${this.screen.diagnostic}` as const
     if (this.composerScreen) return `composer=${this.composerScreen.diagnostic}` as const
@@ -153,8 +155,8 @@ export class PtySession extends EventEmitter {
 
   get idleCopilotPrompt() { return this.screen?.idleCopilotPrompt ?? null }
   get wslPasteComposer() { return this.screen?.wslPasteComposer ?? null }
-  get copilotApprovalVisible() { return this.screen?.copilotApprovalVisible === true }
-  get copilotQuestionStep() { return this.screen?.copilotQuestionStep ?? null }
+  get copilotApprovalVisible() { return (this.screen ?? this.composerScreen)?.copilotApprovalVisible === true }
+  get copilotQuestionStep() { return (this.screen ?? this.composerScreen)?.copilotQuestionStep ?? null }
   get copilotInputFrame() { return this.screen?.copilotInputFrame ?? null }
   get copilotApprovalOutsidePrompt(): boolean {
     const frame = this.copilotInputFrame
@@ -818,11 +820,11 @@ export class PtySession extends EventEmitter {
 
   /** Terminal replies and known non-switching commands preserve the initial recipient. Prompts and all other input revoke
    * that anchor, including the first automatic meeting prompt. Attachment shortcuts do not answer approvals. */
-  write(data: string, source?: 'add-dir' | 'rename'): void {
-    this.writeInput(data, source !== undefined, source !== undefined)
+  write(data: string, source?: InputSource): void {
+    this.writeInput(data, source === 'add-dir' || source === 'rename', source)
   }
 
-  private writeInput(data: string, preserveRecipient: boolean, desktopCommand = false): void {
+  private writeInput(data: string, preserveRecipient: boolean, source?: InputSource): void {
     if (!this.pty || !data || data === '\u001b[200~\u001b[201~') return
     this.deliveryRevision++
     if (!isTerminalReply(data)) {
@@ -835,8 +837,11 @@ export class PtySession extends EventEmitter {
       if (this.statusValue === 'approval-needed') this.setStatus('running')
       this.heuristicBuffer = ''
     }
-    this.screen?.input(data, desktopCommand)
-    this.composerScreen?.input(data, desktopCommand)
+    // A numbered trust selection followed by Enter is not a submitted Copilot prompt.
+    if (source !== 'folder-trust') {
+      this.screen?.input(data, source !== undefined)
+      this.composerScreen?.input(data, source !== undefined)
+    }
     this.pty.write(data)
   }
 

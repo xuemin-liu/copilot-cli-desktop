@@ -1,5 +1,5 @@
 import { WorkflowSourceError, type OpenSource } from './wsl-workflow-source.js'
-import { deliveryOutcome, IssueDeliveryWorkers, type DeliveryOutcome, type LiveDelivery } from './issue-delivery-workers.js'
+import { deliveryOutcome, IssueDeliveryWorkers, type CompletedDelivery, type DeliveryOutcome, type LiveDelivery } from './issue-delivery-workers.js'
 import { DEFAULT_CONCURRENCY, DEFAULT_DAILY_LIMIT, UTC_DAY, increasedLimit, startsToday, validConcurrency, validDailyLimit, type DailyLimit, type ProjectCapacity } from './automation-limits.js'
 import { validDelivery, validPullReview, type IssueDelivery, type PullReview } from './automation-delivery.js'
 import { DatabaseSync } from 'node:sqlite'
@@ -36,6 +36,8 @@ export interface AutomationPreview {delivery?:IssueDelivery;deliveryBranch?:stri
   waitUntil?:number}
 export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectId?:string,ruleId?:string):void;ready(projectId:string):boolean; capacity?(projectId:string):{active:number;tabLimit:number};
   deliveries?():LiveDelivery[]
+  deliveryCompleted?(live:LiveDelivery, evidence:CompletedDelivery):void
+  closeCompleted?(allowed:(project:string)=>boolean):Promise<void>
   source?: OpenSource
   scopeKey(projectId:string,delivery?:IssueDelivery,pullReview?:PullReview):string|null;
   /** The chat queue that reviews new pull requests: loaded first, then asked in the same turn as the write it guards. */
@@ -294,7 +296,9 @@ export class WorkflowAutomations {
     this.busy=true
     try {
       const epoch=this.pauseEpoch
-      await this.workers.poll(this.now(),project=>!this.stopped&&!this.failed&&epoch===this.pauseEpoch&&!this.paused(project))
+      const allowed=(project:string)=>!this.stopped&&!this.failed&&epoch===this.pauseEpoch&&!this.paused(project)
+      await this.workers.poll(this.now(),allowed)
+      await this.host.closeCompleted?.(allowed)
       if(this.stopped||this.failed)return
       const check=async(rule:AutomationRule)=>{
         if(rule.mode==='off'||this.paused(rule.projectId)||this.checking.has(rule.id))return
