@@ -1449,7 +1449,8 @@ checks first. The version change stays on the tag and never creates another push
 
 GitHub suppresses push events from the workflow token. CI therefore dispatches the new tag explicitly.
 If that dispatch fails, rerun the failed CI job. It reuses the existing tag for the same commit and
-checks for a release run before dispatching. If a release run already exists, retry failed jobs there.
+checks for a release run before dispatching. If a release run already exists, retry the failed jobs in that
+run unless `publish` needs an expired Windows staging archive (see below).
 To return to manual tagging, turn off `RELEASE_ON_MAIN`.
 
 To start a release manually from the current `origin/main`, run the release script once.
@@ -1485,6 +1486,19 @@ which builds the macOS and Linux packages from the tag and adds them, with
 `MAC_CSC_LINK`, `MAC_CSC_KEY_PASSWORD`, `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` and `APPLE_TEAM_ID` secrets are set,
 and unsigned otherwise. Each platform also uploads `SHA256SUMS-<platform>.txt`, made after checking its update metadata
 against the built files.
+
+Keep temporary release archives in GitHub Actions for **one day** (`retention-days: 1`). The Windows
+`build` job stages `windows-release` for `publish` to download in the same run. macOS and Linux upload
+directly to GitHub Releases. The installers, blockmaps, checksums and update metadata stay on the
+release after the archive expires.
+
+If `publish` still needs an expired `windows-release`, choose **Re-run all jobs** on the original Windows
+tag run to rebuild the archive and retry publication. **Re-run failed jobs** skips a successful `build`,
+and a new manual run only checks the build. If a higher version already has a draft or published release,
+the order check blocks the old tag. Release a new version from current `main` in that case.
+
+If the draft already has all the Windows files, `publish` skips the download even when macOS or Linux
+files are missing. A partial Windows set requires manual repair of the draft or a new version.
 
 The `finalize` job waits for the exact macOS and Linux run started by the Windows workflow. It allows up to three hours for
 queueing and builds, without blocking other tags from creating drafts. The local command waits for the tag's own
