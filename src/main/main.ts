@@ -16545,11 +16545,16 @@ async function restoreTabsForProfile(
 async function restoreSavedWorkspaceTabs(): Promise<void> {
   const activeProfile = activeWorkspaceProfile(desktopConfig)
   if (!activeProfile) return
+  // Reviewer sessions may have been identified since startup, before a CLI retry.
+  // Remove them before deciding which workspace has a session to show.
+  if (sanitizeLegacyReviewerTabsInConfig()) {
+    void persistConfig().catch((error) => void writeAppLog(`Failed to save session tabs: ${String(error)}`))
+  }
   const savedProfiles = desktopConfig.profiles.filter(profile => profile.tabs.length > 0)
   // Older empty workspaces fall back to a saved session when there is one.
   const shownProfile = activeProfile.manualSessionStart || activeProfile.tabs.length > 0
     ? activeProfile : savedProfiles[0] ?? activeProfile
-  await restoreTabsForProfile(shownProfile)
+  await restoreTabsForProfile(shownProfile, true, false)
   for (const profile of savedProfiles) {
     if (profile !== shownProfile) await restoreTabsForProfile(profile, false)
   }
@@ -16878,9 +16883,9 @@ async function retryResolution(restoreAllWorkspaces = false): Promise<DesktopSta
   // Inactive WSL tabs may already have been listed while Windows Copilot was unavailable.
   const recoveringLocal = wasUnresolved && !activeProfile?.wsl && tabsState.tabs.every(t => t.wslDistro)
   if (canRestore && activeProfile && (tabsState.tabs.length === 0 || recoveringLocal)) {
-    const recoveringEmptyWorkspace = wasUnresolved && activeProfile?.manualSessionStart && activeProfile.tabs.length === 0
+    const recoveringEmptyWorkspace = wasUnresolved && activeProfile.tabs.length === 0
     if (restoreAllWorkspaces || recoveringEmptyWorkspace) await restoreSavedWorkspaceTabs()
-    else await restoreTabsForProfile()
+    else await restoreTabsForProfile(activeProfile, true, false)
   }
   return snapshot()
 }
