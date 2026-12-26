@@ -12586,7 +12586,9 @@ function meetingViews(): MeetingView[] {
   const guests = guestMailbox.views()
   const contactOf = (partyId: string): GuestContact | null => {
     const seat = guests.find((guest) => guest.id === partyId)
-    return seat ? { lastSeenAt: seat.lastSeenAt, waiting: seat.waiting, holding: seat.holding, wokenAt: seat.wokenAt ?? null } : null
+    if (!seat) return null
+    const { lastSeenAt, waiting, holding, wokenAt, reviewPending } = seat
+    return { lastSeenAt, waiting, holding, wokenAt: wokenAt ?? null, reviewPending }
   }
   const tabOfSeat = (partyId: string): string | null => {
     const tag = guests.find((guest) => guest.id === partyId)?.desktopTag

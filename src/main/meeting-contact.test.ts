@@ -5,7 +5,7 @@ import type { MeetingView } from './meeting.js'
 
 const NOW = 100 * 60_000
 const LONG_AGO = NOW - GUEST_QUIET_MS - 1
-const contact = (extra: Partial<GuestContact> = {}): GuestContact => ({ lastSeenAt: LONG_AGO, waiting: false, holding: false, ...extra })
+const contact = (extra: Partial<GuestContact> = {}): GuestContact => ({ lastSeenAt: LONG_AGO, waiting: false, holding: false, reviewPending: false, ...extra })
 
 const HOST = 'guest:0000000000000000'
 const REVIEWER = 'guest:1111111111111111'
@@ -48,6 +48,20 @@ test('the person hears about a host or reviewer that stopped, but not of a pause
   assert.deepEqual(meetingStalls([meeting({ stage: 'waiting', participants: [] })], NOW), [], 'a host may wait as long as nobody has joined')
   const { hostGuest: _none, ...tabHosted } = meeting({ hostTabId: 'tab-host', hostTitle: 'host' })
   assert.deepEqual(meetingStalls([tabHosted], NOW).map((stall) => stall.seatId), [REVIEWER], 'the desktop drives a Copilot tab itself')
+})
+
+test('a hidden review can outlast its wake-up, then generate one notice after the round expires', () => {
+  const notices = new GuestStallNotices()
+  const check = (guest: GuestContact) => notices.take(meetingStalls([meeting({
+    stage: 'reviewing', waitingFor: [REVIEWER], hostGuest: contact({ waiting: true }),
+    participants: [{ ...meeting().participants[0]!, replied: false, guest }],
+  })], NOW))
+  const reading = contact({ holding: true, wokenAt: LONG_AGO, reviewPending: true })
+  assert.deepEqual(check(reading), [])
+  const expired = { ...reading, reviewPending: false }
+  assert.deepEqual(check(expired).map(stall => stall.seatId), [REVIEWER])
+  assert.deepEqual(check(expired), [])
+  assert.deepEqual(check(contact({ lastSeenAt: NOW })), [])
 })
 
 test('one notice per quiet spell, and another only after the seat was heard from', () => {

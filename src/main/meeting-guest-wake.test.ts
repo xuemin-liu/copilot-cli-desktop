@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { request } from 'node:http'
 import { TempReviewerRegistry } from './pr-temp-reviewers.js'
 import test from 'node:test'
-import { GUEST_QUIET_MS, guestQuiet, guestStalled } from './meeting-contact.js'
+import { GUEST_QUIET_MS, guestContactKey, guestQuiet, guestStalled } from './meeting-contact.js'
 import { GuestMailbox, GUEST_WAKE_GRACE_MS, guestWakeKey, type GuestDeps } from './meeting-guests.js'
 import { guestMcpInstructions, GuestMcpServer, GuestMcpSessions, GUEST_MCP_INSTRUCTIONS, handleMcpMessage } from './meeting-guest-mcp.js'
 import { guestWakeCommand, guestWakeRequest, guestWakeText, guestWatchText, queueCodexWake, type CodexQueueDeps } from './meeting-guest-wake.js'
@@ -525,11 +525,59 @@ test('a seat that was handed a message, was woken and stayed quiet counts as sto
   assert.equal(guestStalled(view(), now()), true, 'holding a message is no excuse once a wake-up brought nothing')
 })
 
+for (const route of ['watch', 'thread']) {
+  test(`a hidden reviewer can work through a ${route} wake until its prompt expires`, () => {
+    for (const kind of ['post', 'discussion', 'vote'] as const) {
+      const { timers, advance } = clock()
+      let expired = false
+      const mailbox = new GuestMailbox(timers, () => {}, (_seat, item) => item.text, () => expired)
+      const { seat } = mailbox.invite('K7QF', 'reviewer', null, { managed: true })
+      mailbox.joined(seat)
+      mailbox.seen(seat, 'mcp')
+      if (route === 'watch') void mailbox.watch(seat.id)
+      else mailbox.setCodexThread(seat, THREAD)
+      mailbox.enqueue(seat.id, delivery(1, kind))
+      assert.equal(mailbox.take(seat.id)?.kind, kind)
+      advance(GUEST_QUIET_MS + 1)
+      assert.deepEqual(mailbox.wakeDue(timers.now()), [seat])
+      mailbox.woke(seat.id)
+      advance(GUEST_QUIET_MS + 1)
+      const reading = mailbox.views()[0]!
+      assert.equal(guestQuiet(reading, timers.now()), true, 'last contact stays visible')
+      assert.equal(guestStalled(reading, timers.now()), false)
+
+      expired = true
+      const late = mailbox.views()[0]!
+      assert.equal(late.holding, true, 'no successor queued, so a late reply is still possible')
+      assert.notEqual(guestContactKey([reading]), guestContactKey([late]))
+      assert.equal(guestStalled(late, timers.now()), true)
+      mailbox.seen(seat, 'mcp')
+      assert.equal(mailbox.answer(seat.id)?.kind, kind)
+      assert.equal(guestStalled(mailbox.views()[0]!, timers.now()), false)
+    }
+  })
+}
+
+test('a hidden reviewer that never takes its prompt still raises a quiet alert after wake-up', () => {
+  const { timers, advance } = clock()
+  const mailbox = new GuestMailbox(timers)
+  const { seat } = mailbox.invite('K7QF', 'reviewer', null, { managed: true })
+  mailbox.joined(seat)
+  mailbox.seen(seat, 'mcp')
+  void mailbox.watch(seat.id)
+  mailbox.enqueue(seat.id, delivery())
+  advance(GUEST_WAKE_GRACE_MS + 1)
+  assert.deepEqual(mailbox.wakeDue(timers.now()), [seat])
+  mailbox.woke(seat.id)
+  advance(GUEST_QUIET_MS + 1)
+  assert.equal(guestStalled(mailbox.views()[0]!, timers.now()), true)
+})
+
 test('a message its meeting stopped waiting for gives way to the next one when the seat asks, and is woken for like a new one', () => {
   const time = clock()
   const over = new Set<number>()
   const mailbox = new GuestMailbox(time.timers, () => {}, (_seat, item) => item.text, (_seatId, item) => over.has(item.round))
-  const { seat } = mailbox.invite('K7QF', 'Codex', null)
+  const { seat } = mailbox.invite('K7QF', 'Codex', null, { managed: true })
   mailbox.joined(seat)
   mailbox.seen(seat, 'mcp')
   mailbox.setCodexThread(seat, THREAD)
@@ -538,6 +586,7 @@ test('a message its meeting stopped waiting for gives way to the next one when t
   over.add(1)
   assert.equal(mailbox.take(seat.id)?.round, 1, 'nothing newer: a late answer to it is still wanted')
   mailbox.enqueue(seat.id, delivery(2))
+  assert.equal(mailbox.views()[0]!.reviewPending, false, 'the next prompt has not been picked up yet')
   time.advance(GUEST_WAKE_GRACE_MS + 1)
   assert.deepEqual(mailbox.wakeDue(time.timers.now()), [seat], 'it is not working on round 1 any more: the short wait applies')
   assert.equal(mailbox.answer(seat.id)?.round, 1, 'a reply sent without asking again answers what it was handed')

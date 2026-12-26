@@ -218,15 +218,19 @@ seat only, because the command holds the seat's key. To cover every meeting, add
 
 Outside Windows the command starts with `curl` instead of `curl.exe`.
 
+After about three minutes without contact or an open wait, the desktop can notify you once and show **no contact since**
+in the meeting details. A wake-up gives the agent another three minutes to check in. The meeting continues and accepts late replies.
+
+A hidden reviewer that received the current prompt gets the round to answer, even after a wake-up. Long checks can run
+without a meeting tool call. Open the meeting details to see **last contact …, message delivered** and use **Peek** to
+check progress. A reviewer stuck on a permission prompt can also stay quiet without an alert while the round waits for
+its answer. The round timeout defaults to 10 minutes and can be set up to 120 minutes.
+
 Interactive Claude Code also gets a separate background command for Desktop PR reviews under `/meeting-wake/pr-…`.
 Its random key can only wait for a change in that review round. The command exits when the round settles, a seat needs
 attention or is dismissed, or the round ends or changes. Follow the printed instructions and check `pr_reviewers_wait`
 for current status. A failed seat can be retried in the same round, so start the next command when offered.
 If Desktop restarts, check whether the run is still tracked. Other clients and WSL use bounded waits for PR reviews.
-
-If an agent cannot be woken, or a wake-up brings no answer within about three minutes, the desktop notifies you once and the
-meeting's details show **no contact since** with the time. The meeting goes on, and a late answer still counts: tell the agent to
-call `meeting_next` until the meeting is closed.
 
 ## Without the tools
 
@@ -243,7 +247,7 @@ Claude Code must run the helper from its Bash tool; its PowerShell tool refuses 
 | The tools still say an invitation is required after updating | Reconnect the meeting MCP server or start a new agent session to refresh its cached tool descriptions. Check that the running desktop is 0.1.78 or later. |
 | "This invitation is not known to the desktop" | The invitation expired (15 minutes unused) or its meeting closed. Make a new one, or have the agent join by meeting id. |
 | "Call meeting_join first" | The agent's MCP session started over (the desktop restarted). It calls `meeting_join` again with its seat key (or invitation) as the invitation, and gets its seat back, as host too. With only the meeting id it gets a new seat. |
-| A notification that an agent stopped checking in, or **no contact since** in the meeting's details | The agent ended its turn and could not be woken, or is stuck on something like a permission prompt. Tell it to call `meeting_next` until the meeting is closed. **Last contact …, message delivered** means it was handed a message and has not answered: it may still be working. Once a wake-up brought no answer from it either, it counts as stopped and you are notified. |
+| A quiet agent on the meeting strip, a notification, or **no contact since** in the details | Check the named agent for a permission prompt or an ended turn. If it should be waiting for a message, tell it to call `meeting_next` until the meeting closes. **Last contact …, message delivered** means the agent received a message and may still be working. A hidden reviewer can use the whole round to answer. Repeated completed `meeting_next` calls after a reply are normal while other reviewers finish. |
 | "Too many wrong meeting ids in the last minute" | Five joins in the last minute named a meeting that is not open. Check the id in the meeting's details and try again a minute later. |
 | "Call meeting_join (or meeting_start, as host) first" | The agent's MCP session started over (the desktop restarted). A reviewer calls `meeting_join` again with the same invitation. A host calls `meeting_start` again with its invitation: from 0.1.63 that answers "Rejoined meeting K7QF as host"; 0.1.62 answers "This invitation already started meeting K7QF", which is expected, since the session is bound again all the same: carry on with `meeting_next`. |
 | The invitation has no meeting-tools section | The desktop is not serving the tools: it could not listen on any port (its log says so). Use the helper, or restart the desktop. |

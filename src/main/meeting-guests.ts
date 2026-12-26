@@ -476,9 +476,13 @@ export class GuestMailbox {
   /** Open seats, joined or still invited. */
   views(): GuestView[] {
     return [...this.seats.values()].filter((seat) => seat.closed === null)
-      .map(({ id, meetingId, kind, name, role, joined, lastSeenAt, codexThread, desktopTag }) => {
+      .map(({ id, meetingId, kind, name, role, joined, lastSeenAt, codexThread, desktopTag, managed }) => {
         const wokenAt = this.woken.get(id) ?? null
-        return { id, meetingId, kind, name, role, joined, lastSeenAt, desktopTag, waiting: this.waiting(id) || this.watching(id) || (codexThread !== null && wokenAt === null), holding: this.given(id) !== null, wokenAt }
+        const given = this.given(id)
+        // A late reply can still answer a held prompt after the round has moved on.
+        const reviewPending = managed === true && given !== null && !this.stale(id, given)
+        const waiting = this.waiting(id) || this.watching(id) || (codexThread !== null && wokenAt === null)
+        return { id, meetingId, kind, name, role, joined, lastSeenAt, desktopTag, waiting, holding: given !== null, wokenAt, reviewPending }
       })
   }
 
