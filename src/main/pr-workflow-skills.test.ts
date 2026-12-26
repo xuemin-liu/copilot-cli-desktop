@@ -301,6 +301,29 @@ test('deliver-pr distinguishes optional and mandatory stops and reports limitati
   assert.match(guide, /In every final report, including after a merge, a blocked delivery or an early stop, list known limitations or explicitly state that none are known/)
 })
 
+test('deliver-pr checks GitHub issue eligibility before marking it and verifies closure after merge', async () => {
+  const guide = await readFile(join(BUNDLED_PR_TOOLS, 'skills', 'deliver-pr', 'SKILL.md'), 'utf8')
+  const meeting = guide.indexOf('Start the Desktop review meeting')
+  assert.ok(meeting > 0)
+  const beforeMeeting = guide.slice(0, meeting)
+  const mark = beforeMeeting.indexOf('gh issue edit <issue-url> --add-label in-progress')
+  assert.ok(mark > 0, 'mark before starting reviewers')
+  const eligibility = beforeMeeting.slice(0, mark)
+  assert.match(eligibility, /Only when asked to resolve a GitHub issue/)
+  assert.match(eligibility, /Skip a closed issue.*in-progress.*In Progress.*In Review.*open PR.*refs\/heads\/issue-<number>/)
+  assert.match(eligibility, /Recheck eligibility.*skip.*Project Status.*In Progress/)
+  assert.match(beforeMeeting.slice(mark), /Project access is missing.*neither marker.*verify the change/)
+  assert.match(beforeMeeting, /continuation.*agreed wake.*own marker or PR/)
+  assert.match(beforeMeeting, /paused.*abandoned.*restore the exact prior Project Status/)
+
+  const merge = guide.indexOf('Confirm the intended PR merged')
+  assert.ok(merge > meeting)
+  assert.match(guide.slice(mark, merge), /Closes #N.*full fix.*default branch.*Refs #N.*partial fixes or other targets/)
+  assert.doesNotMatch(guide.slice(0, merge), /gh issue close/)
+  assert.match(guide.slice(merge), /fully resolves.*automatic closure.*reopened.*gh issue close <issue-url> --reason completed.*verify closure/)
+  assert.match(guide.slice(merge), /remove only your unchanged .*in-progress.*Done/)
+})
+
 test('deliver-pr brings in a moved target by merging it, within the review, and stops on a rewritten one', async () => {
   const guide = await readFile(join(BUNDLED_PR_TOOLS, 'skills', 'deliver-pr', 'SKILL.md'), 'utf8')
   const section = guide.replaceAll('\r\n', '\n').split('## When the target branch moves\n')[1]?.split('\n## ')[0] ?? ''
