@@ -4,6 +4,8 @@ import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:f
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
+import { createGitFixture } from './fixtures/git-fixture.js'
+import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import { WslClient } from './wsl-client.js'
 import { WslCliVersions } from './wsl-cli-versions.js'
 import { linuxClis } from './wsl-linux-session.js'
@@ -57,6 +59,41 @@ test('non-login worker, session and helper launches honor literal version-manage
   await assert.rejects(verifyLinuxToolDirectories([nvm]), /missing.*reset/)
 })
 
+function bundledClient(home: string, nvm: string, root: string): WslClient {
+  class LinuxClient extends WslClient {
+    protected override async prepareWorker() {
+      const bundle = await readFile(new URL('./wsl-worker.bundle.mjs', import.meta.url))
+      const { args } = this.workerLaunch(bundle.length)
+      return { bundle, spawnWorker: () => spawn('/bin/sh', args.slice(6), { cwd: '/', env: { HOME: home } }) }
+    }
+  }
+  return new LinuxClient('0123456789abcdef', { ...distro, root }, { toolSelection: new WslToolSelection([home, nvm]) })
+}
+
+test('fan-out checks the selected CLI directory again after Git reads HEAD', linux, async t => {
+  const git = await createGitFixture()
+  if (!git) return t.skip('Git unavailable')
+  t.after(() => git.cleanup())
+  if (!git.git.supported) return t.skip('Git 2.30+ required')
+  const { home, nvm, local, tool } = await fixture(t)
+  await symlink(process.execPath, join(nvm, 'node'))
+  await symlink(git.git.path, join(local, 'git'))
+  await tool(nvm, 'copilot', 'echo 1.2.3')
+  await tool(local, 'copilot', 'echo called > "$HOME/fallback"\nif [ "$1" = --version ]; then echo 1.0.0; else echo "--session-id --name"; fi')
+  // Simulate an nvm upgrade between the worker's Git and CLI lookups.
+  await tool(home, 'git', [
+    'dir=${0%/*}',
+    'case "$*" in *"HEAD^{commit}"*) /bin/mv "$dir/.nvm" "$dir/removed" || exit 1 ;; esac',
+    'exec "$dir/.local/bin/git" "$@"',
+  ].join('\n'))
+  const client = bundledClient(home, nvm, git.repo('project'))
+  t.after(() => client.close())
+  await assert.rejects(client.call({ op: 'fan-out-base', session: {
+    cli: 'copilot', id: null, title: null, preset: 'default', launch: DEFAULT_SESSION_LAUNCH_CONFIG, resumeMode: 'new',
+  } }), (error: Error) => error.message.includes(nvm) && /missing.*reset/.test(error.message))
+  await assert.rejects(readFile(join(home, 'fallback')), { code: 'ENOENT' })
+})
+
 test('a bundled worker sees a live upgrade and cannot fall back to the old CLI when the selected directory disappears', linux, async t => {
   const { home, nvm: base, local, tool } = await fixture(t)
   // A valid path can exceed the worker's 2048-character error limit. Keep the full path and recovery steps.
@@ -66,18 +103,11 @@ test('a bundled worker sees a live upgrade and cannot fall back to the old CLI w
   await tool(nvm, 'codex', 'echo 0.2.0')
   await tool(local, 'codex', 'echo 0.1.0')
   await tool(local, 'copilot', 'echo 1.0.0')
-  class LinuxClient extends WslClient {
-    protected override async prepareWorker() {
-      const bundle = await readFile(new URL('./wsl-worker.bundle.mjs', import.meta.url))
-      const { args } = this.workerLaunch(bundle.length)
-      return { bundle, spawnWorker: () => spawn('/bin/sh', args.slice(6), { cwd: '/', env: { HOME: home } }) }
-    }
-  }
   const target = { ...distro, root: join(home, 'project') }
   await mkdir(target.root)
   await writeFile(join(target.root, 'note.txt'), 'Hello')
   const poll = { op: 'read', path: 'note.txt', known: null, poll: true } as const
-  const client = new LinuxClient('0123456789abcdef', target, { toolSelection: new WslToolSelection([home, nvm]) })
+  const client = bundledClient(home, nvm, target.root)
   t.after(() => client.close())
   await client.open()
   const versions = new WslCliVersions(() => {})

@@ -930,7 +930,7 @@ button:disabled {
   box-shadow: 0 20px 70px rgb(0 0 0 / 55%);
 }
 
-.input-dialog:has(.wsl-picker) {
+.input-dialog:has(.wsl-picker, .wsl-fan-out-preview) {
   width: min(540px, 100%);
   max-height: calc(100vh - 32px);
   overflow: auto;
@@ -956,7 +956,7 @@ button:disabled {
 .wsl-failure { display: flex; gap: 12px; align-items: baseline; margin-top: 10px; }
 .wsl-failure .input-dialog-error { margin: 0; }
 .wsl-failure button { flex: none; padding: 6px 12px; }
-.input-dialog:has(.wsl-picker) .input-dialog-error { overflow-wrap: anywhere; line-height: 1.45; }
+.input-dialog:has(.wsl-picker, .wsl-fan-out-preview) .input-dialog-error { overflow-wrap: anywhere; line-height: 1.45; }
 .wsl-path { display: flex; gap: 6px; }
 .wsl-path input { min-width: 0; font-family: var(--font-mono, monospace); }
 .wsl-path button { display: flex; align-items: center; padding: 0 9px; }
@@ -3153,3 +3153,11 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .skill-pack-files { max-height: 42vh; overflow: auto; padding: 0 12px; background: #10141b; border-radius: 6px; }
 .skill-pack-files section:first-child { margin-top: 0; border: none; }
 .skill-pack-files pre { white-space: pre-wrap; user-select: text; }
+.fan-out-notice:has(.wsl-fan-out-report) { left: auto; right: 16px; top: 56px; bottom: auto; transform: none; max-width: min(570px, 85vw); align-items: flex-start; }
+.wsl-fan-out-preview, .wsl-fan-out-report { overflow-wrap: anywhere; overflow-y: auto; user-select: text; }
+.wsl-fan-out-report summary { cursor: pointer; padding-block: 4px; }
+.wsl-fan-out-preview { max-height: 18vh; white-space: pre-wrap; }
+.wsl-fan-out-report { max-height: 44vh; min-width: 0; }
+.wsl-fan-out-report ol { padding-inline-start: 22px; }
+.wsl-fan-out-report li { margin-block: 6px; }
+.wsl-fan-out-report code { color: #b6c9ed; }
