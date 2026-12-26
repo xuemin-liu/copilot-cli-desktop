@@ -45,7 +45,7 @@ test('a running list is diagnostic only, including when the distro stops immedia
     async () => assert.fail('identity first')), /missing or replaced/)
 })
 
-test('a WSL workspace is distinct by registration and case. Local profiles and portable exports remain local', async t => {
+test('portable WSL workspaces are distinct by registration and case and separate from local projects', async t => {
   // The migration reader checks every parent directory. macOS normally aliases /var to /private/var.
   const dir = await mkdtemp(join(await realpath(tmpdir()), 'desktop-wsl-config-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
@@ -72,6 +72,7 @@ test('a WSL workspace is distinct by registration and case. Local profiles and p
   assert.equal(saved.config.profiles.find(p => p.id === local.id)?.path, dir)
   const portable = JSON.parse((await portableDesktop(file)).toString())
   assert.deepEqual(portable.profiles.map((p: { path: string }) => p.path), [dir])
+  assert.deepEqual(portable.wslProfiles.map((p: { wsl: WslLocation }) => p.wsl), config.profiles.flatMap(p => p.wsl ? [p.wsl] : []))
   // Releases with local-only normalization skip non-string paths. Their profile count guard must stop any write.
   const legacy = { ...config, profiles: config.profiles.filter(p => typeof p.path === 'string') }
   assert.ok(workspaceConfigProblem(config, legacy))

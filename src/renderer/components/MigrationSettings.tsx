@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import type { JSX } from 'react'
-import { DEFAULT_MIGRATION_CATEGORIES, MIGRATION_CATEGORIES, type MigrationBackup, type MigrationCategory, type MigrationInventory, type MigrationOutcome, type MigrationPreview, type MigrationProgress, type MigrationRecoveryJournal, type MigrationResult } from '../../main/migration-types.js'
+import { DEFAULT_MIGRATION_CATEGORIES, MIGRATION_CATEGORIES, type MigrationBackup, type MigrationCategory, type MigrationInventory, type MigrationOutcome, type MigrationPreview, type MigrationProgress, type MigrationRecoveryJournal, type MigrationResult, type WslRepair } from '../../main/migration-types.js'
 import type { CopilotDesktopSettingsBridge, DesktopSettingsSnapshot } from '../global.js'
+import { trimLinuxPath, type WslDistribution, type WslLocation } from '../../main/wsl-location.js'
+import { initialTarget, readyTarget, WslDestination, WslPreferences, WslRepairReview, WslSource } from './MigrationWsl.js'
 
 const LABELS: Record<MigrationCategory, string> = {
   settings: 'CLI settings', knowledge: 'Personal instructions', skills: 'Skills and agents', desktop: 'Desktop preferences and workspaces',
@@ -11,7 +13,9 @@ const BACKUP_LABELS: Record<MigrationBackup['status'], string> = {
   complete: 'Completed import backup', 'rolled-back': 'Rolled-back import backup', dismissed: 'Dismissed recovery backup',
   'usage-snapshot': 'Pre-merge usage snapshot', incomplete: 'Incomplete backup preparation', empty: 'Empty backup folder — cleanup can be retried',
 }
-export function MigrationSettings({ onSaved }: { onSaved: (snapshot: DesktopSettingsSnapshot) => void }): JSX.Element {
+export function MigrationSettings({ onSaved, profiles, readOnly }: {
+  onSaved: (snapshot: DesktopSettingsSnapshot) => void; profiles: DesktopSettingsSnapshot['profiles']; readOnly: boolean
+}): JSX.Element {
   const bridge = window.copilotDesktopSettings
   const [categories, setCategories] = useState<MigrationCategory[]>([...DEFAULT_MIGRATION_CATEGORIES])
   const [projectIds, setProjectIds] = useState<string[]>([])
@@ -19,6 +23,11 @@ export function MigrationSettings({ onSaved }: { onSaved: (snapshot: DesktopSett
   const [inventoryKey, setInventoryKey] = useState('')
   const [archive, setArchive] = useState<Awaited<ReturnType<CopilotDesktopSettingsBridge['migrationOpen']>>>(null)
   const [mappings, setMappings] = useState<Record<string, string>>({})
+  const [linux, setLinux] = useState<Record<string, WslLocation>>({})
+  const [distributions, setDistributions] = useState<WslDistribution[]>([])
+  const [repair, setRepair] = useState<WslRepair | null>(null)
+  const [repairPreview, setRepairPreview] = useState<MigrationPreview | null>(null)
+  const [repaired, setRepaired] = useState<MigrationResult | null>(null)
   const [preview, setPreview] = useState<MigrationPreview | null>(null)
   const [replace, setReplace] = useState<string[]>([])
   const [permissions, setPermissions] = useState(false)
@@ -94,6 +103,32 @@ export function MigrationSettings({ onSaved }: { onSaved: (snapshot: DesktopSett
     finally { setBusy(false) }
   }
   const toggle = <T,>(items: T[], item: T): T[] => items.includes(item) ? items.filter((value) => value !== item) : [...items, item]
+  const wslMappings = categories.includes('desktop') ? Object.entries(linux).map(([id, value]) => ({
+    id, target: { ...value, root: trimLinuxPath(value.root) },
+  })) : []
+  const refresh = (): void => {
+    setReviewed(false); setRepairPreview(null); setDistributions([])
+    void run(async () => { setDistributions(await bridge.migrationWslDistributions()) })
+  }
+  const selectLinux = (id: string, target?: WslLocation): void => {
+    const next = { ...linux }
+    if (target) next[id] = target
+    else delete next[id]
+    setLinux(next); setReviewed(false); setPreview(null)
+  }
+  const repairable = profiles.flatMap(p => p.wsl ? [{ id: p.id, name: p.name, wsl: p.wsl }] : [])
+  const selectedCount = preview?.changes.filter(change => change.action === 'import').length ?? 0
+  useEffect(() => {
+    if (!repair) return
+    const current = profiles.find(profile => profile.id === repair.id)?.wsl
+    if (!current || current.name !== repair.source.name || current.guid !== repair.source.guid || current.root !== repair.source.root) {
+      setRepair(null); setRepairPreview(null)
+    }
+  }, [profiles, repair])
+  const feedback = <>
+    {busy && <p role="status">{progress?.phase ?? 'Working…'}{progress && progress.total > 0 ? ` ${progress.completed}/${progress.total}` : ''} <button onClick={() => void bridge.migrationCancel()}>Cancel</button></p>}
+    {message && <p role="status" className="settings-warning">{message}</p>}
+  </>
   return <section aria-labelledby="migration-title">
     <h2 id="migration-title">Migration</h2>
     {recoveryIssues.length > 0 && <div className="settings-warning" role="alert">
@@ -130,6 +165,41 @@ export function MigrationSettings({ onSaved }: { onSaved: (snapshot: DesktopSett
       </div>)}
     </details>
     {statusWarnings.length > 0 && <ul role="status" className="settings-warning">{statusWarnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>}
+    {!!repairable.length && <div className="settings-card migration-wsl">
+      <h3>Repair WSL workspace</h3>
+      <p>Use this after moving a project or reinstalling a distribution. Close running sessions and terminals, close this workspace’s tools, and stop the background controller first.</p>
+      {repairable.filter(p => !repair || p.id === repair.id).map(p => <div className="settings-card" key={p.id}>
+        <WslSource name={p.name} wsl={repair?.source ?? p.wsl} />
+        {!repair ? <button disabled={busy || readOnly} onClick={() => {
+          setRepaired(null); setPreview(null); setRepair({ id: p.id, source: p.wsl, target: initialTarget(p.wsl) }); refresh()
+        }}>Repair WSL workspace…</button> : <>
+          <WslDestination source={repair.source} target={repair.target} distributions={distributions} disabled={busy || readOnly}
+            change={target => { setRepair({ ...repair, target }); setRepairPreview(null) }} refresh={refresh} />
+          {repairPreview && <WslRepairReview preview={repairPreview} />}
+          <div className="settings-actions">
+            <button disabled={busy || readOnly || !readyTarget(repair.target, distributions)} onClick={() => void run(async () => {
+              setRepairPreview(null)
+              setRepairPreview(await bridge.migrationPreviewRepair({ ...repair, target: { ...repair.target, root: trimLinuxPath(repair.target.root) } }))
+            })}>Review repair</button>
+            {repairPreview?.changes[0]?.action === 'import' && <button disabled={busy || readOnly} onClick={() => void run(async () => {
+              setRepairPreview(null)
+              setRepaired(await bridge.migrationApplyRepair(repairPreview.id))
+              setRepair(null); setInventory(null); onSaved(await bridge.get())
+            })}>Confirm repair</button>}
+            <button disabled={busy} onClick={() => {
+              setRepair(null); setRepairPreview(null); setMessage('')
+              void bridge.migrationCancel()
+            }}>Cancel repair</button>
+          </div>
+        </>}
+      </div>)}
+      {repair && feedback}
+      {repaired && <div role="status"><p>Workspace repaired. Start a session when you are ready.</p>
+        <p className="profile-path">Recovery backup: {repaired.backup}</p>
+        {repaired.warnings.map(warning => <p key={warning}>{warning}</p>)}
+      </div>}
+    </div>}
+    {!repair && <>
     <p>Move your Copilot setup to another Windows computer using one ZIP file. Choose what to include, then review the destination changes before importing.</p>
     <p className="settings-disclaimer">Export saves a snapshot of your saved settings and files while sessions keep running. Before importing, close Desktop and external Copilot sessions and stop the background controller with <code>copilot-desktop stop</code>. Sign in and reconnect credentials on the new computer. Archives may contain private instructions and scripts. Closing Settings cancels migration; reopen Settings to see the import outcome, including rollback or skipped usage.</p>
     <fieldset disabled={busy} className="settings-card">
@@ -139,7 +209,8 @@ export function MigrationSettings({ onSaved }: { onSaved: (snapshot: DesktopSett
           <input type="checkbox" checked={categories.includes(category)} onChange={() => { setCategories(toggle(categories, category)); setReviewed(false) }} />{LABELS[category]}
         </label>)}
       </div>
-      <p>Conversation history: unavailable until CLI restore compatibility is verified. Account-level knowledge, passwords, and saved directory approvals are excluded.</p>
+      <p>Conversation history, account-level knowledge, passwords and saved directory approvals are excluded.</p>
+      <p>Desktop includes WSL profile names, distribution registrations, Linux paths and launch preferences. Linux repositories, home files, credentials, trust, worktrees, automation, sessions and running processes stay on the source computer.</p>
     </fieldset>
     <div className="settings-card">
       <h3>Export from this computer</h3>
@@ -148,6 +219,9 @@ export function MigrationSettings({ onSaved }: { onSaved: (snapshot: DesktopSett
         <button disabled={busy || !inventory || inventoryKey !== key} onClick={() => void run(async () => { if (await bridge.migrationExport({ categories, projectIds })) setMessage('Archive exported and shown in its folder.') })}>Export ZIP…</button>
       </div>
       {inventory && <>
+        {categories.includes('desktop') && inventory.wslProfiles.map(profile => <div key={profile.id} className="settings-card migration-wsl">
+          <WslSource {...profile} /><WslPreferences profile={profile} />
+        </div>)}
         {categories.includes('projects') && <fieldset disabled={busy}>
           <legend>Repositories to include</legend>
           {inventory.projects.length === 0 && <p>Add a workspace in the main window to export its project instructions.</p>}
@@ -163,8 +237,9 @@ export function MigrationSettings({ onSaved }: { onSaved: (snapshot: DesktopSett
     <div className="settings-card">
       <h3>Import on this computer</h3>
       <button disabled={busy} onClick={() => void run(async () => {
+        setReviewed(false); setPreview(null)
         const opened = await bridge.migrationOpen()
-        if (opened) { setArchive(opened); setMappings({}); setPreview(null); setReplace([]); setReviewed(false); setResult(null) }
+        if (opened) { setArchive(opened); setMappings({}); setLinux({}); setReplace([]); setPermissions(false); setResult(null) }
       })}>Choose archive…</button>
       {archive && <>
         <h4>Workspace folders</h4>
@@ -174,20 +249,46 @@ export function MigrationSettings({ onSaved }: { onSaved: (snapshot: DesktopSett
           <button disabled={busy} onClick={() => void run(async () => { const path = await bridge.migrationMap(project.id); if (path) { setMappings({ ...mappings, [project.id]: path }); setReviewed(false) } })}>Choose destination folder…</button>
           <p className="profile-path">{mappings[project.id] ?? 'Unmapped — skipped'}</p>
         </div>)}
+        {categories.includes('desktop') && !!archive.wslProfiles.length && <>
+          <h4>WSL profiles</h4>
+          <p>Map a profile to a folder you trust. Unmapped profiles and existing WSL workspaces are skipped. No sessions will start.</p>
+          {archive.wslProfiles.map(profile => {
+            const destination = linux[profile.id]
+            const change = reviewed && preview?.changes.find(c => c.wsl?.sourceId === profile.id)
+            return <div className="settings-card migration-wsl" key={profile.id}>
+              <WslSource {...profile} /><WslPreferences profile={profile} />
+              {destination ? <>
+                <WslDestination source={profile.wsl} target={destination} distributions={distributions} disabled={busy}
+                  change={target => selectLinux(profile.id, target)} refresh={refresh} />
+                <button disabled={busy} onClick={() => selectLinux(profile.id)}>Skip this profile</button>
+              </> : <button disabled={busy} onClick={() => { selectLinux(profile.id, initialTarget(profile.wsl)); refresh() }}>Map WSL profile…</button>}
+              {change && <div className="wsl-verification" role="status">
+                <strong>{change.status === 'Add' ? 'Verified · Add workspace' : 'Skip workspace'}</strong>
+                {destination && <p className="profile-path">{change.path}</p>}
+                <p>{change.detail}</p>
+                {change.wsl?.preferences && <WslPreferences profile={change.wsl.preferences} />}
+              </div>}
+            </div>
+          })}
+        </>}
         <label className="settings-checkbox"><input disabled={busy} type="checkbox" checked={permissions} onChange={(event) => { setPermissions(event.target.checked); setReviewed(false) }} />Include imported permission settings and workspace autopilot/remote choices</label>
         <div className="settings-actions">
-          <button disabled={busy} onClick={() => void run(async () => { setPreview(await bridge.migrationPreview({ categories, replace, allowPermissions: permissions })); setReviewed(true) })}>Review import changes</button>
-          <button disabled={busy || !preview || !reviewed || !!result} onClick={() => void run(async () => {
+          <button disabled={busy || wslMappings.some(m => !readyTarget(m.target, distributions))} onClick={() => void run(async () => {
+            setReviewed(false); setPreview(null)
+            setPreview(await bridge.migrationPreview({ categories, replace, allowPermissions: permissions, wslMappings })); setReviewed(true)
+          })}>Review import changes</button>
+          <button disabled={busy || readOnly || !preview || !reviewed || !!result} onClick={() => void run(async () => {
             if (!preview) return
             setReviewed(false)
             setResult(await bridge.migrationApply(preview.id))
+            setInventory(null)
             onSaved(await bridge.get())
           })}>Import selected</button>
         </div>
         {preview && <>
-          <p>{preview.changes.filter((change) => change.action === 'import').length} changes selected. {!reviewed && 'Choices changed: review again before importing.'}</p>
-          <div style={{ maxHeight: 420, overflow: 'auto' }}>
-            {preview.changes.map((change) => <div className="settings-card" key={change.id}>
+          <p>{selectedCount} {selectedCount === 1 ? 'change' : 'changes'} selected. {reviewed && preview.changes.some(c => c.wsl) && 'Review each WSL destination above.'} {!reviewed && !result && 'Choices changed. Review again before importing.'}</p>
+          <div style={{ maxHeight: 420, overflow: 'auto', overflowWrap: 'anywhere' }}>
+            {preview.changes.filter(change => !change.wsl).map((change) => <div className="settings-card" key={change.id}>
               <strong>{change.status} · {change.action === 'import' ? 'Import' : 'Keep / skip'}</strong>
               <p className="profile-path">{change.path}</p>
               {change.detail && <p>{change.detail}</p>}
@@ -198,9 +299,9 @@ export function MigrationSettings({ onSaved }: { onSaved: (snapshot: DesktopSett
         </>}
       </>}
     </div>
-    {busy && <p role="status">{progress?.phase ?? 'Working…'}{progress && progress.total > 0 ? ` ${progress.completed}/${progress.total}` : ''} <button onClick={() => void bridge.migrationCancel()}>Cancel</button></p>}
-    {message && <p role="status" className="settings-warning">{message}</p>}
-    {lastImport && !result && <div className="settings-card" role="status">
+    {feedback}
+    </>}
+    {!repair && lastImport && !result && <div className="settings-card" role="status">
       <h3>Last import: {lastImport.status}</h3><p>{lastImport.message}</p>
       {lastImport.result && <>
         <p>{lastImport.result.imported} file changes applied · {lastImport.result.skipped} items kept or skipped.</p>
@@ -208,7 +309,7 @@ export function MigrationSettings({ onSaved }: { onSaved: (snapshot: DesktopSett
         <ul>{lastImport.result.warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul>
       </>}
     </div>}
-    {result && <div className="settings-card" role="status">
+    {!repair && result && <div className="settings-card" role="status">
       <h3>Import completed</h3>
       <p>{result.imported} file changes applied · {result.skipped} items kept or skipped.</p>
       {result.backup && <p className="profile-path">Recovery backups: {result.backup}</p>}

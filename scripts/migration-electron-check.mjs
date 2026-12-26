@@ -16,12 +16,15 @@ if (!process.versions.electron) {
   try {
     const electron = (await import('electron')).default
     const env = { ...process.env, MIGRATION_CHECK_ROOT: root, MIGRATION_CHECK_OUTPUT: output, COPILOT_HOME: join(root, 'copilot'), COPILOT_DESKTOP_CLI_HOME: join(root, 'controller'), COPILOT_OFFLINE: 'true' }
+    // Opt in with a test distribution name. The standard release check needs no WSL installation.
+    env.MIGRATION_CHECK_WSL = process.argv[2] ?? ''
     delete env.ELECTRON_RUN_AS_NODE
     const child = spawn(electron, [fileURLToPath(import.meta.url), '--disable-gpu'], { env, stdio: ['ignore', 'inherit', 'pipe'], windowsHide: true })
     let stderr = ''
     child.stderr.on('data', (chunk) => { stderr += chunk.toString(); process.stderr.write(chunk) })
     const code = await new Promise((ok, fail) => { child.on('error', fail); child.on('exit', ok) })
     assert.equal(code, 0)
+    if (env.MIGRATION_CHECK_WSL) assert.doesNotMatch(stderr, /Error occurred in handler for 'desktop:(sidebar-view-changed|tools-state)'/)
     assert.ok(!stderr.includes("Error occurred in handler for 'desktop-settings:migration-"), 'closing Settings must not log an expected migration handler error')
     assert.equal(JSON.parse(await readFile(join(output, 'result.json'), 'utf8')).passed, true)
   } finally { await rm(root, { recursive: true, force: true }) }
@@ -69,7 +72,8 @@ async function runElectronCheck() {
   await writeFile(join(corruptJournal, 'journal.json'), '{damaged fixture')
   await import('../dist/src/main/main.js')
   console.log('[migration-check] Application loaded; waiting for Settings.')
-  const timeout = setTimeout(() => { console.error('Migration UI check timed out'); app.exit(1) }, 90_000)
+  // The opt-in run starts a fresh Linux worker for each verification, including every commit recheck.
+  const timeout = setTimeout(() => { console.error('Migration UI check timed out'); app.exit(1) }, process.env.MIGRATION_CHECK_WSL ? 360_000 : 90_000)
   async function waitFor(fn, description = 'UI condition') {
     for (let i = 0; i < 200; i++) { const value = await fn(); if (value) return value; await new Promise((ok) => setTimeout(ok, 100)) }
     throw new Error(`${description} not reached`)
@@ -184,6 +188,10 @@ async function runElectronCheck() {
     await click('Import selected')
     await waitFor(() => evaluate(`document.body.textContent.includes('Import completed')`))
     assert.equal(JSON.parse(await readFile(join(root, 'copilot', 'settings.json'), 'utf8')).model, 'migration-model')
+    if (process.env.MIGRATION_CHECK_WSL) {
+      const { checkWslMigration } = await import('./migration-wsl-check.mjs')
+      await checkWslMigration(process.env.MIGRATION_CHECK_WSL, { root, output, settings, dialog, click, evaluate, waitFor })
+    }
     const { UsageService } = await import('../dist/src/main/usage-service.js')
     const originalExport = UsageService.prototype.exportTo
     let releaseSnapshot, snapshotStarted

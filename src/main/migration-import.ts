@@ -1,4 +1,4 @@
-import { ACCESS_FIELDS, WORKSPACE_FIELDS, changedWorkspaceFields } from './workspace-defaults.js'
+import { ACCESS_FIELDS, WORKSPACE_FIELDS, changedWorkspaceFields, launchSettings } from './workspace-defaults.js'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { lstat, mkdir, open, readdir, rename, rm } from 'node:fs/promises'
@@ -9,10 +9,20 @@ import { normalizeSessionLaunchConfig } from './session-launch.js'
 import { normalizeOtherCliConfig, otherCliModelsOnly } from './agent-cli-settings.js'
 import { assertNoLinks, digest, executableSetting, isCliSettingsPath, isToolConfigPath, isToolJsonPath, jsonBytes, jsonObject, migrationAssetGroup, optionalRead, permissionSetting, portableSettings, PROJECT_FILES, safeRelative, sanitize, transformToolJson } from './migration-inventory.js'
 import type { MigrationArchive } from './migration-archive.js'
+import { verifyDestination, wslDestinations, wslLabel, wslSources, type VerifyWslProfile, type RecheckWslProfile } from './migration-wsl.js'
+import { isWslShare, wslKey, type WslLocation } from './wsl-location.js'
 import type { MigrationChange, MigrationChoices, MigrationPreview, MigrationRecoveryJournal, MigrationResult, MigrationRoots } from './migration-types.js'
 
 interface Write { target: string; before: string | null; data: Buffer | null }
-export interface ImportPlan { preview: MigrationPreview; writes: Write[]; fingerprints: Map<string, string | null>; directoryFingerprints: Map<string, string>; usage: Buffer | null }
+export interface ImportPlan {
+  preview: MigrationPreview
+  writes: Write[]
+  fingerprints: Map<string, string | null>
+  directoryFingerprints: Map<string, string>
+  usage: Buffer | null
+  wslChecks?: RecheckWslProfile[]
+  repairId?: string
+}
 const fingerprint = async (path: string): Promise<string | null> => { const bytes = await optionalRead(path); return bytes === null ? null : digest(bytes) }
 function within(root: string, target: string): boolean { const rel = relative(resolve(root), resolve(target)); return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel) }
 export function routeEntry(path: string, category: string, roots: MigrationRoots, mappings: Record<string, string>): string | null {
@@ -73,9 +83,12 @@ function mapStructuredPaths(value: unknown, archive: MigrationArchive, mappings:
   return value
 }
 
-export async function planMigrationImport(archive: MigrationArchive, roots: MigrationRoots, mappings: Record<string, string>, choices: MigrationChoices, signal?: AbortSignal): Promise<ImportPlan> {
+export async function planMigrationImport(archive: MigrationArchive, roots: MigrationRoots, mappings: Record<string, string>, choices: MigrationChoices,
+  signal: AbortSignal = new AbortController().signal, verifyWsl?: VerifyWslProfile): Promise<ImportPlan> {
   const plan: ImportPlan = { preview: { id: randomUUID(), changes: [], projects: archive.manifest.projects, mappings: { ...mappings }, warnings: [...archive.manifest.warnings] }, writes: [], fingerprints: new Map(), directoryFingerprints: new Map(), usage: null }
   const selected = new Set(choices.categories), replace = new Set(choices.replace)
+  const sources = wslSources(archive.files, archive.manifest.projects)
+  const destinations = wslDestinations(sources, selected.has('desktop') ? choices.wslMappings : undefined)
   const groups = new Set<string>()
   const groupRoots = new Set<string>()
   const targets = new Set<string>()
@@ -86,7 +99,7 @@ export async function planMigrationImport(archive: MigrationArchive, roots: Migr
     return action === 'import'
   }
   for (const [id, root] of Object.entries(mappings)) {
-    if (!archive.manifest.projects.some((p) => p.id === id) || !isAbsolute(root) || !(await lstat(root)).isDirectory()) throw new Error('Choose an existing destination workspace folder')
+    if (!archive.manifest.projects.some((p) => p.id === id) || !isAbsolute(root) || isWslShare(root) || !(await lstat(root)).isDirectory()) throw new Error('Choose an existing destination workspace folder')
     await assertNoLinks(root)
   }
   for (const file of archive.files) {
@@ -158,6 +171,22 @@ export async function planMigrationImport(archive: MigrationArchive, roots: Migr
       if (merged.provider.type !== 'github' && !merged.provider.baseUrl) plan.preview.warnings.push('Configure a provider base URL on this computer before starting a custom-provider session.')
       // Shortcuts and OS integration stay on this computer's existing setting.
       const profiles = Array.isArray(current.profiles) ? [...current.profiles] : []
+      const importProfile = (id: string, profile: Record<string, unknown>, location: { path: string; general: unknown; wsl?: never } | { path: null; wsl: WslLocation; manualSessionStart: true }) => {
+        const launch = normalizeSessionLaunchConfig(profile.launch)
+        if (location.wsl) launch.worktree = false
+        if (!choices.allowPermissions) { launch.mode = 'interactive'; launch.remoteControl = 'inherit'; launch.remoteExport = 'inherit' }
+        // Other CLIs' models always come across; their approval and sandbox choices only with the permission opt-in.
+        const otherCli = normalizeOtherCliConfig(profile.otherCli)
+        const next = normalizeDesktopConfig({ profiles: [{ id, name: profile.name, ...location, permissionPreset: choices.allowPermissions ? profile.permissionPreset : 'default', defaultResumeMode: 'new', launch,
+          otherCli: choices.allowPermissions ? otherCli : otherCliModelsOnly(otherCli), tabs: [] }] }).profiles[0]!
+        // Portable profiles carry effective values only. A withheld permission must
+        // remain withheld even after the destination changes its Desktop defaults.
+        const differences = changedWorkspaceFields(next, current.workspaceDefaults)
+        next.overriddenFields = WORKSPACE_FIELDS.filter(field => differences.includes(field)
+          || field === 'defaultResumeMode' || (field === 'launch.worktree' && !!location.wsl) || (!choices.allowPermissions && ACCESS_FIELDS.includes(field))
+          || (field === 'otherCli.codex.approval' && next.otherCli?.codex?.approval === 'allow-all' && differences.includes('otherCli.codex.sandbox')))
+        return next
+      }
       if (Array.isArray(rawIncoming.profiles)) for (const value of rawIncoming.profiles) {
         if (!value || typeof value !== 'object') continue
         const profile = value as Record<string, unknown>
@@ -167,28 +196,43 @@ export async function planMigrationImport(archive: MigrationArchive, roots: Migr
         // The folder finds the profile; a profile whose folder was repaired keeps the id it was created with.
         const index = profiles.findIndex((candidate) => profilePathKey(candidate.wsl ?? candidate.path) === profilePathKey(mapped))
         const id = index < 0 ? newWorkspaceProfileId(mapped, new Set(profiles.map((candidate) => candidate.id))) : profiles[index]!.id
-        const launch = normalizeSessionLaunchConfig(profile.launch)
-        if (!choices.allowPermissions) { launch.mode = 'interactive'; launch.remoteControl = 'inherit'; launch.remoteExport = 'inherit' }
-        // Other CLIs' models always come across; their approval and sandbox choices only with the permission opt-in.
-        const otherCli = normalizeOtherCliConfig(profile.otherCli)
-        const next = normalizeDesktopConfig({ profiles: [{ id, name: profile.name, path: mapped,permissionPreset: choices.allowPermissions ? profile.permissionPreset : 'default', defaultResumeMode: 'new', launch,
-          otherCli: choices.allowPermissions ? otherCli : otherCliModelsOnly(otherCli), tabs: [], general: profile.general }] }).profiles[0]!
-        // Portable profiles carry effective values only. A withheld permission must
-        // remain withheld even after the destination changes its Desktop defaults.
-        const differences = changedWorkspaceFields(next, current.workspaceDefaults)
-        next.overriddenFields = WORKSPACE_FIELDS.filter(field => differences.includes(field)
-          || field === 'defaultResumeMode' || (!choices.allowPermissions && ACCESS_FIELDS.includes(field))
-          || (field === 'otherCli.codex.approval' && next.otherCli?.codex?.approval === 'allow-all' && differences.includes('otherCli.codex.sandbox')))
+        const next = importProfile(id, profile, { path: mapped, general: profile.general })
         if (addChange(`${file.path}#profile:${project!.id}`, mapped, 'desktop', index < 0 ? null : jsonBytes(profiles[index]), jsonBytes(next), `Incoming profile: ${JSON.stringify(next)}. History is unavailable; tabs are not restored.`, true)) {
           if (index < 0) { if (profiles.length >= MAX_PROFILES) throw new Error('Destination already has 20 workspace profiles'); profiles.push(next) } else profiles[index] = next
         }
+      }
+      for (const source of sources) {
+        const id = `${file.path}#wsl:${source.id}`, destination = destinations.get(source.id)
+        const path = destination ? wslLabel(destination) : wslLabel(source.wsl)
+        const existing = destination && profiles.find(p => p.wsl && wslKey(p.wsl) === wslKey(destination))
+        if (!destination || existing) {
+          plan.preview.changes.push({ id, path, category: 'desktop', status: 'Skipped', action: 'keep', wsl: { sourceId: source.id },
+            detail: existing ? `Kept existing workspace “${existing.name}” and all its settings and tabs. Choose another folder to import “${source.name}”.` : `No destination chosen for “${source.name}”.` })
+          continue
+        }
+        if (profiles.length >= MAX_PROFILES) throw new Error('Destination already has 20 workspace profiles. Skip a profile or remove an unused workspace first.')
+        const { detail } = await verifyDestination(plan, verifyWsl, destination, [], signal)
+        const profileId = newWorkspaceProfileId(destination, new Set(profiles.map(p => p.id)))
+        const next = importProfile(profileId, source, { path: null, wsl: destination, manualSessionStart: true })
+        const changed = source.wsl.guid !== destination.guid
+          ? source.wsl.name === destination.name ? 'Same name, different registration. ' : 'Different distribution. ' : ''
+        const access = choices.allowPermissions ? 'Use imported permission settings.' : 'Skip imported permissions, autopilot and remote settings.'
+        plan.preview.changes.push({ id, path, category: 'desktop', status: 'Add', action: 'import',
+          wsl: { sourceId: source.id, preferences: launchSettings(next) },
+          detail: `${changed}${detail} ${access} Start new sessions manually. No tabs or trust will transfer.` })
+        profiles.push(next)
       }
       merged.profiles = profiles
       // Normalize with the same parser as startup without introducing temporary source files.
       if (plan.preview.changes.slice(changeStart).some((change) => change.action === 'import')) {
         const normalized = normalizeDesktopConfig(merged)
         const data = jsonBytes(normalized)
-        if (!before || digest(before) !== digest(data)) plan.writes.push({ target, before: before === null ? null : digest(before), data })
+        if (!before || digest(before) !== digest(data)) {
+          const write = { target, before: before === null ? null : digest(before), data }
+          // Save verified destinations before any potentially lengthy project and asset writes.
+          if (plan.wslChecks) plan.writes.unshift(write)
+          else plan.writes.push(write)
+        }
       }
     } else if (isCliSettingsPath(file.path)) {
       const incoming = mapStructuredPaths(jsonObject(portableSettings(file.data, plan.preview.warnings, selected.has('tools'))), archive, mappings, plan.preview.warnings) as Record<string, unknown>
@@ -217,8 +261,8 @@ async function durableWrite(path: string, data: Buffer): Promise<void> {
   const handle = await open(path, 'r+')
   try { await handle.sync() } finally { await handle.close() }
 }
-async function rollback(directory: string, journal: Journal): Promise<void> {
-  for (let i = journal.writes.length - 1; i >= 0; i--) {
+async function rollback(directory: string, journal: Journal, attempted = journal.writes.length): Promise<void> {
+  for (let i = attempted - 1; i >= 0; i--) {
     const item = journal.writes[i]!
     if (!journal.roots.some((root) => within(root, item.target))) throw new Error('Recovery target outside migration roots')
     const current = await fingerprint(item.target)
@@ -291,7 +335,7 @@ export async function dismissMigrationJournal(desktopRoot: string, id: string, s
   if (await fingerprint(source) !== sha256) throw new Error('Recovery journal changed; use Retry recovery to refresh it before dismissing it')
   await rename(source, join(desktopRoot, 'migration-backups', id, `journal.dismissed-${randomUUID()}.json`))
 }
-export async function applyMigrationImport(plan: ImportPlan, roots: MigrationRoots, signal?: AbortSignal, progress?: (completed: number, total: number) => void): Promise<MigrationResult> {
+export async function applyMigrationImport(plan: ImportPlan, roots: MigrationRoots, signal: AbortSignal = new AbortController().signal, progress?: (completed: number, total: number) => void): Promise<MigrationResult> {
   for (const [path, hash] of plan.fingerprints) if (await fingerprint(path) !== hash) throw new Error('Destination changed; refresh the import preview')
   for (const [path, hash] of plan.directoryFingerprints) if (await directoryHash(path) !== hash) throw new Error('Destination assets changed; refresh the import preview')
   for (const item of plan.writes) if (await fingerprint(item.target) !== item.before) throw new Error('Destination changed; refresh the import preview')
@@ -311,20 +355,33 @@ export async function applyMigrationImport(plan: ImportPlan, roots: MigrationRoo
       }
     }
     await durableWrite(join(directory, 'journal.json'), jsonBytes(journal))
+    let attempted = 0
     try {
+      for (const check of plan.wslChecks ?? []) {
+        signal.throwIfAborted()
+        await check(signal)
+      }
+      // A notes file absent at preview has no write entry. It still must not follow the profile to a new address.
+      if (plan.repairId) for (const [path, hash] of plan.fingerprints) {
+        if (await fingerprint(path) !== hash) throw new Error('Destination changed during verification. Review the repair again.')
+      }
       for (let i = 0; i < plan.writes.length; i++) {
         signal?.throwIfAborted()
         const item = plan.writes[i]!
         if (await fingerprint(item.target) !== item.before) throw new Error('Destination changed during import')
+        signal.throwIfAborted()
+        attempted = i + 1
         if (item.data === null) await rm(item.target)
         else await durableWrite(item.target, item.data)
         if (await fingerprint(item.target) !== journal.writes[i]!.after) throw new Error('Import readback failed')
         progress?.(i + 1, plan.writes.length)
       }
+      signal.throwIfAborted()
       journal.status = 'complete'
       await durableWrite(join(directory, 'journal.json'), jsonBytes(journal))
     } catch (error) {
-      try { await rollback(directory, journal) }
+      // Verification or cancellation can fail before the first write. Never undo another writer's changes.
+      try { await rollback(directory, journal, attempted) }
       catch (recoveryError) {
         journal.status = 'needs-attention'; journal.error = String(recoveryError)
         await durableWrite(join(directory, 'journal.json'), jsonBytes(journal)).catch(() => {})

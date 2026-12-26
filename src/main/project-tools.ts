@@ -2714,6 +2714,26 @@ export class ProjectToolService {
     for (const child of this.splits.values()) ids.add(child.profileId)
     return [...ids]
   }
+
+  /** A terminal tab remembers a distribution name, which could now identify another Linux home. */
+  async assertClosedForRepair(profileId: string): Promise<void> {
+    if (this.profileRecoveryRequired) throw new Error('Recover the saved tool tabs before repairing a workspace.')
+    await this.writing
+    if (this.projectsWithTools().includes(profileId)) throw new Error('Close the workspace’s tools, including detached windows, before repairing it.')
+    // A terminal for another distro or file under a different root is filtered out at load. A move must not
+    // make it eligible again on the next launch. Inspect the saved state too, without rewriting it on preview.
+    const text = await readFile(this.file, 'utf8').catch(error => {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      return null
+    })
+    if (text === null) return
+    const saved = JSON.parse(text) as { projects: { profileId: string; tabs: { kind: string }[] }[] }
+    if (saved.projects.some(entry => entry?.profileId === profileId && Array.isArray(entry.tabs)
+      && entry.tabs.some(tab => tab?.kind === 'wsl' || tab?.kind === 'file'))) {
+      throw new Error('This workspace has saved terminals or files. Open and close its tools to refresh the saved state before repair.')
+    }
+  }
+
   async removeProject(id: string): Promise<void> {
     // Revoke pending starts before the first await; helper setup can complete during bridge shutdown.
     const terminalIds = [...(this.projects.get(id)?.tabs ?? []), ...[...this.splits.values()].filter(child => child.profileId === id).map(child => child.tab)].map(tab => tab.id)

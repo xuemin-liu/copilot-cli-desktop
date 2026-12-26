@@ -2016,7 +2016,7 @@ export function SettingsApp(): JSX.Element | null {
         onToggleCliUsage={(enabled) => updatePreference({ showCliUsage: enabled })}
       />
       {/* Migration moves a setup between Windows computers only. */}
-      {isWindows && <MigrationSettings onSaved={refresh} />}
+      {isWindows && <MigrationSettings onSaved={refresh} profiles={snapshot.profiles} readOnly={snapshot.settingsReadOnly} />}
 
       <CopilotResourcesSettings snapshot={snapshot} onSaved={refresh} notify={notify} />
 

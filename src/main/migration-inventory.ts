@@ -4,7 +4,7 @@ import { dirname, join, resolve } from 'node:path'
 import { parse, type ParseError } from 'jsonc-parser'
 import { readDesktopConfig } from './desktop-config.js'
 import { SENSITIVE_ENVIRONMENT_NAME } from './secure-credentials.js'
-import type { MigrationCategory, MigrationEntry, MigrationManifest, MigrationRoots } from './migration-types.js'
+import type { MigrationCategory, MigrationEntry, MigrationManifest, MigrationRoots, MigrationWslProfile } from './migration-types.js'
 
 export const MAX_MIGRATION_FILE = 64 * 1024 * 1024
 export const MAX_MIGRATION_BYTES = 256 * 1024 * 1024
@@ -107,10 +107,14 @@ export async function portableDesktop(path: string): Promise<Buffer> {
   await optionalRead(path) // Apply the same link, type and size checks as other sources.
   // Export the concrete launch values. Desktop defaults and override metadata stay on this machine.
   const config = await readDesktopConfig(path)
+  // Keep Linux roots out of projects and the legacy host profile list. Never serialize a session or a trust grant.
+  const wslProfiles = config.profiles.flatMap<MigrationWslProfile>(({ id, name, wsl, permissionPreset, launch, otherCli }) =>
+    wsl ? [{ id, name, wsl, permissionPreset, launch: { ...launch, worktree: false }, ...(otherCli ? { otherCli } : {}) }] : [])
   return jsonBytes({ closeBehavior: config.closeBehavior, trayEnabled: config.trayEnabled, notifications: config.notifications,
     automaticUpdateChecks: config.automaticUpdateChecks, globalShortcutEnabled: config.globalShortcutEnabled,
     worktreeTimeoutMinutes: config.worktreeTimeoutMinutes, worktreeCleanup: config.worktreeCleanup,
     provider: { type: config.provider.type, model: config.provider.model, offline: config.provider.offline },
+    ...(wslProfiles.length ? { wslProfiles } : {}),
     profiles: config.profiles.filter(p => !p.wsl).map(({ name, path: profilePath, permissionPreset, defaultResumeMode, launch, otherCli, tabs, general }) =>
       ({ name, path: profilePath, permissionPreset, defaultResumeMode, launch, ...(otherCli ? { otherCli } : {}), tabs, ...(general ? { general } : {}) })) })
 }
@@ -218,7 +222,11 @@ export async function collectMigration(roots: MigrationRoots, manifest: Migratio
     await collectPath(roots.agentSkills, 'agents-home/skills', 'skills')
   }
   if (categories.has('tools')) for (const path of ['mcp-config.json', 'lsp-config.json', 'hooks', 'extensions']) await collectPath(join(roots.copilot, path), `copilot/${path}`, 'tools')
-  if (categories.has('desktop')) add(fileEntry('desktop/preferences.json', 'desktop', await portableDesktop(join(roots.desktop, 'desktop.json'))))
+  if (categories.has('desktop')) {
+    const data = await portableDesktop(join(roots.desktop, 'desktop.json'))
+    if (jsonObject(data).wslProfiles) manifest.warnings.unshift('Includes WSL profiles. Older Desktop versions skip them. Linux repositories, home files, credentials, trust, automation, sessions, worktrees and live processes are excluded.')
+    add(fileEntry('desktop/preferences.json', 'desktop', data))
+  }
   if (categories.has('projects')) for (const project of manifest.projects) {
     for (const path of PROJECT_FILES) {
       if (path === '.github/hooks' && !categories.has('tools')) continue

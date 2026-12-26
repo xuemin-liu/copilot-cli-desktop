@@ -2032,6 +2032,37 @@ button:disabled {
   flex-wrap: wrap;
 }
 
+.migration-wsl {
+  overflow-wrap: anywhere;
+  scroll-margin-top: 105px;
+}
+.migration-wsl details { margin: 10px 0; }
+.migration-wsl > button + button { margin-left: 8px; }
+.wsl-preferences > div {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  padding: 4px 0;
+}
+.wsl-preferences dt { color: #aeb6c4; }
+.wsl-preferences dd { margin: 0; }
+.migration-wsl .settings-form-grid input, .migration-wsl .settings-form-grid select { min-width: 0; }
+.migration-wsl .wsl-verification {
+  border-left: 2px solid #647c99;
+  margin-top: 12px;
+  padding-left: 12px;
+}
+.migration-wsl .profile-path {
+  white-space: pre-wrap;
+  min-width: 0;
+}
+.migration-wsl .settings-form-grid {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+}
+@media (max-width: 680px) {
+  .migration-wsl .settings-form-grid { grid-template-columns: 1fr; }
+}
+
 .settings-warning {
   color: #d29922;
 }

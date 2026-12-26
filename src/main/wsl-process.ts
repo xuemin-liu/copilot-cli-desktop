@@ -33,21 +33,21 @@ export function registeredDistributions(list: Buffer, registry: string): WslDist
   })
 }
 
-export async function listWslDistributions(): Promise<WslDistribution[]> {
+export async function listWslDistributions(signal?: AbortSignal): Promise<WslDistribution[]> {
   if (process.platform !== 'win32') throw new Error('WSL workspaces require Windows.')
-  const options = { cwd: windowsSystemDirectory(), env: wslEnvironment(), timeout: 10_000, windowsHide: true }
+  const options = { cwd: windowsSystemDirectory(), env: wslEnvironment(), timeout: 10_000, windowsHide: true, ...(signal ? { signal } : {}) }
   const [list, registry] = await Promise.all([
     run(windowsSystemExecutable('wsl.exe'), ['--list', '--quiet'], { ...options, encoding: 'buffer' }),
     run(windowsSystemExecutable('reg.exe'), ['query', registrations, '/s', '/v', 'DistributionName'], options),
-  ]).catch(() => { throw new Error('Could not list WSL distributions. Check that WSL and a Linux distribution are installed for your account.') })
+  ]).catch(() => { signal?.throwIfAborted(); throw new Error('Could not list WSL distributions. Check that WSL and a Linux distribution are installed for your account.') })
   return registeredDistributions(list.stdout, registry.stdout)
 }
 
-export async function checkDistribution(target: WslDistribution): Promise<void> {
+export async function checkDistribution(target: WslDistribution, signal?: AbortSignal): Promise<void> {
   if (!validDistribution(target)) throw new Error('Invalid WSL distribution.')
-  const installed = await listWslDistributions()
+  const installed = await listWslDistributions(signal)
   if (!installed.some(d => d.name === target.name && d.guid === target.guid)) {
-    throw new Error('The saved WSL distribution is missing or was replaced. Use Add workspace > WSL to choose it again.')
+    throw new Error('The saved WSL distribution is missing or was replaced. Use Settings → Migration → Repair WSL workspace to choose its new location.')
   }
 }
 
@@ -88,7 +88,7 @@ const launch = `
 set -eu
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 unset WSLENV NODE_OPTIONS NODE_PATH
-cd -P "$1" && [ "$PWD" = "$1" ] || { echo 'WSL workspace folder is missing or changed. Restore it or open it again.' >&2; exit 1; }
+cd -P "$1" && [ "$PWD" = "$1" ] || { echo 'WSL workspace folder is missing or changed. Restore it or use Settings > Migration > Repair WSL workspace.' >&2; exit 1; }
 shift
 if [ "$1" = launch-id ]; then
   export COPILOT_DESKTOP_LAUNCH="$2:$$"

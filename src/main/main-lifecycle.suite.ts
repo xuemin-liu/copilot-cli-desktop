@@ -86,6 +86,8 @@ interface Harness {
   requestIn(tabId: string, name: string, ...args: unknown[]): Promise<any>
   configureMigration(busy: boolean, exclusive: boolean): void
   configureMigrationExport(service: MigrationService, path: string, senderDestroyed?: boolean): void
+  reloadMigration(config: DesktopConfig): void
+  assertWslRepairIdle(id: string): Promise<void>
   configureBrowserExportDialog(result: { canceled: boolean; filePath?: string }): void
   blockSpawnPlan(work: Promise<void>): void
   /** Report a change of a tab's activity line, as its session does when a tool starts or finishes. */
@@ -853,6 +855,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           windowFor: (tabId) => tabId ? sessionWindows.get(tabId) : mainWindow,
           requestIn: (tabId, name, ...args) => ipcMain.invoke(name, { senderFrame: { url: shellUrl() }, sender: sessionWindows.get(tabId).webContents }, ...args),
           configureMigration(busy, exclusive) { migrationService = { busy, exclusive }; },
+          reloadMigration(config) { const previous = desktopConfig; desktopConfig = config; reconcileMigratedWorkspaces(previous); syncWorkspaceState(); },
+          assertWslRepairIdle,
           configureMigrationExport(service, path, senderDestroyed = false) { migrationService = service; settingsSenderDestroyed = senderDestroyed; dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }); dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] }); },
           configureBrowserExportDialog(result) { dialog.showSaveDialog = async (owner) => { if (!owner || owner.isDestroyed()) throw new Error('Missing live export owner'); return result; }; },
           holdMaintenance(work) { usageService.noteSourceChanged ??= () => {}; holdCopilotCommand(work); },
@@ -4441,6 +4445,88 @@ test('read-only migration preserves pending sessions, typing and resize while im
   assert.ok(harness.spawns[0]!.written.includes('typing during inventory'))
   assert.deepEqual(harness.spawns[0]!.resized.at(-1), [91, 37])
   assert.equal(harness.spawns[0]!.stopped, false)
+}))
+
+test('WSL repair IPC replaces dormant tabs without launching, duplicating or resurrecting old sessions on save', migrationOnly, async () => fixture(async (h, directory) => {
+  const source = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }
+  const moved = { ...source, root: '/home/u/moved' }
+  const replacement = { ...moved, guid: '66666666-2222-3333-4444-555555555555' }
+  const profile = createWorkspaceProfile(source)
+  profile.tabs = [{ title: 'Saved', lastSessionId: SOURCE }, { title: 'Other CLI', cli: 'codex', lastSessionId: randomUUID() }]
+  const unrelated = createWorkspaceProfile({ ...source, root: '/home/u/other' })
+  unrelated.tabs = [{ title: 'Other', lastSessionId: null }]
+  const config = { ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile, unrelated], activeProfileId: profile.id }
+  const file = join(directory, 'desktop.json')
+  await writeFile(file, JSON.stringify(config))
+  h.configure(config, EMPTY_COPILOT_CAPABILITIES)
+  const requests: { op: string; session?: { requireStored?: boolean } }[] = []
+  h.stubWsl((_profileId, request) => { requests.push(request); throw new Error('Conversation unavailable') }, path => path)
+  await h.restoreSaved()
+  await h.flushConfig()
+  const service = new MigrationService({
+    roots: { copilot: directory, desktop: directory, agentSkills: join(directory, 'skills') },
+    appVersion: 'test', cliVersion: () => null, assertIdle: async () => h.checkMigrationIdle(), checkIdle: () => h.checkMigrationIdle(),
+    verifyWsl: async () => ({ identity: '1:2:3', git: 'none', configHash: null, linked: [] }),
+    assertRepairIdle: id => h.assertWslRepairIdle(id),
+    reloaded: async () => h.reloadMigration(await readDesktopConfig(file)), progress: () => {},
+    plugins: async () => [], exportUsage: async () => {}, restoreUsage: async () => {},
+  })
+  h.configureMigrationExport(service, join(directory, 'unused.zip'))
+  const tabs = async () => (await h.request('desktop:get-state')).tabs
+  const before = await tabs()
+  const otherId = before.find(t => t.workspaceProfileId === unrelated.id)!.id
+  const repair = async (from: typeof source, target: typeof source) => {
+    const preview = await h.requestSettings('desktop-settings:migration-repair-preview', { id: profile.id, source: from, target }) as { id: string }
+    await h.requestSettings('desktop-settings:migration-repair-apply', preview.id)
+  }
+  await repair(source, moved)
+  const rebuilt = (await tabs()).filter(t => t.workspaceProfileId === profile.id)
+  assert.equal(rebuilt.length, 2)
+  assert.ok(rebuilt.every(t => t.status === 'dormant' && !before.some(old => old.id === t.id)))
+  assert.equal(requests.length, 0)
+  h.registerAndSaveTab(profile.id)
+  await h.flushConfig()
+  const saved = (await readDesktopConfig(file)).profiles[0]!
+  assert.deepEqual(saved.wsl, moved)
+  assert.deepEqual(saved.tabs.map(t => t.requireStoredWslSession), [true, true])
+  for (const tab of rebuilt) await assert.rejects(h.request('desktop:restart-tab', tab.id), /Conversation unavailable/)
+  assert.deepEqual(requests.map(r => [r.op, r.session?.requireStored]), [['launch', true], ['launch', true]])
+  requests.length = 0
+  await repair(moved, replacement)
+  assert.deepEqual((await tabs()).map(t => t.id), [otherId])
+  h.registerAndSaveTab(unrelated.id)
+  await h.flushConfig()
+  const after = await readDesktopConfig(file)
+  assert.deepEqual(after.profiles[0]?.wsl, replacement)
+  assert.deepEqual(after.profiles[0]?.tabs, [])
+  assert.equal(after.profiles[1]?.tabs.length, 1)
+  assert.equal(h.spawns.length, 0)
+  assert.deepEqual(requests, [])
+}))
+
+test('WSL repair waits for workspace tools, including saved tabs filtered under the old location, and active writes', async () => fixture(async (h, directory) => {
+  const profile = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/project' })
+  const other = createWorkspaceProfile(directory)
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile, other], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  await writeFile(join(directory, 'workspace-tool-tabs-v2.json'), JSON.stringify({ version: 4, projects: [{
+    profileId: profile.id, browserProfileId: randomUUID(),
+    tabs: [{ id: randomUUID(), kind: 'wsl', terminal: { distro: 'Another' } }],
+  }] }))
+  h.createTestWindow()
+  await assert.rejects(h.assertWslRepairIdle(profile.id), /saved terminals/)
+  const state = await h.request<any>('desktop:tools-action', profile.id, { type: 'add', kind: 'git' })
+  await assert.rejects(h.assertWslRepairIdle(profile.id), /Close the workspace/)
+  await h.assertWslRepairIdle(other.id)
+  await h.request('desktop:tools-action', profile.id, { type: 'close', id: state.projects[0].tabs[0].id })
+  await h.assertWslRepairIdle(profile.id)
+  h.setWslBusy([profile.id])
+  assert.throws(() => h.checkMigrationIdle(), /Git/)
+  h.setWslBusy([])
+  h.checkMigrationIdle()
+  h.configureMigration(true, true)
+  await h.request('desktop:sidebar-view-changed', { group: 'workspace', order: 'manual' })
+  await assert.rejects(async () => h.request('desktop:tools-action', profile.id, { type: 'add', kind: 'git' }), /Wait for migration/)
+  assert.equal(h.spawns.length, 0)
 }))
 
 test('export IPC snapshots settings while a Desktop session stays open and accepts input', migrationOnly, async () => fixture(async (harness, directory) => {

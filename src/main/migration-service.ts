@@ -6,8 +6,10 @@ import { collectMigration, fileEntry, jsonBytes, jsonObject, optionalRead, sanit
 import { readMigrationArchive, writeMigrationArchive, type MigrationArchive } from './migration-archive.js'
 import { applyMigrationImport, dismissMigrationJournal, MigrationImportFailure, planMigrationImport, recoverMigrationReport, type ImportPlan } from './migration-import.js'
 import { deleteMigrationBackup, listMigrationBackups } from './migration-backups.js'
-import { MIGRATION_CATEGORIES, type MigrationChoices, type MigrationInventory, type MigrationManifest, type MigrationOutcome, type MigrationProgress, type MigrationRecoveryJournal, type MigrationResult, type MigrationRoots, type MigrationSelection, type MigrationStatus } from './migration-types.js'
+import { MIGRATION_CATEGORIES, type MigrationChoices, type MigrationInventory, type MigrationManifest, type MigrationOutcome, type MigrationProgress, type MigrationRecoveryJournal, type MigrationResult, type MigrationRoots, type MigrationSelection, type MigrationStatus, type OpenMigrationArchive, type WslRepair } from './migration-types.js'
 import { writeFileAtomic } from './atomic-file.js'
+import { planWslRepair, wslSources, type VerifyWslProfile } from './migration-wsl.js'
+import { isWslShare } from './wsl-location.js'
 
 interface MigrationDependencies {
   roots: MigrationRoots
@@ -15,12 +17,15 @@ interface MigrationDependencies {
   cliVersion: () => string | null
   assertIdle: () => Promise<void>
   checkIdle?: () => void
+  verifyWsl?: VerifyWslProfile
+  assertRepairIdle?: (id: string) => Promise<void>
   flushSettings?: () => Promise<void>
   plugins: (signal: AbortSignal) => Promise<unknown>
   exportUsage: (path: string) => Promise<void>
   restoreUsage: (path: string) => Promise<void>
   progress: (value: MigrationProgress) => void
   reloaded: () => Promise<void>
+  publishSettings?: () => void
   listBackups?: typeof listMigrationBackups
 }
 export class MigrationService {
@@ -48,7 +53,10 @@ export class MigrationService {
   constructor(private readonly deps: MigrationDependencies) {
     deps.roots = { copilot: resolve(deps.roots.copilot), agentSkills: resolve(deps.roots.agentSkills), desktop: resolve(deps.roots.desktop) }
   }
-  cancel(): void { this.abort?.abort() }
+  cancel(): void {
+    this.abort?.abort()
+    if (!this.busy && this.plan?.repairId) this.plan = null
+  }
   isCancellation(error: unknown): boolean { return typeof error === 'object' && error !== null && this.cancelledErrors.has(error) }
   status(): MigrationStatus { return { busy: this.busy, exclusive: this.exclusive, progress: this.currentProgress, recoveryIssues: [...this.recoveryIssues], recoveryJournals: [...this.recoveryJournals], lastImport: this.lastImport, backups: this.backups, warnings: [...this.warnings, ...this.backupWarnings, ...(this.backupRefreshWarning ? [this.backupRefreshWarning.message] : [])] } }
   loadBackups(): Promise<void> {
@@ -161,7 +169,16 @@ export class MigrationService {
       if (isMigrationCancellation(error, signal) && typeof error === 'object' && error !== null) this.cancelledErrors.add(error)
       throw error
     }
-    finally { this.abort = null; this.busy = false; this.exclusive = false; this.progress({ phase: 'Idle', completed: 0, total: 0 }) }
+    finally {
+      const exclusive = this.exclusive
+      this.abort = null; this.busy = false; this.exclusive = false
+      // Shell listeners immediately request tools and sidebar state for the new workspace. Wait until they can do so.
+      if (exclusive) {
+        try { this.deps.publishSettings?.() }
+        catch (error) { this.warnings.push(`Restart Desktop to refresh the workspace view. ${String(error)}`) }
+      }
+      this.progress({ phase: 'Idle', completed: 0, total: 0 })
+    }
   }
   private async manifest(): Promise<MigrationManifest> {
     await optionalRead(join(this.deps.roots.desktop, 'desktop.json'))
@@ -180,7 +197,8 @@ export class MigrationService {
       const files = await collectMigration(this.deps.roots, manifest, new Set(selection.categories), signal)
       if (selection.categories.includes('plugins')) files.push(await this.pluginInventory(manifest, signal))
       if (selection.categories.includes('usage')) manifest.warnings.push('Usage snapshot size is determined during export.')
-      return { roots: this.deps.roots, entries: files.map(({ data: _data, ...entry }) => entry), projects: allProjects, warnings: manifest.warnings }
+      return { roots: this.deps.roots, entries: files.map(({ data: _data, ...entry }) => entry),
+        projects: allProjects, wslProfiles: wslSources(files, allProjects), warnings: manifest.warnings }
     })
   }
   private async pluginInventory(manifest: MigrationManifest, signal: AbortSignal): Promise<MigrationFile> {
@@ -227,7 +245,7 @@ export class MigrationService {
       await writeMigrationArchive(path, manifest, files, signal)
     })
   }
-  async open(path: string): Promise<{ projects: MigrationManifest['projects']; warnings: string[]; plugins: { name: string; source: string; version: string }[] }> {
+  async open(path: string): Promise<OpenMigrationArchive> {
     return this.run('Validating archive', async (signal) => {
       this.archive = null; this.plan = null; this.mappings = Object.create(null) as Record<string, string>
       const archive = await readMigrationArchive(path, signal)
@@ -239,36 +257,60 @@ export class MigrationService {
           if (value && typeof value === 'object' && typeof value.name === 'string' && typeof value.source === 'string' && typeof value.version === 'string') plugins.push({ name: value.name.slice(0, 300), source: value.source.slice(0, 2048), version: value.version.slice(0, 100) })
         }
       }
+      const wslProfiles = wslSources(archive.files, archive.manifest.projects)
       this.archive = archive
-      return { projects: archive.manifest.projects, warnings: archive.manifest.warnings, plugins }
+      return { projects: archive.manifest.projects, wslProfiles, warnings: archive.manifest.warnings, plugins }
     })
   }
   mapProject(id: string, path: string): void {
     if (this.busy || !this.archive?.manifest.projects.some((p) => p.id === id)) throw new Error('Invalid source project')
+    if (isWslShare(path)) throw new Error('Choose a Windows folder here. Use Map WSL profile for Linux workspaces.')
     this.mappings[id] = path
     this.plan = null
   }
   async preview(choices: MigrationChoices): Promise<ImportPlan['preview']> {
-    validateChoices(choices)
     return this.run('Preparing import preview', async (signal) => {
-      if (!this.archive) throw new Error('Select an archive first')
       this.plan = null
-      this.plan = await planMigrationImport(this.archive, this.deps.roots, this.mappings, choices, signal)
-      return this.plan.preview
+      validateChoices(choices)
+      if (!this.archive) throw new Error('Select an archive first')
+      const plan = await planMigrationImport(this.archive, this.deps.roots, this.mappings, choices, signal, this.deps.verifyWsl)
+      signal.throwIfAborted()
+      this.plan = plan
+      return plan.preview
     })
   }
-  async apply(id: string): Promise<MigrationResult> {
-    return this.run('Importing files', async (signal) => {
-      if (!this.plan || this.plan.preview.id !== id) throw new Error('Refresh the import preview')
+  async previewRepair(repair: WslRepair): Promise<ImportPlan['preview']> {
+    return this.run('Checking WSL workspace', async signal => {
+      this.plan = null
+      if (typeof repair?.id !== 'string' || !/^[a-f0-9]{16}$/.test(repair.id)) throw new Error('Invalid workspace')
+      this.deps.checkIdle?.()
+      await this.deps.flushSettings?.()
+      await this.deps.assertRepairIdle?.(repair.id)
+      this.deps.checkIdle?.()
+      const plan = await planWslRepair(this.deps.roots.desktop, repair, this.deps.verifyWsl, signal)
+      signal.throwIfAborted()
+      this.plan = plan
+      return plan.preview
+    })
+  }
+  async apply(id: string, repair = false): Promise<MigrationResult> {
+    const phase = repair ? 'Repairing WSL workspace' : 'Importing files'
+    return this.run(phase, async (signal) => {
+      if (!this.plan || this.plan.preview.id !== id || !!this.plan.repairId !== repair) throw new Error(repair ? 'Review the repair again' : 'Refresh the import preview')
+      const plan = this.plan
+      if (repair) this.plan = null
       await this.acquire(signal)
       const recoveryWarnings = await this.refreshRecovery()
       if (this.recoveryIssues.length) throw new Error('Resolve migration recovery issues in Settings before importing again.')
       if (recoveryWarnings.length) throw new Error(recoveryWarnings.join('\n'))
-      const plan = this.plan
       this.plan = null
+      if (plan.wslChecks) plan.wslChecks.push(async () => {
+        if (plan.repairId) await this.deps.assertRepairIdle?.(plan.repairId)
+        this.deps.checkIdle?.()
+      })
       try {
         let result: MigrationResult
-        try { result = await applyMigrationImport(plan, this.deps.roots, signal, (completed, total) => this.progress({ phase: 'Importing files', completed, total })) }
+        try { result = await applyMigrationImport(plan, this.deps.roots, signal, (completed, total) => this.progress({ phase, completed, total })) }
         catch (error) {
           await this.refreshRecovery().catch((reloadError) => { this.warnings.push(`Could not inspect recovery: ${String(reloadError)}`) })
           throw error
@@ -300,12 +342,12 @@ export class MigrationService {
           } catch { result.warnings.push('Files imported, but usage merge did not complete. Retry via Monthly token usage → Restore backup using usage/usage.sqlite from the archive.') }
         }
         result.warnings.push(...await this.refreshBackupBookkeeping())
-        this.lastImport = { status: 'completed', message: 'Import completed. Review the result and any warnings below.', result }
+        if (!repair) this.lastImport = { status: 'completed', message: 'Import completed. Review the result and any warnings below.', result }
         return result
       } catch (error) {
         const cancelled = isMigrationCancellation(error, signal)
         const detail = error instanceof MigrationImportFailure && error.rollbackComplete ? 'Uncommitted file changes were rolled back.' : 'Review the current files and recovery details.'
-        this.lastImport = { status: cancelled ? 'cancelled' : 'failed', message: `${cancelled ? 'Import cancelled' : 'Import failed'}. ${detail} ${String(error)}`, result: null }
+        if (!repair) this.lastImport = { status: cancelled ? 'cancelled' : 'failed', message: `${cancelled ? 'Import cancelled' : 'Import failed'}. ${detail} ${String(error)}`, result: null }
         throw error
       }
     })

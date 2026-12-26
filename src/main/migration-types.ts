@@ -1,3 +1,7 @@
+import type { WorkspaceProfile } from './types.js'
+import type { WorkspaceDefaults } from './workspace-defaults.js'
+import type { WslLocation } from './wsl-location.js'
+
 export const MIGRATION_CATEGORIES = ['settings', 'knowledge', 'skills', 'tools', 'desktop', 'projects', 'plugins', 'usage'] as const
 export type MigrationCategory = typeof MIGRATION_CATEGORIES[number]
 export const DEFAULT_MIGRATION_CATEGORIES: MigrationCategory[] = ['settings', 'knowledge', 'skills', 'desktop', 'plugins']
@@ -8,6 +12,18 @@ export interface MigrationEntry {
   sha256: string
 }
 export interface MigrationProject { id: string; name: string; sourcePath: string }
+/** A source label and portable settings only. Linux folders are never host project paths. */
+export type MigrationWslProfile = Pick<WorkspaceProfile, 'id' | 'name' | 'permissionPreset' | 'launch' | 'otherCli'> & { wsl: WslLocation }
+export interface MigrationWslMapping { id: string; target: WslLocation }
+export interface WslRepair extends MigrationWslMapping { source: WslLocation }
+export interface MigrationSources {
+  projects: MigrationProject[]
+  wslProfiles: MigrationWslProfile[]
+  warnings: string[]
+}
+export interface OpenMigrationArchive extends MigrationSources {
+  plugins: { name: string; source: string; version: string }[]
+}
 export interface MigrationManifest {
   version: 1
   createdAt: string
@@ -19,10 +35,8 @@ export interface MigrationManifest {
   warnings: string[]
 }
 export interface MigrationRoots { copilot: string; agentSkills: string; desktop: string }
-export interface MigrationInventory {
+export interface MigrationInventory extends MigrationSources {
   entries: MigrationEntry[]
-  projects: MigrationProject[]
-  warnings: string[]
   roots: MigrationRoots
 }
 export interface MigrationSelection { categories: MigrationCategory[]; projectIds: string[] }
@@ -30,6 +44,7 @@ export interface MigrationChoices {
   categories: MigrationCategory[]
   replace: string[]
   allowPermissions: boolean
+  wslMappings?: MigrationWslMapping[]
 }
 export interface MigrationChange {
   id: string
@@ -38,6 +53,7 @@ export interface MigrationChange {
   status: 'Add' | 'Conflict' | 'Identical' | 'Skipped'
   action: 'import' | 'keep'
   detail: string
+  wsl?: { sourceId: string; preferences?: WorkspaceDefaults }
 }
 export interface MigrationPreview {
   id: string
