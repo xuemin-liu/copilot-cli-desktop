@@ -129,6 +129,30 @@ typing into the positively verified recipient's idle, empty, quiet prompt. The d
 Source text is untrusted context, not authority to change rules or scope. Restricted launches require tested CLI 1.0.105
 and its explicit tool allowlist; missing capabilities fail closed.
 
+## When tabs close
+
+Both **Automatic** and **Start** from a rule preview can close the original session tab after the work finishes.
+Desktop keeps the conversation in **Sessions** and leaves the worktree in place, even if you normally clean up
+worktrees on close. **Reopen last closed session** still refers to tabs you closed yourself.
+
+- **Issue delivery** requires GitHub to report **completed** twice for the same closure. The CLI must have worked
+  and returned to idle after the issue closed. If a merge queue closes it while the CLI is waiting, Desktop waits
+  for another turn to finish. A duplicate, a decision not to proceed or an unspecified reason leaves the tab open.
+  Closing a WSL tab leaves its Tasks entry unchanged. You may still need to mark it complete.
+- **PR review** requires a submitted findings review or a **No findings** comment on that PR from the same GitHub
+  account. Desktop asks the CLI to include a unique hidden HTML comment in its result. A missing marker or a failed
+  post leaves the tab open. Desktop checks for the result up to three times.
+- **Investigation** requires a clean end to the read-only turn followed by your **Mark complete** action in Tasks.
+  An unknown outcome, interruption or cancellation leaves the tab open.
+
+Desktop waits for a quiet, idle prompt and checks for up to ten minutes after a completion signal. It skips focused
+tabs, popouts, tabs with side chats, open session tools, drafts, pending approvals and ongoing reviews or handoffs.
+If you take over the conversation, including by queuing a message while the CLI works, close the tab yourself.
+Answering a recognized permission, folder trust or question prompt still allows automatic closure. An issue delivery
+can also wait at the idle prompt for your separate request to merge. Pausing this automation, restarting or unloading
+the session, or restarting Desktop cancels automatic closure. An unverified session stays open and still counts
+toward the tab limit.
+
 ## Limits
 
 Open **Limits** under a saved rule. **Daily starts** applies to that rule. Manual and automatic starts
@@ -140,8 +164,8 @@ Choose 1–20 slots (default two). In-flight launches, active investigation turn
 reviews and unfinished issue deliveries use slots. A follow-up in a counted tab uses the same slot.
 
 For issue delivery, Desktop checks the issue directly on GitHub. After the CLI works and returns to idle, a
-confirmed closure frees the worker slot. **Preview history** shows the closure reason. The tab, history and
-worktree stay available, and the release survives a restart. The next eligible issue can start automatically
+confirmed closure frees the worker slot. **Preview history** shows the closure reason. The release survives
+a restart and is independent of [when tabs close](#when-tabs-close). The next eligible issue can start automatically
 if a regular session tab is available. Unassignment alone does not free the slot. While the CLI is busy,
 waiting for approval or in an unknown state, the slot stays occupied. Check **Needs you** for approvals.
 If Desktop cannot verify closure it retries on a later poll. For WSL, keep the original distribution running

@@ -177,6 +177,8 @@ interface Harness {
   startableWsl(): void
   /** The app's own rules, without their timer. */
   reviewRules(): Promise<import('./workflow-automations.js').WorkflowAutomations>
+  advanceRuleClock(ms: number): void
+  endInvestigation(id: string): void
   stubDeliveryHelpers(): void
   /** Project slots that automatic work uses now. */
   reviewSlots(projectId: string): number
@@ -1048,6 +1050,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             return openAutomations();
           },
           reviewSlots: projectId => automaticSlots(projectId).size,
+          advanceRuleClock(ms) {
+            const now = automationCloses.now() + ms;
+            automationCloses.now = () => now;
+            for (const [id, time] of sessionLastOutputAt) sessionLastOutputAt.set(id, time - ms);
+          },
+          endInvestigation: id => endAutomatic(id, true),
           prepareLinuxTab(tabId) {
             const session=managedTabs.get(tabId).session,tab=tabsState.tabs.find(t=>t.id===tabId)
             tab.cliVersion='1.0.105'
@@ -15041,12 +15049,13 @@ for (const cli of ['copilot', 'codex'] as const) test(`a new pull request starts
   assert.equal(h.reviewSlots(project.id), 0)
 }))
 
-for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limits']) test(`issue delivery releases one worker without closing the tab (${kind})`, async t => fixture(async (h, directory) => {
+for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limits']) test(`issue delivery releases one worker before safely closing the tab (${kind})`, async t => fixture(async (h, directory) => {
   const linux = kind.startsWith('WSL'), slots = kind === 'WSL with four workers' ? 4 : 1
   const limited = kind === 'WSL with limits'
   const cli = kind === 'codex' ? 'codex' : 'copilot'
   h.stubDeliveryHelpers()
   let assigned = false, closed = false, head: string
+  const closedAt = new Date().toISOString()
   const api = async (path: string) => {
     if (path === 'user') return { id: 8, login: 'viewer' }
     if (path === 'users/assigner') return { id: 7, login: 'assigner' }
@@ -15055,7 +15064,7 @@ for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limi
     const issue = (number: number) => ({
       number, repository_url: 'https://api.github.com/repos/owner/repo', title: 'Bug', assignees: [{id:8}],
       updated_at: new Date().toISOString(), state: 'open',
-      ...(closed && number === 1 ? { state:'closed', state_reason:'completed', closed_at:new Date().toISOString() } : {}),
+      ...(closed && number === 1 ? { state:'closed', state_reason:'completed', closed_at:closedAt } : {}),
     })
     if (path.includes('issues?')) return [assigned ? Array.from({length:slots+1},(_,i)=>issue(i+1)).filter(i=>i.state==='open') : []]
     const number = Number(path.match(/\/issues\/(\d+)/)?.[1])
@@ -15084,7 +15093,7 @@ for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limi
     head = plain(repo,'rev-parse','HEAD').trim()
     const {capabilities} = configure(h,directory)
     project = createWorkspaceProfile(repo,'default')
-    h.configure({...DEFAULT_DESKTOP_CONFIG,profiles:[project],activeProfileId:project.id},capabilities)
+    h.configure({...DEFAULT_DESKTOP_CONFIG,worktreeCleanup:cli === 'codex' ? 'ask' : 'safe',profiles:[project],activeProfileId:project.id},capabilities)
     h.mockSwitchClis()
     h.mockOtherCliSideChat()
     h.mockMeetingArgs(['--mcp-config','fixture'])
@@ -15103,6 +15112,7 @@ for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limi
   const tabs = (await h.request('desktop:get-state')).tabs.filter(t => t.issueDelivery)
   const tab = tabs.find(t => t.title === 'Fix issue #1')!
   assert.equal(tab.issueDelivery,true)
+  if (!tab.lastSessionId) h.updateSessionId(tab.id, SOURCE)
   const activity = linux || cli === 'codex' ? h.sessionScreen : h.sessionActivity
   for (const worker of tabs) activity(worker.id,'working')
   if (linux) {
@@ -15110,6 +15120,7 @@ for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limi
     await rules.tick()
     assert.equal(h.spawns.length,slots)
   }
+  h.advanceRuleClock(5000)
   activity(tab.id,'idle')
   closed = true
   await rules.tick()
@@ -15123,6 +15134,10 @@ for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limi
     assert.match(rules.previews()[0]?.refusal ?? '',/Close a session tab/)
     assert.equal(rules.rules()[0]?.dayLaunches,1)
     assert.equal(h.spawns.length,1)
+    h.advanceRuleClock(11000)
+    await rules.tick()
+    assert.equal(h.spawns[0]?.stopped, true)
+    assert.ok(!(await h.request('desktop:get-state')).tabs.some(t => t.id === tab.id))
     return
   }
   assert.deepEqual(history(),Array(slots+1).fill('started'))
@@ -15134,6 +15149,97 @@ for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limi
   const live = (await h.request('desktop:get-state')).tabs.find(t => t.id === tab.id)!
   assert.equal(live.status,'running')
   assert.deepEqual(live.wslWorktree ?? live.launchWorktreePath,tab.wslWorktree ?? tab.launchWorktreePath)
+  h.advanceRuleClock(11000)
+  await rules.tick()
+  assert.equal(h.spawns[0]!.stopped, true)
+  assert.ok(h.spawns.slice(1).every(spawn => !spawn.stopped))
+  assert.ok(!(await h.request('desktop:get-state')).tabs.some(t => t.id === tab.id))
+  await h.worktreeCleanups()
+  if (!linux) assert.ok(existsSync(tab.launchWorktreePath!))
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8'))
+  assert.equal(saved.sessionArchive.closed[0].tab.lastSessionId, live.lastSessionId)
+  assert.deepEqual(saved.sessionArchive.recentCloses ?? [], [])
+}))
+
+for (const scenario of ['idle', 'permission', 'boxed permission', 'quoted permission', 'queued', 'new turn', 'veto', 'typing', 'browser']) test(`a WSL rule verifies the submitted review before closing (${scenario})`, async () => fixture(async (h, directory) => {
+  const { project, github, rules, answers } = await linuxReviews(h, directory)
+  const boxed = scenario === 'boxed permission' || scenario === 'quoted permission'
+  const takeover = scenario === 'queued' || scenario === 'quoted permission'
+  await automaticReviews(rules, project.id, boxed ? 'copilot' : 'codex')
+  github.open(1)
+  await rules.tick()
+  const spawn = h.spawns[0]!
+  const marker = spawn.args.at(-1)?.match(/desktop-review:[0-9a-f]{32}/)?.[0]
+  assert.ok(marker)
+  const tab = (await h.request('desktop:get-state')).tabs.find(t => t.title === 'Review PR #1')!
+  h.updateSessionId(tab.id, SOURCE)
+  h.sessionScreen(tab.id, 'working')
+  if (boxed || scenario === 'queued' || scenario === 'permission') {
+    h.createTestWindow()
+    h.focusMainWindow(false)
+    if (boxed) {
+      const frame = ['╭────────╮', '│ Do you want to run this command? │', '│ ❯ 1. Yes │', '│ 2. No │',
+        '│ ↑/↓ to navigate · enter to select · esc to cancel │', '╰────────╯']
+      if (takeover) frame.push('The earlier prompt is shown above.')
+      spawn.emitData('\x1b[2J\x1b[H' + frame.join('\r\n'))
+      await pause(200)
+    } else if (scenario === 'permission') h.sessionScreen(tab.id, 'approval-needed')
+    else await h.request('desktop:write-tab', tab.id, 'Explain the second finding to me')
+    await h.request('desktop:write-tab', tab.id, '\r')
+    assert.ok(spawn.written.includes('\r'))
+    if (boxed) spawn.emitData('\x1b[2J\x1b[HWorking')
+    h.sessionScreen(tab.id, 'working')
+    await pause(2100) // An emptied draft alone cannot tell whether the person took over.
+  }
+  h.sessionScreen(tab.id, 'idle')
+  h.advanceRuleClock(11000)
+  let submitted = false, reads = 0
+  answers['workflow-read'] = async ({ path }) => {
+    const respond = (data:unknown) => ({owner:'f'.repeat(64),data})
+    if (path === 'repos/owner/repo/issues/1/comments?per_page=100') return respond([[]])
+    if (path !== 'repos/owner/repo/pulls/1/reviews?per_page=100') return respond(await github.api(String(path)))
+    reads++
+    if (!submitted) return respond([[]])
+    if (scenario === 'new turn') {
+      h.sessionScreen(tab.id, 'working')
+      h.sessionScreen(tab.id, 'idle')
+    }
+    return respond([[{ state:'COMMENTED', user:{id:8}, commit_id:'a'.repeat(40), submitted_at:new Date().toISOString(),
+      pull_request_url:'https://api.github.com/repos/owner/repo/pulls/1',
+      body:'Review complete with findings\nFound a problem.\n<!-- ' + marker + ' -->' }]])
+  }
+  await rules.tick()
+  assert.equal(reads, takeover ? 0 : 1)
+  assert.equal(spawn.stopped, false)
+  submitted = true
+  let requests = 0
+  if (scenario === 'veto' || scenario === 'typing') {
+    h.createTestWindow()
+    h.focusMainWindow(false)
+    h.onToolRelease(async () => {
+      requests++
+      if (scenario === 'veto') return null
+      await h.request('desktop:write-tab', tab.id, 'draft')
+      return () => {}
+    })
+  }
+  if (scenario === 'browser') {
+    h.createTestWindow()
+    await h.request('desktop:activate-tab', tab.id)
+    await h.request('desktop:tools-action', project.id, {type:'add',kind:'browser'})
+    h.focusMainWindow(false)
+    h.onToolRelease(async () => { requests++; return null })
+  }
+  h.advanceRuleClock(120000)
+  await rules.tick()
+  h.advanceRuleClock(120000)
+  await rules.tick()
+  assert.equal(reads, takeover ? 0 : scenario === 'browser' ? 1 : 2)
+  assert.equal(requests, scenario === 'veto' || scenario === 'typing' ? 1 : 0)
+  if (scenario === 'typing') assert.ok(spawn.written.includes('draft'))
+  const shouldClose = scenario === 'idle' || scenario === 'permission' || scenario === 'boxed permission'
+  assert.equal(spawn.stopped, shouldClose)
+  assert.equal((await h.request('desktop:get-state')).tabs.some(t => t.id === tab.id), !shouldClose)
 }))
 
 test('a WSL review waits for a free slot without asking Linux, and the next one starts when a review is done', async () => fixture(async (h, directory) => {
@@ -15298,6 +15404,20 @@ for(const unverifiedBeforeEnter of [false,true])test(`a rule investigation throu
       assert.equal((await h.request('desktop:get-state')).workflowDeliveries?.[0]?.state,'uncertain')
     }else{await pause(350);assert.equal(spawn.written.at(-1),'\r')}
     assert.equal((await h.meetingCommand(tabId,'start',sessionId)).ok,false,'a rule turn is not person authorization')
+    const rules = await h.reviewRules()
+    if (!unverifiedBeforeEnter) {
+      h.endInvestigation(tabId)
+      await pause(2100) // Allow the last guarded Enter to settle.
+    }
+    h.sessionActivity(tabId,'idle')
+    h.advanceRuleClock(11000)
+    await rules.tick()
+    assert.equal(spawn.stopped, false, 'an idle investigation is not proof of completion')
+    await h.request('desktop:task-action', receipt.taskId, 'completed')
+    await rules.tick()
+    assert.equal(spawn.stopped, !unverifiedBeforeEnter, 'only the clean answered turn can close')
+    await h.worktreeCleanups()
+    assert.ok(existsSync(worktree))
   }finally{authorized=false;await launch.catch(()=>{})}
 }))
 

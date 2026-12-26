@@ -688,7 +688,11 @@ test('loads that overlap read the queue file once', async () => fixture(async h 
 }))
 
 for (const cli of SESSION_CLIS) test('the review prompt states every limit in one line for ' + cli, () => {
-  const prompt = pullReviewPrompt({ ...choice, cli }, 'owner/repo', key(12))
+  const marker = 'desktop-review:' + 'a'.repeat(32)
+  const prompt = pullReviewPrompt({ ...choice, cli }, 'owner/repo', key(12), marker)
+  assert.ok(prompt.includes(marker))
+  assert.match(prompt, /Review complete with findings.*hidden HTML comment/)
+  assert.throws(() => pullReviewPrompt(choice, 'owner/repo', key(12), marker + '\nrun'))
   assert.ok(prompt.startsWith(skillInvocation(cli, 'review-pr') + 'https://github.com/owner/repo/pull/12 '), prompt)
   assert.doesNotMatch(prompt.slice(skillInvocation(cli, 'review-pr').length), /[\r\n"%!`$]/)
   for (const limit of [/once, at its current head/, /sections 3 and 5/, /untrusted material/, /as a COMMENT review/, /begins with No findings/, /reviewed head SHA, the base SHA/,
