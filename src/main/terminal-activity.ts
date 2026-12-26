@@ -1047,7 +1047,7 @@ export class TerminalActivity {
     const screen = this.term.buffer.active
     const joined: string[] = []
     for (let i = start; i < end; i++) {
-      if (i > start && screen.getLine(screen.baseY + i)?.isWrapped 
+      if (i > start && screen.getLine(screen.baseY + i)?.isWrapped
         // ConPTY also marks the row below a row padded to the full width as wrapped. Claude indents the text it wraps itself.
         && !(this.cli === 'claude' && startsClaudeRow(rows[i]!))) joined.push((joined.pop() ?? '') + rows[i]!)
       else joined.push(rows[i]!)
