@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { shardedTest as test } from './fixtures/sharded-test.js'
 import { build } from 'esbuild'
 import { detectApprovalPrompt } from './approval-heuristic.js'
-import { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, type DesktopConfig } from './desktop-config.js'
+import { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, writeDesktopConfig, type DesktopConfig } from './desktop-config.js'
 import { EMPTY_COPILOT_CAPABILITIES, type CopilotCapabilities } from './copilot-command.js'
 import { CODEX_SIDE_CHAT_ARGS, codexBuiltInMcpOffArgs } from './side-chat.js'
 import type { DesktopState, FanOutResult, RestoredTab, SessionHistoryEntry, WorkspaceProfile } from './types.js'
@@ -5797,14 +5797,43 @@ test('finishing startup restoration keeps a workspace added during the restore s
   assert.equal((await readDesktopConfig(join(directory, 'desktop.json'))).activeProfileId, added.activeProfileId)
 }))
 
-test('startup drops a pending fresh session after the user adds another workspace', async () => fixture(async (harness, directory) => {
+test('empty startup and CLI recovery wait for the user to start the first session', async () => {
+  for (const manual of [false, true]) for (const unresolved of [false, true]) await fixture(async (harness, directory) => {
+    const { profile, capabilities } = configure(harness, directory)
+    harness.recheckFinds(capabilities)
+    if (manual) profile.manualSessionStart = true
+    if (unresolved) harness.setUnresolvedCopilot()
+    await harness.restoreSaved()
+    if (unresolved) await harness.request('desktop:retry-resolution')
+    const state = await harness.request('desktop:get-state')
+    assert.equal(state.activeProfileId, profile.id)
+    assert.equal(state.activeTabId, null)
+    assert.deepEqual(state.tabs, [])
+    assert.equal(harness.spawns.length, 0)
+
+    const opened = await harness.request('desktop:create-tab', 'new', profile.id)
+    assert.equal(opened.tabs.length, 1)
+    assert.equal(opened.activeTabId, opened.tabs[0]!.id)
+    assert.equal(harness.spawns.length, 1)
+    await harness.request('desktop:close-tab', opened.activeTabId)
+    await harness.request('desktop:retry-resolution')
+    await harness.maintain('update')
+    assert.equal(harness.spawns.length, 1, 'a recheck or update must not reopen a closed session')
+    assert.deepEqual((await harness.request('desktop:get-state')).tabs, [])
+  })
+})
+
+test('legacy workspace activation drops a pending fresh session after the user adds another workspace', async () => fixture(async (harness, directory) => {
   const { profile } = configure(harness, directory)
   harness.createTestWindow()
   const folder = join(directory, 'project'); await mkdir(folder)
   harness.chooseFolder(folder)
   let releasePlan!: () => void
-  harness.blockSpawnPlan(new Promise<void>((resolve) => { releasePlan = resolve }))
-  const restoring = harness.restoreSaved()
+  let signalPlan!: () => void
+  const planning = new Promise<void>((resolve) => { signalPlan = resolve })
+  harness.blockSpawnPlanWhen(() => { signalPlan(); return true }, new Promise<void>((resolve) => { releasePlan = resolve }))
+  const restoring = harness.request('desktop:activate-profile', profile.id)
+  await planning
   let added: DesktopState
   try {
     added = await harness.request('desktop:select-workspace')
@@ -9976,17 +10005,22 @@ test('a failed fresh workspace launch never persists a phantom restore candidate
 }))
 
 test('manual CLI recheck and update restore only the selected workspace', async () => {
-  for (const operation of ['recheck', 'update']) await fixture(async (harness, directory) => {
+  for (const operation of ['recheck', 'update']) for (const empty of [false, true]) await fixture(async (harness, directory) => {
     const { profile, capabilities } = configure(harness, directory)
+    if (!empty) profile.tabs = [{ title: 'Selected workspace', lastSessionId: FORK }]
     const secondPath = join(directory, 'second'); await mkdir(secondPath)
     const second = createWorkspaceProfile(secondPath)
     second.tabs = [{ title: 'Other workspace', lastSessionId: SOURCE }]
-    harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile, second], activeProfileId: profile.id }, capabilities)
+    const config = { ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile, second], activeProfileId: profile.id }
+    await writeDesktopConfig(join(directory, 'desktop.json'), config)
+    harness.configure(config, capabilities)
+    harness.recheckFinds(capabilities)
     if (operation === 'recheck') await harness.request('desktop:retry-resolution')
     else await harness.maintain('update')
     const state = await harness.request('desktop:get-state')
     assert.equal(state.activeProfileId, profile.id)
-    assert.deepEqual(harness.spawns.map(spawn => spawn.cwd), [directory])
+    assert.deepEqual(harness.spawns.map(spawn => spawn.cwd), empty ? [] : [directory])
+    assert.equal(state.tabs.length, empty ? 0 : 1)
     await harness.flushConfig()
     const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
     assert.deepEqual(saved.profiles[1]!.tabs.map(tab => tab.lastSessionId), [SOURCE])
@@ -10014,13 +10048,16 @@ test('restoration preserves the saved order of adjacent parent and side-chat pai
   assert.deepEqual(saved.profiles[0]!.tabs.map(tab => tab.lastSessionId), expected)
 }))
 
-test('an empty selected workspace does not replace saved sessions with a new tab at startup', async () => fixture(async (harness, directory) => {
+for (const unresolved of [false, true]) test(`an empty selected workspace shows a saved session elsewhere on ${unresolved ? 'CLI recovery' : 'startup'}`, async () => fixture(async (harness, directory) => {
   const { profile, capabilities } = configure(harness, directory)
   const secondPath = join(directory, 'second'); await mkdir(secondPath)
   const second = createWorkspaceProfile(secondPath)
   second.tabs = [{ title: 'Saved', lastSessionId: SOURCE }]
   harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile, second], activeProfileId: profile.id }, capabilities)
+  harness.recheckFinds(capabilities)
+  if (unresolved) harness.setUnresolvedCopilot()
   await harness.restoreSaved()
+  if (unresolved) await harness.request('desktop:retry-resolution')
   const state = await harness.request('desktop:get-state')
   assert.deepEqual(state.tabs.map(tab => tab.lastSessionId), [SOURCE])
   assert.equal(state.activeProfileId, second.id)
@@ -16819,9 +16856,7 @@ test('sandboxed PR review tabs enforce full isolation, provenance checks, close 
     await h.request('desktop:close-tab', hostTabId)
 
     // Legacy startup provenance filter: if an older version persisted a reviewer sessionId in desktop.json (both in an
-    // active workspace that becomes empty and an inactive workspace), restoreSavedWorkspaceTabs filters them out,
-    // opens a fresh default tab ONLY for the emptied active workspace, leaves the emptied inactive workspace without
-    // spawning a tab, and persists cleaned empty profile.tabs!
+    // active workspace and an inactive workspace), startup removes both without spawning replacement tabs.
     const inactiveRepo = join(directory, 'inactive-project')
     await mkdir(inactiveRepo, { recursive: true })
     const inactiveProfile = createWorkspaceProfile(inactiveRepo, 'default')
@@ -16833,29 +16868,22 @@ test('sandboxed PR review tabs enforce full isolation, provenance checks, close 
     await h.flushConfig()
 
     const afterLegacyRestore = await h.request('desktop:get-state')
-    assert.equal(
-      afterLegacyRestore.tabs.some((t) => t.lastSessionId === reviewSessionId || t.title === 'Review #42'),
-      false,
-      'legacy saved reviewer tabs are filtered out on startup restore',
-    )
-    assert.equal(
-      afterLegacyRestore.tabs.filter((t) => t.workspaceProfileId === profile.id).length,
-      1,
-      'emptied active workspace falls through to opening one fresh default tab',
-    )
-    assert.equal(
-      afterLegacyRestore.tabs.filter((t) => t.workspaceProfileId === inactiveProfile.id).length,
-      0,
-      'emptied inactive workspace does not spawn a live tab during background restore',
-    )
-    assert.equal(h.spawns.length - spawnsBeforeRestore, 1, 'only the active workspace spawned a fresh session')
+    assert.deepEqual(afterLegacyRestore.tabs, [])
+    assert.equal(afterLegacyRestore.activeTabId, null)
+    assert.equal(h.spawns.length, spawnsBeforeRestore)
     const cleanedConfig = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
     assert.deepEqual(cleanedConfig.profiles.find((p) => p.id === inactiveProfile.id)?.tabs, [], 'cleaned inactive profile.tabs is persisted')
-    assert.equal(
-      cleanedConfig.profiles.find((p) => p.id === profile.id)?.tabs.some((t) => t.lastSessionId === reviewSessionId),
-      false,
-      'cleaned active profile.tabs no longer contains the legacy reviewer sessionId',
-    )
+    assert.deepEqual(cleanedConfig.profiles.find((p) => p.id === profile.id)?.tabs, [], 'cleaned active profile.tabs is persisted')
+
+    profile.tabs = [{ title: 'Review #42', lastSessionId: reviewSessionId }]
+    inactiveProfile.tabs = [{ title: 'Saved elsewhere', lastSessionId: SOURCE }]
+    h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile, inactiveProfile], activeProfileId: profile.id }, capabilities)
+    await h.restoreSaved()
+    const fallback = await h.request('desktop:get-state')
+    assert.equal(fallback.activeProfileId, inactiveProfile.id)
+    assert.deepEqual(fallback.tabs.map(tab => tab.lastSessionId), [SOURCE])
+    assert.equal(fallback.activeTabId, fallback.tabs[0]!.id)
+    assert.equal(h.spawns.length, spawnsBeforeRestore + 1)
 
     // Unbound pre-beforePaste legacy crash handling:
     // 1) An unbound reservation whose isolated <root>/home/session-state/<uuid> exists has reviewer-specific evidence

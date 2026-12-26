@@ -53,6 +53,7 @@ if (!process.versions.electron) {
     execFileSync('git', ['init', '-q'], { cwd: ws1, stdio: 'pipe' })
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     const p1 = createWorkspaceProfile(ws1), p2 = createWorkspaceProfile(ws2)
+    p1.tabs = [{ title: p1.name, lastSessionId: null }]
     await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), {
       ...DEFAULT_DESKTOP_CONFIG, profiles: [p1, p2], activeProfileId: p1.id,
       closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false,

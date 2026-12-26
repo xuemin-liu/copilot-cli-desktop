@@ -61,13 +61,15 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
       {(!multipleDocuments || (!tab.remote && !tab.sideChat)) && <button type="button" className="icon-button"
         aria-label="Show browser" title="Bring this session's browser page forward"
         onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setToolError(String(error))) }}><BrowserIcon /></button>}
-      <CodexTerminalControl tab={tab} onError={setToolError} />
       {bundledSkillsPickerShown(tab) && <BundledSkillsMenu tab={tab} onManage={onManageSkillPacks} />}
       {chatControl}
       {showDesktop && <DesktopControlToggle view={desktopControl!.view} open={desktopPanel} onToggle={() => setDesktopPanel(open => !open)} />}
       {keepGoingAvailable(tab) && <button type="button" className="icon-button session-keep-going-toggle" aria-pressed={keepGoingShown}
         aria-label={`Keep going and scheduled prompts for ${tab.title}`} title="Keep going and scheduled prompts" onClick={() => setKeepGoingPanel(open => !open)}>⟳</button>}
-      <span role="status"><SessionStatus tab={tab} /></span>
+      <span className="session-window-statuses">
+        <CodexTerminalControl tab={tab} onError={setToolError} />
+        <span role="status"><SessionStatus tab={tab} /></span>
+      </span>
       {tab.sideChat && <span className="side-chat-badge" title={tab.permissionWarning ?? undefined}>{sideChatBadge(tab)}</span>}
       {!tab.remote && <button type="button" className="icon-button" aria-label={`Restart ${tab.title}`} title="Restart session"
         disabled={tab.status === 'starting' || tab.status === 'stopping'} onClick={onRestart}>↻</button>}

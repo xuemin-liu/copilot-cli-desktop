@@ -68,11 +68,21 @@ export async function runWorktreeCheck() {
     await until(() => ui('[...document.querySelectorAll(".git-repo-name")].some(element => element.innerText.includes("(worktree)"))'), 'worktree repository listed', 30_000)
     await until(() => ui(`document.querySelector('.git-repo-selected .git-repo-name')?.innerText.includes(${JSON.stringify(withWorktree.worktree.name)})`), 'the session worktree is the selected repository', 30_000)
     await ui('[...document.querySelectorAll(".git-panel button, .git-tabs button, button")].find(element => element.innerText.trim() === "Branches")?.click()')
-    await until(() => ui('/used by Isolated Electron test/.test(document.querySelector(".git-worktrees")?.innerText || "")'), 'worktree list names the session', 30_000)
+    // Copilot can rename the session from its first prompt. Check the row for this worktree only.
+    const remove = await until(async () => {
+      const title = (await state()).tabs.find(tab => tab.id === running.id)?.title
+      if (!title) return null
+      const usedBy = `used by ${title}`
+      const button = await ui(`(() => {
+        const row = [...document.querySelectorAll('.git-worktrees li')].find(item => item.innerText.includes(${JSON.stringify(withWorktree.worktree.name)}))
+        const button = row?.querySelector('.git-worktree-remove')
+        return button && row.innerText.includes(${JSON.stringify(usedBy)}) ? { title: button.title, disabled: button.disabled } : null
+      })()`)
+      return button && { ...button, usedBy }
+    }, 'worktree list names the session', 30_000)
     // Phase 3b: the worktree a running session uses cannot be removed from the panel; the button says why.
-    const removeTitle = await ui(`[...document.querySelectorAll('.git-worktree-remove')].find(element => element.closest('li')?.innerText.includes(${JSON.stringify(withWorktree.worktree.name)}))?.getAttribute('title') ?? ''`)
-    assert.match(removeTitle, /used by Isolated Electron test|shown in the panel/, `remove button reason: ${removeTitle}`)
-    assert.equal(await ui(`!![...document.querySelectorAll('.git-worktree-remove')].find(element => element.closest('li')?.innerText.includes(${JSON.stringify(withWorktree.worktree.name)}))?.disabled`), true, 'Remove is disabled for a worktree in use')
+    assert.ok(remove.title.includes(remove.usedBy) || remove.title.includes('shown in the panel'), `remove button reason: ${remove.title}`)
+    assert.equal(remove.disabled, true, 'Remove is disabled for a worktree in use')
     // The chip follows the worktree's HEAD: rename the branch inside the worktree and the tab picks it up.
     const { execFileSync } = await import('node:child_process')
     execFileSync('git', ['-C', cwd, 'branch', '-m', 'renamed-by-check'], { env: process.env, stdio: 'ignore' })
