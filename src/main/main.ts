@@ -1733,6 +1733,19 @@ function automationViews():{rules:AutomationRule[];previews:AutomationPreview[]}
 }
 const automationCloses = new AutomationSessionCloses()
 
+/** Copilot also renders approvals in a bordered menu. Only inspect a complete box
+ * at the bottom of the current screen, never a question quoted in the transcript. */
+function ruleApprovalVisible(session: PtySession): boolean {
+  if (session.copilotApprovalVisible) return true
+  const rows = session.currentScreenRows?.map(row => row.trim()).filter(Boolean)
+  if (!rows?.length || !/^╰─+╯$/.test(rows.at(-1)!)) return false
+  const top = rows.findLastIndex(row => /^╭─+╮$/.test(row))
+  if (top < 0) return false
+  const menu = rows.slice(top + 1, -1)
+  return menu.every(row => /^│.*│$/.test(row))
+    && classifyScreen('copilot', menu.map(row => row.slice(1, -1))) === 'approval-needed'
+}
+
 /** In addition to the live launch and completion proof, nothing else may be using this conversation. */
 function readyToCloseAutomation({ id, projectId, session: original, conversation, action, prompt }: RuleSession): boolean {
   const tab = tabsState.tabs.find(t => t.id === id), session = managedTabs.get(id)?.session
@@ -1749,7 +1762,7 @@ function readyToCloseAutomation({ id, projectId, session: original, conversation
     || draft.beforeFirstEnter || heldInput.has(id) || unsentInputs.has(id)
     || Date.now() - (sessionLastOutputAt.get(id) ?? 0) < MEETING_SETTLE_MS) return false
   if (tab.cli ? other?.session !== session || other.trust.blocked()
-    : quoteTrust.get(session)?.blocked() !== false || sessionDialogMayBeOpen(id) || session.copilotApprovalVisible
+    : quoteTrust.get(session)?.blocked() !== false || sessionDialogMayBeOpen(id) || ruleApprovalVisible(session) || session.copilotQuestionStep
       || session.idleCopilotPrompt === 'draft' || session.copilotInputFrame?.empty === false) return false
   const loop = keepGoingLoops.get(id)
   if (loop?.active || loop?.inFlight || hasActiveReservedTurn(id) || meetingHub.meetingOf(id) || meetingHub.meetingOf('chat:' + id)
@@ -8106,8 +8119,9 @@ function desktopSendTakenOver(tabId: string): void {
   broadcastState()
 }
 
+const approvalChoiceKey = /^(?:[1-9yYnN]|\r|\x1b[[O][AB])$/
 function wslApprovalKey(session: PtySession | undefined, data: string): boolean {
-  return /^(?:[1-9yYnN]|\r|\x1b[[O][AB])$/.test(data) && session?.copilotApprovalVisible === true
+  return approvalChoiceKey.test(data) && session?.copilotApprovalVisible === true
 }
 
 /** Keys from the person's terminal. Passive input (focus, mouse moves, terminal replies) and approval answers are not. */
@@ -18949,11 +18963,20 @@ function gitCursorDraft(tab: DesktopSessionTab, session: PtySession): PromptDraf
   }
 }
 
+/** Only direct answers to a visible CLI prompt can keep a rule's close permission. */
+function answersRulePrompt(tab: DesktopSessionTab | undefined, session: PtySession | undefined, input: string): boolean {
+  if (!tab || !session || input === '\x1b' || input === '\x03') return false
+  if (tab.cli ? session.screenActivity === 'approval-needed' : session.copilotQuestionStep) return true
+  if (!approvalChoiceKey.test(input)) return false
+  const trust = tab.cli ? otherCliInput.get(tab.id)?.trust : quoteTrust.get(session)
+  return trust?.blocked() === true || (!tab.cli && ruleApprovalVisible(session))
+}
+
 /** Record manual input at the point it actually reaches the PTY, including buffered keys. */
-function notePromptInput(tabId: string, input: string, dialogShown = sessionDialogMayBeOpen(tabId)): void {
-  if (!isPassiveTerminalInput(input)) automationCloses.input(tabId)
+function notePromptInput(tabId: string, input: string, dialogShown = sessionDialogMayBeOpen(tabId), direct = false): void {
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
   const session = managedTabs.get(tabId)?.session
+  if (!isPassiveTerminalInput(input)) automationCloses.input(tabId, () => direct && answersRulePrompt(tab, session, input))
   const prompt = promptDrafts.get(tabId)
   if (!prompt) return
   // A quoted question can raise the raw badge mid-redraw. Only a visible
@@ -19089,7 +19112,7 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
   const session = managedTabs.get(tabId)?.session
   const intent = session && wslReviewIntents.get(session)
-  const noteInput = (input: string, dialogShown = false) => notePromptInput(tabId, input, dialogShown)
+  const noteInput = (input: string) => notePromptInput(tabId, input, false)
   if (session) {
     transferGrants.get(session)?.trust?.noteInput(data)
     quoteTrust.get(session)?.noteInput(data)
@@ -19117,7 +19140,7 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
     }, 300)
     return { gitCursorContextAttached: true }
   }
-  noteInput(data, sessionDialogMayBeOpen(tabId))
+  notePromptInput(tabId, data, sessionDialogMayBeOpen(tabId), true)
   noteOtherCliInput(tabId, data, Boolean(tab?.wslDistro && session?.screenActivity === 'approval-needed'))
   let voiceArmed = false
   if (session && tab?.cli === 'codex' && !isPassiveTerminalInput(data)) {

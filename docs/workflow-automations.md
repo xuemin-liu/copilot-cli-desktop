@@ -147,8 +147,11 @@ worktrees on close. **Reopen last closed session** still refers to tabs you clos
 
 Desktop waits for a quiet, idle prompt and checks for up to ten minutes after a completion signal. It skips focused
 tabs, popouts, tabs with side chats, open session tools, drafts, pending approvals and ongoing reviews or handoffs.
-If you take over the conversation, pause automation, restart or unload the session, or restart Desktop, close the
-tab yourself. A session that Desktop cannot verify stays open and still counts toward the tab limit.
+If you take over the conversation, including by queuing a message while the CLI works, close the tab yourself.
+Answering a recognized permission, folder trust or question prompt still allows automatic closure. An issue delivery
+can also wait at the idle prompt for your separate request to merge. Pausing this automation, restarting or unloading
+the session, or restarting Desktop cancels automatic closure. An unverified session stays open and still counts
+toward the tab limit.
 
 ## Limits
 

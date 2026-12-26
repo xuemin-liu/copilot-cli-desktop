@@ -14990,9 +14990,11 @@ for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limi
   assert.deepEqual(saved.sessionArchive.recentCloses ?? [], [])
 }))
 
-for (const scenario of ['idle', 'new turn', 'veto', 'typing', 'browser']) test(`a WSL rule verifies the submitted review before closing (${scenario})`, async () => fixture(async (h, directory) => {
+for (const scenario of ['idle', 'permission', 'boxed permission', 'quoted permission', 'queued', 'new turn', 'veto', 'typing', 'browser']) test(`a WSL rule verifies the submitted review before closing (${scenario})`, async () => fixture(async (h, directory) => {
   const { project, github, rules, answers } = await linuxReviews(h, directory)
-  await automaticReviews(rules, project.id, 'codex')
+  const boxed = scenario === 'boxed permission' || scenario === 'quoted permission'
+  const takeover = scenario === 'queued' || scenario === 'quoted permission'
+  await automaticReviews(rules, project.id, boxed ? 'copilot' : 'codex')
   github.open(1)
   await rules.tick()
   const spawn = h.spawns[0]!
@@ -15001,6 +15003,23 @@ for (const scenario of ['idle', 'new turn', 'veto', 'typing', 'browser']) test(`
   const tab = (await h.request('desktop:get-state')).tabs.find(t => t.title === 'Review PR #1')!
   h.updateSessionId(tab.id, SOURCE)
   h.sessionScreen(tab.id, 'working')
+  if (boxed || scenario === 'queued' || scenario === 'permission') {
+    h.createTestWindow()
+    h.focusMainWindow(false)
+    if (boxed) {
+      const frame = ['╭────────╮', '│ Do you want to run this command? │', '│ ❯ 1. Yes │', '│ 2. No │',
+        '│ ↑/↓ to navigate · enter to select · esc to cancel │', '╰────────╯']
+      if (takeover) frame.push('The earlier prompt is shown above.')
+      spawn.emitData('\x1b[2J\x1b[H' + frame.join('\r\n'))
+      await pause(200)
+    } else if (scenario === 'permission') h.sessionScreen(tab.id, 'approval-needed')
+    else await h.request('desktop:write-tab', tab.id, 'Explain the second finding to me')
+    await h.request('desktop:write-tab', tab.id, '\r')
+    assert.ok(spawn.written.includes('\r'))
+    if (boxed) spawn.emitData('\x1b[2J\x1b[HWorking')
+    h.sessionScreen(tab.id, 'working')
+    await pause(2100) // An emptied draft alone cannot tell whether the person took over.
+  }
   h.sessionScreen(tab.id, 'idle')
   h.advanceRuleClock(11000)
   let submitted = false, reads = 0
@@ -15019,7 +15038,7 @@ for (const scenario of ['idle', 'new turn', 'veto', 'typing', 'browser']) test(`
       body:'Review complete with findings\nFound a problem.\n<!-- ' + marker + ' -->' }]])
   }
   await rules.tick()
-  assert.equal(reads, 1)
+  assert.equal(reads, takeover ? 0 : 1)
   assert.equal(spawn.stopped, false)
   submitted = true
   let requests = 0
@@ -15044,11 +15063,12 @@ for (const scenario of ['idle', 'new turn', 'veto', 'typing', 'browser']) test(`
   await rules.tick()
   h.advanceRuleClock(120000)
   await rules.tick()
-  assert.equal(reads, scenario === 'browser' ? 1 : 2)
+  assert.equal(reads, takeover ? 0 : scenario === 'browser' ? 1 : 2)
   assert.equal(requests, scenario === 'veto' || scenario === 'typing' ? 1 : 0)
   if (scenario === 'typing') assert.ok(spawn.written.includes('draft'))
-  assert.equal(spawn.stopped, scenario === 'idle')
-  assert.equal((await h.request('desktop:get-state')).tabs.some(t => t.id === tab.id), scenario !== 'idle')
+  const shouldClose = scenario === 'idle' || scenario === 'permission' || scenario === 'boxed permission'
+  assert.equal(spawn.stopped, shouldClose)
+  assert.equal((await h.request('desktop:get-state')).tabs.some(t => t.id === tab.id), !shouldClose)
 }))
 
 test('a WSL review waits for a free slot without asking Linux, and the next one starts when a review is done', async () => fixture(async (h, directory) => {

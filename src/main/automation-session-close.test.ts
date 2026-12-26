@@ -57,6 +57,21 @@ test('taking over a delivery before the closure poll is not separate merge appro
   assert.deepEqual(await h.poll(), { closed:0, reads:0 })
 })
 
+for (const kind of ['review', 'automatic merge', 'separate approval']) {
+  test('a message queued during work takes over the session for ' + kind, async () => {
+    const h = fixture()
+    h.closes.started(h.tab.id, h.session, h.rule, kind === 'review'
+      ? { kind:'review', verify:async () => true }
+      : { kind:'delivery', separateApproval:kind === 'separate approval' })
+    h.activity('working')
+    h.closes.input(h.tab.id)
+    h.activity('idle')
+    if (kind !== 'review') h.deliver()
+    assert.deepEqual(await h.poll(), { closed:0, reads:0 })
+    assert.equal((await h.poll(120000)).closed, 0)
+  })
+}
+
 for (const reason of ['open in this idle interval','closed after idle','ambiguous timing']) {
   test('wait for post-merge work when ' + reason, async () => {
     const h = fixture()

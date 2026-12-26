@@ -62,16 +62,17 @@ export class AutomationSessionCloses {
     }
   }
 
-  input(id: string): void {
+  input(id: string, answersPrompt?: () => boolean): void {
     const run = this.runs.get(id)
     if (!run) return
     run.revision++
-    // A delivery can wait at an idle prompt for a separate request to merge.
-    if (run.expires || run.action.kind === 'investigation') this.forget(id)
-    else if (run.idleAt !== undefined) {
-      if (run.action.kind === 'delivery' && run.action.separateApproval) run.lastIdleInput = this.now()
-      else this.forget(id)
-    }
+    if (run.expires || run.action.kind === 'investigation') return this.forget(id)
+    if (answersPrompt?.()) return
+    // A separate merge request belongs at the idle prompt. A message queued while
+    // the CLI is working takes over the session even if its draft is empty by idle.
+    if (run.idleAt !== undefined && run.action.kind === 'delivery' && run.action.separateApproval)
+      run.lastIdleInput = this.now()
+    else this.forget(id)
   }
 
   note(id: string, session: Process, event: 'activity' | 'status' | 'binding' | 'reset'): void {
@@ -128,8 +129,9 @@ export class AutomationSessionCloses {
     const due: Run[] = []
     const now = this.now()
     for (const run of this.runs.values()) {
-      if (!allowed(run.projectId) || (run.expires && run.expires <= now)) { this.runs.delete(run.id); continue }
-      if (!run.expires || run.waitingForWork || run.idleAt === undefined || now < run.idleAt + SETTLE
+      if (run.expires && run.expires <= now) { this.runs.delete(run.id); continue }
+      // Another project's pause can invalidate just this tick. interrupt() cancels the affected runs.
+      if (!run.expires || !allowed(run.projectId) || run.waitingForWork || run.idleAt === undefined || now < run.idleAt + SETTLE
         || now < run.next || !run.conversation || !idle(run.session)) continue
       try { if (!ready(run)) continue } catch { continue } // A failed local check affects only this session.
       due.push(run)
