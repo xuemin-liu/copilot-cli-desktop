@@ -9,7 +9,7 @@ import { createWorkspaceProfile } from './desktop-config.js'
 import { ProjectSchedules, nextDaily, scheduledArgs, scheduleSessionIds, type ProjectScheduleInput, type ScheduleHost } from './project-schedules.js'
 import { SESSION_CLIS, sessionCliLabel } from './session-cli.js'
 import { scheduledProfile } from './project-schedule-policy.js'
-import { ScheduleDialog } from '../renderer/components/ProjectSchedules.js'
+import { ScheduleDialog, loadScheduleClis } from '../renderer/components/ProjectSchedules.js'
 
 const input: ProjectScheduleInput = { projectId: 'project', cli: 'codex', timing: { kind: 'once', at: 1000 }, text: 'inspect CI' }
 const host: ScheduleHost = { paused: () => false, busy: () => false, launch: async () => 'session', changed: () => {} }
@@ -470,6 +470,50 @@ test('input validation, masking, schedule limits and launch errors', async () =>
   await store.tick(1000)
   assert.equal(store.list()[0]?.status, 'held')
   assert.doesNotMatch(JSON.stringify(store.list()), /private/)
+  store.close()
+})
+
+test('project switch drops delayed CLI availability from the previous environment',async()=>{
+  const ids:string[]=[], accepted:string[]=[]
+  let late!:()=>void
+  const list=async(id:string)=>{
+    ids.push(id)
+    if(id==='windows')await new Promise<void>(resolve=>{late=resolve})
+    return []
+  }
+  const cancel=loadScheduleClis('windows',list,()=>accepted.push('windows'),error=>{throw error})
+  cancel()
+  loadScheduleClis('ubuntu',list,()=>accepted.push('ubuntu'),error=>{throw error})
+  late()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(ids,['windows','ubuntu'])
+  assert.deepEqual(accepted,['ubuntu'])
+})
+
+test('a due WSL schedule passes the exact occurrence once across concurrent ticks and restart',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'wsl-schedule-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const file=join(dir,'schedules.sqlite')
+  const location={name:'Ubuntu',guid:'11111111-2222-3333-4444-555555555555',root:'/home/u/repo'}
+  const workspace={...createWorkspaceProfile('.'),path:null,wsl:location,id:input.projectId}
+  const markup=renderToStaticMarkup(<ScheduleDialog rows={[]} profiles={[workspace]} activeProfileId={workspace.id}
+    paused={false} pausedProjects={[]} error={null} close={()=>{}} />)
+  assert.match(markup,/Ubuntu.*home\/u\/repo/)
+  const calls:string[][]=[]
+  const linux:ScheduleHost={...host,launch:async(row,occurrence,current)=>{
+    assert.equal(current(),true)
+    assert.equal(row.snapshot,'a'.repeat(64))
+    calls.push(scheduledArgs(row.cli,occurrence,row.text,'/usr/bin/copilot'))
+    return 'linux-session'
+  }}
+  let store=new ProjectSchedules(file,linux)
+  store.create({...input,cli:'copilot'},'a'.repeat(64),'default',0)
+  await Promise.all([store.tick(1000),store.tick(1000)])
+  store.close()
+  store=new ProjectSchedules(file,linux)
+  await store.tick(1200)
+  assert.deepEqual(calls,[scheduledArgs('copilot',store.list()[0]!.history[0]!.id,input.text,'/usr/bin/copilot')])
+  assert.equal(store.list()[0]?.history[0]?.sessionId,'linux-session')
   store.close()
 })
 

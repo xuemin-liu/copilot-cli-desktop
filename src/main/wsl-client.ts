@@ -41,7 +41,7 @@ type GitRequest = Extract<WslRequest, { op: 'git' }>
 /** A read that timed out on its own. The channel stays open and the next poll may simply ask again. */
 export class WslReadTimeout extends Error {}
 
-const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['prompt-status', 'packs', 'plugins', 'browse', 'list', 'open', 'read', 'file-proof', 'clis', 'session-title', 'switch-read', 'worktrees', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'rule-worktree'])
+const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['prompt-status', 'packs', 'plugins', 'browse', 'list', 'open', 'read', 'file-proof', 'clis', 'session-title', 'switch-read', 'worktrees', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'workflow-pull-check', 'rule-worktree', 'workflow-read', 'workflow-observe', 'workflow-checkout'])
 const READ_GIT = new Set(['status', 'diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'head-commit', 'branches', 'rescan'])
 // Room for timed-out reads whose answers may still arrive. Past it, the channel is closed as before.
 const MAX_EXPIRED = 64
@@ -489,7 +489,7 @@ export class WslClient {
       this.close(new Error(request.op === 'browse' ? message : 'WSL timed out. Check the Linux workspace and reopen the tab.'))
       // A checkout gets the time the person allows worktrees, and a minute more so Linux Git reports its own timeout first.
     }, request.op === 'prompt-status' ? 3000 : request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000
-      : request.op === 'reviewer-turn' || request.op === 'reviewer-open' ? 660_000
+      : request.op === 'tier-run' || request.op === 'tier-prepare' || request.op === 'reviewer-turn' || request.op === 'reviewer-open' ? 660_000
       : request.op === 'usage' ? 3000 : request.op === 'quota' ? 25_000
       : request.op === 'change-plugin' ? 240_000
       : request.op === 'change-pack' || request.op === 'plugins' || request.op === 'switch-create' ? 180_000

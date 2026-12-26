@@ -4,9 +4,10 @@ import { MEETING_ID_PATTERN } from './meeting.js'
 import { GUEST_MATERIAL, handleGuestRequest, type GuestDeps, type GuestMailbox, type GuestSeat } from './meeting-guests.js'
 import { MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS, MAX_MEETING_ROLE_CHARS, MAX_MEETING_TOPIC_CHARS } from './meeting-messages.js'
 import type { WslRelayEndpoint } from './wsl-client.js'
-import type { WslMeetingRequest, WslMeetingResponse, WslPrAction } from './wsl-protocol.js'
+import type { WslHostPrompt, WslMeetingRequest, WslMeetingResponse, WslPrAction } from './wsl-protocol.js'
 import { matchesWslPlan, validWslPr } from './wsl-pr-review.js'
 import { readDeliveryTarget, type DeliveryTarget } from './deliver-pr.js'
+import { validGithubRepository } from './workflow-github.js'
 
 const validPost = (text: unknown): text is string => typeof text === 'string' && !!text.trim() && text.length <= MAX_MEETING_POST_CHARS && !text.includes('\0')
 type Start = Extract<WslMeetingRequest, { command: 'start' }>
@@ -21,6 +22,14 @@ function validRequest(value: unknown): value is WslMeetingRequest {
   if ('verifySnapshot' in request && (request.command !== 'show'
     || !validVerification(request.name, request.offset, request.verifySnapshot))) return false
   switch (request.command) {
+    case 'pr-start': {
+      const loop = request.loop
+      if (!Number.isSafeInteger(request.offset) || request.offset < 0 || !loop) return false
+      if (loop.kind === 'queue-on' || loop.kind === 'queue-off') return true
+      return (loop.kind === 'review' || loop.kind === 'fix')
+        && (loop.number === null || (Number.isSafeInteger(loop.number) && loop.number > 0))
+        && (loop.repository === null || (typeof loop.repository === 'string' && validGithubRepository(loop.repository)))
+    }
     case 'pr-reviewers': return validWslPr(request, validPost)
     case 'join':
       return typeof request.id === 'string' && MEETING_ID_PATTERN.test(request.id)
@@ -53,6 +62,7 @@ const refuse = (message: string): WslMeetingResponse => ({ ok: false, message })
 
 export interface WslHost {
   external?: boolean
+  prStart?(request: Extract<WslMeetingRequest, {command:'pr-start'}>, current: () => boolean): Promise<WslMeetingResponse>
   prReviewers?(request: WslPrAction, current: () => boolean, signal: AbortSignal): Promise<WslMeetingResponse>
   disconnect?(): void
   approve(request: WslMeetingRequest | { command: 'share-changes'; meetingId: string; wanted(): boolean }, current: () => boolean, wanted?: () => boolean): Promise<boolean | string>
@@ -70,6 +80,7 @@ export interface WslHost {
 export class WslMeeting implements WslRelayEndpoint {
   private seat: GuestSeat | undefined
   private consumed = -1
+  private reviewPrompt?: WslHostPrompt | undefined
   private plan: DeliveryTarget | null = null
   private disposed = false
   private question: { key: string; result: Promise<boolean | string>; expires: number; waiting: number } | undefined
@@ -240,6 +251,12 @@ export class WslMeeting implements WslRelayEndpoint {
     if (!validRequest(value)) return refuse('Invalid WSL meeting command.')
     const tab = this.current()
     if (!tab || this.disposed || signal.aborted) return refuse('This WSL session is no longer available. Restart the tab.')
+    if (value.command === 'pr-start') {
+      if (!this.deps.ready() || this.host?.external || !this.host?.prStart || value.offset <= this.consumed
+        || this.seat?.closed === null || this.starting) return refuse('Ask in a new Copilot message outside any meeting.')
+      this.consumed = value.offset
+      return this.host.prStart(value, () => this.live() && !signal.aborted && this.seat?.closed !== null && this.consumed === value.offset)
+    }
     if (value.command === 'join' || (value.command === 'pr-reviewers' && value.action === 'start')) {
       if (this.starting) this.abandonStart()
       if (this.question && Number.isFinite(this.question.expires)) this.question = undefined
@@ -249,7 +266,10 @@ export class WslMeeting implements WslRelayEndpoint {
       if (value.action === 'start') {
         if ((value.prompt.intent === 'confirm') !== !!this.host.external) return refuse('Invalid launch for this review.')
         if (this.seat?.closed === null) return refuse('Finish the current meeting first.')
-        if (!this.host.external && (value.prompt.intent === 'deliver-pr'
+        if (value.retryOf !== undefined) {
+          if (this.reviewPrompt?.offset !== value.prompt.offset || this.reviewPrompt.intent !== value.prompt.intent
+            || value.prompt.offset !== this.consumed) return refuse('Retry in the original review turn.')
+        } else if (!this.host.external && (value.prompt.intent === 'deliver-pr'
           ? !this.plan || value.prompt.offset !== this.consumed : value.prompt.offset <= this.consumed)) {
           return refuse('Ask for a new review or complete the agreed delivery in its original turn.')
         }
@@ -260,6 +280,7 @@ export class WslMeeting implements WslRelayEndpoint {
       }
       const result = await this.host.prReviewers(value, () => this.live() && !signal.aborted, signal)
       if (result.ok && value.action === 'start') {
+        this.reviewPrompt = value.retryOf ? undefined : value.prompt
         this.consumed = value.prompt.offset
         this.plan = null
       }

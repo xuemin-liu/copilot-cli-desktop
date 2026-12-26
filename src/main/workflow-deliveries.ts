@@ -7,6 +7,8 @@ export type DeliveryState = 'queued' | 'submitting' | 'submitted' | 'answered' |
 export interface DeliveryBatch {reservation:string;head:string;members:{source:string;version:string}[]}
 export interface WorkflowDelivery {
   batch?:DeliveryBatch;
+  /** View only. Retry is rechecked against the original enrollment by the main process. */
+  retryUnavailable?:true;
   id: string; sessionId: string; source: string; revision: string; scope: string; text: string; state: DeliveryState
 }
 const identifier = (value: string): boolean => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/.test(value)
@@ -52,11 +54,26 @@ export class WorkflowDeliveries {
       if(version===1)this.db.exec('ALTER TABLE deliveries ADD COLUMN batch TEXT')
       this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS one_submission ON deliveries(session)
           WHERE state IN ('submitting','submitted','uncertain');
+        CREATE TABLE IF NOT EXISTS wsl_delivery_targets(
+          delivery TEXT PRIMARY KEY REFERENCES deliveries(id) ON DELETE CASCADE,
+          project TEXT NOT NULL, session TEXT NOT NULL);
         UPDATE deliveries SET state='uncertain' WHERE state IN ('submitting','submitted');
         PRAGMA user_version=2; COMMIT;`)
     } catch (error) { this.db.close(); throw error }
   }
   close(): void { this.db.close() }
+  /** The scoped recipient is opaque once a tab closes. Keep the verified task
+   * identity with its journal rows, including unresolved rows from before upgrade. */
+  bindWslTarget(recipient:string, project:string, session:string):void {
+    if(!/^wsl:[a-f0-9]{64}$/.test(recipient)||!project||!session)throw new Error('Invalid WSL handoff target')
+    this.db.prepare(`INSERT OR IGNORE INTO wsl_delivery_targets(delivery,project,session)
+      SELECT id,?,? FROM deliveries WHERE session=? AND source IN ('keep-going','schedule')
+      AND state IN ('queued','submitting','submitted','uncertain')`).run(project,session,recipient)
+  }
+  hasWslHandoff(project:string,session:string):boolean {
+    return !!this.db.prepare(`SELECT 1 FROM wsl_delivery_targets t JOIN deliveries d ON t.delivery=d.id
+      WHERE t.project=? AND t.session=? AND d.state IN ('submitting','submitted','uncertain') LIMIT 1`).get(project,session)
+  }
   enqueue(input: Omit<WorkflowDelivery, 'id' | 'state'>): WorkflowDelivery {
     if (![input.sessionId,input.source,input.revision,input.scope].every(identifier) || typeof input.text !== 'string' || input.text.length > 12_000)
       throw new WorkflowDeliveryRejected('Invalid delivery')

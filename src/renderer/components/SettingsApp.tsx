@@ -238,7 +238,21 @@ function TieredReviewEditor({ snapshot, catalogs, save }: { snapshot: DesktopSet
   const [draft, setDraft] = useState<TieredReviewSettings | null>(null)
   const [saving, setSaving] = useState(false)
   const global = snapshot.tieredReview ?? DEFAULT_TIERED_REVIEW
-  const profile = snapshot.profiles.find(profile => !profile.wsl && !profile.general && profile.id === scope)
+  const profile = snapshot.profiles.find(profile => !profile.general && profile.id === scope)
+  const linuxId = profile?.wsl ? profile.id : undefined
+  const [linuxModels, setLinuxModels] = useState<ModelCatalogs>({})
+  useEffect(() => {
+    setLinuxModels({})
+    if (!linuxId) return
+    let active = true
+    for (const cli of ['claude','codex'] as const) {
+      void window.copilotDesktopSettings.getModelCatalog(cli, false, linuxId).catch(() => []).then(models => {
+        if (active) setLinuxModels(old => ({ ...old, [cli]: models }))
+      })
+    }
+    return () => { active = false }
+  }, [linuxId])
+  const available = linuxId ? linuxModels : catalogs
   const current = draft ?? profile?.tieredReview ?? global
   const inherited = Boolean(profile && !profile.tieredReview && !draft)
   const defaults = tierDefaults(current.tier)
@@ -258,7 +272,7 @@ function TieredReviewEditor({ snapshot, catalogs, save }: { snapshot: DesktopSet
     <legend>Manual PR review</legend>
     <label>Settings for<select value={profile?.id ?? ''} onChange={event => { setScope(event.target.value); setDraft(null) }}>
       <option value="">Desktop default</option>
-      {snapshot.profiles.filter(profile => !profile.wsl && !profile.general).map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
+      {snapshot.profiles.filter(profile => !profile.general).map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
     </select></label>
     <label>Review tier<select value={current.tier} onChange={event => update({ tier: event.target.value as ReviewTier })}>
       {REVIEW_TIERS.map(tier => <option key={tier} value={tier}>{REVIEW_TIER_LABEL[tier]}</option>)}
@@ -270,9 +284,9 @@ function TieredReviewEditor({ snapshot, catalogs, save }: { snapshot: DesktopSet
       {current.tier === 'lite' && numberField('Votes required', 'quorum', MAX_REVIEWER_ENTRIES, defaults.quorum)}
       {numberField('Total timeout (minutes)', 'timeoutMinutes', 60, defaults.timeoutMinutes)}
       <div className="settings-grid-wide">
-        <ReviewerEditor explicit entries={current.reviewers} catalogs={catalogs} minEntries={0} onChange={reviewers => update({ reviewers })} />
+        <ReviewerEditor explicit entries={current.reviewers} catalogs={available} minEntries={0} onChange={reviewers => update({ reviewers })} />
         {usesChecker(current.tier) && <ReviewerEditor explicit checker entries={current.checker ? [current.checker] : []}
-          catalogs={catalogs} minEntries={0} maxEntries={1} onChange={entries => update({ checker: entries[0] ?? null })} />}
+          catalogs={available} minEntries={0} maxEntries={1} onChange={entries => update({ checker: entries[0] ?? null })} />}
       </div>
     </>}
     <div className="settings-actions settings-grid-wide">
@@ -1762,8 +1776,9 @@ export function SettingsApp(): JSX.Element | null {
           <span>rounds</span>
         </div>
         <p className="settings-disclaimer">
-          On by default with 9 rounds. When another review round would be needed, the author records the remaining findings
-          on the pull request and proceeds with the remaining workflow steps. Changes apply to new pull request reviews.
+          Each run allows 9 rounds by default. At the limit, the author records outstanding findings on the PR.
+          Fixing a verified blocker starts one fresh run (up to 18 rounds total by default).
+          If blockers remain at the second limit, the PR stays open. Changes apply to new runs.
         </p>
         <label className="settings-row settings-row-number">
           PR reviewer timeout (minutes)

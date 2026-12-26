@@ -1,4 +1,5 @@
 import type { DesktopSessionTab } from './types.js'
+import { linuxTaskRecovery } from './workflow-capabilities.js'
 import type { MeetingView } from './meeting.js'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
 import type { WorkflowTask } from './workflow-types.js'
@@ -14,7 +15,7 @@ export const ATTENTION_REASONS = ['Session stopped unexpectedly', 'Needs approva
 export type AttentionReason = typeof ATTENTION_REASONS[number]
 /** A scheduled prompt held for the person, shown with its preview and due time beside Send now and Discard. */
 export interface HeldPrompt { id: string; preview: string; dueAt: number; hold: OccurrenceHold; sendBlocked?: string; repeatId?: string }
-export interface AttentionItem { tabId: string; sessionId?: string; subjectId?:string; evidence?:string[]; title: string; reasons: AttentionReason[]; key: string; held?: HeldPrompt[] }
+export interface AttentionItem { tabId: string; sessionId?: string; reviewUrl?: string; recovery?: string; subjectId?:string; evidence?:string[]; title: string; reasons: AttentionReason[]; key: string; held?: HeldPrompt[] }
 /** Desktop sends that may need the person: a loop that stopped by itself, a scheduled prompt held for them. */
 export interface AttentionExtras { keepGoing?: readonly KeepGoingView[]; schedules?: readonly ScheduleView[] }
 const heldOccurrences=(schedules:readonly ScheduleView[],sessionId:string|null|undefined,hold:'missed'|'target'):ScheduleView[]=>
@@ -55,25 +56,33 @@ export function workflowAttention(tabs: readonly DesktopSessionTab[], meetings: 
   const stuck=new Set(posts.filter(post=>post.state==='uncertain'||now-post.createdAt>=POST_STUCK_MS).map(post=>post.grantId))
   const unsettled=(sessionId:string|null|undefined):FollowupGrant|undefined=>grants.find(g=>g.sessionId===sessionId&&stuck.has(g.id))
   const key = (tab: DesktopSessionTab) => tab.wslDistro ? tab.wslPromptRecipient ?? null : tab.lastSessionId
+  // WSL prompts use a distribution-bound recipient. Tasks still use the CLI session ID.
+  const taskSession=(tab:DesktopSessionTab)=>{
+    const task=tasks.find(t=>t.sessionId===tab.lastSessionId && t.outcome!=='completed' && t.outcome!=='cancelled')
+    if (task?.repositoryPath?.startsWith('wsl:'))
+      return tab.wslDistro && tab.workspaceProfileId===task.projectId ? tab.lastSessionId : null
+    return tab.wslDistro ? null : tab.lastSessionId
+  }
   for (const tab of tabs) {
     const recipient = key(tab)
+    const session=taskSession(tab)
     const reasons: AttentionReason[] = []
     if (tab.status === 'crashed') reasons.push('Session stopped unexpectedly')
     if (tab.status === 'approval-needed') reasons.push('Needs approval')
     const hosted = meetings.filter(m => m.hostTabId === tab.id || m.hostDesktopTabId === tab.id)
     if (hosted.some(m => m.stage === 'paused')) reasons.push('Review meeting paused')
     if (hosted.some(m => m.stage === 'host' && m.hostBlock)) reasons.push('Co-work waiting for the host')
-    const task = tasks.find(t => t.sessionId === recipient && t.outcome !== 'completed' && t.outcome !== 'cancelled')
+    const task = tasks.find(t => t.sessionId === session && t.outcome !== 'completed' && t.outcome !== 'cancelled')
     if(task?.origin==='automation'&&task.outcome==='unknown'&&!task.awaitingSubmission)reasons.push('Task outcome needs review')
     if(task?.resources?.worktree==='missing')reasons.push('Task resource unavailable')
     if (task?.outcome === 'ready') reasons.push('Ready for review')
     if (task?.outcome === 'needs-input') reasons.push('Task needs input')
     if (task?.outcome === 'blocked' || task?.outcome === 'failed') reasons.push('Task blocked or failed')
-    const grant=grants.find(g=>g.sessionId===recipient&&!SETTLED_HEALTH.includes(g.health))
+    const grant=grants.find(g=>g.sessionId===session&&!SETTLED_HEALTH.includes(g.health))
     if(grant)reasons.push('Follow-ups need attention')
-    const postGrant=unsettled(recipient)
+    const postGrant=unsettled(session)
     if(postGrant)reasons.push('PR post needs checking')
-    const uncertain=deliveries.filter(d=>d.sessionId===recipient&&d.state==='uncertain')
+    const uncertain=deliveries.filter(d=>(d.sessionId===session||(tab.wslDistro&&d.sessionId===recipient))&&d.state==='uncertain')
     if(uncertain.length)reasons.push('Handoff needs reconciliation')
     const loop=extras.keepGoing?.find(view=>view.tabId===tab.id&&view.needsAttention)
     if(loop)reasons.push('Keep going stopped')
@@ -84,7 +93,7 @@ export function workflowAttention(tabs: readonly DesktopSessionTab[], meetings: 
       result.push({tabId:tab.id,subjectId:subject,title:attentionTitle(tab.title),reasons,evidence:facts,key:JSON.stringify(facts),...(actions.length?{held:actions}:{})})}
 
   }
-  const represented=new Set(tabs.map(key))
+  const represented=new Set(tabs.flatMap(tab=>[tab.wslDistro ? key(tab) : null,taskSession(tab)]))
   const closedTasks=[...tasks].sort((a,b)=>Number(['completed','cancelled'].includes(a.outcome))-Number(['completed','cancelled'].includes(b.outcome))||b.updatedAt-a.updatedAt)
   for(const task of closedTasks){
     if(represented.has(task.sessionId))continue
@@ -105,7 +114,10 @@ export function workflowAttention(tabs: readonly DesktopSessionTab[], meetings: 
     if(missed.length)reasons.push('Scheduled prompt missed')
     if(unsent.length)reasons.push('Scheduled prompt not sent')
     if(reasons.length){const facts=evidence(task.sessionId,reasons,task,[],grant??postGrant,uncertain,undefined,missed,unsent),actions=scheduleActions([...missed,...unsent])
-      result.push({tabId:`task:${task.id}`,sessionId:task.sessionId,subjectId:task.sessionId,title:attentionTitle(task.title),reasons,evidence:facts,key:JSON.stringify(facts),...(actions.length?{held:actions}:{})})}
+      const target=task.reviewOnly
+        ? task.pullUrl ? {reviewUrl:task.pullUrl} : {recovery:'Check the review in Tasks.'}
+        : task.repositoryPath?.startsWith('wsl:') ? {recovery:linuxTaskRecovery(task.sessionId)} : {sessionId:task.sessionId}
+      result.push({tabId:`task:${task.id}`,...target,subjectId:task.sessionId,title:attentionTitle(task.title),reasons,evidence:facts,key:JSON.stringify(facts),...(actions.length?{held:actions}:{})})}
 
   }
   for(const delivery of deliveries){

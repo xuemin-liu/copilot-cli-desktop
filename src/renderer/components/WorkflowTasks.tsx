@@ -5,15 +5,18 @@ import type { DesktopSessionTab, WorkspaceProfile } from '../../main/types.js'
 import type { TieredReviewSettings } from '../../main/tiered-review-settings.js'
 import type { TieredReviewView } from '../../main/tiered-review.js'
 import { isTaskConversation, tabSupportsTaskReporting } from '../../main/workflow-capabilities.js'
+import { WorkflowSessionLink } from './WorkflowSessionLink.js'
 import type { FollowupGrant,FollowupDefault } from '../../main/workflow-followups.js'
 import { ReviewPrForm, TaskFollowups } from './WorkflowFollowups.js'
 import { TieredReviewResults } from './TieredReviewResults.js'
 
 export function WorkflowTasks({ tasks, error, notice, followups=[],prPosts=[],defaults=[],tabs=[],warnings=[],
-  profiles=[],activeProfileId, tieredReviewDefault, tieredReviews=[] }: {
+  projectSchedules=[],automation,profiles=[],activeProfileId, tieredReviewDefault, tieredReviews=[] }: {
   tasks: readonly WorkflowTask[]; error?: string | null; notice?: string | null; followups?: readonly FollowupGrant[]
   prPosts?: readonly import('../../main/types.js').PrPostView[]; defaults?: readonly FollowupDefault[]
   tabs?: readonly DesktopSessionTab[]; warnings?: readonly { tabId: string; message: string }[]
+  projectSchedules?: import('../../main/types.js').DesktopState['projectSchedules']
+  automation?: import('../../main/types.js').DesktopState['workflowAutomation']
   profiles?: readonly WorkspaceProfile[]; activeProfileId?: string | null | undefined
   tieredReviewDefault?: TieredReviewSettings | undefined; tieredReviews?: readonly TieredReviewView[]
 }): JSX.Element | null {
@@ -24,8 +27,13 @@ export function WorkflowTasks({ tasks, error, notice, followups=[],prPosts=[],de
   const known=tabs.filter(isTaskConversation)
   const notices = warnings.filter(warning => known.some(tab => tab.id === warning.tabId))
   const selected=known.find(tab=>tab.id===sessionChoice)??known[0]
+  const linuxProjects = new Map(profiles.filter(p=>p.wsl && !p.general).map(p=>[p.id,p.name]))
+  const schedules = projectSchedules.filter(row=>linuxProjects.has(row.projectId) && row.history.length)
+  const rules = automation?.rules.filter(rule=>linuxProjects.has(rule.projectId)) ?? []
+  const launches = automation?.previews.filter(item=>rules.some(rule=>rule.id===item.ruleId)
+    && (item.refusal || ['uncertain','launching','started'].includes(item.state))) ?? []
   const hasTieredWorkspace = profiles.some(profile => !profile.general && (profile.tieredReview?.tier ?? tieredReviewDefault?.tier ?? 'existing') !== 'existing')
-  if (!tasks.length && !error && !notice && !known.length && !hasTieredWorkspace && !tieredReviews.length) return null
+  if (!linuxProjects.size && !tasks.length && !error && !notice && !known.length && !hasTieredWorkspace && !tieredReviews.length) return null
   const finish = (id: string, action: TaskAction): void => {
     setFailure(null)
     void window.copilotDesktop.taskAction(id, action).catch(() => setFailure('The task could not be updated. Try again.'))
@@ -40,7 +48,12 @@ export function WorkflowTasks({ tasks, error, notice, followups=[],prPosts=[],de
   const renderArtifacts=(artifacts:readonly TaskArtifact[]=[]):JSX.Element[]=>artifacts.map((artifact,index)=><p key={index}>{artifact.kind==='url'
     ?<button type="button" title={artifact.value} onClick={()=>{void window.copilotDesktop.openExternalUrl(artifact.value).catch(()=>setFailure('The artifact could not be opened.'))}}>{artifact.label} · {artifact.value}</button>
     :<span>{artifact.label}: {artifact.value}</span>}</p>)
-  const renderTasks = (items: readonly WorkflowTask[]): JSX.Element => <ul>{items.map(task => <li key={task.id}>
+  const renderTasks = (items: readonly WorkflowTask[]): JSX.Element => <ul>{items.map(task => {
+    const linux = task.repositoryPath?.startsWith('wsl:')
+    const tab = linux
+      ? tabs.find(t=>!t.remote && t.wslDistro && t.workspaceProfileId===task.projectId && t.lastSessionId===task.sessionId)
+      : known.find(t=>t.lastSessionId===task.sessionId)
+    return <li key={task.id}>
       <strong>{task.title}</strong><span>{task.outcome}{task.awaitingSubmission ? ' · Awaiting submitted work' : ''}</span><p>{task.summary}</p>
       {task.question && <p><strong>Question:</strong> {task.question}</p>}
       <details><summary>Task details</summary>
@@ -48,7 +61,7 @@ export function WorkflowTasks({ tasks, error, notice, followups=[],prPosts=[],de
         <p>Origin: {task.origin ?? 'human'}{task.createdAt ? ` · Created ${new Date(task.createdAt).toLocaleString()}` : ''}</p>
         {task.completion&&<p>{task.completion.kind==='person'?'Completed by the person':`Verified merged: ${task.completion.repository} #${task.completion.number} · Head ${task.completion.head}`} · {new Date(task.completion.at).toLocaleString()}</p>}
         {task.repositoryPath && <p>Repository: {task.repositoryPath}</p>}
-        {task.resources&&<p>Session: {task.resources.session} · Worktree: {task.resources.worktree}{task.resources.checkedAt?` (checked ${new Date(task.resources.checkedAt).toLocaleTimeString()})`:''}</p>}
+        {!task.reviewOnly && task.resources&&<p>Session: {task.resources.session} · Worktree: {task.resources.worktree}{task.resources.checkedAt?` (checked ${new Date(task.resources.checkedAt).toLocaleTimeString()})`:''}</p>}
         {task.worktreePath && <p>Last recorded worktree: {task.worktreePath}{task.branch ? ` · ${task.branch}` : ''}</p>}
         {task.comparisonGroup && <p>Comparison group: {task.comparisonGroup}</p>}
         {task.meetingIds?.length ? <p>Review meetings: {task.meetingIds.join(', ')}</p> : null}
@@ -61,24 +74,30 @@ export function WorkflowTasks({ tasks, error, notice, followups=[],prPosts=[],de
           </div>)}
         </details>}
       </details>
-      <button type="button" onClick={() => { void window.copilotDesktop.openSessionHistory(task.sessionId).catch(() => setFailure('The linked session could not be opened.')) }}>Open session</button>
+      {!task.reviewOnly && <WorkflowSessionLink sessionId={task.sessionId} task={task} tabs={tabs} onError={setFailure} />}
       {task.validation.map((check, index) => <span key={index}>{check.name}: {check.status}{check.revision ? ` · ${check.revision}` : ''}</span>)}
       {task.outcome !== 'completed' && task.outcome !== 'cancelled' && <>
         <label>Recorded outcome<select value={task.outcome} onChange={event=>finish(task.id,event.target.value as TaskAction)}>
           {['unknown','working','needs-input','ready','blocked','failed'].map(value=><option key={value} value={value}>{value}</option>)}
         </select></label>
-        {(() => {
-          const tab=known.find(tab=>tab.lastSessionId===task.sessionId)
-          if(!tab)return <p>The session is not open. Open it from History to continue.</p>
+        {!task.reviewOnly && (() => {
+          if(!tab)return linux ? null : <p>The session is not open. Open it from History to continue.</p>
           if (tabSupportsTaskReporting(tab)) return null
           return <p>Structured reports are unavailable. Set the outcome manually.</p>
         })()}
+        {task.reviewOnly && task.reviewExtension && <button type="button" disabled={pending} onClick={async()=>{
+          setFailure(null)
+          setPending(true)
+          try { await window.copilotDesktop.extendFollowup(task.reviewExtension!) }
+          catch { setFailure('Could not extend this review. Check Tasks and try again.') }
+          finally { setPending(false) }
+        }}>Allow ten more</button>}
         <button type="button" onClick={() => finish(task.id, 'completed')}>Mark complete</button>
-        <button type="button" title="End task tracking; the CLI session keeps running" onClick={() => finish(task.id, 'cancelled')}>End tracking</button>
-        <TaskFollowups taskId={task.id} projectId={task.projectId} createdAt={task.createdAt} projectDefault={defaults.find(value=>value.projectId===task.projectId)} grant={followups.find(g=>g.taskId===task.id)} posts={prPosts} />
+        <button type="button" title={task.reviewOnly ? 'Stop this review and monitoring' : 'End task tracking; the CLI session keeps running'} onClick={() => finish(task.id, 'cancelled')}>End tracking</button>
+        {!task.reviewOnly && <TaskFollowups linux={!!linux} taskId={task.id} projectId={task.projectId} createdAt={task.createdAt} projectDefault={defaults.find(value=>value.projectId===task.projectId)} grant={followups.find(g=>g.taskId===task.id)} posts={prPosts} />}
       </>}
       {['completed','cancelled'].includes(task.outcome)&&<button type="button" title="Deletes only this local task record; sessions, files, worktrees and handoff evidence are kept" onClick={()=>{if(window.confirm(`Delete local task history for "${task.title}"? Its request copy and report history will be removed. Sessions, files, worktrees and handoff evidence are kept.`))finish(task.id,'delete')}}>Delete task history</button>}
-    </li>)}</ul>
+    </li>})}</ul>
   return <details className="needs-you workflow-tasks"><summary>Tasks · {tasks.length}{notices.length > 0 ? ' · Check tracking' : ''}</summary>
     {failure && <p role="status">{failure}</p>}
     {error && <p role="status">{error}</p>}
@@ -94,6 +113,12 @@ export function WorkflowTasks({ tasks, error, notice, followups=[],prPosts=[],de
       <p>Track an existing conversation, or end its current task and start another at a verified idle, empty prompt. This records an Unknown outcome; it sends no input and grants no tools.</p>
       <button disabled={pending||!title.trim()} type="submit">{tasks.some(task=>task.sessionId===selected?.lastSessionId&&!['completed','cancelled'].includes(task.outcome))?'End current task and track another':'Track this conversation'}</button>
     </form>}
+    {!!(schedules.length || rules.length) && <details>
+      <summary>WSL automatic work</summary>
+      {schedules.map(row=><p key={row.id}>{linuxProjects.get(row.projectId)} · {row.cli} schedule · {row.status} · {row.history[0]!.result}</p>)}
+      {rules.map(rule=><p key={rule.id}>{rule.repository} · {rule.template} · {rule.health}</p>)}
+      {launches.slice(0,10).map(item=><p key={item.id}>{item.title} · {item.state}{item.refusal && ' · '+item.refusal}</p>)}
+    </details>}
     <ReviewPrForm profiles={profiles} activeProfileId={activeProfileId} defaults={tieredReviewDefault} />
     <TieredReviewResults runs={tieredReviews} />
     {active.length > 0 && <><h3>Active · {active.length}</h3>{renderTasks(active)}</>}

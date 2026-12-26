@@ -51,8 +51,32 @@ function fixture() {
     git('commit', '-q', '-am', 'fork')
     fs.mkdirSync(bin, { recursive: true })
     fs.symlinkSync(process.execPath, bin + '/node')
-    // Signed out until the check says otherwise, whatever gh the distribution has.
-    fs.writeFileSync(bin + '/gh', '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+    // This executable serves the bundled Linux worker. Discovery is signed in.
+    // Only the preflight account probe fails between opening the PR and retrying.
+    function gh(main) {
+      const fs = require('node:fs')
+      const base = require('node:path').resolve(__dirname, '../..')
+      const args = process.argv.slice(2)
+      if (args[0] !== 'api' || args[args.indexOf('--hostname') + 1] !== 'github.com') process.exit(1)
+      if (args[1] === 'user' && args.includes('--jq')) {
+        if (fs.existsSync(base + '/refuse-preflight')) process.exit(1)
+        return console.log('8')
+      }
+      const path = args[3]
+      const data = {
+        user: { id: 8, login: 'viewer' },
+        'users/author': { id: 7, login: 'author' },
+        'repos/owner/repo': { full_name: 'owner/repo', default_branch: 'main' },
+        'repos/owner/repo/commits/main': { sha: main },
+      }
+      if (path === 'repos/owner/repo/pulls?state=open&per_page=100' && args.includes('--paginate') && args.includes('--slurp')) {
+        const file = base + '/pulls.json'
+        return console.log(JSON.stringify([fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : []]))
+      }
+      if (!Object.hasOwn(data, path)) process.exit(1)
+      console.log(JSON.stringify(data[path]))
+    }
+    fs.writeFileSync(bin + '/gh', '#!' + process.execPath + '\n(' + gh.toString() + ')(' + JSON.stringify(main) + ')\n', { mode: 0o755 })
     fs.symlinkSync(execFileSync('sh', ['-c', 'command -v copilot'], { encoding: 'utf8' }).trim(), bin + '/copilot')
     return process.stdout.write(JSON.stringify({ base, main }))
   } catch (error) { fs.rmSync(base, { recursive: true, force: true }); throw error }
@@ -60,7 +84,14 @@ function fixture() {
     fs.mkdirSync(base + '/copilot-home', { recursive: true })
     return fs.writeFileSync(base + '/copilot-home/config.json', JSON.stringify({ trustedFolders: [root + '.worktrees'] }))
   }
-  if (action === 'gh') return fs.writeFileSync(bin + '/gh', '#!/bin/sh\necho 1234\n', { mode: 0o755 })
+  if (action === 'open') {
+    fs.writeFileSync(base + '/refuse-preflight', '')
+    const pull = { id: 1, number: 1, state: 'open', title: 'A change', draft: false,
+      created_at: new Date(Date.now() + 1_000).toISOString(), user: { id: 7 }, head: { repo: { id: 99 } } }
+    fs.writeFileSync(base + '/next.json', JSON.stringify([pull]))
+    return fs.renameSync(base + '/next.json', base + '/pulls.json')
+  }
+  if (action === 'gh') return fs.unlinkSync(base + '/refuse-preflight')
   if (action === 'processes') return process.stdout.write(JSON.stringify(running()))
   if (action === 'worktrees') return process.stdout.write(git('worktree', 'list', '--porcelain'))
   if (action === 'cleanup') {
@@ -153,21 +184,12 @@ if (!process.versions.electron) {
       }`,
     './workflow-github.js': `
       export * from ${JSON.stringify(url('workflow-github.js'))}
-      export async function githubCliApi() { return async path => globalThis.wslRuleGithub(path) }`,
+      export async function githubCliApi() { throw new Error('WSL rules must use Linux GitHub discovery') }`,
   }
   registerHooks({ resolve(specifier, context, next) {
     // The replacement itself imports the real module by its full address.
     return isolated[specifier] ? { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(isolated[specifier]) } : next(specifier, context)
   } })
-  const pulls = []
-  globalThis.wslRuleGithub = path => {
-    if (path === 'user') return { id: 8, login: 'viewer' }
-    if (path === 'users/author') return { id: 7, login: 'author' }
-    if (path === 'repos/owner/repo') return { default_branch: 'main' }
-    if (path === 'repos/owner/repo/commits/main') return { sha: 'f'.repeat(40) }
-    if (path === 'repos/owner/repo/pulls?state=open&per_page=100') return [structuredClone(pulls)]
-    throw new Error('Unexpected GitHub read ' + path)
-  }
   const data = join(workdir, 'userdata')
   await mkdir(data, { recursive: true })
   app.setPath('userData', data)
@@ -208,7 +230,7 @@ if (!process.versions.electron) {
     await ipc('configureAutomation', id, 'owner/repo', 'opened-pr', ['author'], null, null, { cli: 'copilot', model: '', reasoningEffort: '' })
     const [rule] = (await automation()).rules
     await ipc('automationAction', rule.id, 'automatic', rule.revision, rule.capacity.version, false)
-    pulls.push({ id: 1, number: 1, state: 'open', title: 'A change', draft: false, created_at: new Date(Date.now() + 1_000).toISOString(), user: { id: 7 }, head: { repo: { id: 99 } } })
+    linux('open', temporary)
 
     const refused = await until(async () => (await automation()).previews.find(p => p.refusal), 'the refusal for the signed-out gh', 150_000)
     assert.match(refused.refusal, /^Sign in to GitHub CLI in this WSL distribution/)

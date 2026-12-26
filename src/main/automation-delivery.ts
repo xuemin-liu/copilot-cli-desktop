@@ -52,7 +52,8 @@ export function deliverySettings(profile: WorkspaceProfile, choice: IssueDeliver
 }
 
 export function deliveryProfile(original: WorkspaceProfile, choice: IssueDelivery): WorkspaceProfile {
-  if (original.general || original.wsl || !validDelivery(choice)) throw new Error('Choose a local repository and a valid CLI')
+  if (original.general || !validDelivery(choice)) throw new Error('Choose a repository and a valid CLI')
+  if (original.wsl && choice.cli !== 'copilot') throw new Error('WSL issue delivery requires Copilot to verify the delivery request before pushing.')
   return unattendedProfile(original, choice, 'Issue delivery')
 }
 

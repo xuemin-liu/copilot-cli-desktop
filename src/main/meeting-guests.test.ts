@@ -1333,6 +1333,27 @@ test('WSL reviewer approval is rechecked after patch consent and before opening 
   endpoint.close()
 })
 
+test('WSL permits one linked start in the original review turn and preserves it across refused starts', async () => {
+  const { mailbox, deps } = wslHost()
+  const endpoint = new WslMeeting(mailbox, deps, () => ({ title: 'Linux', tag: 'private' }), {
+    approve: async () => true, changes: async () => '',
+    prReviewers: async request => ({ ok: request.action === 'start' && request.retryOf !== 'wrong', message: 'checked' }),
+  })
+  const prompt = { intent: 'review-and-fix-pr', offset: 10, asked: { repository: 'org/repo', number: 1 } }
+  const pr = { command: 'pr-reviewers', action: 'start', pr: 'https://github.com/org/repo/pull/1', head: 'a'.repeat(40), base: 'b'.repeat(40), prompt }
+  const retry = { ...pr, retryOf: '41', head: 'd'.repeat(40) }
+  const send = async (value: unknown) => (await endpoint.request(value, new AbortController().signal)).ok
+  assert.equal(await send(retry), false)
+  assert.equal(await send(pr), true)
+  assert.equal(await send(pr), false)
+  assert.equal(await send({ ...retry, prompt: { ...prompt, offset: 11 } }), false)
+  assert.equal(await send({ ...retry, retryOf: 'wrong' }), false)
+  assert.equal(await send(retry), true)
+  assert.equal(await send(retry), false)
+  assert.equal(await send({ ...pr, prompt: { ...prompt, offset: 11 } }), true)
+  endpoint.close()
+})
+
 test('WSL permissions belong to the actual CLI and expire on disconnect, cancellation and reuse', async () => {
   const { mailbox, deps, start } = wslHost()
   let allowed = true

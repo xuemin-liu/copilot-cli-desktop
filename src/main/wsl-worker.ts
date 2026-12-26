@@ -1,5 +1,9 @@
 // Bundled as a single ESM module, streamed into Linux Node. Nothing here may import Electron.
 import { linuxForge } from './wsl-forge.js'
+import { linuxWorkflowRead } from './wsl-workflow.js'
+import { observeConversation } from './wsl-workflow-observer.js'
+import { LinuxTieredInput, linuxCatalog } from './wsl-linux-tiered.js'
+import { verifyWorkflowCheckout } from './workflow-checkout.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { WslRecovery } from './wsl-recovery.js'
 import { realpathSync } from 'node:fs'
@@ -235,6 +239,7 @@ function authorizePublish(id: number): Promise<boolean> {
   })
 }
 let seat: LinuxReviewSeat | undefined
+let tier: LinuxTieredInput | undefined
 let closingSeat = false
 let opening: Promise<string> | undefined
 
@@ -259,8 +264,17 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     if (request.op === 'reviewer-close') {
       closingSeat = true
       await seat?.close()
+      await tier?.close()
       return null
     }
+    if (request.op === 'tier-prepare' || request.op === 'tier-context' || request.op === 'tier-run') {
+      await verifyRoot()
+      const runtime = await gitRuntime()
+      if (!runtime || stopping || closingSeat || seat) throw new Error('Check Linux Git and project trust.')
+      tier ??= new LinuxTieredInput()
+      return tier.request(root,{runner:runtime.runner,trust:trustStore},request)
+    }
+    if (tier) throw new Error('Invalid tiered review request.')
     if (request.op === 'reviewer-open' && !seat) {
       await verifyRoot()
       const runtime = await gitRuntime()
@@ -355,6 +369,32 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     case 'switch-create':
       return linuxSwitch(request).catch(() => { throw new Error('Could not verify the Linux conversation. Check the session and its history before retrying.') })
     case 'clis': return linuxClis()
+    case 'tier-catalog': return linuxCatalog(request.cli)
+    case 'workflow-observe': return observeConversation(root,request.sessionId,request.launch).catch(()=>null)
+    case 'workflow-checkout': {
+      const runtime = await gitRuntime()
+      if (!runtime) return false
+      const repo = await readReviewRepo(root,runtime.runner,trustStore)
+      if (repo.revision.repository !== 'https://github.com/' + request.repository.toLowerCase()) return false
+      await verifyWorkflowCheckout(root, {
+        repository:request.repository,headRepository:request.repository,branch:request.branch,head:request.head,
+        base:request.head,open:true,checks:'absent',feedback:[],
+      },runtime.runner,trustStore)
+      return true
+    }
+    case 'workflow-read': {
+      const runtime = await gitRuntime()
+      if (!runtime) return { problem: 'repository' }
+      return linuxWorkflowRead(root, { runner: runtime.runner, trust: trustStore }, request)
+    }
+    case 'workflow-pull-check': {
+      const runtime = await gitRuntime()
+      const meter = { calls: 0, rateLimited: false }
+      if (!runtime) return { ...meter, check: null }
+      const check = await linuxForge(root, { runner:runtime.runner, trust:trustStore },
+        {op:'pull-check',pull:request.pull,inspect:true}, async()=>false, meter).catch(()=>null)
+      return { ...meter, check }
+    }
     case 'usage':
       try { return readUsagePage(join(dirname(copilotSessionRoot(process.env)), 'session-store.db'), request.cursor) }
       catch { return null }
@@ -415,7 +455,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       const runtime = await gitRuntime()
       if (!runtime) throw new Error('Install Git in this WSL distribution.')
       const found = await readRuleWorktree(root, runtime.runner, trustStore, true)
-      return { ...found, guide: await installedGuideHash(request.cli, 'review-pr') }
+      return { ...found, guide: await installedGuideHash(request.cli, request.skill ?? 'review-pr') }
     }
     case 'rule-preflight': return rulePreflight(root, request, { trust: trustStore, git: async () => {
       const runtime = await gitRuntime()
@@ -456,6 +496,7 @@ async function stop(): Promise<void> {
   for (const done of publications.values()) done(false)
   for (const done of checks.values()) done(false)
   await seat?.close().catch(() => {})
+  await tier?.close().catch(()=>{})
   await git.dispose().catch(() => {})
   if (hooks) await rmdir(hooks).catch(() => {})
   process.exit()

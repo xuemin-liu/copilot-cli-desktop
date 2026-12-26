@@ -1,6 +1,8 @@
 import { useState } from 'react'
 import type { JSX } from 'react'
 import type { WorkflowDelivery } from '../../main/workflow-deliveries.js'
+import { isRuleInvestigation } from '../../main/workflow-types.js'
+import { WorkflowSessionLink, type WorkflowSessions } from './WorkflowSessionLink.js'
 
 /** Keep-going nudges and scheduled prompts are never sent again from here: Discard, then turn keep going on or use Send now. */
 export function desktopSendDelivery(delivery: Pick<WorkflowDelivery, 'scope'>): boolean {
@@ -16,7 +18,7 @@ export async function actOnHandoff(id: string, action: 'retry' | 'discard'): Pro
   } catch { return 'The handoff changed or could not be updated.' }
 }
 
-export function DeliveryQueue({ deliveries, error }: { deliveries: readonly WorkflowDelivery[]; error: string | null }): JSX.Element | null {
+export function DeliveryQueue({ deliveries, error, tabs, tasks }: WorkflowSessions & { deliveries: readonly WorkflowDelivery[]; error: string | null }): JSX.Element | null {
   const [failure, setFailure] = useState<string | null>(null)
   const pending = deliveries.filter(d => !['answered','cancelled'].includes(d.state))
   if (!pending.length && !error) return null
@@ -27,8 +29,14 @@ export function DeliveryQueue({ deliveries, error }: { deliveries: readonly Work
   return <details className="needs-you" open><summary>Handoffs · {pending.length}</summary>
     {(error || failure) && <p role="status">{error || failure}</p>}
     <ul>{pending.map(d => <li key={d.id}><strong>{d.source}</strong><span>{d.state}</span>
-      <button type="button" onClick={() => { void window.copilotDesktop.openSessionHistory(d.sessionId).catch(() => setFailure('The linked session could not be opened.')) }}>Open session</button>
-      {d.state === 'uncertain' && (desktopSendDelivery(d) ? <>
+      <WorkflowSessionLink sessionId={d.sessionId} tabs={tabs} tasks={tasks} onError={setFailure} />
+      {d.state === 'uncertain' && (d.retryUnavailable ? <>
+        <p>The original follow-up enrollment is unavailable. Check the session and continue manually if needed before discarding this handoff.</p>
+        <button type="button" onClick={() => act(d.id, 'discard')}>Discard handoff</button>
+      </> : isRuleInvestigation(d.source) ? <>
+        <p>This investigation may have already run. Inspect the linked session and continue there manually if needed. Discard this handoff to release its slot.</p>
+        <button type="button" onClick={() => act(d.id, 'discard')}>Discard handoff</button>
+      </> : desktopSendDelivery(d) ? <>
         <p>This {d.scope.startsWith('schedule:') ? 'scheduled prompt' : 'keep-going nudge'} may have already run. Inspect the linked session, then discard it here.
           {d.scope.startsWith('schedule:') ? ' Discarding resolves this occurrence and may end its schedule.' : ' Turn keep going on again to continue.'}</p>
         <button type="button" onClick={() => act(d.id, 'discard')}>Discard handoff</button>

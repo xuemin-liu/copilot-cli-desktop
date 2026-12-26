@@ -237,6 +237,11 @@ export class MeetingTurnReader {
     return this.current && !this.current.desktop ? this.current.recordEnd : null
   }
 
+  /** Stable for this interaction, distinct even for identical prompts without a log offset. */
+  get activePersonTurn(): object | null {
+    return this.current && !this.current.desktop ? this.current : null
+  }
+
   /**
    * Returns the prompt when the record is a new one, so joins can be read from what the person typed. History read when the
    * session (re)starts is not `live`: it only tells the usage so far, never a prompt to act on.

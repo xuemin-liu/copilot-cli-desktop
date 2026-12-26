@@ -41,6 +41,10 @@ function artifacts(value: unknown): TaskArtifact[] {
 function context(value:TaskContext):Partial<WorkflowTask> {
   const result:Partial<WorkflowTask>={}
   if(value.origin!==undefined){if(!['human','adopted','automation'].includes(value.origin))throw new Error('Invalid task origin');result.origin=value.origin}
+  if(value.reviewOnly!==undefined){
+    if(value.reviewOnly!==true)throw new Error('Invalid review tracking flag')
+    result.reviewOnly=true
+  }
   for(const key of ['comparisonGroup','repositoryPath','worktreePath','branch','pullUrl'] as const)if(value[key]!==undefined)result[key]=text(value[key],key==='branch'?256:2048)
   if(value.meetingId!==undefined)result.meetingIds=[text(value.meetingId,128)]
   return result
@@ -134,9 +138,15 @@ export class WorkflowStore {
     const row = this.db.prepare('SELECT value FROM tasks WHERE session=? AND active=1').get(sessionId) as { value: string } | undefined
     return row ? decode(row.value) : null
   }
+  private checkLinuxOwner(task:WorkflowTask|null,projectId:string,metadata:TaskContext):void {
+    if (!task || (!task.repositoryPath?.startsWith('wsl:') && !metadata.repositoryPath?.startsWith('wsl:'))) return
+    if (task.projectId!==projectId || task.repositoryPath!==metadata.repositoryPath || task.worktreePath!==metadata.worktreePath)
+      throw new Error('This conversation already has a task in another project.')
+  }
   submitted(sessionId: string, projectId: string, request: string, metadata:TaskContext = {}): WorkflowTask {
     if (!isValidSessionId(sessionId)) throw new Error('Invalid session')
     const current = this.active(sessionId)
+    this.checkLinuxOwner(current,projectId,metadata)
     if (current) { const next: WorkflowTask = { ...current, ...context(metadata), outcome: 'working', question:'',...(current.awaitingSubmission?{request:text(request.slice(0,16_000),4000),awaitingSubmission:false}:{}), updatedAt: Date.now() }; this.save(next); return next }
     this.db.exec('BEGIN IMMEDIATE')
     try {
@@ -160,6 +170,7 @@ export class WorkflowStore {
   manual(sessionId:string,projectId:string,title:string,replace:boolean,metadata:TaskContext={}):WorkflowTask {
     if(!isValidSessionId(sessionId)||typeof replace!=='boolean'||!text(title,120).trim())throw new Error('Invalid task choice')
     const previous=this.active(sessionId)
+    this.checkLinuxOwner(previous,projectId,metadata)
     if(previous&&!replace)throw new Error('This session already has an active task')
     if(!previous&&replace)throw new Error('The original task is no longer active')
     this.db.exec('BEGIN IMMEDIATE')
@@ -174,6 +185,12 @@ export class WorkflowStore {
     const task=this.list().find(task=>task.id===id)
     if(!task||!['completed','cancelled'].includes(task.outcome))throw new Error('Only completed or ended task history can be deleted')
     this.db.prepare('DELETE FROM tasks WHERE id=?').run(id);this.cachedTasks=null
+  }
+  automationStatus(id:string,outcome:'working'|'blocked'|'ready'|'needs-input',summary:string):void {
+    const task=this.list().find(t=>t.id===id)
+    if (!task || task.origin!=='automation' || this.active(task.sessionId)?.id!==id) return
+    if (task.outcome!==outcome || task.summary!==summary)
+      this.save({...task,outcome,summary:text(summary,4000),updatedAt:Date.now()})
   }
   manualOutcome(id:string,outcome:import('./workflow-types.js').TaskOutcome):void {
     const task=this.list().find(task=>task.id===id)

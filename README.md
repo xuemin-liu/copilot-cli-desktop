@@ -730,8 +730,11 @@ Each row follows that workspace's model and reasoning settings unless you choose
   new meeting, so reviewers can join the restored one by its id, or the host ends it and starts a new meeting with
   hidden reviewers.
 - A workspace runs one set of hidden reviewers at a time, for a meeting or for a pull request.
-- **Settings → Reviewers** limits pull request reviews to nine rounds by default. If another round is needed, the author
-  records the remaining findings and review coverage on the PR, then continues with the workflow's checks and reporting.
+- **Settings → Reviewers** limits each pull request review run to nine rounds by default. At the limit, the author
+  records outstanding findings and coverage on the PR. If a verified blocker can be fixed safely, the author pushes
+  the fix and automatically starts one fresh review on the same PR (up to 18 rounds total by default).
+  If blockers remain at the second limit, the author records them and stops with the PR open.
+  Coverage gaps or a moved branch alone do not trigger a retry. A Desktop restart loses the pending retry.
   At that limit, `deliver-pr` can continue through an authorized merge with only documented, verified minor
   Non-blocking or Nit findings. Every active reviewer must have completed review of the current head and base.
   Blocking findings, coverage gaps, missing required approvals and failing required checks still prevent merge.
@@ -948,6 +951,10 @@ remote tabs. Remote tabs do not reopen after the update. Cancel to leave session
 If preparation fails partway through, tabs already asleep stay available to resume.
 Finish reviews, meetings, chats and automatic tasks, and wait for session changes or
 maintenance to finish before updating.
+
+**WSL reviews on Windows.** If a Linux reviewer is active, Desktop asks you to finish
+the review before installing an update. An idle review monitor can stay enabled.
+See [WSL review limits and recovery](docs/workflow-followups.md#wsl-review-limits-and-recovery).
 
 On Windows, choose **Stop terminals and update** to close local PowerShell terminals
 across all workspaces, including hidden tabs and split panes. Desktop cannot tell if

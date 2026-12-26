@@ -1,5 +1,7 @@
 # Scheduled prompts
 
+For a WSL project, choose **Project schedules** to start a new Linux CLI session at a due time. Open and trust the Git repository in the distribution and install the chosen CLI there. A schedule may start the distribution. It does not require GitHub sign-in. Project permission limits still apply. Check the occurrence history and Tasks for the result. This is separate from scheduling input in an existing conversation.
+
 ## Project schedules
 
 Open **Schedules** in the sidebar. Choose a local project, CLI and prompt. Each run opens a fresh tab in the

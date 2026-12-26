@@ -54,6 +54,8 @@ function flags(args: string[], values: string[], switches: string[] = []) {
 
 export async function parseWslMeetingCommand(root: string, args: string[], text: unknown, prompt: WslHostPrompt | null): Promise<WslMeetingRequest> {
   const [command] = args
+  if (command === 'pr-start' && args.length === 1 && prompt?.loop && prompt.intent === 'other')
+    return { command, offset: prompt.offset, loop: prompt.loop }
   if (command === 'join' && prompt?.intent === 'confirm') {
     if (!args[1]) throw new WslCommandError('Pass the meeting ID after join, for example join K7QF.')
     const options = flags(args.slice(1), ['-Role'])
@@ -64,14 +66,20 @@ export async function parseWslMeetingCommand(root: string, args: string[], text:
     const params = args.slice(2)
     if (action === 'before-push' && prompt && params.length === 1) return { command, action, prompt }
     if (action === 'start' && prompt) {
-      const options = flags(params, ['-Pr', '-Head', '-Base'])
-      return { command, action, pr: options.get('-Pr') ?? '', head: options.get('-Head') ?? '', base: options.get('-Base') ?? '', prompt }
+      const options = flags(params, ['-Pr', '-Head', '-Base', '-RetryOf'])
+      const retryOf = options.get('-RetryOf')
+      return { command, action, pr: options.get('-Pr') ?? '', head: options.get('-Head') ?? '', base: options.get('-Base') ?? '', prompt,
+        ...(retryOf !== undefined ? { retryOf } : {}) }
     }
     if (action === 'round') {
       const options = flags(params, ['-File', '-Head', '-Base'])
       return { command, action, head: options.get('-Head') ?? '', base: options.get('-Base') ?? '', text: await post(root, options.get('-File')) }
     }
-    if (action === 'round-limit') return { command, action, recordId: flags(params, ['-RecordId']).get('-RecordId') ?? '' }
+    if (action === 'round-limit') {
+      const options = flags(params, ['-RecordId', '-BlockingHead'])
+      const blockingHead = options.get('-BlockingHead')
+      return { command, action, recordId: options.get('-RecordId') ?? '', ...(blockingHead !== undefined ? { blockingHead } : {}) }
+    }
     if (action === 'wait') {
       const seconds = flags(params, ['-Wait']).get('-Wait') ?? '45'
       if (/^(?:[1-9]|[1-3]\d|4[0-5])$/.test(seconds)) return { command, action, seconds: Number(seconds) }
