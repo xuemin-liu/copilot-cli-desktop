@@ -542,6 +542,29 @@ test('a worktree repository row says so, and the worktree list names branch, fol
   assert.match(renderToStaticMarkup(<GitWorktreeList worktrees={null} error="git failed" sessions={[]} />), /git failed/)
 })
 
+test('WSL worktrees show Linux paths, ownership and saved users, including a lone interrupted attempt', () => {
+  const linux = { origin: 'desktop' as const, distribution: 'Ubuntu', sessions: [], blocked: null }
+  const row: GitWorktreeView = { path: '/home/A/Desktop', branch: 'desktop-fix-abcdef', head: 'a'.repeat(40),
+    bare: false, detached: false, locked: null, prunable: null, main: false, current: false, merged: null, linux }
+  const sessions = [{ title: 'Other case', path: '/home/a/Desktop' }]
+  assert.equal(removeBlocker(row, sessions), null)
+  assert.match(removeBlocker(row, [{ title: 'Current', path: row.path }])!, /session/)
+  const render = (items: GitWorktreeView[]) => renderToStaticMarkup(<GitWorktreeList sessions={sessions} worktrees={items}
+    error={null} onRemove={() => assert.fail()} onRefresh={() => assert.fail()} />)
+  const html = render([row, { ...row, path: '/home/A/other', branch: null, detached: true,
+    linux: { ...linux, origin: 'existing', sessions: ['Saved', 'Idle'] } }])
+  assert.match(html, /Ubuntu · Created by Desktop/)
+  assert.match(html, /Existing checkout · used by Saved, Idle/)
+  assert.match(html, /detached at aaaaaaa/)
+  assert.equal(html.match(/aria-label="Preview cleanup/g)?.length, 1)
+  assert.doesNotMatch(html, /Other case|Inspect storage|Check GitHub|git worktree prune/)
+  const recovery = render([{ ...row, head: null, linux: { ...linux, origin: 'interrupted', recovery: 'Check the <folder> and lock.' } }])
+  assert.match(recovery, /Interrupted creation/)
+  assert.match(recovery, /Check the &lt;folder&gt; and lock/)
+  assert.match(recovery, /Check again/)
+  assert.doesNotMatch(recovery, /Preview cleanup|No linked worktrees/)
+})
+
 test('Remove is offered only for a merged, unlocked, unused worktree that is not the main one or the one shown, with the reason otherwise', () => {
   const base: GitWorktreeView = { path: 'D:\\one.worktrees\\done', head: 'b'.repeat(40), branch: 'desktop-done-abc123', detached: false, bare: false, locked: null, prunable: null, main: false, current: false, merged: true }
   const sessions = [{ path: 'D:\\one.worktrees\\busy', title: 'Busy one' }]

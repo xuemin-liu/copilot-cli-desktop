@@ -161,7 +161,7 @@ test('a submodule, an unreadable listing and a failed checkout stop with a reaso
   }
   // Git stopped by a kill leaves a folder, a branch and a locked entry behind. The message says so, and what to look at,
   // like the one for a lost answer: a bare "timed out" would only invite another try and another half checkout.
-  assert.match(WSL_WORKTREE_PARTIAL, /^It may be partly created\. In a WSL terminal, check "git worktree list" and .*remove what remains before trying again\.$/)
+  assert.match(WSL_WORKTREE_PARTIAL, /Git may still be running.*Branches.*folder, locks and branch/)
   const failures = [
     [{ ...success(), exitCode: null, timedOut: true },
       `Git timed out while creating the worktree ${name}. ${WSL_WORKTREE_PARTIAL} A large repository may need a longer worktree timeout in Settings.`],

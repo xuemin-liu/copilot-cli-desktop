@@ -1372,7 +1372,7 @@ export function App(): JSX.Element {
                 : 'Uses Linux sign-in and CLI settings. Select Attach files at the prompt to insert Linux paths.'}
               {newSessionWslWorktree && <><br />Desktop creates the worktree and its branch, <code>{worktreeNamePrefix(inputDialog.value.trim() || newSessionProfile.name)}-…</code>,
                 in Linux next to the repository, and the session starts there as a tab of this workspace. A large repository can take a while.
-                Desktop does not remove the worktree.</>}
+                Your cleanup setting applies when this tab closes. Check the worktree under Git → Branches.</>}
               {newSessionWslExisting !== null && <><br />It starts in the existing worktree <code>{newSessionWslExisting}</code>, on whatever it has checked out,
                 as a tab of this workspace.</>}
             </p>}

@@ -1,17 +1,19 @@
 import { join } from 'node:path'
 import { GIT_SUBSCRIPTION_MISSING } from './git-types.js'
 import { checkDistribution, disconnectedWorkspace } from './wsl-process.js'
-import { PROFILE_GIT_STATES, validSessionWorktrees, type WslProfileCheck } from './wsl-protocol.js'
+import { PROFILE_GIT_STATES, validSessionWorktrees, wslGitWrites, type WslProfileCheck } from './wsl-protocol.js'
 import { GitTrustStore } from './git-trust.js'
 import type { WorkspaceProfile } from './types.js'
 import { WslClient, type WslGitHost } from './wsl-client.js'
 import { trimLinuxPath, validDistribution, validLinuxRoot, wslKey, type WslDirectory, type WslDistribution, type WslLocation } from './wsl-location.js'
 import type { WslDiscoverySource } from './wsl-session.js'
-import { wslWorktreeChoice } from './wsl-worktree-workspace.js'
+import { linuxFoldersOverlap, wslWorktreeChoice } from './wsl-worktree-workspace.js'
+import { WorktreeReservations } from './wsl-worktree-access.js'
 
 type ClientFactory = (profileId: string, target: WslLocation, options: ConstructorParameters<typeof WslClient>[2]) => WslClient
 
 export class WslWorkspaces {
+  readonly reservations = new WorktreeReservations()
   private readonly projects = new Map<string, WslClient>()
   private readonly reviewers = new Set<WslClient>()
   private readonly checks = new Set<WslClient>()
@@ -129,6 +131,7 @@ export class WslWorkspaces {
   forProfile(id: string): WslClient {
     const target = this.options.profile(id)?.wsl
     if (!target || this.stopped) throw new Error('The WSL workspace is unavailable.')
+    if (this.reservations.busy(target.guid, target.root, true)) throw new Error('This Linux checkout is being removed.')
     const existing = this.projects.get(id)
     if (existing && existing.target.name === target.name && wslKey(existing.target) === wslKey(target)) return existing
     existing?.close()
@@ -168,6 +171,7 @@ export class WslWorkspaces {
     if (!target || this.stopped) throw new Error('The WSL workspace is unavailable.')
     if (root === undefined || root === null || root === target.root) return this.forProfile(id)
     if (!wslWorktreeChoice(root, target.root)) throw new Error('Invalid Linux worktree.')
+    if (this.reservations.busy(target.guid, root, true)) throw new Error('This Linux checkout is being removed.')
     const key = this.sessionKey(id, root)
     const workspace = target.name + '\0' + wslKey(target)
     const existing = this.sessions.get(key)
@@ -219,7 +223,12 @@ export class WslWorkspaces {
       return client ? client.git(sender, channel, [id]) : (this.options.disconnected ?? disconnectedWorkspace)(target)
     }
     const client = this.existing(id)
-    if (client) return client.git(sender, channel, args)
+    if (client) {
+      if (!wslGitWrites.has(channel)) return client.git(sender, channel, args)
+      // A branch write in a different workspace may still mutate this repository's shared refs.
+      const release = this.reservations.reserve(target.guid, '/')
+      return client.git(sender, channel, args).finally(release)
+    }
     if (channel === 'close' || channel === 'cancel') return Promise.resolve()
     if (channel === 'turns') return Promise.resolve({ available: false, turns: [] })
     return Promise.reject(new Error(GIT_SUBSCRIPTION_MISSING))
@@ -232,6 +241,14 @@ export class WslWorkspaces {
 
   busy(id: string): boolean {
     return !!this.projects.get(id)?.busy || [...this.sessions.values()].some(entry => entry.profileId === id && entry.client.busy)
+  }
+  /** Once reserved no new use can start. Drop idle per-checkout clients without disturbing active sessions. */
+  releaseWorktree(guid: string, path: string): void {
+    for (const { client } of [...this.sessions.values()]) {
+      if (client.target.guid !== guid || !linuxFoldersOverlap(client.target.root, path)) continue
+      if (client.inUse) throw new Error('A Linux session is still using the worktree.')
+      client.close()
+    }
   }
   repoFolder(id: string, repoId: string): string | null { return this.existing(id)?.repoFolder(repoId) ?? null }
   unsubscribe(sender: number): void { for (const client of this.projects.values()) client.unsubscribe(sender) }

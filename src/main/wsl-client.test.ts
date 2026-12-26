@@ -566,11 +566,12 @@ test('creating a worktree waits as long as worktrees are allowed, and an unknown
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const name = 'desktop-fix-login-abcdef'
   // The same advice as the worker gives when Git itself is stopped part-way.
-  assert.match(WSL_WORKTREE_PARTIAL, /^It may be partly created\. In a WSL terminal, check "git worktree list" and the repository's \.worktrees folder, and remove what remains before trying again\.$/)
+  assert.match(WSL_WORKTREE_PARTIAL, /Git may still be running.*Branches.*folder, locks and branch/)
+  const plan = { name, main: '/home/u/repo', path: '/home/u/repo.worktrees/' + name, repository: 'a'.repeat(64), start: 'b'.repeat(40) }
   const lost = (ending: string) => ({ message: `WSL ${ending} while creating the worktree ${name}. ${WSL_WORKTREE_PARTIAL}` })
   for (const [timeoutMinutes, waits] of [[25, 26], [0, 11], [1e9, 11]] as const) {
     const { client, flush } = await connected(t)
-    const made = client.call({ op: 'worktree', name, timeoutMinutes })
+    const made = client.call({ op: 'worktree', name, plan, timeoutMinutes })
     await flush()
     assert.equal(client.busy, true, 'an update or a second Git change waits for it')
     // A checkout is not cut off at the limit of an ordinary request, or of a Git change.
@@ -582,18 +583,39 @@ test('creating a worktree waits as long as worktrees are allowed, and an unknown
     assert.equal(client.closed, true)
   }
   const { client, exit, answer, flush } = await connected(t)
-  const made = client.call({ op: 'worktree', name, timeoutMinutes: 10 })
+  const made = client.call({ op: 'worktree', name, plan, timeoutMinutes: 10 })
   await flush()
   exit(1)
   await assert.rejects(made, lost('disconnected'))
   assert.equal(client.closed, true)
   // The answer is what Linux reports. The host checks it before opening anything.
   const next = await connected(t)
-  const done = next.client.call({ op: 'worktree', name, timeoutMinutes: 10 })
+  const done = next.client.call({ op: 'worktree', name, plan, timeoutMinutes: 10 })
   await next.flush()
   next.answer(2, { path: '/home/u/repo.worktrees/' + name })
   assert.deepEqual(await done, { path: '/home/u/repo.worktrees/' + name })
   void answer
+})
+
+test('WSL cleanup requires a reservation, counts as a write and reports an unknown outcome on timeout or disconnect', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const name = 'desktop-clean-abcdef'
+  const plan = { name, main: '/home/repo', path: '/home/repo.worktrees/' + name, repository: 'a'.repeat(64), start: 'b'.repeat(40) }
+  const request = { op: 'worktree-cleanup', attempt: { plan, proof: 'c'.repeat(64) },
+    expected: { head: plan.start, stamp: 'd'.repeat(64) }, deleteBranch: false } as const
+  for (const timedOut of [true, false]) {
+    const { client, exit, flush } = await connected(t)
+    await assert.rejects(client.call(request), /reservation/)
+    const removing = client.call(request, () => {})
+    await flush()
+    assert.equal(client.busy, true)
+    t.mock.timers.tick(90_000)
+    assert.equal(client.closed, false)
+    if (timedOut) t.mock.timers.tick(570_000)
+    else exit(1)
+    await assert.rejects(removing, /while removing the worktree.*unknown/i)
+    assert.equal(client.closed, true)
+  }
 })
 
 test('timed-out reads count against the busy limit, and one more past the expired limit closes the channel', async t => {

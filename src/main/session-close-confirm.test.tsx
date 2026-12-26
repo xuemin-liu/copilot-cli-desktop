@@ -160,6 +160,13 @@ test('hasLiveMainSession, mayAutoRemoveSessionWorktree, and buildSessionClosePro
   assert.match(describeSessionClosePrompt(dormant).message, /Desktop-created worktree/i)
   assert.equal(mayAutoRemoveSessionWorktree({ ...dormant, sideChat: true }), false)
   assert.equal(mayAutoRemoveSessionWorktree(makeTab('w-5', 'Remote WT', { worktree, launchWorktree: true, remote: true })), false)
+  const wsl = makeTab('w-6', 'WSL', { wslDistro: 'Ubuntu', wslWorktree: worktree })
+  assert.equal(mayAutoRemoveSessionWorktree(wsl), false)
+  const creator = { ...wsl, wslWorktreeOwner: '11111111-2222-3333-4444-555555555555' }
+  assert.equal(mayAutoRemoveSessionWorktree(creator), true)
+  assert.equal(mayAutoRemoveSessionWorktree({ ...creator, invalidWslWorktree: true }), false)
+  assert.match(describeSessionClosePrompt(creator).message, /keeps checkouts with changes, ignored files or unique commits/)
+  assert.doesNotMatch(describeSessionClosePrompt(wsl).message, /remove/)
 })
 
 test('describeSessionClosePrompt produces accurate copy for session kinds and consequences', () => {

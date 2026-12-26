@@ -24,7 +24,7 @@ export interface LinuxWorktreeGit {
 /** Replaced in tests, which have no Linux repository to read. */
 export interface LinuxWorktreeChecks {
   repository?: typeof enclosingRepository
-  scan?: (root: string) => Promise<{ items: readonly unknown[]; hash: string }>
+  scan?: (root: string) => Promise<{ items: readonly unknown[]; hash: string; includes?: 'none' | 'held' | 'followed' }>
   resolve?: (path: string) => Promise<string>
   /** Whether a worktree made for this workspace can afterwards be confirmed as one of its repository. */
   confirmable?: (root: string) => Promise<boolean>
@@ -37,7 +37,14 @@ export interface LinuxWorktreeChecks {
  */
 export async function createLinuxWorktree(root: string, request: { name: unknown; timeoutMinutes: unknown; start?: unknown }, git: LinuxWorktreeGit | null,
   trust: Pick<GitTrustStore, 'isTrusted' | 'areIncludesApproved'>, checks: LinuxWorktreeChecks = {}): Promise<{ path: string }> {
-  const { name, timeoutMinutes, start } = request
+  const { name, target, start, runner } = await linuxWorktreeTarget(root, request, git, trust, checks)
+  const { timeoutMinutes } = request
+  return addLinuxWorktree(root, { name, target, timeoutMinutes, start }, runner, checks)
+}
+
+export async function linuxWorktreeTarget(root: string, request: { name: unknown; start?: unknown }, git: LinuxWorktreeGit | null,
+  trust: Pick<GitTrustStore, 'isTrusted' | 'areIncludesApproved'>, checks: LinuxWorktreeChecks = {}) {
+  const { name, start } = request
   if (typeof name !== 'string' || !DESKTOP_WORKTREE_NAME.test(name)) throw new Error('Invalid session worktree name.')
   if (start !== undefined && !fullCommit(start)) throw new Error('Invalid session worktree commit.')
   if (!git) throw new Error('Install Git in this WSL distribution to start a worktree session.')
@@ -50,11 +57,18 @@ export async function createLinuxWorktree(root: string, request: { name: unknown
   }
   // A checkout runs the repository's filters. Settings a person has not reviewed must not run through this either.
   const scan = await (checks.scan ?? (folder => scanRepoConfig(git.runner as GitRunner, folder, undefined, trust)))(root)
-  if (scan.items.length && !await trust.isTrusted(root, scan.hash)) throw new Error(WSL_WORKTREE_TRUST_REQUIRED)
+  if (scan.includes === 'held' || (scan.items.length && !await trust.isTrusted(root, scan.hash))) throw new Error(WSL_WORKTREE_TRUST_REQUIRED)
   const target = posix.join(await linuxMainCheckout(root, git, checks.confirmable) + '.worktrees', name)
   if (!validLinuxRoot(target)) throw new Error('Could not name the session worktree folder.')
+  return { name, target, start, runner: git.runner }
+}
+
+/** The caller may pin a preflighted physical folder and commit for a journaled creation. */
+export async function addLinuxWorktree(root: string, options: { name: string; target: string; timeoutMinutes: unknown; start: string | undefined },
+  runner: LinuxWorktreeGit['runner'], checks: LinuxWorktreeChecks = {}, signal?: AbortSignal): Promise<{ path: string }> {
+  const { name, target, start, timeoutMinutes } = options
   await addSessionWorktree(async options => {
-    const result = await git.runner.run(options)
+    const result = await runner.run(signal ? { ...options, signal } : options)
     // Git is stopped by a kill when its time is up, so it cannot undo what it made. A bare "timed out" would send the
     // person to try again, and each try would leave another half checkout and branch.
     if (result.timedOut || result.cancelled) {

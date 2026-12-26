@@ -40,6 +40,9 @@ import type { WslSession, WslPrAction } from './wsl-protocol.js'
 import { validLinuxPull, linuxVerdict, exactLinuxPost } from './wsl-verdict.js'
 import { WslDelivery, wslPrStatus, wslPull } from './wsl-pr-review.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
+import { WslWorktreeLifecycle } from './wsl-worktree-lifecycle.js'
+import { WslWorktreeStore, type WorktreePurpose } from './wsl-worktree-store.js'
+import { worktreeHolders } from './wsl-worktree-access.js'
 import type { WslClient } from './wsl-client.js'
 import { WslTelemetry } from './wsl-telemetry.js'
 import { attachmentDraft, AttachmentBatch, SessionAttachments, sessionAttachments, WindowsChoices, wslPromptActivity,
@@ -301,7 +304,7 @@ import { listStoredSessions, readStoredSession, storedSessionCwd, type SessionCa
 import { isValidSessionId } from './session-id.js'
 import { createOtherCliWorktree } from './session-worktree-launch.js'
 import { newSessionOptions, newSessionTitle, type NewSessionOptions } from './session-name.js'
-import { linuxFoldersOverlap, savedWslWorktree, wslChosenWorktree, wslWorktreeChoice, wslWorktreeFolder, wslWorktreeHolding, wslWorktreeList } from './wsl-worktree-workspace.js'
+import { linuxFoldersOverlap, savedWslWorktree, wslChosenWorktree, wslWorktreeChoice, wslWorktreeHolding, wslWorktreeList } from './wsl-worktree-workspace.js'
 import { PromptDraft, nameSyncAction, readCopilotSessionName, renameCommand, type CopilotSessionName } from './session-name-sync.js'
 import {
   sessionTaskBlocker,
@@ -588,6 +591,12 @@ function projectTools(): ProjectToolService {
       return tab ? sessionWindows.get(tab.id) ?? null : null
     },
     project: id => desktopConfig.profiles.find(profile => profile.id === id),
+    reserveWslTerminal: (profileId, ownerId, started) => {
+      const target = desktopConfig.profiles.find(profile => profile.id === profileId)?.wsl
+      if (!target) throw new Error('The WSL workspace is unavailable.')
+      const owner = ownerId && tabsState.tabs.find(tab => tab.workspaceProfileId === profileId && tab.browserProfileId === ownerId)
+      return wsl.reservations.reserve(target.guid, started ?? (owner ? owner.wslWorktree?.path : undefined) ?? target.root)
+    },
     wslTerminalRoot: async (profileId, ownerId, started) => {
       const profile = desktopConfig.profiles.find(candidate => candidate.id === profileId)
       const owner = ownerId === undefined ? undefined : tabsState.tabs.find(tab => tab.workspaceProfileId === profileId && (tab.browserProfileId ?? tab.id) === ownerId)
@@ -1206,6 +1215,34 @@ const wsl = new WslWorkspaces({
     if (event === 'changed') contents?.send('desktop:git-changed', { profileId, view: value })
     else if (event === 'disconnected') contents?.send('desktop:git-changed', { profileId, connection: 'disconnected', error: value })
     else contents?.send('desktop:git-progress', { profileId, event: value })
+  },
+})
+
+let wslWorktreeStore: WslWorktreeStore | undefined
+function reportWslCleanup(message: string): void {
+  void writeAppLog(message).catch(() => {})
+  try { showNotification('WSL worktree', message) } catch { /* The log still contains the result. */ }
+}
+const linuxWorktrees = new WslWorktreeLifecycle({
+  wsl,
+  store: () => wslWorktreeStore ??= new WslWorktreeStore(join(app.getPath('userData'), 'wsl-worktrees.json')),
+  profile: id => desktopConfig.profiles.find(profile => profile.id === id),
+  hold: holdStartingWorkspace,
+  holders: (location, path) => worktreeHolders(location, path, desktopConfig.profiles, tabsState.tabs,
+    coldCatalogTabs, id => projectToolService?.wslTerminalFolders(id) ?? []),
+  mode: () => desktopConfig.worktreeCleanup,
+  stopped: () => shuttingDown() || !!migrationService?.exclusive,
+  notify: reportWslCleanup,
+  confirm: async (sender, detail, signal) => {
+    const window = () => sender === undefined ? mainWindow : shellWindowByContentsId(sender)
+    const owner = window()
+    if (!owner || owner.isDestroyed() || !owner.isVisible() || signal.aborted || shuttingDown()) return false
+    const answer = await dialog.showMessageBox(owner, {
+      type: 'warning', title: 'Remove WSL worktree', message: 'Permanently remove this Linux checkout?', detail,
+      buttons: ['Remove worktree', 'Keep worktree'], defaultId: 1, cancelId: 1, noLink: true,
+      signal: AbortSignal.any([signal, wslGitShutdown.signal]),
+    })
+    return answer.response === 0 && owner === window() && !owner.isDestroyed() && !signal.aborted && !shuttingDown()
   },
 })
 
@@ -2119,7 +2156,7 @@ async function startLocalReview(projectId:string, choice:PullReview, title:strin
 async function startWslReview(project:WorkspaceProfile, choice:PullReview, title:string, name:string, start:string, launch:ReviewLaunch, recheck:()=>Promise<void>):Promise<void> {
   const { cli } = choice, { tools, explicitOnly } = wslWorkflows()
   const guide = bundledGuideHash(await readWslSkillBundle(tools, explicitOnly), 'review-pr')
-  await wslWorktreeSession(project, title, { name, start }, {
+  await wslWorktreeSession(project, title, { name, start, purpose: 'review' }, {
     check() { if (!launch.current()) throw new Error('Automatic work was paused') },
     derive: profile => pullReviewProfile(profile, choice),
     options: worktree => ({ ...(cli === 'copilot' ? {} : { cli }), ruleLaunch: {
@@ -2178,7 +2215,7 @@ async function launchLinuxAutomation(project:WorkspaceProfile, rule:AutomationRu
   let sessionId='',taskId='',receipt='',consumed=false
   const ensure = () => { if (!current()) throw new Error('Automatic work was paused or changed.') }
   try {
-    await wslWorktreeSession(project,title,{name,start:event.head},{
+    await wslWorktreeSession(project,title,{name,start:event.head,purpose:action},{
       derive,check:ensure,
       onCreated(id,session) {
         pending.tabId=id
@@ -4038,6 +4075,7 @@ function writeProfileTabsIntoConfig(): void {
           ...(tab.launchWorktreePath ? { launchWorktreePath: tab.launchWorktreePath } : {}),
           ...(tab.ownsLaunchWorktree ? { ownsLaunchWorktree: true as const, issueDelivery: tab.issueDelivery } : {}),
           ...(profile.wsl && tab.wslWorktree ? { wslWorktree: tab.wslWorktree, ...(tab.issueDelivery ? {issueDelivery:true} : {}) } : {}),
+          ...(profile.wsl && tab.wslWorktree && tab.wslWorktreeOwner ? { wslWorktreeOwner: tab.wslWorktreeOwner } : {}),
           ...(tab.invalidWslWorktree ? { invalidWslWorktree: true as const } : {}),
           ...(tab.requireStoredWslSession ? { requireStoredWslSession: true as const } : {}),
           ...(tab.privateOverrides ? { privateOverrides: true as const } : {}),
@@ -5078,6 +5116,7 @@ function workspacesInUse(): Set<string> {
  * cleanup as one removed by hand, so nothing of it keeps running or is offered again under a project that is gone.
  */
 function activateWorkspace(folder: string | WslLocation, options: { general?: boolean; manualSessionStart?: boolean } = {}): WorkspaceProfile {
+  if (typeof folder !== 'string' && wsl.reservations.busy(folder.guid, folder.root, true)) throw new Error('This Linux checkout is being removed.')
   return activateWorkspaceProfile(desktopConfig, folder, workspacesInUse(), {
     ...options,
     onEvicted: (evicted) => {
@@ -5131,12 +5170,14 @@ function holdStartingWorkspace(profileId: string): () => void {
 }
 
 async function createSessionTab(...args: Parameters<typeof startSessionTab>): Promise<DesktopState> {
-  const profileId = (args[0] === undefined ? activeWorkspaceProfile(desktopConfig) : args[0])?.id
-  if (!profileId) return startSessionTab(...args)
-  const release = holdStartingWorkspace(profileId)
+  const profile = args[0] === undefined ? activeWorkspaceProfile(desktopConfig) : args[0]
+  if (!profile) return startSessionTab(...args)
+  const releasePath = profile.wsl && wsl.reservations.reserve(profile.wsl.guid, args[6]?.wslWorktree?.path ?? profile.wsl.root)
+  const release = holdStartingWorkspace(profile.id)
   try {
     return await startSessionTab(...args)
   } finally {
+    releasePath?.()
     release()
   }
 }
@@ -5240,7 +5281,7 @@ async function startWslWorktreeSession(event: IpcMainInvokeEvent, source: Worksp
   files?: WslLaunchFiles): Promise<DesktopState> {
   // Both are spent: the session is told its folder, and takes no other worktree choice.
   const { worktree: _made, worktreePath, ...rest } = choices
-  return wslWorktreeSession(source, title, worktreePath === undefined ? {} : { path: worktreePath }, {
+  return wslWorktreeSession(source, title, worktreePath === undefined ? { purpose: 'session' } : { path: worktreePath }, {
     check: () => assertMainWindowSender(event), derive: profile => profile, options: () => ({ ...dialogChoices(rest), ...(files ? { wslFiles: files } : {}) }),
   })
 }
@@ -5248,7 +5289,8 @@ async function startWslWorktreeSession(event: IpcMainInvokeEvent, source: Worksp
 type SessionTabOptions = NonNullable<Parameters<typeof startSessionTab>[6]>
 
 /** `where`: an existing worktree's `path`, or the `name` and `start` commit of a new one. */
-async function wslWorktreeSession(source: WorkspaceProfile, title: string | null, where: { path?: string; name?: string; start?: string }, starter: {
+async function wslWorktreeSession(source: WorkspaceProfile, title: string | null,
+  where: { path: string } | { purpose: WorktreePurpose; name?: string; start?: string }, starter: {
   /** Throws when whoever asked may not start this any more. */
   check(): void
   /** The settings this session uses, made again from the project's settings each time those are read. */
@@ -5268,37 +5310,30 @@ async function wslWorktreeSession(source: WorkspaceProfile, title: string | null
     assertSavedTabCapacity(current.id)
     return starter.derive(current)
   }
-  const reason = (error: unknown): string => (error instanceof Error ? error.message : String(error)).replace(/[.\s]+$/, '')
   ready()
-  const chosen = where.path
+  const chosen = 'path' in where ? where.path : undefined
   if (chosen !== undefined && !wslWorktreeChoice(chosen, target.root)) throw new Error(NOT_A_PROJECT_WORKTREE)
   // Held for the whole flow, like a session that is starting: the workspace cannot be removed, and an update waits.
   const release = holdStartingWorkspace(source.id)
   pendingSessionCreations++
   try {
-    /** What stands, in Linux, when the session then fails to start. Unset for an existing worktree: that one is as it was. */
-    let made: string | undefined
-    let path: string | null
-    if (chosen === undefined) {
-      const name = where.name ?? worktreeNameFor(title ?? source.name)
-      const answer = await wsl.forProfile(source.id).call({ op: 'worktree', name, timeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
-        ...(where.start === undefined ? {} : { start: where.start }) })
-      path = wslWorktreeFolder(answer, name, target.root)
-      made = `The worktree ${name} was created${path ? ` at ${path}` : ''}, but its session did not start`
-    } else path = chosen
-    try {
-      if (!path) throw new Error('Linux reported a folder Desktop cannot use')
+    const launch = async (path: string, owner?: string): Promise<DesktopState> => {
       starter.check()
-      // Exactly the folder that was made or chosen, and that folder is where the session runs: never one Linux names instead.
       const worktree = await confirmWslWorktree(ready(), path)
       starter.check()
       const project = ready()
       if (!worktree) throw new Error(NOT_A_PROJECT_WORKTREE)
-      return await createSessionTab(project, 'new', null, [], null, title, { ...starter.options(worktree), wslWorktree: worktree }, null, null, starter.onCreated ?? null)
-    } catch (error) {
-      if (made === undefined) throw error
-      throw new Error(`${made}: ${reason(error)}. To use it, choose it under Start in for a new session.`)
+      return createSessionTab(project, 'new', null, [], null, title, {
+        ...starter.options(worktree), wslWorktree: worktree, ...(owner ? { wslWorktreeOwner: owner } : {}),
+      }, null, null, starter.onCreated ?? null)
     }
+    if ('path' in where) {
+      const releasePath = wsl.reservations.reserve(target.guid, where.path)
+      try { return await launch(where.path) } finally { releasePath() }
+    }
+    const name = where.name ?? worktreeNameFor(title ?? source.name)
+    return await linuxWorktrees.create(source.id, target, name, where.start, desktopConfig.worktreeTimeoutMinutes,
+      where.purpose, () => { ready(); starter.check() }, launch)
   } finally {
     pendingSessionCreations--
     release()
@@ -5311,7 +5346,7 @@ interface RuleLaunch extends WslRuleLaunch { authorized(): boolean }
 /** `worktree`: the linked worktree the session runs in instead of the workspace's folder. The caller has just had Linux confirm it. */
 async function startWslTab(profile: WorkspaceProfile, request: WslSession, privateOverrides: boolean, expectedActiveProfileId?: string | null,
   worktree?: SessionWorktreeInfo, checkSwitch?: (cwd: string) => Promise<void>,
-  onCreated?: ((tabId: string, session: PtySession) => void) | null, files?: WslLaunchFiles, rule?: RuleLaunch): Promise<DesktopState> {
+  onCreated?: ((tabId: string, session: PtySession) => void) | null, files?: WslLaunchFiles, rule?: RuleLaunch, owner?: string): Promise<DesktopState> {
   const target = profile.wsl
   if (!target) throw new Error('Choose a WSL workspace.')
   pendingSessionCreations++
@@ -5342,6 +5377,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
     remote: false, lastSessionId: session.lastSessionId, privateOverrides,
     launchWorktree: false, autoTitle: false, ...config,
     ...(worktree ? { wslWorktree: worktree, ...(rule?.action === 'delivery' ? {issueDelivery:true} : {}) } : {}),
+    ...(worktree && owner ? { wslWorktreeOwner: owner } : {}),
   }, desktopConfig.maxSessionTabs)
   // A rule starts in the background: the person stays in the project and tab they are using.
   tabsState = rule ? { ...withTab, activeTabId: tabsState.activeTabId } : withTab
@@ -5405,6 +5441,7 @@ async function startSessionTab(
     worktreeStart?: string
     /** WSL only: the linked worktree, just confirmed in Linux, that the session runs in instead of the workspace's folder. */
     wslWorktree?: SessionWorktreeInfo
+    wslWorktreeOwner?: string
     wslFiles?: WslLaunchFiles
     /** A reviewed agent switch must still refer to the same source, folder and launch settings. */
     checkSwitch?: (cwd: string) => Promise<void>
@@ -5435,7 +5472,7 @@ async function startSessionTab(
       resumeMode: resumeModeOverride ?? 'new', id: restoreLastSessionId,
       ...(sideOptions.checkSwitch ? { imported: true } : {}),
     }, sideOptions.privateOverrides ?? desktopConfig.browserOverrides === 'private', sideOptions.expectedActiveProfileId, sideOptions.wslWorktree,
-    sideOptions.checkSwitch, onCreated, sideOptions.wslFiles, sideOptions.ruleLaunch)
+    sideOptions.checkSwitch, onCreated, sideOptions.wslFiles, sideOptions.ruleLaunch, sideOptions.wslWorktreeOwner)
   }
   if (sideOptions.ruleLaunch) throw new Error('Only a WSL session starts this way.')
   if (sideOptions.wslWorktree) throw new Error('Only a WSL session runs in a Linux worktree.')
@@ -14096,6 +14133,12 @@ async function askToRemoveWorktree(state: DesktopWorktreeState): Promise<boolean
  * existing worktree the session was started in, a side chat's folder and one another open tab uses are left alone.
  */
 function cleanUpSessionWorktree(tab: DesktopSessionTab): void {
+  if (tab.wslDistro) {
+    void linuxWorktrees.closed(tab).catch((error: unknown) => {
+      reportWslCleanup(`${tab.wslDistro} · ${tab.wslWorktree?.path}\n${error instanceof Error ? error.message : 'Check Git → Branches.'}`)
+    })
+    return
+  }
   const folder = ownedSessionWorktree(tab)
   if (!folder) return
   if (desktopConfig.worktreeCleanup === 'keep') return
@@ -14309,6 +14352,7 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
     if (wslResume && !savedProfile.wsl) throw new Error('The original WSL workspace is unavailable.')
     if (savedProfile.wsl) {
       if (catalogResume) throw new Error('Windows history cannot resume a WSL session.')
+      const releasePath = wsl.reservations.reserve(savedProfile.wsl.guid, tab.wslWorktree?.path ?? savedProfile.wsl.root)
       try {
         return await restartWslTab(tab, savedProfile, () => { stopRequested = true }, wslResume)
       } catch (error) {
@@ -14324,7 +14368,7 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
           refreshMenus()
         }
         throw error
-      }
+      } finally { releasePath() }
     }
     // A missing folder is never swapped for another one: the session stays where it is (a running process keeps
     // running) and its tab offers Check again or a replacement folder.
@@ -14808,6 +14852,9 @@ function isSavedSideParent(parent: Pick<RestoredTab, 'sideChat' | 'lastSessionId
  * them. Showing it does not start it: only Resume does, apart from the starts that call `startDormantTab`. */
 function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab, takeFocusWhenEmpty = true): string {
   assertWorkspaceListed(profile)
+  if (profile.wsl && wsl.reservations.busy(profile.wsl.guid, candidate.wslWorktree?.path ?? profile.wsl.root, true)) {
+    throw new Error('This Linux checkout is being removed.')
+  }
   const id = `tab-${nextTabSequence++}`
   if (candidate.switched) switchRecipients.add(id)
   if (candidate.unverifiedDiscovery && candidate.lastSessionId) unverifiedSwitchSources.set(id, candidate.lastSessionId)
@@ -14815,7 +14862,10 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab,
   // Checked against this workspace whatever the tab was read from. It names where the tab asks to run, and confirms nothing.
   const wslWorktree = profile.wsl ? savedWslWorktree(candidate.wslWorktree, profile.wsl.root) : null
   const invalidWslWorktree = candidate.invalidWslWorktree || (candidate.wslWorktree !== undefined && !wslWorktree)
-  const stored = profile.wsl && candidate.requireStoredWslSession ? { requireStoredWslSession: true as const } : {}
+  const stored = {
+    ...(profile.wsl && candidate.requireStoredWslSession ? { requireStoredWslSession: true as const } : {}),
+    ...(wslWorktree && !invalidWslWorktree && candidate.wslWorktreeOwner ? { wslWorktreeOwner: candidate.wslWorktreeOwner } : {}),
+  }
   const parent = tabsState.tabs.find(tab => tab.workspaceProfileId === profile.id && isSavedSideParent(tab, candidate))
   if (candidate.cli) {
     // Another CLI's tab: no Copilot permission or name to restore, and its folder is the one it started in. A side chat
@@ -16220,6 +16270,7 @@ async function resumeWslCatalogSession(id: string, profile: WorkspaceProfile, ta
     }
     return entry
   }
+  const releasePath = wsl.reservations.reserve(location.guid, launch.cwd)
   const release = holdStartingWorkspace(profile.id)
   pendingSessionCreations++
   try {
@@ -16266,6 +16317,7 @@ async function resumeWslCatalogSession(id: string, profile: WorkspaceProfile, ta
     throw new Error(`${error instanceof Error ? error.message : String(error)} Check ${location.name}, open the original WSL workspace to reconnect, then retry.`)
   } finally {
     pendingSessionCreations--
+    releasePath()
     release()
   }
 }
@@ -18076,8 +18128,8 @@ registerGitIpc({
       throw new Error('Wait for the document mode change to finish')
     }
   },
-  workspaceGit: (profileId, sender, channel, args) => wsl.git(profileId, sender, channel, args),
-  releaseWorkspaceGit: sender => { wsl.unsubscribe(sender); gitDiffNotesService?.releaseSender(sender) },
+  workspaceGit: (profileId, sender, channel, args) => linuxWorktrees.git(profileId, sender, channel, args) ?? wsl.git(profileId, sender, channel, args),
+  releaseWorkspaceGit: sender => { linuxWorktrees.cancel(sender); wsl.unsubscribe(sender); gitDiffNotesService?.releaseSender(sender) },
   assertTrustedSender: (event: GitIpcEvent) => assertTrustedIpcSender(event as unknown as IpcMainInvokeEvent),
   isMainWindowSender: (event: GitIpcEvent) => mainWindow !== null && !mainWindow.isDestroyed() && mainWindow.webContents.id === event.sender.id,
   // A Git tab's own window reaches its own workspace only.
@@ -18555,6 +18607,8 @@ ipcMain.handle('desktop:switch-session-agent', (event, token: unknown, cli: unkn
   if (typeof title !== 'string' || !title || newSessionTitle(title) !== title || cleanTransferText(title) !== title
     || /[\n\t]/.test(title)) throw new Error('Enter a single-line session name.')
   agentSwitchReview = undefined
+  const { profile, tab } = switchSource(review.tabId)
+  const releasePath = profile.wsl && wsl.reservations.reserve(profile.wsl.guid, tab.wslWorktree?.path ?? profile.wsl.root)
   const launch = worktreeCleanupQueue.then(async () => {
     pendingSessionCreations++
     try {
@@ -18567,7 +18621,7 @@ ipcMain.handle('desktop:switch-session-agent', (event, token: unknown, cli: unkn
         return { retry: true as const, tabId: '' }
       }
       throw error
-    } finally { pendingSessionCreations-- }
+    } finally { pendingSessionCreations--; releasePath?.() }
   })
   worktreeCleanupQueue = launch.then(() => {}, () => {})
   return launch

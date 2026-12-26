@@ -150,7 +150,7 @@ if (!process.versions.electron) {
   const { DEFAULT_DESKTOP_CONFIG, writeDesktopConfig, createWorkspaceProfile } = await import('../dist/src/main/desktop-config.js')
   if (phase === 'open') await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
     profiles: [{ ...createWorkspaceProfile({ ...distro, root }), manualSessionStart: true }],
-    closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
+    worktreeCleanup: 'safe', closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
   dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
   // No question is expected. One that appears is printed and declined, so the check fails on what it then misses.
   dialog.showMessageBox = async (owner, options) => {
@@ -255,6 +255,14 @@ if (!process.versions.electron) {
       const status = await ipc('gitStatus', id, repo.id)
       assert.deepEqual(status.untracked.map(entry => entry.path), ['note.txt'])
       assert.ok(view.repos.some(r => r.kind !== 'worktree' && r.folder === root), 'the workspace\'s own repository is still listed')
+      let main = view.repos.find(r => r.folder === root)
+      if (main.state === 'needs-review') main = (await ipc('gitTrust', id, main.id, main.configHash)).repos.find(r => r.id === main.id)
+      const worktrees = () => ipc('gitWorktrees', id, main.id)
+      const rows = await worktrees()
+      const using = rows.find(row => row.path === feature)
+      assert.equal(using.linux.origin, 'existing')
+      assert.deepEqual(using.linux.sessions, [tab.title])
+      assert.equal(rows.find(row => row.path === other).linux.origin, 'existing')
       console.log('Verified: Git panel lists ' + repo.folder + ' on ' + repo.branch + ' with untracked ' + JSON.stringify(status.untracked.map(e => e.path)))
 
       // 7. The branch is switched in Linux: the tab follows within the refresh interval.
@@ -277,6 +285,24 @@ if (!process.versions.electron) {
       await capture('3-used-by')
       await ui('document.querySelector(".input-dialog-actions button[type=button]")?.click()')
       await capture('4-two-sessions')
+      // An actual CLI launch, PTY shutdown and cleanup in the original distribution. This workspace
+      // also has a session at its root and another in a hand-made checkout, both of which must survive.
+      await ipc('createTab', 'new', id, 'Cleanup check', { worktree: true })
+      const creator = await until(async () => (await state()).tabs.find(t => t.wslWorktreeOwner && t.status === 'running'),
+        'a running creator session', 120_000)
+      const checkout = creator.wslWorktree
+      assert.equal(checkout.path, root + '.worktrees/' + checkout.name)
+      const before = (await worktrees()).find(row => row.path === checkout.path)
+      assert.equal(before.linux.origin, 'desktop')
+      assert.deepEqual(before.linux.sessions, [creator.title])
+      await ipc('closeTab', creator.id)
+      const after = await until(async () => {
+        const current = await worktrees()
+        return current.some(row => row.path === checkout.path) ? null : current
+      }, 'safe cleanup of the verified checkout and branch')
+      assert.deepEqual(after.map(row => row.path).sort(), [root, feature, other].sort())
+      assert.equal((await state()).tabs.length, 2)
+      console.log('Verified clean creator close and retention of existing worktrees in ' + distro.name)
       app.quit()
       return
     }
