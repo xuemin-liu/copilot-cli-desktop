@@ -60,6 +60,27 @@ function fixture() {
     throw error
   }
   if (action === 'processes') return process.stdout.write(JSON.stringify(running()))
+  if (action === 'edit') return fs.writeFileSync(feature + '/note.txt', 'edited in Linux\n')
+  if (action === 'move') return fs.renameSync(feature + '/note.txt', feature + '/moved.txt')
+  if (action === 'change-mail') return fs.appendFileSync(feature + '/mail.eml', 'edited')
+  if (action === 'previews') {
+    fs.writeFileSync(feature + '/guide.md', '![local](雪.png)')
+    fs.writeFileSync(feature + '/雪.png', Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64'))
+    fs.copyFileSync(feature + '/雪.png', feature + '/photo.jpg')
+    fs.symlinkSync(feature + '/雪.png', feature + '/link.png')
+    fs.symlinkSync(root + '/src', feature + '/outside')
+    fs.writeFileSync(feature + '/mail.eml', [
+      'Subject: Linux preview', 'MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary=mail', '',
+      '--mail', 'Content-Type: text/plain', '', 'Local message', '--mail', 'Content-Type: text/plain',
+      'Content-Disposition: attachment; filename=report.txt', 'Content-Transfer-Encoding: base64', '', 'YWJj', '--mail--', '',
+    ].join('\r\n'))
+    fs.writeFileSync(feature + '/large.txt', Buffer.alloc(2 * 1024 * 1024 + 1, 'x'))
+    fs.writeFileSync(feature + '/huge.bin', '')
+    fs.truncateSync(feature + '/huge.bin', 50 * 1024 * 1024 + 1)
+    fs.writeFileSync(feature + '/script.cmd', 'rem test file')
+    fs.writeFileSync(feature + '/bad:name.txt', 'Linux only')
+    return
+  }
   if (action === 'switch') return void git(feature, 'checkout', '-q', '-b', extra)
   if (action === 'cleanup') {
     for (const entry of running()) try { process.kill(Number(entry.pid), 'SIGKILL') } catch { /* already gone */ }
@@ -110,7 +131,10 @@ if (!process.versions.electron) {
       : 'PASS: a WSL worktree session is a tab of the workspace it was started from in ' + name + ' (session, files, Git panel, branch, shell, restore)')
   } finally { linux('cleanup', base) }
 } else {
-  const { app, BrowserWindow, dialog } = await import('electron')
+  const { app, BrowserWindow, dialog, shell } = await import('electron')
+  const revealed = [], external = []
+  shell.showItemInFolder = path => { revealed.push(path) }
+  shell.openPath = async path => { external.push(path); return '' }
   app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
   app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion')
   assert.match(temporary, /^\/tmp\/desktop-wslwt-\w{6}$/)
@@ -291,6 +315,86 @@ if (!process.versions.electron) {
       assert.ok(view.repos.some(r => r.kind !== 'worktree' && r.folder === root), 'the workspace\'s own repository is still listed')
       console.log('Verified: Git panel lists ' + repo.folder + ' on ' + repo.branch + ' with untracked ' + JSON.stringify(status.untracked.map(e => e.path)))
 
+      // Use the real folder, Linux worker and Windows share. Capture the final shell calls without starting any viewers.
+      const tools = action => ipc('toolsAction', id, action)
+      const panel = (await tools({ type: 'add', kind: 'folder' })).projects.find(p => p.profileId === id)
+      const folder = panel.tabs.find(t => t.id === panel.activeId && t.kind === 'folder')
+      await element('.workspace-folder-panel:not([hidden]) .workspace-folder-entries')
+      const listing = await ipc('listWorkspaceFolder', id, folder.id, '', false, key(feature))
+      assert.ok(listing.entries.some(item => item.name === 'note.txt'))
+      const openHere = async path => {
+        await tools({ type: 'select', id: folder.id })
+        assert.equal((await ipc('openWorkspaceFolderFile', id, folder.id, path, key(feature))).ok, true, path)
+        const file = (await fileTabs(id)).find(t => t.file?.root === key(feature) && t.file.path === path)
+        assert.ok(file, path)
+        return { file, view: await ipc('fileRead', id, file.id) }
+      }
+      const active = '.tool-file-host:not([hidden]) '
+      const shows = (selector, text) => until(() => ui(select(active + selector) + '?.textContent.includes(' + JSON.stringify(text) + ')'), text)
+      const note = await openHere('note.txt')
+      await shows('.file-code', 'untracked in the worktree')
+      const command = (entry, action) => ipc('fileCommand', id, entry.file.id, action, entry.view.revision)
+      const unc = path => '\\\\wsl.localhost\\' + name + feature.replaceAll('/', '\\') + '\\' + path
+      await command(note, 'reveal')
+      await command(note, 'open')
+      assert.deepEqual(revealed, [unc('note.txt')])
+      assert.deepEqual(external, [unc('note.txt')])
+      linux('edit', temporary)
+      await shows('.file-code', 'edited in Linux')
+      await assert.rejects(command(note, 'open'), /changed|Reload/)
+      linux('move', temporary)
+      await shows('.file-panel-status', 'moved, deleted')
+      assert.equal(await ui('Boolean(' + select(active + '.file-code') + ')'), false)
+      linux('previews', temporary)
+      await tools({ type: 'select', id: folder.id })
+      assert.equal((await ipc('openWorkspaceFolderFile', id, folder.id, 'outside/a.txt', key(feature))).ok, false)
+      const guide = await openHere('guide.md')
+      assert.match(await ipc('fileAsset', id, guide.file.id, '雪.png'), /^data:image\/png;base64,/)
+      assert.equal(await ipc('fileAsset', id, guide.file.id, 'photo.jpg'), null)
+      assert.equal(await ipc('fileAsset', id, guide.file.id, 'link.png'), null)
+      assert.equal(await ipc('fileAsset', id, guide.file.id, 'https://example.invalid/雪.png'), null)
+      await element(active + 'img[src^="data:image/png"]')
+      const renamed = await openHere('photo.jpg')
+      assert.match(renamed.view.dataUrl, /^data:image\/png;base64,/)
+      assert.equal(renamed.view.openable, false)
+      await assert.rejects(command(renamed, 'open'), /cannot be opened/)
+      const mail = await openHere('mail.eml')
+      assert.equal(mail.view.email.subject, 'Linux preview')
+      const attachment = () => ipc('fileOpenEmailAttachment', id, mail.file.id, mail.view.digest, 0)
+      assert.equal(external.length, 1, 'preview did not open an attachment')
+      await attachment()
+      const staged = external.pop()
+      assert.ok(staged.startsWith(data) && staged.endsWith('attachment.txt'))
+      assert.equal(await readFile(staged, 'utf8'), 'abc')
+      linux('change-mail', temporary)
+      await assert.rejects(attachment(), /Reload the email/)
+      const large = await openHere('large.txt')
+      assert.equal(large.view.reason, 'too-large')
+      assert.equal(large.view.openable, true)
+      await shows('.file-card', '2 MiB')
+      await command(large, 'open')
+      assert.equal(external.pop(), unc('large.txt'))
+      const huge = await openHere('huge.bin')
+      assert.ok(!huge.view.openable && !huge.view.copyable)
+      await command(huge, 'reveal')
+      assert.equal(revealed.pop(), unc('huge.bin'))
+      const script = await openHere('script.cmd')
+      assert.equal(script.view.openable, false)
+      await assert.rejects(command(script, 'open'), /cannot be opened/)
+      const incompatible = await openHere('bad:name.txt')
+      assert.match(incompatible.view.windowsPathError, /compatible/)
+      await assert.rejects(command(incompatible, 'reveal'), /Windows cannot use/)
+      const image = await openHere('雪.png')
+      assert.equal(image.view.openable, true)
+      await tools({ type: 'pop-out', id: image.file.id })
+      const detached = await until(() => BrowserWindow.getAllWindows().find(w => w !== win && w.getTitle().includes('雪.png')), 'a detached WSL File window')
+      await until(() => detached.webContents.executeJavaScript('Boolean(document.querySelector(".file-image img"))'), 'the detached preview')
+      await detached.webContents.executeJavaScript('window.copilotDesktop.fileCommand(...' + JSON.stringify([id, image.file.id, 'open', image.view.revision]) + ')')
+      assert.deepEqual(external, [unc('note.txt'), unc('雪.png')])
+      assert.deepEqual(revealed, [unc('note.txt')])
+      detached.close()
+      console.log('Verified Files, live Linux edits, moved files, assets, email and guarded Windows paths in the worktree.')
+
       // 7. The branch is switched in Linux: the tab follows within the refresh interval.
       linux('switch', temporary, 'feature/renamed')
       await until(async () => (await tabOf(tab.id))?.wslWorktree?.branch === 'feature/renamed', 'the tab to show the new branch', 60_000)
@@ -302,6 +406,10 @@ if (!process.versions.electron) {
       const plain = await until(async () => (await state()).tabs.find(t => t.workspaceProfileId === id && !t.wslWorktree && t.status === 'running'), 'a session at the workspace folder', 180_000)
       await until(() => clis(root).length > 0, 'the Linux CLI running in the workspace folder', 60_000)
       assert.ok(clis(feature).length > 0, 'the worktree session keeps running')
+      const plainFolder = (await tools({ type: 'add', kind: 'folder' })).projects.find(p => p.profileId === id).activeId
+      const plainListing = await ipc('listWorkspaceFolder', id, plainFolder, '', false, key(root))
+      assert.ok(!plainListing.entries.some(entry => entry.name === 'moved.txt'))
+      assert.equal((await ipc('openWorkspaceFolderFile', id, plainFolder, 'src/a.txt', key(feature))).reason, 'canceled')
       assert.equal((await state()).tabs.filter(t => t.workspaceProfileId === id).length, 2)
       assert.deepEqual(await workspaces(), [{ id, root }])
       console.log('Verified: a second session (' + plain.id + ') runs at ' + root + ' in the same workspace')
@@ -331,6 +439,9 @@ if (!process.versions.electron) {
     await ipc('popOutTab', saved.id)
     const own = await until(() => BrowserWindow.getAllWindows().find(w => w !== win && w.webContents.getURL().endsWith('index.html')), 'the session\'s own window')
     const inOwn = (method, ...args) => own.webContents.executeJavaScript('window.copilotDesktop.' + method + '(...' + JSON.stringify(args) + ')')
+    const ownFolder = (await inOwn('toolsAction', id, { type: 'add', kind: 'folder' })).projects.find(p => p.profileId === id).activeId
+    const ownListing = await inOwn('listWorkspaceFolder', id, ownFolder, '', false, key(feature))
+    assert.ok(ownListing.entries.some(entry => entry.name === 'moved.txt'))
     const term = request => inOwn('toolTerminal', id, request)
     const shell = await term({ action: 'create', kind: 'wsl' })
     assert.equal(shell.kind, 'wsl')

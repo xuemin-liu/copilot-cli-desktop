@@ -2,14 +2,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { clipboard, ClipboardItem } from 'electron'
 import { fileRevision, openInRoot } from './file-view.js'
 import { workspaceFolderEntry } from './workspace-folder.js'
-import { verifyWslShare, type WslFileProof } from './wsl-file-copy.js'
-import type { WslLocation } from './wsl-location.js'
-import { checkDistribution } from './wsl-process.js'
 
 const format = 'text/uri-list'
 const changed = 'The file changed or is unavailable. Reload it and try again.'
 
-async function writeFileReference(path: string): Promise<void> {
+export async function writeFileReference(path: string): Promise<void> {
   // Electron maps this type to native copied files. A busy clipboard can silently drop a write.
   try {
     await clipboard.write([new ClipboardItem({ [format]: pathToFileURL(path).href })])
@@ -22,23 +19,6 @@ async function writeFileReference(path: string): Promise<void> {
     }
   } catch { /* Never include unrelated clipboard contents in an error. */ }
   throw new Error('Could not confirm the file on the clipboard. Try copying again.')
-}
-
-/** The guest validates the displayed revision on both sides of the independent Windows read. */
-export async function copyWslFile(target: WslLocation, relative: string, prove: () => Promise<WslFileProof>,
-  assertCurrent: () => void): Promise<void> {
-  const before = await prove()
-  // A warm worker only checked registration at startup. UNC names do not include the GUID.
-  assertCurrent()
-  await checkDistribution(target)
-  assertCurrent()
-  const path = await verifyWslShare(target, relative, before)
-  assertCurrent()
-  await checkDistribution(target)
-  const after = await prove()
-  if (!after || after.size !== before.size || after.sha256 !== before.sha256) throw new Error(changed)
-  assertCurrent()
-  await writeFileReference(path)
 }
 
 /** The OS consumes a path at paste time. Validate that name against the held file right up to publication. */
