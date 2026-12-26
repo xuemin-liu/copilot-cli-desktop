@@ -227,6 +227,11 @@ export class CheckpointStore {
   }
 
   storeDirectory(worktreeRoot: string): string { return hostPath.join(this.root, storeNameFor(worktreeRoot)) }
+  /** Wait for queued reads and maintenance after the owner has stopped accepting requests. */
+  async settled(): Promise<void> {
+    while (this.queues.size) await Promise.all(this.queues.values())
+  }
+
   private gitDirectory(store: string): string { return hostPath.join(store, 'git') }
   private emptyConfig(): string { return hostPath.join(this.root, 'gitconfig-empty') }
 
@@ -427,7 +432,13 @@ export class CheckpointStore {
    * again after the last file was read, just before the snapshot is saved; a true answer records nothing. After a
    * turn's end snapshot the store's turn caps are enforced, so they hold while the app stays open.
    */
-  capture(worktreeRoot: string, sessionId: string, turn: number, phase: CheckpointPhase, options: { gate?: () => Promise<string | null>; skip?: () => boolean; cleanupToken?: number } = {}): Promise<CheckpointCapture | null> {
+  capture(worktreeRoot: string, sessionId: string, turn: number, phase: CheckpointPhase, options: {
+    gate?: () => Promise<string | null>
+    skip?: () => boolean
+    cleanupToken?: number
+    /** A live log may advance while Git is reading the tree. Refuse an overtaken boundary. */
+    validate?: () => Promise<string | null>
+  } = {}): Promise<CheckpointCapture | null> {
     const store = this.storeDirectory(worktreeRoot)
     return this.queued(store, async () => {
       if (options.skip?.()) return null
@@ -448,6 +459,11 @@ export class CheckpointStore {
         const tree = await this.stage(store, worktreeRoot, eligible.paths, controller.signal)
         // Every file has been read. A prompt that arrived meanwhile may already be in this tree.
         if (options.skip?.()) { discarded = true; throw new CheckpointRefused('Discarded') }
+        if (options.validate) {
+          const invalid = await options.validate()
+          if (options.skip?.()) return null
+          if (invalid) throw new CheckpointRefused(invalid)
+        }
         let commit = meta.lastTree === tree ? meta.lastCommit : null
         if (!commit) {
           const made = await this.shadow(store, worktreeRoot, ['commit-tree', tree, '-m', 'checkpoint'], { signal: controller.signal })

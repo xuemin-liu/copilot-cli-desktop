@@ -244,7 +244,7 @@ function freshTransfer(request: WslSession, command: import('./wsl-protocol.js')
 export async function prepareWslSession(client: WslClient, request: WslSession, discovery: WslDiscoverySource, dimensions?: { cols: number; rows: number },
   meeting?: (session: PtySession) => WslRelayEndpoint, bundle?: { tools: string; explicitOnly: boolean },
   sessionTools?: (session: PtySession) => WslToolsEndpoint | undefined, checkSwitch?: ((cwd: string) => Promise<void>) | undefined, rule?: WslRuleLaunch,
-  observe?: (session: PtySession, client: WslClient, cli: WslSession['cli']) => () => void,
+  observe?: (session: PtySession, client: WslClient, cli: WslSession['cli'], boundary?: number) => () => void,
   checkTransfer?: (cwd: string) => Promise<void>) {
   const { cli } = request
   if (rule && (checkSwitch || request.id !== null)) throw new Error('A rule starts a new Linux session.')
@@ -288,7 +288,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
   const session: PtySession = new PtySession({
     file: launch.file, args: launch.args, cwd: launch.cwd, ...dimensions,
     sessionId: command.sessionId,
-    ...(observe ? { onProcessStarted: () => observe(session, client, cli) } : {}),
+    ...(observe ? { onProcessStarted: () => observe(session, client, cli, command.checkpointBoundary) } : {}),
     ...(command.sessionId === null && (cli === 'codex' || cli === 'antigravity')
       ? { sessionIdDiscovery: wslSessionDiscovery(discovery, cli, launchId) } : {}),
     screenCli: cli, processLabel: sessionCliLabel(cli) + ' in WSL', detectApprovals: cli === 'copilot',

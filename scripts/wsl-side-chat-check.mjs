@@ -285,6 +285,18 @@ if (!process.versions.electron) {
         const again = await runs(side.id)
         assert.equal(again.lastSessionId, side.lastSessionId)
         await restricted(again, folder, 'after-restart-' + place, [marker, 'question-only-in-side-' + place])
+
+        // The main tab and its side chat share a checkout. Only the main conversation belongs in Git → Turns.
+        const project = await ipc('gitOpen', profile.id)
+        try {
+          const repo = project.repos.find(r => r.folder === folder)
+          assert.ok(repo, 'Git lists the ' + place)
+          const { turns, warning } = await ipc('gitTurns', profile.id, repo.id)
+          assert.equal(warning, undefined, 'opening a side chat must not interrupt main turn capture')
+          // A slow prompt can receive the same text twice when say() retries.
+          assert.ok(turns.some(turn => turn.label.includes(marker)), 'Git lists the main prompt')
+          assert.ok(turns.every(turn => turn.sessionId === main.lastSessionId), 'side chat prompts stay out of Turns')
+        } finally { await ipc('gitClose', profile.id) }
         if (folder === root) continue
 
         // Closing the side chat leaves the main session. Closing the main session leaves its next side chat.
