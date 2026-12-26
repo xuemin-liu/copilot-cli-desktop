@@ -2,9 +2,28 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { WslSessionInfo } from '../renderer/components/WslSessionInfo.js'
+import { DesktopControlPanel, showDesktopControl } from '../renderer/components/DesktopControlPanel.js'
 import { AttachFiles } from '../renderer/components/WslFiles.js'
 import type { DesktopSessionTab } from './types.js'
 import { SESSION_CLIS, sessionCliLabel, type SessionCli } from './session-cli.js'
+
+test('eligible WSL sessions share the monitor and revocation panel without a whole-display grant', () => {
+  const tab = { id: 'tab-1', wslDistro: 'Ubuntu', wslSessionTools: 'ready' } as DesktopSessionTab
+  const view = { enabled: true, paused: false, fullScreen: false, promptsBlocked: false, approvedApps: [{ name: 'Notes', key: 'k' }], log: [] }
+  assert.ok(showDesktopControl(tab, true, true))
+  assert.ok(!showDesktopControl(tab, true, false))
+  assert.ok(!showDesktopControl(tab, false, true))
+  for (const extra of [{ cli: 'codex' }, { remote: true }, { reviewer: true }, { tempReviewer: true }, { sideChat: true },
+    { wslSessionTools: 'restricted' }, { wslSessionTools: 'restart' }]) {
+    assert.ok(!showDesktopControl(Object.assign({}, tab, extra), true, true))
+  }
+  const panel = renderToStaticMarkup(<DesktopControlPanel tab={tab} allowed ready view={view} />)
+  assert.match(panel, /WSL · Ubuntu/)
+  assert.match(panel, /Turn off/)
+  assert.match(panel, /Stop allowing Notes/)
+  assert.doesNotMatch(panel, /full-screen/)
+  assert.match(renderToStaticMarkup(<DesktopControlPanel tab={{ id: tab.id } as DesktopSessionTab} allowed ready view={view} />), /full-screen/)
+})
 
 test('the WSL paperclip shows pending files only in compatible sessions', () => {
   const render = (changes: Partial<DesktopSessionTab>) => renderToStaticMarkup(
@@ -72,6 +91,7 @@ test('WSL toolbar help describes the controls for this CLI and window without of
       assert.equal(text.includes('COPILOT_DESKTOP_MEETING_HELPER'), cli !== 'copilot', label)
       if (cli === 'copilot') assert.match(text, /Keep going and scheduled prompts.*connected helper.*Unavailable in WSL/)
       assert.doesNotMatch(text.split('Unavailable in WSL')[1]!, /Skills menu/)
+      assert.doesNotMatch(text.split('Unavailable in WSL')[1]!, /Desktop control/)
       for (const term of ['Chat', 'Skills', 'Restart', sessionCliLabel(cli)]) assert.ok(text.includes(term), label)
       for (const term of ['Show tabs', 'Hide tabs', ' Git<']) assert.equal((term.endsWith('<') ? html : text).includes(term), !detached, label)
       assert.equal(text.includes('Fork into side chat'), !detached && cli !== 'antigravity', label)

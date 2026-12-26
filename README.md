@@ -117,8 +117,8 @@ handle, only input/output/resize events.
   secrets. Check the draft for sensitive text before sending. Ctrl+click (Cmd+click on macOS) on a path shows it in the file manager
   instead, as does a click on a folder. Only files in the workspace folder or one of its worktrees are opened, and
   nothing in a file can run or reach the network. The Git panel's diff has **Open file**.
-- **[Desktop control](docs/desktop-control.md)** is off by default. On Windows one local Copilot session at a time
-  can use approved apps on your screen. Window captures mask other windows, even another copy of the same app.
+- **[Desktop control](docs/desktop-control.md)** is off by default. On Windows, native and WSL Copilot sessions
+  take turns using approved apps on your screen. Window captures mask other windows, even another copy of the same app.
   Bring a covered window forward and capture again. Ctrl+Alt+Shift+X stops control anywhere.
   On native Linux you can start a separate virtual X11 display in each worktree session. Launch test apps through
   that session’s helper so they can run side by side without covering each other. Use test data only. The Linux
@@ -1201,6 +1201,9 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   after updating Desktop. Read-only sessions and other WSL CLIs do not receive these two helpers.
   After `/cwd`, these helpers and the meeting helper work in subfolders of the same repository. Elsewhere they ask you to
   return with `/cwd` or restart the tab.
+- **[Windows desktop control](docs/desktop-control.md#copilot-in-wsl)** is off by default. Enable it in Settings
+  and restart a WSL Copilot session with shell access. Check the distribution, session, action and target in
+  the Windows prompt. WSL sessions can use approved application windows only. Press Ctrl+Alt+Shift+X to stop.
 - **Meetings** can be hosted or joined from a shell-enabled session. [Reviewers](#joining-meetings-from-wsl)
   run on Windows. Git and forge commands in the foreground use your Linux account and sign-in.
 - **Worktrees.** In the new-session dialog, set **Start in** to **A new Git worktree**. Desktop creates the worktree
@@ -1318,11 +1321,11 @@ and recent replies. They receive no working changes. Restarting the tab or losin
 ends the chat. If you switch conversations inside the Linux CLI, stop Chat yourself before starting
 a new one. Desktop may not detect that switch. Open **WSL · distribution** for missing prerequisites.
 
-The following controls are unavailable in WSL. To use them, start a compatible CLI in a local Windows project.
+The monitor button opens [Desktop control](docs/desktop-control.md#copilot-in-wsl) for eligible WSL Copilot
+sessions. The following controls are unavailable in WSL. To use them, start a compatible CLI in a local Windows project.
 
 | Control | What it does |
 | --- | --- |
-| Monitor | Opens **Desktop control** for Copilot CLI when allowed in Settings. |
 | **⟳** | Opens **Keep going and scheduled prompts** for Copilot CLI. |
 | Overlapping speech bubbles | Opens **Fork into side chat** for Copilot CLI, Claude Code or Codex in the main window. |
 

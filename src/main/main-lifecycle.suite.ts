@@ -157,9 +157,10 @@ interface Harness {
   startInvitationHost(tabId: string, reserved: number): string
   mockChatReviewers(): { root: string; op: string; turn?: import('./wsl-protocol.js').LinuxReviewTurn; code?: { head: string } }[]
   /** The browser and terminal connection that a launch of this tab opens, with fake panes. Null when it gets none. */
-  wslTools(tabId: string, launch?: { config?: Record<string, string>; sessionId?: string | null; cli?: SessionCli; root?: string }): {
+  wslTools(tabId: string, launch?: { config?: Record<string, string>; sessionId?: string | null; cli?: SessionCli; root?: string; rule?: 'review' | 'delivery' }): {
     ask(tool: object): Promise<{ ok: boolean; message: string; rejected?: true }>
     terminal: boolean; writes: string[]; during: (() => void) | undefined
+    desktop?: import('./desktop-control.js').WslDesktopEndpoint
     codexTools(ready: boolean): void; close(): void; replaceProcess(): void
     record(log: RecordingLog): { prompt(): string; share(): void }
   } | null
@@ -838,6 +839,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             desktopControl.ticket = () => ({ position: () => 1, close() {} });
             desktopControl.native.desktopAvailable = async () => true;
             desktopControl.native.foreground = async () => null;
+            desktopControl.native.windows = async () => [{ id: '42', pid: 42, programPath: 'C:\\\\Apps\\\\Notes.exe',
+              title: 'Document\\n\\u202Euntrusted', className: 'Notes', processCreated: '1', elevated: false }];
+            desktopControl.host.overlay = () => {};
+            desktopControl.monitor.start = async () => {};
+            desktopControl.monitor.stop = async () => {};
           },
           async flushToolPersistence() { await projectToolService?.writing; return projectToolService?.profileRecoveryRequired; },
           refreshAppMenu: installApplicationMenu,
@@ -1353,20 +1359,20 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             await session.start();
             return id;
           },
-          wslTools(tabId, { config, sessionId, cli, root } = {}) {
+          wslTools(tabId, { config, sessionId, cli, root, rule } = {}) {
             const found = tabsState.tabs.find(t => t.id === tabId), { session } = managedTabs.get(tabId), own = found.cli ?? 'copilot';
             if (sessionId !== undefined) session.lastKnownSessionId = sessionId;
             tabsState = { ...tabsState, tabs: tabsState.tabs.map(t => t.id !== tabId ? t : { ...t, lastSessionId: session.lastSessionId,
               ...(t.cli ? { sessionPermissionPreset: null } : {}), ...(config ? { otherCliConfig: config } : {}) }) };
             syncTabState();
             const profile = desktopConfig.profiles.find(p => p.id === found.workspaceProfileId), tools = projectTools();
-            const endpoint = wslToolsFor(profile, cli ?? own, root)(session);
+            const endpoint = wslToolsFor(profile, cli ?? own, root, rule && { action: rule })(session);
             if (!endpoint) return null;
             const ownerId = tools.ownerFor(tabId, profile.id), pane = { kind: 'wsl', terminal: { distro: 'Ubuntu' } }, writes = [];
             tools.project(profile.id).tabs.push({ ...pane, id: 'own', ownerId }, { ...pane, id: 'shared' }, { ...pane, id: 'foreign', ownerId: 'other' },
               { id: 'ssh', kind: 'ssh', ownerId }, { id: 'windows', kind: 'local', ownerId }, { ...pane, id: 'rocky', terminal: { distro: 'Rocky10' }, ownerId });
             tools.splits.set('pane', { profileId: profile.id, parentId: 'own', tab: { ...pane, id: 'pane', ownerId } });
-            const state = { writes, during: undefined, terminal: endpoint.terminal, codexTools: endpoint.codexTools, close: endpoint.close,
+            const state = { writes, during: undefined, terminal: endpoint.terminal, desktop: endpoint.desktop, codexTools: endpoint.codexTools, close: endpoint.close,
               ask: tool => endpoint.request({ tool }, new AbortController().signal),
               replaceProcess() { managedTabs.set(tabId, { session: Object.create(session) }); },
               record(log) {
@@ -5871,9 +5877,9 @@ test('WSL terminal helper scopes saved panes to one session and distribution and
   await assert.rejects(request('second', { action: 'restart', id: 'other' }), /permits only/)
 }))
 
-function configureWsl(h: Harness): WorkspaceProfile {
+function configureWsl(h: Harness, trayEnabled = DEFAULT_DESKTOP_CONFIG.trayEnabled): WorkspaceProfile {
   const profile = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
-  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled, profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
   return profile
 }
 const wslTerminal = (action: string, id?: string, text?: string) => ({ kind: 'terminal', request: { action, ...(id ? { id } : {}), ...(text === undefined ? {} : { text }) } })
@@ -19510,4 +19516,54 @@ test('a Windows Copilot tab hosts a verified local review through its helper, wi
     assert.equal(local.meetingOpen(meetingId), false)
     assert.equal(local.hostSeat(tabId), null)
   } finally { await repo.cleanup() }
+}))
+
+test('WSL desktop control checks launch eligibility, host prompt identity, disconnect and reconnect', async () => fixture(async h => {
+  const wslDesktop = (command: string, ...args: string[]) => ({ kind: 'desktop', command, args })
+  const profile = configureWsl(h, false)
+  h.createTestWindow()
+  await h.startTestDesktopControl()
+  const id = await h.createWslCli(profile.id, 'copilot')
+  const old = h.wslTools(id)!
+  assert.equal(old.desktop, undefined)
+  await h.requestSettings('desktop-settings:update-preferences', { desktopControl: true })
+  assert.equal((await old.ask(wslDesktop('windows'))).rejected, true, 'the permission was off at launch')
+  old.close()
+  for (const cli of ['codex', 'claude', 'antigravity', 'copilot'] as const) {
+    const other = await h.createWslCli(profile.id, cli)
+    const excluded = h.wslTools(other, cli === 'copilot' ? { rule: 'review' } : { config: { approval: 'allow-all' } })!
+    assert.equal(excluded.desktop, undefined)
+    assert.equal((await excluded.ask(wslDesktop('windows'))).rejected, true)
+    excluded.close()
+  }
+  const tools = h.wslTools(id)!
+  assert.ok(tools.desktop)
+  await tools.desktop.connect(async () => 'current')
+  const state = () => h.request<DesktopState>('desktop:get-state')
+  assert.ok((await state()).desktopControlReadyTabIds?.includes(id))
+  await assert.rejects(async () => h.request('desktop:desktop-control-full-screen', id, true), /application windows only/)
+  const asked = h.answerMessageBoxes(0)
+  assert.equal((await tools.ask(wslDesktop('screenshot', 'screen'))).rejected, true)
+  assert.equal(asked.length, 0)
+  const denial = await tools.ask(wslDesktop('focus', '42'))
+  assert.equal(denial.ok, false)
+  assert.equal(asked.length, 1)
+  assert.match(asked[0]!.message, /WSL · Ubuntu · WSL Copilot.*bring Notes to the front/i)
+  assert.match(asked[0]!.detail, /Copilot session [0-9a-f-]{36}/)
+  assert.match(asked[0]!.detail, /Window 42 .*Document\\u\{a\}\\u\{202e\}untrusted/)
+  assert.match(asked[0]!.detail, /all eligible windows/)
+  assert.deepEqual(asked[0]!.buttons, ['Deny', 'Allow once', 'Allow for this session'])
+  assert.equal(JSON.parse((await tools.ask(wslDesktop('status'))).message).canRequest, false)
+  await h.request('desktop:desktop-control-set', id, true)
+  assert.equal((await state()).desktopControl?.[id]?.enabled, true)
+  tools.close()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.ok(!(await state()).desktopControlReadyTabIds?.includes(id))
+  const next = h.wslTools(id)!
+  await next.desktop!.connect(async () => 'current')
+  assert.equal(JSON.parse((await next.ask(wslDesktop('status'))).message).enabled, false)
+  assert.equal((await tools.ask(wslDesktop('windows'))).ok, false)
+  await h.requestSettings('desktop-settings:update-preferences', { desktopControl: false })
+  assert.equal((await next.ask(wslDesktop('windows'))).ok, false)
+  next.close()
 }))

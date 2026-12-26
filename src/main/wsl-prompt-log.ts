@@ -18,6 +18,7 @@ export class WslPromptLog {
   private lastManualDigest?: string
   partial = false
   more = false
+  ended = false
   private invalid = false
   private readonly status: WslPromptStatus = {
     identity: '', offset: 0, userMessages: 0, version: null, mode: null, idle: false,
@@ -85,7 +86,10 @@ export class WslPromptLog {
     if (activity !== undefined) status.idle = activity === 'idle'
     // A previous process exiting doesn't undo its last completed turn. A new
     // launch still needs its own start/resume record and live ownership proof.
-    if (event.type === 'session.shutdown' && offset >= this.boundary) status.idle = false
+    if (event.type === 'session.shutdown' && offset >= this.boundary) {
+      this.ended = true
+      status.idle = false
+    }
     if (!this.watching || activity !== 'idle') return
     this.watching = false
     const turn = this.turns.finish()
