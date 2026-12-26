@@ -197,9 +197,10 @@ export class WslClient {
     return [...this.pending.values()].some(({ request }) => isWrite(request))
   }
 
-  /** A worktree client may still be preparing a session or serving an active process. */
+  /** Usage and quota only read the Linux account. After the PTY exits they need no checkout. */
   get inUse(): boolean {
-    return this.liveSessions.size > 0 || this.pending.size > 0 || this.discoveries.size > 0
+    return this.liveSessions.size > 0 || this.discoveries.size > 0
+      || [...this.pending.values()].some(({ request }) => request.op !== 'usage' && request.op !== 'quota')
   }
 
   /** A closed client never connects again. Callers holding one must fetch the workspace's current client. */

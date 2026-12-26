@@ -84,10 +84,8 @@ test('the WSL host journals independent grouped creations and cleans only author
       return { workspaceProfileId: id, wslWorktree: { name, path, branch: name }, title: name,
         wslWorktreeOwner: owner, wslDistro: target.name, fanOutGroupId: 'group' } as DesktopSessionTab
     })
-  const first = await launch('desktop-one-111111')
-  tabs.push(first)
-  const other = await launch('desktop-two-222222')
-  tabs.push(other)
+  const [first, other] = await Promise.all([launch('desktop-one-111111'), launch('desktop-two-222222')])
+  tabs.push(first, other)
   await assert.rejects(launch('desktop-three-333333', true), /CLI failed/)
   await assert.rejects(launch(first.title), /already exists/)
   assert.equal((await store.list(target)).length, 3)
@@ -144,6 +142,28 @@ test('the WSL host journals independent grouped creations and cleans only author
   confirm = async () => { await client.git(7, 'close', [id]); return true }
   await assert.rejects(manual(last), /changed/)
   assert.equal(existsSync(otherPath), true)
+
+  // Closing a group runs one cleanup at a time, including any native prompt.
+  const sibling = await launch('desktop-ask-555555')
+  const prompts: string[] = []
+  confirm = async (_sender, detail) => {
+    if (prompts.length) assert.equal(existsSync(otherPath), false, 'the previous cleanup must finish before the next prompt')
+    prompts.push(detail)
+    return true
+  }
+  await Promise.all([lifecycle.closed(other), lifecycle.closed(sibling)])
+  assert.equal(prompts.length, 2)
+  assert.ok(prompts[0]!.includes(otherPath) && prompts[1]!.includes(sibling.wslWorktree!.path))
+  mode = 'safe'
+  confirm = async () => assert.fail('safe mode must not prompt for a clean worktree')
+  const pair = await Promise.all([launch('desktop-safe-666666'), launch('desktop-safe-777777')])
+  await Promise.all(pair.map(item => lifecycle.closed(item)))
+  for (const item of [other, sibling, ...pair]) {
+    assert.equal(existsSync(item.wslWorktree!.path), false)
+    assert.equal(git(root, 'branch', '--list', item.title), '')
+  }
+  assert.deepEqual(await store.list(target), [])
+  assert.equal(existsSync(existing), true)
 })
 
 test('the migration worker inspects a physical folder, linked checkouts and destination trust without granting access', {
@@ -374,6 +394,12 @@ test('Linux Git panel sync, publish, amend and switch against a disposable bare 
   const switching = branch('main')
   await asked.promise
   await assert.rejects(sync('fetch'), /still working/)
+  // Waiting for a panel decision on the main checkout must not drop an independent rule launch.
+  const name = 'desktop-rule-222222'
+  const plan = await client.call({ op: 'worktree-prepare', name })
+  const added = await client.call({ op: 'worktree', name, plan, timeoutMinutes: 1 })
+  assert.equal(git(added.path, 'rev-parse', 'HEAD'), plan.start)
+  assert.equal(expected().branch, 'topic')
   await call('cancel')
   assert.equal((await switching).reason, 'cancelled')
   decision.resolve(true)

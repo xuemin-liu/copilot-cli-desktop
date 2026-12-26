@@ -124,7 +124,9 @@ interface PendingWrite {
 const writeRequest = new AsyncLocalStorage<PendingWrite>()
 // A fresh subscription can have new repository IDs while the previous write is still unwinding.
 const writes = new Map<string, PendingWrite>()
-let worktreeChange: { controller: AbortController; sender: number | undefined } | undefined
+// Independent additions use exclusive paths and non-overwriting refs. Only removal needs the worker to itself.
+const additions = new Set<AbortController>()
+let removal: { controller: AbortController; sender: number | undefined } | undefined
 const checks = new Map<number, (answer: boolean) => void>()
 function checkGitWrite(prompt?: object, signal = writeRequest.getStore()?.controller.signal, id = writeRequest.getStore()?.id): Promise<boolean> {
   if (stopping || id === undefined || !signal || signal.aborted) return Promise.resolve(false)
@@ -332,7 +334,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       const repoId = args[1]
       if (typeof repoId !== 'string') throw new Error('Invalid repository')
       const folder = git.repoFolder(sender, profileId, repoId)
-      if (worktreeChange || writes.has(folder)) throw new Error('Git is still working in this repository. Wait for it to finish and try again.')
+      if (removal || writes.has(folder)) throw new Error('Git is still working in this repository. Wait for it to finish and try again.')
       const controller = new AbortController()
       const write = { id, sender, repoId, controller, started: false }
       const branchPreflightCancelled = () => channel === 'branch' && controller.signal.aborted && !write.started
@@ -358,7 +360,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     }
     if (channel === 'open' || channel === 'close' || channel === 'cancel') {
       // A manual cleanup may still be verifying the files after the host's last check.
-      if (worktreeChange && worktreeChange.sender === sender) worktreeChange.controller.abort()
+      if (removal && removal.sender === sender) removal.controller.abort()
       for (const write of writes.values()) {
         // Replacing a subscription invalidates pending decisions. Let an approved command
         // finish under the folder lock unless the person explicitly cancels it.
@@ -472,18 +474,24 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       if (request.op === 'worktree-prepare') return prepareLinuxWorktree(root, request, linuxGit, trustStore)
       if (request.op === 'worktree-evidence') return inspectAttempt(root, request.attempt, runner, trustStore)
       if (request.op === 'worktree-preview') return previewLinuxCleanup(root, request.attempt, runner, trustStore)
-      if (stopping || worktreeChange || writes.size) throw new Error('Git is busy. Check the worktrees again when it finishes.')
+      if (stopping || removal || (request.op === 'worktree-cleanup' && (writes.size || additions.size))) {
+        throw new Error('Git is busy. Check the worktrees again when it finishes.')
+      }
       const controller = new AbortController()
-      worktreeChange = { controller, sender: request.op === 'worktree-cleanup' ? request.sender : undefined }
       try {
-        if (request.op === 'worktree') return await createPreparedWorktree(root, request, linuxGit, trustStore, controller.signal)
+        if (request.op === 'worktree') {
+          additions.add(controller)
+          return await createPreparedWorktree(root, request, linuxGit, trustStore, controller.signal)
+        }
+        removal = { controller, sender: request.sender }
         return await removeLinuxWorktree(root, request.attempt, request.expected, request.deleteBranch, runner, trustStore,
           controller.signal, () => checkGitWrite(undefined, controller.signal, id), () => {
             // Once removal has started, let Git finish even if the panel goes away.
-            if (worktreeChange) worktreeChange.sender = undefined
+            if (removal) removal.sender = undefined
           })
       } finally {
-        worktreeChange = undefined
+        if (request.op === 'worktree') additions.delete(controller)
+        else removal = undefined
         git.requestRefresh(profileId)
       }
     }
@@ -521,7 +529,8 @@ const packWrites = new Set<Promise<unknown>>()
 async function stop(): Promise<void> {
   if (stopping) return
   stopping = true
-  worktreeChange?.controller.abort()
+  removal?.controller.abort()
+  for (const controller of additions) controller.abort()
   for (const write of writes.values()) write.controller.abort()
   // Give receipt and file changes time to finish before the host's eight-second shutdown deadline.
   if (packWrites.size) await Promise.race([Promise.allSettled(packWrites), new Promise(resolve => setTimeout(resolve, 6000))])

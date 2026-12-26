@@ -104,7 +104,10 @@ export async function createPreparedWorktree(root: string, request: { plan: Work
   if (!git || !validWorktreePlan(request.plan, root) || !sameWorktreePlan(request.plan, plan)) throw new Error(changed)
   signal?.throwIfAborted()
   const parent = posix.dirname(plan.path)
-  if (!await exists(parent)) await mkdir(parent)
+  // Two independent first sessions can both need the shared parent. Only their own folders must be new.
+  await mkdir(parent).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EEXIST') throw error
+  })
   await identity(parent)
   if (await realpath(plan.main + '.worktrees') !== parent) throw new Error(changed)
   await mkdir(plan.path)

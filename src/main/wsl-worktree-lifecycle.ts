@@ -51,6 +51,7 @@ function recoveryText(record: WslWorktreeRecord, evidence: WorktreeEvidence): st
 /** Renderer data only selects a row. Ownership, the native question and authorization to remove all belong to main. */
 export class WslWorktreeLifecycle {
   private readonly prompts = new Map<number, AbortController>()
+  private closeQueue: Promise<void> = Promise.resolve()
 
   constructor(private readonly options: Options) {}
 
@@ -184,14 +185,23 @@ export class WslWorktreeLifecycle {
 
   async closed(tab: DesktopSessionTab): Promise<void> {
     const { workspaceProfileId: id, wslWorktree, wslWorktreeOwner } = tab
+    const mode = this.options.mode()
     if (!id || !wslWorktree || !wslWorktreeOwner || tab.invalidWslWorktree || tab.sideChat || tab.remote
-      || this.options.mode() === 'keep' || this.options.stopped()) return
+      || mode === 'keep' || this.options.stopped()) return
     const location = this.options.profile(id)?.wsl
     if (!location || location.name !== tab.wslDistro) return
-    const record = (await this.options.store().list(location)).find(item => item.plan.path === wslWorktree.path)
-    if (!record || !closeEligible(record, wslWorktreeOwner)) return
-    this.current(id, location)
-    await this.cleanup(this.options.wsl.forProfile(id), record, () => {}, new AbortController())
+    // A group can close in one event. Queue the whole check and prompt, without holding a workspace or path.
+    const work = this.closeQueue.then(async () => {
+      if (this.options.stopped() || mode !== this.options.mode()) return
+      this.current(id, location)
+      const record = (await this.options.store().list(location)).find(item => item.plan.path === wslWorktree.path)
+      if (!record || !closeEligible(record, wslWorktreeOwner) || mode !== this.options.mode()) return
+      this.current(id, location)
+      await this.cleanup(this.options.wsl.forProfile(id), record, () => {}, new AbortController())
+    })
+    // Report a refusal to this caller and let the next checkout run its own checks.
+    this.closeQueue = work.catch(() => {})
+    return work
   }
 
   private async cleanup(client: WslClient, record: WslWorktreeRecord, current: () => void, controller: AbortController,

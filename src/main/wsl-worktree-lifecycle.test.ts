@@ -179,6 +179,26 @@ test('a branch-only attempt appears without a linked row, and only complete abse
   assert.deepEqual(await store.list(target), [])
 })
 
+test('queued closes cannot turn a pending Ask into automatic removal when preferences change', async t => {
+  const { state, lifecycle, calls, create, store } = await harness(t)
+  const owner = await create()
+  assert.ok(owner)
+  const first = { ...tab, wslWorktreeOwner: owner }
+  const name = 'desktop-other-abc123'
+  const path = target.root + '.worktrees/' + name
+  const second = await store.promote(await store.begin(target, { ...plan, name, path }, 'session'), proof)
+  const next = { ...tab, wslWorktree: { name, branch: name, path }, wslWorktreeOwner: second.id }
+  state.mode = 'ask'
+  state.confirm = async () => { state.mode = 'safe'; return true }
+  const closing = lifecycle.closed(first)
+  const queued = lifecycle.closed(next)
+  await assert.rejects(closing, /changed/)
+  await queued
+  assert.equal(calls.filter(op => op === 'worktree-preview').length, 1)
+  assert.equal(calls.includes('worktree-cleanup'), false)
+  assert.equal((await store.list(target)).length, 2)
+})
+
 test('close rechecks creator, mode, profile, registration and reservations after asking', async t => {
   const { state, lifecycle, wsl, calls, create } = await harness(t)
   const owner = await create('delivery')

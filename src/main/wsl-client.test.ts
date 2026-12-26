@@ -395,6 +395,26 @@ async function connected(t: { after(fn: () => void): void }, host?: WslGitHost) 
   return { ...fixture, answer, flush: () => new Promise(resolve => setImmediate(resolve)) }
 }
 
+test('only usage and quota reads can outlive the last session without holding the checkout', async t => {
+  const { client, answer, flush } = await connected(t)
+  const release = client.retainSession(() => assert.fail('a live session must be kept'))
+  const usage = client.call({ op: 'usage', cursor: null })
+  const quota = client.call({ op: 'quota', cli: 'codex' })
+  const pending = Promise.allSettled([usage, quota])
+  await flush()
+  assert.equal(client.inUse, true)
+  release()
+  assert.equal(client.inUse, false)
+  const files = client.call({ op: 'list', path: '/project' })
+  await flush()
+  assert.equal(client.inUse, true)
+  answer(4, { entries: [] })
+  await files
+  assert.equal(client.inUse, false)
+  client.close()
+  assert.deepEqual((await pending).map(result => result.status), ['rejected', 'rejected'])
+})
+
 test('a read that times out fails alone; its one late answer is dropped and a second copy closes the channel', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { client, answer, flush } = await connected(t)
