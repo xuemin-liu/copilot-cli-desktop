@@ -26,6 +26,7 @@ export const RULE_PROBLEMS = {
   gh: 'Install GitHub CLI (gh) in this WSL distribution',
   'gh-auth': 'Sign in to GitHub CLI in this WSL distribution with gh auth login, or check its network access',
   skill: 'Desktop needs its own review-pr skill in this CLI. Check for a changed or linked copy, and remove it',
+  'delivery-skill': 'Desktop needs its own deliver-pr skill in this CLI. Check for a changed or linked copy, and remove it',
   timeout: 'A check in this WSL distribution did not finish in time',
 } as const
 export type RuleProblem = keyof typeof RULE_PROBLEMS

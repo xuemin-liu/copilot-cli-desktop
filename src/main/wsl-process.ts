@@ -58,6 +58,12 @@ async function runningDistributions(): Promise<Buffer> {
   return stdout
 }
 
+/** A background poll should never deliberately boot an offline distribution. */
+export async function distributionRunning(target: WslDistribution): Promise<boolean> {
+  await checkDistribution(target)
+  return distributionNames(await runningDistributions()).includes(target.name)
+}
+
 /** Diagnostics only. Even a positive listing cannot authorize a launch: the distro may stop immediately afterwards. */
 export async function disconnectedWorkspace(target: WslDistribution, check = checkDistribution, running = runningDistributions): Promise<never> {
   await check(target)

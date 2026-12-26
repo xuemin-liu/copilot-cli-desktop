@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { parseGithubPullUrl } from './workflow-github.js'
 import type { ReviewerEntry } from './reviewer-settings.js'
 import type { ReviewTier, tieredReviewPlan } from './tiered-review-settings.js'
 
@@ -274,7 +275,9 @@ export class TieredReviews {
     await Promise.all(runs.map(run => run.done))
   }
 
-  start(profileId: string, url: string, plan: ReviewPlan, services: ReviewServices): string {
+  start(profileId: string, requestedUrl: string, plan: ReviewPlan, services: ReviewServices): string {
+    const pull = parseGithubPullUrl(requestedUrl)
+    const url = `https://github.com/${pull.repository.toLowerCase()}/pull/${pull.number}`
     if (this.views().some(view => view.profileId === profileId && view.url === url && live(view.phase))) {
       throw new Error('A review of this pull request is already running in this workspace')
     }

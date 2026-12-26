@@ -19,7 +19,7 @@ export class WorkflowResources {
       const path=task.worktreePath,cached=this.cache.get(task.id)
       const usable=cached?.path===path?cached:undefined
       const status:WorktreeAvailability=path?(usable?.status??'unknown'):'not-recorded'
-      if(!this.closed&&path&&!path.includes('[REDACTED]')&&!['completed','cancelled'].includes(task.outcome)
+      if(!this.closed&&path&&!task.repositoryPath?.startsWith('wsl:')&&!path.includes('[REDACTED]')&&!['completed','cancelled'].includes(task.outcome)
         &&(!usable||this.now()-usable.at>=60_000)&&this.active.get(task.id)!==path)this.queued.set(task.id,path)
       return {...task,resources:{session:openSessions.has(task.sessionId)?'open' as const:'closed' as const,worktree:status,checkedAt:usable?.at??null}}
     })

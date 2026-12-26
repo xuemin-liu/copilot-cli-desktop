@@ -7,6 +7,11 @@ import { DatabaseSync } from 'node:sqlite'
 import { WorkflowFollowups, type FollowupHost } from './workflow-followups.js'
 import { WorkflowDeliveries } from './workflow-deliveries.js'
 import { WorkflowStore } from './workflow-store.js'
+import { readFailure } from './workflow-github.js'
+import { wslSource } from './wsl-workflow-source.js'
+import { readWorkflowAccount } from './wsl-workflow.js'
+import type { WslClient } from './wsl-client.js'
+import type { WslRequest } from './wsl-protocol.js'
 
 const first = 'a'.repeat(40), second = 'd'.repeat(40), base = 'b'.repeat(40)
 const URL = 'https://github.com/owner/repo/pull/1'
@@ -110,6 +115,145 @@ test('a queued batch is carried to the new head after a push instead of being dr
   h.advance(10_001); await h.controller.tick()
   assert.equal(h.injected.length, 1)
   assert.equal(h.journal.get(h.injected[0]!)?.batch?.head, second)
+}))
+
+async function linuxLoops(h:Awaited<ReturnType<typeof setup>>) {
+  const target={name:'Ubuntu',guid:'12345678-1234-1234-1234-123456789123',root:'/home/me/work'}
+  let calls=0, limited=false
+  const worker={async call(request:Extract<WslRequest,{op:'workflow-read'}>){
+    return readWorkflowAccount(request,async(path,paged)=>{
+      calls++
+      if (limited && path.endsWith('/pulls/1'))throw readFailure('HTTP 429 rate limit')
+      if (/\/pulls\/\d+$/.test(path))return {state:'open',user:{id:AUTHOR},
+        head:{sha:first,ref:'feature',repo:{full_name:'owner/repo'}},base:{sha:base,ref:'main',repo:{full_name:'owner/repo'}}}
+      if (paged && path.includes('/reviews?')){calls++;return [[],[]]}
+      return h.host.api(path,paged)
+    },'https://github.com/owner/repo','linux-repo',async()=>'linux-repo')
+  }} as unknown as WslClient
+  h.host.source=async(_id,repo,owner,explicit,record)=>wslSource(target,repo,()=>worker,()=>target,owner,explicit,async()=>true,record)
+  for(let i=1;i<=2;i++){
+    const task=h.tasks.submitted('linux-'+i,'project','Fix feedback')
+    await h.controller.enroll(task.id,URL.slice(0,-1)+i,['reviewer'],false,false,{role:'author'})
+  }
+  return { calls:()=>calls, limit:()=>{limited=true} }
+}
+
+test('a Linux rate limit applies the five-minute cooldown to both fix loops',()=>fixture(async h=>{
+  const worker=await linuxLoops(h)
+  worker.limit()
+  h.advance(20_000);await h.controller.tick()
+  const before=worker.calls()
+  h.advance(30_000);await h.controller.tick()
+  assert.equal(worker.calls(),before)
+  h.advance(269_999);await h.controller.tick()
+  assert.equal(worker.calls(),before)
+  h.advance(1);await h.controller.tick()
+  assert.ok(worker.calls()>before)
+}))
+
+for (const pasted of [false,true]) test('Linux final verification shares cooldown and retains journal state, pasted='+pasted,()=>fixture(async h=>{
+  const worker=await linuxLoops(h)
+  let sends=0
+  h.host.send=async(delivery,grant)=>{
+    sends++
+    if (pasted) {
+      await h.controller.linuxPullMetadata(grant)
+      assert.ok(h.journal.begin(delivery.id,()=>h.controller.authorized(grant)))
+    }
+    worker.limit()
+    await h.controller.linuxPullMetadata(grant)
+    throw new Error('Expected a rate limit')
+  }
+  h.advance(20_000)
+  h.inline(1)
+  await h.controller.tick()
+  assert.equal(sends,1)
+  assert.equal(h.journal.list()[0]?.state,pasted?'uncertain':'queued')
+  const before=worker.calls()
+  assert.equal(h.controller.callsLastHour(),before)
+  h.advance(299_999)
+  await h.controller.tick()
+  assert.equal(worker.calls(),before)
+  assert.equal(sends,1)
+  h.advance(1)
+  await h.controller.tick()
+  assert.ok(worker.calls()>before)
+}))
+
+test('the polling budget counts Linux identity checks and pagination below the relay',()=>fixture(async h=>{
+  const {calls}=await linuxLoops(h)
+  assert.equal(h.controller.callsLastHour(),calls())
+  for(let i=0;i<82;i++){h.advance(20_000);await h.controller.tick()}
+  h.advance(30_000);await h.controller.tick()
+  assert.ok(calls()>2400)
+  assert.equal(h.controller.callsLastHour(),calls())
+  const before=calls()
+  h.advance(20_000);await h.controller.tick()
+  assert.equal(calls(),before)
+  h.advance(10_000);await h.controller.tick()
+  assert.equal(calls()-before,32)
+}))
+
+test('a Linux review and a follow-up cannot both take the fifth source during verification',()=>fixture(async h=>{
+  const api=h.host.api
+  h.host.api=async(path,paged)=>api(path.replace(/\/pulls\/\d+$/, '/pulls/1'),paged)
+  const enroll=async (i:number)=>{
+    const task=h.tasks.submitted('capacity-'+i,'project','Fix feedback')
+    return h.controller.enroll(task.id,URL.slice(0,-1)+i,['reviewer'],false,false,{role:'author'})
+  }
+  let external=0
+  h.host.externalActiveSources=()=>external
+  for(let i=1;i<=4;i++)await enroll(i)
+  h.host.verifyRepository=async()=>{external=1}
+  await assert.rejects(enroll(5),/Enrollment changed/)
+  assert.equal(h.controller.list().filter(g=>g.enabled).length,4)
+  await assert.rejects(enroll(6),/five active sources/)
+  external=0
+  h.host.verifyRepository=async()=>{}
+  await enroll(7)
+  assert.equal(h.controller.list().filter(g=>g.enabled).length,5)
+}))
+
+test('Linux follow-up reads share the busy polling budget without sharing snapshots', () => fixture(async h => {
+  let calls=0
+  const linux=h.host.api
+  h.host.source=async()=>({owner:'a'.repeat(64),api:async(path,paged)=>{
+    calls++
+    if (/\/pulls\/\d+$/.test(path)) return {state:'open',user:{id:AUTHOR},
+      head:{sha:first,ref:'feature',repo:{full_name:'owner/repo'}},base:{sha:base,ref:'main',repo:{full_name:'owner/repo'}}}
+    return linux(path,paged)
+  }})
+  for(let i=1;i<=5;i++){
+    const task=h.tasks.submitted('linux-'+i,'project','Fix feedback')
+    await h.controller.enroll(task.id,URL.slice(0,-1)+i,['reviewer'],false,false,{role:'author'})
+  }
+  for(let i=0;i<102;i++){h.advance(20_000);await h.controller.tick()}
+  h.advance(30_000);await h.controller.tick()
+  assert.ok(h.controller.callsLastHour()>2400)
+  const before=calls
+  h.advance(20_000);await h.controller.tick()
+  assert.equal(calls,before)
+  h.advance(10_000);await h.controller.tick()
+  assert.ok(calls>before)
+}))
+
+test('a Linux author can confirm a verified approval without a native post journal', () => fixture(async h => {
+  const linux = h.host.api
+  h.host.api = async () => { throw new Error('Windows gh unavailable') }
+  h.host.source = async () => ({ owner: 'a'.repeat(64), api: async (path, paged) => {
+    if (path === 'repos/owner/repo/pulls/1') return {state:'open', user:{id:AUTHOR},
+      head:{sha:first,ref:'feature',repo:{full_name:'owner/repo'}}, base:{sha:base,ref:'main',repo:{full_name:'owner/repo'}}}
+    return linux(path, paged)
+  } })
+  h.unsettle()
+  const grant = await enrollFix(h)
+  assert.ok(grant.owner)
+  h.advance()
+  h.review(10, REVIEWER, 'APPROVED')
+  await h.controller.tick()
+  const pending = h.controller.grant(grant.id)!
+  assert.equal(pending.health, 'approval-pending')
+  assert.equal((await h.controller.confirmApproval(grant.id, pending.approval!)).health, 'approved')
 }))
 
 test('a formal approval waits for the person, who confirms it only for the current head', () => fixture(async (h) => {

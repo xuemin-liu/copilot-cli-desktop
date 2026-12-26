@@ -15,6 +15,10 @@ import type { WorkspaceProfile } from './types.js'
 import { AutomationLaunchRefused, WorkflowAutomations as Rules, type AutomationHost } from './workflow-automations.js'
 import { readAutomationEvents } from './workflow-automation-source.js'
 import { GithubReadFailed } from './workflow-github.js'
+import { wslSource } from './wsl-workflow-source.js'
+import { readWorkflowAccount } from './wsl-workflow.js'
+import type { WslClient } from './wsl-client.js'
+import type { WslRequest } from './wsl-protocol.js'
 
 const head = 'a'.repeat(40)
 const choice = { cli: 'copilot', model: '', reasoningEffort: '' } as const
@@ -313,16 +317,30 @@ for (const idle of ['off', 'paused']) test(`a rule that is ${idle} collects noth
   assert.deepEqual(h.started, [key(102)])
 }))
 
-test('a waiting pull request that GitHub no longer shows is gone, and does not hold up others', async () => fixture(async h => {
+for (const via of ['native','linux']) test('an unavailable PR on a full page does not hold up new PRs via '+via, async () => fixture(async h => {
+  if (via==='linux') {
+    const worker={call:(request:Extract<WslRequest,{op:'workflow-read'}>)=>
+      readWorkflowAccount(request,h.host.api,'https://github.com/owner/repo','identity',async()=>'identity')} as unknown as WslClient
+    h.host.source=async(_id,repo,owner)=>wslSource(linux.wsl!,repo,()=>worker,()=>linux.wsl,owner,false,async()=>true)
+  }
   for (let number = 1; number <= 100; number++) h.open(number, { user: { id: 99 } })
   await h.rule()
-  h.open(101, { draft: true })
+  h.host.ready = () => false
+  h.open(101)
   await h.tick()
+  assert.equal(h.store.previews().find(p=>p.key===key(101))?.state,'preview')
   const { api } = h.host
-  h.host.api = async path => { if (path === 'repos/owner/repo/pulls/101') throw new GithubReadFailed(404, false); return api(path) }
+  let checked = false
+  h.host.api = async path => {
+    if (path === 'repos/owner/repo/pulls/101') { checked = true; throw new GithubReadFailed(404, false) }
+    return api(path)
+  }
   h.pulls.pop(); h.open(102)
+  h.host.ready = () => true
   await h.tick()
+  assert.equal(checked,true)
   assert.deepEqual(h.started, [key(102)])
+  assert.equal(h.store.previews().find(p=>p.key===key(101))?.state,'stale')
 }))
 
 test('one failed reading does not hold up the next', async () => fixture(async h => {
@@ -707,8 +725,9 @@ test('the panel offers the trigger for WSL projects and says what a review does'
   assert.doesNotMatch(linuxForm, /merge approval/)
   const panel = renderToStaticMarkup(<WorkflowAutomations profiles={[linux]} rules={[]} previews={[]} paused={false} pausedProjects={[]} />)
   assert.match(panel, /New pull request opened/)
-  assert.match(panel, /only “New pull request opened” is available/)
-  assert.match(panel, /<button disabled="" type="submit">/)
+  assert.match(panel, /Rules use GitHub CLI in Ubuntu/)
+  assert.match(panel, /WSL issue delivery requires Copilot/)
+  assert.match(panel, /<button type="submit">Create Preview rule/)
   assert.equal(resolveAutomationProject([linux, local], ''), 'local', 'a new rule starts with a project every trigger supports')
 })
 

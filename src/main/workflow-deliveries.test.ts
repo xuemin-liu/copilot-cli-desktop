@@ -10,6 +10,29 @@ import { WorkflowStore } from './workflow-store.js'
 import {DatabaseSync} from 'node:sqlite'
 import { spawnSync } from 'node:child_process'
 
+test('scoped handoffs stay linked to Linux task history after restart until reconciled',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'wsl-handoff-'))
+  const file=join(dir,'journal.sqlite')
+  let journal=new WorkflowDeliveries(file)
+  try {
+    const recipient='wsl:'+'b'.repeat(64)
+    const delivery=journal.enqueue({sessionId:recipient,scope:'scope',source:'schedule',revision:'1',text:'check'})
+    journal.bindWslTarget(recipient,'project','session')
+    assert.equal(journal.hasWslHandoff('project','session'),false)
+    assert.ok(journal.begin(delivery.id,()=>true))
+    assert.equal(journal.hasWslHandoff('project','session'),true)
+    journal.submitted(delivery.id)
+    journal.close()
+    journal=new WorkflowDeliveries(file)
+    assert.equal(journal.hasWslHandoff('project','session'),true)
+    assert.equal(journal.hasWslHandoff('other','session'),false)
+    assert.equal(journal.hasWslHandoff('project','other'),false)
+    journal.discard(delivery.id)
+    assert.equal(journal.hasWslHandoff('project','session'),false)
+    assert.ok(journal.retireScope('scope'))
+  } finally {journal.close();await rm(dir,{recursive:true,force:true})}
+})
+
 test('quoted secrets round-trip and old masked deliveries retain their submission state', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'workflow-masked-deliveries-'))
   const path = join(dir, 'deliveries.sqlite')

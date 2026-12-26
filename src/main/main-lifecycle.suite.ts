@@ -12,6 +12,7 @@ import { detectApprovalPrompt } from './approval-heuristic.js'
 import { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, type DesktopConfig } from './desktop-config.js'
 import { EMPTY_COPILOT_CAPABILITIES, type CopilotCapabilities } from './copilot-command.js'
 import type { DesktopState, FanOutResult, RestoredTab, SessionHistoryEntry, WorkspaceProfile } from './types.js'
+import { workflowSessionAction } from './workflow-capabilities.js'
 import { MigrationService } from './migration-service.js'
 import { readMigrationArchive, writeMigrationArchive } from './migration-archive.js'
 import { fileEntry } from './migration-inventory.js'
@@ -117,6 +118,7 @@ interface Harness {
   blockSessionStop(tabId:string,work:Promise<void>,started:()=>void):void
   mockOtherCliForQuotaRestart(options: { holdQuotaSetup: Promise<void>; onQuotaSetupEntered: () => void }): void
   mockSwitchClis(): { writes: string[]; ids: string[]; text: string; owned: boolean }
+  releaseLinuxTyping(held:string[], replay?:(text:string)=>void):Promise<void>
   mockFileClipboard(): { writes: number; ignore: boolean; uri: string }
   /** Claude Code and Codex resolve to an inert PTY. `folders` says where a session
    * ran (`claude:<id>` or `codex:<id>`); `codex` records the Codex probe and fork and answers the fork's id. */
@@ -167,6 +169,15 @@ interface Harness {
   reviewRules(): Promise<import('./workflow-automations.js').WorkflowAutomations>
   /** Project slots that automatic work uses now. */
   reviewSlots(projectId: string): number
+  setLinuxReviewerBusy(busy:boolean):void
+  linuxStopFixture(tabId:string,projectId:string,working:boolean):{id:string;canStart:()=>boolean;manualInterrupts:()=>number;loseProof():void;observe(activity?:'idle'|'working'):void}
+  checkLinuxDelivery(tabId:string,scenario:string):Promise<string>
+  linuxFollowupFixture(tabId:string,projectId:string):Promise<ReturnType<Harness['linuxStopFixture']> & {authorized():boolean;block():void;outcome():string;relaunch():void;sends():number;tick():Promise<void>}>
+  linuxChatFixture(tabId:string,kind:'scheduled'|'delivery'|'fix'):Promise<{ok:boolean;message:string}>
+  linuxQueueFixture(projectId:string,kind:'hidden'|'follow-up',open:()=>void):Promise<{waiting:number[];started:string[]}>
+  linuxDiscovery(): Promise<import('./pr-review-queue.js').PrReviewQueue>
+  linuxTrackedFix(tabId:string,blocked:boolean):Promise<{message:string;same:boolean;authorized:boolean;outcome:string;waiting:boolean}>
+  changeLinuxPermissions(projectId:string):void
   /** Whether the CLI's installed review-pr skill is the bundled one. */
   setReviewSkillBundled(bundled: boolean): void
   /** The CLI of a tab reports what it is doing. */
@@ -182,6 +193,7 @@ interface Harness {
     id: string; close(): void; join(): void; state(): { stage: string; lifecycle: string; tabId: string | null; error: string | null; notice: string | null }
   }>
   scheduleBeforeRestore(projectId: string, cli: 'codex' | 'copilot', cancel?: boolean): Promise<void>
+  runOnceSchedule(projectId:string):Promise<{status:string;history:{result:string;sessionId?:string}[]}>
   addBackgroundReviewer(profileId: string, hostTabId: string | null, id?: string): Promise<string>
   setUnresolvedCopilot(): void
   enableTasks(tabId: string,supported?:boolean | string): void
@@ -577,6 +589,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         let absent = false;
         export function removeWsl() { absent = true; }
         export async function checkDistribution(target) { if (!absent) await real.checkDistribution(target); }
+        export async function distributionRunning(target) { return absent || real.distributionRunning(target); }
         export function wslLaunch(target, program, args = [], ...rest) {
           return absent ? { file: 'desktop-test-no-wsl', args: [program, ...args], cwd: process.cwd(), env: {} } : real.wslLaunch(target, program, args, ...rest);
         }
@@ -891,6 +904,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             clipboard.read = async () => [{ types: ['text/uri-list'], getType: async () => new Blob([state.uri]) }]
             return state
           },
+          releaseLinuxTyping,
           mockSwitchClis() {
             copilotCapabilities.supportedOptions.push('--model', '--effort')
             for (const cli of OTHER_CLIS) installedForSwitch.add(cli)
@@ -995,6 +1009,232 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             return openAutomations();
           },
           reviewSlots: projectId => automaticSlots(projectId).size,
+          prepareLinuxTab(tabId) {
+            const session=managedTabs.get(tabId).session,tab=tabsState.tabs.find(t=>t.id===tabId)
+            tab.cliVersion='1.0.105'
+            wslLaunchIds.set(session,randomUUID())
+            return {session,tab}
+          },
+          changeLinuxPermissions(projectId) {
+            desktopConfig.profiles.find(p=>p.id===projectId).permissionPreset='default'
+          },
+          linuxDiscovery:()=>openReviewQueue(),
+          async linuxTrackedFix(tabId,blocked) {
+            const {session,tab}=this.prepareLinuxTab(tabId)
+            const project=linuxTabProfile(tab,session)
+            const store=workflows()
+            const task=store.manual(tab.lastSessionId,project.id,'Tracked task',false,taskContext(tab))
+            if (blocked) store.manualOutcome(task.id,'blocked')
+            linuxProof=async()=>({offset:1})
+            WorkflowFollowups.prototype.start=()=>{}
+            const response=await linuxChatRequest(tab,project,session,{command:'pr-start',loop:{kind:'fix',number:1},offset:1},()=>true)
+            const next=store.active(tab.lastSessionId)
+            const grant=followups?.list().find(g=>g.taskId===task.id)
+            return {message:response.message,same:task.id===next.id && task.assignmentId===next.assignmentId && task.scopeRevision===next.scopeRevision,
+              authorized:!!grant&&followups.authorized(grant),outcome:next.outcome,waiting:!!next.awaitingSubmission}
+          },
+          async linuxQueueFixture(projectId,kind,open) {
+            const started=[]
+            const queue=new PrReviewQueue(join(app.getPath('userData'),'test-queue.json'),{
+              candidates:reviewCandidates,start:async url=>{started.push(url)}
+            })
+            const original=followups,active=tempReviewers.activeForPull
+            try {
+              tempReviewers.activeForPull=(repo,n)=>kind==='hidden'&&n===1?{}:null
+              followups={list:()=>kind==='follow-up'?[{repository:'owner/repo',number:1,enabled:true,role:'follow-up'}]:[]}
+              await queue.enable(projectId)
+              open()
+              await queue.tick()
+              await queue.tick()
+              return {waiting:queue.views()[projectId].waiting,started}
+            } finally {followups=original;tempReviewers.activeForPull=active}
+          },
+          linuxChatFixture(tabId,kind) {
+            const {session,tab}=this.prepareLinuxTab(tabId)
+            const project=linuxTabProfile(tab,session)
+            const launch=kind!=='delivery'?scheduledProfile(project,'copilot'):deliveryProfile(project,{cli:'copilot',model:'model',reasoningEffort:'high'})
+            if(launch.permissionPreset==='full-access')throw new Error('Unattended launch retained full access')
+            linuxProof=async()=>{throw new Error('Reached post-confirmation verification')}
+            if(kind==='fix')linuxReviews={has:()=>true,slots:()=>[],count:()=>1,close(){},interrupt(){}}
+            const loop=kind==='fix'?{kind:'fix',number:null}:{kind:'review',number:1}
+            return linuxChatRequest(tab,launch,session,{command:'pr-start',loop,offset:1},()=>true)
+          },
+          setLinuxReviewerBusy(busy) {
+            linuxReviews={slots:()=>busy?['owner/repo/1']:[],count:()=>1,has:()=>true,interrupt(){},close(){}}
+          },
+          async checkLinuxDelivery(tabId,scenario) {
+            const {session,tab}=this.prepareLinuxTab(tabId)
+            const status={idle:true,offset:1,userMessages:2}
+            const control=this.simulateLinuxPrompt(tabId,async()=>status,true)
+            const relay=wslPromptRelays.get(session)
+            await relay.probe({fresh:true})
+            const task=workflows().submitted(tab.lastSessionId,tab.workspaceProfileId,'inspect',{...taskContext(tab),origin:'automation'})
+            const grant={id:randomUUID(),taskId:task.id,projectId:task.projectId,sessionId:tab.lastSessionId,owner:'a'.repeat(64)}
+            const question=scenario==='quoted'||scenario==='approval'
+            const text='Continue the existing task\\n'+(question?'The dialog says "Do you want to continue?"':'Review the last comment')
+            const make=(sessionId,source)=>deliveryJournal.enqueue({sessionId,source,scope:randomUUID(),revision:'a'.repeat(64),text})
+            const hold=item=>{
+              deliveryJournal.begin(item.id,()=>true)
+              deliveryJournal.submitted(item.id)
+              deliveryJournal.uncertain(item.id)
+            }
+            let echo=''
+            const draft=promptDrafts.get(tabId)
+            draft.note('hello')
+            draft.note('\\r')
+            draft.commandOpensNoDialog()
+            draft.quiet=()=>true
+            Object.defineProperties(session,{
+              bracketedPaste:{get:()=>true},screenActivity:{get:()=>'idle'},
+              idleCopilotPrompt:{get:()=>echo?'draft':'empty'},
+              copilotInputFrame:{get:()=>echo?{body:echo.split('\\n'),empty:false,controls:'',outside:scenario==='approval'?'Allow this command?':''}:null},
+              wslPasteComposer:{get:()=>echo?{state:'text',cursorAtEnd:true,text:echo.replace(/\\s+/g,'')}:{state:'empty'}}
+            })
+            const write=session.write.bind(session)
+            session.write=data=>{
+              write(data)
+              if(data.includes(text.split('\\n')[0]))echo=scenario==='other'?'Unrelated unsent draft':scenario==='partial'?text.split('\\n')[0]:text
+              if(question && data.includes('Continue the existing task'))session.setStatus('approval-needed')
+            }
+            linuxProof=async()=>({owner:'test',offset:1,activity:'idle'})
+            const pr={open:true,head:'a',base:'b'}
+            let calls=0
+            const controller={authorized:()=>true,linuxPullMetadata:async()=>{
+              if(++calls===2 && scenario==='changed') echo='A different draft'
+              if(calls===2 && scenario==='buffered')heldInput.get(tabId).push('next question','\\r')
+              return pr
+            }}
+            if(scenario==='replace'||scenario==='delete'){
+              const earlier=make(control.recipient,'keep-going')
+              hold(earlier)
+              status.userMessages++
+              await relay.probe({fresh:true})
+              if(scenario==='delete'){
+                await this.request('desktop:task-action',task.id,'completed')
+                deliveryJournal.bindWslTarget(control.recipient,task.projectId,task.sessionId)
+                wslPromptRelays.delete(session)
+              }
+              const act=()=>scenario==='delete'?this.request('desktop:task-action',task.id,'delete')
+                :this.request('desktop:task-create',tabId,'Another task',true)
+              let refused=false
+              try {await act()}catch(error){if(!/reconcile/i.test(error.message))throw error;refused=true}
+              if(!refused||!workflows().list().some(t=>t.id===task.id))throw new Error('Lost unreconciled task')
+              deliveryJournal.discard(earlier.id)
+              await act()
+              return 'reconciled'
+            }
+            if(scenario==='handoff'){
+              const earlier=make(control.recipient,'keep-going')
+              hold(earlier)
+              status.userMessages++
+              await relay.probe({fresh:true})
+              if(followupReady(grant))throw new Error('Uncertain scoped delivery allowed a follow-up')
+              deliveryJournal.discard(earlier.id)
+              if(!followupReady(grant))throw new Error('Follow-up still held after reconciliation')
+              if(!desktopSendQuiet(tabId,control.recipient))throw new Error('Expected idle desktop recipient')
+              const raw=make(tab.lastSessionId,'follow-up')
+              hold(raw)
+              if(desktopSendQuiet(tabId,control.recipient))throw new Error('Desktop send ignored uncertain follow-up')
+              deliveryJournal.discard(raw.id)
+              if(!desktopSendQuiet(tabId,control.recipient))throw new Error('Desktop send still held after reconciliation')
+            }
+            const delivery=make(tab.lastSessionId,'github/owner/repo/issue/1')
+            if(scenario==='receipts'){
+              // Both manual prompts were entered before the first receipt appeared.
+              reserveWslReceipt(draft,relay,control.recipient,0,1)
+              reserveWslReceipt(draft,relay,control.recipient,1,1)
+              const held=await sendLinuxFollowup(controller,delivery,grant,pr,tab,session)
+              if(held!=='busy'||deliveryJournal.get(delivery.id).state!=='queued'||echo||calls)
+                throw new Error('Follow-up started with a missing manual receipt')
+              status.userMessages=3
+              await relay.probe({fresh:true})
+            }
+            try {
+              const sent=await sendLinuxFollowup(controller,delivery,grant,pr,tab,session)
+              if(sent==='sent' && ['buffered','immediate','alone','refreshed'].includes(scenario)){
+                deliveryJournal.submitted(delivery.id)
+                echo=''
+                if(scenario==='refreshed'){
+                  status.userMessages=3
+                  await relay.probe({fresh:true})
+                }
+                if(scenario==='immediate'||scenario==='refreshed'){
+                  await this.request('desktop:write-tab',tabId,'next question')
+                  await this.request('desktop:write-tab',tabId,'\\r')
+                }
+                endAutomatic(tabId,true,session)
+                if(deliveryJournal.get(delivery.id).state!=='answered')throw new Error('Follow-up still active')
+                status.userMessages=3
+                await relay.probe({fresh:true})
+                const check=ready=>{
+                  if(followupReady(grant)!==ready||desktopSendQuiet(tabId,control.recipient)!==ready)
+                    throw new Error('Unexpected readiness at count '+status.userMessages+' in '+scenario)
+                }
+                check(scenario==='alone')
+                status.userMessages=4
+                await relay.probe({fresh:true})
+                check(true)
+              }
+              return sent
+            } catch(error) {
+              if(deliveryJournal.get(delivery.id).state!=='uncertain')throw error
+              return 'uncertain'
+            } finally {if(automaticTurns.has(tabId))endAutomatic(tabId,false)}
+          },
+          async linuxFollowupFixture(tabId,projectId) {
+            const {tab}=this.prepareLinuxTab(tabId)
+            let comment=null,sends=0,deliveryId
+            const task=workflows().submitted(tab.lastSessionId,projectId,'inspect',{...taskContext(tab),origin:'automation'})
+            if(task.origin!=='automation')throw new Error('Expected an issue delivery task')
+            const controller=new WorkflowFollowups(join(app.getPath('userData'),'test-hold.sqlite'),{
+              journal:deliveryJournal,task:()=>workflows().active(tab.lastSessionId),permissionKey:followupPermission,
+              verifyRepository:async()=>{},interrupt:interruptAutomatic,changed(){},
+              send:async(delivery,grant)=>{
+                deliveryJournal.begin(delivery.id,()=>controller.authorized(grant))
+                deliveryId=delivery.id
+                sends++
+                return 'sent'
+              },
+              api:async path=>{
+                if(path==='users/reviewer')return {id:7,login:'reviewer'}
+                if(path==='repos/owner/repo/pulls/1')return {state:'open',head:{sha:'a'.repeat(40),ref:'feature',repo:{full_name:'owner/repo'}},base:{sha:'b'.repeat(40)}}
+                if(path.includes('/issues/1/comments?') && comment)return [[comment]]
+                return path.includes('/check-runs?')?[{check_runs:[]}]:[[]]
+              }
+            })
+            followups=controller
+            const grant=await controller.enroll(task.id,'https://github.com/owner/repo/pull/1',['reviewer'],false)
+            comment={id:1,user:{id:7},body:'Please check this',updated_at:new Date().toISOString()}
+            await controller.tick()
+            if(!deliveryId)throw new Error('Expected the initial feedback batch')
+            const slot=this.linuxStopFixture(tabId,projectId,false,deliveryId)
+            const run=automaticTurns.get(tabId)
+            delete run.ruleId
+            run.grant=grant
+            run.authorized=()=>controller.authorized(grant)
+            return {...slot,authorized:run.authorized,block:()=>workflows().manualOutcome(task.id,'blocked'),
+              relaunch:()=>wslLaunchIds.set(run.session,randomUUID()),
+              outcome:()=>workflows().active(tab.lastSessionId).outcome,sends:()=>sends,tick:()=>controller.tick()}
+          },
+          linuxStopFixture(tabId,projectId,working,submittedId) {
+            const session=managedTabs.get(tabId).session
+            const sessionId=tabsState.tabs.find(t=>t.id===tabId).lastSessionId
+            const item=submittedId?deliveryJournal.get(submittedId):deliveryJournal.enqueue({sessionId,source:'github/owner/repo/issue/1',scope:randomUUID(),revision:'a'.repeat(64),text:'inspect'})
+            if(!submittedId){deliveryJournal.begin(item.id,()=>true);deliveryJournal.submitted(item.id)}
+            let activity='working'
+            linuxProof=async()=>working?{digest:'test',activity,offset:1,owner:'fixture'}:null
+            let interrupts=0
+            linuxReviews={slots:()=>[],count:()=>0,has:()=>false,interrupt:()=>{interrupts++},close:()=>{}}
+            const grant={id:item.id,projectId,sessionId,taskId:randomUUID()}
+            const timer=setTimeout(()=>interruptAutomatic(grant),600000)
+            timer.unref()
+            automaticTurns.set(tabId,{session,ruleId:'owner',deliveryId:item.id,grant,timer,digest:'test',stopping:false,authorized:()=>true})
+            interruptAutomaticProject(projectId,'unrelated')
+            if(automaticTurns.get(tabId).stopping)throw new Error('Unrelated rule interrupted investigation')
+            return {id:item.id,canStart:()=>automaticProjectReady(projectId),manualInterrupts:()=>interrupts,
+              loseProof:()=>holdLinuxTurn(tabId,false),
+              observe:(state='working')=>{activity=state;working=true;automaticTurns.get(tabId)?.checkHeld?.()}}
+          },
           sessionActivity(tabId, activity) {
             const { session } = managedTabs.get(tabId);
             Object.defineProperty(session, 'activity', { value: activity, configurable: true });
@@ -1083,6 +1323,17 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             tools.terminals.write = (_, id, text) => writes.push(id + ':' + text);
             broadcastState();
             return state;
+          },
+          async runOnceSchedule(projectId) {
+            const {snapshot}=projectTarget(projectId,'copilot')
+            const schedules=new ProjectSchedules(':memory:',{paused:()=>false,busy:()=>false,launch:launchProjectSchedule,changed(){}})
+            try {
+              const at=Date.now()
+              schedules.create({projectId,cli:'copilot',text:'inspect CI',timing:{kind:'once',at}},snapshot,'',at-1)
+              await schedules.tick(at)
+              await schedules.tick(at+1)
+              return schedules.list()[0]
+            } finally {schedules.close()}
           },
           async scheduleBeforeRestore(projectId, cli, cancel) {
             if (cli !== 'copilot') state.resolution.version = null;
@@ -4907,6 +5158,17 @@ test('Desktop update disconnects remote clients last, with consent, and never sa
     assert.deepEqual(saved.profiles[0]!.tabs.map(tab => tab.lastSessionId), [local.lastSessionId])
   })
 })
+
+test('Desktop update waits for a running Linux reviewer but allows an idle monitor',async()=>fixture(async h=>{
+  let installed=false
+  h.configureUpdate(async()=>{},()=>{installed=true})
+  h.setLinuxReviewerBusy(true)
+  await assert.rejects(h.requestSettings('desktop-settings:install-update'),/Finish meetings/)
+  assert.equal(installed,false)
+  h.setLinuxReviewerBusy(false)
+  await h.requestSettings('desktop-settings:install-update')
+  assert.equal(installed,true)
+}))
 
 test('an update refuses to interrupt a guest meeting', async () => {
   await fixture(async (harness, directory) => {
@@ -12309,15 +12571,16 @@ test('an investigation of a project that is behind starts from GitHub\'s commit,
 function pullRequestGithub(h: Harness, head: () => string) {
   const pulls: { id: number; number: number; state: string; title: string; draft: boolean; created_at: string; user: { id: number }; head: { repo: { id: number } } }[] = []
   let read = (): void => {}
-  h.setGithubApi(async path => {
+  const api = async (path:string) => {
     if (path === 'user') return { id: 8, login: 'viewer' }
     if (path === 'users/author') return { id: 7, login: 'author' }
     if (path === 'repos/owner/repo') return { default_branch: 'main' }
     if (path === 'repos/owner/repo/commits/main') return { sha: head() }
     if (path === 'repos/owner/repo/pulls?state=open&per_page=100') { read(); return [structuredClone(pulls)] }
     throw new Error('Unexpected GitHub read ' + path)
-  })
-  return { pulls, onRead(work: () => void) { read = work }, open(...numbers: number[]) {
+  }
+  h.setGithubApi(api)
+  return { api, pulls, onRead(work: () => void) { read = work }, open(...numbers: number[]) {
     for (const number of numbers) pulls.push({ id: number, number, state: 'open', title: 'untrusted-title', draft: false,
       created_at: new Date(Date.now() + 5_000).toISOString(), user: { id: 7 }, head: { repo: { id: 99 } } })
   } }
@@ -12444,7 +12707,7 @@ for (const cli of ['copilot', 'codex'] as const) test(`a review guide edited aft
 }))
 
 /** A WSL project whose Linux answers for the review's steps; `answers` replaces one. */
-async function linuxReviews(h: Harness, directory: string, preset: 'default' | 'full-access' = 'default') {
+async function linuxReviews(h: Harness, directory: string, preset: 'default' | 'full-access' | 'read-only' = 'default') {
   const { profile: active, capabilities } = configure(h, directory)
   const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, preset, 'continue')
   project.name = 'repo'
@@ -12466,8 +12729,13 @@ async function linuxReviews(h: Harness, directory: string, preset: 'default' | '
         workflows: { tools: '/home/u/.copilot-desktop-workflows/' + 'd'.repeat(64), installed: ['review-pr'] } }
     },
   }
-  h.stubWsl((id, request, root) => {
+  h.stubWsl(async (id, request, root) => {
     assert.equal(id, project.id)
+    if (request.op === 'workflow-read') {
+      const handler=answers[request.op]
+      if (handler) return handler(request)
+      return {owner:'f'.repeat(64),data:await github.api(request.path!)}
+    }
     asked.push({ op: request.op, ...(root ? { root } : {}), request: request as unknown as Record<string, unknown> })
     const answer = answers[request.op] ?? usual[request.op]
     if (!answer) throw new Error('No Linux here')
@@ -12475,13 +12743,314 @@ async function linuxReviews(h: Harness, directory: string, preset: 'default' | '
   }, path => path)
   h.startableWsl()
   const github = pullRequestGithub(h, () => tip), rules = await h.reviewRules()
+  h.setGithubApi(async () => { throw new Error('Windows gh must not be used for WSL rules') })
   return { active, project, asked, answers, github, rules, start, tip, guide }
 }
+
+for(const kind of ['scheduled','delivery'] as const) test('Linux chat asks for approval from a '+kind+' tab and rechecks project settings',async()=>fixture(async(h,directory)=>{
+  const {project,answers}=await linuxReviews(h,directory,'full-access')
+  answers['review-revision']=()=>({repository:'https://github.com/owner/repo.git'})
+  h.createTestWindow()
+  const id=await h.createWslCopilot(project.id)
+  const asked=h.answerMessageBoxes(1)
+  assert.equal((await h.linuxChatFixture(id,kind)).message,'Reached post-confirmation verification')
+  assert.equal(asked.length,1)
+  const changed=h.answerMessageBoxes(1,()=>h.changeLinuxPermissions(project.id))
+  assert.equal((await h.linuxChatFixture(id,kind)).message,'Linux automation was not approved.')
+  assert.equal(changed.length,1)
+}))
+
+for(const blocked of [true,false]) test('Linux chat starts a fix on an adopted conversation and respects a hold, blocked='+blocked,async()=>fixture(async(h,directory)=>{
+  const {project,answers,tip,start}=await linuxReviews(h,directory)
+  const repo={full_name:'owner/repo'}
+  const viewer={id:8,login:'viewer'}
+  const pr={number:1,state:'open',user:viewer,head:{repo,ref:'topic',sha:tip},base:{repo,ref:'main',sha:start}}
+  answers['review-revision']=()=>({repository:'https://github.com/owner/repo.git'})
+  answers['workflow-read']=({path})=>({owner:'f'.repeat(64),data:path==='user'||path==='users/viewer'?viewer:path==='repos/owner/repo/pulls/1'?pr:[[]]})
+  h.createTestWindow()
+  const id=await h.createWslCopilot(project.id)
+  h.answerMessageBoxes(1)
+  const result=await h.linuxTrackedFix(id,blocked)
+  assert.match(result.message,blocked?/working or ready/:/fix loop is watching/)
+  assert.equal(result.same,true)
+  assert.equal(result.authorized,!blocked)
+  assert.equal(result.waiting,blocked)
+  assert.equal(result.outcome,blocked?'blocked':'working')
+}))
+
+test('Linux queue reports project sign-in problems in Tasks and clears them on recovery or disable',async()=>fixture(async(h,directory)=>{
+  const {project,answers}=await linuxReviews(h,directory)
+  answers['review-revision']=()=>({repository:'https://github.com/owner/repo.git'})
+  let offline=false
+  answers['workflow-read']=({path})=>offline?{problem:'auth'}:{owner:'f'.repeat(64),data:path==='user'?{id:8,login:'viewer'}:[[]]}
+  h.createTestWindow()
+  const queue=await h.linuxDiscovery()
+  const notice=async()=>((await h.request('desktop:get-state')) as {workflowNotice:string|null}).workflowNotice??''
+  await queue.enable(project.id)
+  offline=true
+  await queue.tick()
+  assert.match(await notice(),/PR discovery in .*repo.*gh auth login/)
+  offline=false
+  await queue.tick()
+  assert.doesNotMatch(await notice(),/gh auth login/)
+  offline=true
+  await queue.tick()
+  await queue.disable(project.id)
+  assert.doesNotMatch(await notice(),/gh auth login/)
+}))
+
+for(const kind of ['hidden','follow-up'] as const) test('Linux queue passes a PR reserved by '+kind+' work',async()=>fixture(async(h,directory)=>{
+  const {project,answers}=await linuxReviews(h,directory)
+  const repo={full_name:'owner/repo'}
+  let listed=false
+  answers['review-revision']=()=>({repository:'https://github.com/owner/repo.git'})
+  answers['workflow-read']=({path})=>({owner:'f'.repeat(64),data:path==='user'?{id:8,login:'viewer'}:
+    [listed?[1,2].map(number=>({number,user:{id:8},head:{repo},base:{repo},created_at:new Date().toISOString()})):[]]})
+  const result=await h.linuxQueueFixture(project.id,kind,()=>{listed=true})
+  assert.deepEqual(result.waiting,[1])
+  assert.deepEqual(result.started,['https://github.com/owner/repo/pull/2'])
+}))
+
+test('Linux chat resolves an implicit fix on the current branch despite an active reviewer',async()=>fixture(async(h,directory)=>{
+  const {project,answers,tip,start}=await linuxReviews(h,directory,'full-access')
+  const repo={full_name:'owner/repo'}
+  const pr={number:1,state:'open',user:{id:8},head:{repo,ref:'topic',sha:tip},base:{repo,ref:'main',sha:start}}
+  answers['review-revision']=()=>({repository:'https://github.com/owner/repo.git'})
+  answers['rule-worktree']=()=>({repository:'owner/repo',branch:'topic',head:tip})
+  answers['workflow-read']=({path})=>({owner:'f'.repeat(64),data:path==='user'?{id:8,login:'viewer'}:path==='repos/owner/repo/pulls/1'?pr:[[pr]]})
+  h.createTestWindow()
+  const id=await h.createWslCopilot(project.id)
+  const asked=h.answerMessageBoxes(1)
+  assert.equal((await h.linuxChatFixture(id,'fix')).message,'Reached post-confirmation verification')
+  assert.match(asked[0]!.message,/owner\/repo\/pull\/1/)
+  pr.user.id=9
+  assert.match((await h.linuxChatFixture(id,'fix')).message,/Name one open PR/)
+  assert.equal(asked.length,1)
+}))
+
+for(const action of ['replace','delete'])test('Linux task history waits for handoff reconciliation before '+action,async()=>fixture(async(h,directory)=>{
+  const {project}=await linuxReviews(h,directory)
+  const id=await h.createWslCopilot(project.id)
+  assert.equal(await h.checkLinuxDelivery(id,action),'reconciled')
+}))
+
+for(const scenario of ['other','partial','changed','matching','handoff','receipts','buffered','immediate','alone','refreshed','quoted','approval'])test('Linux follow-up verifies its recipient and pasted draft, '+scenario,async()=>fixture(async(h,directory)=>{
+  const {project}=await linuxReviews(h,directory)
+  const id=await h.createWslCopilot(project.id)
+  const writes=h.spawns.at(-1)!.written
+  const start=writes.length
+  const manual=['buffered','immediate','refreshed'].includes(scenario)
+  const expected=!['other','partial','changed','approval'].includes(scenario)
+  assert.equal(await h.checkLinuxDelivery(id,scenario),expected?'sent':'uncertain')
+  const sent=writes.slice(start)
+  assert.equal(sent.filter(data=>data.includes('Continue the existing task')).length,1)
+  assert.deepEqual(sent.filter(data=>data==='\r'||data==='\x03'),manual?['\r','\r']:expected?['\r']:[])
+}))
+
+test('Linux follow-up retry preserves uncertain feedback when the launch changes',async()=>fixture(async(h,directory)=>{
+  const {project}=await linuxReviews(h,directory)
+  const id=await h.createWslCopilot(project.id)
+  const slot=await h.linuxFollowupFixture(id,project.id)
+  slot.loseProof()
+  await pause(25)
+  slot.relaunch()
+  const row=async()=> (await h.request('desktop:get-state')).workflowDeliveries?.find(d=>d.id===slot.id)
+  assert.equal((await row())?.retryUnavailable,true)
+  await assert.rejects(h.request('desktop:delivery-action',slot.id,'retry'),/original follow-up enrollment/)
+  await slot.tick()
+  assert.equal((await row())?.state,'uncertain')
+  await assert.rejects(h.request('desktop:delivery-action',slot.id,'retry'),/original follow-up enrollment/)
+  assert.equal(slot.sends(),1)
+  await h.request('desktop:delivery-action',slot.id,'discard')
+  assert.equal(h.reviewSlots(project.id),0)
+}))
+
+for(const decision of ['retry','hold','idle'])test('Linux follow-up retry respects the task outcome after lost evidence, '+decision,async()=>fixture(async(h,directory)=>{
+  const hold=decision==='hold'
+  const {project}=await linuxReviews(h,directory)
+  const id=await h.createWslCopilot(project.id)
+  const slot=await h.linuxFollowupFixture(id,project.id)
+  assert.equal(slot.sends(),1)
+  slot.loseProof()
+  await pause(25)
+  if(hold)slot.block()
+  if(decision==='idle'){
+    slot.observe('idle')
+    await pause(25)
+    assert.equal(h.reviewSlots(project.id),0)
+    assert.equal((await h.request('desktop:get-state')).workflowDeliveries?.find(d=>d.id===slot.id)?.state,'uncertain')
+  }
+  await h.request('desktop:delivery-action',slot.id,'retry')
+  assert.equal(h.reviewSlots(project.id),0)
+  assert.equal(slot.outcome(),hold?'blocked':'working')
+  assert.equal(slot.authorized(),!hold)
+  await slot.tick()
+  assert.equal(slot.sends(),hold?1:2)
+  const state=await h.request('desktop:get-state')
+  assert.equal(state.workflowDeliveries?.find(d=>d.id===slot.id)?.state,hold?'queued':'submitted')
+}))
+
+test('Linux follow-up retains authorization while proof is missing, and Pause still interrupts once',async()=>fixture(async(h,directory)=>{
+  const {project}=await linuxReviews(h,directory)
+  const id=await h.createWslCopilot(project.id)
+  const slot=await h.linuxFollowupFixture(id,project.id)
+  assert.equal(slot.authorized(),true)
+  slot.loseProof()
+  await pause(25)
+  assert.equal(slot.authorized(),true,'the authorization timer must not revoke a held turn')
+  slot.observe()
+  await pause(25)
+  assert.equal(h.spawns.at(-1)!.written.includes('\x03'),false)
+  assert.equal(h.reviewSlots(project.id),1)
+  h.pauseAutomaticProject(project.id)
+  await pause(25)
+  slot.observe()
+  await pause(25)
+  assert.equal(h.spawns.at(-1)!.written.filter(text=>text==='\x03').length,1)
+  await h.request('desktop:delivery-action',slot.id,'discard')
+  assert.equal(h.reviewSlots(project.id),0)
+}))
+
+for(const heldFirst of [false,true])test('a WSL rule still interrupts once when proof returns, already held='+heldFirst,async()=>fixture(async(h,directory)=>{
+  const {project}=await linuxReviews(h,directory)
+  const id=await h.createWslCopilot(project.id)
+  const slot=h.linuxStopFixture(id,project.id,false)
+  if(heldFirst) {
+    slot.loseProof()
+    await pause(25)
+    slot.observe()
+    await pause(25)
+    assert.equal(h.spawns.at(-1)!.written.includes('\x03'),false,'missing proof alone never requests an interrupt')
+    h.interruptAutomaticTurn(id)
+  } else {
+    h.pauseAutomaticProject(project.id)
+    await pause(25)
+    slot.observe()
+  }
+  await pause(25)
+  slot.observe()
+  await pause(25)
+  assert.equal(h.spawns.at(-1)!.written.filter(text=>text==='\x03').length,1)
+  assert.equal(h.reviewSlots(project.id),1)
+  await assert.rejects(h.request('desktop:delivery-action',slot.id,'retry'),/continue there manually/)
+  await h.request('desktop:delivery-action',slot.id,'discard')
+  assert.equal(h.reviewSlots(project.id),0)
+}))
+
+for(const working of [false,true])test('a WSL rule stop holds the slot until reconciliation, verified working='+working,async()=>fixture(async(h,directory)=>{
+  const {project,rules}=await linuxReviews(h,directory)
+  await rules.configure(project.id,'owner/repo','opened-pr',['author'],undefined,undefined,{cli:'copilot',model:'model',reasoningEffort:'high'})
+  const rule=rules.rules()[0]!
+  rules.setLimits(rule.id,rule.revision,'',3,1,true)
+  const tabId=await h.createWslCopilot(project.id)
+  const slot=h.linuxStopFixture(tabId,project.id,working)
+  await rules.setMode(rule.id,'off',rule.revision)
+  assert.equal(slot.manualInterrupts(),0,'a rule change leaves manual reviews alone')
+  assert.equal(slot.canStart(),false)
+  h.interruptAutomaticTurn(tabId)
+  await pause(25)
+  assert.equal(h.spawns.at(-1)!.written.includes('\x03'),working)
+  h.sessionActivity(tabId,'idle')
+  assert.equal(h.reviewSlots(project.id),1,'terminal activity cannot prove Linux completion')
+  assert.equal(slot.canStart(),false)
+  assert.equal((await h.request('desktop:get-state')).workflowDeliveries?.find(d=>d.id===slot.id)?.state,'uncertain')
+  await h.request('desktop:delivery-action',slot.id,'discard')
+  assert.equal(slot.canStart(),true)
+  h.pauseAutomaticProject(project.id)
+  assert.equal(slot.manualInterrupts(),1,'project pause includes the manual review')
+}))
+
+test('aborted Linux follow-ups offer recovery without replaying typing into a stale paste',async()=>fixture(async h=>{
+  const clipboard=h.mockSwitchClis()
+  const questions=h.answerMessageBoxes(1)
+  await h.releaseLinuxTyping(['my ', '\x1b[200~draft\x1b[201~','\r'])
+  assert.equal(questions.length,1)
+  assert.deepEqual(clipboard.writes,['my draft'])
+  h.answerMessageBoxes(0)
+  await h.releaseLinuxTyping(['private'])
+  assert.deepEqual(clipboard.writes,['my draft'])
+  const delivered:string[]=[]
+  await h.releaseLinuxTyping(['next'],text=>delivered.push(text))
+  assert.deepEqual(delivered,['next'])
+}))
+
+test('a WSL schedule session action activates the matching tab and never uses host History',async()=>fixture(async(h,directory)=>{
+  const {project,answers,start}=await linuxReviews(h,directory,'read-only')
+  answers['code-pin']=()=>({identity:'a'.repeat(64),head:start})
+  const other=await h.createWslCopilot(project.id)
+  answers.launch=()=>({program:'/usr/bin/copilot',args:['--linux'],version:'1.0.105',warning:null,sessionId:SOURCE})
+  await h.scheduleBeforeRestore(project.id,'copilot')
+  const state=await h.request('desktop:activate-tab',other)
+  const tab=state.tabs.find(t=>t.workspaceProfileId===project.id && t.id!==other)!
+  const task=state.workflowTasks?.find(t=>t.sessionId===tab.lastSessionId)
+  assert.ok(task && task.repositoryPath?.startsWith('wsl:'))
+  assert.equal(state.activeTabId,other)
+  const action=workflowSessionAction(task.sessionId,state.tabs,task)
+  assert.ok(action.open)
+  await action.open({
+    activateTab:id=>h.request('desktop:activate-tab',id),
+    openSessionHistory:id=>h.request('desktop:open-session-history',id),
+  })
+  assert.equal((await h.request('desktop:get-state')).activeTabId,tab.id)
+  await h.request('desktop:close-tab',tab.id)
+  const closed=workflowSessionAction(task.sessionId,(await h.request('desktop:get-state')).tabs,task)
+  assert.equal(closed.open,undefined)
+  assert.match(closed.recovery!,/original WSL project/)
+}))
+
+test('a WSL schedule keeps its launch receipt when saving the task fails',async()=>fixture(async(h,directory)=>{
+  const {project,answers,start}=await linuxReviews(h,directory)
+  answers['code-pin']=()=>({identity:'a'.repeat(64),head:start})
+  answers.launch=()=>({program:'/usr/bin/copilot',args:['--linux'],version:'1.0.105',warning:null,sessionId:SOURCE})
+  h.failNextTaskSave()
+  const result=await h.runOnceSchedule(project.id)
+  assert.equal(h.spawns.length,1)
+  assert.match(h.spawns[0]!.args.at(-1)!,/inspect CI$/)
+  assert.equal(result.status,'finished')
+  assert.equal(result.history[0]?.result,'Session opened')
+  assert.equal(result.history[0]?.sessionId,SOURCE)
+  const state=await h.request('desktop:get-state')
+  const warning=state.taskWarnings?.find(w=>w.tabId===state.tabs.find(t=>t.lastSessionId===SOURCE)?.id)
+  assert.match(warning?.message??'',/save/)
+  assert.doesNotMatch(warning!.message,/private-write-error/)
+}))
+
+test('a WSL schedule checks the Linux folder twice and launches without a GitHub read',async()=>fixture(async(h,directory)=>{
+  const {project,asked,answers,start}=await linuxReviews(h,directory)
+  answers['workflow-read']=()=>{throw new Error('GitHub unavailable')}
+  answers['code-pin']=()=>({identity:'a'.repeat(64),head:start})
+  await h.scheduleBeforeRestore(project.id,'copilot')
+  assert.equal(h.spawns.length,1)
+  assert.equal(asked.filter(item=>item.op==='code-pin').length,2)
+  assert.match(h.spawns[0]!.args.at(-1)!,/^--interactive=.*scheduled.*run.*\ninspect CI$/)
+  assert.equal((asked.find(item=>item.op==='launch')!.request.session as {automatic:string}).automatic,'schedule')
+}))
+
+test('a WSL schedule refuses a changed Linux identity before spawn',async()=>fixture(async(h,directory)=>{
+  const {project,answers,start}=await linuxReviews(h,directory)
+  let checks=0
+  answers['code-pin']=()=>({identity:(++checks===1?'a':'b').repeat(64),head:start})
+  await assert.rejects(h.scheduleBeforeRestore(project.id,'copilot'),/changed/)
+  assert.equal(h.spawns.length,0)
+}))
+
+test('a WSL rule refuses an account change between preflight and checkout',async()=>fixture(async(h,directory)=>{
+  const {project,rules,answers,github,start}=await linuxReviews(h,directory)
+  await automaticReviews(rules,project.id,'copilot')
+  github.open(1)
+  answers['rule-preflight']=()=>{
+    answers['workflow-read']=()=>({problem:'account'})
+    return {repository:'owner/repo',start}
+  }
+  await rules.tick()
+  assert.equal(h.spawns.length,0)
+  assert.equal(rules.previews()[0]?.state,'preview')
+}))
 
 for (const cli of ['copilot', 'codex'] as const) test(`a new pull request starts one ${cli} review in a WSL project, in the background`, async () => fixture(async (h, directory) => {
   const { active, project, asked, github, rules, start, tip } = await linuxReviews(h, directory, 'full-access')
   await automaticReviews(rules, project.id, cli)
-  assert.equal(asked.length, 0, 'saving and enabling a rule start no distribution')
+  assert.equal(asked.length, 0, 'saving and enabling only read Linux GitHub sources')
   github.open(1)
   await rules.tick()
   const [preview] = rules.previews()

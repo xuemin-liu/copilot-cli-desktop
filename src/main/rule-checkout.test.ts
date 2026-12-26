@@ -279,6 +279,15 @@ function steps(over: Partial<RulePreflightSteps> = {}): { order: string[]; steps
   } }
 }
 
+test('Linux investigations require CLI and sign-in verification without installing delivery skills',async()=>{
+  const investigation={...request,session:{...request.session,automatic:'investigation' as const}}
+  const check=steps({skill:async()=>{throw new Error('unexpected installation')}})
+  assert.deepEqual(await rulePreflight('/r',investigation,check.steps),ready)
+  assert.deepEqual(check.order,['checkout','layout','cli','github'])
+  const delivery={...request,session:{...request.session,automatic:'delivery' as const}}
+  assert.deepEqual(await rulePreflight('/r',delivery,check.steps),{problem:'skill'})
+})
+
 test('the Linux preflight checks everything and installs the skill last', async () => {
   const all = steps()
   assert.deepEqual(await rulePreflight('/r', request, all.steps), ready)

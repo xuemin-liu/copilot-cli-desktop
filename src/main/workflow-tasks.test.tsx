@@ -7,8 +7,62 @@ import { randomUUID } from 'node:crypto'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { WorkflowStore } from './workflow-store.js'
 import { WorkflowTasks } from '../renderer/components/WorkflowTasks.js'
+import { WorkflowAutomations } from '../renderer/components/WorkflowAutomations.js'
+import { DeliveryQueue } from '../renderer/components/WorkflowDeliveries.js'
 import {TaskFollowups} from '../renderer/components/WorkflowFollowups.js'
 import type {FollowupDefault} from './workflow-followups.js'
+
+test('Linux reviews expose the PR and tracking controls without a fictitious conversation',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'review-tracking-'))
+  const store=new WorkflowStore(join(dir,'tasks.sqlite'))
+  t.after(async()=>{store.close();await rm(dir,{recursive:true,force:true})})
+  const task=store.submitted(randomUUID(),'project','Linux review',{origin:'automation',reviewOnly:true,pullUrl:'https://github.com/owner/repo/pull/1'})
+  store.automationStatus(task.id,'ready','Watching new revisions')
+  const markup=renderToStaticMarkup(<WorkflowTasks tasks={store.list()} />)
+  assert.match(markup,/Open PR/)
+  assert.match(markup,/Watching new revisions/)
+  assert.match(markup,/End tracking/)
+  assert.doesNotMatch(markup,/Allow ten more/)
+  const capped=renderToStaticMarkup(<WorkflowTasks tasks={[{...task,reviewExtension:'linux-review:offer'}]} />)
+  assert.match(capped,/Allow ten more/)
+  assert.doesNotMatch(markup,/Open session|Open it from History|CLI session keeps running|Structured reports/)
+})
+
+test('a WSL task opens an existing tab and offers Linux recovery after close',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'linux-task-'))
+  const store=new WorkflowStore(join(dir,'tasks.sqlite'))
+  t.after(async()=>{store.close();await rm(dir,{recursive:true,force:true})})
+  const task=store.submitted(randomUUID(),'project','Linux schedule',{origin:'automation',repositoryPath:'wsl:project'})
+  const tab={id:'open-tab',lastSessionId:task.sessionId,workspaceProfileId:task.projectId,wslDistro:'Ubuntu',cliVersion:'1.0.105'} as import('./types.js').DesktopSessionTab
+  const open=renderToStaticMarkup(<WorkflowTasks tasks={store.list()} tabs={[tab]} />)
+  assert.match(open,/Open session/)
+  assert.match(open,/permission before pushing or posting replies/)
+  assert.doesNotMatch(open,/only through Desktop/)
+  assert.doesNotMatch(open,/original WSL project/)
+  const closed=renderToStaticMarkup(<WorkflowTasks tasks={store.list()} />)
+  assert.doesNotMatch(closed,/Open session|Open it from History/)
+  assert.match(closed,/original WSL project/)
+  assert.ok(closed.includes(task.sessionId))
+  const handoffs=renderToStaticMarkup(<DeliveryQueue tasks={store.list()} error={null} deliveries={[{
+    id:'handoff',sessionId:task.sessionId,source:'github/owner/repo/ci/head/check',revision:'one',scope:'rule',text:'',state:'uncertain',
+  }]} />)
+  assert.match(handoffs,/continue there manually/)
+  assert.match(handoffs,/Discard handoff/)
+  assert.doesNotMatch(handoffs,/Send again/)
+  const expired=renderToStaticMarkup(<DeliveryQueue tasks={[task]} error={null} deliveries={[{
+    id:'expired',sessionId:task.sessionId,source:'github/batch/old',revision:'one',scope:'previous',text:'',state:'uncertain',retryUnavailable:true,
+  }]} />)
+  assert.match(expired,/original follow-up enrollment is unavailable/)
+  assert.match(expired,/Discard handoff/)
+  assert.doesNotMatch(expired,/Send again/)
+  const history=renderToStaticMarkup(<WorkflowAutomations tasks={store.list()} profiles={[]} rules={[]} paused={false} pausedProjects={[]} previews={[{
+    id:'item',ruleId:'rule',sessionId:task.sessionId,key:'source',revision:'one',version:'v',title:'Investigation',summary:'',createdAt:1,state:'started',
+  }]} />)
+  for(const markup of [handoffs,history]){
+    assert.match(markup,/original WSL project/)
+    assert.doesNotMatch(markup,/Open (task )?session/)
+  }
+})
 
 test('an older active task remains reachable after fifty newer tasks complete', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'workflow-history-'))
@@ -63,6 +117,9 @@ test('Tasks distinguish manual controls, excluded sessions and observed reportin
       const markup = renderToStaticMarkup(<WorkflowTasks tasks={store.list()} tabs={[{...tab, cliVersion}]} />)
       assert.doesNotMatch(markup, /Resume with task support|reports off|Structured reports|Check tracking/)
     }
+    const linux={...tab,wslDistro:'Ubuntu',cliVersion:'1.0.105'}
+    assert.match(renderToStaticMarkup(<WorkflowTasks tasks={[]} tabs={[linux]} />),/Track this conversation/)
+    assert.match(renderToStaticMarkup(<WorkflowTasks tasks={store.list()} tabs={[linux]} />),/Structured reports are unavailable/)
     for (const excluded of [{tempReviewer:{} as never}, {wslDistro:'Ubuntu'}]) {
       assert.equal(renderToStaticMarkup(<WorkflowTasks tasks={[]} tabs={[{...tab,...excluded}]} />), '')
     }
@@ -115,6 +172,7 @@ test('untrusted artifact destinations and earlier report references remain visib
 test('a fix loop shows its consent, a pending approval, a spent budget and an unsettled reply', () => {
   const form=renderToStaticMarkup(<TaskFollowups taskId="t" />)
   assert.match(form,/Fix review feedback \(fix loop\)/)
+  assert.doesNotMatch(form,/permission before pushing or posting replies/)
   const grant={id:'11111111-1111-4111-8111-111111111111',taskId:'t',sessionId:'s',projectId:'p',scopeRevision:1,permissionKey:'a'.repeat(64),repository:'owner/repo',number:5,
     reviewers:[{id:7,login:'reviewer'}],failedChecks:false,enabled:true,activatedAt:0,seen:{},head:'a'.repeat(40),headCounts:{},total:4,health:'approval-pending' as const,checks:'absent' as const,
     role:'author' as const,marker:'🤖 ',accountId:42,limit:30,approval:{kind:'review' as const,head:'a'.repeat(40),base:'b'.repeat(40),ref:'9',at:1}}

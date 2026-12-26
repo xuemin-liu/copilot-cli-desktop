@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
@@ -93,6 +93,30 @@ test('Linux CLI launch and resume use native settings and verified guest stores'
   await write(join(state, 'workspace.yaml'), 'cwd: ' + cwd + '\n')
   assert.ok((await linuxSession(cwd, { ...request, id })).args.includes('--resume=' + id))
   await write(join(bin, 'copilot'), program)
+
+  const project = join(home, 'trusted-project')
+  const worktree = join(home, 'trusted-project.worktrees', 'review-123456')
+  const git = (...args:string[]) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
+    cwd:project, env:{ HOME:home, PATH:original.PATH, GIT_CONFIG_NOSYSTEM:'1' },
+  })
+  await mkdir(project)
+  git('init','-q','-b','main')
+  git('-c','user.name=Fixture','-c','user.email=test@example.invalid','commit','--allow-empty','-qm','initial')
+  git('worktree','add','-q','--detach',worktree,'HEAD')
+  const review: WslSession = { ...request, cli:'claude', automatic:'review', reviewRoot:project }
+  await assert.rejects(linuxSession(worktree, review), /trust/)
+  await write(join(claudeConfigRoot(),'.claude.json'), JSON.stringify({projects:{[project]:{hasTrustDialogAccepted:true}}}))
+  assert.ok((await linuxSession(worktree, review)).sessionId)
+  await assert.rejects(linuxSession(cwd, review), /worktree/)
+  await assert.rejects(linuxSession(worktree, {...review, automatic:'schedule'}), /trust/)
+  assert.ok((await linuxSession(project, {...review, automatic:'schedule'})).sessionId)
+  const linkedProject = join(home,'linked-project')
+  git('worktree','add','-q','--detach',linkedProject,'HEAD')
+  const linkedReview = { ...review, reviewRoot:linkedProject }
+  await assert.rejects(linuxSession(worktree, linkedReview), /trust/)
+  await write(join(claudeConfigRoot(),'.claude.json'), JSON.stringify({projects:{[linkedProject]:{hasTrustDialogAccepted:true}}}))
+  assert.ok((await linuxSession(worktree, linkedReview)).sessionId)
+  await assert.rejects(linuxSession(cwd, linkedReview), /worktree/)
 
   const claude = await linuxSession(cwd, { ...request, cli: 'claude', config: { model: 'test-model' } })
   assert.deepEqual(claude.args, ['--model', 'test-model', '--session-id', claude.sessionId])

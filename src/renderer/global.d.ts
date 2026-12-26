@@ -372,7 +372,7 @@ export interface CopilotDesktopSettingsBridge {
   onCliQuotasChanged(listener: (state: import('../main/cli-quota-types.js').CliQuotasState) => void): () => void
   get(): Promise<DesktopSettingsSnapshot>
   measureLocalStorage(): Promise<import('../main/local-storage.js').LocalStorageResult>
-  getModelCatalog(cli: SessionCli, reload: boolean): Promise<CliModelOption[]>
+  getModelCatalog(cli: SessionCli, reload: boolean, profileId?: string): Promise<CliModelOption[]>
   updatePreferences(preferences: Partial<DesktopPreferences>): Promise<DesktopSettingsSnapshot>
   saveTieredReview(profileId: string | null, settings: TieredReviewSettings | null): Promise<DesktopSettingsSnapshot>
   setLaunchAtLogin(enabled: boolean): Promise<DesktopSettingsSnapshot>

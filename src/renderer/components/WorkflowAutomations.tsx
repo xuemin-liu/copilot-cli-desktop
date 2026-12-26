@@ -8,6 +8,7 @@ import type {CliModelOption} from '../../main/cli-model-catalog.js'
 import { isWorkflowCliVersion, WORKFLOW_CLI_VERSION } from '../../main/workflow-capabilities.js'
 import type {WorkspaceProfile} from '../../main/types.js'
 import type {AutomationRule,AutomationPreview} from '../../main/workflow-automations.js'
+import { WorkflowSessionLink, type WorkflowSessions } from './WorkflowSessionLink.js'
 function issueReference(key:string):string|undefined {
   const issue=/^github\/([\w.-]+\/[\w.-]+)\/issue\/([1-9]\d*)$/.exec(key)
   return issue ? issue[1]+'#'+issue[2] : undefined
@@ -149,7 +150,7 @@ function enableAutomatic(rule:AutomationRule):Promise<void> {
   return window.copilotDesktop.automationAction(rule.id,'automatic',rule.revision,rule.capacity?.version??'',confirm)
 }
 
-export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjects,error,installedCliVersion}:{installedCliVersion?:string|null;profiles:WorkspaceProfile[];rules:AutomationRule[];previews:AutomationPreview[];paused:boolean;pausedProjects:string[];error?:string|null}):JSX.Element {
+export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,paused,pausedProjects,error,installedCliVersion}:WorkflowSessions & {installedCliVersion?:string|null;profiles:WorkspaceProfile[];rules:AutomationRule[];previews:AutomationPreview[];paused:boolean;pausedProjects:string[];error?:string|null}):JSX.Element {
   const [project,setProject]=useState(resolveAutomationProject(profiles,'')),[repository,setRepository]=useState(''),[template,setTemplate]=useState<AutomationTemplate>('assigned-issue'),[actors,setActors]=useState('')
   const [failure,setFailure]=useState<string|null>(null),[pending,setPending]=useState(false),[limit,setLimit]=useState(30)
   const [editing,setEditing]=useState<string|undefined>(undefined)
@@ -165,8 +166,7 @@ export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjec
   const profile=profiles.find(p=>p.id===selectedProject)
   const cli=(delivery??pullReview)?.cli
   const linux=!!profile?.wsl
-  // Only a pull request review runs in Linux. The other rules have no Linux launch yet.
-  const wrongProject=linux&&!pullReview
+  const wrongProject=linux&&!!delivery&&delivery.cli!=='copilot'
   useEffect(()=>{
     setModels([])
     setAvailable([])
@@ -180,7 +180,7 @@ export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjec
   },[cli,selectedProject,linux,wrongProject])
   const run=(action:()=>Promise<unknown>):void=>{setPending(true);setFailure(null);void action().catch(e=>setFailure(e instanceof Error?e.message:'Automation settings could not be saved')).finally(()=>setPending(false))}
   return <details className="workflow-automations"><summary>Automation · {paused?'Paused':`${rules.length} ${rules.length===1?'rule':'rules'}`}</summary>
-    {installedCliVersion && !isWorkflowCliVersion(installedCliVersion) && <p role="note">
+    {!linux && installedCliVersion && !isWorkflowCliVersion(installedCliVersion) && <p role="note">
       Automatic Copilot investigations and PR follow-ups in new Copilot sessions require CLI {WORKFLOW_CLI_VERSION}. Task tracking remains available.
     </p>}
     {(failure||error)&&<p role="alert">{failure||error}</p>}
@@ -191,7 +191,7 @@ export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjec
     <form onSubmit={event=>{event.preventDefault();if(!selectedProject)return;run(async()=>{await window.copilotDesktop.configureAutomation(selectedProject,repository,template,actors.split(/[\s,]+/).filter(Boolean),editing,delivery,pullReview);resetEditor()})}}>
       <label>GitHub repository<input required value={repository} placeholder="owner/repository" onChange={event=>setRepository(event.target.value)} /></label>
       <label>Trigger<select value={template} onChange={event=>{setTemplate(event.target.value as typeof template);setDelivery('investigate')}}>{(Object.keys(TRIGGERS) as AutomationTemplate[]).map(key=><option key={key} value={key}>{TRIGGERS[key].label}</option>)}</select></label>
-      {wrongProject&&<p role="status">In a WSL project, only “New pull request opened” is available. Issue and CI rules need a local project.</p>}
+      {linux&&<p role="status">Rules use GitHub CLI in {profile?.wsl?.name}. Start the distribution to poll. WSL issue delivery requires Copilot to verify permission before pushing.</p>}
       <label>{TRIGGERS[template].actors}<input required value={actors} onChange={event=>setActors(event.target.value)} placeholder={TRIGGERS[template].placeholder} /></label>
       {template==='assigned-issue'&&<label>Action<select value={delivery?'deliver-pr':'investigate'} onChange={event=>{
         setDelivery(event.target.value==='deliver-pr'?'deliver-pr':'investigate')
@@ -224,7 +224,8 @@ export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjec
     <h3>Preview history · {previews.length}</h3>
     <ul className="automation-history">{previews.slice(0,limit).map(p=>{
       // A preview belongs to one version of its rule. Saving, turning off or resuming the rule ends it.
-      const startable=p.state==='preview'&&rules.some(r=>r.id===p.ruleId&&r.revision===p.revision&&r.mode!=='off')
+      const rule=rules.find(r=>r.id===p.ruleId)
+      const startable=p.state==='preview'&&rule?.revision===p.revision&&rule.mode!=='off'
       return <li key={p.id}>
       <details open={p.state==='preview'}>
         <summary><strong>{previewHeading(p)}</strong> · {p.state}</summary>
@@ -242,7 +243,8 @@ export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjec
       </p>}
       {p.pullReview&&p.state==='preview'&&!startable&&<p>This preview ended when its rule was saved, turned off or resumed. To review this pull request, run review-pr with its URL in a CLI tab of this project.</p>}
       {startable&&<button disabled={pending||paused} type="button" onClick={()=>run(()=>window.copilotDesktop.automationAction(p.id,'start'))}>{p.delivery?'Start issue fix':p.pullReview?'Start PR review':'Start selected preview'}</button>}
-      {!p.delivery&&!p.pullReview&&p.sessionId&&<button type="button" onClick={()=>run(()=>window.copilotDesktop.openSessionHistory(p.sessionId!))}>Open task session</button>}
+      {!p.delivery&&!p.pullReview&&p.sessionId&&<WorkflowSessionLink sessionId={p.sessionId} tabs={tabs} tasks={tasks}
+        linuxProject={rule?.owner ? rule.projectId : undefined} label="Open task session" onError={setFailure} />}
       {startable&&p.waitUntil!==undefined&&<p role="status">This rule reached its daily limit. This one waits until {new Date(p.waitUntil).toLocaleString()} and is checked again before it starts.</p>}
       {p.state==='limit'&&<p role="status">Skipped under the former lifetime limit.</p>}
       {p.state==='uncertain'&&<p>Launch may have created a session or checkout. Inspect Tasks and sessions; this event will not be launched again automatically.</p>}

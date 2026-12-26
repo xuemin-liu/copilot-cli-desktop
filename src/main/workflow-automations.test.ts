@@ -44,6 +44,79 @@ async function setup(){
     assign:(id=assignments.length+1)=>{issue.updated_at=new Date(now+1).toISOString();assignments.push({id,event:'assigned',actor:{id:7},assignee:{id:8},issue:{number:1},created_at:new Date(now+1).toISOString()})},
   }
 }
+test('Linux baseline failure holds only its rule and does not replay paused events after restart',async()=>fixture(async h=>{
+  const owner='1'.repeat(64)
+  let available=true
+  h.host.source=async project=>{
+    if (project==='linux'&&!available) throw new Error('Distribution not running')
+    return project==='linux'?{api:h.host.api,owner}:{api:h.host.api}
+  }
+  await h.store.configure('linux','owner/repo','assigned-issue',['assigner'])
+  await h.store.configure('native','owner/repo','default-ci',['actions'])
+  for(const rule of h.store.rules()) await h.store.setMode(rule.id,'automatic')
+  await h.store.setPaused(true)
+  available=false
+  h.reopen()
+  h.assign()
+  await h.store.setPaused(false)
+  assert.equal(h.store.rules().find(r=>r.owner)?.held,true)
+  h.fail(1)
+  h.advance()
+  await h.store.tick()
+  assert.equal(h.launches(),1)
+  available=true
+  h.advance(3600000)
+  await h.store.tick()
+  assert.equal(h.store.rules().find(r=>r.owner)?.held,false)
+  assert.equal(h.launches(),1)
+  h.host.source=async project=>project==='linux'?{api:h.host.api,owner:'2'.repeat(64)}:{api:h.host.api}
+  h.assign()
+  h.advance()
+  await h.store.tick()
+  assert.equal(h.launches(),1)
+}))
+
+test('a new default branch commit during issue preflight retries the assignment at its new head',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  h.assign();await h.store.tick()
+  const id=h.store.previews()[0]!.id
+  const launch=h.host.launch,api=h.host.api
+  let moved=false
+  h.host.api=async(path,paged)=>moved&&path.endsWith('/commits/main')?{sha:'b'.repeat(40)}:api(path,paged)
+  h.host.launch=async(...args)=>{
+    moved=true
+    await args[4]()
+    assert.equal(args[1].head,'b'.repeat(40))
+    return launch(...args)
+  }
+  await h.store.startPreview(id)
+  h.reopen();h.advance()
+  assert.equal(h.store.previews()[0]!.state,'preview')
+  await h.store.startPreview(id)
+  assert.equal(h.launches(),1)
+}))
+
+test('an edit during Linux preflight refunds the claim and leaves a manual replacement across restart',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  h.assign();await h.store.tick()
+  const original=h.store.previews()[0]!
+  const launch=h.host.launch
+  h.host.launch=async(...args)=>{
+    h.issue.body='New text during preflight'
+    await args[4]()
+    return launch(...args)
+  }
+  await h.store.startPreview(original.id)
+  h.reopen();await h.store.tick()
+  assert.equal(h.launches(),0)
+  assert.equal(h.store.rules()[0]!.launches,0)
+  const edited=h.store.previews().find(p=>p.state==='preview')!
+  assert.equal(edited.reviewRequired,'changed')
+  assert.match(edited.summary,/New text during preflight/)
+  await h.store.startPreview(edited.id)
+  assert.equal(h.launches(),1)
+}))
+
 test('edited issue text replaces the selected preview atomically and only the latest ID can start',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
   h.assign();await h.store.tick()
@@ -381,6 +454,35 @@ test('two matching automatic rules reserve only one owner across restart',async(
   assert.equal(h.launches(),1);assert.equal(h.store.previews().filter(p=>p.state==='overlap').length,1)
   h.reopen();h.advance();await h.store.tick();assert.equal(h.launches(),1)
 }))
+for(const outcome of ['refused','started','uncertain'] as const)
+  test(`parallel Linux rules preserve a competing preview across restart when the first launch is ${outcome}`,async()=>fixture(async h=>{
+    h.host.source=async project=>({api:h.host.api,owner:project==='one'?'1'.repeat(64):'2'.repeat(64)})
+    for(const project of ['one','two']){
+      await h.store.configure(project,'owner/repo','default-ci',['actions'])
+      await h.store.setMode(h.store.rules().find(r=>r.projectId===project)!.id,'automatic')
+    }
+    const launch=h.host.launch
+    const attempts:string[]=[]
+    h.host.launch=async (...args)=>{
+      attempts.push(args[0].id)
+      if(attempts.length===1){
+        await new Promise<void>(resolve=>setImmediate(resolve))
+        if(outcome==='refused')throw new AutomationLaunchRefused('Dirty checkout')
+        if(outcome==='uncertain')throw new Error('Lost receipt')
+      }
+      return launch(...args)
+    }
+    h.advance();h.fail(1);await h.store.tick()
+    assert.equal(attempts.length,1)
+    h.reopen()
+    const competitor=()=>h.store.previews().find(p=>p.ruleId!==attempts[0])!
+    assert.equal(competitor().state,'preview')
+    await h.store.setMode(attempts[0]!,'off')
+    h.advance();await h.store.tick()
+    assert.equal(competitor().state,outcome==='refused'?'started':'overlap')
+    assert.equal(attempts.length,outcome==='refused'?2:1)
+    assert.equal(h.launches(),outcome==='uncertain'?0:1)
+  }))
 test('global/project pause persists and resume baselines accumulated events',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','default-ci',['actions']);await h.store.setMode(h.store.rules()[0]!.id,'automatic')
   await h.store.setPaused(true);assert.equal(h.interrupts(),1);h.reopen();assert.equal(h.store.paused('project'),true)
@@ -397,6 +499,23 @@ test('pause during refreshed evidence prevents a launch; scope changes and unkno
   h.block(async()=>{entered();await wait});const tick=h.store.tick();await enter;await h.store.setPaused(true);release();await tick
   assert.equal(h.launches(),0)
   await h.store.setPaused(false);h.revoke();h.advance();h.fail(3);await h.store.tick();assert.equal(h.launches(),0)
+}))
+test('one dispatch exhausting the daily limit stops further GitHub checks in this pass',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','default-ci',['actions'])
+  const rule=h.store.rules()[0]!
+  await h.store.setMode(rule.id,'automatic')
+  h.store.setLimits(rule.id,h.store.rules()[0]!.revision,h.store.projectLimits('project').version,1,2,true)
+  const launch=h.host.launch
+  let readsAtLaunch=0
+  h.host.launch=async(...args)=>{readsAtLaunch=h.reads();return launch(...args)}
+  h.advance()
+  for(let i=1;i<=8;i++)h.fail(i)
+  await h.store.tick()
+  assert.equal(h.launches(),1)
+  assert.equal(h.reads(),readsAtLaunch)
+  const waiting=h.store.previews().filter(p=>p.state==='preview')
+  assert.equal(waiting.length,7)
+  assert.ok(waiting.every(p=>p.waitUntil===Date.parse('2026-11-03T00:00:00Z')))
 }))
 test('three daily starts bound automatic work and an ambiguous launch never retries',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','default-ci',['actions']);await h.store.setMode(h.store.rules()[0]!.id,'automatic')
@@ -441,6 +560,17 @@ test('an event that waited for the next day and is gone by then goes stale inste
   assert.equal(h.launches(),3)
   assert.equal(h.store.previews().find(p=>p.id===held.id)?.state,'stale')
 }))
+test('rule edits interrupt only their own work and project pause includes independent reviews',async()=>fixture(async h=>{
+  const calls:Array<[string|undefined,string|undefined]>=[]
+  h.host.interrupt=(project,rule)=>calls.push([project,rule])
+  await h.store.configure('project','owner/repo','default-ci',['actions'])
+  const rule=h.store.rules()[0]!
+  await h.store.setMode(rule.id,'off',rule.revision)
+  await h.store.remove(rule.id)
+  await h.store.setPaused(true,'project')
+  assert.deepEqual(calls,[['project',rule.id],['project',rule.id],['project',undefined]])
+}))
+
 test('a rule can be deleted: its previews go, the sessions it started and its handled events stay, and a slot is free',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','default-ci',['actions']);const first=h.store.rules()[0]!.id;await h.store.setMode(first,'automatic')
   h.advance();h.fail(1);await h.store.tick()

@@ -1,5 +1,6 @@
 import type { PermissionPreset } from './permission-presets.js'
 import type { DesktopSessionTab } from './types.js'
+import type { WorkflowTask } from './workflow-types.js'
 
 export interface TaskReportingCapability {
   version: string | null
@@ -40,11 +41,29 @@ export function supportsTaskReporting(capability: TaskReportingCapability | unde
 }
 
 export function isTaskConversation(tab: DesktopSessionTab): boolean {
-  return !tab.cli && !tab.wslDistro && !tab.tempReviewer && !!tab.lastSessionId
+  return !tab.cli && (!tab.wslDistro || isWorkflowCliVersion(tab.cliVersion)) && !tab.tempReviewer && !!tab.lastSessionId
+}
+
+/** Windows History cannot reopen a conversation from the Linux CLI store. */
+export function linuxTaskRecovery(sessionId: string): string {
+  return `The WSL tab is closed. In New tab → Sessions, find the original WSL project. If needed, use Copilot CLI in that project to resume session ${sessionId} if it is still stored.`
+}
+
+type SessionActions = { activateTab(id: string): Promise<unknown>; openSessionHistory(id: string): Promise<unknown> }
+
+/** Host History cannot select a Linux conversation. Keep the project binding even if a tab closes. */
+export function workflowSessionAction(sessionId: string, tabs: readonly DesktopSessionTab[],
+  task?: WorkflowTask, linuxProject?: string) {
+  const project = task?.repositoryPath?.startsWith('wsl:') ? task.projectId : linuxProject
+  const tab = tabs.find(t => t.wslDistro && !t.remote && !t.cli && !t.tempReviewer && t.lastSessionId === sessionId
+    && (project === undefined ? !task : t.workspaceProfileId === project))
+  if (tab) return { open: (api: SessionActions) => api.activateTab(tab.id) }
+  if (project !== undefined) return { recovery: linuxTaskRecovery(sessionId) }
+  return { open: (api: SessionActions) => api.openSessionHistory(sessionId) }
 }
 
 export function tabSupportsTaskReporting(tab: DesktopSessionTab): boolean {
-  return isTaskConversation(tab) && supportsTaskReporting({
+  return !tab.wslDistro && isTaskConversation(tab) && supportsTaskReporting({
     version: tab.cliVersion, sideChat: Boolean(tab.sideChat), remote: tab.remote, preset: tab.sessionPermissionPreset,
   })
 }

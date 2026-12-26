@@ -941,6 +941,10 @@ If preparation fails partway through, tabs already asleep stay available to resu
 Finish reviews, meetings, chats and automatic tasks, and wait for session changes or
 maintenance to finish before updating.
 
+**WSL reviews on Windows.** If a Linux reviewer is active, Desktop asks you to finish
+the review before installing an update. An idle review monitor can stay enabled.
+See [WSL review limits and recovery](docs/workflow-followups.md#wsl-review-limits-and-recovery).
+
 On Windows, choose **Stop terminals and update** to close local PowerShell terminals
 across all workspaces, including hidden tabs and split panes. Desktop cannot tell if
 PowerShell is idle. Commands may be interrupted and programs you started may keep

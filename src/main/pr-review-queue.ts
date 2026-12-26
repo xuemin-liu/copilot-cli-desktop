@@ -20,6 +20,7 @@ export interface QueueState {
   enabled: boolean
   /** The repository the queue was turned on for, `owner/repo` in lower case. */
   repository: string
+  owner?: string
   activatedAt: number
   /** PRs handled: open when the queue was turned on, started, or refused for good. */
   seen: number[]
@@ -29,11 +30,11 @@ export interface QueueState {
   expected: { number: number; until: number; discover?: boolean }[]
   lastError: string | null
 }
-export interface QueueListing { repository: string; pulls: ReviewCandidate[] }
+export interface QueueListing { owner?: string; repository: string; pulls: ReviewCandidate[] }
 export interface QueueHost {
   /** Every open PR of the project's repository (all pages), and that repository as its origin names it now. */
   candidates(profileId: string): Promise<QueueListing>
-  start(url: string, profileId: string): Promise<void>
+  start(url: string, profileId: string, owner: string | undefined, current: () => boolean): Promise<void>
   /** Automatic work paused for this project (or everywhere): the queue starts nothing, and catches up on resume. */
   paused?(profileId: string): boolean
   /** An Automation rule set to Automatic reviews this repository's new PRs: the queue then discovers none itself. */
@@ -46,6 +47,9 @@ export interface QueueHost {
 }
 
 /** The queue's file in the desktop's data folder. */
+/** A transient refusal before a review task, claim or checkout exists. */
+export class ReviewCapacityBusy extends Error {}
+
 export const QUEUE_FILE = 'pr-review-queue.json'
 /**
  * What startup reopens from the data folder. The queue reopens from its own file: turning it on (or waiting for a PR
@@ -82,6 +86,10 @@ export class PrReviewQueue {
     } catch { /* No queue yet, or an unreadable one: nothing is enabled. */ }
   }
   views(): Record<string, QueueState> { return structuredClone(this.state) }
+  discoveryError(profileId: string): string | null {
+    const state = this.state[profileId]
+    return state?.enabled ? state.lastError : null
+  }
   /** Whether any project's queue reviews this repository's new PRs. Only meaningful after `load`. */
   reviews(repository: string): boolean {
     return Object.entries(this.state).some(([id, state]) => state.enabled && state.repository === repository.toLowerCase() && this.host.exists?.(id) !== false)
@@ -96,20 +104,21 @@ export class PrReviewQueue {
    * nothing while it is on for the same repository. `repository`, when given, must be the project's: a review of
    * another repository's PR never turns on this project's queue.
    */
-  async enable(profileId: string, repository?: string): Promise<QueueState> {
+  async enable(profileId: string, repository?: string, expected?:string, allowed=()=>true): Promise<QueueState> {
     await this.load()
     const revision = this.revision(profileId)
     const listing = await this.host.candidates(profileId)
+    if (!allowed() || (expected && expected!==listing.owner)) throw new Error('The account or request changed.')
     if (this.revision(profileId) !== revision) throw new Error('The new-PR queue was changed meanwhile; ask again')
     const current = this.state[profileId]
     if (repository !== undefined && listing.repository !== repository.toLowerCase()) throw new Error(`This project's origin is ${listing.repository}, not ${repository}`)
     // Nothing is awaited between this and the change below, so a rule cannot turn on in between.
     if (this.ruleReviews(listing.repository)) throw new QueueBlocked(listing.repository)
     // Already on for this repository: nothing changes, so a check under way (a start being recorded) carries on.
-    if (current?.enabled && current.repository === listing.repository) return structuredClone(current)
+    if (current?.enabled && current.repository === listing.repository && current.owner === listing.owner) return structuredClone(current)
     this.bump(profileId)
-    const next: QueueState = { enabled: true, repository: listing.repository, activatedAt: this.now(), seen: listing.pulls.map((candidate) => candidate.number).slice(-5000),
-      waiting: [], expected: current?.repository === listing.repository ? current.expected : [], lastError: null }
+    const next: QueueState = { enabled: true, ...(listing.owner ? {owner:listing.owner} : {}), repository: listing.repository, activatedAt: this.now(), seen: listing.pulls.map((candidate) => candidate.number).slice(-5000),
+      waiting: [], expected: current?.repository === listing.repository && current.owner === listing.owner ? current.expected : [], lastError: null }
     this.state[profileId] = next
     await this.save()
     return structuredClone(next)
@@ -156,6 +165,10 @@ export class PrReviewQueue {
         }
         const latest = this.state[profileId]
         if (!latest || this.revision(profileId) !== revision) continue
+        if (listing.owner !== latest.owner) {
+          if (this.apply(profileId, revision, state => ({ ...state, lastError: 'Linux project or account changed. Confirm discovery again.' }))) await this.save()
+          continue
+        }
         if (listing.repository !== latest.repository) {
           if (this.apply(profileId, revision, (state) => ({ ...state, lastError: `The project's origin is now ${listing.repository}, not ${state.repository}: ask again to review its new PRs.` }))) await this.save()
           continue
@@ -189,20 +202,21 @@ export class PrReviewQueue {
         if (!started) continue
         // The save awaited: a Stop that came meanwhile wins, and a pause holds the start for the next pass.
         if (this.revision(profileId) !== revision) continue
-        if (this.host.paused?.(profileId)) {
+        const defer = async () => {
           const wasExpected = latest.expected.find((e) => e.number === started.number)
           if (this.apply(profileId, revision, (state) => ({ ...state, seen: state.seen.filter((n) => n !== started.number),
             expected: wasExpected ? [...state.expected, wasExpected] : state.expected }))) await this.save()
-          continue
         }
+        if (this.host.paused?.(profileId)) { await defer(); continue }
         try {
-          await this.host.start(started.url, profileId)
+          await this.host.start(started.url, profileId, listing.owner, () => this.revision(profileId) === revision)
           const expected = latest.expected.find(item => item.number === started.number)
           if (!latest.enabled && expected && expected.discover !== false && !this.ruleReviews(listing.repository) && this.apply(profileId, revision, state => {
             if (state.repository !== listing.repository) return state
             return { ...state, enabled: true, activatedAt: now, seen: listing.pulls.map(pull => pull.number).slice(-5000) }
           })) await this.save()
         } catch (error) {
+          if (error instanceof ReviewCapacityBusy) { await defer(); continue }
           if (this.apply(profileId, revision, (state) => ({ ...state, lastError: `#${started.number}: ${message(error)}` }))) await this.save()
         }
       }
@@ -230,5 +244,6 @@ function normalize(value: unknown): QueueState | null {
   if (!v || typeof v !== 'object' || typeof v.enabled !== 'boolean' || typeof v.repository !== 'string' || !REPOSITORY.test(v.repository)
     || !Number.isFinite(v.activatedAt) || !numbers(v.seen) || !numbers(v.waiting) || (v.lastError !== null && typeof v.lastError !== 'string')) return null
   const expected = Array.isArray(v.expected) ? v.expected.filter((e) => e && Number.isSafeInteger(e.number) && e.number > 0 && Number.isFinite(e.until) && (e.discover === undefined || typeof e.discover === 'boolean')).slice(-20) : []
-  return { enabled: v.enabled, repository: v.repository, activatedAt: v.activatedAt as number, seen: v.seen, waiting: v.waiting, expected, lastError: v.lastError ?? null }
+  if (v.owner !== undefined && (typeof v.owner !== 'string' || !/^[a-f0-9]{64}$/.test(v.owner))) throw new Error('Invalid discovery account')
+  return { enabled: v.enabled, ...(v.owner ? {owner:v.owner} : {}), repository: v.repository, activatedAt: v.activatedAt as number, seen: v.seen, waiting: v.waiting, expected, lastError: v.lastError ?? null }
 }

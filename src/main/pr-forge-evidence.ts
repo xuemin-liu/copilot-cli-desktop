@@ -5,7 +5,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { GitRunner } from './git-runner.js'
-import { githubCliApi } from './workflow-github.js'
+import { githubCliApi, readFailure } from './workflow-github.js'
 
 // Set only in the dedicated Linux workspace process. Never resolve credentials
 // in an untrusted checkout or use Windows executables from the interop PATH.
@@ -690,13 +690,19 @@ export async function linuxGithubPages(apiPath: string, read: (path: string) => 
   throw new Error('GitHub pagination limit reached.')
 }
 
-async function runGhEnterpriseJson(hostname: string, apiPath: string, paginate = false): Promise<unknown> {
-  if (linuxTools && paginate) return linuxGithubPages(apiPath, path => runGhEnterpriseJson(hostname, path))
+export interface GithubReadMeter { calls: number; rateLimited: boolean }
+
+async function runGhEnterpriseJson(hostname: string, apiPath: string, paginate = false, meter?: GithubReadMeter): Promise<unknown> {
+  if (linuxTools && paginate) return linuxGithubPages(apiPath, path => runGhEnterpriseJson(hostname, path, false, meter))
+  if (meter) meter.calls++
   const args = ['api', '--hostname', hostname, ...(paginate ? ['--paginate', '--slurp'] : []), apiPath]
   const { stdout } = await runGithubRead(linuxTools ? linuxTools.gh ?? '/nonexistent/gh' : 'gh', args, {
     ...(linuxTools ? { cwd: '/' } : {}),
     env: ghEnterpriseChildEnv(hostname), windowsHide: true, timeout: 30_000, maxBuffer: 16 * 1024 * 1024, closeStdin: true,
-  }).catch((error: ExecException) => { throw new Error(String(error.stderr || error.message).trim()) })
+  }).catch((error: ExecException) => {
+    if (meter && readFailure(String(error.stderr ?? '')).rateLimited) meter.rateLimited = true
+    throw new Error(String(error.stderr || error.message).trim())
+  })
   const parsed = stdout.trim() ? JSON.parse(stdout) : null
   return paginate && Array.isArray(parsed) ? parsed.flat() : parsed
 }
@@ -841,6 +847,7 @@ export async function fetchForgePullEvidence(options: {
   runner: GitRunner | null
   metadataOnly?: boolean
   liveBranchTips?: boolean
+  githubMeter?: GithubReadMeter | undefined
 }): Promise<ForgePullEvidenceSnapshot> {
   const { endpoint, userDataDir, projectCwd, runner, metadataOnly, liveBranchTips } = options
 
@@ -870,13 +877,17 @@ export async function fetchForgePullEvidence(options: {
         metadataOnly ? [] : api(`repos/${endpoint.repoPath}/issues/${endpoint.prNumber}/comments?per_page=100`, true).then(ghPagedItems),
       ])
     } else {
-      ;[pullRaw, meRaw, reviewsRaw, inlineRaw, issueRaw] = await Promise.all([
-        runGhEnterpriseJson(endpoint.hostname, root) as Promise<Record<string, unknown>>,
-        runGhEnterpriseJson(endpoint.hostname, 'user').catch(() => null) as Promise<{ id?: number; login?: string } | null>,
-        metadataOnly ? [] : runGhEnterpriseJson(endpoint.hostname, `${root}/reviews?per_page=100`, true) as Promise<unknown[]>,
-        metadataOnly ? [] : runGhEnterpriseJson(endpoint.hostname, `${root}/comments?per_page=100`, true) as Promise<unknown[]>,
-        metadataOnly ? [] : runGhEnterpriseJson(endpoint.hostname, `repos/${endpoint.repoPath}/issues/${endpoint.prNumber}/comments?per_page=100`, true) as Promise<unknown[]>,
-      ])
+      const meter = options.githubMeter
+      const reads = [
+        runGhEnterpriseJson(endpoint.hostname, root, false, meter) as Promise<Record<string, unknown>>,
+        runGhEnterpriseJson(endpoint.hostname, 'user', false, meter).catch(() => null) as Promise<{ id?: number; login?: string } | null>,
+        metadataOnly ? [] : runGhEnterpriseJson(endpoint.hostname, `${root}/reviews?per_page=100`, true, meter) as Promise<unknown[]>,
+        metadataOnly ? [] : runGhEnterpriseJson(endpoint.hostname, `${root}/comments?per_page=100`, true, meter) as Promise<unknown[]>,
+        metadataOnly ? [] : runGhEnterpriseJson(endpoint.hostname, `repos/${endpoint.repoPath}/issues/${endpoint.prNumber}/comments?per_page=100`, true, meter) as Promise<unknown[]>,
+      ] as const
+      // Finish counting concurrent pages and rate-limit failures even if a sibling read fails first.
+      if (meter) await Promise.allSettled(reads)
+      ;[pullRaw, meRaw, reviewsRaw, inlineRaw, issueRaw] = await Promise.all(reads)
     }
     const headObj = (pullRaw.head ?? {}) as PullRef
     const baseObj = (pullRaw.base ?? {}) as PullRef

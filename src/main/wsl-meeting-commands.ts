@@ -54,6 +54,8 @@ function flags(args: string[], values: string[], switches: string[] = []) {
 
 export async function parseWslMeetingCommand(root: string, args: string[], text: unknown, prompt: WslHostPrompt | null): Promise<WslMeetingRequest> {
   const [command] = args
+  if (command === 'pr-start' && args.length === 1 && prompt?.loop && prompt.intent === 'other')
+    return { command, offset: prompt.offset, loop: prompt.loop }
   if (command === 'join' && prompt?.intent === 'confirm') {
     if (!args[1]) throw new WslCommandError('Pass the meeting ID after join, for example join K7QF.')
     const options = flags(args.slice(1), ['-Role'])

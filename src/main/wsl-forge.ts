@@ -15,7 +15,7 @@ type Request = Extract<WslRequest, { op: 'pull-check' | 'pull-publish' | 'code-p
 type Endpoint = NonNullable<Awaited<ReturnType<typeof resolveVerifiedForgeKind>>>
 class ReviewError extends Error {}
 
-export async function linuxForge(root: string, deps: FolderChangesDeps, request: Request, authorize: () => Promise<boolean>) {
+export async function linuxForge(root: string, deps: FolderChangesDeps, request: Request, authorize: () => Promise<boolean>, githubMeter?: import('./pr-forge-evidence.js').GithubReadMeter) {
   try {
     if (request.op === 'code-pin' && !request.target) return await codePin(root, deps)
     const git = await nativeProgram('git', process.env)
@@ -81,7 +81,7 @@ export async function linuxForge(root: string, deps: FolderChangesDeps, request:
       throw new ReviewError('Fetch both origin branches and check for changed CLI/MCP configuration or missing merge history.')
     }
     const read = async (metadataOnly = false) => {
-      const snap = await fetchForgePullEvidence({ endpoint, projectCwd: '/', userDataDir: '/', runner, liveBranchTips: true, metadataOnly })
+      const snap = await fetchForgePullEvidence({ endpoint, projectCwd: '/', userDataDir: '/', runner, liveBranchTips: true, metadataOnly, githubMeter })
       if (!snap.actorId) throw new ReviewError('Sign in to the forge in this Linux distribution. For GitHub run gh auth login.')
       const refs = snap.pull
       if (!snap.open || snap.merged || !snap.sameRepo || !fullCommit(snap.head) || !fullCommit(snap.base)

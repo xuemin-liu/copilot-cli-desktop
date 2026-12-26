@@ -11,6 +11,9 @@ import { prepareTieredInput, readTieredRevision, reviewDiffLocations, sameTiered
 import { readTieredProviderResult, tieredProvider } from './tiered-review-provider.js'
 import { DEFAULT_TIERED_REVIEW, tieredReviewPlan, validateTieredReview } from './tiered-review-settings.js'
 import { checkDecisions, groupFindings, parseFindings, ReviewSeatError, TieredReviews, type ReviewFinding, type ReviewInput, type TieredReviewView } from './tiered-review.js'
+import { LinuxTieredInput } from './wsl-linux-tiered.js'
+import { wslCheckerContext } from './wsl-workflow-source.js'
+import type { WslClient } from './wsl-client.js'
 
 const revision = {
   repository: 'owner/project', number: 12, head: 'a'.repeat(40), headRef: 'change', base: 'b'.repeat(40), baseRef: 'main',
@@ -157,6 +160,36 @@ test('checker confirmation and rejection require a quote in pinned cross-file co
   assert.throws(() => checkDecisions(JSON.stringify({ decisions: [{ ...answer, path: 'toString' }] }), groups, context), /pinned source/)
 })
 
+test('Linux checker keeps grounded decisions and reports incomplete symbol coverage', async () => {
+  const source = input()
+  const worker = new LinuxTieredInput()
+  const prepared: ReviewInput = { ...source, async checkerContext(findings, signal, warn) {
+    warn?.('Related symbol lookup did not complete')
+    return source.checkerContext(findings, signal)
+  } }
+  // Stand in for a prepared Linux repository without running Git or a provider.
+  Object.assign(worker, { input: Promise.resolve(prepared) })
+  const client = { call: (request: Extract<import('./wsl-protocol.js').WslRequest,{op:'tier-context'}>) =>
+    worker.request('/tmp', null!, request) } as unknown as WslClient
+  const runs = new TieredReviews(() => 2, () => {})
+  const plan = tieredReviewPlan({ ...settings, tier: 'balanced', checker: { ...reviewers[0]!, id: 'verify' } })
+  runs.start('project', url, plan, {
+    prepare: async () => ({ ...source, checkerContext: wslCheckerContext(client, () => {}), dispose: () => worker.close() }),
+    verify: async () => true,
+    async run(entry) {
+      if (entry.id !== 'verify') return { message: reviewResponse }
+      return { message: JSON.stringify({ decisions: [
+        { id: 1, verdict: 'confirmed', path: 'head:src/helpers.ts', quote: 'return value.trim()', reason: 'Source checks the value' },
+      ] }) }
+    },
+  })
+  await until(() => !runs.hasActive())
+  const result = candidate(runs)
+  assert.equal(result.findings[0]?.decision?.verdict, 'confirmed')
+  assert.equal(result.checker?.detail, 'Related symbol lookup did not complete')
+  assert.equal(result.degraded, true)
+})
+
 test('a checker quote mismatch keeps independently grounded decisions and marks the run degraded', async () => {
   const plan = tieredReviewPlan({ ...settings, tier: 'balanced', checker: { ...reviewers[0]!, id: 'verify' } })
   const twoFindings = JSON.stringify({ findings: [finding, { ...finding, failure: 'An independent operation fails' }] })
@@ -194,6 +227,10 @@ test('partial failures and a moved base leave observed findings visible', async 
     },
   })
   assert.throws(() => runs.start('project', url, tieredReviewPlan(settings), null!), /already running/)
+  for (const equivalent of [url + '/', url.replace('owner', 'Owner') + '#discussion']) {
+    assert.throws(() => runs.start('project', equivalent, tieredReviewPlan(settings), null!), /already running/)
+  }
+  assert.equal(runs.views().length, 1)
   await until(() => !runs.hasActive())
   const result = candidate(runs)
   assert.equal(high, 2)

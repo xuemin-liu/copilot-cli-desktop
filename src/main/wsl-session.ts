@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises'
+import { isWorkflowCliVersion } from './workflow-capabilities.js'
 import { browserInstructions } from './browser-session.js'
 import { WSL_GIT_NOTES_GUIDE } from './git-notes-helper.js'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
@@ -179,6 +180,7 @@ export function wslSessionDiscovery(source: WslDiscoverySource, cli: 'codex' | '
  * resumes nothing. It is not kept with the session, so a restarted tab never gets the prompt again.
  */
 export interface WslRuleLaunch {
+  action?: NonNullable<WslSession['automatic']>
   /** The last look at the Linux folder, after everything else the start waits for. */
   guard(root: string): Promise<void>
   /** Called once, in the same turn as the spawn. It throws when the start is no longer allowed. */
@@ -204,7 +206,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
   if (rule && (checkSwitch || request.id !== null)) throw new Error('A rule starts a new Linux session.')
   const restricted = cli === 'copilot' && request.preset === 'read-only'
   const skills = bundle && !restricted ? await readWslSkillBundle(bundle.tools, bundle.explicitOnly).catch(() => undefined) : undefined
-  const command = await client.call({ op: 'launch', session: request, ...(skills ? { skills } : {}) })
+  const command = await client.call({ op: 'launch', session: rule ? { ...request, automatic: rule.action ?? 'review' } : request, ...(skills ? { skills } : {}) })
   // The PTY backend intercepts Desktop worktree flags on the host. A guest must never request one.
   if (!validLinuxRoot(command.program) || !Array.isArray(command.args)
     || command.args.some(arg => typeof arg !== 'string' || arg.includes('\0') || /^--worktree(?:=|$)/.test(arg))
@@ -224,7 +226,10 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
   const wslSkills = tools && Array.isArray(workflows.installed)
     ? PR_WORKFLOW_SKILL_NAMES.filter(name => workflows.installed.includes(name)) : []
   // Checked before the worktree was made. Without the skill, the prompt would be an ordinary message.
-  if (rule && !wslSkills.includes('review-pr')) throw new Error('The review-pr skill is unavailable in this WSL distribution.')
+  const skill = rule?.action === 'delivery' ? 'deliver-pr' : rule?.action === 'schedule' || rule?.action === 'investigation' ? null : 'review-pr'
+  if (rule && skill && !wslSkills.includes(skill)) throw new Error('The ' + skill + ' skill is unavailable in this WSL distribution.')
+  if (rule?.action === 'investigation' && (!isWorkflowCliVersion(command.version) || !restricted || !command.sessionId || !command.args.includes('--available-tools=view,glob,grep,ask_user')))
+    throw new Error('Linux Copilot could not verify restricted tools.')
   const spawnArgs = rule && (() => rule.initialArgs(command.program))
   const launchId = randomUUID()
   const launch = wslLaunch(client.target, command.program, command.args, undefined, tools, undefined, launchId)
@@ -299,6 +304,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
           }
           return folder
         })
+        if (rule?.action === 'delivery' && !dir) throw new Error('The Linux meeting helper is required for delivery.')
         options.signal?.throwIfAborted()
         const endpoint = sessionTools?.(session)
         const opened = endpoint && await openTools(endpoint)

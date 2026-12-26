@@ -17,6 +17,14 @@ const profile:WorkspaceProfile = {
 }
 const head='a'.repeat(40)
 const key='github/owner/repo/issue/42'
+test('WSL delivery is limited to interactive Copilot with the project permission ceiling',()=>{
+  const wsl={root:'/home/u/repo',name:'Ubuntu',guid:'11111111-2222-3333-4444-555555555555'}
+  const project={...profile,path:null,wsl,permissionPreset:'full-access' as const}
+  const choice={cli:'copilot' as const,model:'selected',reasoningEffort:'high'}
+  assert.equal(deliveryProfile(project,choice).permissionPreset,'default')
+  assert.throws(()=>deliveryProfile(project,{...choice,cli:'codex'}),/requires Copilot/)
+})
+
 for(const cli of SESSION_CLIS)test('delivery uses the registered invocation and model for '+cli,()=>{
   const choice={cli,model:'selected',reasoningEffort:cli==='antigravity'?'':'high'}
   const result=deliveryProfile(profile,choice)

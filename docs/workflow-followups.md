@@ -1,5 +1,30 @@
 # GitHub task follow-ups
 
+## WSL projects
+
+Open the project and sign in to GitHub CLI in its distribution. Use a writable Copilot 1.0.105 conversation on the clean PR branch and track it in Tasks. Enrollment is tied to the distribution, checkout, session and account. Re-enroll after changing the process or account. Leave an empty prompt for automatic delivery.
+
+**Recovering a follow-up after a WSL session relaunch.** Check the linked conversation and PR before acting on an uncertain handoff. Use **Send again** only if the work has not already run. Desktop checks the original enrollment again before accepting a retry.
+
+If that enrollment is unavailable, **Handoffs** offers **Discard handoff**. Finish any missing work manually first. Re-enrolling does not transfer earlier feedback. If an older version left a retry queued under an expired enrollment, use **Discard queued handoff** to clear it.
+
+Ask Copilot to review a named PR, fix PR feedback, or review new PRs. Confirm the action in Desktop. The Linux helper uses `pr-start` without arguments in the original chat. Use Settings to choose a project review tier. Tiered reviews share the diff and relevant code with the configured Linux providers and show advisory results in Tasks.
+
+The existing review loop uses private Linux checkouts and the project’s reviewers for your own open PRs. Fetch both branches in Linux before review. Findings are posted through Linux GitHub CLI. Desktop asks before posting a clean review comment. A review comment grants no merge permission. The loop watches new revisions and marked replies. A lost response is checked against the exact comment on the PR and never triggers an automatic repost.
+
+### WSL review limits and recovery
+
+- **Review allowance.** The Linux review loop starts with three continuations per PR head and 30 attempts in total, including the initial review. A fourth marked reply on the same commit waits for your decision. In Tasks, choose **Allow ten more** to increase the overall allowance and any exhausted allowance for that head, up to 100. The pending input stays eligible across restarts. Choose **End tracking** to stop monitoring.
+- **Desktop updates.** Desktop waits for active Linux reviewers to finish before installing an update. An idle monitor does not prevent installation. If you see a warning, let the review finish in Tasks and choose **Restart to update** again.
+
+If Tasks shows **Review interrupted** after a restart, Desktop has already recorded the attempt, even if the reviewer posted nothing.
+
+1. Check the PR for a posted review and inspect any private Linux checkout shown in Tasks. Save any work you need before cleanup.
+2. Choose **End tracking** for the interrupted review. This releases the PR but keeps the record of the attempt.
+3. If you still need a review, wait for new input. For example, push a new commit or add a reply starting with `🤖 ` from the PR author's account. Resume automatic work if paused, then request the review again. Desktop refuses an unchanged head, base and set of marked replies.
+
+## Enrolling a task
+
 In Tasks, expand **GitHub follow-ups**, name a github.com PR and reviewer logins, optionally select failed CI,
 then enable it for that task. GitHub CLI must be installed and authenticated. This is a per-task grant, not a
 project default. Enrollment records the current source baseline; it does not execute existing feedback.
@@ -34,8 +59,8 @@ Re-enrollment requires the person and creates a new ID and source baseline. Comp
 ending tracking alone does not stop unrelated CLI work. Closed PRs disable their grant on the next observation.
 
 The journal commits intent before typing. A live desktop turn ending in the same bound session answers that delivery;
-this is activity evidence, not task success. After restart, submitting/submitted entries become uncertain. Use Handoffs
-to inspect the session and choose Send again or Discard; there is no automatic resend of possibly executed input.
+this is activity evidence, not task success. After restart, submitting/submitted entries become uncertain. Inspect the
+session before retrying or discarding a handoff. For Linux sessions, see [WSL recovery](#wsl-projects).
 Keep Desktop and the linked CLI session running. Tray operation works; quitting stops polling.
 
 Workflow-owned prompt copies are cleaned, bounded and redacted before journal persistence. Raw GitHub bodies are not
@@ -83,7 +108,7 @@ permissions, which govern its edits, commits and pushes, and, unlike a follow-up
   queued, in flight or unsettled. A changes-requested review after it, a dismissal or a push clears it.
 - Both PR loops read their PR every twenty seconds, so a review comment reaches the author, and a push reaches the
   reviewer, within about twenty seconds. Reading uses no model; a model runs only when there is something to act on.
-- Each loop starts with three continuations per PR head and thirty in total. **Allow ten more** increases the total allowance and, when the current head has reached its own allowance, increases that allowance too. The ceiling is one hundred. A spent
+- The fix loop and native review loop start with three continuations per PR head and thirty in total. See [WSL review limits and recovery](#wsl-review-limits-and-recovery). **Allow ten more** increases the total allowance and, when the current head has reached its own allowance, increases that allowance too. The ceiling is one hundred. A spent
   loop still notices approvals and merges. Each turn may run for thirty minutes. CI is read only when you ask for it.
 
 ## Review loop (PR reviewer)
