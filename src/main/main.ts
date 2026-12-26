@@ -457,7 +457,7 @@ const wslTelemetry = new WslTelemetry(() => usageService, () => {
 function observeWslSession(session: PtySession, client: WslClient, cli: SessionCli): () => void {
   const tab = tabsState.tabs.find(t => managedTabs.get(t.id)?.session === session)
   if (!tab?.wslDistro || tab.remote || tab.reviewer || tab.tempReviewer) return () => {}
-  return wslTelemetry.attach(tab.id, client, cli, session.lastSessionId)
+  return wslTelemetry.attach(tab.id, client, cli, session.lastSessionId, tab.sideChat === true)
 }
 
 function quotaState(host: CliQuotasState): CliQuotasState {
@@ -4970,7 +4970,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
     }
     if (tab?.wslDistro && !tab.cli) {
       const target = desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId)?.wsl
-      if (target?.name === tab.wslDistro) wslTelemetry.associate(target.guid, sessionId)
+      if (target?.name === tab.wslDistro) wslTelemetry.associate(target.guid, sessionId, tab.sideChat === true)
     } else if (tab && !tab.remote && !tab.cli) usageService?.associate(sessionId, tab.sideChat === true)
     syncTabState()
     persistProfileTabs()
@@ -5310,25 +5310,40 @@ async function wslWorktreeSession(source: WorkspaceProfile, title: string | null
 /** A rule's new WSL session. It is spent by this start, and no restart sees it. */
 interface RuleLaunch extends WslRuleLaunch { authorized(): boolean }
 
+/** A WSL side chat whose conversation Linux has just copied and verified. */
+interface WslSideStart {
+  parentTabId: string
+  /** Claude Code only: the stored conversation it copies as it starts. Left out, it starts empty. */
+  forkFrom?: string
+  /** The main tab's model and effort. */
+  config?: PerCliConfig
+  /** Throws when the main tab was closed or changed, or already has a side chat. */
+  check(): unknown
+}
+
 /** `worktree`: the linked worktree the session runs in instead of the workspace's folder. The caller has just had Linux confirm it. */
 async function startWslTab(profile: WorkspaceProfile, request: WslSession, privateOverrides: boolean, expectedActiveProfileId?: string | null,
   worktree?: SessionWorktreeInfo, checkSwitch?: (cwd: string) => Promise<void>,
-  onCreated?: ((tabId: string, session: PtySession) => void) | null, files?: WslLaunchFiles, rule?: RuleLaunch): Promise<DesktopState> {
+  onCreated?: ((tabId: string, session: PtySession) => void) | null, files?: WslLaunchFiles, rule?: RuleLaunch, side?: WslSideStart): Promise<DesktopState> {
   const target = profile.wsl
   if (!target) throw new Error('Choose a WSL workspace.')
+  if (!!side !== !!request.side) throw new Error('A side chat needs its restrictions.')
   pendingSessionCreations++
   let prepared: Awaited<ReturnType<typeof prepareWslSession>>
   try {
     const launchRequest = rule && (rule.action ?? 'review') === 'review' && request.cli === 'claude' && worktree
       ? { ...request, reviewRoot: target.root } : request
     prepared = await prepareWslSession(wsl.forSession(profile.id, worktree?.path), launchRequest, wslDiscovery(profile.id, worktree?.path), undefined,
-      wslMeetingFor(profile, request.cli, worktree?.path), wslWorkflows(), wslToolsFor(profile, request.cli, worktree?.path, rule), checkSwitch, rule, observeWslSession)
+      side ? undefined : wslMeetingFor(profile, request.cli, worktree?.path), side ? undefined : wslWorkflows(),
+      side ? undefined : wslToolsFor(profile, request.cli, worktree?.path, rule), checkSwitch, rule, observeWslSession)
     if (checkSwitch) await checkSwitch(worktree?.path ?? target.root)
     await files?.check(worktree)
   } finally { pendingSessionCreations-- }
   if (shuttingDown()) throw new Error('The app is shutting down or updating.')
   if (expectedActiveProfileId !== undefined && desktopConfig.activeProfileId !== expectedActiveProfileId) return snapshot()
   assertWorkspaceListed(profile)
+  // Preparing took a while: the main tab may be gone, changed or already paired by now.
+  side?.check()
   const { session, config } = prepared
   const id = `tab-${nextTabSequence++}`
   const cli = request.cli
@@ -5344,6 +5359,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
     remote: false, lastSessionId: session.lastSessionId, privateOverrides,
     launchWorktree: false, autoTitle: false, ...config,
     ...(worktree ? { wslWorktree: worktree, ...(rule?.action === 'delivery' ? {issueDelivery:true} : {}) } : {}),
+    ...(side ? { sideChat: true as const, sideParentTabId: side.parentTabId, ...(side.forkFrom !== undefined ? { sideForkSourceId: side.forkFrom } : {}) } : {}),
   }, desktopConfig.maxSessionTabs)
   // A rule starts in the background: the person stays in the project and tab they are using.
   tabsState = rule ? { ...withTab, activeTabId: tabsState.activeTabId } : withTab
@@ -5407,6 +5423,8 @@ async function startSessionTab(
     worktreeStart?: string
     /** WSL only: the linked worktree, just confirmed in Linux, that the session runs in instead of the workspace's folder. */
     wslWorktree?: SessionWorktreeInfo
+    /** WSL only: with `sideChat`, the conversation `forkWslSideChat` prepared. */
+    wslSide?: WslSideStart
     wslFiles?: WslLaunchFiles
     /** A reviewed agent switch must still refer to the same source, folder and launch settings. */
     checkSwitch?: (cwd: string) => Promise<void>
@@ -5424,7 +5442,8 @@ async function startSessionTab(
   if (!profile) throw new Error('Select a workspace before starting a session')
   if (!sideOptions.reviewer && !connectSessionId) assertSavedTabCapacity(profile.id)
   if (profile.wsl) {
-    if (sideOptions.sideChat || sideOptions.scheduledSpawn || sideOptions.authorizeAutomatic || sideOptions.reviewer ||
+    const side = sideOptions.wslSide
+    if (!!sideOptions.sideChat !== !!side || (side && (sideOptions.checkSwitch || sideOptions.ruleLaunch || sideOptions.wslFiles)) || sideOptions.scheduledSpawn || sideOptions.authorizeAutomatic || sideOptions.reviewer ||
       sideOptions.worktreePath || connectSessionId || attachmentPaths.length || (onCreated && !sideOptions.checkSwitch && !sideOptions.ruleLaunch) || sessionPermissionModeOverride) {
       throw new Error('This session action is unavailable in a WSL workspace.')
     }
@@ -5432,13 +5451,15 @@ async function startSessionTab(
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
     return startWslTab(profile, {
       cli: sideOptions.cli ?? 'copilot', title: titleOverride?.trim().slice(0, 120) || null,
-      launch: { ...profile.launch, worktree: false }, preset: sessionPermissionPresetOverride ?? profile.permissionPreset,
-      config: sideOptions.cli ? profile.otherCli?.[sideOptions.cli] : undefined,
+      launch: { ...profile.launch, worktree: false }, preset: side ? 'read-only' : sessionPermissionPresetOverride ?? profile.permissionPreset,
+      config: side ? side.config : sideOptions.cli ? profile.otherCli?.[sideOptions.cli] : undefined,
       resumeMode: resumeModeOverride ?? 'new', id: restoreLastSessionId,
+      ...(side ? { side: side.forkFrom !== undefined ? { forkFrom: side.forkFrom } : {} } : {}),
       ...(sideOptions.checkSwitch ? { imported: true } : {}),
     }, sideOptions.privateOverrides ?? desktopConfig.browserOverrides === 'private', sideOptions.expectedActiveProfileId, sideOptions.wslWorktree,
-    sideOptions.checkSwitch, onCreated, sideOptions.wslFiles, sideOptions.ruleLaunch)
+    sideOptions.checkSwitch, onCreated, sideOptions.wslFiles, sideOptions.ruleLaunch, side)
   }
+  if (sideOptions.wslSide) throw new Error('Only a WSL side chat starts this way.')
   if (sideOptions.ruleLaunch) throw new Error('Only a WSL session starts this way.')
   if (sideOptions.wslWorktree) throw new Error('Only a WSL session runs in a Linux worktree.')
   if (sideOptions.reviewer && (sideOptions.sideChat || sideOptions.cli || sideOptions.worktreePath || connectSessionId || attachmentPaths.length)) throw new Error('A review session takes no other session options')
@@ -6032,7 +6053,7 @@ async function otherCliSideChatArgs(cli: SideChatOtherCli, resolution: AgentCliR
  * in, so another folder would not find it.
  */
 async function otherCliSideChatFolder(profile: WorkspaceProfile, worktreePath: string | undefined): Promise<{ cwd: string; worktree: string | null }> {
-  if (profile.wsl) throw new Error('Side chats are unavailable in WSL workspaces.')
+  if (profile.wsl) throw new Error('A WSL side chat runs in Linux.')
   if (!worktreePath) return { cwd: profile.path, worktree: null }
   const linked = await resolveLinkedWorktree(profile.path, worktreePath)
   if (!linked) throw new Error(`This side chat's worktree no longer exists: ${worktreePath}`)
@@ -6431,6 +6452,66 @@ function reportOtherCliFolder(id: string, session: PtySession, cwd: string): voi
   observe(applySessionCwd(id, session, cwd, generation), 'Could not inspect the session folder')
 }
 
+/**
+ * Forks a WSL main tab's stored conversation into a side chat beside it, in the same distribution and the same folder or
+ * worktree. Linux verifies the source there, copies it and answers only with IDs. The side chat then starts through the
+ * usual WSL launch, which rebuilds its restrictions and refuses without them.
+ */
+async function forkWslSideChat(parent: DesktopSessionTab, profile: WorkspaceProfile, sourceSessionId: string, title: string): Promise<DesktopState> {
+  const cli = parent.cli && isSideChatOtherCli(parent.cli) ? parent.cli : 'copilot'
+  const target = profile.wsl!
+  const root = parent.wslWorktree?.path
+  /** The workspace as it is now: Linux may take a while, and the main tab can be closed or repaired meanwhile. */
+  const ready = (): WorkspaceProfile => {
+    if (shuttingDown()) throw new Error('The app is shutting down or updating.')
+    assertSideChatParent(parent.id)
+    const tab = tabsState.tabs.find(candidate => candidate.id === parent.id)!
+    const current = desktopConfig.profiles.find(candidate => candidate.id === profile.id)
+    if (!current?.wsl || current.wsl.name !== target.name || wslKey(current.wsl) !== wslKey(target) || tab.workspaceProfileId !== profile.id
+      || tab.wslDistro !== target.name || tab.invalidWslWorktree || tab.wslWorktree?.path !== root) {
+      throw new Error('The main session or its WSL workspace changed. Try again.')
+    }
+    assertSavedTabCapacity(current.id)
+    return current
+  }
+  const release = holdStartingWorkspace(profile.id)
+  try {
+    const worktree = root === undefined ? undefined : await confirmWslWorktree(ready(), root, parent.id) ?? undefined
+    if (root !== undefined && !worktree) throw new Error(`${NOT_A_PROJECT_WORKTREE}: ${root}.`)
+    // Linux finds the main tab's own conversation by the spelling its CLI was given.
+    const own = parent.lastSessionId?.toLowerCase() === sourceSessionId.toLowerCase()
+    const source = own ? parent.lastSessionId! : sourceSessionId
+    const sessionTitle = title.trim().slice(0, 120) || `Side: ${parent.title}`.slice(0, 120)
+    const config = cli === 'copilot' ? undefined : otherCliModelSelection(parent.otherCliConfig)
+    const protectFork = switchRecipients.has(parent.id) || isProtectedSession(source) || (cli === 'copilot' && !!desktopConfig.pendingCopilotImports?.length)
+    if (protectFork) assertProtectionWritable()
+    ready()
+    // Copilot picks the copy's ID. Until it is known, the pending entry protects it, also when the answer never comes.
+    const operation = protectFork && cli === 'copilot' ? randomUUID() : undefined
+    if (operation) await beginCopilotCopy(operation)
+    const fork = await wsl.forSession(profile.id, root).call({ op: 'side-fork', cli, sourceId: source, own, title: sessionTitle, ...(config ? { config } : {}) })
+    const { forkFrom } = fork
+    if (!isForkSessionId(fork.id) || fork.id.toLowerCase() === source.toLowerCase()
+      || (forkFrom === undefined ? cli === 'claude' && !own : cli !== 'claude' || forkFrom.toLowerCase() !== source.toLowerCase())) {
+      throw new Error('Linux did not report an independent copy of this conversation.')
+    }
+    // No other tab in this folder may take the copy for its own new conversation.
+    wslDiscovery(profile.id, root).claims.add(fork.id.toLowerCase())
+    try {
+      if (protectFork) await protectSession(fork.id, operation)
+      return await createSessionTab(ready(), 'auto-resume', fork.id, [], null, sessionTitle, {
+        sideChat: true, privateOverrides: parent.privateOverrides === true, ...(cli === 'copilot' ? {} : { cli }), ...(worktree ? { wslWorktree: worktree } : {}),
+        wslSide: { parentTabId: parent.id, check: ready, ...(forkFrom !== undefined ? { forkFrom } : {}), ...(config ? { config } : {}) },
+      })
+    } catch (error) {
+      // Claude Code copies only once it has started. The other copies are saved, and stay.
+      if (cli === 'claude') throw error
+      const reason = (error instanceof Error ? error.message : String(error)).replace(/\.?$/, '.')
+      throw new Error(`Fork ${fork.id} was saved, but its side terminal could not open: ${reason} Resume that ID in ${target.name} to recover it.`)
+    }
+  } finally { release() }
+}
+
 async function forkSideChat(tabId: string, sourceSessionId: string, title: string): Promise<DesktopState> {
   if (!isForkSessionId(sourceSessionId)) throw new Error('Enter a full source session UUID')
   const pending = pendingForks.get(tabId)
@@ -6438,14 +6519,15 @@ async function forkSideChat(tabId: string, sourceSessionId: string, title: strin
   const operation = queueTabTransition(tabId, async () => {
     if (shuttingDown()) throw new Error('The app is shutting down or updating')
     const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
-    if (!tab || desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId)?.wsl || tab.remote || tab.sideChat || (tab.cli && !isSideChatOtherCli(tab.cli)) || tab.tempReviewer || tab.reviewer) {
+    if (!tab || tab.remote || tab.sideChat || (tab.cli && !isSideChatOtherCli(tab.cli)) || tab.tempReviewer || tab.reviewer) {
       throw new Error('Select a local main Copilot, Claude Code or Codex session to fork into a side chat')
     }
     const existing = tabsState.tabs.find((candidate) => candidate.sideParentTabId === tabId)
     if (existing) throw new Error('This session already has a side chat. Close it before creating another fork.')
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error('Close a session tab before opening a side chat')
-    if (tab.cli && isSideChatOtherCli(tab.cli)) return await forkOtherCliSideChat(tab, tab.cli, sourceSessionId, title)
     const sourceProfile = desktopConfig.profiles.find((candidate) => candidate.id === tab.workspaceProfileId)
+    if (sourceProfile?.wsl) return await forkWslSideChat(tab, sourceProfile, sourceSessionId, title)
+    if (tab.cli && isSideChatOtherCli(tab.cli)) return await forkOtherCliSideChat(tab, tab.cli, sourceSessionId, title)
     if (!sourceProfile || !state.resolution) throw new Error('This session workspace is no longer available')
     const profile = sideChatProfile(sourceProfile, copilotCapabilities)
     if (!supportsSessionFork(state.resolution.version)) throw new Error('Side chat needs Copilot CLI 1.0.82 or newer. Update Copilot CLI and restart this tab.')
@@ -8936,7 +9018,7 @@ function wslMeetingFor(profile: WorkspaceProfile, cli: WslSession['cli'], root?:
       const tab = tabForLaunch()
       const current = desktopConfig.profiles.find(p => p.id === profile.id)?.wsl
       if (shuttingDown() || !current || wslKey(current) !== wslKey(target) || current.name !== target.name
-        || !tab || tab.wslDistro !== target.name || (tab.cli ?? 'copilot') !== cli || tab.remote || tab.wslWorktree?.path !== root
+        || !tab || tab.wslDistro !== target.name || (tab.cli ?? 'copilot') !== cli || tab.remote || tab.sideChat || tab.wslWorktree?.path !== root
         || (intent && !session.lastSessionId) || tab.lastSessionId !== session.lastSessionId
         || (session.status !== 'running' && session.status !== 'approval-needed')) return null
       return { title: 'WSL · ' + tab.title, tag: meetingTabTag(tab.id) }
@@ -14183,20 +14265,28 @@ async function prepareWslRestart(tab: RestoredTab | DesktopSessionTab, profile: 
   const worktree = root === undefined ? undefined : await confirmWslWorktree(profile, root) ?? undefined
   if (root !== undefined && !worktree) throw new Error(`${NOT_A_PROJECT_WORKTREE}: ${root}. Close this tab and start a new session.`)
   const id = previous?.lastSessionId ?? tab.lastSessionId
+  const cli = tab.cli ?? 'copilot'
+  // Decided by the saved tab alone, never by the workspace's settings.
+  const side = tab.sideChat === true
+  if (side && (catalog || (cli !== 'copilot' && !isSideChatOtherCli(cli)))) throw new Error('This side chat cannot be started in WSL.')
+  if (side && !id) throw new Error('This side chat has no saved conversation. Close it and fork a new one.')
   if (catalog && id !== tab.lastSessionId) throw new Error('The saved conversation changed.')
   const client = wsl.forSession(profile.id, root)
   if (catalog && (client.target.guid !== catalog.location.guid || client.target.name !== catalog.location.name
     || client.target.root !== catalog.cwd)) throw new Error('The WSL connection changed. Reopen this workspace.')
   const prepared = await prepareWslSession(client, {
-    cli: tab.cli ?? 'copilot', title: tab.title, config: tab.otherCliConfig,
-    launch: { ...profile.launch, worktree: false }, preset: tab.sessionPermissionPreset ?? profile.permissionPreset,
+    cli, title: tab.title, config: side ? otherCliModelSelection(tab.otherCliConfig) : tab.otherCliConfig,
+    launch: { ...profile.launch, worktree: false }, preset: side ? 'read-only' : tab.sessionPermissionPreset ?? profile.permissionPreset,
     resumeMode: 'auto-resume', id, ...(catalog || tab.requireStoredWslSession ? { requireStored: true as const } : {}),
-  }, wslDiscovery(profile.id, root), previous?.dimensions, wslMeetingFor(profile, tab.cli ?? 'copilot', root), wslWorkflows(), wslToolsFor(profile, tab.cli ?? 'copilot', root), undefined, undefined, observeWslSession)
+    ...(side ? { side: cli === 'claude' && tab.sideForkSourceId ? { forkFrom: tab.sideForkSourceId } : {} } : {}),
+  }, wslDiscovery(profile.id, root), previous?.dimensions,
+  side ? undefined : wslMeetingFor(profile, cli, root), side ? undefined : wslWorkflows(), side ? undefined : wslToolsFor(profile, cli, root),
+  undefined, undefined, observeWslSession)
   return { prepared, worktree }
 }
 
 async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, stopping: () => void, catalog?: WslCatalogLaunch): Promise<DesktopState> {
-  if (tab.invalidWslWorktree || tab.sideChat || tab.launchWorktree || tab.launchWorktreePath) throw new Error('This saved session cannot be started in WSL.')
+  if (tab.invalidWslWorktree || tab.launchWorktree || tab.launchWorktreePath) throw new Error('This saved session cannot be started in WSL.')
   const tabId = tab.id
   const previous = managedTabs.get(tabId)?.session
   if (catalog) {
@@ -14805,6 +14895,18 @@ function isSavedSideParent(parent: Pick<RestoredTab, 'sideChat' | 'lastSessionId
     : !!child.sideParentBrowserProfileId && parent.browserProfileId === child.sideParentBrowserProfileId
 }
 
+/** Moves only a parent that follows its child: a restored side chat finds its main tab among those already listed. */
+function parentsFirst(saved: readonly RestoredTab[]): RestoredTab[] {
+  const tabs = [...saved]
+  for (let index = 0; index < tabs.length; index++) {
+    const child = tabs[index]!
+    if (!child.sideChat) continue
+    const parentIndex = tabs.findIndex(tab => isSavedSideParent(tab, child))
+    if (parentIndex > index) tabs.splice(index, 0, ...tabs.splice(parentIndex, 1))
+  }
+  return tabs
+}
+
 /** Lists a saved tab without starting it (bounded only by the hard tab limit: a caller opening a new tab checks the
  * configured one first), so a launch with many saved tabs starts one Copilot process instead of all of
  * them. Showing it does not start it: only Resume does, apart from the starts that call `startDormantTab`. */
@@ -14813,7 +14915,7 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab,
   const id = `tab-${nextTabSequence++}`
   if (candidate.switched) switchRecipients.add(id)
   if (candidate.unverifiedDiscovery && candidate.lastSessionId) unverifiedSwitchSources.set(id, candidate.lastSessionId)
-  if (profile.wsl && (candidate.sideChat || candidate.launchWorktreePath || candidate.launchWorktree)) throw new Error('Unsupported WSL session type.')
+  if (profile.wsl && (candidate.launchWorktreePath || candidate.launchWorktree)) throw new Error('Unsupported WSL session type.')
   // Checked against this workspace whatever the tab was read from. It names where the tab asks to run, and confirms nothing.
   const wslWorktree = profile.wsl ? savedWslWorktree(candidate.wslWorktree, profile.wsl.root) : null
   const invalidWslWorktree = candidate.invalidWslWorktree || (candidate.wslWorktree !== undefined && !wslWorktree)
@@ -14872,7 +14974,7 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab,
     ...(!candidate.sideChat ? { catalogId: desktopCatalogId(candidate), ...(candidate.lastActivityAt ? { lastActivityAt: candidate.lastActivityAt } : {}) } : {}),
     sessionPermissionPreset,
     sessionPermissionMode: candidate.sideChat ? null : candidate.sessionPermissionMode ?? null,
-    permissionWarning: profile.wsl ? null : candidate.sideChat ? SIDE_CHAT_PERMISSION_WARNING : permissionCompatibilityWarning(sessionPermissionPreset, copilotCapabilities),
+    permissionWarning: candidate.sideChat ? SIDE_CHAT_PERMISSION_WARNING : profile.wsl ? null : permissionCompatibilityWarning(sessionPermissionPreset, copilotCapabilities),
     remote: false,
     cliVersion: null,
     ...(candidate.sideChat ? { sideChat: true as const } : {}),
@@ -16473,15 +16575,7 @@ async function restoreTabsForProfile(
     unrestoredProfileTabs.set(profile.id, [...profile.tabs])
   }
   const operation = (async () => {
-    const restored = [...(unrestoredProfileTabs.get(profile.id) ?? [])]
-    // Move only a parent that follows its child; keep already adjacent pairs
-    // and all other saved tabs in their existing order.
-    for (let index = 0; index < restored.length; index++) {
-      const child = restored[index]!
-      if (!child.sideChat) continue
-      const parentIndex = restored.findIndex(tab => isSavedSideParent(tab, child))
-      if (parentIndex > index) restored.splice(index, 0, ...restored.splice(parentIndex, 1))
-    }
+    const restored = parentsFirst(unrestoredProfileTabs.get(profile.id) ?? [])
     // A fresh tab for an empty workspace is not a saved session to retain.
     if (!restored.length) {
       if (droppedLegacyReviewerTabs) void persistConfig().catch((error) => void writeAppLog(`Failed to save session tabs: ${String(error)}`))
@@ -22002,7 +22096,9 @@ async function prepareUpdateSessions(slept: string[], disconnected: string[], te
   }
   for (const tab of pending) {
     if (tab.quiet) tab.quiet = await copilotSessionStored(tab.sessionId!)
-    if (tab.sideChat && tab.cli) tab.holdSideChat = await holdUpdateSideChat(tab)
+    // A WSL tab never starts by itself after the update, and its conversation is not in a store on this computer.
+    const wslTab = desktopConfig.profiles.some(profile => profile.id === tab.profileId && profile.wsl)
+    if (tab.sideChat && tab.cli && !wslTab) tab.holdSideChat = await holdUpdateSideChat(tab)
     check()
   }
   if (terminals && shellCount) {
@@ -22521,8 +22617,8 @@ function reconcileMigratedWorkspaces(previous: DesktopConfig): void {
     // Rebuild only previously listed tabs, without running restore/activation or scheduling a settings write.
     const pending: RestoredTab[] = []
     let selected: string | undefined
-    for (const saved of profile.tabs) {
-      if (tabsState.tabs.length >= MAX_MAX_SESSION_TABS || saved.sideChat || saved.launchWorktree || saved.launchWorktreePath) {
+    for (const saved of parentsFirst(profile.tabs)) {
+      if (tabsState.tabs.length >= MAX_MAX_SESSION_TABS || saved.launchWorktree || saved.launchWorktreePath) {
         pending.push(saved)
         continue
       }

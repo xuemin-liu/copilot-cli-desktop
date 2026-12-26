@@ -595,9 +595,8 @@ test('SessionWorkspace strips right-panel/tool/pop-out controls from tempReviewe
       assert.match(local, /session-keep-going-toggle/)
       assert.match(wsl, /session-keep-going-toggle/)
       assert.doesNotMatch(toolbar({ ...host, wslDistro: 'Rocky10', sessionPermissionPreset: 'read-only' }, label), /session-keep-going-toggle/)
-      for (const control of ['session-desktop-toggle', 'session-fork']) {
-        assert.ok(local.includes(control) && !wsl.includes(control), control)
-      }
+      assert.ok(local.includes('session-desktop-toggle') && !wsl.includes('session-desktop-toggle'))
+      assert.ok(local.includes('session-fork') && wsl.includes('session-fork'))
     }
 
     // Claude Code and Codex tabs fork side chats; Antigravity does not. With no session id known, the source is typed in.
