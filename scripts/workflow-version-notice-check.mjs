@@ -29,6 +29,7 @@ if (!process.versions.electron) {
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     const { WORKFLOW_CLI_VERSION } = await import('../dist/src/main/workflow-capabilities.js')
     const profile = createWorkspaceProfile(workspace)
+    profile.tabs = [{ title: profile.name, lastSessionId: null }]
     await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id,
       closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
     await import('../dist/src/main/main.js')

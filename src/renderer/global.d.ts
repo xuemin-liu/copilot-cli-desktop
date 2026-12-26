@@ -298,9 +298,9 @@ export interface CopilotDesktopBridge {
   openFile(source: { tabId: string } | { profileId: string; fileTabId: string } | { profileId: string; folder: string }, path: string,
     location?: { line?: number; column?: number; reveal?: boolean } | null): Promise<import('../main/file-view.js').OpenFileResult>
   fileQuote(profileId: string, tabId: string, quote: import('../main/source-selection.js').FileQuote): Promise<string>
-  fileRead(profileId: string, tabId: string, known?: string | null, reload?: boolean): Promise<import('../main/file-view.js').FileViewResult>
-  listWorkspaceFolder(profileId: string, tabId: string, path: string, refresh?: boolean): Promise<import('../main/workspace-folder.js').WorkspaceFolderListing | null>
-  openWorkspaceFolderFile(profileId: string, tabId: string, path: string): Promise<import('../main/workspace-folder.js').WorkspaceFolderOpenResult>
+  fileRead(profileId: string, tabId: string, known?: string | null, reload?: boolean, poll?: boolean): Promise<import('../main/file-view.js').FileViewResult>
+  listWorkspaceFolder(profileId: string, tabId: string, path: string, refresh?: boolean, root?: string): Promise<import('../main/workspace-folder.js').WorkspaceFolderListing | null>
+  openWorkspaceFolderFile(profileId: string, tabId: string, path: string, root?: string): Promise<import('../main/workspace-folder.js').WorkspaceFolderOpenResult>
   fileOpenEmailAttachment(profileId: string, tabId: string, digest: string, index: number): Promise<void>
   /** A picture a Markdown file refers to, as a data URL; null when it is not a local picture under the same root. */
   fileAsset(profileId: string, tabId: string, href: string): Promise<string | null>

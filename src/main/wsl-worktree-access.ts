@@ -28,14 +28,15 @@ export interface WorktreeHolders {
   sessions: string[]
   workspace: boolean
   terminal: boolean
+  file: boolean
   unknown: boolean
 }
 
 /** Include cold workspaces, unloaded and idle tabs, shells moved out of their session and saved splits. */
 export function worktreeHolders(location: WslLocation, path: string, profiles: readonly WorkspaceProfile[],
   tabs: readonly DesktopSessionTab[], cold: (profile: WorkspaceProfile) => readonly RestoredTab[],
-  terminals: (profileId: string) => readonly string[]): WorktreeHolders {
-  const holders: WorktreeHolders = { sessions: [], workspace: false, terminal: false, unknown: false }
+  tools: (profileId: string) => { terminals: readonly string[]; files: readonly string[] } | undefined): WorktreeHolders {
+  const holders: WorktreeHolders = { sessions: [], workspace: false, terminal: false, file: false, unknown: false }
   for (const profile of profiles) {
     const workspace = profile.wsl
     if (!workspace || workspace.guid !== location.guid) continue
@@ -44,7 +45,10 @@ export function worktreeHolders(location: WslLocation, path: string, profiles: r
       if (tab.invalidWslWorktree) holders.unknown = true
       if (linuxFoldersOverlap(tab.wslWorktree?.path ?? workspace.root, path)) holders.sessions.push(tab.title)
     }
-    for (const folder of terminals(profile.id)) {
+    const folders = tools(profile.id)
+    if (!folders) continue
+    if (folders.files.some(folder => linuxFoldersOverlap(folder, path))) holders.file = true
+    for (const folder of folders.terminals) {
       if (!validLinuxRoot(folder)) holders.unknown = true
       else if (linuxFoldersOverlap(folder, path)) holders.terminal = true
     }
@@ -56,6 +60,7 @@ export function worktreeInUse(holders: WorktreeHolders): string | null {
   if (holders.sessions.length) return 'A session uses this checkout.'
   if (holders.workspace) return 'A WSL workspace overlaps this folder.'
   if (holders.terminal) return 'A WSL terminal uses this checkout.'
+  if (holders.file) return 'A File tab uses this checkout. Close it before cleanup.'
   if (holders.unknown) return 'A saved Linux folder cannot be verified.'
   return null
 }

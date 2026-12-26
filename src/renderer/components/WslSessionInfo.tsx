@@ -34,7 +34,7 @@ export function WslSessionInfo({ distro, cli, tools, chat, allowAll = false, she
         In a narrow window, it fills the session area.</p>}
       <div className="wsl-toolbar-actions">
         {!detached && <span><GitBranchIcon /> Git</span>}
-        <span>{detached ? 'Show browser' : <><BrowserIcon /> Browser</>}</span>
+        <span><BrowserIcon /> {detached ? 'Show browser' : 'Browser'}</span>
         <span>Skills</span>
         <span>Attach files</span>
         <span><span aria-hidden="true">↻</span> Restart</span>

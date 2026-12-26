@@ -25,6 +25,7 @@ if (!process.versions.electron) {
     await mkdir(process.env.COPILOT_HOME)
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     const p1 = createWorkspaceProfile(root), p2 = createWorkspaceProfile(out)
+    p1.tabs = [{ title: p1.name, lastSessionId: null }]
     await writeDesktopConfig(join(root, 'userdata', 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [p1,p2], activeProfileId: p1.id,
       closeBehavior: 'quit', trayEnabled: false, automaticUpdateChecks: false })
     await import('../dist/src/main/main.js')

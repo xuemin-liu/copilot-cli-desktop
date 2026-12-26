@@ -100,6 +100,39 @@ test('a request joining workspace startup keeps the channel alive until it settl
   assert.equal(client.closed, true)
 })
 
+test('file polling and embedded images cannot start a worker or keep it awake', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const cold = createFixture('0123456789abcdef').client
+  t.after(() => cold.close())
+  const poll = { op: 'read', path: 'notes.md', known: 'r1', poll: true } as const
+  await assert.rejects(cold.call(poll))
+  await assert.rejects(cold.call({ op: 'file-worktree', workspace: '/project' }))
+  await assert.rejects(cold.call({ op: 'file-asset', path: 'notes.md', href: 'logo.png' }))
+  assert.equal(cold.started, false)
+  const { client, answer, flush } = await connected(t)
+  t.mock.timers.tick(29_000)
+  const read = client.call(poll)
+  await flush()
+  assert.equal(client.inUse, true, 'an outstanding preview read still needs the checkout')
+  answer(2, { status: 'unchanged' })
+  assert.deepEqual(await read, { status: 'unchanged' })
+  assert.equal(client.inUse, false)
+  const slow = client.call(poll)
+  await flush()
+  t.mock.timers.tick(1_000)
+  await assert.rejects(slow)
+  assert.equal(client.closed, true)
+})
+
+test('a WSL email is delivered to the host parser as the original bytes', async t => {
+  const { client, answer, flush } = await connected(t)
+  const raw = Buffer.from('Subject: 雪\r\n\r\nMessage\r\n')
+  const result = client.call({ op: 'read', path: '雪.eml', known: null })
+  await flush()
+  answer(2, { status: 'email-bytes', bytes: raw.toString('base64') })
+  assert.deepEqual(await result, { status: 'email-bytes', bytes: raw })
+})
+
 test('telemetry never starts a worker and timed out reads preserve shared session channels', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { client, child } = createFixture('0123456789abcdef')
@@ -615,6 +648,25 @@ test('creating a worktree waits as long as worktrees are allowed, and an unknown
   next.answer(2, { path: '/home/u/repo.worktrees/' + name })
   assert.deepEqual(await done, { path: '/home/u/repo.worktrees/' + name })
   void answer
+})
+
+test('worktree and file preview timeouts leave the shared WSL channel open', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, flush } = await connected(t)
+  const name = 'desktop-clean-abcdef'
+  const plan = { name, main: '/home/repo', path: '/home/repo.worktrees/' + name, repository: 'a'.repeat(64), start: 'b'.repeat(40) }
+  const attempt = { plan, proof: 'c'.repeat(64) }
+  const reads: WslRequest[] = [
+    { op: 'worktree-prepare', name }, { op: 'worktree-evidence', attempt }, { op: 'worktree-preview', attempt },
+    { op: 'git', channel: 'worktrees', sender: 1, args: [client.profileId, 'repo'] },
+    { op: 'file-worktree', workspace: plan.main }, { op: 'file-asset', path: 'notes.md', href: 'logo.png' },
+    { op: 'quote-source', path: 'notes.md', revision: 'r1' }, { op: 'reveal-size', path: 'notes.md', revision: 'r1' },
+  ]
+  const timeouts = reads.map(request => assert.rejects(client.call(request), WslReadTimeout))
+  await flush()
+  t.mock.timers.tick(90_000)
+  await Promise.all(timeouts)
+  assert.equal(client.closed, false)
 })
 
 test('WSL cleanup requires a reservation, counts as a write and reports an unknown outcome on timeout or disconnect', async t => {

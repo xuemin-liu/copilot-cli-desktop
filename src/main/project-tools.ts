@@ -331,10 +331,17 @@ export class ProjectToolService {
   localTerminalFolders(): string[] {
     return [...this.projects.values()].flatMap(project => project.tabs.flatMap(tab => tab.localCwd ? [tab.localCwd] : []))
   }
-  wslTerminalFolders(profileId: string): string[] {
+  /** Workspace File tabs and moved or split shells can outlive the session that opened them. */
+  wslToolFolders(profileId: string): { terminals: string[]; files: string[] } {
+    const target = this.options.project(profileId)?.wsl
     const tabs = this.projects.get(profileId)?.tabs ?? []
     const splits = [...this.splits.values()].filter(split => split.profileId === profileId).map(split => split.tab)
-    return [...tabs, ...splits].flatMap(tab => tab.kind === 'wsl' && tab.wslCwd ? [tab.wslCwd] : [])
+    const terminals = [...tabs, ...splits].flatMap(tab => tab.kind === 'wsl' && tab.wslCwd ? [tab.wslCwd] : [])
+    const files = tabs.flatMap(tab => {
+      const root = target && tab.kind === 'file' && wslKeyRoot(target, tab.file?.root)
+      return root ? [root] : []
+    })
+    return { terminals, files }
   }
   profileIds(): string[] { return [this.global.browserProfileId, ...[...this.projects.values()].map(project => project.browserProfileId)] }
   hasPartition(partition: string): boolean { return [...this.groups.values()].some(group => group.browser.partition === partition) }

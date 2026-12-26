@@ -50,15 +50,15 @@ test('WSL holders include dormant fan-out tabs, cold workspaces and terminals ac
   const saved = { title: 'Cold', wslWorktree: worktree } as RestoredTab
   const holders = worktreeHolders(target, path, profiles, [active, { ...tab, workspaceProfileId: foreign.id },
     { ...tab, wslWorktree: { ...worktree, path: path.toLowerCase() } }],
-    p => p.id === other.id ? [saved] : [], key => key === other.id ? [path + '/src'] : [])
+    p => p.id === other.id ? [saved] : [], key => key === other.id ? { terminals: [path + '/src'], files: [] } : undefined)
   assert.deepEqual(holders.sessions, ['Creator', 'Cold'])
   assert.equal(holders.terminal, true)
   assert.equal(holders.workspace, false)
   assert.match(worktreeInUse({ ...holders, sessions: [] })!, /terminal/)
   const cold = worktreeHolders(target, path, [{ ...other, path: null, wsl: { ...target, root: path + '/subfolder' } }],
-    [], () => [], () => [])
+    [], () => [], () => undefined)
   assert.match(worktreeInUse(cold)!, /workspace/)
-  const unknown = worktreeHolders(target, path, profiles, [], () => [{ title: 'Invalid', invalidWslWorktree: true } as RestoredTab], () => [])
+  const unknown = worktreeHolders(target, path, profiles, [], () => [{ title: 'Invalid', invalidWslWorktree: true } as RestoredTab], () => undefined)
   assert.match(worktreeInUse(unknown)!, /cannot be verified/)
 })
 
@@ -101,6 +101,7 @@ async function harness(t: TestContext, failWrite = 0) {
   })
   const calls: string[] = [], warnings: string[] = []
   const state = { profile, registered: true, mode: 'safe' as 'safe' | 'ask' | 'keep', confirm: async () => true,
+    files: [] as string[],
     evidence: { directory: false, registration: false, locked: false, linked: false, owned: false, branch: true } }
   class Client extends WslClient {
     override get started() { return !this.closed }
@@ -135,7 +136,8 @@ async function harness(t: TestContext, failWrite = 0) {
     profile: () => state.profile, wsl, store: () => store, mode: () => state.mode, stopped: () => false,
     notify: message => warnings.push(message), hold: () => () => {},
     distribution: async () => { if (!state.registered) throw new Error('Registration changed') },
-    holders: () => ({ sessions: [], workspace: false, terminal: false, unknown: false }),
+    holders: (location, folder) => worktreeHolders(location, folder, [profile, other], [], () => [],
+      key => key === other.id ? { terminals: [], files: state.files } : undefined),
     confirm: () => state.confirm(),
   })
   const create = (purpose: WorktreePurpose = 'session') => lifecycle.create(id, target, name, undefined, 1, purpose,
@@ -177,6 +179,23 @@ test('a branch-only attempt appears without a linked row, and only complete abse
   starting()
   assert.equal((await list()).length, 1)
   assert.deepEqual(await store.list(target), [])
+})
+
+test('a File tab can outlive its session or open during confirmation and still protect its checkout', async t => {
+  const { state, lifecycle, calls, create, store } = await harness(t)
+  const owner = await create()
+  assert.ok(owner)
+  const creator = { ...tab, wslWorktreeOwner: owner }
+  state.files = [path]
+  await assert.rejects(lifecycle.closed(creator), /File tab/)
+  assert.equal(calls.includes('worktree-preview'), false)
+  state.files = [path.toLowerCase(), path + '-other']
+  state.mode = 'ask'
+  state.confirm = async () => { state.files.push(path); return true }
+  await assert.rejects(lifecycle.closed(creator), /File tab/)
+  assert.equal(calls.includes('worktree-preview'), true)
+  assert.equal(calls.includes('worktree-cleanup'), false)
+  assert.equal((await store.list(target)).length, 1)
 })
 
 test('queued closes cannot turn a pending Ask into automatic removal when preferences change', async t => {

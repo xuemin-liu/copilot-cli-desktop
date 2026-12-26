@@ -110,9 +110,10 @@ handle, only input/output/resize events.
   must accept network paths. Keep the distribution installed until you paste. Pasting may start a stopped
   distribution. **Copy path** still copies the Linux path as text.
   In a docked text or code tab, including Markdown **Source**, select text and choose **Quote in prompt**.
-  Confirm that the current local CLI prompt is idle. Desktop adds the relative path, line range and selection to
-  the end of your draft for review. It requires the same workspace or worktree, a known cursor position and
-  bracketed paste. Copilot needs a completed turn to establish idle. Other CLIs need a recognized idle screen.
+  Confirm that the current CLI prompt is idle. Desktop appends the relative path, line range and selection to
+  your draft without sending it. It requires the same workspace or worktree, a known cursor position and
+  bracketed paste. Native Copilot needs a completed turn to establish idle. In WSL, Copilot needs a conversation
+  ID and an idle prompt. Other CLIs need a recognized idle screen. Check the recipient in the confirmation dialog.
   Select again after switching sessions or refreshing the file. Desktop refuses oversized quotes and suspected
   secrets. Check the draft for sensitive text before sending. Ctrl+click (Cmd+click on macOS) on a path shows it in the file manager
   instead, as does a click on a folder. Only files in the workspace folder or one of its worktrees are opened, and
@@ -179,12 +180,17 @@ handle, only input/output/resize events.
   browser its own Local Overrides folder and switch (the default is in
   Settings → Session browser).
   Choose **Rename from chat history** (the wand beside the session name)
-  to apply a title of up to three words. On this computer, Copilot and
-  Claude Code can send redacted excerpts of the initial request and recent
-  messages to the session's model. This can use quota. If the model is
-  unavailable or its title is invalid, Desktop picks words from the first
-  substantive request it finds. Codex, Antigravity and WSL always use this
-  local method. For WSL, the session must be running and only the name
+  to name the session in up to three words. Desktop looks for the main
+  task, including a concrete request that followed some initial exploration.
+  On this computer, Copilot and Claude Code can send redacted excerpts of
+  selected requests from across the chat and recent replies to the session's
+  model. The model scores possible names in one request, which can use quota.
+  Codex, Antigravity and WSL use a small offline ranking model and take words
+  from the selected request. Desktop also uses local extraction if the session
+  model or its answer is unavailable. Ranking can miss a change of direction,
+  especially in languages with few training examples. Antigravity reads only
+  the first and last available index chunks and history excerpts, so it may
+  miss requests in the middle. For WSL, the session must be running and only the name
   comes back from Linux. Remote sessions, side chats and reviewers don't
   have this button. If a recent command or name change is still being
   confirmed, wait two seconds and try the wand again.
@@ -456,7 +462,9 @@ Meetings appear above the terminal in each participating session. The host windo
 
 Use **New tab** beside the CLI for that session’s tools. Git, files, folders, terminals and Chat stay with their session. Each window has its own panel width and selected tab. Browser pages open in separate browser windows. Shared workspace tabs, including Sessions, stay in the main window. **Move to workspace** moves a private tool there. Agents can use their own eligible tools but cannot access shared workspace pages or terminals in this mode.
 
-With the CLI focused, **Ctrl+T** opens the new-session dialog in the main window. **Close window** or **Ctrl+W** leaves the CLI running. Select the session in the sidebar to reopen it. **Close session** stops the CLI. Switching back to **Single document** returns sessions to the main window without restarting them. Quitting the app stops all sessions.
+In the session toolbar, the branch icon toggles **Git**, the globe brings the session’s browser page forward, and the speech bubble opens **Chat**.
+
+With the CLI focused, **Ctrl+T** opens the new-session dialog in the main window. Click the **X** in the title bar or press **Ctrl+W** with the CLI focused to close the window and leave the CLI running. Select the session in the sidebar to reopen it. **Close session** stops the CLI. Switching back to **Single document** returns sessions to the main window without restarting them. Quitting the app stops all sessions.
 
 Run `pnpm documents:check` for the isolated Electron check of both modes, window ownership and tool state.
 
@@ -1181,10 +1189,17 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
 - **WSL terminal** is the default shell in the Linux workspace or linked worktree. Choose **Windows PowerShell**
   for host commands. The launcher shows the Windows home folder where it starts. Your agent and Git panel stay
   in Linux, and the agent cannot control that Windows pane. A Windows project can still open a standalone WSL terminal.
-- **Workspace Folder** and file links open files within this folder. Linux names are case-sensitive. Previews are
-  limited to 2 MiB. **Copy file** works independently of preview for Windows-compatible files up to 50 MiB.
-  Use **Reload** to see changes. Links outside the workspace, symlinks, embedded file assets,
-  email previews, **Quote in prompt**, Windows file manager actions and external viewers are unavailable.
+- **Files** follows the workspace or linked worktree where the selected session started. Each File tab keeps
+  its original checkout. Linux names are case-sensitive. A visible preview checks for edits every two seconds.
+  A moved or deleted file loses its preview. If the connection drops, check the warning and choose **Reload**
+  to reconnect. **Refresh** reconnects the folder list. Background checks leave stopped distributions asleep.
+- **WSL previews** support files up to 2 MiB, including email (`.eml`), and local raster images up to 2 MiB
+  each in Markdown. Symlinks, paths outside the checkout and remote images are blocked. Use **Quote in prompt**
+  on selected code, text or Markdown **Source** in the session's docked viewer. See the [file viewer guide](docs/file-viewer-plan.md#wsl-files-on-windows).
+- **Reveal in Explorer** selects a file on the Windows WSL share, even above the preview limit. **Open with
+  default app** supports recognized documents up to 50 MiB. **Copy file** has the same size limit and also works
+  for unsupported formats. If the share is unavailable or the path cannot be used on Windows, use **Copy path**
+  to work with the file in Linux.
 - **Git** uses Linux Git for status, diffs, history, branches, staging, unstaging and commits, including selected
   files. [Click a diff line](docs/git-panel.md#giving-context-to-copilot) to include it with your next Copilot CLI
   question. Other WSL CLIs use **Add to prompt** beside the selected line. In any of these sessions you can use
@@ -1232,7 +1247,7 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
 
   A session in a worktree uses that folder for its CLI, its meetings and reviews, the files opened from its terminal
   and a Linux shell opened for it. The Git panel lists the worktree while a session runs in it and asks for a review
-  of its Git settings there. The Files tab still shows the workspace folder. Before each start, and before anything is
+  of its Git settings there. The Files tab follows the selected session. Before each start, and before anything is
   read from it, Linux confirms that the folder is still a worktree of the workspace's repository; a tab whose folder
   is no longer one does not start and says so. Configured reviewers automatically receive requested
   changes from the session's worktree. Configured reviewers work in private Linux checkouts.
@@ -1245,8 +1260,8 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   **When a worktree session closes** in Settings applies to a new worktree's creating session. Selecting an existing
   folder under **Start in** never grants that session permission to remove it. **Keep the worktree** skips cleanup.
   **Ask every time** previews eligible removals. **Remove the worktree when nothing is lost** can remove an unused,
-  clean checkout automatically. Closing the creator can reconnect to its distribution. If another tab, workspace
-  or terminal uses the folder, Desktop leaves it in place. After the last user closes, check it manually.
+  clean checkout automatically. Closing the creator can reconnect to its distribution. If another session, workspace,
+  terminal or File tab uses the folder, Desktop leaves it in place. Once those are closed, check it manually.
   Only close cleanup can also delete the original generated branch, and only at its starting commit when another
   branch contains it. WSL review and investigation sessions keep their worktrees on close.
 
@@ -1347,8 +1362,8 @@ Select **WSL · distribution** in the session header to see which controls are a
 Neither window width nor tab visibility changes which features the session supports.
 
 In the main window, the branch icon opens **Git**, the globe opens **Browser**, and **↻** restarts the session.
-You can also open the session in a separate window or close it. The separate window has **Show browser**,
-**Restart** and **Return to main window**. Both windows offer **Skills**. Choose a skill, confirm that
+You can also open the session in a separate window or close it. In the separate window, the globe brings the session’s browser page forward.
+You can also choose **Restart** or **Return to main window**. Both windows offer **Skills**. Choose a skill, confirm that
 the prompt is visible, add your request and press Enter when ready.
 
 **Chat** opens a private conversation with the reviewers configured for this workspace. Start a regular

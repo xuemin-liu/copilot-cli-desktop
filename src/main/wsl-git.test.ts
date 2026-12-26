@@ -67,7 +67,7 @@ test('the WSL host journals independent grouped creations and cleans only author
     profile, wsl, store: () => store, mode: () => mode, stopped: () => false, notify: message => assert.fail(message),
     hold: () => { assert.ok(!held); held = true; return () => { held = false } },
     distribution: async () => {}, confirm: (sender, detail) => confirm(sender, detail),
-    holders: (location, path) => worktreeHolders(location, path, [workspace], tabs, () => [], () => []),
+    holders: (location, path) => worktreeHolders(location, path, [workspace], tabs, () => [], () => undefined),
   })
   const client = wsl.forProfile(id)
   const view = await client.git(7, 'open', [id]) as GitProjectView

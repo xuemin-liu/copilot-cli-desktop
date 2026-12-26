@@ -41,8 +41,21 @@ type GitRequest = Extract<WslRequest, { op: 'git' }>
 /** A read that timed out on its own. The channel stays open and the next poll may simply ask again. */
 export class WslReadTimeout extends Error {}
 
-const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['desktop-current', 'prompt-status', 'packs', 'plugins', 'browse', 'profile-check', 'list', 'open', 'read', 'file-proof', 'clis', 'session-title', 'switch-read', 'worktrees', 'worktree-prepare', 'worktree-evidence', 'worktree-preview', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'workflow-pull-check', 'rule-worktree', 'workflow-read', 'workflow-observe', 'workflow-checkout'])
+const READ_OPS: ReadonlySet<WslRequest['op']> = new Set([
+  'desktop-current', 'prompt-status', 'packs', 'plugins', 'browse', 'profile-check',
+  'list', 'open', 'read', 'file-proof', 'file-worktree', 'file-asset', 'quote-source', 'reveal-size',
+  'clis', 'session-title', 'switch-read',
+  'worktrees', 'worktree-prepare', 'worktree-evidence', 'worktree-preview', 'session-worktrees',
+  'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'workflow-pull-check',
+  'rule-worktree', 'workflow-read', 'workflow-observe', 'workflow-checkout',
+])
 const READ_GIT = new Set(['status', 'diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'head-commit', 'branches', 'worktrees', 'rescan'])
+
+/** These reads must neither start a distribution nor extend an otherwise idle connection. */
+function passiveFileRead(request: WslRequest): boolean {
+  return request.op === 'file-worktree' || request.op === 'file-asset' || (request.op === 'read' && request.poll === true)
+}
+
 // Room for timed-out reads whose answers may still arrive. Past it, the channel is closed as before.
 const MAX_EXPIRED = 64
 
@@ -197,7 +210,7 @@ export class WslClient {
     return [...this.pending.values()].some(({ request }) => isWrite(request))
   }
 
-  /** Usage and quota only read the Linux account. After the PTY exits they need no checkout. */
+  /** Usage and quota need no checkout. Even passive file reads use it until the request finishes. */
   get inUse(): boolean {
     return this.liveSessions.size > 0 || this.discoveries.size > 0
       || [...this.pending.values()].some(({ request }) => request.op !== 'usage' && request.op !== 'quota')
@@ -528,7 +541,8 @@ export class WslClient {
 
   private armIdle(): void {
     if (this.liveSessions.size) return
-    if (!this.stopped && this.profileId !== 'reviewer' && this.profileId !== 'attachments' && !this.options.relay && !this.pending.size && !this.subscriptions.size && !this.discoveries.size) {
+    if (!this.stopped && this.profileId !== 'reviewer' && this.profileId !== 'attachments' && !this.options.relay
+      && !this.subscriptions.size && !this.discoveries.size && ![...this.pending.values()].some(pending => !passiveFileRead(pending.request))) {
       clearTimeout(this.idle)
       this.idle = setTimeout(() => this.close(), 30_000).unref()
     }
@@ -539,7 +553,8 @@ export class WslClient {
   async call<T extends WslRequest>(request: T, beforeSend?: () => void, authorizePublish?: () => Promise<boolean>): Promise<WslResponse<T>> {
     if (this.stopped) throw this.stopped
     if ((this.profileId === 'migration') !== (request.op === 'profile-check')) throw new Error('Invalid WSL profile check.')
-    if ((request.op === 'usage' || request.op === 'quota') && (!this.started || this.expired.size >= MAX_EXPIRED - 4)) throw this.disconnected()
+    const passive = passiveFileRead(request)
+    if ((passive || request.op === 'usage' || request.op === 'quota') && (!this.started || this.expired.size >= MAX_EXPIRED - 4)) throw this.disconnected()
     if (request.op === 'pull-publish' && !authorizePublish) throw new Error('Missing reviewer publication authorization.')
     if (request.op === 'worktree-cleanup' && !beforeSend) throw new Error('Missing worktree reservation.')
     const subscription = request.op === 'git' && request.args[0] === this.profileId
@@ -548,7 +563,7 @@ export class WslClient {
     try {
       await (this.connecting ??= this.start())
       // A concurrent open() can arm idle cleanup as shared startup resolves.
-      clearTimeout(this.idle)
+      if (!passive) clearTimeout(this.idle)
       if (this.stopped || !this.child) throw this.stopped ?? this.disconnected()
       // Reads that timed out may still be running in Linux, so they count against the limit until answered. The list of
       // session worktrees is not held back by it: it takes folders away from requests that are already waiting there.
@@ -565,7 +580,7 @@ export class WslClient {
         this.child!.stdin.write(frame)
       })
     } finally {
-      this.armIdle()
+      if (!passive) this.armIdle()
     }
   }
 

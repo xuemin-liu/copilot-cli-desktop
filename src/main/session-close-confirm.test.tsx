@@ -346,7 +346,7 @@ test('CloseSessionDialog renders modal semantics, pending state, and inline erro
   assert.match(errorHtml, /role="alert">Could not stop session</)
 })
 
-test('Sidebar and SessionWorkspace render focus-restoration markers and Shift+click tooltips', async () => {
+test('Sidebar, SessionWorkspace and SessionWindow render close controls and session headers', async () => {
   const tab = makeTab('tab-main', 'Main session')
   const side = makeTab('tab-side', 'Side chat', { sideChat: true, sideParentTabId: 'tab-main' })
   const noop = (): void => {}
@@ -480,11 +480,32 @@ test('Sidebar and SessionWorkspace render focus-restoration markers and Shift+cl
         onShowLog={noop}
       />,
     )
-    assert.match(multiDocMainHtml, />Close window</)
+    assert.doesNotMatch(multiDocMainHtml, /Close window|Return to main window/)
+    for (const html of [singleDocWindowHtml, multiDocMainHtml]) {
+      assert.match(html, /aria-label="Show browser"[^>]*><svg\b/)
+      assert.doesNotMatch(html, />Show browser</)
+    }
     assert.match(multiDocMainHtml, /data-close-session-id="tab-main"/)
     assert.match(multiDocMainHtml, /aria-label="Close session Main session"/)
     assert.match(multiDocMainHtml, /title="Close session \(Shift\+click to skip confirmation\)"/)
     assert.match(multiDocMainHtml, />Close session</)
+
+    // The terminal indicator stays beside session activity, even with Skills and Chat in the toolbar.
+    for (const multipleDocuments of [false, true]) {
+      const renderWindow = (extra: Partial<DesktopSessionTab>) => renderToStaticMarkup(
+        <SessionWindow tab={{ ...tab, cli: 'codex', ...extra }} multipleDocuments={multipleDocuments}
+          chatControl={<button>Chat</button>} error={null} onReturn={noop} onRestart={noop} onShowLog={noop} />,
+      )
+      for (const activity of [null, 'working'] as const) {
+        const html = renderWindow({ terminalAccess: 'allow-all', activity })
+        assert.match(html, /bundled-skills-toggle.*<button>Chat<\/button><span class="session-window-statuses">/)
+        assert.match(html, /<span class="session-window-statuses"><span [^>]*>Terminal on<\/span><span role="status"><span class="session-status">/)
+        assert.ok(html.includes('>' + (activity ? 'Working' : 'Unknown') + '</span></span></span>'))
+      }
+      assert.match(renderWindow({ terminalAccess: 'available' }), /aria-pressed="false"[^>]*>Allow terminal<\/button><span role="status">/)
+      assert.match(renderWindow({ terminalAccess: 'granted', terminalShellOnly: true }), /aria-pressed="true"[^>]*>Revoke terminal \(shell only\)<\/button><span role="status">/)
+      assert.match(renderWindow({}), /<span class="session-window-statuses"><span role="status">/)
+    }
 
     // Text that was held back from a session is shown over its terminal in a window of its own too.
     for (const multipleDocuments of [false, true]) {
@@ -508,6 +529,7 @@ test('Sidebar and SessionWorkspace render focus-restoration markers and Shift+cl
         onShowLog={noop}
       />,
     )
+    assert.doesNotMatch(multiDocSideHtml, /aria-label="Show browser"/)
     assert.match(multiDocSideHtml, /data-close-session-id="tab-side"/)
     assert.match(multiDocSideHtml, /aria-label="Close side chat Side chat"/)
     assert.match(multiDocSideHtml, /title="Close side chat — keep the main session running \(Shift\+click to skip confirmation\)"/)

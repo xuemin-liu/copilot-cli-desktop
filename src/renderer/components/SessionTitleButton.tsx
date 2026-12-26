@@ -10,8 +10,8 @@ export function SessionTitleButton({ tab, onError }: { tab: DesktopSessionTab; o
   const label = pending ? 'Naming session…' : 'Rename from chat history'
   const detail = disabled ? 'Start the session to name it from chat history'
     : tab.wslDistro || tab.cli === 'codex' || tab.cli === 'antigravity'
-      ? 'Use up to three words from the first task in this chat'
-      : 'Use the session model for up to three words (may use quota)'
+      ? 'Choose the main task locally and use up to three words'
+      : 'Ask the session model to rank tasks from chat history and name the main one (may use quota)'
   return <button type="button" className="icon-button session-title-button"
     disabled={pending || Boolean(disabled)} aria-busy={pending} aria-label={label} title={label + ' — ' + detail}
     onClick={() => {

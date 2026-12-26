@@ -46,6 +46,7 @@ if (!process.versions.electron) {
     await writeFile(join(workspace, 'a.txt'), 'dialog fixture\n')
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     const profile = createWorkspaceProfile(workspace)
+    profile.tabs = [{ title: profile.name, lastSessionId: null }]
     await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id,
       closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
     await import('../dist/src/main/main.js')
