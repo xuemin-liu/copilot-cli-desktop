@@ -52,7 +52,7 @@ import { checkDistribution, distributionRunning, listWslDistributions } from './
 import { wslCheckerContext, wslSource, WorkflowSourceError, type OpenSource } from './wsl-workflow-source.js'
 import { LinuxReviewJobs } from './wsl-workflow-reviews.js'
 import { isRuleInvestigation } from './workflow-types.js'
-import { isWslShare, localFolder, workspaceLabel, wslKey, wslKeyRoot, type WslLocation } from './wsl-location.js'
+import { isWslShare, localFolder, readWslLocation, workspaceLabel, wslKey, wslKeyRoot, type WslLocation } from './wsl-location.js'
 import { TieredReviews } from './tiered-review.js'
 import { openTieredReviewStorage, prepareTieredInput, reviewDiffLocations, readTieredRevision, sameTieredRevision } from './tiered-review-input.js'
 import { tieredProvider } from './tiered-review-provider.js'
@@ -213,6 +213,8 @@ import type { GitDiffView, GitRepoStatusView } from './git-types.js'
 import { configureWindowsProcessWatchdogReporter } from './windows-process-watchdog.js'
 import { describeProcessExit, observeProcessFailures, ReloadBudget } from './process-diagnostics.js'
 import { fanOutReadiness } from './fan-out-readiness.js'
+import { runWslFanOut } from './wsl-fan-out.js'
+import type { WslFanOutPaste, WslFanOutRequest } from './types.js'
 import { PERMISSION_PRESET_INFO, assertPermissionPresetSupported, buildPermissionArgs, isPermissionPreset, permissionCompatibilityWarning, type PermissionCapabilities, type PermissionPreset } from './permission-presets.js'
 import { describeSessionPermission, type SessionPermissionMode } from './permission-modes.js'
 import {
@@ -4681,6 +4683,66 @@ const FAN_OUT_MAX = 5
 /** How long one fan-out session gets to report where it runs before the fan-out stops (tests shorten it). */
 const FAN_OUT_WAIT_MS = Number(process.env.DESKTOP_FAN_OUT_WAIT_MS) > 0 ? Number(process.env.DESKTOP_FAN_OUT_WAIT_MS) : 90_000
 let fanOutRunning = false
+let activeWslFanOut: { runId: string; stopped: boolean } | null = null
+const wslFanOutPastes = new WeakMap<PtySession, string>()
+
+async function fanOutWslSessions(event: IpcMainInvokeEvent, profile: WorkspaceProfile, label: string, count: number, request: WslFanOutRequest) {
+  const target = readWslLocation(request?.target)
+  if (!target || !profile.wsl || target.name !== profile.wsl.name || wslKey(target) !== wslKey(profile.wsl) || !isForkSessionId(request.runId)) {
+    throw new Error('This WSL workspace changed. Open Fan out again.')
+  }
+  assertMainWindowSender(event)
+  assertSavedTabCapacity(profile.id, count)
+  const run = { runId: request.runId, stopped: false }
+  const group = randomUUID()
+  const release = holdStartingWorkspace(profile.id)
+  activeWslFanOut = run
+  pendingSessionCreations++
+  const check = () => {
+    if (run.stopped) throw new Error('Stopped at your request.')
+    assertMainWindowSender(event)
+    if (shuttingDown()) throw new Error('The app is shutting down or updating.')
+    const current = desktopConfig.profiles.find(item => item.id === profile.id)?.wsl
+    if (!current || current.name !== target.name || wslKey(current) !== wslKey(target)) throw new Error('The WSL workspace changed.')
+  }
+  try {
+    check()
+    const base = await wsl.forProfile(profile.id).call({ op: 'fan-out-base', session: {
+      cli: 'copilot', title: null, id: null, resumeMode: 'new', preset: profile.permissionPreset, launch: { ...profile.launch, worktree: false },
+    } })
+    return await runWslFanOut(base, label, count, {
+      check,
+      inspect: name => wsl.forProfile(profile.id).call({ op: 'fan-out-inspect', name }),
+      async launch(index, name, start, made) {
+        const title = `${profile.name.slice(0, 100)} ${index}/${count}`
+        let created: { id: string; session: PtySession } | undefined
+        await wslWorktreeSession(profile, title, { purpose: 'session', name, start }, {
+          check, derive: current => current, made,
+          options: worktree => {
+            if (worktree.branch !== name) throw new Error('The new worktree changed branches.')
+            return { wslFanOut: true }
+          },
+          onCreated(id, session) {
+            created = { id, session }
+            wslFanOutPastes.set(session, run.runId)
+            tabsState = { ...tabsState, tabs: tabsState.tabs.map(tab => tab.id === id
+              ? { ...tab, fanOutLabel: label, fanOutGroupId: group } : tab) }
+          },
+        })
+        // Registration precedes PTY startup and can be rolled back. Never target a replacement process.
+        if (!created || managedTabs.get(created.id)?.session !== created.session || !created.session.acceptsInput
+          || !tabsState.tabs.some(tab => tab.id === created?.id && tab.status !== 'crashed' && tab.status !== 'completed')) {
+          throw new Error(`Session ${index} ended during launch. Its worktree was kept.`)
+        }
+        return created.id
+      },
+    })
+  } finally {
+    activeWslFanOut = null
+    pendingSessionCreations--
+    release()
+  }
+}
 
 /**
  * Start the same task in several fresh sessions, each in its own worktree, one after another: the next one starts only
@@ -4690,14 +4752,18 @@ let fanOutRunning = false
  * ready, and the person presses Enter in each.
  */
 const pendingFanOutPastes = new WeakSet<PtySession>()
-async function fanOutSessions(profile: WorkspaceProfile, label: string, count: number): Promise<FanOutResult> {
-  if (profile.wsl) throw new Error('Fan out requires a local workspace.')
+async function fanOutSessions(event: IpcMainInvokeEvent, profile: WorkspaceProfile, label: string, count: number, request?: WslFanOutRequest): Promise<FanOutResult> {
   if (fanOutRunning) throw new Error('A fan-out is already starting sessions; wait for it to finish')
   if (!Number.isInteger(count) || count < 2 || count > FAN_OUT_MAX) throw new Error(`Fan out into 2 to ${FAN_OUT_MAX} sessions`)
   const availableSlots = fanOutAvailableSlots(tabsState, desktopConfig.maxSessionTabs)
   if (availableSlots < count) throw new Error(`Only ${availableSlots} more session tabs can be open`)
-  if (!copilotCapabilities.supportedOptions.includes('--worktree')) throw new Error('This Copilot CLI version does not support worktrees, which a fan-out needs; update it from Settings')
+  if (!!profile.wsl !== !!request) throw new Error('Workspace changed. Open Fan out again.')
+  if (!profile.wsl && !copilotCapabilities.supportedOptions.includes('--worktree')) throw new Error('This Copilot CLI version does not support worktrees, which a fan-out needs; update it from Settings')
   fanOutRunning = true
+  if (request) {
+    try { return await fanOutWslSessions(event, profile, label, count, request) }
+    finally { fanOutRunning = false }
+  }
   const tabIds: string[] = []
   const comparisonGroup=randomUUID()
   let stopped: string | null = null
@@ -5293,6 +5359,7 @@ type SessionTabOptions = NonNullable<Parameters<typeof startSessionTab>[6]>
 /** `where`: an existing worktree's `path`, or the `name` and `start` commit of a new one. */
 async function wslWorktreeSession(source: WorkspaceProfile, title: string | null,
   where: { path: string } | { purpose: WorktreePurpose; name?: string; start?: string }, starter: {
+  made?(path: string): void
   /** Throws when whoever asked may not start this any more. */
   check(): void
   /** The settings this session uses, made again from the project's settings each time those are read. */
@@ -5335,7 +5402,7 @@ async function wslWorktreeSession(source: WorkspaceProfile, title: string | null
     }
     const name = where.name ?? worktreeNameFor(title ?? source.name)
     return await linuxWorktrees.create(source.id, target, name, where.start, desktopConfig.worktreeTimeoutMinutes,
-      where.purpose, () => { ready(); starter.check() }, launch)
+      where.purpose, () => { ready(); starter.check() }, launch, starter.made)
   } finally {
     pendingSessionCreations--
     release()
@@ -5411,7 +5478,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
   broadcastState()
   refreshMenus()
   wireSessionEvents(id, session)
-  openDocument(id, !rule)
+  openDocument(id, !rule && (!onCreated || !!checkSwitch))
   try {
     await queueTabTransition(id, async () => {
       if (shuttingDown()) throw new Error('The app is shutting down or updating.')
@@ -5462,6 +5529,7 @@ async function startSessionTab(
     wslWorktree?: SessionWorktreeInfo
     /** Only the session which created the checkout can trigger its close policy. */
     wslWorktreeOwner?: string
+    wslFanOut?: true
     /** WSL only: with `sideChat`, the conversation `forkWslSideChat` prepared. */
     wslSide?: WslSideStart
     wslFiles?: WslLaunchFiles
@@ -5482,8 +5550,10 @@ async function startSessionTab(
   if (!sideOptions.reviewer && !connectSessionId) assertSavedTabCapacity(profile.id)
   if (profile.wsl) {
     const side = sideOptions.wslSide
-    if (!!sideOptions.sideChat !== !!side || (side && (sideOptions.checkSwitch || sideOptions.ruleLaunch || sideOptions.wslFiles)) || sideOptions.scheduledSpawn || sideOptions.authorizeAutomatic || sideOptions.reviewer ||
-      sideOptions.worktreePath || connectSessionId || attachmentPaths.length || (onCreated && !sideOptions.checkSwitch && !sideOptions.ruleLaunch) || sessionPermissionModeOverride) {
+    if (!!sideOptions.sideChat !== !!side || (side && (sideOptions.checkSwitch || sideOptions.ruleLaunch || sideOptions.wslFiles || sideOptions.wslFanOut))
+      || sideOptions.scheduledSpawn || sideOptions.authorizeAutomatic || sideOptions.reviewer
+      || sideOptions.worktreePath || connectSessionId || attachmentPaths.length || sessionPermissionModeOverride
+      || (onCreated && !sideOptions.checkSwitch && !sideOptions.ruleLaunch && !(sideOptions.wslFanOut && sideOptions.wslWorktree))) {
       throw new Error('This session action is unavailable in a WSL workspace.')
     }
     if (shuttingDown()) throw new Error('The app is shutting down or updating.')
@@ -7423,13 +7493,15 @@ const scheduledTabs = new WeakMap<PtySession, string>()
 // Check before preparation and again immediately before creating a persistent tab.
 class SessionCapacityError extends Error {}
 
-function assertSavedTabCapacity(profileId: string): void {
+function assertSavedTabCapacity(profileId: string, count = 1): void {
   const profile = desktopConfig.profiles.find(p => p.id === profileId)
   if (!profile) return
   const pending = coldCatalogTabs(profile).length
   if (!pending) return
   const live = tabsState.tabs.filter(tab => tab.workspaceProfileId === profileId && !tab.remote && !tab.reviewer && !tab.tempReviewer)
-  if (pending + live.length >= MAX_MAX_SESSION_TABS) {
+  if (pending + live.length + count > MAX_MAX_SESSION_TABS) {
+    const remaining = Math.max(0, MAX_MAX_SESSION_TABS - pending - live.length)
+    if (count > 1) throw new SessionCapacityError(`This workspace has room for ${remaining} more saved tab${remaining === 1 ? '' : 's'}.`)
     throw new SessionCapacityError(`This workspace already has ${MAX_MAX_SESSION_TABS} saved tabs. Close a tab in this workspace before opening another.`)
   }
 }
@@ -18576,14 +18648,34 @@ ipcMain.handle('desktop:create-tab-with-attachments', (event, title: unknown, op
   assertTrustedIpcSender(event)
   return createSessionWithAttachments(newSessionTitle(title), newSessionOptions(options))
 })
-ipcMain.handle('desktop:fan-out', (event, profileId: unknown, label: unknown, count: unknown) => {
+ipcMain.handle('desktop:fan-out', (event, profileId: unknown, label: unknown, count: unknown, request?: WslFanOutRequest) => {
   assertTrustedIpcSender(event)
   if (typeof profileId !== 'string') throw new Error('Invalid workspace profile')
   const profile = desktopConfig.profiles.find((candidate) => candidate.id === profileId)
   if (!profile) throw new Error('The selected workspace profile no longer exists')
   if (typeof label !== 'string' || label.trim().length === 0 || label.length > 120) throw new Error('Invalid fan-out label')
   if (typeof count !== 'number') throw new Error('Invalid session count')
-  return fanOutSessions(profile, label.trim(), count)
+  return fanOutSessions(event, profile, label.trim(), count, request)
+})
+ipcMain.handle('desktop:stop-wsl-fan-out', (event, runId: unknown) => {
+  assertMainWindowSender(event)
+  if (activeWslFanOut && activeWslFanOut.runId === runId) activeWslFanOut.stopped = true
+})
+ipcMain.handle('desktop:paste-wsl-fan-out', (event, runId: unknown, tabId: unknown, prompt: unknown): WslFanOutPaste => {
+  assertMainWindowSender(event)
+  if (!isSessionTabId(tabId) || typeof runId !== 'string' || typeof prompt !== 'string' || !prompt.trim() || prompt.length > 4000) return 'skipped'
+  const session = managedTabs.get(tabId)?.session
+  if (!session || !session.acceptsInput || session.status === 'crashed' || session.status === 'completed') return 'gone'
+  if (wslFanOutPastes.get(session) !== runId) return 'skipped'
+  if (!multipleDocuments && sessionWindows.has(tabId)) return 'elsewhere'
+  if (multipleDocuments && !sessionWindows.has(tabId)) return 'gone'
+  if (quoteTrust.get(session)?.blocked()) return 'waiting'
+  if (heldInput.has(tabId) || !promptDrafts.get(tabId)?.empty) return 'skipped'
+  // The current composer also recognizes narrow Copilot prompts. Never trust a footer in scrollback.
+  if (!wslPromptReady(tabId, session, 'paste')) return 'waiting'
+  wslFanOutPastes.delete(session)
+  writePromptPaste(tabId, session, taskPasteSequence(prompt))
+  return 'pasted'
 })
 ipcMain.handle('desktop:activate-tab', (event, tabId: unknown) => {
   assertTrustedIpcSender(event)
@@ -18977,6 +19069,10 @@ function notePromptInput(tabId: string, input: string, dialogShown = sessionDial
   const line = track ? prompt.manualLine(input) : undefined
   const cancelSubmission = prompt.empty && (input === '\x1b' || input === '\x03')
   const submission = prompt.note(input, Date.now(), dialogShown)
+  // A developer may already have typed, cleared or sent a draft while the next checkout was starting.
+  if (session && wslFanOutPastes.has(session) && (!prompt.empty || submission)) {
+    wslFanOutPastes.delete(session)
+  }
   // Cursor movement and history recall can make the text unknowable without
   // making the Enter any less real. Only the log can confirm these submissions.
   const manual = track && input.endsWith('\r') && !input.endsWith('\x1b\r') && !emptyEnter && !panelKey
@@ -19057,7 +19153,19 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
   const noteInput = (input: string, dialogShown = false) => notePromptInput(tabId, input, dialogShown)
   if (session) {
     transferGrants.get(session)?.trust?.noteInput(data)
-    quoteTrust.get(session)?.noteInput(data)
+    const trust = quoteTrust.get(session)
+    // Check before noteInput: a selection restarts the tracker's settle period. A trust-menu key
+    // belongs to neither the prompt draft nor the Linux message log. A real composer wins
+    // even if text above it happens to mention folder trust.
+    const selectingTrust = wslFanOutPastes.has(session) && trust?.blocked() && !session.copilotInputFrame
+      && /^(?:[1-9yYnN]|\r|\x1b(?:\[|O)[AB])+$/.test(data)
+    // Copilot accepts either Yes option by number alone, without a following Enter.
+    if (selectingTrust && (data === '1' || data === '2')) trust?.noteSelection()
+    else trust?.noteInput(data)
+    if (selectingTrust) {
+      session.write(data, 'folder-trust')
+      return { gitCursorContextAttached: false }
+    }
   }
   const draft = data === '\r' && tab && session && typeof gitCursorContext === 'string' && gitCursorContext.trim() && gitCursorContext.length <= 8_000
     ? gitCursorDraft(tab, session) : undefined

@@ -32,7 +32,7 @@ import { createContinuation, verifyContinuation } from './switch-destination.js'
 import { linuxLaunchPid, switchHistory } from './switch-history.js'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { isForkSessionId } from './copilot-rpc.js'
-import { linuxWorktrees, sessionWorktreeCheck } from './wsl-linux-worktree.js'
+import { inspectLinuxAttempt, linuxFanOutBase, linuxWorktrees, sessionWorktreeCheck } from './wsl-linux-worktree.js'
 import { createPreparedWorktree, inspectAttempt, prepareLinuxWorktree, previewLinuxCleanup, removeLinuxWorktree } from './wsl-linux-cleanup.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { rulePreflight } from './wsl-rule-preflight.js'
@@ -468,6 +468,15 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
         if (workflows) command.workflows = workflows
       }
       return command
+    }
+    case 'fan-out-base':
+    case 'fan-out-inspect': {
+      const runtime = await gitRuntime()
+      const git = runtime && { supported: runtime.executable.supported, runner: runtime.runner }
+      if (request.op === 'fan-out-inspect') return inspectLinuxAttempt(root, request.name, git, trustStore)
+      const base = await linuxFanOutBase(root, git, trustStore)
+      await linuxSession(root, request.session)
+      return base
     }
     case 'worktree-prepare':
     case 'worktree-evidence':

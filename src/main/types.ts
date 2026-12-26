@@ -354,8 +354,24 @@ export interface SessionWorktreeInfo {
   branch: string | null
 }
 
+export interface WslFanOutRequest {
+  runId: string
+  target: import('./wsl-location.js').WslLocation
+}
+
+export type WslFanOutPaste = 'waiting' | 'pasted' | 'gone' | 'elsewhere' | 'skipped'
+
+export interface WslFanOutAttempt {
+  branch: string
+  path: string
+  status: 'started' | 'created' | 'not-created' | 'uncertain'
+  tabId?: string
+  detail?: string
+}
+
 /** What a fan-out did: how many sessions it started, and why it stopped early when it did. */
 export interface FanOutResult {
+  wsl?: { head: string; attempts: WslFanOutAttempt[] }
   tabIds: string[]
   requested: number
   /** Why fewer sessions than requested were started, if so. */

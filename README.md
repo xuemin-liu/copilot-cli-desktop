@@ -66,7 +66,8 @@ handle, only input/output/resize events.
 - **Fan out** (⫶ in the sidebar): start the same task in two to five fresh sessions, each in
   its own Git worktree, one after another. The task is pasted into each prompt box and
   nothing is sent until you press Enter in each session; the sessions share a label in the
-  sidebar, and the Git panel's worktree list lets you compare and keep one.
+  sidebar. Compare them in the Git panel using the worktree list for local projects or
+  the repository switcher for [WSL workspaces](#wsl-workspaces).
 - A standard collapsible AI-tool sidebar with workspace/session search,
   grouped or flat session views, manual/last-activity ordering, named recent
   workspace profiles, manual session naming, attachment-aware session
@@ -464,7 +465,7 @@ Use **New tab** beside the CLI for that session’s tools. Git, files, folders, 
 
 In the session toolbar, the branch icon toggles **Git**, the globe brings the session’s browser page forward, and the speech bubble opens **Chat**.
 
-With the CLI focused, **Ctrl+T** opens the new-session dialog in the main window. Click the **X** in the title bar or press **Ctrl+W** with the CLI focused to close the window and leave the CLI running. Select the session in the sidebar to reopen it. **Close session** stops the CLI. Switching back to **Single document** returns sessions to the main window without restarting them. Quitting the app stops all sessions.
+With the CLI focused, **Ctrl+T** opens the new-session dialog in the main window. Click the **X** in the title bar or press **Ctrl+W** with the CLI focused to close the window and leave the CLI running. Select the session in the sidebar to reopen it. **×** (Close session) in the session toolbar stops the CLI. Switching back to **Single document** returns sessions to the main window without restarting them. Quitting the app stops all sessions.
 
 Run `pnpm documents:check` for the isolated Electron check of both modes, window ownership and tool state.
 
@@ -1306,7 +1307,29 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   Wait for Git to finish. Back up any files and commits before attempting repairs. If the checkout is complete,
   open it with **New session → Start in** and inspect `git status --ignored`. Desktop never adopts an uncertain
   attempt for cleanup, unlocks it or forces deletion. Once all traces are gone, **Check again** clears the entry.
-  A large repository may need a longer **Worktree timeout (minutes)** in Settings.
+  Submodules are unsupported. For large repositories, adjust **Worktree timeout (minutes)** in Settings.
+- **Fan out into sessions.** Open the repository root or a linked checkout in WSL. In the sidebar's **More
+  workspace actions** menu, choose **Fan out into sessions**. Preview the task, choose two to five Copilot
+  sessions and check the distribution and folder. Desktop needs that many free tabs, Linux Copilot and Linux Git.
+  Review Git settings in the Git panel if prompted. No remote is required. Every attempt branches from the
+  workspace's starting commit. Uncommitted files stay in the original folder.
+
+  Check each folder trust prompt yourself. If a number key dismisses the menu, wait for the task to appear
+  before pressing Enter. If you control and trust all checkouts under `<repository>.worktrees`,
+  you can choose to trust that parent in Linux Copilot. Desktop waits up to two minutes for an empty, ready prompt
+  after launch. It never presses Enter. For a missed paste, use **Copy task** and check the draft before pasting.
+  Submit each attempt separately.
+
+  **Stop** prevents further attempts and allows an in-flight Git operation or session launch to finish.
+  The report lists branches and paths, including checkouts left behind if launch fails. The shared sidebar label
+  lasts until restart. Compare running tabs in the Git panel's repository switcher or compare committed
+  changes with `git diff <branch-a> <branch-b>`.
+
+  **Cleanup.** Each new fan-out session follows **When a worktree session closes** independently. Choose
+  **Keep the worktree** before closing tabs if you want to inspect clean attempts later. A checkout with
+  changes or unique commits stays in place. If no session started, inspect the reported folder under
+  **Git → Branches**. Use **Check again** for an interrupted attempt or **Preview cleanup** for a verified
+  checkout. To continue in a retained checkout, choose **New session → Start in**.
 - **Automation** in WSL projects supports [rules for issue delivery, CI investigations and pull request reviews](docs/workflow-automations.md).
   They need Linux `gh`, signed in, and post as that account. Automatic tasks, PR follow-ups, PR automation
   started from chat, project schedules and manual PR review tiers are unavailable. Use **Skills → review-meeting**, **review-and-fix-pr** or **deliver-pr**

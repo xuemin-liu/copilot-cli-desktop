@@ -1,4 +1,5 @@
 // Opt in with a registered distribution name: node scripts/wsl-worktree-session-check.mjs Ubuntu
+// Pass --fan-out as the second argument to exercise the sidebar and two new worktree tabs instead.
 // Runs the built app against real WSL and the Linux Copilot CLI found there, with a disposable Linux home and project.
 // It proves that a new session started in an existing Linux worktree is a tab of the same WSL workspace: the session,
 // its files, its Git panel entry, its owned shell and its restored tab all use the worktree, and no workspace is added.
@@ -59,6 +60,19 @@ function fixture() {
     throw error
   }
   if (action === 'processes') return process.stdout.write(JSON.stringify(running()))
+  if (action === 'edit-attempt' || action === 'inspect-attempt') {
+    if (!/^desktop-attempt-[12]-[a-f0-9]{6}$/.test(extra)) throw Error('Unexpected fan-out name.')
+    const folder = root + '.worktrees/' + extra
+    const draft = folder + '/draft.txt'
+    const present = fs.existsSync(folder)
+    if (present && fs.realpathSync(folder) !== folder) throw Error('Unexpected attempt folder.')
+    if (action === 'edit-attempt') return fs.writeFileSync(draft, 'keep this draft', { flag: 'wx' })
+    return process.stdout.write(JSON.stringify({
+      present, registered: git(root, 'worktree', 'list', '--porcelain').split('\n').includes('worktree ' + folder),
+      branch: git(root, 'branch', '--list', extra, '--format=%(refname:short)').trim() === extra,
+      draft: fs.existsSync(draft) ? fs.readFileSync(draft, 'utf8') : null,
+    }))
+  }
   if (action === 'edit') return fs.writeFileSync(feature + '/note.txt', 'edited in Linux\n')
   if (action === 'move') return fs.renameSync(feature + '/note.txt', feature + '/moved.txt')
   if (action === 'change-mail') return fs.appendFileSync(feature + '/mail.eml', 'edited')
@@ -110,7 +124,7 @@ if (!process.versions.electron) {
   const electron = (await import('electron')).default
   const base = linux('create', process.env.WSL_CHECK_COPILOT ?? '')
   try {
-    for (const step of ['open', 'restore']) {
+    for (const step of phase === '--fan-out' ? ['fan-out'] : ['open', 'restore']) {
       if (step === 'restore') {
         // A session's own tools belong to its own window: the second start uses one window per session.
         const file = join(directory, 'userdata', 'desktop.json')
@@ -126,7 +140,8 @@ if (!process.versions.electron) {
       finally { clearTimeout(timer) }
       await until(() => JSON.parse(linux('processes', base)).length === 0, 'Linux sessions and helpers to stop', 30_000)
     }
-    console.log('PASS: a WSL worktree session is a tab of the workspace it was started from in ' + name + ' (session, files, Git panel, branch, shell, restore)')
+    console.log(phase === '--fan-out' ? 'PASS: WSL sidebar fan-out in ' + name
+      : 'PASS: a WSL worktree session is a tab of the workspace it was started from in ' + name + ' (session, files, Git panel, branch, shell, restore)')
   } finally { linux('cleanup', base) }
 } else {
   const { app, BrowserWindow, dialog, shell } = await import('electron')
@@ -172,7 +187,7 @@ if (!process.versions.electron) {
   await mkdir(process.env.COPILOT_HOME, { recursive: true })
   const root = temporary + '/repo', feature = temporary + '/repo.worktrees/feature', other = temporary + '/repo.worktrees/other'
   const { DEFAULT_DESKTOP_CONFIG, writeDesktopConfig, createWorkspaceProfile } = await import('../dist/src/main/desktop-config.js')
-  if (phase === 'open') await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
+  if (phase !== 'restore') await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
     profiles: [{ ...createWorkspaceProfile({ ...distro, root }), manualSessionStart: true }],
     worktreeCleanup: 'safe', closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
   dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
@@ -215,6 +230,53 @@ if (!process.versions.electron) {
     const id = profile.id
     assert.deepEqual(profile.wsl, { ...distro, root })
     const workspaces = async () => (await state()).profiles.map(p => ({ id: p.id, root: p.wsl?.root ?? p.path }))
+
+    if (phase === 'fan-out') {
+      await click('[aria-label="More workspace actions"]')
+      await element('.sidebar-more-menu')
+      await ui(`[...document.querySelectorAll('.sidebar-more-menu [role="menuitem"]')].find(item => item.textContent.includes('Fan out into sessions')).click()`)
+      await element('#fan-out-count')
+      await set('#fan-out-count', '2')
+      await set('#input-dialog-value', 'Compare the two implementations')
+      assert.match(await ui('document.querySelector(".input-dialog").innerText'), /Preview for 2 sessions/)
+      await delay(500) // Let the native window paint the dialog before capturing it.
+      await capture('fan-out-dialog')
+      await click('.input-dialog-actions button[type=submit]:enabled')
+      const report = await until(() => ui('document.querySelector(".wsl-fan-out-report, .input-dialog-error")?.innerText'), 'fan-out report', 120_000)
+      console.log(report)
+      assert.match(report, /Started 2 of 2 sessions/)
+      const tabs = (await state()).tabs
+      assert.equal(tabs.length, 2)
+      assert.equal(new Set(tabs.map(t => t.wslWorktree.path)).size, 2)
+      assert.ok(tabs.every(t => t.wslWorktreeOwner))
+      assert.equal(new Set(tabs.map(t => t.wslWorktreeOwner)).size, 2)
+      assert.ok(tabs[0].fanOutGroupId)
+      for (const tab of tabs) {
+        assert.equal(tab.fanOutGroupId, tabs[0].fanOutGroupId)
+        assert.equal(tab.workspaceProfileId, id)
+        assert.equal(tab.wslDistro, name)
+        assert.equal(tab.wslWorktree.branch, tab.wslWorktree.name)
+        assert.ok(report.includes(tab.wslWorktree.path))
+        await until(() => clis(tab.wslWorktree.path).length, 'Linux CLI in ' + tab.wslWorktree.path, 60_000)
+      }
+      assert.deepEqual(await workspaces(), [{ id, root }])
+      await capture('fan-out-results')
+      const [edited, clean] = tabs
+      const inspect = tab => JSON.parse(linux('inspect-attempt', temporary, tab.wslWorktree.name))
+      linux('edit-attempt', temporary, edited.wslWorktree.name)
+      assert.deepEqual(inspect(clean), { present: true, registered: true, branch: true, draft: null })
+      // Closing the changed attempt first also checks that its refusal cannot block the next cleanup.
+      await ipc('closeTab', edited.id)
+      await ipc('closeTab', clean.id)
+      await until(() => {
+        const after = inspect(clean)
+        return !after.present && !after.registered && !after.branch
+      }, 'removal of only the clean fan-out attempt', 60_000)
+      assert.deepEqual(inspect(edited), { present: true, registered: true, branch: true, draft: 'keep this draft' })
+      console.log('Verified independent fan-out cleanup, including the retained draft, checkout and branch')
+      app.quit()
+      return
+    }
 
     if (phase === 'open') {
       assert.deepEqual(await workspaces(), [{ id, root }])

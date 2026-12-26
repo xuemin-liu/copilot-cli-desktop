@@ -1,5 +1,5 @@
 // Runs only under Linux Node inside the chosen distribution.
-import { realpath, stat } from 'node:fs/promises'
+import { lstat, realpath, stat } from 'node:fs/promises'
 import { posix } from 'node:path'
 import { enclosingRepository, listLinkedWorktrees, projectRepository, resolveProjectWorktree, type SessionWorktree } from './git-discovery.js'
 import type { GitRunner } from './git-runner.js'
@@ -30,23 +30,9 @@ export interface LinuxWorktreeChecks {
   confirmable?: (root: string) => Promise<boolean>
 }
 
-/**
- * Makes the worktree for a session in a WSL workspace: `<main checkout>.worktrees/<name>` on a new branch `<name>` from
- * `HEAD` or the commit `start`, as the host does for a local project. A session of the workspace then runs in that folder, so every WSL
- * tool keeps working on one fixed root.
- */
-export async function createLinuxWorktree(root: string, request: { name: unknown; timeoutMinutes: unknown; start?: unknown }, git: LinuxWorktreeGit | null,
-  trust: Pick<GitTrustStore, 'isTrusted' | 'areIncludesApproved'>, checks: LinuxWorktreeChecks = {}): Promise<{ path: string }> {
-  const { name, target, start, runner } = await linuxWorktreeTarget(root, request, git, trust, checks)
-  const { timeoutMinutes } = request
-  return addLinuxWorktree(root, { name, target, timeoutMinutes, start }, runner, checks)
-}
+type WorktreeTrust = Pick<GitTrustStore, 'isTrusted' | 'areIncludesApproved'>
 
-export async function linuxWorktreeTarget(root: string, request: { name: unknown; start?: unknown }, git: LinuxWorktreeGit | null,
-  trust: Pick<GitTrustStore, 'isTrusted' | 'areIncludesApproved'>, checks: LinuxWorktreeChecks = {}) {
-  const { name, start } = request
-  if (typeof name !== 'string' || !DESKTOP_WORKTREE_NAME.test(name)) throw new Error('Invalid session worktree name.')
-  if (start !== undefined && !fullCommit(start)) throw new Error('Invalid session worktree commit.')
+async function worktreeProject(root: string, git: LinuxWorktreeGit | null, trust: WorktreeTrust, checks: LinuxWorktreeChecks) {
   if (!git) throw new Error('Install Git in this WSL distribution to start a worktree session.')
   if (!git.supported) throw new Error('Update Git in this WSL distribution to start a worktree session.')
   // The workspace has to be the repository itself. Approvals and the Git panel only reach inside the workspace folder, so a
@@ -58,9 +44,60 @@ export async function linuxWorktreeTarget(root: string, request: { name: unknown
   // A checkout runs the repository's filters. Settings a person has not reviewed must not run through this either.
   const scan = await (checks.scan ?? (folder => scanRepoConfig(git.runner as GitRunner, folder, undefined, trust)))(root)
   if (scan.includes === 'held' || (scan.items.length && !await trust.isTrusted(root, scan.hash))) throw new Error(WSL_WORKTREE_TRUST_REQUIRED)
-  const target = posix.join(await linuxMainCheckout(root, git, checks.confirmable) + '.worktrees', name)
+  return { main: await linuxMainCheckout(root, git, checks.confirmable), runner: git.runner }
+}
+
+/** Pin the workspace's own HEAD, even when the workspace is a linked checkout with no remote. */
+export async function linuxFanOutBase(root: string, git: LinuxWorktreeGit | null, trust: WorktreeTrust) {
+  const { main, runner } = await worktreeProject(root, git, trust, {})
+  const run = sessionWorktreeGit(options => runner.run(options))
+  const head = (await run({ cwd: root, kind: 'read', args: ['rev-parse', '--verify', 'HEAD^{commit}'] })
+    .catch(() => { throw new Error('Cannot read HEAD. Fan out needs a repository with at least one commit.') })).stdout.toString().trim()
+  if (!fullCommit(head)) throw new Error('Cannot read the starting commit for fan out.')
+  return { main, head }
+}
+
+/** Probe both before add and after a failed write. A failed add can leave just a branch. */
+export async function inspectLinuxAttempt(root: string, name: string, git: LinuxWorktreeGit | null, trust: WorktreeTrust) {
+  if (typeof name !== 'string' || !DESKTOP_WORKTREE_NAME.test(name)) throw new Error('Invalid session worktree name.')
+  const { main, runner } = await worktreeProject(root, git, trust, {})
+  const path = posix.join(main + '.worktrees', name)
+  const read = async (...args: string[]) => {
+    const result = await sessionWorktreeGit(options => runner.run(options))({ cwd: root, kind: 'read', args })
+    return result.stdout.toString().split('\n')
+  }
+  const ref = 'refs/heads/' + name
+  const branch = (await read('for-each-ref', '--format=%(refname)', ref)).includes(ref)
+  const folder = await lstat(path).then(() => true, error => {
+    if (error.code === 'ENOENT') return false
+    throw error
+  })
+  const entries = await read('worktree', 'list', '--porcelain')
+  const registered = entries.includes('worktree ' + path) || entries.includes('branch ' + ref)
+  return { path, branch, folder, registered }
+}
+
+/**
+ * Makes the worktree for a session in a WSL workspace: `<main checkout>.worktrees/<name>` on a new branch `<name>` from
+ * `HEAD` or the commit `start`, as the host does for a local project. A session of the workspace then runs in that folder, so every WSL
+ * tool keeps working on one fixed root.
+ */
+export async function createLinuxWorktree(root: string, request: { name: unknown; timeoutMinutes: unknown; start?: unknown }, git: LinuxWorktreeGit | null,
+  trust: WorktreeTrust, checks: LinuxWorktreeChecks = {}): Promise<{ path: string }> {
+  const { name, target, start, runner } = await linuxWorktreeTarget(root, request, git, trust, checks)
+  const { timeoutMinutes } = request
+  return addLinuxWorktree(root, { name, target, timeoutMinutes, start }, runner, checks)
+}
+
+export async function linuxWorktreeTarget(root: string, request: { name: unknown; start?: unknown }, git: LinuxWorktreeGit | null,
+  trust: WorktreeTrust, checks: LinuxWorktreeChecks = {}) {
+  const { name, start } = request
+  if (typeof name !== 'string' || !DESKTOP_WORKTREE_NAME.test(name)) throw new Error('Invalid session worktree name.')
+  if (start !== undefined && !fullCommit(start)) throw new Error('Invalid session worktree commit.')
+  const { main, runner } = await worktreeProject(root, git, trust, checks)
+  const target = posix.join(main + '.worktrees', name)
   if (!validLinuxRoot(target)) throw new Error('Could not name the session worktree folder.')
-  return { name, target, start, runner: git.runner }
+  return { name, target, start, runner }
 }
 
 /** The caller may pin a preflighted physical folder and commit for a journaled creation. */

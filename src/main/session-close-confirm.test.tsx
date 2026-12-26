@@ -16,7 +16,6 @@ import {
   mayAutoRemoveSessionWorktree,
   sessionCloseButtonLabel,
   sessionCloseButtonTitle,
-  sessionCloseShortcutHint,
   shouldSkipCloseConfirm,
 } from '../renderer/session-close-confirm.js'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
@@ -164,6 +163,9 @@ test('hasLiveMainSession, mayAutoRemoveSessionWorktree, and buildSessionClosePro
   assert.equal(mayAutoRemoveSessionWorktree(wsl), false)
   const creator = { ...wsl, wslWorktreeOwner: '11111111-2222-3333-4444-555555555555' }
   assert.equal(mayAutoRemoveSessionWorktree(creator), true)
+  const attempt = { ...creator, fanOutGroupId: 'group' }
+  assert.equal(mayAutoRemoveSessionWorktree(attempt), true)
+  assert.match(describeSessionClosePrompt(attempt).message, /keeps checkouts with changes, ignored files or unique commits/)
   assert.equal(mayAutoRemoveSessionWorktree({ ...creator, invalidWslWorktree: true }), false)
   assert.match(describeSessionClosePrompt(creator).message, /keeps checkouts with changes, ignored files or unique commits/)
   assert.doesNotMatch(describeSessionClosePrompt(wsl).message, /remove/)
@@ -176,22 +178,7 @@ test('describeSessionClosePrompt produces accurate copy for session kinds and co
   assert.equal(running.hint, CLOSE_SHORTCUT_HINT)
   assert.equal(sessionCloseButtonLabel(makeTab('t1', 'API fix')), 'Close session')
   assert.equal(sessionCloseButtonLabel(makeTab('t5', 'Side', { sideChat: true })), 'Close side chat')
-  assert.equal(
-    sessionCloseShortcutHint(makeTab('t1', 'API fix'), 'window'),
-    'Hold Shift while clicking Close session to skip this confirmation.',
-  )
-  assert.equal(
-    sessionCloseShortcutHint(makeTab('t5', 'Side', { sideChat: true }), 'window'),
-    'Hold Shift while clicking Close side chat to skip this confirmation.',
-  )
-  assert.equal(
-    describeSessionClosePrompt(makeTab('t1', 'API fix', { status: 'running' }), { source: 'window' }).hint,
-    'Hold Shift while clicking Close session to skip this confirmation.',
-  )
-  assert.equal(
-    describeSessionClosePrompt(makeTab('t5', 'Side', { sideChat: true, status: 'running' }), { source: 'window' }).hint,
-    'Hold Shift while clicking Close side chat to skip this confirmation.',
-  )
+  assert.equal(describeSessionClosePrompt(makeTab('t5', 'Side', { sideChat: true, status: 'running' })).hint, CLOSE_SHORTCUT_HINT)
   assert.match(running.message, /API fix/)
   assert.match(running.message, /running process will stop/i)
   assert.doesNotMatch(running.message, /worktree/i)
@@ -466,7 +453,7 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
     )
     assert.match(singleDocWindowHtml, />Return to main window</)
     assert.doesNotMatch(singleDocWindowHtml, /data-close-session-id/)
-    assert.doesNotMatch(singleDocWindowHtml, />Close session</)
+    assert.doesNotMatch(singleDocWindowHtml, /\bsession-close\b/)
 
     const multiDocMainHtml = renderToStaticMarkup(
       <SessionWindow
@@ -488,7 +475,7 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
     assert.match(multiDocMainHtml, /data-close-session-id="tab-main"/)
     assert.match(multiDocMainHtml, /aria-label="Close session Main session"/)
     assert.match(multiDocMainHtml, /title="Close session \(Shift\+click to skip confirmation\)"/)
-    assert.match(multiDocMainHtml, />Close session</)
+    assert.match(multiDocMainHtml, /<button[^>]*class="icon-button session-close"[^>]*data-close-session-id="tab-main"[^>]*>×<\/button>/)
 
     // The terminal indicator stays beside session activity, even with Skills and Chat in the toolbar.
     for (const multipleDocuments of [false, true]) {
@@ -533,7 +520,7 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
     assert.match(multiDocSideHtml, /data-close-session-id="tab-side"/)
     assert.match(multiDocSideHtml, /aria-label="Close side chat Side chat"/)
     assert.match(multiDocSideHtml, /title="Close side chat — keep the main session running \(Shift\+click to skip confirmation\)"/)
-    assert.match(multiDocSideHtml, />Close side chat</)
+    assert.match(multiDocSideHtml, /<button[^>]*class="icon-button session-close"[^>]*data-close-session-id="tab-side"[^>]*>×<\/button>/)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

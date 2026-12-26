@@ -72,6 +72,8 @@ export interface PtySessionOptions {
   sessionBindingReader?: Pick<SessionBindingReader, 'read'> & Partial<Pick<SessionBindingReader, 'diagnostic' | 'initialRecipientReady'>>
 }
 
+type InputSource = 'add-dir' | 'rename' | 'folder-trust'
+
 export interface PtySessionExit {
   exitCode: number
   signal: number | undefined
@@ -818,11 +820,11 @@ export class PtySession extends EventEmitter {
 
   /** Terminal replies and known non-switching commands preserve the initial recipient. Prompts and all other input revoke
    * that anchor, including the first automatic meeting prompt. Attachment shortcuts do not answer approvals. */
-  write(data: string, source?: 'add-dir' | 'rename'): void {
-    this.writeInput(data, source !== undefined, source !== undefined)
+  write(data: string, source?: InputSource): void {
+    this.writeInput(data, source === 'add-dir' || source === 'rename', source)
   }
 
-  private writeInput(data: string, preserveRecipient: boolean, desktopCommand = false): void {
+  private writeInput(data: string, preserveRecipient: boolean, source?: InputSource): void {
     if (!this.pty || !data || data === '\u001b[200~\u001b[201~') return
     this.deliveryRevision++
     if (!isTerminalReply(data)) {
@@ -835,8 +837,11 @@ export class PtySession extends EventEmitter {
       if (this.statusValue === 'approval-needed') this.setStatus('running')
       this.heuristicBuffer = ''
     }
-    this.screen?.input(data, desktopCommand)
-    this.composerScreen?.input(data, desktopCommand)
+    // A numbered trust selection followed by Enter is not a submitted Copilot prompt.
+    if (source !== 'folder-trust') {
+      this.screen?.input(data, source !== undefined)
+      this.composerScreen?.input(data, source !== undefined)
+    }
     this.pty.write(data)
   }
 

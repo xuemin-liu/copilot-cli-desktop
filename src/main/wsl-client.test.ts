@@ -674,6 +674,8 @@ test('worktree and file preview timeouts leave the shared WSL channel open', asy
   const plan = { name, main: '/home/repo', path: '/home/repo.worktrees/' + name, repository: 'a'.repeat(64), start: 'b'.repeat(40) }
   const attempt = { plan, proof: 'c'.repeat(64) }
   const reads: WslRequest[] = [
+    { op: 'fan-out-base', session: { cli: 'copilot', title: null, preset: 'default', launch: DEFAULT_SESSION_LAUNCH_CONFIG, resumeMode: 'new', id: null } },
+    { op: 'fan-out-inspect', name },
     { op: 'worktree-prepare', name }, { op: 'worktree-evidence', attempt }, { op: 'worktree-preview', attempt },
     { op: 'git', channel: 'worktrees', sender: 1, args: [client.profileId, 'repo'] },
     { op: 'file-worktree', workspace: plan.main }, { op: 'file-asset', path: 'notes.md', href: 'logo.png' },

@@ -22,8 +22,6 @@ export interface SessionClosePromptContext {
   hasSideChat?: boolean
   /** For a side chat tab, whether its paired main session tab is still open and running (not stopping/stopped). */
   hasLiveMainSession?: boolean
-  /** Which UI control opened the confirmation dialog, so the Shift+click hint names it accurately. */
-  source?: SessionCloseSource
 }
 
 export interface SessionClosePromptCopy {
@@ -40,15 +38,6 @@ export const CLOSE_SHORTCUT_HINT = 'Hold Shift while clicking × to skip this co
 
 export function sessionCloseButtonLabel(tab: Pick<DesktopSessionTab, 'sideChat'>): string {
   return tab.sideChat ? 'Close side chat' : 'Close session'
-}
-
-export function sessionCloseShortcutHint(
-  tab: Pick<DesktopSessionTab, 'sideChat'>,
-  source?: SessionCloseSource,
-): string {
-  return source === 'window'
-    ? `Hold Shift while clicking ${sessionCloseButtonLabel(tab)} to skip this confirmation.`
-    : CLOSE_SHORTCUT_HINT
 }
 
 /**
@@ -191,7 +180,7 @@ export function describeSessionClosePrompt(
   return {
     title,
     message: sentences.join(' '),
-    hint: sessionCloseShortcutHint(tab, context.source),
+    hint: CLOSE_SHORTCUT_HINT,
     confirmLabel,
   }
 }

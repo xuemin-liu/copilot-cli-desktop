@@ -192,7 +192,7 @@ export function startupTrustPromptOnScreen(output: string): boolean {
 
 /**
  * Follows a CLI's "Do you trust this folder?" screen from its output and the person's keys, so a skill is never pasted into
- * it. Once the prompt shows, the screen counts as up until an Enter is followed by output that has had a moment to settle
+ * it. Once the prompt shows, the screen counts as up until a selection is followed by output that has had a moment to settle
  * and shows something the dialog did not: the composer, a banner, anything new. An Enter alone proves nothing (the CLI may
  * not have handled it yet), nor does a control-only fragment or a redraw of the dialog, even one split over several
  * chunks. A terminal that repaints the old dialog text above the new prompt (as ConPTY does) still shows the new prompt.
@@ -200,15 +200,15 @@ export function startupTrustPromptOnScreen(output: string): boolean {
  *
  * Keys alone never end the watch: whatever was typed may have gone to a loading screen, with the trust screen still to come.
  * Once a trust screen has been answered, later output (an answer that talks about trusting a folder, say) is never taken
- * for it. Until then such output is: it blocks only until the next Enter is followed by settled new output, and the person,
- * who can see the screen, may insert anyway (the refusal is overridable).
+ * for it. Until then, a possible trust screen blocks insertion until a selection is followed by settled new output.
+ * The person who can see the screen may still override the refusal.
  */
 export class TrustScreenTracker {
   private active = false
-  private entered = false
-  /** Raw output of the dialog as drawn before the Enter that answers it; bounded. */
+  private selected = false
+  /** Raw output of the dialog as drawn before the selection that answers it; bounded. */
   private dialog = ''
-  /** Raw output before the prompt was found, or since the last Enter after it; bounded. */
+  /** Raw output before the prompt was found, or since the last selection after it; bounded. */
   private tail = ''
   private lastOutputAt = 0
   private startupOver = false
@@ -221,7 +221,7 @@ export class TrustScreenTracker {
     if (this.active && !this.blocked(now)) this.reset()
     if (this.startupOver) return
     this.lastOutputAt = now
-    if (this.active && !this.entered) {
+    if (this.active && !this.selected) {
       this.dialog = `${this.dialog}${chunk}`.slice(-MAX_TAIL)
       return
     }
@@ -248,23 +248,26 @@ export class TrustScreenTracker {
   private reset(): void {
     this.startupOver = true
     this.active = false
-    this.entered = false
+    this.selected = false
     this.dialog = ''
     this.tail = ''
   }
 
   noteInput(data: string): void {
-    // Keys alone prove nothing about the screen: text and Enter may have gone to a loading screen that ignores them, with the
-    // trust screen still to come. Only an Enter on the trust screen counts, as its possible answer.
-    if (!this.active || !data.includes('\r')) return
-    this.entered = true
+    if (data.includes('\r')) this.noteSelection()
+  }
+
+  /** Some menus accept a number without Enter. Still require new, settled output after the selection. */
+  noteSelection(): void {
+    if (!this.active) return
+    this.selected = true
     this.tail = ''
   }
 
   /** Whether the trust screen may still be up at `now`. */
   blocked(now = Date.now()): boolean {
     if (!this.active) return false
-    if (!this.entered) return true
+    if (!this.selected) return true
     const words = visibleTerminalText(this.tail).split(' ').filter(Boolean)
     if (words.length === 0) return true
     const shown = new Set(visibleTerminalText(this.dialog).split(' '))

@@ -60,7 +60,8 @@ export class WslWorktreeLifecycle {
   }
 
   async create<T>(id: string, location: WslLocation, name: string, start: string | undefined, timeoutMinutes: number,
-    purpose: WorktreePurpose, check: () => void, launch: (path: string, owner?: string) => Promise<T>): Promise<T> {
+    purpose: WorktreePurpose, check: () => void, launch: (path: string, owner?: string) => Promise<T>,
+    made?: (path: string) => void): Promise<T> {
     const { wsl } = this.options
     const client = wsl.forProfile(id)
     const request = { name, ...(start === undefined ? {} : { start }) }
@@ -85,6 +86,8 @@ export class WslWorktreeLifecycle {
         this.options.notify('Automatic cleanup is unavailable for ' + plan.path + '. ' + reason(error))
       }
       try {
+        // Report a confirmed checkout even when Stop arrived during Git or the session cannot start.
+        made?.(plan.path)
         ready()
         return await launch(plan.path, owner)
       } catch (error) {

@@ -261,6 +261,8 @@ export type WslRequest =
   | { op: 'worktree-preview'; attempt: WorktreeAttempt }
   /** Only sent by the host for the exact checkout it has reserved. Never forwarded from renderer arguments. */
   | { op: 'worktree-cleanup'; attempt: WorktreeAttempt; expected: WorktreePreview; deleteBranch: boolean; sender?: number }
+  | { op: 'fan-out-base'; session: WslSession }
+  | { op: 'fan-out-inspect'; name: string }
   /** `rule-worktree`: what this folder is on, and the hash of the CLI's review guide, read just before a rule's session starts in it.
    * `rule-preflight`: whether a rule can review a pull request here, before anything is made. It installs the skill, so it is no read. */
   | { op: 'rule-worktree'; cli: SessionCli; skill?: "deliver-pr" | "review-pr" }
@@ -331,6 +333,8 @@ interface Responses {
   'worktree-evidence': WorktreeEvidence
   'worktree-preview': WorktreePreview
   'worktree-cleanup': { branchDeleted: boolean }
+  'fan-out-base': { main: string; head: string }
+  'fan-out-inspect': { path: string; branch: boolean; folder: boolean; registered: boolean }
   'rule-worktree': { repository: string; head: string; branch: string; guide: string | null }
   'rule-preflight': RuleCheckout | { problem: RuleProblem }
   'workflow-observe': import('./wsl-workflow-observer.js').ConversationProof | null
