@@ -170,6 +170,7 @@ if (!process.versions.electron) {
     let agentBusy = false
     const reportedWorktrees = []
     let storageTools
+    let duringRecovery
     let confirmAnswer = true
     const confirmations = []
     // Discard saves copies here and "trashes" into a folder (the check never touches the real Recycle Bin).
@@ -189,7 +190,7 @@ if (!process.versions.electron) {
       sessionWorktrees: () => reportedWorktrees,
       liveSessionFolders: () => reportedWorktrees,
       storageTerminalFolders: () => storageTools?.storageTerminalFolders() ?? [],
-      withStorageWorktree: (_folder, run) => run(),
+      withStorageWorktree: async (_folder, run) => { await duringRecovery?.(); return run() },
       confirm: async (_profileId, request) => { confirmations.push(request); return confirmAnswer },
       snapshotDirectory: copies,
       trash: async absolute => { await rename(absolute, join(bin, `${Date.now()}-${absolute.split(/[\\\\/]/).pop()}`)) },
@@ -1974,6 +1975,16 @@ ${point.missing}`)
       if (process.platform === 'win32' && process.arch === 'x64') {
         for (const answer of [false, true]) {
           confirmAnswer = answer
+          let switched = false
+          duringRecovery = async () => {
+            // Change Git tabs after confirmation while the service holds the worktree guard.
+            // Unmounting the list must not cancel a write that the panel now owns.
+            await clickByText('.git-tabs button', 'Changes')
+            await until('!document.querySelector(".git-worktrees")', 'worktree list unmounted')
+            await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+            await clickByText('.git-tabs button', 'Branches')
+            switched = true
+          }
           await clickByText('.git-worktree-storage button', 'Inspect storage')
           await until('!!document.querySelector(".git-storage-report input")', 'eligible recovery choice', 60_000)
           assert.equal(await ui('document.querySelector(".git-storage-report input").checked'), false)
@@ -1984,6 +1995,7 @@ ${point.missing}`)
           await until(answer ? '!!document.querySelector(".git-cache-folder bdi")' : 'document.body.innerText.includes("No caches moved")',
             'cache recovery confirmation result', 70_000)
           const prompt = confirmations.pop()
+          assert.equal(switched, answer)
           assert.equal(prompt.danger, true)
           assert.match(prompt.detail, /cache\/ \(43 bytes\)/)
           assert.equal(existsSync(join(storageTree, 'cache')), !answer)

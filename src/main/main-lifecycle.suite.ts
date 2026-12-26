@@ -59,6 +59,7 @@ interface Harness {
   /** Settles once every worktree cleanup started by a tab close has finished. */
   worktreeCleanups(): Promise<void>
   gitSessionFolders(): Array<string | null>
+  gitShouldPause(): boolean
   failMeetingSetup(): void
   refreshAppMenu(): void
   /** The folder path a File tab is watched for, or null. */
@@ -2220,6 +2221,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           setWslBusy(ids) { wsl.busy = id => ids.includes(id); },
           worktreeCleanups: () => worktreeCleanupQueue,
           gitSessionFolders: () => gitServiceInstance().options.liveSessionFolders(),
+          gitShouldPause: () => gitServiceInstance().options.shouldPause(),
           failMeetingSetup() { otherCliMeetingArgs = async () => { throw new Error('Meeting setup failed') } },
           dismissClosePrompt: dismissClosePromptForUpdate,
           quitPendingOnPrompt: () => quitAfterClosePrompt,
@@ -3645,6 +3647,18 @@ test('pop-out transfers terminal ownership, focuses one window, and docks withou
   const quitCalls = harness.quitCalls()
   harness.windowFor().close()
   assert.equal(harness.quitCalls(), quitCalls + 1, 'closing main with auxiliary windows still requests app quit')
+}))
+
+test('storage inspection stays available in a visible session window with the launcher minimized', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const id = (await h.createMain()).activeTabId!
+  Object.assign(h.windowFor(), { isMinimized: () => true })
+  assert.equal(h.gitShouldPause(), false)
+  Object.assign(h.windowFor(id), { isMinimized: () => true })
+  assert.equal(h.gitShouldPause(), true)
 }))
 
 test('document focus and New session reselect the workspace even when the launcher retained the tab ID', async () => fixture(async (h, directory) => {

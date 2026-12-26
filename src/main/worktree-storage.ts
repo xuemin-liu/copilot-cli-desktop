@@ -44,10 +44,20 @@ async function directory(path: string): Promise<BigIntStats> {
 /** Read all registrations, including prunable entries beyond the panel's display limit. Storage
  * eligibility does not depend on merge status. A missing .git pointer can hide a nested checkout. */
 export async function storageCheckout(runner: Pick<GitRunner, 'run'>, cwd: string, path: string, signal: AbortSignal) {
-  const result = await runner.run({ cwd, args: ['worktree', 'list', '--porcelain', '-z'], signal, timeoutMs: 15_000 })
+  const list = (args: string[]) => runner.run({ cwd, args: ['worktree', 'list', '--porcelain', ...args], signal, timeoutMs: 15_000 })
+  let result = await list(['-z'])
+  // Git 2.30–2.35 supports the panel's line-based listing. Keep that preview available,
+  // but never authorize moves from records whose path boundaries may be ambiguous.
+  const legacy = result.exitCode === 129 && !result.cancelled && !result.timedOut && !result.stdoutTruncated
+  if (legacy) {
+    signal.throwIfAborted()
+    result = await list([])
+  }
   const output = result.stdout.toString('utf8')
-  if (!gitSucceeded(result) || result.stderr || !isUtf8(result.stdout) || !output.endsWith('\0\0')) throw changed()
-  const records = output.slice(0, -2).split('\0\0')
+  if (!gitSucceeded(result) || result.stderr || !isUtf8(result.stdout) || (!legacy && !output.endsWith('\0\0'))) throw changed()
+  const records = legacy
+    ? output.trimEnd().split(/\r?\n\r?\n/).map(block => block.replace(/\r?\n/g, '\0'))
+    : output.slice(0, -2).split('\0\0')
   let view: GitWorktreeView | undefined, overlap = false
   for (const [index, record] of records.entries()) {
     const root = record.slice(9).split('\0', 1)[0]!
@@ -61,7 +71,7 @@ export async function storageCheckout(runner: Pick<GitRunner, 'run'>, cwd: strin
     if (entries.length !== 1) throw changed()
     view = { ...entries[0]!, main: index === 0, current: samePath(root, cwd), merged: null }
   }
-  return { view, overlap }
+  return { view, overlap, legacy }
 }
 
 /** Check the spelling Git listed, before registration checks resolve it through realpath. */

@@ -4,8 +4,9 @@ import { once } from 'node:events'
 import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, watch, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
-import { createGitFixture, folderLink, supportsNulWorktreeList } from './fixtures/git-fixture.js'
+import { createGitFixture, folderLink, ownCacheFixture, supportsNulWorktreeList } from './fixtures/git-fixture.js'
 import { CACHE_RECOVERY_NAME } from './git-discovery.js'
+import { emptyResult } from './git-process.js'
 import { GitService } from './git-service.js'
 import { GitTrustStore } from './git-trust.js'
 import type { GitConfirmRequest } from './git-types.js'
@@ -14,13 +15,13 @@ const windows = { skip: process.platform !== 'win32' || process.arch !== 'x64' }
 const tag = 'Signature: 8a477f597d28d172789f06886806bc55\n'
 const profile = 'test-workspace'
 
-async function fixture(t: test.TestContext) {
+async function fixture(t: test.TestContext, requireNul = true) {
   const f = await createGitFixture()
   if (!f) { t.skip('Git unavailable'); return }
   let dispose: (() => Promise<void>) | undefined
   t.after(async () => { try { await dispose?.() } finally { f.cleanup() } })
   const main = f.repo('repo')
-  if (!supportsNulWorktreeList(f.plain, main)) { t.skip('Git does not support worktree list -z'); return }
+  if (requireNul && !supportsNulWorktreeList(f.plain, main)) { t.skip('Git does not support worktree list -z'); return }
   const root = join(realpathSync.native(f.root), 'work')
   const put = (name: string, text: string) => writeFileSync(join(root, name), text)
   const dir = (name: string) => mkdirSync(join(root, name), { recursive: true })
@@ -48,6 +49,7 @@ async function fixture(t: test.TestContext) {
   linkSync(join(root, 'cache/deep/data'), join(root, 'cache/duplicate'))
   dir('other')
   put('other/CACHEDIR.TAG', tag)
+  ownCacheFixture(root)
   const expected = { branch: 'wip', headOid: git('rev-parse', 'HEAD') }
   const snapshot = () => [
     git('rev-parse', 'HEAD'), git('symbolic-ref', 'HEAD'), readFileSync(git('rev-parse', '--git-path', 'index')),
@@ -87,6 +89,20 @@ async function fixture(t: test.TestContext) {
   const recovered = () => readdirSync(f.root).filter(name => CACHE_RECOVERY_NAME.test(name))
   return { f, main, root, put, dir, git, snapshot, state, prompts, service, inspect, select, move, recovered }
 }
+
+test('an older Git without worktree list -z keeps inspection available but cannot authorize moves', async t => {
+  const h = await fixture(t, false)
+  if (!h) return
+  const run = h.f.runner.run.bind(h.f.runner)
+  h.f.runner.run = async options => options.args.join(' ') === 'worktree list --porcelain -z'
+    ? emptyResult({ exitCode: 129, stderr: 'unknown switch z' }) : run(options)
+  const report = await h.inspect()
+  assert.match(report.readOnlyReason!, /Git 2\.36/)
+  assert.equal(report.candidates.find(item => item.path === 'cache')?.bytes, tag.length + 3)
+  assert.ok(report.candidates.every(item => !item.selectionId))
+  await assert.rejects(h.move(['forged']), /Inspect storage again/)
+  assert.equal(h.prompts.length, 0)
+})
 
 test('a cache move preserves an unmerged checkout, edits, secrets, Git metadata and unselected folders', async t => {
   const h = await fixture(t)

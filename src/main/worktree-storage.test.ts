@@ -59,6 +59,16 @@ test('storage registration includes missing worktrees beyond the display limit a
   await assert.rejects(check(), /incomplete/)
 })
 
+test('an unrelated, interrupted or truncated registration failure never retries with the legacy listing', async () => {
+  for (const result of [{ exitCode: 1 }, { exitCode: 129, cancelled: true }, { exitCode: 129, timedOut: true },
+    { exitCode: 129, stdoutTruncated: true }]) {
+    let calls = 0
+    const runner = { run: async () => { calls++; return emptyResult(result) } }
+    await assert.rejects(storageCheckout(runner, resolve('main'), resolve('work'), new AbortController().signal), /incomplete/)
+    assert.equal(calls, 1)
+  }
+})
+
 test('a tracked NTFS short name excludes the corresponding long name', { skip: process.platform !== 'win32' }, async t => {
   const f = await createGitFixture()
   if (!f) return t.skip('git unavailable')

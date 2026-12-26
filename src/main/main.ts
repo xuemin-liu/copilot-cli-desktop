@@ -926,7 +926,7 @@ function gitViewShown(): boolean {
   return mainWindowShown() || gitWindowShown() || (multipleDocuments &&
     [...sessionWindows.values()].some(window => !window.isDestroyed() && window.isVisible() && !window.isMinimized()))
 }
-/** Git refreshes while the main window or a Git tab's window is on screen, and pauses when none is. */
+/** Pause background refreshes when no window showing Git is on screen. */
 function recomputeGitPause(): void {
   const paused = !gitViewShown()
   gitService?.setPaused(paused)
@@ -1421,8 +1421,8 @@ function gitServiceInstance(): GitService | null {
       return answer.response === 0
     },
     // Hidden or minimized windows (including tray mode), shutdown and migration all pause refreshing.
-    // A Git tab in its own window keeps refreshing while that window is on screen.
-    shouldPause: () => shuttingDown() || (!mainWindowShown() && !gitWindowShown()),
+    // Match recomputeGitPause, including Git panels in visible session windows.
+    shouldPause: () => shuttingDown() || !gitViewShown(),
   })
   return gitService
 }

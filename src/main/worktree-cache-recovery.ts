@@ -196,6 +196,7 @@ export async function recoverCaches(batch: CacheBatch, signal: AbortSignal,
   const hold = <T extends { close(): void }>(resource: T): T => { held.push(resource); return resource }
   const journal = join(folder, manifest)
   let destination: PinnedFolder | undefined, journalId: bigint | undefined
+  let journalPin: ReturnType<Windows['createPrivateJournal']> | undefined
   try {
     signal.throwIfAborted()
     pinParents(win, site.root, held)
@@ -229,10 +230,15 @@ export async function recoverCaches(batch: CacheBatch, signal: AbortSignal,
     }
     check()
     win.createPrivateFolder(folder)
+    // Keep a verified identity for withdrawing our empty folder if the DACL check fails.
+    destination = hold(win.pinFolder(folder, 'owned'))
+    const created = destination
     destination = hold(win.pinFolder(folder, 'destination'))
+    created.close()
     win.verifyVolume(folder, destination)
     if (destination.device !== tree.device) throw changed()
-    const log = await open(journal, 'wx')
+    journalPin = win.createPrivateJournal(journal)
+    const log = await open(journal, 'r+')
     const record = async (entry: unknown) => { await log.writeFile(JSON.stringify(entry) + '\n'); await log.sync() }
     try {
       journalId = (await log.stat({ bigint: true })).ino
@@ -257,6 +263,7 @@ export async function recoverCaches(batch: CacheBatch, signal: AbortSignal,
     const failure = signal.aborted ? 'Recovery stopped.' : error instanceof Error ? error.message : 'Recovery failed.'
     return { recovery, failure }
   } finally {
+    journalPin?.close()
     if (destination && !recovery.moved.length) {
       // Never clean up a folder with unexpected contents, including a move with an uncertain result.
       const names = await readdir(folder).catch(() => [])

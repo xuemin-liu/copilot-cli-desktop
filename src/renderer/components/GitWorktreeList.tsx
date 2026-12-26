@@ -221,6 +221,9 @@ export function GitWorktreeList({ worktrees, error, storage, feedback, sessions,
                   {inspection.error && <p role="alert">{formatReviewText(inspection.error)}</p>}
                   {inspection.report && <StorageReport key={inspection.request} report={inspection.report} locked={locked}
                     {...(onRecover ? { onRecover: (ids: string[]) => {
+                      // The panel write now owns this request. Changing Git tabs only dismisses
+                      // unused previews, and must not cancel an already confirmed move.
+                      pending.current = null
                       setInspection(null)
                       onRecover(inspection.request, ids)
                     } } : {})} />}

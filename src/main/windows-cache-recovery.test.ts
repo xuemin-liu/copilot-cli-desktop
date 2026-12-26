@@ -4,6 +4,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { ownCacheFixture } from './fixtures/git-fixture.js'
 import { checkRecoverySite, describeRecovery, recoverCaches, recoveryFolder, type CacheBatch } from './worktree-cache-recovery.js'
 import type { WorktreeStorageReport } from './git-types.js'
 
@@ -20,6 +21,7 @@ function fixture(t: test.TestContext): CacheBatch {
     writeFileSync(join(root, path, 'data'), path)
     return { path, bytes: path.length, root: '', evidence: '', tree: '' }
   })
+  ownCacheFixture(root)
   return { items, site: { root, gitDir, checkout: 'work', branch: 'wip' }, folder: recoveryFolder(root) }
 }
 
@@ -34,6 +36,12 @@ test('Windows cache recovery requires a protected destination, same fixed volume
     win.verifyVolume(folder, target)
     assert.throws(() => win.verifyVolume('\\\\server\\share', target), /local fixed NTFS/)
     assert.throws(() => win.moveFolder(cache, { ...target, device: target.device + 1n }, 'one'))
+    const journal = join(folder, 'restore.jsonl')
+    win.createPrivateJournal(journal).close()
+    writeFileSync(journal, 'existing record')
+    win.checkCacheFile(journal, lstatSync(journal, { bigint: true }).ino)
+    assert.throws(() => win.createPrivateJournal(journal), /private recovery journal/)
+    assert.equal(readFileSync(journal, 'utf8'), 'existing record')
     assert.throws(() => win.moveFolder(cache, target, '..\\other'))
     mkdirSync(join(folder, 'one'))
     writeFileSync(join(folder, 'one/keep'), 'keep')
@@ -119,6 +127,7 @@ test('a pre-move cancellation withdraws only its own empty recovery and a loaded
   assert.ok(addon)
   const copy = join(batch.site.root, 'one', 'addon.node')
   copyFileSync(addon, copy)
+  ownCacheFixture(copy)
   const win = await import('./windows-cache-recovery.js')
   win.checkCacheFile(copy, lstatSync(copy, { bigint: true }).ino)
   const lib = koffi.load(copy)

@@ -22,8 +22,10 @@ const token = security.func('int __stdcall OpenProcessToken(intptr process, uint
 const tokenInfo = security.func('int __stdcall GetTokenInformation(intptr token, int kind, void *buffer, uint32 length, void *written)')
 const sidString = security.func('int __stdcall ConvertSidToStringSidW(void *sid, _Out_ void **text)')
 const descriptor = security.func('int __stdcall ConvertStringSecurityDescriptorToSecurityDescriptorW(str16 text, uint32 revision, _Out_ void **sd, void *size)')
-const descriptorString = security.func('int __stdcall ConvertSecurityDescriptorToStringSecurityDescriptorW(void *sd, uint32 revision, uint32 fields, _Out_ void **text, void *size)')
-const securityInfo = security.func('uint32 __stdcall GetSecurityInfo(intptr handle, int type, uint32 fields, _Out_ void **owner, void *group, void *acl, void *audit, _Out_ void **sd)')
+const securityInfo = security.func('uint32 __stdcall GetSecurityInfo(intptr handle, int type, uint32 fields, _Out_ void **owner, void *group, _Out_ void **acl, void *audit, _Out_ void **sd)')
+const control = security.func('int __stdcall GetSecurityDescriptorControl(void *sd, void *control, void *revision)')
+const getAce = security.func('int __stdcall GetAce(void *acl, uint32 index, _Out_ void **result)')
+const equalSid = security.func('int __stdcall EqualSid(void *left, void *right)')
 
 const DELETE = 0x10000
 const READ_CONTROL = 0x20000
@@ -50,33 +52,56 @@ function user(): string {
   } finally { close(handle) }
 }
 const account = user()
-const dacl = 'D:P(A;OICI;FA;;;' + account + ')'
+
+/** SDDL can abbreviate an account SID or add auto-inheritance flags. Check the protection
+ * and the actual trustee, inheritance and rights of the single allowed entry instead. */
+function privateAcl(sd: unknown, owner: unknown, acl: unknown): boolean {
+  const flags = Buffer.alloc(2), ace = [null]
+  const required = 0x1004 // SE_DACL_PROTECTED | SE_DACL_PRESENT
+  if (!control(sd, flags, Buffer.alloc(4)) || (flags.readUInt16LE() & required) !== required
+    || !acl || koffi.decode(acl, 4, 'uint16_t') !== 1 /* ACL.AceCount */ || !getAce(acl, 0, ace) || !ace[0]) return false
+  // ACCESS_ALLOWED_ACE has a four-byte ACE_HEADER, ACCESS_MASK and the trustee SID.
+  const header = Buffer.from(koffi.decode(ace[0], 'uint8_t', 8))
+  return header[0] === 0 && header[1] === 3 /* OBJECT_INHERIT | CONTAINER_INHERIT */
+    && header.readUInt16LE(2) >= 16 && header.readUInt32LE(4) === 0x1f01ff /* FILE_ALL_ACCESS */
+    && !!equalSid(owner, koffi.address(ace[0]) + 8n)
+}
 
 function verifyOwner(handle: bigint, privateFolder: boolean): void {
-  const owner = [null], sd = [null]
+  const owner = [null], acl = [null], sd = [null]
   // SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION and optionally DACL_SECURITY_INFORMATION.
-  if (securityInfo(handle, 1, privateFolder ? 5 : 1, owner, null, null, null, sd) !== 0) throw unavailable()
+  if (securityInfo(handle, 1, privateFolder ? 5 : 1, owner, null, acl, null, sd) !== 0) throw unavailable()
   try {
-    if (sid(owner[0]) !== account) throw unavailable()
-    if (!privateFolder) return
-    const text = [null]
-    if (!descriptorString(sd[0], 1, 4, text, null)) throw unavailable()
-    try {
-      if (koffi.decode.string16(text[0]) !== dacl) throw unavailable()
-    } finally { free(text[0]) }
+    if (sid(owner[0]) !== account) throw new Error('The current Windows account must own the checkout and selected cache contents.')
+    if (privateFolder && !privateAcl(sd[0], owner[0], acl[0])) throw new Error('Could not verify owner-only recovery permissions.')
   } finally { free(sd[0]) }
 }
 
-/** Set the protected DACL at creation. Inheritance from a shared worktrees parent is unsafe. */
-export function createPrivateFolder(path: string): void {
+/** Set the owner and protected DACL at creation, even if the process defaults to a group owner. */
+function withPrivateAttributes<T>(folder: boolean, create: (attributes: Buffer) => T): T {
   const sd = [null]
+  const dacl = 'D:P(A;' + (folder ? 'OICI' : '') + ';FA;;;' + account + ')'
   if (!descriptor('O:' + account + dacl, 1, sd, null)) throw unsupported()
   try {
     const attributes = Buffer.alloc(24) // SECURITY_ATTRIBUTES, x64
     attributes.writeUInt32LE(attributes.length)
     attributes.writeBigUInt64LE(koffi.address(sd[0]), 8)
-    if (!mkdir(toNamespacedPath(path), attributes)) throw new Error('Could not create a new private recovery folder beside the checkout.')
+    return create(attributes)
   } finally { free(sd[0]) }
+}
+
+export function createPrivateFolder(path: string): void {
+  if (!withPrivateAttributes(true, attributes => mkdir(toNamespacedPath(path), attributes))) {
+    throw new Error('Could not create a new private recovery folder beside the checkout.')
+  }
+}
+
+/** CREATE_NEW, held without delete sharing for the lifetime of the journal writer. */
+export function createPrivateJournal(path: string) {
+  const handle = withPrivateAttributes(false, attributes =>
+    BigInt(open(toNamespacedPath(path), 0x40000000 /* GENERIC_WRITE */, 3, attributes, 1, 0x80, null)))
+  if (!valid(handle)) throw new Error('Could not create a new private recovery journal.')
+  return { close() { close(handle) } }
 }
 
 export interface PinnedFolder {
@@ -154,6 +179,7 @@ export function monitor(path: string, scope: 'checkout' | 'Git metadata' | 'sele
 export function moveFolder(source: PinnedFolder, destination: PinnedFolder, name: string): void {
   if (!name || /[\\/:\x00]/.test(name) || name === '.' || name === '..' || name.length > 255
     || source.device !== destination.device) throw unavailable()
+  verifyOwner(destination.handle, true)
   const length = name.length * 2
   const rename = Buffer.alloc(20 + length)
   rename.writeBigInt64LE(destination.handle, 8)

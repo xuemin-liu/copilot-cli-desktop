@@ -1481,7 +1481,7 @@ export class GitService {
     const runtime = await this.runtimeFor(project, repo)
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     await this.requireGate(project, repo, runtime, signal)
-    const { view, overlap } = await storageCheckout(runtime.runner, repo.discovered.root, path, signal)
+    const { view, overlap, legacy } = await storageCheckout(runtime.runner, repo.discovered.root, path, signal)
     if (!view || view.path !== path || view.head !== expected.headOid || view.branch !== expected.branch
       || view.main || view.current || view.bare || view.locked !== null || view.prunable !== null || !view.head) {
       throw new Error('Choose an available, unlocked linked worktree. Refresh if the checkout changed.')
@@ -1505,7 +1505,9 @@ export class GitService {
       }
     }
     stillIdle()
-    return { runner: runtime.runner, identity: JSON.stringify([root, local.identity, overlap]), site: storage.site, overlap, stillIdle }
+    const readOnlyReason = legacy ? 'Inspection is read-only with this Git version. Moving caches requires Git 2.36 or newer.'
+      : overlap ? 'This checkout overlaps another registered worktree. This report is read-only.' : null
+    return { runner: runtime.runner, identity: JSON.stringify([root, local.identity, readOnlyReason]), site: storage.site, readOnlyReason, stillIdle }
   }
 
   async inspectWorktreeStorage(subscriberId: number, profileId: string, repoId: string, request: string,
@@ -1525,10 +1527,10 @@ export class GitService {
     const timeout = AbortSignal.timeout(60_000)
     const signal = AbortSignal.any([controller.signal, timeout, project.abort.signal])
     const inspect = async (): Promise<WorktreeStorageReport> => {
-      const { identity, runner, site, overlap } = await this.checkStorage(context, repo, signal)
+      const { identity, runner, site, readOnlyReason } = await this.checkStorage(context, repo, signal)
       const proofs = new Map<string, CacheProof>()
       const report = await inspectStorage(runner, path, signal, undefined, proofs)
-      if (overlap) report.readOnlyReason = 'This checkout overlaps another registered worktree. This report is read-only.'
+      if (readOnlyReason) report.readOnlyReason = readOnlyReason
       else await describeRecovery(site, report, signal)
       if ((await this.checkStorage(context, repo, signal)).identity !== identity) {
         throw new Error('The checkout changed. Refresh and inspect again.')
