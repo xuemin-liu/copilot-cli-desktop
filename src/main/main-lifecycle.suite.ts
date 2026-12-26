@@ -1614,8 +1614,9 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const session = managedTabs.get(tabId).session;
             const tab = tabsState.tabs.find(t => t.id === tabId);
             const control = { screen: 'empty', connected: true, partial: false, expired: false, recipient: 'wsl:' + 'a'.repeat(64) };
+            const location = desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId).wsl;
             const relay = {
-              sessionId: tab.lastSessionId, target: desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId).wsl,
+              sessionId: tab.lastSessionId, target: tab.wslWorktree ? { ...location, root: tab.wslWorktree.path } : location,
               get connected() { return control.connected; },
               get partial() { return control.partial; },
               get awaitingRefresh() { return control.connected && (control.partial || control.expired); },
@@ -11464,6 +11465,42 @@ for (const multiple of [false, true]) test('WSL fan-out groups the exact session
     assert.equal(await paste(run.runId), 'skipped')
   }
   for (const spawn of h.spawns) assert.deepEqual(spawn.written, ['\x1b[200~Compare\x1b[201~'])
+}))
+
+for (const selection of ['', '\x1b[B', '2']) test('WSL fan-out waits through folder trust with a worktree relay: ' + JSON.stringify(selection) + ' then Enter', () => fixture(async h => {
+  const { start, run } = wslFanOutFixture(h)
+  const result = await start()
+  assert.equal(result.stopped, null)
+  const id = result.tabIds[0]!
+  const spawn = h.spawns[0]!
+  h.simulateLinuxPrompt(id, async () => null, true)
+  const paste = () => h.request<string>('desktop:paste-wsl-fan-out', run.runId, id, 'Compare')
+  spawn.emitData('\x1b[?2004hDo you trust the files in this folder?\r\n❯ 1. Yes\r\n2. Yes, and remember')
+  assert.equal(await paste(), 'waiting')
+  if (selection) {
+    await h.request('desktop:write-tab', id, selection)
+    assert.equal(await paste(), 'waiting')
+  }
+  await h.request('desktop:write-tab', id, '\r')
+  assert.equal(await paste(), 'waiting')
+  const keys = selection ? [selection, '\r'] : ['\r']
+  assert.deepEqual(spawn.written, keys)
+  spawn.emitData('\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ \r\n────────\r\nInteractive · Manual Approval · / commands')
+  await waitFor(paste, outcome => outcome === 'pasted', 'one task after answering folder trust')
+  assert.equal(await paste(), 'skipped')
+  assert.deepEqual(spawn.written, [...keys, '\x1b[200~Compare\x1b[201~'])
+}))
+
+test('WSL fan-out treats a digit in a real composer as user input even when the transcript mentions folder trust', () => fixture(async h => {
+  const { start, run } = wslFanOutFixture(h)
+  const result = await start()
+  const id = result.tabIds[0]!
+  h.simulateLinuxPrompt(id, async () => null, true)
+  h.spawns[0]!.emitData('\x1b[?2004h\x1b[2J\x1b[HExample: Do you trust the files in this folder?\r\n────────\r\n❯ \r\n────────\r\nInteractive · Manual Approval · / commands')
+  await waitFor(async () => (await h.request('desktop:get-state')).tabs.find(tab => tab.id === id)?.screenActivity, value => value === 'idle', 'real prompt')
+  await h.request('desktop:write-tab', id, '2')
+  assert.equal(await h.request<string>('desktop:paste-wsl-fan-out', run.runId, id, 'Compare'), 'skipped')
+  assert.deepEqual(h.spawns[0]!.written, ['2'])
 }))
 
 test('WSL fan-out skips a user-edited draft and never follows a popped-out terminal', () => fixture(async h => {

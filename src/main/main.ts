@@ -18514,6 +18514,7 @@ ipcMain.handle('desktop:paste-wsl-fan-out', (event, runId: unknown, tabId: unkno
   if (wslFanOutPastes.get(session) !== runId) return 'skipped'
   if (!multipleDocuments && sessionWindows.has(tabId)) return 'elsewhere'
   if (multipleDocuments && !sessionWindows.has(tabId)) return 'gone'
+  if (quoteTrust.get(session)?.blocked()) return 'waiting'
   if (heldInput.has(tabId) || !promptDrafts.get(tabId)?.empty) return 'skipped'
   // The current composer also recognizes narrow Copilot prompts. Never trust a footer in scrollback.
   if (!wslPromptReady(tabId, session, 'paste')) return 'waiting'
@@ -18912,7 +18913,7 @@ function notePromptInput(tabId: string, input: string, dialogShown = sessionDial
   const cancelSubmission = prompt.empty && (input === '\x1b' || input === '\x03')
   const submission = prompt.note(input, Date.now(), dialogShown)
   // A developer may already have typed, cleared or sent a draft while the next checkout was starting.
-  if (session && wslFanOutPastes.has(session) && (!prompt.empty || submission) && !quoteTrust.get(session)?.blocked()) {
+  if (session && wslFanOutPastes.has(session) && (!prompt.empty || submission)) {
     wslFanOutPastes.delete(session)
   }
   // Cursor movement and history recall can make the text unknowable without
@@ -18995,7 +18996,17 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
   const noteInput = (input: string, dialogShown = false) => notePromptInput(tabId, input, dialogShown)
   if (session) {
     transferGrants.get(session)?.trust?.noteInput(data)
-    quoteTrust.get(session)?.noteInput(data)
+    const trust = quoteTrust.get(session)
+    // Check before noteInput: Enter restarts the tracker's settle period. A trust-menu key
+    // belongs to neither the prompt draft nor the Linux message log. A real composer wins
+    // even if text above it happens to mention folder trust.
+    const selectingTrust = wslFanOutPastes.has(session) && trust?.blocked() && !session.copilotInputFrame
+      && /^(?:[1-9yYnN]|\r|\x1b[[O][AB])+$/.test(data)
+    trust?.noteInput(data)
+    if (selectingTrust) {
+      session.write(data, 'folder-trust')
+      return { gitCursorContextAttached: false }
+    }
   }
   const draft = data === '\r' && tab && session && typeof gitCursorContext === 'string' && gitCursorContext.trim() && gitCursorContext.length <= 8_000
     ? gitCursorDraft(tab, session) : undefined
