@@ -930,7 +930,7 @@ if (!process.versions.electron) {
       tabs.add(tab.id)
       const view = await ipc('fileRead', id, tab.id)
       assert.equal(view.status, 'ok')
-      assert.equal(view.openable, false)
+      assert.equal(view.openable, true, 'supported text can open in Windows even above the WSL preview limit')
       if (text === null) assert.equal(view.kind, 'other')
       else assert.equal(view.text, text)
     }

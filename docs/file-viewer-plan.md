@@ -48,6 +48,49 @@ A file's identity is the pair (root identity, relative path). The root is the wo
 
 The project manifest saves the pair only; content is read again on restore. If the root or the file is gone, the tab shows a missing state with a Close button. It is not dropped silently.
 
+## WSL files on Windows
+
+Select a session and open **Files** to browse the Linux checkout where that session started. Switching sessions
+changes the folder listing. Running `cd` inside the CLI leaves the listing alone. A File tab keeps its checkout,
+so you can compare the same relative path in two worktrees. Linux verifies linked worktrees against the original
+repository. A removed worktree never silently redirects a tab to the workspace copy.
+
+The active preview checks for changes every two seconds while visible, including in a detached File window.
+Unchanged files need only a revision check. Moving or deleting a file clears its contents. Background checks
+never start a distribution or keep an idle worker alive. Without a running session in that checkout, the Linux
+worker can disconnect after 30 seconds of inactivity, even while you read. A warning marks the old preview and
+actions that depend on it are disabled. Choose **Reload** to reconnect, or **Refresh** in the folder list.
+
+### Quoting selected lines
+
+1. Open a text or code file in the docked panel. For Markdown, choose **Source**.
+2. Select the text, choose **Quote in prompt** and check the conversation in the focused session. Close menus
+   and approvals, wait for an idle prompt with bracketed paste and put the cursor at the end of your draft.
+3. Confirm the prompt. Desktop checks the checkout, file revision, selected text and recipient again, then
+   appends a fenced quote with a relative path and line range such as `src/app.ts:6–8`. Review it before sending.
+
+If the file, draft or session changes, select the text again. Links, nested repositories, suspected secrets,
+unsafe control characters and oversized excerpts are refused. A detached File window has no draft target.
+
+### Preview and Windows limits
+
+| Action | Limit and behavior |
+| --- | --- |
+| Preview | Up to 2 MiB per file. Larger files show their size and available actions. |
+| Markdown images | Up to 2 MiB per local raster image in the same checkout. No remote loads, SVG embeds or symlinks. |
+| Email | Up to 2 MiB per `.eml`. Desktop uses the isolated email parser and sanitized viewer. Open a supported attachment explicitly. Desktop rechecks the message before opening a temporary copy. |
+| Reveal in Explorer | Selects the file on the share without a size limit or a full read. |
+| Open with default app | Up to 50 MiB for supported documents, text and pictures. Programs, scripts and unknown formats have no launch action. |
+| Copy file | Up to 50 MiB, including files without a preview. The clipboard refers to the original file on the share. |
+
+A PNG saved with a `.jpg` extension still previews in its own File tab. Markdown images and **Open with default app**
+require a matching file extension and image format.
+
+Windows actions require an accessible `\\wsl.localhost` path of at most 259 characters with compatible names.
+For example, a Linux name containing a colon cannot be used. If Windows cannot reach or verify the file, check
+the distribution and reload, or use **Copy path** to work with its Linux path. Opening and copying check the
+displayed revision and compare file contents through Linux and Windows before handing the path to another app.
+
 ## Reading files
 
 A new main-process IPC reads a file for a tab:
@@ -59,7 +102,7 @@ A new main-process IPC reads a file for a tab:
 
 ## Live refresh
 
-- Watch the file while its tab is shown, with a 300 ms debounce.
+- Watch native files while their tabs are shown, with a 300 ms debounce. WSL uses the checks described above.
 - Check modified time and size every time the tab is shown again, because the watcher stops while hidden.
 - Attach the watcher again after a save-by-rename.
 - Ignore a read that finishes after a newer one started.

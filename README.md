@@ -110,9 +110,10 @@ handle, only input/output/resize events.
   must accept network paths. Keep the distribution installed until you paste. Pasting may start a stopped
   distribution. **Copy path** still copies the Linux path as text.
   In a docked text or code tab, including Markdown **Source**, select text and choose **Quote in prompt**.
-  Confirm that the current local CLI prompt is idle. Desktop adds the relative path, line range and selection to
-  the end of your draft for review. It requires the same workspace or worktree, a known cursor position and
-  bracketed paste. Copilot needs a completed turn to establish idle. Other CLIs need a recognized idle screen.
+  Confirm that the current CLI prompt is idle. Desktop appends the relative path, line range and selection to
+  your draft without sending it. It requires the same workspace or worktree, a known cursor position and
+  bracketed paste. Native Copilot needs a completed turn to establish idle. In WSL, Copilot needs a conversation
+  ID and an idle prompt. Other CLIs need a recognized idle screen. Check the recipient in the confirmation dialog.
   Select again after switching sessions or refreshing the file. Desktop refuses oversized quotes and suspected
   secrets. Check the draft for sensitive text before sending. Ctrl+click (Cmd+click on macOS) on a path shows it in the file manager
   instead, as does a click on a folder. Only files in the workspace folder or one of its worktrees are opened, and
@@ -1188,10 +1189,17 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
 - **WSL terminal** is the default shell in the Linux workspace or linked worktree. Choose **Windows PowerShell**
   for host commands. The launcher shows the Windows home folder where it starts. Your agent and Git panel stay
   in Linux, and the agent cannot control that Windows pane. A Windows project can still open a standalone WSL terminal.
-- **Workspace Folder** and file links open files within this folder. Linux names are case-sensitive. Previews are
-  limited to 2 MiB. **Copy file** works independently of preview for Windows-compatible files up to 50 MiB.
-  Use **Reload** to see changes. Links outside the workspace, symlinks, embedded file assets,
-  email previews, **Quote in prompt**, Windows file manager actions and external viewers are unavailable.
+- **Files** follows the workspace or linked worktree where the selected session started. Each File tab keeps
+  its original checkout. Linux names are case-sensitive. A visible preview checks for edits every two seconds.
+  A moved or deleted file loses its preview. If the connection drops, check the warning and choose **Reload**
+  to reconnect. **Refresh** reconnects the folder list. Background checks leave stopped distributions asleep.
+- **WSL previews** support files up to 2 MiB, including email (`.eml`), and local raster images up to 2 MiB
+  each in Markdown. Symlinks, paths outside the checkout and remote images are blocked. Use **Quote in prompt**
+  on selected code, text or Markdown **Source** in the session's docked viewer. See the [file viewer guide](docs/file-viewer-plan.md#wsl-files-on-windows).
+- **Reveal in Explorer** selects a file on the Windows WSL share, even above the preview limit. **Open with
+  default app** supports recognized documents up to 50 MiB. **Copy file** has the same size limit and also works
+  for unsupported formats. If the share is unavailable or the path cannot be used on Windows, use **Copy path**
+  to work with the file in Linux.
 - **Git** uses Linux Git for status, diffs, history, branches, staging, unstaging and commits, including selected
   files. [Click a diff line](docs/git-panel.md#giving-context-to-copilot) to include it with your next Copilot CLI
   question. Other WSL CLIs use **Add to prompt** beside the selected line. In any of these sessions you can use
@@ -1242,7 +1250,7 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
 
   A session in a worktree uses that folder for its CLI, its meetings and reviews, the files opened from its terminal
   and a Linux shell opened for it. The Git panel lists the worktree while a session runs in it and asks for a review
-  of its Git settings there. The Files tab still shows the workspace folder. Before each start, and before anything is
+  of its Git settings there. The Files tab follows the selected session. Before each start, and before anything is
   read from it, Linux confirms that the folder is still a worktree of the workspace's repository; a tab whose folder
   is no longer one does not start and says so. Configured reviewers automatically receive requested
   changes from the session's worktree. Configured reviewers work in private Linux checkouts.

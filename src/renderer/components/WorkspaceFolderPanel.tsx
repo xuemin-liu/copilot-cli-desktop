@@ -3,11 +3,11 @@ import type { JSX } from 'react'
 import type { WorkspaceFolderListing } from '../../main/workspace-folder.js'
 import { errorMessage } from '../errors.js'
 
-interface Props { profileId: string; tabId: string; workspaceName: string; ownerId: string | undefined; active: boolean }
+interface Props { profileId: string; tabId: string; workspaceName: string; ownerId: string | undefined; expectedRoot?: string | undefined; active: boolean }
 interface View { directory: string }
 type DirectoryResult = { view: View; ownerId: Props['ownerId'] } & ({ listing: WorkspaceFolderListing } | { error: string })
 
-export function WorkspaceFolderPanel({ profileId, tabId, workspaceName, ownerId, active }: Props): JSX.Element {
+export function WorkspaceFolderPanel({ profileId, tabId, workspaceName, ownerId, expectedRoot, active }: Props): JSX.Element {
   const [view, setView] = useState<View>({ directory: '' })
   const requested = useRef<View | null>(null)
   const [result, setResult] = useState<DirectoryResult | null>(null)
@@ -26,12 +26,12 @@ export function WorkspaceFolderPanel({ profileId, tabId, workspaceName, ownerId,
     requested.current = null
     if (!active) return
     let canceled = false
-    void window.copilotDesktop.listWorkspaceFolder(profileId, tabId, directory, refresh).then(
+    void window.copilotDesktop.listWorkspaceFolder(profileId, tabId, directory, refresh, expectedRoot).then(
       listing => { if (!canceled && listing) setResult({ view, ownerId, listing }) },
       error => { if (!canceled) setResult({ view, ownerId, error: errorMessage(error) }) },
     )
     return () => { canceled = true }
-  }, [active, directory, ownerId, profileId, tabId, view])
+  }, [active, directory, ownerId, profileId, tabId, view, expectedRoot])
 
   const current = result?.view === view && result.ownerId === ownerId ? result : null
   const browse = (path: string): void => {
@@ -47,7 +47,7 @@ export function WorkspaceFolderPanel({ profileId, tabId, workspaceName, ownerId,
     setOpening(true)
     setOpenError(null)
     try {
-      const opened = await window.copilotDesktop.openWorkspaceFolderFile(profileId, tabId, path)
+      const opened = await window.copilotDesktop.openWorkspaceFolderFile(profileId, tabId, path, expectedRoot)
       if (pendingOpen.current === request && !opened.ok && opened.reason !== 'canceled') setOpenError(opened.message ?? (opened.reason === 'outside-workspace'
         ? 'This file is outside the workspace or linked.' : 'This file is unavailable.'))
     } catch (error) { if (pendingOpen.current === request) setOpenError(errorMessage(error)) }

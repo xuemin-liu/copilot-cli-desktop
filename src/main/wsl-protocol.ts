@@ -4,7 +4,7 @@ import type { PrVerificationMode } from './pr-verification.js'
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
 import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
-import type { FileViewResult, OpenFileResult } from './file-view.js'
+import type { FileEmailBytes, FileViewResult, OpenFileResult } from './file-view.js'
 import type { WorkspaceFolderListing } from './workspace-folder.js'
 import type { SessionCli, SessionCliChoice } from './session-cli.js'
 import type { PerCliConfig } from './agent-cli-settings.js'
@@ -262,8 +262,12 @@ export type WslRequest =
   /** `taken` is merged on every action. A `check` for a scan the worker lacks restores it from `snapshot`, never a new read. */
   | { op: 'discovery'; key: string; cli: 'codex' | 'antigravity'; action: 'start' | 'check' | 'cancel'; taken?: string[]; reject?: string; snapshot?: string[]; launchId?: string }
   | { op: 'list' | 'open'; path: unknown }
-  | { op: 'read'; path: string; known: string | null }
-  | { op: 'file-proof'; path: string; revision: string }
+  | { op: 'read'; path: string; known: string | null; poll?: boolean }
+  | { op: 'file-worktree'; workspace: string }
+  | { op: 'file-asset'; path: string; href: string }
+  | { op: 'quote-source'; path: string; revision: string }
+  | { op: 'file-proof'; path: string; revision: string; forOpen?: boolean }
+  | { op: 'reveal-size'; path: string; revision: string }
   | { op: 'git'; channel: string; sender: number; args: unknown[] }
   | { op: 'pause'; paused: boolean }
   /**
@@ -322,7 +326,11 @@ interface Responses {
   discovery: string | null | DiscoveryStart
   list: WorkspaceFolderListing
   open: { ok: true; path: string } | Extract<OpenFileResult, { ok: false }>
-  read: FileViewResult
+  read: FileViewResult | FileEmailBytes
+  'file-worktree': LinuxWorktree[]
+  'file-asset': string | null
+  'quote-source': { path: string; text: string }
+  'reveal-size': number
   'file-proof': import('./wsl-file-copy.js').WslFileProof
   git: unknown
   pause: void
