@@ -56,8 +56,14 @@ test('cache recovery refuses placement inside another checkout and ignores misle
   const { folder, site } = batch
   const win = await import('./windows-cache-recovery.js')
   win.createPrivateFolder(folder)
-  writeFileSync(join(folder, 'restore.jsonl'), JSON.stringify({ version: 1, root: site.root, checkout: 'unrelated' }))
+  const journal = join(folder, 'restore.jsonl')
+  win.createPrivateJournal(journal).close()
+  const header = { version: 1, root: site.root, checkout: site.checkout }
+  writeFileSync(journal, JSON.stringify(header))
   const report: WorktreeStorageReport = { candidates: [], excluded: [], incomplete: false }
+  await describeRecovery(site, report, new AbortController().signal)
+  assert.deepEqual(report.recoveryFolders, [folder])
+  writeFileSync(journal, JSON.stringify({ ...header, checkout: 'unrelated' }))
   await describeRecovery(site, report, new AbortController().signal)
   assert.deepEqual(report.recoveryFolders, [])
   mkdirSync(join(site.root, '..', '.git'))
@@ -68,14 +74,17 @@ test('cache recovery refuses placement inside another checkout and ignores misle
 
 test('NTFS change notifications refuse a changed second subtree and leave no recovery artifacts', windows, async t => {
   const batch = fixture(t)
+  // Edit an already-owned file. A new file can default to group ownership on elevated
+  // runners, which would stop the batch at the owner check before the notification check.
+  const file = join(batch.site.root, 'two/data')
   const result = await recoverCaches(batch, new AbortController().signal, async () => {
-    writeFileSync(join(batch.site.root, 'two/late'), 'late')
+    writeFileSync(file, 'late')
     return () => {}
   })
   assert.match(result.failure!, /selected cache changed|checkout changed/)
   assert.equal(result.recovery.bytes, 0)
   assert.equal(existsSync(batch.folder), false)
-  assert.equal(readFileSync(join(batch.site.root, 'two/late'), 'utf8'), 'late')
+  assert.equal(readFileSync(file, 'utf8'), 'late')
   assert.ok(existsSync(join(batch.site.root, 'one/data')))
 })
 
