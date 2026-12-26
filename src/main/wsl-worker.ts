@@ -6,6 +6,7 @@ import { LinuxTieredInput, linuxCatalog } from './wsl-linux-tiered.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { WslRecovery } from './wsl-recovery.js'
+import { checkLinuxProfile } from './wsl-profile-check.js'
 import { realpathSync } from 'node:fs'
 import { mkdtemp, opendir, realpath, rmdir, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -43,11 +44,12 @@ import { encodeFrame, FrameReader, MAX_WSL_SESSION_WORKTREES, validSessionWorktr
 const profileId = process.argv[2]!
 const root = process.argv[3]!
 const picker = profileId === 'picker'
+const migration = profileId === 'migration'
 const isRelay = profileId === 'meeting' || profileId === 'tools'
 const reviewer = profileId === 'reviewer'
 const attachments = profileId === 'attachments' ? new LinuxAttachments() : null
 let transferring: Promise<unknown> | undefined
-if (process.platform !== 'linux' || (!picker && !isRelay && !reviewer && !attachments && !/^[0-9a-f]{16}$/.test(profileId)) || !validLinuxRoot(root)) {
+if (process.platform !== 'linux' || (!picker && !migration && !isRelay && !reviewer && !attachments && !/^[0-9a-f]{16}$/.test(profileId)) || !validLinuxRoot(root)) {
   throw new Error('Invalid Linux workspace.')
 }
 
@@ -74,7 +76,7 @@ async function browse(path: string | null): Promise<WslDirectory> {
 
 async function verifyRoot(): Promise<void> {
   if (await realpath(root).catch(() => null) !== root || !(await stat(root)).isDirectory()) {
-    throw new Error('The Linux workspace folder is missing or changed. Restore it or open a new WSL workspace.')
+    throw new Error('The Linux workspace folder is missing or changed. Restore it or use Settings → Migration → Repair WSL workspace.')
   }
 }
 
@@ -244,6 +246,10 @@ let closingSeat = false
 let opening: Promise<string> | undefined
 
 async function handle(request: WslRequest, id: number): Promise<unknown> {
+  if (migration || request.op === 'profile-check') {
+    if (!migration || request.op !== 'profile-check') throw new Error('Invalid WSL profile check.')
+    return checkLinuxProfile(root, request.worktrees, gitRuntime, trustStore)
+  }
   if (attachments) {
     if (transferring || stopping) throw new Error('The attachment transfer is busy.')
     transferring = (async () => {
@@ -285,6 +291,9 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     return seat.request(request, step => send({ event: 'review-step', id, step }))
   }
   if (isRelay) {
+    if (request.op === 'desktop-current' && profileId === 'tools' && relay) {
+      return relay.desktopProof().catch(() => 'unavailable')
+    }
     if (request.op === 'prompt-status' && profileId === 'meeting' && relay) {
       // Never forward an exception containing Linux event data or filesystem paths.
       try { return await relay.probe(request) } catch { return null }
@@ -293,7 +302,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       throw new Error('Only one matching helper can run on this connection.')
     }
     const helper = request.op === 'tools'
-      ? new LinuxSessionRelay(root, request.sessionId, send, request.cli, request.bundle)
+      ? new LinuxSessionRelay(root, request.sessionId, send, request.cli, request.bundle, request.launchId)
       : new LinuxSessionRelay(root, request.sessionId, send, request.cli, undefined, request.launchId)
     relay = helper
     opening = verifyRoot().then(() => helper.open())

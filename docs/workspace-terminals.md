@@ -17,7 +17,14 @@ the renderer receives presence flags, not saved passwords. New or changed host f
 The **OpenSSH (native)** form remains available for existing config aliases and native authentication prompts.
 WSL and native OpenSSH must be installed to use those options.
 
-Standalone WSL terminals offer the installed distributions as suggestions, with manual entry still available. Saved SSH connections
+In a WSL workspace, Linux remains the default. For host commands, choose **Windows PowerShell**.
+The launcher shows your Windows home folder. Desktop uses that folder for the Windows shell, its splits
+and reconnects, even if the Linux distribution or worktree is unavailable. Your agent, Git operations and
+other panes keep their original environments. The Linux agent has no access to the Windows shell or its splits.
+The environment above each pane stays visible when you rename a tab or move it to a separate window.
+
+Standalone WSL terminals offer the installed distributions as suggestions, with manual entry still available.
+Choosing the default distribution uses the current Windows default each time you connect. Saved SSH connections
 reuse MyTerminal's searchable, collapsible groups and right-click Edit, Save a copy and Delete actions.
 The connection toolbar exports connections without credentials; Settings & backup provides the full backup.
 In the SSH dialog, **Connect** opens a temporary connection without saving it. Its credentials stay in memory
@@ -27,7 +34,8 @@ choose **Save connection** to retain it. Temporary tabs are not restored after r
 Drag side-panel tabs to reorder them. Right-click a tab to rename it or choose a color; these choices persist
 with saved tabs. The broadcast button sends terminal typing/paste to all connected parent terminal tabs in
 the same session (or the workspace when typing into a shared tab), using MyTerminal's broadcast routing. Browser/Git tabs, disconnected terminals and split
-panes are excluded. **Broadcast ON** stays visible while enabled; hiding the panel, switching sessions or projects, or
+panes are excluded. In a WSL workspace, broadcast typing in PowerShell goes only to Windows shells.
+Typing in WSL or SSH stays within the WSL and SSH group. **Broadcast ON** stays visible while enabled. Hiding the panel, switching sessions or projects, or
 restarting the app turns it off. CLI writes addressed to a terminal ID remain individual writes.
 
 New tabs belong to the main session on screen. A side chat keeps its parent’s panel. Tabs from older versions and tabs opened without a session belong to the workspace. They appear alongside each session’s tabs. Use **Move to workspace** on a selected session tab to keep it when the session closes. Each session remembers its selected tab and whether the panel is visible. Panel width and browser sign-in settings apply across sessions.
@@ -39,16 +47,34 @@ can exist at once, including split panes. Managed SSH uses MyTerminal's bounded 
 its tab/panel is hidden or another project is active. This includes SSH split panes. The five-attempt policy resets after a successful connection;
 Cancel or closing the tab stops a pending retry. Native shells reconnect explicitly. Terminal bells use MyTerminal's five-second notification cooldown while the app is unfocused, including hidden tabs and other projects. Split panes close with their parent and are not restored on restart.
 
-During a [Desktop update](../README.md#desktop-updates), Desktop asks before closing terminals.
-On Windows, **Stop terminals and update** closes local PowerShell terminals across workspaces,
-including hidden tabs and split panes. Desktop cannot verify that PowerShell is idle. Save input
-and finish jobs first. Commands may be interrupted and programs started from a shell may keep
-running. New input cancels the attempt. Close WSL and SSH terminals manually when safe.
+## Updates and recovery
+
+During a [Desktop update](../README.md#desktop-updates), Desktop lists the panes it would close
+across workspaces, including shared, hidden and detached tabs and splits. Save input and finish jobs
+before you confirm. **Cancel** leaves all panes running. New terminal input, a changed owner or a
+reconnected pane invalidates the confirmation. Review the panes and try again.
+
+On Windows, **Stop terminals and update** can interrupt PowerShell commands because Desktop cannot
+check whether PowerShell is idle. Programs started from a shell, including detached Linux processes,
+may keep running. Desktop never shuts down the distribution.
+
+For a workspace or standalone WSL terminal, Desktop checks for an empty Bash prompt and verifies
+the same shell, foreground terminal and absence of jobs inside the running distribution before
+asking and again before closing. A running command, stopped or background job, unfinished line,
+unsupported shell, missing prompt hook or failed check blocks the whole attempt. Wait for a clean
+prompt and retry. If Desktop still cannot verify a pane, close it yourself when safe. Close SSH
+connections manually and wait for pending connections to finish.
+
+After an update or a later installation failure, use **Connect** on a saved disconnected tab.
+This starts a new process. Split layouts, unsent input, shell state and unsaved command history
+are lost when a pane closes. Restore a missing Linux worktree at its original path before reconnecting.
 
 On Linux, Desktop uses a temporary Bash prompt hook for `/bin/bash` or `/usr/bin/bash` if the environment
 doesn't already set `PROMPT_COMMAND`. It leaves startup files untouched. If a startup file replaces the hook,
 Readline has bracketed paste disabled, or Desktop cannot check the shell and its jobs, the terminal stays open
 and blocks installation. Finish any work and close that terminal manually when you're ready.
+
+## Terminal tools
 
 The terminal toolbar includes **Snippets**, **Split pane**, **Start/stop logging**, **Export terminal output**,
 and **Settings & backup**. Settings and snippets are project-scoped. Logging runs in the main process, including

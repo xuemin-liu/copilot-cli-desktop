@@ -1,10 +1,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { dockedNeighbor, dockedReorder, panelButtonLabel, panelTabs, removeToolTab, type ProjectTools, type ToolTab } from './tool-tabs.js'
+import { dockedNeighbor, dockedReorder, panelButtonLabel, panelTabs, removeToolTab, terminalEnvironmentLabel, toolWindowTabTitle, type ProjectTools, type ToolTab } from './tool-tabs.js'
 
 const tab = (id: string, detached = false, extra: Partial<ToolTab> = {}): ToolTab => ({ id, kind: 'browser', title: id, ...(detached ? { detached } : {}), ...extra })
 const project = (tabs: ToolTab[], activeId: string | null, extra: Partial<ProjectTools> = {}): ProjectTools =>
   ({ profileId: 'p', browserProfileId: 'b', overrides: 'shared', tabs, activeId, visible: true, width: 420, ...extra })
+
+test('renaming a terminal cannot hide its environment or change its runtime distribution', () => {
+  const host = tab('host', true, { kind: 'local', windowsShell: true, label: 'Build' })
+  const guest = tab('guest', true, { kind: 'wsl', terminal: { distro: 'Ubuntu' }, label: 'Build' })
+  assert.equal(toolWindowTabTitle(host, true), 'Build — Windows PowerShell')
+  assert.equal(toolWindowTabTitle(guest, true), 'Build — WSL · Ubuntu')
+  assert.equal(terminalEnvironmentLabel(guest, true, 'Debian'), 'WSL · Debian')
+  assert.equal(terminalEnvironmentLabel(tab('ssh', true, { kind: 'ssh', terminal: { host: 'remote' } }), true), 'SSH · remote')
+  assert.equal(guest.label, 'Build')
+})
 
 test('a popped-out tab hands the panel to its right neighbour, then its left, skipping windowed tabs', () => {
   const tabs = [tab('a'), tab('b'), tab('c', true), tab('d')]

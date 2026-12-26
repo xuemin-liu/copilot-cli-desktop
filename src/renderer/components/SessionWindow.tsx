@@ -4,7 +4,7 @@ import type { JSX, ReactNode } from 'react'
 import type { DesktopControlTabView, DesktopSendAvailability, DesktopSessionTab } from '../../main/types.js'
 import { SessionTitleButton } from './SessionTitleButton.js'
 import { CodexTerminalControl } from './CodexTerminalControl.js'
-import { DesktopControlPanel, DesktopControlToggle } from './DesktopControlPanel.js'
+import { DesktopControlPanel, DesktopControlToggle, showDesktopControl } from './DesktopControlPanel.js'
 import { SessionTerminal } from './SessionTerminal.js'
 import { UnsentInput } from './UnsentInput.js'
 import { terminalPullActionSlot } from '../terminal-pr-preview-events.js'
@@ -46,7 +46,7 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
   const [keepGoingPanel, setKeepGoingPanel] = useState(false)
   const keepGoingShown = keepGoingAvailable(tab) && (keepGoingPanel || keepGoing !== undefined
     || schedules.some(view => view.sessionId === scheduleRecipient(tab) && (view.state === 'active' || view.pending !== null)))
-  const showDesktop = !tab.wslDistro && desktopControl !== undefined && !tab.sideChat && !tab.remote && !tab.cli && !tab.reviewer && !tab.tempReviewer && (desktopControl.allowed || desktopControl.view?.enabled === true)
+  const showDesktop = desktopControl && showDesktopControl(tab, desktopControl.allowed, desktopControl.ready, desktopControl.view)
   return <main className="session-window" aria-label={`Session window: ${tab.title}`}>
     <header className="session-pane-header">
       <span className="session-pane-title" title={tab.title}>{tab.title}</span>

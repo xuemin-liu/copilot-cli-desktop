@@ -140,6 +140,8 @@ export interface WslToolBundle {
   program: string
   browserGuide: string
   gitNotesGuide?: string
+  /** Only on an eligible Copilot launch. The host still authorizes every request. */
+  desktop?: boolean
   /** False when this launch can never use session terminals: no terminal helper is written. */
   terminal?: boolean
   /** The Codex that this launch runs, asked whether it takes the session's MCP server under this name. */
@@ -148,6 +150,8 @@ export interface WslToolBundle {
 /** `node` runs the Codex MCP server. It is there only when that Codex accepted the server. */
 export interface WslToolFolder { dir: string; node?: string }
 export const MAX_TOOL_REPLY = 40 * 1024 * 1024
+export const WSL_RELAY_BUSY = 'Another Desktop command is still running in this session. Nothing was sent. Run this command again when that one finishes.'
+export type WslDesktopProof = 'current' | 'changed' | 'unavailable'
 export interface WslMeetingResponse { ok: boolean; message: string }
 /** Only an explicit refusal before dispatch allows the CLI to discard reserved evidence. */
 export interface WslRelayResponse extends WslMeetingResponse { rejected?: true }
@@ -183,6 +187,14 @@ export type PackChange = { action: 'install'; source: string } | { action: 'remo
 export interface PluginChange { action: 'install' | CopilotResourceAction; value: string }
 export interface PluginList { target: string; output: string }
 
+export const PROFILE_GIT_STATES = ['none', 'parent', 'unavailable', 'clean', 'approved', 'includes', 'review'] as const
+export interface WslProfileCheck {
+  identity: string
+  git: typeof PROFILE_GIT_STATES[number]
+  configHash: string | null
+  linked: string[]
+}
+
 export type WslRequest =
   | WslProbe
   | { op: 'packs'; cli: SessionCli; explicitOnly: boolean }
@@ -193,7 +205,9 @@ export type WslRequest =
   | { op: 'attachment-check' }
   | { op: 'attachment-remove'; key: string }
   | { op: 'browse'; path: string | null }
-  | { op: 'tools'; cli: SessionCli; sessionId: string | null; bundle: WslToolBundle }
+  | { op: 'profile-check'; worktrees: string[] }
+  | { op: 'tools'; cli: SessionCli; sessionId: string | null; bundle: WslToolBundle; launchId?: string }
+  | { op: 'desktop-current' }
   | { op: 'meeting'; launchId?: string; sessionId: string | null; cli: SessionCli }
   | { op: 'meeting-changes'; localReview?: LocalReview }
   | { op: 'local-pin'; local: LocalReview }
@@ -253,7 +267,9 @@ interface Responses {
   'attachment-check': string[]
   'attachment-remove': null
   browse: WslDirectory
+  'profile-check': WslProfileCheck
   tools: WslToolFolder
+  'desktop-current': WslDesktopProof
   meeting: string
   'prompt-status': WslPromptStatus | 'partial' | 'more' | null
   'meeting-changes': string

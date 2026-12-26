@@ -76,12 +76,12 @@ export function WslSessionInfo({ distro, cli, tools, chat, allowAll = false, she
           {cli === 'antigravity' && <p>The helpers are not supported with the <code>--sandbox</code> option of Antigravity.</p>}
         </>}
       {cli === 'copilot' && <p>⟳ Keep going and scheduled prompts require the verified CLI version, shell access and a connected helper for this conversation.</p>}
+      {cli === 'copilot' && <p><DesktopControlIcon /> Desktop control is off by default. Allow it in Settings and restart a Copilot session
+        with shell access. Use the monitor button to manage Windows app approvals. Press Ctrl+Alt+Shift+X to stop.</p>}
       <h4>Unavailable in WSL</h4>
-      <p>These features rely on Windows files or helpers. Use a supported CLI in a local Windows project.</p>
+      <p>For these features, use a supported CLI in a local Windows project.</p>
       <ul>
-        {cli === 'copilot' && <>
-          <li><DesktopControlIcon /> Desktop control (requires permission in Settings)</li>
-        </>}
+        {cli === 'copilot' && <li>Full-display screenshots</li>}
         {!detached && (cli === 'copilot' || isSideChatOtherCli(cli)) && <li><SideChatIcon /> Fork into side chat</li>}
         {cli !== 'copilot' && <li>AI notes in the Git diff</li>}
       </ul>

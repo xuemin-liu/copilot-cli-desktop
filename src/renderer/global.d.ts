@@ -28,7 +28,7 @@ import type { CodexUpdateState } from '../main/codex-npm-update.js'
 import type { SessionTaskSend } from '../main/session-task.js'
 import type { SessionNavigationDirection } from '../main/session-navigation.js'
 import type { GitBranchView, GitCommitDetails, GitCommitHead, GitDiffView, GitHeadCommitView, GitLogEntry, GitLogPage, GitOperationResult, GitProjectChange, GitProgressEvent, GitProjectView, GitRepoStatusView, GitWorktreeView } from '../main/git-types.js'
-import type { MigrationChoices, MigrationInventory, MigrationPreview, MigrationProgress, MigrationProject, MigrationResult, MigrationSelection, MigrationStatus } from '../main/migration-types.js'
+import type { MigrationChoices, MigrationInventory, MigrationPreview, MigrationProgress, MigrationResult, MigrationSelection, MigrationStatus, OpenMigrationArchive, WslRepair } from '../main/migration-types.js'
 
 export interface TabOutputPayload {
   sequence: number
@@ -354,7 +354,10 @@ export interface DesktopSettingsSnapshot extends DesktopPreferences {
 export interface CopilotDesktopSettingsBridge {
   migrationInventory(selection: MigrationSelection): Promise<MigrationInventory>
   migrationExport(selection: MigrationSelection): Promise<boolean>
-  migrationOpen(): Promise<{ projects: MigrationProject[]; warnings: string[]; plugins: { name: string; source: string; version: string }[] } | null>
+  migrationOpen(): Promise<OpenMigrationArchive | null>
+  migrationWslDistributions(): Promise<WslDistribution[]>
+  migrationPreviewRepair(repair: WslRepair): Promise<MigrationPreview>
+  migrationApplyRepair(id: string): Promise<MigrationResult>
   migrationMap(id: string): Promise<string | null>
   migrationPreview(choices: MigrationChoices): Promise<MigrationPreview>
   migrationApply(id: string): Promise<MigrationResult>

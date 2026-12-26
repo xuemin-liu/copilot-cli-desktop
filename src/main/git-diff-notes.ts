@@ -572,8 +572,13 @@ export class GitDiffNotesService {
     }
   }
 
-  /** Remove all cached contexts and persisted notes when a workspace is removed. */
-  async removeWorkspace(profileId: string): Promise<void> {
+  async flushWorkspace(profileId: string): Promise<void> {
+    await this.queues.get(profileId)
+  }
+
+  /** Migration owns the files during a repair or rollback. Forget only the in-memory copy. */
+  invalidateWorkspace(profileId: string): void {
+    this.cache.delete(profileId)
     for (const [key, entry] of this.activeContexts) {
       if (entry.profileId === profileId) this.activeContexts.delete(key)
     }
@@ -582,6 +587,11 @@ export class GitDiffNotesService {
         if (ctx.profileId === profileId) contexts.delete(id)
       }
     }
+  }
+
+  /** Remove all cached contexts and persisted notes when a workspace is removed. */
+  async removeWorkspace(profileId: string): Promise<void> {
+    this.invalidateWorkspace(profileId)
     await this.enqueue(profileId, async () => {
       this.cache.delete(profileId)
       await rm(this.storePath(profileId), { force: true }).catch(() => undefined)

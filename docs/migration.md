@@ -20,7 +20,8 @@ warning, so importing it cannot delete destination files based on a partial grou
 Files added after a group's capture belong to the next export.
 Optional usage data uses the usage service's database snapshot.
 
-Before **importing**, close Desktop and external Copilot sessions. Closing a tray
+Before **importing or repairing**, close running Desktop sessions, external Copilot
+sessions and tool terminals. Finish reviews and automatic tasks. Closing a tray
 window does not stop its sessions. Stop the background controller with
 `copilot-desktop stop`. Import checks for local writers and blocks new sessions
 while it changes files. Avoid starting an external CLI until import finishes.
@@ -38,7 +39,7 @@ while it changes files. Avoid starting an external CLI until import finishes.
   import to include executable settings, including inline hooks and status-line
   commands. Review commands and install their dependencies before starting a
   session. Skill scripts and agent definitions also require trusted sources.
-- Optional project instructions and skills from explicitly selected saved
+- Optional project instructions and skills from explicitly selected Windows
   workspaces, including nested `AGENTS.md` files. Git-tracked copies can also
   travel with a normal repository clone. Dependency/build folders are not scanned.
 - Plugin inventory with individual installation actions after import. Plugin
@@ -52,6 +53,62 @@ comments in modified configuration files are not preserved. Unknown settings
 are omitted and reported. Known structured paths inside mapped workspaces are
 updated; free-form scripts/instructions are not rewritten. Extra configured
 instruction/skill directories are reported for separate transfer.
+
+## Back up and restore WSL workspaces
+
+Select **Desktop preferences and workspaces** and choose **Review export files**.
+Check each WSL profile's name, distribution, registration ID, case-sensitive
+Linux path and saved launch preferences before exporting. You can back up a
+profile even when its distribution is offline. The ZIP does not contain Linux
+repositories, home files, credentials, Git approvals, automation, session IDs,
+tabs, linked worktrees or live processes. Back up those project files separately.
+Older ZIPs without WSL definitions still work. Older builds skip the new entries.
+
+1. Restore or clone the project in the destination distribution. Install Linux
+   Node.js 24 or later, Git and the CLIs you need. Reconnect credentials there.
+2. Choose the ZIP in **Settings → Migration** with **Desktop preferences and
+   workspaces** selected. Choose **Map WSL profile** for each profile to restore,
+   even on the same machine. Pick an installed distribution and check the
+   absolute Linux path, for example `/home/lee/project`. Use the physical folder
+   without symbolic links. If a distribution is missing, install it and choose
+   **Refresh distributions**, or skip the profile.
+3. Choose **Review import changes**. Desktop checks the registration and folder
+   in Linux and reports Git settings that need review. Models and supported
+   launch options travel with the profile. Access, autopilot and remote choices
+   require the permission checkbox. Review again after changing a choice.
+4. Choose **Import selected**. Existing WSL destinations and unmapped profiles
+   are skipped. Two mappings to the same folder or a full workspace list must
+   be resolved first. Each new profile starts empty, with automatic worktree
+   creation off. Open it, review trust in the Git panel and start a new session
+   when ready.
+
+### Repair a moved or reinstalled workspace
+
+For an existing profile, use **Settings → Migration → Repair WSL workspace**.
+No ZIP is required. Close the workspace's tools, including detached windows.
+Select the distribution, enter the new Linux path and choose **Review repair**.
+Check the old and new locations and the effect on saved tabs.
+
+- A distribution rename with the same registration and path retains the tabs.
+- Moving within one registration keeps tabs dormant. Linux must verify each
+  saved conversation in its folder before resuming. Start a new session if the
+  recorded folder no longer matches. If a linked worktree is missing, check its
+  files and run `git worktree repair` from the moved repository as appropriate.
+  Desktop rechecks ownership before allowing the tab to use it.
+- A different registration, even under the same name, detaches old tabs and
+  session IDs. Closed history stays tied to the old location. Review automation
+  and Git trust at the destination before reuse.
+
+**Cancel repair** leaves the saved profile alone. **Confirm repair** rechecks
+the destination and saves the same workspace name, ID and preferences. No agent
+starts and no Linux files are moved. If verification changes, review again.
+Keep the recovery backup shown after repair. It contains the previous
+`desktop.json` and any Git diff notes detached by a location change.
+In the backup's `journal.json`, each entry in `writes` identifies the original
+file for the numbered `.bak` at the same position, starting at zero. Protect
+these private local backups. To recover a profile, inspect the old location and
+repair it back after restoring its files. Avoid replacing newer unrelated
+settings with an entire old configuration.
 
 ## Exclusions and compatibility
 
@@ -158,6 +215,10 @@ two isolated homes and the real usage worker. `pnpm migration:check` exercises
 the production Settings renderer, preload and IPC with disposable files and
 scripted native file dialogs and the real controller check; it saves screenshots and a result under
 `test-results/migration/`. It starts no model sessions or stops user processes.
+After building, run `node scripts/migration-electron-check.mjs Ubuntu` with
+the name of a registered test distribution to exercise WSL mapping, cancellation
+and repair with a disposable Linux Git repository. This optional check needs
+Linux Node.js 24 or later and Git.
 `pnpm pack:win` verifies the packaged runtime.
 
 The import controller check authenticates this installation's background controller;

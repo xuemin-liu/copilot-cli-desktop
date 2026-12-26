@@ -1,8 +1,9 @@
 # Desktop control
 
-Desktop control is off by default. Use a local Copilot session with shell access. Restart sessions that were
-running when you enabled the setting. Read-only sessions, remote sessions, reviewers, side chats, WSL sessions
-and other CLIs do not get the helper. Desktop control is unavailable on macOS.
+Desktop control is off by default. Use a local Copilot session with shell access, including a
+[WSL session on Windows](#copilot-in-wsl). Restart sessions that were running when you enabled the setting.
+Restricted sessions, remote sessions, reviewers, side chats and other CLIs do not get the helper.
+Desktop control is unavailable on macOS.
 
 | When several worktrees open the same app | How to use it |
 |---|---|
@@ -29,11 +30,53 @@ every screenshot.
 It turns off when you click **Turn off**, press **Ctrl+Alt+Shift+X** anywhere, turn the setting off, restart or close
 the session, after 30 minutes without an action, or when the computer locks or sleeps.
 
+### Copilot in WSL
+
+1. Open a trusted WSL distribution with Linux Node.js 24 or later and Copilot CLI. Enable the Windows
+   setting above and start or restart a WSL Copilot tab with shell access. Check **WSL · distribution**
+   for connection problems. Desktop needs to verify one live Copilot conversation in the launch folder
+   or its repository. If Copilot hasn't recorded it yet, send a prompt in that tab and try again.
+2. Use the monitor button in either window to check the queue, turn control on or off, and revoke apps.
+   You can also ask Copilot to list windows. Check the distribution, session and action in the Windows
+   prompt. For an app, check its program and the window ID and title. **Allow once** covers one action.
+   **Allow for this session** covers eligible windows of that app, including other documents.
+3. Use the same [queue](#the-windows-gui-queue) as native sessions and other distributions. Run
+   `acquire` before starting a visible test and wait for `active`. Save the ticket for renewal and
+   `release`. A direct action while the desktop is busy returns instructions to acquire a turn.
+
+For example, in Copilot's Linux shell, check status and request the list of visible windows.
+
+```sh
+sh "$COPILOT_DESKTOP_CONTROL_HELPER" status
+sh "$COPILOT_DESKTOP_CONTROL_HELPER" windows
+```
+
+Read `$COPILOT_DESKTOP_CONTROL_GUIDE` for the commands below. Only application windows are supported.
+Windows enforces its block list, checks the target and masks other windows before sending an image.
+Full-display captures and known [WSLg](https://github.com/microsoft/wslg#wslgd) and Remote Desktop
+proxies (`mstsc.exe`, `msrdc.exe`) are blocked because the proxy can show unrelated apps.
+Windows desktop credentials stay on Windows. Use only a distribution and Linux account you trust.
+Other processes running as that user can access the user's files.
+
+Use absolute Linux storage paths without symlinks for `type FRAME -File /tmp/text` and
+`screenshot WINDOW -OutputPath /tmp/new.png`. The helper reads UTF-8 text locally and creates a new
+private PNG without overwriting an existing file. Omit `-OutputPath` to keep the latest four captures
+in the temporary helper directory. Revoking access cannot recall files already delivered to Linux.
+
+One request at a time can use the session tools connection. Queue polling leaves it free between polls.
+An approval can hold it for about five minutes. Use the panel or **Ctrl+Alt+Shift+X** to stop.
+An interrupted wait can leave a ticket until it expires. If a reply is lost, check status and the
+actual result before continuing. Never repeat input automatically.
+
+Disconnecting, switching the Copilot conversation or process, or shutting down ends access and releases
+the turn. Restart the tab to reconnect with control off. Selecting another Desktop tab or workspace
+leaves the original conversation and its place in the queue intact.
+
 ### The Windows GUI queue
 
 One FIFO queue covers **all workspaces, worktrees and Desktop processes in the same Windows sign-in session**.
 Each eligible Copilot session receives instructions to acquire a turn before opening a GUI test. The session panel
-shows the position (1 is the owner) and lets you cancel a wait. **Turn on** and requests for desktop actions
+shows the position (1 is the owner) and lets you cancel a wait. **Turn on** and native Windows desktop actions
 also wait their turn before showing approval dialogs. Reserving the desktop gives no permission to see or
 control apps. **Allow once** still ends after one action, while the reservation continues through test cleanup.
 

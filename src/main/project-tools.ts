@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { readFile, rm } from 'node:fs/promises'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
+import { homedir } from 'node:os'
 import { basename, isAbsolute, join } from 'node:path'
 import type { BaseWindow, BrowserWindow } from 'electron'
 import { BrowserDebug, type WindowRecordControl, type WindowReviewAction } from './browser-debug.js'
@@ -16,7 +17,7 @@ import { prepareProjectDevtoolsSettings, completeProjectDevtoolsSharing } from '
 import { parseBrowserAddress } from './browser-url.js'
 import { restorableUrl } from './browser-privacy.js'
 import { constantTimeTokenEqual } from '../cli/runtime-core.js'
-import { DETACHED_TAB_MESSAGE, GIT_BUSY_MESSAGE, GLOBAL_TOOLS_KEY, TERMINAL_HANDOFF_LIMIT, TOOL_OWNER_DETACHED_MESSAGE, validGitHandoff, type GitHandoff, type GlobalTools, dockedNeighbor, isTerminalKind, removeToolTab, panelTabs, swapSelectionRevision, WORKSPACE_LAYOUT_KEY, type PanelLayout, type BrowserConnection, type ProjectTools, type ToolsAction, type ToolsState, type ToolTab, type TerminalConfig, type ToolFile } from './tool-tabs.js'
+import { DETACHED_TAB_MESSAGE, GIT_BUSY_MESSAGE, GLOBAL_TOOLS_KEY, TERMINAL_HANDOFF_LIMIT, TOOL_OWNER_DETACHED_MESSAGE, validGitHandoff, type GitHandoff, type GlobalTools, dockedNeighbor, isTerminalKind, terminalEnvironmentLabel, removeToolTab, panelTabs, swapSelectionRevision, WORKSPACE_LAYOUT_KEY, type PanelLayout, type BrowserConnection, type ProjectTools, type ToolsAction, type ToolsState, type ToolTab, type TerminalConfig, type ToolFile } from './tool-tabs.js'
 import { readToolWindowBounds, type ToolWindowBounds } from './tool-window-placement.js'
 import { FILE_TAB_LIMIT, FileWatchers, fileTabKey, normalizeRelativePath } from './file-view.js'
 import { checkDistribution } from './wsl-process.js'
@@ -83,7 +84,7 @@ interface Bridge {
   terminalMcp?: boolean
   terminalGranted?: boolean
   server: Server | null
-  wsl?: { distro: string; current(): boolean }
+  wsl?: { distro: string; current(): boolean; desktop?: WslToolsEndpoint['desktop'] }
   token: string
   endpoint: string
   directory?: string
@@ -268,10 +269,13 @@ export class ProjectToolService {
           }
           if (isTerminalKind(entry.kind) && !entry.terminal?.temporary) {
             try {
-              if (target && entry.kind === 'local') continue
+              const windowsShell = target && entry.kind === 'local'
+              if (windowsShell && (entry.windowsShell !== true || process.platform !== 'win32')) continue
+              if (!windowsShell && entry.windowsShell !== undefined) continue
               if (target && entry.kind === 'wsl' && entry.terminal?.distro !== target.name) continue
               const config = terminalLaunch(entry.kind, entry.terminal ?? {}, undefined, entry.kind === 'wsl' ? 'win32' : process.platform).config
-              tabs.push({ id: entry.id, kind: entry.kind, title: this.terminalTitle(entry.kind, config), terminal: config })
+              tabs.push({ id: entry.id, kind: entry.kind, terminal: config, ...(windowsShell ? { windowsShell: true as const } : {}),
+                title: windowsShell ? 'Windows PowerShell' : this.terminalTitle(entry.kind, config) })
             } catch { /* Ignore invalid saved terminal settings. Never restore live connections automatically. */ }
           }
           if (entry.kind === 'browser') {
@@ -297,7 +301,7 @@ export class ProjectToolService {
           if (!tab) continue
           seenIds.add(tab.id)
           if (ownerId) tab.ownerId = ownerId
-          if (tab.kind === 'local' && typeof entry.localCwd === 'string' && isAbsolute(entry.localCwd)) tab.localCwd = entry.localCwd
+          if (tab.kind === 'local' && !target && typeof entry.localCwd === 'string' && isAbsolute(entry.localCwd)) tab.localCwd = entry.localCwd
           if (tab.kind === 'wsl' && typeof entry.wslCwd === 'string' && entry.wslCwd.startsWith('/')) tab.wslCwd = entry.wslCwd
           if (typeof entry.label === 'string') tab.label = entry.label.trim().slice(0, 128)
           if (typeof entry.color === 'string' && /^#[0-9a-f]{6}$/i.test(entry.color)) tab.color = entry.color
@@ -390,7 +394,7 @@ export class ProjectToolService {
     const connections = [...this.bridges].flatMap(([sessionId, bridge]) => bridge.connected && sessionId === document?.sessionId
       ? [{ sessionId, profileId: bridge.profileId, pageId: bridge.pageId }] : [])
     const global: GlobalTools = document ? { browserProfileId: this.global.browserProfileId, overrides: this.global.overrides, tabs: [] } : this.global
-    return structuredClone({ global, projects, connections, recent: this.options.browserOptions().history?.list() ?? [] })
+    return structuredClone({ global, projects, connections, ...this.launcherOptions() })
   }
 
   showDocument(profileId: string, width?: number): void { this.project(profileId, width) }
@@ -693,7 +697,10 @@ export class ProjectToolService {
         const nextPage = keepPrivateCursor ? bridge.pageId : pageId
         if (bridge.connected !== connected || bridge.pageId !== nextPage) bridge.revision++
         // A WSL grant belongs to one uninterrupted connection. It never comes back by itself.
-        if (!connected && bridge.wsl) bridge.terminalGranted = false
+        if (!connected && bridge.wsl) {
+          bridge.terminalGranted = false
+          if (bridge.connected) void bridge.wsl.desktop?.close().catch(this.options.error)
+        }
         bridge.connected = connected; bridge.pageId = nextPage; bridge.uiPageId = pageId
         changed = true
       }
@@ -801,11 +808,14 @@ export class ProjectToolService {
     this.switchPanel(project)
     return project
   }
+  private launcherOptions() {
+    return { recent: this.options.browserOptions().history?.list() ?? [], ...(process.platform === 'win32' ? { windowsHome: homedir() } : {}) }
+  }
   state(): ToolsState {
     this.syncConnections()
     const connections: BrowserConnection[] = [...this.bridges].filter(([, bridge]) => bridge.connected)
       .map(([sessionId, bridge]) => ({ sessionId, profileId: bridge.profileId, pageId: bridge.pageId }))
-    return structuredClone({ global: this.global, projects: [...this.projects.values()].map(({ layouts: _layouts, revisions: _revisions, ...view }) => view), connections, recent: this.options.browserOptions().history?.list() ?? [] })
+    return structuredClone({ global: this.global, projects: [...this.projects.values()].map(({ layouts: _layouts, revisions: _revisions, ...view }) => view), connections, ...this.launcherOptions() })
   }
   private save(notify = true): void {
     if (this.stopping) return
@@ -822,7 +832,7 @@ export class ProjectToolService {
       const tabs = project.tabs.filter(tab => tab.kind !== 'new' && !tab.terminal?.temporary).map(tab => {
         let url: string | null = null
         try { url = tab.url ? restorableUrl(tab.url) : null } catch { /* Blank or invalid URL. */ }
-        return { id: tab.id, kind: tab.kind, ownerId: tab.ownerId, localCwd: tab.localCwd, wslCwd: tab.wslCwd, label: tab.label,
+        return { id: tab.id, kind: tab.kind, ownerId: tab.ownerId, localCwd: tab.localCwd, wslCwd: tab.wslCwd, windowsShell: tab.windowsShell, label: tab.label,
           color: tab.color, url: url ?? undefined, terminal: tab.terminal, gitSelectionKey: tab.gitSelectionKey, windowBounds: tab.windowBounds,
           file: tab.file ? { root: tab.file.root, path: tab.file.path } : undefined }
       })
@@ -1451,6 +1461,12 @@ export class ProjectToolService {
     resource.browser.setBounds(bounds)
   }
   private workspaceAction(action: ToolsAction, target?: WslLocation): ToolsAction {
+    // Only the launcher's explicit action selects the host. A helper's
+    // terminal config or a generic 'local' request must keep the Linux default.
+    if (action.type === 'add' && action.windowsShell !== undefined) {
+      if (action.windowsShell !== true || !target || action.kind !== 'local' || process.platform !== 'win32') throw new Error('Windows shells require a WSL workspace on Windows.')
+      return { ...action, terminal: {} }
+    }
     if (!target || action.type !== 'add' || (action.kind !== 'local' && action.kind !== 'wsl')) return action
     if (action.terminal?.distro && action.terminal.distro !== target.name) throw new Error('Use this workspace’s WSL distribution.')
     return { ...action, kind: 'wsl', terminal: { distro: target.name } }
@@ -1505,7 +1521,8 @@ export class ProjectToolService {
         tab = { id: randomUUID(), ...(isGlobalAdd ? { global: true as const } : { ownerId: newOwner }), kind: action.kind, title }
         if (action.kind === 'git' && newOwner) tab.gitSelectionKey = tab.id
         if (isTerminalKind(action.kind)) {
-          if (action.kind === 'local') {
+          if (action.windowsShell) tab.windowsShell = true
+          else if (action.kind === 'local') {
             const folder = actor?.localCwd ?? (newOwner && session?.workspaceProfileId === profileId && !session.remote ? session.sessionCwd ?? session.launchWorktreePath : undefined)
             if (folder && isAbsolute(folder)) tab.localCwd = folder
           }
@@ -1513,7 +1530,7 @@ export class ProjectToolService {
           if (action.kind === 'wsl' && target && newOwner && session?.wslWorktree && this.ownerFor(currentId ?? null, profileId) === newOwner) tab.wslCwd = session.wslWorktree.path
           tab.terminal = terminalLaunch(action.kind, action.terminal ?? {}, this.options.project(profileId)?.path ?? undefined).config
           if (tab.terminal.transport === 'managed') Object.assign(tab.terminal, this.myTerminal(profileId).connectionMetadata(tab.terminal.connectionId!))
-          tab.title = this.terminalTitle(action.kind, tab.terminal)
+          tab.title = tab.windowsShell ? 'Windows PowerShell' : this.terminalTitle(action.kind, tab.terminal)
         }
         if (action.url) { tab.url = parseBrowserAddress(action.url).href }
         // Listed before its page exists: a running recording decides from the tab list whether the page is its owner's.
@@ -1998,16 +2015,47 @@ export class ProjectToolService {
     return this.terminalTransitionPending() || this.terminals.hasActive()
   }
 
-  terminalsForUpdate() {
-    const batch = this.terminals.updateTargets()
+  terminalsForUpdate(sessionTitle?: (profileId: string, ownerId: string) => string | undefined) {
+    if (this.pendingShellExits.size || this.closingTerminalBridges.size) throw new Error(terminalCleanupPending)
+    const describe = (profileId: string, id: string): string => {
+      const parent = this.splits.get(id)?.parentId
+      const tab = this.terminalTab(profileId, parent ?? id)
+      if (!tab) return 'Terminal ' + id
+      const environment = terminalEnvironmentLabel(tab, process.platform === 'win32', this.terminals.distro(profileId, id))
+      const owner = tab.ownerId ? sessionTitle?.(profileId, tab.ownerId) || 'Session' : 'Shared'
+      const parts = [this.options.project(profileId)?.name, owner, tab.label, environment, parent ? 'split' : 'main', tab.detached && 'separate window']
+      // Keep user labels on one line and distinguish otherwise identical shells.
+      return parts.filter(Boolean).map(part => String(part).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').slice(0, 60)).join(' · ') + ' [' + id.slice(0, 8) + ']'
+    }
+    const pending: string[] = []
+    for (const id of this.terminalStarts.keys()) {
+      const profile = this.splits.get(id)?.profileId ?? [...this.projects.values()].find(p => p.tabs.some(t => t.id === id))?.profileId
+      pending.push((profile ? describe(profile, id) : 'Terminal') + ' — Connection is starting')
+    }
+    for (const [id, lifecycle] of this.terminalLifecycles) {
+      if (lifecycle.retry.remaining !== null) pending.push(describe(lifecycle.profileId, id) + ' — Cancel the pending reconnect or wait for it to finish')
+    }
+    const batch = this.terminals.updateTargets(describe, pending)
+    const panes = batch.targets.map(({ profileId, id, label }) => {
+      const tab = this.terminalTab(profileId, id), parent = this.splits.get(id)?.parentId
+      const root = parent ? this.terminalTab(profileId, parent) : tab
+      if (!tab || !root || root.ownerId !== tab.ownerId) throw new Error(terminalUpdateBlocked)
+      return { profileId, id, tab, owner: tab.ownerId, parent, root, label }
+    })
     const check = (): void => {
       if (this.pendingShellExits.size || this.closingTerminalBridges.size) throw new Error(terminalCleanupPending)
       if (this.stopping || this.terminalTransitionPending()) throw new Error(terminalUpdateBlocked)
       batch.check()
+      for (const { profileId, id, tab, owner, parent, root, label } of panes) {
+        if (this.terminalTab(profileId, id) !== tab || owner !== tab.ownerId || this.splits.get(id)?.parentId !== parent
+          || this.terminalTab(profileId, parent ?? id) !== root || root.ownerId !== owner || describe(profileId, id) !== label) {
+          throw new Error('Terminal ownership or location changed. Review your terminals and try the update again.')
+        }
+      }
     }
     check()
     return {
-      count: batch.targets.length, mode: batch.mode, check, verify: batch.verify,
+      count: batch.targets.length, mode: batch.mode, labels: panes.map(pane => pane.label), check, verify: batch.verify,
       close: (closed: () => void) => {
         // No event-loop turn between validating the entire set and closing it.
         check()
@@ -2037,7 +2085,7 @@ export class ProjectToolService {
     const running = this.terminalStarts.get(id); if (running) return running
     const pending = (async () => {
       const target = this.options.project(profileId)?.wsl
-      if (target && this.terminalTab(profileId, id)?.kind !== 'ssh') await this.distributionCheck(target)
+      if (target && this.terminalTab(profileId, id)?.kind === 'wsl') await this.distributionCheck(target)
       const env = target ? {} : await this.terminalEnvironment(profileId, id)
       const tab = this.terminalTab(profileId, id)
       if (this.stopping || this.cancelledStarts.has(id) || !tab || !isTerminalKind(tab.kind)) throw new Error('Terminal tab closed')
@@ -2062,6 +2110,10 @@ export class ProjectToolService {
           notify: (title, body) => { void this.terminalServices.get(profileId)?.invoke('notify:send', [title, body], () => false).catch(this.options.error) },
         }) }
         this.terminalLifecycles.set(id, lifecycle)
+      }
+      if (tab.windowsShell) {
+        if (!target || tab.kind !== 'local') throw new Error('Windows terminal target changed.')
+        return this.terminals.start(profileId, id, 'local', {}, null, {}, target, true)
       }
       if (target) {
         if (tab.kind !== 'ssh' && (tab.kind !== 'wsl' || tab.terminal?.distro !== target.name)) throw new Error('WSL terminal target changed.')
@@ -2137,6 +2189,9 @@ export class ProjectToolService {
       const targets = project.tabs.filter(target => {
         // A terminal in its own window is not typed into from the panel.
         if (target.ownerId !== tab.ownerId || !isTerminalKind(target.kind) || this.detachedTool(target)) return false
+        // A WSL project's host shells form their own broadcast group. The
+        // source stays in its group since broadcasting replaces a normal write.
+        if (target.windowsShell !== tab.windowsShell) return false
         try { return this.terminals.read(profileId, target.id).status === 'running' } catch { return false }
       }).map(target => ({ channelId: target.id, isLocal: target.kind !== 'ssh' }))
       const write = (id: string, text: string): void => this.terminals.write(profileId, id, text)
@@ -2170,7 +2225,8 @@ export class ProjectToolService {
           if (snapshot.generation !== value.generation) cursor = 0
         }
         const splitId = [...this.splits.values()].find(child => child.parentId === tab.id && !this.terminalStarts.has(child.tab.id))?.tab.id
-        return { ...this.terminals.read(profileId, tab.id, cursor), reconnectCountdown: this.terminalLifecycles.get(tab.id)?.retry.remaining ?? null, reconnectExhausted: this.terminalLifecycles.get(tab.id)?.retry.exhausted ?? false, ...(splitId ? { splitId } : {}) }
+        const splitDistro = splitId && tab.kind === 'wsl' ? this.terminals.distro(profileId, splitId) : undefined
+        return { ...this.terminals.read(profileId, tab.id, cursor), reconnectCountdown: this.terminalLifecycles.get(tab.id)?.retry.remaining ?? null, reconnectExhausted: this.terminalLifecycles.get(tab.id)?.retry.exhausted ?? false, ...(splitId ? { splitId } : {}), ...(splitDistro ? { splitDistro } : {}) }
       }
       catch (error) {
         if (error instanceof Error && error.message === 'Terminal is not connected in this project') return { id: tab.id, generation: '', status: 'disconnected', output: '', cursor: 0, start: 0 }
@@ -2307,11 +2363,11 @@ export class ProjectToolService {
     return { pageId, state: 'selected' }
   }
 
-  openWslBridge(sessionId: string, profileId: string, distro: string, current: () => boolean): WslToolsEndpoint | undefined {
+  openWslBridge(sessionId: string, profileId: string, distro: string, current: () => boolean, desktop?: WslToolsEndpoint['desktop']): WslToolsEndpoint | undefined {
     const launched = this.options.session(sessionId)
     if (this.stopping || this.bridges.has(sessionId) || !distro || !wslBrowserAllowed(launched)) return
     const bridge: Bridge = {
-      wsl: { distro, current }, terminalHelperReady: true, server: null, token: '', endpoint: '',
+      wsl: { distro, current, desktop }, terminalHelperReady: true, server: null, token: '', endpoint: '',
       profileId, connected: false, globalAccess: false, pageId: null, uiPageId: null, revision: 0, globalRevision: 0,
     }
     this.bridges.set(sessionId, bridge)
@@ -2335,6 +2391,16 @@ export class ProjectToolService {
       signal.throwIfAborted()
       const ownerId = live()
       const tool = parseSessionCommand(value)
+      if (tool.kind === 'desktop') {
+        if (!desktop || !wslSessionToolsAllowed(this.options.session(sessionId))) {
+          throw new Error('Desktop control requires an eligible WSL Copilot session started with desktop control allowed in Settings.')
+        }
+        dispatch()
+        const result = await desktop.handle(tool.command, tool.body, signal)
+        live()
+        signal.throwIfAborted()
+        return result
+      }
       if (tool.kind === 'terminal') {
         authorizeTerminal()
         dispatch()
@@ -2409,6 +2475,7 @@ export class ProjectToolService {
         }
       },
       close: () => { if (this.bridges.get(sessionId) === bridge) void this.stopBridge(sessionId).catch(this.options.error) },
+      ...(desktop ? { desktop } : {}),
       // Codex can be allowed its terminals later. The others need Allow all at launch.
       terminal: launched?.cli === 'codex' || wslTerminalAllowed(launched),
       codexTools: ready => { bridge.terminalMcp = ready },
@@ -2597,6 +2664,7 @@ export class ProjectToolService {
     bridge.closing ??= (async () => {
       bridge.revision++
       bridge.connected = false
+      if (bridge.wsl?.desktop) await bridge.wsl.desktop.close()
       if (!bridge.server) return
       bridge.server.closeAllConnections()
       if (bridge.server.listening) bridge.server.close()
@@ -2714,6 +2782,26 @@ export class ProjectToolService {
     for (const child of this.splits.values()) ids.add(child.profileId)
     return [...ids]
   }
+
+  /** A terminal tab remembers a distribution name, which could now identify another Linux home. */
+  async assertClosedForRepair(profileId: string): Promise<void> {
+    if (this.profileRecoveryRequired) throw new Error('Recover the saved tool tabs before repairing a workspace.')
+    await this.writing
+    if (this.projectsWithTools().includes(profileId)) throw new Error('Close the workspace’s tools, including detached windows, before repairing it.')
+    // A terminal for another distro or file under a different root is filtered out at load. A move must not
+    // make it eligible again on the next launch. Inspect the saved state too, without rewriting it on preview.
+    const text = await readFile(this.file, 'utf8').catch(error => {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      return null
+    })
+    if (text === null) return
+    const saved = JSON.parse(text) as { projects: { profileId: string; tabs: { kind: string }[] }[] }
+    if (saved.projects.some(entry => entry?.profileId === profileId && Array.isArray(entry.tabs)
+      && entry.tabs.some(tab => tab?.kind === 'wsl' || tab?.kind === 'file'))) {
+      throw new Error('This workspace has saved terminals or files. Open and close its tools to refresh the saved state before repair.')
+    }
+  }
+
   async removeProject(id: string): Promise<void> {
     // Revoke pending starts before the first await; helper setup can complete during bridge shutdown.
     const terminalIds = [...(this.projects.get(id)?.tabs ?? []), ...[...this.splits.values()].filter(child => child.profileId === id).map(child => child.tab)].map(tab => tab.id)

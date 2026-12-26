@@ -117,8 +117,8 @@ handle, only input/output/resize events.
   secrets. Check the draft for sensitive text before sending. Ctrl+click (Cmd+click on macOS) on a path shows it in the file manager
   instead, as does a click on a folder. Only files in the workspace folder or one of its worktrees are opened, and
   nothing in a file can run or reach the network. The Git panel's diff has **Open file**.
-- **[Desktop control](docs/desktop-control.md)** is off by default. On Windows one local Copilot session at a time
-  can use approved apps on your screen. Window captures mask other windows, even another copy of the same app.
+- **[Desktop control](docs/desktop-control.md)** is off by default. On Windows, native and WSL Copilot sessions
+  take turns using approved apps on your screen. Window captures mask other windows, even another copy of the same app.
   Bring a covered window forward and capture again. Ctrl+Alt+Shift+X stops control anywhere.
   On native Linux you can start a separate virtual X11 display in each worktree session. Launch test apps through
   that session’s helper so they can run side by side without covering each other. Use test data only. The Linux
@@ -957,16 +957,16 @@ maintenance to finish before updating.
 the review before installing an update. An idle review monitor can stay enabled.
 See [WSL review limits and recovery](docs/workflow-followups.md#wsl-review-limits-and-recovery).
 
-On Windows, choose **Stop terminals and update** to close local PowerShell terminals
-across all workspaces, including hidden tabs and split panes. Desktop cannot tell if
-PowerShell is idle. Commands may be interrupted and programs you started may keep
-running. Save input and finish jobs first. New terminal input cancels the attempt.
+Before updating, review the list of affected terminal panes across all workspaces,
+including hidden tabs and splits. **Cancel** leaves them running. Save input and
+finish jobs first. Desktop cannot tell whether Windows PowerShell is idle.
+**Stop terminals and update** may interrupt commands, and detached programs may keep running.
 
-On Linux, Desktop can offer to close idle local Bash terminals. It checks for an
-empty prompt and no running or stopped jobs, then checks again after you agree.
-Close unverified Bash terminals, other shells, WSL and SSH yourself when safe.
-Saved terminal tabs can reconnect, but split layouts, shell state and unsaved
-command history are lost when the shells close.
+For Bash on Linux or WSL, Desktop checks for an empty prompt and no running or
+stopped jobs before asking and again after you agree. New input cancels the attempt.
+If any pane is busy or cannot be verified, finish the work or close it manually when safe.
+SSH connections also need manual closure. Saved tabs return disconnected.
+**Connect** starts a fresh shell. See [terminal shutdown and recovery](docs/workspace-terminals.md#updates-and-recovery).
 
 - **Windows and AppImage** users can choose **Restart to update**.
 - **Debian and Ubuntu** users can choose **Open installer and quit**. Desktop saves a
@@ -1168,8 +1168,9 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   tracked by Desktop, excluding sessions closed before this feature or started outside Desktop. You can add and
   edit summaries in Sessions. Automatic close summaries and session export are unavailable for WSL.
 - **[Chat and meetings](#joining-meetings-from-wsl)** are available in shell-enabled sessions.
-- **WSL terminal** opens your interactive Linux shell in the workspace. A Windows project can still open a standalone
-  WSL terminal. That leaves the Windows project’s sessions and Git panel on Windows.
+- **WSL terminal** is the default shell in the Linux workspace or linked worktree. Choose **Windows PowerShell**
+  for host commands. The launcher shows the Windows home folder where it starts. Your agent and Git panel stay
+  in Linux, and the agent cannot control that Windows pane. A Windows project can still open a standalone WSL terminal.
 - **Workspace Folder** and file links open files within this folder. Linux names are case-sensitive. Previews are
   limited to 2 MiB. **Copy file** works independently of preview for Windows-compatible files up to 50 MiB.
   Use **Reload** to see changes. Links outside the workspace, symlinks, embedded file assets,
@@ -1200,6 +1201,9 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   after updating Desktop. Read-only sessions and other WSL CLIs do not receive these two helpers.
   After `/cwd`, these helpers and the meeting helper work in subfolders of the same repository. Elsewhere they ask you to
   return with `/cwd` or restart the tab.
+- **[Windows desktop control](docs/desktop-control.md#copilot-in-wsl)** is off by default. Enable it in Settings
+  and restart a WSL Copilot session with shell access. Check the distribution, session, action and target in
+  the Windows prompt. WSL sessions can use approved application windows only. Press Ctrl+Alt+Shift+X to stop.
 - **Meetings** can be hosted or joined from a shell-enabled session. [Reviewers](#joining-meetings-from-wsl)
   run on Windows. Git and forge commands in the foreground use your Linux account and sign-in.
 - **Worktrees.** In the new-session dialog, set **Start in** to **A new Git worktree**. Desktop creates the worktree
@@ -1284,12 +1288,18 @@ using them on Linux. Links, hidden dotfiles, nested skills and reserved names ar
 12 skills, 64 entries and 4 MiB per batch, with up to 256 KiB per guide and 1 MiB per resource.
 
 Desktop sends its bundled helper to Linux over a private `wsl.exe` stream. It installs no service in the distribution.
-If the folder moves, restore its original location or open the new folder as another workspace. If you reinstall
-a distribution, add it again, even if it has the same name. Desktop checks the Windows registration before reuse.
+After moving a project or reinstalling a distribution, go to **Settings → Migration → Repair WSL workspace**.
+Select the installed distribution and enter the project's absolute Linux path. Review the registration, Git trust
+and saved tabs before confirming. A new registration detaches old tabs even if the distribution name is unchanged.
+
+To [back up or migrate WSL profiles](docs/migration.md#back-up-and-restore-wsl-workspaces), include **Desktop
+preferences and workspaces** in your ZIP. Copy or clone the Linux repositories separately. The ZIP excludes
+Linux project files, credentials, trust, sessions, worktrees and running processes. Map each profile explicitly
+when importing. Desktop checks the destination again before saving and leaves new sessions for you to start.
 
 WSL profiles require this version or later. Earlier versions that check workspace settings open the configuration
 read-only to prevent losing WSL profiles. Before downgrading, back up your settings and remove WSL workspaces
-in a supporting version. Portable exports omit WSL profiles.
+in a supporting version. Older ZIPs with no WSL definitions still import their other settings.
 
 To test file copying after `pnpm build`, run `node scripts/wsl-file-clipboard-check.mjs <distribution>` on
 Windows with a test distribution that has Linux Node.js 24 or later. The check creates a private folder under
@@ -1317,11 +1327,11 @@ and recent replies. They receive no working changes. Restarting the tab or losin
 ends the chat. If you switch conversations inside the Linux CLI, stop Chat yourself before starting
 a new one. Desktop may not detect that switch. Open **WSL · distribution** for missing prerequisites.
 
-The following controls are unavailable in WSL. To use them, start a compatible CLI in a local Windows project.
+The monitor button opens [Desktop control](docs/desktop-control.md#copilot-in-wsl) for eligible WSL Copilot
+sessions. The following controls are unavailable in WSL. To use them, start a compatible CLI in a local Windows project.
 
 | Control | What it does |
 | --- | --- |
-| Monitor | Opens **Desktop control** for Copilot CLI when allowed in Settings. |
 | **⟳** | Opens **Keep going and scheduled prompts** for Copilot CLI. |
 | Overlapping speech bubbles | Opens **Fork into side chat** for Copilot CLI, Claude Code or Codex in the main window. |
 

@@ -1,6 +1,7 @@
 import { join } from 'node:path'
 import { GIT_SUBSCRIPTION_MISSING } from './git-types.js'
-import { disconnectedWorkspace } from './wsl-process.js'
+import { checkDistribution, disconnectedWorkspace } from './wsl-process.js'
+import { PROFILE_GIT_STATES, validSessionWorktrees, type WslProfileCheck } from './wsl-protocol.js'
 import { GitTrustStore } from './git-trust.js'
 import type { WorkspaceProfile } from './types.js'
 import { WslClient, type WslGitHost } from './wsl-client.js'
@@ -13,6 +14,7 @@ type ClientFactory = (profileId: string, target: WslLocation, options: Construct
 export class WslWorkspaces {
   private readonly projects = new Map<string, WslClient>()
   private readonly reviewers = new Set<WslClient>()
+  private readonly checks = new Set<WslClient>()
   /**
    * One connection per worktree a workspace's sessions run in, beside the workspace's own. Each is rooted at its worktree,
    * so the worker keeps everything it does inside that one folder, exactly as it does for a workspace's folder.
@@ -34,6 +36,7 @@ export class WslWorkspaces {
     sessionWorktrees?(id: string): readonly string[]
     /** Tests replace host listing and worker startup. */
     disconnected?: typeof disconnectedWorkspace
+    checkDistribution?: typeof checkDistribution
     createClient?: ClientFactory
   }) {
     this.createClient = options.createClient ?? ((profileId, target, clientOptions) => new WslClient(profileId, target, clientOptions))
@@ -77,6 +80,34 @@ export class WslWorkspaces {
       this.stores.set(distribution.guid, store)
     }
     return store
+  }
+
+  /** No cached connection or picker can attest to a new registration. Worker startup checks it, then we check again. */
+  async verifyProfile(target: WslLocation, worktrees: string[], signal: AbortSignal): Promise<WslProfileCheck> {
+    signal.throwIfAborted()
+    if (this.stopped || !validDistribution(target) || !validLinuxRoot(target.root) || !validSessionWorktrees(worktrees)) {
+      throw new Error('Choose a WSL distribution and an absolute Linux folder.')
+    }
+    const client = this.createClient('migration', target, { trust: this.trust(target), signal })
+    this.checks.add(client)
+    const cancel = () => client.close()
+    signal.addEventListener('abort', cancel, { once: true })
+    try {
+      const check = await client.call({ op: 'profile-check', worktrees })
+      if (!check || typeof check.identity !== 'string' || !/^\d{1,24}:\d{1,24}:-?\d{1,24}$/.test(check.identity)
+        || !PROFILE_GIT_STATES.includes(check.git) || !validSessionWorktrees(check.linked)
+        || check.linked.some(path => path === target.root || !worktrees.includes(path))
+        || (['none', 'parent', 'unavailable'].includes(check.git) ? check.configHash !== null
+          : typeof check.configHash !== 'string' || !/^[0-9a-f]{64}$/.test(check.configHash))) throw new Error('Invalid WSL verification result.')
+      await (this.options.checkDistribution ?? checkDistribution)(target, signal)
+      if (this.stopped || client.closed) throw new Error('WSL disconnected during verification.')
+      return { identity: check.identity, git: check.git, configHash: check.configHash, linked: check.linked }
+    } finally {
+      signal.removeEventListener('abort', cancel)
+      this.checks.delete(client)
+      client.close()
+      signal.throwIfAborted()
+    }
   }
 
   /** A workspace that moved to another distribution or folder leaves its sessions' worktrees behind too. */
@@ -199,7 +230,9 @@ export class WslWorkspaces {
     void this.existing(id)?.syncSessionWorktrees().catch(() => {})
   }
 
-  busy(id: string): boolean { return this.projects.get(id)?.busy ?? false }
+  busy(id: string): boolean {
+    return !!this.projects.get(id)?.busy || [...this.sessions.values()].some(entry => entry.profileId === id && entry.client.busy)
+  }
   repoFolder(id: string, repoId: string): string | null { return this.existing(id)?.repoFolder(repoId) ?? null }
   unsubscribe(sender: number): void { for (const client of this.projects.values()) client.unsubscribe(sender) }
   pause(paused: boolean): void {
@@ -208,9 +241,11 @@ export class WslWorkspaces {
   remove(id: string): void {
     this.projects.get(id)?.close()
     this.closeSessions(id)
+    this.claims.delete(id)
   }
   dispose(): void {
     this.stopped = true
+    for (const client of this.checks) client.close()
     for (const client of this.reviewers) client.close()
     for (const client of [...this.pickers.values(), ...this.projects.values(), ...[...this.sessions.values()].map(entry => entry.client)]) client.close()
   }

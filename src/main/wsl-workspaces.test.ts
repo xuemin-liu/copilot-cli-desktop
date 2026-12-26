@@ -25,7 +25,7 @@ const startup = Buffer.concat([
 const flush = () => new Promise(resolve => setImmediate(resolve))
 
 /** Workspaces whose workers are in-memory streams that answer each request with `answer`. */
-function workspaces(answer: (request: WslRequest) => unknown) {
+function workspaces(answer: (request: WslRequest) => unknown, checkDistribution?: typeof import('./wsl-process.js').checkDistribution) {
   const workers: Array<{ exit(): void; requests: WslRequest[] }> = []
   const events: [number, string][] = []
   const clients: WslClient[] = []
@@ -53,6 +53,7 @@ function workspaces(answer: (request: WslRequest) => unknown) {
     return child as unknown as ChildProcessWithoutNullStreams
   }
   const wsl = new WslWorkspaces({
+    ...(checkDistribution ? { checkDistribution } : {}),
     gitHost: { idle: () => false, confirm: async () => false },
     userData: () => tmpdir(),
     profile: id => id === profileId ? { id, wsl: project } as unknown as WorkspaceProfile : undefined,
@@ -76,6 +77,43 @@ test('storage requests are rejected even before a WSL client exists and never wa
   }
   assert.equal(clients.length, 0)
   assert.equal(workers.length, 0)
+  wsl.dispose()
+})
+
+test('a migration verifies the registration on a dedicated one-shot worker and never reuses a workspace client', async () => {
+  const paths = ['/worktrees/a']
+  const proof = { identity: '1:2:0', git: 'review', configHash: 'a'.repeat(64), linked: paths }
+  let installed = true
+  const { wsl, workers, clients } = workspaces(() => proof, async candidate => {
+    assert.deepEqual(candidate, project)
+    if (!installed) throw new Error('Registration replaced')
+  })
+  const session = wsl.forProfile(profileId)
+  await session.open()
+  const controller = new AbortController()
+  assert.deepEqual(await wsl.verifyProfile(project, paths, controller.signal), proof)
+  installed = false
+  await assert.rejects(wsl.verifyProfile(project, paths, controller.signal), /Registration replaced/)
+  assert.deepEqual(workers.map(worker => worker.requests), [[], ...Array(2).fill([{ op: 'profile-check', worktrees: paths }])])
+  assert.deepEqual(clients.map(client => client.closed), [false, true, true])
+  await assert.rejects(session.call({ op: 'profile-check', worktrees: [] }), /Invalid WSL profile check/)
+  assert.equal(wsl.existing(profileId), session)
+  wsl.dispose()
+})
+
+test('a cancelled or invalid migration verification leaves no worker or trusted result', async () => {
+  const proof = { identity: '1:2:0', git: 'none', configHash: null, linked: [] }
+  const controller = new AbortController()
+  let result = {}
+  const { wsl, workers, clients } = workspaces(() => result, async () => { controller.abort() })
+  for (result of [{ ...proof, linked: ['/unrequested'] }, { ...proof, identity: '' }, { ...proof, git: 'approved' }]) {
+    await assert.rejects(wsl.verifyProfile(project, [], controller.signal), /Invalid WSL verification/)
+  }
+  result = proof
+  await assert.rejects(wsl.verifyProfile(project, [], controller.signal), /abort/i)
+  await assert.rejects(wsl.verifyProfile(project, [], controller.signal), /abort/i)
+  assert.equal(workers.length, 4)
+  assert.ok(clients.every(client => client.closed))
   wsl.dispose()
 })
 

@@ -41,7 +41,7 @@ type GitRequest = Extract<WslRequest, { op: 'git' }>
 /** A read that timed out on its own. The channel stays open and the next poll may simply ask again. */
 export class WslReadTimeout extends Error {}
 
-const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['prompt-status', 'packs', 'plugins', 'browse', 'list', 'open', 'read', 'file-proof', 'clis', 'session-title', 'switch-read', 'worktrees', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'workflow-pull-check', 'rule-worktree', 'workflow-read', 'workflow-observe', 'workflow-checkout'])
+const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['desktop-current', 'prompt-status', 'packs', 'plugins', 'browse', 'profile-check', 'list', 'open', 'read', 'file-proof', 'clis', 'session-title', 'switch-read', 'worktrees', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'workflow-pull-check', 'rule-worktree', 'workflow-read', 'workflow-observe', 'workflow-checkout'])
 const READ_GIT = new Set(['status', 'diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'head-commit', 'branches', 'rescan'])
 // Room for timed-out reads whose answers may still arrive. Past it, the channel is closed as before.
 const MAX_EXPIRED = 64
@@ -147,8 +147,9 @@ export interface WslRelayEndpoint {
   close(): void
 }
 
-/** The browser and terminal relay of one launch. */
+/** The private session tools relay of one launch. */
 export interface WslToolsEndpoint extends WslRelayEndpoint {
+  desktop?: import('./desktop-control.js').WslDesktopEndpoint
   /** Whether this launch gets the terminal helper. Every request is still checked on its own. */
   terminal: boolean
   /** Told once whether this launch's Codex took the MCP server. */
@@ -156,6 +157,7 @@ export interface WslToolsEndpoint extends WslRelayEndpoint {
 }
 
 interface ClientOptions {
+  signal?: AbortSignal
   gitHost?: WslGitHost
   trust?: GitTrustStore
   relay?: WslRelayEndpoint
@@ -220,7 +222,7 @@ export class WslClient {
 
   protected async prepareWorker() {
     const [, bundle] = await Promise.all([
-      checkDistribution(this.target),
+      checkDistribution(this.target, this.options.signal),
       readFile(new URL('./wsl-worker.bundle.mjs', import.meta.url))
         .catch(() => { throw new Error('Could not read the bundled WSL workspace helper. Reinstall Desktop and try again.') }),
     ])
@@ -455,6 +457,7 @@ export class WslClient {
     const store = this.options.trust
     let approvalResult: boolean | null = null
     try {
+      if (this.profileId === 'migration' && (folder !== this.target.root || !['isTrusted', 'areIncludesApproved'].includes(action))) return
       if (!store || !trustActions.includes(action) || !validLinuxRoot(folder) || typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)
         || (folder !== this.target.root && !folder.startsWith(this.target.root === '/' ? '/' : this.target.root + '/')
           // Outside the workspace only a worktree its sessions run in now, and exactly that folder: never one below it.
@@ -488,7 +491,7 @@ export class WslClient {
       }
       this.close(new Error(request.op === 'browse' ? message : 'WSL timed out. Check the Linux workspace and reopen the tab.'))
       // A checkout gets the time the person allows worktrees, and a minute more so Linux Git reports its own timeout first.
-    }, request.op === 'prompt-status' ? 3000 : request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000
+    }, request.op === 'prompt-status' || request.op === 'desktop-current' ? 3000 : request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000
       : request.op === 'tier-run' || request.op === 'tier-prepare' || request.op === 'reviewer-turn' || request.op === 'reviewer-open' ? 660_000
       : request.op === 'usage' ? 3000 : request.op === 'quota' ? 25_000
       : request.op === 'change-plugin' ? 240_000
@@ -518,6 +521,7 @@ export class WslClient {
 
   async call<T extends WslRequest>(request: T, beforeSend?: () => void, authorizePublish?: () => Promise<boolean>): Promise<WslResponse<T>> {
     if (this.stopped) throw this.stopped
+    if ((this.profileId === 'migration') !== (request.op === 'profile-check')) throw new Error('Invalid WSL profile check.')
     if ((request.op === 'usage' || request.op === 'quota') && (!this.started || this.expired.size >= MAX_EXPIRED - 4)) throw this.disconnected()
     if (request.op === 'pull-publish' && !authorizePublish) throw new Error('Missing reviewer publication authorization.')
     const subscription = request.op === 'git' && request.args[0] === this.profileId
