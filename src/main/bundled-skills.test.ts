@@ -201,6 +201,21 @@ test('trust screen tracker: refuses while the prompt may be up, allows once the 
   assert.equal(tracker.blocked(now += 1_000), false, 'later output that mentions trust')
 })
 
+test('trust screen tracker only accepts a direct choice with settled output from a new screen', () => {
+  const tracker = new TrustScreenTracker(250)
+  const menu = 'Do you trust the files in this folder?\r\n1. Yes\r\n2. Yes, and remember'
+  tracker.noteOutput(menu, 1000)
+  tracker.noteInput('2')
+  tracker.noteOutput('\r\nLoading', 1200)
+  assert.equal(tracker.blocked(2000), true, 'digits outside a recognized menu are ordinary input')
+  tracker.noteSelection()
+  tracker.noteOutput(menu, 2100)
+  assert.equal(tracker.blocked(3000), true, 'redrawing the same menu is not enough')
+  tracker.noteOutput('\r\nInteractive · Manual Approval', 3200)
+  assert.equal(tracker.blocked(3250), true)
+  assert.equal(tracker.blocked(3600), false)
+})
+
 test('trust screen tracker: trust wording before any trust screen was answered blocks until the next Enter settles', () => {
   let now = 1_000
   const tracker = new TrustScreenTracker(250)

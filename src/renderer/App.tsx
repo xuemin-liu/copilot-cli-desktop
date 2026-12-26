@@ -3,6 +3,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import type { FormEvent, JSX } from 'react'
 import { MessageCircle } from 'lucide-react'
 import type { DesktopSessionTab, DesktopState, FanOutResult, SessionHistoryEntry, SessionWorktreeInfo } from '../main/types.js'
+import type { WslFanOutRequest } from '../main/types.js'
+import { WslFanOutReport, prefillWslAttempt, type WslFanOutReportData } from './components/WslFanOutReport.js'
 import { DiagnosticsView } from './components/DiagnosticsView.js'
 import { useRecentSessions } from './components/RecentSessionsDialog.js'
 import { Sidebar } from './components/Sidebar.js'
@@ -91,7 +93,7 @@ type InputDialog =
   | { kind: 'rename'; tabId: string; value: string; pending: boolean; error: string | null }
   | { kind: 'remote'; workspace: string; location: string; value: string; pending: boolean; error: string | null }
   | { kind: 'fork'; tabId: string; cli?: OtherCli; value: string; sourceSessionId: string; pending: boolean; error: string | null }
-  | { kind: 'fan-out'; value: string; count: number; pending: boolean; error: string | null }
+  | { kind: 'fan-out'; profileId: string; wsl?: WslFanOutRequest; stopping?: boolean; value: string; count: number; pending: boolean; error: string | null }
   /** A project folder the person picks next, or a general workspace named here (`value`), whose folder the desktop makes. */
   | { kind: 'add-workspace'; mode: 'project' | 'general' | 'wsl'; distro?: WslDistribution | undefined; value: string; pending: boolean; error: string | null }
   /** Names a session before it starts; `profileId` null means the active project. */
@@ -324,7 +326,7 @@ export function App(): JSX.Element {
   // True only while the workspace is on screen, so the shortcut cannot flip the saved state where no panel can show.
   const gitPanelAvailable = useRef(false)
   const [operationError, setOperationError] = useState<string | null>(null)
-  const [fanOutNotice, setFanOutNotice] = useState<string | null>(null)
+  const [fanOutNotice, setFanOutNotice] = useState<string | WslFanOutReportData | null>(null)
   const [peekReviewerByHost, setPeekReviewerByHost] = useState<Readonly<Record<string, string | null>>>({})
   const [focusedPeekTabId, setFocusedPeekTabId] = useState<string | null>(null)
   const openRegularTabCount = regularTabCount(state)
@@ -617,16 +619,26 @@ export function App(): JSX.Element {
 
   /** Start the sessions (main does that one by one), then paste the task into each prompt box once the CLI shows its prompt.
    * Nothing is sent: the person presses Enter in each session. A session that never gets ready is left alone and named. */
-  const startFanOut = async (profileId: string, prompt: string, count: number): Promise<void> => {
+  const startFanOut = async (profileId: string, prompt: string, count: number, wsl?: WslFanOutRequest): Promise<void> => {
     const label = `fan-out · ${prompt.replace(/\s+/g, ' ').slice(0, 40)}`
     let result: FanOutResult
     try {
-      result = await window.copilotDesktop.fanOut(profileId, label, count)
+      result = await window.copilotDesktop.fanOut(profileId, label, count, wsl)
     } catch (error) {
-      setInputDialog((current) => current ? { ...current, pending: false, error: error instanceof Error ? error.message : String(error) } : current)
+      setInputDialog(current => current?.kind === 'fan-out' ? { ...current, pending: false, stopping: false, error: errorMessage(error) } : current)
       return
     }
     setInputDialog(null)
+    if (wsl) {
+      const { runId, target } = wsl
+      setFanOutNotice({ runId, distro: target.name, prompt, result, pastes: {} })
+      await Promise.all(result.tabIds.map(async tabId => {
+        const outcome = await prefillWslAttempt(runId, tabId, prompt)
+        setFanOutNotice(current => current && typeof current !== 'string' && current.runId === runId
+          ? { ...current, pastes: { ...current.pastes, [tabId]: outcome } } : current)
+      }))
+      return
+    }
     const notReady: string[] = []
     const elsewhere: string[] = []
     await Promise.all(result.tabIds.map(async (tabId) => {
@@ -739,9 +751,8 @@ export function App(): JSX.Element {
       return
     }
     if (inputDialog.kind === 'fan-out') {
-      if (!state.activeProfileId) return
       setInputDialog({ ...inputDialog, pending: true, error: null })
-      void startFanOut(state.activeProfileId, value, inputDialog.count)
+      void startFanOut(inputDialog.profileId, value, inputDialog.count, inputDialog.wsl)
       return
     }
     setInputDialog({ ...inputDialog, pending: true, error: null })
@@ -959,7 +970,7 @@ export function App(): JSX.Element {
   const generalActive = activeProfile?.general === true
   const closeConfirmTab = closeConfirm && state.tabs.find(tab => tab.id === closeConfirm.tabId)
   const closeDialog = closeConfirm && closeConfirmTab && (
-    <CloseSessionDialog tab={closeConfirmTab} context={{ ...buildSessionClosePromptContext(closeConfirmTab, state), source: closeConfirm.source }}
+    <CloseSessionDialog tab={closeConfirmTab} context={buildSessionClosePromptContext(closeConfirmTab, state)}
       pending={closeConfirm.pending} error={closeConfirm.error} showSummary={closeConfirm.summaryRequestId !== null}
       summary={closeConfirm.summary} onCancel={cancelCloseConfirm} onConfirm={confirmCloseTab} />
   )
@@ -1089,7 +1100,7 @@ export function App(): JSX.Element {
         peekTabId={activePeekTabId}
         cliQuotas={cliQuotas}
         onRefreshCliQuota={handleRefreshCliQuota}
-        canOpenTab={canOpenLocalTab} canOpenWslTab={canOpenWslTab}
+        canOpenTab={canOpenLocalTab} canOpenWslTab={canOpenWslTab} canFanOutWsl={state.maxSessionTabs - openRegularTabCount >= 2}
         collapsed={sidebarCollapsed}
         sessionNavigation={<nav className="session-navigation" aria-label="Session navigation">
           <button type="button" className="icon-button" aria-label="Back" title="Previous session"
@@ -1127,7 +1138,11 @@ export function App(): JSX.Element {
         onSwitchAgent={tabId => { if (!shortcutsBlocked()) setSwitchSourceId(tabId) }}
         onCreateTab={(profileId) => openNewSession(profileId)}
         onCreateTabWithAttachments={() => openNewSession(null, true)}
-        onFanOut={() => setInputDialog({ kind: 'fan-out', value: '', count: 3, pending: false, error: null })}
+        onFanOut={() => activeProfile && setInputDialog({
+          kind: 'fan-out', profileId: activeProfile.id, value: '', pending: false, error: null,
+          count: Math.max(2, Math.min(3, state.maxSessionTabs - openRegularTabCount)),
+          ...(activeProfile.wsl ? { wsl: { runId: crypto.randomUUID(), target: activeProfile.wsl } } : {}),
+        })}
         onOpenSettings={() => void window.copilotDesktop.openSettings()}
         onResumePicker={() => handleOperation(window.copilotDesktop.createTab('picker'))}
         onOpenRecent={recent.open}
@@ -1188,7 +1203,7 @@ export function App(): JSX.Element {
       </main>
       {fanOutNotice && (
         <div className="fan-out-notice" role="status">
-          <span>{fanOutNotice}</span>
+          {typeof fanOutNotice === 'string' ? <span>{fanOutNotice}</span> : <WslFanOutReport key={fanOutNotice.runId} data={fanOutNotice} />}
           <button type="button" className="icon-button" aria-label="Dismiss" onClick={() => setFanOutNotice(null)}>×</button>
         </div>
       )}
@@ -1251,6 +1266,10 @@ export function App(): JSX.Element {
               <>
                 <p>Starts the same task in several fresh sessions, each in its own Git worktree, one after another. The task is pasted into each prompt box; nothing is sent until you press Enter in each session.</p>
                 <p className="fork-hint">Each session is a separate Copilot conversation and uses premium requests on its own.</p>
+                {inputDialog.wsl && <p className="wsl-fan-out-preview">
+                  <strong>{inputDialog.wsl.target.name}</strong> · <code>{inputDialog.wsl.target.root}</code><br />
+                  Each branch starts at the current commit. Uncommitted changes stay here. Check folder trust in each tab.
+                </p>}
                 <label htmlFor="fan-out-count">Sessions</label>
                 <select id="fan-out-count" value={inputDialog.count} disabled={inputDialog.pending}
                   onChange={(event) => setInputDialog({ ...inputDialog, count: Number(event.target.value), error: null })}>
@@ -1313,6 +1332,8 @@ export function App(): JSX.Element {
               onChange={(event) => setInputDialog({ ...inputDialog, value: event.target.value, error: null })}
             />
             </>}
+            {inputDialog.kind === 'fan-out' && inputDialog.wsl && inputDialog.value.trim() &&
+              <p className="wsl-fan-out-preview"><strong>Preview for {inputDialog.count} sessions</strong><br />{inputDialog.value.trim()}</p>}
             {inputDialog.kind === 'add-workspace' && inputDialog.mode === 'general' && (
               <p className="fork-hint">The folder is created in your Documents folder, under Copilot Workspaces.</p>
             )}
@@ -1396,8 +1417,16 @@ export function App(): JSX.Element {
             )}
             {inputDialog.error && <p className="input-dialog-error" role="alert">{inputDialog.error}</p>}
             <div className="input-dialog-actions">
-              <button type="button" disabled={inputDialog.pending} onClick={() => setInputDialog(null)}>Cancel</button>
+              {inputDialog.kind === 'fan-out' && inputDialog.wsl && inputDialog.pending
+                ? <button type="button" disabled={inputDialog.stopping} onClick={() => {
+                  setInputDialog({ ...inputDialog, stopping: true })
+                  void window.copilotDesktop.stopWslFanOut(inputDialog.wsl!.runId).catch(error => {
+                    setInputDialog(current => current === null || current.kind !== 'fan-out' ? current : { ...current, stopping: false, error: errorMessage(error) })
+                  })
+                }}>{inputDialog.stopping ? 'Stopping after the current step…' : 'Stop'}</button>
+                : <button type="button" disabled={inputDialog.pending} onClick={() => setInputDialog(null)}>Cancel</button>}
               <button type="submit" className="primary-button" disabled={inputDialog.pending
+                || (inputDialog.kind === 'fan-out' && inputDialog.count > state.maxSessionTabs - openRegularTabCount)
                 || (inputDialog.kind === 'add-workspace' && inputDialog.mode === 'wsl' && (!inputDialog.distro || !inputDialog.value))
                 || (inputDialog.kind === 'new-session' && !!newSessionProfile?.wsl && !sessionClis?.length)
                 || (inputDialog.kind === 'new-session' && (newSessionOther || !!newSessionProfile?.wsl) && newSessionCliMissing !== null)}>

@@ -187,7 +187,9 @@ export interface CopilotDesktopBridge {
   onSidebarViewRequest(listener: (change: Partial<SidebarView>) => void): () => void
   /** Tells the main process the sidebar's current view so the View menu shows it checked. */
   reportSidebarView(view: SidebarView): Promise<void>
-  fanOut(profileId: string, label: string, count: number): Promise<FanOutResult>
+  fanOut(profileId: string, label: string, count: number, wsl?: import('../main/types.js').WslFanOutRequest): Promise<FanOutResult>
+  stopWslFanOut(runId: string): Promise<void>
+  pasteWslFanOut(runId: string, tabId: string, prompt: string): Promise<import('../main/types.js').WslFanOutPaste>
   connectRemoteSession(sessionId: string, workspace: string): Promise<DesktopState>
   activateTab(tabId: string): Promise<DesktopState>
   documentPeek(tabId: string, action: 'show' | 'hide' | 'focus' | 'blur'): Promise<void>
