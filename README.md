@@ -463,7 +463,7 @@ Use **New tab** beside the CLI for that session’s tools. Git, files, folders, 
 
 In the session toolbar, the branch icon toggles **Git**, the globe brings the session’s browser page forward, and the speech bubble opens **Chat**.
 
-With the CLI focused, **Ctrl+T** opens the new-session dialog in the main window. Click the **X** in the title bar or press **Ctrl+W** with the CLI focused to close the window and leave the CLI running. Select the session in the sidebar to reopen it. **Close session** stops the CLI. Switching back to **Single document** returns sessions to the main window without restarting them. Quitting the app stops all sessions.
+With the CLI focused, **Ctrl+T** opens the new-session dialog in the main window. Click the **X** in the title bar or press **Ctrl+W** with the CLI focused to close the window and leave the CLI running. Select the session in the sidebar to reopen it. **×** (Close session) in the session toolbar stops the CLI. Switching back to **Single document** returns sessions to the main window without restarting them. Quitting the app stops all sessions.
 
 Run `pnpm documents:check` for the isolated Electron check of both modes, window ownership and tool state.
 

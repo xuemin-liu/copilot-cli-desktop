@@ -959,7 +959,7 @@ export function App(): JSX.Element {
   const generalActive = activeProfile?.general === true
   const closeConfirmTab = closeConfirm && state.tabs.find(tab => tab.id === closeConfirm.tabId)
   const closeDialog = closeConfirm && closeConfirmTab && (
-    <CloseSessionDialog tab={closeConfirmTab} context={{ ...buildSessionClosePromptContext(closeConfirmTab, state), source: closeConfirm.source }}
+    <CloseSessionDialog tab={closeConfirmTab} context={buildSessionClosePromptContext(closeConfirmTab, state)}
       pending={closeConfirm.pending} error={closeConfirm.error} showSummary={closeConfirm.summaryRequestId !== null}
       summary={closeConfirm.summary} onCancel={cancelCloseConfirm} onConfirm={confirmCloseTab} />
   )
