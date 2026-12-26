@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createGitFixture } from './fixtures/git-fixture.js'
 import type { GitRunOptions, GitRunResult } from './git-runner.js'
 import { createLinuxWorktree, linuxWorktrees, WSL_WORKTREE_LAYOUT_UNSUPPORTED, WSL_WORKTREE_ROOT_REQUIRED, WSL_WORKTREE_TRUST_REQUIRED, type LinuxWorktreeChecks } from './wsl-linux-worktree.js'
 import { WSL_WORKTREE_PARTIAL } from './wsl-protocol.js'
+import { inspectLinuxAttempt, linuxFanOutBase } from './wsl-linux-worktree.js'
+import { runWslFanOut } from './wsl-fan-out.js'
 
 const name = 'desktop-fix-login-abcdef'
 const root = '/home/u/repo'
@@ -182,6 +184,65 @@ test('a submodule, an unreadable listing and a failed checkout stop with a reaso
   const odd = fake(undefined, { resolve: async () => 'relative/path' })
   await assert.rejects(createLinuxWorktree(root, { name, timeoutMinutes: 10 }, odd.git, trusted, odd.checks),
     { message: `The worktree ${name} was created at ${root}.worktrees/${name}, but that folder cannot be a WSL workspace.` })
+})
+
+test('WSL fan-out with Linux Git pins a local-only HEAD, isolates edits and protects both types of collision', { skip: process.platform === 'win32' }, async t => {
+  const fixture = await createGitFixture()
+  if (!fixture) return t.skip('Git unavailable')
+  try {
+    const git = { supported: true, runner: fixture.runner }
+    const repo = realpathSync.native(fixture.repo('project'))
+    const base = await linuxFanOutBase(repo, git, trusted)
+    assert.equal(fixture.plain(repo, 'remote').trim(), '')
+    const edits: string[] = []
+    const result = await runWslFanOut(base, 'Compare', 2, {
+      check() {},
+      inspect: branch => inspectLinuxAttempt(repo, branch, git, trusted),
+      async launch(index, name, start, made) {
+        const { path } = await createLinuxWorktree(repo, { name, start, timeoutMinutes: 1 }, git, trusted)
+        made(path)
+        assert.equal(fixture.plain(path, 'rev-parse', 'HEAD').trim(), base.head)
+        assert.equal(fixture.plain(path, 'branch', '--show-current').trim(), name)
+        const edit = join(path, 'edit')
+        assert.ok(!existsSync(edit))
+        writeFileSync(edit, String(index))
+        edits.push(edit)
+        if (index === 1) fixture.plain(repo, 'commit', '--allow-empty', '-m', 'moved')
+        return 'tab-' + index
+      },
+    })
+    assert.equal(result.stopped, null)
+    assert.notEqual(fixture.plain(repo, 'rev-parse', 'HEAD').trim(), base.head)
+    assert.deepEqual(edits.map(path => readFileSync(path, 'utf8')), ['1', '2'])
+    assert.ok(!existsSync(join(repo, 'edit')))
+    for (const collision of ['branch', 'folder']) {
+      let existing = ''
+      let path = ''
+      const refused = await runWslFanOut(base, 'Collision', 2, {
+        check() {},
+        async inspect(branch) {
+          existing = branch
+          path = join(repo + '.worktrees', branch)
+          if (collision === 'branch') fixture.plain(repo, 'branch', branch)
+          else { mkdirSync(path); writeFileSync(join(path, 'keep'), 'important') }
+          return inspectLinuxAttempt(repo, branch, git, trusted)
+        },
+        async launch() { throw new Error('unexpected launch') },
+      })
+      assert.equal(refused.stopped, 'Already exists: ' + collision + '. Left untouched.')
+      assert.equal(refused.wsl?.attempts[0]?.status, 'not-created')
+      assert.equal(existsSync(path), collision === 'folder')
+      assert.equal(fixture.plain(repo, 'branch', '--list', existing).trim(), collision === 'branch' ? existing : '')
+      if (collision === 'folder') assert.equal(readFileSync(join(path, 'keep'), 'utf8'), 'important')
+    }
+    const sub = join(repo, 'sub')
+    mkdirSync(sub)
+    await assert.rejects(linuxFanOutBase(sub, git, trusted), /repository root/)
+    const unborn = join(fixture.root, 'unborn')
+    mkdirSync(unborn)
+    fixture.plain(unborn, 'init')
+    await assert.rejects(linuxFanOutBase(unborn, git, trusted), /at least one commit/)
+  } finally { fixture.cleanup() }
 })
 
 // Linux paths and links: the Windows runners check the rules above with the answers of a pretend repository.

@@ -66,7 +66,8 @@ handle, only input/output/resize events.
 - **Fan out** (⫶ in the sidebar): start the same task in two to five fresh sessions, each in
   its own Git worktree, one after another. The task is pasted into each prompt box and
   nothing is sent until you press Enter in each session; the sessions share a label in the
-  sidebar, and the Git panel's worktree list lets you compare and keep one.
+  sidebar. Compare them in the Git panel using the worktree list for local projects or
+  the repository switcher for [WSL workspaces](#wsl-workspaces).
 - A standard collapsible AI-tool sidebar with workspace/session search,
   grouped or flat session views, manual/last-activity ordering, named recent
   workspace profiles, manual session naming, attachment-aware session
@@ -1244,11 +1245,30 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   is no longer one does not start and says so. Configured reviewers automatically receive requested
   changes from the session's worktree. Configured reviewers work in private Linux checkouts.
 
-  Desktop does not remove any of these worktrees, also when the tab closes: run `git worktree remove <path>` and
-  delete the branch in a WSL terminal. A checkout that times out or is interrupted
-  can leave a partial folder, its branch and a locked worktree entry. Check `git worktree list`, run
-  `git worktree remove --force --force <path>` and delete the branch before you try again. A large repository may
-  need a longer **Worktree timeout (minutes)** in Settings. Submodules are not supported.
+  Submodules are unsupported. For large repositories, adjust **Worktree timeout (minutes)** in Settings.
+- **Fan out into sessions.** Open the repository root or a linked checkout in WSL. In the sidebar's **More
+  workspace actions** menu, choose **Fan out into sessions**. Preview the task, choose two to five Copilot
+  sessions and check the distribution and folder. Desktop needs that many free tabs, Linux Copilot and Linux Git.
+  Review Git settings in the Git panel if prompted. No remote is required. Every attempt branches from the
+  workspace's starting commit. Uncommitted files stay in the original folder.
+
+  Check each folder trust prompt yourself. If you control and trust all checkouts under `<repository>.worktrees`,
+  you can choose to trust that parent in Linux Copilot. Desktop waits up to two minutes for an empty, ready prompt
+  after launch. It never presses Enter. For a missed paste, use **Copy task** and check the draft before pasting.
+  Submit each attempt separately.
+
+  **Stop** prevents further attempts and allows an in-flight Git operation or session launch to finish.
+  The report lists branches and paths, including checkouts left behind if launch fails. The shared sidebar label
+  lasts until restart. Compare running tabs in the Git panel's repository switcher. For a closed tab or a
+  checkout without a session, choose **New session → Start in** or inspect the path in a WSL terminal.
+
+  **Recovery and cleanup.** Closing a tab leaves the WSL worktree and branch in place. After a timeout or
+  disconnect, check `git worktree list --porcelain`, `git branch --list` and the reported folder before retrying.
+  A branch, a partial folder or a locked registration can remain. Leave existing or uncertain work untouched.
+  Check `git -C "<path>" status` and `git -C "<path>" diff HEAD` for each checkout. Compare committed changes
+  with `git diff <branch-a> <branch-b>`. Preserve useful commits and untracked files first. Once a checkout
+  is clean and unused, run `git worktree remove "<path>"` from the main checkout, then `git branch -d <branch>`
+  for a merged branch you no longer need. If Git refuses, inspect the reason before proceeding.
 - **Automation** in WSL projects is limited to rules for [new pull requests](docs/workflow-automations.md#pull-request-reviews).
   They need Linux `gh`, signed in, and post as that account. Unavailable are issue and CI rules, automatic tasks, PR
   follow-ups, PR automation started from chat, project schedules and manual PR review tiers. Use **Skills → review-meeting**, **review-and-fix-pr** or **deliver-pr**

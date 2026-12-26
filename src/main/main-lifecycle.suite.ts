@@ -11397,6 +11397,143 @@ async function linkedWorktree(directory: string, name: string, branch: string): 
 
 const sameFolderText = (left: string | null, right: string): boolean => left !== null && left.replace(/[\\/]+$/, '').toLowerCase() === right.replace(/[\\/]+$/, '').toLowerCase()
 
+function wslFanOutFixture(h: Harness, multipleDocuments = false) {
+  const target = { name: 'Ubuntu', guid: randomUUID(), root: '/home/u/repo' }
+  const project = createWorkspaceProfile(target, 'read-only')
+  const run = { runId: randomUUID(), target }
+  const head = 'a'.repeat(40)
+  const starts: string[] = []
+  const hooks: { checkout?: () => Promise<void> } = {}
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), multipleDocuments, profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  h.stubWsl(async (id, request, root) => {
+    assert.equal(id, project.id)
+    const { name, start, session } = request as unknown as { name: string; start: string; session: import('./wsl-protocol.js').WslSession }
+    const path = target.root + '.worktrees/' + name
+    switch (request.op) {
+      case 'fan-out-base':
+        assert.equal(session.launch.worktree, false)
+        return { main: target.root, head }
+      case 'fan-out-inspect': return { path, branch: false, folder: false, registered: false }
+      case 'worktree':
+        assert.equal(start, head)
+        starts.push(path)
+        await hooks.checkout?.()
+        return { path }
+      case 'worktrees': {
+        const branch = request.path?.split('/').at(-1)
+        return [{ path: request.path, name: branch, branch }]
+      }
+      case 'launch': {
+        assert.equal(root, starts.at(-1))
+        assert.equal(session.preset, 'read-only')
+        assert.equal(session.automatic, undefined)
+        const sessionId = randomUUID()
+        return { program: '/bin/copilot', args: ['--session-id=' + sessionId], sessionId, warning: null, version: '1.0.129' }
+      }
+      default: throw new Error('Unexpected request: ' + request.op)
+    }
+  }, path => path)
+  h.startableWsl()
+  const start = async () => h.request<FanOutResult>('desktop:fan-out', project.id, 'fan-out · Compare', 2, run)
+  return { project, run, hooks, starts, start }
+}
+
+for (const multiple of [false, true]) test('WSL fan-out groups the exact sessions and pastes once without Enter, multiple documents ' + multiple, () => fixture(async h => {
+  const { project, run, starts, start } = wslFanOutFixture(h, multiple)
+  const result = await start()
+  assert.equal(result.stopped, null)
+  const tabs = (await h.request('desktop:get-state')).tabs
+  assert.equal(new Set(starts).size, 2)
+  assert.deepEqual(tabs.map(tab => tab.wslWorktree?.path), starts)
+  assert.deepEqual(tabs.map(tab => tab.id), result.tabIds)
+  assert.ok(tabs[0]?.fanOutGroupId)
+  for (const tab of tabs) {
+    assert.equal(tab.workspaceProfileId, project.id)
+    assert.equal(tab.fanOutLabel, result.label)
+    assert.equal(tab.fanOutGroupId, tabs[0]?.fanOutGroupId)
+    assert.equal(tab.wslDistro, 'Ubuntu')
+    const control = h.simulateLinuxPrompt(tab.id, async () => null)
+    const paste = (id: string) => h.request<string>('desktop:paste-wsl-fan-out', id, tab.id, 'Compare')
+    assert.equal(await paste(randomUUID()), 'skipped')
+    control.screen = 'approval'
+    assert.equal(await paste(run.runId), 'waiting')
+    control.screen = 'empty'
+    assert.equal(await paste(run.runId), 'pasted')
+    assert.equal(await paste(run.runId), 'skipped')
+  }
+  for (const spawn of h.spawns) assert.deepEqual(spawn.written, ['\x1b[200~Compare\x1b[201~'])
+}))
+
+test('WSL fan-out skips a user-edited draft and never follows a popped-out terminal', () => fixture(async h => {
+  const { start, run } = wslFanOutFixture(h)
+  const result = await start()
+  assert.equal(result.stopped, null)
+  const [first, second] = result.tabIds
+  h.simulateLinuxPrompt(first!, async () => null)
+  h.simulateLinuxPrompt(second!, async () => null)
+  await h.request('desktop:write-tab', first, 'My own task')
+  await h.request('desktop:write-tab', first, '\x03')
+  await h.request('desktop:pop-out-tab', second)
+  const paste = (id: string) => h.request<string>('desktop:paste-wsl-fan-out', run.runId, id, 'Compare')
+  assert.equal(await paste(first!), 'skipped')
+  assert.equal(await paste(second!), 'elsewhere')
+  assert.ok(!h.spawns.some(spawn => spawn.written.join('').includes('Compare')))
+}))
+
+test('WSL fan-out records a created checkout when PTY startup rolls back after registration', () => fixture(async h => {
+  const { start, starts, hooks } = wslFanOutFixture(h)
+  hooks.checkout = async () => {
+    if (starts.length === 2) h.setNextSpawn(async () => { throw new Error('Launch failed') })
+  }
+  const result = await start()
+  assert.match(result.stopped ?? '', /Launch failed/)
+  assert.deepEqual(result.wsl?.attempts.map(row => row.path), starts)
+  assert.deepEqual(result.wsl?.attempts.map(row => row.status), ['started', 'created'])
+  assert.equal(result.tabIds.length, 1)
+  assert.deepEqual((await h.request('desktop:get-state')).tabs.map(t => t.id), result.tabIds)
+}))
+
+test('WSL fan-out checks saved capacity before the first checkout', () => fixture(async h => {
+  const target = { name: 'Ubuntu', guid: randomUUID(), root: '/home/u/repo' }
+  const project = createWorkspaceProfile(target)
+  project.tabs = Array.from({ length: MAX_MAX_SESSION_TABS - 1 }, () => ({ title: 'Saved', lastSessionId: randomUUID() }))
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.stubWsl(() => { throw new Error('Unexpected Linux call') }, path => path)
+  await assert.rejects(h.request('desktop:fan-out', project.id, 'Compare', 2, { runId: randomUUID(), target }), /room for 1 more saved tab/)
+}))
+
+test('WSL fan-out ignores stale Stop and waits for an in-flight checkout', () => fixture(async h => {
+  const { run, hooks, starts, start } = wslFanOutFixture(h)
+  hooks.checkout = async () => {
+    await h.request('desktop:stop-wsl-fan-out', randomUUID())
+    await assert.rejects(start(), /already starting/)
+    if (starts.length === 2) await h.request('desktop:stop-wsl-fan-out', run.runId)
+  }
+  const result = await start()
+  assert.match(result.stopped ?? '', /Stopped at your request/)
+  assert.deepEqual(result.wsl?.attempts.map(row => row.status), ['started', 'created'])
+  assert.equal(h.spawns.length, 1)
+}))
+
+test('WSL fan-out ignores stale scrollback at folder trust and recognizes a live narrow prompt', () => fixture(async h => {
+  const { start, run } = wslFanOutFixture(h)
+  const result = await start()
+  assert.equal(result.stopped, null)
+  const [first, second] = result.tabIds
+  const paste = (id: string) => h.request<string>('desktop:paste-wsl-fan-out', run.runId, id, 'Compare')
+  h.spawns[0]!.emitData('open sidebar\r\nDo you trust this folder?')
+  h.spawns[1]!.emitData('\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ \r\n────────\r\nInteractive · Manual Approval · / commands')
+  await waitFor(() => paste(second!), result => result === 'pasted', 'narrow WSL prompt')
+  assert.equal(await paste(first!), 'waiting')
+  assert.deepEqual(h.spawns[0]!.written, [])
+  h.spawns[0]!.emitExit(1)
+  assert.equal(await paste(first!), 'gone')
+  assert.deepEqual(h.spawns[1]!.written, ['\x1b[200~Compare\x1b[201~'])
+}))
+
 test('a WSL new session in a worktree starts as a tab of the same workspace, in the folder Linux confirms', async () => fixture(async (harness) => {
   const distro = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555' }
   const project = createWorkspaceProfile({ ...distro, root: '/home/u/repo' }, 'read-only', 'continue')

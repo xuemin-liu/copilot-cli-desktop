@@ -221,7 +221,9 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
     return () => ipcRenderer.removeListener('desktop:sidebar-view-request', handler)
   },
   reportSidebarView: (view) => ipcRenderer.invoke('desktop:sidebar-view-changed', view),
-  fanOut: (profileId, label, count) => ipcRenderer.invoke('desktop:fan-out', profileId, label, count),
+  fanOut: (profileId, label, count, wsl) => ipcRenderer.invoke('desktop:fan-out', profileId, label, count, wsl),
+  stopWslFanOut: runId => ipcRenderer.invoke('desktop:stop-wsl-fan-out', runId),
+  pasteWslFanOut: (runId, tabId, prompt) => ipcRenderer.invoke('desktop:paste-wsl-fan-out', runId, tabId, prompt),
   connectRemoteSession: (sessionId) => ipcRenderer.invoke('desktop:connect-remote-session', sessionId),
   activateTab: (tabId) => ipcRenderer.invoke('desktop:activate-tab', tabId),
   documentPeek: (tabId, action) => ipcRenderer.invoke('desktop:document-peek', tabId, action),
