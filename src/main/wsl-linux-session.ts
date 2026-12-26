@@ -1,4 +1,5 @@
 // Runs only under Linux Node inside the chosen distribution. No Windows launch settings or environment.
+import { assertAntigravityForkVersion, checkAntigravityForkStore, forkAntigravitySession } from './antigravity-fork.js'
 import { randomUUID } from 'node:crypto'
 import { realpath, stat, statfs } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -145,6 +146,13 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
   const launchConfig = resumed ? withoutUnusableSelection(cli, resumed, help) : wanted
   const unsupported = incompatibleOtherCliFields(cli, launchConfig, help)
   if (unsupported.length) throw new Error('Check the Linux ' + sessionCliLabel(cli) + ' settings for ' + unsupported.map(f => f.label).join(', ') + '.')
+  if (session.antigravityFork) {
+    if (cli !== 'antigravity' || !id || !strict || !help || !helpListsFlag(help, '--no-server')) {
+      throw new Error('Cannot resume this Antigravity fork in Linux.')
+    }
+    assertAntigravityForkVersion(version)
+    await checkAntigravityForkStore(id, cwd, process.env)
+  }
   const args = [...prefixArgs, ...conversationProcessArgs(cli, help),
     ...buildOtherCliLaunchArgs(cli, launchConfig), ...buildAgentCliArgs(cli, {
     id: sessionId, stored, inlineCodex: !!help && helpListsFlag(help, '--no-alt-screen'),
@@ -160,6 +168,35 @@ export async function linuxSession(cwd: string, session: WslSession): Promise<Li
 export class LinuxDiscoveries {
   private readonly pending = new Map<string, CodexSessionDiscovery | AntigravitySessionDiscovery>()
   private readonly taken = new Set<string>()
+  private pendingForks = 0
+  private uncertainFork = false
+
+  /** The worker owns one root. A fork is indexed before the host receives its ID. */
+  async forkAntigravity(cwd: string, source: string, launchId: string, signal: AbortSignal): Promise<string> {
+    if (!isForkSessionId(source) || !isForkSessionId(launchId)) throw new Error('Invalid Linux Antigravity fork.')
+    const resolution = await resolveCli('antigravity')
+    if (!('cli' in resolution)) throw new Error('Install Antigravity CLI in this distribution.')
+    const pid = await linuxLaunchPid(launchId)
+    const check = async () => {
+      if (await linuxLaunchPid(launchId) !== pid) throw new Error('The Linux session changed.')
+      await checkSourceOwner({ cli: 'antigravity', id: source, pid }, { cwd, env: process.env })
+    }
+    await check()
+    let sent = false
+    this.pendingForks++
+    try {
+      const id = await forkAntigravitySession(resolution, cwd, process.env, source, async () => {
+        await check()
+        sent = true
+      }, signal)
+      if (this.taken.has(id)) throw new Error('This Antigravity fork is already open.')
+      this.taken.add(id)
+      return id
+    } catch (error) {
+      if (sent) this.uncertainFork = true
+      throw error
+    } finally { this.pendingForks-- }
+  }
 
   private create(cwd: string, cli: 'codex' | 'antigravity', launchId?: string, before?: string[]) {
     const claim = (id: string) => {
@@ -169,7 +206,8 @@ export class LinuxDiscoveries {
     }
     // A concurrent switch can publish a native session even when its worker never returns an ID.
     // Verify ownership before reserving any candidate, including during a final check or restored scan.
-    const restored = { ...(before ? { before } : {}), ...(launchId ? { mayClaim: async (id: string) => {
+    const restored = { ...(before ? { before } : {}), ...(launchId || cli === 'antigravity' ? { mayClaim: async (id: string) => {
+      if (!launchId) return !this.pendingForks && !this.uncertainFork
       const pid = await linuxLaunchPid(launchId).catch(() => null)
       return ownsDiscoveredCloseSummary(cli, id, pid, process.env)
     } } : {}) }

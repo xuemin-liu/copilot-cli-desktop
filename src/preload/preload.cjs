@@ -264,6 +264,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   useCliSettings: (tabId, keys) => ipcRenderer.invoke('desktop:use-cli-settings', tabId, keys),
   chooseTabFolder: (tabId) => ipcRenderer.invoke('desktop:choose-tab-folder', tabId),
   unloadTab: (tabId) => ipcRenderer.invoke('desktop:unload-tab', tabId),
+  forkAntigravityTab: (tabId, sourceId, title) => ipcRenderer.invoke('desktop:fork-antigravity-tab', tabId, sourceId, title),
   forkSideChat: (tabId, sourceSessionId, title) => ipcRenderer.invoke('desktop:fork-side-chat', tabId, sourceSessionId, title),
   writeTab: (tabId, data, gitCursorContext) => ipcRenderer.invoke('desktop:write-tab', tabId, data, gitCursorContext),
   retryCodexVoice: (tabId, processId, sequence) => ipcRenderer.invoke('desktop:retry-codex-voice', tabId, processId, sequence),

@@ -748,7 +748,9 @@ export function App(): JSX.Element {
     const request = inputDialog.kind === 'remote'
       ? window.copilotDesktop.connectRemoteSession(value)
       : inputDialog.kind === 'fork'
-        ? window.copilotDesktop.forkSideChat(inputDialog.tabId, inputDialog.sourceSessionId.trim(), value)
+        ? inputDialog.cli === 'antigravity'
+          ? window.copilotDesktop.forkAntigravityTab(inputDialog.tabId, inputDialog.sourceSessionId, value)
+          : window.copilotDesktop.forkSideChat(inputDialog.tabId, inputDialog.sourceSessionId.trim(), value)
       : window.copilotDesktop.renameTab(inputDialog.tabId, value)
     finish(request)
   }
@@ -998,7 +1000,7 @@ export function App(): JSX.Element {
       onChooseFolder={(tabId) => handleOperation(window.copilotDesktop.chooseTabFolder(tabId))}
       onShowLog={(tabId) => showLog(tabId)}
       onCreate={() => openNewSession()}
-      onFork={(tab) => setInputDialog({ kind: 'fork', tabId: tab.id, ...(tab.cli ? { cli: tab.cli } : {}), value: `Side: ${tab.title}`.slice(0, 120), sourceSessionId: tab.lastSessionId ?? '', pending: false, error: null })} />
+      onFork={(tab) => setInputDialog({ kind: 'fork', tabId: tab.id, ...(tab.cli ? { cli: tab.cli } : {}), value: (tab.cli === 'antigravity' ? `Fork of ${tab.title}` : `Side: ${tab.title}`).slice(0, MAX_SESSION_TITLE_CHARS), sourceSessionId: tab.lastSessionId ?? '', pending: false, error: null })} />
 
   if (state.windowSessionId) {
     const tab = state.tabs.find(tab => tab.id === state.windowSessionId)
@@ -1224,9 +1226,17 @@ export function App(): JSX.Element {
                 onClick={() => void pickImport()}>Import session…</button>
             )}
             <h2 id="input-dialog-title">
-              {inputDialog.kind === 'add-workspace' ? 'Add workspace' : inputDialog.kind === 'remote' ? 'Connect to remote session' : inputDialog.kind === 'fork' ? 'Fork into side chat' : inputDialog.kind === 'fan-out' ? 'Fan out into several sessions' : inputDialog.kind === 'new-session' ? (inputDialog.attachments ? 'New session with attachments' : 'New session') : 'Rename session'}
+              {inputDialog.kind === 'add-workspace' ? 'Add workspace' : inputDialog.kind === 'remote' ? 'Connect to remote session' : inputDialog.kind === 'fork' ? (inputDialog.cli === 'antigravity' ? 'Fork into new tab' : 'Fork into side chat') : inputDialog.kind === 'fan-out' ? 'Fan out into several sessions' : inputDialog.kind === 'new-session' ? (inputDialog.attachments ? 'New session with attachments' : 'New session') : 'Rename session'}
             </h2>
-            {inputDialog.kind === 'fork' && (
+            {inputDialog.kind === 'fork' && inputDialog.cli === 'antigravity' && (
+              <>
+                <p>Copy the saved conversation into a new Antigravity tab. Future messages stay separate.</p>
+                <p><strong>The new tab can edit shared files.</strong> It uses normal workspace permissions and shares the original folder and artifacts.
+                  Configured MCP servers and hooks may run when you fork.</p>
+                <p className="fork-hint">Source session <code>{inputDialog.sourceSessionId}</code>. If you switched conversations in the CLI, check this ID first.</p>
+              </>
+            )}
+            {inputDialog.kind === 'fork' && inputDialog.cli !== 'antigravity' && (
               <>
                 <p>Copies saved history into a separate right-hand terminal. The main session keeps running; later messages are not merged.</p>
                 <label htmlFor="fork-source-id">Source session UUID</label>
@@ -1401,7 +1411,7 @@ export function App(): JSX.Element {
                 || (inputDialog.kind === 'new-session' && (newSessionOther || !!newSessionProfile?.wsl) && newSessionCliMissing !== null)}>
                 {inputDialog.pending ? (inputDialog.kind === 'fan-out' ? 'Starting sessions…' : 'Working…') : inputDialog.kind === 'add-workspace'
                   ? (inputDialog.mode === 'wsl' ? (inputDialog.error ? 'Retry opening WSL folder' : 'Open WSL folder') : inputDialog.mode === 'general' ? 'Create workspace' : 'Choose folder…')
-                  : inputDialog.kind === 'remote' ? 'Connect' : inputDialog.kind === 'fork' ? 'Fork side chat' : inputDialog.kind === 'fan-out' ? `Start ${inputDialog.count} sessions` : inputDialog.kind === 'new-session' ? (inputDialog.attachments ? 'Choose files…' : 'Start session') : 'Rename'}
+                  : inputDialog.kind === 'remote' ? 'Connect' : inputDialog.kind === 'fork' ? (inputDialog.cli === 'antigravity' ? 'Fork into new tab' : 'Fork side chat') : inputDialog.kind === 'fan-out' ? `Start ${inputDialog.count} sessions` : inputDialog.kind === 'new-session' ? (inputDialog.attachments ? 'Choose files…' : 'Start session') : 'Rename'}
               </button>
             </div>
           </form>

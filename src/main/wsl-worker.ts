@@ -452,6 +452,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       }
       return shared
     }
+    case 'antigravity-fork': return discoveries.forkAntigravity(root, request.sourceId, request.launchId, sideForks.signal)
     case 'side-fork': return linuxSideFork(root, request, sideForks.signal)
     case 'launch': {
       if (request.session.side) return linuxSideSession(root, request.session)
@@ -555,7 +556,7 @@ const reader = new FrameReader(({ id, request, publishResult, approvalResult, ch
   }
   if (stopping) return
   const work = handle(request as WslRequest, id)
-  if (['change-pack', 'side-fork'].includes((request as WslRequest).op)) packWrites.add(work)
+  if (['change-pack', 'side-fork', 'antigravity-fork'].includes((request as WslRequest).op)) packWrites.add(work)
   void work.then(result => send({ id, result })).catch(error => {
     send({ id, error: (error instanceof Error ? error.message : 'WSL request failed.').slice(0, 2048) })
   }).finally(() => packWrites.delete(work))

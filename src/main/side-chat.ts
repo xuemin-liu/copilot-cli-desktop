@@ -30,7 +30,7 @@ export const SIDE_CHAT_PERMISSION_WARNING = 'Read/search tools only; shared work
 
 /**
  * The other CLIs a side chat can fork. Each has a fork that copies a stored conversation and launch flags that keep the
- * fork from changing anything. Antigravity has neither: no fork command, and its plan mode can be left from inside.
+ * fork from changing anything. Antigravity forks into an ordinary tab because its CLI lacks these restrictions.
  */
 export const SIDE_CHAT_OTHER_CLIS = ['claude', 'codex'] as const
 export type SideChatOtherCli = typeof SIDE_CHAT_OTHER_CLIS[number]

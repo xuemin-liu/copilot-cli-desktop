@@ -145,6 +145,7 @@ export interface CopilotDesktopBridge {
   removeProfile(profileId: string): Promise<DesktopState>
   /** `title` names the session; empty or absent uses the project's name. */
   createTab(resumeMode?: ResumeMode | null, profileId?: string, title?: string | null, options?: NewSessionOptions | null): Promise<DesktopState>
+  forkAntigravityTab(tabId: string, sourceId: string, title: string): Promise<DesktopState>
   forkSideChat(tabId: string, sourceSessionId: string, title: string): Promise<DesktopState>
   createTabWithAttachments(title?: string | null, options?: NewSessionOptions | null): Promise<DesktopState>
   wslFiles(target: import('../main/wsl-attachments.js').FileTarget): Promise<import('../main/wsl-attachments.js').FilePicker>

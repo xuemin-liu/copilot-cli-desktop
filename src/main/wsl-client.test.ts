@@ -593,11 +593,13 @@ test('a change that times out or loses its connection reports an unknown result 
   }
 })
 
-test('a side chat fork may take three minutes, and one that was cut off says a copy may exist', async t => {
+for (const op of ['side-fork', 'antigravity-fork'] as const) test(op + ' may take three minutes and warns about a possible copy on failure', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   for (const ending of ['timed out', 'disconnected'] as const) {
     const { client, exit, flush } = await connected(t)
-    const fork = client.call({ op: 'side-fork', cli: 'copilot', sourceId: '45e2a568-f602-49c7-952b-00ce0012cd89', own: true, title: 'Side' })
+    const sourceId = '45e2a568-f602-49c7-952b-00ce0012cd89'
+    const fork = client.call(op === 'side-fork' ? { op, cli: 'copilot', sourceId, own: true, title: 'Side' }
+      : { op, sourceId, launchId: '55555555-5555-4555-8555-555555555555' })
     await flush()
     assert.equal(client.busy, true, 'an update waits for it')
     t.mock.timers.tick(180_000 - 1)
