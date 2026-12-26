@@ -241,15 +241,21 @@ for (const pauseAt of ['inspection','account check']) test('a paused Linux revie
   assert.equal(restored.views().project?.expected.length,0)
 })
 
-for (const scenario of ['declined','paused','limit']) test('unpublished clean Linux reviews keep watching across restart, '+scenario,async t=>{
+for (const scenario of ['declined','paused','limit','findings']) test(scenario==='findings'
+  ? 'published Linux findings wait for a Tasks extension after three continuations per head'
+  : 'unpublished clean Linux reviews keep watching across restart, '+scenario,async t=>{
   const pause=scenario==='paused'
+  const findings=scenario==='findings'
   const items:object[]=[]
-  const dir=await mkdtemp(join(tmpdir(),'linux-decline-'))
-  const tasks=new WorkflowStore(join(dir,'tasks.sqlite'))
+  const posts:string[]=[]
+  const dir=await mkdtemp(join(tmpdir(),'linux-monitor-'))
+  const taskFile=join(dir,'tasks.sqlite')
+  let tasks=new WorkflowStore(taskFile)
   const file=join(dir,'jobs.sqlite')
   const repo={full_name:repository},base='b'.repeat(40)
-  let head='a'.repeat(40),closed=false,allowed=true,opens=0,posts=0,questions=0
-  const client={async call(req:WslRequest){
+  let head='a'.repeat(40),closed=false,allowed=true,opens=0,questions=0,lastReplies=''
+  const client={async call(req:WslRequest,before?:()=>void,authorize?:()=>Promise<boolean>){
+    before?.()
     switch(req.op){
       case 'workflow-pull-check': return {calls:5,rateLimited:false,check:{
         inspection:{complete:true,modifiedAgentConfigs:[]},
@@ -257,14 +263,24 @@ for (const scenario of ['declined','paused','limit']) test('unpublished clean Li
         snapshot:{head,base,items,actorId:7,open:true,merged:false,sameRepo:true,
           pull:{headRepo:repository,baseRepo:repository,headRef:'topic',baseRef:'main',number:1}}}}
       case 'reviewer-open': opens++;return '/tmp/copilot-local-review-ABC123'
-      case 'reviewer-turn': return JSON.stringify({verdict:'approved',summary:'Looks good',findings:[],followUps:[]})
+      case 'reviewer-turn':
+        lastReplies=req.turn.replies
+        return JSON.stringify(findings
+          ? {verdict:'findings',summary:'Check input',findings:['Blocking: missing validation'],followUps:[]}
+          : {verdict:'approved',summary:'Looks good',findings:[],followUps:[]})
       case 'reviewer-close': return null
-      case 'pull-publish': posts++;throw new Error('Unexpected post')
+      case 'pull-publish': {
+        assert.ok(await authorize!())
+        const id=items.length+1
+        posts.push(req.body)
+        items.push({id,kind:'issue',userId:req.actor,body:req.body})
+        return id
+      }
       default: throw new Error('Unexpected request')
     }
   },close(){}} as unknown as WslClient
   const host:ConstructorParameters<typeof LinuxReviewJobs>[1]={
-    tasks,paused:()=>false,allowed:()=>allowed,capacity:()=>true,changed(){},
+    get tasks(){return tasks},paused:()=>false,allowed:()=>allowed,capacity:()=>true,changed(){},
     confirm:async()=>{
       questions++
       if (pause && questions===1) {allowed=false;jobs.interrupt('project')}
@@ -276,44 +292,88 @@ for (const scenario of ['declined','paused','limit']) test('unpublished clean Li
   }
   let jobs=new LinuxReviewJobs(file,host)
   t.after(async()=>{jobs.close();tasks.close();await rm(dir,{recursive:true,force:true})})
+  const restart=()=>{
+    jobs.close()
+    tasks.close()
+    tasks=new WorkflowStore(taskFile)
+    jobs=new LinuxReviewJobs(file,host)
+  }
+  const checkCounts=(expected:number)=>{
+    assert.equal(opens,expected,'review starts')
+    assert.equal(posts.length,findings?expected:0,'published comments')
+    assert.equal(questions,findings?0:expected,'clean review confirmations')
+  }
+  const checkReady=(expected:number)=>{
+    checkCounts(expected)
+    assert.equal(tasks.list()[0]?.outcome,'ready')
+    if (findings) {
+      const body=posts.at(-1)!
+      assert.match(body,/Review complete with findings/)
+      assert.match(body,/Blocking: missing validation/)
+      assert.ok(body.includes('Reviewed head: '+head))
+      assert.ok(body.includes('Reviewed base: '+base))
+    } else assert.match(tasks.list()[0]!.summary,/not posted/)
+  }
   await jobs.start('project',url)
   await new Promise(resolve=>setImmediate(resolve))
-  assert.equal(questions,1)
-  jobs.close()
+  checkReady(1)
   allowed=true
-  jobs=new LinuxReviewJobs(file,host)
+  restart()
   await jobs.tick()
-  assert.equal(opens,1)
-  assert.equal(questions,1)
-  assert.equal(tasks.list()[0]?.outcome,'ready')
-  assert.match(tasks.list()[0]!.summary,/not posted/)
-  if (scenario==='limit') {
-    for(let i=1;i<=4;i++){
-      items.push({id:i,kind:'issue',userId:'7',body:'🤖 Author reply '+i})
-      if(i===4){
-        jobs.close()
-        jobs=new LinuxReviewJobs(file,host)
-      }
+  checkReady(1)
+  if (scenario==='limit' || findings) {
+    const reply=async(i:number)=>{
+      items.push({id:items.length+1,kind:'issue',userId:'7',body:'🤖 Author reply '+i})
       await jobs.tick()
     }
-    assert.equal(opens,4,'initial review plus three continuations')
-    const task=tasks.list()[0]!
-    assert.equal(task.outcome,'needs-input')
-    const offer=jobs.extensions().get(task.id)!
-    assert.ok(offer)
-    jobs.close()
-    jobs=new LinuxReviewJobs(file,host)
+    const taskId=tasks.list()[0]!.id
+    const checkWaiting=(expected:number)=>{
+      checkCounts(expected)
+      const task=tasks.list()[0]!
+      assert.equal(task.id,taskId)
+      assert.equal(task.outcome,'needs-input')
+      assert.match(task.summary,/Review limit reached/)
+      const offer=jobs.extensions().get(taskId)
+      assert.ok(offer)
+      return offer
+    }
+    for(let i=1;i<=3;i++){
+      await reply(i)
+      checkReady(i+1)
+      await jobs.tick() // A finding appearing in the next snapshot must not trigger itself.
+      checkReady(i+1)
+    }
+    restart()
+    await reply(4)
+    const offer=checkWaiting(4)
     await jobs.tick()
-    assert.equal(opens,4)
+    assert.equal(checkWaiting(4),offer)
+    restart()
+    await jobs.tick()
+    assert.equal(checkWaiting(4),offer)
     jobs.extendLimit(offer)
     assert.throws(()=>jobs.extendLimit(offer),/limit changed/)
     await jobs.tick()
-    await jobs.tick()
-    assert.equal(opens,5,'only the waiting input runs')
+    assert.match(lastReplies,/🤖 Author reply 4/)
+    checkReady(5)
     assert.equal(jobs.extensions().size,0)
+    await jobs.tick()
+    checkReady(5)
+    restart()
+    await jobs.tick()
+    checkReady(5)
+    assert.equal(jobs.extensions().size,0)
+
+    // The head change is itself a continuation. The old head's extension must not carry over.
     head='c'.repeat(40)
     await jobs.tick()
-    assert.equal(opens,6,'a new head gets a separate allowance')
+    checkReady(6)
+    await reply(5)
+    checkReady(7)
+    await reply(6)
+    checkReady(8)
+    await reply(7)
+    assert.notEqual(checkWaiting(8),offer)
     return
   }
   head='c'.repeat(40)
@@ -322,7 +382,7 @@ for (const scenario of ['declined','paused','limit']) test('unpublished clean Li
   assert.equal(questions,2)
   closed=true
   await jobs.tick()
-  assert.equal(posts,0)
+  assert.equal(posts.length,0)
   assert.equal(jobs.count(),0)
   assert.equal(jobs.has(repository,1),false)
 })
