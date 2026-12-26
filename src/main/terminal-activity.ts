@@ -8,6 +8,16 @@ import { isPassiveTerminalInput } from './session-task.js'
 
 const divider = /^[─━]{4,}$/
 const dividerFragment = /^[─━]+$/
+/** Claude writes a session's name into the rule above its composer. A name that leaves no room for dashes has only a space in
+ * front. Prose can look the same, so the caller also checks the row's width and that the prompt is directly below. */
+const titledRule = /^(?:[─━]+)? \S.* [─━]+$/
+const claudePrompt = /^❯(?:\s|$)/
+/** What Claude starts in the first column: its progress row, replies, and what the person sent. */
+const claudeMarker = /^[·✢✳✶✻✽*●❯]/
+/** `✻ Simmering… (15s · ↓ 516 tokens)`, at first without the brackets. A finished turn leaves `✻ Simmered for 16s`. */
+const claudeProgress = /^[·✢✳✶✻✽*] \S[^…]*…(?: \(.*)?$/
+/** The mode that starts Claude's footer. A narrow pane or a background shell leaves no other sign of an idle prompt. */
+const claudeMode = /^(?:⏵⏵|⏸) (?:manual mode|accept edits|plan mode|auto mode|bypass permissions) on(?: |$)/i
 const graphemes = new Intl.Segmenter()
 const interrupt = /\b(?:esc|ctrl\+c) (?:to )?(?:interrupt|stop)\b/i
 const menu = /\b(?:enter (?:to )?(?:select|confirm)|esc (?:to )?(?:cancel|back|close)|navigate · enter)\b/i
@@ -60,6 +70,18 @@ function hasCodexInterrupt(row: string): boolean {
 
 function hasCodexModelOrContext(footer: string): boolean {
   return /\d+% (?:context )?left\b/i.test(footer) || /^(?:gpt-|o\d|codex)[^·]+ · /i.test(footer)
+}
+
+/** Tips and tasks can stand between the progress row and the composer, but they are indented. The last marker in the first
+ * column decides, so a reply, a new prompt or a finished turn ends an earlier progress row. */
+function showsClaudeProgress(above: string[]): boolean {
+  return claudeProgress.test(above.findLast(row => claudeMarker.test(row))?.trimEnd() ?? '')
+}
+
+/** A narrow pane clips the footer's last hint. `· …` alone can be the interrupt hint too. */
+function clipsClaudeInterrupt(footer: string): boolean {
+  const hint = /· ([a-z ]*)…$/i.exec(footer)?.[1]
+  return hint !== undefined && 'esc to interrupt'.startsWith(hint.toLowerCase())
 }
 
 // A draft can span several lines, including lines resembling UI hints.
@@ -126,13 +148,16 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
     return shortcuts.test(footer) || hasCodexModelOrContext(footer) ? 'idle' : null
   }
   if (!box) return null
+  // Claude drops `esc to interrupt` from its footer once a draft is typed during a turn.
+  if (cli === 'claude' && showsClaudeProgress(nonempty.slice(0, box.top))) return 'working'
   if (interrupt.test(footer)) return 'working'
   if (cli === 'antigravity' && !/enter.*(?:confirm|select)/i.test(footer)
     && (/esc to cancel/i.test(footer) || /^[⠁-⣿✦●◉] (?:thinking|working|generating)\b.{0,80}esc to (?:cancel|interrupt|stop)\)?$/i.test(status))) return 'working'
   if (menu.test(footer) || /\b(?:loading|connecting|starting|reconnecting)\b/i.test(footer)) return null
   switch (cli) {
     case 'claude':
-      return shortcuts.test(footer) || /shift\+tab to cycle|← for agents/i.test(footer) ? 'idle' : null
+      if (clipsClaudeInterrupt(footer)) return null
+      return shortcuts.test(footer) || /shift\+tab to cycle|← for agents/i.test(footer) || claudeMode.test(footer) ? 'idle' : null
     case 'antigravity':
       return shortcuts.test(footer) || /^(?:auto|accept edits|plan) · .+/i.test(footer)
         // A narrow pane drops the mode, and a draft drops the shortcuts hint.
@@ -367,7 +392,8 @@ export class TerminalActivity {
       allowProposedApi: true, scrollback: 0, convertEol: false, logLevel: 'off' })
     // ConPTY overwrites a previous divider with a space-padded row. Match
     // Copilot's emoji widths during the repaint so no old cells survive.
-    if (cli === 'copilot') this.term.loadAddon(new UnicodeGraphemesAddon())
+    // Claude's rule has to end in the last column with an emoji in the name.
+    if (cli === 'copilot' || cli === 'claude') this.term.loadAddon(new UnicodeGraphemesAddon())
     try { guardParser(this.term, () => this.dispose('error')) }
     catch { this.dispose('error'); return }
     let restoringNormal = false
@@ -1015,21 +1041,36 @@ export class TerminalActivity {
     return joined.filter(row => row.trim())
   }
 
-  private logicalTail(splitRules = this.cli === 'codex'): string[] {
+  private titledRuleAt(row: number): boolean {
+    const screen = this.term.buffer.active
+    const line = screen.getLine(row)
+    return !!line && titledRule.test(line.translateToString(true)) && this.endColumn(line) === this.term.cols
+      && claudePrompt.test(screen.getLine(row + 1)?.translateToString(true) ?? '')
+  }
+
+  private logicalTail(splitRules = this.cli === 'codex' || this.cli === 'claude'): string[] {
     const screen = this.term.buffer.active
     const rows: string[] = []
     let split = false
     let rules = 0
+    // Only the rule above the composer can hold a name, so the one below it has been collected by then.
+    const titled = (row: number) => splitRules && this.cli === 'claude' && rules === 1 && this.titledRuleAt(row)
+    const plainRule = '─'.repeat(this.term.cols)
     // The Copilot composer can occupy half a tall terminal. Its top border
-    // and the status just above it must survive classification.
-    const limit = this.cli === 'copilot' ? this.term.rows : 15
+    // and the status just above it must survive classification. So must a
+    // tall Claude draft, or the tasks below Claude's progress row.
+    const limit = this.cli === 'copilot' || this.cli === 'claude' ? this.term.rows : 15
     for (let i = screen.baseY + this.term.rows - 1; i >= screen.baseY && rows.length < limit; i--) {
       const line = screen.getLine(i)
       if (!line) break
       let text = line.translateToString(true)
+      if (titled(i)) {
+        text = plainRule
+        split = true
+      }
       while (i > screen.baseY && screen.getLine(i)?.isWrapped) {
-        const previous = screen.getLine(i - 1)?.translateToString(false) ?? ''
-        // ConPTY can wrap directly into or out of a full-width Codex rule.
+        const previous = titled(i - 1) ? plainRule : screen.getLine(i - 1)?.translateToString(false) ?? ''
+        // ConPTY can wrap directly into or out of a full-width rule.
         // Keep reflowed pieces of the same rule together, even a single cell.
         if (splitRules && rules < 2 && (
           (divider.test(previous) && !dividerFragment.test(text)) ||
@@ -1049,8 +1090,9 @@ export class TerminalActivity {
       // A lone separator in the transcript must not turn the following text
       // into an unboxed prompt. Require the same complete box as classifyScreen.
       const lines = rows.map(row => row.trim().replace(/\s+/g, ' '))
-      const box = composerBox(lines, /^[›»](?:\s|$)/)
+      const box = composerBox(lines, this.cli === 'claude' ? claudePrompt : /^[›»](?:\s|$)/)
       if (!box) return this.logicalTail(false)
+      if (this.cli === 'claude') return rows
       // The model and hints can themselves wrap into one logical row. Only
       // check the position of a shortcut hint when it is the sole idle cue.
       const footer = lines.slice(box.bottom + 1)
