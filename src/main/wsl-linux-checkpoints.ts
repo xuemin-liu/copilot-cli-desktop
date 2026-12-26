@@ -82,7 +82,11 @@ class Owner {
   private readonly sessions = copilotSessionRoot(process.env)
   private readonly turns: TurnCheckpoints
   readonly store: CheckpointStore
-  problem = false
+  private readonly failed = new Set<string>()
+
+  problem(folder: string | null): boolean {
+    return [...this.failed].some(launch => this.logs.get(launch)?.watch.folder === folder)
+  }
 
   constructor(private readonly options: Options, readonly scope: string, readonly directory: string,
     private readonly lock: Server, runtime: Runtime, controller: AbortController) {
@@ -98,7 +102,7 @@ class Owner {
         return checkpointGate(target, { ...runtime, trust: options.trust })
       },
       validate: (target, phase) => this.check(target, phase),
-      onError: () => { this.problem = true },
+      onError: (_error, launch) => { if (this.logs.has(launch)) this.failed.add(launch) },
     })
   }
 
@@ -132,7 +136,7 @@ class Owner {
     const offset = boundary ?? await checkpointOffset(this.sessions, sessionId)
     this.controller.signal.throwIfAborted()
     if (this.logs.has(launch)) throw new Error('Duplicate Linux launch.')
-    const log = new WslCheckpointLog(this.sessions, watch, offset, this.turns, () => { this.problem = true })
+    const log = new WslCheckpointLog(this.sessions, watch, offset, this.turns, () => this.failed.add(launch))
     this.logs.set(launch, log)
     log.start()
   }
@@ -142,6 +146,7 @@ class Owner {
     if (log) {
       await log.finish(true)
       this.logs.delete(launch)
+      this.failed.delete(launch)
       await this.turns.settled()
     }
   }
@@ -180,7 +185,7 @@ export class LinuxCheckpoints {
 
   constructor(private readonly options: Options) {}
 
-  get problem(): boolean { return this.active?.problem ?? false }
+  problem(folder: string | null): boolean { return this.active?.problem(folder) ?? false }
 
   store(): CheckpointStore | null { return this.active?.store ?? null }
 

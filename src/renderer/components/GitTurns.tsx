@@ -101,7 +101,8 @@ export function GitTurns({ profileId, repoId, refreshKey, live }: { profileId: s
       {!error && !view && <p className="git-message" role="status">Loading turns…</p>}
       {view && !view.available && <p className="git-message" role="status">Turn checkpoints are not available here. Check that Git is installed and Turn checkpoints is on in Settings. Repositories above the project folder are excluded.</p>}
       {view?.warning && <p className="git-message" role="status">{view.warning}</p>}
-      {view?.available && !view.warning && view.turns.length === 0 && <p className="git-message" role="status">No turns yet. Each prompt you send in a Copilot session of this repository is listed here with the files it changed.</p>}
+      {view?.available && !view.warning && view.turns.length === 0 && <p className="git-message" role="status">No turns yet. Captured Copilot prompts and their file changes appear here.</p>}
+      {live && view?.available && <p className="git-message">After <code>/new</code> or <code>/resume</code> in the CLI, open the conversation from New tab → Sessions to capture future turns.</p>}
       {view && view.turns.length > 0 && <ol className="git-log">
         {view.turns.map(turn => {
           const key = turnKey(turn)

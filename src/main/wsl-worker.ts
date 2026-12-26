@@ -374,7 +374,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       if (realpathSync.native(root) !== root) throw new Error('The Linux workspace folder has changed.')
     } else if (channel !== 'close' && channel !== 'cancel') await verifyRoot()
     const result = await invoke()
-    if (channel === 'turns' && checkpoints.problem) {
+    if (channel === 'turns' && typeof args[1] === 'string' && checkpoints.problem(git.repoRootFor(sender, profileId, args[1]))) {
       return { ...result as object, warning: 'Linux turn capture was interrupted. Restart the affected session to resume capture.' }
     }
     return result

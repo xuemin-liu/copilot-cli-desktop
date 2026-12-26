@@ -1,6 +1,7 @@
 // Linux only. Watch the foreground conversation independently of meeting and Desktop-send support.
 import { lstat, readFile, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { SessionActivityTracker } from './session-activity.js'
 import { SessionBindingReader } from './session-binding.js'
 import { visitSessionHistoryLines } from './session-history.js'
@@ -36,13 +37,14 @@ export class WslCheckpointLog {
   private cursor: number
   private file?: string
   private owner?: SessionBindingReader
-  private pid?: number
+  private pid: number | undefined
   private unboundSize?: number
   private retryAt = 0
   private current: Boundary | null = null
   private latest: Boundary | null = null
   private started: boolean
   private ended = false
+  private exited = false
   private invalid = false
   private timer?: NodeJS.Timeout
   private reading: Promise<void> = Promise.resolve()
@@ -60,16 +62,38 @@ export class WslCheckpointLog {
     return this.current && { sessionId, worktreeRoot: folder, projectPath: folder, log: this, boundary: this.current }
   }
 
+  /** A disappearing process is normal at exit. A reused PID must never authorize the final read. */
+  private async running(pid: number): Promise<boolean> {
+    const env = await readFile('/proc/' + pid + '/environ', 'utf8').catch(error => {
+      if (error.code === 'ENOENT' || error.code === 'ESRCH') return ''
+      throw error
+    })
+    if (!env) { this.exited = true; return false }
+    if (!env.split('\0').includes('COPILOT_DESKTOP_LAUNCH=' + this.watch.launch + ':' + pid)) throw new Error(changed)
+    return true
+  }
+
   private async owned(): Promise<boolean> {
     const { launch, sessionId } = this.watch
-    const owner = this.owner ?? new SessionBindingReader(this.store, this.pid ??= await linuxLaunchPid(launch))
-    const pid = owner.diagnostic.rootPid
-    const env = await readFile('/proc/' + pid + '/environ', 'utf8')
-    if (!env.split('\0').includes('COPILOT_DESKTOP_LAUNCH=' + launch + ':' + pid)) return false
+    const pid = this.pid ??= await linuxLaunchPid(launch).catch(() => undefined)
+    if (!pid) return false
+    if (!await this.running(pid)) return !!this.owner
+    const owner = this.owner ?? new SessionBindingReader(this.store, pid)
     const binding = await owner.read(sessionId, sessionId)
-    if (binding.kind !== 'bound' || binding.sessionId !== sessionId || !binding.deliveryReady || binding.retained) return false
-    this.owner = owner
-    return true
+    if (binding.kind === 'bound' && binding.sessionId === sessionId && binding.deliveryReady && !binding.retained) {
+      this.owner = owner
+      return true
+    }
+    if (!this.owner) return false
+    // The CLI can drop its lock just before exit. Wait briefly for the PTY or process to confirm
+    // that exit. Only an already bound, unchanged log gets a final drain without a live lock.
+    if (['requested-session-not-owned', 'cli-owner-not-running', 'tab-process-not-running'].includes(owner.diagnostic.failure ?? '')) {
+      for (let attempt = 0; attempt < 20; attempt++) {
+        if (this.finishing || !await this.running(pid)) return true
+        await delay(100)
+      }
+    }
+    throw new Error(changed)
   }
 
   /** Called both before Git and after it has read the files. A single poll may contain several complete turns. */
@@ -117,7 +141,7 @@ export class WslCheckpointLog {
   }
 
   private async read(): Promise<void> {
-    if (this.invalid || this.ended) return
+    if (this.invalid || this.ended || (this.finishing && !this.owner)) return
     const info = await lstat(this.path).catch(error => {
       if (error.code === 'ENOENT' && !this.file && !this.cursor) return null
       throw error
@@ -130,8 +154,7 @@ export class WslCheckpointLog {
     // There may only be a session.start record for a long time. Do not scan /proc on every idle tick.
     if (!this.owner && this.unboundSize === info.size && !this.finishing && Date.now() < this.retryAt) return
     // A fresh CLI may not own a lock until its first prompt. Retry without advancing the cursor.
-    if (!(this.finishing && this.owner) && !await this.owned()) {
-      if (this.owner) throw new Error(changed)
+    if (!this.finishing && !await this.owned()) {
       this.unboundSize = info.size
       this.retryAt = Date.now() + 1000
       return
@@ -140,6 +163,7 @@ export class WslCheckpointLog {
       { offset: this.cursor, allowPartial: true, allowEmpty: true, livePage: true })
     this.cursor = snapshot.completeBytes
     if (snapshot.more && this.current) this.current.late = true
+    if (this.exited) this.ended = true
   }
 
   private refresh(): Promise<void> {
@@ -154,7 +178,7 @@ export class WslCheckpointLog {
   start(): void {
     const poll = async () => {
       await this.refresh()
-      if (!this.finishing && !this.invalid && !this.ended) this.timer = setTimeout(poll, 120).unref()
+      if (!this.finishing && !this.invalid && !this.ended && !this.exited) this.timer = setTimeout(poll, 120).unref()
     }
     void poll()
   }

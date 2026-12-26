@@ -178,6 +178,83 @@ test('Linux turn checkpoints follow two simultaneous linked sessions without tou
   assert.deepEqual(first.fingerprint(), before[0])
 })
 
+test('Linux turn checkpoints drain a verified owner at exit and clear a failed launch on restart', {
+  skip: process.platform !== 'linux', timeout: 45_000,
+}, async t => {
+  const { home, root, git, LinuxClient, profile } = await linuxGit(t)
+  git(home, 'init', '-b', 'main', root)
+  await writeFile(join(root, 'file'), 'pre-existing\n')
+  const target = { root, name: 'Linux', guid: '11111111-2222-3333-4444-555555555555' }
+  const client = new LinuxClient(profile, target)
+  t.after(() => client.close())
+  const owner = await client.call({ op: 'checkpoints', action: 'identity' })
+  const scope = 'c'.repeat(64)
+  await client.call({ op: 'checkpoints', action: 'open', scope, owner })
+  const view = await client.git(7, 'open', [profile]) as GitProjectView
+  const repo = view.repos.find(r => r.folder === root)!
+  const list = () => client.git(7, 'turns', [profile, repo.id]) as Promise<GitTurnsView>
+  const record = (type: string, data = {}) => JSON.stringify({ type, data }) + '\n'
+  const until = async (check: () => Promise<boolean>) => {
+    for (let i = 0; i < 100; i++) { if (await check()) return; await delay(80) }
+    assert.fail('Timed out waiting for turn state')
+  }
+  const launchSession = async (label?: string) => {
+    const launch = randomUUID(), sessionId = randomUUID()
+    const child = spawn('/bin/sh', ['-c', 'export COPILOT_DESKTOP_LAUNCH="$1:$$"; exec "$2" -e "$3"', 'sh',
+      launch, process.execPath, 'console.log("ready"); process.stdin.resume()'], { cwd: root })
+    t.after(() => { child.kill() })
+    await once(child.stdout, 'data')
+    const dir = join(home, '.copilot/session-state', sessionId)
+    await mkdir(dir, { recursive: true })
+    const path = join(dir, 'events.jsonl'), lock = join(dir, 'inuse.' + child.pid + '.lock')
+    await writeFile(path, record('session.start', { sessionId, startTime: new Date().toISOString(), context: { cwd: root } }))
+    if (label) await writeFile(lock, '')
+    await client.call({ op: 'checkpoints', action: 'watch', scope, watch: { launch, sessionId, folder: root, boundary: 0 } })
+    if (label) {
+      await appendFile(path, record('user.message', { content: label }))
+      const base = join(home, '.copilot-desktop-checkpoints')
+      const directory = join(base, (await readdir(base))[0]!)
+      await until(async () => {
+        const name = (await readdir(directory)).find(n => /^[0-9a-f]{24}$/.test(n))
+        const metadata = name && await readFile(join(directory, name, 'meta.json'), 'utf8').catch(() => null)
+        return !!metadata && !!JSON.parse(metadata).sessions[sessionId]?.turns[0].before?.commit
+      })
+    }
+    const exit = async (tail = '') => {
+      await appendFile(path, tail + record('session.shutdown'))
+      await rm(lock, { force: true })
+      const exited = once(child, 'exit')
+      child.kill()
+      await exited
+      // Linux can observe the shutdown and missing lock before Windows reports the PTY exit.
+      await delay(350)
+      await client.call({ op: 'checkpoints', action: 'end', launch })
+    }
+    return { path, exit, sessionId }
+  }
+  const fresh = await launchSession()
+  await fresh.exit()
+  assert.deepEqual(await list(), { available: true, turns: [] })
+  const failed = await launchSession('lost conversation')
+  await appendFile(failed.path, record('session.resume', { sessionId: randomUUID() }))
+  await until(async () => !!(await list()).warning)
+  await failed.exit()
+  assert.equal((await list()).warning, undefined)
+  const last = await launchSession('finishes before exit')
+  await writeFile(join(root, 'file'), 'final edit\n')
+  await last.exit(record('assistant.turn_start', { turnId: 'a' }) + record('assistant.message', { content: 'done' })
+    + record('assistant.turn_end', { turnId: 'a' }))
+  const result = await list()
+  assert.equal(result.warning, undefined)
+  assert.equal(result.turns.length, 2)
+  assert.equal(result.turns[0]?.state, 'complete', JSON.stringify(result))
+  assert.equal(result.turns[1]?.state, 'incomplete')
+  const patch = await client.git(7, 'turn-diff', [profile, repo.id, last.sessionId, 1, 'file']) as { text: string }
+  assert.match(patch.text, /-pre-existing/)
+  assert.match(patch.text, /\+final edit/)
+  await client.call({ op: 'checkpoints', action: 'clear', scope, owner })
+})
+
 test('Linux turn checkpoint ownership survives worker replacement and an interrupted update-index', {
   skip: process.platform !== 'linux', timeout: 45_000,
 }, async t => {

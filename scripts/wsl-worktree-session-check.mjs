@@ -323,6 +323,7 @@ if (!process.versions.electron) {
         await ui('[...document.querySelectorAll(".git-tabs [role=tab]")].find(t => t.textContent === "Turns").click()')
         await element('.git-turns .git-log-subject')
         assert.equal(await ui('document.querySelector(".git-turns .git-log-subject").textContent'), prompt)
+        assert.match(await ui('document.querySelector(".git-turns").innerText'), /\/new.*\/resume.*New tab/)
         await click('.git-turns .git-log-subject')
         await element('.git-turns .git-commit-file')
         assert.deepEqual(await ui('[...document.querySelectorAll(".git-turns .git-commit-file")].map(f => f.textContent)'), ['src/a.txt'])

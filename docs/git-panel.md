@@ -232,7 +232,9 @@ the files that changed between the start and the end of that turn, and open a fi
   reconstruct earlier turns. A fast turn may reach tool execution or finish while Desktop is still reading files.
   In that case, or if a later prompt overtakes the end snapshot, expand the turn for an explanation. An interrupted
   turn has no comparison. Stay in the selected checkout. Moving into another repository with `/cwd` can prevent
-  capture. After a Linux connection is lost, restart the session to resume capture.
+  capture. Desktop follows the conversation it launched. If you use `/new` or `/resume` inside the CLI, open the
+  new conversation from **New tab → Sessions** to capture future turns. After a Linux connection is lost,
+  restart the session to resume capture.
 - **While a repository needs review.** The other tabs wait for you to accept its Git settings; Turns stays in view
   below the review card, because it reads the app's own store and not the repository. A turn taken meanwhile shows
   why it has no snapshot.

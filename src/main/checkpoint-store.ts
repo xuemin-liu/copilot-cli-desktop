@@ -461,8 +461,8 @@ export class CheckpointStore {
         if (options.skip?.()) { discarded = true; throw new CheckpointRefused('Discarded') }
         if (options.validate) {
           const invalid = await options.validate()
-          if (invalid) throw new CheckpointRefused(invalid)
           if (options.skip?.()) return null
+          if (invalid) throw new CheckpointRefused(invalid)
         }
         let commit = meta.lastTree === tree ? meta.lastCommit : null
         if (!commit) {

@@ -120,8 +120,10 @@ export class WslCheckpoints {
     const result = await client.git(sender, channel, args)
     check()
     if (entry.pending || !this.options.enabled()) return off()
+    const folder = typeof args[1] === 'string' ? client.repoFolder(args[1]) : null
     if (channel === 'turns' && result && typeof result === 'object'
-      && [...this.launches].some(item => item.profile === client.profileId && item.failed)) {
+      && [...this.launches].some(item => item.failed && item.profile === client.profileId
+        && wslKey(item.target) === wslKey(client.target) && item.watch.folder === folder)) {
       return { ...result, warning: 'Linux turn capture was interrupted. Restart the affected session to resume capture.' }
     }
     return result
