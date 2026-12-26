@@ -1,6 +1,6 @@
 import type { SkillPackList, SkillPackPreview } from '../main/skill-pack-format.js'
 import type { DefaultsEdit, WorkspaceChanges, WorkspaceDefaults } from '../main/workspace-defaults.js'
-import type { SessionTransfer } from '../main/session-transfer-format.js'
+import type { SessionTransfer, TransferDestination } from '../main/session-transfer-format.js'
 import type { AgentSwitchPreview, AgentSwitchResult } from '../main/session-agent-switch.js'
 import type { DesktopState, RevealPathResult, FanOutResult, SessionHistoryEntry, SessionWorktreeInfo, SidebarView } from '../main/types.js'
 import type { BrowserBounds, BrowserCaptureSetting, BrowserDebugState, BrowserViewMode } from '../main/browser-debug-types.js'
@@ -168,7 +168,7 @@ export interface CopilotDesktopBridge {
   switchSessionAgent(token: string, cli: SessionCli, title: string): Promise<AgentSwitchResult>
   saveSessionTransfer(data: SessionTransfer): Promise<boolean>
   importSessionTransfer(): Promise<SessionTransfer | null>
-  startSessionTransfer(profileId: string, cli: SessionCli, data: SessionTransfer): Promise<string>
+  startSessionTransfer(profileId: string, cli: SessionCli, data: SessionTransfer, target: TransferDestination): Promise<string>
   pasteSessionTransfer(tabId: string, data: SessionTransfer, promptConfirmed: boolean): Promise<void>
   dismissSessionTransfer(tabId: string): Promise<void>
   /** Typed text that was held back and not passed on to this session. */
@@ -188,7 +188,7 @@ export interface CopilotDesktopBridge {
   /** Tells the main process the sidebar's current view so the View menu shows it checked. */
   reportSidebarView(view: SidebarView): Promise<void>
   fanOut(profileId: string, label: string, count: number): Promise<FanOutResult>
-  connectRemoteSession(sessionId: string): Promise<DesktopState>
+  connectRemoteSession(sessionId: string, workspace: string): Promise<DesktopState>
   activateTab(tabId: string): Promise<DesktopState>
   documentPeek(tabId: string, action: 'show' | 'hide' | 'focus' | 'blur'): Promise<void>
   setFocusedPeekTab(tabId: string | null): Promise<void>

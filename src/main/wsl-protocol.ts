@@ -76,6 +76,14 @@ export interface LinuxReviewTurn {
 
 export interface LinuxSwitchSource { cli: SessionCli; id: string; launchId: string | null }
 
+export interface WslNameRead {
+  value: import('./session-name-sync.js').CopilotSessionName | null
+  stamp: number
+  /** File age measured in Linux. The host and guest clocks may differ. */
+  ageMs: number
+  idle: string | null
+}
+
 export interface WslSession {
   automatic?: 'schedule' | 'investigation' | 'delivery' | 'review'
   /** Original project of a newly created Claude review worktree, verified again in Linux. */
@@ -228,6 +236,11 @@ export type WslRequest =
   | { op: 'usage'; cursor: import('./wsl-usage.js').UsageCursor | null }
   | { op: 'quota'; cli: 'copilot' | 'codex'; check?: string }
   | { op: 'session-title'; source: LinuxSwitchSource }
+  | { op: 'session-folder' }
+  | { op: 'session-export'; source: LinuxSwitchSource }
+  | { op: 'transfer-ready'; cli: SessionCli; id: string | null; launchId: string; linked?: { project: string; branch: string | null } }
+  | { op: 'session-name'; id: string; launchId: string; project: string; checkIdle: boolean; known?: number }
+  | { op: 'connect'; id: string }
   | { op: 'switch-read'; source: LinuxSwitchSource }
   | { op: 'switch-create'; source: LinuxSwitchSource; revision: string; destination: SwitchDestination; existingId?: string }
   | { op: 'import-skills'; skills: PersonalSkill[]; explicitOnly: boolean }
@@ -290,6 +303,11 @@ interface Responses {
   usage: import('./wsl-usage.js').UsagePage | null
   quota: import('./wsl-linux-quota.js').LinuxQuota | null
   'session-title': string | null
+  'session-export': SessionTransfer | null
+  'transfer-ready': boolean
+  'session-folder': string
+  'session-name': WslNameRead | null
+  connect: LinuxCommand
   'switch-read': { revision: string; transfer: SessionTransfer }
   'switch-create': { id: string; verified: boolean }
   'import-skills': CopyResult[]

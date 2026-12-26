@@ -1,0 +1,82 @@
+// Linux-only checks for the interactive tab. Never expose a session-store path, terminal contents or raw events.
+import { lstat, realpath } from 'node:fs/promises'
+import { join } from 'node:path'
+import { isForkSessionId } from './copilot-rpc.js'
+import { resolveProjectWorktree } from './git-discovery.js'
+import { SessionBindingReader } from './session-binding.js'
+import { SESSION_CLIS } from './session-cli.js'
+import { copilotSessionRoot } from './session-fork.js'
+import { visitSessionHistoryLines } from './session-history.js'
+import { parseWorkspaceName } from './session-name-sync.js'
+import { readRegularFile, readSlice } from './session-transfer-file.js'
+import { checkSourceOwner, linuxLaunchPid } from './switch-history.js'
+import { copilotFolder, copilotStartedIn } from './wsl-copilot-folder.js'
+import { observeConversation } from './wsl-workflow-observer.js'
+import type { WslRequest, WslNameRead } from './wsl-protocol.js'
+
+/** Only the explicit paste into a new, never-submitted tab can precede a CLI's first saved record. */
+export async function linuxTransferReady(cwd: string, { cli, id, launchId, linked }: Extract<WslRequest, { op: 'transfer-ready' }>): Promise<boolean> {
+  if (!SESSION_CLIS.includes(cli) || (id !== null && !isForkSessionId(id))) return false
+  const pid = await linuxLaunchPid(launchId)
+  if (await realpath('/proc/' + pid + '/cwd') !== cwd) return false
+  if (cli === 'copilot') {
+    if (!id) return false
+    const store = copilotSessionRoot(process.env)
+    const reader = new SessionBindingReader(store, pid)
+    const binding = await reader.read(id, undefined, true)
+    if (binding.kind === 'bound') {
+      if (binding.sessionId !== id || !binding.deliveryReady) return false
+    } else if (!await reader.noOwnedLocks()) return false
+    // When a log does exist it must be this fresh conversation, in this project.
+    const log = await lstat(join(store, id, 'events.jsonl')).catch(error => {
+      if (error.code !== 'ENOENT') throw error
+      return null
+    })
+    if (log) {
+      if (!log.isFile() || log.size > 1024 * 1024 || !await copilotStartedIn(store, id, cwd) || await copilotFolder(store, id) !== cwd) return false
+      let submitted = false
+      const snapshot = await visitSessionHistoryLines(join(store, id, 'events.jsonl'), line => {
+        const event = JSON.parse(line)
+        if (['user.message', 'assistant.turn_start', 'session.resume'].includes(event.type)) submitted = true
+      })
+      if (submitted || snapshot.completeBytes !== log.size) return false
+    }
+  } else if (id) {
+    await checkSourceOwner({ cli, id, pid }, { cwd, env: process.env })
+  } else if (cli !== 'codex' && cli !== 'antigravity') return false
+  if (linked) {
+    const tree = await resolveProjectWorktree(linked.project, cwd)
+    if (tree?.root !== cwd || tree.branch !== linked.branch) return false
+  }
+  return await linuxLaunchPid(launchId) === pid
+}
+
+/** Read a bounded, regular metadata file and prove the active conversation. Only a pending rename needs idle evidence. */
+export async function linuxSessionName(cwd: string, request: Extract<WslRequest, { op: 'session-name' }>): Promise<WslNameRead | null> {
+  const { id, launchId, project, checkIdle } = request
+  if (!isForkSessionId(id) || !isForkSessionId(launchId)) return null
+  const store = copilotSessionRoot(process.env)
+  const dir = join(store, id)
+  const file = join(dir, 'workspace.yaml')
+  if (!(await lstat(dir)).isDirectory()) return null
+  const info = await lstat(file)
+  if (!info.isFile() || info.size > 64 * 1024 || (!checkIdle && request.known === info.mtimeMs)) return null
+  if (project !== cwd && (await resolveProjectWorktree(project, cwd))?.root !== cwd) return null
+  if (!await copilotStartedIn(store, id, cwd) || await copilotFolder(store, id) !== cwd) return null
+  const value = await readRegularFile(file, async (handle, size) => {
+    if (size > 64 * 1024) throw new Error('Invalid session metadata.')
+    return parseWorkspaceName((await readSlice(handle, 0, size)).toString('utf8'))
+  })
+  let idle: string | null = null
+  if (checkIdle) {
+    const proof = await observeConversation(cwd, id, launchId)
+    if (!proof) return null
+    if (proof.activity === 'idle') idle = JSON.stringify([proof.owner, proof.offset, proof.digest])
+  } else {
+    const pid = await linuxLaunchPid(launchId)
+    await checkSourceOwner({ cli: 'copilot', id, pid }, { cwd, env: process.env })
+  }
+  const after = await lstat(file)
+  if (after.mtimeMs !== info.mtimeMs || after.ino !== info.ino || after.dev !== info.dev || after.size !== info.size) return null
+  return { value, stamp: info.mtimeMs, ageMs: Math.max(0, Date.now() - info.mtimeMs), idle }
+}

@@ -4,8 +4,27 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { WslSessionInfo } from '../renderer/components/WslSessionInfo.js'
 import { DesktopControlPanel, showDesktopControl } from '../renderer/components/DesktopControlPanel.js'
 import { AttachFiles } from '../renderer/components/WslFiles.js'
-import type { DesktopSessionTab } from './types.js'
+import { SessionTransferPanel } from '../renderer/components/SessionTransferPanel.js'
+import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
+import type { DesktopSessionTab, DesktopState, WorkspaceProfile } from './types.js'
 import { SESSION_CLIS, sessionCliLabel, type SessionCli } from './session-cli.js'
+
+test('transfer preview identifies the Linux target and access before starting, with a manual fallback for missing history', () => {
+  const linux: WorkspaceProfile = { id: 'linux', name: 'Project', path: null, defaultResumeMode: 'new', tabs: [],
+    permissionPreset: 'read-only', launch: DEFAULT_SESSION_LAUNCH_CONFIG,
+    wsl: { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/sam/Project' } }
+  const desktop = { profiles: [linux], activeProfileId: linux.id } as DesktopState
+  const render = (mode: 'import' | 'export', text: string) => renderToStaticMarkup(<SessionTransferPanel
+    preview={{ mode, data: { version: 1, cli: 'copilot', text, partial: false } }} desktop={desktop} close={() => {}} />)
+  const preview = render('import', 'Edited notes')
+  assert.match(preview, /WSL · Ubuntu · \/home\/sam\/Project/)
+  assert.match(preview, /New Git worktree/)
+  assert.match(preview, /Permissions · Restricted \(explicit read\/search allowlist\)/)
+  assert.match(preview, /<textarea[^>]*>Edited notes<\/textarea>/)
+  assert.match(preview, /disabled="">Copy &amp; start new session/)
+  assert.match(preview, /Copy only/)
+  assert.match(render('export', ''), /No verified text is available/)
+})
 
 test('eligible WSL sessions share the monitor and revocation panel without a whole-display grant', () => {
   const tab = { id: 'tab-1', wslDistro: 'Ubuntu', wslSessionTools: 'ready' } as DesktopSessionTab

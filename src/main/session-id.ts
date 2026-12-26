@@ -10,3 +10,8 @@ const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 export function isValidSessionId(value: string): boolean {
   return SESSION_ID_PATTERN.test(value)
 }
+
+/** Copilot --connect accepts a remote session or task ID, not a local conversation selector. */
+export function isRemoteSessionId(id: unknown): id is string {
+  return typeof id === 'string' && /^[0-9A-Za-z][0-9A-Za-z-]{5,127}$/.test(id)
+}

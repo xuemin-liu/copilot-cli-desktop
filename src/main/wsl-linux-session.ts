@@ -15,6 +15,8 @@ import { SESSION_CLIS, sessionCliLabel, type SessionCli, type SessionCliChoice }
 import { copilotSessionRoot } from './session-fork.js'
 import { copilotFolder, copilotStartedIn } from './wsl-copilot-folder.js'
 import { isForkSessionId } from './copilot-rpc.js'
+import { isRemoteSessionId } from './session-id.js'
+import { readTransfer } from './session-transfer.js'
 import { readTitleContext } from './session-summary-history.js'
 import { localSessionTitle } from './session-title.js'
 import { checkSourceOwner, linuxLaunchPid } from './switch-history.js'
@@ -74,6 +76,33 @@ export async function linuxSessionTitle(cwd: string, { cli, id, launchId }: impo
   if (await linuxLaunchPid(launchId) !== pid) throw new Error('Linux session changed.')
   await checkSourceOwner(source, program)
   return title
+}
+
+/** A remote connection has no local session, permissions, worktree or helper provisioning. */
+export async function linuxRemoteSession(id: string): Promise<LinuxCommand> {
+  if (!isRemoteSessionId(id)) throw new Error('Enter a valid remote session or task ID.')
+  const resolution = await resolveCli('copilot')
+  if ('cli' in resolution || !resolution.version) throw new Error('Install Linux Copilot CLI in this distribution.')
+  if (!(await discoverCopilotCapabilities(resolution)).remoteSessions) {
+    throw new Error('Update Linux Copilot CLI to a version supporting --connect and --remote.')
+  }
+  return { program: resolution.command, args: [...resolution.prefixArgs, '--mouse=on', '--connect=' + id],
+    version: resolution.version, sessionId: null, warning: null }
+}
+
+/** Export can read a saved conversation even if its CLI is no longer installed. */
+export async function linuxSessionExport(cwd: string, { cli, id, launchId }: import('./wsl-protocol.js').LinuxSwitchSource) {
+  if (!SESSION_CLIS.includes(cli) || !isForkSessionId(id)) throw new Error('Invalid Linux conversation.')
+  const pid = launchId === null ? null : await linuxLaunchPid(launchId)
+  const verify = async () => {
+    if (launchId !== null && await linuxLaunchPid(launchId) !== pid) throw new Error('Linux session changed.')
+    await checkSourceOwner({ cli, id, pid }, { cwd, env: process.env })
+    if (cli === 'copilot' && !await copilotStartedIn(copilotSessionRoot(process.env), id, cwd)) return false
+    return true
+  }
+  if (!await verify()) return null
+  const data = await readTransfer(cli, id, cwd, process.env).catch(() => null)
+  return data && await verify() ? data : null
 }
 
 export async function linuxSession(cwd: string, session: WslSession): Promise<LinuxCommand> {

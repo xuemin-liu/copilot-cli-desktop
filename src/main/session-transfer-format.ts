@@ -1,4 +1,17 @@
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
+import type { SessionWorktreeInfo, WorkspaceProfile } from './types.js'
+import { workspaceIdentity } from './wsl-location.js'
+
+/** Kept separate from the file. A transfer never selects a project, branch or access policy. */
+export interface TransferDestination {
+  settings: string
+  worktree: 'new' | SessionWorktreeInfo | null
+}
+
+export function transferSettings(profile: WorkspaceProfile, cli: SessionCli): string {
+  return JSON.stringify([workspaceIdentity(profile), cli,
+    cli === 'copilot' ? [profile.permissionPreset, profile.launch] : profile.otherCli?.[cli]])
+}
 
 // Shared with the preview. A transfer is inert text, never a tab configuration or a CLI command.
 export interface SessionTransfer {

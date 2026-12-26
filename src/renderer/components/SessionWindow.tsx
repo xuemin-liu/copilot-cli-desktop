@@ -51,8 +51,9 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
     <header className="session-pane-header">
       <span className="session-pane-title" title={tab.title}>{tab.title}</span>
       <SessionTitleButton key={tab.id} tab={tab} onError={setToolError} />
-      {tab.wslDistro && <WslSessionInfo distro={tab.wslDistro} tools={tab.wslSessionTools} chat={tab.wslChat} cli={tab.cli ?? 'copilot'} allowAll={tab.otherCliConfig?.approval === 'allow-all'} shellOnly={tab.terminalShellOnly === true} detached />}
-      {tab.wslDistro && <AttachFiles tab={tab} />}
+      {tab.wslDistro && tab.remote && <span className="side-chat-badge">Remote via WSL · {tab.wslDistro}</span>}
+      {tab.wslDistro && !tab.remote && <WslSessionInfo distro={tab.wslDistro} tools={tab.wslSessionTools} chat={tab.wslChat} cli={tab.cli ?? 'copilot'} allowAll={tab.otherCliConfig?.approval === 'allow-all'} shellOnly={tab.terminalShellOnly === true} detached />}
+      {tab.wslDistro && !tab.remote && <AttachFiles tab={tab} />}
       {toolsControl}
       <span className="terminal-pull-action-slot" id={terminalPullActionSlot(tab.id)} />
       {(!multipleDocuments || (!tab.remote && !tab.sideChat)) && <button type="button" onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setToolError(String(error))) }} title="Bring this session's browser page forward">Show browser</button>}

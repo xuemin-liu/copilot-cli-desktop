@@ -831,7 +831,10 @@ export class PtySession extends EventEmitter {
     }
     // What the terminal sends by itself, and a pointer that only moves or scrolls, answers nothing: the badge stays.
     if (data !== '\u001bv' && data !== '\u0016' && !isPassiveTerminalInput(data)) {
-      if (/[\r\n]/.test(data)) this.endStartupPrompt()
+      if (/[\r\n]/.test(data)) {
+        this.emit('submit-input')
+        this.endStartupPrompt()
+      }
       if (this.statusValue === 'approval-needed') this.setStatus('running')
       this.heuristicBuffer = ''
     }
