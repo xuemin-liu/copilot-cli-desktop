@@ -188,9 +188,17 @@ export function stripAttention(item: StripItem, now: number): string | null {
   if (meeting.undelivered?.length) return 'not delivered'
   const run = item.run ? runAttention(item.run) : null
   if (run) return run
-  const guests = [meeting.hostGuest, ...meeting.participants.map((participant) => participant.guest)]
-  if (guests.some((contact) => contact && guestStalled(contact, now))) return 'agent quiet'
-  return null
+  const hostQuiet = meeting.hostGuest && guestStalled(meeting.hostGuest, now)
+  const quiet = meeting.participants.filter(({ guest }) => guest && guestStalled(guest, now))
+  const count = quiet.length + (hostQuiet ? 1 : 0)
+  if (count > 1) return `${count} agents quiet`
+  if (hostQuiet) return 'host quiet'
+  if (!quiet.length) return null
+  // Parentheses can distinguish two guests. Remove only the suffix Desktop adds.
+  const name = quiet[0]!.title.replace(/ \(guest\)$/, '').trim() || 'agent'
+  const chars = Array.from(name)
+  const label = chars.length > 12 ? chars.slice(0, 11).join('').trimEnd() + '…' : name
+  return `${label} quiet`
 }
 
 function meetingShortStage(meeting: MeetingView): string {
