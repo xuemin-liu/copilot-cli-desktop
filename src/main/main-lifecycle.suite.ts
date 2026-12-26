@@ -177,7 +177,11 @@ interface Harness {
   stubDeliveryHelpers(): void
   /** Project slots that automatic work uses now. */
   reviewSlots(projectId: string): number
-  setLinuxReviewerBusy(busy:boolean):void
+  holdLinuxReviewer(): {
+    jobs: import('./wsl-workflow-reviews.js').LinuxReviewJobs
+    calls: { op: string; slots: number }[]
+    finish(): void
+  }
   linuxStopFixture(tabId:string,projectId:string,working:boolean):{id:string;canStart:()=>boolean;manualInterrupts:()=>number;loseProof():void;observe(activity?:'idle'|'working'):void}
   checkLinuxDelivery(tabId:string,scenario:string):Promise<string>
   linuxFollowupFixture(tabId:string,projectId:string):Promise<ReturnType<Harness['linuxStopFixture']> & {authorized():boolean;block():void;outcome():string;relaunch():void;sends():number;tick():Promise<void>}>
@@ -1088,8 +1092,26 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const loop=kind==='fix'?{kind:'fix',number:null}:{kind:'review',number:1}
             return linuxChatRequest(tab,launch,session,{command:'pr-start',loop,offset:1},()=>true)
           },
-          setLinuxReviewerBusy(busy) {
-            linuxReviews={slots:()=>busy?['owner/repo/1']:[],count:()=>1,has:()=>true,interrupt(){},close(){}}
+          holdLinuxReviewer() {
+            const jobs = openLinuxReviews();
+            const calls = [];
+            let turn;
+            wsl.reviewer = () => ({
+              async call({ op }, beforeSend) {
+                beforeSend?.();
+                calls.push({ op, slots: jobs.slots().length });
+                if (op === 'reviewer-open') return '/tmp/copilot-local-review-abcdef';
+                if (op === 'reviewer-turn') {
+                  turn = Promise.withResolvers();
+                  return turn.promise;
+                }
+                if (op !== 'reviewer-close') throw new Error('Unexpected reviewer request ' + op);
+              },
+              close() { turn?.reject(new Error('Reviewer stopped')); },
+            });
+            return { jobs, calls, finish() {
+              turn.resolve(JSON.stringify({ verdict: 'approved', summary: 'Looks good', findings: [], followUps: [] }));
+            } };
           },
           async checkLinuxDelivery(tabId,scenario) {
             const {session,tab}=this.prepareLinuxTab(tabId)
@@ -2266,7 +2288,9 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           browserStorageClears,
           blockBrowserDispose,
           request: (name, ...args) => ipcMain.invoke(name, { senderFrame: { url: shellUrl() }, sender: mainWindow?.webContents }, ...args),
-          async cleanup() { workflowAttentionReady=false;workflowNotifications.close();workflowResources.close();workflowError = 'test cleanup'; for(const run of automaticTurns.values())clearTimeout(run.timer);automaticTurns.clear();if(prPostTimer){clearInterval(prPostTimer);prPostTimer=null;}if(reviewQueueTimer){clearInterval(reviewQueueTimer);reviewQueueTimer=null;}reviewQueue=null;followups?.close();followups=null;prPosts?.close();prPosts=null;while(sweeping)await new Promise(r=>setTimeout(r,20));automations?.close();automations=null;workflowStore?.close(); workflowStore = null; clearTimeout(updateQuitTimer); await stopAllSessions();await desktopControl?.dispose();await projectToolService?.dispose();deliveryJournal?.close();deliveryJournal=null; scheduleError='test cleanup';scheduleStore?.close();scheduleStore=null;keepGoingLoops.clear();for(const timer of desktopSendChecks.values())clearTimeout(timer);desktopSendChecks.clear(); clearTimeout(meetingPumpTimer); await Promise.allSettled(meetingWrites.values()); await configWriteQueue; await quitCleanupForTest; await quitWorkForTest; await Promise.allSettled(diagnosticWrites); },
+          async cleanup() {
+            linuxReviews?.close(); linuxReviews = undefined;
+            workflowAttentionReady=false;workflowNotifications.close();workflowResources.close();workflowError = 'test cleanup'; for(const run of automaticTurns.values())clearTimeout(run.timer);automaticTurns.clear();if(prPostTimer){clearInterval(prPostTimer);prPostTimer=null;}if(reviewQueueTimer){clearInterval(reviewQueueTimer);reviewQueueTimer=null;}reviewQueue=null;followups?.close();followups=null;prPosts?.close();prPosts=null;while(sweeping)await new Promise(r=>setTimeout(r,20));automations?.close();automations=null;workflowStore?.close(); workflowStore = null; clearTimeout(updateQuitTimer); await stopAllSessions();await desktopControl?.dispose();await projectToolService?.dispose();deliveryJournal?.close();deliveryJournal=null; scheduleError='test cleanup';scheduleStore?.close();scheduleStore=null;keepGoingLoops.clear();for(const timer of desktopSendChecks.values())clearTimeout(timer);desktopSendChecks.clear(); clearTimeout(meetingPumpTimer); await Promise.allSettled(meetingWrites.values()); await configWriteQueue; await quitCleanupForTest; await quitWorkForTest; await Promise.allSettled(diagnosticWrites); },
         };
       `, resolveDir: dirname(mainPath), loader: 'js' },
       bundle: true, platform: 'node', format: 'esm', packages: 'external', write: false,
@@ -5382,15 +5406,44 @@ test('Desktop update disconnects remote clients last, with consent, and never sa
   })
 })
 
-test('Desktop update waits for a running Linux reviewer but allows an idle monitor',async()=>fixture(async h=>{
-  let installed=false
-  h.configureUpdate(async()=>{},()=>{installed=true})
-  h.setLinuxReviewerBusy(true)
-  await assert.rejects(h.requestSettings('desktop-settings:install-update'),/Finish meetings/)
-  assert.equal(installed,false)
-  h.setLinuxReviewerBusy(false)
-  await h.requestSettings('desktop-settings:install-update')
-  assert.equal(installed,true)
+test('Desktop update waits for a running Linux reviewer but allows an idle monitor', async () => fixture(async (h, directory) => {
+  const { project, answers, asked, tip: head, start: base } = await linuxReviews(h, directory)
+  const repo = { full_name: 'owner/repo' }, user = { id: 8, login: 'viewer' }
+  const pr = { number: 1, state: 'open', user, head: { repo, ref: 'topic', sha: head }, base: { repo, ref: 'main', sha: base } }
+  answers['workflow-read'] = ({ path }) => ({ owner: 'f'.repeat(64), data: path === 'user' ? user : pr })
+  answers['workflow-pull-check'] = () => ({ calls: 5, rateLimited: false, check: {
+    inspection: { complete: true, modifiedAgentConfigs: [] },
+    pin: { identity: 'a'.repeat(64), repository: 'https://github.com/owner/repo', head, base },
+    snapshot: { head, base, items: [], actorId: user.id, open: true, merged: false, sameRepo: true,
+      pull: { headRepo: repo.full_name, baseRepo: repo.full_name, headRef: pr.head.ref, baseRef: pr.base.ref, number: pr.number } },
+  } })
+  h.createTestWindow()
+  const prompts = h.answerMessageBoxes(0) // Decline posting the clean review, keeping the monitor active.
+  let installs = 0
+  h.configureUpdate(async () => {}, () => { installs++ })
+  const install = () => h.requestSettings('desktop-settings:install-update')
+  const { jobs, calls, finish } = h.holdLinuxReviewer()
+  await jobs.start(project.id, 'https://github.com/owner/repo/pull/1')
+  await waitFor(() => calls, ops => ops.some(c => c.op === 'reviewer-turn'), 'Linux reviewer turn')
+  assert.equal(jobs.slots().length, 1)
+  await assert.rejects(install(), /Finish meetings, chats and reviews/)
+  assert.equal(h.updateBusy(), false)
+  assert.equal(installs, 0)
+
+  finish()
+  await waitFor(() => jobs.slots().length, slots => slots === 0, 'Linux reviewer slot release')
+  assert.deepEqual(calls, [
+    { op: 'reviewer-open', slots: 1 },
+    { op: 'reviewer-turn', slots: 1 },
+    { op: 'reviewer-close', slots: 1 },
+  ])
+  assert.equal(prompts.length, 1)
+  assert.equal(asked.some(c => c.op === 'pull-publish'), false)
+  assert.equal((await h.request('desktop:get-state')).workflowTasks?.[0]?.outcome, 'ready')
+  assert.equal(jobs.count(), 1)
+  assert.equal(jobs.has(repo.full_name, pr.number), true)
+  await install()
+  assert.equal(installs, 1)
 }))
 
 test('an update refuses to interrupt a guest meeting', async () => {
