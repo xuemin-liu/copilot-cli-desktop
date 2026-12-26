@@ -422,6 +422,12 @@ export class PromptDraft {
   /** A command went in last, which may have opened a dialog that takes the keys meant for the prompt. */
   get afterCommand(): boolean { return this.commandSubmitted }
 
+  /** A delayed command retry needs an exact submission, not just evidence of a slash command. */
+  lastCommandWas(command: string): boolean {
+    const entry = this.unrecorded.at(-1)
+    return this.commandSubmitted && entry?.id === this.commandEntry && entry?.text === command
+  }
+
   /** A `/command` (or text not known that may have been one) went in that may have opened a panel that has the keys, and no
    * Esc or Ctrl+C has gone in since. */
   get panelMayBeOpen(): boolean { return this.panelOpen }

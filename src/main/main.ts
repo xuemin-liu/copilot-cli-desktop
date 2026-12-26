@@ -419,6 +419,7 @@ import { withShutdownDeadline } from './shutdown-deadline.js'
 import { BrowserDebug } from './browser-debug.js'
 import { browserSessionPaths, prepareBrowserSessionEnvironment, protectBrowserSessionsRoot } from './browser-session.js'
 import { prepareCodexTerminalMcp } from './codex-terminal-mcp.js'
+import { supportsVoiceRetry, VOICE_RETRY_DELAYS, VOICE_START_TIMEOUT, type VoiceBaseline } from './codex-voice.js'
 import { canCopyWslSkills, sessionBrowserAllowed, sessionDesktopAllowed, sessionTerminalAllowed, wslBrowserAllowed, wslSessionToolsAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
 import { LinuxDesktopControl, prepareLinuxDesktopSession } from './linux-desktop-control.js'
 import { DesktopControl, DesktopControlError, type DesktopControlHost } from './desktop-control.js'
@@ -18846,6 +18847,46 @@ function notePromptInput(tabId: string, input: string, dialogShown = sessionDial
   if (submission !== undefined && session) wslReviewIntents.get(session)?.invalidate()
 }
 
+// Only a manual bare /voice submission creates a new budget. The main process
+// owns the counter and checks its independent PTY frame before each toggle.
+const voiceStarts = new WeakMap<PtySession, {
+  revision: number; sequence: number; baseline: VoiceBaseline; retries: number; expires: number
+}>()
+
+ipcMain.handle('desktop:retry-codex-voice', (event, tabId: unknown, processId: unknown, sequence: unknown) => {
+  assertTrustedIpcSender(event)
+  if (typeof tabId !== 'string' || typeof processId !== 'number' || typeof sequence !== 'number'
+    || !ownsSessionTerminal(event, tabId) || !sessionIsFocused(tabId)) return false
+  const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+  const session = managedTabs.get(tabId)?.session
+  const input = otherCliInput.get(tabId)
+  if (!tab || !supportsVoiceRetry(tab, process.platform === 'win32') || !session?.acceptsInput
+    || session.processId !== processId || session.status !== 'running' || !session.bracketedPaste
+    || session.screenActivity === 'working' || session.screenActivity === 'approval-needed'
+    || input?.session !== session || !input.draft.empty || !input.draft.lastCommandWas('/voice') || input.trust.blocked()
+    || inputTransitionPending(tabId) || heldInput.has(tabId)) return false
+  const start = voiceStarts.get(session)
+  if (!start || start.revision !== input.draft.revision || start.expires < Date.now()
+    || sequence !== sessionOutputSequences.get(tabId) || sequence <= start.sequence) return false
+  const frame = session.codexVoiceFrame
+  if (!frame?.failed || frame.failures <= start.baseline.failures || frame.stops !== start.baseline.stops) return false
+  // Track the paste and its Enter separately to keep PromptDraft exact, then
+  // write them together so no later user keystroke can be submitted by us.
+  const paste = taskPasteSequence('/voice')
+  noteOtherCliInput(tabId, paste)
+  noteOtherCliInput(tabId, '\r')
+  start.baseline.dispose()
+  if (++start.retries >= VOICE_RETRY_DELAYS.length) voiceStarts.delete(session)
+  else {
+    start.sequence = sequence
+    start.revision = input.draft.revision
+    start.baseline = frame.mark()
+    start.expires = Date.now() + VOICE_START_TIMEOUT
+  }
+  session.write(paste + '\r')
+  return true
+})
+
 ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCursorContext?: unknown) => {
   assertTrustedIpcSender(event)
   if (typeof tabId !== 'string' || typeof data !== 'string') throw new Error('Invalid pty input')
@@ -18886,8 +18927,25 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
   }
   noteInput(data, sessionDialogMayBeOpen(tabId))
   noteOtherCliInput(tabId, data, Boolean(tab?.wslDistro && session?.screenActivity === 'approval-needed'))
-  managedTabs.get(tabId)?.session.write(data)
-  return { gitCursorContextAttached: false }
+  let voiceArmed = false
+  if (session && tab?.cli === 'codex' && !isPassiveTerminalInput(data)) {
+    voiceStarts.get(session)?.baseline.dispose()
+    voiceStarts.delete(session)
+    const input = otherCliInput.get(tabId)
+    if (data === '\r' && supportsVoiceRetry(tab, process.platform === 'win32') && sessionIsFocused(tabId)
+      && input?.session === session && input.draft.lastCommandWas('/voice')) {
+      const frame = session.codexVoiceFrame
+      if (frame?.command) {
+        voiceStarts.set(session, {
+          revision: input.draft.revision, sequence: sessionOutputSequences.get(tabId) ?? 0,
+          baseline: frame.mark(), retries: 0, expires: Date.now() + VOICE_START_TIMEOUT,
+        })
+        voiceArmed = true
+      }
+    }
+  }
+  session?.write(data)
+  return voiceArmed ? { gitCursorContextAttached: false, voiceArmed } : { gitCursorContextAttached: false }
 })
 
 /** Keys for another CLI's tab, for the skills picker's view of its prompt box and trust screen. Copilot's dialog hints mean

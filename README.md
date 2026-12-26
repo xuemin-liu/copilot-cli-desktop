@@ -271,6 +271,12 @@ See [Google's Antigravity installation guide](https://antigravity.google/docs/ge
   permission presets, flags or helpers, so the sidebar shows "Access set in Claude Code" instead of a preset.
 - The desktop saves and restores the tab. Claude Code, Codex CLI and Antigravity CLI reopen the saved conversation when
   the desktop has its session ID and the CLI has stored it.
+- In a local Windows Codex tab, type `/voice` and press Enter. If Codex reports that the voice transport could
+  not connect, Desktop retries up to three times after 1, 2 and 4 seconds. It waits up to 90 seconds for each
+  startup failure. Press Esc (also sent to Codex), type, resize the terminal or leave the tab to cancel.
+  Each retry requires a new failure and an empty, focused prompt. A call that is still stopping ends retries.
+  Desktop skips WSL, remote, read-only, reviewer and side chat sessions. Recalled or autocompleted commands
+  and unrecognized terminal layouts may require starting voice again yourself.
 - A workspace's model and reasoning effort are for new sessions. A Claude Code or Codex CLI conversation that is resumed
   or restarted keeps the model and effort it last used, including changes made in the session with `/model` or `/effort`.
   Antigravity CLI is started again with the model saved when its tab was created.

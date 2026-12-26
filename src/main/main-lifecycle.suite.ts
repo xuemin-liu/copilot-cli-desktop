@@ -80,6 +80,7 @@ interface Harness {
   /** Which window the system reports as focused: the main one, or none. */
   focusMainWindow(focused: boolean): void
   focusDocument(id: string): void
+  voiceFrame(id: string): { command: boolean; failed: boolean; failures: number } | null
   sessionIsFocused(id: string): boolean
   quitCalls(): number
   windowFor(tabId?: string): { destroyed: boolean; focused: number; initialTitle: string; title: string; url: string; menu: unknown; messages: { channel: string; payload: any }[]; loads: number; close(): void; emit(name: string, ...args: unknown[]): void; webContents: { emit(name: string, ...args: unknown[]): void } }
@@ -399,7 +400,7 @@ interface Harness {
   blockBrowserDispose(work: Promise<void>, started: () => void): void
   request<T = DesktopState>(name: string, ...args: unknown[]): Promise<T>
   cleanup(): Promise<void>
-  spawns: { args: string[]; cwd: string; env: NodeJS.ProcessEnv; cols: number; rows: number; worktreeTimeoutMinutes?: number; worktreeStart?: string; stopped: boolean; written: string[]; resized: number[][]; emitData(data: string): void; emitExit(exitCode?: number): void }[]
+  spawns: { pid?: number; args: string[]; cwd: string; env: NodeJS.ProcessEnv; cols: number; rows: number; worktreeTimeoutMinutes?: number; worktreeStart?: string; stopped: boolean; written: string[]; resized: number[][]; emitData(data: string): void; emitExit(exitCode?: number): void }[]
 }
 
 // Compile once per test process. Each fixture still imports its own copy from a
@@ -596,7 +597,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           const dataListeners = new Set();
           const record = { args, cwd: options.cwd, env: options.env, cols: options.cols, rows: options.rows, worktreeTimeoutMinutes: options.worktreeTimeoutMinutes, worktreeStart: options.worktreeStart, stopped: false, written: [], resized: [], emitExit(exitCode = 0) { for (const fn of exits) fn({ exitCode }); }, emitData(data) { for (const fn of dataListeners) fn(data); } };
           spawns.push(record);
-          return { pid: undefined, onData(fn) { dataListeners.add(fn); }, onExit(fn) { exits.add(fn); if (args.includes('--fixture-early-exit')) fn({ exitCode: 1 }); }, write(data) { record.written.push(data); }, resize(cols, rows) { record.resized.push([cols, rows]); },
+          return { get pid() { return record.pid }, onData(fn) { dataListeners.add(fn); }, onExit(fn) { exits.add(fn); if (args.includes('--fixture-early-exit')) fn({ exitCode: 1 }); }, write(data) { record.written.push(data); }, resize(cols, rows) { record.resized.push([cols, rows]); },
             kill() { record.stopped = true; for (const fn of exits) fn({ exitCode: 0 }); } };
         }
       `,
@@ -866,6 +867,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             window.focus();
             refreshMenus();
           },
+          voiceFrame: id => managedTabs.get(id).session.codexVoiceFrame,
           sessionIsFocused,
           quitCalls: () => app.quitCalls,
           windowFor: (tabId) => tabId ? sessionWindows.get(tabId) : mainWindow,
@@ -6232,6 +6234,67 @@ test('Windows Codex General terminal discovery and input follow the live grant a
   assert.equal(scriptArg(), undefined)
   assert.equal(fallback.tabs.find(tab => tab.id === id)?.terminalShellOnly, true)
   await access(latest().env.COPILOT_DESKTOP_TERMINAL_HELPER!)
+}))
+
+test('Codex voice retries require fresh output and the same focused process and stop after three writes', { skip: process.platform !== 'win32' }, async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.createTestWindow()
+  h.mockOtherCliSideChat()
+  const state = await h.request<DesktopState>('desktop:create-tab', 'new', profile.id, undefined, { cli: 'codex' })
+  const id = state.activeTabId!
+  const terminal = h.spawns.at(-1)!
+  terminal.pid = 1234
+  const win = h.windowFor() as unknown as { isFocused(): boolean }
+  win.isFocused = () => true
+  const type = (data: string) => h.request<{ voiceArmed?: boolean }>('desktop:write-tab', id, data)
+  const retry = (seq: number, pid = 1234) => h.request('desktop:retry-codex-voice', id, pid, seq)
+  const draw = (rows: string) => terminal.emitData('\x1b[?2004h\x1b[2J\x1b[H' + rows)
+  const submit = async (command: string) => {
+    await type(command)
+    draw('› /voice')
+    await waitFor(() => h.voiceFrame(id), frame => !!frame?.command, 'Codex command echo')
+    assert.equal((await type('\r')).voiceArmed === true, command === '/voice')
+  }
+  const fail = async (count: number) => {
+    draw('■ Failed to start voice mode: voice transport could not connect\r\n\r\n'.repeat(count)
+      + '  Local  ctrl+x b cycle\r\n\r\n› \x1b[2mAsk Codex to do anything\x1b[0m\x1b[3G')
+    await waitFor(() => h.voiceFrame(id), frame => !!frame?.failed && frame.failures === count, 'Codex voice error')
+    return (await h.request<{ sequence: number }>('desktop:get-tab-snapshot', id)).sequence
+  }
+  await submit('\x1b[A')
+  assert.equal(await retry(await fail(1)), false)
+  await submit('/voice stop')
+  assert.equal(await retry(await fail(1)), false)
+  await submit('/voice')
+  const seq = await fail(1)
+  assert.equal(await retry(seq - 1), false)
+  assert.equal(await retry(seq, 999), false)
+  win.isFocused = () => false
+  assert.equal(await retry(seq), false)
+  win.isFocused = () => true
+  await type('draft')
+  assert.equal(await retry(seq), false)
+  await type('\x03')
+  await submit('/voice')
+  const before = terminal.written.length
+  for (const count of [1, 2, 3]) {
+    assert.equal(await retry(await fail(count)), true)
+    assert.equal(await retry(await fail(count)), false, 'redraw is not a new failure')
+  }
+  assert.equal(await retry(await fail(4)), false)
+  assert.deepEqual(terminal.written.slice(before), Array(3).fill('\x1b[200~/voice\x1b[201~\r'))
+
+  // The PTY headless terminal keeps no scrollback. Move the old failure and
+  // end notice off screen by appending lines without clearing or homing.
+  await type('/voice')
+  const error = '■ Failed to start voice mode: voice transport could not connect\r\n\r\n'
+  terminal.emitData('\r\n' + error + '• Voice conversation ended.\r\n'
+    + 'transcript\r\n'.repeat(terminal.rows - 4) + '› /voice')
+  await waitFor(() => h.voiceFrame(id), frame => !!frame?.command && frame.failures === 1, 'inline command')
+  assert.equal((await type('\r')).voiceArmed, true)
+  terminal.emitData('\r\n' + error + '  Local  ctrl+x b cycle\r\n\r\n› \x1b[2mAsk Codex to do anything\x1b[0m\x1b[3G')
+  await waitFor(() => h.voiceFrame(id), frame => !!frame?.failed && frame.failures === 1, 'scrolled failure')
+  assert.equal(await retry((await h.request<{ sequence: number }>('desktop:get-tab-snapshot', id)).sequence), true)
 }))
 
 test('Codex terminal grants apply only to the confirmed process and its own local terminals', async () => fixture(async (h, directory) => {
