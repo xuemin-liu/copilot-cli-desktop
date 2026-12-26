@@ -1252,7 +1252,8 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   Review Git settings in the Git panel if prompted. No remote is required. Every attempt branches from the
   workspace's starting commit. Uncommitted files stay in the original folder.
 
-  Check each folder trust prompt yourself. If you control and trust all checkouts under `<repository>.worktrees`,
+  Check each folder trust prompt yourself. If a number key dismisses the menu, wait for the task to appear
+  before pressing Enter. If you control and trust all checkouts under `<repository>.worktrees`,
   you can choose to trust that parent in Linux Copilot. Desktop waits up to two minutes for an empty, ready prompt
   after launch. It never presses Enter. For a missed paste, use **Copy task** and check the draft before pasting.
   Submit each attempt separately.

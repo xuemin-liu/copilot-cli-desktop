@@ -238,7 +238,7 @@ test('WSL fan-out with Linux Git pins a local-only HEAD, isolates edits and prot
     const sub = join(repo, 'sub')
     mkdirSync(sub)
     await assert.rejects(linuxFanOutBase(sub, git, trusted), /repository root/)
-    const unborn = join(fixture.root, 'unborn')
+    const unborn = join(realpathSync.native(fixture.root), 'unborn')
     mkdirSync(unborn)
     fixture.plain(unborn, 'init')
     await assert.rejects(linuxFanOutBase(unborn, git, trusted), /at least one commit/)
