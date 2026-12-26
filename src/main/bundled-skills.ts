@@ -253,6 +253,9 @@ export class TrustScreenTracker {
     this.tail = ''
   }
 
+  /** After Enter the next screen can accept keys even while its output is still settling. */
+  get awaitingChoice(): boolean { return this.active && !this.entered }
+
   noteInput(data: string, now = Date.now()): void {
     // Keys alone prove nothing about the screen: text and Enter may have gone to a loading screen that ignores them, with the
     // trust screen still to come. Only an Enter on the trust screen counts, as its possible answer.

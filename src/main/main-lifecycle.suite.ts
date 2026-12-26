@@ -9085,7 +9085,9 @@ test('WSL session transfer rejects stale settings, branch, resume and replacemen
   assert.deepEqual(h.spawns.at(-1)!.written, [])
 }))
 
-for (const cli of SESSION_CLIS) test('WSL session transfer keeps a fresh ' + cli + ' prompt after folder trust', async () => fixture(async h => {
+for (const cli of SESSION_CLIS) for (const choice of ['Enter', 'Down then Enter', 'recall'] as const) test(
+  choice === 'recall' ? 'WSL session transfer refuses ' + cli + ' history recall after folder trust'
+    : 'WSL session transfer keeps a fresh ' + cli + ' prompt after folder trust with ' + choice, async () => fixture(async h => {
   const profile = configureWsl(h)
   h.createTestWindow()
   const data: SessionTransfer = { version: 1, cli: 'copilot', partial: false, text: 'Reviewed text' }
@@ -9108,18 +9110,31 @@ for (const cli of SESSION_CLIS) test('WSL session transfer keeps a fresh ' + cli
   const key = (input: string) => h.request('desktop:write-tab', id, input)
   pty.emitData('\x1b[?2004hDo you trust this folder?')
   await assert.rejects(paste(), /empty CLI prompt/)
+  const navigate = choice !== 'Enter'
+  if (navigate) {
+    await key('\x1b[B')
+    await assert.rejects(paste(), /empty CLI prompt/)
+  }
   await key('\r')
   // The trust answer alone does not prove the prompt is ready.
   await assert.rejects(paste(), /empty CLI prompt/)
   pty.emitData('\x1b[2J\x1b[HReady for a prompt')
   if (prompt) prompt.screen = 'empty'
+  if (choice === 'recall') {
+    // Even while the new prompt is settling, another arrow can now recall a real prompt.
+    await key('\x1b[A')
+    await key('\r')
+    await assert.rejects(paste(), /changed/)
+    assert.deepEqual(pty.written, ['\x1b[B', '\r', '\x1b[A', '\r'])
+    return
+  }
   await pause(350)
-  await key('\r')
-  await key('\x1b\r')
-  await key('\x03')
+  // Navigation should need no extra input to clear a phantom history entry.
+  const extra = navigate ? [] : ['\r', '\x1b\r', '\x03']
+  for (const input of extra) await key(input)
   if (prompt) await pause(2100)
   await paste()
-  assert.deepEqual(pty.written, ['\r', '\r', '\x1b\r', '\x03', '\x1b[200~' + transferPrompt(data) + '\x1b[201~'])
+  assert.deepEqual(pty.written, [...(navigate ? ['\x1b[B'] : []), '\r', ...extra, '\x1b[200~' + transferPrompt(data) + '\x1b[201~'])
   await assert.rejects(paste(), /changed/)
 }))
 

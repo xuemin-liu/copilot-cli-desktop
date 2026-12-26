@@ -18926,16 +18926,19 @@ function transferRecipient(event: IpcMainInvokeEvent, tabId: string, digest: str
   return { session, grant, draft, revision: draft.revision, id: grant.sessionId }
 }
 
-/** Classify the person's Enter before the draft and startup trackers consume it. Other PTY writes remain guarded. */
-function emptyTransferEnter(tabId: string, session: PtySession): boolean {
+/** Classify the person's keys before the draft and startup trackers consume them. */
+function transferInputKind(tabId: string, session: PtySession, data: string): 'trust-navigation' | 'empty-enter' | undefined {
   const grant = transferGrants.get(session)
-  if (!grant?.linux) return false
+  if (!grant?.linux) return
   const other = otherCliInput.get(tabId)
+  if (other && other.session !== session) return
+  const trust = other?.trust ?? grant.trust
+  if (trust?.awaitingChoice && /^(?:\x1b(?:\[|O)[AB]|\t|\x1b\[Z)+$/.test(data)) return 'trust-navigation'
+  if (data !== '\r') return
   const draft = other?.draft ?? promptDrafts.get(tabId)
-  if (!draft?.empty || draft.mayHaveRecalled || draft.beforeFirstEnter || draft.panelMayBeOpen || draft.awaitingConversation) return false
-  if (other) return other.session === session
-  return grant.trust?.blocked() === true || (session.idleCopilotPrompt === 'empty' && session.wslPasteComposer?.state === 'empty'
-    && session.copilotInputFrame?.empty !== false)
+  if (!draft?.empty || draft.mayHaveRecalled || draft.beforeFirstEnter || draft.panelMayBeOpen || draft.awaitingConversation) return
+  if (trust?.awaitingChoice || other || (session.idleCopilotPrompt === 'empty' && session.wslPasteComposer?.state === 'empty'
+    && session.copilotInputFrame?.empty !== false)) return 'empty-enter'
 }
 
 ipcMain.handle('desktop:paste-session-transfer', async (event, tabId: unknown, value: unknown, promptConfirmed: unknown) => {
@@ -19213,7 +19216,7 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
   const session = managedTabs.get(tabId)?.session
   const intent = session && wslReviewIntents.get(session)
   const noteInput = (input: string, dialogShown = false) => notePromptInput(tabId, input, dialogShown)
-  const emptyEnter = data === '\r' && !!session && emptyTransferEnter(tabId, session)
+  const transferKey = session && transferInputKind(tabId, session, data)
   if (session) {
     transferGrants.get(session)?.trust?.noteInput(data)
     quoteTrust.get(session)?.noteInput(data)
@@ -19241,10 +19244,16 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
     }, 300)
     return { gitCursorContextAttached: true }
   }
-  // A startup trust answer must not reserve a Linux user-message receipt that cannot arrive.
-  if (emptyEnter) promptDrafts.get(tabId)?.note(data)
-  else noteInput(data, sessionDialogMayBeOpen(tabId))
-  noteOtherCliInput(tabId, data, Boolean(tab?.wslDistro && session?.screenActivity === 'approval-needed'))
+  if (transferKey === 'trust-navigation') {
+    // Selecting a trust option does not recall history or edit the underlying draft.
+    const prompt = otherCliInput.get(tabId)?.draft ?? promptDrafts.get(tabId)
+    prompt?.noteDialogKey()
+  } else {
+    // A startup trust answer must not reserve a Linux user-message receipt that cannot arrive.
+    if (transferKey === 'empty-enter') promptDrafts.get(tabId)?.note(data)
+    else noteInput(data, sessionDialogMayBeOpen(tabId))
+    noteOtherCliInput(tabId, data, Boolean(tab?.wslDistro && session?.screenActivity === 'approval-needed'))
+  }
   let voiceArmed = false
   if (session && tab?.cli === 'codex' && !isPassiveTerminalInput(data)) {
     voiceStarts.get(session)?.baseline.dispose()
@@ -19262,7 +19271,7 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
       }
     }
   }
-  session?.write(data, emptyEnter ? 'empty-enter' : undefined)
+  session?.write(data, transferKey === 'empty-enter' ? 'empty-enter' : undefined)
   return voiceArmed ? { gitCursorContextAttached: false, voiceArmed } : { gitCursorContextAttached: false }
 })
 
