@@ -291,8 +291,10 @@ if (!process.versions.electron) {
         try {
           const repo = project.repos.find(r => r.folder === folder)
           assert.ok(repo, 'Git lists the ' + place)
-          const { turns } = await ipc('gitTurns', profile.id, repo.id)
-          assert.ok(turns.some(turn => turn.label === marker), 'Git lists the main prompt')
+          const { turns, warning } = await ipc('gitTurns', profile.id, repo.id)
+          assert.equal(warning, undefined, 'opening a side chat must not interrupt main turn capture')
+          // A slow prompt can receive the same text twice when say() retries.
+          assert.ok(turns.some(turn => turn.label.includes(marker)), 'Git lists the main prompt')
           assert.ok(turns.every(turn => turn.sessionId === main.lastSessionId), 'side chat prompts stay out of Turns')
         } finally { await ipc('gitClose', profile.id) }
         if (folder === root) continue
