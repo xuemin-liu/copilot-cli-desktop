@@ -1,12 +1,13 @@
 // Bundled and run by Linux Node in the calling CLI's shell, or as the MCP server that Codex starts. Only structured commands
 // and PNG bytes cross to Desktop. All user-selected files stay on this side of the socket.
 import { constants } from 'node:fs'
-import { open, readFile, realpath, statfs, writeFile } from 'node:fs/promises'
+import { open, readFile, realpath, readdir, statfs, unlink, writeFile } from 'node:fs/promises'
 import { connect } from 'node:net'
 import { dirname, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { BrowserTestRejectedError, executeBrowserTest, parseBrowserTest, testBaselinePaths, validateTestPath } from '../cli/browser-test-client.js'
 import { MAX_BASELINE_BYTES, MAX_TEST_BYTES } from './browser-test-plan.js'
-import { MAX_TOOL_REPLY } from './wsl-protocol.js'
+import { MAX_TOOL_REPLY, WSL_RELAY_BUSY } from './wsl-protocol.js'
 import { terminalLineRequest } from './wsl-terminal-line.js'
 import { MAX_GIT_NOTES_STDIN, readBoundedStdin } from './git-notes-helper.js'
 import { serveCodexMcp } from './wsl-codex-mcp.js'
@@ -19,7 +20,7 @@ async function linuxPath(path: string, extension: string): Promise<string> {
   if (!path.startsWith('/') || path !== resolve(path) || /[\\\x00-\x1f]/.test(path) || /^\/mnt\/[a-z]\//i.test(path)
     || !path.toLowerCase().endsWith(extension) || await realpath(dirname(path)) !== dirname(path)
     || (await statfs(dirname(path))).type === 0x01021997) {
-    throw new Error('Use an absolute ' + extension + ' file path on Linux storage without symlinks.')
+    throw new Error('Use an absolute ' + (extension ? extension + ' ' : '') + 'file path on Linux storage without symlinks.')
   }
   return path
 }
@@ -80,7 +81,69 @@ async function send(tool: unknown, signal?: AbortSignal) {
   return JSON.parse(result.message)
 }
 
+/** Sleep outside the single-request connection so another call can cancel the wait. Only a
+ * confirmed busy refusal of an acquire is retryable. A lost reply might already own the turn. */
+async function acquire(args: string[]) {
+  const controller = new AbortController()
+  const stop = () => controller.abort()
+  process.once('SIGINT', stop)
+  process.once('SIGTERM', stop)
+  let ticket: string | undefined
+  const deadline = Date.now() + 60 * 60_000
+  try {
+    while (Date.now() < deadline) {
+      try {
+        const turn = await send({ kind: 'desktop', command: 'acquire', args: ticket ? [ticket] : args }, controller.signal)
+        if (typeof turn.ticket !== 'string' || !/^[a-f0-9]{24}$/.test(turn.ticket)) throw new Error('Missing GUI ticket.')
+        ticket = turn.ticket
+        if (turn.state === 'active' && !turn.confirm) return turn
+        if (turn.state === 'active') continue
+        if (turn.state !== 'waiting') throw new Error('Unexpected GUI queue response.')
+      } catch (error) {
+        if (!(error instanceof BrowserTestRejectedError && error.message === WSL_RELAY_BUSY)) throw error
+      }
+      await delay(750, undefined, { signal: controller.signal })
+    }
+    throw new Error('GUI queue wait timed out.')
+  } catch (error) {
+    if (ticket && !args.length) {
+      await send({ kind: 'desktop', command: 'release', args: [ticket] }, AbortSignal.timeout(3000)).catch(() => {})
+    }
+    if (controller.signal.aborted) throw new Error('GUI wait interrupted. Check status and release any unused turn.')
+    throw error
+  } finally {
+    process.off('SIGINT', stop)
+    process.off('SIGTERM', stop)
+  }
+}
+
+async function desktop(command: string, args: string[]) {
+  if (command === 'acquire') return acquire(args)
+  if (command === 'type') {
+    if (args.length !== 3 || args[1] !== '-File') throw new Error('Use type FRAME -File /absolute/linux/path.')
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(await input(args[2]!, '', 4096))
+    return send({ kind: 'desktop', command, args: [args[0]], text })
+  }
+  let output: string | undefined
+  if (command === 'screenshot' && args.includes('-OutputPath')) {
+    if (args.indexOf('-OutputPath') !== args.length - 2) throw new Error('Use screenshot [WINDOW] [-OutputPath /tmp/new.png].')
+    output = await linuxPath(args.splice(-2)[1]!, '.png')
+  }
+  const result = await send({ kind: 'desktop', command, args })
+  if (command !== 'screenshot') return result
+  const { imageBase64, ...metadata } = result
+  if (typeof imageBase64 !== 'string' || !/^f[a-f0-9]{12}$/.test(metadata.frameId)) throw new Error('Invalid Windows capture.')
+  const path = output ?? await linuxPath(directory + '/desktop-' + Date.now() + '-' + metadata.frameId + '.png', '.png')
+  await writeFile(path, Buffer.from(imageBase64, 'base64'), { flag: 'wx', mode: 0o600 })
+  if (!output) {
+    const frames = (await readdir(directory)).filter(name => /^desktop-\d+-f[a-f0-9]{12}\.png$/.test(name)).sort()
+    for (const old of frames.slice(0, -4)) await unlink(directory + '/' + old).catch(() => {})
+  }
+  return { ...metadata, path }
+}
+
 async function run(kind: string, command: string, args: string[]) {
+  if (kind === 'desktop') return desktop(command, args)
   if (kind === 'terminal') {
     let request
     if (command === 'request' && args.length === 1) {

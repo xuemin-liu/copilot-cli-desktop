@@ -1,7 +1,9 @@
 import { BROWSER_READ_COMMANDS, validateBrowserReadCommand } from '../cli/browser-read-command.js'
 import { parseGitNotesRequest, type GitDiffNotesRequest } from './git-diff-notes.js'
+import { isFrameId, isWindowId, validateDesktopText } from './desktop-control-rules.js'
 
 type ToolCommand =
+  | { kind: 'desktop'; command: string; body: Record<string, unknown> }
   | { kind: 'terminal'; request: Record<string, unknown> }
   | { kind: 'git-notes'; request: GitDiffNotesRequest }
   | { kind: 'browser'; command: string; args: string[]; plan?: unknown }
@@ -16,6 +18,12 @@ export function parseSessionCommand(value: unknown): ToolCommand {
   }
   const tool = fields(value, ['tool']).tool
   const { kind } = tool as { kind?: unknown } ?? {}
+  if (kind === 'desktop') {
+    const { command, args, text } = fields(tool, ['kind', 'command', 'args', 'text'])
+    if (typeof command !== 'string' || !Array.isArray(args) || args.length > 5
+      || args.some(arg => typeof arg !== 'string' || arg.length > 128) || (command !== 'type' && text !== undefined)) throw invalid()
+    return { kind, command, body: desktopArguments(command, args, text) }
+  }
   if (kind === 'terminal') {
     const request = fields(fields(tool, ['kind', 'request']).request, ['action', 'id', 'cursor', 'text', 'generation'])
     const { action, id, cursor, text, generation } = request
@@ -43,4 +51,41 @@ export function parseSessionCommand(value: unknown): ToolCommand {
   if (BROWSER_READ_COMMANDS.some(c => command === c)) validateBrowserReadCommand(command, args)
   else if (command === 'request' ? args.length !== 1 || !/^\d+$/.test(args[0]) : !['status', 'console', 'network'].includes(command) || args.length) throw invalid()
   return { kind, command, args }
+}
+
+// Construct the controller body on Windows. Neither file paths nor access decisions are wire fields.
+function desktopArguments(command: string, args: string[], text: unknown): Record<string, unknown> {
+  const [first, second, third, fourth, fifth] = args
+  const invalid = () => new Error('Invalid desktop command or arguments. Read the WSL desktop control guide.')
+  const number = (value: string | undefined) => {
+    if (!value || !/^-?\d{1,6}(\.\d{1,3})?$/.test(value)) throw invalid()
+    return Number(value)
+  }
+  if (command === 'status' || command === 'windows' || command === 'cancel') {
+    if (args.length) throw invalid()
+    return {}
+  }
+  if (command === 'acquire' || command === 'release') {
+    if (!args.length) return {}
+    if (args.length !== 1 || !first || !/^[a-f0-9]{24}$/.test(first)) throw invalid()
+    return { ticket: first }
+  }
+  if (command === 'screenshot' && !args.length) return {}
+  if (command === 'screenshot' || command === 'focus') {
+    if (args.length !== 1 || !isWindowId(first)) throw invalid()
+    return command === 'focus' ? { windowId: first } : { target: first }
+  }
+  if (!isFrameId(first)) throw invalid()
+  if (command === 'type' && args.length === 1) return { frameId: first, text: validateDesktopText(text) }
+  if (command === 'key' && args.length === 2 && second) return { frameId: first, chord: second }
+  const point = { frameId: first, x: number(second), y: number(third) }
+  if (command === 'move' && args.length === 3) return point
+  if (command === 'drag' && args.length === 5) return { ...point, toX: number(fourth), toY: number(fifth) }
+  if (command === 'scroll' && args.length >= 4) return { ...point, dy: number(fourth), dx: fifth === undefined ? 0 : number(fifth) }
+  if (command === 'click') {
+    const button = fourth === 'double' || fourth === undefined ? 'left' : fourth
+    if (!['left', 'right', 'middle'].includes(button) || (fifth !== undefined && (fourth === 'double' || fifth !== 'double'))) throw invalid()
+    return { ...point, button, double: fourth === 'double' || fifth === 'double' }
+  }
+  throw invalid()
 }

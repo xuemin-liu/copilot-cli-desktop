@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -65,7 +65,7 @@ interface Harness {
   refusal: { value: string | null }
 }
 
-async function harness(t: test.TestContext): Promise<Harness> {
+async function harness(t: test.TestContext, nativeTab = true): Promise<Harness> {
   const folder = await mkdtemp(join(tmpdir(), 'desktop-control-'))
   const native = new FakeNative()
   const monitor = new FakeMonitor()
@@ -106,7 +106,7 @@ async function harness(t: test.TestContext): Promise<Harness> {
       await rm(folder, { recursive: true, force: true })
     }
   })
-  await control.register('tab')
+  if (nativeTab) await control.register('tab')
   return { control, host, native, monitor, folder, answers, asked, paint: value => { fill = value }, overlay, refusal }
 }
 
@@ -127,6 +127,224 @@ async function notepadReady(h: Harness): Promise<string> {
 async function refused(promise: Promise<unknown>, pattern: RegExp): Promise<void> {
   await assert.rejects(promise, (error: unknown) => error instanceof DesktopControlError && pattern.test(error.message))
 }
+
+async function wsl(h: Harness, id = 'ubuntu') {
+  const state = { live: true, proof: 'current' as import('./wsl-protocol.js').WslDesktopProof }
+  const endpoint = h.control.openWsl(id, () => state.live)
+  await endpoint.connect(async () => state.proof)
+  const send = (command: string, body = {}, signal = new AbortController().signal) => endpoint.handle(command, body, signal)
+  return { state, send, close: endpoint.close }
+}
+
+test('WSL starts off, honors denial and stop, and never creates native helper credentials or Windows files', async t => {
+  const h = await harness(t, false)
+  const { send } = await wsl(h)
+  h.host.sessionFolder = () => assert.fail('No state or screenshots on Windows')
+  assert.equal((await send('status')).enabled, false)
+  assert.equal(h.control.tokenTab('Bearer null'), null)
+  await refused(h.control.handle('ubuntu', 'status', {}), /unavailable/)
+  for (const body of [{ target: 'screen' }, { target: 'screen:0' }, { outputPath: 'C:\\file.png' }]) {
+    await refused(send('screenshot', body), /application windows only/)
+  }
+  assert.throws(() => h.control.setFullScreen('ubuntu', true), /application windows only/)
+  assert.deepEqual(h.asked, [])
+  await refused(send('windows'), /did not allow/)
+  assert.equal((await send('status')).canRequest, false)
+  await refused(send('windows'), /stopped/)
+  let stop!: () => void
+  h.host.stopKey = (active, callback) => { if (active) stop = callback; return true }
+  await h.control.enable('ubuntu')
+  assert.equal(h.monitor.running, true)
+  stop()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(h.monitor.running, false)
+  assert.equal((await send('status')).canRequest, false)
+  assert.equal(h.control.view('ubuntu').queue, undefined)
+  await h.control.enable('ubuntu')
+  await h.control.disableAll('Screen locked.')
+  assert.deepEqual(await readdir(h.folder), [])
+})
+
+test('WSL shares the native FIFO, releases interrupted activation and rejects stale tickets', async t => {
+  const h = await harness(t)
+  const ubuntu = await wsl(h), rocky = await wsl(h, 'rocky')
+  await h.control.handle('tab', 'acquire', {})
+  await refused(ubuntu.send('windows'), /acquire/)
+  const first = await ubuntu.send('acquire')
+  assert.equal(first.position, 2)
+  const other = await rocky.send('acquire')
+  assert.equal(other.position, 3)
+  await ubuntu.send('cancel')
+  await refused(ubuntu.send('acquire', { ticket: first.ticket }), /ended/)
+  assert.equal((await rocky.send('acquire', { ticket: other.ticket })).position, 2)
+  await h.control.handle('tab', 'release', {})
+  const lost = new AbortController()
+  const provisional = await rocky.send('acquire', { ticket: other.ticket }, lost.signal)
+  assert.equal(provisional.confirm, true)
+  lost.abort()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(h.control.view('rocky').queue, undefined)
+  const activation = new AbortController()
+  const { ticket } = await ubuntu.send('acquire', {}, activation.signal)
+  assert.deepEqual(await ubuntu.send('acquire', { ticket }), { state: 'active', position: 1, ticket })
+  activation.abort()
+  const renewal = new AbortController()
+  await ubuntu.send('acquire', { ticket }, renewal.signal)
+  renewal.abort()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(h.control.view('ubuntu').queue?.state, 'active')
+  assert.equal((await rocky.send('acquire')).state, 'waiting')
+  assert.equal((await ubuntu.send('release', { ticket: first.ticket })).released, false)
+  await ubuntu.send('release', { ticket })
+  assert.equal((await rocky.send('acquire')).state, 'active')
+  assert.deepEqual(h.asked, [])
+})
+
+test('WSL monitors queued sessions and dismisses pending approval without a new command', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const h = await harness(t, false)
+  const ubuntu = await wsl(h), rocky = await wsl(h, 'rocky')
+  let opened!: (signal: AbortSignal) => void
+  const dialogOpened = new Promise<AbortSignal>(resolve => { opened = resolve })
+  h.host.approve = (_, signal) => new Promise(resolve => {
+    opened(signal)
+    signal.addEventListener('abort', () => resolve('session'), { once: true })
+  })
+  const pending = refused(ubuntu.send('windows'), /turned off/)
+  const dialog = await dialogOpened
+  assert.equal((await rocky.send('acquire')).state, 'waiting')
+  rocky.state.proof = 'changed'
+  ubuntu.state.proof = 'unavailable'
+  t.mock.timers.tick(1000)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(dialog.aborted, true)
+  await pending
+  assert.equal(h.control.view('ubuntu').queue, undefined)
+  assert.equal(h.control.isRegistered('rocky'), false)
+  assert.equal(h.monitor.running, false)
+  await refused(h.control.enable('ubuntu'), /Cannot verify/)
+  ubuntu.state.proof = 'current'
+  assert.equal((await ubuntu.send('status')).enabled, false)
+  await h.control.enable('ubuntu')
+  ubuntu.state.live = false
+  t.mock.timers.tick(1000)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(h.control.isRegistered('ubuntu'), false)
+  assert.equal(h.monitor.running, false)
+})
+
+test('WSL never returns native failure details to the Linux helper', async t => {
+  const h = await harness(t, false)
+  const { send } = await wsl(h)
+  h.answers.push('once')
+  h.native.windows = async () => { throw new Error('private Windows path') }
+  await refused(send('windows'), /^Windows desktop request failed\. Check the result before repeating any input\.$/)
+  assert.equal(h.control.isEnabled('ubuntu'), false)
+})
+
+test('WSL receives only the masked window PNG and uses the same app and frame checks for input', async t => {
+  const h = await harness(t, false)
+  const { send } = await wsl(h)
+  const mask = { x: 0, y: 0, width: 40, height: 30 }
+  const bounds = { ...mask, width: 300, height: 200 }
+  h.native.list = [
+    window('1', 'C:\\Windows\\cmd.exe', mask),
+    window('2', NOTEPAD, bounds),
+    window('3', 'C:\\Program Files\\WSL\\msrdc.exe', bounds, { aumid: 'example' }),
+    window('4', 'C:\\Windows\\System32\\MSTSC.EXE', bounds),
+  ]
+  for (const target of ['1', '3', '4']) await refused(send('screenshot', { target }), /blocked/)
+  assert.deepEqual(h.asked, [])
+  h.answers.push('once', 'session')
+  const list = (await send('windows')).windows as Array<{ title: string }>
+  assert.deepEqual(list.map(w => w.title), ['', '2 title', '', ''])
+  assert.equal(h.control.isEnabled('ubuntu'), false)
+  h.host.capture = async (_, size, blank) => {
+    assert.deepEqual(blank, [mask])
+    return Buffer.alloc(size.width * size.height * 4, 42)
+  }
+  h.host.encodePng = bitmap => bitmap.subarray(0, 4)
+  const shot = await send('screenshot', { target: '2' })
+  assert.equal(shot.path, undefined)
+  assert.equal(shot.imageBase64, Buffer.alloc(4, 42).toString('base64'))
+  assert.equal(shot.coverage, 'partial')
+  assert.equal(shot.maskedPixels, 1200)
+  const click = { frameId: shot.frameId, x: 120, y: 100 }
+  await refused(send('click', { ...click, x: 2, y: 2 }), /blocked/)
+  await send('click', click)
+  assert.deepEqual(h.native.actions, ['click 120,100 left 1'])
+  assert.deepEqual(h.asked, ['open windows', 'notepad'])
+  h.control.revoke('ubuntu', h.control.view('ubuntu').approvedApps[0]!.key)
+  await refused(send('click', click), /no longer kept/)
+  h.answers.push('deny')
+  await refused(send('focus', { windowId: '2' }), /did not allow/)
+  assert.deepEqual(await readdir(h.folder), [])
+})
+
+test('WSL does not reuse a grant, frame or old endpoint across process and conversation changes', async t => {
+  const h = await harness(t, false)
+  h.native.list = [window('2', NOTEPAD, { x: 0, y: 0, width: 100, height: 100 })]
+  const original = await wsl(h)
+  h.answers.push('session')
+  const shot = await original.send('screenshot', { target: '2' })
+  assert.equal(h.control.isEnabled('ubuntu'), true)
+  original.state.proof = 'changed'
+  await refused(original.send('click', { frameId: shot.frameId, x: 30, y: 30 }), /changed/)
+  original.state.proof = 'current'
+  await refused(original.send('status'), /reconnect/)
+  assert.deepEqual(h.native.actions, [])
+  const replacement = await wsl(h)
+  await original.close()
+  assert.equal((await replacement.send('status')).enabled, false)
+  assert.deepEqual(h.control.view('ubuntu').approvedApps, [])
+  await refused(replacement.send('click', { frameId: shot.frameId, x: 30, y: 30 }), /no longer kept/)
+  await h.control.enable('ubuntu')
+  await replacement.close()
+  assert.equal(h.control.isRegistered('ubuntu'), false)
+  assert.equal(h.monitor.running, false)
+})
+
+test('WSL switch during approval, capture or typing prevents delivery and further input', async t => {
+  const h = await harness(t, false)
+  h.native.list = [window('2', NOTEPAD, { x: 0, y: 0, width: 100, height: 100 })]
+  const first = await wsl(h)
+  const approve = h.host.approve
+  h.host.approve = async request => {
+    assert.deepEqual(request.window, { id: '2', title: '2 title' })
+    first.state.proof = 'changed'
+    return 'session'
+  }
+  const capture = h.host.capture
+  h.host.capture = () => assert.fail('No capture after switch')
+  await refused(first.send('screenshot', { target: '2' }), /changed/)
+  h.host.approve = approve
+  const second = await wsl(h)
+  h.answers.push('once', 'session')
+  h.host.capture = (...args) => { second.state.proof = 'changed'; return capture(...args) }
+  await refused(second.send('screenshot', { target: '2' }), /changed/)
+  const third = await wsl(h)
+  h.host.capture = capture
+  const shot = await third.send('screenshot', { target: '2' })
+  h.native.front = '2'
+  h.native.focus_ = { pid: 2, password: false }
+  h.native.onType = () => { third.state.proof = 'changed' }
+  await refused(third.send('type', { frameId: shot.frameId, text: 'x'.repeat(50) }), /changed/)
+  assert.deepEqual(h.native.actions, ['type ' + 'x'.repeat(32)])
+})
+
+test('revoking an app during WSL input cancels the remaining chunks and invalidates its frame', async t => {
+  const h = await harness(t, false)
+  const { send } = await wsl(h)
+  h.native.list = [window('2', NOTEPAD, { x: 0, y: 0, width: 100, height: 100 })]
+  h.answers.push('session')
+  const { frameId } = await send('screenshot', { target: '2' })
+  h.native.front = '2'
+  h.native.focus_ = { pid: 2, password: false }
+  h.native.onType = () => h.control.revoke('ubuntu', h.control.view('ubuntu').approvedApps[0]!.key)
+  await refused(send('type', { frameId, text: 'x'.repeat(50) }), /canceled/)
+  await refused(send('key', { frameId, chord: 'enter' }), /no longer kept/)
+  assert.deepEqual(h.native.actions, ['type ' + 'x'.repeat(32)])
+})
 
 test('eligible sessions start off, support manual activation and revoke their credential on close', async t => {
   const h = await harness(t)

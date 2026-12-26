@@ -16,7 +16,7 @@ import { BrowserIcon, GitBranchIcon, SideChatIcon } from './Icons.js'
 import { OperationError } from './OperationError.js'
 import { SessionTitleButton } from './SessionTitleButton.js'
 import { CodexTerminalControl } from './CodexTerminalControl.js'
-import { DesktopControlPanel, DesktopControlToggle } from './DesktopControlPanel.js'
+import { DesktopControlPanel, DesktopControlToggle, showDesktopControl } from './DesktopControlPanel.js'
 import type { DesktopControlTabView, DesktopSendAvailability } from '../../main/types.js'
 import { bundledSkillsPickerShown } from '../../main/bundled-skills.js'
 import { BundledSkillsMenu } from './BundledSkillsMenu.js'
@@ -156,6 +156,8 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
         const visible = layout.single && side ? tab.id === compactActiveId : tab.id === main?.id || tab.id === side?.id
         const focused = tab.id === focusedTabId
         const busy = tab.status === 'starting' || tab.status === 'stopping'
+        const desktopReady = desktopControlReadyTabIds.includes(tab.id)
+        const showDesktop = showDesktopControl(tab, desktopControlAllowed, desktopReady, desktopControl[tab.id])
         return (
           <section key={tab.id} className={`session-pane${visible ? ' session-pane-visible' : ''}${focused ? ' session-pane-focused' : ''}`}
             style={{ gridColumn: showSplit && tab.id === side?.id ? 3 : 1, gridRow: hasTopBar ? 2 : 1 }}
@@ -186,7 +188,7 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
               )}
               {onOpenBrowser && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button session-browser-toggle" aria-expanded={browserOpenId === tab.id} aria-label="Open browser"
                 title="Browser" onClick={() => onOpenBrowser(tab.id)}><BrowserIcon /></button>}
-              {!tab.wslDistro && (desktopControlAllowed || desktopControl[tab.id]?.enabled) && !tab.sideChat && !tab.remote && !tab.cli && !tab.tempReviewer && !tab.reviewer && (
+              {showDesktop && (
                 <DesktopControlToggle view={desktopControl[tab.id]} open={desktopPanels.has(tab.id)} onToggle={() => toggleDesktopPanel(tab.id)} />
               )}
               {keepGoingAvailable(tab) && <button type="button" className="icon-button session-keep-going-toggle" aria-pressed={keepGoingShown(tab)}
@@ -243,8 +245,8 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
                 )}
               </div>
             )}
-            {desktopPanels.has(tab.id) && !tab.sideChat && !tab.remote && !tab.cli && !tab.tempReviewer && !tab.reviewer && (desktopControlAllowed || desktopControl[tab.id]?.enabled) && (
-              <DesktopControlPanel tab={tab} allowed={desktopControlAllowed} ready={desktopControlReadyTabIds.includes(tab.id)} view={desktopControl[tab.id]} />
+            {showDesktop && desktopPanels.has(tab.id) && (
+              <DesktopControlPanel tab={tab} allowed={desktopControlAllowed} ready={desktopReady} view={desktopControl[tab.id]} />
             )}
             {keepGoingShown(tab) && !poppedOutTabIds.includes(tab.id) && <KeepGoingBar key={scheduleRecipient(tab) ?? tab.id} tab={tab} loop={keepGoing.find(view => view.tabId === tab.id)}
               availability={desktopSendAvailability[tab.id]} schedules={schedules} storeError={scheduleError} />}

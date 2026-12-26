@@ -83,7 +83,7 @@ interface Bridge {
   terminalMcp?: boolean
   terminalGranted?: boolean
   server: Server | null
-  wsl?: { distro: string; current(): boolean }
+  wsl?: { distro: string; current(): boolean; desktop?: WslToolsEndpoint['desktop'] }
   token: string
   endpoint: string
   directory?: string
@@ -693,7 +693,10 @@ export class ProjectToolService {
         const nextPage = keepPrivateCursor ? bridge.pageId : pageId
         if (bridge.connected !== connected || bridge.pageId !== nextPage) bridge.revision++
         // A WSL grant belongs to one uninterrupted connection. It never comes back by itself.
-        if (!connected && bridge.wsl) bridge.terminalGranted = false
+        if (!connected && bridge.wsl) {
+          bridge.terminalGranted = false
+          if (bridge.connected) void bridge.wsl.desktop?.close().catch(this.options.error)
+        }
         bridge.connected = connected; bridge.pageId = nextPage; bridge.uiPageId = pageId
         changed = true
       }
@@ -2307,11 +2310,11 @@ export class ProjectToolService {
     return { pageId, state: 'selected' }
   }
 
-  openWslBridge(sessionId: string, profileId: string, distro: string, current: () => boolean): WslToolsEndpoint | undefined {
+  openWslBridge(sessionId: string, profileId: string, distro: string, current: () => boolean, desktop?: WslToolsEndpoint['desktop']): WslToolsEndpoint | undefined {
     const launched = this.options.session(sessionId)
     if (this.stopping || this.bridges.has(sessionId) || !distro || !wslBrowserAllowed(launched)) return
     const bridge: Bridge = {
-      wsl: { distro, current }, terminalHelperReady: true, server: null, token: '', endpoint: '',
+      wsl: { distro, current, desktop }, terminalHelperReady: true, server: null, token: '', endpoint: '',
       profileId, connected: false, globalAccess: false, pageId: null, uiPageId: null, revision: 0, globalRevision: 0,
     }
     this.bridges.set(sessionId, bridge)
@@ -2335,6 +2338,16 @@ export class ProjectToolService {
       signal.throwIfAborted()
       const ownerId = live()
       const tool = parseSessionCommand(value)
+      if (tool.kind === 'desktop') {
+        if (!desktop || !wslSessionToolsAllowed(this.options.session(sessionId))) {
+          throw new Error('Desktop control requires an eligible WSL Copilot session started with desktop control allowed in Settings.')
+        }
+        dispatch()
+        const result = await desktop.handle(tool.command, tool.body, signal)
+        live()
+        signal.throwIfAborted()
+        return result
+      }
       if (tool.kind === 'terminal') {
         authorizeTerminal()
         dispatch()
@@ -2409,6 +2422,7 @@ export class ProjectToolService {
         }
       },
       close: () => { if (this.bridges.get(sessionId) === bridge) void this.stopBridge(sessionId).catch(this.options.error) },
+      ...(desktop ? { desktop } : {}),
       // Codex can be allowed its terminals later. The others need Allow all at launch.
       terminal: launched?.cli === 'codex' || wslTerminalAllowed(launched),
       codexTools: ready => { bridge.terminalMcp = ready },
@@ -2597,6 +2611,7 @@ export class ProjectToolService {
     bridge.closing ??= (async () => {
       bridge.revision++
       bridge.connected = false
+      if (bridge.wsl?.desktop) await bridge.wsl.desktop.close()
       if (!bridge.server) return
       bridge.server.closeAllConnections()
       if (bridge.server.listening) bridge.server.close()

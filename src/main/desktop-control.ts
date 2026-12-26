@@ -16,6 +16,7 @@ import {
 import type { DesktopInputMonitor, DesktopNativeLayer } from './desktop-native.js'
 import type { DesktopNativeFocus, DesktopNativeWindow } from './desktop-native-types.js'
 import { belongsToWindow, sameInstance, sameWindowStack, windowCoverage, type WindowPosition } from './desktop-window.js'
+import type { WslDesktopProof } from './wsl-protocol.js'
 
 /** What the renderer shows for one session. */
 export interface DesktopControlTabView {
@@ -54,7 +55,7 @@ export interface DesktopControlHost {
   /** Why a session may not use desktop control (read-only, remote, …), or null. */
   sessionRefusal(tabId: string): string | null
   sessionTitle(tabId: string): string
-  approve(request: { tabId: string; command: string; scope: DesktopAccessScope; app: string; detail: string; warning: string | null; screen: boolean }, signal: AbortSignal): Promise<DesktopApproval>
+  approve(request: { tabId: string; command: string; scope: DesktopAccessScope; app: string; detail: string; warning: string | null; screen: boolean; window?: { id: string; title: string } }, signal: AbortSignal): Promise<DesktopApproval>
   displays(): DesktopDisplay[]
   /** The physical area as a BGRA image of `size`, with the physical rectangles in `blank` painted over. */
   capture(bounds: DesktopRect, size: { width: number; height: number }, blank: DesktopRect[]): Promise<Buffer>
@@ -91,12 +92,27 @@ interface Turn extends GuiQueueView {
   ticket: GuiTicket
   id: string
   explicit: boolean
+  /** A new WSL reservation has a short lease until the caller returns its ticket. */
+  confirm?: boolean
   deadline: number
+}
+
+export interface WslDesktopEndpoint {
+  connect(probe: () => Promise<WslDesktopProof>): Promise<void>
+  handle(command: string, body: Record<string, unknown>, signal: AbortSignal): Promise<Record<string, unknown>>
+  close(): Promise<void>
+}
+
+interface WslDesktopRoute {
+  current(): boolean
+  verify(): Promise<WslDesktopProof>
+  dispose(): void
 }
 
 interface TabControl {
   turn?: Turn
-  token: string
+  /** Native bearer token OR a private per-launch relay. A relay has no HTTP route or state file. */
+  route: string | WslDesktopRoute
   scope: DesktopAccessScope
   promptsBlocked: boolean
   /** Time spent waiting for approval of the current request only. */
@@ -105,6 +121,7 @@ interface TabControl {
   fullScreen: boolean
   paused: boolean
   action: AbortSignal | null
+  cancelAction?: AbortController
   frames: Frame[]
   listed: Map<string, Pick<DesktopNativeWindow, 'id' | 'pid' | 'processCreated'>>
   lifetime: AbortController
@@ -129,8 +146,8 @@ const COMMANDS = new Set(['status', 'acquire', 'cancel', 'release', 'windows', '
 
 interface Target { window: DesktopNativeWindow; identity: DesktopAppIdentity; key: string; name: string }
 
-function inactiveControl(token: string): TabControl {
-  return { token, scope: 'off', promptsBlocked: false, approvalWaitMs: 0, grants: new Map(), fullScreen: false, paused: false, action: null, frames: [], listed: new Map(),
+function inactiveControl(route: TabControl['route']): TabControl {
+  return { route, scope: 'off', promptsBlocked: false, approvalWaitMs: 0, grants: new Map(), fullScreen: false, paused: false, action: null, frames: [], listed: new Map(),
     lifetime: new AbortController(), idleTimer: null, limiter: new DesktopRateLimiter(10) }
 }
 
@@ -151,6 +168,8 @@ export class DesktopControl {
     private readonly ticket: () => GuiTicket = windowsGuiTicket) {}
 
   isRegistered(tabId: string): boolean { return this.tabs.has(tabId) }
+
+  hasWslRoute(tabId: string): boolean { return typeof this.tabs.get(tabId)?.route === 'object' }
 
   isEnabled(tabId: string): boolean { return (this.tabs.get(tabId)?.scope ?? 'off') !== 'off' }
 
@@ -183,6 +202,86 @@ export class DesktopControl {
     return this.serial(async () => {
       if (!this.tabs.has(tabId)) this.tabs.set(tabId, inactiveControl(await this.newToken(tabId)))
     })
+  }
+
+  /** Capture a launch, never just a reusable tab ID. The tools worker is ready before the PTY starts. */
+  openWsl(tabId: string, current: () => boolean): WslDesktopEndpoint {
+    let closed = false
+    let timer: NodeJS.Timeout | undefined
+    let probe: (() => Promise<WslDesktopProof>) | undefined
+    let pending: Promise<WslDesktopProof> | undefined
+    const route: WslDesktopRoute = {
+      current: () => !closed && current(),
+      // Serialize reads of the Linux log cursor. Never reuse a pre-approval result for a later check.
+      verify: async () => {
+        while (pending) await pending
+        if (!route.current() || !probe) return 'changed'
+        pending = probe().catch(() => 'unavailable' as const)
+        try { return await pending }
+        finally { pending = undefined }
+      },
+      dispose: () => { closed = true; clearInterval(timer) },
+    }
+    return {
+      connect: verify => this.serial(async () => {
+        if (closed || probe) throw new DesktopControlError('The WSL desktop connection ended.')
+        if (this.tabs.has(tabId)) await this.disableNow(tabId, 'The session restarted.', undefined, true)
+        if (closed) return
+        probe = verify
+        this.tabs.set(tabId, inactiveControl(route))
+        timer = setInterval(() => {
+          const control = this.tabs.get(tabId)
+          if (control?.route === route && !pending && (control.turn || control.action || control.frames.length)) {
+            void this.verifyWsl(tabId, control).catch(() => {})
+          }
+        }, 1000)
+        timer.unref()
+        this.host.changed()
+      }),
+      handle: async (command, body, signal) => {
+        const control = this.tabs.get(tabId)
+        if (control?.route !== route || !route.current()) throw new DesktopControlError('Restart the original WSL session to reconnect.')
+        signal.throwIfAborted()
+        const result = await this.run(tabId, command, body, signal, route).catch(error => {
+          // Native failures can include implementation details or local paths. Only send controller messages.
+          if (error instanceof DesktopControlError) throw error
+          throw new DesktopControlError('Windows desktop request failed. Check the result before repeating any input.')
+        })
+        signal.throwIfAborted()
+        if (!route.current() || this.tabs.get(tabId)?.route !== route) throw new DesktopControlError('The WSL desktop connection ended.')
+        return result
+      },
+      close: () => {
+        route.dispose()
+        const control = this.tabs.get(tabId)
+        if (control?.route === route) control.lifetime.abort()
+        return this.serial(async () => {
+          if (this.tabs.get(tabId)?.route === route) await this.disableNow(tabId, 'The WSL desktop connection ended.', undefined, true)
+        })
+      },
+    }
+  }
+
+  private async verifyWsl(tabId: string, control: TabControl): Promise<void> {
+    const route = control.route
+    if (typeof route === 'string') return
+    const proof = await route.verify()
+    if (proof !== 'current' || !route.current()) {
+      const close = proof !== 'unavailable' || !route.current()
+      if (close) route.dispose()
+      const active = this.tabs.get(tabId)
+      if (active?.route === route && (active === control || close)) {
+        active.lifetime.abort()
+        void this.serial(async () => {
+          const latest = this.tabs.get(tabId)
+          if (latest === active || (close && latest?.route === route)) {
+            await this.disableNow(tabId, 'WSL session ownership could not be verified.', undefined, close)
+          }
+        })
+      }
+      throw new DesktopControlError(close ? 'The WSL session changed. Restart it to reconnect.' : 'Cannot verify the live WSL session. Try again when Copilot is ready.', 403)
+    }
+    this.alive(tabId, control)
   }
 
   private async newToken(tabId: string): Promise<string> {
@@ -237,7 +336,7 @@ export class DesktopControl {
     const refusal = this.host.sessionRefusal(tabId)
     if (refusal) throw new DesktopControlError(refusal)
     if (control.turn?.state !== 'active') throw new DesktopControlError('The desktop reservation ended.', 409)
-    control.token = await this.newToken(tabId)
+    if (typeof control.route === 'string') control.route = await this.newToken(tabId)
     if (!this.monitorRunning) {
       // Without the monitor, the person's own input would no longer pause control: fail closed.
       await this.monitor.start(() => {
@@ -246,7 +345,7 @@ export class DesktopControl {
       this.monitorRunning = true
     }
     control.scope = scope
-    if (control.action?.aborted || this.host.sessionRefusal(tabId)) {
+    if (control.action?.aborted || control.lifetime.signal.aborted || this.host.sessionRefusal(tabId)) {
       await this.disableNow(tabId, 'Desktop control activation was canceled.')
       throw new DesktopControlError('Desktop control activation was canceled.', 409)
     }
@@ -261,7 +360,7 @@ export class DesktopControl {
     const control = this.tabs.get(tabId)
     if (!control) return
     const rotate = !!control.turn || control.scope !== 'off' || control.action !== null
-    const next = inactiveControl(rotate ? randomBytes(32).toString('hex') : control.token)
+    const next = inactiveControl(rotate && typeof control.route === 'string' ? randomBytes(32).toString('hex') : control.route)
     next.promptsBlocked = control.promptsBlocked
     if (onceEnded) {
       next.listed = control.listed
@@ -280,7 +379,10 @@ export class DesktopControl {
     control.lifetime.abort()
     control.frames.length = 0
     if (next.turn) this.touch(tabId)
-    if (closing) await removeStateFile(desktopControlStatePath(this.host.sessionFolder(tabId)), control.token)
+    if (closing) {
+      if (typeof control.route === 'string') await removeStateFile(desktopControlStatePath(this.host.sessionFolder(tabId)), control.route)
+      else control.route.dispose()
+    }
     if (!rotate) {
       if (closing) this.host.changed()
       return
@@ -293,7 +395,7 @@ export class DesktopControl {
     if (!next.turn) this.dropTurn(control)
     this.refreshOverlay()
     this.host.changed()
-    if (!closing) await this.publishToken(tabId, next.token)
+    if (!closing && typeof next.route === 'string') await this.publishToken(tabId, next.route)
   }
 
   resume(tabId: string): void {
@@ -308,11 +410,17 @@ export class DesktopControl {
   revoke(tabId: string, key: string): void {
     const control = this.tabs.get(tabId)
     if (!control?.grants.delete(key)) return
+    if (typeof control.route !== 'string') {
+      control.frames = control.frames.filter(frame => frame.identity !== key)
+      // An in-flight request may already have passed the grant check, including between typing chunks.
+      control.cancelAction?.abort()
+    }
     this.host.changed()
   }
 
   setFullScreen(tabId: string, allowed: boolean): void {
     const control = this.tabs.get(tabId)
+    if (control && typeof control.route !== 'string') throw new DesktopControlError('WSL can capture application windows only.')
     if (!control || control.scope === 'off' || control.fullScreen === allowed) return
     control.fullScreen = allowed
     this.host.changed()
@@ -346,7 +454,7 @@ export class DesktopControl {
     const timer = setTimeout(() => {
       void this.serial(async () => {
         if (control.idleTimer === timer && this.tabs.get(tabId) === control) {
-          await this.disableNow(tabId, control.turn?.state === 'waiting' ? 'GUI queue wait expired.' : 'Turned off after 30 minutes without an action.')
+          await this.disableNow(tabId, control.turn?.state === 'waiting' || control.turn?.confirm ? 'GUI queue wait expired.' : 'Turned off after 30 minutes without an action.')
         }
       })
     }, timeout)
@@ -364,6 +472,7 @@ export class DesktopControl {
 
   private finishAction(tabId: string, control: TabControl): void {
     control.action = null
+    delete control.cancelAction
     if (this.tabs.get(tabId) === control && control.turn && !control.turn.explicit && control.scope === 'off') {
       this.dropTurn(control)
       this.host.changed()
@@ -374,6 +483,7 @@ export class DesktopControl {
    * waits here, outside serial(), so the owner can always finish and waiters can be canceled. */
   private async admit(tabId: string, control: TabControl, poll = false): Promise<Turn> {
     const signal = AbortSignal.any([control.lifetime.signal, control.action!])
+    if (typeof control.route !== 'string') await this.verifyWsl(tabId, control)
     for (;;) {
       this.alive(tabId, control)
       const refusal = this.host.sessionRefusal(tabId)
@@ -386,6 +496,7 @@ export class DesktopControl {
       if (Date.now() >= turn.deadline) throw new DesktopControlError('GUI queue wait timed out.', 408)
       const position = turn.ticket.position()
       if (position === 1) {
+        if (!poll && typeof control.route !== 'string') await this.verifyWsl(tabId, control)
         if (!await this.native.desktopAvailable()) throw new DesktopControlError('The desktop is unavailable.', 409)
         this.alive(tabId, control)
         if (this.host.sessionRefusal(tabId) || this.host.locked()) throw new DesktopControlError('Desktop request canceled.', 409)
@@ -426,9 +537,16 @@ export class DesktopControl {
 
   /** Handle one helper request for a session; every refusal is logged and thrown as a DesktopControlError. */
   async handle(tabId: string, command: string, body: Record<string, unknown>, signal = new AbortController().signal): Promise<Record<string, unknown>> {
+    return this.run(tabId, command, body, signal)
+  }
+
+  private async run(tabId: string, command: string, body: Record<string, unknown>, signal: AbortSignal, relay?: WslDesktopRoute): Promise<Record<string, unknown>> {
     const control = this.tabs.get(tabId)
-    if (!control) throw new DesktopControlError('Desktop control is unavailable for this session. Check Settings and restart an eligible session.', 409)
+    if (!control || (relay ? control.route !== relay : typeof control.route !== 'string')) throw new DesktopControlError('Desktop control is unavailable for this session. Check Settings and restart an eligible session.', 409)
     if (!COMMANDS.has(command)) throw new DesktopControlError(`Unknown desktop command: ${command}`, 404)
+    if (relay && ('outputPath' in body || (command === 'screenshot' && body.target !== undefined && !isWindowId(body.target)))) {
+      throw new DesktopControlError('WSL can capture application windows only. Save the PNG on Linux.', 403)
+    }
     // Cleanup after expiry, lock or stop must not fail the test or revoke a newer reservation.
     if (command === 'release' && body.ticket !== undefined && body.ticket !== control.turn?.id) {
       return { queue: this.view(tabId).queue ?? null, released: false }
@@ -437,6 +555,7 @@ export class DesktopControl {
     const refusal = command === 'acquire' ? null : this.host.sessionRefusal(tabId)
     if (refusal) throw new DesktopControlError(refusal, 403)
     if (command === 'status') {
+      if (relay) await this.verifyWsl(tabId, control)
       const status = control.scope === 'off' ? { enabled: false, canRequest: !control.promptsBlocked, session: this.host.sessionTitle(tabId) } : this.status(tabId, control)
       return { ...status, queue: this.view(tabId).queue ?? null }
     }
@@ -455,19 +574,37 @@ export class DesktopControl {
     if (control.paused) throw this.refuse(tabId, command, undefined, 'Desktop control is paused because the user used the mouse or keyboard. Ask the user to click Resume in the session’s Desktop control panel.', 409)
     if (control.action) throw this.refuse(tabId, command, undefined, 'Another desktop action is still running; wait for it to finish.', 409)
     if (command !== 'acquire' && control.turn?.state === 'waiting') throw new DesktopControlError('Wait for acquire before using the desktop.', 409)
+    if (command !== 'acquire' && control.turn?.confirm) throw new DesktopControlError('Confirm the GUI reservation with acquire and its ticket first.', 409)
     if (command === 'acquire' && body.ticket !== undefined && body.ticket !== control.turn?.id) throw new DesktopControlError('GUI queue wait ended.', 409)
-    control.action = signal
+    if (relay) {
+      control.cancelAction = new AbortController()
+      control.action = AbortSignal.any([signal, control.cancelAction.signal])
+    } else control.action = signal
     control.approvalWaitMs = 0
     let keepFrame: Frame | undefined
     const alreadyActive = control.turn?.state === 'active'
     try {
-      const turn = await this.admit(tabId, control, command === 'acquire')
+      // The WSL socket is shared with other tools. A busy desktop must never hold it through a queue wait.
+      const turn = await this.admit(tabId, control, command === 'acquire' || !!relay)
       this.alive(tabId, control)
       if (command === 'acquire') {
         turn.explicit = true
-        this.touch(tabId, turn.state === 'waiting' ? Math.min(POLL_EXPIRY_MS, turn.deadline - Date.now()) : IDLE_MS)
-        return { state: turn.state, position: turn.position, ticket: turn.id }
+        const acquiring = !alreadyActive || turn.confirm
+        if (relay && turn.state === 'active') {
+          if (!alreadyActive) turn.confirm = true
+          else if (body.ticket === turn.id) delete turn.confirm
+        }
+        this.touch(tabId, turn.state === 'waiting' ? Math.min(POLL_EXPIRY_MS, turn.deadline - Date.now()) : turn.confirm ? POLL_EXPIRY_MS : IDLE_MS)
+        if (relay && acquiring) {
+          // A newer poll, action or renewal has its own lease. A late abort must not revoke that lease.
+          const lease = control.idleTimer
+          signal.addEventListener('abort', () => {
+            if (control.idleTimer === lease && this.tabs.get(tabId) === control) void this.disable(tabId)
+          }, { once: true })
+        }
+        return { state: turn.state, position: turn.position, ticket: turn.id, ...(turn.confirm ? { confirm: true } : {}) }
       }
+      if (turn.state !== 'active') throw new DesktopControlError('The Windows desktop is busy. Run acquire and wait for active first.', 409)
       if (turn.explicit || control.scope !== 'off') this.touch(tabId)
       if (alreadyActive && (this.host.locked() || !await this.native.desktopAvailable())) throw new DesktopControlError('The desktop isn’t available (it is locked, or a sign-in or administrator prompt is showing).', 409)
       this.alive(tabId, control)
@@ -478,6 +615,7 @@ export class DesktopControl {
             if (answer === 'deny') throw this.refuse(tabId, command, undefined, 'The user did not allow listing open windows.', 403)
           }
           const result = await this.windows(tabId)
+          if (relay) await this.verifyWsl(tabId, control)
           this.alive(tabId, control)
           return result
         }
@@ -512,7 +650,10 @@ export class DesktopControl {
 
   /** Checked right before anything is sent to the desktop: control may have been turned off (or off and on) meanwhile. */
   private alive(tabId: string, control: TabControl): void {
-    if (this.tabs.get(tabId) !== control) throw new DesktopControlError('Desktop control was turned off.', 409)
+    if (this.tabs.get(tabId) !== control || control.lifetime.signal.aborted) throw new DesktopControlError('Desktop control was turned off.', 409)
+    if (typeof control.route !== 'string' && (!control.route.current() || this.host.sessionRefusal(tabId))) {
+      throw new DesktopControlError('The WSL desktop connection ended.', 409)
+    }
     if (control.action?.aborted) throw new DesktopControlError('The desktop request was canceled.', 409)
   }
 
@@ -543,13 +684,15 @@ export class DesktopControl {
     return null
   }
 
-  private blockReason(window: DesktopNativeWindow): DesktopBlockReason | null {
+  private blockReason(window: DesktopNativeWindow, control?: TabControl): DesktopBlockReason | null {
+    // WSLg/RDP proxies can host many unrelated Linux apps, including terminals, under one program identity.
+    if (control && typeof control.route !== 'string' && /^(msrdc|mstsc)\.exe$/i.test(win32.basename(window.programPath ?? ''))) return 'unidentified'
     return desktopBlockReason({ identity: this.identityOf(window), className: window.className, elevated: window.elevated, pid: window.pid }, this.host.ownProgramPath, this.host.ownPid)
       ?? (window.processCreated ? null : 'unidentified')
   }
 
-  private target(window: DesktopNativeWindow): Target | { blocked: DesktopBlockReason; window: DesktopNativeWindow } {
-    const blocked = this.blockReason(window)
+  private target(window: DesktopNativeWindow, control?: TabControl): Target | { blocked: DesktopBlockReason; window: DesktopNativeWindow } {
+    const blocked = this.blockReason(window, control)
     const identity = this.identityOf(window)
     if (blocked || !identity) return { blocked: blocked ?? 'unidentified', window }
     return { window, identity, key: identityKey(identity), name: appDisplayName(identity) }
@@ -572,6 +715,7 @@ export class DesktopControl {
       if (scope === 'off') control.promptsBlocked = true
       return answer
     }
+    if (typeof control.route !== 'string') await this.verifyWsl(tabId, control)
     if (this.host.locked() || !await this.native.desktopAvailable()) throw new DesktopControlError('The desktop is no longer available.', 409)
     if (scope === 'off') await this.serial(() => this.enableNow(tabId, control, answer))
     this.alive(tabId, control)
@@ -590,7 +734,9 @@ export class DesktopControl {
       ? `${target.name} can open files and start programs. Approving it lets Copilot start programs from it, outside Copilot CLI’s shell approvals.`
       : null
     const detail = target.identity.kind === 'program' ? target.identity.path : target.identity.aumid
-    const answer = await this.ask(tabId, control, command, { app: target.name, detail, warning, screen: false })
+    const answer = await this.ask(tabId, control, command, {
+      app: target.name, detail, warning, screen: false, window: { id: target.window.id, title: target.window.title },
+    })
     if (answer === 'deny') throw this.refuse(tabId, command, target.name, `The user did not allow Copilot to control ${target.name}.`, 403)
     if (answer === 'session') { control.grants.set(target.key, target.name); this.host.changed() }
     return answer
@@ -600,10 +746,10 @@ export class DesktopControl {
     const control = this.tabs.get(tabId)
     const windows = await this.native.windows()
     if (control) control.listed = new Map(windows.map(({ id, pid, processCreated }) => [id, { id, pid, processCreated }]))
-    const eligible = new Set(windows.filter(window => !this.blockReason(window) && !window.clickThrough).map(window => window.id))
+    const eligible = new Set(windows.filter(window => !this.blockReason(window, control) && !window.clickThrough).map(window => window.id))
     return {
       windows: windows.filter(window => !window.clickThrough && (window.title || !window.toolWindow)).map(window => {
-        const target = this.target(window)
+        const target = this.target(window, control)
         const blocked = 'blocked' in target
         return {
           id: window.id,
@@ -674,15 +820,16 @@ export class DesktopControl {
       if (!isWindowId(id)) throw new DesktopControlError('Give a window id from the windows command, or screen for a full-screen capture.')
       const window = windows.find(entry => entry.id === id)
       if (!window) throw new DesktopControlError('That window is not open or not visible; run windows again.')
-      const target = this.target(window)
+      const target = this.target(window, control)
       if ('blocked' in target) throw this.refuse(tabId, 'screenshot', undefined, DESKTOP_BLOCK_MESSAGES[target.blocked], 403)
       this.checkListed(control, window)
       if (window.minimized) throw new DesktopControlError(`${target.name} is minimized; focus it first.`)
       await this.approveApp(tabId, control, 'screenshot', target)
+      if (typeof control.route !== 'string') await this.verifyWsl(tabId, control)
       // An approval prompt changes which windows are in front: read them again.
       const current = await this.native.windows()
       const shown = current.find(entry => entry.id === window.id)
-      const currentTarget = shown && this.target(shown)
+      const currentTarget = shown && this.target(shown, control)
       if (!shown || shown.minimized || shown.clickThrough || !currentTarget || 'blocked' in currentTarget || currentTarget.key !== target.key || !sameInstance(shown, window)) throw new DesktopControlError('That window changed or closed; run windows again.')
       const size = desktopFrameSize(shown.bounds)
       frame = { tabId, kind: 'window', windowId: shown.id, identity: target.key, bounds: shown.bounds, ...size, blank: this.blankFor('window', current, shown, target.key), layout: this.layout(current) }
@@ -692,20 +839,27 @@ export class DesktopControl {
     const epoch = this.epoch
     const bitmap = await this.host.capture(frame.bounds, { width: frame.width, height: frame.height }, frame.blank)
     if (frame.windowId && !this.stableCrop(frame, await this.native.windows())) throw new DesktopControlError('The window changed during capture; take a new screenshot.', 409)
+    if (typeof control.route !== 'string') await this.verifyWsl(tabId, control)
     this.alive(tabId, control)
     if (epoch !== this.epoch || this.host.locked()) throw new DesktopControlError('The screen changed; take a new screenshot.', 409)
     const stored: Frame = { ...frame, bitmap, id: `f${randomBytes(6).toString('hex')}`, createdAt: Date.now(), epoch }
     control.frames.push(stored)
     if (control.frames.length > MAX_FRAMES) control.frames.splice(0, control.frames.length - MAX_FRAMES)
     const png = this.host.encodePng(bitmap, { width: frame.width, height: frame.height })
-    const chosen = typeof body.outputPath === 'string' && body.outputPath ? body.outputPath : null
-    if (chosen) validateBrowserScreenshotPath(chosen)
-    const output = chosen ?? join(this.host.sessionFolder(tabId), 'desktop-screenshots', `${stored.id}.png`)
-    await mkdir(join(output, '..'), { recursive: true })
-    await writeFile(output, png, { flag: 'wx' })
+    let file: { path: string } | { imageBase64: string }
+    if (typeof control.route !== 'string') {
+      file = { imageBase64: png.toString('base64') }
+    } else {
+      const chosen = typeof body.outputPath === 'string' && body.outputPath ? body.outputPath : null
+      if (chosen) validateBrowserScreenshotPath(chosen)
+      const output = chosen ?? join(this.host.sessionFolder(tabId), 'desktop-screenshots', `${stored.id}.png`)
+      await mkdir(join(output, '..'), { recursive: true })
+      await writeFile(output, png, { flag: 'wx' })
+      file = { path: output }
+    }
     this.record(tabId, { command: 'screenshot', app, result: 'ok', message: `${frame.width}×${frame.height} frame ${stored.id}` })
     this.host.changed()
-    return { frameId: stored.id, width: frame.width, height: frame.height, path: output, kind: frame.kind,
+    return { frameId: stored.id, width: frame.width, height: frame.height, ...file, kind: frame.kind,
       ...(frame.windowId ? { windowId: frame.windowId, ...windowCoverage(frame, frame.blank) } : {}) }
   }
 
@@ -713,19 +867,21 @@ export class DesktopControl {
     if (!isWindowId(body.windowId)) throw new DesktopControlError('Give a window id from the windows command.')
     const window = (await this.native.windows()).find(entry => entry.id === body.windowId)
     if (!window) throw new DesktopControlError('That window is not open or not visible; run windows again.')
-    const target = this.target(window)
+    const target = this.target(window, control)
     if ('blocked' in target) throw this.refuse(tabId, 'focus', undefined, DESKTOP_BLOCK_MESSAGES[target.blocked], 403)
     this.checkListed(control, window)
     if (!control.limiter.take()) throw new DesktopControlError('Too many desktop actions; at most 10 a second.', 429)
     await this.approveApp(tabId, control, 'focus', target)
+    if (typeof control.route !== 'string') await this.verifyWsl(tabId, control)
     const current = (await this.native.windows()).find(entry => entry.id === window.id)
-    const checkedTarget = current && this.target(current)
+    const checkedTarget = current && this.target(current, control)
     if (!checkedTarget || 'blocked' in checkedTarget || checkedTarget.key !== target.key || !sameInstance(current, window)) throw new DesktopControlError('That window changed or closed; run windows again.', 409)
     this.alive(tabId, control)
     const front = await this.native.focus(window.id)
     const focused = (await this.native.windows()).find(entry => entry.id === window.id)
+    if (typeof control.route !== 'string') await this.verifyWsl(tabId, control)
     this.alive(tabId, control)
-    if (!focused || !sameInstance(focused, window) || this.blockReason(focused)) throw new DesktopControlError('That window changed or closed; run windows again.', 409)
+    if (!focused || !sameInstance(focused, window) || this.blockReason(focused, control)) throw new DesktopControlError('That window changed or closed; run windows again.', 409)
     this.record(tabId, { command: 'focus', app: target.name, result: front ? 'ok' : 'failed', message: front ? 'Brought to the front.' : 'Windows did not bring it to the front.' })
     this.host.changed()
     return { focused: front, ...(front ? {} : { hint: 'Windows kept another window in front. Check the window list before retrying.' }) }
@@ -784,7 +940,7 @@ export class DesktopControl {
     }
     const hit = this.hitTest(windows, point)
     if (!hit) throw this.refuse(tabId, command, undefined, 'There is no window at that point.', 409)
-    const target = this.target(hit)
+    const target = this.target(hit, control)
     if ('blocked' in target) throw this.refuse(tabId, command, undefined, `The point is on a blocked window. ${DESKTOP_BLOCK_MESSAGES[target.blocked]}`, 403)
     if (frame.kind === 'window' && target.key !== frame.identity) {
       throw this.refuse(tabId, command, target.name, `The point is on another app’s window (${target.name}); take a screenshot of that window first.`, 409)
@@ -829,7 +985,7 @@ export class DesktopControl {
   private keyboardTarget(tabId: string, command: string, frame: Frame, windows: DesktopNativeWindow[], foregroundId: string | null, windowId: string | null): Target {
     const foreground = windows.find(window => window.id === foregroundId)
     if (!foreground) throw this.refuse(tabId, command, undefined, 'No window has the keyboard focus.', 409)
-    const resolved = this.target(foreground)
+    const resolved = this.target(foreground, this.tabs.get(tabId))
     if ('blocked' in resolved) throw this.refuse(tabId, command, undefined, `The window with the keyboard focus is blocked. ${DESKTOP_BLOCK_MESSAGES[resolved.blocked]}`, 403)
     if (frame.kind === 'window' && resolved.key !== frame.identity) {
       throw this.refuse(tabId, command, resolved.name, `The keyboard focus is in another app (${resolved.name}); focus the window from the screenshot first.`, 409)
@@ -915,6 +1071,7 @@ export class DesktopControl {
         return now
       }
       const ready = async (): Promise<DesktopNativeFocus> => {
+        if (typeof control.route !== 'string') await this.verifyWsl(tabId, control)
         const now = await verifyKeyboardWindow()
         const focused = await this.native.focused().catch(() => UNKNOWN_FOCUS)
         if (focused.pid !== now.window.pid) throw this.refuse(tabId, command, now.name, 'Desktop control could not tell which control has the keyboard focus, so it did not type.', 409)
@@ -953,7 +1110,7 @@ export class DesktopControl {
         windows = await this.native.windows()
         this.alive(tabId, control)
         const hit = this.hitTest(windows, point)
-        const current = hit && this.target(hit)
+        const current = hit && this.target(hit, control)
         if (!current || 'blocked' in current || current.key !== target.key || !this.sameWindowAt(frame, windows, current.window, point)) {
           throw this.refuse(tabId, command, target.name, 'The screen changed; take a new screenshot.', 409)
         }
@@ -964,13 +1121,14 @@ export class DesktopControl {
       // The last check, with the windows as they are right before dispatch (a window may have opened during the
       // capture or an approval): each point is still on the window the frame showed there.
       const settled = async (points: Array<{ at: { x: number; y: number }; windowId: string }>): Promise<void> => {
+        if (typeof control.route !== 'string') await this.verifyWsl(tabId, control)
         const now = await this.native.windows()
         if (frame.kind === 'window' && !this.stableCrop(frame, now)) {
           throw this.refuse(tabId, command, target.name, 'The screen changed; take a new screenshot.', 409)
         }
         for (const { at, windowId } of points) {
           const hit = this.hitTest(now, at)
-          const current = hit ? this.target(hit) : null
+          const current = hit ? this.target(hit, control) : null
           if (!current || 'blocked' in current || current.window.id !== windowId || !this.sameWindowAt(frame, now, current.window, at)) {
             throw this.refuse(tabId, command, target.name, 'The screen changed; take a new screenshot.', 409)
           }
@@ -997,7 +1155,7 @@ export class DesktopControl {
       } else {
         const to = checked(() => framePointToScreen(frame, body.toX, body.toY))
         const end = this.hitTest(windows, to)
-        const endTarget = end ? this.target(end) : null
+        const endTarget = end ? this.target(end, control) : null
         if (!endTarget || 'blocked' in endTarget) throw this.refuse(tabId, command, target.name, 'The drag would end on a blocked window or on no window.', 403)
         // The end is checked like the start: the same app for a window screenshot, a point that was shown, unchanged pixels.
         if (frame.kind === 'window' && endTarget.key !== frame.identity) {
@@ -1034,6 +1192,7 @@ export class DesktopControl {
       throw error
     }
     if (this.userInputSince(before)) this.pause(tabId, 'Paused: the user used the mouse or keyboard during an action.')
+    if (typeof control.route !== 'string') await this.verifyWsl(tabId, control)
     const partial = stopped as { typed: number; total: number } | null
     if (partial) summary = `Typed ${partial.typed} of ${partial.total} characters; stopped after a Tab or Enter.`
     this.record(tabId, { command, app: target.name, result: 'ok', message: summary })
@@ -1051,7 +1210,7 @@ export class DesktopControl {
   // Loopback endpoint
 
   tokenTab(authorization: string): string | null {
-    for (const [tabId, control] of this.tabs) if (constantTimeTokenEqual(authorization, `Bearer ${control.token}`)) return tabId
+    for (const [tabId, control] of this.tabs) if (typeof control.route === 'string' && constantTimeTokenEqual(authorization, `Bearer ${control.route}`)) return tabId
     return null
   }
 }

@@ -15,6 +15,11 @@ export interface DesktopControlProps {
   view: DesktopControlTabView | undefined
 }
 
+export function showDesktopControl(tab: DesktopSessionTab, allowed: boolean, ready: boolean, view?: DesktopControlTabView): boolean {
+  return !tab.sideChat && !tab.remote && !tab.cli && !tab.tempReviewer && !tab.reviewer
+    && (!tab.wslDistro || (ready && tab.wslSessionTools === 'ready')) && (allowed || view?.enabled === true)
+}
+
 /** The header button: shows whether desktop control is on for this session and opens its panel. */
 export function DesktopControlToggle({ view, open, onToggle }: { view: DesktopControlTabView | undefined; open: boolean; onToggle: () => void }): JSX.Element {
   const state = view?.enabled ? (view.paused ? 'paused' : 'on') : 'off'
@@ -83,6 +88,7 @@ export function DesktopControlPanel({ tab, allowed, ready, view }: DesktopContro
         {enabled ? 'Stop closes apps on this display. Pause suspends helper actions.' : 'Start to let Copilot capture and control X11 apps launched through this session’s helper.'}
         {' '}Use test data only. This display cannot detect password fields. Apps run as your user.
       </p> : <p className="desktop-control-note">
+        {tab.wslDistro && <>WSL · {tab.wslDistro} can request access to Windows application windows. </>}
         {!enabled && (view?.promptsBlocked ? 'Requests are stopped. Select Turn on to allow desktop access again. ' : 'You’ll be asked when Copilot first needs desktop access. ')}
         Copilot can see and use apps you approve, one at a time. It can never control this app, terminals, File Explorer,
         Start, sign-in or password windows, or administrator windows, and it never types into password fields.
@@ -90,11 +96,11 @@ export function DesktopControlPanel({ tab, allowed, ready, view }: DesktopContro
       </p>}
     {error && <p className="desktop-control-error" role="alert">{error}</p>}
     {enabled && !virtual && <>
-      <label className="desktop-control-check">
+      {!tab.wslDistro && <label className="desktop-control-check">
         <input type="checkbox" checked={view!.fullScreen} disabled={pending}
           onChange={event => run(() => window.copilotDesktop.desktopControlFullScreen(tab.id, event.target.checked))} />
         Allow full-screen screenshots without asking (blocked windows are still painted over)
-      </label>
+      </label>}
       <div className="desktop-control-apps">
         <span>Approved apps:</span>
         {view!.approvedApps.length === 0 ? <span className="desktop-control-muted">none yet; you are asked the first time</span>
