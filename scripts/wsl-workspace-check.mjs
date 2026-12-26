@@ -1086,7 +1086,7 @@ if (!process.versions.electron) {
     linux('discard-setup', temporary)
     const tools = await ipc('toolsAction', id, { type: 'add', kind: 'git' })
     await element('.git-tabs')
-    assert.equal(await ui('document.querySelector(".git-tabs").textContent.includes("Turns")'), false)
+    assert.equal(await ui('document.querySelector(".git-tabs").textContent.includes("Turns")'), true)
     await element('.git-sync')
     await capture('git')
     await checkDiscard()

@@ -36,6 +36,7 @@ export interface GitIpcDeps {
 export interface GitTurnsView {
   /** False when turn checkpoints are off, Git is unavailable, or the repository is the one above the project folder. */
   available: boolean
+  warning?: string
   turns: TurnSummary[]
 }
 

@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import type { GitTurnsView } from './git-ipc.js'
+import type { TurnFiles } from './checkpoint-store.js'
+import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -28,15 +32,236 @@ async function linuxGit(t: TestContext) {
   await symlink(process.execPath, join(home, '.local/bin/node'))
   await writeFile(join(home, '.gitconfig'), '[user]\n name = Panel Test\n email = panel@example.test\n')
   class LinuxClient extends WslClient {
+    worker?: ReturnType<typeof spawn>
     protected override async prepareWorker() {
       const bundle = await readFile(new URL('./wsl-worker.bundle.mjs', import.meta.url))
       const { args } = this.workerLaunch(bundle.length)
-      return { bundle, spawnWorker: () => spawn('/bin/sh', args.slice(6), { cwd: '/', env }) }
+      return { bundle, spawnWorker: () => this.worker = spawn('/bin/sh', args.slice(6), { cwd: '/', env }) }
     }
   }
   const profile = '0123456789abcdef'
   return { home, root, git, LinuxClient, profile }
 }
+
+test('Linux turn checkpoints follow two simultaneous linked sessions without touching their repositories', {
+  skip: process.platform !== 'linux', timeout: 60_000,
+}, async t => {
+  const { home, root, git, LinuxClient, profile } = await linuxGit(t)
+  const target = { name: 'Linux', guid: '11111111-2222-3333-4444-555555555555', root }
+  const trust = new GitTrustStore(join(home, 'trust.json'))
+  const trees = [join(home, 'Tree'), join(home, 'tree')] as const
+  git(home, 'init', '-b', 'main', root)
+  await writeFile(join(root, 'edit'), 'committed\n')
+  await writeFile(join(root, 'delete'), 'delete me\n')
+  await writeFile(join(root, '.gitignore'), 'ignored\n')
+  git(root, 'add', '.')
+  git(root, 'commit', '-m', 'base')
+  const client = new LinuxClient(profile, target, { trust, sessionWorktrees: () => trees })
+  t.after(() => client.close())
+  const base = join(home, '.copilot-desktop-checkpoints')
+  const record = (type: string, data = {}, extra = {}) => JSON.stringify({ type, data, ...extra }) + '\n'
+  const prompt = (content: string) => record('user.message', { content })
+  const idle = record('assistant.turn_start', { turnId: 'a' }) + record('assistant.message', { content: 'done' })
+    + record('assistant.turn_end', { turnId: 'a' })
+  const session = async (folder: string, index: number) => {
+    git(root, 'worktree', 'add', '-b', 'task-' + index, folder)
+    const launch = randomUUID(), sessionId = randomUUID()
+    const child = spawn('/bin/sh', ['-c', 'export COPILOT_DESKTOP_LAUNCH="$1:$$"; exec "$2" -e "$3"', 'sh',
+      launch, process.execPath, 'console.log("ready"); process.stdin.resume()'], { cwd: folder })
+    t.after(() => { child.kill() })
+    await once(child.stdout, 'data')
+    const dir = join(home, '.copilot/session-state', sessionId)
+    await mkdir(dir, { recursive: true })
+    const path = join(dir, 'events.jsonl')
+    const history = record('session.start', { sessionId, startTime: new Date().toISOString(), context: { cwd: folder } })
+      + prompt('past') + idle
+    await writeFile(path, history + record('session.resume', { context: { cwd: folder } }))
+    const bind = () => writeFile(join(dir, 'inuse.' + child.pid + '.lock'), '')
+    if (index === 1) await bind()
+    await writeFile(join(folder, 'edit'), 'staged\n')
+    git(folder, 'add', 'edit')
+    await writeFile(join(folder, 'edit'), 'pre-existing\n')
+    await writeFile(join(folder, 'ignored'), 'not captured')
+    await symlink(join(root, 'edit'), join(folder, 'link'))
+    const fingerprint = () => [git(folder, 'show-ref'), git(folder, 'rev-parse', 'HEAD'),
+      git(folder, 'ls-files', '--stage'), git(folder, 'count-objects', '-v')]
+    return { watch: { launch, sessionId, folder, boundary: Buffer.byteLength(history) }, dir, path, fingerprint, bind }
+  }
+  const sessions = [await session(trees[0], 1), await session(trees[1], 2)] as const
+  const before = sessions.map(s => s.fingerprint())
+  const owner = await client.call({ op: 'checkpoints', action: 'identity' })
+  const scope = 'd'.repeat(64)
+  const control = (action: 'open' | 'clear' | 'prune') => client.call({ op: 'checkpoints', action, owner, scope })
+  await mkdir(base, { mode: 0o755 })
+  await chmod(base, 0o755)
+  await assert.rejects(control('open'), /private Linux/)
+  await rm(base, { recursive: true })
+  await symlink(root, base)
+  await assert.rejects(control('open'), /private Linux/)
+  await rm(base)
+  await control('open')
+  assert.equal((await stat(base)).mode & 0o777, 0o700)
+  const view = await client.git(7, 'open', [profile]) as GitProjectView
+  const repo = (folder: string) => view.repos.find(r => r.folder === folder)!.id
+  const turns = async (folder: string) => (await client.git(7, 'turns', [profile, repo(folder)]) as GitTurnsView).turns
+  const until = async (condition: () => Promise<boolean>) => {
+    for (let i = 0; i < 160; i++) { if (await condition()) return; await delay(80) }
+    assert.fail('Timed out waiting for Linux turn capture')
+  }
+  const directory = join(base, (await readdir(base))[0]!)
+  const metadata = async () => Promise.all((await readdir(directory)).filter(name => /^[0-9a-f]{24}$/.test(name))
+    .map(async name => JSON.parse(await readFile(join(directory, name, 'meta.json'), 'utf8').catch(() => '{}'))))
+  await Promise.all(sessions.map(async ({ watch, path }) => {
+    await client.call({ op: 'checkpoints', action: 'watch', scope, watch })
+    await appendFile(path, record('user.message', { content: 'child' }, { agentId: 'sub' }) + prompt('edit ' + watch.folder + '\nsecond line'))
+  }))
+  // The CLI can write a prompt before it creates the lock. No further bytes arrive until the edit.
+  await delay(400)
+  await sessions[1].bind()
+  await until(async () => (await metadata()).filter(m => sessions.some(s => m.sessions?.[s.watch.sessionId]?.turns[0].before?.commit)).length === 2)
+  await Promise.all(sessions.map(async ({ watch, path, fingerprint }, index) => {
+    const { folder, sessionId } = watch
+    await writeFile(join(folder, 'edit'), 'updated ' + sessionId + '\n')
+    await writeFile(join(folder, 'new'), 'created\n')
+    await rm(join(folder, 'delete'))
+    await appendFile(path, idle)
+    await until(async () => (await turns(folder))[0]?.state === 'complete')
+    const listed = await turns(folder)
+    assert.equal(listed.length, 1)
+    assert.equal(listed[0]?.sessionId, sessionId)
+    assert.equal(listed[0]?.label, 'edit ' + folder)
+    assert.equal(listed[0]?.notCaptured, 1)
+    const args = [profile, repo(folder), sessionId, 1]
+    const files = await client.git(7, 'turn-files', args) as TurnFiles
+    assert.deepEqual(files.files.map(file => file.path), ['delete', 'edit', 'new'])
+    const patch = await client.git(7, 'turn-diff', [...args, 'edit']) as { text: string }
+    assert.match(patch.text, /-pre-existing/)
+    assert.ok(patch.text.includes('+updated ' + sessionId))
+    assert.deepEqual(fingerprint(), before[index])
+  }))
+  assert.deepEqual(await turns(root), [])
+  const [first, second] = sessions
+  await assert.rejects(client.git(7, 'turn-files', [profile, repo(first.watch.folder), second.watch.sessionId, 1]))
+  await appendFile(first.path, prompt('too fast') + idle + prompt('interrupted') + record('abort'))
+  await until(async () => (await turns(first.watch.folder)).filter(t => t.state === 'incomplete').length === 2)
+  const incomplete = (await turns(first.watch.folder)).filter(t => t.state === 'incomplete')
+  assert.equal(incomplete.length, 2)
+  assert.ok(incomplete.every(t => t.note && !t.unchanged && !t.diffable))
+  // Trust can change between snapshots. A descriptor from a different checkout must never authorize the end.
+  await appendFile(first.path, prompt('changed Git settings'))
+  await until(async () => (await metadata()).some(m => m.sessions?.[first.watch.sessionId]?.turns[3]?.before?.commit))
+  git(root, 'config', 'core.hooksPath', 'new-hooks')
+  await appendFile(first.path, idle)
+  await until(async () => (await turns(first.watch.folder)).some(t => t.label === 'changed Git settings' && t.state !== 'open'))
+  const held = (await turns(first.watch.folder)).find(t => t.label === 'changed Git settings')!
+  assert.match(held.note ?? '', /review/, JSON.stringify(held))
+  git(root, 'config', '--unset', 'core.hooksPath')
+  await writeFile(join(first.dir, 'workspace.yaml'), 'cwd: ' + root + '\n')
+  await appendFile(first.path, prompt('moved outside'))
+  await until(async () => (await metadata()).some(m => m.sessions?.[first.watch.sessionId]?.turns[4]?.before?.reason?.includes('changed')))
+  await appendFile(first.path, idle)
+  await until(async () => (await turns(first.watch.folder)).some(t => t.label === 'moved outside' && t.state === 'incomplete'))
+  await rm(join(first.dir, 'workspace.yaml'))
+  await appendFile(second.path, prompt('closed'))
+  await client.call({ op: 'checkpoints', action: 'end', launch: second.watch.launch })
+  assert.equal((await turns(second.watch.folder))[0]?.state, 'incomplete')
+  await rm(second.dir, { recursive: true })
+  await control('prune')
+  assert.deepEqual(await turns(second.watch.folder), [])
+  await appendFile(first.path, prompt('disable mid-turn'))
+  await until(async () => (await turns(first.watch.folder)).some(t => t.state === 'open'))
+  await control('clear')
+  await appendFile(first.path, idle)
+  await delay(250)
+  assert.deepEqual(await readdir(base), [])
+  assert.equal((await client.git(7, 'turns', [profile, repo(root)]) as GitTurnsView).available, false)
+  assert.deepEqual(first.fingerprint(), before[0])
+})
+
+test('Linux turn checkpoint ownership survives worker replacement and an interrupted update-index', {
+  skip: process.platform !== 'linux', timeout: 45_000,
+}, async t => {
+  const { home, root, git, LinuxClient, profile } = await linuxGit(t)
+  git(home, 'init', '-b', 'main', root)
+  await writeFile(join(root, 'file'), 'base')
+  git(root, 'add', 'file')
+  git(root, 'commit', '-m', 'base')
+  const workspace = join(home, 'workspace'), folder = join(home, 'sibling')
+  git(root, 'worktree', 'add', '-b', 'workspace', workspace)
+  git(root, 'worktree', 'add', '-b', 'sibling', folder)
+  const target = { name: 'Linux', guid: '11111111-2222-3333-4444-555555555555', root: workspace }
+  // The first shadow update-index leaves the lock it would leave after a hard stop.
+  await writeFile(join(home, '.local/bin/git'), `#!/bin/sh
+case " $* " in
+  *" update-index "*)
+    if [ -n "$GIT_DIR" ] && [ ! -e "$HOME/blocked" ]; then
+      touch "$GIT_DIR/index.lock"
+      touch "$HOME/blocked"
+      exec /bin/sh -c 'while kill -0 "$1" 2>/dev/null; do sleep 0.1; done' sh "$PPID"
+    fi;;
+esac
+exec /usr/bin/git "$@"
+`, { mode: 0o700 })
+  const sessionId = randomUUID(), launch = randomUUID()
+  const child = spawn('/bin/sh', ['-c', 'export COPILOT_DESKTOP_LAUNCH="$1:$$"; exec "$2" -e "$3"', 'sh', launch,
+    process.execPath, 'console.log("ready"); process.stdin.resume()'], { cwd: folder })
+  t.after(() => { child.kill() })
+  await once(child.stdout, 'data')
+  const dir = join(home, '.copilot/session-state', sessionId)
+  await mkdir(dir, { recursive: true })
+  const path = join(dir, 'events.jsonl')
+  const line = (type: string, data: unknown) => JSON.stringify({ type, data }) + '\n'
+  await writeFile(path, line('session.start', { sessionId, startTime: new Date().toISOString(), context: { cwd: folder } })
+    + line('user.message', { content: 'interrupted' }))
+  await writeFile(join(dir, 'inuse.' + child.pid + '.lock'), '')
+  const connect = async () => {
+    const client = new LinuxClient(profile, target, { sessionWorktrees: () => [folder] })
+    t.after(() => client.close())
+    await client.syncSessionWorktrees()
+    return client
+  }
+  const first = await connect()
+  const owner = await first.call({ op: 'checkpoints', action: 'identity' })
+  const scope = 'e'.repeat(64)
+  const open = { op: 'checkpoints', action: 'open', scope, owner } as const
+  await first.call(open)
+  const watch = { launch, sessionId, folder, boundary: 0 }
+  await first.call({ op: 'checkpoints', action: 'watch', scope, watch })
+  const blocked = join(home, 'blocked')
+  for (let i = 0; i < 120 && !existsSync(blocked); i++) await delay(80)
+  assert.ok(existsSync(blocked))
+  const next = await connect()
+  let opened = false
+  const opening = next.call(open).then(() => { opened = true })
+  await delay(350)
+  assert.equal(opened, false, 'a second owner must wait while a capture is in progress')
+  first.worker!.kill('SIGKILL')
+  await opening
+  const view = await next.git(7, 'open', [profile]) as GitProjectView
+  const repo = view.repos.find(r => r.folder === folder)!
+  const list = async () => (await next.git(7, 'turns', [profile, repo.id]) as GitTurnsView).turns
+  const prior = await list()
+  assert.equal(prior[0]?.state, 'incomplete')
+  assert.match(prior[0]?.note ?? '', /disconnected/)
+  await next.call({ op: 'checkpoints', action: 'watch', scope, watch: { ...watch, boundary: null } })
+  await appendFile(path, line('user.message', { content: 'after restart' }))
+  const base = join(home, '.copilot-desktop-checkpoints')
+  const directory = join(base, (await readdir(base))[0]!)
+  const store = join(directory, (await readdir(directory)).find(n => /^[0-9a-f]{24}$/.test(n))!)
+  for (let i = 0; i < 120; i++) {
+    const meta = JSON.parse(await readFile(join(store, 'meta.json'), 'utf8'))
+    if (meta.sessions[sessionId].turns[1]?.before) break
+    await delay(80)
+  }
+  await appendFile(path, line('assistant.turn_start', { turnId: 'a' }) + line('assistant.message', { content: 'done' })
+    + line('assistant.turn_end', { turnId: 'a' }))
+  await next.call({ op: 'checkpoints', action: 'end', launch })
+  const current = await list()
+  assert.equal(current.length, 2)
+  assert.equal(current[0]?.state, 'complete', JSON.stringify(current))
+  assert.equal(current[0]?.unchanged, true)
+  await next.call({ ...open, action: 'clear' })
+})
 
 test('the migration worker inspects a physical folder, linked checkouts and destination trust without granting access', {
   skip: process.platform !== 'linux', timeout: 60_000,

@@ -26,7 +26,8 @@ export interface TurnCheckpointsOptions {
    * Why Git must not be run in the target's repository right now, or null when it may. Asked right before every
    * snapshot, the end one too: the agent can change the repository's settings and pointers during a turn.
    */
-  gate(target: TurnTarget): Promise<string | null>
+  gate(target: TurnTarget, phase: 'before' | 'after'): Promise<string | null>
+  validate?(target: TurnTarget, phase: 'before' | 'after'): Promise<string | null>
   onError?(error: unknown): void
   now?: () => number
 }
@@ -95,7 +96,8 @@ export class TurnCheckpoints {
       const n = await this.options.store.beginTurn(target.worktreeRoot, target.sessionId, turn.label)
       void this.track(this.options.store.capture(target.worktreeRoot, target.sessionId, n, 'before', {
         cleanupToken,
-        gate: () => this.options.gate(target),
+        gate: () => this.options.gate(target, 'before'),
+        validate: async () => this.options.validate?.(target, 'before') ?? null,
         // Turned off meanwhile: the snapshots are being deleted, so none is added.
         skip: () => turn.cancelled || !this.options.enabled(),
       }))
@@ -140,8 +142,8 @@ export class TurnCheckpoints {
   }
 
   /** The tab closed, or its session stopped, restarted or switched to another conversation, with a turn still running. */
-  tabClosed(tabId: string): void {
-    this.close(tabId, 'The session ended during this turn')
+  tabClosed(tabId: string, note = 'The session ended during this turn'): void {
+    this.close(tabId, note)
   }
 
   /** The feature was turned off: no open turn gets another snapshot, and none that is being taken is saved. */
@@ -176,7 +178,8 @@ export class TurnCheckpoints {
         // Turned off while the turn ran: its snapshots are being deleted, so none is added.
         if (!this.options.enabled()) return
         const taken = await store.capture(target.worktreeRoot, target.sessionId, n, 'after', {
-          gate: () => this.options.gate(target),
+          gate: () => this.options.gate(target, 'after'),
+          validate: async () => this.options.validate?.(target, 'after') ?? null,
           skip: () => pending.superseded || !this.options.enabled(),
         })
         if (taken === null && this.options.enabled()) await markIncomplete(SUPERSEDED_NOTE)

@@ -92,7 +92,22 @@ export interface WslSession {
   id: string | null
 }
 
+/** Offsets, never event text, cross the launch boundary. Null means attach at the current end. */
+export interface WslCheckpointWatch {
+  launch: string
+  sessionId: string
+  folder: string
+  boundary: number | null
+}
+
+export type WslCheckpointRequest =
+  | { action: 'identity' }
+  | { action: 'open' | 'clear' | 'prune'; scope: string; owner: string }
+  | { action: 'watch'; scope: string; watch: WslCheckpointWatch }
+  | { action: 'end'; launch: string }
+
 export interface LinuxCommand {
+  checkpointBoundary?: number
   program: string
   args: string[]
   version: string
@@ -231,6 +246,7 @@ export type WslRequest =
   | { op: 'switch-read'; source: LinuxSwitchSource }
   | { op: 'switch-create'; source: LinuxSwitchSource; revision: string; destination: SwitchDestination; existingId?: string }
   | { op: 'import-skills'; skills: PersonalSkill[]; explicitOnly: boolean }
+  | ({ op: 'checkpoints' } & WslCheckpointRequest)
   | { op: 'launch'; session: WslSession; skills?: WslSkillBundle }
   /** Makes `<main checkout>.worktrees/<name>` on a new branch `<name>` from `start`, or from HEAD. A session of the workspace then starts there. */
   | { op: 'worktree'; name: string; timeoutMinutes: number; start?: string }
@@ -293,6 +309,7 @@ interface Responses {
   'switch-read': { revision: string; transfer: SessionTransfer }
   'switch-create': { id: string; verified: boolean }
   'import-skills': CopyResult[]
+  checkpoints: string
   launch: LinuxCommand
   worktree: { path: string }
   'rule-worktree': { repository: string; head: string; branch: string; guide: string | null }
@@ -315,7 +332,8 @@ export type WslResponse<T extends WslRequest> = Responses[T['op']]
 export type TrustAction = keyof GitTrustStore
 export const trustActions: readonly TrustAction[] = ['isTrusted', 'trust', 'areIncludesApproved', 'approveIncludes', 'areHooksApproved', 'approveHooks']
 export const wslGitWrites = new Set(['stage', 'unstage', 'commit', 'commit-selected', 'discard', 'sync', 'branch', 'amend'])
-export const wslGitCommands = new Set([...wslGitWrites, 'open', 'close', 'rescan', 'trust', 'status', 'diff', 'branches',
+export const wslTurnReads = new Set(['turns', 'turn-files', 'turn-diff'])
+export const wslGitCommands = new Set([...wslGitWrites, ...wslTurnReads, 'open', 'close', 'rescan', 'trust', 'status', 'diff', 'branches',
   'head-commit', 'log', 'log-page', 'commit-details', 'commit-diff', 'cancel'])
 
 /**
