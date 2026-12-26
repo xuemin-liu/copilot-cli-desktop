@@ -19,6 +19,19 @@ const preferences = [
   ['Update the navigation menu', 'Run the tests'],
   ['Migrate the analytics database', 'Keep going'],
   ['Write unit tests for caching', 'Are we done yet?'],
+  ['Add payment details', 'Add unit tests'],
+  ['Refactor file handling', 'Fix lint warnings'],
+  ['Fix playback problems', 'Fix lint errors'],
+  ['Fix calendar sync', 'Fix it'],
+  ['Why does printing stop?', 'Try it again'],
+  ['Write release notes', 'Write more tests'],
+  ['Publish the report', 'Commit and push'],
+  ['Fix receipt printing', 'Create a pull request'],
+  ['Update event details', 'Publish the PR'],
+  ['Adjust sound levels', 'Great, this works well now!'],
+  ['Design a brochure', 'Thanks, the artwork looks good.'],
+  ['Turn on captions', 'Check availability'],
+  ['Export labels', 'Explain the options'],
   ['Publish release 42', 'Show the available versions'],
   ['Book flight 735', 'List all flights'],
   ['Cancel order 814', 'Check again please'],
@@ -64,17 +77,23 @@ function features(text: string): Set<string> {
     if (words.size === 12) break
   }
   const count = words.size
-  if (count >= 2) words.add(':subject')
+  // Two unfamiliar words alone give no reason to prefer a newer request.
+  if (count < 2) words.add(':fragment')
   if (count >= 3) words.add(':detail')
   if (/\d/u.test(title)) words.add(':number')
   if (/^[^\n]*[?？](?:\n|$)/.test(text)) words.add(':question')
-  // The title omits conversational words. The first one can still tell
-  // the ranker that a detailed phrase is an acknowledgement.
-  for (const part of segmenter.segment(text.toLowerCase())) {
+  // The opening word can signal an acknowledgement. The last word can
+  // distinguish a generic follow-up from a task with its own subject,
+  // even when that subject falls outside the three display words.
+  let first = ''
+  let last = ''
+  for (const part of segmenter.segment(text.split('\n', 1)[0]!.toLowerCase())) {
     if (!part.isWordLike) continue
-    words.add(':lead=' + part.segment)
-    break
+    first ||= part.segment
+    last = part.segment
   }
+  if (first) words.add(':lead=' + first)
+  if (last) words.add(':end=' + last)
   return words
 }
 

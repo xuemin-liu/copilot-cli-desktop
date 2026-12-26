@@ -13,6 +13,11 @@ test('local session names skip introductions, commands and private tokens', () =
     ['I want to add a rename button.', 'add rename button'],
     ['Now resolve ticket #512.', 'resolve ticket 512'],
     ['Go ahead and reserve seat #38.', 'reserve seat 38'],
+    ['Thanks, please go ahead and reserve seat #38.', 'reserve seat 38'],
+    ['Implement dark mode for the settings page as described in #45', 'Implement dark mode'],
+    ['Add retry logic to the uploader, see issue #88', 'Add retry logic'],
+    ['Fix the login redirect loop reported by Anna in #123.', 'Fix login redirect'],
+    ['Migrate the billing tables to Postgres before #310 lands', 'Migrate billing tables'],
     ['Call #1234567890 please', 'Call'],
     ['$deliver-pr please fix https://example.org/foo C:\\Users\\name the build', 'fix build'],
     ['/plan 修复登录问题', '修复登录问题'],
@@ -40,6 +45,26 @@ test('offline ranking recognizes a specific choice and discounts routine follow-
   unknown.add('Pavo frondosa')
   unknown.add('Lumen margo')
   assert.equal(unknown.request, 'Pavo frondosa')
+})
+
+test('offline ranking distinguishes follow-up work from a testing task with its own scope', () => {
+  for (const [task, ...followups] of [
+    ['Implement OAuth login for the admin portal', 'Add unit tests'],
+    ['Add CSV export to the billing page', 'Add unit tests'],
+    ['Fix the login redirect loop', 'Add unit tests', 'Commit and push', 'Create a pull request', 'Merge it'],
+    ['Why does the checkout page time out?', 'Fix it', 'Run the tests'],
+    ['Refactor the upload queue to use streams', 'Fix the lint errors'],
+    ['Add validation', 'Add unit tests'],
+  ] as const) {
+    const choices = new TitleCandidates()
+    for (const turn of [task, ...followups]) choices.add(turn)
+    assert.equal(choices.request, task)
+  }
+  const choices = new TitleCandidates()
+  choices.add('List the available actions')
+  choices.add('Add unit tests for file uploads')
+  choices.add('Run the tests')
+  assert.equal(choices.request, 'Add unit tests for file uploads')
 })
 
 test('the shortlist keeps distinct alternatives in order even after many follow-ups', () => {

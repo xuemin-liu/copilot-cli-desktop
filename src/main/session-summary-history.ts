@@ -118,9 +118,6 @@ function titleClauses(task: string): string[] {
 // A low score on its own does not make a sentence a preamble. Only compare
 // clauses when the user signals a new request. Keep lists and logs together.
 const heading = /^(?:(?:please )?(?:do )?(?:the following|these things)|tasks?|steps?|instructions?|context|background|(?:here is )?(?:my |the )?request)[:：.。]?$/iu
-// Acknowledging a previous reply and asking for work can be one sentence.
-// Strip only the salutation separated by a comma, keeping the request.
-const salutation = /^(?:thanks|thank you|looks good|sounds good|got it|great|okay|ok|谢谢|好的)\s*[,，]\s*/iu
 const acknowledgement = /^(?:(?:thanks|thank you)(?: for [^,，:：;；.!?]+)?|looks good(?: to me)?|sounds good|got it|great|okay|ok|谢谢|好的)[.!。！]*$/iu
 const requestLead = /^(?:(?:now|next|instead|actually|please|kindly|could you|can you|would you)\b|请|接下来|现在)/iu
 
@@ -130,7 +127,7 @@ function requestExcerpt(clean: string): string {
   let start = -1
   let opening = ''
   for (const [i, clause] of clauses.entries()) {
-    const text = cleanCloseSummary(clause.replace(item, '')).replace(salutation, '')
+    const text = cleanCloseSummary(clause.replace(item, ''))
     if (!localSessionTitle(text)) continue
     if (opening && !heading.test(opening) && !acknowledgement.test(opening)) {
       if (item.test(clause) || !requestLead.test(text) || !clearlyStrongerGoal(text, opening)) break
@@ -145,7 +142,11 @@ function requestExcerpt(clean: string): string {
   const context = cleanCloseSummary(clauses.filter((_, i) => i !== start).join(' '))
   if (!context) return opening
   const reserved = start > 0 ? Math.min(context.length + 1, MAX_SESSION_SUMMARY / 2) : 0
-  return clip(clip(opening, MAX_SESSION_SUMMARY - reserved) + '\n' + context, MAX_SESSION_SUMMARY)
+  // Reserving space for context must not cut off the goal after a long
+  // path or other content omitted from the display title.
+  const shortened = clip(opening, MAX_SESSION_SUMMARY - reserved)
+  const first = shortened === opening || localSessionTitle(shortened) === localSessionTitle(opening) ? shortened : opening
+  return clip(first + '\n' + context, MAX_SESSION_SUMMARY)
 }
 
 function titleExcerpt(raw: string): string {

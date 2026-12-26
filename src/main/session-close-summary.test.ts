@@ -179,6 +179,7 @@ test('model excerpts keep the question or goal and its bounded, redacted context
     ['', 'now add CSV export to billing.', ' Run the tests.', 'add CSV export', 'Great, '],
     ['', '实现用户认证。', '不要修改数据库。', '实现用户认证', '好的，'],
     ['Please do the following:\n1. ', 'Rename accounts table', '\n2. Update docs', 'Rename accounts table'],
+    ['Please do the following:\n1. ', 'C:\\Users\\dev\\' + 'dir\\'.repeat(35) + ' fix login', '\n2. ' + 'extra details '.repeat(20), 'fix login'],
     ['We have a React app with a slow dashboard. ', 'Please add caching to the API.', '', 'add caching API'],
     ['Thanks for the detailed summary. ', 'Now add CSV export to billing.', ' Include dates.', 'add CSV export'],
     ['', 'Fix navigation', '\nSee ticket #733 token=not-for-model\n' + 'detail '.repeat(100), 'Fix navigation'],
@@ -189,7 +190,7 @@ test('model excerpts keep the question or goal and its bounded, redacted context
     const context = await readTitleContext('claude', id, env, signal)
     const excerpt = context?.local.candidates?.[0]
     assert.ok(excerpt && excerpt.length <= 280)
-    assert.equal(excerpt.split('\n')[0], goal)
+    assert.equal(excerpt.split('\n')[0], greeting + goal)
     assert.doesNotMatch(excerpt, /not-for-model/)
     if (intro) assert.ok(excerpt.includes(intro.split('\n')[0]!.trim()), excerpt)
     if (details) assert.ok(excerpt.includes(cleanCloseSummary(details).slice(0, 20)))
@@ -391,6 +392,17 @@ test('Codex ranks active requests after deep rollback, duplicate events and past
   }
   assert.equal(await title(prompt('Implement OAuth login for the admin portal.\n- Use PKCE\n- Add unit tests')), 'Implement OAuth login')
   assert.equal(await title(prompt('List all issues'), prompt('Resolve issue #503'), prompt('Any updates?')), 'Resolve issue 503')
+  for (const [task, thanks, expected] of [
+    ['Fix the login redirect', 'Great, the fix works well!', 'Fix login redirect'],
+    ['Implement OAuth login', 'Thanks, the login flow works cleanly now.', 'Implement OAuth login'],
+    ['Add CSV export to billing', 'Thanks, the CSV export works nicely!', 'Add CSV export'],
+    ['实现用户认证。', '谢谢，登录正常了。', '实现用户认证'],
+  ] as const) {
+    assert.equal(await title(prompt('List available seats'), prompt(task), prompt(thanks)), expected)
+    const context = await readTitleContext('codex', id, launch.env, AbortSignal.timeout(5000))
+    assert.deepEqual(context?.local.candidates, ['List available seats', task, thanks])
+  }
+  assert.equal(await title(prompt('List the options'), prompt('Great, add CSV export to billing.')), 'add CSV export')
   assert.equal(await title(prompt('List available formats'), prompt('Thanks for the detailed summary. Now add CSV export to billing.'),
     prompt('Check again')), 'add CSV export')
   assert.equal(await title(prompt('Show me the features'), prompt('Great, add CSV export to billing. Run the tests.'),
