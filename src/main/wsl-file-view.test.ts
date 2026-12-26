@@ -51,15 +51,36 @@ test('a preview, quote and refresh stay in their checkout through edits, moves a
   assert.deepEqual(await read(other, path, second.revision), { status: 'unchanged' })
 })
 
-test('WSL previews a mislabeled raster by its bytes but only offers Windows Open for a matching name', async t => {
+test('WSL selects the raster preview by signature and requires a matching extension for embeds and Windows Open', async t => {
   const { root } = await fixture(t)
-  for (const name of ['photo.png', 'photo.jpg']) {
-    await writeFile(join(root, name), png)
-    const image = await read(root, name)
-    assert.ok(image.status === 'ok' && image.kind === 'image', name)
-    assert.equal(image.dataUrl, 'data:image/png;base64,' + png.toString('base64'))
-    assert.equal(image.openable, name === 'photo.png')
+  // Only the header is needed to check type selection. The app check renders a complete PNG.
+  const formats = [
+    ['png', 'image/png', png],
+    ['jpg', 'image/jpeg', Buffer.from('ffd8ffe000104a46494600', 'hex')],
+    ['gif', 'image/gif', Buffer.from('GIF89a')],
+    ['webp', 'image/webp', Buffer.from('RIFF\x10\0\0\0WEBP')],
+    ['bmp', 'image/bmp', Buffer.from('BM')],
+    ['ico', 'image/x-icon', Buffer.from('000001000100', 'hex')],
+    ['avif', 'image/avif', Buffer.from('\0\0\0\x20ftypavif')],
+  ] as const
+  await writeFile(join(root, 'guide.md'), '')
+  for (const [format, mime, bytes] of formats) {
+    const dataUrl = 'data:' + mime + ';base64,' + bytes.toString('base64')
+    for (const [extension] of formats) {
+      const name = format + '.' + extension
+      await writeFile(join(root, name), bytes)
+      const image = await read(root, name)
+      assert.ok(image.status === 'ok' && image.kind === 'image', name)
+      assert.equal(image.dataUrl, dataUrl, name)
+      assert.equal(image.openable, format === extension, name)
+      assert.equal(await readWslAsset(root, 'guide.md', name), format === extension ? dataUrl : null, name)
+    }
   }
+})
+
+test('WSL keeps Windows Open disabled for oversized mismatches and invalid raster headers', async t => {
+  const { root } = await fixture(t)
+  await writeFile(join(root, 'photo.jpg'), png)
   await truncate(join(root, 'photo.jpg'), WSL_PREVIEW_LIMIT + 1)
   const large = await read(root, 'photo.jpg')
   assert.ok(large.status === 'ok' && large.kind === 'other' && large.reason === 'too-large')
