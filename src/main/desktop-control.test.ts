@@ -67,7 +67,6 @@ interface Harness {
 
 async function harness(t: test.TestContext): Promise<Harness> {
   const folder = await mkdtemp(join(tmpdir(), 'desktop-control-'))
-  t.after(() => rm(folder, { recursive: true, force: true }))
   const native = new FakeNative()
   const monitor = new FakeMonitor()
   const answers: DesktopApproval[] = []
@@ -98,7 +97,15 @@ async function harness(t: test.TestContext): Promise<Harness> {
     tickets.add(ticket)
     return { position: () => [...tickets].indexOf(ticket) + 1, close: () => tickets.delete(ticket) }
   })
-  t.after(() => control.dispose())
+  t.after(async () => {
+    // The stop key can reject a waiter while still writing state files. Drain those writes and close
+    // the endpoint first, since a failed folder removal would skip a later disposal hook.
+    try {
+      await control.dispose()
+    } finally {
+      await rm(folder, { recursive: true, force: true })
+    }
+  })
   await control.register('tab')
   return { control, host, native, monitor, folder, answers, asked, paint: value => { fill = value }, overlay, refusal }
 }
