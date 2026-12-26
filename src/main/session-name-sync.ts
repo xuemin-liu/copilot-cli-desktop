@@ -83,19 +83,12 @@ const NO_TEXT_KEYS = /^(?:\x1b(?:\[(?:1;\d+)?[CDHF]|O[CDHF]|\[[1456789](?:;\d+)?
 // These move the caret without changing an already typed name. Exclude Esc, paging and history navigation.
 const CARET_KEYS = /^(?:\x1b(?:\[(?:1;\d+)?[CDHF]|O[CDHF]|\[[1478](?:;\d+)?~))+$/
 
-// undefined means no known rename. null preserves a submitted rename's
-// position once an edit makes its final text uncertain.
-function renameAfterMovement(before: string | null, keys: string, previous?: string | null): string | null | undefined {
+function renameAfterMovement(before: string | null, keys: string, previous?: string): string | undefined {
   const move = keys.indexOf('\x1b')
-  if (before === null) {
-    if (previous === undefined || RECALL_KEYS.test(keys)) return
-    return CARET_KEYS.test(keys) ? previous : null
-  }
-  if (move < 0 || RECALL_KEYS.test(keys)) return
+  if (move < 0 || !CARET_KEYS.test(keys.slice(move))) return
+  if (before === null) return move === 0 ? previous : undefined
   const line = (before + keys.slice(0, move)).trimStart()
-  if (!/^\/rename\s/i.test(line)) return
-  if (!CARET_KEYS.test(keys.slice(move)) || /[\x00-\x1f\x7f]/.test(line)) return null
-  return nativeName(line.slice('/rename'.length)) || null
+  if (/^\/rename\s/i.test(line) && !/[\x00-\x1f\x7f]/.test(line)) return nativeName(line.slice('/rename'.length)) || undefined
 }
 
 // Up and Down: these recall an earlier prompt into the box.
@@ -128,7 +121,12 @@ export class PromptDraft {
   /** Characters in the box when it holds `typed` text; null once that can no longer be followed for certain. */
   private typedChars: number | null = 0
   private contextText: string | null = ''
-  private caretRename: string | null | undefined
+  private caretRename: string | undefined
+  private uncertainCommandAt = -Infinity
+
+  /** An unknown command may have renamed the session. Let its result settle
+   * before taking the baseline for a new title, never match it to an arbitrary name. */
+  canNameFromHistory(now = Date.now()): boolean { return now - this.uncertainCommandAt >= 2_000 }
   private lastInputAt = 0
   private lastSubmitAt = 0
   private inputRevision = 0
@@ -217,7 +215,7 @@ export class PromptDraft {
 
   /** `awaitingFirstEnter`: the session may open on a screen of its own (the resume picker), where typed text would pick
    * something; it counts as a draft until the first Enter. */
-  constructor({ awaitingFirstEnter = false }: { awaitingFirstEnter?: boolean } = {}, private readonly onTitleInvalidated?: (submittedName?: string | null) => void) {
+  constructor({ awaitingFirstEnter = false }: { awaitingFirstEnter?: boolean } = {}, private readonly onTitleInvalidated?: (submittedName?: string) => void) {
     this.content = awaitingFirstEnter ? 'typed' : 'empty'
     this.typedChars = awaitingFirstEnter ? null : 0
     this.pickerShowing = awaitingFirstEnter
@@ -278,9 +276,13 @@ export class PromptDraft {
       if (last === '\r') {
         const edited = /[\x00-\x1f\x7f]/.test(prefix.replace(/\x1b\[20[01]~/g, ''))
         if (edited || (mayBeCommand && sentText === null)) {
-          this.onTitleInvalidated?.(prefix ? renameAfterMovement(before, prefix, previousName) : previousName)
+          const target = prefix ? renameAfterMovement(before, prefix, previousName) : previousName
+          if (!target) this.uncertainCommandAt = now
+          this.onTitleInvalidated?.(target)
         } else if (sentText && /^\/rename(?:\s|$)/i.test(sentText)) {
-          this.onTitleInvalidated?.(nativeName(sentText.slice('/rename'.length)) || undefined)
+          const target = nativeName(sentText.slice('/rename'.length))
+          if (!target) this.uncertainCommandAt = now
+          this.onTitleInvalidated?.(target || undefined)
         }
       }
       if (last === '\r' && mayBeCommand && (sentText === null || /^\/(?:resume|continue|sessions?|history)\b/i.test(sentText))) {
@@ -524,7 +526,7 @@ export class PromptDraft {
 export function nameSyncAction(
   tab: { title: string; autoTitle?: boolean; renamePending?: boolean; remote: boolean; lastSessionId: string | null },
   copilot: CopilotSessionName | null | undefined,
-  outstanding: Iterable<string | null> = [],
+  outstanding: Iterable<string> = [],
 ): { kind: 'none' } | { kind: 'adopt'; title: string } | { kind: 'rename'; title: string } | { kind: 'confirmed' } {
   if (tab.remote || !tab.lastSessionId || copilot === undefined) return { kind: 'none' }
   if (tab.autoTitle) return copilot && copilot.name !== tab.title ? { kind: 'adopt', title: copilot.name.slice(0, MAX_COPILOT_NAME_CHARS) } : { kind: 'none' }

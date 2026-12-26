@@ -6166,9 +6166,9 @@ const otherCliInput = new Map<string, { session: PtySession; draft: PromptDraft;
 const skillProvisioningFailed = new Map<SessionCli, string>()
 const copilotNames = new Map<string, { sessionId: string; mtimeMs: number; value: CopilotSessionName | null }>()
 // Only submitted commands can produce a late user_named acknowledgement.
-interface SubmittedRename { title: string | null; at: number; desktop: boolean }
+interface SubmittedRename { title: string; at: number; desktop: boolean }
 const renamesSent = new Map<string, SubmittedRename[]>()
-function recordSubmittedRename(tabId: string, title: string | null, desktopEnter?: number): void {
+function recordSubmittedRename(tabId: string, title: string, desktopEnter?: number): void {
   // A name may recur with other commands in between. Bound the queue in
   // case a CLI never acknowledges retries during a long-running session.
   const awaiting = renamesSent.get(tabId) ?? []
@@ -6256,7 +6256,7 @@ function trackSessionName(tabId: string, env: NodeJS.ProcessEnv, picker: boolean
     // Enter supersedes an older click. A later click must still recognize
     // this command when Copilot eventually confirms it in workspace.yaml.
     // A panel can close without changing conversations. Only an actual
-    // recipient change discards the queue. An edited target keeps its place.
+    // recipient change discards the queue. Never guess an edited target.
     if (submittedName !== undefined) recordSubmittedRename(tabId, submittedName)
     if (generatedRenames.has(tabId)) {
       cancelGeneratedRename(tabId, true)
@@ -6324,7 +6324,7 @@ async function readSessionName(tabId: string): Promise<void> {
       // The first read establishes the baseline. It cannot prove that
       // earlier, differently named commands were already applied.
       match = sent.findIndex((entry, index) => (previous || index === 0)
-        && (entry.title === name || entry.title === null) && entry.at <= read.mtimeMs)
+        && entry.title === name && entry.at <= read.mtimeMs)
     } else if (correction) match = sent.length - 1
   }
   if (sent && read.value && match >= 0) {
@@ -14315,6 +14315,9 @@ async function renameFromHistory(event: IpcMainInvokeEvent, tabId: string): Prom
   if (!tab || !session || !isCatalogTab(tab, knownReviewerSessionIds) || configWritesBlocked
     || inputTransitionPending(tabId) || ambiguousCloseSummarySessions.has(session)) return titleUnavailable
   if (titleRequests.has(tabId)) return null
+  if (!tab.cli && !tab.wslDistro && promptDrafts.get(tabId)?.canNameFromHistory() === false) {
+    return 'Wait for the last command to finish, then try again.'
+  }
 
   const controller: TitleRequest = new AbortController()
   titleRequests.set(tabId, controller)

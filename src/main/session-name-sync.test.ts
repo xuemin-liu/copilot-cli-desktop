@@ -78,12 +78,25 @@ test('a session\'s name is read again only when its file changes', async () => {
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
-test('the name tracker distinguishes known, edited and unobserved rename targets', () => {
-  const edits: Array<string | null | undefined> = []
+test('the name tracker records only known submitted rename targets', () => {
+  const edits: Array<string | undefined> = []
   const draft = new PromptDraft({}, name => edits.push(name))
   for (const key of ['/rename Earlier  title', '\r', '/rename Cancelled', '\x03', '/rename Known', '\x1b[D', '\x1b[C', '\r',
     '/rename Unknown', '\x1b[D', 'x', '\r', '/rename Recalled', '\x1b[D', '\x1b[A', '\r', '/rename Combined\x1b[D\r', '/resume', '\r']) draft.note(key)
-  assert.deepEqual(edits, ['Earlier title', 'Known', null, undefined, 'Combined', undefined])
+  assert.deepEqual(edits, ['Earlier title', 'Known', undefined, undefined, 'Combined', undefined])
+})
+
+test('only an uncertain command delays a history rename, including recall and completion', () => {
+  for (const keys of [['/rename Bea', '\x1b[D', 't'], ['/ren', '\t', 'Beta'], ['/rename Beta', '\x01', 'text'], ['\x1b[A']]) {
+    const draft = new PromptDraft({}, () => {})
+    for (const key of keys) draft.note(key, 1000)
+    draft.note('\r', 1050)
+    assert.equal(draft.canNameFromHistory(3049), false)
+    assert.equal(draft.canNameFromHistory(3050), true)
+  }
+  const known = new PromptDraft({}, () => {})
+  for (const key of ['/rename Beta', '\x1b[D', '\r', '/session', '\r', '\x1b']) known.note(key, 1000)
+  assert.equal(known.canNameFromHistory(1001), true)
 })
 
 test('the rename command is one bounded line', () => {
