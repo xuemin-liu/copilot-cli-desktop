@@ -1,3 +1,4 @@
+import { GitFork } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { JSX, ReactNode } from 'react'
 import type { DesktopSessionTab } from '../../main/types.js'
@@ -156,6 +157,8 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
         const visible = layout.single && side ? tab.id === compactActiveId : tab.id === main?.id || tab.id === side?.id
         const focused = tab.id === focusedTabId
         const busy = tab.status === 'starting' || tab.status === 'stopping'
+        const canForkTab = tab.status === 'running' && !!tab.lastSessionId && tab.activity !== 'working'
+          && tab.screenActivity !== 'working' && tab.screenActivity !== 'approval-needed'
         const desktopReady = desktopControlReadyTabIds.includes(tab.id)
         const showDesktop = showDesktopControl(tab, desktopControlAllowed, desktopReady, desktopControl[tab.id])
         return (
@@ -206,6 +209,12 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
                 <span className="side-chat-badge" title="Sandboxed pull request review session">PR reviewer</span>
               ) : tab.sideChat ? (
                 <span className="side-chat-badge" title={tab.permissionWarning ?? 'Only file-view and search tools are exposed to the model; not an OS sandbox.'}>{sideChatBadge(tab)}</span>
+              ) : !tab.remote && tab.cli === 'antigravity' ? (
+                <button type="button" className="icon-button session-fork" aria-label="Fork into new tab"
+                  disabled={!canOpenTab || !canForkTab}
+                  title={!canOpenTab ? 'Close a tab before forking' : !canForkTab ? 'Wait for a saved, idle Antigravity session'
+                    : 'Copy this conversation into a new tab with normal workspace permissions'}
+                  onClick={() => onFork(tab)}><GitFork size={16} aria-hidden="true" /></button>
               ) : !tab.remote && (!tab.cli || isSideChatOtherCli(tab.cli)) && (
                 <button type="button" className="icon-button session-fork" aria-label="Fork into side chat"
                   disabled={busy || !canOpenTab || side !== null || !tab.canFork || tab.status === 'dormant' || tab.status === 'completed' || tab.status === 'crashed'}

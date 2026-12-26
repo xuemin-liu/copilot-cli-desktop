@@ -1,4 +1,4 @@
-import { Info } from 'lucide-react'
+import { GitFork, Info } from 'lucide-react'
 import { useId, useState, type JSX } from 'react'
 import { sessionCliLabel, type SessionCli } from '../../main/session-cli.js'
 import type { DesktopSessionTab } from '../../main/types.js'
@@ -38,6 +38,7 @@ export function WslSessionInfo({ distro, cli, tools, chat, allowAll = false, she
         <span>Skills</span>
         <span>Attach files</span>
         {!detached && (cli === 'copilot' || isSideChatOtherCli(cli)) && <span><SideChatIcon /> Fork into side chat</span>}
+        {!detached && cli === 'antigravity' && <span><GitFork size={16} aria-hidden="true" /> Fork into new tab</span>}
         <span><span aria-hidden="true">↻</span> Restart</span>
       </div>
       <p>Choose <strong>Skills → Manage skill packs</strong> for this CLI in {distro}.</p>

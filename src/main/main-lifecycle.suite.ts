@@ -129,6 +129,7 @@ interface Harness {
   /** Claude Code and Codex resolve to an inert PTY. `folders` says where a session
    * ran (`claude:<id>` or `codex:<id>`); `codex` records the Codex probe and fork and answers the fork's id. */
   mockOtherCliSideChat(inlineHelp?: 'supported' | 'missing' | 'unavailable'): {
+    agy: { stored: Set<string>; copy: (cwd: string, source: string) => Promise<string> }
     folders: Map<string, string | null>
     codex: { calls: { kind: 'probe' | 'fork'; configArgs?: string[]; rootArgs?: string[]; cwd: string; source?: string; model?: string; prTools?: string }[]; fork: (source: string) => Promise<string> }
   }
@@ -514,6 +515,17 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       './migration-import.js': 'export async function recoverMigrationReport() { return { issues: [], journals: [] } }',
       './migration-writers.js': 'export async function assertMigrationWritersStopped() {}',
       // Exercise the real MCP config logic only inside the disposable fixture.
+      './antigravity-fork.js': `
+        export const agyFork = { stored: new Set(), copy: async () => { throw new Error('Unexpected fork') } }
+        export function assertAntigravityForkVersion() {}
+        export async function checkAntigravityForkStore(id) {
+          if (!agyFork.stored.has(id)) throw new Error('Missing Antigravity child')
+        }
+        export async function forkAntigravitySession(resolution, cwd, env, source, check) {
+          await check()
+          return agyFork.copy(cwd, source)
+        }
+      `,
       './antigravity-mcp.js': `
         import { fileURLToPath } from 'node:url';
         import * as real from ${JSON.stringify(join(dirname(mainPath), 'antigravity-mcp.js'))};
@@ -763,6 +775,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { setTestProjectOrigin } from './pr-review-launch.js';
         import { setCloseSummaryGenerator } from './session-close-summary.js';
         import { closeSummaryOwners, closeSummaryOwnerReasons, setCloseSummaryOwnershipHook } from './session-close-summary-owner.js';
+        import { agyFork } from './antigravity-fork.js';
         import { nativeSwitch } from './switch-destination.js';
         import { browserStorageClears } from 'electron';
         import { SessionBindingReader as BindingReaderForTest } from './session-binding.js';
@@ -951,12 +964,13 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             otherCliLaunchResolution = async (cli) => ({ cli, command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '9.9.9', error: null, pathAdditions: [] });
             otherCliHelp = async (resolution) => {
               const help = 'Commands:\\n  mcp\\n  resume\\n  app-server\\nOptions:\\n  --model --effort --config --permission-mode --dangerously-skip-permissions --dangerously-bypass-approvals-and-sandbox --settings --mcp-config\\n  --tools --strict-mcp-config --resume --fork-session --session-id\\n  --no-daemon --sandbox --ask-for-approval --disable';
+              if (resolution.cli === 'antigravity') return help + ' --no-server --conversation';
               if (resolution.cli !== 'codex') return help;
               if (inlineHelp === 'unavailable') return null;
               return inlineHelp === 'supported' ? help + '\\n  --no-alt-screen' : help;
             };
             cliQuotaService = null;
-            return { folders: sessionFolders, codex: codexSideChatFixture };
+            return { folders: sessionFolders, codex: codexSideChatFixture, agy: agyFork };
           },
           mockMeetingArgs(args, finalArgs = args) { const calls = { count: 0 }; otherCliMeetingArgs = async () => [...(calls.count++ ? finalArgs : args)]; return calls; },
           mockOtherCliHelp(help) { otherCliHelp = async () => help; },
@@ -2308,7 +2322,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       plugins: [{ name: 'inert-os-boundaries', setup(builder) {
         // The temporary ESM entry is outside node_modules' search path.
         builder.onResolve({ filter: /^(@xterm\/headless|js-yaml|jsonc-parser)$/ }, args => ({ path: import.meta.resolve(args.path), external: true }))
-        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(switch-destination|agent-cli|codex-side-chat|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|background-exec-git|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|wsl-process|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
+        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(switch-destination|agent-cli|codex-side-chat|codex-npm-update|antigravity-fork|antigravity-mcp|pr-workflow-skills|browser-debug|background-exec-git|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|wsl-process|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
         builder.onLoad({ filter: /.*/, namespace: 'test-boundary' }, (args) => ({ contents: mocks[args.path]!, loader: 'js', resolveDir: dirname(mainPath) }))
       } }],
     })
@@ -18235,6 +18249,38 @@ test('a restored Claude Code side chat keeps its restrictions and pairing, and A
   await assert.rejects(h.request('desktop:fork-side-chat', side.id, FORK, 'Side'), /Select a local main Copilot, Claude Code or Codex session/)
 }))
 
+test('Antigravity forks only the live saved ID into an independent normal tab', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.mockSwitchClis()
+  const { agy } = h.mockOtherCliSideChat()
+  const parent = (await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'antigravity' })).tabs[0]!
+  const open = () => h.request('desktop:fork-antigravity-tab', parent.id, SOURCE, 'Separate')
+  await assert.rejects(open(), /saved ID/)
+  h.updateSessionId(parent.id, SOURCE)
+  await assert.rejects(open(), /Antigravity/)
+  h.setCloseSummaryOwnershipHook(id => id === SOURCE)
+  agy.copy = async (cwd, source) => {
+    assert.equal(cwd, directory)
+    assert.equal(source, SOURCE)
+    return FORK
+  }
+  agy.stored.add(FORK)
+  const result = await open()
+  const fork = result.tabs.find(t => t.id !== parent.id)!
+  assert.equal(result.tabs.find(t => t.id === parent.id)?.lastSessionId, SOURCE)
+  assert.deepEqual([fork.lastSessionId, fork.title, fork.cli, !!fork.sideChat], [FORK, 'Separate', 'antigravity', false])
+  assert.equal(result.activeTabId, fork.id)
+  const args = h.spawns.at(-1)!.args
+  assert.ok(args.includes('--no-server'))
+  assert.deepEqual(args.slice(-2), ['--conversation', FORK])
+  assert.ok(!args.includes(SOURCE))
+  await assert.rejects(open(), /already in use/)
+  await assert.rejects(h.request('desktop:fork-side-chat', parent.id, SOURCE, 'Side'), /Select a local main/)
+  agy.copy = async () => CODEX_FORK
+  await assert.rejects(open(), /Missing Antigravity child/)
+  assert.equal(h.spawns.length, 2)
+}))
+
 /** What Linux answers for the WSL side chat tests: verified forks, and commands with the restrictions of each CLI. */
 function linuxSideChats(h: Harness) {
   const calls: { op: string; root: string | undefined; session?: import('./wsl-protocol.js').WslSession; sourceId?: string; own?: boolean; config?: unknown }[] = []
@@ -18247,11 +18293,13 @@ function linuxSideChats(h: Harness) {
   h.stubWsl((_profileId, request, root) => {
     calls.push({ ...request, root } as never)
     if (request.op === 'worktrees') return linux.worktrees
+    if (request.op === 'antigravity-fork') return FORK
     if (request.op === 'side-fork') return linux.fork(request as never)
     if (request.op !== 'launch') throw new Error('No Linux here')
     const { session } = request as unknown as { session: import('./wsl-protocol.js').WslSession }
     const { cli, id, side } = session
     const program = '/usr/bin/' + cli
+    if (session.antigravityFork) return { program, args: linux.tamper(['--no-server', '--conversation', id!]), sessionId: id, version: linux.version, warning: null }
     if (!side) return { program, args: [], sessionId: id, version: linux.version, warning: null }
     const open = cli === 'copilot' ? ['--resume=' + id] : cli === 'codex' ? ['resume', id!]
       : linux.stored.has(id!) ? ['--resume', id!] : side.forkFrom ? ['--resume', side.forkFrom, '--fork-session', '--session-id', id!] : ['--session-id', id!]
@@ -18272,6 +18320,25 @@ function wslSideChatConfig(directory: string, tabs: RestoredTab[]) {
   project.tabs = tabs
   return { project, location, config: { ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, path: join(directory, 'desktop.json') }
 }
+
+for (const worktree of [false, true]) test('WSL Antigravity forks into a normal tab ' + (worktree ? 'in the linked worktree' : 'in the project'), async () => fixture(async (h, directory) => {
+  const { config } = wslSideChatConfig(directory, [{ title: 'Main', lastSessionId: SOURCE, cli: 'antigravity',
+    ...(worktree ? { wslWorktree: WSL_FEATURE } : {}) }])
+  h.configure(config, EMPTY_COPILOT_CAPABILITIES)
+  const linux = linuxSideChats(h)
+  linux.version = '1.6.4'
+  linux.worktrees = worktree ? [WSL_FEATURE] : []
+  await h.restore()
+  const mainId = (await h.request('desktop:get-state')).tabs[0]!.id
+  await h.request('desktop:restart-tab', mainId)
+  const result = await h.request('desktop:fork-antigravity-tab', mainId, SOURCE, 'Fork')
+  const copy = result.tabs.find(t => t.id !== mainId)!
+  assert.deepEqual([copy.lastSessionId, copy.wslWorktree?.path, !!copy.sideChat, !!copy.ownsLaunchWorktree],
+    [FORK, worktree ? WSL_FEATURE.path : undefined, false, false])
+  const request = linux.calls.find(c => c.op === 'antigravity-fork')!
+  assert.deepEqual([request.sourceId, request.root], [SOURCE, worktree ? WSL_FEATURE.path : undefined])
+  assert.ok(linux.calls.some(c => c.session?.antigravityFork && c.session.requireStored && c.session.id === FORK))
+}))
 
 for (const cli of ['copilot', 'claude', 'codex'] as const) for (const worktree of [false, true]) {
   test(`a WSL ${cli} session ${worktree ? 'in a linked worktree ' : ''}forks a changed source into a side chat that stays restricted`, async () => fixture(async (h, directory) => {
@@ -18480,7 +18547,7 @@ for (const cli of ['claude', 'codex', 'antigravity'] as const) {
     const expected = {
       claude: [CLAUDE_ALLOW, '--effort', 'high', '--resume', SOURCE],
       codex: ['--ask-for-approval', 'never', '--no-daemon', '--no-alt-screen', 'resume', SOURCE],
-      antigravity: [CLAUDE_ALLOW, '--model', 'gemini-x', '--conversation', SOURCE],
+      antigravity: [CLAUDE_ALLOW, '--model', 'gemini-x', '--no-server', '--conversation', SOURCE],
     }[cli]
     profile.tabs = [{ title: 'Saved', lastSessionId: SOURCE, cli, otherCliConfig: config }]
     await h.restore()
