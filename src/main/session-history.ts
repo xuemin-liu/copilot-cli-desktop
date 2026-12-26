@@ -82,7 +82,7 @@ export async function visitSessionHistoryLines(
   }
 }
 
-export async function scanSessionHistory(path: string, sessionId: string, snapshotPath?: string): Promise<{ digest: string; messages: number }> {
+export async function scanSessionHistory(path: string, sessionId: string, snapshotPath?: string, signal?: AbortSignal): Promise<{ digest: string; messages: number }> {
   const hash = createHash('sha256')
   let messages = 0
   let hasStart = false
@@ -97,7 +97,7 @@ export async function scanSessionHistory(path: string, sessionId: string, snapsh
       hash.update(JSON.stringify([event.type, event.data?.content]) + '\n')
       messages++
     }
-  }, snapshotPath ? { snapshotPath } : {})
+  }, { ...(snapshotPath ? { snapshotPath } : {}), ...(signal ? { checkpoint: () => signal.throwIfAborted() } : {}) })
   if (!hasStart) throw new SessionHistoryValidationError('History has no matching session start record')
   return { digest: hash.digest('hex'), messages }
 }

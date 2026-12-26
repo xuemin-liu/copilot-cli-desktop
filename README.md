@@ -295,7 +295,7 @@ See [Google's Antigravity installation guide](https://antigravity.google/docs/ge
   scrollbar appears when the conversation has scrollback.
 - The Git panel, the debug browser pane, renaming, pop-out windows and unloading work as for any tab.
 - Features built on Copilot's event log and flags are for Copilot tabs only, including
-  attachments, side chats, tasks and follow-ups, desktop control, History, usage and fan-out. In a meeting, such a tab takes part as an [outside agent](#outside-agents-start-or-join-by-meeting-id):
+  attachments, tasks and follow-ups, desktop control, History, usage and fan-out. In a meeting, such a tab takes part as an [outside agent](#outside-agents-start-or-join-by-meeting-id):
   ask it to join by the meeting id.
 - Claude Code, Codex CLI and Antigravity CLI tabs resume the session ID the desktop originally associated with the tab.
   Two new Codex or Antigravity tabs opened in one folder before either has a prompt cannot be told
@@ -499,7 +499,7 @@ Run `pnpm popout:check` for the isolated real Electron/CLI regression check
 
 ## Side chats
 
-Click the **Fork into side chat** button (overlapping speech bubbles) in the header above a local terminal, check the source session UUID,
+Click the **Fork into side chat** button (overlapping speech bubbles) in the header above a local or [WSL](#side-chats-in-wsl) terminal, check the source session UUID,
 and choose **Fork side chat**. The right-hand pane has its own terminal and input;
 drag the divider (or focus it and use the arrow keys) to resize it. One side chat
 can be open per main tab. Both panes count toward the 20-tab limit.
@@ -512,9 +512,36 @@ can be open per main tab. Both panes count toward the 20-tab limit.
 - Closing the side leaves the main running. Closing the main keeps its side as
   an independent restricted tab. Open pairs and their restrictions are restored
   when the workspace's tabs are restored after an app restart.
-- Side chats expose only `view`, `glob`, `grep`, and `ask_user` to the model.
+- Copilot side chats expose only `view`, `glob`, `grep`, and `ask_user` to the model. Claude Code gets Read, Grep and Glob
+  without MCP servers. Codex runs in its read-only sandbox with approval requests refused and MCP servers off.
   Both processes still share files: this is **not an OS sandbox**, and it does
-  not isolate local CLI hooks or manually entered commands.
+  not isolate local CLI hooks or manually entered commands. Desktop turns remote control and session export off where the
+  CLI has the switches. Newer Copilot CLIs removed them: there, `/remote` and your own CLI settings apply to a side chat too.
+
+### Side chats in WSL
+
+A WSL session forks inside its own distribution, in the same workspace folder or linked worktree. Start the session first.
+Desktop has Linux check that the source conversation is saved and belongs to that folder, copies it there and starts the side
+chat with the restrictions above. It checks the complete Linux command before every start, including a restart and a resume
+after Desktop restarts. If anything cannot be verified, no process starts and the dialog says why.
+
+- **Prerequisites.** Install Node.js 24 or later and the CLI [in that distribution](#wsl-workspaces). Copilot CLI needs 1.0.82 or
+  later with `--available-tools`. Claude Code needs `--tools`, `--strict-mcp-config` and `--fork-session`. Codex needs
+  `--no-daemon`, `--sandbox`, `--ask-for-approval`, `--disable` and thread forking in its app server. The dialog names what is missing.
+- **Changed conversation.** If you used `/resume`, `/new` or `/clear` in the Linux CLI, enter the current ID in the dialog. A
+  conversation from another folder is refused. That includes a Copilot conversation that began elsewhere, even if you can resume it here.
+- **After Desktop restarts,** the pair stays together and both tabs stay asleep until you resume them, like other WSL tabs.
+- **An unused Claude Code side chat** has no history of its own yet and copies the source again when it starts. If the source is
+  gone, or you repaired the workspace in the meantime, close it and fork a new one.
+- **An interrupted fork** may have saved a copy. Check the CLI's own session list before forking again. If you run
+  `wsl --shutdown` during a Copilot fork, a hidden staging folder can remain in the Copilot session store. A later fork removes it
+  once it is an hour old.
+- Skills, meetings, Chat, attachments, Browser and terminal helpers are not available to a side chat. Antigravity cannot fork.
+
+After building, `node scripts/wsl-side-chat-check.mjs <distribution>` checks this in the real app with your installed Linux
+Copilot CLI, a disposable Linux home and a local mock model.
+
+### How Copilot forks
 
 Requires Copilot CLI **1.0.82+** and tool-allowlist support. The desktop stages a
 snapshot of the source's persisted session directory in a temporary
@@ -1185,6 +1212,7 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   tracked by Desktop, excluding sessions closed before this feature or started outside Desktop. You can add and
   edit summaries in Sessions. Automatic close summaries and session export are unavailable for WSL.
 - **[Chat and meetings](#joining-meetings-from-wsl)** are available in shell-enabled sessions.
+- **[Side chats](#side-chats-in-wsl)** fork a Copilot CLI, Claude Code or Codex session into a restricted pane in the same distribution.
 - **WSL terminal** is the default shell in the Linux workspace or linked worktree. Choose **Windows PowerShell**
   for host commands. The launcher shows the Windows home folder where it starts. Your agent and Git panel stay
   in Linux, and the agent cannot control that Windows pane. A Windows project can still open a standalone WSL terminal.
@@ -1332,6 +1360,7 @@ Select **WSL · distribution** in the session header to see which controls are a
 Neither window width nor tab visibility changes which features the session supports.
 
 In the main window, the branch icon opens **Git**, the globe opens **Browser**, and **↻** restarts the session.
+The overlapping speech bubbles open [Fork into side chat](#side-chats-in-wsl) for a running Copilot CLI, Claude Code or Codex session.
 You can also open the session in a separate window or close it. In the separate window, the globe brings the session’s browser page forward.
 You can also choose **Restart** or **Return to main window**. Both windows offer **Skills**. Choose a skill, confirm that
 the prompt is visible, add your request and press Enter when ready.
@@ -1345,12 +1374,11 @@ ends the chat. If you switch conversations inside the Linux CLI, stop Chat yours
 a new one. Desktop may not detect that switch. Open **WSL · distribution** for missing prerequisites.
 
 The monitor button opens [Desktop control](docs/desktop-control.md#copilot-in-wsl) for eligible WSL Copilot
-sessions. The following controls are unavailable in WSL. To use them, start a compatible CLI in a local Windows project.
+sessions. The following control is unavailable in WSL. To use it, start a compatible CLI in a local Windows project.
 
 | Control | What it does |
 | --- | --- |
 | **⟳** | Opens **Keep going and scheduled prompts** for Copilot CLI. |
-| Overlapping speech bubbles | Opens **Fork into side chat** for Copilot CLI, Claude Code or Codex in the main window. |
 
 Copilot, Codex, Claude Code and Antigravity can inspect the page in **Browser**, run UI tests and read recordings you add to the prompt.
 **Allow terminal** lets an eligible Codex session use its own WSL terminals. Claude Code and Antigravity need Desktop
