@@ -57,6 +57,10 @@ function hasCodexInterrupt(row: string): boolean {
   return interrupt.test(row) || clippedInterrupt.test(row)
 }
 
+function hasCodexModelOrContext(footer: string): boolean {
+  return /\d+% (?:context )?left\b/i.test(footer) || /^(?:gpt-|o\d|codex)[^·]+ · /i.test(footer)
+}
+
 // A draft can span several lines, including lines resembling UI hints.
 function composerBox(lines: string[], prompt: RegExp) {
   const bottom = lines.findLastIndex(line => divider.test(line))
@@ -118,8 +122,7 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
     if (hasCodexInterrupt(progress)) return null
     if (progressIndex !== statusIndex) return null
     if (menu.test(footer) || /^(?:loading|connecting|starting|reconnecting)\b/i.test(footer) || interrupt.test(footer)) return null
-    return shortcuts.test(footer) || /\d+% (?:context )?left\b/i.test(footer)
-      || /^(?:gpt-|o\d|codex)[^·]+ · /i.test(footer) ? 'idle' : null
+    return shortcuts.test(footer) || hasCodexModelOrContext(footer) ? 'idle' : null
   }
   if (!box) return null
   if (interrupt.test(footer)) return 'working'
@@ -1011,6 +1014,7 @@ export class TerminalActivity {
     const screen = this.term.buffer.active
     const rows: string[] = []
     let split = false
+    let rules = 0
     // The Copilot composer can occupy half a tall terminal. Its top border
     // and the status just above it must survive classification.
     const limit = this.cli === 'copilot' ? this.term.rows : 15
@@ -1022,7 +1026,7 @@ export class TerminalActivity {
         const previous = screen.getLine(i - 1)?.translateToString(false) ?? ''
         // ConPTY can wrap directly into or out of a full-width Codex rule.
         // Keep reflowed pieces of the same rule together, even a single cell.
-        if (splitRules && (
+        if (splitRules && rules < 2 && (
           (divider.test(previous) && !dividerFragment.test(text)) ||
           (text.length >= this.term.cols && divider.test(text) && !dividerFragment.test(previous))
         )) {
@@ -1032,6 +1036,8 @@ export class TerminalActivity {
         i--
         text = previous + text
       }
+      // Once both borders have been collected, leave transcript wraps alone.
+      if (splitRules && rules < 2 && divider.test(text.trim())) rules++
       if (text.trim()) rows.unshift(text)
     }
     if (split) {
@@ -1040,11 +1046,12 @@ export class TerminalActivity {
       const lines = rows.map(row => row.trim().replace(/\s+/g, ' '))
       const box = composerBox(lines, /^[›»](?:\s|$)/)
       if (!box) return this.logicalTail(false)
-      // A quoted hint followed by prose is not a ready footer. Never hide
-      // progress or approval controls just because a hint looks ambiguous.
-      const hint = lines.findLastIndex(line => shortcuts.test(line))
-      if (hint > box.bottom && (hint !== lines.length - 1 || !/^(?:← for agents · )?\? for shortcuts/i.test(lines[hint]!))
-        && classifyScreen('codex', rows) === 'idle') return []
+      // The model and hints can themselves wrap into one logical row. Only
+      // check the position of a shortcut hint when it is the sole idle cue.
+      const footer = lines.slice(box.bottom + 1)
+      if (footer.some(line => shortcuts.test(line)) && !footer.some(hasCodexModelOrContext)
+        && !/^(?:← for agents · )?\? for shortcuts/i.test(footer.at(-1)!)
+        && classifyScreen('codex', rows) === 'idle') return this.logicalTail(false)
     }
     return rows
   }

@@ -1070,6 +1070,37 @@ test('Codex ConPTY dividers keep both the prompt and footer separate through a t
   await expectState(screen, 'idle')
 })
 
+test('Codex accepts wrapped model and shortcut rows before and after a turn', async t => {
+  const cols = 227
+  const bar = '─'.repeat(cols)
+  const screen = new TerminalActivity('codex', { cols, rows: 73 }, () => {})
+  t.after(() => screen.dispose())
+  const footer = '  GPT-6.3 Astra high · ~/project'.padEnd(cols) + '  ← for agents · ? for shortcuts'
+  const frame = bar + '› Ask Codex to do anything'.padEnd(cols) + bar + footer
+  screen.output('\x1b[68;1H' + frame)
+  await expectState(screen, 'idle')
+  screen.input('question\r')
+  screen.output('\x1b[66;1H' + working)
+  await expectState(screen, 'working')
+  screen.output('\x1b[66;1H\x1b[2K')
+  await expectState(screen, 'idle')
+})
+
+test('an unrelated wrapped transcript divider does not change a Codex footer', async t => {
+  const cols = 60
+  const bar = '─'.repeat(cols)
+  const model = 'GPT-6.3 Astra high · ~/project'
+  const screen = new TerminalActivity('codex', { cols, rows: 20 }, () => {})
+  t.after(() => screen.dispose())
+  for (const footer of [model.padEnd(cols) + '← for agents · ? for shortcuts', '? for shortcuts\r\n' + model,
+    '100% context left · ? for shortcuts', 'custom label · ? for shortcuts']) {
+    screen.output(redraw + bar + 'section note\r\n' + [bar, '› Ask', bar, footer].join('\r\n'))
+    await expectState(screen, 'idle')
+    screen.output(redraw)
+    await expectState(screen, null)
+  }
+})
+
 test('Codex handles either wrapped seam and keeps a split progress hint above the box', async t => {
   for (const [top, bottom] of [['', '\r\n'], ['\r\n', ''], ['', ''], ['\r\n', '\r\n']]) {
     const cols = 24
