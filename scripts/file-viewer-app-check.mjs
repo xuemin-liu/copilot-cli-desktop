@@ -9,8 +9,9 @@ import { spawn, execFileSync } from 'node:child_process'
 import fileSystem from 'node:fs/promises'
 import { mkdir, readFile, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
-import { delimiter, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileViewerEnvironment, startFileViewer } from './file-viewer-startup.mjs'
 import { makePdf } from './pdf-fixture.mjs'
 
 const out = resolve('test-results/file-viewer-app')
@@ -20,18 +21,11 @@ const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR
 if (!process.versions.electron) {
   await mkdir(out, { recursive: true })
   const directory = join(out, `run-${Date.now()}`)
-  const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE
   const clipboardOnly = process.argv.includes('--clipboard-only')
   for (const pass of clipboardOnly ? ['clipboard'] : process.argv.includes('--quote-only') ? ['quote'] : ['1', '2', 'quote']) {
+    const env = await fileViewerEnvironment(directory, pass)
     if (pass === 'quote') {
-      const bin = join(directory, 'bin')
-      await mkdir(bin, { recursive: true })
-      if (process.platform === 'win32') await fileSystem.copyFile(process.execPath, join(bin, 'agy.exe'))
-      else await symlink(process.execPath, join(bin, 'agy'))
-      const key = Object.keys(env).find(key => key.toUpperCase() === 'PATH') ?? 'PATH'
-      env[key] = bin + delimiter + env[key]
       env.ANTIGRAVITY_GEMINI_DIR = join(directory, 'gemini')
-      delete env.SHELL
       // A real PTY with a predictable idle screen. Record every input byte, including any accidental Enter.
       await writeFile(join(directory, 'prompt.cjs'), String.raw`
 const fs = require('node:fs')
@@ -62,6 +56,8 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
     shell.showItemInFolder = path => { revealed.push(path) }
     const openedWithApp = []
     shell.openPath = async path => { openedWithApp.push(path); return '' }
+    const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, workspaceProfileId, writeDesktopConfig } = await import(built('desktop-config.js'))
+    const profileId = workspaceProfileId(workspace)
     if (pass !== '2') {
       await mkdir(join(directory, 'userdata'), { recursive: true })
       await mkdir(join(directory, 'copilot-home'), { recursive: true })
@@ -95,7 +91,6 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
       execFileSync('git', ['-c', 'user.name=File fixture', '-c', 'user.email=file@example.invalid', 'commit', '-qm', 'Fixture'], { cwd: workspace, stdio: 'pipe' })
       execFileSync('git', ['worktree', 'add', '--detach', worktree], { cwd: workspace, stdio: 'pipe' })
       await writeFile(join(worktree, 'src', 'app.ts'), '// worktree version\nexport const where = "worktree"\n')
-      const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import(built('desktop-config.js'))
       const profile = createWorkspaceProfile(workspace)
       // Clipboard opens files from the workspace directly. A CLI may never start on CI.
       if (pass === 'clipboard') profile.manualSessionStart = true
@@ -104,22 +99,24 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
         openFilesOutsideWorkspace: pass === 'clipboard',
         closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
     }
-    await import(built('main.js'))
-    await app.whenReady()
-    let win
-    for (let index = 0; index < 150 && !win; index++) { win = BrowserWindow.getAllWindows().find(window => window.webContents.getURL().endsWith('index.html')); if (!win) await delay(100) }
-    assert.ok(win)
-    // These checks drive rendering while other windows may cover the test window.
-    win.webContents.setBackgroundThrottling(false)
-    win.setContentSize(1500, 900)
     const errors = []
+    const capture = async (window, name) => writeFile(join(out, name), (await window.webContents.capturePage()).toPNG())
+    const { win, activeTabId } = await startFileViewer({
+      app, pass, profileId, launch: () => import(built('main.js')),
+      prepare(window) {
+        // These checks drive rendering while other windows may cover the test window.
+        window.webContents.setBackgroundThrottling(false)
+        window.setContentSize(1500, 900)
+        window.webContents.on('console-message', details => { if (details.level === 'error') errors.push(details.message) })
+      },
+      screenshot: window => capture(window, `failure-pass${pass}.png`),
+    })
     // While the sanitizer parses a file in a detached document, Chromium reports each inline handler it meets as blocked by
     // the page's policy. Nothing runs (window.pwned is checked below) and the handler is not in the output.
     // The email sandbox check also deliberately attempts one blocked script in the frame.
     const quiet = message => !/Autofill|DevTools|Executing inline event handler violates|Blocked script execution in 'about:srcdoc' because the document's frame is sandboxed/.test(message)
-    win.webContents.on('console-message', details => { if (details.level === 'error') errors.push(details.message) })
     const ui = code => win.webContents.executeJavaScript(code).catch(error => { throw new Error(`${error}\n${code}`) })
-    const shot = async name => writeFile(join(out, name), (await win.webContents.capturePage()).toPNG())
+    const shot = name => capture(win, name)
     const until = async (code, label) => {
       const end = Date.now() + 20_000
       while (Date.now() < end) { if (await ui(`Boolean(${code})`)) return; await delay(30) }
@@ -150,7 +147,6 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
     }
     const click = label => ui(`[...document.querySelectorAll(${JSON.stringify(`${panel} button`)})].find(button => button.textContent === ${JSON.stringify(label)}).click()`)
     const buttons = () => ui(`[...document.querySelectorAll(${JSON.stringify(`${panel} .file-panel-actions button, ${panel} .file-card button`)})].map(button => button.textContent)`)
-    const profileId = await ui('window.copilotDesktop.getState().then(state => state.activeProfileId)')
     const tools = async () => (await ui('window.copilotDesktop.toolsState()')).projects.find(project => project.profileId === profileId)
     const fileTabs = async () => (await tools()).tabs.filter(tab => tab.kind === 'file')
     const action = value => ui(`window.copilotDesktop.toolsAction(${JSON.stringify(profileId)}, ${JSON.stringify(value)})`)
@@ -213,9 +209,6 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
       assert.equal((await tools()).activeId, folder.id)
       await until(locationEndsWith(' / src'), 'the newer folder selection is shown')
     }
-    if (pass === 'clipboard') await until('document.querySelector(".app-shell")', 'workspace window')
-    else await until('document.querySelector(".session-pane")', 'initial session tab')
-
     if (pass === '2') {
       // --- After a restart: both tabs are back, each showing its own root's file. ---
       const tabs = await fileTabs()
@@ -249,7 +242,7 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
     }
 
     if (pass !== 'clipboard') await ui('(async()=>{for(const tab of (await window.copilotDesktop.getState()).tabs) await window.copilotDesktop.unloadTab(tab.id)})()')
-    const session = await ui('window.copilotDesktop.getState().then(state => state.activeTabId)')
+    const session = pass === 'clipboard' ? activeTabId : await ui('window.copilotDesktop.getState().then(state => state.activeTabId)')
     // An unloaded terminal can leave activeTabId null on a host without a CLI. Use the workspace
     // folder as the clipboard fixture's source so it does not depend on a running session.
     const source = pass === 'clipboard' ? { profileId, folder: workspace } : { tabId: session }
