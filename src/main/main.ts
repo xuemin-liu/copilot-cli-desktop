@@ -9985,7 +9985,6 @@ async function writeTempReviewerBrief(group: TempReviewerGroup, seat: TempReview
     port,
     seatToken,
     attempt: verification.id,
-    approvalMarker: randomBytes(16).toString('hex'),
     verificationMode: group.verificationMode,
     groupId: group.id,
     seatId: seat.id,

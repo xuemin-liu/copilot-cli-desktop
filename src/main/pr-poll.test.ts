@@ -2407,7 +2407,7 @@ test('GitHub approvals use a submitted, verified review per Desktop attempt', as
     syncBuiltinESMExports()
   `)
   const run = (marker: string, mode = '') => {
-    writeFileSync(receipt, JSON.stringify({ head: HEAD_1, base: BASE_1, approvalMarker: marker.repeat(32) }))
+    writeFileSync(receipt, JSON.stringify({ head: HEAD_1, base: BASE_1, attempt: marker.repeat(16) }))
     return runNodeScript('--import', [pathToFileURL(stub).href, PR_APPROVE, 'https://github.com/one/two/pull/1',
       '1', HEAD_1, BASE_1, note, '--origin', 'https://github.com/one/two.git'], {
       cwd: dir, env: { TEST_MODE: mode, PR_POLL_GH: 'stub-gh', COPILOT_DESKTOP_SEAT_RECEIPT: receipt },

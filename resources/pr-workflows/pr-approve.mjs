@@ -3,6 +3,7 @@
 //
 //   node pr-approve.mjs <OWNER/REPO-or-PR-URL> <PR> <REVIEWED_HEAD> <REVIEWED_BASE> <VALIDATION_FILE> [--pr-url URL] [--origin URL] [--forge github|gitee|gitea|gitlab]
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import {
   forgeFetchJson,
@@ -66,8 +67,9 @@ async function main() {
     if (process.env.COPILOT_DESKTOP_SEAT_RECEIPT) {
       const config = JSON.parse(readFileSync(process.env.COPILOT_DESKTOP_SEAT_RECEIPT, 'utf8'))
       if (config.head !== head || config.base !== base) throw new Error('Reviewer revision changed. Reassess before approving.')
-      if (typeof config.approvalMarker === 'string' && /^[a-f0-9]{32}$/.test(config.approvalMarker)) {
-        summary += `\n\n<!-- desktop-approval ${config.approvalMarker} -->`
+      if (typeof config.attempt === 'string' && /^[a-f0-9]{16}$/.test(config.attempt)) {
+        const marker = createHash('sha256').update(`desktop-approval:${config.attempt}`).digest('hex').slice(0, 32)
+        summary += `\n\n<!-- desktop-approval ${marker} -->`
       }
     }
     const matches = review => review.user?.id === actor && review.state === 'COMMENTED' && review.submitted_at &&

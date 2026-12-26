@@ -292,7 +292,7 @@ export class GuestMcpSessions {
   private readonly misses: number[] = []
   /** The address of a wake-up command, once the server listens. */
   wakeUrl: ((key: string) => string) | null = null
-  /** Calls waiting on a start: ended when the server closes. */
+  /** Release both kinds of held request before closing the HTTP server. */
   readonly prWaits = new Set<AbortController>()
   readonly startWaits = new Set<() => void>()
 

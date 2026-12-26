@@ -30,11 +30,13 @@ export class PrReviewWake {
 
   private attentionEvents(): Set<string> {
     const seats = this.registry.view(this.group).seats
-    return new Set(seats.filter(s => s.needsAttention).map(s =>
+    return new Set(seats.filter(s => s.needsAttention || s.verdict === 'stopped').map(s =>
       `${s.id}:${this.group.requiredSeats.get(s.id)!.generation}:${s.verdict}`))
   }
 
-  get needed(): boolean { return !this.settled || this.attention.size > 0 }
+  get needed(): boolean {
+    return !this.settled || this.attention.size > 0 || this.group.skippedSeatsForHead.size > 0
+  }
   get watching(): boolean { return this.end !== null }
   get ready(): boolean { return this.result !== null }
 

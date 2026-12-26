@@ -117,6 +117,39 @@ test('PR wake observes launch failure, attention and dismissal even with another
   assert.equal(registry.lookupWake(stop.key), null)
 })
 
+test('a stopped tab wakes the author immediately and remains eligible for Retry after settlement', () => {
+  const { registry, group, offer, first, last } = wakeRound()
+  group.stage = 'active'
+  const active = offer()!
+  registry.revokeSeat(first, 'stopped', 'Reviewer tab was closed.')
+  assert.equal(active.ready, true)
+  const remaining = offer()!
+  registry.recordSeatOutcome(last, 'approved')
+  assert.equal(remaining.ready, true)
+  const retry = offer()
+  assert.ok(retry)
+  registry.resetSeatGeneration(group.id, first.id)
+  assert.equal(retry.ready, false)
+  registry.recordSeatOutcome(first, 'approved')
+  assert.equal(retry.ready, true)
+  assert.equal(offer(), null)
+})
+
+test('an otherwise settled round still offers a wake for a force-skipped seat until Dismiss', () => {
+  const { registry, group, offer, first, last } = wakeRound()
+  group.stage = 'active'
+  registry.recordSeatOutcome(first, 'approved')
+  registry.advanceRound(group.id, HEAD2, BASE, 'new head', { force: true })
+  registry.recordSeatOutcome(last, 'approved')
+  assert.equal(registry.allSeatsSettledForRound(group), true)
+  assert.deepEqual([...group.skippedSeatsForHead], [last.id])
+  const pending = offer()
+  assert.ok(pending)
+  registry.dismissSeat(group.id, last.id)
+  assert.equal(pending.ready, true)
+  assert.equal(offer(), null)
+})
+
 test('PR wake handles supersession, duplicate commands and a disconnected watcher', async () => {
   const { registry, group, offer } = wakeRound()
   const wake = offer()!
