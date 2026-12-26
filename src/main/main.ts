@@ -1755,7 +1755,7 @@ function readyToCloseAutomation({ id, projectId, session: original, conversation
   if (!tab || !session || session !== original || tab.workspaceProfileId !== projectId || tab.status !== 'running'
     || !isForkSessionId(conversation) || tab.lastSessionId !== conversation || session.lastSessionId !== conversation
     || !isCatalogTab(tab, knownReviewerSessionIds) || !session.sessionBindingReady || !session.acceptsInput
-    || configWritesBlocked || shuttingDown() || workflowsPaused(projectId) || pendingRestarts.has(id) || worktreeCloses.has(id)
+    || configWritesBlocked || shuttingDown() || workflowsPaused(projectId) || pendingRestarts.has(id) || pendingForks.has(id) || worktreeCloses.has(id)
     || provisionalCatalogTabs.has(id) || session.preparingWorktree || sessionWindows.has(id) || sessionIsFocused(id)
     || tabsState.tabs.some(t => t.sideParentTabId === id || (t.id !== id && t.lastSessionId === conversation))
     || projectToolService?.hasSessionTools(id) || [...closeSummaryRequests.values()].some(request => request.tabId === id)) return false
@@ -6761,6 +6761,8 @@ async function forkAntigravityTab(tabId: string, sourceId: string, title: string
       throw new Error(`Antigravity saved fork ${id}. Could not open its tab. ${error instanceof Error ? error.message : String(error)}`)
     }
   }
+  // Forking takes over a rule-launched session. Keep its original tab even after focus moves to the copy.
+  automationCloses.forget(tabId)
   const operation = copy()
   pendingForks.set(tabId, operation)
   try { return await operation } finally {

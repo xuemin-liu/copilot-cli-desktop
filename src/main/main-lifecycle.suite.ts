@@ -15063,10 +15063,13 @@ for (const cli of ['copilot', 'codex'] as const) test(`a new pull request starts
   assert.equal(h.reviewSlots(project.id), 0)
 }))
 
-for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limits']) test(`issue delivery releases one worker before safely closing the tab (${kind})`, async t => fixture(async (h, directory) => {
+for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL with four workers','WSL with limits']) test(
+  kind === 'antigravity fork' ? 'forking a completed Antigravity delivery keeps both tabs open'
+    : `issue delivery releases one worker before safely closing the tab (${kind})`, async t => fixture(async (h, directory) => {
   const linux = kind.startsWith('WSL'), slots = kind === 'WSL with four workers' ? 4 : 1
   const limited = kind === 'WSL with limits'
-  const cli = kind === 'codex' ? 'codex' : 'copilot'
+  const cli = kind.startsWith('antigravity') ? 'antigravity' : kind === 'codex' ? 'codex' : 'copilot'
+  let agy: ReturnType<Harness['mockOtherCliSideChat']>['agy'] | undefined
   h.stubDeliveryHelpers()
   let assigned = false, closed = false, head: string
   const closedAt = new Date().toISOString()
@@ -15109,12 +15112,13 @@ for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limi
     project = createWorkspaceProfile(repo,'default')
     h.configure({...DEFAULT_DESKTOP_CONFIG,worktreeCleanup:cli === 'codex' ? 'ask' : 'safe',profiles:[project],activeProfileId:project.id},capabilities)
     h.mockSwitchClis()
-    h.mockOtherCliSideChat()
+    agy = h.mockOtherCliSideChat().agy
+    if (cli === 'antigravity') h.mockOtherCliHelp('Options: --model --prompt-interactive --no-server --conversation')
     h.mockMeetingArgs(['--mcp-config','fixture'])
     h.setGithubApi(api)
     rules = await h.reviewRules()
   }
-  await rules.configure(project.id,'owner/repo','assigned-issue',['assigner'],undefined,{cli,model:'model',reasoningEffort:'high'})
+  await rules.configure(project.id,'owner/repo','assigned-issue',['assigner'],undefined,{cli,model:'model',reasoningEffort:cli === 'antigravity' ? '' : 'high'})
   const rule = rules.rules()[0]!
   rules.setLimits(rule.id,rule.revision,'',limited ? 1 : slots+1,slots,true)
   await rules.setMode(rule.id,'automatic',rule.revision,rules.projectLimits(project.id).version,true)
@@ -15127,7 +15131,7 @@ for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limi
   const tab = tabs.find(t => t.title === 'Fix issue #1')!
   assert.equal(tab.issueDelivery,true)
   if (!tab.lastSessionId) h.updateSessionId(tab.id, SOURCE)
-  const activity = linux || cli === 'codex' ? h.sessionScreen : h.sessionActivity
+  const activity = linux || cli !== 'copilot' ? h.sessionScreen : h.sessionActivity
   for (const worker of tabs) activity(worker.id,'working')
   if (linux) {
     closed = true
@@ -15164,6 +15168,24 @@ for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limi
   assert.equal(live.status,'running')
   assert.deepEqual(live.wslWorktree ?? live.launchWorktreePath,tab.wslWorktree ?? tab.launchWorktreePath)
   h.advanceRuleClock(11000)
+  if (kind === 'antigravity fork') {
+    assert.ok(agy)
+    h.setCloseSummaryOwnershipHook(id => id === live.lastSessionId)
+    agy.stored.add(FORK)
+    agy.copy = async () => {
+      // The rule is ready to close its completed tab while ACP is copying the conversation.
+      await rules.tick()
+      assert.equal(h.spawns[0]!.stopped, false)
+      return FORK
+    }
+    const result = await h.request('desktop:fork-antigravity-tab', tab.id, live.lastSessionId, 'Copy')
+    assert.equal(result.tabs.find(t => t.id === result.activeTabId)?.lastSessionId, FORK)
+    h.advanceRuleClock(121000)
+    await rules.tick()
+    assert.ok((await h.request('desktop:get-state')).tabs.some(t => t.id === tab.id && t.status === 'running'))
+    assert.ok(h.spawns.every(spawn => !spawn.stopped))
+    return
+  }
   await rules.tick()
   assert.equal(h.spawns[0]!.stopped, true)
   assert.ok(h.spawns.slice(1).every(spawn => !spawn.stopped))
