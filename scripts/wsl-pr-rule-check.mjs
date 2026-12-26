@@ -4,7 +4,7 @@
 // WSL project: refused while Linux gh is not signed in, started by Start PR review, in a worktree of the default branch no CLI
 // has seen before. Copilot then asks whether to trust that folder, and the prompt reaches the model after a person says
 // yes. With --trusted, the project's worktrees folder is trusted beforehand, and the prompt must arrive with no key press.
-// It does not prove that a real model posts a review: that needs Linux gh and Copilot signed in.
+// The pretend GitHub then returns a submitted review with this launch's marker. No real review is posted.
 import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
@@ -73,6 +73,12 @@ function fixture() {
         const file = base + '/pulls.json'
         return console.log(JSON.stringify([fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : []]))
       }
+      if (path === 'repos/owner/repo/pulls/1/reviews?per_page=100' && args.includes('--paginate') && args.includes('--slurp')) {
+        const marker = fs.readFileSync(base + '/review', 'utf8')
+        return console.log(JSON.stringify([[{ state: 'COMMENTED', user: { id: 8 }, submitted_at: new Date().toISOString(),
+          pull_request_url: 'https://api.github.com/repos/owner/repo/pulls/1', commit_id: main,
+          body: 'Review complete with findings\nCheck the test fixture.\n<!-- ' + marker + ' -->' }]]))
+      }
       if (!Object.hasOwn(data, path)) process.exit(1)
       console.log(JSON.stringify(data[path]))
     }
@@ -92,6 +98,12 @@ function fixture() {
     return fs.renameSync(base + '/next.json', base + '/pulls.json')
   }
   if (action === 'gh') return fs.unlinkSync(base + '/refuse-preflight')
+  if (action === 'review') {
+    const prompt = running().flatMap(p => p.args).find(arg => arg.startsWith('--interactive='))
+    const marker = prompt?.match(/desktop-review:[0-9a-f]{32}/)?.[0]
+    if (!marker) throw Error('Missing rule review marker')
+    return fs.writeFileSync(base + '/review', marker)
+  }
   if (action === 'processes') return process.stdout.write(JSON.stringify(running()))
   if (action === 'worktrees') return process.stdout.write(git('worktree', 'list', '--porcelain'))
   if (action === 'cleanup') {
@@ -276,10 +288,16 @@ if (!process.versions.electron) {
     console.log('Folder trust question shown: ' + asks.test(first) + '; permission question shown; tab status: ' + live.status + ', activity: ' + live.activity)
     console.log('Slots in use: ' + (await automation()).rules[0].capacity.active)
     assert.equal((await automation()).rules[0].capacity.active, 1, 'a review that waits for a permission keeps its slot')
+    // Make the simulated result available before the final idle transition, as a real post would be.
+    linux('review', temporary)
     await ipc('writeTab', tab.id, '\r')
     await until(async () => (await automation()).rules[0].capacity.active === 0, 'the finished review to free its slot', 60_000)
     await capture('4-finished')
     console.log('Verified: the slot was held while it waited and freed when the review finished')
+    win.hide()
+    await until(async () => !(await ipc('getState')).tabs.some(t => t.id === tab.id), 'the verified idle review to close', 60_000)
+    assert.ok(linux('worktrees', temporary).includes(folder))
+    console.log('Verified: the submitted review closed its original tab and kept the worktree')
     app.quit()
   }
   void run().catch(async error => {

@@ -28,6 +28,12 @@ interface Observation {
   worked: boolean
   eligible: boolean
   next: number
+  sawOpen: boolean
+}
+export interface CompletedDelivery {
+  closedAt: number
+  sawOpen: boolean
+  verify(current: () => boolean): Promise<boolean>
 }
 const POLL_INTERVAL = 120_000
 const READ_TIMEOUT = 12_000
@@ -36,7 +42,7 @@ const positive = (value: unknown): value is number => Number.isSafeInteger(value
 const key = (project: string, path: string) => JSON.stringify([project, path])
 
 /** A missing assignment, a redirected issue or a PR is never evidence that this issue closed. */
-async function closure(host: AutomationHost, worker: Worker, current: () => boolean): Promise<DeliveryOutcome | undefined> {
+async function closure(host: AutomationHost, worker: Worker, current: () => boolean) {
   const { project, repository, issue, owner, viewer } = worker
   const source = await host.source?.(project, repository, owner ?? undefined, false)
   if (!current() || source?.owner !== (owner ?? undefined)) return
@@ -45,14 +51,14 @@ async function closure(host: AutomationHost, worker: Worker, current: () => bool
   const sameViewer = async () => (await api('user') as {id?: unknown} | null)?.id === viewer
   if (!owner && (!await sameViewer() || !current())) return
   const result = await api(`repos/${repository}/issues/${issue}`) as Record<string, unknown> | null
-  if (!current() || !result || result.number !== issue || 'pull_request' in result || result.state !== 'closed'
-    || typeof result.repository_url !== 'string' || result.repository_url.toLowerCase() !== 'https://api.github.com/repos/' + repository
-    || typeof result.closed_at !== 'string' || !Number.isFinite(Date.parse(result.closed_at))) return
+  if (!current() || !result || result.number !== issue || 'pull_request' in result
+    || typeof result.repository_url !== 'string' || result.repository_url.toLowerCase() !== 'https://api.github.com/repos/' + repository) return
+  if (result.state === 'open') return 'open'
+  if (result.state !== 'closed' || typeof result.closed_at !== 'string' || !Number.isFinite(Date.parse(result.closed_at))) return
   if (!owner && !await sameViewer()) return
-  switch (result.state_reason) {
-    case 'completed': case 'not_planned': case 'duplicate': return result.state_reason
-    case null: return 'closed'
-  }
+  const reason = result.state_reason
+  if (reason === 'completed' || reason === 'not_planned' || reason === 'duplicate' || reason === null)
+    return { outcome: (reason ?? 'closed') as DeliveryOutcome, closedAt: Date.parse(result.closed_at) }
 }
 
 /**
@@ -137,7 +143,7 @@ export class IssueDeliveryWorkers {
     }
     if (event === 'poll' && previous && previous.conversation === conversation && previous.eligible === eligible) return previous
     const next = eligible && !previous?.eligible ? 0 : previous?.next ?? 0
-    const observation = { worker, conversation, worked, eligible, next }
+    const observation = { worker, conversation, worked, eligible, next, sawOpen: eligible && !!previous?.eligible && previous.sawOpen }
     this.observations.set(session, observation)
     return observation
   }
@@ -163,16 +169,25 @@ export class IssueDeliveryWorkers {
       let expired = false
       const valid = () => !expired && allowed(worker.project) && !worker.outcome && this.observations.get(session) === observation
       try {
-        const outcome = await Promise.race([closure(this.host, worker, valid), new Promise<undefined>(resolve => {
+        const result = await Promise.race([closure(this.host, worker, valid), new Promise<undefined>(resolve => {
           timer = setTimeout(() => { expired = true; resolve(undefined) }, READ_TIMEOUT)
         })])
-        if (!outcome || !valid()) return
+        if (!result || !valid()) return
+        if (result === 'open') { observation.sawOpen = true; return }
+        const { outcome, closedAt } = result
         const current = live().find(item => item.tab.id === tab.id && item.session === session)
         if (!current || this.note(current.tab, session, 'poll') !== observation) return
         // No await between the final checks and publication. A failed write must leave the slot occupied.
         if (this.db.prepare('UPDATE issue_workers SET outcome=? WHERE id=? AND outcome IS NULL').run(outcome, worker.id).changes !== 1) return
         worker.outcome = outcome
         this.host.changed()
+        if (outcome === 'completed') this.host.deliveryCompleted?.(current, {
+          closedAt, sawOpen: !!observation.sawOpen,
+          verify: async stillCurrent => {
+            const fresh = await closure(this.host, worker, stillCurrent)
+            return !!fresh && fresh !== 'open' && fresh.outcome === 'completed' && fresh.closedAt === closedAt
+          },
+        })
       } catch { /* Missing access, a sleeping distribution or a failed save affects this delivery alone. */ }
       finally { clearTimeout(timer) }
     }))
