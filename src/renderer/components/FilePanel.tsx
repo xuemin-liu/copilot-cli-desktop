@@ -58,6 +58,9 @@ interface Props { quoteTarget?: FileQuote['target'] | null; profileId: string; t
 export interface FileTabReadDeps {
   fileLocation: string
   force: boolean
+  poll?: boolean
+  reading?: { current: boolean }
+  wslVisible?: () => boolean
   request: { current: number }
   retryRead: { current: ReturnType<typeof setTimeout> | undefined }
   lastReadLocation: { current: string | null }
@@ -69,7 +72,10 @@ export interface FileTabReadDeps {
 }
 
 export async function runFileTabRead(deps: FileTabReadDeps, reload = deps.force): Promise<void> {
+  if (deps.poll && (deps.reading?.current || deps.retryRead.current !== undefined)) return
   clearTimeout(deps.retryRead.current)
+  deps.retryRead.current = undefined
+  if (deps.reading) deps.reading.current = true
   const current = ++deps.request.current
   try {
     const result = await deps.fileRead(deps.force || deps.lastReadLocation.current !== deps.fileLocation ? null : deps.shown.current, reload)
@@ -81,7 +87,12 @@ export async function runFileTabRead(deps: FileTabReadDeps, reload = deps.force)
       return
     }
     if (result.status === 'busy') {
-      deps.retryRead.current = setTimeout(() => { if (current === deps.request.current) void runFileTabRead(deps, false) }, 250)
+      if (deps.wslVisible) deps.setFailure('Waiting for the email preview.')
+      deps.retryRead.current = setTimeout(() => {
+        if (current !== deps.request.current) return
+        deps.retryRead.current = undefined
+        if (!deps.wslVisible || deps.wslVisible()) void runFileTabRead(deps, false)
+      }, 250)
       return
     }
     deps.lastReadLocation.current = deps.fileLocation
@@ -90,6 +101,19 @@ export async function runFileTabRead(deps: FileTabReadDeps, reload = deps.force)
     deps.setFailure(null)
   } catch (error) {
     if (current === deps.request.current) deps.setFailure(errorMessage(error))
+  } finally {
+    if (deps.reading && current === deps.request.current) deps.reading.current = false
+  }
+}
+
+/** The active File tab may be docked, in a session document, or in its own window. */
+export function watchWslPreview(page: Pick<Document, 'hidden' | 'addEventListener' | 'removeEventListener'>, check: () => void): () => void {
+  const tick = () => { if (!page.hidden) check() }
+  const timer = setInterval(tick, 2_000)
+  page.addEventListener('visibilitychange', tick)
+  return () => {
+    clearInterval(timer)
+    page.removeEventListener('visibilitychange', tick)
   }
 }
 
@@ -106,6 +130,7 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
   const [query, setQuery] = useState('')
   const [match, setMatch] = useState({ index: 0, count: 0 })
   const request = useRef(0)
+  const reading = useRef(false)
   const retryRead = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const shown = useRef<string | null>(null)
   const body = useRef<HTMLDivElement>(null)
@@ -126,16 +151,20 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
   const pdfView = useRef<PdfHandle | null>(null)
   const jumped = useRef(0)
   const fileLocation = JSON.stringify([tab.file?.root, tab.file?.path])
+  const wsl = tab.file?.root.startsWith('wsl:') === true
   const lastReadLocation = useRef<string | null>(null)
 
-  const load = useCallback((force: boolean): Promise<void> => runFileTabRead({
+  const load = useCallback((force: boolean, poll = false): Promise<void> => runFileTabRead({
     fileLocation,
     force,
+    poll,
+    reading,
+    ...(wsl ? { wslVisible: () => !document.hidden } : {}),
     request,
     retryRead,
     lastReadLocation,
     shown,
-    fileRead: (known, reload) => window.copilotDesktop.fileRead(profileId, tab.id, known, reload),
+    fileRead: (known, reload) => window.copilotDesktop.fileRead(profileId, tab.id, known, reload, poll),
     onCopyableChange: copyable => setView(current => current?.status === 'ok' && current.copyable !== copyable
       ? { ...current, copyable } : current),
     onResult: result => {
@@ -143,25 +172,35 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
       else { pdfBytes.current = null; setView(result) }
     },
     setFailure,
-  }), [profileId, tab.id, fileLocation])
+  }), [profileId, tab.id, fileLocation, wsl])
 
   // Read when shown, and again every time the tab is shown: nothing watches the file while it is hidden.
   useEffect(() => {
     if (!active) return
-    void load(false)
+    if (!wsl || !document.hidden) void load(false)
+    const cancel = () => {
+      request.current++
+      reading.current = false
+      clearTimeout(retryRead.current)
+      retryRead.current = undefined
+    }
+    if (wsl) {
+      const stop = watchWslPreview(document, () => { void load(false, true) })
+      return () => { cancel(); stop() }
+    }
     setWatching(profileId, tab.id, true)
     // Told to read again: also ask to be watched again. A change of Settings > File links can have stopped the watch of
     // this tab while it stayed on screen; the main process watches only a file it allows, and the same path is kept as is.
     const stop = window.copilotDesktop.onFileChanged(id => { if (id === tab.id) { void load(false); setWatching(profileId, tab.id, true) } })
     return () => {
-      request.current++
-      clearTimeout(retryRead.current)
+      cancel()
       stop()
       setWatching(profileId, tab.id, false)
     }
-  }, [active, load, profileId, tab.id])
+  }, [active, load, profileId, tab.id, wsl])
 
-  const file = view?.status === 'ok' ? view : null
+  const file = view?.status === 'ok' && (!wsl || lastReadLocation.current === fileLocation) ? view : null
+  const stale = wsl && !!failure && !!file
   const email = file?.kind === 'eml' ? file : null
   const text = file && 'text' in file ? file : null
   // Markdown, CSV and notebooks have a rendered view and their text as the Source view.
@@ -243,8 +282,7 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
     }).join('') + '</div>' + note
   }, [text, showCode, viewer, target])
   const sourceMarkup = useMemo(() => ({ __html: codeHtml }), [codeHtml])
-  const wsl = tab.file?.root.startsWith('wsl:')
-  const quotable = !wsl && active && quoteTarget !== undefined && showCode && (text?.kind === 'text' || text?.kind === 'markdown')
+  const quotable = active && quoteTarget !== undefined && showCode && (text?.kind === 'text' || text?.kind === 'markdown')
     && lastReadLocation.current === fileLocation && !failure
   const [selected, setSelected] = useState(false)
   const [quoting, setQuoting] = useState(false)
@@ -272,7 +310,8 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
     if (!quotable || quoting || !text || !tab.file) return
     const selection = sourceSelection(body.current)
     if (!selection || !hasSelection.current) return setNotice('Select the text again.')
-    if (!quoteTarget) return setNotice('Select a local session in this window, then select the text again.')
+    if (!quoteTarget) return setNotice(wsl ? 'Select a running session in this Linux checkout, then select the text again.'
+      : 'Select a local session in this window, then select the text again.')
     const excerpt = selectedSource(sourceLines(text.text), selection)
     if (!excerpt || excerpt.length > 11_000) return setNotice('Select between 1 and 11,000 characters.')
     setQuoting(true)
@@ -327,7 +366,7 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
       const show = (dataUrl: string | null): void => {
         if (!image.isConnected) return
         if (dataUrl) image.src = dataUrl
-        else replace('picture not found')
+        else replace(wsl ? 'use a local raster image up to 2 MiB without links' : 'picture not found')
       }
       const waiting = wanted.get(href)
       if (waiting) waiting.push(show)
@@ -348,7 +387,7 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
     }
     for (let reader = 0; reader < MARKDOWN_PICTURE_READS; reader++) next()
     return () => { current = false }
-  }, [markdownHtml, profileId, tab.id, fileLocation])
+  }, [markdownHtml, profileId, tab.id, fileLocation, wsl])
 
   // Scroll once for each click. A refresh after an edit keeps the mark but leaves the view where it is.
   useEffect(() => {
@@ -409,7 +448,7 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
   const command = (name: 'reveal' | 'open' | 'copy-path' | 'copy-file'): void => {
     const id = ++commandId.current
     setNotice(null)
-    void window.copilotDesktop.fileCommand(profileId, tab.id, name, name === 'copy-file' ? file?.revision : undefined).then(() => {
+    void window.copilotDesktop.fileCommand(profileId, tab.id, name, name === 'copy-file' || wsl ? file?.revision : undefined).then(() => {
       if (id !== commandId.current) return
       if (name === 'copy-path') setNotice('Path copied')
       if (name === 'copy-file') setNotice('File copied')
@@ -445,6 +484,13 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
 
   const path = tab.file?.path ?? tab.title
   const emailProblem = email && !email.email ? 'This email could not be read. Showing its source.' : null
+  const viewerActions = file && <>
+    <button type="button" disabled={stale || !!file.windowsPathError} title={file.windowsPathError}
+      onClick={() => command('reveal')}>{wsl ? 'Reveal in Explorer' : 'Reveal in folder'}</button>
+    {file.openable && <button type="button" disabled={stale} onClick={() => command('open')}>Open with default app</button>}
+  </>
+  const problem = stale ? `This preview may be out of date. ${failure} Choose Reload to check again.` : failure
+  const message = problem ?? notice ?? renderProblem ?? emailProblem ?? file?.windowsPathError
   return <div className="file-panel" onKeyDown={onKeyDown}>
     <div className="file-panel-header">
       <div className="file-panel-title" title={file?.path ?? path}>
@@ -469,8 +515,7 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
         {file && <button type="button" disabled={!!copyDisabled} title={copyDisabled ?? (wsl ? 'Copy a reference to this WSL file. Pasting may start the distribution.' : 'Copy this file for pasting into another app')}
           aria-description={copyDisabled ?? undefined}
           onMouseDown={event => event.preventDefault()} onClick={() => command('copy-file')}>Copy file</button>}
-        {!wsl && file && <button type="button" onClick={() => command('reveal')}>Reveal in folder</button>}
-        {file?.openable && <button type="button" onClick={() => command('open')}>Open with default app</button>}
+        {viewerActions}
       </div>
     </div>
     {finding && findable && <div className="file-find" role="search">
@@ -481,25 +526,25 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
       <button type="button" aria-label="Next match" title="Next (Enter)" disabled={!match.count} onClick={() => step(1)}>↓</button>
       <button type="button" aria-label="Close find" onClick={() => setFinding(false)}>×</button>
     </div>}
-    {(notice || failure || renderProblem || emailProblem) && <div className="file-panel-notice" role="status">{failure ?? notice ?? renderProblem ?? emailProblem}</div>}
+    {message && <div className="file-panel-notice" role="status">{message}</div>}
     {view === null && !failure && <div className="file-panel-status" role="status">Opening…</div>}
     {view && view.status !== 'ok' && <div className="file-panel-status" role="status">
-      <p>{GONE[view.status]}</p><p className="file-panel-path">{path}</p>
+      <p>{wsl && view.status === 'missing' ? 'This file was moved, deleted or is no longer accessible.' : GONE[view.status]}</p><p className="file-panel-path">{path}</p>
       <div><button type="button" onClick={() => { void load(true) }}>Try again</button><button type="button" onClick={onClose}>Close tab</button></div>
     </div>}
     {file?.kind === 'other' && <div className="file-card">
       <strong>{file.name}</strong>
       <dl><dt>Size</dt><dd>{formatFileSize(file.size)}</dd><dt>Changed</dt><dd>{new Date(file.mtimeMs).toLocaleString()}</dd></dl>
-      <p>{CARD_REASON[file.reason]}</p>
-      <div>{!wsl && <button type="button" onClick={() => command('reveal')}>Reveal in folder</button>}
-        {file.openable && <button type="button" onClick={() => command('open')}>Open with default app</button>}</div>
+      <p>{wsl && file.reason === 'too-large'
+        ? 'WSL previews are limited to 2 MiB. Copy file and supported default apps accept up to 50 MiB. Use Explorer for larger files or Copy path to work in Linux.'
+        : CARD_REASON[file.reason]}</p>
+      <div>{viewerActions}</div>
     </div>}
     {binary && office === null && <div className="file-panel-status" role="status">Opening…</div>}
     {binary && office && 'problem' in office && <div className="file-card">
       <strong>{binary.name}</strong>
       <p>{OFFICE_PROBLEM[office.problem]}</p>
-      <div>{!wsl && <button type="button" onClick={() => command('reveal')}>Reveal in folder</button>}
-        {binary.openable && <button type="button" onClick={() => command('open')}>Open with default app</button>}</div>
+      <div>{viewerActions}</div>
     </div>}
     {sheets && sheets.length > 1 && <div className="file-sheet-tabs" role="tablist" aria-label="Sheets">
       {sheets.map((entry, index) => <button type="button" role="tab" key={index} aria-selected={index === sheet} onClick={() => setSheet(index)}>{entry.name}</button>)}
@@ -510,8 +555,7 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
     {pdf && pdfProblem && <div className="file-card">
       <strong>{pdf.name}</strong>
       <p>{PDF_PROBLEM[pdfProblem]}</p>
-      <div>{!wsl && <button type="button" onClick={() => command('reveal')}>Reveal in folder</button>}
-        {pdf.openable && <button type="button" onClick={() => command('open')}>Open with default app</button>}</div>
+      <div>{viewerActions}</div>
     </div>}
     {pdf && <div className="file-pdf" hidden={pdfProblem !== null}>
       <div className="file-pdf-pages" ref={pdfBox} tabIndex={0} role="region" aria-label={`Pages of ${tab.title}`} />
@@ -522,7 +566,7 @@ export function FilePanel({ quoteTarget, profileId, tab, active, onClose, onBack
     {text && rendered && (markdownHtml === null
       ? <div className="file-panel-status" role="status">Opening…</div>
       : <div key={fileLocation} className={`file-markdown${text.kind === 'csv' ? ' file-table-view' : text.kind === 'notebook' ? ' file-notebook' : ''}`} tabIndex={0} ref={body} onClick={onLink} onAuxClick={onLink} dangerouslySetInnerHTML={{ __html: markdownHtml }} />)}
-    {emailPreview && <FileEmail email={emailPreview} viewer={viewer} openAttachment={openAttachment} />}
+    {emailPreview && <FileEmail email={emailPreview} viewer={viewer} disabled={stale} openAttachment={openAttachment} />}
     {showCode && <div className={`file-code${wrap ? ' file-code-wrap' : ''}`} tabIndex={0} ref={body} role="region" aria-label={`Contents of ${tab.title}`}
       onKeyDown={event => {
         if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'a') {

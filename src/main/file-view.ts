@@ -22,7 +22,12 @@ interface FileFacts {
   openable: boolean
   /** Set only by the host File tab after checking workspace membership. */
   copyable?: boolean
+  /** Why this Linux path cannot be shown in Explorer. No share access is needed to check its name. */
+  windowsPathError?: string
 }
+/** The in-memory Linux helper has no parser worker on disk. Only Desktop may unpack the message. */
+export type FileEmailBytes = FileFacts & { status: 'email-bytes'; bytes: Uint8Array }
+export const WSL_PREVIEW_LIMIT = 2 * 1024 * 1024
 export type FileViewResult =
   /** Text kinds. A CSV is shown as a table and a notebook rendered, each with its text as the Source view. */
   | (FileFacts & { status: 'ok'; kind: 'text' | 'markdown' | 'csv' | 'notebook'; text: string; language: string | null })
@@ -32,7 +37,7 @@ export type FileViewResult =
   /** The whole document. The panel hands these bytes to the PDF viewer, which parses them in a worker. */
   | (FileFacts & { status: 'ok'; kind: 'pdf'; bytes: Uint8Array })
   | (FileFacts & { status: 'ok'; kind: 'image'; dataUrl: string })
-  | (FileFacts & { status: 'ok'; kind: 'other'; reason: FileCardReason })
+  | (FileFacts & { status: 'ok'; kind: 'other'; reason: FileCardReason; viewer?: Exclude<FileViewKind, 'other'> })
   /** The file is the same as the copy the tab already shows. */
   | { status: 'unchanged'; copyable?: boolean }
   /** A bounded email parser queue is full. Retry without caching this result. */
@@ -62,6 +67,22 @@ const IMAGE_TYPES: Record<string, string> = {
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp',
   ico: 'image/x-icon', svg: 'image/svg+xml', avif: 'image/avif',
 }
+
+/** Embedded WSL assets and Windows launches require a supported raster name and matching bytes. */
+export function matchesRasterHeader(name: string, head: Uint8Array): boolean {
+  const header = Buffer.from(head.subarray(0, 12)).toString('latin1')
+  switch (IMAGE_TYPES[extensionOf(name)]) {
+    case 'image/png': return header.startsWith('\x89PNG\r\n\x1a\n')
+    case 'image/jpeg': return header.startsWith('\xff\xd8\xff')
+    case 'image/gif': return /^GIF8[79]a/.test(header)
+    case 'image/webp': return header.startsWith('RIFF') && header.slice(8) === 'WEBP'
+    case 'image/bmp': return header.startsWith('BM')
+    case 'image/x-icon': return header.startsWith('\0\0\x01\0')
+    case 'image/avif': return /^ftypavi[fs]$/.test(header.slice(4))
+    default: return false
+  }
+}
+
 /** Extension to highlight.js language name. An extension that is absent is still shown as plain text when it is text. */
 const LANGUAGES: Record<string, string> = {
   ts: 'typescript', tsx: 'typescript', mts: 'typescript', cts: 'typescript', js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript',
@@ -123,7 +144,7 @@ export function classifyFile(name: string, head: Uint8Array): { kind: FileViewKi
   // What the bytes say comes before what the name says: a PNG called .txt is a picture, a PDF called .png is a PDF.
   const signed = png ? 'image/png' : jpeg ? 'image/jpeg' : gif ? 'image/gif' : null
   if (!signed && isPdfHeader(head, extension === 'pdf')) return { kind: 'pdf', language: null, mime: 'application/pdf' }
-  const mime = signed ?? IMAGE_TYPES[extension] ?? null
+  const mime = signed ?? (Object.hasOwn(IMAGE_TYPES, extension) ? IMAGE_TYPES[extension]! : null)
   const text = textEncoding(head) !== null
   // SVG is text; show it as an image only when it really looks like one.
   if (mime === 'image/svg+xml') return text ? { kind: 'image', language: 'xml', mime } : { kind: 'other', language: null, mime: null, reason: 'binary' }
@@ -298,7 +319,9 @@ function openableNames(file: Pick<OpenedFile, 'absolute' | 'resolvedName'>): boo
 }
 
 /** Read a file for its tab. `known` is the copy the tab already shows: an unchanged file is not read again. */
-export async function readFileView(root: string, relative: string, known?: string | null, hooks?: OpenHooks, remoteLimit?: number): Promise<FileViewResult> {
+export function readFileView(root: string, relative: string, known?: string | null, hooks?: OpenHooks): Promise<FileViewResult>
+export function readFileView(root: string, relative: string, known: string | null, hooks: OpenHooks | undefined, remoteLimit: number): Promise<FileViewResult | FileEmailBytes>
+export async function readFileView(root: string, relative: string, known?: string | null, hooks?: OpenHooks, remoteLimit?: number): Promise<FileViewResult | FileEmailBytes> {
   const opened = await openInRoot(root, relative, hooks)
   if (!opened.ok) return { status: opened.reason }
   const file = opened.file
@@ -314,22 +337,46 @@ export async function readFileView(root: string, relative: string, known?: strin
     // only ever revealed.
     const facts: FileFacts = { path: file.absolute, name, size: file.size, mtimeMs: file.mtimeMs, revision, openable: type.kind !== 'other' && allowed }
     if (type.kind === 'other') return { ...facts, status: 'ok', kind: 'other', reason: type.reason ?? 'unsupported' }
-    // The WSL helper runs from memory with a bounded pipe and has no email worker on disk.
-    if (remoteLimit !== undefined && type.kind === 'eml') return { ...facts, status: 'ok', kind: 'other', reason: 'unsupported' }
     const limit = Math.min(LIMITS[type.kind], remoteLimit ?? Infinity)
-    if (file.size > limit) return { ...facts, status: 'ok', kind: 'other', reason: 'too-large' }
+    if (remoteLimit !== undefined && type.kind === 'image' && Object.hasOwn(IMAGE_TYPES, extensionOf(name))
+      && type.mime !== 'image/svg+xml' && !matchesRasterHeader(name, head)) {
+      return { ...facts, status: 'ok', kind: 'other', reason: 'unsupported', openable: false }
+    }
+    // Windows needs the detected type even if the preview itself cannot fit through the WSL channel.
+    const viewer = type.kind
+    const oversized = (): FileViewResult => ({ ...facts, status: 'ok', kind: 'other', reason: 'too-large',
+      ...(remoteLimit !== undefined ? { viewer } : {}) })
+    if (file.size > limit) return oversized()
     const bytes = head.length < SNIFF_BYTES ? head : await readOpened(file, limit)
-    if (bytes.length > limit) return { ...facts, status: 'ok', kind: 'other', reason: 'too-large' }
+    if (bytes.length > limit) return oversized()
     if (type.kind === 'eml') {
-      const result = await parseEmail(bytes)
-      if (result === 'busy') return { status: 'busy' }
-      return { ...facts, status: 'ok', kind: 'eml', text: decodeText(bytes), language: null,
-        email: result && 'preview' in result ? result.preview : null, digest: emailDigest(bytes) }
+      if (remoteLimit !== undefined) return { ...facts, status: 'email-bytes', bytes }
+      return await previewEmail(facts, bytes)
     }
     if (type.kind === 'pdf' || type.kind === 'docx' || type.kind === 'xlsx') return { ...facts, status: 'ok', kind: type.kind, bytes }
     if (type.kind === 'image') return { ...facts, status: 'ok', kind: 'image', dataUrl: `data:${type.mime};base64,${Buffer.from(bytes).toString('base64')}` }
     return { ...facts, status: 'ok', kind: type.kind, text: decodeText(bytes), language: type.language }
   } catch { return { status: 'missing' } } finally { await file.handle.close().catch(() => undefined) }
+}
+
+async function previewEmail(facts: FileFacts, bytes: Uint8Array): Promise<FileViewResult> {
+  const result = await parseEmail(bytes)
+  if (result === 'busy') return { status: 'busy' }
+  return { ...facts, status: 'ok', kind: 'eml', text: decodeText(bytes), language: null,
+    email: result && 'preview' in result ? result.preview : null, digest: emailDigest(bytes) }
+}
+
+export function checkedWslEmail(relative: string, raw: FileEmailBytes): Uint8Array {
+  const { bytes, size } = raw
+  if (!(bytes instanceof Uint8Array) || bytes.length !== size || size > WSL_PREVIEW_LIMIT
+    || extensionOf(hostPath.posix.basename(relative)) !== 'eml'
+    || classifyFile(relative, bytes.subarray(0, SNIFF_BYTES)).kind !== 'eml') throw new Error('Reload the email and try again.')
+  return bytes
+}
+
+export function previewWslEmail(relative: string, raw: FileEmailBytes): Promise<FileViewResult> {
+  const { bytes, status, ...facts } = raw
+  return previewEmail(facts, checkedWslEmail(relative, raw))
 }
 
 /** Reparse the same bounded bytes that produced the displayed attachment list. */
@@ -343,7 +390,12 @@ export async function readEmailAttachment(root: string, relative: string, digest
     if (file.size > FILE_EMAIL_LIMIT || extensionOf(hostPath.basename(file.absolute)) !== 'eml') return null
     bytes = await readOpened(file, FILE_EMAIL_LIMIT)
   } finally { await file.handle.close().catch(() => undefined) }
-  if (bytes.length > FILE_EMAIL_LIMIT || emailDigest(bytes) !== digest || classifyFile(file.absolute, bytes.subarray(0, SNIFF_BYTES)).kind !== 'eml') return null
+  return emailAttachmentFromBytes(file.absolute, bytes, digest, index)
+}
+
+export async function emailAttachmentFromBytes(name: string, bytes: Uint8Array, digest: string, index: number): Promise<OpenableEmailAttachment | null> {
+  if (!Number.isSafeInteger(index) || index < 0 || bytes.length > FILE_EMAIL_LIMIT || emailDigest(bytes) !== digest
+    || classifyFile(name, bytes.subarray(0, SNIFF_BYTES)).kind !== 'eml') return null
   const result = await parseEmail(bytes, index)
   return result && result !== 'busy' && 'attachment' in result && canOpenWithDefaultApp(`attachment.${result.attachment.extension}`) ? result.attachment : null
 }
@@ -363,24 +415,38 @@ export async function fileOpenable(root: string, relative: string): Promise<stri
  * A picture a Markdown file refers to, as a `data:` URL. `href` is relative to the Markdown file and must stay inside the
  * same root. Only raster and SVG images are served; null for anything else, including a web address.
  */
-export async function readFileAsset(root: string, relative: string, href: string): Promise<string | null> {
+export function fileAssetPath(relative: string, href: string, linux = false): string | null {
   if (typeof href !== 'string' || href.length === 0 || href.length > 2_048 || /^[a-z][a-z\d+.-]*:/i.test(href) || href.startsWith('//')) return null
   let decoded: string
   try { decoded = decodeURIComponent(href.split(/[?#]/)[0]!) } catch { return null }
+  if (linux && (decoded.includes('\\') || /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(decoded))) return null
   const base = normalizeRelativePath(relative)
   if (!base || !decoded) return null
   const folder = base.includes('/') ? base.slice(0, base.lastIndexOf('/')) : ''
   // A leading slash means "from the root", as on a repository page.
   const joined = hostPath.posix.normalize(decoded.startsWith('/') ? decoded.slice(1) : hostPath.posix.join(folder, decoded.replaceAll('\\', '/')))
-  const target = normalizeRelativePath(joined)
+  return normalizeRelativePath(joined)
+}
+
+export async function readFileAsset(root: string, relative: string, href: string): Promise<string | null> {
+  const target = fileAssetPath(relative, href)
   if (!target) return null
+  return readAssetImage(root, target)
+}
+
+export async function readAssetImage(root: string, target: string, guestEntry?: { dev: bigint; ino: bigint }): Promise<string | null> {
   const opened = await openInRoot(root, target)
   if (!opened.ok) return null
   try {
-    if (opened.file.size > FILE_ASSET_LIMIT) return null
-    const bytes = await readOpened(opened.file, FILE_ASSET_LIMIT)
+    const limit = guestEntry ? WSL_PREVIEW_LIMIT : FILE_ASSET_LIMIT
+    if (opened.file.size > limit) return null
+    if (guestEntry) {
+      const info = await opened.file.handle.stat({ bigint: true })
+      if (info.dev !== guestEntry.dev || info.ino !== guestEntry.ino) return null
+    }
+    const bytes = await readOpened(opened.file, limit)
     const type = classifyFile(hostPath.basename(opened.file.absolute), bytes.subarray(0, SNIFF_BYTES))
-    if (type.kind !== 'image' || !type.mime || bytes.length > FILE_ASSET_LIMIT) return null
+    if (type.kind !== 'image' || !type.mime || bytes.length > limit || (guestEntry && !matchesRasterHeader(target, bytes))) return null
     return `data:${type.mime};base64,${Buffer.from(bytes).toString('base64')}`
   } catch { return null } finally { await opened.file.handle.close().catch(() => undefined) }
 }

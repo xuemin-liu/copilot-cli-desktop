@@ -14,8 +14,10 @@ import { dirname, join } from 'node:path'
 import { copilotSessionRoot } from './session-fork.js'
 import { readUsagePage } from './wsl-usage.js'
 import { linuxQuota } from './wsl-linux-quota.js'
-import { readFileView } from './file-view.js'
-import { proveWslFile } from './wsl-file-copy.js'
+import { readFileView, WSL_PREVIEW_LIMIT } from './file-view.js'
+import { readQuoteSource } from './file-quote.js'
+import { readWslAsset } from './wsl-file-view.js'
+import { proveWslFile, wslRevealSize } from './wsl-file-copy.js'
 import { listWorkspaceFolder, workspaceFolderEntry } from './workspace-folder.js'
 import { discoverRepos } from './git-discovery.js'
 import { registerGitIpc } from './git-ipc.js'
@@ -367,7 +369,9 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     } else if (channel !== 'close' && channel !== 'cancel') await verifyRoot()
     return invoke()
   }
-  await verifyRoot()
+  if (request.op === 'read' || request.op === 'file-worktree') {
+    try { await verifyRoot() } catch { return request.op === 'read' ? { status: 'root-missing' } : [] }
+  } else await verifyRoot()
   switch (request.op) {
     case 'session-title': {
       const title = await linuxSessionTitle(root, request.source).catch(() => { throw new Error('Could not verify Linux session history.') })
@@ -473,7 +477,16 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     case 'worktrees': return linuxWorktrees(root, request.path)
     case 'discovery': return discoveries.run(root, request)
     case 'list': return listWorkspaceFolder(root, request.path)
-    case 'file-proof': return proveWslFile(root, request.path, request.revision)
+    case 'file-worktree': {
+      // This worker belongs to the checkout. Its parent workspace worker may have gone idle.
+      const project = request.workspace
+      if (!validLinuxRoot(project) || await realpath(project).catch(() => null) !== project) return []
+      return linuxWorktrees(project, root)
+    }
+    case 'file-asset': return readWslAsset(root, request.path, request.href)
+    case 'quote-source': return readQuoteSource(root, request.path, request.revision)
+    case 'file-proof': return proveWslFile(root, request.path, request.revision, request.forOpen)
+    case 'reveal-size': return wslRevealSize(root, request.path, request.revision)
     case 'open': {
       const file = await workspaceFolderEntry(root, request.path, 'file')
       return file.ok ? { ok: true, path: file.canonical } : file
@@ -481,8 +494,8 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     case 'read': {
       const entry = await workspaceFolderEntry(root, request.path, 'file')
       if (!entry.ok) return { status: entry.reason === 'outside-workspace' ? 'outside' : 'missing' }
-      const result = await readFileView(root, entry.canonical, request.known, undefined, 2 * 1024 * 1024)
-      if (result.status !== 'ok') return result
+      const result = await readFileView(root, entry.canonical, request.known, undefined, WSL_PREVIEW_LIMIT)
+      if (result.status !== 'ok' && result.status !== 'email-bytes') return result
       return { ...result, openable: false, ...('bytes' in result ? { bytes: Buffer.from(result.bytes).toString('base64') } : {}) }
     }
     default: throw new Error('Unknown WSL operation.')

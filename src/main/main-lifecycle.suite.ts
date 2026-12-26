@@ -156,7 +156,7 @@ interface Harness {
   createMain(): Promise<DesktopState>
   /** `worktree`: the tab runs in that Linux worktree, as one Linux has just confirmed. */
   createWslCopilot(profileId: string, intent?: WslReviewIntent, worktree?: { path: string; name: string; branch: string | null }, browserProfileId?: string): Promise<string>
-  createWslCli(profileId: string, cli: SessionCli): Promise<string>
+  createWslCli(profileId: string, cli: SessionCli, intent?: WslReviewIntent, worktree?: { path: string; name: string; branch: string | null }): Promise<string>
   connectWslMeeting(tabId: string, policy?: 'read-only' | 'delivery' | 'review'): import('./wsl-meeting.js').WslMeeting
   startInvitationHost(tabId: string, reserved: number): string
   mockChatReviewers(): { root: string; op: string; turn?: import('./wsl-protocol.js').LinuxReviewTurn; code?: { head: string } }[]
@@ -171,7 +171,7 @@ interface Harness {
   wslAttachmentDraft(id: string): { empty: boolean; confirmRecipient: boolean }
   /** Answers in place of a Linux worker and the WSL folder picker, which no test machine is asked to have. `root` is
    * set when the request went through a session's connection rooted in a worktree. */
-  stubWsl(call: (profileId: string, request: { op: string; path?: string }, root?: string) => unknown, browse: (path: string) => string, connected?: () => boolean): void
+  stubWsl(call: (profileId: string, request: { op: string; path?: string }, root?: string) => unknown, browse: (path: string) => string, connected?: () => boolean, existing?: () => boolean): void
   /** After `stubWsl`: sessions can start, on an inert terminal, and nothing here ever runs wsl.exe. */
   startableWsl(): void
   /** The app's own rules, without their timer. */
@@ -1005,10 +1005,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
             state.resolution = { kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '1.0.82', error: null, pathAdditions: ['C:/Program Files/nodejs'] }; syncWorkspaceState(); },
           createMain: () => createSessionTab(),
-          stubWsl(call, browse, connected = () => true) {
+          stubWsl(call, browse, connected = () => true, existing) {
             const rootOf = id => desktopConfig.profiles.find(profile => profile.id === id)?.wsl?.root;
             wsl.forProfile = id => ({ open: async () => {}, call: async request => call(id, request) });
             wsl.forSession = (id, root) => ({ call: async request => call(id, request, root == null || root === rootOf(id) ? undefined : root) });
+            if (existing) wsl.existingSession = (id, root) => existing() ? { ...wsl.forSession(id, root), target: { root } } : undefined;
             wsl.passive = async (id, root) => {
               if (!connected()) throw new Error('WSL disconnected');
               return wsl.forSession(id, root);
@@ -11478,6 +11479,161 @@ test('a WSL new session in a worktree starts as a tab of the same workspace, in 
     /^Error: The worktree desktop-fix-login-[0-9a-f]+ was created, but its session did not start: Linux reported a folder Desktop cannot use\. To use it/)
   assert.equal(asked.at(-1)!.op, 'worktree')
   await unchanged('a new worktree')
+}))
+
+for (const cli of ['copilot', 'codex'] as const) test('WSL File quotes verify the ' + cli + ' recipient, checkout and draft without submitting', async () => fixture(async h => {
+  const location = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }
+  const project = createWorkspaceProfile(location, 'default', 'continue')
+  const worktree = { path: '/home/u/repo.worktrees/feature', name: 'feature', branch: 'feature' }
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  let focused = true
+  Object.assign(h.windowFor(), { isFocused: () => focused })
+  const path = 'src/雪.ts', revision = 'a'.repeat(64)
+  let reads = 0, changed = false
+  let duringRead: (() => void) | undefined
+  h.stubWsl((_id, request, root) => {
+    if (request.op === 'worktrees') return [worktree]
+    if (request.op === 'open') return { ok: true, path: request.path }
+    if (request.op === 'quote-source') {
+      assert.equal(root, worktree.path)
+      assert.deepEqual(request, { op: 'quote-source', path, revision })
+      reads++
+      duringRead?.()
+      if (changed) throw new Error('The file changed. Select the text again.')
+      return { path, text: 'before\none\ntwo\nafter' }
+    }
+    throw new Error('Unexpected operation ' + request.op)
+  }, path => path)
+  const id = await h.createWslCli(project.id, cli, undefined, worktree)
+  const spawn = h.spawns[0]!
+  spawn.pid = 4242
+  const line = '─'.repeat(32)
+  const rows = cli === 'copilot' ? [line, '❯', line, '← open sidebar · Interactive · Manual Approval · / commands']
+    : [line, '›', line, '? for shortcuts']
+  spawn.emitData('\x1b[?2004h\x1b[2J\x1b[H' + rows.join('\r\n'))
+  await waitFor(async () => (await h.request('desktop:get-state')).tabs.find(tab => tab.id === id)?.screenActivity,
+    value => value === 'idle', cli + ' idle')
+  const open = async (name: string) => {
+    assert.deepEqual(await h.request('desktop:open-file', { tabId: id }, name, null), { ok: true })
+    return (await h.request<{ projects: { activeId: string }[] }>('desktop:tools-state', 800)).projects[0]!.activeId
+  }
+  const other = await open(location.root + '/' + path)
+  const file = await open(path)
+  if (cli === 'codex') h.updateSessionId(id, null)
+  const tab = (await h.request('desktop:get-state')).tabs.find(item => item.id === id)!
+  const target = { id, processId: spawn.pid, lastSessionId: tab.lastSessionId }
+  const quote = {
+    target, path, revision, root: 'wsl:' + location.guid + ':' + worktree.path,
+    selection: { start: { line: 2, column: 0 }, end: { line: 3, column: 3 } }, excerpt: 'one\ntwo',
+  }
+  const send = (value = quote, fileId = file) => h.request<string>('desktop:file-quote', project.id, fileId, value)
+  const select = (id: string) => h.request('desktop:tools-action', project.id, { type: 'select', id })
+  await pause(350)
+  const cancelled = h.answerMessageBoxes(0)
+  assert.equal(await send(), '')
+  assert.equal(cancelled[0]?.title, 'Quote in prompt')
+  if (cli === 'codex') {
+    assert.equal(target.lastSessionId, null)
+    assert.match(cancelled[0]!.detail, /Confirm this is the intended conversation/)
+  }
+  focused = false
+  assert.match(await send(), /idle prompt/)
+  focused = true
+  await select(other)
+  assert.match(await send({ ...quote, root: 'wsl:' + location.guid + ':' + location.root }, other), /Linux checkout/)
+  await select(file)
+  assert.match(await send({ ...quote, target: { ...target, processId: -1 } }), /intended session/)
+  h.answerMessageBoxes(1, async () => { await select(other); await select(file) })
+  assert.match(await send(), /changed/)
+  assert.equal(reads, 0)
+  h.answerMessageBoxes(1)
+  changed = true
+  assert.match(await send(), /file changed/)
+  changed = false
+  assert.match(await send({ ...quote, excerpt: 'stale' }), /file changed/)
+  h.answerMessageBoxes(1, async () => { await h.request('desktop:write-tab', id, 'Explain') })
+  assert.match(await send(), /changed|ordinary prompt/)
+  assert.deepEqual(spawn.written, ['Explain'])
+  h.answerMessageBoxes(1)
+  assert.match(await send(), /Quote added/)
+  const fence = String.fromCharCode(96).repeat(3)
+  assert.deepEqual(spawn.written, ['Explain', '\x1b[200~\n\nFrom src/雪.ts:2–3\n' + fence + '\none\ntwo\n' + fence + '\x1b[201~'])
+  duringRead = () => h.updateSessionId(id, '99999999-2222-4333-8444-555555555555')
+  assert.match(await send(), /intended session|changed/)
+  assert.equal(spawn.written.length, 2)
+  if (cli === 'copilot') {
+    h.updateSessionId(id, null)
+    assert.match(await send({ ...quote, target: { ...target, lastSessionId: null } }), /idle prompt/)
+    assert.equal(spawn.written.length, 2)
+  }
+}))
+
+test('WSL Files follows the selected checkout and rejects stale listings and opens without falling back', async () => fixture(async h => {
+  const location = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }
+  const project = createWorkspaceProfile(location, 'default', 'continue')
+  const key = (folder: string) => 'wsl:' + location.guid + ':' + folder
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const first = { path: '/home/u/repo.worktrees/first', name: 'first', branch: 'first' }
+  const second = { path: '/home/u/repo.worktrees/second', name: 'second', branch: 'second' }
+  let confirmed = true, existing = false
+  const calls: string[] = []
+  let duringList: (() => Promise<unknown>) | undefined
+  h.stubWsl(async (_id, request, root) => {
+    calls.push(request.op + ' ' + (root ?? 'workspace'))
+    if (request.op === 'worktrees') return confirmed ? [first, second].filter(tree => tree.path === request.path) : []
+    if (request.op === 'file-worktree') {
+      assert.equal((request as { workspace?: string }).workspace, location.root)
+      return confirmed ? [first, second].filter(tree => tree.path === root) : []
+    }
+    if (request.op === 'list') {
+      await duringList?.()
+      return { entries: [{ name: root, kind: 'file' }], truncated: false }
+    }
+    if (request.op === 'open') return { ok: true, path: request.path }
+    if (request.op === 'read') {
+      assert.equal((request as { poll?: boolean }).poll, true)
+      return { status: 'unchanged' }
+    }
+    throw new Error('Unexpected operation ' + request.op)
+  }, path => path, () => true, () => existing)
+  const one = await h.createWslCopilot(project.id, undefined, first, 'first-owner')
+  const two = await h.createWslCopilot(project.id, undefined, second)
+  const activate = (id: string) => h.request('desktop:activate-tab', id)
+  const folder = async () => (await h.request<{ projects: { activeId: string }[] }>('desktop:tools-action',
+    project.id, { type: 'add', kind: 'folder' })).projects[0]!.activeId
+  const list = (id: string, path: string) => h.request('desktop:workspace-folder-list', project.id, id, '', false, key(path))
+  await activate(one)
+  const a = await folder()
+  assert.deepEqual(await list(a, first.path), { entries: [{ name: first.path, kind: 'file' }], truncated: false })
+  duringList = () => activate(two)
+  assert.equal(await list(a, first.path), null)
+  duringList = undefined
+  const b = await folder()
+  assert.deepEqual(await list(b, second.path), { entries: [{ name: second.path, kind: 'file' }], truncated: false })
+  const open = (path: string) => h.request<{ ok: boolean }>('desktop:workspace-folder-open', project.id, b, '文档.md', key(path))
+  assert.deepEqual(await open(first.path), { ok: false, reason: 'canceled' })
+  confirmed = false
+  await assert.rejects(list(b, second.path), /worktree/)
+  await assert.rejects(open(second.path), /worktree/)
+  assert.ok(!calls.includes('list workspace') && !calls.some(call => call.startsWith('open ')))
+  confirmed = true
+  assert.equal((await open(second.path)).ok, true)
+  const panel = await h.request<{ projects: { activeId: string; tabs: { id: string; file?: { root: string } }[] }[] }>('desktop:tools-state', 800)
+  const { activeId, tabs } = panel.projects[0]!
+  assert.equal(tabs.find(tab => tab.id === activeId)?.file?.root, key(second.path))
+  calls.length = 0
+  const poll = () => h.request<{ status: string }>('desktop:file-read', project.id, activeId, 'r1', false, true)
+  await assert.rejects(poll(), /disconnected/)
+  assert.deepEqual(calls, [])
+  existing = true
+  assert.equal((await poll()).status, 'unchanged')
+  confirmed = false
+  assert.equal((await poll()).status, 'root-missing')
+  assert.deepEqual(calls, ['file-worktree ' + second.path, 'read ' + second.path, 'file-worktree ' + second.path])
 }))
 
 test('a WSL folder can refresh deliberately but repeated passive listings never request a launch', async () => fixture(async h => {
