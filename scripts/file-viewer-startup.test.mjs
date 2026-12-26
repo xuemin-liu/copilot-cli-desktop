@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import test from 'node:test'
 import { promisify } from 'node:util'
 import { runInNewContext } from 'node:vm'
@@ -21,7 +21,11 @@ test('only the clipboard pass resolves Copilot to the private Node fixture', asy
   assert.equal(env.SHELL, undefined)
   if (process.platform !== 'win32') env.PATH = await desktopPosixPath(env)
   const resolution = await resolveCopilotBinary(env, promisify(execFile))
-  assert.equal(resolution.resolvedPath, join(directory, 'clipboard-bin', process.platform === 'win32' ? 'copilot.exe' : 'copilot'))
+  // where.exe expands short names and corrects directory casing. Compare only
+  // the real directories so the POSIX check still identifies the copilot symlink.
+  assert.ok(resolution.resolvedPath)
+  assert.equal(basename(resolution.resolvedPath), process.platform === 'win32' ? 'copilot.exe' : 'copilot')
+  assert.equal(await realpath(dirname(resolution.resolvedPath)), await realpath(join(directory, 'clipboard-bin')))
   assert.equal(resolution.version, process.version)
   const normal = await fileViewerEnvironment(directory, '1', parent)
   const pathKey = Object.keys(parent).find(key => key.toUpperCase() === 'PATH')
@@ -145,6 +149,24 @@ test('early preload and renderer failures survive a failed screenshot', async t 
       launch() { launch(); contents.emit(event, {}, { reason: 'crashed' }, new Error('private')) },
       screenshot() { throw new Error('private capture failure') },
     }), new RegExp(event + '.*"capture":"failed"'))
+  }
+})
+
+test('local launch and setup errors retain their cause and bounded source locations', async t => {
+  const { start } = fixture(t)
+  for (const stage of ['launch', 'prepare']) {
+    const fail = () => {
+      const error = new TypeError("Cannot find module ./gone.js imported from 'C:\\private folder\\main.js'\nprivate detail")
+      error.code = 'ERR_MODULE_NOT_FOUND'
+      error.stack = 'TypeError\n    at start (file:///private/src/main.js:42:5)'
+      throw error
+    }
+    await assert.rejects(start({ [stage]: fail }), error => {
+      assert.match(error.message, stage === 'launch' ? /application launch/ : /window setup/)
+      assert.match(error.message, /TypeError.*ERR_MODULE_NOT_FOUND.*Cannot find module \.\/gone\.js.*main\.js:42:5/)
+      assert.doesNotMatch(error.message, /private|file:|C:\\/)
+      return true
+    })
   }
 })
 

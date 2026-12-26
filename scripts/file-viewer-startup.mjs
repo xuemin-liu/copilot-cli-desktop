@@ -23,6 +23,16 @@ export async function fileViewerEnvironment(directory, pass, parent = process.en
 const timeout = new Error('Startup deadline reached')
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 
+// Only our launch and setup callbacks supply diagnostic text. Keep the first
+// line and a few source locations without printing absolute paths or URLs.
+function setupFailure(error) {
+  if (!(error instanceof Error) || error === timeout) return
+  const message = error.message.split(/[\r\n]/, 1)[0]
+    .replace(/(?:\b[\w+.-]+:[/\\]|(?<!\.)[/\\])[^'"]*/g, '[path]').slice(0, 240)
+  const frames = error.stack?.match(/[\w.-]+\.[cm]?js:\d+:\d+/g)?.slice(0, 4)
+  return { name: error.name, code: error.code, message, frames }
+}
+
 async function before(deadline, operation) {
   const remaining = deadline - Date.now()
   if (remaining <= 0) throw timeout
@@ -131,6 +141,7 @@ export async function startFileViewer({ app, launch, pass, profileId, prepare, s
       }
     } catch { capture = 'failed' }
     const summary = {
+      error: stage === 'application launch' || stage === 'window setup' ? setupFailure(error) : undefined,
       windows: windows.size, window: win ? windows.get(win) : [...windows.values()].slice(0, 3),
       dom, state: state && { profile: state.profile, resolution: state.resolution,
         sessions: state.sessions, hasActiveTab: Boolean(state.activeTabId) }, capture,
