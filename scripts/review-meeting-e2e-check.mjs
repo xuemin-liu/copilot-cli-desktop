@@ -578,6 +578,7 @@ if (!process.versions.electron) {
         .then(() => 'stopped', error => String(error))`), /Select the host session/)
       detached.setContentSize(1000, 760)
       await openChat(detachedUi)
+      assert.ok(await detachedUi(`!!document.querySelector('.session-window .session-chat-toggle[aria-expanded="true"][title] svg[aria-hidden="true"]')`))
       await detachedUi(`window.chatTerminal = document.querySelector('.session-window .xterm')`)
       await closeShortcut(detachedUi)
       await until('the detached Chat tab to close and restore terminal focus', () => detachedUi(`!document.querySelector(${JSON.stringify(chatTab)}) && document.activeElement?.matches('.xterm-helper-textarea')`))

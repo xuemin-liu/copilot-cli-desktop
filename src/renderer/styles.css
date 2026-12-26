@@ -1611,6 +1611,7 @@ button:disabled {
 .session-pane-header .icon-button { flex: 0 0 28px; padding: 0; font-size: 17px; }
 .icon-button { display: inline-flex; align-items: center; justify-content: center; }
 .icon-button .button-icon { flex: none; }
+.session-window .session-chat-toggle[aria-expanded="true"],
 .session-browser-toggle[aria-expanded="true"] { background: #1f3358; color: #9db9f5; }
 .bundled-skills { position: relative; flex: none; }
 .bundled-skills-toggle { white-space: nowrap; }

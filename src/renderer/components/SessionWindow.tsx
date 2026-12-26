@@ -3,6 +3,7 @@ import { useState } from 'react'
 import type { JSX, ReactNode } from 'react'
 import type { DesktopControlTabView, DesktopSendAvailability, DesktopSessionTab } from '../../main/types.js'
 import { SessionTitleButton } from './SessionTitleButton.js'
+import { BrowserIcon } from './Icons.js'
 import { CodexTerminalControl } from './CodexTerminalControl.js'
 import { DesktopControlPanel, DesktopControlToggle, showDesktopControl } from './DesktopControlPanel.js'
 import { SessionTerminal } from './SessionTerminal.js'
@@ -55,7 +56,9 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
       {tab.wslDistro && <AttachFiles tab={tab} />}
       {toolsControl}
       <span className="terminal-pull-action-slot" id={terminalPullActionSlot(tab.id)} />
-      {(!multipleDocuments || (!tab.remote && !tab.sideChat)) && <button type="button" onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setToolError(String(error))) }} title="Bring this session's browser page forward">Show browser</button>}
+      {(!multipleDocuments || (!tab.remote && !tab.sideChat)) && <button type="button" className="icon-button"
+        aria-label="Show browser" title="Bring this session's browser page forward"
+        onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setToolError(String(error))) }}><BrowserIcon /></button>}
       <CodexTerminalControl tab={tab} onError={setToolError} />
       {bundledSkillsPickerShown(tab) && <BundledSkillsMenu tab={tab} onManage={onManageSkillPacks} />}
       {chatControl}
@@ -66,7 +69,7 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
       {tab.sideChat && <span className="side-chat-badge" title={tab.permissionWarning ?? undefined}>Read/search only</span>}
       {!tab.remote && <button type="button" className="icon-button" aria-label={`Restart ${tab.title}`} title="Restart session"
         disabled={tab.status === 'starting' || tab.status === 'stopping'} onClick={onRestart}>↻</button>}
-      <button type="button" onClick={onReturn} title="Close window without stopping the session (Ctrl+W)">{multipleDocuments ? 'Close window' : 'Return to main window'}</button>
+      {!multipleDocuments && <button type="button" onClick={onReturn} title="Close window without stopping the session (Ctrl+W)">Return to main window</button>}
       {multipleDocuments && onClose && <button type="button" className="session-close"
         data-close-session-id={tab.id}
         onMouseDown={(event) => { if (event.shiftKey) event.preventDefault() }}

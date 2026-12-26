@@ -49,6 +49,13 @@ export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows
   }
   await mode(true)
   const a = await documentFor(first.id)
+  for (const label of ['Show Git panel', 'Show browser', 'Open session chat']) {
+    const button = await run(a.webContents, `(() => {
+      const button = document.querySelector('.session-window button[aria-label="${label}"]')
+      return button && { text: button.textContent, title: button.title, icon: !!button.querySelector('svg[aria-hidden="true"]') }
+    })()`)
+    assert.ok(button?.icon && button.title && !button.text, label)
+  }
   await until('!document.querySelector(".session-pane .xterm-screen")', 'launcher relinquishes the CLI')
   const secondId = (await invoke(win, 'createTab', null, p1.id, 'Review changes')).activeTabId
   const b = await documentFor(secondId)
@@ -159,6 +166,12 @@ export async function checkDocuments({ win, ui, run, until, waitFor, toolWindows
   await shortcut(reopened, 'G', true)
   const box = 'document.querySelector(\'.tool-git-host:not([hidden]) [aria-label="Commit message"]\')'
   await until(box, 'Git commit message', reopened.webContents)
+  const gitToggle = 'document.querySelector(".session-window .session-git-toggle")'
+  await until(`${gitToggle}?.getAttribute('aria-label') === 'Hide Git panel'`, 'Git button reflects shortcut', reopened.webContents)
+  await run(reopened.webContents, `${gitToggle}.click()`)
+  await until(`${gitToggle}.getAttribute('aria-pressed') === 'false'`, 'hide Git from toolbar', reopened.webContents)
+  await run(reopened.webContents, `${gitToggle}.click()`)
+  await until(`${gitToggle}.getAttribute('aria-pressed') === 'true' && ${box}`, 'reopen Git from toolbar', reopened.webContents)
   console.log('[documents] Git ready')
   const typeDraft = text => `const input=${box};Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(input,${JSON.stringify(text)});input.dispatchEvent(new Event('input',{bubbles:true}))`
   // A workspace terminal stays mounted in the launcher through both switches.
