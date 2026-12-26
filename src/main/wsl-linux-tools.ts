@@ -8,7 +8,7 @@ import { findPosixExecutable } from './posix-executables.js'
 import { defaultExecFile, type ExecFileFn } from './resolve-copilot.js'
 import { SESSION_CLIS, type OtherCli, type SessionCli } from './session-cli.js'
 import { nativeProgram, resolveCli } from './wsl-linux-session.js'
-import { directoryProblem, wslToolVersion, type WslToolInfo } from './wsl-tools.js'
+import { WslToolDirectoryError, wslToolVersion, type WslToolInfo } from './wsl-tools.js'
 
 /** An nvm directory may disappear after a worker connects. Do not silently switch installations. */
 export async function verifyLinuxToolDirectories(directories: readonly string[]): Promise<void> {
@@ -18,7 +18,7 @@ export async function verifyLinuxToolDirectories(directories: readonly string[])
       if (path === '/' || /^\/mnt\/[a-z](?:\/|$)/i.test(path) || !(await stat(path)).isDirectory()
         || (await statfs(path)).type === 0x01021997) throw new Error()
       await access(path, constants.X_OK)
-    } catch { throw directoryProblem(directory) }
+    } catch { throw new WslToolDirectoryError(directory) }
   }
 }
 

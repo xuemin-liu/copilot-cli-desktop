@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { heldIncludesHash, type GitTrustStore } from './git-trust.js'
 import { GIT_SUBSCRIPTION_MISSING, WSL_WRITE_UNKNOWN } from './git-types.js'
 import { checkDistribution, wslLaunch } from './wsl-process.js'
-import { directoryProblem } from './wsl-tools.js'
+import { WslToolDirectoryError } from './wsl-tools.js'
 import { WslToolSelection } from './wsl-tool-settings.js'
 import { safeRepoSegments } from './git-untracked.js'
 import { normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
@@ -286,11 +286,14 @@ export class WslClient {
     }
     const reader = new FrameReader(message => {
       if (this.stopped) return
-      if (phase === 'ready') return this.receive(message)
-      if (phase === 'launch' && message.event === 'invalid-directory' && typeof message.index === 'number') {
-        const directory = this.toolSelection.directories[message.index]
-        return this.close(directory ? directoryProblem(directory) : failure())
+      if (message.event === 'invalid-directory' && (phase === 'launch' || phase === 'ready')) {
+        const directory = typeof message.index === 'number' && this.toolSelection.directories[message.index]
+        if (!directory) return this.close(failure())
+        const problem = new WslToolDirectoryError(directory)
+        if (phase === 'launch') return this.close(problem)
+        return this.receive({ id: message.id, error: problem.message })
       }
+      if (phase === 'ready') return this.receive(message)
       if (phase === 'launch' && message.event === 'node-missing') {
         return this.close(nodeProblem(`Desktop could not find Linux Node.js in ${name}`))
       }

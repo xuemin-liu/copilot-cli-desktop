@@ -3,7 +3,7 @@ import { promisify } from 'node:util'
 import { windowsSystemDirectory, windowsSystemExecutable } from './resolve-copilot.js'
 import { validDistribution, validDistroName, validLinuxRoot, type WslDistribution, type WslLocation } from './wsl-location.js'
 import { encodeFrame } from './wsl-protocol.js'
-import { directoryProblem, MAX_WSL_TOOL_DIRS, wslToolDirectories } from './wsl-tools.js'
+import { MAX_WSL_TOOL_DIRS, wslToolDirectories, WslToolDirectoryError } from './wsl-tools.js'
 
 const run = promisify(execFile)
 const registrations = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss'
@@ -129,7 +129,7 @@ printf ok`
     .catch(() => null)
   if (checked?.stdout === 'ok') return
   const failed = checked && /^\d$/.test(checked.stdout) && directories[Number(checked.stdout)]
-  if (failed) throw directoryProblem(failed)
+  if (failed) throw new WslToolDirectoryError(failed)
   throw new Error('Could not check Linux tool directories in ' + target.name + '. Check the distribution and try again.')
 }
 

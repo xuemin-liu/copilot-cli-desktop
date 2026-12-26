@@ -23,7 +23,7 @@ import { GitService, type GitServiceOptions } from './git-service.js'
 import type { GitOperationResult } from './git-types.js'
 import { GitRunner } from './git-runner.js'
 import { inspectLinuxTools, linuxCliVersion, resolveLinuxGit, verifyLinuxToolDirectories } from './wsl-linux-tools.js'
-import { wslToolDirectories } from './wsl-tools.js'
+import { wslToolDirectories, WslToolDirectoryError } from './wsl-tools.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import { linuxClis, LinuxDiscoveries, linuxSession, linuxSessionTitle, resolveCli } from './wsl-linux-session.js'
 import { LinuxAttachments } from './wsl-linux-attachments.js'
@@ -551,6 +551,10 @@ const reader = new FrameReader(({ id, request, publishResult, approvalResult, ch
   const work = handle(request as WslRequest, id)
   if ((request as WslRequest).op === 'change-pack') packWrites.add(work)
   void work.then(result => send({ id, result })).catch(error => {
+    // Use the bootstrap signal so a long path cannot crowd the recovery steps out of the error frame.
+    if (error instanceof WslToolDirectoryError) {
+      return send({ id, event: 'invalid-directory', index: directories.indexOf(error.directory) })
+    }
     send({ id, error: (error instanceof Error ? error.message : 'WSL request failed.').slice(0, 2048) })
   }).finally(() => packWrites.delete(work))
 })

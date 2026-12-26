@@ -58,7 +58,10 @@ test('non-login worker, session and helper launches honor literal version-manage
 })
 
 test('a bundled worker sees a live upgrade and cannot fall back to the old CLI when the selected directory disappears', linux, async t => {
-  const { home, nvm, local, tool } = await fixture(t)
+  const { home, nvm: base, local, tool } = await fixture(t)
+  // A valid path can exceed the worker's 2048-character error limit. Keep the full path and recovery steps.
+  const nvm = join(base, ...Array(11).fill('x'.repeat(190)), 'bin')
+  await mkdir(nvm, { recursive: true })
   await symlink(process.execPath, join(nvm, 'node'))
   await tool(nvm, 'codex', 'echo 0.2.0')
   await tool(local, 'codex', 'echo 0.1.0')
@@ -70,7 +73,7 @@ test('a bundled worker sees a live upgrade and cannot fall back to the old CLI w
       return { bundle, spawnWorker: () => spawn('/bin/sh', args.slice(6), { cwd: '/', env: { HOME: home } }) }
     }
   }
-  const client = new LinuxClient('0123456789abcdef', distro, { toolSelection: new WslToolSelection([nvm]) })
+  const client = new LinuxClient('0123456789abcdef', distro, { toolSelection: new WslToolSelection([home, nvm]) })
   t.after(() => client.close())
   await client.open()
   const versions = new WslCliVersions(() => {})
@@ -96,7 +99,14 @@ test('a bundled worker sees a live upgrade and cannot fall back to the old CLI w
     { op: 'switch-create', source, revision: 'stale',
       destination: { cli: 'copilot', operation: '12de3729-1d02-4753-9faf-01abe18e520e', title: 'Example' } },
   ]
-  for (const request of requests) await assert.rejects(client.call(request), /Linux tool directory .*missing.*reset/, request.op)
+  for (const request of requests) {
+    await assert.rejects(client.call(request), (error: Error) =>
+      error.message.includes(nvm) && /Linux tool directory .*missing.*reset/.test(error.message), request.op)
+  }
+  await mkdir(nvm, { recursive: true })
+  await tool(nvm, 'codex', 'echo 0.4.0')
+  await versions.recheck('tab')
+  assert.equal(installed(), '0.4.0')
   client.close()
   assert.equal(installed(), undefined)
 })

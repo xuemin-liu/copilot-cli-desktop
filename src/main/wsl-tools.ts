@@ -4,8 +4,10 @@ import { validLinuxRoot } from './wsl-location.js'
 export const MAX_WSL_TOOL_DIRS = 8
 export const WSL_DEFAULT_PATH = '~/.local/bin:/usr/local/bin:/usr/bin:/bin'
 
-export function directoryProblem(directory: string): Error {
-  return new Error(`Linux tool directory “${directory}” is missing, inaccessible or outside Linux storage. Change or reset it in Add workspace → WSL → Linux tools.`)
+export class WslToolDirectoryError extends Error {
+  constructor(readonly directory: string) {
+    super(`Linux tool directory “${directory}” is missing, inaccessible or outside Linux storage. Change or reset it in Add workspace → WSL → Linux tools.`)
+  }
 }
 
 /** A PATH entry crosses wsl.exe as a single argument. Never expand shell syntax or accept another PATH separator. */
