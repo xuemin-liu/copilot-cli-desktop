@@ -6166,14 +6166,14 @@ const otherCliInput = new Map<string, { session: PtySession; draft: PromptDraft;
 const skillProvisioningFailed = new Map<SessionCli, string>()
 const copilotNames = new Map<string, { sessionId: string; mtimeMs: number; value: CopilotSessionName | null }>()
 // Only submitted commands can produce a late user_named acknowledgement.
-interface SubmittedRename { title: string; at: number }
+interface SubmittedRename { title: string | null; at: number; desktop: boolean }
 const renamesSent = new Map<string, SubmittedRename[]>()
-function recordSubmittedRename(tabId: string, title: string, at = Date.now()): void {
+function recordSubmittedRename(tabId: string, title: string | null, desktopEnter?: number): void {
   // A name may recur with other commands in between. Bound the queue in
   // case a CLI never acknowledges retries during a long-running session.
   const awaiting = renamesSent.get(tabId) ?? []
   if (awaiting.length >= 256) awaiting.shift()
-  awaiting.push({ title, at })
+  awaiting.push({ title, at: desktopEnter ?? Date.now(), desktop: desktopEnter !== undefined })
   renamesSent.set(tabId, awaiting)
 }
 
@@ -6255,8 +6255,9 @@ function trackSessionName(tabId: string, env: NodeJS.ProcessEnv, picker: boolean
     titleRequests.get(tabId)?.abort()
     // Enter supersedes an older click. A later click must still recognize
     // this command when Copilot eventually confirms it in workspace.yaml.
-    if (submittedName) recordSubmittedRename(tabId, submittedName)
-    else renamesSent.delete(tabId)
+    // A panel can close without changing conversations. Only an actual
+    // recipient change discards the queue. An edited target keeps its place.
+    if (submittedName !== undefined) recordSubmittedRename(tabId, submittedName)
     if (generatedRenames.has(tabId)) {
       cancelGeneratedRename(tabId, true)
       syncTabState()
@@ -6308,13 +6309,24 @@ async function readSessionName(tabId: string): Promise<void> {
   const generated = generatedRenames.get(tabId)
   const request = titleRequests.get(tabId)
   const sent = renamesSent.get(tabId)
-  const changed = previous?.mtimeMs !== read.mtimeMs || previous.value?.name !== read.value?.name
-    || previous.value?.userNamed !== read.value?.userNamed
-  // A first read or a change to unrelated metadata may reveal a matching
-  // name saved before Enter. It cannot acknowledge a later submission.
-  const match = sent && changed && read.value?.userNamed
-    ? sent.findIndex(entry => entry.title === read.value?.name && entry.at <= read.mtimeMs)
-    : -1
+  const name = read.value?.name
+  const changed = previous?.value?.name !== name || previous?.value?.userNamed !== read.value?.userNamed
+  // A metadata rewrite can repeat the baseline after several typed commands.
+  // Only a corrective Desktop command sent for the pending title can finish
+  // on a rewrite of the same name. Otherwise wait for a name change.
+  const last = sent?.at(-1)
+  const correction = current.renamePending && last?.desktop && last.title === name
+    && renameCommand(current.title) === '/rename ' + name
+    && previous?.mtimeMs !== read.mtimeMs && last.at <= read.mtimeMs
+  let match = -1
+  if (sent && read.value?.userNamed) {
+    if (changed) {
+      // The first read establishes the baseline. It cannot prove that
+      // earlier, differently named commands were already applied.
+      match = sent.findIndex((entry, index) => (previous || index === 0)
+        && (entry.title === name || entry.title === null) && entry.at <= read.mtimeMs)
+    } else if (correction) match = sent.length - 1
+  }
   if (sent && read.value && match >= 0) {
     // Polling can skip acknowledgements. Advance only through the earliest
     // match so the first Alpha in Alpha, Beta, Alpha cannot discard Beta.

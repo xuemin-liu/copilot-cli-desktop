@@ -6953,9 +6953,8 @@ for (const during of [true, false]) {
   }))
 }
 
-for (const refreshed of [false, true]) {
-  const timing = refreshed ? 'after a metadata update' : 'on first read'
-  test('history rename ignores a saved name older than the submitted commands ' + timing, async () => fixture(async (h, directory) => {
+for (const timing of ['first read', 'metadata before Enter', 'metadata after Enter']) {
+  test('history rename ignores the saved baseline on ' + timing, async () => fixture(async (h, directory) => {
     const { profile } = configure(h, directory)
     profile.defaultResumeMode = 'new'
     h.createTestWindow()
@@ -6970,13 +6969,12 @@ for (const refreshed of [false, true]) {
       await utimes(file, new Date(modified), new Date(modified))
     }
     await save('Alpha', 0, Date.now() - 30_000)
-    if (refreshed) {
-      await h.refreshNames()
-      await save('Alpha', 1, Date.now() - 15_000)
-    }
+    if (timing !== 'first read') await h.refreshNames()
+    if (timing === 'metadata before Enter') await save('Alpha', 1, Date.now() - 15_000)
     spawn.emitData('> \r\n <- open sidebar | / commands\r\n')
     const keys = ['/rename Beta', '\r', '/rename Alpha', '\r']
     for (const key of keys) await h.request('desktop:write-tab', tab.id, key)
+    if (timing === 'metadata after Enter') await save('Alpha', 1, Date.now() + 500)
     h.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Repair login' }))
     assert.equal(await h.request('desktop:rename-from-history', tab.id), null)
     const stamp = Date.now() + 1000
@@ -6986,6 +6984,39 @@ for (const refreshed of [false, true]) {
       const current = (await h.request('desktop:get-state')).tabs[0]!
       assert.equal(current.title, 'Repair login')
       assert.equal(current.renamePending, true)
+    }
+    await pause(2_200)
+    await h.refreshNames()
+    await waitFor(() => spawn.written, writes => writes.length >= keys.length + 2, 'new name submitted')
+    assert.deepEqual(spawn.written, [...keys, '/rename Repair login', '\r'])
+  }))
+}
+
+for (const { action, keys, confirmations } of [
+  { action: 'panel dismissal', keys: ['/rename Beta', '\r', '/session', '\r', '\x1b'], confirmations: ['Beta'] },
+  { action: 'edited command', keys: ['/rename Bea', '\x1b[D', 't', '\r'], confirmations: ['Beta'] },
+  { action: 'known then edited commands', keys: ['/rename Beta', '\r', '/rename Gama', '\x1b[D', 'm', '\r'], confirmations: ['Beta', 'Gamma'] },
+]) {
+  test('history rename survives delayed confirmations after ' + action, async () => fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    profile.defaultResumeMode = 'new'
+    h.createTestWindow()
+    const tab = (await h.createMain()).tabs[0]!
+    const spawn = h.spawns[0]!
+    const id = tab.lastSessionId!
+    await writeSessionName(directory, id, 'Alpha')
+    await h.refreshNames()
+    spawn.emitData('> \r\n <- open sidebar | / commands\r\n')
+    for (const key of keys) await h.request('desktop:write-tab', tab.id, key)
+    h.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Repair login' }))
+    assert.equal(await h.request('desktop:rename-from-history', tab.id), null)
+    const file = join(directory, 'session-state', id, 'workspace.yaml')
+    const time = new Date(Date.now() + 1000)
+    for (const name of confirmations) {
+      await writeFile(file, 'name: ' + name + '\nuser_named: true\n')
+      await utimes(file, time, time)
+      await h.refreshNames()
+      assert.equal((await h.request('desktop:get-state')).tabs[0]!.title, 'Repair login')
     }
     await pause(2_200)
     await h.refreshNames()
