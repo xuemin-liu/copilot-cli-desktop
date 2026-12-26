@@ -27,7 +27,9 @@ test('offline ranking recognizes a specific choice and discounts routine follow-
     ['List all the issues', 'Resolve issue #942', 'Run tests again'],
     ['What are the pricing options?', 'Book the economy ticket', 'Is it ready?'],
     ['Show all tables', 'Rename accounts table', 'Looks good'],
+    ['Compare available dates', 'Reserve a table for four', 'Sounds really good.'],
     ['列出所有的项目', '实现用户认证', '再试一下'],
+    ['列出所有选项', '实现人脸识别', '谢谢你的帮助。'],
   ] as const) {
     const choices = new TitleCandidates()
     for (const request of [opening, goal, followup]) choices.add(request)

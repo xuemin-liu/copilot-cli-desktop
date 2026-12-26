@@ -376,6 +376,8 @@ test('Codex ranks active requests after deep rollback, duplicate events and past
   }
   assert.equal(await title(prompt('Implement OAuth login for the admin portal.\n- Use PKCE\n- Add unit tests')), 'Implement OAuth login')
   assert.equal(await title(prompt('List all issues'), prompt('Resolve issue #503'), prompt('Any updates?')), 'Resolve issue 503')
+  assert.equal(await title(prompt('List available formats'), prompt('Thanks for the detailed summary. Now add CSV export to billing.'),
+    prompt('Check again')), 'add CSV export')
   assert.equal(await title(prompt('Background '.repeat(60) + '. Now implement a retry queue for uploads')), 'implement retry queue')
 })
 

@@ -40,6 +40,13 @@ const preferences = [
   ['Organize my photos', 'I have a new phone.'],
   ['Schedule a meeting', 'Here is the background.'],
   ['Restore contacts', 'We have duplicate contacts.'],
+  ['Mail the invitations', 'Thank you for putting this together.'],
+  ['Replace the carpet', 'Great, this looks promising!'],
+  ['File a return', 'Fantastic work, much appreciated!'],
+  ['Align the columns', 'Nice, I like the result.'],
+  ['Track the shipment', 'Sounds fine to me.'],
+  ['Capture a snapshot', 'Excellent point, agreed.'],
+  ['研究新方案', '谢谢你的耐心解释。'],
   ['修复支付失败', '列出所有选项'],
   ['添加夜间模式', '继续吧'],
   ['生成季度报告', '再检查一次'],
@@ -61,6 +68,13 @@ function features(text: string): Set<string> {
   if (count >= 3) words.add(':detail')
   if (/\d/u.test(title)) words.add(':number')
   if (/^[^\n]*[?？](?:\n|$)/.test(text)) words.add(':question')
+  // The title omits conversational words. The first one can still tell
+  // the ranker that a detailed phrase is an acknowledgement.
+  for (const part of segmenter.segment(text.toLowerCase())) {
+    if (!part.isWordLike) continue
+    words.add(':lead=' + part.segment)
+    break
+  }
   return words
 }
 
