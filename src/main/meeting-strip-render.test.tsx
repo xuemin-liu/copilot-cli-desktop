@@ -140,7 +140,7 @@ test('Add session binds the role and target to the live conversation and shows p
   assert.deepEqual(calls, [['invite-wsl', 'tab-wsl', 'tester', invite.target]])
   assert.doesNotMatch(renderToStaticMarkup(tree(view, 'tab-b')), /Add session/)
   assert.doesNotMatch(renderToStaticMarkup(tree({ ...view, canInviteWsl: false })), /Add session/)
-  const outside = { ...view, hostTabId: 'guest:outside', hostGuest: { lastSeenAt: 0, waiting: true, holding: false } }
+  const outside = { ...view, hostTabId: 'guest:outside', hostGuest: { lastSeenAt: 0, waiting: true, holding: false, reviewPending: false } }
   const tabs = [tab('tab-host', 'host'), tab('tab-b', 'participant')]
   const render = (host: MeetingView, documentId: string | null, groups: TempReviewerGroupView[] = []) =>
     renderToStaticMarkup(tree(documentMeeting(host, tabs, groups, documentId), documentId))
