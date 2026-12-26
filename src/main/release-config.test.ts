@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { readdir, readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { load } from 'js-yaml'
 
@@ -67,6 +67,88 @@ test('release workflows build on GitHub, attest their files and always create a 
     assert.match(file, /uses: actions\/attest@[0-9a-f]{40}/)
     assert.doesNotMatch(file, /uses:\s+[^\s]+@v\d/)
   }
+})
+
+type ReleaseStep = { uses?: string; if?: string; with?: Record<string, unknown> }
+type ReleaseJobs = Record<string, { steps?: ReleaseStep[] }>
+
+async function releaseJobs(file: string): Promise<ReleaseJobs> {
+  const workflow = load(await readFile(`.github/workflows/${file}`, 'utf8')) as { jobs: ReleaseJobs }
+  return workflow.jobs
+}
+
+function actionName(step: ReleaseStep) {
+  return step.uses?.split('@', 1)[0]?.toLowerCase()
+}
+
+function assertStagingRetention(file: string, jobs: ReleaseJobs) {
+  for (const [job, { steps = [] }] of Object.entries(jobs)) {
+    for (const [index, step] of steps.entries()) {
+      const action = actionName(step)
+      if (action !== 'actions/upload-artifact' && action !== 'actions/upload-artifact/merge') continue
+      const days = step.with?.['retention-days']
+      assert.ok(days === 1 || days === '1',
+        `${file} ${job} step ${index + 1} (${step.uses}) must set retention-days: 1 for release staging`)
+    }
+  }
+}
+
+function assertWindowsHandoff(jobs: ReleaseJobs) {
+  const upload = jobs.build?.steps?.find(step =>
+    actionName(step) === 'actions/upload-artifact' && step.with?.name === 'windows-release')
+  assert.ok(upload, 'build must upload windows-release')
+  const steps = jobs.publish?.steps ?? []
+  const download = steps.findIndex(step =>
+    actionName(step) === 'actions/download-artifact' &&
+    step.with?.name === 'windows-release' && step.with.path === 'release')
+  assert.ok(download >= 0, 'publish must download windows-release into release')
+  assert.equal(steps[download]?.if, "steps.windows.outputs.skip != 'true'",
+    'publish must skip the download only when the draft has all Windows files')
+  for (const consumer of ['actions/attest', 'softprops/action-gh-release']) {
+    assert.ok(steps.findIndex(step => actionName(step) === consumer) > download,
+      `publish must download windows-release before ${consumer}`)
+  }
+}
+
+test('temporary release archives expire after one day', async () => {
+  // Direct artifact uploads in release*.yml / release*.yaml are staging. Classify any future
+  // diagnostic uploads separately here so their retention stays independent of packaging.
+  for (const file of await readdir('.github/workflows')) {
+    if (/^release.*\.ya?ml$/i.test(file)) assertStagingRetention(file, await releaseJobs(file))
+  }
+})
+
+test('each additional pinned upload or merge needs its own one-day retention', async () => {
+  const jobs = await releaseJobs('release.yml')
+  for (const action of ['actions/upload-artifact', 'Actions/Upload-Artifact/Merge']) {
+    const inputs: Record<string, unknown> = { name: 'extra-release' }
+    jobs.extra = { steps: [{ uses: `${action}@${'a'.repeat(40)}`, with: inputs }] }
+    const check = () => assertStagingRetention('release.yml', jobs)
+    assert.throws(check, /extra step 1 .*retention-days: 1/)
+    inputs['retention-days'] = 2
+    assert.throws(check, /extra step 1 .*retention-days: 1/)
+    inputs['retention-days'] = '1'
+    check()
+  }
+})
+
+test('Windows publish downloads the staged archive before using it', async () => {
+  const jobs = await releaseJobs('release.yml')
+  assertWindowsHandoff(jobs)
+  const steps = jobs.publish?.steps ?? []
+  const download = steps.find(step =>
+    actionName(step) === 'actions/download-artifact' && step.with?.name === 'windows-release')
+  assert.ok(download?.with)
+  download.with.path = 'elsewhere'
+  assert.throws(() => assertWindowsHandoff(jobs), /into release/)
+  download.with.path = 'release'
+  const late = [...steps.filter(step => step !== download), download]
+  assert.throws(() => assertWindowsHandoff({ ...jobs, publish: { steps: late } }), /before actions\/attest/)
+
+  download.if = "steps.windows.outputs.skip == 'true'"
+  assert.throws(() => assertWindowsHandoff(jobs), /skip the download/)
+  delete download.if
+  assert.throws(() => assertWindowsHandoff(jobs), /skip the download/)
 })
 
 test('main tagging waits for all CI platforms and only runs on opted-in main pushes', async () => {
