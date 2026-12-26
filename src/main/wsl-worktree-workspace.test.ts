@@ -83,6 +83,10 @@ test('the worktree saved with a WSL tab is kept only as something Desktop may sh
 
   // Only a tab of a WSL workspace can name one, and it is checked against that workspace's own folder.
   const tab = { title: 'In a worktree', lastSessionId: null, wslWorktree: saved }
+  const delivery = { ...tab, issueDelivery: true }
+  assert.equal(readRestoredTabs([delivery], root)[0]!.issueDelivery, true)
+  assert.equal(readRestoredTabs([delivery])[0]!.issueDelivery, undefined)
+  assert.equal(readRestoredTabs([{ ...delivery, sideChat: true }], root)[0]!.issueDelivery, undefined)
   assert.deepEqual(readRestoredTabs([tab], root)[0]!.wslWorktree, saved)
   assert.equal(readRestoredTabs([tab])[0]!.wslWorktree, undefined, 'a project on this computer has no Linux worktree')
   assert.equal(readRestoredTabs([tab], saved.path)[0]!.wslWorktree, undefined, 'never the workspace folder itself')

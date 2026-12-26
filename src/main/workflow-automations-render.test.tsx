@@ -34,6 +34,7 @@ test('delivery history identifies each original repository and action after a ru
     id:name, ruleId:'rule', revision:'old', key:'github/org/'+name+'/issue/1', version:'version',
     title:'Investigate issue #1', summary:'Same text', createdAt:1, state:'started' as const,
     deliveryBranch:'desktop-'+name,
+    deliveryOutcome:name==='alpha'?'completed' as const:'not_planned' as const,
     delivery:{cli:'codex' as const,model:'model',reasoningEffort:'high',...(name==='beta'?{requireMergeApproval:false}:{})},
   }))
   const html=renderToStaticMarkup(<WorkflowAutomations profiles={[]} rules={[]} previews={previews} paused={false} pausedProjects={[]} />)
@@ -41,6 +42,8 @@ test('delivery history identifies each original repository and action after a ru
   assert.match(html,/Fix org\/beta#1 with deliver-pr/)
   assert.match(html,/Separate merge approval required · desktop-alpha/)
   assert.match(html,/May merge after reviews and checks · desktop-beta/)
+  assert.match(html,/Issue closed as completed · Worker slot released/)
+  assert.match(html,/Issue closed as not planned · Worker slot released/)
   assert.doesNotMatch(html,/Investigate issue #1/)
 })
 

@@ -68,7 +68,7 @@ export function workflowAttention(tabs: readonly DesktopSessionTab[], meetings: 
     const session=taskSession(tab)
     const reasons: AttentionReason[] = []
     if (tab.status === 'crashed') reasons.push('Session stopped unexpectedly')
-    if (tab.status === 'approval-needed') reasons.push('Needs approval')
+    if (tab.status === 'approval-needed' || (tab.status === 'running' && tab.screenActivity === 'approval-needed')) reasons.push('Needs approval')
     const hosted = meetings.filter(m => m.hostTabId === tab.id || m.hostDesktopTabId === tab.id)
     if (hosted.some(m => m.stage === 'paused')) reasons.push('Review meeting paused')
     if (hosted.some(m => m.stage === 'host' && m.hostBlock)) reasons.push('Co-work waiting for the host')

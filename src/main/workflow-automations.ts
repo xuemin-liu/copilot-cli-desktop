@@ -1,4 +1,5 @@
 import { WorkflowSourceError, type OpenSource } from './wsl-workflow-source.js'
+import { deliveryOutcome, IssueDeliveryWorkers, type DeliveryOutcome, type LiveDelivery } from './issue-delivery-workers.js'
 import { DEFAULT_CONCURRENCY, DEFAULT_DAILY_LIMIT, UTC_DAY, increasedLimit, startsToday, validConcurrency, validDailyLimit, type DailyLimit, type ProjectCapacity } from './automation-limits.js'
 import { validDelivery, validPullReview, type IssueDelivery, type PullReview } from './automation-delivery.js'
 import { DatabaseSync } from 'node:sqlite'
@@ -23,6 +24,7 @@ class InvestigationEdited extends AutomationLaunchRefused {
 const EXHAUSTED_NOTICE='Review this previously exhausted rule before enabling Automatic again.'
 export interface AutomationRule {owner?:string;held?:boolean;upgradeCutoff?:number;exhaustedOnUpgrade?:true;dailyLimit:DailyLimit;capacity?:ProjectCapacity;delivery?:IssueDelivery;pullReview?:PullReview;id:string;revision:string;projectId:string;scopeKey:string;repository:string;template:AutomationTemplate;actors:AutomationActor[];mode:'off'|'preview'|'automatic';seen:Record<string,string>;activatedAt:number;health:string;launches:number;day:number;dayLaunches:number}
 export interface AutomationPreview {delivery?:IssueDelivery;deliveryBranch?:string;pullReview?:PullReview;
+  deliveryOutcome?:DeliveryOutcome
   /** The worktree of a pull request review, saved before it is made, so an interrupted start still names it. */
   worktreeName?:string
   /** Refused for something only the person can fix. Nothing retries it until they select Start. */
@@ -33,15 +35,16 @@ export interface AutomationPreview {delivery?:IssueDelivery;deliveryBranch?:stri
   /** The rule had used its starts for the day: this one waits until then, and its evidence is read again before it starts. */
   waitUntil?:number}
 export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectId?:string,ruleId?:string):void;ready(projectId:string):boolean; capacity?(projectId:string):{active:number;tabLimit:number};
+  deliveries?():LiveDelivery[]
   source?: OpenSource
   scopeKey(projectId:string,delivery?:IssueDelivery,pullReview?:PullReview):string|null;
   /** The chat queue that reviews new pull requests: loaded first, then asked in the same turn as the write it guards. */
   loadReviewQueue?():Promise<void>;reviewQueueOn?(repository:string):boolean;
   /**
-   * `reserve` saves the name of the worktree about to be made. Call it before making one. `recheck` reads the source again
+   * `reserve` records a review's name before creation, or a delivery's exact path before launch. `recheck` reads the source again
    * and refuses when the event is gone or a draft: the last check, for a host whose own checks took a while.
    */
-  launch(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean,reserve:(worktreeName:string)=>void,recheck:()=>Promise<void>):Promise<{sessionId:string;taskId:string}|{deliveryBranch:string}|{worktreeName:string}>;now?:()=>number;
+  launch(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean,reserve:(worktreeName:string,path?:string)=>void,recheck:()=>Promise<void>):Promise<{sessionId:string;taskId:string}|{deliveryBranch:string}|{worktreeName:string}>;now?:()=>number;
   /** Milliseconds that never jump when the computer's time is set. */
   elapsed?:()=>number}
 /** A rule whose sessions can act: they open a normal session in their own worktree instead of a restricted investigation. */
@@ -72,6 +75,7 @@ export class WorkflowAutomations {
   private checking=new Set<string>()
   private readonly sourceRetryAt=new Map<string,number>()
   private readonly assignments:AssignmentMemory
+  readonly workers:IssueDeliveryWorkers
   failed=false
   constructor(path:string,private host:AutomationHost){
     this.now=host.now??Date.now;this.assignments=new AssignmentMemory(host.elapsed);this.db=new DatabaseSync(path)
@@ -87,6 +91,7 @@ export class WorkflowAutomations {
         CREATE TABLE IF NOT EXISTS observations(rule TEXT NOT NULL,source TEXT NOT NULL,version TEXT NOT NULL,PRIMARY KEY(rule,source));
         CREATE TABLE IF NOT EXISTS project_limits(project TEXT PRIMARY KEY,concurrency INTEGER NOT NULL,version TEXT NOT NULL);
         PRAGMA user_version=2;`)
+      this.workers=new IssueDeliveryWorkers(this.db,host)
       if(version===1)this.upgradeRules()
       // Validate existing rules while startup can still disable only the automation store.
       for (const rule of this.rules()) this.projectLimits(rule.projectId)
@@ -167,7 +172,14 @@ export class WorkflowAutomations {
   }
 
   rules():AutomationRule[]{return (this.db.prepare('SELECT value FROM rules ORDER BY rowid').all() as {value:string}[]).map(row=>this.ruleValue(row.value))}
-  previews():AutomationPreview[]{return (this.db.prepare('SELECT value FROM previews ORDER BY rowid DESC').all() as {value:string}[]).map(row=>this.previewValue(row.value))}
+  previews():AutomationPreview[]{
+    const rows=this.db.prepare('SELECT p.value,w.outcome FROM previews p LEFT JOIN issue_workers w ON w.id=p.id ORDER BY p.rowid DESC').all()
+    return rows.map(row=>{
+      const preview=this.previewValue(row.value as string)
+      const outcome=deliveryOutcome(row.outcome)
+      return outcome ? {...preview,deliveryOutcome:outcome} : preview
+    })
+  }
   paused(projectId?:string):boolean {
     const ids=projectId?['all',`project/${projectId}`]:['all']
     return ids.some(id=>(this.db.prepare('SELECT value FROM switches WHERE id=?').get(id) as {value:string}|undefined)?.value==='paused')
@@ -281,6 +293,9 @@ export class WorkflowAutomations {
     if(this.stopped||this.busy||this.failed)return
     this.busy=true
     try {
+      const epoch=this.pauseEpoch
+      await this.workers.poll(this.now(),project=>!this.stopped&&!this.failed&&epoch===this.pauseEpoch&&!this.paused(project))
+      if(this.stopped||this.failed)return
       const check=async(rule:AutomationRule)=>{
         if(rule.mode==='off'||this.paused(rule.projectId)||this.checking.has(rule.id))return
         this.checking.add(rule.id)
@@ -419,7 +434,11 @@ export class WorkflowAutomations {
     this.starting.add(starting)
     try{
       this.host.changed()
-      const receipt=await this.host.launch(rule,event,()=>!starting.closed&&!starting.draft&&this.permitted(rule,manual),worktreeName=>{
+      const receipt=await this.host.launch(rule,event,()=>!starting.closed&&!starting.draft&&this.permitted(rule,manual),(worktreeName,path)=>{
+        if(rule.delivery && path && WORKTREE_NAME.test(worktreeName)){
+          this.workers.register(preview.id,rule,event,path)
+          return
+        }
         if(!rule.pullReview||!WORKTREE_NAME.test(worktreeName))throw new Error('Invalid worktree name')
         // Every later write starts from `preview`, so the name also stays when the start fails.
         preview={...preview,worktreeName}

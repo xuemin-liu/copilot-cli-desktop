@@ -167,6 +167,7 @@ interface Harness {
   startableWsl(): void
   /** The app's own rules, without their timer. */
   reviewRules(): Promise<import('./workflow-automations.js').WorkflowAutomations>
+  stubDeliveryHelpers(): void
   /** Project slots that automatic work uses now. */
   reviewSlots(projectId: string): number
   setLinuxReviewerBusy(busy:boolean):void
@@ -182,6 +183,7 @@ interface Harness {
   setReviewSkillBundled(bundled: boolean): void
   /** The CLI of a tab reports what it is doing. */
   sessionActivity(tabId: string, activity: 'working' | 'idle' | null): void
+  sessionScreen(tabId: string, activity: 'working' | 'idle' | 'approval-needed' | null): void
   /** A WSL shell of a WSL workspace starts without asking Windows for the distribution, which no test machine is asked to have. */
   skipWslDistributionCheck(): void
   /** What main holds for a WSL workspace: the worktrees its tabs are confirmed to run in, and whether a discard there must wait. */
@@ -737,6 +739,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { holdDesktopConfigWrite } from './desktop-config.js';
         import { setTestGithubApi } from './workflow-github.js';
         import { removeWsl } from './wsl-process.js';
+        import { WslClient as TestRelay } from './wsl-client.js';
         import { gitHelper } from './background-exec-git.js';
         import { reviewSkill } from './pr-workflow-skills.js';
         import { setTestProjectOrigin } from './pr-review-launch.js';
@@ -999,6 +1002,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             wsl.discoverySource = (id, taken, root) => ({ current: () => wsl.forSession(id, root), existing: () => undefined, taken, claims: new Set() });
           },
           setReviewSkillBundled(bundled) { reviewSkill.bundled = bundled; },
+          stubDeliveryHelpers() {
+            guestMcp.url = () => 'http://127.0.0.1:10000/mcp';
+            // Only in this fixture's bundle. No actual Linux helper processes are started.
+            TestRelay.prototype.call = async request => {
+              if (request.op === 'meeting') return '/tmp/copilot-meeting-ABC123';
+              throw new Error('No other Linux helpers');
+            };
+          },
           async reviewRules() {
             app.isReady = () => true; refreshCopilotResolutionIfChanged = async () => {};
             workflows(); deliveryJournal ??= new WorkflowDeliveries(join(app.getPath('userData'), 'workflow-deliveries.sqlite'));
@@ -1240,6 +1251,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const { session } = managedTabs.get(tabId);
             Object.defineProperty(session, 'activity', { value: activity, configurable: true });
             session.emit('activity');
+          },
+          sessionScreen(tabId, activity) {
+            const { session } = managedTabs.get(tabId);
+            Object.defineProperty(session, 'screenActivity', { value: activity, configurable: true });
+            session.emit('screen-activity');
           },
           skipWslDistributionCheck() { projectTools().distributionCheck = async () => {}; },
           wslFacts: profileId => ({ worktrees: wslSessionWorktrees(profileId), busy: wslFolderActivity(profileId) }),
@@ -13937,6 +13953,101 @@ for (const cli of ['copilot', 'codex'] as const) test(`a new pull request starts
   assert.equal(h.spawns.length, 2)
   assert.doesNotMatch(h.spawns[1]!.args.join(' '), /review-pr/)
   assert.equal(h.reviewSlots(project.id), 0)
+}))
+
+for (const kind of ['local','codex','WSL','WSL with four workers','WSL with limits']) test(`issue delivery releases one worker without closing the tab (${kind})`, async t => fixture(async (h, directory) => {
+  const linux = kind.startsWith('WSL'), slots = kind === 'WSL with four workers' ? 4 : 1
+  const limited = kind === 'WSL with limits'
+  const cli = kind === 'codex' ? 'codex' : 'copilot'
+  h.stubDeliveryHelpers()
+  let assigned = false, closed = false, head: string
+  const api = async (path: string) => {
+    if (path === 'user') return { id: 8, login: 'viewer' }
+    if (path === 'users/assigner') return { id: 7, login: 'assigner' }
+    if (path === 'repos/owner/repo') return { default_branch: 'main' }
+    if (path.endsWith('/commits/main')) return { sha: head }
+    const issue = (number: number) => ({
+      number, repository_url: 'https://api.github.com/repos/owner/repo', title: 'Bug', assignees: [{id:8}],
+      updated_at: new Date().toISOString(), state: 'open',
+      ...(closed && number === 1 ? { state:'closed', state_reason:'completed', closed_at:new Date().toISOString() } : {}),
+    })
+    if (path.includes('issues?')) return [assigned ? Array.from({length:slots+1},(_,i)=>issue(i+1)).filter(i=>i.state==='open') : []]
+    const number = Number(path.match(/\/issues\/(\d+)/)?.[1])
+    if (path.includes('/events?')) return [[{ id:number, event:'assigned', actor:{id:7}, assignee:{id:8}, created_at:new Date(Date.now()+5000).toISOString() }]]
+    return issue(number)
+  }
+  let project: WorkspaceProfile, rules: import('./workflow-automations.js').WorkflowAutomations
+  if (linux) {
+    const fixture = await linuxReviews(h, directory)
+    project = fixture.project
+    rules = fixture.rules
+    head = fixture.tip
+    const { answers } = fixture
+    const guide = bundledGuideHash(await readWslSkillBundle(resolve('resources', 'pr-workflows'), false), 'deliver-pr')
+    answers['workflow-read'] = async ({path}) => ({owner:'f'.repeat(64),data:await api(String(path))})
+    answers['workflow-checkout'] = () => true
+    answers['rule-preflight'] = () => ({repository:'owner/repo',start:head})
+    answers['rule-worktree'] = ({root}) => ({repository:'owner/repo',head,branch:String(root).split('/').at(-1),guide})
+    answers.launch = () => ({program:'/usr/bin/copilot',args:['--linux'],version:'1.0.105',warning:null,sessionId:randomSessionId(),
+      workflows:{tools:'/home/u/.copilot-desktop-workflows/'+'d'.repeat(64),installed:['deliver-pr']}})
+  } else {
+    const git = await findGitForTests()
+    if (!git) return t.skip('Git unavailable')
+    const {repo,plain} = await worktreeRepository(directory,git.path)
+    plain(repo,'remote','add','origin','https://github.com/owner/repo.git')
+    head = plain(repo,'rev-parse','HEAD').trim()
+    const {capabilities} = configure(h,directory)
+    project = createWorkspaceProfile(repo,'default')
+    h.configure({...DEFAULT_DESKTOP_CONFIG,profiles:[project],activeProfileId:project.id},capabilities)
+    h.mockSwitchClis()
+    h.mockOtherCliSideChat()
+    h.mockMeetingArgs(['--mcp-config','fixture'])
+    h.setGithubApi(api)
+    rules = await h.reviewRules()
+  }
+  await rules.configure(project.id,'owner/repo','assigned-issue',['assigner'],undefined,{cli,model:'model',reasoningEffort:'high'})
+  const rule = rules.rules()[0]!
+  rules.setLimits(rule.id,rule.revision,'',limited ? 1 : slots+1,slots,true)
+  await rules.setMode(rule.id,'automatic',rule.revision,rules.projectLimits(project.id).version,true)
+  assigned = true
+  await rules.tick()
+  const history = () => rules.previews().reverse().map(p => p.refusal ?? p.state)
+  assert.deepEqual(history(), [...Array(slots).fill('started'),'preview'])
+  assert.equal(h.reviewSlots(project.id),slots)
+  const tabs = (await h.request('desktop:get-state')).tabs.filter(t => t.issueDelivery)
+  const tab = tabs.find(t => t.title === 'Fix issue #1')!
+  assert.equal(tab.issueDelivery,true)
+  const activity = linux || cli === 'codex' ? h.sessionScreen : h.sessionActivity
+  for (const worker of tabs) activity(worker.id,'working')
+  if (linux) {
+    closed = true
+    await rules.tick()
+    assert.equal(h.spawns.length,slots)
+  }
+  activity(tab.id,'idle')
+  closed = true
+  await rules.tick()
+  if (limited) {
+    assert.equal(h.reviewSlots(project.id),0)
+    assert.equal(rules.previews().at(-1)?.deliveryOutcome,'completed')
+    assert.ok(rules.previews()[0]?.waitUntil, 'the finished delivery still used a daily start')
+    await h.requestSettings('desktop-settings:update-preferences', {maxSessionTabs:1,trayEnabled:false})
+    rules.setLimits(rule.id,rules.rules()[0]!.revision,rules.projectLimits(project.id).version,2,slots,true)
+    await rules.tick()
+    assert.match(rules.previews()[0]?.refusal ?? '',/Close a session tab/)
+    assert.equal(rules.rules()[0]?.dayLaunches,1)
+    assert.equal(h.spawns.length,1)
+    return
+  }
+  assert.deepEqual(history(),Array(slots+1).fill('started'))
+  assert.equal(rules.previews().at(-1)?.deliveryOutcome,'completed')
+  await rules.tick()
+  assert.equal(h.spawns.length,slots+1)
+  assert.ok(h.spawns.every(spawn=>!spawn.stopped))
+  assert.equal(h.reviewSlots(project.id),slots)
+  const live = (await h.request('desktop:get-state')).tabs.find(t => t.id === tab.id)!
+  assert.equal(live.status,'running')
+  assert.deepEqual(live.wslWorktree ?? live.launchWorktreePath,tab.wslWorktree ?? tab.launchWorktreePath)
 }))
 
 test('a WSL review waits for a free slot without asking Linux, and the next one starts when a review is done', async () => fixture(async (h, directory) => {

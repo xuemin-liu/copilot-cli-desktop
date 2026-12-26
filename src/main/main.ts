@@ -1743,7 +1743,7 @@ function automaticSlots(projectId:string):Set<string|PendingAutomation> {
   for (const [id,run] of automaticTurns) if (run.grant.projectId===projectId) slots.add(id)
   for (const tab of tabsState.tabs) {
     if (tab.workspaceProfileId===projectId && tab.issueDelivery && !tab.sideChat &&
-        !['dormant','completed','crashed'].includes(tab.status)) slots.add(tab.id)
+        !['dormant','completed','crashed'].includes(tab.status) && !automations?.workers?.released(tab)) slots.add(tab.id)
   }
   for (const [id,run] of reviewRuns) {
     if (managedTabs.get(id)?.session!==run.session) { reviewRuns.delete(id); continue }
@@ -1786,6 +1786,13 @@ function openAutomations():WorkflowAutomations {
     api:async(path,paged)=>{apiPromise??=githubCliApi(app.getPath('userData'));try{return await (await apiPromise)(path,paged)}catch(error){apiPromise=null;throw error}},
     changed:()=>broadcastState(),interrupt:interruptAutomaticProject,scopeKey:automationScope,ready:automaticProjectReady,
     capacity:projectId=>({active:automaticSlots(projectId).size,tabLimit:desktopConfig.maxSessionTabs}),
+    deliveries:()=>shuttingDown()?[]:tabsState.tabs.flatMap(tab=>{
+      if(!tab.issueDelivery || tab.sideChat || !['running','approval-needed'].includes(tab.status))return []
+      const profile=desktopConfig.profiles.find(p=>p.id===tab.workspaceProfileId)
+      if(!profile || profile.wsl?.name!==tab.wslDistro)return []
+      const session=managedTabs.get(tab.id)?.session
+      return session?[{tab,session}]:[]
+    }),
     launch:launchAutomationTask,
     loadReviewQueue:async()=>{if(reviewQueue||existsSync(join(app.getPath('userData'),QUEUE_FILE)))await openReviewQueue()},
     reviewQueueOn:repository=>reviewQueue?.reviews(repository)===true,
@@ -1862,7 +1869,8 @@ async function prepareReviewSkill(cli: SessionCli) {
   await requireReviewSkill(cli)
 }
 
-async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, event:AutomationEvent, authorized:()=>boolean) {
+type ReserveAutomationWorktree = (name:string,path?:string)=>void
+async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, event:AutomationEvent, authorized:()=>boolean, reserve?:ReserveAutomationWorktree) {
   const {projectId, repository} = rule
   const {cli} = delivery
   const runner = await meetingGitRunner()
@@ -1927,7 +1935,10 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
     pending.path=path
     let consumed = false
     const scheduledSpawn: typeof spawnNodePty = (file, args, options) => spawnNodePty(file, args, options, () => {
-      if (consumed || !current() || !sameRealPath(path, options.cwd)) throw new LaunchBlocked('Issue delivery cancelled')
+      const tab = tabsState.tabs.find(t => t.id === pending.tabId)
+      if (consumed || !current() || !tab?.launchWorktreePath || !sameRealPath(path, options.cwd)) throw new LaunchBlocked('Issue delivery cancelled')
+      // Use the resolved path that the tab saves, even when the original project path was a link.
+      reserve?.(branch, tab.launchWorktreePath)
       consumed = true
       return interactivePromptArgs(cli, prompt, file)
     })
@@ -2124,7 +2135,7 @@ async function startWslReview(project:WorkspaceProfile, choice:PullReview, title
 }
 
 async function launchLinuxAutomation(project:WorkspaceProfile, rule:AutomationRule, event:AutomationEvent,
-  authorized:()=>boolean, recheck:()=>Promise<void>) {
+  authorized:()=>boolean, recheck:()=>Promise<void>, reserve?:ReserveAutomationWorktree) {
   const { projectId, repository, delivery } = rule
   const store = workflows(), journal = deliveryJournal
   const current = () => authorized() && !shuttingDown() && !migrationService?.exclusive
@@ -2191,6 +2202,7 @@ async function launchLinuxAutomation(project:WorkspaceProfile, rule:AutomationRu
           consumed=true
           if (delivery) {
             const args=interactivePromptArgs('copilot',text,file)
+            reserve?.(name,worktree.path)
             taskId=store.submitted(sessionId,projectId,text,{...taskContext(tab),origin:'automation'}).id
             return args
           }
@@ -2224,13 +2236,13 @@ async function launchLinuxAutomation(project:WorkspaceProfile, rule:AutomationRu
   } finally { pendingAutomaticLaunches.delete(pending); broadcastState() }
 }
 
-async function launchAutomationTask(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean,reserve?:(worktreeName:string)=>void,recheck?:()=>Promise<void>) {
+async function launchAutomationTask(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean,reserve?:ReserveAutomationWorktree,recheck?:()=>Promise<void>) {
   const linux = desktopConfig.profiles.find(p => p.id === rule.projectId && p.wsl)
   if (linux && !rule.pullReview) {
     if (!recheck || !rule.owner) throw new AutomationLaunchRefused('Save the WSL rule again to verify Linux access')
-    return launchLinuxAutomation(linux, rule, event, authorized, recheck)
+    return launchLinuxAutomation(linux, rule, event, authorized, recheck, reserve)
   }
-  if (rule.delivery) return launchIssueDelivery(rule, rule.delivery, event, authorized)
+  if (rule.delivery) return launchIssueDelivery(rule, rule.delivery, event, authorized, reserve)
   if (rule.pullReview) {
     if (!reserve || !recheck) throw new AutomationLaunchRefused('Pull request review is unavailable')
     return launchPullReview(rule, rule.pullReview, event, authorized, reserve, recheck)
@@ -3607,7 +3619,7 @@ function syncTabState(): void {
     const session = managedTabs.get(tab.id)?.session
     const unsent = unsentInputs.get(tab.id)
     const view = unsent ? { ...tab, unsentInput: unsent.revision } : { ...tab }
-    if (session?.displayReady) return { ...view, displayReady: true }
+    if (session?.displayReady) view.displayReady = true
     if (session?.screenActivity) return { ...view, screenActivity: session.screenActivity }
     return view
   })
@@ -4740,6 +4752,11 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
   taskWarnings.clear(id)
   meetingReader(id).reset('process-attached')
   const wiredTab = tabsState.tabs.find((candidate) => candidate.id === id)
+  const noteDelivery = (event: 'activity' | 'status' | 'binding' | 'reset') => {
+    if (!wiredTab?.issueDelivery || managedTabs.get(id)?.session !== session) return
+    const tab = tabsState.tabs.find(candidate => candidate.id === id)
+    if (tab) automations?.workers?.note(tab, session, event)
+  }
   if (wiredTab?.lastSessionId && isProtectedSession(wiredTab.lastSessionId)) switchRecipients.add(id)
   if (!wiredTab?.cli && desktopConfig.pendingCopilotImports?.length && !session.freshCopilotLaunch) switchRecipients.add(id)
   if (wiredTab && usesHostCliQuota(wiredTab)) {
@@ -4755,6 +4772,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
   }
   session.on('session-record-reset', (reason: string) => {
     if (managedTabs.get(id)?.session !== session) return
+    noteDelivery(reason === 'monitor-attached' ? 'binding' : 'reset')
     titleRequests.get(id)?.abort()
     wslReviewIntents.get(session)?.invalidate()
     deliveryGrants.delete(id)
@@ -4764,6 +4782,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
   })
   session.on('screen-activity', () => {
     if (managedTabs.get(id)?.session !== session) return
+    noteDelivery('activity')
     noteReviewActivity(id, session)
     if (wiredTab?.wslDistro) {
       const other = otherCliInput.get(id)
@@ -4799,6 +4818,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
   })
   session.on('activity', () => {
     if (managedTabs.get(id)?.session !== session) return
+    noteDelivery('activity')
     noteReviewActivity(id, session)
     // The detail event follows this broadcast. Drop the prior turn's tools immediately.
     tabsState = { ...tabsState, tabs: tabsState.tabs.map(tab => tab.id === id
@@ -4852,6 +4872,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
     const pidBeforeStatus = managedTabs.get(id)?.session === session ? session.processId : null
     if (status === 'approval-needed') promptDrafts.get(id)?.suppressContext()
     tabsState = setTabStatus(tabsState, id, status)
+    noteDelivery('status')
     tabsState = setTabProcessId(tabsState, id, session.processId)
     const tempSeat = managedTabs.get(id)?.session === session ? tempReviewers.seatByTabId(id) : null
     // A launch whoever is taking the seat over has cancelled: what its tab does now is no verdict on the seat.
@@ -4928,6 +4949,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
       nativeHosts.end(id)
     }
     tabsState = setTabSessionId(tabsState, id, sessionId)
+    noteDelivery(previous && previous !== sessionId ? 'reset' : 'binding')
     const tab = tabsState.tabs.find((candidate) => candidate.id === id)
     if ((tab?.cli === 'codex' || tab?.cli === 'antigravity') && discoveredCloseSummarySessions.has(session)
       && !tab.wslDistro && isCatalogTab(tab, knownReviewerSessionIds)) {
