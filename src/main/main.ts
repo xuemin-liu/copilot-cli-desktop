@@ -23,7 +23,7 @@ import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,par
 import { parseTerminalPullUrl, type TerminalPullPreview } from './terminal-pr-preview-types.js'
 import { authorizeTerminalPullPreview, readTerminalPullPreview, terminalPullRepository } from './terminal-pr-preview.js'
 import { wslPromptRelays, type WslPromptRelay } from './wsl-desktop-send.js'
-import { prepareWslSession, wslLaunchIds, type WslRuleLaunch } from './wsl-session.js'
+import { prepareWslRemote, prepareWslSession, wslLaunchIds, type WslRuleLaunch } from './wsl-session.js'
 import { bundledGuideHash, readWslSkillBundle } from './wsl-skills.js'
 import { switchHistory, type SwitchProgram } from './switch-history.js'
 import { createContinuation, verifyContinuation, type SwitchDestination } from './switch-destination.js'
@@ -36,7 +36,7 @@ import type { CodePin, LinuxPull, PullCheck } from './wsl-protocol.js'
 import { localReviewGuards, WslReviewIntent } from './wsl-review-intent.js'
 import { watchQuestion, WSL_QUESTION_CLOSED } from './wsl-question.js'
 import { fullCommit } from './wsl-review-repo.js'
-import type { WslSession, WslPrAction } from './wsl-protocol.js'
+import type { WslSession, WslPrAction, WslNameRead } from './wsl-protocol.js'
 import { validLinuxPull, linuxVerdict, exactLinuxPost } from './wsl-verdict.js'
 import { WslDelivery, wslPrStatus, wslPull } from './wsl-pr-review.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
@@ -49,7 +49,7 @@ import { checkDistribution, distributionRunning, listWslDistributions } from './
 import { wslCheckerContext, wslSource, WorkflowSourceError, type OpenSource } from './wsl-workflow-source.js'
 import { LinuxReviewJobs } from './wsl-workflow-reviews.js'
 import { isRuleInvestigation } from './workflow-types.js'
-import { isWslShare, localFolder, readWslLocation, workspaceLabel, wslKey, wslKeyRoot, type WslLocation } from './wsl-location.js'
+import { isWslShare, localFolder, readWslLocation, workspaceIdentity, workspaceLabel, wslKey, wslKeyRoot, type WslLocation } from './wsl-location.js'
 import { TieredReviews } from './tiered-review.js'
 import { openTieredReviewStorage, prepareTieredInput, reviewDiffLocations, readTieredRevision, sameTieredRevision } from './tiered-review-input.js'
 import { tieredProvider } from './tiered-review-provider.js'
@@ -57,7 +57,7 @@ import { validSessionTitle } from './session-title.js'
 import { generateCloseSummary, generateSessionTitle, type CloseSummaryPreview } from './session-close-summary.js'
 import { readTransfer } from './session-transfer.js'
 import { importTransfer, writeTransfer } from './session-transfer-file.js'
-import { cleanTransferText, transferPrompt, validateTransfer, type SessionTransfer } from './session-transfer-format.js'
+import { cleanTransferText, transferPrompt, transferSettings, validateTransfer, type SessionTransfer, type TransferDestination } from './session-transfer-format.js'
 import { agentSwitchChoice, agentSwitchFolder, type AgentSwitchPreview, type AgentSwitchResult, type SwitchFolder } from './session-agent-switch.js'
 import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
 import { stopWindowsCloseSummaryProbes } from './session-close-summary-windows.js'
@@ -300,11 +300,11 @@ import { isReopenShortcut, readRestoredTabs, workspaceRoomProblem } from './desk
 import { copilotSessionRoot, forkSessionSnapshot } from './session-fork.js'
 import { readSessionStart, worktreeNameFor } from './session-store-discovery.js'
 import { listStoredSessions, readStoredSession, storedSessionCwd, type SessionCatalogCache, type StoredSession } from './session-catalog.js'
-import { isValidSessionId } from './session-id.js'
+import { isRemoteSessionId, isValidSessionId } from './session-id.js'
 import { createOtherCliWorktree } from './session-worktree-launch.js'
 import { newSessionOptions, newSessionTitle, type NewSessionOptions } from './session-name.js'
 import { linuxFoldersOverlap, savedWslWorktree, wslChosenWorktree, wslWorktreeChoice, wslWorktreeFolder, wslWorktreeHolding, wslWorktreeList } from './wsl-worktree-workspace.js'
-import { PromptDraft, nameSyncAction, readCopilotSessionName, renameCommand, type CopilotSessionName } from './session-name-sync.js'
+import { MAX_COPILOT_NAME_CHARS, PromptDraft, nameSyncAction, readCopilotSessionName, renameCommand, type CopilotSessionName } from './session-name-sync.js'
 import {
   sessionTaskBlocker,
   sessionTaskDecision,
@@ -4842,8 +4842,12 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
   if (wiredTab?.cli) otherCliInput.set(id, { session, draft: new PromptDraft(), trust: new TrustScreenTracker() })
   else {
     otherCliInput.delete(id)
-    // Linux Copilot has its own prompt, but no Windows session store or rename tracking.
-    if (wiredTab?.wslDistro) promptDrafts.set(id, new PromptDraft())
+    if (wiredTab?.wslDistro) {
+      // Keep the same draft invalidation rules, without ever consulting the Windows store.
+      forgetSessionName(id)
+      if (!wiredTab.remote) trackSessionName(id, null, false)
+      else promptDrafts.set(id, new PromptDraft())
+    }
     quoteTrust.set(session, new TrustScreenTracker())
   }
   session.on('session-record-reset', (reason: string) => {
@@ -5004,12 +5008,21 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
     }
     const previous = tabsState.tabs.find(candidate => candidate.id === id)?.lastSessionId
     if (previous !== sessionId) {
-      transferGrants.delete(session)
+      const grant = transferGrants.get(session)
+      // Codex and Antigravity report their first ID from verified Linux discovery after launch.
+      if (grant?.linux && grant.sessionId === null && previous === null && isForkSessionId(sessionId)
+        && (grant.linux.cli === 'codex' || grant.linux.cli === 'antigravity') && grant.linux.launchId === wslLaunchIds.get(session)) {
+        grant.sessionId = sessionId
+      } else transferGrants.delete(session)
       taskWarnings.clear(id)
     }
     if (previous && previous !== sessionId) {
       titleRequests.get(id)?.abort()
       cancelGeneratedRename(id, true)
+      if (wiredTab?.wslDistro) {
+        copilotNames.delete(id)
+        tabsState = confirmTabRename(tabsState, id)
+      }
       renamesSent.delete(id)
       wslLocalConversations.delete(session)
       wslMeetings.get(session)?.close()
@@ -5034,7 +5047,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
       unverifiedSwitchSources.set(id, sessionId)
       void verifyDiscoveredCloseSummary(session, tab.cli, sessionId)
     }
-    if (tab?.wslDistro && !tab.cli) {
+    if (tab?.wslDistro && !tab.remote && !tab.cli) {
       const target = desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId)?.wsl
       if (target?.name === tab.wslDistro) wslTelemetry.associate(target.guid, sessionId, tab.sideChat === true)
     } else if (tab && !tab.remote && !tab.cli) usageService?.associate(sessionId, tab.sideChat === true)
@@ -5351,7 +5364,7 @@ async function wslWorktreeSession(source: WorkspaceProfile, title: string | null
     if (chosen === undefined) {
       const name = where.name ?? worktreeNameFor(title ?? source.name)
       const answer = await wsl.forProfile(source.id).call({ op: 'worktree', name, timeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
-        ...(where.start === undefined ? {} : { start: where.start }) })
+        ...(where.start === undefined ? {} : { start: where.start }) }, () => { starter.check(); ready() })
       path = wslWorktreeFolder(answer, name, target.root)
       if (path) starter.made?.(path)
       made = `The worktree ${name} was created${path ? ` at ${path}` : ''}, but its session did not start`
@@ -5392,40 +5405,52 @@ interface WslSideStart {
 /** `worktree`: the linked worktree the session runs in instead of the workspace's folder. The caller has just had Linux confirm it. */
 async function startWslTab(profile: WorkspaceProfile, request: WslSession, privateOverrides: boolean, expectedActiveProfileId?: string | null,
   worktree?: SessionWorktreeInfo, checkSwitch?: (cwd: string) => Promise<void>,
-  onCreated?: ((tabId: string, session: PtySession) => void) | null, files?: WslLaunchFiles, rule?: RuleLaunch, side?: WslSideStart): Promise<DesktopState> {
+  onCreated?: ((tabId: string, session: PtySession) => void) | null, files?: WslLaunchFiles, rule?: RuleLaunch, side?: WslSideStart,
+  checkTransfer?: (cwd: string) => Promise<void>, remoteId?: string | null): Promise<DesktopState> {
   const target = profile.wsl
   if (!target) throw new Error('Choose a WSL workspace.')
-  if (!!side !== !!request.side) throw new Error('A side chat needs its restrictions.')
+  if (!!side !== !!request.side || (side && (remoteId || checkTransfer))) throw new Error('A side chat needs its restrictions.')
+  const workspace = workspaceIdentity(profile)
+  const checkRemote = () => {
+    const current = activeWorkspaceProfile(desktopConfig)
+    if (!current || workspaceIdentity(current) !== workspace || shuttingDown()) {
+      throw new Error('The selected workspace changed. Reopen Connect to remote.')
+    }
+  }
   pendingSessionCreations++
   let prepared: Awaited<ReturnType<typeof prepareWslSession>>
   try {
     const launchRequest = rule && (rule.action ?? 'review') === 'review' && request.cli === 'claude' && worktree
       ? { ...request, reviewRoot: target.root } : request
-    prepared = await prepareWslSession(wsl.forSession(profile.id, worktree?.path), launchRequest, wslDiscovery(profile.id, worktree?.path), undefined,
-      side ? undefined : wslMeetingFor(profile, request.cli, worktree?.path), side ? undefined : wslWorkflows(),
-      side ? undefined : wslToolsFor(profile, request.cli, worktree?.path, rule), checkSwitch, rule, observeWslSession)
+    const client = wsl.forSession(profile.id, worktree?.path)
+    prepared = remoteId ? await prepareWslRemote(client, remoteId, checkRemote)
+      : await prepareWslSession(client, launchRequest, wslDiscovery(profile.id, worktree?.path), undefined,
+        side ? undefined : wslMeetingFor(profile, request.cli, worktree?.path), side ? undefined : wslWorkflows(),
+        side ? undefined : wslToolsFor(profile, request.cli, worktree?.path, rule), checkSwitch, rule, observeWslSession, checkTransfer)
     if (checkSwitch) await checkSwitch(worktree?.path ?? target.root)
+    if (checkTransfer) await checkTransfer(worktree?.path ?? target.root)
     await files?.check(worktree)
   } finally { pendingSessionCreations-- }
   if (shuttingDown()) throw new Error('The app is shutting down or updating.')
   if (expectedActiveProfileId !== undefined && desktopConfig.activeProfileId !== expectedActiveProfileId) return snapshot()
   assertWorkspaceListed(profile)
+  if (remoteId) checkRemote()
   // Preparing took a while: the main tab may be gone, changed or already paired by now.
   side?.check()
   const { session, config } = prepared
   const id = `tab-${nextTabSequence++}`
   const cli = request.cli
   const previousProfileId = desktopConfig.activeProfileId
-  assertSavedTabCapacity(profile.id)
+  if (!remoteId) assertSavedTabCapacity(profile.id)
   const before = selectionBeforeLaunch(profile.id)
   if (rule && !rule.authorized()) throw new Error('Automatic work was paused')
   const withTab = createTab(tabsState, {
-    id, title: request.title || (cli === 'copilot' ? profile.name : sessionCliLabel(cli)),
+    id, title: remoteId ? `Remote ${remoteId.slice(0, 12)}` : request.title || (cli === 'copilot' ? profile.name : sessionCliLabel(cli)),
     ...(cli !== 'copilot' ? { cli, ...(request.config ? { otherCliConfig: request.config } : {}) } : {}),
     browserProfileId: selectBrowserProfileId(undefined, tabsState.tabs.map(tab => tab.browserProfileId)),
     workspaceProfileId: profile.id, wslDistro: target.name,
-    remote: false, lastSessionId: session.lastSessionId, privateOverrides,
-    launchWorktree: false, autoTitle: false, ...config,
+    remote: !!remoteId, lastSessionId: session.lastSessionId, privateOverrides: !remoteId && privateOverrides,
+    launchWorktree: false, autoTitle: !remoteId && !side && cli === 'copilot' && !request.title && !rule && !checkSwitch, ...config,
     ...(worktree ? { wslWorktree: worktree, ...(rule?.action === 'delivery' ? {issueDelivery:true} : {}) } : {}),
     ...(side ? { sideChat: true as const, sideParentTabId: side.parentTabId, ...(side.forkFrom !== undefined ? { sideForkSourceId: side.forkFrom } : {}) } : {}),
   }, desktopConfig.maxSessionTabs)
@@ -5442,7 +5467,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
   broadcastState()
   refreshMenus()
   wireSessionEvents(id, session)
-  openDocument(id, !rule && (!onCreated || !!checkSwitch))
+  openDocument(id, !rule && !checkTransfer && (!onCreated || !!checkSwitch))
   try {
     await queueTabTransition(id, async () => {
       if (shuttingDown()) throw new Error('The app is shutting down or updating.')
@@ -5495,6 +5520,8 @@ async function startSessionTab(
     /** WSL only: with `sideChat`, the conversation `forkWslSideChat` prepared. */
     wslSide?: WslSideStart
     wslFiles?: WslLaunchFiles
+    /** Fresh WSL import. Check the exact destination again after any helper setup. */
+    checkTransfer?: (cwd: string) => Promise<void>
     /** A reviewed agent switch must still refer to the same source, folder and launch settings. */
     checkSwitch?: (cwd: string) => Promise<void>
     /** WSL only: a rule starts this session, in the background and with its own first prompt. */
@@ -5512,10 +5539,12 @@ async function startSessionTab(
   if (!sideOptions.reviewer && !connectSessionId) assertSavedTabCapacity(profile.id)
   if (profile.wsl) {
     const side = sideOptions.wslSide
-    if (!!sideOptions.sideChat !== !!side || (side && (sideOptions.checkSwitch || sideOptions.ruleLaunch || sideOptions.wslFiles || sideOptions.wslFanOut))
-      || sideOptions.scheduledSpawn || sideOptions.authorizeAutomatic || sideOptions.reviewer
-      || sideOptions.worktreePath || connectSessionId || attachmentPaths.length || sessionPermissionModeOverride
-      || (onCreated && !sideOptions.checkSwitch && !sideOptions.ruleLaunch && !(sideOptions.wslFanOut && sideOptions.wslWorktree))) {
+    if (!!sideOptions.sideChat !== !!side || (side && (sideOptions.checkSwitch || sideOptions.checkTransfer || sideOptions.ruleLaunch || sideOptions.wslFiles || sideOptions.wslFanOut))
+      || sideOptions.scheduledSpawn || sideOptions.authorizeAutomatic || sideOptions.reviewer || sideOptions.worktreePath || attachmentPaths.length
+      || (sideOptions.wslFanOut && (!sideOptions.wslWorktree || sideOptions.checkSwitch || sideOptions.checkTransfer || sideOptions.ruleLaunch))
+      || (onCreated && !sideOptions.checkSwitch && !sideOptions.ruleLaunch && !sideOptions.checkTransfer && !sideOptions.wslFanOut)
+      || (connectSessionId && (side || sideOptions.cli || sideOptions.wslWorktree || sideOptions.wslFiles || onCreated || restoreLastSessionId
+        || sideOptions.checkSwitch || sideOptions.checkTransfer || sideOptions.ruleLaunch || resumeModeOverride !== 'new')) || sessionPermissionModeOverride) {
       throw new Error('This session action is unavailable in a WSL workspace.')
     }
     if (shuttingDown()) throw new Error('The app is shutting down or updating.')
@@ -5528,7 +5557,7 @@ async function startSessionTab(
       ...(side ? { side: side.forkFrom !== undefined ? { forkFrom: side.forkFrom } : {} } : {}),
       ...(sideOptions.checkSwitch ? { imported: true } : {}),
     }, sideOptions.privateOverrides ?? desktopConfig.browserOverrides === 'private', sideOptions.expectedActiveProfileId, sideOptions.wslWorktree,
-    sideOptions.checkSwitch, onCreated, sideOptions.wslFiles, sideOptions.ruleLaunch, side)
+    sideOptions.checkSwitch, onCreated, sideOptions.wslFiles, sideOptions.ruleLaunch, side, sideOptions.checkTransfer, connectSessionId)
   }
   if (sideOptions.wslSide) throw new Error('Only a WSL side chat starts this way.')
   if (sideOptions.ruleLaunch) throw new Error('Only a WSL session starts this way.')
@@ -6940,7 +6969,7 @@ function renameSessionTab(tabId: string, title: string, generated?: GeneratedRen
   cancelGeneratedRename(tabId)
   tabsState = renameTab(tabsState, tabId, title)
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
-  const sync = tab && !tab.cli && !tab.wslDistro
+  const sync = tab && !tab.cli && !tab.remote
   if (sync && generated) generatedRenames.set(tabId, generated)
   if (!sync) tabsState = confirmTabRename(tabsState, tabId)
   syncTabState()
@@ -6976,7 +7005,7 @@ const wslReviewIntents = new WeakMap<PtySession, WslReviewIntent>()
 const otherCliInput = new Map<string, { session: PtySession; draft: PromptDraft; trust: TrustScreenTracker }>()
 /** CLIs whose last skills provisioning failed; a later success clears the entry. */
 const skillProvisioningFailed = new Map<SessionCli, string>()
-const copilotNames = new Map<string, { sessionId: string; mtimeMs: number; value: CopilotSessionName | null }>()
+const copilotNames = new Map<string, { sessionId: string; mtimeMs: number; stamp?: number; value: CopilotSessionName | null }>()
 // Only submitted commands can produce a late user_named acknowledgement.
 interface SubmittedRename { title: string; at: number; desktop: boolean }
 const renamesSent = new Map<string, SubmittedRename[]>()
@@ -7060,9 +7089,9 @@ function cancelHeldInput(tabId: string,conversationChanged=false): void {
 }
 
 /** A new process for the tab: its prompt starts empty, or on the resume picker. */
-function trackSessionName(tabId: string, env: NodeJS.ProcessEnv, picker: boolean): void {
+function trackSessionName(tabId: string, env: NodeJS.ProcessEnv | null, picker: boolean): void {
   cancelGeneratedRename(tabId)
-  sessionNameRoots.set(tabId, copilotSessionRoot(env))
+  if (env) sessionNameRoots.set(tabId, copilotSessionRoot(env))
   promptDrafts.set(tabId, new PromptDraft({ awaitingFirstEnter: picker }, input => {
     // Opening a picker does not change the recipient. Hold the command
     // until dismissal and recheck its original binding before delivery.
@@ -7077,7 +7106,7 @@ function trackSessionName(tabId: string, env: NodeJS.ProcessEnv, picker: boolean
     // Before an edit, polling may already have seen the requested sidebar
     // name while still waiting for older commands. Do not resend it on top
     // of the edit after dropping that queue.
-    const sidebar = pending && (input.kind === 'rename' || (input.kind === 'uncertain'
+    const sidebar = pending && (input.kind === 'rename' || (!env && input.kind === 'switch') || (input.kind === 'uncertain'
       && renameCommand(pending.title) === '/rename ' + knownSessionName(pending)?.name))
     if (generated || sidebar) {
       // A later typed command supersedes either source. Preserve a manually
@@ -7124,19 +7153,54 @@ function sessionNameAction(tab: DesktopSessionTab) {
   return nameSyncAction(tab, saved, typing ? [...(awaiting ?? []), typing.title] : awaiting)
 }
 
-async function readSessionName(tabId: string): Promise<void> {
+/** Passive name reads must never connect to a distribution. The worker proves the Linux process and conversation. */
+async function linuxName(tab: DesktopSessionTab, checkIdle: boolean, known?: number): Promise<WslNameRead | null> {
+  const { id: tabId, workspaceProfileId, lastSessionId: id, wslWorktree } = tab
+  const session = managedTabs.get(tabId)?.session
+  const launchId = session && wslLaunchIds.get(session)
+  const profile = desktopConfig.profiles.find(item => item.id === workspaceProfileId)
+  if (!session || !launchId || !id || !profile?.wsl || profile.wsl.name !== tab.wslDistro || tab.cli || tab.remote
+    || tab.reviewer || tab.tempReviewer || tab.issueDelivery || tab.invalidWslWorktree) return null
+  const client = wsl.existingSession(profile.id, wslWorktree?.path)
+  const location = workspaceIdentity(profile)
+  if (!client || client.target.guid !== profile.wsl.guid || client.target.name !== profile.wsl.name
+    || client.target.root !== (wslWorktree?.path ?? profile.wsl.root)) return null
+  const current = () => {
+    const live = tabsState.tabs.find(item => item.id === tabId)
+    const project = desktopConfig.profiles.find(item => item.id === profile.id)
+    return live?.status === 'running' && session.acceptsInput && !inputTransitionPending(tabId)
+      && live.workspaceProfileId === workspaceProfileId && live.wslDistro === tab.wslDistro && live.wslWorktree?.path === wslWorktree?.path
+      && project && workspaceIdentity(project) === location && client.started && wslLaunchIds.get(session) === launchId
+      && sameSessionRecipient(tabId, session, id)
+  }
+  if (!current()) return null
+  const read = await client.call({ op: 'session-name', id, launchId, project: profile.wsl.root, checkIdle, ...(known === undefined ? {} : { known }) }).catch(() => null)
+  if (!read || !current() || !Number.isFinite(read.stamp) || !Number.isFinite(read.ageMs) || read.ageMs < 0
+    || (read.value !== null && (!read.value || typeof read.value.userNamed !== 'boolean' || typeof read.value.name !== 'string'
+      || !read.value.name.trim() || read.value.name.length > MAX_COPILOT_NAME_CHARS || /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(read.value.name)))
+    || (checkIdle && (typeof read.idle !== 'string' || !read.idle || read.idle.length > 512))) return null
+  return read
+}
+
+async function readSessionName(tabId: string): Promise<boolean> {
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
   const root = sessionNameRoots.get(tabId)
-  if (!tab || tab.remote || !tab.lastSessionId || !root) return
+  if (!tab || tab.remote || !tab.lastSessionId || (!tab.wslDistro && !root)) return false
   const sessionId = tab.lastSessionId
   const known = copilotNames.get(tabId)
   // Two writes can share an mtime. During a rename compare the actual name
   // as well, even when the timestamp cache would skip the read.
   const previous = known?.sessionId === sessionId ? known : undefined
   const tracking = titleRequests.has(tabId) || tab.renamePending || renamesSent.has(tabId)
-  const read = await readCopilotSessionName(root, sessionId, tracking ? undefined : previous)
+  const started = Date.now()
+  const linux = tab.wslDistro && await linuxName(tab, false, tracking ? undefined : previous?.stamp)
+  // Compare file age in the guest's own clock. Preserve the host estimate for an unchanged stamp.
+  const read = linux ? { value: linux.value, stamp: linux.stamp,
+    mtimeMs: previous?.stamp === linux.stamp ? previous.mtimeMs : started - linux.ageMs }
+    : !tab.wslDistro && root && await readCopilotSessionName(root, sessionId, tracking ? undefined : previous)
+  if (!read) return false
   const current = tabsState.tabs.find(candidate => candidate.id === tabId)
-  if (current?.lastSessionId !== sessionId || copilotNames.get(tabId) !== known) return
+  if (current?.lastSessionId !== sessionId || copilotNames.get(tabId) !== known) return false
   copilotNames.set(tabId, { sessionId, ...read })
   const generated = generatedRenames.get(tabId)
   const request = titleRequests.get(tabId)
@@ -7168,7 +7232,7 @@ async function readSessionName(tabId: string): Promise<void> {
     if (!sent.length) renamesSent.delete(tabId)
     if (generated) generated.previous = read.value
     if (request) request.copilotName = read.value
-    return
+    return true
   }
   if (generated && read.value?.userNamed && read.value.name !== current.title
     && (!generated.previous?.userNamed || generated.previous.name !== read.value.name)) {
@@ -7181,6 +7245,7 @@ async function readSessionName(tabId: string): Promise<void> {
     if (current.renamePending && current.title === read.value.name) request.copilotName = read.value
     else request.abort()
   }
+  return true
 }
 
 /** A narrow prompt omits the sidebar shortcut. Classify only the fresh
@@ -7197,6 +7262,8 @@ function promptAfterSelection(draft: PromptDraft): boolean {
 /** A retry or close can be much later than the click. Verify the original
  * recipient afresh, then recheck the queue and prompt after the async probe. */
 async function sendSessionRename(tabId: string, closing = false): Promise<boolean> {
+  const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+  if (tab?.wslDistro) return !closing && sendLinuxRename(tab)
   const generated = generatedRenames.get(tabId)
   if (generated) {
     const { session, sessionId } = generated
@@ -7209,6 +7276,67 @@ async function sendSessionRename(tabId: string, closing = false): Promise<boolea
       || !sameSessionRecipient(tabId, session, sessionId)) return false
   }
   return typeSessionRename(tabId, closing, generated)
+}
+
+/** A Linux rename needs fresh proof at both boundaries. A failed second check leaves the visible draft for the person. */
+async function sendLinuxRename(tab: DesktopSessionTab): Promise<boolean> {
+  const { id: tabId, lastSessionId: id } = tab
+  const session = managedTabs.get(tabId)?.session
+  const draft = promptDrafts.get(tabId)
+  const action = sessionNameAction(tab)
+  if (!session || !draft || !id || action.kind !== 'rename') return false
+  const command = renameCommand(action.title)
+  if (!command || cleanTransferText(command) !== command) return false
+  const generated = generatedRenames.get(tabId)
+  const revision = draft.revision
+  const baseline = copilotNames.get(tabId)
+  const valid = () => {
+    const live = tabsState.tabs.find(candidate => candidate.id === tabId)
+    const next = live && sessionNameAction(live)
+    const sent = renamesSent.get(tabId)?.at(-1)
+    return next?.kind === 'rename' && next.title === action.title && generatedRenames.get(tabId) === generated
+      && (!generated || (generated.session === session && generated.sessionId === id))
+      && sameSessionRecipient(tabId, session, id) && promptDrafts.get(tabId) === draft && draft.revision === revision
+      && !(sent?.title === action.title && Date.now() - sent.at < 15_000) && !transferGrants.has(session)
+      && !titleRequests.has(tabId) && !meetingHub.meetingOf(tabId) && !meetingOutbox.inTurn(tabId)
+      && !meetingOutbox.readyTabs().includes(tabId) && !desktopSendTurns.has(tabId) && !automaticTurns.has(tabId)
+      && !meetingJournalTurns.has(tabId) && !keepGoingLoops.has(tabId) && !inputTransitionPending(tabId)
+  }
+  const ready = () => valid() && !heldInput.has(tabId) && wslPromptReady(tabId, session, 'paste')
+  if (!ready()) return false
+  const proof = await linuxName(tab, true)
+  if (!proof || !ready() || proof.stamp !== baseline?.stamp || proof.value?.name !== baseline.value?.name
+    || proof.value?.userNamed !== baseline.value?.userNamed) return false
+  const held: string[] = []
+  heldInput.set(tabId, held)
+  wslDeliveryHolds.add(held)
+  const holding = () => heldInput.get(tabId) === held
+  const landed = () => {
+    const composer = session.wslPasteComposer
+    return composer?.state === 'text' && composer.text === command.replace(/\s+/g, '') && wslPasteLanded(session, command)
+  }
+  const canEnter = () => holding() && held.every(isPassiveTerminalInput) && valid() && landed()
+    && wslPromptReady(tabId, session, 'enter')
+  try {
+    session.write(command, 'rename')
+    const until = Date.now() + 1_500
+    while (holding() && !landed() && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 100))
+    if (!canEnter()) return false
+    const after = await linuxName(tab, true)
+    if (!after || !canEnter() || proof.idle !== after.idle || proof.stamp !== after.stamp
+      || proof.value?.name !== after.value?.name || proof.value?.userNamed !== after.value?.userNamed) return false
+    session.write('\r', 'rename')
+    draft.commandOpensNoDialog()
+    recordSubmittedRename(tabId, action.title, Date.now())
+    heldInput.delete(tabId)
+    for (const data of held) session.write(data)
+    return true
+  } finally {
+    if (holding()) {
+      if (sameSessionRecipient(tabId, session, id) && draft.revision === revision) draft.note(command)
+      cancelHeldInput(tabId)
+    }
+  }
 }
 
 /**
@@ -13817,7 +13945,7 @@ function forgetMeetingSession(tabId: string): void {
 
 /** Reads the session's name and acts on it: an unnamed tab takes Copilot's name, and a named one renames the session. */
 async function syncSessionName(tabId: string): Promise<boolean> {
-  await readSessionName(tabId)
+  if (!await readSessionName(tabId)) return false
   return applySessionName(tabId)
 }
 
@@ -13838,12 +13966,25 @@ async function applySessionName(tabId: string): Promise<boolean> {
   return false
 }
 
+const pollingLinuxNames = new WeakSet<PtySession>()
+
 async function refreshSessionNames(): Promise<void> {
   let changed = false
+  const linux: Promise<void>[] = []
   for (const tab of [...tabsState.tabs]) {
-    if (!tab.wslDistro && !tab.remote && tab.lastSessionId) changed = await syncSessionName(tab.id) || changed
+    if (tab.remote || !tab.lastSessionId) continue
+    if (!tab.wslDistro) {
+      changed = await syncSessionName(tab.id) || changed
+      continue
+    }
+    const session = managedTabs.get(tab.id)?.session
+    if (!session || tab.cli || tab.status !== 'running' || (!tab.autoTitle && !tab.renamePending)
+      || pollingLinuxNames.has(session) || titleRequests.has(tab.id) || heldInput.has(tab.id)) continue
+    pollingLinuxNames.add(session)
+    linux.push(syncSessionName(tab.id).then(publishSessionNames).finally(() => pollingLinuxNames.delete(session)))
   }
   publishSessionNames(changed)
+  await Promise.all(linux)
 }
 
 // The immediate sync can confirm the name before the periodic poll sees
@@ -13859,6 +14000,7 @@ function publishSessionNames(changed: boolean): void {
 /** Before a tab closes: a rename that is still waiting goes to Copilot now, so the session keeps the tab's name. Skipped
  * while Copilot is mid-turn, since only Ctrl+C would make room and that would cancel the turn. */
 async function flushSessionName(tabId: string): Promise<void> {
+  if (tabsState.tabs.find(tab => tab.id === tabId)?.wslDistro) return
   const held = heldInput.get(tabId)
   if (held) await renameInPrompt.get(held)?.entered
   // The normal poll waits for quiet after a selection. Closing gets just
@@ -14348,7 +14490,7 @@ async function prepareWslRestart(tab: RestoredTab | DesktopSessionTab, profile: 
   if (catalog && (client.target.guid !== catalog.location.guid || client.target.name !== catalog.location.name
     || client.target.root !== catalog.cwd)) throw new Error('The WSL connection changed. Reopen this workspace.')
   const prepared = await prepareWslSession(client, {
-    cli, title: tab.title, config: side ? otherCliModelSelection(tab.otherCliConfig) : tab.otherCliConfig,
+    cli, title: tab.autoTitle && !side ? null : tab.title, config: side ? otherCliModelSelection(tab.otherCliConfig) : tab.otherCliConfig,
     launch: { ...profile.launch, worktree: false }, preset: side ? 'read-only' : tab.sessionPermissionPreset ?? profile.permissionPreset,
     resumeMode: 'auto-resume', id, ...(catalog || tab.requireStoredWslSession ? { requireStored: true as const } : {}),
     ...(side ? { side: cli === 'claude' && tab.sideForkSourceId ? { forkFrom: tab.sideForkSourceId } : {} } : {}),
@@ -14379,6 +14521,7 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
     previous.removeAllListeners()
     managedTabs.delete(tabId)
   }
+  forgetSessionName(tabId)
   try {
     // A final store scan or an exit flush can turn a new launch into a resume.
     if (previous) ({ prepared, worktree } = await prepareWslRestart(tab, profile, previous, catalog))
@@ -15057,8 +15200,8 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab,
     ...(candidate.launchWorktreePath && !candidate.sideChat ? { launchWorktreePath: candidate.launchWorktreePath } : {}),
     ...(candidate.issueDelivery!==undefined && (profile.wsl ? wslWorktree : candidate.launchWorktreePath) && !candidate.sideChat ? { issueDelivery: candidate.issueDelivery } : {}),
     ...(candidate.ownsLaunchWorktree && candidate.launchWorktreePath && !candidate.sideChat && !profile.wsl ? { ownsLaunchWorktree: true as const } : {}),
-    // A saved tab from an older release has no flag; one still titled with the project's name was never renamed.
-    autoTitle: candidate.autoTitle ?? candidate.title === profile.name,
+    // Older WSL labels were Desktop-only. Keep them unless explicitly marked automatic.
+    autoTitle: candidate.autoTitle ?? (!profile.wsl && candidate.title === profile.name),
     renamePending: candidate.renamePending === true,
     ...(candidate.withholdAutoStart ? { withholdAutoStart: true as const } : {}),
     ...(candidate.moveOnResume ? { moveOnResume: true as const } : {}),
@@ -15492,7 +15635,7 @@ async function renameFromHistory(event: IpcMainInvokeEvent, tabId: string): Prom
   if (!tab || !session || !isCatalogTab(tab, knownReviewerSessionIds) || configWritesBlocked
     || inputTransitionPending(tabId) || ambiguousCloseSummarySessions.has(session)) return titleUnavailable
   if (titleRequests.has(tabId)) return null
-  if (!tab.cli && !tab.wslDistro && promptDrafts.get(tabId)?.canNameFromHistory() === false) {
+  if (!tab.cli && promptDrafts.get(tabId)?.canNameFromHistory() === false) {
     return retryTitle
   }
 
@@ -15535,7 +15678,18 @@ async function renameFromHistory(event: IpcMainInvokeEvent, tabId: string): Prom
       }
       const client = await wslSessionClient(profile, live.wslWorktree?.path, tabId)
       if (!linuxCurrent()) return null
+      if (cli === 'copilot') {
+        // Unlike background name polling, this explicit request may reopen the Linux worker.
+        await client.open()
+        if (!linuxCurrent()) return null
+        if (!await readSessionName(tabId)) return titleUnavailable
+        if (!linuxCurrent()) return null
+        if (!readyForHistoryTitle(tabId)) return retryTitle
+        controller.copilotName = knownSessionName(live) ?? null
+      }
       title = await client.call({ op: 'session-title', source: { cli, id: sessionId, launchId } })
+      if (!linuxCurrent()) return null
+      if (cli === 'copilot' && !await readSessionName(tabId)) return titleUnavailable
       if (!linuxCurrent()) return null
     } else {
       const launch = session.closeSummaryLaunch
@@ -15558,7 +15712,7 @@ async function renameFromHistory(event: IpcMainInvokeEvent, tabId: string): Prom
     if (!matches()) return null
     if (!validSessionTitle(title)) return noTitle
     titleRequests.delete(tabId)
-    renameSessionTab(tabId, title, cli === 'copilot' && !live.wslDistro
+    renameSessionTab(tabId, title, cli === 'copilot'
       ? { session, sessionId, previous: controller.copilotName ?? null } : undefined)
     return null
   }
@@ -15708,6 +15862,8 @@ async function closedCatalogSession(tab: DesktopSessionTab, sessionId: string | 
         title: tab.title.slice(0, 200), lastSessionId: sessionId, lastActivityAt: tab.lastActivityAt,
         ...(tab.wslWorktree ? { wslWorktree: tab.wslWorktree } : {}),
         ...(switchRecipients.has(tab.id) ? { switched: true as const } : {}),
+        ...(unverifiedSwitchSources.get(tab.id) === sessionId ? { unverifiedDiscovery: true as const } : {}),
+        ...(tab.renamePending && !generatedRenames.has(tab.id) && tab.lastSessionId === sessionId ? { renamePending: true as const } : {}),
         ...(tab.cli ? { cli: tab.cli } : {}),
         ...(tab.otherCliConfig ? { otherCliConfig: tab.otherCliConfig } : {}),
         ...(tab.sessionPermissionPreset ? { sessionPermissionPreset: tab.sessionPermissionPreset } : {}),
@@ -15794,12 +15950,66 @@ function catalogWorkspace(row: ClosedDesktopSession): WorkspaceProfile | undefin
     : !profile.wsl && samePath(profile.path, row.workspacePath)))
 }
 
+/** An explicit export may start the original distribution, never a worker for a removed or substituted workspace. */
+async function previewWslTransfer(id: string, entry?: OpenCatalogSession, closed?: ClosedDesktopSession): Promise<SessionTransfer> {
+  const profile = entry?.profile ?? (closed && catalogWorkspace(closed))
+  const tab = entry?.tab ?? closed?.tab
+  const live = entry?.kind === 'live' ? entry.tab : undefined
+  const stale = 'The WSL conversation or its workspace changed. Reopen Sessions and try again.'
+  if (!tab || !profile?.wsl || tab.sideChat || tab.invalidWslWorktree || (closed && closed.wsl?.name !== profile.wsl.name)
+    || (live && (!isCatalogTab(live, knownReviewerSessionIds) || live.wslDistro !== profile.wsl.name || inputTransitionPending(live.id)))) throw new Error(stale)
+  const cli = tab.cli ?? 'copilot'
+  const manual: SessionTransfer = { version: 1, cli, partial: true, text: '' }
+  const sessionId = tab.lastSessionId
+  const native = catalogNativeKey(tab, profile.wsl)
+  const session = live && managedTabs.get(live.id)?.session
+  const launchId = session?.acceptsInput ? wslLaunchIds.get(session) : null
+  const worktree = tab.wslWorktree
+  const location = { ...profile.wsl }
+  const cwd = worktree?.path ?? location.root
+  if (!native || !isForkSessionId(sessionId) || ('unverifiedDiscovery' in tab && tab.unverifiedDiscovery)
+    || (live && unverifiedSwitchSources.get(live.id) === sessionId)
+    || (session && ambiguousCloseSummarySessions.has(session))) return manual
+  if (live && ['running', 'approval-needed'].includes(live.status) && !launchId) throw new Error(stale)
+  if (launchId === undefined || (closed && closed.cwd !== cwd)) throw new Error(stale)
+  const check = () => {
+    const matches = openCatalogSessions().filter(row => row.id === id || openNativeKey(row) === native)
+    const archived = desktopSessionArchive().closed.filter(row => row.id === id || closedNativeKey(row) === native)
+    const current = entry ? matches[0] : archived[0]
+    if (shuttingDown() || !current || current.id !== id || (entry
+      ? matches.length !== 1 || matches[0]?.kind !== entry.kind || matches[0].profile !== profile
+      : matches.length || archived.length !== 1 || !closed || closeBinding(archived[0]!) !== closeBinding(closed))
+      || (live && (matches[0]?.kind !== 'live' || matches[0].tab.id !== live.id || inputTransitionPending(live.id)
+        || matches[0].tab.status !== live.status || managedTabs.get(live.id)?.session !== session
+        || (session && (!sameSessionRecipient(live.id, session, sessionId) || (session.acceptsInput ? wslLaunchIds.get(session) : null) !== launchId))))) {
+      throw new Error(stale)
+    }
+    checkCatalogTarget(current.tab, profile, { profile, native, location, cwd })
+  }
+  const verify = async () => {
+    check()
+    await checkDistribution(location)
+    check()
+    if (worktree) {
+      const linked = await confirmWslWorktree(profile, cwd, live?.id)
+      if (!linked || linked.branch !== worktree.branch) throw new Error('The original WSL worktree is unavailable or has changed.')
+      check()
+    }
+  }
+  await verify()
+  const data = await wsl.forSession(profile.id, worktree?.path).call({ op: 'session-export', source: { cli, id: sessionId, launchId } })
+  await verify()
+  if (!data) return manual
+  if (data.cli !== cli) throw new Error(stale)
+  return data.text === '' ? manual : validateTransfer(data)
+}
+
 // Resolve a catalog entry again here. The renderer never supplies a native ID, store path or working directory.
 async function previewSessionTransfer(id: string, verifiedFolder?: string): Promise<SessionTransfer> {
   const entry = openCatalogSessions().find(item => item.id === id)
   const closed = entry ? undefined : desktopSessionArchive().closed.find(item => item.id === id)
   const tab = entry?.tab ?? closed?.tab
-  if (entry?.profile.wsl || closed?.wsl) throw new Error('WSL sessions cannot be exported.')
+  if (entry?.profile.wsl || closed?.wsl) return previewWslTransfer(id, entry, closed)
   const workspace = entry?.profile.path ?? closed?.workspacePath
   const saved = entry?.kind === 'saved' ? entry.tab : closed?.tab
   if (!tab || !workspace || !isCatalogTab(tab, knownReviewerSessionIds)
@@ -18769,7 +18979,16 @@ ipcMain.handle('desktop:switch-session-agent', (event, token: unknown, cli: unkn
 const transferFilters = [{ name: 'Session transfer', extensions: ['json'] }]
 // Bound to the original process, never serialized with a tab. Only the main window
 // keeps the preview text. Other CLIs already have their own startup trust tracker.
+interface LinuxTransferTarget {
+  profileId: string
+  cli: SessionCli
+  settings: string
+  worktree: SessionWorktreeInfo | null
+  launchId: string
+}
+
 let transferGrants = new WeakMap<PtySession, {
+  linux?: LinuxTransferTarget
   digest: string
   sessionId: string | null
   trust: TrustScreenTracker | null
@@ -18785,20 +19004,73 @@ function transferDigest(prompt: string): string {
   return createHash('sha256').update(prompt).digest('hex')
 }
 
-ipcMain.handle('desktop:start-session-transfer', async (event, profileId: unknown, cli: unknown, value: unknown) => {
-  transferWindow(event)
+function transferProfile(profileId: string, cli: SessionCli, settings: string): WorkspaceProfile {
   const profile = desktopConfig.profiles.find(item => item.id === profileId)
-  if (!profile || !SESSION_CLIS.some(choice => choice === cli)) throw new Error('Choose a workspace and CLI for the transfer.')
+  if (!profile || transferSettings(profile, cli) !== settings) throw new Error('The destination or its settings changed. Review the transfer again.')
+  return profile
+}
+
+function checkTransferWorktree(expected: SessionWorktreeInfo, actual: SessionWorktreeInfo | null): void {
+  if (actual?.path !== expected.path || actual.branch !== expected.branch) {
+    throw new Error('The selected Linux worktree or branch changed. Review the transfer again.')
+  }
+}
+
+ipcMain.handle('desktop:start-session-transfer', async (event, profileId: unknown, cli: unknown, value: unknown, target?: TransferDestination) => {
+  transferWindow(event)
+  if (typeof profileId !== 'string' || !SESSION_CLIS.some(choice => choice === cli) || !target) throw new Error('Choose a workspace and CLI for the transfer.')
   const choices = newSessionOptions({ cli, worktree: false })
+  const kind = choices.cli ?? 'copilot'
   const digest = transferDigest(transferPrompt(value))
   const grants = transferGrants
+  const { settings, worktree: selection } = target
+  const check = () => {
+    transferWindow(event)
+    if (grants !== transferGrants) throw new Error('The transfer was cancelled.')
+    return transferProfile(profileId, kind, settings)
+  }
+  const profile = check()
+  const chosen = profile.wsl ? savedWslWorktree(selection, profile.wsl.root) : null
+  if (selection !== null && !chosen && !(profile.wsl && selection === 'new')) throw new Error('Choose a valid destination folder.')
+  let worktree: SessionWorktreeInfo | null = null
+  const checkTransfer = async (cwd: string) => {
+    const current = check()
+    if (!current.wsl || cwd !== (worktree?.path ?? current.wsl.root)) throw new Error('The destination folder changed.')
+    await checkDistribution(current.wsl)
+    if (worktree) checkTransferWorktree(worktree, await confirmWslWorktree(check(), worktree.path))
+    check()
+  }
   let createdId: string | undefined
-  await createSessionTab(withSessionChoices(profile, choices), 'new', null, [], null, null, dialogChoices(choices),
-    null, null, (id, session) => {
-      createdId = id
-      grants.set(session, { digest, sessionId: session.lastSessionId, trust: choices.cli ? null : new TrustScreenTracker() })
+  const onCreated = (id: string, session: PtySession) => {
+    createdId = id
+    // Like a switch, the new tab can redraw private imported text into the terminal log.
+    switchRecipients.add(id)
+    const launchId = wslLaunchIds.get(session)
+    if (launchId) session.once('submit-input', () => grants.delete(session))
+    grants.set(session, {
+      digest, sessionId: session.lastSessionId, trust: choices.cli ? null : new TrustScreenTracker(),
+      ...(launchId ? { linux: { profileId, settings, worktree, cli: kind, launchId } } : {}),
     })
-  transferWindow(event)
+  }
+  const options = { ...dialogChoices(choices), ...(profile.wsl ? { checkTransfer } : {}) }
+  if (profile.wsl && selection !== null) {
+    // Detect missing tools before asking Linux to create a new checkout.
+    await checkDistribution(profile.wsl)
+    const installed = await wsl.forProfile(check().id).call({ op: 'clis' })
+    if (!installed.some(entry => entry.cli === kind && entry.error === null)) throw new Error('Install the selected CLI in this WSL distribution first.')
+    await checkDistribution(profile.wsl)
+    await wslWorktreeSession(check(), null, chosen ? { path: chosen.path } : {}, {
+      check, derive: current => current, onCreated,
+      options(confirmed) {
+        if (chosen) checkTransferWorktree(chosen, confirmed)
+        worktree = confirmed
+        return options
+      },
+    })
+  } else {
+    await createSessionTab(withSessionChoices(profile, choices), 'new', null, [], null, null, options, null, null, onCreated)
+  }
+  check()
   if (!createdId || !managedTabs.has(createdId)) throw new Error('The new session is no longer open.')
   return createdId
 })
@@ -18818,41 +19090,109 @@ ipcMain.handle('desktop:dismiss-session-transfer', (event, tabId: unknown) => {
   const session = typeof tabId === 'string' && managedTabs.get(tabId)?.session
   if (session) transferGrants.delete(session)
 })
-ipcMain.handle('desktop:paste-session-transfer', (event, tabId: unknown, value: unknown, promptConfirmed: unknown) => {
+function transferRecipient(event: IpcMainInvokeEvent, tabId: string, digest: string) {
   transferWindow(event)
-  if (typeof tabId !== 'string' || !ownsSessionTerminal(event, tabId) || activeWorkspaceRegularTabId() !== tabId || activeFocusedPeekTabId()) {
+  if (!ownsSessionTerminal(event, tabId) || activeWorkspaceRegularTabId() !== tabId || activeFocusedPeekTabId()) {
     throw new Error('Return to the imported session in the main window to paste.')
   }
   const tab = tabsState.tabs.find(item => item.id === tabId)
   const session = managedTabs.get(tabId)?.session
   const grant = session && transferGrants.get(session)
-  const prompt = transferPrompt(value)
-  if (!tab || !session || !grant || grant.digest !== transferDigest(prompt) || !sameSessionRecipient(tabId, session, grant.sessionId)) {
+  const linux = grant?.linux
+  if (!tab || !session || !grant || grant.digest !== digest || !sameSessionRecipient(tabId, session, grant.sessionId)
+    || !!tab.wslDistro !== !!linux || (linux && (linux.profileId !== tab.workspaceProfileId || linux.cli !== (tab.cli ?? 'copilot')
+      || linux.launchId !== wslLaunchIds.get(session) || linux.worktree?.path !== tab.wslWorktree?.path
+      || linux.worktree?.branch !== tab.wslWorktree?.branch || transferProfile(linux.profileId, linux.cli, linux.settings).wsl?.name !== tab.wslDistro))) {
     throw new Error('The session or its context changed. Check the destination before pasting manually.')
   }
   const other = tab.cli ? otherCliInput.get(tabId) : undefined
   const draft = tab.cli ? other?.draft : promptDrafts.get(tabId)
-  // Other CLIs report busy and approval states on screen, outside Copilot's event log.
   const screen = session.screenActivity
-  if (promptConfirmed !== true || tab.wslDistro || tab.remote || tab.sideChat || tab.reviewer || tab.tempReviewer
+  if (tab.remote || tab.sideChat || tab.reviewer || tab.tempReviewer
     || tab.status !== 'running' || !session.acceptsInput || !session.bracketedPaste || session.activity === 'working'
     || screen === 'working' || screen === 'approval-needed'
     || inputTransitionPending(tabId) || heldInput.has(tabId) || !draft?.empty || draft.beforeFirstEnter
-    || (tab.cli ? other?.session !== session || other.trust.blocked() || draft.panelMayBeOpen
-      : sessionDialogMayBeOpen(tabId) || grant.trust?.blocked())) {
+    || (tab.cli ? other?.session !== session || other.trust.blocked() || draft.panelMayBeOpen || draft.approvalPending
+      : sessionDialogMayBeOpen(tabId) || grant.trust?.blocked() || (linux && !wslPromptReady(tabId, session, 'paste')))) {
     throw new Error('Wait for an empty CLI prompt and close any dialogs first. You can also copy the context and paste manually.')
   }
+  return { session, grant, draft, revision: draft.revision, id: grant.sessionId }
+}
+
+/** Only the live Codex trust menu owns these printable keys. 1/y select trust and j/k move the highlight. */
+function codexTrustShortcut(session: PtySession, data: string): boolean {
+  if (!/^[1yjk]$/.test(data)) return false
+  const rows = session.currentScreenRows?.map(row => row.trim()).filter(Boolean)
+  return !!rows?.some(row => row.startsWith('Trust this folder?'))
+    && /^[›❯]?\s*1\. Trust and continue$/.test(rows.at(-3) ?? '')
+    && /^[›❯]?\s*2\. (?:Quit|Back to Agent Command Center)$/.test(rows.at(-2) ?? '')
+    && /^enter continue · esc (?:quit|back)(?: · \^c quit)?$/i.test(rows.at(-1) ?? '')
+}
+
+/** Copilot also accepts a numbered Yes without Enter. A transcript above a composer is not a menu. */
+function copilotTransferTrustMenu(session: PtySession): boolean {
+  if (session.copilotInputFrame) return false
+  const rows = session.currentScreenRows?.map(row => row.trim().replace(/^│\s*|\s*│$/g, '')).filter(Boolean)
+  return !!rows?.some((row, i) => row === 'Do you trust the files in this folder?'
+    && /^❯?\s*1\. Yes$/.test(rows[i + 1] ?? '') && /^❯?\s*2\. Yes, and remember\b/.test(rows[i + 2] ?? ''))
+}
+
+/** Classify the person's keys before the draft and startup trackers consume them. */
+function transferInputKind(tabId: string, session: PtySession, data: string): 'trust-navigation' | 'folder-trust' | 'empty-enter' | undefined {
+  const grant = transferGrants.get(session)
+  if (!grant?.linux) return
+  const other = otherCliInput.get(tabId)
+  if (other && other.session !== session) return
+  const trust = other?.trust ?? grant.trust
+  if (trust?.awaitingChoice && (/^(?:\x1b(?:\[|O)[AB]|\t|\x1b\[Z)+$/.test(data)
+    || (grant.linux.cli === 'codex' && codexTrustShortcut(session, data)))) return 'trust-navigation'
+  const numbered = trust?.awaitingChoice && (data === '1' || data === '2')
+  if (data !== '\r' && !numbered) return
+  const draft = other?.draft ?? promptDrafts.get(tabId)
+  if (!draft?.empty || draft.mayHaveRecalled || draft.beforeFirstEnter || draft.panelMayBeOpen || draft.awaitingConversation) return
+  // An optional Enter immediately after the number can still belong to the visible menu.
+  if (grant.linux.cli === 'copilot' && trust?.blocked() && copilotTransferTrustMenu(session)) return 'folder-trust'
+  if (data !== '\r') return
+  if (trust?.awaitingChoice || other || (session.idleCopilotPrompt === 'empty' && session.wslPasteComposer?.state === 'empty'
+    && session.copilotInputFrame?.empty !== false)) return 'empty-enter'
+}
+
+ipcMain.handle('desktop:paste-session-transfer', async (event, tabId: unknown, value: unknown, promptConfirmed: unknown) => {
+  transferWindow(event)
+  if (typeof tabId !== 'string' || promptConfirmed !== true) throw new Error('Confirm the empty CLI prompt before pasting.')
+  const prompt = transferPrompt(value)
+  const digest = transferDigest(prompt)
+  const { session, grant, draft, revision, id } = transferRecipient(event, tabId, digest)
+  const target = grant.linux
+  if (target) {
+    const { profileId, cli, settings, worktree, launchId } = target
+    const profile = transferProfile(profileId, cli, settings)
+    if (!profile.wsl) throw new Error('The destination workspace changed.')
+    await checkDistribution(profile.wsl)
+    if (worktree) checkTransferWorktree(worktree, await confirmWslWorktree(profile, worktree.path))
+    transferProfile(profileId, cli, settings)
+    const client = wsl.forSession(profileId, worktree?.path)
+    const valid = await client.call({ op: 'transfer-ready', cli, id, launchId,
+      ...(worktree ? { linked: { project: profile.wsl.root, branch: worktree.branch } } : {}) })
+    const current = transferRecipient(event, tabId, digest)
+    if (valid !== true || current.session !== session || current.id !== id || current.grant !== grant || current.draft !== draft || current.revision !== revision) {
+      throw new Error('Could not verify the empty Linux conversation. Check the destination before pasting manually.')
+    }
+  }
   // A validated transfer can exceed the usual task limit. Paste it intact, without Enter.
-  const paste = taskPasteSequence(prompt, prompt.length)
   transferGrants.delete(session)
-  writePromptPaste(tabId, session, paste)
+  writePromptPaste(tabId, session, taskPasteSequence(prompt, prompt.length))
 })
 
-ipcMain.handle('desktop:preview-session-transfer', (event, rawId: unknown) => {
+ipcMain.handle('desktop:preview-session-transfer', async (event, rawId: unknown) => {
   transferWindow(event)
   const id = normalizeCatalogId(rawId)
   if (!id) throw new Error('Invalid Desktop session request')
-  return previewSessionTransfer(id)
+  const grants = transferGrants
+  const data = await previewSessionTransfer(id)
+  transferWindow(event)
+  if (grants !== transferGrants) throw new Error('The transfer was cancelled.')
+  return data
 })
 ipcMain.handle('desktop:save-session-transfer', async (event, value: unknown) => {
   const owner = transferWindow(event)
@@ -19096,18 +19436,25 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
   const session = managedTabs.get(tabId)?.session
   const intent = session && wslReviewIntents.get(session)
   const noteInput = (input: string, dialogShown = false) => notePromptInput(tabId, input, dialogShown)
+  const transferKey = session && transferInputKind(tabId, session, data)
   if (session) {
-    transferGrants.get(session)?.trust?.noteInput(data)
+    const transferTrust = transferGrants.get(session)?.trust
     const trust = quoteTrust.get(session)
     // Check before noteInput: a selection restarts the tracker's settle period. A trust-menu key
     // belongs to neither the prompt draft nor the Linux message log. A real composer wins
     // even if text above it happens to mention folder trust.
-    const selectingTrust = wslFanOutPastes.has(session) && trust?.blocked() && !session.copilotInputFrame
-      && /^(?:[1-9yYnN]|\r|\x1b(?:\[|O)[AB])+$/.test(data)
+    const selectingTrust = transferKey === 'folder-trust' || (wslFanOutPastes.has(session) && trust?.blocked() && !session.copilotInputFrame
+      && /^(?:[1-9yYnN]|\r|\x1b(?:\[|O)[AB])+$/.test(data))
     // Copilot accepts either Yes option by number alone, without a following Enter.
-    if (selectingTrust && (data === '1' || data === '2')) trust?.noteSelection()
-    else trust?.noteInput(data)
+    if (selectingTrust && (data === '1' || data === '2')) {
+      transferTrust?.noteSelection()
+      trust?.noteSelection()
+    } else {
+      transferTrust?.noteInput(data)
+      trust?.noteInput(data)
+    }
     if (selectingTrust) {
+      if (transferKey === 'folder-trust') promptDrafts.get(tabId)?.noteDialogKey()
       session.write(data, 'folder-trust')
       return { gitCursorContextAttached: false }
     }
@@ -19135,8 +19482,16 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
     }, 300)
     return { gitCursorContextAttached: true }
   }
-  noteInput(data, sessionDialogMayBeOpen(tabId))
-  noteOtherCliInput(tabId, data, Boolean(tab?.wslDistro && session?.screenActivity === 'approval-needed'))
+  if (transferKey === 'trust-navigation') {
+    // Selecting a trust option does not recall history or edit the underlying draft.
+    const prompt = otherCliInput.get(tabId)?.draft ?? promptDrafts.get(tabId)
+    prompt?.noteDialogKey()
+  } else {
+    // A startup trust answer must not reserve a Linux user-message receipt that cannot arrive.
+    if (transferKey === 'empty-enter') promptDrafts.get(tabId)?.note(data)
+    else noteInput(data, sessionDialogMayBeOpen(tabId))
+    noteOtherCliInput(tabId, data, Boolean(tab?.wslDistro && session?.screenActivity === 'approval-needed'))
+  }
   let voiceArmed = false
   if (session && tab?.cli === 'codex' && !isPassiveTerminalInput(data)) {
     voiceStarts.get(session)?.baseline.dispose()
@@ -19154,7 +19509,7 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
       }
     }
   }
-  session?.write(data)
+  session?.write(data, transferKey === 'empty-enter' ? 'empty-enter' : undefined)
   return voiceArmed ? { gitCursorContextAttached: false, voiceArmed } : { gitCursorContextAttached: false }
 })
 
@@ -20959,12 +21314,13 @@ ipcMain.handle('desktop:install-copilot', async (event) => {
   await maintainCopilotCli('install')
   return snapshot()
 })
-ipcMain.handle('desktop:connect-remote-session', (event, sessionId: unknown) => {
+ipcMain.handle('desktop:connect-remote-session', (event, sessionId: unknown, workspace: unknown) => {
   assertTrustedIpcSender(event)
-  if (typeof sessionId !== 'string' || !/^[0-9A-Za-z-]{6,128}$/.test(sessionId)) {
-    throw new Error('Enter a valid remote session or task ID')
-  }
-  return createSessionTab(undefined, 'new', null, [], sessionId)
+  if (!isRemoteSessionId(sessionId)) throw new Error('Enter a valid remote session or task ID')
+  const profile = activeWorkspaceProfile(desktopConfig)
+  if (!profile || workspace !== workspaceIdentity(profile)) throw new Error('The selected workspace changed. Reopen Connect to remote.')
+  if (profile.wsl) assertMainWindowSender(event)
+  return createSessionTab(profile, 'new', null, [], sessionId)
 })
 async function openWorkflowUrl(url: unknown): Promise<void> {
   if (typeof url !== 'string' || url.length === 0 || url.length > 8_192) throw new Error('Invalid URL')
@@ -21308,6 +21664,7 @@ ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: un
     profile = desktopConfig.profiles.find(item => item.id === tab.workspaceProfileId)
     if (!profile) throw new Error('The session workspace is unavailable')
     if (profile.wsl) {
+      if (tab.remote) return { ok: false, reason: 'outside-workspace' }
       if (!ownsSessionTerminal(event, tab.id)) throw new Error('Invalid session window.')
       // Relative paths start where the session runs.
       return openWslFile(event, profile, tab.wslWorktree?.path ?? profile.wsl.root, candidate, location, [tab.wslWorktree?.path], tab.id)

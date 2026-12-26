@@ -13,6 +13,7 @@ import { WslPromptRelay, wslPromptRelays } from './wsl-desktop-send.js'
 import { WslClient, WslReadTimeout, type WslRelayEndpoint, type WslToolsEndpoint } from './wsl-client.js'
 import { wslCodexMcpArgs } from './wsl-codex-mcp.js'
 import { isForkSessionId, supportsSessionFork } from './copilot-rpc.js'
+import { isRemoteSessionId } from './session-id.js'
 import { isSideChatOtherCli, otherCliSideChatWarning, SIDE_CHAT_PERMISSION_WARNING } from './side-chat.js'
 import { assertWslSideChatCommand } from './wsl-side-chat.js'
 import { validLinuxRoot } from './wsl-location.js'
@@ -200,22 +201,67 @@ async function duringStart<T>(client: WslClient, start: () => Promise<T>): Promi
   try { return await start() } finally { release?.() }
 }
 
+/** Connect is deliberately separate from launching a local CLI. No launch ID, helpers or store observers. */
+export async function prepareWslRemote(client: WslClient, id: string, check: () => void) {
+  if (!isRemoteSessionId(id)) throw new Error('Enter a valid remote session or task ID.')
+  await checkDistribution(client.target)
+  check()
+  const command = await client.call({ op: 'connect', id })
+  const expected = ['--mouse=on', '--connect=' + id]
+  const args = JSON.stringify(command.args)
+  if (!validLinuxRoot(command.program) || !command.version || command.sessionId !== null || command.workflows
+    || (args !== JSON.stringify(expected) && args !== JSON.stringify(['copilot', '--', ...expected]))) {
+    throw new Error('Linux Copilot did not return the requested remote connection.')
+  }
+  check()
+  const launch = wslLaunch(client.target, command.program, command.args)
+  const session = new PtySession({
+    file: launch.file, args: launch.args, cwd: launch.cwd, sessionId: null,
+    screenCli: 'copilot', processLabel: 'Remote Copilot in WSL', monitorSessionPermissions: false,
+    discoverSessionIdFromOutput: false,
+    spawnPty: async (file, argv, options) => {
+      await checkDistribution(client.target, options.signal)
+      if (await client.call({ op: 'session-folder' }) !== client.target.root) throw new Error('The Linux workspace folder changed.')
+      check()
+      options.signal?.throwIfAborted()
+      return spawnNodePty(file, argv, { ...options, env: launch.env })
+    },
+  })
+  return { session, config: { cliVersion: command.version, sessionPermissionPreset: null, sessionPermissionMode: null,
+    permissionWarning: null, canFork: false, wslSkills: [] } }
+}
+
+function freshTransfer(request: WslSession, command: import('./wsl-protocol.js').LinuxCommand): boolean {
+  if (request.id !== null || request.requireStored || request.resumeMode !== 'new' || request.imported || request.automatic) return false
+  const selectors = command.args.filter(arg => /^(?:resume|--(?:session-id|resume|continue|conversation|last|connect|fork-session)|-c|-r)(?:=|$)/.test(arg))
+  const id = command.sessionId
+  if (request.cli === 'copilot') return !!id && selectors.length === 1 && selectors[0] === '--session-id=' + id
+  if (request.cli === 'claude') return !!id && selectors.length === 1 && selectors[0] === '--session-id'
+    && command.args[command.args.indexOf('--session-id') + 1] === id
+  return id === null && !selectors.length
+}
+
 export async function prepareWslSession(client: WslClient, request: WslSession, discovery: WslDiscoverySource, dimensions?: { cols: number; rows: number },
   meeting?: (session: PtySession) => WslRelayEndpoint, bundle?: { tools: string; explicitOnly: boolean },
   sessionTools?: (session: PtySession) => WslToolsEndpoint | undefined, checkSwitch?: ((cwd: string) => Promise<void>) | undefined, rule?: WslRuleLaunch,
-  observe?: (session: PtySession, client: WslClient, cli: WslSession['cli']) => () => void) {
+  observe?: (session: PtySession, client: WslClient, cli: WslSession['cli']) => () => void,
+  checkTransfer?: (cwd: string) => Promise<void>) {
   const { cli } = request
   if (rule && (checkSwitch || request.id !== null)) throw new Error('A rule starts a new Linux session.')
-  if (request.side && (rule || checkSwitch)) throw new Error('A side chat only opens its own conversation.')
+  if (request.side && (rule || checkSwitch || checkTransfer)) throw new Error('A side chat only opens its own conversation.')
   // No skills, workflow tools, meeting helper or session tools. For a side chat of any CLI, nothing is added to the checked command.
   const restricted = !!request.side || (cli === 'copilot' && request.preset === 'read-only')
   const skills = bundle && !restricted ? await readWslSkillBundle(bundle.tools, bundle.explicitOnly).catch(() => undefined) : undefined
+  if (checkTransfer) await checkTransfer(client.target.root)
   const command = await client.call({ op: 'launch', session: rule ? { ...request, automatic: rule.action ?? 'review' } : request, ...(skills ? { skills } : {}) })
   // The PTY backend intercepts Desktop worktree flags on the host. A guest must never request one.
   if (!validLinuxRoot(command.program) || !Array.isArray(command.args)
     || command.args.some(arg => typeof arg !== 'string' || arg.includes('\0') || /^--worktree(?:=|$)/.test(arg))
     || (command.sessionId !== null && !isForkSessionId(command.sessionId))
     || (request.id !== null && request.id !== command.sessionId)) throw new Error('Invalid WSL launch response.')
+  if (checkTransfer && (rule || checkSwitch || !freshTransfer(request, command))) {
+    throw new Error('The Linux CLI did not start a fresh conversation for the transfer.')
+  }
   if (request.side) assertWslSideChatCommand(request, command, client.target.root)
   else if (request.requireStored || checkSwitch) {
     const flag = cli === 'codex' ? 'resume' : cli === 'claude' ? '--resume' : '--conversation'
@@ -251,6 +297,12 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
     spawnPty: (file, args, options) => duringStart(client, async () => {
       const isolated = { ...options, env: launch.env }
       const spawn = async () => {
+        // Both the restricted and helper-enabled paths pass here after their last asynchronous setup.
+        if (checkTransfer) {
+          if (await client.call({ op: 'session-folder' }) !== client.target.root) throw new Error('The Linux session folder changed.')
+          await checkTransfer(client.target.root)
+        }
+        options.signal?.throwIfAborted()
         const pty = await spawnNodePty(file, args, isolated, spawnArgs)
         // A tab can drop its event listeners before the underlying PTY exits.
         pty.onExit(() => sessionAttachments.get(session)?.close())

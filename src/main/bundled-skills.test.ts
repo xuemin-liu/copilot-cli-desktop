@@ -169,14 +169,17 @@ test('trust screen tracker: refuses while the prompt may be up, allows once the 
   let now = 1_000
   const tracker = new TrustScreenTracker(250)
   assert.equal(tracker.blocked(now), false, 'nothing seen yet')
+  assert.equal(tracker.awaitingChoice, false)
   // Startup output with no trust prompt blocks nothing.
   tracker.noteOutput('\x1b[HLoading', now)
   assert.equal(tracker.blocked(now += 1_000), false)
 
   tracker.noteOutput('\x1b[2J\x1b[HDo you trust the files in this folder?\r\n 1. Yes, proceed', now)
   assert.equal(tracker.blocked(now += 1_000), true, 'prompt shown, no Enter')
+  assert.equal(tracker.awaitingChoice, true)
   tracker.noteInput('\r')
   assert.equal(tracker.blocked(now += 1_000), true, 'Enter but no output yet')
+  assert.equal(tracker.awaitingChoice, false, 'navigation after the answer may recall history')
   tracker.noteOutput('\x1b[2K\x1b[1G', now)
   assert.equal(tracker.blocked(now += 1_000), true, 'a control-only fragment proves nothing')
   // A redraw of the prompt split over two chunks is still the prompt.
@@ -188,6 +191,8 @@ test('trust screen tracker: refuses while the prompt may be up, allows once the 
   tracker.noteOutput('\x1b[H> ', now)
   assert.equal(tracker.blocked(now + 10), true, 'composer output that has not settled yet')
   assert.equal(tracker.blocked(now += 1_000), false, 'composer back and settled')
+  tracker.noteInput('\r', now)
+  assert.equal(tracker.blocked(now), false, 'empty Enter after the prompt settled cannot reopen trust')
   tracker.noteOutput('more output', now)
   assert.equal(tracker.blocked(now += 1_000), false)
 

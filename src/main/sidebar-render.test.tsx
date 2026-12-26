@@ -268,6 +268,20 @@ test('Sidebar uses the active tab workspace and surfaces legacy restriction warn
   assert.doesNotMatch(markup, /Copilot default \(uses CLI setting\)/)
 })
 
+test('WSL remote connections stay distinct in the sidebar, including after a manual rename', () => {
+  const profile: WorkspaceProfile = { id: 'one', name: 'Project', path: null, permissionPreset: 'full-access',
+    defaultResumeMode: 'new', tabs: [], launch: DEFAULT_SESSION_LAUNCH_CONFIG,
+    wsl: { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/sam' } }
+  const tab: DesktopSessionTab = { id: 'tab', title: 'Edited', workspaceProfileId: profile.id, wslDistro: 'Ubuntu',
+    status: 'running', processId: 42, cliVersion: '1.0.82', sessionPermissionPreset: null, sessionPermissionMode: null,
+    permissionWarning: null, remote: true, lastSessionId: null, lastActivityAt: 1 }
+  const markup = renderAccess([profile], tab)
+  assert.match(markup, /Remote · Ubuntu/)
+  assert.match(markup, /Remote session access unknown/)
+  assert.doesNotMatch(markup, /Restart Edited|Unload Edited|>Full computer access/)
+  assert.match(renderAccess([profile], tab, true), /Remote · Ubuntu/)
+})
+
 test('Sidebar shows persisted access for stopped sessions and unknown access for untouched remote sessions', () => {
   const profiles: WorkspaceProfile[] = [{
     id: 'workspace-1', name: 'one', path: 'D:\\one', permissionPreset: 'full-access',

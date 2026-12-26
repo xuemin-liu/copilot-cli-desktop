@@ -57,6 +57,11 @@ export function wslKeyRoot(distribution: Pick<WslLocation, 'guid'>, key: unknown
   return validLinuxRoot(root) ? root : null
 }
 
+/** Pin a dialog to the selected profile and its exact host or Linux registration and folder. */
+export function workspaceIdentity(profile: WorkspaceLocation & { id: string }): string {
+  return JSON.stringify([profile.id, profile.path, profile.wsl?.guid, profile.wsl?.name, profile.wsl?.root])
+}
+
 export function workspaceLabel(location: WorkspaceLocation): string {
   return location.wsl ? 'WSL · ' + location.wsl.name + ' · ' + location.wsl.root : location.path
 }

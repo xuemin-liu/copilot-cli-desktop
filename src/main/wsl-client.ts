@@ -41,7 +41,7 @@ type GitRequest = Extract<WslRequest, { op: 'git' }>
 /** A read that timed out on its own. The channel stays open and the next poll may simply ask again. */
 export class WslReadTimeout extends Error {}
 
-const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['desktop-current', 'prompt-status', 'packs', 'plugins', 'browse', 'profile-check', 'list', 'open', 'read', 'file-proof', 'file-worktree', 'file-asset', 'quote-source', 'reveal-size', 'clis', 'session-title', 'switch-read', 'fan-out-base', 'fan-out-inspect', 'worktrees', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'workflow-pull-check', 'rule-worktree', 'workflow-read', 'workflow-observe', 'workflow-checkout'])
+const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['desktop-current', 'prompt-status', 'packs', 'plugins', 'browse', 'profile-check', 'list', 'open', 'read', 'file-proof', 'file-worktree', 'file-asset', 'quote-source', 'reveal-size', 'clis', 'session-title', 'session-folder', 'connect', 'session-export', 'transfer-ready', 'session-name', 'switch-read', 'fan-out-base', 'fan-out-inspect', 'worktrees', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'workflow-pull-check', 'rule-worktree', 'workflow-read', 'workflow-observe', 'workflow-checkout'])
 
 /** These reads must neither start a distribution nor extend an otherwise idle connection. */
 function passiveFileRead(request: WslRequest): boolean {
@@ -501,7 +501,7 @@ export class WslClient {
       // A checkout gets the time the person allows worktrees, and a minute more so Linux Git reports its own timeout first.
     }, request.op === 'prompt-status' || request.op === 'desktop-current' ? 3000 : request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000
       : request.op === 'tier-run' || request.op === 'tier-prepare' || request.op === 'reviewer-turn' || request.op === 'reviewer-open' ? 660_000
-      : request.op === 'usage' ? 3000 : request.op === 'quota' ? 25_000
+      : request.op === 'usage' || request.op === 'session-name' ? 3000 : request.op === 'quota' ? 25_000
       : request.op === 'change-plugin' ? 240_000
       : request.op === 'change-pack' || request.op === 'plugins' || request.op === 'switch-create' || request.op === 'side-fork' ? 180_000
       : writing ? 660_000 : 90_000)
@@ -532,7 +532,7 @@ export class WslClient {
     if (this.stopped) throw this.stopped
     if ((this.profileId === 'migration') !== (request.op === 'profile-check')) throw new Error('Invalid WSL profile check.')
     const passive = passiveFileRead(request)
-    if ((passive || request.op === 'usage' || request.op === 'quota') && (!this.started || this.expired.size >= MAX_EXPIRED - 4)) throw this.disconnected()
+    if ((passive || request.op === 'usage' || request.op === 'quota' || request.op === 'session-name') && (!this.started || this.expired.size >= MAX_EXPIRED - 4)) throw this.disconnected()
     if (request.op === 'pull-publish' && !authorizePublish) throw new Error('Missing reviewer publication authorization.')
     const subscription = request.op === 'git' && request.args[0] === this.profileId
       && (request.channel === 'discard' || (request.channel === 'branch' && request.args[2] === 'switch'))

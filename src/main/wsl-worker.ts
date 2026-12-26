@@ -25,7 +25,8 @@ import { GitService, type GitServiceOptions } from './git-service.js'
 import type { GitOperationResult } from './git-types.js'
 import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
-import { linuxClis, LinuxDiscoveries, linuxSession, linuxSessionTitle, nativeProgram, resolveCli } from './wsl-linux-session.js'
+import { linuxClis, LinuxDiscoveries, linuxRemoteSession, linuxSession, linuxSessionExport, linuxSessionTitle, nativeProgram, resolveCli } from './wsl-linux-session.js'
+import { linuxSessionName, linuxTransferReady } from './wsl-linux-conversation.js'
 import { linuxSideFork, linuxSideSession } from './wsl-linux-side-chat.js'
 import { LinuxAttachments } from './wsl-linux-attachments.js'
 import { createContinuation, verifyContinuation } from './switch-destination.js'
@@ -374,6 +375,15 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     try { await verifyRoot() } catch { return request.op === 'read' ? { status: 'root-missing' } : [] }
   } else await verifyRoot()
   switch (request.op) {
+    case 'session-folder': return root
+    case 'session-name': return linuxSessionName(root, request).catch(() => null)
+    case 'transfer-ready': return linuxTransferReady(root, request).catch(() => false)
+    case 'connect': return linuxRemoteSession(request.id)
+    case 'session-export': {
+      const data = await linuxSessionExport(root, request.source).catch(() => { throw new Error('Could not verify the Linux conversation.') })
+      await verifyRoot()
+      return data
+    }
     case 'session-title': {
       const title = await linuxSessionTitle(root, request.source).catch(() => { throw new Error('Could not verify Linux session history.') })
       await verifyRoot()

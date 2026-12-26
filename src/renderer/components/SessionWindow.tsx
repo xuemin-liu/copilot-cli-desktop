@@ -53,9 +53,9 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
     <header className="session-pane-header">
       <span className="session-pane-title" title={tab.title}>{tab.title}</span>
       <SessionTitleButton key={tab.id} tab={tab} onError={setToolError} />
-      {tab.wslDistro && tab.sideChat && <span className="side-chat-badge">WSL · {tab.wslDistro}</span>}
-      {tab.wslDistro && !tab.sideChat && <WslSessionInfo distro={tab.wslDistro} tools={tab.wslSessionTools} chat={tab.wslChat} cli={tab.cli ?? 'copilot'} allowAll={tab.otherCliConfig?.approval === 'allow-all'} shellOnly={tab.terminalShellOnly === true} detached />}
-      {tab.wslDistro && <AttachFiles tab={tab} />}
+      {tab.wslDistro && (tab.remote || tab.sideChat) && <span className="side-chat-badge">{tab.remote && 'Remote via '}WSL · {tab.wslDistro}</span>}
+      {tab.wslDistro && !tab.remote && !tab.sideChat && <WslSessionInfo distro={tab.wslDistro} tools={tab.wslSessionTools} chat={tab.wslChat} cli={tab.cli ?? 'copilot'} allowAll={tab.otherCliConfig?.approval === 'allow-all'} shellOnly={tab.terminalShellOnly === true} detached />}
+      {tab.wslDistro && !tab.remote && <AttachFiles tab={tab} />}
       {toolsControl}
       <span className="terminal-pull-action-slot" id={terminalPullActionSlot(tab.id)} />
       {(!multipleDocuments || (!tab.remote && !tab.sideChat)) && <button type="button" className="icon-button"

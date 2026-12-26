@@ -378,7 +378,7 @@ export function Sidebar({
     ...(onOpenRecent ? [{ label: 'Recent open sessions', icon: '↹', title: 'Recent open sessions (Ctrl+Tab)', run: () => onOpenRecent(moreButton.current) }] : []),
     ...(onReopenSession ? [{ label: 'Reopen last closed session', icon: '\u21b6', run: onReopenSession }] : []),
     { label: 'Session history', icon: '◷', title: 'Find a closed session by its prompts and reopen it (Ctrl+Shift+H)', run: onOpenHistory },
-    { label: 'Connect to remote', icon: '⇄', title: 'Connect to a remote Copilot session', disabled: noProject, run: onConnectRemote },
+    { label: 'Connect to remote', icon: '⇄', title: 'Connect to a remote Copilot session', disabled: activeProfile?.wsl ? !canOpenWslTab : noProject, run: onConnectRemote },
   ]
   const workspaceName = (tab: DesktopSessionTab): string | undefined => profiles.find((profile) => profile.id === tab.workspaceProfileId)?.name
   const removeProfileButton = (profile: WorkspaceProfile, className = 'icon-button'): JSX.Element => {
@@ -464,7 +464,7 @@ export function Sidebar({
     const meetingLabel = meeting
       ? `Meeting ${meeting.id} · ${hosting ? 'host' : seat && meeting.waitingFor.includes(seat.tabId) ? 'reviewing' : 'reviewer'}${seat?.role ? ` as ${seat.role}` : ''} · round ${meeting.round}${meeting.stage === 'paused' ? ' · paused' : ''}`
       : null
-    const cliLabel = tab.cli ? sessionCliLabel(tab.cli) : null
+    const cliLabel = tab.remote && tab.wslDistro ? 'Remote · ' + tab.wslDistro : tab.cli ? sessionCliLabel(tab.cli) : null
     const linux = tab.wslDistro && !tab.remote && !tab.reviewer && !tab.tempReviewer
       ? cliQuotas?.wsl?.find(entry => entry.tabIds.includes(tab.id) && entry.snapshot.cli === (tab.cli ?? 'copilot') && entry.name === tab.wslDistro)
       : undefined

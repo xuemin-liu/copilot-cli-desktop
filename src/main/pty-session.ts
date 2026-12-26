@@ -72,7 +72,7 @@ export interface PtySessionOptions {
   sessionBindingReader?: Pick<SessionBindingReader, 'read'> & Partial<Pick<SessionBindingReader, 'diagnostic' | 'initialRecipientReady'>>
 }
 
-type InputSource = 'add-dir' | 'rename' | 'folder-trust'
+type InputSource = 'add-dir' | 'rename' | 'folder-trust' | 'empty-enter'
 
 export interface PtySessionExit {
   exitCode: number
@@ -227,7 +227,7 @@ export class PtySession extends EventEmitter {
   /** Called only on an explicit user decision. This one key cannot switch conversations. */
   acceptMeetingFolderOnce(): boolean {
     if (this.meetingFolderTrust !== 'once') return false
-    this.writeInput('\r', true)
+    this.writeInput('\r', 'meeting-trust')
     return true
   }
 
@@ -821,26 +821,32 @@ export class PtySession extends EventEmitter {
   /** Terminal replies and known non-switching commands preserve the initial recipient. Prompts and all other input revoke
    * that anchor, including the first automatic meeting prompt. Attachment shortcuts do not answer approvals. */
   write(data: string, source?: InputSource): void {
-    this.writeInput(data, source === 'add-dir' || source === 'rename', source)
+    this.writeInput(data, source)
   }
 
-  private writeInput(data: string, preserveRecipient: boolean, source?: InputSource): void {
+  private writeInput(data: string, source?: InputSource | 'meeting-trust'): void {
+    const desktopCommand = source === 'add-dir' || source === 'rename'
     if (!this.pty || !data || data === '\u001b[200~\u001b[201~') return
     this.deliveryRevision++
     if (!isTerminalReply(data)) {
       this.stopWatchingMeetingTrust()
-      if (!preserveRecipient) this.initialDeliverySessionId = null
+      if (!desktopCommand && source !== 'meeting-trust') this.initialDeliverySessionId = null
     }
     // What the terminal sends by itself, and a pointer that only moves or scrolls, answers nothing: the badge stays.
     if (data !== '\u001bv' && data !== '\u0016' && !isPassiveTerminalInput(data)) {
-      if (/[\r\n]/.test(data)) this.endStartupPrompt()
+      if (/[\r\n]/.test(data)) {
+        // An isolated Alt+Enter edits a draft. A known trust answer or empty Enter submits no prompt.
+        const answer = source === 'empty-enter' || source === 'meeting-trust' || source === 'folder-trust'
+        if (data !== '\x1b\r' && !(data === '\r' && answer)) this.emit('submit-input')
+        this.endStartupPrompt()
+      }
       if (this.statusValue === 'approval-needed') this.setStatus('running')
       this.heuristicBuffer = ''
     }
     // A numbered trust selection followed by Enter is not a submitted Copilot prompt.
     if (source !== 'folder-trust') {
-      this.screen?.input(data, source !== undefined)
-      this.composerScreen?.input(data, source !== undefined)
+      this.screen?.input(data, desktopCommand)
+      this.composerScreen?.input(data, desktopCommand)
     }
     this.pty.write(data)
   }

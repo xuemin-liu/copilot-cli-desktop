@@ -39,7 +39,7 @@ import { isSideChatOtherCli, otherCliSideChatWarning } from '../main/side-chat.j
 import { isShortcutModifier, isWindows } from './platform.js'
 import { WslFiles } from './components/WslFiles.js'
 import { WslPicker } from './components/WslPicker.js'
-import { workspaceLabel, type WslDistribution } from '../main/wsl-location.js'
+import { workspaceIdentity, workspaceLabel, type WslDistribution } from '../main/wsl-location.js'
 import { isNewTabKey, isReopenKey, tabShortcutOwner } from './tab-shortcuts.js'
 import { bindChatTabSelection, editChatDraft, chatTabSelected, closeChatTab, dockToggleSendsTools, openChatTab, pruneChatTabs, replayPendingDockShow, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
 import { buildSessionClosePromptContext, type SessionCloseOptions, type SessionCloseSource } from './session-close-confirm.js'
@@ -91,7 +91,7 @@ const EMPTY_STATE: DesktopState = {
 
 type InputDialog =
   | { kind: 'rename'; tabId: string; value: string; pending: boolean; error: string | null }
-  | { kind: 'remote'; value: string; pending: boolean; error: string | null }
+  | { kind: 'remote'; workspace: string; location: string; value: string; pending: boolean; error: string | null }
   | { kind: 'fork'; tabId: string; cli?: OtherCli; value: string; sourceSessionId: string; pending: boolean; error: string | null }
   | { kind: 'fan-out'; profileId: string; wsl?: WslFanOutRequest; stopping?: boolean; value: string; count: number; pending: boolean; error: string | null }
   /** A project folder the person picks next, or a general workspace named here (`value`), whose folder the desktop makes. */
@@ -757,7 +757,7 @@ export function App(): JSX.Element {
     }
     setInputDialog({ ...inputDialog, pending: true, error: null })
     const request = inputDialog.kind === 'remote'
-      ? window.copilotDesktop.connectRemoteSession(value)
+      ? window.copilotDesktop.connectRemoteSession(value, inputDialog.workspace)
       : inputDialog.kind === 'fork'
         ? window.copilotDesktop.forkSideChat(inputDialog.tabId, inputDialog.sourceSessionId.trim(), value)
       : window.copilotDesktop.renameTab(inputDialog.tabId, value)
@@ -1148,7 +1148,8 @@ export function App(): JSX.Element {
         onOpenRecent={recent.open}
         onOpenHistory={openHistory}
         onReopenSession={reopenSession}
-        onConnectRemote={() => setInputDialog({ kind: 'remote', value: '', pending: false, error: null })}
+        onConnectRemote={() => activeProfile && setInputDialog({ kind: 'remote', value: '', pending: false, error: null,
+          workspace: workspaceIdentity(activeProfile), location: workspaceLabel(activeProfile) })}
       />
       <ImportedSessions desktop={state} reveal={revealImport}>
       <main className="main-content">
@@ -1234,13 +1235,14 @@ export function App(): JSX.Element {
       ) : inputDialog && (
         <div className="dialog-backdrop" role="presentation">
           <form className="input-dialog" role="dialog" aria-modal="true" aria-labelledby="input-dialog-title" onSubmit={submitInputDialog}>
-            {inputDialog.kind === 'new-session' && newSessionProfile && !newSessionProfile.wsl && !inputDialog.attachments && (
+            {inputDialog.kind === 'new-session' && newSessionProfile && !inputDialog.attachments && (
               <button type="button" className="import-session-button" disabled={inputDialog.pending}
                 onClick={() => void pickImport()}>Import session…</button>
             )}
             <h2 id="input-dialog-title">
               {inputDialog.kind === 'add-workspace' ? 'Add workspace' : inputDialog.kind === 'remote' ? 'Connect to remote session' : inputDialog.kind === 'fork' ? 'Fork into side chat' : inputDialog.kind === 'fan-out' ? 'Fan out into several sessions' : inputDialog.kind === 'new-session' ? (inputDialog.attachments ? 'New session with attachments' : 'New session') : 'Rename session'}
             </h2>
+            {inputDialog.kind === 'remote' && <p>Connect using Copilot in {inputDialog.location}. The remote host controls access. This connection is not saved.</p>}
             {inputDialog.kind === 'fork' && (
               <>
                 <p>Copies saved history into a separate right-hand terminal. The main session keeps running; later messages are not merged.</p>

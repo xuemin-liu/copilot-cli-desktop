@@ -49,7 +49,7 @@ handle, only input/output/resize events.
   This Windows-to-Windows archive excludes conversation history. See
   [migration and recovery](docs/migration.md).
 - **[Transfer a session](#transfer-a-session)** from the Sessions panel. Take editable conversation text
-  from Copilot, Claude Code, Codex or Antigravity to a fresh session on another computer.
+  from Copilot, Claude Code, Codex or Antigravity to a fresh session on another computer or between Windows and WSL.
 - **Turn checkpoints** snapshot a Copilot session's Git project when you send a prompt and again when Copilot
   finishes, so the changes of each turn can be told apart. Snapshots are kept in the app's data folder: nothing is
   written to your repository. Ignored files, links, files over 25 MB and submodules are left out, and old
@@ -196,12 +196,11 @@ handle, only input/output/resize events.
   have this button. If a recent command or name change is still being
   confirmed, wait two seconds and try the wand again.
   You can still double-click the sidebar name to edit it.
-  Renaming a local, non-WSL Copilot tab renames the Copilot session too, so `copilot --resume
-  "<name>"` and Copilot's session list find it by that name after it
-  closes; the rename is typed as `/rename` only while the session is idle
-  with an empty prompt box (or as the tab closes). Tabs renamed before this
-  release are left as they are; rename one again to send its name. Sessions
-  have lifecycle badges (starting / running / needs-approval / stopping
+  For Copilot on the host or in WSL, Desktop can send a new tab name with `/rename` so
+  you can find it in Copilot's session list. Desktop waits for an idle session and an empty prompt.
+  On the host it can also finish a rename during close. In WSL it keeps a pending manual name for
+  the next verified session start. Earlier manual labels stay as they are until you rename them again.
+  Sessions have lifecycle badges (starting / running / needs-approval / stopping
   / completed / crashed) and are restored per workspace profile.
 - **Paste screenshots with Ctrl+V** while Copilot's prompt is ready. Text uses
   xterm's normal paste handling; image-only paste invokes Copilot's native Alt+V
@@ -332,23 +331,29 @@ its branch for manual cleanup because the new tab uses it as an existing checkou
 
 ## Transfer a session
 
-Use this when the original computer will be offline. Move your code and any uncommitted changes separately.
-The destination starts a **fresh conversation** with the text you choose. The original session stays on its computer.
-Native session IDs, permissions, tools, attachments, worktrees and running processes stay local.
+Choose **Resume** to reopen the original conversation in its original workspace with the same CLI and session ID.
+Choose **Transfer** to start a **fresh conversation** with selected text. You can go from Windows to WSL, from WSL
+to Windows, between distributions or to another computer. The source history stays in place, even if you cancel.
+Bring code and uncommitted changes separately. Desktop leaves credentials, session IDs, permissions, tools,
+attachments, worktrees and running processes on the source machine.
 
 1. In the tools panel, choose **New tab → Sessions**. Find the open or closed session and choose **Export…**.
+   For a WSL conversation, Export can start its distribution. Desktop checks the original folder and conversation.
+   You can export saved text without reinstalling the source CLI.
 2. Check the goal and latest replies. Edit the text, remove sensitive material and add what to do next.
    If Desktop cannot verify the conversation, write your own notes in the empty preview.
 3. Select **Save transfer…** and choose a new filename. Transfer the JSON file privately.
-4. On the destination computer, add your local project to Desktop. Click **+** beside the workspace and choose
-   **Import session…** in **New session**. You can do this with no sessions open. **Sessions → Import session…**
-   also works. Open the file, review the text, workspace, CLI and local permissions, then choose
-   **Copy & start new session**. This opens one fresh session in the workspace folder. To use an existing
-   conversation, choose **Copy only**.
+4. Add or open the destination workspace. Click **+** beside it and choose **Import session…** in **New session**.
+   **Sessions → Import session…** also works. Open the file and review the text, workspace, CLI and destination
+   permissions. For WSL, check the distribution and choose **Start in** to use the project folder, a linked
+   worktree or a new Git worktree. Install the selected CLI in that distribution if needed.
+   Choose **Copy & start new session**, or **Copy only** to put the reviewed text on the clipboard.
 5. The new tab shows **Imported context** above the terminal. Wait until the empty CLI prompt appears, choose
    **Paste into prompt** and confirm. Add your request and review before sending. Desktop never submits it.
    If the CLI cannot take the paste, use **Copy again** and paste manually, in parts if needed.
    **Dismiss** clears the preview. It also disappears after a successful button paste, on tab close or on reload.
+   If a folder, branch or permission changes, review the destination again. If Linux created a worktree before
+   the launch failed, select it under **Start in** to retry in the same checkout.
 
 **Privacy.** The file is plain text. Store it in a private folder (owner-only mode on Unix, inherited folder permissions
 on Windows). Cloud folders and clipboard history can sync the contents. Automatic redaction of saved messages is best
@@ -1199,9 +1204,17 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   badge for Linux CLIs. Update the CLI in a WSL terminal, then restart the tab.
   If you changed folder with Copilot's `/cwd`, restarting the tab returns the session to the workspace folder. This
   needs a Linux Copilot CLI that supports `-C`.
-- **Names.** A new Linux Copilot session takes the tab’s title at launch, unless the title contains a double quote or
-  control character. Renaming the tab later changes only the Desktop label, and names changed inside the Linux CLI
-  are not read back. Other Linux CLIs keep their own names.
+- **Names.** Leave a new Copilot tab unnamed to follow the Linux CLI's title. A manual Desktop name takes
+  priority. Desktop reads the name only while the verified conversation is running and already connected.
+  For a rename, it checks the Linux owner, folder, idle conversation and empty prompt, then verifies the typed
+  `/rename` before pressing Enter. It leaves a draft alone if verification fails. Close a dialog or finish the
+  current turn to let Desktop retry. Older or unsupported CLIs may keep their own name. Claude Code, Codex
+  and Antigravity renames change the Desktop label only.
+- **Connect to remote.** Select the WSL workspace and choose **Connect to remote**. Enter a Copilot remote
+  session or task ID. The Linux installation must support `--remote` and `--connect`. The **Remote via WSL**
+  badge identifies the connection. The remote host controls access. Workspace permissions, attachments, local
+  skills and session helpers don't apply. Closing the tab disconnects the client. To reconnect, use **Connect
+  to remote** again with the same ID. Desktop doesn't save or resume remote tabs.
 - **Session history.** In **New tab → Sessions**, find a Desktop conversation by title, distribution or Linux folder.
   Choose **Open** to focus a running tab or **Resume** to restart a saved or closed conversation, even after Desktop
   restarts. Filter by a WSL workspace and choose **Continue most recent WSL session** to use the most recently
@@ -1212,7 +1225,8 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   a verifiable record in that distribution's Linux store. Restore a missing linked worktree at its original path
   before retrying. Desktop won't substitute another folder, distribution or conversation. History covers tabs
   tracked by Desktop, excluding sessions closed before this feature or started outside Desktop. You can add and
-  edit summaries in Sessions. Automatic close summaries and session export are unavailable for WSL.
+  edit summaries in Sessions. To start with a copy of selected text, [transfer a session](#transfer-a-session).
+  Automatic close summaries remain unavailable in WSL.
 - **[Chat and meetings](#joining-meetings-from-wsl)** are available in shell-enabled sessions.
 - **[Side chats](#side-chats-in-wsl)** fork a Copilot CLI, Claude Code or Codex session into a restricted pane in the same distribution.
 - **WSL terminal** is the default shell in the Linux workspace or linked worktree. Choose **Windows PowerShell**

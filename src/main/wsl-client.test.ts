@@ -131,12 +131,14 @@ test('a WSL email is delivered to the host parser as the original bytes', async 
   assert.deepEqual(await result, { status: 'email-bytes', bytes: raw })
 })
 
-test('telemetry never starts a worker and timed out reads preserve shared session channels', async t => {
+test('passive telemetry and name polling never starts a worker and timed out reads preserve shared session channels', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { client, child } = createFixture('0123456789abcdef')
   t.after(() => client.close())
   await assert.rejects(client.call({ op: 'usage', cursor: null }))
   await assert.rejects(client.call({ op: 'quota', cli: 'codex' }))
+  const name = { op: 'session-name', id: 'session', launchId: 'launch', project: '/repo', checkIdle: false } as const
+  await assert.rejects(client.call(name))
   assert.equal(client.started, false)
   const opening = client.open()
   await Promise.resolve()
@@ -145,9 +147,11 @@ test('telemetry never starts a worker and timed out reads preserve shared sessio
   const one = client.retainSession(() => {})
   const two = client.retainSession(() => {})
   const pending = client.call({ op: 'usage', cursor: null })
+  const polling = client.call(name)
   await Promise.resolve()
   t.mock.timers.tick(3100)
   await assert.rejects(pending, WslReadTimeout)
+  await assert.rejects(polling, WslReadTimeout)
   one()
   t.mock.timers.tick(31_000)
   assert.equal(client.closed, false)

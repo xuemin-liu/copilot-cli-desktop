@@ -28,7 +28,8 @@ import type { AgentCliResolution } from './agent-cli.js'
 import type { CodexUpdateState } from './codex-npm-update.js'
 import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
 import type { ClosedDesktopSession, DesktopSessionsPage } from './desktop-session-catalog.js'
-import { MAX_TRANSFER_CHARS, transferPrompt, type SessionTransfer } from './session-transfer-format.js'
+import { workspaceIdentity } from './wsl-location.js'
+import { MAX_TRANSFER_CHARS, transferPrompt, transferSettings, type SessionTransfer } from './session-transfer-format.js'
 import type { AgentSwitchPreview, AgentSwitchResult } from './session-agent-switch.js'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { RecordingLog } from './browser-recording.js'
@@ -82,6 +83,7 @@ interface Harness {
   focusMainWindow(focused: boolean): void
   focusDocument(id: string): void
   voiceFrame(id: string): { command: boolean; failed: boolean; failures: number } | null
+  screenRows(id: string): string[] | null
   sessionIsFocused(id: string): boolean
   quitCalls(): number
   windowFor(tabId?: string): { destroyed: boolean; focused: number; initialTitle: string; title: string; url: string; menu: unknown; messages: { channel: string; payload: any }[]; loads: number; close(): void; emit(name: string, ...args: unknown[]): void; webContents: { emit(name: string, ...args: unknown[]): void } }
@@ -172,7 +174,7 @@ interface Harness {
   wslAttachmentDraft(id: string): { empty: boolean; confirmRecipient: boolean }
   /** Answers in place of a Linux worker and the WSL folder picker, which no test machine is asked to have. `root` is
    * set when the request went through a session's connection rooted in a worktree. */
-  stubWsl(call: (profileId: string, request: { op: string; path?: string }, root?: string) => unknown, browse: (path: string) => string, connected?: () => boolean, existing?: () => boolean): void
+  stubWsl(call: (profileId: string, request: { op: string; path?: string }, root?: string) => unknown, browse: (path: string) => string, connected?: () => boolean, options?: { existing?: () => boolean; opened?: () => void }): void
   /** After `stubWsl`: sessions can start, on an inert terminal, and nothing here ever runs wsl.exe. */
   startableWsl(): void
   /** The app's own rules, without their timer. */
@@ -869,6 +871,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             refreshMenus();
           },
           voiceFrame: id => managedTabs.get(id).session.codexVoiceFrame,
+          screenRows: id => managedTabs.get(id).session.currentScreenRows,
           sessionIsFocused,
           quitCalls: () => app.quitCalls,
           windowFor: (tabId) => tabId ? sessionWindows.get(tabId) : mainWindow,
@@ -1006,11 +1009,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
             state.resolution = { kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '1.0.82', error: null, pathAdditions: ['C:/Program Files/nodejs'] }; syncWorkspaceState(); },
           createMain: () => createSessionTab(),
-          stubWsl(call, browse, connected = () => true, existing) {
+          stubWsl(call, browse, connected = () => true, { existing = connected, opened = () => {} } = {}) {
             const rootOf = id => desktopConfig.profiles.find(profile => profile.id === id)?.wsl?.root;
-            wsl.forProfile = id => ({ open: async () => {}, call: async request => call(id, request) });
-            wsl.forSession = (id, root) => ({ call: async request => call(id, request, root == null || root === rootOf(id) ? undefined : root) });
-            if (existing) wsl.existingSession = (id, root) => existing() ? { ...wsl.forSession(id, root), target: { root } } : undefined;
+            wsl.forProfile = id => ({ open: async () => opened(), call: async request => call(id, request) });
+            wsl.forSession = (id, root) => ({ open: async () => opened(), call: async request => call(id, request, root == null || root === rootOf(id) ? undefined : root) });
+            wsl.existingSession = (id, root) => {
+              const target = desktopConfig.profiles.find(profile => profile.id === id)?.wsl;
+              return existing() && target ? { ...wsl.forSession(id, root), started: true, target: { ...target, root: root ?? target.root } } : undefined;
+            };
             wsl.passive = async (id, root) => {
               if (!connected()) throw new Error('WSL disconnected');
               return wsl.forSession(id, root);
@@ -1634,15 +1640,19 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               wslPromptRelays.set(session, live);
               Object.defineProperty(control, 'recipient', { get: () => live.recipient(tab.workspaceProfileId) });
             } else wslPromptRelays.set(session, relay);
+            const displayed = () => {
+              const text = spawns.at(-1).written.findLast(data => data.startsWith('/rename ') || data.includes('Copilot CLI Desktop'));
+              return text?.startsWith('/rename ') ? text : text?.slice(6, -6);
+            };
             if (!realScreen) Object.defineProperties(session, {
               bracketedPaste: { get: () => true },
               screenActivity: { get: () => control.screen === 'approval' ? 'approval-needed' : 'idle' },
               idleCopilotPrompt: { get: () => control.screen },
               wslPasteComposer: { get: () => control.screen === 'empty' ? { state: 'empty' } : session.composer },
               copilotInputFrame: { get: () => control.screen === 'draft' ? { empty: false, controls: '', outside: '',
-                body: spawns.at(-1).written.findLast(data => data.includes('Copilot CLI Desktop'))?.slice(6, -6).split('\\n') ?? [] } : null },
+                body: displayed()?.split('\\n') ?? [] } : null },
               composer: { get: () => control.screen === 'draft' ? { state: 'text', cursorAtEnd: true,
-                text: spawns.at(-1).written.findLast(data => data.includes('Copilot CLI Desktop'))?.slice(6, -6).replace(/\\s+/g, '') ?? '' } : null }
+                text: displayed()?.replace(/\\s+/g, '') ?? '' } : null }
             });
             tabsState = { ...tabsState, tabs: tabsState.tabs.map(t => t.id === tabId ? { ...t, cliVersion: '1.0.105', wslSkills: ['review-pr'] } : t) };
             syncTabState();
@@ -5396,9 +5406,9 @@ test('Desktop update keeps side chats with missing sources or IDs dormant and re
 })
 
 test('Desktop update with only a remote tab offers to disconnect and verifies that the local client exits', async () => fixture(async (h, directory) => {
-  const { capabilities } = configure(h, directory)
+  const { capabilities, profile } = configure(h, directory)
   capabilities.remoteSessions = true
-  const tab = (await h.request('desktop:connect-remote-session', 'remote-session-1')).tabs[0]!
+  const tab = (await h.request('desktop:connect-remote-session', 'remote-session-1', workspaceIdentity(profile))).tabs[0]!
   await assert.rejects(h.request('desktop:unload-tab', tab.id), /remote session cannot be unloaded/i)
   h.updateSession(tab.id, 'stuck')
   const asked = h.answerMessageBoxes(1)
@@ -5411,9 +5421,9 @@ test('Desktop update with only a remote tab offers to disconnect and verifies th
 
 test('Desktop update disconnects remote clients last, with consent, and never saves them as local sessions', async () => {
   for (const failure of ['none', 'local', 'installer'] as const) await fixture(async (h, directory) => {
-    const { capabilities } = configure(h, directory)
+    const { capabilities, profile } = configure(h, directory)
     capabilities.remoteSessions = true
-    const remote = (await h.request('desktop:connect-remote-session', 'remote-session-1')).tabs[0]!
+    const remote = (await h.request('desktop:connect-remote-session', 'remote-session-1', workspaceIdentity(profile))).tabs[0]!
     const local = await savedUpdateTab(h, directory)
     h.configureUpdate(async () => { if (failure === 'installer') throw new Error('flush failed') },
       () => assert.equal(failure, 'none'))
@@ -8072,27 +8082,201 @@ test('history rename requires the terminal owner and ignores late results after 
   }
 }))
 
-test('history rename verifies WSL results and never prompts the terminal', async () => fixture(async h => {
+test('WSL names adopt verified Linux metadata, retain a pending manual name across restart, and require an idle composer', async () => fixture(async h => {
+  const profile = configureWsl(h)
+  profile.permissionPreset = 'read-only'
+  h.createTestWindow()
+  let connected = false, idle = false, stamp = 10
+  let value = { name: 'Linux automatic', userNamed: false }
+  let probes = 0
+  const launches: Array<import('./wsl-protocol.js').WslSession> = []
+  h.stubWsl((_id, raw) => {
+    const request = raw as import('./wsl-protocol.js').WslRequest
+    if (request.op === 'launch') {
+      launches.push(request.session)
+      return { program: '/bin/copilot', args: [request.session.id ? '--resume=' + SOURCE : '--session-id=' + SOURCE],
+        sessionId: SOURCE, version: '1.0.105', warning: null }
+    }
+    if (request.op === 'session-name') {
+      probes++
+      assert.equal(request.id, SOURCE)
+      assert.ok(request.launchId)
+      assert.equal(request.project, profile.wsl!.root)
+      return { value, stamp, ageMs: 30, idle: request.checkIdle && idle ? 'verified turn' : null }
+    }
+  }, path => path, () => connected)
+  h.startableWsl()
+  const tab = (await h.request('desktop:create-tab', 'new', profile.id)).tabs[0]!
+  const current = async () => (await h.request('desktop:get-state')).tabs[0]!
+  assert.equal(tab.autoTitle, true)
+  assert.equal(launches[0]?.title, null)
+  await h.refreshNames()
+  assert.equal(probes, 0, 'passive polling cannot start a Linux connection')
+  await h.request('desktop:restart-tab', tab.id)
+  assert.ok(launches.every(launch => launch.title === null), 'pre-prompt restart cannot pass a placeholder name')
+  connected = true
+  await h.refreshNames()
+  assert.equal((await current()).title, value.name)
+  stamp++
+  value = { name: 'Linux manual', userNamed: true }
+  await h.refreshNames()
+  assert.equal((await current()).title, value.name)
+  const prompt = h.simulateLinuxPrompt(tab.id, async () => null)
+  prompt.screen = 'draft'
+  await h.request('desktop:rename-tab', tab.id, 'My name')
+  await h.refreshNames()
+  prompt.screen = 'empty'
+  await h.refreshNames()
+  assert.ok(h.spawns.every(spawn => !spawn.written.length), 'no automatic input in a draft or without Linux idle evidence')
+  assert.equal(profile.tabs?.[0]?.renamePending, true)
+  await h.request('desktop:restart-tab', tab.id)
+  assert.equal((await current()).title, 'My name')
+  const pty = h.spawns.at(-1)!
+  const frame = (text = '') => '\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ ' + text + '\r\n────────\r\nInteractive · Manual Approval · / commands'
+  pty.emitData(frame())
+  await pause(1650)
+  idle = true
+  const sending = h.refreshNames()
+  await waitFor(() => pty.written[0], text => text === '/rename My name', 'verified rename')
+  // The footer is still being drawn. Wait for the cursor at the end of this command.
+  pty.emitData(frame('/rename My name'))
+  await pause(175)
+  assert.deepEqual(pty.written, ['/rename My name'])
+  pty.emitData('\x1b[2;18H')
+  await sending
+  assert.deepEqual(pty.written, ['/rename My name', '\r'])
+  stamp++
+  value = { name: 'My name', userNamed: true }
+  pty.emitData(frame())
+  await h.refreshNames()
+  assert.equal((await current()).renamePending, undefined)
+  assert.equal(profile.tabs?.[0]?.renamePending, undefined)
+  stamp++
+  value = { name: 'Later suggestion', userNamed: false }
+  await h.refreshNames()
+  assert.equal((await current()).title, 'My name')
+  assert.equal(h.spawns.flatMap(s => s.written).includes('\x03'), false)
+}))
+
+test('WSL names never submit after Linux changes turns and CLI edits supersede pending Desktop sends', async () => fixture(async h => {
+  const profile = configureWsl(h)
+  h.createTestWindow()
+  let check = 0
+  h.stubWsl((_id, raw) => {
+    const request = raw as import('./wsl-protocol.js').WslRequest
+    if (request.op === 'session-name') return { value: null, stamp: 100, ageMs: 0, idle: request.checkIdle ? 'turn' + ++check : null }
+  }, path => path)
+  const id = await h.createWslCopilot(profile.id)
+  const composer = h.simulateLinuxPrompt(id, async () => null)
+  const pty = h.spawns.at(-1)!
+  await h.request('desktop:rename-tab', id, 'Uncertain')
+  await waitFor(() => pty.written.length, count => count > 0, 'rename text')
+  composer.screen = 'draft'
+  await waitFor(() => check, count => count === 2, 'second proof')
+  await h.refreshNames()
+  assert.deepEqual(pty.written, ['/rename Uncertain'])
+  await h.request('desktop:write-tab', id, '\x03')
+  await h.request('desktop:write-tab', id, '/rename CLI wins')
+  await h.request('desktop:write-tab', id, '\r')
+  assert.equal((await h.request('desktop:get-state')).tabs[0]?.renamePending, undefined)
+  await h.request('desktop:close-tab', id)
+  assert.deepEqual(pty.written, ['/rename Uncertain', '\x03', '/rename CLI wins', '\r'])
+}))
+
+test('WSL remote connect binds the workspace and ID, excludes local permissions, tools and history, and reconnects explicitly', async () => fixture(async h => {
+  const profile = configureWsl(h)
+  profile.permissionPreset = 'read-only'
+  h.createTestWindow()
+  const id = 'remote-123'
+  const workspace = workspaceIdentity(profile)
+  const connect = async (value = id) => h.request('desktop:connect-remote-session', value, workspace)
+  let mode = 'unsupported'
+  const calls: string[] = []
+  h.stubWsl((_id, raw) => {
+    const request = raw as import('./wsl-protocol.js').WslRequest
+    calls.push(request.op)
+    if (request.op === 'session-folder') return profile.wsl!.root
+    assert.deepEqual(request, { op: 'connect', id })
+    if (mode === 'unsupported') throw new Error('Update Linux Copilot CLI')
+    const args = ['--mouse=on', '--connect=' + id]
+    if (mode === 'permission') args.push('--allow-all')
+    if (mode === 'replace') profile.wsl = { ...profile.wsl!, guid: randomUUID() }
+    return { program: '/bin/copilot', args, sessionId: null, version: '1.0.105', warning: null }
+  }, path => path)
+  h.startableWsl()
+  await assert.rejects(connect('--resume'), /valid remote/)
+  await assert.rejects(connect(), /Update Linux Copilot/)
+  mode = 'permission'
+  await assert.rejects(connect(), /requested remote connection/)
+  mode = 'replace'
+  const target = profile.wsl
+  await assert.rejects(connect(), /workspace changed/)
+  await assert.rejects(connect(), /workspace changed/)
+  profile.wsl = target!
+  assert.equal(h.spawns.length, 0)
+  mode = 'supported'
+  for (let count = 1; count <= 2; count++) {
+    const tab = (await connect()).tabs.at(-1)!
+    const pty = h.spawns.at(-1)!
+    assert.equal(h.spawns.length, count)
+    assert.deepEqual(pty.args, ['/bin/copilot', '--mouse=on', '--connect=' + id])
+    assert.equal(tab.remote, true)
+    assert.equal(tab.wslDistro, 'Ubuntu')
+    assert.equal(tab.canFork, false)
+    assert.equal(tab.sessionPermissionPreset, null)
+    assert.equal(tab.lastSessionId, null)
+    assert.deepEqual(tab.wslSkills, [])
+    pty.emitData('Session ID: ' + SOURCE + '\r\n')
+    await h.request('desktop:rename-tab', tab.id, 'Remote label')
+    await h.refreshNames()
+    assert.equal((await h.request('desktop:get-state')).tabs.at(-1)?.lastSessionId, null)
+    await assert.rejects(async () => h.request('desktop:restart-tab', tab.id), /remote session cannot be restarted/i)
+    await assert.rejects(async () => h.request('desktop:fork-side-chat', tab.id, SOURCE, 'Side'), /local main/)
+    await assert.rejects(async () => h.request('desktop:copy-wsl-skills', tab.id), /WSL Copilot/)
+    await assert.rejects(async () => h.request('desktop:wsl-files', { tabId: tab.id }), /Choose a WSL/)
+    await assert.rejects(async () => h.request('desktop:skill-packs', tab.id))
+    assert.deepEqual(pty.written, [])
+    await h.request('desktop:close-tab', tab.id)
+    assert.ok(pty.stopped)
+    assert.deepEqual(profile.tabs, [])
+    const query = { text: '', workspaceId: profile.id, cli: null, status: null, offset: 0 }
+    assert.deepEqual((await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)).rows, [])
+  }
+  assert.ok(calls.every(op => op === 'connect' || op === 'session-folder'))
+}))
+
+test('history rename verifies WSL results and defers to an intervening manual Linux name', async () => fixture(async h => {
   const profile = configureWsl(h)
   h.createTestWindow()
   let reply = 'Too many words here'
+  let manual = false
+  let connected = false
   const requests: unknown[] = []
   h.stubWsl((_id, request) => {
+    if (request.op === 'session-name') return { value: manual ? { name: 'New edit', userNamed: true } : null, stamp: manual ? 10 : 5, ageMs: 0, idle: null }
     if (request.op === 'session-title') {
       requests.push(request)
+      if (reply === 'Stale title') manual = true
       return reply
     }
-  }, path => path)
+  }, path => path, () => connected, { opened: () => { connected = true } })
   const id = await h.createWslCopilot(profile.id)
   const current = async () => (await h.request('desktop:get-state')).tabs[0]!
   const before = await current()
   const rename = () => h.request<string | null>('desktop:rename-from-history', id)
+  await h.refreshNames()
+  assert.equal(connected, false, 'passive reads leave the worker asleep')
   assert.ok(await rename())
+  assert.equal(connected, true, 'an explicit rename opens the worker before the baseline read')
   assert.equal((await current()).title, before.title)
+  reply = 'Stale title'
+  assert.equal(await rename(), null)
+  assert.equal((await current()).title, before.title)
+  connected = false
   reply = 'WSL title'
   assert.equal(await rename(), null)
   assert.equal((await current()).title, reply)
-  assert.equal(requests.length, 2)
+  assert.equal(requests.length, 3)
   const { source } = requests[0] as { source: { id: string; launchId: string } }
   assert.equal(source.id, before.lastSessionId)
   assert.ok(source.launchId)
@@ -8770,6 +8954,348 @@ test('mainWindow reload cancels its close summary and destroyed document summary
   )
 }))
 
+test('session transfer Windows to WSL worktree and back uses only reviewed text in a fresh, one-shot draft', async () => fixture(async (h, directory) => {
+  const { profile: windows, capabilities } = configure(h, directory)
+  const linux = createWorkspaceProfile({ name: 'Ubuntu', guid: randomUUID(), root: '/home/u/repo' }, 'read-only', 'continue')
+  const tree = { path: '/home/u/feature', branch: 'feature', name: 'feature' }
+  const config = { ...structuredClone(DEFAULT_DESKTOP_CONFIG), activeProfileId: windows.id, profiles: [windows, linux] }
+  h.configure(config, capabilities)
+  h.createTestWindow()
+  const row = async (workspaceId: string) => (await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions',
+    { text: '', workspaceId, cli: null, status: null, offset: 0 })).rows[0]!
+  const preview = async (id: string) => h.request<SessionTransfer>('desktop:preview-session-transfer', id)
+  const tab = (await h.request('desktop:create-tab', 'new', windows.id)).tabs[0]!
+  const store = join(directory, 'session-state', tab.lastSessionId!)
+  await mkdir(store, { recursive: true })
+  const history = [
+    { type: 'session.start', data: { sessionId: tab.lastSessionId, context: { cwd: directory } } },
+    { type: 'user.message', data: { content: 'Windows goal\npassword=SECRET' } },
+  ].map(value => JSON.stringify(value)).join('\n') + '\n'
+  await writeFile(join(store, 'events.jsonl'), history)
+  await h.request('desktop:close-tab', tab.id)
+  const source = (await row(windows.id)).id
+  const data = await preview(source)
+  assert.match(data.text, /Windows goal/)
+  assert.doesNotMatch(data.text, /SECRET/)
+  data.text = 'Edited before import'
+  let valid = false, branch = tree.branch
+  let launchId = ''
+  const destination = randomUUID()
+  h.stubWsl((profileId, raw, cwd) => {
+    assert.equal(profileId, linux.id)
+    const request = raw as import('./wsl-protocol.js').WslRequest
+    if (request.op === 'clis') return [{ cli: 'copilot', error: null }]
+    if (request.op === 'worktrees') return [{ ...tree, branch }]
+    assert.equal(cwd, tree.path)
+    if (request.op === 'session-folder') return cwd
+    if (request.op === 'launch') {
+      assert.equal(request.session.id, null)
+      assert.equal(request.session.resumeMode, 'new')
+      assert.equal(request.session.preset, 'read-only')
+      assert.equal(request.skills, undefined)
+      assert.ok(!JSON.stringify(request).includes(data.text))
+      return { program: '/bin/copilot', args: ['--session-id=' + destination], sessionId: destination, version: '1', warning: null }
+    }
+    if (request.op === 'transfer-ready') {
+      assert.equal(request.id, destination)
+      assert.ok(request.launchId)
+      launchId = request.launchId
+      return valid
+    }
+    if (request.op === 'session-export') {
+      assert.deepEqual(request.source, { cli: 'copilot', id: destination, launchId })
+      return { ...data, text: 'Linux result' }
+    }
+    throw new Error('Unexpected ' + request.op)
+  }, path => path)
+  h.startableWsl()
+  const start = async (profile: WorkspaceProfile, text: SessionTransfer) => h.request<string>('desktop:start-session-transfer',
+    profile.id, 'copilot', text, { settings: transferSettings(profile, 'copilot'), worktree: profile.wsl ? tree : null })
+  const id = await start(linux, data)
+  const spawned = h.spawns.at(-1)!
+  const paste = async () => h.request('desktop:paste-session-transfer', id, data, true)
+  const prompt = h.simulateLinuxPrompt(id, async () => null)
+  prompt.screen = 'approval'
+  await assert.rejects(paste(), /empty CLI prompt/)
+  prompt.screen = 'empty'
+  await assert.rejects(paste(), /verify the empty Linux/)
+  valid = true
+  branch = 'moved'
+  await assert.rejects(paste(), /branch changed/)
+  branch = tree.branch
+  assert.deepEqual(spawned.written, [])
+  await paste()
+  await assert.rejects(paste(), /changed/)
+  assert.deepEqual(spawned.written, ['\x1b[200~' + transferPrompt(data) + '\x1b[201~'])
+  assert.equal((await row(linux.id)).wsl?.cwd, tree.path)
+  const back = await preview((await row(linux.id)).id)
+  assert.equal(back.text, 'Linux result')
+  const local = await start(windows, back)
+  const localPty = h.spawns.at(-1)!
+  localPty.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+  await h.request('desktop:paste-session-transfer', local, back, true)
+  assert.deepEqual(localPty.written, ['\x1b[200~' + transferPrompt(back) + '\x1b[201~'])
+  assert.equal(await readFile(join(store, 'events.jsonl'), 'utf8'), history)
+  assert.ok((await preview(source)).text.includes('Windows goal'))
+}))
+
+test('WSL session transfer rejects an export after an ID change and returns only manual notes for missing history', async () => fixture(async h => {
+  const profile = configureWsl(h)
+  h.createTestWindow()
+  const entered = titleGate<void>()
+  const answer = titleGate<SessionTransfer | null>()
+  let missing = true
+  h.stubWsl((_id, request) => {
+    assert.equal(request.op, 'session-export')
+    if (missing) return null
+    entered.resolve()
+    return answer.promise
+  }, path => path)
+  h.startableWsl()
+  const id = await h.createWslCopilot(profile.id)
+  const query = { text: '', workspaceId: profile.id, cli: null, status: null, offset: 0 }
+  const row = (await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)).rows[0]!
+  const preview = async () => h.request<SessionTransfer>('desktop:preview-session-transfer', row.id)
+  assert.deepEqual(await preview(), { version: 1, cli: 'copilot', partial: true, text: '' })
+  missing = false
+  const pending = preview()
+  await entered.promise
+  h.updateSessionId(id, FORK)
+  answer.resolve({ version: 1, cli: 'copilot', partial: false, text: 'Stale reply' })
+  await assert.rejects(pending, /changed/)
+  await assert.rejects(preview(), /unavailable/)
+  assert.deepEqual(h.spawns[0]!.written, [])
+}))
+
+test('WSL session transfer rejects stale settings, branch, resume and replacement folders, and reports a retained new worktree', async () => fixture(async h => {
+  const profile = configureWsl(h)
+  profile.permissionPreset = 'read-only'
+  h.createTestWindow()
+  const original = { ...profile.wsl! }
+  const data: SessionTransfer = { version: 1, cli: 'claude', partial: true, text: 'Reviewed' }
+  const settings = transferSettings(profile, 'copilot')
+  const start = async (worktree: import('./session-transfer-format.js').TransferDestination['worktree']) =>
+    h.request<string>('desktop:start-session-transfer', profile.id, 'copilot', data, { settings, worktree })
+  let mode = 'missing'
+  let made = 0
+  let tree = { path: '/home/u/new', name: 'new', branch: 'new' }
+  h.stubWsl((_id, raw, root) => {
+    const request = raw as import('./wsl-protocol.js').WslRequest
+    if (request.op === 'clis') return [{ cli: 'copilot', error: mode === 'missing' ? 'not installed' : null }]
+    if (request.op === 'worktree') {
+      made++
+      tree = { path: '/home/u/' + request.name, name: request.name, branch: request.name }
+      return { path: tree.path }
+    }
+    if (request.op === 'worktrees') return [tree]
+    if (request.op === 'session-folder') return mode === 'replaced' ? '/home/u/moved' : root ?? original.root
+    if (request.op === 'launch') {
+      if (mode === 'settings') profile.permissionPreset = 'default'
+      const args = mode === 'resume' ? ['--resume=' + SOURCE] : ['--session-id=' + SOURCE]
+      return { program: '/bin/copilot', args, sessionId: SOURCE, version: '1', warning: null }
+    }
+  }, path => path)
+  h.startableWsl()
+  profile.wsl = { ...original, guid: randomUUID() }
+  await assert.rejects(start('new'), /settings changed/)
+  profile.wsl = original
+  await assert.rejects(start('new'), /Install the selected CLI/)
+  assert.equal(made, 0)
+  mode = 'resume'
+  await assert.rejects(start({ ...tree, branch: 'changed' }), /branch changed/)
+  await assert.rejects(start(null), /fresh conversation/)
+  mode = 'settings'
+  await assert.rejects(start(null), /settings changed/)
+  profile.permissionPreset = 'read-only'
+  mode = 'replaced'
+  await assert.rejects(start('new'), /worktree .* was created.*folder changed/)
+  assert.equal(made, 1)
+  assert.equal(h.spawns.length, 0)
+  assert.deepEqual((await h.request('desktop:get-state')).tabs, [])
+  mode = 'ok'
+  const id = await start(tree)
+  await h.request('desktop:dismiss-session-transfer', id)
+  await assert.rejects(async () => h.request('desktop:paste-session-transfer', id, data, true), /changed/)
+  assert.equal(made, 1)
+  assert.deepEqual(h.spawns.at(-1)!.written, [])
+}))
+
+for (const cli of SESSION_CLIS) for (const choice of ['Enter', 'Down then Enter', 'recall'] as const) test(
+  choice === 'recall' ? 'WSL session transfer refuses ' + cli + ' history recall after folder trust'
+    : 'WSL session transfer keeps a fresh ' + cli + ' prompt after folder trust with ' + choice, async () => fixture(async h => {
+  const profile = configureWsl(h)
+  h.createTestWindow()
+  const data: SessionTransfer = { version: 1, cli: 'copilot', partial: false, text: 'Reviewed text' }
+  const sessionId = cli === 'copilot' || cli === 'claude' ? SOURCE : null
+  h.stubWsl((_id, request) => {
+    if (request.op === 'session-folder') return profile.wsl!.root
+    if (request.op === 'launch') {
+      const args = cli === 'copilot' ? ['--session-id=' + SOURCE] : cli === 'claude' ? ['--session-id', SOURCE] : []
+      return { program: '/bin/' + cli, args, sessionId, version: '1', warning: null }
+    }
+    if (request.op === 'transfer-ready') return true
+  }, path => path)
+  h.startableWsl()
+  h.stubDeliveryHelpers()
+  const id = await h.request<string>('desktop:start-session-transfer', profile.id, cli, data, { settings: transferSettings(profile, cli), worktree: null })
+  const pty = h.spawns.at(-1)!
+  const prompt = cli === 'copilot' ? h.simulateLinuxPrompt(id, async () => null) : null
+  if (prompt) prompt.screen = 'unknown'
+  const paste = async () => h.request('desktop:paste-session-transfer', id, data, true)
+  const key = (input: string) => h.request('desktop:write-tab', id, input)
+  pty.emitData('\x1b[?2004hDo you trust this folder?')
+  await assert.rejects(paste(), /empty CLI prompt/)
+  const navigate = choice !== 'Enter'
+  if (navigate) {
+    await key('\x1b[B')
+    await assert.rejects(paste(), /empty CLI prompt/)
+  }
+  await key('\r')
+  // The trust answer alone does not prove the prompt is ready.
+  await assert.rejects(paste(), /empty CLI prompt/)
+  pty.emitData('\x1b[2J\x1b[HReady for a prompt')
+  if (prompt) prompt.screen = 'empty'
+  if (choice === 'recall') {
+    // Even while the new prompt is settling, another arrow can now recall a real prompt.
+    await key('\x1b[A')
+    await key('\r')
+    await assert.rejects(paste(), /changed/)
+    assert.deepEqual(pty.written, ['\x1b[B', '\r', '\x1b[A', '\r'])
+    return
+  }
+  await pause(350)
+  // Navigation should need no extra input to clear a phantom history entry.
+  const extra = navigate ? [] : ['\r', '\x1b\r', '\x03']
+  for (const input of extra) await key(input)
+  if (prompt) await pause(2100)
+  await paste()
+  assert.deepEqual(pty.written, [...(navigate ? ['\x1b[B'] : []), '\r', ...extra, '\x1b[200~' + transferPrompt(data) + '\x1b[201~'])
+  await assert.rejects(paste(), /changed/)
+}))
+
+for (const { keys, composer } of [
+  { keys: ['1'] }, { keys: ['2'] }, { keys: ['2', '\r'] },
+  { keys: ['1', '\r'], composer: true },
+]) test('WSL session transfer handles Copilot ' + JSON.stringify(keys) + (composer ? ' in the composer' : ' at folder trust'), () => fixture(async h => {
+  const profile = configureWsl(h)
+  h.createTestWindow()
+  const data: SessionTransfer = { version: 1, cli: 'copilot', partial: false, text: 'Reviewed text' }
+  h.stubWsl((_id, request) => {
+    if (request.op === 'session-folder') return profile.wsl!.root
+    if (request.op === 'launch') return { program: '/bin/copilot', args: ['--session-id=' + SOURCE], sessionId: SOURCE, version: '1', warning: null }
+    if (request.op === 'transfer-ready') return true
+  }, path => path)
+  h.startableWsl()
+  h.stubDeliveryHelpers()
+  const id = await h.request<string>('desktop:start-session-transfer', profile.id, 'copilot', data,
+    { settings: transferSettings(profile, 'copilot'), worktree: null })
+  const pty = h.spawns.at(-1)!
+  h.simulateLinuxPrompt(id, async () => null, true)
+  const paste = async () => h.request('desktop:paste-session-transfer', id, data, true)
+  const menu = 'Do you trust the files in this folder?\r\n❯ 1. Yes\r\n2. Yes, and remember this folder for future sessions\r\n3. No (Esc)'
+  const prompt = '────────\r\n❯ \r\n────────\r\nInteractive · Manual Approval · / commands'
+  pty.emitData('\x1b[?2004h' + menu + (composer ? '\r\n' + prompt : ''))
+  await waitFor(() => h.screenRows(id), rows => !!rows?.includes(composer ? 'Interactive · Manual Approval · / commands' : '3. No (Esc)'), 'Copilot screen')
+  for (const key of keys) await h.request('desktop:write-tab', id, key)
+  assert.deepEqual(pty.written, keys)
+  if (composer) {
+    await assert.rejects(paste(), /changed/)
+    return
+  }
+  await assert.rejects(paste(), /empty CLI prompt/)
+  pty.emitData('\x1b[2J\x1b[H' + prompt)
+  await pause(2200)
+  await paste()
+  assert.deepEqual(pty.written, [...keys, '\x1b[200~' + transferPrompt(data) + '\x1b[201~'])
+  await assert.rejects(paste(), /changed/)
+}))
+
+test('WSL session transfer distinguishes Codex trust shortcuts from typed prompts', async () => fixture(async h => {
+  const profile = configureWsl(h)
+  h.createTestWindow()
+  const data: SessionTransfer = { version: 1, cli: 'copilot', partial: false, text: 'Reviewed text' }
+  h.stubWsl((_id, request) => {
+    if (request.op === 'session-folder') return profile.wsl!.root
+    if (request.op === 'launch') return { program: '/bin/codex', args: [], sessionId: null, version: '1', warning: null }
+    if (request.op === 'transfer-ready') return true
+  }, path => path)
+  h.startableWsl()
+  h.stubDeliveryHelpers()
+  const menu = 'Trust this folder?\r\n› 1. Trust and continue\r\n  2. Quit\r\nenter continue · esc quit'
+  for (const { inputs, allowed, stale } of [
+    { inputs: ['1'], allowed: true },
+    { inputs: ['j', 'k', 'y'], allowed: true },
+    { inputs: ['11'], allowed: false },
+    { inputs: ['1', 'a'], allowed: false },
+    { inputs: ['1', '\r', '1'], allowed: false },
+    { inputs: ['1'], allowed: false, stale: true },
+  ]) {
+    const id = await h.request<string>('desktop:start-session-transfer', profile.id, 'codex', data,
+      { settings: transferSettings(profile, 'codex'), worktree: null })
+    const pty = h.spawns.at(-1)!
+    const paste = async () => h.request('desktop:paste-session-transfer', id, data, true)
+    pty.emitData('\x1b[?2004h' + menu)
+    await waitFor(() => h.screenRows(id), rows => !!rows?.includes('enter continue · esc quit'), 'Codex trust menu')
+    if (stale) {
+      pty.emitData('\x1b[2J\x1b[HReady for a prompt')
+      await waitFor(() => h.screenRows(id), rows => !!rows?.includes('Ready for a prompt'), 'trust menu gone')
+    }
+    for (const input of inputs) await h.request('desktop:write-tab', id, input)
+    await h.request('desktop:write-tab', id, '\r')
+    if (!allowed) {
+      await assert.rejects(paste(), /changed/)
+      assert.deepEqual(pty.written, [...inputs, '\r'])
+      continue
+    }
+    await assert.rejects(paste(), /empty CLI prompt/)
+    pty.emitData('\x1b[2J\x1b[HReady for a prompt')
+    await pause(350)
+    await paste()
+    assert.deepEqual(pty.written, [...inputs, '\r', '\x1b[200~' + transferPrompt(data) + '\x1b[201~'])
+  }
+}))
+
+test('WSL session transfer binds first discovery only and refuses a changed draft during the final Linux check', async () => fixture(async h => {
+  const profile = configureWsl(h)
+  h.createTestWindow()
+  const data = { version: 1, cli: 'copilot', partial: true, text: 'Review' }
+  let inspect: () => void = () => {}
+  h.stubWsl((_id, raw) => {
+    const request = raw as import('./wsl-protocol.js').WslRequest
+    if (request.op === 'session-folder') return profile.wsl!.root
+    if (request.op === 'launch') return { program: '/bin/' + request.session.cli, args: [], sessionId: null, version: '1', warning: null }
+    if (request.op === 'transfer-ready') {
+      assert.equal(request.id, SOURCE)
+      inspect()
+      return true
+    }
+  }, path => path)
+  h.startableWsl()
+  h.stubDeliveryHelpers()
+  for (const cli of ['codex', 'antigravity'] as const) {
+    const start = async () => {
+      const id = await h.request<string>('desktop:start-session-transfer', profile.id, cli, data, { settings: transferSettings(profile, cli), worktree: null })
+      const pty = h.spawns.at(-1)!
+      pty.emitData('\x1b[?2004h')
+      h.updateSessionId(id, SOURCE)
+      return { id, pty, paste: async () => h.request('desktop:paste-session-transfer', id, data, true) }
+    }
+    const first = await start()
+    await first.paste()
+    assert.deepEqual(first.pty.written, ['\x1b[200~' + transferPrompt(data) + '\x1b[201~'])
+    const changed = await start()
+    h.updateSessionId(changed.id, FORK)
+    await assert.rejects(changed.paste(), /changed/)
+    const pending = await start()
+    inspect = () => { void h.request('desktop:write-tab', pending.id, 'a') }
+    await assert.rejects(pending.paste(), /empty CLI prompt|verify the empty/)
+    assert.deepEqual(pending.pty.written, ['a'])
+    await h.request('desktop:write-tab', pending.id, '\r')
+    inspect = () => {}
+    await assert.rejects(pending.paste(), /changed/)
+  }
+}))
+
 test('session transfer resolves only catalog entries in the main window and can read closed history offline', async () => fixture(async (harness, directory) => {
   const { profile } = configure(harness, directory)
   profile.tabs = [{ title: 'Fixture', lastSessionId: SOURCE }]
@@ -8801,7 +9327,7 @@ test('session transfer targets the created tab despite focus changes and pastes 
   const { profile } = configure(h, directory)
   h.createTestWindow()
   const data: SessionTransfer = { version: 1, cli: 'copilot', partial: true, text: 'User\n' + 'a'.repeat(MAX_TRANSFER_CHARS - 10) + '\nDone' }
-  const start = () => h.request<string>('desktop:start-session-transfer', profile.id, 'copilot', data)
+  const start = () => h.request<string>('desktop:start-session-transfer', profile.id, 'copilot', data, { settings: transferSettings(profile, 'copilot'), worktree: null })
   h.setNextSpawn(async () => { throw new Error('startup failed') })
   await assert.rejects(start(), /startup failed/)
   assert.equal((await h.request('desktop:get-state')).tabs.length, 0)
@@ -8848,13 +9374,13 @@ test('session transfer respects trust screens, drafts, approvals, dismissal and 
   h.createTestWindow()
   h.mockOtherCliSideChat()
   const data: SessionTransfer = { version: 1, cli: 'copilot', partial: false, text: 'Review this\nnext step' }
-  const start = async (cli: string) => {
-    const id = await h.request<string>('desktop:start-session-transfer', profile.id, cli, data)
+  const start = async (cli: SessionCli) => {
+    const id = await h.request<string>('desktop:start-session-transfer', profile.id, cli, data, { settings: transferSettings(profile, cli), worktree: null })
     const spawn = h.spawns.at(-1)!
     spawn.emitData('\x1b[?2004h')
     return { id, spawn, paste: async () => h.request('desktop:paste-session-transfer', id, data, true) }
   }
-  for (const cli of ['copilot', 'codex']) {
+  for (const cli of ['copilot', 'codex'] as const) {
     const { id, spawn, paste } = await start(cli)
     spawn.emitData('Do you trust this folder?')
     await assert.rejects(paste(), /empty CLI prompt/)
@@ -9530,10 +10056,10 @@ for (const group of ['list', 'workspace']) test('Reopen last closed session pres
 }))
 
 for (const group of ['list', 'workspace']) test('Reopen last closed session keeps remote neighbors in ' + group, async () => fixture(async (h, directory) => {
-  const { last, reopen, capabilities } = await reopenFixture(h, directory)
+  const { last, reopen, capabilities, other } = await reopenFixture(h, directory)
   capabilities.remoteSessions = true
   await h.request('desktop:sidebar-view-changed', { group, order: 'manual' })
-  const before = await h.request('desktop:connect-remote-session', 'remote-session-1')
+  const before = await h.request('desktop:connect-remote-session', 'remote-session-1', workspaceIdentity(other))
   const remote = before.tabs.at(-1)!
   assert.ok(remote.remote)
   assert.equal(remote.workspaceProfileId, last.workspaceProfileId)
@@ -10348,7 +10874,7 @@ test('remote tabs are never persisted as restorable local sessions', async () =>
     const { profile, capabilities } = configure(harness, directory)
     profile.permissionPreset = 'read-only'
     capabilities.remoteSessions = true
-    const state = await harness.request('desktop:connect-remote-session', 'remote-session-1')
+    const state = await harness.request('desktop:connect-remote-session', 'remote-session-1', workspaceIdentity(profile))
     assert.equal(state.tabs[0]?.remote, true)
     assert.equal(state.tabs[0]?.sessionPermissionPreset, null)
     assert.ok(!harness.spawns[0]!.args.some((arg) => arg.startsWith('--available-tools=')))
@@ -11808,7 +12334,7 @@ test('WSL Files follows the selected checkout and rejects stale listings and ope
       return { status: 'unchanged' }
     }
     throw new Error('Unexpected operation ' + request.op)
-  }, path => path, () => true, () => existing)
+  }, path => path, () => true, { existing: () => existing })
   const one = await h.createWslCopilot(project.id, undefined, first, 'first-owner')
   const two = await h.createWslCopilot(project.id, undefined, second)
   const activate = (id: string) => h.request('desktop:activate-tab', id)
@@ -12131,6 +12657,7 @@ test('WSL Sessions keeps history asleep and resumes one exact worktree conversat
     const [row] = (await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)).rows
     assert.equal(row?.tabId, tab)
     await h.request('desktop:save-session-summary', row!.id, 'Continue here')
+    await h.request('desktop:rename-tab', tab, 'Name pending at exit')
     await h.request('desktop:close-tab', tab)
     await h.flushConfig()
     const closed = (await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)).rows[0]!
@@ -12142,6 +12669,7 @@ test('WSL Sessions keeps history asleep and resumes one exact worktree conversat
   await fixture(async h => {
     const restored = JSON.parse(saved)
     const closed = restored.sessionArchive.closed[0] as ClosedDesktopSession
+    assert.equal(closed.tab.renamePending, true)
     h.configure(restored, EMPTY_COPILOT_CAPABILITIES)
     h.createTestWindow()
     let available = false
@@ -12151,6 +12679,11 @@ test('WSL Sessions keeps history asleep and resumes one exact worktree conversat
       calls++
       assert.equal(profileId, project.id)
       if (request.op === 'worktrees') return available ? [feature] : []
+      if (request.op === 'session-export') {
+        assert.equal(root, feature.path)
+        assert.deepEqual(request, { op: 'session-export', source: { cli: 'copilot', id: closed.tab.lastSessionId, launchId: null } })
+        return { version: 1, cli: 'copilot', partial: false, text: 'Saved Linux conversation' }
+      }
       assert.equal(request.op, 'launch')
       assert.equal(root, feature.path)
       const { session } = request as unknown as { session: import('./wsl-protocol.js').WslSession }
@@ -12166,10 +12699,12 @@ test('WSL Sessions keeps history asleep and resumes one exact worktree conversat
     const open = async () => h.request('desktop:open-desktop-session', closed.id)
     const latest = async () => h.request('desktop:continue-wsl-session', query)
     assert.deepEqual((await list())[0]?.wsl, { distro: location.name, cwd: feature.path })
-    await assert.rejects(async () => h.request('desktop:preview-session-transfer', closed.id), /WSL/)
-    assert.equal(calls, 0)
+    assert.equal(calls, 0, 'passive listings do not wake Linux')
+    const preview = async () => h.request<SessionTransfer>('desktop:preview-session-transfer', closed.id)
+    await assert.rejects(preview(), /original WSL worktree/)
     await assert.rejects(latest(), /no longer a worktree/)
     available = true
+    assert.equal((await preview()).text, 'Saved Linux conversation')
     await assert.rejects(open(), /could not resume/)
     mode = 'exit'
     await assert.rejects(open(), /exited|failed/)
@@ -12187,6 +12722,9 @@ test('WSL Sessions keeps history asleep and resumes one exact worktree conversat
     assert.equal(rows[0]?.id, closed.id)
     assert.equal(rows[0]?.status, 'running')
     assert.equal(rows[0]?.summary, 'Continue here')
+    const resumed = (await h.request('desktop:get-state')).tabs[0]!
+    assert.equal(resumed.title, 'Name pending at exit')
+    assert.equal(resumed.renamePending, true)
     assert.ok(h.spawns.at(-1)?.args.includes('--resume=' + closed.tab.lastSessionId))
   })
 })
@@ -12900,6 +13438,7 @@ test('a WSL session running in a worktree keeps its files, its Git panel, discar
   const asked: { op: string; path?: string; root: string | undefined }[] = []
   let connected = true
   let confirmed: unknown = [feature]
+  // Exercise passive reads through the workspace when there is no live worktree worker.
   h.stubWsl((profileId, request, root) => {
     assert.equal(profileId, project.id)
     asked.push({ op: request.op, ...(typeof request.path === 'string' ? { path: request.path } : {}), root })
@@ -12908,7 +13447,7 @@ test('a WSL session running in a worktree keeps its files, its Git panel, discar
     if (request.op === 'read') return { status: 'ok', kind: 'text', text: `read in ${root ?? 'the workspace'}`, revision: 'r1' }
     if (request.op === 'meeting-changes') return `patch of ${root ?? 'the workspace'}`
     throw new Error('No Linux here')
-  }, path => path, () => connected)
+  }, path => path, () => connected, { existing: () => false })
   const facts = (id = project.id) => h.wslFacts(id)
 
   // Discard checks. Nothing runs yet: no workspace is busy.
