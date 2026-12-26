@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import { scoreReviews } from './review-evaluation.mjs'
 
@@ -9,9 +12,13 @@ const clean = { findings: [] }
 const pair = { case: 'bug', settings: 'quick', repeat: 1, baseline: clean, candidate: clean }
 const score = (...pairs) => scoreReviews({ cases: { bug: ['wrap'], control: [] }, pairs })
 
-test('the documented template lists an affected and a control pair for each historical example', () => {
+test('the CLI prints JSON with four missing pairs for the documented template', t => {
   const guide = readFileSync(new URL('../docs/review-evaluation.md', import.meta.url), 'utf8')
-  const report = scoreReviews(JSON.parse(guide.split('```json')[1].split('```')[0]))
+  const directory = mkdtempSync(join(tmpdir(), 'review-evaluation-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const sample = join(directory, 'sample.json')
+  writeFileSync(sample, guide.split('```json')[1].split('```')[0])
+  const report = JSON.parse(execFileSync(process.execPath, [join(import.meta.dirname, 'review-evaluation.mjs'), sample], { encoding: 'utf8' }))
   assert.equal(report.scored, 0)
   assert.deepEqual(report.excluded.map(pair => pair.case), ['title', 'title-fixed', 'wrap', 'wrap-fixed'])
 })

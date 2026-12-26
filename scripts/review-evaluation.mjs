@@ -1,5 +1,5 @@
 // Offline, paired scoring of human-labelled reviews. See docs/review-evaluation.md.
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 
 const variants = ['baseline', 'candidate']
 const metrics = ['tokens', 'ms']
@@ -83,7 +83,11 @@ export function scoreReviews({ cases, pairs }) {
   return result
 }
 
-if (import.meta.main) {
+// Node 24.0 and 24.1 lack import.meta.main. Match the release script's symlink-aware fallback.
+const isMain = import.meta.main ?? (
+  process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(import.meta.filename)
+)
+if (isMain) {
   const input = JSON.parse(readFileSync(process.argv[2], 'utf8'))
   console.log(JSON.stringify(scoreReviews(input), null, 2))
 }
