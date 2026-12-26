@@ -1748,8 +1748,7 @@ test('a Claude progress row that ConPTY wraps out of a padded row still means wo
     screen.output(frame(progress, '  ⏵⏵ bypass permissions on · PR'))
     for (let i = 0; i < 100 && !screen.currentRows(); i++) await delay(1)
     assert.equal(screen.composer === null, expected === 'working', 'composer: ' + progress)
-    await delay(120)
-    assert.equal(screen.activity, expected, progress)
+    await expectState(screen, expected)
   }
 })
 
@@ -1757,20 +1756,27 @@ test('a Claude progress row means working wherever a narrow pane wraps it', asyn
   const rows = ['✻ Simmering… (15s · ↓ 1.2k tokens · thinking)', '· Simmering… (running PostToolUse hook · 1m 4s · ↓ 1.2k tokens)',
     "● Beboppin'… (running PostToolUse · 15s · ↓ 1.2k tokens)"]
   const footer = '  ⏵⏵ bypass permissions on'
-  await Promise.all(Array.from({ length: 41 }, (_, i) => 26 + i).flatMap(cols => rows.flatMap(row => ['', 'draft'].map(async draft => {
-    // Wrapped by the terminal, below a row padded to the last column, and padded itself above a tip.
-    const padded = ' '.repeat(cols) + row.padEnd(Math.ceil(row.length / cols) * cols)
-    for (const above of [row + '\r\n', padded, padded + '  ⎿  Tip: ask\r\n']) {
-      const screen = new TerminalActivity('claude', { cols, rows: 30 }, () => {})
-      t.after(() => screen.dispose())
-      const rule = '─'.repeat(cols)
-      screen.output(redraw + '❯ Run\r\n' + above + rule + '❯ ' + draft + '\r\n' + rule + '\r\n' + footer + '\x1b[3A\r\x1b[' + (2 + draft.length) + 'C')
-      for (let i = 0; i < 100 && !screen.currentRows(); i++) await delay(1)
-      assert.equal(screen.composer, null, 'composer at ' + cols + ': ' + row)
-      await delay(150)
-      assert.equal(screen.activity, 'working', cols + ': ' + row)
+  // One terminal at a time for each width, so that the sampling timers are not starved.
+  await Promise.all(Array.from({ length: 41 }, (_, i) => 26 + i).map(async cols => {
+    const rule = '─'.repeat(cols)
+    for (const row of rows) {
+      // Wrapped by the terminal, below a row padded to the last column, and padded itself above a tip.
+      const padded = ' '.repeat(cols) + row.padEnd(Math.ceil(row.length / cols) * cols)
+      for (const above of [row + '\r\n', padded, padded + '  ⎿  Tip: ask\r\n']) {
+        for (const draft of ['', 'draft']) {
+          const screen = new TerminalActivity('claude', { cols, rows: 30 }, () => {})
+          t.after(() => screen.dispose())
+          screen.output(redraw + '❯ Run\r\n' + above + rule + '❯ ' + draft + '\r\n' + rule + '\r\n' + footer + '\x1b[3A\r\x1b[' + (2 + draft.length) + 'C')
+          for (let i = 0; i < 500 && !screen.currentRows(); i++) await delay(1)
+          assert.ok(screen.currentRows(), 'the frame is drawn')
+          assert.equal(screen.composer, null, 'composer at ' + cols + ': ' + row)
+          for (let i = 0; i < 500 && screen.activity === null; i++) await delay(10)
+          assert.equal(screen.activity, 'working', cols + ': ' + row)
+          screen.dispose()
+        }
+      }
     }
-  }))))
+  }))
   // Claude can also break the row itself.
   assert.equal(classifyScreen('claude', ['✻ Simmering… (running PostToolUse hook', '· 1m 4s · ↓ 1.2k tokens)', ...box('❯ draft', footer)]), 'working')
 })
