@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { PromptDraft, nameSyncAction, parseWorkspaceName, readCopilotSessionName, renameCommand } from './session-name-sync.js'
+import { PromptDraft, nameSyncAction, parseWorkspaceName, readCopilotSessionName, renameCommand, type TitleInput } from './session-name-sync.js'
 
 const yaml = (name: string, userNamed = false): string =>
   `id: 11111111-1111-4111-8111-111111111111\ncwd: D:\\work\nname: ${name}\nuser_named: ${userNamed}\nsummary_count: 0\n`
@@ -79,11 +79,14 @@ test('a session\'s name is read again only when its file changes', async () => {
 })
 
 test('the name tracker records only known submitted rename targets', () => {
-  const edits: Array<string | undefined> = []
-  const draft = new PromptDraft({}, name => edits.push(name))
+  const edits: TitleInput[] = []
+  const draft = new PromptDraft({}, input => edits.push(input))
   for (const key of ['/rename Earlier  title', '\r', '/rename Cancelled', '\x03', '/rename Known', '\x1b[D', '\x1b[C', '\r',
     '/rename Unknown', '\x1b[D', 'x', '\r', '/rename Recalled', '\x1b[D', '\x1b[A', '\r', '/rename Combined\x1b[D\r', '/resume', '\r']) draft.note(key)
-  assert.deepEqual(edits, ['Earlier title', 'Known', undefined, undefined, 'Combined', undefined])
+  assert.deepEqual(edits, [
+    { kind: 'rename', name: 'Earlier title' }, { kind: 'rename', name: 'Known' },
+    { kind: 'uncertain' }, { kind: 'uncertain' }, { kind: 'rename', name: 'Combined' }, { kind: 'switch' },
+  ])
 })
 
 test('only an uncertain command delays a history rename, including recall and completion', () => {

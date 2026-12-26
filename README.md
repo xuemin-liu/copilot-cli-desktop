@@ -185,7 +185,9 @@ handle, only input/output/resize events.
   substantive request it finds. Codex, Antigravity and WSL always use this
   local method. For WSL, the session must be running and only the name
   comes back from Linux. Remote sessions, side chats and reviewers don't
-  have this button. You can still double-click the sidebar name to edit it.
+  have this button. If Desktop can't tell what command Copilot received
+  after an edit or history recall, wait two seconds and try the wand again.
+  You can still double-click the sidebar name to edit it.
   Renaming a local, non-WSL Copilot tab renames the Copilot session too, so `copilot --resume
   "<name>"` and Copilot's session list find it by that name after it
   closes; the rename is typed as `/rename` only while the session is idle

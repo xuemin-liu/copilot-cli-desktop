@@ -7064,6 +7064,68 @@ for (const { action, keys, confirmations, firstRead } of [
   }))
 }
 
+test('a typed rename supersedes a pending sidebar rename even when the poll sees both names', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.defaultResumeMode = 'new'
+  h.createTestWindow()
+  const tab = (await h.createMain()).tabs[0]!
+  const spawn = h.spawns[0]!
+  const id = tab.lastSessionId!
+  const file = join(directory, 'session-state', id, 'workspace.yaml')
+  await writeSessionName(directory, id, 'Initial')
+  await h.refreshNames()
+  spawn.emitData('> \r\n <- open sidebar | / commands\r\n')
+  await h.request('desktop:rename-tab', tab.id, 'Alpha')
+  await waitFor(() => spawn.written, keys => keys.at(-1) === '\r', 'sidebar rename submitted')
+  await writeFile(file, 'name: Alpha\nuser_named: true\n')
+  for (const key of ['/rename Beta', '\r']) await h.request('desktop:write-tab', tab.id, key)
+  await h.refreshNames()
+  assert.equal((await h.request('desktop:get-state')).tabs[0]!.renamePending, undefined)
+  await writeFile(file, 'name: Beta\nuser_named: true\n')
+  await h.refreshNames()
+  await pause(2_200)
+  await h.refreshNames()
+  await h.request('desktop:close-tab', tab.id)
+  assert.deepEqual(spawn.written, ['/rename Alpha', '\r', '/rename Beta', '\r'])
+}))
+
+for (const edited of [true, false]) {
+  test('history rename yields to reuse of a skipped name after ' + (edited ? 'an edited command' : 'a file-only change'), async () => fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    profile.defaultResumeMode = 'new'
+    h.createTestWindow()
+    const tab = (await h.createMain()).tabs[0]!
+    const current = async () => (await h.request('desktop:get-state')).tabs[0]!
+    const spawn = h.spawns[0]!
+    const id = tab.lastSessionId!
+    const file = join(directory, 'session-state', id, 'workspace.yaml')
+    const save = (name: string) => writeFile(file, 'name: ' + name + '\nuser_named: true\n')
+    await writeSessionName(directory, id, 'Initial')
+    await h.refreshNames()
+    spawn.emitData('> \r\n <- open sidebar | / commands\r\n')
+    const first = ['/rename Beta', '\r']
+    const second = !edited ? [] : ['/rename Gama', '\x1b[D', 'm', '\r']
+    for (const key of first) await h.request('desktop:write-tab', tab.id, key)
+    await save('Beta')
+    for (const key of second) await h.request('desktop:write-tab', tab.id, key)
+    await save('Gamma')
+    await h.refreshNames()
+    assert.equal((await current()).title, 'Gamma')
+    await pause(2_200)
+    await h.request('desktop:write-tab', tab.id, 'draft')
+    h.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Repair login' }))
+    assert.equal(await h.request('desktop:rename-from-history', tab.id), null)
+    assert.equal((await current()).title, 'Repair login')
+    await h.request('desktop:write-tab', tab.id, '\x03')
+    await save('Beta')
+    await h.refreshNames()
+    assert.equal((await current()).title, 'Beta')
+    assert.equal((await current()).renamePending, undefined)
+    await h.request('desktop:close-tab', tab.id)
+    assert.deepEqual(spawn.written, [...first, ...second, 'draft', '\x03'])
+  }))
+}
+
 test('history rename after a recalled prompt finishes exactly once when closed before Enter', async () => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
   profile.defaultResumeMode = 'new'

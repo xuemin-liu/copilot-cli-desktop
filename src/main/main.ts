@@ -6251,15 +6251,19 @@ function cancelHeldInput(tabId: string,conversationChanged=false): void {
 function trackSessionName(tabId: string, env: NodeJS.ProcessEnv, picker: boolean): void {
   cancelGeneratedRename(tabId)
   sessionNameRoots.set(tabId, copilotSessionRoot(env))
-  promptDrafts.set(tabId, new PromptDraft({ awaitingFirstEnter: picker }, submittedName => {
+  promptDrafts.set(tabId, new PromptDraft({ awaitingFirstEnter: picker }, input => {
     titleRequests.get(tabId)?.abort()
-    // Enter supersedes an older click. A later click must still recognize
-    // this command when Copilot eventually confirms it in workspace.yaml.
-    // A panel can close without changing conversations. Only an actual
-    // recipient change discards the queue. Never guess an edited target.
-    if (submittedName !== undefined) recordSubmittedRename(tabId, submittedName)
-    if (generatedRenames.has(tabId)) {
-      cancelGeneratedRename(tabId, true)
+    // An untracked command breaks the ordering proof for older names. A
+    // dismissed switch panel leaves it intact until the recipient changes.
+    if (input.kind === 'uncertain') renamesSent.delete(tabId)
+    if (input.kind === 'rename') recordSubmittedRename(tabId, input.name)
+    const generated = generatedRenames.has(tabId)
+    const sidebar = input.kind === 'rename' && tabsState.tabs.some(tab => tab.id === tabId && tab.renamePending)
+    if (generated || sidebar) {
+      // A later typed command supersedes either source. Preserve a manually
+      // chosen sidebar label, while a generated label follows Copilot again.
+      if (generated) cancelGeneratedRename(tabId, true)
+      else tabsState = confirmTabRename(tabsState, tabId)
       syncTabState()
       persistProfileTabs()
       broadcastState()
@@ -6335,6 +6339,11 @@ async function readSessionName(tabId: string): Promise<void> {
     if (generated) generated.previous = read.value
     if (request) request.copilotName = read.value
     return
+  }
+  // A newer manual change outside the tracked sequence supersedes it.
+  // Reusing a skipped name later is not proof of a delayed confirmation.
+  if (previous?.value && changed && read.value?.userNamed && last && read.mtimeMs >= last.at) {
+    renamesSent.delete(tabId)
   }
   if (generated && read.value?.userNamed && read.value.name !== current.title
     && (!generated.previous?.userNamed || generated.previous.name !== read.value.name)) {

@@ -109,6 +109,8 @@ const PANEL_COMMANDS = new Set([
   '/changelog', '/login', '/logout', '/rename', '/rewind', '/undo', '/statusline', '/footer',
 ])
 
+export type TitleInput = { kind: 'rename'; name: string } | { kind: 'uncertain' } | { kind: 'switch' }
+
 /**
  * What the prompt box holds, as far as the keys pressed can tell. The desktop types into the session only while it is empty,
  * since a draft would be sent to the model with the typed text appended. A key that adds nothing leaves it as it was, and text
@@ -215,10 +217,15 @@ export class PromptDraft {
 
   /** `awaitingFirstEnter`: the session may open on a screen of its own (the resume picker), where typed text would pick
    * something; it counts as a draft until the first Enter. */
-  constructor({ awaitingFirstEnter = false }: { awaitingFirstEnter?: boolean } = {}, private readonly onTitleInvalidated?: (submittedName?: string) => void) {
+  constructor({ awaitingFirstEnter = false }: { awaitingFirstEnter?: boolean } = {}, private readonly onTitleInvalidated?: (input: TitleInput) => void) {
     this.content = awaitingFirstEnter ? 'typed' : 'empty'
     this.typedChars = awaitingFirstEnter ? null : 0
     this.pickerShowing = awaitingFirstEnter
+  }
+
+  private noteRename(name: string | undefined, now: number): void {
+    if (!name) this.uncertainCommandAt = now
+    this.onTitleInvalidated?.(name ? { kind: 'rename', name } : { kind: 'uncertain' })
   }
 
   /** Still before the first Enter of a session that opened on the resume picker. */
@@ -276,19 +283,15 @@ export class PromptDraft {
       if (last === '\r') {
         const edited = /[\x00-\x1f\x7f]/.test(prefix.replace(/\x1b\[20[01]~/g, ''))
         if (edited || (mayBeCommand && sentText === null)) {
-          const target = prefix ? renameAfterMovement(before, prefix, previousName) : previousName
-          if (!target) this.uncertainCommandAt = now
-          this.onTitleInvalidated?.(target)
+          this.noteRename(prefix ? renameAfterMovement(before, prefix, previousName) : previousName, now)
         } else if (sentText && /^\/rename(?:\s|$)/i.test(sentText)) {
-          const target = nativeName(sentText.slice('/rename'.length))
-          if (!target) this.uncertainCommandAt = now
-          this.onTitleInvalidated?.(target || undefined)
+          this.noteRename(nativeName(sentText.slice('/rename'.length)), now)
         }
       }
       if (last === '\r' && mayBeCommand && (sentText === null || /^\/(?:resume|continue|sessions?|history)\b/i.test(sentText))) {
         // Unknown text (e.g. a history recall) must never downgrade a known switch.
         if (sentText !== null) {
-          this.onTitleInvalidated?.()
+          this.onTitleInvalidated?.({ kind: 'switch' })
           this.resumePending = 'explicit'
         } else this.resumePending ??= 'possible'
       }
