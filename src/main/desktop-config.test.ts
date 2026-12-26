@@ -325,6 +325,20 @@ test('side-chat restrictions and parent session survive config persistence witho
   })
 })
 
+test('a WSL side chat keeps its Linux worktree and its restrictions, checked like any other saved worktree', () => {
+  const tree = { path: '/home/u/repo.worktrees/feature', name: 'feature', branch: 'feature' }
+  const side = { title: 'Side', lastSessionId: 'fork', cli: 'codex', sideChat: true, sideParentSessionId: 'source', otherCliConfig: { model: 'm', approval: 'allow-all' } }
+  const [kept, invalid, native] = [
+    readRestoredTabs([{ ...side, wslWorktree: tree }], '/home/u/repo')[0]!,
+    readRestoredTabs([{ ...side, wslWorktree: { ...tree, path: '/home/u/repo' } }], '/home/u/repo')[0]!,
+    readRestoredTabs([{ ...side, wslWorktree: tree }])[0]!,
+  ]
+  assert.deepEqual([kept.sideChat, kept.wslWorktree, kept.otherCliConfig], [true, tree, { model: 'm' }])
+  // A folder that cannot be one is remembered as invalid, so the side chat does not open in the workspace instead.
+  assert.deepEqual([invalid.wslWorktree, invalid.invalidWslWorktree], [undefined, true])
+  assert.equal(native.wslWorktree, undefined)
+})
+
 test('only side chats keep a valid browser profile link to an unbound parent', () => {
   const valid = '11111111-1111-4111-8111-111111111111'
   const side = { title: 'Child', lastSessionId: null, cli: 'codex', sideChat: true, withholdAutoStart: true }

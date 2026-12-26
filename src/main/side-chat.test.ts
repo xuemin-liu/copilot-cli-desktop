@@ -6,13 +6,13 @@ import {
 import { EMPTY_COPILOT_CAPABILITIES } from './copilot-command.js'
 import { createWorkspaceProfile } from './desktop-config.js'
 import { buildPermissionArgs } from './permission-presets.js'
-import { buildSessionLaunchArgs } from './session-launch.js'
+import { buildSessionLaunchArgs, checkedSessionLaunchArgs } from './session-launch.js'
 import { createTab, closeTab, activateTab, visibleSessionTabs, EMPTY_TABS_STATE } from './session-tab-machine.js'
 
 test('side chats never inherit full access, autopilot, custom agent or remote launch settings', () => {
   const original = createWorkspaceProfile('C:\\work\\example', 'full-access')
   original.launch = { ...original.launch, mode: 'autopilot', agent: 'writer', worktree: true, remoteControl: 'enable', remoteExport: 'enable', model: 'example' }
-  const capabilities = { ...EMPTY_COPILOT_CAPABILITIES, toolAllowlist: true }
+  const capabilities = { ...EMPTY_COPILOT_CAPABILITIES, toolAllowlist: true, supportedOptions: ['--no-remote', '--no-remote-export'] }
   const profile = sideChatProfile(original, capabilities)
   assert.equal(profile.permissionPreset, 'read-only')
   assert.equal(profile.launch.mode, 'interactive')
@@ -22,6 +22,9 @@ test('side chats never inherit full access, autopilot, custom agent or remote la
   assert.deepEqual(buildPermissionArgs(profile.permissionPreset, profile.path, capabilities), ['--available-tools=view,glob,grep,ask_user'])
   const args = buildSessionLaunchArgs(profile.launch, false)
   assert.ok(args.includes('--no-remote') && args.includes('--no-remote-export'))
+  // Newer CLIs without the switches: the workspace's own "enable" still never reaches the side chat, and the launch is accepted.
+  const current = { ...EMPTY_COPILOT_CAPABILITIES, toolAllowlist: true, supportedOptions: ['--available-tools'] }
+  assert.deepEqual(checkedSessionLaunchArgs(sideChatProfile(original, current).launch, null, false, current), [])
   assert.equal(original.permissionPreset, 'full-access')
   assert.equal(original.launch.mode, 'autopilot')
   assert.throws(() => sideChatProfile(original, EMPTY_COPILOT_CAPABILITIES), /requires Copilot CLI tool allowlists/)

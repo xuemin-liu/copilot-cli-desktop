@@ -3,7 +3,7 @@ import type { JSX, ReactNode } from 'react'
 import type { DesktopSessionTab } from '../../main/types.js'
 import { visibleSessionTabs } from '../../main/session-tab-machine.js'
 import { sessionCliLabel } from '../../main/session-cli.js'
-import { isSideChatOtherCli } from '../../main/side-chat.js'
+import { isSideChatOtherCli, sideChatBadge } from '../../main/side-chat.js'
 import { SessionTerminal } from './SessionTerminal.js'
 import { terminalPullActionSlot } from '../terminal-pr-preview-events.js'
 import { WslSessionInfo } from './WslSessionInfo.js'
@@ -174,7 +174,7 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
                 onError={message => setTerminalError(message ? { id: tab.id, message } : null)} />}
               {!tab.tempReviewer && !tab.reviewer && toolsControl}
               <span className="terminal-pull-action-slot" id={terminalPullActionSlot(tab.id)} />
-              {tab.wslDistro && visible && (toolbarObscured || poppedOutTabIds.includes(tab.id)
+              {tab.wslDistro && visible && (tab.sideChat || toolbarObscured || poppedOutTabIds.includes(tab.id)
                 ? <span className="side-chat-badge">WSL · {tab.wslDistro}</span>
                 : <WslSessionInfo distro={tab.wslDistro} tools={tab.wslSessionTools} chat={tab.wslChat} cli={tab.cli ?? 'copilot'} allowAll={tab.otherCliConfig?.approval === 'allow-all'} shellOnly={tab.terminalShellOnly === true} />)}
               {tab.id === main?.id && chatControl}
@@ -205,12 +205,14 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
               ) : tab.reviewer ? (
                 <span className="side-chat-badge" title="Sandboxed pull request review session">PR reviewer</span>
               ) : tab.sideChat ? (
-                <span className="side-chat-badge" title={tab.permissionWarning ?? 'Only file-view and search tools are exposed to the model; not an OS sandbox.'}>{tab.cli === 'codex' ? 'Read-only sandbox' : 'Read/search only'}</span>
-              ) : !tab.wslDistro && !tab.remote && (!tab.cli || isSideChatOtherCli(tab.cli)) && (
+                <span className="side-chat-badge" title={tab.permissionWarning ?? 'Only file-view and search tools are exposed to the model; not an OS sandbox.'}>{sideChatBadge(tab)}</span>
+              ) : !tab.remote && (!tab.cli || isSideChatOtherCli(tab.cli)) && (
                 <button type="button" className="icon-button session-fork" aria-label="Fork into side chat"
                   disabled={busy || !canOpenTab || side !== null || !tab.canFork || tab.status === 'dormant' || tab.status === 'completed' || tab.status === 'crashed'}
-                  title={!tab.canFork
-                    ? (tab.cli ? `Update ${sessionCliLabel(tab.cli)} and restart this session to fork a side chat` : 'Requires Copilot CLI 1.0.82 or newer; update and restart this session')
+                  title={tab.wslDistro && (tab.status === 'dormant' || tab.status === 'completed' || tab.status === 'crashed')
+                    ? 'Start this session to fork a side chat'
+                    : !tab.canFork
+                    ? (tab.cli ? `Update ${sessionCliLabel(tab.cli)} and restart this session to fork a side chat` : `Requires Copilot CLI 1.0.82 or newer${tab.wslDistro ? ' in this distribution' : ''}; update and restart this session`)
                     : side ? 'Close the existing side chat before forking again'
                       : 'Copy saved conversation history into an independent right-hand pane'}
                   onClick={() => onFork(tab)}><SideChatIcon /></button>

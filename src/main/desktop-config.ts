@@ -409,7 +409,7 @@ export function readRestoredTabs(value: unknown, wslRoot?: string): RestoredTab[
     // CLI's full permissions. One that can keeps only its model and effort, never approval or sandbox settings.
     if (sideChat && isOtherCli(tab.cli) && !isSideChatOtherCli(tab.cli)) continue
     const cliFields: Pick<RestoredTab, 'cli' | 'otherCliConfig'> = isOtherCli(tab.cli) ? otherCliTabFields(tab.cli, tab.otherCliConfig) : {}
-    const wslWorktree = wslRoot === undefined || sideChat ? null : savedWslWorktree(tab.wslWorktree, wslRoot)
+    const wslWorktree = wslRoot === undefined ? null : savedWslWorktree(tab.wslWorktree, wslRoot)
     if (sideChat && cliFields.otherCliConfig) {
       const selection = otherCliModelSelection(cliFields.otherCliConfig)
       if (selection) cliFields.otherCliConfig = selection

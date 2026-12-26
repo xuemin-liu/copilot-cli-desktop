@@ -48,10 +48,10 @@ export class WslTelemetry {
 
   constructor(private readonly ledger: () => Ledger | null, private readonly changed: () => void) {}
 
-  attach(tabId: string, client: Channel, cli: SessionCli, id: string | null): () => void {
+  attach(tabId: string, client: Channel, cli: SessionCli, id: string | null, sideChat = false): () => void {
     const session = { tabId, client, cli }
     const { guid } = client.target
-    if (cli === 'copilot' && id) this.associate(guid, id)
+    if (cli === 'copilot' && id) this.associate(guid, id, sideChat)
     if (!client.started) return () => {}
     const finish = () => {
       if (!this.live.delete(session)) return
@@ -71,7 +71,7 @@ export class WslTelemetry {
     return finish
   }
 
-  associate(guid: string, id: string): void { this.ledger()?.associate('wsl:' + guid + ':' + id, false) }
+  associate(guid: string, id: string, sideChat = false): void { this.ledger()?.associate('wsl:' + guid + ':' + id, sideChat) }
 
   async collectAll(): Promise<void> {
     const clients = new Map([...this.live].map(({ client }) => [client.target.guid, client]))
