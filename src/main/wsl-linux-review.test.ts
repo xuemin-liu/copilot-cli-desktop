@@ -6,7 +6,9 @@ import test from 'node:test'
 import { folderChanges } from './meeting-folder-changes.js'
 import { repository } from './test/meeting-repository.js'
 import { LinuxReviewSeat, linuxReviewPin } from './wsl-linux-review.js'
-import { reviewArgs, runLinuxReview, type ReviewCommand } from './wsl-review-command.js'
+import { linuxReviewPrompt, reviewArgs, runLinuxReview, type ReviewCommand } from './wsl-review-command.js'
+import { EVIDENCE_RULE } from './meeting-messages.js'
+import { REGRESSION_ATTRIBUTION, REVIEW_DISCOVERY } from './review-guidance.js'
 import { LinuxReview } from './wsl-local-review.js'
 
 const linux = { skip: process.platform !== 'linux' }
@@ -39,6 +41,31 @@ test('only posts-only Codex meetings run outside Git and keep the read-only sand
   const dir = await seat.request({ op: 'reviewer-open', code: null, reviewer })
   assert.ok(typeof dir === 'string')
   await assert.rejects(access(join(dir, '.git')))
+})
+
+test('Linux discovery follows current patches, verified snapshots and source-only PRs', () => {
+  const post = { kind: 'post', round: 1, post: 'Check', replies: '', changes: 'patch', snapshot: '' } as const
+  const meeting = { ...post, mode: 'meeting', changesRound: 1 } as const
+  const local = { ...post, snapshot: 'a'.repeat(64) }
+  for (const turn of [meeting, { ...meeting, round: 3, changesRound: 3 }, local]) {
+    const prompt = linuxReviewPrompt(turn, 'end')
+    assert.equal(prompt.split(REVIEW_DISCOVERY).length, 2)
+    assert.equal(prompt.split(EVIDENCE_RULE).length, 2)
+    assert.match(prompt, /Never edit, run commands/)
+  }
+  for (const turn of [meeting, local]) {
+    for (const kind of ['vote', 'discussion'] as const) {
+      assert.ok(!linuxReviewPrompt({ ...turn, kind }, 'end').includes(REVIEW_DISCOVERY))
+    }
+  }
+  assert.ok(!linuxReviewPrompt({ ...meeting, round: 2 }, 'end').includes(REVIEW_DISCOVERY))
+  assert.ok(!linuxReviewPrompt({ ...meeting, changes: '' }, 'end').includes(REVIEW_DISCOVERY))
+  assert.ok(!linuxReviewPrompt({ ...post, mode: 'chat' }, 'end').includes(REVIEW_DISCOVERY))
+  const pr = linuxReviewPrompt({ ...post, mode: 'pr', changes: '', verification: 'deep' }, 'end')
+  assert.ok(pr.includes(REVIEW_DISCOVERY) && pr.includes(REGRESSION_ATTRIBUTION))
+  assert.match(pr, /Execution is unavailable/)
+  assert.match(pr, /Review the full diff/)
+  assert.doesNotMatch(pr, /run a focused check|temporary reproduction|git merge-base/)
 })
 
 test('Linux meetings include the trusted post and vote deferral rules only when active', linux, async () => {

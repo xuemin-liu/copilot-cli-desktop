@@ -37,6 +37,8 @@ Stay in this turn. If a checkout or patch read is pending, retry the same comman
 
 ## 1. Start the meeting
 
+An ordinary attachment shows tracked changes from HEAD to the working tree. An unstaged edit can hide a staged regression. New files are subject to count and size limits, and filtering may withhold files or mask content. Report material omissions. This meeting has no verified delivery receipts and cannot certify the staged tree. For separate staged, unstaged and combined review, explain the option to explicitly invoke `/review-and-fix-local`. Keep this meeting review-only.
+
 1. Write what is to be reviewed: the plan, or a short summary of your changes and what you want checked. Say what you are unsure about. Reviewers get a checkout of the project's last commit, not your working files, so attach uncommitted changes when they matter.
 2. Start it with reviewers:
    - **Tools**: `meeting_start({ topic: "<one line>", post: "<the text>", folder: "<absolute project folder>", reviewers: true, changes: true if your uncommitted changes are part of it })`. `folder` is required for reviewers, and it must be the folder of a project the desktop has as a workspace, or one of its worktrees (a subfolder is refused).

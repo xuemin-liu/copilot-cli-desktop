@@ -10333,6 +10333,7 @@ async function writeTempReviewerBrief(group: TempReviewerGroup, seat: TempReview
     seatStateDir,
     checkoutPath: area.checkout,
     roundHistory: group.roundHistory,
+    priorHead: seat.priorHead ?? null,
     forceFullDiff: group.baseMovedInGroup || group.skippedSeatsForHead.has(seat.id),
     seatReceiptConfigPath: seatReceiptPath,
     verificationAttempt: verification.id,
@@ -12818,7 +12819,7 @@ async function advanceGroupTempReviewers(
                   : ''
                 const sent = sendSessionTask(
                   seat.tabId,
-                  `Round ${targetRound} is ready on ${group.prUrl ?? `${group.repository} ${group.prLabel}`} at head ${revisions.head} (base ${revisions.base}). Re-read the updated reviewer brief at ${join(area.helper, 'reviewer-brief.md')} first. Follow its ${PR_VERIFICATION_LABELS[group.verificationMode]} Review, progress and receipt instructions. Inspect the delta and 🤖 replies on the PR. Post your updated review or eligible approval starting with "Approved at ${revisions.head}" (with "Reviewed base: ${revisions.base}") and including "${seat.tag}" on its own line directly on the PR. On GitHub put the final verdict in a submitted review summary as specified in the brief.${deferralNote}`,
+                  `Round ${targetRound} is ready on ${group.prUrl ?? `${group.repository} ${group.prLabel}`} at head ${revisions.head} (base ${revisions.base}). Re-read the updated reviewer brief at ${join(area.helper, 'reviewer-brief.md')} first. Follow its ${PR_VERIFICATION_LABELS[group.verificationMode]} Review instructions for diffs, progress and receipts. Check 🤖 replies on the PR. Post your updated review or eligible approval starting with "Approved at ${revisions.head}" (with "Reviewed base: ${revisions.base}") and including "${seat.tag}" on its own line directly on the PR. On GitHub put the final verdict in a submitted review summary as specified in the brief.${deferralNote}`,
                   false,
                 )
                 return sent.result === 'sent' ? 'done' : 'relaunch'
