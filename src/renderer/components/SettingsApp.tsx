@@ -1900,9 +1900,10 @@ export function SettingsApp(): JSX.Element | null {
         </label>
         <p className="settings-disclaimer">
           When you send a prompt in a Copilot session, and again when Copilot finishes, the files in its Git repository are
-          snapshotted so that the changes of each turn can be shown. Snapshots are kept in this app's data folder: nothing is
-          written to your repository. Ignored files, links, files over 25 MB and submodules are left out, and old snapshots
-          are removed by themselves. Turning this off deletes every snapshot. On by default.
+          snapshotted so you can compare them in Git → Turns. Desktop keeps snapshots outside your repository, in
+          its app data or in your Linux home for WSL sessions. Local storage totals exclude Linux snapshots.
+          Ignored untracked files, links, files over 25 MB and submodules are left out. Old snapshots expire automatically.
+          Turning this off deletes all snapshots and may start WSL distributions to remove their copies. On by default.
         </p>
       </section>
 

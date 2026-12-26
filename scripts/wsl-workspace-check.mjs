@@ -342,8 +342,9 @@ if (!process.versions.electron) {
       const actual = real.wslLaunch(...args)
       const index = actual.args.indexOf('--exec')
       if (index < 0) throw Error('Expected a native WSL launch.')
-      if (args[1] === 'worker' && args[2].at(-2) === 'picker') picker.inject?.(actual.args, index)
-      const home = args[1] === 'worker' && args[2].at(-2) !== 'picker' ? [${JSON.stringify('HOME=' + temporary)}] : []
+      const isPicker = args[1] === 'worker' && args[2].includes('picker')
+      if (isPicker) picker.inject?.(actual.args, index)
+      const home = args[1] === 'worker' && !isPicker ? [${JSON.stringify('HOME=' + temporary)}] : []
       actual.args.splice(index + 1, 0, '/usr/bin/env', ...home, 'COPILOT_DISABLE_KEYTAR=1', ${JSON.stringify('COPILOT_HOME=' + temporary + '/copilot-home')}, ...${JSON.stringify(provider)})
       if (${Boolean(port) && !restricted && !gitPrompts} && args[2]?.some(a => /^--(session-id|resume)=/.test(a))) actual.args.push('--allow-tool=shell')
       return actual
@@ -1087,7 +1088,7 @@ if (!process.versions.electron) {
     linux('discard-setup', temporary)
     const tools = await ipc('toolsAction', id, { type: 'add', kind: 'git' })
     await element('.git-tabs')
-    assert.equal(await ui('document.querySelector(".git-tabs").textContent.includes("Turns")'), false)
+    assert.equal(await ui('document.querySelector(".git-tabs").textContent.includes("Turns")'), true)
     await element('.git-sync')
     await capture('git')
     await checkDiscard()

@@ -208,9 +208,14 @@ the files that changed between the start and the end of that turn, and open a fi
 
 ![The Turns tab with one turn open, its two changed files, and the diff of one](turn-checkpoints.png)
 
-- **Where the data comes from.** When a prompt reaches a session, and again when the session becomes idle, the files of
-  the repository are snapshotted into a folder in the app's data (`checkpoints`). Nothing is written to your
-  repository: no commits, refs, objects or index changes. Reading the Turns tab does not run Git in your project.
+- **Where the data comes from.** Desktop snapshots the working tree when Copilot records a prompt and again when
+  the session becomes idle. It keeps the prompt’s first line and both snapshots outside the repository. Your commits,
+  refs, objects and index stay intact. Reading a diff uses only the saved snapshots.
+- **Linux projects in WSL.** Select the repository or the active session’s linked worktree in **Git → Turns**.
+  Each distribution and workspace keeps its own history, grouped by working tree and session. Linux Git runs
+  in the selected distribution. Its private store is under `~/.copilot-desktop-checkpoints`, outside the project
+  and its worktrees. Use a physical Linux home directory owned by you. **Settings → Local storage** measures
+  Desktop’s host data, including the host `checkpoints` folder. Linux snapshots are excluded from that total.
 - **What a diff means.** It is everything that changed in the folder between the two snapshots, so the tab says
   "changes observed during this turn". Edits you or another session made at the same time are part of it. Edits made
   between two turns belong to neither.
@@ -218,11 +223,18 @@ the files that changed between the start and the end of that turn, and open a fi
   line-ending conversion, and no filter program runs). Links, anything behind a linked folder, files over 25 MB,
   submodules and embedded repositories are left out; a turn says how many paths were left out. A file left out of
   only one of a turn's two snapshots (it grew past 25 MB during the turn, say) is listed as **not compared**, never
-  as added or deleted.
+  as added or deleted. A change to the executable bit alone (`chmod +x`) does not change the saved file contents.
 - **When a turn has no diff.** It is still running; the app closed or the session ended during it; another prompt
   started before its end was captured; or no snapshot could be taken. The reasons for the last one: the
   repository's Git settings need review (accept them in this panel first), it uses a sparse checkout, it has more
   than 60,000 files or 500 MB to snapshot, Git is older than 2.32, or the snapshot took over two minutes.
+- **Missed Linux captures.** Desktop follows new prompts in the running CLI’s log. It does not delay input or
+  reconstruct earlier turns. A fast turn may reach tool execution or finish while Desktop is still reading files.
+  In that case, or if a later prompt overtakes the end snapshot, expand the turn for an explanation. An interrupted
+  turn has no comparison. Stay in the selected checkout. Moving into another repository with `/cwd` can prevent
+  capture. Desktop follows the conversation it launched. If you use `/new` or `/resume` inside the CLI, open the
+  new conversation from **New tab → Sessions** to capture future turns. After a Linux connection is lost,
+  restart the session to resume capture.
 - **While a repository needs review.** The other tabs wait for you to accept its Git settings; Turns stays in view
   below the review card, because it reads the app's own store and not the repository. A turn taken meanwhile shows
   why it has no snapshot.
@@ -230,7 +242,10 @@ the files that changed between the start and the end of that turn, and open a fi
   CLIs' tabs, and not a repository above the project folder.
 - **How long turns are kept.** The newest 50 turns of a session and 200 of a repository, for 30 days, within 1 GiB
   for a repository. Turns of a session Copilot no longer stores are removed.
-- **Turning it off.** Settings → Turn checkpoints. Turning it off deletes every snapshot.
+- **Turning it off.** Clear **Settings → Turn checkpoints** to delete snapshots, including those in WSL.
+  Routine cleanup waits for a distribution to be running. Turning checkpoints off can start it for deletion.
+  If deletion fails, restore access to the original distribution and Linux account and toggle the setting on
+  and off again. Desktop retries pending deletion before using that store again.
 - There is no restore: Copilot's conversation cannot be rewound, so putting files back would leave it believing its
   edits still exist. Use the diff to copy what you need, or Git itself.
 

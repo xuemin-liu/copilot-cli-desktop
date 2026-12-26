@@ -39,6 +39,7 @@ import { fullCommit } from './wsl-review-repo.js'
 import type { WslSession, WslPrAction } from './wsl-protocol.js'
 import { validLinuxPull, linuxVerdict, exactLinuxPost } from './wsl-verdict.js'
 import { WslDelivery, wslPrStatus, wslPull } from './wsl-pr-review.js'
+import { WslCheckpoints } from './wsl-checkpoints.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
 import type { WslClient } from './wsl-client.js'
 import { WslTelemetry } from './wsl-telemetry.js'
@@ -456,10 +457,18 @@ const wslTelemetry = new WslTelemetry(() => usageService, () => {
   if (cliQuotaService && !quittingAllSessions) broadcastCliQuotas(cliQuotaService.snapshot())
 })
 
-function observeWslSession(session: PtySession, client: WslClient, cli: SessionCli): () => void {
+function observeWslSession(session: PtySession, client: WslClient, cli: SessionCli, boundary?: number): () => void {
   const tab = tabsState.tabs.find(t => managedTabs.get(t.id)?.session === session)
   if (!tab?.wslDistro || tab.remote || tab.reviewer || tab.tempReviewer) return () => {}
-  return wslTelemetry.attach(tab.id, client, cli, session.lastSessionId, tab.sideChat === true)
+  const telemetry = wslTelemetry.attach(tab.id, client, cli, session.lastSessionId, tab.sideChat === true)
+  const launch = wslLaunchIds.get(session)
+  const target = desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId)?.wsl
+  const stop = cli === 'copilot' && !tab.sideChat && target && target.guid === client.target.guid
+    && (tab.wslWorktree?.path ?? target.root) === client.target.root && launch && session.lastSessionId
+    ? linuxTurns.observe(tab.workspaceProfileId, target, {
+      launch, sessionId: session.lastSessionId, folder: client.target.root, boundary: boundary ?? null,
+    }) : null
+  return () => { stop?.(); telemetry() }
 }
 
 function quotaState(host: CliQuotasState): CliQuotasState {
@@ -1185,7 +1194,8 @@ function wslFolderActivity(profileId: string): boolean {
 // The Git panel's service. Created on first use, and never again once shutdown starts, so no git process can
 // start while the app is closing. It runs git only while a renderer has the panel open.
 const wslGitShutdown = new AbortController()
-const wsl = new WslWorkspaces({
+const wsl: WslWorkspaces = new WslWorkspaces({
+  readTurns: (client, sender, channel, args) => linuxTurns.read(client, sender, channel, args),
   sessionWorktrees: id => wslSessionWorktrees(id),
   gitHost: {
     idle: id => !shuttingDown() && !wslFolderActivity(id),
@@ -1209,6 +1219,13 @@ const wsl = new WslWorkspaces({
     else if (event === 'disconnected') contents?.send('desktop:git-changed', { profileId, connection: 'disconnected', error: value })
     else contents?.send('desktop:git-progress', { profileId, event: value })
   },
+})
+
+const linuxTurns = new WslCheckpoints({
+  workspaces: wsl,
+  userData: () => app.getPath('userData'),
+  enabled: () => desktopConfig.turnCheckpoints && !shuttingDown(),
+  error: error => { void writeAppLog(`WSL checkpoint failed: ${redactDiagnosticText(String(error)).slice(0, 300)}`).catch(() => {}) },
 })
 
 let gitService: GitService | null = null
@@ -1367,6 +1384,7 @@ function noteTurn(event: (turns: TurnCheckpoints) => void): void {
 /** Old snapshots go, and their disk space comes back, a while after the app starts. */
 function pruneTurnCheckpoints(): void {
   if (!desktopConfig.turnCheckpoints || shuttingDown()) return
+  void linuxTurns.prune().catch(() => writeAppLog('Could not prune WSL turn checkpoints.').catch(() => {}))
   const root = copilotSessionRoot(process.env)
   void turnCheckpointRuntime().then(async (runtime) => {
     // Without the session folder nothing can be told apart, so nothing is taken for deleted.
@@ -21810,6 +21828,7 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
   let desktopControlChanged = false
   let outsideFilesChanged = false
   let maxTabsChanged = false
+  let checkpointsTurnedOn = false
   let checkpointsTurnedOff = false
   let showCliUsageChanged = false
   // The change is made when this save's turn in the write queue comes, not now, so no
@@ -21869,6 +21888,7 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
     outsideFilesChanged = typeof values.openFilesOutsideWorkspace === 'boolean' && values.openFilesOutsideWorkspace !== desktopConfig.openFilesOutsideWorkspace
     if (typeof values.openFilesOutsideWorkspace === 'boolean') desktopConfig.openFilesOutsideWorkspace = values.openFilesOutsideWorkspace
     // New turns follow it at once. Turning it off also deletes every snapshot taken so far.
+    checkpointsTurnedOn = values.turnCheckpoints === true && !desktopConfig.turnCheckpoints
     checkpointsTurnedOff = values.turnCheckpoints === false && desktopConfig.turnCheckpoints
     if (typeof values.turnCheckpoints === 'boolean') desktopConfig.turnCheckpoints = values.turnCheckpoints
     if (validatedReviewerEntries) desktopConfig.reviewerEntries = validatedReviewerEntries
@@ -21915,14 +21935,18 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
   }
   // Only once the change is saved: a save that failed was rolled back, and the tabs keep what they show.
   if (outsideFilesChanged) await revalidateFileTabs()
+  if (checkpointsTurnedOn) linuxTurns.enable()
   if (checkpointsTurnedOff) {
     // Deleting needs only the app's own folder, so it works when Git is gone. The store's queue is used when there is one.
     const runtime = checkpointRuntime ? await checkpointRuntime : null
     // First, so no turn that is open adds a snapshot after the delete.
     runtime?.turns.turnedOff()
     try {
-      if (runtime) await runtime.store.clear()
-      else await clearCheckpointFolder(join(app.getPath('userData'), 'checkpoints'))
+      const results = await Promise.allSettled([
+        linuxTurns.clear(),
+        runtime ? runtime.store.clear() : clearCheckpointFolder(join(app.getPath('userData'), 'checkpoints')),
+      ])
+      for (const result of results) if (result.status === 'rejected') throw result.reason
     } catch (error) {
       void writeAppLog(`Could not delete turn checkpoints: ${redactDiagnosticText(String(error)).slice(0, 300)}`).catch(() => {})
       throw new Error('Turn checkpoints are now off, but the saved snapshots could not all be deleted. Turn the setting on and off again to retry.')

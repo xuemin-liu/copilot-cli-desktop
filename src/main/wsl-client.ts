@@ -6,7 +6,7 @@ import { checkDistribution, wslLaunch } from './wsl-process.js'
 import { safeRepoSegments } from './git-untracked.js'
 import { normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
 import { validLinuxRoot, WSL_RECOVERY, type WslLocation } from './wsl-location.js'
-import { MAX_LINUX_REVIEW_STEPS, MAX_TOOL_REPLY, MAX_WSL_SESSION_WORKTREES, WSL_WORKTREE_PARTIAL, encodeFrame, FrameReader, trustActions, validSessionWorktrees, wslGitCommands, wslGitWrites, type TrustAction, type WslRelayResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
+import { MAX_LINUX_REVIEW_STEPS, MAX_TOOL_REPLY, MAX_WSL_SESSION_WORKTREES, WSL_WORKTREE_PARTIAL, encodeFrame, FrameReader, trustActions, validSessionWorktrees, wslGitCommands, wslGitWrites, wslTurnReads, type TrustAction, type WslRelayResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
 
 // Report the actual runtime before the host writes the bundle. In particular, let stdout drain
 // normally on old Node versions. Only the installed app's bytes may reach the module loader.
@@ -47,7 +47,7 @@ const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['desktop-current', 'pro
 function passiveFileRead(request: WslRequest): boolean {
   return request.op === 'file-worktree' || request.op === 'file-asset' || (request.op === 'read' && request.poll === true)
 }
-const READ_GIT = new Set(['status', 'diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'head-commit', 'branches', 'rescan'])
+const READ_GIT = new Set([...wslTurnReads, 'status', 'diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'head-commit', 'branches', 'rescan'])
 // Room for timed-out reads whose answers may still arrive. Past it, the channel is closed as before.
 const MAX_EXPIRED = 64
 
@@ -225,7 +225,7 @@ export class WslClient {
   }
 
   protected workerLaunch(bytes: number) {
-    return wslLaunch({ ...this.target, root: '/' }, 'worker', ['--input-type=module', '-e', bootstrap, String(bytes), this.profileId, this.target.root])
+    return wslLaunch({ ...this.target, root: '/' }, 'worker', ['--input-type=module', '-e', bootstrap, String(bytes), this.profileId, this.target.root, this.target.guid])
   }
 
   protected async prepareWorker() {
@@ -459,6 +459,13 @@ export class WslClient {
     finally { if (!this.stopped) this.child?.stdin.write(encodeFrame({ id: check, checkResult })) }
   }
 
+  /** Allow only read checks for a selected worktree until the last turn has drained. */
+  private readonly checkpointFolders = new Map<string, string>()
+  retainCheckpointFolder(launch: string, folder: string): () => void {
+    if (this.sessionWorktrees().includes(folder)) this.checkpointFolders.set(launch, folder)
+    return () => this.checkpointFolders.delete(launch)
+  }
+
   private async approval(message: Record<string, unknown>): Promise<void> {
     const { id, folder, hash } = message
     const action = message.action as TrustAction
@@ -469,7 +476,8 @@ export class WslClient {
       if (!store || !trustActions.includes(action) || !validLinuxRoot(folder) || typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)
         || (folder !== this.target.root && !folder.startsWith(this.target.root === '/' ? '/' : this.target.root + '/')
           // Outside the workspace only a worktree its sessions run in now, and exactly that folder: never one below it.
-          && !this.sessionWorktrees().includes(folder))) return
+          && !this.sessionWorktrees().includes(folder)
+          && !(['isTrusted', 'areIncludesApproved'].includes(action) && [...this.checkpointFolders.values()].includes(folder)))) return
       // The worker may never grant itself an approval through a background read.
       if (['trust', 'approveIncludes', 'approveHooks'].includes(action) && ![...this.pending.values()].some(({ request }) =>
         request.op === 'git' && typeof request.args[1] === 'string' && this.repositories.get(request.args[1]) === folder
@@ -499,7 +507,7 @@ export class WslClient {
       }
       this.close(new Error(request.op === 'browse' ? message : 'WSL timed out. Check the Linux workspace and reopen the tab.'))
       // A checkout gets the time the person allows worktrees, and a minute more so Linux Git reports its own timeout first.
-    }, request.op === 'prompt-status' || request.op === 'desktop-current' ? 3000 : request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000
+    }, request.op === 'checkpoints' ? 660_000 : request.op === 'prompt-status' || request.op === 'desktop-current' ? 3000 : request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000
       : request.op === 'tier-run' || request.op === 'tier-prepare' || request.op === 'reviewer-turn' || request.op === 'reviewer-open' ? 660_000
       : request.op === 'usage' ? 3000 : request.op === 'quota' ? 25_000
       : request.op === 'change-plugin' ? 240_000
@@ -592,8 +600,14 @@ export class WslClient {
     return telling.sent
   }
 
+  /** A queued read must still belong to the panel that requested it. */
+  gitSubscription(sender: number): symbol {
+    const token = this.subscriptions.get(sender)
+    if (!token) throw new Error(GIT_SUBSCRIPTION_MISSING)
+    return token
+  }
+
   async git(sender: number, channel: string, args: unknown[]): Promise<unknown> {
-    if (channel === 'turns') return { available: false, turns: [] }
     if (!wslGitCommands.has(channel)) throw new Error('This Git operation is unavailable in WSL. Use the Linux terminal.')
     // A dropped channel leaves the panel subscribed to a client that no longer exists. Report the
     // shared marker so the panel reopens and shows the current state. Nothing is sent or replayed.

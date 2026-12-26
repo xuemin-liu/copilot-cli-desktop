@@ -46,8 +46,8 @@ function TurnDetails({ profileId, repoId, turn, reload }: TurnProps): JSX.Elemen
   }, [profileId, repoId, turn.sessionId, turn.n, turn.diffable, turn.unchanged, reload, readSucceeded, reportError])
   return <section className="git-commit-details" aria-label="Turn details">
     {turn.state === 'open' && <p role="status">This turn is still running. Its changes can be shown when it ends.</p>}
-    {turn.state === 'incomplete' && <p role="status">No changes to show: {turn.note ?? 'this turn has no snapshot of its end'}.</p>}
-    {turn.unchanged && <p>No files changed during this turn.</p>}
+    {turn.state === 'incomplete' && <p role="status">No comparison available: {turn.note ?? 'this turn has no snapshot of its end'}.</p>}
+    {turn.unchanged && <p>{turn.notCaptured ? 'No changes found in the files compared.' : 'No files changed during this turn.'}</p>}
     {turn.diffable && !turn.unchanged && <p className="git-turn-observed">Changes observed during this turn. They can include edits you or another session made at the same time.</p>}
     {error && <p role="alert" className="git-message git-message-error">{error}</p>}
     {turn.diffable && !turn.unchanged && !error && !details && <p role="status">Loading changes…</p>}
@@ -65,34 +65,44 @@ function TurnDetails({ profileId, repoId, turn, reload }: TurnProps): JSX.Elemen
   </section>
 }
 
-const stateLabel = (turn: TurnSummary): string => turn.state === 'open' ? 'Running' : turn.state === 'incomplete' ? 'No snapshot' : turn.unchanged ? 'No changes' : ''
+const stateLabel = (turn: TurnSummary): string => turn.state === 'open' ? 'Running' : turn.state === 'incomplete' ? 'No snapshot' : turn.unchanged ? (turn.notCaptured ? 'Partial comparison' : 'No changes') : ''
 
 /**
  * The turns of the sessions that worked in this repository, newest first, each with the changes observed between its
  * start and its end. The parent remounts it when the repository changes; `refreshKey` reloads the list.
  */
-export function GitTurns({ profileId, repoId, refreshKey }: { profileId: string; repoId: string; refreshKey: unknown }): JSX.Element {
+export function GitTurns({ profileId, repoId, refreshKey, live }: { profileId: string; repoId: string; refreshKey: unknown; live?: boolean | undefined }): JSX.Element {
   const { reportError, readSucceeded } = useContext(GitRequestContext)
   const [selected, setSelected] = useState<string | null>(null)
-  const [view, setView] = useState<{ available: boolean; turns: TurnSummary[] } | null>(null)
+  const [view, setView] = useState<{ available: boolean; warning?: string; turns: TurnSummary[] } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [reload, setReload] = useState(0)
   const refresh = useCallback(() => setReload(value => value + 1), [])
 
   useEffect(() => {
     let stale = false
-    window.copilotDesktop.gitTurns(profileId, repoId)
+    // Linux snapshots finish independently of the Git status scan, even for a held or unchanged repository.
+    let timer: ReturnType<typeof setTimeout>
+    const read = () => window.copilotDesktop.gitTurns(profileId, repoId)
       .then(value => { if (!stale && readSucceeded()) { setView(value); setError(null) } })
-      .catch((cause: unknown) => { if (!stale && !reportError(cause)) setError(errorMessage(cause)) })
-    return () => { stale = true }
-  }, [profileId, repoId, refreshKey, reload, reportError, readSucceeded])
+      .catch((cause: unknown) => {
+        if (stale) return
+        setView(null)
+        if (!reportError(cause)) setError(errorMessage(cause))
+      })
+      .finally(() => { if (live && !stale) timer = setTimeout(read, 3000) })
+    void read()
+    return () => { stale = true; clearTimeout(timer) }
+  }, [profileId, repoId, refreshKey, reload, reportError, readSucceeded, live])
 
   return (
     <div className="git-turns">
       {error && <p className="git-message git-message-error" role="alert">{error}</p>}
       {!error && !view && <p className="git-message" role="status">Loading turns…</p>}
-      {view && !view.available && <p className="git-message" role="status">Turn checkpoints are not available here. They are turned on in Settings, need Git, and are not kept for a repository above the project folder.</p>}
-      {view?.available && view.turns.length === 0 && <p className="git-message" role="status">No turns yet. Each prompt you send in a Copilot session of this repository is listed here with the files it changed.</p>}
+      {view && !view.available && <p className="git-message" role="status">Turn checkpoints are not available here. Check that Git is installed and Turn checkpoints is on in Settings. Repositories above the project folder are excluded.</p>}
+      {view?.warning && <p className="git-message" role="status">{view.warning}</p>}
+      {view?.available && !view.warning && view.turns.length === 0 && <p className="git-message" role="status">No turns yet. Captured Copilot prompts and their file changes appear here.</p>}
+      {live && view?.available && <p className="git-message">After <code>/new</code> or <code>/resume</code> in the CLI, open the conversation from New tab → Sessions to capture future turns.</p>}
       {view && view.turns.length > 0 && <ol className="git-log">
         {view.turns.map(turn => {
           const key = turnKey(turn)
