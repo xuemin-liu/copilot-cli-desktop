@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ToolTerminals, terminalLaunch, windowsShellEnvironment } from './tool-terminal.js'
+import { WslToolSelection } from './wsl-tool-settings.js'
 import type { PtyLike } from './pty-backend.js'
 import { spawnMyTerminal } from './myterminal-backend.js'
 import { mkdtemp, writeFile, rm } from 'node:fs/promises'
@@ -53,6 +54,33 @@ test('a WSL project launches Windows OpenSSH and explicit PowerShell without a h
   assert.ok(Object.keys(windows.env).some(key => /^path$/i.test(key)))
   assert.ok(!Object.keys(windows.env).some(key => /^COPILOT_DESKTOP_|^WSLENV$/i.test(key)))
   assert.deepEqual(manager.activeHostFolders(), [])
+})
+
+test('a WSL workspace terminal pins the active path until exit, close or failed startup', async t => {
+  const target = { name: 'Test', guid: '11111111-2222-3333-4444-555555555555', root: '/home/sam/test' }
+  for (const outcome of ['exit', 'close', 'fail']) {
+    const selection = new WslToolSelection(['/home/sam/nvm/bin'])
+    const pty = mockPty()
+    const manager = new ToolTerminals((_file, args) => {
+      assert.deepEqual(args.slice(-4), [target.root, 'tool-dir', '/home/sam/nvm/bin', 'shell'])
+      assert.equal(selection.retireIfIdle(), false)
+      if (outcome === 'fail') throw new Error('launch failed')
+      return pty
+    }, {
+      wslToolSelection: location => { assert.equal(location, target); return selection },
+      started() {}, output() {}, closed() {}, managed: async () => assert.fail(),
+    })
+    t.after(() => manager.dispose())
+    const result = await manager.start('p', 't', 'wsl', {}, null, {}, target)
+    if (outcome === 'fail') assert.match(result.error!, /launch failed/)
+    else {
+      assert.equal(result.status, 'running')
+      assert.equal(selection.retireIfIdle(), false)
+      if (outcome === 'close') manager.close('p', 't')
+      else pty.exit()
+    }
+    assert.equal(selection.retireIfIdle(), true)
+  }
 })
 
 test('a standalone WSL pane pins Default only for this launch and keeps unresolved shells manual', { skip: process.platform !== 'win32' }, async t => {

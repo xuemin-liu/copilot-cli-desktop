@@ -8,8 +8,10 @@ import type { GitTrustStore } from './git-trust.js'
 import { readRuleCheckout, RuleRefusal, type RuleCheckout, type RuleProblem } from './rule-checkout.js'
 import { linuxMainCheckout } from './wsl-linux-worktree.js'
 import { linuxSession, nativeProgram, resolveCli } from './wsl-linux-session.js'
+import { verifyLinuxToolDirectories } from './wsl-linux-tools.js'
 import type { WslRequest, WslSession } from './wsl-protocol.js'
 import { installWslSkills } from './wsl-skills.js'
+import { WslToolDirectoryError } from './wsl-tools.js'
 
 type Request = Extract<WslRequest, { op: 'rule-preflight' }>
 
@@ -21,12 +23,13 @@ export const RULE_PREFLIGHT_MS = 60_000
 
 /** Replaced in tests, which have no Linux distribution. */
 export interface RulePreflightSteps {
+  directories?: readonly string[]
   git(): Promise<{ supported: boolean; runner: Pick<GitRunner, 'run'> } | null>
   trust: Pick<GitTrustStore, 'isTrusted' | 'areIncludesApproved'>
   checkout?: typeof readRuleCheckout
   layout?: (root: string, git: { runner: Pick<GitRunner, 'run'> }) => Promise<unknown>
-  cli?: (root: string, session: WslSession) => Promise<void>
-  github?: (signal: AbortSignal) => Promise<void>
+  cli?: typeof checkCli
+  github?: typeof checkGithub
   skill?: (request: Request) => Promise<boolean>
 }
 
@@ -40,7 +43,10 @@ export async function rulePreflight(root: string, request: Request, steps: RuleP
       timer = setTimeout(() => { reject(new RuleRefusal('timeout')); controller.abort() }, Math.max(0, Math.min(ms, deadline - Date.now())))
     })
     try { return await Promise.race([work(controller.signal), late]) }
-    catch (error) { throw error instanceof RuleRefusal ? error : new RuleRefusal(problem) }
+    catch (error) {
+      if (error instanceof WslToolDirectoryError) throw new RuleRefusal('tool-path')
+      throw error instanceof RuleRefusal ? error : new RuleRefusal(problem)
+    }
     finally { clearTimeout(timer) }
   }
   try {
@@ -50,16 +56,18 @@ export async function rulePreflight(root: string, request: Request, steps: RuleP
       (steps.checkout ?? readRuleCheckout)(root, git.runner, steps.trust, { head: request.head, branch: request.branch }, { exactRoot: true, signal }))
     // What the worktree itself will ask. Its refusal would come after the start was recorded.
     await step(10_000, 'layout', () => (steps.layout ?? linuxMainCheckout)(root, git))
-    await step(25_000, 'cli', () => (steps.cli ?? checkCli)(root, request.session))
-    await step(15_000, 'gh-auth', signal => (steps.github ?? checkGithub)(signal))
+    await step(25_000, 'cli', () => (steps.cli ?? checkCli)(root, request.session, steps.directories))
+    await step(15_000, 'gh-auth', signal => (steps.github ?? checkGithub)(signal, steps.directories))
     // Last, because it is the only step that writes. Installing again over the same files changes nothing.
     if (request.session.automatic !== 'investigation' && !await step(15_000, 'skill', () => (steps.skill ?? installSkill)(request))) throw new RuleRefusal('skill')
     return found
   } catch (error) { return { problem: error instanceof RuleRefusal ? error.problem : 'git' } }
 }
 
-async function checkCli(root: string, session: WslSession): Promise<void> {
+async function checkCli(root: string, session: WslSession, directories: readonly string[] = []): Promise<void> {
   const { cli } = session
+  // Git and the help probes can each outlive an installation. Recheck before each fresh lookup.
+  await verifyLinuxToolDirectories(directories)
   const resolution = await resolveCli(cli).catch(() => null)
   if (!resolution?.version) throw new RuleRefusal('cli')
   if (cli === 'copilot') {
@@ -72,11 +80,13 @@ async function checkCli(root: string, session: WslSession): Promise<void> {
     if (cli === 'claude' && !await claudeProjectTrusted([root])) throw new RuleRefusal('claude-trust')
   }
   // The same command the session starts with, so an option this CLI refuses is found now and not in a finished worktree.
+  await verifyLinuxToolDirectories(directories)
   await linuxSession(root, session).catch(() => { throw new RuleRefusal('settings') })
 }
 
 /** Asks GitHub who is signed in. Only whether that worked leaves this function. */
-async function checkGithub(signal: AbortSignal): Promise<void> {
+async function checkGithub(signal: AbortSignal, directories: readonly string[] = []): Promise<void> {
+  await verifyLinuxToolDirectories(directories)
   const gh = await nativeProgram('gh', process.env)
   if (!gh) throw new RuleRefusal('gh')
   const id = await new Promise<string>((resolve, reject) => {

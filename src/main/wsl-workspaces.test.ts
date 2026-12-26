@@ -10,6 +10,8 @@ import { wslDiscardHint } from '../renderer/components/WslPicker.js'
 import { GIT_SUBSCRIPTION_MISSING } from './git-types.js'
 import type { WorkspaceProfile } from './types.js'
 import { WslClient } from './wsl-client.js'
+import { WslCliVersions } from './wsl-cli-versions.js'
+import { WSL_TOOLS } from './wsl-tools.js'
 import type { WslLocation } from './wsl-location.js'
 import { encodeFrame, FrameReader, MAX_WSL_SESSION_WORKTREES, validSessionWorktrees, type WslRequest } from './wsl-protocol.js'
 import { WslCheckpoints } from './wsl-checkpoints.js'
@@ -71,6 +73,22 @@ function workspaces(answer: (request: WslRequest) => unknown, checkDistribution?
   return { wsl, workers, clients, events }
 }
 
+test('explicit checks get fresh picker workers and discard results for a replaced distribution', async t => {
+  let installed = true
+  const report = WSL_TOOLS.map(tool => ({ tool, path: '/bin/' + tool, version: '1.2.3', notes: [] }))
+  const { wsl, clients, workers } = workspaces(() => report, async target => {
+    assert.deepEqual(target, distro)
+    if (!installed) throw new Error('replaced')
+  })
+  t.after(() => wsl.dispose())
+  assert.deepEqual(await wsl.inspectTools(distro), report)
+  installed = false
+  await assert.rejects(wsl.inspectTools(distro), /replaced/)
+  assert.equal(clients.length, 2)
+  assert.ok(clients.every(c => c.closed && c.target.root === '/' && c.toolSelection === wsl.tools.selection(distro)))
+  assert.deepEqual(workers.map(w => w.requests), [[{ op: 'inspect-tools' }], [{ op: 'inspect-tools' }]])
+})
+
 test('storage requests are rejected even before a WSL client exists and never wake a guest', async () => {
   const { wsl, workers, clients } = workspaces(() => ({ repos: [] }))
   for (const channel of ['worktree-storage', 'worktree-storage-cancel', 'worktree-storage-recover']) {
@@ -88,7 +106,7 @@ test('Linux turn scopes survive removed profiles and offline deletion retries wi
   let enabled = true
   const owner = 'a'.repeat(64)
   const actions: string[] = []
-  const { wsl } = workspaces(request => {
+  const { wsl, clients } = workspaces(request => {
     if (request.op === 'git') return { repos: [], turns: [] }
     if (request.op !== 'checkpoints') return null
     actions.push(request.action)
@@ -101,7 +119,6 @@ test('Linux turn scopes survive removed profiles and offline deletion retries wi
   const options = {
     userData: () => data, enabled: () => enabled, error: assert.fail, workspaces: wsl,
     installed: async () => [distro], running: async () => false,
-    temporary: () => wsl.forProfile(profileId),
   }
   const turns = new WslCheckpoints(options)
   const client = wsl.forProfile(profileId)
@@ -132,8 +149,13 @@ test('Linux turn scopes survive removed profiles and offline deletion retries wi
   assert.deepEqual(actions, ['identity', 'open', 'clear', 'clear', 'clear', 'identity', 'open'])
   assert.notEqual(registry()[0].scope, scope)
   wsl.remove(profileId)
+  const before = clients.length
   await next.clear()
   assert.equal(actions.at(-1), 'clear', 'explicit deletion covered an inactive workspace')
+  assert.equal(clients.length, before + 1)
+  assert.equal(clients[before]!.toolSelection, wsl.tools.selection(distro))
+  assert.equal(clients[before]!.closed, true)
+  assert.equal(wsl.existing(profileId), undefined)
   assert.deepEqual(registry(), [])
 })
 
@@ -144,7 +166,7 @@ test('a replaced distribution cannot inherit turn snapshots or receive cleanup m
   t.after(() => wsl.dispose())
   const turns = new WslCheckpoints({
     userData: () => data, enabled: () => true, error: assert.fail, workspaces: wsl,
-    installed: async () => [{ ...distro, guid: other.guid }], temporary: () => assert.fail('unexpected worker'),
+    installed: async () => [{ ...distro, guid: other.guid }],
   })
   const client = wsl.forProfile(profileId)
   await client.git(7, 'open', [profileId])
@@ -379,6 +401,86 @@ function rig(answer: (request: WslRequest, worker: RigWorker, id: number) => unk
 }
 
 const ops = (worker: RigWorker | undefined) => (worker?.requests ?? []).map(request => request.op === 'git' ? 'git:' + request.channel : request.op)
+
+test('a pending worktree request pins the same path for every root, then idle workers can be replaced together', async t => {
+  const { wsl, of, cleanup } = rig(() => HOLD)
+  t.after(cleanup)
+  const workspace = wsl.forProfile(profileId)
+  const session = wsl.forSession(profileId, worktree)
+  const initial = workspace.toolSelection
+  assert.equal(session.toolSelection, initial)
+  const listing = session.call({ op: 'clis' })
+  assert.ok(session.usingTools, 'starting')
+  await flush()
+  assert.ok(session.usingTools, 'request pending')
+  const paths = ['/nvm/bin']
+  const save = () => wsl.tools.save(distro, paths, async () => {}, async () => {})
+  assert.deepEqual(await save(), { active: [], saved: paths })
+  assert.ok(!workspace.closed && !session.closed)
+  assert.equal(wsl.forSession(profileId, sibling).toolSelection, initial)
+  of(session).workers[0]!.send({ id: 1, result: [] })
+  await listing
+  assert.deepEqual(await save(), { active: paths, saved: paths })
+  assert.ok(workspace.closed && session.closed)
+  assert.deepEqual(wsl.forProfile(profileId).toolSelection.directories, paths)
+  assert.equal(wsl.forSession(profileId, sibling).toolSelection, wsl.forProfile(profileId).toolSelection)
+  assert.deepEqual(wsl.tools.read(other), { active: [], saved: [] })
+})
+
+test('live version reads share a CLI across worktrees, ignore late results and stop when the distribution disconnects', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const { wsl, of, made, cleanup } = rig(() => HOLD)
+  t.after(cleanup)
+  let changes = 0
+  const versions = new WslCliVersions(() => { changes++ })
+  const a = wsl.forProfile(profileId), b = wsl.forSession(profileId, worktree)
+  versions.attach('a', a, 'codex', '1.0.0')
+  assert.throws(() => versions.recheck('a'), /reconnect/)
+  assert.equal(a.started, false)
+  await Promise.all([a.open(), b.open()])
+  const first = of(a).workers[0]!, second = of(b).workers[0]!
+  versions.attach('a', a, 'codex', '1.0.0')
+  versions.attach('b', b, 'codex', '1.0.0')
+  const view = () => versions.view('b', distro, 'codex')
+  assert.equal(versions.view('b', other, 'codex'), undefined)
+  assert.equal(versions.view('b', distro, 'copilot'), undefined)
+  const upgrade = versions.recheck('a')
+  assert.equal(versions.recheck('b'), upgrade)
+  await flush()
+  assert.deepEqual(view(), { checking: true, version: '1.0.0' })
+  assert.deepEqual(first.requests, [{ op: 'cli-version', cli: 'codex' }])
+  first.send({ id: 1, result: '1.1.0' })
+  await upgrade
+  assert.equal(view()?.version, '1.1.0')
+  t.mock.timers.tick(120_000)
+  await flush()
+  assert.equal(first.requests.length, 2)
+  assert.equal(second.requests.length, 0)
+  versions.attach('b', b, 'codex', '1.2.0')
+  first.send({ id: 2, result: '1.0.0' })
+  await flush()
+  assert.equal(view()?.version, '1.2.0')
+  const invalid = versions.recheck('b')
+  await flush()
+  second.send({ id: 1, result: 'unknown output' })
+  await invalid
+  assert.equal(view()?.version, null)
+  const last = versions.recheck('b')
+  await flush()
+  second.exit()
+  await last
+  assert.equal(view(), undefined)
+  assert.equal(versions.view('a', distro, 'codex')?.version, null)
+  first.exit()
+  assert.equal(versions.view('a', distro, 'codex'), undefined)
+  assert.throws(() => versions.recheck('b'), /reconnect/)
+  t.mock.timers.tick(240_000)
+  await flush()
+  assert.equal(made.length, 2)
+  assert.equal(first.requests.length, 2)
+  assert.equal(second.requests.length, 2)
+  assert.ok(changes > 0)
+})
 
 test('a session in a worktree gets a connection of its own, rooted there, with no Git panel, discard or notifications', async () => {
   const { wsl, made, of, cleanup } = rig()
