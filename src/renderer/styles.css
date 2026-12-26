@@ -771,7 +771,10 @@ button:disabled {
   flex: 0 0 28px;
 }
 .terminal-pull-action-slot:empty { display: none; }
-.session-pane-header:has(.terminal-pull-action) { gap: 2px; padding-inline: 5px; }
+/* The preview button follows focus. Reserve its space in a split so the main toolbar keeps the same rows. */
+.terminal-area-split .session-pane-header:has(> .session-fork) .terminal-pull-action-slot:empty { display: flex; height: 28px; }
+.session-pane-header:has(.terminal-pull-action),
+.terminal-area-split .session-pane-header:has(> .session-fork) { gap: 2px; padding-inline: 5px; }
 .terminal-pull-dialog { width: min(560px, calc(100% - 32px)); color: inherit; max-height: calc(100vh - 32px); overflow: auto; }
 .terminal-pull-dialog::backdrop { background: rgb(4 6 10 / 72%); }
 .terminal-pull-url, .terminal-pull-dialog h3 { overflow-wrap: anywhere; }

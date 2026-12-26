@@ -36,11 +36,13 @@ if (!process.versions.electron) {
         window.showWorkspace = tab => setWorkspace(tab);
         if (workspace) {
           const noop = () => {};
-          const tab = { ...workspace, id: 'tab-1', workspaceProfileId: 'fixture', lastSessionId: '11111111-1111-4111-8111-111111111111',
+          const { split, focusSide, ...options } = workspace;
+          const tab = { ...options, id: 'tab-1', workspaceProfileId: 'fixture', lastSessionId: '11111111-1111-4111-8111-111111111111',
             status: 'running', processId: 1, cliVersion: '1.0.129', remote: false, canFork: true, sessionPermissionPreset: 'default', sessionPermissionMode: null, permissionWarning: null, lastActivityAt: 1 };
+          const side = { ...tab, id: 'tab-2', title: 'Side chat', sideChat: true, sideParentTabId: tab.id, processId: 2 };
           return <div style={{ height: '100vh', display: 'flex', flexDirection: 'column' }}>
-            <ProjectDock open width={420} onWidthChange={noop} panel={() => <div>Tools panel</div>}>
-              <SessionWorkspace tabs={[tab]} activeTabId={tab.id} activeProfileId="fixture" canOpenTab onActivate={noop} onFork={noop} onClose={noop} onRestart={noop} onShowLog={noop} onCreate={noop}
+            <ProjectDock open={!split} width={420} onWidthChange={noop} panel={() => <div>Tools panel</div>}>
+              <SessionWorkspace tabs={split ? [tab, side] : [tab]} activeTabId={focusSide ? side.id : tab.id} activeProfileId="fixture" canOpenTab onActivate={noop} onFork={noop} onClose={noop} onRestart={noop} onShowLog={noop} onCreate={noop}
                 onOpenBrowser={noop} onToggleGit={noop} onPopOut={noop} onManageSkillPacks={noop} desktopControlAllowed
                 toolsControl={<button className="session-tools-toggle">▥ Hide tabs</button>} chatControl={<button className="session-chat-toggle">Chat</button>} />
             </ProjectDock>
@@ -589,6 +591,20 @@ if (!process.versions.electron) {
           });
         })()`), true, 'preview, fork, restart and close remain reachable in a 480px docked session: ' + tab.title)
       }
+
+      // The preview control moves with focus. A wrapped header must not resize the other pane's terminal.
+      window.setContentSize(980, 500)
+      const split = { title: 'Running Copilot', split: true }
+      await ui(`window.showWorkspace(${JSON.stringify(split)})`)
+      await until(() => ui('!!document.querySelector(".terminal-area-split #terminal-pull-action-tab-1 button")'), 'split main preview')
+      const mainTerminal = () => ui(`(() => {
+        const rect = document.querySelector('#terminal-pull-action-tab-1').closest('.session-pane').querySelector('.session-terminal').getBoundingClientRect();
+        return [rect.top, rect.height];
+      })()`)
+      const beforeFocusChange = await mainTerminal()
+      await ui(`window.showWorkspace(${JSON.stringify({ ...split, focusSide: true })})`)
+      await until(() => ui('!!document.querySelector("#terminal-pull-action-tab-2 button")'), 'side chat preview')
+      assert.deepEqual(await mainTerminal(), beforeFocusChange, 'focusing the side chat keeps the main terminal in place')
 
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, checks: ['URL click', 'neutral missing file notice', 'notice over the terminal without resizing it', 'dismiss notice', 'workspace rejection alert', 'real IPC error formatting', 'backtick path with spaces', 'path inside inline-code command', 'line and column passed on', 'Ctrl click reveals', 'OSC 8 relative file and web links', 'OSC 8 hover destination preview', 'right-click does not open embedded link', 'unsupported OSC 8 protocols ignored', 'rejected file:// OSC 8 preserves visible path fallback', 'success clears notice', 'pending feedback', 'stale rejection ignored', 'deactivation clears pending and completed notices', 'no unhandled rejections', 'React StrictMode cleanup', 'persistent aligned and draggable scrollback thumb', 'explicit keyboard PR preview and OSC 8 provenance', 'cancellation and focus restoration'] }, null, 2))
       console.log('PASS: Electron terminal links, feedback, and live and stopped scrollbars')
