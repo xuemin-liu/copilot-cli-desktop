@@ -31,6 +31,7 @@
     "links:check": "node scripts/terminal-links-check.mjs",
     "wsl:check": "npm run build && node scripts/wsl-workspace-check.mjs",
     "wsl:worktree-check": "npm run build && node scripts/wsl-worktree-session-check.mjs",
+    "wsl:side-chat-check": "npm run build && node scripts/wsl-side-chat-check.mjs",
     "dialog:check": "npm run build && node scripts/add-workspace-dialog-check.mjs",
     "close-confirm:check": "npm run build && node scripts/session-close-confirm-check.mjs",
     "window-recovery:check": "npm run build && node scripts/window-recovery-check.mjs",

@@ -81,6 +81,17 @@ function channel(target: typeof ubuntu, read: (request: { op: string; cursor: Us
   } }
 }
 
+test('a WSL side chat counts as one in the usage ledger, at its start and when its conversation changes', () => {
+  const seen: unknown[] = []
+  const telemetry = new WslTelemetry(() => ({ associate: (...args: unknown[]) => { seen.push(args) } }) as never, () => {})
+  const { client } = channel(ubuntu, () => null)
+  Object.assign(client, { started: false })
+  telemetry.attach('tab-1', client, 'copilot', id, true)
+  telemetry.associate(ubuntu.guid, 'next', true)
+  telemetry.attach('tab-2', client, 'copilot', id)
+  assert.deepEqual(seen, [['wsl:' + ubuntu.guid + ':' + id, true], ['wsl:' + ubuntu.guid + ':next', true], ['wsl:' + ubuntu.guid + ':' + id, false]])
+})
+
 test('last short-lived PTY drains a request written after polling through the real usage worker and never reconnects', async t => {
   const { path, dir, add, ledgerPath, cleanup } = fixture()
   const worker = new UsageService(ledgerPath, join(dir, 'no-host'), () => {})

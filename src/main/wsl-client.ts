@@ -58,6 +58,9 @@ function unknownResult(request: WslRequest, ending: 'timed out' | 'disconnected'
   }
   if (request.op === 'pull-publish') return new Error('Linux reviewer publication was interrupted. Inspect the PR before retrying.')
   if (request.op.startsWith('attachment-')) return new Error('The attachment transfer was interrupted. Select the files again.')
+  if (request.op === 'side-fork') {
+    return new Error(`WSL ${ending} during the fork. A copy may have been saved: check the Linux CLI's session list before forking again.`)
+  }
   if (request.op === 'switch-create') return new Error(`WSL ${ending}. Check the destination CLI's history before switching again.`)
   // Git may have been stopped part-way, leaving a folder, a branch or both. There is nothing to rescan for this one.
   if (request.op === 'worktree') {
@@ -78,7 +81,7 @@ function isRead(request: WslRequest): boolean {
 function isWrite(request: WslRequest): boolean {
   if (request.op === 'change-pack' || request.op === 'change-plugin') return true
   if (request.op === 'attachment-stage' || request.op === 'attachment-remove') return true
-  return request.op === 'pull-publish' || request.op === 'switch-create' || request.op === 'import-skills' || request.op === 'worktree' || (request.op === 'git' && wslGitWrites.has(request.channel))
+  return request.op === 'pull-publish' || request.op === 'switch-create' || request.op === 'side-fork' || request.op === 'import-skills' || request.op === 'worktree' || (request.op === 'git' && wslGitWrites.has(request.channel))
 }
 
 /** An approval must belong to the repository the person reviewed, with the exact displayed hash.
@@ -508,7 +511,7 @@ export class WslClient {
       : request.op === 'tier-run' || request.op === 'tier-prepare' || request.op === 'reviewer-turn' || request.op === 'reviewer-open' ? 660_000
       : request.op === 'usage' ? 3000 : request.op === 'quota' ? 25_000
       : request.op === 'change-plugin' ? 240_000
-      : request.op === 'change-pack' || request.op === 'plugins' || request.op === 'switch-create' ? 180_000
+      : request.op === 'change-pack' || request.op === 'plugins' || request.op === 'switch-create' || request.op === 'side-fork' ? 180_000
       : writing ? 660_000 : 90_000)
   }
 

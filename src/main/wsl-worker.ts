@@ -28,6 +28,7 @@ import type { GitOperationResult } from './git-types.js'
 import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import { linuxClis, LinuxDiscoveries, linuxSession, linuxSessionTitle, nativeProgram, resolveCli } from './wsl-linux-session.js'
+import { linuxSideFork, linuxSideSession } from './wsl-linux-side-chat.js'
 import { LinuxAttachments } from './wsl-linux-attachments.js'
 import { createContinuation, verifyContinuation } from './switch-destination.js'
 import { linuxLaunchPid, switchHistory } from './switch-history.js'
@@ -463,7 +464,9 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       }
       return shared
     }
+    case 'side-fork': return linuxSideFork(root, request, sideForks.signal)
     case 'launch': {
+      if (request.session.side) return linuxSideSession(root, request.session)
       const command = await linuxSession(root, request.session)
       const { cli, preset } = request.session
       if (request.skills && (cli !== 'copilot' || preset !== 'read-only')) {
@@ -521,10 +524,13 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
 
 let stopping = false
 const packWrites = new Set<Promise<unknown>>()
+/** Aborted at the end, so a fork under way publishes nothing more and removes its private copy. */
+const sideForks = new AbortController()
 async function stop(): Promise<void> {
   if (stopping) return
   stopping = true
   for (const write of writes.values()) write.controller.abort()
+  sideForks.abort(new Error('The WSL connection closed during the fork.'))
   // Give receipt and file changes time to finish before the host's eight-second shutdown deadline.
   if (packWrites.size) await Promise.race([Promise.allSettled(packWrites), new Promise(resolve => setTimeout(resolve, 6000))])
   await transferring?.catch(() => {})
@@ -566,7 +572,7 @@ const reader = new FrameReader(({ id, request, publishResult, approvalResult, ch
   }
   if (stopping) return
   const work = handle(request as WslRequest, id)
-  if ((request as WslRequest).op === 'change-pack') packWrites.add(work)
+  if (['change-pack', 'side-fork'].includes((request as WslRequest).op)) packWrites.add(work)
   void work.then(result => send({ id, result })).catch(error => {
     send({ id, error: (error instanceof Error ? error.message : 'WSL request failed.').slice(0, 2048) })
   }).finally(() => packWrites.delete(work))
