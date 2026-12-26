@@ -461,11 +461,37 @@ test('direct checks retry on errors, account changes and malformed or redirected
   assert.equal(released(),true)
 }))
 
+test('four busy deliveries leave the poll budget for an idle delivery due for recheck',async()=>fixture(async h=>{
+  const {live,screen,closed,released,poll,api,rule}=await startedDelivery(h)
+  await h.store.remove(rule.id)
+  const [event]=await readAutomationEvents(api,rule.repository,rule.template)
+  const busy=[2,3,4,5].map(number=>{
+    const path=live.tab.launchWorktreePath+'-'+number
+    const tab={...live.tab,id:'tab'+number,launchWorktreePath:path}
+    const session={...live.session,screenActivity:'working' as const}
+    h.store.workers.register(randomUUID(),rule,{...event!,key:'github/owner/repo/issue/'+number},path)
+    h.store.workers.note(tab,session,'activity')
+    return {tab,session}
+  })
+  h.host.deliveries=()=>[...busy,live]
+  screen('working')
+  const before=h.reads()
+  await h.store.tick()
+  assert.equal(h.reads(),before,'no reads while all five deliveries are working')
+  h.advance(5000)
+  screen('idle')
+  await h.store.tick()
+  assert.equal(released(),false,'still open on first idle')
+  Object.assign(h.issue,closed)
+  await poll()
+  assert.equal(released(),true,'the other four workers cannot delay the due check')
+  assert.ok(busy.every(({tab})=>!h.store.workers.released(tab)))
+}))
+
 test('a sleeping distribution or mismatched Linux account cannot release a delivery',async()=>fixture(async h=>{
   const {owner,screen,closed,released,poll,rule,api}=await startedDelivery(h,true)
   await h.store.remove(rule.id)
   Object.assign(h.issue,closed)
-  screen('working');screen('idle')
   let mode='asleep'
   const pins:unknown[]=[]
   h.host.source=async(project,repository,pin,explicit)=>{
@@ -473,7 +499,12 @@ test('a sleeping distribution or mismatched Linux account cannot release a deliv
     if(mode==='asleep')throw new Error('distribution not running')
     return {api,owner:mode==='other'?'e'.repeat(64):owner}
   }
-  await poll()
+  await poll() // startup idle
+  screen('working');await poll()
+  screen('approval-needed');await poll()
+  screen(null);await poll()
+  assert.deepEqual(pins,[],'do not contact Linux until eligible for release')
+  screen('idle');await h.store.tick()
   mode='other';await poll()
   assert.equal(released(),false)
   mode='available';await poll()

@@ -36,8 +36,8 @@ const positive = (value: unknown): value is number => Number.isSafeInteger(value
 const key = (project: string, path: string) => JSON.stringify([project, path])
 
 /** A missing assignment, a redirected issue or a PR is never evidence that this issue closed. */
-async function closure(host: AutomationHost, observation: Observation, current: () => boolean): Promise<DeliveryOutcome | undefined> {
-  const { project, repository, issue, owner, viewer } = observation.worker
+async function closure(host: AutomationHost, worker: Worker, current: () => boolean): Promise<DeliveryOutcome | undefined> {
+  const { project, repository, issue, owner, viewer } = worker
   const source = await host.source?.(project, repository, owner ?? undefined, false)
   if (!current() || source?.owner !== (owner ?? undefined)) return
   const api = source?.api ?? host.api
@@ -45,7 +45,7 @@ async function closure(host: AutomationHost, observation: Observation, current: 
   const sameViewer = async () => (await api('user') as {id?: unknown} | null)?.id === viewer
   if (!owner && (!await sameViewer() || !current())) return
   const result = await api(`repos/${repository}/issues/${issue}`) as Record<string, unknown> | null
-  if (!observation.eligible || !current() || !result || result.number !== issue || 'pull_request' in result || result.state !== 'closed'
+  if (!current() || !result || result.number !== issue || 'pull_request' in result || result.state !== 'closed'
     || typeof result.repository_url !== 'string' || result.repository_url.toLowerCase() !== 'https://api.github.com/repos/' + repository
     || typeof result.closed_at !== 'string' || !Number.isFinite(Date.parse(result.closed_at))) return
   if (!owner && !await sameViewer()) return
@@ -151,10 +151,11 @@ export class IssueDeliveryWorkers {
       const { tab, session } = delivery
       if (!allowed(tab.workspaceProfileId)) continue
       const observation = this.note(tab, session, 'poll')
-      if (observation && observation.next <= now) due.push({ delivery, observation })
+      // An ineligible observation can never use a reply. Becoming eligible makes a fresh read due immediately.
+      if (observation?.eligible && observation.next <= now) due.push({ delivery, observation })
     }
     // Limit both fan-out and total delay to unrelated rules. Oldest due first, including after a failed read.
-    due.sort((a,b) => a.observation.next - b.observation.next || Number(b.observation.eligible) - Number(a.observation.eligible))
+    due.sort((a,b) => a.observation.next - b.observation.next)
     await Promise.all(due.slice(0, MAX_READS_PER_TICK).map(async ({ delivery: { tab, session }, observation }) => {
       const { worker } = observation
       observation.next = now + POLL_INTERVAL
@@ -162,7 +163,7 @@ export class IssueDeliveryWorkers {
       let expired = false
       const valid = () => !expired && allowed(worker.project) && !worker.outcome && this.observations.get(session) === observation
       try {
-        const outcome = await Promise.race([closure(this.host, observation, valid), new Promise<undefined>(resolve => {
+        const outcome = await Promise.race([closure(this.host, worker, valid), new Promise<undefined>(resolve => {
           timer = setTimeout(() => { expired = true; resolve(undefined) }, READ_TIMEOUT)
         })])
         if (!outcome || !valid()) return
