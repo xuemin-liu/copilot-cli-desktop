@@ -33,12 +33,17 @@ export async function checkpointEnvironment(pid: number): Promise<string | null>
     if ((error as NodeJS.ErrnoException).code !== 'EACCES') throw error
     denied = error
   }
-  const stat = await readFile(proc + '/stat', 'utf8').catch(error => {
-    if (gone(error)) return null
-    throw error
-  })
-  // Field 3 follows the final ')', even when the process name contains spaces or parentheses.
-  if (stat === null || /^\) [ZX] /.test(stat.slice(stat.lastIndexOf(')')))) return null
+  // During exit Linux can release the environment just before it updates the process state.
+  // Recheck once, but never assume a live process has exited because its environment is unreadable.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt) await delay(25)
+    const stat = await readFile(proc + '/stat', 'utf8').catch(error => {
+      if (gone(error)) return null
+      throw error
+    })
+    // Field 3 follows the final ')', even when the process name contains spaces or parentheses.
+    if (stat === null || /^\) [ZX] /.test(stat.slice(stat.lastIndexOf(')')))) return null
+  }
   if (denied) throw denied
   return ''
 }

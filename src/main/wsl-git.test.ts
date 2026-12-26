@@ -178,6 +178,21 @@ test('Linux turn checkpoints follow two simultaneous linked sessions without tou
   assert.deepEqual(first.fingerprint(), before[0])
 })
 
+test('Linux turn checkpoint ownership distinguishes an empty environment from an exited process', {
+  skip: process.platform !== 'linux', timeout: 10_000,
+}, async t => {
+  const { checkpointEnvironment } = await import('./wsl-checkpoint-log.js')
+  const child = spawn('/bin/sleep', ['10'], { env: {} })
+  t.after(() => { child.kill() })
+  const exit = once(child, 'exit')
+  await once(child, 'spawn')
+  const pid = child.pid!
+  assert.equal(await checkpointEnvironment(pid), '', 'a live process still needs a valid launch marker')
+  child.kill()
+  await exit
+  assert.equal(await checkpointEnvironment(pid), null)
+})
+
 // Keep a child in state Z until the test releases it. This is the exit window where Linux can deny
 // access to /proc/<pid>/environ even to the child's owner. Use a private parent, never pause the test runner.
 async function delayedReap(t: TestContext, home: string, command: string, args: string[]) {
