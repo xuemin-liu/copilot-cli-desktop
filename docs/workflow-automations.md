@@ -137,8 +137,18 @@ or choose **Unlimited daily starts**. There is no lifetime start limit.
 
 **Concurrent workers** applies to the whole project, including other rules and automatic task follow-ups.
 Choose 1–20 slots (default two). In-flight launches, active investigation turns, follow-ups, unfinished pull request
-reviews and live issue delivery tabs use slots. A follow-up in a counted tab uses the same slot. Stop or close an interactive
-delivery tab to release its slot. Dormant tabs use no slots. On upgrade, older owned worktrees with
+reviews and unfinished issue deliveries use slots. A follow-up in a counted tab uses the same slot.
+
+For issue delivery, Desktop checks the issue directly on GitHub. After the CLI works and returns to idle, a
+confirmed closure frees the worker slot. **Preview history** shows the closure reason. The tab, history and
+worktree stay available, and the release survives a restart. The next eligible issue can start automatically
+if a regular session tab is available. Unassignment alone does not free the slot. While the CLI is busy,
+waiting for approval or in an unknown state, the slot stays occupied. Check **Needs you** for approvals.
+If Desktop cannot verify closure it retries on a later poll. For WSL, keep the original distribution running
+and GitHub account signed in.
+
+You can also stop, unload or close a delivery tab to free its slot. Dormant tabs use no slots.
+Older tabs without a recorded issue and account need this manual step. On upgrade, older owned worktrees with
 a matching delivery folder name can count even if their original preview was deleted. This can include
 a manually created CLI tab with the same naming pattern. The app's session tab limit still applies.
 

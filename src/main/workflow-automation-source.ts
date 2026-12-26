@@ -6,6 +6,8 @@ export type AutomationTemplate=(typeof AUTOMATION_TEMPLATES)[number]
 export const automationActorKind=(template:AutomationTemplate):AutomationActor['kind']=>template==='default-ci'?'app':'user'
 export interface AutomationActor {id:number;login:string;kind:'user'|'app'}
 export interface AutomationEvent {key:string;version:string;actorId:number;at:number;title:string;body:string;head:string;branch:string;
+  /** GitHub account to which this issue was assigned (distinct from the assigner). */
+  viewer?:number
   /** An open pull request that is not ready for review. It waits: it is neither recorded nor offered until it is ready. */
   draft?:true}
 const hash=(v:unknown):string=>createHash('sha256').update(JSON.stringify(v)).digest('hex')
@@ -193,7 +195,7 @@ async function assignedIssues(api:GithubApi,root:string,repository:string,fullNa
     const event=memory.newest(slot(number))
     if(!event)continue
     const title=str(issue.title),body=typeof issue.body==='string'?issue.body:''
-    result.push({key:`${prefix}${number}`,version:hash([event.id]),actorId:event.actorId,
+    result.push({key:`${prefix}${number}`,version:hash([event.id]),actorId:event.actorId,viewer,
       at:event.at,title:`Investigate issue #${number}`,body:`Issue #${number}: ${title}\n${body.slice(0,5000)}`,head,branch})
   }
   return result
@@ -210,7 +212,7 @@ export async function assignmentStillCurrent(api:GithubApi,repository:string,eve
   const root=`repos/${repository}`,repo=object(await api(root))
   if(repo.default_branch!==event.branch)return false
   const found=await assignedIssues(api,root,repository,fullName(repo,repository),event.head,event.branch,{only:event.key})
-  return found.some(now=>now.key===event.key&&now.version===event.version&&now.actorId===event.actorId)
+  return found.some(now=>now.key===event.key&&now.version===event.version&&now.actorId===event.actorId&&now.viewer===event.viewer)
 }
 /**
  * Current eligible evidence only; assignment history is rechecked against the current open issue. `expected` gives the keys of

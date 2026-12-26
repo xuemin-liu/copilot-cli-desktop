@@ -13,6 +13,14 @@ import type {WorkflowTask} from './workflow-types.js'
 const tab: DesktopSessionTab = { id: 'a', title: 'Task', workspaceProfileId: 'other', lastSessionId: null,
   status: 'running', processId: 1, cliVersion: '1.0.105', sessionPermissionPreset: 'default', sessionPermissionMode: null,
   permissionWarning: null, remote: false, lastActivityAt: 1 }
+test('Needs you includes a live screen approval once, even without a status event', () => {
+  const prompt = { ...tab, issueDelivery: true, screenActivity: 'approval-needed' as const }
+  for (const status of ['running', 'approval-needed'] as const) {
+    assert.deepEqual(workflowAttention([{...prompt, status}], [])[0]?.reasons, ['Needs approval'])
+  }
+  assert.deepEqual(workflowAttention([{...prompt, status:'dormant'}, {...prompt, screenActivity:'idle'}], []), [])
+})
+
 test('WSL toolbar and Needs you separate Linux prompts from a local conversation with the same ID', () => {
   const local = { ...tab, lastSessionId: 'same' }
   const wsl = { ...local, id: 'linux', wslDistro: 'Ubuntu', wslPromptRecipient: 'wsl:' + 'a'.repeat(64) }

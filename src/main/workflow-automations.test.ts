@@ -9,6 +9,8 @@ import {WorkflowAutomations,AutomationLaunchRefused,type AutomationHost} from '.
 import {AssignmentMemory,assignmentStillCurrent,readAutomationEvents} from './workflow-automation-source.js'
 import {GithubReadFailed} from './workflow-github.js'
 import {deliveryScope} from './automation-delivery.js'
+import {createTab, EMPTY_TABS_STATE} from './session-tab-machine.js'
+import type {LiveDelivery} from './issue-delivery-workers.js'
 const head='a'.repeat(40)
 async function fixture(action:(h:Awaited<ReturnType<typeof setup>>)=>Promise<void>):Promise<void>{const h=await setup();try{await action(h)}finally{h.close();await rm(h.dir,{recursive:true,force:true})}}
 async function setup(){
@@ -344,6 +346,260 @@ test('editing merge approval invalidates a legacy preview and preserves its orig
   }
   await h.store.startPreview(fresh!.id)
   assert.equal(h.store.previews()[0]?.deliveryBranch,'desktop-manual')
+}))
+
+/** Real reservation, dispatch, clock and SQLite store. Only the interactive process and GitHub are simulated. */
+async function startedDelivery(h: Awaited<ReturnType<typeof setup>>, linux=false) {
+  const owner='f'.repeat(64), name='desktop-fix-issue-1-abcdef', path='/repo.worktrees/'+name
+  const tab=createTab(EMPTY_TABS_STATE,{
+    id:'tab',title:'Renamed',workspaceProfileId:'project',remote:false,issueDelivery:true,cliVersion:null,
+    sessionPermissionPreset:null,permissionWarning:null,lastSessionId:'conversation',
+    ...(linux ? {wslDistro:'Ubuntu',wslWorktree:{path,name,branch:name}}
+      : {launchWorktreePath:path,ownsLaunchWorktree:true as const,cli:'codex' as const}),
+  }).tabs[0]!
+  tab.status='running'
+  const live:LiveDelivery={tab,session:{status:'running',activity:null,screenActivity:'idle',lastSessionId:tab.lastSessionId}}
+  const api=h.host.api
+  if(linux){
+    h.host.source=async()=>({api,owner})
+    h.host.api=async()=>{throw new Error('unexpected host API')}
+  }
+  h.host.launch=async(_rule,_event,_current,reserve)=>{
+    reserve(name,path)
+    h.host.deliveries=()=>[live]
+    return {deliveryBranch:name}
+  }
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'],undefined,{cli:linux?'copilot':'codex',model:'model',reasoningEffort:'high'})
+  const rule=h.store.rules()[0]!
+  await h.store.setMode(rule.id,'automatic',rule.revision)
+  h.assign()
+  await h.store.tick()
+  assert.equal(h.store.previews()[0]?.state,'started')
+  const screen=(screenActivity:LiveDelivery['session']['screenActivity'])=>{
+    Object.assign(live.session,{screenActivity})
+    h.store.workers.note(tab,live.session,'activity')
+  }
+  const closed={...h.issue,state:'closed',closed_at:'2026-11-02T12:01:00Z',state_reason:'completed'}
+  const released=()=>h.store.workers.released(tab)
+  const poll=async()=>{h.advance();await h.store.tick()}
+  return {closed,live,tab,screen,released,poll,rule,api,owner}
+}
+
+for (const linux of [false,true]) {
+  test(`issue release survives restart and needs fresh closure after idle (Linux=${linux})`,async()=>fixture(async h=>{
+    const {screen,live,closed,released,poll,rule,tab}=await startedDelivery(h,linux)
+    Object.assign(h.issue,closed)
+    await h.store.tick()
+    assert.equal(released(),false,'startup idle')
+    screen('working')
+    await poll()
+    screen('approval-needed')
+    await poll()
+    screen(null)
+    await poll()
+    assert.equal(released(),false,'neither a prompt nor unknown activity is idle')
+    h.issue.state='open'
+    screen('idle')
+    await h.store.tick()
+    assert.equal(released(),false,'reopened while waiting')
+    h.issue.assignees=[]
+    await poll()
+    assert.equal(released(),false,'unassignment does not count')
+    h.reopen()
+    live.session={...live.session}
+    Object.assign(h.issue,closed,{state_reason:'not_planned'})
+    await h.store.tick()
+    assert.equal(released(),true,'same resumed conversation was seen working')
+    assert.equal(h.store.previews()[0]?.deliveryOutcome,'not_planned')
+    await h.store.remove(rule.id)
+    h.reopen()
+    assert.equal(released(),true,'independent of rules and history')
+    assert.equal(h.store.workers.released({...tab,sideChat:true}),false)
+    assert.equal(h.store.workers.released({...tab,workspaceProfileId:'other'}),false)
+    assert.equal(h.store.workers.released({...tab,issueDelivery:false}),false)
+  }))
+}
+
+test('a resumed process can bind to the original conversation after its first idle frame',async()=>fixture(async h=>{
+  const {screen,live,tab,closed,released,rule}=await startedDelivery(h)
+  await h.store.remove(rule.id)
+  screen('working')
+  screen('idle')
+  h.reopen()
+  live.session={...live.session,lastSessionId:null}
+  Object.assign(h.issue,closed)
+  await h.store.tick()
+  assert.equal(released(),false)
+  Object.assign(live.session,{lastSessionId:tab.lastSessionId})
+  h.store.workers.note(tab,live.session,'binding')
+  await h.store.tick()
+  assert.equal(released(),true)
+}))
+
+test('direct checks retry on errors, account changes and malformed or redirected issue responses',async()=>fixture(async h=>{
+  const {screen,closed,released,poll,api,rule}=await startedDelivery(h)
+  await h.store.remove(rule.id)
+  screen('working');screen('idle')
+  let viewer=9, response:unknown=closed
+  h.host.api=async path=>{
+    if(path==='user')return {id:viewer}
+    if(path!=='repos/owner/repo/issues/1')return api(path)
+    if(response instanceof Error)throw response
+    return response
+  }
+  await poll()
+  assert.equal(released(),false)
+  viewer=8
+  for(response of [new GithubReadFailed(404,false),new Error('offline'),null,{...closed,number:2},
+    {...closed,repository_url:'https://api.github.com/repos/other/repo'},{...closed,pull_request:{}},
+    {...closed,closed_at:null},{...closed,state_reason:'reopened'}]){
+    await poll()
+    assert.equal(released(),false)
+  }
+  response=closed
+  await poll()
+  assert.equal(released(),true)
+}))
+
+test('four busy deliveries leave the poll budget for an idle delivery due for recheck',async()=>fixture(async h=>{
+  const {live,screen,closed,released,poll,api,rule}=await startedDelivery(h)
+  await h.store.remove(rule.id)
+  const [event]=await readAutomationEvents(api,rule.repository,rule.template)
+  const busy=[2,3,4,5].map(number=>{
+    const path=live.tab.launchWorktreePath+'-'+number
+    const tab={...live.tab,id:'tab'+number,launchWorktreePath:path}
+    const session={...live.session,screenActivity:'working' as const}
+    h.store.workers.register(randomUUID(),rule,{...event!,key:'github/owner/repo/issue/'+number},path)
+    h.store.workers.note(tab,session,'activity')
+    return {tab,session}
+  })
+  h.host.deliveries=()=>[...busy,live]
+  screen('working')
+  const before=h.reads()
+  await h.store.tick()
+  assert.equal(h.reads(),before,'no reads while all five deliveries are working')
+  h.advance(5000)
+  screen('idle')
+  await h.store.tick()
+  assert.equal(released(),false,'still open on first idle')
+  Object.assign(h.issue,closed)
+  await poll()
+  assert.equal(released(),true,'the other four workers cannot delay the due check')
+  assert.ok(busy.every(({tab})=>!h.store.workers.released(tab)))
+}))
+
+test('a sleeping distribution or mismatched Linux account cannot release a delivery',async()=>fixture(async h=>{
+  const {owner,screen,closed,released,poll,rule,api}=await startedDelivery(h,true)
+  await h.store.remove(rule.id)
+  Object.assign(h.issue,closed)
+  let mode='asleep'
+  const pins:unknown[]=[]
+  h.host.source=async(project,repository,pin,explicit)=>{
+    pins.push([project,repository,pin,explicit])
+    if(mode==='asleep')throw new Error('distribution not running')
+    return {api,owner:mode==='other'?'e'.repeat(64):owner}
+  }
+  await poll() // startup idle
+  screen('working');await poll()
+  screen('approval-needed');await poll()
+  screen(null);await poll()
+  assert.deepEqual(pins,[],'do not contact Linux until eligible for release')
+  screen('idle');await h.store.tick()
+  mode='other';await poll()
+  assert.equal(released(),false)
+  mode='available';await poll()
+  assert.equal(released(),true)
+  assert.deepEqual(pins,Array(3).fill(['project','owner/repo',owner,false]))
+}))
+
+test('a missing Linux owner never enrolls another account or falls back to the local reader',async()=>fixture(async h=>{
+  const {screen,rule,released}=await startedDelivery(h,true)
+  await h.store.remove(rule.id)
+  screen('working')
+  const db=new DatabaseSync(h.path)
+  try {db.exec('UPDATE issue_workers SET owner=NULL')} finally {db.close()}
+  h.reopen()
+  let reads=0
+  h.host.source=async()=>{reads++;throw new Error('unexpected sign-in')}
+  screen('idle')
+  await h.store.tick()
+  assert.equal(reads,0)
+  assert.equal(released(),false)
+}))
+
+test('a late closed response cannot cross an approval, work interval, process or account change, or pause',async()=>fixture(async h=>{
+  const {live,screen,closed,released,poll,rule,api}=await startedDelivery(h)
+  await h.store.remove(rule.id)
+  screen('working');screen('idle')
+  Object.assign(h.issue,closed)
+  for(const change of ['approval-needed','working','status','process','account','pause'] as const){
+    let switched=false
+    let enter!:()=>void,finish!:()=>void
+    const entered=new Promise<void>(resolve=>{enter=resolve})
+    const held=new Promise<void>(resolve=>{finish=resolve})
+    h.host.api=async(path,paged)=>{
+      if(switched && path==='user')return {id:9}
+      const result=await api(path,paged)
+      if(path!=='repos/owner/repo/issues/1')return result
+      const reply=structuredClone(result)
+      enter()
+      await held
+      return reply
+    }
+    const checking=poll()
+    await entered
+    assert.equal(released(),false)
+    if(change==='process')live.session={...live.session}
+    else if(change==='account')switched=true
+    else if(change==='pause')await h.store.setPaused(true,'project')
+    else if(change==='status'){
+      for(const status of ['approval-needed','running'] as const){
+        Object.assign(live.session,{status})
+        h.store.workers.note(live.tab,live.session,'status')
+      }
+    }
+    else {screen(change);screen('idle')}
+    finish()
+    await checking
+    h.host.api=api
+    assert.equal(released(),false,change)
+    if(change==='pause')await h.store.setPaused(false,'project')
+    h.issue.state='open';await h.store.tick()
+    assert.equal(released(),false)
+    h.issue.state='closed'
+  }
+  await poll()
+  assert.equal(released(),true)
+}))
+
+test('reset or a different conversation must work again, and a failed release write keeps the slot',async()=>fixture(async h=>{
+  const {tab,live,screen,closed,released,poll,rule}=await startedDelivery(h)
+  await h.store.remove(rule.id)
+  Object.assign(h.issue,closed)
+  screen('working');screen('idle')
+  h.store.workers.note(tab,live.session,'reset')
+  await poll()
+  assert.equal(released(),false)
+  screen('working');screen('idle')
+  h.reopen()
+  live.session={...live.session,lastSessionId:'other'}
+  tab.lastSessionId='other'
+  await poll()
+  assert.equal(released(),false)
+  screen('working');screen('idle')
+  const db=new DatabaseSync(h.path)
+  try {
+    db.exec("CREATE TRIGGER block_release BEFORE UPDATE OF outcome ON issue_workers BEGIN SELECT RAISE(ABORT,'write failed'); END")
+    await poll()
+    assert.equal(released(),false)
+    assert.equal(h.store.failed,false)
+    db.exec('DROP TRIGGER block_release')
+  } finally {db.close()}
+  h.reopen()
+  h.issue.state='open';await poll()
+  assert.equal(released(),false)
+  h.issue.state='closed';await poll()
+  assert.equal(released(),true)
 }))
 
 test('issue delivery is opt-in, revision-bound and survives restart without double launching',async()=>fixture(async h=>{

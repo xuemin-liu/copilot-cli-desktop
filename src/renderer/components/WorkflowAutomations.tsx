@@ -135,7 +135,7 @@ function RuleLimits({rule,pending,run,projectName}:{
         <label>Daily starts for this rule<input type="number" min={1} max={Number.MAX_SAFE_INTEGER} required disabled={unlimited} value={daily} onChange={e=>setDaily(e.target.value)}/></label>
         <label><input type="checkbox" checked={unlimited} onChange={e=>setUnlimited(e.target.checked)}/> Unlimited daily starts</label>
         <label>Concurrent workers in {projectName}<input type="number" min={1} max={MAX_CONCURRENCY} required value={slots} onChange={e=>setSlots(e.target.value)}/></label>
-        <p>Shared by all rules and follow-ups in this project. Live issue delivery tabs count until stopped or closed. A pull request review counts until it was seen working and then idle, or its tab ends.</p>
+        <p>Shared by all rules and follow-ups in this project. Issue delivery frees its slot when the CLI is idle after working and GitHub confirms the issue is closed. The tab stays open. A pull request review counts until it was seen working and then idle, or its tab ends.</p>
         {capacity&&count>capacity.tabLimit&&<p>The app also limits open sessions to {capacity.tabLimit} tabs.</p>}
         <button type="submit" disabled={pending||!changed||!validDailyLimit(next)||!validConcurrency(count)}>Save limits</button>
       </form>
@@ -236,6 +236,7 @@ export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,paused,p
         {' '}This summary may omit or redact changes. Review {issueReference(p.key)??p.key} on GitHub before starting manually.
       </p>}
       {p.delivery&&<p>{deliveryDescription(p.delivery)} · {p.deliveryBranch||'May edit, push and open a PR'}</p>}
+      {p.deliveryOutcome&&<p>Issue closed{p.deliveryOutcome==='closed'?'':' as '+p.deliveryOutcome.replace('_',' ')} · Worker slot released</p>}
       {p.pullReview&&<p>{reviewDescription(p.pullReview)}{p.worktreeName?' · Worktree '+p.worktreeName:''}</p>}
       {p.refusal&&p.state==='preview'&&<p role="status">{p.refusal}. No session or checkout was created; this refusal did not consume launch budget.
         {startable&&p.needsPerson==='start'&&' Fix this, then select Start PR review. It is not retried by itself.'}
