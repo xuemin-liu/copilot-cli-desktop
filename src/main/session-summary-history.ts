@@ -2,14 +2,17 @@
 import { lstat, open } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { setImmediate } from 'node:timers/promises'
 import { antigravityDataRoot, claudeSelectionIn, codexSessionRollouts } from './agent-cli.js'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
 import { normalizeSessionSummary } from './desktop-session-catalog.js'
+import { MEETING_MARKER_PREFIX } from './meeting-messages.js'
 import { antigravitySteps, transcriptPath } from './session-transcript.js'
 import { visitSessionHistoryLines } from './session-history.js'
 import { SWITCH_CONTEXT_PREFIX, TRANSFER_END, TRANSFER_GAP, transferPreamble } from './session-transfer-format.js'
 import { messageOf, nestedCopilotRecord } from './session-transfer.js'
 import { localSessionTitle } from './session-title.js'
+import { TitleCandidates } from './session-title-ranker.js'
 import { MAX_SESSION_SUMMARY } from './session-name.js'
 import type { CloseSummaryResult } from './session-close-summary.js'
 
@@ -37,7 +40,7 @@ interface SummaryContext {
   messages: Message[]
   local: LocalSummaryText
 }
-interface LocalSummaryText { request?: string; reply?: string }
+interface LocalSummaryText { request?: string; reply?: string; candidates?: string[] }
 export const row = (value: unknown): Row => value && typeof value === 'object' && !Array.isArray(value) ? value as Row : {}
 
 export function parse(text: string): Row {
@@ -49,9 +52,12 @@ function modelId(value: unknown): string | null {
     && !['auto', 'default', 'synthetic'].includes(value.toLowerCase()) ? value : null
 }
 
-function safeText(text: string): string {
+function redactText(text: string): string {
   return redactDiagnosticText(text.replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[REDACTED]'))
-    .replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim()
+}
+
+function safeText(text: string): string {
+  return redactText(text).replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim()
 }
 
 function clip(value: string, length: number): string {
@@ -69,21 +75,24 @@ function messageText(value: unknown): string {
   return value.map(row).filter(part => part.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\n')
 }
 
-function localExcerpt(raw: string): string {
-  return cleanCloseSummary(raw
+function withoutCode(raw: string): string {
+  return raw
     .replace(/[\x60~]{3}[\s\S]*?(?:[\x60~]{3}|$)/g, ' ')
-    .replace(/(?<![\w+/-])[A-Fa-f\d]{40,}(?![\w+/-])|(?<![\w+/-])[A-Za-z\d+/_-]{48,}={0,2}(?![\w+/-])/g, '[REDACTED]'))
+    .replace(/(?<![\w+/-])[A-Fa-f\d]{40,}(?![\w+/-])|(?<![\w+/-])[A-Za-z\d+/_-]{48,}={0,2}(?![\w+/-])/g, '[REDACTED]')
+}
+
+function localExcerpt(raw: string): string {
+  return cleanCloseSummary(withoutCode(raw))
 }
 
 const transferPrefixes = [transferPreamble(false), transferPreamble(true)]
 
 /** Desktop wraps pasted history and agent switches in instructions.
  * Strip those before whitespace folding or truncation obscures the boundary. */
-function titleRequest(raw: string): string {
+function* titleRequests(raw: string): Generator<string> {
   const text = raw.trimStart()
-  if (text.startsWith(SWITCH_CONTEXT_PREFIX)) return ''
   const prefix = transferPrefixes.find(p => text.startsWith(p))
-  if (!prefix) return text
+  if (!prefix) { yield text; return }
   // An import can itself contain pasted history. Each end marker returns to the
   // user's own input, even when the last quoted speaker was the assistant.
   const body = text.slice(prefix.length).trimStart().replace(/\r\n?/g, '\n')
@@ -92,14 +101,51 @@ function titleRequest(raw: string): string {
   for (const block of labeled.split(/\n\n(?=(?:User|Assistant|System)\n)/)) {
     if (!block.startsWith('User\n')) continue
     const task = block.slice(5).trimStart()
-    if (task.startsWith(SWITCH_CONTEXT_PREFIX) || transferPrefixes.some(p => task.startsWith(p))) continue
-    if (localSessionTitle(localExcerpt(task))) return task
+    if (!transferPrefixes.some(p => task.startsWith(p))) yield task
   }
-  return ''
+}
+
+function titleClauses(task: string): string[] {
+  // Split only bounded windows, even for a multi-megabyte paste with a
+  // newline after every word. Avoid starting mid-token in the tail window.
+  const boundary = /(?<=[.!?;])\s+|(?<=[。！？；])|\r?\n+/u
+  const window = 8192
+  const clauses = task.length <= 2 * window ? task.split(boundary)
+    : [...task.slice(0, window).split(boundary, 16), ...task.slice(-window).split(boundary).slice(1)]
+  return clauses.length <= 32 ? clauses : [...clauses.slice(0, 16), ...clauses.slice(-16)]
 }
 
 function titleExcerpt(raw: string): string {
-  return localExcerpt(titleRequest(raw))
+  const choices = new TitleCandidates()
+  for (const task of titleRequests(redactText(withoutCode(raw)).replace(/\d{7,}/g, '[REDACTED]'))) {
+    if (task.startsWith(SWITCH_CONTEXT_PREFIX) || task.startsWith(MEETING_MARKER_PREFIX)
+      || /^\[Request interrupted by user\b/i.test(task)) continue
+    for (const clause of titleClauses(task)) {
+      const text = cleanCloseSummary(clause)
+      if (localSessionTitle(text)) choices.add(text)
+    }
+  }
+  // Do not keep a slice of a large record alive while following a branch.
+  return Buffer.from(choices.request).toString()
+}
+
+function injectedCopilotPrompt(data: Row): boolean {
+  return Boolean(data.isAutopilotContinuation || data.source)
+}
+
+function titleSelection(choices: TitleCandidates): LocalSummaryText {
+  const request = choices.request
+  return request ? { request, candidates: choices.shortlist() } : {}
+}
+
+async function rankActiveTurns(turns: string[], signal: AbortSignal): Promise<LocalSummaryText> {
+  const choices = new TitleCandidates()
+  for (const [i, text] of turns.entries()) {
+    if (i && i % 512 === 0) await setImmediate()
+    signal.throwIfAborted()
+    choices.add(text)
+  }
+  return titleSelection(choices)
 }
 
 function hasUsableSummaryText(value: string | undefined): value is string {
@@ -130,11 +176,9 @@ export function extractCloseSummaryContext(cli: ModelSummaryCli, head: string, t
   const local: LocalSummaryText = {}
   let length = 0
   const add = (role: Message['role'], value: string): void => {
-    if (forTitle && role === 'user') value = titleRequest(value)
-    if (forTitle && role === 'user' && !local.request) {
-      const excerpt = localExcerpt(value)
-      if (localSessionTitle(excerpt)) local.request = excerpt
-    } else if (!forTitle && cli === 'copilot') {
+    if (forTitle) {
+      value = role === 'user' ? titleExcerpt(value) : withoutCode(value).replace(/\d{7,}/g, '[REDACTED]')
+    } else if (cli === 'copilot') {
       const excerpt = localExcerpt(value)
       if (role === 'user') local.request ||= excerpt
       else if (excerpt) local.reply = excerpt
@@ -156,7 +200,7 @@ export function extractCloseSummaryContext(cli: ModelSummaryCli, head: string, t
       } else if (event.type === 'session.model_change' || event.type === 'session.model_changed') {
         model = modelId(data.newModel ?? data.selectedModel ?? data.model)
       } else if (event.type === 'user.message' && typeof data.content === 'string') {
-        add('user', data.content)
+        if (!forTitle || !injectedCopilotPrompt(data)) add('user', data.content)
       } else if (event.type === 'assistant.message') {
         if (data.model) model = modelId(data.model)
         if (typeof data.content === 'string') add('assistant', data.content)
@@ -202,11 +246,10 @@ async function readTranscript(path: string) {
   }
 }
 
-/** A rollback can occur between the head and tail. Stream the bounded log,
- * retaining just the first usable goal, its turn number and one deduplication key. */
+/** A deep rollback can remove every top choice. Keep one short excerpt per
+ * turn (even an empty slot counts) and only shortlist the surviving turns. */
 async function codexTitleGoal(path: string, id: string, signal: AbortSignal): Promise<LocalSummaryText> {
-  let turns = 0
-  let goal: { turn: number; request: string } | undefined
+  const turns: string[] = []
   let previous: string | undefined
   await visitSessionHistoryLines(path, (line, offset) => {
     signal.throwIfAborted()
@@ -219,9 +262,8 @@ async function codexTitleGoal(path: string, id: string, signal: AbortSignal): Pr
     }
     if (event.type === 'event_msg' && payload.type === 'thread_rolled_back') {
       const count = payload.num_turns
-      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1 || count > turns) throw new Error('Invalid Codex rollback')
-      turns -= count
-      if (goal && goal.turn > turns) goal = undefined
+      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1 || count > turns.length) throw new Error('Invalid Codex rollback')
+      turns.length -= count
       previous = undefined
       return
     }
@@ -231,13 +273,9 @@ async function codexTitleGoal(path: string, id: string, signal: AbortSignal): Pr
     if (message.role === 'assistant') { previous = undefined; return }
     if (message.text === previous) return
     previous = message.text
-    turns++
-    if (!goal) {
-      const request = titleExcerpt(message.text)
-      if (localSessionTitle(request)) goal = { turn: turns, request }
-    }
+    turns.push(titleExcerpt(message.text))
   }, { allowPartial: true, allowEmpty: true })
-  return goal ? { request: goal.request } : {}
+  return rankActiveTurns(turns, signal)
 }
 
 export async function readCodexSummary(sessionId: string, env: NodeJS.ProcessEnv, signal: AbortSignal, forTitle = false): Promise<LocalSummaryText> {
@@ -348,6 +386,7 @@ async function readAntigravityIndex(root: string, id: string, signal: AbortSigna
       db = connection
       // The CLI can publish a new chunk while the dialog is reading. Use one read snapshot for both roles and activity metadata.
       connection.exec('PRAGMA trusted_schema = OFF; BEGIN')
+      const indexedRequests = new Map<number, string>()
       const indexedStep = (role: 'user' | 'agent', latest: boolean, requireUsable = false) => {
         const body = role + '_body'
         const offsets = role + '_step_byte_offsets'
@@ -357,17 +396,20 @@ async function readAntigravityIndex(root: string, id: string, signal: AbortSigna
             AND length(${offsets}) <= ? AND length(trim(${body}, char(9, 10, 13, 32))) > 0
           ORDER BY chunk_index ${latest ? 'DESC' : 'ASC'} LIMIT 8
         `).all(id, MAX_ANTIGRAVITY_CHUNK_BYTES, MAX_ANTIGRAVITY_CHUNK_BYTES)
+        const format = forTitle ? (value: string) => classifyAntigravityHistoryDisplay(value) ? titleExcerpt(value) : '' : localExcerpt
+        let selected: { step: number; text: string } | undefined
         for (const chunk of chunks) {
-          const steps = antigravitySteps(chunk.body, chunk.offsets, forTitle && requireUsable ? titleExcerpt : localExcerpt)
-          const filtered = requireUsable ? steps.filter(step => forTitle ? localSessionTitle(step.text) : hasUsableSummaryText(step.text)) : steps
-          const step = filtered.at(latest ? -1 : 0)
-          if (step) return step
+          const steps = antigravitySteps(chunk.body, chunk.offsets, format)
+          if (forTitle) for (const step of steps) indexedRequests.set(step.step, step.text)
+          const filtered = requireUsable ? steps.filter(step => hasUsableSummaryText(step.text)) : steps
+          selected ??= filtered.at(latest ? -1 : 0)
+          if (selected && !forTitle) break
         }
-        return undefined
+        return selected
       }
       const request = indexedStep('user', false, true)?.text
       const latestUser = indexedStep('user', true)
-      const latestReply = indexedStep('agent', true)
+      const latestReply = forTitle ? undefined : indexedStep('agent', true)
       let lastInput = Number.NaN
       let lastInputStep: unknown
       try {
@@ -382,7 +424,7 @@ async function readAntigravityIndex(root: string, id: string, signal: AbortSigna
       const reply = indexHasLastPrompt && latestReply && latestReply.step > latestUser.step ? latestReply.text : undefined
       // The native activity row can still use the -1 sentinel after indexing the only user step of a finished turn.
       const initialPrompt = lastInputStep === -1 && latestUser?.step === 0 ? latestUser.text : undefined
-      return { request, reply, lastInput, initialPrompt, verifiesLatestPrompt: latestUser !== undefined && latestUser.step === lastInputStep }
+      return { request, reply, lastInput, initialPrompt, indexedRequests, verifiesLatestPrompt: latestUser !== undefined && latestUser.step === lastInputStep }
     } catch (error) {
       if (signal.aborted) throw signal.reason
       if (!isSqliteBusyError(error)) return null
@@ -402,6 +444,7 @@ export async function readAntigravitySummary(sessionId: string, env: NodeJS.Proc
   const index = await readAntigravityIndex(root, id, signal, forTitle)
   const history = await readTranscript(join(root, 'history.jsonl')).catch(() => null)
   let firstGoal = ''
+  const historyRequests: { text: string; timestamp: unknown }[] = []
   let latestTask: { kind: 'plain' | 'slash'; text: string; timestamp?: number } | undefined
   let taskCount = 0
   const scanHistory = (records: string): void => {
@@ -412,7 +455,8 @@ export async function readAntigravitySummary(sessionId: string, env: NodeJS.Proc
       const kind = classifyAntigravityHistoryDisplay(entry.display)
       if (!kind) continue
       const text = forTitle ? titleExcerpt(entry.display) : localExcerpt(entry.display)
-      if (!firstGoal && (forTitle ? localSessionTitle(text) : hasUsableSummaryText(text))) firstGoal = text
+      if (forTitle && text) historyRequests.push({ text, timestamp: entry.timestamp })
+      if (!firstGoal && hasUsableSummaryText(text)) firstGoal = text
       latestTask = { kind, text, ...(typeof entry.timestamp === 'number' ? { timestamp: entry.timestamp } : {}) }
       taskCount++
     }
@@ -429,6 +473,22 @@ export async function readAntigravitySummary(sessionId: string, env: NodeJS.Proc
   const coversHistory = Boolean(index && latestTask
     && (index.verifiesLatestPrompt || singleTurnMatches)
     && Number.isFinite(index.lastInput) && typeof latestTask.timestamp === 'number' && latestTask.timestamp <= index.lastInput)
+  if (forTitle) {
+    const choices = new TitleCandidates()
+    // Index step numbers and history timestamps have no common order unless
+    // the last indexed prompt and its timestamp can be verified together.
+    const timed = index?.verifiesLatestPrompt && Number.isFinite(index.lastInput)
+      && historyRequests.every(entry => typeof entry.timestamp === 'number')
+    if (index && (coversHistory || timed || !historyRequests.length)) {
+      for (const [, text] of [...index.indexedRequests].sort(([a], [b]) => a - b)) choices.add(text)
+      if (timed) for (const entry of historyRequests) {
+        if (typeof entry.timestamp === 'number' && entry.timestamp > index.lastInput) choices.add(entry.text)
+      }
+    } else {
+      for (const entry of historyRequests) choices.add(entry.text)
+    }
+    return titleSelection(choices)
+  }
   if (latestTask && !coversHistory) {
     const fallback = firstGoal || indexRequest
     return fallback ? { request: fallback } : {}
@@ -458,7 +518,7 @@ async function visitTitleHistory(path: string, signal: AbortSignal, visit: (line
 
 async function readCopilotTitle(path: string, id: string, signal: AbortSignal) {
   let head = ''
-  let request = ''
+  const choices = new TitleCandidates()
   const { recent } = await visitTitleHistory(path, signal, (line, offset) => {
     // Check every root, even after finding the goal. A second independent
     // session could otherwise supply the model or recent messages.
@@ -472,23 +532,21 @@ async function readCopilotTitle(path: string, id: string, signal: AbortSignal) {
     }
     if (nestedCopilotRecord(event)) return
     if (!head || event.type === 'session.start') throw new Error('Ambiguous Copilot session')
-    if (request) return
+    if (event.type !== 'user.message' || injectedCopilotPrompt(row(event.data))) return
     const message = messageOf('copilot', event, id)
-    if (message?.role !== 'user') return
-    const excerpt = titleExcerpt(message.text)
-    if (localSessionTitle(excerpt)) request = excerpt
+    if (message?.role === 'user') choices.add(titleExcerpt(message.text))
   })
   const context = extractCloseSummaryContext('copilot', head, [...recent.values()].join('\n'), id, true)
-  if (context && request) context.local.request = request
+  if (context) context.local = titleSelection(choices)
   return context
 }
 
-/** After a rewind, Claude appends siblings. Carry the earliest goal down each
- * parent chain, retaining raw records only for the bounded model context. */
+/** Claude appends siblings after a rewind. Only the final leaf determines
+ * which user excerpts can compete for the title. */
 async function readClaudeTitle(path: string, id: string, env: NodeJS.ProcessEnv, signal: AbortSignal) {
   interface Turn { offset: number; parent: Turn | undefined; goal: string | undefined }
   const nodes = new Map<string, Turn>()
-  let first: string | undefined
+  const chronological = new TitleCandidates()
   let tip = ''
   let linked = false
   const { recent, size } = await visitTitleHistory(path, signal, (line, offset) => {
@@ -499,14 +557,8 @@ async function readClaudeTitle(path: string, id: string, env: NodeJS.ProcessEnv,
     const boundary = event.subtype === 'compact_boundary'
     const parentId = event.parentUuid ?? (boundary ? event.logicalParentUuid : null)
     const parent = typeof parentId === 'string' ? nodes.get(parentId) : undefined
-    let goal = parent?.goal
-    if (!goal && message?.role === 'user') {
-      const excerpt = titleExcerpt(message.text)
-      if (localSessionTitle(excerpt)) {
-        goal = Buffer.from(excerpt).toString() // Do not retain a slice of a large input.
-        first ||= goal
-      }
-    }
+    const goal = message?.role === 'user' ? titleExcerpt(message.text) : undefined
+    if (!linked && goal) chronological.add(goal)
     if (typeof event.uuid !== 'string') return
     nodes.set(event.uuid, { offset, parent, goal })
     if (message || event.isCompactSummary || boundary) tip = event.uuid
@@ -514,7 +566,11 @@ async function readClaudeTitle(path: string, id: string, env: NodeJS.ProcessEnv,
   // Older logs without parent metadata are chronological.
   const leaf = nodes.get(tip)
   const active = new Set<number>()
-  for (let node = leaf; node; node = node.parent) active.add(node.offset)
+  const requests: string[] = []
+  for (let node = leaf; node; node = node.parent) {
+    active.add(node.offset)
+    if (node.goal) requests.push(node.goal)
+  }
   const lines: string[] = []
   for (const [offset, line] of recent) {
     // A trailing /model command invalidates the model until another reply.
@@ -522,8 +578,7 @@ async function readClaudeTitle(path: string, id: string, env: NodeJS.ProcessEnv,
   }
   const tail = lines.join('\n')
   const context = extractCloseSummaryContext('claude', '', tail, id, true)!
-  const request = linked ? leaf?.goal : first
-  context.local = request ? { request } : {}
+  context.local = linked ? await rankActiveTurns(requests.reverse(), signal) : titleSelection(chronological)
   // A standalone /model change has no parent link. Check the chronological
   // selection too, without including any discarded messages in the prompt.
   const selected = (log: string) => modelId(claudeSelectionIn(log, size <= MAX_LOG_TAIL, id, env).selection.askedModel)
