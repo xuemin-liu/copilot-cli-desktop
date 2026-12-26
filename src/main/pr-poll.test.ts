@@ -2366,6 +2366,63 @@ test('a GitLab access or OAuth token from Git is sent as Bearer, and a CI job to
   assert.equal(forge.gitCredentialFor('gitlab', 'alice', ''), null)
 })
 
+test('GitHub approvals use a submitted, verified review per Desktop attempt', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pr-approve-github-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const note = join(dir, 'note')
+  const receipt = join(dir, 'seat.json')
+  const stub = join(dir, 'github.mjs')
+  writeFileSync(note, '[Claude Code]\nTests passed')
+  // A child-only stub exercises the real CLI on Windows too, without relying on executable shell scripts.
+  writeFileSync(stub, `
+    import child from 'node:child_process'
+    import { syncBuiltinESMExports } from 'node:module'
+    import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+    import assert from 'node:assert/strict'
+    child.execFileSync = (file, [api, path, ...args], { input }) => {
+      assert.equal(file, 'stub-gh')
+      assert.equal(api, 'api')
+      const root = 'repos/one/two/pulls/1'
+      const head = '${HEAD_1}'
+      const mode = process.env.TEST_MODE
+      const reviews = existsSync('reviews') ? JSON.parse(readFileSync('reviews')) : []
+      if (path === 'user') return '7'
+      if (path === root) return JSON.stringify({ state: 'open', head, base: mode === 'moved' ? '${BASE_2}' : '${BASE_1}' })
+      if (path === root + '/reviews' && args.includes('--paginate')) {
+        return reviews.map(r => JSON.stringify(mode === 'dismissed' ? { ...r, state: 'DISMISSED' } : r)).join('\\n')
+      }
+      if (path === root + '/reviews' && args.includes('POST')) {
+        const data = JSON.parse(input)
+        assert.deepEqual(data, { event: 'COMMENT', commit_id: head, body: data.body })
+        assert.ok(data.body.startsWith('Approved at ' + head + '\\n\\n[Claude Code]'))
+        assert.ok(data.body.includes('Reviewed base: ${BASE_1}'))
+        const review = { ...data, id: reviews.length + 1, user: { id: 7 }, submitted_at: new Date().toISOString(), state: 'COMMENTED' }
+        writeFileSync('reviews', JSON.stringify([...reviews, review]))
+        return JSON.stringify(review)
+      }
+      const found = reviews.find(r => path === root + '/reviews/' + r.id)
+      assert.ok(found)
+      return JSON.stringify(mode === 'draft' ? { ...found, state: 'PENDING', submitted_at: null } : found)
+    }
+    syncBuiltinESMExports()
+  `)
+  const run = (marker: string, mode = '') => {
+    writeFileSync(receipt, JSON.stringify({ head: HEAD_1, base: BASE_1, attempt: marker.repeat(16) }))
+    return runNodeScript('--import', [pathToFileURL(stub).href, PR_APPROVE, 'https://github.com/one/two/pull/1',
+      '1', HEAD_1, BASE_1, note, '--origin', 'https://github.com/one/two.git'], {
+      cwd: dir, env: { TEST_MODE: mode, PR_POLL_GH: 'stub-gh', COPILOT_DESKTOP_SEAT_RECEIPT: receipt },
+    })
+  }
+  const first = await run('a')
+  assert.equal(first.code, 0, first.stderr)
+  assert.deepEqual(JSON.parse(first.stdout), { id: 1, kind: 'review', head: HEAD_1, base: BASE_1 })
+  assert.equal((await run('a')).stdout, first.stdout)
+  assert.match((await run('a', 'moved')).stderr, /PR closed or changed/)
+  assert.match((await run('a', 'draft')).stderr, /could not be verified/)
+  assert.equal(JSON.parse((await run('a', 'dismissed')).stdout).id, 2)
+  assert.equal(JSON.parse((await run('b')).stdout).id, 3)
+})
+
 test('pr-forge.mjs: a GitHub review dismissed after its "Approved at" body approves nothing', async () => {
   const forge = await import(pathToFileURL(join(TOOLS_DIR, 'pr-forge.mjs')).href) as PrForgeModule
   const tag = '[Claude Code]'
@@ -2375,5 +2432,7 @@ test('pr-forge.mjs: a GitHub review dismissed after its "Approved at" body appro
   assert.equal(forge.evaluateRevisionApprovals({ ...options, reviews: [{ ...review, state: 'COMMENTED' }] }).approvalForHead, true)
   const item = { kind: 'review' as const, id: 5, state: 'DISMISSED', user: 'rev', userId: 9, body: review.body, commitId: HEAD_1, createdAtMs: null }
   assert.equal(isItemExplicitApproval(item, HEAD_1, BASE_1, false), false)
+  assert.equal(forge.evaluateRevisionApprovals({ ...options, reviews: [{ ...review, state: 'PENDING' }] }).approvalForHead, false)
+  assert.equal(isItemExplicitApproval({ ...item, state: 'PENDING' }, HEAD_1, BASE_1, false), false)
   assert.equal(isItemExplicitApproval({ ...item, state: 'COMMENTED' }, HEAD_1, BASE_1, false), true)
 })

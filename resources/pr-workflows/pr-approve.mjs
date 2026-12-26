@@ -3,6 +3,7 @@
 //
 //   node pr-approve.mjs <OWNER/REPO-or-PR-URL> <PR> <REVIEWED_HEAD> <REVIEWED_BASE> <VALIDATION_FILE> [--pr-url URL] [--origin URL] [--forge github|gitee|gitea|gitlab]
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import {
   forgeFetchJson,
@@ -61,26 +62,37 @@ async function main() {
       execFileSync(gh, ['api', ...hostArgs, ...args], { encoding: 'utf8', input, timeout: 120_000, maxBuffer: 16 * 1024 * 1024 })
     const root = `repos/${endpoint.repoPath}/pulls/${endpoint.prNumber}`
     const actor = Number(api(['user', '--jq', '.id']))
-    const existing = api([`${root}/comments`, '--paginate', '--jq', '.[] | {id, body, original_commit_id, user: .user.id}'])
+    // The same note can be submitted again on a Retry. Only deduplicate within this seat attempt.
+    let summary = body
+    if (process.env.COPILOT_DESKTOP_SEAT_RECEIPT) {
+      const config = JSON.parse(readFileSync(process.env.COPILOT_DESKTOP_SEAT_RECEIPT, 'utf8'))
+      if (config.head !== head || config.base !== base) throw new Error('Reviewer revision changed. Reassess before approving.')
+      if (typeof config.attempt === 'string' && /^[a-f0-9]{16}$/.test(config.attempt)) {
+        const marker = createHash('sha256').update(`desktop-approval:${config.attempt}`).digest('hex').slice(0, 32)
+        summary += `\n\n<!-- desktop-approval ${marker} -->`
+      }
+    }
+    const matches = review => review.user?.id === actor && review.state === 'COMMENTED' && review.submitted_at &&
+      String(review.commit_id).toLowerCase() === head && review.body === summary
+    const existing = api([`${root}/reviews`, '--paginate', '--jq', '.[] | {id, body, commit_id, state, submitted_at, user: {id: .user.id}}'])
       .trim()
       .split(/\r?\n/)
       .filter(Boolean)
-      .map((line) => JSON.parse(line))
-      .find((comment) => comment.user === actor && String(comment.original_commit_id).toLowerCase() === head && comment.body === body)
-    const path = api([`${root}/files?per_page=1`, '--jq', '.[0].filename // empty']).trim()
-    if (!path) throw new Error('The PR has no changed file for an inline approval')
+      .map(line => JSON.parse(line))
+      .find(matches)
     const pull = JSON.parse(api([root, '--jq', '{state, head: .head.sha, base: .base.sha}']))
     if (pull.state !== 'open' || String(pull.head).toLowerCase() !== head || String(pull.base).toLowerCase() !== base) {
       throw new Error('PR closed or changed. Reassess before approving.')
     }
     const posted = existing ?? JSON.parse(
-      api([`${root}/comments`, '--method', 'POST', '--input', '-'], JSON.stringify({ body, commit_id: head, subject_type: 'file', path })),
+      api([`${root}/reviews`, '--method', 'POST', '--input', '-'], JSON.stringify({ body: summary, commit_id: head, event: 'COMMENT' })),
     )
-    const confirmed = JSON.parse(api([`repos/${endpoint.repoPath}/pulls/comments/${posted.id}`]))
-    if (String(confirmed.original_commit_id).toLowerCase() !== head || confirmed.body !== body || confirmed.user?.id !== actor) {
-      throw new Error('Inline approval could not be verified. Reconcile on GitHub before retrying.')
+    if (!Number.isSafeInteger(posted.id) || posted.id <= 0) throw new Error('Missing review ID. Reconcile on GitHub before retrying.')
+    const confirmed = JSON.parse(api([`${root}/reviews/${posted.id}`]))
+    if (confirmed.id !== posted.id || !matches(confirmed)) {
+      throw new Error('Approval review could not be verified. Reconcile on GitHub before retrying.')
     }
-    console.log(JSON.stringify({ id: confirmed.id, kind: 'inline', url: confirmed.html_url, head, base }))
+    console.log(JSON.stringify({ id: confirmed.id, kind: 'review', url: confirmed.html_url, head, base }))
     return
   }
 

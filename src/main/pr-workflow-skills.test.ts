@@ -379,6 +379,17 @@ test('delivery and PR review skills default to targeted testing while preserving
   assert.match(combined, /Include this record and any broader-run justification in each round summary/)
 })
 
+test('managed author guides separate Desktop settlement from forge evidence and keep the author responsive', async () => {
+  for (const skill of ['fix-pr', 'deliver-pr', 'review-and-fix-pr']) {
+    const guide = await readFile(join(BUNDLED_PR_TOOLS, 'skills', skill, 'SKILL.md'), 'utf8')
+    assert.match(guide, /allSeatsSettledForRound === true.*Never infer settlement from PR/)
+    assert.match(guide, /run_in_background: true.*pr_reviewers_wait.*timer.*WSL.*original turn/)
+    assert.match(guide, /builds and test suites in the background.*exit status/)
+  }
+  const reviewer = await readFile(join(BUNDLED_PR_TOOLS, 'skills', 'review-pr', 'SKILL.md'), 'utf8')
+  assert.match(reviewer, /GitHub.*submitted review summary.*COMMENT.*--kind-type review/)
+})
+
 test('bundled skills name only helper flags, meeting tools and paths that exist', async () => {
   const tools = resolve('resources/pr-workflows')
   const scripts = ['local-review.mjs', 'pr-poll.mjs', 'pr-approve.mjs', 'pr-seat-receipt.mjs', 'pr-verify.mjs'] as const

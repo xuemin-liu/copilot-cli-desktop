@@ -8,7 +8,8 @@ import {
   cleanGuestName, GUEST_MATERIAL, GUEST_MCP_SERVER_NAME, GUEST_MCP_WAIT_SECONDS, GUEST_STAY_IN_TURN, guestWakeKey, handleGuestRequest, MAX_GUEST_NAME_CHARS, startOutcome,
   type GuestCommand, type GuestDeps, type GuestMailbox, type GuestSeat,
 } from './meeting-guests.js'
-import { CODEX_THREAD_PATTERN, GUEST_WAKE_PATH, guestStartWakeRequest, guestWakeCommand, guestWakeRequest, guestWatchText, isClaudeCodeClient, isCodexClient } from './meeting-guest-wake.js'
+import { PR_WAKE_CHECK } from './pr-review-wake.js'
+import { prWakeRequest, CODEX_THREAD_PATTERN, GUEST_WAKE_PATH, guestStartWakeRequest, guestWakeCommand, guestWakeRequest, guestWatchText, isClaudeCodeClient, isCodexClient } from './meeting-guest-wake.js'
 
 /**
  * The meeting tools over MCP (docs/meeting-guests-plan.md, phase 2). An agent that speaks MCP adds this endpoint once and
@@ -36,6 +37,7 @@ export function guestMcpInstructions(client: string | null): string {
   const reach = 'Nothing can wake you: messages reach you only while you call meeting_next, so'
   if (isCodexClient(client)) return GUEST_MCP_INSTRUCTIONS.replace(reach, 'Messages reach you while you call meeting_next, so')
   if (isClaudeCodeClient(client)) return GUEST_MCP_INSTRUCTIONS.replace(reach, 'Messages reach you while you call meeting_next, or when a wake-up command the tools ask you to keep running exits, so')
+    + ' For PR reviews, run the offered background wake-up while waiting. On wake, check pr_reviewers_wait for allSeatsSettledForRound and verify verdicts separately on the host.'
   return GUEST_MCP_INSTRUCTIONS
 }
 
@@ -150,7 +152,7 @@ export const GUEST_MCP_TOOLS = [
   },
   {
     name: 'pr_reviewers_wait',
-    description: `Check or wait up to wait_seconds (${GUEST_MCP_WAIT_SECONDS} by default and at most) on hidden temporary PR reviewer session lifecycle (whether seats are running, need approval, failed, were dismissed, or stopped). Reviews and approvals themselves are posted directly on the PR host.`,
+    description: `Check or wait up to wait_seconds (${GUEST_MCP_WAIT_SECONDS} by default and at most) on hidden temporary PR reviewer session lifecycle (whether seats are running, need approval, failed, were dismissed, or stopped). Use allSeatsSettledForRound for completion. Claude Code can run the offered wake-up in the background. Reviews and approvals themselves are posted directly on the PR host.`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -290,7 +292,8 @@ export class GuestMcpSessions {
   private readonly misses: number[] = []
   /** The address of a wake-up command, once the server listens. */
   wakeUrl: ((key: string) => string) | null = null
-  /** Calls waiting on a start: ended when the server closes. */
+  /** Release both kinds of held request before closing the HTTP server. */
+  readonly prWaits = new Set<AbortController>()
   readonly startWaits = new Set<() => void>()
 
   constructor(private readonly now: () => number = () => Date.now(), readonly startAnswerMs = START_ANSWER_MS) {}
@@ -299,6 +302,7 @@ export class GuestMcpSessions {
   release(): void {
     for (const session of this.sessions.values()) replaceStart(session, null, null)
     for (const end of [...this.startWaits]) end()
+    for (const wait of this.prWaits) wait.abort()
   }
 
   open(client: string | null = null, desktopTag: string | null = null): string {
@@ -427,7 +431,9 @@ export async function handleMcpMessage(
       let countWakeAsk: (() => void) | undefined
       const countOnWrite = (count: () => void): void => { countWakeAsk = count }
       const keepStartWake = receipt?.wake?.watch && startWakeSeat(session, mailbox, receipt)
-      const decorated = call.noWake ? result
+      const decorated = name.startsWith('pr_reviewers_')
+        ? withPrWakeRequest(sessions, session, deps, name, result, countOnWrite)
+        : call.noWake ? result
         : call.pendingWake ? withStartWakeRequest(sessions, session, call.pendingWake, result, countOnWrite)
           : keepStartWake ? appendWakeText(result, 'Your current meeting_start wake-up will keep running for this meeting.')
             : withWakeRequest(sessions, session, mailbox, seat, effective, result, !!receipt?.wake, countOnWrite)
@@ -463,6 +469,22 @@ function withWakeRequest(sessions: GuestMcpSessions, session: Session, mailbox: 
   })
   // After a wake-up ended its command the request says so: "once" alone reads as done to an agent that started one before.
   return { ...result, content: [...result.content, { type: 'text', text: guestWakeRequest(guestWakeCommand(sessions.wakeUrl(guestWakeKey(seat))), mailbox.watcherSpent(seat.id), afterStart) }] }
+}
+
+/** The first block stays the authoritative JSON. Only use the group from Desktop's authorized reply. */
+function withPrWakeRequest(sessions: GuestMcpSessions, session: Session, deps: GuestDeps, name: string, result: unknown, countAsk: (count: () => void) => void): unknown {
+  if (name === 'pr_reviewers_finish' || !sessions.wakeUrl || !deps.prWakeOffer || !isClaudeCodeClient(session.client)
+    || !isRecord(result) || result.isError || !Array.isArray(result.content)) return result
+  let status: unknown
+  try { status = JSON.parse(result.content[0]?.text) } catch { return result }
+  if (!isRecord(status) || status.done !== false || !isRecord(status.group)) return result
+  const { id, round } = status.group
+  if (typeof id !== 'string' || typeof round !== 'number') return result
+  const wake = deps.prWakeOffer(id, round)
+  if (!wake || wake.watching || wake.asks >= MAX_WAKE_ASKS) return result
+  countAsk(() => { if (!wake.watching) wake.asks++ })
+  const text = prWakeRequest(guestWakeCommand(sessions.wakeUrl(wake.key)))
+  return { ...result, content: [...result.content, { type: 'text', text }] }
 }
 
 function withStartWakeRequest(sessions: GuestMcpSessions, session: Session, pending: PendingStart, result: unknown, countAsk: (count: () => void) => void): unknown {
@@ -1253,6 +1275,17 @@ export class GuestMcpServer {
     if (!this.deps.ready()) { response.writeHead(503, { 'cache-control': 'no-store', 'retry-after': '5' }); response.end(); return }
     const gone = new AbortController()
     response.once('close', () => { if (!response.writableFinished) gone.abort(); this.changed() })
+    if (key.startsWith('pr-')) {
+      const wake = this.deps.prWakeLookup?.(key)
+      if (!wake) { text(404, `This PR wake-up is no longer tracked. ${PR_WAKE_CHECK}`); return }
+      this.sessions.prWaits.add(gone)
+      try {
+        const result = await wake.watch(gone.signal)
+        if (result === null) response.destroy()
+        else text(200, result)
+      } finally { this.sessions.prWaits.delete(gone) }
+      return
+    }
     let seat = this.mailbox.seatOfWakeKey(key)
     if (!seat && key.startsWith('start-')) {
       const start = this.sessions.startForWake(key)

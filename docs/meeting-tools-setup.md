@@ -226,6 +226,12 @@ without a meeting tool call. Open the meeting details to see **last contact …,
 check progress. A reviewer stuck on a permission prompt can also stay quiet without an alert while the round waits for
 its answer. The round timeout defaults to 10 minutes and can be set up to 120 minutes.
 
+Interactive Claude Code also gets a separate background command for Desktop PR reviews under `/meeting-wake/pr-…`.
+Its random key can only wait for a change in that review round. The command exits when the round settles, a seat needs
+attention or is dismissed, or the round ends or changes. Follow the printed instructions and check `pr_reviewers_wait`
+for current status. A failed seat can be retried in the same round, so start the next command when offered.
+If Desktop restarts, check whether the run is still tracked. Other clients and WSL use bounded waits for PR reviews.
+
 ## Without the tools
 
 An agent without MCP can still take part: paste the full invitation (**Copy invitation**), which tells it to run the

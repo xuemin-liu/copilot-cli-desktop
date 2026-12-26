@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { request } from 'node:http'
+import { TempReviewerRegistry } from './pr-temp-reviewers.js'
 import test from 'node:test'
 import { GUEST_QUIET_MS, guestContactKey, guestQuiet, guestStalled } from './meeting-contact.js'
 import { GuestMailbox, GUEST_WAKE_GRACE_MS, guestWakeKey, type GuestDeps } from './meeting-guests.js'
@@ -326,10 +327,10 @@ const noDeps = (over: Partial<GuestDeps> = {}): GuestDeps => ({
   status: () => 'status', waitingOn: () => null, changes: async () => '', checkFolder: async () => null, ...over,
 })
 
-async function mcpClient(sessions: GuestMcpSessions, mailbox: GuestMailbox, name: string) {
-  const opened = await handleMcpMessage(sessions, mailbox, noDeps(), undefined, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', clientInfo: { name } } })
+async function mcpClient(sessions: GuestMcpSessions, mailbox: GuestMailbox, name: string, deps = noDeps()) {
+  const opened = await handleMcpMessage(sessions, mailbox, deps, undefined, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', clientInfo: { name } } })
   const sessionId = opened.sessionId!
-  return (tool: string, args: Record<string, unknown> = {}, meta?: unknown) => handleMcpMessage(sessions, mailbox, noDeps(), sessionId, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: tool, arguments: args, ...(meta ? { _meta: meta } : {}) } })
+  return (tool: string, args: Record<string, unknown> = {}, meta?: unknown) => handleMcpMessage(sessions, mailbox, deps, sessionId, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: tool, arguments: args, ...(meta ? { _meta: meta } : {}) } })
     .then((answer) => ((answer.body as { result: { content: Array<{ text: string }> } }).result.content.map((block) => block.text)))
 }
 
@@ -385,6 +386,61 @@ function post(port: number, path: string, headers: Record<string, string> = {}):
     call.end()
   })
 }
+
+test('Claude PR wake survives MCP eviction, preserves status JSON and releases waits at shutdown', { timeout: 10000 }, async () => {
+  const registry = new TempReviewerRegistry()
+  const { group, hostKey } = registry.createGroup({
+    hostTabId: 'host', hostSessionId: 'session', profileId: 'p', projectPath: '.', repository: 'one/two',
+    prNumber: 1, prUrl: null, prLabel: 'PR #1', head: 'a'.repeat(40), base: 'b'.repeat(40),
+    origin: 'https://github.com/one/two', allowAll: false,
+    reviewers: [{ id: 'codex', cli: 'codex', label: 'Codex', name: 'Codex', config: {} }],
+  })
+  const mailbox = new GuestMailbox(realMeetingTimers)
+  const status = async () => ({ ok: true, message: registry.statusPayload(group), hostKey })
+  const deps = noDeps({
+    prReviewersStart: status, prReviewersWait: status, prReviewersRound: status,
+    prWakeOffer: (id, round) => registry.offerWake(id, round),
+    prWakeLookup: key => registry.lookupWake(key),
+  })
+  const server = new GuestMcpServer(mailbox, deps)
+  const port = (await server.listen(0))!
+  const pathOf = (blocks: string[]): string => blocks[1]!.match(/\/meeting-wake\/pr-[a-f0-9]{32}/)![0]
+  const connected = async (): Promise<void> => {
+    for (let i = 0; i < 100 && !server.sessions.prWaits.size; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(server.sessions.prWaits.size, 1)
+  }
+  try {
+    const other = await mcpClient(server.sessions, mailbox, 'codex-mcp-client', deps)
+    assert.equal((await other('pr_reviewers_start')).length, 1)
+    const claude = await mcpClient(server.sessions, mailbox, 'claude-code', deps)
+    const start = await claude('pr_reviewers_start')
+    assert.equal(start[0], registry.statusPayload(group))
+    assert.match(start[1]!, /run_in_background: true/)
+    const path = pathOf(start)
+    assert.ok(!start[1]!.includes(hostKey) && !start[1]!.includes(group.id))
+    assert.equal(pathOf(await claude('pr_reviewers_wait')), path)
+    assert.equal(pathOf(await claude('pr_reviewers_round', { head: group.head, summary: 'next' })), path)
+    assert.equal((await claude('pr_reviewers_wait')).length, 1)
+    assert.equal((await post(port, path, { origin: 'https://example.org' })).status, 403)
+    assert.match((await post(port, '/meeting-wake/pr-' + '0'.repeat(32))).text, /pr_reviewers_wait/)
+    const wait = post(port, path)
+    await connected()
+    for (let i = 0; i < 70; i++) server.sessions.open()
+    const resumed = await mcpClient(server.sessions, mailbox, 'claude-code', deps)
+    assert.equal((await resumed('pr_reviewers_wait', { host_key: hostKey })).length, 1)
+    group.stage = 'active'
+    registry.recordSeatOutcome(group.requiredSeats.get('codex')!, 'failed')
+    const answer = await wait
+    assert.match(answer.text, /pr_reviewers_wait.*wait_seconds: 1/)
+    assert.ok(!answer.text.includes(group.repository) && !answer.text.includes(hostKey))
+    const nextPath = pathOf(await resumed('pr_reviewers_wait'))
+    assert.notEqual(nextPath, path)
+    const held = post(port, nextPath)
+    await connected()
+    await server.close()
+    assert.equal((await held).dropped, true)
+  } finally { await server.close() }
+})
 
 test('over HTTP: the wake-up command waits until the seat is woken, and says what to do', async () => {
   const mailbox = new GuestMailbox(clock().timers)

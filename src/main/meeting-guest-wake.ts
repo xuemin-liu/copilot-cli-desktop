@@ -13,7 +13,7 @@ import type { GuestSeat, GuestWatchEnd } from './meeting-guests.js'
  */
 
 export const CODEX_THREAD_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-export const GUEST_WAKE_PATH = /^\/meeting-wake\/((?:start-)?[0-9a-f]{32})$/
+export const GUEST_WAKE_PATH = /^\/meeting-wake\/((?:(?:start|pr)-)?[0-9a-f]{32})$/
 const CODEX_QUEUE_TIMEOUT_MS = 30_000
 
 /** The client names in MCP `initialize`. */
@@ -52,6 +52,10 @@ export function guestWakeRequest(command: string, again = false, afterStart = fa
     : again ? 'Your wake-up command ended when it woke you, so start it again: keep one running. Start this'
       : 'Keep a wake-up running, once: start this'
   return `${ask} ${backgroundWakeCommand(command)} It uses no tokens, and exits only if you have a message and are not calling meeting_next; its exit wakes you even after your turn ended. When it exits, read what it printed and do that. If you cannot start it, go on without it.`
+}
+
+export function prWakeRequest(command: string): string {
+  return `While waiting for Desktop reviewers or a Retry, keep one PR wake-up running. Start this ${backgroundWakeCommand(command)} On exit, follow the printed instructions. If unavailable, keep calling pr_reviewers_wait.`
 }
 
 /** This command ends with the start's outcome. Established meetings have their own wake-up command. */

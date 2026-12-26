@@ -836,8 +836,8 @@ export function evaluateRevisionApprovals({
   const approvingItems = []
   for (const r of reviews) {
     if ((r.body ?? '').startsWith(marker)) continue
-    // A dismissed review approves nothing, whatever its body says.
-    if (r.state === 'DISMISSED') continue
+    // Draft and dismissed reviews approve nothing, whatever their body says.
+    if (r.state === 'DISMISSED' || r.state === 'PENDING') continue
     const unquotedBody = String(r.body ?? '')
       .split(/\r?\n/)
       .filter((line) => !line.trimStart().startsWith('>'))

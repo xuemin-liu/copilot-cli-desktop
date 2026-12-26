@@ -30,6 +30,12 @@ This workflow applies to **any remote Git repository and PR/MR host** (GitHub, s
 
 ## 3. Inspect, fix, validate, push, and reply
 
+For Desktop-managed PR rounds, only Desktop's `allSeatsSettledForRound === true` establishes that the active round has finished. Never infer settlement from PR searches, comments or approvals. Check `done` and the outcome for an ended run. Settlement alone never grants approval. Read all review summaries, inline threads and conversation comments on the host to verify verdicts and findings.
+
+In interactive Claude Code, start the wake-up command offered by Desktop with Bash (`run_in_background: true`). Keep one running while waiting, including while the user decides whether to Retry or Dismiss a failed seat. On wake, follow the printed instructions and call `pr_reviewers_wait({ wait_seconds: 1 })` for current status. Re-arm when offered. If unavailable, repeat bounded waits or use a timer that returns to `pr_reviewers_wait`. In WSL keep calling the Linux helper's bounded wait serially in the original turn.
+
+Run long builds and test suites in the background when available so you can answer the user. Check their output and exit status before proceeding.
+
 If there is no unaddressed reviewer feedback yet (and no current-head approval), record the observed comment watermarks, start your waiter if available, and wait for reviewer feedback. Otherwise:
 
 1. Read the PR's open/closed state, source branch, exact `head` and `base` SHAs, and **all** paginated reviews, inline comments/threads, and conversation comments in full.
@@ -56,7 +62,7 @@ Also stop if the PR merges or closes, the user cancels the loop, or an explicit 
 
 ## 5. Waiting between rounds
 
-When waiting for reviewer re-review after pushing or when no feedback has arrived yet:
+For standalone `fix-pr` without Desktop-managed reviewers, wait for new feedback as follows. In a managed round use section 3 for waiting and the snapshots below for reading feedback.
 - Use an async shell waiter so completion wakes this session without burning turns:
   - On GitHub, Gitee, Gitea/Forgejo, or GitLab when `$COPILOT_DESKTOP_PR_TOOLS/pr-poll.mjs` and `$COPILOT_DESKTOP_PR_STATE` are available:
     1. Capture a snapshot first (`node "$COPILOT_DESKTOP_PR_TOOLS/pr-poll.mjs" <pr> <state-file> --pr-url <url> --snapshot`).
