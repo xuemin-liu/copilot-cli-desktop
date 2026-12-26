@@ -255,13 +255,22 @@ export async function generateSessionTitle(cli: SessionCli, sessionId: string, l
   const worker = AbortSignal.any([signal, AbortSignal.timeout(COPILOT_MODEL_TIMEOUT_MS)])
   try {
     if (!await routeSupported(cli, launch, worker)) return fallback
-    const { messages, model } = context
-    if (!messages.some(m => m.role === 'user' && m.text.startsWith(goal))) {
-      let length = messages.reduce((n, m) => n + m.text.length, goal.length)
-      while (messages.length >= MAX_MESSAGES || length > MAX_CONTEXT) length -= messages.shift()!.text.length
-      messages.unshift({ role: 'user', text: goal })
+    // User excerpts have reserved slots. Recent replies supply context but
+    // cannot displace an earlier request or give a repeated request two votes.
+    const candidates = context.local.candidates ?? [goal]
+    const requests = candidates.map((text, i) => ({ role: 'user' as const, id: i + 1, text }))
+    const replies = context.messages.filter(message => message.role === 'assistant')
+    let remaining = MAX_CONTEXT - requests.reduce((sum, message) => sum + message.text.length, 0)
+    let start = replies.length
+    while (start > 0 && requests.length + replies.length - start < MAX_MESSAGES) {
+      remaining -= replies[start - 1]!.text.length
+      if (remaining < 0) break
+      start--
     }
-    const title = await generateModelSummary(cli, { model, messages }, launch, worker, TITLE_INSTRUCTION, modelSessionTitle)
+    const messages = [...requests, ...replies.slice(start)]
+    const title = await generateModelSummary(cli, { model: context.model, messages }, launch, worker, TITLE_INSTRUCTION,
+      raw => modelSessionTitle(raw, candidates))
+    signal.throwIfAborted()
     return title || fallback
   } catch {
     signal.throwIfAborted()

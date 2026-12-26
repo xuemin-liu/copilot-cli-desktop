@@ -179,12 +179,17 @@ handle, only input/output/resize events.
   browser its own Local Overrides folder and switch (the default is in
   Settings → Session browser).
   Choose **Rename from chat history** (the wand beside the session name)
-  to apply a title of up to three words. On this computer, Copilot and
-  Claude Code can send redacted excerpts of the initial request and recent
-  messages to the session's model. This can use quota. If the model is
-  unavailable or its title is invalid, Desktop picks words from the first
-  substantive request it finds. Codex, Antigravity and WSL always use this
-  local method. For WSL, the session must be running and only the name
+  to name the session in up to three words. Desktop looks for the main
+  task, including a concrete request that followed some initial exploration.
+  On this computer, Copilot and Claude Code can send redacted excerpts of
+  selected requests from across the chat and recent replies to the session's
+  model. The model scores possible names in one request, which can use quota.
+  Codex, Antigravity and WSL use a small offline ranking model and take words
+  from the selected request. Desktop also uses local extraction if the session
+  model or its answer is unavailable. Ranking can miss a change of direction,
+  especially in languages with few training examples. Antigravity reads only
+  the first and last available index chunks and history excerpts, so it may
+  miss requests in the middle. For WSL, the session must be running and only the name
   comes back from Linux. Remote sessions, side chats and reviewers don't
   have this button. If a recent command or name change is still being
   confirmed, wait two seconds and try the wand again.
