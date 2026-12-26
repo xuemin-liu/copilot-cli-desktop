@@ -78,7 +78,7 @@ test('worker launches pin literal paths across helpers and identify a broken ent
     const { client, child } = createFixture(profile, undefined, undefined, selection)
     const args = client.launchArgs()
     assert.deepEqual(args.slice(10, 14), ['worker-dir', paths[0], 'worker-dir', paths[1]])
-    assert.deepEqual(args.slice(-3), [profile, '/', '2'])
+    assert.deepEqual(args.slice(-4), [profile, '/', target.guid, '2'])
     const opening = client.open()
     await Promise.resolve()
     child.stdout.write(encodeFrame({ event: 'invalid-directory', index: 1 }))
@@ -473,6 +473,22 @@ test('a read that times out fails alone; its one late answer is dropped and a se
   answer(2, { entries: [] })
   await flush()
   assert.equal(client.closed, true)
+})
+
+test('slow turn reads fail alone while the final snapshot drains on the same Linux channel', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, answer, flush } = await connected(t)
+  const ending = client.call({ op: 'checkpoints', action: 'end', launch: 'launch' })
+  const reads = ['turns', 'turn-files', 'turn-diff'].map(channel =>
+    client.call({ op: 'git', sender: 7, channel, args: [client.profileId, 'repo'] }))
+  await flush()
+  t.mock.timers.tick(90_000)
+  for (const read of reads) await assert.rejects(read, WslReadTimeout)
+  assert.equal(client.closed, false)
+  for (const id of [3, 4, 5]) answer(id, {})
+  answer(2, 'ok')
+  assert.equal(await ending, 'ok')
+  assert.equal(client.closed, false)
 })
 
 test('a late WSL file proof is discarded without interrupting the workspace', async t => {

@@ -212,7 +212,7 @@ async function duringStart(client: WslClient, start: () => ReturnType<typeof spa
 export async function prepareWslSession(client: WslClient, request: WslSession, discovery: WslDiscoverySource, dimensions?: { cols: number; rows: number },
   meeting?: (session: PtySession) => WslRelayEndpoint, bundle?: { tools: string; explicitOnly: boolean },
   sessionTools?: (session: PtySession) => WslToolsEndpoint | undefined, checkSwitch?: ((cwd: string) => Promise<void>) | undefined, rule?: WslRuleLaunch,
-  observe?: (session: PtySession, client: WslClient, cli: WslSession['cli'], version: string) => () => void) {
+  observe?: (session: PtySession, client: WslClient, cli: WslSession['cli'], version: string, boundary?: number) => () => void) {
   const { cli } = request
   if (rule && (checkSwitch || request.id !== null)) throw new Error('A rule starts a new Linux session.')
   if (request.side && (rule || checkSwitch)) throw new Error('A side chat only opens its own conversation.')
@@ -253,7 +253,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
   const session: PtySession = new PtySession({
     file: launch.file, args: launch.args, cwd: launch.cwd, ...dimensions,
     sessionId: command.sessionId,
-    ...(observe ? { onProcessStarted: () => observe(session, client, cli, command.version) } : {}),
+    ...(observe ? { onProcessStarted: () => observe(session, client, cli, command.version, command.checkpointBoundary) } : {}),
     ...(command.sessionId === null && (cli === 'codex' || cli === 'antigravity')
       ? { sessionIdDiscovery: wslSessionDiscovery(discovery, cli, launchId) } : {}),
     screenCli: cli, processLabel: sessionCliLabel(cli) + ' in WSL', detectApprovals: cli === 'copilot',

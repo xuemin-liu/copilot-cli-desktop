@@ -70,27 +70,65 @@ function bundledClient(home: string, nvm: string, root: string): WslClient {
   return new LinuxClient('0123456789abcdef', { ...distro, root }, { toolSelection: new WslToolSelection([home, nvm]) })
 }
 
-test('fan-out checks the selected CLI directory again after Git reads HEAD', linux, async t => {
+test('turn checkpoints reject a broken selected Git and recheck its directory on retry', linux, async t => {
+  const { home, nvm, local, tool } = await fixture(t)
+  const root = join(home, 'project')
+  await mkdir(root)
+  await symlink(process.execPath, join(nvm, 'node'))
+  await tool(nvm, 'git', 'echo selected > "$HOME/probe"\nexit 1')
+  await tool(local, 'git', 'echo fallback > "$HOME/probe"\necho "git version 2.40.0"')
+  const client = bundledClient(home, nvm, root)
+  t.after(() => client.close())
+  const owner = await client.call({ op: 'checkpoints', action: 'identity' })
+  const open = () => client.call({ op: 'checkpoints', action: 'open', owner, scope: 'd'.repeat(64) })
+  await assert.rejects(open(), /Install Git/)
+  assert.equal(await readFile(join(home, 'probe'), 'utf8'), 'selected\n')
+  await rm(nvm, { recursive: true })
+  await assert.rejects(open(), (error: Error) => error.message.includes(nvm) && /missing.*reset/.test(error.message))
+  assert.equal(await readFile(join(home, 'probe'), 'utf8'), 'selected\n')
+})
+
+// Simulate an nvm upgrade between the worker's Git and CLI lookups.
+async function upgradeDuringGit(t: TestContext, trigger: 'worktree list' | 'HEAD^{commit}') {
   const git = await createGitFixture()
   if (!git) return t.skip('Git unavailable')
   t.after(() => git.cleanup())
   if (!git.git.supported) return t.skip('Git 2.30+ required')
+  const root = git.repo('project')
+  const head = git.plain(root, 'rev-parse', 'HEAD').trim()
+  git.plain(root, 'remote', 'add', 'origin', 'https://github.com/owner/repo.git')
   const { home, nvm, local, tool } = await fixture(t)
   await symlink(process.execPath, join(nvm, 'node'))
   await symlink(git.git.path, join(local, 'git'))
   await tool(nvm, 'copilot', 'echo 1.2.3')
   await tool(local, 'copilot', 'echo called > "$HOME/fallback"\nif [ "$1" = --version ]; then echo 1.0.0; else echo "--session-id --name"; fi')
-  // Simulate an nvm upgrade between the worker's Git and CLI lookups.
+  await tool(local, 'gh', 'exit 1')
   await tool(home, 'git', [
     'dir=${0%/*}',
-    'case "$*" in *"HEAD^{commit}"*) /bin/mv "$dir/.nvm" "$dir/removed" || exit 1 ;; esac',
+    'case "$*" in *"' + trigger + '"*) /bin/mv "$dir/.nvm" "$dir/removed" || exit 1 ;; esac',
     'exec "$dir/.local/bin/git" "$@"',
   ].join('\n'))
-  const client = bundledClient(home, nvm, git.repo('project'))
+  const client = bundledClient(home, nvm, root)
   t.after(() => client.close())
-  await assert.rejects(client.call({ op: 'fan-out-base', session: {
-    cli: 'copilot', id: null, title: null, preset: 'default', launch: DEFAULT_SESSION_LAUNCH_CONFIG, resumeMode: 'new',
-  } }), (error: Error) => error.message.includes(nvm) && /missing.*reset/.test(error.message))
+  const session = { cli: 'copilot', id: null, title: null, preset: 'default', launch: DEFAULT_SESSION_LAUNCH_CONFIG, resumeMode: 'new' } as const
+  return { client, home, head, nvm, session }
+}
+
+test('rule preflight never probes a fallback CLI when a tool directory disappears during Git checks', linux, async t => {
+  const setup = await upgradeDuringGit(t, 'worktree list')
+  if (!setup) return
+  const { client, home, head, session } = setup
+  const result = await client.call({ op: 'rule-preflight', head, branch: 'main', skills: { files: {}, explicitOnly: true }, session })
+  await assert.rejects(readFile(join(home, 'fallback')), { code: 'ENOENT' })
+  assert.deepEqual(result, { problem: 'tool-path' })
+})
+
+test('fan-out checks the selected CLI directory again after Git reads HEAD', linux, async t => {
+  const setup = await upgradeDuringGit(t, 'HEAD^{commit}')
+  if (!setup) return
+  const { client, home, nvm, session } = setup
+  await assert.rejects(client.call({ op: 'fan-out-base', session }),
+    (error: Error) => error.message.includes(nvm) && /missing.*reset/.test(error.message))
   await assert.rejects(readFile(join(home, 'fallback')), { code: 'ENOENT' })
 })
 

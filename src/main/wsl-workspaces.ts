@@ -1,7 +1,7 @@
 import { join } from 'node:path'
 import { GIT_SUBSCRIPTION_MISSING } from './git-types.js'
 import { checkDistribution, disconnectedWorkspace } from './wsl-process.js'
-import { PROFILE_GIT_STATES, validSessionWorktrees, type WslProfileCheck } from './wsl-protocol.js'
+import { PROFILE_GIT_STATES, validSessionWorktrees, wslTurnReads, type WslProfileCheck } from './wsl-protocol.js'
 import { GitTrustStore } from './git-trust.js'
 import type { WorkspaceProfile } from './types.js'
 import { WslClient, type WslGitHost } from './wsl-client.js'
@@ -32,6 +32,7 @@ export class WslWorkspaces {
 
   constructor(private readonly options: {
     gitHost: WslGitHost
+    readTurns?(client: WslClient, sender: number, channel: string, args: unknown[]): Promise<unknown>
     userData(): string
     profile(id: string): WorkspaceProfile | undefined
     notify(sender: number, profileId: string, event: 'changed' | 'progress' | 'disconnected', value: unknown): void
@@ -148,6 +149,14 @@ export class WslWorkspaces {
     return client
   }
 
+  /** A removed workspace still needs its distribution's tools to prune or clear snapshots. */
+  forCheckpointMaintenance(id: string, target: WslLocation): WslClient {
+    if (this.stopped) throw new Error('Desktop is closing.')
+    const client: WslClient = this.createClient(id, target, { disconnected: () => this.checks.delete(client) })
+    this.checks.add(client)
+    return client
+  }
+
   forProfile(id: string): WslClient {
     const target = this.options.profile(id)?.wsl
     if (!target || this.stopped) throw new Error('The WSL workspace is unavailable.')
@@ -241,9 +250,9 @@ export class WslWorkspaces {
       return client ? client.git(sender, channel, [id]) : (this.options.disconnected ?? disconnectedWorkspace)(target)
     }
     const client = this.existing(id)
+    if (client && wslTurnReads.has(channel) && this.options.readTurns) return this.options.readTurns(client, sender, channel, args)
     if (client) return client.git(sender, channel, args)
     if (channel === 'close' || channel === 'cancel') return Promise.resolve()
-    if (channel === 'turns') return Promise.resolve({ available: false, turns: [] })
     return Promise.reject(new Error(GIT_SUBSCRIPTION_MISSING))
   }
 

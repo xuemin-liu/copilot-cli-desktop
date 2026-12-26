@@ -146,7 +146,7 @@ export class PtySession extends EventEmitter {
   private screen?: TerminalActivity
   get screenActivity() { return this.screen?.activity ?? null }
   get codexVoiceFrame() { return this.screen?.codexVoiceFrame ?? null }
-  get currentScreenRows(): string[] | null { return this.screen?.currentRows() ?? null }
+  get currentScreenRows(): string[] | null { return (this.screen ?? this.composerScreen)?.currentRows() ?? null }
   get screenDiagnostic() {
     if (this.screen) return `activity=${this.screen.diagnostic}` as const
     if (this.composerScreen) return `composer=${this.composerScreen.diagnostic}` as const
@@ -155,8 +155,8 @@ export class PtySession extends EventEmitter {
 
   get idleCopilotPrompt() { return this.screen?.idleCopilotPrompt ?? null }
   get wslPasteComposer() { return this.screen?.wslPasteComposer ?? null }
-  get copilotApprovalVisible() { return this.screen?.copilotApprovalVisible === true }
-  get copilotQuestionStep() { return this.screen?.copilotQuestionStep ?? null }
+  get copilotApprovalVisible() { return (this.screen ?? this.composerScreen)?.copilotApprovalVisible === true }
+  get copilotQuestionStep() { return (this.screen ?? this.composerScreen)?.copilotQuestionStep ?? null }
   get copilotInputFrame() { return this.screen?.copilotInputFrame ?? null }
   get copilotApprovalOutsidePrompt(): boolean {
     const frame = this.copilotInputFrame

@@ -1947,17 +1947,17 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
 
           {/* Turns come from the app's own store, not from Git in the project, so they stay readable while the
               repository's settings wait for review: the reason a new turn has no snapshot is shown there. */}
-          {!wsl && repo.state === 'needs-review' && (
+          {repo.state === 'needs-review' && (
             <section className="git-turns-held" aria-label="Turns">
               <h3 className="git-section-title">Turns</h3>
-              <GitTurns key={JSON.stringify([profileId, repo.id])} profileId={profileId} repoId={repo.id} refreshKey={repo.generation} />
+              <GitTurns live={wsl} key={JSON.stringify([profileId, repo.id])} profileId={profileId} repoId={repo.id} refreshKey={repo.generation} />
             </section>
           )}
 
           {ready && (
             <>
               <div className="git-tabs" role="tablist" aria-label="Repository views">
-                {(['changes', 'turns', 'history', 'branches'] as const).filter(name => !wsl || name !== 'turns').map((viewTab, index, tabs) => (
+                {(['changes', 'turns', 'history', 'branches'] as const).map((viewTab, index, tabs) => (
                   <button key={viewTab} type="button" role="tab" aria-selected={tab === viewTab} tabIndex={tab === viewTab ? 0 : -1}
                     onClick={() => setTab(viewTab)} onKeyDown={event => {
                       let next: number
@@ -2161,7 +2161,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
               )}
 
               {/* The list is read again when the repository's files change: a turn that just ended shows up. */}
-              {!wsl && tab === 'turns' && <GitTurns key={JSON.stringify([profileId, repo.id])} profileId={profileId} repoId={repo.id} refreshKey={`${repo.generation}:${repo.contentStamp ?? ""}`} />}
+              {tab === 'turns' && <GitTurns live={wsl} key={JSON.stringify([profileId, repo.id])} profileId={profileId} repoId={repo.id} refreshKey={`${repo.generation}:${repo.contentStamp ?? ""}`} />}
 
               {tab === 'history' && <GitHistory key={JSON.stringify([profileId, repo.id, repo.headOid])}
                 {...(wsl ? { history, scope: JSON.stringify([selectionKey, stateKey, repo.headOid]) } : {})}

@@ -1,4 +1,6 @@
 // Bundled as a single ESM module, streamed into Linux Node. Nothing here may import Electron.
+import { LinuxCheckpoints } from './wsl-linux-checkpoints.js'
+import { checkpointOffset } from './wsl-checkpoint-log.js'
 import { linuxForge } from './wsl-forge.js'
 import { linuxWorkflowRead } from './wsl-workflow.js'
 import { observeConversation } from './wsl-workflow-observer.js'
@@ -48,12 +50,13 @@ import { encodeFrame, FrameReader, MAX_WSL_SESSION_WORKTREES, validSessionWorktr
 
 const profileId = process.argv[2]!
 const root = process.argv[3]!
-const directories = wslToolDirectories((process.env.PATH ?? '').split(':').slice(0, Number(process.argv[4] ?? 0)))
+const guid = process.argv[4]!
+const directories = wslToolDirectories((process.env.PATH ?? '').split(':').slice(0, Number(process.argv[5] ?? 0)))
 const configuredPath = directories.length > 0
 // A connected workspace can outlive an nvm installation. Check before resolving a CLI, including
 // before operations that mask errors or change state. Git checks at its own resolution point.
 const cliRequests: ReadonlySet<WslRequest['op']> = new Set([
-  'launch', 'side-fork', 'cli-version', 'clis', 'rule-preflight', 'quota', 'tier-catalog',
+  'launch', 'side-fork', 'cli-version', 'clis', 'quota', 'tier-catalog',
   'switch-read', 'switch-create', 'packs', 'change-pack', 'plugins', 'change-plugin',
 ])
 const picker = profileId === 'picker'
@@ -119,12 +122,12 @@ const trustStore: GitServiceOptions['trustStore'] = {
 }
 
 let hooks: string | undefined
-async function gitRuntime() {
+async function gitRuntime(signal?: AbortSignal) {
   if (configuredPath) await verifyLinuxToolDirectories(directories)
   const executable = await resolveLinuxGit(configuredPath)
   if (!executable) return null
   hooks ??= await mkdtemp(join(tmpdir(), 'copilot-desktop-hooks-'))
-  return { executable, runner: new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: hooks }) }
+  return { executable, runner: new GitRunner({ signal, gitPath: executable.path, gitVersion: executable.version, hooksDirectory: hooks }) }
 }
 // Preserve the originating request across GitService's per-repository write queue.
 interface PendingWrite {
@@ -165,6 +168,10 @@ function checkGitWrite(prompt?: object, signal = writeRequest.getStore()?.contro
 let sessionFolders: readonly string[] = []
 const sessionWorktree = sessionWorktreeCheck(root, () => sessionFolders)
 
+const checkpoints = new LinuxCheckpoints({
+  root, profile: profileId, guid, worktrees: () => sessionFolders, runtime: gitRuntime, trust: trustStore,
+})
+
 const git = new GitService({
   writeSignal: () => writeRequest.getStore()?.controller.signal,
   onWriteStart: () => {
@@ -198,6 +205,7 @@ const git = new GitService({
 const handlers = new Map<string, (event: never, ...args: unknown[]) => unknown>()
 registerGitIpc({
   ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
+  checkpoints: async () => checkpoints.store(),
   service: () => git, assertTrustedSender() {}, isMainWindowSender: () => true,
 })
 
@@ -326,6 +334,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
   if (picker && request.op === 'browse') return browse(request.path)
   if (picker && request.op === 'inspect-tools') return inspectLinuxTools(configuredPath)
   if (picker || request.op === 'browse') throw new Error('The WSL folder picker cannot access project tools.')
+  if (request.op === 'checkpoints') return checkpoints.request(request)
   if (request.op === 'pause') return git.setPaused(request.paused)
   if (request.op === 'session-worktrees') {
     // Set before anything is awaited: a Git request sent after this one must already see the list.
@@ -380,7 +389,11 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     if (channel === 'open') {
       if (realpathSync.native(root) !== root) throw new Error('The Linux workspace folder has changed.')
     } else if (channel !== 'close' && channel !== 'cancel') await verifyRoot()
-    return invoke()
+    const result = await invoke()
+    if (channel === 'turns' && typeof args[1] === 'string' && checkpoints.problem(git.repoRootFor(sender, profileId, args[1]))) {
+      return { ...result as object, warning: 'Linux turn capture was interrupted. Restart the affected session to resume capture.' }
+    }
+    return result
   }
   if (request.op === 'read' || request.op === 'file-worktree') {
     try { await verifyRoot() } catch { return request.op === 'read' ? { status: 'root-missing' } : [] }
@@ -475,6 +488,10 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
         const workflows = await installWslSkills(cli, request.skills).catch(() => undefined)
         if (workflows) command.workflows = workflows
       }
+      if (cli === 'copilot' && command.sessionId) {
+        try { command.checkpointBoundary = await checkpointOffset(copilotSessionRoot(process.env), command.sessionId) }
+        catch { /* A missing boundary must not block launching Copilot. */ }
+      }
       return command
     }
     case 'fan-out-base':
@@ -498,7 +515,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       const found = await readRuleWorktree(root, runtime.runner, trustStore, true)
       return { ...found, guide: await installedGuideHash(request.cli, request.skill ?? 'review-pr') }
     }
-    case 'rule-preflight': return rulePreflight(root, request, { trust: trustStore, git: async () => {
+    case 'rule-preflight': return rulePreflight(root, request, { directories, trust: trustStore, git: async () => {
       const runtime = await gitRuntime()
       return runtime && { supported: runtime.executable.supported, runner: runtime.runner }
     } })
@@ -551,6 +568,7 @@ async function stop(): Promise<void> {
   for (const done of checks.values()) done(false)
   await seat?.close().catch(() => {})
   await tier?.close().catch(()=>{})
+  await checkpoints.stop().catch(() => {})
   await git.dispose().catch(() => {})
   if (hooks) await rmdir(hooks).catch(() => {})
   process.exit()

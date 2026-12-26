@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readGithubPull, parseGithubPullUrl, githubRemoteRepository, type GithubApi } from './workflow-github.js'
+import { hasRuleReview, readGithubPull, parseGithubPullUrl, githubRemoteRepository, type GithubApi } from './workflow-github.js'
 const head='a'.repeat(40),base='b'.repeat(40)
 function fixture(overrides: Record<string,unknown> = {}): GithubApi {
   const pull={state:'open',head:{sha:head,ref:'feature',repo:{full_name:'owner/repo'}},base:{sha:base}}
@@ -11,6 +11,36 @@ function fixture(overrides: Record<string,unknown> = {}): GithubApi {
     return [[]]
   }
 }
+test('review completion requires the launch account, target, marker and a submitted result', async () => {
+  const date = '2026-11-02T12:01:00Z', token = 'desktop-review:' + 'a'.repeat(32), marker = '<!-- ' + token + ' -->'
+  const receipt = { repository:'owner/repo', number:1, viewer:9, marker:token, started:Date.parse(date) }
+  const review = { state:'COMMENTED', user:{id:9}, commit_id:head, submitted_at:date,
+    pull_request_url:'https://api.github.com/repos/Owner/Repo/pulls/1', body:'Review complete with findings\nIssue here.\n' + marker }
+  const neutral = { user:{id:9}, created_at:date, issue_url:'https://api.github.com/repos/owner/repo/issues/1',
+    body:'No findings. Reviewed ' + head + ' against ' + base + '. Static inspection only.\r\n' + marker }
+  const check = (reviews:unknown[], comments:unknown[], changed=false) => {
+    let reads = 0
+    return hasRuleReview(async (path, paged) => {
+      if (path === 'user') return { id: ++reads > 1 && changed ? 8 : 9 }
+      assert.equal(paged, true)
+      if (path === 'repos/owner/repo/pulls/1/reviews?per_page=100') return [[], reviews]
+      assert.equal(path, 'repos/owner/repo/issues/1/comments?per_page=100')
+      return [comments]
+    }, receipt, () => true)
+  }
+  assert.equal(await check([review], []), true)
+  assert.equal(await check([], [neutral]), true)
+  assert.equal(await check([review], [], true), false)
+  for (const change of [{user:{id:8}}, {body:marker}, {body:'other'}, {body:review.body+' quoted'}, {body:'Failed\n'+marker},
+    {pull_request_url:review.pull_request_url+'0'}, {submitted_at:'2026-01-01'}, {submitted_at:null}, {commit_id:null},
+    ...['PENDING','APPROVED','CHANGES_REQUESTED','DISMISSED'].map(state => ({state}))])
+    assert.equal(await check([{...review,...change}], []), false)
+  for (const change of [{body:'No findings\n'+marker}, {user:{id:8}}, {issue_url:'wrong'},
+    {body:'Failed: '+neutral.body}, {body:neutral.body.replace('Reviewed','Approved at')}])
+    assert.equal(await check([], [{...neutral,...change}]), false)
+  await assert.rejects(check(Array(1001).fill(review), []), /read limit/)
+})
+
 test('PR and remote identities cannot escape github.com or inject another API route', () => {
   assert.deepEqual(parseGithubPullUrl('https://github.com/owner/repo/pull/1#discussion'),{repository:'owner/repo',number:1})
   for(const value of ['https://evil.test/owner/repo/pull/1','https://github.com/owner/repo/pull/0','https://github.com/owner/repo/pull/1?token=secret','https://user:secret@github.com/owner/repo/pull/1']) assert.throws(()=>parseGithubPullUrl(value))

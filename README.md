@@ -32,7 +32,7 @@ handle, only input/output/resize events.
   - Desktop must be running with GitHub CLI signed in. Each session starts from the default branch's current commit on GitHub, fetched when needed, so your own checkout can be behind or have unsaved work. Its `origin` needs matching fetch and push destinations. Check **Preview history** for a blocked start or the session branch. Review changes to project settings by editing and saving the rule again.
   - **Require separate merge approval** is off for new delivery rules. The session may merge its PR after plan review, PR review and successful checks. Turn it on to have the session stop until you ask it to merge. Rules saved before this setting was added keep requiring approval until you uncheck it.
   - The session uses the same permission limits as project schedules. It can edit files, test, push a task branch and open a PR. Check **Needs you** for approval requests. Pausing prevents new launches and leaves existing delivery tabs open. Open **Limits** on a saved rule to change its daily starts (default three per UTC day, or choose Unlimited) and shared project concurrency (default two). Rules have no lifetime start limit.
-  - When the CLI returns to idle after working and GitHub confirms the issue is closed, Desktop frees the worker slot. The session stays open and still counts toward the [tab limit](docs/workflow-automations.md#limits).
+  - When the CLI returns to idle after working and GitHub confirms the issue is closed, Desktop frees the worker slot. If GitHub confirms completion and the CLI finished work after closure, Desktop can also [close the original tab](docs/workflow-automations.md#when-tabs-close) while keeping its history and worktree.
   - **Investigate** remains the default read-only action. Failed CI checks support investigation only.
 - **Automation → New pull request opened** starts one **review-pr** session for each new GitHub pull request by the authors you list, in a local or WSL project. It posts findings and never approves. That is an instruction to the CLI, so answer its permission prompts with care. See [Pull request reviews](docs/workflow-automations.md#pull-request-reviews).
 - **[Project schedules](docs/scheduled-prompts.md#project-schedules)** open a new Copilot, Claude Code, Codex or Antigravity session in a local project once, at intervals or daily. Use **Schedules** in the sidebar to pause, resume or delete schedules and check recent launches. Desktop must be running.
@@ -51,8 +51,8 @@ handle, only input/output/resize events.
 - **[Transfer a session](#transfer-a-session)** from the Sessions panel. Take editable conversation text
   from Copilot, Claude Code, Codex or Antigravity to a fresh session on another computer.
 - **Turn checkpoints** snapshot a Copilot session's Git project when you send a prompt and again when Copilot
-  finishes, so the changes of each turn can be told apart. Snapshots are kept in the app's data folder: nothing is
-  written to your repository. Ignored files, links, files over 25 MB and submodules are left out, and old
+  finishes, so the changes of each turn can be told apart. Desktop keeps snapshots outside the repository, in its
+  app data or the Linux home for WSL. Ignored untracked files, links, files over 25 MB and submodules are left out, and old
   snapshots are removed by themselves. The Git panel's **Turns** tab lists each prompt with the files changed
   during that turn and their diffs. Turn it off in Settings → Turn checkpoints, which also deletes the snapshots.
   See [Turns in the Git panel](docs/git-panel.md#turns).
@@ -1253,6 +1253,9 @@ in Windows projects use their own shell settings.
   in your home folder or a folder that contains it, and when your home folder path goes through a link. Untracked
   files on a Windows drive (`/mnt/c`) cannot be discarded. The folder picker notes these limits.
   The [Git panel](docs/git-panel.md) also syncs and publishes branches, switches and creates branches, and amends unpublished commits using Linux Git.
+- **[Git → Turns](docs/git-panel.md#turns)** shows each captured Copilot prompt, the files that changed and their
+  diffs for the selected repository or linked worktree. Snapshots require Linux Git 2.32 or later and are kept
+  under `~/.copilot-desktop-checkpoints` in that distribution. Disabling Turn checkpoints deletes the snapshots.
 - **Skills** offers all nine [bundled skills](#bundled-skills-picker). Desktop installs them in the Linux CLI’s user skills
   directory when a session starts. The matching PR tools and state live under `.copilot-desktop-workflows` in
   the CLI home. Keep that home in native Linux storage. Desktop preserves edited and independently installed
@@ -1344,7 +1347,7 @@ in Windows projects use their own shell settings.
   Removing text from the prompt does not remove a copy. Copies are temporary and normally go away when
   the session exits, restarts or loses its attachment connection. Reattach files after resuming.
   A forced shutdown can leave copies behind. Remove only folders you know are no longer in use.
-- **Desktop integrations** still unavailable include turn checkpoints and usage tracking.
+- See [usage tracking in WSL](docs/usage-ledger.md#windows-subsystem-for-linux) for supported sessions.
 
 ### Update skills and plugins in WSL
 
