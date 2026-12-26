@@ -765,7 +765,8 @@ if (!process.versions.electron) {
         assert.ok(await ui(`${select(header + ' ' + name)}?.getClientRects().length`), name)
       }
       assert.equal(await ui(`${select(header)}.querySelectorAll('.session-keep-going-toggle').length`), 1)
-      assert.equal(await ui(`${select(header)}.querySelectorAll('.session-desktop-toggle, .session-fork').length`), 0)
+      assert.equal(await ui(`${select(header)}.querySelectorAll('.session-desktop-toggle').length`), 0)
+      assert.equal(await ui(`${select(header)}.querySelectorAll('.session-fork').length`), 1)
       const enabled = (await ipc('getState')).tabs.find(t => t.id === tab.id)?.wslChat?.target
       assert.equal(await ui(`${select(header)}.querySelectorAll('.session-chat-toggle').length`), enabled ? 1 : 0)
     }

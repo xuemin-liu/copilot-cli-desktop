@@ -24,6 +24,8 @@ const forked = session('claude', { side: { forkFrom: SOURCE } })
 
 const accepted: Record<string, Case> = {
   copilot: { session: session('copilot'), program: '/usr/bin/copilot', args: COPILOT },
+  'copilot with every option': { session: session('copilot'), program: '/usr/bin/copilot',
+    args: [...COPILOT, '--context', 'long_context', '--max-ai-credits', '10', '--screen-reader'] },
   'copilot through gh': { session: session('copilot'), program: '/usr/bin/gh', args: ['copilot', '--', ...COPILOT] },
   'claude fork': { session: forked, program: '/usr/bin/claude', args: [...CLAUDE, '--resume', SOURCE, '--fork-session', '--session-id', ID] },
   'claude resume': { session: forked, program: '/usr/bin/claude', args: ['--model', 'opus', '--effort', 'high', ...CLAUDE, '--resume', ID] },
@@ -39,8 +41,12 @@ test('Desktop accepts only the exact restricted command of each side chat CLI', 
     assert.doesNotThrow(() => check(one), name)
     assert.throws(() => check(one, SOURCE), REFUSED, name + ' reporting another conversation')
     assert.throws(() => check({ ...one, session: { ...one.session, side: undefined } as unknown as WslSession }), REFUSED, name + ' without side')
-    // Every extra or repeated word is refused, wherever it stands.
+    // Every extra or repeated word is refused, wherever it stands. So is a repeated option with its value.
     for (let at = 0; at <= one.args.length; at++) {
+      for (let from = 0; from < one.args.length; from++) for (const length of [1, 2, 3]) {
+        const again = one.args.slice(from, from + length)
+        assert.throws(() => check({ ...one, args: [...one.args.slice(0, at), ...again, ...one.args.slice(at)] }), REFUSED, `${name}: ${again.join(' ')} again at ${at}`)
+      }
       for (const extra of ['--allow-all-tools', '--yolo', '--dangerously-skip-permissions', '--continue', '--', 'do this', '--mode=autopilot', '']) {
         const args = [...one.args.slice(0, at), extra, ...one.args.slice(at)]
         // `gh copilot -- --` aside, nothing may be inserted.
@@ -61,6 +67,7 @@ test('a side chat command that lost any restriction, or opens another conversati
       ['the source', COPILOT.map(a => a.startsWith('--resume') ? '--resume=' + SOURCE : a)],
       ['another folder', COPILOT.map(a => a === ROOT ? '/home/u/repo' : a)],
       ['gh words without gh', ['copilot', '--', ...COPILOT]],
+      ['two different limits', [...COPILOT, '--max-ai-credits', '10', '--max-ai-credits', '99', '--screen-reader']],
     ],
     'copilot through gh': [['another gh command', ['api', '--', ...COPILOT]], ['no gh words', COPILOT]],
     'claude fork': [

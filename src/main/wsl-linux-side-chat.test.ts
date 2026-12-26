@@ -206,6 +206,17 @@ test('a Linux Claude Code side chat forks a verified source as it starts and nev
   await assert.rejects(linuxSideSession(cwd, request), /ran in this tab's Linux folder/)
   await rm(path(id))
   await assert.rejects(linuxSideSession(cwd, request), /source is no longer stored/)
+  // A file of the right name that is a sub-agent's log, another conversation's, or one of two, on either side.
+  const twin = join(claudeConfigRoot(), 'projects', 'other', id + '.jsonl')
+  const record = { sessionId: id, cwd }
+  for (const [file, text] of [[path(id), { ...record, isSidechain: true }], [path(id), { ...record, sessionId: randomUUID() }], [twin, record]] as const) {
+    await save(id)
+    await write(file, JSON.stringify(text) + '\n')
+    await assert.rejects(linuxSideFork(cwd, fork('claude', id, { own: true }), never), /ran in this tab's Linux folder/)
+    await assert.rejects(linuxSideSession(cwd, side('claude', id)), /ran in this tab's Linux folder/)
+    await assert.rejects(linuxSideSession(cwd, request), /ran in this tab's Linux folder/)
+  }
+  await rm(twin)
   await save(id)
   await cli('claude', { help: '--resume --fork-session --session-id --strict-mcp-config' })
   await assert.rejects(linuxSideFork(cwd, fork('claude', id), never), /--tools|Update Claude/)

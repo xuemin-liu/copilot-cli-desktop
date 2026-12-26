@@ -51,7 +51,7 @@ async function assertCopilotFolder(id: string, cwd: string, canReturn: boolean |
 async function storedHere(cli: SideChatOtherCli, id: string, cwd: string, role: string): Promise<string | null> {
   // Codex writes its own IDs, always in lower case.
   for (const spelling of cli === 'codex' ? [id.toLowerCase()] : spellings(id)) {
-    const folder = cli === 'claude' ? await claudeSessionCwd(spelling) : await codexSessionCwd(spelling, process.env, true)
+    const folder = cli === 'claude' ? await claudeSessionCwd(spelling, process.env, true) : await codexSessionCwd(spelling, process.env, true)
     if (folder === undefined) continue
     if (folder !== cwd) throw new Error(`Could not verify that ${role} ${id} ran in this tab's Linux folder.`)
     return spelling

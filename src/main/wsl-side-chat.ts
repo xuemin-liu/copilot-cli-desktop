@@ -39,13 +39,15 @@ function copilot(args: Args, program: string, id: string, root: string): boolean
   // Copilot run through GitHub CLI: `gh copilot -- …`. Only then do these two words come first.
   if (/\/gh$/.test(program) && !args.take('copilot', '--')) return false
   const seen = new Set<string>()
-  const once = (name: string, found: boolean): boolean => found && !seen.has(name) && !!seen.add(name)
+  // An option already seen is not read again, so a repeated one is left over and refuses the command.
+  const once = (name: string, read: () => boolean): boolean => !seen.has(name) && read() && !!seen.add(name)
   while (!args.done) {
-    if (once('mouse', args.take('--mouse=on')) || once('resume', args.take('--resume=' + id)) || once('folder', args.take('-C', root))
-      || once('tools', args.take(COPILOT_TOOLS)) || once('mode', args.take('--mode=interactive'))
-      || once('remote', args.take('--no-remote')) || once('export', args.take('--no-remote-export'))
-      || once('context', args.take('--context', 'long_context')) || once('credits', args.takeValue('--max-ai-credits', value => /^[1-9]\d{0,5}$/.test(value)))
-      || once('reader', args.take('--screen-reader'))) continue
+    if (once('mouse', () => args.take('--mouse=on')) || once('resume', () => args.take('--resume=' + id)) || once('folder', () => args.take('-C', root))
+      || once('tools', () => args.take(COPILOT_TOOLS)) || once('mode', () => args.take('--mode=interactive'))
+      || once('remote', () => args.take('--no-remote')) || once('export', () => args.take('--no-remote-export'))
+      || once('context', () => args.take('--context', 'long_context'))
+      || once('credits', () => args.takeValue('--max-ai-credits', value => /^[1-9]\d{0,5}$/.test(value)))
+      || once('reader', () => args.take('--screen-reader'))) continue
     return false
   }
   return seen.has('resume') && seen.has('tools') && seen.has('mode')
@@ -55,9 +57,11 @@ function codex(args: Args, id: string): boolean {
   args.takeValue('--model', model)
   args.takeValue('--config', value => otherCliReasoningEfforts('codex').some(level => value === `model_reasoning_effort="${level}"`))
   if (!args.take(...CODEX_SIDE_CHAT_ARGS, ...codexBuiltInMcpOffArgs())) return false
+  const servers = new Set<string>(CODEX_BUILT_IN_MCP_SERVERS)
   while (args.take('-c')) {
     const server = args.takeMatch(/^mcp_servers\.([A-Za-z0-9_-]{1,128})\.enabled=false$/)
-    if (!server || CODEX_BUILT_IN_MCP_SERVERS.includes(server)) return false
+    if (!server || servers.has(server)) return false
+    servers.add(server)
   }
   args.take('--no-alt-screen')
   return args.take('resume', id)
