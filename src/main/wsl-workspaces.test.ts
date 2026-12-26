@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -12,6 +12,7 @@ import type { WorkspaceProfile } from './types.js'
 import { WslClient } from './wsl-client.js'
 import type { WslLocation } from './wsl-location.js'
 import { encodeFrame, FrameReader, MAX_WSL_SESSION_WORKTREES, validSessionWorktrees, type WslRequest } from './wsl-protocol.js'
+import { WslCheckpoints } from './wsl-checkpoints.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
 
 const distro = { name: 'Rocky10', guid: '11111111-2222-3333-4444-555555555555' }
@@ -78,6 +79,80 @@ test('storage requests are rejected even before a WSL client exists and never wa
   assert.equal(clients.length, 0)
   assert.equal(workers.length, 0)
   wsl.dispose()
+})
+
+test('Linux turn scopes survive removed profiles and offline deletion retries without exposing the previous generation', async t => {
+  const data = mkdtempSync(join(tmpdir(), 'wsl-turns-'))
+  t.after(() => rmSync(data, { force: true, recursive: true }))
+  let fail = true
+  let enabled = true
+  const owner = 'a'.repeat(64)
+  const actions: string[] = []
+  const { wsl } = workspaces(request => {
+    if (request.op === 'git') return { repos: [], turns: [] }
+    if (request.op !== 'checkpoints') return null
+    actions.push(request.action)
+    if (request.action === 'identity') return owner
+    if (request.action === 'clear' && fail) return 'unconfirmed'
+    return 'ok'
+  })
+  t.after(() => wsl.dispose())
+  const registry = () => JSON.parse(readFileSync(join(data, 'wsl-checkpoints.json'), 'utf8'))
+  const options = {
+    userData: () => data, enabled: () => enabled, error: assert.fail, workspaces: wsl,
+    installed: async () => [distro], running: async () => false,
+    temporary: () => wsl.forProfile(profileId),
+  }
+  const turns = new WslCheckpoints(options)
+  const client = wsl.forProfile(profileId)
+  await client.git(7, 'open', [profileId])
+  const read = () => turns.read(client, 7, 'turns', [profileId, 'repo-1'])
+  await assert.rejects(turns.read(client, 8, 'turns', [profileId, 'repo-1']), { message: GIT_SUBSCRIPTION_MISSING })
+  const stale = read()
+  const another = client.git(7, 'open', [profileId])
+  await assert.rejects(stale, { message: GIT_SUBSCRIPTION_MISSING })
+  await another
+  assert.deepEqual(actions, [])
+  await read()
+  const scope = registry()[0].scope
+  await turns.prune()
+  assert.deepEqual(actions, ['identity', 'open'], 'passive prune did not wake a stopped distribution')
+  enabled = false
+  await assert.rejects(turns.clear(), /maintained/)
+  assert.equal(registry()[0].pending, true)
+  assert.deepEqual(await read(), { available: false, turns: [] })
+  wsl.remove(profileId)
+  enabled = true
+  const next = new WslCheckpoints(options)
+  const reconnect = wsl.forProfile(profileId)
+  await reconnect.git(8, 'open', [profileId])
+  await assert.rejects(next.read(reconnect, 8, 'turns', [profileId, 'repo-1']), /confirmed/)
+  fail = false
+  await next.read(reconnect, 8, 'turns', [profileId, 'repo-1'])
+  assert.deepEqual(actions, ['identity', 'open', 'clear', 'clear', 'clear', 'identity', 'open'])
+  assert.notEqual(registry()[0].scope, scope)
+  wsl.remove(profileId)
+  await next.clear()
+  assert.equal(actions.at(-1), 'clear', 'explicit deletion covered an inactive workspace')
+  assert.deepEqual(registry(), [])
+})
+
+test('a replaced distribution cannot inherit turn snapshots or receive cleanup meant for its old registration', async t => {
+  const data = mkdtempSync(join(tmpdir(), 'wsl-turns-'))
+  t.after(() => rmSync(data, { force: true, recursive: true }))
+  const { wsl, workers } = workspaces(request => request.op === 'checkpoints' ? request.action === 'identity' ? 'a'.repeat(64) : 'ok' : { repos: [] })
+  t.after(() => wsl.dispose())
+  const turns = new WslCheckpoints({
+    userData: () => data, enabled: () => true, error: assert.fail, workspaces: wsl,
+    installed: async () => [{ ...distro, guid: other.guid }], temporary: () => assert.fail('unexpected worker'),
+  })
+  const client = wsl.forProfile(profileId)
+  await client.git(7, 'open', [profileId])
+  await turns.read(client, 7, 'turns', [profileId, 'repo-1'])
+  wsl.remove(profileId)
+  await turns.clear()
+  assert.equal(workers.length, 1)
+  assert.deepEqual(JSON.parse(readFileSync(join(data, 'wsl-checkpoints.json'), 'utf8')), [])
 })
 
 test('a migration verifies the registration on a dedicated one-shot worker and never reuses a workspace client', async () => {
@@ -160,7 +235,7 @@ test('after the connection drops, Git requests ask the panel to reopen and never
   assert.equal(workers.length, 1)
   workers[0]!.exit()
   await flush()
-  for (const channel of ['rescan', 'stage']) {
+  for (const channel of ['rescan', 'stage', 'turns', 'turn-files', 'turn-diff']) {
     await assert.rejects(wsl.git(profileId, 7, channel, [profileId, 'repo-1', ['file']])!,
       (error: Error) => error.message === GIT_SUBSCRIPTION_MISSING)
   }

@@ -51,8 +51,8 @@ handle, only input/output/resize events.
 - **[Transfer a session](#transfer-a-session)** from the Sessions panel. Take editable conversation text
   from Copilot, Claude Code, Codex or Antigravity to a fresh session on another computer.
 - **Turn checkpoints** snapshot a Copilot session's Git project when you send a prompt and again when Copilot
-  finishes, so the changes of each turn can be told apart. Snapshots are kept in the app's data folder: nothing is
-  written to your repository. Ignored files, links, files over 25 MB and submodules are left out, and old
+  finishes, so the changes of each turn can be told apart. Desktop keeps snapshots outside the repository, in its
+  app data or the Linux home for WSL. Ignored untracked files, links, files over 25 MB and submodules are left out, and old
   snapshots are removed by themselves. The Git panel's **Turns** tab lists each prompt with the files changed
   during that turn and their diffs. Turn it off in Settings → Turn checkpoints, which also deletes the snapshots.
   See [Turns in the Git panel](docs/git-panel.md#turns).
@@ -1240,6 +1240,9 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   in your home folder or a folder that contains it, and when your home folder path goes through a link. Untracked
   files on a Windows drive (`/mnt/c`) cannot be discarded. The folder picker notes these limits.
   The [Git panel](docs/git-panel.md) also syncs and publishes branches, switches and creates branches, and amends unpublished commits using Linux Git.
+- **[Git → Turns](docs/git-panel.md#turns)** shows each captured Copilot prompt, the files that changed and their
+  diffs for the selected repository or linked worktree. Snapshots require Linux Git 2.32 or later and are kept
+  under `~/.copilot-desktop-checkpoints` in that distribution. Disabling Turn checkpoints deletes the snapshots.
 - **Skills** offers all nine [bundled skills](#bundled-skills-picker). Desktop installs them in the Linux CLI’s user skills
   directory when a session starts. The matching PR tools and state live under `.copilot-desktop-workflows` in
   the CLI home. Keep that home in native Linux storage. Desktop preserves edited and independently installed
@@ -1331,7 +1334,7 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   Removing text from the prompt does not remove a copy. Copies are temporary and normally go away when
   the session exits, restarts or loses its attachment connection. Reattach files after resuming.
   A forced shutdown can leave copies behind. Remove only folders you know are no longer in use.
-- **Desktop integrations** still unavailable include turn checkpoints and usage tracking.
+- See [usage tracking in WSL](docs/usage-ledger.md#windows-subsystem-for-linux) for supported sessions.
 
 ### Update skills and plugins in WSL
 

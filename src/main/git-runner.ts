@@ -101,6 +101,8 @@ async function resolvePosixGit(env: NodeJS.ProcessEnv, platform: NodeJS.Platform
 }
 
 export interface GitRunnerOptions {
+  /** Lifetime of the owning service, including its background work. */
+  signal?: AbortSignal | undefined
   gitPath: string
   gitVersion: Pick<GitVersion, 'major' | 'minor'>
   /** An empty directory. Reads point `core.hooksPath` here so no repository hook can run. */
@@ -160,6 +162,8 @@ export class GitRunner {
   }
 
   async run(options: GitRunOptions): Promise<GitRunResult> {
+    const lifetime = this.options.signal
+    if (lifetime) options = { ...options, signal: options.signal ? AbortSignal.any([options.signal, lifetime]) : lifetime }
     const kind = options.kind ?? 'read'
     if (!hostPath.isAbsolute(options.cwd) || !isLocalFilesystemPath(options.cwd)) throw new Error('git must run in a local, absolute folder')
     assertGitArgument(options.cwd, 'working folder')

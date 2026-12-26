@@ -322,6 +322,12 @@ test('a snapshot can be discarded until its last file has been read, and nothing
   const taken = await store.capture(repo, 's', turn, 'after', { skip: () => { asked.push(listed); return listed === 2 } })
   assert.equal(taken, null)
   assert.deepEqual(asked, [1, 2], 'asked before the capture and again after the files were read')
+  let cancelled = false
+  const validated = await store.capture(repo, 's', turn, 'after', {
+    skip: () => cancelled,
+    validate: async () => { cancelled = true; return 'The session changed while shutting down' },
+  })
+  assert.equal(validated, null, 'cancellation during validation takes precedence over a refusal')
   const [record] = (await store.turns(repo)).s!
   assert.equal(record!.after, null)
   assert.equal(record!.state, 'open')
