@@ -69,7 +69,7 @@ test('release workflows build on GitHub, attest their files and always create a 
   }
 })
 
-type ReleaseStep = { uses?: string; with?: Record<string, unknown> }
+type ReleaseStep = { uses?: string; if?: string; with?: Record<string, unknown> }
 type ReleaseJobs = Record<string, { steps?: ReleaseStep[] }>
 
 async function releaseJobs(file: string): Promise<ReleaseJobs> {
@@ -102,6 +102,8 @@ function assertWindowsHandoff(jobs: ReleaseJobs) {
     actionName(step) === 'actions/download-artifact' &&
     step.with?.name === 'windows-release' && step.with.path === 'release')
   assert.ok(download >= 0, 'publish must download windows-release into release')
+  assert.equal(steps[download]?.if, "steps.windows.outputs.skip != 'true'",
+    'publish must skip the download only when the draft has all Windows files')
   for (const consumer of ['actions/attest', 'softprops/action-gh-release']) {
     assert.ok(steps.findIndex(step => actionName(step) === consumer) > download,
       `publish must download windows-release before ${consumer}`)
@@ -140,8 +142,13 @@ test('Windows publish downloads the staged archive before using it', async () =>
   download.with.path = 'elsewhere'
   assert.throws(() => assertWindowsHandoff(jobs), /into release/)
   download.with.path = 'release'
-  jobs.publish = { steps: [...steps.filter(step => step !== download), download] }
-  assert.throws(() => assertWindowsHandoff(jobs), /before actions\/attest/)
+  const late = [...steps.filter(step => step !== download), download]
+  assert.throws(() => assertWindowsHandoff({ ...jobs, publish: { steps: late } }), /before actions\/attest/)
+
+  download.if = "steps.windows.outputs.skip == 'true'"
+  assert.throws(() => assertWindowsHandoff(jobs), /skip the download/)
+  delete download.if
+  assert.throws(() => assertWindowsHandoff(jobs), /skip the download/)
 })
 
 test('main tagging waits for all CI platforms and only runs on opted-in main pushes', async () => {
