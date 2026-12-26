@@ -1,3 +1,4 @@
+import { PrReviewWake } from './pr-review-wake.js'
 import { evidenceTarget } from './pr-test-evidence.js'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { plainFs } from './plain-fs.js'
@@ -594,6 +595,7 @@ ${verification}
 3. **Post all reviews, inline findings, thread replies, and approvals directly onto the PR on its remote host** — never do a local-only review or leave findings only in terminal output:
    - Diff \`git diff ${options.base}...${options.head}\`, inspect modified files and callers, and follow the \`review-pr\` validation policy when eligible, using Prior Round Context to verify earlier coverage and evidence of unrelated failures (on Windows use \`npm.cmd\`, not \`npm\`; if dependencies are missing in this isolated worktree, either run a lockfile-pinned offline-preferred install inside this worktree without modifying tracked files or disclose which checks could not run — never junction or modify the main checkout's \`node_modules\`). Write any temporary request payload files in the system temp folder (\`$env:TEMP\` / \`/tmp\`), verify the post landed on the PR host, and remove temporary files so \`git status --porcelain=v1 --untracked-files=normal\` stays empty.
    - Label every actionable finding **Blocking**, **Non-blocking**, or **Nit**, and include your reviewer tag \`${tag}\` on its own unquoted line in your review summary and any individually posted comments. Use only this seat's tag.
+   - On GitHub put the final verdict (findings or approval) in one submitted review summary. Use COMMENT for a shared account. Inline details may supplement it. Register the review ID with --kind-type review.
    - Complete the assessment before publishing findings. In the grouped review body or after all inline findings, post a summary starting with \`Review complete with findings\`, then \`${tag}\`, \`Reviewed head: ${options.head}\` and \`Reviewed base: ${options.base}\` on separate unquoted lines. Include labeled findings, checks and gaps. Use the summary ID for the findings receipt.
    - Never start any comment or reply with \`${markerTrimmed}\` (reserved for the PR author's fix replies). Never edit the reviewed checkout, commit, push, or merge.
    - When zero findings remain and the approval requirements are met, post an explicit approval on the PR whose unquoted body starts with \`Approved at ${options.head}\`, includes \`Reviewed base: ${options.base}\`, and includes \`${tag}\` plus the validation checks you ran and any limits.${approveHelperHint}${receiptHint}
@@ -854,6 +856,27 @@ export const MAX_RETAINED_ENDED_GROUPS = 8
 
 export class TempReviewerRegistry {
   private readonly groups = new Map<string, TempReviewerGroup>()
+  private readonly wakes = new WeakMap<TempReviewerGroup, PrReviewWake>()
+
+  offerWake(id: string, round: number): PrReviewWake | null {
+    const group = this.groups.get(id)
+    if (!group || group.round !== round || group.stage === 'ended') return null
+    const previous = this.wakes.get(group)
+    previous?.check()
+    if (previous && !previous.ready) return previous
+    const wake = new PrReviewWake(this, group)
+    if (!wake.needed) return null
+    this.wakes.set(group, wake)
+    return wake
+  }
+
+  lookupWake(key: string): PrReviewWake | null {
+    for (const group of this.groups.values()) {
+      const wake = this.wakes.get(group)
+      if (wake?.key === key) return wake
+    }
+    return null
+  }
   private readonly turns = new WeakMap<object, TempReviewerGroup>()
   private readonly launches = new WeakMap<object, { key: symbol; conversation: string | null }>()
 
@@ -1497,6 +1520,7 @@ export class TempReviewerRegistry {
   }
 
   wakeAll(): void {
+    for (const group of this.groups.values()) this.wakes.get(group)?.check()
     for (const waiter of [...this.waiters]) waiter.resolve()
   }
 }

@@ -1170,8 +1170,8 @@ export function hasAffirmativeFindingLabel(body: string): boolean {
 
 export function isItemExplicitApproval(item: ForgeEvidenceItem, head: string, base: string, baseMovedInGroup: boolean): boolean {
   if (!SHA_RE.test(head) || !SHA_RE.test(base)) return false
-  // A dismissed review approves nothing, whatever its body says.
-  if (item.kind === 'review' && item.state === 'DISMISSED') return false
+  // Draft and dismissed reviews approve nothing, whatever their body says.
+  if (item.kind === 'review' && (item.state === 'DISMISSED' || item.state === 'PENDING')) return false
   const raw = item.body.trim()
   const unquotedLines = raw
     .split(/\r?\n/)
@@ -1267,6 +1267,7 @@ export function verifySeatOutcomeFromSnapshot(options: {
     const key = keyOf(item)
     if (claimedEvidenceKeys.has(key)) return false
     if (!isExpectedAccount(item)) return false
+    if (item.kind === 'review' && item.state === 'PENDING') return false
     if (item.kind === 'review' && item.state === 'COMMENTED' && item.body.trim() === '') return false
     if (item.commitId !== null && item.commitId !== head.toLowerCase()) return false
     if (item.createdAtMs !== null && item.createdAtMs + 5_000 < roundStartedAtMs) return false

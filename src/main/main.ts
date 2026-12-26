@@ -4857,7 +4857,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
     // A launch whoever is taking the seat over has cancelled: what its tab does now is no verdict on the seat.
     if (tempSeat && tempSeat.group.stage !== 'ended' && !tempSeatLaunchCancelled(tempSeat.seat)) {
       if (status === 'approval-needed') { tempSeat.seat.needsAttention = true; tempReviewers.wakeAll() }
-      else if (status === 'running') { tempSeat.seat.needsAttention = false }
+      else if (status === 'running' && tempSeat.seat.needsAttention) { tempSeat.seat.needsAttention = false; tempReviewers.wakeAll() }
       else if (status === 'crashed' || status === 'completed') settleEndedTempSeat(tempSeat, status, pidBeforeStatus ?? session.processId, session.lastSessionId)
     }
     if (managedTabs.get(id)?.session === session && (status === 'completed' || status === 'crashed')) {
@@ -9357,6 +9357,8 @@ const guestDeps: GuestDeps = {
     if (!(await stat(folder).then((info) => info.isDirectory(), () => false))) return `${folder} is not a folder.`
     return null
   },
+  prWakeOffer: (id, round) => tempReviewers.offerWake(id, round),
+  prWakeLookup: (key) => tempReviewers.lookupWake(key),
   prReviewersStart: (options) => startTempReviewersMcp(options),
   prReviewersWait: (hostKey, desktopTag, waitSeconds, signal) => waitMcpTempReviewers(hostKey, desktopTag, waitSeconds, signal),
   prReviewersRound: (hostKey, desktopTag, options) => roundMcpTempReviewers(hostKey, desktopTag, options),
@@ -9983,6 +9985,7 @@ async function writeTempReviewerBrief(group: TempReviewerGroup, seat: TempReview
     port,
     seatToken,
     attempt: verification.id,
+    approvalMarker: randomBytes(16).toString('hex'),
     verificationMode: group.verificationMode,
     groupId: group.id,
     seatId: seat.id,
@@ -12382,7 +12385,7 @@ async function advanceGroupTempReviewers(
                   : ''
                 const sent = sendSessionTask(
                   seat.tabId,
-                  `Round ${targetRound} is ready on ${group.prUrl ?? `${group.repository} ${group.prLabel}`} at head ${revisions.head} (base ${revisions.base}). Re-read the updated reviewer brief at ${join(area.helper, 'reviewer-brief.md')} first. Follow its ${PR_VERIFICATION_LABELS[group.verificationMode]} Review, progress and receipt instructions. Inspect the delta and 🤖 replies on the PR. Post your updated review or eligible approval starting with "Approved at ${revisions.head}" (with "Reviewed base: ${revisions.base}") and including "${seat.tag}" on its own line directly on the PR.${deferralNote}`,
+                  `Round ${targetRound} is ready on ${group.prUrl ?? `${group.repository} ${group.prLabel}`} at head ${revisions.head} (base ${revisions.base}). Re-read the updated reviewer brief at ${join(area.helper, 'reviewer-brief.md')} first. Follow its ${PR_VERIFICATION_LABELS[group.verificationMode]} Review, progress and receipt instructions. Inspect the delta and 🤖 replies on the PR. Post your updated review or eligible approval starting with "Approved at ${revisions.head}" (with "Reviewed base: ${revisions.base}") and including "${seat.tag}" on its own line directly on the PR. On GitHub put the final verdict in a submitted review summary as specified in the brief.${deferralNote}`,
                   false,
                 )
                 return sent.result === 'sent' ? 'done' : 'relaunch'

@@ -57,6 +57,12 @@ Apply the validation policy in every author and hidden reviewer round. Run only 
 
 Run required local typecheck and build checks. Failures in required local checks, related failures and failures whose relevance is uncertain block the commit. Confirm unrelated pre-existing test failures with evidence, such as the same failure on the base revision. Record the failing check, command, base SHA and evidence in the PR description or a `🤖 ` author comment. Avoid repeated investigation unless the failure, affected code or evidence changes. Include this record and any broader-run justification in each round summary (including base-movement summaries when still applicable), so fresh reviewer sessions can verify and reuse the evidence.
 
+For Desktop-managed PR rounds, only Desktop's `allSeatsSettledForRound === true` establishes that the active round has finished. Never infer settlement from PR searches, comments or approvals. Check `done` and the outcome for an ended run. Settlement alone never grants approval. Read all review summaries, inline threads and conversation comments on the host to verify verdicts and findings.
+
+In interactive Claude Code, start the wake-up command offered by Desktop with Bash (`run_in_background: true`). Keep one running while waiting, including while the user decides whether to Retry or Dismiss a failed seat. On wake, follow the printed instructions and call `pr_reviewers_wait({ wait_seconds: 1 })` for current status. Re-arm when offered. If unavailable, repeat bounded waits or use a timer that returns to `pr_reviewers_wait`. In WSL keep calling the Linux helper's bounded wait serially in the original turn.
+
+Run long builds and test suites in the background when available so you can answer the user. Check their output and exit status before proceeding.
+
 1. **Wait for all active reviewer seats in the current round to settle**:
    - Call `pr_reviewers_wait({ wait_seconds: 45 })` (MCP) or `pr-reviewers -Action wait -Wait 45` (Helper) until `allSeatsSettledForRound === true` (or `"done": true`):
      - If `"done": true` (`outcome: "stopped"`), the user stopped the reviewers in Desktop — stop and report cleanly.

@@ -50,6 +50,12 @@ In WSL Copilot the first line must begin with `/deliver-pr`. Desktop binds the P
 
 ## Implement and review
 
+For Desktop-managed PR rounds, only Desktop's `allSeatsSettledForRound === true` establishes that the active round has finished. Never infer settlement from PR searches, comments or approvals. Check `done` and the outcome for an ended run. Settlement alone never grants approval. Read all review summaries, inline threads and conversation comments on the host to verify verdicts and findings.
+
+In interactive Claude Code, start the wake-up command offered by Desktop with Bash (`run_in_background: true`). Keep one running while waiting, including while the user decides whether to Retry or Dismiss a failed seat. On wake, follow the printed instructions and call `pr_reviewers_wait({ wait_seconds: 1 })` for current status. Re-arm when offered. If unavailable, repeat bounded waits or use a timer that returns to `pr_reviewers_wait`. In WSL keep calling the Linux helper's bounded wait serially in the original turn.
+
+Run long builds and test suites in the background when available so you can answer the user. Check their output and exit status before proceeding.
+
 4. Implement the agreed scope from the intended base and validate it under the validation policy. Recheck the resolved push destination before publishing the exact task branch. Create the same-repository PR or reconcile a matching PR after an uncertain create response. Verify the authenticated author, source and target repositories and exact refs, PR number and URL, and live head and base SHAs. Use GitHub CLI or the host's authorized Gitee or Gitea API or CLI. Gitee uses REST v5 and paginated PR comments. The bundled polling and approval helpers accept the full PR URL on all three hosts.
 5. Run `review-and-fix-pr` on that URL and the live SHAs, applying the validation policy in each author and reviewer round. In the native Copilot continuation, start reviewers from the agreed wake of the same meeting. If Desktop loses or expires the authorization, report the blocker. A fresh user message naming the exact PR can authorize ordinary `review-and-fix-pr` as recovery. Use authoritative host evidence. The ordinary path requires approvals from all required seats and no outstanding valid findings. Recheck after head or base movement. The exact target ref still matters when both refs point to the same SHA. Before finishing the reviewers as approved, apply **When the target branch moves** below.
 

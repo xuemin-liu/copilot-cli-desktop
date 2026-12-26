@@ -951,6 +951,9 @@ export interface GuestDeps {
     base?: string
     context?: string
   }): Promise<{ ok: boolean; message: string; hostKey?: string }>
+  /** Only after a successful, authorized status reply. The HTTP endpoint can only wait. */
+  prWakeOffer?(groupId: string, round: number): import('./pr-review-wake.js').PrReviewWake | null
+  prWakeLookup?(key: string): import('./pr-review-wake.js').PrReviewWake | null
   prReviewersWait?(hostKey: string | null, desktopTag: string | null, waitSeconds: number, signal?: AbortSignal): Promise<GuestResponse>
   prReviewersRound?(hostKey: string | null, desktopTag: string | null, options: { head: string; base?: string; summary: string; force?: boolean }): Promise<GuestResponse>
   prReviewersFinish?(hostKey: string | null, desktopTag: string | null, outcome: PrReviewerFinishOutcome, options: PrReviewerFinishOptions): Promise<GuestResponse>

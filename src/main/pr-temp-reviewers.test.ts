@@ -59,6 +59,81 @@ const resolvedReviewers = (clis: readonly ReviewerCli[]): ResolvedReviewer[] => 
     : { ...identity, cli, config: {} }
 })
 
+function wakeRound() {
+  const registry = new TempReviewerRegistry()
+  const { group } = registry.createGroup({
+    hostTabId: 'host', hostSessionId: 'session', profileId: 'p', projectPath: '.', repository: 'one/two',
+    prNumber: 1, prUrl: null, prLabel: 'PR #1', head: HEAD, base: BASE, origin: 'https://github.com/one/two',
+    reviewers: resolvedReviewers(['claude', 'codex']), allowAll: false,
+  })
+  const offer = () => registry.offerWake(group.id, group.round)
+  return { registry, group, offer, first: group.requiredSeats.get('claude')!, last: group.requiredSeats.get('codex')! }
+}
+
+test('PR wake ignores partial success, latches before curl connects and re-arms through same-round retries', async () => {
+  const { registry, group, offer, first, last } = wakeRound()
+  const signal = new AbortController().signal
+  const initial = offer()!
+  group.stage = 'active'
+  registry.recordSeatOutcome(first, 'approved')
+  assert.equal(initial.ready, false)
+  registry.recordSeatOutcome(last, 'failed')
+  assert.match((await initial.watch(signal))!, /pr_reviewers_wait/)
+  assert.equal(registry.allSeatsSettledForRound(group), true)
+  const retry = offer()!
+  const result = retry.watch(signal)
+  registry.wakeAll()
+  assert.equal(retry.ready, false)
+  registry.resetSeatGeneration(group.id, last.id)
+  assert.equal(retry.ready, false)
+  registry.recordSeatOutcome(last, 'failed')
+  assert.match((await result)!, /pr_reviewers_wait/)
+  const retryAgain = offer()!
+  registry.resetSeatGeneration(group.id, last.id)
+  registry.recordSeatOutcome(last, 'approved')
+  assert.equal(retryAgain.ready, true)
+  assert.equal(offer(), null)
+  assert.equal(group.lastObservedHostSettledKey, null)
+})
+
+test('PR wake observes launch failure, attention and dismissal even with another seat running', () => {
+  const { registry, group, offer, first, last } = wakeRound()
+  const launch = offer()!
+  registry.recordSeatOutcome(first, 'incomplete')
+  assert.equal(launch.ready, true)
+  group.stage = 'active'
+  const active = offer()!
+  last.needsAttention = true
+  registry.wakeAll()
+  assert.equal(active.ready, true)
+  const dismissal = offer()!
+  registry.dismissSeat(group.id, first.id)
+  assert.equal(dismissal.ready, true)
+  assert.equal(registry.allSeatsSettledForRound(group), false)
+  const stop = offer()!
+  registry.endGroup(group.id, 'stopped')
+  assert.equal(stop.ready, true)
+  registry.forgetEnded(group.id)
+  assert.equal(registry.lookupWake(stop.key), null)
+})
+
+test('PR wake handles supersession, duplicate commands and a disconnected watcher', async () => {
+  const { registry, group, offer } = wakeRound()
+  const wake = offer()!
+  const gone = new AbortController()
+  const first = wake.watch(gone.signal)
+  const second = wake.watch(gone.signal)
+  assert.match((await first)!, /superseded/)
+  gone.abort()
+  assert.equal(await second, null)
+  assert.equal(wake.watching, false)
+  const again = wake.watch(new AbortController().signal)
+  registry.advanceRound(group.id, HEAD2, BASE, 'new head', { force: true })
+  assert.match((await again)!, /superseded/)
+  assert.notEqual(offer()!.key, wake.key)
+  assert.equal(registry.lookupWake(wake.key), null)
+})
+
 test('the PR registry preserves a Linux worktree path on Windows, including its case', () => {
   const projectPath = '/home/test/App.worktrees/Fix feature'
   const { group } = new TempReviewerRegistry().createGroup({
