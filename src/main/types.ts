@@ -69,6 +69,8 @@ export interface RestoredTab {
    */
   wslWorktree?: SessionWorktreeInfo
   invalidWslWorktree?: true
+  /** After relocating a WSL profile, an old ID must still belong to a stored session in this folder. */
+  requireStoredWslSession?: true
   /** The session's browser keeps DevTools settings and Local Overrides to itself. */
   privateOverrides?: true
   /** The title follows Copilot's name for the session. Absent in config files written by older releases. */
@@ -212,6 +214,7 @@ export interface DesktopSessionTab {
    */
   wslWorktree?: SessionWorktreeInfo
   invalidWslWorktree?: true
+  requireStoredWslSession?: true
   /** The session's browser keeps DevTools settings and Local Overrides (its folder and its on/off switch) to itself instead
    * of using the ones every session shares. Chosen when the session starts; saved. */
   privateOverrides?: true

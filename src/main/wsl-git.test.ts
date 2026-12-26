@@ -38,6 +38,44 @@ async function linuxGit(t: TestContext) {
   return { home, root, git, LinuxClient, profile }
 }
 
+test('the migration worker inspects a physical folder, linked checkouts and destination trust without granting access', {
+  skip: process.platform !== 'linux', timeout: 60_000,
+}, async t => {
+  const { home, root, git, LinuxClient } = await linuxGit(t)
+  const trust = new GitTrustStore(join(home, 'trust.json'))
+  const feature = join(home, 'linked')
+  const check = async (folder = root) => {
+    const client = new LinuxClient('migration', { name: 'Linux', guid: '11111111-2222-3333-4444-555555555555', root: folder }, { trust })
+    try { return await client.call({ op: 'profile-check', worktrees: [feature, home] }) }
+    finally { client.close() }
+  }
+  await mkdir(root)
+  assert.equal((await check()).git, 'none')
+  await symlink(root, join(home, 'alias'))
+  await assert.rejects(check(join(home, 'alias')), /physical Linux folder/)
+  await assert.rejects(check(join(home, 'absent')), /missing/)
+  git(home, 'init', '-b', 'main', root)
+  git(root, 'commit', '--allow-empty', '-m', 'base')
+  git(root, 'worktree', 'add', '-b', 'feature', feature)
+  const clean = await check()
+  assert.equal(clean.git, 'clean')
+  assert.deepEqual(clean.linked, [feature])
+  const subfolder = join(root, 'subfolder')
+  await mkdir(subfolder)
+  assert.equal((await check(subfolder)).git, 'parent')
+  git(root, 'config', 'core.hooksPath', 'hooks')
+  const held = await check()
+  assert.equal(held.identity, clean.identity)
+  assert.equal(held.git, 'review')
+  assert.equal(await trust.isTrusted(root, held.configHash!), false)
+  await trust.trust(root, held.configHash!)
+  assert.equal((await check()).git, 'approved')
+  git(root, 'config', 'include.path', '../bad-config')
+  await writeFile(join(home, 'bad-config'), 'this is not valid Git configuration')
+  assert.equal((await check()).git, 'includes')
+  assert.deepEqual((await check(feature)).linked, [])
+})
+
 test('Linux branch cancellation during preflight, the write and lock retry', {
   skip: process.platform !== 'linux', timeout: 60_000,
 }, async t => {

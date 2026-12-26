@@ -1288,12 +1288,18 @@ using them on Linux. Links, hidden dotfiles, nested skills and reserved names ar
 12 skills, 64 entries and 4 MiB per batch, with up to 256 KiB per guide and 1 MiB per resource.
 
 Desktop sends its bundled helper to Linux over a private `wsl.exe` stream. It installs no service in the distribution.
-If the folder moves, restore its original location or open the new folder as another workspace. If you reinstall
-a distribution, add it again, even if it has the same name. Desktop checks the Windows registration before reuse.
+After moving a project or reinstalling a distribution, go to **Settings → Migration → Repair WSL workspace**.
+Select the installed distribution and enter the project's absolute Linux path. Review the registration, Git trust
+and saved tabs before confirming. A new registration detaches old tabs even if the distribution name is unchanged.
+
+To [back up or migrate WSL profiles](docs/migration.md#back-up-and-restore-wsl-workspaces), include **Desktop
+preferences and workspaces** in your ZIP. Copy or clone the Linux repositories separately. The ZIP excludes
+Linux project files, credentials, trust, sessions, worktrees and running processes. Map each profile explicitly
+when importing. Desktop checks the destination again before saving and leaves new sessions for you to start.
 
 WSL profiles require this version or later. Earlier versions that check workspace settings open the configuration
 read-only to prevent losing WSL profiles. Before downgrading, back up your settings and remove WSL workspaces
-in a supporting version. Portable exports omit WSL profiles.
+in a supporting version. Older ZIPs with no WSL definitions still import their other settings.
 
 To test file copying after `pnpm build`, run `node scripts/wsl-file-clipboard-check.mjs <distribution>` on
 Windows with a test distribution that has Linux Node.js 24 or later. The check creates a private folder under

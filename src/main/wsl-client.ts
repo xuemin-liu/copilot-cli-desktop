@@ -41,7 +41,7 @@ type GitRequest = Extract<WslRequest, { op: 'git' }>
 /** A read that timed out on its own. The channel stays open and the next poll may simply ask again. */
 export class WslReadTimeout extends Error {}
 
-const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['desktop-current', 'prompt-status', 'packs', 'plugins', 'browse', 'list', 'open', 'read', 'file-proof', 'clis', 'session-title', 'switch-read', 'worktrees', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'workflow-pull-check', 'rule-worktree', 'workflow-read', 'workflow-observe', 'workflow-checkout'])
+const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['desktop-current', 'prompt-status', 'packs', 'plugins', 'browse', 'profile-check', 'list', 'open', 'read', 'file-proof', 'clis', 'session-title', 'switch-read', 'worktrees', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'workflow-pull-check', 'rule-worktree', 'workflow-read', 'workflow-observe', 'workflow-checkout'])
 const READ_GIT = new Set(['status', 'diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'head-commit', 'branches', 'rescan'])
 // Room for timed-out reads whose answers may still arrive. Past it, the channel is closed as before.
 const MAX_EXPIRED = 64
@@ -157,6 +157,7 @@ export interface WslToolsEndpoint extends WslRelayEndpoint {
 }
 
 interface ClientOptions {
+  signal?: AbortSignal
   gitHost?: WslGitHost
   trust?: GitTrustStore
   relay?: WslRelayEndpoint
@@ -221,7 +222,7 @@ export class WslClient {
 
   protected async prepareWorker() {
     const [, bundle] = await Promise.all([
-      checkDistribution(this.target),
+      checkDistribution(this.target, this.options.signal),
       readFile(new URL('./wsl-worker.bundle.mjs', import.meta.url))
         .catch(() => { throw new Error('Could not read the bundled WSL workspace helper. Reinstall Desktop and try again.') }),
     ])
@@ -456,6 +457,7 @@ export class WslClient {
     const store = this.options.trust
     let approvalResult: boolean | null = null
     try {
+      if (this.profileId === 'migration' && (folder !== this.target.root || !['isTrusted', 'areIncludesApproved'].includes(action))) return
       if (!store || !trustActions.includes(action) || !validLinuxRoot(folder) || typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)
         || (folder !== this.target.root && !folder.startsWith(this.target.root === '/' ? '/' : this.target.root + '/')
           // Outside the workspace only a worktree its sessions run in now, and exactly that folder: never one below it.
@@ -519,6 +521,7 @@ export class WslClient {
 
   async call<T extends WslRequest>(request: T, beforeSend?: () => void, authorizePublish?: () => Promise<boolean>): Promise<WslResponse<T>> {
     if (this.stopped) throw this.stopped
+    if ((this.profileId === 'migration') !== (request.op === 'profile-check')) throw new Error('Invalid WSL profile check.')
     if ((request.op === 'usage' || request.op === 'quota') && (!this.started || this.expired.size >= MAX_EXPIRED - 4)) throw this.disconnected()
     if (request.op === 'pull-publish' && !authorizePublish) throw new Error('Missing reviewer publication authorization.')
     const subscription = request.op === 'git' && request.args[0] === this.profileId
