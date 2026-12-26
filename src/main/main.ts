@@ -19,7 +19,7 @@ import { PrReviewQueue, QUEUE_FILE, QueueBlocked, startupReopens } from './pr-re
 import { cloneForReview, endedReviewNote, firstReviewPrompt, githubPullUrlKey, inspectReviewCommitAgentConfigs, makeReviewerArea, planReviewerArea, prepareAgnosticReviewWorktree, prepareMeetingReviewWorktree, projectCredentialSettings, projectOrigin, pruneReviewerAreas, refreshAgnosticReviewWorktree, reviewCandidateReason, refreshReviewCheckout, removeReviewerAreaDetailed, reviewCheckoutState, verifyReviewerPolicy, withLocalGitWorktreeLock, writeReviewerPolicy, type ReviewerArea, type ReviewerAreaRemovalResult, type ReviewerPolicy } from './pr-review-launch.js'
 import { reviewerEnvironment, reviewerLaunchArguments } from './pr-reviewer-sandbox.js'
 import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
-import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,parseGithubPullUrl,readGithubPull,readGithubPullMetadata } from './workflow-github.js'
+import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,hasRuleReview,parseGithubPullUrl,readGithubPull,readGithubPullMetadata } from './workflow-github.js'
 import { parseTerminalPullUrl, type TerminalPullPreview } from './terminal-pr-preview-types.js'
 import { authorizeTerminalPullPreview, readTerminalPullPreview, terminalPullRepository } from './terminal-pr-preview.js'
 import { wslPromptRelays, type WslPromptRelay } from './wsl-desktop-send.js'
@@ -65,7 +65,8 @@ import { invalidTieredModel, tieredReviewPlan, validateTieredReview, REVIEW_TIER
 import { ReviewReservations } from './pr-review-reservations.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
 import { interactivePromptArgs, LaunchBlocked, ProjectSchedules, scheduledArgs, scheduleSessionIds, type ProjectSchedule, type ProjectScheduleInput, type ScheduleAction } from './project-schedules.js'
-import { deliveryProfile, deliveryPrompt, deliveryScope, pullRequestNumber, pullReviewProfile, pullReviewPrompt, pullReviewScope, validDelivery, validPullReview, validateDeliveryModel, type IssueDelivery, type PullReview } from './automation-delivery.js'
+import { deliveryProfile, deliveryPrompt, deliveryScope, pullRequestNumber, pullReviewProfile, pullReviewPrompt, pullReviewScope, requiresMergeApproval, validDelivery, validPullReview, validateDeliveryModel, type IssueDelivery, type PullReview } from './automation-delivery.js'
+import { AutomationSessionCloses, type RuleSession } from './automation-session-close.js'
 import { isRuleProblem, prepareRuleBase, readRuleCheckout, readRuleWorktree, ruleProblemNeeds, RuleRefusal } from './rule-checkout.js'
 import { scheduledProfile, schedulePermissions } from './project-schedule-policy.js'
 import { DEFAULT_CONCURRENCY } from './automation-limits.js'
@@ -1670,7 +1671,7 @@ const automaticTurns = new Map<string, {
 let automations:WorkflowAutomations|null=null
 let automationError:string|null=null
 let automaticPauseRequest=0
-interface PendingAutomation {projectId:string;tabId?:string;path?:string}
+interface PendingAutomation {projectId:string;tabId?:string;path?:string;session?:PtySession}
 const pendingAutomaticLaunches=new Set<PendingAutomation>()
 const projectSource: OpenSource = async (id, repository, owner, explicit, recordCalls) => {
   const current = () => desktopConfig.profiles.find(p => p.id === id)
@@ -1713,6 +1714,7 @@ function workflowsPaused(projectId?:string):boolean {
   return app.isReady?.()===true&&existsSync(join(app.getPath('userData'),'workflow-automations.sqlite'))
 }
 function interruptAutomaticProject(projectId?:string,ruleId?:string):void {
+  automationCloses.interrupt(projectId, ruleId)
   if (ruleId) {
     for (const run of automaticTurns.values())
       if (run.ruleId===ruleId && run.grant.projectId===projectId) interruptAutomatic(run.grant)
@@ -1729,6 +1731,46 @@ function automationViews():{rules:AutomationRule[];previews:AutomationPreview[]}
   try {if(automations?.failed)automationError='Automatic work stopped after a storage failure. Restart Desktop to recover.';return {rules:automations?.views()??[],previews:automations?.previews()??[]}}
   catch {automationError='Automation history is unavailable; automatic work is disabled.';automations?.stop();return {rules:[],previews:[]}}
 }
+const automationCloses = new AutomationSessionCloses()
+
+/** In addition to the live launch and completion proof, nothing else may be using this conversation. */
+function readyToCloseAutomation({ id, projectId, session: original, conversation, action, prompt }: RuleSession): boolean {
+  const tab = tabsState.tabs.find(t => t.id === id), session = managedTabs.get(id)?.session
+  if (!tab || !session || session !== original || tab.workspaceProfileId !== projectId || tab.status !== 'running'
+    || !isForkSessionId(conversation) || tab.lastSessionId !== conversation || session.lastSessionId !== conversation
+    || !isCatalogTab(tab, knownReviewerSessionIds) || !session.sessionBindingReady || !session.acceptsInput
+    || configWritesBlocked || shuttingDown() || workflowsPaused(projectId) || pendingRestarts.has(id) || worktreeCloses.has(id)
+    || provisionalCatalogTabs.has(id) || session.preparingWorktree || sessionWindows.has(id) || sessionIsFocused(id)
+    || tabsState.tabs.some(t => t.sideParentTabId === id || (t.id !== id && t.lastSessionId === conversation))
+    || projectToolService?.hasSessionTools(id) || [...closeSummaryRequests.values()].some(request => request.tabId === id)) return false
+  const other = tab.cli ? otherCliInput.get(id) : undefined
+  const draft = tab.cli ? other?.draft : promptDrafts.get(id)
+  if (!draft?.empty || !draft.quiet() || draft.panelMayBeOpen || draft.approvalPending || draft.awaitingConversation
+    || draft.beforeFirstEnter || heldInput.has(id) || unsentInputs.has(id)
+    || Date.now() - (sessionLastOutputAt.get(id) ?? 0) < MEETING_SETTLE_MS) return false
+  if (tab.cli ? other?.session !== session || other.trust.blocked()
+    : quoteTrust.get(session)?.blocked() !== false || sessionDialogMayBeOpen(id) || session.copilotApprovalVisible
+      || session.idleCopilotPrompt === 'draft' || session.copilotInputFrame?.empty === false) return false
+  const loop = keepGoingLoops.get(id)
+  if (loop?.active || loop?.inFlight || hasActiveReservedTurn(id) || meetingHub.meetingOf(id) || meetingHub.meetingOf('chat:' + id)
+    || wslMeetings.get(session)?.meetingActive || tempReviewers.activeForHost(id)
+    || meetingReviewers.views().some(group => group.hostTabId === id && group.stage !== 'ended')
+    || meetingOutbox.inTurn(id) || meetingOutbox.next(id) || taskHandoffBlocked(conversation, projectId, !!tab.wslDistro)
+    || deliveryViews().some(d => d.state === 'queued' && (d.sessionId === conversation || d.sessionId === desktopRecipient(tab)))
+    || followupViews().some(g => g.enabled && g.sessionId === conversation)
+    || workflowError || deliveryError || followupError || !workflowStore) return false
+  if (action.kind === 'investigation') {
+    const task = workflowStore.list().find(t => t.id === action.taskId)
+    return !workflowStore.active(conversation) && task?.sessionId === conversation && task.projectId === projectId
+      && task.origin === 'automation' && task.outcome === 'completed' && task.completion?.kind === 'person'
+  }
+  const active = workflowStore.active(conversation)
+  // Native Copilot can record the rule's own interactive launch as a tracked prompt.
+  return !active || (active.projectId === projectId && !['failed','blocked','needs-input'].includes(active.outcome)
+    && (active.request === prompt
+    || (action.kind === 'delivery' && active.id === action.taskId)))
+}
+
 /**
  * A rule's pull request review, by the process that got its prompt. It uses a project slot until that process was seen
  * working and then idle. A restarted or restored tab runs another process without the prompt, so it holds none.
@@ -1798,6 +1840,9 @@ function openAutomations():WorkflowAutomations {
       return session?[{tab,session}]:[]
     }),
     launch:launchAutomationTask,
+    deliveryCompleted:(live, evidence)=>automationCloses.delivered(live, evidence),
+    closeCompleted:allowed=>automationCloses.poll(allowed, readyToCloseAutomation, (id, valid) =>
+      closeSessionTab(id, { automation: valid })),
     loadReviewQueue:async()=>{if(reviewQueue||existsSync(join(app.getPath('userData'),QUEUE_FILE)))await openReviewQueue()},
     reviewQueueOn:repository=>reviewQueue?.reviews(repository)===true,
   })
@@ -1956,8 +2001,10 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
     if (!await assignmentStillCurrent(await githubCliApi(app.getPath('userData')), repository, event)) throw new Error('Issue assignment changed')
     await createSessionTab(profile, 'new', null, [], null, title, {
       ...(cli==='copilot'?{}:{cli}), scheduledSpawn, issueDelivery:true, worktreePath:path, authorizeAutomatic:current, checkSwitch,
-    },null,null,id=>{pending.tabId=id})
+    },null,null,(id,session)=>{pending.tabId=id;pending.session=session})
     if (!consumed) throw new Error('Issue session did not start')
+    if (pending.tabId && pending.session && managedTabs.get(pending.tabId)?.session === pending.session && current())
+      automationCloses.started(pending.tabId, pending.session, rule, { kind:'delivery', separateApproval:requiresMergeApproval(delivery) }, prompt)
     return {deliveryBranch:branch}
   } catch (error) {
     if (error instanceof AutomationLaunchRefused) throw new Error('Check issue worktree and session')
@@ -2023,8 +2070,8 @@ async function checkWslReview(projectId:string, choice:PullReview, event:Automat
 async function launchPullReview(rule:AutomationRule, choice:PullReview, event:AutomationEvent, authorized:()=>boolean, reserve:(worktreeName:string)=>void, recheck:()=>Promise<void>) {
   const { projectId, repository } = rule
   const { cli } = choice
-  const title = 'Review PR #' + pullRequestNumber(repository, event.key)
-  const prompt = pullReviewPrompt(choice, repository, event.key)
+  const number = pullRequestNumber(repository, event.key)
+  const title = 'Review PR #' + number
   const current = () => authorized() && !shuttingDown() && !migrationService?.exclusive
   const project = desktopConfig.profiles.find(p => p.id === projectId)
   if (!project) throw new AutomationLaunchRefused('Select an existing project for this rule', 'rule')
@@ -2048,6 +2095,16 @@ async function launchPullReview(rule:AutomationRule, choice:PullReview, event:Au
     if (error instanceof AutomationLaunchRefused) throw error
     throw ruleRefused(error)
   }
+  // Missing identity prevents automatic closing, not the already authorized review.
+  const source = async () => {
+    const result = await projectSource(projectId, repository, rule.owner)
+    if (result.owner !== rule.owner) throw new Error('Review source changed')
+    return result.api
+  }
+  const account = await source().then(api => api('user')).catch(() => null) as { id?: number } | null
+  const viewer = account?.id
+  const marker = viewer && Number.isSafeInteger(viewer) && viewer > 0 ? 'desktop-review:' + randomUUID().replaceAll('-', '') : undefined
+  const prompt = pullReviewPrompt(choice, repository, event.key, marker)
   // The checks can take a while. The pull request must still be the one that was chosen, open and ready.
   await recheck()
   free()
@@ -2065,14 +2122,19 @@ async function launchPullReview(rule:AutomationRule, choice:PullReview, event:Au
     }
     const onCreated = (id:string, session:PtySession) => {
       pending.tabId = id
+      pending.session = session
       reviewRuns.set(id, { session, projectId, worked:false, finished:false })
     }
     const verify = (at:{ repository:string; head:string; branch:string }) => {
       if (!current() || at.repository !== repository || at.head !== start || at.branch !== name) throw new Error('The review worktree changed')
     }
+    const started = Date.now()
     if (runner) await startLocalReview(projectId, choice, title, name, start, runner, { current, initialArgs, onCreated, verify })
     else await startWslReview(project, choice, title, name, start, { current, initialArgs, onCreated, verify }, recheck)
     if (!consumed) throw new Error('The review session did not start')
+    if (marker && viewer && pending.tabId && pending.session && managedTabs.get(pending.tabId)?.session === pending.session && current())
+      automationCloses.started(pending.tabId, pending.session, rule, { kind:'review',
+        verify: async valid => hasRuleReview(await source(), { repository, number, viewer, marker, started }, valid) }, prompt)
     return { worktreeName:name }
   } catch (error) {
     void writeAppLog('A pull request review did not start: ' + (error instanceof Error ? error.message : String(error))).catch(() => {})
@@ -2182,6 +2244,7 @@ async function launchLinuxAutomation(project:WorkspaceProfile, rule:AutomationRu
       derive,check:ensure,
       onCreated(id,session) {
         pending.tabId=id
+        pending.session=session
         sessionId=session.lastSessionId ?? ''
       },
       options:worktree=>({ruleLaunch:{
@@ -2220,8 +2283,12 @@ async function launchLinuxAutomation(project:WorkspaceProfile, rule:AutomationRu
       }}),
     })
     if (!consumed || !pending.tabId) throw new Error('Linux session did not start.')
-    if (delivery) return {deliveryBranch:name}
     const id=pending.tabId,session=managedTabs.get(id)?.session
+    if (delivery) {
+      if (session && session === pending.session && current())
+        automationCloses.started(id, session, rule, { kind:'delivery', taskId, separateApproval:requiresMergeApproval(delivery) })
+      return {deliveryBranch:name}
+    }
     if (!session || !taskId) throw new Error('Linux investigation disconnected.')
     journal.submitted(receipt)
     const grant:FollowupGrant={id:receipt,taskId,sessionId,projectId,scopeRevision:1,permissionKey:rule.scopeKey,
@@ -2563,7 +2630,12 @@ function endAutomatic(tabId:string,answered:boolean,linux?:PtySession):void {
   const bound=managedTabs.get(tabId)?.session===run.session&&tabsState.tabs.find(t=>t.id===tabId)?.lastSessionId===run.grant.sessionId&&(run.digest ? linux===run.session : run.session.bindingDiagnostic.kind==='bound')
   if(answered&&bound&&!run.stopping&&delivery?.state==='submitted'){
     deliveryJournal?.answered(run.deliveryId)
-    if(tabsState.tabs.find(t=>t.id===tabId)?.sessionPermissionPreset==='read-only')workflowStore?.unreportedTurn(run.grant.sessionId)
+    if(tabsState.tabs.find(t=>t.id===tabId)?.sessionPermissionPreset==='read-only') {
+      workflowStore?.unreportedTurn(run.grant.sessionId)
+      if (run.ruleId && workflowStore?.active(run.grant.sessionId)?.id === run.grant.taskId)
+        automationCloses.started(tabId, run.session, { id:run.ruleId, projectId:run.grant.projectId },
+          { kind:'investigation', taskId:run.grant.taskId })
+    }
   }
   else {
     deliveryJournal?.uncertain(run.deliveryId)
@@ -4755,6 +4827,7 @@ const startedSessions = new WeakSet<PtySession>()
  * Shared by session creation and restart, since a restarted tab keeps its
  * id but is backed by a brand-new `PtySession` instance. */
 function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = false): void {
+  automationCloses.note(id, session, 'reset')
   deliveryGrants.delete(id)
   // A new process (a restart): no keep-going loop goes on, and a send of the old one is uncertain.
   endDesktopSends(id, 'closed')
@@ -4763,6 +4836,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
   meetingReader(id).reset('process-attached')
   const wiredTab = tabsState.tabs.find((candidate) => candidate.id === id)
   const noteDelivery = (event: 'activity' | 'status' | 'binding' | 'reset') => {
+    if (managedTabs.get(id)?.session === session) automationCloses.note(id, session, event)
     if (!wiredTab?.issueDelivery || managedTabs.get(id)?.session !== session) return
     const tab = tabsState.tabs.find(candidate => candidate.id === id)
     if (tab) automations?.workers?.note(tab, session, event)
@@ -4824,6 +4898,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
     if (managedTabs.get(id)?.session === session) scheduleActivityBroadcast()
   })
   session.on('delivery-binding-changed', () => {
+    if (managedTabs.get(id)?.session === session) automationCloses.note(id, session, 'binding')
     if (managedTabs.get(id)?.session === session) scheduleActivityBroadcast()
   })
   session.on('activity', () => {
@@ -13725,6 +13800,7 @@ function onMeetingIdle(tabId: string): void {
 }
 
 function forgetMeetingSession(tabId: string): void {
+  automationCloses.forget(tabId)
   nativeHosts.end(tabId)
   meetingHub.closeChatsForOwner(tabId)
   endDesktopSends(tabId, 'closed')
@@ -13931,6 +14007,8 @@ function closeByUser(tabId: string, options: SessionCloseOptions = {}): Promise<
 }
 
 interface SessionCloseOptions {
+  /** Close only the verified live rule process. Preserve the worktree and never type into the PTY. */
+  automation?: () => boolean
   intent?: CloseIntent
   /** Discard a temporary tab without archiving it. Return a saved tab to the pending list on removal. */
   failedCatalogResume?: true | RestoredTab
@@ -13939,6 +14017,7 @@ interface SessionCloseOptions {
 }
 
 async function closeSessionTab(tabId: string, options: SessionCloseOptions = {}): Promise<DesktopState> {
+  if (options.automation && (inputTransitionPending(tabId) || !options.automation())) return snapshot()
   const previous = worktreeCloses.get(tabId)
   if (previous) return previous.result
   const session = managedTabs.get(tabId)?.session
@@ -13986,8 +14065,9 @@ async function closeSessionTab(tabId: string, options: SessionCloseOptions = {})
 }
 
 async function queueSessionClose(tabId: string, options: SessionCloseOptions, early?: () => Promise<ToolRelease> | undefined): Promise<DesktopState> {
-  const preview = takeCloseSummary(tabId, options.summaryToken, options.sender)
-  cancelInputBeforeClose(tabId)
+  const { automation } = options
+  const preview = automation ? undefined : takeCloseSummary(tabId, options.summaryToken, options.sender)
+  if (!automation) cancelInputBeforeClose(tabId)
   // The running turn is only ended once the close goes ahead (below): a page can still refuse it (`beforeunload`).
   // Share the queue with restartSessionTab: closing a tab while its restart
   // is still in flight could otherwise stop the very session the restart is
@@ -13998,10 +14078,12 @@ async function queueSessionClose(tabId: string, options: SessionCloseOptions, ea
   // takes effect once the restart's turn finishes, instead of silently
   // dropping the user's click.
   return queueTabTransition(tabId, async () => {
+    if (automation && !automation()) return snapshot()
     const finishTools = await (early?.() ?? projectTools().releaseSession(tabId, false))
     if (!finishTools) return snapshot()
-    cancelCloseSummariesForTab(tabId)
     try {
+      if (automation && !automation()) return snapshot()
+      cancelCloseSummariesForTab(tabId)
       const closingBeforeStop = tabsState.tabs.find((tab) => tab.id === tabId)
       const closingSessionId = managedTabs.get(tabId)?.session.lastSessionId ?? closingBeforeStop?.lastSessionId ?? null
       if (closingBeforeStop?.reviewer) {
@@ -14018,13 +14100,17 @@ async function queueSessionClose(tabId: string, options: SessionCloseOptions, ea
           }
         }
       }
-      cancelInputBeforeClose(tabId)
-      await projectToolService?.stopBridge(tabId)
+      if (!automation) {
+        cancelInputBeforeClose(tabId)
+        await projectToolService?.stopBridge(tabId)
+      }
       const managed = managedTabs.get(tabId)
       const previewMatches = preview && managed?.session === preview.session && await matchesCloseSummarySession(preview).catch(() => false)
       if (managed) {
-        await flushSessionName(tabId).catch((error) => void writeAppLog(`Could not rename session ${tabId} before closing: ${String(error)}`))
+        if (!automation) await flushSessionName(tabId).catch((error) => void writeAppLog(`Could not rename session ${tabId} before closing: ${String(error)}`))
+        if (automation && !automation()) return snapshot()
         await managed.session.stop().catch((error) => void writeAppLog(`Failed to stop session ${tabId}: ${String(error)}`))
+        if (automation) await projectToolService?.stopBridge(tabId).catch(error => logBrowserError(String(error)))
         // A stop can return before `exit` fires, and the listeners go next.
         retireAndCleanupQuotaSpawn(tabId, true)
         noteTurn((turns) => turns.tabClosed(tabId))
@@ -14136,7 +14222,7 @@ async function queueSessionClose(tabId: string, options: SessionCloseOptions, ea
       broadcastState()
       refreshMenus()
       if (closing?.reviewer) void sweepReviewerAreas().catch(() => {})
-      if (closing && !options.failedCatalogResume) cleanUpSessionWorktree(closing)
+      if (closing && !automation && !options.failedCatalogResume) cleanUpSessionWorktree(closing)
       if (summarySaveFailed) throw new Error(CLOSE_SUMMARY_SAVE_FAILED)
       return snapshot()
     } finally { finishTools() }
@@ -18865,6 +18951,7 @@ function gitCursorDraft(tab: DesktopSessionTab, session: PtySession): PromptDraf
 
 /** Record manual input at the point it actually reaches the PTY, including buffered keys. */
 function notePromptInput(tabId: string, input: string, dialogShown = sessionDialogMayBeOpen(tabId)): void {
+  if (!isPassiveTerminalInput(input)) automationCloses.input(tabId)
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
   const session = managedTabs.get(tabId)?.session
   const prompt = promptDrafts.get(tabId)
@@ -18994,7 +19081,11 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
   if (!ownsSessionTerminal(event, tabId)) return { gitCursorContextAttached: false }
   if (keepGoingLoops.has(tabId) || desktopSendTurns.has(tabId)) noteDesktopSendInput(tabId, data)
   const held = heldInput.get(tabId)
-  if (held) { held.push(data); return { gitCursorContextAttached: false } }
+  if (held) {
+    if (!isPassiveTerminalInput(data)) automationCloses.input(tabId)
+    held.push(data)
+    return { gitCursorContextAttached: false }
+  }
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
   const session = managedTabs.get(tabId)?.session
   const intent = session && wslReviewIntents.get(session)
@@ -19115,6 +19206,7 @@ async function insertBundledSkill(event: IpcMainInvokeEvent, tabId: string, skil
   const data = session.bracketedPaste ? taskPasteSequence(decision.text) : decision.text
   if (tab.wslDistro && !tab.cli) writePromptPaste(tabId, session, data)
   else {
+    automationCloses.input(tabId)
     draft?.note(data, Date.now(), false)
     session.write(data)
   }
@@ -19590,6 +19682,7 @@ ipcMain.handle('desktop:task-create', async (event,tabId:unknown,title:unknown,r
   const scoped=tab.wslDistro && desktopRecipient(tab)
   if (scoped) deliveryJournal?.bindWslTarget(scoped,tab.workspaceProfileId,tab.lastSessionId)
   store.manual(tab.lastSessionId,tab.workspaceProfileId,title,replace,taskContext(tab))
+  automationCloses.forget(tabId)
   if(previous)for(const grant of followupViews().filter(g=>g.taskId===previous.id&&g.enabled))followups?.pause(grant.id)
   taskWarnings.clear(tabId);broadcastState()
 })
@@ -19605,8 +19698,10 @@ ipcMain.handle('desktop:task-action', (event, id: unknown, action: unknown): voi
   }
   const sessionId = store.sessionIdForTask(id)
   const finish = action === 'completed' || action === 'cancelled'
+  const previous = action === 'completed' && sessionId ? store.active(sessionId) : null
   if (finish) store.finish(id, action)
   else store.manualOutcome(id, action as import('./workflow-types.js').TaskOutcome)
+  if (previous?.id === id && previous.outcome !== 'failed') automationCloses.completed(id)
   for (const tab of tabsState.tabs) {
     if (sessionId && tab.lastSessionId === sessionId) taskWarnings.clear(tab.id)
   }

@@ -2677,6 +2677,15 @@ export class ProjectToolService {
     })()
     return bridge.closing
   }
+  /** Automatic closure must never prompt to leave a page or discard session-owned tools. */
+  hasSessionTools(sessionId: string): boolean {
+    const profile = this.options.session(sessionId)?.workspaceProfileId
+    const owner = profile && this.ownerFor(sessionId, profile)
+    return !profile || !owner || this.projects.get(profile)?.tabs.some(tab => tab.ownerId === owner) === true
+      || this.groups.get(profile)?.browser.activeRecording?.owner === owner
+      || this.activeGlobalRecording?.owner === owner || !!this.recordings.pending(profile, owner)
+  }
+
   /** Close guarded pages before stopping shells or allowing worktree removal. A
    * cancelled close keeps the owner and its tab records, including pages already closed. */
   async releaseSession(sessionId: string, unload: boolean): Promise<(() => void) | null> {

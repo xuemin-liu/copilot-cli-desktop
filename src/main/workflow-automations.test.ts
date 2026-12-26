@@ -420,6 +420,27 @@ for (const linux of [false,true]) {
   }))
 }
 
+test('only a newly saved completed closure arms a fresh check for the same closure',async()=>fixture(async h=>{
+  const {screen,closed,poll,live}=await startedDelivery(h)
+  const events:import('./issue-delivery-workers.js').CompletedDelivery[]=[]
+  h.host.deliveryCompleted=(item,event)=>{assert.equal(item.session,live.session);events.push(event)}
+  screen('working');screen('idle')
+  await poll()
+  Object.assign(h.issue,closed)
+  await poll()
+  assert.equal(events.length,1)
+  const event=events[0]!
+  assert.equal(event.sawOpen,true)
+  assert.equal(await event.verify(()=>true),true)
+  h.issue.state='open'
+  assert.equal(await event.verify(()=>true),false)
+  Object.assign(h.issue,closed,{closed_at:'2026-11-03T12:01:00Z'})
+  assert.equal(await event.verify(()=>true),false)
+  h.reopen()
+  await poll()
+  assert.equal(events.length,1,'no replay of released rows')
+}))
+
 test('a resumed process can bind to the original conversation after its first idle frame',async()=>fixture(async h=>{
   const {screen,live,tab,closed,released,rule}=await startedDelivery(h)
   await h.store.remove(rule.id)

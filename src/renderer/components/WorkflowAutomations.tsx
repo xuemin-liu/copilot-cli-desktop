@@ -135,7 +135,7 @@ function RuleLimits({rule,pending,run,projectName}:{
         <label>Daily starts for this rule<input type="number" min={1} max={Number.MAX_SAFE_INTEGER} required disabled={unlimited} value={daily} onChange={e=>setDaily(e.target.value)}/></label>
         <label><input type="checkbox" checked={unlimited} onChange={e=>setUnlimited(e.target.checked)}/> Unlimited daily starts</label>
         <label>Concurrent workers in {projectName}<input type="number" min={1} max={MAX_CONCURRENCY} required value={slots} onChange={e=>setSlots(e.target.value)}/></label>
-        <p>Shared by all rules and follow-ups in this project. Issue delivery frees its slot when the CLI is idle after working and GitHub confirms the issue is closed. The tab stays open. A pull request review counts until it was seen working and then idle, or its tab ends.</p>
+        <p>Shared by all rules and follow-ups in this project. Issue delivery frees its slot when the CLI is idle after working and GitHub confirms the issue is closed. A review frees its slot after working and returning to idle, or when its tab ends. A tab can stay open after its slot is free.</p>
         {capacity&&count>capacity.tabLimit&&<p>The app also limits open sessions to {capacity.tabLimit} tabs.</p>}
         <button type="submit" disabled={pending||!changed||!validDailyLimit(next)||!validConcurrency(count)}>Save limits</button>
       </form>
@@ -205,6 +205,9 @@ export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,paused,p
         'Automatic and Start PR review open an interactive session in a new worktree of the default branch. Pause prevents new starts and leaves review tabs open.':delivery?
         'Automatic and Start open an interactive session in a separate worktree. It can edit, test, push and open a PR. Review permission prompts in the tab. Pause prevents new starts and leaves delivery tabs open.':
         'Automatic and Start run a read-only Copilot investigation in a dedicated worktree. Each turn has a ten-minute limit.'}</p>
+      <p>Desktop can close the original idle tab after {pullReview ? 'verifying the posted review' : delivery
+        ? 'GitHub confirms the issue was completed and the CLI finishes work' : 'the investigation ends and you mark it complete in Tasks'}.
+        {' '}History and worktrees are kept. Tabs in use or restarted stay open.</p>
       <p>New rules default to three starts per UTC day. Set limits on the saved rule. Model costs are not capped.</p>
       <button disabled={pending||!selectedProject||wrongProject||!!((delivery||pullReview)&&(profile?.general||available.find(c=>c.cli===cli)?.error))} type="submit">{editing?'Save changes in Preview':'Create Preview rule'}</button>
       {editing&&<button type="button" onClick={resetEditor}>Cancel editing</button>}
