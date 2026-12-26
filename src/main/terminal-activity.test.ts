@@ -1665,6 +1665,20 @@ test('the last first-column marker above the box decides whether Claude is worki
   }
 })
 
+test('a Claude turn with reduced motion is never idle once a draft is typed', () => {
+  const classify = (above: string[], footer = claudeModeLine) => classifyScreen('claude', [...above, ...box('❯ my draft', footer)])
+  for (const row of ["● Beboppin'… (6s · ↓ 13 tokens)", '● Gusting… (running UserPromptSubmit hook · 0s)', '● Gusting… (1m 4s · thinking)']) {
+    assert.equal(classify(['❯ question', row]), 'working', row)
+    assert.equal(classify([row, '● done']), 'idle', row)
+  }
+  // Without a time it can also be a reply that ends in an ellipsis.
+  for (const row of ['● Gusting…', '● Reading 1 file… (ctrl+o to expand)']) {
+    assert.equal(classify(['❯ question', row]), null, row)
+    assert.equal(classify(['❯ question', row], claudeBusyLine), 'working', row)
+    assert.equal(classify([row, '✻ Worked for 15s · done 1:38 PM']), 'idle', row)
+  }
+})
+
 test('a clipped Claude interrupt hint is never idle, while a bare mode label is', () => {
   const hint = 'esc to interrupt'
   for (let length = 0; length < hint.length; length++) {
@@ -1674,6 +1688,17 @@ test('a clipped Claude interrupt hint is never idle, while a bare mode label is'
       assert.equal(classifyScreen('claude', [claudeProgressRow, ...box('❯', footer)]), 'working', footer)
     }
   }
+  // Also cut inside an earlier hint, at the separator, or above a second footer row.
+  for (const footer of ['  ⏵⏵ bypass permissions on …', '  ⏵⏵ bypass permissions on ·…', '  ⏵⏵ bypass permissions on · PR #795 ·',
+    '  ⏵⏵ bypass permissions on (shift+tab to cycl…', '  ⏵⏵ accept edits on (shift+tab to cycle) …', '  ⏵⏵ bypass permissions on · 1 shell …',
+    '  ⏵⏵ bypass permissions on · 1 shell ·…']) {
+    assert.equal(classifyScreen('claude', box('❯', footer)), null, footer)
+  }
+  for (const hint of ['esc to inter…', 'e…', '…']) {
+    assert.equal(classifyScreen('claude', [...box('❯', '  ⏵⏵ bypass permissions on · ' + hint), '  Context left until auto-compact: 5%']), null, hint)
+  }
+  assert.equal(classifyScreen('claude', [...box('❯', '  ⏸ manual mode on'), '  ~/repo · a status line that is cut o…']), 'idle')
+  assert.equal(classifyScreen('claude', box('❯', '  ⏵⏵ bypass permissions on · 1 shell · ↓ to ma…')), 'idle')
   for (const footer of ['  ⏸ manual mode on', '  ⏸ manual mode on · PR #786', '  ⏸ plan mode on', '  ⏵⏵ auto mode on', '  ⏵⏵ accept edits on',
     '  ⏵⏵ bypass permissions on', '  ⏵⏵ bypass permissions on · ← for agen…', '  ⏵⏵ bypass permissions on · 1 shell · ↓ to manage']) {
     assert.equal(classifyScreen('claude', box('❯', footer)), 'idle', footer)
@@ -1694,6 +1719,38 @@ test('a tall Claude draft or task list leaves the turn readable and the composer
   screen.output(redraw + '✻ Simmering…\r\n' + tasks.join('\r\n') + '\r\n' + bar + '❯\u00a0my draft\r\n' + bar + '\r\n' + claudeModeLine)
   await expectState(screen, 'working')
   assert.equal(screen.composer, null)
+})
+
+test('the Claude composer is closed below a long task list before the first sample', async t => {
+  const tasks = Array.from({ length: 8 }, (_, i) => `     ☐ Task ${i}`)
+  for (const progress of ['✻ Simmering…', '● Simmering…']) {
+    for (const [draft, footer] of [['', '  ⏸ manual mode on'], ['mynote', claudeModeLine], ['mynote', '  ⏵⏵ bypass permissions on']] as const) {
+      const screen = new TerminalActivity('claude', { cols: 80, rows: 36 }, () => {})
+      t.after(() => screen.dispose())
+      screen.output(boxFrame(['❯\u00a0' + draft], footer, [0, 2 + draft.length], [progress, ...tasks]))
+      for (let i = 0; i < 100 && !screen.currentRows(); i++) await delay(1)
+      assert.equal(screen.activity, null, 'not sampled yet')
+      assert.equal(screen.composer, null, `${progress} ${footer}`)
+    }
+  }
+})
+
+test('a Claude progress row that ConPTY wraps out of a padded row still means working', async t => {
+  const cols = 34
+  // The row above the progress row is padded to the last column, so the terminal wraps into the progress row, the rule and
+  // the prompt in turn, as Claude 2.1.358 draws them in a narrow pane.
+  const frame = (progress: string, footer: string) => redraw + '❯ Run the tests\r\n' + ' '.repeat(cols) + progress.padEnd(cols)
+    + '─'.repeat(cols) + '❯\r\n' + '─'.repeat(cols) + '\r\n' + footer + '\x1b[5;3H'
+  for (const [progress, expected] of [['✢ Beboppin\'…', 'working'], ['✻ Nesting… (5s · ↓ 93 tokens)', 'working'],
+    ['● Nesting… (5s · ↓ 93 tokens)', 'working'], ['✻ Worked for 15s · done 1:38 PM', 'idle']] as const) {
+    const screen = new TerminalActivity('claude', { cols, rows: 30 }, () => {})
+    t.after(() => screen.dispose())
+    screen.output(frame(progress, '  ⏵⏵ bypass permissions on · PR'))
+    for (let i = 0; i < 100 && !screen.currentRows(); i++) await delay(1)
+    assert.equal(screen.composer === null, expected === 'working', 'composer: ' + progress)
+    await delay(120)
+    assert.equal(screen.activity, expected, progress)
+  }
 })
 
 test('a Claude permission menu under a wrapped rule still needs approval', async t => {

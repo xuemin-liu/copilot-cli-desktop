@@ -15,7 +15,8 @@ const claudePrompt = /^❯(?:\s|$)/
 /** What Claude starts in the first column: its progress row, replies, and what the person sent. */
 const claudeMarker = /^[·✢✳✶✻✽*●❯]/
 /** `✻ Simmering… (15s · ↓ 516 tokens)`, at first without the brackets. A finished turn leaves `✻ Simmered for 16s`. */
-const claudeProgress = /^[·✢✳✶✻✽*] \S[^…]*…(?: \(.*)?$/
+const claudeProgress = /^[·✢✳✶✻✽*●] \S[^…]*…(?: \(.*)?$/
+const claudeElapsed = /… \((?:.* · )?\d+[hms]\b/
 /** The mode that starts Claude's footer. A narrow pane or a background shell leaves no other sign of an idle prompt. */
 const claudeMode = /^(?:⏵⏵|⏸) (?:manual mode|accept edits|plan mode|auto mode|bypass permissions) on(?: |$)/i
 const graphemes = new Intl.Segmenter()
@@ -73,15 +74,21 @@ function hasCodexModelOrContext(footer: string): boolean {
 }
 
 /** Tips and tasks can stand between the progress row and the composer, but they are indented. The last marker in the first
- * column decides, so a reply, a new prompt or a finished turn ends an earlier progress row. */
-function showsClaudeProgress(above: string[]): boolean {
-  return claudeProgress.test(above.findLast(row => claudeMarker.test(row))?.trimEnd() ?? '')
+ * column decides, so a reply, a new prompt or a finished turn ends an earlier progress row. With reduced motion Claude marks
+ * its progress row with the `●` of a reply: only the elapsed time tells it from a reply that ends in an ellipsis. */
+function claudeTurn(above: string[]): 'running' | 'unclear' | 'none' {
+  const row = above.findLast(row => claudeMarker.test(row))?.trimEnd() ?? ''
+  if (!claudeProgress.test(row)) return 'none'
+  return row.startsWith('●') && !claudeElapsed.test(row) ? 'unclear' : 'running'
 }
 
-/** A narrow pane clips the footer's last hint. `· …` alone can be the interrupt hint too. */
-function clipsClaudeInterrupt(footer: string): boolean {
-  const hint = /· ([a-z ]*)…$/i.exec(footer)?.[1]
-  return hint !== undefined && 'esc to interrupt'.startsWith(hint.toLowerCase())
+/** A narrow pane cuts off the end of the footer's hints, sometimes right after a separator. Only `← for agents` and
+ * `↓ to manage` come after the interrupt hint, so any other last hint can hide it. */
+function clipsClaudeInterrupt(footer: string[]): boolean {
+  return footer.some(row => {
+    const hint = /(?:^|·)([^·]*)(?:…|·)$/.exec(row)?.[1]?.trim()
+    return hint !== undefined && ('esc to interrupt'.startsWith(hint.toLowerCase()) || (claudeMode.test(row) && !/^[←↓]/.test(hint)))
+  })
 }
 
 // A draft can span several lines, including lines resembling UI hints.
@@ -149,14 +156,15 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
   }
   if (!box) return null
   // Claude drops `esc to interrupt` from its footer once a draft is typed during a turn.
-  if (cli === 'claude' && showsClaudeProgress(nonempty.slice(0, box.top))) return 'working'
+  const turn = cli === 'claude' ? claudeTurn(nonempty.slice(0, box.top)) : 'none'
+  if (turn === 'running') return 'working'
   if (interrupt.test(footer)) return 'working'
   if (cli === 'antigravity' && !/enter.*(?:confirm|select)/i.test(footer)
     && (/esc to cancel/i.test(footer) || /^[⠁-⣿✦●◉] (?:thinking|working|generating)\b.{0,80}esc to (?:cancel|interrupt|stop)\)?$/i.test(status))) return 'working'
   if (menu.test(footer) || /\b(?:loading|connecting|starting|reconnecting)\b/i.test(footer)) return null
   switch (cli) {
     case 'claude':
-      if (clipsClaudeInterrupt(footer)) return null
+      if (turn === 'unclear' || clipsClaudeInterrupt(lines.slice(box.bottom + 1))) return null
       return shortcuts.test(footer) || /shift\+tab to cycle|← for agents/i.test(footer) || claudeMode.test(footer) ? 'idle' : null
     case 'antigravity':
       return shortcuts.test(footer) || /^(?:auto|accept edits|plan) · .+/i.test(footer)
@@ -622,6 +630,8 @@ export class TerminalActivity {
     const progress = wslPaste
       ? above.some(row => clippedInterrupt.test(row.trim()) || /(?:esc|ctrl\+c) (?:to )?(?:interrupt|stop)\)?$/i.test(row.trim()))
       : showsRunningTurn(transcript)
+    // A long task list can push Claude's progress row out of `above`.
+    if (this.cli === 'claude' && claudeTurn(transcript) !== 'none') return null
     if (progress || showsRunningTurn(footer) || (this.cli === 'codex' && above.slice(-3).some(hasCodexInterrupt))) return null
     const controls = (below: string[]) => classifyScreen(this.cli, [...above, rows[top]!, rows[top + 1]![0]!, rows[bottom]!, ...below])
     const idle = controls(footer) === 'idle'
@@ -1035,10 +1045,16 @@ export class TerminalActivity {
     const screen = this.term.buffer.active
     const joined: string[] = []
     for (let i = start; i < end; i++) {
-      if (i > start && screen.getLine(screen.baseY + i)?.isWrapped) joined.push((joined.pop() ?? '') + rows[i]!)
+      if (i > start && screen.getLine(screen.baseY + i)?.isWrapped && !this.startsClaudeRow(rows[i]!)) joined.push((joined.pop() ?? '') + rows[i]!)
       else joined.push(rows[i]!)
     }
     return joined.filter(row => row.trim())
+  }
+
+  /** ConPTY also marks the row below a row padded to the full width as wrapped. Claude indents the text it wraps itself, so a
+   * marker in the first column always starts a row of its own. */
+  private startsClaudeRow(text: string): boolean {
+    return this.cli === 'claude' && claudeMarker.test(text)
   }
 
   private titledRuleAt(row: number): boolean {
@@ -1069,6 +1085,10 @@ export class TerminalActivity {
         split = true
       }
       while (i > screen.baseY && screen.getLine(i)?.isWrapped) {
+        if (splitRules && this.startsClaudeRow(text)) {
+          split = true
+          break
+        }
         const previous = titled(i - 1) ? plainRule : screen.getLine(i - 1)?.translateToString(false) ?? ''
         // ConPTY can wrap directly into or out of a full-width rule.
         // Keep reflowed pieces of the same rule together, even a single cell.
