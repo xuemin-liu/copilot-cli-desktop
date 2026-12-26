@@ -127,6 +127,8 @@ export interface DesktopSessionTab {
   wslAttachmentError?: boolean
   /** Set from the owning profile, never from a saved session or renderer. */
   wslDistro?: string
+  /** Present only while this tab retains its Linux launch channel. Never persisted. */
+  wslCliCheck?: import('./wsl-tools.js').WslCliCheck
   wslPromptRecipient?: string | null
   /** Snapshot of the live meeting relay, independent of browser and terminal tools. */
   wslChat?: { target: string } | { problem: string }

@@ -42,14 +42,15 @@ import { WslDelivery, wslPrStatus, wslPull } from './wsl-pr-review.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
 import type { WslClient } from './wsl-client.js'
 import { WslTelemetry } from './wsl-telemetry.js'
+import { WslCliVersions } from './wsl-cli-versions.js'
 import { attachmentDraft, AttachmentBatch, SessionAttachments, sessionAttachments, WindowsChoices, wslPromptActivity,
   type FileAction, type FileChoice, type FileTarget } from './wsl-attachments.js'
 import { snapshotSkills } from './wsl-personal-skills.js'
-import { checkDistribution, distributionRunning, listWslDistributions } from './wsl-process.js'
+import { checkDistribution, checkWslToolDirectories, distributionRunning, listWslDistributions } from './wsl-process.js'
 import { wslCheckerContext, wslSource, WorkflowSourceError, type OpenSource } from './wsl-workflow-source.js'
 import { LinuxReviewJobs } from './wsl-workflow-reviews.js'
 import { isRuleInvestigation } from './workflow-types.js'
-import { isWslShare, localFolder, readWslLocation, workspaceLabel, wslKey, wslKeyRoot, type WslLocation } from './wsl-location.js'
+import { isWslShare, localFolder, readWslLocation, validDistribution, workspaceLabel, wslKey, wslKeyRoot, type WslLocation } from './wsl-location.js'
 import { TieredReviews } from './tiered-review.js'
 import { openTieredReviewStorage, prepareTieredInput, reviewDiffLocations, readTieredRevision, sameTieredRevision } from './tiered-review-input.js'
 import { tieredProvider } from './tiered-review-provider.js'
@@ -456,10 +457,14 @@ const wslTelemetry = new WslTelemetry(() => usageService, () => {
   if (cliQuotaService && !quittingAllSessions) broadcastCliQuotas(cliQuotaService.snapshot())
 })
 
-function observeWslSession(session: PtySession, client: WslClient, cli: SessionCli): () => void {
+const wslVersions = new WslCliVersions(() => { if (!quittingAllSessions) broadcastState() })
+
+function observeWslSession(session: PtySession, client: WslClient, cli: SessionCli, version: string): () => void {
   const tab = tabsState.tabs.find(t => managedTabs.get(t.id)?.session === session)
   if (!tab?.wslDistro || tab.remote || tab.reviewer || tab.tempReviewer) return () => {}
-  return wslTelemetry.attach(tab.id, client, cli, session.lastSessionId, tab.sideChat === true)
+  const releaseUsage = wslTelemetry.attach(tab.id, client, cli, session.lastSessionId, tab.sideChat === true)
+  const releaseVersion = wslVersions.attach(tab.id, client, cli, version)
+  return () => { releaseVersion(); releaseUsage() }
 }
 
 function quotaState(host: CliQuotasState): CliQuotasState {
@@ -590,6 +595,7 @@ function projectTools(): ProjectToolService {
       return tab ? sessionWindows.get(tab.id) ?? null : null
     },
     project: id => desktopConfig.profiles.find(profile => profile.id === id),
+    wslToolSelection: target => wsl.tools.selection(target),
     wslTerminalRoot: async (profileId, ownerId, started) => {
       const profile = desktopConfig.profiles.find(candidate => candidate.id === profileId)
       const owner = ownerId === undefined ? undefined : tabsState.tabs.find(tab => tab.workspaceProfileId === profileId && (tab.browserProfileId ?? tab.id) === ownerId)
@@ -3519,6 +3525,8 @@ function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups: TempR
     const gitNotesReady = projectToolService?.hasGitNotesBridge(tab.id) ?? false
     const running = tab.status === 'running' || tab.status === 'approval-needed'
     const eligible = tab.wslDistro ? wslBrowserAllowed(tab) : sessionBrowserAllowed(tab)
+    const wslCliCheck = tab.wslDistro && running && wslVersions.view(tab.id,
+      desktopConfig.profiles.find(profile => profile.id === tab.workspaceProfileId)?.wsl, tab.cli ?? 'copilot')
     const invite = wslInviteTarget(tab)
     return { ...tab, gitNotesReady,
       ...(invite ? { wslInvite: { target: invite.target, label: invite.label } } : {}),
@@ -3528,6 +3536,7 @@ function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups: TempR
         terminalAccess: projectToolService?.codexTerminalAccess(tab.id) ?? (eligible && running ? 'restart' as const : 'ineligible' as const),
       } : {}),
       ...(tab.wslDistro ? {
+        ...(wslCliCheck ? { wslCliCheck } : {}),
         wslChat: wslChatAvailability(tab),
         wslSessionTools: !eligible ? 'restricted' as const : running && projectToolService?.wslToolsReady(tab.id) ? 'ready' as const : 'restart' as const,
       } : {}) }
@@ -5185,11 +5194,15 @@ function bundledPrWorkflows(): { tools: string; state: string } {
  * room nor removed by hand. Returns the release, which counts once however often it is called.
  */
 function holdStartingWorkspace(profileId: string): () => void {
+  // Include gaps between the worktree, CLI and attachment checks and the PTY taking its own hold.
+  const target = desktopConfig.profiles.find(profile => profile.id === profileId)?.wsl
+  const releaseTools = target && wsl.tools.selection(target).hold()
   startingWorkspaceSessions.set(profileId, (startingWorkspaceSessions.get(profileId) ?? 0) + 1)
   let held = true
   return () => {
     if (!held) return
     held = false
+    releaseTools?.()
     const remaining = (startingWorkspaceSessions.get(profileId) ?? 1) - 1
     if (remaining > 0) startingWorkspaceSessions.set(profileId, remaining)
     else startingWorkspaceSessions.delete(profileId)
@@ -6684,10 +6697,10 @@ function openAttachmentPicker(event: IpcMainInvokeEvent, target: FileTarget) {
   const stage = async (files: FileChoice[]) => {
     attachments.checkCapacity()
     const input = await windows.resolve(files)
-    await verify()
+    const client = await verify()
     const batch = new AttachmentBatch(source, () => {
       if (attachments.disconnected(batch) && !shuttingDown()) broadcastState()
-    })
+    }, client.toolSelection)
     try {
       await batch.stage(input, current)
       await verify()
@@ -7516,47 +7529,52 @@ async function launchProjectSchedule(row: ProjectSchedule, occurrence: string, c
   authorized()
   if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new LaunchBlocked('Tab limit reached. Close a session before retrying.')
   if (profile.wsl) {
-    const client = wsl.forProfile(projectId)
-    const pin = await client.call({ op: 'code-pin' }).catch(() => null)
-    if (!pin || !fullCommit(pin.head) || !/^[a-f0-9]{64}$/.test(pin.identity))
-      throw new LaunchBlocked('Open the WSL distribution and check Linux Git and project trust.')
-    let session: PtySession | undefined
-    let scheduleTab=''
-    let consumed = false
-    const title = scheduleTitle(row)
-    await startWslTab(profile, {
-      cli, title, launch: profile.launch, preset: profile.permissionPreset, resumeMode:'new', id:null,
-      ...(cli === 'copilot' ? {} : { config: profile.otherCli?.[cli] }),
-    }, false, undefined, undefined, undefined, (id, created) => {
-      session = created
-      scheduledTabs.set(created,row.id)
-      scheduleTab=id
-    }, undefined, {
-      action: 'schedule', authorized,
-      async guard(root) {
-        const live = await client.call({ op:'code-pin' })
-        if (root !== profile.wsl?.root || live.identity !== pin.identity || live.head !== pin.head)
-          throw new LaunchBlocked('Linux checkout changed. Check the project before retrying.')
-      },
-      initialArgs(file) {
-        authorized()
-        if (consumed || Date.now()-row.history[0]!.at > SCHEDULE_LATE_MS) throw new LaunchBlocked('Launch cancelled or too late.')
-        consumed = true
-        return scheduledArgs(cli,occurrence,row.text,file)
-      },
-    })
-    if (!consumed) throw new LaunchBlocked('Check the Linux CLI and project settings before retrying.')
-    const tab=tabsState.tabs.find(t=>t.id===scheduleTab)
-    if (cli==='copilot' && tab?.lastSessionId && session && linuxTabProfile(tab,session)) {
-      const store=workflows()
-      // The prompt is already running. A tracking failure must not offer to launch it again.
-      try {
-        if (store && !store.active(tab.lastSessionId)) store.submitted(tab.lastSessionId,projectId,row.text,{...taskContext(tab),origin:'automation'})
-      } catch (error) {
-        taskWarnings.warn(tab, error instanceof WorkflowTaskLimitError ? 'capacity' : 'save')
+    const release = holdStartingWorkspace(projectId)
+    try {
+      const client = wsl.forProfile(projectId)
+      const pin = await client.call({ op: 'code-pin' }).catch(() => null)
+      if (!pin || !fullCommit(pin.head) || !/^[a-f0-9]{64}$/.test(pin.identity))
+        throw new LaunchBlocked('Open the WSL distribution and check Linux Git and project trust.')
+      let session: PtySession | undefined
+      let scheduleTab=''
+      let consumed = false
+      const title = scheduleTitle(row)
+      await startWslTab(profile, {
+        cli, title, launch: profile.launch, preset: profile.permissionPreset, resumeMode:'new', id:null,
+        ...(cli === 'copilot' ? {} : { config: profile.otherCli?.[cli] }),
+      }, false, undefined, undefined, undefined, (id, created) => {
+        session = created
+        scheduledTabs.set(created,row.id)
+        scheduleTab=id
+      }, undefined, {
+        action: 'schedule', authorized,
+        async guard(root) {
+          const live = await client.call({ op:'code-pin' })
+          if (root !== profile.wsl?.root || live.identity !== pin.identity || live.head !== pin.head)
+            throw new LaunchBlocked('Linux checkout changed. Check the project before retrying.')
+        },
+        initialArgs(file) {
+          authorized()
+          if (consumed || Date.now()-row.history[0]!.at > SCHEDULE_LATE_MS) throw new LaunchBlocked('Launch cancelled or too late.')
+          consumed = true
+          return scheduledArgs(cli,occurrence,row.text,file)
+        },
+      })
+      if (!consumed) throw new LaunchBlocked('Check the Linux CLI and project settings before retrying.')
+      const tab=tabsState.tabs.find(t=>t.id===scheduleTab)
+      if (cli==='copilot' && tab?.lastSessionId && session && linuxTabProfile(tab,session)) {
+        const store=workflows()
+        // The prompt is already running. A tracking failure must not offer to launch it again.
+        try {
+          if (store && !store.active(tab.lastSessionId)) store.submitted(tab.lastSessionId,projectId,row.text,{...taskContext(tab),origin:'automation'})
+        } catch (error) {
+          taskWarnings.warn(tab, error instanceof WorkflowTaskLimitError ? 'capacity' : 'save')
+        }
       }
+      return session?.lastSessionId ?? null
+    } finally {
+      release()
     }
-    return session?.lastSessionId ?? null
   }
   if (cli === 'claude' && !await claudeProjectTrusted([profile.path])) throw new LaunchBlocked('Open Claude Code and review folder trust first.')
   let launched: PtySession | undefined
@@ -14474,7 +14492,9 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
     if (wslResume && !savedProfile.wsl) throw new Error('The original WSL workspace is unavailable.')
     if (savedProfile.wsl) {
       if (catalogResume) throw new Error('Windows history cannot resume a WSL session.')
+      let releaseTools: (() => void) | undefined
       try {
+        releaseTools = wsl.tools.selection(savedProfile.wsl).hold()
         return await restartWslTab(tab, savedProfile, () => { stopRequested = true }, wslResume)
       } catch (error) {
         // A startup restore has no IPC caller to show the error. Keep the reason with a stopped tab
@@ -14489,7 +14509,7 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
           refreshMenus()
         }
         throw error
-      }
+      } finally { releaseTools?.() }
     }
     // A missing folder is never swapped for another one: the session stays where it is (a running process keeps
     // running) and its tab offers Check again or a replacement folder.
@@ -18497,6 +18517,47 @@ ipcMain.handle('desktop:select-workspace', (event) => {
 ipcMain.handle('desktop:wsl-distributions', event => {
   assertMainWindowSender(event)
   return listWslDistributions()
+})
+ipcMain.handle('desktop:wsl-tool-preferences', async (event, distro: unknown) => {
+  assertMainWindowSender(event)
+  if (!validDistribution(distro)) throw new Error('Choose a WSL distribution.')
+  await checkDistribution(distro)
+  assertMainWindowSender(event)
+  return wsl.tools.read(distro)
+})
+ipcMain.handle('desktop:wsl-save-tool-paths', async (event, distro: unknown, directories: unknown) => {
+  assertMainWindowSender(event)
+  if (!validDistribution(distro)) throw new Error('Choose a WSL distribution.')
+  const check = async () => {
+    await checkDistribution(distro)
+    assertMainWindowSender(event)
+    if (shuttingDown() || configWritesBlocked) throw new Error('Desktop cannot save Linux tool paths right now.')
+  }
+  await check()
+  return wsl.tools.save(distro, directories, async paths => {
+    const answer = await dialog.showMessageBox(mainWindow!, {
+      type: 'warning', title: 'Linux tools', message: `Trust these tool directories in ${distro.name}?`,
+      detail: 'Desktop will look here first for programs used by all workspaces, sessions, helpers and background checks in this distribution. Only add directories you trust.\n\n'
+        + paths.join('\n'),
+      buttons: ['Cancel', 'Trust and save'], cancelId: 0, defaultId: 0,
+    })
+    if (answer.response !== 1) throw new Error('Linux tool paths were not changed.')
+    assertMainWindowSender(event)
+    await checkWslToolDirectories(distro, paths)
+  }, check)
+})
+ipcMain.handle('desktop:wsl-inspect-tools', (event, distro: unknown) => {
+  assertMainWindowSender(event)
+  return wsl.inspectTools(distro)
+})
+ipcMain.handle('desktop:wsl-recheck-cli', (event, tabId: unknown) => {
+  assertTrustedIpcSender(event)
+  const tab = tabsState.tabs.find(t => t.id === tabId)
+  if (!tab?.wslDistro || !ownsSessionTerminal(event, tab.id) || (tab.status !== 'running' && tab.status !== 'approval-needed')
+    || !wslVersions.view(tab.id, desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId)?.wsl, tab.cli ?? 'copilot')) {
+    throw new Error('Recheck from the running WSL tab.')
+  }
+  return wslVersions.recheck(tab.id)
 })
 ipcMain.handle('desktop:wsl-browse', (event, distro: unknown, path: unknown) => {
   assertMainWindowSender(event)

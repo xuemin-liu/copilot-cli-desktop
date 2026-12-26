@@ -23,9 +23,11 @@ import { discoverRepos } from './git-discovery.js'
 import { registerGitIpc } from './git-ipc.js'
 import { GitService, type GitServiceOptions } from './git-service.js'
 import type { GitOperationResult } from './git-types.js'
-import { GitRunner, resolveGitExecutable } from './git-runner.js'
+import { GitRunner } from './git-runner.js'
+import { inspectLinuxTools, linuxCliVersion, resolveLinuxGit, verifyLinuxToolDirectories } from './wsl-linux-tools.js'
+import { wslToolDirectories, WslToolDirectoryError } from './wsl-tools.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
-import { linuxClis, LinuxDiscoveries, linuxSession, linuxSessionTitle, nativeProgram, resolveCli } from './wsl-linux-session.js'
+import { linuxClis, LinuxDiscoveries, linuxSession, linuxSessionTitle, resolveCli } from './wsl-linux-session.js'
 import { linuxSideFork, linuxSideSession } from './wsl-linux-side-chat.js'
 import { LinuxAttachments } from './wsl-linux-attachments.js'
 import { createContinuation, verifyContinuation } from './switch-destination.js'
@@ -46,6 +48,14 @@ import { encodeFrame, FrameReader, MAX_WSL_SESSION_WORKTREES, validSessionWorktr
 
 const profileId = process.argv[2]!
 const root = process.argv[3]!
+const directories = wslToolDirectories((process.env.PATH ?? '').split(':').slice(0, Number(process.argv[4] ?? 0)))
+const configuredPath = directories.length > 0
+// A connected workspace can outlive an nvm installation. Check before resolving a CLI, including
+// before operations that mask errors or change state. Git checks at its own resolution point.
+const cliRequests: ReadonlySet<WslRequest['op']> = new Set([
+  'launch', 'side-fork', 'cli-version', 'clis', 'rule-preflight', 'quota', 'tier-catalog',
+  'switch-read', 'switch-create', 'packs', 'change-pack', 'plugins', 'change-plugin',
+])
 const picker = profileId === 'picker'
 const migration = profileId === 'migration'
 const isRelay = profileId === 'meeting' || profileId === 'tools'
@@ -110,7 +120,8 @@ const trustStore: GitServiceOptions['trustStore'] = {
 
 let hooks: string | undefined
 async function gitRuntime() {
-  const executable = await resolveGitExecutable({ findExecutable: nativeProgram })
+  if (configuredPath) await verifyLinuxToolDirectories(directories)
+  const executable = await resolveLinuxGit(configuredPath)
   if (!executable) return null
   hooks ??= await mkdtemp(join(tmpdir(), 'copilot-desktop-hooks-'))
   return { executable, runner: new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: hooks }) }
@@ -313,6 +324,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     return request.op === 'meeting' ? dir : { dir, ...(helper.codexNode ? { node: helper.codexNode } : {}) }
   }
   if (picker && request.op === 'browse') return browse(request.path)
+  if (picker && request.op === 'inspect-tools') return inspectLinuxTools(configuredPath)
   if (picker || request.op === 'browse') throw new Error('The WSL folder picker cannot access project tools.')
   if (request.op === 'pause') return git.setPaused(request.paused)
   if (request.op === 'session-worktrees') {
@@ -373,6 +385,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
   if (request.op === 'read' || request.op === 'file-worktree') {
     try { await verifyRoot() } catch { return request.op === 'read' ? { status: 'root-missing' } : [] }
   } else await verifyRoot()
+  if (configuredPath && cliRequests.has(request.op)) await verifyLinuxToolDirectories(directories)
   switch (request.op) {
     case 'session-title': {
       const title = await linuxSessionTitle(root, request.source).catch(() => { throw new Error('Could not verify Linux session history.') })
@@ -383,6 +396,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     case 'switch-create':
       return linuxSwitch(request).catch(() => { throw new Error('Could not verify the Linux conversation. Check the session and its history before retrying.') })
     case 'clis': return linuxClis()
+    case 'cli-version': return linuxCliVersion(request.cli)
     case 'tier-catalog': return linuxCatalog(request.cli)
     case 'workflow-observe': return observeConversation(root,request.sessionId,request.launch).catch(()=>null)
     case 'workflow-checkout': {
@@ -469,6 +483,8 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       const git = runtime && { supported: runtime.executable.supported, runner: runtime.runner }
       if (request.op === 'fan-out-inspect') return inspectLinuxAttempt(root, request.name, git, trustStore)
       const base = await linuxFanOutBase(root, git, trustStore)
+      // The selected CLI directory may have disappeared while Git checked the repository.
+      if (configuredPath) await verifyLinuxToolDirectories(directories)
       await linuxSession(root, request.session)
       return base
     }
@@ -566,6 +582,10 @@ const reader = new FrameReader(({ id, request, publishResult, approvalResult, ch
   const work = handle(request as WslRequest, id)
   if (['change-pack', 'side-fork'].includes((request as WslRequest).op)) packWrites.add(work)
   void work.then(result => send({ id, result })).catch(error => {
+    // Use the bootstrap signal so a long path cannot crowd the recovery steps out of the error frame.
+    if (error instanceof WslToolDirectoryError) {
+      return send({ id, event: 'invalid-directory', index: directories.indexOf(error.directory) })
+    }
     send({ id, error: (error instanceof Error ? error.message : 'WSL request failed.').slice(0, 2048) })
   }).finally(() => packWrites.delete(work))
 })

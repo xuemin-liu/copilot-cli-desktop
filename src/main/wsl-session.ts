@@ -17,6 +17,7 @@ import { isSideChatOtherCli, otherCliSideChatWarning, SIDE_CHAT_PERMISSION_WARNI
 import { assertWslSideChatCommand } from './wsl-side-chat.js'
 import { validLinuxRoot } from './wsl-location.js'
 import { checkDistribution, wslLaunch } from './wsl-process.js'
+import { wslToolVersion } from './wsl-tools.js'
 import { validSnapshot, type WslSession } from './wsl-protocol.js'
 import { readWslSkillBundle } from './wsl-skills.js'
 import { sessionAttachments } from './wsl-attachments.js'
@@ -195,15 +196,23 @@ export const wslLaunchIds = new WeakMap<PtySession, string>()
  * Keeps the launch connection open while its session starts. That can take longer than an idle connection lasts, and usage
  * and limits are read only through it. Afterwards it has its full idle time again, so the observer can take it over.
  */
-async function duringStart<T>(client: WslClient, start: () => Promise<T>): Promise<T> {
+async function duringStart(client: WslClient, start: () => ReturnType<typeof spawnNodePty>) {
+  const releaseTools = client.toolSelection.hold()
   const release = client.started ? client.retainSession(() => {}) : undefined
-  try { return await start() } finally { release?.() }
+  try {
+    const pty = await start()
+    pty.onExit(releaseTools)
+    return pty
+  } catch (error) {
+    releaseTools()
+    throw error
+  } finally { release?.() }
 }
 
 export async function prepareWslSession(client: WslClient, request: WslSession, discovery: WslDiscoverySource, dimensions?: { cols: number; rows: number },
   meeting?: (session: PtySession) => WslRelayEndpoint, bundle?: { tools: string; explicitOnly: boolean },
   sessionTools?: (session: PtySession) => WslToolsEndpoint | undefined, checkSwitch?: ((cwd: string) => Promise<void>) | undefined, rule?: WslRuleLaunch,
-  observe?: (session: PtySession, client: WslClient, cli: WslSession['cli']) => () => void) {
+  observe?: (session: PtySession, client: WslClient, cli: WslSession['cli'], version: string) => () => void) {
   const { cli } = request
   if (rule && (checkSwitch || request.id !== null)) throw new Error('A rule starts a new Linux session.')
   if (request.side && (rule || checkSwitch)) throw new Error('A side chat only opens its own conversation.')
@@ -237,12 +246,14 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
     throw new Error('Linux Copilot could not verify restricted tools.')
   const spawnArgs = rule && (() => rule.initialArgs(command.program))
   const launchId = randomUUID()
-  const launch = wslLaunch(client.target, command.program, command.args, undefined, tools, undefined, launchId)
+  const { toolSelection } = client
+  const launchOptions = { tools, launchId, directories: toolSelection.directories }
+  const launch = wslLaunch(client.target, command.program, command.args, launchOptions)
   await checkDistribution(client.target)
   const session: PtySession = new PtySession({
     file: launch.file, args: launch.args, cwd: launch.cwd, ...dimensions,
     sessionId: command.sessionId,
-    ...(observe ? { onProcessStarted: () => observe(session, client, cli) } : {}),
+    ...(observe ? { onProcessStarted: () => observe(session, client, cli, command.version) } : {}),
     ...(command.sessionId === null && (cli === 'codex' || cli === 'antigravity')
       ? { sessionIdDiscovery: wslSessionDiscovery(discovery, cli, launchId) } : {}),
     screenCli: cli, processLabel: sessionCliLabel(cli) + ' in WSL', detectApprovals: cli === 'copilot',
@@ -269,7 +280,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
       options.signal?.addEventListener('abort', stop, { once: true })
       const connect = async <T>(kind: 'meeting' | 'tools', endpoint: WslRelayEndpoint, open: (relay: WslClient) => Promise<T>): Promise<T | undefined> => {
         const label = kind === 'meeting' ? 'meetings' : 'session tools'
-        const relay = new WslClient(kind, client.target, { relay: endpoint, disconnected: () => {
+        const relay = new WslClient(kind, client.target, { toolSelection, relay: endpoint, disconnected: () => {
           if (!stopping) session.emit('log', '\r\nWSL ' + label + ' are unavailable. Restart this tab to reconnect.\r\n')
         } })
         relays.push(relay)
@@ -317,7 +328,8 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
         const opened = endpoint && await openTools(endpoint)
         options.signal?.throwIfAborted()
         // Codex takes its overrides before a subcommand such as resume.
-        args = wslLaunch(client.target, command.program, [...opened?.mcp ?? [], ...command.args], dir, tools, opened?.dir, launchId).args
+        args = wslLaunch(client.target, command.program, [...opened?.mcp ?? [], ...command.args],
+          { ...launchOptions, meetingDir: dir, sessionDir: opened?.dir }).args
         if (request.requireStored) await checkDistribution(client.target)
         await checkSwitch?.(client.target.root)
         await rule?.guard(client.target.root)
@@ -332,7 +344,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
   return {
     session,
     config: {
-      cliVersion: command.version, sessionPermissionPreset: cli !== 'copilot' ? null : request.side ? 'read-only' as const : request.preset,
+      cliVersion: wslToolVersion(command.version), sessionPermissionPreset: cli !== 'copilot' ? null : request.side ? 'read-only' as const : request.preset,
       sessionPermissionMode: null,
       permissionWarning: !request.side ? command.warning : isSideChatOtherCli(cli) ? otherCliSideChatWarning(cli) : SIDE_CHAT_PERMISSION_WARNING,
       canFork: !request.side && (cli === 'copilot' ? supportsSessionFork(command.version) : isSideChatOtherCli(cli)), wslSkills,

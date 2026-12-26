@@ -17,7 +17,7 @@ const helper = await readFile(new URL('../dist/src/main/wsl-tool-helper.bundle.m
 const PNG = Buffer.from('89504e470d0a1a0a', 'hex').toString('base64')
 
 const launch = (root, command, args, dir) => {
-  const { file, args: argv, cwd, env } = wslLaunch({ ...distro, root }, command, args, undefined, undefined, dir)
+  const { file, args: argv, cwd, env } = wslLaunch({ ...distro, root }, command, args, { sessionDir: dir })
   return spawn(file, argv, { cwd, env, windowsHide: true, timeout: 60_000 })
 }
 const output = async child => {

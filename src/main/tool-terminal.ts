@@ -16,6 +16,7 @@ export interface TerminalSnapshot {
 }
 export interface TerminalViewHandoff { id: string; generation: string; cursor: number; content: string }
 interface Runtime {
+  releaseTools?: () => void
   profileId: string; state: TerminalSnapshot; pty?: PtyLike; closed: boolean; abort: AbortController
   kind: TerminalKind; inputRevision: number; hostFolder: string | null
   prompt?: BashPrompt | WslBashPrompt; identity?: ShellIdentity; exited?: Promise<void>
@@ -70,6 +71,7 @@ export class ToolTerminals {
   private readonly runtimes = new Map<string, Runtime>()
   private readonly closing = new Map<string, Promise<void>>()
   constructor(private readonly spawn: SpawnPtyFn = spawnNodePty, private readonly hooks?: {
+    wslToolSelection?(target: WslLocation): import('./wsl-tool-settings.js').WslToolSelection | undefined
     managed(profileId: string, id: string, config: TerminalConfig, signal: AbortSignal): Promise<PtyLike>
     started(profileId: string, id: string): void
     output(profileId: string, id: string, data: string): void
@@ -144,7 +146,10 @@ export class ToolTerminals {
       cwd = homedir()
       env = windowsShellEnvironment()
     }
-    const launch = target && kind === 'wsl' ? wslLaunch(target, 'shell') : terminalLaunch(kind, config, cwd ?? homedir())
+    const selection = target && kind === 'wsl' ? this.hooks?.wslToolSelection?.(target) : undefined
+    const launch = target && kind === 'wsl'
+      ? wslLaunch(target, 'shell', [], { directories: selection?.directories })
+      : terminalLaunch(kind, config, cwd ?? homedir())
     if ('env' in launch) env = launch.env
     // Native OpenSSH still runs on Windows in a WSL project. Supply system and profile paths
     // without inheriting credentials or Desktop's terminal helper from the host.
@@ -155,6 +160,7 @@ export class ToolTerminals {
     const runtime: Runtime = { profileId, kind, hostFolder, inputRevision: 0, state: { id, generation: randomUUID(), status: 'starting', output: '', cursor: 0, start: 0 }, closed: false, abort: new AbortController() }
     this.runtimes.set(id, runtime)
     try {
+      if (selection) runtime.releaseTools = selection.hold()
       const closing = this.closing.get(id)
       if (closing) {
         await closing
@@ -199,6 +205,7 @@ export class ToolTerminals {
         this.hooks?.streamed?.(profileId, { ...runtime.state, output: data, start: runtime.state.cursor - data.length })
       })
       pty.onExit(event => {
+        runtime.releaseTools?.()
         confirmExit()
         if (runtime.closed) return
         runtime.state.status = 'exited'
@@ -207,6 +214,7 @@ export class ToolTerminals {
         pty.dispose?.()
       })
     } catch (error) {
+      runtime.releaseTools?.()
       if (runtime.closed) throw error
       runtime.state.status = 'error'; runtime.state.error = error instanceof Error ? error.message : String(error)
       this.hooks?.closed(profileId, id, true)
@@ -250,6 +258,7 @@ export class ToolTerminals {
     const runtime = this.runtimes.get(id)
     if (!runtime || runtime.profileId !== profileId) return
     runtime.closed = true; runtime.abort.abort(); this.runtimes.delete(id)
+    runtime.releaseTools?.()
     const closed = runtime.pty?.closed
     if (closed) {
       this.closing.set(id, closed)

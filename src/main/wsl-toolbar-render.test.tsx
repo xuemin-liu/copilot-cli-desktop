@@ -2,10 +2,39 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { WslSessionInfo } from '../renderer/components/WslSessionInfo.js'
+import { WslToolReport } from '../renderer/components/WslTools.js'
 import { DesktopControlPanel, showDesktopControl } from '../renderer/components/DesktopControlPanel.js'
 import { AttachFiles } from '../renderer/components/WslFiles.js'
 import type { DesktopSessionTab } from './types.js'
 import { SESSION_CLIS, sessionCliLabel, type SessionCli } from './session-cli.js'
+
+test('Linux tools show resolved versions, paths, missing capabilities and distribution-specific update guidance', () => {
+  const report = renderToStaticMarkup(<WslToolReport tools={[
+    { tool: 'node', version: '24.1.0', path: '/nvm/bin/node', notes: [] },
+    { tool: 'copilot', version: '1.2.3', path: '/bin/gh', notes: ['Missing required session options: --name'] },
+    { tool: 'git', version: null, path: null, notes: ['Not found'] },
+  ]} />)
+  assert.match(report, /Node\.js.*24\.1\.0.*\/nvm\/bin\/node/)
+  assert.match(report, /\/bin\/gh.*--name.*How to update in Linux.*@github\/copilot/)
+  assert.match(report, /Git.*Unavailable.*Not found/)
+  for (const detached of [true, false]) {
+    const tab = { id: 'tab', status: 'running', cliVersion: '0.8.1' } as const
+    const live = { ...tab, wslCliCheck: { version: '0.9.1', checking: false } }
+    const render = (current: typeof tab) => renderToStaticMarkup(
+      <WslSessionInfo tab={current} distro="Ubuntu" cli="codex" detached={detached} />)
+    assert.match(render(live), /Running 0\.8\.1.*Installed 0\.9\.1.*Recheck Linux CLI.*@openai\/codex.*restart this tab/)
+    assert.match(render(tab), /Installed version unknown/)
+    assert.match(render(tab), /Restart this tab to reconnect/)
+    assert.doesNotMatch(render(tab), /Recheck Linux CLI/)
+    const side = { ...live, sideChat: true } as const
+    const sideInfo = render(side)
+    assert.match(sideInfo, /Ubuntu CLI version.*Recheck Linux CLI.*@openai\/codex/)
+    assert.doesNotMatch(sideInfo, /toolbar features|Fork into side chat|Manage skill packs|Allow terminal|Chat and invitations/)
+    const asleep = renderToStaticMarkup(<WslSessionInfo tab={{ ...side, status: 'dormant' }} distro="Ubuntu" cli="codex" detached={detached} />)
+    assert.match(asleep, /WSL · Ubuntu/)
+    assert.doesNotMatch(asleep, /button|Installed|Recheck/)
+  }
+})
 
 test('eligible WSL sessions share the monitor and revocation panel without a whole-display grant', () => {
   const tab = { id: 'tab-1', wslDistro: 'Ubuntu', wslSessionTools: 'ready' } as DesktopSessionTab
