@@ -352,6 +352,7 @@ interface Harness {
   beginQuit(): boolean
   waitForQuit(): Promise<void>
   configureGitHelperStop(stop: () => Promise<void>): void
+  configureGitPanelStop(stop: () => Promise<void>): void
   configureUsageStop(stop: () => Promise<void>): void
   updateSession(id: string, mode: 'idle' | 'busy' | 'fail' | 'stuck' | 'refuse' | 'blocked' | 'write'
     | 'retained' | 'pending' | 'picker' | 'approval' | 'omit'): void
@@ -2100,6 +2101,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           beginQuit() { let prevented = false; app.emit('before-quit', { preventDefault() { prevented = true; } }); return prevented; },
           waitForQuit: async () => { await quitCleanupForTest; },
           configureGitHelperStop(stop) { gitHelper.stop = stop; },
+          configureGitPanelStop(dispose) { gitService = { dispose }; },
           configureUsageStop(stop) { usageService = { stop, abort: async () => {} }; },
           configureBlockedConfig(work) { configWriteQueue = work; },
           updateSessionId(id, sessionId, atStop = false) {
@@ -4557,6 +4559,20 @@ test('quitting stops the Git helper last, after the sessions, the config write a
     assert.equal(harness.beginQuit(), false)
   })
 })
+
+test('repeated quits drain an active Git panel recovery once even without running sessions', async () => fixture(async harness => {
+  let finish!: () => void, calls = 0
+  const draining = new Promise<void>(resolve => { finish = resolve })
+  harness.configureGitPanelStop(() => { calls++; return draining })
+  assert.equal(harness.beginQuit(), true)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(harness.beginQuit(), true)
+  assert.equal(calls, 1)
+  finish()
+  await harness.waitForQuit()
+  assert.equal(harness.beginQuit(), false)
+  assert.equal(calls, 1)
+}))
 
 test('a Git helper that never exits cannot hold up quitting past the deadline', async (t) => fixture(async (harness) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })

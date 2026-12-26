@@ -16,7 +16,7 @@ import type { GitResolveBarProps } from '../renderer/components/GitResolveBar.js
 import { GitSyncBar, pullBlocker, pushBlocker } from '../renderer/components/GitSyncBar.js'
 import type { GitSyncBarProps } from '../renderer/components/GitSyncBar.js'
 import { GitBranchList, upstreamLabel } from '../renderer/components/GitBranchList.js'
-import { GitWorktreeList, StorageReport, removeBlocker, worktreeFlags } from '../renderer/components/GitWorktreeList.js'
+import { CacheRecoveryResult, GitWorktreeList, StorageReport, removeBlocker, worktreeFlags } from '../renderer/components/GitWorktreeList.js'
 import type { GitBranchListProps } from '../renderer/components/GitBranchList.js'
 import { GIT_PANEL_MIN_WIDTH, ProjectDock, SESSION_MIN_WIDTH, dockLayout } from '../renderer/components/ProjectDock.js'
 import type { GitBranchView, GitDiffView as GitDiff, GitProjectView, GitRepoSummary, GitWorktreeView } from './git-types.js'
@@ -580,6 +580,29 @@ test('storage preview is independent of removal eligibility and distinguishes in
   assert.match(report, /31 B in hard-linked/)
   assert.match(report, /Links skipped: 2/)
   assert.match(report, /No valid CACHEDIR.TAG/)
+})
+
+test('only eligible caches are selectable, with nothing selected, and recovery explains partial outcomes', () => {
+  const cache = { path: 'cache', kind: 'tagged' as const, bytes: 100, hardLinkedBytes: 0, skippedLinks: 0 }
+  const report = { candidates: [{ ...cache, selectionId: 'private-id' },
+    { ...cache, path: 'linked', readOnlyReason: 'Contains links.' }], incomplete: false, excluded: [] }
+  const show = (value: typeof report & { readOnlyReason?: string }) =>
+    renderToStaticMarkup(<StorageReport report={value} onRecover={() => assert.fail()} />)
+  const html = show(report)
+  assert.equal(html.match(/type="checkbox"/g)?.length, 1)
+  assert.doesNotMatch(html, /checked|private-id/)
+  assert.match(html, /disabled="">Move selected to recovery/)
+  assert.match(html, /Contains links/)
+  assert.doesNotMatch(show({ ...report, incomplete: true }), /checkbox|Move selected/)
+  const unsupported = show({ ...report, readOnlyReason: 'Read-only on this platform.' })
+  assert.doesNotMatch(unsupported, /checkbox|Move selected/)
+  assert.match(unsupported, /Read-only on this platform/)
+  const partial = renderToStaticMarkup(<CacheRecoveryResult result={{ folder: 'recovery-path', bytes: 100, moved: ['one'], failed: 'two', remaining: ['two', 'three'] }} />)
+  assert.match(partial, /100 bytes/)
+  assert.match(partial, /Not moved — two/)
+  assert.match(partial, /Not attempted — three/)
+  assert.match(partial, /recovery-path/)
+  assert.match(partial, /Copy path/)
 })
 
 test('worktree rows show GitHub merge evidence and refuse unverified removal', () => {

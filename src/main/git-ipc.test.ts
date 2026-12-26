@@ -16,7 +16,7 @@ function setup(options: { mainWindowId?: number; service?: boolean; untrusted?: 
     getCommitDetails: record('getCommitDetails'), getCommitDiff: record('getCommitDiff'),
     stage: record('stage'), unstage: record('unstage'), commit: record('commit'), commitSelected: record('commitSelected'), cancel: record('cancel'),
     fetch: record('fetch'), pull: record('pull'), push: record('push'),
-    inspectWorktreeStorage: record('inspectWorktreeStorage'), cancelStorage: record('cancelStorage'),
+    inspectWorktreeStorage: record('inspectWorktreeStorage'), cancelStorage: record('cancelStorage'), recoverWorktreeCaches: record('recoverWorktreeCaches'),
     getBranches: record('getBranches'), getWorktrees: record('getWorktrees'), removeWorktree: record('removeWorktree'), createBranch: record('createBranch'), switchBranch: record('switchBranch'), discard: record('discard'), amend: record('amend'), getHeadCommit: record('getHeadCommit'),
   }
   let service: GitService | null = options.service === false ? null : fake as unknown as GitService
@@ -42,7 +42,7 @@ const PROFILE = '0123456789abcdef'
 
 test('a moving panel can still read Git state and cancel work but cannot start a write', () => {
   const { call, sender, calls } = setup({ moving: true, gitWindow: { id: 2, profileId: PROFILE } })
-  for (const name of ['stage', 'unstage', 'commit', 'commit-selected', 'sync', 'amend', 'discard', 'worktree-remove', 'branch']) {
+  for (const name of ['stage', 'unstage', 'commit', 'commit-selected', 'sync', 'amend', 'discard', 'worktree-remove', 'worktree-storage-recover', 'branch']) {
     assert.throws(() => call('desktop:git-' + name, sender(2), PROFILE), /moving panel/)
   }
   call('desktop:git-status', sender(2), PROFILE, 'repo-3')
@@ -63,11 +63,24 @@ test('storage inspection and cancellation are scoped to the trusted sender and c
   assert.throws(() => call(channel + '-cancel', sender(), PROFILE, 'repo-1', 'bad'), /Invalid storage/)
 })
 
+test('cache recovery takes only a bounded list of distinct opaque IDs from a trusted Git window', () => {
+  const { call, sender, calls } = setup({ gitWindow: { id: 2, profileId: PROFILE } })
+  const request = 'a'.repeat(36)
+  const choice = 'b'.repeat(36)
+  const move = (ids: unknown, id = 2) => call('desktop:git-worktree-storage-recover', sender(id), PROFILE, 'repo-1', request, ids)
+  assert.throws(() => move([choice], 3), /main window/)
+  for (const invalid of [null, [], [choice, choice], new Array(1), [null], ['../cache'], ['node_modules'], Array(9).fill(choice)]) {
+    assert.throws(() => move(invalid), /Invalid (storage|cache)/)
+  }
+  move([choice])
+  assert.deepEqual(calls, [['recoverWorktreeCaches', 2, PROFILE, 'repo-1', request, [choice]]])
+})
+
 test('every channel is registered', () => {
   const { handlers } = setup()
   assert.deepEqual([...handlers.keys()].sort(), [
     'desktop:git-amend', 'desktop:git-branch', 'desktop:git-branches', 'desktop:git-cancel', 'desktop:git-close', 'desktop:git-commit', 'desktop:git-commit-details', 'desktop:git-commit-diff', 'desktop:git-commit-selected', 'desktop:git-diff', 'desktop:git-discard', 'desktop:git-head-commit', 'desktop:git-log', 'desktop:git-log-page', 'desktop:git-open', 'desktop:git-rescan',
-    'desktop:git-stage', 'desktop:git-status', 'desktop:git-sync', 'desktop:git-trust', 'desktop:git-turn-diff', 'desktop:git-turn-files', 'desktop:git-turns', 'desktop:git-unstage', 'desktop:git-worktree-remove', 'desktop:git-worktree-storage', 'desktop:git-worktree-storage-cancel', 'desktop:git-worktrees',
+    'desktop:git-stage', 'desktop:git-status', 'desktop:git-sync', 'desktop:git-trust', 'desktop:git-turn-diff', 'desktop:git-turn-files', 'desktop:git-turns', 'desktop:git-unstage', 'desktop:git-worktree-remove', 'desktop:git-worktree-storage', 'desktop:git-worktree-storage-cancel', 'desktop:git-worktree-storage-recover', 'desktop:git-worktrees',
   ])
 })
 

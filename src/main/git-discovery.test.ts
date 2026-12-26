@@ -71,6 +71,7 @@ test('nested repositories are found to depth three, skipping build folders, and 
   makeRepo(join(root, 'group', 'deep', 'c'))
   makeRepo(join(root, 'one', 'two', 'three', 'too-deep'))
   makeRepo(join(root, 'node_modules', 'pkg'))
+  makeRepo(join(root, 'Desktop cache recovery-374348a3-c2e0-48dd-8671-ccb9bec0aaed', 'cache'))
   makeRepo(join(root, 'a', 'inner'))
   const result = await discoverRepos(root)
   assert.deepEqual(result.repos.map(repo => repo.relativePath), ['a', join('group', 'b'), join('group', 'deep', 'c')])

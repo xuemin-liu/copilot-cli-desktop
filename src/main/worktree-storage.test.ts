@@ -1,12 +1,82 @@
 import assert from 'node:assert/strict'
-import { linkSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { createGitFixture, folderLink } from './fixtures/git-fixture.js'
+import { emptyResult } from './git-process.js'
 import type { GitRunner } from './git-runner.js'
-import { inspectStorage, storageRoot } from './worktree-storage.js'
+import { inspectWindowsPath } from './windows-reparse.js'
+import { inspectStorage, safeStorageName, storageCheckout, storageRoot } from './worktree-storage.js'
 
 const tag = 'Signature: 8a477f597d28d172789f06886806bc55\n# tool\n'
+
+test('cache names must be unambiguous single Windows components', () => {
+  assert.ok(safeStorageName('缓存 node 📦'))
+  for (const name of ['aux.txt', 'lpt¹', 'COM0', 'conin$', '..', 'a/b', 'x\\y', 'x:y', 'foo.', 'foo ', '?', 'a*', 'a\u202eb', 'a\nb']) {
+    assert.equal(safeStorageName(name), false, name)
+  }
+})
+
+test('a failed storage query waits for the other Git reads before releasing the worktree', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'storage-drain-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  mkdirSync(join(root, 'cache'))
+  let release!: () => void, started!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  const checking = new Promise<void>(resolve => { started = resolve })
+  const runner = { run: async options => {
+    if (options.args.includes('ls-tree')) return emptyResult({ exitCode: 1 })
+    if (options.args.includes('ls-files')) await pending
+    if (options.args.includes('check-ignore')) started()
+    return emptyResult({ exitCode: 0 })
+  } } as GitRunner
+  let finished = false
+  const scan = inspectStorage(runner, root, new AbortController().signal).finally(() => { finished = true })
+  const refused = assert.rejects(scan, /incomplete/)
+  try {
+    await Promise.race([checking, refused])
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(finished, false)
+  } finally { release() }
+  await refused
+})
+
+test('storage registration includes missing worktrees beyond the display limit and rejects duplicate or truncated results', async () => {
+  const main = resolve('main')
+  const root = resolve('work')
+  const record = (path: string) => 'worktree ' + path + '\0HEAD ' + 'a'.repeat(40) + '\0detached\0\0'
+  const records = [main, root, ...Array.from({ length: 200 }, (_, index) => resolve(String(index)))].map(record)
+  let output = records.join('')
+  const runner = { run: async () => emptyResult({ exitCode: 0, stdout: Buffer.from(output) }) }
+  const check = () => storageCheckout(runner, main, root, new AbortController().signal)
+  assert.equal((await check()).overlap, false)
+  output += record(join(root, 'cache', 'missing')).replace('detached', 'prunable gitdir file points to non-existent location')
+  assert.equal((await check()).overlap, true)
+  output += record(root)
+  await assert.rejects(check(), /incomplete/)
+  output = records.join('').slice(0, -1)
+  await assert.rejects(check(), /incomplete/)
+})
+
+test('a tracked NTFS short name excludes the corresponding long name', { skip: process.platform !== 'win32' }, async t => {
+  const f = await createGitFixture()
+  if (!f) return t.skip('git unavailable')
+  t.after(() => f.cleanup())
+  const root = f.repo('main')
+  const name = 'very long cache directory'
+  const cache = join(root, name)
+  mkdirSync(cache)
+  const alias = inspectWindowsPath(cache)?.shortName
+  if (!alias) return t.skip('8.3 aliases disabled on this volume')
+  writeFileSync(join(root, '.gitignore'), name + '/\n')
+  writeFileSync(join(cache, 'CACHEDIR.TAG'), tag)
+  const oid = f.plain(root, 'rev-parse', 'HEAD:a.txt').trim()
+  f.plain(root, 'update-index', '--add', '--cacheinfo', '100644,' + oid + ',' + alias + '/tracked')
+  const report = await inspectStorage(f.runner, root, new AbortController().signal)
+  assert.deepEqual(report.candidates, [])
+  assert.match(report.excluded[0]!.reason, /Short name tracked/)
+})
 
 test('storage inspection measures only ignored, untracked installations and tagged folders without changing the checkout', async t => {
   const f = await createGitFixture()
@@ -130,4 +200,22 @@ test('linked evidence is never used to qualify an ignored directory', async t =>
   assert.equal(report.incomplete, true)
   assert.deepEqual(report.candidates, [])
   assert.equal(report.excluded.length, 2)
+})
+
+test('a cache tag cannot authorize a private environment file or the recovery journal name', async t => {
+  const f = await createGitFixture()
+  if (!f) return t.skip('git unavailable')
+  t.after(() => f.cleanup())
+  const root = f.repo('main')
+  writeFileSync(join(root, '.gitignore'), 'cache/\nrestore.jsonl/\n')
+  for (const name of ['cache', 'restore.jsonl']) {
+    mkdirSync(join(root, name))
+    writeFileSync(join(root, name, 'CACHEDIR.TAG'), tag)
+  }
+  writeFileSync(join(root, 'cache/.env.production'), 'local')
+  const proofs = new Map()
+  const report = await inspectStorage(f.runner, root, new AbortController().signal, undefined, proofs)
+  assert.equal(report.candidates.length, 2)
+  for (const candidate of report.candidates) assert.match(candidate.readOnlyReason!, /private environment file or an ambiguous name/)
+  assert.equal(proofs.size, 0)
 })

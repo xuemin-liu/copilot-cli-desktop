@@ -3,7 +3,7 @@ import { formatReviewText } from '../../main/git-review-format.js'
 import { errorMessage } from '../errors.js'
 import { GitRequestContext } from '../git-request.js'
 import { formatFileSize } from '../file-viewers.js'
-import type { GitWorktreePull, GitWorktreeView, WorktreeStorageReport } from '../../main/git-types.js'
+import type { GitOperationResult, GitWorktreePull, GitWorktreeView, WorktreeStorageReport } from '../../main/git-types.js'
 
 export interface WorktreeSession {
   /** Canonical worktree folder the session runs in. */
@@ -22,6 +22,7 @@ export interface GitWorktreeListProps {
   /** A write is running: nothing can be removed. */
   locked?: boolean
   onRemove?(worktree: GitWorktreeView): void
+  onRecover?(request: string, ids: string[]): void
   onCheckGithub?(path: string): void
 }
 
@@ -70,19 +71,66 @@ export function removeBlocker(worktree: GitWorktreeView, sessions: readonly Work
   return null
 }
 
-export function StorageReport({ report }: { report: WorktreeStorageReport }): JSX.Element {
+function RecoveryFolder({ folder }: { folder: string }): JSX.Element {
+  const [message, setMessage] = useState('')
+  return <div className="git-cache-folder">
+    <bdi>{formatReviewText(folder)}</bdi>
+    <button type="button" onClick={() => {
+      void window.copilotDesktop.copyText(folder).then(() => setMessage('Copied'), () => setMessage('Select the path to copy it manually.'))
+    }}>Copy path</button>
+    {message && <span role="status">{message}</span>}
+  </div>
+}
+
+export function CacheRecoveryResult({ result }: { result: NonNullable<GitOperationResult['cacheRecovery']> }): JSX.Element {
   return <div className="git-storage-report">
-    <p>Read-only snapshot of top-level folders. Sizes estimate logical file data. Disk space freed would vary. External processes cannot be ruled out.</p>
+    <p>Recoverable data · {result.bytes >= 1024 && <>{formatFileSize(result.bytes)} · </>}{result.bytes.toLocaleString()} bytes</p>
+    <ul>{result.moved.map(name => <li key={name}>{formatReviewText(name)}/</li>)}</ul>
+    {result.remaining.map(name => <p key={name}>{result.failed === name ? 'Not moved' : 'Not attempted'} — {formatReviewText(name)}/</p>)}
+    <RecoveryFolder folder={result.folder} />
+    <p>To restore, move the folders back to the checkout without overwriting new files.
+      To free disk space, dispose of the recovery files yourself. Desktop keeps them even if you remove the worktree.</p>
+  </div>
+}
+
+export function StorageReport({ report, locked, onRecover }: {
+  report: WorktreeStorageReport; locked?: boolean; onRecover?(ids: string[]): void
+}): JSX.Element {
+  const [selected, setSelected] = useState<string[]>([])
+  const offer = onRecover && !report.incomplete && !report.readOnlyReason && report.candidates.some(item => item.selectionId)
+  const bytes = report.candidates.reduce((sum, item) => sum + (item.selectionId && selected.includes(item.selectionId) ? item.bytes : 0), 0)
+  return <div className="git-storage-report">
+    <p>Snapshot of top-level folders. Sizes estimate logical file data. External processes cannot be ruled out.</p>
+    {report.readOnlyReason && <p>{report.readOnlyReason}</p>}
     {report.incomplete && <p role="alert">Inspection incomplete. Some folders could not be measured.</p>}
+    {!!report.recoveryFolders?.length && <details>
+      <summary>Previous recovery folders ({report.recoveryFolders.length})</summary>
+      <p>Check restore.jsonl and the folders on disk. Move them back to restore, or dispose of them to free space.</p>
+      {report.recoveryFolders.map(folder => <RecoveryFolder key={folder} folder={folder} />)}
+    </details>}
     {!report.candidates.length && <p>No verified cache candidates found.</p>}
     {report.candidates.map(item => <div key={item.path}>
-      <strong><bdi>{formatReviewText(item.path)}/</bdi> · {formatFileSize(item.bytes)}</strong>
+      <label>
+        {offer && item.selectionId && <input type="checkbox" checked={selected.includes(item.selectionId)}
+          disabled={locked || (selected.length >= 8 && !selected.includes(item.selectionId))}
+          onChange={event => {
+            const id = item.selectionId!
+            setSelected(event.target.checked ? [...selected, id] : selected.filter(key => key !== id))
+          }} />}
+        <strong><bdi>{formatReviewText(item.path)}/</bdi> · {formatFileSize(item.bytes)}</strong>
+      </label>
       <p>{item.kind === 'dependencies'
         ? 'Ignored local dependencies with an install marker. Reinstall with the project’s package manager.'
         : 'Ignored folder marked by CACHEDIR.TAG. Verify that its tool can regenerate the contents.'}</p>
       {item.hardLinkedBytes > 0 && <p>Includes {formatFileSize(item.hardLinkedBytes)} in hard-linked files, possibly shared.</p>}
       {item.skippedLinks > 0 && <p>Links skipped: {item.skippedLinks}</p>}
+      {item.readOnlyReason && <p>{item.readOnlyReason}</p>}
     </div>)}
+    {offer && <div>
+      <p>Select up to 8 folders you can rebuild. Recovery keeps them beside the worktree until you dispose of them. No space is freed immediately.</p>
+      <button type="button" disabled={locked || !selected.length} onClick={() => onRecover(selected)}>Move selected to recovery…</button>
+      <span>{selected.length} selected · {formatFileSize(bytes)}</span>
+    </div>}
     {!!report.excluded.length && <details>
       <summary>Excluded ({report.excluded.length})</summary>
       {report.excluded.map(item => <p key={item.path}><bdi>{formatReviewText(item.path)}</bdi> — {item.reason}</p>)}
@@ -105,7 +153,7 @@ function canInspect(row: GitWorktreeView, sessions: readonly WorktreeSession[]):
 const rowKey = (row: GitWorktreeView): string => JSON.stringify([row.path, row.head, row.branch])
 
 /** The repository's worktrees: where each is, what it has checked out, which session uses it, and Remove for a merged, unused one. */
-export function GitWorktreeList({ worktrees, error, storage, feedback, sessions, locked = false, onRemove, onCheckGithub }: GitWorktreeListProps): JSX.Element {
+export function GitWorktreeList({ worktrees, error, storage, feedback, sessions, locked = false, onRemove, onRecover, onCheckGithub }: GitWorktreeListProps): JSX.Element {
   const { reportError, readSucceeded } = useContext(GitRequestContext)
   const [inspection, setInspection] = useState<Inspection | null>(null)
   const pending = useRef<{ request: string; cancel: () => void } | null>(null)
@@ -123,6 +171,7 @@ export function GitWorktreeList({ worktrees, error, storage, feedback, sessions,
   }, [worktrees, inspection, sessions, storage, error])
   const inspect = (row: GitWorktreeView): void => {
     if (!storage || !row.head) return
+    pending.current?.cancel()
     const { profileId, repoId } = storage
     const request = crypto.randomUUID()
     const current = { request, path: rowKey(row) }
@@ -132,8 +181,9 @@ export function GitWorktreeList({ worktrees, error, storage, feedback, sessions,
     } }
     const finish = (result: () => Inspection | null): void => {
       if (pending.current?.request !== request) return
-      pending.current = null
-      setInspection(result())
+      const next = result()
+      if (!next?.report) pending.current = null
+      setInspection(next)
     }
     void window.copilotDesktop.gitWorktreeStorage(profileId, repoId, request, row.path, { branch: row.branch, headOid: row.head })
       .then(report => finish(() => readSucceeded() ? { ...current, report } : null),
@@ -169,7 +219,11 @@ export function GitWorktreeList({ worktrees, error, storage, feedback, sessions,
                   <button type="button" onClick={clear}>{busy ? 'Cancel' : 'Dismiss'}</button>
                   {busy && <span role="status"> Inspecting…</span>}
                   {inspection.error && <p role="alert">{formatReviewText(inspection.error)}</p>}
-                  {inspection.report && <StorageReport report={inspection.report} />}
+                  {inspection.report && <StorageReport key={inspection.request} report={inspection.report} locked={locked}
+                    {...(onRecover ? { onRecover: (ids: string[]) => {
+                      setInspection(null)
+                      onRecover(inspection.request, ids)
+                    } } : {})} />}
                 </>}
               </div>}
               {onRemove && !worktree.main && (() => {

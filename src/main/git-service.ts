@@ -15,12 +15,13 @@ import type { DiscoveredRepo, SessionWorktree } from './git-discovery.js'
 import { boundText, countStatusEntries, groupStatusEntries, parseBranches, parseLog, parseNumstat, parsePublishedRefs, parseStagedRaw, parseStatusV2, parseWorktrees, splitNul } from './git-parse.js'
 import type { GitStatus, GitStatusEntry } from './git-parse.js'
 import { isLocalFilesystemPath } from './external-targets.js'
-import { inspectStorage, storageIndex, storageRoot } from './worktree-storage.js'
+import { checkCacheRoots, inspectStorage, storageCheckout, storageIndex, storageRoot, type CacheProof } from './worktree-storage.js'
+import { checkRecoverySite, describeRecovery, recoverCaches, recoveryFolder, type CacheSite, type RecoveryOutcome } from './worktree-cache-recovery.js'
 import type { WorktreeStorageReport } from './git-types.js'
 import { gitSucceeded } from './git-runner.js'
 import type { GitExecutable, GitRunOptions, GitRunResult, GitRunner } from './git-runner.js'
 import { commitSelectedIndex } from './git-selected-commit.js'
-import { isReviewable } from './git-review-format.js'
+import { formatReviewText, isReviewable } from './git-review-format.js'
 import { GitTrustStore, configItemsHash, repoTrustKey, scanRepoConfig } from './git-trust.js'
 import type { RepoConfigScan } from './git-trust.js'
 import { readUntrackedFile } from './git-untracked.js'
@@ -82,6 +83,8 @@ export interface GitServiceOptions {
   storageTerminalFolders?(): readonly string[]
   /** Reviewer areas have a separate lifetime and cleanup owner. */
   storageReviewerRoot?: string
+  /** Serialize the confirmed cache operation with a session reopening in the same checkout. */
+  withStorageWorktree?<T>(folder: string, operation: () => Promise<T>): Promise<T>
   /** Read-only GitHub API in the app's neutral working directory. */
   worktreeGithubApi?(signal: AbortSignal): Promise<GithubApi>
   /** Ask the person in a native window. Without it, anything that needs a confirmation is refused. */
@@ -117,7 +120,24 @@ export interface GitServiceOptions {
   concurrency?: number
 }
 
-type WorktreeLocalCheck = { identity: string } | { reason: string; code: GitOperationResult['reason']; unverified?: true }
+type WorktreeLocalCheck = { identity: string; storage?: { site: CacheSite; stillIdle(): boolean } }
+  | { reason: string; code: GitOperationResult['reason']; unverified?: true }
+interface StorageRequest {
+  subscriberId: number
+  profileId: string
+  repoId: string
+  request: string
+  path: string
+  expected: GitCommitHead
+  controller: AbortController
+}
+interface StoragePreview extends StorageRequest {
+  repo: RepoRuntime
+  identity: string
+  expires: number
+  choices: Map<string, CacheProof>
+  used: boolean
+}
 type WorktreePreview = { key: string; request: string | undefined; expires: number; result: Promise<Map<string, WorktreeMergeResult>> }
 const WORKTREE_PREVIEW_TTL_MS = 20_000
 
@@ -309,10 +329,9 @@ export class GitService {
   private readonly opening = new Map<string, symbol>()
   /** Writes in flight. They outlive a closed panel (the user asked for them) but not the app. */
   private readonly writeControllers = new Set<AbortController>()
-  private readonly inspections = new Set<{
-    subscriberId: number; profileId: string; repoId: string; request: string; path: string
-    controller: AbortController; done: Promise<WorktreeStorageReport>
-  }>()
+  private readonly inspections = new Set<StorageRequest & { done: Promise<WorktreeStorageReport> }>()
+  private readonly storagePreviews = new Map<number, StoragePreview>()
+  private readonly recovering = new Set<{ preview: StoragePreview; done: Promise<RecoveryOutcome> }>()
   private readonly removing = new Set<{ path: string }>()
   private readonly worktreePreviews = new Map<string, WorktreePreview>()
   private nextRepoNumber = 1
@@ -388,9 +407,7 @@ export class GitService {
   }
 
   private release(subscriberId: number, profileId: string): void {
-    for (const scan of this.inspections) {
-      if (scan.subscriberId === subscriberId && scan.profileId === profileId) scan.controller.abort()
-    }
+    this.revokeStorage(scan => scan.subscriberId === subscriberId && scan.profileId === profileId)
     const mine = this.subscriptions.get(subscriberId)
     const project = mine?.get(profileId)
     if (!mine || !project) return
@@ -436,6 +453,7 @@ export class GitService {
   setPaused(paused: boolean): void {
     if (this.paused === paused) return
     this.paused = paused
+    if (paused) this.revokeStorage(() => true)
     for (const project of this.projects.values()) {
       if (paused) {
         clearTimeout(project.debounce)
@@ -478,6 +496,7 @@ export class GitService {
 
   async rescan(subscriberId: number, profileId: string): Promise<GitProjectView> {
     const project = this.projectFor(subscriberId, profileId)
+    this.revokeStorage(scan => this.subscriptions.get(scan.subscriberId)?.get(scan.profileId) === project)
     if (!await this.forceRefresh(project, { subscriberId, profileId, rescan: true })) {
       throw new GitCancelledError()
     }
@@ -1000,6 +1019,9 @@ export class GitService {
     const request = this.options.writeSignal?.()
     const run = async (): Promise<GitOperationResult> => {
       if (this.disposed || request?.aborted) return this.outcome({ ok: false, reason: 'cancelled', message: 'Cancelled.' })
+      if ([...this.recovering].some(({ preview }) => this.conflictsWithRecovery(repo, preview))) {
+        return this.outcome({ ok: false, reason: 'busy', message: 'Wait for worktree cache recovery to finish.' })
+      }
       const resolver = this.options.resolverFor?.(repo.discovered.root)
       if (resolver?.working) {
         return this.outcome({ ok: false, reason: 'agent-working', message: `Copilot is working on this repository in "${resolver.title}". Wait for it to finish.`, status: repo.statusView })
@@ -1417,10 +1439,22 @@ export class GitService {
     return entry.result
   }
 
-  cancelStorage(subscriberId: number, profileId: string, repoId: string, request: string): void {
-    for (const scan of this.inspections) {
-      if (scan.subscriberId === subscriberId && scan.profileId === profileId && scan.repoId === repoId && scan.request === request) scan.controller.abort()
+  private conflictsWithRecovery(repo: RepoRuntime, preview: StoragePreview): boolean {
+    return sameFolder(repo.discovered.root, preview.repo.discovered.root) || isSameOrInside(repo.discovered.root, preview.path)
+  }
+
+  private revokeStorage(matches: (request: StorageRequest) => boolean): void {
+    for (const scan of this.inspections) if (matches(scan)) scan.controller.abort()
+    for (const [id, preview] of this.storagePreviews) {
+      if (matches(preview)) {
+        preview.controller.abort()
+        this.storagePreviews.delete(id)
+      }
     }
+  }
+
+  cancelStorage(subscriberId: number, profileId: string, repoId: string, request: string): void {
+    this.revokeStorage(scan => scan.subscriberId === subscriberId && scan.profileId === profileId && scan.repoId === repoId && scan.request === request)
   }
 
   /** Drain open directory handles before the final removal checks, including session-close cleanup. */
@@ -1428,56 +1462,93 @@ export class GitService {
     const guard = { path }
     this.removing.add(guard)
     try {
-      const matching = [...this.inspections].filter(scan => sameFolder(scan.path, path))
-      for (const scan of matching) scan.controller.abort()
-      if (matching.length) await Promise.allSettled(matching.map(scan => scan.done))
+      this.revokeStorage(scan => sameFolder(scan.path, path))
+      const pending = [
+        ...[...this.inspections].filter(scan => sameFolder(scan.path, path)).map(scan => scan.done),
+        ...[...this.recovering].filter(move => sameFolder(move.preview.path, path)).map(move => move.done),
+      ]
+      if (pending.length) await Promise.allSettled(pending)
       return await run()
     } finally {
       this.removing.delete(guard)
     }
   }
 
+  private async checkStorage(request: StorageRequest, repo: RepoRuntime, signal: AbortSignal) {
+    signal.throwIfAborted()
+    const { subscriberId, profileId, repoId, path, expected } = request
+    const project = this.projectFor(subscriberId, profileId)
+    const runtime = await this.runtimeFor(project, repo)
+    if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
+    await this.requireGate(project, repo, runtime, signal)
+    const { view, overlap } = await storageCheckout(runtime.runner, repo.discovered.root, path, signal)
+    if (!view || view.path !== path || view.head !== expected.headOid || view.branch !== expected.branch
+      || view.main || view.current || view.bare || view.locked !== null || view.prunable !== null || !view.head) {
+      throw new Error('Choose an available, unlocked linked worktree. Refresh if the checkout changed.')
+    }
+    if (this.options.storageReviewerRoot && isSameOrInside(view.path, this.options.storageReviewerRoot)) {
+      throw new Error('Storage inspection is unavailable in Desktop reviewer checkouts.')
+    }
+    const root = await storageRoot(view.path)
+    const local = await this.worktreeLocalCheck(profileId, runtime, repo, view, 'storage', signal)
+    if ('reason' in local) throw new Error(local.reason)
+    const storage = local.storage
+    const current = this.options.resolveProject(profileId)
+    if (!storage || !current || !sameFolder(await realPathNative(current), project.path)) throw new GitStaleError()
+    // Repeat this synchronously in the last step before each rename.
+    const stillIdle = () => {
+      signal.throwIfAborted()
+      if (this.isPaused() || this.options.resolveProject(profileId) !== current
+        || this.repoFor(this.projectFor(subscriberId, profileId), repoId) !== repo || !storage.stillIdle()
+        || [...this.removing].some(item => sameFolder(item.path, path))) {
+        throw new GitStaleError('The checkout or its sessions changed. Inspect storage again.')
+      }
+    }
+    stillIdle()
+    return { runner: runtime.runner, identity: JSON.stringify([root, local.identity, overlap]), site: storage.site, overlap, stillIdle }
+  }
+
   async inspectWorktreeStorage(subscriberId: number, profileId: string, repoId: string, request: string,
     path: string, expected: GitCommitHead): Promise<WorktreeStorageReport> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
-    if (!this.options.liveSessionFolders || this.paused || this.disposed || [...this.removing].some(item => sameFolder(item.path, path))) {
+    if (!this.options.liveSessionFolders || this.isPaused() || [...this.removing].some(item => sameFolder(item.path, path))
+      || [...this.recovering].some(move => sameFolder(move.preview.path, path))) {
       throw new Error('Storage inspection is unavailable for this worktree.')
     }
-    for (const scan of this.inspections) if (scan.subscriberId === subscriberId) scan.controller.abort()
+    const now = () => this.options.now?.().getTime() ?? Date.now()
+    this.revokeStorage(scan => scan.subscriberId === subscriberId)
+    for (const [id, entry] of this.storagePreviews) if (!entry.used && entry.expires <= now()) this.storagePreviews.delete(id)
     if (this.inspections.size >= 4) throw new Error('Other storage inspections are still running. Try again shortly.')
     const controller = new AbortController()
+    const context = { subscriberId, profileId, repoId, request, path, expected, controller }
     const timeout = AbortSignal.timeout(60_000)
     const signal = AbortSignal.any([controller.signal, timeout, project.abort.signal])
     const inspect = async (): Promise<WorktreeStorageReport> => {
-      const runtime = await this.runtimeFor(project, repo)
-      if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
-      const check = async (): Promise<string> => {
-        signal.throwIfAborted()
-        await this.requireGate(project, repo, runtime, signal)
-        const matches = await this.readWorktreeViews(runtime, repo.discovered.root, signal, path)
-        const [view] = matches
-        if (matches.length !== 1 || !view || view.path !== path || view.head !== expected.headOid || view.branch !== expected.branch
-          || view.main || view.current || view.bare || view.locked !== null || view.prunable !== null || !view.head) {
-          throw new Error('Choose an available, unlocked linked worktree. Refresh if the checkout changed.')
-        }
-        if (this.options.storageReviewerRoot && isSameOrInside(view.path, this.options.storageReviewerRoot)) {
-          throw new Error('Storage inspection is unavailable in Desktop reviewer checkouts.')
-        }
-        const root = await storageRoot(view.path)
-        const local = await this.worktreeLocalCheck(profileId, runtime, repo, view, 'storage', signal)
-        if ('reason' in local) throw new Error(local.reason)
-        return root + '/' + local.identity
-      }
-      const identity = await check()
-      const report = await inspectStorage(runtime.runner, path, signal)
-      if (await check() !== identity || this.repoFor(this.projectFor(subscriberId, profileId), repoId) !== repo) {
+      const { identity, runner, site, overlap } = await this.checkStorage(context, repo, signal)
+      const proofs = new Map<string, CacheProof>()
+      const report = await inspectStorage(runner, path, signal, undefined, proofs)
+      if (overlap) report.readOnlyReason = 'This checkout overlaps another registered worktree. This report is read-only.'
+      else await describeRecovery(site, report, signal)
+      if ((await this.checkStorage(context, repo, signal)).identity !== identity) {
         throw new Error('The checkout changed. Refresh and inspect again.')
       }
       signal.throwIfAborted()
+      if (!this.options.confirm || !this.options.withStorageWorktree || !this.options.storageTerminalFolders
+        || this.storagePreviews.size >= 16) report.readOnlyReason ??= 'Cache recovery is unavailable. Inspect again later.'
+      if (!report.readOnlyReason && !report.incomplete) {
+        const choices = new Map<string, CacheProof>()
+        for (const item of report.candidates) {
+          const proof = proofs.get(item.path)
+          if (!proof || item.readOnlyReason) continue
+          item.selectionId = randomUUID()
+          choices.set(item.selectionId, proof)
+        }
+        if (choices.size) this.storagePreviews.set(subscriberId, { ...context, repo, identity, choices, used: false, expires: now() + 300_000 })
+      }
       return report
     }
-    const scan = { subscriberId, profileId, repoId, request, path, controller, done: inspect() }
+    const scan = { ...context, done: inspect() }
     this.inspections.add(scan)
     try {
       return await scan.done
@@ -1487,6 +1558,103 @@ export class GitService {
       throw error
     } finally {
       this.inspections.delete(scan)
+    }
+  }
+
+  /** The renderer selects opaque entries. Only the main process knows what can be moved and where. */
+  async recoverWorktreeCaches(subscriberId: number, profileId: string, repoId: string, request: string,
+    ids: string[]): Promise<GitOperationResult> {
+    const preview = this.storagePreviews.get(subscriberId)
+    const stale = () => new GitStaleError('This selection is no longer valid. Inspect storage again.')
+    if (!preview || preview.used || preview.profileId !== profileId || preview.repoId !== repoId || preview.request !== request) throw stale()
+    preview.used = true
+    const { repo, path, controller } = preview
+    const confirm = this.options.confirm
+    const lock = this.options.withStorageWorktree
+    const current = () => {
+      if (controller.signal.aborted || (this.options.now?.().getTime() ?? Date.now()) >= preview.expires
+        || this.storagePreviews.get(subscriberId) !== preview || this.repoFor(this.projectFor(subscriberId, profileId), repoId) !== repo) throw stale()
+    }
+    try {
+      current()
+      if (!confirm || !lock || !ids.length || ids.length > 8 || new Set(ids).size !== ids.length) throw stale()
+      const items = ids.map(id => {
+        const item = preview.choices.get(id)
+        if (!item) throw stale()
+        return item
+      })
+      return await this.enqueueWrite(repo, async write => {
+        const signal = AbortSignal.any([write, controller.signal])
+        const check = async (abort: AbortSignal) => {
+          current()
+          const state = await this.checkStorage(preview, repo, abort)
+          if (state.identity !== preview.identity) throw stale()
+          return state
+        }
+        try {
+          const before = AbortSignal.any([signal, AbortSignal.timeout(60_000)])
+          const { site, runner, stillIdle } = await check(before)
+          const batch = { site, items, folder: recoveryFolder(path) }
+          await checkCacheRoots(runner, path, items, before)
+          await checkRecoverySite(batch)
+          current()
+          stillIdle()
+          const detail = [
+            'Linked worktree: ' + formatReviewText(path), '',
+            ...items.map(item => item.path + '/ (' + item.bytes.toLocaleString() + ' bytes)'),
+            '', 'Confirm that you can rebuild these folders or reinstall dependencies and have stopped all external tools. Desktop cannot detect every process or loaded module.',
+            '', 'Recovery folder: ' + formatReviewText(batch.folder),
+            'Move folders back to restore them. Disk space is freed only when you dispose of recovery files. No automatic deletion or reinstall.',
+          ].join('\n')
+          if (detail.length > 2_500) throw new Error('The selection is too long to confirm. Select fewer folders.')
+          if (!await confirm(profileId, { title: 'Move selected caches to recovery?', detail, danger: true, confirmLabel: 'Move to recovery' }, subscriberId)) {
+            return this.outcome({ ok: false, reason: 'cancelled', message: 'No caches moved. Inspect again to make a new selection.' })
+          }
+          // Do not wait for a user decision under the path/session guard. Cleanup must be able to
+          // invalidate an unanswered dialog without blocking on it.
+          current()
+          signal.throwIfAborted()
+          if ([...this.removing].some(item => sameFolder(item.path, path))
+            || [...this.recovering].some(item => sameFolder(item.preview.path, path))
+            || [...this.projects.values()].some(project => [...project.repos.values()].some(other =>
+              other !== repo && other.pendingWrites && this.conflictsWithRecovery(other, preview)))) throw stale()
+          this.revokeStorage(scan => scan !== preview && sameFolder(scan.path, path))
+          const scans = [...this.inspections].filter(scan => sameFolder(scan.path, path))
+          const abort = AbortSignal.any([signal, AbortSignal.timeout(60_000)])
+          const run = async () => {
+            await Promise.allSettled(scans.map(scan => scan.done))
+            return lock(path, async () => {
+              const state = await check(abort)
+              return recoverCaches(batch, abort, async () => {
+                const proofs = new Map<string, CacheProof>()
+                const report = await inspectStorage(state.runner, path, abort, undefined, proofs)
+                if (report.incomplete || items.some(item => {
+                  const next = proofs.get(item.path)
+                  return !next || next.root !== item.root || next.evidence !== item.evidence || next.tree !== item.tree || next.bytes !== item.bytes
+                })) throw stale()
+                const last = await check(abort)
+                await checkCacheRoots(last.runner, path, items, abort)
+                return () => { current(); last.stillIdle() }
+              })
+            })
+          }
+          const active = { preview, done: run() }
+          this.recovering.add(active)
+          try {
+            const { recovery, failure } = await active.done
+            return this.outcome({
+              ok: !failure, reason: failure ? 'failed' : null,
+              message: failure ? (recovery.moved.length ? failure : 'No folders moved. ' + failure) : 'Selected caches moved to recovery.',
+              ...(recovery.moved.length ? { cacheRecovery: recovery } : {}),
+            })
+          } finally { this.recovering.delete(active) }
+        } catch (error) {
+          if (signal.aborted) return this.outcome({ ok: false, reason: 'cancelled', message: 'Cache recovery cancelled. No folders moved.' })
+          throw error
+        }
+      })
+    } finally {
+      if (this.storagePreviews.get(subscriberId) === preview) this.storagePreviews.delete(subscriberId)
     }
   }
 
@@ -1544,16 +1712,17 @@ export class GitService {
         return unknown('Its Git settings need review.')
       }
       const where = { cwd: entry.root, signal }
-      const actual = await runtime.runner.run({ ...where, args: ['rev-parse', '--show-toplevel', '--absolute-git-dir'] })
-      const [actualRoot, actualGitDir] = actual.stdout.toString('utf8').trimEnd().split(/\r?\n/)
+      const args = ['rev-parse', '--show-toplevel', '--absolute-git-dir']
+      if (storage) args.push('--verify', 'HEAD')
+      const actual = await runtime.runner.run({ ...where, args })
+      const [actualRoot, actualGitDir, tip] = actual.stdout.toString('utf8').trimEnd().split(/\r?\n/)
       if (!gitSucceeded(actual) || !actualRoot || !actualGitDir
         || !sameFolder(await realPathNative(actualRoot), entry.root) || !sameFolder(await realPathNative(actualGitDir), entry.gitDir)) {
         return unknown('Git does not resolve to the selected linked checkout.')
       }
       let indexStamp = ''
       if (storage) {
-        const tip = await runtime.runner.run({ ...where, args: ['rev-parse', '--verify', 'HEAD'] })
-        if (!gitSucceeded(tip) || tip.stdout.toString().trim() !== view.head) return unknown('The checkout tip changed.')
+        if (tip !== view.head) return unknown('The checkout tip changed.')
         indexStamp = await storageIndex(entry.gitDir)
       } else {
         if (protectIgnored) {
@@ -1585,7 +1754,14 @@ export class GitService {
         return unknown('Its linked checkout identity changed.')
       }
       const identity = JSON.stringify([entry.root, entry.gitDir, ...stamps.map(stat => `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`)])
-      return { identity: identity + indexStamp }
+      if (!storage) return { identity }
+      return {
+        identity: JSON.stringify([identity, indexStamp, scan.hash, repo.scan?.hash]),
+        storage: {
+          site: { root: view.path, gitDir: entry.gitDir, branch: view.branch, checkout: createHash('sha256').update(identity).digest('hex') },
+          stillIdle: () => sameSet(folders, liveSet()),
+        },
+      }
     } catch {
       return unknown('Its checkout identity or local state could not be read.')
     }
@@ -2270,6 +2446,7 @@ export class GitService {
 
   async dispose(): Promise<void> {
     this.disposed = true
+    this.revokeStorage(() => true)
     for (const controller of this.writeControllers) controller.abort()
     const pending: Promise<void>[] = []
     for (const project of [...this.projects.values()]) {
@@ -2280,6 +2457,7 @@ export class GitService {
     this.opening.clear()
     this.worktreePreviews.clear()
     await Promise.allSettled([...this.inspections].map(scan => scan.done))
+    await Promise.allSettled([...this.recovering].map(move => move.done))
     await Promise.allSettled(pending)
   }
 }

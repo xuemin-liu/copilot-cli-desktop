@@ -1210,6 +1210,7 @@ const wsl = new WslWorkspaces({
 
 let gitService: GitService | null = null
 let gitServiceStopped = false
+let gitShutdown: Promise<void> | undefined
 /** A native page can be in front while a different session is selected in the launcher. */
 async function toggleBrowserGit(pageId: number): Promise<void> {
   const page = projectToolService?.pageOwner(pageId)
@@ -1398,6 +1399,7 @@ function gitServiceInstance(): GitService | null {
     }),
     storageTerminalFolders: () => projectToolService?.storageTerminalFolders() ?? [],
     storageReviewerRoot: reviewerAreaBase(),
+    withStorageWorktree: withSessionWorktree,
     // A dormant CLI may have only a saved checkout path. Keep it protected even before its first restart.
     liveSessionFolders: () => tabsState.tabs.flatMap((tab) => {
       if (tab.status !== 'dormant') return tab.status !== 'completed' && tab.status !== 'crashed' ? [tab.sessionCwd ?? null] : []
@@ -22419,6 +22421,8 @@ if (!app.requestSingleInstanceLock()) {
             cliQuotaService = null
             // Desktop control's workers load koffi's native addon from app.asar.unpacked.
             if (process.platform === 'win32') {
+              // Resolve the cache recovery bindings (including NtSetInformationFile) in the packaged main process.
+              if (process.arch === 'x64') await import('./windows-cache-recovery.js')
               // Exercise PTY shutdown under the packaged RunAsNode fuse, without a CLI install.
               const terminal = await spawnNodePty(windowsSystemExecutable('cmd.exe'), ['/d', '/q', '/k', 'echo', 'pty-ready'], {
                 cwd: windowsSystemDirectory(), env: process.env, cols: 80, rows: 24,
@@ -22512,7 +22516,9 @@ app.on('before-quit', (event) => {
   // Stop the Git panel first: it aborts every git process it started and refuses new ones.
   gitServiceStopped = true
   wslGitShutdown.abort()
-  void gitService?.dispose()
+  // A confirmed cache move can still be flushing its recovery record. Keep the original
+  // drain promise across repeated before-quit events, under the usual shutdown deadline.
+  gitShutdown ??= gitService?.dispose()
   // Codex and Antigravity may need a final store scan while stopping their PTYs.
   if (!managedTabs.size && !usageService) wsl.dispose()
   if (installInProgress && !preparingUpdate) dismissClosePromptForUpdate()
@@ -22527,7 +22533,7 @@ app.on('before-quit', (event) => {
   }
   clearTimeout(updateQuitTimer)
   const commandsStopped = stopBackgroundExec()
-  if (!commandsStopped && !hasWindowsPtys() && managedTabs.size === 0 && tempReviewers.list().length === 0 && !tieredReviews.hasActive() && !usageService && !cliQuotaService && !projectToolService && !desktopControl) return
+  if (!gitShutdown && !commandsStopped && !hasWindowsPtys() && managedTabs.size === 0 && tempReviewers.list().length === 0 && !tieredReviews.hasActive() && !usageService && !cliQuotaService && !projectToolService && !desktopControl) return
   event.preventDefault()
   quittingAllSessions = true
   // Each stopped session's 'exit' handler persists its final resume id via
@@ -22546,7 +22552,7 @@ app.on('before-quit', (event) => {
       clearTimeout(meetingPumpTimer ?? undefined)
       meetingHub.dispose()
       // Open meetings are saved as they stand, for the next start to restore.
-      await Promise.allSettled([commandsStopped, projectToolService?.dispose(), service?.stop(), quotaService?.stop(), meetingControl.close(), guestMcp.close(), ...meetingWrites.values(), guestSeatsWrite, desktopControl?.dispose()])
+      await Promise.allSettled([gitShutdown, commandsStopped, projectToolService?.dispose(), service?.stop(), quotaService?.stop(), meetingControl.close(), guestMcp.close(), ...meetingWrites.values(), guestSeatsWrite, desktopControl?.dispose()])
       // After everything above, which can still use git, and inside the deadline.
       await Promise.all([stopBackgroundGit(), stopPipedProcesses(), stopWindowsPtys()])
       desktopOverlay?.dispose()

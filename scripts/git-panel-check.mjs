@@ -86,7 +86,7 @@ if (!process.versions.electron) {
     const code = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', accept) })
     assert.equal(code, 0, 'Git panel check failed')
     assert.equal(JSON.parse(await readFile(join(artifacts, 'result.json'), 'utf8')).passed, true)
-    console.log(storageOnly ? 'Git panel: on-demand worktree storage, cancellation and dismissal passed.' : activeSession ? 'Project tools: current-session prompt delivery, session switching, no destination UI and unavailable-session guards passed.' : cursorOnly ? 'Git cursor context: native pointer, terminal Enter, preload IPC, target isolation and invalidation passed.'
+    console.log(storageOnly ? 'Git panel: on-demand worktree storage, cancellation and recovery safeguards passed.' : activeSession ? 'Project tools: current-session prompt delivery, session switching, no destination UI and unavailable-session guards passed.' : cursorOnly ? 'Git cursor context: native pointer, terminal Enter, preload IPC, target isolation and invalidation passed.'
       : wslResubscribe ? 'Git panel: saved WSL comments and failed write feedback survive resubscription.'
       : subscriptionOnly ? 'Git panel: navigation lifecycle and subscription recovery work in Electron.'
         : 'Git panel: repositories, changes, diffs, history, trust review, add-to-prompt, live refresh, subscription recovery and teardown all work in Electron.')
@@ -112,7 +112,9 @@ if (!process.versions.electron) {
     await mkdir(workspace, { recursive: true })
     await writeFile(join(directory, 'gitconfig'), '[user]\n\tname = Check\n\temail = check@example.com\n[init]\n\tdefaultBranch = main\n')
     const git = (cwd, ...args) => execFileSync('git', args, { cwd, env: process.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
-    for (const name of ['alpha', 'beta', 'gamma']) {
+    // The storage check exercises a real linked worktree of alpha. Skip unrelated history
+    // and trust fixtures so their Git processes do not compete with storage inspections.
+    for (const name of storageOnly ? ['alpha'] : ['alpha', 'beta', 'gamma']) {
       const repo = join(workspace, name)
       await mkdir(repo)
       git(repo, 'init', '-q')
@@ -123,8 +125,6 @@ if (!process.versions.electron) {
       git(repo, 'commit', '-q', '-m', `init ${name}`)
     }
     const beta = join(workspace, 'beta')
-    git(beta, 'checkout', '-qb', 'other-tip')
-    git(beta, 'commit', '--allow-empty', '-qm', 'Other branch message')
     const alpha = join(workspace, 'alpha')
     git(alpha, 'config', 'core.filemode', 'false')
     await writeFile(join(alpha, 'a.txt'), 'one\ntwo\npreview A\npreview B\n') // multiple changed lines for the short-window check
@@ -134,23 +134,27 @@ if (!process.versions.electron) {
       await writeFile(join(alpha, 'other.txt'), 'not a match')
     }
     await writeFile(join(alpha, 'new.txt'), 'hello\n')               // untracked
-    git(join(workspace, 'gamma'), 'config', 'core.sshCommand', 'ssh -i check') // needs review
-    // A second setting hides a command behind 220 spaces: the review card must show all of it.
-    git(join(workspace, 'gamma'), 'config', 'filter.review.clean', `cat${' '.repeat(220)}; echo HIDDEN-COMMAND > review-marker.txt`)
-
-    // delta: 120 commits for history paging, and 31 staged files for the commit-message prompt.
     const delta = join(workspace, 'delta')
-    await mkdir(delta)
-    git(delta, 'init', '-q')
-    let stream = ''
-    for (let index = 1; index <= 120; index++) {
-      const message = `commit ${index}`
-      stream += `commit refs/heads/main\ncommitter Check <check@example.com> ${1_700_000_000 + index} +0000\ndata ${message.length}\n${message}\n${index === 1 ? 'M 100644 inline base.txt\ndata 5\nbase\n' : ''}\n`
+    if (!storageOnly) {
+      git(beta, 'checkout', '-qb', 'other-tip')
+      git(beta, 'commit', '--allow-empty', '-qm', 'Other branch message')
+      git(join(workspace, 'gamma'), 'config', 'core.sshCommand', 'ssh -i check') // needs review
+      // A second setting hides a command behind 220 spaces: the review card must show all of it.
+      git(join(workspace, 'gamma'), 'config', 'filter.review.clean', `cat${' '.repeat(220)}; echo HIDDEN-COMMAND > review-marker.txt`)
+
+      // delta: 120 commits for history paging, and 31 staged files for the commit-message prompt.
+      await mkdir(delta)
+      git(delta, 'init', '-q')
+      let stream = ''
+      for (let index = 1; index <= 120; index++) {
+        const message = `commit ${index}`
+        stream += `commit refs/heads/main\ncommitter Check <check@example.com> ${1_700_000_000 + index} +0000\ndata ${message.length}\n${message}\n${index === 1 ? 'M 100644 inline base.txt\ndata 5\nbase\n' : ''}\n`
+      }
+      execFileSync('git', ['fast-import', '--quiet'], { cwd: delta, env: process.env, input: stream, stdio: 'pipe' })
+      git(delta, 'reset', '-q', '--hard', 'main')
+      for (let index = 0; index < 31; index++) await writeFile(join(delta, `extra-${index}.txt`), `extra ${index}\n`)
+      git(delta, 'add', '.')
     }
-    execFileSync('git', ['fast-import', '--quiet'], { cwd: delta, env: process.env, input: stream, stdio: 'pipe' })
-    git(delta, 'reset', '-q', '--hard', 'main')
-    for (let index = 0; index < 31; index++) await writeFile(join(delta, `extra-${index}.txt`), `extra ${index}\n`)
-    git(delta, 'add', '.')
 
     const { GitService } = await import('../dist/src/main/git-service.js')
     const { GitRunner, resolveGitExecutable } = await import('../dist/src/main/git-runner.js')
@@ -185,6 +189,7 @@ if (!process.versions.electron) {
       sessionWorktrees: () => reportedWorktrees,
       liveSessionFolders: () => reportedWorktrees,
       storageTerminalFolders: () => storageTools?.storageTerminalFolders() ?? [],
+      withStorageWorktree: (_folder, run) => run(),
       confirm: async (_profileId, request) => { confirmations.push(request); return confirmAnswer },
       snapshotDirectory: copies,
       trash: async absolute => { await rename(absolute, join(bin, `${Date.now()}-${absolute.split(/[\\\\/]/).pop()}`)) },
@@ -286,8 +291,8 @@ if (!process.versions.electron) {
     await window.loadFile(join(out, 'index.html'))
 
     const ui = code => window.webContents.executeJavaScript(code)
-    const until = async (code, label) => {
-      const end = Date.now() + (wslResubscribe ? 30_000 : 12_000)
+    const until = async (code, label, timeout = wslResubscribe ? 30_000 : 12_000) => {
+      const end = Date.now() + timeout
       while (Date.now() < end) { if (await ui(code)) return; await delay(40) }
       const text = await ui('document.body.innerText.slice(0, 1500)')
       throw new Error(`Timed out: ${label}\n--- panel text ---\n${text}`)
@@ -343,7 +348,8 @@ ${point.missing}`)
     await ui('window.focus()')
 
     // 1. The panel opens on the repository with changes and lists the others.
-    await until('!!document.querySelector(".git-repo-selected")', 'repositories listed')
+    if (storageOnly) await until('!!document.querySelector(".git-tabs")', 'storage repository ready', 60_000)
+    else await until('!!document.querySelector(".git-repo-selected")', 'repositories listed')
     if (subscriptionOnly || wslResubscribe || storageOnly) {
       if (storageOnly) await checkStorage()
       else if (wslResubscribe) await checkWslResubscribe()
@@ -1923,7 +1929,7 @@ ${point.missing}`)
       const bytes = (await plainFs.promises.stat(archive)).size + 43
       const { formatFileSize } = await import('../dist/src/renderer/file-viewers.js')
       await clickByText('.git-tabs button', 'Branches')
-      await until('!!document.querySelector(".git-worktree-storage button")', 'dirty linked checkout offers Inspect storage')
+      await until('!!document.querySelector(".git-worktree-storage button")', 'dirty linked checkout offers Inspect storage', 60_000)
       assert.equal(await ui('!!document.querySelector(".git-storage-report")'), false)
       // A different workspace uses this checkout as its default terminal folder, without a session owner.
       const { ProjectToolService } = await import('../dist/src/main/project-tools.js')
@@ -1959,11 +1965,33 @@ ${point.missing}`)
       await clickByText('.git-worktree-storage button', 'Cancel')
       await until('!document.querySelector(".git-worktree-storage [role=status]")', 'cancel stopped the inspection')
       await clickByText('.git-worktree-storage button', 'Inspect storage')
-      await until(`document.querySelector(".git-storage-report")?.innerText.includes(${JSON.stringify(formatFileSize(bytes))})`, 'archive counted as a file')
+      // The real inspection is allowed up to 60 seconds, including Git subprocess startup.
+      await until(`document.querySelector(".git-storage-report")?.innerText.includes(${JSON.stringify(formatFileSize(bytes))})`, 'archive counted as a file', 60_000)
       await plainFs.promises.unlink(archive) // Electron must not retain an archive handle.
       await screenshot('storage.png')
       await clickByText('.git-worktree-storage button', 'Dismiss')
       await until('!document.querySelector(".git-storage-report")', 'storage snapshot dismissed')
+      if (process.platform === 'win32' && process.arch === 'x64') {
+        for (const answer of [false, true]) {
+          confirmAnswer = answer
+          await clickByText('.git-worktree-storage button', 'Inspect storage')
+          await until('!!document.querySelector(".git-storage-report input")', 'eligible recovery choice', 60_000)
+          assert.equal(await ui('document.querySelector(".git-storage-report input").checked'), false)
+          assert.equal(await ui('document.querySelector(".git-storage-report button").disabled'), true)
+          await click('.git-storage-report input')
+          await until('!document.querySelector(".git-storage-report button").disabled', 'explicit selection enables recovery')
+          await clickByText('.git-storage-report button', 'Move selected')
+          await until(answer ? '!!document.querySelector(".git-cache-folder bdi")' : 'document.body.innerText.includes("No caches moved")',
+            'cache recovery confirmation result', 70_000)
+          const prompt = confirmations.pop()
+          assert.equal(prompt.danger, true)
+          assert.match(prompt.detail, /cache\/ \(43 bytes\)/)
+          assert.equal(existsSync(join(storageTree, 'cache')), !answer)
+        }
+        const folder = await text('.git-cache-folder bdi')
+        assert.equal(await readFile(join(folder, 'cache', 'CACHEDIR.TAG'), 'utf8'), 'Signature: 8a477f597d28d172789f06886806bc55')
+        await screenshot('storage-recovery.png')
+      }
       git(alpha, 'worktree', 'remove', '--force', storageTree)
       results.worktreeStorage = true
     }

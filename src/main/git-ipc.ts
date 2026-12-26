@@ -121,7 +121,7 @@ export function registerGitIpc(deps: GitIpcDeps): void {
     event.sender.on('did-navigate', release)
     event.sender.on('destroyed', () => { release(); watched.delete(id) })
   }
-  const writes = new Set(['stage', 'unstage', 'commit', 'commit-selected', 'sync', 'amend', 'discard', 'worktree-remove', 'branch'])
+  const writes = new Set(['stage', 'unstage', 'commit', 'commit-selected', 'sync', 'amend', 'discard', 'worktree-remove', 'worktree-storage-recover', 'branch'])
   const handle = (channel: string, run: (service: GitService, event: GitIpcEvent, ...args: unknown[]) => unknown): void => {
     deps.ipcMain.handle(channel, (event: GitIpcEvent, ...args: unknown[]) => {
       const service = guard(event, args[0])
@@ -220,6 +220,11 @@ export function registerGitIpc(deps: GitIpcDeps): void {
     service.inspectWorktreeStorage(event.sender.id, profileIdArg(profileId), repoIdArg(repoId), storageRequest(request), worktreePathArg(path), expectedHeadArg(expected)))
   handle('desktop:git-worktree-storage-cancel', (service, event, profileId, repoId, request) =>
     service.cancelStorage(event.sender.id, profileIdArg(profileId), repoIdArg(repoId), storageRequest(request)))
+  handle('desktop:git-worktree-storage-recover', (service, event, profileId, repoId, request, ids) => {
+    if (!Array.isArray(ids) || !ids.length || ids.length > 8 || new Set(ids).size !== ids.length) throw new Error('Invalid cache selection')
+    return service.recoverWorktreeCaches(event.sender.id, profileIdArg(profileId), repoIdArg(repoId), storageRequest(request),
+      Array.from(ids, storageRequest))
+  })
   handle('desktop:git-worktree-remove', (service, event, profileId: unknown, repoId: unknown, path: unknown, expected: unknown) =>
     service.removeWorktree(event.sender.id, profileIdArg(profileId), repoIdArg(repoId), worktreePathArg(path), expectedHeadArg(expected)))
   handle('desktop:git-branch', (service, event, profileId: unknown, repoId: unknown, action: unknown, name: unknown, expected: unknown) => {
