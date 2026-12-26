@@ -1069,13 +1069,32 @@ test('Antigravity retries transient SQLite busy locks within budget and aborts p
     { source: 'local', text: 'Lock test goal. · Latest reply — Lock test reply.' })
   await lockerExited
 
-  // Hold lock indefinitely and verify aborting cancels promptly instead of waiting out the full retry budget.
+  // Abort once the first busy read has actually entered backoff, regardless of how long the read took.
   const longLocker = await spawnLocker()
   const controller = new AbortController()
-  const started = Date.now()
-  setTimeout(() => controller.abort(), 70)
-  await assert.rejects(generateCloseSummary('antigravity', id, launch, controller.signal), { name: 'AbortError' })
-  assert.ok(Date.now() - started < 400, 'abort during SQLite busy retry should cancel promptly')
+  const { signal } = controller
+  const listen = signal.addEventListener.bind(signal)
+  const removeListener = t.mock.method(signal, 'removeEventListener')
+  let backoffs = 0
+  let abortedAt: number | undefined
+  t.mock.method(signal, 'addEventListener', (...args: Parameters<typeof listen>) => {
+    listen(...args)
+    if (args[0] === 'abort' && ++backoffs === 1) queueMicrotask(() => {
+      abortedAt = performance.now()
+      controller.abort()
+    })
+  })
+
+  const started = performance.now()
+  await assert.rejects(generateCloseSummary('antigravity', id, launch, signal), { name: 'AbortError' })
+  const rejectedAt = performance.now()
+  assert.ok(abortedAt !== undefined, 'expected cancellation during SQLite backoff')
+  const elapsed = rejectedAt - abortedAt
+  const timing = `${(abortedAt - started).toFixed(1)} ms before abort, ${elapsed.toFixed(1)} ms after abort`
+  assert.ok(elapsed < 400, `SQLite cancellation should take less than 400 ms (${timing})`)
+  assert.equal(backoffs, 1, `SQLite retried after cancellation (${timing})`)
+  // Only the timeout path explicitly removes the listener. A later throwIfAborted() can also yield AbortError.
+  assert.equal(removeListener.mock.callCount(), 0, `SQLite backoff expired despite cancellation (${timing})`)
   longLocker.kill()
 })
 
