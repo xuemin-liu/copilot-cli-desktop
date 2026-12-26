@@ -120,6 +120,37 @@ test('a request joining workspace startup keeps the channel alive until it settl
   assert.equal(client.closed, true)
 })
 
+test('file polling and embedded images cannot start a worker or keep it awake', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const cold = createFixture('0123456789abcdef').client
+  t.after(() => cold.close())
+  const poll = { op: 'read', path: 'notes.md', known: 'r1', poll: true } as const
+  await assert.rejects(cold.call(poll))
+  await assert.rejects(cold.call({ op: 'file-worktree', workspace: '/project' }))
+  await assert.rejects(cold.call({ op: 'file-asset', path: 'notes.md', href: 'logo.png' }))
+  assert.equal(cold.started, false)
+  const { client, answer, flush } = await connected(t)
+  t.mock.timers.tick(29_000)
+  const read = client.call(poll)
+  await flush()
+  answer(2, { status: 'unchanged' })
+  assert.deepEqual(await read, { status: 'unchanged' })
+  const slow = client.call(poll)
+  await flush()
+  t.mock.timers.tick(1_000)
+  await assert.rejects(slow)
+  assert.equal(client.closed, true)
+})
+
+test('a WSL email is delivered to the host parser as the original bytes', async t => {
+  const { client, answer, flush } = await connected(t)
+  const raw = Buffer.from('Subject: 雪\r\n\r\nMessage\r\n')
+  const result = client.call({ op: 'read', path: '雪.eml', known: null })
+  await flush()
+  answer(2, { status: 'email-bytes', bytes: raw.toString('base64') })
+  assert.deepEqual(await result, { status: 'email-bytes', bytes: raw })
+})
+
 test('telemetry never starts a worker and timed out reads preserve shared session channels', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { client, child } = createFixture('0123456789abcdef')
@@ -588,6 +619,23 @@ test('a change that times out or loses its connection reports an unknown result 
       : /^Error: WSL disconnected during this change\. Its result is unknown\. Rescan before trying again\.$/)
     // Reads lose the connection as before: they changed nothing.
     await assert.rejects(read, ending === 'timeout' ? /WSL timed out\. Check the Linux workspace/ : /WSL disconnected\. Reopen the tab/)
+    assert.equal(client.closed, true)
+  }
+})
+
+test('a side chat fork may take three minutes, and one that was cut off says a copy may exist', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const ending of ['timed out', 'disconnected'] as const) {
+    const { client, exit, flush } = await connected(t)
+    const fork = client.call({ op: 'side-fork', cli: 'copilot', sourceId: '45e2a568-f602-49c7-952b-00ce0012cd89', own: true, title: 'Side' })
+    await flush()
+    assert.equal(client.busy, true, 'an update waits for it')
+    t.mock.timers.tick(180_000 - 1)
+    await flush()
+    assert.equal(client.closed, false)
+    if (ending === 'timed out') t.mock.timers.tick(1)
+    else exit(1)
+    await assert.rejects(fork, { message: `WSL ${ending} during the fork. A copy may have been saved: check the Linux CLI's session list before forking again.` })
     assert.equal(client.closed, true)
   }
 })

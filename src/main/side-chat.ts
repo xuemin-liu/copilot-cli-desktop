@@ -18,8 +18,10 @@ export function sideChatProfile<T extends WorkspaceProfile>(profile: T, capabili
       agent: '',
       worktree: false,
       maxAutopilotContinues: null,
-      remoteControl: 'disable',
-      remoteExport: 'disable',
+      // Current Copilot CLIs dropped these switches: remote control is `/remote` in the session, and export the person's own
+      // setting. Passing them there stops the launch. The tool allowlist, which does the restricting, never depends on them.
+      remoteControl: capabilities.supportedOptions.includes('--no-remote') ? 'disable' : 'inherit',
+      remoteExport: capabilities.supportedOptions.includes('--no-remote-export') ? 'disable' : 'inherit',
     },
   }
 }
@@ -42,6 +44,11 @@ export function otherCliSideChatWarning(cli: SideChatOtherCli): string {
   return cli === 'claude'
     ? 'Read, Grep and Glob only; no MCP servers. Hooks and commands you type are not limited.'
     : 'Read-only sandbox; approval requests refused; MCP servers, plugins, apps and hooks off. Commands you type are not limited.'
+}
+
+/** The short name of what a side chat may do: Codex runs commands, in a sandbox that cannot write. */
+export function sideChatBadge(tab: { cli?: OtherCli | undefined }): string {
+  return tab.cli === 'codex' ? 'Read-only sandbox' : 'Read/search only'
 }
 
 /**

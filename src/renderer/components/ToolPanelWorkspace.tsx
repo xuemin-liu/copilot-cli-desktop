@@ -11,6 +11,7 @@ import { ProjectDock } from './ProjectDock.js'
 import { BrowserPanel } from './BrowserPanel.js'
 import { GitPanel } from './GitPanel.js'
 import { FilePanel } from './FilePanel.js'
+import { wslKey } from '../../main/wsl-location.js'
 import { WorkspaceFolderPanel } from './WorkspaceFolderPanel.js'
 import { isShortcutModifier, isWindows } from '../platform.js'
 import { isNewTabKey, tabShortcutOwner } from '../tab-shortcuts.js'
@@ -88,14 +89,14 @@ function resolveProjectPrompt(project: ProjectTools, desktop: DesktopState, visi
     poppedOutTabIds: desktop.poppedOutTabIds,
     wslDistro: profile?.wsl?.name,
   })
-  // Git and Browser can paste text into a Linux CLI. Files and terminals still require a host session.
+  // Terminals still require a host session. Files can quote into the active Linux session.
   const prompt = profile?.wsl ? null : gitSession
   const browserPrompt = { promptTargetId: gitSession?.id ?? null, promptTextOnly: !!profile?.wsl }
   const promptTarget = gitSession ? { id: gitSession.id, title: gitSession.title, cwd: (profile?.wsl ? gitSession.wslWorktree?.path : gitSession.sessionCwd) ?? profile?.wsl?.root ?? profile?.path ?? null,
     manualOnly: !!profile?.wsl && !!gitSession.cli,
     gitNotesReady: Boolean(gitSession.gitNotesReady),
     taskBlocker: sessionTaskBlocker({ cli: gitSession.cli, status: gitSession.status, preset: gitSession.sessionPermissionPreset, sideChat: gitSession.sideChat === true, remote: gitSession.remote }) } : null
-  return { profile, sessions, launcher, prompt, browserPrompt, promptTarget }
+  return { profile, sessions, launcher, prompt, filePrompt: gitSession, browserPrompt, promptTarget }
 }
 
 function ToolsPanelShell({ activeProject, desktop, tools, open, chatTab, visibleMain, obscured, takeover, act, reportError }: Omit<Props, 'children'> & {
@@ -276,7 +277,10 @@ function ProjectToolsContent({ project, desktop, tools, chatActive, visibleMain,
   const action = (value: ToolsAction): void => act(project.profileId, value)
   const selected = chatActive ? undefined : project.tabs.find(tab => tab.id === project.activeId)
   const strip = panelTabs(project, project.documentPanel || desktop.windowSessionId ? [] : tools.global.tabs)
-  const { profile, sessions, launcher, prompt, browserPrompt, promptTarget } = resolveProjectPrompt(project, desktop, visibleMain)
+  const { profile, sessions, launcher, prompt, filePrompt, browserPrompt, promptTarget } = resolveProjectPrompt(project, desktop, visibleMain)
+  const folderOwner = sessions.find(session => (session.browserProfileId ?? session.id) === project.ownerId)
+  const worktree = profile?.wsl && folderOwner?.wslWorktree
+  const folderRoot = profile?.wsl && wslKey({ ...profile.wsl, root: worktree?.path ?? profile.wsl.root })
   // A Git view keeps its draft and running operation after its tab closes. Reuse
   // that view when its owner reopens Git, and carry the same view through promotion.
   const [gitViews, setGitViews] = useState<GitToolView[]>([])
@@ -335,14 +339,16 @@ function ProjectToolsContent({ project, desktop, tools, chatActive, visibleMain,
       const active = shown && selected?.id === tab.id
       const folder = active && strip.find(entry => entry.id === tab.originFolderId && entry.kind === 'folder' && !entry.detached)
       return <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-file-host" hidden={!active} role="tabpanel">
-        <FilePanel quoteTarget={prompt && prompt.id === desktop.activeTabId && !prompt.remote && !prompt.sideChat
-          ? { id: prompt.id, processId: prompt.processId, lastSessionId: prompt.lastSessionId } : null}
+        <FilePanel quoteTarget={filePrompt && filePrompt.id === desktop.activeTabId && !filePrompt.remote && !filePrompt.sideChat
+          && (!profile?.wsl || tab.file?.root === folderRoot)
+          ? { id: filePrompt.id, processId: filePrompt.processId, lastSessionId: filePrompt.lastSessionId } : null}
           profileId={project.profileId} tab={tab} active={active} onClose={() => action({ type: 'close', id: tab.id })}
           {...(folder ? { onBackToFolder: () => backToFolder(folder.id) } : {})} />
       </div>
     })}
-    {project.tabs.filter(tab => tab.kind === 'folder').map(tab => <WorkspaceFolderPanel key={`${tab.id}:${profile?.path ?? ''}`} profileId={project.profileId} tabId={tab.id}
-      workspaceName={profile?.name ?? 'Workspace'} ownerId={project.ownerId} active={shown && selected?.id === tab.id} />)}
+    {project.tabs.filter(tab => tab.kind === 'folder').map(tab => <WorkspaceFolderPanel key={`${tab.id}:${folderRoot ?? profile?.path ?? ''}`} profileId={project.profileId} tabId={tab.id}
+      expectedRoot={folderRoot} workspaceName={worktree?.path ?? profile?.wsl?.root ?? profile?.name ?? 'Workspace'}
+      ownerId={project.ownerId} active={shown && selected?.id === tab.id} />)}
     {project.tabs.filter(tab => tab.kind === 'sessions').map(tab => <DesktopSessionsPanel key={tab.id} tabId={tab.id}
       desktop={desktop} active={shown && selected?.id === tab.id} />)}
     {project.tabs.filter(tab => isTerminalKind(tab.kind) && !tab.detached).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-terminal-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">

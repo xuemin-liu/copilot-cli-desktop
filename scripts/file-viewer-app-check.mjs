@@ -94,6 +94,7 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
       const profile = createWorkspaceProfile(workspace)
       // Clipboard opens files from the workspace directly. A CLI may never start on CI.
       if (pass === 'clipboard') profile.manualSessionStart = true
+      else profile.tabs = [{ title: profile.name, lastSessionId: null }]
       const alternateProfile = { ...createWorkspaceProfile(outside), manualSessionStart: true }
       await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [profile, alternateProfile], activeProfileId: profile.id,
         openFilesOutsideWorkspace: pass === 'clipboard',

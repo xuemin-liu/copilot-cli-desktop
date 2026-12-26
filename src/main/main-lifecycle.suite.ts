@@ -9,8 +9,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { shardedTest as test } from './fixtures/sharded-test.js'
 import { build } from 'esbuild'
 import { detectApprovalPrompt } from './approval-heuristic.js'
-import { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, type DesktopConfig } from './desktop-config.js'
+import { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, writeDesktopConfig, type DesktopConfig } from './desktop-config.js'
 import { EMPTY_COPILOT_CAPABILITIES, type CopilotCapabilities } from './copilot-command.js'
+import { CODEX_SIDE_CHAT_ARGS, codexBuiltInMcpOffArgs } from './side-chat.js'
 import type { DesktopState, FanOutResult, RestoredTab, SessionHistoryEntry, WorkspaceProfile } from './types.js'
 import type { ToolsState, ToolTab } from './tool-tabs.js'
 import { workflowSessionAction } from './workflow-capabilities.js'
@@ -156,7 +157,7 @@ interface Harness {
   createMain(): Promise<DesktopState>
   /** `worktree`: the tab runs in that Linux worktree, as one Linux has just confirmed. */
   createWslCopilot(profileId: string, intent?: WslReviewIntent, worktree?: { path: string; name: string; branch: string | null }, browserProfileId?: string): Promise<string>
-  createWslCli(profileId: string, cli: SessionCli): Promise<string>
+  createWslCli(profileId: string, cli: SessionCli, intent?: WslReviewIntent, worktree?: { path: string; name: string; branch: string | null }): Promise<string>
   connectWslMeeting(tabId: string, policy?: 'read-only' | 'delivery' | 'review'): import('./wsl-meeting.js').WslMeeting
   startInvitationHost(tabId: string, reserved: number): string
   mockChatReviewers(): { root: string; op: string; turn?: import('./wsl-protocol.js').LinuxReviewTurn; code?: { head: string } }[]
@@ -171,7 +172,7 @@ interface Harness {
   wslAttachmentDraft(id: string): { empty: boolean; confirmRecipient: boolean }
   /** Answers in place of a Linux worker and the WSL folder picker, which no test machine is asked to have. `root` is
    * set when the request went through a session's connection rooted in a worktree. */
-  stubWsl(call: (profileId: string, request: { op: string; path?: string }, root?: string) => unknown, browse: (path: string) => string, connected?: () => boolean): void
+  stubWsl(call: (profileId: string, request: { op: string; path?: string }, root?: string) => unknown, browse: (path: string) => string, connected?: () => boolean, existing?: () => boolean): void
   /** After `stubWsl`: sessions can start, on an inert terminal, and nothing here ever runs wsl.exe. */
   startableWsl(connected?: boolean): void
   /** The app's own rules, without their timer. */
@@ -1009,10 +1010,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
             state.resolution = { kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '1.0.82', error: null, pathAdditions: ['C:/Program Files/nodejs'] }; syncWorkspaceState(); },
           createMain: () => createSessionTab(),
-          stubWsl(call, browse, connected = () => true) {
+          stubWsl(call, browse, connected = () => true, existing) {
             const rootOf = id => desktopConfig.profiles.find(profile => profile.id === id)?.wsl?.root;
             wsl.forProfile = id => ({ open: async () => {}, call: async request => call(id, request) });
             wsl.forSession = (id, root) => ({ call: async request => call(id, request, root == null || root === rootOf(id) ? undefined : root) });
+            if (existing) wsl.existingSession = (id, root) => existing() ? { ...wsl.forSession(id, root), target: { root } } : undefined;
             wsl.passive = async (id, root) => {
               if (!connected()) throw new Error('WSL disconnected');
               return wsl.forSession(id, root);
@@ -5801,14 +5803,43 @@ test('finishing startup restoration keeps a workspace added during the restore s
   assert.equal((await readDesktopConfig(join(directory, 'desktop.json'))).activeProfileId, added.activeProfileId)
 }))
 
-test('startup drops a pending fresh session after the user adds another workspace', async () => fixture(async (harness, directory) => {
+test('empty startup and CLI recovery wait for the user to start the first session', async () => {
+  for (const manual of [false, true]) for (const unresolved of [false, true]) await fixture(async (harness, directory) => {
+    const { profile, capabilities } = configure(harness, directory)
+    harness.recheckFinds(capabilities)
+    if (manual) profile.manualSessionStart = true
+    if (unresolved) harness.setUnresolvedCopilot()
+    await harness.restoreSaved()
+    if (unresolved) await harness.request('desktop:retry-resolution')
+    const state = await harness.request('desktop:get-state')
+    assert.equal(state.activeProfileId, profile.id)
+    assert.equal(state.activeTabId, null)
+    assert.deepEqual(state.tabs, [])
+    assert.equal(harness.spawns.length, 0)
+
+    const opened = await harness.request('desktop:create-tab', 'new', profile.id)
+    assert.equal(opened.tabs.length, 1)
+    assert.equal(opened.activeTabId, opened.tabs[0]!.id)
+    assert.equal(harness.spawns.length, 1)
+    await harness.request('desktop:close-tab', opened.activeTabId)
+    await harness.request('desktop:retry-resolution')
+    await harness.maintain('update')
+    assert.equal(harness.spawns.length, 1, 'a recheck or update must not reopen a closed session')
+    assert.deepEqual((await harness.request('desktop:get-state')).tabs, [])
+  })
+})
+
+test('legacy workspace activation drops a pending fresh session after the user adds another workspace', async () => fixture(async (harness, directory) => {
   const { profile } = configure(harness, directory)
   harness.createTestWindow()
   const folder = join(directory, 'project'); await mkdir(folder)
   harness.chooseFolder(folder)
   let releasePlan!: () => void
-  harness.blockSpawnPlan(new Promise<void>((resolve) => { releasePlan = resolve }))
-  const restoring = harness.restoreSaved()
+  let signalPlan!: () => void
+  const planning = new Promise<void>((resolve) => { signalPlan = resolve })
+  harness.blockSpawnPlanWhen(() => { signalPlan(); return true }, new Promise<void>((resolve) => { releasePlan = resolve }))
+  const restoring = harness.request('desktop:activate-profile', profile.id)
+  await planning
   let added: DesktopState
   try {
     added = await harness.request('desktop:select-workspace')
@@ -9980,17 +10011,22 @@ test('a failed fresh workspace launch never persists a phantom restore candidate
 }))
 
 test('manual CLI recheck and update restore only the selected workspace', async () => {
-  for (const operation of ['recheck', 'update']) await fixture(async (harness, directory) => {
+  for (const operation of ['recheck', 'update']) for (const empty of [false, true]) await fixture(async (harness, directory) => {
     const { profile, capabilities } = configure(harness, directory)
+    if (!empty) profile.tabs = [{ title: 'Selected workspace', lastSessionId: FORK }]
     const secondPath = join(directory, 'second'); await mkdir(secondPath)
     const second = createWorkspaceProfile(secondPath)
     second.tabs = [{ title: 'Other workspace', lastSessionId: SOURCE }]
-    harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile, second], activeProfileId: profile.id }, capabilities)
+    const config = { ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile, second], activeProfileId: profile.id }
+    await writeDesktopConfig(join(directory, 'desktop.json'), config)
+    harness.configure(config, capabilities)
+    harness.recheckFinds(capabilities)
     if (operation === 'recheck') await harness.request('desktop:retry-resolution')
     else await harness.maintain('update')
     const state = await harness.request('desktop:get-state')
     assert.equal(state.activeProfileId, profile.id)
-    assert.deepEqual(harness.spawns.map(spawn => spawn.cwd), [directory])
+    assert.deepEqual(harness.spawns.map(spawn => spawn.cwd), empty ? [] : [directory])
+    assert.equal(state.tabs.length, empty ? 0 : 1)
     await harness.flushConfig()
     const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
     assert.deepEqual(saved.profiles[1]!.tabs.map(tab => tab.lastSessionId), [SOURCE])
@@ -10018,13 +10054,16 @@ test('restoration preserves the saved order of adjacent parent and side-chat pai
   assert.deepEqual(saved.profiles[0]!.tabs.map(tab => tab.lastSessionId), expected)
 }))
 
-test('an empty selected workspace does not replace saved sessions with a new tab at startup', async () => fixture(async (harness, directory) => {
+for (const unresolved of [false, true]) test(`an empty selected workspace shows a saved session elsewhere on ${unresolved ? 'CLI recovery' : 'startup'}`, async () => fixture(async (harness, directory) => {
   const { profile, capabilities } = configure(harness, directory)
   const secondPath = join(directory, 'second'); await mkdir(secondPath)
   const second = createWorkspaceProfile(secondPath)
   second.tabs = [{ title: 'Saved', lastSessionId: SOURCE }]
   harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile, second], activeProfileId: profile.id }, capabilities)
+  harness.recheckFinds(capabilities)
+  if (unresolved) harness.setUnresolvedCopilot()
   await harness.restoreSaved()
+  if (unresolved) await harness.request('desktop:retry-resolution')
   const state = await harness.request('desktop:get-state')
   assert.deepEqual(state.tabs.map(tab => tab.lastSessionId), [SOURCE])
   assert.equal(state.activeProfileId, second.id)
@@ -11483,6 +11522,164 @@ test('a WSL new session in a worktree starts as a tab of the same workspace, in 
     /^Error: The worktree desktop-fix-login-[0-9a-f]+ was created, but its session did not start: Linux reported a folder Desktop cannot use\. To use it/)
   assert.equal(asked.at(-1)!.op, 'worktree')
   await unchanged('a new worktree')
+}))
+
+for (const cli of ['copilot', 'codex'] as const) test('WSL File quotes verify the ' + cli + ' recipient, checkout and draft without submitting', async () => fixture(async h => {
+  const location = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }
+  const project = createWorkspaceProfile(location, 'default', 'continue')
+  const worktree = { path: '/home/u/repo.worktrees/feature', name: 'feature', branch: 'feature' }
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  let focused = true
+  Object.assign(h.windowFor(), { isFocused: () => focused })
+  const path = 'src/雪.ts', revision = 'a'.repeat(64)
+  let reads = 0, changed = false
+  let duringRead: (() => void) | undefined
+  h.stubWsl((_id, request, root) => {
+    if (request.op === 'worktrees') return [worktree]
+    if (request.op === 'open') return { ok: true, path: request.path }
+    if (request.op === 'quote-source') {
+      assert.equal(root, worktree.path)
+      assert.deepEqual(request, { op: 'quote-source', path, revision })
+      reads++
+      duringRead?.()
+      if (changed) throw new Error('The file changed. Select the text again.')
+      return { path, text: 'before\none\ntwo\nafter' }
+    }
+    throw new Error('Unexpected operation ' + request.op)
+  }, path => path)
+  const id = await h.createWslCli(project.id, cli, undefined, worktree)
+  const spawn = h.spawns[0]!
+  spawn.pid = 4242
+  const line = '─'.repeat(32)
+  const rows = cli === 'copilot' ? [line, '❯', line, '← open sidebar · Interactive · Manual Approval · / commands']
+    : [line, '›', line, '? for shortcuts']
+  spawn.emitData('\x1b[?2004h\x1b[2J\x1b[H' + rows.join('\r\n'))
+  await waitFor(async () => (await h.request('desktop:get-state')).tabs.find(tab => tab.id === id)?.screenActivity,
+    value => value === 'idle', cli + ' idle')
+  const open = async (name: string) => {
+    assert.deepEqual(await h.request('desktop:open-file', { tabId: id }, name, null), { ok: true })
+    return (await h.request<{ projects: { activeId: string }[] }>('desktop:tools-state', 800)).projects[0]!.activeId
+  }
+  const other = await open(location.root + '/' + path)
+  const file = await open(path)
+  if (cli === 'codex') h.updateSessionId(id, null)
+  const tab = (await h.request('desktop:get-state')).tabs.find(item => item.id === id)!
+  const target = { id, processId: spawn.pid, lastSessionId: tab.lastSessionId }
+  const quote = {
+    target, path, revision, root: 'wsl:' + location.guid + ':' + worktree.path,
+    selection: { start: { line: 2, column: 0 }, end: { line: 3, column: 3 } }, excerpt: 'one\ntwo',
+  }
+  const send = (value = quote, fileId = file) => h.request<string>('desktop:file-quote', project.id, fileId, value)
+  const select = (id: string) => h.request('desktop:tools-action', project.id, { type: 'select', id })
+  await pause(350)
+  const cancelled = h.answerMessageBoxes(0)
+  assert.equal(await send(), '')
+  assert.equal(cancelled[0]?.title, 'Quote in prompt')
+  if (cli === 'codex') {
+    assert.equal(target.lastSessionId, null)
+    assert.match(cancelled[0]!.detail, /Confirm this is the intended conversation/)
+  }
+  focused = false
+  assert.match(await send(), /idle prompt/)
+  focused = true
+  await select(other)
+  assert.match(await send({ ...quote, root: 'wsl:' + location.guid + ':' + location.root }, other), /Linux checkout/)
+  await select(file)
+  assert.match(await send({ ...quote, target: { ...target, processId: -1 } }), /intended session/)
+  h.answerMessageBoxes(1, async () => { await select(other); await select(file) })
+  assert.match(await send(), /changed/)
+  assert.equal(reads, 0)
+  h.answerMessageBoxes(1)
+  changed = true
+  assert.match(await send(), /file changed/)
+  changed = false
+  assert.match(await send({ ...quote, excerpt: 'stale' }), /file changed/)
+  h.answerMessageBoxes(1, async () => { await h.request('desktop:write-tab', id, 'Explain') })
+  assert.match(await send(), /changed|ordinary prompt/)
+  assert.deepEqual(spawn.written, ['Explain'])
+  h.answerMessageBoxes(1)
+  assert.match(await send(), /Quote added/)
+  const fence = String.fromCharCode(96).repeat(3)
+  assert.deepEqual(spawn.written, ['Explain', '\x1b[200~\n\nFrom src/雪.ts:2–3\n' + fence + '\none\ntwo\n' + fence + '\x1b[201~'])
+  duringRead = () => h.updateSessionId(id, '99999999-2222-4333-8444-555555555555')
+  assert.match(await send(), /intended session|changed/)
+  assert.equal(spawn.written.length, 2)
+  if (cli === 'copilot') {
+    h.updateSessionId(id, null)
+    assert.match(await send({ ...quote, target: { ...target, lastSessionId: null } }), /idle prompt/)
+    assert.equal(spawn.written.length, 2)
+  }
+}))
+
+test('WSL Files follows the selected checkout and rejects stale listings and opens without falling back', async () => fixture(async h => {
+  const location = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }
+  const project = createWorkspaceProfile(location, 'default', 'continue')
+  const key = (folder: string) => 'wsl:' + location.guid + ':' + folder
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const first = { path: '/home/u/repo.worktrees/first', name: 'first', branch: 'first' }
+  const second = { path: '/home/u/repo.worktrees/second', name: 'second', branch: 'second' }
+  let confirmed = true, existing = false
+  const calls: string[] = []
+  let duringList: (() => Promise<unknown>) | undefined
+  h.stubWsl(async (_id, request, root) => {
+    calls.push(request.op + ' ' + (root ?? 'workspace'))
+    if (request.op === 'worktrees') return confirmed ? [first, second].filter(tree => tree.path === request.path) : []
+    if (request.op === 'file-worktree') {
+      assert.equal((request as { workspace?: string }).workspace, location.root)
+      return confirmed ? [first, second].filter(tree => tree.path === root) : []
+    }
+    if (request.op === 'list') {
+      await duringList?.()
+      return { entries: [{ name: root, kind: 'file' }], truncated: false }
+    }
+    if (request.op === 'open') return { ok: true, path: request.path }
+    if (request.op === 'read') {
+      assert.equal((request as { poll?: boolean }).poll, true)
+      return { status: 'unchanged' }
+    }
+    throw new Error('Unexpected operation ' + request.op)
+  }, path => path, () => true, () => existing)
+  const one = await h.createWslCopilot(project.id, undefined, first, 'first-owner')
+  const two = await h.createWslCopilot(project.id, undefined, second)
+  const activate = (id: string) => h.request('desktop:activate-tab', id)
+  const folder = async () => (await h.request<{ projects: { activeId: string }[] }>('desktop:tools-action',
+    project.id, { type: 'add', kind: 'folder' })).projects[0]!.activeId
+  const list = (id: string, path: string) => h.request('desktop:workspace-folder-list', project.id, id, '', false, key(path))
+  await activate(one)
+  const a = await folder()
+  assert.deepEqual(await list(a, first.path), { entries: [{ name: first.path, kind: 'file' }], truncated: false })
+  duringList = () => h.request('desktop:tools-action', project.id, { type: 'select', id: a })
+  assert.deepEqual(await list(a, first.path), { entries: [{ name: first.path, kind: 'file' }], truncated: false },
+    'selecting the active Files tab again must keep the pending listing')
+  duringList = () => activate(two)
+  assert.equal(await list(a, first.path), null)
+  duringList = undefined
+  const b = await folder()
+  assert.deepEqual(await list(b, second.path), { entries: [{ name: second.path, kind: 'file' }], truncated: false })
+  const open = (path: string) => h.request<{ ok: boolean }>('desktop:workspace-folder-open', project.id, b, '文档.md', key(path))
+  assert.deepEqual(await open(first.path), { ok: false, reason: 'canceled' })
+  confirmed = false
+  await assert.rejects(list(b, second.path), /worktree/)
+  await assert.rejects(open(second.path), /worktree/)
+  assert.ok(!calls.includes('list workspace') && !calls.some(call => call.startsWith('open ')))
+  confirmed = true
+  assert.equal((await open(second.path)).ok, true)
+  const panel = await h.request<{ projects: { activeId: string; tabs: { id: string; file?: { root: string } }[] }[] }>('desktop:tools-state', 800)
+  const { activeId, tabs } = panel.projects[0]!
+  assert.equal(tabs.find(tab => tab.id === activeId)?.file?.root, key(second.path))
+  calls.length = 0
+  const poll = () => h.request<{ status: string }>('desktop:file-read', project.id, activeId, 'r1', false, true)
+  await assert.rejects(poll(), /disconnected/)
+  assert.deepEqual(calls, [])
+  existing = true
+  assert.equal((await poll()).status, 'unchanged')
+  confirmed = false
+  assert.equal((await poll()).status, 'root-missing')
+  assert.deepEqual(calls, ['file-worktree ' + second.path, 'read ' + second.path, 'file-worktree ' + second.path])
 }))
 
 test('a WSL folder can refresh deliberately but repeated passive listings never request a launch', async () => fixture(async h => {
@@ -16900,9 +17097,7 @@ test('sandboxed PR review tabs enforce full isolation, provenance checks, close 
     await h.request('desktop:close-tab', hostTabId)
 
     // Legacy startup provenance filter: if an older version persisted a reviewer sessionId in desktop.json (both in an
-    // active workspace that becomes empty and an inactive workspace), restoreSavedWorkspaceTabs filters them out,
-    // opens a fresh default tab ONLY for the emptied active workspace, leaves the emptied inactive workspace without
-    // spawning a tab, and persists cleaned empty profile.tabs!
+    // active workspace and an inactive workspace), startup removes both without spawning replacement tabs.
     const inactiveRepo = join(directory, 'inactive-project')
     await mkdir(inactiveRepo, { recursive: true })
     const inactiveProfile = createWorkspaceProfile(inactiveRepo, 'default')
@@ -16914,29 +17109,22 @@ test('sandboxed PR review tabs enforce full isolation, provenance checks, close 
     await h.flushConfig()
 
     const afterLegacyRestore = await h.request('desktop:get-state')
-    assert.equal(
-      afterLegacyRestore.tabs.some((t) => t.lastSessionId === reviewSessionId || t.title === 'Review #42'),
-      false,
-      'legacy saved reviewer tabs are filtered out on startup restore',
-    )
-    assert.equal(
-      afterLegacyRestore.tabs.filter((t) => t.workspaceProfileId === profile.id).length,
-      1,
-      'emptied active workspace falls through to opening one fresh default tab',
-    )
-    assert.equal(
-      afterLegacyRestore.tabs.filter((t) => t.workspaceProfileId === inactiveProfile.id).length,
-      0,
-      'emptied inactive workspace does not spawn a live tab during background restore',
-    )
-    assert.equal(h.spawns.length - spawnsBeforeRestore, 1, 'only the active workspace spawned a fresh session')
+    assert.deepEqual(afterLegacyRestore.tabs, [])
+    assert.equal(afterLegacyRestore.activeTabId, null)
+    assert.equal(h.spawns.length, spawnsBeforeRestore)
     const cleanedConfig = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
     assert.deepEqual(cleanedConfig.profiles.find((p) => p.id === inactiveProfile.id)?.tabs, [], 'cleaned inactive profile.tabs is persisted')
-    assert.equal(
-      cleanedConfig.profiles.find((p) => p.id === profile.id)?.tabs.some((t) => t.lastSessionId === reviewSessionId),
-      false,
-      'cleaned active profile.tabs no longer contains the legacy reviewer sessionId',
-    )
+    assert.deepEqual(cleanedConfig.profiles.find((p) => p.id === profile.id)?.tabs, [], 'cleaned active profile.tabs is persisted')
+
+    profile.tabs = [{ title: 'Review #42', lastSessionId: reviewSessionId }]
+    inactiveProfile.tabs = [{ title: 'Saved elsewhere', lastSessionId: SOURCE }]
+    h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile, inactiveProfile], activeProfileId: profile.id }, capabilities)
+    await h.restoreSaved()
+    const fallback = await h.request('desktop:get-state')
+    assert.equal(fallback.activeProfileId, inactiveProfile.id)
+    assert.deepEqual(fallback.tabs.map(tab => tab.lastSessionId), [SOURCE])
+    assert.equal(fallback.activeTabId, fallback.tabs[0]!.id)
+    assert.equal(h.spawns.length, spawnsBeforeRestore + 1)
 
     // Unbound pre-beforePaste legacy crash handling:
     // 1) An unbound reservation whose isolated <root>/home/session-state/<uuid> exists has reviewer-specific evidence
@@ -18127,6 +18315,186 @@ test('a restored Claude Code side chat keeps its restrictions and pairing, and A
   assertSideChatEnvironment(sideSpawn.env)
   await assert.rejects(h.request('desktop:fork-side-chat', agy.id, CODEX_FORK, 'Side'), /Select a local main Copilot, Claude Code or Codex session/)
   await assert.rejects(h.request('desktop:fork-side-chat', side.id, FORK, 'Side'), /Select a local main Copilot, Claude Code or Codex session/)
+}))
+
+/** What Linux answers for the WSL side chat tests: verified forks, and commands with the restrictions of each CLI. */
+function linuxSideChats(h: Harness) {
+  const calls: { op: string; root: string | undefined; session?: import('./wsl-protocol.js').WslSession; sourceId?: string; own?: boolean; config?: unknown }[] = []
+  const linux = {
+    calls, worktrees: [] as unknown[], stored: new Set<string>(), version: '1.0.120',
+    fork: (_request: import('./wsl-protocol.js').LinuxSideForkRequest): unknown => { throw new Error('No fork expected') },
+    /** What the launch command of a side chat turns into on its way back. */
+    tamper: (args: string[]): string[] => args,
+  }
+  h.stubWsl((_profileId, request, root) => {
+    calls.push({ ...request, root } as never)
+    if (request.op === 'worktrees') return linux.worktrees
+    if (request.op === 'side-fork') return linux.fork(request as never)
+    if (request.op !== 'launch') throw new Error('No Linux here')
+    const { session } = request as unknown as { session: import('./wsl-protocol.js').WslSession }
+    const { cli, id, side } = session
+    const program = '/usr/bin/' + cli
+    if (!side) return { program, args: [], sessionId: id, version: linux.version, warning: null }
+    const open = cli === 'copilot' ? ['--resume=' + id] : cli === 'codex' ? ['resume', id!]
+      : linux.stored.has(id!) ? ['--resume', id!] : side.forkFrom ? ['--resume', side.forkFrom, '--fork-session', '--session-id', id!] : ['--session-id', id!]
+    const restricted = cli === 'copilot' ? [...open, '--available-tools=view,glob,grep,ask_user', '--mode=interactive']
+      : cli === 'claude' ? [...CLAUDE_RESTRICTIONS, ...open] : [...CODEX_SIDE_CHAT_ARGS, ...codexBuiltInMcpOffArgs(), ...open]
+    return { program, args: linux.tamper(restricted), sessionId: id, version: linux.version, warning: null }
+  }, path => path)
+  h.startableWsl()
+  return linux
+}
+
+const WSL_FEATURE = { path: '/home/u/repo.worktrees/feature', name: 'feature', branch: 'feature' }
+function wslSideChatConfig(directory: string, tabs: RestoredTab[]) {
+  const location = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }
+  // The workspace gives its own sessions full access. No side chat may inherit it.
+  const project = createWorkspaceProfile(location, 'full-access', 'continue')
+  project.otherCli = { claude: { approval: 'allow-all', model: 'workspace' }, codex: { approval: 'allow-all' } }
+  project.tabs = tabs
+  return { project, location, config: { ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, path: join(directory, 'desktop.json') }
+}
+
+for (const cli of ['copilot', 'claude', 'codex'] as const) for (const worktree of [false, true]) {
+  test(`a WSL ${cli} session ${worktree ? 'in a linked worktree ' : ''}forks a changed source into a side chat that stays restricted`, async () => fixture(async (h, directory) => {
+    const root = worktree ? WSL_FEATURE.path : undefined
+    const { config, path } = wslSideChatConfig(directory, [{ title: 'Main', lastSessionId: SOURCE, ...(cli === 'copilot' ? {} : { cli, otherCliConfig: { model: 'mine', approval: 'allow-all' } }),
+      ...(worktree ? { wslWorktree: WSL_FEATURE } : {}) }])
+    h.configure(config, EMPTY_COPILOT_CAPABILITIES)
+    const linux = linuxSideChats(h)
+    linux.worktrees = worktree ? [WSL_FEATURE] : []
+    await h.restore()
+    const mainId = (await h.request('desktop:get-state')).tabs[0]!.id
+    assert.equal((await h.request('desktop:get-state')).tabs[0]!.canFork, false, 'the installed CLI is not known before the session starts')
+    const started = await h.request('desktop:restart-tab', mainId)
+    assert.equal(started.tabs[0]!.canFork, true)
+
+    // The person typed another conversation: Linux is asked for exactly that one, in this folder.
+    const typed = '44444444-4444-4444-8444-444444444444', child = '55555555-5555-4555-8555-555555555555'
+    const ownFork = '66666666-6666-4666-8666-666666666666'
+    linux.fork = request => ({ id: child, ...(request.cli === 'claude' ? { forkFrom: typed } : {}) })
+    const opened = await h.request('desktop:fork-side-chat', mainId, typed, 'Side')
+    const asked = linux.calls.find(call => call.op === 'side-fork')!
+    assert.deepEqual([asked.sourceId, asked.own, asked.root], [typed, false, root])
+    assert.deepEqual(asked.config, cli === 'copilot' ? undefined : { model: 'mine' }, 'never the approval mode')
+    const side = opened.tabs.find(tab => tab.sideChat)!
+    assert.equal(side.lastSessionId, child)
+    assert.equal(side.sideParentTabId, mainId)
+    assert.equal(side.sideForkSourceId, cli === 'claude' ? typed : undefined)
+    assert.deepEqual([side.canFork, side.wslDistro, side.wslWorktree?.path], [false, 'Ubuntu', root])
+    assert.ok(side.permissionWarning)
+    assert.equal(side.wslSessionTools === 'ready', false)
+    assert.equal(opened.tabs.find(tab => tab.id === mainId)!.lastSessionId, SOURCE, 'the main session is untouched')
+    const launch = () => linux.calls.filter(call => call.op === 'launch').at(-1)!
+    const restricted = () => {
+      const { session, root: from } = launch()
+      assert.equal(from, root)
+      assert.equal(session!.preset, 'read-only')
+      assert.deepEqual(session!.config, cli === 'copilot' ? undefined : { model: 'mine' })
+      assert.deepEqual(session!.side, cli === 'claude' ? { forkFrom: typed } : {})
+      assert.equal(session!.id, child)
+      assert.equal('skills' in launch(), false)
+    }
+    restricted()
+    await assert.rejects(h.request('desktop:fork-side-chat', mainId, SOURCE, 'Again'), /already has a side chat/)
+    linux.stored.add(child)
+    await h.request('desktop:restart-tab', side.id)
+    restricted()
+
+    // Desktop restarts: the pair comes back, asleep, and its restrictions with it.
+    await h.flushConfig()
+    const saved = (await readDesktopConfig(path)).profiles[0]!.tabs
+    const savedSide = saved.find(tab => tab.sideChat)!
+    assert.deepEqual([savedSide.sideParentSessionId, savedSide.wslWorktree?.path], [SOURCE, root])
+    assert.deepEqual(savedSide.otherCliConfig, cli === 'copilot' ? undefined : { model: 'mine' })
+
+    // Closing the side chat leaves the main session running, and it can fork again: its own conversation this time.
+    await h.request('desktop:close-tab', side.id)
+    linux.fork = request => ({ id: ownFork, ...(request.cli === 'claude' ? { forkFrom: SOURCE } : {}) })
+    const again = await h.request('desktop:fork-side-chat', mainId, SOURCE.toUpperCase(), 'Second')
+    assert.equal(linux.calls.filter(call => call.op === 'side-fork').at(-1)!.own, true)
+    assert.equal(linux.calls.filter(call => call.op === 'side-fork').at(-1)!.sourceId, SOURCE)
+    const second = again.tabs.find(tab => tab.sideChat)!
+    // Closing the main session leaves the side chat running by itself, still restricted.
+    const alone = await h.request('desktop:close-tab', mainId)
+    assert.deepEqual(alone.tabs.map(tab => [tab.id, tab.sideChat, tab.status]), [[second.id, true, 'running']])
+    await h.request('desktop:restart-tab', second.id)
+    assert.ok(launch().session!.side)
+  }))
+}
+
+test('a WSL side chat opens nothing when its fork fails, is not independent or comes back without its restrictions', async () => fixture(async (h, directory) => {
+  const { config } = wslSideChatConfig(directory, [{ title: 'Main', lastSessionId: SOURCE }, { title: 'Claude', lastSessionId: CODEX_FORK, cli: 'claude' }])
+  h.configure(config, EMPTY_COPILOT_CAPABILITIES)
+  const linux = linuxSideChats(h)
+  await h.restore()
+  const [main, claude] = (await h.request('desktop:get-state')).tabs
+  await h.request('desktop:restart-tab', main!.id)
+  await h.request('desktop:restart-tab', claude!.id)
+  const spawned = h.spawns.length
+  const fails = async (id: string, source: string, message: RegExp) => {
+    await assert.rejects(h.request('desktop:fork-side-chat', id, source, 'Side'), message)
+    assert.equal(h.spawns.length, spawned, 'no process was started')
+    assert.equal((await h.request('desktop:get-state')).tabs.length, 2)
+  }
+  linux.fork = () => { throw new Error('Could not verify that conversation is saved') }
+  await fails(main!.id, SOURCE, /Could not verify/)
+  for (const answer of [{ id: SOURCE }, { id: 'not-an-id' }, { id: FORK, forkFrom: SOURCE }]) {
+    linux.fork = () => answer
+    await fails(main!.id, SOURCE, /independent copy/)
+  }
+  // Claude Code would start empty instead of copying the conversation the person chose.
+  for (const answer of [{ id: FORK }, { id: FORK, forkFrom: CODEX_FORK }]) {
+    linux.fork = () => answer
+    await fails(claude!.id, SOURCE, /independent copy/)
+  }
+  linux.fork = () => ({ id: FORK })
+  linux.tamper = args => args.filter(arg => !arg.startsWith('--available-tools'))
+  await fails(main!.id, SOURCE, new RegExp(`Fork ${FORK} was saved.*could not verify the read-only restrictions.*Resume that ID in Ubuntu`))
+  linux.tamper = args => args
+  assert.ok((await h.request('desktop:fork-side-chat', main!.id, SOURCE, 'Side')).tabs.some(tab => tab.sideChat))
+  // An older CLI in the distribution cannot fork, and the button knows.
+  linux.version = '1.0.81'
+  await h.request('desktop:close-tab', (await h.request('desktop:get-state')).tabs.find(tab => tab.sideChat)!.id)
+  assert.equal((await h.request('desktop:restart-tab', main!.id)).tabs.find(tab => tab.id === main!.id)!.canFork, false)
+}))
+
+test('a saved WSL side chat is paired again after a Desktop restart and a workspace repair, and stays asleep and restricted', async () => fixture(async (h, directory) => {
+  // Saved before its main session, by a workspace with full access. The file claims more than a side chat may have.
+  const tabs: RestoredTab[] = [
+    { title: 'Side', lastSessionId: FORK, cli: 'codex', sideChat: true, sideParentSessionId: SOURCE, wslWorktree: WSL_FEATURE,
+      sessionPermissionPreset: 'full-access', otherCliConfig: { approval: 'allow-all', model: 'mine' }, requireStoredWslSession: true },
+    { title: 'Main', lastSessionId: SOURCE, cli: 'codex', wslWorktree: WSL_FEATURE },
+  ]
+  const { config } = wslSideChatConfig(directory, tabs)
+  h.configure(config, EMPTY_COPILOT_CAPABILITIES)
+  const linux = linuxSideChats(h)
+  linux.worktrees = [WSL_FEATURE]
+  await h.restore()
+  const pair = async () => {
+    const all = (await h.request('desktop:get-state')).tabs
+    const side = all.find(tab => tab.sideChat)!, main = all.find(tab => !tab.sideChat)!
+    assert.equal(side.sideParentTabId, main.id)
+    assert.deepEqual([side.status, main.status], ['dormant', 'dormant'])
+    assert.deepEqual([side.canFork, side.wslWorktree?.path], [false, WSL_FEATURE.path])
+    assert.match(side.permissionWarning ?? '', /Read-only sandbox/)
+    return side
+  }
+  const side = await pair()
+  assert.deepEqual(linux.calls, [], 'restoring starts nothing in Linux')
+  await h.request('desktop:restart-tab', side.id)
+  const { session, root } = linux.calls.at(-1)! as { session: import('./wsl-protocol.js').WslSession; root?: string }
+  assert.equal(root, WSL_FEATURE.path)
+  assert.deepEqual([session.preset, session.config, session.side, session.requireStored, session.id], ['read-only', { model: 'mine' }, {}, true, FORK])
+  await h.request('desktop:unload-tab', side.id)
+  await h.flushConfig()
+
+  // A repaired workspace is listed again from the file, in whatever order it saved the pair.
+  const repaired = structuredClone(config)
+  repaired.profiles[0]!.wsl = { ...repaired.profiles[0]!.wsl!, root: '/home/u/moved' }
+  repaired.profiles[0]!.tabs = tabs
+  h.reloadMigration(repaired)
+  await pair()
 }))
 
 /** Isolated CLI stores. `record` writes the end of a Claude Code transcript. */

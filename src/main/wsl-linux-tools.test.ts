@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -73,12 +73,16 @@ test('a bundled worker sees a live upgrade and cannot fall back to the old CLI w
       return { bundle, spawnWorker: () => spawn('/bin/sh', args.slice(6), { cwd: '/', env: { HOME: home } }) }
     }
   }
-  const client = new LinuxClient('0123456789abcdef', distro, { toolSelection: new WslToolSelection([home, nvm]) })
+  const target = { ...distro, root: join(home, 'project') }
+  await mkdir(target.root)
+  await writeFile(join(target.root, 'note.txt'), 'Hello')
+  const poll = { op: 'read', path: 'note.txt', known: null, poll: true } as const
+  const client = new LinuxClient('0123456789abcdef', target, { toolSelection: new WslToolSelection([home, nvm]) })
   t.after(() => client.close())
   await client.open()
   const versions = new WslCliVersions(() => {})
   versions.attach('tab', client, 'codex', '0.2.0')
-  const installed = () => versions.view('tab', distro, 'codex')?.version
+  const installed = () => versions.view('tab', target, 'codex')?.version
   await versions.recheck('tab')
   assert.equal(installed(), '0.2.0')
   await tool(nvm, 'codex', 'echo 0.3.0')
@@ -87,9 +91,12 @@ test('a bundled worker sees a live upgrade and cannot fall back to the old CLI w
   await rm(nvm, { recursive: true })
   await versions.recheck('tab')
   assert.equal(installed(), null)
+  // A missing CLI directory must not break previews on the same live worker.
+  assert.equal((await client.call(poll)).status, 'ok')
   const source = { cli: 'codex', id: '45e2a568-f602-49c7-952b-00ce0012cd89', launchId: null } as const
   const requests: WslRequest[] = [
     { op: 'clis' },
+    { op: 'side-fork', cli: 'copilot', sourceId: source.id, own: true, title: 'Side chat' },
     { op: 'packs', cli: 'codex', explicitOnly: false },
     { op: 'change-pack', cli: 'codex', explicitOnly: false, target: join(home, '.codex/skills'),
       change: { action: 'forget', id: 'example', token: 'stale' } },
@@ -107,6 +114,9 @@ test('a bundled worker sees a live upgrade and cannot fall back to the old CLI w
   await tool(nvm, 'codex', 'echo 0.4.0')
   await versions.recheck('tab')
   assert.equal(installed(), '0.4.0')
+  await rename(target.root, join(home, 'moved'))
+  assert.deepEqual(await client.call(poll), { status: 'root-missing' })
+  assert.deepEqual(await client.call({ op: 'file-worktree', workspace: home }), [])
   client.close()
   assert.equal(installed(), undefined)
 })

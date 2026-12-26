@@ -4,7 +4,7 @@ import type { PrVerificationMode } from './pr-verification.js'
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
 import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
-import type { FileViewResult, OpenFileResult } from './file-view.js'
+import type { FileEmailBytes, FileViewResult, OpenFileResult } from './file-view.js'
 import type { WorkspaceFolderListing } from './workspace-folder.js'
 import type { SessionCli, SessionCliChoice } from './session-cli.js'
 import type { PerCliConfig } from './agent-cli-settings.js'
@@ -24,6 +24,7 @@ import type { RuleCheckout, RuleProblem } from './rule-checkout.js'
 import type { SwitchDestination } from './switch-destination.js'
 import type { SessionTransfer } from './session-transfer-format.js'
 import type { ReviewerEntry } from './reviewer-settings.js'
+import type { SideChatOtherCli } from './side-chat.js'
 
 export interface LinuxReviewPin {
   identity: string
@@ -90,7 +91,27 @@ export interface WslSession {
   config?: PerCliConfig | undefined
   resumeMode: ResumeMode
   id: string | null
+  /**
+   * A side chat: always launched with its CLI's read-only restrictions, whatever the other settings here say.
+   * `forkFrom`: the stored Claude Code conversation it copies until it has one of its own.
+   */
+  side?: { forkFrom?: string }
 }
+
+/** Copies a stored conversation of this folder for a side chat. No conversation text leaves Linux. */
+export interface LinuxSideForkRequest {
+  op: 'side-fork'
+  cli: 'copilot' | SideChatOtherCli
+  sourceId: string
+  /** The source is the main tab's own conversation, not one the person typed in. */
+  own: boolean
+  title: string
+  /** Claude Code and Codex: the main tab's model and effort. */
+  config?: PerCliConfig
+}
+
+/** The side chat's conversation. Claude Code forks only at launch: then `forkFrom` names its source, unless it starts empty. */
+export interface LinuxSideFork { id: string; forkFrom?: string }
 
 export interface LinuxCommand {
   program: string
@@ -234,6 +255,7 @@ export type WslRequest =
   | { op: 'switch-create'; source: LinuxSwitchSource; revision: string; destination: SwitchDestination; existingId?: string }
   | { op: 'import-skills'; skills: PersonalSkill[]; explicitOnly: boolean }
   | { op: 'launch'; session: WslSession; skills?: WslSkillBundle }
+  | LinuxSideForkRequest
   /** Makes `<main checkout>.worktrees/<name>` on a new branch `<name>` from `start`, or from HEAD. A session of the workspace then starts there. */
   | { op: 'worktree'; name: string; timeoutMinutes: number; start?: string }
   /** `rule-worktree`: what this folder is on, and the hash of the CLI's review guide, read just before a rule's session starts in it.
@@ -248,8 +270,12 @@ export type WslRequest =
   /** `taken` is merged on every action. A `check` for a scan the worker lacks restores it from `snapshot`, never a new read. */
   | { op: 'discovery'; key: string; cli: 'codex' | 'antigravity'; action: 'start' | 'check' | 'cancel'; taken?: string[]; reject?: string; snapshot?: string[]; launchId?: string }
   | { op: 'list' | 'open'; path: unknown }
-  | { op: 'read'; path: string; known: string | null }
-  | { op: 'file-proof'; path: string; revision: string }
+  | { op: 'read'; path: string; known: string | null; poll?: boolean }
+  | { op: 'file-worktree'; workspace: string }
+  | { op: 'file-asset'; path: string; href: string }
+  | { op: 'quote-source'; path: string; revision: string }
+  | { op: 'file-proof'; path: string; revision: string; forOpen?: boolean }
+  | { op: 'reveal-size'; path: string; revision: string }
   | { op: 'git'; channel: string; sender: number; args: unknown[] }
   | { op: 'pause'; paused: boolean }
   /**
@@ -298,6 +324,7 @@ interface Responses {
   'switch-create': { id: string; verified: boolean }
   'import-skills': CopyResult[]
   launch: LinuxCommand
+  'side-fork': LinuxSideFork
   worktree: { path: string }
   'rule-worktree': { repository: string; head: string; branch: string; guide: string | null }
   'rule-preflight': RuleCheckout | { problem: RuleProblem }
@@ -309,7 +336,11 @@ interface Responses {
   discovery: string | null | DiscoveryStart
   list: WorkspaceFolderListing
   open: { ok: true; path: string } | Extract<OpenFileResult, { ok: false }>
-  read: FileViewResult
+  read: FileViewResult | FileEmailBytes
+  'file-worktree': LinuxWorktree[]
+  'file-asset': string | null
+  'quote-source': { path: string; text: string }
+  'reveal-size': number
   'file-proof': import('./wsl-file-copy.js').WslFileProof
   git: unknown
   pause: void

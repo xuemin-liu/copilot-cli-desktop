@@ -3,6 +3,7 @@ import { useState } from 'react'
 import type { JSX, ReactNode } from 'react'
 import type { DesktopControlTabView, DesktopSendAvailability, DesktopSessionTab } from '../../main/types.js'
 import { SessionTitleButton } from './SessionTitleButton.js'
+import { BrowserIcon } from './Icons.js'
 import { CodexTerminalControl } from './CodexTerminalControl.js'
 import { DesktopControlPanel, DesktopControlToggle, showDesktopControl } from './DesktopControlPanel.js'
 import { SessionTerminal } from './SessionTerminal.js'
@@ -15,6 +16,7 @@ import { BundledSkillsMenu } from './BundledSkillsMenu.js'
 import { bundledSkillsPickerShown } from '../../main/bundled-skills.js'
 import { KeepGoingBar } from './KeepGoingBar.js'
 import { keepGoingAvailable, scheduleRecipient } from '../keep-going-format.js'
+import { sideChatBadge } from '../../main/side-chat.js'
 import { sessionCloseButtonLabel, sessionCloseButtonTitle, shouldSkipCloseConfirm, type SessionCloseOptions } from '../session-close-confirm.js'
 import type { KeepGoingView } from '../../main/keep-going.js'
 import type { ScheduleView } from '../../main/workflow-schedules.js'
@@ -55,18 +57,22 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
       {tab.wslDistro && <AttachFiles tab={tab} />}
       {toolsControl}
       <span className="terminal-pull-action-slot" id={terminalPullActionSlot(tab.id)} />
-      {(!multipleDocuments || (!tab.remote && !tab.sideChat)) && <button type="button" onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setToolError(String(error))) }} title="Bring this session's browser page forward">Show browser</button>}
-      <CodexTerminalControl tab={tab} onError={setToolError} />
+      {(!multipleDocuments || (!tab.remote && !tab.sideChat)) && <button type="button" className="icon-button"
+        aria-label="Show browser" title="Bring this session's browser page forward"
+        onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setToolError(String(error))) }}><BrowserIcon /></button>}
       {bundledSkillsPickerShown(tab) && <BundledSkillsMenu tab={tab} onManage={onManageSkillPacks} />}
       {chatControl}
       {showDesktop && <DesktopControlToggle view={desktopControl!.view} open={desktopPanel} onToggle={() => setDesktopPanel(open => !open)} />}
       {keepGoingAvailable(tab) && <button type="button" className="icon-button session-keep-going-toggle" aria-pressed={keepGoingShown}
         aria-label={`Keep going and scheduled prompts for ${tab.title}`} title="Keep going and scheduled prompts" onClick={() => setKeepGoingPanel(open => !open)}>⟳</button>}
-      <span role="status"><SessionStatus tab={tab} /></span>
-      {tab.sideChat && <span className="side-chat-badge" title={tab.permissionWarning ?? undefined}>Read/search only</span>}
+      <span className="session-window-statuses">
+        <CodexTerminalControl tab={tab} onError={setToolError} />
+        <span role="status"><SessionStatus tab={tab} /></span>
+      </span>
+      {tab.sideChat && <span className="side-chat-badge" title={tab.permissionWarning ?? undefined}>{sideChatBadge(tab)}</span>}
       {!tab.remote && <button type="button" className="icon-button" aria-label={`Restart ${tab.title}`} title="Restart session"
         disabled={tab.status === 'starting' || tab.status === 'stopping'} onClick={onRestart}>↻</button>}
-      <button type="button" onClick={onReturn} title="Close window without stopping the session (Ctrl+W)">{multipleDocuments ? 'Close window' : 'Return to main window'}</button>
+      {!multipleDocuments && <button type="button" onClick={onReturn} title="Close window without stopping the session (Ctrl+W)">Return to main window</button>}
       {multipleDocuments && onClose && <button type="button" className="session-close"
         data-close-session-id={tab.id}
         onMouseDown={(event) => { if (event.shiftKey) event.preventDefault() }}

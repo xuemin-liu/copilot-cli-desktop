@@ -14,8 +14,10 @@ import { dirname, join } from 'node:path'
 import { copilotSessionRoot } from './session-fork.js'
 import { readUsagePage } from './wsl-usage.js'
 import { linuxQuota } from './wsl-linux-quota.js'
-import { readFileView } from './file-view.js'
-import { proveWslFile } from './wsl-file-copy.js'
+import { readFileView, WSL_PREVIEW_LIMIT } from './file-view.js'
+import { readQuoteSource } from './file-quote.js'
+import { readWslAsset } from './wsl-file-view.js'
+import { proveWslFile, wslRevealSize } from './wsl-file-copy.js'
 import { listWorkspaceFolder, workspaceFolderEntry } from './workspace-folder.js'
 import { discoverRepos } from './git-discovery.js'
 import { registerGitIpc } from './git-ipc.js'
@@ -26,6 +28,7 @@ import { inspectLinuxTools, linuxCliVersion, resolveLinuxGit, verifyLinuxToolDir
 import { wslToolDirectories, WslToolDirectoryError } from './wsl-tools.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import { linuxClis, LinuxDiscoveries, linuxSession, linuxSessionTitle, resolveCli } from './wsl-linux-session.js'
+import { linuxSideFork, linuxSideSession } from './wsl-linux-side-chat.js'
 import { LinuxAttachments } from './wsl-linux-attachments.js'
 import { createContinuation, verifyContinuation } from './switch-destination.js'
 import { linuxLaunchPid, switchHistory } from './switch-history.js'
@@ -50,7 +53,7 @@ const configuredPath = directories.length > 0
 // A connected workspace can outlive an nvm installation. Check before resolving a CLI, including
 // before operations that mask errors or change state. Git checks at its own resolution point.
 const cliRequests: ReadonlySet<WslRequest['op']> = new Set([
-  'launch', 'cli-version', 'clis', 'rule-preflight', 'quota', 'tier-catalog',
+  'launch', 'side-fork', 'cli-version', 'clis', 'rule-preflight', 'quota', 'tier-catalog',
   'switch-read', 'switch-create', 'packs', 'change-pack', 'plugins', 'change-plugin',
 ])
 const picker = profileId === 'picker'
@@ -379,7 +382,9 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     } else if (channel !== 'close' && channel !== 'cancel') await verifyRoot()
     return invoke()
   }
-  await verifyRoot()
+  if (request.op === 'read' || request.op === 'file-worktree') {
+    try { await verifyRoot() } catch { return request.op === 'read' ? { status: 'root-missing' } : [] }
+  } else await verifyRoot()
   if (configuredPath && cliRequests.has(request.op)) await verifyLinuxToolDirectories(directories)
   switch (request.op) {
     case 'session-title': {
@@ -461,7 +466,9 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       }
       return shared
     }
+    case 'side-fork': return linuxSideFork(root, request, sideForks.signal)
     case 'launch': {
+      if (request.session.side) return linuxSideSession(root, request.session)
       const command = await linuxSession(root, request.session)
       const { cli, preset } = request.session
       if (request.skills && (cli !== 'copilot' || preset !== 'read-only')) {
@@ -487,7 +494,16 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     case 'worktrees': return linuxWorktrees(root, request.path)
     case 'discovery': return discoveries.run(root, request)
     case 'list': return listWorkspaceFolder(root, request.path)
-    case 'file-proof': return proveWslFile(root, request.path, request.revision)
+    case 'file-worktree': {
+      // This worker belongs to the checkout. Its parent workspace worker may have gone idle.
+      const project = request.workspace
+      if (!validLinuxRoot(project) || await realpath(project).catch(() => null) !== project) return []
+      return linuxWorktrees(project, root)
+    }
+    case 'file-asset': return readWslAsset(root, request.path, request.href)
+    case 'quote-source': return readQuoteSource(root, request.path, request.revision)
+    case 'file-proof': return proveWslFile(root, request.path, request.revision, request.forOpen)
+    case 'reveal-size': return wslRevealSize(root, request.path, request.revision)
     case 'open': {
       const file = await workspaceFolderEntry(root, request.path, 'file')
       return file.ok ? { ok: true, path: file.canonical } : file
@@ -495,9 +511,10 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     case 'read': {
       const entry = await workspaceFolderEntry(root, request.path, 'file')
       if (!entry.ok) return { status: entry.reason === 'outside-workspace' ? 'outside' : 'missing' }
-      const result = await readFileView(root, entry.canonical, request.known, undefined, 2 * 1024 * 1024)
-      if (result.status !== 'ok') return result
-      return { ...result, openable: false, ...('bytes' in result ? { bytes: Buffer.from(result.bytes).toString('base64') } : {}) }
+      const result = await readFileView(root, entry.canonical, request.known, undefined, WSL_PREVIEW_LIMIT)
+      if (result.status !== 'ok' && result.status !== 'email-bytes') return result
+      // Preserve the file's launch restrictions. Desktop also checks the Windows path, type and size.
+      return 'bytes' in result ? { ...result, bytes: Buffer.from(result.bytes).toString('base64') } : result
     }
     default: throw new Error('Unknown WSL operation.')
   }
@@ -505,10 +522,13 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
 
 let stopping = false
 const packWrites = new Set<Promise<unknown>>()
+/** Aborted at the end, so a fork under way publishes nothing more and removes its private copy. */
+const sideForks = new AbortController()
 async function stop(): Promise<void> {
   if (stopping) return
   stopping = true
   for (const write of writes.values()) write.controller.abort()
+  sideForks.abort(new Error('The WSL connection closed during the fork.'))
   // Give receipt and file changes time to finish before the host's eight-second shutdown deadline.
   if (packWrites.size) await Promise.race([Promise.allSettled(packWrites), new Promise(resolve => setTimeout(resolve, 6000))])
   await transferring?.catch(() => {})
@@ -549,7 +569,7 @@ const reader = new FrameReader(({ id, request, publishResult, approvalResult, ch
   }
   if (stopping) return
   const work = handle(request as WslRequest, id)
-  if ((request as WslRequest).op === 'change-pack') packWrites.add(work)
+  if (['change-pack', 'side-fork'].includes((request as WslRequest).op)) packWrites.add(work)
   void work.then(result => send({ id, result })).catch(error => {
     // Use the bootstrap signal so a long path cannot crowd the recovery steps out of the error frame.
     if (error instanceof WslToolDirectoryError) {

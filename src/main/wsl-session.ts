@@ -12,7 +12,9 @@ import { sessionCliLabel } from './session-cli.js'
 import { WslPromptRelay, wslPromptRelays } from './wsl-desktop-send.js'
 import { WslClient, WslReadTimeout, type WslRelayEndpoint, type WslToolsEndpoint } from './wsl-client.js'
 import { wslCodexMcpArgs } from './wsl-codex-mcp.js'
-import { isForkSessionId } from './copilot-rpc.js'
+import { isForkSessionId, supportsSessionFork } from './copilot-rpc.js'
+import { isSideChatOtherCli, otherCliSideChatWarning, SIDE_CHAT_PERMISSION_WARNING } from './side-chat.js'
+import { assertWslSideChatCommand } from './wsl-side-chat.js'
 import { validLinuxRoot } from './wsl-location.js'
 import { checkDistribution, wslLaunch } from './wsl-process.js'
 import { wslToolVersion } from './wsl-tools.js'
@@ -213,7 +215,9 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
   observe?: (session: PtySession, client: WslClient, cli: WslSession['cli'], version: string) => () => void) {
   const { cli } = request
   if (rule && (checkSwitch || request.id !== null)) throw new Error('A rule starts a new Linux session.')
-  const restricted = cli === 'copilot' && request.preset === 'read-only'
+  if (request.side && (rule || checkSwitch)) throw new Error('A side chat only opens its own conversation.')
+  // No skills, workflow tools, meeting helper or session tools. For a side chat of any CLI, nothing is added to the checked command.
+  const restricted = !!request.side || (cli === 'copilot' && request.preset === 'read-only')
   const skills = bundle && !restricted ? await readWslSkillBundle(bundle.tools, bundle.explicitOnly).catch(() => undefined) : undefined
   const command = await client.call({ op: 'launch', session: rule ? { ...request, automatic: rule.action ?? 'review' } : request, ...(skills ? { skills } : {}) })
   // The PTY backend intercepts Desktop worktree flags on the host. A guest must never request one.
@@ -221,7 +225,8 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
     || command.args.some(arg => typeof arg !== 'string' || arg.includes('\0') || /^--worktree(?:=|$)/.test(arg))
     || (command.sessionId !== null && !isForkSessionId(command.sessionId))
     || (request.id !== null && request.id !== command.sessionId)) throw new Error('Invalid WSL launch response.')
-  if (request.requireStored || checkSwitch) {
+  if (request.side) assertWslSideChatCommand(request, command, client.target.root)
+  else if (request.requireStored || checkSwitch) {
     const flag = cli === 'codex' ? 'resume' : cli === 'claude' ? '--resume' : '--conversation'
     const selectors = command.args.filter(arg => /^(?:resume|--(?:session-id|resume|continue|conversation|last)|-c|-r)(?:=|$)/.test(arg))
     const exact = cli === 'copilot' ? selectors[0] === '--resume=' + request.id
@@ -339,8 +344,10 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
   return {
     session,
     config: {
-      cliVersion: wslToolVersion(command.version), sessionPermissionPreset: cli === 'copilot' ? request.preset : null,
-      sessionPermissionMode: null, permissionWarning: command.warning, canFork: false, wslSkills,
+      cliVersion: wslToolVersion(command.version), sessionPermissionPreset: cli !== 'copilot' ? null : request.side ? 'read-only' as const : request.preset,
+      sessionPermissionMode: null,
+      permissionWarning: !request.side ? command.warning : isSideChatOtherCli(cli) ? otherCliSideChatWarning(cli) : SIDE_CHAT_PERMISSION_WARNING,
+      canFork: !request.side && (cli === 'copilot' ? supportsSessionFork(command.version) : isSideChatOtherCli(cli)), wslSkills,
     },
   }
 }

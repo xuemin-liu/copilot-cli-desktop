@@ -8,9 +8,8 @@ import { isSideChatOtherCli } from '../../main/side-chat.js'
 import { WORKFLOW_CLI_VERSION } from '../../main/workflow-capabilities.js'
 import { BrowserIcon, DesktopControlIcon, GitBranchIcon, SideChatIcon } from './Icons.js'
 
-/** Explain the local counterpart of this CLI's toolbar, without offering actions the Linux session can't use. */
-export function WslSessionInfo({ tab, distro, cli, tools, chat, allowAll = false, shellOnly = false, detached = false }: {
-  tab?: Pick<DesktopSessionTab, 'id' | 'status' | 'cliVersion' | 'wslCliCheck'>
+interface WslSessionInfoProps {
+  tab?: Pick<DesktopSessionTab, 'id' | 'status' | 'cliVersion' | 'wslCliCheck' | 'sideChat'>
   distro: string
   cli: SessionCli
   tools?: DesktopSessionTab['wslSessionTools']
@@ -20,17 +19,22 @@ export function WslSessionInfo({ tab, distro, cli, tools, chat, allowAll = false
   /** This Codex did not take the session tools. */
   shellOnly?: boolean
   detached?: boolean
-}): JSX.Element {
+}
+
+/** Side chats can check their Linux CLI, but do not have the regular session's tools. */
+export function WslSessionInfo({ tab, ...features }: WslSessionInfoProps): JSX.Element {
+  const { distro, cli } = features
   const id = useId()
   const [open, setOpen] = useState(false)
   const [error, setError] = useState<string>()
   const live = tab?.status === 'running' || tab?.status === 'approval-needed'
   const check = live ? tab.wslCliCheck : undefined
-  const name = cli === 'copilot' ? 'Copilot' : sessionCliLabel(cli)
+  if (tab?.sideChat && !live) return <span className="side-chat-badge">WSL · {distro}</span>
 
   return <>
     <button type="button" className="wsl-info-toggle" popoverTarget={id}
-      aria-label={`WSL · ${distro} toolbar features`} aria-expanded={open} title={`Toolbar features in WSL · ${distro}`}>
+      aria-label={`WSL · ${distro} ${tab?.sideChat ? 'CLI version' : 'toolbar features'}`} aria-expanded={open}
+      title={`${tab?.sideChat ? 'CLI version' : 'Toolbar features'} in WSL · ${distro}`}>
       WSL<span> · {distro}</span><Info aria-hidden="true" size={14} />
     </button>
     <div id={id} className="wsl-toolbar-info" popover="auto" role="region" tabIndex={0}
@@ -48,13 +52,23 @@ export function WslSessionInfo({ tab, distro, cli, tools, chat, allowAll = false
         <p>Choose <strong>Add workspace → WSL → Linux tools</strong> in the main window to check paths and capabilities.
           If nvm installed a new version, select its new bin directory.</p>
       </>}
+      {!tab?.sideChat && <ToolbarFeatures {...features} />}
+    </div>
+  </>
+}
+
+function ToolbarFeatures({ distro, cli, tools, chat, allowAll = false, shellOnly = false, detached = false }: Omit<WslSessionInfoProps, 'tab'>): JSX.Element {
+  const name = cli === 'copilot' ? 'Copilot' : sessionCliLabel(cli)
+  return (
+    <>
       {!detached && <p><strong>Show tabs</strong> and <strong>Hide tabs</strong> affect only the tools panel.
         In a narrow window, it fills the session area.</p>}
       <div className="wsl-toolbar-actions">
         {!detached && <span><GitBranchIcon /> Git</span>}
-        <span>{detached ? 'Show browser' : <><BrowserIcon /> Browser</>}</span>
+        <span><BrowserIcon /> {detached ? 'Show browser' : 'Browser'}</span>
         <span>Skills</span>
         <span>Attach files</span>
+        {!detached && (cli === 'copilot' || isSideChatOtherCli(cli)) && <span><SideChatIcon /> Fork into side chat</span>}
         <span><span aria-hidden="true">↻</span> Restart</span>
       </div>
       <p>Choose <strong>Skills → Manage skill packs</strong> for this CLI in {distro}.</p>
@@ -100,9 +114,8 @@ export function WslSessionInfo({ tab, distro, cli, tools, chat, allowAll = false
       <p>For these features, use a supported CLI in a local Windows project.</p>
       <ul>
         {cli === 'copilot' && <li>Full-display screenshots</li>}
-        {!detached && (cli === 'copilot' || isSideChatOtherCli(cli)) && <li><SideChatIcon /> Fork into side chat</li>}
         {cli !== 'copilot' && <li>AI notes in the Git diff</li>}
       </ul>
-    </div>
-  </>
+    </>
+  )
 }
