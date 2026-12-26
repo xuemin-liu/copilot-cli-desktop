@@ -390,11 +390,18 @@ folder. Then:
 A worktree shares the main repository's settings and hooks but is reviewed on its own: if the
 repository's config names programs, the worktree asks for the same review before it is read.
 
-### Inspect storage in a linked worktree
+### Inspect storage and recover selected worktree caches
+
+Inspection and cache recovery are unavailable in WSL. An open WSL session or a session
+whose folder is unknown can also block a host check, even for a different workspace.
+On macOS and Linux, inspection is read-only. Moving caches requires Git 2.36 or newer and
+a local fixed NTFS drive on x64 Windows. Git 2.30–2.35 still supports read-only inspection.
+A typical pnpm or workspace installation that uses junctions or
+links to a shared store stays read-only.
 
 Select the repository in **Branches → Worktrees**, then choose **Inspect storage** on an inactive
 linked checkout. It can have local changes or an unmerged branch. Inspection only runs on request.
-**Cancel** stops a scan and **Dismiss** hides a snapshot. Nothing is deleted, moved or reinstalled.
+**Cancel** stops a scan and **Dismiss** hides a snapshot. Inspection never moves or changes files.
 **Remove** is a separate operation that removes the entire eligible checkout.
 
 The report checks **top-level directories only**. It skips directories tracked in either HEAD or
@@ -415,11 +422,37 @@ entries and unsupported files prevent a full measurement of the affected folder.
 is bounded to 256 top-level folders, 250,000 entries, 64 levels and 60 seconds. A partial
 report is marked incomplete. A failed verification or timeout can prevent a report entirely.
 
-Desktop checks checkout registration, trust, HEAD, the index and known session and terminal
-folders. An unresolved session folder, including a WSL session, can block inspection. External
-processes and concurrent filesystem changes cannot all be detected. Treat the snapshot as
-information only. Inspection and selective cleanup are unavailable in WSL. Selective cleanup
-is also unavailable on the host.
+#### Move selected caches to recovery
+
+1. Close shells, editors and any other processes using the worktree. Desktop checks known
+   sessions, terminals and reviewer locations. It checks directory use and open files again
+   before a move, but cannot detect every external process or loaded module.
+2. Inspect storage and select up to eight folders you know how to rebuild. Nothing is
+   selected by default. An incomplete scan, a link or junction inside the candidate, a
+   file with a hard link outside the candidate, an environment file or an ambiguous name
+   prevents a move. Multiple hard links entirely within one cache count once.
+3. Choose **Move selected to recovery…**. Check the checkout, selected folders, sizes and
+   recovery path in the confirmation window. **Cancel** is the default. A selection expires
+   in five minutes and can be used only once, even if you cancel.
+4. Desktop rechecks checkout registration, Git trust, HEAD, the index, ignore rules,
+   ownership and the selected files. It refuses an uncertain result or a worktree that is
+   busy, locked or changed. Recovery requires space beside the checkout, outside any
+   enclosing repository and away from a drive root. It stops at the first failure. Check the
+   list of moved and remaining folders, then inspect again before another attempt.
+
+**Recovery does not immediately free disk space.** Desktop moves each selected folder intact
+into a new `Desktop cache recovery-…` folder beside the worktree. The recovery folder has
+private permissions. Moved files retain their existing permissions. The panel shows the logical
+bytes moved and lets you copy the path. There is no automatic reinstall, deletion or cleanup
+of recovery folders, even if the worktree itself is later removed.
+
+To restore, close any tools using the checkout, open the recovery folder and move the original
+folders back. Never overwrite newly generated files. To reclaim disk space, verify that you
+can rebuild what you moved, then dispose of those recovery files yourself. You can find
+previous recovery paths by inspecting the same checkout again or looking beside it in
+File Explorer. The `restore.jsonl` journal records the checkout and planned folders before any
+move, then records each success. After an interruption, check which folders are actually present
+in both locations. A planned entry alone cannot tell you whether the move finished.
 
 ## Repositories that need review
 

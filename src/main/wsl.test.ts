@@ -219,7 +219,7 @@ test('unsupported actions cannot start a helper. Closed or unsubscribed clients 
     assert.ok(wslGitCommands.has(action))
     await assert.rejects(client.git(1, action, [profileId]), (error: Error) => error.message === GIT_SUBSCRIPTION_MISSING)
   }
-  for (const action of ['worktrees', 'worktree-remove', 'worktree-storage', 'worktree-storage-cancel', 'turn-files', 'turn-diff']) {
+  for (const action of ['worktrees', 'worktree-remove', 'worktree-storage', 'worktree-storage-cancel', 'worktree-storage-recover', 'turn-files', 'turn-diff']) {
     assert.equal(wslGitCommands.has(action), false)
     await assert.rejects(client.git(1, action, [profileId]), /unavailable in WSL/)
   }

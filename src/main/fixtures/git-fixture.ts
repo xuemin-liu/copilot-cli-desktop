@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { GitRunner, resolveGitExecutable } from '../git-runner.js'
 import type { GitExecutable } from '../git-runner.js'
+import { windowsSystemExecutable } from '../resolve-copilot.js'
 
 /** Isolated git environment and throwaway repositories for tests. Never reads the developer's own git config. */
 export interface GitFixture {
@@ -62,6 +63,17 @@ export async function createGitFixture(): Promise<GitFixture | null> {
     // Windows keeps a folder busy for a moment after its last process dies.
     cleanup() { rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) },
   }
+}
+
+/** Elevated Windows test runners can default to a group owner. Only call on a freshly built,
+ * disposable cache fixture, before adding any links to other directories. */
+export function ownCacheFixture(path: string): void {
+  if (process.platform !== 'win32') return
+  const options = { encoding: 'utf8', windowsHide: true } as const
+  const user = execFileSync(windowsSystemExecutable('whoami.exe'), ['/user', '/fo', 'csv', '/nh'], options)
+  const sid = user.match(/\bS-1-(?:\d+-)+\d+\b/)?.[0]
+  if (!sid) throw new Error('Cannot identify the Windows cache fixture owner')
+  execFileSync(windowsSystemExecutable('icacls.exe'), [path, '/setowner', '*' + sid, '/T', '/L', '/Q'], options)
 }
 
 /** Another name for a folder: a junction on Windows, a symbolic link elsewhere. Both are links the code must not follow. */

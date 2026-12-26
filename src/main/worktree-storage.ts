@@ -1,10 +1,15 @@
 import { isUtf8 } from 'node:buffer'
+import { createHash } from 'node:crypto'
 import { constants, type BigIntStats } from 'node:fs'
 import { plainFs } from './plain-fs.js'
 import { dirname, isAbsolute, join, normalize } from 'node:path'
 import { isLocalFilesystemPath } from './external-targets.js'
+import { parseWorktrees } from './git-parse.js'
 import { gitSucceeded, type GitRunner } from './git-runner.js'
-import type { WorktreeStorageReport } from './git-types.js'
+import type { GitWorktreeView, WorktreeStorageReport } from './git-types.js'
+import { isSameOrInside, samePath } from './host-path.js'
+import { safeRepoSegments } from './git-untracked.js'
+import { formatReviewText } from './git-review-format.js'
 import { inspectWindowsPath, WIN_IO_REPARSE_TAG_MOUNT_POINT, WIN_IO_REPARSE_TAG_SYMLINK } from './windows-reparse.js'
 
 // Electron's patched fs opens .asar files as directories and can hold them locked after the scan.
@@ -27,13 +32,46 @@ function isLink(path: string, stat: BigIntStats): boolean {
 }
 
 function stamp(stat: BigIntStats): string {
-  return [stat.dev, stat.ino, stat.birthtimeNs, stat.ctimeNs, stat.mtimeNs, stat.size].join(':')
+  return [stat.dev, stat.ino, stat.birthtimeNs, stat.ctimeNs, stat.mtimeNs, stat.size, stat.mode, stat.nlink].join(':')
 }
 
 async function directory(path: string): Promise<BigIntStats> {
   const stat = await lstat(path, { bigint: true })
   if (isLink(path, stat) || !stat.isDirectory() || !stat.ino) throw changed()
   return stat
+}
+
+/** Read all registrations, including prunable entries beyond the panel's display limit. Storage
+ * eligibility does not depend on merge status. A missing .git pointer can hide a nested checkout. */
+export async function storageCheckout(runner: Pick<GitRunner, 'run'>, cwd: string, path: string, signal: AbortSignal) {
+  const list = (args: string[]) => runner.run({ cwd, args: ['worktree', 'list', '--porcelain', ...args], signal, timeoutMs: 15_000 })
+  let result = await list(['-z'])
+  // Git 2.30–2.35 supports the panel's line-based listing. Keep that preview available,
+  // but never authorize moves from records whose path boundaries may be ambiguous.
+  const legacy = result.exitCode === 129 && !result.cancelled && !result.timedOut && !result.stdoutTruncated
+  if (legacy) {
+    signal.throwIfAborted()
+    result = await list([])
+  }
+  const output = result.stdout.toString('utf8')
+  if (!gitSucceeded(result) || result.stderr || !isUtf8(result.stdout) || (!legacy && !output.endsWith('\0\0'))) throw changed()
+  const records = legacy
+    ? output.trimEnd().split(/\r?\n\r?\n/).map(block => block.replace(/\r?\n/g, '\0'))
+    : output.slice(0, -2).split('\0\0')
+  let view: GitWorktreeView | undefined, overlap = false
+  for (const [index, record] of records.entries()) {
+    const root = record.slice(9).split('\0', 1)[0]!
+    if (!record.startsWith('worktree ') || !isAbsolute(root)) throw changed()
+    if (!samePath(root, path)) {
+      if (isSameOrInside(path, root) || isSameOrInside(root, path)) overlap = true
+      continue
+    }
+    if (view || /[\r\n]/.test(record)) throw changed()
+    const entries = parseWorktrees(record.replaceAll('\0', '\n'))
+    if (entries.length !== 1) throw changed()
+    view = { ...entries[0]!, main: index === 0, current: samePath(root, cwd), merged: null }
+  }
+  return { view, overlap, legacy }
 }
 
 /** Check the spelling Git listed, before registration checks resolve it through realpath. */
@@ -59,13 +97,17 @@ async function file(path: string): Promise<BigIntStats | null> {
 
 export async function storageIndex(gitDir: string): Promise<string> {
   const index = await file(join(gitDir, 'index'))
-  if (!index || await file(join(gitDir, 'index.lock'))) throw changed()
-  return stamp(index)
+  const head = await file(join(gitDir, 'HEAD'))
+  const pointer = await file(join(gitDir, 'gitdir'))
+  const common = await file(join(gitDir, 'commondir'))
+  if (!index || !head || !pointer || !common || await file(join(gitDir, 'index.lock'))
+    || await file(join(gitDir, 'HEAD.lock')) || await file(join(gitDir, 'locked'))) throw changed()
+  return [index, head, pointer, common].map(stamp).join('/')
 }
 
 async function evidence(root: string, name: string): Promise<{ kind: 'dependencies' | 'tagged'; identity: string } | null> {
   const folder = join(root, name)
-  if (name === 'node_modules') {
+  if (fold(name) === 'NODE_MODULES') {
     const manifest = await file(join(root, 'package.json'))
     if (manifest?.size) {
       for (const marker of INSTALL_MARKERS) {
@@ -100,20 +142,59 @@ async function gitScope(runner: GitRunner, cwd: string, names: string[], signal:
     if (result.stdout.at(-1) !== 0) throw changed()
     return result.stdout.toString('utf8', 0, result.stdout.length - 1).split('\0')
   }
-  // No path filter: literal, case-sensitive lookups can miss aliases even on case-insensitive filesystems.
-  const tracked = new Set((await read(['ls-tree', '--name-only', '-z', 'HEAD'])).map(fold))
-  for (const path of await read(['ls-files', '--cached', '-z'])) tracked.add(fold(path.split('/', 1)[0]!))
-  const ignored = new Set(await read(['--no-literal-pathspecs', 'check-ignore', '--no-index', '--stdin', '-z'],
+  // These three read-only queries are independent. Drain all three, including on cancellation,
+  // before allowing checkout removal. Literal path filters can miss case and short-name aliases.
+  const [head, index, matches] = await Promise.allSettled([
+    read(['ls-tree', '--name-only', '-z', 'HEAD']),
+    read(['ls-files', '--cached', '-z']),
     // A trailing slash can match a child's own .gitignore ("*") even though its parent is not ignored.
-    names.map(name => './' + name + '\0').join('')))
-  return (name: string): string | null => tracked.has(fold(name)) ? 'Tracked in HEAD or the index.'
-    : !ignored.has('./' + name) ? 'The directory itself is not Git-ignored.' : null
+    read(['--no-literal-pathspecs', 'check-ignore', '--no-index', '--stdin', '-z'], names.map(name => './' + name + '\0').join('')),
+  ])
+  signal.throwIfAborted()
+  if (head.status === 'rejected' || index.status === 'rejected' || matches.status === 'rejected') throw changed()
+  const tracked = new Set(head.value.map(fold))
+  for (const path of index.value) tracked.add(fold(path.split('/', 1)[0]!))
+  const ignored = new Set(matches.value)
+  return (name: string): string | null => {
+    // Git can index an 8.3 path even when readdir returns only the long name.
+    if (process.platform === 'win32') {
+      const info = inspectWindowsPath(join(cwd, name))
+      if (!info || info.isReparsePoint) throw changed()
+      if (info.shortName && tracked.has(fold(info.shortName))) return 'Short name tracked in HEAD or the index.'
+    }
+    return tracked.has(fold(name)) ? 'Tracked in HEAD or the index.'
+      : !ignored.has('./' + name) ? 'The directory itself is not Git-ignored.' : null
+  }
 }
 
 class NestedRepository extends Error {}
 
+/** Main-process only. Never accept a path, fingerprint or file ID from a cleanup request. */
+export interface CacheProof {
+  path: string
+  bytes: number
+  root: string
+  evidence: string
+  tree: string
+}
+
+export async function checkCacheRoots(runner: GitRunner, root: string, items: CacheProof[], signal: AbortSignal): Promise<void> {
+  const scope = await gitScope(runner, root, items.map(item => item.path), signal)
+  for (const item of items) {
+    signal.throwIfAborted()
+    if (scope(item.path) || stamp(await directory(join(root, item.path))) !== item.root
+      || (await evidence(root, item.path))?.identity !== item.evidence) throw changed()
+  }
+}
+
+export function safeStorageName(name: string): boolean {
+  return name.length <= 255 && !/[/*?|"<>]/.test(name) && !!safeRepoSegments(name) && formatReviewText(name) === name
+    && !/[\uFFFD\ud800-\udfff]/u.test(name) && !/^(?:conin\$|conout\$|(?:com|lpt)[0¹²³])(?:\.|$)/i.test(name)
+}
+
 /** Estimate logical file sizes only. No aggregate: even distinct candidates can share file data. */
-export async function inspectStorage(runner: GitRunner, root: string, signal: AbortSignal, limit = MAX_ENTRIES): Promise<WorktreeStorageReport> {
+export async function inspectStorage(runner: GitRunner, root: string, signal: AbortSignal, limit = MAX_ENTRIES,
+  proofs?: Map<string, CacheProof>): Promise<WorktreeStorageReport> {
   const report: WorktreeStorageReport = { candidates: [], excluded: [], incomplete: false }
   const exclude = (path: string, reason: string): void => { report.excluded.push({ path, reason }) }
   const rootStat = await directory(root)
@@ -140,7 +221,7 @@ export async function inspectStorage(runner: GitRunner, root: string, signal: Ab
   }
   if (!folders.size) return report
   const scope = await gitScope(runner, root, [...folders.keys()], signal)
-  const verified = new Map<string, string>()
+  const verified: CacheProof[] = []
   for (const [name, identity] of folders) {
     signal.throwIfAborted()
     if (remaining <= 0) { report.incomplete = true; break }
@@ -151,11 +232,14 @@ export async function inspectStorage(runner: GitRunner, root: string, signal: Ab
       if (identity !== stamp(await directory(folder))) throw changed()
       const proof = await evidence(root, name)
       if (!proof) {
-        exclude(name, name === 'node_modules' ? 'Missing package.json or local install marker.' : 'No valid CACHEDIR.TAG.')
+        exclude(name, fold(name) === 'NODE_MODULES' ? 'Missing package.json or local install marker.' : 'No valid CACHEDIR.TAG.')
         continue
       }
-      const candidate = { path: name, kind: proof.kind, bytes: 0, hardLinkedBytes: 0, skippedLinks: 0 }
+      const candidate: WorktreeStorageReport['candidates'][number] = { path: name, kind: proof.kind, bytes: 0, hardLinkedBytes: 0, skippedLinks: 0 }
       const seen = new Set<bigint>()
+      const links = new Map<bigint, bigint>()
+      const hash = createHash('sha256')
+      let unsafe = !safeStorageName(name) || /^\.env(?:\.|$)/i.test(name) || fold(name) === 'RESTORE.JSONL'
       const walk = async (path: string, expected: string, depth: number): Promise<void> => {
         signal.throwIfAborted()
         if (depth > MAX_DEPTH || stamp(await directory(path)) !== expected) throw changed()
@@ -170,6 +254,13 @@ export async function inspectStorage(runner: GitRunner, root: string, signal: Ab
           const stat = await lstat(child, { bigint: true })
           if (isLink(child, stat)) { candidate.skippedLinks++; continue }
           if (stat.dev !== rootStat.dev || !stat.ino) throw changed()
+          // A changed name, type, inode, link count or timestamp invalidates the entire selection.
+          // Walk order changes also invalidate a snapshot. Only the final digest is retained.
+          if (proofs) {
+            if (!safeStorageName(entry.name) || /^\.env(?:\.|$)/i.test(entry.name)) unsafe = true
+            hash.update(JSON.stringify([child.slice(folder.length), stamp(stat)]))
+            if (stat.isFile() && stat.nlink !== 1n) links.set(stat.ino, (links.get(stat.ino) ?? stat.nlink) - 1n)
+          }
           if (stat.isDirectory()) await walk(child, stamp(stat), depth + 1)
           else if (!stat.isFile()) throw changed()
           else if (!seen.has(stat.ino)) {
@@ -182,7 +273,14 @@ export async function inspectStorage(runner: GitRunner, root: string, signal: Ab
         if (stamp(await directory(path)) !== expected) throw changed()
       }
       await walk(folder, identity, 0)
-      verified.set(name, proof.identity)
+      const item = { path: name, bytes: candidate.bytes, root: identity, evidence: proof.identity, tree: hash.digest('hex') }
+      verified.push(item)
+      if (proofs) {
+        if (candidate.skippedLinks) candidate.readOnlyReason = 'Contains links or junctions. Linked installs such as pnpm stay read-only.'
+        else if (unsafe) candidate.readOnlyReason = 'Contains a private environment file or an ambiguous name.'
+        else if ([...links.values()].some(count => count !== 0n)) candidate.readOnlyReason = 'A hard link may share data outside this folder.'
+        else proofs.set(name, item)
+      }
       report.candidates.push(candidate)
     } catch (error) {
       signal.throwIfAborted()
@@ -193,14 +291,7 @@ export async function inspectStorage(runner: GitRunner, root: string, signal: Ab
       }
     }
   }
-  if (verified.size) {
-    const finalScope = await gitScope(runner, root, [...verified.keys()], signal)
-    for (const [name, proof] of verified) {
-      signal.throwIfAborted()
-      if (finalScope(name) || stamp(await directory(join(root, name))) !== folders.get(name)
-        || (await evidence(root, name))?.identity !== proof) throw changed()
-    }
-  }
+  if (verified.length) await checkCacheRoots(runner, root, verified, signal)
   if (stamp(await directory(root)) !== stamp(rootStat)) throw changed()
   return report
 }

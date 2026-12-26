@@ -60,6 +60,7 @@ interface Harness {
   /** Settles once every worktree cleanup started by a tab close has finished. */
   worktreeCleanups(): Promise<void>
   gitSessionFolders(): Array<string | null>
+  gitShouldPause(): boolean
   failMeetingSetup(): void
   refreshAppMenu(): void
   /** The folder path a File tab is watched for, or null. */
@@ -360,6 +361,7 @@ interface Harness {
   beginQuit(): boolean
   waitForQuit(): Promise<void>
   configureGitHelperStop(stop: () => Promise<void>): void
+  configureGitPanelStop(stop: () => Promise<void>): void
   configureUsageStop(stop: () => Promise<void>): void
   updateSession(id: string, mode: 'idle' | 'busy' | 'fail' | 'stuck' | 'refuse' | 'blocked' | 'write'
     | 'retained' | 'pending' | 'picker' | 'approval' | 'omit'): void
@@ -2136,6 +2138,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           beginQuit() { let prevented = false; app.emit('before-quit', { preventDefault() { prevented = true; } }); return prevented; },
           waitForQuit: async () => { await quitCleanupForTest; },
           configureGitHelperStop(stop) { gitHelper.stop = stop; },
+          configureGitPanelStop(dispose) { gitService = { dispose }; },
           configureUsageStop(stop) { usageService = { stop, abort: async () => {} }; },
           configureBlockedConfig(work) { configWriteQueue = work; },
           updateSessionId(id, sessionId, atStop = false) {
@@ -2269,6 +2272,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           setWslBusy(ids) { wsl.busy = id => ids.includes(id); },
           worktreeCleanups: () => worktreeCleanupQueue,
           gitSessionFolders: () => gitServiceInstance().options.liveSessionFolders(),
+          gitShouldPause: () => gitServiceInstance().options.shouldPause(),
           failMeetingSetup() { otherCliMeetingArgs = async () => { throw new Error('Meeting setup failed') } },
           dismissClosePrompt: dismissClosePromptForUpdate,
           quitPendingOnPrompt: () => quitAfterClosePrompt,
@@ -3698,6 +3702,18 @@ test('pop-out transfers terminal ownership, focuses one window, and docks withou
   assert.equal(harness.quitCalls(), quitCalls + 1, 'closing main with auxiliary windows still requests app quit')
 }))
 
+test('storage inspection stays available in a visible session window with the launcher minimized', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const id = (await h.createMain()).activeTabId!
+  Object.assign(h.windowFor(), { isMinimized: () => true })
+  assert.equal(h.gitShouldPause(), false)
+  Object.assign(h.windowFor(id), { isMinimized: () => true })
+  assert.equal(h.gitShouldPause(), true)
+}))
+
 test('document focus and New session reselect the workspace even when the launcher retained the tab ID', async () => fixture(async (h, directory) => {
   const { profile, capabilities } = configure(h, directory)
   const empty = createWorkspaceProfile(join(directory, 'empty'))
@@ -4692,6 +4708,20 @@ test('quitting stops the Git helper last, after the sessions, the config write a
     assert.equal(harness.beginQuit(), false)
   })
 })
+
+test('repeated quits drain an active Git panel recovery once even without running sessions', async () => fixture(async harness => {
+  let finish!: () => void, calls = 0
+  const draining = new Promise<void>(resolve => { finish = resolve })
+  harness.configureGitPanelStop(() => { calls++; return draining })
+  assert.equal(harness.beginQuit(), true)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(harness.beginQuit(), true)
+  assert.equal(calls, 1)
+  finish()
+  await harness.waitForQuit()
+  assert.equal(harness.beginQuit(), false)
+  assert.equal(calls, 1)
+}))
 
 test('a Git helper that never exits cannot hold up quitting past the deadline', async (t) => fixture(async (harness) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })

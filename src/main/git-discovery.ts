@@ -43,6 +43,9 @@ export const DEFAULT_SKIP_NAMES: ReadonlySet<string> = new Set([
   'node_modules', 'dist', 'build', 'release', '.venv', 'venv', 'target', '.next', '.git',
 ])
 
+/** Only these siblings belong to the worktree cache recovery workflow. */
+export const CACHE_RECOVERY_NAME = /^Desktop cache recovery-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+
 /** A `.git` file or `commondir` is one path. */
 const GIT_POINTER_MAX_BYTES = 4_096
 /** `objects/info/alternates` lists one directory per line, so it may be longer; real ones are a few hundred bytes. */
@@ -304,7 +307,7 @@ export async function discoverRepos(projectPath: string, options: DiscoveryOptio
     children.sort((a, b) => a.name.localeCompare(b.name))
     for (const child of children) {
       // Dirent.isDirectory() is false for links and junctions, so they are never followed.
-      if (!child.isDirectory() || skip.has(child.name.toLowerCase())) continue
+      if (!child.isDirectory() || skip.has(child.name.toLowerCase()) || CACHE_RECOVERY_NAME.test(child.name)) continue
       if (++visited > maxDirectories || Date.now() > deadline) { truncated = true; queue.length = 0; break }
       const folder = hostPath.join(current.folder, child.name)
       const found = await inspectGitEntry(folder)

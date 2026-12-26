@@ -21,7 +21,7 @@ import { GitSyncBar } from './GitSyncBar.js'
 import { GitBranchList } from './GitBranchList.js'
 import type { GitSyncKind } from './GitSyncBar.js'
 import { GitDiffView, createNoteDrafts, diffChangeSignature } from './GitDiffView.js'
-import { GitWorktreeList } from './GitWorktreeList.js'
+import { CacheRecoveryResult, GitWorktreeList } from './GitWorktreeList.js'
 import type { WorktreeSession } from './GitWorktreeList.js'
 import type { DiffCommentAnchor, DiffCommentDraft, DiffCursor } from './GitDiffView.js'
 import { anchorMovedComments, bucketKey, moveCommentBucket, orderedComments, pruneCommentBuckets, removeCommentBucket, updateCommentBucket } from '../diff-comments.js'
@@ -93,7 +93,7 @@ type Tab = 'changes' | 'turns' | 'history' | 'branches'
 interface Selection { repoId: string; path: string; staged: boolean }
 interface RepoError { repoId: string; message: string }
 type FeedbackArea = 'sync' | 'files' | 'commit' | 'branch' | 'worktree' | 'diff' | 'trust'
-interface RepoFeedback { area: FeedbackArea; amendLost?: AmendLost; notice?: string; error?: string; warning?: string | undefined; output?: string }
+interface RepoFeedback { area: FeedbackArea; amendLost?: AmendLost; notice?: string; error?: string; warning?: string | undefined; output?: string; recovery?: GitOperationResult['cacheRecovery'] }
 type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'discard' | 'worktree' | GitSyncKind
 interface CommitAttempt {
   repoId: string
@@ -122,6 +122,7 @@ function GitFeedback({ feedback }: { feedback: RepoFeedback }): JSX.Element {
     {feedback.error && <p className="git-message git-message-error" role="alert">{feedback.error}</p>}
     {feedback.notice && <p className="git-message git-message-info" role="status">{feedback.notice}</p>}
     {feedback.warning && <p className="git-message git-message-warning" role="alert">{feedback.warning}</p>}
+    {feedback.recovery && <CacheRecoveryResult result={feedback.recovery} />}
     {feedback.output && <GitOutput text={feedback.output} />}
   </div>
 }
@@ -1534,6 +1535,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
 
   /** Run one write, show its outcome, and take the fresh status it returns. */
   const runWrite = (kind: WriteKind, owner: { id: string; key: string }, task: () => Promise<GitOperationResult>, options: {
+    progress?: string
     seen?: { branch: string; headOid: string } | null
     attempt?: CommitAttempt
     indexMove?: { paths: readonly string[]; staged: boolean }
@@ -1543,7 +1545,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     setUncertainWrite(null)
     operationRepo.current = owner.id
     setOperation({ kind, repoId: owner.id })
-    setProgress('')
+    setProgress(options.progress ?? '')
     const area = writeArea[kind]
     updateFeedback(owner.id, { area })
     setHooks(null)
@@ -1578,7 +1580,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       const output = readableOutput(result.output).trimEnd()
       if (kind === 'worktree' && result.reason !== 'cancelled') setBranchReload(count => count + 1)
       if (result.ok) {
-        updateFeedback(owner.id, { area, notice: result.message, warning: result.warning, output })
+        updateFeedback(owner.id, { area, notice: result.message, warning: result.warning, output, recovery: result.cacheRecovery })
         // The draft that was committed belongs to the repository that committed it, whichever one is on screen now.
         if (kind === 'commit') {
           untouchedAmendDrafts.current.delete(owner.key)
@@ -1597,7 +1599,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
         updateFeedback(owner.id, { area, output })
         setPublish({ repoId: owner.id, ...seenBranch, remotes: result.remotes, remote: result.remotes.includes('origin') ? 'origin' : result.remotes[0] ?? '' })
       } else {
-        updateFeedback(owner.id, { area, error: result.message, output })
+        updateFeedback(owner.id, { area, error: result.message, output, recovery: result.cacheRecovery })
       }
     }).catch((cause: unknown) => {
       if (wsl && errorMessage(cause).endsWith(WSL_WRITE_UNKNOWN)) setUncertainWrite(errorMessage(cause))
@@ -2151,6 +2153,9 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                   {!wsl && <GitWorktreeList key={JSON.stringify([profileId, repo.id])} {...(active ? { storage: { profileId, repoId: repo.id } } : {})}
                     feedback={feedbackAt('worktree')} worktrees={worktrees && worktrees.repoId === repo.id ? worktrees.items : null} error={worktreeError?.repoId === repoId ? worktreeError.message : null} sessions={worktreeSessions}
                     locked={writesLocked} onRemove={removeWorktree}
+                    onRecover={(request, ids) => runWrite('worktree', { id: repo.id, key: repo.relativePath },
+                      () => window.copilotDesktop.gitWorktreeStorageRecover(profileId, repo.id, request, ids),
+                      { progress: 'Checking selected folders for recovery…' })}
                     onCheckGithub={path => setWorktreePriority({ repoId: repo.id, path, request: crypto.randomUUID() })} />}
                 </>
               )}

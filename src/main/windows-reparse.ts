@@ -43,6 +43,7 @@ interface WindowsReparseInfo {
   isDirectory: boolean
   isReparsePoint: boolean
   reparseTag: number | null
+  shortName: string
 }
 
 export function inspectWindowsPath(path: string): WindowsReparseInfo | null {
@@ -59,6 +60,7 @@ export function inspectWindowsPath(path: string): WindowsReparseInfo | null {
       isDirectory: (attributes & WIN_FILE_ATTRIBUTE_DIRECTORY) !== 0,
       isReparsePoint,
       reparseTag: isReparsePoint ? data.readUInt32LE(WIN_FIND_DATA_RESERVED0_OFFSET) : null,
+      shortName: data.toString('utf16le', 564, 592).split('\0', 1)[0]!,
     }
   } finally {
     api.findClose(handle)

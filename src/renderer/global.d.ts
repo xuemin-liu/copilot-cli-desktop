@@ -107,6 +107,7 @@ export interface CopilotDesktopBridge {
   gitWorktrees(profileId: string, repoId: string, priorityPath?: string, request?: string): Promise<GitWorktreeView[]>
   gitWorktreeStorage(profileId: string, repoId: string, request: string, path: string, expected: { branch: string | null; headOid: string }): Promise<import('../main/git-types.js').WorktreeStorageReport>
   gitWorktreeStorageCancel(profileId: string, repoId: string, request: string): Promise<void>
+  gitWorktreeStorageRecover(profileId: string, repoId: string, request: string, ids: string[]): Promise<import('../main/git-types.js').GitOperationResult>
   gitWorktreeRemove(profileId: string, repoId: string, path: string, expected: { branch: string | null; headOid: string }): Promise<GitOperationResult>
   gitBranch(profileId: string, repoId: string, action: 'create' | 'switch', name: string, expected: { branch: string | null; headOid: string }): Promise<GitOperationResult>
   gitCancel(profileId: string, repoId: string): Promise<void>

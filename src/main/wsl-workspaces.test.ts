@@ -70,6 +70,16 @@ function workspaces(answer: (request: WslRequest) => unknown, checkDistribution?
   return { wsl, workers, clients, events }
 }
 
+test('storage requests are rejected even before a WSL client exists and never wake a guest', async () => {
+  const { wsl, workers, clients } = workspaces(() => ({ repos: [] }))
+  for (const channel of ['worktree-storage', 'worktree-storage-cancel', 'worktree-storage-recover']) {
+    await assert.rejects(wsl.git(profileId, 7, channel, [profileId])!, /unavailable in WSL/)
+  }
+  assert.equal(clients.length, 0)
+  assert.equal(workers.length, 0)
+  wsl.dispose()
+})
+
 test('a migration verifies the registration on a dedicated one-shot worker and never reuses a workspace client', async () => {
   const paths = ['/worktrees/a']
   const proof = { identity: '1:2:0', git: 'review', configHash: 'a'.repeat(64), linked: paths }

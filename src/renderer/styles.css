@@ -2258,6 +2258,12 @@ button:disabled {
 .git-storage-report > div { padding: 6px 0; border-top: 1px solid #252a33; }
 .git-storage-report strong { color: #d9e1ee; }
 .git-storage-report summary { cursor: pointer; }
+.git-storage-report label { display: flex; align-items: center; gap: 6px; }
+.git-storage-report input[type=checkbox] { flex: none; margin: 0; }
+.git-cache-folder { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin: 5px 0; }
+.git-cache-folder bdi { overflow-wrap: anywhere; user-select: text; }
+.git-cache-folder button { padding: 2px 6px; font-size: inherit; }
+.git-feedback .git-storage-report { margin: 6px 10px; overflow-wrap: anywhere; }
 .git-worktree-remove { grid-column: 2; grid-row: 1; justify-self: end; padding: 2px 8px; font-size: 11px; }
 .git-branch-track, .git-branch-subject { color: #929baa; font-size: 11px; overflow-wrap: anywhere; }
 

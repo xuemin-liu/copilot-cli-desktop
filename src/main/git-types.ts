@@ -178,6 +178,8 @@ export type GitOperationFailure =
 export interface GitOperationResult {
   ok: boolean
   reason: GitOperationFailure | null
+  /** Set even on a partial move. The recovery folder may outlive the checkout. */
+  cacheRecovery?: { folder: string; moved: string[]; failed?: string; remaining: string[]; bytes: number }
   /** One plain sentence for the person. */
   message: string
   /** A commit was created but a later index update or refresh needs attention. */
@@ -282,12 +284,17 @@ export interface GitCommitDetails {
 export type { GitLogEntry }
 
 export interface WorktreeStorageReport {
+  readOnlyReason?: string
+  recoveryFolders?: string[]
   candidates: Array<{
     path: string
     kind: 'dependencies' | 'tagged'
     bytes: number
     hardLinkedBytes: number
     skippedLinks: number
+    /** Only present on entries bound to a live, complete main-process preview. */
+    selectionId?: string
+    readOnlyReason?: string
   }>
   excluded: Array<{ path: string; reason: string }>
   incomplete: boolean
