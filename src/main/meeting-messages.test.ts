@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { changesLine, cleanRole, digestMessage, discussionMessage, MEETING_HELPER_COMMAND, MEETING_HELPER_NOTE, nativeChangesCall, nativeLocalReviewMessage, parseVote, partyLabel, postMessage, roundPaths, shareablePatch, voteMessage } from './meeting-messages.js'
 import { guestMessage } from './meeting-guests.js'
+import { REVIEW_DISCOVERY } from './review-guidance.js'
 
 test('on Windows the helper runs inside the agent shell, and a nested powershell.exe is only the named fallback', { skip: process.platform !== 'win32' }, () => {
   assert.equal(MEETING_HELPER_COMMAND, '& "$env:COPILOT_DESKTOP_MEETING_HELPER"')
@@ -160,6 +161,16 @@ test('messages start with the desktop marker and put model text only below the s
   assert.match(digest, /COPILOT_DESKTOP_MEETING_HELPER" round -File/)
 })
 
+test('only review posts with attached changes ask reviewers to trace the patch', () => {
+  const message = { id: 'K7QF', round: 2, folder: 'meeting', topic: 'Review', host: { title: 'host', folder: null },
+    post: 'Check', previousReplies: true, joinedLate: false, hasChanges: true }
+  for (const text of [
+    postMessage({ ...message, hasChanges: false }), postMessage({ ...message, coWork: true }),
+    postMessage({ ...message, chat: true }), discussionMessage({ ...message, others: [] }),
+    voteMessage({ ...message, summary: 'agreed' }),
+  ]) assert.ok(!text.includes(REVIEW_DISCOVERY))
+})
+
 test('one round of a verified local review words the changes for each kind of reviewer', () => {
   const folder = 'C:\\m\\K7QF'
   const host = { title: 'host', folder: null }
@@ -186,6 +197,11 @@ test('one round of a verified local review words the changes for each kind of re
 
   // The same round for a reviewer on the meeting tools is untouched by this, and still names meeting_show.
   const tools = guestMessage(post, folder, 2, { via: 'mcp' })
+  for (const text of [post, native, tools]) {
+    assert.equal(text.split(REVIEW_DISCOVERY).length, 2)
+    assert.match(text, /unchanged checkout cannot validate the attached changes/)
+    assert.match(text, /expected result for the host to assess independently/)
+  }
   assert.match(tools, /The host's uncommitted changes for this round: the result of meeting_show\(name: "changes", round: 2\)/)
   assert.doesNotMatch(tools.slice(0, tools.indexOf('\n-----\n')), /COPILOT_DESKTOP_MEETING_HELPER/)
 
