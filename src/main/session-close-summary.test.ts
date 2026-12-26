@@ -159,7 +159,7 @@ test('model excerpts keep the question or goal and its bounded, redacted context
   const env = { CLAUDE_CONFIG_DIR: home }
   const signal = AbortSignal.timeout(5000)
   const launch = { command: 'unused', prefixArgs: [], cwd: home, version: null, env }
-  for (const [intro, goal, details, title] of [
+  for (const [intro, goal, details, title, greeting = ''] of [
     ['', 'Implement OAuth login for the admin portal.', '\n- Use PKCE\n- Add tests', 'Implement OAuth login'],
     ['', 'Build a dark theme for the settings window.', '\n1. Update the palette\n2. Write unit tests', 'Build dark theme'],
     ['', 'The upload service crashes at startup, find out why.', '\nTypeError: boom\nBuild failed with 3 errors', 'upload service crashes'],
@@ -173,12 +173,17 @@ test('model excerpts keep the question or goal and its bounded, redacted context
     ['', 'Repair the race condition.', ' Please make sure the tests pass.', 'Repair race condition'],
     ['', 'Resolve issue #325.', ' Now run the unit tests.', 'Resolve issue 325'],
     ['', 'Review this log:', '\nBuild #527 errors\nThe session failed', 'Review log'],
+    ['', 'Okay fix the login redirect.', ' Do not change the public API.', 'fix login redirect'],
+    ['', 'implement the retry queue.', ' Use exponential backoff.', 'implement retry queue', 'Ok, '],
+    ['', 'please reserve seat 317.', ' Window side if possible.', 'reserve seat 317', 'Thanks, '],
+    ['', 'now add CSV export to billing.', ' Run the tests.', 'add CSV export', 'Great, '],
+    ['', '实现用户认证。', '不要修改数据库。', '实现用户认证', '好的，'],
     ['Please do the following:\n1. ', 'Rename accounts table', '\n2. Update docs', 'Rename accounts table'],
     ['We have a React app with a slow dashboard. ', 'Please add caching to the API.', '', 'add caching API'],
     ['Thanks for the detailed summary. ', 'Now add CSV export to billing.', ' Include dates.', 'add CSV export'],
     ['', 'Fix navigation', '\nSee ticket #733 token=not-for-model\n' + 'detail '.repeat(100), 'Fix navigation'],
   ] as const) {
-    const content = intro + goal + details
+    const content = intro + greeting + goal + details
     const log = jsonl({ type: 'user', sessionId: id, message: { role: 'user', content } })
     await writeFile(join(project, id + '.jsonl'), log)
     const context = await readTitleContext('claude', id, env, signal)
@@ -388,6 +393,8 @@ test('Codex ranks active requests after deep rollback, duplicate events and past
   assert.equal(await title(prompt('List all issues'), prompt('Resolve issue #503'), prompt('Any updates?')), 'Resolve issue 503')
   assert.equal(await title(prompt('List available formats'), prompt('Thanks for the detailed summary. Now add CSV export to billing.'),
     prompt('Check again')), 'add CSV export')
+  assert.equal(await title(prompt('Show me the features'), prompt('Great, add CSV export to billing. Run the tests.'),
+    prompt('Looks good')), 'add CSV export')
   assert.equal(await title(prompt('Background '.repeat(60) + '. Now implement a retry queue for uploads')), 'implement retry queue')
 })
 

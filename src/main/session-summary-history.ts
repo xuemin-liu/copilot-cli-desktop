@@ -118,7 +118,10 @@ function titleClauses(task: string): string[] {
 // A low score on its own does not make a sentence a preamble. Only compare
 // clauses when the user signals a new request. Keep lists and logs together.
 const heading = /^(?:(?:please )?(?:do )?(?:the following|these things)|tasks?|steps?|instructions?|context|background|(?:here is )?(?:my |the )?request)[:：.。]?$/iu
-const acknowledgement = /^(?:(?:thanks|thank you|looks good|sounds good|got it|great|okay|ok)\b|谢谢|好的)/iu
+// Acknowledging a previous reply and asking for work can be one sentence.
+// Strip only the salutation separated by a comma, keeping the request.
+const salutation = /^(?:thanks|thank you|looks good|sounds good|got it|great|okay|ok|谢谢|好的)\s*[,，]\s*/iu
+const acknowledgement = /^(?:(?:thanks|thank you)(?: for [^,，:：;；.!?]+)?|looks good(?: to me)?|sounds good|got it|great|okay|ok|谢谢|好的)[.!。！]*$/iu
 const requestLead = /^(?:(?:now|next|instead|actually|please|kindly|could you|can you|would you)\b|请|接下来|现在)/iu
 
 function requestExcerpt(clean: string): string {
@@ -127,7 +130,7 @@ function requestExcerpt(clean: string): string {
   let start = -1
   let opening = ''
   for (const [i, clause] of clauses.entries()) {
-    const text = cleanCloseSummary(clause.replace(item, ''))
+    const text = cleanCloseSummary(clause.replace(item, '')).replace(salutation, '')
     if (!localSessionTitle(text)) continue
     if (opening && !heading.test(opening) && !acknowledgement.test(opening)) {
       if (item.test(clause) || !requestLead.test(text) || !clearlyStrongerGoal(text, opening)) break
