@@ -206,6 +206,7 @@ export type WslRequest =
   | { op: 'clis' }
   | { op: 'usage'; cursor: import('./wsl-usage.js').UsageCursor | null }
   | { op: 'quota'; cli: 'copilot' | 'codex'; check?: string }
+  | { op: 'session-title'; source: LinuxSwitchSource }
   | { op: 'switch-read'; source: LinuxSwitchSource }
   | { op: 'switch-create'; source: LinuxSwitchSource; revision: string; destination: SwitchDestination; existingId?: string }
   | { op: 'import-skills'; skills: PersonalSkill[]; explicitOnly: boolean }
@@ -265,6 +266,7 @@ interface Responses {
   clis: SessionCliChoice[]
   usage: import('./wsl-usage.js').UsagePage | null
   quota: import('./wsl-linux-quota.js').LinuxQuota | null
+  'session-title': string | null
   'switch-read': { revision: string; transfer: SessionTransfer }
   'switch-create': { id: string; verified: boolean }
   'import-skills': CopyResult[]

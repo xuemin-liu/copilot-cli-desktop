@@ -14,6 +14,7 @@ import { terminalLayout } from '../tool-dock-state.js'
 import { resolveCompactVisibleTabId } from '../peek-state.js'
 import { BrowserIcon, GitBranchIcon, SideChatIcon } from './Icons.js'
 import { OperationError } from './OperationError.js'
+import { SessionTitleButton } from './SessionTitleButton.js'
 import { CodexTerminalControl } from './CodexTerminalControl.js'
 import { DesktopControlPanel, DesktopControlToggle } from './DesktopControlPanel.js'
 import type { DesktopControlTabView, DesktopSendAvailability } from '../../main/types.js'
@@ -167,6 +168,8 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
                 {tab.cli && <span className="session-cli-chip" title={`This tab runs ${sessionCliLabel(tab.cli)}${tab.cliVersion ? ` ${tab.cliVersion}` : ''}`}>{sessionCliLabel(tab.cli)}</span>}
                 {(tab.worktree ?? tab.wslWorktree) && <span className="session-worktree-chip" title={`Worktree ${(tab.worktree ?? tab.wslWorktree)!.path}`}>⎇ {(tab.worktree ?? tab.wslWorktree)!.branch ?? (tab.worktree ?? tab.wslWorktree)!.name}</span>}
               </span>
+              {!poppedOutTabIds.includes(tab.id) && <SessionTitleButton tab={tab}
+                onError={message => setTerminalError(message ? { id: tab.id, message } : null)} />}
               {!tab.tempReviewer && !tab.reviewer && toolsControl}
               <span className="terminal-pull-action-slot" id={terminalPullActionSlot(tab.id)} />
               {tab.wslDistro && visible && (toolbarObscured || poppedOutTabIds.includes(tab.id)

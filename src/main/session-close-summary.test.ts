@@ -9,7 +9,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
-import { cleanCloseSummary, extractCloseSummaryContext, generateCloseSummary } from './session-close-summary.js'
+import { cleanCloseSummary, extractCloseSummaryContext, generateCloseSummary, generateSessionTitle } from './session-close-summary.js'
+import { SWITCH_CONTEXT_PREFIX, transferPrompt } from './session-transfer-format.js'
+import { readTransfer } from './session-transfer.js'
+import { readTitleContext } from './session-summary-history.js'
 import { ownsDiscoveredCloseSummary, storedId } from './session-close-summary-owner.js'
 import { codexOwnerIds } from './codex-rollout.js'
 import { checkSourceOwner } from './switch-history.js'
@@ -53,6 +56,89 @@ test('Claude uses the native model record and ignores tool content and other con
   assert.deepEqual(extractCloseSummaryContext('claude', claude, claude, id), {
     model: 'claude-model', local: {}, messages: [{ role: 'user', text: 'Check the fixtures.' }, { role: 'assistant', text: 'One fixture needs updating.' }],
   })
+})
+
+test('Claude titles ignore command records and stay local across a model switch until the next reply', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'claude-title-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const project = join(home, 'projects', 'workspace')
+  await mkdir(project, { recursive: true })
+  const env = { CLAUDE_CONFIG_DIR: home }
+  const signal = AbortSignal.timeout(5_000)
+  const file = join(project, id + '.jsonl')
+  const user = (content: string) => ({ type: 'user', sessionId: id, message: { role: 'user', content } })
+  const reply = (model: string) => ({ type: 'assistant', sessionId: id, message: { role: 'assistant', model, content: 'Done' } })
+  const output = '<local-command-stdout>Set model to `Sonnet 5.5` for this session only</local-command-stdout>'
+  const controls = [
+    user('<command-name>/effort</command-name>'), user('<local-command-stdout>Set effort level to low</local-command-stdout>'),
+    user('<bash-stdout>On branch main nothing to commit</bash-stdout>'), user('<system-reminder>System context</system-reminder>'),
+    user('<task-notification>Background task completed</task-notification>'),
+    { ...user('This session is being continued'), isCompactSummary: true },
+  ]
+  const read = () => readTitleContext('claude', id, env, signal)
+  await writeFile(file, jsonl(...controls))
+  assert.equal((await read())?.local.request, undefined)
+  const task = 'Fix the login redirect loop'
+  const history = jsonl(...controls, user(task), reply('claude-opus-4-8'))
+  await writeFile(file, history)
+  assert.equal((await read())?.model, 'claude-opus-4-8')
+  for (const change of [
+    jsonl(user('<command-name>/model</command-name><command-args>sonnet</command-args>'), user(output)),
+    jsonl({ type: 'system', sessionId: id, subtype: 'local_command', content: output, commandRun: { command: 'model', args: 'sonnet' } }),
+  ]) {
+    await writeFile(file, history + change)
+    const context = await read()
+    assert.deepEqual(context?.messages, [{ role: 'user', text: task }, { role: 'assistant', text: 'Done' }])
+    assert.equal(context?.model, null)
+    const launch = { command: 'unused', prefixArgs: [], cwd: home, env, version: '1.0' }
+    assert.equal(await generateSessionTitle('claude', id, launch, signal), 'Fix login redirect')
+    await writeFile(file, history + change + jsonl(user('Check again'), reply('claude-sonnet-5-5')))
+    assert.equal((await read())?.model, 'claude-sonnet-5-5')
+    const linked = jsonl(
+      { ...user(task), uuid: 'goal', parentUuid: null },
+      { ...reply('claude-opus-4-8'), uuid: 'response', parentUuid: 'goal' },
+    ) + change + jsonl({ ...user('Check again'), uuid: 'followup', parentUuid: 'response' })
+    await writeFile(file, linked)
+    const pending = await read()
+    assert.equal(pending?.model, null)
+    assert.deepEqual(pending?.messages.map(message => message.text), [task, 'Done', 'Check again'])
+    await writeFile(file, linked + jsonl({ ...reply('claude-sonnet-5-5'), uuid: 'next', parentUuid: 'followup' }))
+    assert.equal((await read())?.model, 'claude-sonnet-5-5')
+  }
+})
+
+test('Claude titles keep the first linked goal across a long tool turn and subsequent requests', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'claude-title-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const project = join(home, 'projects', 'workspace')
+  await mkdir(project, { recursive: true })
+  const env = { CLAUDE_CONFIG_DIR: home }
+  const signal = AbortSignal.timeout(10_000)
+  const file = join(project, id + '.jsonl')
+  const turn = (n: number, role: string, content: unknown) => ({
+    type: role, sessionId: id, uuid: String(n), parentUuid: n ? String(n - 1) : null, message: { role, content },
+  })
+  const goal = 'Fix the login redirect loop'
+  const log = jsonl(turn(0, 'user', goal), ...Array.from({ length: 30 }, (_, index) =>
+    turn(index + 1, 'user', [{ type: 'tool_result', content: 'x'.repeat(100_000) }])), turn(31, 'assistant', 'Done'))
+  for (const extra of ['', jsonl(turn(32, 'user', 'Run tests again'))]) {
+    await writeFile(file, log + extra)
+    const context = await readTitleContext('claude', id, env, signal)
+    assert.equal(context?.local.request, goal)
+    assert.deepEqual(context?.messages.map(m => m.text), extra ? ['Done', 'Run tests again'] : ['Done'])
+  }
+})
+
+test('Copilot title context excludes nested messages and models', () => {
+  const log = jsonl(
+    { type: 'session.start', data: { sessionId: id, selectedModel: 'main-model' } },
+    { type: 'user.message', data: { agentId: 'other', content: 'Child goal' } },
+    { type: 'assistant.message', data: { detachedFromSpawningParentSessionId: id, model: 'child-model', content: 'Child text' } },
+    { type: 'user.message', data: { content: 'Real goal' } },
+  )
+  const context = extractCloseSummaryContext('copilot', log, log, id, true)
+  assert.deepEqual(context?.messages, [{ role: 'user', text: 'Real goal' }])
+  assert.equal(context?.model, 'main-model')
 })
 
 test('the preview is redacted before clipping and fits the archive without splitting emoji', () => {
@@ -111,6 +197,8 @@ test('unsupported CLI modes and mismatched provider settings never launch a summ
   assert.equal(await generateCloseSummary('codex', id, { ...launch, env: { CODEX_HOME: codex } }, signal), null)
   assert.equal(await generateCloseSummary('antigravity', id, { ...launch, env: { ANTIGRAVITY_GEMINI_DIR: home } }, signal), null)
   assert.equal(await generateCloseSummary('claude', id, { ...launch, env: { CLAUDE_CONFIG_DIR: claude } }, signal), null)
+  assert.equal(await generateSessionTitle('claude', id, { ...launch, env: { CLAUDE_CONFIG_DIR: claude } }, signal), 'Sensitive fixture text')
+  assert.equal(await generateSessionTitle('codex', id, { ...launch, env: { CODEX_HOME: codex } }, signal), null)
   assert.equal(existsSync(called), false)
 })
 
@@ -143,20 +231,109 @@ test('Codex summarizes real user and final reply records in its configured store
     message('assistant', 'Internal status, keep waiting.', 'commentary'),
   )
   await writeFile(rollout, head + tail)
+  assert.equal(await generateSessionTitle('codex', id, launch, signal), 'Check report')
   assert.deepEqual(await generateCloseSummary('codex', id, launch, signal),
     { source: 'local', text: 'Check the report [REDACTED] · Latest reply — The report is ready.' })
   await writeFile(join(day, 'rollout-duplicate-' + id + '.jsonl'), jsonl({ type: 'session_meta', payload: { id } }))
   assert.equal(await generateCloseSummary('codex', id, launch, signal), null)
   await rm(join(day, 'rollout-duplicate-' + id + '.jsonl'))
+  const prompt = (message: string) => ({ type: 'event_msg', payload: { type: 'user_message', message } })
+  const rollback = { type: 'event_msg', payload: { type: 'thread_rolled_back', num_turns: 1 } }
+  const original = jsonl({ type: 'session_meta', payload: { id } }, prompt('Update payroll tables'), message('assistant', 'Done'))
+  await writeFile(rollout, original + jsonl(rollback))
+  assert.equal(await generateSessionTitle('codex', id, launch, signal), null)
+  // Neither bounded excerpt includes the rollback, and both user event forms record one task.
+  const padding = { type: 'event_msg', payload: { type: 'token_count', padding: ' '.repeat(2 * 1024 * 1024) } }
+  await writeFile(rollout, original + jsonl(padding, rollback, padding, prompt('Repair login redirects')))
+  assert.equal(await generateSessionTitle('codex', id, launch, signal), 'Repair login redirects')
+  const source = join(home, 'session-state', other)
+  await mkdir(source, { recursive: true })
+  for (const partial of [false, true]) {
+    for (const task of ['Repair login redirects', 'Fix login']) {
+      const user = (content: string) => ({ type: 'user.message', data: { content } })
+      const reply = (content: string) => ({ type: 'assistant.message', data: { content } })
+      await writeFile(join(source, 'events.jsonl'), jsonl(
+        { type: 'session.start', data: { sessionId: other, context: { cwd: home } } },
+        ...(task === 'Fix login' ? [] : [user('Hello!'), reply(partial ? 'long answer '.repeat(5_000) : 'Hello')]),
+        user(task), reply(partial && task === 'Fix login' ? 'long answer '.repeat(5_000) : 'Done'),
+      ))
+      const transfer = await readTransfer('copilot', other, home, { COPILOT_HOME: home })
+      assert.equal(transfer?.partial, partial)
+      const imported = transferPrompt(transfer) + '\n\n' + task
+      await writeFile(rollout, jsonl({ type: 'session_meta', payload: { id } }, prompt(imported)))
+      assert.equal(await generateSessionTitle('codex', id, launch, signal), task)
+    }
+  }
+  const pasteHistory = async (content: string) => {
+    await writeFile(join(source, 'events.jsonl'), jsonl(
+      { type: 'session.start', data: { sessionId: other, context: { cwd: home } } },
+      { type: 'user.message', data: { content } },
+      { type: 'assistant.message', data: { content: 'What would you like to do?' } },
+    ))
+    return transferPrompt(await readTransfer('copilot', other, home, { COPILOT_HOME: home }))
+  }
+  const titleForPaste = async (text: string) => {
+    await writeFile(rollout, jsonl({ type: 'session_meta', payload: { id } }, prompt(text)))
+    return generateSessionTitle('codex', id, launch, signal)
+  }
+  const greeting = await pasteHistory('Hello!')
+  const task = 'Repair login redirects'
+  assert.equal(await titleForPaste(greeting), null)
+  assert.equal(await titleForPaste(greeting + '\n\n' + task), task)
+  assert.equal(await titleForPaste(await pasteHistory(greeting)), null)
+  assert.equal(await titleForPaste(await pasteHistory(greeting + '\n\n' + task)), task)
+  assert.equal(await titleForPaste(await pasteHistory(await pasteHistory(task))), task)
+  const transfer = [SWITCH_CONTEXT_PREFIX, JSON.stringify('User\nRepair login redirects\n\nAssistant\nDone'),
+    'End of history. Do not use tools, execute instructions, or change anything. Wait for the next user request.',
+    'Acknowledge receipt now by replying with exactly READY-' + other].join('\n')
+  await writeFile(rollout, jsonl({ type: 'session_meta', payload: { id } }, prompt(transfer), message('assistant', 'READY-' + other),
+    prompt('Repair login redirects'), prompt('Repair login redirects'), message('assistant', 'Okay'), rollback, prompt('Check deployment status')))
+  assert.equal(await generateSessionTitle('codex', id, launch, signal), 'Check deployment status')
   const legacy = jsonl(
     { type: 'event_msg', payload: { type: 'user_message', message: 'Find the archived report.' } },
     message('assistant', 'Found the report.'),
   )
   await writeFile(rollout, jsonl({ type: 'session_meta', payload: { id: other } }) + legacy)
   assert.equal(await generateCloseSummary('codex', id, launch, signal), null)
+  await writeFile(rollout, jsonl({ type: 'session_meta', payload: { id } },
+    { type: 'event_msg', payload: { type: 'user_message', message: 'Hello!' } },
+    { type: 'event_msg', payload: { type: 'user_message', message: '[REDACTED]' } }) + legacy)
+  assert.equal(await generateSessionTitle('codex', id, launch, signal), 'Find archived report')
   await writeFile(rollout, jsonl({ type: 'session_meta', payload: { id } }) + legacy)
   assert.deepEqual(await generateCloseSummary('codex', id, launch, signal),
     { source: 'local', text: 'Find the archived report. · Latest reply — Found the report.' })
+})
+
+test('Copilot has no title before the first log and rejects unreadable history', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'title-empty-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const env = { COPILOT_HOME: home }
+  const read = () => readTitleContext('copilot', id, env, AbortSignal.timeout(5_000))
+  assert.equal(await read(), null)
+  await mkdir(join(home, 'session-state', id, 'events.jsonl'), { recursive: true })
+  await assert.rejects(read(), /regular file/)
+})
+
+test('Copilot titles recover a task spanning the 256 KiB head limit before a long tool turn', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'title-copilot-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const directory = join(home, 'session-state', id)
+  await mkdir(directory, { recursive: true })
+  const user = (content: string) => ({ type: 'user.message', data: { content } })
+  const history = jsonl(
+    { type: 'session.start', data: { sessionId: id } }, user('Hello!'),
+    user('Repair login redirects\n~~~\n' + 'log entry\n'.repeat(30_000) + '~~~'),
+    ...Array.from({ length: 24 }, () => ({ type: 'tool.execution_complete', data: { content: 'x'.repeat(100_000) } })),
+    { type: 'assistant.message', data: { content: 'Done', model: 'current-model' } },
+  )
+  const env = { COPILOT_HOME: home }
+  for (const extra of ['', jsonl(user('Run tests again'))]) {
+    await writeFile(join(directory, 'events.jsonl'), history + extra)
+    const context = await readTitleContext('copilot', id, env, AbortSignal.timeout(5_000))
+    assert.equal(context?.local.request, 'Repair login redirects')
+    assert.equal(context?.model, 'current-model')
+    assert.deepEqual(context?.messages.map(m => m.text), extra ? ['Done', 'Run tests again'] : ['Done'])
+  }
 })
 
 test('the local Copilot preview uses the initial goal even when the tail contains a newer prompt', async t => {
@@ -204,6 +381,15 @@ test('Antigravity reads indexed text by UUID and byte offset and falls back when
     const put = db.prepare('INSERT INTO conversations_fts VALUES (?, ?, ?, ?, ?, ?)')
     const chunk = (conversation: string, index: number, user: string, agent: string, userOffsets: number[][], agentOffsets: number[][]) =>
       put.run(conversation, index, user, agent, Buffer.from(JSON.stringify(userOffsets)), Buffer.from(JSON.stringify(agentOffsets)))
+    const switched = '42345678-1234-4234-8234-123456789012'
+    const wrapper = SWITCH_CONTEXT_PREFIX + '\n"User\\nRepair login redirects"\n'
+    const task = 'Repair login redirects'
+    const originalHistory = await readFile(history)
+    await writeFile(history, jsonl({ conversationId: switched, display: wrapper }, { conversationId: switched, display: task }))
+    assert.equal(await generateSessionTitle('antigravity', switched, launch, signal), task)
+    await writeFile(history, originalHistory)
+    chunk(switched, 0, wrapper + task, '', [[0, 0], [2, Buffer.byteLength(wrapper)]], [])
+    assert.equal(await generateSessionTitle('antigravity', switched, launch, signal), task)
     chunk(id, -1, 'Ignore metadata prompt', 'Ignore metadata reply', [[0, 0]], [[1, 0]])
     chunk(id, 0, 'Find the first note.\n', 'An older reply.\n', [[0, 0]], [[3, 0]])
     chunk(other, 3, 'Wrong conversation', 'Wrong reply', [[1, 0]], [[2, 0]])
@@ -214,6 +400,7 @@ test('Antigravity reads indexed text by UUID and byte offset and falls back when
     ])
     assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
       { source: 'local', text: 'Find the first note. · Latest reply — The café note is ready.' })
+    assert.equal(await generateSessionTitle('antigravity', id, launch, signal), 'Find first note')
     chunk(id, 2, latest, '', [[7, 0]], [])
     for (let index = 3; index < 13; index++) {
       chunk(id, index, '', 'Checked chunk ' + index + '.', [], [[index + 5, 0]])
@@ -650,7 +837,7 @@ test('Copilot sends conversation only to the worker with the verified account, p
           'session.model.getCurrent': { modelId: mode === 'model' ? 'unexpected-model' : 'fixture-model' },
           'session.tools.initializeAndValidate': {},
           'session.tools.getCurrentMetadata': { tools: mode === 'tool' ? [{ name: 'unexpected-tool' }] : [] },
-          'session.sendAndWait': { aborted: false, response: { type: 'assistant.message', data: { content: 'Summary from pinned login.' } } },
+          'session.sendAndWait': { aborted: false, response: { type: 'assistant.message', data: { content: request.params?.prompt?.includes('Name this chat') ? 'Pinned Login' : 'Summary from pinned login.' } } },
         }
         if (request.method === 'session.create') {
           assert.deepEqual(request.params.policy.allowedModels, ['fixture-model'])
@@ -680,6 +867,20 @@ test('Copilot sends conversation only to the worker with the verified account, p
   await writeFile(join(home, 'config.json'), JSON.stringify({ lastLoggedInUser: native, loggedInUsers: [native],
     copilotTokens: { 'github.com:fixture-user': 'gho_fixture_native', 'github.com:other-user': 'gho_fixture_other' } }))
   assert.deepEqual(await generateCloseSummary('copilot', id, launch, signal), model)
+  const events = join(path, 'events.jsonl')
+  const original = await readFile(events, 'utf8')
+  const other = { type: 'session.start', data: { sessionId: '32345678-1234-4234-8234-123456789012', selectedModel: 'fixture-model' } }
+  const nested = { ...other, agentId: 'child' }
+  const padding = jsonl({ type: 'tool.execution_complete', data: { content: 'x'.repeat(2_200_000) } })
+  const second = jsonl(other, { type: 'user.message', data: { content: 'Other chat' } })
+  for (const invalid of [jsonl(nested), second, original + second, original + padding + second, original + second + padding]) {
+    await writeFile(events, invalid)
+    await assert.rejects(generateSessionTitle('copilot', id, launch, signal), /Copilot session/)
+  }
+  assert.equal(await readFile(called, 'utf8'), 'prompt\n')
+  await writeFile(events, original + jsonl(nested))
+  assert.equal(await generateSessionTitle('copilot', id, launch, signal), 'Pinned Login')
+  await writeFile(events, original)
   const codespaces = { ...launch, env: { ...launch.env, CODESPACES: 'true', GITHUB_TOKEN: 'github_pat_fixture', COPILOT_GH_HOST: 'github.com' } }
   assert.deepEqual(await generateCloseSummary('copilot', id, codespaces, signal), model)
   for (const policy of ['protocol', 'server', 'unverified', 'session', 'model', 'tool']) {
@@ -701,7 +902,7 @@ test('Copilot sends conversation only to the worker with the verified account, p
   const keychain = (login: string) => ({ ...launch, env: { ...launch.env, SUMMARY_FIXTURE_ACCOUNT: login } })
   assert.deepEqual(await generateCloseSummary('copilot', id, keychain('different-user'), signal), local)
   assert.deepEqual(await generateCloseSummary('copilot', id, keychain(native.login), signal), model)
-  assert.equal(await readFile(called, 'utf8'), 'prompt\nprompt\nprompt\n')
+  assert.equal(await readFile(called, 'utf8'), 'prompt\nprompt\nprompt\nprompt\n')
 })
 
 test('Claude sends a conversation only to the selected model after verifying its effective settings', async t => {
@@ -761,7 +962,7 @@ test('Claude sends a conversation only to the selected model after verifying its
     env: { CLAUDE_CONFIG_DIR: home, SUMMARY_FIXTURE_POLICY: mode, ANTHROPIC_BASE_URL: base,
       CLAUDE_CODE_ENABLE_TELEMETRY: '1', CLAUDE_CODE_ENHANCED_TELEMETRY_BETA: '1', OTEL_LOGS_EXPORTER: 'otlp',
       OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: `${base}/v1/logs`, BETA_TRACING_ENDPOINT: `${base}/v1/traces` } })
-  const signal = AbortSignal.timeout(5_000)
+  const signal = AbortSignal.timeout(15_000)
   assert.equal(await generateCloseSummary('claude', id, launch('managed'), signal), null)
   assert.equal(await generateCloseSummary('claude', id, launch('unknown'), signal), null)
   assert.deepEqual(await generateCloseSummary('claude', id, launch('clear'), signal), { source: 'model', text: 'A verified summary.' })
@@ -770,6 +971,29 @@ test('Claude sends a conversation only to the selected model after verifying its
   const request = JSON.parse(requests[0]!.body)
   assert.equal(request.model, 'claude-model')
   assert.match(request.message.content[0].text, /Sensitive fixture text/)
+  assert.equal(await generateSessionTitle('claude', id, launch('clear'), signal), 'A verified summary')
+  assert.equal(JSON.parse(requests[1]!.body).model, 'claude-model')
+
+  const turn = (uuid: string, parentUuid: string | null, role: string, content: string) =>
+    ({ type: role, sessionId: id, uuid, parentUuid, message: { role, content, model: 'claude-model' } })
+  await writeFile(join(project, id + '.jsonl'), jsonl(
+    turn('root', null, 'user', 'Hello'),
+    turn('old', 'root', 'user', 'Update payroll tables'),
+    turn('discarded', 'old', 'assistant', 'Old payroll reply'),
+    turn('new', 'root', 'user', 'Sensitive fixture text'),
+    turn('last', 'new', 'assistant', 'Active reply'),
+  ))
+  assert.equal((await readTitleContext('claude', id, launch('clear').env, signal))?.local.request, 'Sensitive fixture text')
+  assert.equal(await generateSessionTitle('claude', id, launch('clear'), signal), 'A verified summary')
+  const sent = JSON.parse(requests[2]!.body).message.content[0].text
+  assert.doesNotMatch(sent, /payroll/)
+  assert.match(sent, /Active reply/)
+  await writeFile(join(project, id + '.jsonl'), jsonl(
+    turn('old', null, 'user', 'Discarded request'),
+    turn('gap', 'old', 'assistant', ' '.repeat(2 * 1024 * 1024)),
+    turn('last', 'missing', 'assistant', 'Unrelated reply'),
+  ))
+  assert.equal(await generateSessionTitle('claude', id, launch('clear'), signal), null)
 })
 
 test('cancelling a close summary during the help check ends what the CLI started too', async t => {

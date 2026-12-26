@@ -58,7 +58,7 @@ export async function linuxLaunchPid(marker: string): Promise<number> {
   return matches[0]!
 }
 
-export async function checkSourceOwner(source: SwitchSource, program: SwitchProgram): Promise<void> {
+export async function checkSourceOwner(source: SwitchSource, program: Pick<SwitchProgram, 'cwd' | 'env'>): Promise<void> {
   const { cli, id, pid } = source
   if (!isForkSessionId(id)) throw new Error(unavailable)
   if (pid === null) return

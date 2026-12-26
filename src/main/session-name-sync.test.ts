@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { PromptDraft, nameSyncAction, parseWorkspaceName, readCopilotSessionName, renameCommand } from './session-name-sync.js'
+import { PromptDraft, nameSyncAction, parseWorkspaceName, readCopilotSessionName, renameCommand, type TitleInput } from './session-name-sync.js'
 
 const yaml = (name: string, userNamed = false): string =>
   `id: 11111111-1111-4111-8111-111111111111\ncwd: D:\\work\nname: ${name}\nuser_named: ${userNamed}\nsummary_count: 0\n`
@@ -76,6 +76,48 @@ test('a session\'s name is read again only when its file changes', async () => {
     await utimes(file, 2000, 2000)
     assert.equal((await readCopilotSessionName(root, id, first)).value?.name, 'Second')
   } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('the name tracker records only known submitted rename targets', () => {
+  const edits: TitleInput[] = []
+  const draft = new PromptDraft({}, input => edits.push(input))
+  for (const key of ['/rename Earlier  title', '\r', '/rename Cancelled', '\x03', '/rename Known', '\x1b[D', '\x1b[C', '\r',
+    '/rename Unknown', '\x1b[D', 'x', '\r', '/rename Recalled', '\x1b[D', '\x1b[A', '\r', '/rename Combined\x1b[D\r', '/resume', '\r', '\x1b', '/resume other', '\r']) draft.note(key)
+  assert.deepEqual(edits, [
+    { kind: 'rename', name: 'Earlier title' }, { kind: 'rename', name: 'Known' },
+    { kind: 'uncertain' }, { kind: 'uncertain' }, { kind: 'rename', name: 'Combined' }, { kind: 'panel' }, { kind: 'switch' },
+  ])
+})
+
+test('only arrows and Enter under session picker hints preserve a queued title', () => {
+  for (const [arrows, enter] of [[true, true], [false, true], [true, false], [false, false]] as const) {
+    const edits: TitleInput[] = []
+    const draft = new PromptDraft({}, input => edits.push(input))
+    draft.note('/session')
+    draft.note('\r')
+    draft.note('\x1b[B', 1000, arrows)
+    draft.note('\x1b[A', 1001, arrows)
+    draft.note('\r', 1002, enter)
+    draft.noteSessionPanelOutput('open sidebar')
+    assert.deepEqual(edits.map(edit => edit.kind), arrows && enter ? ['panel'] : ['panel', 'uncertain'])
+    assert.equal(draft.sessionSelectionOutput, arrows && enter ? 'open sidebar' : undefined)
+    draft.note('\x1b[A', 2000, true)
+    draft.note('\r', 2001, false)
+    assert.equal(edits.at(-1)?.kind, 'uncertain')
+  }
+})
+
+test('only an uncertain command delays a history rename, including recall and completion', () => {
+  for (const keys of [['/rename Bea', '\x1b[D', 't'], ['/ren', '\t', 'Beta'], ['/rename Beta', '\x01', 'text'], ['\x1b[A']]) {
+    const draft = new PromptDraft({}, () => {})
+    for (const key of keys) draft.note(key, 1000)
+    draft.note('\r', 1050)
+    assert.equal(draft.canNameFromHistory(3049), false)
+    assert.equal(draft.canNameFromHistory(3050), true)
+  }
+  const known = new PromptDraft({}, () => {})
+  for (const key of ['/rename Beta', '\x1b[D', '\r', '/session', '\r', '\x1b']) known.note(key, 1000)
+  assert.equal(known.canNameFromHistory(1001), true)
 })
 
 test('the rename command is one bounded line', () => {
@@ -211,6 +253,14 @@ test('a tab follows Copilot\'s name until someone names it, and then Copilot is 
   assert.deepEqual(nameSyncAction(named, { name: 'Say hello please', userNamed: false }), { kind: 'rename', title: 'Fix login' })
   assert.deepEqual(nameSyncAction(named, null), { kind: 'rename', title: 'Fix login' }, 'a session Copilot has not named yet')
   assert.deepEqual(nameSyncAction(named, { name: 'Fix login', userNamed: true }), { kind: 'confirmed' })
+  const spaced = { ...named, title: 'Fix  login' }
+  assert.deepEqual(nameSyncAction(spaced, null), { kind: 'rename', title: 'Fix login' })
+  for (const userNamed of [false, true]) {
+    const stored = { name: 'Fix login', userNamed }
+    assert.deepEqual(nameSyncAction(spaced, stored), { kind: 'confirmed' })
+    assert.deepEqual(nameSyncAction(spaced, stored, ['Earlier title']), { kind: 'rename', title: 'Fix login' })
+    assert.deepEqual(nameSyncAction(spaced, stored, ['Earlier title', 'Fix login']), { kind: 'rename', title: 'Fix login' })
+  }
   assert.deepEqual(nameSyncAction({ ...named, remote: true }, null), { kind: 'none' })
   assert.deepEqual(nameSyncAction({ ...named, lastSessionId: null }, null), { kind: 'none' })
   // A tab saved by an older release, or named when it started: nothing is typed into it unasked.

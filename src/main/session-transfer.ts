@@ -13,7 +13,7 @@ import type { SessionCli } from './session-cli.js'
 import { antigravitySteps, transcriptPath } from './session-transcript.js'
 import { workspaceField } from './session-name-sync.js'
 import { readRegularFile, readSlice } from './session-transfer-file.js'
-import { cleanTransferText, MAX_TRANSFER_CHARS, type SessionTransfer } from './session-transfer-format.js'
+import { cleanTransferText, MAX_TRANSFER_CHARS, TRANSFER_GAP, type SessionTransfer } from './session-transfer-format.js'
 
 const HEAD_BYTES = 512 * 1024
 const TAIL_BYTES = 4 * 1024 * 1024
@@ -34,9 +34,8 @@ export function redact(text: string): string {
 // Keep the original request and newest messages, with an explicit gap if the middle was dropped.
 function handoff(cli: SessionCli, messages: Message[], partial: boolean): SessionTransfer {
   const firstUser = messages.findIndex(message => message.role === 'user')
-  const gap = '\n\n[… conversation may be incomplete …]\n\n'
   const selected: string[] = []
-  let remaining = MAX_TRANSFER_CHARS - gap.length
+  let remaining = MAX_TRANSFER_CHARS - TRANSFER_GAP.length
   const add = (message: Message, limit: number): void => {
     // Don't run diagnostic regexes over megabyte-scale single messages (for example embedded images).
     if (message.text.length > MAX_TRANSFER_CHARS) partial = true
@@ -56,7 +55,7 @@ function handoff(cli: SessionCli, messages: Message[], partial: boolean): Sessio
   }
   const goal = firstUser >= 0 ? selected.shift() : undefined
   const recent = selected.reverse().join('\n\n')
-  const text = goal && recent ? goal + (partial ? gap : '\n\n') + recent : goal || recent
+  const text = goal && recent ? goal + (partial ? TRANSFER_GAP : '\n\n') + recent : goal || recent
   return { version: 1, cli, partial: partial || !text, text }
 }
 

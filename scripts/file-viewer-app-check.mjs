@@ -97,6 +97,8 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
       await writeFile(join(worktree, 'src', 'app.ts'), '// worktree version\nexport const where = "worktree"\n')
       const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import(built('desktop-config.js'))
       const profile = createWorkspaceProfile(workspace)
+      // Clipboard opens files from the workspace directly. A CLI may never start on CI.
+      if (pass === 'clipboard') profile.manualSessionStart = true
       const alternateProfile = { ...createWorkspaceProfile(outside), manualSessionStart: true }
       await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [profile, alternateProfile], activeProfileId: profile.id,
         openFilesOutsideWorkspace: pass === 'clipboard',
@@ -211,7 +213,8 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
       assert.equal((await tools()).activeId, folder.id)
       await until(locationEndsWith(' / src'), 'the newer folder selection is shown')
     }
-    await until('document.querySelector(".session-pane")', 'initial session tab')
+    if (pass === 'clipboard') await until('document.querySelector(".app-shell")', 'workspace window')
+    else await until('document.querySelector(".session-pane")', 'initial session tab')
 
     if (pass === '2') {
       // --- After a restart: both tabs are back, each showing its own root's file. ---
@@ -245,7 +248,7 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
       return
     }
 
-    await ui('(async()=>{for(const tab of (await window.copilotDesktop.getState()).tabs) await window.copilotDesktop.unloadTab(tab.id)})()')
+    if (pass !== 'clipboard') await ui('(async()=>{for(const tab of (await window.copilotDesktop.getState()).tabs) await window.copilotDesktop.unloadTab(tab.id)})()')
     const session = await ui('window.copilotDesktop.getState().then(state => state.activeTabId)')
     // An unloaded terminal can leave activeTabId null on a host without a CLI. Use the workspace
     // folder as the clipboard fixture's source so it does not depend on a running session.

@@ -50,13 +50,26 @@ export async function readCopilotSessionName(root: string, sessionId: string, kn
   let mtimeMs: number
   try { mtimeMs = (await stat(file)).mtimeMs } catch { return { mtimeMs: 0, value: null } }
   if (known && known.mtimeMs === mtimeMs) return known
-  try { return { mtimeMs, value: parseWorkspaceName((await readFile(file, 'utf8')).slice(0, 64 * 1024)) } }
-  catch { return { mtimeMs: 0, value: null } }
+  try {
+    // Do not pair newly written contents with the timestamp of an older
+    // command. Retry once if Copilot replaced the file during the read.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const value = parseWorkspaceName((await readFile(file, 'utf8')).slice(0, 64 * 1024))
+      const after = (await stat(file)).mtimeMs
+      if (after === mtimeMs) return { mtimeMs, value }
+      mtimeMs = after
+    }
+  } catch { /* The session file may be disappearing. */ }
+  return { mtimeMs: 0, value: null }
 }
 
-/** The command that renames the session in Copilot: one line, no control characters, bounded. */
+/** Copilot stores the bounded, single-line name that was actually typed. */
+function nativeName(title: string): string {
+  return title.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_COPILOT_NAME_CHARS)
+}
+
 export function renameCommand(title: string): string | null {
-  const name = title.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, MAX_COPILOT_NAME_CHARS)
+  const name = nativeName(title)
   return name ? `/rename ${name}` : null
 }
 
@@ -67,6 +80,17 @@ const NON_TEXT_INPUT = /\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[[IO]|\x1b\][^\x07\x1b]*(?:\
 
 // Keys that put nothing in the prompt box: Esc, and moving the caret or the view (Left, Right, Home, End, PageUp, PageDown).
 const NO_TEXT_KEYS = /^(?:\x1b(?:\[(?:1;\d+)?[CDHF]|O[CDHF]|\[[1456789](?:;\d+)?~)|\x1b)+$/
+// These move the caret without changing an already typed name. Exclude Esc, paging and history navigation.
+const CARET_KEYS = /^(?:\x1b(?:\[(?:1;\d+)?[CDHF]|O[CDHF]|\[[1478](?:;\d+)?~))+$/
+
+function renameAfterMovement(before: string | null, keys: string, previous?: string): string | undefined {
+  const move = keys.indexOf('\x1b')
+  if (move < 0 || !CARET_KEYS.test(keys.slice(move))) return
+  if (before === null) return move === 0 ? previous : undefined
+  const line = (before + keys.slice(0, move)).trimStart()
+  if (/^\/rename\s/i.test(line) && !/[\x00-\x1f\x7f]/.test(line)) return nativeName(line.slice('/rename'.length)) || undefined
+}
+
 // Up and Down: these recall an earlier prompt into the box.
 const RECALL_KEYS = /^(?:\x1b(?:\[[AB]|O[AB]))+$/
 /** Submissions kept while the session has not recorded them. */
@@ -85,6 +109,8 @@ const PANEL_COMMANDS = new Set([
   '/changelog', '/login', '/logout', '/rename', '/rewind', '/undo', '/statusline', '/footer',
 ])
 
+export type TitleInput = { kind: 'rename'; name: string } | { kind: 'uncertain' } | { kind: 'switch' } | { kind: 'panel' }
+
 /**
  * What the prompt box holds, as far as the keys pressed can tell. The desktop types into the session only while it is empty,
  * since a draft would be sent to the model with the typed text appended. A key that adds nothing leaves it as it was, and text
@@ -97,6 +123,12 @@ export class PromptDraft {
   /** Characters in the box when it holds `typed` text; null once that can no longer be followed for certain. */
   private typedChars: number | null = 0
   private contextText: string | null = ''
+  private caretRename: string | undefined
+  private uncertainCommandAt = -Infinity
+
+  /** An unknown command may have renamed the session. Let its result settle
+   * before taking the baseline for a new title, never match it to an arbitrary name. */
+  canNameFromHistory(now = Date.now()): boolean { return now - this.uncertainCommandAt >= 2_000 }
   private lastInputAt = 0
   private lastSubmitAt = 0
   private inputRevision = 0
@@ -110,6 +142,16 @@ export class PromptDraft {
       && (this.empty ? this.contextText === '' : this.canAttachContext)
       && Date.now() - this.lastSubmitAt >= 2_000
   }
+  private sessionPanel = false
+  // A selection, including a typed filter, can return to the same chat
+  // without a binding change. Ignore picker hints from before that Enter.
+  private selectionOutput: string | undefined
+  get sessionSelectionOutput(): string | undefined { return this.sessionPanelOpen ? this.selectionOutput : undefined }
+  noteSessionPanelOutput(chunk: string): void {
+    if (this.sessionSelectionOutput !== undefined) this.selectionOutput = (this.selectionOutput + chunk).slice(-4096)
+  }
+  get remainingQuietMs(): number { return Math.min(2_000, Math.max(0, this.lastInputAt + 2_000 - Date.now())) }
+  get sessionPanelOpen(): boolean { return this.sessionPanel && this.panelOpen }
   private pickerShowing: boolean
   private commandSubmitted = false
   private resumePending: 'possible' | 'explicit' | null = null
@@ -117,7 +159,7 @@ export class PromptDraft {
   /** A resume picker or command can redraw another conversation before the store binding changes. */
   get awaitingConversation(): boolean { return this.resumePending !== null }
   get explicitResumePending(): boolean { return this.resumePending === 'explicit' }
-  conversationIdentified(): void { this.resumePending = null }
+  conversationIdentified(): void { this.resumePending = null; this.sessionPanel = false }
 
   /** Only built-in controls can open a panel without starting a turn. Unknown slash
    * commands may be project skills, even if an earlier panel is still being tracked. */
@@ -185,10 +227,15 @@ export class PromptDraft {
 
   /** `awaitingFirstEnter`: the session may open on a screen of its own (the resume picker), where typed text would pick
    * something; it counts as a draft until the first Enter. */
-  constructor({ awaitingFirstEnter = false }: { awaitingFirstEnter?: boolean } = {}) {
+  constructor({ awaitingFirstEnter = false }: { awaitingFirstEnter?: boolean } = {}, private readonly onTitleInvalidated?: (input: TitleInput) => void) {
     this.content = awaitingFirstEnter ? 'typed' : 'empty'
     this.typedChars = awaitingFirstEnter ? null : 0
     this.pickerShowing = awaitingFirstEnter
+  }
+
+  private noteRename(name: string | undefined, now: number): void {
+    if (!name) this.uncertainCommandAt = now
+    this.onTitleInvalidated?.(name ? { kind: 'rename', name } : { kind: 'uncertain' })
   }
 
   /** Still before the first Enter of a session that opened on the resume picker. */
@@ -202,6 +249,10 @@ export class PromptDraft {
     let submission: string | null | undefined = /^\x1b+$/.test(text) ? null : undefined
     const before = this.contextText
     this.completionPrefix = text === '\t' && before && /^\/[\w-]+$/.test(before) ? before : null
+    // Only the acknowledgement tracker can use this name. Draft and context checks
+    // still treat the caret position as unknown, and edits or recall drop the name.
+    const previousName = this.caretRename
+    this.caretRename = undefined
     this.noteContextText(text)
     this.lastInputAt = now
     this.inputRevision++
@@ -215,6 +266,12 @@ export class PromptDraft {
       const mayHaveRecalled = this.mayHaveRecalled
       // Keys that only move the caret leave the text unknown, but not an empty box: an Enter there sends nothing.
       const sentNothing = this.content === 'empty' && !prefix && !mayHaveRecalled
+      // The first Enter after navigating a visible session picker selects
+      // a row. Keep normal recall tracking for every other consumer. The
+      // title still waits for a fresh idle prompt and the original binding.
+      const pickerNavigation = this.sessionPanelOpen && this.selectionOutput === undefined
+        && this.recallUnderHints && dialogShown && text === '\r'
+      if (this.sessionPanelOpen && last === '\r') this.selectionOutput ??= ''
       this.content = 'empty'
       this.typedChars = 0
       // Keys typed with the Enter in one chunk must not leave the next prompt untracked.
@@ -237,12 +294,26 @@ export class PromptDraft {
       const mayBeCommand = sentText === null
         ? this.lineStart !== 'other'
         : sentText.startsWith('/') && !isPrWorkflowSkillName(sentText.slice(1).split(/\s/)[0] ?? '')
-      if (last === '\r' && mayBeCommand && (sentText === null || /^\/(?:resume|continue|sessions?|history)\b/i.test(sentText))) {
-        // Unknown text (e.g. a history recall) must never downgrade a known switch.
-        if (sentText !== null) this.resumePending = 'explicit'
-        else this.resumePending ??= 'possible'
+      // Edits or recall can hide a /rename until Copilot confirms it on disk.
+      // A single input chunk can also include editing keys just before Enter.
+      if (last === '\r') {
+        const edited = /[\x00-\x1f\x7f]/.test(prefix.replace(/\x1b\[20[01]~/g, ''))
+        if (edited || (mayBeCommand && sentText === null && !pickerNavigation)) {
+          this.noteRename(prefix ? renameAfterMovement(before, prefix, previousName) : previousName, now)
+        } else if (sentText && /^\/rename(?:\s|$)/i.test(sentText)) {
+          this.noteRename(nativeName(sentText.slice('/rename'.length)), now)
+        }
       }
-      if (last === '\x03') { this.panelOpen = false; submission = null }
+      if (last === '\r' && mayBeCommand && !pickerNavigation && (sentText === null || /^\/(?:resume|continue|sessions?|history)\b/i.test(sentText))) {
+        this.selectionOutput = undefined
+        // Unknown text (e.g. a history recall) must never downgrade a known switch.
+        if (sentText !== null) {
+          this.sessionPanel = !/\s/.test(sentText)
+          this.onTitleInvalidated?.({ kind: this.sessionPanel ? 'panel' : 'switch' })
+          this.resumePending = 'explicit'
+        } else this.resumePending ??= 'possible'
+      }
+      if (last === '\x03') { this.promptConfirmed(); submission = null }
       else if (mayBeCommand) this.panelOpen = true
       // Anything else leaves a panel as it was: an Enter, or text and an Enter, may have gone to the panel itself.
       this.lineStart = 'none'
@@ -266,6 +337,7 @@ export class PromptDraft {
       this.recallUnderHints = false
     } else {
       if (!NO_TEXT_KEYS.test(text) && !RECALL_KEYS.test(text)) this.typedSinceEnter = true
+      if (this.onTitleInvalidated) this.caretRename = renameAfterMovement(before, text, previousName)
       this.noteLineStart(text)
       this.noteContent(text, dialogShown)
       if (this.content === 'empty') { this.lineStart = 'none'; this.caretMoved = false }
@@ -355,7 +427,7 @@ export class PromptDraft {
   get panelMayBeOpen(): boolean { return this.panelOpen }
 
   /** The person confirmed the CLI's prompt is showing, so no panel is open. */
-  promptConfirmed(): void { this.panelOpen = false }
+  promptConfirmed(): void { this.panelOpen = false; this.sessionPanel = false; this.selectionOutput = undefined }
 
   /** The desktop typed that command itself, and it is known to open no dialog. */
   commandOpensNoDialog(): void { this.clearCommand() }
@@ -383,7 +455,7 @@ export class PromptDraft {
 
   private clearCommand(): void {
     this.commandSubmitted = false
-    this.panelOpen = false
+    this.promptConfirmed()
     this.commandEntry = null
     this.recallUnderHints = false
   }
@@ -397,7 +469,7 @@ export class PromptDraft {
 
   /** Approval input can clear the CLI's badge before its Enter arrives. Keep that entire response free of context, and its
    * Enter, which answers the approval, from counting as a prompt sent. */
-  suppressContext(): void { this.contextText = null; this.answeringApproval = true }
+  suppressContext(): void { this.caretRename = undefined; this.contextText = null; this.answeringApproval = true }
 
   get approvalPending(): boolean { return this.answeringApproval }
 
@@ -417,6 +489,7 @@ export class PromptDraft {
 
   /** Reset local tracking only after verifying an empty composer. Never write to the terminal. */
   confirmEmptyInput(): void {
+    this.caretRename = undefined
     this.completionPrefix = null
     this.content = 'empty'
     this.typedChars = 0
@@ -474,9 +547,16 @@ export class PromptDraft {
 export function nameSyncAction(
   tab: { title: string; autoTitle?: boolean; renamePending?: boolean; remote: boolean; lastSessionId: string | null },
   copilot: CopilotSessionName | null | undefined,
+  outstanding: Iterable<string> = [],
 ): { kind: 'none' } | { kind: 'adopt'; title: string } | { kind: 'rename'; title: string } | { kind: 'confirmed' } {
   if (tab.remote || !tab.lastSessionId || copilot === undefined) return { kind: 'none' }
   if (tab.autoTitle) return copilot && copilot.name !== tab.title ? { kind: 'adopt', title: copilot.name.slice(0, MAX_COPILOT_NAME_CHARS) } : { kind: 'none' }
   if (!tab.renamePending) return { kind: 'none' }
-  return copilot?.name === tab.title ? { kind: 'confirmed' } : { kind: 'rename', title: tab.title }
+  const title = nativeName(tab.title)
+  // A previous command can still replace a matching value on disk.
+  if (copilot?.name === title) {
+    for (const other of outstanding) if (other !== title) return { kind: 'rename', title }
+    return { kind: 'confirmed' }
+  }
+  return { kind: 'rename', title }
 }

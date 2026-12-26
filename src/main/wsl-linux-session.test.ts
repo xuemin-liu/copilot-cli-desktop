@@ -11,8 +11,12 @@ import { pathToFileURL } from 'node:url'
 import { antigravityDataRoot, claudeConfigRoot, codexSessionsRoot } from './agent-cli.js'
 import { copilotSessionRoot } from './session-fork.js'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
-import { linuxClis, LinuxDiscoveries, linuxSession, nativeProgram } from './wsl-linux-session.js'
+import { linuxClis, LinuxDiscoveries, linuxSession, linuxSessionTitle, nativeProgram } from './wsl-linux-session.js'
 import type { WslSession } from './wsl-protocol.js'
+
+test('Linux session titles require a live launch even for a valid saved ID', async () => {
+  await assert.rejects(linuxSessionTitle('/tmp', { cli: 'copilot', id: randomUUID(), launchId: null }), /Invalid Linux title request/)
+})
 
 // Runs in the Linux CI job as well as in a local distro. Only --version and --help reach these fixtures.
 test('Linux CLI launch and resume use native settings and verified guest stores', { skip: process.platform !== 'linux' }, async t => {

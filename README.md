@@ -177,7 +177,18 @@ handle, only input/output/resize events.
   **Use the shared Local Overrides and DevTools settings** gives that session's
   browser its own Local Overrides folder and switch (the default is in
   Settings → Session browser).
-  Renaming a tab renames the Copilot session too, so `copilot --resume
+  Choose **Rename from chat history** (the wand beside the session name)
+  to apply a title of up to three words. On this computer, Copilot and
+  Claude Code can send redacted excerpts of the initial request and recent
+  messages to the session's model. This can use quota. If the model is
+  unavailable or its title is invalid, Desktop picks words from the first
+  substantive request it finds. Codex, Antigravity and WSL always use this
+  local method. For WSL, the session must be running and only the name
+  comes back from Linux. Remote sessions, side chats and reviewers don't
+  have this button. If a recent command or name change is still being
+  confirmed, wait two seconds and try the wand again.
+  You can still double-click the sidebar name to edit it.
+  Renaming a local, non-WSL Copilot tab renames the Copilot session too, so `copilot --resume
   "<name>"` and Copilot's session list find it by that name after it
   closes; the rename is typed as `/rename` only while the session is idle
   with an empty prompt box (or as the tab closes). Tabs renamed before this

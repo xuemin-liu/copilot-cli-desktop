@@ -15,7 +15,9 @@ import { SESSION_CLIS, sessionCliLabel, type SessionCli, type SessionCliChoice }
 import { copilotSessionRoot } from './session-fork.js'
 import { copilotFolder, copilotStartedIn } from './wsl-copilot-folder.js'
 import { isForkSessionId } from './copilot-rpc.js'
-import { linuxLaunchPid } from './switch-history.js'
+import { readTitleContext } from './session-summary-history.js'
+import { localSessionTitle } from './session-title.js'
+import { checkSourceOwner, linuxLaunchPid } from './switch-history.js'
 import { isWorkflowCliVersion } from './workflow-capabilities.js'
 import { resolveProjectWorktree } from './git-discovery.js'
 import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
@@ -58,6 +60,20 @@ async function storedCopilot(id: string, cwd: string): Promise<'here' | 'moved' 
   if (await copilotFolder(root, id) === cwd) return 'here'
   if (await copilotStartedIn(root, id, cwd)) return 'moved'
   throw new Error('The saved Linux Copilot session no longer belongs to this workspace.')
+}
+
+/** A title may be requested only for this live launch. No Linux conversation text leaves the worker. */
+export async function linuxSessionTitle(cwd: string, { cli, id, launchId }: import('./wsl-protocol.js').LinuxSwitchSource): Promise<string | null> {
+  if (!SESSION_CLIS.includes(cli) || !isForkSessionId(id) || !launchId) throw new Error('Invalid Linux title request.')
+  const pid = await linuxLaunchPid(launchId)
+  const source = { cli, id, pid }
+  const program = { cwd, env: process.env }
+  await checkSourceOwner(source, program)
+  const context = await readTitleContext(cli, id, process.env, AbortSignal.timeout(25_000))
+  const title = localSessionTitle(context?.local.request ?? '')
+  if (await linuxLaunchPid(launchId) !== pid) throw new Error('Linux session changed.')
+  await checkSourceOwner(source, program)
+  return title
 }
 
 export async function linuxSession(cwd: string, session: WslSession): Promise<LinuxCommand> {
