@@ -78,6 +78,7 @@ export async function linuxSessionTitle(cwd: string, { cli, id, launchId }: impo
 
 export async function linuxSession(cwd: string, session: WslSession): Promise<LinuxCommand> {
   const { cli, id, config } = session
+  if (session.side) throw new Error('A side chat needs its own restricted launch.')
   if (!SESSION_CLIS.includes(cli) || (id !== null && !isForkSessionId(id))) throw new Error('Invalid Linux session.')
   const strict = session.requireStored === true
   if (strict && !id) throw new Error('No saved Linux conversation ID.')

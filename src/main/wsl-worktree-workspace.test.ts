@@ -91,13 +91,17 @@ test('the worktree saved with a WSL tab is kept only as something Desktop may sh
   const owner = '11111111-2222-3333-4444-555555555555'
   const creator = { ...tab, wslWorktreeOwner: owner }
   assert.equal(readRestoredTabs([creator], root)[0]!.wslWorktreeOwner, owner)
+  assert.equal(readRestoredTabs([{ ...creator, sideChat: true }], root)[0]!.wslWorktreeOwner, undefined)
   assert.equal(readRestoredTabs([creator], saved.path)[0]!.wslWorktreeOwner, undefined)
   assert.equal(readRestoredTabs([creator])[0]!.wslWorktreeOwner, undefined)
   assert.equal(readRestoredTabs([{ ...creator, wslWorktreeOwner: 'tab-1' }], root)[0]!.wslWorktreeOwner, undefined)
   assert.equal(readRestoredTabs([tab])[0]!.wslWorktree, undefined, 'a project on this computer has no Linux worktree')
   assert.equal(readRestoredTabs([tab], saved.path)[0]!.wslWorktree, undefined, 'never the workspace folder itself')
   assert.equal(readRestoredTabs([{ ...tab, wslWorktree: { ...saved, path: 'D:\\repo' } }], root)[0]!.wslWorktree, undefined)
-  assert.equal(readRestoredTabs([{ ...tab, sideChat: true }], root)[0]!.wslWorktree, undefined)
+  // A side chat reopens in its main session's worktree, checked the same way.
+  assert.deepEqual(readRestoredTabs([{ ...tab, sideChat: true }], root)[0]!.wslWorktree, saved)
+  assert.equal(readRestoredTabs([{ ...tab, sideChat: true }])[0]!.wslWorktree, undefined)
+  assert.equal(readRestoredTabs([{ ...tab, sideChat: true, wslWorktree: { ...saved, path: root } }], root)[0]!.wslWorktree, undefined)
   // The Windows worktree fields of the same tab are not filled from it.
   assert.equal(readRestoredTabs([tab], root)[0]!.launchWorktreePath, undefined)
 

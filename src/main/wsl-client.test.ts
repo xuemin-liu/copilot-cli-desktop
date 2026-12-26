@@ -615,6 +615,23 @@ test('a change that times out or loses its connection reports an unknown result 
   }
 })
 
+test('a side chat fork may take three minutes, and one that was cut off says a copy may exist', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const ending of ['timed out', 'disconnected'] as const) {
+    const { client, exit, flush } = await connected(t)
+    const fork = client.call({ op: 'side-fork', cli: 'copilot', sourceId: '45e2a568-f602-49c7-952b-00ce0012cd89', own: true, title: 'Side' })
+    await flush()
+    assert.equal(client.busy, true, 'an update waits for it')
+    t.mock.timers.tick(180_000 - 1)
+    await flush()
+    assert.equal(client.closed, false)
+    if (ending === 'timed out') t.mock.timers.tick(1)
+    else exit(1)
+    await assert.rejects(fork, { message: `WSL ${ending} during the fork. A copy may have been saved: check the Linux CLI's session list before forking again.` })
+    assert.equal(client.closed, true)
+  }
+})
+
 test('creating a worktree waits as long as worktrees are allowed, and an unknown result says what to look at', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const name = 'desktop-fix-login-abcdef'

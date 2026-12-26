@@ -101,7 +101,7 @@ async function harness(t: TestContext, failWrite = 0) {
   })
   const calls: string[] = [], warnings: string[] = []
   const state = { profile, registered: true, mode: 'safe' as 'safe' | 'ask' | 'keep', confirm: async () => true,
-    files: [] as string[],
+    files: [] as string[], saved: [] as RestoredTab[],
     evidence: { directory: false, registration: false, locked: false, linked: false, owned: false, branch: true } }
   class Client extends WslClient {
     override get started() { return !this.closed }
@@ -136,7 +136,7 @@ async function harness(t: TestContext, failWrite = 0) {
     profile: () => state.profile, wsl, store: () => store, mode: () => state.mode, stopped: () => false,
     notify: message => warnings.push(message), hold: () => () => {},
     distribution: async () => { if (!state.registered) throw new Error('Registration changed') },
-    holders: (location, folder) => worktreeHolders(location, folder, [profile, other], [], () => [],
+    holders: (location, folder) => worktreeHolders(location, folder, [profile, other], [], p => p.id === id ? state.saved : [],
       key => key === other.id ? { terminals: [], files: state.files } : undefined),
     confirm: () => state.confirm(),
   })
@@ -179,6 +179,21 @@ test('a branch-only attempt appears without a linked row, and only complete abse
   starting()
   assert.equal((await list()).length, 1)
   assert.deepEqual(await store.list(target), [])
+})
+
+test('a saved WSL side chat keeps the checkout when its parent closes and never owns cleanup', async t => {
+  const { state, lifecycle, calls, create, store } = await harness(t)
+  const owner = await create()
+  assert.ok(owner)
+  const creator = { ...tab, wslWorktreeOwner: owner }
+  state.saved.push({ title: 'Side', sideChat: true, wslWorktree: worktree } as RestoredTab)
+  await assert.rejects(lifecycle.closed(creator), /session uses this checkout/)
+  state.saved = []
+  // Even stale owner metadata on a side chat must never authorize removal.
+  await lifecycle.closed({ ...creator, sideChat: true })
+  assert.equal(calls.includes('worktree-preview'), false)
+  assert.equal(calls.includes('worktree-cleanup'), false)
+  assert.equal((await store.list(target)).length, 1)
 })
 
 test('a File tab can outlive its session or open during confirmation and still protect its checkout', async t => {

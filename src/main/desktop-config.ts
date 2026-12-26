@@ -409,7 +409,7 @@ export function readRestoredTabs(value: unknown, wslRoot?: string): RestoredTab[
     // CLI's full permissions. One that can keeps only its model and effort, never approval or sandbox settings.
     if (sideChat && isOtherCli(tab.cli) && !isSideChatOtherCli(tab.cli)) continue
     const cliFields: Pick<RestoredTab, 'cli' | 'otherCliConfig'> = isOtherCli(tab.cli) ? otherCliTabFields(tab.cli, tab.otherCliConfig) : {}
-    const wslWorktree = wslRoot === undefined || sideChat ? null : savedWslWorktree(tab.wslWorktree, wslRoot)
+    const wslWorktree = wslRoot === undefined ? null : savedWslWorktree(tab.wslWorktree, wslRoot)
     if (sideChat && cliFields.otherCliConfig) {
       const selection = otherCliModelSelection(cliFields.otherCliConfig)
       if (selection) cliFields.otherCliConfig = selection
@@ -442,7 +442,7 @@ export function readRestoredTabs(value: unknown, wslRoot?: string): RestoredTab[
           ...((cliFields.cli || (tab.cli === undefined && tab.launchWorktree === false)) && !sideChat && tab.ownsLaunchWorktree === true ? { ownsLaunchWorktree: true as const, ...(typeof tab.issueDelivery==='boolean' ? { issueDelivery: tab.issueDelivery } : {}) } : {}),
         } : {}),
       ...(wslWorktree ? { wslWorktree, ...(tab.issueDelivery === true && !sideChat ? { issueDelivery: true } : {}) } : {}),
-      ...(wslWorktree && !tab.invalidWslWorktree && typeof tab.wslWorktreeOwner === 'string'
+      ...(wslWorktree && !sideChat && !tab.invalidWslWorktree && typeof tab.wslWorktreeOwner === 'string'
         && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(tab.wslWorktreeOwner) ? { wslWorktreeOwner: tab.wslWorktreeOwner } : {}),
       ...(wslRoot !== undefined && tab.requireStoredWslSession === true ? { requireStoredWslSession: true as const } : {}),
       // Keep invalid metadata distinct from a session started in the workspace itself.
