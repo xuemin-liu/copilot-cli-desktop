@@ -6,6 +6,7 @@ import { startupTrustPromptOnScreen } from './bundled-skills.js'
 import { isPassiveTerminalInput } from './session-task.js'
 
 const divider = /^[─━]{4,}$/
+const dividerFragment = /^[─━]+$/
 const graphemes = new Intl.Segmenter()
 const interrupt = /\b(?:esc|ctrl\+c) (?:to )?(?:interrupt|stop)\b/i
 const menu = /\b(?:enter (?:to )?(?:select|confirm)|esc (?:to )?(?:cancel|back|close)|navigate · enter)\b/i
@@ -56,6 +57,15 @@ function hasCodexInterrupt(row: string): boolean {
   return interrupt.test(row) || clippedInterrupt.test(row)
 }
 
+// A draft can span several lines, including lines resembling UI hints.
+function composerBox(lines: string[], prompt: RegExp) {
+  const bottom = lines.findLastIndex(line => divider.test(line))
+  const top = bottom > 0 ? lines.slice(0, bottom).findLastIndex(line => divider.test(line)) : -1
+  return top >= 0 && bottom > top + 1 && prompt.test(lines[top + 1]!)
+    && bottom >= lines.length - 4 && !lines.slice(bottom + 1).some(line => prompt.test(line))
+    ? { top, bottom } : null
+}
+
 /** Only inspect the controls adjacent to the last composer. In particular, Codex
  * keeps its idle footer visible while a separate row shows the active turn. */
 export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity | null {
@@ -66,12 +76,8 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
     return cli === 'codex' ? text.replace(/^»(?= |$)/, '›') : text
   })
   const prompt = { codex: /^›(?: |$)/, claude: /^❯(?: |$)/, antigravity: /^>(?: |$)/, copilot: /^❯(?: |$)/ }[cli]
-  // A draft can span several lines, including lines resembling UI hints.
-  const bottom = lines.findLastIndex(line => divider.test(line))
-  const top = bottom > 0 ? lines.slice(0, bottom).findLastIndex(line => divider.test(line)) : -1
-  const boxed = top >= 0 && bottom > top + 1 && prompt.test(lines[top + 1]!)
-    && bottom >= lines.length - 4 && !lines.slice(bottom + 1).some(line => prompt.test(line))
-  const index = boxed ? top + 1 : lines.findLastIndex(line => prompt.test(line))
+  const box = composerBox(lines, prompt)
+  const index = box ? box.top + 1 : lines.findLastIndex(line => prompt.test(line))
   const tail = lines.slice(-10)
   const last = lines.at(-1) ?? ''
   if (tail.some(line => /^is this a project you trust/i.test(line)
@@ -88,10 +94,10 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
       && (menu.test(last) || decline.test(last))) return 'approval-needed'
   }
 
-  if (index < 0 || (!boxed && index < lines.length - 5)) return null
-  const statusIndex = (boxed ? top : index) - 1
+  if (index < 0 || (!box && index < lines.length - 5)) return null
+  const statusIndex = (box?.top ?? index) - 1
   const status = lines[statusIndex] ?? ''
-  const footer = lines.slice((boxed ? bottom : index) + 1).join(' ')
+  const footer = lines.slice((box?.bottom ?? index) + 1).join(' ')
   if (cli === 'codex') {
     // The queued-input panel sits between the progress row and the composer.
     const queueRow = /^(?:↳ |(?:• )?(?:Queued follow-up inputs|Messages to be submitted at end of turn)|.{0,32}edit last queued message$)/i
@@ -115,7 +121,7 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
     return shortcuts.test(footer) || /\d+% (?:context )?left\b/i.test(footer)
       || /^(?:gpt-|o\d|codex)[^·]+ · /i.test(footer) ? 'idle' : null
   }
-  if (!boxed) return null
+  if (!box) return null
   if (interrupt.test(footer)) return 'working'
   if (cli === 'antigravity' && !/enter.*(?:confirm|select)/i.test(footer)
     && (/esc to cancel/i.test(footer) || /^[⠁-⣿✦●◉] (?:thinking|working|generating)\b.{0,80}esc to (?:cancel|interrupt|stop)\)?$/i.test(status))) return 'working'
@@ -1001,9 +1007,10 @@ export class TerminalActivity {
     return joined.filter(row => row.trim())
   }
 
-  private logicalTail(): string[] {
+  private logicalTail(splitRules = this.cli === 'codex'): string[] {
     const screen = this.term.buffer.active
     const rows: string[] = []
+    let split = false
     // The Copilot composer can occupy half a tall terminal. Its top border
     // and the status just above it must survive classification.
     const limit = this.cli === 'copilot' ? this.term.rows : 15
@@ -1012,9 +1019,32 @@ export class TerminalActivity {
       if (!line) break
       let text = line.translateToString(true)
       while (i > screen.baseY && screen.getLine(i)?.isWrapped) {
-        text = (screen.getLine(--i)?.translateToString(false) ?? '') + text
+        const previous = screen.getLine(i - 1)?.translateToString(false) ?? ''
+        // ConPTY can wrap directly into or out of a full-width Codex rule.
+        // Keep reflowed pieces of the same rule together, even a single cell.
+        if (splitRules && (
+          (divider.test(previous) && !dividerFragment.test(text)) ||
+          (text.length >= this.term.cols && divider.test(text) && !dividerFragment.test(previous))
+        )) {
+          split = true
+          break
+        }
+        i--
+        text = previous + text
       }
       if (text.trim()) rows.unshift(text)
+    }
+    if (split) {
+      // A lone separator in the transcript must not turn the following text
+      // into an unboxed prompt. Require the same complete box as classifyScreen.
+      const lines = rows.map(row => row.trim().replace(/\s+/g, ' '))
+      const box = composerBox(lines, /^[›»](?:\s|$)/)
+      if (!box) return this.logicalTail(false)
+      // A quoted hint followed by prose is not a ready footer. Never hide
+      // progress or approval controls just because a hint looks ambiguous.
+      const hint = lines.findLastIndex(line => shortcuts.test(line))
+      if (hint > box.bottom && (hint !== lines.length - 1 || !/^(?:← for agents · )?\? for shortcuts/i.test(lines[hint]!))
+        && classifyScreen('codex', rows) === 'idle') return []
     }
     return rows
   }

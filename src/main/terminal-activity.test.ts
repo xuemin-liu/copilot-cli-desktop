@@ -1049,6 +1049,104 @@ test('Codex recognizes the double-chevron marker on either approval option', () 
   }
 })
 
+test('Codex ConPTY dividers keep both the prompt and footer separate through a turn', async t => {
+  const cols = 227
+  const bar = '─'.repeat(cols)
+  const prompt = '› Ask Codex to do anything'.padEnd(cols)
+  const footer = '  GPT-6.3 Astra high · ~/project\r\n  ← for agents · ? for shortcuts'
+  const screen = new TerminalActivity('codex', { cols, rows: 73 }, () => {})
+  t.after(() => screen.dispose())
+  const frame = bar + prompt + '\r\n' + bar + footer
+  screen.output('\x1b[69;1H' + frame)
+  await expectState(screen, 'idle')
+  screen.input('question\r')
+  screen.output('\x1b[69;1H' + frame)
+  await delay(150)
+  assert.equal(screen.diagnostic, 'submitted', 'the echoed prompt cannot answer its own submission')
+  screen.output('\x1b[67;1H' + working.padEnd(cols) + '\r\n\r\n' + frame)
+  await expectState(screen, 'working')
+  assert.equal(screen.composer, null)
+  screen.output('\x1b[67;1H\x1b[2K')
+  await expectState(screen, 'idle')
+})
+
+test('Codex handles either wrapped seam and keeps a split progress hint above the box', async t => {
+  for (const [top, bottom] of [['', '\r\n'], ['\r\n', ''], ['', ''], ['\r\n', '\r\n']]) {
+    const cols = 24
+    const bar = '━'.repeat(cols)
+    const screen = new TerminalActivity('codex', { cols, rows: 16 }, () => {})
+    t.after(() => screen.dispose())
+    const frame = bar + top + '» Ask\r\n' + bar + bottom + '? for shortcuts'
+    screen.output(frame)
+    for (let i = 0; i < 100 && !screen.currentRows(); i++) await delay(5)
+    screen.input('\r') // Recalled prompt, possibly before the first activity sample.
+    assert.equal(screen.diagnostic, 'submitted')
+    screen.output(redraw + working + '\r\n' + frame)
+    await expectState(screen, 'working')
+    screen.output(redraw + frame)
+    await expectState(screen, 'idle')
+  }
+})
+
+test('Codex preserves Working when a divider moves onto a previously wrapped row', async t => {
+  const cols = 60
+  const bar = '─'.repeat(cols)
+  const screen = new TerminalActivity('codex', { cols, rows: 20 }, () => {})
+  t.after(() => screen.dispose())
+  const box = bar + '› Ask\x1b[K\r\n' + bar + '? for shortcuts\x1b[K'
+  screen.output('\x1b[5;1H' + box)
+  await expectState(screen, 'idle')
+  screen.input('ask\r')
+  screen.output('\x1b[4;1H' + working + '\r\n' + box)
+  await expectState(screen, 'working')
+  // Cursor-addressed repaints can leave the old prompt's wrap flag on the bottom rule.
+  screen.output('\x1b[3;1H' + working + '\x1b[K\r\n' + box + '\r\n\x1b[K')
+  await delay(150)
+  assert.equal(screen.activity, 'working')
+  screen.output('\x1b[4;1H' + bar + '› longer draft\x1b[K\r\nsecond line\x1b[K\r\n' + bar + '? for shortcuts')
+  await delay(150)
+  assert.equal(screen.activity, 'working')
+  screen.output(redraw + working.padEnd(cols) + bar + '› Ask'.padEnd(cols) + bar + '? for shortcuts')
+  await delay(150)
+  assert.equal(screen.activity, 'working')
+})
+
+test('Codex keeps reflowed divider fragments together even for one remaining cell', async t => {
+  for (const cols of [59, 40]) {
+    const screen = new TerminalActivity('codex', { cols: 60, rows: 20 }, () => {})
+    t.after(() => screen.dispose())
+    const bar = '─'.repeat(60)
+    screen.output([working, bar, '› Ask', bar, '? for shortcuts'].join('\r\n'))
+    await expectState(screen, 'working')
+    screen.resize({ cols, rows: 20 })
+    await delay(150)
+    assert.equal(screen.activity, 'working')
+  }
+})
+
+test('a wrapped divider alone or quoted prompt is not new Codex activity evidence', async t => {
+  const bar = '─'.repeat(60)
+  const screen = new TerminalActivity('codex', { cols: 60, rows: 20 }, () => {})
+  t.after(() => screen.dispose())
+  for (const text of [
+    bar + '› example\r\nmore text\r\n? for shortcuts',
+    bar + '› example\r\n' + bar + 'quoted ? for shortcuts\r\nactual response',
+    bar + '› example\r\n' + bar + '? for shortcuts\r\nactual response',
+  ]) {
+    screen.output(redraw + ready)
+    await expectState(screen, 'idle')
+    screen.output(redraw + text)
+    await expectState(screen, null)
+  }
+  screen.output(redraw + working + '\r\n' + bar + '› Ask\r\n' + bar + 'other hint · ? for shortcuts')
+  await expectState(screen, 'working')
+  const claude = new TerminalActivity('claude', { cols: 60, rows: 20 }, () => {})
+  t.after(() => claude.dispose())
+  claude.output(bar + '❯ Ask\r\n' + bar + '? for shortcuts')
+  await delay(150)
+  assert.equal(claude.diagnostic, 'unclassified')
+})
+
 test('Codex follows cursor-positioned Windows-style repaints through submission and completion', async t => {
   const screen = new TerminalActivity('codex', { cols: 80, rows: 24 }, () => {})
   t.after(() => screen.dispose())
