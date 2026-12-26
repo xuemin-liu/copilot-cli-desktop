@@ -139,7 +139,7 @@ test('Copy WSL join request shows for an eligible WSL tab, copies only text, and
   assert.doesNotMatch(render([...hosts, wslTab('tab-wsl', { cli: 'codex' })]), /Copy WSL join request/)
   assert.doesNotMatch(render([...hosts, wslTab('tab-wsl')], { ...meeting, stage: 'closed', outcome: 'agreed' }), /Copy WSL join request|Join request copied/)
   // A WSL guest in this meeting, or hosting another open one, is already in a meeting.
-  const joined: MeetingView = { ...meeting, participants: [...meeting.participants, { tabId: 'guest-1', desktopTabId: 'tab-wsl', title: 'WSL · linux session', role: null, replied: false, guest: { lastSeenAt: 0, waiting: true, holding: false } }] }
+  const joined: MeetingView = { ...meeting, participants: [...meeting.participants, { tabId: 'guest-1', desktopTabId: 'tab-wsl', title: 'WSL · linux session', role: null, replied: false, guest: { lastSeenAt: 0, waiting: true, holding: false, reviewPending: false } }] }
   assert.doesNotMatch(render([...hosts, wslTab('tab-wsl')], joined), /Copy WSL join request/)
   // Once it has joined, a note about the request copied for it would have nothing left to dismiss it.
   assert.doesNotMatch(render([...hosts, wslTab('tab-wsl')], joined, { joinCopied: 'K7QF' }), /Join request copied/)
@@ -179,8 +179,8 @@ test('outside agents are listed with Remove, a quiet one says since when, and in
     ...meeting,
     participants: [
       ...meeting.participants,
-      { tabId: 'guest:0123456789abcdef', title: 'Claude Code (guest)', role: 'performance', replied: false, guest: { lastSeenAt: now - 30_000, waiting: false, holding: false } },
-      { tabId: 'guest:fedcba9876543210', title: 'Codex (guest)', role: null, replied: false, guest: { lastSeenAt: now - 10 * 60_000, waiting: false, holding: false } },
+      { tabId: 'guest:0123456789abcdef', title: 'Claude Code (guest)', role: 'performance', replied: false, guest: { lastSeenAt: now - 30_000, waiting: false, holding: false, reviewPending: false } },
+      { tabId: 'guest:fedcba9876543210', title: 'Codex (guest)', role: null, replied: false, guest: { lastSeenAt: now - 10 * 60_000, waiting: false, holding: false, reviewPending: false } },
     ],
     waitingFor: ['tab-b', 'guest:0123456789abcdef'],
     invited: [{ id: 'guest:1111111111111111', name: 'Gemini', role: 'security' }],
@@ -199,14 +199,34 @@ test('outside agents are listed with Remove, a quiet one says since when, and in
   assert.doesNotMatch(participant, />Cancel<\/button>/)
 })
 
+test('a woken hidden reviewer and a polling peer show delivery details without a stall warning', () => {
+  const now = Date.UTC(2026, 9, 28, 12, 0)
+  const lastSeenAt = now - 8 * 60_000
+  const review: MeetingView = {
+    ...meeting, waitingFor: ['guest:1111111111111111'],
+    participants: [
+      { tabId: 'guest:1111111111111111', title: 'Claude Code (guest)', role: null, replied: false,
+        guest: { lastSeenAt, waiting: false, holding: true, reviewPending: true, wokenAt: now - 4 * 60_000 } },
+      { tabId: 'guest:2222222222222222', title: 'Codex CLI (guest)', role: null, replied: true,
+        guest: { lastSeenAt, waiting: true, holding: false, reviewPending: false } },
+    ],
+  }
+  const model = buildStripModel(context([review], [], { now }))
+  assert.equal(stripAttention(model.live[0]!, now), null)
+  assert.equal(stripAnnouncement(model.live, now), '')
+  const html = renderToStaticMarkup(<StripMeetings meetings={[review]} tabs={[tab('tab-host', 'host')]} activeTabId="tab-host" now={now} />)
+  assert.match(html, /Claude Code \(guest\)<span class="meeting-bar-quiet"> · last contact [^<]+, message delivered/)
+  assert.doesNotMatch(html, /no contact since/)
+})
+
 test('a quiet guest is told apart by what it holds, an open wait is not quiet, and an outside host is listed too', () => {
   const now = Date.UTC(2026, 9, 28, 12, 0)
   const quiet = now - 10 * 60_000
   const hosted: MeetingView = {
-    ...meeting, hostTabId: 'guest:0123456789abcdef', hostTitle: 'Codex (guest)', hostGuest: { lastSeenAt: quiet, waiting: false, holding: false }, stage: 'host', waitingFor: [],
+    ...meeting, hostTabId: 'guest:0123456789abcdef', hostTitle: 'Codex (guest)', hostGuest: { lastSeenAt: quiet, waiting: false, holding: false, reviewPending: false }, stage: 'host', waitingFor: [],
     participants: [
-      { tabId: 'guest:1111111111111111', title: 'Holding (guest)', role: null, replied: false, guest: { lastSeenAt: quiet, waiting: false, holding: true } },
-      { tabId: 'guest:2222222222222222', title: 'Waiting (guest)', role: null, replied: false, guest: { lastSeenAt: quiet, waiting: true, holding: false } },
+      { tabId: 'guest:1111111111111111', title: 'Holding (guest)', role: null, replied: false, guest: { lastSeenAt: quiet, waiting: false, holding: true, reviewPending: false } },
+      { tabId: 'guest:2222222222222222', title: 'Waiting (guest)', role: null, replied: false, guest: { lastSeenAt: quiet, waiting: true, holding: false, reviewPending: false } },
     ],
   }
   const html = renderToStaticMarkup(<StripMeetings meetings={[hosted]} tabs={[tab('tab-a', 'some session')]} activeTabId="tab-a" onError={() => undefined} now={now} />)
@@ -333,7 +353,7 @@ test('MCP-hosted and MCP-joined Desktop tabs anchor the meeting to their own tab
     hostTabId: 'guest:aaaaaaaaaaaaaaaa',
     hostDesktopTabId: 'tab-ag-host',
     hostTitle: 'Antigravity (guest)',
-    hostGuest: { lastSeenAt: 1_000, waiting: true, holding: false },
+    hostGuest: { lastSeenAt: 1_000, waiting: true, holding: false, reviewPending: false },
     participants: [
       {
         tabId: 'guest:bbbbbbbbbbbbbbbb',
@@ -341,7 +361,7 @@ test('MCP-hosted and MCP-joined Desktop tabs anchor the meeting to their own tab
         title: 'Claude Code (guest)',
         role: 'security',
         replied: false,
-        guest: { lastSeenAt: 1_000, waiting: true, holding: false },
+        guest: { lastSeenAt: 1_000, waiting: true, holding: false, reviewPending: false },
       },
       {
         tabId: 'guest:cccccccccccccccc',
@@ -349,7 +369,7 @@ test('MCP-hosted and MCP-joined Desktop tabs anchor the meeting to their own tab
         title: 'Claude Hidden (guest)',
         role: null,
         replied: false,
-        guest: { lastSeenAt: 1_000, waiting: true, holding: false },
+        guest: { lastSeenAt: 1_000, waiting: true, holding: false, reviewPending: false },
       },
     ],
     waitingFor: ['guest:bbbbbbbbbbbbbbbb'],
@@ -517,7 +537,7 @@ test('what needs the person is written on the chip, and those chips come first',
   assert.equal(at(meeting, [run('r', { awaitingConsent: true })]), 'needs approval')
   const failedSeat = { ...run('r').seats[0]!, id: 'codex', verdict: 'failed' as const, needsAttention: true }
   assert.equal(at(meeting, [run('r', { seats: [...run('r').seats, failedSeat] })]), '1 failed')
-  const quiet: MeetingView = { ...meeting, participants: [{ tabId: 'guest:0123456789abcdef', title: 'Codex (guest)', role: null, replied: false, guest: { lastSeenAt: now - 10 * 60_000, waiting: false, holding: false } }] }
+  const quiet: MeetingView = { ...meeting, participants: [{ tabId: 'guest:0123456789abcdef', title: 'Codex (guest)', role: null, replied: false, guest: { lastSeenAt: now - 10 * 60_000, waiting: false, holding: false, reviewPending: false } }] }
   assert.equal(at(quiet), 'agent quiet')
   assert.equal(stripAttention({ kind: 'run', key: 'group:x', group: prRun('x', { seats: [{ ...failedSeat, verdict: 'timed-out' }] }) }, now), '1 failed')
 

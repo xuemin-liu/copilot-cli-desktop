@@ -3,7 +3,7 @@ import type { MeetingView } from './meeting.js'
 /**
  * Whether an outside agent still takes part. It gets its messages by asking, so an agent that ended its turn looks like one
  * that is thinking. The desktop can wake some agents (meeting-guest-wake.ts); when it cannot, or a wake-up brings no answer, the
- * person is told. Nothing here changes the meeting: a late answer still counts, and the person decides what to do. No Node
+ * person is told. Hidden reviewers get the round to answer a prompt they received. A late answer still counts. No Node
  * imports: the meeting strip reads this too.
  */
 
@@ -12,7 +12,14 @@ import type { MeetingView } from './meeting.js'
  * that is open or a wake-up it has not used this quiet spell. `holding`: it was handed a message and has not answered, so it may
  * be working on it for a long time. `wokenAt`: when it was last woken, if nothing was heard from it since.
  */
-export interface GuestContact { lastSeenAt: number | null; waiting: boolean; holding: boolean; wokenAt?: number | null }
+export interface GuestContact {
+  lastSeenAt: number | null
+  waiting: boolean
+  holding: boolean
+  wokenAt?: number | null
+  /** A hidden reviewer has picked up the prompt whose answer the round still awaits. */
+  reviewPending: boolean
+}
 
 /** A heuristic, not a measured limit: an agent polling in a loop asks again within seconds of a wait ending. */
 export const GUEST_QUIET_MS = 3 * 60_000
@@ -23,16 +30,18 @@ export function guestQuiet(contact: GuestContact, now: number, notBefore = 0): b
 }
 
 /**
- * It should be asking for its next message and is not. One holding a message is left to its round's deadline, or its answer,
- * unless it was woken and that brought nothing: it is not working on the message then, it has stopped.
+ * A wake-up can sit behind a running turn while a hidden reviewer reads code or runs checks.
+ * Give it the round's deadline. Keep checking for missed polls before pickup and after the round moves on.
  */
 export function guestStalled(contact: GuestContact, now: number, notBefore = 0): boolean {
-  return (!contact.holding || (contact.wokenAt ?? null) !== null) && guestQuiet(contact, now, notBefore)
+  if (contact.holding && (contact.reviewPending || contact.wokenAt == null)) return false
+  return guestQuiet(contact, now, notBefore)
 }
 
 /** What the bar shows of each seat, to tell when it needs telling: any of it can change with no state update of its own. */
 export function guestContactKey(guests: ReadonlyArray<GuestContact & { id: string }>): string {
-  return JSON.stringify(guests.map(({ id, lastSeenAt, waiting, holding, wokenAt }) => [id, lastSeenAt, waiting, holding, wokenAt ?? null]))
+  return JSON.stringify(guests.map(({ id, lastSeenAt, waiting, holding, wokenAt, reviewPending }) =>
+    [id, lastSeenAt, waiting, holding, wokenAt ?? null, reviewPending]))
 }
 
 export interface GuestStall { meetingId: string; seatId: string; title: string; host: boolean }
