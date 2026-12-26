@@ -18547,7 +18547,7 @@ for (const cli of ['claude', 'codex', 'antigravity'] as const) {
     const expected = {
       claude: [CLAUDE_ALLOW, '--effort', 'high', '--resume', SOURCE],
       codex: ['--ask-for-approval', 'never', '--no-daemon', '--no-alt-screen', 'resume', SOURCE],
-      antigravity: [CLAUDE_ALLOW, '--model', 'gemini-x', '--conversation', SOURCE],
+      antigravity: [CLAUDE_ALLOW, '--model', 'gemini-x', '--no-server', '--conversation', SOURCE],
     }[cli]
     profile.tabs = [{ title: 'Saved', lastSessionId: SOURCE, cli, otherCliConfig: config }]
     await h.restore()
