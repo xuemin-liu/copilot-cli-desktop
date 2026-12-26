@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { cp, mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { cp, mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { forkSessionSnapshot } from './session-fork.js'
+import { forkSessionSnapshot, removeStaleForkStaging } from './session-fork.js'
 import { SessionHistoryValidationError } from './session-history.js'
 import type { CopilotResolution } from './types.js'
 
@@ -63,6 +63,35 @@ test('staging captures whole records and ignores a concurrently incomplete final
     }), /Test helper failure/)
     assert.equal(await readFile(join(source, 'events.jsonl'), 'utf8'), history + '{"type":')
     assert.deepEqual(await readdir(join(directory, 'session-state')), [SOURCE])
+  })
+})
+
+test('a fork that is stopped publishes nothing, even once Copilot has made the copy', async () => {
+  for (const when of ['before', 'during'] as const) await fixture(async (directory, source) => {
+    const stopping = new AbortController()
+    if (when === 'before') stopping.abort(new Error('Stopped'))
+    await assert.rejects(forkSessionSnapshot(resolution, directory, { COPILOT_HOME: directory }, SOURCE, 'Side', async (_resolution, _cwd, env, _id, _title, signal) => {
+      assert.equal(signal, stopping.signal, 'the request itself can be stopped')
+      const child = join(env.COPILOT_HOME!, 'session-state', FORK)
+      await mkdir(child)
+      await writeFile(join(child, 'events.jsonl'), history.replace(SOURCE, FORK))
+      stopping.abort(new Error('Stopped'))
+      return FORK
+    }, stopping.signal), /Stopped/)
+    assert.deepEqual(await readdir(join(directory, 'session-state')), [SOURCE])
+    assert.equal(await readFile(join(source, 'events.jsonl'), 'utf8'), history)
+  })
+})
+
+test('only an old staging folder of a killed fork is removed', async () => {
+  await fixture(async directory => {
+    const root = join(directory, 'session-state')
+    const old = new Date(Date.now() - 2 * 60 * 60_000)
+    for (const name of ['.desktop-side-fork-Abc123', '.desktop-side-fork-Def456', '.desktop-side-fork-mine', '.other-Abc123']) await mkdir(join(root, name))
+    for (const name of ['.desktop-side-fork-Abc123', '.desktop-side-fork-mine', '.other-Abc123', SOURCE]) await utimes(join(root, name), old, old)
+    await removeStaleForkStaging({ COPILOT_HOME: directory })
+    assert.deepEqual((await readdir(root)).sort(), ['.desktop-side-fork-Def456', '.desktop-side-fork-mine', '.other-Abc123', SOURCE])
+    await removeStaleForkStaging({ COPILOT_HOME: join(directory, 'missing') })
   })
 })
 

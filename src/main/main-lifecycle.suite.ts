@@ -11,6 +11,7 @@ import { build } from 'esbuild'
 import { detectApprovalPrompt } from './approval-heuristic.js'
 import { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, writeDesktopConfig, type DesktopConfig } from './desktop-config.js'
 import { EMPTY_COPILOT_CAPABILITIES, type CopilotCapabilities } from './copilot-command.js'
+import { CODEX_SIDE_CHAT_ARGS, codexBuiltInMcpOffArgs } from './side-chat.js'
 import type { DesktopState, FanOutResult, RestoredTab, SessionHistoryEntry, WorkspaceProfile } from './types.js'
 import type { ToolsState, ToolTab } from './tool-tabs.js'
 import { workflowSessionAction } from './workflow-capabilities.js'
@@ -8220,6 +8221,7 @@ test('WSL remote connect binds the workspace and ID, excludes local permissions,
     assert.deepEqual(pty.args, ['/bin/copilot', '--mouse=on', '--connect=' + id])
     assert.equal(tab.remote, true)
     assert.equal(tab.wslDistro, 'Ubuntu')
+    assert.equal(tab.canFork, false)
     assert.equal(tab.sessionPermissionPreset, null)
     assert.equal(tab.lastSessionId, null)
     assert.deepEqual(tab.wslSkills, [])
@@ -8228,6 +8230,7 @@ test('WSL remote connect binds the workspace and ID, excludes local permissions,
     await h.refreshNames()
     assert.equal((await h.request('desktop:get-state')).tabs.at(-1)?.lastSessionId, null)
     await assert.rejects(async () => h.request('desktop:restart-tab', tab.id), /remote session cannot be restarted/i)
+    await assert.rejects(async () => h.request('desktop:fork-side-chat', tab.id, SOURCE, 'Side'), /local main/)
     await assert.rejects(async () => h.request('desktop:copy-wsl-skills', tab.id), /WSL Copilot/)
     await assert.rejects(async () => h.request('desktop:wsl-files', { tabId: tab.id }), /Choose a WSL/)
     await assert.rejects(async () => h.request('desktop:skill-packs', tab.id))
@@ -18732,6 +18735,186 @@ test('a restored Claude Code side chat keeps its restrictions and pairing, and A
   assertSideChatEnvironment(sideSpawn.env)
   await assert.rejects(h.request('desktop:fork-side-chat', agy.id, CODEX_FORK, 'Side'), /Select a local main Copilot, Claude Code or Codex session/)
   await assert.rejects(h.request('desktop:fork-side-chat', side.id, FORK, 'Side'), /Select a local main Copilot, Claude Code or Codex session/)
+}))
+
+/** What Linux answers for the WSL side chat tests: verified forks, and commands with the restrictions of each CLI. */
+function linuxSideChats(h: Harness) {
+  const calls: { op: string; root: string | undefined; session?: import('./wsl-protocol.js').WslSession; sourceId?: string; own?: boolean; config?: unknown }[] = []
+  const linux = {
+    calls, worktrees: [] as unknown[], stored: new Set<string>(), version: '1.0.120',
+    fork: (_request: import('./wsl-protocol.js').LinuxSideForkRequest): unknown => { throw new Error('No fork expected') },
+    /** What the launch command of a side chat turns into on its way back. */
+    tamper: (args: string[]): string[] => args,
+  }
+  h.stubWsl((_profileId, request, root) => {
+    calls.push({ ...request, root } as never)
+    if (request.op === 'worktrees') return linux.worktrees
+    if (request.op === 'side-fork') return linux.fork(request as never)
+    if (request.op !== 'launch') throw new Error('No Linux here')
+    const { session } = request as unknown as { session: import('./wsl-protocol.js').WslSession }
+    const { cli, id, side } = session
+    const program = '/usr/bin/' + cli
+    if (!side) return { program, args: [], sessionId: id, version: linux.version, warning: null }
+    const open = cli === 'copilot' ? ['--resume=' + id] : cli === 'codex' ? ['resume', id!]
+      : linux.stored.has(id!) ? ['--resume', id!] : side.forkFrom ? ['--resume', side.forkFrom, '--fork-session', '--session-id', id!] : ['--session-id', id!]
+    const restricted = cli === 'copilot' ? [...open, '--available-tools=view,glob,grep,ask_user', '--mode=interactive']
+      : cli === 'claude' ? [...CLAUDE_RESTRICTIONS, ...open] : [...CODEX_SIDE_CHAT_ARGS, ...codexBuiltInMcpOffArgs(), ...open]
+    return { program, args: linux.tamper(restricted), sessionId: id, version: linux.version, warning: null }
+  }, path => path)
+  h.startableWsl()
+  return linux
+}
+
+const WSL_FEATURE = { path: '/home/u/repo.worktrees/feature', name: 'feature', branch: 'feature' }
+function wslSideChatConfig(directory: string, tabs: RestoredTab[]) {
+  const location = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }
+  // The workspace gives its own sessions full access. No side chat may inherit it.
+  const project = createWorkspaceProfile(location, 'full-access', 'continue')
+  project.otherCli = { claude: { approval: 'allow-all', model: 'workspace' }, codex: { approval: 'allow-all' } }
+  project.tabs = tabs
+  return { project, location, config: { ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, path: join(directory, 'desktop.json') }
+}
+
+for (const cli of ['copilot', 'claude', 'codex'] as const) for (const worktree of [false, true]) {
+  test(`a WSL ${cli} session ${worktree ? 'in a linked worktree ' : ''}forks a changed source into a side chat that stays restricted`, async () => fixture(async (h, directory) => {
+    const root = worktree ? WSL_FEATURE.path : undefined
+    const { config, path } = wslSideChatConfig(directory, [{ title: 'Main', lastSessionId: SOURCE, ...(cli === 'copilot' ? {} : { cli, otherCliConfig: { model: 'mine', approval: 'allow-all' } }),
+      ...(worktree ? { wslWorktree: WSL_FEATURE } : {}) }])
+    h.configure(config, EMPTY_COPILOT_CAPABILITIES)
+    const linux = linuxSideChats(h)
+    linux.worktrees = worktree ? [WSL_FEATURE] : []
+    await h.restore()
+    const mainId = (await h.request('desktop:get-state')).tabs[0]!.id
+    assert.equal((await h.request('desktop:get-state')).tabs[0]!.canFork, false, 'the installed CLI is not known before the session starts')
+    const started = await h.request('desktop:restart-tab', mainId)
+    assert.equal(started.tabs[0]!.canFork, true)
+
+    // The person typed another conversation: Linux is asked for exactly that one, in this folder.
+    const typed = '44444444-4444-4444-8444-444444444444', child = '55555555-5555-4555-8555-555555555555'
+    const ownFork = '66666666-6666-4666-8666-666666666666'
+    linux.fork = request => ({ id: child, ...(request.cli === 'claude' ? { forkFrom: typed } : {}) })
+    const opened = await h.request('desktop:fork-side-chat', mainId, typed, 'Side')
+    const asked = linux.calls.find(call => call.op === 'side-fork')!
+    assert.deepEqual([asked.sourceId, asked.own, asked.root], [typed, false, root])
+    assert.deepEqual(asked.config, cli === 'copilot' ? undefined : { model: 'mine' }, 'never the approval mode')
+    const side = opened.tabs.find(tab => tab.sideChat)!
+    assert.equal(side.lastSessionId, child)
+    assert.equal(side.sideParentTabId, mainId)
+    assert.equal(side.sideForkSourceId, cli === 'claude' ? typed : undefined)
+    assert.deepEqual([side.canFork, side.wslDistro, side.wslWorktree?.path], [false, 'Ubuntu', root])
+    assert.ok(side.permissionWarning)
+    assert.equal(side.wslSessionTools === 'ready', false)
+    assert.equal(opened.tabs.find(tab => tab.id === mainId)!.lastSessionId, SOURCE, 'the main session is untouched')
+    const launch = () => linux.calls.filter(call => call.op === 'launch').at(-1)!
+    const restricted = () => {
+      const { session, root: from } = launch()
+      assert.equal(from, root)
+      assert.equal(session!.preset, 'read-only')
+      assert.deepEqual(session!.config, cli === 'copilot' ? undefined : { model: 'mine' })
+      assert.deepEqual(session!.side, cli === 'claude' ? { forkFrom: typed } : {})
+      assert.equal(session!.id, child)
+      assert.equal('skills' in launch(), false)
+    }
+    restricted()
+    await assert.rejects(h.request('desktop:fork-side-chat', mainId, SOURCE, 'Again'), /already has a side chat/)
+    linux.stored.add(child)
+    await h.request('desktop:restart-tab', side.id)
+    restricted()
+
+    // Desktop restarts: the pair comes back, asleep, and its restrictions with it.
+    await h.flushConfig()
+    const saved = (await readDesktopConfig(path)).profiles[0]!.tabs
+    const savedSide = saved.find(tab => tab.sideChat)!
+    assert.deepEqual([savedSide.sideParentSessionId, savedSide.wslWorktree?.path], [SOURCE, root])
+    assert.deepEqual(savedSide.otherCliConfig, cli === 'copilot' ? undefined : { model: 'mine' })
+
+    // Closing the side chat leaves the main session running, and it can fork again: its own conversation this time.
+    await h.request('desktop:close-tab', side.id)
+    linux.fork = request => ({ id: ownFork, ...(request.cli === 'claude' ? { forkFrom: SOURCE } : {}) })
+    const again = await h.request('desktop:fork-side-chat', mainId, SOURCE.toUpperCase(), 'Second')
+    assert.equal(linux.calls.filter(call => call.op === 'side-fork').at(-1)!.own, true)
+    assert.equal(linux.calls.filter(call => call.op === 'side-fork').at(-1)!.sourceId, SOURCE)
+    const second = again.tabs.find(tab => tab.sideChat)!
+    // Closing the main session leaves the side chat running by itself, still restricted.
+    const alone = await h.request('desktop:close-tab', mainId)
+    assert.deepEqual(alone.tabs.map(tab => [tab.id, tab.sideChat, tab.status]), [[second.id, true, 'running']])
+    await h.request('desktop:restart-tab', second.id)
+    assert.ok(launch().session!.side)
+  }))
+}
+
+test('a WSL side chat opens nothing when its fork fails, is not independent or comes back without its restrictions', async () => fixture(async (h, directory) => {
+  const { config } = wslSideChatConfig(directory, [{ title: 'Main', lastSessionId: SOURCE }, { title: 'Claude', lastSessionId: CODEX_FORK, cli: 'claude' }])
+  h.configure(config, EMPTY_COPILOT_CAPABILITIES)
+  const linux = linuxSideChats(h)
+  await h.restore()
+  const [main, claude] = (await h.request('desktop:get-state')).tabs
+  await h.request('desktop:restart-tab', main!.id)
+  await h.request('desktop:restart-tab', claude!.id)
+  const spawned = h.spawns.length
+  const fails = async (id: string, source: string, message: RegExp) => {
+    await assert.rejects(h.request('desktop:fork-side-chat', id, source, 'Side'), message)
+    assert.equal(h.spawns.length, spawned, 'no process was started')
+    assert.equal((await h.request('desktop:get-state')).tabs.length, 2)
+  }
+  linux.fork = () => { throw new Error('Could not verify that conversation is saved') }
+  await fails(main!.id, SOURCE, /Could not verify/)
+  for (const answer of [{ id: SOURCE }, { id: 'not-an-id' }, { id: FORK, forkFrom: SOURCE }]) {
+    linux.fork = () => answer
+    await fails(main!.id, SOURCE, /independent copy/)
+  }
+  // Claude Code would start empty instead of copying the conversation the person chose.
+  for (const answer of [{ id: FORK }, { id: FORK, forkFrom: CODEX_FORK }]) {
+    linux.fork = () => answer
+    await fails(claude!.id, SOURCE, /independent copy/)
+  }
+  linux.fork = () => ({ id: FORK })
+  linux.tamper = args => args.filter(arg => !arg.startsWith('--available-tools'))
+  await fails(main!.id, SOURCE, new RegExp(`Fork ${FORK} was saved.*could not verify the read-only restrictions.*Resume that ID in Ubuntu`))
+  linux.tamper = args => args
+  assert.ok((await h.request('desktop:fork-side-chat', main!.id, SOURCE, 'Side')).tabs.some(tab => tab.sideChat))
+  // An older CLI in the distribution cannot fork, and the button knows.
+  linux.version = '1.0.81'
+  await h.request('desktop:close-tab', (await h.request('desktop:get-state')).tabs.find(tab => tab.sideChat)!.id)
+  assert.equal((await h.request('desktop:restart-tab', main!.id)).tabs.find(tab => tab.id === main!.id)!.canFork, false)
+}))
+
+test('a saved WSL side chat is paired again after a Desktop restart and a workspace repair, and stays asleep and restricted', async () => fixture(async (h, directory) => {
+  // Saved before its main session, by a workspace with full access. The file claims more than a side chat may have.
+  const tabs: RestoredTab[] = [
+    { title: 'Side', lastSessionId: FORK, cli: 'codex', sideChat: true, sideParentSessionId: SOURCE, wslWorktree: WSL_FEATURE,
+      sessionPermissionPreset: 'full-access', otherCliConfig: { approval: 'allow-all', model: 'mine' }, requireStoredWslSession: true },
+    { title: 'Main', lastSessionId: SOURCE, cli: 'codex', wslWorktree: WSL_FEATURE },
+  ]
+  const { config } = wslSideChatConfig(directory, tabs)
+  h.configure(config, EMPTY_COPILOT_CAPABILITIES)
+  const linux = linuxSideChats(h)
+  linux.worktrees = [WSL_FEATURE]
+  await h.restore()
+  const pair = async () => {
+    const all = (await h.request('desktop:get-state')).tabs
+    const side = all.find(tab => tab.sideChat)!, main = all.find(tab => !tab.sideChat)!
+    assert.equal(side.sideParentTabId, main.id)
+    assert.deepEqual([side.status, main.status], ['dormant', 'dormant'])
+    assert.deepEqual([side.canFork, side.wslWorktree?.path], [false, WSL_FEATURE.path])
+    assert.match(side.permissionWarning ?? '', /Read-only sandbox/)
+    return side
+  }
+  const side = await pair()
+  assert.deepEqual(linux.calls, [], 'restoring starts nothing in Linux')
+  await h.request('desktop:restart-tab', side.id)
+  const { session, root } = linux.calls.at(-1)! as { session: import('./wsl-protocol.js').WslSession; root?: string }
+  assert.equal(root, WSL_FEATURE.path)
+  assert.deepEqual([session.preset, session.config, session.side, session.requireStored, session.id], ['read-only', { model: 'mine' }, {}, true, FORK])
+  await h.request('desktop:unload-tab', side.id)
+  await h.flushConfig()
+
+  // A repaired workspace is listed again from the file, in whatever order it saved the pair.
+  const repaired = structuredClone(config)
+  repaired.profiles[0]!.wsl = { ...repaired.profiles[0]!.wsl!, root: '/home/u/moved' }
+  repaired.profiles[0]!.tabs = tabs
+  h.reloadMigration(repaired)
+  await pair()
 }))
 
 /** Isolated CLI stores. `record` writes the end of a Claude Code transcript. */

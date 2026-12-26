@@ -16,6 +16,7 @@ import { BundledSkillsMenu } from './BundledSkillsMenu.js'
 import { bundledSkillsPickerShown } from '../../main/bundled-skills.js'
 import { KeepGoingBar } from './KeepGoingBar.js'
 import { keepGoingAvailable, scheduleRecipient } from '../keep-going-format.js'
+import { sideChatBadge } from '../../main/side-chat.js'
 import { sessionCloseButtonLabel, sessionCloseButtonTitle, shouldSkipCloseConfirm, type SessionCloseOptions } from '../session-close-confirm.js'
 import type { KeepGoingView } from '../../main/keep-going.js'
 import type { ScheduleView } from '../../main/workflow-schedules.js'
@@ -52,8 +53,8 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
     <header className="session-pane-header">
       <span className="session-pane-title" title={tab.title}>{tab.title}</span>
       <SessionTitleButton key={tab.id} tab={tab} onError={setToolError} />
-      {tab.wslDistro && tab.remote && <span className="side-chat-badge">Remote via WSL · {tab.wslDistro}</span>}
-      {tab.wslDistro && !tab.remote && <WslSessionInfo distro={tab.wslDistro} tools={tab.wslSessionTools} chat={tab.wslChat} cli={tab.cli ?? 'copilot'} allowAll={tab.otherCliConfig?.approval === 'allow-all'} shellOnly={tab.terminalShellOnly === true} detached />}
+      {tab.wslDistro && (tab.remote || tab.sideChat) && <span className="side-chat-badge">{tab.remote && 'Remote via '}WSL · {tab.wslDistro}</span>}
+      {tab.wslDistro && !tab.remote && !tab.sideChat && <WslSessionInfo distro={tab.wslDistro} tools={tab.wslSessionTools} chat={tab.wslChat} cli={tab.cli ?? 'copilot'} allowAll={tab.otherCliConfig?.approval === 'allow-all'} shellOnly={tab.terminalShellOnly === true} detached />}
       {tab.wslDistro && !tab.remote && <AttachFiles tab={tab} />}
       {toolsControl}
       <span className="terminal-pull-action-slot" id={terminalPullActionSlot(tab.id)} />
@@ -69,7 +70,7 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
         <CodexTerminalControl tab={tab} onError={setToolError} />
         <span role="status"><SessionStatus tab={tab} /></span>
       </span>
-      {tab.sideChat && <span className="side-chat-badge" title={tab.permissionWarning ?? undefined}>Read/search only</span>}
+      {tab.sideChat && <span className="side-chat-badge" title={tab.permissionWarning ?? undefined}>{sideChatBadge(tab)}</span>}
       {!tab.remote && <button type="button" className="icon-button" aria-label={`Restart ${tab.title}`} title="Restart session"
         disabled={tab.status === 'starting' || tab.status === 'stopping'} onClick={onRestart}>↻</button>}
       {!multipleDocuments && <button type="button" onClick={onReturn} title="Close window without stopping the session (Ctrl+W)">Return to main window</button>}

@@ -174,8 +174,13 @@ export async function forkStagedCopilotSession(
   env: NodeJS.ProcessEnv,
   sourceSessionId: string,
   name: string,
+  signal?: AbortSignal,
 ): Promise<string> {
+  signal?.throwIfAborted()
   const rpc = new CopilotRpc(resolution, cwd, env)
+  // Ends the helper at once, so whoever staged the copy can remove it.
+  const abort = (): void => { void rpc.stop() }
+  signal?.addEventListener('abort', abort, { once: true })
   try {
     await rpc.request('ping')
     const result = await rpc.request('sessions.fork', { sessionId: sourceSessionId, name }) as { sessionId?: unknown } | null
@@ -192,6 +197,7 @@ export async function forkStagedCopilotSession(
     }
     throw error
   } finally {
+    signal?.removeEventListener('abort', abort)
     await rpc.stop()
   }
 }

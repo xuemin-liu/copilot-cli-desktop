@@ -37,6 +37,7 @@ export function WslSessionInfo({ distro, cli, tools, chat, allowAll = false, she
         <span><BrowserIcon /> {detached ? 'Show browser' : 'Browser'}</span>
         <span>Skills</span>
         <span>Attach files</span>
+        {!detached && (cli === 'copilot' || isSideChatOtherCli(cli)) && <span><SideChatIcon /> Fork into side chat</span>}
         <span><span aria-hidden="true">↻</span> Restart</span>
       </div>
       <p>Choose <strong>Skills → Manage skill packs</strong> for this CLI in {distro}.</p>
@@ -82,7 +83,6 @@ export function WslSessionInfo({ distro, cli, tools, chat, allowAll = false, she
       <p>For these features, use a supported CLI in a local Windows project.</p>
       <ul>
         {cli === 'copilot' && <li>Full-display screenshots</li>}
-        {!detached && (cli === 'copilot' || isSideChatOtherCli(cli)) && <li><SideChatIcon /> Fork into side chat</li>}
         {cli !== 'copilot' && <li>AI notes in the Git diff</li>}
       </ul>
     </div>

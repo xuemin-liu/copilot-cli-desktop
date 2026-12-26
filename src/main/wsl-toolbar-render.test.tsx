@@ -113,7 +113,8 @@ test('WSL toolbar help describes the controls for this CLI and window without of
       assert.doesNotMatch(text.split('Unavailable in WSL')[1]!, /Desktop control/)
       for (const term of ['Chat', 'Skills', 'Restart', sessionCliLabel(cli)]) assert.ok(text.includes(term), label)
       for (const term of ['Show tabs', 'Hide tabs', ' Git<']) assert.equal((term.endsWith('<') ? html : text).includes(term), !detached, label)
-      assert.equal(text.includes('Fork into side chat'), !detached && cli !== 'antigravity', label)
+      assert.equal(text.split('Unavailable in WSL')[0]!.includes('Fork into side chat'), !detached && cli !== 'antigravity', label)
+      assert.doesNotMatch(text.split('Unavailable in WSL')[1]!, /side chat/)
       for (const term of ['Desktop control', 'Keep going', 'scheduled prompts', 'join meeting']) {
         assert.equal(text.includes(term), cli === 'copilot', label)
       }
