@@ -123,8 +123,8 @@ if (!process.versions.electron) {
     const titles = async () => (await ui('window.copilotDesktop.getState()')).tabs.map(tab => tab.title)
     const results = {}
 
-    await until('!!document.querySelector(".session-git-toggle") && !!document.querySelector(".xterm")', 'first session')
-    assert.deepEqual(await titles(), ['project'], 'the startup session keeps its default name without asking')
+    await until('document.querySelector(".empty-state p")?.textContent === "No sessions are open."', 'empty workspace')
+    assert.deepEqual(await titles(), [], 'startup waits for an explicit session request')
 
     // The project's + opens the dialog: empty, focused, the default greyed out as the placeholder. OK keeps the default.
     await click(`[aria-label="New session in ${project.name}"]`)
@@ -140,8 +140,8 @@ if (!process.versions.electron) {
     assert.equal(await ui(`getComputedStyle(document.querySelector('#input-dialog-value'), '::placeholder').color !== getComputedStyle(document.querySelector('#input-dialog-value')).color`), true, 'the default is shown greyed out')
     await writeFile(join(out, 'default-name.png'), (await main.webContents.capturePage()).toPNG())
     press('Return')
-    await until('!document.querySelector(".input-dialog") && document.querySelectorAll(".sidebar-session").length === 2', 'default session started')
-    assert.deepEqual(await titles(), ['project', 'project'])
+    await until('!document.querySelector(".input-dialog") && document.querySelectorAll(".sidebar-session").length === 1 && !!document.querySelector(".xterm")', 'default session started')
+    assert.deepEqual(await titles(), ['project'])
     results.okKeepsDefault = true
 
     // Ctrl+T opens the same dialog; typing replaces the greyed default. With a real keyboard the File menu's accelerator
@@ -155,8 +155,8 @@ if (!process.versions.electron) {
     assert.equal(shown.value, 'Fix login')
     assert.equal(await ui(`document.querySelector('#input-dialog-value').matches(':placeholder-shown')`), false, 'typing hides the default')
     press('Return')
-    await until('!document.querySelector(".input-dialog") && document.querySelectorAll(".sidebar-session").length === 3', 'named session started')
-    assert.deepEqual(await titles(), ['project', 'project', 'Fix login'])
+    await until('!document.querySelector(".input-dialog") && document.querySelectorAll(".sidebar-session").length === 2', 'named session started')
+    assert.deepEqual(await titles(), ['project', 'Fix login'])
     results.typedName = true
 
     // The File menu's New Session Tab asks the window for the same dialog; Escape closes it without starting anything.
@@ -167,7 +167,7 @@ if (!process.versions.electron) {
     press('Escape')
     await until('!document.querySelector(".input-dialog")', 'Escape closes the dialog')
     await delay(500)
-    assert.equal((await titles()).length, 3, 'a cancelled dialog starts nothing')
+    assert.equal((await titles()).length, 2, 'a cancelled dialog starts nothing')
     results.menuAndEscape = true
 
     // A worktree project previews the worktree and branch name, following what is typed.
@@ -187,7 +187,7 @@ if (!process.versions.electron) {
     await until(`document.querySelector('select[name="start-in"]').value === 'new'`, 'worktree turned back on')
     await click('.input-dialog-actions button[type="button"]')
     await until('!document.querySelector(".input-dialog")', 'Cancel closes the dialog')
-    assert.equal((await titles()).length, 3)
+    assert.equal((await titles()).length, 2)
     results.worktreePreview = true
 
     // A project without worktrees, one session in a new worktree: choose it, and the real CLI runs it in one.

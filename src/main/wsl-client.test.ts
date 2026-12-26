@@ -100,6 +100,37 @@ test('a request joining workspace startup keeps the channel alive until it settl
   assert.equal(client.closed, true)
 })
 
+test('file polling and embedded images cannot start a worker or keep it awake', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const cold = createFixture('0123456789abcdef').client
+  t.after(() => cold.close())
+  const poll = { op: 'read', path: 'notes.md', known: 'r1', poll: true } as const
+  await assert.rejects(cold.call(poll))
+  await assert.rejects(cold.call({ op: 'file-worktree', workspace: '/project' }))
+  await assert.rejects(cold.call({ op: 'file-asset', path: 'notes.md', href: 'logo.png' }))
+  assert.equal(cold.started, false)
+  const { client, answer, flush } = await connected(t)
+  t.mock.timers.tick(29_000)
+  const read = client.call(poll)
+  await flush()
+  answer(2, { status: 'unchanged' })
+  assert.deepEqual(await read, { status: 'unchanged' })
+  const slow = client.call(poll)
+  await flush()
+  t.mock.timers.tick(1_000)
+  await assert.rejects(slow)
+  assert.equal(client.closed, true)
+})
+
+test('a WSL email is delivered to the host parser as the original bytes', async t => {
+  const { client, answer, flush } = await connected(t)
+  const raw = Buffer.from('Subject: 雪\r\n\r\nMessage\r\n')
+  const result = client.call({ op: 'read', path: '雪.eml', known: null })
+  await flush()
+  answer(2, { status: 'email-bytes', bytes: raw.toString('base64') })
+  assert.deepEqual(await result, { status: 'email-bytes', bytes: raw })
+})
+
 test('passive telemetry and name polling never starts a worker and timed out reads preserve shared session channels', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { client, child } = createFixture('0123456789abcdef')

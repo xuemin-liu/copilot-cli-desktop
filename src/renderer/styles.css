@@ -1611,6 +1611,7 @@ button:disabled {
 .session-pane-header .icon-button { flex: 0 0 28px; padding: 0; font-size: 17px; }
 .icon-button { display: inline-flex; align-items: center; justify-content: center; }
 .icon-button .button-icon { flex: none; }
+.session-window .session-chat-toggle[aria-expanded="true"],
 .session-browser-toggle[aria-expanded="true"] { background: #1f3358; color: #9db9f5; }
 .bundled-skills { position: relative; flex: none; }
 .bundled-skills-toggle { white-space: nowrap; }
@@ -1675,6 +1676,7 @@ button:disabled {
 .wsl-toolbar-actions > span { display: flex; align-items: center; gap: 5px; }
 .session-terminal { flex: 1; position: relative; min-height: 0; }
 .session-window .session-pane-header { flex-wrap: wrap; }
+.session-window-statuses { display: inline-flex; align-items: center; gap: 10px; }
 .session-document, .session-window { display: flex; flex-direction: column; height: 100%; min-width: 0; min-height: 0; }
 .side-chat-divider { grid-column: 2; grid-row: 1; background: #292d35; cursor: col-resize; touch-action: none; }
 .side-chat-divider:hover, .side-chat-divider:focus-visible { background: #4f88ff; outline: none; }

@@ -12,7 +12,7 @@ import { test } from 'node:test'
 import { cleanCloseSummary, extractCloseSummaryContext, generateCloseSummary, generateSessionTitle } from './session-close-summary.js'
 import { SWITCH_CONTEXT_PREFIX, transferPrompt } from './session-transfer-format.js'
 import { readTransfer } from './session-transfer.js'
-import { readTitleContext } from './session-summary-history.js'
+import { MAX_CONTEXT, MAX_MESSAGES, readTitleContext } from './session-summary-history.js'
 import { ownsDiscoveredCloseSummary, storedId } from './session-close-summary-owner.js'
 import { codexOwnerIds } from './codex-rollout.js'
 import { checkSourceOwner } from './switch-history.js'
@@ -107,7 +107,7 @@ test('Claude titles ignore command records and stay local across a model switch 
   }
 })
 
-test('Claude titles keep the first linked goal across a long tool turn and subsequent requests', async t => {
+test('Claude titles keep the main linked goal across a long tool turn and a verification request', async t => {
   const home = await mkdtemp(join(tmpdir(), 'claude-title-'))
   t.after(() => rm(home, { recursive: true, force: true }))
   const project = join(home, 'projects', 'workspace')
@@ -127,6 +127,16 @@ test('Claude titles keep the first linked goal across a long tool turn and subse
     assert.equal(context?.local.request, goal)
     assert.deepEqual(context?.messages.map(m => m.text), extra ? ['Done', 'Run tests again'] : ['Done'])
   }
+  await writeFile(file, log + jsonl(
+    turn(32, 'user', 'Publish discarded release 216'),
+    { ...turn(33, 'user', 'Rebuild dashboard #88'), parentUuid: '31' },
+    turn(34, 'user', '[Request interrupted by user]'),
+    turn(35, 'user', '[meeting XYZ1 · closed · from the desktop]\nPublish release 999'),
+  ))
+  const active = await readTitleContext('claude', id, env, signal)
+  assert.deepEqual(active?.local.candidates, [goal, 'Rebuild dashboard #88'])
+  assert.equal(active?.local.request, 'Rebuild dashboard #88')
+  assert.doesNotMatch(JSON.stringify(active), /discarded|interrupted|meeting/)
 })
 
 test('Copilot title context excludes nested messages and models', () => {
@@ -139,6 +149,60 @@ test('Copilot title context excludes nested messages and models', () => {
   const context = extractCloseSummaryContext('copilot', log, log, id, true)
   assert.deepEqual(context?.messages, [{ role: 'user', text: 'Real goal' }])
   assert.equal(context?.model, 'main-model')
+})
+
+test('model excerpts keep the question or goal and its bounded, redacted context', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'claude-request-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const project = join(home, 'projects', 'workspace')
+  await mkdir(project, { recursive: true })
+  const env = { CLAUDE_CONFIG_DIR: home }
+  const signal = AbortSignal.timeout(5000)
+  const launch = { command: 'unused', prefixArgs: [], cwd: home, version: null, env }
+  for (const [intro, goal, details, title, greeting = ''] of [
+    ['', 'Implement OAuth login for the admin portal.', '\n- Use PKCE\n- Add tests', 'Implement OAuth login'],
+    ['', 'Build a dark theme for the settings window.', '\n1. Update the palette\n2. Write unit tests', 'Build dark theme'],
+    ['', 'The upload service crashes at startup, find out why.', '\nTypeError: boom\nBuild failed with 3 errors', 'upload service crashes'],
+    ['', 'Import bookmarks', '\n- Publish release #327', 'Import bookmarks'],
+    ['', 'Why does the checkout page time out?', '\nError: request aborted\nBuild failed with 3 errors', 'Why does checkout'],
+    ['', 'Check why CI is failing:', '\nRun pnpm test\nBuild failed with 3 errors', 'Check why CI'],
+    ['', 'Here is the crash log from production, find the cause.', '\nTypeError: boom\nBuild failed', 'Here crash log'],
+    ['', 'Looks like the parser drops the last token.', ' Add a test.', 'Looks parser drops'],
+    ['', 'We have a memory leak in the upload worker.', ' Add a regression test.', 'have memory leak'],
+    ['', 'I have a bug in the login form.', ' Clicking submit does nothing.', 'have bug login'],
+    ['', 'Repair the race condition.', ' Please make sure the tests pass.', 'Repair race condition'],
+    ['', 'Resolve issue #325.', ' Now run the unit tests.', 'Resolve issue 325'],
+    ['', 'Review this log:', '\nBuild #527 errors\nThe session failed', 'Review log'],
+    ['', 'Okay fix the login redirect.', ' Do not change the public API.', 'fix login redirect'],
+    ['', 'implement the retry queue.', ' Use exponential backoff.', 'implement retry queue', 'Ok, '],
+    ['', 'please reserve seat 317.', ' Window side if possible.', 'reserve seat 317', 'Thanks, '],
+    ['', 'now add CSV export to billing.', ' Run the tests.', 'add CSV export', 'Great, '],
+    ['', '实现用户认证。', '不要修改数据库。', '实现用户认证', '好的，'],
+    ['Thanks, looks good. ', 'Add CSV export to billing.', '', 'Add CSV export'],
+    ['Thanks, that makes sense. ', 'Build a photo gallery.', '', 'Build photo gallery'],
+    ['Ok, please do the following:\n1. ', 'Export the calendar', '\n2. Check timestamps', 'Export calendar'],
+    ['Ok, sounds good. ', 'Implement the retry queue for uploads.', '', 'Implement retry queue'],
+    ['好的，谢谢。', '实现用户认证。', '', '实现用户认证'],
+    ['Okay, thanks, sounds good. ', 'Add a photo gallery.', '', 'Add photo gallery'],
+    ['', 'implement retry scheduling.', '', 'implement retry scheduling', 'Thanks, looks good, '],
+    ['Please do the following:\n1. ', 'Rename accounts table', '\n2. Update docs', 'Rename accounts table'],
+    ['Please do the following:\n1. ', 'C:\\Users\\dev\\' + 'dir\\'.repeat(35) + ' fix login', '\n2. ' + 'extra details '.repeat(20), 'fix login'],
+    ['We have a React app with a slow dashboard. ', 'Please add caching to the API.', '', 'add caching API'],
+    ['Thanks for the detailed summary. ', 'Now add CSV export to billing.', ' Include dates.', 'add CSV export'],
+    ['', 'Fix navigation', '\nSee ticket #733 token=not-for-model\n' + 'detail '.repeat(100), 'Fix navigation'],
+  ] as const) {
+    const content = intro + greeting + goal + details
+    const log = jsonl({ type: 'user', sessionId: id, message: { role: 'user', content } })
+    await writeFile(join(project, id + '.jsonl'), log)
+    const context = await readTitleContext('claude', id, env, signal)
+    const excerpt = context?.local.candidates?.[0]
+    assert.ok(excerpt && excerpt.length <= 280)
+    assert.equal(excerpt.split('\n')[0], greeting + goal)
+    assert.doesNotMatch(excerpt, /not-for-model/)
+    if (intro) assert.ok(excerpt.includes(intro.split('\n')[0]!.trim()), excerpt)
+    if (details) assert.ok(excerpt.includes(cleanCloseSummary(details).slice(0, 20)))
+    assert.equal(await generateSessionTitle('claude', id, launch, signal), title)
+  }
 })
 
 test('the preview is redacted before clipping and fits the archive without splitting emoji', () => {
@@ -304,6 +368,57 @@ test('Codex summarizes real user and final reply records in its configured store
     { source: 'local', text: 'Find the archived report. · Latest reply — Found the report.' })
 })
 
+test('Codex ranks active requests after deep rollback, duplicate events and pasted history', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'title-codex-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const day = join(home, 'sessions', '2026', '12', '10')
+  await mkdir(day, { recursive: true })
+  const file = join(day, 'rollout-test-' + id + '.jsonl')
+  const launch = { command: 'unused', prefixArgs: [], version: null, cwd: home, env: { CODEX_HOME: home } }
+  const prompt = (message: string) => ({ type: 'event_msg', payload: { type: 'user_message', message } })
+  const title = async (...events: unknown[]) => {
+    await writeFile(file, jsonl({ type: 'session_meta', payload: { id } }, ...events))
+    return generateSessionTitle('codex', id, launch, AbortSignal.timeout(5000))
+  }
+  const pivot = 'Great, that explains it. Now implement a retry queue for uploads'
+  const discarded = Array.from({ length: 12 }, (_, n) => prompt('Publish release ' + n))
+  assert.equal(await title(prompt('What are the options?'), prompt(pivot), ...discarded,
+    { type: 'event_msg', payload: { type: 'item_completed', item: {
+      type: 'UserMessage', content: [{ type: 'text', text: 'Publish release 11' }],
+    } } },
+    { type: 'event_msg', payload: { type: 'thread_rolled_back', num_turns: discarded.length } },
+    prompt('Run tests again')), 'implement retry queue')
+  const paste = transferPrompt({ version: 1, cli: 'claude', partial: false,
+    text: 'User\nList available formats\n\nAssistant\nPublish release 157' })
+  assert.equal(await title(prompt(paste + '\n\nLooks good. Next, add CSV export to the billing page')), 'add CSV export')
+  for (const speaker of ['Assistant', 'User']) {
+    const truncated = transferPrompt({ version: 1, cli: 'claude', partial: true,
+      text: 'User\nHello\n\n' + speaker + '\n~~~ts\nconst unfinished = 1' })
+    assert.equal(await title(prompt(truncated + '\n\nReserve seat 317\n~~~\nRebuild secret payroll\n~~~')), 'Reserve seat 317')
+    assert.deepEqual((await readTitleContext('codex', id, launch.env, AbortSignal.timeout(5000)))?.local.candidates, ['Reserve seat 317'])
+  }
+  assert.equal(await title(prompt('Implement OAuth login for the admin portal.\n- Use PKCE\n- Add unit tests')), 'Implement OAuth login')
+  assert.equal(await title(prompt('List all issues'), prompt('Resolve issue #503'), prompt('Any updates?')), 'Resolve issue 503')
+  for (const [task, thanks, expected] of [
+    ['Fix the login redirect', 'Great, the fix works well!', 'Fix login redirect'],
+    ['Implement OAuth login', 'Thanks, the login flow works cleanly now.', 'Implement OAuth login'],
+    ['Add CSV export to billing', 'Thanks, the CSV export works nicely!', 'Add CSV export'],
+    ['实现用户认证。', '谢谢，登录正常了。', '实现用户认证'],
+  ] as const) {
+    assert.equal(await title(prompt('List available seats'), prompt(task), prompt(thanks)), expected)
+    const context = await readTitleContext('codex', id, launch.env, AbortSignal.timeout(5000))
+    assert.deepEqual(context?.local.candidates, ['List available seats', task, thanks])
+  }
+  assert.equal(await title(prompt('List the options'), prompt('Great, add CSV export to billing.')), 'add CSV export')
+  assert.equal(await title(prompt('List the available formats'), prompt('Ok, sounds good. Implement the retry queue for uploads.'),
+    prompt('Check again')), 'Implement retry queue')
+  assert.equal(await title(prompt('List available formats'), prompt('Thanks for the detailed summary. Now add CSV export to billing.'),
+    prompt('Check again')), 'add CSV export')
+  assert.equal(await title(prompt('Show me the features'), prompt('Great, add CSV export to billing. Run the tests.'),
+    prompt('Looks good')), 'add CSV export')
+  assert.equal(await title(prompt('Background '.repeat(60) + '. Now implement a retry queue for uploads')), 'implement retry queue')
+})
+
 test('Copilot has no title before the first log and rejects unreadable history', async t => {
   const home = await mkdtemp(join(tmpdir(), 'title-empty-'))
   t.after(() => rm(home, { recursive: true, force: true }))
@@ -334,6 +449,32 @@ test('Copilot titles recover a task spanning the 256 KiB head limit before a lon
     assert.equal(context?.model, 'current-model')
     assert.deepEqual(context?.messages.map(m => m.text), extra ? ['Done', 'Run tests again'] : ['Done'])
   }
+})
+
+test('Copilot keeps a middle goal outside the log tail and filters non-user prompts', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'title-copilot-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const directory = join(home, 'session-state', id)
+  await mkdir(directory, { recursive: true })
+  const user = (content: string, extra = {}) => ({ type: 'user.message', data: { content, ...extra } })
+  const env = { COPILOT_HOME: home }
+  const goal = 'Resize banner 357'
+  await writeFile(join(directory, 'events.jsonl'), jsonl(
+    { type: 'session.start', data: { sessionId: id } }, user('Show me the available designs'),
+    user(goal + '\n~~~\nprivate snippet\n~~~'),
+    { type: 'tool.execution_complete', data: { content: 'x'.repeat(2_200_000) } },
+    user('Publish injected release 101', { source: 'skill-pdf' }),
+    user('Publish injected release 102', { source: 'agent-abc' }),
+    user('Publish injected release 103', { isAutopilotContinuation: true }),
+    user('[meeting ABC1 · round 2 · from the desktop]\nPublish injected release 104'),
+    user('Run tests again'),
+    { type: 'assistant.message', data: { content: 'Done', model: 'current-model' } },
+  ))
+  const signal = AbortSignal.timeout(5000)
+  const context = await readTitleContext('copilot', id, env, signal)
+  assert.deepEqual(context?.local.candidates, ['Show me the available designs', goal, 'Run tests again'])
+  assert.doesNotMatch(JSON.stringify(context), /injected|private snippet/)
+  assert.equal(await generateSessionTitle('copilot', id, { command: 'unused', prefixArgs: [], cwd: home, version: null, env }, signal), goal)
 })
 
 test('the local Copilot preview uses the initial goal even when the tail contains a newer prompt', async t => {
@@ -390,6 +531,15 @@ test('Antigravity reads indexed text by UUID and byte offset and falls back when
     await writeFile(history, originalHistory)
     chunk(switched, 0, wrapper + task, '', [[0, 0], [2, Buffer.byteLength(wrapper)]], [])
     assert.equal(await generateSessionTitle('antigravity', switched, launch, signal), task)
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?)').run(switched, '1970-01-01T00:00:00.030Z', 4)
+    chunk(switched, 1, 'Thanks!', '', [[4, 0]], [])
+    for (const timestamp of [25, 35]) {
+      await writeFile(history, jsonl({ conversationId: switched, display: 'Check again', timestamp }))
+      const context = await readTitleContext('antigravity', switched, launch.env, signal)
+      assert.deepEqual(context?.local.candidates, timestamp === 25 ? [task] : [task, 'Check again'])
+      assert.equal(context?.local.request, task)
+    }
+    await writeFile(history, originalHistory)
     chunk(id, -1, 'Ignore metadata prompt', 'Ignore metadata reply', [[0, 0]], [[1, 0]])
     chunk(id, 0, 'Find the first note.\n', 'An older reply.\n', [[0, 0]], [[3, 0]])
     chunk(other, 3, 'Wrong conversation', 'Wrong reply', [[1, 0]], [[2, 0]])
@@ -408,6 +558,18 @@ test('Antigravity reads indexed text by UUID and byte offset and falls back when
     db.prepare('UPDATE conversation_summaries SET last_user_input_step_index = 7 WHERE conversation_id = ?').run(id)
     assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
       { source: 'local', text: 'Find the first note. · Latest reply — Checked chunk 12.' })
+    assert.equal(await generateSessionTitle('antigravity', id, launch, signal), 'Trace last change')
+    await writeFile(history, jsonl(
+      { conversationId: id, display: 'Restore note #314', timestamp: 40 },
+      { conversationId: id, display: '/rename Incorrect', timestamp: 45 },
+      { conversationId: id, display: 'Check again', timestamp: 50 },
+    ))
+    const newer = await readTitleContext('antigravity', id, launch.env, signal)
+    assert.deepEqual(newer?.local.candidates, ['Find the first note.', latest, 'Restore note #314', 'Check again'])
+    assert.equal(await generateSessionTitle('antigravity', id, launch, signal), 'Restore note 314')
+    db.prepare('UPDATE conversation_summaries SET last_user_input_step_index = 99 WHERE conversation_id = ?').run(id)
+    assert.deepEqual((await readTitleContext('antigravity', id, launch.env, signal))?.local.candidates, ['Restore note #314', 'Check again'])
+    db.prepare('UPDATE conversation_summaries SET last_user_input_step_index = 7 WHERE conversation_id = ?').run(id)
     await writeFile(history, jsonl(
       { conversationId: id, display: latest, timestamp: 20 },
       { conversationId: id, display: latest, timestamp: 50 },
@@ -909,11 +1071,12 @@ test('Claude sends a conversation only to the selected model after verifying its
   const home = await mkdtemp(join(tmpdir(), 'summary-claude-policy-test-'))
   t.after(() => rm(home, { recursive: true, force: true }))
   const requests: { path: string | undefined; body: string }[] = []
+  let responseText = 'A verified summary.'
   const endpoint = createServer(async (request, response) => {
     let body = ''
     for await (const chunk of request) body += chunk
     requests.push({ path: request.url, body })
-    response.end('A verified summary.')
+    response.end(responseText)
   })
   await new Promise<void>(resolve => endpoint.listen(0, '127.0.0.1', resolve))
   t.after(() => endpoint.close())
@@ -988,6 +1151,35 @@ test('Claude sends a conversation only to the selected model after verifying its
   const sent = JSON.parse(requests[2]!.body).message.content[0].text
   assert.doesNotMatch(sent, /payroll/)
   assert.match(sent, /Active reply/)
+
+  const chat = [
+    turn('root', null, 'user', 'Sensitive fixture text'),
+    turn('goal', 'root', 'user', 'Design transit cards\nUse the city palette token=not-for-model\n~~~\nprivate snippet\n~~~'),
+    turn('gap', 'goal', 'assistant', ' '.repeat(2_200_000)),
+    turn('followup', 'gap', 'user', 'Run tests again'),
+    ...Array.from({ length: 20 }, (_, i) => turn(String(i), i ? String(i - 1) : 'followup', 'assistant', 'Progress '.repeat(400))),
+  ]
+  await writeFile(join(project, id + '.jsonl'), jsonl(...chat))
+  responseText = JSON.stringify([
+    { id: 1, score: 20, title: 'Explore fixtures' },
+    { id: 2, score: 95, title: 'Transit card design' },
+    { id: 3, score: 10, title: 'Check tests' },
+  ])
+  assert.equal(await generateSessionTitle('claude', id, launch('clear'), signal), 'Transit card design')
+  assert.equal(requests.length, 4)
+  const prompt = JSON.parse(requests[3]!.body).message.content[0].text
+  assert.match(prompt, /Score each request/)
+  assert.doesNotMatch(prompt, /not-for-model|private snippet/)
+  const messages: { role: string; text: string }[] = JSON.parse(prompt.split('Conversation:\n')[1])
+  assert.deepEqual(messages.filter(m => m.role === 'user'), [
+    { role: 'user', id: 1, text: 'Sensitive fixture text' },
+    { role: 'user', id: 2, text: 'Design transit cards\nUse the city palette token=[REDACTED]' },
+    { role: 'user', id: 3, text: 'Run tests again' },
+  ])
+  assert.ok(messages.some(m => m.role === 'assistant'))
+  assert.ok(messages.length <= MAX_MESSAGES && messages.reduce((n, m) => n + m.text.length, 0) <= MAX_CONTEXT)
+  responseText = '[{"id":1,"score":9'
+  assert.equal(await generateSessionTitle('claude', id, launch('clear'), signal), 'Design transit cards')
   await writeFile(join(project, id + '.jsonl'), jsonl(
     turn('old', null, 'user', 'Discarded request'),
     turn('gap', 'old', 'assistant', ' '.repeat(2 * 1024 * 1024)),

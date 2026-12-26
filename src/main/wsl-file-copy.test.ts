@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { readFileView } from './file-view.js'
-import { proveWslFile, validCopySize, verifyWslShare, WSL_COPY_LIMIT, wslCopyPath } from './wsl-file-copy.js'
+import { proveWslFile, validCopySize, verifiedWslPath, verifyWslShare, WSL_COPY_LIMIT, wslCopyPath, wslOpenable, wslRevealSize } from './wsl-file-copy.js'
 
 const target = { name: 'Test-24.04', guid: '11111111-2222-3333-4444-555555555555', root: '/home/project files' }
 const prefix = '\\\\wsl.localhost\\Test-24.04\\home\\project files\\'
@@ -26,6 +26,68 @@ test('WSL references have one fixed authority and must survive a Windows file UR
   const longest = 'a'.repeat(259 - prefix.length)
   assert.equal(wslCopyPath(target, longest), prefix + longest)
   assert.equal(wslCopyPath(target, longest + 'b'), null)
+})
+
+test('external viewing needs a Windows-compatible name and a matching supported type within 50 MiB', () => {
+  assert.ok(wslOpenable(target, '雪/README.md', 1, 'markdown'))
+  assert.ok(wslOpenable(target, '雪/message.EML', 12, 'eml'))
+  assert.ok(wslOpenable(target, 'report.pdf', WSL_COPY_LIMIT, 'pdf'))
+  assert.ok(!wslOpenable(target, 'report.pdf', WSL_COPY_LIMIT, 'text'))
+  assert.ok(!wslOpenable(target, 'report.pdf', WSL_COPY_LIMIT + 1, 'pdf'))
+  assert.ok(!wslOpenable(target, 'file.png', 3, 'text'))
+  assert.ok(!wslOpenable(target, 'file.txt', 3, 'other'))
+  for (const name of ['aux.txt', 'a:b.txt', 'note.txt ', 'x.ps1', 'x.js', 'x.cmd', 'x.sh', 'x.lnk', 'x.svg', 'x.xlsm',
+    'x.htm', 'x.exe', 'file', 'file.unknown']) {
+    assert.equal(wslOpenable(target, name, 3, 'text'), false, name)
+    assert.equal(wslOpenable(target, name, WSL_COPY_LIMIT, 'text'), false, name)
+  }
+})
+
+test('Reveal revalidates the selection, distro and size without opening or hashing a large file', async t => {
+  const size = WSL_COPY_LIMIT + 1
+  const events: string[] = []
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  let available = true
+  t.mock.method(fs, 'lstat', async (path: string) => {
+    events.push(path)
+    if (!available) throw new Error('Unavailable')
+    return { isFile: () => true, size }
+  })
+  const open = t.mock.method(fs, 'open', async () => { throw new Error('unexpected read') })
+  syncBuiltinESMExports()
+  const prove = async () => { events.push('linux'); return size }
+  const check = async () => { events.push('distro') }
+  const path = prefix + '大 file.bin'
+  assert.equal(await verifiedWslPath(target, '大 file.bin', 'reveal', prove, check, () => {}), path)
+  assert.deepEqual(events, ['linux', 'distro', path, 'distro', 'linux'])
+  assert.equal(open.mock.callCount(), 0)
+  await assert.rejects(verifiedWslPath(target, 'x.bin', 'reveal', async () => size - 1, check, () => {}), /Windows/)
+  let current = true
+  await assert.rejects(verifiedWslPath(target, 'x.bin', 'reveal', prove, async () => { current = false },
+    () => { if (!current) throw new Error('changed selection') }), /changed selection/)
+  available = false
+  await assert.rejects(verifiedWslPath(target, 'x.bin', 'reveal', prove, check, () => {}), /WSL share/)
+})
+
+test('Open checks both Linux proofs, supported type and Windows bytes before returning the verified path', async t => {
+  const root = await fs.mkdtemp(join(tmpdir(), 'wsl-open-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const file = join(root, 'file')
+  await fs.writeFile(file, 'abc')
+  const { lstat, open } = fs
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  t.mock.method(fs, 'lstat', async () => lstat(file))
+  t.mock.method(fs, 'open', async () => open(file, 'r'))
+  syncBuiltinESMExports()
+  const document = { ...proof, kind: 'text' as const }
+  const verify = (name: string, prove = async () => document) => verifiedWslPath(target, name, 'open', prove, async () => {}, () => {})
+  assert.equal(await verify('雪.txt'), prefix + '雪.txt')
+  await assert.rejects(verify('script.cmd'), /cannot be opened/)
+  await assert.rejects(verifiedWslPath(target, '雪.txt', 'open', async () => proof, async () => {}, () => {}), /cannot be opened/)
+  let count = 0
+  await assert.rejects(verify('雪.txt', async () => ++count === 1 ? document : { ...document, sha256: 'd'.repeat(64) }), /changed/)
+  await fs.writeFile(file, 'xyz')
+  await assert.rejects(verify('雪.txt'), /Windows/)
 })
 
 test('the Windows read verifies size, digest and share independently of worker-supplied data', async t => {
@@ -86,6 +148,8 @@ test('Linux proves only a held non-link file matching the displayed revision', {
   assert.ok(read.status === 'ok')
   const check = (name = 'report') => proveWslFile(root, name, read.revision)
   assert.deepEqual(await check(), proof)
+  assert.deepEqual(await proveWslFile(root, 'report', read.revision, true), { ...proof, kind: 'text' })
+  assert.equal(await wslRevealSize(root, 'report', read.revision), 3)
   await fs.symlink(file, file + '.link')
   await assert.rejects(check('report.link'), /changed/)
   await fs.rename(file, file + '.old')
@@ -94,4 +158,11 @@ test('Linux proves only a held non-link file matching the displayed revision', {
   await assert.rejects(check(), /changed/)
   await fs.truncate(file, WSL_COPY_LIMIT + 1)
   await assert.rejects(check(), /50 MiB/)
+  const large = await readFileView(root, 'report', null)
+  assert.ok(large.status === 'ok')
+  assert.equal(await wslRevealSize(root, 'report', large.revision), WSL_COPY_LIMIT + 1)
+  await fs.writeFile(join(root, 'fake.png'), '<html/>')
+  const image = await readFileView(root, 'fake.png', null)
+  assert.ok(image.status === 'ok')
+  assert.equal((await proveWslFile(root, 'fake.png', image.revision, true)).kind, 'other')
 })

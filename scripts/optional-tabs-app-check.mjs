@@ -34,6 +34,7 @@ if (!process.versions.electron) {
     execFileSync('git', ['add', 'a.txt'], { cwd: workspace, stdio: 'pipe' })
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     const p1 = createWorkspaceProfile(workspace), p2 = createWorkspaceProfile(directory)
+    p1.tabs = [{ title: p1.name, lastSessionId: null }]
     const sessionsOnly = process.argv.includes('--sessions-only')
     const sessionArchive = sessionsOnly ? { version: 1, summaries: {}, closed: [{
       id: randomUUID(), workspaceId: p2.id, workspaceName: p2.name, workspacePath: p2.path,
