@@ -9,7 +9,6 @@ For each request write a plain title in the user's language, one to three words,
 Return only a JSON array with one object per request, with numeric id, numeric score and string title. Use the exact request IDs.`
 
 const filler = /^(?:now|next|then|actually|instead|hi|hello|hey|thanks?|thank|please|kindly|could|can|would|will|you|i|i’d|i'd|want|need|like|to|me|my|help|us|we|our|let’s|let's|just|a|an|the|for|of|in|on|with|and|is|it|this|that|do|how|ok|okay|yes|no|continue|redacted)$/i
-const salutation = /^(?:thanks|thank you|looks good|sounds good|got it|great|okay|ok|谢谢|好的)\s*[,，]\s*/iu
 const preamble = /^(?:(?:now|please|let['’]s|(?:can|could|would) you)\s+)*go ahead\b[ ,]*/iu
 const unsafe = /[\/\\@=<>|\p{Zl}\p{Zp}\p{Cc}\p{Cf}\p{Cs}]|\[REDACTED\]|https?:|www\.|\d{7,}/iu
 
@@ -48,13 +47,19 @@ export function modelSessionTitle(raw: string, candidates: readonly string[] = [
   return winner ? plainTitle(winner.title) ?? localSessionTitle(candidates[winner.id - 1]!) : null
 }
 
+/** A greeting may introduce another acknowledgement or a request. Keep the
+ * original text for the ranker and the model when comparing whole turns. */
+export function withoutTitleGreeting(text: string): string {
+  return text.replace(/^(?:(?:thanks|thank you|looks good|sounds good|got it|great|okay|ok|谢谢|好的)\s*[,，]\s*)+/iu, '')
+}
+
 /** Input is a redacted user excerpt, never terminal output, tool results or the reply. */
 export function localSessionTitle(excerpt: string): string | null {
   const words: string[] = []
   // Keep greetings in the excerpt for ranking. For display, drop them and
   // take the first three content words, including short references. A later
   // reference can be a citation and must not displace an already named task.
-  const first = excerpt.split('\n', 1)[0]!.replace(salutation, '').replace(preamble, '')
+  const first = withoutTitleGreeting(excerpt.split('\n', 1)[0]!).replace(preamble, '')
   for (const token of first.split(/\s+/)) {
     const reference = /^#\d{1,6}[.,!?]?$/.test(token)
     if (unsafe.test(token) || (/^[$#-]/.test(token) && !reference)) continue

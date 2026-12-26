@@ -178,6 +178,13 @@ test('model excerpts keep the question or goal and its bounded, redacted context
     ['', 'please reserve seat 317.', ' Window side if possible.', 'reserve seat 317', 'Thanks, '],
     ['', 'now add CSV export to billing.', ' Run the tests.', 'add CSV export', 'Great, '],
     ['', '实现用户认证。', '不要修改数据库。', '实现用户认证', '好的，'],
+    ['Thanks, looks good. ', 'Add CSV export to billing.', '', 'Add CSV export'],
+    ['Thanks, that makes sense. ', 'Build a photo gallery.', '', 'Build photo gallery'],
+    ['Ok, please do the following:\n1. ', 'Export the calendar', '\n2. Check timestamps', 'Export calendar'],
+    ['Ok, sounds good. ', 'Implement the retry queue for uploads.', '', 'Implement retry queue'],
+    ['好的，谢谢。', '实现用户认证。', '', '实现用户认证'],
+    ['Okay, thanks, sounds good. ', 'Add a photo gallery.', '', 'Add photo gallery'],
+    ['', 'implement retry scheduling.', '', 'implement retry scheduling', 'Thanks, looks good, '],
     ['Please do the following:\n1. ', 'Rename accounts table', '\n2. Update docs', 'Rename accounts table'],
     ['Please do the following:\n1. ', 'C:\\Users\\dev\\' + 'dir\\'.repeat(35) + ' fix login', '\n2. ' + 'extra details '.repeat(20), 'fix login'],
     ['We have a React app with a slow dashboard. ', 'Please add caching to the API.', '', 'add caching API'],
@@ -403,6 +410,8 @@ test('Codex ranks active requests after deep rollback, duplicate events and past
     assert.deepEqual(context?.local.candidates, ['List available seats', task, thanks])
   }
   assert.equal(await title(prompt('List the options'), prompt('Great, add CSV export to billing.')), 'add CSV export')
+  assert.equal(await title(prompt('List the available formats'), prompt('Ok, sounds good. Implement the retry queue for uploads.'),
+    prompt('Check again')), 'Implement retry queue')
   assert.equal(await title(prompt('List available formats'), prompt('Thanks for the detailed summary. Now add CSV export to billing.'),
     prompt('Check again')), 'add CSV export')
   assert.equal(await title(prompt('Show me the features'), prompt('Great, add CSV export to billing. Run the tests.'),

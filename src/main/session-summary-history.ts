@@ -11,7 +11,7 @@ import { antigravitySteps, transcriptPath } from './session-transcript.js'
 import { visitSessionHistoryLines } from './session-history.js'
 import { SWITCH_CONTEXT_PREFIX, TRANSFER_END, TRANSFER_GAP, transferPreamble } from './session-transfer-format.js'
 import { messageOf, nestedCopilotRecord } from './session-transfer.js'
-import { localSessionTitle } from './session-title.js'
+import { localSessionTitle, withoutTitleGreeting } from './session-title.js'
 import { clearlyStrongerGoal, TitleCandidates } from './session-title-ranker.js'
 import { MAX_SESSION_SUMMARY } from './session-name.js'
 import type { CloseSummaryResult } from './session-close-summary.js'
@@ -118,7 +118,7 @@ function titleClauses(task: string): string[] {
 // A low score on its own does not make a sentence a preamble. Only compare
 // clauses when the user signals a new request. Keep lists and logs together.
 const heading = /^(?:(?:please )?(?:do )?(?:the following|these things)|tasks?|steps?|instructions?|context|background|(?:here is )?(?:my |the )?request)[:：.。]?$/iu
-const acknowledgement = /^(?:(?:thanks|thank you)(?: for [^,，:：;；.!?]+)?|looks good(?: to me)?|sounds good|got it|great|okay|ok|谢谢|好的)[.!。！]*$/iu
+const acknowledgement = /^(?:(?:thanks|thank you)(?: for [^,，:：;；.!?]+)?|(?:looks|sounds) good(?: to me)?|(?:that |this )?(?:makes sense|helps)|got it|great|okay|ok|谢谢|好的)[.!。！]*$/iu
 const requestLead = /^(?:(?:now|next|instead|actually|please|kindly|could you|can you|would you)\b|请|接下来|现在)/iu
 
 function requestExcerpt(clean: string): string {
@@ -129,12 +129,13 @@ function requestExcerpt(clean: string): string {
   for (const [i, clause] of clauses.entries()) {
     const text = cleanCloseSummary(clause.replace(item, ''))
     if (!localSessionTitle(text)) continue
-    if (opening && !heading.test(opening) && !acknowledgement.test(opening)) {
+    const previous = withoutTitleGreeting(opening)
+    if (previous && !heading.test(previous) && !acknowledgement.test(previous)) {
       if (item.test(clause) || !requestLead.test(text) || !clearlyStrongerGoal(text, opening)) break
     }
     start = i
     opening = text
-    if (item.test(clause) || /[?？]$/.test(text) || (/[:：]$/.test(text) && !heading.test(text))) break
+    if (item.test(clause) || /[?？]$/.test(text) || (/[:：]$/.test(text) && !heading.test(withoutTitleGreeting(text)))) break
   }
   if (!opening) return ''
   // Local extraction uses only the first line. Preserve the surrounding
