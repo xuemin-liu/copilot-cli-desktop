@@ -36,6 +36,10 @@ const preferences = [
   ['Order supplies', 'All good now'],
   ['Make a poster', 'Please run this one more time'],
   ['Please adjust the contrast', 'What do you think?'],
+  ['Improve page load speed', 'We have a large website.'],
+  ['Organize my photos', 'I have a new phone.'],
+  ['Schedule a meeting', 'Here is the background.'],
+  ['Restore contacts', 'We have duplicate contacts.'],
   ['修复支付失败', '列出所有选项'],
   ['添加夜间模式', '继续吧'],
   ['生成季度报告', '再检查一次'],
@@ -56,7 +60,7 @@ function features(text: string): Set<string> {
   if (count >= 2) words.add(':subject')
   if (count >= 3) words.add(':detail')
   if (/\d/u.test(title)) words.add(':number')
-  if (/[?？]$/.test(text)) words.add(':question')
+  if (/^[^\n]*[?？](?:\n|$)/.test(text)) words.add(':question')
   return words
 }
 
@@ -94,8 +98,8 @@ function score(text: string): number {
 const positive = 0.2
 const closeMargin = 0.3
 
-export function isLikelyTask(text: string): boolean {
-  return score(text) >= positive
+export function isLikelyIntroduction(text: string): boolean {
+  return !/[?？]$/.test(text) && score(text) <= 0
 }
 
 /** Keep the opening, strongest alternatives and last request in conversation

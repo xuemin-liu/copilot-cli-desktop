@@ -12,7 +12,7 @@ import { visitSessionHistoryLines } from './session-history.js'
 import { SWITCH_CONTEXT_PREFIX, TRANSFER_END, TRANSFER_GAP, transferPreamble } from './session-transfer-format.js'
 import { messageOf, nestedCopilotRecord } from './session-transfer.js'
 import { localSessionTitle } from './session-title.js'
-import { isLikelyTask, TitleCandidates } from './session-title-ranker.js'
+import { isLikelyIntroduction, TitleCandidates } from './session-title-ranker.js'
 import { MAX_SESSION_SUMMARY } from './session-name.js'
 import type { CloseSummaryResult } from './session-close-summary.js'
 
@@ -108,11 +108,38 @@ function* titleRequests(raw: string): Generator<string> {
 function titleClauses(task: string): string[] {
   // Split only bounded windows, even for a multi-megabyte paste with a
   // newline after every word. Avoid starting mid-token in the tail window.
-  const boundary = /(?<=[.!?;])\s+|(?<=[。！？；])|\r?\n+/u
+  const boundary = /(?<=[.!?;])(?<!^[ \t]*\d{1,4}\.)\s+|(?<=[。！？；])|\r?\n+/mu
   const window = 8192
   const clauses = task.length <= 2 * window ? task.split(boundary)
     : [...task.slice(0, window).split(boundary, 16), ...task.slice(-window).split(boundary).slice(1)]
   return clauses.length <= 32 ? clauses : [...clauses.slice(0, 16), ...clauses.slice(-16)]
+}
+
+// Keep context after the opening clause for the model. The line break
+// separates the local title source from supporting details, including any
+// references in a pasted log or a checklist.
+function requestExcerpt(clean: string): string {
+  const clauses = titleClauses(clean)
+  const item = /^\s*(?:[-*+•]|\d+[.)])\s+/u
+  let start = -1
+  let opening = ''
+  for (const [i, clause] of clauses.entries()) {
+    const text = cleanCloseSummary(clause.replace(item, ''))
+    if (!localSessionTitle(text)) continue
+    const listItem = item.test(clause)
+    if (opening && listItem && !/[:：]$/.test(opening)) break
+    // An actual question may score below a pasted error. Skip only a
+    // likely introduction, and stop at the first item after a heading.
+    const intro = !listItem && isLikelyIntroduction(text)
+    if (!opening || !intro) {
+      start = i
+      opening = text
+    }
+    if (!intro) break
+  }
+  if (!opening || opening.length >= MAX_SESSION_SUMMARY) return opening
+  const rest = cleanCloseSummary(clauses.slice(start + 1).join(' '))
+  return rest ? clip(opening + '\n' + rest, MAX_SESSION_SUMMARY) : opening
 }
 
 function titleExcerpt(raw: string): string {
@@ -123,17 +150,7 @@ function titleExcerpt(raw: string): string {
     if (task.startsWith(SWITCH_CONTEXT_PREFIX) || task.startsWith(MEETING_MARKER_PREFIX)
       || /^\[Request interrupted by user\b/i.test(task)) continue
     const clean = redactText(withoutCode(task)).replace(/\d{7,}/g, '[REDACTED]')
-    // Within one request, skip a conversational lead-in but stop at the
-    // first substantive clause. A checklist or pasted output is not a pivot.
-    let goal = ''
-    for (const clause of titleClauses(clean)) {
-      if (goal && /^\s*(?:[-*+•]|\d+[.)])(?:\s|$)/u.test(clause)) break
-      const text = cleanCloseSummary(clause)
-      if (!localSessionTitle(text)) continue
-      goal ||= text
-      if (isLikelyTask(text)) { goal = text; break }
-    }
-    choices.add(goal)
+    choices.add(requestExcerpt(clean))
   }
   // Do not keep a slice of a large record alive while following a branch.
   return Buffer.from(choices.request).toString()

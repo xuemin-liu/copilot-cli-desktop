@@ -48,7 +48,9 @@ export function modelSessionTitle(raw: string, candidates: readonly string[] = [
 /** Input is a redacted user excerpt, never terminal output, tool results or the reply. */
 export function localSessionTitle(excerpt: string): string | null {
   const words: string[] = []
-  for (const token of excerpt.split(/\s+/)) {
+  // Additional lines give the model context. IDs there can belong to
+  // examples or pasted output rather than the request itself.
+  for (const token of excerpt.split('\n', 1)[0]!.split(/\s+/)) {
     const reference = /^#\d{1,6}[.,!?]?$/.test(token)
     if (unsafe.test(token) || (/^[$#-]/.test(token) && !reference)) continue
     const word = token.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}+#]+$/gu, '')

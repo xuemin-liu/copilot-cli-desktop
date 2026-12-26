@@ -151,15 +151,34 @@ test('Copilot title context excludes nested messages and models', () => {
   assert.equal(context?.model, 'main-model')
 })
 
-test('a checklist or pasted log cannot replace the task that introduced it', () => {
-  for (const [goal, details] of [
-    ['Implement OAuth login for the admin portal.', '- Use PKCE\n- Add unit tests\n- Update docs'],
-    ['Build a dark theme for the settings window.', '1. Update the palette\n2. Write unit tests'],
-    ['The upload service crashes at startup, find out why.', 'TypeError: boom\nBuild failed with 3 errors'],
-    ['Import bookmarks', '- Publish release 327'],
+test('model excerpts keep the question or goal and its bounded, redacted context', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'claude-request-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const project = join(home, 'projects', 'workspace')
+  await mkdir(project, { recursive: true })
+  const env = { CLAUDE_CONFIG_DIR: home }
+  const signal = AbortSignal.timeout(5000)
+  const launch = { command: 'unused', prefixArgs: [], cwd: home, version: null, env }
+  for (const [intro, goal, details, title] of [
+    ['', 'Implement OAuth login for the admin portal.', '\n- Use PKCE\n- Add tests', 'Implement OAuth login'],
+    ['', 'Build a dark theme for the settings window.', '\n1. Update the palette\n2. Write unit tests', 'Build dark theme'],
+    ['', 'The upload service crashes at startup, find out why.', '\nTypeError: boom\nBuild failed with 3 errors', 'upload service crashes'],
+    ['', 'Import bookmarks', '\n- Publish release #327', 'Import bookmarks'],
+    ['', 'Why does the checkout page time out?', '\nError: request aborted\nBuild failed with 3 errors', 'Why does checkout'],
+    ['Please do the following:\n1. ', 'Rename accounts table', '\n2. Update docs', 'Rename accounts table'],
+    ['We have a React app with a slow dashboard. ', 'Please add caching to the API.', '', 'add caching API'],
+    ['', 'Fix navigation', '\nSee ticket #733 token=not-for-model\n' + 'detail '.repeat(100), 'Fix navigation'],
   ] as const) {
-    const log = jsonl({ type: 'user', sessionId: id, message: { role: 'user', content: goal + '\n' + details } })
-    assert.deepEqual(extractCloseSummaryContext('claude', '', log, id, true)?.messages, [{ role: 'user', text: goal }])
+    const content = intro + goal + details
+    const log = jsonl({ type: 'user', sessionId: id, message: { role: 'user', content } })
+    await writeFile(join(project, id + '.jsonl'), log)
+    const context = await readTitleContext('claude', id, env, signal)
+    const excerpt = context?.local.candidates?.[0]
+    assert.ok(excerpt && excerpt.length <= 280)
+    assert.equal(excerpt.split('\n')[0], goal)
+    assert.doesNotMatch(excerpt, /not-for-model/)
+    if (details) assert.ok(excerpt.includes(cleanCloseSummary(details).slice(0, 20)))
+    assert.equal(await generateSessionTitle('claude', id, launch, signal), title)
   }
 })
 
@@ -1095,7 +1114,7 @@ test('Claude sends a conversation only to the selected model after verifying its
 
   const chat = [
     turn('root', null, 'user', 'Sensitive fixture text'),
-    turn('goal', 'root', 'user', 'Design transit cards token=not-for-model\n~~~\nprivate snippet\n~~~'),
+    turn('goal', 'root', 'user', 'Design transit cards\nUse the city palette token=not-for-model\n~~~\nprivate snippet\n~~~'),
     turn('gap', 'goal', 'assistant', ' '.repeat(2_200_000)),
     turn('followup', 'gap', 'user', 'Run tests again'),
     ...Array.from({ length: 20 }, (_, i) => turn(String(i), i ? String(i - 1) : 'followup', 'assistant', 'Progress '.repeat(400))),
@@ -1114,7 +1133,7 @@ test('Claude sends a conversation only to the selected model after verifying its
   const messages: { role: string; text: string }[] = JSON.parse(prompt.split('Conversation:\n')[1])
   assert.deepEqual(messages.filter(m => m.role === 'user'), [
     { role: 'user', id: 1, text: 'Sensitive fixture text' },
-    { role: 'user', id: 2, text: 'Design transit cards token=[REDACTED]' },
+    { role: 'user', id: 2, text: 'Design transit cards\nUse the city palette token=[REDACTED]' },
     { role: 'user', id: 3, text: 'Run tests again' },
   ])
   assert.ok(messages.some(m => m.role === 'assistant'))
