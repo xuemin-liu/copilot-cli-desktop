@@ -5,7 +5,7 @@ import { promisify } from 'node:util'
 import { withShutdownDeadline } from './shutdown-deadline.js'
 
 export const terminalUpdateBlocked = process.platform === 'win32'
-  ? 'Desktop can only stop local PowerShell terminals during an update. Close WSL and SSH terminals and wait for terminal connections to finish.'
+  ? 'Desktop could not verify every terminal. Finish jobs, save input and close unverified terminals when safe, or wait for terminal connections to finish.'
   : 'Desktop could not verify that every terminal is idle. Finish commands and background jobs, save input and close any unverified terminals before updating.'
 export const terminalCleanupPending = 'Desktop is still waiting for terminals to finish closing. If this persists, restart Desktop before trying the update again.'
 
@@ -105,23 +105,28 @@ export async function shellIdentity(pid: number | undefined): Promise<ShellIdent
 
 /** One complete numeric process listing for the whole batch. Include stopped,
  * disowned and reparented jobs even if the shell still owns the foreground. */
-export function idleShells(snapshot: string, shells: ShellIdentity[]): boolean {
+export function parseShellProcesses(snapshot: string): ((pid: number, parent: number) => boolean) | undefined {
   const rows = new Map<number, { parent: number; group: number; session: number; foreground: number; tty: string; state: string }>()
   for (const line of snapshot.trimEnd().split('\n')) {
     const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(-?\d+)\s+(\S+)\s+([A-Zt])$/.exec(line)
-    if (!match || rows.has(Number(match[1]))) return false
+    if (!match || rows.has(Number(match[1]))) return
     rows.set(Number(match[1]), { parent: Number(match[2]), group: Number(match[3]), session: Number(match[4]),
       foreground: Number(match[5]), tty: match[6]!, state: match[7]! })
   }
-  return shells.every(({ pid }) => {
+  return (pid, parent) => {
     const shell = rows.get(pid)
-    if (!shell || shell.parent !== process.pid || shell.group !== pid || shell.session !== pid || shell.foreground !== pid
+    if (!shell || shell.parent !== parent || shell.group !== pid || shell.session !== pid || shell.foreground !== pid
       || shell.state !== 'S' || !/^pts\/\d+$/.test(shell.tty)) return false
     for (const [other, row] of rows) {
       if (other !== pid && (row.parent === pid || row.session === pid || row.group === pid || row.tty === shell.tty)) return false
     }
     return true
-  })
+  }
+}
+
+export function idleShells(snapshot: string, shells: ShellIdentity[]): boolean {
+  const idle = parseShellProcesses(snapshot)
+  return !!idle && shells.every(({ pid }) => idle(pid, process.pid))
 }
 
 export async function verifyShells(shells: ShellIdentity[]): Promise<void> {

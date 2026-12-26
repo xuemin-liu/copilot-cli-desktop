@@ -957,16 +957,16 @@ maintenance to finish before updating.
 the review before installing an update. An idle review monitor can stay enabled.
 See [WSL review limits and recovery](docs/workflow-followups.md#wsl-review-limits-and-recovery).
 
-On Windows, choose **Stop terminals and update** to close local PowerShell terminals
-across all workspaces, including hidden tabs and split panes. Desktop cannot tell if
-PowerShell is idle. Commands may be interrupted and programs you started may keep
-running. Save input and finish jobs first. New terminal input cancels the attempt.
+Before updating, review the list of affected terminal panes across all workspaces,
+including hidden tabs and splits. **Cancel** leaves them running. Save input and
+finish jobs first. Desktop cannot tell whether Windows PowerShell is idle.
+**Stop terminals and update** may interrupt commands, and detached programs may keep running.
 
-On Linux, Desktop can offer to close idle local Bash terminals. It checks for an
-empty prompt and no running or stopped jobs, then checks again after you agree.
-Close unverified Bash terminals, other shells, WSL and SSH yourself when safe.
-Saved terminal tabs can reconnect, but split layouts, shell state and unsaved
-command history are lost when the shells close.
+For Bash on Linux or WSL, Desktop checks for an empty prompt and no running or
+stopped jobs before asking and again after you agree. New input cancels the attempt.
+If any pane is busy or cannot be verified, finish the work or close it manually when safe.
+SSH connections also need manual closure. Saved tabs return disconnected.
+**Connect** starts a fresh shell. See [terminal shutdown and recovery](docs/workspace-terminals.md#updates-and-recovery).
 
 - **Windows and AppImage** users can choose **Restart to update**.
 - **Debian and Ubuntu** users can choose **Open installer and quit**. Desktop saves a
@@ -1168,8 +1168,9 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   tracked by Desktop, excluding sessions closed before this feature or started outside Desktop. You can add and
   edit summaries in Sessions. Automatic close summaries and session export are unavailable for WSL.
 - **[Chat and meetings](#joining-meetings-from-wsl)** are available in shell-enabled sessions.
-- **WSL terminal** opens your interactive Linux shell in the workspace. A Windows project can still open a standalone
-  WSL terminal. That leaves the Windows project’s sessions and Git panel on Windows.
+- **WSL terminal** is the default shell in the Linux workspace or linked worktree. Choose **Windows PowerShell**
+  for host commands. The launcher shows the Windows home folder where it starts. Your agent and Git panel stay
+  in Linux, and the agent cannot control that Windows pane. A Windows project can still open a standalone WSL terminal.
 - **Workspace Folder** and file links open files within this folder. Linux names are case-sensitive. Previews are
   limited to 2 MiB. **Copy file** works independently of preview for Windows-compatible files up to 50 MiB.
   Use **Reload** to see changes. Links outside the workspace, symlinks, embedded file assets,

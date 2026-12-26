@@ -1,5 +1,6 @@
 import type { WslLocation } from './wsl-location.js'
-import { wslEnvironment, wslLaunch } from './wsl-process.js'
+import { terminalDistribution, wslEnvironment, wslLaunch } from './wsl-process.js'
+import { WslBashPrompt, verifyWslShells, wslPromptEnvironment } from './wsl-terminal-update.js'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
@@ -11,16 +12,22 @@ import type { TerminalConfig, TerminalKind } from './tool-tabs.js'
 
 export interface TerminalSnapshot {
   id: string; generation: string; status: 'starting' | 'running' | 'exited' | 'error'; output: string; cursor: number; start: number
-  pid?: number; exitCode?: number; error?: string; splitId?: string
+  pid?: number; exitCode?: number; error?: string; splitId?: string; distro?: string; splitDistro?: string
 }
 export interface TerminalViewHandoff { id: string; generation: string; cursor: number; content: string }
 interface Runtime {
   profileId: string; state: TerminalSnapshot; pty?: PtyLike; closed: boolean; abort: AbortController
   kind: TerminalKind; inputRevision: number; hostFolder: string | null
-  prompt?: BashPrompt; identity?: ShellIdentity; exited?: Promise<void>
+  prompt?: BashPrompt | WslBashPrompt; identity?: ShellIdentity; exited?: Promise<void>
   pendingSize?: [number, number]
 }
 const MAX_OUTPUT = 512 * 1024
+
+/** A Windows shell in a Linux workspace gets host tools, but no Desktop helper or instruction directory. */
+export function windowsShellEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(source).filter(([key]) =>
+    !/^(?:COPILOT_DESKTOP_|COPILOT_CUSTOM_INSTRUCTIONS_DIRS$|WSLENV$)/i.test(key)))
+}
 
 export function terminalLaunch(kind: TerminalKind, config: TerminalConfig = {}, cwd = homedir(), platform = process.platform): { file: string; args: string[]; cwd: string; config: TerminalConfig } {
   if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Invalid terminal settings')
@@ -68,7 +75,7 @@ export class ToolTerminals {
     output(profileId: string, id: string, data: string): void
     streamed?(profileId: string, state: TerminalSnapshot): void
     closed(profileId: string, id: string, unexpected: boolean): void
-  }) {}
+  }, private readonly wsl = { resolve: terminalDistribution, verify: verifyWslShells }) {}
   private active() {
     return [...this.runtimes.values()].filter(({ state, pty }) => state.status === 'starting' || state.status === 'running' || (state.status === 'error' && pty))
   }
@@ -79,37 +86,64 @@ export class ToolTerminals {
   hasActive(): boolean {
     return this.active().length > 0
   }
+  distro(profileId: string, id: string): string | undefined {
+    const runtime = this.runtimes.get(id)
+    return runtime?.profileId === profileId ? runtime.state.distro : undefined
+  }
 
   /** Consent covers these exact PTYs, including detached and split terminals. */
-  updateTargets() {
-    const mode = process.platform === 'win32' ? 'powershell' : 'bash'
+  updateTargets(describe?: (profileId: string, id: string) => string, pending: readonly string[] = []) {
     const identities: ShellIdentity[] = []
+    const wsl = new Map<WslBashPrompt, string>()
+    const blockers = [...pending]
+    const blocked = (reasons: string[]) => new Error([terminalUpdateBlocked, ...reasons].join('\n'))
     const targets = this.active().map(({ profileId, state, kind, inputRevision, prompt, identity, exited }) => {
-      if (kind !== 'local' || state.status !== 'running' || !exited || !state.pid) throw new Error(terminalUpdateBlocked)
-      const target = { profileId, id: state.id, generation: state.generation, pid: state.pid, exited }
+      const label = describe?.(profileId, state.id) ?? state.id
+      const block = (reason: string) => { blockers.push(`${label} — ${reason}`) }
+      if (state.status !== 'running' || !exited || !state.pid) return block('Connection or process could not be verified')
+      const target = { profileId, id: state.id, generation: state.generation, pid: state.pid, exited, label }
+      if (kind === 'ssh') return block('Close the SSH connection manually')
+      if (kind === 'wsl') {
+        if (!(prompt instanceof WslBashPrompt) || !prompt.idle) return block('Could not verify an empty WSL Bash prompt')
+        wsl.set(prompt, label)
+        return { ...target, mode: 'wsl' as const, revision: prompt.revision }
+      }
       // Windows local tabs always launch PowerShell. Consent is to stop the
       // shell, even during output, but never after new input from any source.
-      if (mode === 'powershell') return { ...target, revision: inputRevision }
-      if (!prompt?.idle || !identity || identity.pid !== state.pid) throw new Error(terminalUpdateBlocked)
+      if (process.platform === 'win32') return { ...target, mode: 'powershell' as const, revision: inputRevision }
+      if (!prompt?.idle || !identity || identity.pid !== state.pid) return block('Could not verify an empty Bash prompt')
       identities.push(identity)
-      return { ...target, revision: prompt.revision, identity }
-    })
+      return { ...target, mode: 'bash' as const, revision: prompt.revision, identity }
+    }).filter(target => target !== undefined)
+    if (blockers.length) throw blocked(blockers)
+    const mode = wsl.size ? (wsl.size === targets.length ? 'wsl' : 'mixed')
+      : process.platform === 'win32' ? 'powershell' : 'bash'
     const check = (): void => {
       const live = this.active()
       if (live.length !== targets.length || live.some(({ state, inputRevision, prompt, identity }, index) => {
         const target = targets[index]!
         if (state.status !== 'running' || state.id !== target.id || state.generation !== target.generation || state.pid !== target.pid) return true
-        if (!('identity' in target)) return inputRevision !== target.revision
-        return identity !== target.identity || !prompt?.idle || prompt.revision !== target.revision
+        if (target.mode === 'powershell') return inputRevision !== target.revision
+        return (target.mode === 'bash' && identity !== target.identity) || !prompt?.idle || prompt.revision !== target.revision
       })) throw new Error('Terminal activity changed. Review your terminals and try the update again.')
     }
-    return { mode, targets, check, verify: () => verifyShells(identities) } as const
+    const verify = async (): Promise<void> => {
+      if (identities.length) await verifyShells(identities)
+      if (!wsl.size) return
+      const failed = await this.wsl.verify([...wsl.keys()])
+      if (failed.size) throw blocked([...failed].map(([prompt, reason]) => `${wsl.get(prompt)} — ${reason}`))
+    }
+    return { mode, targets, check, verify } as const
   }
 
-  async start(profileId: string, id: string, kind: TerminalKind, config: TerminalConfig, cwd: string | null, env: NodeJS.ProcessEnv, target?: WslLocation): Promise<TerminalSnapshot> {
+  async start(profileId: string, id: string, kind: TerminalKind, config: TerminalConfig, cwd: string | null, env: NodeJS.ProcessEnv, target?: WslLocation, windowsShell = false): Promise<TerminalSnapshot> {
     if (this.runtimes.has(id)) return this.read(profileId, id)
     if (this.runtimes.size >= 32) throw new Error('Close a terminal tab before opening more (32 maximum)')
-    if (target && kind === 'local') throw new Error('Open a Linux shell in this WSL workspace.')
+    if (target && kind === 'local') {
+      if (!windowsShell || process.platform !== 'win32') throw new Error('Open a Linux shell in this WSL workspace.')
+      cwd = homedir()
+      env = windowsShellEnvironment()
+    }
     const launch = target && kind === 'wsl' ? wslLaunch(target, 'shell') : terminalLaunch(kind, config, cwd ?? homedir())
     if ('env' in launch) env = launch.env
     // Native OpenSSH still runs on Windows in a WSL project. Supply system and profile paths
@@ -126,11 +160,23 @@ export class ToolTerminals {
         await closing
         if (runtime.closed) throw new Error('Terminal closed during startup')
       }
-      const prompt = kind === 'local' && BashPrompt.forLaunch(launch.file, env)
-      if (prompt) {
-        runtime.prompt = prompt
-        env = { ...env, PROMPT_COMMAND: prompt.command }
+      if (kind === 'wsl') {
+        // An unresolvable registration doesn't prevent an ordinary standalone
+        // launch. It does prevent us from probing or closing it for an update.
+        const distro = target ?? await this.wsl.resolve(config.distro).catch(() => undefined)
+        if (runtime.closed) throw new Error('Terminal closed during startup')
+        if (distro) {
+          runtime.state.distro = distro.name
+          if (!target && !config.distro) launch.args.unshift('--distribution', distro.name)
+          const prompt = new WslBashPrompt(distro)
+          const environment = wslPromptEnvironment(env, prompt)
+          if (environment) { runtime.prompt = prompt; env = environment }
+        }
+      } else if (kind === 'local') {
+        const prompt = BashPrompt.forLaunch(launch.file, env)
+        if (prompt) { runtime.prompt = prompt; env = { ...env, PROMPT_COMMAND: prompt.command } }
       }
+      const prompt = runtime.prompt
       const pty = kind === 'ssh' && config.transport === 'managed'
         ? await this.hooks!.managed(profileId, id, config, runtime.abort.signal)
         : await spawnMyTerminal(this.spawn, launch.file, launch.args, { cwd: launch.cwd, env, cols: 80, rows: 24, signal: runtime.abort.signal })
@@ -138,7 +184,7 @@ export class ToolTerminals {
       runtime.pty = pty; runtime.state.status = 'running'
       if (runtime.pendingSize) pty.resize(...runtime.pendingSize)
       if (pty.pid !== undefined) runtime.state.pid = pty.pid
-      if (prompt) void shellIdentity(pty.pid).then(identity => { if (identity) runtime.identity = identity })
+      if (prompt instanceof BashPrompt) void shellIdentity(pty.pid).then(identity => { if (identity) runtime.identity = identity })
       let confirmExit!: () => void
       runtime.exited = new Promise<void>(resolve => { confirmExit = resolve })
       this.hooks?.started(profileId, id)
@@ -182,8 +228,12 @@ export class ToolTerminals {
     const runtime = this.get(profileId, id)
     if (typeof text !== 'string' || text.length > 65536) throw new Error('Input must be at most 64 KiB')
     if (runtime.state.status !== 'running' || !runtime.pty) throw new Error('Terminal is not running')
-    runtime.inputRevision++
-    runtime.prompt?.input(text)
+    // ConPTY requests xterm focus reports. Opening Settings sends a blur,
+    // not an edit. Any other data, even a report plus one byte, vetoes consent.
+    if (process.platform !== 'win32' || (text !== '\x1b[I' && text !== '\x1b[O')) {
+      runtime.inputRevision++
+      runtime.prompt?.input(text)
+    }
     runtime.pty.write(text)
   }
   resize(profileId: string, id: string, cols: number, rows: number, layoutResize = false): void {

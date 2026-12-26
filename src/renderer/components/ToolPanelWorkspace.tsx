@@ -34,6 +34,19 @@ export const TOOL_TYPES: readonly { kind: Exclude<ToolTabKind, 'new' | 'file'>; 
   ...(isWindows ? [{ kind: 'wsl' as const, icon: Container, label: 'WSL terminal', description: 'Open a Linux shell in Windows Subsystem for Linux' }] : []),
   { kind: 'ssh', icon: Server, label: 'SSH', description: 'Saved connections, SFTP and tunnels, or OpenSSH' },
 ]
+
+function workspaceToolTypes(wsl: string | undefined, windowsHome: string | undefined): typeof TOOL_TYPES {
+  if (!wsl) return TOOL_TYPES
+  return TOOL_TYPES.flatMap(type => {
+    if (type.kind === 'local') return []
+    if (type.kind === 'git') return [{ ...type, description: 'Linux changes, commits, sync and branches' }]
+    if (type.kind !== 'wsl') return [type]
+    const choices = [{ ...type, description: `Default shell in ${wsl} · Uses the Linux workspace or worktree` }]
+    if (windowsHome) choices.push({ kind: 'local', icon: SquareTerminal, label: 'Windows PowerShell',
+      description: `Starts in ${windowsHome}. The Linux folder stays in WSL. Broadcast goes only to Windows shells.` })
+    return choices
+  })
+}
 interface Props {
   children: ReactNode
   desktop: DesktopState
@@ -289,7 +302,7 @@ function ProjectToolsContent({ project, desktop, tools, chatActive, visibleMain,
   }
   return <div className="project-tools-content" hidden={!shown}>
     {project.tabs.filter(tab => tab.kind === 'new').map(tab => <ToolLauncher key={tab.id} documentPanel={Boolean(project.documentPanel)} tabId={tab.id}
-      profileId={project.profileId} folder={profile?.path ?? undefined} wsl={profile?.wsl?.name} general={Boolean(profile?.general)} recent={tools.recent ?? []}
+      profileId={project.profileId} folder={profile?.path ?? undefined} wsl={profile?.wsl?.name} windowsHome={tools.windowsHome} general={Boolean(profile?.general)} recent={tools.recent ?? []}
       shown={shown && selected?.id === tab.id} action={action} />)}
     {shown && selected?.kind === 'browser' && (!selected.resource || project.documentPanel) && <button type="button" onClick={() => action({ type: 'select', id: selected.id })}>Open browser page</button>}
     {project.tabs.filter(tab => tab.kind === 'browser' && tab.resource && !project.documentPanel).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-browser-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
@@ -338,8 +351,9 @@ function ProjectToolsContent({ project, desktop, tools, chatActive, visibleMain,
   </div>
 }
 
-function ToolLauncher({ documentPanel, tabId, profileId, folder, wsl, general, recent, shown, action }: {
-  documentPanel: boolean; tabId: string; profileId: string; folder: string | undefined; wsl: string | undefined; general: boolean; recent: string[]; shown: boolean; action(value: ToolsAction): void
+function ToolLauncher({ documentPanel, tabId, profileId, folder, wsl, windowsHome, general, recent, shown, action }: {
+  documentPanel: boolean; tabId: string; profileId: string; folder: string | undefined; wsl: string | undefined; windowsHome: string | undefined
+  general: boolean; recent: string[]; shown: boolean; action(value: ToolsAction): void
 }): JSX.Element | null {
   const terminalProject = useMemo(() => projectTerminal(profileId), [profileId])
   const [distros, setDistros] = useState<string[]>([])
@@ -366,16 +380,17 @@ function ToolLauncher({ documentPanel, tabId, profileId, folder, wsl, general, r
       <input type="checkbox" checked={globalBrowser} onChange={event => setGlobalBrowser(event.target.checked)} />
       Available in all workspaces
     </label>}
-    <div className="tool-launcher-types">{TOOL_TYPES.filter(type => (!wsl || type.kind !== 'local') && (!documentPanel || type.kind !== 'sessions')).map(type => <button type="button" key={type.kind}
+    <div className="tool-launcher-types">{workspaceToolTypes(wsl, windowsHome).filter(type => !documentPanel || type.kind !== 'sessions').map(type => <button type="button" key={type.kind}
       disabled={(type.kind === 'git' && general) || (type.kind === 'folder' && !hasLocalFolder)}
       title={type.kind === 'git' && general ? 'Git requires a project folder' : type.kind === 'folder' && !hasLocalFolder ? 'Workspace Folder requires a local workspace folder' : type.description}
       onClick={() => {
         if (type.kind === 'ssh' || (type.kind === 'wsl' && !wsl)) setConnection(type.kind)
+        else if (type.kind === 'local' && wsl) action({ type: 'add', kind: 'local', replaceId: tabId, windowsShell: true })
         else action({ type: 'add', kind: type.kind, replaceId: tabId, ...(type.kind === 'browser' ? browserScope : {}) })
       }}>
         <type.icon size={16} strokeWidth={1.5} aria-hidden="true" focusable="false" />
         <strong>{type.label}</strong>
-          <span>{wsl && type.kind === 'wsl' ? 'Open a shell here in ' + wsl : wsl && type.kind === 'git' ? 'Linux changes, commits, sync and branches' : type.description}</span>
+        <span>{type.description}</span>
       </button>)}</div>
     {connection === 'ssh' && <MyTerminalConnections profileId={profileId} connect={terminal => action({ type: 'add', kind: 'ssh', replaceId: tabId, terminal })} />}
     {connection && <form className="tool-connection-form" aria-label={connection === 'ssh' ? 'SSH connection' : 'WSL connection'} onSubmit={event => {
