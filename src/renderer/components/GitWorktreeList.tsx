@@ -22,6 +22,7 @@ export interface GitWorktreeListProps {
   /** A write is running: nothing can be removed. */
   locked?: boolean
   onRemove?(worktree: GitWorktreeView): void
+  onRefresh?(): void
   onRecover?(request: string, ids: string[]): void
   onCheckGithub?(path: string): void
 }
@@ -40,6 +41,14 @@ function WorktreePullLink({ pull }: { pull: GitWorktreePull }): JSX.Element {
   </>
 }
 
+const linuxOrigins = { desktop: 'Created by Desktop', existing: 'Existing checkout', interrupted: 'Interrupted creation', unverified: 'Unverified checkout' }
+
+function users(worktree: GitWorktreeView, sessions: readonly WorktreeSession[]): string[] {
+  if (!worktree.linux) return sessions.filter(session => samePath(session.path, worktree.path)).map(session => session.title)
+  // The host includes other workspaces and saved tabs. This panel can also see new sessions since the last refresh.
+  return [...new Set([...worktree.linux.sessions, ...sessions.filter(session => session.path === worktree.path).map(session => session.title)])]
+}
+
 /** What is notable about a worktree, in the order a reader needs it. */
 export function worktreeFlags(worktree: GitWorktreeView, sessions: readonly WorktreeSession[]): string[] {
   const flags: string[] = []
@@ -48,7 +57,8 @@ export function worktreeFlags(worktree: GitWorktreeView, sessions: readonly Work
   if (worktree.detached) flags.push('detached')
   if (worktree.locked !== null) flags.push(worktree.locked === 'locked' ? 'locked' : `locked: ${worktree.locked}`)
   if (worktree.prunable !== null) flags.push(worktree.prunable === 'prunable' ? 'prunable' : `prunable: ${worktree.prunable}`)
-  const using = sessions.filter(session => samePath(session.path, worktree.path)).map(session => session.title)
+  if (worktree.linux) flags.push(worktree.linux.distribution, linuxOrigins[worktree.linux.origin])
+  const using = users(worktree, sessions)
   if (using.length > 0) flags.push(`used by ${using.join(', ')}`)
   return flags
 }
@@ -59,6 +69,13 @@ export function removeBlocker(worktree: GitWorktreeView, sessions: readonly Work
   if (worktree.current) return 'This is the worktree shown in the panel. Choose its repository first.'
   if (worktree.bare) return 'This worktree is bare.'
   if (worktree.locked !== null) return 'It is locked.'
+  if (worktree.linux) {
+    if (worktree.linux.blocked) return worktree.linux.blocked
+    if (worktree.linux.origin !== 'desktop' || !worktree.head || !worktree.branch || worktree.prunable !== null || worktree.detached) {
+      return 'Desktop could not verify this Linux checkout.'
+    }
+    return users(worktree, sessions).length ? 'A session uses this checkout.' : null
+  }
   if (worktree.prunable !== null) return 'Git already considers it prunable; run git worktree prune from a terminal.'
   if (worktree.eligibility?.kind === 'blocked' || worktree.eligibility?.kind === 'unverified') return worktree.eligibility.reason
   if (!worktree.eligibility) {
@@ -66,7 +83,7 @@ export function removeBlocker(worktree: GitWorktreeView, sessions: readonly Work
     if (!worktree.merged) return 'Its branch is not merged into the default branch.'
   }
   if (!worktree.head) return 'Its checkout tip could not be verified.'
-  const using = sessions.filter(session => samePath(session.path, worktree.path)).map(session => session.title)
+  const using = users(worktree, sessions)
   if (using.length > 0) return `It is used by ${using.join(', ')}.`
   return null
 }
@@ -146,14 +163,13 @@ interface Inspection {
 }
 
 function canInspect(row: GitWorktreeView, sessions: readonly WorktreeSession[]): boolean {
-  return !row.main && !row.current && !row.bare && row.locked === null && row.prunable === null && !!row.head
+  return !row.linux && !row.main && !row.current && !row.bare && row.locked === null && row.prunable === null && !!row.head
     && !sessions.some(session => samePath(session.path, row.path))
 }
 
 const rowKey = (row: GitWorktreeView): string => JSON.stringify([row.path, row.head, row.branch])
 
-/** The repository's worktrees: where each is, what it has checked out, which session uses it, and Remove for a merged, unused one. */
-export function GitWorktreeList({ worktrees, error, storage, feedback, sessions, locked = false, onRemove, onRecover, onCheckGithub }: GitWorktreeListProps): JSX.Element {
+export function GitWorktreeList({ worktrees, error, storage, feedback, sessions, locked = false, onRemove, onRefresh, onRecover, onCheckGithub }: GitWorktreeListProps): JSX.Element {
   const { reportError, readSucceeded } = useContext(GitRequestContext)
   const [inspection, setInspection] = useState<Inspection | null>(null)
   const pending = useRef<{ request: string; cancel: () => void } | null>(null)
@@ -190,23 +206,27 @@ export function GitWorktreeList({ worktrees, error, storage, feedback, sessions,
         (cause: unknown) => finish(() => reportError(cause) ? null : { ...current, error: errorMessage(cause) }))
   }
   const busy = !!inspection && !inspection.report && !inspection.error
+  const linked = worktrees?.some(row => !row.main)
   return (
     <section className="git-worktrees" aria-label="Worktrees">
-      <h3 className="git-section-title">Worktrees</h3>
+      <h3 className="git-section-title">Worktrees{onRefresh && <button type="button" className="git-worktree-pr" disabled={locked} onClick={onRefresh}>Check again</button>}</h3>
       {feedback}
       {error && <p className="git-message git-message-error" role="alert">{error}</p>}
       {worktrees === null && !error && <p className="git-message" role="status">Loading worktrees…</p>}
-      {worktrees !== null && worktrees.length <= 1 && <p className="git-note" role="status">No linked worktrees. A session started with the worktree launch option gets one.</p>}
-      {worktrees !== null && worktrees.length > 1 && (
+      {worktrees !== null && !linked && <p className="git-note" role="status">No linked worktrees. A session started with the worktree launch option gets one.</p>}
+      {worktrees !== null && linked && (
         <ul className="git-worktree-list">
           {worktrees.map(worktree => (
-            <li key={worktree.path} className={worktree.current ? 'git-worktree-row git-worktree-current' : 'git-worktree-row'}>
+            <li key={worktree.path} data-wsl={worktree.linux ? true : undefined} className={worktree.current ? 'git-worktree-row git-worktree-current' : 'git-worktree-row'}>
               <span className="git-worktree-branch" title={worktree.branch ?? (worktree.detached ? 'detached HEAD' : '')}>
                 {formatReviewText(worktree.branch ?? (worktree.detached ? `detached at ${worktree.head?.slice(0, 7) ?? '?'}` : '(no branch)'))}
               </span>
               {worktree.current && <span className="git-branch-badge">shown</span>}
               <span className="git-worktree-path" title={worktree.path}>{formatReviewText(worktree.path)}</span>
               {worktreeFlags(worktree, sessions).length > 0 && <span className="git-worktree-flags">{worktreeFlags(worktree, sessions).map(formatReviewText).join(' · ')}</span>}
+              {worktree.linux && !worktree.main && <span className="git-worktree-eligibility">
+                <bdi>{formatReviewText(worktree.linux.recovery ?? removeBlocker(worktree, sessions) ?? 'Check for changes and unique commits before removal. The branch will be kept.')}</bdi>
+              </span>}
               {!worktree.main && worktree.eligibility && <span className="git-worktree-eligibility">
                 {formatReviewText(worktree.eligibility.reason)}
                 {'pull' in worktree.eligibility && worktree.eligibility.pull && <WorktreePullLink pull={worktree.eligibility.pull} />}
@@ -229,13 +249,14 @@ export function GitWorktreeList({ worktrees, error, storage, feedback, sessions,
                     } } : {})} />}
                 </>}
               </div>}
-              {onRemove && !worktree.main && (() => {
+              {onRemove && (!worktree.linux || worktree.linux.origin === 'desktop') && !worktree.main && (() => {
                 const blocker = removeBlocker(worktree, sessions)
-                return <button type="button" className="git-worktree-remove" disabled={locked || blocker !== null} aria-label={`Remove worktree ${worktree.branch ?? worktree.path}`}
-                  title={blocker ?? (worktree.eligibility?.kind === 'github'
+                const label = worktree.linux ? 'Preview cleanup' : 'Remove worktree'
+                return <button type="button" className="git-worktree-remove" disabled={locked || !!error || blocker !== null} aria-label={`${label} ${worktree.branch ?? worktree.path}`}
+                  title={blocker ?? (worktree.linux || worktree.eligibility?.kind === 'github'
                     ? 'Remove the clean worktree after confirmation. Its branch and saved session history are kept.'
                     : 'Delete this worktree\'s folder, including files Git ignores there. Its branch is kept. You will be asked to confirm, and Git refuses if it has uncommitted changes.')}
-                  onClick={() => onRemove(worktree)}>Remove</button>
+                  onClick={() => onRemove(worktree)}>{worktree.linux ? 'Preview cleanup…' : 'Remove'}</button>
               })()}
             </li>
           ))}

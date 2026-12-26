@@ -39,6 +39,7 @@ test('WSL history round trips by registration, CLI and ID, preserving Linux work
     cwd: worktree.path, tab: { title: name, lastSessionId: native, wslWorktree: worktree },
   })
   const first = guest('Ubuntu')
+  first.tab.wslWorktreeOwner = randomUUID()
   const archive = readDesktopSessionArchive(undefined, readRestoredTabs)
   for (const row of [local, first, guest('Debian')]) {
     recordDesktopSessionClose(archive, row)
@@ -47,6 +48,7 @@ test('WSL history round trips by registration, CLI and ID, preserving Linux work
   const restored = readDesktopSessionArchive(JSON.parse(JSON.stringify(archive)), readRestoredTabs)
   assert.equal(restored.closed.length, 3)
   assert.deepEqual(restored.closed[1]?.tab.wslWorktree, worktree)
+  assert.equal(restored.closed[1]?.tab.wslWorktreeOwner, undefined, 'a reopened session cannot automatically remove an existing checkout')
   assert.deepEqual(restored.summaries, archive.summaries)
   for (const bad of [{ ...first, workspacePath: tmpdir() }, { ...first, cwd: worktree.path.toLowerCase() },
     { ...first, tab: { ...first.tab, launchWorktree: true } }, { ...first, wsl: undefined },

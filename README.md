@@ -235,13 +235,13 @@ handle, only input/output/resize events.
   (`desktop-<session title>-<6 hex>`), finds the session that runs in that
   worktree in the session store within about a minute, then monitors and
   resumes it as usual.
-  **Settings → General → When a worktree session closes** decides what happens to
-  that worktree when its tab is closed: by default it is removed when nothing is
-  lost (no uncommitted changes; its `desktop-*` branch is deleted too when every
-  commit on it is also on another branch, and kept otherwise), and a worktree with
-  changes is removed only after you confirm, to the Recycle Bin. **Ask every time**
-  and **Keep the worktree** are the other choices. An existing worktree a session
-  was started in, and one another open tab still uses, are never removed.
+  **Settings → General → When a worktree session closes** defaults to removing the
+  worktree when nothing is lost. **Ask every time** and **Keep the worktree** are
+  the other choices. Desktop leaves existing checkouts and those used by another tab alone.
+  For local projects, Desktop deletes the generated branch only if another branch contains
+  its commits and sends changed worktrees to the Recycle Bin only after confirmation.
+  [WSL workspaces](#wsl-workspaces) keep changed worktrees, including those with ignored
+  files or unique commits. Linux removal is permanent.
 - A Copilot management center that can install, repair, and update the official
   CLI; exposes Copilot's native session-start automatic updates with stable and
   prerelease channels; labels sessions still running an older CLI after an
@@ -1281,6 +1281,32 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   is no longer one does not start and says so. Configured reviewers automatically receive requested
   changes from the session's worktree. Configured reviewers work in private Linux checkouts.
 
+  **Checking worktrees.** Open the original WSL workspace, connect to the distribution and choose **Git → Branches**.
+  The list shows linked folders, branches or detached commits, locks and the sessions using each folder, including
+  saved tabs. **Created by Desktop** means Desktop has a verified record on this machine. An older checkout, a
+  checkout created elsewhere or one with a similar name gets no cleanup permission from its name or a saved tab.
+
+  **When a worktree session closes** in Settings applies to a new worktree's creating session. Selecting an existing
+  folder under **Start in** never grants that session permission to remove it. **Keep the worktree** skips cleanup.
+  **Ask every time** previews eligible removals. **Remove the worktree when nothing is lost** can remove an unused,
+  clean checkout automatically. Closing the creator can reconnect to its distribution. If another session, workspace,
+  terminal or File tab uses the folder, Desktop leaves it in place. Once those are closed, check it manually.
+  Only close cleanup can also delete the original generated branch, and only at its starting commit when another
+  branch contains it. WSL review and investigation sessions keep their worktrees on close.
+
+  **Manual cleanup.** Select the repository in **Git → Branches** and choose **Preview cleanup**. Check the
+  distribution, Linux path, branch and commit in the confirmation. Manual cleanup keeps the branch. Linux removal
+  is permanent. Both methods keep changed or unverified checkouts, including staged, untracked and ignored files
+  such as `.env`, submodules, locks and commits missing from every other local or remote-tracking branch.
+  Stop external writers first. Desktop checks visible process working directories for the same Linux user and rechecks
+  Git before removal, but cannot exclude concurrent changes by other programs.
+
+  **Interrupted creation.** A timeout or dropped connection can leave Git running. Choose **Check again** under
+  **Git → Branches** to inspect the recorded folder, registration, lock and branch separately. In the distribution,
+  run `git worktree list --porcelain` from the repository and check the exact branch with `git branch --list`.
+  Wait for Git to finish. Back up any files and commits before attempting repairs. If the checkout is complete,
+  open it with **New session → Start in** and inspect `git status --ignored`. Desktop never adopts an uncertain
+  attempt for cleanup, unlocks it or forces deletion. Once all traces are gone, **Check again** clears the entry.
   Submodules are unsupported. For large repositories, adjust **Worktree timeout (minutes)** in Settings.
 - **Fan out into sessions.** Open the repository root or a linked checkout in WSL. In the sidebar's **More
   workspace actions** menu, choose **Fan out into sessions**. Preview the task, choose two to five Copilot
@@ -1296,19 +1322,17 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
 
   **Stop** prevents further attempts and allows an in-flight Git operation or session launch to finish.
   The report lists branches and paths, including checkouts left behind if launch fails. The shared sidebar label
-  lasts until restart. Compare running tabs in the Git panel's repository switcher. For a closed tab or a
-  checkout without a session, choose **New session → Start in** or inspect the path in a WSL terminal.
+  lasts until restart. Compare running tabs in the Git panel's repository switcher or compare committed
+  changes with `git diff <branch-a> <branch-b>`.
 
-  **Recovery and cleanup.** Closing a tab leaves the WSL worktree and branch in place. After a timeout or
-  disconnect, check `git worktree list --porcelain`, `git branch --list` and the reported folder before retrying.
-  A branch, a partial folder or a locked registration can remain. Leave existing or uncertain work untouched.
-  Check `git -C "<path>" status` and `git -C "<path>" diff HEAD` for each checkout. Compare committed changes
-  with `git diff <branch-a> <branch-b>`. Preserve useful commits and untracked files first. Once a checkout
-  is clean and unused, run `git worktree remove "<path>"` from the main checkout, then `git branch -d <branch>`
-  for a merged branch you no longer need. If Git refuses, inspect the reason before proceeding.
-- **Automation** in WSL projects is limited to rules for [new pull requests](docs/workflow-automations.md#pull-request-reviews).
-  They need Linux `gh`, signed in, and post as that account. Unavailable are issue and CI rules, automatic tasks, PR
-  follow-ups, PR automation started from chat, project schedules and manual PR review tiers. Use **Skills → review-meeting**, **review-and-fix-pr** or **deliver-pr**
+  **Cleanup.** Each new fan-out session follows **When a worktree session closes** independently. Choose
+  **Keep the worktree** before closing tabs if you want to inspect clean attempts later. A checkout with
+  changes or unique commits stays in place. If no session started, inspect the reported folder under
+  **Git → Branches**. Use **Check again** for an interrupted attempt or **Preview cleanup** for a verified
+  checkout. To continue in a retained checkout, choose **New session → Start in**.
+- **Automation** in WSL projects supports [rules for issue delivery, CI investigations and pull request reviews](docs/workflow-automations.md).
+  They need Linux `gh`, signed in, and post as that account. Automatic tasks, PR follow-ups, PR automation
+  started from chat, project schedules and manual PR review tiers are unavailable. Use **Skills → review-meeting**, **review-and-fix-pr** or **deliver-pr**
   in the session to [start reviewers from WSL](#reviewing-code-and-prs-from-wsl).
 - **File attachments.** Choose **New session with attachments** in the sidebar menu or use the paperclip in
   a running Copilot, Claude, Codex or Antigravity session. Browse the Linux workspace or the selected linked

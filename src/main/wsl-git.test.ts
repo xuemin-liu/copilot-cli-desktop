@@ -7,7 +7,12 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { GitTrustStore } from './git-trust.js'
-import type { GitOperationResult, GitProjectView, GitRepoStatusView } from './git-types.js'
+import type { GitOperationResult, GitProjectView, GitRepoStatusView, GitWorktreeView } from './git-types.js'
+import type { DesktopSessionTab, WorkspaceProfile } from './types.js'
+import { WslWorkspaces } from './wsl-workspaces.js'
+import { worktreeHolders } from './wsl-worktree-access.js'
+import { WslWorktreeLifecycle } from './wsl-worktree-lifecycle.js'
+import { WslWorktreeStore } from './wsl-worktree-store.js'
 import { WslClient } from './wsl-client.js'
 
 function deferred<T>() {
@@ -28,6 +33,7 @@ async function linuxGit(t: TestContext) {
   await symlink(process.execPath, join(home, '.local/bin/node'))
   await writeFile(join(home, '.gitconfig'), '[user]\n name = Panel Test\n email = panel@example.test\n')
   class LinuxClient extends WslClient {
+    protected override async verifyDistribution() {}
     protected override async prepareWorker() {
       const bundle = await readFile(new URL('./wsl-worker.bundle.mjs', import.meta.url))
       const { args } = this.workerLaunch(bundle.length)
@@ -37,6 +43,128 @@ async function linuxGit(t: TestContext) {
   const profile = '0123456789abcdef'
   return { home, root, git, LinuxClient, profile }
 }
+
+test('the WSL host journals independent grouped creations and cleans only authorized, idle checkouts through the worker', {
+  skip: process.platform !== 'linux', timeout: 90_000,
+}, async t => {
+  const { home, root, git, LinuxClient, profile: id } = await linuxGit(t)
+  git(home, 'init', '-b', 'main', root)
+  git(root, 'commit', '--allow-empty', '-m', 'base')
+  const target = { name: 'Linux', guid: '11111111-2222-3333-4444-555555555555', root }
+  const workspace = { id, wsl: target, tabs: [] } as unknown as WorkspaceProfile
+  const profile = (key: string) => key === id ? workspace : undefined
+  const wsl = new WslWorkspaces({
+    profile, userData: () => home, notify: () => {}, gitHost: { idle: () => true, confirm: async () => false },
+    createClient: (...args) => new LinuxClient(...args),
+  })
+  t.after(() => wsl.dispose())
+  const store = new WslWorktreeStore(join(home, 'worktrees.json'))
+  const tabs: DesktopSessionTab[] = []
+  let mode: 'keep' | 'ask' | 'safe' = 'safe'
+  let confirm = async (_sender: number | undefined, _detail: string) => false
+  let held = false
+  const lifecycle = new WslWorktreeLifecycle({
+    profile, wsl, store: () => store, mode: () => mode, stopped: () => false, notify: message => assert.fail(message),
+    hold: () => { assert.ok(!held); held = true; return () => { held = false } },
+    distribution: async () => {}, confirm: (sender, detail) => confirm(sender, detail),
+    holders: (location, path) => worktreeHolders(location, path, [workspace], tabs, () => [], () => undefined),
+  })
+  const client = wsl.forProfile(id)
+  const view = await client.git(7, 'open', [id]) as GitProjectView
+  const repo = view.repos.find(item => item.folder === root)
+  assert.ok(repo && repo.state === 'ready')
+  const rows = () => lifecycle.git(id, 7, 'worktrees', [id, repo.id]) as Promise<GitWorktreeView[]>
+  const manual = (row: GitWorktreeView, sender = 7) => lifecycle.git(id, sender, 'worktree-remove',
+    [id, repo.id, row.path, { branch: row.branch, headOid: row.head }]) as Promise<GitOperationResult>
+  const launch = (name: string, fail = false) => lifecycle.create(id, target, name, undefined, 1, 'session', () => {},
+    async (path, owner) => {
+      assert.ok(wsl.reservations.busy(target.guid, path))
+      if (fail) throw new Error('CLI failed')
+      assert.ok(owner)
+      return { workspaceProfileId: id, wslWorktree: { name, path, branch: name }, title: name,
+        wslWorktreeOwner: owner, wslDistro: target.name, fanOutGroupId: 'group' } as DesktopSessionTab
+    })
+  const [first, other] = await Promise.all([launch('desktop-one-111111'), launch('desktop-two-222222')])
+  tabs.push(first, other)
+  await assert.rejects(launch('desktop-three-333333', true), /CLI failed/)
+  await assert.rejects(launch(first.title), /already exists/)
+  assert.equal((await store.list(target)).length, 3)
+  const existing = root + '.worktrees/desktop-existing-444444'
+  git(root, 'worktree', 'add', '-b', 'desktop-existing-444444', existing)
+  const list = await rows()
+  const old = list.find(row => row.path === existing)!
+  assert.equal(old.linux?.origin, 'existing')
+  await assert.rejects(manual(old))
+  const firstRow = list.find(row => row.branch === first.title)!
+  assert.deepEqual(firstRow.linux?.sessions, [first.title])
+  await assert.rejects(manual(firstRow), /session/)
+  const failed = list.find(row => row.branch === 'desktop-three-333333')!
+  assert.equal(failed.linux?.origin, 'desktop')
+  await assert.rejects(manual(failed, 8))
+  await assert.rejects(client.git(7, 'worktree-remove', [id, repo.id, failed.path]), /unavailable/)
+  confirm = async (sender, detail) => {
+    assert.equal(sender, 7)
+    assert.ok(detail.includes(failed.path) && detail.includes(failed.branch!) && detail.includes(failed.head!) && detail.includes(target.name))
+    assert.match(detail, /branch will be kept/)
+    assert.equal(held, false)
+    assert.equal(wsl.reservations.busy(target.guid, failed.path), false)
+    return true
+  }
+  assert.equal((await manual(failed)).ok, true)
+  assert.equal(existsSync(failed.path), false)
+  assert.equal(git(root, 'rev-parse', failed.branch!), failed.head)
+  tabs.shift()
+  await lifecycle.closed(first)
+  assert.equal(existsSync(firstRow.path), false)
+  assert.equal(existsSync(existing), true)
+  assert.equal(git(root, 'branch', '--list', first.title), '')
+  const otherPath = other.wslWorktree!.path
+  assert.equal(existsSync(otherPath), true)
+  tabs.pop()
+  mode = 'keep'
+  await lifecycle.closed(other)
+  assert.equal(existsSync(otherPath), true)
+  mode = 'ask'
+  confirm = async (sender, detail) => {
+    assert.equal(sender, undefined)
+    assert.match(detail, /generated branch/)
+    return false
+  }
+  await lifecycle.closed(other)
+  assert.equal(existsSync(otherPath), true)
+  // Another session arrives between the preview and confirmation.
+  confirm = async () => { tabs.push(other); return true }
+  await assert.rejects(lifecycle.closed(other), /session/)
+  tabs.pop()
+  assert.equal(existsSync(otherPath), true)
+  assert.equal(held, false)
+  const last = (await rows()).find(row => row.path === otherPath)!
+  confirm = async () => { await client.git(7, 'close', [id]); return true }
+  await assert.rejects(manual(last), /changed/)
+  assert.equal(existsSync(otherPath), true)
+
+  // Closing a group runs one cleanup at a time, including any native prompt.
+  const sibling = await launch('desktop-ask-555555')
+  const prompts: string[] = []
+  confirm = async (_sender, detail) => {
+    if (prompts.length) assert.equal(existsSync(otherPath), false, 'the previous cleanup must finish before the next prompt')
+    prompts.push(detail)
+    return true
+  }
+  await Promise.all([lifecycle.closed(other), lifecycle.closed(sibling)])
+  assert.equal(prompts.length, 2)
+  assert.ok(prompts[0]!.includes(otherPath) && prompts[1]!.includes(sibling.wslWorktree!.path))
+  mode = 'safe'
+  confirm = async () => assert.fail('safe mode must not prompt for a clean worktree')
+  const pair = await Promise.all([launch('desktop-safe-666666'), launch('desktop-safe-777777')])
+  await Promise.all(pair.map(item => lifecycle.closed(item)))
+  for (const item of [other, sibling, ...pair]) {
+    assert.equal(existsSync(item.wslWorktree!.path), false)
+    assert.equal(git(root, 'branch', '--list', item.title), '')
+  }
+  assert.deepEqual(await store.list(target), [])
+  assert.equal(existsSync(existing), true)
+})
 
 test('the migration worker inspects a physical folder, linked checkouts and destination trust without granting access', {
   skip: process.platform !== 'linux', timeout: 60_000,
@@ -266,6 +394,12 @@ test('Linux Git panel sync, publish, amend and switch against a disposable bare 
   const switching = branch('main')
   await asked.promise
   await assert.rejects(sync('fetch'), /still working/)
+  // Waiting for a panel decision on the main checkout must not drop an independent rule launch.
+  const name = 'desktop-rule-222222'
+  const plan = await client.call({ op: 'worktree-prepare', name })
+  const added = await client.call({ op: 'worktree', name, plan, timeoutMinutes: 1 })
+  assert.equal(git(added.path, 'rev-parse', 'HEAD'), plan.start)
+  assert.equal(expected().branch, 'topic')
   await call('cancel')
   assert.equal((await switching).reason, 'cancelled')
   decision.resolve(true)

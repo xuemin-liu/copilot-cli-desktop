@@ -41,13 +41,21 @@ type GitRequest = Extract<WslRequest, { op: 'git' }>
 /** A read that timed out on its own. The channel stays open and the next poll may simply ask again. */
 export class WslReadTimeout extends Error {}
 
-const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['desktop-current', 'prompt-status', 'packs', 'plugins', 'browse', 'profile-check', 'list', 'open', 'read', 'file-proof', 'file-worktree', 'file-asset', 'quote-source', 'reveal-size', 'clis', 'session-title', 'switch-read', 'fan-out-base', 'fan-out-inspect', 'worktrees', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'workflow-pull-check', 'rule-worktree', 'workflow-read', 'workflow-observe', 'workflow-checkout'])
+const READ_OPS: ReadonlySet<WslRequest['op']> = new Set([
+  'desktop-current', 'prompt-status', 'packs', 'plugins', 'browse', 'profile-check',
+  'list', 'open', 'read', 'file-proof', 'file-worktree', 'file-asset', 'quote-source', 'reveal-size',
+  'clis', 'session-title', 'switch-read', 'fan-out-base', 'fan-out-inspect',
+  'worktrees', 'worktree-prepare', 'worktree-evidence', 'worktree-preview', 'session-worktrees',
+  'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'workflow-pull-check',
+  'rule-worktree', 'workflow-read', 'workflow-observe', 'workflow-checkout',
+])
+const READ_GIT = new Set(['status', 'diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'head-commit', 'branches', 'worktrees', 'rescan'])
 
 /** These reads must neither start a distribution nor extend an otherwise idle connection. */
 function passiveFileRead(request: WslRequest): boolean {
   return request.op === 'file-worktree' || request.op === 'file-asset' || (request.op === 'read' && request.poll === true)
 }
-const READ_GIT = new Set(['status', 'diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'head-commit', 'branches', 'rescan'])
+
 // Room for timed-out reads whose answers may still arrive. Past it, the channel is closed as before.
 const MAX_EXPIRED = 64
 
@@ -62,7 +70,7 @@ function unknownResult(request: WslRequest, ending: 'timed out' | 'disconnected'
     return new Error(`WSL ${ending} during the fork. A copy may have been saved: check the Linux CLI's session list before forking again.`)
   }
   if (request.op === 'switch-create') return new Error(`WSL ${ending}. Check the destination CLI's history before switching again.`)
-  // Git may have been stopped part-way, leaving a folder, a branch or both. There is nothing to rescan for this one.
+  if (request.op === 'worktree-cleanup') return new Error(`WSL ${ending} while removing the worktree. ${WSL_WRITE_UNKNOWN}`)
   if (request.op === 'worktree') {
     return new Error(`WSL ${ending} while creating the worktree ${request.name}. ${WSL_WORKTREE_PARTIAL}`)
   }
@@ -81,7 +89,8 @@ function isRead(request: WslRequest): boolean {
 function isWrite(request: WslRequest): boolean {
   if (request.op === 'change-pack' || request.op === 'change-plugin') return true
   if (request.op === 'attachment-stage' || request.op === 'attachment-remove') return true
-  return request.op === 'pull-publish' || request.op === 'switch-create' || request.op === 'side-fork' || request.op === 'import-skills' || request.op === 'worktree' || (request.op === 'git' && wslGitWrites.has(request.channel))
+  if (request.op === 'worktree' || request.op === 'worktree-cleanup') return true
+  return request.op === 'pull-publish' || request.op === 'switch-create' || request.op === 'side-fork' || request.op === 'import-skills' || (request.op === 'git' && wslGitWrites.has(request.channel))
 }
 
 /** An approval must belong to the repository the person reviewed, with the exact displayed hash.
@@ -141,6 +150,7 @@ function switchPrompt(value: unknown, repo: string, args: unknown[], distro: str
 }
 
 interface Pending {
+  checkRemoval?: () => void
   reviewStep?: number
   confirmation?: { subscription: symbol; controller: AbortController; prompted: boolean }
   resolve(value: unknown): void
@@ -204,6 +214,12 @@ export class WslClient {
     return [...this.pending.values()].some(({ request }) => isWrite(request))
   }
 
+  /** Usage and quota need no checkout. Even passive file reads use it until the request finishes. */
+  get inUse(): boolean {
+    return this.liveSessions.size > 0 || this.discoveries.size > 0
+      || [...this.pending.values()].some(({ request }) => request.op !== 'usage' && request.op !== 'quota')
+  }
+
   /** A closed client never connects again. Callers holding one must fetch the workspace's current client. */
   get closed(): boolean {
     return this.stopped !== undefined
@@ -228,9 +244,13 @@ export class WslClient {
     return wslLaunch({ ...this.target, root: '/' }, 'worker', ['--input-type=module', '-e', bootstrap, String(bytes), this.profileId, this.target.root])
   }
 
+  protected verifyDistribution() {
+    return checkDistribution(this.target, this.options.signal)
+  }
+
   protected async prepareWorker() {
     const [, bundle] = await Promise.all([
-      checkDistribution(this.target, this.options.signal),
+      this.verifyDistribution(),
       readFile(new URL('./wsl-worker.bundle.mjs', import.meta.url))
         .catch(() => { throw new Error('Could not read the bundled WSL workspace helper. Reinstall Desktop and try again.') }),
     ])
@@ -422,6 +442,12 @@ export class WslClient {
     let checkResult = false
     try {
       const pending = this.pending.get(id)
+      if (pending?.request.op === 'worktree-cleanup' && pending.checkRemoval && prompt === undefined) {
+        await this.verifyDistribution()
+        pending.checkRemoval()
+        checkResult = this.pending.get(id) === pending && !this.stopped
+        return
+      }
       const host = this.options.gitHost
       if (!pending?.confirmation || !host || pending.request.op !== 'git') return
       const { sender, args } = pending.request
@@ -480,7 +506,7 @@ export class WslClient {
   }
 
   private requestTimer(id: number, request: WslRequest): NodeJS.Timeout {
-    const writing = request.op === 'pull-publish' || (request.op === 'git' && wslGitWrites.has(request.channel))
+    const writing = request.op === 'worktree-cleanup' || request.op === 'pull-publish' || (request.op === 'git' && wslGitWrites.has(request.channel))
     const message = request.op === 'browse' ? `Timed out reading folders in ${this.target.name}. Try again.` : 'WSL did not answer in time. Try again.'
     return setTimeout(() => {
       const pending = this.pending.get(id)
@@ -534,6 +560,7 @@ export class WslClient {
     const passive = passiveFileRead(request)
     if ((passive || request.op === 'usage' || request.op === 'quota') && (!this.started || this.expired.size >= MAX_EXPIRED - 4)) throw this.disconnected()
     if (request.op === 'pull-publish' && !authorizePublish) throw new Error('Missing reviewer publication authorization.')
+    if (request.op === 'worktree-cleanup' && !beforeSend) throw new Error('Missing worktree reservation.')
     const subscription = request.op === 'git' && request.args[0] === this.profileId
       && (request.channel === 'discard' || (request.channel === 'branch' && request.args[2] === 'switch'))
       ? this.subscriptions.get(request.sender) : undefined
@@ -552,7 +579,8 @@ export class WslClient {
         const timer = this.requestTimer(id, request)
         const state = subscription ? { confirmation: { subscription, controller: new AbortController(), prompted: false } } : {}
         if (request.op === 'pull-publish' && authorizePublish) this.publications.set(id, authorizePublish)
-        this.pending.set(id, { timer, request, ...state, resolve: result => resolve(result as WslResponse<T>), reject })
+        const cleanup = request.op === 'worktree-cleanup' && beforeSend ? { checkRemoval: beforeSend } : {}
+        this.pending.set(id, { timer, request, ...state, ...cleanup, resolve: result => resolve(result as WslResponse<T>), reject })
         this.child!.stdin.write(frame)
       })
     } finally {
@@ -622,6 +650,13 @@ export class WslClient {
 
   unsubscribe(sender: number): void {
     if (this.subscriptions.has(sender)) void this.git(sender, 'close', [this.profileId]).catch(() => {})
+  }
+
+  /** Reject an answer to an old prompt after a Git panel closes, reconnects or moves to another workspace. */
+  gitSelection(sender: number, repoId: string): () => boolean {
+    const token = this.subscriptions.get(sender)
+    const folder = this.repoFolder(repoId)
+    return () => !!token && !!folder && !this.closed && this.subscriptions.get(sender) === token && this.repoFolder(repoId) === folder
   }
 
   repoFolder(repoId: string): string | null {

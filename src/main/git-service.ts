@@ -57,6 +57,8 @@ export interface GitServiceOptions {
   lockPollMs?: number
   /** How many session folders a refresh examines. A list that is already limited to what the panel can hold sets its own. */
   maxSessionWorktrees?: number
+  /** The WSL host coordinates usage and removal separately from local storage and merge checks. */
+  listWorktreesOnly?: boolean
   /** The largest hook that can be hashed for approval; a bigger one can never be approved. Tests lower it. */
   maxHookBytes?: number
   /** Whether a Copilot session is working in this project. A branch switch is refused while one is. */
@@ -1352,6 +1354,7 @@ export class GitService {
     const root = repo.discovered.root
     const signal = project.abort.signal
     const views = await this.readWorktreeViews(runtime, root, signal)
+    if (this.options.listWorktreesOnly) return views
     const candidates: WorktreeMergeCandidate[] = []
     for (const view of views) {
       const local = await this.worktreeLocalCheck(profileId, runtime, repo, view, 'ancestry', signal)
@@ -1384,7 +1387,7 @@ export class GitService {
     const result = await runtime.runner.run({ cwd: root, args: worktreeListArgs(), signal, timeoutMs: 15_000 })
     if (!gitSucceeded(result)) throw new Error(describeFailure(result, 'git worktree list', root))
     const entries = parseWorktrees(result.stdout.toString('utf8'))
-    const base = await this.defaultBranchRef(runtime, root, signal)
+    const base = this.options.listWorktreesOnly ? null : await this.defaultBranchRef(runtime, root, signal)
     const views: GitWorktreeView[] = []
     for (const [index, entry] of entries.entries()) {
       if (path !== undefined && !sameFolder(entry.path, path)) continue

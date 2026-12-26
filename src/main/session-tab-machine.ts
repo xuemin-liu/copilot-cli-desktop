@@ -35,6 +35,7 @@ export interface NewTabInput {
   invalidWslWorktree?: true
   requireStoredWslSession?: true
   wslWorktree?: NonNullable<DesktopSessionTab['wslWorktree']>
+  wslWorktreeOwner?: string
   id: string
   title: string
   cli?: OtherCli
@@ -121,6 +122,8 @@ function newTab(state: TabsState, input: NewTabInput, status: SessionLifecycleSt
     ...(input.wslDistro && input.invalidWslWorktree ? { invalidWslWorktree: true as const } : {}),
     ...(input.wslDistro && input.requireStoredWslSession ? { requireStoredWslSession: true as const } : {}),
     ...(input.wslDistro && input.wslWorktree ? { wslWorktree: input.wslWorktree } : {}),
+    ...(input.wslDistro && input.wslWorktree && input.wslWorktreeOwner && !input.sideChat && !input.remote && !input.invalidWslWorktree
+      ? { wslWorktreeOwner: input.wslWorktreeOwner } : {}),
     ...(input.cli ? { cli: input.cli } : {}),
     ...(input.otherCliConfig ? { otherCliConfig: input.otherCliConfig } : {}),
     ...(input.browserProfileId ? { browserProfileId: input.browserProfileId } : {}),

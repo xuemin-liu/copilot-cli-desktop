@@ -94,8 +94,9 @@ export function buildSessionClosePromptContext(
 
 /** Matches `cleanUpSessionWorktree` eligibility for Desktop-created worktrees that may be removed automatically. */
 export function mayAutoRemoveSessionWorktree(
-  tab: Pick<DesktopSessionTab, 'cli' | 'worktree' | 'launchWorktree' | 'launchWorktreePath' | 'ownsLaunchWorktree' | 'sideChat' | 'remote'>,
+  tab: Pick<DesktopSessionTab, 'cli' | 'worktree' | 'launchWorktree' | 'launchWorktreePath' | 'ownsLaunchWorktree' | 'sideChat' | 'remote' | 'wslDistro' | 'wslWorktree' | 'wslWorktreeOwner' | 'invalidWslWorktree'>,
 ): boolean {
+  if (tab.wslDistro) return !!tab.wslWorktree && !!tab.wslWorktreeOwner && !tab.invalidWslWorktree && !tab.remote && !tab.sideChat
   return Boolean(ownedSessionWorktree(tab))
 }
 
@@ -115,7 +116,7 @@ export function sessionCloseButtonTitle(
 }
 
 export function describeSessionClosePrompt(
-  tab: Pick<DesktopSessionTab, 'title' | 'status' | 'sideChat' | 'sideParentTabId' | 'remote' | 'tempReviewer' | 'reviewer' | 'cli' | 'worktree' | 'launchWorktree' | 'launchWorktreePath' | 'ownsLaunchWorktree'>,
+  tab: Pick<DesktopSessionTab, 'title' | 'status' | 'sideChat' | 'sideParentTabId' | 'remote' | 'tempReviewer' | 'reviewer' | 'cli' | 'worktree' | 'launchWorktree' | 'launchWorktreePath' | 'ownsLaunchWorktree' | 'wslDistro' | 'wslWorktree' | 'wslWorktreeOwner' | 'invalidWslWorktree'>,
   context: SessionClosePromptContext = {},
 ): SessionClosePromptCopy {
   let title: string
@@ -156,7 +157,9 @@ export function describeSessionClosePrompt(
       sentences.push('Its running process will stop.')
     }
     if (mayAutoRemoveSessionWorktree(tab)) {
-      sentences.push('Depending on your worktree cleanup setting, its Desktop-created worktree (including ignored files such as .env) may be removed automatically if Git reports it clean.')
+      sentences.push(tab.wslDistro
+        ? 'Your cleanup setting may remove this unused WSL worktree and its unchanged generated branch. Desktop keeps checkouts with changes, ignored files or unique commits.'
+        : 'Depending on your worktree cleanup setting, its Desktop-created worktree (including ignored files such as .env) may be removed automatically if Git reports it clean.')
     }
   }
 

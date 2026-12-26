@@ -17,7 +17,7 @@ import { bundledSkillsPickerShown } from './bundled-skills.js'
 import { permitsWslApproval, WslClient } from './wsl-client.js'
 import { isWslShare, localFolder, readWslLocation, trimLinuxPath, validLinuxRoot, workspaceLabel, wslKey, type WslLocation } from './wsl-location.js'
 import { disconnectedWorkspace, registeredDistributions, wslEnvironment, wslLaunch } from './wsl-process.js'
-import { encodeFrame, FrameReader, MAX_FRAME_BYTES, wslGitCommands, type WslRequest, type WslResponse, type WslSession } from './wsl-protocol.js'
+import { encodeFrame, FrameReader, MAX_FRAME_BYTES, wslGitCommands, wslGitWrites, type WslRequest, type WslResponse, type WslSession } from './wsl-protocol.js'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import { prepareWslSession, wslSessionDiscovery, type WslDiscoverySource } from './wsl-session.js'
 import { GIT_SUBSCRIPTION_MISSING } from './git-types.js'
@@ -215,11 +215,13 @@ test('WSL trust is per distro and Linux folder. Writes need the specific outstan
 
 test('unsupported actions cannot start a helper. Closed or unsubscribed clients never silently reconnect', async () => {
   const client = new WslClient(profileId, guest)
-  for (const action of ['sync', 'branch', 'amend']) {
+  // Only listing goes through the subscribed Git panel. Cleanup needs a separate host authorization.
+  assert.equal(wslGitWrites.has('worktrees'), false)
+  for (const action of ['sync', 'branch', 'amend', 'worktrees']) {
     assert.ok(wslGitCommands.has(action))
     await assert.rejects(client.git(1, action, [profileId]), (error: Error) => error.message === GIT_SUBSCRIPTION_MISSING)
   }
-  for (const action of ['worktrees', 'worktree-remove', 'worktree-storage', 'worktree-storage-cancel', 'worktree-storage-recover', 'turn-files', 'turn-diff']) {
+  for (const action of ['worktree-remove', 'worktree-cleanup', 'worktree-storage', 'worktree-storage-cancel', 'worktree-storage-recover', 'turn-files', 'turn-diff']) {
     assert.equal(wslGitCommands.has(action), false)
     await assert.rejects(client.git(1, action, [profileId]), /unavailable in WSL/)
   }

@@ -68,6 +68,8 @@ export interface RestoredTab {
    * read from it. The Windows worktree fields above stay unset for a WSL tab, so nothing treats this as a Windows path.
    */
   wslWorktree?: SessionWorktreeInfo
+  /** UUID of this tab's creation record, verified independently before close cleanup. */
+  wslWorktreeOwner?: string
   invalidWslWorktree?: true
   /** After relocating a WSL profile, an old ID must still belong to a stored session in this folder. */
   requireStoredWslSession?: true
@@ -213,6 +215,8 @@ export interface DesktopSessionTab {
    * read from it. The Windows worktree fields above stay unset for a WSL tab, so nothing treats this as a Windows path.
    */
   wslWorktree?: SessionWorktreeInfo
+  /** Present only on the original tab of a close-managed Linux checkout. */
+  wslWorktreeOwner?: string
   invalidWslWorktree?: true
   requireStoredWslSession?: true
   /** The session's browser keeps DevTools settings and Local Overrides (its folder and its on/off switch) to itself instead

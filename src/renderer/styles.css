@@ -2251,6 +2251,7 @@ button:disabled {
 .git-worktree-branch { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .git-worktree-path, .git-worktree-flags { grid-column: 1 / -1; color: #929baa; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .git-worktree-flags { color: #aab1bd; }
+.git-worktree-row[data-wsl] :is(.git-worktree-branch, .git-worktree-path, .git-worktree-flags) { white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: isolate; }
 .git-worktree-eligibility { grid-column: 1 / -1; color: #aab1bd; font-size: 11px; overflow-wrap: anywhere; }
 .git-worktree-pr { margin-inline-start: 6px; padding: 1px 4px; font-size: inherit; }
 .git-worktree-storage { grid-column: 1 / -1; font-size: 11px; overflow-wrap: anywhere; }

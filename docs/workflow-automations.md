@@ -101,8 +101,11 @@ refused while that queue is on in any project of the same repository, and the qu
 Automatic. Asking for a named pull request still works, and can review one that a rule also reviews. So can the reviewers
 of a pull request that an issue delivery opened.
 
-Desktop does not remove review worktrees. The preview names each one, also when a start failed. Remove it with
-`git worktree remove <path>` and delete its branch.
+Desktop keeps review worktrees when a tab closes. The preview names each one, even if its session failed to start.
+For WSL reviews and investigations, check **Git → Branches** in the original workspace. **Preview cleanup** checks
+an unused Desktop-created checkout and keeps the branch. **Check again** shows what remains after an interrupted
+creation. WSL issue delivery sessions follow the normal cleanup setting on close. See the
+[WSL worktree instructions](../README.md#wsl-workspaces) for cleanup and recovery.
 
 ## Read-only investigations
 

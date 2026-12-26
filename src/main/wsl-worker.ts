@@ -32,7 +32,8 @@ import { createContinuation, verifyContinuation } from './switch-destination.js'
 import { linuxLaunchPid, switchHistory } from './switch-history.js'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { isForkSessionId } from './copilot-rpc.js'
-import { createLinuxWorktree, inspectLinuxAttempt, linuxFanOutBase, linuxWorktrees, sessionWorktreeCheck } from './wsl-linux-worktree.js'
+import { inspectLinuxAttempt, linuxFanOutBase, linuxWorktrees, sessionWorktreeCheck } from './wsl-linux-worktree.js'
+import { createPreparedWorktree, inspectAttempt, prepareLinuxWorktree, previewLinuxCleanup, removeLinuxWorktree } from './wsl-linux-cleanup.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { rulePreflight } from './wsl-rule-preflight.js'
 import { readRuleWorktree } from './rule-checkout.js'
@@ -126,9 +127,11 @@ interface PendingWrite {
 const writeRequest = new AsyncLocalStorage<PendingWrite>()
 // A fresh subscription can have new repository IDs while the previous write is still unwinding.
 const writes = new Map<string, PendingWrite>()
+// Independent additions use exclusive paths and non-overwriting refs. Only removal needs the worker to itself.
+const additions = new Set<AbortController>()
+let removal: { controller: AbortController; sender: number | undefined } | undefined
 const checks = new Map<number, (answer: boolean) => void>()
-function checkGitWrite(prompt?: object, signal = writeRequest.getStore()?.controller.signal): Promise<boolean> {
-  const id = writeRequest.getStore()?.id
+function checkGitWrite(prompt?: object, signal = writeRequest.getStore()?.controller.signal, id = writeRequest.getStore()?.id): Promise<boolean> {
   if (stopping || id === undefined || !signal || signal.aborted) return Promise.resolve(false)
   return new Promise(resolve => {
     const check = ++approvalId
@@ -173,6 +176,7 @@ const git = new GitService({
   sessionWorktrees: id => id === profileId && !picker ? sessionFolders : [],
   sessionWorktreeOwner: sessionWorktree,
   maxSessionWorktrees: MAX_WSL_SESSION_WORKTREES,
+  listWorktreesOnly: true,
   getRuntime: gitRuntime,
   discover: async (folder, options) => {
     const result = await discoverRepos(folder, options)
@@ -333,7 +337,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       const repoId = args[1]
       if (typeof repoId !== 'string') throw new Error('Invalid repository')
       const folder = git.repoFolder(sender, profileId, repoId)
-      if (writes.has(folder)) throw new Error('Git is still working in this repository. Wait for it to finish and try again.')
+      if (removal || writes.has(folder)) throw new Error('Git is still working in this repository. Wait for it to finish and try again.')
       const controller = new AbortController()
       const write = { id, sender, repoId, controller, started: false }
       const branchPreflightCancelled = () => channel === 'branch' && controller.signal.aborted && !write.started
@@ -358,6 +362,8 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       }
     }
     if (channel === 'open' || channel === 'close' || channel === 'cancel') {
+      // A manual cleanup may still be verifying the files after the host's last check.
+      if (removal && removal.sender === sender) removal.controller.abort()
       for (const write of writes.values()) {
         // Replacing a subscription invalidates pending decisions. Let an approved command
         // finish under the folder lock unless the person explicitly cancels it.
@@ -472,9 +478,38 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       await linuxSession(root, request.session)
       return base
     }
+    case 'worktree-prepare':
+    case 'worktree-evidence':
+    case 'worktree-preview':
+    case 'worktree-cleanup':
     case 'worktree': {
       const runtime = await gitRuntime()
-      return createLinuxWorktree(root, request, runtime && { supported: runtime.executable.supported, runner: runtime.runner }, trustStore)
+      if (!runtime?.executable.supported) throw new Error('Install or update Git in this WSL distribution.')
+      const { runner } = runtime
+      const linuxGit = { supported: true, runner }
+      if (request.op === 'worktree-prepare') return prepareLinuxWorktree(root, request, linuxGit, trustStore)
+      if (request.op === 'worktree-evidence') return inspectAttempt(root, request.attempt, runner, trustStore)
+      if (request.op === 'worktree-preview') return previewLinuxCleanup(root, request.attempt, runner, trustStore)
+      if (stopping || removal || (request.op === 'worktree-cleanup' && (writes.size || additions.size))) {
+        throw new Error('Git is busy. Check the worktrees again when it finishes.')
+      }
+      const controller = new AbortController()
+      try {
+        if (request.op === 'worktree') {
+          additions.add(controller)
+          return await createPreparedWorktree(root, request, linuxGit, trustStore, controller.signal)
+        }
+        removal = { controller, sender: request.sender }
+        return await removeLinuxWorktree(root, request.attempt, request.expected, request.deleteBranch, runner, trustStore,
+          controller.signal, () => checkGitWrite(undefined, controller.signal, id), () => {
+            // Once removal has started, let Git finish even if the panel goes away.
+            if (removal) removal.sender = undefined
+          })
+      } finally {
+        if (request.op === 'worktree') additions.delete(controller)
+        else removal = undefined
+        git.requestRefresh(profileId)
+      }
     }
     case 'rule-worktree': {
       const runtime = await gitRuntime()
@@ -522,6 +557,8 @@ const sideForks = new AbortController()
 async function stop(): Promise<void> {
   if (stopping) return
   stopping = true
+  removal?.controller.abort()
+  for (const controller of additions) controller.abort()
   for (const write of writes.values()) write.controller.abort()
   sideForks.abort(new Error('The WSL connection closed during the fork.'))
   // Give receipt and file changes time to finish before the host's eight-second shutdown deadline.
@@ -564,7 +601,7 @@ const reader = new FrameReader(({ id, request, publishResult, approvalResult, ch
   }
   if (stopping) return
   const work = handle(request as WslRequest, id)
-  if (['change-pack', 'side-fork'].includes((request as WslRequest).op)) packWrites.add(work)
+  if (['change-pack', 'side-fork', 'worktree', 'worktree-cleanup'].includes((request as WslRequest).op)) packWrites.add(work)
   void work.then(result => send({ id, result })).catch(error => {
     send({ id, error: (error instanceof Error ? error.message : 'WSL request failed.').slice(0, 2048) })
   }).finally(() => packWrites.delete(work))

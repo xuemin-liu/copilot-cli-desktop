@@ -243,6 +243,14 @@ export interface GitWorktreeView {
    * for the main worktree. */
   merged: boolean | null
   eligibility?: GitWorktreeEligibility
+  /** The WSL host checks creation history and session use across all workspaces of the distribution. */
+  linux?: {
+    distribution: string
+    origin: 'desktop' | 'existing' | 'interrupted' | 'unverified'
+    sessions: string[]
+    blocked: string | null
+    recovery?: string
+  }
 }
 
 /** What the person is asked before something that rewrites files; shown by the main process in a native window. */

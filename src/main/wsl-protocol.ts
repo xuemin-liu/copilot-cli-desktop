@@ -20,6 +20,7 @@ import type { CopilotResourceAction } from './copilot-resources.js'
 import type { ReviewProblem, WslRevision } from './wsl-review-repo.js'
 import type { PrReviewAndFixRequest } from './pr-temp-reviewers.js'
 import type { LinuxWorktree } from './wsl-linux-worktree.js'
+import type { WorktreePlan, WorktreeAttempt, WorktreeEvidence, WorktreePreview } from './wsl-worktree-record.js'
 import type { RuleCheckout, RuleProblem } from './rule-checkout.js'
 import type { SwitchDestination } from './switch-destination.js'
 import type { SessionTransfer } from './session-transfer-format.js'
@@ -181,8 +182,7 @@ export interface WslRelayResponse extends WslMeetingResponse { rejected?: true }
  * What to do when making a session worktree was cut short, on either side: Git stopped by a kill cannot undo what it made,
  * so a folder, its branch and a locked worktree entry can remain.
  */
-export const WSL_WORKTREE_PARTIAL = 'It may be partly created. In a WSL terminal, check "git worktree list" and the repository\'s .worktrees folder, '
-  + 'and remove what remains before trying again.'
+export const WSL_WORKTREE_PARTIAL = 'It may be partly created. Git may still be running. Check Git → Branches for the folder, locks and branch before retrying. Keep any files you cannot identify.'
 
 /** Summaries only. Event text, paths in the session store and user names stay on Linux. */
 export interface WslPromptStatus {
@@ -255,7 +255,12 @@ export type WslRequest =
   | { op: 'launch'; session: WslSession; skills?: WslSkillBundle }
   | LinuxSideForkRequest
   /** Makes `<main checkout>.worktrees/<name>` on a new branch `<name>` from `start`, or from HEAD. A session of the workspace then starts there. */
-  | { op: 'worktree'; name: string; timeoutMinutes: number; start?: string }
+  | { op: 'worktree-prepare'; name: string; start?: string }
+  | { op: 'worktree'; name: string; timeoutMinutes: number; start?: string; plan: WorktreePlan }
+  | { op: 'worktree-evidence'; attempt: WorktreeAttempt }
+  | { op: 'worktree-preview'; attempt: WorktreeAttempt }
+  /** Only sent by the host for the exact checkout it has reserved. Never forwarded from renderer arguments. */
+  | { op: 'worktree-cleanup'; attempt: WorktreeAttempt; expected: WorktreePreview; deleteBranch: boolean; sender?: number }
   | { op: 'fan-out-base'; session: WslSession }
   | { op: 'fan-out-inspect'; name: string }
   /** `rule-worktree`: what this folder is on, and the hash of the CLI's review guide, read just before a rule's session starts in it.
@@ -323,7 +328,11 @@ interface Responses {
   'import-skills': CopyResult[]
   launch: LinuxCommand
   'side-fork': LinuxSideFork
-  worktree: { path: string }
+  'worktree-prepare': WorktreePlan
+  worktree: { path: string; proof?: string }
+  'worktree-evidence': WorktreeEvidence
+  'worktree-preview': WorktreePreview
+  'worktree-cleanup': { branchDeleted: boolean }
   'fan-out-base': { main: string; head: string }
   'fan-out-inspect': { path: string; branch: boolean; folder: boolean; registered: boolean }
   'rule-worktree': { repository: string; head: string; branch: string; guide: string | null }
@@ -350,7 +359,7 @@ export type WslResponse<T extends WslRequest> = Responses[T['op']]
 export type TrustAction = keyof GitTrustStore
 export const trustActions: readonly TrustAction[] = ['isTrusted', 'trust', 'areIncludesApproved', 'approveIncludes', 'areHooksApproved', 'approveHooks']
 export const wslGitWrites = new Set(['stage', 'unstage', 'commit', 'commit-selected', 'discard', 'sync', 'branch', 'amend'])
-export const wslGitCommands = new Set([...wslGitWrites, 'open', 'close', 'rescan', 'trust', 'status', 'diff', 'branches',
+export const wslGitCommands = new Set([...wslGitWrites, 'open', 'close', 'rescan', 'trust', 'status', 'diff', 'branches', 'worktrees',
   'head-commit', 'log', 'log-page', 'commit-details', 'commit-diff', 'cancel'])
 
 /**

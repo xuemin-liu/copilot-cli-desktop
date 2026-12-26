@@ -60,6 +60,19 @@ function fixture() {
     throw error
   }
   if (action === 'processes') return process.stdout.write(JSON.stringify(running()))
+  if (action === 'edit-attempt' || action === 'inspect-attempt') {
+    if (!/^desktop-attempt-[12]-[a-f0-9]{6}$/.test(extra)) throw Error('Unexpected fan-out name.')
+    const folder = root + '.worktrees/' + extra
+    const draft = folder + '/draft.txt'
+    const present = fs.existsSync(folder)
+    if (present && fs.realpathSync(folder) !== folder) throw Error('Unexpected attempt folder.')
+    if (action === 'edit-attempt') return fs.writeFileSync(draft, 'keep this draft', { flag: 'wx' })
+    return process.stdout.write(JSON.stringify({
+      present, registered: git(root, 'worktree', 'list', '--porcelain').split('\n').includes('worktree ' + folder),
+      branch: git(root, 'branch', '--list', extra, '--format=%(refname:short)').trim() === extra,
+      draft: fs.existsSync(draft) ? fs.readFileSync(draft, 'utf8') : null,
+    }))
+  }
   if (action === 'edit') return fs.writeFileSync(feature + '/note.txt', 'edited in Linux\n')
   if (action === 'move') return fs.renameSync(feature + '/note.txt', feature + '/moved.txt')
   if (action === 'change-mail') return fs.appendFileSync(feature + '/mail.eml', 'edited')
@@ -176,7 +189,7 @@ if (!process.versions.electron) {
   const { DEFAULT_DESKTOP_CONFIG, writeDesktopConfig, createWorkspaceProfile } = await import('../dist/src/main/desktop-config.js')
   if (phase !== 'restore') await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
     profiles: [{ ...createWorkspaceProfile({ ...distro, root }), manualSessionStart: true }],
-    closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
+    worktreeCleanup: 'safe', closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
   dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
   // No question is expected. One that appears is printed and declined, so the check fails on what it then misses.
   dialog.showMessageBox = async (owner, options) => {
@@ -235,6 +248,8 @@ if (!process.versions.electron) {
       const tabs = (await state()).tabs
       assert.equal(tabs.length, 2)
       assert.equal(new Set(tabs.map(t => t.wslWorktree.path)).size, 2)
+      assert.ok(tabs.every(t => t.wslWorktreeOwner))
+      assert.equal(new Set(tabs.map(t => t.wslWorktreeOwner)).size, 2)
       assert.ok(tabs[0].fanOutGroupId)
       for (const tab of tabs) {
         assert.equal(tab.fanOutGroupId, tabs[0].fanOutGroupId)
@@ -246,6 +261,19 @@ if (!process.versions.electron) {
       }
       assert.deepEqual(await workspaces(), [{ id, root }])
       await capture('fan-out-results')
+      const [edited, clean] = tabs
+      const inspect = tab => JSON.parse(linux('inspect-attempt', temporary, tab.wslWorktree.name))
+      linux('edit-attempt', temporary, edited.wslWorktree.name)
+      assert.deepEqual(inspect(clean), { present: true, registered: true, branch: true, draft: null })
+      // Closing the changed attempt first also checks that its refusal cannot block the next cleanup.
+      await ipc('closeTab', edited.id)
+      await ipc('closeTab', clean.id)
+      await until(() => {
+        const after = inspect(clean)
+        return !after.present && !after.registered && !after.branch
+      }, 'removal of only the clean fan-out attempt', 60_000)
+      assert.deepEqual(inspect(edited), { present: true, registered: true, branch: true, draft: 'keep this draft' })
+      console.log('Verified independent fan-out cleanup, including the retained draft, checkout and branch')
       app.quit()
       return
     }
@@ -313,6 +341,14 @@ if (!process.versions.electron) {
       const status = await ipc('gitStatus', id, repo.id)
       assert.deepEqual(status.untracked.map(entry => entry.path), ['note.txt'])
       assert.ok(view.repos.some(r => r.kind !== 'worktree' && r.folder === root), 'the workspace\'s own repository is still listed')
+      let main = view.repos.find(r => r.folder === root)
+      if (main.state === 'needs-review') main = (await ipc('gitTrust', id, main.id, main.configHash)).repos.find(r => r.id === main.id)
+      const worktrees = () => ipc('gitWorktrees', id, main.id)
+      const rows = await worktrees()
+      const using = rows.find(row => row.path === feature)
+      assert.equal(using.linux.origin, 'existing')
+      assert.deepEqual(using.linux.sessions, [tab.title])
+      assert.equal(rows.find(row => row.path === other).linux.origin, 'existing')
       console.log('Verified: Git panel lists ' + repo.folder + ' on ' + repo.branch + ' with untracked ' + JSON.stringify(status.untracked.map(e => e.path)))
 
       // Use the real folder, Linux worker and Windows share. Capture the final shell calls without starting any viewers.
@@ -419,6 +455,24 @@ if (!process.versions.electron) {
       await capture('3-used-by')
       await ui('document.querySelector(".input-dialog-actions button[type=button]")?.click()')
       await capture('4-two-sessions')
+      // An actual CLI launch, PTY shutdown and cleanup in the original distribution. This workspace
+      // also has a session at its root and another in a hand-made checkout, both of which must survive.
+      await ipc('createTab', 'new', id, 'Cleanup check', { worktree: true })
+      const creator = await until(async () => (await state()).tabs.find(t => t.wslWorktreeOwner && t.status === 'running'),
+        'a running creator session', 120_000)
+      const checkout = creator.wslWorktree
+      assert.equal(checkout.path, root + '.worktrees/' + checkout.name)
+      const before = (await worktrees()).find(row => row.path === checkout.path)
+      assert.equal(before.linux.origin, 'desktop')
+      assert.deepEqual(before.linux.sessions, [creator.title])
+      await ipc('closeTab', creator.id)
+      const after = await until(async () => {
+        const current = await worktrees()
+        return current.some(row => row.path === checkout.path) ? null : current
+      }, 'safe cleanup of the verified checkout and branch')
+      assert.deepEqual(after.map(row => row.path).sort(), [root, feature, other].sort())
+      assert.equal((await state()).tabs.length, 2)
+      console.log('Verified clean creator close and retention of existing worktrees in ' + distro.name)
       app.quit()
       return
     }
