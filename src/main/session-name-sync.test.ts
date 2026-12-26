@@ -82,10 +82,10 @@ test('the name tracker records only known submitted rename targets', () => {
   const edits: TitleInput[] = []
   const draft = new PromptDraft({}, input => edits.push(input))
   for (const key of ['/rename Earlier  title', '\r', '/rename Cancelled', '\x03', '/rename Known', '\x1b[D', '\x1b[C', '\r',
-    '/rename Unknown', '\x1b[D', 'x', '\r', '/rename Recalled', '\x1b[D', '\x1b[A', '\r', '/rename Combined\x1b[D\r', '/resume', '\r']) draft.note(key)
+    '/rename Unknown', '\x1b[D', 'x', '\r', '/rename Recalled', '\x1b[D', '\x1b[A', '\r', '/rename Combined\x1b[D\r', '/resume', '\r', '\x1b', '/resume other', '\r']) draft.note(key)
   assert.deepEqual(edits, [
     { kind: 'rename', name: 'Earlier title' }, { kind: 'rename', name: 'Known' },
-    { kind: 'uncertain' }, { kind: 'uncertain' }, { kind: 'rename', name: 'Combined' }, { kind: 'switch' },
+    { kind: 'uncertain' }, { kind: 'uncertain' }, { kind: 'rename', name: 'Combined' }, { kind: 'panel' }, { kind: 'switch' },
   ])
 })
 

@@ -109,7 +109,7 @@ const PANEL_COMMANDS = new Set([
   '/changelog', '/login', '/logout', '/rename', '/rewind', '/undo', '/statusline', '/footer',
 ])
 
-export type TitleInput = { kind: 'rename'; name: string } | { kind: 'uncertain' } | { kind: 'switch' }
+export type TitleInput = { kind: 'rename'; name: string } | { kind: 'uncertain' } | { kind: 'switch' } | { kind: 'panel' }
 
 /**
  * What the prompt box holds, as far as the keys pressed can tell. The desktop types into the session only while it is empty,
@@ -142,6 +142,8 @@ export class PromptDraft {
       && (this.empty ? this.contextText === '' : this.canAttachContext)
       && Date.now() - this.lastSubmitAt >= 2_000
   }
+  private sessionPanel = false
+  get sessionPanelOpen(): boolean { return this.sessionPanel && this.panelOpen }
   private pickerShowing: boolean
   private commandSubmitted = false
   private resumePending: 'possible' | 'explicit' | null = null
@@ -149,7 +151,7 @@ export class PromptDraft {
   /** A resume picker or command can redraw another conversation before the store binding changes. */
   get awaitingConversation(): boolean { return this.resumePending !== null }
   get explicitResumePending(): boolean { return this.resumePending === 'explicit' }
-  conversationIdentified(): void { this.resumePending = null }
+  conversationIdentified(): void { this.resumePending = null; this.sessionPanel = false }
 
   /** Only built-in controls can open a panel without starting a turn. Unknown slash
    * commands may be project skills, even if an earlier panel is still being tracked. */
@@ -291,11 +293,12 @@ export class PromptDraft {
       if (last === '\r' && mayBeCommand && (sentText === null || /^\/(?:resume|continue|sessions?|history)\b/i.test(sentText))) {
         // Unknown text (e.g. a history recall) must never downgrade a known switch.
         if (sentText !== null) {
-          this.onTitleInvalidated?.({ kind: 'switch' })
+          this.sessionPanel = !/\s/.test(sentText)
+          this.onTitleInvalidated?.({ kind: this.sessionPanel ? 'panel' : 'switch' })
           this.resumePending = 'explicit'
         } else this.resumePending ??= 'possible'
       }
-      if (last === '\x03') { this.panelOpen = false; submission = null }
+      if (last === '\x03') { this.promptConfirmed(); submission = null }
       else if (mayBeCommand) this.panelOpen = true
       // Anything else leaves a panel as it was: an Enter, or text and an Enter, may have gone to the panel itself.
       this.lineStart = 'none'
@@ -409,7 +412,7 @@ export class PromptDraft {
   get panelMayBeOpen(): boolean { return this.panelOpen }
 
   /** The person confirmed the CLI's prompt is showing, so no panel is open. */
-  promptConfirmed(): void { this.panelOpen = false }
+  promptConfirmed(): void { this.panelOpen = false; this.sessionPanel = false }
 
   /** The desktop typed that command itself, and it is known to open no dialog. */
   commandOpensNoDialog(): void { this.clearCommand() }
@@ -437,7 +440,7 @@ export class PromptDraft {
 
   private clearCommand(): void {
     this.commandSubmitted = false
-    this.panelOpen = false
+    this.promptConfirmed()
     this.commandEntry = null
     this.recallUnderHints = false
   }

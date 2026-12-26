@@ -6869,6 +6869,9 @@ function trackSessionName(tabId: string, env: NodeJS.ProcessEnv, picker: boolean
   cancelGeneratedRename(tabId)
   sessionNameRoots.set(tabId, copilotSessionRoot(env))
   promptDrafts.set(tabId, new PromptDraft({ awaitingFirstEnter: picker }, input => {
+    // Opening a picker does not change the recipient. Hold the command
+    // until dismissal and recheck its original binding before delivery.
+    if (input.kind === 'panel') return
     titleRequests.get(tabId)?.abort()
     // An untracked command breaks the ordering proof for older names. A
     // dismissed switch panel leaves it intact until the recipient changes.
@@ -6947,10 +6950,12 @@ async function readSessionName(tabId: string): Promise<void> {
   let match = -1
   if (sent && read.value?.userNamed) {
     if (changed) {
-      // The first read establishes the baseline. It cannot prove that
-      // earlier, differently named commands were already applied.
-      match = sent.findIndex((entry, index) => (previous || index === 0)
-        && entry.title === name && entry.at <= read.mtimeMs)
+      // An exact next name cannot discard a different pending command.
+      // A file timestamp may lag Enter on Linux. Require ordering evidence
+      // only to skip other names, never infer a skip from the first read.
+      const hasBaseline = generated || request?.copilotName !== undefined
+      match = sent.findIndex((entry, index) => entry.title === name &&
+        (index === 0 || (previous && (hasBaseline || entry.at <= read.mtimeMs))))
     } else if (correction) match = sent.length - 1
   }
   if (sent && read.value && match >= 0) {
@@ -6961,12 +6966,6 @@ async function readSessionName(tabId: string): Promise<void> {
     if (generated) generated.previous = read.value
     if (request) request.copilotName = read.value
     return
-  }
-  // A newer manual change outside the tracked sequence supersedes it.
-  // Reusing a skipped name later is not proof of a delayed confirmation.
-  if (changed && read.value?.userNamed && last && read.mtimeMs >= last.at
-    && !sent?.some(entry => entry.title === name)) {
-    renamesSent.delete(tabId)
   }
   if (generated && read.value?.userNamed && read.value.name !== current.title
     && (!generated.previous?.userNamed || generated.previous.name !== read.value.name)) {
@@ -6988,12 +6987,10 @@ async function sendSessionRename(tabId: string, closing = false): Promise<boolea
   if (generated) {
     const { session, sessionId } = generated
     const draft = promptDrafts.get(tabId)
-    // PromptDraft invalidates this request on new switch commands. An older
-    // recall or cancelled picker does not override a fresh recipient check.
-    if (!draft || !sameSessionRecipient(tabId, session, sessionId)
+    if (!draft || draft.sessionPanelOpen || !sameSessionRecipient(tabId, session, sessionId)
       || (!closing && (!draft.empty || !draft.quiet() || inputTransitionPending(tabId)))) return false
     const ready = await session.prepareMeetingDelivery(sessionId)
-    if (!ready() || generatedRenames.get(tabId) !== generated || promptDrafts.get(tabId) !== draft
+    if (!ready() || draft.sessionPanelOpen || generatedRenames.get(tabId) !== generated || promptDrafts.get(tabId) !== draft
       || !sameSessionRecipient(tabId, session, sessionId)) return false
   }
   return typeSessionRename(tabId, closing, generated)
@@ -15045,16 +15042,19 @@ type TitleRequest = AbortController & { copilotName?: CopilotSessionName | null 
 const titleRequests = new Map<string, TitleRequest>()
 const retryTitle = 'Wait for the last command to finish, then try again.'
 
-// A poll can jump from A to C over B, or see the first C of C, B, C.
-// Once the observed name is also a later outstanding target there is no
-// way to tell which happened. Give the commands time to settle, then use
-// the saved name as the baseline instead of guessing that a future B is old.
+// A user-named file can be rewritten without changing its name. Even a
+// previously observed name may hide several saves between polls. The
+// timestamp alone cannot distinguish those from a metadata-only update.
 function readyForHistoryTitle(tabId: string): boolean {
   const saved = copilotNames.get(tabId)
   const pending = renamesSent.get(tabId)
-  if (!saved?.value?.userNamed || !pending?.length) return true
-  const latest = pending.findLastIndex(entry => entry.title === saved.value?.name && entry.at <= saved.mtimeMs)
-  if (latest < 1) return true
+  if (!pending?.length || !saved?.value?.userNamed) return true
+
+  // Keep genuinely delayed submissions when the file clearly predates
+  // them. Around Enter, allow for coarse clocks and wait for a fresh
+  // baseline even when the file still has its original name.
+  const latest = pending.findLastIndex(entry => entry.at <= saved.mtimeMs + 2_000)
+  if (latest < 0) return true
   if (Date.now() - pending[latest]!.at < 2_000) return false
   pending.splice(0, latest + 1)
   if (!pending.length) renamesSent.delete(tabId)
