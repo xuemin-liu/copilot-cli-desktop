@@ -65,6 +65,7 @@ if (!process.versions.electron) {
 
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     const one = createWorkspaceProfile(projects.one)
+    one.tabs = [{ title: one.name, lastSessionId: null }]
     const two = createWorkspaceProfile(projects.two)
     await writeDesktopConfig(join(userData, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [one, two], activeProfileId: one.id,
       closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
