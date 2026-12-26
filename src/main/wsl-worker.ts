@@ -47,6 +47,12 @@ const profileId = process.argv[2]!
 const root = process.argv[3]!
 const directories = wslToolDirectories((process.env.PATH ?? '').split(':').slice(0, Number(process.argv[4] ?? 0)))
 const configuredPath = directories.length > 0
+// A connected workspace can outlive an nvm installation. Check before resolving a CLI, including
+// before operations that mask errors or change state. Git checks at its own resolution point.
+const cliRequests: ReadonlySet<WslRequest['op']> = new Set([
+  'launch', 'cli-version', 'clis', 'rule-preflight', 'quota', 'tier-catalog',
+  'switch-read', 'switch-create', 'packs', 'change-pack', 'plugins', 'change-plugin',
+])
 const picker = profileId === 'picker'
 const migration = profileId === 'migration'
 const isRelay = profileId === 'meeting' || profileId === 'tools'
@@ -374,10 +380,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     return invoke()
   }
   await verifyRoot()
-  if (configuredPath && (request.op === 'launch' || request.op === 'cli-version' || request.op === 'clis'
-    || request.op === 'rule-preflight' || request.op === 'quota' || request.op === 'tier-catalog')) {
-    await verifyLinuxToolDirectories(directories)
-  }
+  if (configuredPath && cliRequests.has(request.op)) await verifyLinuxToolDirectories(directories)
   switch (request.op) {
     case 'session-title': {
       const title = await linuxSessionTitle(root, request.source).catch(() => { throw new Error('Could not verify Linux session history.') })

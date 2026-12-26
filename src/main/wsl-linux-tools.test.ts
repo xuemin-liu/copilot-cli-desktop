@@ -9,7 +9,7 @@ import { WslCliVersions } from './wsl-cli-versions.js'
 import { linuxClis } from './wsl-linux-session.js'
 import { inspectLinuxTools, linuxCliVersion, resolveLinuxGit, verifyLinuxToolDirectories } from './wsl-linux-tools.js'
 import { wslLaunch } from './wsl-process.js'
-import { encodeFrame } from './wsl-protocol.js'
+import { encodeFrame, type WslRequest } from './wsl-protocol.js'
 import { WslToolSelection } from './wsl-tool-settings.js'
 import { checkWslToolReport } from './wsl-tools.js'
 
@@ -62,6 +62,7 @@ test('a bundled worker sees a live upgrade and cannot fall back to the old CLI w
   await symlink(process.execPath, join(nvm, 'node'))
   await tool(nvm, 'codex', 'echo 0.2.0')
   await tool(local, 'codex', 'echo 0.1.0')
+  await tool(local, 'copilot', 'echo 1.0.0')
   class LinuxClient extends WslClient {
     protected override async prepareWorker() {
       const bundle = await readFile(new URL('./wsl-worker.bundle.mjs', import.meta.url))
@@ -83,7 +84,19 @@ test('a bundled worker sees a live upgrade and cannot fall back to the old CLI w
   await rm(nvm, { recursive: true })
   await versions.recheck('tab')
   assert.equal(installed(), null)
-  await assert.rejects(client.call({ op: 'clis' }), /missing.*reset/)
+  const source = { cli: 'codex', id: '45e2a568-f602-49c7-952b-00ce0012cd89', launchId: null } as const
+  const requests: WslRequest[] = [
+    { op: 'clis' },
+    { op: 'packs', cli: 'codex', explicitOnly: false },
+    { op: 'change-pack', cli: 'codex', explicitOnly: false, target: join(home, '.codex/skills'),
+      change: { action: 'forget', id: 'example', token: 'stale' } },
+    { op: 'plugins', explicitOnly: false },
+    { op: 'change-plugin', explicitOnly: false, target: join(home, '.copilot'), change: { action: 'install', value: 'owner/example' } },
+    { op: 'switch-read', source },
+    { op: 'switch-create', source, revision: 'stale',
+      destination: { cli: 'copilot', operation: '12de3729-1d02-4753-9faf-01abe18e520e', title: 'Example' } },
+  ]
+  for (const request of requests) await assert.rejects(client.call(request), /Linux tool directory .*missing.*reset/, request.op)
   client.close()
   assert.equal(installed(), undefined)
 })

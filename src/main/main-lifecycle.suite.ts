@@ -14677,12 +14677,32 @@ test('a WSL schedule checks the Linux folder twice and launches without a GitHub
   assert.equal((asked.find(item=>item.op==='launch')!.request.session as {automatic:string}).automatic,'schedule')
 }))
 
+test('a WSL schedule holds the active tool paths while preparing its session', async () => fixture(async (h, directory) => {
+  const { project, answers, start } = await linuxReviews(h, directory)
+  h.createTestWindow()
+  h.answerMessageBoxes(1)
+  const paths = ['/opt/node/bin']
+  answers['code-pin'] = () => ({ identity: 'a'.repeat(64), head: start })
+  answers.launch = async () => {
+    const saved = await h.request('desktop:wsl-save-tool-paths', project.wsl!, paths)
+    assert.deepEqual(saved, { active: [], saved: paths })
+    return { program: '/usr/bin/copilot', args: ['--linux'], version: '1.0.105', warning: null, sessionId: SOURCE }
+  }
+  await h.scheduleBeforeRestore(project.id, 'copilot')
+  assert.equal(h.spawns.length, 1)
+  assert.ok(!h.spawns[0]!.args.includes('tool-dir'))
+}))
+
 test('a WSL schedule refuses a changed Linux identity before spawn',async()=>fixture(async(h,directory)=>{
   const {project,answers,start}=await linuxReviews(h,directory)
   let checks=0
   answers['code-pin']=()=>({identity:(++checks===1?'a':'b').repeat(64),head:start})
   await assert.rejects(h.scheduleBeforeRestore(project.id,'copilot'),/changed/)
   assert.equal(h.spawns.length,0)
+  h.createTestWindow()
+  h.answerMessageBoxes(1)
+  const paths = ['/opt/node/bin']
+  assert.deepEqual(await h.request('desktop:wsl-save-tool-paths', project.wsl!, paths), { active: paths, saved: paths })
 }))
 
 test('a WSL rule refuses an account change between preflight and checkout',async()=>fixture(async(h,directory)=>{

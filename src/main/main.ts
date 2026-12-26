@@ -7372,47 +7372,52 @@ async function launchProjectSchedule(row: ProjectSchedule, occurrence: string, c
   authorized()
   if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new LaunchBlocked('Tab limit reached. Close a session before retrying.')
   if (profile.wsl) {
-    const client = wsl.forProfile(projectId)
-    const pin = await client.call({ op: 'code-pin' }).catch(() => null)
-    if (!pin || !fullCommit(pin.head) || !/^[a-f0-9]{64}$/.test(pin.identity))
-      throw new LaunchBlocked('Open the WSL distribution and check Linux Git and project trust.')
-    let session: PtySession | undefined
-    let scheduleTab=''
-    let consumed = false
-    const title = scheduleTitle(row)
-    await startWslTab(profile, {
-      cli, title, launch: profile.launch, preset: profile.permissionPreset, resumeMode:'new', id:null,
-      ...(cli === 'copilot' ? {} : { config: profile.otherCli?.[cli] }),
-    }, false, undefined, undefined, undefined, (id, created) => {
-      session = created
-      scheduledTabs.set(created,row.id)
-      scheduleTab=id
-    }, undefined, {
-      action: 'schedule', authorized,
-      async guard(root) {
-        const live = await client.call({ op:'code-pin' })
-        if (root !== profile.wsl?.root || live.identity !== pin.identity || live.head !== pin.head)
-          throw new LaunchBlocked('Linux checkout changed. Check the project before retrying.')
-      },
-      initialArgs(file) {
-        authorized()
-        if (consumed || Date.now()-row.history[0]!.at > SCHEDULE_LATE_MS) throw new LaunchBlocked('Launch cancelled or too late.')
-        consumed = true
-        return scheduledArgs(cli,occurrence,row.text,file)
-      },
-    })
-    if (!consumed) throw new LaunchBlocked('Check the Linux CLI and project settings before retrying.')
-    const tab=tabsState.tabs.find(t=>t.id===scheduleTab)
-    if (cli==='copilot' && tab?.lastSessionId && session && linuxTabProfile(tab,session)) {
-      const store=workflows()
-      // The prompt is already running. A tracking failure must not offer to launch it again.
-      try {
-        if (store && !store.active(tab.lastSessionId)) store.submitted(tab.lastSessionId,projectId,row.text,{...taskContext(tab),origin:'automation'})
-      } catch (error) {
-        taskWarnings.warn(tab, error instanceof WorkflowTaskLimitError ? 'capacity' : 'save')
+    const release = holdStartingWorkspace(projectId)
+    try {
+      const client = wsl.forProfile(projectId)
+      const pin = await client.call({ op: 'code-pin' }).catch(() => null)
+      if (!pin || !fullCommit(pin.head) || !/^[a-f0-9]{64}$/.test(pin.identity))
+        throw new LaunchBlocked('Open the WSL distribution and check Linux Git and project trust.')
+      let session: PtySession | undefined
+      let scheduleTab=''
+      let consumed = false
+      const title = scheduleTitle(row)
+      await startWslTab(profile, {
+        cli, title, launch: profile.launch, preset: profile.permissionPreset, resumeMode:'new', id:null,
+        ...(cli === 'copilot' ? {} : { config: profile.otherCli?.[cli] }),
+      }, false, undefined, undefined, undefined, (id, created) => {
+        session = created
+        scheduledTabs.set(created,row.id)
+        scheduleTab=id
+      }, undefined, {
+        action: 'schedule', authorized,
+        async guard(root) {
+          const live = await client.call({ op:'code-pin' })
+          if (root !== profile.wsl?.root || live.identity !== pin.identity || live.head !== pin.head)
+            throw new LaunchBlocked('Linux checkout changed. Check the project before retrying.')
+        },
+        initialArgs(file) {
+          authorized()
+          if (consumed || Date.now()-row.history[0]!.at > SCHEDULE_LATE_MS) throw new LaunchBlocked('Launch cancelled or too late.')
+          consumed = true
+          return scheduledArgs(cli,occurrence,row.text,file)
+        },
+      })
+      if (!consumed) throw new LaunchBlocked('Check the Linux CLI and project settings before retrying.')
+      const tab=tabsState.tabs.find(t=>t.id===scheduleTab)
+      if (cli==='copilot' && tab?.lastSessionId && session && linuxTabProfile(tab,session)) {
+        const store=workflows()
+        // The prompt is already running. A tracking failure must not offer to launch it again.
+        try {
+          if (store && !store.active(tab.lastSessionId)) store.submitted(tab.lastSessionId,projectId,row.text,{...taskContext(tab),origin:'automation'})
+        } catch (error) {
+          taskWarnings.warn(tab, error instanceof WorkflowTaskLimitError ? 'capacity' : 'save')
+        }
       }
+      return session?.lastSessionId ?? null
+    } finally {
+      release()
     }
-    return session?.lastSessionId ?? null
   }
   if (cli === 'claude' && !await claudeProjectTrusted([profile.path])) throw new LaunchBlocked('Open Claude Code and review folder trust first.')
   let launched: PtySession | undefined
