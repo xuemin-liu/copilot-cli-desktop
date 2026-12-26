@@ -6,6 +6,7 @@ import { appendFile, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writ
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { wslLaunch } from './wsl-process.js'
 import { encodeFrame, FrameReader, type WslRequest } from './wsl-protocol.js'
@@ -60,6 +61,19 @@ test('WSL desktop helper keeps files on Linux and verifies the sole live Copilot
     assert.equal(error, undefined)
     return result
   }
+  const create = async (sessionId: string) => {
+    const folder = join(root, 'session-state', sessionId)
+    await mkdir(folder, { recursive: true })
+    await writeFile(join(folder, 'events.jsonl'), JSON.stringify({ type: 'session.start', data: {
+      sessionId, startTime: new Date().toISOString(), context: { cwd: root },
+    } }) + '\n')
+    return folder
+  }
+  const folder = await create(id)
+  const log = join(folder, 'events.jsonl')
+  // Resume an existing conversation spanning more than one 16 MiB live page.
+  const record = JSON.stringify({ type: 'tool.execution_complete', data: { output: 'x'.repeat(1024 * 1024) } }) + '\n'
+  await appendFile(log, record.repeat(17))
   const program = await readFile(new URL('./wsl-tool-helper.bundle.mjs', import.meta.url), 'utf8')
   const { dir } = await call({ op: 'tools', cli: 'copilot', sessionId: id, launchId, bundle: { desktop: true, browserGuide: '', program } })
   const testCli = `
@@ -75,19 +89,17 @@ test('WSL desktop helper keeps files on Linux and verifies the sole live Copilot
   t.after(() => { cli.kill() })
   const lines = createInterface({ input: cli.stdout })
   assert.deepEqual(JSON.parse((await once(lines, 'line'))[0]), [dir + '/desktop.sh', dir + '/desktop.md', null])
-  const create = async (sessionId: string) => {
-    const folder = join(root, 'session-state', sessionId)
-    await mkdir(folder, { recursive: true })
-    await writeFile(join(folder, 'events.jsonl'), JSON.stringify({ type: 'session.start', data: {
-      sessionId, startTime: new Date().toISOString(), context: { cwd: root },
-    } }) + '\n')
-    await writeFile(join(folder, 'inuse.' + cli.pid + '.lock'), '')
-    return folder
-  }
   const proof = () => call({ op: 'desktop-current' })
-  assert.equal(await proof(), 'unavailable', 'wait for Copilot to record the conversation')
-  const folder = await create(id)
-  assert.equal(await proof(), 'current')
+  const lock = 'inuse.' + cli.pid + '.lock'
+  assert.equal(await proof(), 'unavailable', 'wait for Copilot to take the lock')
+  await appendFile(log, '{"type":"session.resume","data":{}}\n')
+  await writeFile(join(folder, lock), '')
+  assert.equal(await proof(), 'current', 'verify the full resumed history on the first request')
+  await appendFile(log, '{"type":"tool.execution_complete",')
+  const duringWrite = proof()
+  await delay(100)
+  await appendFile(log, '"data":{}}\n')
+  assert.equal(await duringWrite, 'current', 'an append completed during verification keeps the same launch')
   const run = async (...args: string[]) => {
     const answer = once(lines, 'line')
     cli.stdin.write(JSON.stringify(args) + '\n')
@@ -124,8 +136,9 @@ test('WSL desktop helper keeps files on Linux and verifies the sole live Copilot
   assert.equal((await readdir(dir)).filter(name => name.endsWith('.png')).length, 4)
   assert.equal(await proof(), 'current')
   const retained = await create(randomUUID())
+  await writeFile(join(retained, lock), '')
   assert.equal(await proof(), 'changed')
-  await rm(join(retained, 'inuse.' + cli.pid + '.lock'))
-  await appendFile(join(folder, 'events.jsonl'), '{"type":"session.resume","data":{}}\n')
+  await rm(join(retained, lock))
+  await appendFile(log, '{"type":"session.resume","data":{}}\n')
   assert.equal(await proof(), 'changed', 'a return to the original conversation is a new launch')
 })

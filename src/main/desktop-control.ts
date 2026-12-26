@@ -299,7 +299,8 @@ export class DesktopControl {
     const control = this.tabs.get(tabId)
     if (!control) throw new DesktopControlError(this.host.sessionRefusal(tabId) ?? 'Restart this session to use desktop control.')
     if (control.scope === 'session') return
-    if (control.action || control.turn?.state === 'waiting') throw new DesktopControlError('A desktop request is already pending.', 409)
+    // A WSL helper must receive and confirm its ticket before the toolbar can extend its short lease.
+    if (control.action || control.turn?.state === 'waiting' || control.turn?.confirm) throw new DesktopControlError('A desktop request is already pending.', 409)
     control.action = control.lifetime.signal
     try {
       await this.admit(tabId, control)
