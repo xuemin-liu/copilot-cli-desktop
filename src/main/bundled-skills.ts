@@ -253,10 +253,12 @@ export class TrustScreenTracker {
     this.tail = ''
   }
 
-  noteInput(data: string): void {
+  noteInput(data: string, now = Date.now()): void {
     // Keys alone prove nothing about the screen: text and Enter may have gone to a loading screen that ignores them, with the
     // trust screen still to come. Only an Enter on the trust screen counts, as its possible answer.
     if (!this.active || !data.includes('\r')) return
+    // New output may have settled before this key without another redraw to end the watch.
+    if (!this.blocked(now)) return this.reset()
     this.entered = true
     this.tail = ''
   }

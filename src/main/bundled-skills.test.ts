@@ -188,6 +188,8 @@ test('trust screen tracker: refuses while the prompt may be up, allows once the 
   tracker.noteOutput('\x1b[H> ', now)
   assert.equal(tracker.blocked(now + 10), true, 'composer output that has not settled yet')
   assert.equal(tracker.blocked(now += 1_000), false, 'composer back and settled')
+  tracker.noteInput('\r', now)
+  assert.equal(tracker.blocked(now), false, 'empty Enter after the prompt settled cannot reopen trust')
   tracker.noteOutput('more output', now)
   assert.equal(tracker.blocked(now += 1_000), false)
 

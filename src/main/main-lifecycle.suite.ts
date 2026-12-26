@@ -172,7 +172,7 @@ interface Harness {
   wslAttachmentDraft(id: string): { empty: boolean; confirmRecipient: boolean }
   /** Answers in place of a Linux worker and the WSL folder picker, which no test machine is asked to have. `root` is
    * set when the request went through a session's connection rooted in a worktree. */
-  stubWsl(call: (profileId: string, request: { op: string; path?: string }, root?: string) => unknown, browse: (path: string) => string, connected?: () => boolean): void
+  stubWsl(call: (profileId: string, request: { op: string; path?: string }, root?: string) => unknown, browse: (path: string) => string, connected?: () => boolean, opened?: () => void): void
   /** After `stubWsl`: sessions can start, on an inert terminal, and nothing here ever runs wsl.exe. */
   startableWsl(): void
   /** The app's own rules, without their timer. */
@@ -1006,10 +1006,10 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
             state.resolution = { kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '1.0.82', error: null, pathAdditions: ['C:/Program Files/nodejs'] }; syncWorkspaceState(); },
           createMain: () => createSessionTab(),
-          stubWsl(call, browse, connected = () => true) {
+          stubWsl(call, browse, connected = () => true, opened = () => {}) {
             const rootOf = id => desktopConfig.profiles.find(profile => profile.id === id)?.wsl?.root;
-            wsl.forProfile = id => ({ open: async () => {}, call: async request => call(id, request) });
-            wsl.forSession = (id, root) => ({ call: async request => call(id, request, root == null || root === rootOf(id) ? undefined : root) });
+            wsl.forProfile = id => ({ open: async () => opened(), call: async request => call(id, request) });
+            wsl.forSession = (id, root) => ({ open: async () => opened(), call: async request => call(id, request, root == null || root === rootOf(id) ? undefined : root) });
             wsl.existingSession = (id, root) => {
               const target = desktopConfig.profiles.find(profile => profile.id === id)?.wsl;
               return connected() && target ? { ...wsl.forSession(id, root), started: true, target: { ...target, root: root ?? target.root } } : undefined;
@@ -1646,9 +1646,9 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               idleCopilotPrompt: { get: () => control.screen },
               wslPasteComposer: { get: () => control.screen === 'empty' ? { state: 'empty' } : session.composer },
               copilotInputFrame: { get: () => control.screen === 'draft' ? { empty: false, controls: '', outside: '',
-                body: displayed().split('\\n') ?? [] } : null },
+                body: displayed()?.split('\\n') ?? [] } : null },
               composer: { get: () => control.screen === 'draft' ? { state: 'text', cursorAtEnd: true,
-                text: displayed().replace(/\\s+/g, '') ?? '' } : null }
+                text: displayed()?.replace(/\\s+/g, '') ?? '' } : null }
             });
             tabsState = { ...tabsState, tabs: tabsState.tabs.map(t => t.id === tabId ? { ...t, cliVersion: '1.0.105', wslSkills: ['review-pr'] } : t) };
             syncTabState();
@@ -8215,6 +8215,7 @@ test('history rename verifies WSL results and defers to an intervening manual Li
   h.createTestWindow()
   let reply = 'Too many words here'
   let manual = false
+  let connected = false
   const requests: unknown[] = []
   h.stubWsl((_id, request) => {
     if (request.op === 'session-name') return { value: manual ? { name: 'New edit', userNamed: true } : null, stamp: manual ? 10 : 5, ageMs: 0, idle: null }
@@ -8223,16 +8224,20 @@ test('history rename verifies WSL results and defers to an intervening manual Li
       if (reply === 'Stale title') manual = true
       return reply
     }
-  }, path => path)
+  }, path => path, () => connected, () => { connected = true })
   const id = await h.createWslCopilot(profile.id)
   const current = async () => (await h.request('desktop:get-state')).tabs[0]!
   const before = await current()
   const rename = () => h.request<string | null>('desktop:rename-from-history', id)
+  await h.refreshNames()
+  assert.equal(connected, false, 'passive reads leave the worker asleep')
   assert.ok(await rename())
+  assert.equal(connected, true, 'an explicit rename opens the worker before the baseline read')
   assert.equal((await current()).title, before.title)
   reply = 'Stale title'
   assert.equal(await rename(), null)
   assert.equal((await current()).title, before.title)
+  connected = false
   reply = 'WSL title'
   assert.equal(await rename(), null)
   assert.equal((await current()).title, reply)
@@ -9078,6 +9083,44 @@ test('WSL session transfer rejects stale settings, branch, resume and replacemen
   await assert.rejects(async () => h.request('desktop:paste-session-transfer', id, data, true), /changed/)
   assert.equal(made, 1)
   assert.deepEqual(h.spawns.at(-1)!.written, [])
+}))
+
+for (const cli of SESSION_CLIS) test('WSL session transfer keeps a fresh ' + cli + ' prompt after folder trust', async () => fixture(async h => {
+  const profile = configureWsl(h)
+  h.createTestWindow()
+  const data: SessionTransfer = { version: 1, cli: 'copilot', partial: false, text: 'Reviewed text' }
+  const sessionId = cli === 'copilot' || cli === 'claude' ? SOURCE : null
+  h.stubWsl((_id, request) => {
+    if (request.op === 'session-folder') return profile.wsl!.root
+    if (request.op === 'launch') {
+      const args = cli === 'copilot' ? ['--session-id=' + SOURCE] : cli === 'claude' ? ['--session-id', SOURCE] : []
+      return { program: '/bin/' + cli, args, sessionId, version: '1', warning: null }
+    }
+    if (request.op === 'transfer-ready') return true
+  }, path => path)
+  h.startableWsl()
+  h.stubDeliveryHelpers()
+  const id = await h.request<string>('desktop:start-session-transfer', profile.id, cli, data, { settings: transferSettings(profile, cli), worktree: null })
+  const pty = h.spawns.at(-1)!
+  const prompt = cli === 'copilot' ? h.simulateLinuxPrompt(id, async () => null) : null
+  if (prompt) prompt.screen = 'unknown'
+  const paste = async () => h.request('desktop:paste-session-transfer', id, data, true)
+  const key = (input: string) => h.request('desktop:write-tab', id, input)
+  pty.emitData('\x1b[?2004hDo you trust this folder?')
+  await assert.rejects(paste(), /empty CLI prompt/)
+  await key('\r')
+  // The trust answer alone does not prove the prompt is ready.
+  await assert.rejects(paste(), /empty CLI prompt/)
+  pty.emitData('\x1b[2J\x1b[HReady for a prompt')
+  if (prompt) prompt.screen = 'empty'
+  await pause(350)
+  await key('\r')
+  await key('\x1b\r')
+  await key('\x03')
+  if (prompt) await pause(2100)
+  await paste()
+  assert.deepEqual(pty.written, ['\r', '\r', '\x1b\r', '\x03', '\x1b[200~' + transferPrompt(data) + '\x1b[201~'])
+  await assert.rejects(paste(), /changed/)
 }))
 
 test('WSL session transfer binds first discovery only and refuses a changed draft during the final Linux check', async () => fixture(async h => {

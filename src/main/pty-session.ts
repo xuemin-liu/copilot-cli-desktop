@@ -225,7 +225,7 @@ export class PtySession extends EventEmitter {
   /** Called only on an explicit user decision. This one key cannot switch conversations. */
   acceptMeetingFolderOnce(): boolean {
     if (this.meetingFolderTrust !== 'once') return false
-    this.writeInput('\r', true)
+    this.writeInput('\r', 'meeting-trust')
     return true
   }
 
@@ -818,21 +818,23 @@ export class PtySession extends EventEmitter {
 
   /** Terminal replies and known non-switching commands preserve the initial recipient. Prompts and all other input revoke
    * that anchor, including the first automatic meeting prompt. Attachment shortcuts do not answer approvals. */
-  write(data: string, source?: 'add-dir' | 'rename'): void {
-    this.writeInput(data, source !== undefined, source !== undefined)
+  write(data: string, source?: 'add-dir' | 'rename' | 'empty-enter'): void {
+    this.writeInput(data, source === 'add-dir' || source === 'rename' ? 'command' : source)
   }
 
-  private writeInput(data: string, preserveRecipient: boolean, desktopCommand = false): void {
+  private writeInput(data: string, source?: 'command' | 'meeting-trust' | 'empty-enter'): void {
+    const desktopCommand = source === 'command'
     if (!this.pty || !data || data === '\u001b[200~\u001b[201~') return
     this.deliveryRevision++
     if (!isTerminalReply(data)) {
       this.stopWatchingMeetingTrust()
-      if (!preserveRecipient) this.initialDeliverySessionId = null
+      if (!desktopCommand && source !== 'meeting-trust') this.initialDeliverySessionId = null
     }
     // What the terminal sends by itself, and a pointer that only moves or scrolls, answers nothing: the badge stays.
     if (data !== '\u001bv' && data !== '\u0016' && !isPassiveTerminalInput(data)) {
       if (/[\r\n]/.test(data)) {
-        this.emit('submit-input')
+        // An isolated Alt+Enter edits a draft. A known trust answer or empty Enter submits no prompt.
+        if (data !== '\x1b\r' && !(data === '\r' && (source === 'empty-enter' || source === 'meeting-trust'))) this.emit('submit-input')
         this.endStartupPrompt()
       }
       if (this.statusValue === 'approval-needed') this.setStatus('running')

@@ -15503,6 +15503,9 @@ async function renameFromHistory(event: IpcMainInvokeEvent, tabId: string): Prom
       const client = await wslSessionClient(profile, live.wslWorktree?.path, tabId)
       if (!linuxCurrent()) return null
       if (cli === 'copilot') {
+        // Unlike background name polling, this explicit request may reopen the Linux worker.
+        await client.open()
+        if (!linuxCurrent()) return null
         if (!await readSessionName(tabId)) return titleUnavailable
         if (!linuxCurrent()) return null
         if (!readyForHistoryTitle(tabId)) return retryTitle
@@ -18923,6 +18926,18 @@ function transferRecipient(event: IpcMainInvokeEvent, tabId: string, digest: str
   return { session, grant, draft, revision: draft.revision, id: grant.sessionId }
 }
 
+/** Classify the person's Enter before the draft and startup trackers consume it. Other PTY writes remain guarded. */
+function emptyTransferEnter(tabId: string, session: PtySession): boolean {
+  const grant = transferGrants.get(session)
+  if (!grant?.linux) return false
+  const other = otherCliInput.get(tabId)
+  const draft = other?.draft ?? promptDrafts.get(tabId)
+  if (!draft?.empty || draft.mayHaveRecalled || draft.beforeFirstEnter || draft.panelMayBeOpen || draft.awaitingConversation) return false
+  if (other) return other.session === session
+  return grant.trust?.blocked() === true || (session.idleCopilotPrompt === 'empty' && session.wslPasteComposer?.state === 'empty'
+    && session.copilotInputFrame?.empty !== false)
+}
+
 ipcMain.handle('desktop:paste-session-transfer', async (event, tabId: unknown, value: unknown, promptConfirmed: unknown) => {
   transferWindow(event)
   if (typeof tabId !== 'string' || promptConfirmed !== true) throw new Error('Confirm the empty CLI prompt before pasting.')
@@ -19198,6 +19213,7 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
   const session = managedTabs.get(tabId)?.session
   const intent = session && wslReviewIntents.get(session)
   const noteInput = (input: string, dialogShown = false) => notePromptInput(tabId, input, dialogShown)
+  const emptyEnter = data === '\r' && !!session && emptyTransferEnter(tabId, session)
   if (session) {
     transferGrants.get(session)?.trust?.noteInput(data)
     quoteTrust.get(session)?.noteInput(data)
@@ -19225,7 +19241,9 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
     }, 300)
     return { gitCursorContextAttached: true }
   }
-  noteInput(data, sessionDialogMayBeOpen(tabId))
+  // A startup trust answer must not reserve a Linux user-message receipt that cannot arrive.
+  if (emptyEnter) promptDrafts.get(tabId)?.note(data)
+  else noteInput(data, sessionDialogMayBeOpen(tabId))
   noteOtherCliInput(tabId, data, Boolean(tab?.wslDistro && session?.screenActivity === 'approval-needed'))
   let voiceArmed = false
   if (session && tab?.cli === 'codex' && !isPassiveTerminalInput(data)) {
@@ -19244,7 +19262,7 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
       }
     }
   }
-  session?.write(data)
+  session?.write(data, emptyEnter ? 'empty-enter' : undefined)
   return voiceArmed ? { gitCursorContextAttached: false, voiceArmed } : { gitCursorContextAttached: false }
 })
 
