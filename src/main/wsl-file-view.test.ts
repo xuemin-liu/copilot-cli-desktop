@@ -51,6 +51,24 @@ test('a preview, quote and refresh stay in their checkout through edits, moves a
   assert.deepEqual(await read(other, path, second.revision), { status: 'unchanged' })
 })
 
+test('WSL previews a mislabeled raster by its bytes but only offers Windows Open for a matching name', async t => {
+  const { root } = await fixture(t)
+  for (const name of ['photo.png', 'photo.jpg']) {
+    await writeFile(join(root, name), png)
+    const image = await read(root, name)
+    assert.ok(image.status === 'ok' && image.kind === 'image', name)
+    assert.equal(image.dataUrl, 'data:image/png;base64,' + png.toString('base64'))
+    assert.equal(image.openable, name === 'photo.png')
+  }
+  await truncate(join(root, 'photo.jpg'), WSL_PREVIEW_LIMIT + 1)
+  const large = await read(root, 'photo.jpg')
+  assert.ok(large.status === 'ok' && large.kind === 'other' && large.reason === 'too-large')
+  assert.equal(large.openable, false)
+  await writeFile(join(root, 'fake.png'), '<html/>')
+  const invalid = await read(root, 'fake.png')
+  assert.ok(invalid.status === 'ok' && invalid.kind === 'other' && !invalid.openable)
+})
+
 test('WSL embeds require a real source, an in-root raster and no links on either side', async t => {
   const { root, other } = await fixture(t)
   const source = '文档/readme.md'

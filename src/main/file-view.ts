@@ -68,19 +68,22 @@ const IMAGE_TYPES: Record<string, string> = {
   ico: 'image/x-icon', svg: 'image/svg+xml', avif: 'image/avif',
 }
 
+function rasterMime(head: Uint8Array): string | null {
+  const header = Buffer.from(head.subarray(0, 12)).toString('latin1')
+  if (header.startsWith('\x89PNG\r\n\x1a\n')) return 'image/png'
+  if (header.startsWith('\xff\xd8\xff')) return 'image/jpeg'
+  if (/^GIF8[79]a/.test(header)) return 'image/gif'
+  if (header.startsWith('RIFF') && header.slice(8) === 'WEBP') return 'image/webp'
+  if (header.startsWith('BM')) return 'image/bmp'
+  if (header.startsWith('\0\0\x01\0')) return 'image/x-icon'
+  if (/^ftypavi[fs]$/.test(header.slice(4))) return 'image/avif'
+  return null
+}
+
 /** Embedded WSL assets and Windows launches require a supported raster name and matching bytes. */
 export function matchesRasterHeader(name: string, head: Uint8Array): boolean {
-  const header = Buffer.from(head.subarray(0, 12)).toString('latin1')
-  switch (IMAGE_TYPES[extensionOf(name)]) {
-    case 'image/png': return header.startsWith('\x89PNG\r\n\x1a\n')
-    case 'image/jpeg': return header.startsWith('\xff\xd8\xff')
-    case 'image/gif': return /^GIF8[79]a/.test(header)
-    case 'image/webp': return header.startsWith('RIFF') && header.slice(8) === 'WEBP'
-    case 'image/bmp': return header.startsWith('BM')
-    case 'image/x-icon': return header.startsWith('\0\0\x01\0')
-    case 'image/avif': return /^ftypavi[fs]$/.test(header.slice(4))
-    default: return false
-  }
+  const mime = rasterMime(head)
+  return mime !== null && IMAGE_TYPES[extensionOf(name)] === mime
 }
 
 /** Extension to highlight.js language name. An extension that is absent is still shown as plain text when it is text. */
@@ -338,9 +341,12 @@ export async function readFileView(root: string, relative: string, known?: strin
     const facts: FileFacts = { path: file.absolute, name, size: file.size, mtimeMs: file.mtimeMs, revision, openable: type.kind !== 'other' && allowed }
     if (type.kind === 'other') return { ...facts, status: 'ok', kind: 'other', reason: type.reason ?? 'unsupported' }
     const limit = Math.min(LIMITS[type.kind], remoteLimit ?? Infinity)
-    if (remoteLimit !== undefined && type.kind === 'image' && Object.hasOwn(IMAGE_TYPES, extensionOf(name))
-      && type.mime !== 'image/svg+xml' && !matchesRasterHeader(name, head)) {
-      return { ...facts, status: 'ok', kind: 'other', reason: 'unsupported', openable: false }
+    if (remoteLimit !== undefined && type.kind === 'image' && type.mime !== 'image/svg+xml') {
+      // A selected image can be previewed by its bytes, even when Windows would use a different file association.
+      const mime = rasterMime(head)
+      if (!mime) return { ...facts, status: 'ok', kind: 'other', reason: 'unsupported', openable: false }
+      type.mime = mime
+      if (IMAGE_TYPES[extensionOf(name)] !== mime) facts.openable = false
     }
     // Windows needs the detected type even if the preview itself cannot fit through the WSL channel.
     const viewer = type.kind

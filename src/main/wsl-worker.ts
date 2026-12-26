@@ -496,7 +496,8 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       if (!entry.ok) return { status: entry.reason === 'outside-workspace' ? 'outside' : 'missing' }
       const result = await readFileView(root, entry.canonical, request.known, undefined, WSL_PREVIEW_LIMIT)
       if (result.status !== 'ok' && result.status !== 'email-bytes') return result
-      return { ...result, openable: false, ...('bytes' in result ? { bytes: Buffer.from(result.bytes).toString('base64') } : {}) }
+      // Preserve the file's launch restrictions. Desktop also checks the Windows path, type and size.
+      return 'bytes' in result ? { ...result, bytes: Buffer.from(result.bytes).toString('base64') } : result
     }
     default: throw new Error('Unknown WSL operation.')
   }

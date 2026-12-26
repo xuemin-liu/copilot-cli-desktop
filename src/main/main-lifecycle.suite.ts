@@ -11609,6 +11609,9 @@ test('WSL Files follows the selected checkout and rejects stale listings and ope
   await activate(one)
   const a = await folder()
   assert.deepEqual(await list(a, first.path), { entries: [{ name: first.path, kind: 'file' }], truncated: false })
+  duringList = () => h.request('desktop:tools-action', project.id, { type: 'select', id: a })
+  assert.deepEqual(await list(a, first.path), { entries: [{ name: first.path, kind: 'file' }], truncated: false },
+    'selecting the active Files tab again must keep the pending listing')
   duringList = () => activate(two)
   assert.equal(await list(a, first.path), null)
   duringList = undefined

@@ -20983,7 +20983,9 @@ ipcMain.handle('desktop:workspace-folder-list', async (event, profileId: unknown
     const listing = context.profile.wsl
       ? await (await wslFolderClient(context, refresh === true)).call({ op: 'list', path: relative })
       : await listWorkspaceFolder(context.root, relative)
-    return workspaceFolderContextCurrent(event, context, !!context.profile.wsl) ? listing : null
+    // Reselecting the active Files tab bumps the selection revision without starting another listing.
+    // Validate the current tab and checkout here. Only opening a file needs an uninterrupted selection.
+    return workspaceFolderContextCurrent(event, context) ? listing : null
   } catch (error) {
     if (workspaceFolderContextCurrent(event, context)) throw error
     return null
@@ -21290,7 +21292,7 @@ ipcMain.handle('desktop:file-read', async (event, profileId: unknown, toolTabId:
     if (result.status === 'ok') {
       result.copyable = supported && validCopySize(result.size)
       const kind = result.kind === 'other' && result.reason === 'too-large' ? result.viewer : result.kind
-      result.openable = supported && wslOpenable(guest, file.path, result.size, kind)
+      result.openable = result.openable && supported && wslOpenable(guest, file.path, result.size, kind)
       if (!supported) result.windowsPathError = 'Windows needs compatible names and a path of up to 259 characters. Use Copy path to work in Linux.'
     }
     if (result.status === 'unchanged') {
