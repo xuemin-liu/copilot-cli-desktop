@@ -281,6 +281,32 @@ test('WSL command boundary rejects file routes, extra authority and malformed in
   }
 })
 
+test('WSL desktop commands only construct bounded window commands and never forward caller paths or authority', () => {
+  const desktop = (command: string, args: unknown[] = [], extra = {}) => ({ kind: 'desktop', command, args, ...extra })
+  const frame = 'f123456789abc', ticket = 'a'.repeat(24)
+  const parse = (tool: object) => parseSessionCommand({ tool })
+  const valid: Array<[string, string[], object]> = [
+    ['status', [], {}], ['windows', [], {}], ['cancel', [], {}], ['acquire', [], {}],
+    ['acquire', [ticket], { ticket }], ['release', [ticket], { ticket }],
+    ['screenshot', [], {}], ['screenshot', ['123'], { target: '123' }], ['focus', ['123'], { windowId: '123' }],
+    ['key', [frame, 'ctrl+s'], { frameId: frame, chord: 'ctrl+s' }],
+    ['move', [frame, '1', '2'], { frameId: frame, x: 1, y: 2 }],
+    ['scroll', [frame, '1', '2', '-3'], { frameId: frame, x: 1, y: 2, dy: -3, dx: 0 }],
+    ['drag', [frame, '1', '2', '3', '4'], { frameId: frame, x: 1, y: 2, toX: 3, toY: 4 }],
+    ['click', [frame, '1', '2', 'right', 'double'], { frameId: frame, x: 1, y: 2, button: 'right', double: true }],
+  ]
+  for (const [command, args, body] of valid) assert.deepEqual(parse(desktop(command, args)), { kind: 'desktop', command, body })
+  assert.deepEqual(parse(desktop('type', [frame], { text: '한글' })), { kind: 'desktop', command: 'type', body: { frameId: frame, text: '한글' } })
+  for (const tool of [
+    desktop('screenshot', ['screen']), desktop('screenshot', ['screen:0']), desktop('screenshot', ['1'], { outputPath: 'C:\\a.png' }),
+    desktop('screenshot', ['1', '-OutputPath', '/tmp/a.png']), desktop('focus', ['-3']), desktop('windows', [], { tabId: 'tab-1' }),
+    desktop('windows', [], { body: {} }), desktop('status', [], { token: 'key' }), desktop('acquire', ['bad']),
+    desktop('click', [frame, '1', 'NaN']), desktop('click', [frame, '1', 2]), desktop('click', [frame, '1', '2', 'other']),
+    desktop('key', [frame, 'enter'], { text: 'x' }), desktop('type', [frame], { text: '한'.repeat(1366) }),
+    desktop('type', [frame, '-File', 'C:\\file']), desktop('type', [frame]), desktop('enable'), desktop('constructor'),
+  ]) assert.throws(() => parse(tool))
+})
+
 test('refuse worktree flags, Windows executables and invalid conversation IDs before PTY launch', async () => {
   const request: WslSession = { cli: 'copilot', title: null, preset: 'default',
     launch: DEFAULT_SESSION_LAUNCH_CONFIG, resumeMode: 'auto-resume', id: '45e2a568-f602-49c7-952b-00ce0012cd89' }

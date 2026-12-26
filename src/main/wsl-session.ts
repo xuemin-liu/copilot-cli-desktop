@@ -263,7 +263,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
       const stop = () => { stopping = true; for (const relay of relays) relay.close() }
       options.signal?.addEventListener('abort', stop, { once: true })
       const connect = async <T>(kind: 'meeting' | 'tools', endpoint: WslRelayEndpoint, open: (relay: WslClient) => Promise<T>): Promise<T | undefined> => {
-        const label = kind === 'meeting' ? 'meetings' : 'browser and terminal helpers'
+        const label = kind === 'meeting' ? 'meetings' : 'session tools'
         const relay = new WslClient(kind, client.target, { relay: endpoint, disconnected: () => {
           if (!stopping) session.emit('log', '\r\nWSL ' + label + ' are unavailable. Restart this tab to reconnect.\r\n')
         } })
@@ -283,12 +283,14 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
         const program = await readFile(new URL('./wsl-tool-helper.bundle.mjs', import.meta.url), 'utf8')
         // A new name each time cannot replace a server in the person's own Codex settings.
         const server = 'desktop-session-' + randomBytes(10).toString('hex')
-        const folder = await relay.call({ op: 'tools', cli, sessionId: command.sessionId, bundle: {
+        const folder = await relay.call({ op: 'tools', cli, sessionId: command.sessionId, launchId, bundle: {
           program, terminal: endpoint.terminal,
+          ...(endpoint.desktop ? { desktop: true } : {}),
           browserGuide: 'Use absolute paths on Linux storage.\n\n' + browserInstructions('linux'),
           ...(cli === 'copilot' ? { gitNotesGuide: WSL_GIT_NOTES_GUIDE } : {}),
           ...(cli === 'codex' ? { codex: { program: command.program, server } } : {}),
         } })
+        await endpoint.desktop?.connect(() => relay.call({ op: 'desktop-current' }))
         const mcp = cli === 'codex' && folder.node
           ? wslCodexMcpArgs(folder.dir, folder.node, server, createHash('sha256').update(program).digest('hex')) : []
         if (cli === 'codex') endpoint.codexTools(mcp.length > 0)

@@ -291,6 +291,9 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     return seat.request(request, step => send({ event: 'review-step', id, step }))
   }
   if (isRelay) {
+    if (request.op === 'desktop-current' && profileId === 'tools' && relay) {
+      return relay.desktopProof().catch(() => 'unavailable')
+    }
     if (request.op === 'prompt-status' && profileId === 'meeting' && relay) {
       // Never forward an exception containing Linux event data or filesystem paths.
       try { return await relay.probe(request) } catch { return null }
@@ -299,7 +302,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       throw new Error('Only one matching helper can run on this connection.')
     }
     const helper = request.op === 'tools'
-      ? new LinuxSessionRelay(root, request.sessionId, send, request.cli, request.bundle)
+      ? new LinuxSessionRelay(root, request.sessionId, send, request.cli, request.bundle, request.launchId)
       : new LinuxSessionRelay(root, request.sessionId, send, request.cli, undefined, request.launchId)
     relay = helper
     opening = verifyRoot().then(() => helper.open())

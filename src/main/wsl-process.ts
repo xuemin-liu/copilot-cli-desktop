@@ -104,6 +104,7 @@ const launch = `
 set -eu
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 unset WSLENV NODE_OPTIONS NODE_PATH
+unset COPILOT_DESKTOP_CONTROL_HELPER COPILOT_DESKTOP_CONTROL_GUIDE COPILOT_DESKTOP_CONTROL_STATE
 cd -P "$1" && [ "$PWD" = "$1" ] || { echo 'WSL workspace folder is missing or changed. Restore it or use Settings > Migration > Repair WSL workspace.' >&2; exit 1; }
 shift
 if [ "$1" = launch-id ]; then
@@ -132,6 +133,9 @@ if [ "$1" = session-tools ]; then
     fi
     if [ -f "$2/git-notes.sh" ]; then
       export COPILOT_DESKTOP_GIT_NOTES_HELPER="$2/git-notes.sh" COPILOT_DESKTOP_GIT_NOTES_GUIDE="$2/git-notes.md" COPILOT_DESKTOP_GIT_NOTES_STATE="$2/state.json"
+    fi
+    if [ -f "$2/desktop.sh" ]; then
+      export COPILOT_DESKTOP_CONTROL_HELPER="$2/desktop.sh" COPILOT_DESKTOP_CONTROL_GUIDE="$2/desktop.md"
     fi
     if [ -d "$2/.github" ]; then
       export COPILOT_CUSTOM_INSTRUCTIONS_DIRS="\${COPILOT_CUSTOM_INSTRUCTIONS_DIRS:+$COPILOT_CUSTOM_INSTRUCTIONS_DIRS,}$2"

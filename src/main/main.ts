@@ -419,7 +419,7 @@ import { withShutdownDeadline } from './shutdown-deadline.js'
 import { BrowserDebug } from './browser-debug.js'
 import { browserSessionPaths, prepareBrowserSessionEnvironment, protectBrowserSessionsRoot } from './browser-session.js'
 import { prepareCodexTerminalMcp } from './codex-terminal-mcp.js'
-import { canCopyWslSkills, sessionBrowserAllowed, sessionDesktopAllowed, sessionTerminalAllowed, wslBrowserAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
+import { canCopyWslSkills, sessionBrowserAllowed, sessionDesktopAllowed, sessionTerminalAllowed, wslBrowserAllowed, wslSessionToolsAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
 import { LinuxDesktopControl, prepareLinuxDesktopSession } from './linux-desktop-control.js'
 import { DesktopControl, DesktopControlError, type DesktopControlHost } from './desktop-control.js'
 import { prepareDesktopControlSessionEnvironment } from './desktop-control-session.js'
@@ -4944,6 +4944,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
       renamesSent.delete(id)
       wslLocalConversations.delete(session)
       wslMeetings.get(session)?.close()
+      if (wiredTab?.wslDistro) void desktopControl?.unregister(id, 'Turned off: the WSL conversation changed.').catch(error => logBrowserError(String(error)))
       // The tab switched to another conversation: a turn of the earlier one never ends here.
       noteTurn((turns) => turns.tabClosed(id))
       cancelHeldInput(id,true)
@@ -5316,7 +5317,7 @@ async function startWslTab(profile: WorkspaceProfile, request: WslSession, priva
     const launchRequest = rule && (rule.action ?? 'review') === 'review' && request.cli === 'claude' && worktree
       ? { ...request, reviewRoot: target.root } : request
     prepared = await prepareWslSession(wsl.forSession(profile.id, worktree?.path), launchRequest, wslDiscovery(profile.id, worktree?.path), undefined,
-      wslMeetingFor(profile, request.cli, worktree?.path), wslWorkflows(), wslToolsFor(profile, request.cli, worktree?.path), checkSwitch, rule, observeWslSession)
+      wslMeetingFor(profile, request.cli, worktree?.path), wslWorkflows(), wslToolsFor(profile, request.cli, worktree?.path, rule), checkSwitch, rule, observeWslSession)
     if (checkSwitch) await checkSwitch(worktree?.path ?? target.root)
     await files?.check(worktree)
   } finally { pendingSessionCreations-- }
@@ -8878,8 +8879,8 @@ interface WslReviewerApproval {
   current: () => boolean
 }
 
-/** The browser and terminal connection of one launch: this process, CLI, folder and conversation. `root`: as for `wslMeetingFor`. */
-function wslToolsFor(profile: WorkspaceProfile, cli: WslSession['cli'], root?: string) {
+/** The session tools connection of one launch: this process, CLI, folder and conversation. `root`: as for `wslMeetingFor`. */
+function wslToolsFor(profile: WorkspaceProfile, cli: WslSession['cli'], root?: string, rule?: WslRuleLaunch) {
   const target = profile.wsl!
   return (session: PtySession) => {
     const matches = (tab: DesktopSessionTab | undefined): tab is DesktopSessionTab => !!tab && tab.workspaceProfileId === profile.id
@@ -8895,7 +8896,7 @@ function wslToolsFor(profile: WorkspaceProfile, cli: WslSession['cli'], root?: s
       if (conversation === null) conversation = id
       else if (id !== conversation) changed = true
     })
-    return projectTools().openWslBridge(tab.id, profile.id, target.name, () => {
+    const currentLaunch = () => {
       const current = desktopConfig.profiles.find(p => p.id === profile.id)?.wsl
       const live = tabsState.tabs.find(t => t.id === tab.id)
       if (shuttingDown() || !current || current.name !== target.name || wslKey(current) !== wslKey(target) || !matches(live)
@@ -8904,7 +8905,14 @@ function wslToolsFor(profile: WorkspaceProfile, cli: WslSession['cli'], root?: s
       if (cli === 'copilot') return !!conversation && id === conversation && live.lastSessionId === conversation
       // The tab hears of the first ID just after the session, or not at all when it cannot take it.
       return !changed && (conversation === null || id === conversation) && (live.lastSessionId === null || live.lastSessionId === id)
-    })
+    }
+    // Automatic PR reviewers are ordinary background tabs without the temporary reviewer flag.
+    const canRequest = !rule || rule.action === 'delivery' || rule.action === 'schedule'
+    const desktop = canRequest && desktopControl instanceof DesktopControl && desktopConfig.desktopControl
+      && conversation && wslSessionToolsAllowed(tab)
+      ? desktopControl.openWsl(tab.id, () => currentLaunch() && wslSessionToolsAllowed(tabsState.tabs.find(t => t.id === tab.id)))
+      : undefined
+    return projectTools().openWslBridge(tab.id, profile.id, target.name, currentLaunch, desktop)
   }
 }
 
@@ -14198,6 +14206,7 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
   cancelHeldInput(tabId)
   meetingHub.closeChatsForOwner(tabId)
   if (previous) {
+    await projectToolService?.stopBridge(tabId)
     await previous.stop()
     previous.removeAllListeners()
     managedTabs.delete(tabId)
@@ -18096,6 +18105,12 @@ ipcMain.handle('desktop:dock-tab', (event, tabId: unknown) => {
   assertSessionCommandSender(event, tabId)
   return dockSessionTab(tabId)
 })
+// Window names and session titles are untrusted. Keep them on a single line of the permission dialog.
+function desktopLabel(value: string, limit = 160): string {
+  const safe = value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ch => '\\u{' + ch.codePointAt(0)!.toString(16) + '}')
+  return safe.length > limit ? safe.slice(0, limit) + '…' : safe
+}
+
 /** Ask the person whether Copilot may control an app (or capture a whole display) in a session. */
 const askDesktopApproval: DesktopControlHost['approve'] = async (request, signal) => {
   const owner = sessionWindows.get(request.tabId) ?? mainWindow
@@ -18104,19 +18119,26 @@ const askDesktopApproval: DesktopControlHost['approve'] = async (request, signal
   if (!owner.isVisible()) owner.show()
   owner.focus()
   if (!owner.isFocused()) owner.flashFrame(true)
-  const title = tabsState.tabs.find(tab => tab.id === request.tabId)?.title ?? 'this session'
+  const tab = tabsState.tabs.find(tab => tab.id === request.tabId)
+  if (!tab || signal.aborted) return 'deny'
+  const title = (tab.wslDistro ? 'WSL · ' + desktopLabel(tab.wslDistro) + ' · ' : '') + desktopLabel(tab.title)
+  const target = tab.wslDistro && request.window
+  const app = desktopLabel(request.app)
   const actions: Record<string, string> = {
-    windows: 'list open windows', screenshot: `take a screenshot of ${request.app}`, focus: `bring ${request.app} to the front`,
-    click: `click in ${request.app}`, move: `move the pointer in ${request.app}`, drag: `drag in ${request.app}`,
-    scroll: `scroll in ${request.app}`, type: `type in ${request.app}`, key: `send a keystroke to ${request.app}`,
+    windows: 'list open windows', screenshot: 'take a screenshot of ' + app, focus: 'bring ' + app + ' to the front',
+    click: 'click in ' + app, move: 'move the pointer in ' + app, drag: 'drag in ' + app,
+    scroll: 'scroll in ' + app, type: 'type in ' + app, key: 'send a keystroke to ' + app,
   }
   const sessionAccess = request.screen ? 'allow full-display screenshots' : request.command === 'windows'
-    ? 'keep desktop control on and ask about each app' : `allow screenshots and input in ${request.app}`
+    ? 'keep desktop control on and ask about each app' : 'allow screenshots and input in all eligible windows of ' + app
   const { response } = await dialog.showMessageBox(owner, {
     type: request.warning ? 'warning' : 'question',
     title: 'Desktop control',
     message: `Allow “${title}” to ${actions[request.command]}?`,
-    detail: [request.detail, request.warning, request.scope === 'off' && 'Desktop control is off for this session.',
+    detail: [tab.wslDistro && 'Copilot session ' + desktopLabel(tab.lastSessionId ?? tab.id),
+      target && 'Window ' + desktopLabel(target.id) + ' · “' + desktopLabel(target.title || 'Untitled') + '”',
+      desktopLabel(request.detail, 1024), request.warning && desktopLabel(request.warning, 1024),
+      request.scope === 'off' && 'Desktop control is off for this session.',
       request.scope !== 'once' && `Allow once approves this action. Allow for this session will ${sessionAccess}.`].filter(Boolean).join('\n\n'),
     buttons: request.scope === 'once' ? ['Deny', 'Allow once'] : ['Deny', 'Allow once', 'Allow for this session'],
     // A first-use prompt can appear while the person is pressing Enter in another app.
@@ -18132,11 +18154,14 @@ function desktopSessionRefusal(tabId: string): string | null {
   const tab = tabsState.tabs.find(entry => entry.id === tabId)
   if (!tab) return 'This session is not open.'
   if (!desktopConfig.desktopControl) return 'Allow desktop control in Settings first.'
-  if (tab.wslDistro) return 'Desktop control is unavailable for WSL sessions.'
   if (tab.remote) return 'A remote session runs on another computer, so it can’t control this one.'
   if (tab.sideChat) return 'Side chats can’t use desktop control.'
   if (tab.tempReviewer || tab.reviewer) return 'PR reviewer sessions are sandboxed and cannot use desktop control.'
   if (tab.cli) return `Desktop control works with Copilot sessions, not ${sessionCliLabel(tab.cli)}.`
+  if (tab.wslDistro) {
+    return desktopControl instanceof DesktopControl && desktopControl.hasWslRoute(tabId) && wslSessionToolsAllowed(tab)
+      && projectToolService?.wslToolsReady(tabId) ? null : 'Restart an eligible WSL Copilot session with shell access to use desktop control.'
+  }
   if (!sessionDesktopAllowed(tab) || !desktopControl?.isRegistered(tabId)) return 'Restart an eligible session with shell access to use desktop control.'
   return null
 }
@@ -18274,6 +18299,7 @@ ipcMain.handle('desktop:desktop-control-revoke', (event, tabId: unknown, key: un
 })
 ipcMain.handle('desktop:desktop-control-full-screen', (event, tabId: unknown, allowed: unknown) => {
   const id = desktopControlTab(event, tabId)
+  if (tabsState.tabs.find(tab => tab.id === id)?.wslDistro) throw new Error('WSL can capture application windows only.')
   if (typeof allowed !== 'boolean') throw new Error('Invalid full-screen choice')
   if (!(desktopControl instanceof DesktopControl)) throw new Error('No physical desktop.')
   desktopControl.setFullScreen(id, allowed)

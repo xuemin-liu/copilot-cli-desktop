@@ -16,7 +16,7 @@ import { copilotSessionRoot } from './session-fork.js'
 import { visitSessionHistoryLines } from './session-history.js'
 import { copilotFolder, worksInFolder } from './wsl-copilot-folder.js'
 import { WslCommandError } from './wsl-meeting-commands.js'
-import { WSL_INVITATION_PREFIX, wslInvitationPrompt, type WslHostPrompt, type WslMeetingRequest } from './wsl-protocol.js'
+import { WSL_INVITATION_PREFIX, wslInvitationPrompt, type WslDesktopProof, type WslHostPrompt, type WslMeetingRequest } from './wsl-protocol.js'
 import { prLoopRequest, prQueueRequest } from './pr-loop-request.js'
 
 type Join = Extract<WslMeetingRequest, { command: 'join' }>
@@ -124,10 +124,64 @@ export class LinuxMeetingBinding {
   private recovery?: { nonce: string; reader: WslPromptLog }
   private sender?: SessionBindingReader
   private boundary = 0
+  private desktopLog?: WslPromptLog
+  private desktopOwner?: SessionBindingReader
 
   async snapshot(): Promise<void> {
     await this.log?.snapshot()
     this.boundary = this.log?.size ?? 0
+  }
+
+  /** The toolbar has no helper PID. Recheck the actual launch and unique root even here, and after
+   * an approval or queue wait. The log reader also detects a resume back to the original ID. */
+  async desktopProof(pid: number, launchId: string): Promise<WslDesktopProof> {
+    if (!this.log || !this.id || !isForkSessionId(launchId) || !process.getuid) return 'changed'
+    const deadline = Date.now() + 2000 // Leave room in the three-second host read for the reply.
+    const reader = this.desktopLog ??= new WslPromptLog(this.id, this.boundary)
+    const path = join(this.store, this.id, 'events.jsonl')
+    for (let attempt = 0; attempt < 32 && Date.now() < deadline; attempt++) {
+      // Drain history pages without repeatedly scanning the store. Verify ownership again before
+      // the final read, so appends during that scan are included in the same proof.
+      const fresh = attempt === 0 || !reader.more
+      if (fresh) {
+        const owner = await this.desktopLaunch(pid, launchId, this.id)
+        if (owner !== 'current') return owner
+      }
+      try {
+        await this.log.checkIdentity()
+        const result = await reader.read(path)
+        if (reader.ended) return 'changed'
+        await this.log.checkIdentity()
+        if (fresh && result?.status.offset === this.log.size) return 'current'
+        if (!result && !reader.partial) break
+      } catch {
+        // A replaced log or a second start/resume record ends this launch even if the same ID returns.
+        return 'changed'
+      }
+      // Advance immediately on a page or new bytes, but give a torn final record time to finish.
+      if (reader.partial && !reader.more) await delay(25)
+    }
+    return 'unavailable'
+  }
+
+  private async desktopLaunch(pid: number, launchId: string, id: string): Promise<WslDesktopProof> {
+    const env = await readFile('/proc/' + pid + '/environ', 'utf8').catch(error => {
+      if (error.code === 'ENOENT') return ''
+      throw error
+    })
+    if (!env.split('\0').includes('COPILOT_DESKTOP_LAUNCH=' + launchId + ':' + pid)
+      || await realpath(this.cwd) !== this.cwd) return 'changed'
+    const owner = this.desktopOwner ?? new SessionBindingReader(this.store, pid)
+    const binding = await owner.read(id, id, true)
+    if (binding.kind !== 'bound') {
+      // Before the first prompt the CLI may not have a lock yet. A pinned owner losing it ends access.
+      return owner.diagnostic.ownerPid !== null && binding.kind === 'unknown' ? 'changed' : 'unavailable'
+    }
+    this.desktopOwner = owner
+    if (binding.sessionId !== id || binding.retained || (this.owner && this.owner.diagnostic.ownerPid !== binding.ownerPid)) return 'changed'
+    if (!binding.deliveryReady) return 'unavailable'
+    const folder = await copilotFolder(this.store, id)
+    return folder && await worksInFolder(this.cwd, folder) ? 'current' : 'changed'
   }
 
   async probe(pid: number, launchId: string, request: import('./wsl-protocol.js').WslProbe) {
