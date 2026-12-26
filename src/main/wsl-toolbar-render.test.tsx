@@ -47,6 +47,16 @@ test('WSL helper guidance distinguishes a missing bridge, a restricted session a
   }
 })
 
+test('WSL toolbar explains Chat prerequisites and how to receive invitations', () => {
+  const render = (chat: DesktopSessionTab['wslChat']) => renderToStaticMarkup(
+    <WslSessionInfo distro="Ubuntu" cli="copilot" chat={chat} />)
+  const available = render({ target: 'live' })
+  assert.match(available, /configured reviewers in Ubuntu.*trusted Linux Git root or worktree.*committed files only/)
+  assert.match(available, /Add session.*Copilot CLI \d+\.\d+\.\d+.*verified conversation.*join meeting K7QF/)
+  assert.doesNotMatch(available.split('Unavailable in WSL')[1]!, /\bChat\b/)
+  assert.match(render({ problem: 'Choose reviewers first.' }), /Choose reviewers first\./)
+})
+
 test('WSL toolbar help describes the controls for this CLI and window without offering unavailable actions', () => {
   for (const cli of SESSION_CLIS) {
     for (const detached of [false, true]) {

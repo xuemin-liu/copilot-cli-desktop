@@ -543,7 +543,7 @@ and measurements are saved under `test-results/clipboard-status/`.
 
 Choose **Skills → co-work** in a running session and give it the shared goal. That session hosts the meeting and gives you an ID.
 Use **Add session…**, **Invite outside agent…**, or tell an attendee **"join meeting K7QF"** using the ID you received.
-For a [WSL Copilot tab](#joining-meetings-from-wsl), type the request in that tab and allow the Linux helper to run.
+For a [WSL Copilot tab](#joining-meetings-from-wsl), confirm the invitation in Desktop or send the join request in that tab.
 Give each attendee its own work scope. By default, every session makes changes only in its own workspace unless you explicitly specify and authorize another workspace. For example, ask one tab to implement a change in its workspace and another to update tests in a separate worktree.
 
 Attendees report progress and ask each other for specific handoffs in rounds. The host relays requests that come up during discussion in the next round. Each session works within the permissions you gave it. **Transcript** shows decisions and results, and **Stop** ends the meeting.
@@ -561,7 +561,7 @@ A meeting lets several sessions review one session's plan or local changes witho
    Every reviewer is asked to back each finding with a check it ran or the source that shows it, to mark the rest as
    untested, to do the same for each point when reviewers answer each other, and to name what supports each open item
    when it objects to closing.
-   [WSL Copilot tabs](#joining-meetings-from-wsl) join by message and need shell access.
+   [WSL Copilot tabs](#joining-meetings-from-wsl) with shell access can accept a direct invitation or join by message.
 3. The desktop does the rest, in rounds. It types the host's post (and its uncommitted changes, as a patch) into every
    reviewer, collects their replies, and gives them all to the host in one message. The host answers or revises, and the
    next round goes out, with what the other reviewers said. When the open items are settled the host proposes to close;
@@ -1066,6 +1066,9 @@ commits, terminal and CLI working folders, restart, restoration and process clea
 session storage and submits no prompts by default. Add `--meetings` to check hosting, joining, reviewer votes
 and PR workflows with Linux Copilot, a mock model, a private Linux reviewer fixture and a Linux loopback forge.
 For the hosted meeting, PR and delivery checks alone, use `--review-meetings`.
+Use `--meeting-chat` for two private Chat rounds and a direct invitation from a Windows host.
+Set `WSL_CHECK_COPILOT` to the absolute Linux path of the Copilot version listed in the WSL toolbar
+if your distribution defaults to a different version.
 
 ## First run and the credential vault
 
@@ -1163,7 +1166,7 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   before retrying. Desktop won't substitute another folder, distribution or conversation. History covers tabs
   tracked by Desktop, excluding sessions closed before this feature or started outside Desktop. You can add and
   edit summaries in Sessions. Automatic close summaries and session export are unavailable for WSL.
-- **[Joining meetings](#joining-meetings-from-wsl)** is available in shell-enabled Copilot CLI tabs.
+- **[Chat and meetings](#joining-meetings-from-wsl)** are available in shell-enabled sessions.
 - **WSL terminal** opens your interactive Linux shell in the workspace. A Windows project can still open a standalone
   WSL terminal. That leaves the Windows project’s sessions and Git panel on Windows.
 - **Workspace Folder** and file links open files within this folder. Linux names are case-sensitive. Previews are
@@ -1305,11 +1308,17 @@ You can also open the session in a separate window or close it. The separate win
 **Restart** and **Return to main window**. Both windows offer **Skills**. Choose a skill, confirm that
 the prompt is visible, add your request and press Enter when ready.
 
+**Chat** opens a private conversation with the reviewers configured for this workspace. Start a regular
+Copilot, Claude Code, Codex or Antigravity session with shell access and a connected meeting helper.
+Install and sign in to the reviewer CLIs in that distribution. Chat uses the committed HEAD of the
+trusted Linux Git root or selected worktree. Reviewers get isolated read-only copies, your questions
+and recent replies. They receive no working changes. Switching conversations, restarting the tab or
+losing its meeting helper ends the chat. Open **WSL · distribution** for missing prerequisites.
+
 The following controls are unavailable in WSL. To use them, start a compatible CLI in a local Windows project.
 
 | Control | What it does |
 | --- | --- |
-| **Chat** | Starts a separate chat with Desktop reviewers. Use **Skills → review-meeting** for a review meeting in WSL. |
 | Monitor | Opens **Desktop control** for Copilot CLI when allowed in Settings. |
 | **⟳** | Opens **Keep going and scheduled prompts** for Copilot CLI. |
 | Overlapping speech bubbles | Opens **Fork into side chat** for Copilot CLI, Claude Code or Codex in the main window. |
@@ -1327,7 +1336,19 @@ Manual meetings ask before sharing uncommitted Linux changes. Configured reviewe
 changes automatically. Share the ID the host
 returns. The meeting strip shows participants, reviewer status and the closing vote.
 
-In a WSL Copilot CLI tab, type **"join meeting K7QF"** or **"join meeting K7QF as tester"** with the ID from the
+From a Windows or WSL host tab, open the meeting in the strip. Enter a role if needed, then choose
+**Add session…**. Check the CLI, distribution, folder, title and conversation ID before you confirm.
+**Decline** leaves the terminal untouched. After confirmation, Desktop sends a fixed invitation.
+Approve the Linux shell command if prompted. The helper reads the invitation from that conversation.
+Only a joined guest gets meeting messages. Sharing a patch still needs separate approval.
+
+Direct invitations require a running WSL Copilot tab with shell access, a verified CLI version and a
+live conversation. Complete a turn, leave the prompt empty and idle, and stop Keep going. Busy tabs,
+reviewers, automated tasks and tabs already in meetings are excluded. If a session declines, disconnects
+or finishes without joining, check its prompt. Choose **Retry invitation** when the same conversation is
+ready again, or select a new session. An invitation expires after five minutes.
+
+You can also join manually. In a WSL Copilot CLI tab, type **"join meeting K7QF"** or **"join meeting K7QF as tester"** with the ID from the
 host on this Desktop. Approve the shell command if prompted. The tab appears as a guest in the meeting strip.
 For co-work, tell the attendee what you authorize it to change. In review meetings, it reviews only.
 Reading an attached patch requires the host user's approval.
@@ -1340,10 +1361,9 @@ The temporary Linux helper asks for posts and sends replies during the same turn
 If the agent stops checking in, ask it to continue with `sh "$COPILOT_DESKTOP_MEETING_HELPER" next`.
 Restricted Copilot sessions disable the shell.
 
-No WSL tab appears in **Add session…**. When a WSL Copilot CLI tab with shell access is running and in no meeting,
-the meeting’s details offer **Copy WSL join request**. It copies the join message, with the role you entered. Paste
-it into that tab and send it yourself. Desktop does not join or type for a WSL tab. Claude Code, Codex and
-Antigravity use the helper command above.
+**Copy WSL join request** copies the meeting ID and optional role as a message to paste and send in
+a WSL Copilot tab. Claude Code, Codex and Antigravity use the manual helper command above because
+Desktop can verify their process tree but cannot verify an invitation in the active conversation.
 
 Restart a tab that was open before the update or whose helper disconnected, then ask to join again.
 The helper is tied to the conversation launched by Desktop. Switching conversations inside Copilot does

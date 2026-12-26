@@ -64,7 +64,7 @@ export interface LinuxReviewTurn {
   earlierPatches?: { round: number; patch: string }[]
   deferral?: boolean
   pendingFollowUps?: string[]
-  mode?: 'meeting' | 'pr'
+  mode?: 'meeting' | 'chat' | 'pr'
   verification?: PrVerificationMode
   kind: 'post' | 'discussion' | 'vote'
   round: number
@@ -117,8 +117,15 @@ export type WslPrAction =
   | { action: 'wait'; seconds: number }
   | { action: 'round-limit'; recordId: string; blockingHead?: string }
 
+// No meeting ID, role, guest token or host-supplied text ever enters the terminal.
+// The Linux relay reads the correlation ID from the active root message, never argv.
+export const WSL_INVITATION_PREFIX = 'Copilot CLI Desktop meeting invitation '
+export const wslInvitationPrompt = (id: string) =>
+  WSL_INVITATION_PREFIX + id + '. Run sh "$COPILOT_DESKTOP_MEETING_HELPER" accept now. If refused, stop.'
+
 /** Only the private relay for a live launch can send these messages. */
 export type WslMeetingRequest =
+  | { command: 'accept'; invitation: string; offset: number }
   | { command: 'pr-start'; offset: number; loop: NonNullable<WslHostPrompt['loop']> }
   | ({ command: 'pr-reviewers' } & WslPrAction)
   | { command: 'join'; id: string; role: string | null; offset: number }

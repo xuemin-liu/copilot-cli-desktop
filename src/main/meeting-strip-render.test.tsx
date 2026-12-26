@@ -122,6 +122,38 @@ function elements(node: ReactNode): JSX.Element[] {
   return [node as JSX.Element, ...elements(node.props.children)]
 }
 
+test('Add session binds the role and target to the live conversation and shows progress and explicit retries', () => {
+  const invite = { target: 'live-target', label: 'Copilot · Ubuntu · /repo/tree · Sam · conversation-1' }
+  const calls: unknown[][] = []
+  const view = { ...meeting, canInviteWsl: true }
+  const tree = (current: MeetingView, activeTabId = 'tab-host') => MeetingDetails({
+    meeting: current, meetings: [current], tabs: [wslTab('tab-wsl', { wslInvite: invite })],
+    activeTabId, focusedPeekTabId: null, now: 0, toolsUrl: null, toolsFallback: false,
+    drafts: { ...drafts, roles: { K7QF: ' tester ' } },
+    actions: { ...actions, meeting: (_meeting, ...args) => calls.push(args) },
+  })
+  const menu = tree(view)
+  assert.match(renderToStaticMarkup(menu), /Copilot · Ubuntu · \/repo\/tree · Sam · conversation-1/)
+  const select = elements(menu).find(item => item.type === 'select')!
+  select.props.onChange({ target: { value: 'stale-target' } })
+  select.props.onChange({ target: { value: invite.target } })
+  assert.deepEqual(calls, [['invite-wsl', 'tab-wsl', 'tester', invite.target]])
+  assert.doesNotMatch(renderToStaticMarkup(tree(view, 'tab-b')), /Add session/)
+  assert.doesNotMatch(renderToStaticMarkup(tree({ ...view, canInviteWsl: false })), /Add session/)
+  const reservation = { ...invite, tabId: 'tab-wsl', role: 'reviewer', state: 'waiting' as const }
+  const waiting = renderToStaticMarkup(tree({ ...view, wslInvitations: [reservation] }))
+  assert.match(waiting, /Waiting for the session to join/)
+  assert.doesNotMatch(waiting, /Add session|Retry invitation|Copy WSL/)
+  const declined = tree({ ...view, wslInvitations: [{ ...reservation, state: 'declined' }] })
+  assert.match(renderToStaticMarkup(declined), /Invitation declined/)
+  const retry = elements(declined).find(item => item.props.children === 'Retry invitation')!
+  retry.props.onClick()
+  assert.deepEqual(calls.at(-1), ['invite-wsl', 'tab-wsl', 'reviewer', invite.target])
+  const replaced = tree({ ...view, wslInvitations: [{ ...reservation, state: 'disconnected', target: 'old' }] })
+  assert.match(renderToStaticMarkup(replaced), /Session disconnected/)
+  assert.doesNotMatch(renderToStaticMarkup(replaced), /Retry invitation/)
+})
+
 test('Copy WSL join request shows for an eligible WSL tab, copies only text, and never joins for the tab', () => {
   const render = (tabs: DesktopSessionTab[], view: MeetingView = meeting, state: Partial<StripDrafts> = {}): string => renderToStaticMarkup(
     <MeetingDetails meeting={view} meetings={[view]} tabs={tabs} activeTabId="tab-host" focusedPeekTabId={null}

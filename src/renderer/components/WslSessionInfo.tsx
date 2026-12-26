@@ -3,13 +3,15 @@ import { useId, useState, type JSX } from 'react'
 import { sessionCliLabel, type SessionCli } from '../../main/session-cli.js'
 import type { DesktopSessionTab } from '../../main/types.js'
 import { isSideChatOtherCli } from '../../main/side-chat.js'
+import { WORKFLOW_CLI_VERSION } from '../../main/workflow-capabilities.js'
 import { BrowserIcon, DesktopControlIcon, GitBranchIcon, SideChatIcon } from './Icons.js'
 
 /** Explain the local counterpart of this CLI's toolbar, without offering actions the Linux session can't use. */
-export function WslSessionInfo({ distro, cli, tools, allowAll = false, shellOnly = false, detached = false }: {
+export function WslSessionInfo({ distro, cli, tools, chat, allowAll = false, shellOnly = false, detached = false }: {
   distro: string
   cli: SessionCli
   tools?: DesktopSessionTab['wslSessionTools']
+  chat?: DesktopSessionTab['wslChat']
   /** Desktop launched the CLI with Allow all. */
   allowAll?: boolean
   /** This Codex did not take the session tools. */
@@ -40,8 +42,15 @@ export function WslSessionInfo({ distro, cli, tools, allowAll = false, shellOnly
       <p>Choose <strong>Skills → Manage skill packs</strong> for this CLI in {distro}.</p>
       <p>Use Attach files at an idle prompt to insert Linux paths without sending. The CLI may ask permission to read them.</p>
       <p>With shell access, choose <strong>host-meeting</strong>, <strong>review-meeting</strong> or <strong>co-work</strong> in Skills.</p>
+      <h4>Chat and invitations</h4>
+      {chat && 'target' in chat
+        ? <p><strong>Chat</strong> uses your configured reviewers in {distro}. Install and sign in to those CLIs here.
+          Open a trusted Linux Git root or worktree with a commit. Reviewers see committed files only.</p>
+        : <p><strong>Chat</strong> · {chat?.problem ?? 'Start a regular session with shell access and a connected meeting helper.'}</p>}
+      <p>The meeting helper keeps Chat tied to this launch. Restarting the tab ends the chat.</p>
       {cli === 'copilot'
-        ? <p>To join, type <strong>join meeting K7QF</strong> using the host’s meeting ID.</p>
+        ? <p>After your first turn, leave the prompt empty and idle so a host can use <strong>Add session…</strong>.
+          Direct invitations need Copilot CLI {WORKFLOW_CLI_VERSION} and a verified conversation. To join manually, type <strong>join meeting K7QF</strong> using the host’s meeting ID.</p>
         : <p>To join, ask the CLI to run <code>sh "$COPILOT_DESKTOP_MEETING_HELPER" join K7QF</code> with the host’s ID. Confirm in Desktop.</p>}
       <h4>Browser and terminal helpers</h4>
       {tools === 'restricted' ? <p>This session is restricted. Start a regular {name} session {cli === 'copilot' ? 'with shell access'
@@ -70,7 +79,6 @@ export function WslSessionInfo({ distro, cli, tools, allowAll = false, shellOnly
       <h4>Unavailable in WSL</h4>
       <p>These features rely on Windows files or helpers. Use a supported CLI in a local Windows project.</p>
       <ul>
-        <li><strong>Chat</strong> with reviewers</li>
         {cli === 'copilot' && <>
           <li><DesktopControlIcon /> Desktop control (requires permission in Settings)</li>
         </>}

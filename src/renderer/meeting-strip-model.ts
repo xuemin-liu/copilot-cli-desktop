@@ -14,7 +14,7 @@ const MAX_JOIN_ROLE_CHARS = 60
 
 /**
  * A WSL Copilot tab that can run the Linux meeting helper: the WSL session tools' own rule, so the two cannot drift
- * apart. The person pastes the join request there; the desktop never joins or types for a WSL tab.
+ * apart. Copying a manual request does not require the stronger proof needed for direct invitations.
  */
 export function wslJoinEligible(tab: SessionToolsPolicy & Pick<DesktopSessionTab, 'status'>): boolean {
   return canCopyWslSkills(tab)

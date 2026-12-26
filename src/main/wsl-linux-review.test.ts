@@ -54,6 +54,18 @@ test('Linux meetings include the trusted post and vote deferral rules only when 
   }
 })
 
+test('the Linux Chat prompt describes a read-only question, discussion and pinned HEAD without a vote or PR verdict', linux, async () => {
+  const echo = fixture("console.log(require('node:fs').readFileSync(0, 'utf8').replace('Receipt: ', ''))")
+  for (const kind of ['post', 'discussion'] as const) {
+    const turn = { mode: 'chat', kind, round: 2, post: 'Why?', replies: '', changes: '', snapshot: '', hostHead: 'b'.repeat(40) } as const
+    const prompt = await runLinuxReview(echo, '/', turn, new AbortController().signal)
+    assert.match(prompt, /read-only participant in a Desktop session chat/)
+    assert.match(prompt, kind === 'post' ? /Answer the question directly/ : /Discuss the other answers/)
+    assert.match(prompt, /project HEAD moved/)
+    assert.doesNotMatch(prompt, /AGREE|OBJECT|verdict|Check all four layers/)
+  }
+})
+
 test('Linux reviewer arguments are independent of workspace permission presets', () => {
   for (const cli of ['codex', 'copilot', 'claude', 'antigravity'] as const) {
     const args = reviewArgs({ cli, id: cli, model: 'test' })

@@ -36,7 +36,8 @@ const STAGE_LABEL: Record<SessionChatView['stage'], string> = {
   closed: 'Chat closed.',
 }
 
-export function SessionChatPanel({ draft, setDraft, onSent, tabId, title, chat, group, canStart, active, focusRequest }: {
+export function SessionChatPanel({ draft, setDraft, onSent, tabId, title, chat, group, canStart, active, focusRequest, wslTarget }: {
+  wslTarget?: string | undefined
   tabId: string
   title: string
   chat: SessionChatView | undefined
@@ -97,7 +98,8 @@ export function SessionChatPanel({ draft, setDraft, onSent, tabId, title, chat, 
     setError(null)
     followLatest.current = true
     try {
-      await act(open ? { type: 'send', chatId: chat.id, round: chat.round, text } : { type: 'start', text })
+      await act(open ? { type: 'send', chatId: chat.id, round: chat.round, text }
+        : { type: 'start', text, ...(wslTarget ? { wslTarget } : {}) })
       onSent()
     } catch (cause) {
       setError(errorMessage(cause))
