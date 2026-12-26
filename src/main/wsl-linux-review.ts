@@ -161,7 +161,11 @@ export class LinuxReviewSeat {
     }
     const pin = this.code
     const read = (...args: string[]) => this.git(this.directory!.path, args)
-    if (turn.mode !== (pin?.base ? 'pr' : 'meeting')) throw new Error('Incorrect Linux review mode.')
+    if (turn.mode === 'chat') {
+      if (!pin || pin.base || turn.kind === 'vote' || turn.changes || turn.earlierPatches || turn.snapshot) {
+        throw new Error('Incorrect Linux chat context.')
+      }
+    } else if (turn.mode !== (pin?.base ? 'pr' : 'meeting')) throw new Error('Incorrect Linux review mode.')
     const context: Record<string, string> = Object.create(null)
     if (pin) {
       context.head = pin.head

@@ -30,11 +30,16 @@ type MeetingRun = Pick<TempReviewerGroupView, 'hostTabId' | 'profileId' | 'meeti
 
 /** An untagged guest (e.g. Antigravity) can still have a known host via the launch of its reviewers.
  * Use the most recent run, even after it ends. This attribution is for the strip only. */
-export function documentMeeting(meeting: MeetingView, tabs: readonly DesktopSessionTab[], groups: readonly MeetingRun[]): MeetingView {
+export function documentMeeting(
+  meeting: MeetingView, tabs: readonly DesktopSessionTab[], groups: readonly MeetingRun[], documentId: string | null = null,
+): MeetingView {
   if (!meeting.hostTabId.startsWith('guest:') || meeting.hostDesktopTabId) return meeting
   const run = groups.findLast(group => group.meetingId === meeting.id)
   const hostDesktopTabId = run && reviewerDocumentId(tabs, run.hostTabId)
-  return hostDesktopTabId ? { ...meeting, hostDesktopTabId } : meeting
+  const view = hostDesktopTabId ? { ...meeting, hostDesktopTabId } : meeting
+  // An untagged host can invite only from the launcher. A run identifies where to show
+  // the meeting, but cannot authorize that document (or a participant's) to invite.
+  return documentId !== null && view.canInviteWsl ? { ...view, canInviteWsl: false } : view
 }
 
 /** Each participant gets meeting controls. A launcher-owned run keeps its meeting there even after a session joins. */

@@ -17,7 +17,8 @@ function mockProvider() {
     const variant = /wsl-review-check(-(?:code|mismatch|cancel|required|patch|repeat|denied|auto))/.exec(latest)?.[1] ?? ''
     const delivery = latest.includes('wsl-deliver-check')
     const pull = /127\.0\.0\.1:\d+\/org\/repo\/pulls\/12/.test(latest)
-    if (!hosting && !reviewing && !delivery && !pull && !/join meeting [A-Z0-9]{4} as tester/.test(latest)) return
+    const invitation = latest.includes('Copilot CLI Desktop meeting invitation ')
+    if (!invitation && !hosting && !reviewing && !delivery && !pull && !/join meeting [A-Z0-9]{4} as tester/.test(latest)) return
     if (messages.slice(user + 1).some(m => m.role === 'tool')) return
     if (!request.tools?.some(t => t.function?.name === 'bash') || !JSON.stringify(messages).includes('Joining a Desktop meeting from WSL')) return
     const run = 'sh "$COPILOT_DESKTOP_MEETING_HELPER" '
@@ -59,7 +60,7 @@ function mockProvider() {
       run + 'next | grep -F second-reply', run + 'propose-close -File "$COPILOT_HOME/wsl-agreed"',
       run + 'next | grep -i agreed', 'touch vote',
     ].join(' && ') : ['node "$COPILOT_DESKTOP_PR_TOOLS/pr-poll.mjs" --guide deliver-pr | grep -F "name: deliver-pr"',
-      run + 'join', run + 'join', run + 'status', run + 'next | grep -F wsl-meeting-post',
+      ...(invitation ? [run + 'accept'] : [run + 'join', run + 'join']), run + 'status', run + 'next | grep -F wsl-meeting-post',
       run + 'show -Name post -Round 1 | grep -F wsl-meeting-post', 'printf "%s\\n" wsl-meeting-reply | ' + run + 'reply'].join(' && ')
     // The combined reviewer waits can exceed Bash's 30s default. Keep the
     // host turn alive for the full PR/delivery check, including before-push.
@@ -139,7 +140,7 @@ export async function checkReviewHosting(ipc, tab, until, visiblePrompt, mode) {
   console.log('Verified an isolated Linux reviewer joined and agreed to a meeting hosted in WSL.')
 }
 
-export async function checkMeeting(ipc, tab, until, workdir, coWork) {
+export async function checkMeeting(ipc, tab, until, workdir, coWork, invite) {
   const call = await meetingClient(ipc, until)
   const opened = await call('meeting_start', { coWork, topic: 'WSL check', post: 'wsl-meeting-post', folder: workdir })
   const id = /^(?:Co-work meeting|Meeting) ([0-9A-Z]{4}) is open/.exec(opened)?.[1]
@@ -147,15 +148,30 @@ export async function checkMeeting(ipc, tab, until, workdir, coWork) {
   const view = async () => (await ipc('getState')).meetings?.find(m => m.id === id)
   await until(async () => (await ipc('getTabBacklog', tab.id)).includes('open sidebar'), 'Linux Copilot prompt')
   await delay(1500)
-  await ipc('writeTab', tab.id, 'join meeting ' + id + ' as tester')
-  await delay(350)
-  await ipc('writeTab', tab.id, '\r')
+  if (invite) {
+    await ipc('writeTab', tab.id, 'Ready for the Linux meeting')
+    await delay(350)
+    await ipc('writeTab', tab.id, '\r')
+    const candidate = await until(async () => (await ipc('getState')).tabs.find(t => t.id === tab.id)?.wslInvite,
+      'verified idle conversation after a first turn', 60_000)
+    assert.ok(candidate.label.includes(tab.lastSessionId))
+    await invite(id, candidate)
+  } else {
+    await ipc('writeTab', tab.id, 'join meeting ' + id + ' as tester')
+    await delay(350)
+    await ipc('writeTab', tab.id, '\r')
+  }
   const attendee = await until(async () => (await view())?.participants[0], 'WSL attendee')
+  if (invite) assert.equal((await view()).wslInvitations?.[0]?.state, 'joined')
   assert.equal(attendee.desktopTabId, tab.id)
   assert.equal(attendee.role, 'tester')
   assert.match(await call('meeting_status'), coWork ? /1 attendee/ : /1 reviewer/)
   await until(async () => (await call('meeting_next', { wait_seconds: 1 })).includes('wsl-meeting-reply'), 'WSL reply on the Windows host')
   console.log('Verified a real Linux Copilot shell joined, received and answered a Windows ' + (coWork ? 'co-work' : 'review') + ' meeting.')
+  if (invite) {
+    await call('meeting_end')
+    return
+  }
   return async () => {
     await until(async () => (await view())?.participants.length === 0, 'WSL seat to leave on restart')
     await call('meeting_end')

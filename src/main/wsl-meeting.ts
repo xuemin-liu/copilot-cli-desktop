@@ -4,6 +4,7 @@ import { MEETING_ID_PATTERN } from './meeting.js'
 import { GUEST_MATERIAL, handleGuestRequest, type GuestDeps, type GuestMailbox, type GuestSeat } from './meeting-guests.js'
 import { MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS, MAX_MEETING_ROLE_CHARS, MAX_MEETING_TOPIC_CHARS } from './meeting-messages.js'
 import type { WslRelayEndpoint } from './wsl-client.js'
+import type { WslInvitation } from './wsl-meeting-invitation.js'
 import type { WslHostPrompt, WslMeetingRequest, WslMeetingResponse, WslPrAction } from './wsl-protocol.js'
 import { matchesWslPlan, validWslPr } from './wsl-pr-review.js'
 import { readDeliveryTarget, type DeliveryTarget } from './deliver-pr.js'
@@ -31,6 +32,9 @@ function validRequest(value: unknown): value is WslMeetingRequest {
         && (loop.repository === null || (typeof loop.repository === 'string' && validGithubRepository(loop.repository)))
     }
     case 'pr-reviewers': return validWslPr(request, validPost)
+    case 'accept':
+      return typeof request.invitation === 'string' && /^[a-f0-9]{32}$/.test(request.invitation)
+        && Number.isSafeInteger(request.offset) && request.offset >= 0
     case 'join':
       return typeof request.id === 'string' && MEETING_ID_PATTERN.test(request.id)
         && (request.role === null || (typeof request.role === 'string' && request.role.length <= MAX_MEETING_ROLE_CHARS && !/[\p{Cc}\p{Cf}]/u.test(request.role)))
@@ -78,6 +82,8 @@ export interface WslHost {
 
 /** A launch owns one seat at a time. Only Desktop knows the seat and tab behind it. */
 export class WslMeeting implements WslRelayEndpoint {
+  invitation?: WslInvitation
+  get available(): boolean { return this.live() }
   private seat: GuestSeat | undefined
   private consumed = -1
   private reviewPrompt?: WslHostPrompt | undefined
@@ -239,7 +245,7 @@ export class WslMeeting implements WslRelayEndpoint {
 
   private requesting = 0
   get meetingActive(): boolean {
-    return this.requesting > 0 || (!!this.starting && Date.now() < this.starting.expires) || this.seat?.closed === null
+    return this.requesting > 0 || !!this.invitation?.pending || (!!this.starting && Date.now() < this.starting.expires) || this.seat?.closed === null
   }
 
   async request(value: unknown, signal: AbortSignal): Promise<WslMeetingResponse> {
@@ -247,10 +253,42 @@ export class WslMeeting implements WslRelayEndpoint {
     try { return await this.dispatch(value, signal) } finally { this.requesting-- }
   }
 
+  private join(tab: { title: string; tag: string }, id: string, role: string | null, offset: number): string | null {
+    if (!this.deps.isOpen(id) || this.deps.isChat?.(id)) return `There is no open meeting ${id}.`
+    // Neither an invitation nor joining by ID grants access to changes.
+    const { seat } = this.mailbox.invite(id, tab.title, role, { wsl: true, granted: false })
+    this.mailbox.setDesktopTag(seat, tab.tag)
+    const failure = this.deps.join(seat)
+    if (failure) {
+      this.mailbox.close(seat.id, failure)
+      return failure
+    }
+    this.mailbox.joined(seat)
+    this.seat = seat
+    this.review = undefined
+    this.plan = null
+    this.consumed = offset
+    return null
+  }
+
+  private joined(seat: GuestSeat): WslMeetingResponse {
+    this.mailbox.seen(seat)
+    const id = seat.meetingId
+    const joined = this.deps.isCoWork?.(id) ? `Joined co-work meeting ${id} as an attendee.` : `Joined meeting ${id} as a reviewer.`
+    return { ok: true, message: joined + ' Stay in this turn. Run sh "$COPILOT_DESKTOP_MEETING_HELPER" next now and after each reply until the meeting closes.' }
+  }
+
   private async dispatch(value: unknown, signal: AbortSignal): Promise<WslMeetingResponse> {
     if (!validRequest(value)) return refuse('Invalid WSL meeting command.')
     const tab = this.current()
     if (!tab || this.disposed || signal.aborted) return refuse('This WSL session is no longer available. Restart the tab.')
+    if (value.command === 'accept') {
+      if (!this.deps.ready() || !this.invitation || this.host?.external || this.seat?.closed === null
+        || this.starting || value.offset <= this.consumed) return refuse('No live invitation. Stop and ask the host to retry in Desktop.')
+      const error = this.invitation.accept(value.invitation, value.offset, (id, role) => this.join(tab, id, role, value.offset))
+      return error ? refuse(error) : this.joined(this.seat!)
+    }
+    if (this.invitation?.pending) return refuse('A Desktop invitation is pending. Finish it before using other meeting commands.')
     if (value.command === 'pr-start') {
       if (!this.deps.ready() || this.host?.external || !this.host?.prStart || value.offset <= this.consumed
         || this.seat?.closed === null || this.starting) return refuse('Ask in a new Copilot message outside any meeting.')
@@ -299,24 +337,10 @@ export class WslMeeting implements WslRelayEndpoint {
           const denied = await this.permission(value, signal, () => this.deps.isOpen(id))
           if (denied) return denied
         }
-        if (!this.deps.isOpen(id)) return refuse(`There is no open meeting ${id}.`)
-        // A join by ID does not grant access to uncommitted changes.
-        const { seat } = this.mailbox.invite(id, tab.title, role, { wsl: true, granted: false })
-        this.mailbox.setDesktopTag(seat, tab.tag)
-        const failure = this.deps.join(seat)
-        if (failure) {
-          this.mailbox.close(seat.id, failure)
-          return refuse(failure)
-        }
-        this.mailbox.joined(seat)
-        this.seat = seat
-        this.review = undefined
-        this.plan = null
-        this.consumed = offset
+        const failure = this.join(tab, id, role, offset)
+        if (failure) return refuse(failure)
       }
-      this.mailbox.seen(this.seat)
-      const joined = this.deps.isCoWork?.(id) ? `Joined co-work meeting ${id} as an attendee.` : `Joined meeting ${id} as a reviewer.`
-      return { ok: true, message: joined + ' Stay in this turn. Run sh "$COPILOT_DESKTOP_MEETING_HELPER" next now and after each reply until the meeting closes.' }
+      return this.joined(this.seat!)
     }
     if (!this.seat) return refuse('You are not in a meeting. Ask to join by meeting ID in a new message.')
     if (this.seat.kind === 'host' && value.command === 'leave') return refuse('Use end to stop the meeting you host.')
@@ -363,6 +387,7 @@ export class WslMeeting implements WslRelayEndpoint {
   close(): void {
     if (this.disposed) return
     this.disposed = true
+    this.invitation?.fail('disconnected')
     this.question = undefined
     this.host?.disconnect?.()
     if (this.starting) this.mailbox.close(this.starting.seat.id, 'The WSL session disconnected.')

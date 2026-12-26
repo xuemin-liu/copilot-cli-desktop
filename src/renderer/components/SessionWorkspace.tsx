@@ -174,7 +174,7 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
               <span className="terminal-pull-action-slot" id={terminalPullActionSlot(tab.id)} />
               {tab.wslDistro && visible && (toolbarObscured || poppedOutTabIds.includes(tab.id)
                 ? <span className="side-chat-badge">WSL · {tab.wslDistro}</span>
-                : <WslSessionInfo distro={tab.wslDistro} tools={tab.wslSessionTools} cli={tab.cli ?? 'copilot'} allowAll={tab.otherCliConfig?.approval === 'allow-all'} shellOnly={tab.terminalShellOnly === true} />)}
+                : <WslSessionInfo distro={tab.wslDistro} tools={tab.wslSessionTools} chat={tab.wslChat} cli={tab.cli ?? 'copilot'} allowAll={tab.otherCliConfig?.approval === 'allow-all'} shellOnly={tab.terminalShellOnly === true} />)}
               {tab.id === main?.id && chatControl}
               {tab.wslDistro && visible && !poppedOutTabIds.includes(tab.id) && <AttachFiles tab={tab} />}
               {!poppedOutTabIds.includes(tab.id) && <CodexTerminalControl tab={tab}

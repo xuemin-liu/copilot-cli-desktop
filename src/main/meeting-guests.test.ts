@@ -22,6 +22,7 @@ import { postMessage, roundPaths, voteMessage } from './meeting-messages.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { promisify } from 'node:util'
 import { WslMeeting } from './wsl-meeting.js'
+import { WslInvitation } from './wsl-meeting-invitation.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
 import { runLinuxReview } from './wsl-review-command.js'
 
@@ -82,6 +83,44 @@ test('Linux follow-up posts include peer replies without discussion, even for a 
       return 'My own response'
     })
   }
+})
+
+test('Linux chat uses recent questions and answers, discusses peer replies, and never reads patch material', async () => {
+  const mailbox = new GuestMailbox(clock())
+  const { seat } = mailbox.invite('K7QF', 'Linux', null, { managed: true, wsl: true, granted: false })
+  mailbox.enqueue(seat.id, delivery(2))
+  mailbox.enqueue(seat.id, delivery(2, 'Discuss', 'discussion'))
+  const controller = new AbortController()
+  const head = 'b'.repeat(40)
+  const deps: GuestDeps = {
+    ...meeting().deps,
+    material: async (_id, name) => name === 'post' ? 'Current question' : name === 'replies' ? 'Peers' : assert.fail(name),
+    turnCompleted: (_seat, item) => { if (item.kind === 'discussion') controller.abort() },
+  }
+  const kinds: string[] = []
+  await driveLinuxReviewer(mailbox, deps, seat, {
+    code: { identity: 'repo', head: 'a'.repeat(40) },
+    validate: async () => head,
+    chatHistory: () => ({ id: 'K7QF', ownerTabId: 'tab-1', round: 2, stage: 'answering',
+      messages: [
+        { id: 1, kind: 'question', author: 'You', text: 'old question ' + 'a'.repeat(55_000) },
+        { id: 2, kind: 'answer', author: 'Linux', text: 'Earlier answer' },
+        { id: 3, kind: 'question', author: 'You', text: 'Current question' },
+      ], earlierMessages: false, closeReason: null }),
+  }, controller.signal, () => true, async turn => {
+    kinds.push(turn.kind)
+    assert.equal(turn.mode, 'chat')
+    assert.equal(turn.hostHead, head)
+    assert.equal(turn.post, 'Current question')
+    assert.match(turn.transcript!, /^Earlier messages omitted\.[\s\S]*Earlier answer[\s\S]*Current question/)
+    assert.doesNotMatch(turn.transcript!, /old question/)
+    assert.equal(turn.changes, '')
+    assert.equal(turn.earlierPatches, undefined)
+    assert.equal(turn.replies, turn.kind === 'post' ? '' : 'Peers')
+    assert.equal(turn.ownReview, turn.kind === 'post' ? undefined : 'Initial answer')
+    return 'Initial answer'
+  })
+  assert.deepEqual(kinds, ['post', 'discussion'])
 })
 
 test('Linux discussion prompts identify the individual review in shared replies', { skip: process.platform !== 'linux' }, async () => {
@@ -1488,6 +1527,34 @@ test('a WSL co-work seat belongs to one tab, delivers Linux instructions and sen
   assert.equal(hub.views()[0]?.participants.length, 0)
   assert.equal(mailbox.seatsOf(prompt.id).length, 0)
   assert.equal((await call({ ...prompt, offset: 2048 })).ok, false)
+})
+
+test('a direct WSL invitation uses the reserved tab and role, blocks other joins, and leaves sharing unapproved', async () => {
+  const { call, prompt, endpoint, mailbox, hub } = wslMeeting(false)
+  const invitation = endpoint.invitation = new WslInvitation(prompt.id, {
+    tabId: 'tab-wsl', target: 'live', label: 'Ubuntu', role: 'reviewer', state: 'confirming',
+  }, () => true, () => {})
+  assert.equal(endpoint.meetingActive, true)
+  assert.equal((await call(prompt)).ok, false)
+  assert.equal(hub.views()[0]?.participants.length, 0)
+  const accept = { command: 'accept', invitation: invitation.prompt.match(/[a-f0-9]{32}/)![0], offset: 1024 }
+  invitation.sending()
+  invitation.submitted(1000)
+  assert.equal((await wslMeeting().call(accept)).ok, false)
+  assert.equal((await call({ ...accept, invitation: '0'.repeat(32) })).ok, false)
+  assert.equal(mailbox.seatsOf(prompt.id).length, 0)
+  assert.match((await call({ ...accept, role: 'different', id: 'ZZZZ', granted: true })).message, /Joined meeting/)
+  assert.equal((await call(accept)).ok, false)
+  const seats = mailbox.seatsOf(prompt.id)
+  assert.equal(seats.length, 1)
+  assert.equal(seats[0]!.role, 'reviewer')
+  assert.equal(seats[0]!.granted, false)
+  assert.equal(seats[0]!.desktopTag, 'linux-tab')
+  assert.doesNotMatch((await call({ command: 'next' })).message, /private patch/)
+  assert.equal((await call({ command: 'show', name: 'changes', round: 1, offset: 0 })).ok, false)
+  endpoint.close()
+  assert.equal(invitation.view.state, 'disconnected')
+  assert.equal(hub.views()[0]?.participants.length, 0)
 })
 
 test('a WSL reviewer cannot grant patch access, reopen a removed seat, or answer from a replaced tab', async () => {

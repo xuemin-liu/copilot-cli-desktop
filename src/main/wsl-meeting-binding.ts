@@ -16,10 +16,11 @@ import { copilotSessionRoot } from './session-fork.js'
 import { visitSessionHistoryLines } from './session-history.js'
 import { copilotFolder, worksInFolder } from './wsl-copilot-folder.js'
 import { WslCommandError } from './wsl-meeting-commands.js'
-import type { WslHostPrompt, WslMeetingRequest } from './wsl-protocol.js'
+import { WSL_INVITATION_PREFIX, wslInvitationPrompt, type WslHostPrompt, type WslMeetingRequest } from './wsl-protocol.js'
 import { prLoopRequest, prQueueRequest } from './pr-loop-request.js'
 
 type Join = Extract<WslMeetingRequest, { command: 'join' }>
+type Accept = Extract<WslMeetingRequest, { command: 'accept' }>
 
 function hostPrompt(content: string, offset: number): WslHostPrompt {
   const first = content.trimStart().split(/\r?\n/, 1)[0]!
@@ -45,7 +46,7 @@ export class WslJoinLog {
   private file: Awaited<ReturnType<typeof logIdentity>> | undefined
   private offset = 0
   private readonly activity = new SessionActivityTracker()
-  private prompt: { join: Join | null; host: WslHostPrompt } | null = null
+  private prompt: { join: Join | null; host: WslHostPrompt | null; accept?: Accept } | null = null
 
   constructor(private readonly path: string) {}
 
@@ -82,8 +83,17 @@ export class WslJoinLog {
         const content = event.data?.content
         this.prompt = null
         if (typeof content === 'string' && content.trim() && !content.trimStart().startsWith(MEETING_MARKER_PREFIX)) {
-          const request = joinRequest(content)
-          this.prompt = { join: request ? { command: 'join', ...request, offset } : null, host: hostPrompt(content, offset) }
+          // Even a damaged or expired invitation cannot authorize an ordinary join or a host action.
+          const text = content.trim()
+          if (text.startsWith(WSL_INVITATION_PREFIX)) {
+            const invitation = text.slice(WSL_INVITATION_PREFIX.length, WSL_INVITATION_PREFIX.length + 32)
+            if (/^[a-f0-9]{32}$/.test(invitation) && text === wslInvitationPrompt(invitation)) {
+              this.prompt = { join: null, host: null, accept: { command: 'accept', invitation, offset } }
+            }
+          } else {
+            const request = joinRequest(content)
+            this.prompt = { join: request ? { command: 'join', ...request, offset } : null, host: hostPrompt(content, offset) }
+          }
         }
         this.activity.reset()
       }
@@ -158,12 +168,13 @@ export class LinuxMeetingBinding {
     return { ...result.status, identity }
   }
 
-  async verify(launchPid: number, callerPid: number, sessionId: unknown, need: 'host' | 'join' | null): Promise<Join | WslHostPrompt | null> {
+  async verify(launchPid: number, callerPid: number, sessionId: unknown, need: 'host' | 'join' | 'accept' | null): Promise<Join | Accept | WslHostPrompt | null> {
     if (!Number.isSafeInteger(launchPid) || launchPid <= 1
       || !Number.isSafeInteger(callerPid) || callerPid <= 1 || await realpath(this.cwd) !== this.cwd) {
       throw new Error('This is not the launched WSL conversation.')
     }
     if (!this.log) {
+      if (need === 'accept') throw new WslCommandError('This CLI cannot accept a direct invitation. Stop here.')
       // Other CLIs can discover their id after launch. Never consult Copilot logs for them or
       // authorize a user intent on their behalf. Desktop confirms privileged actions separately.
       if (callerPid === launchPid || !(await ownedProcessIds(launchPid)).has(callerPid)) {
@@ -192,11 +203,14 @@ export class LinuxMeetingBinding {
           await this.log.checkIdentity()
           return null
         }
-        const prompt = (await this.log.active())?.[need]
+        const active = await this.log.active()
+        if (active?.accept && need !== 'accept') throw new WslCommandError('This invitation only permits accept. Do not start or join by ID.')
+        const prompt = active?.[need]
         if (prompt) return prompt
       }
       await delay(100)
     } while (Date.now() < deadline)
+    if (need === 'accept') throw new WslCommandError('No active invitation for this conversation. Stop and ask the host to retry in Desktop.')
     throw new Error('Ask for this action in a new message in the launched WSL conversation.')
   }
 }

@@ -1,7 +1,7 @@
 export const MAX_SESSION_CHAT_POST_CHARS = 16_000
 
 export type SessionChatAction =
-  | { type: 'start'; text: string }
+  | { type: 'start'; text: string; wslTarget?: string }
   | { type: 'send'; chatId: string; round: number; text: string }
   | { type: 'stop' | 'transcript'; chatId: string }
 

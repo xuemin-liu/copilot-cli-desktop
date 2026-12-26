@@ -3,6 +3,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer, type Socket } from 'node:net'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { BROWSER_TEST_ROLLBACK } from './browser-test-rollback.js'
 import { WSL_GIT_NOTES_GUIDE } from './git-notes-helper.js'
 import { CO_WORK_SCOPE, MAX_MEETING_REPLY_CHARS } from './meeting-messages.js'
@@ -10,10 +11,11 @@ import { codexAcceptsMcpOverride } from './agent-cli.js'
 import { wslCodexMcpArgs } from './wsl-codex-mcp.js'
 import { LinuxMeetingBinding } from './wsl-meeting-binding.js'
 import { parseWslMeetingCommand, WslCommandError } from './wsl-meeting-commands.js'
-import { MAX_TOOL_REPLY, type WslMeetingRequest, type WslRelayResponse, type WslToolBundle } from './wsl-protocol.js'
+import { MAX_TOOL_REPLY, wslInvitationPrompt, type WslMeetingRequest, type WslRelayResponse, type WslToolBundle } from './wsl-protocol.js'
 import type { SessionCli } from './session-cli.js'
 
 const instructions = (cli: SessionCli) => `# Joining a Desktop meeting from WSL
+${cli === 'copilot' ? 'For a Copilot CLI Desktop meeting invitation, run sh "$COPILOT_DESKTOP_MEETING_HELPER" accept with no arguments. If refused, stop. Do not substitute join. On success, follow the joined instructions below.' : ''}
 When the person asks you to join a meeting by ID, use your Linux shell tool to run
 sh "$COPILOT_DESKTOP_MEETING_HELPER" join${cli === 'copilot' ? '' : ' <ID> [-Role "<role>"]'}
 ${cli === 'copilot' ? "The helper reads the ID and role from the person's message." : 'Use the requested meeting ID and wait for Desktop confirmation.'}
@@ -291,6 +293,24 @@ export class LinuxSessionRelay {
     }
     const joining = args[0] === 'join' && (this.cli !== 'copilot' || args.length === 1)
     const starting = args[0] === 'pr-start' || args[0] === 'start' || (args[0] === 'pr-reviewers' && args[1] === '-Action' && (args[2] === 'start' || args[2] === 'before-push'))
+    if (args[0] === 'accept') {
+      if (args.length !== 1) throw new WslCommandError('Accept takes no arguments. Stop and check the Desktop invitation.')
+      // The active root message must also be the first one recorded after the guarded paste.
+      // A copied prompt in a later turn cannot win a race with Desktop's next periodic poll.
+      const prompt = await this.binding.verify(launchPid, pid, sessionId, 'accept').catch(() => null)
+      if (prompt && 'command' in prompt && prompt.command === 'accept') {
+        const deadline = Date.now() + 2500
+        do {
+          const status = await this.probe({ op: 'prompt-status', nonce: wslInvitationPrompt(prompt.invitation), fresh: true }).catch(() => null)
+          if (status !== 'partial' && status !== 'more') {
+            if (status?.recorded && !status.takeover && !status.interrupted && !status.end && !status.idle) return prompt
+            break
+          }
+          await delay(50)
+        } while (Date.now() < deadline)
+      }
+      throw new WslCommandError('No live invitation for this conversation. Stop and ask the host to retry in Desktop.')
+    }
     const prompt = await this.binding.verify(launchPid, pid, sessionId, joining ? 'join' : starting ? 'host' : null)
     if (prompt && 'command' in prompt) return prompt
     return parseWslMeetingCommand(this.cwd, args, text, prompt)

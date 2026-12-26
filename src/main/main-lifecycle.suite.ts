@@ -152,6 +152,9 @@ interface Harness {
   /** `worktree`: the tab runs in that Linux worktree, as one Linux has just confirmed. */
   createWslCopilot(profileId: string, intent?: WslReviewIntent, worktree?: { path: string; name: string; branch: string | null }): Promise<string>
   createWslCli(profileId: string, cli: SessionCli): Promise<string>
+  connectWslMeeting(tabId: string, policy?: 'read-only' | 'delivery' | 'review'): import('./wsl-meeting.js').WslMeeting
+  startInvitationHost(tabId: string, reserved: number): string
+  mockChatReviewers(): { root: string; op: string; turn?: import('./wsl-protocol.js').LinuxReviewTurn; code?: { head: string } }[]
   /** The browser and terminal connection that a launch of this tab opens, with fake panes. Null when it gets none. */
   wslTools(tabId: string, launch?: { config?: Record<string, string>; sessionId?: string | null; cli?: SessionCli; root?: string }): {
     ask(tool: object): Promise<{ ok: boolean; message: string; rejected?: true }>
@@ -1298,6 +1301,36 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           wslHost: (profileId, tabId, root, intent) => wslHostFor(desktopConfig.profiles.find(profile => profile.id === profileId),
             () => tabsState.tabs.find(tab => tab.id === tabId), intent, root),
           wslAttachmentDraft: id => attachmentDraft(otherCliInput.get(id)?.draft ?? promptDrafts.get(id), sessionOutputSequences.get(id)),
+          connectWslMeeting(tabId, policy) {
+            guestsReady = true;
+            const tab = tabsState.tabs.find(candidate => candidate.id === tabId);
+            const { session } = managedTabs.get(tabId);
+            const profile = desktopConfig.profiles.find(profile => profile.id === tab.workspaceProfileId);
+            tabsState = { ...tabsState, tabs: tabsState.tabs.map(t => t.id !== tabId ? t : {
+              ...t, sessionPermissionPreset: t.cli ? null : policy === 'read-only' ? 'read-only' : 'default',
+              issueDelivery: policy === 'delivery',
+            }) };
+            if (policy === 'review') reviewRuns.set(tabId, { session, projectId: profile.id, worked: false, finished: false });
+            syncTabState();
+            return wslMeetingFor(profile, tab.cli ?? 'copilot', tab.wslWorktree?.path)(session);
+          },
+          startInvitationHost(tabId, reserved) {
+            const { id } = meetingHub.start(meetingParty(tabId), { topic: 'Linux sessions', post: 'Check this change', changes: null });
+            for (let index = 0; index < reserved; index++) guestMailbox.invite(id, 'Guest ' + index, null);
+            return id;
+          },
+          mockChatReviewers() {
+            const calls = [];
+            wsl.reviewer = target => ({
+              call: async (request, beforeSend) => {
+                beforeSend?.();
+                calls.push({ root: target.root, ...request });
+                if (request.op === 'reviewer-open') return '/tmp/copilot-local-review-abcdef';
+                if (request.op === 'reviewer-turn') return 'Linux answer ' + request.turn.round;
+              }, close() {},
+            });
+            return calls;
+          },
           createWslCopilot(profileId, intent, worktree) { return this.createWslCli(profileId, 'copilot', intent, worktree) },
           async createWslCli(profileId, cli, intent, worktree) {
             const id = 'tab-' + nextTabSequence++, sessionId = randomUUID();
@@ -1554,7 +1587,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               }
             };
             if (Relay) {
-              const live = new Relay({ started: true, target: relay.target, call: read }, {}, tab.lastSessionId);
+              const live = new Relay({ started: true, target: relay.target, call: read }, wslMeetings.get(session) ?? {}, tab.lastSessionId);
               wslPromptRelays.set(session, live);
               Object.defineProperty(control, 'recipient', { get: () => live.recipient(tab.workspaceProfileId) });
             } else wslPromptRelays.set(session, relay);
@@ -11649,6 +11682,315 @@ test('adding a workspace at the limit does not push out one with a Git change ru
   assert.equal(ids.length, 20)
   assert.ok(ids.includes(oldest.id), 'its Git change goes on')
   assert.ok(!ids.includes(beforeIt.id), 'the next least recently used one made room')
+}))
+
+const meetingProject = () => createWorkspaceProfile({
+  name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo',
+}, 'default', 'continue')
+
+for (const linuxHost of [false, true]) test('direct WSL meeting invitation from ' + (linuxHost ? 'a WSL host' : 'a Windows host at capacity'), async () => fixture(async (h, directory) => {
+  const project = meetingProject()
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [profile, project],
+    activeProfileId: linuxHost ? project.id : profile.id }, capabilities)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  h.stubWsl(() => { throw new Error('Unexpected Linux operation') }, path => path)
+  const hostTab = linuxHost ? await h.createWslCopilot(project.id) : (await h.createMain()).activeTabId!
+  h.answerMessageBoxes(1)
+  let id: string
+  if (linuxHost) {
+    const host = h.connectWslMeeting(hostTab)
+    const answer = await host.request({ command: 'start', reviewers: false, changes: false, coWork: true,
+      topic: 'Working together', text: 'Coordinate', prompt: { intent: 'co-work', offset: 20 } }, new AbortController().signal)
+    assert.ok(answer.ok, answer.message)
+    id = (await h.request('desktop:get-state')).meetings![0]!.id
+  } else id = h.startInvitationHost(hostTab, 7)
+  const competitor = h.connectWslMeeting(await h.createWslCopilot(project.id))
+  const tab = await h.createWslCopilot(project.id)
+  const endpoint = h.connectWslMeeting(tab)
+  const spawn = h.spawns.at(-1)!
+  const { WslPromptRelay } = await import('./wsl-desktop-send.js')
+  const control = h.simulateLinuxPrompt(tab, async () => ({
+    idle: true, offset: 512, userMessages: 1, identity: 'a'.repeat(64), version: '1.0.105', mode: 'manual',
+    end: null, tool: false, done: false, takeover: false, recorded: false,
+  }), false, WslPromptRelay)
+  const state = () => h.request('desktop:get-state')
+  const view = async () => (await state()).meetings!.find(m => m.id === id)!
+  const target = async () => (await state()).tabs.find(t => t.id === tab)!.wslInvite
+  h.desktopSendTick()
+  await waitFor(target, Boolean, 'idle invitation target')
+  const destination = (await target())!
+  assert.match(destination.label, /Copilot.*Ubuntu.*\/home\/u\/repo.*WSL Copilot/)
+  const invite = (key = destination.target) => h.request('desktop:meeting-action', id, 'invite-wsl', tab, '  schema\n[tester]\u202e ', key)
+  await assert.rejects(invite(), /Only the host/)
+  await h.request('desktop:activate-tab', hostTab)
+  await assert.rejects(invite('wrong'), /changed or is busy/)
+  control.screen = 'draft'
+  assert.equal(await target(), undefined)
+  await assert.rejects(invite(), /changed or is busy/)
+  control.screen = 'empty'
+  const declined = h.answerMessageBoxes(0)
+  await invite()
+  assert.equal(declined[0]?.defaultId, 0)
+  assert.match(declined[0]!.detail, /schema tester/)
+  assert.match(declined[0]!.detail, linuxHost ? /co-work attendee/ : /reviewer/)
+  assert.equal((await view()).wslInvitations![0]?.state, 'declined')
+  assert.equal(spawn.written.length, 0)
+  const signal = new AbortController().signal
+  const manual = { command: 'join', id, role: null, offset: 9 }
+  const questions = h.answerMessageBoxes(1, async () => {
+    assert.equal((await view()).wslInvitations![0]?.state, 'confirming')
+    assert.equal(await target(), undefined)
+    assert.equal((await endpoint.request(manual, signal)).ok, false)
+    await assert.rejects(invite(), /Only the host|changed or is busy/)
+    if (!linuxHost) assert.match((await competitor.request(manual, signal)).message, /already has 8/)
+    await assert.rejects(async () => h.request('desktop:keep-going-set', tab, true, { recipient: control.recipient }), /review/)
+  })
+  await invite()
+  assert.equal(questions.length, 1)
+  const paste = spawn.written.find(data => data.includes('Copilot CLI Desktop meeting invitation'))
+  assert.ok(paste)
+  assert.doesNotMatch(paste, /schema|tester|guest:|join meeting/)
+  assert.equal((await view()).participants.length, 0)
+  control.screen = 'draft'
+  // Opening the invited tab to watch for shell approval must not revoke the confirmed invitation.
+  if (!linuxHost) await h.request('desktop:activate-tab', tab)
+  await waitFor(() => spawn.written.includes('\r'), Boolean, 'verified invitation Enter')
+  const accept = { command: 'accept', invitation: paste.match(/[0-9a-f]{32}/)![0], offset: 512 }
+  assert.equal((await view()).wslInvitations![0]?.state, 'waiting')
+  assert.equal((await competitor.request(accept, signal)).ok, false)
+  const joined = await endpoint.request(accept, signal)
+  assert.ok(joined.ok, joined.message)
+  assert.equal((await endpoint.request(accept, signal)).ok, false)
+  const after = await view()
+  assert.equal(after.wslInvitations![0]?.state, 'joined')
+  assert.equal(after.participants.length, 1)
+  assert.equal(after.participants[0]?.desktopTabId, tab)
+  assert.equal(after.participants[0]?.role, 'schema tester')
+  if (!linuxHost) assert.equal(after.invited?.length, 7)
+  endpoint.close()
+  assert.equal((await view()).wslInvitations![0]?.state, 'disconnected')
+  assert.equal((await view()).participants.length, 0)
+  await h.request('desktop:meeting-action', id, 'stop')
+}))
+
+test('direct WSL meeting invitation survives navigation in the shell approval menu', async () => fixture(async h => {
+  const project = meetingProject()
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const host = await h.createWslCopilot(project.id)
+  const id = h.startInvitationHost(host, 0)
+  const tab = await h.createWslCopilot(project.id)
+  const endpoint = h.connectWslMeeting(tab)
+  const spawn = h.spawns.at(-1)!
+  let submitted = false
+  h.simulateLinuxPrompt(tab, async () => ({
+    idle: !submitted, offset: submitted ? 500 : 100, userMessages: submitted ? 2 : 1, identity: 'a'.repeat(64),
+    version: '1.0.105', mode: 'manual', tool: submitted, done: false, recorded: submitted, end: null, takeover: false,
+  }), true)
+  const frame = (text = '') => spawn.emitData('\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ ' + text + '\r\n────────\r\nInteractive · Manual Approval · / commands')
+  const current = async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === tab)!
+  await h.request('desktop:activate-tab', host)
+  frame()
+  h.desktopSendTick()
+  const target = await waitFor(async () => (await current()).wslInvite, Boolean, 'idle target with rendered prompt')
+  h.answerMessageBoxes(1)
+  await h.request('desktop:meeting-action', id, 'invite-wsl', tab, null, target!.target)
+  const paste = spawn.written.find(data => data.includes('Copilot CLI Desktop meeting invitation'))!
+  spawn.emitData('\x1b[?25l')
+  frame(paste.slice(6, -6))
+  await waitFor(() => spawn.written.includes('\r'), Boolean, 'invitation submitted')
+  submitted = true
+  spawn.emitData('\x1b[2J\x1b[HAllow this command?\r\n❯ 1. Yes\r\n2. No')
+  await waitFor(async () => (await current()).screenActivity, s => s === 'approval-needed', 'approval menu')
+  for (const key of ['\x1b[B', '\x1b[B', '\x1b[A', '\r']) await h.request('desktop:write-tab', tab, key)
+  const result = await endpoint.request({ command: 'accept', invitation: paste.match(/[0-9a-f]{32}/)![0], offset: 100 }, new AbortController().signal)
+  assert.ok(result.ok, result.message)
+  assert.equal(endpoint.invitation?.view.state, 'joined')
+}))
+
+for (const reason of ['read-only', 'delivery', 'review', 'switch', 'focus before confirmation', 'close'] as const) test('direct WSL meeting invitation stops on ' + reason, async () => fixture(async h => {
+  const project = meetingProject()
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id,
+    reviewerEntries: [{ id: 'one', cli: 'codex' }] }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const host = await h.createWslCopilot(project.id)
+  h.connectWslMeeting(host)
+  const id = h.startInvitationHost(host, 0)
+  const tab = await h.createWslCopilot(project.id)
+  const policy = reason === 'read-only' || reason === 'delivery' || reason === 'review' ? reason : undefined
+  const endpoint = h.connectWslMeeting(tab, policy)
+  const spawn = h.spawns.at(-1)!
+  h.simulateLinuxPrompt(tab, async () => ({
+    idle: true, offset: 20, userMessages: 1, identity: 'b'.repeat(64), version: '1.0.105', mode: 'manual',
+    end: null, tool: false, done: false, takeover: false, recorded: false,
+  }))
+  h.desktopSendTick()
+  await pause(100)
+  const target = (await h.request('desktop:get-state')).tabs.find(t => t.id === tab)!
+  if (policy) {
+    assert.equal(target.wslInvite, undefined)
+    assert.ok(target.wslChat && 'problem' in target.wslChat)
+    await assert.rejects(h.request('desktop:session-chat-action', tab, { type: 'start', text: 'Hi' }), /shell access|automated work/)
+  } else assert.ok(target.wslInvite)
+  await h.request('desktop:activate-tab', host)
+  const action = () => h.request('desktop:meeting-action', id, 'invite-wsl', tab, null, target.wslInvite?.target)
+  const asked = h.answerMessageBoxes(1, async () => {
+    if (reason === 'close') await h.request('desktop:meeting-action', id, 'stop')
+    else if (reason === 'focus before confirmation') await h.request('desktop:activate-tab', tab)
+    else h.updateSessionId(tab, SOURCE)
+  })
+  if (policy) await assert.rejects(action(), /changed or is busy/)
+  else await action()
+  assert.equal(asked.length, policy ? 0 : 1)
+  assert.equal(endpoint.invitation?.pending ?? false, false)
+  assert.equal(spawn.written.length, 0)
+  if (reason === 'switch') {
+    assert.equal(endpoint.invitation?.view.state, 'disconnected')
+    await assert.rejects(action(), /changed or is busy/)
+  }
+}))
+
+for (const reason of ['takeover', 'unanswered', 'switch before Enter'] as const) test('direct WSL meeting invitation releases its place on ' + reason, async () => fixture(async h => {
+  const project = meetingProject()
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const host = await h.createWslCopilot(project.id)
+  const id = h.startInvitationHost(host, 7)
+  const tab = await h.createWslCopilot(project.id)
+  const endpoint = h.connectWslMeeting(tab)
+  const spawn = h.spawns.at(-1)!
+  let after = false
+  let switchAtProbe = false
+  const control = h.simulateLinuxPrompt(tab, async () => {
+    if (switchAtProbe) h.updateSessionId(tab, SOURCE)
+    return {
+      idle: true, offset: after ? 500 : 100, userMessages: after ? 2 : 1, identity: 'a'.repeat(64),
+      version: '1.0.105', mode: 'manual', tool: false, done: false, recorded: after,
+      end: after && reason === 'unanswered' ? 'final' : null, takeover: after && reason === 'takeover',
+    }
+  })
+  await h.request('desktop:activate-tab', host)
+  h.desktopSendTick()
+  const state = () => h.request('desktop:get-state')
+  const target = await waitFor(async () => (await state()).tabs.find(t => t.id === tab)?.wslInvite, Boolean, 'verified target')
+  h.answerMessageBoxes(1)
+  await h.request('desktop:meeting-action', id, 'invite-wsl', tab, null, target!.target)
+  const paste = spawn.written.find(data => data.includes('Copilot CLI Desktop meeting invitation'))!
+  switchAtProbe = reason === 'switch before Enter'
+  control.screen = 'draft'
+  if (!switchAtProbe) {
+    await waitFor(() => spawn.written.includes('\r'), Boolean, 'invitation Enter')
+    after = true
+    h.desktopSendTick()
+  }
+  await waitFor(() => endpoint.invitation?.pending, pending => pending === false, 'reservation released')
+  assert.equal(spawn.written.includes('\r'), !switchAtProbe)
+  assert.equal(endpoint.invitation?.view.state, switchAtProbe ? 'disconnected' : reason === 'takeover' ? 'cancelled' : 'unanswered')
+  const late = await endpoint.request({ command: 'accept', invitation: paste.match(/[0-9a-f]{32}/)![0], offset: 100 }, new AbortController().signal)
+  assert.equal(late.ok, false)
+  const meeting = (await state()).meetings!.find(m => m.id === id)!
+  assert.equal(meeting.canInviteWsl, true)
+  assert.equal(meeting.participants.length, 0)
+}))
+
+for (const cli of ['copilot', 'codex', 'claude', 'antigravity'] as const) test('WSL reviewer Chat owns the live Linux checkout for ' + cli, async () => fixture(async h => {
+  const profile = meetingProject()
+  const feature = { name: 'topic', path: '/home/u/repo.worktrees/topic', branch: 'topic' }
+  const worktree = cli === 'copilot'
+  const root = worktree ? feature.path : profile.wsl!.root
+  const config = { ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id,
+    reviewerEntries: [{ id: 'one', cli: 'codex' as const }], reviewerAllowAll: true }
+  h.configure(config, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const head = 'd'.repeat(40)
+  let revision = head
+  h.stubWsl((_id, request, path) => {
+    if (request.op === 'worktrees') return [feature]
+    assert.equal(request.op, 'code-pin')
+    assert.equal(path ?? profile.wsl!.root, root)
+    return { head: revision, identity: 'c'.repeat(64) }
+  }, path => path)
+  const calls = h.mockChatReviewers()
+  const tab = worktree ? await h.createWslCopilot(profile.id, undefined, feature) : await h.createWslCli(profile.id, cli)
+  const state = () => h.request('desktop:get-state')
+  const chat = async () => (await state()).sessionChats?.[0]
+  const endpoint = h.connectWslMeeting(tab)
+  const availability = (await state()).tabs.find(t => t.id === tab)!.wslChat
+  assert.ok(availability && 'target' in availability)
+  const start = (wslTarget: string) => h.request('desktop:session-chat-action', tab, { type: 'start', text: 'First question', wslTarget })
+  await assert.rejects(start('stale'), /changed/)
+  await start(availability.target)
+  const first = await waitFor(chat, result => result?.stage === 'ready', 'first Linux answer')
+  assert.ok(first)
+  assert.ok(first.messages.some(m => m.text === 'Linux answer 1'))
+  assert.equal(calls[0]?.root, root)
+  assert.equal(calls[0]?.code?.head, head)
+  assert.equal((await state()).meetings?.some(m => m.id === first.id), false)
+  await assert.rejects(h.request('desktop:meeting-action', first.id, 'stop'), /Chat dialog/)
+  revision = 'e'.repeat(40)
+  await h.request('desktop:session-chat-action', tab, { type: 'send', text: 'Second question', round: 1, chatId: first.id })
+  await waitFor(chat, result => result?.stage === 'ready' && result.round === 2, 'follow-up Linux answer')
+  const turn = calls.filter(c => c.op === 'reviewer-turn').at(-1)?.turn
+  assert.equal(turn?.mode, 'chat')
+  assert.equal(turn.hostHead, revision)
+  assert.equal(turn.changes, '')
+  assert.match(turn.transcript!, /First question[\s\S]*Linux answer 1[\s\S]*Second question/)
+  if (worktree) h.updateSessionId(tab, FORK)
+  else endpoint.close()
+  assert.equal((await chat())?.stage, 'closed')
+  await waitFor(() => calls.some(c => c.op === 'reviewer-close'), Boolean, 'Linux reviewer cleanup')
+  await assert.rejects(start(availability.target), /helper/)
+}))
+
+test('WSL reviewer Chat can be stopped while Linux is verifying HEAD', async () => fixture(async h => {
+  const project = meetingProject()
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id,
+    reviewerEntries: [{ id: 'one', cli: 'codex' }] }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const tab = await h.createWslCopilot(project.id)
+  h.connectWslMeeting(tab)
+  const calls = h.mockChatReviewers()
+  let release: (() => void) | undefined
+  h.stubWsl(() => new Promise(resolve => { release = () => resolve({ head: 'a'.repeat(40), identity: 'f'.repeat(64) }) }), path => path)
+  const state = () => h.request('desktop:get-state')
+  const availability = (await state()).tabs.find(t => t.id === tab)!.wslChat
+  assert.ok(availability && 'target' in availability)
+  await h.request('desktop:session-chat-action', tab, { type: 'start', text: 'Hi', wslTarget: availability.target })
+  await waitFor(() => release, Boolean, 'pin requested')
+  const chat = (await state()).sessionChats![0]!
+  await h.request('desktop:session-chat-action', tab, { type: 'stop', chatId: chat.id })
+  release!()
+  await pause(50)
+  assert.equal((await state()).sessionChats![0]?.stage, 'closed')
+  assert.equal(calls.length, 0)
+}))
+
+test('WSL reviewer Chat explains a missing roster and closes a failed checkout without launching reviewers', async () => fixture(async h => {
+  const project = meetingProject()
+  const config = { ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }
+  h.configure({ ...config, reviewerEntries: [] }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const id = await h.createWslCopilot(project.id)
+  h.connectWslMeeting(id)
+  const state = () => h.request('desktop:get-state')
+  const destination = async () => (await state()).tabs.find(t => t.id === id)!.wslChat!
+  const unavailable = await destination()
+  assert.ok('problem' in unavailable && unavailable.problem.includes('reviewer'))
+  h.configure({ ...config, reviewerEntries: [{ id: 'one', cli: 'codex' }] }, EMPTY_COPILOT_CAPABILITIES)
+  h.stubWsl(() => { throw new Error('Trust the Linux repository in the Git panel.') }, path => path)
+  const calls = h.mockChatReviewers()
+  const eligible = await destination()
+  assert.ok('target' in eligible)
+  await h.request('desktop:session-chat-action', id, { type: 'start', text: 'Question', wslTarget: eligible.target })
+  const result = await waitFor(async () => (await state()).sessionChats?.[0], chat => chat?.stage === 'closed', 'checkout failure')
+  assert.match(result!.closeReason!, /Trust the Linux repository/)
+  assert.equal(calls.length, 0)
 }))
 
 test('clearing manual grants leaves configured WSL reviewers running before and after joining', async () => {

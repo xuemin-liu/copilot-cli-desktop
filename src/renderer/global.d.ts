@@ -267,7 +267,7 @@ export interface CopilotDesktopBridge {
   /** How the session of a held prompt changed since it was scheduled (folder, CLI, permissions), with the token that
    * confirms exactly that recipient; null when it did not change. */
   scheduleRecipient(id: string): Promise<{ change: string; token: string; unconfirmed?: boolean } | null>
-  meetingAction(meetingId: string, action: 'stop' | 'resume' | 'join' | 'remove' | 'transcript' | 'use-answer', tabId?: string, role?: string): Promise<void>
+  meetingAction(meetingId: string, action: 'stop' | 'resume' | 'join' | 'invite-wsl' | 'remove' | 'transcript' | 'use-answer', tabId?: string, role?: string, target?: string): Promise<void>
   /** Remove finished items from the meeting strip: a closed meeting with all its runs, or finished runs. Display only. */
   hideStripItems(request: { meetings: string[]; groups: string[] }): Promise<void>
   sessionChatAction(tabId: string, action: import('../main/session-chat-types.js').SessionChatAction): Promise<void>

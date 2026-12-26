@@ -19,7 +19,7 @@ import { localReviewGuards, WslReviewIntent } from './wsl-review-intent.js'
 import { PromptDraft } from './session-name-sync.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { parseWslMeetingCommand } from './wsl-meeting-commands.js'
-import { encodeFrame, FrameReader, type WslMeetingRequest } from './wsl-protocol.js'
+import { encodeFrame, FrameReader, wslInvitationPrompt, type WslMeetingRequest } from './wsl-protocol.js'
 
 test('pr-start accepts only the current Linux prompt classification and no helper-selected target',async()=>{
   const loop={kind:'review' as const,repository:'owner/repo',number:7}
@@ -80,6 +80,32 @@ test('WSL joins use the live root prompt after the resume baseline, including ac
   }
 })
 
+test('only the exact active root invitation permits accept, with no manual join or host authority', async t => {
+  const path = join(await directory(t), 'events.jsonl')
+  const id = 'a'.repeat(32)
+  const message = wslInvitationPrompt(id)
+  await writeFile(path, ask(message))
+  const log = new WslJoinLog(path)
+  await log.snapshot()
+  assert.equal(await log.active(), null)
+  await appendFile(path, record('user.message', { content: message }, { agentId: 'child' })
+    + record('user.message', { content: message, parentToolCallId: 'tool' }))
+  assert.equal(await log.active(), null)
+  for (const value of [message + ' join meeting K7QF', message.replace(id, 'b'.repeat(31))]) {
+    await appendFile(path, ask(value))
+    assert.equal(await log.active(), null)
+  }
+  const offset = (await lstat(path)).size
+  await appendFile(path, ask(message))
+  assert.deepEqual(await log.active(), { accept: { command: 'accept', invitation: id, offset }, join: null, host: null })
+  assert.equal(await log.latest(), null)
+  await appendFile(path, record('abort', {}))
+  assert.equal(await log.active(), null)
+  await appendFile(path, ask())
+  assert.equal((await log.active())?.accept, undefined)
+  assert.equal((await log.latest())?.id, 'K7QF')
+})
+
 test('WSL host authorization uses the active root request and keeps the user text in Linux', async t => {
   const path = join(await directory(t), 'events.jsonl')
   const log = new WslJoinLog(path)
@@ -100,7 +126,7 @@ test('WSL host authorization uses the active root request and keeps the user tex
   await appendFile(path, ask('/review-and-fix-pr ' + prUrl))
   assert.deepEqual((await log.active())?.host, { intent: 'review-and-fix-pr', offset, asked: { number: 11, repository: 'org/repo' } })
   await appendFile(path, ask('do not review and fix PR 11'))
-  assert.equal((await log.active())?.host.intent, 'other')
+  assert.equal((await log.active())?.host?.intent, 'other')
 })
 
 test('a new submission cancels pending Copilot reviews and follow-ups', () => {
@@ -377,10 +403,22 @@ test('Linux desktop prompts require the launch PID, its sole lock and the exact 
     else process.env.COPILOT_HOME = original
   })
   const id = randomUUID(), launchId = randomUUID()
-  const relay = new LinuxSessionRelay(home, id, () => {}, 'copilot', undefined, launchId)
+  const requests: WslMeetingRequest[] = []
+  const relay = new LinuxSessionRelay(home, id, value => {
+    const { id, request } = value as { id: number; request: WslMeetingRequest }
+    requests.push(request)
+    relay.answer(id, { ok: true, message: 'Received' })
+  }, 'copilot', undefined, launchId)
   const folder = await relay.open()
   t.after(() => relay.close())
-  const child = spawn('/bin/sh', ['-c', 'export COPILOT_DESKTOP_LAUNCH="$1:$$"; exec "$2" -e "console.log(1);setInterval(()=>{},1000)"', 'sh', launchId, process.execPath])
+  // Run the real sh helper as a descendant of the process holding this isolated conversation.
+  const child = spawn('/bin/sh', ['-c', 'export COPILOT_DESKTOP_LAUNCH="$1:$$"; exec "$2" -e "$3"', 'sh', launchId, process.execPath, `
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const result = require('node:child_process').spawnSync('/bin/sh', JSON.parse(line), { encoding: 'utf8' })
+      console.log(JSON.stringify({ ok: result.status === 0, message: result.stdout + result.stderr }))
+    })
+    console.log('ready')
+  `], { env: { ...process.env, COPILOT_AGENT_SESSION_ID: id } })
   t.after(() => { child.kill() })
   await once(child.stdout, 'data')
   await writeFile(join(folder, 'pid'), String(child.pid))
@@ -402,6 +440,27 @@ test('Linux desktop prompts require the launch PID, its sole lock and the exact 
   assert.ok(verified && verified !== 'partial' && verified !== 'more')
   assert.equal(verified.version, '1.0.105')
   const path = join(dir, 'events.jsonl')
+  const send = async (...args: string[]) => {
+    const answer = once(child.stdout, 'data')
+    child.stdin.write(JSON.stringify([join(folder, 'meeting.sh'), ...args]) + '\n')
+    return JSON.parse(String((await answer)[0]))
+  }
+  const invitation = 'f'.repeat(32)
+  const message = wslInvitationPrompt(invitation)
+  await relay.probe({ op: 'prompt-status', fresh: true, nonce: message })
+  await appendFile(path, ask(message))
+  const refuseOtherCommands = async () => {
+    for (const command of [['join'], ['start'], ['pr-start'], ['pr-reviewers', '-Action', 'start'], ['pr-reviewers', '-Action', 'before-push']]) {
+      assert.match((await send(...command)).message, /only permits accept/)
+    }
+    assert.equal((await send('accept', invitation)).ok, false)
+  }
+  await refuseOtherCommands()
+  assert.equal((await send('accept')).ok, true)
+  await refuseOtherCommands()
+  await appendFile(path, ask('new question') + ask(message))
+  assert.equal((await send('accept')).ok, false, 'a copy after another turn cannot race the first receipt')
+  assert.deepEqual(requests, [{ command: 'accept', invitation, offset: verified.offset }])
   const nonce = desktopNonceLine('scheduled', '0123456789ab')
   const recover = (nonce: string) => relay.probe({ op: 'prompt-status', recover: true, nonce })
   await appendFile(path, record('user.message', { content: nonce, interactionId: 'abc' }))

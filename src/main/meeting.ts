@@ -112,6 +112,9 @@ export interface MeetingView {
   cost: MeetingCost
   /** Filled in by main. */
   invited?: MeetingInviteView[]
+  wslInvitations?: import('./wsl-meeting-invitation.js').WslInvitationView[]
+  /** Direct invitations are controlled from the host window only. */
+  canInviteWsl?: boolean
   /** Hidden reviewers among the guests and invitations. Only their run's window may remove them. */
   reviewerGuestIds?: string[]
   /** Messages waiting to be typed into a session for longer than a moment, and why; filled in by main. */
@@ -327,6 +330,12 @@ export class MeetingHub {
     private readonly timers: MeetingTimers = realMeetingTimers,
     private readonly newId: (taken: (id: string) => boolean) => string = randomMeetingId,
   ) {}
+
+  /** Skip checking terminal prompts on every snapshot when no meeting can invite a tab. */
+  hasOpenMeeting(): boolean {
+    for (const meeting of this.meetings.values()) if (!meeting.chat && meeting.stage !== 'closed') return true
+    return false
+  }
 
   /** The open (not closed) meeting a session hosts or takes part in. */
   meetingOf(tabId: string): { id: string; role: MeetingRole } | null {

@@ -3,6 +3,7 @@ import { fullCommit, type WslRevision } from './wsl-review-repo.js'
 import { localSnapshotId, type LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
 import type { CodePin, LinuxReviewPin, LinuxReviewTurn } from './wsl-protocol.js'
 import type { GuestDeps, GuestMailbox, GuestSeat } from './meeting-guests.js'
+import type { SessionChatView } from './session-chat-types.js'
 import { validLocalReview } from './local-review-delivery.js'
 
 /** Called inside the dialog queue. Only a waiting request can open the dialog. Once shown,
@@ -57,7 +58,15 @@ export function meetingHeadChange(code: CodePin, live: CodePin, requireSameHead:
 
 export interface LinuxMeeting {
   code: CodePin | null
+  chatHistory?(): SessionChatView | undefined
   validate(attaching?: boolean): Promise<string | void>
+}
+
+/** Each Linux turn starts fresh. Use recent messages, even after the on-disk transcript hits its limit. */
+export function linuxChatHistory(chat: SessionChatView): string {
+  const history = chat.messages.map(m => JSON.stringify([m.kind, m.author, m.text])).join('\n')
+  const limit = 48 * 1024
+  return (chat.earlierMessages || history.length > limit ? 'Earlier messages omitted.\n' : '') + history.slice(-limit)
 }
 
 export class LinuxReview {
@@ -109,7 +118,12 @@ export async function driveLinuxReviewer(mailbox: GuestMailbox, deps: GuestDeps,
     let transcript: string | null = null
     let changesRound = 0
     const earlierPatches: { round: number; patch: string }[] = []
-    if (!local) {
+    const chat = 'code' in review && review.chatHistory
+    if (chat) {
+      const view = chat()
+      if (!view || view.id !== meetingId || view.round !== round || kind === 'vote') throw new Error('This chat question is no longer available.')
+      transcript = linuxChatHistory(view)
+    } else if (!local) {
       // Each CLI starts fresh. The transcript includes the topic and every
       // post and reply up to the meeting limit, but only names patch files.
       transcript = await deps.material(meetingId, 'transcript', round)
@@ -133,7 +147,7 @@ export async function driveLinuxReviewer(mailbox: GuestMailbox, deps: GuestDeps,
     } else if (kind === 'post') changes = await deps.material(meetingId, 'changes', round) ?? ''
     // Follow-up posts may refer to a peer's objection even without discussion.
     // A replacement reviewer has no local history, so use the shared record.
-    const replies = kind === 'post' && (local || round === 1) ? previous
+    const replies = kind === 'post' && (local || chat || round === 1) ? previous
       : await deps.material(meetingId, 'replies', kind === 'discussion' ? round : round - 1)
     if (replies === null) throw new Error('Missing review replies. Start a fresh round.')
     const validate = () => 'code' in review ? review.validate() : review.validate(local!, changes)
@@ -146,7 +160,8 @@ export async function driveLinuxReviewer(mailbox: GuestMailbox, deps: GuestDeps,
       ...(kind === 'discussion' ? { ownReview: previous } : {}),
       ...(hostHead ? { hostHead } : {}),
       ...(delivery.deferral ? { deferral: true } : {}),
-      ...(transcript ? { mode: 'meeting', transcript, earlierPatches, ...(changesRound ? { changesRound } : {}) } : {}) })
+      ...(chat ? { mode: 'chat', transcript: transcript! }
+        : transcript ? { mode: 'meeting', transcript, earlierPatches, ...(changesRound ? { changesRound } : {}) } : {}) })
     if (!pending()) continue
     await validate()
     if (!pending() || mailbox.answer(guest.id) !== delivery) continue

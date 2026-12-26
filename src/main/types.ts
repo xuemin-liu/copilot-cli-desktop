@@ -126,6 +126,9 @@ export interface DesktopSessionTab {
   /** Set from the owning profile, never from a saved session or renderer. */
   wslDistro?: string
   wslPromptRecipient?: string | null
+  /** Snapshot of the live meeting relay, independent of browser and terminal tools. */
+  wslChat?: { target: string } | { problem: string }
+  wslInvite?: { target: string; label: string }
   /** Derived for renderer snapshots from the current Linux launch only. */
   wslSessionTools?: 'ready' | 'restart' | 'restricted'
   /** Derived for renderer snapshots only: whether this session has a live git-notes tool bridge. */

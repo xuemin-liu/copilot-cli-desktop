@@ -25,6 +25,8 @@ Keep the MCP seat key private. After reconnecting, pass that key as `invitation`
 
 ### WSL sessions
 
+The person can use **Add session…** in the host’s meeting strip to invite a verified, idle WSL Copilot conversation with an optional role. Desktop asks for confirmation. On a direct invitation in the target conversation, run `sh "$COPILOT_DESKTOP_MEETING_HELPER" accept` with no arguments. If accepted, follow the helper’s instructions for `next` and `reply`. If refused, stop and tell the host to check Desktop. Never substitute a join by ID. Joining leaves any approval for sharing changes separate.
+
 Prefer the Linux shell helper in WSL. In a Copilot attendee tab, ask to join by ID. For a Claude Code, Codex or Antigravity attendee in WSL, ask the agent to run `sh "$COPILOT_DESKTOP_MEETING_HELPER" join K7QF` with your ID and optional `-Role "<role>"`, then follow `next` and pipe its replies to `reply`. Desktop confirms the join with the person.
 
 Use `sh "$COPILOT_DESKTOP_MEETING_HELPER"` when it points into `/tmp/copilot-meeting-*`. Put regular UTF-8 post files in the project or `/tmp`. Desktop asks the person to allow the start and any patch sharing. If it asks you to retry a pending operation, repeat that exact command.

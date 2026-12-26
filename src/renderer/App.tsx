@@ -180,7 +180,8 @@ export function App(): JSX.Element {
   const canStartChat = (tab: DesktopSessionTab): boolean =>
     !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer &&
     (tab.status === 'running' || tab.status === 'approval-needed') &&
-    state.profiles.some(profile => profile.id === tab.workspaceProfileId && !profile.general && !profile.wsl)
+    state.profiles.some(profile => profile.id === tab.workspaceProfileId && !profile.general &&
+      (profile.wsl ? Boolean(tab.wslChat && 'target' in tab.wslChat) : !tab.wslDistro))
   const showChat = (focusComposer = false): void => {
     if (!chatOwnerId) return
     if ((!state.windowSessionId || documentTools) && toolsMatchChatOwner && !chatSelected && projectPanel?.visible) {
@@ -223,6 +224,7 @@ export function App(): JSX.Element {
       setDraft={text => setChatTabs(tabs => editChatDraft(tabs, chatOwner.id, text))}
       onSent={() => setChatTabs(tabs => editChatDraft(tabs, chatOwner.id, '', currentChatTab.draft))}
       key={chatOwner.id} tabId={chatOwner.id} title={chatOwner.title} chat={chat}
+      wslTarget={chatOwner.wslChat && 'target' in chatOwner.wslChat ? chatOwner.wslChat.target : undefined}
       group={state.tempReviewerGroups?.find(group => group.sessionChat && group.meetingId === chat?.id)}
       canStart={canStartChat(chatOwner)} active={chatVisible} focusRequest={chatFocus?.ownerId === chatOwnerId ? chatFocus.count : 0} />
   ) : null

@@ -9,12 +9,14 @@ import { fileURLToPath } from 'node:url'
 import { stripVTControlCharacters as stripScreen } from 'node:util'
 import { listWslDistributions, wslLaunch } from '../dist/src/main/wsl-process.js'
 import { PR_WORKFLOW_SKILL_NAMES } from '../dist/src/main/bundled-skills.js'
+import { WORKFLOW_CLI_VERSION } from '../dist/src/main/workflow-capabilities.js'
 import { checkHosting, checkMeeting, checkReviewHosting, startMeetingModel } from './wsl-meeting-check.mjs'
 import { startReviewForge } from './wsl-pr-check.mjs'
 import { checkSessionTools, startToolsModel } from './wsl-session-tools-check.mjs'
 
 const [name, phase, workdir, temporary] = process.argv.slice(2)
-const reviewOnly = phase === '--review-meetings' || process.argv[7] === '--review-meetings'
+const chatOnly = phase === '--meeting-chat' || process.argv[7] === '--meeting-chat'
+const reviewOnly = chatOnly || phase === '--review-meetings' || process.argv[7] === '--review-meetings'
 const gitPrompts = phase === '--git-prompts' || process.argv[7] === '--git-prompts'
 const toolsOnly = gitPrompts || phase === '--tools' || process.argv[7] === '--tools'
 assert.equal(process.platform, 'win32', 'This check needs Windows and a local WSL distribution.')
@@ -185,6 +187,14 @@ function fixture() {
       const turn = JSON.parse(input.split('\n').at(-2))
       assert.equal(turn.context.head, git('rev-parse', 'HEAD'))
       let reply = turn.kind === 'vote' ? 'AGREE' : 'Stub review'
+      if (turn.mode === 'chat') {
+        assert.equal(turn.changes, '')
+        assert.equal(turn.snapshot, '')
+        assert.match(turn.transcript, /First Linux question/)
+        if (turn.round === 2) assert.match(turn.transcript, /Linux answer 1/)
+        assert.ok(!fs.readFileSync('A.txt', 'utf8').includes('Patch for review'))
+        reply = 'Linux answer ' + turn.round
+      }
       if (turn.mode === 'pr') {
         const bug = turn.context.diff.includes('+bug')
         if (!bug) assert.match(turn.context.diff, /\+(fix|delivery)/)
@@ -298,7 +308,8 @@ if (!process.versions.electron) {
         await until(() => JSON.parse(linux('processes', base)).length === 0, 'Linux session and helper shutdown', 15_000)
       }
     }
-    if (reviewOnly) console.log('PASS: WSL review meetings in ' + name)
+    if (chatOnly) console.log('PASS: WSL reviewer Chat and direct invitation in ' + name)
+    else if (reviewOnly) console.log('PASS: WSL review meetings in ' + name)
     else if (gitPrompts) console.log('PASS: Git diff prompts in ' + name)
     else console.log(toolsOnly ? 'PASS: WSL Copilot session tools in ' + name : 'PASS: WSL workspace, Git, files, terminal, Linux Copilot, restart, restoration and cleanup in ' + name)
   } finally { await model?.close(); linux('cleanup', base) }
@@ -554,6 +565,8 @@ if (!process.versions.electron) {
       if (!reviewOnly) await assert.rejects(ipc('pauseAutomatic', true, id), /Invalid pause control/)
       const clis = await ipc('listSessionClis', id)
       assert.ok(clis.find(row => row.cli === 'copilot')?.version)
+      if (chatOnly) assert.equal(clis.find(row => row.cli === 'copilot').version, WORKFLOW_CLI_VERSION,
+        'Set WSL_CHECK_COPILOT to the Linux executable for Copilot CLI ' + WORKFLOW_CLI_VERSION + ' to test guarded invitations.')
       assert.ok(processes().some(p => p.worker && p.isolated), 'The guest store must be isolated before starting Copilot.')
       console.log(reviewOnly ? 'Linux Copilot found. Preparing WSL meeting fixtures.' : 'Linux Copilot found. Checking files and Git.')
       if (reviewOnly) {
@@ -601,6 +614,24 @@ if (!process.versions.electron) {
       if (reviewOnly) {
         await until(async () => (await ipc('getTabBacklog', tab.id)).includes('open sidebar'), 'Linux Copilot prompt')
         await delay(1500)
+        if (chatOnly) {
+          await checkReviewerChat(tab)
+          await checkMeeting(ipc, tab, until, workdir, false, async (meeting, candidate) => {
+            await click('.meeting-strip-chips button:has(.meeting-strip-chip-name):not(.meeting-strip-history)')
+            const section = '.meeting-strip-section[aria-label="Meeting ' + meeting + '"]'
+            const menu = section + ' .meeting-bar-add'
+            const option = menu + ' option[value="' + candidate.target + '"]'
+            await element(option)
+            assert.equal(await ui(select(option) + '.textContent'), candidate.label)
+            assert.ok(await ui(select(section) + '.scrollWidth <= ' + select(section) + '.clientWidth'))
+            await set(section + ' .meeting-bar-role', 'tester')
+            await capture('add-session')
+            await set(menu, candidate.target)
+          })
+          assert.deepEqual(approvals, ['Send a meeting invitation to this WSL session?'])
+          app.quit()
+          return
+        }
         await ipc('writeTab', tab.id, '/host-meeting ')
         await checkHostedMeetings(tab)
         await capture('review-meetings')
@@ -645,6 +676,26 @@ if (!process.versions.electron) {
     }, 'interactive Linux CLI')
     console.log('Verified WSL session ' + phase)
     app.quit()
+  }
+  async function checkReviewerChat(tab) {
+    const toggle = '.session-pane-visible .session-chat-toggle'
+    await click(toggle)
+    for (const [index, text] of ['First Linux question', 'Follow up'].entries()) {
+      await element('#session-chat-message')
+      await set('#session-chat-message', text)
+      await click('.session-chat-composer button[type=submit]:enabled')
+      await until(async () => {
+        const chat = (await ipc('getState')).sessionChats?.find(c => c.ownerTabId === tab.id)
+        if (chat?.stage === 'closed') assert.fail(chat.closeReason ?? 'Chat closed')
+        return chat?.stage === 'ready' && chat.messages.some(m => m.text === 'Linux answer ' + (index + 1))
+      }, 'isolated Linux reviewer response', 60_000)
+    }
+    await capture('reviewer-chat')
+    await click('.session-chat-stop')
+    await until(async () => (await ipc('getState')).sessionChats?.[0]?.stage === 'closed', 'stop reviewer Chat')
+    await click(toggle)
+    assert.deepEqual(approvals, [])
+    console.log('Verified two private Chat rounds with committed Linux source.')
   }
   async function checkHostedMeetings(tab) {
     const visiblePrompt = () => ui("document.querySelector('.terminal-pane-active .xterm-rows')?.textContent ?? ''")
@@ -714,7 +765,9 @@ if (!process.versions.electron) {
         assert.ok(await ui(`${select(header + ' ' + name)}?.getClientRects().length`), name)
       }
       assert.equal(await ui(`${select(header)}.querySelectorAll('.session-keep-going-toggle').length`), 1)
-      assert.equal(await ui(`${select(header)}.querySelectorAll('.session-chat-toggle, .session-desktop-toggle, .session-fork').length`), 0)
+      assert.equal(await ui(`${select(header)}.querySelectorAll('.session-desktop-toggle, .session-fork').length`), 0)
+      const enabled = (await ipc('getState')).tabs.find(t => t.id === tab.id)?.wslChat?.target
+      assert.equal(await ui(`${select(header)}.querySelectorAll('.session-chat-toggle').length`), enabled ? 1 : 0)
     }
     await expectButtons()
     assert.equal((await ipc('skillPacks', tab.id)).target, temporary + '/copilot-home/skills')

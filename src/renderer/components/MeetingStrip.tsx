@@ -73,7 +73,7 @@ export interface StripDrafts {
 }
 
 export interface StripActions {
-  meeting(meeting: MeetingView, action: 'stop' | 'resume' | 'join' | 'remove' | 'transcript' | 'use-answer', tabId?: string, role?: string): void
+  meeting(meeting: MeetingView, action: 'stop' | 'resume' | 'join' | 'invite-wsl' | 'remove' | 'transcript' | 'use-answer', tabId?: string, role?: string, target?: string): void
   invite(meeting: MeetingView, short: boolean): void
   run(group: TempReviewerGroupView, action: 'stop' | 'retry' | 'dismiss', seatId?: string): void
   peek(tabId: string | null): void
@@ -115,6 +115,13 @@ export interface MeetingDetailsProps {
   actions: StripActions
 }
 
+const invitationLabels = {
+  confirming: 'Awaiting your decision', sending: 'Sending invitation', waiting: 'Waiting for the session to join',
+  joined: 'Joined', declined: 'Invitation declined', disconnected: 'Session disconnected',
+  failed: 'Delivery unconfirmed. Check the session before retrying.', cancelled: 'Invitation cancelled',
+  expired: 'Invitation expired', unanswered: 'Session finished without joining',
+}
+
 /** A meeting's own controls: who is in it, adding a session, inviting an outside agent, transcript, resume, stop. */
 export function MeetingDetails({ ownsReviewers = true, meeting, meetings, tabs, activeTabId, focusedPeekTabId, now, toolsUrl, toolsFallback, drafts, actions }: MeetingDetailsProps): JSX.Element {
   const open = meeting.stage !== 'closed'
@@ -122,6 +129,7 @@ export function MeetingDetails({ ownsReviewers = true, meeting, meetings, tabs, 
     .flatMap((candidate) => [
       candidate.hostTabId,
       ...(candidate.hostDesktopTabId ? [candidate.hostDesktopTabId] : []),
+      ...(candidate.wslInvitations ?? []).filter(i => ['confirming', 'sending', 'waiting'].includes(i.state)).map(i => i.tabId),
       ...candidate.participants.flatMap((participant) => (
         participant.desktopTabId ? [participant.tabId, participant.desktopTabId] : [participant.tabId]
       )),
@@ -133,10 +141,13 @@ export function MeetingDetails({ ownsReviewers = true, meeting, meetings, tabs, 
   const guests = meeting.participants.filter((participant) => participant.guest)
   const pending = meeting.invited ?? []
   const canRemove = (id: string): boolean => ownsReviewers || !meeting.reviewerGuestIds?.includes(id)
-  // Only a session whose CLI is running can take the material; a stopped one has to be resumed first.
-  // A tab running another CLI joins as an outside agent, by the meeting's id, not from this list.
-  const candidates = tabs.filter((tab) => !tab.wslDistro && !tab.remote && !tab.cli && !tab.tempReviewer && !tab.reviewer && !busy.has(tab.id) && (tab.status === 'running' || tab.status === 'approval-needed'))
-  // A WSL tab joins from inside its own conversation, through the Linux helper. The strip only offers the text to send.
+  const host = meeting.hostDesktopTabId ?? meeting.hostTabId
+  const canInvite = meeting.canInviteWsl && (host === activeTabId || (meeting.hostGuest && !meeting.hostDesktopTabId))
+  const candidates = tabs.filter(tab => !busy.has(tab.id) && (tab.wslDistro
+    ? canInvite && tab.wslInvite && tab.status === 'running' && wslJoinEligible(tab)
+    : !tab.remote && !tab.cli && !tab.tempReviewer && !tab.reviewer && (tab.status === 'running' || tab.status === 'approval-needed')))
+  // Bind the selection to a conversation, even when the same tab is restarted while the menu is open.
+  const optionId = (tab: DesktopSessionTab) => tab.wslInvite?.target ?? tab.id
   const wslJoin = tabs.some((tab) => wslJoinEligible(tab) && !busy.has(tab.id))
   const isHost = (tabId: string): boolean => meeting.hostTabId === tabId || meeting.hostDesktopTabId === tabId
   const isParticipant = (tabId: string): boolean => meeting.participants.some((participant) => participant.tabId === tabId || participant.desktopTabId === tabId)
@@ -163,13 +174,16 @@ export function MeetingDetails({ ownsReviewers = true, meeting, meetings, tabs, 
         {open && candidates.length > 0 && (
           <select className="meeting-bar-add" aria-label={`Add a session to meeting ${meeting.id}`} value=""
             onChange={(event) => {
-              if (!event.target.value) return
-              actions.meeting(meeting, 'join', event.target.value, drafts.roles[meeting.id]?.trim() || undefined)
+              const tab = candidates.find(candidate => optionId(candidate) === event.target.value)
+              if (!tab) return
+              const role = drafts.roles[meeting.id]?.trim() || undefined
+              if (tab.wslInvite) actions.meeting(meeting, 'invite-wsl', tab.id, role, tab.wslInvite.target)
+              else actions.meeting(meeting, 'join', tab.id, role)
               drafts.setRole(meeting.id, '')
               drafts.setJoinCopied(null)
             }}>
             <option value="">Add session…</option>
-            {candidates.map((tab) => <option key={tab.id} value={tab.id}>{tab.title}</option>)}
+            {candidates.map(tab => <option key={optionId(tab)} value={optionId(tab)}>{tab.wslInvite?.label ?? tab.title}</option>)}
           </select>
         )}
         {open && wslJoin && (
@@ -196,6 +210,15 @@ export function MeetingDetails({ ownsReviewers = true, meeting, meetings, tabs, 
       {open && wslJoin && drafts.joinCopied === meeting.id && (
         <p className="meeting-bar-note" role="status">Join request copied. Paste it into the WSL Copilot tab and send it.</p>
       )}
+      {open && meeting.wslInvitations?.map(invitation => {
+        if (invitation.state === 'joined' || isParticipant(invitation.tabId)) return null
+        const retry = candidates.find(tab => tab.id === invitation.tabId && tab.wslInvite?.target === invitation.target)
+        return <p className="meeting-bar-note" role="status" key={invitation.tabId}>
+          {invitation.label}{invitation.role && ` (${invitation.role})`} · {invitationLabels[invitation.state]}
+          {retry && <button type="button" className="meeting-bar-button"
+            onClick={() => actions.meeting(meeting, 'invite-wsl', invitation.tabId, invitation.role ?? undefined, invitation.target)}>Retry invitation</button>}
+        </p>
+      })}
       {open && meeting.undelivered?.map((delivery) => (
         <p key={delivery.tabId} className="meeting-bar-note meeting-bar-quiet">
           Not delivered to {titleOf(delivery.tabId)}: {delivery.reason}
@@ -214,6 +237,7 @@ export function MeetingDetails({ ownsReviewers = true, meeting, meetings, tabs, 
           {guests.map((guest) => (
             <li key={guest.tabId}>
               {named(guest)}
+              {guest.desktopTabId && meeting.wslInvitations?.some(i => i.tabId === guest.desktopTabId && i.state === 'joined') && ' · Joined'}
               {guest.guest && <GuestQuietNote contact={guest.guest} now={now} />}
               {canRemove(guest.tabId) && <button type="button" className="meeting-bar-button" onClick={() => actions.meeting(meeting, 'remove', guest.tabId)}>Remove</button>}
             </li>
@@ -471,7 +495,7 @@ export function MeetingStrip({
 }: MeetingStripProps): JSX.Element | null {
   const [clock, setClock] = useState(() => Date.now())
   const now = fixedNow ?? clock
-  const meetings = documentId === undefined ? allMeetings : allMeetings.map(meeting => documentMeeting(meeting, tabs, groups))
+  const meetings = documentId === undefined ? allMeetings : allMeetings.map(meeting => documentMeeting(meeting, tabs, groups, documentId))
   const model = buildStripModel({ ...(documentId !== undefined ? { documentId } : {}), meetings, groups, tabs, activeTabId, focusedPeekTabId, peekHostTabId, activeProfileId, now })
   const { live, history } = model
   const ticking = fixedNow === undefined && live.some((item) => item.kind === 'meeting'
@@ -669,9 +693,9 @@ export function MeetingStrip({
   if (!mounted) return null
 
   const actions = (key: string): StripActions => ({
-    meeting: (meeting, action, tabId, role) => {
+    meeting: (meeting, action, tabId, role, target) => {
       clearError(key)
-      void window.copilotDesktop.meetingAction(meeting.id, action, tabId, role).catch(fail(key))
+      void window.copilotDesktop.meetingAction(meeting.id, action, tabId, role, target).catch(fail(key))
     },
     invite: (meeting, short) => {
       clearError(key)

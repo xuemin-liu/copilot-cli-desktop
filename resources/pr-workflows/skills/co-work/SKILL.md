@@ -26,6 +26,8 @@ Take focused work that fits the round, then report what changed, how it was test
 
 ### WSL sessions
 
+The person can use **Add session…** in the host’s meeting strip to invite a verified, idle WSL Copilot conversation with an optional role. Desktop asks for confirmation. On a direct invitation in the target conversation, run `sh "$COPILOT_DESKTOP_MEETING_HELPER" accept` with no arguments. If accepted, follow the helper’s instructions for `next` and `reply`. If refused, stop and tell the host to check Desktop. Never substitute a join by ID. Joining leaves any approval for sharing changes separate.
+
 Prefer the Linux helper in WSL. Copilot reads the meeting ID from the person's join request. Claude Code, Codex and Antigravity attendees run `sh "$COPILOT_DESKTOP_MEETING_HELPER" join K7QF` with the host's ID, optionally adding `-Role "<role>"`, and wait for Desktop confirmation.
 
 For the helper under `/tmp/copilot-meeting-*`, use `sh "$COPILOT_DESKTOP_MEETING_HELPER"` and regular UTF-8 post files in the project or `/tmp`. Wait for Desktop approval and retry the same command if instructed. Share the ID and stay in this turn. Run `next` one command at a time with a timeout of at least 40 seconds. Repeat if nothing has arrived. The host answers with `round -File <answer.md>`, attendees pipe their answers to `reply`, then everyone runs `next` again through the closing vote. Use `status` to recover after interruption. Restarting the host tab ends the meeting.
