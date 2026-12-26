@@ -320,6 +320,7 @@ test('deliver-pr checks GitHub issue eligibility before marking it and verifies 
   assert.ok(merge > meeting)
   assert.match(guide.slice(mark, merge), /Closes #N.*full fix.*default branch.*Refs #N.*partial fixes or other targets/)
   assert.doesNotMatch(guide.slice(0, merge), /gh issue close/)
+  assert.match(guide.slice(merge), /Partial fix or merge outside .*target.*Leave the issue open.*no active work or open PR.*ownership checks.*unchanged label.*exact prior Project Status/)
   assert.match(guide.slice(merge), /fully resolves.*automatic closure.*reopened.*gh issue close <issue-url> --reason completed.*verify closure/)
   assert.match(guide.slice(merge), /remove only your unchanged .*in-progress.*Done/)
 })
