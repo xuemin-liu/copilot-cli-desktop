@@ -126,7 +126,7 @@ test('Add session binds the role and target to the live conversation and shows p
   const invite = { target: 'live-target', label: 'Copilot · Ubuntu · /repo/tree · Sam · conversation-1' }
   const calls: unknown[][] = []
   const view = { ...meeting, canInviteWsl: true }
-  const tree = (current: MeetingView, activeTabId = 'tab-host') => MeetingDetails({
+  const tree = (current: MeetingView, activeTabId: string | null = 'tab-host') => MeetingDetails({
     meeting: current, meetings: [current], tabs: [wslTab('tab-wsl', { wslInvite: invite })],
     activeTabId, focusedPeekTabId: null, now: 0, toolsUrl: null, toolsFallback: false,
     drafts: { ...drafts, roles: { K7QF: ' tester ' } },
@@ -140,6 +140,14 @@ test('Add session binds the role and target to the live conversation and shows p
   assert.deepEqual(calls, [['invite-wsl', 'tab-wsl', 'tester', invite.target]])
   assert.doesNotMatch(renderToStaticMarkup(tree(view, 'tab-b')), /Add session/)
   assert.doesNotMatch(renderToStaticMarkup(tree({ ...view, canInviteWsl: false })), /Add session/)
+  const outside = { ...view, hostTabId: 'guest:outside', hostGuest: { lastSeenAt: 0, waiting: true, holding: false } }
+  const tabs = [tab('tab-host', 'host'), tab('tab-b', 'participant')]
+  const render = (host: MeetingView, documentId: string | null, groups: TempReviewerGroupView[] = []) =>
+    renderToStaticMarkup(tree(documentMeeting(host, tabs, groups, documentId), documentId))
+  assert.match(render(outside, null), /live-target/)
+  assert.doesNotMatch(render(outside, 'tab-b'), /live-target/)
+  assert.doesNotMatch(render(outside, 'tab-host', [run('review')]), /live-target/)
+  assert.match(render({ ...outside, hostDesktopTabId: 'tab-host' }, 'tab-host'), /live-target/)
   const reservation = { ...invite, tabId: 'tab-wsl', role: 'reviewer', state: 'waiting' as const }
   const waiting = renderToStaticMarkup(tree({ ...view, wslInvitations: [reservation] }))
   assert.match(waiting, /Waiting for the session to join/)

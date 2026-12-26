@@ -11542,12 +11542,13 @@ function wslInviteTarget(tab: DesktopSessionTab, own?: WslInvitation) {
   return context
 }
 
-function invitationHost(event: IpcMainInvokeEvent, meeting: MeetingView): boolean {
+function invitationHost(event: IpcMainInvokeEvent, meeting: MeetingView, phase: 'confirm' | 'send' = 'confirm'): boolean {
   if (event.sender.isDestroyed()) return false
   const tag = guestMailbox.seat(meeting.hostTabId)?.desktopTag
   if ((tag ? meetingTabTags.get(tag) : undefined) !== meeting.hostDesktopTabId) return false
   if (meeting.hostGuest && !meeting.hostDesktopTabId) return event.sender === mainWindow?.webContents
-  return canControlSessionChat(event, meeting.hostDesktopTabId ?? meeting.hostTabId)
+  const host = meeting.hostDesktopTabId ?? meeting.hostTabId
+  return phase === 'confirm' ? canControlSessionChat(event, host) : ownsSessionTerminal(event, host)
 }
 
 async function inviteWslSession(event: IpcMainInvokeEvent, meetingId: string, tabId: unknown, role: unknown, target: unknown): Promise<void> {
@@ -11561,19 +11562,19 @@ async function inviteWslSession(event: IpcMainInvokeEvent, meetingId: string, ta
   const { session, relay, recipient, endpoint, profile, label } = candidate
   const invitations = wslInvitations.get(meetingId) ?? new Map<string, WslInvitation>()
   const liveTab = () => tabsState.tabs.find(t => t.id === tab.id)
-  let turn: { current(): boolean } | undefined
   const invitation: WslInvitation = new WslInvitation(meetingId, { tabId: tab.id, target, label, role: selected, state: 'confirming' }, () => {
     const current = liveTab()
     return !!current && wslInvitationContext(current, invitation)?.target === target
       && invitations.get(tab.id) === invitation && meetingHub.isOpen(meetingId) && !localReviewMeeting(meetingId)
-      && meetingReviewerPlacesUsed(meetingId) <= MAX_MEETING_PARTICIPANTS && (!turn || turn.current())
+      && meetingReviewerPlacesUsed(meetingId) <= MAX_MEETING_PARTICIPANTS
   }, scheduleActivityBroadcast)
   // Reserve both the launch and a reviewer place before yielding for the person's decision.
   invitations.set(tab.id, invitation)
   wslInvitations.set(meetingId, invitations)
   endpoint.invitation = invitation
   scheduleActivityBroadcast()
-  const sending = () => invitation.current() && invitationHost(event, meeting)
+  // A confirmed invitation can finish while the person switches tabs to approve the shell command.
+  const sending = () => invitation.current() && invitationHost(event, meeting, 'send')
   const ready = () => sending() && wslInviteTarget(liveTab()!, invitation)?.target === target
   try {
     const scope = meeting.coWork ? 'a co-work attendee who can work in that workspace' : 'a reviewer'
@@ -11582,7 +11583,7 @@ async function inviteWslSession(event: IpcMainInvokeEvent, meetingId: string, ta
       + '\nSession: ' + label + '\nRole: ' + (selected ?? 'No specific role')
       + '\n\nDesktop will submit a prompt asking this conversation to join as ' + scope
       + '. It will receive meeting messages. Sharing uncommitted changes still requires separate approval.',
-      sending, ['Decline', 'Send invitation'])
+      () => invitation.current() && invitationHost(event, meeting), ['Decline', 'Send invitation'])
     if (answer !== 1) return invitation.fail(answer === 0 ? 'declined' : 'cancelled')
     invitation.sending()
     const deadline = Date.now() + 4000
@@ -11592,11 +11593,10 @@ async function inviteWslSession(event: IpcMainInvokeEvent, meetingId: string, ta
     if (!status?.idle || status.recorded || status.takeover || !ready()) return invitation.fail('failed')
     const result = pasteWslPrompt(tab.id, session, relay, status.offset, invitation.prompt, {
       beforePaste: ready,
-      beforeEnter: () => {
-        turn = wslReviewIntents.get(session)?.capture('other')
-        return !!turn && sending() && desktopSendBound(tab.id, recipient) && relay.status?.userMessages !== undefined
-          && !desktopSendVersionRefusal(tab.cliVersion, relay.status.version)
-      },
+      // After Enter, both polling and accept verify the exact active user message in Linux.
+      // A local history-recall guess can also be Up in the approval menu.
+      beforeEnter: () => sending() && desktopSendBound(tab.id, recipient) && relay.status?.userMessages !== undefined
+        && !desktopSendVersionRefusal(tab.cliVersion, relay.status.version),
       invitation: { recipient, submitted: () => invitation.submitted(status.offset) },
       aborted: () => invitation.fail('failed'),
     })

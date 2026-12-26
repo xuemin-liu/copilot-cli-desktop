@@ -11738,6 +11738,8 @@ for (const linuxHost of [false, true]) test('direct WSL meeting invitation from 
   assert.doesNotMatch(paste, /schema|tester|guest:|join meeting/)
   assert.equal((await view()).participants.length, 0)
   control.screen = 'draft'
+  // Opening the invited tab to watch for shell approval must not revoke the confirmed invitation.
+  if (!linuxHost) await h.request('desktop:activate-tab', tab)
   await waitFor(() => spawn.written.includes('\r'), Boolean, 'verified invitation Enter')
   const accept = { command: 'accept', invitation: paste.match(/[0-9a-f]{32}/)![0], offset: 512 }
   assert.equal((await view()).wslInvitations![0]?.state, 'waiting')
@@ -11757,7 +11759,43 @@ for (const linuxHost of [false, true]) test('direct WSL meeting invitation from 
   await h.request('desktop:meeting-action', id, 'stop')
 }))
 
-for (const reason of ['read-only', 'delivery', 'review', 'switch', 'close'] as const) test('direct WSL meeting invitation stops on ' + reason, async () => fixture(async h => {
+test('direct WSL meeting invitation survives navigation in the shell approval menu', async () => fixture(async h => {
+  const project = meetingProject()
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  const host = await h.createWslCopilot(project.id)
+  const id = h.startInvitationHost(host, 0)
+  const tab = await h.createWslCopilot(project.id)
+  const endpoint = h.connectWslMeeting(tab)
+  const spawn = h.spawns.at(-1)!
+  let submitted = false
+  h.simulateLinuxPrompt(tab, async () => ({
+    idle: !submitted, offset: submitted ? 500 : 100, userMessages: submitted ? 2 : 1, identity: 'a'.repeat(64),
+    version: '1.0.105', mode: 'manual', tool: submitted, done: false, recorded: submitted, end: null, takeover: false,
+  }), true)
+  const frame = (text = '') => spawn.emitData('\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ ' + text + '\r\n────────\r\nInteractive · Manual Approval · / commands')
+  const current = async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === tab)!
+  await h.request('desktop:activate-tab', host)
+  frame()
+  h.desktopSendTick()
+  const target = await waitFor(async () => (await current()).wslInvite, Boolean, 'idle target with rendered prompt')
+  h.answerMessageBoxes(1)
+  await h.request('desktop:meeting-action', id, 'invite-wsl', tab, null, target!.target)
+  const paste = spawn.written.find(data => data.includes('Copilot CLI Desktop meeting invitation'))!
+  spawn.emitData('\x1b[?25l')
+  frame(paste.slice(6, -6))
+  await waitFor(() => spawn.written.includes('\r'), Boolean, 'invitation submitted')
+  submitted = true
+  spawn.emitData('\x1b[2J\x1b[HAllow this command?\r\n❯ 1. Yes\r\n2. No')
+  await waitFor(async () => (await current()).screenActivity, s => s === 'approval-needed', 'approval menu')
+  for (const key of ['\x1b[B', '\x1b[B', '\x1b[A', '\r']) await h.request('desktop:write-tab', tab, key)
+  const result = await endpoint.request({ command: 'accept', invitation: paste.match(/[0-9a-f]{32}/)![0], offset: 100 }, new AbortController().signal)
+  assert.ok(result.ok, result.message)
+  assert.equal(endpoint.invitation?.view.state, 'joined')
+}))
+
+for (const reason of ['read-only', 'delivery', 'review', 'switch', 'focus before confirmation', 'close'] as const) test('direct WSL meeting invitation stops on ' + reason, async () => fixture(async h => {
   const project = meetingProject()
   h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id,
     reviewerEntries: [{ id: 'one', cli: 'codex' }] }, EMPTY_COPILOT_CAPABILITIES)
@@ -11767,7 +11805,7 @@ for (const reason of ['read-only', 'delivery', 'review', 'switch', 'close'] as c
   h.connectWslMeeting(host)
   const id = h.startInvitationHost(host, 0)
   const tab = await h.createWslCopilot(project.id)
-  const policy = reason === 'switch' || reason === 'close' ? undefined : reason
+  const policy = reason === 'read-only' || reason === 'delivery' || reason === 'review' ? reason : undefined
   const endpoint = h.connectWslMeeting(tab, policy)
   const spawn = h.spawns.at(-1)!
   h.simulateLinuxPrompt(tab, async () => ({
@@ -11786,6 +11824,7 @@ for (const reason of ['read-only', 'delivery', 'review', 'switch', 'close'] as c
   const action = () => h.request('desktop:meeting-action', id, 'invite-wsl', tab, null, target.wslInvite?.target)
   const asked = h.answerMessageBoxes(1, async () => {
     if (reason === 'close') await h.request('desktop:meeting-action', id, 'stop')
+    else if (reason === 'focus before confirmation') await h.request('desktop:activate-tab', tab)
     else h.updateSessionId(tab, SOURCE)
   })
   if (policy) await assert.rejects(action(), /changed or is busy/)

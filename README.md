@@ -1312,8 +1312,9 @@ the prompt is visible, add your request and press Enter when ready.
 Copilot, Claude Code, Codex or Antigravity session with shell access and a connected meeting helper.
 Install and sign in to the reviewer CLIs in that distribution. Chat uses the committed HEAD of the
 trusted Linux Git root or selected worktree. Reviewers get isolated read-only copies, your questions
-and recent replies. They receive no working changes. Switching conversations, restarting the tab or
-losing its meeting helper ends the chat. Open **WSL · distribution** for missing prerequisites.
+and recent replies. They receive no working changes. Restarting the tab or losing its meeting helper
+ends the chat. If you switch conversations inside the Linux CLI, stop Chat yourself before starting
+a new one. Desktop may not detect that switch. Open **WSL · distribution** for missing prerequisites.
 
 The following controls are unavailable in WSL. To use them, start a compatible CLI in a local Windows project.
 

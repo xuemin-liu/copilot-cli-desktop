@@ -495,7 +495,7 @@ export function MeetingStrip({
 }: MeetingStripProps): JSX.Element | null {
   const [clock, setClock] = useState(() => Date.now())
   const now = fixedNow ?? clock
-  const meetings = documentId === undefined ? allMeetings : allMeetings.map(meeting => documentMeeting(meeting, tabs, groups))
+  const meetings = documentId === undefined ? allMeetings : allMeetings.map(meeting => documentMeeting(meeting, tabs, groups, documentId))
   const model = buildStripModel({ ...(documentId !== undefined ? { documentId } : {}), meetings, groups, tabs, activeTabId, focusedPeekTabId, peekHostTabId, activeProfileId, now })
   const { live, history } = model
   const ticking = fixedNow === undefined && live.some((item) => item.kind === 'meeting'
