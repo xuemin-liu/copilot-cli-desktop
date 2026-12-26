@@ -143,6 +143,16 @@ export class PromptDraft {
       && Date.now() - this.lastSubmitAt >= 2_000
   }
   private sessionPanel = false
+  // Enter on the current conversation returns to the prompt without a
+  // binding change. Require a fresh footer, which can span PTY chunks.
+  private selectionOutput: string | undefined
+  get promptAfterSelection(): boolean { return this.selectionOutput === 'open sidebar' }
+  noteSessionPanelOutput(chunk: string): void {
+    if (!this.sessionPanelOpen || this.selectionOutput === undefined || this.promptAfterSelection) return
+    const output = this.selectionOutput + chunk
+    const footer = 'open sidebar'
+    this.selectionOutput = output.includes(footer) ? footer : output.slice(1 - footer.length)
+  }
   get sessionPanelOpen(): boolean { return this.sessionPanel && this.panelOpen }
   private pickerShowing: boolean
   private commandSubmitted = false
@@ -258,6 +268,7 @@ export class PromptDraft {
       const mayHaveRecalled = this.mayHaveRecalled
       // Keys that only move the caret leave the text unknown, but not an empty box: an Enter there sends nothing.
       const sentNothing = this.content === 'empty' && !prefix && !mayHaveRecalled
+      this.selectionOutput = this.sessionPanelOpen && last === '\r' && sentNothing ? '' : undefined
       this.content = 'empty'
       this.typedChars = 0
       // Keys typed with the Enter in one chunk must not leave the next prompt untracked.

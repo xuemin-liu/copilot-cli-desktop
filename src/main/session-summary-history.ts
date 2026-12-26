@@ -524,7 +524,11 @@ async function readClaudeTitle(path: string, id: string, env: NodeJS.ProcessEnv,
   const context = extractCloseSummaryContext('claude', '', tail, id, true)!
   const request = linked ? leaf?.goal : first
   context.local = request ? { request } : {}
-  context.model = modelId(claudeSelectionIn(tail, size <= MAX_LOG_TAIL, id, env).selection.askedModel)
+  // A standalone /model change has no parent link. Check the chronological
+  // selection too, without including any discarded messages in the prompt.
+  const selected = (log: string) => modelId(claudeSelectionIn(log, size <= MAX_LOG_TAIL, id, env).selection.askedModel)
+  const model = selected(tail)
+  context.model = model && linked && model !== selected([...recent.values()].join('\n')) ? null : model
   return context
 }
 

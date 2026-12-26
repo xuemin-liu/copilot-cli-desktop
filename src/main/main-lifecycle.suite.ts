@@ -7401,6 +7401,7 @@ for (const { action, names, sidebar } of [
   { action: 'file-only change', names: ['Beta'], sidebar: false },
   { action: 'first read', names: ['Beta', 'Gamma'], sidebar: true },
   { action: 'repeated target', names: ['Gamma', 'Beta', 'Gamma'], sidebar: true },
+  { action: 'newer native change', names: ['Gamma', 'Beta', 'Gamma'], sidebar: true },
 ]) {
   test('history rename reconciles missed confirmations on ' + action + ', sidebar=' + sidebar, async () => fixture(async (h, directory) => {
     const { profile } = configure(h, directory)
@@ -7433,7 +7434,12 @@ for (const { action, names, sidebar } of [
     assert.equal((await current()).title, 'Gamma')
     const keys = [...spawn.written]
     if (sidebar) {
-      const edit = ['/rename Dela', '\x1b[D', 't', '\r']
+      const edit = action === 'newer native change' ? [] : ['/rename Dela', '\x1b[D', 't', '\r']
+      if (!edit.length) {
+        await pause(2_200)
+        await h.refreshNames()
+        assert.equal((await current()).renamePending, undefined)
+      }
       await typed(edit)
       await save('Delta')
       await h.refreshNames()
@@ -7521,6 +7527,33 @@ for (const scenario of ['return to baseline', 'first metadata update', 'outside 
     }
   }))
 }
+
+test('history rename syncs after selecting the current session with Enter and closing', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.defaultResumeMode = 'new'
+  h.createTestWindow()
+  const tab = (await h.createMain()).tabs[0]!
+  const spawn = h.spawns[0]!
+  await writeSessionName(directory, tab.lastSessionId!, 'Alpha')
+  await h.refreshNames()
+  const footer = '> \r\n <- open sidebar | / commands\r\n'
+  spawn.emitData(footer)
+  h.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Repair login' }))
+  const keys = ['/session', '\r', '\r']
+  for (const key of keys) await h.request('desktop:write-tab', tab.id, key)
+  await pause(2_200)
+  assert.equal(await h.request('desktop:rename-from-history', tab.id), null)
+  await h.refreshNames()
+  // The old footer is insufficient. Wait for the prompt to return after Enter.
+  await pause(350)
+  assert.deepEqual(spawn.written, keys)
+  spawn.emitData(footer)
+  await h.refreshNames()
+  await waitFor(() => spawn.written, writes => writes.length >= keys.length + 2, 'rename after selection', 3_000)
+  await writeSessionName(directory, tab.lastSessionId!, 'Repair login')
+  await h.request('desktop:close-tab', tab.id)
+  assert.deepEqual(spawn.written, [...keys, '/rename Repair login', '\r'])
+}))
 
 for (const panel of ['/session', '/resume']) {
   test('history rename pauses for ' + panel + ' then resumes after dismissal', async () => fixture(async (h, directory) => {

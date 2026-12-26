@@ -4876,6 +4876,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
     quoteTrust.get(session)?.noteOutput(chunk)
     const otherInput = otherCliInput.get(id)
     if (otherInput?.session === session) otherInput.trust.noteOutput(chunk)
+    promptDrafts.get(id)?.noteSessionPanelOutput(chunk)
     const sequence = (sessionOutputSequences.get(id) ?? 0) + 1
     sessionOutputSequences.set(id, sequence)
     // A Linux CLI may flush terminal output while being stopped or unloaded.
@@ -6757,7 +6758,10 @@ function renameSessionTab(tabId: string, title: string, generated?: GeneratedRen
   refreshMenus()
   // Generation just refreshed the name. Starting another background read
   // here can race the first confirmation after the click.
-  if (sync) observe(generated ? applySessionName(tabId) : syncSessionName(tabId), 'Could not rename the Copilot session')
+  if (sync) {
+    const update = generated ? applySessionName(tabId) : syncSessionName(tabId)
+    observe(update.then(publishSessionNames), 'Could not rename the Copilot session')
+  }
   return snapshot()
 }
 
@@ -6915,10 +6919,18 @@ function knownSessionName(tab: DesktopSessionTab): CopilotSessionName | null | u
 }
 
 function sessionNameAction(tab: DesktopSessionTab) {
-  const awaiting = renamesSent.get(tab.id)?.map(entry => entry.title)
+  const sent = renamesSent.get(tab.id)
+  const saved = knownSessionName(tab)
+  // A sidebar choice already saved as the last submitted name needs no
+  // retry, even when polling missed intermediate names. Keep the queue for
+  // history clicks and still guard against a different delayed command.
+  const latest = sent?.at(-1)
+  const settled = !generatedRenames.has(tab.id) && saved?.userNamed && latest?.title === saved.name
+    && latest.at <= copilotNames.get(tab.id)!.mtimeMs + 2_000
+  const awaiting = settled ? undefined : sent?.map(entry => entry.title)
   const held = heldInput.get(tab.id)
   const typing = held && renameInPrompt.get(held)
-  return nameSyncAction(tab, knownSessionName(tab), typing ? [...(awaiting ?? []), typing.title] : awaiting)
+  return nameSyncAction(tab, saved, typing ? [...(awaiting ?? []), typing.title] : awaiting)
 }
 
 async function readSessionName(tabId: string): Promise<void> {
@@ -6987,10 +6999,12 @@ async function sendSessionRename(tabId: string, closing = false): Promise<boolea
   if (generated) {
     const { session, sessionId } = generated
     const draft = promptDrafts.get(tabId)
-    if (!draft || draft.sessionPanelOpen || !sameSessionRecipient(tabId, session, sessionId)
+    const panelBlocksRename = () => draft?.sessionPanelOpen && (!draft.promptAfterSelection
+      || !draft.quiet() || dialogOnScreen(session.recentOutputText))
+    if (!draft || panelBlocksRename() || !sameSessionRecipient(tabId, session, sessionId)
       || (!closing && (!draft.empty || !draft.quiet() || inputTransitionPending(tabId)))) return false
     const ready = await session.prepareMeetingDelivery(sessionId)
-    if (!ready() || draft.sessionPanelOpen || generatedRenames.get(tabId) !== generated || promptDrafts.get(tabId) !== draft
+    if (!ready() || panelBlocksRename() || generatedRenames.get(tabId) !== generated || promptDrafts.get(tabId) !== draft
       || !sameSessionRecipient(tabId, session, sessionId)) return false
   }
   return typeSessionRename(tabId, closing, generated)
@@ -13462,6 +13476,12 @@ async function refreshSessionNames(): Promise<void> {
   for (const tab of [...tabsState.tabs]) {
     if (!tab.wslDistro && !tab.remote && tab.lastSessionId) changed = await syncSessionName(tab.id) || changed
   }
+  publishSessionNames(changed)
+}
+
+// The immediate sync can confirm the name before the periodic poll sees
+// it. Persist that confirmation too, so a restart cannot retry an old name.
+function publishSessionNames(changed: boolean): void {
   if (!changed) return
   syncTabState()
   persistProfileTabs()

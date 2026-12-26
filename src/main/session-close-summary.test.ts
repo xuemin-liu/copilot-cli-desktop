@@ -94,6 +94,16 @@ test('Claude titles ignore command records and stay local across a model switch 
     assert.equal(await generateSessionTitle('claude', id, launch, signal), 'Fix login redirect')
     await writeFile(file, history + change + jsonl(user('Check again'), reply('claude-sonnet-5-5')))
     assert.equal((await read())?.model, 'claude-sonnet-5-5')
+    const linked = jsonl(
+      { ...user(task), uuid: 'goal', parentUuid: null },
+      { ...reply('claude-opus-4-8'), uuid: 'response', parentUuid: 'goal' },
+    ) + change + jsonl({ ...user('Check again'), uuid: 'followup', parentUuid: 'response' })
+    await writeFile(file, linked)
+    const pending = await read()
+    assert.equal(pending?.model, null)
+    assert.deepEqual(pending?.messages.map(message => message.text), [task, 'Done', 'Check again'])
+    await writeFile(file, linked + jsonl({ ...reply('claude-sonnet-5-5'), uuid: 'next', parentUuid: 'followup' }))
+    assert.equal((await read())?.model, 'claude-sonnet-5-5')
   }
 })
 
