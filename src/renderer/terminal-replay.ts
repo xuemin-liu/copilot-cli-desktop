@@ -14,14 +14,14 @@ export class TerminalReplay {
   private pending: TerminalOutputChunk[] = []
   private disposed = false
 
-  constructor(private readonly history: (data: string) => void, private readonly live: (data: string) => void) {}
+  constructor(private readonly history: (data: string) => void, private readonly live: (data: string, sequence: number) => void) {}
 
   push(chunk: TerminalOutputChunk): void {
     if (this.disposed) return
     if (this.sequence === null) { this.pending.push(chunk); return }
     if (chunk.sequence <= this.sequence) return
     this.sequence = chunk.sequence
-    this.live(chunk.data)
+    this.live(chunk.data, chunk.sequence)
   }
 
   restore(snapshot: TerminalOutputChunk): void {

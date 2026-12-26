@@ -1,6 +1,8 @@
 import { useState } from 'react'
 import type { JSX } from 'react'
 import type { DesktopSessionTab } from '../../main/types.js'
+import { supportsVoiceRetry } from '../../main/codex-voice.js'
+import { isWindows } from '../platform.js'
 import { TerminalPane } from './TerminalPane.js'
 import { SessionStoppedNotice, sessionStopped, stoppedNoticeContent } from './SessionStoppedNotice.js'
 
@@ -22,6 +24,7 @@ export function SessionTerminal({ tab, active, focused = active, onRestart, onSh
   const notice = stoppedNoticeContent(tab) !== null && !(tab.status === 'starting' && hasText)
   return <div className={`session-terminal${notice && hasText ? ' session-terminal-with-bar' : ''}`}>
     <TerminalPane tabId={tab.id} active={active} focused={focused} sessionProcessId={tab.processId} workspaceId={tab.workspaceProfileId}
+      retryCodexVoice={supportsVoiceRetry(tab, isWindows)}
       stopped={sessionStopped(tab)} onHasTextChange={setHasText} />
     <SessionStoppedNotice tab={tab} hasText={hasText} focused={active && focused} onRestart={onRestart} onShowLog={onShowLog} onChooseFolder={onChooseFolder} />
   </div>

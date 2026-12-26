@@ -8,6 +8,8 @@ import { SerializeAddon } from '@xterm/addon-serialize'
 import { OperationError } from './OperationError.js'
 import { errorMessage } from '../errors.js'
 import { TerminalReplay, historyLineEndings } from '../terminal-replay.js'
+import { VOICE_RETRY_DELAYS } from '../../main/codex-voice.js'
+import { CodexVoiceRetry } from '../codex-voice-retry.js'
 import { handleTerminalPaste, isNativePasteKey } from '../terminal-paste.js'
 import { isMac } from '../platform.js'
 import { INSERT_PROMPT_EVENT, promptInsertText } from '../prompt-insert.js'
@@ -41,6 +43,7 @@ export interface TerminalPaneProps {
   tabId: string
   active: boolean
   focused?: boolean
+  retryCodexVoice?: boolean
   sessionProcessId: number | null
   workspaceId?: string
   /** The session has no process (not running, crashed or ended): its notice owns the focus, not the terminal. */
@@ -64,7 +67,7 @@ function terminalHasText(terminal: Terminal): boolean {
   return false
 }
 
-export function TerminalPane({ tabId, active, focused = active, sessionProcessId, workspaceId, stopped = false, onHasTextChange }: TerminalPaneProps): JSX.Element {
+export function TerminalPane({ tabId, active, focused = active, sessionProcessId, workspaceId, stopped = false, retryCodexVoice = false, onHasTextChange }: TerminalPaneProps): JSX.Element {
   const onHasTextChangeRef = useRef(onHasTextChange)
   onHasTextChangeRef.current = onHasTextChange
   // A stopped session cannot redraw its screen, and xterm drops the rows that no longer fit when it shrinks. So while
@@ -81,6 +84,8 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
   // `pending`: the open it describes has not answered yet. Only an answered one leaves by itself.
   const [linkNotice, setLinkNotice] = useState<{ message: string; tone: 'error' | 'info'; pending?: true } | null>(null)
   const [linkPreview, setLinkPreview] = useState<string | null>(null)
+  const [voiceRetryNumber, setVoiceRetryNumber] = useState<number | null>(null)
+  const voiceRetry = useRef<CodexVoiceRetry | null>(null)
   const linkRequestRef = useRef(0)
   const linkClickRef = useRef<LinkClickGate | null>(null)
   const pullLinks = useRef<(() => string[]) | null>(null)
@@ -93,8 +98,8 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     previewFocusTransition.current = true
     try { action() } finally { previewFocusTransition.current = false }
   }
-  const session = useRef({ active, focused, stopped, sessionProcessId, workspaceId })
-  session.current = { active, focused, stopped, sessionProcessId, workspaceId }
+  const session = useRef({ active, focused, stopped, sessionProcessId, workspaceId, retryCodexVoice })
+  session.current = { active, focused, stopped, sessionProcessId, workspaceId, retryCodexVoice }
   const setPullOpen = (open: boolean): void => {
     pullOpen.current = open
     window.dispatchEvent(new CustomEvent(TERMINAL_PULL_PREVIEW_MODAL, { detail: { tabId, open } }))
@@ -113,6 +118,7 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
   }
   const openPullPicker = (): void => {
     if (!session.current.active || !session.current.focused || pullOpen.current || !pullLinks.current) return
+    voiceRetry.current?.cancel()
     setPullOpen(true)
     setPullView({ links: pullLinks.current() })
   }
@@ -158,6 +164,17 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     terminal.loadAddon(serializeAddon)
     terminal.open(container)
     fitAddon.fit()
+    const voice = new CodexVoiceRetry(terminal, () => {
+      const current = session.current
+      return current.retryCodexVoice && current.active && current.focused && !current.stopped
+        && !pullOpen.current && !document.hidden && document.hasFocus()
+        && document.activeElement === terminal.textarea ? current.sessionProcessId : null
+    }, (pid, sequence) => window.copilotDesktop.retryCodexVoice(tabId, pid, sequence), setVoiceRetryNumber)
+    voiceRetry.current = voice
+    container.addEventListener('focusout', voice.cancel)
+    window.addEventListener('blur', voice.cancel)
+    document.addEventListener('visibilitychange', voice.cancel)
+    const cancelOnResize = terminal.onResize(voice.cancel)
     terminalRef.current = terminal
     fitRef.current = fitAddon
     const scrollbackRender = terminal.onRender(() => {
@@ -303,10 +320,11 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     const osc8Disposable = terminal.parser.registerOscHandler(8, (data) => !isSupportedOsc8Payload(data)
       && !(preserveRejected && (data === `;${REJECTED_OSC8_URI}` || data === `id=desktop-restore;${REJECTED_OSC8_URI}`)))
 
-    const writePtyOutput = (data: string): void => {
+    const writePtyOutput = (data: string, sequence: number): void => {
       terminal.write(osc8Filter.filter(data), () => {
         const copyStatusRendered = clipboardRedraw.isAwaitingCopyStatus() && readNativeCopyStatus() !== null
         clipboardRedraw.onOutputParsed(copyStatusRendered)
+        voice.output(sequence)
       })
     }
 
@@ -431,6 +449,7 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
       void window.copilotDesktop.showTerminalContextMenu(terminal.getSelection())
     }
     const handleMouseDown = (event: MouseEvent): void => {
+      voice.cancel()
       linkClick.press(event.button, event.shiftKey)
       nativeCopyGesture.onMouseDown(event.button, event.shiftKey, event.clientX, event.clientY, event.detail)
       if (event.button === 2 && !terminal.hasSelection()) {
@@ -456,6 +475,7 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     const handleInsertPrompt = (event: Event): void => {
       const detail = (event as CustomEvent<{ tabId?: unknown; text?: unknown; image?: unknown; focus?: unknown; requestId?: unknown }>).detail
       if (detail?.tabId !== tabId) return
+      voice.cancel()
       if (typeof detail.requestId === 'string') {
         event.preventDefault()
         void window.copilotDesktop.acceptToolPrompt(detail.requestId, tabId).then(accepted => {
@@ -478,6 +498,7 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
 
     const sendInput = (data: string): void => {
       if (!data || data === '\u001b[200~\u001b[201~') return
+      if (session.current.retryCodexVoice) voice.input(data)
       const context = data === '\r' ? requestGitCursorContext(tabId) : undefined
       void window.copilotDesktop.writeTab(tabId, data, context?.text).then(
         result => context?.complete?.(result.gitCursorContextAttached),
@@ -519,6 +540,12 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     resizeObserver.observe(container)
 
     return () => {
+      voice.cancel()
+      voiceRetry.current = null
+      cancelOnResize.dispose()
+      container.removeEventListener('focusout', voice.cancel)
+      window.removeEventListener('blur', voice.cancel)
+      document.removeEventListener('visibilitychange', voice.cancel)
       linkRequestRef.current++
       replay.dispose()
       unsubscribe()
@@ -556,6 +583,8 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     // the terminal instance's full lifecycle for the tab.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tabId])
+
+  useEffect(() => { voiceRetry.current?.cancel() }, [active, focused, stopped, sessionProcessId, retryCodexVoice])
 
   useEffect(() => {
     // A restart replaces the Copilot process without replacing this keyed
@@ -610,6 +639,9 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
 
   const actionSlot = document.getElementById(terminalPullActionSlot(tabId))
   return <div className={`terminal-pane${active ? ' terminal-pane-active' : ''}`}>
+    {active && voiceRetryNumber !== null && <div className="terminal-link-preview" role="status">
+      Retrying Codex voice ({voiceRetryNumber}/{VOICE_RETRY_DELAYS.length}). Press Esc to cancel.
+    </div>}
     {active && linkNotice && <OperationError message={linkNotice.message} tone={linkNotice.tone} className="terminal-link-error"
       onDismiss={() => { linkRequestRef.current++; setLinkNotice(null) }} />}
     {active && linkPreview && <div className="terminal-link-preview" role="status">{linkPreview}</div>}

@@ -143,6 +143,7 @@ export class PtySession extends EventEmitter {
 
   private screen?: TerminalActivity
   get screenActivity() { return this.screen?.activity ?? null }
+  get codexVoiceFrame() { return this.screen?.codexVoiceFrame ?? null }
   get currentScreenRows(): string[] | null { return this.screen?.currentRows() ?? null }
   get screenDiagnostic() {
     if (this.screen) return `activity=${this.screen.diagnostic}` as const

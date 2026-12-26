@@ -1,4 +1,5 @@
 import headless from '@xterm/headless'
+import { voiceFrame } from './codex-voice.js'
 import { UnicodeGraphemesAddon } from './copilot-unicode.js'
 import type { SessionCli } from './session-cli.js'
 import type { ScreenActivity } from './types.js'
@@ -673,6 +674,10 @@ export class TerminalActivity {
 
   /** A structured log says a turn is running: the Enter that `submitted` waits on has been taken. */
   turnStarted(): void { this.submitted = false }
+
+  get codexVoiceFrame() {
+    return this.cli === 'codex' && this.complete ? voiceFrame(this.term) : null
+  }
 
   /** Only a complete, current frame can identify the selected option in a startup dialog. */
   currentRows(): string[] | null {
