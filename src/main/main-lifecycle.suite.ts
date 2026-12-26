@@ -6246,14 +6246,14 @@ test('Codex voice retries require fresh output and the same focused process and 
   terminal.pid = 1234
   const win = h.windowFor() as unknown as { isFocused(): boolean }
   win.isFocused = () => true
-  const type = (data: string) => h.request('desktop:write-tab', id, data)
+  const type = (data: string) => h.request<{ voiceArmed?: boolean }>('desktop:write-tab', id, data)
   const retry = (seq: number, pid = 1234) => h.request('desktop:retry-codex-voice', id, pid, seq)
   const draw = (rows: string) => terminal.emitData('\x1b[?2004h\x1b[2J\x1b[H' + rows)
   const submit = async (command: string) => {
     await type(command)
     draw('› /voice')
     await waitFor(() => h.voiceFrame(id), frame => !!frame?.command, 'Codex command echo')
-    await type('\r')
+    assert.equal((await type('\r')).voiceArmed === true, command === '/voice')
   }
   const fail = async (count: number) => {
     draw('■ Failed to start voice mode: voice transport could not connect\r\n\r\n'.repeat(count)
@@ -6261,6 +6261,8 @@ test('Codex voice retries require fresh output and the same focused process and 
     await waitFor(() => h.voiceFrame(id), frame => !!frame?.failed && frame.failures === count, 'Codex voice error')
     return (await h.request<{ sequence: number }>('desktop:get-tab-snapshot', id)).sequence
   }
+  await submit('\x1b[A')
+  assert.equal(await retry(await fail(1)), false)
   await submit('/voice stop')
   assert.equal(await retry(await fail(1)), false)
   await submit('/voice')
@@ -6281,6 +6283,18 @@ test('Codex voice retries require fresh output and the same focused process and 
   }
   assert.equal(await retry(await fail(4)), false)
   assert.deepEqual(terminal.written.slice(before), Array(3).fill('\x1b[200~/voice\x1b[201~\r'))
+
+  // The PTY headless terminal keeps no scrollback. Move the old failure and
+  // end notice off screen by appending lines without clearing or homing.
+  await type('/voice')
+  const error = '■ Failed to start voice mode: voice transport could not connect\r\n\r\n'
+  terminal.emitData('\r\n' + error + '• Voice conversation ended.\r\n'
+    + 'transcript\r\n'.repeat(terminal.rows - 4) + '› /voice')
+  await waitFor(() => h.voiceFrame(id), frame => !!frame?.command && frame.failures === 1, 'inline command')
+  assert.equal((await type('\r')).voiceArmed, true)
+  terminal.emitData('\r\n' + error + '  Local  ctrl+x b cycle\r\n\r\n› \x1b[2mAsk Codex to do anything\x1b[0m\x1b[3G')
+  await waitFor(() => h.voiceFrame(id), frame => !!frame?.failed && frame.failures === 1, 'scrolled failure')
+  assert.equal(await retry((await h.request<{ sequence: number }>('desktop:get-tab-snapshot', id)).sequence), true)
 }))
 
 test('Codex terminal grants apply only to the confirmed process and its own local terminals', async () => fixture(async (h, directory) => {

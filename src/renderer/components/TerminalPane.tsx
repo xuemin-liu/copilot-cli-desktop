@@ -498,11 +498,17 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
 
     const sendInput = (data: string): void => {
       if (!data || data === '\u001b[200~\u001b[201~') return
-      if (session.current.retryCodexVoice) voice.input(data)
+      const confirmVoice = session.current.retryCodexVoice ? voice.input(data) : undefined
       const context = data === '\r' ? requestGitCursorContext(tabId) : undefined
       void window.copilotDesktop.writeTab(tabId, data, context?.text).then(
-        result => context?.complete?.(result.gitCursorContextAttached),
-        () => context?.complete?.(false),
+        result => {
+          confirmVoice?.(result.voiceArmed === true)
+          context?.complete?.(result.gitCursorContextAttached)
+        },
+        () => {
+          confirmVoice?.(false)
+          context?.complete?.(false)
+        },
       )
     }
     terminal.onData((produced) => {
@@ -644,7 +650,7 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     </div>}
     {active && linkNotice && <OperationError message={linkNotice.message} tone={linkNotice.tone} className="terminal-link-error"
       onDismiss={() => { linkRequestRef.current++; setLinkNotice(null) }} />}
-    {active && linkPreview && <div className="terminal-link-preview" role="status">{linkPreview}</div>}
+    {active && voiceRetryNumber === null && linkPreview && <div className="terminal-link-preview" role="status">{linkPreview}</div>}
     {active && focused && pullAvailable && actionSlot && createPortal(<button type="button" className="icon-button terminal-pull-action" onMouseDown={event => event.preventDefault()} onClick={openPullPicker}
       aria-label="Preview GitHub PR" title={`Preview GitHub PR (${isMac ? 'Cmd' : 'Ctrl'}+Shift+P)`}><GitPullRequest size={16} aria-hidden="true" /></button>, actionSlot)}
     {active && focused && pullView && <TerminalPullPreview view={pullView} onSelect={selectPull} onClose={() => closePull(true)} changeFocus={changePreviewFocus} />}

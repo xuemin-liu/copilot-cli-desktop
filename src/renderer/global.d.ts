@@ -218,7 +218,7 @@ export interface CopilotDesktopBridge {
   /** For a tab whose folder is missing: pick a replacement folder, confirm what it changes, and start the tab there. */
   chooseTabFolder(tabId: string): Promise<DesktopState>
   unloadTab(tabId: string): Promise<DesktopState>
-  writeTab(tabId: string, data: string, gitCursorContext?: string): Promise<{ gitCursorContextAttached: boolean }>
+  writeTab(tabId: string, data: string, gitCursorContext?: string): Promise<{ gitCursorContextAttached: boolean; voiceArmed?: boolean }>
   retryCodexVoice(tabId: string, processId: number, sequence: number): Promise<boolean>
   /** Put a bundled skill's invocation in the session's prompt box, never submitting it; or say why not. */
   /** `promptConfirmed`: the person saw the CLI's prompt showing, so a refusal that is `overridable` is set aside. */

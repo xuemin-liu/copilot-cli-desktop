@@ -25,9 +25,9 @@ function fixture(t: TestContext) {
   }
   const start = (history = '', command = '/voice') => {
     draw(history + '› ' + command)
-    retry.input('\r')
+    retry.input('\r')?.(true)
   }
-  return { draw, start, retry, tick, sent, notices, focus: (id: number | null) => { pid = id } }
+  return { terminal, draw, start, retry, tick, sent, notices, focus: (id: number | null) => { pid = id } }
 }
 
 test('only a fresh Codex transport failure schedules each voice retry, with a three-retry cap', t => {
@@ -126,4 +126,47 @@ test('voice retry waits for a complete normal frame, including wrapped diagnosti
   draw(failure.repeat(2) + empty)
   tick(3000)
   assert.equal(sent.length, 1)
+})
+
+test('inline scrolling can evict old voice events in a full renderer buffer without hiding the new failure', t => {
+  const { terminal, retry, sent, tick, notices } = fixture(t)
+  const append = (data: string, sequence: number) => {
+    terminal.input('\r', true)
+    terminal.write(data, () => retry.output(sequence))
+  }
+  append('\x1b[?2004h' + 'older\r\n'.repeat(1000) + failure + '• Voice conversation ended.\r\n'
+    + 'transcript\r\n'.repeat(21) + '› /voice', 1)
+  assert.equal(terminal.buffer.active.baseY, 1000)
+  retry.input('\r')?.(true)
+  append('\r\n' + failure + empty, 2)
+  tick(1000)
+  assert.deepEqual(sent, [123])
+  assert.equal(notices.at(-1), null)
+  append('\r\n' + failure + empty, 3)
+  tick(2000)
+  assert.deepEqual(sent, [123, 123])
+  retry.cancel()
+  assert.equal(terminal.markers.length, 0)
+})
+
+test('only the matching main acknowledgement can show the retry notice, including when output arrives first', t => {
+  const { draw, retry, tick, notices, sent } = fixture(t)
+  const submit = () => {
+    draw('› /voice')
+    const confirm = retry.input('\r')!
+    draw(failure + empty)
+    assert.ok(!notices.some(Boolean))
+    return confirm
+  }
+  submit()(false)
+  const stale = submit()
+  retry.input('h')
+  const current = submit()
+  stale(true)
+  tick(1500)
+  assert.ok(!notices.some(Boolean))
+  current(true)
+  assert.equal(notices.at(-1), 1)
+  tick(1000)
+  assert.deepEqual(sent, [123])
 })
