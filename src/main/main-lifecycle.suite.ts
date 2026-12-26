@@ -82,6 +82,7 @@ interface Harness {
   focusMainWindow(focused: boolean): void
   focusDocument(id: string): void
   voiceFrame(id: string): { command: boolean; failed: boolean; failures: number } | null
+  screenRows(id: string): string[] | null
   sessionIsFocused(id: string): boolean
   quitCalls(): number
   windowFor(tabId?: string): { destroyed: boolean; focused: number; initialTitle: string; title: string; url: string; menu: unknown; messages: { channel: string; payload: any }[]; loads: number; close(): void; emit(name: string, ...args: unknown[]): void; webContents: { emit(name: string, ...args: unknown[]): void } }
@@ -869,6 +870,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             refreshMenus();
           },
           voiceFrame: id => managedTabs.get(id).session.codexVoiceFrame,
+          screenRows: id => managedTabs.get(id).session.currentScreenRows,
           sessionIsFocused,
           quitCalls: () => app.quitCalls,
           windowFor: (tabId) => tabId ? sessionWindows.get(tabId) : mainWindow,
@@ -9136,6 +9138,51 @@ for (const cli of SESSION_CLIS) for (const choice of ['Enter', 'Down then Enter'
   await paste()
   assert.deepEqual(pty.written, [...(navigate ? ['\x1b[B'] : []), '\r', ...extra, '\x1b[200~' + transferPrompt(data) + '\x1b[201~'])
   await assert.rejects(paste(), /changed/)
+}))
+
+test('WSL session transfer distinguishes Codex trust shortcuts from typed prompts', async () => fixture(async h => {
+  const profile = configureWsl(h)
+  h.createTestWindow()
+  const data: SessionTransfer = { version: 1, cli: 'copilot', partial: false, text: 'Reviewed text' }
+  h.stubWsl((_id, request) => {
+    if (request.op === 'session-folder') return profile.wsl!.root
+    if (request.op === 'launch') return { program: '/bin/codex', args: [], sessionId: null, version: '1', warning: null }
+    if (request.op === 'transfer-ready') return true
+  }, path => path)
+  h.startableWsl()
+  h.stubDeliveryHelpers()
+  const menu = 'Trust this folder?\r\n› 1. Trust and continue\r\n  2. Quit\r\nenter continue · esc quit'
+  for (const { inputs, allowed, stale } of [
+    { inputs: ['1'], allowed: true },
+    { inputs: ['j', 'k', 'y'], allowed: true },
+    { inputs: ['11'], allowed: false },
+    { inputs: ['1', 'a'], allowed: false },
+    { inputs: ['1', '\r', '1'], allowed: false },
+    { inputs: ['1'], allowed: false, stale: true },
+  ]) {
+    const id = await h.request<string>('desktop:start-session-transfer', profile.id, 'codex', data,
+      { settings: transferSettings(profile, 'codex'), worktree: null })
+    const pty = h.spawns.at(-1)!
+    const paste = async () => h.request('desktop:paste-session-transfer', id, data, true)
+    pty.emitData('\x1b[?2004h' + menu)
+    await waitFor(() => h.screenRows(id), rows => !!rows?.includes('enter continue · esc quit'), 'Codex trust menu')
+    if (stale) {
+      pty.emitData('\x1b[2J\x1b[HReady for a prompt')
+      await waitFor(() => h.screenRows(id), rows => !!rows?.includes('Ready for a prompt'), 'trust menu gone')
+    }
+    for (const input of inputs) await h.request('desktop:write-tab', id, input)
+    await h.request('desktop:write-tab', id, '\r')
+    if (!allowed) {
+      await assert.rejects(paste(), /changed/)
+      assert.deepEqual(pty.written, [...inputs, '\r'])
+      continue
+    }
+    await assert.rejects(paste(), /empty CLI prompt/)
+    pty.emitData('\x1b[2J\x1b[HReady for a prompt')
+    await pause(350)
+    await paste()
+    assert.deepEqual(pty.written, [...inputs, '\r', '\x1b[200~' + transferPrompt(data) + '\x1b[201~'])
+  }
 }))
 
 test('WSL session transfer binds first discovery only and refuses a changed draft during the final Linux check', async () => fixture(async h => {

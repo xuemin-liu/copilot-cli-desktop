@@ -18926,6 +18926,16 @@ function transferRecipient(event: IpcMainInvokeEvent, tabId: string, digest: str
   return { session, grant, draft, revision: draft.revision, id: grant.sessionId }
 }
 
+/** Only the live Codex trust menu owns these printable keys. 1/y select trust and j/k move the highlight. */
+function codexTrustShortcut(session: PtySession, data: string): boolean {
+  if (!/^[1yjk]$/.test(data)) return false
+  const rows = session.currentScreenRows?.map(row => row.trim()).filter(Boolean)
+  return !!rows?.some(row => row.startsWith('Trust this folder?'))
+    && /^[›❯]?\s*1\. Trust and continue$/.test(rows.at(-3) ?? '')
+    && /^[›❯]?\s*2\. (?:Quit|Back to Agent Command Center)$/.test(rows.at(-2) ?? '')
+    && /^enter continue · esc (?:quit|back)(?: · \^c quit)?$/i.test(rows.at(-1) ?? '')
+}
+
 /** Classify the person's keys before the draft and startup trackers consume them. */
 function transferInputKind(tabId: string, session: PtySession, data: string): 'trust-navigation' | 'empty-enter' | undefined {
   const grant = transferGrants.get(session)
@@ -18933,7 +18943,8 @@ function transferInputKind(tabId: string, session: PtySession, data: string): 't
   const other = otherCliInput.get(tabId)
   if (other && other.session !== session) return
   const trust = other?.trust ?? grant.trust
-  if (trust?.awaitingChoice && /^(?:\x1b(?:\[|O)[AB]|\t|\x1b\[Z)+$/.test(data)) return 'trust-navigation'
+  if (trust?.awaitingChoice && (/^(?:\x1b(?:\[|O)[AB]|\t|\x1b\[Z)+$/.test(data)
+    || (grant.linux.cli === 'codex' && codexTrustShortcut(session, data)))) return 'trust-navigation'
   if (data !== '\r') return
   const draft = other?.draft ?? promptDrafts.get(tabId)
   if (!draft?.empty || draft.mayHaveRecalled || draft.beforeFirstEnter || draft.panelMayBeOpen || draft.awaitingConversation) return
