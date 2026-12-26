@@ -68,6 +68,28 @@ async function expectState(screen: TerminalActivity, expected: ScreenActivity | 
   assert.equal(screen.activity, expected)
 }
 
+test('a relay-less Copilot empty Enter waits for a fresh redraw and cannot clear a submitted turn', async t => {
+  const screen = new TerminalActivity('copilot', { cols: 80, rows: 24 }, () => {})
+  t.after(() => screen.dispose())
+  const prompt = redraw + box('❯ ', 'Interactive · Manual Approval · / commands').join('\r\n')
+  screen.output(prompt)
+  await expectState(screen, 'idle')
+  assert.equal(screen.emptyCopilotInput, true)
+  screen.input('\r', false, 'redraw')
+  screen.input('\r', false, 'redraw')
+  await delay(150)
+  assert.equal(screen.idleCopilotPrompt, null)
+  screen.output(prompt)
+  await expectState(screen, 'idle')
+  assert.equal(screen.wslPasteComposer?.state, 'empty')
+  screen.input('question\r')
+  screen.input('\r', false, 'redraw')
+  screen.output(prompt)
+  await delay(150)
+  assert.equal(screen.idleCopilotPrompt, null, 'a real submission still needs a turn')
+  assert.equal(screen.wslPasteComposer, null)
+})
+
 test('Copilot rechecks a wrapped draft and split footer as logical lines on Enter', async t => {
   const screen = new TerminalActivity('copilot', { cols: 20, rows: 30 }, () => {})
   t.after(() => screen.dispose())

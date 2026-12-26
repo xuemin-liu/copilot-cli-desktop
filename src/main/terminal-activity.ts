@@ -382,7 +382,7 @@ export class TerminalActivity {
   private timer: NodeJS.Timeout | undefined
   private sampleDue = false
   private pasting = false
-  private submitted = false
+  private submitted: false | 'turn' | 'redraw' = false
   private draft = false
   /** The keys typed since the last Enter, while they are plain text at the end of the line; null once that is not certain. */
   private typed: string | null = ''
@@ -508,7 +508,12 @@ export class TerminalActivity {
     return !this.disposed && !this.writing && !this.queue.length && !this.awaitingRedraw && !this.term.modes.synchronizedOutputMode
   }
 
-  /** An Enter can arrive before the debounced activity update. Check the same logical lines on a complete frame. */
+  /** Classify a key from the current box, even before the activity sample. Never use this to authorize a paste. */
+  get emptyCopilotInput(): boolean {
+    const frame = this.copilotInputFrame
+    return frame ? frame.empty && this.copilotFrame() === 'empty' : this.submitted === 'redraw'
+  }
+
   get idleCopilotPrompt(): 'empty' | 'draft' | null {
     return this.value === 'idle' ? this.copilotFrame() : null
   }
@@ -730,8 +735,8 @@ export class TerminalActivity {
     this.changed()
   }
 
-  /** `local`: Desktop types one of its own commands, which starts no turn. */
-  input(data: string, local = false): void {
+  /** Only a known non-submitting Copilot Enter may recover on a redraw alone. */
+  input(data: string, local = false, wait: 'turn' | 'redraw' = 'turn'): void {
     if (this.disposed || isPassiveTerminalInput(data)) return
     for (const [key] of data.matchAll(/\x1b\[20[01]~|\x1b\r|\x1b\[[0-?]*[ -/]*[@-~]|\r|[^\x1b\r]+/g)) {
       this.noteTyped(key)
@@ -746,11 +751,12 @@ export class TerminalActivity {
         // actual turn controls before trusting that same idle layout again.
         const idle = this.value === 'idle' || (this.value === null && (!this.submitted || this.typed?.trim() !== '')
           && this.complete && classifyScreen(this.cli, this.logicalTail()) === 'idle')
-        if (idle || this.idleBeforeResize || (this.value === null && this.draft) || this.awaitingRedraw) {
+        const redraw = wait === 'redraw' && data === '\r' && this.cli === 'copilot' && this.submitted !== 'turn'
+        if (idle || redraw || this.submitted === 'redraw' || this.idleBeforeResize || (this.value === null && this.draft) || this.awaitingRedraw) {
           const command = local || LOCAL_COMMANDS.has(this.typed?.trim() ?? '')
           // An earlier Enter still waiting for its turn is not explained by this command.
           this.localCommand = command && (!this.submitted || this.localCommand)
-          this.submitted = true
+          this.submitted = redraw ? 'redraw' : 'turn'
           this.publish(null)
         } else if (this.submitted && this.typed?.trim() !== '') this.localCommand = false
         this.idleBeforeResize = false
@@ -1148,7 +1154,8 @@ export class TerminalActivity {
       if (this.queue.length && result === 'idle') return
       this.idleBeforeResize = false
       if (!this.queue.length) this.stale.delete(this.term.buffer.active.type)
-      if (this.drawnSinceEnter && (result === 'working' || result === 'approval-needed')) this.submitted = false
+      if (this.drawnSinceEnter && (result === 'working' || result === 'approval-needed'
+        || (this.submitted === 'redraw' && result === 'idle'))) this.submitted = false
       this.publish(this.submitted && result === 'idle' ? null : result)
     } catch { this.dispose('error') }
   }

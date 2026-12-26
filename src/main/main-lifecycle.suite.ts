@@ -8142,17 +8142,23 @@ test('WSL names adopt verified Linux metadata, retain a pending manual name acro
   const pty = h.spawns.at(-1)!
   const frame = (text = '') => '\x1b[?2004h\x1b[2J\x1b[H────────\r\n❯ ' + text + '\r\n────────\r\nInteractive · Manual Approval · / commands'
   pty.emitData(frame())
-  await pause(1650)
+  // This restarted read-only process has no prompt relay. An empty Enter still needs a redraw and fresh idle proof.
+  await waitFor(current, live => live.screenActivity === 'idle', 'read-only prompt')
+  await h.request('desktop:write-tab', tab.id, '\r')
+  pty.emitData(frame())
+  await pause(2200)
+  await h.refreshNames()
+  assert.deepEqual(pty.written, ['\r'])
   idle = true
   const sending = h.refreshNames()
-  await waitFor(() => pty.written[0], text => text === '/rename My name', 'verified rename')
+  await waitFor(() => pty.written[1], text => text === '/rename My name', 'verified rename')
   // The footer is still being drawn. Wait for the cursor at the end of this command.
   pty.emitData(frame('/rename My name'))
   await pause(175)
-  assert.deepEqual(pty.written, ['/rename My name'])
+  assert.deepEqual(pty.written, ['\r', '/rename My name'])
   pty.emitData('\x1b[2;18H')
   await sending
-  assert.deepEqual(pty.written, ['/rename My name', '\r'])
+  assert.deepEqual(pty.written, ['\r', '/rename My name', '\r'])
   stamp++
   value = { name: 'My name', userNamed: true }
   pty.emitData(frame())
@@ -8163,6 +8169,18 @@ test('WSL names adopt verified Linux metadata, retain a pending manual name acro
   value = { name: 'Later suggestion', userNamed: false }
   await h.refreshNames()
   assert.equal((await current()).title, 'My name')
+  // The acknowledged /rename started no turn. A second verified rename can follow its empty redraw.
+  idle = false
+  await h.request('desktop:rename-tab', tab.id, 'Next')
+  await pause(1650)
+  await h.refreshNames()
+  assert.deepEqual(pty.written, ['\r', '/rename My name', '\r'])
+  idle = true
+  const next = h.refreshNames()
+  await waitFor(() => pty.written[3], text => text === '/rename Next', 'second verified rename')
+  pty.emitData(frame('/rename Next') + '\x1b[2;15H')
+  await next
+  assert.deepEqual(pty.written.slice(3), ['/rename Next', '\r'])
   assert.equal(h.spawns.flatMap(s => s.written).includes('\x03'), false)
 }))
 
@@ -9181,19 +9199,25 @@ for (const cli of SESSION_CLIS) for (const choice of ['Enter', 'Down then Enter'
   await assert.rejects(paste(), /changed/)
 }))
 
-for (const { keys, composer, laterEnter } of [
+for (const { keys, composer, enter } of [
   { keys: ['1'] }, { keys: ['2'] }, { keys: ['2', '\r'] },
-  { keys: ['2'], laterEnter: true }, { keys: ['\r'], laterEnter: true },
+  { keys: ['2'], enter: 'once' }, { keys: ['\r'], enter: 'once' },
+  { keys: ['2'], enter: 'during loading' }, { keys: ['2'], enter: 'before the activity sample' },
+  { keys: ['2'], enter: 'twice' }, { keys: ['2'], enter: 'without a relay' },
+  { keys: ['2'], enter: 'then a real submission' },
   { keys: ['1', '\r'], composer: true },
 ]) test('WSL session transfer handles Copilot ' + JSON.stringify(keys)
-  + (composer ? ' in the composer' : laterEnter ? ' then Enter at the new prompt' : ' at folder trust'), () => fixture(async h => {
+  + (composer ? ' in the composer' : enter ? ' then Enter ' + enter : ' at folder trust'), () => fixture(async h => {
   const profile = configureWsl(h)
+  const readOnly = enter === 'without a relay'
+  if (readOnly) profile.permissionPreset = 'read-only'
   h.createTestWindow()
+  let verified = !readOnly
   const data: SessionTransfer = { version: 1, cli: 'copilot', partial: false, text: 'Reviewed text' }
   h.stubWsl((_id, request) => {
     if (request.op === 'session-folder') return profile.wsl!.root
     if (request.op === 'launch') return { program: '/bin/copilot', args: ['--session-id=' + SOURCE], sessionId: SOURCE, version: '1', warning: null }
-    if (request.op === 'transfer-ready') return true
+    if (request.op === 'transfer-ready') return verified
   }, path => path)
   h.startableWsl()
   h.stubDeliveryHelpers()
@@ -9201,7 +9225,7 @@ for (const { keys, composer, laterEnter } of [
     { settings: transferSettings(profile, 'copilot'), worktree: null })
   const pty = h.spawns.at(-1)!
   let idle = true, probes = 0
-  h.simulateLinuxPrompt(id, async () => {
+  if (!readOnly) h.simulateLinuxPrompt(id, async () => {
     probes++
     return { identity: '1'.repeat(64), offset: 0, version: null, mode: null, idle, end: null,
       tool: false, done: false, takeover: false, recorded: false, userMessages: 0 }
@@ -9218,24 +9242,48 @@ for (const { keys, composer, laterEnter } of [
     return
   }
   await assert.rejects(paste(), /empty CLI prompt/)
-  pty.emitData('\x1b[2J\x1b[H' + prompt)
-  await pause(2200)
   const expected = [...keys]
-  if (laterEnter) {
-    const activity = async () => (await h.request('desktop:get-state')).tabs.find(tab => tab.id === id)?.screenActivity
-    await waitFor(activity, value => value === 'idle', 'empty prompt after trust')
-    idle = false
+  const pressEnter = async () => {
     await h.request('desktop:write-tab', id, '\r')
     expected.push('\r')
+  }
+  if (enter === 'during loading') {
+    pty.emitData('\x1b[2J\x1b[HLoading...')
+    await waitFor(() => h.screenRows(id), rows => !!rows?.includes('Loading...'), 'loading screen')
+    await pressEnter()
+  }
+  pty.emitData('\x1b[2J\x1b[H' + prompt)
+  if (enter === 'before the activity sample') {
+    // Wait for the live xterm buffer, without waiting an entire activity sample.
+    for (let i = 0; i < 100 && !h.screenRows(id); i++) await pause(1)
+    assert.ok(h.screenRows(id)?.includes('Interactive · Manual Approval · / commands'))
+  } else await pause(2200)
+  if (enter && enter !== 'during loading') {
+    const activity = async () => (await h.request('desktop:get-state')).tabs.find(tab => tab.id === id)?.screenActivity
+    if (enter !== 'before the activity sample') await waitFor(activity, value => value === 'idle', 'empty prompt after trust')
+    idle = false
+    await pressEnter()
+    if (enter === 'twice' || enter === 'then a real submission') await pressEnter()
+    if (enter === 'then a real submission') {
+      await h.request('desktop:write-tab', id, 'hi')
+      await pressEnter()
+      await assert.rejects(paste(), /changed/)
+      return
+    }
     await assert.rejects(paste(), /empty CLI prompt/)
     pty.emitData('\x1b[2J\x1b[H' + prompt)
     await pause(2200)
-    const before = probes
-    h.desktopSendTick()
-    await waitFor(() => probes, count => count > before, 'Linux prompt check')
-    await assert.rejects(paste(), /empty CLI prompt/)
-    idle = true
-    await waitFor(async () => { h.desktopSendTick(); return activity() }, value => value === 'idle', 'empty Enter recovered')
+    if (readOnly) {
+      await assert.rejects(paste(), /Could not verify the empty Linux conversation/)
+      verified = true
+    } else {
+      const before = probes
+      h.desktopSendTick()
+      await waitFor(() => probes, count => count > before, 'Linux prompt check')
+      await assert.rejects(paste(), /empty CLI prompt/)
+      idle = true
+      await waitFor(async () => { h.desktopSendTick(); return activity() }, value => value === 'idle', 'empty Enter recovered')
+    }
   }
   await paste()
   assert.deepEqual(pty.written, [...expected, '\x1b[200~' + transferPrompt(data) + '\x1b[201~'])

@@ -7424,14 +7424,14 @@ async function sendLinuxRename(tab: DesktopSessionTab): Promise<boolean> {
   const canEnter = () => holding() && held.every(isPassiveTerminalInput) && valid() && landed()
     && wslPromptReady(tabId, session, 'enter')
   try {
-    session.write(command, 'rename')
+    session.write(command, 'wsl-rename')
     const until = Date.now() + 1_500
     while (holding() && !landed() && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 100))
     if (!canEnter()) return false
     const after = await linuxName(tab, true)
     if (!after || !canEnter() || proof.idle !== after.idle || proof.stamp !== after.stamp
       || proof.value?.name !== after.value?.name || proof.value?.userNamed !== after.value?.userNamed) return false
-    session.write('\r', 'rename')
+    session.write('\r', 'wsl-rename')
     draft.commandOpensNoDialog()
     recordSubmittedRename(tabId, action.title, Date.now())
     heldInput.delete(tabId)
@@ -19256,25 +19256,35 @@ function copilotTransferTrustMenu(session: PtySession): boolean {
 }
 
 /** Classify the person's keys before the draft and startup trackers consume them. */
-function transferInputKind(tabId: string, session: PtySession, data: string): 'trust-navigation' | 'folder-trust' | 'empty-enter' | undefined {
+function wslInputKind(tab: DesktopSessionTab | undefined, session: PtySession, data: string) {
+  if (!tab?.wslDistro || tab.remote || tab.sideChat || tab.reviewer || tab.tempReviewer) return
+  const tabId = tab.id
   const grant = transferGrants.get(session)
-  if (!grant?.linux) return
+  const relay = wslPromptRelays.get(session)
+  // Read-only Copilot and launches without the helper have no prompt relay to retire an empty Enter.
+  if (!grant?.linux && (tab.cli || relay || data !== '\r')) return
   const other = otherCliInput.get(tabId)
   if (other && other.session !== session) return
-  const trust = other?.trust ?? grant.trust
+  const trust = other?.trust ?? grant?.trust
   if (trust?.awaitingChoice && (/^(?:\x1b(?:\[|O)[AB]|\t|\x1b\[Z)+$/.test(data)
-    || (grant.linux.cli === 'codex' && codexTrustShortcut(session, data)))) return 'trust-navigation'
-  const numbered = grant.linux.cli === 'copilot' && trust?.awaitingChoice && (data === '1' || data === '2')
+    || (tab.cli === 'codex' && codexTrustShortcut(session, data)))) return 'trust-navigation'
+  const numbered = !tab.cli && trust?.awaitingChoice && (data === '1' || data === '2')
   if (data !== '\r' && !numbered) return
   const draft = other?.draft ?? promptDrafts.get(tabId)
   if (!draft?.empty || draft.mayHaveRecalled || draft.beforeFirstEnter || draft.panelMayBeOpen || draft.awaitingConversation) return
   // An optional Enter immediately after the number can still belong to the visible menu.
-  if (grant.linux.cli === 'copilot' && trust?.blocked() && copilotTransferTrustMenu(session)) return 'folder-trust'
+  if (!tab.cli && trust?.blocked() && copilotTransferTrustMenu(session)) return 'folder-trust'
   if (data !== '\r') return
-  if (other || (session.idleCopilotPrompt === 'empty' && session.wslPasteComposer?.state === 'empty'
-    && session.copilotInputFrame?.empty !== false)) return 'empty-enter'
-  // Some trust prompts have no numbered menu. Once a composer appears, its Enter needs normal recovery.
-  if (trust?.awaitingChoice && !session.copilotInputFrame) return 'folder-trust'
+  if (other) return 'empty-enter'
+  if (draft.approvalPending || session.copilotApprovalVisible || session.copilotQuestionStep) return
+  if (session.emptyCopilotInput || (session.idleCopilotPrompt === 'empty' && session.wslPasteComposer?.state === 'empty'
+    && session.copilotInputFrame?.empty !== false)) return relay ? 'empty-enter' : 'empty-enter-no-relay'
+  if (session.copilotInputFrame) return
+  // Startup can briefly show only a loading line. A second Enter can also race the first repaint.
+  if (trust?.blocked()) return 'folder-trust'
+  const pending = wslPromptRecovery.get(draft)
+  if (pending && pending.relay === relay && pending.revision === draft.revision && !pending.deliveryId
+    && pending.requiredMessages === 0) return 'empty-enter'
 }
 
 ipcMain.handle('desktop:paste-session-transfer', async (event, tabId: unknown, value: unknown, promptConfirmed: unknown) => {
@@ -19472,7 +19482,7 @@ function notePromptInput(tabId: string, input: string, dialogShown = sessionDial
   const editing = pending && pending.revision === prompt.revision
     && (prompt.approvalPending || !input.endsWith('\r') || input.endsWith('\x1b\r') || (input === '\r' && empty))
   const emptyEnter = track && input === '\r' && empty && !prompt.panelMayBeOpen
-    && (session?.idleCopilotPrompt === 'empty' || session?.screenActivity === 'working')
+    && (session?.idleCopilotPrompt === 'empty' || session?.emptyCopilotInput || session?.screenActivity === 'working')
   const panelKey = track && prompt.panelCommand && ((input === '\x1b' && (!prompt.awaitingConversation || prompt.panelCommand === '/resume'))
     || (input === '\r' && empty && !prompt.awaitingConversation))
   const picker = track && prompt.modelSelection(input)
@@ -19570,7 +19580,7 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
   const session = managedTabs.get(tabId)?.session
   const intent = session && wslReviewIntents.get(session)
   const noteInput = (input: string) => notePromptInput(tabId, input, false)
-  const transferKey = session && transferInputKind(tabId, session, data)
+  const transferKey = session && wslInputKind(tab, session, data)
   if (session) {
     const transferTrust = transferGrants.get(session)?.trust
     const trust = quoteTrust.get(session)
@@ -19642,7 +19652,7 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
       }
     }
   }
-  session?.write(data, transferKey === 'empty-enter' ? 'empty-enter' : undefined)
+  session?.write(data, transferKey === 'empty-enter' || transferKey === 'empty-enter-no-relay' ? transferKey : undefined)
   return voiceArmed ? { gitCursorContextAttached: false, voiceArmed } : { gitCursorContextAttached: false }
 })
 

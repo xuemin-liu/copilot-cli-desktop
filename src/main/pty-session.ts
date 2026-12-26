@@ -72,7 +72,7 @@ export interface PtySessionOptions {
   sessionBindingReader?: Pick<SessionBindingReader, 'read'> & Partial<Pick<SessionBindingReader, 'diagnostic' | 'initialRecipientReady'>>
 }
 
-type InputSource = 'add-dir' | 'rename' | 'folder-trust' | 'empty-enter'
+type InputSource = 'add-dir' | 'rename' | 'wsl-rename' | 'folder-trust' | 'empty-enter' | 'empty-enter-no-relay'
 
 export interface PtySessionExit {
   exitCode: number
@@ -154,6 +154,7 @@ export class PtySession extends EventEmitter {
   }
 
   get idleCopilotPrompt() { return this.screen?.idleCopilotPrompt ?? null }
+  get emptyCopilotInput() { return this.screen?.emptyCopilotInput === true }
   get wslPasteComposer() { return this.screen?.wslPasteComposer ?? null }
   get copilotApprovalVisible() { return (this.screen ?? this.composerScreen)?.copilotApprovalVisible === true }
   get copilotQuestionStep() { return (this.screen ?? this.composerScreen)?.copilotQuestionStep ?? null }
@@ -825,7 +826,7 @@ export class PtySession extends EventEmitter {
   }
 
   private writeInput(data: string, source?: InputSource | 'meeting-trust'): void {
-    const desktopCommand = source === 'add-dir' || source === 'rename'
+    const desktopCommand = source === 'add-dir' || source === 'rename' || source === 'wsl-rename'
     if (!this.pty || !data || data === '\u001b[200~\u001b[201~') return
     this.deliveryRevision++
     if (!isTerminalReply(data)) {
@@ -836,7 +837,7 @@ export class PtySession extends EventEmitter {
     if (data !== '\u001bv' && data !== '\u0016' && !isPassiveTerminalInput(data)) {
       if (/[\r\n]/.test(data)) {
         // An isolated Alt+Enter edits a draft. A known trust answer or empty Enter submits no prompt.
-        const answer = source === 'empty-enter' || source === 'meeting-trust' || source === 'folder-trust'
+        const answer = source === 'empty-enter' || source === 'empty-enter-no-relay' || source === 'meeting-trust' || source === 'folder-trust'
         if (data !== '\x1b\r' && !(data === '\r' && answer)) this.emit('submit-input')
         this.endStartupPrompt()
       }
@@ -845,7 +846,9 @@ export class PtySession extends EventEmitter {
     }
     // A numbered trust selection followed by Enter is not a submitted Copilot prompt.
     if (source !== 'folder-trust') {
-      this.screen?.input(data, desktopCommand)
+      // A verified /rename and a known empty Enter start no turn. Where available, the prompt relay confirms the latter.
+      const wait = source === 'empty-enter-no-relay' || source === 'wsl-rename' ? 'redraw' : 'turn'
+      this.screen?.input(data, desktopCommand, wait)
       this.composerScreen?.input(data, desktopCommand)
     }
     this.pty.write(data)
