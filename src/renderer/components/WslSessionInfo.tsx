@@ -1,13 +1,16 @@
 import { Info } from 'lucide-react'
 import { useId, useState, type JSX } from 'react'
 import { sessionCliLabel, type SessionCli } from '../../main/session-cli.js'
+import { WSL_UPDATE_HELP } from '../../main/wsl-tools.js'
+import { errorMessage } from '../errors.js'
 import type { DesktopSessionTab } from '../../main/types.js'
 import { isSideChatOtherCli } from '../../main/side-chat.js'
 import { WORKFLOW_CLI_VERSION } from '../../main/workflow-capabilities.js'
 import { BrowserIcon, DesktopControlIcon, GitBranchIcon, SideChatIcon } from './Icons.js'
 
 /** Explain the local counterpart of this CLI's toolbar, without offering actions the Linux session can't use. */
-export function WslSessionInfo({ distro, cli, tools, chat, allowAll = false, shellOnly = false, detached = false }: {
+export function WslSessionInfo({ tab, distro, cli, tools, chat, allowAll = false, shellOnly = false, detached = false }: {
+  tab?: Pick<DesktopSessionTab, 'id' | 'status' | 'cliVersion' | 'wslCliCheck'>
   distro: string
   cli: SessionCli
   tools?: DesktopSessionTab['wslSessionTools']
@@ -20,6 +23,9 @@ export function WslSessionInfo({ distro, cli, tools, chat, allowAll = false, she
 }): JSX.Element {
   const id = useId()
   const [open, setOpen] = useState(false)
+  const [error, setError] = useState<string>()
+  const live = tab?.status === 'running' || tab?.status === 'approval-needed'
+  const check = live ? tab.wslCliCheck : undefined
   const name = cli === 'copilot' ? 'Copilot' : sessionCliLabel(cli)
 
   return <>
@@ -30,6 +36,18 @@ export function WslSessionInfo({ distro, cli, tools, chat, allowAll = false, she
     <div id={id} className="wsl-toolbar-info" popover="auto" role="region" tabIndex={0}
       aria-labelledby={id + '-heading'} onToggle={event => setOpen(event.newState === 'open')}>
       <h3 id={id + '-heading'}>{sessionCliLabel(cli)} in {distro}</h3>
+      {tab && <>
+        {live && <p>Running {tab.cliVersion ?? 'version unknown'} · Installed {check?.version ?? 'version unknown'}</p>}
+        {live && !check && <p>Restart this tab to reconnect for version checks.</p>}
+        {check && <button className="wsl-recheck" type="button" disabled={check.checking} onClick={() => {
+          setError(undefined)
+          void window.copilotDesktop.recheckWslCli(tab.id).catch(cause => setError(errorMessage(cause)))
+        }}>{check.checking ? 'Checking…' : 'Recheck Linux CLI'}</button>}
+        {check && error && <p role="alert">{error}</p>}
+        <p>{WSL_UPDATE_HELP[cli]} Use a terminal in {distro}. After an update, recheck and restart this tab.</p>
+        <p>Choose <strong>Add workspace → WSL → Linux tools</strong> in the main window to check paths and capabilities.
+          If nvm installed a new version, select its new bin directory.</p>
+      </>}
       {!detached && <p><strong>Show tabs</strong> and <strong>Hide tabs</strong> affect only the tools panel.
         In a narrow window, it fills the session area.</p>}
       <div className="wsl-toolbar-actions">

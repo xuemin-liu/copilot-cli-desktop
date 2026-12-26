@@ -84,7 +84,7 @@ test('WSL desktop helper keeps files on Linux and verifies the sole live Copilot
       console.log(JSON.stringify({ status, stdout, stderr }))
     })
   `
-  const launch = wslLaunch({ name: 'Ubuntu', guid: randomUUID(), root }, process.execPath, ['-e', testCli], undefined, undefined, dir, launchId)
+  const launch = wslLaunch({ name: 'Ubuntu', guid: randomUUID(), root }, process.execPath, ['-e', testCli], { sessionDir: dir, launchId })
   const cli = spawn('/bin/sh', launch.args.slice(6), { env: { ...env, COPILOT_AGENT_SESSION_ID: id, COPILOT_DESKTOP_CONTROL_STATE: 'inherited' } })
   t.after(() => { cli.kill() })
   const lines = createInterface({ input: cli.stdout })

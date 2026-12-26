@@ -225,6 +225,8 @@ export type WslRequest =
   | { op: 'reviewer-close' }
   | { op: 'review-revision'; deliveryBranch?: string; meeting?: boolean }
   | { op: 'clis' }
+  | { op: 'inspect-tools' }
+  | { op: 'cli-version'; cli: SessionCli }
   | { op: 'usage'; cursor: import('./wsl-usage.js').UsageCursor | null }
   | { op: 'quota'; cli: 'copilot' | 'codex'; check?: string }
   | { op: 'session-title'; source: LinuxSwitchSource }
@@ -287,6 +289,8 @@ interface Responses {
   'reviewer-close': null
   'review-revision': WslRevision | { problem: ReviewProblem }
   clis: SessionCliChoice[]
+  'inspect-tools': import('./wsl-tools.js').WslToolInfo[]
+  'cli-version': string | null
   usage: import('./wsl-usage.js').UsagePage | null
   quota: import('./wsl-linux-quota.js').LinuxQuota | null
   'session-title': string | null

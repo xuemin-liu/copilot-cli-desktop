@@ -128,27 +128,33 @@ test('wsl.exe gets a fixed script, an explicit distro and separate arguments, wi
   assert.equal(launch.args[7], wslLaunch(otherCase, 'shell').args[7])
   assert.deepEqual(launch.args.slice(8), ['desktop', guest.root, '/usr/local/bin/copilot', ...args])
   const dir = '/tmp/copilot-meeting-Aa1234'
-  const withHelper = wslLaunch(guest, '/usr/bin/copilot', args, dir)
+  const withHelper = wslLaunch(guest, '/usr/bin/copilot', args, { meetingDir: dir })
   assert.equal(withHelper.args[7], launch.args[7])
   assert.deepEqual(withHelper.args.slice(8), ['desktop', guest.root, 'meeting', dir, '/usr/bin/copilot', ...args])
   assert.deepEqual(withHelper.env, launch.env)
   const tools = '/home/test user/.copilot/.copilot-desktop-workflows/' + 'f'.repeat(64)
-  const workflows = wslLaunch(guest, '/usr/bin/copilot', args, dir, tools)
+  const workflows = wslLaunch(guest, '/usr/bin/copilot', args, { meetingDir: dir, tools })
   assert.equal(workflows.args[7], launch.args[7])
   assert.deepEqual(workflows.args.slice(8), ['desktop', guest.root, 'workflows', tools, 'meeting', dir, '/usr/bin/copilot', ...args])
   assert.deepEqual(workflows.env, launch.env)
   const sessionDir = '/tmp/copilot-tools-Aa1234'
-  const both = wslLaunch(guest, '/usr/bin/copilot', args, dir, tools, sessionDir)
+  const both = wslLaunch(guest, '/usr/bin/copilot', args, { meetingDir: dir, tools, sessionDir })
   assert.deepEqual(both.args.slice(8), ['desktop', guest.root, 'workflows', tools, 'meeting', dir, 'session-tools', sessionDir, '/usr/bin/copilot', ...args])
   assert.deepEqual(both.env, launch.env)
+  const configured = wslLaunch(guest, '/usr/bin/copilot', args, {
+    meetingDir: dir, tools, sessionDir, directories: ["/opt/Sam's bins", '/opt/$(date)'], launchId: 'id',
+  })
+  assert.equal(configured.args[7], both.args[7])
+  assert.deepEqual(configured.args.slice(8), ['desktop', guest.root, 'tool-dir', "/opt/Sam's bins", 'tool-dir', '/opt/$(date)',
+    'launch-id', 'id', ...both.args.slice(10)])
   for (const bad of [dir, tools, sessionDir + '/..', '/mnt/c' + sessionDir, sessionDir + '\n']) {
-    assert.throws(() => wslLaunch(guest, '/usr/bin/copilot', args, dir, tools, bad), /session tools directory/)
+    assert.throws(() => wslLaunch(guest, '/usr/bin/copilot', args, { meetingDir: dir, tools, sessionDir: bad }), /session tools directory/)
   }
   for (const invalid of [tools + '/..', '/mnt/c' + tools, '/work/..' + tools, 'C:' + tools, tools.slice(0, -1)]) {
-    assert.throws(() => wslLaunch(guest, '/usr/bin/copilot', args, undefined, invalid), /workflow directory/)
+    assert.throws(() => wslLaunch(guest, '/usr/bin/copilot', args, { tools: invalid }), /workflow directory/)
   }
   for (const invalid of [dir + '/../tmp', dir + ',other', dir + '\n', '/tmp/elsewhere', '/mnt/c/Users']) {
-    assert.throws(() => wslLaunch(guest, '/usr/bin/copilot', args, invalid), /meeting directory/)
+    assert.throws(() => wslLaunch(guest, '/usr/bin/copilot', args, { meetingDir: invalid }), /meeting directory/)
   }
   const env = wslEnvironment({ SystemRoot: 'C:\\Windows', PATH: 'C:\\unsafe', WSLENV: 'TOKEN', TOKEN: 'secret',
     GITHUB_TOKEN: 'secret', COPILOT_HOME: 'Windows', COPILOT_DESKTOP_PR_TOOLS: 'secret', NODE_OPTIONS: 'bad' })

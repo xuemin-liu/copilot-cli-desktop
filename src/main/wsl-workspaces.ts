@@ -5,6 +5,8 @@ import { PROFILE_GIT_STATES, validSessionWorktrees, type WslProfileCheck } from 
 import { GitTrustStore } from './git-trust.js'
 import type { WorkspaceProfile } from './types.js'
 import { WslClient, type WslGitHost } from './wsl-client.js'
+import { WslToolSettings } from './wsl-tool-settings.js'
+import { checkWslToolReport } from './wsl-tools.js'
 import { trimLinuxPath, validDistribution, validLinuxRoot, wslKey, type WslDirectory, type WslDistribution, type WslLocation } from './wsl-location.js'
 import type { WslDiscoverySource } from './wsl-session.js'
 import { wslWorktreeChoice } from './wsl-worktree-workspace.js'
@@ -25,6 +27,7 @@ export class WslWorkspaces {
   private readonly pickers = new Map<string, WslClient>()
   private readonly claims = new Map<string, Set<string>>()
   private readonly createClient: ClientFactory
+  readonly tools: WslToolSettings
   private stopped = false
 
   constructor(private readonly options: {
@@ -39,7 +42,26 @@ export class WslWorkspaces {
     checkDistribution?: typeof checkDistribution
     createClient?: ClientFactory
   }) {
-    this.createClient = options.createClient ?? ((profileId, target, clientOptions) => new WslClient(profileId, target, clientOptions))
+    this.tools = new WslToolSettings(options.userData)
+    const create: ClientFactory = options.createClient ?? ((profileId, target, clientOptions) => new WslClient(profileId, target, clientOptions))
+    this.createClient = (id, target, settings) => create(id, target, { ...settings, toolSelection: this.tools.selection(target) })
+  }
+
+  /** Only on explicit request. A fresh worker reports the Node that would bootstrap now, even after an upgrade. */
+  async inspectTools(distribution: unknown) {
+    if (this.stopped || !validDistribution(distribution)) throw new Error('Choose a WSL distribution.')
+    const { name, guid } = distribution
+    const client = this.createClient('picker', { name, guid, root: '/' }, {})
+    this.checks.add(client)
+    try {
+      const report = checkWslToolReport(await client.call({ op: 'inspect-tools' }))
+      await (this.options.checkDistribution ?? checkDistribution)(distribution)
+      if (client.closed) throw new Error('Linux tool paths changed or the distribution disconnected. Check again.')
+      return report
+    } finally {
+      this.checks.delete(client)
+      client.close()
+    }
   }
 
   private picker(distribution: WslDistribution): WslClient {

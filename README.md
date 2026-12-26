@@ -1138,19 +1138,28 @@ Claude Code, Codex, or Antigravity CLI there. Copilot needs support for `--sessi
 2.30 or later for the Git panel. Browsing folders requires no agent CLI. You can use a WSL workspace without
 installing Copilot on Windows.
 
-**If the picker cannot connect**, check that you can open the selected distribution in WSL. Desktop looks for
-Node.js, Git and the agent CLIs in `~/.local/bin`, `/usr/local/bin`, `/usr/bin` and `/bin` in order, without reading
-your shell profile. A login shell can find a different version. If the picker reports missing or outdated Node.js,
-link the native Linux executable for Node.js 24 or later as `~/.local/bin/node` for the distribution's default user.
-For example, in a WSL terminal where `node --version` shows 24 or later, run
-`mkdir -p ~/.local/bin && ln -sf "$(command -v node)" ~/.local/bin/node`. The link stays on that version when nvm
-switches. You can also link a CLI that's only available in your login shell into `~/.local/bin`. Choose **Retry** to
-browse the same folder again.
+**Configure Linux tools.** In **Add workspace → WSL**, select the distribution and expand **Linux tools and search path**.
+You can edit this even when Node.js cannot start. **Recheck active tools** can start the distribution. It runs version
+and help checks from `/` and shows the Linux paths, versions and unavailable options. If Node.js cannot run, fix it
+first, then recheck and retry browsing.
 
-Sessions and the WSL terminal start with `PATH=~/.local/bin:/usr/local/bin:/usr/bin:/bin`. The terminal is an
-interactive shell that is not a login shell, so it reads `.bashrc` or `.zshrc` and can extend that path. Agent CLIs
-read neither file, so they do not see tools added there, such as nvm's Node.js. Link the tools they need into
-`~/.local/bin`.
+1. In a WSL terminal, use `command -v node` or `command -v copilot` to find the installation you want. For nvm, add
+   the actual version's bin directory, such as `/home/sam/.nvm/versions/node/v24.0.0/bin`. Change it again after
+   switching versions. A shim that reads project files can choose a different version in a workspace.
+2. Enter up to eight **trusted absolute Linux directories**, one per line. Use Linux storage and omit quotes,
+   trailing slashes, `~` and shell expressions. Choose **Save paths** and confirm the directories. Programs there can
+   run as your Linux user across all Desktop workspaces in that distribution. Settings stay on this PC, per WSL
+   registration. Re-importing a distribution creates a new registration.
+3. Desktop searches the directories from top to bottom, then `~/.local/bin`, `/usr/local/bin`, `/usr/bin` and `/bin`
+   for the distribution's default user. The first executable wins. Copilot can fall back to `gh copilot --`. With
+   the default path the Git panel can also try system Git if its first match fails. **Reset to defaults** clears
+   the added directories, including a missing or broken path.
+4. If the distribution is in use, its active path stays in effect for sessions, helpers and workspace terminals.
+   Finish your work and restart Desktop to apply the saved path, or save again once those tools are idle.
+
+Desktop launches agents and checks tools without loading shell startup files. The WSL workspace terminal starts
+with the same search path, but its interactive shell can change it in `.bashrc` or `.zshrc`. Standalone WSL terminals
+in Windows projects use their own shell settings.
 
 - **Sessions** run in the selected distribution as its default user. Desktop checks the Linux CLI’s available flags,
   uses its sign-in and conversation store, and restores saved tabs in their original folder. Enter approvals in the CLI.
@@ -1159,10 +1168,14 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   or **Start session**, even if the distribution is running. Background checks only reuse an existing connection.
   Open the workspace, use **Rescan repositories** in Git, **Refresh** in Workspace Folder or **Reload** in File to reconnect.
   Use the **Sessions** panel for saved conversations. The native Linux picker can change workspaces and stays disabled.
-  Desktop refuses a Linux Copilot CLI without `--session-id` and `--name`. It shows no **Old CLI** or **CLI changed**
-  badge for Linux CLIs. Update the CLI in a WSL terminal, then restart the tab.
+  Desktop refuses a Linux Copilot CLI without `--session-id` and `--name`.
   If you changed folder with Copilot's `/cwd`, restarting the tab returns the session to the workspace folder. This
   needs a Linux Copilot CLI that supports `-C`.
+- **CLI updates.** Live tabs check the installed Linux CLI about every two minutes over the existing connection.
+  **Old CLI** means a newer Copilot is installed. **CLI changed** means another version difference, including
+  a Copilot downgrade. Open the session's WSL details for Linux update instructions and **Recheck Linux CLI**.
+  Update the installation in that distribution, recheck, and restart the tab to use the new version. An in-place
+  upgrade needs no Desktop restart. A disconnected tab has no current version check.
 - **Names.** A new Linux Copilot session takes the tab’s title at launch, unless the title contains a double quote or
   control character. Renaming the tab later changes only the Desktop label, and names changed inside the Linux CLI
   are not read back. Other Linux CLIs keep their own names.

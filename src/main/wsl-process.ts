@@ -3,6 +3,7 @@ import { promisify } from 'node:util'
 import { windowsSystemDirectory, windowsSystemExecutable } from './resolve-copilot.js'
 import { validDistribution, validDistroName, validLinuxRoot, type WslDistribution, type WslLocation } from './wsl-location.js'
 import { encodeFrame } from './wsl-protocol.js'
+import { directoryProblem, MAX_WSL_TOOL_DIRS, wslToolDirectories } from './wsl-tools.js'
 
 const run = promisify(execFile)
 const registrations = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss'
@@ -93,9 +94,43 @@ export async function disconnectedWorkspace(target: WslDistribution, check = che
 
 // The shell needs to report lookup failures even if Node cannot run. POSIX printf can emit the
 // same binary frames as the worker, including the zero bytes in the length prefix.
-function shellSignal(event: 'node-missing' | 'node-found'): string {
-  const bytes = Array.from(encodeFrame({ event }), byte => '\\' + byte.toString(8).padStart(3, '0'))
+function shellSignal(event: 'node-missing' | 'node-found' | 'invalid-directory', index?: number): string {
+  const bytes = Array.from(encodeFrame({ event, index }), byte => '\\' + byte.toString(8).padStart(3, '0'))
   return "printf '" + bytes.join('') + "'"
+}
+
+// Runs before Node and never looks up a utility in a directory being checked. Keep symlinks to Linux bins working.
+const directoryCheck = `
+linux_bin() {
+  [ -d "$1" ] && [ -x "$1" ] || return 1
+  physical=$(PATH=/usr/bin:/bin readlink -f -- "$1") || return 1
+  case "$physical" in /mnt/[a-zA-Z]|/mnt/[a-zA-Z]/*|/) return 1 ;; /*) ;; *) return 1 ;; esac
+  filesystem=$(PATH=/usr/bin:/bin stat -f -c %T -- "$physical") || return 1
+  case "$filesystem" in v9fs|9p|drvfs) return 1 ;; esac
+}
+`
+
+/** An explicit save can start the distribution. Headers, stderr and other untrusted output are never displayed. */
+export async function checkWslToolDirectories(target: WslDistribution, input: readonly string[]): Promise<void> {
+  const directories = wslToolDirectories(input)
+  if (!directories.length) return
+  await checkDistribution(target)
+  const script = `set -eu
+${directoryCheck}
+i=0
+for directory do
+  linux_bin "$directory" || { printf '%s' "$i"; exit 0; }
+  i=$((i+1))
+done
+printf ok`
+  const checked = await run(windowsSystemExecutable('wsl.exe'),
+    ['--distribution', target.name, '--cd', '/', '--exec', '/bin/sh', '-c', script, 'desktop', ...directories],
+    { cwd: windowsSystemDirectory(), env: wslEnvironment(), timeout: 15_000, maxBuffer: 4096, windowsHide: true })
+    .catch(() => null)
+  if (checked?.stdout === 'ok') return
+  const failed = checked && /^\d$/.test(checked.stdout) && directories[Number(checked.stdout)]
+  if (failed) throw directoryProblem(failed)
+  throw new Error('Could not check Linux tool directories in ' + target.name + '. Check the distribution and try again.')
 }
 
 // A fixed script, never a command line assembled from a folder, CLI setting or IPC argument. Use the
@@ -107,6 +142,25 @@ unset WSLENV NODE_OPTIONS NODE_PATH
 unset COPILOT_DESKTOP_CONTROL_HELPER COPILOT_DESKTOP_CONTROL_GUIDE COPILOT_DESKTOP_CONTROL_STATE
 cd -P "$1" && [ "$PWD" = "$1" ] || { echo 'WSL workspace folder is missing or changed. Restore it or use Settings > Migration > Repair WSL workspace.' >&2; exit 1; }
 shift
+${directoryCheck}
+bins=''
+i=0
+while [ "$1" = tool-dir ] || [ "$1" = worker-dir ]; do
+  if ! linux_bin "$2"; then
+    if [ "$1" = worker-dir ]; then
+      case "$i" in
+        ${Array.from({ length: MAX_WSL_TOOL_DIRS }, (_, i) => `${i}) ${shellSignal('invalid-directory', i)} ;;`).join('\n        ')}
+      esac
+    else
+      printf 'Check Linux tool directory %s in Add workspace > WSL > Linux tools.\\n' "$2" >&2
+    fi
+    exit 1
+  fi
+  bins="$bins$2:"
+  i=$((i+1))
+  shift 2
+done
+export PATH="$bins$PATH"
 if [ "$1" = launch-id ]; then
   export COPILOT_DESKTOP_LAUNCH="$2:$$"
   shift 2
@@ -152,7 +206,7 @@ else
   if [ "$1" = shell ]; then
     set -- "\${SHELL:-/bin/sh}" -i
   fi
-  program=$(command -v "$1") || { echo "Install Linux $1 in ~/.local/bin, /usr/local/bin, /usr/bin or /bin in this distribution." >&2; exit 1; }
+  program=$(command -v "$1") || { echo "Check Linux $1 in Add workspace > WSL > Linux tools." >&2; exit 1; }
 fi
 physical=$(PATH=/usr/bin:/bin readlink -f -- "$program")
 case "$physical" in /*) ;; *) exit 1 ;; esac
@@ -163,7 +217,16 @@ shift
 exec "$program" "$@"
 `
 
-export function wslLaunch(target: WslLocation, program: string, args: readonly string[] = [], meetingDir?: string, tools?: string, sessionDir?: string, launchId?: string) {
+interface WslLaunchOptions {
+  meetingDir?: string | undefined
+  tools?: string | undefined
+  sessionDir?: string | undefined
+  launchId?: string
+  directories?: readonly string[] | undefined
+}
+
+export function wslLaunch(target: WslLocation, program: string, args: readonly string[] = [], options: WslLaunchOptions = {}) {
+  const { meetingDir, tools, sessionDir, launchId, directories = [] } = options
   if (!validDistribution(target) || !validLinuxRoot(target.root)) throw new Error('Invalid WSL workspace.')
   if (tools !== undefined && (!validLinuxRoot(tools) || !/\/\.copilot-desktop-workflows\/[a-f0-9]{64}$/.test(tools) || /^\/mnt\/[a-z]\//i.test(tools))) {
     throw new Error('Invalid Linux workflow directory.')
@@ -177,6 +240,7 @@ export function wslLaunch(target: WslLocation, program: string, args: readonly s
   return {
     file: windowsSystemExecutable('wsl.exe'), cwd: windowsSystemDirectory(), env: wslEnvironment(),
     args: ['--distribution', target.name, '--cd', '/', '--exec', '/bin/sh', '-c', launch, 'desktop', target.root,
+      ...wslToolDirectories(directories).flatMap(directory => [program === 'worker' ? 'worker-dir' : 'tool-dir', directory]),
       ...(launchId ? ['launch-id', launchId] : []),
       ...(tools ? ['workflows', tools] : []), ...(meetingDir ? ['meeting', meetingDir] : []),
       ...(sessionDir ? ['session-tools', sessionDir] : []), program, ...args],

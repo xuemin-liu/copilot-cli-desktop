@@ -9,6 +9,7 @@ import { LinuxAttachments } from './wsl-linux-attachments.js'
 import { attachmentDraft, AttachmentBatch, SessionAttachments, WindowsChoices, wslPromptActivity } from './wsl-attachments.js'
 import { SESSION_CLIS } from './session-cli.js'
 import type { WslClient } from './wsl-client.js'
+import { WslToolSelection } from './wsl-tool-settings.js'
 import type { WslRequest } from './wsl-protocol.js'
 import { PromptDraft } from './session-name-sync.js'
 
@@ -88,6 +89,14 @@ test('failed Linux transfer cleans partial copies and cannot traverse a link', {
     await batch.close()
     await assert.rejects(stat(attachmentDirectory(key)))
   }
+})
+
+test('an attachment channel uses and retains its owning session’s tool selection', () => {
+  const selection = new WslToolSelection(['/home/sam/nvm/bin'])
+  const batch = new AttachmentBatch(target, () => {}, selection)
+  assert.equal(selection.retireIfIdle(), false)
+  batch.close()
+  assert.equal(selection.retireIfIdle(), true)
 })
 
 function connection(owner: SessionAttachments, failure = '') {

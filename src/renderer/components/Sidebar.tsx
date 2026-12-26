@@ -441,14 +441,15 @@ export function Sidebar({
   const sessionButton = (tab: DesktopSessionTab, workspaceName?: string, compactIndex?: number): JSX.Element => {
     const { kind: statusClass, label: statusLabel, detail } = sessionStatus(tab)
     const secondary = detail ? `${formatActivityLabel(detail)} · ${formatElapsed(detail.since, now)}` : ''
-    const outdatedCli = !tab.wslDistro && !tab.cli && isCopilotVersionOutdated(tab.cliVersion, installedCliVersion)
-    // Another CLI's tab that runs a different version than a launch would now: updated, or moved to another release
-    // channel, since it started. Only a tab with a process; one not running starts the installed version anyway.
-    const installedOther = tab.cli ? installedOtherCliVersions[tab.cli] ?? null : null
-    const changedCli = !tab.wslDistro && tab.cli !== undefined && LIVE_STATUSES.has(tab.status) && isCliVersionChanged(tab.cliVersion, installedOther)
+    // WSL versions belong to the tab's live Linux connection. Never substitute a Windows lookup.
+    const installed = tab.wslDistro ? tab.wslCliCheck?.version ?? null
+      : tab.cli ? installedOtherCliVersions[tab.cli] ?? null : installedCliVersion
+    const live = tab.wslDistro ? tab.status === 'running' || tab.status === 'approval-needed' : LIVE_STATUSES.has(tab.status)
+    const outdatedCli = !tab.cli && (!tab.wslDistro || live) && isCopilotVersionOutdated(tab.cliVersion, installed)
+    const changedCli = !outdatedCli && (tab.cli !== undefined || !!tab.wslDistro) && live && isCliVersionChanged(tab.cliVersion, installed)
     const versionLabel = outdatedCli
-      ? `Old CLI ${tab.cliVersion ?? ''}; ${tab.remote ? 'close and reconnect' : 'restart this session'} to use ${installedCliVersion ?? 'the installed version'}`
-      : changedCli ? `${sessionCliLabel(tab.cli)} ${tab.cliVersion} runs here; restart this session to use ${installedOther}` : null
+      ? `Old CLI ${tab.cliVersion ?? ''}; ${tab.remote ? 'close and reconnect' : 'restart this session'} to use ${installed ?? 'the installed version'}`
+      : changedCli ? `${sessionCliLabel(tab.cli)} ${tab.cliVersion} runs here; restart this session to use ${installed}` : null
     // A WSL session's worktree is a Linux folder, kept apart from the worktree fields of a session on this computer.
     const worktree = tab.worktree ?? tab.wslWorktree
     const worktreeLabel = worktree ? (worktree.branch ?? worktree.name) : null

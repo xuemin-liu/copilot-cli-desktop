@@ -1,0 +1,151 @@
+import assert from 'node:assert/strict'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test, { type TestContext } from 'node:test'
+import { WslClient } from './wsl-client.js'
+import { WslCliVersions } from './wsl-cli-versions.js'
+import { linuxClis } from './wsl-linux-session.js'
+import { inspectLinuxTools, linuxCliVersion, resolveLinuxGit, verifyLinuxToolDirectories } from './wsl-linux-tools.js'
+import { wslLaunch } from './wsl-process.js'
+import { encodeFrame } from './wsl-protocol.js'
+import { WslToolSelection } from './wsl-tool-settings.js'
+import { checkWslToolReport } from './wsl-tools.js'
+
+const linux = { skip: process.platform !== 'linux' }
+const distro = { name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/' }
+
+async function fixture(t: TestContext) {
+  const home = await mkdtemp(join(tmpdir(), 'wsl-tool-path-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const local = join(home, '.local/bin')
+  const nvm = join(home, ".nvm/versions/node/Sam's $(false) v24/bin")
+  for (const dir of [local, nvm]) await mkdir(dir, { recursive: true })
+  const tool = (dir: string, name: string, body: string) =>
+    writeFile(join(dir, name), '#!/bin/sh\n' + body + '\n', { mode: 0o700 })
+  return { home, local, nvm, tool }
+}
+
+test('non-login worker, session and helper launches honor literal version-manager paths and reject missing entries', linux, async t => {
+  const { home, local, nvm, tool } = await fixture(t)
+  for (const file of ['.profile', '.bashrc', '.bash_profile']) await writeFile(join(home, file), 'echo PROFILE; exit 42\n')
+  await tool(local, 'node', 'echo old')
+  await symlink(process.execPath, join(nvm, 'node'))
+  await tool(nvm, 'copilot', 'node --version')
+  // WSL execs /bin/sh. Bash, when invoked as bash instead of sh, can source .bashrc on a socket-backed stdin.
+  const sh = join(home, 'sh')
+  await symlink('/bin/bash', sh)
+  for (const shell of ['/bin/sh', sh]) {
+    const command = (program: string, directories: string[]) =>
+      wslLaunch(distro, program, ['--version'], { directories }).args.slice(6)
+    const options = { env: { HOME: home, NODE_OPTIONS: '--invalid' }, timeout: 5000 }
+    const run = (program: string, directories: string[]) => execFileSync(shell, command(program, directories), options)
+    const output = Buffer.from(process.version + '\n')
+    assert.deepEqual(run('worker', [nvm]), Buffer.concat([encodeFrame({ event: 'node-found' }), output]))
+    assert.deepEqual(run('copilot', [nvm]), output)
+    assert.equal(run('node', [local, nvm]).toString(), 'old\n')
+    assert.equal(run('node', []).toString(), 'old\n')
+    const broken = spawnSync(shell, command('worker', [nvm, join(home, 'missing')]), options)
+    assert.equal(broken.status, 1)
+    assert.deepEqual(broken.stdout, encodeFrame({ event: 'invalid-directory', index: 1 }))
+  }
+  await verifyLinuxToolDirectories([nvm])
+  await rm(nvm, { recursive: true })
+  await assert.rejects(verifyLinuxToolDirectories([nvm]), /missing.*reset/)
+  await symlink('/', nvm)
+  await assert.rejects(verifyLinuxToolDirectories([nvm]), /missing.*reset/)
+})
+
+test('a bundled worker sees a live upgrade and cannot fall back to the old CLI when the selected directory disappears', linux, async t => {
+  const { home, nvm, local, tool } = await fixture(t)
+  await symlink(process.execPath, join(nvm, 'node'))
+  await tool(nvm, 'codex', 'echo 0.2.0')
+  await tool(local, 'codex', 'echo 0.1.0')
+  class LinuxClient extends WslClient {
+    protected override async prepareWorker() {
+      const bundle = await readFile(new URL('./wsl-worker.bundle.mjs', import.meta.url))
+      const { args } = this.workerLaunch(bundle.length)
+      return { bundle, spawnWorker: () => spawn('/bin/sh', args.slice(6), { cwd: '/', env: { HOME: home } }) }
+    }
+  }
+  const client = new LinuxClient('0123456789abcdef', distro, { toolSelection: new WslToolSelection([nvm]) })
+  t.after(() => client.close())
+  await client.open()
+  const versions = new WslCliVersions(() => {})
+  versions.attach('tab', client, 'codex', '0.2.0')
+  const installed = () => versions.view('tab', distro, 'codex')?.version
+  await versions.recheck('tab')
+  assert.equal(installed(), '0.2.0')
+  await tool(nvm, 'codex', 'echo 0.3.0')
+  await versions.recheck('tab')
+  assert.equal(installed(), '0.3.0')
+  await rm(nvm, { recursive: true })
+  await versions.recheck('tab')
+  assert.equal(installed(), null)
+  await assert.rejects(client.call({ op: 'clis' }), /missing.*reset/)
+  client.close()
+  assert.equal(installed(), undefined)
+})
+
+test('active Linux diagnostics match launch resolution, report missing flags and detect an in-place upgrade', linux, async t => {
+  const { home, nvm, local, tool } = await fixture(t)
+  const saved = process.env
+  process.env = { HOME: home, PATH: nvm + ':' + local }
+  t.after(() => { process.env = saved })
+  const cli = (version: string) => [
+    '[ "$PWD" = / ] || exit 1',
+    'case "$1" in',
+    '  --version) echo ' + version + ' ;;',
+    '  --help) echo "--session-id --name --no-alt-screen --no-daemon" ;;',
+    '  *) exit 1 ;;',
+    'esac',
+  ].join('\n')
+  await tool(local, 'codex', 'echo 0.1.0')
+  await tool(nvm, 'codex', cli('0.2.0'))
+  await tool(nvm, 'copilot', 'echo arbitrary-output >&2; exit 1')
+  await tool(local, 'gh', '[ "$1" = copilot ] && [ "$2" = -- ] || exit 1\nshift 2\n' + cli('1.2.3'))
+  await tool(nvm, 'git', 'echo git version 2.28.1')
+  await tool(local, 'git', 'echo git version 2.40.2')
+  await tool(nvm, 'windows.exe', 'echo 1.0.0')
+  await symlink(join(nvm, 'windows.exe'), join(nvm, 'agy'))
+  const report = checkWslToolReport(await inspectLinuxTools(true))
+  const [node, git, copilot, claude, codex, agy] = report
+  assert.equal(node?.path, process.execPath)
+  assert.equal(node?.version, process.versions.node)
+  assert.equal(git?.path, join(nvm, 'git'))
+  assert.equal(git?.version, '2.28.1')
+  assert.match(git!.notes.join(' '), /2\.30/)
+  assert.equal(copilot?.path, join(local, 'gh'))
+  assert.equal(copilot?.version, '1.2.3')
+  assert.match(copilot!.notes.join(' '), /gh copilot.*Skipped.*--available-tools/)
+  assert.equal(claude?.path, null)
+  assert.match(claude!.notes[0]!, /Not found/)
+  assert.equal(codex?.path, join(nvm, 'codex'))
+  assert.equal(codex?.version, '0.2.0')
+  assert.match(codex!.notes.join(' '), /--config/)
+  assert.match(agy!.notes.join(' '), /native executable/)
+  assert.doesNotMatch(JSON.stringify(report), /arbitrary-output/)
+  assert.equal(await linuxCliVersion('copilot'), '1.2.3')
+  await tool(nvm, 'codex', cli('0.3.0'))
+  assert.equal(await linuxCliVersion('codex'), '0.3.0')
+  assert.equal(codex?.version, '0.2.0')
+  await tool(nvm, 'codex', 'echo codex 0.3.0')
+  assert.equal((await linuxClis()).find(c => c.cli === 'codex')?.version, '0.3.0')
+  await tool(nvm, 'codex', 'echo arbitrary-output')
+  assert.equal((await linuxClis()).find(c => c.cli === 'codex')?.version, 'unknown')
+  assert.equal(await linuxCliVersion('codex'), null)
+  assert.doesNotMatch(JSON.stringify(await inspectLinuxTools(true)), /arbitrary-output/)
+  await tool(nvm, 'git', 'echo arbitrary-output; exit 1')
+  assert.equal(await resolveLinuxGit(true), null)
+  const failed = (await inspectLinuxTools(true))[1]!
+  assert.equal(failed.path, join(nvm, 'git'))
+  assert.match(failed.notes.join(' '), /Could not verify/)
+  const system = await resolveLinuxGit(false)
+  if (system) {
+    assert.match(system.path, /^\/usr\/(local\/)?bin\/git$/)
+    const fallback = (await inspectLinuxTools(false))[1]!
+    assert.equal(fallback.path, system.path)
+    assert.match(fallback.notes.join(' '), /skipped.*\/git/)
+  }
+})

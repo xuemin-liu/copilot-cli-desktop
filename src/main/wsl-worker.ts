@@ -21,9 +21,11 @@ import { discoverRepos } from './git-discovery.js'
 import { registerGitIpc } from './git-ipc.js'
 import { GitService, type GitServiceOptions } from './git-service.js'
 import type { GitOperationResult } from './git-types.js'
-import { GitRunner, resolveGitExecutable } from './git-runner.js'
+import { GitRunner } from './git-runner.js'
+import { inspectLinuxTools, linuxCliVersion, resolveLinuxGit, verifyLinuxToolDirectories } from './wsl-linux-tools.js'
+import { wslToolDirectories } from './wsl-tools.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
-import { linuxClis, LinuxDiscoveries, linuxSession, linuxSessionTitle, nativeProgram, resolveCli } from './wsl-linux-session.js'
+import { linuxClis, LinuxDiscoveries, linuxSession, linuxSessionTitle, resolveCli } from './wsl-linux-session.js'
 import { LinuxAttachments } from './wsl-linux-attachments.js'
 import { createContinuation, verifyContinuation } from './switch-destination.js'
 import { linuxLaunchPid, switchHistory } from './switch-history.js'
@@ -43,6 +45,8 @@ import { encodeFrame, FrameReader, MAX_WSL_SESSION_WORKTREES, validSessionWorktr
 
 const profileId = process.argv[2]!
 const root = process.argv[3]!
+const directories = wslToolDirectories((process.env.PATH ?? '').split(':').slice(0, Number(process.argv[4] ?? 0)))
+const configuredPath = directories.length > 0
 const picker = profileId === 'picker'
 const migration = profileId === 'migration'
 const isRelay = profileId === 'meeting' || profileId === 'tools'
@@ -107,7 +111,8 @@ const trustStore: GitServiceOptions['trustStore'] = {
 
 let hooks: string | undefined
 async function gitRuntime() {
-  const executable = await resolveGitExecutable({ findExecutable: nativeProgram })
+  if (configuredPath) await verifyLinuxToolDirectories(directories)
+  const executable = await resolveLinuxGit(configuredPath)
   if (!executable) return null
   hooks ??= await mkdtemp(join(tmpdir(), 'copilot-desktop-hooks-'))
   return { executable, runner: new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: hooks }) }
@@ -310,6 +315,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     return request.op === 'meeting' ? dir : { dir, ...(helper.codexNode ? { node: helper.codexNode } : {}) }
   }
   if (picker && request.op === 'browse') return browse(request.path)
+  if (picker && request.op === 'inspect-tools') return inspectLinuxTools(configuredPath)
   if (picker || request.op === 'browse') throw new Error('The WSL folder picker cannot access project tools.')
   if (request.op === 'pause') return git.setPaused(request.paused)
   if (request.op === 'session-worktrees') {
@@ -368,6 +374,10 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     return invoke()
   }
   await verifyRoot()
+  if (configuredPath && (request.op === 'launch' || request.op === 'cli-version' || request.op === 'clis'
+    || request.op === 'rule-preflight' || request.op === 'quota' || request.op === 'tier-catalog')) {
+    await verifyLinuxToolDirectories(directories)
+  }
   switch (request.op) {
     case 'session-title': {
       const title = await linuxSessionTitle(root, request.source).catch(() => { throw new Error('Could not verify Linux session history.') })
@@ -378,6 +388,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     case 'switch-create':
       return linuxSwitch(request).catch(() => { throw new Error('Could not verify the Linux conversation. Check the session and its history before retrying.') })
     case 'clis': return linuxClis()
+    case 'cli-version': return linuxCliVersion(request.cli)
     case 'tier-catalog': return linuxCatalog(request.cli)
     case 'workflow-observe': return observeConversation(root,request.sessionId,request.launch).catch(()=>null)
     case 'workflow-checkout': {

@@ -44,6 +44,8 @@ async function probeGitVersion(path: string, env: NodeJS.ProcessEnv): Promise<Gi
 
 export interface ResolveGitOptions {
   env?: NodeJS.ProcessEnv
+  /** WSL supplies only native Linux fallbacks, or none when the person chose a search path. */
+  posixFallbacks?: readonly string[]
   findExecutable?: (command: string, env: NodeJS.ProcessEnv) => Promise<string | null>
   probeVersion?: (path: string, env: NodeJS.ProcessEnv) => Promise<GitVersion | null>
   platform?: NodeJS.Platform
@@ -86,7 +88,8 @@ async function resolvePosixGit(env: NodeJS.ProcessEnv, platform: NodeJS.Platform
   probe: (path: string, env: NodeJS.ProcessEnv) => Promise<GitVersion | null>): Promise<GitExecutable | null> {
   const find = options.findExecutable ?? findPosixExecutable
   const located = await find('git', env).catch(() => null)
-  const candidates = [located, ...(platform === 'darwin' ? ['/opt/homebrew/bin/git'] : []), '/usr/local/bin/git', '/usr/bin/git']
+  const candidates = [located, ...(options.posixFallbacks ?? (platform === 'darwin'
+    ? ['/opt/homebrew/bin/git', '/usr/local/bin/git', '/usr/bin/git'] : ['/usr/local/bin/git', '/usr/bin/git']))]
   let developerTools: boolean | null = null
   for (const candidate of new Set(candidates)) {
     if (!candidate || !posix.isAbsolute(candidate)) continue

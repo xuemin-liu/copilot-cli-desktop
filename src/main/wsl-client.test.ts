@@ -14,6 +14,7 @@ import { WslClient, WslReadTimeout, type WslRelayEndpoint, type WslGitHost } fro
 import { wslLaunch } from './wsl-process.js'
 import { encodeFrame, FrameReader, WSL_WORKTREE_PARTIAL, type WslRequest, type WslSession } from './wsl-protocol.js'
 import { WslTelemetry } from './wsl-telemetry.js'
+import { WslToolSelection } from './wsl-tool-settings.js'
 
 const target = { name: 'Rocky10', guid: '11111111-2222-3333-4444-555555555555', root: '/' }
 const bundle = Buffer.from('workspace helper')
@@ -39,18 +40,19 @@ test('only the worker launch writes a binary lookup signal before Node output', 
 })
 
 // Exercise WslClient's actual framing, pipe handling, request timers and teardown on every CI OS.
-function createFixture(profile: string, meeting?: WslRelayEndpoint, discard?: WslGitHost) {
+function createFixture(profile: string, meeting?: WslRelayEndpoint, discard?: WslGitHost, toolSelection = new WslToolSelection([])) {
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
     exitCode: null as number | null, kill() { child.exitCode = 1 },
   })
   let disconnects = 0
   class Fixture extends WslClient {
+    launchArgs() { return this.workerLaunch(bundle.length).args }
     protected override async prepareWorker() {
       return { bundle, spawnWorker: () => child as unknown as ChildProcessWithoutNullStreams }
     }
   }
-  const client = new Fixture(profile, target, { ...(discard ? { gitHost: discard } : {}), ...(meeting ? { relay: meeting } : {}), disconnected: () => { disconnects++ } })
+  const client = new Fixture(profile, target, { toolSelection, ...(discard ? { gitHost: discard } : {}), ...(meeting ? { relay: meeting } : {}), disconnected: () => { disconnects++ } })
   function exit(code: number) {
     child.exitCode = code
     child.emit('exit', code)
@@ -68,6 +70,24 @@ async function start(profile = 'picker', meeting?: WslRelayEndpoint, discard?: W
   await Promise.resolve() // prepareWorker resolves before any child events.
   return { ...fixture, result }
 }
+
+test('worker launches pin literal paths across helpers and identify a broken entry before Node starts', async () => {
+  const paths = ['/opt/v 24/bin', '/nvm/bin']
+  const selection = new WslToolSelection(paths)
+  for (const profile of ['picker', 'tools', 'meeting', 'attachments', 'migration', 'reviewer', '0123456789abcdef']) {
+    const { client, child } = createFixture(profile, undefined, undefined, selection)
+    const args = client.launchArgs()
+    assert.deepEqual(args.slice(10, 14), ['worker-dir', paths[0], 'worker-dir', paths[1]])
+    assert.deepEqual(args.slice(-3), [profile, '/', '2'])
+    const opening = client.open()
+    await Promise.resolve()
+    child.stdout.write(encodeFrame({ event: 'invalid-directory', index: 1 }))
+    await assert.rejects(opening, /\/nvm\/bin.*reset/)
+    assert.equal(client.closed, true)
+    assert.equal(child.stdin.read(), null)
+  }
+  assert.ok(selection.retireIfIdle())
+})
 
 test('attachment channel outlives workspace idle expiry and ends its worker on close', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
@@ -106,23 +126,32 @@ test('telemetry never starts a worker and timed out reads preserve shared sessio
   t.after(() => client.close())
   await assert.rejects(client.call({ op: 'usage', cursor: null }))
   await assert.rejects(client.call({ op: 'quota', cli: 'codex' }))
+  const versionCheck = { op: 'cli-version', cli: 'codex' } as const
+  await assert.rejects(client.call(versionCheck))
   assert.equal(client.started, false)
   const opening = client.open()
   await Promise.resolve()
   child.stdout.write(Buffer.concat([compatible, ready]))
   await opening
+  await assert.rejects(client.call(versionCheck))
   const one = client.retainSession(() => {})
   const two = client.retainSession(() => {})
   const pending = client.call({ op: 'usage', cursor: null })
+  const checking = client.call(versionCheck)
   await Promise.resolve()
   t.mock.timers.tick(3100)
   await assert.rejects(pending, WslReadTimeout)
   one()
   t.mock.timers.tick(31_000)
+  await assert.rejects(checking, WslReadTimeout)
   assert.equal(client.closed, false)
+  const late = client.call(versionCheck)
   two()
+  await assert.rejects(late)
+  await assert.rejects(client.call(versionCheck))
   t.mock.timers.tick(31_000)
   assert.equal(client.closed, true)
+  await assert.rejects(client.call(versionCheck))
 })
 
 test('WSL discard binds activity and one escaped confirmation to the current request and window', async t => {
@@ -225,6 +254,7 @@ test('missing, old and unusable Linux Node diagnostics survive a broken pipe and
   for (const [frame, expected] of [
     [encodeFrame({ event: 'node-missing' }), /could not find Linux Node.js/],
     [Buffer.concat([found, version('22.18.0')]), /Node.js 22\.18\.0/],
+    [Buffer.concat([found, encodeFrame({ event: 'node', version: '18.1.2', path: '/home/u/nvm/bin/node' })]), /18\.1\.2 in Rocky10 at \/home\/u\/nvm\/bin\/node/],
     [found, /could not run it.*exit code 9/],
     [Buffer.concat([found, version('24.0.0\nSECRET')]), /could not run it/],
   ] as const) {
@@ -604,6 +634,9 @@ test('timed-out reads count against the busy limit, and one more past the expire
   t.mock.timers.tick(90_000)
   for (const error of await Promise.all(first)) assert.ok(error instanceof WslReadTimeout)
   assert.equal(client.closed, false)
+  const release = client.retainSession(() => {})
+  await assert.rejects(client.call({ op: 'cli-version', cli: 'copilot' }), /disconnected/)
+  release()
   const second = Array.from({ length: 64 }, () => client.call({ op: 'clis' }).catch((error: Error) => error))
   await flush()
   await assert.rejects(client.call({ op: 'clis' }), /WSL is busy/)

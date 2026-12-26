@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import { realpath, stat, statfs } from 'node:fs/promises'
 import { join } from 'node:path'
-import { resolveCopilotBinary } from './resolve-copilot.js'
+import { defaultExecFile, resolveCopilotBinary } from './resolve-copilot.js'
 import { discoverCopilotCapabilities } from './copilot-command.js'
 import { agentCliHelp, claudeProjectTrusted, antigravityConversationInFolder, antigravityDataRoot, AntigravitySessionDiscovery,
   buildAgentCliArgs, claudeSessionCwd, codexSessionCwd, codexSessionsRoot, CodexSessionDiscovery, resolveAgentCli,
@@ -22,6 +22,7 @@ import { isWorkflowCliVersion } from './workflow-capabilities.js'
 import { resolveProjectWorktree } from './git-discovery.js'
 import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
 import { validSnapshot, type DiscoveryStart, type LinuxCommand, type WslRequest, type WslSession } from './wsl-protocol.js'
+import { wslToolVersion } from './wsl-tools.js'
 
 /** The bootstrap supplies only Linux bin directories. Also refuse symlinks back to Windows interop shims. */
 export async function nativeProgram(name: string, env: NodeJS.ProcessEnv): Promise<string | null> {
@@ -32,17 +33,18 @@ export async function nativeProgram(name: string, env: NodeJS.ProcessEnv): Promi
   return candidate
 }
 
-export function resolveCli(cli: SessionCli, env = process.env) {
-  return cli === 'copilot' ? resolveCopilotBinary(env, undefined, 'linux', undefined, undefined, nativeProgram)
-    : resolveAgentCli(cli, { env, findExecutable: nativeProgram })
+export function resolveCli(cli: SessionCli, env = process.env, execFile = defaultExecFile) {
+  return cli === 'copilot' ? resolveCopilotBinary(env, execFile, 'linux', undefined, undefined, nativeProgram)
+    : resolveAgentCli(cli, { env, execFile, findExecutable: nativeProgram })
 }
 
 export function linuxClis(): Promise<SessionCliChoice[]> {
   return Promise.all(SESSION_CLIS.map(async cli => {
     const label = sessionCliLabel(cli)
     const found = await resolveCli(cli).catch(() => null)
-    const version = found?.version ?? null
-    return { cli, label, version, error: version ? null : 'Install Linux ' + label + ' in this distribution (~/.local/bin, /usr/local/bin or /usr/bin).' }
+    // A usable CLI can print a nonstandard banner. Keep it selectable without forwarding the banner.
+    const version = found?.version ? wslToolVersion(found.version) ?? 'unknown' : null
+    return { cli, label, version, error: version ? null : 'Check Linux ' + label + ' in Add workspace → WSL → Linux tools for this distribution.' }
   }))
 }
 
