@@ -10,6 +10,8 @@ import { TaskWarnings } from './task-warnings.js'
 import { KEEP_GOING_MARKER, KeepGoingLoop, PERSON_STOPS, desktopNonceLine, keepGoingView, markerInFinal, newNonce, nudgeText, type KeepGoingStop, type KeepGoingView } from './keep-going.js'
 import { SCHEDULE_LATE_MS, ScheduleRejected, WorkflowSchedules, parseScheduleScope, recoverOccurrence, scheduleScope, scheduleTick, scheduleViews, scheduledText, type ScheduleView } from './workflow-schedules.js'
 import { randomBytes, randomUUID, createHash } from 'node:crypto'
+import { stripVTControlCharacters } from 'node:util'
+import { classifyScreen } from './terminal-activity.js'
 import { GithubPollBudget, WorkflowFollowups, type FollowupGrant } from './workflow-followups.js'
 import { PrLoopPosts, PrPostRejected } from './pr-loop-posts.js'
 import { prLoopRequest, prQueueRequest } from './pr-loop-request.js'
@@ -6992,6 +6994,17 @@ async function readSessionName(tabId: string): Promise<void> {
   }
 }
 
+/** A narrow prompt omits the sidebar shortcut. Classify only the fresh
+ * redraw after the selection, excluding old menu hints in the backlog. */
+function promptAfterSelection(draft: PromptDraft): boolean {
+  const output = draft.sessionSelectionOutput
+  if (!output) return false
+  const rows = stripVTControlCharacters(output).split(/\r?\n/)
+  const prompt = rows.findLastIndex(row => /^❯(?:\s|$)/.test(row.trimStart()))
+  if (dialogOnScreen(rows.slice(Math.max(0, prompt)).join('\n'))) return false
+  return output.includes('open sidebar') || classifyScreen('copilot', rows) === 'idle'
+}
+
 /** A retry or close can be much later than the click. Verify the original
  * recipient afresh, then recheck the queue and prompt after the async probe. */
 async function sendSessionRename(tabId: string, closing = false): Promise<boolean> {
@@ -6999,8 +7012,7 @@ async function sendSessionRename(tabId: string, closing = false): Promise<boolea
   if (generated) {
     const { session, sessionId } = generated
     const draft = promptDrafts.get(tabId)
-    const panelBlocksRename = () => draft?.sessionPanelOpen && (!draft.promptAfterSelection
-      || !draft.quiet() || dialogOnScreen(session.recentOutputText))
+    const panelBlocksRename = () => draft?.sessionPanelOpen && (!draft.quiet() || !promptAfterSelection(draft))
     if (!draft || panelBlocksRename() || !sameSessionRecipient(tabId, session, sessionId)
       || (!closing && (!draft.empty || !draft.quiet() || inputTransitionPending(tabId)))) return false
     const ready = await session.prepareMeetingDelivery(sessionId)
@@ -7029,7 +7041,8 @@ function typeSessionRename(tabId: string, closing: boolean, generated: Generated
   const valid = () => !generated || (generatedRenames.get(tabId) === generated
     && session.sessionBindingReady && promptDrafts.get(tabId) === draft)
   // Idle by its event log, or (before any turn) showing the prompt's footer.
-  const ready = session.activity === 'idle' || (session.activity === null && session.recentOutputText.includes('open sidebar'))
+  const ready = session.activity === 'idle' || (session.activity === null
+    && (session.recentOutputText.includes('open sidebar') || (generated && promptAfterSelection(draft))))
   if (!ready || (!closing && (!draft.empty || !draft.quiet() || sessionDialogMayBeOpen(tabId)))) return false
   // Ctrl+C on the resume picker would leave it, not clear a prompt.
   if (closing && draft.beforeFirstEnter) return false
@@ -13494,6 +13507,15 @@ function publishSessionNames(changed: boolean): void {
 async function flushSessionName(tabId: string): Promise<void> {
   const held = heldInput.get(tabId)
   if (held) await renameInPrompt.get(held)?.entered
+  // The normal poll waits for quiet after a selection. Closing gets just
+  // the remaining time, then checks the saved name and recipient afresh.
+  const generated = generatedRenames.get(tabId)
+  const draft = promptDrafts.get(tabId)
+  if (generated && draft?.sessionSelectionOutput !== undefined) {
+    const wait = draft.remainingQuietMs
+    if (wait) await new Promise(resolve => setTimeout(resolve, wait))
+    if (generatedRenames.get(tabId) !== generated || promptDrafts.get(tabId) !== draft) return
+  }
   await readSessionName(tabId)
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
   if (!tab || sessionNameAction(tab).kind !== 'rename' || !await sendSessionRename(tabId, true)) return

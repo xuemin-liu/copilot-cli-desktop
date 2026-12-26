@@ -7528,32 +7528,52 @@ for (const scenario of ['return to baseline', 'first metadata update', 'outside 
   }))
 }
 
-test('history rename syncs after selecting the current session with Enter and closing', async () => fixture(async (h, directory) => {
-  const { profile } = configure(h, directory)
-  profile.defaultResumeMode = 'new'
-  h.createTestWindow()
-  const tab = (await h.createMain()).tabs[0]!
-  const spawn = h.spawns[0]!
-  await writeSessionName(directory, tab.lastSessionId!, 'Alpha')
-  await h.refreshNames()
-  const footer = '> \r\n <- open sidebar | / commands\r\n'
-  spawn.emitData(footer)
-  h.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Repair login' }))
-  const keys = ['/session', '\r', '\r']
-  for (const key of keys) await h.request('desktop:write-tab', tab.id, key)
-  await pause(2_200)
-  assert.equal(await h.request('desktop:rename-from-history', tab.id), null)
-  await h.refreshNames()
-  // The old footer is insufficient. Wait for the prompt to return after Enter.
-  await pause(350)
-  assert.deepEqual(spawn.written, keys)
-  spawn.emitData(footer)
-  await h.refreshNames()
-  await waitFor(() => spawn.written, writes => writes.length >= keys.length + 2, 'rename after selection', 3_000)
-  await writeSessionName(directory, tab.lastSessionId!, 'Repair login')
-  await h.request('desktop:close-tab', tab.id)
-  assert.deepEqual(spawn.written, [...keys, '/rename Repair login', '\r'])
-}))
+for (const scenario of ['wide', 'filtered', 'narrow', 'another command', 'immediate close']) {
+  test('history rename syncs after selecting the current session with Enter, ' + scenario, async () => fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    profile.defaultResumeMode = 'new'
+    h.createTestWindow()
+    const tab = (await h.createMain()).tabs[0]!
+    const spawn = h.spawns[0]!
+    await writeSessionName(directory, tab.lastSessionId!, 'Alpha')
+    await h.refreshNames()
+    const footer = '> \r\n <- open sidebar | / commands\r\n'
+    spawn.emitData(footer)
+    h.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Repair login' }))
+    const keys = ['/session', '\r', ...(scenario === 'filtered' ? ['Al'] : []), '\r']
+    const write = (key: string) => h.request('desktop:write-tab', tab.id, key)
+    await write(keys[0]!)
+    await write(keys[1]!)
+    spawn.emitData('↑/↓ to navigate · Enter to select · Esc to cancel\r\n')
+    for (const key of keys.slice(2)) await write(key)
+    const immediate = scenario === 'immediate close'
+    if (scenario === 'wide') await pause(2_200)
+    else if (scenario === 'narrow') {
+      spawn.emitData('────────\r\n❯ \r\n────────\r\nInteractive · Manual Approval · / commands\r\n')
+    } else spawn.emitData(footer)
+    if (scenario === 'another command') {
+      keys.push('/context', '\r')
+      await write('/context')
+      await write('\r')
+      spawn.emitData(footer)
+    }
+    if (!immediate && scenario !== 'wide') await pause(2_200)
+    assert.equal(await h.request('desktop:rename-from-history', tab.id), null)
+    if (scenario === 'wide') {
+      // The old footer is insufficient. Wait for the prompt to return after Enter.
+      await h.refreshNames()
+      await pause(350)
+      assert.deepEqual(spawn.written, keys)
+      spawn.emitData(footer)
+    }
+    await h.refreshNames()
+    const closing = immediate ? h.request('desktop:close-tab', tab.id) : undefined
+    await waitFor(() => spawn.written, writes => writes.length >= keys.length + 2, 'rename after selection', 5_000)
+    await writeSessionName(directory, tab.lastSessionId!, 'Repair login')
+    await (closing ?? h.request('desktop:close-tab', tab.id))
+    assert.deepEqual(spawn.written, [...keys, '/rename Repair login', '\r'])
+  }))
+}
 
 for (const panel of ['/session', '/resume']) {
   test('history rename pauses for ' + panel + ' then resumes after dismissal', async () => fixture(async (h, directory) => {

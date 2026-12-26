@@ -143,16 +143,14 @@ export class PromptDraft {
       && Date.now() - this.lastSubmitAt >= 2_000
   }
   private sessionPanel = false
-  // Enter on the current conversation returns to the prompt without a
-  // binding change. Require a fresh footer, which can span PTY chunks.
+  // A selection, including a typed filter, can return to the same chat
+  // without a binding change. Ignore picker hints from before that Enter.
   private selectionOutput: string | undefined
-  get promptAfterSelection(): boolean { return this.selectionOutput === 'open sidebar' }
+  get sessionSelectionOutput(): string | undefined { return this.sessionPanelOpen ? this.selectionOutput : undefined }
   noteSessionPanelOutput(chunk: string): void {
-    if (!this.sessionPanelOpen || this.selectionOutput === undefined || this.promptAfterSelection) return
-    const output = this.selectionOutput + chunk
-    const footer = 'open sidebar'
-    this.selectionOutput = output.includes(footer) ? footer : output.slice(1 - footer.length)
+    if (this.sessionSelectionOutput !== undefined) this.selectionOutput = (this.selectionOutput + chunk).slice(-4096)
   }
+  get remainingQuietMs(): number { return Math.min(2_000, Math.max(0, this.lastInputAt + 2_000 - Date.now())) }
   get sessionPanelOpen(): boolean { return this.sessionPanel && this.panelOpen }
   private pickerShowing: boolean
   private commandSubmitted = false
@@ -268,7 +266,7 @@ export class PromptDraft {
       const mayHaveRecalled = this.mayHaveRecalled
       // Keys that only move the caret leave the text unknown, but not an empty box: an Enter there sends nothing.
       const sentNothing = this.content === 'empty' && !prefix && !mayHaveRecalled
-      this.selectionOutput = this.sessionPanelOpen && last === '\r' && sentNothing ? '' : undefined
+      if (this.sessionPanelOpen && last === '\r') this.selectionOutput ??= ''
       this.content = 'empty'
       this.typedChars = 0
       // Keys typed with the Enter in one chunk must not leave the next prompt untracked.
@@ -302,6 +300,7 @@ export class PromptDraft {
         }
       }
       if (last === '\r' && mayBeCommand && (sentText === null || /^\/(?:resume|continue|sessions?|history)\b/i.test(sentText))) {
+        this.selectionOutput = undefined
         // Unknown text (e.g. a history recall) must never downgrade a known switch.
         if (sentText !== null) {
           this.sessionPanel = !/\s/.test(sentText)
@@ -423,7 +422,7 @@ export class PromptDraft {
   get panelMayBeOpen(): boolean { return this.panelOpen }
 
   /** The person confirmed the CLI's prompt is showing, so no panel is open. */
-  promptConfirmed(): void { this.panelOpen = false; this.sessionPanel = false }
+  promptConfirmed(): void { this.panelOpen = false; this.sessionPanel = false; this.selectionOutput = undefined }
 
   /** The desktop typed that command itself, and it is known to open no dialog. */
   commandOpensNoDialog(): void { this.clearCommand() }
