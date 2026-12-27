@@ -1629,6 +1629,8 @@ button:disabled {
 .session-pane-header:has(> .session-fork) { flex-wrap: wrap; flex-shrink: 0; justify-content: flex-end; }
 .session-pane-header:has(> .session-fork) .session-pane-title { flex-basis: 8rem; }
 .session-pane-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-browser-actions { display: inline-flex; align-items: center; flex: none; gap: inherit; }
+.session-browser-actions:empty { display: none; }
 .session-pane-header button { padding: 4px 8px; font-size: 12px; }
 .session-pane-header .icon-button { flex: 0 0 28px; padding: 0; font-size: 17px; }
 .icon-button { display: inline-flex; align-items: center; justify-content: center; }

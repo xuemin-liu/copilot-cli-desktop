@@ -180,7 +180,6 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
               {tab.wslDistro && visible && (tab.remote || toolbarObscured || poppedOutTabIds.includes(tab.id)
                 ? <span className="side-chat-badge">{tab.remote && 'Remote via '}WSL · {tab.wslDistro}</span>
                 : <WslSessionInfo tab={tab} distro={tab.wslDistro} tools={tab.wslSessionTools} chat={tab.wslChat} cli={tab.cli ?? 'copilot'} allowAll={tab.otherCliConfig?.approval === 'allow-all'} shellOnly={tab.terminalShellOnly === true} />)}
-              {tab.id === main?.id && chatControl}
               {tab.wslDistro && !tab.remote && visible && !poppedOutTabIds.includes(tab.id) && <AttachFiles tab={tab} />}
               {!poppedOutTabIds.includes(tab.id) && <CodexTerminalControl tab={tab}
                 onError={message => setTerminalError(message ? { id: tab.id, message } : null)} />}
@@ -189,8 +188,16 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
                 <button type="button" className="icon-button session-git-toggle" aria-pressed={gitOpen} aria-label={gitOpen ? 'Hide Git panel' : 'Show Git panel'}
                   title="Git (Ctrl+Shift+G)" onClick={onToggleGit}><GitBranchIcon /></button>
               )}
-              {onOpenBrowser && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button session-browser-toggle" aria-expanded={browserOpenId === tab.id} aria-label="Open browser"
-                title="Browser" onClick={() => onOpenBrowser(tab.id)}><BrowserIcon /></button>}
+              <span className="session-browser-actions">
+                {onOpenBrowser && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button session-browser-toggle" aria-expanded={browserOpenId === tab.id} aria-label="Open browser"
+                  title="Browser" onClick={() => onOpenBrowser(tab.id)}><BrowserIcon /></button>}
+                {tab.id === main?.id && chatControl}
+                {!tab.remote && !tab.tempReviewer && !tab.reviewer && (
+                  <button type="button" className="icon-button session-restart" disabled={busy} onClick={() => onRestart(tab.id)}
+                    aria-label={`Restart ${tab.title}`}
+                    title="Restart this session, keeping the same conversation, its model and its saved permissions">↻</button>
+                )}
+              </span>
               {showDesktop && (
                 <DesktopControlToggle view={desktopControl[tab.id]} open={desktopPanels.has(tab.id)} onToggle={() => toggleDesktopPanel(tab.id)} />
               )}
@@ -225,11 +232,6 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
                     : side ? 'Close the existing side chat before forking again'
                       : 'Copy saved conversation history into an independent right-hand pane'}
                   onClick={() => onFork(tab)}><SideChatIcon /></button>
-              )}
-              {!tab.remote && !tab.tempReviewer && !tab.reviewer && (
-                <button type="button" className="icon-button session-restart" disabled={busy} onClick={() => onRestart(tab.id)}
-                  aria-label={`Restart ${tab.title}`}
-                  title="Restart this session, keeping the same conversation, its model and its saved permissions">↻</button>
               )}
               <button type="button" className="icon-button session-close"
                 data-close-session-id={tab.id}

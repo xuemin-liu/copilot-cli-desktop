@@ -584,12 +584,16 @@ if (!process.versions.electron) {
         assert.equal(await ui(`(() => {
           const pane = document.querySelector('.session-pane-visible');
           const bounds = pane.getBoundingClientRect();
-          return ['.terminal-pull-action', '.session-fork', '.session-restart', '.session-close'].every(selector => {
+          const [browser, chat, restart] = ['.session-browser-toggle', '.session-chat-toggle', '.session-restart']
+            .map(selector => pane.querySelector(selector).getBoundingClientRect());
+          if (browser.right > chat.left || chat.right > restart.left || browser.top !== restart.top
+            || chat.bottom <= browser.top || chat.top >= browser.bottom) return false;
+          return ['.terminal-pull-action', '.session-fork', '.session-browser-toggle', '.session-chat-toggle', '.session-restart', '.session-close'].every(selector => {
             const button = pane.querySelector(selector);
             const rect = button.getBoundingClientRect();
             return rect.left >= bounds.left && rect.right <= bounds.right && button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
           });
-        })()`), true, 'preview, fork, restart and close remain reachable in a 480px docked session: ' + tab.title)
+        })()`), true, 'Browser, Chat and Restart stay together and controls remain reachable in a 480px docked session: ' + tab.title)
       }
 
       // The preview control moves with focus. A wrapped header must not resize the other pane's terminal.

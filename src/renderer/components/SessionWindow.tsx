@@ -60,13 +60,15 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
       {tab.wslDistro && !tab.remote && <AttachFiles tab={tab} />}
       {gitControl}
       <span className="terminal-pull-action-slot" id={terminalPullActionSlot(tab.id)} />
-      {(!multipleDocuments || (!tab.remote && !tab.sideChat)) && <button type="button" className="icon-button"
-        aria-label="Show browser" title="Bring this session's browser page forward"
-        onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setToolError(String(error))) }}><BrowserIcon /></button>}
-      {!tab.remote && <button type="button" className="icon-button session-restart" aria-label={`Restart ${tab.title}`} title="Restart session"
-        disabled={tab.status === 'starting' || tab.status === 'stopping'} onClick={onRestart}>↻</button>}
+      <span className="session-browser-actions">
+        {(!multipleDocuments || (!tab.remote && !tab.sideChat)) && <button type="button" className="icon-button"
+          aria-label="Show browser" title="Bring this session's browser page forward"
+          onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setToolError(String(error))) }}><BrowserIcon /></button>}
+        {chatControl}
+        {!tab.remote && <button type="button" className="icon-button session-restart" aria-label={`Restart ${tab.title}`} title="Restart session"
+          disabled={tab.status === 'starting' || tab.status === 'stopping'} onClick={onRestart}>↻</button>}
+      </span>
       {bundledSkillsPickerShown(tab) && <BundledSkillsMenu tab={tab} onManage={onManageSkillPacks} />}
-      {chatControl}
       {showDesktop && <DesktopControlToggle view={desktopControl!.view} open={desktopPanel} onToggle={() => setDesktopPanel(open => !open)} />}
       {keepGoingAvailable(tab) && <button type="button" className="icon-button session-keep-going-toggle" aria-pressed={keepGoingShown}
         aria-label={`Keep going and scheduled prompts for ${tab.title}`} title="Keep going and scheduled prompts" onClick={() => setKeepGoingPanel(open => !open)}>⟳</button>}

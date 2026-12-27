@@ -395,6 +395,11 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
       }],
     })
     const { SessionWorkspace } = await import(pathToFileURL(outFile).href) as typeof import('../renderer/components/SessionWorkspace.js')
+    const chatControl = <button aria-label="Open session chat">Chat</button>
+    const browserActions = (html: string) => {
+      const group = html.match(/<span class="session-browser-actions">(.*?)<\/span>/)?.[1] ?? ''
+      return Array.from(group.matchAll(/<button[^>]*aria-label="([^"]+)"/g), match => match[1])
+    }
     const workspaceHtml = renderToStaticMarkup(
       <SessionWorkspace
         tabs={[tab, side]}
@@ -407,8 +412,11 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
         onRestart={noop}
         onShowLog={noop}
         onCreate={noop}
+        onOpenBrowser={noop}
+        chatControl={chatControl}
       />,
     )
+    assert.deepEqual(browserActions(workspaceHtml), ['Open browser', 'Open session chat', 'Restart Main session'])
     assert.match(workspaceHtml, /data-close-session-id="tab-main"/)
     assert.match(workspaceHtml, /data-close-session-id="tab-side"/)
     assert.match(workspaceHtml, /title="Close session \(Shift\+click to skip confirmation\)"/)
@@ -504,11 +512,12 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
     for (const multipleDocuments of [false, true]) {
       const renderWindow = (extra: Partial<DesktopSessionTab>) => renderToStaticMarkup(
         <SessionWindow tab={{ ...tab, cli: 'codex', ...extra }} multipleDocuments={multipleDocuments}
-          chatControl={<button>Chat</button>} error={null} onReturn={noop} onRestart={noop} onShowLog={noop} />,
+          chatControl={chatControl} error={null} onReturn={noop} onRestart={noop} onShowLog={noop} />,
       )
       for (const activity of [null, 'working'] as const) {
         const html = renderWindow({ terminalAccess: 'allow-all', activity })
-        assert.match(html, /bundled-skills-toggle.*<button>Chat<\/button><span class="session-window-statuses">/)
+        assert.deepEqual(browserActions(html), ['Show browser', 'Open session chat', 'Restart Main session'])
+        assert.match(html, /bundled-skills-toggle.*<span class="session-window-statuses">/)
         assert.match(html, /<span class="session-window-statuses"><span [^>]*>Terminal on<\/span><span role="status"><span class="session-status">/)
         assert.ok(html.includes('>' + (activity ? 'Working' : 'Unknown') + '</span></span></span>'))
       }
