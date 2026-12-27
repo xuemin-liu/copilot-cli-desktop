@@ -20,6 +20,7 @@ export const RULE_PROBLEMS = {
   alias: 'This project’s origin copy of the default branch is an alias for another branch, so fetching could change that branch. Delete the alias with git symbolic-ref --delete, then run git fetch origin',
   partial: 'This project is a partial clone that lacks files of the default branch. Use a full clone',
   cli: 'Install the selected CLI where this project runs',
+  'tool-path': 'Check the Linux tool directories in Add workspace → WSL → Linux tools and search path',
   prompt: 'Update the selected CLI to a version that accepts a starting prompt',
   settings: 'The selected CLI does not accept the model, reasoning effort or options chosen in this rule or project',
   'claude-trust': 'Open Claude Code in this project and accept its folder trust first',

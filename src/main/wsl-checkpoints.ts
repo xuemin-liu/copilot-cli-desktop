@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { writeFileAtomic } from './atomic-file.js'
 import { GIT_SUBSCRIPTION_MISSING } from './git-types.js'
-import { WslClient } from './wsl-client.js'
+import type { WslClient } from './wsl-client.js'
 import { readWslLocation, wslKey, type WslLocation } from './wsl-location.js'
 import { distributionRunning, listWslDistributions } from './wsl-process.js'
 import type { WslCheckpointWatch } from './wsl-protocol.js'
@@ -29,11 +29,10 @@ interface Launch {
 interface Options {
   userData(): string
   enabled(): boolean
-  workspaces: Pick<WslWorkspaces, 'existing' | 'forProfile'>
+  workspaces: Pick<WslWorkspaces, 'existing' | 'forProfile' | 'forCheckpointMaintenance'>
   error(error: unknown): void
   installed?: typeof listWslDistributions
   running?: typeof distributionRunning
-  temporary?(profile: string, target: WslLocation): WslClient
 }
 
 const validKey = (key: unknown) => typeof key === 'string' && /^[a-f0-9]{64}$/.test(key)
@@ -206,7 +205,7 @@ export class WslCheckpoints {
         if (!explicit && !await (this.options.running ?? distributionRunning)(target)) continue
         const current = this.options.workspaces.existing(entry.profile)
         const client = current && same(entry, current) ? current
-          : temporary = this.options.temporary?.(entry.profile, target) ?? new WslClient(entry.profile, target)
+          : temporary = this.options.workspaces.forCheckpointMaintenance(entry.profile, target)
         await this.control(client, entry, entry.pending ? 'clear' : 'prune')
         if (entry.pending) keep.delete(entry)
       } catch (error) { failures.push(error) }

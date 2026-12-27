@@ -243,8 +243,9 @@ export class WslWorktreeLifecycle {
     }
     check()
     const release = wsl.reservations.reserve(location.guid, plan.path, true)
-    const unhold = this.options.hold(id)
+    let unhold: (() => void) | undefined
     try {
+      unhold = this.options.hold(id)
       await distribution(location)
       const saved = (await this.options.store().list(location)).find(item => item.id === record.id)
       if (!saved || JSON.stringify(record) !== JSON.stringify(saved) || wsl.existing(id) !== client) throw new Error(stale)
@@ -255,6 +256,6 @@ export class WslWorktreeLifecycle {
       if (typeof result?.branchDeleted !== 'boolean' || (!deleteBranch && result.branchDeleted)) throw new Error('Check the removal result in Git → Branches.')
       await this.options.store().forget(record)
       return true
-    } finally { unhold(); release() }
+    } finally { unhold?.(); release() }
   }
 }

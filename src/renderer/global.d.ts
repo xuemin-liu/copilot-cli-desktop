@@ -10,6 +10,7 @@ import type { NewSessionOptions } from '../main/session-name.js'
 import type { ReviewerEntry } from '../main/reviewer-settings.js'
 import type { ReviewTier, TieredReviewSettings } from '../main/tiered-review-settings.js'
 import type { WslDirectory, WslDistribution } from '../main/wsl-location.js'
+import type { WslToolInfo, WslToolPreferences } from '../main/wsl-tools.js'
 import type { SessionCli, SessionCliChoice } from '../main/session-cli.js'
 import type { DesktopSessionQuery, DesktopSessionsPage } from '../main/desktop-session-catalog.js'
 import type { PrWorkflowSkillName, SkillInsertDecision } from '../main/bundled-skills.js'
@@ -137,6 +138,10 @@ export interface CopilotDesktopBridge {
   onGitChanged(listener: (payload: GitProjectChange) => void): () => void
   getState(): Promise<DesktopState>
   wslDistributions(): Promise<WslDistribution[]>
+  wslToolPreferences(distro: WslDistribution): Promise<WslToolPreferences>
+  saveWslToolPaths(distro: WslDistribution, directories: string[]): Promise<WslToolPreferences>
+  inspectWslTools(distro: WslDistribution): Promise<WslToolInfo[]>
+  recheckWslCli(tabId: string): Promise<void>
   browseWsl(distro: WslDistribution, path: string | null): Promise<WslDirectory>
   openWsl(distro: WslDistribution, path: string): Promise<DesktopState>
   selectWorkspace(): Promise<DesktopState>

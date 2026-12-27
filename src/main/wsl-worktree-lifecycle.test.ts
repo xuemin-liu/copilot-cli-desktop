@@ -101,7 +101,7 @@ async function harness(t: TestContext, failWrite = 0) {
   })
   const calls: string[] = [], warnings: string[] = []
   const state = { profile, registered: true, mode: 'safe' as 'safe' | 'ask' | 'keep', confirm: async () => true,
-    files: [] as string[], saved: [] as RestoredTab[], worktrees: [] as string[],
+    files: [] as string[], saved: [] as RestoredTab[], worktrees: [] as string[], hold: () => () => {},
     evidence: { directory: false, registration: false, locked: false, linked: false, owned: false, branch: true } }
   class Client extends WslClient {
     override get started() { return !this.closed }
@@ -135,7 +135,7 @@ async function harness(t: TestContext, failWrite = 0) {
   t.after(() => wsl.dispose())
   const lifecycle = new WslWorktreeLifecycle({
     profile: () => state.profile, wsl, store: () => store, mode: () => state.mode, stopped: () => false,
-    notify: message => warnings.push(message), hold: () => () => {},
+    notify: message => warnings.push(message), hold: () => state.hold(),
     distribution: async () => { if (!state.registered) throw new Error('Registration changed') },
     holders: (location, folder) => worktreeHolders(location, folder, [profile, other], [], p => p.id === id ? state.saved : [],
       key => key === other.id ? { terminals: [], files: state.files } : undefined),
@@ -268,6 +268,21 @@ test('a final turn started during confirmation prevents removal until Linux rele
   assert.equal(calls.includes('worktree-cleanup'), false)
   assert.equal(wsl.reservations.busy(guid, path), false)
   finish()
+})
+
+test('a failed tool path check releases the removal reservation for the next attempt', async t => {
+  const { state, lifecycle, calls, create, wsl } = await harness(t)
+  const owner = await create()
+  assert.ok(owner)
+  const creator = { ...tab, wslWorktreeOwner: owner }
+  const hold = state.hold
+  state.hold = () => { throw new Error('Linux tool paths changed') }
+  await assert.rejects(lifecycle.closed(creator), /tool paths changed/)
+  assert.equal(wsl.reservations.busy(guid, path), false)
+  assert.equal(calls.includes('worktree-cleanup'), false)
+  state.hold = hold
+  await lifecycle.closed(creator)
+  assert.equal(calls.at(-1), 'worktree-cleanup')
 })
 
 test('queued closes cannot turn a pending Ask into automatic removal when preferences change', async t => {
