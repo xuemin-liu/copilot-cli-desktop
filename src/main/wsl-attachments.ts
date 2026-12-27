@@ -84,9 +84,8 @@ export class WindowsChoices {
 export class AttachmentBatch {
   private channel: WslClient
   private files: PendingFile[] = []
-  constructor(target: WslLocation, disconnected: () => void,
-    connect = () => new WslClient('attachments', target, { disconnected })) {
-    this.channel = connect()
+  constructor(target: WslLocation, disconnected: () => void, selection: WslClient['toolSelection'] | (() => WslClient)) {
+    this.channel = typeof selection === 'function' ? selection() : new WslClient('attachments', target, { disconnected, toolSelection: selection })
   }
 
   get pending(): PendingFile[] { return this.files }

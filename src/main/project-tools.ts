@@ -109,6 +109,7 @@ interface Options {
   documentWindow?(profileId: string, ownerId: string): BrowserWindow | null
   flushDocument?(sessionId: string): Promise<void>
   project(id: string): { name: string; path: string | null; wsl?: WslLocation } | undefined
+  wslToolSelection?(target: WslLocation): import('./wsl-tool-settings.js').WslToolSelection
   /**
    * WSL only: the worktree a Linux shell owned by this session starts in, once Linux has confirmed it again, or
    * undefined for the workspace's folder. Rejects when the session runs in a worktree that cannot be confirmed: its
@@ -185,6 +186,7 @@ export class ProjectToolService {
   private distributionCheck = checkDistribution
   private readonly terminalLifecycles = new Map<string, { profileId: string; bell(data: string): void; retry: ReturnType<typeof createReconnectController> }>()
   private readonly terminals = new ToolTerminals(undefined, {
+    wslToolSelection: target => this.options.wslToolSelection?.(target),
     managed: (profileId, id, config, signal) => this.myTerminal(profileId).spawn(id, config.connectionId!, signal),
     started: (profileId, id) => { this.terminalLifecycles.get(id)?.retry.connected(); void this.myTerminal(profileId).started(id)?.catch(this.options.error) },
     output: (profileId, id, data) => { this.terminalServices.get(profileId)?.output(id, data); this.terminalLifecycles.get(id)?.bell(data) },

@@ -937,6 +937,22 @@ button:disabled {
 }
 .workspace-wsl { display: block; color: #93bfef; font-size: 11px; line-height: 14px; overflow: hidden; text-overflow: ellipsis; }
 .wsl-picker { margin-top: 16px; }
+.wsl-tools { margin: 12px 0; padding: 10px 12px; border: 1px solid #3a4557; border-radius: 7px; overflow-wrap: anywhere; }
+.wsl-tools summary { cursor: pointer; color: #a8ceff; }
+.wsl-tools p { margin: 8px 0; font-size: 12px; line-height: 1.5; }
+.wsl-tools textarea {
+  display: block; width: 100%; resize: vertical; min-height: 56px; padding: 7px;
+  background: #10141c; border: 1px solid #475568; border-radius: 5px; color: inherit; font: 12px/1.5 var(--font-mono, monospace);
+}
+.wsl-tools bdi { white-space: break-spaces; }
+.wsl-tool-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.wsl-tool-actions button, .wsl-toolbar-info .wsl-recheck { padding: 5px 8px; font-size: 12px; }
+.wsl-tool-report { margin: 10px 0 0; font-size: 12px; }
+.wsl-tool-report > div { padding: 9px 0; border-top: 1px solid #3a4557; }
+.wsl-tool-report dt { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; }
+.wsl-tool-report dd { margin: 4px 0 0; color: #becada; }
+.wsl-tool-report dd p, .wsl-tool-report details { margin: 4px 0 0; }
+.wsl-tool-note { color: #ffca83; }
 .wsl-failure { display: flex; gap: 12px; align-items: baseline; margin-top: 10px; }
 .wsl-failure .input-dialog-error { margin: 0; }
 .wsl-failure button { flex: none; padding: 6px 12px; }

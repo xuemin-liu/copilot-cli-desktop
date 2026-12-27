@@ -429,6 +429,23 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
       }],
     })
     const { SessionWindow } = await import(pathToFileURL(windowOutFile).href) as typeof import('../renderer/components/SessionWindow.js')
+    const remote = makeTab('connected', 'Connected', { remote: true, wslDistro: 'Ubuntu', lastSessionId: null, sessionPermissionPreset: null })
+    const local = makeTab('linux', 'Local', { wslDistro: 'Ubuntu', wslCliCheck: { version: '1.0.115', checking: false } })
+    for (const render of [
+      (current: DesktopSessionTab) => renderToStaticMarkup(<SessionWorkspace tabs={[current]} activeTabId={current.id}
+        activeProfileId={PROFILE.id} canOpenTab onActivate={noop} onFork={noop} onClose={noop}
+        onRestart={noop} onShowLog={noop} onCreate={noop} />),
+      (current: DesktopSessionTab) => renderToStaticMarkup(<SessionWindow tab={current} multipleDocuments
+        error={null} onReturn={noop} onRestart={noop} onShowLog={noop} />),
+    ]) {
+      const connection = render(remote)
+      assert.match(connection, /Remote via WSL · Ubuntu/)
+      assert.doesNotMatch(connection, /wsl-info-toggle|wsl-attach|aria-label="Restart |bundled-skills-toggle/)
+      const session = render(local)
+      assert.match(session, /Recheck Linux CLI/)
+      assert.match(session, /wsl-attach/)
+    }
+
     const singleDocWindowHtml = renderToStaticMarkup(
       <SessionWindow
         tab={tab}

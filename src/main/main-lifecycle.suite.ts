@@ -176,7 +176,7 @@ interface Harness {
    * set when the request went through a session's connection rooted in a worktree. */
   stubWsl(call: (profileId: string, request: { op: string; path?: string }, root?: string) => unknown, browse: (path: string) => string, connected?: () => boolean, options?: { existing?: () => boolean; opened?: () => void }): void
   /** After `stubWsl`: sessions can start, on an inert terminal, and nothing here ever runs wsl.exe. */
-  startableWsl(): void
+  startableWsl(connected?: boolean): void
   /** The app's own rules, without their timer. */
   reviewRules(): Promise<import('./workflow-automations.js').WorkflowAutomations>
   advanceRuleClock(ms: number): void
@@ -613,9 +613,15 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         let absent = false;
         export function removeWsl() { absent = true; }
         export async function checkDistribution(target) { if (!absent) await real.checkDistribution(target); }
+        export async function checkWslToolDirectories(target, paths) {
+          if (!absent) return real.checkWslToolDirectories(target, paths);
+          if (paths.includes('/missing')) throw new Error('Missing directory');
+        }
         export async function distributionRunning(target) { return absent || real.distributionRunning(target); }
         export function wslLaunch(target, program, args = [], ...rest) {
-          return absent ? { file: 'desktop-test-no-wsl', args: [program, ...args], cwd: process.cwd(), env: {} } : real.wslLaunch(target, program, args, ...rest);
+          if (!absent) return real.wslLaunch(target, program, args, ...rest);
+          const paths = (rest[0]?.directories ?? []).flatMap(directory => ['tool-dir', directory]);
+          return { file: 'desktop-test-no-wsl', args: [...paths, program, ...args], cwd: process.cwd(), env: {} };
         }
       `,
       // The real module, with linked-worktree lookups a test can hold after they resolve.
@@ -1025,14 +1031,15 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             };
             wsl.browse = async (distribution, path) => { const folder = browse(path); return { path: folder, folders: [], truncated: false, target: { ...distribution, root: folder } }; };
           },
-          startableWsl() {
+          startableWsl(connected = false) {
             removeWsl();
             // The fixture's app folder has no resources: these are the repository's own skills.
             wslWorkflows = () => ({ tools: ${JSON.stringify(join(process.cwd(), 'resources', 'pr-workflows'))}, explicitOnly: false });
             const forSession = wsl.forSession;
             wsl.forSession = (id, root) => {
               const target = desktopConfig.profiles.find(profile => profile.id === id).wsl;
-              return { ...forSession(id, root), closed: false, target: { ...target, root: root ?? target.root }, discovery: async () => null };
+              return { ...forSession(id, root), closed: false, started: connected, retainSession: () => () => {},
+                toolSelection: wsl.tools.selection(target), target: { ...target, root: root ?? target.root }, discovery: async () => null };
             };
             wsl.discoverySource = (id, taken, root) => ({ current: () => wsl.forSession(id, root), existing: () => undefined, taken, claims: new Set() });
           },
@@ -8241,13 +8248,20 @@ test('WSL remote connect binds the workspace and ID, excludes local permissions,
   profile.wsl = target!
   assert.equal(h.spawns.length, 0)
   mode = 'supported'
+  h.answerMessageBoxes(1)
+  const paths = ['/opt/copilot/bin']
+  const save = (value: string[]) => h.request('desktop:wsl-save-tool-paths', target!, value)
+  assert.deepEqual(await save(paths), { active: paths, saved: paths })
   for (let count = 1; count <= 2; count++) {
     const tab = (await connect()).tabs.at(-1)!
     const pty = h.spawns.at(-1)!
     assert.equal(h.spawns.length, count)
-    assert.deepEqual(pty.args, ['/bin/copilot', '--mouse=on', '--connect=' + id])
+    assert.deepEqual(pty.args, ['tool-dir', ...paths, '/bin/copilot', '--mouse=on', '--connect=' + id])
+    assert.deepEqual(await save([]), { active: paths, saved: [] })
     assert.equal(tab.remote, true)
     assert.equal(tab.wslDistro, 'Ubuntu')
+    assert.equal(tab.wslCliCheck, undefined)
+    await assert.rejects(async () => h.request('desktop:wsl-recheck-cli', tab.id), /running WSL tab/)
     assert.equal(tab.canFork, false)
     assert.equal(tab.sessionPermissionPreset, null)
     assert.equal(tab.lastSessionId, null)
@@ -8269,6 +8283,7 @@ test('WSL remote connect binds the workspace and ID, excludes local permissions,
     assert.deepEqual((await h.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)).rows, [])
   }
   assert.ok(calls.every(op => op === 'connect' || op === 'session-folder'))
+  assert.deepEqual(await save([]), { active: [], saved: [] })
 }))
 
 test('history rename verifies WSL results and defers to an intervening manual Linux name', async () => fixture(async h => {
@@ -9007,10 +9022,15 @@ test('session transfer Windows to WSL worktree and back uses only reviewed text 
   let valid = false, branch = tree.branch
   let launchId = ''
   const destination = randomUUID()
-  h.stubWsl((profileId, raw, cwd) => {
+  h.answerMessageBoxes(1)
+  h.stubWsl(async (profileId, raw, cwd) => {
     assert.equal(profileId, linux.id)
     const request = raw as import('./wsl-protocol.js').WslRequest
-    if (request.op === 'clis') return [{ cli: 'copilot', error: null }]
+    if (request.op === 'clis') {
+      const paths = ['/opt/new/bin']
+      assert.deepEqual(await h.request('desktop:wsl-save-tool-paths', linux.wsl!, paths), { active: [], saved: paths })
+      return [{ cli: 'copilot', error: null }]
+    }
     if (request.op === 'worktrees') return [{ ...tree, branch }]
     assert.equal(cwd, tree.path)
     if (request.op === 'session-folder') return cwd
@@ -9039,6 +9059,7 @@ test('session transfer Windows to WSL worktree and back uses only reviewed text 
     profile.id, 'copilot', text, { settings: transferSettings(profile, 'copilot'), worktree: profile.wsl ? tree : null })
   const id = await start(linux, data)
   const spawned = h.spawns.at(-1)!
+  assert.ok(!spawned.args.includes('tool-dir'))
   const paste = async () => h.request('desktop:paste-session-transfer', id, data, true)
   const prompt = h.simulateLinuxPrompt(id, async () => null)
   prompt.screen = 'approval'
@@ -12529,6 +12550,63 @@ test('WSL Sessions ranks output ahead of unload, quit order and restoring the se
   })
 })
 
+test('WSL tool paths require a trusted main window, native consent and a successful directory check', async () => fixture(async h => {
+  const distro = { name: 'Ubuntu', guid: randomUUID() }
+  h.configure(structuredClone(DEFAULT_DESKTOP_CONFIG), EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.startableWsl()
+  const paths = ['/home/u/.nvm/versions/node/v24/bin', '/home/u/cli tools']
+  const save = (value: string[]) => h.request('desktop:wsl-save-tool-paths', distro, value)
+  for (const name of ['desktop:wsl-tool-preferences', 'desktop:wsl-save-tool-paths', 'desktop:wsl-inspect-tools', 'desktop:wsl-recheck-cli']) {
+    await assert.rejects(async () => h.requestWithFrame(name, 'https://untrusted.test'), /untrusted renderer/i)
+    await assert.rejects(async () => h.requestSettings(name, distro, paths), /untrusted renderer/i)
+  }
+  const cancelled = h.answerMessageBoxes(0)
+  await assert.rejects(save(['/tmp:/bin']), /absolute Linux/)
+  assert.equal(cancelled.length, 0)
+  await assert.rejects(save(paths), /not changed/)
+  assert.equal(cancelled[0]?.defaultId, 0)
+  assert.equal(cancelled[0]?.cancelId, 0)
+  assert.ok(cancelled[0]?.detail.includes(paths.join('\n')))
+  const confirmed = h.answerMessageBoxes(1)
+  await assert.rejects(save(['/missing']), /Missing directory/)
+  assert.deepEqual(await h.request('desktop:wsl-tool-preferences', distro), { active: [], saved: [] })
+  assert.deepEqual(await save(paths), { active: paths, saved: paths })
+  assert.deepEqual(await save([]), { active: [], saved: [] })
+  assert.equal(confirmed.length, 2)
+  assert.equal(h.spawns.length, 0)
+}))
+
+test('a WSL tab sees the installed version change and stages path edits without changing its running version', async () => fixture(async h => {
+  const distro = { name: 'Ubuntu', guid: randomUUID() }
+  const project = createWorkspaceProfile({ ...distro, root: '/home/u/project' }, 'read-only')
+  project.tabs = [{ title: 'Saved', lastSessionId: SOURCE }]
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  let probes = 0
+  h.stubWsl((_id, request) => {
+    if (request.op === 'cli-version') { probes++; return '1.2.4' }
+    if (request.op === 'launch') return { program: '/bin/copilot', args: ['--resume=' + SOURCE], sessionId: SOURCE, warning: null, version: '1.2.3' }
+    return null
+  }, path => path)
+  h.startableWsl(true)
+  await h.restoreSaved()
+  const current = async () => (await h.request('desktop:get-state')).tabs[0]!
+  const id = (await current()).id
+  const recheck = () => h.request('desktop:wsl-recheck-cli', id)
+  await assert.rejects(async () => recheck(), /running WSL tab/)
+  await h.request('desktop:restart-tab', id)
+  assert.equal((await current()).wslCliCheck?.version, '1.2.3')
+  await recheck()
+  assert.equal(probes, 1)
+  assert.equal((await current()).cliVersion, '1.2.3')
+  assert.equal((await current()).wslCliCheck?.version, '1.2.4')
+  h.answerMessageBoxes(1)
+  const paths = ['/opt/node/bin']
+  assert.deepEqual(await h.request('desktop:wsl-save-tool-paths', distro, paths), { active: [], saved: paths })
+  assert.equal((await current()).wslCliCheck?.version, '1.2.4')
+}))
+
 test('WSL Sessions Continue launches the newest ID after passive selection and focuses it after failed validation', async () => fixture(async h => {
   const project = createWorkspaceProfile({ name: 'Ubuntu', guid: randomUUID(), root: '/home/u/project' }, 'read-only')
   project.tabs = [
@@ -15615,12 +15693,32 @@ test('a WSL schedule checks the Linux folder twice and launches without a GitHub
   assert.equal((asked.find(item=>item.op==='launch')!.request.session as {automatic:string}).automatic,'schedule')
 }))
 
+test('a WSL schedule holds the active tool paths while preparing its session', async () => fixture(async (h, directory) => {
+  const { project, answers, start } = await linuxReviews(h, directory)
+  h.createTestWindow()
+  h.answerMessageBoxes(1)
+  const paths = ['/opt/node/bin']
+  answers['code-pin'] = () => ({ identity: 'a'.repeat(64), head: start })
+  answers.launch = async () => {
+    const saved = await h.request('desktop:wsl-save-tool-paths', project.wsl!, paths)
+    assert.deepEqual(saved, { active: [], saved: paths })
+    return { program: '/usr/bin/copilot', args: ['--linux'], version: '1.0.105', warning: null, sessionId: SOURCE }
+  }
+  await h.scheduleBeforeRestore(project.id, 'copilot')
+  assert.equal(h.spawns.length, 1)
+  assert.ok(!h.spawns[0]!.args.includes('tool-dir'))
+}))
+
 test('a WSL schedule refuses a changed Linux identity before spawn',async()=>fixture(async(h,directory)=>{
   const {project,answers,start}=await linuxReviews(h,directory)
   let checks=0
   answers['code-pin']=()=>({identity:(++checks===1?'a':'b').repeat(64),head:start})
   await assert.rejects(h.scheduleBeforeRestore(project.id,'copilot'),/changed/)
   assert.equal(h.spawns.length,0)
+  h.createTestWindow()
+  h.answerMessageBoxes(1)
+  const paths = ['/opt/node/bin']
+  assert.deepEqual(await h.request('desktop:wsl-save-tool-paths', project.wsl!, paths), { active: paths, saved: paths })
 }))
 
 test('a WSL rule refuses an account change between preflight and checkout',async()=>fixture(async(h,directory)=>{
