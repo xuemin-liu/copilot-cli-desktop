@@ -253,13 +253,18 @@ export class TrustScreenTracker {
     this.tail = ''
   }
 
-  noteInput(data: string): void {
-    if (data.includes('\r')) this.noteSelection()
+  /** After selection the next screen can accept keys even while its output is still settling. */
+  get awaitingChoice(): boolean { return this.active && !this.selected }
+
+  noteInput(data: string, now = Date.now()): void {
+    if (data.includes('\r')) this.noteSelection(now)
   }
 
   /** Some menus accept a number without Enter. Still require new, settled output after the selection. */
-  noteSelection(): void {
+  noteSelection(now = Date.now()): void {
     if (!this.active) return
+    // New output may have settled before this key without another redraw to end the watch.
+    if (!this.blocked(now)) return this.reset()
     this.selected = true
     this.tail = ''
   }

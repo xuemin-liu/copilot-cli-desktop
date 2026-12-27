@@ -29,7 +29,8 @@ import { GitRunner } from './git-runner.js'
 import { inspectLinuxTools, linuxCliVersion, resolveLinuxGit, verifyLinuxToolDirectories } from './wsl-linux-tools.js'
 import { wslToolDirectories, WslToolDirectoryError } from './wsl-tools.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
-import { linuxClis, LinuxDiscoveries, linuxSession, linuxSessionTitle, resolveCli } from './wsl-linux-session.js'
+import { linuxClis, LinuxDiscoveries, linuxRemoteSession, linuxSession, linuxSessionExport, linuxSessionTitle, resolveCli } from './wsl-linux-session.js'
+import { linuxSessionName, linuxTransferReady } from './wsl-linux-conversation.js'
 import { linuxSideFork, linuxSideSession } from './wsl-linux-side-chat.js'
 import { LinuxAttachments } from './wsl-linux-attachments.js'
 import { createContinuation, verifyContinuation } from './switch-destination.js'
@@ -57,7 +58,7 @@ const configuredPath = directories.length > 0
 // A connected workspace can outlive an nvm installation. Check before resolving a CLI, including
 // before operations that mask errors or change state. Git checks at its own resolution point.
 const cliRequests: ReadonlySet<WslRequest['op']> = new Set([
-  'launch', 'side-fork', 'cli-version', 'clis', 'quota', 'tier-catalog',
+  'launch', 'connect', 'side-fork', 'cli-version', 'clis', 'quota', 'tier-catalog',
   'switch-read', 'switch-create', 'packs', 'change-pack', 'plugins', 'change-plugin',
 ])
 const picker = profileId === 'picker'
@@ -406,6 +407,15 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
   } else await verifyRoot()
   if (configuredPath && cliRequests.has(request.op)) await verifyLinuxToolDirectories(directories)
   switch (request.op) {
+    case 'session-folder': return root
+    case 'session-name': return linuxSessionName(root, request).catch(() => null)
+    case 'transfer-ready': return linuxTransferReady(root, request).catch(() => false)
+    case 'connect': return linuxRemoteSession(request.id)
+    case 'session-export': {
+      const data = await linuxSessionExport(root, request.source).catch(() => { throw new Error('Could not verify the Linux conversation.') })
+      await verifyRoot()
+      return data
+    }
     case 'session-title': {
       const title = await linuxSessionTitle(root, request.source).catch(() => { throw new Error('Could not verify Linux session history.') })
       await verifyRoot()

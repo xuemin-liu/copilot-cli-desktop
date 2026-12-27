@@ -69,11 +69,16 @@ export class SessionBindingReader {
   /** Before its first prompt a deterministically launched CLI may own no lock. Only a successful fresh process/store
    * snapshot proving absence of all owned locks can support the launch recipient; unavailable/ambiguous evidence cannot. */
   async initialRecipientReady(sessionId: string): Promise<boolean> {
-    // Consume a snapshot taken by the immediately preceding fresh delivery read, avoiding a second startup CIM launch.
+    return this.noOwnedLocks(sessionId)
+  }
+
+  /** A fresh WSL transfer can have no log yet. Absence of a lock is never enough to authorize Enter. */
+  async noOwnedLocks(sessionId?: string): Promise<boolean> {
+    // Consume a snapshot taken by the immediately preceding fresh delivery read.
     const snapshot = this.initialProcessSnapshot
     this.initialProcessSnapshot = null
-    if (this.ownerPid !== null || this.failure !== 'cli-owner-not-found' || !isValidSessionId(sessionId)
-      || !this.isAlive(this.rootPid) || !await this.rootSession(sessionId)) return false
+    if (this.ownerPid !== null || this.failure !== 'cli-owner-not-found' || !this.isAlive(this.rootPid)
+      || (sessionId !== undefined && (!isValidSessionId(sessionId) || !await this.rootSession(sessionId)))) return false
     try {
       const ids = snapshot ?? await this.processes(this.rootPid)
       this.processSnapshot = { at: this.now(), ids }

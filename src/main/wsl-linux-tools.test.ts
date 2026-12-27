@@ -164,6 +164,7 @@ test('a bundled worker sees a live upgrade and cannot fall back to the old CLI w
   const source = { cli: 'codex', id: '45e2a568-f602-49c7-952b-00ce0012cd89', launchId: null } as const
   const requests: WslRequest[] = [
     { op: 'clis' },
+    { op: 'connect', id: 'remote-123' },
     { op: 'side-fork', cli: 'copilot', sourceId: source.id, own: true, title: 'Side chat' },
     { op: 'packs', cli: 'codex', explicitOnly: false },
     { op: 'change-pack', cli: 'codex', explicitOnly: false, target: join(home, '.codex/skills'),
