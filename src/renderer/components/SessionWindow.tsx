@@ -21,7 +21,7 @@ import { sessionCloseButtonLabel, sessionCloseButtonTitle, shouldSkipCloseConfir
 import type { KeepGoingView } from '../../main/keep-going.js'
 import type { ScheduleView } from '../../main/workflow-schedules.js'
 
-export function SessionWindow({ active = true, focused = true, multipleDocuments, toolsControl, onManageSkillPacks, tab, tabs, error, onReturn, onClose, onRestart, onShowLog, onChooseFolder, onDismissError, desktopControl, keepGoing, desktopSendAvailability, schedules = [], scheduleError = null, chatControl }: {
+export function SessionWindow({ active = true, focused = true, multipleDocuments, toolsControl, gitControl, onManageSkillPacks, tab, tabs, error, onReturn, onClose, onRestart, onShowLog, onChooseFolder, onDismissError, desktopControl, keepGoing, desktopSendAvailability, schedules = [], scheduleError = null, chatControl }: {
   tab: DesktopSessionTab
   tabs?: readonly Pick<DesktopSessionTab, 'id' | 'status'>[]
   active?: boolean
@@ -35,6 +35,7 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
   onManageSkillPacks?: (tab: DesktopSessionTab) => void
   multipleDocuments?: boolean
   toolsControl?: ReactNode
+  gitControl?: ReactNode
   chatControl?: ReactNode
   onReturn: () => void
   onClose?: (options?: SessionCloseOptions) => void
@@ -52,11 +53,12 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
   return <main className="session-window" aria-label={`Session window: ${tab.title}`}>
     <header className="session-pane-header">
       <span className="session-pane-title" title={tab.title}>{tab.title}</span>
+      {toolsControl}
       <SessionTitleButton key={tab.id} tab={tab} onError={setToolError} />
       {tab.wslDistro && tab.remote && <span className="side-chat-badge">Remote via WSL · {tab.wslDistro}</span>}
       {tab.wslDistro && !tab.remote && <WslSessionInfo tab={tab} distro={tab.wslDistro} tools={tab.wslSessionTools} chat={tab.wslChat} cli={tab.cli ?? 'copilot'} allowAll={tab.otherCliConfig?.approval === 'allow-all'} shellOnly={tab.terminalShellOnly === true} detached />}
       {tab.wslDistro && !tab.remote && <AttachFiles tab={tab} />}
-      {toolsControl}
+      {gitControl}
       <span className="terminal-pull-action-slot" id={terminalPullActionSlot(tab.id)} />
       {(!multipleDocuments || (!tab.remote && !tab.sideChat)) && <button type="button" className="icon-button"
         aria-label="Show browser" title="Bring this session's browser page forward"

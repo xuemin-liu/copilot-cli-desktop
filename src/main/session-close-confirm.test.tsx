@@ -477,6 +477,8 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
         tab={tab}
         tabs={[tab, side]}
         multipleDocuments
+        toolsControl={<button>New tab</button>}
+        gitControl={<button>Git</button>}
         error={null}
         onReturn={noop}
         onClose={noop}
@@ -485,6 +487,10 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
       />,
     )
     assert.doesNotMatch(multiDocMainHtml, /Close window|Return to main window/)
+    const headerButtons = multiDocMainHtml.match(/<button\b.*?<\/button>/g) ?? []
+    assert.equal(headerButtons[0], '<button>New tab</button>')
+    assert.match(headerButtons[1] ?? '', /aria-label="Rename from chat history"/)
+    assert.equal(headerButtons[2], '<button>Git</button>')
     for (const html of [singleDocWindowHtml, multiDocMainHtml]) {
       assert.match(html, /aria-label="Show browser"[^>]*><svg\b.*?<\/svg><\/button><button[^>]*aria-label="Restart Main session"/)
       assert.doesNotMatch(html, />Show browser</)

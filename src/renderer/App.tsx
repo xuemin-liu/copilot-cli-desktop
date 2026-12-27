@@ -1016,9 +1016,10 @@ export function App(): JSX.Element {
     if (!tab) return <div className="loading-screen">Returning session…</div>
     gitPanelAvailable.current = documentTools && !activeProfile?.general
     const renderSession = (active: boolean, focused: boolean) => <SessionWindow active={active} focused={focused} multipleDocuments={Boolean(state.multipleDocuments)}
-      toolsControl={documentTools && <>{toolsControl}{!activeProfile?.general &&
+      toolsControl={documentTools && toolsControl}
+      gitControl={documentTools && !activeProfile?.general &&
         <button type="button" className="icon-button session-git-toggle" aria-pressed={gitOpen} aria-label={gitOpen ? 'Hide Git panel' : 'Show Git panel'}
-          title="Git (Ctrl+Shift+G)" onClick={toggleGit}><GitBranchIcon /></button>}</>}
+          title="Git (Ctrl+Shift+G)" onClick={toggleGit}><GitBranchIcon /></button>}
       onManageSkillPacks={setPackSource} tab={tab} tabs={state.tabs} error={operationError} chatControl={chatControl}
       keepGoing={state.keepGoing?.find(view => view.tabId === tab.id)} desktopSendAvailability={state.desktopSendAvailability?.[tab.id]}
       schedules={state.schedules ?? []} scheduleError={state.scheduleError ?? null}
