@@ -160,6 +160,8 @@ export function readDesktopSessionArchive(value: unknown, readTabs: (input: unkn
     const tab = readTabs([input], wsl?.root)[0]
     if (!tab) return corrupt()
     delete tab.browserProfileId
+    // Reopening a closed session uses an existing checkout, never the original creator's close policy.
+    delete tab.wslWorktreeOwner
     ids.add(id)
     const common = { id, workspaceId: row.workspaceId, workspaceName: row.workspaceName, tab, closedAt: row.closedAt }
     if (row.workspacePath === null) {
