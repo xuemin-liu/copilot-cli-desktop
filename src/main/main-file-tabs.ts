@@ -60,34 +60,44 @@ import {
 } from './main-meeting-delivery.js'
 import {
   activeFocusedPeekTabId,
-  assertTrustedIpcSender,
-  attachmentPrompt,
-  automaticTurns,
-  confirmWslWorktree,
   desktopConfig,
-  desktopSendsStarting,
-  desktopSendTurns,
-  documentActor,
-  heldInput,
-  inputTransitionPending,
   mainWindow,
-  managedTabs,
   multipleDocuments,
-  NOT_A_PROJECT_WORKTREE,
-  otherCliInput,
-  ownsSessionTerminal,
-  panelActor,
   projectTools,
   projectToolService,
-  promptDrafts,
-  promptRelay,
-  sameSessionRecipient,
-  sessionOutputSequences,
-  shuttingDown,
   tabsState,
   toolWindows,
   wsl,
 } from './main.js'
+import {
+  managedTabs,
+  sessionOutputSequences,
+  shuttingDown,
+} from './main-state.js'
+import { assertTrustedIpcSender } from './main-paths.js'
+import { automaticTurns } from './main-automation.js'
+import { ownsSessionTerminal } from './main-session-windows.js'
+import {
+  confirmWslWorktree,
+  NOT_A_PROJECT_WORKTREE,
+} from './main-session-start.js'
+import { attachmentPrompt } from './main-attachments.js'
+import {
+  heldInput,
+  inputTransitionPending,
+  otherCliInput,
+  promptDrafts,
+} from './main-session-names.js'
+import {
+  desktopSendsStarting,
+  desktopSendTurns,
+  promptRelay,
+  sameSessionRecipient,
+} from './main-desktop-sends.js'
+import {
+  documentActor,
+  panelActor,
+} from './main-ipc-helpers.js'
 import {
   activateToolProject,
   activeWorkspaceRegularTabId,

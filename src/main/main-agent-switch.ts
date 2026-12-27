@@ -37,26 +37,28 @@ import { regularTabCount } from './session-tab-machine.js'
 import type { WorkspaceProfile } from './types.js'
 import {
   configWritesBlocked,
-  confirmWslWorktree,
   copilotBeingReplaced,
   copilotCapabilities,
-  createSessionTab,
   desktopConfig,
-  inputTransitionPending,
-  knownReviewerSessionIds,
   latestSwitchRequest,
-  managedTabs,
   otherCliLaunchResolution,
   otherCliResolution,
   persistConfig,
   readSwitch,
   state,
   tabsState,
-  transferWindow,
-  validatedLaunchArgs,
-  withSessionChoices,
-  wslDiscovery,
 } from './main.js'
+import { managedTabs } from './main-state.js'
+import { knownReviewerSessionIds } from './main-reviewer-tasks.js'
+import { validatedLaunchArgs } from './main-session-launch.js'
+import {
+  confirmWslWorktree,
+  createSessionTab,
+  wslDiscovery,
+} from './main-session-start.js'
+import { withSessionChoices } from './main-attachments.js'
+import { inputTransitionPending } from './main-session-names.js'
+import { transferWindow } from './main-session-transfer.js'
 import {
   beginAntigravityImport,
   claimedOtherCliSessions,

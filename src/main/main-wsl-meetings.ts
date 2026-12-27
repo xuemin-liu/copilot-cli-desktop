@@ -100,47 +100,57 @@ import {
 import { DesktopControl } from './desktop-control.js'
 import {
   broadcastState,
-  canControlSessionChat,
   deliveryError,
   deliveryJournal,
   desktopConfig,
   desktopControl,
-  desktopRecipient,
-  desktopSendBound,
-  desktopSendQuiet,
   getModelCatalog,
   guestDeps,
   guestMailbox,
   guestsReady,
-  keepGoingLoops,
-  linuxChatRequest,
-  linuxTabProfile,
   mainWindow,
-  managedTabs,
   meetingHub,
   meetingTabTag,
   operationNotice,
-  ownsSessionTerminal,
-  pasteWslPrompt,
-  pendingAutomaticLaunches,
   projectTools,
-  promptHash,
-  promptRelay,
   queueReviewerDecision,
-  reviewRuns,
   scheduleActivityBroadcast,
-  scheduledTabs,
-  shuttingDown,
   tabsState,
   taskStoreUnavailable,
   tempReviewers,
   workflowError,
-  workflowsPaused,
   workflowStore,
+} from './main.js'
+import {
+  managedTabs,
+  shuttingDown,
+} from './main-state.js'
+import {
+  pendingAutomaticLaunches,
+  reviewRuns,
+  workflowsPaused,
+} from './main-automation.js'
+import {
+  linuxTabProfile,
+  promptHash,
+} from './main-followups.js'
+import { linuxChatRequest } from './main-review-launch.js'
+import { ownsSessionTerminal } from './main-session-windows.js'
+import { wslSessionClient } from './main-session-start.js'
+import { canControlSessionChat } from './main-side-chats.js'
+import {
   wslLocalConversations,
   wslReviewIntents,
-  wslSessionClient,
-} from './main.js'
+} from './main-session-names.js'
+import {
+  desktopRecipient,
+  desktopSendBound,
+  desktopSendQuiet,
+  keepGoingLoops,
+  pasteWslPrompt,
+  promptRelay,
+} from './main-desktop-sends.js'
+import { scheduledTabs } from './main-schedules.js'
 import { meetingTabTags } from './main-other-cli.js'
 import { hasActiveReservedTurn } from './main-git-notes.js'
 import { deliveryGrants } from './main-meeting-delivery.js'

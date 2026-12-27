@@ -29,21 +29,25 @@ import {
   desktopConfig,
   followUpConfirmations,
   guestsReady,
-  heldInput,
-  managedTabs,
   meetingHub,
   meetingOutbox,
   meetingWrites,
-  promptDrafts,
   quittingAllSessions,
-  runsInWorkspaceFolder,
   scheduleMeetingPump,
-  shuttingDown,
   tabsState,
-  workflowDestinationBlocked,
-  workflowsPaused,
   writeAppLog,
 } from './main.js'
+import {
+  managedTabs,
+  shuttingDown,
+} from './main-state.js'
+import { workflowsPaused } from './main-automation.js'
+import { workflowDestinationBlocked } from './main-followups.js'
+import {
+  heldInput,
+  promptDrafts,
+} from './main-session-names.js'
+import { runsInWorkspaceFolder } from './main-session-restart.js'
 import { showNotification } from './main-window-tray.js'
 
 // Review meetings between sessions (docs/session-meeting-plan.md): the hub decides, the outbox types, the readers tell what

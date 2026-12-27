@@ -119,14 +119,12 @@ import {
   broadcastState,
   bundledPrWorkflows,
   cleanupTempReviewerAreaOnly,
-  closeSessionTab,
   desktopConfig,
   followups,
   getModelCatalog,
   launchTempReviewerSeatNow,
   linuxReviews,
   loadForgeEvidenceForGroup,
-  managedTabs,
   meetingControl,
   meetingGitRunner,
   meetingOutbox,
@@ -134,12 +132,16 @@ import {
   operationNotice,
   reviewReservations,
   scheduleActivityBroadcast,
-  sendSessionTask,
-  shuttingDown,
   tabsState,
   tempReviewers,
   wsl,
 } from './main.js'
+import {
+  managedTabs,
+  shuttingDown,
+} from './main-state.js'
+import { sendSessionTask } from './main-desktop-sends.js'
+import { closeSessionTab } from './main-session-close.js'
 import { meetingTabTags } from './main-other-cli.js'
 import { observe } from './main-workspaces.js'
 import {

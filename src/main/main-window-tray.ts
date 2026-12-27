@@ -42,22 +42,12 @@ import type {
   DesktopState,
 } from './types.js'
 import {
-  activateSessionTab,
   activeFocusedPeekTabId,
-  appLogPath,
-  attentionItems,
-  BACKGROUND_START_ARGUMENT,
   broadcastState,
   desktopConfig,
-  focusSessionWindow,
   gitService,
-  GLOBAL_TOGGLE_SHORTCUT,
-  hardenPopoutWindow,
-  iconPath,
-  installGitShortcut,
   installInProgress,
   mainWindow,
-  managedTabs,
   multipleDocuments,
   operationNotice,
   persistConfig,
@@ -65,16 +55,8 @@ import {
   projectToolService,
   rendererPath,
   requestExplicitQuit,
-  requestNewSession,
-  restartFromWindow,
   selectSessionInMain,
-  sessionIsFocused,
-  sessionLogPath,
-  sessionWindowId,
-  sessionWindowTitle,
   showSettingsWindow,
-  shuttingDown,
-  snapshot,
   state,
   switchingDocuments,
   tabsState,
@@ -84,6 +66,30 @@ import {
   writeAppLog,
   writeProfileTabsIntoConfig,
 } from './main.js'
+import { BACKGROUND_START_ARGUMENT } from './main-usage-update.js'
+import {
+  GLOBAL_TOGGLE_SHORTCUT,
+  managedTabs,
+  shuttingDown,
+} from './main-state.js'
+import { installGitShortcut } from './main-git-runtime.js'
+import {
+  appLogPath,
+  iconPath,
+  sessionLogPath,
+} from './main-paths.js'
+import { attentionItems } from './main-automation.js'
+import {
+  focusSessionWindow,
+  hardenPopoutWindow,
+  requestNewSession,
+  sessionIsFocused,
+  sessionWindowId,
+  sessionWindowTitle,
+  snapshot,
+} from './main-session-windows.js'
+import { activateSessionTab } from './main-session-names.js'
+import { restartFromWindow } from './main-session-restart.js'
 import {
   activeWorkspaceRegularTabId,
   focusedDocumentReviewer,

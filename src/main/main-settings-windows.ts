@@ -85,25 +85,16 @@ import {
   activeFocusedPeekTabId,
   broadcastState,
   changeDocumentMode,
-  checkpointRuntime,
   cliQuotaService,
-  closeByUser,
-  codexUpdateState,
   configWritesBlocked,
   copilotCapabilities,
   copilotMaintenance,
   copilotResources,
-  createSessionTab,
   credentialStore,
   desktopConfig,
   desktopControl,
-  focusSessionWindow,
-  forwardSettingsShortcut,
-  forwardTabShortcut,
-  GLOBAL_TOGGLE_SHORTCUT,
   GLOBAL_TOGGLE_SHORTCUT_LABEL,
   installInProgress,
-  inviteHostFromMenu,
   linuxTurns,
   mainWindow,
   multipleDocuments,
@@ -112,22 +103,13 @@ import {
   RELEASES_URL,
   rendererPath,
   requestExplicitQuit,
-  requestNewSession,
-  requestReopenInMain,
-  requestSessionHistory,
-  requestSidebarView,
   resetSessionTransfers,
-  restartFromWindow,
   scheduleAutomaticUpdateCheck,
-  sessionWindowId,
-  settingsUrl,
   settingsWarning,
   settingsWindow,
   showSettingsWindow,
-  shuttingDown,
   sidebarView,
   state,
-  syncWorkspaceState,
   tabsState,
   toolWindows,
   unloadSessionTab,
@@ -136,6 +118,30 @@ import {
   writeAppLog,
   wslTelemetry,
 } from './main.js'
+import {
+  GLOBAL_TOGGLE_SHORTCUT,
+  shuttingDown,
+} from './main-state.js'
+import { checkpointRuntime } from './main-git-runtime.js'
+import { settingsUrl } from './main-paths.js'
+import {
+  focusSessionWindow,
+  forwardSettingsShortcut,
+  forwardTabShortcut,
+  requestNewSession,
+  requestSessionHistory,
+  requestSidebarView,
+  sessionWindowId,
+  syncWorkspaceState,
+} from './main-session-windows.js'
+import {
+  codexUpdateState,
+  createSessionTab,
+} from './main-session-start.js'
+import { inviteHostFromMenu } from './main-meeting-windows.js'
+import { closeByUser } from './main-session-close.js'
+import { restartFromWindow } from './main-session-restart.js'
+import { requestReopenInMain } from './main-ipc-helpers.js'
 import {
   activeWorkspaceRegularTabId,
   focusedDocumentReviewer,

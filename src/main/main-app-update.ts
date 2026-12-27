@@ -24,45 +24,28 @@ import {
   sessionLastOutputAt,
 } from './main-meeting-delivery.js'
 import {
-  automaticTurns,
   closePromptWindow,
-  codexStartupUpdate,
   codexStartupUpdateAbort,
-  codexUpdateState,
   configWritesBlocked,
   copilotMaintenance,
   copilotSessionStored,
   desktopConfig,
-  desktopSendsStarting,
-  desktopSendTurns,
   explicitQuitRequested,
   followUpConfirmations,
-  heldInput,
-  keepGoingLoops,
-  knownReviewerSessionIds,
   linuxReviews,
   mainWindow,
-  managedTabs,
   meetingHub,
   meetingOutbox,
   meetingReviewers,
   migrationService,
-  pendingAutomaticLaunches,
-  pendingForks,
-  pendingProfileRestores,
-  pendingRestarts,
   pendingSessionCreations,
   persistConfig,
   preparingUpdate,
-  profilesWithSessionTabs,
   projectToolService,
-  promptDrafts,
   quitAfterCodexUpdate,
   quittingAllSessions,
-  reviewerTasks,
   settingsWindow,
   tabsState,
-  tabTransitionQueue,
   tempReviewers,
   tieredReviews,
   unloadSessionTab,
@@ -70,6 +53,35 @@ import {
   writeProfileTabsIntoConfig,
   wsl,
 } from './main.js'
+import {
+  managedTabs,
+  pendingForks,
+  pendingProfileRestores,
+  pendingRestarts,
+  profilesWithSessionTabs,
+  tabTransitionQueue,
+} from './main-state.js'
+import {
+  automaticTurns,
+  pendingAutomaticLaunches,
+} from './main-automation.js'
+import {
+  knownReviewerSessionIds,
+  reviewerTasks,
+} from './main-reviewer-tasks.js'
+import {
+  codexStartupUpdate,
+  codexUpdateState,
+} from './main-session-start.js'
+import {
+  heldInput,
+  promptDrafts,
+} from './main-session-names.js'
+import {
+  desktopSendsStarting,
+  desktopSendTurns,
+  keepGoingLoops,
+} from './main-desktop-sends.js'
 import { sessionForTools } from './main-tool-windows.js'
 import { otherCliSessionInFolder } from './main-other-cli.js'
 
