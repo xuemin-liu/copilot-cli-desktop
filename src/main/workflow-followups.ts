@@ -510,7 +510,7 @@ export class WorkflowFollowups {
     for(let offset=0;offset<candidates.length&&next.health!=='limit';offset+=10){
       if(next.total>=limit||(next.headCounts[snapshot.head]??0)>=(next.headLimits?.[snapshot.head]??3)){next.health='limit';break}
       const events=candidates.slice(offset,offset+10)
-      try{this.host.journal.enqueue(githubBatchInput(next.sessionId,next.id,task.request,snapshot.head,events,undefined,this.batchRole(next)))}catch(error){if(!(error instanceof WorkflowDeliveryRejected))throw error;next.health='source-too-large';break}
+      try{this.host.journal.enqueue(githubBatchInput(next.sessionId,next.id,task.request,snapshot.head,events,undefined,this.batchRole(next,snapshot.base)))}catch(error){if(!(error instanceof WorkflowDeliveryRejected))throw error;next.health='source-too-large';break}
       for(const event of events)next.seen[event.source]=event.version
       next.total++;next.headCounts[snapshot.head]=(next.headCounts[snapshot.head]??0)+1
     }
@@ -524,10 +524,10 @@ export class WorkflowFollowups {
     }
     this.save(next)
   }
-  private batchRole(grant:FollowupGrant):BatchRole|undefined{
+  private batchRole(grant:FollowupGrant,base:string):BatchRole|undefined{
     const role=roleOf(grant)
     return role==='follow-up'?undefined:{role,...(grant.owner?{linux:true}:{}),marker:grant.marker??DEFAULT_PR_MARKER,repository:grant.repository,number:grant.number,
-      ...(role==='reviewer'?{reviewedHead:grant.reviewedHead??null}:{}),
+      ...(role==='reviewer'?{reviewedHead:grant.reviewedBase && grant.reviewedBase===base ? grant.reviewedHead??null : null}:{}),
       ...(grant.prVerificationMode ? {prVerificationMode:grant.prVerificationMode}:{})}
   }
   private recoverBudget(grant:FollowupGrant,ledger:readonly WorkflowDelivery[]):FollowupGrant{
@@ -582,7 +582,7 @@ export class WorkflowFollowups {
     if(!events.length){this.host.journal.discard(delivery.id);this.host.changed();return}
     const task=this.host.task(grant.taskId);if(!task)return
     try{
-      const next=this.host.journal.reconcileBatch(delivery.id,githubBatchInput(grant.sessionId,grant.id,task.request,snapshot.head,events,delivery.batch.reservation,this.batchRole(grant)),()=>this.authorized(grant),{newHead:moved})
+      const next=this.host.journal.reconcileBatch(delivery.id,githubBatchInput(grant.sessionId,grant.id,task.request,snapshot.head,events,delivery.batch.reservation,this.batchRole(grant,snapshot.base)),()=>this.authorized(grant),{newHead:moved})
       if(!next)return
       const current=this.grant(grant.id)
       if(current?.enabled){const seen={...current.seen};for(const event of events)seen[event.source]=event.version;this.save({...current,seen})}

@@ -111,7 +111,8 @@ test('a push wakes the reviewer once, with the reviewed head; its own comments n
   assert.equal(h.injected.length, 1)
   const text = h.journal.get(h.injected[0]!)!.text
   assert.match(text, /reviewer of owner\/repo pull request #1/)
-  assert.match(text, new RegExp(`Last head you reviewed: ${first}`))
+  assert.ok(text.includes(`git diff ${first}..${second}`))
+  assert.match(text, /coverage is uncertain, reassess the full diff/)
   assert.match(text, /pr-review/)
   assert.equal(h.controller.grant(grant.id)?.checkedOut, second, 'the desktop moved the checkout before typing')
   finish(h); h.advance(); await h.controller.tick()
@@ -126,6 +127,15 @@ test('the author\'s marked reply and a base move are news for the reviewer', () 
   finish(h)
   h.moveBase(); h.advance(); await h.controller.tick()
   assert.equal(h.injected.length, 2)
+}))
+
+test('a push on a changed base requires full review even after a previous verdict', () => fixture(async (h) => {
+  const grant = await enrollReview(h)
+  h.controller.markReviewed(grant.id, first, base)
+  h.push(); h.moveBase(); h.advance(); await h.controller.tick()
+  const text = h.journal.get(h.injected[0]!)!.text
+  assert.match(text, /Reassess the full diff/)
+  assert.doesNotMatch(text, /merge-base --is-ancestor/)
 }))
 
 test('reviewer posts name the checked-out head, never approve with findings, and are marked reviewed', () => fixture(async (h) => {

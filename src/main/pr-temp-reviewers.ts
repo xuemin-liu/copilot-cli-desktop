@@ -17,7 +17,7 @@ import { sessionCliLabel, type ReviewerCli } from './session-cli.js'
 import { minorDeferralActive, prReviewerDeferralSection, prReviewerPendingFollowUpsSection } from './review-deferral.js'
 import { DEFAULT_PR_REVIEW_ROUNDS, isBlockingHead, isPrReviewRecordId, type PrReviewerFinishOutcome } from './pr-review-limit.js'
 import type { ResolvedReviewer } from './reviewer-settings.js'
-import { DEFAULT_PR_VERIFICATION, prVerificationInstructions, type PrVerificationMode } from './pr-verification.js'
+import { DEFAULT_PR_VERIFICATION, followUpReview, prVerificationInstructions, type PrVerificationMode } from './pr-verification.js'
 import type {
   TempReviewerGroupView,
   TempReviewerSeatVerdict,
@@ -535,6 +535,7 @@ export function buildReviewerBrief(options: {
   seatStateDir?: string
   checkoutPath?: string
   roundHistory?: readonly { round: number; head: string; base: string; summary: string }[]
+  priorHead?: string | null
   forceFullDiff?: boolean
   seatReceiptConfigPath?: string
   verificationMode?: PrVerificationMode
@@ -567,6 +568,7 @@ export function buildReviewerBrief(options: {
     ? `node "${options.prToolsDir}/pr-verify.mjs" ${options.verificationAttempt}` : null
   const verification = [
     prVerificationInstructions(options.verificationMode),
+    round > 1 && followUpReview(options.head, options.forceFullDiff ? null : options.priorHead),
     'Confirm the repository, author and revision are trusted under review-pr before running any project code. Never bypass restrictions. Keep Desktop and forge credentials out of build and test environments.',
     options.timeoutMs && `This round has a ${Math.ceil(options.timeoutMs / 1000)} second budget. Leave time for cleanup, your final progress report and posting. Disclose unfinished checks.`,
     options.verificationWarning && `${options.verificationWarning} Disclose this limitation. Do not create temporary tests elsewhere.`,
@@ -575,7 +577,7 @@ export function buildReviewerBrief(options: {
   ].filter(Boolean).join('\n')
   const historyLines = (options.roundHistory ?? []).filter((entry) => entry.round <= round)
   const historySection = historyLines.length > 0
-    ? `\n## Prior Round Context\n${historyLines.map((h) => `- Round ${h.round} (head \`${h.head}\`, base \`${h.base}\`): ${h.summary || '(no summary)'}`).join('\n')}\n${options.forceFullDiff ? `- Note: inspect the **full diff** \`git diff ${options.base}...${options.head}\` (not only the latest commit delta), because an earlier round or base revision changed.\n` : ''}`
+    ? `\n## Prior Round Context\n${historyLines.map((h) => `- Round ${h.round} (head \`${h.head}\`, base \`${h.base}\`): ${h.summary || '(no summary)'}`).join('\n')}\n`
     : ''
   const deferralSection = minorDeferralActive(options.minorDeferralRounds, round)
     ? prReviewerDeferralSection(round, options.minorDeferralRounds!)
@@ -726,6 +728,8 @@ export type TempReviewerSeat = ResolvedReviewer & {
   lifecycle: TempReviewerSeatLifecycle
   checkedOut: string
   checkedOutBase: string
+  /** For the next brief only. Never used as evidence of approval. */
+  priorHead?: string | null
   needsAttention: boolean
   error: string | null
   keptCheckoutPath: string | null
@@ -1162,6 +1166,13 @@ export class TempReviewerRegistry {
     }
     for (const key of group.claimedEvidenceKeys) {
       group.priorRoundClaimedKeys.add(key)
+    }
+    // Author summaries start with round two and describe the incoming revision.
+    // Capture each seat's outgoing revision before the checkout is replaced.
+    for (const seat of group.requiredSeats.values()) {
+      seat.priorHead = (seat.lifecycle === 'approved' || seat.lifecycle === 'findings')
+        && seat.checkedOut === group.head && seat.checkedOutBase === group.base
+        && !group.baseMovedInGroup && !group.skippedSeatsForHead.has(seat.id) ? group.head : null
     }
     group.round += 1
     group.head = head

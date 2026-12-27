@@ -1,5 +1,6 @@
 import { join } from 'node:path'
 import { looksSensitivePath, maskSecrets } from './git-prompt.js'
+import { REVIEW_DISCOVERY } from './review-guidance.js'
 import { MEETING_HOST_DEFERRAL_NOTE, meetingReviewDeferralNote, meetingVoteDeferralNote } from './review-deferral.js'
 
 /**
@@ -154,6 +155,10 @@ export function postMessage(message: PostMessage): string {
       `The host's post for round ${message.round} is below (also in ${paths.post}).`)
     return attach(lines.join('\n'), message.post, paths.post)
   }
+  if (message.hasChanges) lines.push(
+    REVIEW_DISCOVERY,
+    'Distinguish reasoning about the patch from checks you ran. Name the revision each check exercised. Tests on an unchanged checkout cannot validate the attached changes. Report material gaps and suggest a focused check and expected result for the host to assess independently.',
+  )
   lines.push(
     'Reply with your review: what is wrong or risky, what is missing, and what you agree with, including about other reviewers\' points. Your whole reply goes to the host and the other reviewers.',
     EVIDENCE_RULE,

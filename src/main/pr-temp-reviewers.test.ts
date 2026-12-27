@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { GitRunner, resolveGitExecutable } from './git-runner.js'
 import { MeetingTurnReader } from './meeting-turns.js'
+import { REGRESSION_ATTRIBUTION, REVIEW_DISCOVERY } from './review-guidance.js'
 import {
   githubPullUrlKey,
   inspectReviewCommitAgentConfigs,
@@ -184,6 +185,53 @@ test('the PR registry preserves a Linux worktree path on Windows, including its 
   assert.equal(interactiveSeatsToReconcile([{ ...group, wsl: false }])[0]?.seat, seat)
 })
 
+test('a managed follow-up uses the previous completed revision of that seat, never the author summary', () => {
+  const { registry, group, first, last } = wakeRound()
+  group.stage = 'active'
+  const brief = (seat: TempReviewerSeat, forceFullDiff = false) => buildReviewerBrief({
+    ...group, tag: seat.tag, priorHead: seat.priorHead ?? null, forceFullDiff,
+  })
+  assert.doesNotMatch(brief(first), /merge-base --is-ancestor/)
+  for (const seat of [first, last]) {
+    seat.checkedOut = HEAD
+    seat.checkedOutBase = BASE
+  }
+  registry.recordSeatOutcome(first, 'findings')
+  registry.recordSeatOutcome(last, 'timed-out')
+  registry.advanceRound(group.id, HEAD2, BASE, 'Fixed everything')
+  assert.deepEqual(group.roundHistory.map(entry => entry.head), [HEAD2])
+  assert.ok(brief(first).includes(`git merge-base --is-ancestor ${HEAD} ${HEAD2}`))
+  assert.ok(brief(first).includes(`git diff ${HEAD}..${HEAD2}`))
+  assert.ok(brief(first).includes(`git diff ${BASE}...${HEAD2}`))
+  for (const full of [brief(last), brief(first, true)]) {
+    assert.match(full, /Reassess the full diff/)
+    assert.doesNotMatch(full, /merge-base --is-ancestor/)
+  }
+  registry.resetSeatGeneration(group.id, 'claude')
+  first.checkedOut = HEAD2
+  first.checkedOutBase = BASE
+  registry.recordSeatOutcome(first, 'approved')
+  registry.recordSeatOutcome(last, 'findings') // stale checkout
+  const third = 'd'.repeat(40)
+  registry.advanceRound(group.id, third, BASE, 'Second fix')
+  assert.ok(brief(first).includes(`git diff ${HEAD2}..${third}`))
+  assert.doesNotMatch(brief(last), /merge-base --is-ancestor/)
+})
+
+test('a changed base, skipped or unfinished round cannot supply a previous head', () => {
+  for (const outcome of ['failed', 'incomplete', 'running', 'skipped', 'base moved'] as const) {
+    const { registry, group, first, last } = wakeRound()
+    group.stage = 'active'
+    first.checkedOut = HEAD
+    first.checkedOutBase = BASE
+    if (outcome === 'skipped') group.skippedSeatsForHead.add(first.id)
+    first.lifecycle = outcome === 'base moved' || outcome === 'skipped' ? 'approved' : outcome
+    registry.recordSeatOutcome(last, 'failed')
+    registry.advanceRound(group.id, HEAD2, outcome === 'base moved' ? 'd'.repeat(40) : BASE, 'Updated', { force: true })
+    assert.equal(first.priorHead, null, outcome)
+  }
+})
+
 test('all temporary modes keep validation and describe evidence, budget and per-attempt reporting', () => {
   for (const mode of ['quick', 'verified', 'deep'] as const) {
     const brief = buildReviewerBrief({
@@ -195,6 +243,7 @@ test('all temporary modes keep validation and describe evidence, budget and per-
     assert.match(brief, /pr-verify.mjs" 0123456789abcdef report/)
     assert.match(brief, /typecheck, build and relevant tests/)
     assert.match(brief, /try to disprove/)
+    assert.ok(brief.includes(REVIEW_DISCOVERY) && brief.includes(REGRESSION_ATTRIBUTION))
     assert.match(brief, /Test-confirmed.*Reproduced.*Code-proven/)
     assert.equal(brief.includes('prepare base'), mode !== 'quick')
     assert.equal(brief.includes('runtime, functional and integration'), mode === 'deep')
