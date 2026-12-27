@@ -70,12 +70,12 @@ import { invalidTieredModel, tieredReviewPlan, validateTieredReview, REVIEW_TIER
 import { ReviewReservations } from './pr-review-reservations.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
 import { interactivePromptArgs, LaunchBlocked, ProjectSchedules, scheduledArgs, scheduleSessionIds, type ProjectSchedule, type ProjectScheduleInput, type ScheduleAction } from './project-schedules.js'
-import { deliveryProfile, deliveryPrompt, deliveryScope, pullRequestNumber, pullReviewProfile, pullReviewPrompt, pullReviewScope, requiresMergeApproval, validDelivery, validPullReview, validateDeliveryModel, type IssueDelivery, type PullReview } from './automation-delivery.js'
+import { deliveryProfile, deliveryPrompt, pullRequestNumber, pullReviewProfile, pullReviewPrompt, pullReviewScope, validDelivery, validPullReview, validateDeliveryModel, type IssueDelivery, type PullReview } from './automation-delivery.js'
 import { AutomationSessionCloses, type RuleSession } from './automation-session-close.js'
 import { isRuleProblem, prepareRuleBase, readRuleCheckout, readRuleWorktree, ruleProblemNeeds, RuleRefusal } from './rule-checkout.js'
 import { scheduledProfile, schedulePermissions } from './project-schedule-policy.js'
 import { DEFAULT_CONCURRENCY } from './automation-limits.js'
-import { WorkflowAutomations, AutomationLaunchRefused, type AutomationRule, type AutomationPreview } from './workflow-automations.js'
+import { WorkflowAutomations, AutomationLaunchRefused, deliveryScopeKey, type AutomationRule, type AutomationPreview } from './workflow-automations.js'
 import { assignmentStillCurrent, AUTOMATION_TEMPLATES, investigationText, type AutomationEvent, type AutomationTemplate } from './workflow-automation-source.js'
 import { journalMeetingDelivery, meetingDeliverySource, settleClosedMeeting, settleHostDelivery, settleSupersededHostDeliveries } from './workflow-meeting-journal.js'
 import { WorkflowStore, WorkflowTaskLimitError } from './workflow-store.js'
@@ -295,6 +295,7 @@ import {
 } from './meeting-reviewers.js'
 import { StripRetention, parseStripHideRequest, windowReviewerGroups } from './strip-retention.js'
 import { buildOtherCliLaunchArgs, conversationProcessArgs, helpListsFlag, incompatibleOtherCliFields, otherCliModelSelection, validateOtherCliConfig, withoutUnusableSelection, type IncompatibleField, type PerCliConfig } from './agent-cli-settings.js'
+import { assertAntigravityForkVersion, checkAntigravityForkStore, forkAntigravitySession } from './antigravity-fork.js'
 import { codexSideChatRootArgs, forkCodexThread } from './codex-side-chat.js'
 import { supportsSessionFork, isForkSessionId } from './copilot-rpc.js'
 import {
@@ -1743,7 +1744,7 @@ const projectSource: OpenSource = async (id, repository, owner, explicit, record
   return wslSource(profile.wsl, repository, () => wsl.forProfile(id), () => current()?.wsl, owner, explicit, undefined, recordCalls)
 }
 
-function automationScope(projectId:string, delivery?:IssueDelivery, pullReview?:PullReview):string|null {
+function automationScope(projectId:string, delivery?:IssueDelivery, pullReview?:PullReview, savedKey?:string):string|null {
   if (pullReview) {
     try {
       const original = desktopConfig.profiles.find(p => p.id === projectId)
@@ -1761,7 +1762,7 @@ function automationScope(projectId:string, delivery?:IssueDelivery, pullReview?:
       if (shuttingDown()) return null
       const { profile, snapshot } = projectTarget(projectId, delivery.cli)
       deliveryProfile(profile, delivery)
-      return createHash('sha256').update(JSON.stringify(deliveryScope(snapshot, delivery))).digest('hex')
+      return deliveryScopeKey(snapshot, delivery, savedKey)
     } catch { return null }
   }
   const profile=desktopConfig.profiles.find(p=>p.id===projectId)
@@ -1814,7 +1815,7 @@ function readyToCloseAutomation({ id, projectId, session: original, conversation
   if (!tab || !session || session !== original || tab.workspaceProfileId !== projectId || tab.status !== 'running'
     || !isForkSessionId(conversation) || tab.lastSessionId !== conversation || session.lastSessionId !== conversation
     || !isCatalogTab(tab, knownReviewerSessionIds) || !session.sessionBindingReady || !session.acceptsInput
-    || configWritesBlocked || shuttingDown() || workflowsPaused(projectId) || pendingRestarts.has(id) || worktreeCloses.has(id)
+    || configWritesBlocked || shuttingDown() || workflowsPaused(projectId) || pendingRestarts.has(id) || pendingForks.has(id) || worktreeCloses.has(id)
     || provisionalCatalogTabs.has(id) || session.preparingWorktree || sessionWindows.has(id) || sessionIsFocused(id)
     || tabsState.tabs.some(t => t.sideParentTabId === id || (t.id !== id && t.lastSessionId === conversation))
     || projectToolService?.hasSessionTools(id) || [...closeSummaryRequests.values()].some(request => request.tabId === id)) return false
@@ -2079,7 +2080,7 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
     },null,null,(id,session)=>{pending.tabId=id;pending.session=session})
     if (!consumed) throw new Error('Issue session did not start')
     if (pending.tabId && pending.session && managedTabs.get(pending.tabId)?.session === pending.session && current())
-      automationCloses.started(pending.tabId, pending.session, rule, { kind:'delivery', separateApproval:requiresMergeApproval(delivery) }, prompt)
+      automationCloses.started(pending.tabId, pending.session, rule, { kind:'delivery' }, prompt)
     return {deliveryBranch:branch}
   } catch (error) {
     if (error instanceof AutomationLaunchRefused) throw new Error('Check issue worktree and session')
@@ -2361,7 +2362,7 @@ async function launchLinuxAutomation(project:WorkspaceProfile, rule:AutomationRu
     const id=pending.tabId,session=managedTabs.get(id)?.session
     if (delivery) {
       if (session && session === pending.session && current())
-        automationCloses.started(id, session, rule, { kind:'delivery', taskId, separateApproval:requiresMergeApproval(delivery) })
+        automationCloses.started(id, session, rule, { kind:'delivery', taskId })
       return {deliveryBranch:name}
     }
     if (!session || !taskId) throw new Error('Linux investigation disconnected.')
@@ -6482,7 +6483,7 @@ async function startOtherCliTab(
   cli: OtherCli,
   titleOverride: string | null,
   worktreeRoot: string | null,
-  options: { scheduledSpawn?: typeof spawnNodePty; issueDelivery?: true; privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart; newWorktree?: true; checkSwitch?: (cwd: string) => Promise<void> },
+  options: { scheduledSpawn?: typeof spawnNodePty; issueDelivery?: true; privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart; antigravityFork?: true; newWorktree?: true; checkSwitch?: (cwd: string) => Promise<void> },
   onCreated: ((tabId: string, session: PtySession) => void) | null,
   continuation: string | null = null,
 ): Promise<DesktopState> {
@@ -6546,7 +6547,12 @@ async function startOtherCliTab(
           !(cli === 'antigravity' ? await configureAntigravityMeetingMcp(url) : meetingArgs.length))
           throw new Error('Desktop meeting tools or delivery skills unavailable')
       }
-      configArgs = [...configArgs, ...conversationProcessArgs(cli, cli === 'claude' ? null : await otherCliHelp(resolution)), ...meetingArgs]
+      const processArgs = conversationProcessArgs(cli, cli === 'claude' ? null : await otherCliHelp(resolution))
+      if (options.antigravityFork) {
+        assertAntigravityForkVersion(resolution.version)
+        if (cli !== 'antigravity' || !continuation || !processArgs.includes('--no-server')) throw new Error('Cannot resume this Antigravity fork.')
+      }
+      configArgs = [...configArgs, ...processArgs, ...meetingArgs]
     }
     inlineCodex = await supportsCodexInline(resolution)
     if (!side && (cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
@@ -6767,6 +6773,100 @@ async function forkWslSideChat(parent: DesktopSessionTab, profile: WorkspaceProf
       throw new Error(`Fork ${fork.id} was saved, but its side terminal could not open: ${reason} Resume that ID in ${target.name} to recover it.`)
     }
   } finally { release() }
+}
+
+/** Fork into a regular tab only after the separate writable-fork confirmation. Never a side chat fallback. */
+async function forkAntigravityTab(tabId: string, sourceId: string, title: string): Promise<DesktopState> {
+  if (pendingForks.has(tabId)) throw new Error('A fork is already in progress for this tab.')
+  const original = switchSource(tabId)
+  const { tab, profile, session } = original
+  const cli = 'antigravity'
+  const settings = switchSettings(profile, cli)
+  const stale = 'Wait for the current Antigravity session to finish and check its saved ID before forking.'
+  const current = () => {
+    const live = switchSource(tabId)
+    if (live.source !== original.source || live.session !== session || !session?.acceptsInput || session.status !== 'running'
+      || live.tab.cli !== cli || live.tab.status !== 'running' || live.tab.invalidWslWorktree || live.tab.lastSessionId !== sourceId
+      || session.lastSessionId !== sourceId || switchSettings(live.profile, cli) !== settings) throw new Error(stale)
+  }
+  current()
+  if (!session || !isForkSessionId(sourceId)) throw new Error(stale)
+  if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error('Close a tab before forking.')
+  assertSavedTabCapacity(profile.id)
+  const release = holdStartingWorkspace(profile.id)
+  const copy = async () => {
+    const folder = await switchFolder(original)
+    const { cwd } = folder
+    const check = async (path: string) => {
+      current()
+      const fresh = await switchFolder(original)
+      if (path !== cwd || fresh.cwd !== cwd || fresh.identity !== folder.identity) throw new Error(stale)
+      current()
+    }
+    const name = title.trim() || `Fork of ${tab.title}`.slice(0, 120)
+    const privateOverrides = tab.privateOverrides === true
+    const protect = switchRecipients.has(tabId) || isProtectedSession(sourceId)
+    if (protect) assertProtectionWritable()
+    const source = sourceId.toLowerCase()
+    let id: string
+    if (profile.wsl) {
+      const launchId = wslLaunchIds.get(session)
+      if (!launchId) throw new Error(stale)
+      const root = tab.wslWorktree?.path
+      const client = await wslSessionClient(profile, root, tabId)
+      await check(cwd)
+      id = await client.call({ op: 'antigravity-fork', sourceId: source, launchId })
+      const claims = wslDiscovery(profile.id, root).claims
+      if (!isForkSessionId(id) || id.toLowerCase() === source || claims.has(id.toLowerCase())) throw new Error('Linux did not return an independent Antigravity conversation.')
+      id = id.toLowerCase()
+      claims.add(id)
+    } else {
+      const resolution = await otherCliResolution(cli, true)
+      const env = otherCliEnvironment(cli, resolution, true)
+      if (!await ownsDiscoveredCloseSummary(cli, source, session.processId, env)) throw new Error(stale)
+      current()
+      let finish: ReturnType<typeof beginAntigravityImport> | undefined
+      let claimed = false
+      try {
+        id = await forkAntigravitySession(resolution, cwd, env, source, async () => {
+          await check(cwd)
+          if (!await ownsDiscoveredCloseSummary(cli, source, session.processId, env)) throw new Error(stale)
+          current()
+          finish = beginAntigravityImport({ ...resolution, cwd, env })
+        })
+        claimed = claimOtherCliSession(id)
+        if (!claimed) throw new Error('The returned Antigravity session is already in use.')
+      } finally { finish?.(claimed) }
+    }
+    try {
+      if (protect) await protectSession(id)
+      await check(cwd)
+      if (profile.wsl) {
+        return await startWslTab(profile, {
+          cli, id, title: name, preset: profile.permissionPreset, launch: { ...profile.launch, worktree: false },
+          config: profile.otherCli?.antigravity, resumeMode: 'auto-resume', requireStored: true, antigravityFork: true,
+        }, privateOverrides, undefined, tab.wslWorktree, check)
+      }
+      return await startOtherCliTab(profile, cli, name, folder.worktreePath ?? null, {
+        privateOverrides, antigravityFork: true,
+        checkSwitch: async path => {
+          await check(path)
+          await checkAntigravityForkStore(id, path, process.env)
+          current()
+        },
+      }, null, id)
+    } catch (error) {
+      throw new Error(`Antigravity saved fork ${id}. Could not open its tab. ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  // Forking takes over a rule-launched session. Keep its original tab even after focus moves to the copy.
+  automationCloses.forget(tabId)
+  const operation = copy()
+  pendingForks.set(tabId, operation)
+  try { return await operation } finally {
+    release()
+    pendingForks.delete(tabId)
+  }
 }
 
 async function forkSideChat(tabId: string, sourceSessionId: string, title: string): Promise<DesktopState> {
@@ -19528,6 +19628,13 @@ ipcMain.handle('desktop:use-cli-settings', (event, tabId: unknown, keys: unknown
     throw new Error('Invalid session tab settings')
   }
   return useCliSettingsForTab(tabId, keys as string[])
+})
+ipcMain.handle('desktop:fork-antigravity-tab', (event, tabId: unknown, sourceId: unknown, title: unknown) => {
+  assertTrustedIpcSender(event)
+  if (typeof tabId !== 'string' || !isForkSessionId(sourceId) || typeof title !== 'string' || title.length > 120) {
+    throw new Error('Invalid Antigravity fork request')
+  }
+  return forkAntigravityTab(tabId, sourceId, title)
 })
 ipcMain.handle('desktop:fork-side-chat', (event, tabId: unknown, sourceSessionId: unknown, title: unknown) => {
   assertTrustedIpcSender(event)

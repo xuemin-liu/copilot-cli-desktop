@@ -105,6 +105,8 @@ export interface WslSession {
    * `forkFrom`: the stored Claude Code conversation it copies until it has one of its own.
    */
   side?: { forkFrom?: string }
+  /** First launch of an independent, writable Antigravity fork. */
+  antigravityFork?: true
 }
 
 /** Copies a stored conversation of this folder for a side chat. No conversation text leaves Linux. */
@@ -274,6 +276,7 @@ export type WslRequest =
   | { op: 'usage'; cursor: import('./wsl-usage.js').UsageCursor | null }
   | { op: 'quota'; cli: 'copilot' | 'codex'; check?: string }
   | { op: 'session-title'; source: LinuxSwitchSource }
+  | { op: 'antigravity-fork'; sourceId: string; launchId: string }
   | { op: 'session-folder' }
   | { op: 'session-export'; source: LinuxSwitchSource }
   | { op: 'transfer-ready'; cli: SessionCli; id: string | null; launchId: string; linked?: { project: string; branch: string | null } }
@@ -356,6 +359,7 @@ interface Responses {
   usage: import('./wsl-usage.js').UsagePage | null
   quota: import('./wsl-linux-quota.js').LinuxQuota | null
   'session-title': string | null
+  'antigravity-fork': string
   'session-export': SessionTransfer | null
   'transfer-ready': boolean
   'session-folder': string

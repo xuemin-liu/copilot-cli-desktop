@@ -771,7 +771,10 @@ button:disabled {
   flex: 0 0 28px;
 }
 .terminal-pull-action-slot:empty { display: none; }
-.session-pane-header:has(.terminal-pull-action) { gap: 2px; padding-inline: 5px; }
+/* The preview button follows focus. Reserve its space in a split so the main toolbar keeps the same rows. */
+.terminal-area-split .session-pane-header:has(> .session-fork) .terminal-pull-action-slot:empty { display: flex; height: 28px; }
+.session-pane-header:has(.terminal-pull-action),
+.terminal-area-split .session-pane-header:has(> .session-fork) { gap: 2px; padding-inline: 5px; }
 .terminal-pull-dialog { width: min(560px, calc(100% - 32px)); color: inherit; max-height: calc(100vh - 32px); overflow: auto; }
 .terminal-pull-dialog::backdrop { background: rgb(4 6 10 / 72%); }
 .terminal-pull-url, .terminal-pull-dialog h3 { overflow-wrap: anywhere; }
@@ -1622,6 +1625,9 @@ button:disabled {
   font-size: 12px;
 }
 .session-pane-focused .session-pane-header { border-bottom-color: #4f88ff; }
+/* A docked pane can be just 480px wide. Keep the title readable and the trailing actions inside it. */
+.session-pane-header:has(> .session-fork) { flex-wrap: wrap; flex-shrink: 0; justify-content: flex-end; }
+.session-pane-header:has(> .session-fork) .session-pane-title { flex-basis: 8rem; }
 .session-pane-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-pane-header button { padding: 4px 8px; font-size: 12px; }
 .session-pane-header .icon-button { flex: 0 0 28px; padding: 0; font-size: 17px; }
@@ -2598,7 +2604,7 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
   min-width: 0;
   box-sizing: border-box;
 }
-.workflow-automations label.workflow-review-consent, .workflow-review-start label.workflow-review-consent {
+.workflow-review-start label.workflow-review-consent {
   display: flex;
   align-items: flex-start;
   gap: 6px;

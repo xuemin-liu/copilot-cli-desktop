@@ -58,7 +58,7 @@ const configuredPath = directories.length > 0
 // A connected workspace can outlive an nvm installation. Check before resolving a CLI, including
 // before operations that mask errors or change state. Git checks at its own resolution point.
 const cliRequests: ReadonlySet<WslRequest['op']> = new Set([
-  'launch', 'connect', 'side-fork', 'cli-version', 'clis', 'quota', 'tier-catalog',
+  'launch', 'connect', 'side-fork', 'antigravity-fork', 'cli-version', 'clis', 'quota', 'tier-catalog',
   'switch-read', 'switch-create', 'packs', 'change-pack', 'plugins', 'change-plugin',
 ])
 const picker = profileId === 'picker'
@@ -495,6 +495,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       }
       return shared
     }
+    case 'antigravity-fork': return discoveries.forkAntigravity(root, request.sourceId, request.launchId, sideForks.signal)
     case 'side-fork': return linuxSideFork(root, request, sideForks.signal)
     case 'launch': {
       if (request.session.side) return linuxSideSession(root, request.session)
@@ -645,7 +646,7 @@ const reader = new FrameReader(({ id, request, publishResult, approvalResult, ch
   }
   if (stopping) return
   const work = handle(request as WslRequest, id)
-  if (['change-pack', 'side-fork', 'worktree', 'worktree-cleanup'].includes((request as WslRequest).op)) packWrites.add(work)
+  if (['change-pack', 'side-fork', 'antigravity-fork', 'worktree', 'worktree-cleanup'].includes((request as WslRequest).op)) packWrites.add(work)
   void work.then(result => send({ id, result })).catch(error => {
     // Use the bootstrap signal so a long path cannot crowd the recovery steps out of the error frame.
     if (error instanceof WslToolDirectoryError) {

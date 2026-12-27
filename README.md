@@ -30,7 +30,7 @@ handle, only input/output/resize events.
 - **Review and fix pull requests from chat**. Type __fix-pr__ in one project chat and __review-pr__ in another. Each uses the current branch’s PR, or you can supply its number or URL. The reviewer posts findings, the author pushes fixes and replies, and the reviewer checks the updated commit. Desktop includes both commands and their watcher. [PR workflows](docs/workflow-followups.md#starting-from-chat)
 - **Automation → Fix issue with deliver-pr** starts an interactive CLI session in a new worktree for a newly assigned GitHub issue. Pick a local repository project, enter `owner/repo`, choose the assignment trigger and list trusted assigners. Select an available CLI, model and supported reasoning effort, then save in **Preview**. Start a matching preview yourself or choose **Enable Automatic for new events**. Existing assignments are skipped. Editing returns the rule to Preview.
   - Desktop must be running with GitHub CLI signed in. Each session starts from the default branch's current commit on GitHub, fetched when needed, so your own checkout can be behind or have unsaved work. Its `origin` needs matching fetch and push destinations. Check **Preview history** for a blocked start or the session branch. Review changes to project settings by editing and saving the rule again.
-  - **Require separate merge approval** is off for new delivery rules. The session may merge its PR after plan review, PR review and successful checks. Turn it on to have the session stop until you ask it to merge. Rules saved before this setting was added keep requiring approval until you uncheck it.
+  - **Merge and cleanup.** Starting `deliver-pr` manually or through automation authorizes it to merge that task’s PR after reviews and checks pass, then delete its task branches when safe. This applies to new starts from existing rules and pending previews, even if the rule previously required separate approval. Running sessions keep their original instructions. Local branches still checked out in a worktree are kept.
   - The session uses the same permission limits as project schedules. It can edit files, test, push a task branch and open a PR. Check **Needs you** for approval requests. Pausing prevents new launches and leaves existing delivery tabs open. Open **Limits** on a saved rule to change its daily starts (default three per UTC day, or choose Unlimited) and shared project concurrency (default two). Rules have no lifetime start limit.
   - When the CLI returns to idle after working and GitHub confirms the issue is closed, Desktop frees the worker slot. If GitHub confirms completion and the CLI finished work after closure, Desktop can also [close the original tab](docs/workflow-automations.md#when-tabs-close) while keeping its history and worktree.
   - **Investigate** remains the default read-only action. Failed CI checks support investigation only.
@@ -77,6 +77,7 @@ handle, only input/output/resize events.
 - The **Fork into side chat** button (overlapping speech bubbles in the session header) keeps a main conversation on the left and an independent,
   resizable conversation on the right. Side chats use read/search-only model tools,
   including after restart, and can be closed without stopping the main session.
+  Antigravity offers [Fork into new tab](#fork-an-antigravity-conversation) with normal workspace permissions.
 - **Review meetings** let other sessions, in any project and with any model, review one session's plan or uncommitted
   changes. Say "start a meeting to review your plan" in one session and "join meeting <id>" in the others; the desktop
   passes the rounds between them until every reviewer agrees. An agent outside the desktop, such as Claude Code or Codex CLI,
@@ -504,6 +505,22 @@ the CLI or change the saved conversation.
 Run `pnpm popout:check` for the isolated real Electron/CLI regression check
 (requires an installed Copilot CLI; model responses come from a loopback fixture).
 
+## Fork an Antigravity conversation
+
+In a running Antigravity tab, wait for a reply to finish and choose **Fork into new tab** in the session header.
+Check the saved conversation ID and title, then confirm. The original stays open. The new tab starts with a copy of
+the saved history and has its own ID. Subsequent messages stay separate.
+
+**The fork can edit shared files.** It uses the workspace's normal Antigravity permissions in the same folder or
+linked worktree. Artifacts can still belong to the original conversation. Configured MCP servers and hooks may run.
+Use a separate worktree if you need independent file changes.
+
+Desktop requires Antigravity CLI 1.6.4 or newer on the host or in the selected WSL distribution.
+It uses [ACP session forking](https://antigravity.google/docs/ide/extensions/acp/) without sending a prompt.
+Desktop checks that the running CLI owns the saved session and that it belongs to one folder. If you switched
+sessions inside the CLI and the ID is stale, reopen the intended session first. If the new tab fails to open,
+check Antigravity history for the saved copy before retrying.
+
 ## Side chats
 
 Click the **Fork into side chat** button (overlapping speech bubbles) in the header above a local or [WSL](#side-chats-in-wsl) terminal, check the source session UUID,
@@ -543,7 +560,7 @@ after Desktop restarts. If anything cannot be verified, no process starts and th
 - **An interrupted fork** may have saved a copy. Check the CLI's own session list before forking again. If you run
   `wsl --shutdown` during a Copilot fork, a hidden staging folder can remain in the Copilot session store. A later fork removes it
   once it is an hour old.
-- Skills, meetings, Chat, attachments, Browser and terminal helpers are not available to a side chat. Antigravity cannot fork.
+- Skills, meetings, Chat, attachments, Browser and terminal helpers are not available to a side chat. Antigravity uses [a separate tab](#fork-an-antigravity-conversation).
 
 After building, `node scripts/wsl-side-chat-check.mjs <distribution>` checks this in the real app with your installed Linux
 Copilot CLI, a disposable Linux home and a local mock model.
@@ -1444,6 +1461,7 @@ Neither window width nor tab visibility changes which features the session suppo
 
 In the main window, the branch icon opens **Git**, the globe opens **Browser**, and **↻** restarts the session.
 The overlapping speech bubbles open [Fork into side chat](#side-chats-in-wsl) for a running Copilot CLI, Claude Code or Codex session.
+Antigravity offers [Fork into new tab](#fork-an-antigravity-conversation).
 You can also open the session in a separate window or close it. In the separate window, the globe brings the session’s browser page forward.
 You can also choose **Restart** or **Return to main window**. Both windows offer **Skills**. Choose a skill, confirm that
 the prompt is visible, add your request and press Enter when ready.

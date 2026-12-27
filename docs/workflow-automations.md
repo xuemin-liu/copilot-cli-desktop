@@ -15,14 +15,17 @@ and allowed actor identities. Local and WSL Git projects support all three trigg
 ## Issue delivery
 
 For assigned issues, choose **Fix issue with deliver-pr** to open an interactive session in a separate worktree.
-**Require separate merge approval** is off by default for new delivery rules. Both **Start issue fix** and
-**Enable Automatic for new events** let the session merge the PR for that issue after the required reviews and
-checks pass. Repository protections and CLI permissions still apply. Check the box to stop before merging
-until you directly request the merge.
+Starting **deliver-pr** directly, choosing **Start issue fix** or enabling **Automatic** authorizes the session to
+merge the task’s PR after plan review, PR review and successful checks. Repository protections and CLI permissions
+still apply. A direct instruction to stop before merging takes precedence.
 
-Older delivery rules keep requiring separate approval. To change one, edit the rule, uncheck the box and save it
-in Preview. Enable Automatic again if desired. Edits apply to future starts. Existing sessions keep their original
-instructions, and preview history shows the merge policy for each entry.
+**After upgrading**, new starts from existing delivery rules and pending previews have this permission too, even if
+the rule previously required separate approval. Automatic rules stay automatic. You do not need to save the rule
+again. Sessions already started keep their original instructions.
+
+Once the merge is confirmed, the session can delete its own task branches if their tips match and there is no
+remaining work or dependent PR. It keeps and reports local branches still checked out in a worktree. For example,
+it can delete the remote branch while leaving the local branch in the session’s worktree.
 
 **Starting point.** Every issue delivery starts from the default-branch commit GitHub reports at that moment. If the project
 does not have it yet, Desktop fetches that branch first, so nobody has to pull. The fetch updates only
@@ -151,10 +154,9 @@ worktrees on close. **Reopen last closed session** still refers to tabs you clos
 Desktop waits for a quiet, idle prompt and checks for up to ten minutes after a completion signal. It skips focused
 tabs, popouts, tabs with side chats, open session tools, drafts, pending approvals and ongoing reviews or handoffs.
 If you take over the conversation, including by queuing a message while the CLI works, close the tab yourself.
-Answering a recognized permission, folder trust or question prompt still allows automatic closure. An issue delivery
-can also wait at the idle prompt for your separate request to merge. Pausing this automation, restarting or unloading
-the session, or restarting Desktop cancels automatic closure. An unverified session stays open and still counts
-toward the tab limit.
+Answering a recognized permission, folder trust or question prompt still allows automatic closure. Pausing this automation,
+restarting or unloading the session, or restarting Desktop cancels automatic closure. An unverified session stays
+open and still counts toward the tab limit.
 
 ## Limits
 

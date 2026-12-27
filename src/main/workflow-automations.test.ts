@@ -5,10 +5,9 @@ import {DatabaseSync} from 'node:sqlite'
 import {mkdtemp,rm,readFile} from 'node:fs/promises'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
-import {WorkflowAutomations,AutomationLaunchRefused,type AutomationHost} from './workflow-automations.js'
+import {WorkflowAutomations,AutomationLaunchRefused,deliveryScopeKey,type AutomationHost} from './workflow-automations.js'
 import {AssignmentMemory,assignmentStillCurrent,readAutomationEvents} from './workflow-automation-source.js'
 import {GithubReadFailed} from './workflow-github.js'
-import {deliveryScope} from './automation-delivery.js'
 import {AutomationSessionCloses} from './automation-session-close.js'
 import {createTab, EMPTY_TABS_STATE} from './session-tab-machine.js'
 import type {LiveDelivery} from './issue-delivery-workers.js'
@@ -313,40 +312,83 @@ test('replacing a preview respects the history cap and never evicts uncertain ev
   assert.equal(h.store.rules()[0]!.health,'history limit')
   assert.equal(h.launches(),0)
 }))
-test('a changed merge policy cannot reuse a saved approval-only launch scope',async()=>fixture(async h=>{
-  const delivery={cli:'codex',model:'example',reasoningEffort:'high',requireMergeApproval:true} as const
-  h.host.scopeKey=(_,choice)=>choice?createHash('sha256').update(JSON.stringify(deliveryScope('snapshot',choice))).digest('hex'):null
-  await h.store.configure('project','owner/repo','assigned-issue',['assigner'],undefined,delivery)
-  h.assign();await h.store.tick();h.reopen()
-  const rule=h.store.rules()[0]!
-  assert.deepEqual(rule.delivery,delivery)
-  const db=new DatabaseSync(h.path)
-  try{db.prepare('UPDATE rules SET value=? WHERE id=?').run(JSON.stringify({...rule,delivery:{...delivery,requireMergeApproval:false}}),rule.id)}
-  finally{db.close()}
-  await assert.rejects(h.store.setMode(rule.id,'automatic',rule.revision),/settings changed/)
-  await assert.rejects(h.store.startPreview(h.store.previews()[0]!.id),/project settings/)
-  assert.equal(h.launches(),0)
-}))
+const deliveryChoice={cli:'codex',model:'example',reasoningEffort:'high'} as const
+for(const approval of [undefined,true,false])for(const automatic of [false,true]){
+  test(`existing delivery survives rewrites and settings checks (approval=${approval}, automatic=${automatic})`,async()=>fixture(async h=>{
+    let snapshot='snapshot'
+    h.host.scopeKey=(_,choice,_review,saved)=>choice?deliveryScopeKey(snapshot,choice,saved):null
+    h.host.ready=()=>false
+    await h.store.configure('project','owner/repo','assigned-issue',['assigner'],undefined,deliveryChoice)
+    const initial=h.store.rules()[0]!
+    const scope=['deliver-pr','snapshot','codex','example','high']
+    const hash=(parts:unknown[])=>createHash('sha256').update(JSON.stringify(parts)).digest('hex')
+    assert.equal(initial.scopeKey,hash(scope))
+    if(automatic)await h.store.setMode(initial.id,'automatic',initial.revision)
+    h.assign();await h.store.tick()
+    const rule=h.store.rules()[0]!, preview=h.store.previews()[0]!
+    const scopeKey=hash(approval===false?[...scope,false]:scope)
+    const delivery=approval===undefined?deliveryChoice:{...deliveryChoice,requireMergeApproval:approval}
+    const db=new DatabaseSync(h.path)
+    try{
+      db.prepare('UPDATE rules SET value=? WHERE id=?').run(JSON.stringify({...rule,delivery,scopeKey}),rule.id)
+      db.prepare('UPDATE previews SET value=? WHERE id=?').run(JSON.stringify({...preview,delivery}),preview.id)
+      const other={...preview,id:randomUUID(),key:'github/owner/repo/issue/2',state:'stale'}
+      db.prepare('INSERT INTO previews VALUES(?,?,?,?,?,?)').run(other.id,rule.id,rule.revision,other.key,other.version,JSON.stringify(other))
+      h.reopen()
+      for(let i=0;i<2;i++){h.advance();await h.store.tick()}
+      h.reopen()
+      assert.deepEqual(h.store.rules()[0],{...rule,scopeKey})
+      assert.deepEqual(h.store.previews(),[other,preview])
+      assert.equal(db.prepare("SELECT json_type(value,'$.delivery.requireMergeApproval') AS flag FROM rules").get()?.flag,null)
+    }finally{db.close()}
 
-test('editing merge approval invalidates a legacy preview and preserves its original settings',async()=>fixture(async h=>{
-  const delivery={cli:'codex',model:'example',reasoningEffort:'high'} as const
-  await h.store.configure('project','owner/repo','assigned-issue',['assigner'],undefined,delivery)
-  h.assign();await h.store.tick();h.reopen()
-  const preview=h.store.previews()[0]!
-  assert.deepEqual(preview.delivery,delivery)
-  assert.deepEqual(h.store.rules()[0]!.delivery,delivery)
-  await h.store.configure('project','owner/repo','assigned-issue',['assigner'],preview.ruleId,{...delivery,requireMergeApproval:false})
-  await assert.rejects(h.store.startPreview(preview.id),/stale/)
-  h.advance();h.assign();await h.store.tick();h.reopen()
-  const [fresh,original]=h.store.previews()
-  assert.deepEqual(original?.delivery,delivery)
-  assert.equal(fresh?.delivery?.requireMergeApproval,false)
-  h.host.launch=async rule=>{
-    assert.equal(rule.delivery?.requireMergeApproval,false)
-    return {deliveryBranch:'desktop-manual'}
+    // Neither stored fingerprint can authorize different live settings.
+    for(const change of [{model:'other'},{reasoningEffort:'low'},{cli:'copilot' as const}])
+      assert.notEqual(deliveryScopeKey(snapshot,{...deliveryChoice,...change},scopeKey),scopeKey)
+    snapshot='changed'
+    h.host.ready=()=>true
+    h.advance();await h.store.tick()
+    assert.match(h.store.rules()[0]!.health,/settings changed/)
+    await assert.rejects(h.store.setMode(rule.id,'automatic',rule.revision),/settings changed/)
+    await assert.rejects(h.store.startPreview(preview.id),/project settings/)
+    assert.equal(h.launches(),0)
+
+    snapshot='snapshot'
+    h.host.launch=async(current,_event,authorized)=>{
+      assert.deepEqual(current.delivery,deliveryChoice)
+      assert.equal(authorized(),true)
+      return {deliveryBranch:'desktop-legacy'}
+    }
+    if(automatic){h.advance();await h.store.tick()}
+    else{
+      await h.store.startPreview(preview.id)
+      await h.store.setMode(rule.id,'automatic',rule.revision)
+    }
+    h.reopen()
+    assert.equal(h.store.rules()[0]!.mode,'automatic')
+    assert.equal(h.store.previews().find(p=>p.id===preview.id)?.deliveryBranch,'desktop-legacy')
+  }))
+}
+
+test('only stored deliveries accept the legacy boolean and reject malformed records',async()=>fixture(async h=>{
+  for(const requireMergeApproval of [true,false]){
+    const legacy={...deliveryChoice,requireMergeApproval}
+    await assert.rejects(h.store.configure('project','owner/repo','assigned-issue',['assigner'],undefined,legacy),/Invalid issue delivery/)
   }
-  await h.store.startPreview(fresh!.id)
-  assert.equal(h.store.previews()[0]?.deliveryBranch,'desktop-manual')
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'],undefined,deliveryChoice)
+  h.assign();await h.store.tick()
+  const rule=h.store.rules()[0]!, preview=h.store.previews()[0]!
+  const db=new DatabaseSync(h.path)
+  try{
+    for(const extra of [{requireMergeApproval:false,other:true},{requireMergeApproval:true,model:42},
+      ...[null,'false',0,{},[]].map(requireMergeApproval=>({requireMergeApproval}))]){
+      const delivery={...deliveryChoice,...extra}
+      db.prepare('UPDATE rules SET value=? WHERE id=?').run(JSON.stringify({...rule,delivery}),rule.id)
+      db.prepare('UPDATE previews SET value=? WHERE id=?').run(JSON.stringify({...preview,delivery}),preview.id)
+      assert.throws(()=>h.store.rules(),/Invalid stored issue delivery/)
+      assert.throws(()=>h.store.previews(),/Invalid stored issue delivery/)
+    }
+  }finally{db.close()}
 }))
 
 /** Real reservation, dispatch, clock and SQLite store. Only the interactive process and GitHub are simulated. */
@@ -651,7 +693,7 @@ test('reset or a different conversation must work again, and a failed release wr
 }))
 
 test('issue delivery is opt-in, revision-bound and survives restart without double launching',async()=>fixture(async h=>{
-  const delivery={cli:'codex',model:'example',reasoningEffort:'high',requireMergeApproval:false} as const
+  const delivery=deliveryChoice
   await assert.rejects(h.store.configure('project','owner/repo','default-ci',['actions'],undefined,delivery))
   await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
   const old=h.store.rules()[0]!
