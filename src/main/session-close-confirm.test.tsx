@@ -413,10 +413,11 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
         onShowLog={noop}
         onCreate={noop}
         onOpenBrowser={noop}
+        desktopControlAllowed
         chatControl={chatControl}
       />,
     )
-    assert.deepEqual(browserActions(workspaceHtml), ['Open browser', 'Open session chat', 'Restart Main session'])
+    assert.deepEqual(browserActions(workspaceHtml), ['Open browser', 'Open session chat', 'Restart Main session', 'Desktop control'])
     assert.match(workspaceHtml, /data-close-session-id="tab-main"/)
     assert.match(workspaceHtml, /data-close-session-id="tab-side"/)
     assert.match(workspaceHtml, /title="Close session \(Shift\+click to skip confirmation\)"/)
@@ -487,6 +488,8 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
         multipleDocuments
         toolsControl={<button>New tab</button>}
         gitControl={<button>Git</button>}
+        desktopControl={{ allowed: true, ready: true, view: undefined }}
+        chatControl={chatControl}
         error={null}
         onReturn={noop}
         onClose={noop}
@@ -499,8 +502,10 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
     assert.equal(headerButtons[0], '<button>New tab</button>')
     assert.match(headerButtons[1] ?? '', /aria-label="Rename from chat history"/)
     assert.equal(headerButtons[2], '<button>Git</button>')
+    assert.deepEqual(browserActions(singleDocWindowHtml), ['Show browser', 'Restart Main session'])
+    assert.deepEqual(browserActions(multiDocMainHtml), ['Show browser', 'Open session chat', 'Restart Main session', 'Desktop control'])
     for (const html of [singleDocWindowHtml, multiDocMainHtml]) {
-      assert.match(html, /aria-label="Show browser"[^>]*><svg\b.*?<\/svg><\/button><button[^>]*aria-label="Restart Main session"/)
+      assert.match(html, /aria-label="Show browser"[^>]*><svg\b/)
       assert.doesNotMatch(html, />Show browser</)
     }
     assert.match(multiDocMainHtml, /data-close-session-id="tab-main"/)

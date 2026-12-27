@@ -197,10 +197,10 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
                     aria-label={`Restart ${tab.title}`}
                     title="Restart this session, keeping the same conversation, its model and its saved permissions">↻</button>
                 )}
+                {showDesktop && (
+                  <DesktopControlToggle view={desktopControl[tab.id]} open={desktopPanels.has(tab.id)} onToggle={() => toggleDesktopPanel(tab.id)} />
+                )}
               </span>
-              {showDesktop && (
-                <DesktopControlToggle view={desktopControl[tab.id]} open={desktopPanels.has(tab.id)} onToggle={() => toggleDesktopPanel(tab.id)} />
-              )}
               {keepGoingAvailable(tab) && <button type="button" className="icon-button session-keep-going-toggle" aria-pressed={keepGoingShown(tab)}
                 aria-label={`Keep going and scheduled prompts for ${tab.title}`} title="Keep going and scheduled prompts" onClick={() => toggleKeepGoingPanel(tab.id)}>⟳</button>}
               {!documentWindows && onPopOut && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button" title="Open in new window" aria-label={`Open ${tab.title} in new window`} onClick={() => onPopOut(tab.id)}>↗</button>}

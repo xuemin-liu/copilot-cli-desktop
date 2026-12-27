@@ -584,16 +584,18 @@ if (!process.versions.electron) {
         assert.equal(await ui(`(() => {
           const pane = document.querySelector('.session-pane-visible');
           const bounds = pane.getBoundingClientRect();
-          const [browser, chat, restart] = ['.session-browser-toggle', '.session-chat-toggle', '.session-restart']
-            .map(selector => pane.querySelector(selector).getBoundingClientRect());
+          const actions = ['.session-browser-toggle', '.session-chat-toggle', '.session-restart'];
+          if (${!tab.cli}) actions.push('.session-desktop-toggle');
+          const [browser, chat, restart, desktop] = actions.map(selector => pane.querySelector(selector).getBoundingClientRect());
+          if (desktop && (desktop.left < restart.right || desktop.top !== restart.top)) return false;
           if (browser.right > chat.left || chat.right > restart.left || browser.top !== restart.top
             || chat.bottom <= browser.top || chat.top >= browser.bottom) return false;
-          return ['.terminal-pull-action', '.session-fork', '.session-browser-toggle', '.session-chat-toggle', '.session-restart', '.session-close'].every(selector => {
+          return ['.terminal-pull-action', '.session-fork', ...actions, '.session-close'].every(selector => {
             const button = pane.querySelector(selector);
             const rect = button.getBoundingClientRect();
             return rect.left >= bounds.left && rect.right <= bounds.right && button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
           });
-        })()`), true, 'Browser, Chat and Restart stay together and controls remain reachable in a 480px docked session: ' + tab.title)
+        })()`), true, 'Browser, Chat, Restart and Desktop Control stay together when present and controls remain reachable in a 480px docked session: ' + tab.title)
       }
 
       // The preview control moves with focus. A wrapped header must not resize the other pane's terminal.
