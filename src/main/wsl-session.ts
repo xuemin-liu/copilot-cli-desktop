@@ -13,6 +13,7 @@ import { WslPromptRelay, wslPromptRelays } from './wsl-desktop-send.js'
 import { WslClient, WslReadTimeout, type WslRelayEndpoint, type WslToolsEndpoint } from './wsl-client.js'
 import { wslCodexMcpArgs } from './wsl-codex-mcp.js'
 import { isForkSessionId, supportsSessionFork } from './copilot-rpc.js'
+import { assertAntigravityForkVersion } from './antigravity-fork.js'
 import { isRemoteSessionId } from './session-id.js'
 import { isSideChatOtherCli, otherCliSideChatWarning, SIDE_CHAT_PERMISSION_WARNING } from './side-chat.js'
 import { assertWslSideChatCommand } from './wsl-side-chat.js'
@@ -268,6 +269,13 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
     || command.args.some(arg => typeof arg !== 'string' || arg.includes('\0') || /^--worktree(?:=|$)/.test(arg))
     || (command.sessionId !== null && !isForkSessionId(command.sessionId))
     || (request.id !== null && request.id !== command.sessionId)) throw new Error('Invalid WSL launch response.')
+  if (request.antigravityFork) {
+    assertAntigravityForkVersion(command.version)
+    if (cli !== 'antigravity' || !request.requireStored || !request.id || !command.args.includes('--no-server')
+      || command.args.at(-2) !== '--conversation' || command.args.at(-1) !== request.id) {
+      throw new Error('Linux could not open this Antigravity fork.')
+    }
+  }
   if (checkTransfer && (rule || checkSwitch || !freshTransfer(request, command))) {
     throw new Error('The Linux CLI did not start a fresh conversation for the transfer.')
   }

@@ -614,7 +614,13 @@ test('SessionWorkspace strips right-panel/tool/pop-out controls from tempReviewe
     assert.doesNotMatch(codexUnbound, /disabled/)
     assert.match(codexUnbound, /title="Copy saved conversation history/)
     assert.match(forkButton(makeTab('tab-old', 'Claude', { cli: 'claude', canFork: false })), /Update Claude Code and restart this session/)
-    assert.equal(forkButton(makeTab('tab-agy', 'Agy', { cli: 'antigravity', canFork: false })), '')
+    const agy = makeTab('tab-agy', 'Agy', { cli: 'antigravity', canFork: false, lastSessionId: 'saved', status: 'running' })
+    assert.match(forkButton(agy), /aria-label="Fork into new tab"/)
+    assert.doesNotMatch(forkButton(agy), /disabled|side chat/)
+    assert.match(forkButton({ ...agy, lastSessionId: null }), /disabled/)
+    assert.match(forkButton({ ...agy, screenActivity: 'working' }), /disabled/)
+    assert.match(forkButton({ ...agy, wslDistro: 'Ubuntu' }), /Fork into new tab/)
+    assert.equal(forkButton({ ...agy, remote: true }), '')
     const codexSide = makeTab('tab-codex-side', 'Side', { cli: 'codex', sideChat: true, sideParentTabId: 'tab-codex', permissionWarning: 'Read-only sandbox; approval requests refused.' })
     const pairHtml = renderToStaticMarkup(
       <SessionWorkspace tabs={[makeTab('tab-codex', 'Codex', { cli: 'codex', canFork: true }), codexSide]} activeTabId="tab-codex-side" activeProfileId={PROFILE.id} canOpenTab
