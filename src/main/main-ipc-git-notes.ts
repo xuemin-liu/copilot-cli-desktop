@@ -10,7 +10,10 @@
  */
 import { ipcMain } from 'electron'
 import { isSessionTabId } from './external-targets.js'
-import type { GitLineAskOutcome, GitNotesRequestOutcome } from './git-diff-notes.js'
+import type {
+  GitLineAskOutcome,
+  GitNotesRequestOutcome,
+} from './git-diff-notes.js'
 import {
   composeAddDiffNotesPrompt,
   composeNoteQuestionPrompt,
