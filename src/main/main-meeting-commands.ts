@@ -93,12 +93,10 @@ import {
   MeetingGrants,
 } from './meeting-grants.js'
 import {
-  askFollowUpConfirmation,
   automationCloses,
   broadcastState,
   deliveryError,
   deliveryJournal,
-  deliveryViews,
   followUpConfirmations,
   followups,
   guestDeps,
@@ -117,15 +115,21 @@ import {
   nativeHosts,
   prPosts,
   prPostsError,
-  scheduleMeetingPump,
-  startPrLoopFromChat,
   tabsState,
   taskWarnings,
   tempReviewers,
   workflowError,
-  workflows,
   writeAppLog,
 } from './main.js'
+import {
+  deliveryViews,
+  startPrLoopFromChat,
+  workflows,
+} from './main-workflow-stores.js'
+import {
+  askFollowUpConfirmation,
+  scheduleMeetingPump,
+} from './main-reviewer-seats.js'
 import {
   managedTabs,
   shuttingDown,

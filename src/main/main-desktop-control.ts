@@ -25,11 +25,11 @@ import {
 import { sessionWindows } from './main-tool-windows.js'
 import {
   desktopConfig,
-  desktopControl,
   mainWindow,
   projectToolService,
   tabsState,
 } from './main.js'
+import { desktopControl } from './main-desktop-control-start.js'
 import { assertTrustedIpcSender } from './main-paths.js'
 import { sessionWindowId } from './main-session-windows.js'
 

@@ -25,7 +25,6 @@ import {
   broadcastState,
   deliveryError,
   deliveryJournal,
-  deliveryViews,
   desktopConfig,
   followUpConfirmations,
   guestsReady,
@@ -33,10 +32,11 @@ import {
   meetingOutbox,
   meetingWrites,
   quittingAllSessions,
-  scheduleMeetingPump,
   tabsState,
   writeAppLog,
 } from './main.js'
+import { deliveryViews } from './main-workflow-stores.js'
+import { scheduleMeetingPump } from './main-reviewer-seats.js'
 import {
   managedTabs,
   shuttingDown,

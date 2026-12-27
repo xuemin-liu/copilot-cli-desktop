@@ -37,15 +37,15 @@ import {
   sessionDialogMayBeOpen,
 } from './main-meeting-delivery.js'
 import {
-  cancelHeldInput,
   desktopConfig,
-  gitServiceInstance,
   mainWindow,
   projectTools,
   tabsState,
   toolWindows,
   wsl,
 } from './main.js'
+import { gitServiceInstance } from './main-git-service.js'
+import { cancelHeldInput } from './main-tab-selection.js'
 import { managedTabs } from './main-state.js'
 import { noteTurn } from './main-git-runtime.js'
 import { assertTrustedIpcSender } from './main-paths.js'

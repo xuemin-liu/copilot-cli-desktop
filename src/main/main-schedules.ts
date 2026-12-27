@@ -48,18 +48,20 @@ import { regularTabCount } from './session-tab-machine.js'
 import type { DesktopSendAvailability } from './types.js'
 import { sessionDialogMayBeOpen } from './main-meeting-delivery.js'
 import {
-  copilotBeingReplaced,
-  deliveryViews,
   desktopConfig,
-  failProjectSchedules,
   migrationService,
   projectSchedules,
-  startWslTab,
   tabsState,
   taskWarnings,
-  workflows,
   wsl,
 } from './main.js'
+import {
+  deliveryViews,
+  workflows,
+} from './main-workflow-stores.js'
+import { startWslTab } from './main-session-spawn.js'
+import { failProjectSchedules } from './main-send-timer.js'
+import { copilotBeingReplaced } from './main-copilot-cli.js'
 import {
   managedTabs,
   sessionOutputSequences,

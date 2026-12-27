@@ -48,21 +48,23 @@ import {
 } from './main-window-tray.js'
 import { titleRequests } from './main-close-summary.js'
 import {
-  applySessionName,
   broadcastState,
-  cancelGeneratedRename,
-  cancelHeldInput,
   desktopConfig,
   meetingHub,
   meetingOutbox,
   multipleDocuments,
   persistConfig,
-  selectSessionInMain,
   tabsState,
-  transferGrants,
   writeAppLog,
   wsl,
 } from './main.js'
+import {
+  cancelGeneratedRename,
+  cancelHeldInput,
+  selectSessionInMain,
+} from './main-tab-selection.js'
+import { applySessionName } from './main-session-close-queue.js'
+import { transferGrants } from './main-session-reopen.js'
 import {
   managedTabs,
   pendingRestarts,

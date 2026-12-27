@@ -37,10 +37,8 @@ import { regularTabCount } from './session-tab-machine.js'
 import type { WorkspaceProfile } from './types.js'
 import {
   configWritesBlocked,
-  copilotBeingReplaced,
   copilotCapabilities,
   desktopConfig,
-  latestSwitchRequest,
   otherCliLaunchResolution,
   otherCliResolution,
   persistConfig,
@@ -48,6 +46,8 @@ import {
   state,
   tabsState,
 } from './main.js'
+import { latestSwitchRequest } from './main-session-reopen.js'
+import { copilotBeingReplaced } from './main-copilot-cli.js'
 import { managedTabs } from './main-state.js'
 import { knownReviewerSessionIds } from './main-reviewer-tasks.js'
 import { validatedLaunchArgs } from './main-session-launch.js'

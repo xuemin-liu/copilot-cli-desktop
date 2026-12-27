@@ -27,7 +27,6 @@ import {
   broadcastState,
   deliveryError,
   deliveryJournal,
-  deliveryViews,
   desktopConfig,
   linuxProof,
   meetingHub,
@@ -36,6 +35,7 @@ import {
   workflowError,
   workflowStore,
 } from './main.js'
+import { deliveryViews } from './main-workflow-stores.js'
 import {
   managedTabs,
   shuttingDown,

@@ -26,12 +26,12 @@ import type { WorkspaceProfile } from './types.js'
 import { sessionDialogMayBeOpen } from './main-meeting-delivery.js'
 import { activeWorkspaceRegularTabId } from './main-tool-windows.js'
 import {
-  activeFocusedPeekTabId,
   desktopConfig,
   mainWindow,
   tabsState,
-  transferGrants,
 } from './main.js'
+import { activeFocusedPeekTabId } from './main-document-mode.js'
+import { transferGrants } from './main-session-reopen.js'
 import {
   managedTabs,
   shuttingDown,

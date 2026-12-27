@@ -66,18 +66,22 @@ import type {
   WorkspaceProfile,
 } from './types.js'
 import {
-  activateProfile,
-  addDormantSessionTab,
   broadcastState,
   desktopConfig,
   mainWindow,
   persistConfig,
-  publishRestoredTabs,
-  restoreMeetings,
-  startDormantTab,
   tabsState,
   writeAppLog,
 } from './main.js'
+import {
+  addDormantSessionTab,
+  startDormantTab,
+} from './main-dormant-tabs.js'
+import {
+  publishRestoredTabs,
+  restoreMeetings,
+} from './main-session-reopen.js'
+import { activateProfile } from './main-workspace-switch.js'
 import {
   pendingProfileRestores,
   shuttingDown,

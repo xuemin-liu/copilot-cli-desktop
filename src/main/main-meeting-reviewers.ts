@@ -55,20 +55,22 @@ import {
   guestDeps,
   guestMailbox,
   guestMcp,
-  launchMeetingReviewerSeatNow,
   linuxReviews,
   meetingGitRunner,
   meetingHub,
   meetingOutbox,
   meetingReviewers,
-  operationNotice,
-  reviewReservations,
   tabsState,
   tempReviewers,
   tieredReviews,
   writeAppLog,
   wsl,
 } from './main.js'
+import {
+  operationNotice,
+  reviewReservations,
+} from './main-workflow-stores.js'
+import { launchMeetingReviewerSeatNow } from './main-reviewer-seats.js'
 import {
   managedTabs,
   shuttingDown,

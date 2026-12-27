@@ -76,21 +76,23 @@ import {
   linuxProof,
   linuxReviews,
   meetingGitRunner,
-  openFollowups,
-  openLinuxReviews,
   openReviewQueue,
   otherCliResolution,
   prPosts,
   reviewQueue,
-  reviewReservations,
-  sweepReviewerAreas,
   tabsState,
   tempReviewers,
   tieredReviews,
   workflowNotice,
-  workflows,
   wsl,
 } from './main.js'
+import {
+  openFollowups,
+  openLinuxReviews,
+  reviewReservations,
+  sweepReviewerAreas,
+  workflows,
+} from './main-workflow-stores.js'
 import {
   managedTabs,
   shuttingDown,

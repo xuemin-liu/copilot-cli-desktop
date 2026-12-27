@@ -76,25 +76,29 @@ import {
 import { quoteTrust } from './main-file-tabs.js'
 import {
   broadcastState,
-  cancelHeldInput,
   deliveryError,
   deliveryJournal,
-  deliveryViews,
   desktopConfig,
   desktopSendsStartedAt,
   meetingHub,
   meetingOutbox,
-  reconcileDesktopSends,
-  scheduleActivityBroadcast,
   scheduleError,
   scheduleTaskEnter,
-  startDesktopSend,
   tabsState,
   tempReviewers,
-  workflows,
-  workflowSchedules,
   writeAppLog,
 } from './main.js'
+import {
+  deliveryViews,
+  workflows,
+} from './main-workflow-stores.js'
+import { scheduleActivityBroadcast } from './main-session-events.js'
+import { cancelHeldInput } from './main-tab-selection.js'
+import {
+  reconcileDesktopSends,
+  startDesktopSend,
+  workflowSchedules,
+} from './main-send-timer.js'
 import {
   managedTabs,
   sessionOutputSequences,

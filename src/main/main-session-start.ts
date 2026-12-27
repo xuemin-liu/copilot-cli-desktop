@@ -64,19 +64,21 @@ import { coldCatalogTabs } from './main-session-catalog.js'
 import { gitDiffNotesService } from './main-git-notes.js'
 import { assertMainWindowSender } from './main-file-tabs.js'
 import {
-  applySessionCwd,
   codexStartupUpdateAbort,
   desktopConfig,
   projectSchedules,
   projectToolService,
-  reviewReservations,
-  settingsWindow,
-  startSessionTab,
   tabsState,
   writeAppLog,
   wsl,
-  wslWorktreeSession,
 } from './main.js'
+import { reviewReservations } from './main-workflow-stores.js'
+import { applySessionCwd } from './main-fan-out.js'
+import {
+  startSessionTab,
+  wslWorktreeSession,
+} from './main-session-spawn.js'
+import { settingsWindow } from './main-windows.js'
 import { PACKAGE_SMOKE_ENVIRONMENT } from './main-usage-update.js'
 import {
   managedTabs,

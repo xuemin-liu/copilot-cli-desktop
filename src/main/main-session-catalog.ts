@@ -86,22 +86,26 @@ import type {
   WorkspaceProfile,
 } from './types.js'
 import {
-  addDormantSessionTab,
   configWritesBlocked,
   desktopConfig,
   mainWindow,
   otherCliLaunchResolution,
   persistConfig,
-  restartSessionTab,
-  restoreClosePosition,
-  resumeWslCatalogSession,
   sameOrInside,
   sessionFolderChecks,
-  startDormantTab,
   tabsState,
   writeProfileTabsIntoConfig,
   wsl,
 } from './main.js'
+import { restartSessionTab } from './main-session-restart-run.js'
+import {
+  addDormantSessionTab,
+  startDormantTab,
+} from './main-dormant-tabs.js'
+import {
+  restoreClosePosition,
+  resumeWslCatalogSession,
+} from './main-session-reopen.js'
 import {
   managedTabs,
   pendingProfileRestores,

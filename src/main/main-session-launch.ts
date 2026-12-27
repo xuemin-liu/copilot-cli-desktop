@@ -64,9 +64,9 @@ import { logBrowserError } from './main-tool-windows.js'
 import {
   copilotCapabilities,
   desktopConfig,
-  desktopControl,
   projectTools,
 } from './main.js'
+import { desktopControl } from './main-desktop-control-start.js'
 import { DESKTOP_STOP_SHORTCUT_LABEL } from './main-state.js'
 import { browserSessionRoot } from './main-paths.js'
 

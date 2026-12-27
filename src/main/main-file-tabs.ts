@@ -59,7 +59,6 @@ import {
   sessionLastOutputAt,
 } from './main-meeting-delivery.js'
 import {
-  activeFocusedPeekTabId,
   desktopConfig,
   mainWindow,
   multipleDocuments,
@@ -69,6 +68,7 @@ import {
   toolWindows,
   wsl,
 } from './main.js'
+import { activeFocusedPeekTabId } from './main-document-mode.js'
 import {
   managedTabs,
   sessionOutputSequences,

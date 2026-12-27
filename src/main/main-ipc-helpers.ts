@@ -33,27 +33,29 @@ import { assertSessionWorkIdle } from './main-app-update.js'
 import { pendingCatalogOpens } from './main-session-catalog.js'
 import { gitDiffNotesService } from './main-git-notes.js'
 import {
-  activateProfile,
   cliQuotaService,
   configWritesBlocked,
   copilotMaintenance,
   copilotResources,
   desktopConfig,
-  installInProgress,
   mainWindow,
   migrationService,
   multipleDocuments,
-  pendingSessionCreations,
-  preparingUpdate,
   projectTools,
   projectToolService,
   settingsWarning,
   tabsState,
   toolWindows,
-  workspaceUpgradeSource,
   wsl,
   wslTelemetry,
 } from './main.js'
+import { workspaceUpgradeSource } from './main-startup.js'
+import { pendingSessionCreations } from './main-session-spawn.js'
+import { activateProfile } from './main-workspace-switch.js'
+import {
+  installInProgress,
+  preparingUpdate,
+} from './main-ipc-settings.js'
 import { quotaState } from './main-usage-update.js'
 import {
   managedTabs,

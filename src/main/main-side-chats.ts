@@ -75,12 +75,12 @@ import {
   mainWindow,
   meetingHub,
   otherCliResolution,
-  startOtherCliTab,
-  startWslTab,
   state,
   tabsState,
   wsl,
 } from './main.js'
+import { startWslTab } from './main-session-spawn.js'
+import { startOtherCliTab } from './main-other-cli-spawn.js'
 import {
   managedTabs,
   pendingForks,

@@ -82,9 +82,7 @@ import type {
 import type { DesktopUpdateState } from './update-controller.js'
 import { reviewerTimeoutOverrideMs } from './main-pr-reviewers.js'
 import {
-  activeFocusedPeekTabId,
   broadcastState,
-  changeDocumentMode,
   cliQuotaService,
   configWritesBlocked,
   copilotCapabilities,
@@ -92,32 +90,40 @@ import {
   copilotResources,
   credentialStore,
   desktopConfig,
-  desktopControl,
   GLOBAL_TOGGLE_SHORTCUT_LABEL,
-  installInProgress,
   linuxTurns,
   mainWindow,
   multipleDocuments,
-  operationNotice,
   projectToolService,
   RELEASES_URL,
   rendererPath,
-  requestExplicitQuit,
-  resetSessionTransfers,
-  scheduleAutomaticUpdateCheck,
   settingsWarning,
-  settingsWindow,
-  showSettingsWindow,
-  sidebarView,
   state,
   tabsState,
   toolWindows,
-  unloadSessionTab,
   updateController,
-  updateTrayVisibility,
   writeAppLog,
   wslTelemetry,
 } from './main.js'
+import { operationNotice } from './main-workflow-stores.js'
+import {
+  activeFocusedPeekTabId,
+  changeDocumentMode,
+} from './main-document-mode.js'
+import {
+  requestExplicitQuit,
+  updateTrayVisibility,
+} from './main-window-close.js'
+import { unloadSessionTab } from './main-session-close-queue.js'
+import { resetSessionTransfers } from './main-session-reopen.js'
+import {
+  scheduleAutomaticUpdateCheck,
+  settingsWindow,
+  showSettingsWindow,
+} from './main-windows.js'
+import { desktopControl } from './main-desktop-control-start.js'
+import { sidebarView } from './main-ipc-workspaces.js'
+import { installInProgress } from './main-ipc-settings.js'
 import {
   GLOBAL_TOGGLE_SHORTCUT,
   shuttingDown,

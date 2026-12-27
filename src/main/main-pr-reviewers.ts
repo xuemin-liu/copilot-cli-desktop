@@ -118,24 +118,28 @@ import type { WorkspaceProfile } from './types.js'
 import {
   broadcastState,
   bundledPrWorkflows,
-  cleanupTempReviewerAreaOnly,
   desktopConfig,
   followups,
   getModelCatalog,
-  launchTempReviewerSeatNow,
   linuxReviews,
   loadForgeEvidenceForGroup,
   meetingControl,
   meetingGitRunner,
   meetingOutbox,
   meetingReviewers,
-  operationNotice,
-  reviewReservations,
-  scheduleActivityBroadcast,
   tabsState,
   tempReviewers,
   wsl,
 } from './main.js'
+import {
+  operationNotice,
+  reviewReservations,
+} from './main-workflow-stores.js'
+import { scheduleActivityBroadcast } from './main-session-events.js'
+import {
+  cleanupTempReviewerAreaOnly,
+  launchTempReviewerSeatNow,
+} from './main-reviewer-seats.js'
 import {
   managedTabs,
   shuttingDown,
