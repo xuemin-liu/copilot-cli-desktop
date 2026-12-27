@@ -1623,10 +1623,14 @@ export function SettingsApp(): JSX.Element | null {
           </select>
         </label>
         <p className="settings-disclaimer">
-          Applies to the worktree the desktop created for a session, not to an existing worktree a session was started in.
-          Nothing is lost when the worktree has no uncommitted changes: its branch is deleted too when every commit on it is
-          also on another branch, and kept otherwise. A worktree with changes is removed only after you confirm, and goes to the
-          {' '}{TRASH_LABEL}. Files Git ignores there (build output, node_modules) are deleted with it.
+          Applies when you close the session that created a worktree. Existing worktrees are kept.
+          In WSL, removal is permanent. Desktop keeps shared checkouts and those with changes, ignored files or unique commits.
+          It can delete an unchanged generated branch if another branch contains its commits.
+        </p>
+        <p className="settings-disclaimer">
+          For local worktrees, Desktop can remove a clean checkout and delete its branch if every commit is on another branch.
+          Removing a worktree with changes requires confirmation and moves it to the {TRASH_LABEL}.
+          Local cleanup includes ignored files such as build output and node_modules.
         </p>
       </section>
 

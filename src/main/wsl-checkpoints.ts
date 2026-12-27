@@ -146,7 +146,7 @@ export class WslCheckpoints {
       await client.open()
       const release = client.retainSession(() => { item.failed = true })
       const { watch } = item
-      const releaseFolder = client.retainCheckpointFolder(watch.launch, watch.folder)
+      const releaseFolder = client.retainCheckpointFolder(watch.folder)
       const done = () => { releaseFolder(); release() }
       try {
         await client.syncSessionWorktrees()

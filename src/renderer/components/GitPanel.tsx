@@ -1305,14 +1305,14 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   }, [profileId, tab, repo?.id, repo?.state, repo?.headOid, repo?.branch, branchReload, requests]) // eslint-disable-line react-hooks/exhaustive-deps
   // Worktrees: reloaded with the branches, and whenever the project view changes (a session's worktree may have appeared).
   useEffect(() => {
-    if (wsl || tab !== 'branches' || !repo || repo.state !== 'ready') return
+    if ((wsl && !active) || tab !== 'branches' || !repo || repo.state !== 'ready') return
     let stale = false
-    const priority = worktreePriority?.repoId === repo.id ? worktreePriority : null
+    const priority = !wsl && worktreePriority?.repoId === repo.id ? worktreePriority : null
     window.copilotDesktop.gitWorktrees(profileId, repo.id, priority?.path, priority?.request)
       .then(items => { if (!stale && requests.readSucceeded()) { setWorktrees({ repoId: repo.id, items }); setWorktreeError(null) } })
       .catch((cause: unknown) => { if (!stale && !requests.reportError(cause)) setWorktreeError({ repoId: repo.id, message: errorMessage(cause) }) })
     return () => { stale = true }
-  }, [wsl, profileId, tab, repo?.id, repo?.state, repo?.headOid, repo?.branch, branchReload, view, worktreePriority, requests]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [wsl, active, profileId, tab, repo?.id, repo?.state, repo?.headOid, repo?.branch, branchReload, view, worktreePriority, requests]) // eslint-disable-line react-hooks/exhaustive-deps
   const interruptAction = (relativePath: string): void => { setInterruptedAction({ profileId, relativePath }) }
   const reportActionError = (cause: unknown, owner: { id: string; key: string }, area: FeedbackArea): void => {
     const handled = requests.reportError(cause)
@@ -2149,14 +2149,18 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                     newName={newBranch} commitDraft={suggestionDraft}
                     onNewNameChange={value => setBranchDrafts(current => ({ ...current, [branchDraftKey]: value }))}
                     onCreate={() => changeBranch('create', newBranch.trim())} onSwitch={name => changeBranch('switch', name)} />
-                  {wsl && <p className="git-note">Worktree storage inspection and cache cleanup are unavailable in WSL.</p>}
-                  {!wsl && <GitWorktreeList key={JSON.stringify([profileId, repo.id])} {...(active ? { storage: { profileId, repoId: repo.id } } : {})}
-                    feedback={feedbackAt('worktree')} worktrees={worktrees && worktrees.repoId === repo.id ? worktrees.items : null} error={worktreeError?.repoId === repoId ? worktreeError.message : null} sessions={worktreeSessions}
+                  <GitWorktreeList key={JSON.stringify([profileId, repo.id])}
+                    feedback={feedbackAt('worktree')} worktrees={worktrees && worktrees.repoId === repo.id ? worktrees.items : null}
+                    error={worktreeError?.repoId === repoId ? worktreeError.message : null} sessions={worktreeSessions}
                     locked={writesLocked} onRemove={removeWorktree}
-                    onRecover={(request, ids) => runWrite('worktree', { id: repo.id, key: repo.relativePath },
-                      () => window.copilotDesktop.gitWorktreeStorageRecover(profileId, repo.id, request, ids),
-                      { progress: 'Checking selected folders for recovery…' })}
-                    onCheckGithub={path => setWorktreePriority({ repoId: repo.id, path, request: crypto.randomUUID() })} />}
+                    {...(wsl ? { onRefresh: () => setBranchReload(count => count + 1) } : {
+                      ...(active ? { storage: { profileId, repoId: repo.id } } : {}),
+                      onRecover: (request: string, ids: string[]) => runWrite('worktree', { id: repo.id, key: repo.relativePath },
+                        () => window.copilotDesktop.gitWorktreeStorageRecover(profileId, repo.id, request, ids),
+                        { progress: 'Checking selected folders for recovery…' }),
+                      onCheckGithub: (path: string) => setWorktreePriority({ repoId: repo.id, path, request: crypto.randomUUID() }),
+                    })} />
+                  {wsl && <p className="git-note">Worktree storage inspection and cache cleanup are unavailable in WSL.</p>}
                 </>
               )}
 
