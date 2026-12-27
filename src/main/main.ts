@@ -4444,20 +4444,23 @@ export async function startOtherCliTab(
   return snapshot()
 }
 
-ipcMain.handle('desktop:wsl-files', (event, target: FileTarget) => {
-  assertTrustedIpcSender(event)
-  if (filePickers.get(event.sender)?.busy) throw new Error('An attachment operation is already in progress.')
-  const picker = openAttachmentPicker(event, target)
-  filePickers.set(event.sender, picker)
-  picker.current()
-  return picker.view()
-})
-ipcMain.handle('desktop:wsl-file-action', (event, token: string, action: FileAction) => {
-  assertTrustedIpcSender(event)
-  const picker = filePickers.get(event.sender)
-  if (!picker || picker.token !== token) throw new Error('Reopen Attach files.')
-  return picker.act(action)
-})
+function registerWslFileIpc(): void {
+  ipcMain.handle('desktop:wsl-files', (event, target: FileTarget) => {
+    assertTrustedIpcSender(event)
+    if (filePickers.get(event.sender)?.busy) throw new Error('An attachment operation is already in progress.')
+    const picker = openAttachmentPicker(event, target)
+    filePickers.set(event.sender, picker)
+    picker.current()
+    return picker.view()
+  })
+  ipcMain.handle('desktop:wsl-file-action', (event, token: string, action: FileAction) => {
+    assertTrustedIpcSender(event)
+    const picker = filePickers.get(event.sender)
+    if (!picker || picker.token !== token) throw new Error('Reopen Attach files.')
+    return picker.act(action)
+  })
+}
+registerWslFileIpc()
 
 export function selectSessionInMain(tabId: string, raise = true): DesktopState {
   const target = tabsState.tabs.find((tab) => tab.id === tabId)
@@ -4649,17 +4652,20 @@ export function failProjectSchedules(): void {
   broadcastState()
 }
 
-ipcMain.handle('desktop:project-schedule-create', (event, input: ProjectScheduleInput) => {
-  assertTrustedIpcSender(event)
-  if (!projectSchedules || !input) throw new Error('Project schedules are unavailable.')
-  const { snapshot, permissions } = projectTarget(input.projectId, input.cli)
-  projectSchedules.create(input, snapshot, permissions)
-})
-ipcMain.handle('desktop:project-schedule-action', (event, id: string, action: ScheduleAction) => {
-  assertTrustedIpcSender(event)
-  if (!projectSchedules) throw new Error('Project schedules are unavailable.')
-  projectSchedules.action(id, action)
-})
+function registerProjectScheduleIpc(): void {
+  ipcMain.handle('desktop:project-schedule-create', (event, input: ProjectScheduleInput) => {
+    assertTrustedIpcSender(event)
+    if (!projectSchedules || !input) throw new Error('Project schedules are unavailable.')
+    const { snapshot, permissions } = projectTarget(input.projectId, input.cli)
+    projectSchedules.create(input, snapshot, permissions)
+  })
+  ipcMain.handle('desktop:project-schedule-action', (event, id: string, action: ScheduleAction) => {
+    assertTrustedIpcSender(event)
+    if (!projectSchedules) throw new Error('Project schedules are unavailable.')
+    projectSchedules.action(id, action)
+  })
+}
+registerProjectScheduleIpc()
 
 let scheduleStore: WorkflowSchedules | null = null
 function setScheduleStore(value: typeof scheduleStore): typeof scheduleStore { return scheduleStore = value }
@@ -8075,214 +8081,225 @@ export function settleTabsStoppedForShutdown(): void {
   refreshMenus()
 }
 
-ipcMain.handle('desktop:tools-state', (event, width: unknown) => {
-  assertTrustedIpcSender(event)
-  const actor = panelActor(event)
-  const initialWidth = typeof width === 'number' ? width : undefined
-  if (actor) projectTools().showDocument(actor.profileId, initialWidth)
-  else projectTools().showProject(desktopConfig.activeProfileId, initialWidth)
-  return projectTools().panelState(actor)
-})
-ipcMain.handle('desktop:tools-action', async (event, profileId: unknown, action: unknown) => {
-  assertTrustedIpcSender(event)
-  const windowed = toolWindows.forSender(event.sender)
-  if (typeof profileId !== 'string' || !action || typeof action !== 'object' || typeof (action as { type?: unknown }).type !== 'string') throw new Error('Invalid tools request')
-  if (windowed) {
-    // A tab's own window returns, renames or closes that tab only.
-    const request = action as { type: string; id?: unknown }
-    if (profileId !== windowed.profileId || request.id !== windowed.tabId) throw new Error('This window can only change its own tab')
-    if (request.type === 'return') { await projectTools().returnToolToPanel(profileId, windowed.tabId); return null }
-    const { expectedOwnerId: _ignored, ...own } = action as ToolsAction
-    await projectTools().action(profileId, own as ToolsAction, toolWindowActor(windowed.tabId))
-    return null
-  }
-  const actor = panelActor(event, profileId)
-  await projectTools().action(profileId, action as ToolsAction, actor)
-  return projectTools().panelState(panelActor(event, profileId))
-})
-ipcMain.handle('desktop:tool-window-state', (event) => {
-  assertTrustedIpcSender(event)
-  return toolWindowState(event.sender)
-})
-ipcMain.handle('desktop:tool-prompt-insert', (event, input: unknown) => {
-  assertTrustedIpcSender(event)
-  const entry = toolWindows.forSender(event.sender)
-  const request = input as Partial<ToolPromptInsert> | null
-  if (!entry || (!isTerminalKind(entry.kind) && entry.kind !== 'git') || !request || !isSessionTabId(request.tabId)
-    || typeof request.text !== 'string' || !request.text.trim() || request.text.length > 12_000
-    || (entry.kind === 'git' ? (typeof request.repoId !== 'string' || !/^repo-[1-9]\d{0,8}$/.test(request.repoId)) : request.repoId !== undefined)
-    || (request.resolve !== undefined && (request.resolve !== true || entry.kind !== 'git'))) throw new Error('Invalid tool prompt request')
-  return insertToolPrompt(entry, request as ToolPromptInsert)
-})
-ipcMain.handle('desktop:tool-prompt-accept', (event, id: unknown, tabId: unknown) => {
-  assertTrustedIpcSender(event)
-  const request = typeof id === 'string' ? pendingToolPrompts.get(id) : undefined
-  return Boolean(request && request.sender === event.sender && request.tabId === tabId && request.accept())
-})
-ipcMain.handle('desktop:tool-window-flushed', (event, requestId: unknown) => {
-  assertTrustedIpcSender(event)
-  const pending = typeof requestId === 'string' ? pendingToolFlushes.get(requestId) : undefined
-  if (pending?.sender === event.sender) pending.accept()
-})
-ipcMain.handle('desktop:tool-terminal-handoff', (event, profileId: unknown, tabId: unknown, frames: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof profileId !== 'string' || typeof tabId !== 'string') throw new Error('Invalid terminal scrollback request')
-  projectTools().setTerminalHandoff(profileId, tabId, frames, event.sender.id)
-})
-ipcMain.handle('desktop:tool-terminal-handoff-read', (event, profileId: unknown, tabId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof profileId !== 'string' || typeof tabId !== 'string') throw new Error('Invalid terminal scrollback request')
-  return projectTools().takeTerminalHandoff(profileId, tabId, event.sender.id)
-})
-ipcMain.handle('desktop:git-drafts', (event, profileId: unknown, tabId: unknown, drafts: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof profileId !== 'string' || typeof tabId !== 'string') throw new Error('Invalid Git tab')
-  projectTools().setGitDrafts(profileId, tabId, drafts, event.sender.id)
-})
-ipcMain.handle('desktop:git-drafts-read', (event, profileId: unknown, tabId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof profileId !== 'string' || typeof tabId !== 'string') throw new Error('Invalid Git tab')
-  return projectTools().gitDraftsFor(profileId, tabId, event.sender.id)
-})
-ipcMain.handle('desktop:tool-terminal', (event, profileId: unknown, request: unknown) => {
-  assertTrustedIpcSender(event)
-  const windowed = toolWindows.forSender(event.sender)
-  if (windowed) {
-    if (!isTerminalKind(windowed.kind) || profileId !== windowed.profileId) throw new Error('Terminal does not belong to this window')
-    return projectTools().terminalAction(windowed.profileId, request, toolWindowActor(windowed.tabId))
-  }
-  const actor = panelActor(event, profileId)
-  if (typeof profileId !== 'string' || (!actor && profileId !== desktopConfig.activeProfileId && !['read', 'resize'].includes(String((request as { action?: unknown } | null)?.action)))) throw new Error('Terminal controls belong to the current project in the main window')
-  return projectTools().terminalAction(profileId, request, actor)
-})
-ipcMain.handle('desktop:myterminal', async (event, profileId: unknown, method: unknown, args: unknown) => {
-  assertTrustedIpcSender(event)
-  const windowed = toolWindows.forSender(event.sender)
-  if (windowed) {
-    if (!isTerminalKind(windowed.kind) || profileId !== windowed.profileId || typeof method !== 'string' || !Array.isArray(args)) throw new Error('Terminal features belong to this window\'s terminal')
-    return projectTools().terminalFeature(windowed.profileId, method, args, windowed.tabId, windowed.window)
-  }
-  const actor = panelActor(event, profileId)
-  if (typeof profileId !== 'string' || (!actor && profileId !== desktopConfig.activeProfileId) || typeof method !== 'string' || !Array.isArray(args)) throw new Error('Terminal features belong to the current project')
-  const result = await projectTools().terminalFeature(profileId, method, args, undefined, BrowserWindow.fromWebContents(event.sender), actor)
-  return method === 'sessions:connectTemporary' ? projectTools().panelState(panelActor(event, profileId)) : result
-})
-ipcMain.handle('desktop:myterminal-drop', (event, profileId: unknown, paths: unknown) => {
-  assertTrustedIpcSender(event)
-  const windowed = toolWindows.forSender(event.sender)
-  if ((windowed ? !isTerminalKind(windowed.kind) || profileId !== windowed.profileId : (!panelActor(event, profileId) && profileId !== desktopConfig.activeProfileId)) || typeof profileId !== 'string' || !Array.isArray(paths) || paths.length > 1000 || !paths.every(path => typeof path === 'string')) throw new Error('Invalid terminal file drop')
-  projectTools().terminalDrop(profileId, paths)
-})
-ipcMain.handle('desktop:browser-show-main', async (event, tabId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string' || event.sender !== sessionWindows.get(tabId)?.webContents && event.sender !== mainWindow?.webContents) throw new Error('Session window mismatch')
-  const tab = tabsState.tabs.find(tab => tab.id === tabId); if (!tab) throw new Error('Session closed')
-  if (tab.tempReviewer) throw new Error('Temporary reviewer sessions do not have a tools panel or browser')
-  if (tab.reviewer) throw new Error('Sandboxed PR review sessions do not have a tools panel or browser')
-  if (projectTools().showSessionWindow(tab.id)) return
-  if (multipleDocuments) {
-    const actor = panelActor(event, tab.workspaceProfileId)
-    if (!actor || actor.sessionId !== tabId) throw new Error('Open the browser from its session window.')
-    const page = projectTools().panelState(actor).projects[0]?.tabs.find(entry => entry.kind === 'browser')
-    await projectTools().action(actor.profileId, page ? { type: 'select', id: page.id } : { type: 'add', kind: 'browser' }, actor)
-    return
-  }
-  await activateProfile(tab.workspaceProfileId)
-  lastDockedToolSession.set(tab.workspaceProfileId, tab.id)
-  selectSessionInMain(tab.id)
-  // The session's page is in its own window: bring that window forward instead of opening another page.
-  if (projectTools().showSessionWindow(tab.id)) return
-  await projectTools().action(tab.workspaceProfileId, { type: 'add', kind: 'browser' })
-  if (mainWindow && !mainWindow.isDestroyed()) { mainWindow.show(); mainWindow.focus() }
-})
+function registerToolTabIpc(): void {
+  ipcMain.handle('desktop:tools-state', (event, width: unknown) => {
+    assertTrustedIpcSender(event)
+    const actor = panelActor(event)
+    const initialWidth = typeof width === 'number' ? width : undefined
+    if (actor) projectTools().showDocument(actor.profileId, initialWidth)
+    else projectTools().showProject(desktopConfig.activeProfileId, initialWidth)
+    return projectTools().panelState(actor)
+  })
+  ipcMain.handle('desktop:tools-action', async (event, profileId: unknown, action: unknown) => {
+    assertTrustedIpcSender(event)
+    const windowed = toolWindows.forSender(event.sender)
+    if (typeof profileId !== 'string' || !action || typeof action !== 'object' || typeof (action as { type?: unknown }).type !== 'string') throw new Error('Invalid tools request')
+    if (windowed) {
+      // A tab's own window returns, renames or closes that tab only.
+      const request = action as { type: string; id?: unknown }
+      if (profileId !== windowed.profileId || request.id !== windowed.tabId) throw new Error('This window can only change its own tab')
+      if (request.type === 'return') { await projectTools().returnToolToPanel(profileId, windowed.tabId); return null }
+      const { expectedOwnerId: _ignored, ...own } = action as ToolsAction
+      await projectTools().action(profileId, own as ToolsAction, toolWindowActor(windowed.tabId))
+      return null
+    }
+    const actor = panelActor(event, profileId)
+    await projectTools().action(profileId, action as ToolsAction, actor)
+    return projectTools().panelState(panelActor(event, profileId))
+  })
+  ipcMain.handle('desktop:tool-window-state', (event) => {
+    assertTrustedIpcSender(event)
+    return toolWindowState(event.sender)
+  })
+  ipcMain.handle('desktop:tool-prompt-insert', (event, input: unknown) => {
+    assertTrustedIpcSender(event)
+    const entry = toolWindows.forSender(event.sender)
+    const request = input as Partial<ToolPromptInsert> | null
+    if (!entry || (!isTerminalKind(entry.kind) && entry.kind !== 'git') || !request || !isSessionTabId(request.tabId)
+      || typeof request.text !== 'string' || !request.text.trim() || request.text.length > 12_000
+      || (entry.kind === 'git' ? (typeof request.repoId !== 'string' || !/^repo-[1-9]\d{0,8}$/.test(request.repoId)) : request.repoId !== undefined)
+      || (request.resolve !== undefined && (request.resolve !== true || entry.kind !== 'git'))) throw new Error('Invalid tool prompt request')
+    return insertToolPrompt(entry, request as ToolPromptInsert)
+  })
+  ipcMain.handle('desktop:tool-prompt-accept', (event, id: unknown, tabId: unknown) => {
+    assertTrustedIpcSender(event)
+    const request = typeof id === 'string' ? pendingToolPrompts.get(id) : undefined
+    return Boolean(request && request.sender === event.sender && request.tabId === tabId && request.accept())
+  })
+  ipcMain.handle('desktop:tool-window-flushed', (event, requestId: unknown) => {
+    assertTrustedIpcSender(event)
+    const pending = typeof requestId === 'string' ? pendingToolFlushes.get(requestId) : undefined
+    if (pending?.sender === event.sender) pending.accept()
+  })
+  ipcMain.handle('desktop:tool-terminal-handoff', (event, profileId: unknown, tabId: unknown, frames: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof profileId !== 'string' || typeof tabId !== 'string') throw new Error('Invalid terminal scrollback request')
+    projectTools().setTerminalHandoff(profileId, tabId, frames, event.sender.id)
+  })
+  ipcMain.handle('desktop:tool-terminal-handoff-read', (event, profileId: unknown, tabId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof profileId !== 'string' || typeof tabId !== 'string') throw new Error('Invalid terminal scrollback request')
+    return projectTools().takeTerminalHandoff(profileId, tabId, event.sender.id)
+  })
+  ipcMain.handle('desktop:git-drafts', (event, profileId: unknown, tabId: unknown, drafts: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof profileId !== 'string' || typeof tabId !== 'string') throw new Error('Invalid Git tab')
+    projectTools().setGitDrafts(profileId, tabId, drafts, event.sender.id)
+  })
+  ipcMain.handle('desktop:git-drafts-read', (event, profileId: unknown, tabId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof profileId !== 'string' || typeof tabId !== 'string') throw new Error('Invalid Git tab')
+    return projectTools().gitDraftsFor(profileId, tabId, event.sender.id)
+  })
+  ipcMain.handle('desktop:tool-terminal', (event, profileId: unknown, request: unknown) => {
+    assertTrustedIpcSender(event)
+    const windowed = toolWindows.forSender(event.sender)
+    if (windowed) {
+      if (!isTerminalKind(windowed.kind) || profileId !== windowed.profileId) throw new Error('Terminal does not belong to this window')
+      return projectTools().terminalAction(windowed.profileId, request, toolWindowActor(windowed.tabId))
+    }
+    const actor = panelActor(event, profileId)
+    if (typeof profileId !== 'string' || (!actor && profileId !== desktopConfig.activeProfileId && !['read', 'resize'].includes(String((request as { action?: unknown } | null)?.action)))) throw new Error('Terminal controls belong to the current project in the main window')
+    return projectTools().terminalAction(profileId, request, actor)
+  })
+  ipcMain.handle('desktop:myterminal', async (event, profileId: unknown, method: unknown, args: unknown) => {
+    assertTrustedIpcSender(event)
+    const windowed = toolWindows.forSender(event.sender)
+    if (windowed) {
+      if (!isTerminalKind(windowed.kind) || profileId !== windowed.profileId || typeof method !== 'string' || !Array.isArray(args)) throw new Error('Terminal features belong to this window\'s terminal')
+      return projectTools().terminalFeature(windowed.profileId, method, args, windowed.tabId, windowed.window)
+    }
+    const actor = panelActor(event, profileId)
+    if (typeof profileId !== 'string' || (!actor && profileId !== desktopConfig.activeProfileId) || typeof method !== 'string' || !Array.isArray(args)) throw new Error('Terminal features belong to the current project')
+    const result = await projectTools().terminalFeature(profileId, method, args, undefined, BrowserWindow.fromWebContents(event.sender), actor)
+    return method === 'sessions:connectTemporary' ? projectTools().panelState(panelActor(event, profileId)) : result
+  })
+  ipcMain.handle('desktop:myterminal-drop', (event, profileId: unknown, paths: unknown) => {
+    assertTrustedIpcSender(event)
+    const windowed = toolWindows.forSender(event.sender)
+    if ((windowed ? !isTerminalKind(windowed.kind) || profileId !== windowed.profileId : (!panelActor(event, profileId) && profileId !== desktopConfig.activeProfileId)) || typeof profileId !== 'string' || !Array.isArray(paths) || paths.length > 1000 || !paths.every(path => typeof path === 'string')) throw new Error('Invalid terminal file drop')
+    projectTools().terminalDrop(profileId, paths)
+  })
+}
+registerToolTabIpc()
 
-ipcMain.handle('desktop:browser-open', (event, tabId: unknown) => browserForSender(event, tabId).snapshot)
-ipcMain.handle('desktop:browser-state', (event, tabId: unknown) => {
-  const state = browserForSender(event, tabId).snapshot
-  // Only the panel's own session's recording; never part of what a CLI reads.
-  try { state.recording = projectTools().recordingState(tabId as string) } catch { /* The tab is closing. */ }
-  return state
-})
-ipcMain.handle('desktop:browser-record-start', (event, tabId: unknown, options: unknown) => {
-  const id = recordingTab(event, tabId)
-  const { includeText, labels } = (options ?? {}) as { includeText?: unknown; labels?: unknown }
-  return projectTools().startRecording(id, { includeText: recordingFlag(includeText), labels: recordingFlag(labels) })
-})
-ipcMain.handle('desktop:browser-record-pause', (event, tabId: unknown, pause: unknown) => projectTools().pauseRecording(recordingTab(event, tabId), recordingFlag(pause)))
-ipcMain.handle('desktop:browser-record-stop', (event, tabId: unknown) => projectTools().stopRecording(recordingTab(event, tabId)))
-ipcMain.handle('desktop:browser-record-review', (event, tabId: unknown, id: unknown, labels: unknown) =>
-  projectTools().reviewRecording(recordingTab(event, tabId), recordingId(id), recordingFlag(labels)))
-ipcMain.handle('desktop:browser-record-rename', (event, tabId: unknown, id: unknown, name: unknown) => {
-  if (typeof name !== 'string' || name.length > 500) throw new Error('Invalid recording name')
-  projectTools().renameRecording(recordingTab(event, tabId), recordingId(id), name)
-})
-// Add to prompt: the target session is checked before the text is inserted, and again before its CLI may read the recording.
-ipcMain.handle('desktop:browser-record-prompt', (event, tabId: unknown, id: unknown, target: unknown, labels: unknown) =>
-  projectTools().recordingPromptFor(recordingTab(event, tabId), recordingId(id), target, recordingFlag(labels)))
-ipcMain.handle('desktop:browser-record-share', (event, tabId: unknown, id: unknown, target: unknown, labels: unknown) => {
-  projectTools().shareRecording(recordingTab(event, tabId), recordingId(id), target, recordingFlag(labels))
-})
-ipcMain.handle('desktop:browser-record-save', async (event, tabId: unknown, id: unknown, labels: unknown) => {
-  const { name, json } = projectTools().recordingJson(recordingTab(event, tabId), recordingId(id), recordingFlag(labels))
-  const owner = BrowserWindow.fromWebContents(event.sender)
-  if (!owner || owner.isDestroyed()) throw new Error('Browser window has closed')
-  return saveBrowserRecording(owner, name, json)
-})
-ipcMain.handle('desktop:browser-record-close', (event, tabId: unknown, id: unknown, discard: unknown) => {
-  projectTools().closeRecordingReview(recordingTab(event, tabId), recordingId(id), recordingFlag(discard))
-})
-ipcMain.handle('desktop:browser-navigate', (event, tabId: unknown, url: unknown) => {
-  const browser = browserForSender(event, tabId)
-  if (typeof url !== 'string' || url.length > 8192) throw new Error('Invalid browser URL')
-  return browser.navigate(url)
-})
-ipcMain.handle('desktop:browser-action', (event, tabId: unknown, action: unknown) => {
-  const browser = browserForSender(event, tabId)
-  if (typeof action !== 'string') throw new Error('Invalid browser action')
-  return browser.action(action)
-})
-ipcMain.handle('desktop:browser-pick', (event, tabId: unknown) => browserForSender(event, tabId).pickElement())
-ipcMain.handle('desktop:browser-pick-many', async (event, tabId: unknown) => {
-  const browser = browserForSender(event, tabId)
-  await browser.pickElement(text => { if (!event.sender.isDestroyed()) event.sender.send('desktop:browser-picked', tabId, text) })
-})
-ipcMain.handle('desktop:browser-dialog', (event, tabId: unknown, accept: unknown, pageId?: unknown) => {
-  const browser = browserForSender(event, tabId)
-  if (typeof accept !== 'boolean' || (pageId !== undefined && typeof pageId !== 'number')) throw new Error('Invalid dialog answer')
-  return browser.answerDialog(accept, pageId)
-})
-ipcMain.handle('desktop:browser-screenshot', (event, tabId: unknown) => browserForSender(event, tabId).screenshotToClipboard())
-ipcMain.handle('desktop:browser-find', (event, tabId: unknown, text: unknown, forward: unknown, next: unknown) => {
-  const browser = browserForSender(event, tabId)
-  if (typeof text !== 'string' || text.length > 500 || typeof forward !== 'boolean' || typeof next !== 'boolean') throw new Error('Invalid find request')
-  return browser.find(text, forward, next)
-})
-ipcMain.handle('desktop:browser-find-stop', (event, tabId: unknown) => browserForSender(event, tabId).stopFind())
-ipcMain.handle('desktop:browser-pick-cancel', (event, tabId: unknown) => { browserForSender(event, tabId).cancelPick() })
-ipcMain.handle('desktop:browser-export', async (event, tabId: unknown, kind: unknown) => {
-  const browser = browserForSender(event, tabId)
-  if (kind !== 'console' && kind !== 'network') throw new Error('Invalid browser export')
-  // One copy of the state: `snapshot` copies all of it each time it is read, and this used to read it once per entry.
-  const captured = browser.snapshot
-  const data = JSON.stringify(captured[kind].filter(entry => entry.pageId === captured.activePageId), null, 2)
-  const owner = BrowserWindow.fromWebContents(event.sender)
-  if (!owner || owner.isDestroyed()) throw new Error('Browser window has closed')
-  const result = await dialog.showSaveDialog(owner, { title: `Save captured ${kind} log`,
-    defaultPath: `browser-${kind}-${new Date().toISOString().replaceAll(':', '-')}.json`,
-    filters: [{ name: 'JSON log', extensions: ['json'] }] })
-  if (!result.canceled && result.filePath) await writeFileAtomic(result.filePath, data)
-})
-ipcMain.handle('desktop:browser-bounds', (event, tabId: unknown, bounds: unknown) => {
-  assertTrustedIpcSender(event)
-  if (event.sender !== mainWindow?.webContents || typeof tabId !== 'string') throw new Error('Invalid browser owner')
-  if (bounds !== null && (!bounds || typeof bounds !== 'object' || !['x', 'y', 'width', 'height'].every(key => typeof (bounds as Record<string, unknown>)[key] === 'number' && Number.isFinite((bounds as Record<string, number>)[key]) && (bounds as Record<string, number>)[key]! >= 0 && (bounds as Record<string, number>)[key]! <= 20000))) throw new Error('Invalid browser bounds')
-  projectTools().bounds(tabId, bounds as import('./browser-debug-types.js').BrowserBounds | null)
-})
+function registerBrowserIpc(): void {
+  ipcMain.handle('desktop:browser-show-main', async (event, tabId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string' || event.sender !== sessionWindows.get(tabId)?.webContents && event.sender !== mainWindow?.webContents) throw new Error('Session window mismatch')
+    const tab = tabsState.tabs.find(tab => tab.id === tabId); if (!tab) throw new Error('Session closed')
+    if (tab.tempReviewer) throw new Error('Temporary reviewer sessions do not have a tools panel or browser')
+    if (tab.reviewer) throw new Error('Sandboxed PR review sessions do not have a tools panel or browser')
+    if (projectTools().showSessionWindow(tab.id)) return
+    if (multipleDocuments) {
+      const actor = panelActor(event, tab.workspaceProfileId)
+      if (!actor || actor.sessionId !== tabId) throw new Error('Open the browser from its session window.')
+      const page = projectTools().panelState(actor).projects[0]?.tabs.find(entry => entry.kind === 'browser')
+      await projectTools().action(actor.profileId, page ? { type: 'select', id: page.id } : { type: 'add', kind: 'browser' }, actor)
+      return
+    }
+    await activateProfile(tab.workspaceProfileId)
+    lastDockedToolSession.set(tab.workspaceProfileId, tab.id)
+    selectSessionInMain(tab.id)
+    // The session's page is in its own window: bring that window forward instead of opening another page.
+    if (projectTools().showSessionWindow(tab.id)) return
+    await projectTools().action(tab.workspaceProfileId, { type: 'add', kind: 'browser' })
+    if (mainWindow && !mainWindow.isDestroyed()) { mainWindow.show(); mainWindow.focus() }
+  })
 
-ipcMain.handle('desktop:get-state', (event) => {
-  assertTrustedIpcSender(event)
-  return snapshot(sessionWindowId(event.sender))
-})
+  ipcMain.handle('desktop:browser-open', (event, tabId: unknown) => browserForSender(event, tabId).snapshot)
+  ipcMain.handle('desktop:browser-state', (event, tabId: unknown) => {
+    const state = browserForSender(event, tabId).snapshot
+    // Only the panel's own session's recording; never part of what a CLI reads.
+    try { state.recording = projectTools().recordingState(tabId as string) } catch { /* The tab is closing. */ }
+    return state
+  })
+  ipcMain.handle('desktop:browser-record-start', (event, tabId: unknown, options: unknown) => {
+    const id = recordingTab(event, tabId)
+    const { includeText, labels } = (options ?? {}) as { includeText?: unknown; labels?: unknown }
+    return projectTools().startRecording(id, { includeText: recordingFlag(includeText), labels: recordingFlag(labels) })
+  })
+  ipcMain.handle('desktop:browser-record-pause', (event, tabId: unknown, pause: unknown) => projectTools().pauseRecording(recordingTab(event, tabId), recordingFlag(pause)))
+  ipcMain.handle('desktop:browser-record-stop', (event, tabId: unknown) => projectTools().stopRecording(recordingTab(event, tabId)))
+  ipcMain.handle('desktop:browser-record-review', (event, tabId: unknown, id: unknown, labels: unknown) =>
+    projectTools().reviewRecording(recordingTab(event, tabId), recordingId(id), recordingFlag(labels)))
+  ipcMain.handle('desktop:browser-record-rename', (event, tabId: unknown, id: unknown, name: unknown) => {
+    if (typeof name !== 'string' || name.length > 500) throw new Error('Invalid recording name')
+    projectTools().renameRecording(recordingTab(event, tabId), recordingId(id), name)
+  })
+  // Add to prompt: the target session is checked before the text is inserted, and again before its CLI may read the recording.
+  ipcMain.handle('desktop:browser-record-prompt', (event, tabId: unknown, id: unknown, target: unknown, labels: unknown) =>
+    projectTools().recordingPromptFor(recordingTab(event, tabId), recordingId(id), target, recordingFlag(labels)))
+  ipcMain.handle('desktop:browser-record-share', (event, tabId: unknown, id: unknown, target: unknown, labels: unknown) => {
+    projectTools().shareRecording(recordingTab(event, tabId), recordingId(id), target, recordingFlag(labels))
+  })
+  ipcMain.handle('desktop:browser-record-save', async (event, tabId: unknown, id: unknown, labels: unknown) => {
+    const { name, json } = projectTools().recordingJson(recordingTab(event, tabId), recordingId(id), recordingFlag(labels))
+    const owner = BrowserWindow.fromWebContents(event.sender)
+    if (!owner || owner.isDestroyed()) throw new Error('Browser window has closed')
+    return saveBrowserRecording(owner, name, json)
+  })
+  ipcMain.handle('desktop:browser-record-close', (event, tabId: unknown, id: unknown, discard: unknown) => {
+    projectTools().closeRecordingReview(recordingTab(event, tabId), recordingId(id), recordingFlag(discard))
+  })
+  ipcMain.handle('desktop:browser-navigate', (event, tabId: unknown, url: unknown) => {
+    const browser = browserForSender(event, tabId)
+    if (typeof url !== 'string' || url.length > 8192) throw new Error('Invalid browser URL')
+    return browser.navigate(url)
+  })
+  ipcMain.handle('desktop:browser-action', (event, tabId: unknown, action: unknown) => {
+    const browser = browserForSender(event, tabId)
+    if (typeof action !== 'string') throw new Error('Invalid browser action')
+    return browser.action(action)
+  })
+  ipcMain.handle('desktop:browser-pick', (event, tabId: unknown) => browserForSender(event, tabId).pickElement())
+  ipcMain.handle('desktop:browser-pick-many', async (event, tabId: unknown) => {
+    const browser = browserForSender(event, tabId)
+    await browser.pickElement(text => { if (!event.sender.isDestroyed()) event.sender.send('desktop:browser-picked', tabId, text) })
+  })
+  ipcMain.handle('desktop:browser-dialog', (event, tabId: unknown, accept: unknown, pageId?: unknown) => {
+    const browser = browserForSender(event, tabId)
+    if (typeof accept !== 'boolean' || (pageId !== undefined && typeof pageId !== 'number')) throw new Error('Invalid dialog answer')
+    return browser.answerDialog(accept, pageId)
+  })
+  ipcMain.handle('desktop:browser-screenshot', (event, tabId: unknown) => browserForSender(event, tabId).screenshotToClipboard())
+  ipcMain.handle('desktop:browser-find', (event, tabId: unknown, text: unknown, forward: unknown, next: unknown) => {
+    const browser = browserForSender(event, tabId)
+    if (typeof text !== 'string' || text.length > 500 || typeof forward !== 'boolean' || typeof next !== 'boolean') throw new Error('Invalid find request')
+    return browser.find(text, forward, next)
+  })
+  ipcMain.handle('desktop:browser-find-stop', (event, tabId: unknown) => browserForSender(event, tabId).stopFind())
+  ipcMain.handle('desktop:browser-pick-cancel', (event, tabId: unknown) => { browserForSender(event, tabId).cancelPick() })
+  ipcMain.handle('desktop:browser-export', async (event, tabId: unknown, kind: unknown) => {
+    const browser = browserForSender(event, tabId)
+    if (kind !== 'console' && kind !== 'network') throw new Error('Invalid browser export')
+    // One copy of the state: `snapshot` copies all of it each time it is read, and this used to read it once per entry.
+    const captured = browser.snapshot
+    const data = JSON.stringify(captured[kind].filter(entry => entry.pageId === captured.activePageId), null, 2)
+    const owner = BrowserWindow.fromWebContents(event.sender)
+    if (!owner || owner.isDestroyed()) throw new Error('Browser window has closed')
+    const result = await dialog.showSaveDialog(owner, { title: `Save captured ${kind} log`,
+      defaultPath: `browser-${kind}-${new Date().toISOString().replaceAll(':', '-')}.json`,
+      filters: [{ name: 'JSON log', extensions: ['json'] }] })
+    if (!result.canceled && result.filePath) await writeFileAtomic(result.filePath, data)
+  })
+  ipcMain.handle('desktop:browser-bounds', (event, tabId: unknown, bounds: unknown) => {
+    assertTrustedIpcSender(event)
+    if (event.sender !== mainWindow?.webContents || typeof tabId !== 'string') throw new Error('Invalid browser owner')
+    if (bounds !== null && (!bounds || typeof bounds !== 'object' || !['x', 'y', 'width', 'height'].every(key => typeof (bounds as Record<string, unknown>)[key] === 'number' && Number.isFinite((bounds as Record<string, number>)[key]) && (bounds as Record<string, number>)[key]! >= 0 && (bounds as Record<string, number>)[key]! <= 20000))) throw new Error('Invalid browser bounds')
+    projectTools().bounds(tabId, bounds as import('./browser-debug-types.js').BrowserBounds | null)
+  })
+}
+registerBrowserIpc()
+
+function registerDesktopStateIpc(): void {
+  ipcMain.handle('desktop:get-state', (event) => {
+    assertTrustedIpcSender(event)
+    return snapshot(sessionWindowId(event.sender))
+  })
+}
+registerDesktopStateIpc()
+
 registerGitIpc({
   ipcMain: ipcMain as unknown as Parameters<typeof registerGitIpc>[0]['ipcMain'],
   service: gitServiceInstance,
@@ -8306,26 +8323,30 @@ registerGitIpc({
   // The Turns tab reads the store only while the feature is on: turning it off deletes the snapshots.
   checkpoints: async () => desktopConfig.turnCheckpoints ? (await turnCheckpointRuntime())?.store ?? null : null,
 })
-ipcMain.handle('desktop:new-session-from-window', event => {
-  assertTrustedIpcSender(event)
-  const id = sessionWindowId(event.sender)
-  if (!multipleDocuments || !id || shuttingDown()) return
-  if (activeWorkspaceRegularTabId() !== id) selectSessionInMain(id, false)
-  requestNewSession(false)
-})
-ipcMain.handle('desktop:pop-out-tab', (event, tabId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (!isSessionTabId(tabId)) throw new Error('Invalid session tab')
-  assertSessionCommandSender(event, tabId)
-  popOutSessionTab(tabId)
-  return snapshot()
-})
-ipcMain.handle('desktop:dock-tab', (event, tabId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (!isSessionTabId(tabId)) throw new Error('Invalid session tab')
-  assertSessionCommandSender(event, tabId)
-  return dockSessionTab(tabId)
-})
+
+function registerSessionWindowIpc(): void {
+  ipcMain.handle('desktop:new-session-from-window', event => {
+    assertTrustedIpcSender(event)
+    const id = sessionWindowId(event.sender)
+    if (!multipleDocuments || !id || shuttingDown()) return
+    if (activeWorkspaceRegularTabId() !== id) selectSessionInMain(id, false)
+    requestNewSession(false)
+  })
+  ipcMain.handle('desktop:pop-out-tab', (event, tabId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (!isSessionTabId(tabId)) throw new Error('Invalid session tab')
+    assertSessionCommandSender(event, tabId)
+    popOutSessionTab(tabId)
+    return snapshot()
+  })
+  ipcMain.handle('desktop:dock-tab', (event, tabId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (!isSessionTabId(tabId)) throw new Error('Invalid session tab')
+    assertSessionCommandSender(event, tabId)
+    return dockSessionTab(tabId)
+  })
+}
+registerSessionWindowIpc()
 
 function startLinuxDesktopControl(): void {
   const controller = new LinuxDesktopControl({
@@ -8376,378 +8397,393 @@ async function startDesktopControl(): Promise<void> {
   screen.on('display-removed', () => controller.invalidateFrames())
 }
 
-ipcMain.handle('desktop:codex-terminal-access', async (event, id: unknown, enabled: unknown) => {
-  assertTrustedIpcSender(event)
-  if (!isSessionTabId(id) || typeof enabled !== 'boolean') throw new Error('Invalid terminal access request')
-  const owner = terminalWindow(id)
-  const session = managedTabs.get(id)?.session
-  const validate = (): void => {
+function registerDesktopControlIpc(): void {
+  ipcMain.handle('desktop:codex-terminal-access', async (event, id: unknown, enabled: unknown) => {
     assertTrustedIpcSender(event)
-    if (!owner || owner.isDestroyed() || owner !== terminalWindow(id) || event.sender !== owner.webContents
-      || !session || managedTabs.get(id)?.session !== session) throw new Error('Invalid terminal access target')
-  }
-  validate()
-  if (terminalPrompts.has(id)) throw new Error('Terminal access confirmation already open.')
-  terminalPrompts.add(id)
-  try {
-    await projectTools().setCodexTerminalAccess(id, enabled, async () => {
-      const tab = tabsState.tabs.find(t => t.id === id)!
-      const { response } = await dialog.showMessageBox(owner!, {
-        type: 'warning', buttons: ['Cancel', 'Allow terminal'], defaultId: 0, cancelId: 0,
-        ...(tab.wslDistro ? {
-          message: `Allow Codex in “${tab.title}” to control its WSL terminals in ${tab.wslDistro}?`,
-          detail: `Codex can read output, interrupt programs and run commands as your Linux user, outside its sandbox and approval prompts, in ${tab.wslDistro} terminals owned by this session. Other processes of this session can use the same connection. Using /clear, /resume or /permissions in Codex does not revoke access. Use Revoke terminal or end the session process.`,
-        } : {
-          message: `Allow Codex in “${tab.title}” to control its local terminals?`,
-          detail: 'Codex can read output, interrupt programs and run commands outside its sandbox and approval prompts in local terminals owned by this session. Changing /permissions does not revoke access. Use Revoke terminal or end the session process.',
-        }),
+    if (!isSessionTabId(id) || typeof enabled !== 'boolean') throw new Error('Invalid terminal access request')
+    const owner = terminalWindow(id)
+    const session = managedTabs.get(id)?.session
+    const validate = (): void => {
+      assertTrustedIpcSender(event)
+      if (!owner || owner.isDestroyed() || owner !== terminalWindow(id) || event.sender !== owner.webContents
+        || !session || managedTabs.get(id)?.session !== session) throw new Error('Invalid terminal access target')
+    }
+    validate()
+    if (terminalPrompts.has(id)) throw new Error('Terminal access confirmation already open.')
+    terminalPrompts.add(id)
+    try {
+      await projectTools().setCodexTerminalAccess(id, enabled, async () => {
+        const tab = tabsState.tabs.find(t => t.id === id)!
+        const { response } = await dialog.showMessageBox(owner!, {
+          type: 'warning', buttons: ['Cancel', 'Allow terminal'], defaultId: 0, cancelId: 0,
+          ...(tab.wslDistro ? {
+            message: `Allow Codex in “${tab.title}” to control its WSL terminals in ${tab.wslDistro}?`,
+            detail: `Codex can read output, interrupt programs and run commands as your Linux user, outside its sandbox and approval prompts, in ${tab.wslDistro} terminals owned by this session. Other processes of this session can use the same connection. Using /clear, /resume or /permissions in Codex does not revoke access. Use Revoke terminal or end the session process.`,
+          } : {
+            message: `Allow Codex in “${tab.title}” to control its local terminals?`,
+            detail: 'Codex can read output, interrupt programs and run commands outside its sandbox and approval prompts in local terminals owned by this session. Changing /permissions does not revoke access. Use Revoke terminal or end the session process.',
+          }),
+        })
+        if (response !== 1) return false
+        validate()
+        return true
       })
-      if (response !== 1) return false
-      validate()
-      return true
-    })
-    broadcastState()
-  } finally {
-    terminalPrompts.delete(id)
-  }
-})
+      broadcastState()
+    } finally {
+      terminalPrompts.delete(id)
+    }
+  })
 
-ipcMain.handle('desktop:desktop-control-set', async (event, tabId: unknown, enabled: unknown) => {
-  const id = desktopControlTab(event, tabId)
-  if (typeof enabled !== 'boolean') throw new Error('Invalid desktop control state')
-  try {
-    if (enabled) await desktopControl!.enable(id)
-    else await desktopControl!.disable(id)
-  } catch (error) {
-    if (error instanceof DesktopControlError) throw new Error(error.message)
-    throw error
-  }
-  broadcastState()
-  return snapshot(sessionWindowId(event.sender))
-})
-ipcMain.handle('desktop:desktop-control-resume', (event, tabId: unknown) => {
-  desktopControl!.resume(desktopControlTab(event, tabId))
-  return snapshot(sessionWindowId(event.sender))
-})
-ipcMain.handle('desktop:desktop-control-pause', (event, tabId: unknown) => {
-  const id = desktopControlTab(event, tabId)
-  if (!(desktopControl instanceof LinuxDesktopControl)) throw new Error('No virtual display.')
-  desktopControl.pause(id)
-  return snapshot(sessionWindowId(event.sender))
-})
-ipcMain.handle('desktop:desktop-control-preview', (event, tabId: unknown, frame: unknown) => {
-  const id = desktopControlTab(event, tabId)
-  if (event.sender !== mainWindow?.webContents && sessionWindows.get(id)?.webContents !== event.sender) throw new Error('Invalid display owner.')
-  if (!(desktopControl instanceof LinuxDesktopControl) || typeof frame !== 'string') return null
-  return desktopControl.preview(id, frame)
-})
-ipcMain.handle('desktop:desktop-control-revoke', (event, tabId: unknown, key: unknown) => {
-  const id = desktopControlTab(event, tabId)
-  if (typeof key !== 'string' || key.length > 2048) throw new Error('Invalid app')
-  if (!(desktopControl instanceof DesktopControl)) throw new Error('No physical desktop.')
-  desktopControl.revoke(id, key)
-  return snapshot(sessionWindowId(event.sender))
-})
-ipcMain.handle('desktop:desktop-control-full-screen', (event, tabId: unknown, allowed: unknown) => {
-  const id = desktopControlTab(event, tabId)
-  if (tabsState.tabs.find(tab => tab.id === id)?.wslDistro) throw new Error('WSL can capture application windows only.')
-  if (typeof allowed !== 'boolean') throw new Error('Invalid full-screen choice')
-  if (!(desktopControl instanceof DesktopControl)) throw new Error('No physical desktop.')
-  desktopControl.setFullScreen(id, allowed)
-  return snapshot(sessionWindowId(event.sender))
-})
-ipcMain.handle('desktop:sidebar-view-changed', (event, view: unknown) => {
-  // The renderer also reports this on mount. It only mirrors the sidebar's selection in the native menu.
-  assertTrustedIpcSender(event, true)
-  const { group, order } = (view ?? {}) as Partial<Record<keyof SidebarView, unknown>>
-  if ((group !== 'workspace' && group !== 'list') || (order !== 'manual' && order !== 'last-updated')) throw new Error('Invalid sidebar view')
-  sidebarView = { group, order }
-  refreshMenus()
-})
-ipcMain.handle('desktop:select-workspace', (event) => {
-  assertTrustedIpcSender(event)
-  return selectWorkspace()
-})
-ipcMain.handle('desktop:wsl-distributions', event => {
-  assertMainWindowSender(event)
-  return listWslDistributions()
-})
-ipcMain.handle('desktop:wsl-tool-preferences', async (event, distro: unknown) => {
-  assertMainWindowSender(event)
-  if (!validDistribution(distro)) throw new Error('Choose a WSL distribution.')
-  await checkDistribution(distro)
-  assertMainWindowSender(event)
-  return wsl.tools.read(distro)
-})
-ipcMain.handle('desktop:wsl-save-tool-paths', async (event, distro: unknown, directories: unknown) => {
-  assertMainWindowSender(event)
-  if (!validDistribution(distro)) throw new Error('Choose a WSL distribution.')
-  const check = async () => {
+  ipcMain.handle('desktop:desktop-control-set', async (event, tabId: unknown, enabled: unknown) => {
+    const id = desktopControlTab(event, tabId)
+    if (typeof enabled !== 'boolean') throw new Error('Invalid desktop control state')
+    try {
+      if (enabled) await desktopControl!.enable(id)
+      else await desktopControl!.disable(id)
+    } catch (error) {
+      if (error instanceof DesktopControlError) throw new Error(error.message)
+      throw error
+    }
+    broadcastState()
+    return snapshot(sessionWindowId(event.sender))
+  })
+  ipcMain.handle('desktop:desktop-control-resume', (event, tabId: unknown) => {
+    desktopControl!.resume(desktopControlTab(event, tabId))
+    return snapshot(sessionWindowId(event.sender))
+  })
+  ipcMain.handle('desktop:desktop-control-pause', (event, tabId: unknown) => {
+    const id = desktopControlTab(event, tabId)
+    if (!(desktopControl instanceof LinuxDesktopControl)) throw new Error('No virtual display.')
+    desktopControl.pause(id)
+    return snapshot(sessionWindowId(event.sender))
+  })
+  ipcMain.handle('desktop:desktop-control-preview', (event, tabId: unknown, frame: unknown) => {
+    const id = desktopControlTab(event, tabId)
+    if (event.sender !== mainWindow?.webContents && sessionWindows.get(id)?.webContents !== event.sender) throw new Error('Invalid display owner.')
+    if (!(desktopControl instanceof LinuxDesktopControl) || typeof frame !== 'string') return null
+    return desktopControl.preview(id, frame)
+  })
+  ipcMain.handle('desktop:desktop-control-revoke', (event, tabId: unknown, key: unknown) => {
+    const id = desktopControlTab(event, tabId)
+    if (typeof key !== 'string' || key.length > 2048) throw new Error('Invalid app')
+    if (!(desktopControl instanceof DesktopControl)) throw new Error('No physical desktop.')
+    desktopControl.revoke(id, key)
+    return snapshot(sessionWindowId(event.sender))
+  })
+  ipcMain.handle('desktop:desktop-control-full-screen', (event, tabId: unknown, allowed: unknown) => {
+    const id = desktopControlTab(event, tabId)
+    if (tabsState.tabs.find(tab => tab.id === id)?.wslDistro) throw new Error('WSL can capture application windows only.')
+    if (typeof allowed !== 'boolean') throw new Error('Invalid full-screen choice')
+    if (!(desktopControl instanceof DesktopControl)) throw new Error('No physical desktop.')
+    desktopControl.setFullScreen(id, allowed)
+    return snapshot(sessionWindowId(event.sender))
+  })
+}
+registerDesktopControlIpc()
+
+function registerWorkspaceIpc(): void {
+  ipcMain.handle('desktop:sidebar-view-changed', (event, view: unknown) => {
+    // The renderer also reports this on mount. It only mirrors the sidebar's selection in the native menu.
+    assertTrustedIpcSender(event, true)
+    const { group, order } = (view ?? {}) as Partial<Record<keyof SidebarView, unknown>>
+    if ((group !== 'workspace' && group !== 'list') || (order !== 'manual' && order !== 'last-updated')) throw new Error('Invalid sidebar view')
+    sidebarView = { group, order }
+    refreshMenus()
+  })
+  ipcMain.handle('desktop:select-workspace', (event) => {
+    assertTrustedIpcSender(event)
+    return selectWorkspace()
+  })
+  ipcMain.handle('desktop:wsl-distributions', event => {
+    assertMainWindowSender(event)
+    return listWslDistributions()
+  })
+  ipcMain.handle('desktop:wsl-tool-preferences', async (event, distro: unknown) => {
+    assertMainWindowSender(event)
+    if (!validDistribution(distro)) throw new Error('Choose a WSL distribution.')
     await checkDistribution(distro)
     assertMainWindowSender(event)
-    if (shuttingDown() || configWritesBlocked) throw new Error('Desktop cannot save Linux tool paths right now.')
-  }
-  await check()
-  return wsl.tools.save(distro, directories, async paths => {
-    const answer = await dialog.showMessageBox(mainWindow!, {
-      type: 'warning', title: 'Linux tools', message: `Trust these tool directories in ${distro.name}?`,
-      detail: 'Desktop will look here first for programs used by all workspaces, sessions, helpers and background checks in this distribution. Only add directories you trust.\n\n'
-        + paths.join('\n'),
-      buttons: ['Cancel', 'Trust and save'], cancelId: 0, defaultId: 0,
-    })
-    if (answer.response !== 1) throw new Error('Linux tool paths were not changed.')
+    return wsl.tools.read(distro)
+  })
+  ipcMain.handle('desktop:wsl-save-tool-paths', async (event, distro: unknown, directories: unknown) => {
     assertMainWindowSender(event)
-    await checkWslToolDirectories(distro, paths)
-  }, check)
-})
-ipcMain.handle('desktop:wsl-inspect-tools', (event, distro: unknown) => {
-  assertMainWindowSender(event)
-  return wsl.inspectTools(distro)
-})
-ipcMain.handle('desktop:wsl-recheck-cli', (event, tabId: unknown) => {
-  assertTrustedIpcSender(event)
-  const tab = tabsState.tabs.find(t => t.id === tabId)
-  if (!tab?.wslDistro || !ownsSessionTerminal(event, tab.id) || (tab.status !== 'running' && tab.status !== 'approval-needed')
-    || !wslVersions.view(tab.id, desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId)?.wsl, tab.cli ?? 'copilot')) {
-    throw new Error('Recheck from the running WSL tab.')
-  }
-  return wslVersions.recheck(tab.id)
-})
-ipcMain.handle('desktop:wsl-browse', (event, distro: unknown, path: unknown) => {
-  assertMainWindowSender(event)
-  return wsl.browse(distro, path)
-})
-ipcMain.handle('desktop:wsl-open', async (event, distro: unknown, path: unknown) => {
-  assertMainWindowSender(event)
-  if (typeof path !== 'string') throw new Error('Enter a Linux folder.')
-  const { target } = await wsl.browse(distro, path)
-  assertMainWindowSender(event)
-  if (shuttingDown() || configWritesBlocked) throw new Error('Desktop cannot add a workspace right now.')
-  const profile = activateWorkspace(target, { manualSessionStart: true })
-  return openSelectedProfile(profile.id)
-})
+    if (!validDistribution(distro)) throw new Error('Choose a WSL distribution.')
+    const check = async () => {
+      await checkDistribution(distro)
+      assertMainWindowSender(event)
+      if (shuttingDown() || configWritesBlocked) throw new Error('Desktop cannot save Linux tool paths right now.')
+    }
+    await check()
+    return wsl.tools.save(distro, directories, async paths => {
+      const answer = await dialog.showMessageBox(mainWindow!, {
+        type: 'warning', title: 'Linux tools', message: `Trust these tool directories in ${distro.name}?`,
+        detail: 'Desktop will look here first for programs used by all workspaces, sessions, helpers and background checks in this distribution. Only add directories you trust.\n\n'
+          + paths.join('\n'),
+        buttons: ['Cancel', 'Trust and save'], cancelId: 0, defaultId: 0,
+      })
+      if (answer.response !== 1) throw new Error('Linux tool paths were not changed.')
+      assertMainWindowSender(event)
+      await checkWslToolDirectories(distro, paths)
+    }, check)
+  })
+  ipcMain.handle('desktop:wsl-inspect-tools', (event, distro: unknown) => {
+    assertMainWindowSender(event)
+    return wsl.inspectTools(distro)
+  })
+  ipcMain.handle('desktop:wsl-recheck-cli', (event, tabId: unknown) => {
+    assertTrustedIpcSender(event)
+    const tab = tabsState.tabs.find(t => t.id === tabId)
+    if (!tab?.wslDistro || !ownsSessionTerminal(event, tab.id) || (tab.status !== 'running' && tab.status !== 'approval-needed')
+      || !wslVersions.view(tab.id, desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId)?.wsl, tab.cli ?? 'copilot')) {
+      throw new Error('Recheck from the running WSL tab.')
+    }
+    return wslVersions.recheck(tab.id)
+  })
+  ipcMain.handle('desktop:wsl-browse', (event, distro: unknown, path: unknown) => {
+    assertMainWindowSender(event)
+    return wsl.browse(distro, path)
+  })
+  ipcMain.handle('desktop:wsl-open', async (event, distro: unknown, path: unknown) => {
+    assertMainWindowSender(event)
+    if (typeof path !== 'string') throw new Error('Enter a Linux folder.')
+    const { target } = await wsl.browse(distro, path)
+    assertMainWindowSender(event)
+    if (shuttingDown() || configWritesBlocked) throw new Error('Desktop cannot add a workspace right now.')
+    const profile = activateWorkspace(target, { manualSessionStart: true })
+    return openSelectedProfile(profile.id)
+  })
 
-ipcMain.handle('desktop:create-general-workspace', (event, name: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof name !== 'string') throw new Error('Invalid workspace name')
-  return createGeneralWorkspace(name)
-})
-ipcMain.handle('desktop:activate-profile', (event, profileId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof profileId !== 'string') throw new Error('Invalid workspace profile')
-  if (multipleDocuments && tabsState.activeTabId && tabsState.tabs.some(tab => tab.id === tabsState.activeTabId && tab.workspaceProfileId === profileId)) {
-    openDocument(tabsState.activeTabId)
-  }
-  return openSelectedProfile(profileId)
-})
-ipcMain.handle('desktop:remove-profile', async (event, profileId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof profileId !== 'string') throw new Error('Invalid workspace profile')
-  await removeWorkspace(profileId)
-  return snapshot()
-})
-ipcMain.handle('desktop:create-tab', (event, resumeMode: unknown, profileId: unknown, title: unknown, options: unknown) => {
-  assertTrustedIpcSender(event)
-  const override = isResumeMode(resumeMode) ? resumeMode : null
-  const sessionTitle = newSessionTitle(title)
-  const choices = newSessionOptions(options)
-  if (profileId !== undefined && typeof profileId !== 'string') throw new Error('Invalid workspace profile')
-  const profile = profileId === undefined ? activeWorkspaceProfile(desktopConfig) : desktopConfig.profiles.find((candidate) => candidate.id === profileId)
-  if (profileId !== undefined && !profile) throw new Error('The selected workspace profile no longer exists')
-  if (profile?.wsl && (choices.worktree === true || choices.worktreePath !== undefined)) {
-    if (override !== 'new') throw new Error('A WSL worktree session is always a new session.')
-    return startWslWorktreeSession(event, profile, sessionTitle, choices)
-  }
-  return createSessionTab(withSessionChoices(profile ?? null, choices), override, null, [], null, sessionTitle, dialogChoices(choices))
-})
-ipcMain.handle('desktop:list-session-clis', (event, profileId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (profileId !== undefined) {
-    const profile = desktopConfig.profiles.find(p => p.id === profileId)
-    if (!profile) throw new Error('The selected workspace is unavailable.')
+  ipcMain.handle('desktop:create-general-workspace', (event, name: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof name !== 'string') throw new Error('Invalid workspace name')
+    return createGeneralWorkspace(name)
+  })
+  ipcMain.handle('desktop:activate-profile', (event, profileId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof profileId !== 'string') throw new Error('Invalid workspace profile')
+    if (multipleDocuments && tabsState.activeTabId && tabsState.tabs.some(tab => tab.id === tabsState.activeTabId && tab.workspaceProfileId === profileId)) {
+      openDocument(tabsState.activeTabId)
+    }
+    return openSelectedProfile(profileId)
+  })
+  ipcMain.handle('desktop:remove-profile', async (event, profileId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof profileId !== 'string') throw new Error('Invalid workspace profile')
+    await removeWorkspace(profileId)
+    return snapshot()
+  })
+}
+registerWorkspaceIpc()
+
+function registerSessionCreateIpc(): void {
+  ipcMain.handle('desktop:create-tab', (event, resumeMode: unknown, profileId: unknown, title: unknown, options: unknown) => {
+    assertTrustedIpcSender(event)
+    const override = isResumeMode(resumeMode) ? resumeMode : null
+    const sessionTitle = newSessionTitle(title)
+    const choices = newSessionOptions(options)
+    if (profileId !== undefined && typeof profileId !== 'string') throw new Error('Invalid workspace profile')
+    const profile = profileId === undefined ? activeWorkspaceProfile(desktopConfig) : desktopConfig.profiles.find((candidate) => candidate.id === profileId)
+    if (profileId !== undefined && !profile) throw new Error('The selected workspace profile no longer exists')
+    if (profile?.wsl && (choices.worktree === true || choices.worktreePath !== undefined)) {
+      if (override !== 'new') throw new Error('A WSL worktree session is always a new session.')
+      return startWslWorktreeSession(event, profile, sessionTitle, choices)
+    }
+    return createSessionTab(withSessionChoices(profile ?? null, choices), override, null, [], null, sessionTitle, dialogChoices(choices))
+  })
+  ipcMain.handle('desktop:list-session-clis', (event, profileId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (profileId !== undefined) {
+      const profile = desktopConfig.profiles.find(p => p.id === profileId)
+      if (!profile) throw new Error('The selected workspace is unavailable.')
+      if (profile.wsl) {
+        assertMainWindowSender(event)
+        return wsl.forProfile(profile.id).call({ op: 'clis' })
+      }
+    }
+    return listSessionClis()
+  })
+  ipcMain.handle('desktop:list-session-worktrees', async (event, profileId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof profileId !== 'string') throw new Error('Invalid workspace profile')
+    const profile = desktopConfig.profiles.find((candidate) => candidate.id === profileId)
+    if (!profile) throw new Error('The selected workspace profile no longer exists')
     if (profile.wsl) {
       assertMainWindowSender(event)
-      return wsl.forProfile(profile.id).call({ op: 'clis' })
+      // Read in Linux from the files Git keeps, with no Git run. What comes back is checked again before it is shown.
+      return wslWorktreeList(await wsl.forProfile(profile.id).call({ op: 'worktrees' }), profile.wsl.root)
     }
-  }
-  return listSessionClis()
-})
-ipcMain.handle('desktop:list-session-worktrees', async (event, profileId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof profileId !== 'string') throw new Error('Invalid workspace profile')
-  const profile = desktopConfig.profiles.find((candidate) => candidate.id === profileId)
-  if (!profile) throw new Error('The selected workspace profile no longer exists')
-  if (profile.wsl) {
+    return (await listLinkedWorktrees(profile.path)).map(({ root, name, branch }): SessionWorktreeInfo => ({ path: root, name, branch }))
+  })
+  ipcMain.handle('desktop:create-tab-with-attachments', (event, title: unknown, options: unknown) => {
+    assertTrustedIpcSender(event)
+    return createSessionWithAttachments(newSessionTitle(title), newSessionOptions(options))
+  })
+  ipcMain.handle('desktop:fan-out', (event, profileId: unknown, label: unknown, count: unknown, request?: WslFanOutRequest) => {
+    assertTrustedIpcSender(event)
+    if (typeof profileId !== 'string') throw new Error('Invalid workspace profile')
+    const profile = desktopConfig.profiles.find((candidate) => candidate.id === profileId)
+    if (!profile) throw new Error('The selected workspace profile no longer exists')
+    if (typeof label !== 'string' || label.trim().length === 0 || label.length > 120) throw new Error('Invalid fan-out label')
+    if (typeof count !== 'number') throw new Error('Invalid session count')
+    return fanOutSessions(event, profile, label.trim(), count, request)
+  })
+  ipcMain.handle('desktop:stop-wsl-fan-out', (event, runId: unknown) => {
     assertMainWindowSender(event)
-    // Read in Linux from the files Git keeps, with no Git run. What comes back is checked again before it is shown.
-    return wslWorktreeList(await wsl.forProfile(profile.id).call({ op: 'worktrees' }), profile.wsl.root)
-  }
-  return (await listLinkedWorktrees(profile.path)).map(({ root, name, branch }): SessionWorktreeInfo => ({ path: root, name, branch }))
-})
-ipcMain.handle('desktop:create-tab-with-attachments', (event, title: unknown, options: unknown) => {
-  assertTrustedIpcSender(event)
-  return createSessionWithAttachments(newSessionTitle(title), newSessionOptions(options))
-})
-ipcMain.handle('desktop:fan-out', (event, profileId: unknown, label: unknown, count: unknown, request?: WslFanOutRequest) => {
-  assertTrustedIpcSender(event)
-  if (typeof profileId !== 'string') throw new Error('Invalid workspace profile')
-  const profile = desktopConfig.profiles.find((candidate) => candidate.id === profileId)
-  if (!profile) throw new Error('The selected workspace profile no longer exists')
-  if (typeof label !== 'string' || label.trim().length === 0 || label.length > 120) throw new Error('Invalid fan-out label')
-  if (typeof count !== 'number') throw new Error('Invalid session count')
-  return fanOutSessions(event, profile, label.trim(), count, request)
-})
-ipcMain.handle('desktop:stop-wsl-fan-out', (event, runId: unknown) => {
-  assertMainWindowSender(event)
-  if (activeWslFanOut && activeWslFanOut.runId === runId) activeWslFanOut.stopped = true
-})
-ipcMain.handle('desktop:paste-wsl-fan-out', (event, runId: unknown, tabId: unknown, prompt: unknown): WslFanOutPaste => {
-  assertMainWindowSender(event)
-  if (!isSessionTabId(tabId) || typeof runId !== 'string' || typeof prompt !== 'string' || !prompt.trim() || prompt.length > 4000) return 'skipped'
-  const session = managedTabs.get(tabId)?.session
-  if (!session || !session.acceptsInput || session.status === 'crashed' || session.status === 'completed') return 'gone'
-  if (wslFanOutPastes.get(session) !== runId) return 'skipped'
-  if (!multipleDocuments && sessionWindows.has(tabId)) return 'elsewhere'
-  if (multipleDocuments && !sessionWindows.has(tabId)) return 'gone'
-  if (quoteTrust.get(session)?.blocked()) return 'waiting'
-  if (heldInput.has(tabId) || !promptDrafts.get(tabId)?.empty) return 'skipped'
-  // The current composer also recognizes narrow Copilot prompts. Never trust a footer in scrollback.
-  if (!wslPromptReady(tabId, session, 'paste')) return 'waiting'
-  wslFanOutPastes.delete(session)
-  writePromptPaste(tabId, session, taskPasteSequence(prompt))
-  return 'pasted'
-})
-ipcMain.handle('desktop:activate-tab', (event, tabId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string') throw new Error('Invalid session tab')
-  return activateSessionTab(tabId)
-})
-ipcMain.handle('desktop:document-peek', (event, tabId: unknown, action: unknown) => {
-  assertTrustedIpcSender(event)
-  if (!multipleDocuments || typeof tabId !== 'string' || (action !== 'show' && action !== 'hide' && action !== 'focus' && action !== 'blur')) {
-    throw new Error('Invalid document peek')
-  }
-  const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
-  const id = sessionWindowId(event.sender)
-  if (!tab?.tempReviewer || !ownsSessionTerminal(event, tabId)
-    || (!id && tab.workspaceProfileId !== desktopConfig.activeProfileId)) throw new Error('Reviewer unavailable in this window')
-  updateWindowPeek(id, tabId, action)
-})
-ipcMain.handle('desktop:focused-peek-tab', (event, tabId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (multipleDocuments || event.sender !== mainWindow?.webContents) return
-  if (tabId !== null && typeof tabId !== 'string') throw new Error('Invalid peek tab')
-  const next = typeof tabId === 'string' && tabsState.tabs.some((tab) => (
-    tab.id === tabId && Boolean(tab.tempReviewer) && tab.workspaceProfileId === desktopConfig.activeProfileId
-  )) ? tabId : null
-  if (focusedPeekTabId === next) return
-  setFocusedPeekTabId(next)
-  refreshMenus()
-})
-ipcMain.handle('desktop:navigate-session', (event, direction: unknown) => {
-  assertTrustedIpcSender(event)
-  if (event.sender !== mainWindow?.webContents || (direction !== 'back' && direction !== 'forward')) {
-    throw new Error('Invalid session navigation request')
-  }
-  const tabId = sessionNavigation.move(direction, navigableSessionIds())
-  return tabId === null ? snapshot() : activateSessionTab(tabId)
-})
-ipcMain.handle('desktop:rename-from-history', (event, tabId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (!isSessionTabId(tabId) || !ownsSessionTerminal(event, tabId)) throw new Error('Invalid session title request')
-  return renameFromHistory(event, tabId)
-})
-ipcMain.handle('desktop:rename-tab', (event, tabId: unknown, title: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string' || typeof title !== 'string') throw new Error('Invalid session title')
-  return renameSessionTab(tabId, title)
-})
+    if (activeWslFanOut && activeWslFanOut.runId === runId) activeWslFanOut.stopped = true
+  })
+  ipcMain.handle('desktop:paste-wsl-fan-out', (event, runId: unknown, tabId: unknown, prompt: unknown): WslFanOutPaste => {
+    assertMainWindowSender(event)
+    if (!isSessionTabId(tabId) || typeof runId !== 'string' || typeof prompt !== 'string' || !prompt.trim() || prompt.length > 4000) return 'skipped'
+    const session = managedTabs.get(tabId)?.session
+    if (!session || !session.acceptsInput || session.status === 'crashed' || session.status === 'completed') return 'gone'
+    if (wslFanOutPastes.get(session) !== runId) return 'skipped'
+    if (!multipleDocuments && sessionWindows.has(tabId)) return 'elsewhere'
+    if (multipleDocuments && !sessionWindows.has(tabId)) return 'gone'
+    if (quoteTrust.get(session)?.blocked()) return 'waiting'
+    if (heldInput.has(tabId) || !promptDrafts.get(tabId)?.empty) return 'skipped'
+    // The current composer also recognizes narrow Copilot prompts. Never trust a footer in scrollback.
+    if (!wslPromptReady(tabId, session, 'paste')) return 'waiting'
+    wslFanOutPastes.delete(session)
+    writePromptPaste(tabId, session, taskPasteSequence(prompt))
+    return 'pasted'
+  })
+}
+registerSessionCreateIpc()
 
-ipcMain.handle('desktop:close-tab', async (event, tabId: unknown, summaryToken: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string') throw new Error('Invalid session tab')
-  assertSessionCommandSender(event, tabId)
-  if (summaryToken !== undefined && (!canManageCloseSummary(event, tabId) || !isForkSessionId(summaryToken))) {
-    throw new Error('Invalid session summary preview')
-  }
-  try {
-    return await closeByUser(tabId, {
-      sender: event.sender,
-      ...(typeof summaryToken === 'string' ? { summaryToken } : {}),
-    })
-  } catch (error) {
-    if (error instanceof Error && error.message === CLOSE_SUMMARY_SAVE_FAILED && event.sender.isDestroyed() && mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('desktop:tool-window-notice', error.message)
+function registerSessionTabIpc(): void {
+  ipcMain.handle('desktop:activate-tab', (event, tabId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string') throw new Error('Invalid session tab')
+    return activateSessionTab(tabId)
+  })
+  ipcMain.handle('desktop:document-peek', (event, tabId: unknown, action: unknown) => {
+    assertTrustedIpcSender(event)
+    if (!multipleDocuments || typeof tabId !== 'string' || (action !== 'show' && action !== 'hide' && action !== 'focus' && action !== 'blur')) {
+      throw new Error('Invalid document peek')
     }
-    throw error
-  }
-})
-ipcMain.handle('desktop:prepare-close-summary', (event, tabId: unknown, requestId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string' || !isForkSessionId(requestId) || !canManageCloseSummary(event, tabId)) throw new Error('Invalid session summary request')
-  return prepareCloseSummary(event.sender, tabId, requestId)
-})
-ipcMain.handle('desktop:cancel-close-summary', (event, requestId: unknown) => {
-  assertTrustedIpcSender(event)
-  const allowedSender = event.sender === mainWindow?.webContents || (multipleDocuments && sessionWindowId(event.sender) !== undefined)
-  if (!allowedSender || !isForkSessionId(requestId)) throw new Error('Invalid session summary request')
-  const request = closeSummaryRequests.get(event.sender)
-  if (request?.requestId === requestId) cancelCloseSummary(request)
-})
-ipcMain.handle('desktop:list-session-history', (event) => {
-  assertTrustedIpcSender(event)
-  return listSessionHistory()
-})
+    const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+    const id = sessionWindowId(event.sender)
+    if (!tab?.tempReviewer || !ownsSessionTerminal(event, tabId)
+      || (!id && tab.workspaceProfileId !== desktopConfig.activeProfileId)) throw new Error('Reviewer unavailable in this window')
+    updateWindowPeek(id, tabId, action)
+  })
+  ipcMain.handle('desktop:focused-peek-tab', (event, tabId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (multipleDocuments || event.sender !== mainWindow?.webContents) return
+    if (tabId !== null && typeof tabId !== 'string') throw new Error('Invalid peek tab')
+    const next = typeof tabId === 'string' && tabsState.tabs.some((tab) => (
+      tab.id === tabId && Boolean(tab.tempReviewer) && tab.workspaceProfileId === desktopConfig.activeProfileId
+    )) ? tabId : null
+    if (focusedPeekTabId === next) return
+    setFocusedPeekTabId(next)
+    refreshMenus()
+  })
+  ipcMain.handle('desktop:navigate-session', (event, direction: unknown) => {
+    assertTrustedIpcSender(event)
+    if (event.sender !== mainWindow?.webContents || (direction !== 'back' && direction !== 'forward')) {
+      throw new Error('Invalid session navigation request')
+    }
+    const tabId = sessionNavigation.move(direction, navigableSessionIds())
+    return tabId === null ? snapshot() : activateSessionTab(tabId)
+  })
+  ipcMain.handle('desktop:rename-from-history', (event, tabId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (!isSessionTabId(tabId) || !ownsSessionTerminal(event, tabId)) throw new Error('Invalid session title request')
+    return renameFromHistory(event, tabId)
+  })
+  ipcMain.handle('desktop:rename-tab', (event, tabId: unknown, title: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string' || typeof title !== 'string') throw new Error('Invalid session title')
+    return renameSessionTab(tabId, title)
+  })
 
-ipcMain.handle('desktop:reopen-session', event => {
-  assertTrustedIpcSender(event)
-  if (event.sender === mainWindow?.webContents) return reopenLastClosedSession()
-  if (multipleDocuments && sessionWindowId(event.sender)) return requestReopenInMain()
-  throw new Error('Sessions belong to the main window')
-})
-ipcMain.handle('desktop:list-desktop-sessions', (event, filter: unknown) => {
-  assertTrustedIpcSender(event)
-  if (event.sender !== mainWindow?.webContents) throw new Error('Sessions belong to the main window')
-  return listDesktopSessions(filter)
-})
-
-ipcMain.handle('desktop:preview-agent-switch', (event, tabId: unknown) => {
-  transferWindow(event)
-  if (!isSessionTabId(tabId)) throw new Error('Invalid session tab')
-  return previewAgentSwitch(tabId)
-})
-ipcMain.handle('desktop:cancel-agent-switch', (event, token: unknown) => {
-  transferWindow(event)
-  if (agentSwitchReview?.token === token) agentSwitchReview = undefined
-})
-ipcMain.handle('desktop:switch-session-agent', (event, token: unknown, cli: unknown, title: unknown) => {
-  transferWindow(event)
-  const review = agentSwitchReview
-  if (!review || review.token !== token) throw new Error(staleSwitch)
-  const destination = SESSION_CLIS.find(candidate => candidate === cli)
-  if (!destination || !review.destinations.has(destination)) throw new Error('Choose a different available CLI.')
-  if (typeof title !== 'string' || !title || newSessionTitle(title) !== title || cleanTransferText(title) !== title
-    || /[\n\t]/.test(title)) throw new Error('Enter a single-line session name.')
-  agentSwitchReview = undefined
-  const { profile, tab } = switchSource(review.tabId)
-  const releasePath = profile.wsl && wsl.reservations.reserve(profile.wsl.guid, tab.wslWorktree?.path ?? profile.wsl.root)
-  const launch = worktreeCleanupQueue.then(async () => {
-    setPendingSessionCreations(pendingSessionCreations + 1)
+  ipcMain.handle('desktop:close-tab', async (event, tabId: unknown, summaryToken: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string') throw new Error('Invalid session tab')
+    assertSessionCommandSender(event, tabId)
+    if (summaryToken !== undefined && (!canManageCloseSummary(event, tabId) || !isForkSessionId(summaryToken))) {
+      throw new Error('Invalid session summary preview')
+    }
     try {
-      return await switchSessionAgent(event, review, destination, title)
+      return await closeByUser(tabId, {
+        sender: event.sender,
+        ...(typeof summaryToken === 'string' ? { summaryToken } : {}),
+      })
     } catch (error) {
-      if (error instanceof OtherCliSettingsError) throw error
-      if (latestSwitchRequest === review.request && review.pending?.id && !(error instanceof Error &&
-        (error.message === staleSwitch || error.message.startsWith('This session is unavailable.')))) {
-        agentSwitchReview = review
-        return { retry: true as const, tabId: '' }
+      if (error instanceof Error && error.message === CLOSE_SUMMARY_SAVE_FAILED && event.sender.isDestroyed() && mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('desktop:tool-window-notice', error.message)
       }
       throw error
-    } finally { setPendingSessionCreations(pendingSessionCreations - 1); releasePath?.() }
+    }
   })
-  setWorktreeCleanupQueue(launch.then(() => {}, () => {}))
-  return launch
-})
+  ipcMain.handle('desktop:prepare-close-summary', (event, tabId: unknown, requestId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string' || !isForkSessionId(requestId) || !canManageCloseSummary(event, tabId)) throw new Error('Invalid session summary request')
+    return prepareCloseSummary(event.sender, tabId, requestId)
+  })
+  ipcMain.handle('desktop:cancel-close-summary', (event, requestId: unknown) => {
+    assertTrustedIpcSender(event)
+    const allowedSender = event.sender === mainWindow?.webContents || (multipleDocuments && sessionWindowId(event.sender) !== undefined)
+    if (!allowedSender || !isForkSessionId(requestId)) throw new Error('Invalid session summary request')
+    const request = closeSummaryRequests.get(event.sender)
+    if (request?.requestId === requestId) cancelCloseSummary(request)
+  })
+  ipcMain.handle('desktop:list-session-history', (event) => {
+    assertTrustedIpcSender(event)
+    return listSessionHistory()
+  })
+
+  ipcMain.handle('desktop:reopen-session', event => {
+    assertTrustedIpcSender(event)
+    if (event.sender === mainWindow?.webContents) return reopenLastClosedSession()
+    if (multipleDocuments && sessionWindowId(event.sender)) return requestReopenInMain()
+    throw new Error('Sessions belong to the main window')
+  })
+  ipcMain.handle('desktop:list-desktop-sessions', (event, filter: unknown) => {
+    assertTrustedIpcSender(event)
+    if (event.sender !== mainWindow?.webContents) throw new Error('Sessions belong to the main window')
+    return listDesktopSessions(filter)
+  })
+
+  ipcMain.handle('desktop:preview-agent-switch', (event, tabId: unknown) => {
+    transferWindow(event)
+    if (!isSessionTabId(tabId)) throw new Error('Invalid session tab')
+    return previewAgentSwitch(tabId)
+  })
+  ipcMain.handle('desktop:cancel-agent-switch', (event, token: unknown) => {
+    transferWindow(event)
+    if (agentSwitchReview?.token === token) agentSwitchReview = undefined
+  })
+  ipcMain.handle('desktop:switch-session-agent', (event, token: unknown, cli: unknown, title: unknown) => {
+    transferWindow(event)
+    const review = agentSwitchReview
+    if (!review || review.token !== token) throw new Error(staleSwitch)
+    const destination = SESSION_CLIS.find(candidate => candidate === cli)
+    if (!destination || !review.destinations.has(destination)) throw new Error('Choose a different available CLI.')
+    if (typeof title !== 'string' || !title || newSessionTitle(title) !== title || cleanTransferText(title) !== title
+      || /[\n\t]/.test(title)) throw new Error('Enter a single-line session name.')
+    agentSwitchReview = undefined
+    const { profile, tab } = switchSource(review.tabId)
+    const releasePath = profile.wsl && wsl.reservations.reserve(profile.wsl.guid, tab.wslWorktree?.path ?? profile.wsl.root)
+    const launch = worktreeCleanupQueue.then(async () => {
+      setPendingSessionCreations(pendingSessionCreations + 1)
+      try {
+        return await switchSessionAgent(event, review, destination, title)
+      } catch (error) {
+        if (error instanceof OtherCliSettingsError) throw error
+        if (latestSwitchRequest === review.request && review.pending?.id && !(error instanceof Error &&
+          (error.message === staleSwitch || error.message.startsWith('This session is unavailable.')))) {
+          agentSwitchReview = review
+          return { retry: true as const, tabId: '' }
+        }
+        throw error
+      } finally { setPendingSessionCreations(pendingSessionCreations - 1); releasePath?.() }
+    })
+    setWorktreeCleanupQueue(launch.then(() => {}, () => {}))
+    return launch
+  })
+}
+registerSessionTabIpc()
 
 export let transferGrants = new WeakMap<PtySession, {
   linux?: LinuxTransferTarget
@@ -8762,520 +8798,535 @@ export function resetSessionTransfers(): void {
   latestSwitchRequest++
 }
 
-ipcMain.handle('desktop:start-session-transfer', async (event, profileId: unknown, cli: unknown, value: unknown, target?: TransferDestination) => {
-  transferWindow(event)
-  if (typeof profileId !== 'string' || !SESSION_CLIS.some(choice => choice === cli) || !target) throw new Error('Choose a workspace and CLI for the transfer.')
-  const choices = newSessionOptions({ cli, worktree: false })
-  const kind = choices.cli ?? 'copilot'
-  const digest = transferDigest(transferPrompt(value))
-  const grants = transferGrants
-  const { settings, worktree: selection } = target
-  const check = () => {
+function registerSessionTransferIpc(): void {
+  ipcMain.handle('desktop:start-session-transfer', async (event, profileId: unknown, cli: unknown, value: unknown, target?: TransferDestination) => {
     transferWindow(event)
-    if (grants !== transferGrants) throw new Error('The transfer was cancelled.')
-    return transferProfile(profileId, kind, settings)
-  }
-  const profile = check()
-  const chosen = profile.wsl ? savedWslWorktree(selection, profile.wsl.root) : null
-  if (selection !== null && !chosen && !(profile.wsl && selection === 'new')) throw new Error('Choose a valid destination folder.')
-  let worktree: SessionWorktreeInfo | null = null
-  const checkTransfer = async (cwd: string) => {
-    const current = check()
-    if (!current.wsl || cwd !== (worktree?.path ?? current.wsl.root)) throw new Error('The destination folder changed.')
-    await checkDistribution(current.wsl)
-    if (worktree) checkTransferWorktree(worktree, await confirmWslWorktree(check(), worktree.path))
-    check()
-  }
-  let createdId: string | undefined
-  const onCreated = (id: string, session: PtySession) => {
-    createdId = id
-    // Like a switch, the new tab can redraw private imported text into the terminal log.
-    switchRecipients.add(id)
-    const launchId = wslLaunchIds.get(session)
-    if (launchId) session.once('submit-input', () => grants.delete(session))
-    grants.set(session, {
-      digest, sessionId: session.lastSessionId, trust: choices.cli ? null : new TrustScreenTracker(),
-      ...(launchId ? { linux: { profileId, settings, worktree, cli: kind, launchId } } : {}),
-    })
-  }
-  const options = { ...dialogChoices(choices), ...(profile.wsl ? { checkTransfer } : {}) }
-  if (profile.wsl && selection !== null) {
-    // Check for missing tools before creating a checkout and keep that search path through launch.
-    const release = holdStartingWorkspace(profileId)
-    try {
-      await checkDistribution(profile.wsl)
-      const installed = await wsl.forProfile(check().id).call({ op: 'clis' })
-      if (!installed.some(entry => entry.cli === kind && entry.error === null)) throw new Error('Install the selected CLI in this WSL distribution first.')
-      await checkDistribution(profile.wsl)
-      await wslWorktreeSession(check(), null, chosen ? { path: chosen.path } : { purpose: 'session' }, {
-        check, derive: current => current, onCreated,
-        options(confirmed) {
-          if (chosen) checkTransferWorktree(chosen, confirmed)
-          worktree = confirmed
-          return options
-        },
+    if (typeof profileId !== 'string' || !SESSION_CLIS.some(choice => choice === cli) || !target) throw new Error('Choose a workspace and CLI for the transfer.')
+    const choices = newSessionOptions({ cli, worktree: false })
+    const kind = choices.cli ?? 'copilot'
+    const digest = transferDigest(transferPrompt(value))
+    const grants = transferGrants
+    const { settings, worktree: selection } = target
+    const check = () => {
+      transferWindow(event)
+      if (grants !== transferGrants) throw new Error('The transfer was cancelled.')
+      return transferProfile(profileId, kind, settings)
+    }
+    const profile = check()
+    const chosen = profile.wsl ? savedWslWorktree(selection, profile.wsl.root) : null
+    if (selection !== null && !chosen && !(profile.wsl && selection === 'new')) throw new Error('Choose a valid destination folder.')
+    let worktree: SessionWorktreeInfo | null = null
+    const checkTransfer = async (cwd: string) => {
+      const current = check()
+      if (!current.wsl || cwd !== (worktree?.path ?? current.wsl.root)) throw new Error('The destination folder changed.')
+      await checkDistribution(current.wsl)
+      if (worktree) checkTransferWorktree(worktree, await confirmWslWorktree(check(), worktree.path))
+      check()
+    }
+    let createdId: string | undefined
+    const onCreated = (id: string, session: PtySession) => {
+      createdId = id
+      // Like a switch, the new tab can redraw private imported text into the terminal log.
+      switchRecipients.add(id)
+      const launchId = wslLaunchIds.get(session)
+      if (launchId) session.once('submit-input', () => grants.delete(session))
+      grants.set(session, {
+        digest, sessionId: session.lastSessionId, trust: choices.cli ? null : new TrustScreenTracker(),
+        ...(launchId ? { linux: { profileId, settings, worktree, cli: kind, launchId } } : {}),
       })
-    } finally { release() }
-  } else {
-    await createSessionTab(withSessionChoices(profile, choices), 'new', null, [], null, null, options, null, null, onCreated)
-  }
-  check()
-  if (!createdId || !managedTabs.has(createdId)) throw new Error('The new session is no longer open.')
-  return createdId
-})
-ipcMain.handle('desktop:unsent-input', (event, tabId: unknown): string => {
-  assertTrustedIpcSender(event)
-  return (typeof tabId === 'string' && unsentInputs.get(tabId)?.text) || ''
-})
-ipcMain.handle('desktop:dismiss-unsent-input', (event, tabId: unknown, revision: unknown): void => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string' || unsentInputs.get(tabId)?.revision !== revision) return
-  unsentInputs.delete(tabId)
-  syncTabState()
-  broadcastState()
-})
-ipcMain.handle('desktop:dismiss-session-transfer', (event, tabId: unknown) => {
-  transferWindow(event)
-  const session = typeof tabId === 'string' && managedTabs.get(tabId)?.session
-  if (session) transferGrants.delete(session)
-})
-
-ipcMain.handle('desktop:paste-session-transfer', async (event, tabId: unknown, value: unknown, promptConfirmed: unknown) => {
-  transferWindow(event)
-  if (typeof tabId !== 'string' || promptConfirmed !== true) throw new Error('Confirm the empty CLI prompt before pasting.')
-  const prompt = transferPrompt(value)
-  const digest = transferDigest(prompt)
-  const { session, grant, draft, revision, id } = transferRecipient(event, tabId, digest)
-  const target = grant.linux
-  if (target) {
-    const { profileId, cli, settings, worktree, launchId } = target
-    const profile = transferProfile(profileId, cli, settings)
-    if (!profile.wsl) throw new Error('The destination workspace changed.')
-    await checkDistribution(profile.wsl)
-    if (worktree) checkTransferWorktree(worktree, await confirmWslWorktree(profile, worktree.path))
-    transferProfile(profileId, cli, settings)
-    const client = wsl.forSession(profileId, worktree?.path)
-    const valid = await client.call({ op: 'transfer-ready', cli, id, launchId,
-      ...(worktree ? { linked: { project: profile.wsl.root, branch: worktree.branch } } : {}) })
-    const current = transferRecipient(event, tabId, digest)
-    if (valid !== true || current.session !== session || current.id !== id || current.grant !== grant || current.draft !== draft || current.revision !== revision) {
-      throw new Error('Could not verify the empty Linux conversation. Check the destination before pasting manually.')
     }
-  }
-  // A validated transfer can exceed the usual task limit. Paste it intact, without Enter.
-  transferGrants.delete(session)
-  writePromptPaste(tabId, session, taskPasteSequence(prompt, prompt.length))
-})
-
-ipcMain.handle('desktop:preview-session-transfer', async (event, rawId: unknown) => {
-  transferWindow(event)
-  const id = normalizeCatalogId(rawId)
-  if (!id) throw new Error('Invalid Desktop session request')
-  const grants = transferGrants
-  const data = await previewSessionTransfer(id)
-  transferWindow(event)
-  if (grants !== transferGrants) throw new Error('The transfer was cancelled.')
-  return data
-})
-ipcMain.handle('desktop:save-session-transfer', async (event, value: unknown) => {
-  const owner = transferWindow(event)
-  const data = validateTransfer(value)
-  const result = await dialog.showSaveDialog(owner, {
-    title: 'Save session transfer as a new file', defaultPath: `session-${data.cli}-${Date.now()}.json`, filters: transferFilters,
-  })
-  if (result.canceled || !result.filePath) return false
-  transferWindow(event)
-  await writeTransfer(result.filePath, data)
-  return true
-})
-ipcMain.handle('desktop:import-session-transfer', async event => {
-  const result = await dialog.showOpenDialog(transferWindow(event), {
-    title: 'Import session transfer', filters: transferFilters, properties: ['openFile'],
-  })
-  if (result.canceled || !result.filePaths[0]) return null
-  transferWindow(event)
-  return importTransfer(result.filePaths[0])
-})
-ipcMain.handle('desktop:edit-session-collection', (event, action: CollectionAction) => {
-  assertTrustedIpcSender(event)
-  if (event.sender !== mainWindow?.webContents || shuttingDown()) throw new Error('Collections belong to the main window.')
-  return editSessionCollection(action)
-})
-ipcMain.handle('desktop:continue-wsl-session', (event, filter: unknown) => {
-  assertTrustedIpcSender(event)
-  if (event.sender !== mainWindow?.webContents) throw new Error('Sessions belong to the main window')
-  const page = listDesktopSessions(filter)
-  if (page.archiveError) throw new Error(page.archiveError)
-  if (!page.latestWslId) throw new Error('No matching saved WSL conversation. Select a WSL workspace and retry.')
-  return openDesktopCatalogSession(page.latestWslId)
-})
-ipcMain.handle('desktop:open-desktop-session', (event, rawId: unknown, collectionId?: unknown) => {
-  assertTrustedIpcSender(event)
-  const id = normalizeCatalogId(rawId)
-  if (event.sender !== mainWindow?.webContents || !id) throw new Error('Invalid Desktop session request')
-  if (collectionId != null) {
-    const collection = normalizeCatalogId(collectionId)
-    if (!collection) throw new Error('Invalid collection.')
-    requireCollectionMember(collection, id)
-  }
-  return openDesktopCatalogSession(id)
-})
-ipcMain.handle('desktop:save-session-summary', (event, rawId: unknown, summary: unknown) => {
-  assertTrustedIpcSender(event)
-  const id = normalizeCatalogId(rawId)
-  if (event.sender !== mainWindow?.webContents || !id) throw new Error('Invalid Desktop session request')
-  return saveDesktopSessionSummary(id, summary)
-})
-ipcMain.handle('desktop:open-session-history', (event, sessionId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof sessionId !== 'string' || (!isForkSessionId(sessionId) && !/^wsl:[a-f0-9]{64}$/.test(sessionId))) throw new Error('Invalid session id')
-  return openSessionFromHistory(sessionId)
-})
-ipcMain.handle('desktop:unload-tab', (event, tabId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string') throw new Error('Invalid session tab')
-  assertSessionCommandSender(event, tabId)
-  return unloadSessionTab(tabId)
-})
-ipcMain.handle('desktop:restart-tab', (event, tabId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string') throw new Error('Invalid session tab')
-  assertSessionCommandSender(event, tabId)
-  return restartFromWindow(tabId)
-})
-ipcMain.handle('desktop:choose-tab-folder', (event, tabId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string') throw new Error('Invalid session tab')
-  return chooseTabFolder(tabId, BrowserWindow.fromWebContents(event.sender))
-})
-ipcMain.handle('desktop:use-cli-settings', (event, tabId: unknown, keys: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string' || !Array.isArray(keys) || keys.length === 0 || keys.length > 16 || keys.some((key) => typeof key !== 'string')) {
-    throw new Error('Invalid session tab settings')
-  }
-  return useCliSettingsForTab(tabId, keys as string[])
-})
-ipcMain.handle('desktop:fork-antigravity-tab', (event, tabId: unknown, sourceId: unknown, title: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string' || !isForkSessionId(sourceId) || typeof title !== 'string' || title.length > 120) {
-    throw new Error('Invalid Antigravity fork request')
-  }
-  return forkAntigravityTab(tabId, sourceId, title)
-})
-ipcMain.handle('desktop:fork-side-chat', (event, tabId: unknown, sourceSessionId: unknown, title: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string' || typeof sourceSessionId !== 'string' || typeof title !== 'string' || title.length > 120) {
-    throw new Error('Invalid side-chat request')
-  }
-  return forkSideChat(tabId, sourceSessionId, title)
-})
-
-ipcMain.handle('desktop:retry-codex-voice', (event, tabId: unknown, processId: unknown, sequence: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string' || typeof processId !== 'number' || typeof sequence !== 'number'
-    || !ownsSessionTerminal(event, tabId) || !sessionIsFocused(tabId)) return false
-  const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
-  const session = managedTabs.get(tabId)?.session
-  const input = otherCliInput.get(tabId)
-  if (!tab || !supportsVoiceRetry(tab, process.platform === 'win32') || !session?.acceptsInput
-    || session.processId !== processId || session.status !== 'running' || !session.bracketedPaste
-    || session.screenActivity === 'working' || session.screenActivity === 'approval-needed'
-    || input?.session !== session || !input.draft.empty || !input.draft.lastCommandWas('/voice') || input.trust.blocked()
-    || inputTransitionPending(tabId) || heldInput.has(tabId)) return false
-  const start = voiceStarts.get(session)
-  if (!start || start.revision !== input.draft.revision || start.expires < Date.now()
-    || sequence !== sessionOutputSequences.get(tabId) || sequence <= start.sequence) return false
-  const frame = session.codexVoiceFrame
-  if (!frame?.failed || frame.failures <= start.baseline.failures || frame.stops !== start.baseline.stops) return false
-  // Track the paste and its Enter separately to keep PromptDraft exact, then
-  // write them together so no later user keystroke can be submitted by us.
-  const paste = taskPasteSequence('/voice')
-  noteOtherCliInput(tabId, paste)
-  noteOtherCliInput(tabId, '\r')
-  start.baseline.dispose()
-  if (++start.retries >= VOICE_RETRY_DELAYS.length) voiceStarts.delete(session)
-  else {
-    start.sequence = sequence
-    start.revision = input.draft.revision
-    start.baseline = frame.mark()
-    start.expires = Date.now() + VOICE_START_TIMEOUT
-  }
-  session.write(paste + '\r')
-  return true
-})
-
-ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCursorContext?: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string' || typeof data !== 'string') throw new Error('Invalid pty input')
-  if (!ownsSessionTerminal(event, tabId)) return { gitCursorContextAttached: false }
-  if (keepGoingLoops.has(tabId) || desktopSendTurns.has(tabId)) noteDesktopSendInput(tabId, data)
-  const held = heldInput.get(tabId)
-  if (held) {
-    if (!isPassiveTerminalInput(data)) automationCloses.input(tabId)
-    held.push(data)
-    return { gitCursorContextAttached: false }
-  }
-  const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
-  const session = managedTabs.get(tabId)?.session
-  const intent = session && wslReviewIntents.get(session)
-  const noteInput = (input: string) => notePromptInput(tabId, input, false)
-  const transferKey = session && wslInputKind(tab, session, data)
-  if (session) {
-    const transferTrust = transferGrants.get(session)?.trust
-    const trust = quoteTrust.get(session)
-    // Check before noteInput: a selection restarts the tracker's settle period. A trust-menu key
-    // belongs to neither the prompt draft nor the Linux message log. A real composer wins
-    // even if text above it happens to mention folder trust.
-    const selectingTrust = transferKey === 'folder-trust' || (wslFanOutPastes.has(session) && trust?.blocked() && !session.copilotInputFrame
-      && /^(?:[1-9yYnN]|\r|\x1b(?:\[|O)[AB])+$/.test(data))
-    // Copilot accepts either Yes option by number alone, without a following Enter.
-    if (selectingTrust && (data === '1' || data === '2')) {
-      transferTrust?.noteSelection()
-      trust?.noteSelection()
-    } else {
-      transferTrust?.noteInput(data)
-      trust?.noteInput(data)
-    }
-    if (selectingTrust) {
-      if (transferKey === 'folder-trust') promptDrafts.get(tabId)?.noteDialogKey()
-      session.write(data, 'folder-trust')
-      return { gitCursorContextAttached: false }
-    }
-  }
-  const draft = data === '\r' && tab && session && typeof gitCursorContext === 'string' && gitCursorContext.trim() && gitCursorContext.length <= 8_000
-    ? gitCursorDraft(tab, session) : undefined
-  if (tab && session && draft?.canAttachContext) {
-    // This Enter belongs to the person. Append one bracketed excerpt to their existing draft, then submit once it has
-    // landed, holding subsequent input just as sendSessionTask does. No cursor movement or draft replacement is needed.
-    const paste = taskPasteSequence(`\n\n${gitCursorContext}`)
-    const queued: string[] = []
-    const recipientId=tab.lastSessionId
-    // This Enter supersedes the previous request even during the delay before the paste lands.
-    intent?.invalidate()
-    heldInput.set(tabId, queued)
-    noteInput(paste)
-    session.write(paste)
-    scheduleHeldInput(queued,() => {
-      if (heldInput.get(tabId) !== queued) return
-      if(!sameSessionRecipient(tabId,session,recipientId)){cancelHeldInput(tabId,true);return}
-      heldInput.delete(tabId)
-      noteInput('\r')
-      session.write('\r')
-      for (const input of queued) { noteInput(input); session.write(input) }
-    }, 300)
-    return { gitCursorContextAttached: true }
-  }
-  if (transferKey === 'trust-navigation') {
-    // Selecting a trust option does not recall history or edit the underlying draft.
-    const prompt = otherCliInput.get(tabId)?.draft ?? promptDrafts.get(tabId)
-    prompt?.noteDialogKey()
-  } else {
-    // Even an empty Copilot Enter needs the redraw and idle checks before the next paste.
-    notePromptInput(tabId, data, sessionDialogMayBeOpen(tabId), true)
-    noteOtherCliInput(tabId, data, Boolean(tab?.wslDistro && session?.screenActivity === 'approval-needed'))
-  }
-  let voiceArmed = false
-  if (session && tab?.cli === 'codex' && !isPassiveTerminalInput(data)) {
-    voiceStarts.get(session)?.baseline.dispose()
-    voiceStarts.delete(session)
-    const input = otherCliInput.get(tabId)
-    if (data === '\r' && supportsVoiceRetry(tab, process.platform === 'win32') && sessionIsFocused(tabId)
-      && input?.session === session && input.draft.lastCommandWas('/voice')) {
-      const frame = session.codexVoiceFrame
-      if (frame?.command) {
-        voiceStarts.set(session, {
-          revision: input.draft.revision, sequence: sessionOutputSequences.get(tabId) ?? 0,
-          baseline: frame.mark(), retries: 0, expires: Date.now() + VOICE_START_TIMEOUT,
+    const options = { ...dialogChoices(choices), ...(profile.wsl ? { checkTransfer } : {}) }
+    if (profile.wsl && selection !== null) {
+      // Check for missing tools before creating a checkout and keep that search path through launch.
+      const release = holdStartingWorkspace(profileId)
+      try {
+        await checkDistribution(profile.wsl)
+        const installed = await wsl.forProfile(check().id).call({ op: 'clis' })
+        if (!installed.some(entry => entry.cli === kind && entry.error === null)) throw new Error('Install the selected CLI in this WSL distribution first.')
+        await checkDistribution(profile.wsl)
+        await wslWorktreeSession(check(), null, chosen ? { path: chosen.path } : { purpose: 'session' }, {
+          check, derive: current => current, onCreated,
+          options(confirmed) {
+            if (chosen) checkTransferWorktree(chosen, confirmed)
+            worktree = confirmed
+            return options
+          },
         })
-        voiceArmed = true
+      } finally { release() }
+    } else {
+      await createSessionTab(withSessionChoices(profile, choices), 'new', null, [], null, null, options, null, null, onCreated)
+    }
+    check()
+    if (!createdId || !managedTabs.has(createdId)) throw new Error('The new session is no longer open.')
+    return createdId
+  })
+  ipcMain.handle('desktop:unsent-input', (event, tabId: unknown): string => {
+    assertTrustedIpcSender(event)
+    return (typeof tabId === 'string' && unsentInputs.get(tabId)?.text) || ''
+  })
+  ipcMain.handle('desktop:dismiss-unsent-input', (event, tabId: unknown, revision: unknown): void => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string' || unsentInputs.get(tabId)?.revision !== revision) return
+    unsentInputs.delete(tabId)
+    syncTabState()
+    broadcastState()
+  })
+  ipcMain.handle('desktop:dismiss-session-transfer', (event, tabId: unknown) => {
+    transferWindow(event)
+    const session = typeof tabId === 'string' && managedTabs.get(tabId)?.session
+    if (session) transferGrants.delete(session)
+  })
+
+  ipcMain.handle('desktop:paste-session-transfer', async (event, tabId: unknown, value: unknown, promptConfirmed: unknown) => {
+    transferWindow(event)
+    if (typeof tabId !== 'string' || promptConfirmed !== true) throw new Error('Confirm the empty CLI prompt before pasting.')
+    const prompt = transferPrompt(value)
+    const digest = transferDigest(prompt)
+    const { session, grant, draft, revision, id } = transferRecipient(event, tabId, digest)
+    const target = grant.linux
+    if (target) {
+      const { profileId, cli, settings, worktree, launchId } = target
+      const profile = transferProfile(profileId, cli, settings)
+      if (!profile.wsl) throw new Error('The destination workspace changed.')
+      await checkDistribution(profile.wsl)
+      if (worktree) checkTransferWorktree(worktree, await confirmWslWorktree(profile, worktree.path))
+      transferProfile(profileId, cli, settings)
+      const client = wsl.forSession(profileId, worktree?.path)
+      const valid = await client.call({ op: 'transfer-ready', cli, id, launchId,
+        ...(worktree ? { linked: { project: profile.wsl.root, branch: worktree.branch } } : {}) })
+      const current = transferRecipient(event, tabId, digest)
+      if (valid !== true || current.session !== session || current.id !== id || current.grant !== grant || current.draft !== draft || current.revision !== revision) {
+        throw new Error('Could not verify the empty Linux conversation. Check the destination before pasting manually.')
       }
     }
-  }
-  session?.write(data, transferKey === 'empty-enter' || transferKey === 'empty-enter-no-relay' ? transferKey : undefined)
-  return voiceArmed ? { gitCursorContextAttached: false, voiceArmed } : { gitCursorContextAttached: false }
-})
-
-ipcMain.handle('desktop:copy-wsl-skills', async (event, tabId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string' || skillImports.has(tabId)) throw new Error('Choose one active WSL session.')
-  const owner = sessionWindows.get(tabId) ?? mainWindow
-  const session = managedTabs.get(tabId)?.session
-  const profileId = tabsState.tabs.find(tab => tab.id === tabId)?.workspaceProfileId
-  const target = desktopConfig.profiles.find(profile => profile.id === profileId)?.wsl
-  if (!owner || !session || !profileId || !target || !shouldProvisionCliSkills('copilot')) throw new Error('Open a WSL Copilot session.')
-  const check = () => {
-    const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
-    const current = desktopConfig.profiles.find(profile => profile.id === profileId)?.wsl
-    if (!tab || !canCopyWslSkills(tab) || tab.workspaceProfileId !== profileId || tab.wslDistro !== target.name
-      || !current || wslKey(current) !== wslKey(target) || current.name !== target.name
-      || managedTabs.get(tabId)?.session !== session || !session.acceptsInput
-      || !['running', 'approval-needed'].includes(session.status)
-      || owner.isDestroyed() || !ownsSessionTerminal(event, tabId) || shuttingDown() || migrationService?.exclusive) {
-      throw new Error('Copy skills from a live WSL Copilot session with shell access in this window.')
-    }
-  }
-  check()
-  const { skillsDir } = cliSkillsLocations('copilot')
-  if (!/^[a-z]:\\/i.test(skillsDir) || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(skillsDir)) throw new Error('Use a local Windows Copilot home.')
-  skillImports.add(tabId)
-  try {
-    const choice = await dialog.showOpenDialog(owner, {
-      title: 'Select personal skill folders inside ' + skillsDir, defaultPath: skillsDir,
-      properties: ['openDirectory', 'multiSelections', 'dontAddToRecent'],
-    })
-    if (choice.canceled || !choice.filePaths.length) return null
-    check()
-    const { skills, bytes, files, listing } = await snapshotSkills(skillsDir, choice.filePaths)
-    check()
-    const answer = await dialog.showMessageBox(owner, {
-      title: 'Copy Windows skills to WSL', type: 'warning', buttons: ['Copy skills', 'Cancel'],
-      defaultId: 1, cancelId: 1, noLink: true,
-      message: `Copy ${skills.length} personal ${skills.length === 1 ? 'skill' : 'skills'} to Copilot in ${target.name}?`,
-      detail: `From ${skillsDir} to the Linux Copilot skills folder in ${target.name}. All workspaces using that Linux home can use these skills.\n\n`
-        + 'Only copy trusted files. They may contain private data or executable instructions. Existing skills are skipped. '
-        + 'This is a one-time copy. Files stay until manually removed. Bytes and line endings are preserved. Files are non-executable (0600) and Windows commands are unchanged.\n\n'
-        + `${files} files, ${bytes} bytes\n${listing}`,
-    })
-    if (answer.response !== 0) return null
-    await checkDistribution(target)
-    check()
-    const results = await wsl.forProfile(profileId).call({ op: 'import-skills', skills, explicitOnly: isScriptedDevLaunch() }, check)
-      .catch(() => null)
-    if (!Array.isArray(results) || results.length !== skills.length || results.some(value => !['copied', 'exists', 'failed'].includes(value))) {
-      return 'Could not confirm the copy. Check your Linux Copilot skills folder before retrying.'
-    }
-    const labels = { copied: 'Copied', exists: 'Skipped existing skill', failed: 'Copy failed, check the destination' }
-    const summary = results.map((value, i) => labels[value] + ' — ' + skills[i]!.name).join('. ')
-    return summary + (results.includes('copied') ? '. Restart the session and verify with copilot skill list in WSL.' : '.')
-  } finally {
-    skillImports.delete(tabId)
-  }
-})
-
-ipcMain.handle('desktop:skill-packs', async (event, tabId: unknown) => {
-  const { owner, scope, list } = packContext(event, tabId)
-  const result = await list()
-  const key = randomUUID()
-  packViews.set(owner, { scope, target: result.target, key })
-  return { ...result, key }
-})
-
-ipcMain.handle('desktop:preview-skill-pack', async (event, id: unknown, key: unknown) => {
-  const { owner, view } = packContext(event, id)
-  delete view(key).pending
-  const { canceled, filePaths } = await dialog.showOpenDialog(owner, {
-    title: 'Open a Desktop skill pack', properties: ['openFile'], filters: [{ name: 'Skill pack', extensions: ['json'] }],
+    // A validated transfer can exceed the usual task limit. Paste it intact, without Enter.
+    transferGrants.delete(session)
+    writePromptPaste(tabId, session, taskPasteSequence(prompt, prompt.length))
   })
-  const source = filePaths[0]
-  if (canceled || !source) return null
-  if (/[\p{Cc}\p{Cf}]/u.test(source)) throw new Error('Invalid skill pack path.')
-  view(key)
-  const file = await readPackSource(source)
-  const preview = { ...file.pack, source, token: randomUUID() }
-  view(key).pending = { preview, source: file.source }
-  return preview
-})
 
-ipcMain.handle('desktop:change-skill-pack', async (event, tabId: unknown, action: unknown, token: unknown, key: unknown) => {
-  const { owner, scope: { cli, distro }, list, view, local, changeLinux } = packContext(event, tabId)
-  const current = view(key)
-  const check = () => { view(key) }
-  if (typeof token !== 'string' || (action !== 'install' && action !== 'remove' && action !== 'forget')) throw new Error('Invalid skill pack action.')
-  const label = sessionCliLabel(cli) + (distro ? ' in ' + distro.name : '')
-  const prefix = cli === 'codex' ? '$' : '/'
-  const confirm = async (button: string, message: string, detail: string) => {
-    check()
-    const { response } = await dialog.showMessageBox(owner, {
-      type: 'warning', title: 'Desktop skill packs', buttons: ['Cancel', button], defaultId: 0, cancelId: 0,
-      message, detail: detail + '\n\n' + current.target,
+  ipcMain.handle('desktop:preview-session-transfer', async (event, rawId: unknown) => {
+    transferWindow(event)
+    const id = normalizeCatalogId(rawId)
+    if (!id) throw new Error('Invalid Desktop session request')
+    const grants = transferGrants
+    const data = await previewSessionTransfer(id)
+    transferWindow(event)
+    if (grants !== transferGrants) throw new Error('The transfer was cancelled.')
+    return data
+  })
+  ipcMain.handle('desktop:save-session-transfer', async (event, value: unknown) => {
+    const owner = transferWindow(event)
+    const data = validateTransfer(value)
+    const result = await dialog.showSaveDialog(owner, {
+      title: 'Save session transfer as a new file', defaultPath: `session-${data.cli}-${Date.now()}.json`, filters: transferFilters,
     })
+    if (result.canceled || !result.filePath) return false
+    transferWindow(event)
+    await writeTransfer(result.filePath, data)
+    return true
+  })
+  ipcMain.handle('desktop:import-session-transfer', async event => {
+    const result = await dialog.showOpenDialog(transferWindow(event), {
+      title: 'Import session transfer', filters: transferFilters, properties: ['openFile'],
+    })
+    if (result.canceled || !result.filePaths[0]) return null
+    transferWindow(event)
+    return importTransfer(result.filePaths[0])
+  })
+  ipcMain.handle('desktop:edit-session-collection', (event, action: CollectionAction) => {
+    assertTrustedIpcSender(event)
+    if (event.sender !== mainWindow?.webContents || shuttingDown()) throw new Error('Collections belong to the main window.')
+    return editSessionCollection(action)
+  })
+}
+registerSessionTransferIpc()
+
+function registerSessionControlIpc(): void {
+  ipcMain.handle('desktop:continue-wsl-session', (event, filter: unknown) => {
+    assertTrustedIpcSender(event)
+    if (event.sender !== mainWindow?.webContents) throw new Error('Sessions belong to the main window')
+    const page = listDesktopSessions(filter)
+    if (page.archiveError) throw new Error(page.archiveError)
+    if (!page.latestWslId) throw new Error('No matching saved WSL conversation. Select a WSL workspace and retry.')
+    return openDesktopCatalogSession(page.latestWslId)
+  })
+  ipcMain.handle('desktop:open-desktop-session', (event, rawId: unknown, collectionId?: unknown) => {
+    assertTrustedIpcSender(event)
+    const id = normalizeCatalogId(rawId)
+    if (event.sender !== mainWindow?.webContents || !id) throw new Error('Invalid Desktop session request')
+    if (collectionId != null) {
+      const collection = normalizeCatalogId(collectionId)
+      if (!collection) throw new Error('Invalid collection.')
+      requireCollectionMember(collection, id)
+    }
+    return openDesktopCatalogSession(id)
+  })
+  ipcMain.handle('desktop:save-session-summary', (event, rawId: unknown, summary: unknown) => {
+    assertTrustedIpcSender(event)
+    const id = normalizeCatalogId(rawId)
+    if (event.sender !== mainWindow?.webContents || !id) throw new Error('Invalid Desktop session request')
+    return saveDesktopSessionSummary(id, summary)
+  })
+  ipcMain.handle('desktop:open-session-history', (event, sessionId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof sessionId !== 'string' || (!isForkSessionId(sessionId) && !/^wsl:[a-f0-9]{64}$/.test(sessionId))) throw new Error('Invalid session id')
+    return openSessionFromHistory(sessionId)
+  })
+  ipcMain.handle('desktop:unload-tab', (event, tabId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string') throw new Error('Invalid session tab')
+    assertSessionCommandSender(event, tabId)
+    return unloadSessionTab(tabId)
+  })
+  ipcMain.handle('desktop:restart-tab', (event, tabId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string') throw new Error('Invalid session tab')
+    assertSessionCommandSender(event, tabId)
+    return restartFromWindow(tabId)
+  })
+  ipcMain.handle('desktop:choose-tab-folder', (event, tabId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string') throw new Error('Invalid session tab')
+    return chooseTabFolder(tabId, BrowserWindow.fromWebContents(event.sender))
+  })
+  ipcMain.handle('desktop:use-cli-settings', (event, tabId: unknown, keys: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string' || !Array.isArray(keys) || keys.length === 0 || keys.length > 16 || keys.some((key) => typeof key !== 'string')) {
+      throw new Error('Invalid session tab settings')
+    }
+    return useCliSettingsForTab(tabId, keys as string[])
+  })
+  ipcMain.handle('desktop:fork-antigravity-tab', (event, tabId: unknown, sourceId: unknown, title: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string' || !isForkSessionId(sourceId) || typeof title !== 'string' || title.length > 120) {
+      throw new Error('Invalid Antigravity fork request')
+    }
+    return forkAntigravityTab(tabId, sourceId, title)
+  })
+  ipcMain.handle('desktop:fork-side-chat', (event, tabId: unknown, sourceSessionId: unknown, title: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string' || typeof sourceSessionId !== 'string' || typeof title !== 'string' || title.length > 120) {
+      throw new Error('Invalid side-chat request')
+    }
+    return forkSideChat(tabId, sourceSessionId, title)
+  })
+
+  ipcMain.handle('desktop:retry-codex-voice', (event, tabId: unknown, processId: unknown, sequence: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string' || typeof processId !== 'number' || typeof sequence !== 'number'
+      || !ownsSessionTerminal(event, tabId) || !sessionIsFocused(tabId)) return false
+    const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+    const session = managedTabs.get(tabId)?.session
+    const input = otherCliInput.get(tabId)
+    if (!tab || !supportsVoiceRetry(tab, process.platform === 'win32') || !session?.acceptsInput
+      || session.processId !== processId || session.status !== 'running' || !session.bracketedPaste
+      || session.screenActivity === 'working' || session.screenActivity === 'approval-needed'
+      || input?.session !== session || !input.draft.empty || !input.draft.lastCommandWas('/voice') || input.trust.blocked()
+      || inputTransitionPending(tabId) || heldInput.has(tabId)) return false
+    const start = voiceStarts.get(session)
+    if (!start || start.revision !== input.draft.revision || start.expires < Date.now()
+      || sequence !== sessionOutputSequences.get(tabId) || sequence <= start.sequence) return false
+    const frame = session.codexVoiceFrame
+    if (!frame?.failed || frame.failures <= start.baseline.failures || frame.stops !== start.baseline.stops) return false
+    // Track the paste and its Enter separately to keep PromptDraft exact, then
+    // write them together so no later user keystroke can be submitted by us.
+    const paste = taskPasteSequence('/voice')
+    noteOtherCliInput(tabId, paste)
+    noteOtherCliInput(tabId, '\r')
+    start.baseline.dispose()
+    if (++start.retries >= VOICE_RETRY_DELAYS.length) voiceStarts.delete(session)
+    else {
+      start.sequence = sequence
+      start.revision = input.draft.revision
+      start.baseline = frame.mark()
+      start.expires = Date.now() + VOICE_START_TIMEOUT
+    }
+    session.write(paste + '\r')
+    return true
+  })
+
+  ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCursorContext?: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string' || typeof data !== 'string') throw new Error('Invalid pty input')
+    if (!ownsSessionTerminal(event, tabId)) return { gitCursorContextAttached: false }
+    if (keepGoingLoops.has(tabId) || desktopSendTurns.has(tabId)) noteDesktopSendInput(tabId, data)
+    const held = heldInput.get(tabId)
+    if (held) {
+      if (!isPassiveTerminalInput(data)) automationCloses.input(tabId)
+      held.push(data)
+      return { gitCursorContextAttached: false }
+    }
+    const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+    const session = managedTabs.get(tabId)?.session
+    const intent = session && wslReviewIntents.get(session)
+    const noteInput = (input: string) => notePromptInput(tabId, input, false)
+    const transferKey = session && wslInputKind(tab, session, data)
+    if (session) {
+      const transferTrust = transferGrants.get(session)?.trust
+      const trust = quoteTrust.get(session)
+      // Check before noteInput: a selection restarts the tracker's settle period. A trust-menu key
+      // belongs to neither the prompt draft nor the Linux message log. A real composer wins
+      // even if text above it happens to mention folder trust.
+      const selectingTrust = transferKey === 'folder-trust' || (wslFanOutPastes.has(session) && trust?.blocked() && !session.copilotInputFrame
+        && /^(?:[1-9yYnN]|\r|\x1b(?:\[|O)[AB])+$/.test(data))
+      // Copilot accepts either Yes option by number alone, without a following Enter.
+      if (selectingTrust && (data === '1' || data === '2')) {
+        transferTrust?.noteSelection()
+        trust?.noteSelection()
+      } else {
+        transferTrust?.noteInput(data)
+        trust?.noteInput(data)
+      }
+      if (selectingTrust) {
+        if (transferKey === 'folder-trust') promptDrafts.get(tabId)?.noteDialogKey()
+        session.write(data, 'folder-trust')
+        return { gitCursorContextAttached: false }
+      }
+    }
+    const draft = data === '\r' && tab && session && typeof gitCursorContext === 'string' && gitCursorContext.trim() && gitCursorContext.length <= 8_000
+      ? gitCursorDraft(tab, session) : undefined
+    if (tab && session && draft?.canAttachContext) {
+      // This Enter belongs to the person. Append one bracketed excerpt to their existing draft, then submit once it has
+      // landed, holding subsequent input just as sendSessionTask does. No cursor movement or draft replacement is needed.
+      const paste = taskPasteSequence(`\n\n${gitCursorContext}`)
+      const queued: string[] = []
+      const recipientId=tab.lastSessionId
+      // This Enter supersedes the previous request even during the delay before the paste lands.
+      intent?.invalidate()
+      heldInput.set(tabId, queued)
+      noteInput(paste)
+      session.write(paste)
+      scheduleHeldInput(queued,() => {
+        if (heldInput.get(tabId) !== queued) return
+        if(!sameSessionRecipient(tabId,session,recipientId)){cancelHeldInput(tabId,true);return}
+        heldInput.delete(tabId)
+        noteInput('\r')
+        session.write('\r')
+        for (const input of queued) { noteInput(input); session.write(input) }
+      }, 300)
+      return { gitCursorContextAttached: true }
+    }
+    if (transferKey === 'trust-navigation') {
+      // Selecting a trust option does not recall history or edit the underlying draft.
+      const prompt = otherCliInput.get(tabId)?.draft ?? promptDrafts.get(tabId)
+      prompt?.noteDialogKey()
+    } else {
+      // Even an empty Copilot Enter needs the redraw and idle checks before the next paste.
+      notePromptInput(tabId, data, sessionDialogMayBeOpen(tabId), true)
+      noteOtherCliInput(tabId, data, Boolean(tab?.wslDistro && session?.screenActivity === 'approval-needed'))
+    }
+    let voiceArmed = false
+    if (session && tab?.cli === 'codex' && !isPassiveTerminalInput(data)) {
+      voiceStarts.get(session)?.baseline.dispose()
+      voiceStarts.delete(session)
+      const input = otherCliInput.get(tabId)
+      if (data === '\r' && supportsVoiceRetry(tab, process.platform === 'win32') && sessionIsFocused(tabId)
+        && input?.session === session && input.draft.lastCommandWas('/voice')) {
+        const frame = session.codexVoiceFrame
+        if (frame?.command) {
+          voiceStarts.set(session, {
+            revision: input.draft.revision, sequence: sessionOutputSequences.get(tabId) ?? 0,
+            baseline: frame.mark(), retries: 0, expires: Date.now() + VOICE_START_TIMEOUT,
+          })
+          voiceArmed = true
+        }
+      }
+    }
+    session?.write(data, transferKey === 'empty-enter' || transferKey === 'empty-enter-no-relay' ? transferKey : undefined)
+    return voiceArmed ? { gitCursorContextAttached: false, voiceArmed } : { gitCursorContextAttached: false }
+  })
+}
+registerSessionControlIpc()
+
+function registerSkillIpc(): void {
+  ipcMain.handle('desktop:copy-wsl-skills', async (event, tabId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string' || skillImports.has(tabId)) throw new Error('Choose one active WSL session.')
+    const owner = sessionWindows.get(tabId) ?? mainWindow
+    const session = managedTabs.get(tabId)?.session
+    const profileId = tabsState.tabs.find(tab => tab.id === tabId)?.workspaceProfileId
+    const target = desktopConfig.profiles.find(profile => profile.id === profileId)?.wsl
+    if (!owner || !session || !profileId || !target || !shouldProvisionCliSkills('copilot')) throw new Error('Open a WSL Copilot session.')
+    const check = () => {
+      const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+      const current = desktopConfig.profiles.find(profile => profile.id === profileId)?.wsl
+      if (!tab || !canCopyWslSkills(tab) || tab.workspaceProfileId !== profileId || tab.wslDistro !== target.name
+        || !current || wslKey(current) !== wslKey(target) || current.name !== target.name
+        || managedTabs.get(tabId)?.session !== session || !session.acceptsInput
+        || !['running', 'approval-needed'].includes(session.status)
+        || owner.isDestroyed() || !ownsSessionTerminal(event, tabId) || shuttingDown() || migrationService?.exclusive) {
+        throw new Error('Copy skills from a live WSL Copilot session with shell access in this window.')
+      }
+    }
     check()
-    return response === 1
-  }
-  if (action === 'install') {
-    const pending = current.pending
-    if (!pending || pending.preview.token !== token) {
-      throw new Error('Preview expired. Choose the file again.')
+    const { skillsDir } = cliSkillsLocations('copilot')
+    if (!/^[a-z]:\\/i.test(skillsDir) || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(skillsDir)) throw new Error('Use a local Windows Copilot home.')
+    skillImports.add(tabId)
+    try {
+      const choice = await dialog.showOpenDialog(owner, {
+        title: 'Select personal skill folders inside ' + skillsDir, defaultPath: skillsDir,
+        properties: ['openDirectory', 'multiSelections', 'dontAddToRecent'],
+      })
+      if (choice.canceled || !choice.filePaths.length) return null
+      check()
+      const { skills, bytes, files, listing } = await snapshotSkills(skillsDir, choice.filePaths)
+      check()
+      const answer = await dialog.showMessageBox(owner, {
+        title: 'Copy Windows skills to WSL', type: 'warning', buttons: ['Copy skills', 'Cancel'],
+        defaultId: 1, cancelId: 1, noLink: true,
+        message: `Copy ${skills.length} personal ${skills.length === 1 ? 'skill' : 'skills'} to Copilot in ${target.name}?`,
+        detail: `From ${skillsDir} to the Linux Copilot skills folder in ${target.name}. All workspaces using that Linux home can use these skills.\n\n`
+          + 'Only copy trusted files. They may contain private data or executable instructions. Existing skills are skipped. '
+          + 'This is a one-time copy. Files stay until manually removed. Bytes and line endings are preserved. Files are non-executable (0600) and Windows commands are unchanged.\n\n'
+          + `${files} files, ${bytes} bytes\n${listing}`,
+      })
+      if (answer.response !== 0) return null
+      await checkDistribution(target)
+      check()
+      const results = await wsl.forProfile(profileId).call({ op: 'import-skills', skills, explicitOnly: isScriptedDevLaunch() }, check)
+        .catch(() => null)
+      if (!Array.isArray(results) || results.length !== skills.length || results.some(value => !['copied', 'exists', 'failed'].includes(value))) {
+        return 'Could not confirm the copy. Check your Linux Copilot skills folder before retrying.'
+      }
+      const labels = { copied: 'Copied', exists: 'Skipped existing skill', failed: 'Copy failed, check the destination' }
+      const summary = results.map((value, i) => labels[value] + ' — ' + skills[i]!.name).join('. ')
+      return summary + (results.includes('copied') ? '. Restart the session and verify with copilot skill list in WSL.' : '.')
+    } finally {
+      skillImports.delete(tabId)
     }
-    const pack = pending.preview
-    const names = pack.skills.map(skill => prefix + skill.name).join(', ')
-    if (!await confirm('Trust and install', 'Install ' + pack.id + ' ' + pack.version + ' for all ' + label + ' projects?',
-      'Only install instructions you trust. The agent may use them automatically, even in running sessions. They can influence commands and shadow existing skills or commands.\n\n'
-      + names + '\n\nFrom ' + pack.source)) return false
-    if (current.pending !== pending) throw new Error('Preview expired. Choose the file again.')
-    if (local) await local.install(pack, check)
-    else await changeLinux(current.target, { action, source: pending.source }, check)
-    if (current.pending === pending) delete current.pending
-  } else {
+  })
+
+  ipcMain.handle('desktop:skill-packs', async (event, tabId: unknown) => {
+    const { owner, scope, list } = packContext(event, tabId)
     const result = await list()
-    const pack = result.target === current.target && result.packs.find(item => item.token === token)
-    if (!pack) throw new Error('Pack changed. Reopen the skill packs list.')
-    const forget = action === 'forget'
-    if (!await confirm(forget ? 'Forget' : 'Remove', (forget ? 'Forget ' : 'Remove ') + pack.id + ' ' + pack.version + ' for ' + label + '?',
-      (forget ? 'Keep all files. Skills will remain active and Desktop will no longer manage them.'
-        : 'Remove these skills from all projects for this CLI.') + '\n\n' + pack.names.map(name => prefix + name).join(', '))) return false
-    if (local) await local.remove(pack.id, token, forget, check)
-    else await changeLinux(current.target, { action, id: pack.id, token }, check)
-  }
-  return true
-})
+    const key = randomUUID()
+    packViews.set(owner, { scope, target: result.target, key })
+    return { ...result, key }
+  })
 
-ipcMain.handle('desktop:insert-skill', (event, tabId: unknown, skill: unknown, promptConfirmed: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string' || !isPrWorkflowSkillName(skill) || (promptConfirmed !== undefined && typeof promptConfirmed !== 'boolean')) {
-    throw new Error('Invalid skill insert')
-  }
-  return insertBundledSkill(event, tabId, skill, { promptConfirmed: promptConfirmed === true })
-})
-ipcMain.handle('desktop:keep-going-set', (event, tabId: unknown, enabled: unknown, options: unknown): void => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string' || !KEEP_GOING_TAB.test(tabId) || typeof enabled !== 'boolean') throw new Error('Invalid keep-going request')
-  if (enabled) {
-    const value = (options && typeof options === 'object' && !Array.isArray(options) ? options : {}) as Record<string, unknown>
-    if (value.message !== undefined && (typeof value.message !== 'string' || value.message.length > 2_000)) throw new Error('Invalid keep-going message')
-    const tab = tabsState.tabs.find(t => t.id === tabId)
-    if (tab?.wslDistro && value.recipient !== desktopRecipient(tab)) throw new Error('The Linux conversation changed.')
-    const snapshot = tab?.wslDistro && desktopSendSnapshot(tabId)
-    const check = snapshot && receiptOverdue(tab) ? receiptConfirmation('keep-going', { tabId, snapshot }) : null
-    if (check || value.confirmation !== undefined) {
-      if (!check || check.token !== value.confirmation) throw new Error('Check the last input in Copilot and start Keep going again.')
-      check.session.confirmEmptyCopilotPrompt()
-      if (check.session.idleCopilotPrompt !== 'empty') throw new Error('Wait for an empty Copilot prompt and try again.')
+  ipcMain.handle('desktop:preview-skill-pack', async (event, id: unknown, key: unknown) => {
+    const { owner, view } = packContext(event, id)
+    delete view(key).pending
+    const { canceled, filePaths } = await dialog.showOpenDialog(owner, {
+      title: 'Open a Desktop skill pack', properties: ['openFile'], filters: [{ name: 'Skill pack', extensions: ['json'] }],
+    })
+    const source = filePaths[0]
+    if (canceled || !source) return null
+    if (/[\p{Cc}\p{Cf}]/u.test(source)) throw new Error('Invalid skill pack path.')
+    view(key)
+    const file = await readPackSource(source)
+    const preview = { ...file.pack, source, token: randomUUID() }
+    view(key).pending = { preview, source: file.source }
+    return preview
+  })
+
+  ipcMain.handle('desktop:change-skill-pack', async (event, tabId: unknown, action: unknown, token: unknown, key: unknown) => {
+    const { owner, scope: { cli, distro }, list, view, local, changeLinux } = packContext(event, tabId)
+    const current = view(key)
+    const check = () => { view(key) }
+    if (typeof token !== 'string' || (action !== 'install' && action !== 'remove' && action !== 'forget')) throw new Error('Invalid skill pack action.')
+    const label = sessionCliLabel(cli) + (distro ? ' in ' + distro.name : '')
+    const prefix = cli === 'codex' ? '$' : '/'
+    const confirm = async (button: string, message: string, detail: string) => {
+      check()
+      const { response } = await dialog.showMessageBox(owner, {
+        type: 'warning', title: 'Desktop skill packs', buttons: ['Cancel', button], defaultId: 0, cancelId: 0,
+        message, detail: detail + '\n\n' + current.target,
+      })
+      check()
+      return response === 1
     }
-    enableKeepGoing(tabId, { delaySeconds: value.delaySeconds, budget: value.budget, message: value.message })
-    if (check) confirmWslInput(check.draft)
-  } else {
-    const loop = keepGoingLoops.get(tabId)
-    if (loop) stopKeepGoing(loop, 'off')
-  }
-  broadcastState()
-})
-ipcMain.handle('desktop:keep-going-action', (event, tabId: unknown, action: unknown): void => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string' || !KEEP_GOING_TAB.test(tabId) || (action !== 'more' && action !== 'dismiss')) throw new Error('Invalid keep-going request')
-  const loop = keepGoingLoops.get(tabId)
-  if (!loop) return
-  if (action === 'more') {
-    const reason = keepGoingMoreRefusal(loop)
-    if (reason) throw new Error(reason)
-    loop.allowMore()
-    if (loop.active && managedTabs.get(tabId)?.session.activity === 'idle') loop.idle(Date.now())
-  } else if (!loop.active && loop.inFlight === null) {
-    finishKeepGoing(loop)
-    keepGoingLoops.delete(tabId)
-  }
-  broadcastState()
-})
+    if (action === 'install') {
+      const pending = current.pending
+      if (!pending || pending.preview.token !== token) {
+        throw new Error('Preview expired. Choose the file again.')
+      }
+      const pack = pending.preview
+      const names = pack.skills.map(skill => prefix + skill.name).join(', ')
+      if (!await confirm('Trust and install', 'Install ' + pack.id + ' ' + pack.version + ' for all ' + label + ' projects?',
+        'Only install instructions you trust. The agent may use them automatically, even in running sessions. They can influence commands and shadow existing skills or commands.\n\n'
+        + names + '\n\nFrom ' + pack.source)) return false
+      if (current.pending !== pending) throw new Error('Preview expired. Choose the file again.')
+      if (local) await local.install(pack, check)
+      else await changeLinux(current.target, { action, source: pending.source }, check)
+      if (current.pending === pending) delete current.pending
+    } else {
+      const result = await list()
+      const pack = result.target === current.target && result.packs.find(item => item.token === token)
+      if (!pack) throw new Error('Pack changed. Reopen the skill packs list.')
+      const forget = action === 'forget'
+      if (!await confirm(forget ? 'Forget' : 'Remove', (forget ? 'Forget ' : 'Remove ') + pack.id + ' ' + pack.version + ' for ' + label + '?',
+        (forget ? 'Keep all files. Skills will remain active and Desktop will no longer manage them.'
+          : 'Remove these skills from all projects for this CLI.') + '\n\n' + pack.names.map(name => prefix + name).join(', '))) return false
+      if (local) await local.remove(pack.id, token, forget, check)
+      else await changeLinux(current.target, { action, id: pack.id, token }, check)
+    }
+    return true
+  })
 
-ipcMain.handle('desktop:schedule-edit', (event, tabId: unknown, id: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string') throw new Error('Invalid session')
-  const reason = scheduleSetupRefusal(tabId)
-  if (reason) throw new Error(reason)
-  const store = workflowSchedules(), tab = tabsState.tabs.find(t => t.id === tabId)!
-  if (!store) throw new Error('Scheduled prompts are unavailable.')
-  return store.editDetails(editableSchedule(tabId, id), desktopRecipient(tab)!, desktopSendSnapshot(tabId)!)
-})
+  ipcMain.handle('desktop:insert-skill', (event, tabId: unknown, skill: unknown, promptConfirmed: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string' || !isPrWorkflowSkillName(skill) || (promptConfirmed !== undefined && typeof promptConfirmed !== 'boolean')) {
+      throw new Error('Invalid skill insert')
+    }
+    return insertBundledSkill(event, tabId, skill, { promptConfirmed: promptConfirmed === true })
+  })
+}
+registerSkillIpc()
+
+function registerKeepGoingIpc(): void {
+  ipcMain.handle('desktop:keep-going-set', (event, tabId: unknown, enabled: unknown, options: unknown): void => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string' || !KEEP_GOING_TAB.test(tabId) || typeof enabled !== 'boolean') throw new Error('Invalid keep-going request')
+    if (enabled) {
+      const value = (options && typeof options === 'object' && !Array.isArray(options) ? options : {}) as Record<string, unknown>
+      if (value.message !== undefined && (typeof value.message !== 'string' || value.message.length > 2_000)) throw new Error('Invalid keep-going message')
+      const tab = tabsState.tabs.find(t => t.id === tabId)
+      if (tab?.wslDistro && value.recipient !== desktopRecipient(tab)) throw new Error('The Linux conversation changed.')
+      const snapshot = tab?.wslDistro && desktopSendSnapshot(tabId)
+      const check = snapshot && receiptOverdue(tab) ? receiptConfirmation('keep-going', { tabId, snapshot }) : null
+      if (check || value.confirmation !== undefined) {
+        if (!check || check.token !== value.confirmation) throw new Error('Check the last input in Copilot and start Keep going again.')
+        check.session.confirmEmptyCopilotPrompt()
+        if (check.session.idleCopilotPrompt !== 'empty') throw new Error('Wait for an empty Copilot prompt and try again.')
+      }
+      enableKeepGoing(tabId, { delaySeconds: value.delaySeconds, budget: value.budget, message: value.message })
+      if (check) confirmWslInput(check.draft)
+    } else {
+      const loop = keepGoingLoops.get(tabId)
+      if (loop) stopKeepGoing(loop, 'off')
+    }
+    broadcastState()
+  })
+  ipcMain.handle('desktop:keep-going-action', (event, tabId: unknown, action: unknown): void => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string' || !KEEP_GOING_TAB.test(tabId) || (action !== 'more' && action !== 'dismiss')) throw new Error('Invalid keep-going request')
+    const loop = keepGoingLoops.get(tabId)
+    if (!loop) return
+    if (action === 'more') {
+      const reason = keepGoingMoreRefusal(loop)
+      if (reason) throw new Error(reason)
+      loop.allowMore()
+      if (loop.active && managedTabs.get(tabId)?.session.activity === 'idle') loop.idle(Date.now())
+    } else if (!loop.active && loop.inFlight === null) {
+      finishKeepGoing(loop)
+      keepGoingLoops.delete(tabId)
+    }
+    broadcastState()
+  })
+
+  ipcMain.handle('desktop:schedule-edit', (event, tabId: unknown, id: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string') throw new Error('Invalid session')
+    const reason = scheduleSetupRefusal(tabId)
+    if (reason) throw new Error(reason)
+    const store = workflowSchedules(), tab = tabsState.tabs.find(t => t.id === tabId)!
+    if (!store) throw new Error('Scheduled prompts are unavailable.')
+    return store.editDetails(editableSchedule(tabId, id), desktopRecipient(tab)!, desktopSendSnapshot(tabId)!)
+  })
+}
+registerKeepGoingIpc()
+
 ipcMain.handle('desktop:schedule-create', (event, tabId: unknown, input: unknown): void => {
   assertTrustedIpcSender(event)
   if (typeof tabId !== 'string' || !KEEP_GOING_TAB.test(tabId) || !input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid schedule')
@@ -9310,1881 +9361,1935 @@ ipcMain.handle('desktop:schedule-create', (event, tabId: unknown, input: unknown
   }
   broadcastState()
 })
-ipcMain.handle('desktop:schedule-delete', (event, id: unknown): void => {
-  assertTrustedIpcSender(event)
-  if (typeof id !== 'string' || !isValidSessionId(id)) throw new Error('Invalid schedule')
-  const store = workflowSchedules()
-  if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable.')
-  const schedule = store.get(id)
-  if (!schedule) return
-  if (schedule.state === 'active') {
-    const pending = store.pending(id)
-    store.end(id, 'deleted')
-    if (pending) retireDesktopSendScope(scheduleScope(id, pending.id))
-  } else store.remove(id)
-  broadcastState()
-})
 
-/** What Send now would change for a held prompt: the session as it is now, if it differs from the scheduled one. */
-ipcMain.handle('desktop:schedule-recipient', (event, id: unknown): { change: string; token: string; unconfirmed?: boolean } | null => {
-  assertTrustedIpcSender(event)
-  if (typeof id !== 'string' || !isValidSessionId(id)) throw new Error('Invalid scheduled prompt')
-  const store = workflowSchedules()
-  if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable.')
-  const occurrence = store.occurrence(id)
-  if (!occurrence || occurrence.state !== 'minted') throw new Error('This scheduled prompt has already been sent or settled.')
-  if (occurrence.hold !== 'target' && occurrence.hold !== 'receipt') return null
-  const recipient = heldRecipient(store, occurrence.scheduleId)
-  const check = occurrence.hold === 'receipt' && receiptConfirmation(id, recipient)
-  if (check) return { change: recipient.change ?? '', token: check.token, unconfirmed: true }
-  return recipient.change === null ? null : { change: recipient.change, token: recipient.snapshot }
-})
-ipcMain.handle('desktop:schedule-occurrence', (event, id: unknown, action: unknown, token: unknown): void => {
-  assertTrustedIpcSender(event)
-  if (action === 'send-now-here' && (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token))) throw new Error('Invalid scheduled prompt action')
-  if (typeof id !== 'string' || !isValidSessionId(id) || (action !== 'send-now' && action !== 'send-now-here' && action !== 'discard')) throw new Error('Invalid scheduled prompt action')
-  const store = workflowSchedules()
-  if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable.')
-  const occurrence = store.occurrence(id)
-  if (!occurrence || occurrence.state !== 'minted') throw new Error('This scheduled prompt has already been sent or settled.')
-  if (action === 'send-now' || action === 'send-now-here') {
-    let confirmed: PromptDraft | undefined
-    if (occurrence.hold === 'target' || occurrence.hold === 'receipt') {
-      const recipient = heldRecipient(store, occurrence.scheduleId)
-      const check = occurrence.hold === 'receipt' ? receiptConfirmation(id, recipient) : null
-      if ((check || recipient.change !== null) && action !== 'send-now-here') throw new Error('Confirm the session and its last input before sending.')
-      // Only the recipient the person saw and confirmed, even if the session has since returned to the scheduled one:
-      // a confirmation of anything else needs a fresh one.
-      if (action === 'send-now-here' && (check?.token ?? recipient.snapshot) !== token) throw new Error('The session changed again since you confirmed. Check it and use Send now again.')
-      if (check) {
-        check.session.confirmEmptyCopilotPrompt()
-        if (check.session.idleCopilotPrompt !== 'empty') throw new Error('Wait for an empty Copilot prompt and try Send now again.')
-        confirmed = check.draft
-      }
-      if (recipient.change !== null) store.retarget(occurrence.scheduleId, recipient.snapshot)
-    } else if (action === 'send-now-here') throw new Error('This scheduled prompt is not waiting for a changed session. Use Send now.')
-    if (!store.release(id)) throw new Error('This scheduled prompt is not waiting for you.')
-    if (confirmed) confirmWslInput(confirmed)
-  } else {
-    const scope = scheduleScope(occurrence.scheduleId, id)
-    store.settle(id, 'discarded')
-    deliveryJournal?.cancelScope(scope)
-    retireDesktopSendScope(scope)
-  }
-  broadcastState()
-  desktopSendTick()
-})
-ipcMain.handle('desktop:delivery-action', async (event, id: unknown, action: unknown): Promise<void | 'checking-history'> => {
-  assertTrustedIpcSender(event)
-  if (typeof id !== 'string' || !isValidSessionId(id) || (action !== 'retry' && action !== 'discard')) throw new Error('Invalid handoff action')
-  if (!deliveryJournal || deliveryError) throw new Error('Handoff history is unavailable')
-  const target = deliveryJournal.get(id)
-  if (action==='retry' && target?.batch && !followups?.canRetryBatch(target.scope,target.sessionId))
-    throw new Error('The original follow-up enrollment is unavailable. Inspect the session and continue manually if needed.')
-  if (action==='retry' && target && isRuleInvestigation(target.source))
-    throw new Error('Inspect the investigation session, continue there manually if needed, then discard the handoff.')
-  const desktopSend = target !== null && (target.scope.startsWith('keep-going:') || parseScheduleScope(target.scope) !== null)
-  if (action === 'retry' && desktopSend) throw new Error('A keep-going or scheduled prompt is never sent again by itself. Discard it, then use Send now on the schedule or turn keep going on again.')
-  if (action === 'discard' && desktopSend && target) {
-    const ref = parseScheduleScope(target.scope)
-    // A prompt the CLI recorded while Desktop was not reading its log (a restart in between) still used its slot.
-    const log = ref ? await sessionRecordedPrompt(target.sessionId, promptFirstLine(target.text)) : { recorded: false, done: false }
-    if (log === 'checking-history') return log
-    const journal = deliveryJournal
-    if (!journal || deliveryError) throw new Error('Handoff history is unavailable')
-    // It may have moved on while the log was read: only a handoff still waiting for a decision is discarded.
-    const live = journal.get(id)?.state
-    if (live !== 'queued' && live !== 'uncertain') throw new Error('This handoff is not waiting for a decision.')
-    // The occurrence's outcome and count are saved first, in one write: if it fails, or Desktop exits before the journal
-    // write below, the handoff stays to be discarded again and the count is not lost. A settled occurrence ignores a repeat.
-    if (ref) {
-      const store = workflowSchedules()
-      if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable. Restart Desktop, then discard it.')
-      // An answer the session gave, done marker included, still ends the schedule the way it asked.
-      try { store.settle(ref.occurrenceId, 'discarded', log.done, log.recorded) }
-      catch { throw new Error('The scheduled prompt could not be updated. Try again in a moment.') }
-    }
-    journal.discard(id)
-    retireDesktopSendScope(target.scope)
+function registerWorkflowIpc(): void {
+  ipcMain.handle('desktop:schedule-delete', (event, id: unknown): void => {
+    assertTrustedIpcSender(event)
+    if (typeof id !== 'string' || !isValidSessionId(id)) throw new Error('Invalid schedule')
+    const store = workflowSchedules()
+    if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable.')
+    const schedule = store.get(id)
+    if (!schedule) return
+    if (schedule.state === 'active') {
+      const pending = store.pending(id)
+      store.end(id, 'deleted')
+      if (pending) retireDesktopSendScope(scheduleScope(id, pending.id))
+    } else store.remove(id)
     broadcastState()
-    return
-  }
-  const ref = target ? meetingDeliverySource(target) : null
-  const tabId = ref && target ? tabOfSession(target.sessionId) : null
-  if (action === 'retry') {
-    deliveryJournal.retry(id)
-    if (ref && tabId && !meetingOutbox.hasDelivery(tabId, ref.deliveryId)) {
-      const outstanding = meetingHub.outstandingDelivery(tabId, ref.meetingId, ref.deliveryId)
-      if (outstanding) {
-        const { recovered: _recovered, ...fresh } = outstanding
-        meetingOutbox.enqueue(tabId, fresh)
-      }
-    }
-  } else {
-    deliveryJournal.discard(id)
-    if (ref && tabId) meetingHub.hostDeliveryDiscarded(tabId, ref.meetingId, ref.deliveryId)
-  }
-  // The journal now reflects the person's decision. Only release the held turn.
-  for (const [idOfTab,run] of automaticTurns)
-    if (run.deliveryId===id && run.digest && run.checkHeld) releaseAutomatic(idOfTab)
-  scheduleMeetingPump(0)
-  broadcastState()
-})
-ipcMain.handle('desktop:task-create', async (event,tabId:unknown,title:unknown,replace:unknown):Promise<void>=>{
-  assertTrustedIpcSender(event)
-  if(typeof tabId!=='string'||typeof title!=='string'||title.length>120||typeof replace!=='boolean')throw new Error('Invalid task choice')
-  const tab=tabsState.tabs.find(tab=>tab.id===tabId),store=workflows()
-  if(!tab?.lastSessionId||!store)throw new Error('Open a known session before tracking it')
-  if(tab.cli)throw new Error(`Tasks track Copilot sessions; this one runs ${sessionCliLabel(tab.cli)}.`)
-  if (!isTaskConversation(tab)) throw new Error('Choose a local Copilot conversation to track.')
-  const recipient=managedTabs.get(tabId)?.session
-  const evidence=tab.wslDistro && recipient ? await linuxProof(tab,recipient) : null
-  if (tab.wslDistro && (!evidence || workflows()!==store)) throw new Error('Verify the Linux Copilot session first.')
-  const verifiedIdle=evidence ? evidence.activity==='idle' && !!recipient && linuxPromptReady(tab,recipient) : recipient?.sessionBindingReady&&recipient.bindingDiagnostic.kind==='bound'&&recipient.bindingDiagnostic.sessionId===tab.lastSessionId&&recipient.lastSessionId===tab.lastSessionId&&recipient.activity==='idle'
-  // Adoption is bookkeeping. Replacement additionally requires proof that no old worker/input is in flight.
-  if(replace&&(!verifiedIdle||meetingHub.meetingOf(tabId)||automaticTurns.has(tabId)||meetingJournalTurns.has(tabId)||desktopSendTurns.has(tabId)||desktopSendsStarting.has(tabId)||(meetingOutbox.inTurn(tabId)||meetingOutbox.next(tabId))||taskHandoffBlocked(tab.lastSessionId,tab.workspaceProfileId,!!tab.wslDistro)
-    ||!tab.wslDistro && (sessionTaskAvailability(tabId,false).result!=='sent'||managedTabs.get(tabId)?.session.sessionBindingPending)))throw new Error('Finish the meeting, wait for a verified idle, empty prompt and reconcile handoffs before starting another task')
-  const previous=store.active(tab.lastSessionId)
-  if(Boolean(previous)!==replace)throw new Error('Task state changed; refresh the task list')
-  const scoped=tab.wslDistro && desktopRecipient(tab)
-  if (scoped) deliveryJournal?.bindWslTarget(scoped,tab.workspaceProfileId,tab.lastSessionId)
-  store.manual(tab.lastSessionId,tab.workspaceProfileId,title,replace,taskContext(tab))
-  automationCloses.forget(tabId)
-  if(previous)for(const grant of followupViews().filter(g=>g.taskId===previous.id&&g.enabled))followups?.pause(grant.id)
-  taskWarnings.clear(tabId);broadcastState()
-})
-ipcMain.handle('desktop:task-action', (event, id: unknown, action: unknown): void => {
-  assertTrustedIpcSender(event)
-  if (typeof id !== 'string' || !isValidSessionId(id) || !['unknown','working','needs-input','ready','blocked','failed','completed','cancelled','delete'].includes(String(action))) throw new Error('Invalid task action')
-  const store = workflows()
-  if (!store) throw new Error('Task tracking is unavailable')
-  if(action==='delete'){
-    const task=store.list().find(task=>task.id===id)
-    if(!task||taskHandoffBlocked(task.sessionId,task.projectId,!!task.repositoryPath?.startsWith('wsl:'))||[...automaticTurns.values()].some(run=>run.grant.taskId===id))throw new Error('Reconcile active work and handoffs before deleting its task history')
-    store.remove(id);broadcastState();return
-  }
-  const sessionId = store.sessionIdForTask(id)
-  const finish = action === 'completed' || action === 'cancelled'
-  const previous = action === 'completed' && sessionId ? store.active(sessionId) : null
-  if (finish) store.finish(id, action)
-  else store.manualOutcome(id, action as import('./workflow-types.js').TaskOutcome)
-  if (previous?.id === id && previous.outcome !== 'failed') automationCloses.completed(id)
-  for (const tab of tabsState.tabs) {
-    if (sessionId && tab.lastSessionId === sessionId) taskWarnings.clear(tab.id)
-  }
-  if (!finish) { broadcastState(); return }
-  linuxReviews?.cancel(id)
-  for(const run of automaticTurns.values())if(run.grant.taskId===id)interruptAutomatic(run.grant)
-  for(const grant of followupViews().filter(g=>g.taskId===id&&g.enabled))followups?.pause(grant.id)
-  broadcastState()
-})
-ipcMain.handle('desktop:followup-enroll', async(event,taskId:unknown,url:unknown,reviewers:unknown,checks:unknown,completeOnMerge:unknown=false,options:unknown={}):Promise<void>=>{
-  assertTrustedIpcSender(event)
-  if(typeof taskId!=='string'||typeof url!=='string'||!Array.isArray(reviewers)||!reviewers.every(r=>typeof r==='string')||typeof checks!=='boolean'||typeof completeOnMerge!=='boolean')throw new Error('Invalid follow-up settings')
-  const parsed=options&&typeof options==='object'&&!Array.isArray(options)?options as Record<string,unknown>:null
-  if(!parsed||Object.keys(parsed).some(key=>key!=='role'&&key!=='includeExisting')||(parsed.role!==undefined&&parsed.role!=='author'&&parsed.role!=='follow-up')||(parsed.includeExisting!==undefined&&typeof parsed.includeExisting!=='boolean'))throw new Error('Invalid follow-up settings')
-  const enrollOptions:import('./workflow-followups.js').EnrollOptions=parsed.role==='author'?{role:'author',includeExisting:parsed.includeExisting===true}:{}
-  const controller=await openFollowups()
-  const grant=await controller.enroll(taskId,url,reviewers,checks,completeOnMerge,enrollOptions);workflows()?.link(grant.sessionId,{pullUrl:`https://github.com/${grant.repository}/pull/${grant.number}`});broadcastState()
-})
-ipcMain.handle('desktop:followup-default-save',async(event,projectId:unknown,url:unknown,names:unknown,checks:unknown,complete:unknown):Promise<void>=>{
-  assertTrustedIpcSender(event)
-  if(typeof projectId!=='string'||!desktopConfig.profiles.some(profile=>profile.id===projectId&&!profile.general)||typeof url!=='string'||url.length>300
-    ||!Array.isArray(names)||!names.every(name=>typeof name==='string')||typeof checks!=='boolean'||typeof complete!=='boolean')throw new Error('Invalid project defaults')
-  const repository=parseGithubPullUrl(url).repository,controller=await openFollowups()
-  await controller.saveDefault(projectId,repository,names,checks,complete);broadcastState()
-})
-ipcMain.handle('desktop:followup-default-remove',(event,projectId:unknown):void=>{
-  assertTrustedIpcSender(event)
-  if(typeof projectId!=='string'||!followups)throw new Error('Project defaults are unavailable')
-  followups.removeDefault(projectId);broadcastState()
-})
-const readReviewEvidence = evidenceReader(id => tempReviewers.group(id), () => githubCliApi(app.getPath('userData')))
-ipcMain.handle('desktop:pr-test-evidence', async (event, id: unknown, head: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof id !== 'string' || !isValidSessionId(id) || typeof head !== 'string' || meetingReviewers.group(id)) return null
-  return readReviewEvidence(id, head)
-})
-
-ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, action: unknown, payload?: unknown): Promise<DesktopState> => {
-  assertTrustedIpcSender(event)
-  if (typeof groupId !== 'string' || !isValidSessionId(groupId)) throw new Error('Unknown temporary review group')
-  const meetingGroup = meetingReviewers.group(groupId)
-  if (meetingGroup?.chat && (!meetingGroup.hostTabId || !canControlSessionChat(event, meetingGroup.hostTabId))) {
-    throw new Error('Chat controls belong to the host session window.')
-  }
-  const windowId = sessionWindowId(event.sender)
-  if (meetingGroup) {
-    assertRunWindow(event, meetingGroup)
-    return meetingReviewerAction(meetingGroup, action, payload, windowId)
-  }
-  const group = tempReviewers.group(groupId)
-  if (!group) throw new Error('This temporary review group is no longer listed')
-  assertRunWindow(event, group)
-  if (action === 'dismiss-ended') {
-    tempReviewers.forgetEnded(groupId)
-    broadcastState()
-    return snapshot(windowId)
-  }
-  if (action === 'stop') {
-    const seats = tempReviewers.endGroup(groupId, 'stopped', 'Stopped by user.')
-    await teardownTempReviewerSeats(seats)
-    broadcastState()
-    return snapshot(windowId)
-  }
-  if (action === 'dismiss') {
-    if (typeof payload !== 'string') throw new Error('Invalid reviewer seat')
-    const { removed } = tempReviewers.dismissSeat(groupId, payload)
-    await cleanupTempReviewerSeat(removed)
-    broadcastState()
-    return snapshot(windowId)
-  }
-  if (action === 'retry') {
-    if (typeof payload !== 'string') throw new Error('Invalid reviewer seat')
-    if (!group.consentGranted) throw new Error('Wait until the reviewers have started.')
-    const previous = group.requiredSeats.get(payload)
-    const retryRound = group.round
-    if (!previous) throw new Error('That reviewer seat is not in this group')
-    if (group.stage === 'ended') {
-      broadcastState()
-      return snapshot(windowId)
-    }
-    // A round still starting its seats (its confirmation perhaps still open) launches them itself: a Retry now would
-    // start a reviewer on a revision nobody has confirmed yet.
-    if (group.stage === 'starting' || !group.consentGranted) throw new Error('This run is still starting its reviewers. Retry once it has.')
-    const profile = desktopConfig.profiles.find((p) => p.id === group.profileId)
-    if (!profile) throw new Error('Workspace profile is no longer available')
-    // The slot limit is shared with meetings: a seat that still has its tab keeps that slot through the retry, and one
-    // without a tab needs a free one, or it would take the slot another run has already been admitted for.
-    if (previous.lifecycle === 'starting') {
-      throw new Error('That reviewer seat is already starting.')
-    }
-    if (previous.tabId === null && !(linuxPulls.has(group) && previous.lifecycle === 'running') && hiddenReviewerSlotsInUse() + 1 > MAX_TEMP_REVIEWER_TABS) {
-      throw new Error(`All ${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are in use. Close a finished reviewer run, then retry.`)
-    }
-    // Reserve the slot synchronously before awaiting tab/area cleanup so a concurrent start cannot claim it mid-retry.
-    previous.lifecycle = 'starting'
-    previous.needsAttention = false
-    previous.error = null
-    // In the seat's queue, like a round's handover: an earlier launch is cancelled and settled, and a refresh in
-    // progress finishes, before the area goes and the generation moves on.
-    // A round that began while this Retry waited owns the seat now: it relaunches it at its own revision.
-    const overtaken = (): boolean => group.stage === 'ended' || group.stage === 'starting' || !group.consentGranted || group.round !== retryRound || group.requiredSeats.get(payload) !== previous
-    let reset: TempReviewerSeat | null
-    try {
-      if (overtaken()) {
-        broadcastState()
-        return snapshot(windowId)
-      }
-      const pendingLaunch = cancelTempSeatLaunch(previous)
-      await stopAndCloseTempReviewerTabOnly(previous)
-      if (pendingLaunch) await pendingLaunch
-      if (overtaken()) {
-        broadcastState()
-        return snapshot(windowId)
-      }
-      await stopAndCloseTempReviewerTabOnly(previous)
-      reset = await withTempSeatArea(previous, async () => {
-        if (overtaken()) return null
-        await settleTempSeatLaunch(previous)
-        if (overtaken()) return null
-        await cleanupTempReviewerAreaOnly(previous)
-        if (overtaken()) return null
-        return tempReviewers.resetSeatGeneration(groupId, payload, { clearForceSkip: true })
-      })
-    } catch (error) {
-      if (!overtaken() && group.requiredSeats.get(payload) === previous) {
-        tempReviewers.revokeSeat(previous, 'failed', error instanceof Error ? error.message : 'Retry failed during cleanup')
-        broadcastState()
-      }
-      throw error
-    }
-    if (!reset) {
-      broadcastState()
-      return snapshot(windowId)
-    }
-    broadcastState()
-    const launchedGeneration = reset.generation
-    try {
-      await launchTempReviewerSeat(group, reset, profile)
-    } catch (error) {
-      // A round that began during the launch cancelled it and owns the seat now: nothing failed that is this Retry's.
-      if (overtaken() || group.requiredSeats.get(payload) !== reset || reset.generation !== launchedGeneration) {
-        broadcastState()
-        return snapshot(windowId)
-      }
-      tempReviewers.revokeSeat(reset, 'failed', error instanceof Error ? error.message : String(error))
-      broadcastState()
-      throw error
-    }
-    return snapshot(windowId)
-  }
-  throw new Error('Invalid temporary reviewer action')
-})
-ipcMain.handle('desktop:pr-review-start',async(event,url:unknown,consent:unknown,profileId?:unknown,expectedTier?:unknown):Promise<void>=>{
-  assertTrustedIpcSender(event)
-  if (typeof url !== 'string' || url.length > 300 || consent !== true) throw new Error('Confirm the review before starting')
-  const profile = desktopConfig.profiles.find(candidate => candidate.id === profileId && !candidate.general)
-  if (profileId !== undefined && !profile) throw new Error('Choose an open repository workspace')
-  const settings = profile?.tieredReview ?? desktopConfig.tieredReview
-  if ((expectedTier ?? 'existing') !== settings.tier) throw new Error('The review settings changed. Check the displayed tier and confirm again.')
-  if (settings.tier !== 'existing') {
-    if (!profile) throw new Error('Choose a workspace for the tiered review')
-    await startTieredPrReview(url, profile, settings)
-    return
-  }
-  if (profile && !profile.wsl) {
-    const runner = await meetingGitRunner()
-    if (!runner) throw new Error('Git is unavailable')
-    await projectOrigin(runner, localFolder(profile), parseGithubPullUrl(url).repository)
-  }
-  await startPrReview(url, profile?.id)
-})
-ipcMain.handle('desktop:tiered-review-cancel', (event, id: unknown): void => {
-  assertTrustedIpcSender(event)
-  if (typeof id !== 'string' || id.length !== 36) throw new Error('Invalid review')
-  tieredReviews.cancel(id)
-})
-ipcMain.handle('desktop-settings:save-tiered-review', async (event, profileId: unknown, value: unknown): Promise<DesktopSettingsSnapshot> => {
-  assertTrustedSettingsSender(event)
-  const profile = desktopConfig.profiles.find(candidate => candidate.id === profileId && !candidate.general)
-  if (profileId !== null && !profile) throw new Error('Choose an open repository workspace')
-  const settings = value === null && profile ? undefined : validateTieredReview(value)
-  if (settings && settings.tier !== 'existing') {
-    const plan = tieredReviewPlan(settings)
-    const seats = [...plan.reviewers, ...(plan.checker ? [plan.checker] : [])]
-    await Promise.all(seats.map(async (entry, index) => {
-      const label = index === plan.reviewers.length ? 'Checker' : `Reviewer ${index + 1}`
-      const cli = TIERED_REVIEW_CLIS.find(cli => cli === entry.cli)
-      if (!cli) throw new Error(`${label} needs a supported CLI for tiered review`)
-      const problem = invalidTieredModel(entry, profile?.wsl ? await wsl.forProfile(profile.id).call({op:'tier-catalog',cli}) : await getModelCatalog(cli))
-      if (problem) throw new Error(`${label}. ${problem}`)
-    }))
-  }
-  let previous: TieredReviewSettings | undefined
-  await persistReviewerSettings(null, () => {
-    if (profile) {
-      assertWorkspaceListed(profile)
-      previous = profile.tieredReview
-      if (settings) profile.tieredReview = settings
-      else delete profile.tieredReview
-      syncWorkspaceState()
-    } else {
-      previous = desktopConfig.tieredReview
-      desktopConfig.tieredReview = settings!
-    }
-  }, () => {
-    if (profile) {
-      if (previous) profile.tieredReview = previous
-      else delete profile.tieredReview
-      syncWorkspaceState()
-    } else if (previous) desktopConfig.tieredReview = previous
   })
-  broadcastState()
-  return settingsSnapshot()
-})
-ipcMain.handle('desktop:followup-confirm-approval',async(event,id:unknown,shown:unknown):Promise<void>=>{
-  assertTrustedIpcSender(event)
-  if(typeof id!=='string'||!isValidSessionId(id)||!followups)throw new Error('Unknown enrollment')
-  const value=shown&&typeof shown==='object'&&!Array.isArray(shown)?shown as Record<string,unknown>:null
-  if(!value||(value.kind!=='review'&&value.kind!=='text')||typeof value.head!=='string'||typeof value.base!=='string'||typeof value.ref!=='string'||typeof value.at!=='number')throw new Error('Show the approval again before confirming it')
-  await followups.confirmApproval(id,{kind:value.kind,head:value.head,base:value.base,ref:value.ref,at:value.at});broadcastState()
-})
-ipcMain.handle('desktop:followup-extend',(event,id:unknown):void=>{
-  assertTrustedIpcSender(event)
-  if (typeof id==='string' && id.startsWith('linux-review:')) {
-    if (!linuxReviews) throw new Error('Unknown Linux review')
-    linuxReviews.extendLimit(id)
-    return
-  }
-  if(typeof id!=='string'||!isValidSessionId(id)||!followups)throw new Error('Unknown enrollment')
-  followups.extendLimit(id);broadcastState()
-})
-ipcMain.handle('desktop:pr-post-dismiss',(event,id:unknown):void=>{
-  assertTrustedIpcSender(event)
-  if(typeof id!=='string'||!isValidSessionId(id)||!prPosts)throw new Error('Unknown reply')
-  prPosts.dismiss(id);broadcastState()
-})
-ipcMain.handle('desktop:followup-pause', (event,id:unknown):void=>{
-  assertTrustedIpcSender(event)
-  if(typeof id!=='string'||!isValidSessionId(id)||!followups)throw new Error('Unknown enrollment')
-  followups.pause(id);broadcastState()
-})
-ipcMain.handle('desktop:automation-models', (event, cli:unknown) => {
-  assertTrustedIpcSender(event)
-  if (!SESSION_CLIS.includes(cli as SessionCli)) throw new Error('Unknown CLI')
-  return getModelCatalog(cli as SessionCli)
-})
-ipcMain.handle('desktop:automation-configure',async(event,projectId:unknown,repository:unknown,template:unknown,names:unknown,id:unknown,delivery:unknown,pullReview:unknown):Promise<void>=>{
-  assertTrustedIpcSender(event)
-  if(typeof projectId!=='string'||typeof repository!=='string'||!AUTOMATION_TEMPLATES.includes(template as AutomationTemplate)||!Array.isArray(names)||!names.every(n=>typeof n==='string')||(id!==undefined&&typeof id!=='string'))throw new Error('Invalid automation settings')
-  if (delivery !== undefined) {
-    if (!validDelivery(delivery) || template !== 'assigned-issue') throw new Error('Invalid issue delivery settings')
-    await checkIssueDelivery(projectId, delivery)
-  }
-  if (pullReview !== undefined) {
-    if (!validPullReview(pullReview) || template !== 'opened-pr') throw new Error('Invalid pull request review settings')
-    await checkPullReview(projectId, pullReview)
-  }
-  await openAutomations().configure(projectId,repository,template as AutomationTemplate,names,id as string|undefined,delivery,pullReview);broadcastState()
-})
-ipcMain.handle('desktop:automation-limits',(event,id:unknown,revision:unknown,version:unknown,daily:unknown,concurrency:unknown,confirmed:unknown)=>{
-  assertTrustedIpcSender(event)
-  if(typeof id!=='string'||!isValidSessionId(id)||typeof revision!=='string'||typeof version!=='string')
-    throw new Error('Invalid automation limits')
-  openAutomations().setLimits(id,revision,version,daily,concurrency,confirmed)
-})
-ipcMain.handle('desktop:automation-action',async(event,id:unknown,action:unknown,revision:unknown,version:unknown,confirmed:unknown):Promise<void>=>{
-  assertTrustedIpcSender(event)
-  if(typeof id!=='string'||!isValidSessionId(id)||!['off','preview','automatic','start','delete'].includes(String(action)))throw new Error('Invalid automation action')
-  const controller=openAutomations()
-  if(action==='start')await controller.startPreview(id)
-  else if(action==='delete')await controller.remove(id)
-  else {
-    if (typeof revision !== 'string') throw new Error('Review the current rule before changing its mode')
-    if(version!==undefined&&typeof version!=='string')throw new Error('Invalid limit version')
-    await controller.setMode(id,action as 'off'|'preview'|'automatic',revision,version,confirmed===true)
-  }
-  broadcastState()
-})
-ipcMain.handle('desktop:automation-pause',async(event,paused:unknown,projectId:unknown):Promise<void>=>{
-  assertTrustedIpcSender(event)
-  if(typeof paused!=='boolean'||(projectId!==undefined&&(typeof projectId!=='string'||!desktopConfig.profiles.some(p=>p.id===projectId))))throw new Error('Invalid pause control')
-  const request=++automaticPauseRequest,controller=openAutomations(),project=projectId as string|undefined
-  if(paused)followups?.hold(project)
-  else await followups?.rebaseline(project)
-  if(request!==automaticPauseRequest)throw new Error('Pause changed while resuming; try again')
-  await controller.setPaused(paused,project);broadcastState()
-})
 
-ipcMain.handle('desktop:session-chat-action', async (event, tabId: unknown, request: unknown): Promise<void> => {
-  assertTrustedIpcSender(event)
-  if (!isSessionTabId(tabId) || !canControlSessionChat(event, tabId)) {
-    throw new Error('Select the host session to control this chat.')
-  }
-  if (!request || typeof request !== 'object') throw new Error('Invalid chat action.')
-  const action = request as Record<string, unknown>
-  if (action.type === 'start' || action.type === 'send') {
-    if (typeof action.text !== 'string' || action.text.length > MAX_SESSION_CHAT_POST_CHARS) throw new Error('Invalid chat message.')
-    if (action.type === 'start') {
-      const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
-      if (tab?.wslDistro) return startWslChat(tab, action.wslTarget, action.text)
-      if (action.wslTarget !== undefined) throw new Error('The Linux session changed. Reopen Chat.')
-      const host = resolveMeetingHostTab(tabId)
-      if (shuttingDown() || !host.ok || !host.hostTab || !managedTabs.has(tabId) ||
-        (host.hostTab.status !== 'running' && host.hostTab.status !== 'approval-needed')) {
-        throw new Error('Start a local project session before opening a chat.')
+  /** What Send now would change for a held prompt: the session as it is now, if it differs from the scheduled one. */
+  ipcMain.handle('desktop:schedule-recipient', (event, id: unknown): { change: string; token: string; unconfirmed?: boolean } | null => {
+    assertTrustedIpcSender(event)
+    if (typeof id !== 'string' || !isValidSessionId(id)) throw new Error('Invalid scheduled prompt')
+    const store = workflowSchedules()
+    if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable.')
+    const occurrence = store.occurrence(id)
+    if (!occurrence || occurrence.state !== 'minted') throw new Error('This scheduled prompt has already been sent or settled.')
+    if (occurrence.hold !== 'target' && occurrence.hold !== 'receipt') return null
+    const recipient = heldRecipient(store, occurrence.scheduleId)
+    const check = occurrence.hold === 'receipt' && receiptConfirmation(id, recipient)
+    if (check) return { change: recipient.change ?? '', token: check.token, unconfirmed: true }
+    return recipient.change === null ? null : { change: recipient.change, token: recipient.snapshot }
+  })
+  ipcMain.handle('desktop:schedule-occurrence', (event, id: unknown, action: unknown, token: unknown): void => {
+    assertTrustedIpcSender(event)
+    if (action === 'send-now-here' && (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token))) throw new Error('Invalid scheduled prompt action')
+    if (typeof id !== 'string' || !isValidSessionId(id) || (action !== 'send-now' && action !== 'send-now-here' && action !== 'discard')) throw new Error('Invalid scheduled prompt action')
+    const store = workflowSchedules()
+    if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable.')
+    const occurrence = store.occurrence(id)
+    if (!occurrence || occurrence.state !== 'minted') throw new Error('This scheduled prompt has already been sent or settled.')
+    if (action === 'send-now' || action === 'send-now-here') {
+      let confirmed: PromptDraft | undefined
+      if (occurrence.hold === 'target' || occurrence.hold === 'receipt') {
+        const recipient = heldRecipient(store, occurrence.scheduleId)
+        const check = occurrence.hold === 'receipt' ? receiptConfirmation(id, recipient) : null
+        if ((check || recipient.change !== null) && action !== 'send-now-here') throw new Error('Confirm the session and its last input before sending.')
+        // Only the recipient the person saw and confirmed, even if the session has since returned to the scheduled one:
+        // a confirmation of anything else needs a fresh one.
+        if (action === 'send-now-here' && (check?.token ?? recipient.snapshot) !== token) throw new Error('The session changed again since you confirmed. Check it and use Send now again.')
+        if (check) {
+          check.session.confirmEmptyCopilotPrompt()
+          if (check.session.idleCopilotPrompt !== 'empty') throw new Error('Wait for an empty Copilot prompt and try Send now again.')
+          confirmed = check.draft
+        }
+        if (recipient.change !== null) store.retarget(occurrence.scheduleId, recipient.snapshot)
+      } else if (action === 'send-now-here') throw new Error('This scheduled prompt is not waiting for a changed session. Use Send now.')
+      if (!store.release(id)) throw new Error('This scheduled prompt is not waiting for you.')
+      if (confirmed) confirmWslInput(confirmed)
+    } else {
+      const scope = scheduleScope(occurrence.scheduleId, id)
+      store.settle(id, 'discarded')
+      deliveryJournal?.cancelScope(scope)
+      retireDesktopSendScope(scope)
+    }
+    broadcastState()
+    desktopSendTick()
+  })
+  ipcMain.handle('desktop:delivery-action', async (event, id: unknown, action: unknown): Promise<void | 'checking-history'> => {
+    assertTrustedIpcSender(event)
+    if (typeof id !== 'string' || !isValidSessionId(id) || (action !== 'retry' && action !== 'discard')) throw new Error('Invalid handoff action')
+    if (!deliveryJournal || deliveryError) throw new Error('Handoff history is unavailable')
+    const target = deliveryJournal.get(id)
+    if (action==='retry' && target?.batch && !followups?.canRetryBatch(target.scope,target.sessionId))
+      throw new Error('The original follow-up enrollment is unavailable. Inspect the session and continue manually if needed.')
+    if (action==='retry' && target && isRuleInvestigation(target.source))
+      throw new Error('Inspect the investigation session, continue there manually if needed, then discard the handoff.')
+    const desktopSend = target !== null && (target.scope.startsWith('keep-going:') || parseScheduleScope(target.scope) !== null)
+    if (action === 'retry' && desktopSend) throw new Error('A keep-going or scheduled prompt is never sent again by itself. Discard it, then use Send now on the schedule or turn keep going on again.')
+    if (action === 'discard' && desktopSend && target) {
+      const ref = parseScheduleScope(target.scope)
+      // A prompt the CLI recorded while Desktop was not reading its log (a restart in between) still used its slot.
+      const log = ref ? await sessionRecordedPrompt(target.sessionId, promptFirstLine(target.text)) : { recorded: false, done: false }
+      if (log === 'checking-history') return log
+      const journal = deliveryJournal
+      if (!journal || deliveryError) throw new Error('Handoff history is unavailable')
+      // It may have moved on while the log was read: only a handoff still waiting for a decision is discarded.
+      const live = journal.get(id)?.state
+      if (live !== 'queued' && live !== 'uncertain') throw new Error('This handoff is not waiting for a decision.')
+      // The occurrence's outcome and count are saved first, in one write: if it fails, or Desktop exits before the journal
+      // write below, the handoff stays to be discarded again and the count is not lost. A settled occurrence ignores a repeat.
+      if (ref) {
+        const store = workflowSchedules()
+        if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable. Restart Desktop, then discard it.')
+        // An answer the session gave, done marker included, still ends the schedule the way it asked.
+        try { store.settle(ref.occurrenceId, 'discarded', log.done, log.recorded) }
+        catch { throw new Error('The scheduled prompt could not be updated. Try again in a moment.') }
       }
-      const id = meetingHub.startChat(meetingParty(tabId), action.text)
-      void startMeetingReviewers({ meetingId: id, desktopTag: null, folder: null, hostTabId: tabId })
-        .catch((error: unknown) => meetingHub.closeChat(id, error instanceof Error ? error.message : String(error)))
+      journal.discard(id)
+      retireDesktopSendScope(target.scope)
+      broadcastState()
       return
     }
-  }
-  const { chatId } = action
-  if (typeof chatId !== 'string' || !MEETING_ID_PATTERN.test(chatId)) throw new Error('Invalid chat.')
-  if (action.type === 'send' && typeof action.text === 'string' && typeof action.round === 'number' && Number.isSafeInteger(action.round)) {
-    if (meetingReviewers.forMeeting(chatId)?.wslReviewCurrent?.() === false) throw new Error('The Linux session changed. Start a new chat.')
-    meetingHub.sendChat(tabId, chatId, action.round, action.text)
-  } else if (action.type === 'stop') {
-    meetingHub.stopChat(tabId, chatId)
-  } else if (action.type === 'transcript' && meetingHub.chatViews(tabId).some(chat => chat.id === chatId)) {
-    const folder = meetingHub.folderOf(chatId)
-    if (!folder) throw new Error('The chat transcript is unavailable.')
-    await meetingWrites.get(chatId)
-    const error = await shell.openPath(join(folder, 'transcript.md'))
-    if (error) throw new Error(error)
-  } else {
-    throw new Error('Invalid chat action.')
-  }
-})
+    const ref = target ? meetingDeliverySource(target) : null
+    const tabId = ref && target ? tabOfSession(target.sessionId) : null
+    if (action === 'retry') {
+      deliveryJournal.retry(id)
+      if (ref && tabId && !meetingOutbox.hasDelivery(tabId, ref.deliveryId)) {
+        const outstanding = meetingHub.outstandingDelivery(tabId, ref.meetingId, ref.deliveryId)
+        if (outstanding) {
+          const { recovered: _recovered, ...fresh } = outstanding
+          meetingOutbox.enqueue(tabId, fresh)
+        }
+      }
+    } else {
+      deliveryJournal.discard(id)
+      if (ref && tabId) meetingHub.hostDeliveryDiscarded(tabId, ref.meetingId, ref.deliveryId)
+    }
+    // The journal now reflects the person's decision. Only release the held turn.
+    for (const [idOfTab,run] of automaticTurns)
+      if (run.deliveryId===id && run.digest && run.checkHeld) releaseAutomatic(idOfTab)
+    scheduleMeetingPump(0)
+    broadcastState()
+  })
+  ipcMain.handle('desktop:task-create', async (event,tabId:unknown,title:unknown,replace:unknown):Promise<void>=>{
+    assertTrustedIpcSender(event)
+    if(typeof tabId!=='string'||typeof title!=='string'||title.length>120||typeof replace!=='boolean')throw new Error('Invalid task choice')
+    const tab=tabsState.tabs.find(tab=>tab.id===tabId),store=workflows()
+    if(!tab?.lastSessionId||!store)throw new Error('Open a known session before tracking it')
+    if(tab.cli)throw new Error(`Tasks track Copilot sessions; this one runs ${sessionCliLabel(tab.cli)}.`)
+    if (!isTaskConversation(tab)) throw new Error('Choose a local Copilot conversation to track.')
+    const recipient=managedTabs.get(tabId)?.session
+    const evidence=tab.wslDistro && recipient ? await linuxProof(tab,recipient) : null
+    if (tab.wslDistro && (!evidence || workflows()!==store)) throw new Error('Verify the Linux Copilot session first.')
+    const verifiedIdle=evidence ? evidence.activity==='idle' && !!recipient && linuxPromptReady(tab,recipient) : recipient?.sessionBindingReady&&recipient.bindingDiagnostic.kind==='bound'&&recipient.bindingDiagnostic.sessionId===tab.lastSessionId&&recipient.lastSessionId===tab.lastSessionId&&recipient.activity==='idle'
+    // Adoption is bookkeeping. Replacement additionally requires proof that no old worker/input is in flight.
+    if(replace&&(!verifiedIdle||meetingHub.meetingOf(tabId)||automaticTurns.has(tabId)||meetingJournalTurns.has(tabId)||desktopSendTurns.has(tabId)||desktopSendsStarting.has(tabId)||(meetingOutbox.inTurn(tabId)||meetingOutbox.next(tabId))||taskHandoffBlocked(tab.lastSessionId,tab.workspaceProfileId,!!tab.wslDistro)
+      ||!tab.wslDistro && (sessionTaskAvailability(tabId,false).result!=='sent'||managedTabs.get(tabId)?.session.sessionBindingPending)))throw new Error('Finish the meeting, wait for a verified idle, empty prompt and reconcile handoffs before starting another task')
+    const previous=store.active(tab.lastSessionId)
+    if(Boolean(previous)!==replace)throw new Error('Task state changed; refresh the task list')
+    const scoped=tab.wslDistro && desktopRecipient(tab)
+    if (scoped) deliveryJournal?.bindWslTarget(scoped,tab.workspaceProfileId,tab.lastSessionId)
+    store.manual(tab.lastSessionId,tab.workspaceProfileId,title,replace,taskContext(tab))
+    automationCloses.forget(tabId)
+    if(previous)for(const grant of followupViews().filter(g=>g.taskId===previous.id&&g.enabled))followups?.pause(grant.id)
+    taskWarnings.clear(tabId);broadcastState()
+  })
+  ipcMain.handle('desktop:task-action', (event, id: unknown, action: unknown): void => {
+    assertTrustedIpcSender(event)
+    if (typeof id !== 'string' || !isValidSessionId(id) || !['unknown','working','needs-input','ready','blocked','failed','completed','cancelled','delete'].includes(String(action))) throw new Error('Invalid task action')
+    const store = workflows()
+    if (!store) throw new Error('Task tracking is unavailable')
+    if(action==='delete'){
+      const task=store.list().find(task=>task.id===id)
+      if(!task||taskHandoffBlocked(task.sessionId,task.projectId,!!task.repositoryPath?.startsWith('wsl:'))||[...automaticTurns.values()].some(run=>run.grant.taskId===id))throw new Error('Reconcile active work and handoffs before deleting its task history')
+      store.remove(id);broadcastState();return
+    }
+    const sessionId = store.sessionIdForTask(id)
+    const finish = action === 'completed' || action === 'cancelled'
+    const previous = action === 'completed' && sessionId ? store.active(sessionId) : null
+    if (finish) store.finish(id, action)
+    else store.manualOutcome(id, action as import('./workflow-types.js').TaskOutcome)
+    if (previous?.id === id && previous.outcome !== 'failed') automationCloses.completed(id)
+    for (const tab of tabsState.tabs) {
+      if (sessionId && tab.lastSessionId === sessionId) taskWarnings.clear(tab.id)
+    }
+    if (!finish) { broadcastState(); return }
+    linuxReviews?.cancel(id)
+    for(const run of automaticTurns.values())if(run.grant.taskId===id)interruptAutomatic(run.grant)
+    for(const grant of followupViews().filter(g=>g.taskId===id&&g.enabled))followups?.pause(grant.id)
+    broadcastState()
+  })
+  ipcMain.handle('desktop:followup-enroll', async(event,taskId:unknown,url:unknown,reviewers:unknown,checks:unknown,completeOnMerge:unknown=false,options:unknown={}):Promise<void>=>{
+    assertTrustedIpcSender(event)
+    if(typeof taskId!=='string'||typeof url!=='string'||!Array.isArray(reviewers)||!reviewers.every(r=>typeof r==='string')||typeof checks!=='boolean'||typeof completeOnMerge!=='boolean')throw new Error('Invalid follow-up settings')
+    const parsed=options&&typeof options==='object'&&!Array.isArray(options)?options as Record<string,unknown>:null
+    if(!parsed||Object.keys(parsed).some(key=>key!=='role'&&key!=='includeExisting')||(parsed.role!==undefined&&parsed.role!=='author'&&parsed.role!=='follow-up')||(parsed.includeExisting!==undefined&&typeof parsed.includeExisting!=='boolean'))throw new Error('Invalid follow-up settings')
+    const enrollOptions:import('./workflow-followups.js').EnrollOptions=parsed.role==='author'?{role:'author',includeExisting:parsed.includeExisting===true}:{}
+    const controller=await openFollowups()
+    const grant=await controller.enroll(taskId,url,reviewers,checks,completeOnMerge,enrollOptions);workflows()?.link(grant.sessionId,{pullUrl:`https://github.com/${grant.repository}/pull/${grant.number}`});broadcastState()
+  })
+  ipcMain.handle('desktop:followup-default-save',async(event,projectId:unknown,url:unknown,names:unknown,checks:unknown,complete:unknown):Promise<void>=>{
+    assertTrustedIpcSender(event)
+    if(typeof projectId!=='string'||!desktopConfig.profiles.some(profile=>profile.id===projectId&&!profile.general)||typeof url!=='string'||url.length>300
+      ||!Array.isArray(names)||!names.every(name=>typeof name==='string')||typeof checks!=='boolean'||typeof complete!=='boolean')throw new Error('Invalid project defaults')
+    const repository=parseGithubPullUrl(url).repository,controller=await openFollowups()
+    await controller.saveDefault(projectId,repository,names,checks,complete);broadcastState()
+  })
+  ipcMain.handle('desktop:followup-default-remove',(event,projectId:unknown):void=>{
+    assertTrustedIpcSender(event)
+    if(typeof projectId!=='string'||!followups)throw new Error('Project defaults are unavailable')
+    followups.removeDefault(projectId);broadcastState()
+  })
+}
+registerWorkflowIpc()
 
-/** The person's controls for a meeting: stop it, let a paused one go on, add a session, open its transcript. */
-// The meeting strip's × and Clear all: every member of a history entry at once (a closed meeting and all its runs), so
-// no half of it comes back on its own. Display only: the hub and the registries keep their records and final results.
-ipcMain.handle('desktop:hide-strip-items', async (event, request: unknown): Promise<void> => {
-  assertTrustedIpcSender(event)
-  const { meetings, groups } = parseStripHideRequest(request)
-  for (const meetingId of meetings) {
-    if (!MEETING_ID_PATTERN.test(meetingId) || !meetingHub.has(meetingId) || meetingHub.isChat(meetingId)) throw new Error('That meeting is no longer listed.')
-    assertMeetingWindow(event, meetingId)
-    if (meetingHub.isOpen(meetingId)) throw new Error('Only a closed meeting can be removed from the strip.')
-  }
-  for (const groupId of groups) {
-    if (!isValidSessionId(groupId)) throw new Error('Unknown reviewer run.')
+const readReviewEvidence = evidenceReader(id => tempReviewers.group(id), () => githubCliApi(app.getPath('userData')))
+
+function registerReviewIpc(): void {
+  ipcMain.handle('desktop:pr-test-evidence', async (event, id: unknown, head: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof id !== 'string' || !isValidSessionId(id) || typeof head !== 'string' || meetingReviewers.group(id)) return null
+    return readReviewEvidence(id, head)
+  })
+
+  ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, action: unknown, payload?: unknown): Promise<DesktopState> => {
+    assertTrustedIpcSender(event)
+    if (typeof groupId !== 'string' || !isValidSessionId(groupId)) throw new Error('Unknown temporary review group')
     const meetingGroup = meetingReviewers.group(groupId)
-    const group = meetingGroup ?? tempReviewers.group(groupId)
-    if (!group) throw new Error('That reviewer run is no longer listed.')
-    assertRunWindow(event, group)
-    if (group.stage !== 'ended') throw new Error('Only a finished reviewer run can be removed from the strip.')
     if (meetingGroup?.chat && (!meetingGroup.hostTabId || !canControlSessionChat(event, meetingGroup.hostTabId))) {
       throw new Error('Chat controls belong to the host session window.')
     }
-  }
-  stripRetention.hide({ meetings, groups })
-  broadcastState()
-})
-
-ipcMain.handle('desktop:meeting-action', async (event, meetingId: unknown, action: unknown, tabId: unknown, role: unknown, target?: unknown): Promise<void> => {
-  assertTrustedIpcSender(event)
-  if (typeof meetingId !== 'string' || !MEETING_ID_PATTERN.test(meetingId)) throw new Error('Invalid meeting')
-  if (meetingHub.isChat(meetingId)) throw new Error('Use the Chat dialog to control this session chat.')
-  assertMeetingWindow(event, meetingId)
-  if (action === 'stop') meetingHub.stop(meetingId)
-  else if (action === 'invite-wsl') await inviteWslSession(event, meetingId, tabId, role, target)
-  else if (action === 'resume') meetingHub.resume(meetingId)
-  else if (action === 'remove') {
-    // An outside agent, joined or only invited: it leaves the round, and its token answers why from now on.
-    const seat = typeof tabId === 'string' ? guestMailbox.seat(tabId) : null
-    if (!seat || seat.meetingId !== meetingId) throw new Error('That guest is not in this meeting')
-    const reviewer = meetingReviewers.seatByGuest(seat.id)
-    if (reviewer) assertRunWindow(event, reviewer.group)
-    if (seat.joined) meetingHub.leave(seat.id)
-    guestMailbox.close(seat.id, 'The person removed you from the meeting.')
-    onMeetingReviewerSeatGone(seat.id, 'You removed it from the meeting.')
-  } else if (action === 'join') {
-    if (!isSessionTabId(tabId)) throw new Error('Invalid session')
-    const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
-    if (!tab || tab.wslDistro || tab.remote) throw new Error('Only a local session can join a meeting')
-    if (tab.cli) throw new Error(`${sessionCliLabel(tab.cli)} joins as an outside agent: ask it to join the meeting by its id.`)
-    // Nothing can be typed into a session without a running CLI: it would sit in the round as a reviewer that never answers.
-    if (!managedTabs.has(tabId) || (tab.status !== 'running' && tab.status !== 'approval-needed')) {
-      throw new Error(`"${tab.title}" is not running. Resume it, then add it to the meeting.`)
+    const windowId = sessionWindowId(event.sender)
+    if (meetingGroup) {
+      assertRunWindow(event, meetingGroup)
+      return meetingReviewerAction(meetingGroup, action, payload, windowId)
     }
+    const group = tempReviewers.group(groupId)
+    if (!group) throw new Error('This temporary review group is no longer listed')
+    assertRunWindow(event, group)
+    if (action === 'dismiss-ended') {
+      tempReviewers.forgetEnded(groupId)
+      broadcastState()
+      return snapshot(windowId)
+    }
+    if (action === 'stop') {
+      const seats = tempReviewers.endGroup(groupId, 'stopped', 'Stopped by user.')
+      await teardownTempReviewerSeats(seats)
+      broadcastState()
+      return snapshot(windowId)
+    }
+    if (action === 'dismiss') {
+      if (typeof payload !== 'string') throw new Error('Invalid reviewer seat')
+      const { removed } = tempReviewers.dismissSeat(groupId, payload)
+      await cleanupTempReviewerSeat(removed)
+      broadcastState()
+      return snapshot(windowId)
+    }
+    if (action === 'retry') {
+      if (typeof payload !== 'string') throw new Error('Invalid reviewer seat')
+      if (!group.consentGranted) throw new Error('Wait until the reviewers have started.')
+      const previous = group.requiredSeats.get(payload)
+      const retryRound = group.round
+      if (!previous) throw new Error('That reviewer seat is not in this group')
+      if (group.stage === 'ended') {
+        broadcastState()
+        return snapshot(windowId)
+      }
+      // A round still starting its seats (its confirmation perhaps still open) launches them itself: a Retry now would
+      // start a reviewer on a revision nobody has confirmed yet.
+      if (group.stage === 'starting' || !group.consentGranted) throw new Error('This run is still starting its reviewers. Retry once it has.')
+      const profile = desktopConfig.profiles.find((p) => p.id === group.profileId)
+      if (!profile) throw new Error('Workspace profile is no longer available')
+      // The slot limit is shared with meetings: a seat that still has its tab keeps that slot through the retry, and one
+      // without a tab needs a free one, or it would take the slot another run has already been admitted for.
+      if (previous.lifecycle === 'starting') {
+        throw new Error('That reviewer seat is already starting.')
+      }
+      if (previous.tabId === null && !(linuxPulls.has(group) && previous.lifecycle === 'running') && hiddenReviewerSlotsInUse() + 1 > MAX_TEMP_REVIEWER_TABS) {
+        throw new Error(`All ${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are in use. Close a finished reviewer run, then retry.`)
+      }
+      // Reserve the slot synchronously before awaiting tab/area cleanup so a concurrent start cannot claim it mid-retry.
+      previous.lifecycle = 'starting'
+      previous.needsAttention = false
+      previous.error = null
+      // In the seat's queue, like a round's handover: an earlier launch is cancelled and settled, and a refresh in
+      // progress finishes, before the area goes and the generation moves on.
+      // A round that began while this Retry waited owns the seat now: it relaunches it at its own revision.
+      const overtaken = (): boolean => group.stage === 'ended' || group.stage === 'starting' || !group.consentGranted || group.round !== retryRound || group.requiredSeats.get(payload) !== previous
+      let reset: TempReviewerSeat | null
+      try {
+        if (overtaken()) {
+          broadcastState()
+          return snapshot(windowId)
+        }
+        const pendingLaunch = cancelTempSeatLaunch(previous)
+        await stopAndCloseTempReviewerTabOnly(previous)
+        if (pendingLaunch) await pendingLaunch
+        if (overtaken()) {
+          broadcastState()
+          return snapshot(windowId)
+        }
+        await stopAndCloseTempReviewerTabOnly(previous)
+        reset = await withTempSeatArea(previous, async () => {
+          if (overtaken()) return null
+          await settleTempSeatLaunch(previous)
+          if (overtaken()) return null
+          await cleanupTempReviewerAreaOnly(previous)
+          if (overtaken()) return null
+          return tempReviewers.resetSeatGeneration(groupId, payload, { clearForceSkip: true })
+        })
+      } catch (error) {
+        if (!overtaken() && group.requiredSeats.get(payload) === previous) {
+          tempReviewers.revokeSeat(previous, 'failed', error instanceof Error ? error.message : 'Retry failed during cleanup')
+          broadcastState()
+        }
+        throw error
+      }
+      if (!reset) {
+        broadcastState()
+        return snapshot(windowId)
+      }
+      broadcastState()
+      const launchedGeneration = reset.generation
+      try {
+        await launchTempReviewerSeat(group, reset, profile)
+      } catch (error) {
+        // A round that began during the launch cancelled it and owns the seat now: nothing failed that is this Retry's.
+        if (overtaken() || group.requiredSeats.get(payload) !== reset || reset.generation !== launchedGeneration) {
+          broadcastState()
+          return snapshot(windowId)
+        }
+        tempReviewers.revokeSeat(reset, 'failed', error instanceof Error ? error.message : String(error))
+        broadcastState()
+        throw error
+      }
+      return snapshot(windowId)
+    }
+    throw new Error('Invalid temporary reviewer action')
+  })
+  ipcMain.handle('desktop:pr-review-start',async(event,url:unknown,consent:unknown,profileId?:unknown,expectedTier?:unknown):Promise<void>=>{
+    assertTrustedIpcSender(event)
+    if (typeof url !== 'string' || url.length > 300 || consent !== true) throw new Error('Confirm the review before starting')
+    const profile = desktopConfig.profiles.find(candidate => candidate.id === profileId && !candidate.general)
+    if (profileId !== undefined && !profile) throw new Error('Choose an open repository workspace')
+    const settings = profile?.tieredReview ?? desktopConfig.tieredReview
+    if ((expectedTier ?? 'existing') !== settings.tier) throw new Error('The review settings changed. Check the displayed tier and confirm again.')
+    if (settings.tier !== 'existing') {
+      if (!profile) throw new Error('Choose a workspace for the tiered review')
+      await startTieredPrReview(url, profile, settings)
+      return
+    }
+    if (profile && !profile.wsl) {
+      const runner = await meetingGitRunner()
+      if (!runner) throw new Error('Git is unavailable')
+      await projectOrigin(runner, localFolder(profile), parseGithubPullUrl(url).repository)
+    }
+    await startPrReview(url, profile?.id)
+  })
+  ipcMain.handle('desktop:tiered-review-cancel', (event, id: unknown): void => {
+    assertTrustedIpcSender(event)
+    if (typeof id !== 'string' || id.length !== 36) throw new Error('Invalid review')
+    tieredReviews.cancel(id)
+  })
+  ipcMain.handle('desktop-settings:save-tiered-review', async (event, profileId: unknown, value: unknown): Promise<DesktopSettingsSnapshot> => {
+    assertTrustedSettingsSender(event)
+    const profile = desktopConfig.profiles.find(candidate => candidate.id === profileId && !candidate.general)
+    if (profileId !== null && !profile) throw new Error('Choose an open repository workspace')
+    const settings = value === null && profile ? undefined : validateTieredReview(value)
+    if (settings && settings.tier !== 'existing') {
+      const plan = tieredReviewPlan(settings)
+      const seats = [...plan.reviewers, ...(plan.checker ? [plan.checker] : [])]
+      await Promise.all(seats.map(async (entry, index) => {
+        const label = index === plan.reviewers.length ? 'Checker' : `Reviewer ${index + 1}`
+        const cli = TIERED_REVIEW_CLIS.find(cli => cli === entry.cli)
+        if (!cli) throw new Error(`${label} needs a supported CLI for tiered review`)
+        const problem = invalidTieredModel(entry, profile?.wsl ? await wsl.forProfile(profile.id).call({op:'tier-catalog',cli}) : await getModelCatalog(cli))
+        if (problem) throw new Error(`${label}. ${problem}`)
+      }))
+    }
+    let previous: TieredReviewSettings | undefined
+    await persistReviewerSettings(null, () => {
+      if (profile) {
+        assertWorkspaceListed(profile)
+        previous = profile.tieredReview
+        if (settings) profile.tieredReview = settings
+        else delete profile.tieredReview
+        syncWorkspaceState()
+      } else {
+        previous = desktopConfig.tieredReview
+        desktopConfig.tieredReview = settings!
+      }
+    }, () => {
+      if (profile) {
+        if (previous) profile.tieredReview = previous
+        else delete profile.tieredReview
+        syncWorkspaceState()
+      } else if (previous) desktopConfig.tieredReview = previous
+    })
+    broadcastState()
+    return settingsSnapshot()
+  })
+}
+registerReviewIpc()
+
+function registerAutomationIpc(): void {
+  ipcMain.handle('desktop:followup-confirm-approval',async(event,id:unknown,shown:unknown):Promise<void>=>{
+    assertTrustedIpcSender(event)
+    if(typeof id!=='string'||!isValidSessionId(id)||!followups)throw new Error('Unknown enrollment')
+    const value=shown&&typeof shown==='object'&&!Array.isArray(shown)?shown as Record<string,unknown>:null
+    if(!value||(value.kind!=='review'&&value.kind!=='text')||typeof value.head!=='string'||typeof value.base!=='string'||typeof value.ref!=='string'||typeof value.at!=='number')throw new Error('Show the approval again before confirming it')
+    await followups.confirmApproval(id,{kind:value.kind,head:value.head,base:value.base,ref:value.ref,at:value.at});broadcastState()
+  })
+  ipcMain.handle('desktop:followup-extend',(event,id:unknown):void=>{
+    assertTrustedIpcSender(event)
+    if (typeof id==='string' && id.startsWith('linux-review:')) {
+      if (!linuxReviews) throw new Error('Unknown Linux review')
+      linuxReviews.extendLimit(id)
+      return
+    }
+    if(typeof id!=='string'||!isValidSessionId(id)||!followups)throw new Error('Unknown enrollment')
+    followups.extendLimit(id);broadcastState()
+  })
+  ipcMain.handle('desktop:pr-post-dismiss',(event,id:unknown):void=>{
+    assertTrustedIpcSender(event)
+    if(typeof id!=='string'||!isValidSessionId(id)||!prPosts)throw new Error('Unknown reply')
+    prPosts.dismiss(id);broadcastState()
+  })
+  ipcMain.handle('desktop:followup-pause', (event,id:unknown):void=>{
+    assertTrustedIpcSender(event)
+    if(typeof id!=='string'||!isValidSessionId(id)||!followups)throw new Error('Unknown enrollment')
+    followups.pause(id);broadcastState()
+  })
+  ipcMain.handle('desktop:automation-models', (event, cli:unknown) => {
+    assertTrustedIpcSender(event)
+    if (!SESSION_CLIS.includes(cli as SessionCli)) throw new Error('Unknown CLI')
+    return getModelCatalog(cli as SessionCli)
+  })
+  ipcMain.handle('desktop:automation-configure',async(event,projectId:unknown,repository:unknown,template:unknown,names:unknown,id:unknown,delivery:unknown,pullReview:unknown):Promise<void>=>{
+    assertTrustedIpcSender(event)
+    if(typeof projectId!=='string'||typeof repository!=='string'||!AUTOMATION_TEMPLATES.includes(template as AutomationTemplate)||!Array.isArray(names)||!names.every(n=>typeof n==='string')||(id!==undefined&&typeof id!=='string'))throw new Error('Invalid automation settings')
+    if (delivery !== undefined) {
+      if (!validDelivery(delivery) || template !== 'assigned-issue') throw new Error('Invalid issue delivery settings')
+      await checkIssueDelivery(projectId, delivery)
+    }
+    if (pullReview !== undefined) {
+      if (!validPullReview(pullReview) || template !== 'opened-pr') throw new Error('Invalid pull request review settings')
+      await checkPullReview(projectId, pullReview)
+    }
+    await openAutomations().configure(projectId,repository,template as AutomationTemplate,names,id as string|undefined,delivery,pullReview);broadcastState()
+  })
+  ipcMain.handle('desktop:automation-limits',(event,id:unknown,revision:unknown,version:unknown,daily:unknown,concurrency:unknown,confirmed:unknown)=>{
+    assertTrustedIpcSender(event)
+    if(typeof id!=='string'||!isValidSessionId(id)||typeof revision!=='string'||typeof version!=='string')
+      throw new Error('Invalid automation limits')
+    openAutomations().setLimits(id,revision,version,daily,concurrency,confirmed)
+  })
+  ipcMain.handle('desktop:automation-action',async(event,id:unknown,action:unknown,revision:unknown,version:unknown,confirmed:unknown):Promise<void>=>{
+    assertTrustedIpcSender(event)
+    if(typeof id!=='string'||!isValidSessionId(id)||!['off','preview','automatic','start','delete'].includes(String(action)))throw new Error('Invalid automation action')
+    const controller=openAutomations()
+    if(action==='start')await controller.startPreview(id)
+    else if(action==='delete')await controller.remove(id)
+    else {
+      if (typeof revision !== 'string') throw new Error('Review the current rule before changing its mode')
+      if(version!==undefined&&typeof version!=='string')throw new Error('Invalid limit version')
+      await controller.setMode(id,action as 'off'|'preview'|'automatic',revision,version,confirmed===true)
+    }
+    broadcastState()
+  })
+  ipcMain.handle('desktop:automation-pause',async(event,paused:unknown,projectId:unknown):Promise<void>=>{
+    assertTrustedIpcSender(event)
+    if(typeof paused!=='boolean'||(projectId!==undefined&&(typeof projectId!=='string'||!desktopConfig.profiles.some(p=>p.id===projectId))))throw new Error('Invalid pause control')
+    const request=++automaticPauseRequest,controller=openAutomations(),project=projectId as string|undefined
+    if(paused)followups?.hold(project)
+    else await followups?.rebaseline(project)
+    if(request!==automaticPauseRequest)throw new Error('Pause changed while resuming; try again')
+    await controller.setPaused(paused,project);broadcastState()
+  })
+}
+registerAutomationIpc()
+
+function registerMeetingIpc(): void {
+  ipcMain.handle('desktop:session-chat-action', async (event, tabId: unknown, request: unknown): Promise<void> => {
+    assertTrustedIpcSender(event)
+    if (!isSessionTabId(tabId) || !canControlSessionChat(event, tabId)) {
+      throw new Error('Select the host session to control this chat.')
+    }
+    if (!request || typeof request !== 'object') throw new Error('Invalid chat action.')
+    const action = request as Record<string, unknown>
+    if (action.type === 'start' || action.type === 'send') {
+      if (typeof action.text !== 'string' || action.text.length > MAX_SESSION_CHAT_POST_CHARS) throw new Error('Invalid chat message.')
+      if (action.type === 'start') {
+        const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+        if (tab?.wslDistro) return startWslChat(tab, action.wslTarget, action.text)
+        if (action.wslTarget !== undefined) throw new Error('The Linux session changed. Reopen Chat.')
+        const host = resolveMeetingHostTab(tabId)
+        if (shuttingDown() || !host.ok || !host.hostTab || !managedTabs.has(tabId) ||
+          (host.hostTab.status !== 'running' && host.hostTab.status !== 'approval-needed')) {
+          throw new Error('Start a local project session before opening a chat.')
+        }
+        const id = meetingHub.startChat(meetingParty(tabId), action.text)
+        void startMeetingReviewers({ meetingId: id, desktopTag: null, folder: null, hostTabId: tabId })
+          .catch((error: unknown) => meetingHub.closeChat(id, error instanceof Error ? error.message : String(error)))
+        return
+      }
+    }
+    const { chatId } = action
+    if (typeof chatId !== 'string' || !MEETING_ID_PATTERN.test(chatId)) throw new Error('Invalid chat.')
+    if (action.type === 'send' && typeof action.text === 'string' && typeof action.round === 'number' && Number.isSafeInteger(action.round)) {
+      if (meetingReviewers.forMeeting(chatId)?.wslReviewCurrent?.() === false) throw new Error('The Linux session changed. Start a new chat.')
+      meetingHub.sendChat(tabId, chatId, action.round, action.text)
+    } else if (action.type === 'stop') {
+      meetingHub.stopChat(tabId, chatId)
+    } else if (action.type === 'transcript' && meetingHub.chatViews(tabId).some(chat => chat.id === chatId)) {
+      const folder = meetingHub.folderOf(chatId)
+      if (!folder) throw new Error('The chat transcript is unavailable.')
+      await meetingWrites.get(chatId)
+      const error = await shell.openPath(join(folder, 'transcript.md'))
+      if (error) throw new Error(error)
+    } else {
+      throw new Error('Invalid chat action.')
+    }
+  })
+
+  /** The person's controls for a meeting: stop it, let a paused one go on, add a session, open its transcript. */
+  // The meeting strip's × and Clear all: every member of a history entry at once (a closed meeting and all its runs), so
+  // no half of it comes back on its own. Display only: the hub and the registries keep their records and final results.
+  ipcMain.handle('desktop:hide-strip-items', async (event, request: unknown): Promise<void> => {
+    assertTrustedIpcSender(event)
+    const { meetings, groups } = parseStripHideRequest(request)
+    for (const meetingId of meetings) {
+      if (!MEETING_ID_PATTERN.test(meetingId) || !meetingHub.has(meetingId) || meetingHub.isChat(meetingId)) throw new Error('That meeting is no longer listed.')
+      assertMeetingWindow(event, meetingId)
+      if (meetingHub.isOpen(meetingId)) throw new Error('Only a closed meeting can be removed from the strip.')
+    }
+    for (const groupId of groups) {
+      if (!isValidSessionId(groupId)) throw new Error('Unknown reviewer run.')
+      const meetingGroup = meetingReviewers.group(groupId)
+      const group = meetingGroup ?? tempReviewers.group(groupId)
+      if (!group) throw new Error('That reviewer run is no longer listed.')
+      assertRunWindow(event, group)
+      if (group.stage !== 'ended') throw new Error('Only a finished reviewer run can be removed from the strip.')
+      if (meetingGroup?.chat && (!meetingGroup.hostTabId || !canControlSessionChat(event, meetingGroup.hostTabId))) {
+        throw new Error('Chat controls belong to the host session window.')
+      }
+    }
+    stripRetention.hide({ meetings, groups })
+    broadcastState()
+  })
+
+  ipcMain.handle('desktop:meeting-action', async (event, meetingId: unknown, action: unknown, tabId: unknown, role: unknown, target?: unknown): Promise<void> => {
+    assertTrustedIpcSender(event)
+    if (typeof meetingId !== 'string' || !MEETING_ID_PATTERN.test(meetingId)) throw new Error('Invalid meeting')
+    if (meetingHub.isChat(meetingId)) throw new Error('Use the Chat dialog to control this session chat.')
+    assertMeetingWindow(event, meetingId)
+    if (action === 'stop') meetingHub.stop(meetingId)
+    else if (action === 'invite-wsl') await inviteWslSession(event, meetingId, tabId, role, target)
+    else if (action === 'resume') meetingHub.resume(meetingId)
+    else if (action === 'remove') {
+      // An outside agent, joined or only invited: it leaves the round, and its token answers why from now on.
+      const seat = typeof tabId === 'string' ? guestMailbox.seat(tabId) : null
+      if (!seat || seat.meetingId !== meetingId) throw new Error('That guest is not in this meeting')
+      const reviewer = meetingReviewers.seatByGuest(seat.id)
+      if (reviewer) assertRunWindow(event, reviewer.group)
+      if (seat.joined) meetingHub.leave(seat.id)
+      guestMailbox.close(seat.id, 'The person removed you from the meeting.')
+      onMeetingReviewerSeatGone(seat.id, 'You removed it from the meeting.')
+    } else if (action === 'join') {
+      if (!isSessionTabId(tabId)) throw new Error('Invalid session')
+      const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
+      if (!tab || tab.wslDistro || tab.remote) throw new Error('Only a local session can join a meeting')
+      if (tab.cli) throw new Error(`${sessionCliLabel(tab.cli)} joins as an outside agent: ask it to join the meeting by its id.`)
+      // Nothing can be typed into a session without a running CLI: it would sit in the round as a reviewer that never answers.
+      if (!managedTabs.has(tabId) || (tab.status !== 'running' && tab.status !== 'approval-needed')) {
+        throw new Error(`"${tab.title}" is not running. Resume it, then add it to the meeting.`)
+      }
+      if (role !== undefined && role !== null && (typeof role !== 'string' || role.length > 200)) throw new Error('Invalid role')
+      if (nativeHosts.hosting(tabId)) throw new Error(`"${tab.title}" hosts a local review. End that review before adding it to another meeting.`)
+      const meeting = meetingHub.views().find((candidate) => candidate.id === meetingId)
+      if (meetingReviewerPlacesUsed(meetingId) >= MAX_MEETING_PARTICIPANTS && !meeting?.participants.some((participant) => participant.tabId === tabId)) {
+        throw new Error(`Meeting ${meetingId} already has ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`)
+      }
+      const party = meetingHub.isCoWork(meetingId) ? coWorkMeetingParty(tabId) : meetingParty(tabId)
+      nativeHosts.release(tabId)
+      try { meetingHub.join(party, meetingId, { role: role || null, usage: meetingReaders.get(tabId)?.usage ?? null }) }
+      catch (error) { throw error instanceof MeetingError ? new Error(error.message) : error }
+    } else if (action === 'use-answer') {
+      if (!isSessionTabId(tabId) || meetingHub.meetingOf(tabId)?.id !== meetingId) throw new Error('Invalid session')
+      const answer = sessionAnswers.get(tabId)
+      if (!answer) throw new Error('That session has no answer to hand in.')
+      if (!meetingHub.postAnswer(tabId, answer.text)) throw new Error('That session owes the meeting no reply now.')
+      sessionAnswers.delete(tabId)
+      // The person has settled what that session owed, so a handoff left uncertain no longer holds up the rounds to come.
+      const sessionId = tabsState.tabs.find((candidate) => candidate.id === tabId)?.lastSessionId
+      for (const delivery of deliveryViews()) if (delivery.scope === `meeting/${meetingId}` && delivery.sessionId === sessionId && delivery.state === 'uncertain') deliveryJournal?.discard(delivery.id)
+      scheduleMeetingPump(0)
+    } else if (action === 'transcript') {
+      const folder = meetingHub.folderOf(meetingId)
+      if (!folder) throw new Error('That meeting is no longer listed')
+      const failure = await shell.openPath(join(folder, 'transcript.md'))
+      if (failure) throw new Error(failure)
+    } else throw new Error('Invalid meeting action')
+  })
+
+  /**
+   * The person invites an outside agent (Claude Code, Codex CLI, …) to review: a seat with its own token, and the invitation
+   * to paste into that agent, also put on the clipboard. An agent with the meeting tools needs none: it joins by meeting id.
+   */
+  ipcMain.handle('desktop:meeting-invite', async (event, meetingId: unknown, name: unknown, role: unknown, short: unknown): Promise<string> => {
+    assertTrustedIpcSender(event)
+    if (typeof meetingId !== 'string' || !MEETING_ID_PATTERN.test(meetingId)) throw new Error('Invalid meeting')
+    if (meetingHub.isChat(meetingId)) throw new Error('Session chats are open to their Desktop participants only.')
+    if (typeof name !== 'string' || name.length > 200) throw new Error('Invalid name')
     if (role !== undefined && role !== null && (typeof role !== 'string' || role.length > 200)) throw new Error('Invalid role')
-    if (nativeHosts.hosting(tabId)) throw new Error(`"${tab.title}" hosts a local review. End that review before adding it to another meeting.`)
-    const meeting = meetingHub.views().find((candidate) => candidate.id === meetingId)
-    if (meetingReviewerPlacesUsed(meetingId) >= MAX_MEETING_PARTICIPANTS && !meeting?.participants.some((participant) => participant.tabId === tabId)) {
+    if (short !== undefined && typeof short !== 'boolean') throw new Error('Invalid invitation kind')
+    if (short && guestMcp.url() === null) throw new Error('The meeting tools are not served, so the agent needs the full invitation.')
+    // The endpoint file must be there before the guest's first call, even if no session has started the server yet.
+    await meetingControl.port()
+    await guestEndpointWrite
+    if (!meetingHub.isOpen(meetingId)) throw new Error(`There is no open meeting ${meetingId}.`)
+    assertMeetingWindow(event, meetingId)
+    if (meetingReviewerPlacesUsed(meetingId) >= MAX_MEETING_PARTICIPANTS) {
       throw new Error(`Meeting ${meetingId} already has ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`)
     }
-    const party = meetingHub.isCoWork(meetingId) ? coWorkMeetingParty(tabId) : meetingParty(tabId)
-    nativeHosts.release(tabId)
-    try { meetingHub.join(party, meetingId, { role: role || null, usage: meetingReaders.get(tabId)?.usage ?? null }) }
-    catch (error) { throw error instanceof MeetingError ? new Error(error.message) : error }
-  } else if (action === 'use-answer') {
-    if (!isSessionTabId(tabId) || meetingHub.meetingOf(tabId)?.id !== meetingId) throw new Error('Invalid session')
-    const answer = sessionAnswers.get(tabId)
-    if (!answer) throw new Error('That session has no answer to hand in.')
-    if (!meetingHub.postAnswer(tabId, answer.text)) throw new Error('That session owes the meeting no reply now.')
-    sessionAnswers.delete(tabId)
-    // The person has settled what that session owed, so a handoff left uncertain no longer holds up the rounds to come.
-    const sessionId = tabsState.tabs.find((candidate) => candidate.id === tabId)?.lastSessionId
-    for (const delivery of deliveryViews()) if (delivery.scope === `meeting/${meetingId}` && delivery.sessionId === sessionId && delivery.state === 'uncertain') deliveryJournal?.discard(delivery.id)
-    scheduleMeetingPump(0)
-  } else if (action === 'transcript') {
-    const folder = meetingHub.folderOf(meetingId)
-    if (!folder) throw new Error('That meeting is no longer listed')
-    const failure = await shell.openPath(join(folder, 'transcript.md'))
-    if (failure) throw new Error(failure)
-  } else throw new Error('Invalid meeting action')
-})
-
-/**
- * The person invites an outside agent (Claude Code, Codex CLI, …) to review: a seat with its own token, and the invitation
- * to paste into that agent, also put on the clipboard. An agent with the meeting tools needs none: it joins by meeting id.
- */
-ipcMain.handle('desktop:meeting-invite', async (event, meetingId: unknown, name: unknown, role: unknown, short: unknown): Promise<string> => {
-  assertTrustedIpcSender(event)
-  if (typeof meetingId !== 'string' || !MEETING_ID_PATTERN.test(meetingId)) throw new Error('Invalid meeting')
-  if (meetingHub.isChat(meetingId)) throw new Error('Session chats are open to their Desktop participants only.')
-  if (typeof name !== 'string' || name.length > 200) throw new Error('Invalid name')
-  if (role !== undefined && role !== null && (typeof role !== 'string' || role.length > 200)) throw new Error('Invalid role')
-  if (short !== undefined && typeof short !== 'boolean') throw new Error('Invalid invitation kind')
-  if (short && guestMcp.url() === null) throw new Error('The meeting tools are not served, so the agent needs the full invitation.')
-  // The endpoint file must be there before the guest's first call, even if no session has started the server yet.
-  await meetingControl.port()
-  await guestEndpointWrite
-  if (!meetingHub.isOpen(meetingId)) throw new Error(`There is no open meeting ${meetingId}.`)
-  assertMeetingWindow(event, meetingId)
-  if (meetingReviewerPlacesUsed(meetingId) >= MAX_MEETING_PARTICIPANTS) {
-    throw new Error(`Meeting ${meetingId} already has ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`)
-  }
-  const { seat, token } = guestMailbox.invite(meetingId, name, typeof role === 'string' ? role : null)
-  await mkdir(guestSeatFolder(guestRoot(), seat.id), { recursive: true })
-  const helper = join(guestRoot(), process.platform === 'win32' ? 'meeting-guest.ps1' : 'meeting-guest.sh')
-  const invitation = guestInvitation({
-    meetingId, role: seat.role, token, helper: guestHelperCommand(helper), tools: guestMcp.url() !== null, toolsOnly: short === true, coWork: meetingHub.isCoWork(meetingId),
-  })
-  clipboard.writeText(invitation)
-  return invitation
-})
-
-ipcMain.handle('desktop:meeting-host-invite', async (event, folder: unknown, short: unknown): Promise<string> => {
-  assertTrustedIpcSender(event)
-  if (folder !== null && (typeof folder !== 'string' || !isAbsolute(folder) || folder.length > 4096)) throw new Error('Invalid folder')
-  if (short !== undefined && typeof short !== 'boolean') throw new Error('Invalid invitation kind')
-  // Checked before anything touches it: a network path would be opened by the stat below.
-  if (folder !== null && !isLocalFilesystemPath(folder)) throw new Error(`${folder} is not on this computer. Pick a local project folder.`)
-  if (folder !== null && !(await stat(folder).then((info) => info.isDirectory(), () => false))) throw new Error(`${folder} is not a folder`)
-  return inviteHost(folder, short === true)
-})
-
-// Resolve with Copilot: the task goes to the session, and the repository is claimed for it in main, so the panel's writes
-// there are refused while it works, however often the panel is closed and reopened.
-ipcMain.handle('desktop:git-resolve', (event, profileId: unknown, repoId: unknown, tabId: unknown, text: unknown): SessionTaskSend => {
-  assertTrustedIpcSender(event)
-  if (typeof profileId !== 'string' || !/^[0-9a-f]{16}$/.test(profileId) || typeof repoId !== 'string' || !/^repo-[1-9]\d{0,8}$/.test(repoId)
-    || !isSessionTabId(tabId) || typeof text !== 'string' || text.trim() === '') throw new Error('Invalid session task')
-  // Only the window that shows the session's terminal may type into it, as for its keystrokes.
-  if (!ownsSessionTerminal(event, tabId)) return { result: 'refused', message: 'This session is open in another window.' }
-  const actor = documentActor(event.sender)
-  const current = multipleDocuments
-    ? actor?.sessionId === tabId && actor.profileId === profileId
-    : activeWorkspaceRegularTabId() === tabId && desktopConfig.activeProfileId === profileId
-  if (!current) {
-    return { result: 'refused', message: 'The current session changed. Try the task again in the current session.' }
-  }
-  const service = gitServiceInstance()
-  if (!service) return { result: 'refused', message: 'The Git panel has stopped.' }
-  const folder = service.repoFolder(event.sender.id, profileId, repoId)
-  const title = tabsState.tabs.find((tab) => tab.id === tabId)?.title ?? 'A session'
-  const decision = gitResolvers.request(folder, tabId, title, sessionStateOf, () => sendSessionTask(tabId, text))
-  if (decision.result !== 'refused') service.requestRefresh(profileId)
-  return decision
-})
-
-
-ipcMain.handle('desktop:git-notes-request', async (event, report: unknown, tabId: unknown): Promise<GitNotesRequestOutcome> => {
-  const asked = validGitDiffContext(event, report)
-  if (!isSessionTabId(tabId)) throw new Error('Invalid notes request')
-  const refused = (message: string): GitNotesRequestOutcome => ({ result: 'refused', message })
-  const tab = tabsState.tabs.find(candidate => candidate.id === tabId && candidate.workspaceProfileId === asked.profileId)
-  const session = managedTabs.get(tabId)?.session
-  if (!tab || !session?.acceptsInput || (tab.status !== 'running' && tab.status !== 'approval-needed')) {
-    return refused('The target session is no longer running in this workspace.')
-  }
-  projectTools().refreshConnections()
-  const ownerId = projectTools().gitNotesOwner(tabId, asked.profileId)
-  if (!ownerId || !projectTools().hasGitNotesBridge(tabId)) {
-    return refused('This session does not have an active Git notes bridge. Use a running local or WSL Copilot session.')
-  }
-  const detached = toolWindows.forSender(event.sender)?.kind === 'git'
-  if (detached && tab.wslDistro) return refused('Return this Git tab to the panel to send to a WSL session.')
-  if (gitNotesRequests.has(tabId)) return refused('A request for notes is already being sent to this session.')
-  const senderId = event.sender.id
-  const repo = gitNotesRepo(asked.profileId, senderId, asked.repoId)
-  if (!repo) return refused('This repository is no longer available. Rescan repositories and try again.')
-  const diff = () => gitDiffNotes().openDiffMatches(tabId, ownerId, senderId, asked)
-  if (diff() !== 'same') return refused('This session would read another open diff. Close its other Git tab, or select this file there, and try again.')
-  const prompt = composeAddDiffNotesPrompt({ repoName: repo.name, folder: repo.folder, path: asked.path, staged: asked.staged, wsl: Boolean(tab.wslDistro) })
-  if (detached) return { result: 'paste', reason: 'detached', prompt }
-  gitNotesRequests.add(tabId)
-  try {
-    const outcome = await submitGitNotesRequest(tabId, session, prompt, () => ownsActiveSession(event, tabId, asked.profileId), diff)
-    if (outcome.result === 'paste') return { ...outcome, prompt }
-    if (outcome.result === 'sent' || !outcome.typed) return { result: outcome.result }
-    // Kept here, because the Git panel and any window can move or close before this answer arrives.
-    keepUnsentInput(tabId, outcome.typed)
-    return { result: outcome.result, typed: true }
-  } finally { gitNotesRequests.delete(tabId) }
-})
-
-ipcMain.handle('desktop:git-diff-context', (event, report: unknown, clearTarget?: unknown): void => {
-  if (report === null) {
-    if (!clearTarget || typeof clearTarget !== 'object' || Array.isArray(clearTarget)) return
-    const target = clearTarget as { profileId?: unknown; toolTabId?: unknown }
-    const profileId = assertGitNotesSender(event, target.profileId)
-    if (typeof target.toolTabId !== 'string' || !/^[a-f0-9-]{36}$/.test(target.toolTabId)) return
-    gitDiffNotes().reportDiffContext(event.sender.id, null, { profileId, toolTabId: target.toolTabId })
-    return
-  }
-  gitDiffNotes().reportDiffContext(event.sender.id, validGitDiffContext(event, report))
-})
-
-ipcMain.handle('desktop:git-notes-get', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, wholeFile?: unknown) => {
-  const pid = assertGitNotesSender(event, profileId)
-  if (typeof staged !== 'boolean') throw new Error('Invalid diff side')
-  return gitDiffNotes().getFileNotes(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged, wholeFile === true)
-})
-
-ipcMain.handle('desktop:git-notes-delete', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, noteId: unknown) => {
-  const pid = assertGitNotesSender(event, profileId)
-  if (typeof staged !== 'boolean' || typeof noteId !== 'string') throw new Error('Invalid note request')
-  return gitDiffNotes().deleteNoteFromUi(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged, noteId)
-})
-
-ipcMain.handle('desktop:git-notes-clear', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown) => {
-  const pid = assertGitNotesSender(event, profileId)
-  if (typeof staged !== 'boolean') throw new Error('Invalid note request')
-  return gitDiffNotes().clearFileNotesFromUi(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged)
-})
-
-ipcMain.handle('desktop:git-notes-delete-question', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, noteId: unknown, questionId: unknown) => {
-  const pid = assertGitNotesSender(event, profileId)
-  if (typeof staged !== 'boolean' || typeof noteId !== 'string' || typeof questionId !== 'string') throw new Error('Invalid question request')
-  return gitDiffNotes().deleteQuestionFromUi(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged, noteId, questionId)
-})
-
-ipcMain.handle('desktop:git-notes-ask', async (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, wholeFile: unknown, noteId: unknown, tabId: unknown, question: unknown) => {
-  const pid = assertGitNotesSender(event, profileId)
-  const rid = validGitRepoId(repoId)
-  const filePath = validGitFilePath(path)
-  if (typeof staged !== 'boolean' || typeof wholeFile !== 'boolean' || typeof noteId !== 'string' || !isSessionTabId(tabId) || typeof question !== 'string' || !question.trim()) {
-    throw new Error('Invalid note question request')
-  }
-  const initialTab = tabsState.tabs.find(candidate => candidate.id === tabId && candidate.workspaceProfileId === pid)
-  const initialSession = managedTabs.get(tabId)?.session
-  if (!initialTab || !initialSession || !initialSession.acceptsInput || (initialTab.status !== 'running' && initialTab.status !== 'approval-needed')) {
-    return { result: 'refused' as const, message: 'The target session is no longer running in this workspace.' }
-  }
-  const initialRecipientId = initialTab.lastSessionId
-  projectTools().refreshConnections()
-  if (!projectTools().hasGitNotesBridge(tabId)) {
-    return { result: 'refused' as const, message: 'This session does not have an active Git notes bridge. Use a running local or WSL Copilot session.' }
-  }
-  const isDetachedGitWindow = Boolean(toolWindows.forSender(event.sender)?.kind === 'git')
-  if (isDetachedGitWindow && initialTab.wslDistro) {
-    return { result: 'refused' as const, message: 'Return this Git tab to the panel to send questions to a WSL session.' }
-  }
-  const created = await gitDiffNotes().createQuestionFromUi({
-    profileId: pid,
-    senderId: event.sender.id,
-    repoId: rid,
-    path: filePath,
-    staged,
-    wholeFile,
-    noteId,
-    question,
-    targetSessionId: tabId,
-  })
-  const rollback = async (): Promise<void> => {
-    await gitDiffNotes().deleteQuestionByFolder(pid, created.repoFolder, filePath, staged, noteId, created.questionId).catch(() => undefined)
-  }
-  // Re-validate identity, liveness, and bridge after async persistence so a switched/stopped session never receives a paste.
-  const liveTab = tabsState.tabs.find(candidate => candidate.id === tabId && candidate.workspaceProfileId === pid)
-  const liveSession = managedTabs.get(tabId)?.session
-  projectTools().refreshConnections()
-  const sameInitialSession = liveSession === initialSession && sameSessionRecipient(tabId, initialSession, initialRecipientId)
-  if (!liveTab || !sameInitialSession || !initialSession.acceptsInput || (liveTab.status !== 'running' && liveTab.status !== 'approval-needed')) {
-    await rollback()
-    return { result: 'refused' as const, message: 'The target session changed or stopped before the question could be sent.' }
-  }
-  if (!projectTools().hasGitNotesBridge(tabId)) {
-    await rollback()
-    return { result: 'refused' as const, message: 'This session lost its Git notes bridge before the question could be sent.' }
-  }
-  const stillDetachedGitWindow = Boolean(toolWindows.forSender(event.sender)?.kind === 'git')
-  if (stillDetachedGitWindow && liveTab.wslDistro) {
-    await rollback()
-    return { result: 'refused' as const, message: 'Return this Git tab to the panel to send questions to a WSL session.' }
-  }
-  const history = created.note.thread
-    .filter(m => m.id !== created.questionId)
-    .map(m => ({ role: m.role, text: m.text }))
-  const prompt = composeNoteQuestionPrompt({
-    repoName: created.repoName,
-    folder: created.repoFolder,
-    path: filePath,
-    staged,
-    noteId,
-    questionId: created.questionId,
-    side: created.note.side,
-    startLine: created.note.startLine,
-    endLine: created.note.endLine,
-    title: created.note.title,
-    noteBody: created.note.body,
-    excerpt: created.excerpt,
-    sensitive: created.sensitive,
-    history,
-    question,
-    wsl: Boolean(liveTab.wslDistro),
-  })
-  const isActiveOwner = (): boolean => ownsActiveSession(event, tabId, pid)
-  if (liveTab.wslDistro) {
-    const wslOutcome = await sendWslGitNoteQuestion(
-      tabId,
-      pid,
-      initialSession,
-      initialRecipientId,
-      prompt,
-      {
-        isActiveOwner,
-        canPaste: () => !hasActiveReservedTurn(tabId) && projectTools().hasGitNotesBridge(tabId),
-        canEnter: () => !hasActiveReservedTurn(tabId) && projectTools().hasGitNotesBridge(tabId),
-        onSubmitted: () => {
-          void gitDiffNotes().markQuestionSubmitted(pid, created.repoFolder, filePath, staged, noteId, created.questionId)
-        },
-        onAborted: rollback,
-      },
-    )
-    if (wslOutcome.result === 'sent') return { result: 'sent' as const, questionId: created.questionId }
-    if (wslOutcome.result === 'pasted') return { result: 'pasted' as const, questionId: created.questionId }
-    if (wslOutcome.result === 'refused') return { result: 'refused' as const, message: wslOutcome.message }
-    return { result: 'paste' as const, questionId: created.questionId, prompt }
-  }
-  // Auto-send only from a terminal-owning renderer to an idle Host Copilot CLI with no active reserved turn.
-  const canAutoSend = !liveTab.cli && isActiveOwner()
-  if (canAutoSend && !hasActiveReservedTurn(tabId)) {
-    const decision = sendSessionTask(tabId, prompt, false, {
-      beforePaste: () => !hasActiveReservedTurn(tabId) && projectTools().hasGitNotesBridge(tabId),
-      beforeEnter: () => {
-        if (hasActiveReservedTurn(tabId) || !projectTools().hasGitNotesBridge(tabId)) return false
-        void gitDiffNotes().markQuestionSubmitted(pid, created.repoFolder, filePath, staged, noteId, created.questionId)
-        return true
-      },
-      aborted: () => {
-        void rollback()
-      },
+    const { seat, token } = guestMailbox.invite(meetingId, name, typeof role === 'string' ? role : null)
+    await mkdir(guestSeatFolder(guestRoot(), seat.id), { recursive: true })
+    const helper = join(guestRoot(), process.platform === 'win32' ? 'meeting-guest.ps1' : 'meeting-guest.sh')
+    const invitation = guestInvitation({
+      meetingId, role: seat.role, token, helper: guestHelperCommand(helper), tools: guestMcp.url() !== null, toolsOnly: short === true, coWork: meetingHub.isCoWork(meetingId),
     })
-    if (decision.result === 'sent') return { result: 'sent' as const, questionId: created.questionId }
-    if (decision.result === 'refused') {
-      await rollback()
-      return { result: 'refused' as const, message: decision.message }
+    clipboard.writeText(invitation)
+    return invitation
+  })
+
+  ipcMain.handle('desktop:meeting-host-invite', async (event, folder: unknown, short: unknown): Promise<string> => {
+    assertTrustedIpcSender(event)
+    if (folder !== null && (typeof folder !== 'string' || !isAbsolute(folder) || folder.length > 4096)) throw new Error('Invalid folder')
+    if (short !== undefined && typeof short !== 'boolean') throw new Error('Invalid invitation kind')
+    // Checked before anything touches it: a network path would be opened by the stat below.
+    if (folder !== null && !isLocalFilesystemPath(folder)) throw new Error(`${folder} is not on this computer. Pick a local project folder.`)
+    if (folder !== null && !(await stat(folder).then((info) => info.isDirectory(), () => false))) throw new Error(`${folder} is not a folder`)
+    return inviteHost(folder, short === true)
+  })
+}
+registerMeetingIpc()
+
+function registerGitNoteIpc(): void {
+  // Resolve with Copilot: the task goes to the session, and the repository is claimed for it in main, so the panel's writes
+  // there are refused while it works, however often the panel is closed and reopened.
+  ipcMain.handle('desktop:git-resolve', (event, profileId: unknown, repoId: unknown, tabId: unknown, text: unknown): SessionTaskSend => {
+    assertTrustedIpcSender(event)
+    if (typeof profileId !== 'string' || !/^[0-9a-f]{16}$/.test(profileId) || typeof repoId !== 'string' || !/^repo-[1-9]\d{0,8}$/.test(repoId)
+      || !isSessionTabId(tabId) || typeof text !== 'string' || text.trim() === '') throw new Error('Invalid session task')
+    // Only the window that shows the session's terminal may type into it, as for its keystrokes.
+    if (!ownsSessionTerminal(event, tabId)) return { result: 'refused', message: 'This session is open in another window.' }
+    const actor = documentActor(event.sender)
+    const current = multipleDocuments
+      ? actor?.sessionId === tabId && actor.profileId === profileId
+      : activeWorkspaceRegularTabId() === tabId && desktopConfig.activeProfileId === profileId
+    if (!current) {
+      return { result: 'refused', message: 'The current session changed. Try the task again in the current session.' }
     }
-  }
-  return { result: 'paste' as const, questionId: created.questionId, prompt }
-})
-ipcMain.handle('desktop:resize-tab', (event, tabId: unknown, cols: unknown, rows: unknown) => {
-  assertTrustedIpcSender(event)
-  if (
-    !isSessionTabId(tabId)
-    || typeof cols !== 'number'
-    || typeof rows !== 'number'
-    || !Number.isFinite(cols)
-    || !Number.isFinite(rows)
-    || cols < 1 || rows < 1 || cols > 1_000 || rows > 1_000
-  ) {
-    throw new Error('Invalid pty resize request')
-  }
-  if (!ownsSessionTerminal(event, tabId) || !tabsState.tabs.some((tab) => tab.id === tabId)) return
-  const size = { cols: Math.max(1, Math.round(cols)), rows: Math.max(1, Math.round(rows)) }
-  // Kept even when the tab has no process yet: a dormant tab's pane measures itself before its process starts.
-  terminalSizes.set(tabId, size)
-  managedTabs.get(tabId)?.session.resize(size.cols, size.rows)
-})
-ipcMain.handle('desktop:get-tab-backlog', (event, tabId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string') throw new Error('Invalid session tab')
-  if (multipleDocuments && !ownsSessionTerminal(event, tabId)) throw new Error('This terminal belongs to another window')
-  return managedTabs.get(tabId)?.session.recentOutputText ?? ''
-})
-// One small answer per poll: the page used to fetch the whole application state and the session's whole output for it.
-ipcMain.handle('desktop:fan-out-readiness', (event, tabId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (!isSessionTabId(tabId)) throw new Error('Invalid session tab')
-  const managed = managedTabs.get(tabId)
-  return fanOutReadiness(managed ? { poppedOut: sessionWindows.has(tabId) && !multipleDocuments, recentOutput: managed.session.recentOutputText } : null)
-})
-// The launcher has no terminal pane in Multiple mode. Only a just-created fan-out process can
-// receive this one unsent paste, and only while the prompt is ready and its document is open.
-ipcMain.handle('desktop:fan-out-paste', (event, tabId: unknown, prompt: unknown) => {
-  assertMainWindowSender(event)
-  if (!multipleDocuments || !isSessionTabId(tabId) || typeof prompt !== 'string' || !sessionWindows.has(tabId)) return false
-  const session = managedTabs.get(tabId)?.session
-  if (!session || !pendingFanOutPastes.delete(session) || !session.acceptsInput || !session.bracketedPaste
-    || heldInput.has(tabId) || sessionDialogMayBeOpen(tabId)
-    || fanOutReadiness({ poppedOut: false, recentOutput: session.recentOutputText }) !== 'ready') return false
-  writePromptPaste(tabId, session, taskPasteSequence(prompt))
-  return true
-})
-ipcMain.handle('desktop:get-tab-snapshot', (event, tabId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (!isSessionTabId(tabId)) throw new Error('Invalid session tab')
-  if (multipleDocuments && !ownsSessionTerminal(event, tabId)) throw new Error('This terminal belongs to another window')
-  return { data: managedTabs.get(tabId)?.session.recentOutputText ?? '', sequence: sessionOutputSequences.get(tabId) ?? 0 }
-})
-ipcMain.handle('desktop:open-settings', (event) => {
-  assertTrustedIpcSender(event, true)
-  return showSettingsWindow()
-})
-ipcMain.handle('desktop:show-session-log', (event, tabId: unknown) => {
-  assertTrustedIpcSender(event)
-  if (!isSessionTabId(tabId) || !tabsState.tabs.some((tab) => tab.id === tabId)) throw new Error('Invalid session tab')
-  return showSessionLog(tabId)
-})
-ipcMain.handle('desktop:copy-diagnostics', (event) => {
-  assertTrustedIpcSender(event)
-  copyDiagnosticsToClipboard()
-})
-ipcMain.handle('desktop:read-clipboard-text', (event) => {
-  assertTrustedIpcSender(event)
-  return clipboard.readText()
-})
-ipcMain.handle('desktop:copy-text', (event, text: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof text !== 'string') throw new Error('Invalid clipboard text')
-  // Keep an accidentally huge terminal selection from blocking Electron's
-  // main process while still allowing comfortably large command output.
-  if (text.length > 1_000_000) throw new Error('Clipboard text is too large')
-  clipboard.writeText(text)
-})
-ipcMain.handle('desktop:show-terminal-context-menu', (event, text: unknown) => {
-  assertTrustedIpcSender(event)
-  if (typeof text !== 'string' || text.length === 0) throw new Error('Invalid clipboard text')
-  if (text.length > 1_000_000) throw new Error('Clipboard text is too large')
-  const owner = BrowserWindow.fromWebContents(event.sender)
-  Menu.buildFromTemplate([
-    { label: 'Copy', click: () => clipboard.writeText(text) },
-  ]).popup(owner ? { window: owner } : {})
-})
-ipcMain.handle('desktop:terminal-pr-preview', async (event, tabId: unknown, id: unknown, url: unknown, processId: unknown): Promise<TerminalPullPreview> => {
-  assertTrustedIpcSender(event)
-  const target = parseTerminalPullUrl(url)
-  if (!isSessionTabId(tabId) || typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id) || !target) return { kind: 'unavailable' }
-  const context = terminalPullContext(event, tabId)
-  if (!context || context.tab.processId !== processId) return { kind: 'cancelled' }
-  terminalPullRequests.get(tabId)?.controller.abort()
-  const controller = new AbortController()
-  const current = () => !controller.signal.aborted && terminalPullContext(event, tabId)?.identity === context.identity
-  const entry = { id, sender: event.sender, controller, current }
-  terminalPullRequests.set(tabId, entry)
-  const destroyed = () => controller.abort()
-  event.sender.once('destroyed', destroyed)
-  try {
-    const authorized = await authorizeTerminalPullPreview(target, current,
-      () => terminalPullRepository(context.folder, context.tab.launchWorktreePath, controller.signal, meetingGitRunner), async repository => {
-      const owner = BrowserWindow.fromWebContents(event.sender)
-      if (!owner) return false
-      const consent = await dialog.showMessageBox(owner, {
-        type: 'question', title: 'Preview GitHub PR', message: `Read ${target.owner}/${target.repository} with your signed-in GitHub account?`,
-        detail: `Workspace repository: ${repository ?? 'Unknown'}\n${target.url}`,
-        buttons: ['Cancel', 'Preview'], defaultId: 0, cancelId: 0, signal: controller.signal,
-      })
-      return consent.response === 1
+    const service = gitServiceInstance()
+    if (!service) return { result: 'refused', message: 'The Git panel has stopped.' }
+    const folder = service.repoFolder(event.sender.id, profileId, repoId)
+    const title = tabsState.tabs.find((tab) => tab.id === tabId)?.title ?? 'A session'
+    const decision = gitResolvers.request(folder, tabId, title, sessionStateOf, () => sendSessionTask(tabId, text))
+    if (decision.result !== 'refused') service.requestRefresh(profileId)
+    return decision
+  })
+
+
+  ipcMain.handle('desktop:git-notes-request', async (event, report: unknown, tabId: unknown): Promise<GitNotesRequestOutcome> => {
+    const asked = validGitDiffContext(event, report)
+    if (!isSessionTabId(tabId)) throw new Error('Invalid notes request')
+    const refused = (message: string): GitNotesRequestOutcome => ({ result: 'refused', message })
+    const tab = tabsState.tabs.find(candidate => candidate.id === tabId && candidate.workspaceProfileId === asked.profileId)
+    const session = managedTabs.get(tabId)?.session
+    if (!tab || !session?.acceptsInput || (tab.status !== 'running' && tab.status !== 'approval-needed')) {
+      return refused('The target session is no longer running in this workspace.')
+    }
+    projectTools().refreshConnections()
+    const ownerId = projectTools().gitNotesOwner(tabId, asked.profileId)
+    if (!ownerId || !projectTools().hasGitNotesBridge(tabId)) {
+      return refused('This session does not have an active Git notes bridge. Use a running local or WSL Copilot session.')
+    }
+    const detached = toolWindows.forSender(event.sender)?.kind === 'git'
+    if (detached && tab.wslDistro) return refused('Return this Git tab to the panel to send to a WSL session.')
+    if (gitNotesRequests.has(tabId)) return refused('A request for notes is already being sent to this session.')
+    const senderId = event.sender.id
+    const repo = gitNotesRepo(asked.profileId, senderId, asked.repoId)
+    if (!repo) return refused('This repository is no longer available. Rescan repositories and try again.')
+    const diff = () => gitDiffNotes().openDiffMatches(tabId, ownerId, senderId, asked)
+    if (diff() !== 'same') return refused('This session would read another open diff. Close its other Git tab, or select this file there, and try again.')
+    const prompt = composeAddDiffNotesPrompt({ repoName: repo.name, folder: repo.folder, path: asked.path, staged: asked.staged, wsl: Boolean(tab.wslDistro) })
+    if (detached) return { result: 'paste', reason: 'detached', prompt }
+    gitNotesRequests.add(tabId)
+    try {
+      const outcome = await submitGitNotesRequest(tabId, session, prompt, () => ownsActiveSession(event, tabId, asked.profileId), diff)
+      if (outcome.result === 'paste') return { ...outcome, prompt }
+      if (outcome.result === 'sent' || !outcome.typed) return { result: outcome.result }
+      // Kept here, because the Git panel and any window can move or close before this answer arrives.
+      keepUnsentInput(tabId, outcome.typed)
+      return { result: outcome.result, typed: true }
+    } finally { gitNotesRequests.delete(tabId) }
+  })
+
+  ipcMain.handle('desktop:git-diff-context', (event, report: unknown, clearTarget?: unknown): void => {
+    if (report === null) {
+      if (!clearTarget || typeof clearTarget !== 'object' || Array.isArray(clearTarget)) return
+      const target = clearTarget as { profileId?: unknown; toolTabId?: unknown }
+      const profileId = assertGitNotesSender(event, target.profileId)
+      if (typeof target.toolTabId !== 'string' || !/^[a-f0-9-]{36}$/.test(target.toolTabId)) return
+      gitDiffNotes().reportDiffContext(event.sender.id, null, { profileId, toolTabId: target.toolTabId })
+      return
+    }
+    gitDiffNotes().reportDiffContext(event.sender.id, validGitDiffContext(event, report))
+  })
+
+  ipcMain.handle('desktop:git-notes-get', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, wholeFile?: unknown) => {
+    const pid = assertGitNotesSender(event, profileId)
+    if (typeof staged !== 'boolean') throw new Error('Invalid diff side')
+    return gitDiffNotes().getFileNotes(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged, wholeFile === true)
+  })
+
+  ipcMain.handle('desktop:git-notes-delete', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, noteId: unknown) => {
+    const pid = assertGitNotesSender(event, profileId)
+    if (typeof staged !== 'boolean' || typeof noteId !== 'string') throw new Error('Invalid note request')
+    return gitDiffNotes().deleteNoteFromUi(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged, noteId)
+  })
+
+  ipcMain.handle('desktop:git-notes-clear', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown) => {
+    const pid = assertGitNotesSender(event, profileId)
+    if (typeof staged !== 'boolean') throw new Error('Invalid note request')
+    return gitDiffNotes().clearFileNotesFromUi(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged)
+  })
+
+  ipcMain.handle('desktop:git-notes-delete-question', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, noteId: unknown, questionId: unknown) => {
+    const pid = assertGitNotesSender(event, profileId)
+    if (typeof staged !== 'boolean' || typeof noteId !== 'string' || typeof questionId !== 'string') throw new Error('Invalid question request')
+    return gitDiffNotes().deleteQuestionFromUi(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged, noteId, questionId)
+  })
+
+  ipcMain.handle('desktop:git-notes-ask', async (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, wholeFile: unknown, noteId: unknown, tabId: unknown, question: unknown) => {
+    const pid = assertGitNotesSender(event, profileId)
+    const rid = validGitRepoId(repoId)
+    const filePath = validGitFilePath(path)
+    if (typeof staged !== 'boolean' || typeof wholeFile !== 'boolean' || typeof noteId !== 'string' || !isSessionTabId(tabId) || typeof question !== 'string' || !question.trim()) {
+      throw new Error('Invalid note question request')
+    }
+    const initialTab = tabsState.tabs.find(candidate => candidate.id === tabId && candidate.workspaceProfileId === pid)
+    const initialSession = managedTabs.get(tabId)?.session
+    if (!initialTab || !initialSession || !initialSession.acceptsInput || (initialTab.status !== 'running' && initialTab.status !== 'approval-needed')) {
+      return { result: 'refused' as const, message: 'The target session is no longer running in this workspace.' }
+    }
+    const initialRecipientId = initialTab.lastSessionId
+    projectTools().refreshConnections()
+    if (!projectTools().hasGitNotesBridge(tabId)) {
+      return { result: 'refused' as const, message: 'This session does not have an active Git notes bridge. Use a running local or WSL Copilot session.' }
+    }
+    const isDetachedGitWindow = Boolean(toolWindows.forSender(event.sender)?.kind === 'git')
+    if (isDetachedGitWindow && initialTab.wslDistro) {
+      return { result: 'refused' as const, message: 'Return this Git tab to the panel to send questions to a WSL session.' }
+    }
+    const created = await gitDiffNotes().createQuestionFromUi({
+      profileId: pid,
+      senderId: event.sender.id,
+      repoId: rid,
+      path: filePath,
+      staged,
+      wholeFile,
+      noteId,
+      question,
+      targetSessionId: tabId,
     })
-    if (!authorized) return { kind: 'cancelled' }
-    return await readTerminalPullPreview(target, app.getPath('userData'), controller.signal, current)
-  } catch {
-    return { kind: current() ? 'unavailable' : 'cancelled' }
-  } finally {
-    event.sender.removeListener('destroyed', destroyed)
-    if (terminalPullRequests.get(tabId) === entry) terminalPullRequests.delete(tabId)
-  }
-})
-ipcMain.handle('desktop:cancel-terminal-pr-preview', (event, tabId: unknown, id: unknown) => {
-  assertTrustedIpcSender(event)
-  if (!isSessionTabId(tabId)) return
-  const request = terminalPullRequests.get(tabId)
-  if (request?.sender === event.sender && request.id === id) request.controller.abort()
-})
-ipcMain.handle('desktop:retry-resolution', (event) => {
-  assertTrustedIpcSender(event)
-  return retryResolution()
-})
-ipcMain.handle('desktop:install-copilot', async (event) => {
-  assertTrustedIpcSender(event)
-  await maintainCopilotCli('install')
-  return snapshot()
-})
-ipcMain.handle('desktop:connect-remote-session', (event, sessionId: unknown, workspace: unknown) => {
-  assertTrustedIpcSender(event)
-  if (!isRemoteSessionId(sessionId)) throw new Error('Enter a valid remote session or task ID')
-  const profile = activeWorkspaceProfile(desktopConfig)
-  if (!profile || workspace !== workspaceIdentity(profile)) throw new Error('The selected workspace changed. Reopen Connect to remote.')
-  if (profile.wsl) assertMainWindowSender(event)
-  return createSessionTab(profile, 'new', null, [], sessionId)
-})
-ipcMain.handle('desktop:open-external-url', async (event, url: unknown) => {
-  assertTrustedIpcSender(event)
-  await openWorkflowUrl(url)
-})
-ipcMain.handle('desktop:reveal-path', async (event, tabId: unknown, candidate: unknown): Promise<RevealPathResult> => {
-  assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string' || typeof candidate !== 'string' || candidate.length === 0 || candidate.length > 4_096) {
-    throw new Error('Invalid file path')
-  }
-  if (!isSessionTabId(tabId) || !isLocalFilesystemPath(candidate)) throw new Error('Only local file paths can be revealed')
-  const tab = tabsState.tabs.find((item) => item.id === tabId)
-  if (!tab) throw new Error('Invalid session tab')
-  const owningProfile = desktopConfig.profiles.find((profile) => profile.id === tab.workspaceProfileId)
-  if (!owningProfile) throw new Error('The session workspace is unavailable')
-  if (owningProfile.wsl) return { ok: false, reason: 'outside-workspace' }
-  const baseDirectory = owningProfile.path
-  const resolved = resolve(baseDirectory, candidate)
-  if (!desktopConfig.openFilesOutsideWorkspace && !isPathWithinRoot(baseDirectory, resolved)) return { ok: false, reason: 'outside-workspace' }
-  // A path-shaped token is not necessarily a real file (e.g. a diff header).
-  // Report ordinary misses as a result so the renderer can give quiet feedback.
-  if (!(await pathExists(resolved))) return { ok: false, reason: 'missing' }
-  shell.showItemInFolder(resolved)
-  return { ok: true }
-})
+    const rollback = async (): Promise<void> => {
+      await gitDiffNotes().deleteQuestionByFolder(pid, created.repoFolder, filePath, staged, noteId, created.questionId).catch(() => undefined)
+    }
+    // Re-validate identity, liveness, and bridge after async persistence so a switched/stopped session never receives a paste.
+    const liveTab = tabsState.tabs.find(candidate => candidate.id === tabId && candidate.workspaceProfileId === pid)
+    const liveSession = managedTabs.get(tabId)?.session
+    projectTools().refreshConnections()
+    const sameInitialSession = liveSession === initialSession && sameSessionRecipient(tabId, initialSession, initialRecipientId)
+    if (!liveTab || !sameInitialSession || !initialSession.acceptsInput || (liveTab.status !== 'running' && liveTab.status !== 'approval-needed')) {
+      await rollback()
+      return { result: 'refused' as const, message: 'The target session changed or stopped before the question could be sent.' }
+    }
+    if (!projectTools().hasGitNotesBridge(tabId)) {
+      await rollback()
+      return { result: 'refused' as const, message: 'This session lost its Git notes bridge before the question could be sent.' }
+    }
+    const stillDetachedGitWindow = Boolean(toolWindows.forSender(event.sender)?.kind === 'git')
+    if (stillDetachedGitWindow && liveTab.wslDistro) {
+      await rollback()
+      return { result: 'refused' as const, message: 'Return this Git tab to the panel to send questions to a WSL session.' }
+    }
+    const history = created.note.thread
+      .filter(m => m.id !== created.questionId)
+      .map(m => ({ role: m.role, text: m.text }))
+    const prompt = composeNoteQuestionPrompt({
+      repoName: created.repoName,
+      folder: created.repoFolder,
+      path: filePath,
+      staged,
+      noteId,
+      questionId: created.questionId,
+      side: created.note.side,
+      startLine: created.note.startLine,
+      endLine: created.note.endLine,
+      title: created.note.title,
+      noteBody: created.note.body,
+      excerpt: created.excerpt,
+      sensitive: created.sensitive,
+      history,
+      question,
+      wsl: Boolean(liveTab.wslDistro),
+    })
+    const isActiveOwner = (): boolean => ownsActiveSession(event, tabId, pid)
+    if (liveTab.wslDistro) {
+      const wslOutcome = await sendWslGitNoteQuestion(
+        tabId,
+        pid,
+        initialSession,
+        initialRecipientId,
+        prompt,
+        {
+          isActiveOwner,
+          canPaste: () => !hasActiveReservedTurn(tabId) && projectTools().hasGitNotesBridge(tabId),
+          canEnter: () => !hasActiveReservedTurn(tabId) && projectTools().hasGitNotesBridge(tabId),
+          onSubmitted: () => {
+            void gitDiffNotes().markQuestionSubmitted(pid, created.repoFolder, filePath, staged, noteId, created.questionId)
+          },
+          onAborted: rollback,
+        },
+      )
+      if (wslOutcome.result === 'sent') return { result: 'sent' as const, questionId: created.questionId }
+      if (wslOutcome.result === 'pasted') return { result: 'pasted' as const, questionId: created.questionId }
+      if (wslOutcome.result === 'refused') return { result: 'refused' as const, message: wslOutcome.message }
+      return { result: 'paste' as const, questionId: created.questionId, prompt }
+    }
+    // Auto-send only from a terminal-owning renderer to an idle Host Copilot CLI with no active reserved turn.
+    const canAutoSend = !liveTab.cli && isActiveOwner()
+    if (canAutoSend && !hasActiveReservedTurn(tabId)) {
+      const decision = sendSessionTask(tabId, prompt, false, {
+        beforePaste: () => !hasActiveReservedTurn(tabId) && projectTools().hasGitNotesBridge(tabId),
+        beforeEnter: () => {
+          if (hasActiveReservedTurn(tabId) || !projectTools().hasGitNotesBridge(tabId)) return false
+          void gitDiffNotes().markQuestionSubmitted(pid, created.repoFolder, filePath, staged, noteId, created.questionId)
+          return true
+        },
+        aborted: () => {
+          void rollback()
+        },
+      })
+      if (decision.result === 'sent') return { result: 'sent' as const, questionId: created.questionId }
+      if (decision.result === 'refused') {
+        await rollback()
+        return { result: 'refused' as const, message: decision.message }
+      }
+    }
+    return { result: 'paste' as const, questionId: created.questionId, prompt }
+  })
+}
+registerGitNoteIpc()
+
+function registerTerminalIpc(): void {
+  ipcMain.handle('desktop:resize-tab', (event, tabId: unknown, cols: unknown, rows: unknown) => {
+    assertTrustedIpcSender(event)
+    if (
+      !isSessionTabId(tabId)
+      || typeof cols !== 'number'
+      || typeof rows !== 'number'
+      || !Number.isFinite(cols)
+      || !Number.isFinite(rows)
+      || cols < 1 || rows < 1 || cols > 1_000 || rows > 1_000
+    ) {
+      throw new Error('Invalid pty resize request')
+    }
+    if (!ownsSessionTerminal(event, tabId) || !tabsState.tabs.some((tab) => tab.id === tabId)) return
+    const size = { cols: Math.max(1, Math.round(cols)), rows: Math.max(1, Math.round(rows)) }
+    // Kept even when the tab has no process yet: a dormant tab's pane measures itself before its process starts.
+    terminalSizes.set(tabId, size)
+    managedTabs.get(tabId)?.session.resize(size.cols, size.rows)
+  })
+  ipcMain.handle('desktop:get-tab-backlog', (event, tabId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string') throw new Error('Invalid session tab')
+    if (multipleDocuments && !ownsSessionTerminal(event, tabId)) throw new Error('This terminal belongs to another window')
+    return managedTabs.get(tabId)?.session.recentOutputText ?? ''
+  })
+  // One small answer per poll: the page used to fetch the whole application state and the session's whole output for it.
+  ipcMain.handle('desktop:fan-out-readiness', (event, tabId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (!isSessionTabId(tabId)) throw new Error('Invalid session tab')
+    const managed = managedTabs.get(tabId)
+    return fanOutReadiness(managed ? { poppedOut: sessionWindows.has(tabId) && !multipleDocuments, recentOutput: managed.session.recentOutputText } : null)
+  })
+  // The launcher has no terminal pane in Multiple mode. Only a just-created fan-out process can
+  // receive this one unsent paste, and only while the prompt is ready and its document is open.
+  ipcMain.handle('desktop:fan-out-paste', (event, tabId: unknown, prompt: unknown) => {
+    assertMainWindowSender(event)
+    if (!multipleDocuments || !isSessionTabId(tabId) || typeof prompt !== 'string' || !sessionWindows.has(tabId)) return false
+    const session = managedTabs.get(tabId)?.session
+    if (!session || !pendingFanOutPastes.delete(session) || !session.acceptsInput || !session.bracketedPaste
+      || heldInput.has(tabId) || sessionDialogMayBeOpen(tabId)
+      || fanOutReadiness({ poppedOut: false, recentOutput: session.recentOutputText }) !== 'ready') return false
+    writePromptPaste(tabId, session, taskPasteSequence(prompt))
+    return true
+  })
+  ipcMain.handle('desktop:get-tab-snapshot', (event, tabId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (!isSessionTabId(tabId)) throw new Error('Invalid session tab')
+    if (multipleDocuments && !ownsSessionTerminal(event, tabId)) throw new Error('This terminal belongs to another window')
+    return { data: managedTabs.get(tabId)?.session.recentOutputText ?? '', sequence: sessionOutputSequences.get(tabId) ?? 0 }
+  })
+  ipcMain.handle('desktop:open-settings', (event) => {
+    assertTrustedIpcSender(event, true)
+    return showSettingsWindow()
+  })
+  ipcMain.handle('desktop:show-session-log', (event, tabId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (!isSessionTabId(tabId) || !tabsState.tabs.some((tab) => tab.id === tabId)) throw new Error('Invalid session tab')
+    return showSessionLog(tabId)
+  })
+  ipcMain.handle('desktop:copy-diagnostics', (event) => {
+    assertTrustedIpcSender(event)
+    copyDiagnosticsToClipboard()
+  })
+  ipcMain.handle('desktop:read-clipboard-text', (event) => {
+    assertTrustedIpcSender(event)
+    return clipboard.readText()
+  })
+  ipcMain.handle('desktop:copy-text', (event, text: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof text !== 'string') throw new Error('Invalid clipboard text')
+    // Keep an accidentally huge terminal selection from blocking Electron's
+    // main process while still allowing comfortably large command output.
+    if (text.length > 1_000_000) throw new Error('Clipboard text is too large')
+    clipboard.writeText(text)
+  })
+  ipcMain.handle('desktop:show-terminal-context-menu', (event, text: unknown) => {
+    assertTrustedIpcSender(event)
+    if (typeof text !== 'string' || text.length === 0) throw new Error('Invalid clipboard text')
+    if (text.length > 1_000_000) throw new Error('Clipboard text is too large')
+    const owner = BrowserWindow.fromWebContents(event.sender)
+    Menu.buildFromTemplate([
+      { label: 'Copy', click: () => clipboard.writeText(text) },
+    ]).popup(owner ? { window: owner } : {})
+  })
+  ipcMain.handle('desktop:terminal-pr-preview', async (event, tabId: unknown, id: unknown, url: unknown, processId: unknown): Promise<TerminalPullPreview> => {
+    assertTrustedIpcSender(event)
+    const target = parseTerminalPullUrl(url)
+    if (!isSessionTabId(tabId) || typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id) || !target) return { kind: 'unavailable' }
+    const context = terminalPullContext(event, tabId)
+    if (!context || context.tab.processId !== processId) return { kind: 'cancelled' }
+    terminalPullRequests.get(tabId)?.controller.abort()
+    const controller = new AbortController()
+    const current = () => !controller.signal.aborted && terminalPullContext(event, tabId)?.identity === context.identity
+    const entry = { id, sender: event.sender, controller, current }
+    terminalPullRequests.set(tabId, entry)
+    const destroyed = () => controller.abort()
+    event.sender.once('destroyed', destroyed)
+    try {
+      const authorized = await authorizeTerminalPullPreview(target, current,
+        () => terminalPullRepository(context.folder, context.tab.launchWorktreePath, controller.signal, meetingGitRunner), async repository => {
+        const owner = BrowserWindow.fromWebContents(event.sender)
+        if (!owner) return false
+        const consent = await dialog.showMessageBox(owner, {
+          type: 'question', title: 'Preview GitHub PR', message: `Read ${target.owner}/${target.repository} with your signed-in GitHub account?`,
+          detail: `Workspace repository: ${repository ?? 'Unknown'}\n${target.url}`,
+          buttons: ['Cancel', 'Preview'], defaultId: 0, cancelId: 0, signal: controller.signal,
+        })
+        return consent.response === 1
+      })
+      if (!authorized) return { kind: 'cancelled' }
+      return await readTerminalPullPreview(target, app.getPath('userData'), controller.signal, current)
+    } catch {
+      return { kind: current() ? 'unavailable' : 'cancelled' }
+    } finally {
+      event.sender.removeListener('destroyed', destroyed)
+      if (terminalPullRequests.get(tabId) === entry) terminalPullRequests.delete(tabId)
+    }
+  })
+  ipcMain.handle('desktop:cancel-terminal-pr-preview', (event, tabId: unknown, id: unknown) => {
+    assertTrustedIpcSender(event)
+    if (!isSessionTabId(tabId)) return
+    const request = terminalPullRequests.get(tabId)
+    if (request?.sender === event.sender && request.id === id) request.controller.abort()
+  })
+  ipcMain.handle('desktop:retry-resolution', (event) => {
+    assertTrustedIpcSender(event)
+    return retryResolution()
+  })
+  ipcMain.handle('desktop:install-copilot', async (event) => {
+    assertTrustedIpcSender(event)
+    await maintainCopilotCli('install')
+    return snapshot()
+  })
+  ipcMain.handle('desktop:connect-remote-session', (event, sessionId: unknown, workspace: unknown) => {
+    assertTrustedIpcSender(event)
+    if (!isRemoteSessionId(sessionId)) throw new Error('Enter a valid remote session or task ID')
+    const profile = activeWorkspaceProfile(desktopConfig)
+    if (!profile || workspace !== workspaceIdentity(profile)) throw new Error('The selected workspace changed. Reopen Connect to remote.')
+    if (profile.wsl) assertMainWindowSender(event)
+    return createSessionTab(profile, 'new', null, [], sessionId)
+  })
+  ipcMain.handle('desktop:open-external-url', async (event, url: unknown) => {
+    assertTrustedIpcSender(event)
+    await openWorkflowUrl(url)
+  })
+}
+registerTerminalIpc()
+
+function registerFileIpc(): void {
+  ipcMain.handle('desktop:reveal-path', async (event, tabId: unknown, candidate: unknown): Promise<RevealPathResult> => {
+    assertTrustedIpcSender(event)
+    if (typeof tabId !== 'string' || typeof candidate !== 'string' || candidate.length === 0 || candidate.length > 4_096) {
+      throw new Error('Invalid file path')
+    }
+    if (!isSessionTabId(tabId) || !isLocalFilesystemPath(candidate)) throw new Error('Only local file paths can be revealed')
+    const tab = tabsState.tabs.find((item) => item.id === tabId)
+    if (!tab) throw new Error('Invalid session tab')
+    const owningProfile = desktopConfig.profiles.find((profile) => profile.id === tab.workspaceProfileId)
+    if (!owningProfile) throw new Error('The session workspace is unavailable')
+    if (owningProfile.wsl) return { ok: false, reason: 'outside-workspace' }
+    const baseDirectory = owningProfile.path
+    const resolved = resolve(baseDirectory, candidate)
+    if (!desktopConfig.openFilesOutsideWorkspace && !isPathWithinRoot(baseDirectory, resolved)) return { ok: false, reason: 'outside-workspace' }
+    // A path-shaped token is not necessarily a real file (e.g. a diff header).
+    // Report ordinary misses as a result so the renderer can give quiet feedback.
+    if (!(await pathExists(resolved))) return { ok: false, reason: 'missing' }
+    shell.showItemInFolder(resolved)
+    return { ok: true }
+  })
 
 
 
-ipcMain.handle('desktop:workspace-folder-list', async (event, profileId: unknown, tabId: unknown, relative: unknown, refresh: unknown, expectedRoot: unknown) => {
-  const context = workspaceFolderContext(event, profileId, tabId)
-  if (expectedRoot !== undefined && expectedRoot !== context.root) throw new Error('The session changed. Refresh the folder.')
-  try {
-    const listing = context.profile.wsl
-      ? await (await wslFolderClient(context, refresh === true)).call({ op: 'list', path: relative })
-      : await listWorkspaceFolder(context.root, relative)
-    // Reselecting the active Files tab bumps the selection revision without starting another listing.
-    // Validate the current tab and checkout here. Only opening a file needs an uninterrupted selection.
-    return workspaceFolderContextCurrent(event, context) ? listing : null
-  } catch (error) {
-    if (workspaceFolderContextCurrent(event, context)) throw error
-    return null
-  }
-})
+  ipcMain.handle('desktop:workspace-folder-list', async (event, profileId: unknown, tabId: unknown, relative: unknown, refresh: unknown, expectedRoot: unknown) => {
+    const context = workspaceFolderContext(event, profileId, tabId)
+    if (expectedRoot !== undefined && expectedRoot !== context.root) throw new Error('The session changed. Refresh the folder.')
+    try {
+      const listing = context.profile.wsl
+        ? await (await wslFolderClient(context, refresh === true)).call({ op: 'list', path: relative })
+        : await listWorkspaceFolder(context.root, relative)
+      // Reselecting the active Files tab bumps the selection revision without starting another listing.
+      // Validate the current tab and checkout here. Only opening a file needs an uninterrupted selection.
+      return workspaceFolderContextCurrent(event, context) ? listing : null
+    } catch (error) {
+      if (workspaceFolderContextCurrent(event, context)) throw error
+      return null
+    }
+  })
 
-ipcMain.handle('desktop:workspace-folder-open', async (event, profileId: unknown, tabId: unknown, relative: unknown, expectedRoot: unknown): Promise<WorkspaceFolderOpenResult> => {
-  const context = workspaceFolderContext(event, profileId, tabId)
-  if (expectedRoot !== undefined && expectedRoot !== context.root) return { ok: false, reason: 'canceled' }
-  if (context.profile.wsl) {
-    const client = await wslFolderClient(context, true)
-    if (!workspaceFolderContextCurrent(event, context, true)) return { ok: false, reason: 'canceled' }
-    const file = await client.call({ op: 'open', path: relative })
+  ipcMain.handle('desktop:workspace-folder-open', async (event, profileId: unknown, tabId: unknown, relative: unknown, expectedRoot: unknown): Promise<WorkspaceFolderOpenResult> => {
+    const context = workspaceFolderContext(event, profileId, tabId)
+    if (expectedRoot !== undefined && expectedRoot !== context.root) return { ok: false, reason: 'canceled' }
+    if (context.profile.wsl) {
+      const client = await wslFolderClient(context, true)
+      if (!workspaceFolderContextCurrent(event, context, true)) return { ok: false, reason: 'canceled' }
+      const file = await client.call({ op: 'open', path: relative })
+      if (!workspaceFolderContextCurrent(event, context, true)) return { ok: false, reason: 'canceled' }
+      if (!file.ok) return file
+      return showFileInPanel(context.profileId, { root: context.root, path: file.path }, { ...(multipleDocuments && context.owner ? { ownerId: context.owner } : {}), dock: true, originFolderId: context.tabId })
+    }
+    const file = await workspaceFolderEntry(context.root, relative, 'file')
     if (!workspaceFolderContextCurrent(event, context, true)) return { ok: false, reason: 'canceled' }
     if (!file.ok) return file
-    return showFileInPanel(context.profileId, { root: context.root, path: file.path }, { ...(multipleDocuments && context.owner ? { ownerId: context.owner } : {}), dock: true, originFolderId: context.tabId })
-  }
-  const file = await workspaceFolderEntry(context.root, relative, 'file')
-  if (!workspaceFolderContextCurrent(event, context, true)) return { ok: false, reason: 'canceled' }
-  if (!file.ok) return file
-  const location = { root: hostPath.resolve(context.root), path: file.canonical }
-  const equivalent = await equivalentFileLocations(context.root, location, file.realRoot)
-  if (!workspaceFolderContextCurrent(event, context, true)) return { ok: false, reason: 'canceled' }
-  const opened = showFileInPanel(context.profileId, location, { ...(multipleDocuments && context.owner ? { ownerId: context.owner } : {}), dock: true, equivalent, originFolderId: context.tabId })
-  return opened.ok ? { ok: true } : opened
-})
+    const location = { root: hostPath.resolve(context.root), path: file.canonical }
+    const equivalent = await equivalentFileLocations(context.root, location, file.realRoot)
+    if (!workspaceFolderContextCurrent(event, context, true)) return { ok: false, reason: 'canceled' }
+    const opened = showFileInPanel(context.profileId, location, { ...(multipleDocuments && context.owner ? { ownerId: context.owner } : {}), dock: true, equivalent, originFolderId: context.tabId })
+    return opened.ok ? { ok: true } : opened
+  })
 
-/**
- * Open a clicked path in a File tab. `source` says where the click was: a session terminal (relative paths start at the
- * session's folder), a File tab (a link in a Markdown file, relative to that file) or a Git panel repository folder.
- * Folders, and clicks in a session's own window, are shown in the file manager as before.
- */
-ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: unknown, location: unknown): Promise<OpenFileResult> => {
-  assertTrustedIpcSender(event)
-  const from = source as { tabId?: unknown; profileId?: unknown; fileTabId?: unknown; folder?: unknown } | null
-  if (!from || typeof from !== 'object' || typeof candidate !== 'string' || candidate.length === 0 || candidate.length > 4_096 || !isLocalFilesystemPath(candidate)) throw new Error('Invalid file path')
-  let profile: WorkspaceProfile | undefined
-  let base: string
-  let roots: string[]
-  if (from.tabId !== undefined) {
-    if (!isSessionTabId(from.tabId)) throw new Error('Invalid session tab')
-    const tab = tabsState.tabs.find(item => item.id === from.tabId)
-    if (!tab || (multipleDocuments && !ownsSessionTerminal(event, tab.id))) throw new Error('Invalid session tab')
-    profile = desktopConfig.profiles.find(item => item.id === tab.workspaceProfileId)
-    if (!profile) throw new Error('The session workspace is unavailable')
-    if (profile.wsl) {
-      if (tab.remote) return { ok: false, reason: 'outside-workspace' }
-      if (!ownsSessionTerminal(event, tab.id)) throw new Error('Invalid session window.')
-      // Relative paths start where the session runs.
-      return openWslFile(event, profile, tab.wslWorktree?.path ?? profile.wsl.root, candidate, location, [tab.wslWorktree?.path], tab.id)
-    }
-    roots = await fileRoots(profile, [tab.worktree?.path, tab.launchWorktreePath, tab.remote ? null : tab.sessionCwd])
-    // Relative paths start where the session runs, when that is a folder a File tab may read.
-    const cwd = tab.remote ? null : tab.sessionCwd ?? tab.worktree?.path ?? tab.launchWorktreePath
-    base = cwd && hostPath.isAbsolute(cwd) && roots.some(root => isSameOrInside(cwd, root)) ? cwd : roots[0]!
-  } else {
-    // A link in a File tab's or Git tab's own window opens in its workspace's panel, as from the main window.
-    const windowed = toolWindows.forSender(event.sender)
-    if (typeof from.fileTabId === 'string') assertFileTabSender(event, from.profileId, from.fileTabId)
-    if ((event.sender !== mainWindow?.webContents && documentActor(event.sender)?.profileId !== from.profileId && !(windowed && windowed.profileId === from.profileId && (typeof from.fileTabId !== 'string' || from.fileTabId === windowed.tabId)))
-      || typeof from.profileId !== 'string') throw new Error('Invalid file request')
-    profile = desktopConfig.profiles.find(item => item.id === from.profileId)
-    if (!profile) throw new Error('The workspace is unavailable')
-    if (typeof from.fileTabId === 'string') {
-      const opener = await trustedFile(profile.id, from.fileTabId, 'explicit')
-      if (opener.guest) return openWslFile(event, profile, posix.dirname(posix.join(opener.guest.root, opener.file.path)), candidate, location, [opener.guest.root])
-      if (profile.wsl) return { ok: false, reason: 'outside-workspace' }
-      if (!opener.trusted) return { ok: false, reason: 'outside-workspace' }
-      roots = await fileRoots(profile, [opener.file.root])
-      base = hostPath.dirname(hostPath.resolve(opener.file.root, opener.file.path))
-    } else if (profile.wsl && typeof from.folder === 'string') {
-      return openWslFile(event, profile, from.folder, candidate, location, wslSessionWorktrees(profile.id))
-    } else if (typeof from.folder === 'string' && hostPath.isAbsolute(from.folder)) {
-      roots = await fileRoots(profile, [from.folder])
-      base = from.folder
-    } else throw new Error('Invalid file request')
-  }
-  const target = hostPath.resolve(base, candidate)
-  let located = locateInRoots(roots, target) ?? (desktopConfig.openFilesOutsideWorkspace ? await outsideLocation(target, roots) : null)
-  if (!located) return { ok: false, reason: 'outside-workspace' }
-  // A path inside the workspace can lead out of it through a link. With the setting on, it is read where it really is.
-  if (located.path !== '' && desktopConfig.openFilesOutsideWorkspace && (await resolveInRoot(located.root, located.path)).ok === false) {
-    const outside = await outsideLocation(target, roots)
-    if (outside) located = outside
-  }
-  if (located.path === '') {
-    // The workspace folder or a worktree folder itself: a folder, so it is shown in the file manager.
-    if (!(await pathExists(located.root))) return { ok: false, reason: 'missing' }
-    shell.showItemInFolder(located.root)
-    return { ok: true, revealed: true }
-  }
-  const resolved = await resolveInRoot(located.root, located.path)
-  if (!resolved.ok) return { ok: false, reason: resolved.reason === 'outside' ? 'outside-workspace' : 'missing' }
-  const info = await Promise.race([stat(resolved.absolute).catch(() => null), new Promise<null>(done => { setTimeout(() => done(null), 3_000).unref() })])
-  if (!info) return { ok: false, reason: 'missing' }
-  const where = location as { line?: unknown; column?: unknown; reveal?: unknown } | null | undefined
-  const file = { root: located.root, path: resolved.canonical }
-  const equivalent = info.isFile() && where?.reveal !== true ? await equivalentFileLocations(localFolder(profile), file) : []
-  const fromToolWindow = from.tabId === undefined ? toolWindows.forSender(event.sender) : undefined
-  const ownerId = documentActor(event.sender)?.ownerId ?? (multipleDocuments && fromToolWindow ? projectTools().detachedTab(profile.id, fromToolWindow.tabId)?.ownerId : undefined)
-  if (!info.isFile() || where?.reveal === true || (!ownerId && !fromToolWindow && (event.sender !== mainWindow?.webContents || profile.id !== desktopConfig.activeProfileId))) {
-    shell.showItemInFolder(resolved.absolute)
-    return { ok: true, revealed: true }
-  }
-  if (fromToolWindow) {
-    // Opened in the workspace's panel: its workspace, and the session owning the tab the link was in, come forward first.
-    await activateToolProject(profile.id, projectTools().detachedTab(fromToolWindow.profileId, fromToolWindow.tabId)?.ownerId)
-  }
-  // The tab is kept under the file system's own spelling of the path, so another spelling finds the same tab.
-  const opened = showFileInPanel(profile.id, { ...file, ...filePosition(where) }, { equivalent, ...(ownerId ? { ownerId } : {}) })
-  if (!opened.ok) return opened
-  if (!ownerId && fromToolWindow && !opened.windowed && mainWindow && !mainWindow.isDestroyed()) {
-    if (mainWindow.isMinimized()) mainWindow.restore()
-    mainWindow.show(); mainWindow.focus()
-  }
-  return { ok: true }
-})
-
-ipcMain.handle('desktop:file-quote', async (event, profileId: string, fileId: string, quote: FileQuote): Promise<string> => {
-  assertTrustedIpcSender(event)
-  panelActor(event, profileId)
-  if (!mainWindow || typeof profileId !== 'string' || typeof fileId !== 'string' || typeof quote?.target?.id !== 'string'
-    || typeof quote.root !== 'string' || typeof quote.path !== 'string' || !quote.selection) throw new Error('Invalid file selection.')
-  const window = BrowserWindow.fromWebContents(event.sender) ?? mainWindow
-  if (requestingToolPrompts.has(window.id)) return 'A prompt confirmation is already open.'
-  const key = window.id
-  requestingToolPrompts.add(key)
-  try {
-    const before = quoteDestination(event, profileId, fileId, quote)
-    const recheck = () => {
-      const now = quoteDestination(event, profileId, fileId, quote)
-      if (now.session !== before.session || now.draft !== before.draft || now.revision !== before.revision || now.output !== before.output
-        || now.cwd !== before.cwd || now.project !== before.project || now.owner !== before.owner
-        || now.guest?.name !== before.guest?.name || now.relay !== before.relay || now.recipient !== before.recipient
-        || now.confirmRecipient !== before.confirmRecipient || now.selectionRevision !== before.selectionRevision || now.openRevision !== before.openRevision) {
-        throw new Error('The session or selection changed. Select the text again.')
+  /**
+   * Open a clicked path in a File tab. `source` says where the click was: a session terminal (relative paths start at the
+   * session's folder), a File tab (a link in a Markdown file, relative to that file) or a Git panel repository folder.
+   * Folders, and clicks in a session's own window, are shown in the file manager as before.
+   */
+  ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: unknown, location: unknown): Promise<OpenFileResult> => {
+    assertTrustedIpcSender(event)
+    const from = source as { tabId?: unknown; profileId?: unknown; fileTabId?: unknown; folder?: unknown } | null
+    if (!from || typeof from !== 'object' || typeof candidate !== 'string' || candidate.length === 0 || candidate.length > 4_096 || !isLocalFilesystemPath(candidate)) throw new Error('Invalid file path')
+    let profile: WorkspaceProfile | undefined
+    let base: string
+    let roots: string[]
+    if (from.tabId !== undefined) {
+      if (!isSessionTabId(from.tabId)) throw new Error('Invalid session tab')
+      const tab = tabsState.tabs.find(item => item.id === from.tabId)
+      if (!tab || (multipleDocuments && !ownsSessionTerminal(event, tab.id))) throw new Error('Invalid session tab')
+      profile = desktopConfig.profiles.find(item => item.id === tab.workspaceProfileId)
+      if (!profile) throw new Error('The session workspace is unavailable')
+      if (profile.wsl) {
+        if (tab.remote) return { ok: false, reason: 'outside-workspace' }
+        if (!ownsSessionTerminal(event, tab.id)) throw new Error('Invalid session window.')
+        // Relative paths start where the session runs.
+        return openWslFile(event, profile, tab.wslWorktree?.path ?? profile.wsl.root, candidate, location, [tab.wslWorktree?.path], tab.id)
       }
-      return now
+      roots = await fileRoots(profile, [tab.worktree?.path, tab.launchWorktreePath, tab.remote ? null : tab.sessionCwd])
+      // Relative paths start where the session runs, when that is a folder a File tab may read.
+      const cwd = tab.remote ? null : tab.sessionCwd ?? tab.worktree?.path ?? tab.launchWorktreePath
+      base = cwd && hostPath.isAbsolute(cwd) && roots.some(root => isSameOrInside(cwd, root)) ? cwd : roots[0]!
+    } else {
+      // A link in a File tab's or Git tab's own window opens in its workspace's panel, as from the main window.
+      const windowed = toolWindows.forSender(event.sender)
+      if (typeof from.fileTabId === 'string') assertFileTabSender(event, from.profileId, from.fileTabId)
+      if ((event.sender !== mainWindow?.webContents && documentActor(event.sender)?.profileId !== from.profileId && !(windowed && windowed.profileId === from.profileId && (typeof from.fileTabId !== 'string' || from.fileTabId === windowed.tabId)))
+        || typeof from.profileId !== 'string') throw new Error('Invalid file request')
+      profile = desktopConfig.profiles.find(item => item.id === from.profileId)
+      if (!profile) throw new Error('The workspace is unavailable')
+      if (typeof from.fileTabId === 'string') {
+        const opener = await trustedFile(profile.id, from.fileTabId, 'explicit')
+        if (opener.guest) return openWslFile(event, profile, posix.dirname(posix.join(opener.guest.root, opener.file.path)), candidate, location, [opener.guest.root])
+        if (profile.wsl) return { ok: false, reason: 'outside-workspace' }
+        if (!opener.trusted) return { ok: false, reason: 'outside-workspace' }
+        roots = await fileRoots(profile, [opener.file.root])
+        base = hostPath.dirname(hostPath.resolve(opener.file.root, opener.file.path))
+      } else if (profile.wsl && typeof from.folder === 'string') {
+        return openWslFile(event, profile, from.folder, candidate, location, wslSessionWorktrees(profile.id))
+      } else if (typeof from.folder === 'string' && hostPath.isAbsolute(from.folder)) {
+        roots = await fileRoots(profile, [from.folder])
+        base = from.folder
+      } else throw new Error('Invalid file request')
     }
-    const { response } = await dialog.showMessageBox(window, { type: 'question', title: 'Quote in prompt',
-      message: 'Is the idle CLI prompt visible in “' + before.title + '”?',
-      detail: (before.confirmRecipient || (before.guest && !quote.target.lastSessionId)
-        ? 'Confirm this is the intended conversation. Desktop cannot verify the current conversation.\n\n' : '')
-        + 'Check that no menu or approval is open. The selection will be added to the draft without sending it.',
-      buttons: ['Cancel', 'Quote in prompt'], defaultId: 0, cancelId: 0, noLink: true })
-    if (response !== 1) return ''
-    let text: string
-    if (before.guest) {
-      const verifyCheckout = async () => {
-        recheck()
-        const { guest } = await trustedFile(profileId, fileId, 'explicit')
-        recheck()
-        if (!guest || guest.root !== before.cwd || wslKey(guest) !== quote.root) throw new Error('The Linux checkout changed. Reopen the file.')
-      }
-      await verifyCheckout()
-      const source = await wsl.forSession(profileId, before.cwd).call({ op: 'quote-source', path: quote.path, revision: quote.revision })
-      if (source.path !== quote.path || typeof source.text !== 'string') throw new Error('The file changed. Select the text again.')
-      text = composeFileQuote(quote.path, source.text, quote)
-      await verifyCheckout()
-    } else text = await readFileQuote(before.project, before.cwd, quote)
-    const now = recheck()
-    if (before.guest) wslReviewIntents.get(now.session)?.invalidate()
-    writePromptPaste(now.id, now.session, taskPasteSequence((now.draft.empty ? '' : '\n\n') + text))
-    return 'Quote added. Review the draft before sending.'
-  } catch (error) {
-    return error instanceof Error && !('code' in error) ? error.message : 'Could not read the file. Select the text again.'
-  } finally { requestingToolPrompts.delete(key) }
-})
+    const target = hostPath.resolve(base, candidate)
+    let located = locateInRoots(roots, target) ?? (desktopConfig.openFilesOutsideWorkspace ? await outsideLocation(target, roots) : null)
+    if (!located) return { ok: false, reason: 'outside-workspace' }
+    // A path inside the workspace can lead out of it through a link. With the setting on, it is read where it really is.
+    if (located.path !== '' && desktopConfig.openFilesOutsideWorkspace && (await resolveInRoot(located.root, located.path)).ok === false) {
+      const outside = await outsideLocation(target, roots)
+      if (outside) located = outside
+    }
+    if (located.path === '') {
+      // The workspace folder or a worktree folder itself: a folder, so it is shown in the file manager.
+      if (!(await pathExists(located.root))) return { ok: false, reason: 'missing' }
+      shell.showItemInFolder(located.root)
+      return { ok: true, revealed: true }
+    }
+    const resolved = await resolveInRoot(located.root, located.path)
+    if (!resolved.ok) return { ok: false, reason: resolved.reason === 'outside' ? 'outside-workspace' : 'missing' }
+    const info = await Promise.race([stat(resolved.absolute).catch(() => null), new Promise<null>(done => { setTimeout(() => done(null), 3_000).unref() })])
+    if (!info) return { ok: false, reason: 'missing' }
+    const where = location as { line?: unknown; column?: unknown; reveal?: unknown } | null | undefined
+    const file = { root: located.root, path: resolved.canonical }
+    const equivalent = info.isFile() && where?.reveal !== true ? await equivalentFileLocations(localFolder(profile), file) : []
+    const fromToolWindow = from.tabId === undefined ? toolWindows.forSender(event.sender) : undefined
+    const ownerId = documentActor(event.sender)?.ownerId ?? (multipleDocuments && fromToolWindow ? projectTools().detachedTab(profile.id, fromToolWindow.tabId)?.ownerId : undefined)
+    if (!info.isFile() || where?.reveal === true || (!ownerId && !fromToolWindow && (event.sender !== mainWindow?.webContents || profile.id !== desktopConfig.activeProfileId))) {
+      shell.showItemInFolder(resolved.absolute)
+      return { ok: true, revealed: true }
+    }
+    if (fromToolWindow) {
+      // Opened in the workspace's panel: its workspace, and the session owning the tab the link was in, come forward first.
+      await activateToolProject(profile.id, projectTools().detachedTab(fromToolWindow.profileId, fromToolWindow.tabId)?.ownerId)
+    }
+    // The tab is kept under the file system's own spelling of the path, so another spelling finds the same tab.
+    const opened = showFileInPanel(profile.id, { ...file, ...filePosition(where) }, { equivalent, ...(ownerId ? { ownerId } : {}) })
+    if (!opened.ok) return opened
+    if (!ownerId && fromToolWindow && !opened.windowed && mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.show(); mainWindow.focus()
+    }
+    return { ok: true }
+  })
 
-ipcMain.handle('desktop:file-read', async (event, profileId: unknown, toolTabId: unknown, known: unknown, reload: unknown, poll: unknown): Promise<FileViewResult> => {
-  assertFileTabSender(event, profileId, toolTabId)
-  const background = poll === true && reload !== true
-  const { file, trusted, guest, workspace } = await trustedFile(profileId, toolTabId, reload === true ? 'explicit' : background ? 'poll' : 'passive')
-  const revision = typeof known === 'string' && known.length <= 64 ? known : null
-  // `guest.root` is the workspace's folder or a worktree Linux has just confirmed: the read is rooted in that folder.
-  if (guest && typeof profileId === 'string' && typeof toolTabId === 'string') {
-    const client = reload === true ? wsl.forSession(profileId, guest.root)
-      : background ? connectedFileClient(profileId, guest.root) : await wsl.passive(profileId, guest.root)
-    const raw = await client.call({ op: 'read', path: file.path, known: revision, ...(background ? { poll: true } : {}) })
-    const result = raw.status === 'email-bytes' ? await previewWslEmail(file.path, raw) : raw
+  ipcMain.handle('desktop:file-quote', async (event, profileId: string, fileId: string, quote: FileQuote): Promise<string> => {
+    assertTrustedIpcSender(event)
+    panelActor(event, profileId)
+    if (!mainWindow || typeof profileId !== 'string' || typeof fileId !== 'string' || typeof quote?.target?.id !== 'string'
+      || typeof quote.root !== 'string' || typeof quote.path !== 'string' || !quote.selection) throw new Error('Invalid file selection.')
+    const window = BrowserWindow.fromWebContents(event.sender) ?? mainWindow
+    if (requestingToolPrompts.has(window.id)) return 'A prompt confirmation is already open.'
+    const key = window.id
+    requestingToolPrompts.add(key)
+    try {
+      const before = quoteDestination(event, profileId, fileId, quote)
+      const recheck = () => {
+        const now = quoteDestination(event, profileId, fileId, quote)
+        if (now.session !== before.session || now.draft !== before.draft || now.revision !== before.revision || now.output !== before.output
+          || now.cwd !== before.cwd || now.project !== before.project || now.owner !== before.owner
+          || now.guest?.name !== before.guest?.name || now.relay !== before.relay || now.recipient !== before.recipient
+          || now.confirmRecipient !== before.confirmRecipient || now.selectionRevision !== before.selectionRevision || now.openRevision !== before.openRevision) {
+          throw new Error('The session or selection changed. Select the text again.')
+        }
+        return now
+      }
+      const { response } = await dialog.showMessageBox(window, { type: 'question', title: 'Quote in prompt',
+        message: 'Is the idle CLI prompt visible in “' + before.title + '”?',
+        detail: (before.confirmRecipient || (before.guest && !quote.target.lastSessionId)
+          ? 'Confirm this is the intended conversation. Desktop cannot verify the current conversation.\n\n' : '')
+          + 'Check that no menu or approval is open. The selection will be added to the draft without sending it.',
+        buttons: ['Cancel', 'Quote in prompt'], defaultId: 0, cancelId: 0, noLink: true })
+      if (response !== 1) return ''
+      let text: string
+      if (before.guest) {
+        const verifyCheckout = async () => {
+          recheck()
+          const { guest } = await trustedFile(profileId, fileId, 'explicit')
+          recheck()
+          if (!guest || guest.root !== before.cwd || wslKey(guest) !== quote.root) throw new Error('The Linux checkout changed. Reopen the file.')
+        }
+        await verifyCheckout()
+        const source = await wsl.forSession(profileId, before.cwd).call({ op: 'quote-source', path: quote.path, revision: quote.revision })
+        if (source.path !== quote.path || typeof source.text !== 'string') throw new Error('The file changed. Select the text again.')
+        text = composeFileQuote(quote.path, source.text, quote)
+        await verifyCheckout()
+      } else text = await readFileQuote(before.project, before.cwd, quote)
+      const now = recheck()
+      if (before.guest) wslReviewIntents.get(now.session)?.invalidate()
+      writePromptPaste(now.id, now.session, taskPasteSequence((now.draft.empty ? '' : '\n\n') + text))
+      return 'Quote added. Review the draft before sending.'
+    } catch (error) {
+      return error instanceof Error && !('code' in error) ? error.message : 'Could not read the file. Select the text again.'
+    } finally { requestingToolPrompts.delete(key) }
+  })
+
+  ipcMain.handle('desktop:file-read', async (event, profileId: unknown, toolTabId: unknown, known: unknown, reload: unknown, poll: unknown): Promise<FileViewResult> => {
     assertFileTabSender(event, profileId, toolTabId)
-    const current = projectTools().fileTab(profileId, toolTabId)
-    if (current.root !== file.root || current.path !== file.path) return { status: 'root-missing' }
-    // Use only the existing read and local name checks for the button. No share or distribution probes.
-    const supported = process.platform === 'win32' && !!wslCopyPath(guest, file.path)
-    if (result.status === 'ok') {
-      result.copyable = supported && validCopySize(result.size)
-      const kind = result.kind === 'other' && result.reason === 'too-large' ? result.viewer : result.kind
-      result.openable = result.openable && supported && wslOpenable(guest, file.path, result.size, kind)
-      if (!supported) result.windowsPathError = 'Windows needs compatible names and a path of up to 259 characters. Use Copy path to work in Linux.'
+    const background = poll === true && reload !== true
+    const { file, trusted, guest, workspace } = await trustedFile(profileId, toolTabId, reload === true ? 'explicit' : background ? 'poll' : 'passive')
+    const revision = typeof known === 'string' && known.length <= 64 ? known : null
+    // `guest.root` is the workspace's folder or a worktree Linux has just confirmed: the read is rooted in that folder.
+    if (guest && typeof profileId === 'string' && typeof toolTabId === 'string') {
+      const client = reload === true ? wsl.forSession(profileId, guest.root)
+        : background ? connectedFileClient(profileId, guest.root) : await wsl.passive(profileId, guest.root)
+      const raw = await client.call({ op: 'read', path: file.path, known: revision, ...(background ? { poll: true } : {}) })
+      const result = raw.status === 'email-bytes' ? await previewWslEmail(file.path, raw) : raw
+      assertFileTabSender(event, profileId, toolTabId)
+      const current = projectTools().fileTab(profileId, toolTabId)
+      if (current.root !== file.root || current.path !== file.path) return { status: 'root-missing' }
+      // Use only the existing read and local name checks for the button. No share or distribution probes.
+      const supported = process.platform === 'win32' && !!wslCopyPath(guest, file.path)
+      if (result.status === 'ok') {
+        result.copyable = supported && validCopySize(result.size)
+        const kind = result.kind === 'other' && result.reason === 'too-large' ? result.viewer : result.kind
+        result.openable = result.openable && supported && wslOpenable(guest, file.path, result.size, kind)
+        if (!supported) result.windowsPathError = 'Windows needs compatible names and a path of up to 259 characters. Use Copy path to work in Linux.'
+      }
+      if (result.status === 'unchanged') {
+        if (supported) delete result.copyable // The displayed revision already includes size.
+        else result.copyable = false
+      }
+      return result
     }
-    if (result.status === 'unchanged') {
-      if (supported) delete result.copyable // The displayed revision already includes size.
-      else result.copyable = false
+    if (!trusted) return { status: 'root-missing' }
+    const result = await readFileView(file.root, file.path, revision)
+    // Workspace membership can change independently of the file. Keep the viewer's cached bytes and zoom.
+    if (result.status === 'ok' || result.status === 'unchanged') {
+      result.copyable = Boolean(workspace && (await workspaceFolderEntry(file.root, file.path, 'file')).ok)
     }
     return result
-  }
-  if (!trusted) return { status: 'root-missing' }
-  const result = await readFileView(file.root, file.path, revision)
-  // Workspace membership can change independently of the file. Keep the viewer's cached bytes and zoom.
-  if (result.status === 'ok' || result.status === 'unchanged') {
-    result.copyable = Boolean(workspace && (await workspaceFolderEntry(file.root, file.path, 'file')).ok)
-  }
-  return result
-})
+  })
+}
+registerFileIpc()
+
 let openingEmailAttachment = false
-ipcMain.handle('desktop:file-open-email-attachment', async (event, profileId: unknown, toolTabId: unknown, digest: unknown, index: unknown): Promise<void> => {
-  assertFileTabSender(event, profileId, toolTabId)
-  if (typeof profileId !== 'string' || typeof toolTabId !== 'string' || typeof digest !== 'string' || typeof index !== 'number') throw new Error('Invalid attachment request')
-  if (openingEmailAttachment) throw new Error('An email attachment is already opening')
-  openingEmailAttachment = true
-  try {
-    const wslFile = projectTools().fileTab(profileId, toolTabId).root.startsWith('wsl:')
-    const assertCurrent = wslFile ? bindFileSelection(event, profileId, toolTabId) : undefined
-    const { file, trusted, guest } = await trustedFile(profileId, toolTabId, 'explicit')
-    if (!trusted && !guest) throw new Error('The email is no longer available')
-    let revision: string | undefined
-    const readAttachment = async () => {
-      if (!guest) return readEmailAttachment(file.root, file.path, digest, index)
-      assertCurrent?.()
-      const raw = await wsl.forSession(profileId, guest.root).call({ op: 'read', path: file.path, known: null })
-      if (raw.status !== 'email-bytes') return null
-      revision = raw.revision
-      return emailAttachmentFromBytes(file.path, checkedWslEmail(file.path, raw), digest, index)
-    }
-    const attachment = await readAttachment()
-    if (!attachment) throw new Error('This attachment cannot be opened. Reload the email if it changed.')
-    assertCurrent?.()
-    await openStagedEmailAttachment(app.getPath('userData'), attachment, async path => {
-      const current = await trustedFile(profileId, toolTabId, 'explicit')
-      if (current.file.root !== file.root || current.file.path !== file.path) throw new Error('The email is no longer available')
-      if (guest) {
-        if (!current.guest || !revision || (await wsl.forSession(profileId, guest.root).call({
-          op: 'read', path: file.path, known: revision,
-        })).status !== 'unchanged') throw new Error('Reload the email and try again.')
+
+function registerFileAssetIpc(): void {
+  ipcMain.handle('desktop:file-open-email-attachment', async (event, profileId: unknown, toolTabId: unknown, digest: unknown, index: unknown): Promise<void> => {
+    assertFileTabSender(event, profileId, toolTabId)
+    if (typeof profileId !== 'string' || typeof toolTabId !== 'string' || typeof digest !== 'string' || typeof index !== 'number') throw new Error('Invalid attachment request')
+    if (openingEmailAttachment) throw new Error('An email attachment is already opening')
+    openingEmailAttachment = true
+    try {
+      const wslFile = projectTools().fileTab(profileId, toolTabId).root.startsWith('wsl:')
+      const assertCurrent = wslFile ? bindFileSelection(event, profileId, toolTabId) : undefined
+      const { file, trusted, guest } = await trustedFile(profileId, toolTabId, 'explicit')
+      if (!trusted && !guest) throw new Error('The email is no longer available')
+      let revision: string | undefined
+      const readAttachment = async () => {
+        if (!guest) return readEmailAttachment(file.root, file.path, digest, index)
         assertCurrent?.()
-      } else if (!current.trusted) throw new Error('The email is no longer available')
-      assertFileTabSender(event, profileId, toolTabId)
-      return shell.openPath(path)
-    })
-  } finally { openingEmailAttachment = false }
-})
-ipcMain.handle('desktop:file-asset', async (event, profileId: unknown, toolTabId: unknown, href: unknown): Promise<string | null> => {
-  assertFileTabSender(event, profileId, toolTabId)
-  if (typeof profileId !== 'string' || typeof toolTabId !== 'string' || typeof href !== 'string' || !href || href.length > 2048) return null
-  const source = await trustedFile(profileId, toolTabId, 'poll').catch(() => null)
-  if (!source) return null
-  const { file, trusted, guest } = source
-  if (!guest) return trusted ? readFileAsset(file.root, file.path, href) : null
-  const data = await wsl.existingSession(profileId, guest.root)?.call({ op: 'file-asset', path: file.path, href })
-  assertFileTabSender(event, profileId, toolTabId)
-  const current = projectTools().fileTab(profileId, toolTabId)
-  return current.root === file.root && current.path === file.path && typeof data === 'string'
-    && /^data:image\/(?:png|jpeg|gif|webp|bmp|x-icon|avif);base64,[A-Za-z0-9+/]+=*$/.test(data) ? data : null
-})
-ipcMain.handle('desktop:viewer-asset', async (event, kind: unknown, filename: unknown): Promise<Uint8Array> => {
-  // PDF resources, for a File tab in the main window or in its own window.
-  assertTrustedIpcSender(event)
-  if (toolWindows.forSender(event.sender)?.kind !== 'file') panelActor(event)
-  return readViewerAsset(rendererPath('pdf'), kind, filename)
-})
-ipcMain.handle('desktop:file-watch', async (event, profileId: unknown, toolTabId: unknown, on: unknown): Promise<void> => {
-  assertTrustedIpcSender(event)
-  if (event.sender !== mainWindow?.webContents && !documentActor(event.sender) && !toolWindows.forSender(event.sender)) throw new Error('File tabs belong to the window that shows them')
-  if (typeof profileId !== 'string' || typeof toolTabId !== 'string') throw new Error('Invalid file tab')
-  // Stopping never fails: the panel stops watching as it goes away, which can be after its tab closed. Main ignores a
-  // start or stop from a window that no longer shows the tab, and checks again once the file is resolved.
-  if (on !== true) { projectTools().watchFile(profileId, toolTabId, null, event.sender.id); return }
-  const { file, trusted } = await trustedFile(profileId, toolTabId)
-  projectTools().watchFile(profileId, toolTabId, trusted ? hostPath.resolve(file.root, file.path) : null, event.sender.id)
-})
+        const raw = await wsl.forSession(profileId, guest.root).call({ op: 'read', path: file.path, known: null })
+        if (raw.status !== 'email-bytes') return null
+        revision = raw.revision
+        return emailAttachmentFromBytes(file.path, checkedWslEmail(file.path, raw), digest, index)
+      }
+      const attachment = await readAttachment()
+      if (!attachment) throw new Error('This attachment cannot be opened. Reload the email if it changed.')
+      assertCurrent?.()
+      await openStagedEmailAttachment(app.getPath('userData'), attachment, async path => {
+        const current = await trustedFile(profileId, toolTabId, 'explicit')
+        if (current.file.root !== file.root || current.file.path !== file.path) throw new Error('The email is no longer available')
+        if (guest) {
+          if (!current.guest || !revision || (await wsl.forSession(profileId, guest.root).call({
+            op: 'read', path: file.path, known: revision,
+          })).status !== 'unchanged') throw new Error('Reload the email and try again.')
+          assertCurrent?.()
+        } else if (!current.trusted) throw new Error('The email is no longer available')
+        assertFileTabSender(event, profileId, toolTabId)
+        return shell.openPath(path)
+      })
+    } finally { openingEmailAttachment = false }
+  })
+  ipcMain.handle('desktop:file-asset', async (event, profileId: unknown, toolTabId: unknown, href: unknown): Promise<string | null> => {
+    assertFileTabSender(event, profileId, toolTabId)
+    if (typeof profileId !== 'string' || typeof toolTabId !== 'string' || typeof href !== 'string' || !href || href.length > 2048) return null
+    const source = await trustedFile(profileId, toolTabId, 'poll').catch(() => null)
+    if (!source) return null
+    const { file, trusted, guest } = source
+    if (!guest) return trusted ? readFileAsset(file.root, file.path, href) : null
+    const data = await wsl.existingSession(profileId, guest.root)?.call({ op: 'file-asset', path: file.path, href })
+    assertFileTabSender(event, profileId, toolTabId)
+    const current = projectTools().fileTab(profileId, toolTabId)
+    return current.root === file.root && current.path === file.path && typeof data === 'string'
+      && /^data:image\/(?:png|jpeg|gif|webp|bmp|x-icon|avif);base64,[A-Za-z0-9+/]+=*$/.test(data) ? data : null
+  })
+  ipcMain.handle('desktop:viewer-asset', async (event, kind: unknown, filename: unknown): Promise<Uint8Array> => {
+    // PDF resources, for a File tab in the main window or in its own window.
+    assertTrustedIpcSender(event)
+    if (toolWindows.forSender(event.sender)?.kind !== 'file') panelActor(event)
+    return readViewerAsset(rendererPath('pdf'), kind, filename)
+  })
+  ipcMain.handle('desktop:file-watch', async (event, profileId: unknown, toolTabId: unknown, on: unknown): Promise<void> => {
+    assertTrustedIpcSender(event)
+    if (event.sender !== mainWindow?.webContents && !documentActor(event.sender) && !toolWindows.forSender(event.sender)) throw new Error('File tabs belong to the window that shows them')
+    if (typeof profileId !== 'string' || typeof toolTabId !== 'string') throw new Error('Invalid file tab')
+    // Stopping never fails: the panel stops watching as it goes away, which can be after its tab closed. Main ignores a
+    // start or stop from a window that no longer shows the tab, and checks again once the file is resolved.
+    if (on !== true) { projectTools().watchFile(profileId, toolTabId, null, event.sender.id); return }
+    const { file, trusted } = await trustedFile(profileId, toolTabId)
+    projectTools().watchFile(profileId, toolTabId, trusted ? hostPath.resolve(file.root, file.path) : null, event.sender.id)
+  })
+}
+registerFileAssetIpc()
 
 // The clipboard is shared by all File windows. A later copy supersedes an older one still checking the disk.
 let fileCopyRequest = 0
 let fileViewerRequest = 0
-ipcMain.handle('desktop:file-command', async (event, profileId: unknown, toolTabId: unknown, command: unknown, revision: unknown): Promise<void> => {
-  assertFileTabSender(event, profileId, toolTabId)
-  const request = command === 'copy-file' || command === 'copy-path' ? ++fileCopyRequest : null
-  const assertLatest = () => {
-    if (request !== fileCopyRequest) throw new Error('A newer copy replaced this request.')
-  }
-  const windowsView = (command === 'open' || command === 'reveal') && typeof profileId === 'string' && typeof toolTabId === 'string'
-    && projectTools().fileTab(profileId, toolTabId).root.startsWith('wsl:')
-  if (command === 'copy-file' || windowsView) {
-    if (typeof profileId !== 'string' || typeof toolTabId !== 'string' || typeof revision !== 'string' || revision.length !== 64) throw new Error('Reload the file and try again.')
-    const viewer = windowsView ? ++fileViewerRequest : null
-    const selected = bindFileSelection(event, profileId, toolTabId)
-    const assertCurrent = () => {
-      if (viewer === null) assertLatest()
-      else if (viewer !== fileViewerRequest) throw new Error('A newer viewing request replaced this one.')
-      selected()
+
+function registerFileCommandIpc(): void {
+  ipcMain.handle('desktop:file-command', async (event, profileId: unknown, toolTabId: unknown, command: unknown, revision: unknown): Promise<void> => {
+    assertFileTabSender(event, profileId, toolTabId)
+    const request = command === 'copy-file' || command === 'copy-path' ? ++fileCopyRequest : null
+    const assertLatest = () => {
+      if (request !== fileCopyRequest) throw new Error('A newer copy replaced this request.')
     }
-    const { file, workspace, guest } = await trustedFile(profileId, toolTabId, 'explicit')
+    const windowsView = (command === 'open' || command === 'reveal') && typeof profileId === 'string' && typeof toolTabId === 'string'
+      && projectTools().fileTab(profileId, toolTabId).root.startsWith('wsl:')
+    if (command === 'copy-file' || windowsView) {
+      if (typeof profileId !== 'string' || typeof toolTabId !== 'string' || typeof revision !== 'string' || revision.length !== 64) throw new Error('Reload the file and try again.')
+      const viewer = windowsView ? ++fileViewerRequest : null
+      const selected = bindFileSelection(event, profileId, toolTabId)
+      const assertCurrent = () => {
+        if (viewer === null) assertLatest()
+        else if (viewer !== fileViewerRequest) throw new Error('A newer viewing request replaced this one.')
+        selected()
+      }
+      const { file, workspace, guest } = await trustedFile(profileId, toolTabId, 'explicit')
+      if (guest) {
+        const target = { ...guest }
+        if (!wslCopyPath(target, file.path)) throw new Error('Windows cannot use this path. Check the names and the 259-character limit, or use Copy path in Linux.')
+        const path = await verifiedWslPath(target, file.path, command, async () => {
+          assertCurrent()
+          const current = await trustedFile(profileId, toolTabId, 'explicit')
+          if (!current.guest || current.guest.name !== target.name || wslKey(current.guest) !== wslKey(target)
+            || current.file.path !== file.path) throw new Error('Select the WSL file again.')
+          assertCurrent()
+          const client = wsl.forSession(profileId, target.root)
+          return command === 'reveal'
+            ? client.call({ op: 'reveal-size', path: file.path, revision })
+            : client.call({ op: 'file-proof', path: file.path, revision, forOpen: command === 'open' })
+        }, checkDistribution, assertCurrent)
+        assertCurrent()
+        if (command === 'copy-file') return writeFileReference(path)
+        if (command === 'reveal') return shell.showItemInFolder(path)
+        const failure = await shell.openPath(path)
+        if (failure) throw new Error('Windows could not open this WSL file. Check the default app and share, or use Reveal in Explorer.')
+        return
+      }
+      if (windowsView) throw new Error('The WSL worktree is unavailable. Reopen the file.')
+      if (!workspace) throw new Error(file.root.startsWith('wsl:')
+        ? 'The WSL worktree is unavailable. Reopen the file.'
+        : 'Copy file is only available for local workspace files.')
+      return copyWorkspaceFile(file.root, file.path, revision, async () => {
+        assertCurrent()
+        const current = await trustedFile(profileId, toolTabId)
+        if (!current.workspace || current.file.root !== file.root || current.file.path !== file.path) throw new Error('Select the file again.')
+      }, assertCurrent)
+    }
+    const { file, trusted, guest } = await trustedFile(profileId, toolTabId, 'explicit')
     if (guest) {
-      const target = { ...guest }
-      if (!wslCopyPath(target, file.path)) throw new Error('Windows cannot use this path. Check the names and the 259-character limit, or use Copy path in Linux.')
-      const path = await verifiedWslPath(target, file.path, command, async () => {
-        assertCurrent()
-        const current = await trustedFile(profileId, toolTabId, 'explicit')
-        if (!current.guest || current.guest.name !== target.name || wslKey(current.guest) !== wslKey(target)
-          || current.file.path !== file.path) throw new Error('Select the WSL file again.')
-        assertCurrent()
-        const client = wsl.forSession(profileId, target.root)
-        return command === 'reveal'
-          ? client.call({ op: 'reveal-size', path: file.path, revision })
-          : client.call({ op: 'file-proof', path: file.path, revision, forOpen: command === 'open' })
-      }, checkDistribution, assertCurrent)
-      assertCurrent()
-      if (command === 'copy-file') return writeFileReference(path)
-      if (command === 'reveal') return shell.showItemInFolder(path)
-      const failure = await shell.openPath(path)
-      if (failure) throw new Error('Windows could not open this WSL file. Check the default app and share, or use Reveal in Explorer.')
+      if (command !== 'copy-path') throw new Error('Open this file from the Linux terminal.')
+      assertLatest()
+      await clipboard.writeText(posix.join(guest.root, file.path))
       return
     }
-    if (windowsView) throw new Error('The WSL worktree is unavailable. Reopen the file.')
-    if (!workspace) throw new Error(file.root.startsWith('wsl:')
-      ? 'The WSL worktree is unavailable. Reopen the file.'
-      : 'Copy file is only available for local workspace files.')
-    return copyWorkspaceFile(file.root, file.path, revision, async () => {
-      assertCurrent()
-      const current = await trustedFile(profileId, toolTabId)
-      if (!current.workspace || current.file.root !== file.root || current.file.path !== file.path) throw new Error('Select the file again.')
-    }, assertCurrent)
-  }
-  const { file, trusted, guest } = await trustedFile(profileId, toolTabId, 'explicit')
-  if (guest) {
-    if (command !== 'copy-path') throw new Error('Open this file from the Linux terminal.')
-    assertLatest()
-    await clipboard.writeText(posix.join(guest.root, file.path))
-    return
-  }
-  const resolved = trusted ? await resolveInRoot(file.root, file.path) : null
-  if (!resolved?.ok) throw new Error('The file is no longer available')
-  if (command === 'reveal') shell.showItemInFolder(resolved.absolute)
-  else if (command === 'copy-path') {
-    assertLatest()
-    await clipboard.writeText(resolved.absolute)
-  } else if (command === 'open') {
-    // Only files the panel can show are opened, and never programs or scripts; the panel offers Reveal in folder for the rest.
-    const openable = await fileOpenable(file.root, file.path)
-    if (!openable) throw new Error('This kind of file is not opened from here. Use Reveal in folder.')
-    const failure = await shell.openPath(openable)
-    if (failure) throw new Error(failure)
-  } else throw new Error('Unknown file command')
-})
+    const resolved = trusted ? await resolveInRoot(file.root, file.path) : null
+    if (!resolved?.ok) throw new Error('The file is no longer available')
+    if (command === 'reveal') shell.showItemInFolder(resolved.absolute)
+    else if (command === 'copy-path') {
+      assertLatest()
+      await clipboard.writeText(resolved.absolute)
+    } else if (command === 'open') {
+      // Only files the panel can show are opened, and never programs or scripts; the panel offers Reveal in folder for the rest.
+      const openable = await fileOpenable(file.root, file.path)
+      if (!openable) throw new Error('This kind of file is not opened from here. Use Reveal in folder.')
+      const failure = await shell.openPath(openable)
+      if (failure) throw new Error(failure)
+    } else throw new Error('Unknown file command')
+  })
+}
+registerFileCommandIpc()
 
 // --- IPC: settings window ----------------------------------------------
 const measureLocalStorage = createLocalStorageMeasure(() => app.getPath('userData'))
 let checkpointSettingsWrites = 0
 let localStorageRevision = 0
-ipcMain.handle('desktop-settings:measure-local-storage', async (event): Promise<LocalStorageResult> => {
-  assertTrustedSettingsSender(event)
-  if (!settingsWindow || settingsWindow.isDestroyed() || event.sender !== settingsWindow.webContents
-    || event.senderFrame !== settingsWindow.webContents.mainFrame) {
-    throw new Error('Local storage measurement requires the Settings window.')
-  }
-  if (checkpointSettingsWrites) return { status: 'checkpoint-update' }
-  const revision = localStorageRevision
-  const result = await measureLocalStorage(revision)
-  return revision === localStorageRevision ? result : { status: 'checkpoint-update' }
-})
-ipcMain.handle('desktop-settings:get', (event) => {
-  assertTrustedSettingsSender(event, true)
-  return settingsSnapshot()
-})
-ipcMain.handle('desktop-settings:model-catalog', (event, cli: unknown, reload: unknown, profileId?: unknown) => {
-  assertTrustedSettingsSender(event, true)
-  if (!isReviewerCli(cli) || typeof reload !== 'boolean') throw new Error('Invalid model catalog request')
-  if (profileId !== undefined) {
-    if ((cli!=='claude' && cli!=='codex') || typeof profileId!=='string'
-      || !desktopConfig.profiles.some(p=>p.id===profileId && p.wsl && !p.general)) throw new Error('Invalid Linux catalog request.')
-    return wsl.forProfile(profileId).call({op:'tier-catalog',cli})
-  }
-  return getModelCatalog(cli, reload)
-})
-ipcMain.handle('desktop-settings:update-preferences', async (event, preferences: unknown) => {
-  assertTrustedSettingsSender(event)
-  if (!preferences || typeof preferences !== 'object' || Array.isArray(preferences)) {
-    throw new Error('Invalid desktop preferences')
-  }
-  const values = preferences as Record<string, unknown>
-  if (typeof values.turnCheckpoints !== 'boolean') return updateDesktopPreferences(values)
-  // This spans the preference write and checkpoint deletion, even if Settings is reopened.
-  localStorageRevision++
-  checkpointSettingsWrites++
-  try {
-    return await updateDesktopPreferences(values)
-  } finally {
-    checkpointSettingsWrites--
-  }
-})
 
-ipcMain.handle('desktop-settings:clear-shared-browser-data', async (event) => {
-  assertTrustedSettingsSender(event)
-  const userData = app.getPath('userData')
-  const { partition } = browserProfilePaths(userData, SHARED_BROWSER_PROFILE_ID)
-  // Signs every session out of the shared profile; open pages stay where they are.
-  if (!projectToolService?.hasPartition(partition) && !await browserProfileHasPartition(userData, SHARED_BROWSER_PROFILE_ID)) return
-  let failed = false
-  await clearBrowserStorage(electronSession.fromPartition(partition), message => { failed = true; logBrowserError(message) })
-  if (failed) throw new Error('Some shared browser data could not be cleared. See the app log.')
-})
-ipcMain.handle('desktop-settings:clear-meeting-permissions', async (event) => {
-  assertTrustedSettingsSender(event)
-  await meetingGrants().clear()
-})
-ipcMain.handle('desktop-settings:clear-browser-history', async (event) => {
-  assertTrustedSettingsSender(event)
-  const history = sharedBrowserHistory()
-  history.clear()
-  await history.flush()
-})
-ipcMain.handle('desktop-settings:set-launch-at-login', (event, enabled: unknown) => {
-  assertTrustedSettingsSender(event)
-  if (typeof enabled !== 'boolean') throw new Error('Invalid launch-at-login preference')
-  setLaunchAtLogin(enabled)
-  return settingsSnapshot()
-})
-ipcMain.handle('desktop-settings:update-workspace-defaults', async (event, edit: DefaultsEdit) => {
-  assertTrustedSettingsSender(event)
-  let undo: (() => void) | undefined
-  await persistReviewerSettings(() => prepareDefaultsEdit(desktopConfig, edit).required, catalogs => {
-    undo = prepareDefaultsEdit(desktopConfig, edit).apply(catalogs)
-    syncWorkspaceState()
-  }, () => {
-    if (!undo) return
-    undo()
-    syncWorkspaceState()
-    broadcastState()
-  })
-  broadcastState()
-  return settingsSnapshot()
-})
-ipcMain.handle('desktop-settings:update-workspace-profile', async (
-  event,
-  profileId: unknown,
-  name: unknown,
-  permissionPreset: unknown,
-  defaultResumeMode: unknown,
-  launch: unknown,
-  otherCli: unknown,
-  reviewerEntries?: unknown,
-  reviewerOverride?: unknown,
-  changes?: unknown,
-  useDesktopDefaults?: unknown,
-  prVerificationMode?: unknown,
-) => {
-  assertTrustedSettingsSender(event)
-  if (
-    typeof profileId !== 'string'
-    || typeof name !== 'string'
-    || typeof permissionPreset !== 'string'
-    || typeof defaultResumeMode !== 'string'
-    || !launch
-    || typeof launch !== 'object'
-    || Array.isArray(launch)
-    || (otherCli !== undefined && (typeof otherCli !== 'object' || otherCli === null || Array.isArray(otherCli)))
-    || (reviewerEntries !== undefined && reviewerEntries !== null && !Array.isArray(reviewerEntries))
-    || (reviewerOverride !== undefined && typeof reviewerOverride !== 'boolean')
-  ) {
-    throw new Error('Invalid workspace profile')
-  }
-  await updateWorkspaceProfile(
-    profileId,
-    name,
-    permissionPreset as PermissionPreset,
-    defaultResumeMode as ResumeMode,
-    launch as SessionLaunchConfig,
-    otherCli,
-    reviewerEntries,
-    reviewerOverride,
-    changes,
-    useDesktopDefaults,
-    prVerificationMode,
-  )
-  return settingsSnapshot()
-})
-ipcMain.handle('desktop-settings:remove-workspace-profile', async (event, profileId: unknown) => {
-  assertTrustedSettingsSender(event)
-  if (typeof profileId !== 'string') throw new Error('Invalid workspace profile')
-  await removeWorkspace(profileId)
-  return settingsSnapshot()
-})
-ipcMain.handle('desktop-settings:update-provider', async (event, provider: unknown) => {
-  assertTrustedSettingsSender(event)
-  if (!provider || typeof provider !== 'object' || Array.isArray(provider)) {
-    throw new Error('Invalid Copilot provider configuration')
-  }
-  const value = provider as Record<string, unknown>
-  if (
-    !isCopilotProviderType(value.type)
-    || typeof value.baseUrl !== 'string'
-    || typeof value.model !== 'string'
-    || typeof value.offline !== 'boolean'
-  ) {
-    throw new Error('Invalid Copilot provider configuration')
-  }
-  const next: CopilotProviderConfig = {
-    type: value.type,
-    baseUrl: value.baseUrl.trim().slice(0, 2_048),
-    model: value.model.trim().slice(0, 200),
-    offline: value.offline,
-  }
-  validateProviderConfig(next)
-  // Changed when this save's turn in the write queue comes, and undone if it is not written,
-  // so a provider that failed to save neither takes effect nor reaches disk with a later write.
-  let previous: { provider: CopilotProviderConfig } | null = null
-  let providerChanged = false
-  await persistConfig(() => {
-    previous = { provider: desktopConfig.provider }
-    providerChanged = JSON.stringify(desktopConfig.provider) !== JSON.stringify(next)
-    desktopConfig.provider = next
-    if (providerChanged) invalidateCopilotModelCatalog()
-  }, () => {
-    if (!previous) return
-    desktopConfig.provider = previous.provider
-    // A catalog or usage refresh may have started for the provider that was not saved.
-    if (providerChanged) {
-      invalidateCopilotModelCatalog()
-      void cliQuotaService?.invalidateCopilotContext()
+function registerSettingsIpc(): void {
+  ipcMain.handle('desktop-settings:measure-local-storage', async (event): Promise<LocalStorageResult> => {
+    assertTrustedSettingsSender(event)
+    if (!settingsWindow || settingsWindow.isDestroyed() || event.sender !== settingsWindow.webContents
+      || event.senderFrame !== settingsWindow.webContents.mainFrame) {
+      throw new Error('Local storage measurement requires the Settings window.')
     }
+    if (checkpointSettingsWrites) return { status: 'checkpoint-update' }
+    const revision = localStorageRevision
+    const result = await measureLocalStorage(revision)
+    return revision === localStorageRevision ? result : { status: 'checkpoint-update' }
   })
-  if (providerChanged) void cliQuotaService?.invalidateCopilotContext()
-  return settingsSnapshot()
-})
-ipcMain.handle('desktop-settings:check-for-updates', async (event) => {
-  assertTrustedSettingsSender(event)
-  if (installInProgress) throw new Error('An update installation is already in progress')
-  await updateController?.check()
-  return settingsSnapshot()
-})
-ipcMain.handle('desktop-settings:download-update', async (event) => {
-  assertTrustedSettingsSender(event)
-  if (installInProgress) throw new Error('An update installation is already in progress')
-  await updateController?.download()
-  return settingsSnapshot()
-})
-
-
-ipcMain.handle('desktop-settings:install-update', async (event) => {
-  assertTrustedSettingsSender(event)
-  if (installInProgress) throw new Error('An update installation is already in progress')
-  if (quittingAllSessions || explicitQuitRequested) throw new Error('The app is shutting down')
-  if (!updateController?.snapshot.canInstall) throw new Error('No downloaded update is ready to install')
-  assertUpdateReady()
-  installInProgress = true
-  const slept: string[] = []
-  const disconnected: string[] = []
-  let closedTerminals = 0
-  preparingUpdate = true
-  updatePreparationFailed = false
-  let staged: string | null = null
-  refreshMenus()
-  try {
-    if (!await prepareUpdateSessions(slept, disconnected, () => { closedTerminals++ })) {
-      preparingUpdate = false
-      installInProgress = false
-      refreshMenus()
-      return
+  ipcMain.handle('desktop-settings:get', (event) => {
+    assertTrustedSettingsSender(event, true)
+    return settingsSnapshot()
+  })
+  ipcMain.handle('desktop-settings:model-catalog', (event, cli: unknown, reload: unknown, profileId?: unknown) => {
+    assertTrustedSettingsSender(event, true)
+    if (!isReviewerCli(cli) || typeof reload !== 'boolean') throw new Error('Invalid model catalog request')
+    if (profileId !== undefined) {
+      if ((cli!=='claude' && cli!=='codex') || typeof profileId!=='string'
+        || !desktopConfig.profiles.some(p=>p.id===profileId && p.wsl && !p.general)) throw new Error('Invalid Linux catalog request.')
+      return wsl.forProfile(profileId).call({op:'tier-catalog',cli})
     }
-    assertUpdateIdle()
-    await withShutdownDeadline(stopAllSessions().then(() => configWriteQueue))
-    if (quittingAllSessions) return
-    assertUpdateIdle()
-    // Flush before the installer can launch, retaining the service until before-quit.
-    // A failed or no-op installer therefore never requires a second database owner.
+    return getModelCatalog(cli, reload)
+  })
+  ipcMain.handle('desktop-settings:update-preferences', async (event, preferences: unknown) => {
+    assertTrustedSettingsSender(event)
+    if (!preferences || typeof preferences !== 'object' || Array.isArray(preferences)) {
+      throw new Error('Invalid desktop preferences')
+    }
+    const values = preferences as Record<string, unknown>
+    if (typeof values.turnCheckpoints !== 'boolean') return updateDesktopPreferences(values)
+    // This spans the preference write and checkpoint deletion, even if Settings is reopened.
+    localStorageRevision++
+    checkpointSettingsWrites++
     try {
-      wslTelemetry.setEnabled(false)
-      usageService?.pauseCollection()
-      await withShutdownDeadline(Promise.all([
-        usageService?.flush() ?? Promise.resolve(),
-        cliQuotaService?.setEnabled(false) ?? Promise.resolve(),
-      ]))
-    } catch (error) {
-      if (!(error instanceof UsageServiceUnavailableError)) throw error
-      await writeAppLog(`Usage unavailable during update preparation: ${String(error)}`).catch(() => {})
+      return await updateDesktopPreferences(values)
+    } finally {
+      checkpointSettingsWrites--
     }
-    if (quittingAllSessions) return
-    assertUpdateIdle()
-    staged = await updateController.prepareInstall(app.getPath('downloads'))
-    if (quittingAllSessions || explicitQuitRequested) return
-    if (updatePreparationFailed) throw new Error('The updater failed while preparing installation')
-    assertUpdateIdle()
-    if (staged) {
-      const deb = staged
-      staged = null
-      // The handler can be a store or even an archive viewer. A successful
-      // launch is not proof of installation. Never invoke DebUpdater.doInstall.
-      const error = await shell.openPath(deb)
-      if (error) throw new Error(`Could not open the package installer. Find the .deb in Downloads. ${error}`)
-      preparingUpdate = false
-      app.quit()
-      return
-    }
-    preparingUpdate = false
-    setExplicitQuitRequested(true)
-    dismissClosePromptForUpdate()
-    // quitAndInstall can return without quitting or emitting an error.
-    updateQuitTimer = setTimeout(recoverUpdateAttempt, 10_000)
-    updateQuitTimer.unref()
-    updateController.install()
-  } catch (error) {
-    preparingUpdate = false
-    recoverUpdateAttempt()
-    if (quittingAllSessions) return
-    if (slept.length || disconnected.length || closedTerminals) {
-      throw new Error([
-        error instanceof Error ? error.message : String(error),
-        closedTerminals && `Closed terminals: ${closedTerminals}.`,
-        slept.length && `Sleeping tabs: ${slept.join(', ')}.`,
-        disconnected.length && `Disconnected tabs: ${disconnected.join(', ')}.`,
-      ].filter(Boolean).join(' '))
-    }
-    throw error
-  } finally {
-    preparingUpdate = false
-    if (staged) await discardUnopenedDeb(staged)
-  }
-})
-ipcMain.handle('desktop-settings:open-releases', async (event) => {
-  assertTrustedSettingsSender(event)
-  await shell.openExternal(RELEASES_URL)
-})
-ipcMain.handle('desktop-settings:open-rollback-release', async (event) => {
-  assertTrustedSettingsSender(event)
-  const version = desktopConfig.rollbackVersion
-  if (!version || !/^[0-9A-Za-z.+-]{1,50}$/.test(version)) throw new Error('No previous desktop release is recorded')
-  await shell.openExternal(`${RELEASES_URL}/tag/v${encodeURIComponent(version)}`)
-})
-ipcMain.handle('desktop-settings:save-credential', async (event, name: unknown, secret: unknown) => {
-  assertTrustedSettingsSender(event)
-  if (!isCredentialName(name) || typeof secret !== 'string') throw new Error('Invalid protected credential')
-  if (!credentialStore) throw new Error('Protected credential storage is not initialized')
-  await credentialStore.saveCredential(name as CredentialName, secret)
-  invalidateCopilotModelCatalog()
-  void cliQuotaService?.invalidateCopilotContext()
-  return settingsSnapshot()
-})
-ipcMain.handle('desktop-settings:delete-credential', async (event, name: unknown) => {
-  assertTrustedSettingsSender(event)
-  if (!isCredentialName(name)) throw new Error('Invalid protected credential')
-  if (!credentialStore) throw new Error('Protected credential storage is not initialized')
-  await credentialStore.deleteCredential(name as CredentialName)
-  invalidateCopilotModelCatalog()
-  void cliQuotaService?.invalidateCopilotContext()
-  return settingsSnapshot()
-})
-ipcMain.handle('desktop-settings:install-copilot', async (event) => {
-  assertTrustedSettingsSender(event)
-  await maintainCopilotCli('install')
-  return settingsSnapshot()
-})
-ipcMain.handle('desktop-settings:update-copilot', async (event) => {
-  assertTrustedSettingsSender(event)
-  await maintainCopilotCli('update')
-  return settingsSnapshot()
-})
-ipcMain.handle('desktop-settings:set-copilot-auto-update', async (event, enabled: unknown, channel: unknown) => {
-  assertTrustedSettingsSender(event)
-  if (typeof enabled !== 'boolean' || !isCopilotUpdateChannel(channel)) {
-    throw new Error('Invalid Copilot CLI update preference')
-  }
-  await writeCopilotAutoUpdate(copilotUserSettingsPath(), enabled, channel)
-  return settingsSnapshot()
-})
-ipcMain.handle('desktop-settings:recheck-copilot-capabilities', async (event) => {
-  assertTrustedSettingsSender(event)
-  await recheckCopilotCapabilities()
-  return settingsSnapshot()
-})
-
-ipcMain.handle('desktop-settings:linux-plugins', async (event, id: unknown, key: unknown) => {
-  const { check, client, explicitOnly } = linuxPluginContext(event, id, key)
-  const list = await client().call({ op: 'plugins', explicitOnly }, check)
-  check()
-  return list
-})
-
-ipcMain.handle('desktop-settings:change-linux-plugin', async (event, id: unknown, key: unknown, target: unknown, action: unknown, value: unknown) => {
-  const { check, name, client, explicitOnly } = linuxPluginContext(event, id, key)
-  if (typeof target !== 'string' || !target.startsWith('/') || target.length > 4096 || typeof value !== 'string'
-    || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(target + value) || (action !== 'install' && !isCopilotResourceAction(action))) {
-    throw new Error('Invalid Linux plugin request.')
-  }
-  const args = action === 'install' ? buildPluginInstallArgs(value) : buildResourceMutationArgs(action, 'plugin', value)
-  if (args[2] !== value) throw new Error('Invalid plugin name or source.')
-  const owner = BrowserWindow.fromWebContents(event.sender)
-  if (!owner) throw new Error('Settings window closed.')
-  const button = action[0]!.toUpperCase() + action.slice(1)
-  const { response } = await dialog.showMessageBox(owner, {
-    type: 'warning', title: 'Linux Copilot plugins', buttons: ['Cancel', button], defaultId: 0, cancelId: 0,
-    message: button + ' plugin in ' + name + '?',
-    detail: 'Linux Copilot CLI · ' + target + '\n\n' + value + '\n\nOnly use trusted plugins. They can execute commands.',
   })
-  if (response !== 1) return false
-  check()
-  const change: PluginChange = { action, value }
-  return client().call({ op: 'change-plugin', explicitOnly, target, change }, check)
-})
 
-ipcMain.handle('desktop-settings:refresh-copilot-resources', async (event) => {
-  assertTrustedSettingsSender(event)
-  await refreshCopilotResources()
-  return settingsSnapshot()
-})
-ipcMain.handle('desktop-settings:mutate-copilot-resource', async (
-  event,
-  action: unknown,
-  kind: unknown,
-  name: unknown,
-) => {
-  assertTrustedSettingsSender(event)
-  if (!isCopilotResourceAction(action) || !isCopilotResourceKind(kind) || typeof name !== 'string') {
-    throw new Error('Invalid Copilot resource operation')
-  }
-  await runCopilotResourceMutation(buildResourceMutationArgs(action, kind, name))
-  return settingsSnapshot()
-})
-ipcMain.handle('desktop-settings:install-copilot-plugin', async (event, source: unknown) => {
-  assertTrustedSettingsSender(event)
-  if (typeof source !== 'string') throw new Error('Invalid plugin source')
-  await runCopilotResourceMutation(buildPluginInstallArgs(source))
-  return settingsSnapshot()
-})
-ipcMain.handle('desktop-settings:install-copilot-skill', async (event, source: unknown, project: unknown) => {
-  assertTrustedSettingsSender(event)
-  if (typeof source !== 'string' || typeof project !== 'boolean') throw new Error('Invalid skill source')
-  await runCopilotResourceMutation(buildSkillInstallArgs(source, project))
-  return settingsSnapshot()
-})
-ipcMain.handle('desktop-settings:add-copilot-mcp', async (
-  event,
-  name: unknown,
-  url: unknown,
-  transport: unknown,
-) => {
-  assertTrustedSettingsSender(event)
-  if (typeof name !== 'string' || typeof url !== 'string' || (transport !== 'http' && transport !== 'sse')) {
-    throw new Error('Invalid MCP server configuration')
-  }
-  await runCopilotResourceMutation(buildRemoteMcpAddArgs(name, url, transport))
-  return settingsSnapshot()
-})
-ipcMain.handle('desktop-settings:open-copilot-config', async (event) => {
-  assertTrustedSettingsSender(event)
-  const configDirectory = process.env.COPILOT_HOME || join(app.getPath('home'), '.copilot')
-  await mkdir(configDirectory, { recursive: true })
-  const error = await shell.openPath(configDirectory)
-  if (error) throw new Error(error)
-})
+  ipcMain.handle('desktop-settings:clear-shared-browser-data', async (event) => {
+    assertTrustedSettingsSender(event)
+    const userData = app.getPath('userData')
+    const { partition } = browserProfilePaths(userData, SHARED_BROWSER_PROFILE_ID)
+    // Signs every session out of the shared profile; open pages stay where they are.
+    if (!projectToolService?.hasPartition(partition) && !await browserProfileHasPartition(userData, SHARED_BROWSER_PROFILE_ID)) return
+    let failed = false
+    await clearBrowserStorage(electronSession.fromPartition(partition), message => { failed = true; logBrowserError(message) })
+    if (failed) throw new Error('Some shared browser data could not be cleared. See the app log.')
+  })
+  ipcMain.handle('desktop-settings:clear-meeting-permissions', async (event) => {
+    assertTrustedSettingsSender(event)
+    await meetingGrants().clear()
+  })
+  ipcMain.handle('desktop-settings:clear-browser-history', async (event) => {
+    assertTrustedSettingsSender(event)
+    const history = sharedBrowserHistory()
+    history.clear()
+    await history.flush()
+  })
+  ipcMain.handle('desktop-settings:set-launch-at-login', (event, enabled: unknown) => {
+    assertTrustedSettingsSender(event)
+    if (typeof enabled !== 'boolean') throw new Error('Invalid launch-at-login preference')
+    setLaunchAtLogin(enabled)
+    return settingsSnapshot()
+  })
+  ipcMain.handle('desktop-settings:update-workspace-defaults', async (event, edit: DefaultsEdit) => {
+    assertTrustedSettingsSender(event)
+    let undo: (() => void) | undefined
+    await persistReviewerSettings(() => prepareDefaultsEdit(desktopConfig, edit).required, catalogs => {
+      undo = prepareDefaultsEdit(desktopConfig, edit).apply(catalogs)
+      syncWorkspaceState()
+    }, () => {
+      if (!undo) return
+      undo()
+      syncWorkspaceState()
+      broadcastState()
+    })
+    broadcastState()
+    return settingsSnapshot()
+  })
+  ipcMain.handle('desktop-settings:update-workspace-profile', async (
+    event,
+    profileId: unknown,
+    name: unknown,
+    permissionPreset: unknown,
+    defaultResumeMode: unknown,
+    launch: unknown,
+    otherCli: unknown,
+    reviewerEntries?: unknown,
+    reviewerOverride?: unknown,
+    changes?: unknown,
+    useDesktopDefaults?: unknown,
+    prVerificationMode?: unknown,
+  ) => {
+    assertTrustedSettingsSender(event)
+    if (
+      typeof profileId !== 'string'
+      || typeof name !== 'string'
+      || typeof permissionPreset !== 'string'
+      || typeof defaultResumeMode !== 'string'
+      || !launch
+      || typeof launch !== 'object'
+      || Array.isArray(launch)
+      || (otherCli !== undefined && (typeof otherCli !== 'object' || otherCli === null || Array.isArray(otherCli)))
+      || (reviewerEntries !== undefined && reviewerEntries !== null && !Array.isArray(reviewerEntries))
+      || (reviewerOverride !== undefined && typeof reviewerOverride !== 'boolean')
+    ) {
+      throw new Error('Invalid workspace profile')
+    }
+    await updateWorkspaceProfile(
+      profileId,
+      name,
+      permissionPreset as PermissionPreset,
+      defaultResumeMode as ResumeMode,
+      launch as SessionLaunchConfig,
+      otherCli,
+      reviewerEntries,
+      reviewerOverride,
+      changes,
+      useDesktopDefaults,
+      prVerificationMode,
+    )
+    return settingsSnapshot()
+  })
+  ipcMain.handle('desktop-settings:remove-workspace-profile', async (event, profileId: unknown) => {
+    assertTrustedSettingsSender(event)
+    if (typeof profileId !== 'string') throw new Error('Invalid workspace profile')
+    await removeWorkspace(profileId)
+    return settingsSnapshot()
+  })
+  ipcMain.handle('desktop-settings:update-provider', async (event, provider: unknown) => {
+    assertTrustedSettingsSender(event)
+    if (!provider || typeof provider !== 'object' || Array.isArray(provider)) {
+      throw new Error('Invalid Copilot provider configuration')
+    }
+    const value = provider as Record<string, unknown>
+    if (
+      !isCopilotProviderType(value.type)
+      || typeof value.baseUrl !== 'string'
+      || typeof value.model !== 'string'
+      || typeof value.offline !== 'boolean'
+    ) {
+      throw new Error('Invalid Copilot provider configuration')
+    }
+    const next: CopilotProviderConfig = {
+      type: value.type,
+      baseUrl: value.baseUrl.trim().slice(0, 2_048),
+      model: value.model.trim().slice(0, 200),
+      offline: value.offline,
+    }
+    validateProviderConfig(next)
+    // Changed when this save's turn in the write queue comes, and undone if it is not written,
+    // so a provider that failed to save neither takes effect nor reaches disk with a later write.
+    let previous: { provider: CopilotProviderConfig } | null = null
+    let providerChanged = false
+    await persistConfig(() => {
+      previous = { provider: desktopConfig.provider }
+      providerChanged = JSON.stringify(desktopConfig.provider) !== JSON.stringify(next)
+      desktopConfig.provider = next
+      if (providerChanged) invalidateCopilotModelCatalog()
+    }, () => {
+      if (!previous) return
+      desktopConfig.provider = previous.provider
+      // A catalog or usage refresh may have started for the provider that was not saved.
+      if (providerChanged) {
+        invalidateCopilotModelCatalog()
+        void cliQuotaService?.invalidateCopilotContext()
+      }
+    })
+    if (providerChanged) void cliQuotaService?.invalidateCopilotContext()
+    return settingsSnapshot()
+  })
+}
+registerSettingsIpc()
 
-ipcMain.handle('desktop-settings:usage-report', async (event, month: unknown, scope: unknown, timezone: unknown) => {
-  assertTrustedSettingsSender(event)
-  if (typeof month !== 'string' || (scope !== 'all' && scope !== 'app') || (timezone !== undefined && (typeof timezone !== 'string' || timezone.length > 100))) throw new Error('Invalid usage query')
-  if (!usageService) throw new Error('Usage collection is unavailable')
-  const report = await usageService.report(month, scope, timezone)
-  report.warnings.push(...wslTelemetry.warnings(desktopConfig.profiles.flatMap(p => p.wsl ? [p.wsl] : [])))
-  return report
-})
-ipcMain.handle('desktop-settings:usage-refresh', async (event) => {
-  assertTrustedSettingsSender(event)
-  if (!usageService) throw new Error('Usage collection is unavailable')
-  await wslTelemetry.collectAll()
-  await usageService.collect()
-})
-ipcMain.handle('desktop-settings:usage-export', async (event) => {
-  assertTrustedSettingsSender(event)
-  if (!usageService) throw new Error('Usage collection is unavailable')
-  const result = await dialog.showSaveDialog({ title: 'Export usage backup', defaultPath: `copilot-usage-${new Date().toISOString().slice(0,10)}.sqlite`, filters: [{ name: 'Usage database', extensions: ['sqlite'] }] })
-  if (!result.canceled && result.filePath) await usageService.exportTo(result.filePath)
-  return !result.canceled
-})
-ipcMain.handle('desktop-settings:usage-restore', async (event) => {
-  assertTrustedSettingsSender(event)
-  if (!usageService) throw new Error('Usage collection is unavailable')
-  const result = await dialog.showOpenDialog({ title: 'Restore usage backup (merge with saved usage)', properties: ['openFile'], filters: [{ name: 'Usage database', extensions: ['sqlite'] }] })
-  if (!result.canceled && result.filePaths[0]) await usageService.restoreFrom(result.filePaths[0])
-  return !result.canceled
-})
+function registerUpdateIpc(): void {
+  ipcMain.handle('desktop-settings:check-for-updates', async (event) => {
+    assertTrustedSettingsSender(event)
+    if (installInProgress) throw new Error('An update installation is already in progress')
+    await updateController?.check()
+    return settingsSnapshot()
+  })
+  ipcMain.handle('desktop-settings:download-update', async (event) => {
+    assertTrustedSettingsSender(event)
+    if (installInProgress) throw new Error('An update installation is already in progress')
+    await updateController?.download()
+    return settingsSnapshot()
+  })
 
-ipcMain.handle('desktop:cli-quotas', (event) => {
-  assertTrustedIpcSender(event)
-  return cliQuotaService ? quotaState(cliQuotaService.snapshot()) : emptyCliQuotasState(desktopConfig.showCliUsage)
-})
-ipcMain.handle('desktop:refresh-cli-quotas', async (event, cli: unknown, distribution?: unknown) => {
-  assertTrustedIpcSender(event)
-  return refreshQuotas(cli, distribution)
-})
-ipcMain.handle('desktop-settings:cli-quotas', (event) => {
-  assertTrustedSettingsSender(event)
-  return cliQuotaService ? quotaState(cliQuotaService.snapshot()) : emptyCliQuotasState(desktopConfig.showCliUsage)
-})
-ipcMain.handle('desktop-settings:refresh-cli-quotas', async (event, cli: unknown, distribution?: unknown) => {
-  assertTrustedSettingsSender(event)
-  return refreshQuotas(cli, distribution)
-})
 
-ipcMain.handle('desktop-settings:migration-inventory', (event, selection: MigrationSelection) => {
-  assertTrustedSettingsSender(event, true)
-  return migrationRequest(event, (service) => service.inventory(selection))
-})
-ipcMain.handle('desktop-settings:migration-export', async (event, selection: MigrationSelection) => {
-  assertTrustedSettingsSender(event, true)
-  const result = await dialog.showSaveDialog({ title: 'Export Copilot migration archive', defaultPath: `copilot-migration-${new Date().toISOString().slice(0, 10)}.zip`, filters: [{ name: 'Migration archive', extensions: ['zip'] }] })
-  if (result.canceled || !result.filePath) return false
-  const exported = await migrationRequest(event, async (service) => { await service.export(result.filePath!, selection); return true })
-  if (!exported) return false
-  shell.showItemInFolder(result.filePath)
-  return true
-})
-ipcMain.handle('desktop-settings:migration-open', async (event) => {
-  assertTrustedSettingsSender(event, true)
-  const result = await dialog.showOpenDialog({ title: 'Select Copilot migration archive', properties: ['openFile'], filters: [{ name: 'Migration archive', extensions: ['zip'] }] })
-  if (result.canceled || !result.filePaths[0]) return null
-  return migrationRequest(event, (service) => service.open(result.filePaths[0]!))
-})
-ipcMain.handle('desktop-settings:migration-map', async (event, id: unknown) => {
-  assertTrustedSettingsSender(event, true)
-  if (typeof id !== 'string') throw new Error('Invalid project')
-  const result = await dialog.showOpenDialog({ title: 'Choose destination workspace', properties: ['openDirectory'] })
-  if (result.canceled || !result.filePaths[0]) return null
-  getMigrationService().mapProject(id, result.filePaths[0])
-  return result.filePaths[0]
-})
-ipcMain.handle('desktop-settings:migration-preview', (event, choices: MigrationChoices) => {
-  assertTrustedSettingsSender(event, true)
-  return migrationRequest(event, (service) => service.preview(choices))
-})
-ipcMain.handle('desktop-settings:migration-wsl-distributions', event => {
-  assertTrustedSettingsSender(event)
-  return listWslDistributions()
-})
-ipcMain.handle('desktop-settings:migration-repair-preview', (event, repair: WslRepair) => {
-  assertTrustedSettingsSender(event)
-  if (process.platform !== 'win32') throw new Error('WSL workspaces require Windows.')
-  return migrationRequest(event, service => service.previewRepair(repair))
-})
-ipcMain.handle('desktop-settings:migration-repair-apply', (event, id: unknown) => {
-  assertTrustedSettingsSender(event)
-  if (process.platform !== 'win32' || typeof id !== 'string') throw new Error('Invalid WSL repair preview')
-  return migrationRequest(event, service => service.apply(id, true))
-})
-ipcMain.handle('desktop-settings:migration-apply', (event, id: unknown) => {
-  assertTrustedSettingsSender(event, true)
-  if (typeof id !== 'string') throw new Error('Invalid import preview')
-  return migrationRequest(event, (service) => service.apply(id))
-})
-ipcMain.handle('desktop-settings:migration-cancel', (event) => {
-  assertTrustedSettingsSender(event, true)
-  getMigrationService().cancel()
-})
-ipcMain.handle('desktop-settings:migration-status', async (event) => {
-  assertTrustedSettingsSender(event, true)
-  await getMigrationService().ensureBackups()
-  return getMigrationService().status()
-})
-ipcMain.handle('desktop-settings:migration-recover', (event) => {
-  assertTrustedSettingsSender(event, true)
-  return migrationRequest(event, (service) => service.recover())
-})
-ipcMain.handle('desktop-settings:migration-dismiss-recovery', (event, id: unknown, sha256: unknown) => {
-  assertTrustedSettingsSender(event, true)
-  if (typeof id !== 'string' || typeof sha256 !== 'string') throw new Error('Invalid recovery journal selection')
-  return migrationRequest(event, (service) => service.dismissRecovery(id, sha256))
-})
-ipcMain.handle('desktop-settings:migration-backups', (event) => {
-  assertTrustedSettingsSender(event, true)
-  return getMigrationService().refreshBackups()
-})
-ipcMain.handle('desktop-settings:migration-delete-backup', (event, id: unknown, token: unknown) => {
-  assertTrustedSettingsSender(event, true)
-  if (typeof id !== 'string' || typeof token !== 'string') throw new Error('Invalid backup selection')
-  return migrationRequest(event, (service) => service.deleteBackup(id, token))
-})
+  ipcMain.handle('desktop-settings:install-update', async (event) => {
+    assertTrustedSettingsSender(event)
+    if (installInProgress) throw new Error('An update installation is already in progress')
+    if (quittingAllSessions || explicitQuitRequested) throw new Error('The app is shutting down')
+    if (!updateController?.snapshot.canInstall) throw new Error('No downloaded update is ready to install')
+    assertUpdateReady()
+    installInProgress = true
+    const slept: string[] = []
+    const disconnected: string[] = []
+    let closedTerminals = 0
+    preparingUpdate = true
+    updatePreparationFailed = false
+    let staged: string | null = null
+    refreshMenus()
+    try {
+      if (!await prepareUpdateSessions(slept, disconnected, () => { closedTerminals++ })) {
+        preparingUpdate = false
+        installInProgress = false
+        refreshMenus()
+        return
+      }
+      assertUpdateIdle()
+      await withShutdownDeadline(stopAllSessions().then(() => configWriteQueue))
+      if (quittingAllSessions) return
+      assertUpdateIdle()
+      // Flush before the installer can launch, retaining the service until before-quit.
+      // A failed or no-op installer therefore never requires a second database owner.
+      try {
+        wslTelemetry.setEnabled(false)
+        usageService?.pauseCollection()
+        await withShutdownDeadline(Promise.all([
+          usageService?.flush() ?? Promise.resolve(),
+          cliQuotaService?.setEnabled(false) ?? Promise.resolve(),
+        ]))
+      } catch (error) {
+        if (!(error instanceof UsageServiceUnavailableError)) throw error
+        await writeAppLog(`Usage unavailable during update preparation: ${String(error)}`).catch(() => {})
+      }
+      if (quittingAllSessions) return
+      assertUpdateIdle()
+      staged = await updateController.prepareInstall(app.getPath('downloads'))
+      if (quittingAllSessions || explicitQuitRequested) return
+      if (updatePreparationFailed) throw new Error('The updater failed while preparing installation')
+      assertUpdateIdle()
+      if (staged) {
+        const deb = staged
+        staged = null
+        // The handler can be a store or even an archive viewer. A successful
+        // launch is not proof of installation. Never invoke DebUpdater.doInstall.
+        const error = await shell.openPath(deb)
+        if (error) throw new Error(`Could not open the package installer. Find the .deb in Downloads. ${error}`)
+        preparingUpdate = false
+        app.quit()
+        return
+      }
+      preparingUpdate = false
+      setExplicitQuitRequested(true)
+      dismissClosePromptForUpdate()
+      // quitAndInstall can return without quitting or emitting an error.
+      updateQuitTimer = setTimeout(recoverUpdateAttempt, 10_000)
+      updateQuitTimer.unref()
+      updateController.install()
+    } catch (error) {
+      preparingUpdate = false
+      recoverUpdateAttempt()
+      if (quittingAllSessions) return
+      if (slept.length || disconnected.length || closedTerminals) {
+        throw new Error([
+          error instanceof Error ? error.message : String(error),
+          closedTerminals && `Closed terminals: ${closedTerminals}.`,
+          slept.length && `Sleeping tabs: ${slept.join(', ')}.`,
+          disconnected.length && `Disconnected tabs: ${disconnected.join(', ')}.`,
+        ].filter(Boolean).join(' '))
+      }
+      throw error
+    } finally {
+      preparingUpdate = false
+      if (staged) await discardUnopenedDeb(staged)
+    }
+  })
+  ipcMain.handle('desktop-settings:open-releases', async (event) => {
+    assertTrustedSettingsSender(event)
+    await shell.openExternal(RELEASES_URL)
+  })
+  ipcMain.handle('desktop-settings:open-rollback-release', async (event) => {
+    assertTrustedSettingsSender(event)
+    const version = desktopConfig.rollbackVersion
+    if (!version || !/^[0-9A-Za-z.+-]{1,50}$/.test(version)) throw new Error('No previous desktop release is recorded')
+    await shell.openExternal(`${RELEASES_URL}/tag/v${encodeURIComponent(version)}`)
+  })
+}
+registerUpdateIpc()
+
+function registerCopilotSettingsIpc(): void {
+  ipcMain.handle('desktop-settings:save-credential', async (event, name: unknown, secret: unknown) => {
+    assertTrustedSettingsSender(event)
+    if (!isCredentialName(name) || typeof secret !== 'string') throw new Error('Invalid protected credential')
+    if (!credentialStore) throw new Error('Protected credential storage is not initialized')
+    await credentialStore.saveCredential(name as CredentialName, secret)
+    invalidateCopilotModelCatalog()
+    void cliQuotaService?.invalidateCopilotContext()
+    return settingsSnapshot()
+  })
+  ipcMain.handle('desktop-settings:delete-credential', async (event, name: unknown) => {
+    assertTrustedSettingsSender(event)
+    if (!isCredentialName(name)) throw new Error('Invalid protected credential')
+    if (!credentialStore) throw new Error('Protected credential storage is not initialized')
+    await credentialStore.deleteCredential(name as CredentialName)
+    invalidateCopilotModelCatalog()
+    void cliQuotaService?.invalidateCopilotContext()
+    return settingsSnapshot()
+  })
+  ipcMain.handle('desktop-settings:install-copilot', async (event) => {
+    assertTrustedSettingsSender(event)
+    await maintainCopilotCli('install')
+    return settingsSnapshot()
+  })
+  ipcMain.handle('desktop-settings:update-copilot', async (event) => {
+    assertTrustedSettingsSender(event)
+    await maintainCopilotCli('update')
+    return settingsSnapshot()
+  })
+  ipcMain.handle('desktop-settings:set-copilot-auto-update', async (event, enabled: unknown, channel: unknown) => {
+    assertTrustedSettingsSender(event)
+    if (typeof enabled !== 'boolean' || !isCopilotUpdateChannel(channel)) {
+      throw new Error('Invalid Copilot CLI update preference')
+    }
+    await writeCopilotAutoUpdate(copilotUserSettingsPath(), enabled, channel)
+    return settingsSnapshot()
+  })
+  ipcMain.handle('desktop-settings:recheck-copilot-capabilities', async (event) => {
+    assertTrustedSettingsSender(event)
+    await recheckCopilotCapabilities()
+    return settingsSnapshot()
+  })
+
+  ipcMain.handle('desktop-settings:linux-plugins', async (event, id: unknown, key: unknown) => {
+    const { check, client, explicitOnly } = linuxPluginContext(event, id, key)
+    const list = await client().call({ op: 'plugins', explicitOnly }, check)
+    check()
+    return list
+  })
+
+  ipcMain.handle('desktop-settings:change-linux-plugin', async (event, id: unknown, key: unknown, target: unknown, action: unknown, value: unknown) => {
+    const { check, name, client, explicitOnly } = linuxPluginContext(event, id, key)
+    if (typeof target !== 'string' || !target.startsWith('/') || target.length > 4096 || typeof value !== 'string'
+      || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(target + value) || (action !== 'install' && !isCopilotResourceAction(action))) {
+      throw new Error('Invalid Linux plugin request.')
+    }
+    const args = action === 'install' ? buildPluginInstallArgs(value) : buildResourceMutationArgs(action, 'plugin', value)
+    if (args[2] !== value) throw new Error('Invalid plugin name or source.')
+    const owner = BrowserWindow.fromWebContents(event.sender)
+    if (!owner) throw new Error('Settings window closed.')
+    const button = action[0]!.toUpperCase() + action.slice(1)
+    const { response } = await dialog.showMessageBox(owner, {
+      type: 'warning', title: 'Linux Copilot plugins', buttons: ['Cancel', button], defaultId: 0, cancelId: 0,
+      message: button + ' plugin in ' + name + '?',
+      detail: 'Linux Copilot CLI · ' + target + '\n\n' + value + '\n\nOnly use trusted plugins. They can execute commands.',
+    })
+    if (response !== 1) return false
+    check()
+    const change: PluginChange = { action, value }
+    return client().call({ op: 'change-plugin', explicitOnly, target, change }, check)
+  })
+
+  ipcMain.handle('desktop-settings:refresh-copilot-resources', async (event) => {
+    assertTrustedSettingsSender(event)
+    await refreshCopilotResources()
+    return settingsSnapshot()
+  })
+  ipcMain.handle('desktop-settings:mutate-copilot-resource', async (
+    event,
+    action: unknown,
+    kind: unknown,
+    name: unknown,
+  ) => {
+    assertTrustedSettingsSender(event)
+    if (!isCopilotResourceAction(action) || !isCopilotResourceKind(kind) || typeof name !== 'string') {
+      throw new Error('Invalid Copilot resource operation')
+    }
+    await runCopilotResourceMutation(buildResourceMutationArgs(action, kind, name))
+    return settingsSnapshot()
+  })
+  ipcMain.handle('desktop-settings:install-copilot-plugin', async (event, source: unknown) => {
+    assertTrustedSettingsSender(event)
+    if (typeof source !== 'string') throw new Error('Invalid plugin source')
+    await runCopilotResourceMutation(buildPluginInstallArgs(source))
+    return settingsSnapshot()
+  })
+  ipcMain.handle('desktop-settings:install-copilot-skill', async (event, source: unknown, project: unknown) => {
+    assertTrustedSettingsSender(event)
+    if (typeof source !== 'string' || typeof project !== 'boolean') throw new Error('Invalid skill source')
+    await runCopilotResourceMutation(buildSkillInstallArgs(source, project))
+    return settingsSnapshot()
+  })
+  ipcMain.handle('desktop-settings:add-copilot-mcp', async (
+    event,
+    name: unknown,
+    url: unknown,
+    transport: unknown,
+  ) => {
+    assertTrustedSettingsSender(event)
+    if (typeof name !== 'string' || typeof url !== 'string' || (transport !== 'http' && transport !== 'sse')) {
+      throw new Error('Invalid MCP server configuration')
+    }
+    await runCopilotResourceMutation(buildRemoteMcpAddArgs(name, url, transport))
+    return settingsSnapshot()
+  })
+  ipcMain.handle('desktop-settings:open-copilot-config', async (event) => {
+    assertTrustedSettingsSender(event)
+    const configDirectory = process.env.COPILOT_HOME || join(app.getPath('home'), '.copilot')
+    await mkdir(configDirectory, { recursive: true })
+    const error = await shell.openPath(configDirectory)
+    if (error) throw new Error(error)
+  })
+}
+registerCopilotSettingsIpc()
+
+function registerUsageIpc(): void {
+  ipcMain.handle('desktop-settings:usage-report', async (event, month: unknown, scope: unknown, timezone: unknown) => {
+    assertTrustedSettingsSender(event)
+    if (typeof month !== 'string' || (scope !== 'all' && scope !== 'app') || (timezone !== undefined && (typeof timezone !== 'string' || timezone.length > 100))) throw new Error('Invalid usage query')
+    if (!usageService) throw new Error('Usage collection is unavailable')
+    const report = await usageService.report(month, scope, timezone)
+    report.warnings.push(...wslTelemetry.warnings(desktopConfig.profiles.flatMap(p => p.wsl ? [p.wsl] : [])))
+    return report
+  })
+  ipcMain.handle('desktop-settings:usage-refresh', async (event) => {
+    assertTrustedSettingsSender(event)
+    if (!usageService) throw new Error('Usage collection is unavailable')
+    await wslTelemetry.collectAll()
+    await usageService.collect()
+  })
+  ipcMain.handle('desktop-settings:usage-export', async (event) => {
+    assertTrustedSettingsSender(event)
+    if (!usageService) throw new Error('Usage collection is unavailable')
+    const result = await dialog.showSaveDialog({ title: 'Export usage backup', defaultPath: `copilot-usage-${new Date().toISOString().slice(0,10)}.sqlite`, filters: [{ name: 'Usage database', extensions: ['sqlite'] }] })
+    if (!result.canceled && result.filePath) await usageService.exportTo(result.filePath)
+    return !result.canceled
+  })
+  ipcMain.handle('desktop-settings:usage-restore', async (event) => {
+    assertTrustedSettingsSender(event)
+    if (!usageService) throw new Error('Usage collection is unavailable')
+    const result = await dialog.showOpenDialog({ title: 'Restore usage backup (merge with saved usage)', properties: ['openFile'], filters: [{ name: 'Usage database', extensions: ['sqlite'] }] })
+    if (!result.canceled && result.filePaths[0]) await usageService.restoreFrom(result.filePaths[0])
+    return !result.canceled
+  })
+
+  ipcMain.handle('desktop:cli-quotas', (event) => {
+    assertTrustedIpcSender(event)
+    return cliQuotaService ? quotaState(cliQuotaService.snapshot()) : emptyCliQuotasState(desktopConfig.showCliUsage)
+  })
+  ipcMain.handle('desktop:refresh-cli-quotas', async (event, cli: unknown, distribution?: unknown) => {
+    assertTrustedIpcSender(event)
+    return refreshQuotas(cli, distribution)
+  })
+  ipcMain.handle('desktop-settings:cli-quotas', (event) => {
+    assertTrustedSettingsSender(event)
+    return cliQuotaService ? quotaState(cliQuotaService.snapshot()) : emptyCliQuotasState(desktopConfig.showCliUsage)
+  })
+  ipcMain.handle('desktop-settings:refresh-cli-quotas', async (event, cli: unknown, distribution?: unknown) => {
+    assertTrustedSettingsSender(event)
+    return refreshQuotas(cli, distribution)
+  })
+}
+registerUsageIpc()
+
+function registerMigrationIpc(): void {
+  ipcMain.handle('desktop-settings:migration-inventory', (event, selection: MigrationSelection) => {
+    assertTrustedSettingsSender(event, true)
+    return migrationRequest(event, (service) => service.inventory(selection))
+  })
+  ipcMain.handle('desktop-settings:migration-export', async (event, selection: MigrationSelection) => {
+    assertTrustedSettingsSender(event, true)
+    const result = await dialog.showSaveDialog({ title: 'Export Copilot migration archive', defaultPath: `copilot-migration-${new Date().toISOString().slice(0, 10)}.zip`, filters: [{ name: 'Migration archive', extensions: ['zip'] }] })
+    if (result.canceled || !result.filePath) return false
+    const exported = await migrationRequest(event, async (service) => { await service.export(result.filePath!, selection); return true })
+    if (!exported) return false
+    shell.showItemInFolder(result.filePath)
+    return true
+  })
+  ipcMain.handle('desktop-settings:migration-open', async (event) => {
+    assertTrustedSettingsSender(event, true)
+    const result = await dialog.showOpenDialog({ title: 'Select Copilot migration archive', properties: ['openFile'], filters: [{ name: 'Migration archive', extensions: ['zip'] }] })
+    if (result.canceled || !result.filePaths[0]) return null
+    return migrationRequest(event, (service) => service.open(result.filePaths[0]!))
+  })
+  ipcMain.handle('desktop-settings:migration-map', async (event, id: unknown) => {
+    assertTrustedSettingsSender(event, true)
+    if (typeof id !== 'string') throw new Error('Invalid project')
+    const result = await dialog.showOpenDialog({ title: 'Choose destination workspace', properties: ['openDirectory'] })
+    if (result.canceled || !result.filePaths[0]) return null
+    getMigrationService().mapProject(id, result.filePaths[0])
+    return result.filePaths[0]
+  })
+  ipcMain.handle('desktop-settings:migration-preview', (event, choices: MigrationChoices) => {
+    assertTrustedSettingsSender(event, true)
+    return migrationRequest(event, (service) => service.preview(choices))
+  })
+  ipcMain.handle('desktop-settings:migration-wsl-distributions', event => {
+    assertTrustedSettingsSender(event)
+    return listWslDistributions()
+  })
+  ipcMain.handle('desktop-settings:migration-repair-preview', (event, repair: WslRepair) => {
+    assertTrustedSettingsSender(event)
+    if (process.platform !== 'win32') throw new Error('WSL workspaces require Windows.')
+    return migrationRequest(event, service => service.previewRepair(repair))
+  })
+  ipcMain.handle('desktop-settings:migration-repair-apply', (event, id: unknown) => {
+    assertTrustedSettingsSender(event)
+    if (process.platform !== 'win32' || typeof id !== 'string') throw new Error('Invalid WSL repair preview')
+    return migrationRequest(event, service => service.apply(id, true))
+  })
+  ipcMain.handle('desktop-settings:migration-apply', (event, id: unknown) => {
+    assertTrustedSettingsSender(event, true)
+    if (typeof id !== 'string') throw new Error('Invalid import preview')
+    return migrationRequest(event, (service) => service.apply(id))
+  })
+  ipcMain.handle('desktop-settings:migration-cancel', (event) => {
+    assertTrustedSettingsSender(event, true)
+    getMigrationService().cancel()
+  })
+  ipcMain.handle('desktop-settings:migration-status', async (event) => {
+    assertTrustedSettingsSender(event, true)
+    await getMigrationService().ensureBackups()
+    return getMigrationService().status()
+  })
+  ipcMain.handle('desktop-settings:migration-recover', (event) => {
+    assertTrustedSettingsSender(event, true)
+    return migrationRequest(event, (service) => service.recover())
+  })
+  ipcMain.handle('desktop-settings:migration-dismiss-recovery', (event, id: unknown, sha256: unknown) => {
+    assertTrustedSettingsSender(event, true)
+    if (typeof id !== 'string' || typeof sha256 !== 'string') throw new Error('Invalid recovery journal selection')
+    return migrationRequest(event, (service) => service.dismissRecovery(id, sha256))
+  })
+  ipcMain.handle('desktop-settings:migration-backups', (event) => {
+    assertTrustedSettingsSender(event, true)
+    return getMigrationService().refreshBackups()
+  })
+  ipcMain.handle('desktop-settings:migration-delete-backup', (event, id: unknown, token: unknown) => {
+    assertTrustedSettingsSender(event, true)
+    if (typeof id !== 'string' || typeof token !== 'string') throw new Error('Invalid backup selection')
+    return migrationRequest(event, (service) => service.deleteBackup(id, token))
+  })
+}
+registerMigrationIpc()
 
 /** A settings reload does not close dormant tabs. Never let a tab of the old registration overwrite the repaired file. */
 function reconcileMigratedWorkspaces(previous: DesktopConfig): void {
