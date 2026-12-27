@@ -141,6 +141,7 @@ test('a bundled worker sees a live upgrade and cannot fall back to the old CLI w
   await tool(nvm, 'codex', 'echo 0.2.0')
   await tool(local, 'codex', 'echo 0.1.0')
   await tool(local, 'copilot', 'echo 1.0.0')
+  await tool(local, 'agy', 'echo fallback > "$HOME/agy-probe"\necho 1.6.4')
   const target = { ...distro, root: join(home, 'project') }
   await mkdir(target.root)
   await writeFile(join(target.root, 'note.txt'), 'Hello')
@@ -165,6 +166,7 @@ test('a bundled worker sees a live upgrade and cannot fall back to the old CLI w
   const requests: WslRequest[] = [
     { op: 'clis' },
     { op: 'side-fork', cli: 'copilot', sourceId: source.id, own: true, title: 'Side chat' },
+    { op: 'antigravity-fork', sourceId: source.id, launchId: '55555555-5555-4555-8555-555555555555' },
     { op: 'packs', cli: 'codex', explicitOnly: false },
     { op: 'change-pack', cli: 'codex', explicitOnly: false, target: join(home, '.codex/skills'),
       change: { action: 'forget', id: 'example', token: 'stale' } },
@@ -178,6 +180,7 @@ test('a bundled worker sees a live upgrade and cannot fall back to the old CLI w
     await assert.rejects(client.call(request), (error: Error) =>
       error.message.includes(nvm) && /Linux tool directory .*missing.*reset/.test(error.message), request.op)
   }
+  await assert.rejects(readFile(join(home, 'agy-probe')), { code: 'ENOENT' })
   await mkdir(nvm, { recursive: true })
   await tool(nvm, 'codex', 'echo 0.4.0')
   await versions.recheck('tab')

@@ -57,7 +57,7 @@ const configuredPath = directories.length > 0
 // A connected workspace can outlive an nvm installation. Check before resolving a CLI, including
 // before operations that mask errors or change state. Git checks at its own resolution point.
 const cliRequests: ReadonlySet<WslRequest['op']> = new Set([
-  'launch', 'side-fork', 'cli-version', 'clis', 'quota', 'tier-catalog',
+  'launch', 'side-fork', 'antigravity-fork', 'cli-version', 'clis', 'quota', 'tier-catalog',
   'switch-read', 'switch-create', 'packs', 'change-pack', 'plugins', 'change-plugin',
 ])
 const picker = profileId === 'picker'
