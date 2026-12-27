@@ -37,31 +37,37 @@ import {
   sessionDialogMayBeOpen,
 } from './main-meeting-delivery.js'
 import {
-  assertTrustedIpcSender,
-  automaticTurns,
   cancelHeldInput,
   desktopConfig,
-  desktopSendsStarting,
-  desktopSendTurns,
-  documentActor,
   gitServiceInstance,
-  heldInput,
-  inputTransitionPending,
   mainWindow,
-  managedTabs,
-  noteOtherCliInput,
-  notePromptInput,
-  noteTurn,
-  otherCliInput,
   projectTools,
-  promptDrafts,
-  sameSessionRecipient,
-  scheduleHeldInput,
   tabsState,
   toolWindows,
   wsl,
-  wslReviewIntents,
 } from './main.js'
+import { managedTabs } from './main-state.js'
+import { noteTurn } from './main-git-runtime.js'
+import { assertTrustedIpcSender } from './main-paths.js'
+import { automaticTurns } from './main-automation.js'
+import {
+  heldInput,
+  inputTransitionPending,
+  otherCliInput,
+  promptDrafts,
+  scheduleHeldInput,
+  wslReviewIntents,
+} from './main-session-names.js'
+import {
+  desktopSendsStarting,
+  desktopSendTurns,
+  sameSessionRecipient,
+} from './main-desktop-sends.js'
+import {
+  noteOtherCliInput,
+  notePromptInput,
+} from './main-prompt-input.js'
+import { documentActor } from './main-ipc-helpers.js'
 import {
   sessionWindows,
   writePromptPaste,

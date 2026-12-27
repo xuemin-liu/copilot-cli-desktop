@@ -801,6 +801,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { submitSeatReceipt } from './pr-temp-reviewers.js';
         import { OTHER_CLIS } from './session-cli.js';
         import { Notification } from 'electron';
+        import { linuxChatRequest } from './main-review-launch.js';
+        import { scheduledProfile } from './project-schedule-policy.js';
+        import { deliveryProfile } from './automation-delivery.js';
+        import { holdLinuxTurn } from './main-followups.js';
+        import { attachmentDraft } from './wsl-attachments.js';
+        import { desktopSendChecks, desktopSendConfirmExpired } from './main-desktop-sends.js';
+        import { DEFAULT_PR_MARKER } from './pr-loop-rules.js';
+        import { knownUnboundReviewerReservations } from './main-reviewer-tasks.js';
         const diagnosticWrites = [];
         let settingsSenderDestroyed = false;
         const originalWriteAppLog = writeAppLog;

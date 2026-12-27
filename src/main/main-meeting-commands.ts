@@ -94,25 +94,17 @@ import {
 } from './meeting-grants.js'
 import {
   askFollowUpConfirmation,
-  automaticTurns,
   automationCloses,
   broadcastState,
   deliveryError,
   deliveryJournal,
   deliveryViews,
-  desktopSendRecorded,
-  desktopSendTakenOver,
-  endAutomatic,
-  endDesktopSends,
   followUpConfirmations,
   followups,
   guestDeps,
   guestMailbox,
   guestMcp,
-  keepGoingTaskReported,
-  linkTaskContext,
   mainWindow,
-  managedTabs,
   meetingGitRunner,
   meetingHub,
   meetingOutbox,
@@ -120,30 +112,46 @@ import {
   meetingStartFailures,
   meetingTabTag,
   meetingWrites,
-  missingChecks,
   multipleDocuments,
   NATIVE_LOCAL_REVIEW,
   nativeHosts,
-  noteTurn,
-  promptDrafts,
   prPosts,
   prPostsError,
-  reviewEnrollments,
-  reviewerTasks,
   scheduleMeetingPump,
-  setReviewQueueFromChat,
-  settleDesktopSend,
-  shuttingDown,
   startPrLoopFromChat,
   tabsState,
-  taskContext,
   taskWarnings,
   tempReviewers,
-  validReviewerTask,
   workflowError,
   workflows,
   writeAppLog,
 } from './main.js'
+import {
+  managedTabs,
+  shuttingDown,
+} from './main-state.js'
+import { noteTurn } from './main-git-runtime.js'
+import {
+  automaticTurns,
+  linkTaskContext,
+  taskContext,
+} from './main-automation.js'
+import { endAutomatic } from './main-followups.js'
+import {
+  missingChecks,
+  reviewEnrollments,
+  reviewerTasks,
+  validReviewerTask,
+} from './main-reviewer-tasks.js'
+import { setReviewQueueFromChat } from './main-review-launch.js'
+import { promptDrafts } from './main-session-names.js'
+import {
+  desktopSendRecorded,
+  desktopSendTakenOver,
+  endDesktopSends,
+  keepGoingTaskReported,
+  settleDesktopSend,
+} from './main-desktop-sends.js'
 import { showNotification } from './main-window-tray.js'
 import {
   meetingTabTags,

@@ -36,22 +36,26 @@ import type { RestoredTab } from './types.js'
 import {
   ALLOWED_CLOSE_SUMMARY_OWNERSHIP_DETAILS,
   configWritesBlocked,
-  copilotNames,
   desktopConfig,
-  inputTransitionPending,
-  knownReviewerSessionIds,
-  knownSessionName,
-  managedTabs,
-  ownsSessionTerminal,
-  promptDrafts,
-  readSessionName,
   renameSessionTab,
-  renamesSent,
-  shuttingDown,
   tabsState,
   writeAppLog,
-  wslSessionClient,
 } from './main.js'
+import {
+  managedTabs,
+  shuttingDown,
+} from './main-state.js'
+import { knownReviewerSessionIds } from './main-reviewer-tasks.js'
+import { ownsSessionTerminal } from './main-session-windows.js'
+import { wslSessionClient } from './main-session-start.js'
+import {
+  copilotNames,
+  inputTransitionPending,
+  knownSessionName,
+  promptDrafts,
+  readSessionName,
+  renamesSent,
+} from './main-session-names.js'
 import { persistProfileTabs } from './main-window-tray.js'
 import {
   ambiguousCloseSummarySessions,

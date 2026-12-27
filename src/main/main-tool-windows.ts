@@ -47,42 +47,52 @@ import { BrowserZoom } from './browser-zoom.js'
 import { sessionDialogMayBeOpen } from './main-meeting-delivery.js'
 import {
   activateProfile,
-  activateSessionTab,
   activeFocusedPeekTabId,
   broadcastState,
   desktopConfig,
-  desktopSendTurns,
-  focusSessionWindow,
   gitResolvers,
   gitService,
   gitServiceInstance,
-  hardenPopoutWindow,
-  heldInput,
-  iconPath,
-  inputTransitionPending,
-  keepGoingLoops,
   mainWindow,
-  managedTabs,
   multipleDocuments,
-  noteDesktopSendInput,
-  noteOtherCliInput,
-  notePromptInput,
-  openDocument,
   operationNotice,
   preloadPath,
   projectToolService,
   rendererPath,
   requestPeekReviewerInMain,
-  sameSessionRecipient,
   selectSessionInMain,
-  sessionStateOf,
-  shuttingDown,
   tabsState,
-  terminalWindow,
   toolWindows,
   writeAppLog,
   wsl,
 } from './main.js'
+import {
+  managedTabs,
+  shuttingDown,
+} from './main-state.js'
+import { sessionStateOf } from './main-git-runtime.js'
+import { iconPath } from './main-paths.js'
+import {
+  focusSessionWindow,
+  hardenPopoutWindow,
+  openDocument,
+  terminalWindow,
+} from './main-session-windows.js'
+import {
+  activateSessionTab,
+  heldInput,
+  inputTransitionPending,
+} from './main-session-names.js'
+import {
+  desktopSendTurns,
+  keepGoingLoops,
+  noteDesktopSendInput,
+  sameSessionRecipient,
+} from './main-desktop-sends.js'
+import {
+  noteOtherCliInput,
+  notePromptInput,
+} from './main-prompt-input.js'
 import { refreshMenus } from './main-window-tray.js'
 
 export function sessionForTools(profileId: string, ownerId: string) {

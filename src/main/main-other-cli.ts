@@ -80,21 +80,23 @@ import {
   bundledPrWorkflows,
   desktopConfig,
   getModelCatalog,
-  managedTabs,
   meetingTabTag,
   modelCatalogs,
   otherCliHelp,
   otherCliLaunchResolution,
   otherCliResolution,
   persistConfig,
-  sameRealPath,
   sessionFolderChecks,
-  shuttingDown,
   startOtherCliTab,
   state,
   tabsState,
-  unrestoredProfileTabs,
 } from './main.js'
+import {
+  managedTabs,
+  shuttingDown,
+  unrestoredProfileTabs,
+} from './main-state.js'
+import { sameRealPath } from './main-reviewer-tasks.js'
 import { isCopilotResolved } from './main-window-tray.js'
 import {
   assertProtectionWritable,

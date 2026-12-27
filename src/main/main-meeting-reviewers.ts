@@ -51,30 +51,34 @@ import type {
 } from './types.js'
 import {
   broadcastState,
-  closeSessionTab,
   desktopConfig,
   guestDeps,
   guestMailbox,
   guestMcp,
   launchMeetingReviewerSeatNow,
   linuxReviews,
-  managedTabs,
   meetingGitRunner,
   meetingHub,
   meetingOutbox,
   meetingReviewers,
   operationNotice,
   reviewReservations,
-  sameSessionRecipient,
-  sendSessionTask,
-  shuttingDown,
-  snapshot,
   tabsState,
   tempReviewers,
   tieredReviews,
   writeAppLog,
   wsl,
 } from './main.js'
+import {
+  managedTabs,
+  shuttingDown,
+} from './main-state.js'
+import { snapshot } from './main-session-windows.js'
+import {
+  sameSessionRecipient,
+  sendSessionTask,
+} from './main-desktop-sends.js'
+import { closeSessionTab } from './main-session-close.js'
 import { meetingTabTags } from './main-other-cli.js'
 import {
   lostMeetingDeliveries,

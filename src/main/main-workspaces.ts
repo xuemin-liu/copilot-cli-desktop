@@ -67,31 +67,39 @@ import type {
 } from './types.js'
 import {
   activateProfile,
-  activateWorkspace,
   addDormantSessionTab,
-  assertWorkspaceListed,
   broadcastState,
-  collectKnownReviewerSessionIds,
-  createSessionTab,
   desktopConfig,
-  isAmbiguousUnboundReviewerTabForProfile,
   mainWindow,
-  parentsFirst,
-  pendingProfileRestores,
   persistConfig,
   publishRestoredTabs,
-  restoredSelections,
   restoreMeetings,
-  sanitizeLegacyReviewerTabsInConfig,
-  shuttingDown,
-  snapshot,
   startDormantTab,
-  syncTabState,
-  syncWorkspaceState,
   tabsState,
-  unrestoredProfileTabs,
   writeAppLog,
 } from './main.js'
+import {
+  pendingProfileRestores,
+  shuttingDown,
+  unrestoredProfileTabs,
+} from './main-state.js'
+import {
+  collectKnownReviewerSessionIds,
+  isAmbiguousUnboundReviewerTabForProfile,
+  sanitizeLegacyReviewerTabsInConfig,
+} from './main-reviewer-tasks.js'
+import {
+  restoredSelections,
+  snapshot,
+  syncTabState,
+  syncWorkspaceState,
+} from './main-session-windows.js'
+import {
+  activateWorkspace,
+  assertWorkspaceListed,
+  createSessionTab,
+} from './main-session-start.js'
+import { parentsFirst } from './main-session-restart.js'
 import { lastFocusedWorkspaceTab } from './main-tool-windows.js'
 import {
   isCopilotResolved,

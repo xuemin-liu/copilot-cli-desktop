@@ -86,44 +86,58 @@ import type {
   WorkspaceProfile,
 } from './types.js'
 import {
-  activateSessionTab,
-  activateWorkspace,
   addDormantSessionTab,
-  assertSavedTabCapacity,
-  checkCatalogTarget,
-  closeSessionTab,
   configWritesBlocked,
-  confirmWslWorktree,
   desktopConfig,
-  generatedRenames,
-  inputTransitionPending,
-  isAmbiguousUnboundReviewerTabForProfile,
-  knownReviewerSessionIds,
   mainWindow,
-  managedTabs,
   otherCliLaunchResolution,
-  pendingProfileRestores,
   persistConfig,
-  profilesWithSessionTabs,
-  provisionalCatalogTabs,
-  recipientTabs,
   restartSessionTab,
   restoreClosePosition,
   resumeWslCatalogSession,
   sameOrInside,
-  sameSessionRecipient,
-  SessionCapacityError,
   sessionFolderChecks,
-  shuttingDown,
-  snapshot,
   startDormantTab,
-  syncWorkspaceState,
   tabsState,
-  unrestoredProfileTabs,
-  withSessionWorktree,
   writeProfileTabsIntoConfig,
   wsl,
 } from './main.js'
+import {
+  managedTabs,
+  pendingProfileRestores,
+  profilesWithSessionTabs,
+  shuttingDown,
+  unrestoredProfileTabs,
+} from './main-state.js'
+import {
+  isAmbiguousUnboundReviewerTabForProfile,
+  knownReviewerSessionIds,
+} from './main-reviewer-tasks.js'
+import {
+  snapshot,
+  syncWorkspaceState,
+} from './main-session-windows.js'
+import {
+  activateWorkspace,
+  assertSavedTabCapacity,
+  confirmWslWorktree,
+  SessionCapacityError,
+} from './main-session-start.js'
+import {
+  activateSessionTab,
+  generatedRenames,
+  inputTransitionPending,
+} from './main-session-names.js'
+import {
+  recipientTabs,
+  sameSessionRecipient,
+} from './main-desktop-sends.js'
+import {
+  closeSessionTab,
+  provisionalCatalogTabs,
+  withSessionWorktree,
+} from './main-session-close.js'
+import { checkCatalogTarget } from './main-session-restart.js'
 import {
   isCopilotResolved,
   persistProfileTabs,
