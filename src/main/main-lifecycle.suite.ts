@@ -799,6 +799,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { completeMeetingTurn } from './main-meeting-commands.js';
         import { WslMeeting } from './wsl-meeting.js';
         import { submitSeatReceipt } from './pr-temp-reviewers.js';
+        import { OTHER_CLIS } from './session-cli.js';
+        import { Notification } from 'electron';
         const diagnosticWrites = [];
         let settingsSenderDestroyed = false;
         const originalWriteAppLog = writeAppLog;

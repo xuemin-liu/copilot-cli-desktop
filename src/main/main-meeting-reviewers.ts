@@ -63,7 +63,6 @@ import {
   meetingHub,
   meetingOutbox,
   meetingReviewers,
-  meetingTabTags,
   operationNotice,
   reviewReservations,
   sameSessionRecipient,
@@ -76,6 +75,7 @@ import {
   writeAppLog,
   wsl,
 } from './main.js'
+import { meetingTabTags } from './main-other-cli.js'
 import {
   lostMeetingDeliveries,
   meetingBlockReason,

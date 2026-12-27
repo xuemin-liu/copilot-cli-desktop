@@ -119,8 +119,6 @@ import {
   meetingReviewers,
   meetingStartFailures,
   meetingTabTag,
-  meetingTabTags,
-  meetingTabTagsFolder,
   meetingWrites,
   missingChecks,
   multipleDocuments,
@@ -135,7 +133,6 @@ import {
   scheduleMeetingPump,
   setReviewQueueFromChat,
   settleDesktopSend,
-  showNotification,
   shuttingDown,
   startPrLoopFromChat,
   tabsState,
@@ -147,6 +144,11 @@ import {
   workflows,
   writeAppLog,
 } from './main.js'
+import { showNotification } from './main-window-tray.js'
+import {
+  meetingTabTags,
+  meetingTabTagsFolder,
+} from './main-other-cli.js'
 import {
   coWorkMeetingParty,
   deferredHostReceipts,

@@ -131,8 +131,6 @@ import {
   meetingGitRunner,
   meetingOutbox,
   meetingReviewers,
-  meetingTabTags,
-  observe,
   operationNotice,
   reviewReservations,
   scheduleActivityBroadcast,
@@ -142,6 +140,8 @@ import {
   tempReviewers,
   wsl,
 } from './main.js'
+import { meetingTabTags } from './main-other-cli.js'
+import { observe } from './main-workspaces.js'
 import {
   coWorkTabFolder,
   deliveryGrants,

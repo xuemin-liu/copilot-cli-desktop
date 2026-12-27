@@ -38,13 +38,13 @@ import {
   quittingAllSessions,
   runsInWorkspaceFolder,
   scheduleMeetingPump,
-  showNotification,
   shuttingDown,
   tabsState,
   workflowDestinationBlocked,
   workflowsPaused,
   writeAppLog,
 } from './main.js'
+import { showNotification } from './main-window-tray.js'
 
 // Review meetings between sessions (docs/session-meeting-plan.md): the hub decides, the outbox types, the readers tell what
 // each session was asked and what it answered.
