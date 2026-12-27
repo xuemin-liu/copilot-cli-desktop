@@ -70,12 +70,12 @@ import { invalidTieredModel, tieredReviewPlan, validateTieredReview, REVIEW_TIER
 import { ReviewReservations } from './pr-review-reservations.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
 import { interactivePromptArgs, LaunchBlocked, ProjectSchedules, scheduledArgs, scheduleSessionIds, type ProjectSchedule, type ProjectScheduleInput, type ScheduleAction } from './project-schedules.js'
-import { deliveryProfile, deliveryPrompt, deliveryScope, pullRequestNumber, pullReviewProfile, pullReviewPrompt, pullReviewScope, requiresMergeApproval, validDelivery, validPullReview, validateDeliveryModel, type IssueDelivery, type PullReview } from './automation-delivery.js'
+import { deliveryProfile, deliveryPrompt, pullRequestNumber, pullReviewProfile, pullReviewPrompt, pullReviewScope, validDelivery, validPullReview, validateDeliveryModel, type IssueDelivery, type PullReview } from './automation-delivery.js'
 import { AutomationSessionCloses, type RuleSession } from './automation-session-close.js'
 import { isRuleProblem, prepareRuleBase, readRuleCheckout, readRuleWorktree, ruleProblemNeeds, RuleRefusal } from './rule-checkout.js'
 import { scheduledProfile, schedulePermissions } from './project-schedule-policy.js'
 import { DEFAULT_CONCURRENCY } from './automation-limits.js'
-import { WorkflowAutomations, AutomationLaunchRefused, type AutomationRule, type AutomationPreview } from './workflow-automations.js'
+import { WorkflowAutomations, AutomationLaunchRefused, deliveryScopeKey, type AutomationRule, type AutomationPreview } from './workflow-automations.js'
 import { assignmentStillCurrent, AUTOMATION_TEMPLATES, investigationText, type AutomationEvent, type AutomationTemplate } from './workflow-automation-source.js'
 import { journalMeetingDelivery, meetingDeliverySource, settleClosedMeeting, settleHostDelivery, settleSupersededHostDeliveries } from './workflow-meeting-journal.js'
 import { WorkflowStore, WorkflowTaskLimitError } from './workflow-store.js'
@@ -1743,7 +1743,7 @@ const projectSource: OpenSource = async (id, repository, owner, explicit, record
   return wslSource(profile.wsl, repository, () => wsl.forProfile(id), () => current()?.wsl, owner, explicit, undefined, recordCalls)
 }
 
-function automationScope(projectId:string, delivery?:IssueDelivery, pullReview?:PullReview):string|null {
+function automationScope(projectId:string, delivery?:IssueDelivery, pullReview?:PullReview, savedKey?:string):string|null {
   if (pullReview) {
     try {
       const original = desktopConfig.profiles.find(p => p.id === projectId)
@@ -1761,7 +1761,7 @@ function automationScope(projectId:string, delivery?:IssueDelivery, pullReview?:
       if (shuttingDown()) return null
       const { profile, snapshot } = projectTarget(projectId, delivery.cli)
       deliveryProfile(profile, delivery)
-      return createHash('sha256').update(JSON.stringify(deliveryScope(snapshot, delivery))).digest('hex')
+      return deliveryScopeKey(snapshot, delivery, savedKey)
     } catch { return null }
   }
   const profile=desktopConfig.profiles.find(p=>p.id===projectId)
@@ -2079,7 +2079,7 @@ async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, 
     },null,null,(id,session)=>{pending.tabId=id;pending.session=session})
     if (!consumed) throw new Error('Issue session did not start')
     if (pending.tabId && pending.session && managedTabs.get(pending.tabId)?.session === pending.session && current())
-      automationCloses.started(pending.tabId, pending.session, rule, { kind:'delivery', separateApproval:requiresMergeApproval(delivery) }, prompt)
+      automationCloses.started(pending.tabId, pending.session, rule, { kind:'delivery' }, prompt)
     return {deliveryBranch:branch}
   } catch (error) {
     if (error instanceof AutomationLaunchRefused) throw new Error('Check issue worktree and session')
@@ -2361,7 +2361,7 @@ async function launchLinuxAutomation(project:WorkspaceProfile, rule:AutomationRu
     const id=pending.tabId,session=managedTabs.get(id)?.session
     if (delivery) {
       if (session && session === pending.session && current())
-        automationCloses.started(id, session, rule, { kind:'delivery', taskId, separateApproval:requiresMergeApproval(delivery) })
+        automationCloses.started(id, session, rule, { kind:'delivery', taskId })
       return {deliveryBranch:name}
     }
     if (!session || !taskId) throw new Error('Linux investigation disconnected.')

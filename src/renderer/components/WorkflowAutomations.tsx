@@ -1,5 +1,5 @@
 import {useEffect,useReducer,useState,type JSX} from 'react'
-import {deliveryEfforts, deliverySettings, requiresMergeApproval, type IssueDelivery, type PullReview} from '../../main/automation-delivery.js'
+import {deliveryEfforts, deliverySettings, type IssueDelivery, type PullReview} from '../../main/automation-delivery.js'
 import type {AutomationTemplate} from '../../main/workflow-automation-source.js'
 import {DEFAULT_CONCURRENCY, DEFAULT_DAILY_LIMIT, MAX_CONCURRENCY, increasedLimit, startsToday, validConcurrency, validDailyLimit} from '../../main/automation-limits.js'
 import {SESSION_CLIS, sessionCliLabel, type SessionCliChoice} from '../../main/session-cli.js'
@@ -24,9 +24,9 @@ function previewHeading(preview:AutomationPreview):string {
   return issue ? 'Fix '+issue+' with deliver-pr' : 'Issue delivery · '+preview.key
 }
 
+const deliveryNotice='The session can edit files, run tests, push and open a PR. It may merge the issue’s PR after reviews and checks pass, then delete its task branches when safe.'
 function deliveryDescription(choice:IssueDelivery) {
-  return ['deliver-pr',sessionCliLabel(choice.cli),choice.model||'Project model',choice.reasoningEffort||'Project effort',
-    requiresMergeApproval(choice)?'Separate merge approval required':'May merge after reviews and checks'].join(' · ')
+  return ['deliver-pr',sessionCliLabel(choice.cli),choice.model||'Project model',choice.reasoningEffort||'Project effort'].join(' · ')
 }
 
 function reviewDescription(choice:PullReview) {
@@ -41,13 +41,13 @@ const TRIGGERS:Record<AutomationTemplate,{label:string;actors:string;placeholder
 const newReview:PullReview={cli:SESSION_CLIS[0],model:'',reasoningEffort:''}
 
 type DeliveryDraft = {enabled:boolean;choice:IssueDelivery}
-const newDelivery:DeliveryDraft={enabled:false,choice:{cli:SESSION_CLIS[0],model:'',reasoningEffort:'',requireMergeApproval:false}}
+const newDelivery:DeliveryDraft={enabled:false,choice:{cli:SESSION_CLIS[0],model:'',reasoningEffort:''}}
 
 // Keep the draft while the trigger or action hides the fields. Only submit it when enabled.
 export function deliveryDraft(state:DeliveryDraft,action:'reset'|'investigate'|'deliver-pr'|IssueDelivery):DeliveryDraft {
   if(action==='reset')return newDelivery
   if(typeof action==='string')return {...state,enabled:action==='deliver-pr'}
-  return {enabled:true,choice:{...action,requireMergeApproval:requiresMergeApproval(action)}}
+  return {enabled:true,choice:action}
 }
 
 interface CliFieldsProps<T extends PullReview> {
@@ -83,16 +83,9 @@ function CliFields<T extends PullReview>({choice,profile,models,available,onChan
 }
 
 export function DeliveryFields(props:CliFieldsProps<IssueDelivery>):JSX.Element {
-  const {choice,onChange}=props
   return <>
     <CliFields {...props}/>
-    <label className="workflow-review-consent">
-      <input type="checkbox" checked={requiresMergeApproval(choice)} onChange={e=>onChange({...choice,requireMergeApproval:e.target.checked})}/>
-      <span>Require separate merge approval</span>
-    </label>
-    <p>{requiresMergeApproval(choice)
-      ? 'The session stops before merging until you ask it to merge.'
-      : 'The session may merge the issue’s PR after reviews and checks pass, without asking you again.'}</p>
+    <p>{deliveryNotice}</p>
   </>
 }
 
@@ -203,7 +196,7 @@ export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,paused,p
       {pullReview&&<PullReviewFields choice={pullReview} profile={profile} models={models} available={available} onChange={setReview}/>}
       <p>Preview starts nothing. {pullReview?
         'Automatic and Start PR review open an interactive session in a new worktree of the default branch. Pause prevents new starts and leaves review tabs open.':delivery?
-        'Automatic and Start open an interactive session in a separate worktree. It can edit, test, push and open a PR. Review permission prompts in the tab. Pause prevents new starts and leaves delivery tabs open.':
+        'Automatic and Start issue fix open a writable session in a separate worktree. Review permission prompts in the tab. Pause prevents new starts and leaves delivery tabs open.':
         'Automatic and Start run a read-only Copilot investigation in a dedicated worktree. Each turn has a ten-minute limit.'}</p>
       <p>Desktop can close the original idle tab after {pullReview ? 'verifying the posted review' : delivery
         ? 'GitHub confirms the issue was completed and the CLI finishes work' : 'the investigation ends and you mark it complete in Tasks'}.
@@ -213,7 +206,7 @@ export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,paused,p
       {editing&&<button type="button" onClick={resetEditor}>Cancel editing</button>}
     </form>
     <ul>{rules.map(rule=><li key={rule.id}><strong>{rule.repository} · {rule.template}</strong><p>{rule.delivery?deliveryDescription(rule.delivery):rule.pullReview?reviewDescription(rule.pullReview):'Read-only investigation'}</p>
-      {rule.delivery&&<p>Writable session · may push and open a PR. Pause leaves opened tabs running.</p>}
+      {rule.delivery&&<p>{deliveryNotice} Pause leaves opened tabs running.</p>}
       {rule.pullReview&&<p>Interactive session · posts one review. Pause leaves opened tabs running.</p>}
       <p>{rule.mode}{rule.health!==rule.mode?' · '+rule.health:''} · actors: {rule.actors.map(a=>a.login).join(', ')}</p>
       <RuleLimits key={rule.revision+'-'+rule.capacity?.version} rule={rule} pending={pending} run={run} projectName={profiles.find(p=>p.id===rule.projectId)?.name??'this project'}/>
@@ -238,7 +231,8 @@ export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,paused,p
         {p.reviewRequired==='changed'?'The issue text changed.':'The earlier preview could not verify the issue text.'}
         {' '}This summary may omit or redact changes. Review {issueReference(p.key)??p.key} on GitHub before starting manually.
       </p>}
-      {p.delivery&&<p>{deliveryDescription(p.delivery)} · {p.deliveryBranch||'May edit, push and open a PR'}</p>}
+      {p.delivery&&<p>{deliveryDescription(p.delivery)}{p.deliveryBranch&&' · '+p.deliveryBranch}</p>}
+      {p.delivery&&startable&&<p>{deliveryNotice}</p>}
       {p.deliveryOutcome&&<p>Issue closed{p.deliveryOutcome==='closed'?'':' as '+p.deliveryOutcome.replace('_',' ')} · Worker slot released</p>}
       {p.pullReview&&<p>{reviewDescription(p.pullReview)}{p.worktreeName?' · Worktree '+p.worktreeName:''}</p>}
       {p.refusal&&p.state==='preview'&&<p role="status">{p.refusal}. No session or checkout was created; this refusal did not consume launch budget.

@@ -32,19 +32,33 @@ test('replacement previews explain why manual review is required even with ident
   assert.match(html,/may omit or redact changes. Review org\/issue#7 on GitHub before starting manually/)
 })
 
+test('delivery rules and startable previews disclose merge and branch cleanup',()=>{
+  const delivery={cli:'codex' as const,model:'model',reasoningEffort:'high'}
+  const rule={id:'rule',revision:'rev',projectId:'project',scopeKey:'a'.repeat(64),repository:'org/repo',
+    template:'assigned-issue' as const,actors:[],mode:'preview' as const,seen:{},activatedAt:1,health:'preview',
+    launches:0,day:0,dayLaunches:0,dailyLimit:3,delivery}
+  const previews=['old','rev'].map(revision=>({id:revision,ruleId:'rule',revision,key:'github/org/repo/issue/1',
+    version:'version',title:'Bug',summary:'Summary',createdAt:1,state:'preview' as const,delivery}))
+  const html=renderToStaticMarkup(<WorkflowAutomations profiles={[]} rules={[rule]} previews={previews} paused={false} pausedProjects={[]} />)
+  assert.equal(html.match(/may merge the issue’s PR after reviews and checks pass, then delete its task branches when safe/g)?.length,2)
+  assert.equal(html.match(/Start issue fix/g)?.length,1)
+  assert.doesNotMatch(html,/merge approval/i)
+})
+
 test('delivery history identifies each original repository and action after a rule edit', () => {
   const previews = ['alpha','beta'].map(name=>({
     id:name, ruleId:'rule', revision:'old', key:'github/org/'+name+'/issue/1', version:'version',
     title:'Investigate issue #1', summary:'Same text', createdAt:1, state:'started' as const,
     deliveryBranch:'desktop-'+name,
     deliveryOutcome:name==='alpha'?'completed' as const:'not_planned' as const,
-    delivery:{cli:'codex' as const,model:'model',reasoningEffort:'high',...(name==='beta'?{requireMergeApproval:false}:{})},
+    delivery:{cli:'codex' as const,model:'model',reasoningEffort:'high'},
   }))
   const html=renderToStaticMarkup(<WorkflowAutomations profiles={[]} rules={[]} previews={previews} paused={false} pausedProjects={[]} />)
   assert.match(html,/Fix org\/alpha#1 with deliver-pr/)
   assert.match(html,/Fix org\/beta#1 with deliver-pr/)
-  assert.match(html,/Separate merge approval required · desktop-alpha/)
-  assert.match(html,/May merge after reviews and checks · desktop-beta/)
+  assert.match(html,/model · high · desktop-alpha/)
+  assert.match(html,/model · high · desktop-beta/)
+  assert.doesNotMatch(html,/merge approval|may merge/i)
   assert.match(html,/Issue closed as completed · Worker slot released/)
   assert.match(html,/Issue closed as not planned · Worker slot released/)
   assert.doesNotMatch(html,/Investigate issue #1/)

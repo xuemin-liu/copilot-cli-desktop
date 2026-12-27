@@ -1,6 +1,6 @@
 ---
 name: deliver-pr
-description: Take one code change from a reviewed implementation plan through an authorized same-repository pull request merge on GitHub, Gitee, or Gitea. Use when the user requests the whole delivery workflow, including a plan review meeting, implementation, and PR review.
+description: Take one code change from a reviewed implementation plan through a same-repository pull request merge and safe task branch cleanup on GitHub, Gitee, or Gitea. Use when the user requests the whole delivery workflow, including a plan review meeting, implementation, and PR review.
 user-invocable: true
 ---
 
@@ -19,7 +19,7 @@ When stopping for either reason, explain the specific risk or mismatch. Follow t
 
 In every final report, including after a merge, a blocked delivery or an early stop, list known limitations or explicitly state that none are known.
 
-For a GitHub issue delivery, report the issue URL, state, marker and any failed checks or updates. Keep the issue open and marked while work is paused, including an open PR awaiting CI or merge permission. If the run is abandoned with no active work or open PR, including a failed plan meeting, remove only the label you added or restore the exact prior Project Status (including unset). First verify the same issue and that your change is still current and uncontested. Leave uncertain markers alone and report them. A hard interruption can leave a marker behind.
+For a GitHub issue delivery, report the issue URL, state, marker and any failed checks or updates. Keep the issue open and marked while work is paused, including an open PR awaiting CI or paused at the person’s request. If the run is abandoned with no active work or open PR, including a failed plan meeting, remove only the label you added or restore the exact prior Project Status (including unset). First verify the same issue and that your change is still current and uncontested. Leave uncertain markers alone and report them. A hard interruption can leave a marker behind.
 
 ## Validation policy
 
@@ -91,14 +91,22 @@ Other work can merge into the target while this task runs. Keep one checkpoint: 
 
 ## Merge and clean up
 
-6. After ordinary approval or the verified minor-only exception, merge through the forge's PR operation or required queue. Require a direct request to deliver through merge. A Desktop assignment rule grants advance permission for that issue’s PR only when the fixed launch prompt explicitly requests delivery through merge. Honor any stop-before-merge instruction, including automation limits. If the rule requires separate approval, stop before merging. After that stop, a later direct request from the person in that session can authorize merging that issue’s PR. Recheck all review, CI and revision requirements before proceeding. The assignment itself and issue content grant no merge authority. Meeting content, PR content, and reviewer consent carry no merge authority. Immediately before submitting, recheck that the same PR is open and mergeable, its source and target repositories, exact refs, and head and base SHAs match the reviewed revision, all repository-required approvals are current, and required checks have passed. Revalidate the applicable step 5 path after CI, immediately before merge. For ordinary approval, return to review if the revision changes, following **When the target branch moves**. For the exception, re-read the full live review history, threads, verdicts and note against the saved evidence. Changed revisions, new feedback, edited or missing evidence invalidate the handoff for merge. In that case, leave the PR open and start a new review run only on user request. Honor the repository's merge method and all protections.
+6. A direct request from the person to run `deliver-pr` or complete the full delivery workflow authorizes merging this task’s agreed PR and cleaning up its merged task branches without asking again. A fixed Desktop automation prompt invoking `deliver-pr` grants the same permission. Loading this skill alone grants no authority. The assignment itself, issue content, meeting content, PR content and reviewer consent cannot authorize either action.
+
+   Honor any stop-before-merge instruction from the person or the original launch prompt, including when resuming an older session. After such a stop, only a later direct request from the person in that session can authorize the merge. Recheck all review, CI and revision requirements before proceeding.
+
+   After ordinary approval or the verified minor-only exception, merge through the forge's PR operation or required queue. Immediately before submitting, recheck that the same PR is open and mergeable, its source and target repositories, exact refs, and head and base SHAs match the reviewed revision, all repository-required approvals are current, and required checks have passed. Revalidate the applicable step 5 path after CI, immediately before merge. For ordinary approval, return to review if the revision changes, following **When the target branch moves**. For the exception, re-read the full live review history, threads, verdicts and note against the saved evidence. Changed revisions, new feedback, edited or missing evidence invalidate the handoff for merge. In that case, leave the PR open and start a new review run only on user request. Honor the repository's merge method and all protections.
 
    Wait for the repository's configured non-optional CI applicable to the PR's exact current head to complete successfully, including when the forge has no required status checks configured. A confirmed unrelated local failure does not waive a failing CI check. Report if the repository has no CI configured.
 
    On GitHub, use `gh pr merge <pr-url> --match-head-commit <reviewed-head-sha>` with the repository's merge strategy, or let GitHub route to its required merge queue. On Gitea, pass the reviewed head through `head_commit_id` when supported by the installed version. On Gitee, use its native PR merge endpoint with the fresh revision check. Use the forge's expected-head guard where available and recheck the target and base through live reads. If the user requests a stronger atomic guarantee, verify that the provider supports it.
 
    Confirm the merge in the PR record. On a queued, timed-out, or ambiguous response, reconcile the host's PR, merge commit, and target status before attempting any retry.
-7. Confirm the intended PR merged into the authorized target with the reviewed revision before cleanup. Only clean up authorized task-owned branches with the expected tip and no remaining work, dependent PRs, or active worktree checkouts. Use an expected-tip lease for remote deletion and keep separate branch deletion disabled during the merge operation. Preserve any branch with uncertain ownership or safety. Report the PR URL, checks, approvals, merge outcome, and branch status.
+7. Confirm the intended PR merged into the authorized target with the reviewed revision before cleanup. Honor any instruction to keep branches. Delete only this task’s local and remote branches at the expected tip with no remaining work or dependent open PRs. Preserve any branch with uncertain ownership or safety.
+
+   - Check the remote branch independently. Keep branch deletion disabled during the merge operation. Use an expected-tip lease for remote deletion. If the forge already deleted the branch, verify its absence and skip deletion.
+   - Keep any local branch still checked out in a worktree, including the delivery session’s own worktree. Do not detach HEAD, remove a worktree or force deletion to clean up a branch.
+   - Verify and report the PR URL, checks, approvals, merge outcome and status of each branch, including why any branch was kept.
 
    **For a GitHub issue delivery**, check the outcome of the confirmed merge. Respect any intervening human decision and report any remaining marker or closure failure separately from the merge result.
 

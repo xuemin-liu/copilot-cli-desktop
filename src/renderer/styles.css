@@ -2598,7 +2598,7 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
   min-width: 0;
   box-sizing: border-box;
 }
-.workflow-automations label.workflow-review-consent, .workflow-review-start label.workflow-review-consent {
+.workflow-review-start label.workflow-review-consent {
   display: flex;
   align-items: flex-start;
   gap: 6px;

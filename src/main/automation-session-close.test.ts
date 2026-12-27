@@ -32,14 +32,14 @@ function fixture() {
     })
     return { closed, reads }
   }
-  closes.started(tab.id, session, rule, { kind:'delivery', separateApproval:true })
+  closes.started(tab.id, session, rule, { kind:'delivery' })
   return { closes, rule, tab, session, activity, work, deliver, poll }
 }
 
-test('a working turn spanning closure qualifies after settling, including a separate merge request', async () => {
+test('a working turn spanning closure qualifies after settling, including a recognized prompt answer', async () => {
   const h = fixture()
   h.work()
-  h.closes.input(h.tab.id)
+  h.closes.input(h.tab.id, () => true)
   h.work()
   h.deliver()
   assert.deepEqual(await h.poll(1000), { closed:0, reads:0 })
@@ -48,21 +48,21 @@ test('a working turn spanning closure qualifies after settling, including a sepa
   assert.deepEqual(await h.poll(130000), { closed:1, reads:1 })
 })
 
-test('taking over a delivery before the closure poll is not separate merge approval', async () => {
+test('a new message at the idle prompt takes over the delivery before the issue closes', async () => {
   const h = fixture()
   h.work()
   h.closes.input(h.tab.id)
   h.work()
-  h.deliver(false, 104000)
+  h.deliver()
   assert.deepEqual(await h.poll(), { closed:0, reads:0 })
 })
 
-for (const kind of ['review', 'automatic merge', 'separate approval']) {
+for (const kind of ['review', 'delivery']) {
   test('a message queued during work takes over the session for ' + kind, async () => {
     const h = fixture()
     h.closes.started(h.tab.id, h.session, h.rule, kind === 'review'
       ? { kind:'review', verify:async () => true }
-      : { kind:'delivery', separateApproval:kind === 'separate approval' })
+      : { kind:'delivery' })
     h.activity('working')
     h.closes.input(h.tab.id)
     h.activity('idle')
