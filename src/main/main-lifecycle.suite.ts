@@ -1080,8 +1080,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           createMain: () => createSessionTab(),
           stubWsl(call, browse, connected = () => true, { existing = connected, opened = () => {} } = {}) {
             const rootOf = id => desktopConfig.profiles.find(profile => profile.id === id)?.wsl?.root;
-            wsl.forProfile = id => ({ open: async () => opened(), call: async request => call(id, request) });
-            wsl.forSession = (id, root) => ({ open: async () => opened(), call: async request => call(id, request, root == null || root === rootOf(id) ? undefined : root) });
+            wsl.forProfile = id => ({ open: async () => opened(), call: async (request, beforeSend) => { beforeSend?.(); return call(id, request); } });
+            wsl.forSession = (id, root) => ({ open: async () => opened(), call: async (request, beforeSend) => { beforeSend?.(); return call(id, request, root == null || root === rootOf(id) ? undefined : root); } });
             wsl.existingSession = (id, root) => {
               const target = desktopConfig.profiles.find(profile => profile.id === id)?.wsl;
               return existing() && target ? { ...wsl.forSession(id, root), started: true, target: { ...target, root: root ?? target.root } } : undefined;
@@ -1463,7 +1463,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const session = new PtySession({ file: 'inert-pty', args: [], cwd: app.getPath('userData'), spawnPty: spawnNodePty,
               sessionId, screenCli: cli, monitorSessionPermissions: false, detectApprovals: true });
             tabsState = createTab(tabsState, { id, title: 'WSL ' + (cli === 'copilot' ? 'Copilot' : cli),
-              cli: cli === 'copilot' ? undefined : cli, wslDistro: 'Ubuntu', workspaceProfileId: profileId,
+              cli: cli === 'copilot' ? undefined : cli, wslDistro: desktopConfig.profiles.find(p => p.id === profileId)?.wsl?.name ?? 'Ubuntu', workspaceProfileId: profileId,
               remote: false, lastSessionId: sessionId, sessionPermissionPreset: 'default', sessionPermissionMode: null,
               permissionWarning: null, cliVersion: '1.0.104', canFork: false, launchWorktree: false, autoTitle: false,
               ...(browserProfileId ? { browserProfileId } : {}), ...(worktree ? { wslWorktree: worktree } : {}) }, desktopConfig.maxSessionTabs);
@@ -10865,6 +10865,111 @@ test('file links reveal existing workspace files and report missing targets', as
     assert.deepEqual(harness.shellCalls[2], { action: 'open', target: 'https://example.com/' })
   })
 })
+
+test('terminal PR discovery rejects unowned, inactive and stale sessions before any lookup', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  h.createTestWindow()
+  const initial = await h.createMain()
+  const tab = initial.tabs.find(t => t.id === initial.activeTabId)!
+  const list = (pid: number | null, page: unknown = null) => h.request('desktop:terminal-pr-list', tab.id, randomUUID(), page, pid)
+  const cancelled = { kind: 'cancelled', workspace: null }
+  await assert.rejects(async () => h.requestWithFrame('desktop:terminal-pr-list', 'https://example.org/'))
+  assert.deepEqual(await list(-1), cancelled)
+  assert.deepEqual(await list(tab.processId, { repository: 'other/repo' }), { kind: 'unavailable', workspace: null })
+  assert.deepEqual(await list(tab.processId), { kind: 'unknown', workspace: null })
+  const messages = h.answerMessageBoxes(0)
+  const url = 'https://github.com/example/repo/pull/806'
+  assert.deepEqual(await h.request('desktop:terminal-pr-preview', tab.id, randomUUID(), url, tab.processId), { kind: 'cancelled' })
+  assert.equal(messages.length, 1)
+  assert.match(messages[0]!.detail, /Unknown/)
+  await h.createMain()
+  assert.deepEqual(await list(tab.processId), cancelled)
+  await h.request('desktop:activate-tab', tab.id)
+  await h.request('desktop:pop-out-tab', tab.id)
+  assert.deepEqual(await list(tab.processId), cancelled)
+  assert.deepEqual(await h.requestIn(tab.id, 'desktop:terminal-pr-list', tab.id, randomUUID(), null, tab.processId),
+    { kind: 'unknown', workspace: null })
+}))
+
+for (const name of ['Ubuntu', 'Rocky10']) test(`terminal PR discovery in ${name} stays on the verified session worker and rechecks consent`, async () => fixture(async h => {
+  const profile = createWorkspaceProfile({ name, guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
+  const tree = name === 'Ubuntu' ? undefined : { path: '/home/u/repo.worktrees/topic', name: 'topic', branch: 'topic' }
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const id = await h.createWslCli(profile.id, 'codex', undefined, tree)
+  const pid = (await h.request<DesktopState>('desktop:get-state')).tabs.find(tab => tab.id === id)!.processId
+  const calls: string[] = []
+  const workspace = { repository: 'org/repo', branch: 'topic' }
+  const list = { kind: 'ready', workspace, next: null, pulls: [{ number: 12, title: 'Topic', base: 'main', matchesBranch: true }] }
+  const target = 'https://github.com/org/repo/pull/12'
+  let origin: string | null = workspace.repository
+  let allowWorktree = true
+  const read = () => h.request('desktop:terminal-pr-list', id, randomUUID(), null, pid)
+  const preview = () => h.request('desktop:terminal-pr-preview', id, randomUUID(), target, pid)
+  h.stubWsl((profileId, raw, root) => {
+    if (raw.op === 'worktrees') return allowWorktree ? [tree] : []
+    const request = raw as import('./wsl-protocol.js').WslRequest
+    assert.equal(profileId, profile.id)
+    assert.equal(root, tree?.path)
+    calls.push(request.op)
+    if (request.op === 'terminal-pr-list') return list
+    if (request.op === 'terminal-pr-origin') return origin
+    if (request.op === 'terminal-pr-detail') {
+      assert.equal(request.expectedOrigin, origin)
+      assert.equal(request.url, target)
+      return { kind: 'signed-out' }
+    }
+    throw new Error('Unexpected operation')
+  }, path => path)
+  const messages = h.answerMessageBoxes(1)
+  assert.deepEqual(await read(), list)
+  assert.deepEqual(calls, ['terminal-pr-list'])
+  assert.deepEqual(await preview(), { kind: 'signed-out' })
+  assert.equal(messages.length, 0)
+  origin = 'elsewhere/project'
+  assert.deepEqual(await preview(), { kind: 'signed-out' })
+  assert.match(messages[0]!.detail, new RegExp(name))
+  assert.deepEqual(calls.slice(-3), ['terminal-pr-origin', 'terminal-pr-origin', 'terminal-pr-detail'])
+  origin = null
+  h.answerMessageBoxes(1, () => { origin = 'changed/project' })
+  assert.deepEqual(await preview(), { kind: 'cancelled' })
+  assert.deepEqual(calls.slice(-2), ['terminal-pr-origin', 'terminal-pr-origin'])
+  if (tree) {
+    allowWorktree = false
+    const before = calls.length
+    assert.deepEqual(await read(), { kind: 'unavailable', workspace: null })
+    assert.equal(calls.length, before, 'no fallback to the project or Windows account')
+  }
+}))
+
+test('terminal PR discovery aborts the Linux read on a workspace change and rejects the late result', async () => fixture(async (h, directory) => {
+  const profile = configureWsl(h)
+  const other = createWorkspaceProfile(directory, 'default')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile, other], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const tab = await h.createWslCli(profile.id, 'codex')
+  const pid = (await h.request<DesktopState>('desktop:get-state')).tabs.find(item => item.id === tab)!.processId
+  let key: string | undefined
+  let finish!: (value: unknown) => void
+  const cancellations: string[] = []
+  h.stubWsl((_id, raw) => {
+    const request = raw as import('./wsl-protocol.js').WslRequest
+    if (request.op === 'terminal-pr-list') {
+      key = request.key
+      return new Promise(resolve => { finish = resolve })
+    }
+    if (request.op === 'terminal-pr-cancel') { cancellations.push(request.key); return null }
+    throw new Error('Unexpected operation')
+  }, path => path)
+  const lookup = h.request('desktop:terminal-pr-list', tab, randomUUID(), null, pid)
+  await waitFor(async () => key, value => !!value, 'Linux picker lookup started')
+  await h.request('desktop:cancel-terminal-pr-preview', tab, randomUUID())
+  assert.deepEqual(cancellations, [])
+  await h.request('desktop:activate-profile', other.id)
+  finish({ kind: 'unknown', workspace: null })
+  assert.deepEqual(await lookup, { kind: 'cancelled', workspace: null })
+  assert.deepEqual(cancellations, [key])
+}))
 
 test('desktop:open-file opens a workspace file whose filename contains spaces', async () => {
   await fixture(async (harness, directory) => {

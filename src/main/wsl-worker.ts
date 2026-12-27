@@ -3,6 +3,7 @@ import { LinuxCheckpoints } from './wsl-linux-checkpoints.js'
 import { checkpointOffset } from './wsl-checkpoint-log.js'
 import { linuxForge } from './wsl-forge.js'
 import { linuxWorkflowRead } from './wsl-workflow.js'
+import { LinuxTerminalPulls } from './wsl-terminal-pr-preview.js'
 import { observeConversation } from './wsl-workflow-observer.js'
 import { LinuxTieredInput, linuxCatalog } from './wsl-linux-tiered.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
@@ -215,6 +216,7 @@ registerGitIpc({
 })
 
 const discoveries = new LinuxDiscoveries()
+const terminalPulls = new LinuxTerminalPulls()
 
 async function switchProgram(cli: SessionCli) {
   if (!SESSION_CLIS.includes(cli)) throw new Error('Unknown Linux agent.')
@@ -339,6 +341,14 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
   if (picker && request.op === 'browse') return browse(request.path)
   if (picker && request.op === 'inspect-tools') return inspectLinuxTools(configuredPath)
   if (picker || request.op === 'browse') throw new Error('The WSL folder picker cannot access project tools.')
+  if (request.op === 'terminal-pr-cancel') return terminalPulls.cancel(request.key)
+  if (request.op === 'terminal-pr-origin' || request.op === 'terminal-pr-list' || request.op === 'terminal-pr-detail') {
+    return terminalPulls.read(root, request, async signal => {
+      await verifyRoot()
+      const runtime = await gitRuntime(signal)
+      return runtime && { runner: runtime.runner, trust: trustStore }
+    })
+  }
   if (request.op === 'checkpoints') return checkpoints.request(request)
   if (request.op === 'pause') return git.setPaused(request.paused)
   if (request.op === 'session-worktrees') {
@@ -601,6 +611,7 @@ const sideForks = new AbortController()
 async function stop(): Promise<void> {
   if (stopping) return
   stopping = true
+  terminalPulls.close()
   removal?.controller.abort()
   for (const controller of additions) controller.abort()
   for (const write of writes.values()) write.controller.abort()

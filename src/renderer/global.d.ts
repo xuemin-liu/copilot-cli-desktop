@@ -297,6 +297,7 @@ export interface CopilotDesktopBridge {
   readClipboardText(): Promise<string>
   copyText(text: string): Promise<void>
   showTerminalContextMenu(text: string): Promise<void>
+  listTerminalPulls(tabId: string, id: string, page: import('../main/terminal-pr-preview-types.js').TerminalPullPage | null, processId: number | null): Promise<import('../main/terminal-pr-preview-types.js').TerminalPullDiscovery>
   previewTerminalPull(tabId: string, id: string, url: string, processId: number | null): Promise<import('../main/terminal-pr-preview-types.js').TerminalPullPreview>
   cancelTerminalPullPreview(tabId: string, id: string): Promise<void>
   openExternalUrl(url: string): Promise<void>

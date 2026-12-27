@@ -1,4 +1,5 @@
 import type { DeliveryTarget } from './deliver-pr.js'
+import type { TerminalPullDiscovery, TerminalPullPage, TerminalPullPreview } from './terminal-pr-preview-types.js'
 import type { ForgePullEvidenceSnapshot } from './pr-forge-evidence.js'
 import type { PrVerificationMode } from './pr-verification.js'
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
@@ -243,6 +244,10 @@ export interface WslProfileCheck {
 
 export type WslRequest =
   | WslProbe
+  | { op: 'terminal-pr-origin'; key: string }
+  | { op: 'terminal-pr-list'; key: string; page: TerminalPullPage | null }
+  | { op: 'terminal-pr-detail'; key: string; url: string; expectedOrigin?: string | null }
+  | { op: 'terminal-pr-cancel'; key: string }
   | { op: 'packs'; cli: SessionCli; explicitOnly: boolean }
   | { op: 'change-pack'; cli: SessionCli; explicitOnly: boolean; target: string; change: PackChange }
   | { op: 'plugins'; explicitOnly: boolean }
@@ -353,6 +358,10 @@ interface Responses {
   'reviewer-turn': string
   'reviewer-close': null
   'review-revision': WslRevision | { problem: ReviewProblem }
+  'terminal-pr-origin': string | null
+  'terminal-pr-list': TerminalPullDiscovery
+  'terminal-pr-detail': TerminalPullPreview
+  'terminal-pr-cancel': null
   clis: SessionCliChoice[]
   'inspect-tools': import('./wsl-tools.js').WslToolInfo[]
   'cli-version': string | null

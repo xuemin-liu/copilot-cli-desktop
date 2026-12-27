@@ -7,7 +7,8 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const artifacts = resolve('test-results/terminal-links')
+const wsl = process.argv.indexOf('--wsl-pr')
+const artifacts = resolve(wsl >= 0 ? 'test-results/terminal-links-wsl' : 'test-results/terminal-links')
 const delay = ms => new Promise(resolveWait => setTimeout(resolveWait, ms))
 
 if (!process.versions.electron) {
@@ -15,6 +16,15 @@ if (!process.versions.electron) {
   await mkdir(artifacts, { recursive: true })
   await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: false }))
   await build({
+    plugins: [{ name: 'optional-terminal-links', setup(builder) {
+      builder.onResolve({ filter: /terminal-pr-links\.js$/ }, args => ({ path: args.path, namespace: 'fixture' }))
+      builder.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({
+        contents: `
+          import { installTerminalPullLinks as install } from './src/renderer/terminal-pr-links.ts'
+          export const installTerminalPullLinks = terminal => window.noPullAdapter ? null : install(terminal)
+        `, resolveDir: process.cwd(),
+      }))
+    } }],
     stdin: { contents: `
       import { createRoot } from 'react-dom/client';
       import { StrictMode, useState } from 'react';
@@ -37,9 +47,9 @@ if (!process.versions.electron) {
         window.showWorkspace = tab => setWorkspace(tab);
         if (workspace) {
           const noop = () => {};
-          const { split, focusSide, popout, ...options } = workspace;
+          const { split, focusSide, popout, stopped: isStopped, ...options } = workspace;
           const tab = { ...options, id: 'tab-1', workspaceProfileId: 'fixture', lastSessionId: '11111111-1111-4111-8111-111111111111',
-            status: 'running', processId: 1, cliVersion: '1.0.129', remote: false, canFork: true, sessionPermissionPreset: 'default', sessionPermissionMode: null, permissionWarning: null, lastActivityAt: 1 };
+            status: isStopped ? 'crashed' : 'running', processId: isStopped ? null : 1, cliVersion: '1.0.129', remote: false, canFork: true, sessionPermissionPreset: 'default', sessionPermissionMode: null, permissionWarning: null, lastActivityAt: 1 };
           if (popout) return <SessionWindow tab={tab} multipleDocuments onReturn={noop} onClose={noop} onRestart={noop} onShowLog={noop}
             toolsControl={<button>New tab</button>} chatControl={<button>Chat</button>} />;
           const side = { ...tab, id: 'tab-2', title: 'Side chat', sideChat: true, sideParentTabId: tab.id, processId: 2 };
@@ -67,8 +77,9 @@ if (!process.versions.electron) {
   await writeFile(join(artifacts, 'index.html'), '<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="fixture.css"></head><body><div id="root"></div><script src="fixture.js"></script></body></html>')
   const env = { ...process.env }
   delete env.ELECTRON_RUN_AS_NODE
-  const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url)], { env, stdio: 'inherit', windowsHide: true })
-  const timeout = setTimeout(() => child.kill(), 120_000)
+  const args = wsl >= 0 ? process.argv.slice(wsl) : []
+  const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...args], { env, stdio: 'inherit', windowsHide: true })
+  const timeout = setTimeout(() => child.kill(), wsl >= 0 ? 300_000 : 120_000)
   try {
     const code = await new Promise((resolveExit, reject) => { child.once('error', reject); child.once('exit', resolveExit) })
     assert.equal(code, 0, 'Electron link check failed')
@@ -87,6 +98,7 @@ if (!process.versions.electron) {
     // What the terminal sent to the session process. The history turns mouse reporting on, as Copilot does.
     const written = []
     const pullRequests = []
+    const pullLists = []
     const cancelledPulls = []
     let finishPull
     const leftButton = data => { const report = /^\u001b\[<(\d+);\d+;\d+[Mm]$/.exec(data); return Boolean(report) && (Number(report[1]) & 99) === 0 }
@@ -105,6 +117,10 @@ if (!process.versions.electron) {
     ipcMain.handle('desktop:resize-tab', (_event, _tabId, cols, rows) => { sizes.push(`${cols}x${rows}`) })
     ipcMain.handle('desktop:write-tab', (_event, _tabId, data) => { written.push(data); return { gitCursorContextAttached: false } })
     ipcMain.handle('desktop:open-external-url', (_event, url) => { calls.push({ type: 'url', text: url }) })
+    ipcMain.handle('desktop:terminal-pr-list', (_event, tabId, id, page, processId) => {
+      pullLists.push({ tabId, id, page, processId })
+      return { kind: 'unknown', workspace: null }
+    })
     ipcMain.handle('desktop:terminal-pr-preview', (_event, tabId, id, url, processId) => {
       pullRequests.push({ tabId, id, url, processId })
       return new Promise(resolve => { finishPull = resolve })
@@ -183,6 +199,12 @@ if (!process.versions.electron) {
       // Electron persists zoom for the fixture's origin. Link input uses its unzoomed coordinates.
       window.webContents.setZoomFactor(1)
       await until(() => ui('document.querySelector(".xterm-rows")?.textContent.includes("folder with spaces")'), 'terminal output')
+      if (wsl >= 0) {
+        const { checkWslPullPicker } = await import('./wsl-terminal-pr-check.mjs')
+        await checkWslPullPicker({ window, ipcMain, ui }, ...process.argv.slice(wsl + 1))
+        await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, checks: ['live WSL PR picker'] }))
+        return
+      }
       await delay(300)
       // From here on nothing changes the window, so nothing may change the terminal's size: not a click, not a notice.
       const size = sizes.at(-1)
@@ -528,7 +550,8 @@ if (!process.versions.electron) {
       window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'P', modifiers })
       await until(() => ui('document.querySelector(".terminal-pull-dialog[open]") !== null'), 'keyboard PR picker')
       assert.deepEqual((await ui('Array.from(document.querySelectorAll(".terminal-pull-targets button"), b => b.textContent)')).sort(), [pull(1), pull(2), pull(4)].sort())
-      assert.equal(pullRequests.length, 0, 'opening the picker requests no metadata')
+      assert.equal(pullLists.length, 1, 'opening the picker initiates exactly one lookup')
+      assert.equal(pullRequests.length, 0, 'opening the picker never requests PR details')
       await ui(`Array.from(document.querySelectorAll('.terminal-pull-targets button')).find(b => b.textContent === ${JSON.stringify(pull(2))}).click()`)
       await until(() => pullRequests.length === 1, 'explicit PR selection')
       assert.equal(pullRequests[0].url, pull(2))
@@ -617,7 +640,7 @@ if (!process.versions.electron) {
 
       // A change of activity must not move the pop-out controls or wrap the toolbar onto another line.
       window.setContentSize(550, 500)
-      await ui('window.showWorkspace({ title: "Pop-out", popout: true, activity: "idle" })')
+      await ui('window.noPullAdapter = true; window.showWorkspace({ title: "Pop-out", popout: true, activity: "idle" })')
       await until(() => ui('!!document.querySelector(".session-window .terminal-pull-action")'), 'pop-out preview before measuring activity')
       let previousWidth = 0
       for (const fontSize of [12, 20]) {
@@ -641,6 +664,10 @@ if (!process.versions.electron) {
         assert.ok(baseline.status[2] > previousWidth, 'status width follows the toolbar font size')
         previousWidth = baseline.status[2]
       }
+
+      // Keep the real React dialog, preload, modal focus handling and xterm. The pop-out has no link scanner.
+      const { checkPullPicker } = await import('./terminal-pr-picker-check.mjs')
+      await checkPullPicker({ window, ipcMain, ui, until, written, calls, artifacts })
 
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, checks: ['URL click', 'neutral missing file notice', 'notice over the terminal without resizing it', 'dismiss notice', 'workspace rejection alert', 'real IPC error formatting', 'backtick path with spaces', 'path inside inline-code command', 'line and column passed on', 'Ctrl click reveals', 'OSC 8 relative file and web links', 'OSC 8 hover destination preview', 'right-click does not open embedded link', 'unsupported OSC 8 protocols ignored', 'rejected file:// OSC 8 preserves visible path fallback', 'success clears notice', 'pending feedback', 'stale rejection ignored', 'deactivation clears pending and completed notices', 'no unhandled rejections', 'React StrictMode cleanup', 'persistent aligned and draggable scrollback thumb', 'explicit keyboard PR preview and OSC 8 provenance', 'cancellation and focus restoration', 'stable pop-out toolbar across session activity and font sizes'] }, null, 2))
       console.log('PASS: Electron terminal links, feedback, and live and stopped scrollbars')
