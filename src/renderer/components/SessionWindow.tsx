@@ -61,6 +61,8 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
       {(!multipleDocuments || (!tab.remote && !tab.sideChat)) && <button type="button" className="icon-button"
         aria-label="Show browser" title="Bring this session's browser page forward"
         onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setToolError(String(error))) }}><BrowserIcon /></button>}
+      {!tab.remote && <button type="button" className="icon-button session-restart" aria-label={`Restart ${tab.title}`} title="Restart session"
+        disabled={tab.status === 'starting' || tab.status === 'stopping'} onClick={onRestart}>↻</button>}
       {bundledSkillsPickerShown(tab) && <BundledSkillsMenu tab={tab} onManage={onManageSkillPacks} />}
       {chatControl}
       {showDesktop && <DesktopControlToggle view={desktopControl!.view} open={desktopPanel} onToggle={() => setDesktopPanel(open => !open)} />}
@@ -71,8 +73,6 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
         <span role="status"><SessionStatus tab={tab} /></span>
       </span>
       {tab.sideChat && <span className="side-chat-badge" title={tab.permissionWarning ?? undefined}>{sideChatBadge(tab)}</span>}
-      {!tab.remote && <button type="button" className="icon-button" aria-label={`Restart ${tab.title}`} title="Restart session"
-        disabled={tab.status === 'starting' || tab.status === 'stopping'} onClick={onRestart}>↻</button>}
       {!multipleDocuments && <button type="button" onClick={onReturn} title="Close window without stopping the session (Ctrl+W)">Return to main window</button>}
       {multipleDocuments && onClose && <button type="button" className="icon-button session-close"
         data-close-session-id={tab.id}

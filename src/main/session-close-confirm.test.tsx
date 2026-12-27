@@ -486,7 +486,7 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
     )
     assert.doesNotMatch(multiDocMainHtml, /Close window|Return to main window/)
     for (const html of [singleDocWindowHtml, multiDocMainHtml]) {
-      assert.match(html, /aria-label="Show browser"[^>]*><svg\b/)
+      assert.match(html, /aria-label="Show browser"[^>]*><svg\b.*?<\/svg><\/button><button[^>]*aria-label="Restart Main session"/)
       assert.doesNotMatch(html, />Show browser</)
     }
     assert.match(multiDocMainHtml, /data-close-session-id="tab-main"/)
