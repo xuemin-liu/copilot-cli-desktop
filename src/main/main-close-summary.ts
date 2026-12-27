@@ -1,0 +1,418 @@
+/**
+ * Close summaries and history titles: what a closing session is asked to save, how its answer is verified, and
+ * renaming a session from its history.
+ *
+ * Part of the main process, split out of main.ts. Three rules keep it working:
+ * - It imports shared state from main.ts, so importing this file loads main.ts and starts the app. It cannot be
+ *   unit-tested by itself; test through the main lifecycle suite.
+ * - Nothing at the top level here may read a value from main.ts or from another main-*.ts file: this file loads before
+ *   main.ts runs. Read them inside functions only.
+ * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
+ */
+import { randomUUID } from 'node:crypto'
+import { wslLaunchIds } from './wsl-session.js'
+import { wslKey } from './wsl-location.js'
+import { validSessionTitle } from './session-title.js'
+import {
+  type CloseSummaryPreview,
+  generateCloseSummary,
+  generateSessionTitle,
+} from './session-close-summary.js'
+import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
+import type { IpcMainInvokeEvent } from 'electron'
+import type { PtySession } from './pty-session.js'
+import { isForkSessionId } from './copilot-rpc.js'
+import {
+  catalogNativeKey,
+  isCatalogTab,
+} from './desktop-session-catalog.js'
+import type { SessionCatalogCache } from './session-catalog.js'
+import type { CopilotSessionName } from './session-name-sync.js'
+import {
+  setTabSessionId as updateTabSessionId,
+  type TabsState,
+} from './session-tab-machine.js'
+import type { RestoredTab } from './types.js'
+import {
+  ALLOWED_CLOSE_SUMMARY_OWNERSHIP_DETAILS,
+  configWritesBlocked,
+  copilotNames,
+  desktopConfig,
+  inputTransitionPending,
+  knownReviewerSessionIds,
+  knownSessionName,
+  managedTabs,
+  ownsSessionTerminal,
+  promptDrafts,
+  readSessionName,
+  renameSessionTab,
+  renamesSent,
+  shuttingDown,
+  tabsState,
+  writeAppLog,
+  wslSessionClient,
+} from './main.js'
+import { persistProfileTabs } from './main-window-tray.js'
+import {
+  ambiguousCloseSummarySessions,
+  discoveredCloseSummarySessions,
+  unverifiedSwitchSources,
+  verifiedCloseSummaryIds,
+} from './main-other-cli.js'
+import {
+  closedNativeKey,
+  desktopSessionArchive,
+} from './main-session-catalog.js'
+
+export const sessionCatalogCache: SessionCatalogCache = new Map()
+
+// A tab can switch conversations in place. Keep its identity on first binding, but never
+// carry its collection membership or overwrite its archived conversation on a later switch.
+export function setTabSessionId(state: TabsState, tabId: string, lastSessionId: string | null): TabsState {
+  const before = state.tabs.find(tab => tab.id === tabId)
+  const next = updateTabSessionId(state, tabId, lastSessionId)
+  const after = next.tabs.find(tab => tab.id === tabId)
+  if (before?.catalogId && before.lastSessionId && after && catalogNativeKey(before) !== catalogNativeKey(after)) {
+    after.catalogId = randomUUID()
+  }
+  return next
+}
+
+export function desktopCatalogId(tab: Pick<RestoredTab, 'catalogId'>): string {
+  return tab.catalogId ??= randomUUID()
+}
+
+interface CloseSummaryTarget {
+  tabId: string
+  catalogId: string
+  nativeKey: string
+  sessionId: string
+  session: PtySession
+  noteRevision: number | undefined
+  catalogNoteRevision: number | undefined
+}
+
+export const CLOSE_SUMMARY_SAVE_FAILED = 'The session closed, but its summary could not be saved.'
+
+export type CloseSummarySender = IpcMainInvokeEvent['sender']
+export type CloseSummaryReady = CloseSummaryTarget & { preview: CloseSummaryPreview }
+
+interface CloseSummaryRequest {
+  sender: CloseSummarySender
+  tabId: string
+  requestId: string
+  controller: AbortController
+  ready?: CloseSummaryReady
+}
+
+export const closeSummaryRequests = new Map<CloseSummarySender, CloseSummaryRequest>()
+export const summaryNoteRevisions = new Map<string, number>()
+
+export function cancelCloseSummary(request: CloseSummaryRequest | undefined): void {
+  if (!request || closeSummaryRequests.get(request.sender) !== request) return
+  closeSummaryRequests.delete(request.sender)
+  request.controller.abort()
+}
+
+export function cancelCloseSummaryForSender(sender: CloseSummarySender | undefined): void {
+  if (sender) cancelCloseSummary(closeSummaryRequests.get(sender))
+}
+
+export function cancelCloseSummariesForTab(tabId: string): void {
+  for (const request of [...closeSummaryRequests.values()]) {
+    if (request.tabId === tabId) cancelCloseSummary(request)
+  }
+}
+
+export function cancelAllCloseSummaries(): void {
+  for (const request of [...closeSummaryRequests.values()]) cancelCloseSummary(request)
+}
+
+export function takeCloseSummary(tabId: string, token: string | undefined, sender?: CloseSummarySender): CloseSummaryReady | undefined {
+  if (!sender) return undefined
+  const request = closeSummaryRequests.get(sender)
+  if (request?.tabId !== tabId) return undefined
+  cancelCloseSummary(request)
+  return request.ready?.preview.token === token ? request.ready : undefined
+}
+
+function safeCloseSummaryOwnershipDetail(detail: string | undefined): string {
+  return detail && ALLOWED_CLOSE_SUMMARY_OWNERSHIP_DETAILS.has(detail) ? detail : 'unverified'
+}
+
+export async function verifyDiscoveredCloseSummary(
+  session: PtySession,
+  cli: 'codex' | 'antigravity',
+  sessionId: string,
+  signal?: AbortSignal,
+  onDetail?: (detail: string) => void,
+): Promise<boolean> {
+  const launch = session.closeSummaryLaunch
+  if (signal?.aborted) return false
+  if (!launch || session.lastSessionId !== sessionId) { onDetail?.('session-changed'); return false }
+  if (ambiguousCloseSummarySessions.has(session)) { onDetail?.('ambiguous'); return false }
+  const pid = session.processId
+  // After /exit the process can no longer supply evidence. Use only an ID this very PTY proved while it was running.
+  if (!session.acceptsInput) {
+    const verified = pid === null && verifiedCloseSummaryIds.get(session) === sessionId
+    if (!verified) onDetail?.('exited-unverified')
+    return verified
+  }
+  let probeDetail: string | undefined
+  const owns = await ownsDiscoveredCloseSummary(cli, sessionId, pid, launch.env, signal, reason => { probeDetail ??= reason })
+  if (signal?.aborted) return false
+  if (!session.acceptsInput) { onDetail?.('exited-unverified'); return false }
+  if (session.processId !== pid || session.lastSessionId !== sessionId) { onDetail?.('session-changed'); return false }
+  if (ambiguousCloseSummarySessions.has(session)) { onDetail?.('ambiguous'); return false }
+  if (owns) {
+    verifiedCloseSummaryIds.set(session, sessionId)
+    for (const [tabId, tab] of managedTabs) {
+      if (tab.session === session && unverifiedSwitchSources.delete(tabId)) persistProfileTabs()
+    }
+  } else {
+    verifiedCloseSummaryIds.delete(session)
+    onDetail?.(safeCloseSummaryOwnershipDetail(probeDetail))
+  }
+  return owns
+}
+
+export async function matchesCloseSummarySession(
+  request: Omit<CloseSummaryTarget, 'noteRevision' | 'catalogNoteRevision'>,
+  signal?: AbortSignal,
+  onReason?: (reason: string) => void,
+): Promise<boolean> {
+  const { session, sessionId } = request
+  const tab = tabsState.tabs.find(tab => tab.id === request.tabId)
+  if (!tab || managedTabs.get(tab.id)?.session !== session || tab.catalogId !== request.catalogId) {
+    onReason?.('session-changed')
+    return false
+  }
+  if (ambiguousCloseSummarySessions.has(session)) {
+    onReason?.('ownership-unverified:ambiguous')
+    return false
+  }
+  if (!tab.cli && session.acceptsInput) {
+    await session.refreshSessionRecords()
+    if (!session.sessionBindingReady || session.sessionBindingPending) {
+      onReason?.('session-changed')
+      return false
+    }
+  }
+  if (discoveredCloseSummarySessions.has(session)) {
+    if (tab.cli !== 'codex' && tab.cli !== 'antigravity') {
+      onReason?.('session-changed')
+      return false
+    }
+    let detail: string | undefined
+    if (!await verifyDiscoveredCloseSummary(session, tab.cli, sessionId, signal, value => { detail ??= value })) {
+      if (!signal?.aborted) onReason?.(`ownership-unverified:${safeCloseSummaryOwnershipDetail(detail)}`)
+      return false
+    }
+  }
+  const matches = session.lastSessionId === sessionId && catalogNativeKey({ ...tab, lastSessionId: sessionId }) === request.nativeKey
+    && managedTabs.get(tab.id)?.session === session && !knownReviewerSessionIds.has(sessionId)
+  if (!matches) onReason?.('session-changed')
+  return matches
+}
+
+// A request's controller is also its revision. Even renaming to the same text invalidates it.
+type TitleRequest = AbortController & { copilotName?: CopilotSessionName | null }
+export const titleRequests = new Map<string, TitleRequest>()
+const retryTitle = 'Wait for the last command to finish, then try again.'
+
+// A user-named file can be rewritten without changing its name. Even a
+// previously observed name may hide several saves between polls. The
+// timestamp alone cannot distinguish those from a metadata-only update.
+function readyForHistoryTitle(tabId: string): boolean {
+  const saved = copilotNames.get(tabId)
+  const pending = renamesSent.get(tabId)
+  if (!pending?.length || !saved?.value?.userNamed) return true
+
+  // Keep genuinely delayed submissions when the file clearly predates
+  // them. Around Enter, allow for coarse clocks and wait for a fresh
+  // baseline even when the file still has its original name.
+  const latest = pending.findLastIndex(entry => entry.at <= saved.mtimeMs + 2_000)
+  if (latest < 0) return true
+  if (Date.now() - pending[latest]!.at < 2_000) return false
+  pending.splice(0, latest + 1)
+  if (!pending.length) renamesSent.delete(tabId)
+  return true
+}
+
+const titleUnavailable = 'Could not verify this chat. Wait until the session is idle and try again.'
+const noTitle = 'No usable chat history yet. Send a request first.'
+
+export async function renameFromHistory(event: IpcMainInvokeEvent, tabId: string): Promise<string | null> {
+  const { sender } = event
+  const tab = tabsState.tabs.find(item => item.id === tabId)
+  const session = managedTabs.get(tabId)?.session
+  if (!tab || !session || !isCatalogTab(tab, knownReviewerSessionIds) || configWritesBlocked
+    || inputTransitionPending(tabId) || ambiguousCloseSummarySessions.has(session)) return titleUnavailable
+  if (titleRequests.has(tabId)) return null
+  if (!tab.cli && promptDrafts.get(tabId)?.canNameFromHistory() === false) {
+    return retryTitle
+  }
+
+  const controller: TitleRequest = new AbortController()
+  titleRequests.set(tabId, controller)
+  const cancel = () => controller.abort()
+  const timeout = AbortSignal.timeout(30_000)
+  const signal = AbortSignal.any([controller.signal, timeout])
+  const current = () => !signal.aborted && titleRequests.get(tabId) === controller && !sender.isDestroyed()
+    && ownsSessionTerminal(event, tabId) && !inputTransitionPending(tabId) && !configWritesBlocked
+    && managedTabs.get(tabId)?.session === session && !ambiguousCloseSummarySessions.has(session)
+  const run = async (): Promise<string | null> => {
+    if (!session.lastSessionId && (tab.cli === 'codex' || tab.cli === 'antigravity')) {
+      await session.refreshDiscoveredSessionId(signal)
+    }
+    if (!current()) return null
+    const sessionId = session.lastSessionId
+    if (!isForkSessionId(sessionId)) return noTitle
+    const live = tabsState.tabs.find(item => item.id === tabId)
+    if (!live || !isCatalogTab(live, knownReviewerSessionIds) || live.lastSessionId !== sessionId) return titleUnavailable
+    const catalogId = desktopCatalogId(live)
+    const cli = live.cli ?? 'copilot'
+    const matches = () => {
+      const next = tabsState.tabs.find(item => item.id === tabId)
+      return current() && session.lastSessionId === sessionId && next?.lastSessionId === sessionId
+        && next.catalogId === catalogId && next.cli === live.cli && next.workspaceProfileId === live.workspaceProfileId
+        && next.wslDistro === live.wslDistro && next.wslWorktree?.path === live.wslWorktree?.path
+        && isCatalogTab(next, knownReviewerSessionIds)
+    }
+    let title: string | null
+    if (live.wslDistro) {
+      const profile = desktopConfig.profiles.find(item => item.id === live.workspaceProfileId)
+      const launchId = wslLaunchIds.get(session)
+      if (!launchId || !profile?.wsl || profile.wsl.name !== live.wslDistro || !session.acceptsInput) return titleUnavailable
+      const location = wslKey(profile.wsl)
+      const linuxCurrent = () => {
+        const target = desktopConfig.profiles.find(item => item.id === profile.id)?.wsl
+        return matches() && session.acceptsInput && wslLaunchIds.get(session) === launchId
+          && target && target.name === live.wslDistro && wslKey(target) === location
+      }
+      const client = await wslSessionClient(profile, live.wslWorktree?.path, tabId)
+      if (!linuxCurrent()) return null
+      if (cli === 'copilot') {
+        // Unlike background name polling, this explicit request may reopen the Linux worker.
+        await client.open()
+        if (!linuxCurrent()) return null
+        if (!await readSessionName(tabId)) return titleUnavailable
+        if (!linuxCurrent()) return null
+        if (!readyForHistoryTitle(tabId)) return retryTitle
+        controller.copilotName = knownSessionName(live) ?? null
+      }
+      title = await client.call({ op: 'session-title', source: { cli, id: sessionId, launchId } })
+      if (!linuxCurrent()) return null
+      if (cli === 'copilot' && !await readSessionName(tabId)) return titleUnavailable
+      if (!linuxCurrent()) return null
+    } else {
+      const launch = session.closeSummaryLaunch
+      const nativeKey = catalogNativeKey(live)
+      if (!launch || !nativeKey) return titleUnavailable
+      const target = { tabId, catalogId, session, sessionId, nativeKey }
+      if (!await matchesCloseSummarySession(target, signal)) return titleUnavailable
+      if (!matches()) return null
+      if (cli === 'copilot') {
+        await readSessionName(tabId)
+        if (!matches()) return null
+        if (!readyForHistoryTitle(tabId)) return retryTitle
+        controller.copilotName = knownSessionName(live) ?? null
+      }
+      title = await generateSessionTitle(cli, sessionId, launch, signal)
+      if (!matches()) return null
+      if (!await matchesCloseSummarySession(target, signal)) return titleUnavailable
+      if (cli === 'copilot' && matches()) await readSessionName(tabId)
+    }
+    if (!matches()) return null
+    if (!validSessionTitle(title)) return noTitle
+    titleRequests.delete(tabId)
+    renameSessionTab(tabId, title, cli === 'copilot'
+      ? { session, sessionId, previous: controller.copilotName ?? null } : undefined)
+    return null
+  }
+  sender.on('did-navigate', cancel)
+  sender.on('destroyed', cancel)
+  sender.on('render-process-gone', cancel)
+  try {
+    // An ownership probe may still be awaiting filesystem IO after cancellation.
+    const stopped = new Promise<null>(resolve => signal.addEventListener('abort', () => resolve(null), { once: true }))
+    const result = await Promise.race([run().catch(() => titleUnavailable), stopped])
+    return timeout.aborted ? 'Naming the session timed out. Try again.' : controller.signal.aborted ? null : result
+  } finally {
+    sender.removeListener('did-navigate', cancel)
+    sender.removeListener('destroyed', cancel)
+    sender.removeListener('render-process-gone', cancel)
+    if (titleRequests.get(tabId) === controller) titleRequests.delete(tabId)
+  }
+}
+
+export async function prepareCloseSummary(sender: CloseSummarySender, tabId: string, requestId: string): Promise<CloseSummaryPreview | null> {
+  cancelCloseSummaryForSender(sender)
+  if (sender.isDestroyed() || shuttingDown()) return null
+  const tab = tabsState.tabs.find(tab => tab.id === tabId)
+  if (!tab) return null
+  const session = managedTabs.get(tabId)?.session
+  const launch = session?.closeSummaryLaunch
+  const cli = tab.cli ?? 'copilot'
+  if (tab.wslDistro || !session || !launch || !isCatalogTab(tab, knownReviewerSessionIds) || ambiguousCloseSummarySessions.has(session)
+    || configWritesBlocked) {
+    const reason = session && ambiguousCloseSummarySessions.has(session) ? 'ownership-unverified:ambiguous' : 'not-eligible'
+    void writeAppLog(`Close summary unavailable (${cli}): ${reason}`).catch(() => {})
+    return null
+  }
+  const request: CloseSummaryRequest = { sender, tabId, requestId, controller: new AbortController() }
+  closeSummaryRequests.set(sender, request)
+  const timeout = AbortSignal.timeout(30_000)
+  const signal = AbortSignal.any([request.controller.signal, timeout])
+  const isSuppressed = () =>
+    request.controller.signal.aborted || closeSummaryRequests.get(sender) !== request || sender.isDestroyed() || shuttingDown()
+  const reportUnavailable = (reason: string) => {
+    if (isSuppressed()) return
+    void writeAppLog(`Close summary unavailable (${cli}): ${reason}`).catch(() => {})
+  }
+  try {
+    if (session.lastSessionId === null && (tab.cli === 'codex' || tab.cli === 'antigravity')) {
+      await session.refreshDiscoveredSessionId(signal)
+    }
+    if (timeout.aborted && !request.controller.signal.aborted) { reportUnavailable('timeout'); return null }
+    if (isSuppressed()) return null
+    const sessionId = session.lastSessionId
+    if (managedTabs.get(tabId)?.session !== session) { reportUnavailable('session-changed'); return null }
+    if (!isForkSessionId(sessionId)) { reportUnavailable('no-session-id'); return null }
+    const nativeKey = catalogNativeKey({ ...tab, lastSessionId: sessionId })
+    if (!nativeKey) { reportUnavailable('not-eligible'); return null }
+    const catalogId = desktopCatalogId(tab)
+    const target: CloseSummaryTarget = {
+      tabId, catalogId, nativeKey, sessionId, session,
+      noteRevision: summaryNoteRevisions.get(nativeKey), catalogNoteRevision: summaryNoteRevisions.get(catalogId),
+    }
+    const archive = desktopSessionArchive()
+    const inherited = archive.closed.find(row => closedNativeKey(row) === nativeKey)
+    const previous = archive.summaries[catalogId] ?? (inherited ? archive.summaries[inherited.id] : undefined)
+    let matchReason: string | undefined
+    if (!await matchesCloseSummarySession(target, signal, reason => { matchReason ??= reason })) {
+      reportUnavailable(timeout.aborted ? 'timeout' : (matchReason ?? 'session-changed'))
+      return null
+    }
+    signal.throwIfAborted()
+    const summary = await generateCloseSummary(cli, sessionId, launch, signal)
+    if (timeout.aborted && !request.controller.signal.aborted) { reportUnavailable('timeout'); return null }
+    if (isSuppressed()) return null
+    if (!summary) { reportUnavailable('empty-or-unsupported'); return null }
+    matchReason = undefined
+    if (!await matchesCloseSummarySession(target, signal, reason => { matchReason ??= reason })) {
+      reportUnavailable(timeout.aborted ? 'timeout' : (matchReason ?? 'session-changed'))
+      return null
+    }
+    if (timeout.aborted && !request.controller.signal.aborted) { reportUnavailable('timeout'); return null }
+    if (isSuppressed() || signal.aborted) return null
+    const preview: CloseSummaryPreview = { ...summary, token: randomUUID(), ...(previous ? { previous } : {}) }
+    request.ready = { ...target, preview }
+    return preview
+  } catch {
+    reportUnavailable(timeout.aborted ? 'timeout' : 'error')
+    return null
+  } finally {
+    if (!request.ready) cancelCloseSummary(request)
+  }
+}

@@ -15,21 +15,13 @@ import {
   ProjectToolService,
   toolWindowActor,
 } from './project-tools.js'
-import {
-  type ToolWindowEntry,
-  ToolWindows,
-} from './tool-windows.js'
+import { ToolWindows } from './tool-windows.js'
 import {
   GIT_BUSY_MESSAGE,
   isTerminalKind,
-  type ToolFile,
   type ToolsAction,
-  toolWindowTabTitle,
 } from './tool-tabs.js'
-import {
-  fitToolWindow,
-  type ToolWindowBounds,
-} from './tool-window-placement.js'
+import './tool-window-placement.js'
 import {
   automaticWorkVersionRefusal,
   desktopSendVersionRefusal,
@@ -64,7 +56,6 @@ import {
 } from './workflow-schedules.js'
 import {
   createHash,
-  randomBytes,
   randomUUID,
 } from 'node:crypto'
 import { stripVTControlCharacters } from 'node:util'
@@ -141,15 +132,8 @@ import {
   bundledGuideHash,
   readWslSkillBundle,
 } from './wsl-skills.js'
-import {
-  switchHistory,
-  type SwitchProgram,
-} from './switch-history.js'
-import {
-  createContinuation,
-  type SwitchDestination,
-  verifyContinuation,
-} from './switch-destination.js'
+import { switchHistory } from './switch-history.js'
+import './switch-destination.js'
 import './wsl-meeting.js'
 import './wsl-meeting-invitation.js'
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
@@ -213,7 +197,6 @@ import {
   workspaceIdentity,
   workspaceLabel,
   wslKey,
-  wslKeyRoot,
   type WslLocation,
 } from './wsl-location.js'
 import { TieredReviews } from './tiered-review.js'
@@ -225,20 +208,15 @@ import {
   sameTieredRevision,
 } from './tiered-review-input.js'
 import { tieredProvider } from './tiered-review-provider.js'
-import { validSessionTitle } from './session-title.js'
-import {
-  type CloseSummaryPreview,
-  generateCloseSummary,
-  generateSessionTitle,
-} from './session-close-summary.js'
-import { readTransfer } from './session-transfer.js'
+import './session-title.js'
+import './session-close-summary.js'
+import './session-transfer.js'
 import {
   importTransfer,
   writeTransfer,
 } from './session-transfer-file.js'
 import {
   cleanTransferText,
-  type SessionTransfer,
   type TransferDestination,
   transferPrompt,
   transferSettings,
@@ -246,9 +224,7 @@ import {
 } from './session-transfer-format.js'
 import {
   agentSwitchChoice,
-  agentSwitchFolder,
   type AgentSwitchPreview,
-  type AgentSwitchResult,
   type SwitchFolder,
 } from './session-agent-switch.js'
 import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
@@ -338,14 +314,10 @@ import {
 } from './config-recovery.js'
 import {
   access,
-  appendFile,
-  lstat,
   mkdir,
   readdir,
   readFile,
-  realpath,
   rm,
-  rmdir,
   stat,
   writeFile,
 } from 'node:fs/promises'
@@ -354,10 +326,7 @@ import {
   createLocalStorageMeasure,
   type LocalStorageResult,
 } from './local-storage.js'
-import {
-  createGeneralWorkspaceFolder,
-  GENERAL_WORKSPACES_FOLDER,
-} from './general-workspace.js'
+import './general-workspace.js'
 import {
   existsSync,
   readdirSync,
@@ -378,7 +347,6 @@ import {
 } from 'node:url'
 import {
   app,
-  type BaseWindow,
   BrowserWindow,
   clipboard,
   dialog,
@@ -387,7 +355,6 @@ import {
   type IpcMainInvokeEvent,
   Menu,
   nativeImage,
-  Notification,
   powerMonitor,
   safeStorage,
   screen,
@@ -396,7 +363,7 @@ import {
   Tray,
 } from 'electron'
 import electronUpdater from 'electron-updater'
-import { readAccessStatus } from './access-status.js'
+import './access-status.js'
 import {
   EMPTY_RESOLUTION_REFRESH_FAILURE_STATE,
   sameCopilotResolution,
@@ -407,15 +374,9 @@ import {
 import {
   activateWorkspaceProfile,
   activeWorkspaceProfile,
-  type CloseBehavior,
   DEFAULT_DESKTOP_CONFIG,
   type DesktopConfig,
   type DesktopConfigReadSnapshot,
-  type DesktopPreferences,
-  isBrowserOverridesMode,
-  isBrowserProfileMode,
-  isCloseBehavior,
-  preferenceRollback,
   profilePathKey,
   queueConfigWrite,
   readDesktopConfigSnapshot,
@@ -427,39 +388,20 @@ import {
   writeDesktopConfig,
   writeDesktopConfigExclusive,
 } from './desktop-config.js'
-import {
-  assertWorkspaceChanges,
-  changedWorkspaceFields,
-  type DefaultsEdit,
-  normalizeWorkspaceDefaults,
-  replaceLaunchSettings,
-  usesDesktopDefaults,
-  type WorkspaceChanges,
-  type WorkspaceDefaults,
-  workspaceDraft,
-  workspaceValue,
-} from './workspace-defaults.js'
-import {
-  launchChecks,
-  prepareDefaultsEdit,
-  workspaceRevision,
-} from './workspace-settings-save.js'
-import {
-  formatDesktopDiagnostics,
-  redactDiagnosticText,
-} from './desktop-diagnostics.js'
+import { type DefaultsEdit } from './workspace-defaults.js'
+import './workspace-defaults.js'
+import { prepareDefaultsEdit } from './workspace-settings-save.js'
+import { redactDiagnosticText } from './desktop-diagnostics.js'
 import {
   type AttentionItem,
-  attentionTitle,
   workflowAttention,
 } from './workflow-attention.js'
 import { WorkflowResources } from './workflow-resources.js'
 import { WorkflowNotifications } from './workflow-notifications.js'
-import { isWorktreeTimeoutMinutes } from './worktree-timeout.js'
+import './worktree-timeout.js'
 import {
   type DesktopWorktreeState,
   inspectDesktopWorktree,
-  isWorktreeCleanupMode,
   removalIsSafe,
   removeDesktopWorktree,
   worktreeCleanupDecision,
@@ -483,9 +425,7 @@ import {
   updateCopilotCli,
 } from './copilot-maintenance.js'
 import {
-  type CopilotAutoUpdateState,
   isCopilotUpdateChannel,
-  readCopilotAutoUpdate,
   writeCopilotAutoUpdate,
 } from './copilot-auto-update.js'
 import {
@@ -509,22 +449,15 @@ import {
   composeFileQuote,
   readFileQuote,
 } from './file-quote.js'
-import {
-  type CollectionAction,
-  collectionAliases,
-  editCollections,
-  resolveMembers,
-} from './session-collections.js'
+import { type CollectionAction } from './session-collections.js'
+import './session-collections.js'
 import type { FileQuote } from './source-selection.js'
 import {
   checkedWslEmail,
   emailAttachmentFromBytes,
   fileOpenable,
   type FileViewResult,
-  isInsideFolder,
-  isSameFolder,
   locateInRoots,
-  normalizeRelativePath,
   type OpenFileResult,
   previewWslEmail,
   readEmailAttachment,
@@ -534,7 +467,6 @@ import {
   resolveInRoot,
 } from './file-view.js'
 import {
-  isWorkspaceFolderRoot,
   listWorkspaceFolder,
   workspaceFolderEntry,
   type WorkspaceFolderOpenResult,
@@ -560,10 +492,7 @@ import {
   GitRunner,
   resolveGitExecutable,
 } from './git-runner.js'
-import {
-  CheckpointStore,
-  clearCheckpointFolder,
-} from './checkpoint-store.js'
+import { CheckpointStore } from './checkpoint-store.js'
 import { TurnCheckpoints } from './turn-checkpoints.js'
 import {
   checkpointGate,
@@ -573,9 +502,6 @@ import { GitTrustStore } from './git-trust.js'
 import { registerGitIpc } from './git-ipc.js'
 import type { GitIpcEvent } from './git-ipc.js'
 import {
-  type GitDiffContextReport,
-  type GitDiffNotesChangedEvent,
-  GitDiffNotesService,
   type GitNotesRequestOutcome,
   removeWorkspaceGitDiffNotes,
 } from './git-diff-notes.js'
@@ -583,15 +509,10 @@ import {
   composeAddDiffNotesPrompt,
   composeNoteQuestionPrompt,
 } from './git-prompt.js'
-import type {
-  GitDiffView,
-  GitRepoStatusView,
-} from './git-types.js'
 import { configureWindowsProcessWatchdogReporter } from './windows-process-watchdog.js'
 import {
   describeProcessExit,
   observeProcessFailures,
-  ReloadBudget,
 } from './process-diagnostics.js'
 import { fanOutReadiness } from './fan-out-readiness.js'
 import { runWslFanOut } from './wsl-fan-out.js'
@@ -602,16 +523,13 @@ import type {
 import {
   assertPermissionPresetSupported,
   buildPermissionArgs,
-  isPermissionPreset,
   PERMISSION_PRESET_INFO,
   type PermissionCapabilities,
   permissionCompatibilityWarning,
   type PermissionPreset,
 } from './permission-presets.js'
-import {
-  describeSessionPermission,
-  type SessionPermissionMode,
-} from './permission-modes.js'
+import { type SessionPermissionMode } from './permission-modes.js'
+import './permission-modes.js'
 import {
   type CopilotProviderConfig,
   isCopilotProviderType,
@@ -625,16 +543,13 @@ import {
 import {
   agentCliHelp,
   type AgentCliResolution,
-  antigravityConversationInFolder,
   antigravityDataRoot,
   AntigravitySessionDiscovery,
   antigravitySessionStored,
-  buildAgentCliArgs,
   claudeProjectTrusted,
   claudeSessionCwd,
   claudeSessionStored,
   codexAcceptsMcpOverride,
-  codexSessionCwd,
   CodexSessionDiscovery,
   codexSessionsRoot,
   resolveAgentCli,
@@ -656,36 +571,17 @@ import {
   provisionPrWorkflowSkillsForCli,
 } from './pr-workflow-skills.js'
 import {
-  desktopReviewerWorkspaces,
   emptyReviewerOverrideError,
-  reviewerCatalogClis,
-  type ReviewerEntry,
-  type ReviewerModelCatalogs,
-  reviewersCheckedOnSave,
-  reviewerWorkspaceModels,
-  saveWithReviewerCatalogs,
-  setWorkspaceReviewers,
-  validateDesktopReviewerModels,
-  validateReviewerEntries,
-  validateReviewerModelOverrides,
-  validateWorkspaceReviewerEntries,
-  workspaceOwnReviewers,
   workspaceReviewerList,
 } from './reviewer-settings.js'
 import {
   isReviewerCli,
-  OTHER_CLIS,
   type OtherCli,
-  type ReviewerCli,
   SESSION_CLIS,
   type SessionCli,
-  type SessionCliChoice,
   sessionCliLabel,
 } from './session-cli.js'
-import {
-  nativeCliUpdatesDisabledByEnvironment,
-  withNativeCliUpdatePreference,
-} from './cli-update-preferences.js'
+import { withNativeCliUpdatePreference } from './cli-update-preferences.js'
 import {
   checkCodexNpmUpdate,
   type CodexUpdateState,
@@ -733,14 +629,11 @@ import {
   windowReviewerGroups,
 } from './strip-retention.js'
 import {
-  buildOtherCliLaunchArgs,
   conversationProcessArgs,
   helpListsFlag,
   type IncompatibleField,
-  incompatibleOtherCliFields,
   otherCliModelSelection,
   type PerCliConfig,
-  validateOtherCliConfig,
   withoutUnusableSelection,
 } from './agent-cli-settings.js'
 import {
@@ -748,36 +641,23 @@ import {
   checkAntigravityForkStore,
   forkAntigravitySession,
 } from './antigravity-fork.js'
-import {
-  codexSideChatRootArgs,
-  forkCodexThread,
-} from './codex-side-chat.js'
+import './codex-side-chat.js'
 import {
   isForkSessionId,
   supportsSessionFork,
 } from './copilot-rpc.js'
 import {
   catalogNativeKey,
-  closeBinding,
   type ClosedDesktopSession,
   type CloseIntent,
   type DesktopSessionArchive,
-  type DesktopSessionRow,
-  type DesktopSessionsPage,
   isCatalogTab,
   normalizeCatalogId,
-  normalizeSessionSummary,
-  pageDesktopSessions,
-  readDesktopSessionArchive,
-  readDesktopSessionQuery,
   type RecentClose,
   recordDesktopSessionClose,
 } from './desktop-session-catalog.js'
-import {
-  isReopenShortcut,
-  readRestoredTabs,
-  workspaceRoomProblem,
-} from './desktop-config.js'
+import { workspaceRoomProblem } from './desktop-config.js'
+import './desktop-config.js'
 import {
   copilotSessionRoot,
   forkSessionSnapshot,
@@ -786,13 +666,7 @@ import {
   readSessionStart,
   worktreeNameFor,
 } from './session-store-discovery.js'
-import {
-  listStoredSessions,
-  readStoredSession,
-  type SessionCatalogCache,
-  type StoredSession,
-  storedSessionCwd,
-} from './session-catalog.js'
+import { storedSessionCwd } from './session-catalog.js'
 import {
   isRemoteSessionId,
   isValidSessionId,
@@ -808,7 +682,6 @@ import {
   savedWslWorktree,
   wslChosenWorktree,
   wslWorktreeChoice,
-  wslWorktreeHolding,
   wslWorktreeList,
 } from './wsl-worktree-workspace.js'
 import {
@@ -823,22 +696,12 @@ import {
   dialogOnScreen,
   heldKeysText,
   isPassiveTerminalInput,
-  type NotesRequestState,
   pasteLanded,
-  runNotesRequestSubmit,
-  runWslNoteAskSubmit,
-  sessionTaskBlocker,
   sessionTaskDecision,
   type SessionTaskSend,
   taskPasteSequence,
-  type WslNoteAskAutoSendState,
-  type WslNoteAskEnterState,
-  type WslNoteAskSubmitOutcome,
 } from './session-task.js'
-import type {
-  ToolPromptInsert,
-  ToolPromptResult,
-} from '../renderer/tool-window-state.js'
+import type { ToolPromptInsert } from '../renderer/tool-window-state.js'
 import {
   readPackSource,
   skillPacks,
@@ -874,26 +737,14 @@ import {
 import { MAX_SESSION_CHAT_POST_CHARS } from './session-chat-types.js'
 import { deliveryExpiresAt } from './deliver-pr.js'
 import { FollowUpMeetingConfirmations } from './meeting-follow-up.js'
-import {
-  isMeetingMaxRounds,
-  isMeetingRoundTimeoutMinutes,
-} from './meeting-settings.js'
-import {
-  isMinorDeferralRounds,
-  minorDeferralRounds,
-} from './review-deferral.js'
-import {
-  isPrReviewerTimeoutMinutes,
-  isPrReviewMaxRounds,
-} from './pr-review-limit.js'
-import {
-  isPrVerificationMode,
-  type PrVerificationMode,
-} from './pr-verification.js'
+import './meeting-settings.js'
+import { minorDeferralRounds } from './review-deferral.js'
+import './pr-review-limit.js'
+import { type PrVerificationMode } from './pr-verification.js'
+import './pr-verification.js'
 import { clearVerificationCopies } from './pr-verification-session.js'
 import {
   DEFAULT_MAX_SESSION_TABS,
-  isMaxSessionTabs,
   MAX_MAX_SESSION_TABS,
 } from './session-tab-limit.js'
 import { MeetingOutbox } from './meeting-delivery.js'
@@ -958,7 +809,6 @@ import {
   listLinkedWorktrees,
   readWorktreeBranch,
   resolveLinkedWorktree,
-  resolveProjectWorktree,
   sameFolderOnDisk,
 } from './git-discovery.js'
 import type {
@@ -971,11 +821,10 @@ import {
   nearestExistingParent,
   repairedWorkspaceName,
   type ReplacementChecks,
-  sessionFolderProblem,
   validateReplacement,
 } from './folder-recovery.js'
 import { realPathNative } from './real-path.js'
-import { loopbackPeerPid } from './loopback-peer.js'
+import './loopback-peer.js'
 import './meeting-grants.js'
 import {
   hostPath,
@@ -983,17 +832,12 @@ import {
   samePath,
 } from './host-path.js'
 import { desktopPosixPath } from './posix-executables.js'
+import './linux-autostart.js'
 import {
-  linuxAutostartEnabled,
-  setLinuxAutostart,
-} from './linux-autostart.js'
-import {
-  assertSideChatFlags,
   CLAUDE_SIDE_CHAT_ARGS,
   isSideChatOtherCli,
   otherCliSideChatWarning,
   SIDE_CHAT_PERMISSION_WARNING,
-  type SideChatOtherCli,
   sideChatProfile,
 } from './side-chat.js'
 import {
@@ -1019,7 +863,6 @@ import {
 } from './resume-args.js'
 import {
   checkedSessionLaunchArgs,
-  normalizeSessionLaunchConfig,
   type SessionLaunchConfig,
 } from './session-launch.js'
 import {
@@ -1028,7 +871,6 @@ import {
   protectedStorage,
   secretEnvArgs,
   SecureCredentialStore,
-  withoutSensitiveEnvironment,
 } from './secure-credentials.js'
 import {
   activateTab,
@@ -1048,7 +890,6 @@ import {
   setTabLaunchConfig,
   setTabPermissionMode,
   setTabProcessId,
-  setTabSessionId as updateTabSessionId,
   setTabStatus,
   type TabsState,
   touchTab,
@@ -1062,7 +903,6 @@ import type {
   DesktopState,
   RestoredTab,
   RevealPathResult,
-  SessionHistoryEntry,
   SidebarView,
   TempReviewerGroupView,
   WorkspaceProfile,
@@ -1079,10 +919,7 @@ import {
   UsageService,
   UsageServiceUnavailableError,
 } from './usage-service.js'
-import {
-  terminalCleanupPending,
-  terminalUpdateBlocked,
-} from './terminal-update.js'
+import './terminal-update.js'
 import { withShutdownDeadline } from './shutdown-deadline.js'
 import { BrowserDebug } from './browser-debug.js'
 import {
@@ -1130,9 +967,9 @@ import {
   removeBrowserProfileSettings,
 } from './browser-cleanup.js'
 import { shareDevtoolsSettings } from './browser-devtools-settings.js'
-import { BrowserHistory } from './browser-history.js'
-import { SitePermissions } from './browser-permissions.js'
-import { BrowserZoom } from './browser-zoom.js'
+import './browser-history.js'
+import './browser-permissions.js'
+import './browser-zoom.js'
 import type { BrowserBounds } from './browser-debug-types.js'
 import { MigrationService } from './migration-service.js'
 import { recoverMigrationReport } from './migration-import.js'
@@ -1221,7 +1058,6 @@ import {
   reconcileTempReviewerSeatEvidence,
   refreshLinuxPull,
   requireDeliveryEvidence,
-  reviewerTimeoutOverrideMs,
   roundMcpTempReviewers,
   settleTempSeatLaunch,
   startTempReviewersMcp,
@@ -1261,19 +1097,222 @@ import {
   trustReviewerFolderOnce,
   withMeetingSeatArea,
 } from './main-meeting-reviewers.js'
+import {
+  activateToolProject,
+  activeWorkspaceRegularTabId,
+  carryStandalonePeekToHost,
+  createToolWindow,
+  deliverPromptToSession,
+  focusedDocumentReviewer,
+  gitViewShown,
+  insertToolPrompt,
+  lastDockedToolSession,
+  lastFocusedWorkspaceTab,
+  logBrowserError,
+  notifyToolWindows,
+  pendingToolFlushes,
+  pendingToolPrompts,
+  recomputeGitPause,
+  requestingToolPrompts,
+  requestToolWindowFlush,
+  saveBrowserRecording,
+  sessionForTools,
+  sessionWindows,
+  sharedBrowserHistory,
+  sharedBrowserZoom,
+  sharedSitePermissions,
+  shellWindowByContentsId,
+  toolWindowMayClose,
+  toolWindowState,
+  updateWindowPeek,
+  validatedLastDockedSession,
+  windowPeek,
+  windowPeeks,
+  writePromptPaste,
+} from './main-tool-windows.js'
+import {
+  applyGlobalShortcut,
+  consumeStartupVisibility,
+  copyDiagnosticsToClipboard,
+  dockSessionTab,
+  handleDesktopEvent,
+  handleSecondInstance,
+  isCopilotResolved,
+  persistProfileTabs,
+  popOutSessionTab,
+  rebuildTrayMenu,
+  refreshMenus,
+  rememberCloseBehavior,
+  restoreMainWindow,
+  setLaunchAtLogin,
+  showNotification,
+  showSessionLog,
+} from './main-window-tray.js'
+import {
+  ambiguousCloseSummarySessions,
+  antigravityMeetingTabTag,
+  assertSideChatParent,
+  beginAntigravityImport,
+  checkedOtherCliArgs,
+  claimOtherCliSession,
+  createOtherCliSession,
+  discoveredCloseSummarySessions,
+  forkOtherCliSideChat,
+  invalidateCopilotModelCatalog,
+  listSessionClis,
+  meetingTabTags,
+  meetingTabTagsFolder,
+  newMeetingTabTag,
+  otherCliCanFork,
+  otherCliEnvironment,
+  otherCliHelps,
+  otherCliLaunchArgs,
+  otherCliSessionInFolder,
+  OtherCliSettingsError,
+  otherCliSideChatArgs,
+  otherCliSideChatFolder,
+  type OtherCliSideChatStart,
+  persistReviewerSettings,
+  requireWorkspaceFolder,
+  SessionFolderMissingError,
+  supportsCodexInline,
+  tabFolderProblem,
+  unverifiedSwitchSources,
+  verifiedCloseSummaryIds,
+} from './main-other-cli.js'
+import {
+  createGeneralWorkspace,
+  observe,
+  restoreSavedWorkspaceTabs,
+  restoreTabsForProfile,
+  selectWorkspace,
+  updateWorkspaceProfile,
+  workspaceTabToShow,
+} from './main-workspaces.js'
+import {
+  broadcastCopilotSettingsState,
+  broadcastSettingsPreferences,
+  broadcastUpdateState,
+  COPILOT_MAINTENANCE_BLOCKS_SESSIONS,
+  copilotUserSettingsPath,
+  type DesktopSettingsSnapshot,
+  installApplicationMenu,
+  recoverMainWindowPage,
+  resolvedCopilot,
+  resourceCopilotEnvironment,
+  revealOnStartup,
+  sameSnapshotBytes,
+  settingsSnapshot,
+  updateDesktopPreferences,
+} from './main-settings-windows.js'
+import {
+  assertSessionWorkIdle,
+  assertUpdateIdle,
+  assertUpdateReady,
+  prepareUpdateSessions,
+  type UpdateSleepTarget,
+} from './main-app-update.js'
+import {
+  cancelAllCloseSummaries,
+  cancelCloseSummariesForTab,
+  cancelCloseSummary,
+  cancelCloseSummaryForSender,
+  CLOSE_SUMMARY_SAVE_FAILED,
+  type CloseSummaryReady,
+  closeSummaryRequests,
+  type CloseSummarySender,
+  desktopCatalogId,
+  matchesCloseSummarySession,
+  prepareCloseSummary,
+  renameFromHistory,
+  setTabSessionId,
+  summaryNoteRevisions,
+  takeCloseSummary,
+  titleRequests,
+  verifyDiscoveredCloseSummary,
+} from './main-close-summary.js'
+import {
+  catalogWorkspace,
+  closedCatalogSession,
+  closedNativeKey,
+  coldCatalogTabs,
+  desktopSessionArchive,
+  editDesktopSessionArchive,
+  editSessionCollection,
+  listDesktopSessions,
+  listSessionHistory,
+  openCatalogSessions,
+  openDesktopCatalogSession,
+  openNativeKey,
+  openSessionFromHistory,
+  pendingCatalogOpens,
+  previewSessionTransfer,
+  recentTarget,
+  reopenThrough,
+  requireCatalogConversation,
+  requireCatalogFolder,
+  requireCollectionMember,
+  saveDesktopSessionSummary,
+} from './main-session-catalog.js'
+import {
+  type AgentSwitchReview,
+  assertProtectionWritable,
+  beginCopilotCopy,
+  isProtectedSession,
+  protectSession,
+  staleSwitch,
+  switchFolder,
+  switchProgram,
+  switchRecipients,
+  switchSessionAgent,
+  switchSettings,
+  switchSource,
+} from './main-agent-switch.js'
+import {
+  assertGitNotesSender,
+  gitDiffNotes,
+  gitDiffNotesService,
+  gitNotesRepo,
+  gitNotesRequests,
+  hasActiveReservedTurn,
+  sendWslGitNoteQuestion,
+  submitGitNotesRequest,
+  validGitDiffContext,
+  validGitFilePath,
+  validGitRepoId,
+} from './main-git-notes.js'
+import {
+  assertFileTabSender,
+  assertMainWindowSender,
+  bindFileSelection,
+  connectedFileClient,
+  equivalentFileLocations,
+  filePosition,
+  fileRoots,
+  openWslFile,
+  outsideLocation,
+  pathExists,
+  quoteDestination,
+  quoteTrust,
+  showFileInPanel,
+  trustedFile,
+  workspaceFolderContext,
+  workspaceFolderContextCurrent,
+  wslFolderClient,
+} from './main-file-tabs.js'
 
-let migrationService: MigrationService | null = null
-let pendingSessionCreations = 0
+export let migrationService: MigrationService | null = null
+export let pendingSessionCreations = 0
 
 let usageService: UsageService | null = null
-let cliQuotaService: CliQuotaService | null = null
+export let cliQuotaService: CliQuotaService | null = null
 const activeQuotaSpawns = new Map<string, PreparedStatusLineSpawn>()
 let usageQuitCleanupComplete = false
-let preparingUpdate = false
-let updatePreparationFailed = false
+export let preparingUpdate = false
+export let updatePreparationFailed = false
 let updateQuitTimer: NodeJS.Timeout | undefined
 
-const wslTelemetry = new WslTelemetry(() => usageService, () => {
+export const wslTelemetry: WslTelemetry = new WslTelemetry(() => usageService, () => {
   if (cliQuotaService && !quittingAllSessions) broadcastCliQuotas(cliQuotaService.snapshot())
 })
 
@@ -1388,7 +1427,7 @@ async function createUpdateController(): Promise<DesktopUpdateController> {
   return new DesktopUpdateController(adapter, app.getVersion(), format,
     app.isPackaged ? 'Get new versions from the Releases page (Help → Open Releases).' : undefined)
 }
-const BACKGROUND_START_ARGUMENT = '--background'
+export const BACKGROUND_START_ARGUMENT = '--background'
 const PACKAGE_SMOKE_ENVIRONMENT = 'COPILOT_DESKTOP_PACKAGE_SMOKE'
 const PACKAGE_SMOKE_READY_MARKER = '[package-smoke] renderer-ready'
 // Packaged smoke runs must never read/write the user's normal desktop profile.
@@ -1397,20 +1436,16 @@ if (app.isPackaged && process.env[PACKAGE_SMOKE_ENVIRONMENT] === '1') {
   if (!isolatedDirectory) throw new Error('Packaged smoke requires an isolated user-data-dir')
   app.setPath('userData', resolve(isolatedDirectory))
 }
-const GLOBAL_TOGGLE_SHORTCUT = 'CommandOrControl+Alt+H'
-const GLOBAL_TOGGLE_SHORTCUT_LABEL = process.platform === 'darwin' ? 'Command+Alt+H' : 'Ctrl+Alt+H'
+export const GLOBAL_TOGGLE_SHORTCUT = 'CommandOrControl+Alt+H'
+export const GLOBAL_TOGGLE_SHORTCUT_LABEL = process.platform === 'darwin' ? 'Command+Alt+H' : 'Ctrl+Alt+H'
 // Turns desktop control off everywhere; registered only while it is on in a session.
 const DESKTOP_STOP_SHORTCUT = 'Control+Alt+Shift+X'
 const DESKTOP_STOP_SHORTCUT_LABEL = 'Ctrl+Alt+Shift+X'
-const RELEASES_URL = `${REPOSITORY_URL}/releases`
+export const RELEASES_URL = `${REPOSITORY_URL}/releases`
 const COPILOT_RESOLUTION_REFRESH_DELAYS_MS = [10_000, 60_000, 5 * 60_000] as const
 
 export let mainWindow: BrowserWindow | null = null
-let projectToolService: ProjectToolService | null = null
-function sessionForTools(profileId: string, ownerId: string) {
-  return tabsState.tabs.find(tab => tab.workspaceProfileId === profileId && (tab.browserProfileId ?? tab.id) === ownerId
-    && !tab.tempReviewer && !tab.reviewer && !tab.remote && !tab.sideChat)
-}
+export let projectToolService: ProjectToolService | null = null
 
 export function projectTools(): ProjectToolService {
   return projectToolService ??= new ProjectToolService({
@@ -1504,19 +1539,9 @@ export function projectTools(): ProjectToolService {
     error: error => logBrowserError(String(error)),
   })
 }
-/** Bring a workspace forward in the main window, with the session that owns a tool tab (its browser profile id), if any. */
-async function activateToolProject(id: string, ownerId?: string): Promise<void> {
-  await activateProfile(id)
-  const owner = ownerId && sessionForTools(id, ownerId)
-  if (owner) {
-    lastDockedToolSession.set(id, owner.id)
-    if (multipleDocuments) activateSessionTab(owner.id)
-    else selectSessionInMain(owner.id)
-  }
-}
 
 // --- Windows of detached tool tabs (Git, File, terminals) ------------------------
-const toolWindows: ToolWindows<BrowserWindow> = new ToolWindows<BrowserWindow>({
+export const toolWindows: ToolWindows<BrowserWindow> = new ToolWindows<BrowserWindow>({
   create: (profileId, tab, atCursor) => createToolWindow(profileId, tab.id, tab.kind, tab.windowBounds, atCursor),
   docked: (profileId, tabId, failure) => {
     projectToolService?.toolWindowGone(profileId, tabId, failure)
@@ -1526,371 +1551,20 @@ const toolWindows: ToolWindows<BrowserWindow> = new ToolWindows<BrowserWindow>({
   shuttingDown: () => shuttingDown(),
   error: error => logBrowserError(String(error)),
 })
-const pendingToolFlushes = new Map<string, { sender: Electron.WebContents; accept(): void }>()
-/** A frame close of a Git tab's window: refused while a Git write runs, otherwise its drafts are saved first. */
-async function toolWindowMayClose(entry: ToolWindowEntry<BrowserWindow>): Promise<boolean> {
-  if (isTerminalKind(entry.kind)) { await requestToolWindowFlush(entry); return true }
-  if (entry.kind !== 'git') return true
-  if (wsl.busy(entry.profileId) || gitService?.hasPendingWrites(entry.profileId)) {
-    if (!entry.window.isDestroyed()) entry.window.webContents.send('desktop:tool-window-notice', GIT_BUSY_MESSAGE)
-    return false
-  }
-  const flushed = await requestToolWindowFlush(entry)
-  if (entry.window.isDestroyed() || shuttingDown() || toolWindows.window(entry.tabId) !== entry.window) return true
-  // Another Git tab of the workspace can start a write while this one saves: check again before the tab moves.
-  if (wsl.busy(entry.profileId) || gitService?.hasPendingWrites(entry.profileId)) {
-    if (!entry.window.isDestroyed()) entry.window.webContents.send('desktop:tool-window-notice', GIT_BUSY_MESSAGE)
-    return false
-  }
-  if (!flushed) {
-    operationNotice('The latest commit message edit in the closed Git window may not have been saved.')
-  }
-  return true
-}
-/**
- * Ask a tool window to save the current Git draft or terminal view before it moves.
- * True when saved or nothing was owed (still loading, or the window closed another way meanwhile); false after 2 s.
- */
-async function requestToolWindowFlush(entry: Pick<ToolWindowEntry<BrowserWindow>, 'window' | 'kind'>): Promise<boolean> {
-  // A window still loading has nothing typed in it: what main keeps is already the latest.
-  if ((entry.kind !== 'panel' && entry.kind !== 'git' && !isTerminalKind(entry.kind)) || entry.window.isDestroyed() || entry.window.webContents.isLoading()) return true
-  const requestId = randomUUID()
-  return new Promise<boolean>(resolve => {
-    const settle = (value: boolean): void => {
-      clearTimeout(timer); pendingToolFlushes.delete(requestId); entry.window.off('closed', gone); resolve(value)
-    }
-    const gone = (): void => settle(true)
-    const timer = setTimeout(() => settle(false), 2_000)
-    pendingToolFlushes.set(requestId, { sender: entry.window.webContents, accept: () => settle(true) })
-    // Closed another way meanwhile (Return, the tab closing, quitting): the tab has already moved, so nothing is owed.
-    entry.window.once('closed', gone)
-    entry.window.webContents.send('desktop:tool-window-flush', requestId)
-  })
-}
 export function operationNotice(message: string): void {
   workflowNotice = message
   broadcastState()
 }
-function toolWindowTitle(profileId: string, tabId: string): string {
-  const tab = projectToolService?.detachedTab(profileId, tabId)
-  return `${tab ? toolWindowTabTitle(tab, process.platform === 'win32') : 'Tab'} — Copilot CLI Desktop`
-}
 
-function toolPromptTarget(profileId: string, ownerId: string | undefined): DesktopSessionTab | undefined {
-  const eligible = tabsState.tabs.filter(tab => tab.workspaceProfileId === profileId && !tab.wslDistro && !tab.reviewer && !tab.tempReviewer
-    && tab.status === 'running' && managedTabs.has(tab.id))
-  if (ownerId) return eligible.find(tab => tab.browserProfileId === ownerId)
-  return eligible.find(tab => tab.id === tabsState.activeTabId)
-    ?? eligible.find(tab => tab.id === lastFocusedWorkspaceTab.get(profileId)) ?? eligible[0]
-}
 
-function toolResolveBlocker(tab: DesktopSessionTab): string | null {
-  return sessionTaskBlocker({ cli: tab.cli, status: tab.status, preset: tab.sessionPermissionPreset,
-    remote: tab.remote, sideChat: tab.sideChat === true })
-}
 
-const requestingToolPrompts = new Set<number>()
-const pendingToolPrompts = new Map<string, { sender: Electron.WebContents; tabId: string; accept(): boolean }>()
-
-async function insertToolPrompt(entry: ToolWindowEntry<BrowserWindow>, request: ToolPromptInsert): Promise<ToolPromptResult> {
-  const refused = (message: string): ToolPromptResult => ({ result: 'refused', message })
-  const { profileId, tabId: toolId, window } = entry
-  const source = projectToolService?.detachedTab(profileId, toolId)
-  const target = source && toolPromptTarget(profileId, source.ownerId)
-  const session = target && managedTabs.get(target.id)?.session
-  if (!source || !target || !session || target.id !== request.tabId) return refused('The target session changed. Check the session and try again.')
-  const paste = taskPasteSequence(request.text)
-  if (!paste.slice(6, -6).trim()) return refused('There is no text to add to the prompt.')
-  const senderId = window.webContents.id
-  const git = request.repoId ? gitServiceInstance() : null
-  const repo = git && request.repoId ? git.promptRepo(senderId, profileId, request.repoId) : null
-  if (entry.kind === 'git' && !repo) return refused('The Git repository is no longer available.')
-  const blocker = request.resolve ? toolResolveBlocker(target) : null
-  if (blocker) return refused(blocker)
-  const current = (): boolean => {
-    const tab = projectToolService?.detachedTab(profileId, toolId)
-    return !window.isDestroyed() && toolWindows.window(toolId) === window && tab !== null && tab !== undefined
-      && tab.ownerId === source.ownerId && toolPromptTarget(profileId, tab.ownerId)?.id === target.id
-  }
-  return deliverPromptToSession(window, profileId, target.id, paste, current, write => {
-    if (git && repo && request.repoId) {
-      const live = git.promptRepo(senderId, profileId, request.repoId)
-      if (live.folder !== repo.folder || live.generation !== repo.generation) return refused('The Git repository changed during confirmation. Refresh and try again.')
-    }
-    if (git && repo && request.resolve) {
-      const currentTab = tabsState.tabs.find(tab => tab.id === target.id)!
-      const blocker = toolResolveBlocker(currentTab)
-      if (blocker || git.hasPendingWrites(profileId)) return refused(blocker ?? GIT_BUSY_MESSAGE)
-      const decision = gitResolvers.request(repo.folder, target.id, target.title, sessionStateOf, () => {
-        write()
-        // A prepared prompt claims the repository when its person submits it.
-        return { result: 'busy', message: 'Review the prepared prompt before submitting.' }
-      })
-      if (decision.result === 'refused') return refused(decision.message)
-      git.requestRefresh(profileId)
-    } else write()
-    return null
-  })
-}
-
-/** Save JSON for a browser recording, asked in the window whose review it came from. */
-async function saveBrowserRecording(window: BaseWindow, name: string, json: string): Promise<boolean> {
-  const file = name.replace(/[^\w .-]+/g, '-').replace(/\s+/g, ' ').trim().slice(0, 80) || 'browser-recording'
-  const result = await dialog.showSaveDialog(window, { title: 'Save browser recording', defaultPath: `${file}.json`, filters: [{ name: 'Browser recording', extensions: ['json'] }] })
-  if (result.canceled || !result.filePath) return false
-  await writeFileAtomic(result.filePath, json)
-  return true
-}
-
-/**
- * Put text from a tool's own window into a session's prompt box, unsent: after the person confirms in that window, and
- * once the session's window accepts it. `current` says whether the tool and what it pastes for still hold, and is asked
- * again at each step; `accept` may refuse at the last moment, and otherwise calls `write` once. One confirmation at a time
- * per window.
- */
-async function deliverPromptToSession(window: BaseWindow, profileId: string, targetId: string, paste: string, current: () => boolean,
-  accept: (write: () => void) => ToolPromptResult | null): Promise<ToolPromptResult> {
-  const refused = (message: string): ToolPromptResult => ({ result: 'refused', message })
-  const target = tabsState.tabs.find(tab => tab.id === targetId)
-  const session = target && managedTabs.get(target.id)?.session
-  if (!target || !session) return refused('The target session changed. Check the session and try again.')
-  const live = (): boolean => !window.isDestroyed() && current() && tabsState.tabs.some(tab => tab.id === target.id && tab.status === 'running')
-    && managedTabs.get(target.id)?.session === session && session.acceptsInput
-    && sameSessionRecipient(target.id, session, target.lastSessionId) && !inputTransitionPending(target.id)
-  const busyKey = window.id
-  if (requestingToolPrompts.has(busyKey)) return refused('A prompt confirmation is already open for this tool.')
-  requestingToolPrompts.add(busyKey)
-  try {
-    const workspace = desktopConfig.profiles.find(profile => profile.id === profileId)?.name ?? 'Workspace'
-    const { response } = await dialog.showMessageBox(window, { type: 'question', title: 'Add to session prompt',
-      message: `Add this text to “${target.title}”?`, detail: `Workspace: ${workspace}\nReview it in the session and press Enter to send.`,
-      buttons: ['Cancel', 'Add to prompt'], defaultId: 0, cancelId: 0, noLink: true })
-    if (response !== 1) return { result: 'cancelled' }
-    if (!live()) return refused('The tool or its target session changed during confirmation.')
-    if (multipleDocuments && !sessionWindows.has(target.id)) openDocument(target.id)
-    const destination = terminalWindow(target.id)
-    if (!destination || destination.isDestroyed()) return refused('The target session window is unavailable.')
-    if (!sessionWindows.has(target.id)) selectSessionInMain(target.id)
-    const recipient = destination.webContents
-    const id = randomUUID()
-    return await new Promise<ToolPromptResult>(resolve => {
-      const finish = (result: ToolPromptResult): void => {
-        clearTimeout(timer)
-        pendingToolPrompts.delete(id)
-        recipient.off('destroyed', gone)
-        recipient.off('render-process-gone', gone)
-        recipient.off('did-start-navigation', gone)
-        recipient.off('did-finish-load', deliver)
-        window.off('closed', gone)
-        resolve(result)
-      }
-      const gone = (): void => finish(refused('A window closed or reloaded before the text reached its prompt.'))
-      const timer = setTimeout(() => finish(refused('The target prompt did not acknowledge the request.')), 3_000)
-      recipient.once('destroyed', gone)
-      recipient.once('render-process-gone', gone)
-      const deliver = (): void => {
-        recipient.once('did-start-navigation', gone)
-        recipient.send('desktop:tool-prompt-request', id, target.id)
-      }
-      window.once('closed', gone)
-      pendingToolPrompts.set(id, { sender: recipient, tabId: target.id, accept: () => {
-        if (!live() || terminalWindow(target.id) !== destination) {
-          finish(refused('The target session changed before it accepted the paste.')); return false
-        }
-        if (!session.bracketedPaste || heldInput.has(target.id) || sessionDialogMayBeOpen(target.id)) {
-          finish(refused('The target prompt is unavailable. Return to the prompt and try again.')); return false
-        }
-        try {
-          let written = false
-          const write = (): void => {
-            if (written) return
-            written = true
-            writePromptPaste(target.id, session, paste)
-          }
-          const refusal = accept(write)
-          if (refusal) { finish(refusal); return false }
-        } catch (error) { finish(refused(error instanceof Error ? error.message : String(error))); return false }
-        finish({ result: 'pasted' })
-        focusSessionWindow(destination)
-        return true
-      } })
-      // A confirmed insertion can reopen a closed document. Wait for its listener to be installed.
-      if (recipient.isLoading()) recipient.once('did-finish-load', deliver)
-      else deliver()
-    })
-  } finally { requestingToolPrompts.delete(busyKey) }
-}
-function writePromptPaste(tabId: string, session: PtySession, paste: string): void {
-  if (keepGoingLoops.has(tabId) || desktopSendTurns.has(tabId)) noteDesktopSendInput(tabId, paste)
-  notePromptInput(tabId, paste)
-  noteOtherCliInput(tabId, paste)
-  session.write(paste)
-}
-
-/** What a tool tab's window shows: its tab, and the workspace facts its panel needs. Null for any other window. */
-function toolWindowState(sender: Electron.WebContents): Record<string, unknown> | null {
-  const entry = toolWindows.forSender(sender)
-  if (!entry || !projectToolService) return null
-  const tab = projectToolService.detachedTab(entry.profileId, entry.tabId)
-  if (!tab) return null
-  const profile = desktopConfig.profiles.find(item => item.id === entry.profileId)
-  const sessions = tabsState.tabs.filter(item => item.workspaceProfileId === entry.profileId)
-  const owner = tab.ownerId ? sessions.find(item => item.browserProfileId === tab.ownerId) : undefined
-  const target = (tab.kind === 'git' || isTerminalKind(tab.kind)) && toolPromptTarget(entry.profileId, tab.ownerId)
-  return {
-    profileId: entry.profileId, tab, folder: profile?.wsl?.root ?? profile?.path ?? null, wsl: !!profile?.wsl, general: Boolean(profile?.general),
-    worktreeSessions: sessions.flatMap(item => {
-      const path = profile?.wsl ? item.wslWorktree?.path : item.worktree?.path
-      return path ? [{ path, title: item.title }] : []
-    }),
-    sessionWorktreePath: (profile?.wsl ? owner?.wslWorktree?.path : owner?.worktree?.path ?? owner?.launchWorktreePath) ?? null,
-    ownerTitle: owner?.title ?? null,
-    promptTarget: target ? { id: target.id, title: target.title, cwd: (profile?.wsl ? target.wslWorktree?.path ?? profile.wsl.root : target.sessionCwd) ?? profile?.path ?? null,
-      taskBlocker: toolResolveBlocker(target), gitNotesReady: projectToolService?.hasGitNotesBridge(target.id) ?? false } : null,
-  }
-}
-function notifyToolWindows(): void {
-  for (const entry of toolWindows.list()) {
-    const state = toolWindowState(entry.window.webContents)
-    if (!state) continue
-    entry.window.setTitle(toolWindowTitle(entry.profileId, entry.tabId))
-    entry.window.webContents.send('desktop:tool-window-changed', state)
-  }
-}
-function mainWindowShown(): boolean {
-  return Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized())
-}
-function gitWindowShown(): boolean {
-  return toolWindows.list().some(entry => entry.kind === 'git' && entry.window.isVisible() && !entry.window.isMinimized())
-}
-/** Whether the main window, a Git tab's window or a session's window is on screen. */
-function gitViewShown(): boolean {
-  return mainWindowShown() || gitWindowShown() || (multipleDocuments &&
-    [...sessionWindows.values()].some(window => !window.isDestroyed() && window.isVisible() && !window.isMinimized()))
-}
-/** Pause background refreshes when no window showing Git is on screen. */
-function recomputeGitPause(): void {
-  const paused = !gitViewShown()
-  gitService?.setPaused(paused)
-  wsl.pause(paused)
-}
-/** The main window or a tool tab's window, by its webContents id. */
-function shellWindowByContentsId(id: number): BrowserWindow | null {
-  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id) return mainWindow
-  if (multipleDocuments) for (const window of sessionWindows.values()) if (!window.isDestroyed() && window.webContents.id === id) return window
-  return toolWindows.list().find(entry => entry.window.webContents.id === id)?.window ?? null
-}
-function createToolWindow(profileId: string, tabId: string, kind: string, saved: ToolWindowBounds | undefined, atCursor: boolean): BrowserWindow {
-  if (shuttingDown()) throw new Error('The application is shutting down')
-  const width = saved?.width ?? (kind === 'git' ? 1000 : 900), height = saved?.height ?? 720
-  const cursor = atCursor ? screen.getCursorScreenPoint() : null
-  const position = cursor ? { x: cursor.x - Math.min(80, Math.floor(width / 4)), y: cursor.y - 12, width, height } : saved
-  const window = new BrowserWindow({
-    width, height, minWidth: 420, minHeight: 300,
-    show: false, backgroundColor: '#0b1020', icon: iconPath(),
-    title: toolWindowTitle(profileId, tabId),
-    webPreferences: { preload: preloadPath(), contextIsolation: true, nodeIntegration: false, sandbox: true, devTools: !app.isPackaged },
-  })
-  if (position) {
-    const display = cursor ? screen.getDisplayNearestPoint(cursor) : screen.getDisplayMatching(position)
-    window.setBounds(fitToolWindow(position, display.workArea))
-  }
-  const rememberBounds = (): void => {
-    if (!window.isDestroyed() && !window.isMinimized()) projectToolService?.setToolWindowBounds(profileId, tabId, window.getNormalBounds())
-  }
-  hardenPopoutWindow(window)
-  // A File tab shows email bodies in a sandboxed srcdoc frame, as in the main window; no other frame may load.
-  window.webContents.on('will-frame-navigate', event => {
-    if (!event.isMainFrame && event.url !== 'about:srcdoc') event.preventDefault()
-  })
-  window.webContents.on('render-process-gone', () => { if (!window.isDestroyed()) window.destroy() })
-  window.once('ready-to-show', () => {
-    if (window.isDestroyed()) return
-    focusSessionWindow(window)
-    rememberBounds()
-  })
-  window.on('move', rememberBounds)
-  window.on('resize', rememberBounds)
-  window.on('close', rememberBounds)
-  window.on('focus', () => { if (kind === 'git') gitService?.requestRefresh(profileId) })
-  for (const event of ['show', 'hide', 'minimize', 'restore'] as const) window.on(event as 'show', () => recomputeGitPause())
-  window.on('closed', () => recomputeGitPause())
-  window.loadFile(rendererPath('index.html')).catch(error => toolWindows.fail(tabId, error))
-  return window
-}
-const logBrowserError = (message: string): void => { void writeAppLog(message).catch(() => {}) }
-// Shared by every session's browser and kept across launches, like one Chrome profile.
-let browserHistory: BrowserHistory | null = null
-const sharedBrowserHistory = (): BrowserHistory => browserHistory ??= new BrowserHistory(
-  join(app.getPath('userData'), 'browser-history.json'), logBrowserError)
-let sitePermissions: SitePermissions | null = null
-const sharedSitePermissions = (): SitePermissions => sitePermissions ??= new SitePermissions(undefined,
-  { file: join(app.getPath('userData'), 'browser-permissions.json'), reportError: logBrowserError })
-let browserZoom: BrowserZoom | null = null
-const sharedBrowserZoom = (): BrowserZoom => browserZoom ??= new BrowserZoom(join(app.getPath('userData'), 'browser-zoom.json'), logBrowserError)
-const lastDockedToolSession = new Map<string, string>()
-const lastFocusedWorkspaceTab = new Map<string, string>()
 let focusedPeekTabId: string | null = null
 // Only the saved mode controls window ownership. Config may be tentative while a write is pending.
 export let multipleDocuments = false
-let switchingDocuments = false
+export let switchingDocuments = false
 let waitingForLauncher = false
-const sessionWindows = new Map<string, BrowserWindow>()
-// Multiple documents: keep Peek with the owning session even before its page subscribes.
-// The launcher (undefined) can only peek workspace reviewers without a session.
-const windowPeeks = new Map<string | undefined, NonNullable<DesktopState['windowPeek']>>()
-let nextPeekRequest = 0
 
-function windowPeek(documentId?: string) {
-  const peek = windowPeeks.get(documentId)
-  if (!peek) return null
-  const tab = tabsState.tabs.find(tab => tab.id === peek.tabId)
-  if (multipleDocuments && tab?.tempReviewer && runInWindow(tabsState.tabs,
-    { hostTabId: tab.tempReviewer.hostTabId, profileId: tab.workspaceProfileId }, documentId ?? null, desktopConfig.activeProfileId)) return peek
-  windowPeeks.delete(documentId)
-  return null
-}
-
-function focusedDocumentReviewer(documentId?: string): string | null {
-  const peek = windowPeek(documentId)
-  return peek?.focused ? peek.tabId : null
-}
-
-function updateWindowPeek(documentId: string | undefined, tabId: string, action: 'show' | 'hide' | 'focus' | 'blur'): void {
-  const current = windowPeek(documentId)
-  if (action === 'show') {
-    // Even the same reviewer may need revealing again after the user opened tools.
-    windowPeeks.set(documentId, { tabId, focused: true, request: ++nextPeekRequest })
-  } else {
-    // A late Hide or focus event must not change a newer selection.
-    if (current?.tabId !== tabId) return
-    if (action === 'hide') windowPeeks.delete(documentId)
-    else {
-      const focused = action === 'focus'
-      if (current.focused === focused) return
-      windowPeeks.set(documentId, { ...current, focused })
-    }
-  }
-  broadcastState()
-  refreshMenus()
-}
-
-function validatedLastDockedSession(profileId: string | null): string | null {
-  if (!profileId) return null
-  const cached = lastDockedToolSession.get(profileId)
-  if (!cached) return null
-  const tab = tabsState.tabs.find((candidate) => candidate.id === cached)
-  if (multipleDocuments || !tab || tab.tempReviewer || tab.reviewer || tab.workspaceProfileId !== profileId || sessionWindows.has(tab.id)) return null
-  return tab.id
-}
-
-function activeWorkspaceRegularTabId(): string | null {
-  const tab = tabsState.tabs.find((candidate) => candidate.id === tabsState.activeTabId)
-  if (!tab || tab.tempReviewer || tab.workspaceProfileId !== desktopConfig.activeProfileId) return null
-  return tab.id
-}
-
-function activeFocusedPeekTabId(): string | null {
+export function activeFocusedPeekTabId(): string | null {
   if (multipleDocuments) return focusedDocumentReviewer()
   if (!focusedPeekTabId) return null
   const valid = tabsState.tabs.some((tab) => (
@@ -1900,7 +1574,7 @@ function activeFocusedPeekTabId(): string | null {
   return focusedPeekTabId
 }
 
-function requestPeekReviewerInMain(tabId: string, peekKey: string): void {
+export function requestPeekReviewerInMain(tabId: string, peekKey: string): void {
   if (focusedPeekTabId !== tabId) {
     focusedPeekTabId = tabId
     refreshMenus()
@@ -1910,29 +1584,11 @@ function requestPeekReviewerInMain(tabId: string, peekKey: string): void {
   window.webContents.send('desktop:peek-reviewer-request', { tabId, peekKey })
 }
 
-/**
- * Carries an active standalone (`hostTabId: null`) reviewer peek onto a newly published host tab in the same workspace
- * synchronously right after `broadcastState()`, before any async session startup can race with later user Peek/Hide actions.
- */
-function carryStandalonePeekToHost(profileId: string, hostCandidateId: string | null): void {
-  if (multipleDocuments || !hostCandidateId || desktopConfig.activeProfileId !== profileId) return
-  const pendingPeekId = activeFocusedPeekTabId()
-  if (!pendingPeekId) return
-  const peekTab = tabsState.tabs.find((tab) => (
-    tab.id === pendingPeekId
-    && Boolean(tab.tempReviewer)
-    && tab.tempReviewer!.hostTabId === null
-    && tab.workspaceProfileId === profileId
-  ))
-  const hostTab = tabsState.tabs.find((tab) => tab.id === hostCandidateId && !tab.tempReviewer && tab.workspaceProfileId === profileId)
-  if (!peekTab || !hostTab) return
-  requestPeekReviewerInMain(peekTab.id, hostTab.sideParentTabId ?? hostTab.id)
-}
-const sessionOutputSequences = new Map<string, number>()
-let settingsWindow: BrowserWindow | null = null
-let tray: Tray | null = null
-let credentialStore: SecureCredentialStore | null = null
-let updateController: DesktopUpdateController | null = null
+export const sessionOutputSequences = new Map<string, number>()
+export let settingsWindow: BrowserWindow | null = null
+export let tray: Tray | null = null
+export let credentialStore: SecureCredentialStore | null = null
+export let updateController: DesktopUpdateController | null = null
 export let desktopControl: DesktopControl | LinuxDesktopControl | null = null
 let desktopOverlay: import('./desktop-capture.js').DesktopOverlay | null = null
 let desktopScreenLocked = false
@@ -1941,19 +1597,19 @@ let copilotResolutionRefreshTimer: NodeJS.Timeout | null = null
 let copilotResolutionProbePromise: Promise<{ resolution: CopilotResolution; sequence: number }> | null = null
 let copilotResolutionProbeSequence = 0
 let copilotResolutionRefreshFailureState = EMPTY_RESOLUTION_REFRESH_FAILURE_STATE
-let installInProgress = false
+export let installInProgress = false
 export let quittingAllSessions = false
-let explicitQuitRequested = false
+export let explicitQuitRequested = false
 let trayHintShown = false
-let closePromptWindow: BrowserWindow | null = null
+export let closePromptWindow: BrowserWindow | null = null
 let closePromptAbort: AbortController | null = null
 let quitAfterClosePrompt = false
 export let desktopConfig: DesktopConfig = { ...DEFAULT_DESKTOP_CONFIG }
 let configWriteQueue: Promise<void> = Promise.resolve()
 /** Set when an unreadable desktop.json could not be preserved: never replace the only copy. */
-let configWritesBlocked = false
+export let configWritesBlocked = false
 let workspaceUpgradeSource: Buffer | undefined
-let settingsWarning: string | undefined
+export let settingsWarning: string | undefined
 
 function useSettingsSnapshot(snapshot: DesktopConfigReadSnapshot, writesBlocked: boolean): void {
   desktopConfig = snapshot.config
@@ -1966,15 +1622,15 @@ let pendingFallbackExclusiveCreate = false
 class FallbackDestinationChangedError extends Error {}
 let appLogWriteQueue: Promise<void> = Promise.resolve()
 let nextTabSequence = 1
-let copilotCapabilities: CopilotCapabilities = { ...EMPTY_COPILOT_CAPABILITIES }
+export let copilotCapabilities: CopilotCapabilities = { ...EMPTY_COPILOT_CAPABILITIES }
 let capabilityProbeGeneration = 0
 let capabilityProbe: {
   resolution: CopilotResolution
   generation: number
   promise: Promise<CopilotCapabilities>
 } | null = null
-let copilotMaintenance: CopilotMaintenanceState = { ...DEFAULT_COPILOT_MAINTENANCE_STATE }
-let copilotResources: CopilotResourcesState = { ...DEFAULT_COPILOT_RESOURCES_STATE }
+export let copilotMaintenance: CopilotMaintenanceState = { ...DEFAULT_COPILOT_MAINTENANCE_STATE }
+export let copilotResources: CopilotResourcesState = { ...DEFAULT_COPILOT_RESOURCES_STATE }
 
 interface ManagedTab {
   session: PtySession
@@ -1985,8 +1641,8 @@ const sessionNavigation = new SessionNavigation()
 export const managedTabs = new Map<string, ManagedTab>()
 // An unloaded profile is not an empty profile. Keep saved entries until their
 // replacement process starts successfully, including across failed attempts.
-const profilesWithSessionTabs = new Set<string>()
-const unrestoredProfileTabs = new Map<string, RestoredTab[]>()
+export const profilesWithSessionTabs = new Set<string>()
+export const unrestoredProfileTabs = new Map<string, RestoredTab[]>()
 /** The one pending activity broadcast, for every tab: see `scheduleActivityBroadcast`. */
 let activityBroadcastTimer: NodeJS.Timeout | null = null
 /** Per dormant tab: the read of the folder its saved session started in, until it settles. Until then the tab may still
@@ -2051,7 +1707,7 @@ export const wsl: WslWorkspaces = new WslWorkspaces({
   },
 })
 
-const linuxTurns = new WslCheckpoints({
+export const linuxTurns: WslCheckpoints = new WslCheckpoints({
   workspaces: wsl,
   userData: () => app.getPath('userData'),
   enabled: () => desktopConfig.turnCheckpoints && !shuttingDown(),
@@ -2086,7 +1742,7 @@ const linuxWorktrees = new WslWorktreeLifecycle({
   },
 })
 
-let gitService: GitService | null = null
+export let gitService: GitService | null = null
 let gitServiceStopped = false
 let gitShutdown: Promise<void> | undefined
 /** A native page can be in front while a different session is selected in the launcher. */
@@ -2113,7 +1769,7 @@ async function toggleBrowserGit(pageId: number): Promise<void> {
   if (multipleDocuments && window === mainWindow) restoreMainWindow()
   window.webContents.send('desktop:git-toggle')
 }
-function installGitShortcut(window: BrowserWindow): void {
+export function installGitShortcut(window: BrowserWindow): void {
   // Intercept Ctrl+Shift+G before the CLI can receive ^G. Manual pop-outs have no Git panel.
   window.webContents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown' || input.isAutoRepeat || input.alt || !input.shift || !(input.control || input.meta)) return
@@ -2124,15 +1780,15 @@ function installGitShortcut(window: BrowserWindow): void {
 }
 /** Ask the main window for its new-session dialog, where the session is named before it starts (menu and tray). */
 // Mirrors the renderer's saved choice so the View menu can check the right items.
-let sidebarView: SidebarView = { group: 'workspace', order: 'manual' }
+export let sidebarView: SidebarView = { group: 'workspace', order: 'manual' }
 
-function requestSidebarView(change: Partial<SidebarView>): void {
+export function requestSidebarView(change: Partial<SidebarView>): void {
   const window = mainWindow
   if (!window || window.isDestroyed()) return
   window.webContents.send('desktop:sidebar-view-request', change)
 }
 
-function requestSessionHistory(): void {
+export function requestSessionHistory(): void {
   const window = mainWindow
   if (!window || window.isDestroyed()) return
   restoreMainWindow()
@@ -2143,7 +1799,7 @@ function requestSessionHistory(): void {
  * The main window and document windows route both tab shortcuts by focus. A manual pop-out routes Close.
  * Only the page knows which, so a menu accelerator hands the key to it. Answers false when there is no page to ask.
  */
-function forwardTabShortcut(key: 'w' | 't', triggeredByAccelerator: boolean | undefined): boolean {
+export function forwardTabShortcut(key: 'w' | 't', triggeredByAccelerator: boolean | undefined): boolean {
   if (!triggeredByAccelerator) return false
   const window = BrowserWindow.getFocusedWindow()
   if (!window || window.isDestroyed()) return false
@@ -2156,7 +1812,7 @@ function forwardTabShortcut(key: 'w' | 't', triggeredByAccelerator: boolean | un
  * Ctrl/Cmd+, from the menu while the main window has focus: the page may have a dialog open that this key must not get past,
  * so it is handed to the page as well. Answers false when the key came from the mouse, another window, or no page.
  */
-function forwardSettingsShortcut(triggeredByAccelerator: boolean | undefined): boolean {
+export function forwardSettingsShortcut(triggeredByAccelerator: boolean | undefined): boolean {
   if (!triggeredByAccelerator) return false
   const window = BrowserWindow.getFocusedWindow()
   if (!window || window.isDestroyed() || window !== mainWindow) return false
@@ -2164,7 +1820,7 @@ function forwardSettingsShortcut(triggeredByAccelerator: boolean | undefined): b
   return true
 }
 
-function requestNewSession(attachments: boolean): void {
+export function requestNewSession(attachments: boolean): void {
   const window = mainWindow
   if (!window || window.isDestroyed()) return
   restoreMainWindow()
@@ -2172,10 +1828,10 @@ function requestNewSession(attachments: boolean): void {
 }
 
 /** Repositories sessions were asked to resolve a pull in (Resolve with Copilot). */
-const gitResolvers = new GitResolverClaims()
+export const gitResolvers: GitResolverClaims = new GitResolverClaims()
 
 /** Whether a session is in the middle of something (a turn, an approval, starting up), idle, or no longer running at all. */
-function sessionStateOf(tabId: string): SessionState {
+export function sessionStateOf(tabId: string): SessionState {
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
   if (!tab || !managedTabs.has(tabId) || (tab.status !== 'starting' && tab.status !== 'running' && tab.status !== 'approval-needed')) return 'gone'
   return tab.status === 'starting' || tab.status === 'approval-needed' || tab.activity === 'working' ? 'busy' : 'idle'
@@ -2204,7 +1860,7 @@ export function meetingGitRunner(): Promise<GitRunner | null> {
  * data folder and never in the person's repository. Null without a usable Git; found again on the next try.
  */
 interface CheckpointRuntime { store: CheckpointStore; turns: TurnCheckpoints }
-let checkpointRuntime: Promise<CheckpointRuntime | null> | null = null
+export let checkpointRuntime: Promise<CheckpointRuntime | null> | null = null
 function turnCheckpointRuntime(): Promise<CheckpointRuntime | null> {
   checkpointRuntime ??= (async (): Promise<CheckpointRuntime | null> => {
     const executable = await resolveGitExecutable()
@@ -2251,7 +1907,7 @@ function pruneTurnCheckpoints(): void {
   }).catch((error) => writeAppLog(`Could not prune turn checkpoints: ${redactDiagnosticText(String(error)).slice(0, 300)}`).catch(() => {}))
 }
 
-function gitServiceInstance(): GitService | null {
+export function gitServiceInstance(): GitService | null {
   if (gitServiceStopped || shuttingDown()) return null
   gitService ??= new GitService({
     getRuntime: async () => {
@@ -2323,7 +1979,7 @@ function gitServiceInstance(): GitService | null {
 // or failure, via the leading .catch(() => {})) before running, rather than
 // being rejected outright — closing a tab mid-restart should work once the
 // restart finishes, not fail and strand the user's click.
-const tabTransitionQueue = new Map<string, Promise<unknown>>()
+export const tabTransitionQueue = new Map<string, Promise<unknown>>()
 
 function queueTabTransition<T>(tabId: string, fn: () => Promise<T>): Promise<T> {
   titleRequests.get(tabId)?.abort()
@@ -2354,9 +2010,9 @@ export function shuttingDown(): boolean {
  * same promise to every caller instead of queueing a second one — unlike
  * Close, which still needs to run once the restart it's queued behind
  * finishes, a second Restart on the same tab is redundant with the first. */
-const pendingRestarts = new Map<string, Promise<DesktopState>>()
-const pendingProfileRestores = new Map<string, Promise<void>>()
-const pendingForks = new Map<string, Promise<DesktopState>>()
+export const pendingRestarts = new Map<string, Promise<DesktopState>>()
+export const pendingProfileRestores = new Map<string, Promise<void>>()
+export const pendingForks = new Map<string, Promise<DesktopState>>()
 
 /**
  * Tool starts and completions change a tab's activity line many times a second. They are shown at most a second late,
@@ -2374,7 +2030,7 @@ export function scheduleActivityBroadcast(): void {
   }, 1_000)
 }
 
-const state: DesktopState = {
+export const state: DesktopState = {
   desktopVersion: 'unknown',
   resolution: null,
   profiles: [],
@@ -2386,11 +2042,11 @@ const state: DesktopState = {
   error: null,
 }
 
-function rendererPath(file: string): string {
+export function rendererPath(file: string): string {
   return join(dirname(fileURLToPath(import.meta.url)), '..', 'renderer', file)
 }
 
-function preloadPath(): string {
+export function preloadPath(): string {
   return join(dirname(fileURLToPath(import.meta.url)), '..', 'preload', 'preload.cjs')
 }
 
@@ -2398,7 +2054,7 @@ function settingsPreloadPath(): string {
   return join(dirname(fileURLToPath(import.meta.url)), '..', 'preload', 'settings-preload.cjs')
 }
 
-function iconPath(): string {
+export function iconPath(): string {
   return join(app.getAppPath(), 'build', 'icon.png')
 }
 
@@ -2406,11 +2062,11 @@ function shellUrl(): string {
   return pathToFileURL(rendererPath('index.html')).href
 }
 
-function settingsUrl(): string {
+export function settingsUrl(): string {
   return pathToFileURL(rendererPath('settings.html')).href
 }
 
-function assertTrustedIpcSender(event: IpcMainInvokeEvent, migration = false): void {
+export function assertTrustedIpcSender(event: IpcMainInvokeEvent, migration = false): void {
   if (!migration && migrationService?.exclusive) throw new Error('Wait for migration to finish or cancel it in Settings')
   if (!isLauncherShellUrl(event.senderFrame?.url, shellUrl())) {
     throw new Error('Desktop IPC request rejected from an untrusted renderer')
@@ -2486,12 +2142,12 @@ async function prepareDesktopControlEnvironment(tabId: string, policy: SessionTo
   return prepareDesktopControlSessionEnvironment(browserSessionPaths(browserSessionRoot(), tabId).directory, DESKTOP_STOP_SHORTCUT_LABEL, environment)
 }
 
-function sessionLogPath(tabId: string): string {
+export function sessionLogPath(tabId: string): string {
   if (!isSessionTabId(tabId)) throw new Error('Invalid session tab')
   return join(app.getPath('userData'), 'logs', 'sessions', launchId, `${tabId}.log`)
 }
 
-function appLogPath(): string {
+export function appLogPath(): string {
   return join(app.getPath('userData'), 'logs', 'app.log')
 }
 
@@ -3563,7 +3219,7 @@ function followupViews(): FollowupGrant[] {
 }
 /** Review loops started in this run: their worktree, policy, and exact sandboxed tab/session. A restart leaves them for the person (needs-person). */
 export const reviewerTasks=new Map<string,{area:ReviewerArea;policy:ReviewerPolicy;origin:string;number:number;tabId:string;session:PtySession}>()
-const knownReviewerSessionIds=new Set<string>()
+export const knownReviewerSessionIds=new Set<string>()
 const knownUnboundReviewerReservations=new Map<string,{project:string;number:number}>()
 const unverifiedProvenanceLaunchIds=new Set<string>()
 let startupConfigPending=false
@@ -3600,7 +3256,7 @@ function lookupReservedTaskSession(taskId:string):ReservedTaskSessionLookup {
     return {status:'failed'}
   }
 }
-function collectKnownReviewerSessionIds():Set<string> {
+export function collectKnownReviewerSessionIds():Set<string> {
   const reservationsList=reviewReservations()?.list()??[]
   if(reservationsList.length){
     for(const record of reservationsList){
@@ -3637,7 +3293,7 @@ function collectKnownReviewerSessionIds():Set<string> {
   }
   return new Set(knownReviewerSessionIds)
 }
-function isAmbiguousUnboundReviewerTabForProfile(profilePath:string,saved:RestoredTab,normalSessionRoot:string):boolean {
+export function isAmbiguousUnboundReviewerTabForProfile(profilePath:string,saved:RestoredTab,normalSessionRoot:string):boolean {
   return (
     !saved.cli
     &&!saved.sideChat
@@ -3649,7 +3305,7 @@ function isAmbiguousUnboundReviewerTabForProfile(profilePath:string,saved:Restor
     &&(!saved.lastSessionId||!existsSync(join(normalSessionRoot,saved.lastSessionId,'events.jsonl')))
   )
 }
-function sanitizeLegacyReviewerTabsInConfig(config:DesktopConfig=desktopConfig):boolean {
+export function sanitizeLegacyReviewerTabsInConfig(config:DesktopConfig=desktopConfig):boolean {
   const reviewerSessionIds=collectKnownReviewerSessionIds()
   const normalSessionRoot=copilotSessionRoot(process.env)
   let changed=false
@@ -3730,7 +3386,7 @@ export function reviewReservations():ReviewReservations|null{
   try{return reservations??=new ReviewReservations(join(app.getPath('userData'),'pr-review-reservations.json'))}catch{return null}
 }
 /** The same folder, by real path: a session may report its folder resolved where the desktop named it through a link. */
-function sameRealPath(a:string,b:string):boolean{
+export function sameRealPath(a:string,b:string):boolean{
   const real=(path:string):string=>{try{return realpathSync.native(path)}catch{return resolve(path)}}
   return samePath(real(a),real(b))
 }
@@ -4444,8 +4100,8 @@ export function linkTaskContext(tabId:string,extra:import('./workflow-types.js')
 const workflowResources=new WorkflowResources(async path=>{
   try{return (await stat(path)).isDirectory()}catch(error){return ['ENOENT','ENOTDIR'].includes((error as NodeJS.ErrnoException).code??'')?false:null}
 },()=>broadcastState())
-let workflowAttentionReady=false
-const workflowNotifications=new WorkflowNotifications((item:AttentionItem)=>!sessionIsFocused(item.tabId),notice=>showNotification(notice.title,notice.body,()=>{
+export let workflowAttentionReady=false
+export const workflowNotifications: WorkflowNotifications=new WorkflowNotifications((item:AttentionItem)=>!sessionIsFocused(item.tabId),notice=>showNotification(notice.title,notice.body,()=>{
   const item=notice.items.length===1?notice.items[0]:undefined
   if(item?.recovery){restoreMainWindow();workflowNotice=item.recovery;broadcastState()}
   else if(item?.reviewUrl){
@@ -4456,7 +4112,7 @@ const workflowNotifications=new WorkflowNotifications((item:AttentionItem)=>!ses
   else if(item&&tabsState.tabs.some(tab=>tab.id===item.tabId))activateSessionTab(item.tabId)
   else restoreMainWindow()
 }))
-function attentionItems(view?:DesktopState):AttentionItem[]{return view?workflowAttention(view.tabs,view.meetings??[],view.workflowTasks??[],view.workflowFollowups??[],view.workflowDeliveries??[],view.workflowPrPosts??[],Date.now(),{keepGoing:view.keepGoing??[],schedules:view.schedules??[]}):workflowAttention(sessionWindowData().tabs,meetingViews(),workflowViews(),followupViews(),deliveryViews(),prPostViews(),Date.now(),{keepGoing:keepGoingViews(),schedules:scheduleViewsNow()})}
+export function attentionItems(view?:DesktopState):AttentionItem[]{return view?workflowAttention(view.tabs,view.meetings??[],view.workflowTasks??[],view.workflowFollowups??[],view.workflowDeliveries??[],view.workflowPrPosts??[],Date.now(),{keepGoing:view.keepGoing??[],schedules:view.schedules??[]}):workflowAttention(sessionWindowData().tabs,meetingViews(),workflowViews(),followupViews(),deliveryViews(),prPostViews(),Date.now(),{keepGoing:keepGoingViews(),schedules:scheduleViewsNow()})}
 function workflowViews(): import('./workflow-types.js').WorkflowTask[] {
   try {
     const tasks=workflowResources.views(workflowStore?.list()??[],new Set(tabsState.tabs.map(tab=>tab.lastSessionId).filter((id):id is string=>id!==null)))
@@ -4566,7 +4222,7 @@ export function snapshot(windowSessionId?: string, windowData = sessionWindowDat
   }
 }
 
-function syncWorkspaceState(): void {
+export function syncWorkspaceState(): void {
   state.profiles = desktopConfig.profiles.map((profile) => ({ ...profile }))
   state.activeProfileId = desktopConfig.activeProfileId
   state.maxSessionTabs = desktopConfig.maxSessionTabs
@@ -4584,7 +4240,7 @@ function keepUnsentInput(tabId: string, text: string): void {
   broadcastState()
 }
 
-function syncTabState(): void {
+export function syncTabState(): void {
   noteWslWorktrees()
   for (const id of unsentInputs.keys()) if (!tabsState.tabs.some(tab => tab.id === id)) unsentInputs.delete(id)
   state.tabs = tabsState.tabs.map(tab => {
@@ -4601,7 +4257,7 @@ function syncTabState(): void {
   sessionNavigation.record(tabsState)
 }
 
-function sessionWindowTitle(tab: DesktopSessionTab | undefined): string {
+export function sessionWindowTitle(tab: DesktopSessionTab | undefined): string {
   const title = tab?.title ?? 'Session'
   const workspace = multipleDocuments && tab
     ? desktopConfig.profiles.find(profile => profile.id === tab.workspaceProfileId)?.name.trim()
@@ -4643,7 +4299,7 @@ export function broadcastState(): void {
   stripRetention.arm(deadlines.length ? Math.min(...deadlines) : null, () => broadcastState())
 }
 
-function sessionWindowId(sender: IpcMainInvokeEvent['sender']): string | undefined {
+export function sessionWindowId(sender: IpcMainInvokeEvent['sender']): string | undefined {
   return [...sessionWindows].find(([, window]) => window.webContents === sender)?.[0]
 }
 
@@ -4668,7 +4324,7 @@ function terminalPullContext(event: IpcMainInvokeEvent, tabId: string) {
   return { tab, folder, identity: JSON.stringify([profile.id, profile.path, profile.wsl, profile.general, tab.processId, tab.status, tab.launchWorktreePath, tab.remote, tab.wslDistro, documentId]) }
 }
 
-function terminalWindow(tabId: string): BrowserWindow | null {
+export function terminalWindow(tabId: string): BrowserWindow | null {
   const tab = tabsState.tabs.find(entry => entry.id === tabId)
   if (multipleDocuments && tab?.tempReviewer) {
     const id = reviewerDocumentId(tabsState.tabs, tab.tempReviewer.hostTabId)
@@ -4677,7 +4333,7 @@ function terminalWindow(tabId: string): BrowserWindow | null {
   return sessionWindows.get(tabId) ?? (multipleDocuments && tab && !tab.reviewer ? null : mainWindow)
 }
 
-function sessionIsFocused(tabId: string): boolean {
+export function sessionIsFocused(tabId: string): boolean {
   const window = terminalWindow(tabId)
   if (!window?.isFocused()) return false
   if (window === mainWindow) return (activeFocusedPeekTabId() ?? activeWorkspaceRegularTabId()) === tabId
@@ -4708,7 +4364,7 @@ function sessionWindowChatState(ownerTabId: string | undefined, { tabs, reviewer
 }
 
 /** The shell's own pop-out windows load only its page and grant nothing. */
-function hardenPopoutWindow(window: BrowserWindow): void {
+export function hardenPopoutWindow(window: BrowserWindow): void {
   // Keep the session name authoritative even when the shared HTML loads or
   // changes its document title while this session is idle.
   window.on('page-title-updated', event => event.preventDefault())
@@ -4720,7 +4376,7 @@ function hardenPopoutWindow(window: BrowserWindow): void {
   window.webContents.on('will-navigate', (event, url) => { if (url !== shellUrl()) event.preventDefault() })
 }
 
-function focusSessionWindow(window: BrowserWindow): void {
+export function focusSessionWindow(window: BrowserWindow): void {
   if (window.isMinimized()) window.restore()
   window.show()
   window.focus()
@@ -4728,7 +4384,7 @@ function focusSessionWindow(window: BrowserWindow): void {
 
 // Open on a creation or explicit selection, never as a side effect of a state broadcast.
 // A closed or crashed document stays closed even as its CLI continues producing output.
-function openDocument(tabId: string, focus = true): void {
+export function openDocument(tabId: string, focus = true): void {
   const tab = tabsState.tabs.find(entry => entry.id === tabId)
   if (waitingForLauncher || !multipleDocuments || !tab || tab.tempReviewer || tab.reviewer || shuttingDown()) return
   try { popOutSessionTab(tabId, focus) }
@@ -4753,7 +4409,7 @@ function destroySessionWindow(id: string): void {
 
 // Background restoration can turn the saved selection into a live tab while a launch
 // is waiting for its process. Match the saved object, even for shared conversation IDs.
-const restoredSelections = new WeakMap<RestoredTab, string>()
+export const restoredSelections = new WeakMap<RestoredTab, string>()
 
 function selectionBeforeLaunch(profileId: string) {
   const profile = desktopConfig.profiles.find(p => p.id === profileId)
@@ -4785,7 +4441,7 @@ function discardFailedSessionTab(id: string, before: ReturnType<typeof selection
 }
 
 let modeTransition = Promise.resolve()
-function changeDocumentMode(enabled: boolean): Promise<void> {
+export function changeDocumentMode(enabled: boolean): Promise<void> {
   const apply = async (): Promise<void> => {
     if (multipleDocuments === enabled || shuttingDown()) return
     switchingDocuments = true
@@ -4819,101 +4475,12 @@ function changeDocumentMode(enabled: boolean): Promise<void> {
   return modeTransition
 }
 
-function popOutSessionTab(tabId: string, focus = true): void {
-  if (shuttingDown()) throw new Error('The application is shutting down')
-  const tab = tabsState.tabs.find(tab => tab.id === tabId)
-  if (!tab) throw new Error('Unknown session tab')
-  if (tab.tempReviewer) throw new Error('Temporary reviewer sessions cannot be opened in a separate window')
-  if (tab.reviewer) throw new Error('Sandboxed PR review sessions cannot be opened in a separate window')
-  const existing = sessionWindows.get(tabId)
-  if (existing) { if (focus) focusSessionWindow(existing); return }
-  const window = new BrowserWindow({
-    width: multipleDocuments ? 1200 : 1000, height: 760, minWidth: 500, minHeight: 360,
-    show: false, backgroundColor: '#0b1020', icon: iconPath(),
-    title: sessionWindowTitle(tab),
-    webPreferences: { preload: preloadPath(), contextIsolation: true, nodeIntegration: false, sandbox: true, devTools: !app.isPackaged },
-  })
-  const sender = window.webContents
-  sessionWindows.set(tabId, window)
-  titleRequests.get(tabId)?.abort()
-  hardenPopoutWindow(window)
-  installGitShortcut(window)
-  window.webContents.on('render-process-gone', () => {
-    if (!window.isDestroyed()) window.destroy()
-  })
-  window.webContents.on('will-frame-navigate', event => {
-    if (!event.isMainFrame && event.url !== 'about:srcdoc') event.preventDefault()
-  })
-  window.on('show', recomputeGitPause)
-  window.on('hide', recomputeGitPause)
-  window.on('minimize', recomputeGitPause)
-  window.on('restore', recomputeGitPause)
-  let closing = false
-  const onDocumentFocus = (): void => {
-    if (closing || !multipleDocuments || switchingDocuments || shuttingDown() || sessionWindows.get(tabId) !== window) return
-    // Archiving can remove the tab before its window finishes closing.
-    const current = tabsState.tabs.find(candidate => candidate.id === tabId)
-    if (!current) return
-    if (activeWorkspaceRegularTabId() !== tabId) selectSessionInMain(tabId, false)
-    gitService?.requestRefresh(current.workspaceProfileId)
-  }
-  window.on('focus', onDocumentFocus)
-  revealOnStartup(window, process.platform, () => {
-    if (shuttingDown() || sessionWindows.get(tabId) !== window) return
-    if (focus && (!multipleDocuments || activeWorkspaceRegularTabId() === tabId)) focusSessionWindow(window)
-    else window.showInactive()
-  })
-  const busy = (): boolean => {
-    if (!projectToolService?.documentGitBusy(tab.browserProfileId ?? tabId)) return false
-    window.webContents.send('desktop:tool-window-notice', GIT_BUSY_MESSAGE)
-    return true
-  }
-  window.on('close', event => {
-    if (!multipleDocuments || shuttingDown() || sessionWindows.get(tabId) !== window) return
-    event.preventDefault()
-    if (closing || busy()) return
-    closing = true
-    void requestToolWindowFlush({ window, kind: 'panel' }).then(saved => {
-      closing = false
-      if (window.isDestroyed()) return
-      if (busy()) {
-        if (window.isFocused()) onDocumentFocus()
-        return
-      }
-      if (!saved) operationNotice('Some terminal history or Git drafts could not be transferred.')
-      window.destroy()
-    })
-  })
-  window.on('closed', () => {
-    cancelCloseSummaryForSender(sender)
-    if (sessionWindows.get(tabId) !== window) return
-    titleRequests.get(tabId)?.abort()
-    sessionWindows.delete(tabId)
-    windowPeeks.delete(tabId)
-    if (!shuttingDown()) refreshMenus()
-    projectToolService?.resetDocument(tab.browserProfileId ?? tabId)
-    recomputeGitPause()
-    if (!multipleDocuments && !shuttingDown() && tabsState.tabs.some(tab => tab.id === tabId)) activateSessionTab(tabId)
-    else broadcastState()
-  })
-  if (!switchingDocuments) broadcastState()
-  observe(window.loadFile(rendererPath('index.html')).catch(error => {
-    if (!window.isDestroyed()) window.destroy()
-    throw error
-  }), 'Could not open session window')
-}
-
-function dockSessionTab(tabId: string): DesktopState {
-  sessionWindows.get(tabId)?.close()
-  return snapshot()
-}
-
 /**
  * `change`, when given, runs when this write's turn comes, right before the config is copied, and
  * `onFailure` undoes it before the next queued write copies the config: a change that fails to save
  * is never written by another write.
  */
-async function persistConfig(change?: () => void, onFailure?: () => void, whenBlocked: 'reject' | 'memory' = 'reject'): Promise<void> {
+export async function persistConfig(change?: () => void, onFailure?: () => void, whenBlocked: 'reject' | 'memory' = 'reject'): Promise<void> {
   let started = false
   const { operation, queue } = queueConfigWrite(
     configWriteQueue,
@@ -4963,22 +4530,8 @@ async function persistConfig(change?: () => void, onFailure?: () => void, whenBl
   await operation
 }
 
-/**
- * Tabs from an inactive profile keep running in the background (switching
- * profiles does not stop them), so a tab whose state just changed may not
- * belong to the currently active profile. Re-derive every profile's
- * persisted tab list from the live tab state rather than only touching
- * `activeWorkspaceProfile()`, so a change to a background tab is not lost —
- * and does not get papered over by whichever profile happens to be active
- * when this runs.
- */
-function persistProfileTabs(): void {
-  writeProfileTabsIntoConfig()
-  void persistConfig().catch((error) => void writeAppLog(`Failed to save session tabs: ${String(error)}`))
-}
-
 /** Copies the open tabs into their profiles' saved tabs, ready for the next config write. */
-function writeProfileTabsIntoConfig(): void {
+export function writeProfileTabsIntoConfig(): void {
   const rawActive = tabsState.tabs.find((tab) => tab.id === tabsState.activeTabId)
   const activeForPersist = rawActive?.tempReviewer
     ? (visibleSessionTabs(tabsState).main?.id ?? null)
@@ -5043,76 +4596,6 @@ function writeProfileTabsIntoConfig(): void {
   }
 }
 
-function loginItemOptions(): { path: string; args: string[] } {
-  // An AppImage runs from a temporary mount; APPIMAGE names the file to start next time.
-  return { path: process.platform === 'linux' && process.env.APPIMAGE ? process.env.APPIMAGE : process.execPath, args: [BACKGROUND_START_ARGUMENT] }
-}
-
-function launchAtLoginAvailable(): boolean {
-  return app.isPackaged
-}
-
-function launchAtLoginEnabled(): boolean {
-  if (!launchAtLoginAvailable()) return false
-  if (process.platform === 'linux') return linuxAutostartEnabled()
-  return app.getLoginItemSettings(loginItemOptions()).openAtLogin
-}
-
-function setLaunchAtLogin(enabled: boolean): void {
-  if (!launchAtLoginAvailable()) throw new Error('Launch at login is available in installed builds.')
-  const options = loginItemOptions()
-  if (process.platform === 'linux') setLinuxAutostart(enabled, options.path, options.args)
-  else app.setLoginItemSettings({ openAtLogin: enabled, ...options })
-}
-
-function applyGlobalShortcut(enabled: boolean): void {
-  globalShortcut.unregister(GLOBAL_TOGGLE_SHORTCUT)
-  if (!enabled) return
-  globalShortcut.register(GLOBAL_TOGGLE_SHORTCUT, () => {
-    const window = mainWindow
-    if (window && !window.isDestroyed() && window.isVisible() && window.isFocused()) {
-      window.hide()
-      return
-    }
-    restoreMainWindow()
-  })
-}
-
-// A launcher click can arrive while login startup is still preparing the window.
-let foregroundRequested = false
-
-function handleSecondInstance(args: string[], platform = process.platform): void {
-  if (platform === 'linux') {
-    if (args.includes(BACKGROUND_START_ARGUMENT) || shuttingDown()) return
-    if (!mainWindow) {
-      foregroundRequested = true
-      return
-    }
-  }
-  restoreMainWindow()
-}
-
-function consumeStartupVisibility(startHidden: boolean): boolean {
-  const reveal = !startHidden || foregroundRequested
-  foregroundRequested = false
-  return reveal
-}
-
-function restoreMainWindow(): void {
-  const window = mainWindow
-  if (!window || window.isDestroyed()) return
-  if (window.isMinimized()) window.restore()
-  window.show()
-  window.focus()
-}
-
-export function showNotification(title: string, body: string, onClick = restoreMainWindow): void {
-  if (!desktopConfig.notifications || !Notification.isSupported()) return
-  const notification = new Notification({ title, body, icon: iconPath() })
-  notification.on('click', onClick)
-  notification.show()
-}
-
 function hideWindowToTray(window: BrowserWindow): boolean {
   if (!tray || tray.isDestroyed() || window.isDestroyed()) return false
   window.hide()
@@ -5124,16 +4607,6 @@ function hideWindowToTray(window: BrowserWindow): boolean {
     )
   }
   return true
-}
-
-async function rememberCloseBehavior(closeBehavior: CloseBehavior): Promise<void> {
-  desktopConfig.closeBehavior = closeBehavior
-  try {
-    await persistConfig()
-  } catch (error) {
-    await writeAppLog(`Failed to save close behavior: ${String(error)}`).catch(() => {})
-  }
-  broadcastSettingsPreferences()
 }
 
 function finishClosePrompt(window: BrowserWindow, owner: AbortController | null): void {
@@ -5217,89 +4690,7 @@ async function promptForWindowClose(window: BrowserWindow): Promise<void> {
   }
 }
 
-// `state.resolution?.version !== null` is true both when resolution
-// succeeded AND while it hasn't run yet (resolution is null, so the
-// optional-chain short-circuits to `undefined`, and `undefined !== null`).
-// Callers that mean "copilot was found" must check both explicitly.
-function isCopilotResolved(): boolean {
-  return state.resolution !== null && state.resolution.version !== null
-}
-
-function trayStatusLabel(): string {
-  const running = tabsState.tabs.filter((tab) => tab.status === 'running' || tab.status === 'approval-needed').length
-  if (state.resolution?.version === null) return 'copilot CLI not found'
-  if (tabsState.tabs.length === 0) return 'No sessions running'
-  return `${running}/${tabsState.tabs.length} session(s) active`
-}
-
-function activeAccessLabel(): string {
-  const activeTab = tabsState.tabs.find((candidate) => candidate.id === activeWorkspaceRegularTabId())
-  if (activeTab?.remote) return 'Unknown (remote session)'
-  if (activeTab?.cli) return `Set in ${sessionCliLabel(activeTab.cli)}`
-  const preset = activeTab?.sessionPermissionPreset
-    ?? activeWorkspaceProfile(desktopConfig)?.permissionPreset
-    ?? desktopConfig.workspaceDefaults.permissionPreset
-  return describeSessionPermission(preset, activeTab?.sessionPermissionMode ?? null).label
-}
-
-function menuSessionId(): string | null {
-  const window = BrowserWindow.getFocusedWindow()
-  const id = window ? sessionWindowId(window.webContents) : undefined
-  return id ? focusedDocumentReviewer(id) ?? id : activeFocusedPeekTabId() ?? activeWorkspaceRegularTabId()
-}
-
-// A remote tab has no workspace-profile launch config to rebuild against, so
-// restartSessionTab always rejects it — keep every entry point (menu, tray,
-// the tab button) consistently disabled for one instead of only some of them
-// surfacing that as a runtime error.
-function tabIsRestartable(id: string | null): boolean {
-  const tab = tabsState.tabs.find((candidate) => candidate.id === id)
-  return tab !== undefined && !tab.remote && !tab.tempReviewer && !tab.reviewer
-}
-
-/**
- * Rebuilds both the tray menu and the application menu. The two menus share
- * enabled/disabled state derived from `installInProgress`, the active
- * profile, and the tab list — call this (not `rebuildTrayMenu` alone)
- * whenever any of those change, or the application menu's "New/Close Session
- * Tab" items go stale (e.g. staying disabled after a workspace is selected).
- */
-function refreshMenus(): void {
-  rebuildTrayMenu()
-  if (Menu.getApplicationMenu()) installApplicationMenu()
-}
-
-function rebuildTrayMenu(): void {
-  if (!tray || tray.isDestroyed()) return
-  const menuTabId = menuSessionId()
-  const accessLabel = activeWorkspaceRegularTabId() ? 'Active session access' : 'Profile startup access'
-  tray.setContextMenu(Menu.buildFromTemplate([
-    { label: 'Open Copilot CLI Desktop', click: restoreMainWindow },
-    { label: trayStatusLabel(), enabled: false },
-    { label: `${accessLabel}: ${activeAccessLabel()}`, enabled: false },
-    { type: 'separator' },
-    {
-      label: 'New Session Tab',
-      enabled: !installInProgress && desktopConfig.activeProfileId !== null && regularTabCount(tabsState) < desktopConfig.maxSessionTabs,
-      click: () => requestNewSession(false),
-    },
-    {
-      label: 'Restart Active Session',
-      enabled: !shuttingDown() && tabIsRestartable(menuTabId),
-      click: () => menuTabId && tabIsRestartable(menuTabId) && observe(restartFromWindow(menuTabId), 'Could not restart session tab'),
-    },
-    {
-      label: 'Show Active Session Log',
-      enabled: menuTabId !== null,
-      click: () => menuTabId && observe(showSessionLog(menuTabId), 'Could not show session log'),
-    },
-    { label: 'Desktop Settings…', click: () => observe(showSettingsWindow(), 'Could not open Settings') },
-    { type: 'separator' },
-    { label: 'Quit', click: () => void requestExplicitQuit() },
-  ]))
-}
-
-function updateTrayVisibility(): void {
+export function updateTrayVisibility(): void {
   if (desktopConfig.trayEnabled && !tray) {
     // macOS draws menu-bar icons at their pixel size, so the window icon would fill the bar.
     tray = new Tray(process.platform === 'darwin' ? nativeImage.createFromPath(iconPath()).resize({ width: 18, height: 18 }) : iconPath())
@@ -5318,56 +4709,9 @@ function updateTrayVisibility(): void {
   }
 }
 
-async function requestExplicitQuit(): Promise<void> {
+export async function requestExplicitQuit(): Promise<void> {
   explicitQuitRequested = true
   app.quit()
-}
-
-async function showSessionLog(tabId: string): Promise<void> {
-  const filename = sessionLogPath(tabId)
-  await mkdir(dirname(filename), { recursive: true, mode: 0o700 })
-  await appendFile(filename, '', { encoding: 'utf8', mode: 0o600 })
-  shell.showItemInFolder(filename)
-}
-
-async function showApplicationLog(): Promise<void> {
-  const filename = appLogPath()
-  await mkdir(dirname(filename), { recursive: true, mode: 0o700 })
-  await appendFile(filename, '', { encoding: 'utf8', mode: 0o600 })
-  shell.showItemInFolder(filename)
-}
-
-function copyDiagnosticsToClipboard(): void {
-  const snap = snapshot()
-  clipboard.writeText(formatDesktopDiagnostics({
-    desktopVersion: snap.desktopVersion,
-    resolution: snap.resolution,
-    activeWorkspace: activeWorkspaceProfile(desktopConfig)?.path ?? null,
-    tabs: snap.tabs.map(tab => ({ ...tab, screen: managedTabs.get(tab.id)?.session.screenDiagnostic ?? 'none' })),
-    recentLogs: snap.recentLogs,
-    error: snap.error,
-  }))
-}
-
-function handleDesktopEvent(tabId: string, event: DesktopEvent): void {
-  const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
-  const title = attentionTitle(tab?.title ?? 'Copilot session')
-  const product = tab?.cli ? sessionCliLabel(tab.cli) : 'Copilot'
-  if (sessionIsFocused(tabId)) return
-  const openTab = (): void => {
-    if (tabsState.tabs.some((candidate) => candidate.id === tabId)) {
-      activateSessionTab(tabId)
-    } else {
-      restoreMainWindow()
-    }
-  }
-  if (event.type === 'approval-needed') {
-    if(workflowAttentionReady)workflowNotifications.update(attentionItems(),desktopConfig.notifications)
-  } else if (event.type === 'session-completed') {
-    showNotification(`${product} session finished`, `"${title}" finished.`, openTab)
-  } else if (event.type === 'session-crashed') {
-    if(workflowAttentionReady)workflowNotifications.update(attentionItems(),desktopConfig.notifications)
-  }
 }
 
 interface SessionSpawnPlan {
@@ -5395,7 +4739,7 @@ interface SessionSpawnPlan {
  * Copilot stores a session started without `--name` only once it gets its first prompt, so a tab that was opened and
  * never used has an id Copilot does not know, and resuming it would fail. Such a tab starts fresh under the same id.
  */
-async function copilotSessionStored(sessionId: string): Promise<boolean> {
+export async function copilotSessionStored(sessionId: string): Promise<boolean> {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId)) return true
   try { await access(join(copilotSessionRoot(process.env), sessionId, 'events.jsonl')); return true } catch { return false }
 }
@@ -5418,7 +4762,7 @@ async function anyCopilotSessionStored(): Promise<boolean> {
  * buildSessionSpawnPlan (before touching any existing process), and again
  * inside finalizeSessionArgs against whichever freshSession turns out to be
  * true once the final resume id is known. */
-function validatedLaunchArgs(launch: SessionLaunchConfig, connectSessionId: string | null, freshSession: boolean): string[] {
+export function validatedLaunchArgs(launch: SessionLaunchConfig, connectSessionId: string | null, freshSession: boolean): string[] {
   return checkedSessionLaunchArgs(launch, connectSessionId, freshSession, copilotCapabilities)
 }
 
@@ -6098,7 +5442,7 @@ function applySessionPermissionMode(id: string, session: PtySession, mode: Sessi
 const startingWorkspaceSessions = new Map<string, number>()
 
 /** A session can be prepared across awaits while its workspace is removed: no tab may be registered for one that is gone. */
-function assertWorkspaceListed(profile: WorkspaceProfile): void {
+export function assertWorkspaceListed(profile: WorkspaceProfile): void {
   if (!desktopConfig.profiles.some((candidate) => candidate.id === profile.id)) {
     throw new Error(`The workspace ${profile.name} was removed while the session was opening`)
   }
@@ -6123,7 +5467,7 @@ function workspacesInUse(): Set<string> {
  * Adds or selects a workspace. At the limit the least recently used idle workspace makes room, and gets the same
  * cleanup as one removed by hand, so nothing of it keeps running or is offered again under a project that is gone.
  */
-function activateWorkspace(folder: string | WslLocation, options: { general?: boolean; manualSessionStart?: boolean } = {}): WorkspaceProfile {
+export function activateWorkspace(folder: string | WslLocation, options: { general?: boolean; manualSessionStart?: boolean } = {}): WorkspaceProfile {
   if (typeof folder !== 'string' && wsl.reservations.busy(folder.guid, folder.root, true)) throw new Error('This Linux checkout is being removed.')
   return activateWorkspaceProfile(desktopConfig, folder, workspacesInUse(), {
     ...options,
@@ -6181,7 +5525,7 @@ function holdStartingWorkspace(profileId: string): () => void {
   }
 }
 
-async function createSessionTab(...args: Parameters<typeof startSessionTab>): Promise<DesktopState> {
+export async function createSessionTab(...args: Parameters<typeof startSessionTab>): Promise<DesktopState> {
   const profile = args[0] === undefined ? activeWorkspaceProfile(desktopConfig) : args[0]
   if (!profile) return startSessionTab(...args)
   const releasePath = profile.wsl && wsl.reservations.reserve(profile.wsl.guid, args[6]?.wslWorktree?.path ?? profile.wsl.root)
@@ -6204,12 +5548,12 @@ function wslConversationIds(profileId: string): string[] {
 }
 
 /** A Codex or Antigravity tab in WSL finds its new conversation through whichever connection its folder has now. */
-function wslDiscovery(profileId: string, root?: string) {
+export function wslDiscovery(profileId: string, root?: string) {
   return wsl.discoverySource(profileId, () => wslConversationIds(profileId), root)
 }
 
 /** What a person is told when the worktree they chose to start in is not one, or not one any more. */
-const NOT_A_PROJECT_WORKTREE = 'That folder is no longer a worktree of this project\'s repository'
+export const NOT_A_PROJECT_WORKTREE = 'That folder is no longer a worktree of this project\'s repository'
 
 /**
  * The worktree each open WSL tab runs in, once Linux has confirmed in this run that it is one of its workspace's
@@ -6255,7 +5599,7 @@ function noteWslWorktrees(): void {
  * about to read from the folder stops, and a tab that was confirmed stays so. `tabId` names an open tab that runs
  * there, which a positive answer confirms.
  */
-async function confirmWslWorktree(profile: WorkspaceProfile, root: string, tabId?: string, client?: WslClient): Promise<SessionWorktreeInfo | null> {
+export async function confirmWslWorktree(profile: WorkspaceProfile, root: string, tabId?: string, client?: WslClient): Promise<SessionWorktreeInfo | null> {
   const target = profile.wsl
   if (!target || !wslWorktreeChoice(root, target.root)) return null
   const answer = client?.target?.root === root
@@ -6738,11 +6082,11 @@ async function startSessionTab(
   return snapshot()
 }
 
-let codexUpdateState: CodexUpdateState = { status: 'idle', message: '' }
-let codexStartupUpdate: Promise<void> | undefined
-let quitAfterCodexUpdate = false
-const codexStartupUpdateAbort = new AbortController()
-const otherCliResolution = createOtherCliCache(async (cli, fresh) => {
+export let codexUpdateState: CodexUpdateState = { status: 'idle', message: '' }
+export let codexStartupUpdate: Promise<void> | undefined
+export let quitAfterCodexUpdate = false
+export const codexStartupUpdateAbort: AbortController = new AbortController()
+export const otherCliResolution = createOtherCliCache(async (cli, fresh) => {
   if (cli === 'codex') await codexStartupUpdate
   return resolveAgentCli(cli, { fresh })
 })
@@ -6765,13 +6109,7 @@ function startCodexStartupUpdate(): void {
   }).then(status, () => status({ status: 'failed', message: 'Could not prepare the Codex CLI update.' }))
 }
 
-const modelCatalogs = new ModelCatalogCache()
-let copilotModelCatalogRevision = 0
-
-function invalidateCopilotModelCatalog(): void {
-  modelCatalogs.delete('copilot')
-  copilotModelCatalogRevision++
-}
+export const modelCatalogs: ModelCatalogCache = new ModelCatalogCache()
 
 export function getModelCatalog(cli: SessionCli, reload = false): Promise<CliModelOption[]> {
   const provider = desktopConfig.provider
@@ -6792,94 +6130,13 @@ export function getModelCatalog(cli: SessionCli, reload = false): Promise<CliMod
   }
 }
 
-function persistReviewerSettings(
-  requiredClis: (() => readonly ReviewerCli[]) | null,
-  change: (catalogs: ReviewerModelCatalogs) => void,
-  onFailure?: () => void,
-): Promise<void> {
-  if (!requiredClis) return persistConfig(() => change({}), onFailure)
-  return saveWithReviewerCatalogs(
-    () => {
-      const known: ReviewerModelCatalogs = {}
-      for (const cli of SESSION_CLIS) {
-        const models = modelCatalogs.known(cli, cli === 'copilot' ? JSON.stringify(desktopConfig.provider) : '')
-        if (models) known[cli] = models
-      }
-      return { required: requiredClis(), known, copilotRevision: copilotModelCatalogRevision }
-    },
-    getModelCatalog,
-    (catalogsForWrite) => persistConfig(() => change(catalogsForWrite()), onFailure),
-  )
-}
 
-/** The CLIs a new session tab can run, for the new-session dialog. */
-async function listSessionClis(): Promise<SessionCliChoice[]> {
-  const copilot: SessionCliChoice = { cli: 'copilot', label: sessionCliLabel('copilot'), version: state.resolution?.version ?? null,
-    error: isCopilotResolved() ? null : state.resolution?.error ?? 'Copilot CLI is not available yet' }
-  const others = await Promise.all(OTHER_CLIS.map(async (cli): Promise<SessionCliChoice> => {
-    const found = await otherCliResolution(cli).catch((error): Pick<AgentCliResolution, 'version' | 'error'> => ({ version: null, error: String(error) }))
-    return { cli, label: sessionCliLabel(cli), version: found.version, error: found.version === null ? found.error ?? 'Not found' : null }
-  }))
-  return [copilot, ...others]
-}
-
-/** Session ids already given to a Codex or Antigravity tab, so two new tabs in one folder never take the same one. */
-const claimedOtherCliSessions = new Set<string>()
-// Unlike Codex exec, an Antigravity print session looks like an interactive session in the
-// index. Only overlapping scans of that store and folder must wait for the CLI's receipt.
-const pendingAntigravityImports = new Set<{ root: string; cwd: string; done: Promise<void> }>()
-const uncertainAntigravityImports: Array<{ root: string; cwd: string }> = []
-
-function beginAntigravityImport(program: SwitchProgram) {
-  const { cwd } = program
-  const root = antigravityDataRoot(program.env)
-  let resolve!: () => void
-  const promise = new Promise<void>(done => { resolve = done })
-  const entry = { root, cwd, done: promise }
-  pendingAntigravityImports.add(entry)
-  return (known: boolean) => {
-    pendingAntigravityImports.delete(entry)
-    if (!known) uncertainAntigravityImports.push({ root, cwd })
-    resolve()
-  }
-}
-
-async function canClaimAntigravity(id: string, session: PtySession, cwd: string, env: NodeJS.ProcessEnv) {
-  const matches = (entry: { root: string; cwd: string }) =>
-    sameRealPath(cwd, entry.cwd) && sameRealPath(antigravityDataRoot(env), entry.root)
-  for (const entry of pendingAntigravityImports) if (matches(entry)) await entry.done
-  if (claimedOtherCliSessions.has(id)) return false
-  return !uncertainAntigravityImports.some(matches) || ownsDiscoveredCloseSummary('antigravity', id, session.processId, env)
-}
-
-// Workspace-based discovery can swap IDs when fresh tabs overlap. Withhold summaries for both processes even after
-// one closes, since the surviving tab's guessed ID may still belong to the other process.
-const ambiguousCloseSummarySessions = new WeakSet<PtySession>()
-const discoveredCloseSummarySessions = new WeakSet<PtySession>()
-const verifiedCloseSummaryIds = new WeakMap<PtySession, string>()
-const unverifiedSwitchSources = new Map<string, string>()
-
-/**
- * The (lower-case) sessions a Codex side chat is being forked from right now, with how many forks of each. Codex stores
- * the fork before it answers its id, so until the id is claimed a regular tab's search must not take it.
- */
-const pendingCodexSideForks = new Map<string, number>()
-
-function codexSideForkPending(forkedFromId: string): boolean {
-  return pendingCodexSideForks.has(forkedFromId.toLowerCase())
-}
-
-function claimOtherCliSession(id: string): boolean {
-  if (claimedOtherCliSessions.has(id) || tabsState.tabs.some((tab) => tab.lastSessionId === id)) return false
-  claimedOtherCliSessions.add(id)
-  return true
-}
 
 /**
  * Found again for each launch, never from the minute-long cache: a CLI updated in place a moment ago would otherwise
  * start as the new version while the tab records, and reads launch flags for, the old one. The fresh look is kept.
  */
-async function otherCliLaunchResolution(cli: OtherCli): Promise<AgentCliResolution> {
+export async function otherCliLaunchResolution(cli: OtherCli): Promise<AgentCliResolution> {
   const resolution = await otherCliResolution(cli, true)
   if (resolution.version !== null) {
     const prWorkflows = bundledPrWorkflows()
@@ -6904,35 +6161,11 @@ async function otherCliLaunchResolution(cli: OtherCli): Promise<AgentCliResoluti
   return resolution
 }
 
-/**
- * The tag in the meeting-tools address of a tab that runs another CLI. An agent there joins a meeting as an outside agent,
- * with a seat id of its own; the tag on its MCP session says which tab that seat belongs to, so the tab shows the meeting.
- */
-export const meetingTabTags = new Map<string, string>()
-
-function newMeetingTabTag(): string { return randomBytes(16).toString('hex') }
-
 export function meetingTabTag(tabId: string): string {
   for (const [tag, owner] of meetingTabTags) if (owner === tabId) return tag
   const tag = newMeetingTabTag()
   meetingTabTags.set(tag, tabId)
   return tag
-}
-
-export function meetingTabTagsFolder(): string { return join(guestRoot(), 'tabs') }
-
-/** Match Antigravity's shared MCP connection to the tab whose process opened it. */
-async function antigravityMeetingTabTag(clientPort: number, serverPort: number): Promise<string | null> {
-  const candidates = tabsState.tabs.flatMap((tab) => {
-    if (tab.cli !== 'antigravity' || tab.wslDistro || tab.remote || tab.sideChat || tab.tempReviewer) return []
-    const session = managedTabs.get(tab.id)?.session
-    const pid = session?.processId
-    return session && pid ? [{ id: tab.id, session, pid }] : []
-  })
-  const pid = await loopbackPeerPid(clientPort, serverPort, candidates.map((candidate) => candidate.pid))
-  const owner = candidates.find((candidate) => candidate.pid === pid)
-  if (!owner || managedTabs.get(owner.id)?.session !== owner.session || owner.session.processId !== pid) return null
-  return meetingTabTag(owner.id)
 }
 
 /**
@@ -6966,10 +6199,7 @@ async function otherCliMeetingArgs(cli: OtherCli, tag: string, resolution: Agent
   }
 }
 
-/** Each resolved CLI's `--help`, read once per executable and version; a failed read is not kept, so the next launch tries again. */
-const otherCliHelps = new Map<string, Promise<string | null>>()
-
-function otherCliHelp(resolution: AgentCliResolution): Promise<string | null> {
+export function otherCliHelp(resolution: AgentCliResolution): Promise<string | null> {
   const key = [resolution.command, ...resolution.prefixArgs, resolution.version ?? ''].join('\0')
   const known = otherCliHelps.get(key)
   if (known) return known
@@ -6977,35 +6207,6 @@ function otherCliHelp(resolution: AgentCliResolution): Promise<string | null> {
   otherCliHelps.set(key, help)
   void help.then((text) => { if (text === null && otherCliHelps.get(key) === help) otherCliHelps.delete(key) })
   return help
-}
-
-async function supportsCodexInline(resolution: AgentCliResolution): Promise<boolean> {
-  if (resolution.cli !== 'codex') return false
-  const help = await otherCliHelp(resolution)
-  return help !== null && helpListsFlag(help, '--no-alt-screen')
-}
-
-/** Saved settings a launch could not apply; `fields` names each one so the user can clear just those. */
-class OtherCliSettingsError extends Error {
-  constructor(message: string, readonly fields: IncompatibleField[]) { super(message) }
-}
-
-/**
- * The permission/model flags for a launch, checked against the resolved binary first: every configured field must be a
- * level this build knows whose flags the installed CLI's help lists. Nothing configured means no flags and no check.
- */
-async function otherCliLaunchArgs(cli: OtherCli, resolution: AgentCliResolution, config: PerCliConfig | undefined): Promise<string[]> {
-  if (!config || Object.keys(config).length === 0) return []
-  return checkedOtherCliArgs(cli, config, await otherCliHelp(resolution))
-}
-
-/** The same for help text already read, so a restart that has stopped its process starts nothing more to build them. */
-function checkedOtherCliArgs(cli: OtherCli, config: PerCliConfig | undefined, help: string | null): string[] {
-  const fields = incompatibleOtherCliFields(cli, config, help)
-  if (fields.length > 0) {
-    throw new OtherCliSettingsError(`${sessionCliLabel(cli)} cannot use ${fields.map((field) => `${field.label} "${field.value}" (${field.reason})`).join('; ')}.`, fields)
-  }
-  return buildOtherCliLaunchArgs(cli, config)
 }
 
 /** Record (or clear) which saved settings stopped a tab from launching, for its recovery notice. */
@@ -7021,52 +6222,11 @@ function setOtherCliBlocked(tabId: string, fields: IncompatibleField[] | null): 
   broadcastState()
 }
 
-/** A saved session was not started because the folder it would start in is missing: it is never started elsewhere. */
-class SessionFolderMissingError extends Error {
-  constructor(readonly problem: SessionFolderMissing) { super(sessionFolderMissingMessage(problem)) }
-}
-
-function sessionFolderMissingMessage(problem: SessionFolderMissing): string {
-  const next = 'Restore it and use Check again, or choose a replacement folder.'
-  if (problem.kind === 'workspace') return `The workspace folder ${problem.path} no longer exists. ${next}`
-  if (problem.kind === 'folder') return `The folder this session last ran in, ${problem.path}, no longer exists. ${next}`
-  if (problem.reason === 'unusable') {
-    return `${problem.path} cannot be used as a worktree of this project${problem.issue ? ` (${problem.issue})` : ''}. If the project or the worktree moved, run "git worktree repair" in the project folder, then use Check again.`
-  }
-  return `This session's worktree folder ${problem.path} no longer exists. ${next}`
-}
-
-const sessionFolderChecks: ReplacementChecks = {
+export const sessionFolderChecks: ReplacementChecks = {
   isDirectory: async (path) => { try { return (await stat(path)).isDirectory() } catch { return false } },
   linkedWorktree: (projectPath, path) => resolveLinkedWorktree(projectPath, path),
   worktreeIssue: async (path) => (await inspectSessionWorktree(path, () => true).catch(() => null))?.issue ?? null,
   sameFolder: sameFolderOnDisk,
-}
-
-/** A new session starts only in a workspace folder that exists; it is never started somewhere else instead. */
-async function requireWorkspaceFolder(profile: WorkspaceProfile): Promise<void> {
-  if (await sessionFolderChecks.isDirectory(localFolder(profile))) return
-  throw new Error(`The workspace folder ${profile.path} no longer exists. Restore it, or open one of this workspace's saved sessions to choose a replacement folder.`)
-}
-
-/** The saved sessions of a workspace, shown or not yet restored: a repair of its folder applies to all of them. */
-function savedSessionsIn(profileId: string): number {
-  return tabsState.tabs.filter((tab) => tab.workspaceProfileId === profileId && !tab.tempReviewer && !tab.reviewer && !tab.remote).length
-    + (unrestoredProfileTabs.get(profileId)?.length ?? 0)
-}
-
-/** Why this tab cannot start where it would start, or null when it can. Checked before a start stops anything. */
-async function tabFolderProblem(tab: DesktopSessionTab, profile: WorkspaceProfile): Promise<SessionFolderMissing | null> {
-  if (tab.remote) return null
-  // A Copilot worktree without an explicit path is known only from where Copilot last ran the session.
-  const sessionId = managedTabs.get(tab.id)?.session.lastSessionId ?? tab.lastSessionId
-  const recordedCwd = !tab.cli && !tab.sideChat && tab.launchWorktree && !tab.launchWorktreePath && sessionId
-    ? await storedSessionCwd(copilotSessionRoot(process.env), sessionId).catch(() => null)
-    : null
-  return sessionFolderProblem({
-    profilePath: localFolder(profile), launchWorktreePath: tab.launchWorktreePath, sideChat: Boolean(tab.sideChat), recordedCwd,
-    sessions: savedSessionsIn(profile.id),
-  }, sessionFolderChecks)
 }
 
 function setFolderMissing(tabId: string, problem: SessionFolderMissing | null): void {
@@ -7081,218 +6241,8 @@ function setFolderMissing(tabId: string, problem: SessionFolderMissing | null): 
   broadcastState()
 }
 
-/**
- * The environment of another CLI's processes. A side chat gets no PR workflow helpers: like a Copilot side chat, it only
- * reads and discusses.
- */
-function otherCliEnvironment(cli: OtherCli, resolution: AgentCliResolution, sideChat: boolean, extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
-  const prWorkflows = bundledPrWorkflows()
-  const env = withNativeCliUpdatePreference(cli, desktopConfig, {
-    ...withCopilotPathAdditions(process.env, resolution.pathAdditions),
-    ...(extraEnv ?? {}),
-    ...(sideChat ? {} : { COPILOT_DESKTOP_PR_TOOLS: prWorkflows.tools, COPILOT_DESKTOP_PR_STATE: prWorkflows.state }),
-  })
-  if (sideChat) {
-    // Not even ones the desktop itself inherited: emptied rather than left out, since a session's environment is laid
-    // over the desktop's own.
-    env.COPILOT_DESKTOP_PR_TOOLS = ''
-    env.COPILOT_DESKTOP_PR_STATE = ''
-  }
-  return env
-}
-
-/** Whether a main tab of this CLI offers to fork a side chat. */
-function otherCliCanFork(cli: OtherCli): boolean {
-  return isSideChatOtherCli(cli)
-}
-
-/**
- * The root flags of a side chat of another CLI, built the same way for its fork, its first launch, a restart and a
- * restore: `config`'s model and effort (the parent's until the side chat has a conversation of its own), never its
- * approval or sandbox settings, then the CLI's read-only restrictions. No meeting-tools address: a side chat only reads
- * and discusses.
- */
-async function otherCliSideChatArgs(cli: SideChatOtherCli, resolution: AgentCliResolution, config: PerCliConfig | undefined, cwd: string): Promise<string[]> {
-  assertSideChatFlags(cli, await otherCliHelp(resolution))
-  const configArgs = await otherCliLaunchArgs(cli, resolution, otherCliModelSelection(config))
-  if (cli === 'claude') return [...configArgs, ...CLAUDE_SIDE_CHAT_ARGS]
-  return codexSideChatRootArgs(resolution, configArgs, cwd, otherCliEnvironment(cli, resolution, true))
-}
-
-/**
- * The folder a side chat of another CLI runs in: its parent's (or its own saved) worktree while that is still one of the
- * project's, else the project folder. A worktree that is gone refuses: the CLI files the session under the folder it ran
- * in, so another folder would not find it.
- */
-async function otherCliSideChatFolder(profile: WorkspaceProfile, worktreePath: string | undefined): Promise<{ cwd: string; worktree: string | null }> {
-  if (profile.wsl) throw new Error('A WSL side chat runs in Linux.')
-  if (!worktreePath) return { cwd: profile.path, worktree: null }
-  const linked = await resolveLinkedWorktree(profile.path, worktreePath)
-  if (!linked) throw new Error(`This side chat's worktree no longer exists: ${worktreePath}`)
-  return { cwd: linked.root, worktree: linked.root }
-}
-
-/**
- * Checks that `sessionId` is stored by the CLI and ran in `cwd`. `role` names it in the refusal. Answers whether it is
- * stored; a session that ran elsewhere, or whose folder cannot be read, throws.
- */
-async function otherCliSessionInFolder(cli: SideChatOtherCli, sessionId: string, cwd: string, role: string): Promise<boolean> {
-  const folder = cli === 'claude' ? await claudeSessionCwd(sessionId) : await codexSessionCwd(sessionId)
-  if (folder === undefined) return false
-  if (folder === null) throw new Error(`Could not read which folder ${role} ${sessionId} ran in.`)
-  if (!samePath(folder, cwd)) throw new Error(`${role[0]!.toUpperCase()}${role.slice(1)} ${sessionId} ran in ${folder}, not in ${cwd}.`)
-  return true
-}
-
-/** What `startOtherCliTab` needs to open a side chat of another CLI, prepared by `forkOtherCliSideChat`. */
-interface OtherCliSideChatStart {
-  parentTabId: string
-  resolution: AgentCliResolution
-  /** From `otherCliSideChatArgs`, for this resolution and folder. */
-  launchArgs: string[]
-  /** The side chat's own session: the new id a Claude Code fork takes, or the id of the Codex fork already made. */
-  sessionId: string
-  /** Claude Code only: the stored session it forks from at launch. Left out, the side chat starts empty. */
-  forkFrom?: string
-  /** The parent's model and effort. */
-  config?: PerCliConfig
-}
-
-/** Refuses a side chat whose parent tab was closed, or already has one, while the fork was being prepared. */
-function assertSideChatParent(parentTabId: string): void {
-  if (!tabsState.tabs.some((tab) => tab.id === parentTabId)) throw new Error('The main session was closed before its side chat opened')
-  if (tabsState.tabs.some((tab) => tab.sideParentTabId === parentTabId)) throw new Error('This session already has a side chat. Close it before creating another fork.')
-}
-
-/**
- * Forks a Claude Code or Codex main tab's stored session into a side chat beside it. The source must be stored and have
- * run in the folder the side chat runs in (its parent's worktree, when it has one). A Codex fork is made first, through
- * its app server, so the side chat knows its session id before it starts; Claude Code forks at launch into an id the
- * desktop gives it. Claude Code stores a session only with its first prompt, so a Claude Code main tab's own session
- * that has none yet has no history to copy: its side chat starts empty in that folder instead.
- */
-async function forkOtherCliSideChat(parent: DesktopSessionTab, cli: SideChatOtherCli, sourceSessionId: string, title: string): Promise<DesktopState> {
-  const profile = desktopConfig.profiles.find((candidate) => candidate.id === parent.workspaceProfileId)
-  if (!profile) throw new Error('This session workspace is no longer available')
-  const label = sessionCliLabel(cli)
-  const { cwd, worktree } = await otherCliSideChatFolder(profile, parent.launchWorktreePath)
-  // The parent's own Claude Code session is looked up as the desktop spelled it at launch: Claude Code names its file by
-  // that spelling, which a case-sensitive file system would not find in another case.
-  const parentSession = cli === 'claude' && parent.lastSessionId?.toLowerCase() === sourceSessionId.toLowerCase()
-  const source = parentSession ? parent.lastSessionId! : sourceSessionId
-  const stored = await otherCliSessionInFolder(cli, source, cwd, 'session')
-  // Only the parent's own unstored session starts an empty side chat. Any other unstored id is refused: it may be mistyped.
-  const startEmpty = !stored && parentSession
-  if (!stored && !startEmpty) {
-    throw new Error(`${label} has not stored session ${sourceSessionId} yet. Send a prompt in it first.`)
-  }
-  const resolution = await otherCliLaunchResolution(cli)
-  if (resolution.version === null) throw new Error(resolution.error ?? `${label} is not available`)
-  const config = otherCliModelSelection(parent.otherCliConfig)
-  const launchArgs = await otherCliSideChatArgs(cli, resolution, config, cwd)
-  if (shuttingDown()) throw new Error('The app is shutting down or updating')
-  assertSideChatParent(parent.id)
-  const protectFork = switchRecipients.has(parent.id) || isProtectedSession(source)
-  if (protectFork) assertProtectionWritable()
-  let sessionId: string
-  if (cli === 'codex') {
-    const source = sourceSessionId.toLowerCase()
-    pendingCodexSideForks.set(source, (pendingCodexSideForks.get(source) ?? 0) + 1)
-    try {
-      sessionId = await forkCodexThread(resolution, launchArgs, cwd, otherCliEnvironment(cli, resolution, true), sourceSessionId, config?.model)
-      claimOtherCliSession(sessionId.toLowerCase())
-    } finally {
-      const left = (pendingCodexSideForks.get(source) ?? 1) - 1
-      if (left > 0) pendingCodexSideForks.set(source, left)
-      else pendingCodexSideForks.delete(source)
-    }
-  } else {
-    sessionId = randomUUID()
-  }
-  const sessionTitle = title.trim().slice(0, 120) || `Side: ${parent.title}`.slice(0, 120)
-  try {
-    if (protectFork) await protectSession(sessionId)
-    return await startOtherCliTab(profile, cli, sessionTitle, worktree, {
-      privateOverrides: parent.privateOverrides === true,
-      side: { parentTabId: parent.id, resolution, launchArgs, sessionId, ...(cli === 'claude' && !startEmpty ? { forkFrom: source } : {}), ...(config ? { config } : {}) },
-    }, null)
-  } catch (error) {
-    if (cli !== 'codex') throw error
-    // Like a Copilot fork: the copied conversation is kept, and named so it can be resumed by hand.
-    throw new Error(`Fork ${sessionId} was saved, but its side terminal could not open: ${error instanceof Error ? error.message : String(error)}. Resume that ID to recover it.`)
-  }
-}
-
-/**
- * The process for a tab that runs another CLI: its own terminal UI in `cwd`, with the desktop's own environment and none
- * of Copilot's credentials, helpers or flags. `sessionId` is the CLI's session id when the tab has one; `stored` says
- * whether the CLI can resume it.
- */
-function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cwd: string, sessionId: string | null, stored: boolean,
-  configArgs: string[], terminal: {
-    inlineCodex: boolean
-    scheduledSpawn?: typeof spawnNodePty | undefined
-    dimensions?: { cols: number; rows: number } | undefined
-    extraEnv?: Record<string, string> | undefined
-    toolEnv?: NodeJS.ProcessEnv | undefined
-    side?: { forkFrom?: string } | undefined
-  }): PtySession {
-  const { inlineCodex, dimensions, extraEnv, toolEnv, side } = terminal
-  const env = otherCliEnvironment(cli, resolution, side !== undefined, extraEnv)
-  const resuming = sessionId !== null && stored
-  const knownId = cli === 'claude' || resuming ? sessionId : null
-  // The session may become ambiguous while the provider is scanning. Reserve the ID only
-  // if it can still be used, so a surviving tab can discover its own conversation.
-  const claim = (id: string): boolean => session.canClaimDiscovery && claimOtherCliSession(id)
-  const session: PtySession = new PtySession({
-    discoverOnExit: () => !ambiguousCloseSummarySessions.has(session),
-    file: resolution.command,
-    // Inline mode gives the embedded terminal scrollback. Keep it on the PTY's argv, outside shared Codex config args.
-    args: [...resolution.prefixArgs, ...configArgs, ...buildAgentCliArgs(cli, {
-      id: knownId, stored: resuming, inlineCodex, ...(side?.forkFrom !== undefined ? { forkFrom: side.forkFrom } : {}),
-    })],
-    cwd,
-    env,
-    closeSummaryLaunch: { command: resolution.command, prefixArgs: resolution.prefixArgs, version: resolution.version, cwd, env },
-    ...(toolEnv ? { toolEnv } : {}),
-    spawnPty: terminal.scheduledSpawn ?? spawnNodePty,
-    sessionId: knownId,
-    discoverSessionIdFromOutput: false,
-    monitorSessionPermissions: false,
-    detectApprovals: false,
-    screenCli: cli,
-    processLabel: sessionCliLabel(cli),
-    ...(cli === 'codex' && knownId === null ? { sessionIdDiscovery: new CodexSessionDiscovery({
-      root: codexSessionsRoot(env), cwd,
-      claim,
-      skipFork: codexSideForkPending,
-    }) } : {}),
-    ...(cli === 'antigravity' && knownId === null ? { sessionIdDiscovery: new AntigravitySessionDiscovery({
-      root: antigravityDataRoot(env), cwd,
-      claim,
-      mayClaim: id => canClaimAntigravity(id, session, cwd, env),
-    }) } : {}),
-    ...(dimensions ? { cols: dimensions.cols, rows: dimensions.rows } : {}),
-  })
-  if (knownId === null && (cli === 'codex' || cli === 'antigravity')) {
-    discoveredCloseSummarySessions.add(session)
-    const dataRoot = cli === 'codex' ? codexSessionsRoot : antigravityDataRoot
-    for (const tab of tabsState.tabs) {
-      if (tab.cli !== cli) continue
-      const other = managedTabs.get(tab.id)?.session
-      const launch = other?.closeSummaryLaunch
-      if (!other || !launch || other.lastSessionId !== null || other.status === 'completed' || other.status === 'crashed') continue
-      if (sameRealPath(cwd, launch.cwd) && sameRealPath(dataRoot(env), dataRoot(launch.env))) {
-        ambiguousCloseSummarySessions.add(other)
-        ambiguousCloseSummarySessions.add(session)
-      }
-    }
-  }
-  return session
-}
-
 /** A new tab that runs another CLI in the project folder or a new or existing linked worktree. */
-async function startOtherCliTab(
+export async function startOtherCliTab(
   profile: WorkspaceProfile,
   cli: OtherCli,
   titleOverride: string | null,
@@ -7726,7 +6676,7 @@ async function forkSideChat(tabId: string, sourceSessionId: string, title: strin
 
 interface WslLaunchFiles { attachments: SessionAttachments; check(worktree?: SessionWorktreeInfo): Promise<void> }
 
-function attachmentPrompt(tabId: string, session: PtySession) {
+export function attachmentPrompt(tabId: string, session: PtySession) {
   const tab = tabsState.tabs.find(item => item.id === tabId)
   const other = tab?.cli ? otherCliInput.get(tabId) : undefined
   const draft = tab?.cli ? other?.draft : promptDrafts.get(tabId)
@@ -7912,7 +6862,7 @@ function dialogChoices(options: NewSessionOptions): { privateOverrides?: boolean
 }
 
 /** The project with the choices made for one new session in the new-session dialog; the saved project is unchanged. */
-function withSessionChoices(profile: WorkspaceProfile | null, options: NewSessionOptions): WorkspaceProfile | null {
+export function withSessionChoices(profile: WorkspaceProfile | null, options: NewSessionOptions): WorkspaceProfile | null {
   // A WSL worktree session is started by startWslWorktreeSession, which has Linux confirm the folder. Anything else that
   // reaches here asking for one would otherwise start in the project folder without saying so.
   if (profile?.wsl && (options.worktree || options.worktreePath)) throw new Error('WSL workspaces do not support worktree sessions.')
@@ -7921,7 +6871,7 @@ function withSessionChoices(profile: WorkspaceProfile | null, options: NewSessio
   return { ...profile, launch: { ...profile.launch, worktree } }
 }
 
-function activateSessionTab(tabId: string): DesktopState {
+export function activateSessionTab(tabId: string): DesktopState {
   const tab = tabsState.tabs.find(entry => entry.id === tabId)
   if (multipleDocuments && tab && !tab.tempReviewer && !tab.reviewer) {
     // An explicit selection targets the host CLI. Merely raising its window keeps the current pane.
@@ -7939,7 +6889,7 @@ function activateSessionTab(tabId: string): DesktopState {
   return selectSessionInMain(tabId)
 }
 
-function selectSessionInMain(tabId: string, raise = true): DesktopState {
+export function selectSessionInMain(tabId: string, raise = true): DesktopState {
   const target = tabsState.tabs.find((tab) => tab.id === tabId)
   if (target?.tempReviewer && multipleDocuments) {
     const id = reviewerDocumentId(tabsState.tabs, target.tempReviewer.hostTabId)
@@ -8028,14 +6978,14 @@ interface GeneratedRename {
   sessionId: string
   previous: CopilotSessionName | null
 }
-const generatedRenames = new Map<string, GeneratedRename>()
+export const generatedRenames = new Map<string, GeneratedRename>()
 
 function cancelGeneratedRename(tabId: string, followCopilot = false): void {
   if (!generatedRenames.delete(tabId)) return
   tabsState = confirmTabRename(tabsState, tabId, followCopilot)
 }
 
-function renameSessionTab(tabId: string, title: string, generated?: GeneratedRename): DesktopState {
+export function renameSessionTab(tabId: string, title: string, generated?: GeneratedRename): DesktopState {
   titleRequests.get(tabId)?.abort()
   cancelGeneratedRename(tabId)
   tabsState = renameTab(tabsState, tabId, title)
@@ -8073,13 +7023,13 @@ export const wslReviewIntents = new WeakMap<PtySession, WslReviewIntent>()
  * Another CLI's prompt box and startup trust screen. Kept apart from `promptDrafts` so nothing
  * that acts on Copilot drafts (the Git cursor context, tasks, renames) starts acting on these tabs.
  */
-const otherCliInput = new Map<string, { session: PtySession; draft: PromptDraft; trust: TrustScreenTracker }>()
+export const otherCliInput = new Map<string, { session: PtySession; draft: PromptDraft; trust: TrustScreenTracker }>()
 /** CLIs whose last skills provisioning failed; a later success clears the entry. */
 const skillProvisioningFailed = new Map<SessionCli, string>()
-const copilotNames = new Map<string, { sessionId: string; mtimeMs: number; stamp?: number; value: CopilotSessionName | null }>()
+export const copilotNames = new Map<string, { sessionId: string; mtimeMs: number; stamp?: number; value: CopilotSessionName | null }>()
 // Only submitted commands can produce a late user_named acknowledgement.
 interface SubmittedRename { title: string; at: number; desktop: boolean }
-const renamesSent = new Map<string, SubmittedRename[]>()
+export const renamesSent = new Map<string, SubmittedRename[]>()
 function recordSubmittedRename(tabId: string, title: string, desktopEnter?: number): void {
   // A name may recur with other commands in between. Bound the queue in
   // case a CLI never acknowledges retries during a long-running session.
@@ -8110,7 +7060,7 @@ type HeldInputStage={paused:boolean;dueAt:number;fire:()=>void}
 const heldInputStages=new WeakMap<string[],HeldInputStage>()
 
 /** A suspended stage retains its deadline and original callback, including any journal-abort hook. */
-function scheduleHeldInput(held:string[],action:()=>void,delay:number,schedule?:(action:()=>void)=>void):void {
+export function scheduleHeldInput(held:string[],action:()=>void,delay:number,schedule?:(action:()=>void)=>void):void {
   const stage:HeldInputStage={paused:false,dueAt:performance.now()+delay,fire:()=>{
     if(heldInputStages.get(held)!==stage||stage.paused)return
     heldInputStages.delete(held)
@@ -8139,10 +7089,10 @@ function suspendHeldInput(tabId:string):(()=>void)|undefined {
   }
 }
 
-function inputTransitionPending(tabId:string):boolean {return shuttingDown()||pendingRestarts.has(tabId)||tabTransitionQueue.has(tabId)}
+export function inputTransitionPending(tabId:string):boolean {return shuttingDown()||pendingRestarts.has(tabId)||tabTransitionQueue.has(tabId)}
 
 /** A restart or native conversation switch invalidates the old typist. Its held keys never reach the new recipient. */
-function cancelHeldInput(tabId: string,conversationChanged=false): void {
+export function cancelHeldInput(tabId: string,conversationChanged=false): void {
   const held=heldInput.get(tabId)
   heldInput.delete(tabId)
   if(held){
@@ -8204,7 +7154,7 @@ function forgetSessionName(tabId: string): void {
 }
 
 /** Copilot's name for the tab's current session: undefined until it has been read. */
-function knownSessionName(tab: DesktopSessionTab): CopilotSessionName | null | undefined {
+export function knownSessionName(tab: DesktopSessionTab): CopilotSessionName | null | undefined {
   const known = copilotNames.get(tab.id)
   return known && known.sessionId === tab.lastSessionId ? known.value : undefined
 }
@@ -8253,7 +7203,7 @@ async function linuxName(tab: DesktopSessionTab, checkIdle: boolean, known?: num
   return read
 }
 
-async function readSessionName(tabId: string): Promise<boolean> {
+export async function readSessionName(tabId: string): Promise<boolean> {
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
   const root = sessionNameRoots.get(tabId)
   if (!tab || tab.remote || !tab.lastSessionId || (!tab.wslDistro && !root)) return false
@@ -8585,8 +7535,8 @@ interface DesktopSendTurn {
   takenOver: boolean
   recorded: boolean
 }
-const desktopSendTurns = new Map<string, DesktopSendTurn>()
-const desktopSendsStarting = new Set<string>()
+export const desktopSendTurns = new Map<string, DesktopSendTurn>()
+export const desktopSendsStarting = new Set<string>()
 const desktopSendChecks = new Map<string, NodeJS.Timeout>()
 const unsentDesktopSends = new Map<string, () => void>()
 let projectSchedules: ProjectSchedules | undefined
@@ -8596,9 +7546,9 @@ export const scheduledTabs = new WeakMap<PtySession, string>()
 
 // The config reader caps each project's list separately from the limit on live sessions.
 // Check before preparation and again immediately before creating a persistent tab.
-class SessionCapacityError extends Error {}
+export class SessionCapacityError extends Error {}
 
-function assertSavedTabCapacity(profileId: string, count = 1): void {
+export function assertSavedTabCapacity(profileId: string, count = 1): void {
   const profile = desktopConfig.profiles.find(p => p.id === profileId)
   if (!profile) return
   const pending = coldCatalogTabs(profile).length
@@ -8797,7 +7747,7 @@ export function desktopRecipient(tab: DesktopSessionTab): string | null {
   return tab.wslDistro ? promptRelay(tab)?.recipient(tab.workspaceProfileId) ?? null : tab.lastSessionId
 }
 
-function recipientTabs(key: string): DesktopSessionTab[] {
+export function recipientTabs(key: string): DesktopSessionTab[] {
   return tabsState.tabs.filter(tab => desktopRecipient(tab) === key)
 }
 
@@ -9258,7 +8208,7 @@ function wslApprovalKey(session: PtySession | undefined, data: string): boolean 
 }
 
 /** Keys from the person's terminal. Passive input (focus, mouse moves, terminal replies) and approval answers are not. */
-function noteDesktopSendInput(tabId: string, data: string): void {
+export function noteDesktopSendInput(tabId: string, data: string): void {
   if (isPassiveTerminalInput(data)) return
   const interrupt = data === '\x03' || data === '\x1b'
   const tab = tabsState.tabs.find(t => t.id === tabId)
@@ -10897,7 +9847,7 @@ async function flushSessionName(tabId: string): Promise<void> {
 
 /** Stops a session's process and its browser to free their memory, but keeps the tab: it becomes Not running, keeping
  * its conversation, folder and browser data, and resumes when Resume (Restart) is chosen. */
-async function unloadSessionTab(tabId: string, update?: {
+export async function unloadSessionTab(tabId: string, update?: {
   check: (transition: Promise<unknown>) => void
   target: UpdateSleepTarget
 }): Promise<DesktopState> {
@@ -10988,7 +9938,7 @@ const worktreeCloses = new Map<string, WorktreeClose>()
 let closeSequence = 0
 const explicitCloses = new Set<Promise<DesktopState>>()
 let reopenQueue = Promise.resolve()
-const provisionalCatalogTabs = new Set<string>()
+export const provisionalCatalogTabs = new Set<string>()
 
 function currentCloseSequence(): number {
   return Math.max(closeSequence, desktopSessionArchive().recentCloses?.[0]?.sequence ?? 0)
@@ -11000,7 +9950,7 @@ function sidebarOrder(tabs: DesktopSessionTab[]): DesktopSessionTab[] {
   return tabs.filter(tab => !tab.tempReviewer)
 }
 
-function closeByUser(tabId: string, options: SessionCloseOptions = {}): Promise<DesktopState> {
+export function closeByUser(tabId: string, options: SessionCloseOptions = {}): Promise<DesktopState> {
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
   if (!tab || !isCatalogTab(tab, knownReviewerSessionIds)) return closeSessionTab(tabId, options)
   try { closeSequence = currentCloseSequence() + 1 }
@@ -11333,7 +10283,7 @@ function cleanUpSessionWorktree(tab: DesktopSessionTab): void {
 // Serialize only the last removal check and the launch for this checkout. A cleanup
 // prompt can stay open indefinitely without blocking a reopen or another checkout.
 const worktreeOperations = new Map<string, Promise<void>>()
-async function withSessionWorktree<T>(folder: string, operation: () => Promise<T>): Promise<T> {
+export async function withSessionWorktree<T>(folder: string, operation: () => Promise<T>): Promise<T> {
   const path = await realPathNative(folder).catch(() => folder)
   const key = [...worktreeOperations.keys()].find(other => samePath(other, path)) ?? path
   const result = (worktreeOperations.get(key) ?? Promise.resolve()).then(operation)
@@ -11352,7 +10302,7 @@ interface WslCatalogLaunch {
   worktree?: SessionWorktreeInfo
 }
 
-function checkCatalogTarget(tab: RestoredTab | DesktopSessionTab, profile: WorkspaceProfile, launch: WslCatalogLaunch) {
+export function checkCatalogTarget(tab: RestoredTab | DesktopSessionTab, profile: WorkspaceProfile, launch: WslCatalogLaunch) {
   if (!profile.wsl || profile !== launch.profile || !desktopConfig.profiles.includes(profile)
     || wslKey(profile.wsl) !== wslKey(launch.location) || profile.wsl.name !== launch.location.name
     || catalogNativeKey(tab, profile.wsl) !== launch.native || tab.invalidWslWorktree
@@ -11452,13 +10402,13 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
   }
 }
 
-function restartFromWindow(tabId: string): Promise<DesktopState> {
+export function restartFromWindow(tabId: string): Promise<DesktopState> {
   // A restart requested from the launcher or menu also brings the session back on screen.
   if (multipleDocuments && !sessionWindows.has(tabId)) openDocument(tabId)
   return restartSessionTab(tabId)
 }
 
-async function restartSessionTab(tabId: string, catalogResume?: { id: string; cwd: string; workspacePath: string }, wslResume?: WslCatalogLaunch): Promise<DesktopState> {
+export async function restartSessionTab(tabId: string, catalogResume?: { id: string; cwd: string; workspacePath: string }, wslResume?: WslCatalogLaunch): Promise<DesktopState> {
   // Admission check: a shutdown already underway shouldn't accept a new
   // restart even if the per-tab queue is currently free — checked again
   // below, once this restart's turn actually comes up, in case a shutdown
@@ -12004,7 +10954,7 @@ function isSavedSideParent(parent: Pick<RestoredTab, 'sideChat' | 'lastSessionId
 }
 
 /** Moves only a parent that follows its child: a restored side chat finds its main tab among those already listed. */
-function parentsFirst(saved: readonly RestoredTab[]): RestoredTab[] {
+export function parentsFirst(saved: readonly RestoredTab[]): RestoredTab[] {
   const tabs = [...saved]
   for (let index = 0; index < tabs.length; index++) {
     const child = tabs[index]!
@@ -12018,7 +10968,7 @@ function parentsFirst(saved: readonly RestoredTab[]): RestoredTab[] {
 /** Lists a saved tab without starting it (bounded only by the hard tab limit: a caller opening a new tab checks the
  * configured one first), so a launch with many saved tabs starts one Copilot process instead of all of
  * them. Showing it does not start it: only Resume does, apart from the starts that call `startDormantTab`. */
-function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab, takeFocusWhenEmpty = true): string {
+export function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab, takeFocusWhenEmpty = true): string {
   assertWorkspaceListed(profile)
   if (profile.wsl && wsl.reservations.busy(profile.wsl.guid, candidate.wslWorktree?.path ?? profile.wsl.root, true)) {
     throw new Error('This Linux checkout is being removed.')
@@ -12316,7 +11266,7 @@ export function runsInWorkspaceFolder(tab: Pick<DesktopSessionTab, 'launchWorktr
   return tab.launchWorktree !== true && !tab.launchWorktreePath
 }
 
-function startDormantTab(tabId: string): Promise<void> {
+export function startDormantTab(tabId: string): Promise<void> {
   const pending = wakingTabs.get(tabId)
   if (pending) return pending
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
@@ -12338,81 +11288,11 @@ function startDormantTab(tabId: string): Promise<void> {
   return waking
 }
 
-const sessionCatalogCache: SessionCatalogCache = new Map()
+export const sameOrInside = isSameOrInside
 
-const sameOrInside = isSameOrInside
 
-// A tab can switch conversations in place. Keep its identity on first binding, but never
-// carry its collection membership or overwrite its archived conversation on a later switch.
-function setTabSessionId(state: TabsState, tabId: string, lastSessionId: string | null): TabsState {
-  const before = state.tabs.find(tab => tab.id === tabId)
-  const next = updateTabSessionId(state, tabId, lastSessionId)
-  const after = next.tabs.find(tab => tab.id === tabId)
-  if (before?.catalogId && before.lastSessionId && after && catalogNativeKey(before) !== catalogNativeKey(after)) {
-    after.catalogId = randomUUID()
-  }
-  return next
-}
 
-function desktopCatalogId(tab: Pick<RestoredTab, 'catalogId'>): string {
-  return tab.catalogId ??= randomUUID()
-}
-
-interface CloseSummaryTarget {
-  tabId: string
-  catalogId: string
-  nativeKey: string
-  sessionId: string
-  session: PtySession
-  noteRevision: number | undefined
-  catalogNoteRevision: number | undefined
-}
-
-const CLOSE_SUMMARY_SAVE_FAILED = 'The session closed, but its summary could not be saved.'
-
-type CloseSummarySender = IpcMainInvokeEvent['sender']
-type CloseSummaryReady = CloseSummaryTarget & { preview: CloseSummaryPreview }
-
-interface CloseSummaryRequest {
-  sender: CloseSummarySender
-  tabId: string
-  requestId: string
-  controller: AbortController
-  ready?: CloseSummaryReady
-}
-
-const closeSummaryRequests = new Map<CloseSummarySender, CloseSummaryRequest>()
-const summaryNoteRevisions = new Map<string, number>()
-
-function cancelCloseSummary(request: CloseSummaryRequest | undefined): void {
-  if (!request || closeSummaryRequests.get(request.sender) !== request) return
-  closeSummaryRequests.delete(request.sender)
-  request.controller.abort()
-}
-
-function cancelCloseSummaryForSender(sender: CloseSummarySender | undefined): void {
-  if (sender) cancelCloseSummary(closeSummaryRequests.get(sender))
-}
-
-function cancelCloseSummariesForTab(tabId: string): void {
-  for (const request of [...closeSummaryRequests.values()]) {
-    if (request.tabId === tabId) cancelCloseSummary(request)
-  }
-}
-
-function cancelAllCloseSummaries(): void {
-  for (const request of [...closeSummaryRequests.values()]) cancelCloseSummary(request)
-}
-
-function takeCloseSummary(tabId: string, token: string | undefined, sender?: CloseSummarySender): CloseSummaryReady | undefined {
-  if (!sender) return undefined
-  const request = closeSummaryRequests.get(sender)
-  if (request?.tabId !== tabId) return undefined
-  cancelCloseSummary(request)
-  return request.ready?.preview.token === token ? request.ready : undefined
-}
-
-const ALLOWED_CLOSE_SUMMARY_OWNERSHIP_DETAILS = new Set([
+export const ALLOWED_CLOSE_SUMMARY_OWNERSHIP_DETAILS = new Set([
   'handle-query-failed', 'too-many-handles', 'too-many-descendants', 'process-open-failed',
   'root-resolve-failed', 'probe-timeout', 'probe-queue-full', 'helper-exited',
   'owner-exited', 'no-store-handle', 'multiple-store-handles', 'store-id-mismatch',
@@ -12420,286 +11300,7 @@ const ALLOWED_CLOSE_SUMMARY_OWNERSHIP_DETAILS = new Set([
   'ambiguous', 'session-changed', 'unverified',
 ])
 
-function safeCloseSummaryOwnershipDetail(detail: string | undefined): string {
-  return detail && ALLOWED_CLOSE_SUMMARY_OWNERSHIP_DETAILS.has(detail) ? detail : 'unverified'
-}
 
-async function verifyDiscoveredCloseSummary(
-  session: PtySession,
-  cli: 'codex' | 'antigravity',
-  sessionId: string,
-  signal?: AbortSignal,
-  onDetail?: (detail: string) => void,
-): Promise<boolean> {
-  const launch = session.closeSummaryLaunch
-  if (signal?.aborted) return false
-  if (!launch || session.lastSessionId !== sessionId) { onDetail?.('session-changed'); return false }
-  if (ambiguousCloseSummarySessions.has(session)) { onDetail?.('ambiguous'); return false }
-  const pid = session.processId
-  // After /exit the process can no longer supply evidence. Use only an ID this very PTY proved while it was running.
-  if (!session.acceptsInput) {
-    const verified = pid === null && verifiedCloseSummaryIds.get(session) === sessionId
-    if (!verified) onDetail?.('exited-unverified')
-    return verified
-  }
-  let probeDetail: string | undefined
-  const owns = await ownsDiscoveredCloseSummary(cli, sessionId, pid, launch.env, signal, reason => { probeDetail ??= reason })
-  if (signal?.aborted) return false
-  if (!session.acceptsInput) { onDetail?.('exited-unverified'); return false }
-  if (session.processId !== pid || session.lastSessionId !== sessionId) { onDetail?.('session-changed'); return false }
-  if (ambiguousCloseSummarySessions.has(session)) { onDetail?.('ambiguous'); return false }
-  if (owns) {
-    verifiedCloseSummaryIds.set(session, sessionId)
-    for (const [tabId, tab] of managedTabs) {
-      if (tab.session === session && unverifiedSwitchSources.delete(tabId)) persistProfileTabs()
-    }
-  } else {
-    verifiedCloseSummaryIds.delete(session)
-    onDetail?.(safeCloseSummaryOwnershipDetail(probeDetail))
-  }
-  return owns
-}
-
-async function matchesCloseSummarySession(
-  request: Omit<CloseSummaryTarget, 'noteRevision' | 'catalogNoteRevision'>,
-  signal?: AbortSignal,
-  onReason?: (reason: string) => void,
-): Promise<boolean> {
-  const { session, sessionId } = request
-  const tab = tabsState.tabs.find(tab => tab.id === request.tabId)
-  if (!tab || managedTabs.get(tab.id)?.session !== session || tab.catalogId !== request.catalogId) {
-    onReason?.('session-changed')
-    return false
-  }
-  if (ambiguousCloseSummarySessions.has(session)) {
-    onReason?.('ownership-unverified:ambiguous')
-    return false
-  }
-  if (!tab.cli && session.acceptsInput) {
-    await session.refreshSessionRecords()
-    if (!session.sessionBindingReady || session.sessionBindingPending) {
-      onReason?.('session-changed')
-      return false
-    }
-  }
-  if (discoveredCloseSummarySessions.has(session)) {
-    if (tab.cli !== 'codex' && tab.cli !== 'antigravity') {
-      onReason?.('session-changed')
-      return false
-    }
-    let detail: string | undefined
-    if (!await verifyDiscoveredCloseSummary(session, tab.cli, sessionId, signal, value => { detail ??= value })) {
-      if (!signal?.aborted) onReason?.(`ownership-unverified:${safeCloseSummaryOwnershipDetail(detail)}`)
-      return false
-    }
-  }
-  const matches = session.lastSessionId === sessionId && catalogNativeKey({ ...tab, lastSessionId: sessionId }) === request.nativeKey
-    && managedTabs.get(tab.id)?.session === session && !knownReviewerSessionIds.has(sessionId)
-  if (!matches) onReason?.('session-changed')
-  return matches
-}
-
-// A request's controller is also its revision. Even renaming to the same text invalidates it.
-type TitleRequest = AbortController & { copilotName?: CopilotSessionName | null }
-const titleRequests = new Map<string, TitleRequest>()
-const retryTitle = 'Wait for the last command to finish, then try again.'
-
-// A user-named file can be rewritten without changing its name. Even a
-// previously observed name may hide several saves between polls. The
-// timestamp alone cannot distinguish those from a metadata-only update.
-function readyForHistoryTitle(tabId: string): boolean {
-  const saved = copilotNames.get(tabId)
-  const pending = renamesSent.get(tabId)
-  if (!pending?.length || !saved?.value?.userNamed) return true
-
-  // Keep genuinely delayed submissions when the file clearly predates
-  // them. Around Enter, allow for coarse clocks and wait for a fresh
-  // baseline even when the file still has its original name.
-  const latest = pending.findLastIndex(entry => entry.at <= saved.mtimeMs + 2_000)
-  if (latest < 0) return true
-  if (Date.now() - pending[latest]!.at < 2_000) return false
-  pending.splice(0, latest + 1)
-  if (!pending.length) renamesSent.delete(tabId)
-  return true
-}
-
-const titleUnavailable = 'Could not verify this chat. Wait until the session is idle and try again.'
-const noTitle = 'No usable chat history yet. Send a request first.'
-
-async function renameFromHistory(event: IpcMainInvokeEvent, tabId: string): Promise<string | null> {
-  const { sender } = event
-  const tab = tabsState.tabs.find(item => item.id === tabId)
-  const session = managedTabs.get(tabId)?.session
-  if (!tab || !session || !isCatalogTab(tab, knownReviewerSessionIds) || configWritesBlocked
-    || inputTransitionPending(tabId) || ambiguousCloseSummarySessions.has(session)) return titleUnavailable
-  if (titleRequests.has(tabId)) return null
-  if (!tab.cli && promptDrafts.get(tabId)?.canNameFromHistory() === false) {
-    return retryTitle
-  }
-
-  const controller: TitleRequest = new AbortController()
-  titleRequests.set(tabId, controller)
-  const cancel = () => controller.abort()
-  const timeout = AbortSignal.timeout(30_000)
-  const signal = AbortSignal.any([controller.signal, timeout])
-  const current = () => !signal.aborted && titleRequests.get(tabId) === controller && !sender.isDestroyed()
-    && ownsSessionTerminal(event, tabId) && !inputTransitionPending(tabId) && !configWritesBlocked
-    && managedTabs.get(tabId)?.session === session && !ambiguousCloseSummarySessions.has(session)
-  const run = async (): Promise<string | null> => {
-    if (!session.lastSessionId && (tab.cli === 'codex' || tab.cli === 'antigravity')) {
-      await session.refreshDiscoveredSessionId(signal)
-    }
-    if (!current()) return null
-    const sessionId = session.lastSessionId
-    if (!isForkSessionId(sessionId)) return noTitle
-    const live = tabsState.tabs.find(item => item.id === tabId)
-    if (!live || !isCatalogTab(live, knownReviewerSessionIds) || live.lastSessionId !== sessionId) return titleUnavailable
-    const catalogId = desktopCatalogId(live)
-    const cli = live.cli ?? 'copilot'
-    const matches = () => {
-      const next = tabsState.tabs.find(item => item.id === tabId)
-      return current() && session.lastSessionId === sessionId && next?.lastSessionId === sessionId
-        && next.catalogId === catalogId && next.cli === live.cli && next.workspaceProfileId === live.workspaceProfileId
-        && next.wslDistro === live.wslDistro && next.wslWorktree?.path === live.wslWorktree?.path
-        && isCatalogTab(next, knownReviewerSessionIds)
-    }
-    let title: string | null
-    if (live.wslDistro) {
-      const profile = desktopConfig.profiles.find(item => item.id === live.workspaceProfileId)
-      const launchId = wslLaunchIds.get(session)
-      if (!launchId || !profile?.wsl || profile.wsl.name !== live.wslDistro || !session.acceptsInput) return titleUnavailable
-      const location = wslKey(profile.wsl)
-      const linuxCurrent = () => {
-        const target = desktopConfig.profiles.find(item => item.id === profile.id)?.wsl
-        return matches() && session.acceptsInput && wslLaunchIds.get(session) === launchId
-          && target && target.name === live.wslDistro && wslKey(target) === location
-      }
-      const client = await wslSessionClient(profile, live.wslWorktree?.path, tabId)
-      if (!linuxCurrent()) return null
-      if (cli === 'copilot') {
-        // Unlike background name polling, this explicit request may reopen the Linux worker.
-        await client.open()
-        if (!linuxCurrent()) return null
-        if (!await readSessionName(tabId)) return titleUnavailable
-        if (!linuxCurrent()) return null
-        if (!readyForHistoryTitle(tabId)) return retryTitle
-        controller.copilotName = knownSessionName(live) ?? null
-      }
-      title = await client.call({ op: 'session-title', source: { cli, id: sessionId, launchId } })
-      if (!linuxCurrent()) return null
-      if (cli === 'copilot' && !await readSessionName(tabId)) return titleUnavailable
-      if (!linuxCurrent()) return null
-    } else {
-      const launch = session.closeSummaryLaunch
-      const nativeKey = catalogNativeKey(live)
-      if (!launch || !nativeKey) return titleUnavailable
-      const target = { tabId, catalogId, session, sessionId, nativeKey }
-      if (!await matchesCloseSummarySession(target, signal)) return titleUnavailable
-      if (!matches()) return null
-      if (cli === 'copilot') {
-        await readSessionName(tabId)
-        if (!matches()) return null
-        if (!readyForHistoryTitle(tabId)) return retryTitle
-        controller.copilotName = knownSessionName(live) ?? null
-      }
-      title = await generateSessionTitle(cli, sessionId, launch, signal)
-      if (!matches()) return null
-      if (!await matchesCloseSummarySession(target, signal)) return titleUnavailable
-      if (cli === 'copilot' && matches()) await readSessionName(tabId)
-    }
-    if (!matches()) return null
-    if (!validSessionTitle(title)) return noTitle
-    titleRequests.delete(tabId)
-    renameSessionTab(tabId, title, cli === 'copilot'
-      ? { session, sessionId, previous: controller.copilotName ?? null } : undefined)
-    return null
-  }
-  sender.on('did-navigate', cancel)
-  sender.on('destroyed', cancel)
-  sender.on('render-process-gone', cancel)
-  try {
-    // An ownership probe may still be awaiting filesystem IO after cancellation.
-    const stopped = new Promise<null>(resolve => signal.addEventListener('abort', () => resolve(null), { once: true }))
-    const result = await Promise.race([run().catch(() => titleUnavailable), stopped])
-    return timeout.aborted ? 'Naming the session timed out. Try again.' : controller.signal.aborted ? null : result
-  } finally {
-    sender.removeListener('did-navigate', cancel)
-    sender.removeListener('destroyed', cancel)
-    sender.removeListener('render-process-gone', cancel)
-    if (titleRequests.get(tabId) === controller) titleRequests.delete(tabId)
-  }
-}
-
-async function prepareCloseSummary(sender: CloseSummarySender, tabId: string, requestId: string): Promise<CloseSummaryPreview | null> {
-  cancelCloseSummaryForSender(sender)
-  if (sender.isDestroyed() || shuttingDown()) return null
-  const tab = tabsState.tabs.find(tab => tab.id === tabId)
-  if (!tab) return null
-  const session = managedTabs.get(tabId)?.session
-  const launch = session?.closeSummaryLaunch
-  const cli = tab.cli ?? 'copilot'
-  if (tab.wslDistro || !session || !launch || !isCatalogTab(tab, knownReviewerSessionIds) || ambiguousCloseSummarySessions.has(session)
-    || configWritesBlocked) {
-    const reason = session && ambiguousCloseSummarySessions.has(session) ? 'ownership-unverified:ambiguous' : 'not-eligible'
-    void writeAppLog(`Close summary unavailable (${cli}): ${reason}`).catch(() => {})
-    return null
-  }
-  const request: CloseSummaryRequest = { sender, tabId, requestId, controller: new AbortController() }
-  closeSummaryRequests.set(sender, request)
-  const timeout = AbortSignal.timeout(30_000)
-  const signal = AbortSignal.any([request.controller.signal, timeout])
-  const isSuppressed = () =>
-    request.controller.signal.aborted || closeSummaryRequests.get(sender) !== request || sender.isDestroyed() || shuttingDown()
-  const reportUnavailable = (reason: string) => {
-    if (isSuppressed()) return
-    void writeAppLog(`Close summary unavailable (${cli}): ${reason}`).catch(() => {})
-  }
-  try {
-    if (session.lastSessionId === null && (tab.cli === 'codex' || tab.cli === 'antigravity')) {
-      await session.refreshDiscoveredSessionId(signal)
-    }
-    if (timeout.aborted && !request.controller.signal.aborted) { reportUnavailable('timeout'); return null }
-    if (isSuppressed()) return null
-    const sessionId = session.lastSessionId
-    if (managedTabs.get(tabId)?.session !== session) { reportUnavailable('session-changed'); return null }
-    if (!isForkSessionId(sessionId)) { reportUnavailable('no-session-id'); return null }
-    const nativeKey = catalogNativeKey({ ...tab, lastSessionId: sessionId })
-    if (!nativeKey) { reportUnavailable('not-eligible'); return null }
-    const catalogId = desktopCatalogId(tab)
-    const target: CloseSummaryTarget = {
-      tabId, catalogId, nativeKey, sessionId, session,
-      noteRevision: summaryNoteRevisions.get(nativeKey), catalogNoteRevision: summaryNoteRevisions.get(catalogId),
-    }
-    const archive = desktopSessionArchive()
-    const inherited = archive.closed.find(row => closedNativeKey(row) === nativeKey)
-    const previous = archive.summaries[catalogId] ?? (inherited ? archive.summaries[inherited.id] : undefined)
-    let matchReason: string | undefined
-    if (!await matchesCloseSummarySession(target, signal, reason => { matchReason ??= reason })) {
-      reportUnavailable(timeout.aborted ? 'timeout' : (matchReason ?? 'session-changed'))
-      return null
-    }
-    signal.throwIfAborted()
-    const summary = await generateCloseSummary(cli, sessionId, launch, signal)
-    if (timeout.aborted && !request.controller.signal.aborted) { reportUnavailable('timeout'); return null }
-    if (isSuppressed()) return null
-    if (!summary) { reportUnavailable('empty-or-unsupported'); return null }
-    matchReason = undefined
-    if (!await matchesCloseSummarySession(target, signal, reason => { matchReason ??= reason })) {
-      reportUnavailable(timeout.aborted ? 'timeout' : (matchReason ?? 'session-changed'))
-      return null
-    }
-    if (timeout.aborted && !request.controller.signal.aborted) { reportUnavailable('timeout'); return null }
-    if (isSuppressed() || signal.aborted) return null
-    const preview: CloseSummaryPreview = { ...summary, token: randomUUID(), ...(previous ? { previous } : {}) }
-    request.ready = { ...target, preview }
-    return preview
-  } catch {
-    reportUnavailable(timeout.aborted ? 'timeout' : 'error')
-    return null
-  } finally {
-    if (!request.ready) cancelCloseSummary(request)
-  }
-}
 
 async function saveClosedSessionPreview(row: ClosedDesktopSession, request: CloseSummaryReady, intent?: CloseIntent): Promise<void> {
   let fallback: DesktopSessionArchive | undefined
@@ -12731,350 +11332,11 @@ async function saveClosedSessionArchive(row: ClosedDesktopSession, tabId: string
   }, undefined, 'memory')
 }
 
-let cachedSessionArchive: { source: unknown; archive: DesktopSessionArchive } | null = null
-
-function desktopSessionArchive(): DesktopSessionArchive {
-  const source = desktopConfig.sessionArchive
-  if (cachedSessionArchive && cachedSessionArchive.source === source) return cachedSessionArchive.archive
-  const archive = readDesktopSessionArchive(source, readRestoredTabs)
-  cachedSessionArchive = { source, archive }
-  return archive
-}
-
-function editDesktopSessionArchive(): DesktopSessionArchive {
-  const archive = desktopSessionArchive()
-  return { ...archive, summaries: { ...archive.summaries } }
-}
-
-async function closedCatalogSession(tab: DesktopSessionTab, sessionId: string | null, processCwd: string | null | undefined,
-  copilotRoot: string): Promise<ClosedDesktopSession | null> {
-  const profile = desktopConfig.profiles.find(entry => entry.id === tab.workspaceProfileId)
-  if (!profile || !!profile.wsl !== !!tab.wslDistro) return null
-  if (profile.wsl) {
-    if (tab.invalidWslWorktree || !isForkSessionId(sessionId)) return null
-    return {
-      id: tab.lastSessionId && tab.lastSessionId !== sessionId ? randomUUID() : desktopCatalogId(tab),
-      workspaceId: profile.id, workspaceName: profile.name.slice(0, 200), workspacePath: null, wsl: { ...profile.wsl },
-      cwd: tab.wslWorktree?.path ?? profile.wsl.root, closedAt: Date.now(),
-      tab: {
-        title: tab.title.slice(0, 200), lastSessionId: sessionId, lastActivityAt: tab.lastActivityAt,
-        ...(tab.wslWorktree ? { wslWorktree: tab.wslWorktree } : {}),
-        ...(switchRecipients.has(tab.id) ? { switched: true as const } : {}),
-        ...(unverifiedSwitchSources.get(tab.id) === sessionId ? { unverifiedDiscovery: true as const } : {}),
-        ...(tab.renamePending && !generatedRenames.has(tab.id) && tab.lastSessionId === sessionId ? { renamePending: true as const } : {}),
-        ...(tab.cli ? { cli: tab.cli } : {}),
-        ...(tab.otherCliConfig ? { otherCliConfig: tab.otherCliConfig } : {}),
-        ...(tab.sessionPermissionPreset ? { sessionPermissionPreset: tab.sessionPermissionPreset } : {}),
-        ...(tab.sessionPermissionMode ? { sessionPermissionMode: tab.sessionPermissionMode } : {}),
-        ...(tab.privateOverrides ? { privateOverrides: true } : {}),
-        ...(tab.autoTitle !== undefined ? { autoTitle: tab.autoTitle } : {}),
-      },
-    }
-  }
-  if (sessionId && knownReviewerSessionIds.has(sessionId)) return null
-  const workspacePath = profile.path
-  let worktree = [tab.launchWorktreePath, tab.worktree?.path].find(path => path && isAbsolute(path))
-  // Copilot can update the saved cwd after its initial session.start record. Resume reads the same value.
-  let storedCwd = !tab.cli && isForkSessionId(sessionId)
-    ? await storedSessionCwd(copilotRoot, sessionId).catch(() => null) : null
-  if (storedCwd && !isAbsolute(storedCwd)) storedCwd = null
-  if (storedCwd && worktree && !isSameOrInside(storedCwd, worktree)) {
-    const [realCwd, realWorktree] = await Promise.all([realPathNative(storedCwd).catch(() => null), realPathNative(worktree).catch(() => null)])
-    if (!realCwd || !realWorktree || !isSameOrInside(realCwd, realWorktree)) storedCwd = null
-  }
-  const reportedCwd = storedCwd ?? [processCwd, tab.sessionCwd].find(path =>
-    path && isAbsolute(path) && (!worktree || isSameOrInside(path, worktree)))
-  if (tab.launchWorktree && !worktree && reportedCwd && !samePath(reportedCwd, workspacePath)) {
-    // The final ID scan can win before the PTY has reported the folder or attached a worktree to the tab.
-    const realCwd = await realPathNative(reportedCwd).catch(() => null)
-    if (realCwd) {
-      const linked = await resolveLinkedWorktree(workspacePath, realCwd).catch(() => null)
-      const containing = linked ? [] : await listLinkedWorktrees(workspacePath, { max: Number.POSITIVE_INFINITY }).catch(() => [])
-      worktree = linked?.root ?? containing.filter(entry => isSameOrInside(realCwd, entry.root))
-        .sort((a, b) => b.root.length - a.root.length)[0]?.root
-    }
-  }
-  const cwd = tab.launchWorktree && !worktree ? null : reportedCwd ?? worktree ?? workspacePath
-  return {
-    // A final store scan during stop may discover a different conversation before its event arrives.
-    id: tab.lastSessionId && catalogNativeKey(tab) !== catalogNativeKey({ ...tab, lastSessionId: sessionId })
-      ? randomUUID() : desktopCatalogId(tab),
-    workspaceId: profile.id, workspaceName: profile.name.slice(0, 200), workspacePath, cwd,
-    closedAt: Date.now(),
-    tab: {
-      title: tab.title.slice(0, 200), lastSessionId: sessionId, lastActivityAt: tab.lastActivityAt,
-      ...(switchRecipients.has(tab.id) ? { switched: true as const } : {}),
-      ...(unverifiedSwitchSources.get(tab.id) === sessionId ? { unverifiedDiscovery: true as const } : {}),
-      ...(tab.cli ? { cli: tab.cli } : {}),
-      ...(tab.otherCliConfig ? { otherCliConfig: tab.otherCliConfig } : {}),
-      ...(tab.sessionPermissionPreset ? { sessionPermissionPreset: tab.sessionPermissionPreset } : {}),
-      ...(tab.sessionPermissionMode ? { sessionPermissionMode: tab.sessionPermissionMode } : {}),
-      ...(worktree ? { launchWorktreePath: worktree } : {}),
-      launchWorktree: false,
-      ...(tab.privateOverrides ? { privateOverrides: true } : {}),
-      ...(tab.autoTitle !== undefined ? { autoTitle: tab.autoTitle } : {}),
-    },
-  }
-}
-
-type OpenCatalogSession = { id: string; profile: WorkspaceProfile } & (
-  { kind: 'live'; tab: DesktopSessionTab } | { kind: 'saved'; tab: RestoredTab }
-)
-
-function coldCatalogTabs(profile: WorkspaceProfile): RestoredTab[] {
-  return unrestoredProfileTabs.get(profile.id) ?? (profilesWithSessionTabs.has(profile.id) ? [] : profile.tabs)
-}
-
-function openCatalogSessions(): OpenCatalogSession[] {
-  const rows: OpenCatalogSession[] = []
-  for (const profile of desktopConfig.profiles) {
-    for (const tab of tabsState.tabs) {
-      if (tab.workspaceProfileId === profile.id && !!profile.wsl === !!tab.wslDistro && isCatalogTab(tab, knownReviewerSessionIds)) {
-        rows.push({ id: desktopCatalogId(tab), kind: 'live', profile, tab })
-      }
-    }
-    for (const tab of coldCatalogTabs(profile)) {
-      if (!tab.sideChat && (profile.wsl || !tab.lastSessionId || !knownReviewerSessionIds.has(tab.lastSessionId))) {
-        rows.push({ id: desktopCatalogId(tab), kind: 'saved', profile, tab })
-      }
-    }
-  }
-  return rows
-}
-
-function catalogWorkspace(row: ClosedDesktopSession): WorkspaceProfile | undefined {
-  return desktopConfig.profiles.find(profile => profile.id === row.workspaceId && (row.wsl
-    ? !!profile.wsl && wslKey(profile.wsl) === wslKey(row.wsl)
-    : !profile.wsl && samePath(profile.path, row.workspacePath)))
-}
-
-/** An explicit export may start the original distribution, never a worker for a removed or substituted workspace. */
-async function previewWslTransfer(id: string, entry?: OpenCatalogSession, closed?: ClosedDesktopSession): Promise<SessionTransfer> {
-  const profile = entry?.profile ?? (closed && catalogWorkspace(closed))
-  const tab = entry?.tab ?? closed?.tab
-  const live = entry?.kind === 'live' ? entry.tab : undefined
-  const stale = 'The WSL conversation or its workspace changed. Reopen Sessions and try again.'
-  if (!tab || !profile?.wsl || tab.sideChat || tab.invalidWslWorktree || (closed && closed.wsl?.name !== profile.wsl.name)
-    || (live && (!isCatalogTab(live, knownReviewerSessionIds) || live.wslDistro !== profile.wsl.name || inputTransitionPending(live.id)))) throw new Error(stale)
-  const cli = tab.cli ?? 'copilot'
-  const manual: SessionTransfer = { version: 1, cli, partial: true, text: '' }
-  const sessionId = tab.lastSessionId
-  const native = catalogNativeKey(tab, profile.wsl)
-  const session = live && managedTabs.get(live.id)?.session
-  const launchId = session?.acceptsInput ? wslLaunchIds.get(session) : null
-  const worktree = tab.wslWorktree
-  const location = { ...profile.wsl }
-  const cwd = worktree?.path ?? location.root
-  if (!native || !isForkSessionId(sessionId) || ('unverifiedDiscovery' in tab && tab.unverifiedDiscovery)
-    || (live && unverifiedSwitchSources.get(live.id) === sessionId)
-    || (session && ambiguousCloseSummarySessions.has(session))) return manual
-  if (live && ['running', 'approval-needed'].includes(live.status) && !launchId) throw new Error(stale)
-  if (launchId === undefined || (closed && closed.cwd !== cwd)) throw new Error(stale)
-  const check = () => {
-    const matches = openCatalogSessions().filter(row => row.id === id || openNativeKey(row) === native)
-    const archived = desktopSessionArchive().closed.filter(row => row.id === id || closedNativeKey(row) === native)
-    const current = entry ? matches[0] : archived[0]
-    if (shuttingDown() || !current || current.id !== id || (entry
-      ? matches.length !== 1 || matches[0]?.kind !== entry.kind || matches[0].profile !== profile
-      : matches.length || archived.length !== 1 || !closed || closeBinding(archived[0]!) !== closeBinding(closed))
-      || (live && (matches[0]?.kind !== 'live' || matches[0].tab.id !== live.id || inputTransitionPending(live.id)
-        || matches[0].tab.status !== live.status || managedTabs.get(live.id)?.session !== session
-        || (session && (!sameSessionRecipient(live.id, session, sessionId) || (session.acceptsInput ? wslLaunchIds.get(session) : null) !== launchId))))) {
-      throw new Error(stale)
-    }
-    checkCatalogTarget(current.tab, profile, { profile, native, location, cwd })
-  }
-  const verify = async () => {
-    check()
-    await checkDistribution(location)
-    check()
-    if (worktree) {
-      const linked = await confirmWslWorktree(profile, cwd, live?.id)
-      if (!linked || linked.branch !== worktree.branch) throw new Error('The original WSL worktree is unavailable or has changed.')
-      check()
-    }
-  }
-  await verify()
-  const data = await wsl.forSession(profile.id, worktree?.path).call({ op: 'session-export', source: { cli, id: sessionId, launchId } })
-  await verify()
-  if (!data) return manual
-  if (data.cli !== cli) throw new Error(stale)
-  return data.text === '' ? manual : validateTransfer(data)
-}
-
-// Resolve a catalog entry again here. The renderer never supplies a native ID, store path or working directory.
-async function previewSessionTransfer(id: string, verifiedFolder?: string): Promise<SessionTransfer> {
-  const entry = openCatalogSessions().find(item => item.id === id)
-  const closed = entry ? undefined : desktopSessionArchive().closed.find(item => item.id === id)
-  const tab = entry?.tab ?? closed?.tab
-  if (entry?.profile.wsl || closed?.wsl) return previewWslTransfer(id, entry, closed)
-  const workspace = entry?.profile.path ?? closed?.workspacePath
-  const saved = entry?.kind === 'saved' ? entry.tab : closed?.tab
-  if (!tab || !workspace || !isCatalogTab(tab, knownReviewerSessionIds)
-    || (saved && isAmbiguousUnboundReviewerTabForProfile(workspace, saved, copilotSessionRoot(process.env)))) {
-    throw new Error('This session is unavailable for transfer.')
-  }
-  const cli = tab.cli ?? 'copilot'
-  const manual: SessionTransfer = { version: 1, cli, partial: true, text: '' }
-  const live = entry?.kind === 'live' ? entry.tab : null
-  const session = live && managedTabs.get(live.id)?.session
-  const sessionId = tab.lastSessionId
-  const cwd = closed ? closed.cwd : verifiedFolder ?? live?.sessionCwd ?? live?.worktree?.path ?? tab.launchWorktreePath
-    ?? (tab.launchWorktree ? null : session?.closeSummaryLaunch?.cwd ?? workspace)
-  const nativeKey = catalogNativeKey(tab)
-  if (!isForkSessionId(sessionId) || !cwd || !nativeKey || (live && !session && live.status !== 'dormant')) return manual
-  const verified = async (): Promise<boolean> => {
-    if (shuttingDown() || knownReviewerSessionIds.has(sessionId)) return false
-    if (live && session) {
-      return matchesCloseSummarySession({ tabId: live.id, catalogId: id, nativeKey, sessionId, session })
-    }
-    const current = openCatalogSessions().find(item => item.id === id)
-    if (closed) return !current && desktopSessionArchive().closed.some(item => item.id === id && closedNativeKey(item) === nativeKey)
-    return !!current && current.kind === entry?.kind && openNativeKey(current) === nativeKey
-      && (current.kind === 'saved' || current.tab.status === 'dormant')
-  }
-  try {
-    if (!await verified()) return manual
-    const preview = await readTransfer(cli, sessionId, cwd, session?.closeSummaryLaunch?.env ?? process.env)
-    return preview && await verified() ? preview : manual
-  } catch {
-    // A missing, stale or unsupported store may still be handed off with user-written notes.
-    return manual
-  }
-}
-
-// The main window has one switch dialog. Keep only its launch constraints here, never the conversation
-// or a strong reference to a process that could be closed while the dialog is open.
-interface AgentSwitchReview {
-  token: string
-  request: number
-  tabId: string
-  source: string
-  folder: SwitchFolder
-  destinations: Map<SessionCli, string>
-  revision: string
-  pending?: { destination: SwitchDestination; id?: string }
-}
-
 let agentSwitchReview: AgentSwitchReview | undefined
-let latestSwitchRequest = 0
-const switchProcessIds = new WeakMap<PtySession, string>()
-const staleSwitch = 'The session, folder or agent settings changed. Review the switch again.'
+export let latestSwitchRequest = 0
 
-function switchProcessId(session: PtySession): string {
-  const id = switchProcessIds.get(session) ?? randomUUID()
-  switchProcessIds.set(session, id)
-  return id
-}
 
-const switchRecipients = new Set<string>()
-
-function isProtectedSession(id: string): boolean {
-  return desktopConfig.protectedSessionIds?.includes(id.toLowerCase()) === true
-}
-
-function assertProtectionWritable(): void {
-  if (configWritesBlocked) throw new Error('Desktop settings are read-only. Restore write access before transferring a conversation.')
-}
-
-function rememberProtectedSession(id: string): void {
-  if (!isProtectedSession(id)) (desktopConfig.protectedSessionIds ??= []).push(id.toLowerCase())
-}
-
-function clearPendingCopy(operation: string): void {
-  if (!desktopConfig.pendingCopilotImports) return
-  desktopConfig.pendingCopilotImports = desktopConfig.pendingCopilotImports.filter(value => value !== operation)
-  if (!desktopConfig.pendingCopilotImports.length) delete desktopConfig.pendingCopilotImports
-}
-
-async function beginCopilotCopy(operation: string, recheck?: () => Promise<unknown>): Promise<void> {
-  // Copilot assigns the ID after writing the transcript. If the process or disk fails in between,
-  // the last successful settings snapshot must still protect resumes of the unknown ID.
-  await persistConfig(() => {
-    const pending = desktopConfig.pendingCopilotImports ??= []
-    if (!pending.includes(operation)) pending.push(operation)
-  }, () => clearPendingCopy(operation))
-  try { await recheck?.() }
-  catch (error) {
-    // The source changed before the CLI received anything. No unknown copy can exist.
-    await persistConfig(() => clearPendingCopy(operation))
-    throw error
-  }
-}
-
-function protectSession(id: string, operation?: string): Promise<void> {
-  // Protect concurrent opens even while another settings write is in flight. Reapply to the queued
-  // snapshot so a changed config retains the ID and a blocked write rejects the launch.
-  rememberProtectedSession(id)
-  return persistConfig(() => {
-    rememberProtectedSession(id)
-    if (operation) clearPendingCopy(operation)
-  })
-}
-
-function protectHistoryRedraws(id: string): boolean {
-  if (isProtectedSession(id)) return true
-  try {
-    return desktopSessionArchive().closed.some(row => !row.wsl && !row.tab.cli && row.tab.lastSessionId === id && row.tab.switched)
-  } catch {
-    // Native History still works when Desktop's separate archive cannot be read.
-    return true
-  }
-}
-
-function switchSource(tabId: string) {
-  const tab = tabsState.tabs.find(item => item.id === tabId)
-  const profile = desktopConfig.profiles.find(item => item.id === tab?.workspaceProfileId)
-  const session = managedTabs.get(tabId)?.session
-  if (!tab || !profile || tab.remote || tab.sideChat || tab.reviewer || tab.tempReviewer
-    || tab.wslDistro !== profile.wsl?.name || inputTransitionPending(tabId)
-    || tab.status === 'starting' || tab.status === 'stopping' || tab.folderMissing || tab.moveOnResume || tab.otherCliBlocked
-    || session?.screenActivity === 'working' || session?.screenActivity === 'approval-needed' || session?.activity === 'working'
-    || (tab.lastSessionId && knownReviewerSessionIds.has(tab.lastSessionId))
-    || (session?.lastSessionId && knownReviewerSessionIds.has(session.lastSessionId))) {
-    throw new Error('This session is unavailable. Wait for the conversation to finish and check its folder before switching.')
-  }
-  const source = JSON.stringify([tab.id, tab.catalogId, tab.title, tab.cli, tab.lastSessionId, session?.lastSessionId,
-    session && switchProcessId(session), tab.status, profile.id, profile.path, profile.wsl, tab.wslWorktree,
-    tab.launchWorktree, tab.launchWorktreePath, session?.sessionCwd ?? session?.closeSummaryLaunch?.cwd ?? tab.sessionCwd])
-  return { tab, profile, session, source }
-}
-function switchSettings(profile: WorkspaceProfile, cli: SessionCli): string {
-  return JSON.stringify(cli === 'copilot'
-    ? [profile.permissionPreset, { ...profile.launch, worktree: false }, desktopConfig.provider]
-    : profile.otherCli?.[cli] ?? {})
-}
-
-async function switchFolder({ tab, profile, session }: ReturnType<typeof switchSource>): Promise<SwitchFolder> {
-  if (profile.wsl) {
-    await checkDistribution(profile.wsl)
-    const linked = tab.wslWorktree && await confirmWslWorktree(profile, tab.wslWorktree.path, tab.id)
-    if (tab.wslWorktree && (!linked || linked.branch !== tab.wslWorktree.branch)) throw new Error(staleSwitch)
-    return { cwd: linked?.path ?? profile.wsl.root, identity: JSON.stringify([profile.wsl, linked]) }
-  }
-  // A dormant Copilot session can have a more recent cwd in workspace.yaml than its initial event.
-  const recorded = !tab.cli && isForkSessionId(tab.lastSessionId)
-    ? await storedSessionCwd(copilotSessionRoot(session?.closeSummaryLaunch?.env ?? process.env), tab.lastSessionId) : null
-  const reported = session?.sessionCwd ?? (tab.cli ? session?.closeSummaryLaunch?.cwd : null)
-  if (recorded && reported && recorded !== reported
-    && (!isAbsolute(recorded) || !isLocalFilesystemPath(recorded) || !isLocalFilesystemPath(reported)
-      || !await sameFolderOnDisk(recorded, reported))) throw new Error(staleSwitch)
-  return agentSwitchFolder(localFolder(profile), tab, recorded ?? reported ?? null)
-}
-
-async function switchProgram(cli: SessionCli, cwd: string): Promise<SwitchProgram> {
-  if (cli === 'copilot') {
-    const resolution = state.resolution
-    if (!resolution?.version) throw new Error('Copilot CLI is unavailable.')
-    return { command: resolution.command, prefixArgs: resolution.prefixArgs, cwd,
-      env: withCopilotPathAdditions(process.env, resolution.pathAdditions) }
-  }
-  const resolution = await otherCliResolution(cli, true)
-  if (!resolution.version) throw new Error('The selected CLI is unavailable.')
-  return { command: resolution.command, prefixArgs: resolution.prefixArgs, cwd, env: otherCliEnvironment(cli, resolution, true) }
-}
-
-async function readSwitch(current: ReturnType<typeof switchSource>, folder: SwitchFolder) {
+export async function readSwitch(current: ReturnType<typeof switchSource>, folder: SwitchFolder) {
   const { tab, profile, session } = current
   const id = session?.lastSessionId ?? tab.lastSessionId
   if (!isForkSessionId(id) || (session && session.lastSessionId !== id)) throw new Error('No saved conversation is available yet.')
@@ -13129,302 +11391,8 @@ async function previewAgentSwitch(tabId: string): Promise<AgentSwitchPreview> {
   return { token, title: tab.title, folder: folder.cwd, transfer, choices }
 }
 
-async function switchSessionAgent(event: IpcMainInvokeEvent, review: AgentSwitchReview, cli: SessionCli,
-  title: string): Promise<AgentSwitchResult> {
-  const { folder, tabId, revision } = review
-  const current = () => {
-    assertProtectionWritable()
-    transferWindow(event)
-    const value = switchSource(tabId)
-    if (review.request !== latestSwitchRequest || value.source !== review.source
-      || review.destinations.get(cli) !== switchSettings(value.profile, cli)
-      || (cli === 'copilot' && copilotBeingReplaced)) throw new Error(staleSwitch)
-    return value
-  }
-  const { tab, profile } = current()
-  const check = async (cwd: string) => {
-    const fresh = await switchFolder(current())
-    if (cwd !== folder.cwd || fresh.cwd !== cwd || fresh.identity !== folder.identity) throw new Error(staleSwitch)
-    const history = await readSwitch(current(), fresh)
-    if (history.revision !== revision) throw new Error(staleSwitch)
-    current()
-    return history
-  }
-  if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error('Close a session to make room for the new agent.')
-  const history = await check(folder.cwd)
-  const pending = review.pending ??= {
-    destination: { cli, title, operation: randomUUID(), config: cli === 'copilot' ? undefined : profile.otherCli?.[cli] },
-  }
-  const { destination } = pending
-  if (destination.cli !== cli || destination.title !== title) throw new Error(staleSwitch)
-  // Reserve the new ID before discovery may claim it, even on a failed acknowledgement.
-  const discovers = cli === 'codex' || cli === 'antigravity'
-  const claims = profile.wsl ? wslDiscovery(profile.id, tab.wslWorktree?.path).claims : claimedOtherCliSessions
-  const remember = (id: string) => {
-    if (!isForkSessionId(id) || (pending.id && pending.id !== id)) throw new Error(staleSwitch)
-    if (pending.id === id) return
-    if (discovers) {
-      if (claims.has(id.toLowerCase()) || tabsState.tabs.some(t => t.lastSessionId === id && t.cli === cli && !t.remote
-        && desktopConfig.profiles.find(p => p.id === t.workspaceProfileId)?.wsl?.guid === profile.wsl?.guid)) throw new Error(staleSwitch)
-      claims.add(id.toLowerCase())
-    }
-    pending.id = id
-    rememberProtectedSession(id)
-  }
-  let finishImport: ReturnType<typeof beginAntigravityImport> | undefined
-  try {
-    if (history.linux) {
-      const { client, source } = history.linux
-      // Validate the complete interactive settings in Linux before any native import or paid turn.
-      await client.call({ op: 'launch', session: { cli, id: null, resumeMode: 'new', title,
-        preset: profile.permissionPreset, launch: { ...profile.launch, worktree: false }, config: destination.config } }, current)
-      if (cli === 'copilot' && !pending.id) await beginCopilotCopy(destination.operation, () => check(folder.cwd))
-      else await check(folder.cwd)
-      const result = await client.call({ op: 'switch-create', source, revision, destination,
-        ...(pending.id ? { existingId: pending.id } : {}) }, current)
-      remember(result.id)
-      await protectSession(result.id, destination.operation)
-      if (result.verified !== true) throw new Error('The Linux destination could not be verified.')
-    } else {
-      if (cli === 'copilot') {
-        assertPermissionPresetSupported(profile.permissionPreset, copilotCapabilities)
-        validatedLaunchArgs({ ...profile.launch, worktree: false }, null, true)
-      } else {
-        await otherCliLaunchArgs(cli, await otherCliLaunchResolution(cli), destination.config)
-      }
-      const program = await switchProgram(cli, folder.cwd)
-      const beforeSend = async () => {
-        if (cli === 'copilot') await beginCopilotCopy(destination.operation, () => check(folder.cwd))
-        else await check(folder.cwd)
-        if (cli === 'antigravity') finishImport = beginAntigravityImport(program)
-      }
-      if (!pending.id) remember(await createContinuation(program, history, destination, beforeSend, remember))
-      if (!pending.id) throw new Error(staleSwitch)
-      await protectSession(pending.id, destination.operation)
-      await verifyContinuation(program, history, destination, pending.id)
-    }
-  } finally { finishImport?.(!!pending.id) }
-  if (!pending.id) throw new Error(staleSwitch)
-  const id = pending.id
-  const checkSwitch = async (cwd: string) => { await check(cwd) }
-  await checkSwitch(folder.cwd)
-  let created = ''
-  await createSessionTab(withSessionChoices(profile, { worktree: false }), 'auto-resume', id, [], null, title, {
-    checkSwitch,
-    ...(cli === 'copilot' ? {} : { cli }),
-    ...(tab.wslWorktree ? { wslWorktree: tab.wslWorktree } : {}),
-    ...(folder.worktreePath ? { worktreePath: folder.worktreePath } : {}),
-  }, null, null, tabId => {
-    created = tabId
-    switchRecipients.add(tabId)
-  })
-  if (!created || managedTabs.get(created)?.session.lastSessionId !== id) throw new Error(staleSwitch)
-  return { tabId: created }
-}
-function listDesktopSessions(filter: unknown): DesktopSessionsPage {
-  const query = readDesktopSessionQuery(filter)
-  let archiveError: string | null = null
-  let archive = readDesktopSessionArchive(undefined, readRestoredTabs)
-  try { archive = desktopSessionArchive() }
-  catch (error) { archiveError = error instanceof Error ? error.message : String(error) }
-  const { rows, aliases } = catalogRows(archive)
-  return pageDesktopSessions(rows, query, archiveError, archive.collections, aliases)
-}
 
-function openNativeKey(entry: OpenCatalogSession) {
-  return catalogNativeKey(entry.tab, entry.profile.wsl)
-}
-
-function closedNativeKey(row: ClosedDesktopSession) {
-  return catalogNativeKey(row.tab, row.wsl)
-}
-
-function catalogRows(archive: DesktopSessionArchive) {
-  const allOpen = openCatalogSessions()
-  const aliases = collectionAliases(new Map(allOpen.map(row => [row.id, openNativeKey(row)])),
-    new Map(archive.closed.map(row => [row.id, closedNativeKey(row)])))
-  const openIds = new Set(allOpen.map(row => row.id))
-  const openNative = new Set(allOpen.map(openNativeKey).filter(key => key !== null))
-  const closedByNative = new Map(archive.closed.map(row => [closedNativeKey(row), row.id]))
-  const rows: DesktopSessionRow[] = allOpen.map(({ id, profile, tab, kind }) => {
-    const native = catalogNativeKey(tab, profile.wsl)
-    const archivedId = native ? closedByNative.get(native) : undefined
-    const openBlocked = !profile.wsl ? null : tab.invalidWslWorktree ? 'The saved Linux worktree is invalid.'
-      : !isForkSessionId(tab.lastSessionId) ? 'Desktop has no saved Linux conversation ID.'
-        : kind === 'live' && tab.status === 'stopping' ? 'Wait for the session to stop.' : null
-    return { id, title: tab.title, workspaceId: profile.id, workspaceName: profile.name, cli: tab.cli ?? 'copilot',
-      ...(profile.wsl ? { wsl: { distro: profile.wsl.name, cwd: tab.wslWorktree?.path ?? profile.wsl.root } } : {}),
-      ...(kind === 'live' ? { tabId: tab.id, status: tab.status } : { status: 'dormant' as const }), lastActivityAt: tab.lastActivityAt ?? null, closedAt: null,
-      summary: archive.summaries[id] ?? (archivedId ? archive.summaries[archivedId] : undefined) ?? '', openBlocked }
-  })
-  for (const row of archive.closed) {
-    const native = closedNativeKey(row)
-    if (openIds.has(row.id) || (native && openNative.has(native))
-      || (!row.wsl && row.tab.lastSessionId && knownReviewerSessionIds.has(row.tab.lastSessionId))) continue
-    const profile = catalogWorkspace(row)
-    rows.push({ id: row.id, title: row.tab.title, workspaceId: row.workspaceId, workspaceName: profile?.name ?? row.workspaceName,
-      ...(row.wsl ? { wsl: { distro: profile?.wsl?.name ?? row.wsl.name, cwd: row.cwd ?? row.wsl.root } } : {}),
-      cli: row.tab.cli ?? 'copilot', status: 'closed', lastActivityAt: row.tab.lastActivityAt ?? null, closedAt: row.closedAt,
-      summary: archive.summaries[row.id] ?? '', openBlocked: !profile ? 'Original workspace is unavailable.'
-        : !isForkSessionId(row.tab.lastSessionId) ? 'Desktop has no saved conversation ID.'
-          : !row.cwd ? 'The original working folder is unknown.' : null })
-  }
-  return { rows, aliases, allOpen }
-}
-
-async function editSessionCollection(action: CollectionAction): Promise<void> {
-  let previous: unknown
-  let updated: DesktopSessionArchive | undefined
-  await persistConfig(() => {
-    const archive = editDesktopSessionArchive()
-    const { rows, aliases, allOpen } = catalogRows(archive)
-    const eligible = new Set(rows.map(row => row.id))
-    archive.collections = editCollections(archive.collections, action, eligible, aliases)
-    if (action.type === 'add') {
-      const entry = allOpen.find(row => row.id === action.sessionId)
-      if (entry) {
-        if (entry.kind === 'saved' && !entry.profile.wsl && isAmbiguousUnboundReviewerTabForProfile(localFolder(entry.profile), entry.tab, copilotSessionRoot(process.env))) {
-          throw new Error('This saved tab may be a legacy reviewer session.')
-        }
-        // A legacy tab may have received its first catalog UUID when the list was read.
-        // Include that UUID in this same write, including partially restored profiles.
-        writeProfileTabsIntoConfig()
-        if (!entry.profile.tabs.some(tab => tab.catalogId === entry.id)) throw new Error('Wait for this session to finish loading.')
-      }
-    }
-    previous = desktopConfig.sessionArchive
-    desktopConfig.sessionArchive = updated = archive
-  }, () => {
-    if (updated && desktopConfig.sessionArchive === updated) desktopConfig.sessionArchive = previous
-  })
-}
-
-function requireCollectionMember(collectionId: string, id: string): void {
-  const archive = desktopSessionArchive()
-  const item = archive.collections.find(collection => collection.id === collectionId)
-  const { rows, aliases } = catalogRows(archive)
-  const row = rows.find(candidate => candidate.id === id)
-  if (!item || !row || !resolveMembers(item, aliases).has(id)) throw new Error('This session is no longer in the collection.')
-  if (row.openBlocked) throw new Error(row.openBlocked)
-  if (row.status === 'closed') {
-    const closed = archive.closed.find(candidate => candidate.id === id)!
-    const key = closedNativeKey(closed)
-    if (!key || archive.closed.filter(candidate => closedNativeKey(candidate) === key).length !== 1) {
-      throw new Error('The saved conversation is ambiguous.')
-    }
-  }
-}
-
-async function saveDesktopSessionSummary(id: string, input: unknown): Promise<void> {
-  const summary = normalizeSessionSummary(input)
-  let previous: unknown
-  let updated: ReturnType<typeof desktopSessionArchive> | undefined
-  const revisions: Array<[string, number | undefined]> = []
-  await persistConfig(() => {
-    if (configWritesBlocked) throw new Error('Desktop settings are read-only until configuration recovery is complete.')
-    const archive = editDesktopSessionArchive()
-    const open = openCatalogSessions().find(row => row.id === id)
-    const closed = archive.closed.find(row => row.id === id)
-    if (!open && !closed) {
-      throw new Error('That session is no longer in the list.')
-    }
-    const native = open ? openNativeKey(open) : closedNativeKey(closed!)
-    for (const key of native ? [id, native] : [id]) {
-      const revision = summaryNoteRevisions.get(key)
-      revisions.push([key, revision])
-      summaryNoteRevisions.set(key, (revision ?? 0) + 1)
-    }
-    previous = desktopConfig.sessionArchive
-    // An empty value also overrides a summary from a previous Desktop tab of the same native conversation.
-    archive.summaries[id] = summary
-    desktopConfig.sessionArchive = updated = archive
-  }, () => {
-    if (desktopConfig.sessionArchive === updated) desktopConfig.sessionArchive = previous
-    for (const [key, revision] of revisions) {
-      if (revision === undefined) summaryNoteRevisions.delete(key)
-      else summaryNoteRevisions.set(key, revision)
-    }
-  })
-}
-
-async function openExistingCatalogSession(entry: OpenCatalogSession, recent?: RecentClose): Promise<DesktopState> {
-  if (entry.kind === 'live') return activateSessionTab(entry.tab.id)
-  await pendingProfileRestores.get(entry.profile.id)
-  const current = recent ? recentTarget(recent).open : openCatalogSessions().find(row => row.id === entry.id)
-  if (!current) throw new Error('That session is no longer in the list.')
-  if (current.kind === 'live') return activateSessionTab(current.tab.id)
-  if (isAmbiguousUnboundReviewerTabForProfile(localFolder(current.profile), current.tab, copilotSessionRoot(process.env))) {
-    throw new Error('This saved tab may be a legacy reviewer session.')
-  }
-  if (regularTabCount(tabsState) >= MAX_MAX_SESSION_TABS) throw new SessionCapacityError('Close a session tab to open this saved session.')
-  const remaining = coldCatalogTabs(current.profile).filter(tab => tab !== current.tab)
-  const tabId = addDormantSessionTab(current.profile, current.tab, false)
-  if (remaining.length) unrestoredProfileTabs.set(current.profile.id, remaining)
-  else unrestoredProfileTabs.delete(current.profile.id)
-  persistProfileTabs()
-  return activateSessionTab(tabId)
-}
-
-async function requireCatalogConversation(cli: SessionCli, id: string, cwd: string, env = process.env): Promise<void> {
-  if (!isForkSessionId(id)) throw new Error('Desktop has no saved conversation ID.')
-  if (cli === 'antigravity') {
-    if (await antigravityConversationInFolder(id, cwd, env)) return
-  } else {
-    let recorded: string | null | undefined
-    if (cli === 'claude') recorded = await claudeSessionCwd(id, env)
-    else if (cli === 'codex') recorded = await codexSessionCwd(id, env)
-    else {
-      const root = copilotSessionRoot(env)
-      const firstRecord = await readSessionStart(join(root, id, 'events.jsonl'))
-      if (firstRecord) recorded = await storedSessionCwd(root, id)
-    }
-    if (recorded && isAbsolute(recorded) && (samePath(recorded, cwd) || await sameFolderOnDisk(recorded, cwd))) return
-  }
-  throw new Error(`${sessionCliLabel(cli)} has no readable copy of this conversation in its original folder.`)
-}
-
-const pendingCatalogOpens = new Map<string, Promise<DesktopState>>()
-
-async function requireCatalogFolder(profile: WorkspaceProfile, workspacePath: string, cwd: string, worktreePath?: string): Promise<void> {
-  if (profile.wsl || !desktopConfig.profiles.includes(profile) || !samePath(profile.path, workspacePath)) throw new Error('The original workspace is unavailable.')
-  const linked = worktreePath ? await resolveLinkedWorktree(workspacePath, worktreePath).catch(() => null) : null
-  if (worktreePath && !linked) throw new Error('The original Git worktree is unavailable.')
-  const root = linked?.root ?? workspacePath
-  const [realRoot, realCwd] = await Promise.all([realPathNative(root).catch(() => null), realPathNative(cwd).catch(() => null)])
-  if (!realRoot || !realCwd || !await sessionFolderChecks.isDirectory(realCwd)) throw new Error('The original working folder is unavailable.')
-  if (!isSameOrInside(realCwd, realRoot)) throw new Error('The original working folder is outside this workspace.')
-}
-
-function recentTarget(recent: RecentClose) {
-  const archive = desktopSessionArchive()
-  const row = archive.closed.find(item => item.id === recent.id)
-  if (!row || closeBinding(row) !== recent.binding || !archive.recentCloses?.some(item =>
-    item.id === recent.id && item.sequence === recent.sequence && item.binding === recent.binding)) {
-    throw new Error('The closed session changed or is no longer saved.')
-  }
-  const profile = catalogWorkspace(row)
-  if (!profile || (row.wsl && profile.wsl?.name !== row.wsl.name)) throw new Error('The original workspace is unavailable.')
-  const native = closedNativeKey(row)
-  if (!native || !isForkSessionId(row.tab.lastSessionId) || row.tab.unverifiedDiscovery ||
-    archive.closed.some(other => other !== row && closedNativeKey(other) === native)) {
-    throw new Error('The saved conversation cannot be verified.')
-  }
-  const matches = openCatalogSessions().filter(entry => entry.id === row.id || openNativeKey(entry) === native)
-  const open = matches[0]
-  if (matches.length > 1 || (open && (openNativeKey(open) !== native || open.profile !== profile))) {
-    throw new Error('The conversation is ambiguous or already open in another workspace.')
-  }
-  if (open) {
-    const worktree = open.tab.launchWorktreePath ?? (open.kind === 'live' ? open.tab.worktree?.path : undefined)
-    const original = row.tab.launchWorktreePath
-    if (open.tab.invalidWslWorktree || open.tab.wslWorktree?.path !== row.tab.wslWorktree?.path ||
-      (worktree && original ? !samePath(worktree, original) : worktree !== original) ||
-      (open.tab.launchWorktree && !worktree)) throw new Error('The open session uses a different worktree.')
-  }
-  return { row, native, open, profile }
-}
-
-function restoreClosePosition(tabId: string, recent?: RecentClose): void {
+export function restoreClosePosition(tabId: string, recent?: RecentClose): void {
   if (!recent) return
   const tab = tabsState.tabs.find(item => item.id === tabId)!
   const tabs = tabsState.tabs.filter(item => item !== tab)
@@ -13435,51 +11403,6 @@ function restoreClosePosition(tabId: string, recent?: RecentClose): void {
   tabsState = { ...tabsState, tabs }
 }
 
-async function reopenRecent(recent: RecentClose): Promise<boolean> {
-  const { row, open, native, profile } = recentTarget(recent)
-  // A Sessions launch may have published its tab while the PTY is still starting.
-  // Let that operation finish or roll back before treating the tab as open.
-  const pendingOpen = () => pendingCatalogOpens.get(native) ?? pendingCatalogOpens.get(row.id)
-  if (row.wsl && open?.kind !== 'live' && !pendingOpen()) {
-    const owner = mainWindow
-    if (!owner || owner.isDestroyed()) return false
-    const answer = await dialog.showMessageBox(owner, {
-      type: 'question', title: 'Reopen last closed session', message: row.tab.title,
-      detail: [sessionCliLabel(row.tab.cli ?? 'copilot'), profile.name, row.wsl.name, row.cwd,
-        '', 'Resume will connect to WSL and verify the original conversation.'].join('\n'),
-      buttons: ['Resume', 'Cancel'], defaultId: 1, cancelId: 1, noLink: true,
-    })
-    if (answer.response !== 0 || owner.isDestroyed() || owner !== mainWindow || shuttingDown()) return false
-  }
-  const pending = pendingOpen()
-  if (pending) await pending
-  const current = recentTarget(recent)
-  if (current.open?.kind === 'live') activateSessionTab(current.open.tab.id)
-  else if (pending) throw new Error('The requested session did not finish opening.')
-  else await openDesktopCatalogSession(row.id, recent)
-  return true
-}
-
-async function reopenThrough(cutoff: number): Promise<void> {
-  if (shuttingDown()) throw new Error('Desktop is closing.')
-  const recent = desktopSessionArchive().recentCloses?.find(item => item.sequence <= cutoff)
-  if (!recent) throw new Error('No recently closed CLI session to reopen. Find earlier conversations in Sessions.')
-  let consume = true
-  try {
-    consume = await reopenRecent(recent)
-  } catch (error) {
-    if (error instanceof SessionCapacityError || shuttingDown()) consume = false
-    throw new Error((error instanceof Error ? error.message : String(error)) + ' Check the original workspace and retry from Sessions.')
-  } finally {
-    // Another close may have replaced this same identity while the launch was pending.
-    if (consume) await persistConfig(() => {
-      const archive = editDesktopSessionArchive()
-      archive.recentCloses = (archive.recentCloses ?? []).filter(item => item.sequence !== recent.sequence || item.id !== recent.id)
-      desktopConfig.sessionArchive = archive
-    }, undefined, 'memory')
-  }
-}
-
 function reopenLastClosedSession(): Promise<void> {
   const cutoff = currentCloseSequence()
   const ready = Promise.allSettled([...explicitCloses, reopenQueue])
@@ -13488,7 +11411,7 @@ function reopenLastClosedSession(): Promise<void> {
   return operation
 }
 
-async function resumeWslCatalogSession(id: string, profile: WorkspaceProfile, tab: RestoredTab | DesktopSessionTab,
+export async function resumeWslCatalogSession(id: string, profile: WorkspaceProfile, tab: RestoredTab | DesktopSessionTab,
   native: string, location: WslLocation, recent?: RecentClose): Promise<DesktopState> {
   const launch: WslCatalogLaunch = { profile, native, location: { ...location }, cwd: tab.wslWorktree?.path ?? location.root }
   const resolve = () => {
@@ -13558,159 +11481,7 @@ async function resumeWslCatalogSession(id: string, profile: WorkspaceProfile, ta
   }
 }
 
-function openDesktopCatalogSession(id: string, recent?: RecentClose): Promise<DesktopState> {
-  const current = openCatalogSessions().find(row => row.id === id)
-  const closed = current ? undefined : desktopSessionArchive().closed.find(row => row.id === id)
-  if (!current && !closed) throw new Error('That session is no longer in the list.')
-  if (current?.profile.wsl || closed?.wsl) {
-    const profile = current?.profile ?? catalogWorkspace(closed!)
-    if (!profile?.wsl) throw new Error('Open the original WSL workspace and distribution to reconnect.')
-    const tab = current?.tab ?? closed!.tab
-    const native = catalogNativeKey(tab, profile.wsl)
-    if (!native || !isForkSessionId(tab.lastSessionId) || tab.invalidWslWorktree) throw new Error('No valid saved Linux conversation or worktree.')
-    const pending = pendingCatalogOpens.get(native) ?? pendingCatalogOpens.get(id)
-    if (pending) return pending
-    const operation = resumeWslCatalogSession(id, profile, tab, native, profile.wsl, recent)
-      .finally(() => { pendingCatalogOpens.delete(native); pendingCatalogOpens.delete(id) })
-    pendingCatalogOpens.set(native, operation)
-    pendingCatalogOpens.set(id, operation)
-    return operation
-  }
-  // Focus the exact live tab even if another tab with the same native ID has a pending open.
-  if (current?.kind === 'live') return openExistingCatalogSession(current)
-  const key = current ? current.id : catalogNativeKey(closed!.tab) ?? id
-  const pending = pendingCatalogOpens.get(key)
-  if (pending) return pending
-  const launch = () => current ? openExistingCatalogSession(current, recent) : resumeClosedCatalogSession(closed!, recent)
-  const folder = closed?.tab.launchWorktreePath
-  const operation = (recent && folder ? withSessionWorktree(folder, launch) : launch())
-    .finally(() => pendingCatalogOpens.delete(key))
-  pendingCatalogOpens.set(key, operation)
-  return operation
-}
-
-async function resumeClosedCatalogSession(row: ClosedDesktopSession, recent?: RecentClose): Promise<DesktopState> {
-  if (shuttingDown()) throw new Error('Desktop is closing.')
-  const id = row.tab.lastSessionId
-  if (!isForkSessionId(id) || knownReviewerSessionIds.has(id)) throw new Error('Desktop has no saved conversation ID.')
-  const native = closedNativeKey(row)
-  const opened = () => {
-    if (recent) return recentTarget(recent).open
-    const matches = openCatalogSessions().filter(entry => entry.id === row.id || openNativeKey(entry) === native)
-    if (matches.length > 1 || (matches[0] && openNativeKey(matches[0]) !== native)) {
-      throw new Error('The saved conversation is ambiguous.')
-    }
-    return matches[0]
-  }
-  const existing = opened()
-  if (existing) return openExistingCatalogSession(existing, recent)
-  const profile = catalogWorkspace(row)
-  if (!profile || row.wsl) throw new Error('The original workspace is unavailable.')
-  const cwd = row.cwd
-  if (!cwd) throw new Error('The original working folder is unknown.')
-  await requireCatalogFolder(profile, row.workspacePath, cwd, row.tab.launchWorktreePath)
-  const cli = row.tab.cli ?? 'copilot'
-  if (cli === 'copilot') {
-    if (!isCopilotResolved()) throw new Error('Copilot CLI is unavailable.')
-  } else {
-    const resolution = await otherCliLaunchResolution(cli)
-    if (resolution.version === null) throw new Error(resolution.error ?? `${sessionCliLabel(cli)} is unavailable.`)
-  }
-  await requireCatalogConversation(cli, id, cwd)
-  await pendingProfileRestores.get(profile.id)
-  const nowOpen = opened()
-  if (nowOpen) return openExistingCatalogSession(nowOpen, recent)
-  if (shuttingDown() || catalogWorkspace(row) !== profile) throw new Error('The original workspace is unavailable.')
-  if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) {
-    throw new SessionCapacityError(`Close a session tab first: no more than ${desktopConfig.maxSessionTabs} can be open.`)
-  }
-  assertSavedTabCapacity(profile.id)
-  const remaining = coldCatalogTabs(profile)
-  const tabId = addDormantSessionTab(profile, { ...row.tab, catalogId: row.id }, false)
-  restoreClosePosition(tabId, recent)
-  provisionalCatalogTabs.add(tabId)
-  if (remaining.length) unrestoredProfileTabs.set(profile.id, remaining)
-  try { await restartSessionTab(tabId, { id, cwd, workspacePath: row.workspacePath }) }
-  catch (error) {
-    await closeSessionTab(tabId, { failedCatalogResume: true })
-    throw error
-  } finally { provisionalCatalogTabs.delete(tabId) }
-  return activateSessionTab(tabId)
-}
-
-/** The open project a stored session belongs to: one whose folder holds where it ran, or whose repository it ran in a
- * linked worktree of (then it resumes in that worktree). */
-async function projectForSession(session: StoredSession): Promise<{ profile: WorkspaceProfile; worktreePath?: string } | null> {
-  if (!session.cwd) return null
-  const holding = desktopConfig.profiles.filter(p => !p.wsl).filter((profile) => sameOrInside(session.cwd!, profile.path))
-  // The innermost project wins when projects are nested.
-  const inside = holding.sort((left, right) => right.path.length - left.path.length)[0]
-  if (inside) return { profile: inside }
-  for (const profile of desktopConfig.profiles) {
-    if (profile.wsl) continue
-    const worktree = await resolveLinkedWorktree(profile.path, session.cwd).catch(() => null)
-    if (worktree) return { profile, worktreePath: worktree.root }
-  }
-  return null
-}
-
-async function listSessionHistory(): Promise<SessionHistoryEntry[]> {
-  const sessions = await listStoredSessions(copilotSessionRoot(process.env), { cache: sessionCatalogCache })
-  return Promise.all(sessions.map(async (session) => ({
-    ...session,
-    openTabId: tabsState.tabs.find((tab) => !tab.remote && !tab.wslDistro && !tab.cli && tab.lastSessionId === session.sessionId)?.id ?? null,
-    projectName: (await projectForSession(session))?.profile.name ?? null,
-  })))
-}
-
-/** Shows a stored session: its tab when it is open, else a new tab that resumes it in its project, adding that project
- * (its repository's folder, or where it ran) when it is not open yet. */
-async function openSessionFromHistory(sessionId: string): Promise<DesktopState> {
-  if (sessionId.startsWith('wsl:')) {
-    const tabs = recipientTabs(sessionId)
-    if (tabs.length !== 1) throw new Error('Reopen the original WSL conversation in exactly one tab.')
-    return activateSessionTab(tabs[0]!.id)
-  }
-  if (!isForkSessionId(sessionId)) throw new Error('Invalid session id')
-  const open = tabsState.tabs.find((tab) => !tab.remote && !tab.wslDistro && !tab.cli && tab.lastSessionId === sessionId)
-  if (open) return activateSessionTab(open.id)
-  if (!isCopilotResolved()) throw new Error('Copilot CLI is not available yet')
-  if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`Close or unload a session tab first: no more than ${desktopConfig.maxSessionTabs} can be open`)
-  const session = await readStoredSession(copilotSessionRoot(process.env), sessionId)
-  if (!session?.cwd) throw new Error('That session is no longer stored')
-  let target = await projectForSession(session)
-  if (!target) {
-    const folder = session.gitRoot && sameOrInside(session.cwd, session.gitRoot) ? session.gitRoot : session.cwd
-    if (!await stat(folder).then((info) => info.isDirectory(), () => false)) throw new Error(`The folder that session ran in no longer exists: ${folder}`)
-    target = { profile: activateWorkspace(folder) }
-    syncWorkspaceState()
-    await persistConfig()
-  }
-  // Its project's saved tabs come first. Startup may not have listed them yet, and adding a tab before they are listed
-  // would save the project with only this one; listing them starts none of them.
-  if (target.profile.tabs.length > 0) await restoreTabsForProfile(target.profile, false)
-  // Opened meanwhile, or one of those saved tabs: show that tab instead of a second one.
-  const opened = tabsState.tabs.find((tab) => !tab.remote && !tab.wslDistro && !tab.cli && tab.lastSessionId === sessionId)
-  if (opened) return activateSessionTab(opened.id)
-  // Listing the project's saved tabs may have used up the room checked above; this tab is new, so the setting applies.
-  if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`Close or unload a session tab first: no more than ${desktopConfig.maxSessionTabs} can be open`)
-  assertSavedTabCapacity(target.profile.id)
-  const tabId = addDormantSessionTab(target.profile, {
-    title: session.name ?? session.firstPrompt ?? target.profile.name,
-    ...(protectHistoryRedraws(sessionId) ? { switched: true as const } : {}),
-    lastSessionId: sessionId,
-    autoTitle: !session.userNamed,
-    // It resumes in the folder it ran in, never in a new worktree.
-    launchWorktree: false,
-    ...(target.worktreePath ? { launchWorktreePath: target.worktreePath } : {}),
-  })
-  persistProfileTabs()
-  activateSessionTab(tabId)
-  await startDormantTab(tabId)
-  return snapshot()
-}
-
-function publishRestoredTabs(profile: WorkspaceProfile, tabId: string | null): void {
+export function publishRestoredTabs(profile: WorkspaceProfile, tabId: string | null): void {
   if (tabId) {
     tabsState = activateTab(tabsState, tabId)
     desktopConfig.activeProfileId = profile.id
@@ -13724,133 +11495,11 @@ function publishRestoredTabs(profile: WorkspaceProfile, tabId: string | null): v
   refreshMenus()
 }
 
-/** `activate`: show this project's last saved tab; restoring other projects' tabs in the background leaves focus alone. */
-async function restoreTabsForProfile(
-  profile = activeWorkspaceProfile(desktopConfig),
-  activate = true,
-  allowFreshSession = true,
-): Promise<void> {
-  if (!profile || (!profile.wsl && !isCopilotResolved())) return
-  const pending = pendingProfileRestores.get(profile.id)
-  if (pending) return pending
-  const reviewerSessionIds = collectKnownReviewerSessionIds()
-  const normalSessionRoot = copilotSessionRoot(process.env)
-  const isAmbiguousUnboundReviewerTab = (saved: RestoredTab): boolean => !profile.wsl && isAmbiguousUnboundReviewerTabForProfile(profile.path, saved, normalSessionRoot)
-  const isLegacyReviewerTab = (saved: RestoredTab): boolean => (
-    Boolean(!profile.wsl && saved.lastSessionId && reviewerSessionIds.has(saved.lastSessionId))
-  )
-  let droppedLegacyReviewerTabs = false
-  if (profile.tabs.some(isLegacyReviewerTab)) {
-    profile.tabs = profile.tabs.filter((saved) => !isLegacyReviewerTab(saved))
-    droppedLegacyReviewerTabs = true
-  }
-  if (unrestoredProfileTabs.has(profile.id)) {
-    const prev = unrestoredProfileTabs.get(profile.id)!
-    const filtered = prev.filter((saved) => !isLegacyReviewerTab(saved))
-    if (filtered.length !== prev.length) droppedLegacyReviewerTabs = true
-    if (filtered.length > 0) unrestoredProfileTabs.set(profile.id, filtered)
-    else unrestoredProfileTabs.delete(profile.id)
-  }
-  if (tabsState.tabs.some((tab) => tab.workspaceProfileId === profile.id && !tab.tempReviewer) && !unrestoredProfileTabs.get(profile.id)?.length) {
-    if (droppedLegacyReviewerTabs) void persistConfig().catch((error) => void writeAppLog(`Failed to save session tabs: ${String(error)}`))
-    return
-  }
-  if (!unrestoredProfileTabs.has(profile.id) && profile.tabs.length > 0) {
-    unrestoredProfileTabs.set(profile.id, [...profile.tabs])
-  }
-  const operation = (async () => {
-    const restored = parentsFirst(unrestoredProfileTabs.get(profile.id) ?? [])
-    // A fresh tab for an empty workspace is not a saved session to retain.
-    if (!restored.length) {
-      if (droppedLegacyReviewerTabs) void persistConfig().catch((error) => void writeAppLog(`Failed to save session tabs: ${String(error)}`))
-      if (!activate || !allowFreshSession || profile.manualSessionStart || profile.wsl) return
-      try {
-        await createSessionTab(profile, 'new', null, [], null, profile.name, {
-          carryStandalonePeek: true,
-          expectedActiveProfileId: desktopConfig.activeProfileId,
-        })
-      }
-      catch (error) { await writeAppLog(`Failed to start a session for ${workspaceLabel(profile)}: ${String(error)}`) }
-      return
-    }
-    // The tab that was on screen when it was saved is shown again; a config from an older release shows the last one.
-    let last: string | null = null
-    let shown: string | null = null
-    let nonAmbiguousLast: string | null = null
-    let nonAmbiguousShown: string | null = null
-    const ambiguousUnboundTabIds = new Set<string>()
-    for (const candidate of restored) {
-      // Saved tabs come back even above a limit lowered since they were opened; only new tabs follow the setting.
-      if (shuttingDown() || tabsState.tabs.length >= MAX_MAX_SESSION_TABS) break
-      const ambiguous = candidate.withholdAutoStart === true || isAmbiguousUnboundReviewerTab(candidate)
-      try { last = addDormantSessionTab(profile, ambiguous ? { ...candidate, withholdAutoStart: true } : candidate, activate) }
-      catch (error) { await writeAppLog(`Failed to restore tab for ${workspaceLabel(profile)}: ${String(error)}`); continue }
-      if (ambiguous) {
-        ambiguousUnboundTabIds.add(last)
-      } else {
-        nonAmbiguousLast = last
-        if (candidate.active) nonAmbiguousShown = last
-      }
-      if (candidate.active) {
-        shown = last
-        restoredSelections.set(candidate, last)
-      }
-      const remaining = (unrestoredProfileTabs.get(profile.id) ?? []).filter(saved => saved !== candidate)
-      if (remaining.length) unrestoredProfileTabs.set(profile.id, remaining)
-      else unrestoredProfileTabs.delete(profile.id)
-    }
-    const target = nonAmbiguousShown ?? nonAmbiguousLast ?? shown ?? last
-    if (!activate && shown) {
-      const remembered = lastFocusedWorkspaceTab.get(profile.id)
-      if (!tabsState.tabs.some(tab => tab.workspaceProfileId === profile.id && tab.id === remembered && !tab.tempReviewer && !tab.reviewer && !tab.remote)) {
-        lastFocusedWorkspaceTab.set(profile.id, shown)
-      }
-    }
-    publishRestoredTabs(profile, activate ? target : null)
-    // A restore that showed its tab starts it, with its side chat on screen, and is over once they have started. One
-    // that only listed its tabs starts nothing. Ambiguous pre-beforePaste tabs stay dormant until the person resumes them.
-    // Restoring a WSL tab must never launch a distro, even one that was running at the last host probe.
-    if (!activate || !target || profile.wsl) return
-    const visible = visibleSessionTabs(tabsState)
-    await Promise.all([visible.main?.id, visible.side?.id].flatMap(id => id && !ambiguousUnboundTabIds.has(id) ? [startDormantTab(id)] : []))
-  })()
-  pendingProfileRestores.set(profile.id, operation)
-  try {
-    await operation
-  } finally {
-    if (pendingProfileRestores.get(profile.id) === operation) pendingProfileRestores.delete(profile.id)
-  }
-}
-
-async function restoreSavedWorkspaceTabs(): Promise<void> {
-  const activeProfile = activeWorkspaceProfile(desktopConfig)
-  if (!activeProfile) return
-  // Reviewer sessions may have been identified since startup, before a CLI retry.
-  // Remove them before deciding which workspace has a session to show.
-  if (sanitizeLegacyReviewerTabsInConfig()) {
-    void persistConfig().catch((error) => void writeAppLog(`Failed to save session tabs: ${String(error)}`))
-  }
-  const savedProfiles = desktopConfig.profiles.filter(profile => profile.tabs.length > 0)
-  // Older empty workspaces fall back to a saved session when there is one.
-  const shownProfile = activeProfile.manualSessionStart || activeProfile.tabs.length > 0
-    ? activeProfile : savedProfiles[0] ?? activeProfile
-  await restoreTabsForProfile(shownProfile, true, false)
-  for (const profile of savedProfiles) {
-    if (profile !== shownProfile) await restoreTabsForProfile(profile, false)
-  }
-  syncWorkspaceState()
-  syncTabState()
-  persistProfileTabs()
-  broadcastState()
-  refreshMenus()
-  await restoreMeetings().catch((error) => writeAppLog(`Could not restore meetings: ${String(error)}`))
-}
-
 /**
  * Meetings that were open when the app closed go on: each saved session is found among the restored tabs by its Copilot
  * session id, and the tabs taking part are started, since a meeting cannot wait for each of them to be resumed.
  */
-async function restoreMeetings(): Promise<void> {
+export async function restoreMeetings(): Promise<void> {
   await restoreGuestSeats()
   try {
     let entries
@@ -13899,59 +11548,7 @@ async function restoreMeetings(): Promise<void> {
   }
 }
 
-export function observe(operation: Promise<unknown>, context: string): void {
-  void operation.catch((error) => writeAppLog(`${context}: ${String(error)}`))
-}
-
-async function selectWorkspace(): Promise<DesktopState> {
-  if (!mainWindow) return snapshot()
-  const selection = await dialog.showOpenDialog(mainWindow, {
-    title: 'Choose a Copilot workspace',
-    properties: ['openDirectory', 'createDirectory'],
-    defaultPath: activeWorkspaceProfile(desktopConfig)?.path ?? app.getPath('home'),
-  })
-  const workspace = selection.filePaths[0]
-  if (selection.canceled || !workspace) return snapshot()
-  if (process.platform === 'win32' && isWslShare(workspace)) {
-    await dialog.showMessageBox(mainWindow, {
-      type: 'info', title: 'Open a WSL workspace', message: 'Choose Add workspace → WSL to open this Linux folder.',
-      detail: 'Select its distribution and browse to the folder so sessions, terminals and Git run inside Linux.',
-    })
-    return snapshot()
-  }
-  let profile: WorkspaceProfile
-  try {
-    profile = activateWorkspace(workspace, { manualSessionStart: true })
-  } catch (error) {
-    await dialog.showMessageBox(mainWindow, {
-      type: 'warning',
-      title: 'Workspace limit reached',
-      message: error instanceof Error ? error.message : String(error),
-    })
-    return snapshot()
-  }
-  return activateProfile(profile.id, { allowFreshSession: false })
-}
-
-/** Adds a workspace for work with no project: the desktop makes its folder, so the person only gives it a name. */
-async function createGeneralWorkspace(name: string): Promise<DesktopState> {
-  const folder = await createGeneralWorkspaceFolder(join(app.getPath('documents'), GENERAL_WORKSPACES_FOLDER), name)
-  let profile: WorkspaceProfile
-  try {
-    profile = activateWorkspace(folder, { general: true, manualSessionStart: true })
-  } catch (error) {
-    await rmdir(folder).catch(() => {})
-    throw error
-  }
-  return activateProfile(profile.id, { allowFreshSession: false })
-}
-
-function workspaceTabToShow(profileId: string): DesktopSessionTab | undefined {
-  const tabs = tabsState.tabs.filter((tab) => tab.workspaceProfileId === profileId && !tab.tempReviewer)
-  return tabs.find((tab) => tab.id === lastFocusedWorkspaceTab.get(profileId)) ?? tabs[0]
-}
-
-async function activateProfile(profileId: string, { allowFreshSession = true } = {}): Promise<DesktopState> {
+export async function activateProfile(profileId: string, { allowFreshSession = true } = {}): Promise<DesktopState> {
   const profile = desktopConfig.profiles.find((candidate) => candidate.id === profileId)
   if (!profile) throw new Error('The selected workspace profile no longer exists')
   desktopConfig.activeProfileId = profile.id
@@ -14046,104 +11643,6 @@ async function removeWorkspace(profileId: string): Promise<void> {
   await (gitDiffNotesService ? gitDiffNotesService.removeWorkspace(profileId) : removeWorkspaceGitDiffNotes(app.getPath('userData'), profileId))
   broadcastState()
   refreshMenus()
-}
-
-type SavedWorkspaceReviewers = { [K in 'reviewerOverride' | 'reviewerEntries' | 'inactiveReviewerEntries']: WorkspaceProfile[K] | undefined }
-
-async function updateWorkspaceProfile(
-  profileId: string,
-  name: string,
-  permissionPreset: PermissionPreset,
-  defaultResumeMode: ResumeMode,
-  launch: SessionLaunchConfig,
-  otherCli: unknown,
-  reviewerEntries?: unknown,
-  reviewerOverride?: unknown,
-  changes?: unknown,
-  useDesktopDefaults?: unknown,
-  prVerificationMode?: unknown,
-): Promise<void> {
-  const profile = desktopConfig.profiles.find((candidate) => candidate.id === profileId)
-  if (!profile) throw new Error('The selected workspace profile no longer exists')
-  const normalizedName = name.trim()
-  if (!normalizedName || normalizedName.length > 100) throw new Error('Workspace name must contain 1–100 characters')
-  if (!isPermissionPreset(permissionPreset)) throw new Error('Invalid permission preset')
-  if (!isResumeMode(defaultResumeMode)) throw new Error('Invalid resume mode')
-  // With the switch, the list is the workspace's own (0 or more rows, or omitted to keep the saved one). Without it, as
-  // before: a list of 1 or more turns the override on, and null turns it off and clears the workspace's own list.
-  if (reviewerOverride !== undefined && typeof reviewerOverride !== 'boolean') throw new Error('Invalid workspace reviewers')
-  if (typeof reviewerOverride === 'boolean' && reviewerEntries === null) throw new Error('Invalid workspace reviewers')
-  // Check the submitted settings before changing anything, so a malformed value fails the save instead of being dropped.
-  if (changes !== undefined) assertWorkspaceChanges(changes, true)
-  if (useDesktopDefaults !== undefined && typeof useDesktopDefaults !== 'boolean') throw new Error('Invalid launch mode')
-  if (prVerificationMode !== undefined && (profile.general || (prVerificationMode !== null && !isPrVerificationMode(prVerificationMode)))) {
-    throw new Error('Invalid PR verification mode')
-  }
-  // Accept pre-inheritance callers, pinning only the values they actually changed.
-  const edits: WorkspaceChanges = changes ?? {}
-  if (changes === undefined) {
-    const submitted = { permissionPreset, defaultResumeMode, launch: normalizeSessionLaunchConfig(launch), otherCli: validateOtherCliConfig(otherCli, profile.otherCli) }
-    for (const field of changedWorkspaceFields(profile, submitted)) edits[field] = { value: workspaceValue(submitted, field) }
-  }
-  const submittedReviewers = reviewerEntries == null ? undefined
-    : reviewerOverride === undefined ? validateReviewerEntries(reviewerEntries) : validateWorkspaceReviewerEntries(reviewerEntries)
-  // Read when this save's turn comes, so a field it leaves out keeps what earlier saves wrote.
-  const nextReviewers = (): { override: boolean; own: ReviewerEntry[] | undefined } | 'clear' | null => {
-    if (reviewerOverride === undefined) return reviewerEntries === undefined ? null : reviewerEntries === null ? 'clear' : { override: true, own: submittedReviewers }
-    return { override: reviewerOverride as boolean, own: reviewerEntries === undefined ? workspaceOwnReviewers(profile) : submittedReviewers }
-  }
-  const usedReviewers = () => reviewersCheckedOnSave(profile, nextReviewers(), desktopConfig.reviewerEntries)
-  const draft = () => {
-    const defaults = desktopConfig.workspaceDefaults
-    const settings = workspaceDraft(defaults, profile, edits, useDesktopDefaults)
-    // Preserve already saved future CLI selectors on restore, without trusting new values from the renderer.
-    const savedSelectors = workspaceDraft(defaults, profile, {}, useDesktopDefaults)
-    const checks = launchChecks(profile, settings, usedReviewers(), savedSelectors)
-    if (useDesktopDefaults !== undefined && useDesktopDefaults !== usesDesktopDefaults(profile)) {
-      // Defaults may have changed while this switch waited for a catalog or an earlier write.
-      const shown = normalizeWorkspaceDefaults({ permissionPreset, defaultResumeMode, launch, otherCli })
-      if (changedWorkspaceFields(settings, shown).length) throw new Error('Launch settings changed. Review the workspace settings again before saving.')
-    }
-    return { settings, checks }
-  }
-  const requiredClis = () => draft().checks.required
-  let before: { profile: WorkspaceProfile; reviewers: SavedWorkspaceReviewers } | null = null
-  const restoreReviewers = (saved: Partial<SavedWorkspaceReviewers>): void => {
-    for (const key of ['reviewerOverride', 'reviewerEntries', 'inactiveReviewerEntries'] as const) {
-      if (saved[key] === undefined) delete profile[key]
-      else (profile as unknown as Record<string, unknown>)[key] = saved[key]
-    }
-  }
-  await persistReviewerSettings(requiredClis, (catalogs) => {
-    assertWorkspaceListed(profile)
-    const { settings, checks } = draft()
-    checks.validate(catalogs)
-    const next = nextReviewers()
-    before = {
-      profile: { ...profile },
-      reviewers: { reviewerOverride: profile.reviewerOverride, reviewerEntries: profile.reviewerEntries, inactiveReviewerEntries: profile.inactiveReviewerEntries },
-    }
-    profile.name = normalizedName
-    replaceLaunchSettings(profile, settings)
-    if (next === 'clear') restoreReviewers({})
-    else if (next) setWorkspaceReviewers(profile, next.override, next.own)
-    if (prVerificationMode === null) delete profile.prVerificationMode
-    else if (prVerificationMode !== undefined) profile.prVerificationMode = prVerificationMode
-    syncWorkspaceState()
-  }, () => {
-    // The settings were not saved: they must neither stay in effect nor be written by the next save.
-    const saved = before
-    if (!saved) return
-    profile.name = saved.profile.name
-    replaceLaunchSettings(profile, saved.profile)
-    restoreReviewers(saved.reviewers)
-    if (saved.profile.prVerificationMode === undefined) delete profile.prVerificationMode
-    else profile.prVerificationMode = saved.profile.prVerificationMode
-    syncWorkspaceState()
-    // A window sent state while the write was pending holds the unsaved profile until told again.
-    broadcastState()
-  })
-  broadcastState()
 }
 
 async function retryResolution(restoreAllWorkspaces = false): Promise<DesktopState> {
@@ -14264,15 +11763,6 @@ async function recheckCopilotCapabilities(): Promise<void> {
   }
 }
 
-/**
- * Records this version in the settings, and saves a migrated file. This is bookkeeping: if the settings cannot be saved
- * now (a full disk, a file another program holds), the app still starts with the settings it read, and the next save
- * writes them. Without the catch, that failure ended the whole startup with "failed to start".
- */
-function sameSnapshotBytes(left: Buffer | null, right: Buffer | null): boolean {
-  return left === null ? right === null : right !== null && left.equals(right)
-}
-
 async function saveSettingsAtStartup(migrated: boolean): Promise<boolean> {
   if (!recordDesktopVersion(desktopConfig, app.getVersion()) && !migrated) return !configWritesBlocked
   if (configWritesBlocked) return false
@@ -14374,12 +11864,11 @@ async function loadDesktopConfigWithRecovery(
   return { migrated: snapshot.migrations.length > 0, recovery }
 }
 
-const COPILOT_MAINTENANCE_BLOCKS_SESSIONS = 'Copilot CLI is being installed or updated. Start the session when that has finished.'
 /**
  * True only while the install or update command itself runs. The maintenance operation goes on after it, to find the new
  * program and open the selected workspace's sessions again, and those starts must be let through.
  */
-let copilotBeingReplaced = false
+export let copilotBeingReplaced = false
 
 async function maintainCopilotCli(operation: 'install' | 'update'): Promise<void> {
   if (shuttingDown()) throw new Error('Desktop is closing.')
@@ -14431,19 +11920,6 @@ async function maintainCopilotCli(operation: 'install' | 'update'): Promise<void
   }
 }
 
-function resolvedCopilot(): CopilotResolution {
-  const resolution = state.resolution
-  if (!resolution || resolution.version === null) throw new Error('Install Copilot CLI before managing Copilot resources')
-  return resolution
-}
-
-function resourceCopilotEnvironment(): NodeJS.ProcessEnv {
-  // Resource discovery and installation must not inherit provider or GitHub
-  // credentials. Private authenticated installs remain available directly in
-  // Copilot CLI, where the user can make that trust decision explicitly.
-  return withoutSensitiveEnvironment(process.env)
-}
-
 async function refreshCopilotResources(environment?: NodeJS.ProcessEnv): Promise<void> {
   if (activeWorkspaceProfile(desktopConfig)?.wsl) throw new Error('Use Copilot extensions in the active WSL workspace.')
   if (!copilotCapabilities.plugins) throw new Error('This Copilot CLI version does not expose plugin management; update it first')
@@ -14489,183 +11965,6 @@ async function runCopilotResourceMutation(args: string[]): Promise<void> {
     }
     void writeAppLog(`Copilot resource mutation succeeded but refresh failed: ${message}`).catch(() => {})
   }
-}
-
-function installApplicationMenu(): void {
-  const menuTabId = menuSessionId()
-  const mac = process.platform === 'darwin'
-  const settingsItem = { label: mac ? 'Settings…' : 'Desktop Settings…', accelerator: 'CmdOrCtrl+,',
-    click: (_item: unknown, _window: unknown, event?: { triggeredByAccelerator?: boolean }) => {
-      if (!forwardSettingsShortcut(event?.triggeredByAccelerator)) observe(showSettingsWindow(), 'Could not open Settings')
-    } }
-  const quitItem = { label: mac ? 'Quit Copilot CLI Desktop' : 'Quit', accelerator: 'CmdOrCtrl+Q', click: () => void requestExplicitQuit() }
-  const menu = Menu.buildFromTemplate([
-    // macOS puts About, Settings and Quit in the application menu, and its copy and paste keys work only through an Edit menu.
-    ...(mac ? [{
-      label: app.name,
-      submenu: [
-        { role: 'about' as const },
-        { type: 'separator' as const },
-        settingsItem,
-        { type: 'separator' as const },
-        { role: 'hide' as const },
-        { role: 'hideOthers' as const },
-        { role: 'unhide' as const },
-        { type: 'separator' as const },
-        quitItem,
-      ],
-    }, { role: 'editMenu' as const }] : []),
-    {
-      label: 'File',
-      submenu: [
-        { label: 'Open Workspace…', accelerator: 'CmdOrCtrl+O', click: () => observe(selectWorkspace(), 'Could not open workspace') },
-        {
-          label: 'New Session Tab',
-          accelerator: 'CmdOrCtrl+T',
-          enabled: !installInProgress && desktopConfig.activeProfileId !== null && regularTabCount(tabsState) < desktopConfig.maxSessionTabs,
-          click: (_item: unknown, _window: unknown, event?: { triggeredByAccelerator?: boolean }) => { if (!forwardTabShortcut('t', event?.triggeredByAccelerator)) requestNewSession(false) },
-        },
-        {
-          label: 'Host a Meeting from an Outside Agent…',
-          click: () => observe(inviteHostFromMenu(), 'Could not make a host invitation'),
-        },
-        {
-          label: 'Close Session Tab',
-          accelerator: 'CmdOrCtrl+W',
-          enabled: menuTabId !== null,
-          click: (_item: unknown, _window: unknown, event?: { triggeredByAccelerator?: boolean }) => {
-            if (forwardTabShortcut('w', event?.triggeredByAccelerator)) return
-            const focused = BrowserWindow.getFocusedWindow()
-            const poppedOut = focused ? sessionWindowId(focused.webContents) : undefined
-            if (poppedOut) {
-              const peek = focusedDocumentReviewer(poppedOut)
-              if (peek) updateWindowPeek(poppedOut, peek, 'hide')
-              else dockSessionTab(poppedOut)
-              return
-            }
-            if (activeFocusedPeekTabId()) {
-              if (mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('desktop:hide-peek-request')
-              }
-              return
-            }
-            const closeTarget = activeWorkspaceRegularTabId()
-            if (closeTarget) observe(closeByUser(closeTarget), 'Could not close session tab')
-          },
-        },
-        {
-          label: 'Resume Session…',
-          enabled: !activeWorkspaceProfile(desktopConfig)?.wsl && !installInProgress && desktopConfig.activeProfileId !== null && regularTabCount(tabsState) < desktopConfig.maxSessionTabs,
-          click: () => observe(createSessionTab(undefined, 'picker'), 'Could not open session picker'),
-        },
-        {
-          label: 'New Session with Attachments…',
-          enabled: !installInProgress && desktopConfig.activeProfileId !== null && regularTabCount(tabsState) < desktopConfig.maxSessionTabs,
-          click: () => requestNewSession(true),
-        },
-        {
-          label: 'Restart Active Session',
-          accelerator: 'CmdOrCtrl+Shift+R',
-          enabled: !shuttingDown() && tabIsRestartable(menuTabId),
-          click: () => menuTabId && observe(restartFromWindow(menuTabId), 'Could not restart session tab'),
-        },
-        {
-          label: 'Reopen Last Closed Session',
-          // A native accelerator would also fire inside a browser or a tool terminal.
-          enabled: !shuttingDown(),
-          click: () => requestReopenInMain(),
-        },
-        {
-          label: 'Session History…',
-          accelerator: 'CmdOrCtrl+Shift+H',
-          enabled: !installInProgress,
-          click: () => requestSessionHistory(),
-        },
-        {
-          label: 'Unload Active Session',
-          enabled: !shuttingDown() && tabsState.tabs.some(tab => tab.id === menuTabId && !tab.remote && !tab.tempReviewer && !tab.reviewer && tab.status !== 'dormant'),
-          // A refusal the person can act on (a Git write in the session's Git window) is shown, not only logged.
-          click: () => menuTabId && observe(unloadSessionTab(menuTabId).catch((error: unknown) => {
-            if (error instanceof Error && error.message === GIT_BUSY_MESSAGE) operationNotice(GIT_BUSY_MESSAGE)
-            throw error
-          }), 'Could not unload session tab'),
-        },
-        ...(mac ? [] : [settingsItem, { type: 'separator' as const }, quitItem]),
-      ],
-    },
-    {
-      label: 'View',
-      submenu: [
-        {
-          label: 'Group Sessions',
-          submenu: [
-            { label: 'By Workspace', type: 'radio', checked: sidebarView.group === 'workspace', click: () => requestSidebarView({ group: 'workspace' }) },
-            { label: 'In One List', type: 'radio', checked: sidebarView.group === 'list', click: () => requestSidebarView({ group: 'list' }) },
-          ],
-        },
-        {
-          label: 'Order Sessions',
-          submenu: [
-            { label: 'Manually', type: 'radio', checked: sidebarView.order === 'manual', click: () => requestSidebarView({ order: 'manual' }) },
-            { label: 'By Last Updated', type: 'radio', checked: sidebarView.order === 'last-updated', click: () => requestSidebarView({ order: 'last-updated' }) },
-          ],
-        },
-        { type: 'separator' },
-        ...(!app.isPackaged ? [
-          { role: 'reload' as const },
-          { role: 'toggleDevTools' as const },
-          { type: 'separator' as const },
-        ] : []),
-        { role: 'resetZoom' },
-        { role: 'zoomIn' },
-        { role: 'zoomOut' },
-      ],
-    },
-    {
-      label: 'Help',
-      submenu: [
-        {
-          label: 'Show Active Session Log',
-          enabled: menuTabId !== null,
-          click: () => menuTabId && observe(showSessionLog(menuTabId), 'Could not show session log'),
-        },
-        { label: 'Show Application Log', click: () => observe(showApplicationLog(), 'Could not show application log') },
-        { label: 'Copy Diagnostics', click: copyDiagnosticsToClipboard },
-        { type: 'separator' },
-        { label: 'Open Releases', click: () => observe(shell.openExternal(RELEASES_URL), 'Could not open releases') },
-        ...(mac ? [] : [{ role: 'about' as const }]),
-      ],
-    },
-    ...(mac ? [{ role: 'windowMenu' as const }] : []),
-  ])
-  Menu.setApplicationMenu(menu)
-  // On Windows/Linux this setter installs the menu on every existing window.
-  // Remove it again from pop-outs, including its main-window accelerators.
-  for (const window of sessionWindows.values()) if (!window.isDestroyed()) window.setMenu(null)
-  for (const { window } of toolWindows.list()) window.setMenu(null)
-}
-
-function revealOnStartup(window: BrowserWindow, platform = process.platform, show?: () => void): void {
-  // A hidden Linux window can finish loading without painting its first frame.
-  // An explicit show (e.g. from the tray) also satisfies the startup request.
-  const contents = window.webContents
-  function cancel() {
-    window.off('ready-to-show', reveal)
-    contents.off('did-finish-load', reveal)
-    window.off('show', cancel)
-    window.off('closed', cancel)
-  }
-  function reveal() {
-    cancel()
-    if (window.isDestroyed() || contents.isDestroyed()) return
-    if (show) show()
-    else if (platform === 'linux') focusSessionWindow(window)
-    else window.show()
-  }
-  window.once('ready-to-show', reveal)
-  if (platform === 'linux') contents.once('did-finish-load', reveal)
-  window.once('show', cancel)
-  window.once('closed', cancel)
 }
 
 function createWindow(
@@ -14768,49 +12067,7 @@ function createWindow(
   return window
 }
 
-/**
- * The sessions live in this process, so when the main window's page process dies they are still running behind a dead
- * window. Load the page again, which reads everything back, but only a few times: a page that dies on every load asks
- * first. A window that only stopped responding is left alone, since it usually recovers and a reload would lose typing.
- */
-function recoverMainWindowPage(window: BrowserWindow): void {
-  let reloads = new ReloadBudget()
-  const sender = window.webContents
-  const reload = (): void => observe(window.loadFile(rendererPath('index.html')), 'Could not reload application window')
-  sender.on('render-process-gone', (_event, details) => {
-    resetSessionTransfers()
-    cancelCloseSummaryForSender(sender)
-    const exit = describeProcessExit(details)
-    if (window.isDestroyed() || shuttingDown() || details?.reason === 'clean-exit') {
-      void writeAppLog(`Main window page process ended: ${exit}`)
-      return
-    }
-    if (reloads.take()) {
-      void writeAppLog(`Main window page process ended (${exit}); loading the page again`)
-      reload()
-      return
-    }
-    void writeAppLog(`Main window page process ended (${exit}); it keeps ending, so asking before another reload`)
-    observe(dialog.showMessageBox(window, {
-      type: 'error',
-      buttons: ['Reload', 'Not Now'],
-      defaultId: 0,
-      cancelId: 1,
-      noLink: true,
-      message: 'This window keeps stopping',
-      detail: 'Your sessions are still running. Reload to show them again. Help > Show Application Log has the details.',
-    }).then(({ response }) => {
-      if (response !== 0 || window.isDestroyed() || shuttingDown()) return
-      reloads = new ReloadBudget()
-      reloads.take()
-      reload()
-    }), 'Could not ask about reloading the window')
-  })
-  window.on('unresponsive', () => { void writeAppLog('Main window stopped responding') })
-  window.on('responsive', () => { void writeAppLog('Main window is responding again') })
-}
-
-async function showSettingsWindow(platform = process.platform): Promise<void> {
+export async function showSettingsWindow(platform = process.platform): Promise<void> {
   if (settingsWindow && !settingsWindow.isDestroyed()) {
     if (platform === 'linux') focusSessionWindow(settingsWindow)
     else {
@@ -14861,147 +12118,7 @@ async function showSettingsWindow(platform = process.platform): Promise<void> {
   }
 }
 
-interface DesktopSettingsSnapshot extends DesktopPreferences {
-  workspaceDefaults: WorkspaceDefaults
-  workspaceRevision: string
-  settingsWarning?: string
-  settingsReadOnly: boolean
-  tieredReview: TieredReviewSettings
-  launchAtLogin: boolean
-  launchAtLoginAvailable: boolean
-  globalShortcutRegistered: boolean
-  globalShortcutAccelerator: string
-  credentials: Awaited<ReturnType<SecureCredentialStore['status']>> | null
-  update: DesktopUpdateState
-  profiles: WorkspaceProfile[]
-  activeProfileId: string | null
-  rollbackVersion: string | null
-  access: Awaited<ReturnType<typeof readAccessStatus>>
-  provider: CopilotProviderConfig
-  copilotModelCatalogRevision: number
-  cliVersion: string | null
-  cliCapabilities: CopilotCapabilities
-  cliMaintenance: CopilotMaintenanceState
-  cliAutoUpdate: CopilotAutoUpdateState
-  codexUpdate: CodexUpdateState
-  prReviewerTimeoutOverrideMs: number | null
-  nativeCliUpdatesBlocked: ReturnType<typeof nativeCliUpdatesDisabledByEnvironment>
-  resources: CopilotResourcesState
-}
-
-function copilotUserSettingsPath(): string {
-  const configDirectory = process.env.COPILOT_HOME || join(app.getPath('home'), '.copilot')
-  return join(configDirectory, 'settings.json')
-}
-
-function settingsPreferences(): DesktopPreferences {
-  return {
-    closeBehavior: desktopConfig.closeBehavior,
-    trayEnabled: desktopConfig.trayEnabled,
-    notifications: desktopConfig.notifications,
-    automaticUpdateChecks: desktopConfig.automaticUpdateChecks,
-    allowClaudeAutoUpdate: desktopConfig.allowClaudeAutoUpdate,
-    allowAntigravityAutoUpdate: desktopConfig.allowAntigravityAutoUpdate,
-    autoUpdateCodex: desktopConfig.autoUpdateCodex,
-    globalShortcutEnabled: desktopConfig.globalShortcutEnabled,
-    reopenShortcut: desktopConfig.reopenShortcut,
-    browserProfile: desktopConfig.browserProfile,
-    browserOverrides: desktopConfig.browserOverrides,
-    worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
-    worktreeCleanup: desktopConfig.worktreeCleanup,
-    meetingMaxRounds: desktopConfig.meetingMaxRounds,
-    meetingRoundTimeoutMinutes: desktopConfig.meetingRoundTimeoutMinutes,
-    meetingDiscussion: desktopConfig.meetingDiscussion,
-    multipleDocuments: desktopConfig.multipleDocuments,
-    maxSessionTabs: desktopConfig.maxSessionTabs,
-    desktopControl: desktopConfig.desktopControl,
-    openFilesOutsideWorkspace: desktopConfig.openFilesOutsideWorkspace,
-    turnCheckpoints: desktopConfig.turnCheckpoints,
-    reviewerEntries: desktopConfig.reviewerEntries.map((entry) => ({ ...entry })),
-    reviewerAllowAll: desktopConfig.reviewerAllowAll,
-    prReviewRoundLimit: desktopConfig.prReviewRoundLimit,
-    prVerificationMode: desktopConfig.prVerificationMode,
-    prReviewMaxRounds: desktopConfig.prReviewMaxRounds,
-    prReviewerTimeoutMinutes: desktopConfig.prReviewerTimeoutMinutes,
-    minorFindingDeferral: desktopConfig.minorFindingDeferral,
-    minorFindingDeferralRounds: desktopConfig.minorFindingDeferralRounds,
-    showCliUsage: desktopConfig.showCliUsage,
-  }
-}
-
-function broadcastSettingsPreferences(): void {
-  const window = settingsWindow
-  if (!window || window.isDestroyed() || window.webContents.getURL() !== settingsUrl()) return
-  window.webContents.send('desktop-settings:preferences-changed', settingsPreferences())
-}
-
-async function settingsSnapshot(): Promise<DesktopSettingsSnapshot> {
-  const activeProfile = activeWorkspaceProfile(desktopConfig)
-  const [credentials, access, cliAutoUpdate] = await Promise.all([
-    credentialStore ? credentialStore.status() : Promise.resolve(null),
-    readAccessStatus(activeProfile?.permissionPreset ?? desktopConfig.workspaceDefaults.permissionPreset, copilotCapabilities),
-    readCopilotAutoUpdate(copilotUserSettingsPath()),
-  ])
-  return {
-    ...settingsPreferences(),
-    workspaceDefaults: structuredClone(desktopConfig.workspaceDefaults),
-    workspaceRevision: workspaceRevision(desktopConfig),
-    settingsReadOnly: configWritesBlocked,
-    ...(settingsWarning ? { settingsWarning } : {}),
-    tieredReview: desktopConfig.tieredReview,
-    launchAtLogin: launchAtLoginEnabled(),
-    launchAtLoginAvailable: launchAtLoginAvailable(),
-    globalShortcutRegistered: globalShortcut.isRegistered(GLOBAL_TOGGLE_SHORTCUT),
-    globalShortcutAccelerator: GLOBAL_TOGGLE_SHORTCUT_LABEL,
-    credentials,
-    profiles: desktopConfig.profiles.map((profile) => ({ ...profile })),
-    activeProfileId: desktopConfig.activeProfileId,
-    rollbackVersion: desktopConfig.rollbackVersion,
-    access,
-    provider: { ...desktopConfig.provider },
-    copilotModelCatalogRevision,
-    cliVersion: state.resolution?.version ?? null,
-    cliCapabilities: { ...copilotCapabilities },
-    cliMaintenance: { ...copilotMaintenance },
-    cliAutoUpdate,
-    codexUpdate: codexUpdateState,
-    prReviewerTimeoutOverrideMs: reviewerTimeoutOverrideMs(),
-    nativeCliUpdatesBlocked: nativeCliUpdatesDisabledByEnvironment(process.env),
-    resources: { ...copilotResources },
-    update: updateController?.snapshot ?? {
-      status: 'unavailable',
-      currentVersion: app.getVersion(),
-      availableVersion: null,
-      downloadPercent: null,
-      message: 'Update service is not initialized.',
-      deb: false,
-      canCheck: false,
-      canDownload: false,
-      canInstall: false,
-    },
-  }
-}
-
-function broadcastUpdateState(update: DesktopUpdateState): void {
-  const window = settingsWindow
-  if (window && !window.isDestroyed() && isLauncherShellUrl(window.webContents.getURL(), settingsUrl())) {
-    window.webContents.send('desktop-settings:update-state-changed', update)
-  }
-}
-
-function broadcastCopilotSettingsState(): void {
-  const window = settingsWindow
-  if (window && !window.isDestroyed() && isLauncherShellUrl(window.webContents.getURL(), settingsUrl())) {
-    window.webContents.send('desktop-settings:copilot-state-changed', {
-      cliVersion: state.resolution?.version ?? null,
-      cliCapabilities: { ...copilotCapabilities },
-      cliMaintenance: { ...copilotMaintenance },
-      copilotModelCatalogRevision,
-    })
-  }
-}
-
-function scheduleAutomaticUpdateCheck(delayMs = 15_000): void {
+export function scheduleAutomaticUpdateCheck(delayMs = 15_000): void {
   if (updateCheckTimer) clearTimeout(updateCheckTimer)
   updateCheckTimer = null
   if (!desktopConfig.automaticUpdateChecks || !updateController) return
@@ -15102,7 +12219,7 @@ async function stopAllSessions(): Promise<void> {
 // --- IPC: main window -------------------------------------------------
 // The renderer cannot name its document. Bind each request to the live window registry,
 // including when the launcher is showing a different project.
-function documentActor(sender: { id: number }) {
+export function documentActor(sender: { id: number }) {
   if (!multipleDocuments) return undefined
   for (const [id, window] of sessionWindows) {
     if (window.isDestroyed() || window.webContents !== sender) continue
@@ -15113,7 +12230,7 @@ function documentActor(sender: { id: number }) {
   return undefined
 }
 
-function panelActor(event: IpcMainInvokeEvent, profileId?: unknown) {
+export function panelActor(event: IpcMainInvokeEvent, profileId?: unknown) {
   if (event.sender === mainWindow?.webContents) return undefined
   const actor = documentActor(event.sender)
   if (!actor || (profileId !== undefined && profileId !== actor.profileId)) throw new Error('This panel belongs to another window')
@@ -15860,7 +12977,7 @@ ipcMain.handle('desktop:list-session-history', (event) => {
   assertTrustedIpcSender(event)
   return listSessionHistory()
 })
-function requestReopenInMain(): void {
+export function requestReopenInMain(): void {
   if (!mainWindow || mainWindow.isDestroyed() || shuttingDown()) return
   restoreMainWindow()
   mainWindow.webContents.send('desktop:reopen-session-request')
@@ -15877,7 +12994,7 @@ ipcMain.handle('desktop:list-desktop-sessions', (event, filter: unknown) => {
   if (event.sender !== mainWindow?.webContents) throw new Error('Sessions belong to the main window')
   return listDesktopSessions(filter)
 })
-function transferWindow(event: IpcMainInvokeEvent): BrowserWindow {
+export function transferWindow(event: IpcMainInvokeEvent): BrowserWindow {
   assertTrustedIpcSender(event)
   if (!mainWindow || event.sender !== mainWindow.webContents || shuttingDown()) throw new Error('Transfers require the main window.')
   return mainWindow
@@ -15938,7 +13055,7 @@ let transferGrants = new WeakMap<PtySession, {
   trust: TrustScreenTracker | null
 }>()
 
-function resetSessionTransfers(): void {
+export function resetSessionTransfers(): void {
   transferGrants = new WeakMap()
   agentSwitchReview = undefined
   latestSwitchRequest++
@@ -16275,7 +13392,7 @@ function answersRulePrompt(tab: DesktopSessionTab | undefined, session: PtySessi
 }
 
 /** Record manual input at the point it actually reaches the PTY, including buffered keys. */
-function notePromptInput(tabId: string, input: string, dialogShown = sessionDialogMayBeOpen(tabId), direct = false): void {
+export function notePromptInput(tabId: string, input: string, dialogShown = sessionDialogMayBeOpen(tabId), direct = false): void {
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
   const session = managedTabs.get(tabId)?.session
   if (!isPassiveTerminalInput(input)) automationCloses.input(tabId, () => direct && answersRulePrompt(tab, session, input))
@@ -16497,7 +13614,7 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
 
 /** Keys for another CLI's tab, for the skills picker's view of its prompt box and trust screen. Copilot's dialog hints mean
  * nothing there. */
-function noteOtherCliInput(tabId: string, data: string, wslApproval = false): void {
+export function noteOtherCliInput(tabId: string, data: string, wslApproval = false): void {
   const input = otherCliInput.get(tabId)
   if (!input || managedTabs.get(tabId)?.session !== input.session) return
   // The approval owns its whole response, including free-form feedback and editing keys.
@@ -17606,7 +14723,7 @@ ipcMain.handle('desktop:meeting-host-invite', async (event, folder: unknown, sho
 })
 
 /** The menu's way to a host invitation: ask whether to attach a project's changes, then copy the invitation. */
-async function inviteHostFromMenu(): Promise<void> {
+export async function inviteHostFromMenu(): Promise<void> {
   const window = BrowserWindow.getFocusedWindow() ?? undefined
   const options = {
     type: 'question' as const,
@@ -17666,293 +14783,6 @@ ipcMain.handle('desktop:git-resolve', (event, profileId: unknown, repoId: unknow
   return decision
 })
 
-let gitDiffNotesService: GitDiffNotesService | null = null
-const watchedGitNotesSenders = new Set<number>()
-
-function broadcastGitNotesChanged(payload: GitDiffNotesChangedEvent): void {
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('desktop:git-notes-changed', payload)
-  for (const [tabId, win] of sessionWindows) {
-    if (win.isDestroyed()) continue
-    const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
-    if (tab?.workspaceProfileId === payload.profileId) win.webContents.send('desktop:git-notes-changed', payload)
-  }
-  for (const entry of toolWindows.list()) {
-    if (entry.kind === 'git' && entry.profileId === payload.profileId && !entry.window.isDestroyed()) {
-      entry.window.webContents.send('desktop:git-notes-changed', payload)
-    }
-  }
-}
-
-function gitNotesRepo(profileId: string, senderId: number, repoId: string): { folder: string; name: string } | null {
-  const profile = desktopConfig.profiles.find(candidate => candidate.id === profileId)
-  if (profile?.wsl) {
-    const folder = wsl.repoFolder(profileId, repoId)
-    if (!folder) return null
-    const parts = folder.split('/').filter(Boolean)
-    return { folder, name: parts.at(-1) ?? profile.name }
-  }
-  const service = gitServiceInstance()
-  if (!service) return null
-  try {
-    const folder = service.repoFolder(senderId, profileId, repoId)
-    return { folder, name: basename(folder) || profile?.name || folder }
-  } catch {
-    return null
-  }
-}
-
-function gitDiffNotes(): GitDiffNotesService {
-  return gitDiffNotesService ??= new GitDiffNotesService({
-    userData: app.getPath('userData'),
-    resolveTab: (profileId, toolTabId, senderId) => projectTools().resolveGitTab(profileId, toolTabId, senderId),
-    canAccessSharedTab: (sessionId, profileId) => projectTools().canAccessSharedTab(sessionId, profileId),
-    readRepoStatus: async (profileId, senderId, repoId): Promise<GitRepoStatusView> => {
-      const remote = wsl.git(profileId, senderId, 'status', [profileId, repoId])
-      if (remote) return await remote as GitRepoStatusView
-      const service = gitServiceInstance()
-      if (!service) throw new Error('The Git panel is not available while the app is closing')
-      return service.getStatus(senderId, profileId, repoId)
-    },
-    readRepoDiff: async (profileId, senderId, repoId, entryId, staged, wholeFile): Promise<GitDiffView> => {
-      const remote = wsl.git(profileId, senderId, 'diff', [profileId, repoId, entryId, staged, wholeFile])
-      if (remote) return await remote as GitDiffView
-      const service = gitServiceInstance()
-      if (!service) throw new Error('The Git panel is not available while the app is closing')
-      return service.getDiff(senderId, profileId, repoId, entryId, staged, wholeFile)
-    },
-    resolveRepoFolder: async (profileId, senderId, repoId) => gitNotesRepo(profileId, senderId, repoId),
-    onChanged: broadcastGitNotesChanged,
-  })
-}
-
-function assertGitNotesSender(event: IpcMainInvokeEvent, profileId: unknown): string {
-  assertTrustedIpcSender(event)
-  if (typeof profileId !== 'string' || !/^[0-9a-f]{16}$/.test(profileId)) throw new Error('Invalid workspace')
-  const isMain = mainWindow !== null && !mainWindow.isDestroyed() && mainWindow.webContents.id === event.sender.id
-  const entry = toolWindows.forSender(event.sender)
-  const isGitWin = documentActor(event.sender)?.profileId === profileId || Boolean(entry && entry.kind === 'git' && entry.profileId === profileId)
-  if (!isMain && !isGitWin) throw new Error('The Git panel is only available in the main window')
-  const senderId = event.sender.id
-  if (!watchedGitNotesSenders.has(senderId)) {
-    watchedGitNotesSenders.add(senderId)
-    const release = () => { gitDiffNotesService?.releaseSender(senderId) }
-    event.sender.on('render-process-gone', release)
-    event.sender.on('did-navigate', release)
-    event.sender.on('destroyed', () => { release(); watchedGitNotesSenders.delete(senderId) })
-  }
-  return profileId
-}
-
-function validGitRepoId(repoId: unknown): string {
-  if (typeof repoId !== 'string' || !/^repo-[1-9]\d{0,8}$/.test(repoId)) throw new Error('Invalid repository')
-  return repoId
-}
-
-function validGitFilePath(path: unknown): string {
-  if (typeof path !== 'string' || !path || path.includes('\0') || path.length > 32_767) throw new Error('Invalid file path')
-  return path
-}
-
-export function hasActiveReservedTurn(tabId: string): boolean {
-  return automaticTurns.has(tabId) || meetingJournalTurns.has(tabId) || desktopSendTurns.has(tabId) || desktopSendsStarting.has(tabId)
-}
-
-async function sendWslGitNoteQuestion(
-  tabId: string,
-  profileId: string,
-  initialSession: PtySession,
-  initialRecipientId: string | null,
-  prompt: string,
-  hooks: {
-    isActiveOwner(): boolean
-    canPaste(): boolean
-    canEnter(): boolean
-    onSubmitted(): void
-    onAborted(): Promise<void>
-  },
-): Promise<WslNoteAskSubmitOutcome> {
-  const readTab = () => tabsState.tabs.find(t => t.id === tabId && t.workspaceProfileId === profileId)
-  const readDraft = () => promptDrafts.get(tabId)
-  let held: string[] | null = null
-  const holding = (): boolean => held !== null && heldInput.get(tabId) === held
-  const releaseHeld = (): void => {
-    if (!holding() || !held) return
-    const queued = held
-    held = null
-    heldInput.delete(tabId)
-    if (!sameSessionRecipient(tabId, initialSession, initialRecipientId)) return
-    const current = managedTabs.get(tabId)?.session
-    for (const data of queued) {
-      if (current) quoteTrust.get(current)?.noteInput(data)
-      notePromptInput(tabId, data)
-      current?.write(data)
-    }
-  }
-  const discardHeld = (): void => {
-    if (!holding()) return
-    held = null
-    cancelHeldInput(tabId, true)
-  }
-  const readReady = (): WslNoteAskAutoSendState => {
-    const tab = readTab()
-    const draft = readDraft()
-    return {
-      wsl: Boolean(tab?.wslDistro),
-      cli: tab?.cli,
-      sideChat: tab?.sideChat === true,
-      remote: tab?.remote === true,
-      detached: false,
-      reviewer: Boolean(tab?.reviewer),
-      tempReviewer: Boolean(tab?.tempReviewer),
-      activeOwner: hooks.isActiveOwner(),
-      tabStatus: tab?.status ?? null,
-      sessionStatus: initialSession.status,
-      acceptsInput: initialSession.acceptsInput,
-      bracketedPaste: initialSession.bracketedPaste,
-      hasRecipient: Boolean(initialRecipientId),
-      sameRecipient: sameSessionRecipient(tabId, initialSession, initialRecipientId),
-      idleCopilotPrompt: initialSession.idleCopilotPrompt,
-      trustBlocked: quoteTrust.get(initialSession)?.blocked() !== false,
-      draftEmpty: Boolean(draft?.empty),
-      draftQuiet: Boolean(draft?.quiet()),
-      beforeFirstEnter: Boolean(draft?.beforeFirstEnter),
-      panelMayBeOpen: Boolean(draft?.panelMayBeOpen),
-      approvalPending: Boolean(draft?.approvalPending),
-      awaitingConversation: Boolean(draft?.awaitingConversation),
-      dialogOpen: sessionDialogMayBeOpen(tabId),
-      inputTransitionPending: inputTransitionPending(tabId),
-      heldInput: heldInput.has(tabId),
-      reservedTurn: hasActiveReservedTurn(tabId),
-      bridgeReady: projectTools().hasGitNotesBridge(tabId),
-    }
-  }
-  const readEnterState = (): WslNoteAskEnterState => {
-    const tab = readTab()
-    return {
-      holding: holding(),
-      hasRecipient: Boolean(initialRecipientId),
-      sameRecipient: sameSessionRecipient(tabId, initialSession, initialRecipientId),
-      activeOwner: hooks.isActiveOwner(),
-      tabStatus: tab?.status ?? null,
-      sessionStatus: initialSession.status,
-      acceptsInput: initialSession.acceptsInput,
-      bracketedPaste: initialSession.bracketedPaste,
-      inputTransitionPending: inputTransitionPending(tabId),
-      trustBlocked: quoteTrust.get(initialSession)?.blocked() !== false,
-      dialogOpen: sessionDialogMayBeOpen(tabId),
-      screenActivity: initialSession.screenActivity,
-      idleCopilotPrompt: initialSession.idleCopilotPrompt,
-      canEnter: hooks.canEnter(),
-    }
-  }
-  return runWslNoteAskSubmit(prompt, {
-    readReady,
-    canPaste: hooks.canPaste,
-    invalidateIntent: () => wslReviewIntents.get(initialSession)?.invalidate(),
-    beginHold: () => {
-      held = []
-      heldInput.set(tabId, held)
-    },
-    holding,
-    scheduleStage: (action, delayMs) => {
-      if (held) scheduleHeldInput(held, action, delayMs)
-    },
-    writePaste: sequence => writePromptPaste(tabId, initialSession, sequence),
-    readEnterState,
-    onSubmitted: hooks.onSubmitted,
-    writeEnter: () => {
-      initialSession.write('\r')
-      quoteTrust.get(initialSession)?.noteInput('\r')
-      notePromptInput(tabId, '\r')
-      promptDrafts.get(tabId)?.commandOpensNoDialog()
-    },
-    releaseHeld,
-    writeCtrlC: () => {
-      initialSession.write('\x03')
-      promptDrafts.get(tabId)?.note('\x03')
-    },
-    discardHeld,
-    onAborted: hooks.onAborted,
-  })
-}
-
-/** Type the request into the session and press Enter once its prompt box is seen holding it, on this computer or in WSL. */
-async function submitGitNotesRequest(
-  tabId: string, session: PtySession, prompt: string, isActiveOwner: () => boolean, diff: () => 'same' | 'missing' | 'different',
-): Promise<Awaited<ReturnType<typeof runNotesRequestSubmit>>> {
-  const recipientId = tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId ?? null
-  // The other CLIs' prompt boxes and trust screens are followed apart from Copilot's.
-  const input = () => {
-    const other = otherCliInput.get(tabId)
-    return tabsState.tabs.find(tab => tab.id === tabId)?.cli
-      ? other?.session === session ? { draft: other.draft, trust: other.trust } : undefined
-      : { draft: promptDrafts.get(tabId), trust: quoteTrust.get(session) }
-  }
-  const read = (): NotesRequestState => {
-    const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
-    const draft = input()?.draft
-    return {
-      turnRunning: tab?.cli || tab?.wslDistro ? session.screenActivity === 'working' || session.screenActivity === 'approval-needed'
-        : session.activity !== 'idle' && session.activity !== null,
-      tabStatus: tab?.status ?? null,
-      sessionStatus: session.status,
-      acceptsInput: session.acceptsInput,
-      bracketedPaste: session.bracketedPaste,
-      activeOwner: isActiveOwner(),
-      sameRecipient: sameSessionRecipient(tabId, session, recipientId),
-      composer: session.composer,
-      trustBlocked: input()?.trust?.blocked() !== false,
-      draftEmpty: draft?.empty === true,
-      draftQuiet: draft?.quiet() === true,
-      beforeFirstEnter: draft?.beforeFirstEnter === true,
-      approvalPending: draft?.approvalPending === true,
-      awaitingConversation: draft?.awaitingConversation === true,
-      dialogOpen: !tab?.cli && sessionDialogMayBeOpen(tabId),
-      inputTransitionPending: inputTransitionPending(tabId),
-      heldInput: heldInput.has(tabId),
-      reservedTurn: hasActiveReservedTurn(tabId),
-      bridgeReady: projectTools().hasGitNotesBridge(tabId),
-    }
-  }
-  const type = (data: string): void => {
-    quoteTrust.get(session)?.noteInput(data)
-    notePromptInput(tabId, data)
-    noteOtherCliInput(tabId, data)
-    session.write(data)
-  }
-  const held: string[] = []
-  const holding = (): boolean => heldInput.get(tabId) === held
-  let turn: object | undefined
-  const outcome = await runNotesRequestSubmit(prompt, {
-    read,
-    diff,
-    beginHold: () => { heldInput.set(tabId, held) },
-    holding,
-    schedule: (action, delayMs) => scheduleHeldInput(held, action, delayMs),
-    writePaste: sequence => {
-      wslReviewIntents.get(session)?.invalidate()
-      noteTurn(turns => { turn = turns.preSend(tabId) })
-      writePromptPaste(tabId, session, sequence)
-    },
-    writeEnter: () => {
-      type('\r')
-      promptDrafts.get(tabId)?.commandOpensNoDialog()
-    },
-    releaseHeld: () => {
-      heldInput.delete(tabId)
-      for (const data of held) type(data)
-    },
-    discardHeld: () => {
-      // A hold that began after this one was cancelled is not ours to end.
-      if (holding()) cancelHeldInput(tabId)
-      return heldKeysText(held)
-    },
-  })
-  if (outcome.result !== 'sent') noteTurn(turns => turns.sendWithheld(tabId, turn))
-  return outcome
-}
-
-const gitNotesRequests = new Set<string>()
 
 ipcMain.handle('desktop:git-notes-request', async (event, report: unknown, tabId: unknown): Promise<GitNotesRequestOutcome> => {
   const asked = validGitDiffContext(event, report)
@@ -17988,21 +14818,6 @@ ipcMain.handle('desktop:git-notes-request', async (event, report: unknown, tabId
     return { result: outcome.result, typed: true }
   } finally { gitNotesRequests.delete(tabId) }
 })
-
-function validGitDiffContext(event: IpcMainInvokeEvent, report: unknown): GitDiffContextReport {
-  if (!report || typeof report !== 'object' || Array.isArray(report)) throw new Error('Invalid diff context')
-  const r = report as Record<string, unknown>
-  const profileId = assertGitNotesSender(event, r.profileId)
-  if (typeof r.toolTabId !== 'string' || !/^[a-f0-9-]{36}$/.test(r.toolTabId)) throw new Error('Invalid Git tab')
-  return {
-    profileId,
-    toolTabId: r.toolTabId,
-    repoId: validGitRepoId(r.repoId),
-    path: validGitFilePath(r.path),
-    staged: r.staged === true,
-    wholeFile: r.wholeFile === true,
-  }
-}
 
 /** Whether this window shows the session's terminal, as the active session of its workspace. */
 function ownsActiveSession(event: IpcMainInvokeEvent, tabId: string, profileId: string): boolean {
@@ -18317,19 +15132,6 @@ ipcMain.handle('desktop:open-external-url', async (event, url: unknown) => {
   assertTrustedIpcSender(event)
   await openWorkflowUrl(url)
 })
-async function pathExists(candidate: string, timeoutMs = 3_000): Promise<boolean> {
-  // Even local removable or offline storage can leave `access` pending. Fail
-  // closed on a timeout rather than leaving this IPC request open indefinitely.
-  let timer: NodeJS.Timeout | undefined
-  try {
-    return await Promise.race([
-      access(candidate).then(() => true, () => false),
-      new Promise<boolean>((resolveTimeout) => { timer = setTimeout(() => resolveTimeout(false), timeoutMs) }),
-    ])
-  } finally {
-    clearTimeout(timer)
-  }
-}
 ipcMain.handle('desktop:reveal-path', async (event, tabId: unknown, candidate: unknown): Promise<RevealPathResult> => {
   assertTrustedIpcSender(event)
   if (typeof tabId !== 'string' || typeof candidate !== 'string' || candidate.length === 0 || candidate.length > 4_096) {
@@ -18351,184 +15153,7 @@ ipcMain.handle('desktop:reveal-path', async (event, tabId: unknown, candidate: u
   return { ok: true }
 })
 
-// --- IPC: File tabs ----------------------------------------------------
-/** The folders a File tab may read from for a project: its own folder, and linked worktrees of its repository. `hints` are
- * folders that may be such worktrees (a session's folder, a Git panel repository); each is checked before it is used. */
-async function fileRoots(profile: WorkspaceProfile, hints: readonly (string | null | undefined)[]): Promise<string[]> {
-  if (profile.wsl) throw new Error('Open WSL files from the Linux workspace folder.')
-  const roots: string[] = []
-  for (const hint of hints) {
-    if (typeof hint !== 'string' || hint.length === 0 || hint.length > 4_096 || !isLocalFilesystemPath(hint) || !hostPath.isAbsolute(hint)) continue
-    const worktree = await resolveProjectWorktree(profile.path, hint).catch(() => null)
-    if (worktree && !roots.some(root => samePath(root, worktree.root))) roots.push(worktree.root)
-  }
-  // A worktree inside the project folder is its own root, so it is tried before the project.
-  return [...roots, profile.path]
-}
-/** Timer and embedded-image requests never start a worker or run WSL diagnostics. */
-function connectedFileClient(profileId: string, root: string): WslClient {
-  const client = wsl.existingSession(profileId, root)
-  if (!client) throw new Error('WSL is disconnected. Choose Reload to reconnect.')
-  return client
-}
 
-async function fileWorktreeClient(profileId: string, root: string, access: 'passive' | 'poll' | 'explicit'): Promise<WslClient> {
-  if (access === 'explicit') return wsl.forProfile(profileId)
-  if (access === 'poll') return connectedFileClient(profileId, root)
-  // A worktree PTY keeps its own worker alive even after the workspace connection has gone idle.
-  return wsl.existing(profileId) ?? wsl.existingSession(profileId, root) ?? wsl.passive(profileId)
-}
-
-async function trustedFile(profileId: unknown, toolTabId: unknown, access: 'host' | 'passive' | 'poll' | 'explicit' = 'host'): Promise<{ file: ToolFile; trusted: boolean; workspace?: boolean; guest?: WslLocation }> {
-  if (typeof profileId !== 'string' || typeof toolTabId !== 'string') throw new Error('Invalid file tab')
-  const profile = desktopConfig.profiles.find(item => item.id === profileId)
-  if (!profile) throw new Error('The workspace is unavailable')
-  const saved = projectTools().fileTab(profileId, toolTabId)
-  if (profile.wsl) {
-    // Host filesystem watches cannot use guest files. Do not even check a linked worktree.
-    if (access === 'host') return { file: saved, trusted: false }
-    // A guest root is never a trusted Windows path, including when outside file links are enabled.
-    if (normalizeRelativePath(saved.path) !== saved.path) throw new Error('This WSL file is unavailable.')
-    if (saved.root === wslKey(profile.wsl)) return { file: saved, trusted: false, guest: profile.wsl }
-    // Another folder of the distribution: a worktree a session of this workspace ran in. The saved root is only a claim,
-    // so Linux is asked now, as a project's worktree on this computer is looked up again before every read. A folder
-    // that is no longer one of the repository's worktrees has no guest, and reads as unavailable.
-    const folder = wslKeyRoot(profile.wsl, saved.root)
-    if (folder === null || !wslWorktreeChoice(folder, profile.wsl.root)) throw new Error('This WSL file is unavailable.')
-    const client = await fileWorktreeClient(profileId, folder, access)
-    if (!await confirmWslWorktree(profile, folder, undefined, client)) return { file: saved, trusted: false }
-    return { file: saved, trusted: false, guest: { ...profile.wsl, root: folder } }
-  }
-  // The saved root is only a claim. It is accepted when it is, on disk, the project folder or one of its worktrees, and
-  // the read then uses that approved folder, never the saved spelling: on a file system that tells names apart by case,
-  // a saved path can come to name another folder than the one it was saved for.
-  for (const root of await fileRoots(profile, [saved.root])) {
-    if (await isSameFolder(saved.root, root)) return { file: { ...saved, root }, trusted: true, workspace: true }
-  }
-  // A file opened from outside the workspace keeps its own folder as its root. It is read only while the setting that
-  // allowed it is still on: turning the setting off closes that door for tabs already open too.
-  if (desktopConfig.openFilesOutsideWorkspace && isLocalFilesystemPath(saved.root) && hostPath.isAbsolute(saved.root)) return { file: saved, trusted: true }
-  return { file: saved, trusted: false }
-}
-/**
- * Where a path outside every workspace folder is read from, when the setting allows it: the folder that, on disk, holds
- * the file. The link is resolved first, so the root is the real folder and the file's name is its real name. A path that
- * names no file is reported as missing by the caller; a folder is shown in the file manager.
- */
-async function outsideLocation(target: string, roots: readonly string[]): Promise<{ root: string; path: string } | null> {
-  if (!isLocalFilesystemPath(target) || !hostPath.isAbsolute(target)) return null
-  const real = await realpath(target).catch(() => null)
-  if (!real) {
-    // Missing: keep the spelling, so the caller reports it as missing rather than as outside the workspace.
-    return { root: hostPath.dirname(target), path: hostPath.basename(target) }
-  }
-  // A link can lead to a network share or a device. Only a folder on this computer is read, and nothing is asked of the
-  // target before that is known.
-  if (!isLocalFilesystemPath(real) || !hostPath.isAbsolute(real)) return null
-  // A link that leads back into the workspace or one of its worktrees opens the file there, in the tab it already has,
-  // and keeps working when this setting is turned off.
-  const inside = await locateInRealRoots(roots, real)
-  if (inside) return inside
-  const info = await stat(real).catch(() => null)
-  if (info?.isDirectory()) return { root: real, path: '' }
-  return { root: hostPath.dirname(real), path: hostPath.basename(real) }
-}
-/**
- * After "Open files outside the workspace" changes: a tab whose folder is no longer allowed stops being watched, so no
- * folder outside the workspace stays watched, and every File tab reads again, so the one on screen clears at once.
- * Hidden tabs read again when they are next shown.
- */
-async function revalidateFileTabs(): Promise<void> {
-  // With no tools started there is no File tab to recheck; this must not start them.
-  const tools = projectToolService
-  if (!tools) return
-  // Only files on this computer are opened from outside a workspace or watched. A WSL workspace's tabs are left alone:
-  // checking one can ask Linux about a worktree, and a setting for Windows files must not start a distribution.
-  const local = (profileId: string) => !desktopConfig.profiles.find(profile => profile.id === profileId)?.wsl
-  const tabs = tools.state().projects.filter(project => local(project.profileId))
-    .flatMap(project => project.tabs.filter(tab => tab.kind === 'file').map(tab => ({ profileId: project.profileId, id: tab.id })))
-  for (const tab of tabs) {
-    const { trusted } = await trustedFile(tab.profileId, tab.id).catch(() => ({ trusted: false }))
-    if (!trusted) tools.watchFile(tab.profileId, tab.id, null)
-  }
-  for (const tab of tabs) {
-    const window = tools.renderWindow(tab.profileId, tab.id)
-    if (window && !window.isDestroyed()) window.webContents.send('desktop:file-changed', tab.id)
-  }
-}
-/**
- * Which workspace root holds a real (link-resolved) path. A root can be known by a path that is not its real one (a
- * temp folder on macOS lives under /private/var but is named /var; Windows can give a short 8.3 name), so each root is
- * compared by its real path. The answer keeps the root as written, so the file gets the tab it has when opened directly.
- */
-async function locateInRealRoots(roots: readonly string[], real: string): Promise<{ root: string; path: string } | null> {
-  const direct = locateInRoots(roots, real)
-  if (direct) return direct
-  for (const root of roots) {
-    const realRoot = await realpath(root).catch(() => null)
-    if (!realRoot) continue
-    const found = locateInRoots([realRoot], real)
-    if (found) return { root: hostPath.resolve(root), path: found.path }
-  }
-  return null
-}
-function assertMainWindowSender(event: IpcMainInvokeEvent): void {
-  assertTrustedIpcSender(event)
-  if (event.sender !== mainWindow?.webContents) throw new Error('This action belongs to the main window')
-}
-/** A File tab's request comes from the window that shows it: the main window while docked, its own window once detached. */
-function assertFileTabSender(event: IpcMainInvokeEvent, profileId: unknown, toolTabId: unknown): void {
-  assertTrustedIpcSender(event)
-  if (typeof profileId !== 'string' || typeof toolTabId !== 'string') throw new Error('Invalid file tab')
-  if (!projectTools().rendersTab(profileId, toolTabId, event.sender.id)) throw new Error('This file tab is shown in another window')
-}
-function showFileInPanel(profileId: string, file: ToolFile, options?: Parameters<ProjectToolService['openFile']>[2]): OpenFileResult & { windowed?: boolean } {
-  try {
-    // A file can finish opening while the last session closes. Check again just before publishing the tab.
-    const target = desktopConfig.profiles.find(profile => profile.id === profileId)?.wsl
-    const folder = target && wslKeyRoot(target, file.root)
-    if (target && folder && wsl.reservations.busy(target.guid, folder, true)) throw new Error('This Linux checkout is being removed.')
-    const { windowed } = projectTools().openFile(profileId, file, options)
-    return windowed ? { ok: true, windowed } : { ok: true }
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('files are already open')) return { ok: false, reason: 'limit', message: error.message }
-    throw error
-  }
-}
-
-function workspaceFolderContext(event: IpcMainInvokeEvent, profileId: unknown, tabId: unknown) {
-  assertTrustedIpcSender(event)
-  const actor = panelActor(event, profileId)
-  if (typeof profileId !== 'string' || (!actor && profileId !== desktopConfig.activeProfileId) || typeof tabId !== 'string') {
-    throw new Error('This workspace folder tab is no longer selected.')
-  }
-  const profile = desktopConfig.profiles.find(profile => profile.id === profileId)
-  if (!profile || (!profile.wsl && !isWorkspaceFolderRoot(profile.path))) throw new Error('The workspace folder is unavailable.')
-  const selection = projectTools().workspaceFolderSelection(profileId, tabId, 'folder', actor?.ownerId)
-  const owner = selection.owner ? sessionForTools(profileId, selection.owner) : undefined
-  if (profile.wsl && selection.owner && (!owner || owner.wslDistro !== profile.wsl.name)) throw new Error('The WSL session changed. Refresh the folder.')
-  const worktree = profile.wsl && owner?.wslWorktree?.path
-  const root = profile.wsl ? wslKey({ ...profile.wsl, root: worktree ?? profile.wsl.root }) : profile.path
-  return { profileId, tabId, root, profile, sessionId: owner?.id, worktree, ...selection }
-}
-
-function workspaceFolderContextCurrent(event: IpcMainInvokeEvent, context: ReturnType<typeof workspaceFolderContext>, checkSelection = false): boolean {
-  try {
-    const current = workspaceFolderContext(event, context.profileId, context.tabId)
-    return current.root === context.root && current.owner === context.owner && current.sessionId === context.sessionId
-      && current.profile.wsl?.name === context.profile.wsl?.name && current.profile.wsl?.root === context.profile.wsl?.root
-      && (!checkSelection || (current.selectionRevision === context.selectionRevision && current.openRevision === context.openRevision))
-  } catch { return false }
-}
-
-async function wslFolderClient(context: ReturnType<typeof workspaceFolderContext>, explicit: boolean) {
-  const { profile, worktree, sessionId } = context
-  if (worktree !== undefined) {
-    const client = await fileWorktreeClient(profile.id, worktree, explicit ? 'explicit' : 'passive')
-    if (!await confirmWslWorktree(profile, worktree, sessionId, client)) throw new Error(NOT_A_PROJECT_WORKTREE + '.')
-  }
-  return explicit ? wsl.forSession(profile.id, worktree) : wsl.passive(profile.id, worktree)
-}
 
 ipcMain.handle('desktop:workspace-folder-list', async (event, profileId: unknown, tabId: unknown, relative: unknown, refresh: unknown, expectedRoot: unknown) => {
   const context = workspaceFolderContext(event, profileId, tabId)
@@ -18545,29 +15170,6 @@ ipcMain.handle('desktop:workspace-folder-list', async (event, profileId: unknown
     return null
   }
 })
-
-/** A workspace and its containing linked worktrees can all provide a valid root for one file. */
-async function equivalentFileLocations(root: string, file: ToolFile, realWorkspace?: string): Promise<ToolFile[]> {
-  if (!isWorkspaceFolderRoot(root)) return []
-  const realRoot = realWorkspace ?? await realpath(root).catch(() => null)
-  if (!isWorkspaceFolderRoot(realRoot)) return []
-  const realFileRoot = hostPath.resolve(root) === file.root ? realRoot : await realpath(file.root).catch(() => null)
-  if (!realFileRoot) return []
-  const absolute = hostPath.join(realFileRoot, file.path)
-  const outer = locateInRoots([realRoot], absolute)
-  if (!outer?.path || (realFileRoot !== realRoot && !await isInsideFolder(absolute, realRoot))) return []
-  const equivalent: ToolFile[] = []
-  for (let folder = hostPath.dirname(absolute); folder !== realRoot && isPathWithinRoot(realRoot, folder); folder = hostPath.dirname(folder)) {
-    const marker = await lstat(hostPath.join(folder, '.git')).catch(() => null)
-    if (!marker?.isFile()) continue
-    const worktree = await resolveProjectWorktree(root, folder).catch(() => null)
-    if (!worktree) continue
-    const located = locateInRoots([worktree.root], absolute)
-    if (located?.path) equivalent.push(located)
-  }
-  if (equivalent.length) equivalent.push({ root: hostPath.resolve(root), path: outer.path })
-  return equivalent
-}
 
 ipcMain.handle('desktop:workspace-folder-open', async (event, profileId: unknown, tabId: unknown, relative: unknown, expectedRoot: unknown): Promise<WorkspaceFolderOpenResult> => {
   const context = workspaceFolderContext(event, profileId, tabId)
@@ -18589,51 +15191,6 @@ ipcMain.handle('desktop:workspace-folder-open', async (event, profileId: unknown
   const opened = showFileInPanel(context.profileId, location, { ...(multipleDocuments && context.owner ? { ownerId: context.owner } : {}), dock: true, equivalent, originFolderId: context.tabId })
   return opened.ok ? { ok: true } : opened
 })
-
-/**
- * `worktrees`: the worktrees the path may lie in, tried before the workspace's folder: the one the clicking session
- * runs in, the one the opening File tab reads from, or for the Git panel those the workspace's sessions run in. The
- * one that holds the path is confirmed in Linux before the file is looked up there, and the file is then read through
- * a connection rooted in it.
- */
-async function openWslFile(event: IpcMainInvokeEvent, profile: WorkspaceProfile, base: string, candidate: string, location: unknown,
-  worktrees: readonly (string | undefined)[] = [], tabId?: string): Promise<OpenFileResult> {
-  const target = profile.wsl
-  const where = location as { line?: unknown; column?: unknown; reveal?: unknown } | null
-  if (!target || !posix.isAbsolute(base) || where?.reveal || candidate.includes('\\') || /^[A-Za-z]:/.test(candidate)) {
-    return { ok: false, reason: 'outside-workspace' }
-  }
-  const absolute = posix.resolve(base, candidate)
-  // A worktree can lie inside the workspace folder, so it is asked first, and the longest one that holds the path wins.
-  const worktree = wslWorktreeHolding(absolute, worktrees.filter((folder): folder is string => wslWorktreeChoice(folder, target.root))) ?? undefined
-  const folder = worktree ?? target.root
-  const path = posix.relative(folder, absolute)
-  if (normalizeRelativePath(path) !== path) return { ok: false, reason: 'outside-workspace' }
-  if (worktree !== undefined && !await confirmWslWorktree(profile, worktree, tabId)) return { ok: false, reason: 'outside-workspace' }
-  const file = await wsl.forSession(profile.id, worktree).call({ op: 'open', path })
-  if (!file.ok) return file
-  const windowed = toolWindows.forSender(event.sender)
-  if (windowed && windowed.profileId === profile.id) {
-    await activateToolProject(profile.id, projectTools().detachedTab(windowed.profileId, windowed.tabId)?.ownerId)
-  }
-  const ownerId = documentActor(event.sender)?.ownerId ?? (multipleDocuments && windowed ? projectTools().detachedTab(profile.id, windowed.tabId)?.ownerId : undefined)
-  if ((!ownerId && profile.id !== desktopConfig.activeProfileId) || desktopConfig.profiles.find(p => p.id === profile.id)?.wsl?.guid !== target.guid) {
-    throw new Error('Select the WSL workspace to view this file.')
-  }
-  const opened = showFileInPanel(profile.id, { root: wslKey({ ...target, root: folder }), path: file.path, ...filePosition(where) }, ownerId ? { ownerId } : {})
-  if (!ownerId && opened.ok && !opened.windowed && event.sender !== mainWindow?.webContents && mainWindow && !mainWindow.isDestroyed()) {
-    if (mainWindow.isMinimized()) mainWindow.restore()
-    mainWindow.show()
-    mainWindow.focus()
-  }
-  return opened
-}
-
-function filePosition(where?: { line?: unknown; column?: unknown } | null) {
-  const position = (value: unknown): number | undefined => typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= 10_000_000 ? value : undefined
-  const line = position(where?.line), column = position(where?.column)
-  return line === undefined ? {} : { line, ...(column === undefined ? {} : { column }) }
-}
 
 /**
  * Open a clicked path in a File tab. `source` says where the click was: a session terminal (relative paths start at the
@@ -18725,57 +15282,6 @@ ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: un
   }
   return { ok: true }
 })
-// Local Copilot can replay historical idle activity while startup is still asking about folder trust.
-const quoteTrust = new WeakMap<PtySession, TrustScreenTracker>()
-
-function quoteDestination(event: IpcMainInvokeEvent, profileId: string, fileId: string, quote: FileQuote) {
-  assertTrustedIpcSender(event)
-  const actor = panelActor(event, profileId)
-  const id = actor?.sessionId ?? activeWorkspaceRegularTabId()
-  const tab = tabsState.tabs.find(item => item.id === id)
-  const profile = desktopConfig.profiles.find(item => item.id === profileId)
-  const session = id && managedTabs.get(id)?.session
-  if (!id || !profile || !tab || !session || tab.workspaceProfileId !== profileId || id !== quote.target.id
-    || (!actor && activeFocusedPeekTabId()) || tab.wslDistro !== profile.wsl?.name || tab.sideChat || tab.remote || tab.tempReviewer || tab.reviewer
-    || !ownsSessionTerminal(event, id) || session.processId === null
-    || quote.target.processId !== session.processId || !sameSessionRecipient(id, session, quote.target.lastSessionId)) {
-    throw new Error('Select the text again with the intended session open in this window.')
-  }
-  const selection = projectTools().workspaceFolderSelection(profileId, fileId, 'file', actor?.ownerId)
-  const file = projectTools().fileTab(profileId, fileId)
-  if (file.root !== quote.root || file.path !== quote.path) throw new Error('The file changed. Select the text again.')
-  const other = tab.cli ? otherCliInput.get(id) : undefined
-  const draft = tab.cli ? other?.draft : promptDrafts.get(id)
-  if (profile.wsl) {
-    const cwd = tab.wslWorktree?.path ?? profile.wsl.root
-    if (wslKeyRoot(profile.wsl, file.root) !== cwd) throw new Error('Choose a file from this session’s Linux checkout.')
-    // WSL has no host session monitor. Use the same visible-prompt and draft checks as attachment paste.
-    const state = attachmentPrompt(id, session)
-    const relay = wslPromptRelays.get(session)
-    if (!draft || hasActiveReservedTurn(id) || shuttingDown() || session.screenActivity !== 'idle'
-      || (!tab.cli && session.copilotApprovalOutsidePrompt)
-      || (relay && (promptRelay(tab) !== relay || !relay.connected || relay.status?.idle === false))) {
-      throw new Error('Wait for an idle Linux prompt in the intended conversation.')
-    }
-    return { session, draft, id, title: tab.title, cwd, project: wslKey(profile.wsl), guest: profile.wsl,
-      relay, recipient: relay?.recipient(profileId), ...state, ...selection }
-  }
-  // The screen is only a veto. The person must also confirm the visible prompt below.
-  const ready = tab.cli ? other?.session === session && !other.trust.blocked() && session.screenActivity === 'idle'
-    : session.activity === 'idle' && session.sessionBindingReady && quoteTrust.get(session)?.blocked() === false
-      && !dialogOnScreen(session.recentOutputText) && meetingPromptSettled(id)
-  if (!ready || tab.status !== 'running' || session.status !== 'running' || !session.acceptsInput || !session.bracketedPaste
-    || inputTransitionPending(id) || heldInput.has(id) || automaticTurns.has(id) || meetingJournalTurns.has(id)
-    || desktopSendTurns.has(id) || desktopSendsStarting.has(id) || shuttingDown()
-    || Date.now() - (sessionLastOutputAt.get(id) ?? 0) < 300) {
-    throw new Error('Wait for an idle CLI prompt with bracketed paste enabled, then try again.')
-  }
-  if (!draft?.canQuote) throw new Error('Close menus and use an ordinary prompt with the cursor at the end. Try again after the session settles.')
-  const cwd = session.sessionCwd ?? tab.sessionCwd ?? tab.launchWorktreePath ?? (tab.launchWorktree ? null : session.closeSummaryLaunch?.cwd)
-  if (!cwd) throw new Error('Wait for the session’s working folder to be known.')
-  return { session, draft, id, title: tab.title, cwd, project: localFolder(profile), guest: undefined,
-    relay: undefined, recipient: undefined, confirmRecipient: false, output: sessionOutputSequences.get(id), revision: draft.revision, ...selection }
-}
 
 ipcMain.handle('desktop:file-quote', async (event, profileId: string, fileId: string, quote: FileQuote): Promise<string> => {
   assertTrustedIpcSender(event)
@@ -18930,32 +15436,6 @@ ipcMain.handle('desktop:file-watch', async (event, profileId: unknown, toolTabId
   const { file, trusted } = await trustedFile(profileId, toolTabId)
   projectTools().watchFile(profileId, toolTabId, trusted ? hostPath.resolve(file.root, file.path) : null, event.sender.id)
 })
-function fileActionSelection(event: IpcMainInvokeEvent, profileId: string, id: string) {
-  assertFileTabSender(event, profileId, id)
-  const profile = desktopConfig.profiles.find(item => item.id === profileId)
-  const { root, path } = projectTools().fileTab(profileId, id)
-  if (!profile || Boolean(profile.wsl) !== root.startsWith('wsl:')) throw new Error('Select a file in the current local workspace.')
-  const project = profile.wsl ? profile.wsl.name + ':' + wslKey(profile.wsl) : profile.path
-  if (profile.wsl && (process.platform !== 'win32' || !wslKeyRoot(profile.wsl, root))) throw new Error('This WSL file is unavailable.')
-  const detached = toolWindows.forSender(event.sender)
-  if (detached) {
-    if (detached.kind !== 'file' || detached.profileId !== profileId || detached.tabId !== id) throw new Error('Select the file again.')
-    return { root, path, project, selection: null }
-  }
-  const actor = panelActor(event, profileId)
-  if (!actor && desktopConfig.activeProfileId !== profileId) throw new Error('Select the file again.')
-  return { root, path, project, selection: projectTools().workspaceFolderSelection(profileId, id, 'file', actor?.ownerId) }
-}
-
-function bindFileSelection(event: IpcMainInvokeEvent, profileId: string, id: string) {
-  const before = fileActionSelection(event, profileId, id)
-  return () => {
-    const now = fileActionSelection(event, profileId, id)
-    if (now.root !== before.root || now.path !== before.path || now.project !== before.project
-      || now.selection?.owner !== before.selection?.owner || now.selection?.selectionRevision !== before.selection?.selectionRevision
-      || now.selection?.openRevision !== before.selection?.openRevision) throw new Error('Select the file again.')
-  }
-}
 
 // The clipboard is shared by all File windows. A later copy supersedes an older one still checking the disk.
 let fileCopyRequest = 0
@@ -19077,213 +15557,6 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
   }
 })
 
-async function updateDesktopPreferences(values: Record<string, unknown>): Promise<DesktopSettingsSnapshot> {
-  const allowedKeys = new Set<keyof DesktopPreferences>([
-    'closeBehavior',
-    'trayEnabled',
-    'notifications',
-    'automaticUpdateChecks',
-    'allowClaudeAutoUpdate',
-    'allowAntigravityAutoUpdate',
-    'autoUpdateCodex',
-    'globalShortcutEnabled',
-    'reopenShortcut',
-    'browserProfile',
-    'browserOverrides',
-    'worktreeTimeoutMinutes',
-    'worktreeCleanup',
-    'meetingMaxRounds',
-    'meetingRoundTimeoutMinutes',
-    'meetingDiscussion',
-    'multipleDocuments',
-    'maxSessionTabs',
-    'desktopControl',
-    'openFilesOutsideWorkspace',
-    'turnCheckpoints',
-    'reviewerEntries',
-    'reviewerAllowAll',
-    'prReviewRoundLimit',
-    'prVerificationMode',
-    'prReviewMaxRounds',
-    'prReviewerTimeoutMinutes',
-    'minorFindingDeferral',
-    'minorFindingDeferralRounds',
-    'showCliUsage',
-  ])
-  const keys = Object.keys(values)
-  if (keys.length === 0 || keys.some((key) => !allowedKeys.has(key as keyof DesktopPreferences))) {
-    throw new Error('Invalid desktop preferences')
-  }
-  const validatedReviewerEntries = 'reviewerEntries' in values ? validateReviewerEntries(values.reviewerEntries) : null
-  if (
-    ('closeBehavior' in values && !isCloseBehavior(values.closeBehavior))
-    || ('trayEnabled' in values && typeof values.trayEnabled !== 'boolean')
-    || ('notifications' in values && typeof values.notifications !== 'boolean')
-    || ('automaticUpdateChecks' in values && typeof values.automaticUpdateChecks !== 'boolean')
-    || ('allowClaudeAutoUpdate' in values && typeof values.allowClaudeAutoUpdate !== 'boolean')
-    || ('allowAntigravityAutoUpdate' in values && typeof values.allowAntigravityAutoUpdate !== 'boolean')
-    || ('autoUpdateCodex' in values && typeof values.autoUpdateCodex !== 'boolean')
-    || ('reopenShortcut' in values && !isReopenShortcut(values.reopenShortcut))
-    || ('globalShortcutEnabled' in values && typeof values.globalShortcutEnabled !== 'boolean')
-    || ('browserProfile' in values && !isBrowserProfileMode(values.browserProfile))
-    || ('browserOverrides' in values && !isBrowserOverridesMode(values.browserOverrides))
-    || ('worktreeTimeoutMinutes' in values && !isWorktreeTimeoutMinutes(values.worktreeTimeoutMinutes))
-    || ('worktreeCleanup' in values && !isWorktreeCleanupMode(values.worktreeCleanup))
-    || ('meetingMaxRounds' in values && !isMeetingMaxRounds(values.meetingMaxRounds))
-    || ('meetingRoundTimeoutMinutes' in values && !isMeetingRoundTimeoutMinutes(values.meetingRoundTimeoutMinutes))
-    || ('meetingDiscussion' in values && typeof values.meetingDiscussion !== 'boolean')
-    || ('multipleDocuments' in values && typeof values.multipleDocuments !== 'boolean')
-    || ('maxSessionTabs' in values && !isMaxSessionTabs(values.maxSessionTabs))
-    || ('desktopControl' in values && typeof values.desktopControl !== 'boolean')
-    || ('openFilesOutsideWorkspace' in values && typeof values.openFilesOutsideWorkspace !== 'boolean')
-    || ('turnCheckpoints' in values && typeof values.turnCheckpoints !== 'boolean')
-    || ('reviewerAllowAll' in values && typeof values.reviewerAllowAll !== 'boolean')
-    || ('prReviewRoundLimit' in values && typeof values.prReviewRoundLimit !== 'boolean')
-    || ('prVerificationMode' in values && !isPrVerificationMode(values.prVerificationMode))
-    || ('prReviewerTimeoutMinutes' in values && !isPrReviewerTimeoutMinutes(values.prReviewerTimeoutMinutes))
-    || ('prReviewMaxRounds' in values && !isPrReviewMaxRounds(values.prReviewMaxRounds))
-    || ('minorFindingDeferral' in values && typeof values.minorFindingDeferral !== 'boolean')
-    || ('minorFindingDeferralRounds' in values && !isMinorDeferralRounds(values.minorFindingDeferralRounds))
-    || ('showCliUsage' in values && typeof values.showCliUsage !== 'boolean')
-  ) {
-    throw new Error('Invalid desktop preferences')
-  }
-
-  let before: DesktopPreferences | null = null
-  let applied: DesktopPreferences | null = null
-  let updateChecksChanged = false
-  let shortcutChanged = false
-  let overridesChanged = false
-  let desktopControlChanged = false
-  let outsideFilesChanged = false
-  let maxTabsChanged = false
-  let checkpointsTurnedOn = false
-  let checkpointsTurnedOff = false
-  let showCliUsageChanged = false
-  // The change is made when this save's turn in the write queue comes, not now, so no
-  // other write can carry it to disk unless this save's own write succeeds.
-  const requiredClis = validatedReviewerEntries
-    ? () => reviewerCatalogClis(
-        validatedReviewerEntries,
-        [reviewerWorkspaceModels(desktopConfig.workspaceDefaults.launch, desktopConfig.workspaceDefaults.otherCli),
-          ...desktopReviewerWorkspaces(desktopConfig.profiles).map(({ models }) => models)],
-      )
-    : null
-  await persistReviewerSettings(requiredClis, (catalogs) => {
-    if (validatedReviewerEntries) {
-      validateDesktopReviewerModels(validatedReviewerEntries, desktopConfig.profiles, catalogs)
-      validateReviewerModelOverrides(validatedReviewerEntries, catalogs,
-        reviewerWorkspaceModels(desktopConfig.workspaceDefaults.launch, desktopConfig.workspaceDefaults.otherCli), 'Desktop defaults')
-    }
-    if (typeof values.multipleDocuments === 'boolean' && values.multipleDocuments !== multipleDocuments
-      && projectToolService?.documentGitBusy()) throw new Error(GIT_BUSY_MESSAGE)
-    before = settingsPreferences()
-    updateChecksChanged = typeof values.automaticUpdateChecks === 'boolean'
-      && desktopConfig.automaticUpdateChecks !== values.automaticUpdateChecks
-    shortcutChanged = typeof values.globalShortcutEnabled === 'boolean'
-      && desktopConfig.globalShortcutEnabled !== values.globalShortcutEnabled
-    if (isCloseBehavior(values.closeBehavior)) desktopConfig.closeBehavior = values.closeBehavior
-    if (typeof values.trayEnabled === 'boolean') desktopConfig.trayEnabled = values.trayEnabled
-    if (typeof values.notifications === 'boolean') desktopConfig.notifications = values.notifications
-    if (typeof values.automaticUpdateChecks === 'boolean') {
-      desktopConfig.automaticUpdateChecks = values.automaticUpdateChecks
-    }
-    if (typeof values.allowClaudeAutoUpdate === 'boolean') desktopConfig.allowClaudeAutoUpdate = values.allowClaudeAutoUpdate
-    if (typeof values.allowAntigravityAutoUpdate === 'boolean') desktopConfig.allowAntigravityAutoUpdate = values.allowAntigravityAutoUpdate
-    if (typeof values.autoUpdateCodex === 'boolean') desktopConfig.autoUpdateCodex = values.autoUpdateCodex
-    if (isReopenShortcut(values.reopenShortcut)) desktopConfig.reopenShortcut = values.reopenShortcut
-    if (typeof values.globalShortcutEnabled === 'boolean') {
-      desktopConfig.globalShortcutEnabled = values.globalShortcutEnabled
-    }
-    // Browsers already open keep their profile until their session closes or the app restarts.
-    if (isBrowserProfileMode(values.browserProfile)) desktopConfig.browserProfile = values.browserProfile
-    // Only new sessions follow it; the new-session dialog shows it as its default.
-    overridesChanged = isBrowserOverridesMode(values.browserOverrides) && desktopConfig.browserOverrides !== values.browserOverrides
-    if (isBrowserOverridesMode(values.browserOverrides)) desktopConfig.browserOverrides = values.browserOverrides
-    if (isWorktreeTimeoutMinutes(values.worktreeTimeoutMinutes)) desktopConfig.worktreeTimeoutMinutes = values.worktreeTimeoutMinutes
-    if (isWorktreeCleanupMode(values.worktreeCleanup)) desktopConfig.worktreeCleanup = values.worktreeCleanup
-    // Open meetings keep their round limit; the round timeout applies from the next round.
-    if (isMeetingMaxRounds(values.meetingMaxRounds)) desktopConfig.meetingMaxRounds = values.meetingMaxRounds
-    if (isMeetingRoundTimeoutMinutes(values.meetingRoundTimeoutMinutes)) desktopConfig.meetingRoundTimeoutMinutes = values.meetingRoundTimeoutMinutes
-    // Read when a round's reviews are all in, so it applies to open meetings from their next round.
-    if (typeof values.meetingDiscussion === 'boolean') desktopConfig.meetingDiscussion = values.meetingDiscussion
-    if (typeof values.multipleDocuments === 'boolean') desktopConfig.multipleDocuments = values.multipleDocuments
-    // Tabs already open stay open when the limit is lowered; only opening more is refused.
-    maxTabsChanged = isMaxSessionTabs(values.maxSessionTabs) && values.maxSessionTabs !== desktopConfig.maxSessionTabs
-    if (isMaxSessionTabs(values.maxSessionTabs)) desktopConfig.maxSessionTabs = values.maxSessionTabs
-    // Sessions started from now on get the helper; turning it off also turns control off everywhere at once.
-    desktopControlChanged = typeof values.desktopControl === 'boolean' && desktopConfig.desktopControl !== values.desktopControl
-    if (typeof values.desktopControl === 'boolean') desktopConfig.desktopControl = values.desktopControl
-    outsideFilesChanged = typeof values.openFilesOutsideWorkspace === 'boolean' && values.openFilesOutsideWorkspace !== desktopConfig.openFilesOutsideWorkspace
-    if (typeof values.openFilesOutsideWorkspace === 'boolean') desktopConfig.openFilesOutsideWorkspace = values.openFilesOutsideWorkspace
-    // New turns follow it at once. Turning it off also deletes every snapshot taken so far.
-    checkpointsTurnedOn = values.turnCheckpoints === true && !desktopConfig.turnCheckpoints
-    checkpointsTurnedOff = values.turnCheckpoints === false && desktopConfig.turnCheckpoints
-    if (typeof values.turnCheckpoints === 'boolean') desktopConfig.turnCheckpoints = values.turnCheckpoints
-    if (validatedReviewerEntries) desktopConfig.reviewerEntries = validatedReviewerEntries
-    if (typeof values.reviewerAllowAll === 'boolean') desktopConfig.reviewerAllowAll = values.reviewerAllowAll
-    // Read when reviewers are about to start, so a start already waiting on its question still asks.
-    if (typeof values.prReviewRoundLimit === 'boolean') desktopConfig.prReviewRoundLimit = values.prReviewRoundLimit
-    if (isPrVerificationMode(values.prVerificationMode)) desktopConfig.prVerificationMode = values.prVerificationMode
-    if (isPrReviewerTimeoutMinutes(values.prReviewerTimeoutMinutes)) desktopConfig.prReviewerTimeoutMinutes = values.prReviewerTimeoutMinutes
-    if (isPrReviewMaxRounds(values.prReviewMaxRounds)) desktopConfig.prReviewMaxRounds = values.prReviewMaxRounds
-    // Read as each new review round is sent, so it applies to running reviews and meetings from their next round.
-    if (typeof values.minorFindingDeferral === 'boolean') desktopConfig.minorFindingDeferral = values.minorFindingDeferral
-    if (isMinorDeferralRounds(values.minorFindingDeferralRounds)) desktopConfig.minorFindingDeferralRounds = values.minorFindingDeferralRounds
-    showCliUsageChanged = typeof values.showCliUsage === 'boolean' && desktopConfig.showCliUsage !== values.showCliUsage
-    if (typeof values.showCliUsage === 'boolean') desktopConfig.showCliUsage = values.showCliUsage
-    // A remembered tray action is unusable without a tray icon. Move back to
-    // the explicit prompt and restore a hidden window before persisting.
-    if (!desktopConfig.trayEnabled && desktopConfig.closeBehavior === 'tray') {
-      desktopConfig.closeBehavior = 'ask'
-    }
-    if (shortcutChanged) applyGlobalShortcut(desktopConfig.globalShortcutEnabled)
-    updateTrayVisibility()
-    applied = settingsPreferences()
-  }, () => {
-    // Settings reads this in-memory config, so an unsaved change would otherwise
-    // keep showing, keep taking effect, and be written by the next save.
-    // When applying the change threw partway, undo whatever it had set.
-    if (!before) return
-    Object.assign(desktopConfig, preferenceRollback(before, applied ?? settingsPreferences(), settingsPreferences()))
-    if (shortcutChanged) applyGlobalShortcut(desktopConfig.globalShortcutEnabled)
-    updateTrayVisibility()
-    broadcastSettingsPreferences()
-  })
-  broadcastSettingsPreferences()
-  if (overridesChanged || isReopenShortcut(values.reopenShortcut)) broadcastState()
-  if (typeof values.multipleDocuments === 'boolean') await changeDocumentMode(values.multipleDocuments)
-  if (maxTabsChanged) { syncWorkspaceState(); broadcastState(); refreshMenus() }
-  if (desktopControlChanged) {
-    if (!desktopConfig.desktopControl) await desktopControl?.disableAll('Turned off: desktop control was turned off in Settings.')
-    broadcastState()
-  }
-  if (showCliUsageChanged) {
-    wslTelemetry.setEnabled(desktopConfig.showCliUsage)
-    await cliQuotaService?.setEnabled(desktopConfig.showCliUsage)
-  }
-  // Only once the change is saved: a save that failed was rolled back, and the tabs keep what they show.
-  if (outsideFilesChanged) await revalidateFileTabs()
-  if (checkpointsTurnedOn) linuxTurns.enable()
-  if (checkpointsTurnedOff) {
-    // Deleting needs only the app's own folder, so it works when Git is gone. The store's queue is used when there is one.
-    const runtime = checkpointRuntime ? await checkpointRuntime : null
-    // First, so no turn that is open adds a snapshot after the delete.
-    runtime?.turns.turnedOff()
-    try {
-      const results = await Promise.allSettled([
-        linuxTurns.clear(),
-        runtime ? runtime.store.clear() : clearCheckpointFolder(join(app.getPath('userData'), 'checkpoints')),
-      ])
-      for (const result of results) if (result.status === 'rejected') throw result.reason
-    } catch (error) {
-      void writeAppLog(`Could not delete turn checkpoints: ${redactDiagnosticText(String(error)).slice(0, 300)}`).catch(() => {})
-      throw new Error('Turn checkpoints are now off, but the saved snapshots could not all be deleted. Turn the setting on and off again to retry.')
-    }
-  }
-  if (updateChecksChanged) scheduleAutomaticUpdateCheck(1_000)
-  return settingsSnapshot()
-}
 ipcMain.handle('desktop-settings:clear-shared-browser-data', async (event) => {
   assertTrustedSettingsSender(event)
   const userData = app.getPath('userData')
@@ -19429,222 +15702,7 @@ ipcMain.handle('desktop-settings:download-update', async (event) => {
   await updateController?.download()
   return settingsSnapshot()
 })
-function assertSessionWorkIdle(action: string, owned?: Promise<unknown>): void {
-  if (desktopConfig.profiles.some(profile => wsl.busy(profile.id))) throw new Error(GIT_BUSY_MESSAGE)
-  if (quittingAllSessions || explicitQuitRequested || quitAfterCodexUpdate) throw new Error('The app is shutting down')
-  if (meetingHub.views().some(meeting => meeting.stage !== 'closed')
-    || meetingReviewers.list().some(group => group.stage !== 'ended')
-    || tempReviewers.list().some(group => group.stage !== 'ended')
-    || meetingJournalTurns.size || meetingOutbox.hasWork() || tieredReviews.hasActive() || linuxReviews?.slots().length || reviewerTasks.size) {
-    throw new Error(`Finish meetings, chats and reviews before ${action}.`)
-  }
-  if ([...tabTransitionQueue.values()].some(entry => entry !== owned) || pendingSessionCreations
-    || pendingProfileRestores.size || pendingRestarts.size || pendingForks.size || pendingAutomaticLaunches.size
-    || automaticTurns.size || desktopSendTurns.size || desktopSendsStarting.size) {
-    throw new Error(`Finish session changes and automatic tasks before ${action}.`)
-  }
-}
-function assertUpdateReady(owned?: Promise<unknown>): void {
-  assertSessionWorkIdle('updating Desktop', owned)
-  if (preparingUpdate && updatePreparationFailed) throw new Error('The updater failed while preparing installation')
-  if (migrationService?.exclusive || copilotMaintenance.status === 'running' || codexUpdateState.status === 'updating'
-    || (closePromptWindow && !closePromptWindow.isDestroyed())) {
-    throw new Error('Finish maintenance, migrations and close prompts before updating Desktop.')
-  }
-}
 
-
-function assertUpdateIdle(): void {
-  assertUpdateReady()
-  if (projectToolService?.hasActiveTerminals()) throw new Error(terminalUpdateBlocked)
-  if ([...managedTabs.values()].some(({ session }) => !['completed', 'crashed', 'dormant'].includes(session.status))) {
-    throw new Error('A CLI session is still running. Try the update again.')
-  }
-}
-
-function updateSleepTargets(owned?: Promise<unknown>) {
-  assertUpdateReady(owned)
-  const targets = []
-  for (const [id, { session }] of managedTabs) {
-    if (['completed', 'crashed', 'dormant'].includes(session.status)) continue
-    const tab = tabsState.tabs.find(candidate => candidate.id === id)
-    const sessionId = session.lastSessionId
-    if (tab?.tempReviewer || tab?.reviewer || (sessionId && knownReviewerSessionIds.has(sessionId))) {
-      throw new Error('Finish the review and dismiss its reviewer sessions before updating Desktop.')
-    }
-    if (!tab || !['running', 'approval-needed'].includes(session.status) || tab.status !== session.status
-      || !session.acceptsInput || session.sessionBindingPending || tab.lastSessionId !== sessionId) {
-      throw new Error('A session is starting, stopping or switching conversations. Wait for it to finish and try the update again.')
-    }
-    if (configWritesBlocked || (!tab.remote && (!tab.browserProfileId || !profilesWithSessionTabs.has(tab.workspaceProfileId)
-      || !desktopConfig.profiles.some(profile => profile.id === tab.workspaceProfileId)))) {
-      throw new Error('Session tabs cannot be saved. Check your workspace settings and try the update again.')
-    }
-    // A delivery binding is unnecessary for sleep, but a retained conversation's idle signal
-    // may describe another prompt. Only a saved, clearly idle local Copilot tab can skip consent.
-    const draft = promptDrafts.get(id)
-    const quiet = Boolean(!tab.wslDistro && !tab.remote && !tab.sideChat && !tab.cli && !tab.withholdAutoStart
-      && sessionId && isForkSessionId(sessionId) && session.sessionBindingReady && session.status === 'running' && session.activity === 'idle'
-      && draft?.empty && !draft.beforeFirstEnter && draft.quiet(Date.now(), 5_000) && !sessionDialogMayBeOpen(id)
-      && Date.now() - (sessionLastOutputAt.get(id) ?? 0) >= 5_000
-      && !heldInput.has(id) && !keepGoingLoops.get(id)?.active)
-    targets.push({
-      id, session, sessionId, profileId: tab.workspaceProfileId, browserProfileId: tab.browserProfileId,
-      cli: tab.cli, title: tab.title, remote: tab.remote, sideChat: tab.sideChat, sideParentTabId: tab.sideParentTabId,
-      sideForkSourceId: tab.sideForkSourceId, quiet, holdSideChat: false,
-    })
-  }
-  // A remote connection cannot be restored. Leave it alone if any local sleep fails.
-  return targets.sort((a, b) => Number(a.remote) - Number(b.remote))
-}
-
-type UpdateSleepTarget = ReturnType<typeof updateSleepTargets>[number]
-
-/** A new CLI can announce its first ID even in stop(). Never follow a switch to a different conversation. */
-function reconcileUpdateId(target: UpdateSleepTarget, sessionId: string | null): void {
-  if (target.sessionId === sessionId) return
-  if (target.sessionId !== null || !sessionId || !isValidSessionId(sessionId) || knownReviewerSessionIds.has(sessionId)
-    || tabsState.tabs.some(tab => tab.id !== target.id && tab.lastSessionId === sessionId)) {
-    throw new Error('The session conversation changed. Review your tabs and try the update again.')
-  }
-  target.sessionId = sessionId
-}
-
-/** Never auto-launch a restricted fork that needs a new source or has no usable fork ID. */
-async function holdUpdateSideChat(target: UpdateSleepTarget): Promise<boolean> {
-  const { cli, sessionId, sideForkSourceId } = target
-  if (!target.sideChat || !cli) return false
-  const cwd = target.session.closeSummaryLaunch?.cwd
-  if (!sessionId || !cwd || !isSideChatOtherCli(cli)) return true
-  try {
-    if (await otherCliSessionInFolder(cli, sessionId, cwd, 'this side chat')) return false
-    if (cli === 'codex') return true
-    // An unused Claude side chat can be started empty or forked again under its preallocated ID.
-    return !!sideForkSourceId && !await otherCliSessionInFolder(cli, sideForkSourceId, cwd, 'its source session')
-  } catch { return true }
-}
-
-function verifyUpdateTabSaved(target: UpdateSleepTarget): void {
-  if (target.remote) return
-  const profile = desktopConfig.profiles.find(candidate => candidate.id === target.profileId)
-  const saved = profile?.tabs.find(candidate => candidate.browserProfileId === target.browserProfileId)
-  if (configWritesBlocked || !saved || saved.lastSessionId !== target.sessionId
-    || saved.cli !== target.cli || saved.sideChat !== target.sideChat) {
-    throw new Error('Could not save sleeping sessions.')
-  }
-}
-
-async function prepareUpdateSessions(slept: string[], disconnected: string[], terminalClosed: () => void): Promise<boolean> {
-  const pending = updateSleepTargets()
-  let terminals = projectToolService?.terminalsForUpdate((profile, owner) => sessionForTools(profile, owner)?.title)
-  const shellCount = terminals?.count ?? 0
-  const powerShell = shellCount > 0 && (terminals?.mode === 'powershell' || terminals?.mode === 'mixed')
-  const wslShell = terminals?.mode === 'wsl' || terminals?.mode === 'mixed'
-  let expired = false
-  function check(owned?: Promise<unknown>): void {
-    if (expired) throw new Error('Update preparation expired.')
-    if (terminals) terminals.check()
-    else if (projectToolService?.hasActiveTerminals()) throw new Error(terminalUpdateBlocked)
-    const live = updateSleepTargets(owned)
-    if (live.length !== pending.length || live.some((tab, index) => {
-      const expected = pending[index]!
-      if (tab.id !== expected.id || tab.session !== expected.session || tab.browserProfileId !== expected.browserProfileId
-        || tab.profileId !== expected.profileId || tab.cli !== expected.cli || tab.remote !== expected.remote
-        || tab.sideChat !== expected.sideChat || tab.sideParentTabId !== expected.sideParentTabId
-        || tab.sideForkSourceId !== expected.sideForkSourceId || (expected.quiet && !tab.quiet)) return true
-      reconcileUpdateId(expected, tab.sessionId)
-      return false
-    })) throw new Error('Session activity changed. Review your tabs and try the update again.')
-  }
-  for (const tab of pending) {
-    if (tab.quiet) tab.quiet = await copilotSessionStored(tab.sessionId!)
-    // A WSL tab never starts by itself after the update, and its conversation is not in a store on this computer.
-    const wslTab = desktopConfig.profiles.some(profile => profile.id === tab.profileId && profile.wsl)
-    if (tab.sideChat && tab.cli && !wslTab) tab.holdSideChat = await holdUpdateSideChat(tab)
-    check()
-  }
-  if (terminals && shellCount) {
-    await terminals.verify()
-    check()
-  }
-  if (shellCount || pending.some(tab => !tab.quiet)) {
-    const parent = [settingsWindow, mainWindow].find(window => window && !window.isDestroyed())
-    const local = pending.some(tab => !tab.remote)
-    const action = powerShell ? 'Stop terminals and update' : shellCount ? 'Close idle terminals and update'
-      : local ? 'Sleep sessions and update' : 'Disconnect and update'
-    const confirmation: Electron.MessageBoxOptions = {
-      type: 'warning', buttons: ['Cancel', action], defaultId: 0, cancelId: 0,
-      message: terminals?.mode === 'mixed' ? `Stop ${shellCount} PowerShell and WSL terminals and update Desktop?`
-        : shellCount ? `${powerShell ? 'Stop' : 'Close'} ${shellCount} ${powerShell ? 'PowerShell' : wslShell ? 'idle WSL' : 'idle'} terminal${shellCount === 1 ? '' : 's'} and update Desktop?`
-        : local ? 'Put running sessions to sleep and update Desktop?' : 'Disconnect remote sessions and update Desktop?',
-      detail: [
-        shellCount && 'This includes hidden tabs and split panes across all workspaces.',
-        powerShell && 'PowerShell commands may be interrupted. Programs started from these terminals may keep running.',
-        wslShell && 'Desktop will close only verified idle WSL Bash shells. Closing a terminal can interrupt work. Detached Linux programs may keep running.',
-        shellCount && 'New input cancels the update. You will lose unsent input, split layouts, shell state and unsaved command history. Connect starts a fresh shell in each saved tab.',
-        shellCount && local && 'Running local sessions will go to sleep.',
-        pending.length > 0 && 'Updating interrupts work and discards unsent input.',
-        local && 'Desktop keeps local tabs and saved conversations across all workspaces. If Desktop cannot identify a saved conversation, the tab will start fresh. Check your CLI history for missing conversations.',
-        pending.some(tab => tab.holdSideChat) && 'Some side chats will stay asleep. You may need to fork them again.',
-        pending.some(tab => tab.remote) && 'Remote tabs will disconnect and will not reopen after the update.',
-        terminals?.labels.join('\n'),
-      ].filter(Boolean).join('\n\n'),
-    }
-    const answer = parent ? await dialog.showMessageBox(parent, confirmation) : await dialog.showMessageBox(confirmation)
-    if (answer.response !== 1) return false
-    check()
-  }
-  followUpConfirmations.clearAll()
-  if (codexUpdateState.status === 'checking') {
-    codexStartupUpdateAbort.abort()
-    await codexStartupUpdate
-    check()
-  }
-  if (!pending.length && !shellCount) return true
-  try {
-    // Detect an unwritable or incomplete profile before interrupting the first session.
-    await withShutdownDeadline(persistConfig(() => {
-      check()
-      writeProfileTabsIntoConfig()
-      pending.forEach(verifyUpdateTabSaved)
-    }))
-    // Session unload also releases its tools. Close only the exact consented
-    // batch before the first unload, then require zero active terminals.
-    if (terminals && shellCount) {
-      check()
-      await terminals.verify()
-      check()
-      const cleanup = terminals.close(terminalClosed)
-      terminals = undefined
-      try { await withShutdownDeadline(cleanup) }
-      catch (cause) { throw new Error(terminalCleanupPending, { cause }) }
-      check()
-    }
-    // Give each process its own bounded cleanup time, even in a workspace with many tabs.
-    while (pending.length) {
-      check()
-      const target = pending[0]!
-      await withShutdownDeadline((async () => {
-        await unloadSessionTab(target.id, { check, target })
-        const tab = tabsState.tabs.find(candidate => candidate.id === target.id)
-        if (!tab || tab.status !== (target.remote ? 'completed' : 'dormant') || managedTabs.has(target.id)) {
-          throw new Error('A CLI session did not stop.')
-        }
-        if (target.remote) disconnected.push(target.title)
-        else slept.push(target.title)
-        pending.shift()
-        check()
-        if (target.remote) return
-        reconcileUpdateId(target, tab.lastSessionId)
-        // persistProfileTabs and the queue tail absorb write failures. Await the actual write here.
-        await persistConfig(writeProfileTabsIntoConfig)
-        check()
-        verifyUpdateTabSaved(target)
-      })())
-    }
-  } finally { expired = true }
-  return true
-}
 
 ipcMain.handle('desktop-settings:install-update', async (event) => {
   assertTrustedSettingsSender(event)

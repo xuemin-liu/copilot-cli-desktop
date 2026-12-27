@@ -112,7 +112,6 @@ import {
   guestDeps,
   guestMailbox,
   guestsReady,
-  hasActiveReservedTurn,
   keepGoingLoops,
   linuxChatRequest,
   linuxTabProfile,
@@ -120,7 +119,6 @@ import {
   managedTabs,
   meetingHub,
   meetingTabTag,
-  meetingTabTags,
   operationNotice,
   ownsSessionTerminal,
   pasteWslPrompt,
@@ -143,6 +141,8 @@ import {
   wslReviewIntents,
   wslSessionClient,
 } from './main.js'
+import { meetingTabTags } from './main-other-cli.js'
+import { hasActiveReservedTurn } from './main-git-notes.js'
 import { deliveryGrants } from './main-meeting-delivery.js'
 import {
   localReviewMeeting,
