@@ -1,0 +1,1764 @@
+/**
+ * Temporary hidden PR reviewers: their seats, worktree areas, rounds, evidence checks and the round limit.
+ *
+ * Part of the main process, split out of main.ts. Three rules keep it working:
+ * - It imports shared state from main.ts, so importing this file loads main.ts and starts the app. It cannot be
+ *   unit-tested by itself; test through the main lifecycle suite.
+ * - Nothing at the top level here may read a value from main.ts or from another main-*.ts file: this file loads before
+ *   main.ts runs. Read them inside functions only.
+ * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
+ */
+import { randomBytes } from 'node:crypto'
+import {
+  githubPullUrlKey,
+  inspectReviewCommitAgentConfigs,
+  refreshAgnosticReviewWorktree,
+  type ReviewerArea,
+} from './pr-review-launch.js'
+import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
+import {
+  githubCliApi,
+  githubRemoteRepository,
+  readGithubPullMetadata,
+} from './workflow-github.js'
+import {
+  exactLinuxPost,
+  linuxVerdict,
+  validLinuxPull,
+} from './wsl-verdict.js'
+import type { WslClient } from './wsl-client.js'
+import {
+  mkdir,
+  writeFile,
+} from 'node:fs/promises'
+import {
+  isAbsolute,
+  join,
+  resolve,
+} from 'node:path'
+import { app } from 'electron'
+import { isLocalFilesystemPath } from './external-targets.js'
+import { isSameFolder } from './file-view.js'
+import type { GitRunner } from './git-runner.js'
+import {
+  emptyReviewerOverrideError,
+  type ResolvedReviewer,
+  resolveReviewerEntries,
+  workspaceReviewerList,
+} from './reviewer-settings.js'
+import { isReviewerCli } from './session-cli.js'
+import { constantTimeTokenEqual } from '../cli/runtime-core.js'
+import { killProcessTree } from './process-tree.js'
+import {
+  hashSeatReceiptToken,
+  hasPrReviewLimitRecord,
+  isVerifiedGitea,
+  resolveTrustedForgeEndpoint,
+  resolveVerifiedForgeKind,
+  reviewOriginMatchesPull,
+  verifySeatOutcomeFromSnapshot,
+} from './pr-forge-evidence.js'
+import {
+  buildReviewerBrief,
+  discloseAgentConfigs,
+  interactiveSeatsToReconcile,
+  normalizePullUrlKey,
+  parseAnyPullRequestInput,
+  prReviewAndFixRequest,
+  prReviewRoundLimitHeading,
+  prReviewRoundLimitReached,
+  reconcileSeatWithEvidenceLoader,
+  repositoryLabelFromOrigin,
+  shutdownActiveReviewerSeats,
+  snapshotReviewerSeat,
+  submitSeatReceipt,
+  type TempReviewerGroup,
+  type TempReviewerSeat,
+  undisclosedAgentConfigs,
+} from './pr-temp-reviewers.js'
+import { MeetingError } from './meeting.js'
+import {
+  type DeliveryGrant,
+  deliveryGrantMatches,
+  deliveryPullUrlMatches,
+  type DeliveryTarget,
+  matchesDeliveryPull,
+} from './deliver-pr.js'
+import {
+  minorDeferralActive,
+  minorDeferralRounds,
+} from './review-deferral.js'
+import {
+  isPrReviewRecordId,
+  type PrReviewerFinishOptions,
+  type PrReviewerFinishOutcome,
+  prReviewerTimeoutOverrideMs,
+} from './pr-review-limit.js'
+import { PR_VERIFICATION_LABELS } from './pr-verification.js'
+import { startVerificationAttempt } from './pr-verification-session.js'
+import type {
+  MeetingRequest,
+  MeetingResponse,
+} from './meeting-session.js'
+import {
+  containsCheckout,
+  localReviewFolder,
+  nestedPrCheckout,
+  nonGitWorkspace,
+} from './pr-review-checkout.js'
+import {
+  resolveProjectWorktree,
+  sameFolderOnDisk,
+} from './git-discovery.js'
+import type { DesktopSessionTab } from './types.js'
+import { realPathNative } from './real-path.js'
+import { samePath } from './host-path.js'
+import { MAX_TEMP_REVIEWER_TABS } from './session-tab-machine.js'
+import type { WorkspaceProfile } from './types.js'
+import {
+  broadcastState,
+  bundledPrWorkflows,
+  cleanupTempReviewerAreaOnly,
+  closeSessionTab,
+  desktopConfig,
+  followups,
+  getModelCatalog,
+  launchTempReviewerSeatNow,
+  linuxReviews,
+  loadForgeEvidenceForGroup,
+  managedTabs,
+  meetingControl,
+  meetingGitRunner,
+  meetingOutbox,
+  meetingReviewers,
+  meetingTabTags,
+  observe,
+  operationNotice,
+  reviewReservations,
+  scheduleActivityBroadcast,
+  sendSessionTask,
+  shuttingDown,
+  tabsState,
+  tempReviewers,
+  wsl,
+} from './main.js'
+import {
+  coWorkTabFolder,
+  deliveryGrants,
+  meetingJournalTurns,
+  meetingPromptSettled,
+  meetingReader,
+} from './main-meeting-delivery.js'
+import {
+  linuxPulls,
+  type WslReviewGuard,
+} from './main-wsl-meetings.js'
+import {
+  boundReviewHost,
+  hiddenReviewerSlotsInUse,
+  resolveMeetingHostTab,
+} from './main-meeting-reviewers.js'
+
+const SAFE_GIT_REF_INPUT = /^[A-Za-z0-9][A-Za-z0-9._/~^-]{0,127}$/
+
+async function resolveGitRevisionsForReview(
+  runner: GitRunner,
+  folder: string,
+  headInput?: string,
+  baseInput?: string,
+): Promise<{ ok: true; head: string; base: string; mergeBase: string; branch: string | null } | { ok: false; message: string }> {
+  const readGit = async (args: string[]): Promise<string | null> => {
+    const res = await runner.run({ cwd: folder, args, kind: 'read', disableHooks: true, timeoutMs: 30_000, maxStdoutBytes: 64_000 }).catch(() => null)
+    return res && res.exitCode === 0 ? res.stdout.toString('utf8').trim() : null
+  }
+  const headRef = headInput?.trim() || 'HEAD'
+  if (!SAFE_GIT_REF_INPUT.test(headRef)) {
+    return { ok: false, message: 'Invalid head revision.' }
+  }
+  const head = await readGit(['rev-parse', '--verify', `${headRef}^{commit}`])
+  if (!head || !/^[a-f0-9]{40,64}$/.test(head)) {
+    return { ok: false, message: `Could not resolve head commit "${headRef}" in ${folder}.` }
+  }
+  const branch = await readGit(['symbolic-ref', '--quiet', '--short', 'HEAD'])
+
+  if (baseInput && baseInput.trim()) {
+    const baseRef = baseInput.trim()
+    if (!SAFE_GIT_REF_INPUT.test(baseRef)) {
+      return { ok: false, message: 'Invalid base revision.' }
+    }
+    // Preserve the exact target branch tip SHA (`rev-parse`) for PR base / live forge verification,
+    // while computing `mergeBase` separately when available.
+    const targetTip = await readGit(['rev-parse', '--verify', `${baseRef}^{commit}`])
+    const merged = await readGit(['merge-base', targetTip ?? baseRef, head])
+    const resolvedBase = targetTip ?? merged
+    if (!resolvedBase || !/^[a-f0-9]{40,64}$/.test(resolvedBase)) {
+      return { ok: false, message: `Could not resolve base revision "${baseRef}" in ${folder}. Fetch the target branch first or pass a full commit SHA.` }
+    }
+    return { ok: true, head, base: resolvedBase, mergeBase: merged ?? resolvedBase, branch }
+  }
+
+  for (const candidate of ['refs/remotes/origin/HEAD', 'refs/remotes/origin/main', 'refs/remotes/origin/master', 'main', 'master']) {
+    const targetTip = await readGit(['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`])
+    if (!targetTip || !/^[a-f0-9]{40,64}$/.test(targetTip)) continue
+    const mb = await readGit(['merge-base', candidate, head])
+    if (targetTip !== head || (mb && mb !== head)) {
+      return { ok: true, head, base: targetTip, mergeBase: mb ?? targetTip, branch }
+    }
+  }
+  const parent = await readGit(['rev-parse', '--verify', '--quiet', `${head}~1^{commit}`])
+  if (parent && /^[a-f0-9]{40,64}$/.test(parent) && parent !== head) {
+    return { ok: true, head, base: parent, mergeBase: parent, branch }
+  }
+  return {
+    ok: false,
+    message: 'Could not infer a distinct base commit for HEAD; pass the target branch or base SHA explicitly (e.g. -Base origin/main or base: "origin/main").',
+  }
+}
+
+const tempSeatTimers = new Map<string, { timer: NodeJS.Timeout; finished: Promise<void>; finish: () => void }>()
+const tempGroupVerifyQueues = new Map<string, Promise<void>>()
+
+function tempSeatTimerKey(seat: Pick<TempReviewerSeat, 'groupId' | 'id' | 'generation'>): string {
+  return `${seat.groupId}:${seat.id}:${seat.generation}`
+}
+
+export function clearTempSeatTimer(seat: Pick<TempReviewerSeat, 'groupId' | 'id' | 'generation'>): void {
+  clearTempSeatTimerByKey(tempSeatTimerKey(seat))
+}
+
+function clearTempSeatTimerByKey(key: string): void {
+  const existing = tempSeatTimers.get(key)
+  if (existing) {
+    clearTimeout(existing.timer)
+    tempSeatTimers.delete(key)
+    existing.finish()
+  }
+}
+
+export function reviewerTimeoutOverrideMs(): number | null {
+  return prReviewerTimeoutOverrideMs(process.env.COPILOT_DESKTOP_REVIEWER_TIMEOUT_MS)
+}
+
+const tempSeatTabCloses = new Map<string, Promise<void>>()
+
+export function stopAndCloseTempReviewerTabOnly(seat: TempReviewerSeat): Promise<void> {
+  clearTempSeatTimer(seat)
+  const key = `${seat.groupId}:${seat.id}`
+  const tabId = seat.tabId
+  seat.tabId = null
+  const previous = tempSeatTabCloses.get(key) ?? Promise.resolve()
+  const next = previous.catch(() => {}).then(async () => {
+    if (!tabId) return
+    const managed = managedTabs.get(tabId)
+    if (managed?.session.lastSessionId) {
+      seat.lastSessionId = managed.session.lastSessionId
+    }
+    const pid = managed?.session.processId ?? tabsState.tabs.find((t) => t.id === tabId)?.processId ?? null
+    if (process.platform === 'win32') await managed?.session.stop().catch(() => {})
+    else if (pid && pid > 1) {
+      await killProcessTree(pid).catch(() => {})
+    }
+    if (tabsState.tabs.some((tab) => tab.id === tabId)) {
+      await closeSessionTab(tabId).catch(() => {})
+    }
+  })
+  tempSeatTabCloses.set(key, next)
+  void next.finally(() => {
+    if (tempSeatTabCloses.get(key) === next) tempSeatTabCloses.delete(key)
+  })
+  return next
+}
+
+export async function cleanupTempReviewerSeat(seat: TempReviewerSeat): Promise<void> {
+  const pendingLaunch = cancelTempSeatLaunch(seat)
+  await stopAndCloseTempReviewerTabOnly(seat)
+  if (pendingLaunch) await pendingLaunch
+  await stopAndCloseTempReviewerTabOnly(seat)
+  await withTempSeatArea(seat, () => cleanupTempReviewerAreaOnly(seat))
+}
+
+export async function teardownTempReviewerSeats(seats: readonly TempReviewerSeat[]): Promise<void> {
+  for (const seat of seats) {
+    await cleanupTempReviewerSeat(seat)
+  }
+  broadcastState()
+}
+
+export function explicitHttpOriginFromGitOrigin(rawOrigin: string): string | null {
+  if (!/^http:\/\//i.test(rawOrigin.trim())) return null
+  try {
+    return new URL(rawOrigin.trim()).origin.toLowerCase()
+  } catch {
+    return null
+  }
+}
+
+export function requireDeliveryEvidence(
+  pull: Pick<TempReviewerGroup, 'prNumber' | 'deliveryTarget'>,
+  loaded: Awaited<ReturnType<typeof loadForgeEvidenceForGroup>>,
+  head: string,
+  base: string,
+): void {
+  if (pull.deliveryTarget && (pull.prNumber === null || !loaded.supported
+    || !matchesDeliveryPull(loaded.snapshot, pull.deliveryTarget, pull.prNumber, head, base))) {
+    throw new Error('The host could not verify the open PR, its author, and the exact agreed repository, branches, and revisions.')
+  }
+}
+
+export async function reconcileTempReviewerSeatEvidence(
+  group: TempReviewerGroup,
+  seat: TempReviewerSeat,
+  trigger: 'completed' | 'crashed' | 'receipt' | 'idle',
+  eventContext?: { expectedRound: number; expectedGeneration: string },
+): Promise<MeetingResponse> {
+  // Snapshot the originating round & seat generation BEFORE waiting on the per-group verification queue!
+  const expectedRound = eventContext?.expectedRound ?? group.round
+  const expectedGeneration = eventContext?.expectedGeneration ?? seat.generation
+  const deadline = tempSeatTimers.get(tempSeatTimerKey(seat))
+  const prev = tempGroupVerifyQueues.get(group.id) ?? Promise.resolve()
+  let result: MeetingResponse = { ok: false, message: 'Verification skipped.' }
+  const next = prev.catch(() => {}).then(async () => {
+    result = await reconcileSeatWithEvidenceLoader({
+      registry: tempReviewers,
+      group,
+      seat,
+      trigger,
+      expectedRound,
+      expectedGeneration,
+      isShuttingDown: shuttingDown,
+      // Rechecked after the forge read too: a Retry can cancel the launch while this event is being reconciled.
+      isSuperseded: () => tempSeatLaunchCancelled(seat),
+      onClearTimer: clearTempSeatTimer,
+      onBroadcast: broadcastState,
+      loadEvidence: async () => {
+        // A stalled read must release the verification queue when its seat times out or is replaced.
+        const read = loadForgeEvidenceForGroup(group)
+        const loaded = deadline ? await Promise.race([read, deadline.finished]) : await read
+        if (!loaded) throw new Error('Reviewer verification ended.')
+        requireDeliveryEvidence(group, loaded, group.head, group.base)
+        if (!loaded.supported) return { supported: false }
+        const verified = verifySeatOutcomeFromSnapshot({
+          snapshot: loaded.snapshot,
+          tag: seat.tag,
+          requireExactReviewerTags: group.requireExactReviewerTags,
+          head: group.head,
+          base: group.base,
+          baseMovedInGroup: group.baseMovedInGroup,
+          roundStartedAtMs: seat.roundStartedAt,
+          marker: group.marker,
+          claimedEvidenceKeys: group.claimedEvidenceKeys,
+          receipt: seat.submittedReceipt,
+        })
+        return { supported: true, verified }
+      },
+    })
+  })
+  tempGroupVerifyQueues.set(group.id, next)
+  void next.finally(() => {
+    if (tempGroupVerifyQueues.get(group.id) === next) tempGroupVerifyQueues.delete(group.id)
+  })
+  await next
+  return result
+}
+
+export async function handleTempSeatRequest(payload: Record<string, unknown>, channel: 'receipt' | 'progress'): Promise<MeetingResponse> {
+  const groupId = typeof payload.groupId === 'string' ? payload.groupId : ''
+  const cli = payload.cli
+  const seatId = typeof payload.seatId === 'string' ? payload.seatId : ''
+  const generation = typeof payload.generation === 'string' ? payload.generation : ''
+  const seatToken = typeof payload.seatToken === 'string' ? payload.seatToken : ''
+  const round = Number(payload.round)
+  const head = typeof payload.head === 'string' ? payload.head.toLowerCase() : ''
+  const base = typeof payload.base === 'string' ? payload.base.toLowerCase() : ''
+  if (!groupId || !seatId || !isReviewerCli(cli) || !/^[a-f0-9]{64}$/.test(seatToken)) {
+    return { ok: false, message: 'Invalid seat receipt parameters.' }
+  }
+  const group = tempReviewers.group(groupId)
+  const seat = group?.requiredSeats.get(seatId)
+  if (!group || group.stage === 'ended' || !seat || seat.cli !== cli || !seat.seatReceiptTokenHash) {
+    return { ok: false, message: 'This temporary reviewer seat is no longer active.' }
+  }
+  const candidateHash = hashSeatReceiptToken(seatToken)
+  if (!constantTimeTokenEqual(candidateHash, seat.seatReceiptTokenHash)) {
+    return { ok: false, message: 'Seat receipt token did not match.' }
+  }
+  if (seat.generation !== generation || group.round !== round || group.head !== head || group.base !== base) {
+    return { ok: false, message: 'Stale seat receipt for an earlier round or revision.' }
+  }
+  if (channel === 'progress') {
+    const fields = ['groupId', 'seatId', 'cli', 'generation', 'round', 'head', 'base', 'seatToken', 'attempt', 'report']
+    if (payload.round !== round || Object.keys(payload).some(key => !fields.includes(key))
+      || tempSeatLaunchCancelled(seat) || !tempReviewers.recordProgress(seat, payload.attempt, payload.report)) {
+      return { ok: false, message: 'Invalid or stale verification progress.' }
+    }
+    scheduleActivityBroadcast()
+    return { ok: true, message: 'Recorded verification progress.' }
+  }
+  const kind = payload.kind
+  const remoteId = Number(payload.remoteId)
+  const itemType = typeof payload.itemType === 'string' ? payload.itemType : undefined
+  if ((itemType !== undefined && !['review', 'inline', 'issue', 'any'].includes(itemType))
+    || (kind !== 'approved' && kind !== 'findings') || !Number.isSafeInteger(remoteId) || remoteId < 1) {
+    return { ok: false, message: 'Invalid seat receipt parameters.' }
+  }
+  const receipt = { kind, remoteId, ...(itemType ? { itemType } : {}) } as const
+  return submitSeatReceipt(seat, receipt, () => reconcileTempReviewerSeatEvidence(group, seat, 'receipt', {
+    expectedRound: round,
+    expectedGeneration: generation,
+  }))
+}
+
+let interactiveSeatReconciler: NodeJS.Timeout | null = null
+let reconcilingInteractiveSeats = false
+/**
+ * An interactive reviewer seat does not exit when its review is posted and reports no idle state, so once a minute the
+ * PR host is asked whether the review of each such running seat is there. Nothing found changes nothing: the seat keeps
+ * running until its receipt, a later check or the round timer.
+ */
+function ensureInteractiveSeatReconciler(): void {
+  if (interactiveSeatReconciler) return
+  interactiveSeatReconciler = setInterval(() => {
+    if (reconcilingInteractiveSeats || shuttingDown()) return
+    reconcilingInteractiveSeats = true
+    void (async () => {
+      try {
+        for (const { group, seat } of interactiveSeatsToReconcile(tempReviewers.list())) {
+          await reconcileTempReviewerSeatEvidence(group, seat, 'idle', { expectedRound: group.round, expectedGeneration: seat.generation }).catch(() => {})
+        }
+      } finally { reconcilingInteractiveSeats = false }
+    })()
+  }, 60_000)
+  interactiveSeatReconciler.unref?.()
+}
+
+export function startTempSeatRoundTimer(group: TempReviewerGroup, seat: TempReviewerSeat, timeoutMs: number): void {
+  clearTempSeatTimer(seat)
+  ensureInteractiveSeatReconciler()
+  const expectedGen = seat.generation
+  const expectedRound = group.round
+  const key = tempSeatTimerKey(seat)
+  let finish!: () => void
+  const finished = new Promise<void>(resolve => { finish = resolve })
+  const deadline = { timer: setTimeout(checkAtDeadline, timeoutMs), finished, finish }
+  deadline.timer.unref?.()
+  tempSeatTimers.set(key, deadline)
+
+  function stillActive(): boolean {
+    return tempSeatTimers.get(key) === deadline
+      && !shuttingDown()
+      && group.stage !== 'ended'
+      && group.round === expectedRound
+      && group.requiredSeats.get(seat.id) === seat
+      && seat.generation === expectedGen
+      && (seat.lifecycle === 'starting' || seat.lifecycle === 'running')
+      && !tempSeatLaunchCancelled(seat)
+  }
+
+  function checkAtDeadline(): void {
+    if (!stillActive()) return expire()
+    // Allow a last-minute post to count, but never wait indefinitely behind another seat or a slow forge.
+    deadline.timer = setTimeout(expire, Math.min(5_000, timeoutMs))
+    deadline.timer.unref?.()
+    void reconcileTempReviewerSeatEvidence(group, seat, 'idle', {
+      expectedRound, expectedGeneration: expectedGen,
+    }).then(expire, expire)
+  }
+
+  function expire(): void {
+    if (tempSeatTimers.get(key) !== deadline) return
+    const active = stillActive()
+    clearTempSeatTimerByKey(key)
+    if (!active) return
+    tempReviewers.recordSeatOutcome(seat, 'timed-out', {
+      error: `Reviewer timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s without completing its PR review; click Retry or Dismiss.`,
+    })
+    const launch = tempSeatLaunchesInFlight.get(seat)
+    if (launch) launch.cancel.timedOut = true
+    const snapshot = snapshotReviewerSeat(seat)
+    const closing = stopAndCloseTempReviewerTabOnly(seat)
+    broadcastState()
+    observe(closing.then(async () => {
+      await shutdownActiveReviewerSeats([snapshot], reviewReservations(), undefined, withTempSeatArea)
+      broadcastState()
+    }), 'Could not clean up a timed-out PR reviewer')
+  }
+}
+
+/**
+ * Each seat's launch still in flight, settled either way, with the token that cancels it: a round that reuses or
+ * replaces the seat cancels it and waits for it first.
+ */
+export interface TempSeatLaunchControl {
+  cancelled: boolean
+  timedOut?: boolean
+  controller: AbortController
+}
+
+const tempSeatLaunchesInFlight = new WeakMap<TempReviewerSeat, { settled: Promise<void>; cancel: TempSeatLaunchControl }>()
+
+/**
+ * The generation of each seat whose takeover (by a round or a Retry) has begun. It stays recorded through the teardown
+ * until the seat gets a new generation, so nothing its old tab does in between is taken as a verdict.
+ */
+const supersededTempSeatGenerations = new WeakMap<TempReviewerSeat, string>()
+
+/** The seat's current launch has been cancelled or its takeover has begun, and it has no new generation yet. */
+export function tempSeatLaunchCancelled(seat: TempReviewerSeat): boolean {
+  return tempSeatLaunchesInFlight.get(seat)?.cancel.cancelled === true || supersededTempSeatGenerations.get(seat) === seat.generation
+}
+
+/** A launch and an in-place Copilot refresh must rotate the receipt, disposable folder and brief together. */
+export async function writeTempReviewerBrief(group: TempReviewerGroup, seat: TempReviewerSeat, area: ReviewerArea, round: number) {
+  const generation = seat.generation
+  const assertCurrent = () => {
+    if (group.round !== round || group.stage === 'ended' || !group.consentGranted || group.requiredSeats.get(seat.id) !== seat
+      || seat.generation !== generation || seat.area !== area || tempSeatLaunchCancelled(seat)) {
+      throw new Error('Temporary review changed during preparation.')
+    }
+  }
+  const { tools } = bundledPrWorkflows()
+  const seatStateDir = join(area.helper, 'pr-state')
+  const seatReceiptPath = join(area.helper, 'seat-receipt.json')
+  const briefPath = join(area.helper, 'reviewer-brief.md')
+  await mkdir(seatStateDir, { recursive: true, mode: 0o700 })
+  const port = await meetingControl.port()
+  assertCurrent()
+  const verification = await startVerificationAttempt(area.root, group.verificationMode)
+  assertCurrent()
+  const seatToken = randomBytes(32).toString('hex')
+  seat.verification = verification
+  seat.seatReceiptTokenHash = hashSeatReceiptToken(seatToken)
+  seat.submittedReceipt = null
+  seat.roundStartedAt = Date.now()
+  await writeFile(seatReceiptPath, JSON.stringify({
+    port,
+    seatToken,
+    attempt: verification.id,
+    verificationMode: group.verificationMode,
+    groupId: group.id,
+    seatId: seat.id,
+    cli: seat.cli,
+    generation: seat.generation,
+    round: group.round,
+    head: group.head,
+    base: group.base,
+  }), { encoding: 'utf8', mode: 0o600 })
+  assertCurrent()
+  const deferral = rememberMinorDeferral(group, round)
+  // Keep this round's budget and timer in sync even if Settings changes during launch.
+  const timeoutMs = reviewerTimeoutOverrideMs() ?? desktopConfig.prReviewerTimeoutMinutes * 60_000
+  await writeFile(briefPath, buildReviewerBrief({
+    tag: seat.tag,
+    repository: group.repository,
+    prLabel: group.prLabel,
+    prNumber: group.prNumber,
+    prUrl: group.prUrl,
+    round,
+    head: group.head,
+    base: group.base,
+    marker: group.marker,
+    reviewPrSkillPath: join(tools, 'skills', 'review-pr', 'SKILL.md'),
+    prToolsDir: tools,
+    seatStateDir,
+    checkoutPath: area.checkout,
+    roundHistory: group.roundHistory,
+    priorHead: seat.priorHead ?? null,
+    forceFullDiff: group.baseMovedInGroup || group.skippedSeatsForHead.has(seat.id),
+    seatReceiptConfigPath: seatReceiptPath,
+    verificationAttempt: verification.id,
+    verificationMode: group.verificationMode,
+    ...(verification.warning ? { verificationWarning: verification.warning } : {}),
+    timeoutMs,
+    ...deferral,
+  }), { encoding: 'utf8', mode: 0o600 })
+  assertCurrent()
+  return { tools, seatStateDir, seatReceiptPath, briefPath, timeoutMs, deferralRounds: deferral.minorDeferralRounds }
+}
+
+const linuxPosts = new WeakMap<TempReviewerSeat, { body: string; generation: string; round: number; followUps: string[] }>()
+
+async function runLinuxPullSeat(group: TempReviewerGroup, seat: TempReviewerSeat, profile: WorkspaceProfile,
+  guard: WslReviewGuard, cancel: TempSeatLaunchControl) {
+  const { generation, tag } = seat
+  const { round, head, base } = group
+  const { signal } = cancel.controller
+  const current = () => !signal.aborted && !shuttingDown() && group.stage !== 'ended' && group.round === round
+    && linuxPulls.get(group) === guard && group.requiredSeats.get(seat.id) === seat && seat.generation === generation
+    && (seat.lifecycle === 'starting' || seat.lifecycle === 'running')
+  const check = () => { if (!current()) throw new Error('Linux review cancelled.') }
+  let client: WslClient | undefined
+  let closing: Promise<void> | undefined
+  const close = () => closing ??= (async () => {
+    if (!client) return
+    try { await client.call({ op: 'reviewer-close' }) }
+    catch { operationNotice('Could not confirm Linux PR reviewer cleanup. Inspect /tmp/copilot-local-review-* in the distribution.') }
+    finally { client.close() }
+  })()
+  const stop = () => { void close() }
+  signal.addEventListener('abort', stop, { once: true })
+  const timer = setTimeout(() => {
+    if (!current()) return
+    cancel.timedOut = true
+    cancel.controller.abort()
+    tempReviewers.revokeSeat(seat, 'timed-out', 'Linux reviewer timed out. Check the PR and Retry.')
+    broadcastState()
+  }, reviewerTimeoutOverrideMs() ?? desktopConfig.prReviewerTimeoutMinutes * 60_000)
+  try {
+    if (!profile.wsl) throw new Error('The Linux workspace changed.')
+    const { snapshot, pin } = await refreshLinuxPull(guard)
+    check()
+    client = wsl.reviewer({ ...profile.wsl, root: group.projectPath }, () => {})
+    const { model, reasoningEffort } = seat.cli === 'copilot' ? seat.launch : seat.config
+    const reviewer = { id: seat.id, cli: seat.cli, ...(model ? { model } : {}), ...(reasoningEffort ? { reasoningEffort } : {}) }
+    const path = await client.call({ op: 'reviewer-open', code: pin, reviewer }, check)
+    check()
+    if (typeof path !== 'string' || !/^\/tmp\/copilot-local-review-[a-zA-Z0-9]{6}$/.test(path)) throw new Error('Invalid Linux reviewer checkout.')
+    seat.checkedOut = head
+    seat.checkedOutBase = base
+    seat.lifecycle = 'running'
+    seat.roundStartedAt = Date.now()
+    broadcastState()
+    const deferred = minorDeferralActive(rememberMinorDeferral(group, round).minorDeferralRounds, round)
+    // Trust only this seat's previous verified publication, never host-supplied PR text.
+    const pendingFollowUps = linuxPosts.get(seat)?.followUps ?? []
+    const reply = await client.call({ op: 'reviewer-turn', turn: {
+      deferral: deferred, pendingFollowUps,
+      mode: 'pr', kind: 'post', round, verification: group.verificationMode, snapshot: '', changes: '',
+      post: JSON.stringify({ url: group.prUrl, head, base, reviewContext: snapshot.reviewContext,
+        history: group.roundHistory, allowMinorFollowUps: deferred }),
+      replies: JSON.stringify(snapshot.items),
+    } }, check)
+    check()
+    const { body, kind, followUps } = linuxVerdict(reply, tag, head, base, generation, deferred, pendingFollowUps)
+    const workspace = await guard.client()
+    const remoteId = await workspace.call({ op: 'pull-publish', pull: guard.pull, body, actor: String(snapshot.actorId) },
+      check, async () => current() && await guard.client() === workspace && current())
+    check()
+    const live = await refreshLinuxPull(guard)
+    check()
+    if (!exactLinuxPost(live.snapshot, remoteId, body)) throw new Error('The PR verdict was changed or removed.')
+    const receipt = { kind, remoteId, itemType: 'issue' }
+    const verified = verifySeatOutcomeFromSnapshot({ snapshot: live.snapshot, head, base, tag, receipt,
+      requireExactReviewerTags: true, baseMovedInGroup: group.baseMovedInGroup, marker: group.marker,
+      claimedEvidenceKeys: group.claimedEvidenceKeys, roundStartedAtMs: seat.roundStartedAt })
+    if (verified?.verdict !== kind) throw new Error('Could not verify the reviewer verdict against the live PR.')
+    seat.submittedReceipt = receipt
+    linuxPosts.set(seat, { body, generation, round, followUps })
+    tempReviewers.recordSeatOutcome(seat, kind, { claimedKeys: verified.claimedKeys })
+  } catch (error) {
+    if (current()) tempReviewers.revokeSeat(seat, 'failed', error instanceof Error ? error.message : 'Linux PR review failed.')
+  } finally {
+    clearTimeout(timer)
+    signal.removeEventListener('abort', stop)
+    await close()
+    broadcastState()
+  }
+}
+
+export async function launchTempReviewerSeat(
+  group: TempReviewerGroup,
+  seat: TempReviewerSeat,
+  profile: WorkspaceProfile,
+  options?: { reuseArea?: boolean },
+): Promise<void> {
+  const cancel: TempSeatLaunchControl = { cancelled: false, controller: new AbortController() }
+  const linux = linuxPulls.get(group)
+  const run = linux ? runLinuxPullSeat(group, seat, profile, linux, cancel)
+    : launchTempReviewerSeatNow(group, seat, profile, cancel, options)
+  const entry = { settled: run.then(() => {}, () => {}), cancel }
+  tempSeatLaunchesInFlight.set(seat, entry)
+  if (linux) {
+    void entry.settled.then(() => {
+      if (tempSeatLaunchesInFlight.get(seat) === entry) tempSeatLaunchesInFlight.delete(seat)
+    })
+    return
+  }
+  try {
+    await run
+  } catch (error) {
+    // Cancelled by whoever is taking the seat over (a round or a Retry): its own cleanup has run, and the seat is
+    // theirs to report on, so this is no failure.
+    if (cancel.cancelled) return
+    throw error
+  } finally {
+    if (tempSeatLaunchesInFlight.get(seat) === entry) tempSeatLaunchesInFlight.delete(seat)
+  }
+}
+
+/** Per seat, the teardown or area handover in progress: the next one waits for it, so no two touch one area at once. */
+const tempSeatAreaWork = new WeakMap<TempReviewerSeat, Promise<unknown>>()
+
+export function withTempSeatArea<T>(seat: TempReviewerSeat, work: () => Promise<T>): Promise<T> {
+  const previous = tempSeatAreaWork.get(seat) ?? Promise.resolve()
+  const next = previous.catch(() => {}).then(work)
+  const tail = next.catch(() => {})
+  tempSeatAreaWork.set(seat, tail)
+  void tail.then(() => { if (tempSeatAreaWork.get(seat) === tail) tempSeatAreaWork.delete(seat) })
+  return next
+}
+
+export function cancelTempSeatLaunch(seat: TempReviewerSeat): Promise<void> | null {
+  supersededTempSeatGenerations.set(seat, seat.generation)
+  const inFlight = tempSeatLaunchesInFlight.get(seat)
+  if (!inFlight) return null
+  inFlight.cancel.cancelled = true
+  inFlight.cancel.controller.abort()
+  return inFlight.settled
+}
+
+/**
+ * Cancel a seat's earlier launch and wait for it, cleanup and reservation release included, to finish. It stops at its
+ * next cancellation check; every wait before that is bounded (Git runs time out), so this ends.
+ */
+export async function settleTempSeatLaunch(seat: TempReviewerSeat): Promise<void> {
+  await cancelTempSeatLaunch(seat)
+}
+
+/**
+ * The deferral setting for a brief of this review's round, read once. A round that allows it is remembered, so later
+ * rounds keep carrying the follow-ups already recorded even after the setting is turned off or its round raised.
+ */
+function rememberMinorDeferral(group: TempReviewerGroup, round: number): { minorDeferralRounds: number | null; minorDeferralSeen: boolean } {
+  const rounds = minorDeferralRounds(desktopConfig)
+  if (minorDeferralActive(rounds, round)) group.minorDeferralSeen = true
+  return { minorDeferralRounds: rounds, minorDeferralSeen: group.minorDeferralSeen === true }
+}
+
+export function tempGroupStatusPayload(group: TempReviewerGroup, hostKey?: string): string {
+  const parsed = JSON.parse(tempReviewers.statusPayload(group)) as Record<string, unknown>
+  // The author's view of the minor-finding deferral: null while the setting is off.
+  const afterRounds = minorDeferralRounds(desktopConfig)
+  const minorDeferral = afterRounds === null ? null : { afterRounds, active: minorDeferralActive(afterRounds, group.round) }
+  return JSON.stringify({ ...parsed, minorDeferral, ...(hostKey ? { hostKey } : {}) })
+}
+
+export async function refreshLinuxPull(guard: WslReviewGuard, metadata = false, handoff = false) {
+  const result = await (await guard.client()).call({ op: 'pull-check', pull: guard.pull, metadata, handoff })
+  // Only the round-limit note follows moving tips. Keep the original review pin for every other read.
+  const expected = handoff ? { ...guard.pull, head: result.snapshot.head, base: result.snapshot.base } : guard.pull
+  if (!validLinuxPull(expected, result, guard.checked.snapshot)) throw new Error('The Linux pull request or account changed.')
+  return result
+}
+
+// Source access is automatic. Launching new repository-supplied CLI hooks would execute
+// PR code before a reviewer can inspect it. Reject that revision before mutating any seat.
+function reviewerConfigProblem(inspection: Awaited<ReturnType<typeof inspectReviewCommitAgentConfigs>>, group?: TempReviewerGroup): string | null {
+  if (!inspection.complete) return 'Could not inspect the review revision for CLI/MCP startup configuration.'
+  const changed = new Set(inspection.modifiedAgentConfigs)
+  if (group) for (const path of undisclosedAgentConfigs(group, inspection.presentAgentConfigObjects)) changed.add(path)
+  return changed.size ? 'Cannot launch hidden reviewers with changed CLI/MCP startup configuration: ' + [...changed].join(', ') : null
+}
+
+export async function startTempReviewersFlow(options: {
+  wsl?: WslReviewGuard & { bind(group: TempReviewerGroup): void }
+  profile: WorkspaceProfile
+  hostTabId: string | null
+  hostSessionId: string | null
+  checkoutFolder: string
+  nestedCheckout?: boolean
+  prInput?: string | undefined
+  prUrlInput?: string | undefined
+  retryOf?: string | undefined
+  personTurn?: object | undefined
+  headInput?: string | undefined
+  baseInput?: string | undefined
+  context?: string | undefined
+  hostCurrent?: () => boolean
+  includeHostKey: boolean
+  askedFromPrompt?: { number: number | null; repository: string | null; prUrl?: string | null } | null
+  delivery?: { grant: DeliveryGrant; current: () => boolean }
+}): Promise<{ ok: boolean; message: string; hostKey?: string }> {
+  const session = options.hostTabId ? managedTabs.get(options.hostTabId)?.session : undefined
+  const hostLaunch = session && tempReviewers.hostLaunch(session, options.hostSessionId)
+  const runner = options.wsl ? null : await meetingGitRunner()
+  if ((!runner && !options.wsl) || options.profile.general) {
+    return { ok: false, message: 'Start temporary PR reviewers in a Git workspace project.' }
+  }
+  // A workspace whose own list is empty starts no reviewers, never the global ones; refuse before any host work. A
+  // review already running for this tab still answers with its status below.
+  const emptyOverride = emptyReviewerOverrideError(options.profile)
+  if (emptyOverride && !(options.hostTabId && tempReviewers.activeForHost(options.hostTabId))) return { ok: false, message: emptyOverride }
+  let parsedPr: ReturnType<typeof parseAnyPullRequestInput> | null = null
+  const rawPr = options.prInput?.trim() || options.prUrlInput?.trim() || options.askedFromPrompt?.prUrl || (options.askedFromPrompt?.number !== null && options.askedFromPrompt?.number !== undefined ? String(options.askedFromPrompt.number) : '')
+  if (rawPr) {
+    try {
+      parsedPr = parseAnyPullRequestInput(rawPr)
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : 'Invalid pull request identifier.' }
+    }
+  }
+  if (options.prUrlInput && options.prUrlInput.trim() && (!parsedPr || !parsedPr.prUrl)) {
+    try {
+      const parsedUrl = parseAnyPullRequestInput(options.prUrlInput.trim())
+      if (parsedPr && parsedPr.number !== null && parsedUrl.number !== null && parsedPr.number !== parsedUrl.number) {
+        return { ok: false, message: `Conflicting PR numbers: ${parsedPr.number} vs ${parsedUrl.number}.` }
+      }
+      parsedPr = {
+        number: parsedPr?.number ?? parsedUrl.number,
+        prLabel: parsedPr?.prLabel ?? parsedUrl.prLabel,
+        prUrl: parsedUrl.prUrl,
+        repository: parsedUrl.repository ?? parsedPr?.repository ?? null,
+      }
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : 'Invalid pr_url.' }
+    }
+  }
+  if (options.askedFromPrompt) {
+    if (options.askedFromPrompt.number !== null && parsedPr?.number !== null && parsedPr?.number !== undefined && options.askedFromPrompt.number !== parsedPr.number) {
+      return { ok: false, message: `The prompt asked for #${options.askedFromPrompt.number}, not #${parsedPr.number}.` }
+    }
+    if (options.askedFromPrompt.repository && parsedPr?.repository && options.askedFromPrompt.repository.toLowerCase() !== parsedPr.repository.toLowerCase()) {
+      return { ok: false, message: `The prompt asked for ${options.askedFromPrompt.repository}, not ${parsedPr.repository}.` }
+    }
+  }
+
+  const topLevelRes = await runner?.run({ cwd: options.checkoutFolder, args: ['rev-parse', '--show-toplevel'], kind: 'read', disableHooks: true, timeoutMs: 30_000, maxStdoutBytes: 64_000 }).catch(() => null)
+  const topLevel = topLevelRes?.exitCode === 0 ? topLevelRes.stdout.toString('utf8').trim() : ''
+  const checkoutRoot = options.wsl ? options.checkoutFolder : resolve(topLevel || options.checkoutFolder)
+  if (!options.wsl && options.nestedCheckout && (!topLevel || !isLocalFilesystemPath(topLevel)
+    || !await isSameFolder(checkoutRoot, options.checkoutFolder))) {
+    return { ok: false, message: 'Pass the exact Git checkout root inside this workspace.' }
+  }
+
+  const originRes = await runner?.run({ cwd: checkoutRoot, args: ['remote', 'get-url', 'origin'], kind: 'read', disableHooks: true, timeoutMs: 30_000, maxStdoutBytes: 64_000 }).catch(() => null)
+  const origin = options.wsl?.origin ?? (originRes && originRes.exitCode === 0 ? originRes.stdout.toString('utf8').trim() : '')
+  if (!origin) {
+    return { ok: false, message: 'This workspace has no Git remote "origin". Push your branch and open a pull request on your Git host first.' }
+  }
+  const repository = parsedPr?.repository ?? options.askedFromPrompt?.repository ?? repositoryLabelFromOrigin(origin, options.profile.name)
+  if (options.wsl && (origin !== options.wsl.origin || !options.wsl.current())) return { ok: false, message: 'The WSL checkout changed.' }
+
+  const revisions = options.wsl ? { ok: true as const, head: options.wsl.pull.head, base: options.wsl.pull.base } : await resolveGitRevisionsForReview(runner!, checkoutRoot, options.headInput, options.baseInput)
+  if (!revisions.ok) return { ok: false, message: revisions.message }
+
+  const prNumber = parsedPr?.number ?? options.askedFromPrompt?.number ?? null
+  const ghRepo = githubRemoteRepository(origin)
+  const prUrl = parsedPr?.prUrl ?? options.askedFromPrompt?.prUrl ?? (prNumber !== null && ghRepo ? `https://github.com/${ghRepo}/pull/${prNumber}` : null)
+  if (prNumber === null && !prUrl) {
+    return {
+      ok: false,
+      message: 'Pass the pull request number or URL (for example -Pr 12 or pr: "http://omaha:3001/org/repo/pulls/12"). Local branch-only reviews are not supported.',
+    }
+  }
+  if (options.nestedCheckout && (!prUrl || prNumber === null || !reviewOriginMatchesPull(origin, prUrl, prNumber))) {
+    return { ok: false, message: 'Pass a pull request URL matching the selected checkout’s Git remote "origin".' }
+  }
+  // A metadata outage cannot make a different repository's URL match this checkout.
+  if (ghRepo && prNumber !== null && prUrl && githubPullUrlKey(prUrl) !== `https://github.com/${ghRepo}/pull/${prNumber}`.toLowerCase()) {
+    return { ok: false, message: 'The reviewer URL does not match the GitHub pull request.' }
+  }
+  if (!ghRepo && !options.nestedCheckout && prNumber !== null && prUrl && !reviewOriginMatchesPull(origin, prUrl, prNumber, 'allow-custom-path')) {
+    return { ok: false, message: 'The pull request URL does not match this checkout’s Git remote "origin".' }
+  }
+  const prLabel = parsedPr?.prLabel ?? (prNumber !== null ? `PR #${prNumber}` : 'PR')
+  const deliveryTarget = options.delivery?.grant.target
+
+  if (options.delivery && deliveryTarget) {
+    const { grant } = options.delivery
+    if (origin !== grant.origin || prNumber === null || !prUrl
+      || !deliveryPullUrlMatches(origin, prUrl, prNumber, deliveryTarget)) {
+      return { ok: false, message: 'The PR or Git origin does not match the agreed delivery.' }
+    }
+  }
+
+  if (options.hostTabId) {
+    const existingForHost = tempReviewers.activeForHost(options.hostTabId)
+    if (existingForHost && options.wsl) return { ok: false, message: 'Another review is already active.' }
+    const samePull = existingForHost !== null && (
+      (prNumber !== null && existingForHost.prNumber !== null && existingForHost.repository.toLowerCase() === repository.toLowerCase() && existingForHost.prNumber === prNumber)
+      || (prUrl !== null && existingForHost.prUrl !== null && normalizePullUrlKey(existingForHost.prUrl) === normalizePullUrlKey(prUrl))
+    )
+    if (existingForHost && samePull) {
+      if (options.retryOf !== undefined) return { ok: false, message: 'A review is already active. Check status or wait to recover the running review.' }
+      if (deliveryTarget) return { ok: false, message: 'Stop the existing PR review before starting the agreed delivery review.' }
+      if (options.nestedCheckout && !await isSameFolder(existingForHost.projectPath, checkoutRoot)) {
+        return { ok: false, message: 'This tab is already reviewing the pull request from a different checkout.' }
+      }
+      return { ok: true, message: tempGroupStatusPayload(existingForHost) }
+    }
+  }
+  if (prNumber !== null && (linuxReviews?.has(repository,prNumber) || followups?.list().some((g) => g.enabled && g.role === 'reviewer' && g.repository.toLowerCase() === repository.toLowerCase() && g.number === prNumber))) {
+    return { ok: false, message: `${repository} ${prLabel} already has an active standalone review loop.` }
+  }
+
+  // Checked again with the list it guards: Settings can have changed while the revisions above were looked up.
+  const emptyOverrideNow = emptyReviewerOverrideError(options.profile)
+  if (emptyOverrideNow) return { ok: false, message: emptyOverrideNow }
+  const { entries } = workspaceReviewerList(options.profile, desktopConfig.reviewerEntries)
+  const clis = entries.map((entry) => entry.cli)
+  const allowAll = !options.wsl && desktopConfig.reviewerAllowAll
+  if (!options.wsl && !allowAll && clis.includes('copilot') && options.profile.permissionPreset === 'read-only') {
+    return {
+      ok: false,
+      message: `${options.profile.name} uses the Restricted (read-only) Copilot permission preset, which disables shell tools needed to access the pull request host. Enable "Allow all permissions in hidden reviewer sessions" in Settings → Reviewers, change the workspace permission preset, or remove Copilot CLI from Reviewers.`,
+    }
+  }
+  if (!options.wsl && !allowAll && clis.includes('codex') && options.profile.otherCli?.codex?.sandbox === 'read-only' && options.profile.otherCli?.codex?.approval !== 'allow-all') {
+    return {
+      ok: false,
+      message: `${options.profile.name} configures Codex CLI sandbox as Read only, which blocks network access to the pull request host. Enable "Allow all permissions in hidden reviewer sessions" in Settings → Reviewers, change Codex settings in Workspace Settings, or remove Codex CLI from Reviewers.`,
+    }
+  }
+  const inUseSeats = hiddenReviewerSlotsInUse()
+  if (inUseSeats + clis.length > MAX_TEMP_REVIEWER_TABS) {
+    return {
+      ok: false,
+      message: `Cannot start ${clis.length} temporary reviewer session(s): ${inUseSeats}/${MAX_TEMP_REVIEWER_TABS} temporary reviewer slots are already in use. Stop existing reviewers or reduce the reviewer list.`,
+    }
+  }
+
+  let reviewers: ResolvedReviewer[]
+  try {
+    reviewers = await resolveReviewerEntries(entries, options.profile, options.wsl ? async () => [] : getModelCatalog)
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : String(error) }
+  }
+  if (options.wsl) {
+    if (prUrl !== options.wsl.pull.url || !options.wsl.current()) return { ok: false, message: 'The Linux PR changed.' }
+    await refreshLinuxPull(options.wsl, true)
+  } else if (!deliveryTarget && ghRepo && prNumber !== null) {
+    try {
+      const api = await githubCliApi(app.getPath('userData'))
+      const snapshot = await readGithubPullMetadata(api, ghRepo, prNumber)
+      if (!snapshot.open) {
+        return { ok: false, message: `${ghRepo} ${prLabel} is closed.` }
+      }
+      if (!snapshot.baseRepository || snapshot.headRepository.toLowerCase() !== snapshot.baseRepository.toLowerCase()) {
+        return {
+          ok: false,
+          message: `Pull requests from external forks (${snapshot.headRepository}) cannot be reviewed by unsandboxed temporary reviewer sessions.`,
+        }
+      }
+      if (revisions.head !== snapshot.head) {
+        return {
+          ok: false,
+          message: `Local head ${revisions.head.slice(0, 12)} does not match ${ghRepo} ${prLabel} remote head ${snapshot.head.slice(0, 12)}. Push or fetch the pull request branch first.`,
+        }
+      }
+      if (/^[a-f0-9]{40,64}$/i.test(snapshot.base)) {
+        revisions.base = snapshot.base.toLowerCase()
+      }
+    } catch {
+      // The exact origin branch checks below still apply when metadata is unavailable.
+    }
+  } else if (!deliveryTarget && (prNumber !== null || prUrl)) {
+    // On Gitea/GitLab/GHE, sync the authoritative forge target branch tip SHA when reachable so divergent target branches match.
+    const preForge = await loadForgeEvidenceForGroup({
+      origin,
+      prNumber,
+      prUrl,
+      repository,
+      projectPath: checkoutRoot,
+    }).catch(() => null)
+    if (preForge?.supported) {
+      if (!preForge.snapshot.open) {
+        return { ok: false, message: `${repository} ${prLabel} is closed.` }
+      }
+      if (!preForge.snapshot.sameRepo) {
+        return {
+          ok: false,
+          message: `Pull requests from external forks cannot be reviewed by unsandboxed temporary reviewer sessions.`,
+        }
+      }
+      if (preForge.snapshot.head && revisions.head !== preForge.snapshot.head) {
+        return {
+          ok: false,
+          message: `Local head ${revisions.head.slice(0, 12)} does not match ${prLabel} remote head ${preForge.snapshot.head.slice(0, 12)}. Push or fetch the pull request branch first.`,
+        }
+      }
+      if (/^[a-f0-9]{40,64}$/i.test(preForge.snapshot.base)) {
+        revisions.base = preForge.snapshot.base.toLowerCase()
+      }
+    }
+  }
+
+  let configInspection: Awaited<ReturnType<typeof inspectReviewCommitAgentConfigs>>
+  try {
+    configInspection = options.wsl?.checked.inspection ?? await inspectReviewCommitAgentConfigs(runner!, checkoutRoot, origin, revisions.head, revisions.base)
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : 'Could not verify pull request revisions on origin.' }
+  }
+  if (deliveryTarget && !options.wsl) {
+    try {
+      const loaded = await loadForgeEvidenceForGroup({ origin, prNumber, prUrl, repository, projectPath: checkoutRoot })
+      requireDeliveryEvidence({ prNumber, deliveryTarget }, loaded, revisions.head, revisions.base)
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : 'Could not verify the agreed delivery PR.' }
+    }
+  }
+  const issue = reviewerConfigProblem(configInspection)
+  if (issue) return { ok: false, message: issue }
+  // Checked again here, with nothing awaited before the group is recorded: another run may have taken the last free slots
+  // while the pull request was being read.
+  const seatsNow = hiddenReviewerSlotsInUse()
+  if (seatsNow + clis.length > MAX_TEMP_REVIEWER_TABS) {
+    return { ok: false, message: `Cannot start ${clis.length} temporary reviewer session(s): ${seatsNow}/${MAX_TEMP_REVIEWER_TABS} temporary reviewer slots are already in use. Stop existing reviewers or reduce the reviewer list.` }
+  }
+  if (options.hostCurrent && !options.hostCurrent()) return { ok: false, message: 'The review host changed.' }
+  if (session && options.hostTabId) {
+    const live = tabsState.tabs.find(tab => tab.id === options.hostTabId)
+    if (managedTabs.get(options.hostTabId)?.session !== session || !live || tempReviewers.hostLaunch(session, live.lastSessionId) !== hostLaunch) {
+      return { ok: false, message: 'The review host changed.' }
+    }
+  }
+  if ((options.delivery && !options.delivery.current()) || (options.wsl && !options.wsl.current())) {
+    return { ok: false, message: 'The authorized delivery turn is no longer active.' }
+  }
+  let created: { group: TempReviewerGroup; hostKey: string }
+  try {
+    if (shuttingDown()) return { ok: false, message: 'Desktop is closing.' }
+    created = tempReviewers.createGroup({
+      hostTabId: options.hostTabId,
+      hostSessionId: options.hostSessionId,
+      hostLaunch,
+      personTurn: options.personTurn,
+      profileId: options.profile.id,
+      projectPath: checkoutRoot,
+      wsl: !!options.wsl,
+      repository,
+      prLabel,
+      prNumber,
+      prUrl,
+      marker: DEFAULT_PR_MARKER,
+      head: revisions.head,
+      base: revisions.base,
+      maxRounds: desktopConfig.prReviewRoundLimit ? desktopConfig.prReviewMaxRounds : null,
+      retryOf: options.retryOf,
+      verificationMode: options.profile.prVerificationMode ?? desktopConfig.prVerificationMode,
+      reviewers,
+      allowAll,
+      origin,
+      ...(deliveryTarget ? { deliveryTarget } : {}),
+    })
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : 'Could not create temporary reviewer group.' }
+  }
+
+  const { group, hostKey } = created
+  if (options.delivery) options.delivery.grant.review = group
+  options.wsl?.bind(group)
+  broadcastState()
+
+  const firstRound = group.round
+  void (async () => {
+    const isOver = (): boolean => group.stage === 'ended' || group.round !== firstRound
+    try {
+      group.consentGranted = true
+      discloseAgentConfigs(group, configInspection.presentAgentConfigObjects, configInspection.presentAgentConfigs)
+      for (const seat of [...group.requiredSeats.values()]) {
+        if (isOver()) break
+        if (group.requiredSeats.get(seat.id) !== seat || seat.lifecycle !== 'starting') continue
+        try {
+          await launchTempReviewerSeat(group, seat, options.profile)
+        } catch (error) {
+          if (isOver() || group.requiredSeats.get(seat.id) !== seat) continue
+          tempReviewers.revokeSeat(seat, 'failed', error instanceof Error ? error.message : String(error))
+          broadcastState()
+        }
+      }
+      if (!isOver() && group.stage === 'starting') {
+        group.stage = 'active'
+        tempReviewers.wakeAll()
+        broadcastState()
+      }
+    } catch (error) {
+      if (!isOver()) {
+        const seats = tempReviewers.endGroup(group.id, 'stopped', error instanceof Error ? error.message : 'Temporary PR reviewers failed to start.')
+        await teardownTempReviewerSeats(seats)
+        broadcastState()
+      }
+    }
+  })()
+
+  return { ok: true, message: tempGroupStatusPayload(group, options.includeHostKey ? hostKey : undefined), hostKey }
+}
+
+export async function startTempReviewersCommand(
+  tab: DesktopSessionTab,
+  sessionId: string | undefined,
+  request: Pick<MeetingRequest, 'pr' | 'head' | 'base' | 'text' | 'retryOf'>,
+): Promise<MeetingResponse> {
+  if (tab.remote || tab.sideChat || tab.tempReviewer || tab.reviewer) {
+    return { ok: false, message: 'Start temporary PR reviewers from a local foreground session.' }
+  }
+  const profile = desktopConfig.profiles.find((candidate) => candidate.id === tab.workspaceProfileId)
+  if (!profile || profile.wsl || profile.general) {
+    return { ok: false, message: 'Start temporary PR reviewers from a project workspace.' }
+  }
+  const host = managedTabs.get(tab.id)?.session
+  const folder = host?.sessionCwd ?? tab.worktree?.path ?? tab.launchWorktreePath ?? profile.path
+  const conversation = sessionId ?? tab.lastSessionId ?? null
+  const personTurn = !tab.cli ? meetingReader(tab.id).activePersonTurn ?? undefined : undefined
+  const hostCurrent = () => {
+    if (personTurn && meetingReader(tab.id).activePersonTurn !== personTurn) return false
+    const live = resolveMeetingHostTab(tab.id)
+    if (!host || managedTabs.get(tab.id)?.session !== host || host.status !== 'running' || !live.ok
+      || live.profile.id !== profile.id || live.checkoutFolder !== folder) return false
+    if (tab.cli) return !conversation || live.hostTab?.lastSessionId === conversation
+    const binding = host.bindingDiagnostic
+    return host.sessionBindingReady && binding.kind === 'bound' && binding.sessionId === conversation
+  }
+  let asked: ReturnType<typeof prReviewAndFixRequest> = null
+  let delivery: Parameters<typeof startTempReviewersFlow>[0]['delivery']
+  if (!tab.cli) {
+    const reader = meetingReader(tab.id)
+    const prompt = reader.activePersonPrompt
+    asked = prompt === null ? null : prReviewAndFixRequest(prompt)
+    if (!asked) {
+      const grant = deliveryGrants.get(tab.id)
+      const current = (): boolean => {
+        const journal = meetingJournalTurns.get(tab.id)
+        const session = managedTabs.get(tab.id)?.session
+        const cwd = session?.sessionCwd
+        return grant !== undefined && deliveryGrants.get(tab.id) === grant && session?.sessionBindingReady === true && cwd != null
+          && journal?.session === session && journal.sessionId === sessionId && !journal.stopping
+          && journal.promptsBefore !== undefined && reader.desktopPromptCount > journal.promptsBefore
+          && reader.activePersonPrompt === null
+          && deliveryGrantMatches({
+            grant, sessionId, profileId: tab.workspaceProfileId, checkout: resolve(cwd), retryOf: request.retryOf,
+            wake: meetingOutbox.inTurn(tab.id), agreedPost: grant.agreedPost ?? null, now: Date.now(),
+          })
+      }
+      if (!grant || !current()) {
+        return { ok: false, message: 'Start reviewers from the agreed delivery turn, or ask in a new message of your own, for example "review and fix PR 42".' }
+      }
+      // The delivery validates the canonical forge URL itself, including SSH origins on a custom SSH port.
+      delivery = { grant, current }
+    }
+  }
+  const res = await startTempReviewersFlow({
+    profile,
+    hostTabId: tab.id,
+    hostSessionId: conversation,
+    personTurn,
+    hostCurrent,
+    checkoutFolder: folder,
+    prInput: request.pr,
+    retryOf: request.retryOf,
+    headInput: request.head,
+    baseInput: request.base,
+    context: request.text,
+    includeHostKey: Boolean(tab.cli),
+    askedFromPrompt: asked,
+    ...(delivery ? { delivery } : {}),
+  })
+  if (res.ok && request.retryOf && delivery && deliveryGrants.get(tab.id) === delivery.grant) deliveryGrants.delete(tab.id)
+  return { ok: res.ok, message: res.message }
+}
+
+export async function prepareNativeDelivery(
+  checkout: string,
+  profileId: string,
+  sessionId: string,
+  target: DeliveryTarget,
+): Promise<Omit<DeliveryGrant, 'meetingId' | 'expiresAt' | 'agreedPost'>> {
+  const runner = await meetingGitRunner()
+  if (!runner) throw new MeetingError('Git is unavailable for the delivery preflight.')
+  const git = async (args: string[]): Promise<string[]> => {
+    const result = await runner.run({ cwd: checkout, args, kind: 'read', disableHooks: true, timeoutMs: 30_000, maxStdoutBytes: 64_000 })
+    if (result.exitCode !== 0 || result.stdoutTruncated) throw new MeetingError('Could not verify the Git workspace, origin or delivery refs.')
+    return result.stdout.toString('utf8').trim().split(/\r?\n/).filter(Boolean)
+  }
+  const [[root], fetchUrls, pushUrls] = await Promise.all([
+    git(['rev-parse', '--show-toplevel']),
+    git(['remote', 'get-url', '--all', 'origin']),
+    git(['remote', 'get-url', '--push', '--all', 'origin']),
+  ])
+  const origin = fetchUrls[0]
+  const pushUrl = pushUrls[0]
+  // Git prints the root as it is spelled on disk; the session's folder may be spelled otherwise (case, on Windows).
+  const atRoot = !!root && (samePath(resolve(root), checkout) || await sameFolderOnDisk(root, checkout))
+  if (!atRoot || fetchUrls.length !== 1 || pushUrls.length !== 1 || !origin || !pushUrl) {
+    throw new MeetingError('Delivery requires the repository root and one fetch and push destination on origin.')
+  }
+  const endpoint = resolveTrustedForgeEndpoint({ origin, prNumber: 1, prUrl: null })
+  const pushEndpoint = resolveTrustedForgeEndpoint({ origin: pushUrl, prNumber: 1, prUrl: null })
+  if (!endpoint || !pushEndpoint || endpoint.httpOrigin !== pushEndpoint.httpOrigin
+    || endpoint.repoPath.toLowerCase() !== target.repository || pushEndpoint.repoPath.toLowerCase() !== target.repository) {
+    throw new MeetingError('Delivery requires the same agreed repository for fetch and push.')
+  }
+  const verified = await resolveVerifiedForgeKind({ endpoint, projectCwd: checkout, runner }).catch(() => null)
+  if (!verified || verified.forge === 'gitlab' || (verified.forge === 'gitea' && !await isVerifiedGitea(verified, checkout, runner).catch(() => false))) {
+    throw new MeetingError('Could not verify GitHub, Gitee or Gitea as the delivery provider.')
+  }
+  const baseRef = `refs/heads/${target.base}`
+  const headRef = `refs/heads/${target.head}`
+  const [remoteRefs, localTaskRefs] = await Promise.all([
+    git(['ls-remote', '--heads', 'origin', baseRef, headRef]),
+    git(['for-each-ref', '--format=%(refname)', headRef]),
+  ])
+  if (!remoteRefs.some(ref => ref.split('\t')[1] === baseRef)
+    || remoteRefs.some(ref => ref.split('\t')[1] === headRef) || localTaskRefs.includes(headRef)) {
+    throw new MeetingError('Delivery requires an existing remote target and a new task branch.')
+  }
+  return { sessionId, profileId, checkout, origin, target }
+}
+
+const checkoutRequired = { ok: false, message: 'Pass folder as the exact Git repository or linked worktree root inside this workspace.' } as const
+
+export async function resolveMcpWorkspaceAndTab(desktopTag: string | null, folderInput?: string, purpose: 'meeting' | 'pr' = 'meeting'): Promise<
+  | { ok: true; profile: WorkspaceProfile; hostTab: DesktopSessionTab | null; checkoutFolder: string; nestedCheckout?: true }
+  | { ok: false; message: string }
+> {
+  const taggedTabId = desktopTag ? meetingTabTags.get(desktopTag) : undefined
+  const taggedTab = taggedTabId ? tabsState.tabs.find((t) => t.id === taggedTabId && !t.remote && !t.sideChat && !t.tempReviewer && !t.reviewer) ?? null : null
+  if (taggedTab) {
+    const profile = desktopConfig.profiles.find((p) => p.id === taggedTab.workspaceProfileId && !p.general)
+    if (!profile || profile.wsl) return { ok: false, message: 'This tab is not in a Git project workspace.' }
+    if (purpose === 'pr' && await nonGitWorkspace(profile.path)) {
+      const workspace = await localReviewFolder(profile.path)
+      const checkout = folderInput && await localReviewFolder(folderInput)
+      if (!workspace || !checkout || !await nestedPrCheckout(workspace, checkout)) return checkoutRequired
+      return { ok: true, profile, hostTab: taggedTab, checkoutFolder: checkout, nestedCheckout: true }
+    }
+    let checkoutFolder = managedTabs.get(taggedTab.id)?.session.sessionCwd ?? taggedTab.worktree?.path ?? taggedTab.launchWorktreePath ?? profile.path
+    if (folderInput && folderInput.trim()) {
+      if (!isAbsolute(folderInput) || folderInput.length > 4096 || !isLocalFilesystemPath(folderInput)) {
+        return { ok: false, message: 'Pass folder as a local absolute path.' }
+      }
+      const sameMain = await isSameFolder(folderInput, profile.path)
+      const linked = sameMain ? null : await resolveProjectWorktree(profile.path, folderInput).catch(() => null)
+      if (!sameMain && !linked) {
+        return { ok: false, message: `Folder ${folderInput} does not belong to this tab's workspace (${profile.path}).` }
+      }
+      checkoutFolder = linked?.root ?? profile.path
+    }
+    return { ok: true, profile, hostTab: taggedTab, checkoutFolder }
+  }
+
+  if (!folderInput || !folderInput.trim()) {
+    return { ok: false, message: 'Pass folder (absolute path to your workspace repository) when calling pr_reviewers_start.' }
+  }
+  if (!isAbsolute(folderInput) || folderInput.length > 4096 || !isLocalFilesystemPath(folderInput)) {
+    return { ok: false, message: 'Pass folder as a local absolute path.' }
+  }
+  let canonical: string
+  try {
+    canonical = await realPathNative(folderInput)
+  } catch {
+    return { ok: false, message: `${folderInput} does not exist.` }
+  }
+  if (!isLocalFilesystemPath(canonical)) return { ok: false, message: 'Pass folder as a local absolute path.' }
+  const resolveUntaggedAntigravityTab = async (profileId: string, targetCheckout: string): Promise<DesktopSessionTab | null> => {
+    const candidates = tabsState.tabs.filter((t) => (
+      t.workspaceProfileId === profileId
+      && t.cli === 'antigravity'
+      && !t.remote
+      && !t.sideChat
+      && !t.tempReviewer
+      && !t.reviewer
+      && tempReviewers.activeForHost(t.id) === null
+      && !meetingReviewers.list().some((g) => g.stage !== 'ended' && g.hostTabId === t.id)
+    ))
+    const matching: DesktopSessionTab[] = []
+    for (const tab of candidates) {
+      const folder = coWorkTabFolder(tab.id)
+      if (folder !== null && await isSameFolder(folder, targetCheckout)) matching.push(tab)
+    }
+    const activeAg = matching.find((t) => t.id === tabsState.activeTabId)
+    if (activeAg) return activeAg
+    return matching.length === 1 ? matching[0]! : null
+  }
+  for (const profile of desktopConfig.profiles) {
+    if (profile.general || profile.wsl) continue
+    if (await isSameFolder(canonical, profile.path)) {
+      if (purpose === 'pr' && await nonGitWorkspace(profile.path)) return checkoutRequired
+      return { ok: true, profile, hostTab: await resolveUntaggedAntigravityTab(profile.id, canonical), checkoutFolder: canonical }
+    }
+    const linked = await resolveProjectWorktree(profile.path, canonical).catch(() => null)
+    if (linked) {
+      return { ok: true, profile, hostTab: await resolveUntaggedAntigravityTab(profile.id, linked.root), checkoutFolder: linked.root }
+    }
+  }
+  // A containing workspace must never shadow an explicitly opened repository or its registered worktrees.
+  if (purpose === 'pr') {
+    let owner: { profile: WorkspaceProfile; workspace: string } | undefined
+    for (const profile of desktopConfig.profiles) {
+      if (profile.general || profile.wsl) continue
+      const workspace = await localReviewFolder(profile.path)
+      if (!workspace || !await containsCheckout(workspace, canonical)) continue
+      if (owner) return { ok: false, message: 'Several workspaces contain this checkout. Open the repository as a workspace to select it directly.' }
+      owner = { profile, workspace }
+    }
+    if (owner) {
+      const { profile, workspace } = owner
+      if (!await nonGitWorkspace(workspace) || !await nestedPrCheckout(workspace, canonical)) return checkoutRequired
+      return { ok: true, profile, hostTab: await resolveUntaggedAntigravityTab(profile.id, canonical), checkoutFolder: canonical, nestedCheckout: true }
+    }
+  }
+  return { ok: false, message: `Open ${canonical} as a workspace in Copilot CLI Desktop first, then call pr_reviewers_start.` }
+}
+
+function resolveMcpHostGroup(hostKey: string | null, desktopTag: string | null): TempReviewerGroup | null {
+  if (hostKey !== null) {
+    return tempReviewers.authorizeHostKey(hostKey)
+  }
+  const taggedTabId = desktopTag ? meetingTabTags.get(desktopTag) : undefined
+  if (taggedTabId) {
+    return tempReviewers.latestForHost(taggedTabId)
+  }
+  return null
+}
+
+export async function startTempReviewersMcp(options: {
+  retryOf?: string
+  desktopTag: string | null
+  folder?: string
+  pr?: string
+  prUrl?: string
+  head?: string
+  base?: string
+  context?: string
+}): Promise<{ ok: boolean; message: string; hostKey?: string }> {
+  if (!app.isReady() || shuttingDown()) return { ok: false, message: 'Copilot CLI Desktop is still starting or shutting down; retry in a moment.' }
+  const host = boundReviewHost(options.desktopTag)
+  if (!host) return { ok: false, message: 'Start reviewers from a running Desktop project tab.' }
+  const resolved = await resolveMcpWorkspaceAndTab(options.desktopTag, options.folder, 'pr')
+  if (!resolved.ok) return resolved
+  if ((!resolved.nestedCheckout && !await isSameFolder(host.folder, resolved.checkoutFolder)) || !host.current()) {
+    return { ok: false, message: 'Use the checkout of the current Desktop tab.' }
+  }
+  return startTempReviewersFlow({
+    hostCurrent: host.current,
+    profile: resolved.profile,
+    hostTabId: resolved.hostTab?.id ?? null,
+    hostSessionId: resolved.hostTab?.lastSessionId ?? null,
+    checkoutFolder: resolved.checkoutFolder,
+    nestedCheckout: resolved.nestedCheckout === true,
+    prInput: options.pr,
+    prUrlInput: options.prUrl,
+    retryOf: options.retryOf,
+    headInput: options.head,
+    baseInput: options.base,
+    context: options.context,
+    includeHostKey: true,
+  })
+}
+
+export async function waitGroupTempReviewers(group: TempReviewerGroup, waitSeconds: number, signal?: AbortSignal): Promise<MeetingResponse> {
+  const isEnded = (): boolean => group.stage === 'ended'
+  if (isEnded()) return { ok: true, message: tempGroupStatusPayload(group) }
+  const baselineSettledKey = group.lastObservedHostSettledKey
+  const deadline = Date.now() + Math.min(60, Math.max(1, waitSeconds)) * 1000
+  while (!signal?.aborted) {
+    if (isEnded()) return { ok: true, message: tempGroupStatusPayload(group) }
+    const view = tempReviewers.view(group)
+    const settledKey = tempReviewers.settledStateKey(group, view)
+    if (settledKey !== null && settledKey !== baselineSettledKey) {
+      group.lastObservedHostSettledKey = settledKey
+      return { ok: true, message: tempGroupStatusPayload(group) }
+    }
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) {
+      if (settledKey !== null) group.lastObservedHostSettledKey = settledKey
+      return { ok: true, message: tempGroupStatusPayload(group) }
+    }
+    const woken = await tempReviewers.waitForChange(Math.min(15_000, remaining), signal)
+    if (woken === 'aborted') return { ok: true, message: tempGroupStatusPayload(group) }
+  }
+  return { ok: true, message: tempGroupStatusPayload(group) }
+}
+
+export async function waitHostTempReviewers(tabId: string, waitSeconds: number, signal?: AbortSignal): Promise<MeetingResponse> {
+  const group = tempReviewers.latestForHost(tabId)
+  if (!group) return { ok: false, message: 'No temporary PR reviewers have been started for this session.' }
+  return waitGroupTempReviewers(group, waitSeconds, signal)
+}
+
+export async function waitMcpTempReviewers(hostKey: string | null, desktopTag: string | null, waitSeconds: number, signal?: AbortSignal): Promise<MeetingResponse> {
+  const group = resolveMcpHostGroup(hostKey, desktopTag)
+  if (!group) return { ok: false, message: 'No temporary PR reviewers are bound to this session; call pr_reviewers_start first (or pass host_key).' }
+  return waitGroupTempReviewers(group, waitSeconds, signal)
+}
+
+export async function advanceGroupTempReviewers(
+  group: TempReviewerGroup,
+  checkoutFolder: string,
+  headInput: string,
+  baseInput: string | undefined,
+  summary: string,
+  options?: { force?: boolean; wsl?: WslReviewGuard },
+): Promise<MeetingResponse> {
+  if (!group.consentGranted) return { ok: false, message: 'Wait until the reviewers have started.' }
+  if (prReviewRoundLimitReached(group)) return { ok: false, message: `The ${group.maxRounds}-round PR review limit has been reached. Record the remaining findings on the PR before finishing at the limit.` }
+  const previousRound = group.round
+  if (!!options?.wsl !== linuxPulls.has(group)) return { ok: false, message: 'Use the original PR review session.' }
+  const runner = options?.wsl ? null : await meetingGitRunner()
+  if (!runner && !options?.wsl) return { ok: false, message: 'Git is not available.' }
+  const revisions = options?.wsl ? { ok: true as const, head: options.wsl.pull.head, base: options.wsl.pull.base } : await resolveGitRevisionsForReview(runner!, checkoutFolder, headInput, baseInput ?? group.base)
+  if (!revisions.ok) return { ok: false, message: revisions.message }
+  // The new head could not be confirmed on GitHub: the round still runs, but only after the person is asked.
+  try {
+    const ghRepo = githubRemoteRepository(group.origin)
+    if (options?.wsl) {
+      await refreshLinuxPull(options.wsl, true)
+    } else if (!group.deliveryTarget && ghRepo && group.prNumber !== null && !process.env.COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE) {
+      try {
+        const api = await githubCliApi(app.getPath('userData'))
+        const snapshot = await readGithubPullMetadata(api, ghRepo, group.prNumber)
+        if (!snapshot.open) {
+          return { ok: false, message: `${ghRepo} ${group.prLabel} is closed.` }
+        }
+        if (!snapshot.baseRepository || snapshot.headRepository.toLowerCase() !== snapshot.baseRepository.toLowerCase()) {
+          return {
+            ok: false,
+            message: `Pull requests from external forks (${snapshot.headRepository}) cannot be reviewed by unsandboxed temporary reviewer sessions.`,
+          }
+        }
+        if (revisions.head !== snapshot.head) {
+          return {
+            ok: false,
+            message: `Local head ${revisions.head.slice(0, 12)} does not match ${ghRepo} ${group.prLabel} remote head ${snapshot.head.slice(0, 12)}. Push the pull request branch first.`,
+          }
+        }
+        if (/^[a-f0-9]{40,64}$/i.test(snapshot.base)) {
+          revisions.base = snapshot.base.toLowerCase()
+        }
+      } catch {
+        // GitHub CLI read transiently unavailable: the origin branch check below still applies.
+      }
+    } else if (!group.deliveryTarget && !ghRepo && (group.prNumber !== null || group.prUrl) && !process.env.COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE) {
+      const preForge = await loadForgeEvidenceForGroup(group).catch(() => null)
+      if (preForge?.supported) {
+        if (!preForge.snapshot.open) {
+          return { ok: false, message: `${group.repository} ${group.prLabel} is closed.` }
+        }
+        if (!preForge.snapshot.sameRepo) {
+          return {
+            ok: false,
+            message: 'Pull requests from external forks cannot be reviewed by unsandboxed temporary reviewer sessions.',
+          }
+        }
+        if (preForge.snapshot.head && revisions.head !== preForge.snapshot.head) {
+          return {
+            ok: false,
+            message: `Local head ${revisions.head.slice(0, 12)} does not match ${group.prLabel} remote head ${preForge.snapshot.head.slice(0, 12)}. Push the pull request branch first.`,
+          }
+        }
+        if (/^[a-f0-9]{40,64}$/i.test(preForge.snapshot.base)) {
+          revisions.base = preForge.snapshot.base.toLowerCase()
+        }
+      }
+    }
+    const configInspection = options?.wsl?.checked.inspection ?? await inspectReviewCommitAgentConfigs(runner!, checkoutFolder, group.origin, revisions.head, revisions.base)
+    if (!options?.wsl && group.deliveryTarget) requireDeliveryEvidence(group, await loadForgeEvidenceForGroup(group), revisions.head, revisions.base)
+    if (!group.consentGranted || group.round !== previousRound) return { ok: false, message: 'The review round changed while preparing this revision.' }
+    const issue = reviewerConfigProblem(configInspection, group)
+    if (issue) return { ok: false, message: issue }
+    const additionalSlotsNeeded = [...group.requiredSeats.values()].filter((seat) => {
+      const canReuseInteractiveCopilot = !group.allowAll
+        && seat.cli === 'copilot'
+        && seat.lifecycle === 'running'
+        && Boolean(seat.tabId && seat.area)
+      return !canReuseInteractiveCopilot && seat.tabId === null && seat.lifecycle !== 'starting'
+    }).length
+    const slotsInUse = hiddenReviewerSlotsInUse()
+    if (additionalSlotsNeeded > 0 && slotsInUse + additionalSlotsNeeded > MAX_TEMP_REVIEWER_TABS) {
+      return {
+        ok: false,
+        message: `Cannot relaunch ${additionalSlotsNeeded} reviewer seat(s) for round ${group.round + 1}: ${slotsInUse}/${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are already in use. Stop existing reviewers and try again.`,
+      }
+    }
+    if (options?.wsl && !options.wsl.current()) return { ok: false, message: 'The WSL session ended.' }
+    tempReviewers.advanceRound(group.id, revisions.head, revisions.base, summary, options)
+    if (options?.wsl) linuxPulls.set(group, options.wsl)
+    const targetRound = group.round
+    // Each seat's generation as this round found it: a same-round Retry that moves one on owns that seat from then.
+    const plannedGenerations = new Map([...group.requiredSeats.values()].map((seat) => [seat.id, seat.generation]))
+    const plannedRelaunches = new Set<string>()
+    for (const seat of group.requiredSeats.values()) {
+      const canReuseInteractiveCopilot = !group.allowAll
+        && seat.cli === 'copilot'
+        && seat.lifecycle === 'running'
+        && Boolean(seat.tabId && seat.area)
+      if (!canReuseInteractiveCopilot) {
+        plannedRelaunches.add(seat.id)
+        seat.lifecycle = 'starting'
+        seat.needsAttention = false
+        seat.error = null
+      }
+    }
+    tempReviewers.wakeAll()
+    broadcastState()
+
+    void (async () => {
+      const isStaleOrEnded = (): boolean => group.stage === 'ended' || group.round !== targetRound
+      try {
+        const profile = desktopConfig.profiles.find((p) => p.id === group.profileId) ?? null
+        const relaunchSeatAtNewHead = async (seat: TempReviewerSeat, expectedGeneration?: string): Promise<void> => {
+          // A newer round (or a manual Retry, which moves the generation on) may take the seat over during any wait
+          // below: after each one, this round stops before it cancels or closes anything they started.
+          const superseded = (): boolean => isStaleOrEnded() || group.requiredSeats.get(seat.id) !== seat
+            || (expectedGeneration !== undefined && seat.generation !== expectedGeneration)
+          // Close tabs outside the per-seat area queue (`queueTabTransition` -> `withTempSeatArea` one-way order),
+          // then serialize area refresh/removal per seat before launching the next generation.
+          if (superseded()) return
+          const pendingLaunch = cancelTempSeatLaunch(seat)
+          await stopAndCloseTempReviewerTabOnly(seat)
+          if (pendingLaunch) await pendingLaunch
+          if (superseded()) return
+          await stopAndCloseTempReviewerTabOnly(seat)
+          const prepared = await withTempSeatArea(seat, async (): Promise<{ reset: TempReviewerSeat; canReuseWorktree: boolean } | null> => {
+            if (superseded()) return null
+            await settleTempSeatLaunch(seat)
+            if (superseded()) return null
+            if (!profile) {
+              tempReviewers.revokeSeat(seat, 'failed', 'Workspace profile is no longer available.')
+              broadcastState()
+              return null
+            }
+            let canReuseWorktree = false
+            if (runner && seat.area && seat.launchId) {
+              const refreshed = await refreshAgnosticReviewWorktree(
+                runner,
+                seat.area,
+                seat.origin,
+                revisions.head,
+                revisions.base,
+                group.prNumber,
+              ).catch(() => null)
+              if (refreshed) {
+                seat.checkedOut = refreshed
+                seat.checkedOutBase = revisions.base
+                canReuseWorktree = true
+              } else {
+                await cleanupTempReviewerAreaOnly(seat)
+              }
+            } else {
+              await cleanupTempReviewerAreaOnly(seat)
+            }
+            if (superseded()) return null
+            const reset = tempReviewers.resetSeatGeneration(group.id, seat.id, { keepArea: canReuseWorktree })
+            broadcastState()
+            return { reset, canReuseWorktree }
+          })
+          if (!prepared || !profile) return
+          await stopAndCloseTempReviewerTabOnly(seat)
+          const { reset, canReuseWorktree } = prepared
+          const launchedGeneration = reset.generation
+          try {
+            await launchTempReviewerSeat(group, reset, profile, { reuseArea: canReuseWorktree })
+          } catch (error) {
+            // A launch a newer round superseded leaves that round's seat alone.
+            if (isStaleOrEnded() || group.requiredSeats.get(reset.id) !== reset || reset.generation !== launchedGeneration) return
+            tempReviewers.revokeSeat(reset, 'failed', error instanceof Error ? error.message : String(error))
+            broadcastState()
+          }
+        }
+
+        for (const seat of [...group.requiredSeats.values()]) {
+          if (isStaleOrEnded()) break
+          if (!group.requiredSeats.has(seat.id)) continue
+          if (plannedRelaunches.has(seat.id)) {
+            await relaunchSeatAtNewHead(seat, plannedGenerations.get(seat.id))
+            continue
+          }
+          if (seat.cli === 'copilot' && seat.tabId && seat.area) {
+            const managed = managedTabs.get(seat.tabId)
+            if (managed && managed.session.activity === 'idle' && meetingPromptSettled(seat.tabId)) {
+              // Refreshed in the seat's queue like any other handover, and only while this round still owns the seat
+              // and its area; a relaunch, if needed, runs after (it takes the queue itself).
+              const refreshGeneration = plannedGenerations.get(seat.id) ?? seat.generation
+              await tempSeatTabCloses.get(`${seat.groupId}:${seat.id}`)?.catch(() => {})
+              const outcome = await withTempSeatArea(seat, async (): Promise<'done' | 'relaunch' | 'stale'> => {
+                // The generation too: a manual Retry moves it on and owns the seat from then.
+                const owned = (): boolean => !isStaleOrEnded() && group.requiredSeats.get(seat.id) === seat && seat.generation === refreshGeneration
+                const area = seat.area
+                if (!owned()) return 'stale'
+                if (!area || !seat.tabId) return 'relaunch'
+                // Its launch is still in flight: the relaunch path cancels it and waits for its cleanup first.
+                if (tempSeatLaunchesInFlight.has(seat)) return 'relaunch'
+                const refreshed = await refreshAgnosticReviewWorktree(runner!, area, seat.origin, revisions.head, revisions.base, group.prNumber).catch(() => null)
+                if (!owned()) return 'stale'
+                if (!refreshed || seat.area !== area || !seat.tabId) return 'relaunch'
+                seat.checkedOut = refreshed
+                seat.checkedOutBase = revisions.base
+                // Never send a new task pointing at a previous round's brief or receipt.
+                const brief = await writeTempReviewerBrief(group, seat, area, targetRound).catch(() => null)
+                if (!owned()) return 'stale'
+                if (!brief || seat.area !== area || !seat.tabId) return 'relaunch'
+                const { deferralRounds } = brief
+                if (group.deliveryTarget) {
+                  const tabId = seat.tabId
+                  const loaded = await loadForgeEvidenceForGroup(group).catch(() => ({ supported: false as const }))
+                  if (!owned()) return 'stale'
+                  if (seat.area !== area || seat.tabId !== tabId || managedTabs.get(tabId)?.session !== managed.session) return 'relaunch'
+                  requireDeliveryEvidence(group, loaded, revisions.head, revisions.base)
+                }
+                startTempSeatRoundTimer(group, seat, brief.timeoutMs)
+                // A session reused from an earlier round read its brief then: point it at the rewritten one, and say when
+                // the minor-finding deferral it describes now applies.
+                const deferralNote = minorDeferralActive(deferralRounds, targetRound)
+                  ? ' Deferring minor findings is active in this round: follow its section in the brief.'
+                  : ''
+                const sent = sendSessionTask(
+                  seat.tabId,
+                  `Round ${targetRound} is ready on ${group.prUrl ?? `${group.repository} ${group.prLabel}`} at head ${revisions.head} (base ${revisions.base}). Re-read the updated reviewer brief at ${join(area.helper, 'reviewer-brief.md')} first. Follow its ${PR_VERIFICATION_LABELS[group.verificationMode]} Review instructions for diffs, progress and receipts. Check 🤖 replies on the PR. Post your updated review or eligible approval starting with "Approved at ${revisions.head}" (with "Reviewed base: ${revisions.base}") and including "${seat.tag}" on its own line directly on the PR. On GitHub put the final verdict in a submitted review summary as specified in the brief.${deferralNote}`,
+                  false,
+                )
+                return sent.result === 'sent' ? 'done' : 'relaunch'
+              })
+              if (outcome === 'relaunch') await relaunchSeatAtNewHead(seat, refreshGeneration)
+            } else {
+              await relaunchSeatAtNewHead(seat, plannedGenerations.get(seat.id))
+            }
+          } else {
+            // Planned for reuse, but its tab or area went while earlier seats were handled (its old launch cleaned up):
+            // start it again rather than leave it running with no tab or timer.
+            await relaunchSeatAtNewHead(seat, plannedGenerations.get(seat.id))
+          }
+        }
+        if (!isStaleOrEnded() && group.stage === 'starting') {
+          group.stage = 'active'
+          tempReviewers.wakeAll()
+        }
+        broadcastState()
+      } catch (error) {
+        // Only the current round ends the run: a superseded round's failure is not about the seats running now.
+        if (!isStaleOrEnded()) {
+          const seats = tempReviewers.endGroup(group.id, 'stopped', error instanceof Error ? error.message : 'Could not advance temporary PR reviewers.')
+          await teardownTempReviewerSeats(seats)
+          broadcastState()
+        }
+      }
+    })()
+
+    return { ok: true, message: tempGroupStatusPayload(group) }
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : 'Could not advance review round.' }
+  }
+}
+
+export async function roundMcpTempReviewers(
+  hostKey: string | null,
+  desktopTag: string | null,
+  options: { head: string; base?: string; summary: string; force?: boolean },
+): Promise<MeetingResponse> {
+  const group = resolveMcpHostGroup(hostKey, desktopTag)
+  if (!group) return { ok: false, message: 'No temporary PR reviewers are bound to this session; call pr_reviewers_start first (or pass host_key).' }
+  // The tab can stay in a non-Git parent or change directory between rounds.
+  return advanceGroupTempReviewers(group, group.projectPath, options.head, options.base, options.summary, options.force ? { force: true } : undefined)
+}
+
+async function verifyTempReviewerRoundLimitRecord(group: TempReviewerGroup, options: PrReviewerFinishOptions): Promise<void> {
+  const { recordId, confirmedRemoteRecord } = options
+  if (!group.consentGranted || !prReviewRoundLimitReached(group) || !tempReviewers.allSeatsSettledForRound(group)) {
+    throw new Error('Finish at the PR review round limit after all seats in the final round have settled.')
+  }
+  if (!isPrReviewRecordId(recordId)) {
+    throw new Error('Pass the PR conversation note ID after recording and reading back the remaining findings.')
+  }
+  const loaded = await loadForgeEvidenceForGroup(group, { liveBranchTips: true })
+  if (group.stage === 'ended') return
+  if (loaded.supported) {
+    const { snapshot } = loaded
+    // A moved revision still needs a handoff, but the PR's agreed repository, refs and author must match.
+    requireDeliveryEvidence(group, loaded, snapshot.head, snapshot.base)
+    if (!snapshot.open || snapshot.merged) throw new Error('The PR is no longer open. Stop reviewers and report the PR status.')
+    if ((options.blockingHead !== undefined && options.blockingHead !== snapshot.head)
+      || !hasPrReviewLimitRecord(snapshot, recordId, prReviewRoundLimitHeading(group))) {
+      throw new Error('The PR host did not confirm that note for this review and live PR revision. Check the note and retry.')
+    }
+    // Comment pagination can outlast the first metadata read. Recheck before accepting the note.
+    const live = await loadForgeEvidenceForGroup(group, { metadataOnly: true, liveBranchTips: true })
+    if (!live.supported || !live.snapshot.open || live.snapshot.merged
+      || live.snapshot.head !== snapshot.head || live.snapshot.base !== snapshot.base) {
+      throw new Error('The live PR state or revision changed while reading the round-limit note. Check the PR and retry.')
+    }
+    requireDeliveryEvidence(group, live, snapshot.head, snapshot.base)
+  } else {
+    requireDeliveryEvidence(group, loaded, group.head, group.base)
+    if (!confirmedRemoteRecord) {
+      throw new Error('Desktop cannot verify notes on this forge. Read back the PR note first, then confirm the remote record.')
+    }
+  }
+}
+
+export async function finishGroupTempReviewers(group: TempReviewerGroup, outcome: PrReviewerFinishOutcome, options: PrReviewerFinishOptions = {}, wslCurrent?: () => boolean): Promise<MeetingResponse> {
+  try {
+    if (outcome === 'approved' && group.stage !== 'ended') {
+      if (!tempReviewers.allApprovedCurrentHead(group)) {
+        // Trigger finishByHost's exact refusal message without tearing down seats.
+        tempReviewers.finishByHost(group.id, 'approved')
+      }
+      const loaded = await loadForgeEvidenceForGroup(group)
+      requireDeliveryEvidence(group, loaded, group.head, group.base)
+      if (wslCurrent && (!loaded.supported || !loaded.snapshot.sameRepo || loaded.snapshot.merged)) {
+        return { ok: false, message: 'Could not verify this WSL pull request.' }
+      }
+      if (loaded.supported) {
+        const snap = loaded.snapshot
+        if (!snap.open) {
+          return {
+            ok: false,
+            message: snap.merged
+              ? `${group.prLabel} is already merged on the PR host; call pr_reviewers_finish with outcome "stopped" to close reviewers.`
+              : `${group.prLabel} is closed on the PR host; cannot finish as approved.`,
+          }
+        }
+        if (snap.head !== group.head || snap.base !== group.base) {
+          return {
+            ok: false,
+            message: `PR revision on host moved to head ${snap.head.slice(0, 12)} (base ${snap.base.slice(0, 12)}), which does not match reviewed head ${group.head.slice(0, 12)} (base ${group.base.slice(0, 12)}). Advance the round and re-verify first.`,
+          }
+        }
+        const liveClaimed = new Set<string>(group.priorRoundClaimedKeys)
+        const requiredList = [...group.requiredSeats.values()]
+        for (const seat of requiredList) {
+          if (linuxPulls.has(group)) {
+            const post = linuxPosts.get(seat)
+            if (!post || post.generation !== seat.generation || post.round !== group.round || !seat.submittedReceipt
+              || !exactLinuxPost(snap, seat.submittedReceipt.remoteId, post.body)) {
+              return { ok: false, message: 'Linux reviewer evidence was changed or removed.' }
+            }
+          }
+          const verified = verifySeatOutcomeFromSnapshot({
+            snapshot: snap,
+            tag: seat.tag,
+            requireExactReviewerTags: group.requireExactReviewerTags,
+            head: group.head,
+            base: group.base,
+            baseMovedInGroup: group.baseMovedInGroup,
+            roundStartedAtMs: seat.roundStartedAt,
+            marker: group.marker,
+            claimedEvidenceKeys: liveClaimed,
+            receipt: seat.submittedReceipt,
+          })
+          if (!verified || verified.verdict !== 'approved') {
+            return {
+              ok: false,
+              message: `Live verification on the PR host could not confirm a current-head approval from ${seat.label} at ${group.head.slice(0, 12)} (with zero open findings in this round).`,
+            }
+          }
+          for (const k of verified.claimedKeys) liveClaimed.add(k)
+        }
+      } else if (group.requireExactReviewerTags && !options.confirmedRemoteTags) {
+        return { ok: false, message: 'Desktop only has receipts for this PR host. Verify every required reviewer tag on the PR host, then confirm with confirmed_remote_tags: true.' }
+      }
+    }
+    if (outcome === 'round-limit' && group.stage !== 'ended') {
+      const settled = tempReviewers.settledStateKey(group)
+      await verifyTempReviewerRoundLimitRecord(group, options)
+      if (group.endedAt === null && tempReviewers.settledStateKey(group) !== settled) {
+        throw new Error('Reviewer status changed while verifying the PR note. Read the latest findings and retry.')
+      }
+    }
+    if (wslCurrent && !wslCurrent()) return { ok: false, message: 'The WSL session ended.' }
+    const { seats } = tempReviewers.finishByHost(group.id, outcome, options.recordId, options.blockingHead)
+    await teardownTempReviewerSeats(seats)
+    const payload = tempGroupStatusPayload(group)
+    if (outcome === 'stopped') {
+      tempReviewers.forgetEnded(group.id)
+    }
+    broadcastState()
+    return { ok: true, message: payload }
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : 'Could not finish temporary review group.' }
+  }
+}
+
+export async function finishMcpTempReviewers(hostKey: string | null, desktopTag: string | null, outcome: PrReviewerFinishOutcome, options: PrReviewerFinishOptions): Promise<MeetingResponse> {
+  const group = resolveMcpHostGroup(hostKey, desktopTag)
+  if (!group) return { ok: false, message: 'No temporary PR reviewers are bound to this session; call pr_reviewers_start first (or pass host_key).' }
+  return finishGroupTempReviewers(group, outcome, options)
+}

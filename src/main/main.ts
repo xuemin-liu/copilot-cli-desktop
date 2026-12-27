@@ -9,7 +9,7 @@ import {
   REPOSITORY_URL,
   resolveAboutPanelIconPath,
 } from './about-panel.js'
-import { readPrFeedbackPage } from './pr-feedback-page.js'
+import './pr-feedback-page.js'
 import {
   type PreparedSessionBridge,
   ProjectToolService,
@@ -74,14 +74,8 @@ import {
   GithubPollBudget,
   WorkflowFollowups,
 } from './workflow-followups.js'
-import {
-  PrLoopPosts,
-  PrPostRejected,
-} from './pr-loop-posts.js'
-import {
-  prLoopRequest,
-  prQueueRequest,
-} from './pr-loop-request.js'
+import { PrLoopPosts } from './pr-loop-posts.js'
+import './pr-loop-request.js'
 import {
   PrReviewQueue,
   QUEUE_FILE,
@@ -92,8 +86,6 @@ import {
   cloneForReview,
   endedReviewNote,
   firstReviewPrompt,
-  githubPullUrlKey,
-  inspectReviewCommitAgentConfigs,
   makeReviewerArea,
   planReviewerArea,
   prepareAgnosticReviewWorktree,
@@ -101,11 +93,9 @@ import {
   projectCredentialSettings,
   projectOrigin,
   pruneReviewerAreas,
-  refreshAgnosticReviewWorktree,
   refreshReviewCheckout,
   removeReviewerAreaDetailed,
   reviewCandidateReason,
-  reviewCheckoutState,
   type ReviewerArea,
   type ReviewerAreaRemovalResult,
   type ReviewerPolicy,
@@ -160,52 +150,24 @@ import {
   type SwitchDestination,
   verifyContinuation,
 } from './switch-destination.js'
-import {
-  type WslHost,
-  WslMeeting,
-} from './wsl-meeting.js'
-import { WslInvitation } from './wsl-meeting-invitation.js'
+import './wsl-meeting.js'
+import './wsl-meeting-invitation.js'
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
-import {
-  askLocalSharing,
-  driveLinuxReviewer,
-  LinuxReview,
-  localReviewNeedsTools,
-  selectionKey,
-} from './wsl-local-review.js'
+import './wsl-local-review.js'
 import {
   type LinuxMeeting,
   meetingHeadChange,
 } from './wsl-local-review.js'
-import type {
-  CodePin,
-  LinuxPull,
-  PullCheck,
-} from './wsl-protocol.js'
-import {
-  localReviewGuards,
-  WslReviewIntent,
-} from './wsl-review-intent.js'
-import {
-  watchQuestion,
-  WSL_QUESTION_CLOSED,
-} from './wsl-question.js'
+import { WslReviewIntent } from './wsl-review-intent.js'
+import './wsl-review-intent.js'
+import './wsl-question.js'
 import { fullCommit } from './wsl-review-repo.js'
 import type {
   WslNameRead,
-  WslPrAction,
   WslSession,
 } from './wsl-protocol.js'
-import {
-  exactLinuxPost,
-  linuxVerdict,
-  validLinuxPull,
-} from './wsl-verdict.js'
-import {
-  WslDelivery,
-  wslPrStatus,
-  wslPull,
-} from './wsl-pr-review.js'
+import './wsl-verdict.js'
+import './wsl-pr-review.js'
 import { WslCheckpoints } from './wsl-checkpoints.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
 import { WslWorktreeLifecycle } from './wsl-worktree-lifecycle.js'
@@ -358,8 +320,6 @@ import {
 import {
   journalMeetingDelivery,
   meetingDeliverySource,
-  settleClosedMeeting,
-  settleHostDelivery,
   settleSupersededHostDeliveries,
 } from './workflow-meeting-journal.js'
 import {
@@ -698,8 +658,6 @@ import {
 import {
   desktopReviewerWorkspaces,
   emptyReviewerOverrideError,
-  type ResolvedReviewer,
-  resolveReviewerEntries,
   reviewerCatalogClis,
   type ReviewerEntry,
   type ReviewerModelCatalogs,
@@ -732,39 +690,24 @@ import {
   checkCodexNpmUpdate,
   type CodexUpdateState,
 } from './codex-npm-update.js'
-import { constantTimeTokenEqual } from '../cli/runtime-core.js'
+import '../cli/runtime-core.js'
 import { killProcessTree } from './process-tree.js'
 import {
   fetchForgePullEvidence,
   type ForgePullEvidenceSnapshot,
-  hashSeatReceiptToken,
-  hasPrReviewLimitRecord,
-  isVerifiedGitea,
   type ParsedForgeEndpoint,
   resolveTrustedForgeEndpoint,
   resolveVerifiedForgeKind,
-  reviewOriginMatchesPull,
-  verifySeatOutcomeFromSnapshot,
 } from './pr-forge-evidence.js'
 import {
   buildCopilotOneShotReviewerArgs,
   buildOtherCliReviewerCliArgs,
-  buildReviewerBrief,
   CLAUDE_REVIEWER_SETTINGS_FILE,
   claudeBypassesPermissions,
   claudeTrustFolderForCheckout,
   cleanupReviewerSeatCredentials,
-  discloseAgentConfigs,
-  interactiveSeatsToReconcile,
-  normalizePullUrlKey,
   otherCliReviewerOneShot,
-  parseAnyPullRequestInput,
-  prReviewAndFixRequest,
-  prReviewRoundLimitHeading,
-  prReviewRoundLimitReached,
-  reconcileSeatWithEvidenceLoader,
   recoverSweptReviewerCredentials,
-  repositoryLabelFromOrigin,
   resolveCopilotReviewerPreset,
   resolveOtherCliReviewerArgs,
   reviewerHelperDirAccess,
@@ -772,22 +715,17 @@ import {
   shutdownActiveReviewerSeats,
   snapshotReviewerSeat,
   snapshotReviewerSeats,
-  submitSeatReceipt,
   type TempReviewerGroup,
   TempReviewerRegistry,
   type TempReviewerSeat,
-  undisclosedAgentConfigs,
 } from './pr-temp-reviewers.js'
 import {
   MEETING_REVIEWER_BRIEF_FILE,
-  meetingCopilotPrimer,
   meetingReviewerBrief,
-  MeetingReviewerError,
   type MeetingReviewerGroup,
   meetingReviewerPromptLine,
   MeetingReviewerRegistry,
   type MeetingReviewerSeat,
-  meetingSeatStallReason,
 } from './meeting-reviewers.js'
 import {
   parseStripHideRequest,
@@ -925,59 +863,34 @@ import {
   TrustScreenTracker,
 } from './bundled-skills.js'
 import {
-  joinRequest,
   MAX_MEETING_PARTICIPANTS,
   MEETING_ID_PATTERN,
   MEETING_STATE_FILE,
   type MeetingDelivery,
   MeetingError,
   MeetingHub,
-  type MeetingView,
   realMeetingTimers,
 } from './meeting.js'
 import { MAX_SESSION_CHAT_POST_CHARS } from './session-chat-types.js'
-import {
-  DELIVERY_GRANT_MS,
-  deliveryExpiresAt,
-  type DeliveryGrant,
-  deliveryGrantMatches,
-  deliveryPullUrlMatches,
-  type DeliveryTarget,
-  isDeliverPrRequest,
-  matchesDeliveryPull,
-  readDeliveryTarget,
-} from './deliver-pr.js'
-import {
-  type FollowUpMatchContext,
-  type FollowUpMeetingConfirmation,
-  FollowUpMeetingConfirmations,
-} from './meeting-follow-up.js'
+import { deliveryExpiresAt } from './deliver-pr.js'
+import { FollowUpMeetingConfirmations } from './meeting-follow-up.js'
 import {
   isMeetingMaxRounds,
   isMeetingRoundTimeoutMinutes,
 } from './meeting-settings.js'
 import {
   isMinorDeferralRounds,
-  minorDeferralActive,
   minorDeferralRounds,
 } from './review-deferral.js'
 import {
   isPrReviewerTimeoutMinutes,
   isPrReviewMaxRounds,
-  isPrReviewRecordId,
-  type PrReviewerFinishOptions,
-  type PrReviewerFinishOutcome,
-  prReviewerTimeoutOverrideMs,
 } from './pr-review-limit.js'
 import {
   isPrVerificationMode,
-  PR_VERIFICATION_LABELS,
   type PrVerificationMode,
 } from './pr-verification.js'
-import {
-  clearVerificationCopies,
-  startVerificationAttempt,
-} from './pr-verification-session.js'
+import { clearVerificationCopies } from './pr-verification-session.js'
 import {
   DEFAULT_MAX_SESSION_TABS,
   isMaxSessionTabs,
@@ -986,7 +899,6 @@ import {
 import { MeetingOutbox } from './meeting-delivery.js'
 import { MeetingWrites } from './meeting-writes.js'
 import {
-  type GuestContact,
   guestContactKey,
   GuestStallNotices,
   meetingStalls,
@@ -994,26 +906,15 @@ import {
 } from './meeting-contact.js'
 import {
   type CompletedTurn,
-  confirmedMeetingReply,
   MeetingTurnReader,
   promptFirstLine,
-  verifiedMeetingReply,
 } from './meeting-turns.js'
-import {
-  type NativeHostOwner,
-  type NativeHostTab,
-  NativeLocalHosts,
-  type NativeRelayCommand,
-} from './native-local-host.js'
+import { NativeLocalHosts } from './native-local-host.js'
 import { SessionActivityTracker } from './session-activity.js'
 import {
-  cleanRole,
   cleanTopic,
   MAX_MEETING_POST_CHARS,
   MAX_MEETING_REPLY_CHARS,
-  MEETING_MARKER_PREFIX,
-  nativeChangesCall,
-  nativeLocalReviewMessage,
   roundPaths,
 } from './meeting-messages.js'
 import {
@@ -1030,27 +931,19 @@ import {
   guestHostInvitation,
   guestInvitation,
   GuestMailbox,
-  type GuestSeat,
   guestSeatFolder,
   handleGuestRequest,
-  materialPage,
-  PAGE_OFFSET_ERROR,
 } from './meeting-guests.js'
-import {
-  DEFAULT_GUEST_MCP_PORT,
-  GuestMcpServer,
-} from './meeting-guest-mcp.js'
+import { GuestMcpServer } from './meeting-guest-mcp.js'
 import {
   guestWakeText,
   queueCodexWake,
 } from './meeting-guest-wake.js'
 import { folderChanges } from './meeting-folder-changes.js'
 import {
-  type MeetingCommand,
   MeetingControlServer,
   type MeetingRequest,
   type MeetingResponse,
-  type MeetingStartReceipt,
   prepareMeetingSessionEnvironment,
   pruneMeetingFolders,
   writeMeetingFile,
@@ -1059,12 +952,7 @@ import {
   GitResolverClaims,
   type SessionState,
 } from './git-resolver.js'
-import {
-  containsCheckout,
-  localReviewFolder,
-  nestedPrCheckout,
-  nonGitWorkspace,
-} from './pr-review-checkout.js'
+import './pr-review-checkout.js'
 import {
   inspectSessionWorktree,
   listLinkedWorktrees,
@@ -1088,11 +976,7 @@ import {
 } from './folder-recovery.js'
 import { realPathNative } from './real-path.js'
 import { loopbackPeerPid } from './loopback-peer.js'
-import {
-  type GrantAnswer,
-  type GrantQuestion,
-  MeetingGrants,
-} from './meeting-grants.js'
+import './meeting-grants.js'
 import {
   hostPath,
   isSameOrInside,
@@ -1167,7 +1051,6 @@ import {
   setTabSessionId as updateTabSessionId,
   setTabStatus,
   type TabsState,
-  tempReviewerTabCount,
   touchTab,
   visibleSessionTabs,
 } from './session-tab-machine.js'
@@ -1269,6 +1152,115 @@ import type {
   PreparedStatusLineSpawn,
   StatusLineBridgeSkipReason,
 } from './cli-statusline-bridge.js'
+import {
+  confirmMeetingPrompt,
+  coWorkMeetingParty,
+  coWorkTabFolder,
+  deliveryGrants,
+  endMeetingJournal,
+  lostMeetingDeliveries,
+  MEETING_PROMPT_CONFIRM_MS,
+  MEETING_SETTLE_MS,
+  meetingBlockReason,
+  meetingJournalTurns,
+  meetingParty,
+  meetingPromptChecks,
+  meetingPromptSettled,
+  meetingPromptShown,
+  meetingReader,
+  meetingReaders,
+  meetingRoot,
+  pumpMeetingOutbox,
+  reportBlockedDeliveries,
+  sessionAnswers,
+  sessionDialogMayBeOpen,
+  sessionLastOutputAt,
+  tabOfSession,
+} from './main-meeting-delivery.js'
+import {
+  automaticWslLaunch,
+  confirmWslAction,
+  deliverToGuest,
+  guestHostTitle,
+  guestRoot,
+  invitationReadiness,
+  inviteWslSession,
+  linuxPulls,
+  meetingRoster,
+  readWslMeetingPin,
+  reviewSettings,
+  wslInvitations,
+  wslInviteTarget,
+  wslMeetingFor,
+  wslMeetings,
+  wslToolsFor,
+} from './main-wsl-meetings.js'
+import {
+  captureMeetingStart,
+  forgetMeetingSession,
+  handleMeetingCommand,
+  meetingGrants,
+  meetingStatus,
+  meetingViews,
+  nativeLocalReviewDelivery,
+  nativeReviewerSession,
+  onMeetingIdle,
+  onMeetingRecord,
+  restoreGuestSeats,
+  startGuestMcp,
+  stoppedMeetingSession,
+} from './main-meeting-commands.js'
+import {
+  cancelTempSeatLaunch,
+  cleanupTempReviewerSeat,
+  clearTempSeatTimer,
+  explicitHttpOriginFromGitOrigin,
+  finishMcpTempReviewers,
+  handleTempSeatRequest,
+  launchTempReviewerSeat,
+  reconcileTempReviewerSeatEvidence,
+  refreshLinuxPull,
+  requireDeliveryEvidence,
+  reviewerTimeoutOverrideMs,
+  roundMcpTempReviewers,
+  settleTempSeatLaunch,
+  startTempReviewersMcp,
+  startTempSeatRoundTimer,
+  stopAndCloseTempReviewerTabOnly,
+  teardownTempReviewerSeats,
+  tempSeatLaunchCancelled,
+  type TempSeatLaunchControl,
+  waitMcpTempReviewers,
+  withTempSeatArea,
+  writeTempReviewerBrief,
+} from './main-pr-reviewers.js'
+import {
+  discardMeetingReviewerArea,
+  hiddenReviewerSlotsInUse,
+  joinMeetingCopilotSeat,
+  launchLinuxReviewer,
+  meetingCopilotSeatOf,
+  meetingPreflight,
+  meetingReviewerAction,
+  meetingReviewerPlacesUsed,
+  meetingSeatJoinMs,
+  meetingSeatJoinTimers,
+  MeetingTrustDeclined,
+  onMeetingCopilotSeatSilent,
+  onMeetingCopilotSeatSwitched,
+  onMeetingReviewerExit,
+  onMeetingReviewerJoined,
+  onMeetingReviewerSeatGone,
+  prepareMcpReview,
+  reapMeetingReviewers,
+  releaseMeetingReviewerSeat,
+  resolveMeetingHostTab,
+  retryHostedReviewer,
+  settleMeetingReviewerGate,
+  startMeetingReviewers,
+  trustReviewerFolderOnce,
+  withMeetingSeatArea,
+} from './main-meeting-reviewers.js'
 
 let migrationService: MigrationService | null = null
 let pendingSessionCreations = 0
@@ -1413,14 +1405,14 @@ const DESKTOP_STOP_SHORTCUT_LABEL = 'Ctrl+Alt+Shift+X'
 const RELEASES_URL = `${REPOSITORY_URL}/releases`
 const COPILOT_RESOLUTION_REFRESH_DELAYS_MS = [10_000, 60_000, 5 * 60_000] as const
 
-let mainWindow: BrowserWindow | null = null
+export let mainWindow: BrowserWindow | null = null
 let projectToolService: ProjectToolService | null = null
 function sessionForTools(profileId: string, ownerId: string) {
   return tabsState.tabs.find(tab => tab.workspaceProfileId === profileId && (tab.browserProfileId ?? tab.id) === ownerId
     && !tab.tempReviewer && !tab.reviewer && !tab.remote && !tab.sideChat)
 }
 
-function projectTools(): ProjectToolService {
+export function projectTools(): ProjectToolService {
   return projectToolService ??= new ProjectToolService({
     shuttingDown,
     userData: app.getPath('userData'), owner: () => mainWindow,
@@ -1575,7 +1567,7 @@ async function requestToolWindowFlush(entry: Pick<ToolWindowEntry<BrowserWindow>
     entry.window.webContents.send('desktop:tool-window-flush', requestId)
   })
 }
-function operationNotice(message: string): void {
+export function operationNotice(message: string): void {
   workflowNotice = message
   broadcastState()
 }
@@ -1840,7 +1832,7 @@ const lastDockedToolSession = new Map<string, string>()
 const lastFocusedWorkspaceTab = new Map<string, string>()
 let focusedPeekTabId: string | null = null
 // Only the saved mode controls window ownership. Config may be tentative while a write is pending.
-let multipleDocuments = false
+export let multipleDocuments = false
 let switchingDocuments = false
 let waitingForLauncher = false
 const sessionWindows = new Map<string, BrowserWindow>()
@@ -1941,7 +1933,7 @@ let settingsWindow: BrowserWindow | null = null
 let tray: Tray | null = null
 let credentialStore: SecureCredentialStore | null = null
 let updateController: DesktopUpdateController | null = null
-let desktopControl: DesktopControl | LinuxDesktopControl | null = null
+export let desktopControl: DesktopControl | LinuxDesktopControl | null = null
 let desktopOverlay: import('./desktop-capture.js').DesktopOverlay | null = null
 let desktopScreenLocked = false
 let updateCheckTimer: NodeJS.Timeout | null = null
@@ -1950,13 +1942,13 @@ let copilotResolutionProbePromise: Promise<{ resolution: CopilotResolution; sequ
 let copilotResolutionProbeSequence = 0
 let copilotResolutionRefreshFailureState = EMPTY_RESOLUTION_REFRESH_FAILURE_STATE
 let installInProgress = false
-let quittingAllSessions = false
+export let quittingAllSessions = false
 let explicitQuitRequested = false
 let trayHintShown = false
 let closePromptWindow: BrowserWindow | null = null
 let closePromptAbort: AbortController | null = null
 let quitAfterClosePrompt = false
-let desktopConfig: DesktopConfig = { ...DEFAULT_DESKTOP_CONFIG }
+export let desktopConfig: DesktopConfig = { ...DEFAULT_DESKTOP_CONFIG }
 let configWriteQueue: Promise<void> = Promise.resolve()
 /** Set when an unreadable desktop.json could not be preserved: never replace the only copy. */
 let configWritesBlocked = false
@@ -1988,9 +1980,9 @@ interface ManagedTab {
   session: PtySession
 }
 
-let tabsState: TabsState = EMPTY_TABS_STATE
+export let tabsState: TabsState = EMPTY_TABS_STATE
 const sessionNavigation = new SessionNavigation()
-const managedTabs = new Map<string, ManagedTab>()
+export const managedTabs = new Map<string, ManagedTab>()
 // An unloaded profile is not an empty profile. Keep saved entries until their
 // replacement process starts successfully, including across failed attempts.
 const profilesWithSessionTabs = new Set<string>()
@@ -2032,7 +2024,7 @@ function wslFolderActivity(profileId: string): boolean {
 // The Git panel's service. Created on first use, and never again once shutdown starts, so no git process can
 // start while the app is closing. It runs git only while a renderer has the panel open.
 const wslGitShutdown = new AbortController()
-const wsl: WslWorkspaces = new WslWorkspaces({
+export const wsl: WslWorkspaces = new WslWorkspaces({
   readTurns: (client, sender, channel, args) => linuxTurns.read(client, sender, channel, args),
   sessionWorktrees: id => wslSessionWorktrees(id),
   gitHost: {
@@ -2198,7 +2190,7 @@ function gitTrustStore(): GitTrustStore {
 
 /** A hardened Git runner, as the Git panel has, for the changes an outside host attaches; null without Git. */
 let meetingRunner: Promise<GitRunner | null> | null = null
-function meetingGitRunner(): Promise<GitRunner | null> {
+export function meetingGitRunner(): Promise<GitRunner | null> {
   meetingRunner ??= resolveGitExecutable().then((executable) => executable?.supported
     ? new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: join(app.getPath('userData'), 'git-no-hooks') })
     : null)
@@ -2243,7 +2235,7 @@ function turnCheckpointRuntime(): Promise<CheckpointRuntime | null> {
   return checkpointRuntime
 }
 /** Tell the turn tracker something happened in a tab. Calls keep their order; nothing waits for a snapshot. */
-function noteTurn(event: (turns: TurnCheckpoints) => void): void {
+export function noteTurn(event: (turns: TurnCheckpoints) => void): void {
   if (!desktopConfig.turnCheckpoints && !checkpointRuntime) return
   void turnCheckpointRuntime().then((runtime) => { if (runtime) event(runtime.turns) }).catch(() => {})
 }
@@ -2348,7 +2340,7 @@ function queueTabTransition<T>(tabId: string, fn: () => Promise<T>): Promise<T> 
  * every session — checked before *admitting* a new restart so shutdown can't
  * be raced by one that slips into the per-tab queue just ahead of it (a
  * pointless spawn immediately followed by stopAllSessions killing it). */
-function shuttingDown(): boolean {
+export function shuttingDown(): boolean {
   return installInProgress || quittingAllSessions || explicitQuitRequested || migrationService?.exclusive === true
 }
 
@@ -2371,7 +2363,7 @@ const pendingForks = new Map<string, Promise<DesktopState>>()
  * by one broadcast for all tabs. A timer per tab sent the whole state once a second for every busy tab: five sessions
  * working meant five full snapshots a second, each built and sent to every window.
  */
-function scheduleActivityBroadcast(): void {
+export function scheduleActivityBroadcast(): void {
   if (activityBroadcastTimer) return
   activityBroadcastTimer = setTimeout(() => {
     activityBroadcastTimer = null
@@ -2503,7 +2495,7 @@ function appLogPath(): string {
   return join(app.getPath('userData'), 'logs', 'app.log')
 }
 
-function writeAppLog(line: string): Promise<void> {
+export function writeAppLog(line: string): Promise<void> {
   const operation = appLogWriteQueue.then(() => appendBoundedLog(
     appLogPath(),
     `${new Date().toISOString()} ${line}\n`,
@@ -2516,8 +2508,8 @@ const sessionLogs = new SessionLogs(sessionLogPath)
 
 configureWindowsProcessWatchdogReporter((message) => void writeAppLog(message))
 
-let deliveryJournal: WorkflowDeliveries | null = null
-let deliveryError: string | null = null
+export let deliveryJournal: WorkflowDeliveries | null = null
+export let deliveryError: string | null = null
 const meetingDeliveryNotices=new Map<string,string>()
 function meetingDeliveryNotice(delivery:MeetingDelivery,error:unknown):void {
   if(error instanceof WorkflowDeliveryRejected){
@@ -2530,25 +2522,25 @@ function meetingDeliveryNotice(delivery:MeetingDelivery,error:unknown):void {
   }
   broadcastState()
 }
-let workflowStore: WorkflowStore | null = null
-let workflowError: string | null = null
+export let workflowStore: WorkflowStore | null = null
+export let workflowError: string | null = null
 let workflowNotice: string | null = null
-const taskWarnings = new TaskWarnings(message => { void writeAppLog(message) })
+export const taskWarnings: TaskWarnings = new TaskWarnings(message => { void writeAppLog(message) })
 
-function taskStoreUnavailable(): void {
+export function taskStoreUnavailable(): void {
   if (!workflowError) void writeAppLog('Task tracking: store unavailable')
   workflowError = 'Task tracking is unavailable. Your terminal sessions remain usable.'
 }
-let followups: WorkflowFollowups | null = null
+export let followups: WorkflowFollowups | null = null
 let followupError: string | null = null
 let followupOpening: Promise<WorkflowFollowups> | null = null
 /** The PR loops' checked GitHub writes and their receipts (pr-loop-posts.ts); opened with follow-ups. */
-let prPosts: PrLoopPosts | null = null
-let prPostsError: string | null = null
+export let prPosts: PrLoopPosts | null = null
+export let prPostsError: string | null = null
 let prPostTimer: NodeJS.Timeout | null = null
 /** A PR loop's turn runs the build and tests, so it may take longer than a follow-up's ten minutes. */
 const automaticTurnLimit=(grant:FollowupGrant):number=>(grant.role===undefined?10:30)*60_000
-const automaticTurns = new Map<string, {
+export const automaticTurns = new Map<string, {
   deliveryId:string; ruleId?:string; afterOffset?:number; grant:FollowupGrant; session:PtySession
   timer:NodeJS.Timeout; stopping:boolean; digest?:string; proofOwner?:string; authorized:()=>boolean
   checkHeld?:()=>void; heldTimer?:NodeJS.Timeout; interruptSent?:boolean; proofOffset?:number
@@ -2557,7 +2549,7 @@ let automations:WorkflowAutomations|null=null
 let automationError:string|null=null
 let automaticPauseRequest=0
 interface PendingAutomation {projectId:string;tabId?:string;path?:string;session?:PtySession}
-const pendingAutomaticLaunches=new Set<PendingAutomation>()
+export const pendingAutomaticLaunches=new Set<PendingAutomation>()
 const projectSource: OpenSource = async (id, repository, owner, explicit, recordCalls) => {
   const current = () => desktopConfig.profiles.find(p => p.id === id)
   const profile = current()
@@ -2593,7 +2585,7 @@ function automationScope(projectId:string, delivery?:IssueDelivery, pullReview?:
   if(!profile||profile.wsl||!isWorkflowCliVersion(state.resolution?.version)||!copilotCapabilities.toolAllowlist||shuttingDown())return null
   return createHash('sha256').update(JSON.stringify([profile.id,profile.path,profile.launch,desktopConfig.provider])).digest('hex')
 }
-function workflowsPaused(projectId?:string):boolean {
+export function workflowsPaused(projectId?:string):boolean {
   if(automationError||automations?.failed)return true
   if(automations)return automations.paused(projectId)
   return app.isReady?.()===true&&existsSync(join(app.getPath('userData'),'workflow-automations.sqlite'))
@@ -2616,7 +2608,7 @@ function automationViews():{rules:AutomationRule[];previews:AutomationPreview[]}
   try {if(automations?.failed)automationError='Automatic work stopped after a storage failure. Restart Desktop to recover.';return {rules:automations?.views()??[],previews:automations?.previews()??[]}}
   catch {automationError='Automation history is unavailable; automatic work is disabled.';automations?.stop();return {rules:[],previews:[]}}
 }
-const automationCloses = new AutomationSessionCloses()
+export const automationCloses: AutomationSessionCloses = new AutomationSessionCloses()
 
 /** Copilot also renders approvals in a bordered menu. Only inspect a complete box
  * at the bottom of the current screen, never a question quoted in the transcript. */
@@ -2673,7 +2665,7 @@ function readyToCloseAutomation({ id, projectId, session: original, conversation
  * A rule's pull request review, by the process that got its prompt. It uses a project slot until that process was seen
  * working and then idle. A restarted or restored tab runs another process without the prompt, so it holds none.
  */
-const reviewRuns=new Map<string,{session:PtySession;projectId:string;worked:boolean;finished:boolean}>()
+export const reviewRuns=new Map<string,{session:PtySession;projectId:string;worked:boolean;finished:boolean}>()
 function noteReviewActivity(tabId:string,session:PtySession):void {
   const run=reviewRuns.get(tabId)
   if(!run||run.session!==session)return
@@ -3284,7 +3276,7 @@ function followupTab(task: import('./workflow-types.js').WorkflowTask): DesktopS
   const matches=tabsState.tabs.filter(tab=>tab.lastSessionId===task.sessionId)
   return matches.length===1&&matches[0]!.workspaceProfileId===task.projectId?matches[0]!:null
 }
-function linuxTabProfile(tab:DesktopSessionTab, session:PtySession) {
+export function linuxTabProfile(tab:DesktopSessionTab, session:PtySession) {
   const profile = desktopConfig.profiles.find(p=>p.id===tab.workspaceProfileId)
   const live = tabsState.tabs.find(t=>t.id===tab.id)
   if (!profile?.wsl || !tab.wslDistro || tab.wslDistro!==profile.wsl.name || tab.cli || tab.remote || tab.sideChat
@@ -3313,7 +3305,7 @@ function linuxPromptReady(tab:DesktopSessionTab,session:PtySession) {
     && wslPromptReady(tab.id,session,'paste')
 }
 
-function promptHash(text:string) {
+export function promptHash(text:string) {
   return createHash('sha256').update(text).digest('hex')
 }
 
@@ -3521,7 +3513,7 @@ function releaseAutomatic(tabId:string) {
   meetingReaders.get(tabId)?.cancelExpectedDesktopPrompt()
   return run
 }
-function endAutomatic(tabId:string,answered:boolean,linux?:PtySession):void {
+export function endAutomatic(tabId:string,answered:boolean,linux?:PtySession):void {
   const run=releaseAutomatic(tabId)
   if(!run)return
   const delivery=deliveryJournal?.get(run.deliveryId)
@@ -3544,7 +3536,7 @@ function endAutomatic(tabId:string,answered:boolean,linux?:PtySession):void {
   }
   broadcastState()
 }
-function workflowDestinationBlocked(sessionId:string|null):boolean {
+export function workflowDestinationBlocked(sessionId:string|null):boolean {
   if(!deliveryJournal||deliveryError||!sessionId)return true
   const deliveries=deliveryViews()
   return Boolean(deliveryError)||deliveries.some(d=>d.sessionId===sessionId&&['submitting','submitted','uncertain'].includes(d.state))
@@ -3570,7 +3562,7 @@ function followupViews(): FollowupGrant[] {
   catch { followupError='Follow-up history is unavailable; automatic work is disabled.';followups?.stop();return [] }
 }
 /** Review loops started in this run: their worktree, policy, and exact sandboxed tab/session. A restart leaves them for the person (needs-person). */
-const reviewerTasks=new Map<string,{area:ReviewerArea;policy:ReviewerPolicy;origin:string;number:number;tabId:string;session:PtySession}>()
+export const reviewerTasks=new Map<string,{area:ReviewerArea;policy:ReviewerPolicy;origin:string;number:number;tabId:string;session:PtySession}>()
 const knownReviewerSessionIds=new Set<string>()
 const knownUnboundReviewerReservations=new Map<string,{project:string;number:number}>()
 const unverifiedProvenanceLaunchIds=new Set<string>()
@@ -3583,7 +3575,7 @@ function isReviewerTask(taskId:string):boolean {
   if(reviewReservations()?.list().some(r=>r.taskId===taskId))return true
   return false
 }
-function validReviewerTask(taskId:string,tab:DesktopSessionTab|null):boolean {
+export function validReviewerTask(taskId:string,tab:DesktopSessionTab|null):boolean {
   const review=reviewerTasks.get(taskId)
   return Boolean(review&&tab&&tab.id===review.tabId&&tab.reviewer===true&&managedTabs.get(tab.id)?.session===review.session)
 }
@@ -3726,14 +3718,14 @@ async function reportEndedReviews():Promise<void>{
   }
 }
 /** Review loops whose last post was an approval held for missing checks, and the head it named. */
-const missingChecks=new Map<string,string>()
+export const missingChecks=new Map<string,string>()
 /** Reviews starting now, by launch id: the sweep leaves them alone. */
 const reviewLaunches=new Set<string>()
 /** Sandboxed PR reviews reserved in this process run (whose tabs are never persisted to desktop.json). */
 const currentRunReviewLaunchIds=new Set<string>()
 let reservations:ReviewReservations|null=null
 /** Which review owns which reviewer folder and worktree (pr-review-reservations.ts). */
-function reviewReservations():ReviewReservations|null{
+export function reviewReservations():ReviewReservations|null{
   if(typeof app.isReady==='function'&&!app.isReady())return null
   try{return reservations??=new ReviewReservations(join(app.getPath('userData'),'pr-review-reservations.json'))}catch{return null}
 }
@@ -3818,11 +3810,11 @@ async function sweepReviewerAreas():Promise<void>{
   }finally{sweeping=false}
 }
 /** Review loops being enrolled, by session: the session's first helper call waits for its loop. */
-const reviewEnrollments=new Map<string,Promise<unknown>>()
+export const reviewEnrollments=new Map<string,Promise<unknown>>()
 /** Where reviewer folders live: beside the desktop's data, never inside it, because the sandbox denies that folder. */
 function reviewerAreaBase():string{return join(dirname(app.getPath('userData')),`${basename(app.getPath('userData'))}-pr-reviewers`)}
 
-const tieredReviews = new TieredReviews(() => MAX_TEMP_REVIEWER_TABS - hiddenReviewerSlotsInUse(), () => broadcastState())
+export const tieredReviews: TieredReviews = new TieredReviews(() => MAX_TEMP_REVIEWER_TABS - hiddenReviewerSlotsInUse(), () => broadcastState())
 let tieredStorage: Promise<string> | undefined
 
 function tieredReviewStorage(): Promise<string> {
@@ -3920,7 +3912,7 @@ async function startTieredPrReview(url: string, profile: WorkspaceProfile, setti
  * first review as its first prompt, and then the review loop.
  */
 const githubPollBudget=new GithubPollBudget()
-let linuxReviews:LinuxReviewJobs|undefined
+export let linuxReviews:LinuxReviewJobs|undefined
 function openLinuxReviews() {
   if (linuxReviews) return linuxReviews
   const tasks=workflows()
@@ -3971,7 +3963,7 @@ async function linuxOrigin(profile:WorkspaceProfile) {
   return repo
 }
 
-async function linuxChatRequest(tab:DesktopSessionTab,profile:WorkspaceProfile,session:PtySession,
+export async function linuxChatRequest(tab:DesktopSessionTab,profile:WorkspaceProfile,session:PtySession,
   request:Extract<import('./wsl-protocol.js').WslMeetingRequest,{command:'pr-start'}>,alive:()=>boolean):Promise<MeetingResponse> {
   const loop=request.loop
   // Scheduled and delivery tabs launch with reduced permissions. Compare the
@@ -4161,7 +4153,7 @@ async function startPrReview(url:string,profileId?:string,owner?:string,current=
  * the background (cloning and launching outlast the helper's request) and reports back in that tab's task notice; a fix
  * loop starts here, for this conversation's task, with the person's own account as the reviewer whose feedback counts.
  */
-async function startPrLoopFromChat(tab:DesktopSessionTab,sessionId:string,asked:import('./pr-loop-request.js').PrLoopRequest):Promise<MeetingResponse>{
+export async function startPrLoopFromChat(tab:DesktopSessionTab,sessionId:string,asked:import('./pr-loop-request.js').PrLoopRequest):Promise<MeetingResponse>{
   const profile=desktopConfig.profiles.find(candidate=>candidate.id===tab.workspaceProfileId)
   if (profile?.wsl) return {ok:false,message:'Use pr-start from the original WSL conversation.'}
   const runner=await meetingGitRunner()
@@ -4307,7 +4299,7 @@ async function openReviewQueue():Promise<PrReviewQueue>{
   if(!reviewQueueTimer){reviewQueueTimer=setInterval(()=>{if(shuttingDown())return;void reviewQueue?.tick().then(()=>broadcastState()).catch(()=>{})},30_000);reviewQueueTimer.unref()}
   return reviewQueue
 }
-async function setReviewQueueFromChat(tab:DesktopSessionTab,on:boolean):Promise<MeetingResponse>{
+export async function setReviewQueueFromChat(tab:DesktopSessionTab,on:boolean):Promise<MeetingResponse>{
   const profile=desktopConfig.profiles.find(candidate=>candidate.id===tab.workspaceProfileId)
   if(!profile||profile.general)return {ok:false,message:'Ask from a Copilot tab in the project whose new pull requests should be reviewed.'}
   try{
@@ -4413,13 +4405,13 @@ async function openFollowups():Promise<WorkflowFollowups> {
   })()
   try{return await followupOpening}finally{followupOpening=null}
 }
-function workflows(): WorkflowStore | null {
+export function workflows(): WorkflowStore | null {
   if (typeof app.isReady !== 'function' || !app.isReady() || workflowError) return null
   try { return workflowStore ??= new WorkflowStore(join(app.getPath('userData'), 'workflows.sqlite')) }
   catch { taskStoreUnavailable(); return null }
 }
 
-function deliveryViews(): import('./workflow-deliveries.js').WorkflowDelivery[] {
+export function deliveryViews(): import('./workflow-deliveries.js').WorkflowDelivery[] {
   try {
     return deliveryJournal?.list().map(row=>row.batch && row.state==='uncertain' && !followups?.canRetryBatch(row.scope,row.sessionId)
       ? {...row,retryUnavailable:true as const} : row) ?? []
@@ -4427,12 +4419,12 @@ function deliveryViews(): import('./workflow-deliveries.js').WorkflowDelivery[] 
   catch { deliveryError = 'Handoff history is unavailable; automatic delivery is disabled.'; return [] }
 }
 
-function taskContext(tab:DesktopSessionTab):import('./workflow-types.js').TaskContext {
+export function taskContext(tab:DesktopSessionTab):import('./workflow-types.js').TaskContext {
   const profile=desktopConfig.profiles.find(profile=>profile.id===tab.workspaceProfileId)
   return {...(profile?.wsl ? {repositoryPath:wslKey(profile.wsl),...(tab.wslWorktree?{worktreePath:tab.wslWorktree.path}: {})}:{}),...(profile&&!profile.wsl?{repositoryPath:profile.path}:{}),...(tab.worktree?{worktreePath:tab.worktree.path,...(tab.worktree.branch?{branch:tab.worktree.branch}:{})}:{}),
     ...(tab.fanOutGroupId?{comparisonGroup:tab.fanOutGroupId}:{})}
 }
-function linkTaskContext(tabId:string,extra:import('./workflow-types.js').TaskContext={}):void {
+export function linkTaskContext(tabId:string,extra:import('./workflow-types.js').TaskContext={}):void {
   const tab=tabsState.tabs.find(tab=>tab.id===tabId)
   if (!tab?.lastSessionId || !isTaskConversation(tab) || !workflowStore) return
   try {
@@ -4518,7 +4510,7 @@ function stripRetentionPass(): void {
   })
 }
 
-function snapshot(windowSessionId?: string, windowData = sessionWindowData()): DesktopState {
+export function snapshot(windowSessionId?: string, windowData = sessionWindowData()): DesktopState {
   const navigable = navigableSessionIds()
   const tasks = workflowViews()
   const schedules = scheduleViewsNow()
@@ -4620,7 +4612,7 @@ function sessionWindowTitle(tab: DesktopSessionTab | undefined): string {
   return `${caption} — Copilot CLI Desktop`
 }
 
-function broadcastState(): void {
+export function broadcastState(): void {
   // A periodic notification must not expose a partially reloaded tab list. Migration publishes once it unlocks.
   if (migrationService?.exclusive) return
   activeFocusedPeekTabId()
@@ -4657,7 +4649,7 @@ function sessionWindowId(sender: IpcMainInvokeEvent['sender']): string | undefin
 
 // Ownership changes synchronously, before either renderer processes its next
 // state update. Ignore stale input/resize messages from the previous terminal.
-function ownsSessionTerminal(event: IpcMainInvokeEvent, tabId: string): boolean {
+export function ownsSessionTerminal(event: IpcMainInvokeEvent, tabId: string): boolean {
   return terminalWindow(tabId)?.webContents === event.sender
 }
 
@@ -5114,7 +5106,7 @@ function restoreMainWindow(): void {
   window.focus()
 }
 
-function showNotification(title: string, body: string, onClick = restoreMainWindow): void {
+export function showNotification(title: string, body: string, onClick = restoreMainWindow): void {
   if (!desktopConfig.notifications || !Notification.isSupported()) return
   const notification = new Notification({ title, body, icon: iconPath() })
   notification.on('click', onClick)
@@ -6158,7 +6150,7 @@ function shouldProvisionCliSkills(cli: SessionCli, env: NodeJS.ProcessEnv = proc
   return true
 }
 
-function bundledPrWorkflows(): { tools: string; state: string } {
+export function bundledPrWorkflows(): { tools: string; state: string } {
   const devRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
   const appPathCandidate = join(app.getAppPath(), 'resources', 'pr-workflows')
   const tools = app.isPackaged
@@ -6286,7 +6278,7 @@ async function confirmWslWorktree(profile: WorkspaceProfile, root: string, tabId
  * The connection for what a WSL session reads outside its terminal: the workspace's, or for a session in a worktree one
  * rooted there, after Linux has confirmed the worktree again. Never kept by a caller: a connection closes when idle.
  */
-async function wslSessionClient(profile: WorkspaceProfile, root: string | undefined, tabId?: string): Promise<WslClient> {
+export async function wslSessionClient(profile: WorkspaceProfile, root: string | undefined, tabId?: string): Promise<WslClient> {
   if (root === undefined) return wsl.forProfile(profile.id)
   if (!await confirmWslWorktree(profile, root, tabId)) throw new Error(NOT_A_PROJECT_WORKTREE + '.')
   return wsl.forSession(profile.id, root)
@@ -6781,7 +6773,7 @@ function invalidateCopilotModelCatalog(): void {
   copilotModelCatalogRevision++
 }
 
-function getModelCatalog(cli: SessionCli, reload = false): Promise<CliModelOption[]> {
+export function getModelCatalog(cli: SessionCli, reload = false): Promise<CliModelOption[]> {
   const provider = desktopConfig.provider
   const providerKey = cli === 'copilot' ? JSON.stringify(provider) : ''
   return modelCatalogs.get(cli, providerKey, reload, load)
@@ -6916,18 +6908,18 @@ async function otherCliLaunchResolution(cli: OtherCli): Promise<AgentCliResoluti
  * The tag in the meeting-tools address of a tab that runs another CLI. An agent there joins a meeting as an outside agent,
  * with a seat id of its own; the tag on its MCP session says which tab that seat belongs to, so the tab shows the meeting.
  */
-const meetingTabTags = new Map<string, string>()
+export const meetingTabTags = new Map<string, string>()
 
 function newMeetingTabTag(): string { return randomBytes(16).toString('hex') }
 
-function meetingTabTag(tabId: string): string {
+export function meetingTabTag(tabId: string): string {
   for (const [tag, owner] of meetingTabTags) if (owner === tabId) return tag
   const tag = newMeetingTabTag()
   meetingTabTags.set(tag, tabId)
   return tag
 }
 
-function meetingTabTagsFolder(): string { return join(guestRoot(), 'tabs') }
+export function meetingTabTagsFolder(): string { return join(guestRoot(), 'tabs') }
 
 /** Match Antigravity's shared MCP connection to the tab whose process opened it. */
 async function antigravityMeetingTabTag(clientPort: number, serverPort: number): Promise<string | null> {
@@ -8073,10 +8065,10 @@ const terminalSizes = new Map<string, { cols: number; rows: number }>()
 
 /** Where each tab's session keeps its name, the prompt-draft state of its terminal, and the name last read from it. */
 const sessionNameRoots = new Map<string, string>()
-const promptDrafts = new Map<string, PromptDraft>()
+export const promptDrafts = new Map<string, PromptDraft>()
 // Late discovery of the first conversation ID keeps its launch. A switch, even between checks, revokes it.
-const wslLocalConversations = new WeakMap<PtySession, object>()
-const wslReviewIntents = new WeakMap<PtySession, WslReviewIntent>()
+export const wslLocalConversations = new WeakMap<PtySession, object>()
+export const wslReviewIntents = new WeakMap<PtySession, WslReviewIntent>()
 /**
  * Another CLI's prompt box and startup trust screen. Kept apart from `promptDrafts` so nothing
  * that acts on Copilot drafts (the Git cursor context, tasks, renames) starts acting on these tabs.
@@ -8110,7 +8102,7 @@ function cancelInputBeforeClose(tabId: string): void {
  * context paste), waiting for its Enter. Each typist holds its own array and presses Enter only while it is still the one
  * held. Restart setup suspends it; requesting a stop or switching native recipient cancels it before any further input.
  */
-const heldInput = new Map<string, string[]>()
+export const heldInput = new Map<string, string[]>()
 // A WSL delivery may lose its verified recipient during the second probe.
 // Save keys for the person even if a session switch cancels the hold first.
 const wslDeliveryHolds = new WeakSet<string[]>()
@@ -8492,7 +8484,7 @@ function typeSessionRename(tabId: string, closing: boolean, generated: Generated
  * that moment is not now the answer is `busy`, and the renderer pastes the task for the person to send.
  */
 function scheduleTaskEnter(action:()=>void):void {setTimeout(action,300)}
-function sameSessionRecipient(tabId:string,session:PtySession,sessionId:string|null):boolean {
+export function sameSessionRecipient(tabId:string,session:PtySession,sessionId:string|null):boolean {
   return managedTabs.get(tabId)?.session===session&&tabsState.tabs.find(tab=>tab.id===tabId)?.lastSessionId===sessionId
     &&session.lastSessionId===sessionId&&!session.sessionBindingPending
 }
@@ -8504,7 +8496,7 @@ function sessionTaskAvailability(tabId:string,needsWrite=true):SessionTaskSend {
   return sessionTaskDecision({status:tab.status,activity:session.activity,promptVisible:session.recentOutputText.includes('open sidebar'),preset:tab.sessionPermissionPreset,
     sideChat:tab.sideChat===true,remote:tab.remote,cli:tab.cli,draft:!draft.empty,recentInput:!draft.quiet(),picker:draft.beforeFirstEnter,dialog:sessionDialogMayBeOpen(tabId),typing:heldInput.has(tabId),bracketedPaste:session.bracketedPaste},needsWrite)
 }
-function sendSessionTask(tabId: string, text: string, needsWrite = true, hooks?: {beforePaste():boolean;beforeEnter():boolean;aborted():void;maximumChars?:number}): SessionTaskSend {
+export function sendSessionTask(tabId: string, text: string, needsWrite = true, hooks?: {beforePaste():boolean;beforeEnter():boolean;aborted():void;maximumChars?:number}): SessionTaskSend {
   if(!hooks&&(automaticTurns.has(tabId)||meetingJournalTurns.has(tabId)||desktopSendTurns.has(tabId)||desktopSendsStarting.has(tabId)))return {result:'busy',message:'An automatic task turn is still running.'}
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
   const managed = managedTabs.get(tabId)
@@ -8570,77 +8562,21 @@ function sendSessionCommand(tabId: string, command: string,authorize?:()=>boolea
   return true
 }
 
-// Review meetings between sessions (docs/session-meeting-plan.md): the hub decides, the outbox types, the readers tell what
-// each session was asked and what it answered.
-function meetingRoot(): string { return join(app.getPath('userData'), 'meetings') }
-const meetingReaders = new Map<string, MeetingTurnReader>()
-const meetingWrites = new MeetingWrites(
+export const meetingWrites: MeetingWrites = new MeetingWrites(
   (id, path, text) => writeMeetingFile(meetingRoot(), id, path, text),
   id => {
     void writeAppLog(`A meeting ${id} file could not be saved. Desktop will retry.`).catch(() => {})
     if (!quittingAllSessions) scheduleMeetingPump()
   },
 )
-const deferredHostReceipts = new Set<{ meetingId: string; sessionId: string; ids: Set<string> }>()
-const meetingCommands = new Map<string, Promise<unknown>>()
-const deliveryGrants = new Map<string, DeliveryGrant>()
 /** A one-time Desktop confirmation for a follow-up from a native meeting's agreed close. */
-const followUpConfirmations = new FollowUpMeetingConfirmations()
+export const followUpConfirmations: FollowUpMeetingConfirmations = new FollowUpMeetingConfirmations()
 let meetingPumpTimer: NodeJS.Timeout | null = null
-let meetingPumpPromise: Promise<void> | null = null
-let meetingPumpAgain = false
-const meetingDeliveryChecks = new Map<string, () => boolean>()
-const meetingJournalTurns=new Map<string,{id:string;session:PtySession;sessionId:string;meetingId:string;deliveryId?:string|undefined;stopping:boolean;promptsBefore?:number}>()
-/** A meeting's message the session recorded, then the person typed in it during that turn: what it answers now is theirs. */
-const meetingTurnsTakenOver=new Map<string,MeetingDelivery>()
-function endMeetingJournal(tabId:string,answered:boolean):void {
-  const run=meetingJournalTurns.get(tabId)
-  if(!run)return
-  meetingJournalTurns.delete(tabId)
-  const same=managedTabs.get(tabId)?.session===run.session&&tabsState.tabs.find(t=>t.id===tabId)?.lastSessionId===run.sessionId&&!run.session.sessionBindingPending
-  if(answered&&same&&!run.stopping){
-    // Persist the meeting's round/reply state first. A crash in this gap remains uncertain, never an automatic repeat.
-    void (meetingWrites.get(run.meetingId)??Promise.resolve()).then(()=>{
-      if(meetingWrites.hasFailure(run.meetingId))deliveryJournal?.uncertain(run.id)
-      else if(deliveryJournal?.get(run.id)?.state==='submitted')deliveryJournal.answered(run.id)
-      broadcastState();scheduleMeetingPump(0)
-    }).catch(()=>{deliveryJournal?.uncertain(run.id);broadcastState()})
-  }else deliveryJournal?.uncertain(run.id)
-}
 
-function meetingReader(tabId: string): MeetingTurnReader {
-  let reader = meetingReaders.get(tabId)
-  if (!reader) { reader = new MeetingTurnReader(); meetingReaders.set(tabId, reader) }
-  return reader
-}
-
-/**
- * Typing can be lost without any error (observed in meeting W7A4: the delivery was submitted, but the session never recorded
- * the message). If the session records no matching prompt in time, the delivery becomes uncertain for the person to retry or
- * discard; it is never typed again automatically and the session's later turns are not taken as its answer.
- */
-const MEETING_PROMPT_CONFIRM_MS = 60_000
-const meetingPromptChecks = new Map<string, NodeJS.Timeout>()
-function confirmMeetingPrompt(tabId: string, deliveryId: string, seen: number): void {
-  clearTimeout(meetingPromptChecks.get(tabId))
-  const timer = setTimeout(() => {
-    if (meetingPromptChecks.get(tabId) === timer) meetingPromptChecks.delete(tabId)
-    const run = meetingJournalTurns.get(tabId)
-    if (run?.id !== deliveryId || meetingReader(tabId).desktopPromptCount !== seen) return
-    void writeAppLog(`Meeting ${run.meetingId}: session ${tabId} did not record the typed message within ${MEETING_PROMPT_CONFIRM_MS / 1000} s; the handoff is uncertain.`).catch(() => {})
-    endMeetingJournal(tabId, false)
-    followUpConfirmations.wakeEnded(tabId, meetingOutbox.turnEnded(tabId))
-    meetingReader(tabId).cancelExpectedDesktopPrompt()
-    broadcastState()
-    scheduleMeetingPump(0)
-  }, MEETING_PROMPT_CONFIRM_MS)
-  timer.unref()
-  meetingPromptChecks.set(tabId, timer)
-}
 
 // Desktop sends: keep going (docs/keep-going.md) and scheduled prompts (docs/scheduled-prompts.md). Both type desktop words
 // into an idle Copilot session the person opted in, through the same journal, recipient checks and exact prompt correlation.
-const keepGoingLoops = new Map<string, KeepGoingLoop>()
+export const keepGoingLoops = new Map<string, KeepGoingLoop>()
 /** The desktop send being answered in a tab, from its journal begin until its interaction settles: at most one per tab. */
 interface DesktopSendTurn {
   kind: 'keep-going' | 'schedule'; deliveryId: string; nonceLine: string; scope: string; session: PtySession; sessionId: string
@@ -8656,7 +8592,7 @@ const unsentDesktopSends = new Map<string, () => void>()
 let projectSchedules: ProjectSchedules | undefined
 let projectScheduleError: string | undefined
 let projectScheduleTimer: NodeJS.Timeout | undefined
-const scheduledTabs = new WeakMap<PtySession, string>()
+export const scheduledTabs = new WeakMap<PtySession, string>()
 
 // The config reader caps each project's list separately from the limit on live sessions.
 // Check before preparation and again immediately before creating a persistent tab.
@@ -8848,7 +8784,7 @@ function workflowSchedules(): WorkflowSchedules | null {
   catch { scheduleError = 'Scheduled prompts are unavailable: their history could not be opened.'; return null }
 }
 
-function promptRelay(tab: DesktopSessionTab): WslPromptRelay | undefined {
+export function promptRelay(tab: DesktopSessionTab): WslPromptRelay | undefined {
   const session = managedTabs.get(tab.id)?.session
   const relay = session && wslPromptRelays.get(session)
   if (!relay || !tab.wslDistro || relay.sessionId !== tab.lastSessionId || session?.lastSessionId !== tab.lastSessionId) return
@@ -8857,7 +8793,7 @@ function promptRelay(tab: DesktopSessionTab): WslPromptRelay | undefined {
     && (tab.wslWorktree?.path ?? location.root) === relay.target.root) return relay
 }
 
-function desktopRecipient(tab: DesktopSessionTab): string | null {
+export function desktopRecipient(tab: DesktopSessionTab): string | null {
   return tab.wslDistro ? promptRelay(tab)?.recipient(tab.workspaceProfileId) ?? null : tab.lastSessionId
 }
 
@@ -8901,7 +8837,7 @@ function desktopSendBlocker(tabId: string, tasks?: ReturnType<typeof workflowVie
   return null
 }
 /** Positive ownership of the foreground conversation, which unattended input requires. */
-function desktopSendBound(tabId: string, sessionId: string): boolean {
+export function desktopSendBound(tabId: string, sessionId: string): boolean {
   if (sessionId.startsWith('wsl:')) {
     const tabs = recipientTabs(sessionId)
     return tabs.length === 1 && tabs[0]!.id === tabId && !!promptRelay(tabs[0]!)?.status
@@ -8964,7 +8900,7 @@ function wslPromptReady(tabId: string, session: PtySession, phase: 'paste' | 'en
 }
 
 /** Nothing else types into the tab or waits to, and its prompt is positively idle, empty and quiet. */
-function desktopSendQuiet(tabId: string, sessionId: string): boolean {
+export function desktopSendQuiet(tabId: string, sessionId: string): boolean {
   const session = managedTabs.get(tabId)?.session
   if (!session) return false
   const ready = sessionId.startsWith('wsl:')
@@ -9003,7 +8939,7 @@ function wslPasteReadyToEnter(tabId: string, session: PtySession, text: string, 
 }
 
 /** Hold keys across the asynchronous second Linux check. Never send even a clear to an unverified recipient. */
-function pasteWslPrompt(tabId: string, session: PtySession, relay: WslPromptRelay, offset: number,
+export function pasteWslPrompt(tabId: string, session: PtySession, relay: WslPromptRelay, offset: number,
   text: string, hooks: { beforePaste(): boolean; beforeEnter(): boolean; aborted(): void
     invitation?: { recipient: string; submitted(): void } }): SessionTaskSend {
   const draft = promptDrafts.get(tabId)
@@ -9293,7 +9229,7 @@ async function sessionRecordedPrompt(sessionId: string, nonceLine: string): Prom
 }
 
 /** The session recorded a desktop send's prompt: a scheduled one counts towards its schedule from now on. */
-function desktopSendRecorded(tabId: string, content: string): void {
+export function desktopSendRecorded(tabId: string, content: string): void {
   const run = desktopSendTurns.get(tabId)
   if (run?.kind !== 'schedule' || run.takenOver || !run.occurrenceId || promptFirstLine(content) !== run.nonceLine) return
   run.recorded = true
@@ -9303,7 +9239,7 @@ function desktopSendRecorded(tabId: string, content: string): void {
 }
 
 /** A prompt of the person's own arrived while a desktop send was being answered: what follows is theirs. */
-function desktopSendTakenOver(tabId: string): void {
+export function desktopSendTakenOver(tabId: string): void {
   const loop = keepGoingLoops.get(tabId)
   if (loop?.active) stopKeepGoing(loop, 'person-typed')
   const run = desktopSendTurns.get(tabId)
@@ -9341,7 +9277,7 @@ function noteDesktopSendInput(tabId: string, data: string): void {
 }
 
 /** The session went idle. Settles the desktop send it answered, if any; otherwise starts a loop's delay. */
-function settleDesktopSend(tabId: string, turn: Pick<CompletedTurn, 'nonce' | 'interactionId' | 'end' | 'rootTool' | 'finalMessage'> | null, bindingPending: boolean): void {
+export function settleDesktopSend(tabId: string, turn: Pick<CompletedTurn, 'nonce' | 'interactionId' | 'end' | 'rootTool' | 'finalMessage'> | null, bindingPending: boolean): void {
   const run = desktopSendTurns.get(tabId)
   const now = Date.now()
   if (!run) { keepGoingLoops.get(tabId)?.idle(now); return }
@@ -9381,7 +9317,7 @@ function settleDesktopSend(tabId: string, turn: Pick<CompletedTurn, 'nonce' | 'i
 }
 
 /** The session stopped, was closed, restarted or switched: no loop goes on, and an unanswered send is uncertain. */
-function endDesktopSends(tabId: string, reason: KeepGoingStop): void {
+export function endDesktopSends(tabId: string, reason: KeepGoingStop): void {
   const loop = keepGoingLoops.get(tabId)
   const run = desktopSendTurns.get(tabId)
   // The session's reason is what the person sees; the nudge it cut short is then settled as lost.
@@ -9774,7 +9710,7 @@ function enableKeepGoing(tabId: string, options: { delaySeconds?: unknown; budge
 }
 
 /** A task report reached the desktop: a loop on its assignment stops (keep going only; schedules end on the marker). */
-function keepGoingTaskReported(sessionId: string, task: import('./workflow-types.js').WorkflowTask): void {
+export function keepGoingTaskReported(sessionId: string, task: import('./workflow-types.js').WorkflowTask): void {
   const report = task.reports?.at(-1)
   if (!report) return
   for (const loop of keepGoingLoops.values()) {
@@ -9793,247 +9729,10 @@ function scheduleViewsNow(): ScheduleView[] {
   catch { scheduleError = 'Scheduled prompts are unavailable: their history could not be read.'; return [] }
 }
 
-function meetingParty(tabId: string): { tabId: string; title: string; folder: string | null } {
-  const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
-  const session = managedTabs.get(tabId)?.session
-  return { tabId, title: tab?.title ?? 'A session', folder: session ? session.sessionCwd : tab?.sessionCwd ?? null }
-}
 
-function coWorkTabFolder(tabId: string): string | null {
-  const tab = tabsState.tabs.find((candidate) => candidate.id === tabId && !candidate.wslDistro && !candidate.remote && !candidate.sideChat && !candidate.tempReviewer && !candidate.reviewer)
-  if (!tab) return null
-  const profile = desktopConfig.profiles.find((candidate) => candidate.id === tab.workspaceProfileId && !candidate.general)
-  const fallback = runsInWorkspaceFolder(tab) ? profile?.path ?? null : null
-  return managedTabs.get(tab.id)?.session.sessionCwd ?? tab.sessionCwd ?? tab.worktree?.path ?? tab.launchWorktreePath ?? fallback
-}
 
-function coWorkMeetingParty(tabId: string): { tabId: string; title: string; folder: string | null } {
-  const party = meetingParty(tabId)
-  return party.folder !== null ? party : { ...party, folder: coWorkTabFolder(tabId) }
-}
 
-/**
- * A resumed session reads as idle from its history before its CLI is ready ("Resuming session…", then a "Loading" spinner);
- * keys typed then are lost. A meeting types only once the CLI has turned on bracketed paste (its prompt takes input) and its
- * output has been still for a moment (nothing is loading).
- */
-const MEETING_SETTLE_MS = 1_500
-const sessionLastOutputAt = new Map<string, number>()
-function meetingPromptSettled(tabId: string): boolean {
-  const session = managedTabs.get(tabId)?.session
-  return session !== undefined && session.sessionBindingReady && session.bracketedPaste && Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) >= MEETING_SETTLE_MS
-}
-
-function meetingPromptShown(tabId: string): boolean {
-  return meetingPromptSettled(tabId) && !sessionDialogMayBeOpen(tabId) && meetingDeliveryChecks.get(tabId)?.() === true
-}
-
-/** After a command, a dialog may have the keyboard: typed text would go into it, and Enter would choose something there. */
-function sessionDialogMayBeOpen(tabId: string): boolean {
-  const session = managedTabs.get(tabId)?.session
-  const draft = promptDrafts.get(tabId)
-  if (!session || !draft) return false
-  if (draft.panelMayBeOpen && wslPromptRelays.has(session)) {
-    const frame = session.copilotInputFrame
-    if (frame) return dialogOnScreen(frame.controls)
-    // A narrow Copilot prompt omits "open sidebar". Look for picker hints on the
-    // current frame, since the output history can still contain a closed menu.
-    const rows = session.currentScreenRows
-    return dialogOnScreen(rows ? rows.join('\n') : session.recentOutputText)
-  }
-  return draft.afterCommand && dialogOnScreen(session.recentOutputText)
-}
-
-/** After this long the person hears about a message that cannot be typed. Shorter ones are a session finishing what it does. */
-const MEETING_BLOCK_NOTICE_MS = 15_000
-/** A message waiting behind a running turn is usually a session at work, so this says something only when that looks stuck. */
-const MEETING_BEHIND_TURN_NOTICE_MS = 5 * 60_000
-const LOST_DELIVERY_REASON = 'A message to it may not have arrived. Choose Send again or Discard in Handoffs.'
-/** A recalled prompt is left alone this long, in case the person is still looking through their history. */
-const RECALLED_PROMPT_QUIET_MS = 5_000
-// Closing the conversation in the meeting moves this tab to the one left, which leaves the meeting: say which to keep.
-const MEETING_RETAINED_SESSIONS = 'Keep the conversation in this meeting open, and close the other running conversations in the Copilot CLI sidebar: closing the one in this meeting leaves the meeting.'
-/** The store could not be listed, so the other conversations are not known to exist: nothing for the person to close. */
-const MEETING_VERIFYING_SESSION = 'The desktop is still verifying this conversation.'
-
-/**
- * Why meeting messages cannot be typed into this tab's conversation now: several conversations retained by its CLI (the
- * person closes the others), or one not verified yet (the desktop retries). Null when they can be typed. The reason comes
- * from the same read as the readiness, so a read still in flight cannot change it.
- */
-function meetingRecipientPause(session: PtySession): 'retained' | 'verifying' | null {
-  if (session.sessionBindingReady) return null
-  const binding = session.bindingDiagnostic
-  return binding.kind === 'bound' && binding.retained === true ? 'retained' : 'verifying'
-}
-
-/** What a host or reviewer agent tells the person when the conversation it is in cannot be sent meeting messages yet. */
-function meetingPauseForPerson(pause: 'retained' | 'verifying'): string {
-  return pause === 'retained'
-    ? `Automatic meeting messages are paused. ${MEETING_RETAINED_SESSIONS}`
-    : `Automatic meeting messages are paused until the desktop verifies this conversation.`
-}
-
-/**
- * Why a session cannot take a meeting's message now, in words for the person. Every refusal on the way to typing ends up as
- * "try again later", and a session can stay refused for good, so this is what makes that visible.
- */
-function meetingBlockReason(tabId: string): string | null {
-  const next = meetingOutbox.next(tabId)
-  if (next && meetingWrites.hasFailure(next.meetingId)) return meetingWrites.blocked(next.meetingId)
-  const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
-  const session = managedTabs.get(tabId)?.session
-  const draft = promptDrafts.get(tabId)
-  if (!tab || !session || !draft) return 'Its session is not running. Start or resume it.'
-  if (tab.status === 'approval-needed') return 'It is waiting for an approval. Answer it in that tab.'
-  if (deliveryError) return deliveryError
-  if (workflowsPaused(tab.workspaceProfileId)) return 'Automatic work is paused for this project.'
-  if (draft.beforeFirstEnter) return 'Its session picker is open. Choose a session in that tab.'
-  if (sessionDialogMayBeOpen(tabId)) return 'It may have a menu or dialog open. Close it with Esc, and the message goes in.'
-  if (draft.typed) return 'Its prompt box may hold text. Send it, or clear it with Ctrl+C, and the message goes in.'
-  if (session.activity !== 'idle' && session.activity !== null) return 'It is still working on another turn.'
-  const binding = session.bindingDiagnostic
-  if (binding.kind === 'bound' && !binding.deliveryReady) return meetingRecipientPause(session) === 'retained' ? MEETING_RETAINED_SESSIONS : MEETING_VERIFYING_SESSION
-  if (session.sessionBindingPending) return 'Its session is changing.'
-  if (workflowDestinationBlocked(tab.lastSessionId)) return tab.lastSessionId ? 'An earlier message to it may not have arrived. Choose Send again or Discard in Handoffs.' : 'Its session has not started yet. Send it a first prompt.'
-  if (!session.bracketedPaste) return 'Its prompt is not ready for a message yet.'
-  if (Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) < MEETING_SETTLE_MS) return 'Its terminal is still printing.'
-  // Copilot stores a session only with its first prompt, and until then the desktop cannot prove which session input would reach.
-  if (binding.kind !== 'bound') return 'Its session has not been used yet. Send it a first prompt, and the message goes in.'
-  return null
-}
-
-/** Only history is in the box, and nothing the person wrote: clear it, as nobody can recover a stalled meeting from a key they forgot. */
-async function clearRecalledPrompt(tabId: string): Promise<void> {
-  const session = managedTabs.get(tabId)?.session
-  const draft = promptDrafts.get(tabId)
-  const sessionId = tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId
-  const head = meetingOutbox.next(tabId)
-  const clearable = (): boolean => head !== null && meetingOutbox.next(tabId) === head && managedTabs.get(tabId)?.session === session && tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId === sessionId
-    && draft?.recalled === true && session?.activity === 'idle' && !heldInput.has(tabId) && draft.quiet(Date.now(), RECALLED_PROMPT_QUIET_MS)
-    && meetingOutbox.canDeliver(tabId)
-  if (!session || !draft || !sessionId || !clearable()) return
-  // Ctrl+C is input too: it goes only to a recipient verified just now, never to another conversation the CLI keeps running.
-  const ready = await session.prepareMeetingDelivery(sessionId)
-  if (!ready() || !clearable()) return
-  session.write('\x03')
-  draft.note('\x03')
-}
-
-/** Each session's latest answer to a prompt the person typed: the person can hand it in when a meeting's message could not be typed. */
-const sessionAnswers = new Map<string, { text: string; at: number }>()
-const meetingBlocksTold = new Set<string>()
-let meetingBlocksShown = ''
-const lostDeliveriesSeen = new Map<string, number>()
-
-/** The tab holding this session now. */
-function tabOfSession(sessionId: string): string | null {
-  return tabsState.tabs.find((tab) => tab.lastSessionId === sessionId)?.id ?? null
-}
-
-/** Each open meeting's message that was typed and never confirmed. It has left the outbox, and only the person can settle it. */
-function lostMeetingDeliveries(): Array<{ tabId: string; meetingId: string; reason: string; since: number }> {
-  const now = Date.now()
-  const seen = new Set<string>()
-  const lost = deliveryViews().flatMap((delivery) => {
-    const meetingId = delivery.scope.startsWith('meeting/') ? delivery.scope.slice('meeting/'.length) : ''
-    const tabId = delivery.state === 'uncertain' && meetingHub.isOpen(meetingId) ? tabOfSession(delivery.sessionId) : null
-    if (!tabId) return []
-    seen.add(delivery.id)
-    if (!lostDeliveriesSeen.has(delivery.id)) lostDeliveriesSeen.set(delivery.id, now)
-    return [{ tabId, meetingId, reason: LOST_DELIVERY_REASON, since: lostDeliveriesSeen.get(delivery.id)! }]
-  })
-  for (const id of lostDeliveriesSeen.keys()) if (!seen.has(id)) lostDeliveriesSeen.delete(id)
-  return lost
-}
-
-/** Every message the person should hear about by now. */
-function stalledMeetingDeliveries(): Array<{ tabId: string; meetingId: string; reason: string; since: number }> {
-  const now = Date.now()
-  const blocked = meetingOutbox.blockedDeliveries().filter(item =>
-    (!item.behindTurn && meetingWrites.hasFailure(item.meetingId))
-    || now - item.since >= (item.behindTurn ? MEETING_BEHIND_TURN_NOTICE_MS : MEETING_BLOCK_NOTICE_MS))
-  const lost = lostMeetingDeliveries().filter((item) => now - item.since >= MEETING_BLOCK_NOTICE_MS && !blocked.some((other) => other.tabId === item.tabId && other.meetingId === item.meetingId))
-  return [...blocked, ...lost]
-}
-
-/** Tells the person, once per stall, which message cannot be typed and why, and keeps the meeting strip current. */
-function reportBlockedDeliveries(): void {
-  const long = stalledMeetingDeliveries()
-  const told = new Set<string>()
-  for (const { tabId, meetingId, reason } of long) {
-    const key = `${meetingId}/${tabId}`
-    told.add(key)
-    if (meetingBlocksTold.has(key)) continue
-    const title = tabsState.tabs.find((tab) => tab.id === tabId)?.title ?? 'A session'
-    void writeAppLog(`Meeting ${meetingId}: could not deliver to "${title}" (${tabId}): ${reason}`).catch(() => {})
-    showNotification('Copilot CLI Desktop', `Meeting ${meetingId} cannot reach "${title}". ${reason}`)
-  }
-  meetingBlocksTold.clear()
-  for (const key of told) meetingBlocksTold.add(key)
-  const shown = JSON.stringify(long.map(({ tabId, meetingId, reason }) => [tabId, meetingId, reason]))
-  if (shown !== meetingBlocksShown) { meetingBlocksShown = shown; broadcastState() }
-}
-
-async function pumpMeetingOutbox(): Promise<void> {
-  if (meetingPumpPromise) { meetingPumpAgain = true; return meetingPumpPromise }
-  const run = (async () => {
-    do {
-      meetingPumpAgain = false
-      try {
-        if (shuttingDown()) return
-        if (meetingWrites.needsRetry) {
-          const scopes = new Set(deliveryViews().map(item => item.scope))
-          for (const prior of deferredHostReceipts) scopes.add('meeting/' + prior.meetingId)
-          meetingWrites.retryDue(id => !guestsReady || !!deliveryError || meetingHub.isOpen(id)
-            || meetingOutbox.hasMeetingWork(id) || scopes.has('meeting/' + id))
-        }
-        // A manual post supersedes only the host receipts captured before that post. Wait for
-        // its durable snapshot even if the original write failed and a later pump repaired it.
-        for (const prior of deferredHostReceipts) {
-          await meetingWrites.get(prior.meetingId)
-          if (meetingWrites.blocked(prior.meetingId) || !deliveryJournal || deliveryError) continue
-          settleHostDelivery(deliveryJournal, 'meeting/' + prior.meetingId, prior.sessionId, prior.ids)
-          deferredHostReceipts.delete(prior)
-          broadcastState()
-        }
-        await Promise.all(meetingOutbox.readyTabs().map(async tabId => {
-          const next = meetingOutbox.next(tabId)
-          if (!next) return
-          await meetingWrites.get(next.meetingId)
-          if (meetingWrites.blocked(next.meetingId) || meetingOutbox.next(tabId) !== next) return
-          await clearRecalledPrompt(tabId)
-          const session = managedTabs.get(tabId)?.session
-          const sessionId = tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId
-          if (!session || !sessionId || !meetingPromptSettled(tabId)) return
-          const ready = await session.prepareMeetingDelivery(sessionId)
-          meetingDeliveryChecks.set(tabId, () => meetingOutbox.next(tabId) === next && managedTabs.get(tabId)?.session === session
-            && tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId === sessionId && ready())
-        }))
-        if (shuttingDown()) return
-        meetingOutbox.pump()
-        for(const scope of new Set(deliveryViews().filter(d=>d.scope.startsWith('meeting/')).map(d=>d.scope))){
-          const id=scope.slice('meeting/'.length)
-          // Not before meetings are restored, when an open meeting only looks closed.
-          if(guestsReady&&deliveryJournal&&!meetingHub.isOpen(id)&&!meetingOutbox.hasMeetingWork(id)){
-            await meetingWrites.get(id)
-            if(!meetingWrites.blocked(id)&&!meetingHub.isOpen(id)&&!meetingOutbox.hasMeetingWork(id))settleClosedMeeting(deliveryJournal,scope)
-          }
-        }
-      } finally {
-        meetingDeliveryChecks.clear()
-        reportBlockedDeliveries()
-      }
-    } while (meetingPumpAgain)
-  })().finally(() => {
-    meetingPumpPromise = null
-    if (!quittingAllSessions && (meetingOutbox.hasWork() || meetingWrites.needsRetry || deferredHostReceipts.size)) scheduleMeetingPump()
-  })
-  meetingPumpPromise = run
-  return run
-}
-
-const meetingOutbox = new MeetingOutbox({
+export const meetingOutbox: MeetingOutbox = new MeetingOutbox({
   deliveryBlocked: delivery => meetingWrites.blocked(delivery.meetingId),
   settled:(tabId,delivery)=>{
     if(meetingHub.superseded(tabId,delivery))return true
@@ -10101,7 +9800,7 @@ const meetingOutbox = new MeetingOutbox({
   blockReason: meetingBlockReason,
 })
 
-const meetingHub = new MeetingHub(meetingRoot, {
+export const meetingHub: MeetingHub = new MeetingHub(meetingRoot, {
   deliver: (tabId, delivery) => {
     if (GUEST_ID_PATTERN.test(tabId)) { deliverToGuest(tabId, delivery); return }
     meetingOutbox.enqueue(tabId, nativeLocalReviewDelivery(tabId, delivery))
@@ -10178,494 +9877,12 @@ const meetingHub = new MeetingHub(meetingRoot, {
   },
 }, () => ({ maxRounds: desktopConfig.meetingMaxRounds, roundTimeoutMinutes: desktopConfig.meetingRoundTimeoutMinutes, discussion: desktopConfig.meetingDiscussion, minorDeferralRounds: minorDeferralRounds(desktopConfig) }))
 
-// Outside agents as reviewers (docs/meeting-guests-plan.md): seats, tokens and messages live in the mailbox; the hub sees
-// each guest as a party with a `guest:` id. Their helper, the endpoint file and their reply folders are in `guestRoot()`.
-function guestRoot(): string { return join(app.getPath('userData'), 'meeting-guest') }
-
-async function wslQuestion(profile: WorkspaceProfile, message: string, detail: string, current: () => boolean, buttons: string[], alive = current): Promise<number> {
-  return queueReviewerDecision(() => showWslQuestion(profile, message, detail, current, buttons, alive))
-}
-
-/**
- * The button pressed, or `WSL_QUESTION_CLOSED` when the request ended first. `current` decides whether an answer counts, and
- * `alive` whether the question stays up: they differ where a caller that is between two retries may still collect the answer.
- */
-async function showWslQuestion(profile: WorkspaceProfile, message: string, detail: string, current: () => boolean, buttons: string[], alive = current): Promise<number> {
-  const owner = mainWindow
-  if (!owner || owner.isDestroyed()) return 0
-  if (!current()) return WSL_QUESTION_CLOSED
-  if (!owner.isVisible()) owner.show()
-  owner.focus()
-  const watch = watchQuestion(alive)
-  try {
-    const { response } = await dialog.showMessageBox(owner, {
-      type: 'question', title: 'WSL meeting', message, detail: workspaceLabel(profile) + '\n\n' + detail,
-      buttons, defaultId: 0, cancelId: 0, noLink: true, signal: watch.signal,
-    })
-    return !watch.signal.aborted && current() ? response : WSL_QUESTION_CLOSED
-  } finally { watch.stop() }
-}
-
-async function confirmWslAction(profile: WorkspaceProfile, message: string, detail: string, current: () => boolean, alive = current): Promise<boolean> {
-  return await wslQuestion(profile, message, detail, current, ['Don’t allow', 'Allow'], alive) === 1
-}
-
-interface WslReviewPin {
-  project: string
-  commit: string | null
-  meeting?: LinuxMeeting
-  postsReason?: string
-  local?: LinuxReview
-  review?: { share: boolean; current(): boolean }
-}
-
-interface MeetingRoster { reviewers: ResolvedReviewer[]; allowAll: boolean }
-
-async function meetingRoster(profile: WorkspaceProfile, linux = false): Promise<MeetingRoster> {
-  const error = emptyReviewerOverrideError(profile)
-  if (error) throw new MeetingReviewerError(error)
-  const { entries } = workspaceReviewerList(profile, desktopConfig.reviewerEntries)
-  if (!entries.length) throw new MeetingReviewerError('Choose at least one reviewer in Settings.')
-  const allowAll = desktopConfig.reviewerAllowAll
-  const reviewers = await resolveReviewerEntries(entries, profile, linux ? async () => [] : getModelCatalog)
-  return { reviewers, allowAll }
-}
-
-function meetingCapacityError(count: number, used: number): string | null {
-  const slots = hiddenReviewerSlotsInUse()
-  if (slots + count > MAX_TEMP_REVIEWER_TABS) return `${slots} of ${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are in use, and ${count} more are needed.`
-  if (used + count > MAX_MEETING_PARTICIPANTS) return `A meeting takes at most ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`
-  return null
-}
-
-function reviewSettings(profile: WorkspaceProfile): string {
-  const input = [workspaceReviewerList(profile, desktopConfig.reviewerEntries), profile.launch, profile.otherCli,
-    profile.permissionPreset, desktopConfig.reviewerAllowAll, desktopConfig.provider]
-  return createHash('sha256').update(JSON.stringify(input, (_key, value) =>
-    value && typeof value === 'object' && !Array.isArray(value)
-      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value)).digest('hex')
-}
-
-interface WslReviewerApproval {
-  request: string
-  roster: MeetingRoster
-  current: () => boolean
-}
-
-/** The session tools connection of one launch: this process, CLI, folder and conversation. `root`: as for `wslMeetingFor`. */
-function wslToolsFor(profile: WorkspaceProfile, cli: WslSession['cli'], root?: string, rule?: WslRuleLaunch) {
-  const target = profile.wsl!
-  return (session: PtySession) => {
-    const matches = (tab: DesktopSessionTab | undefined): tab is DesktopSessionTab => !!tab && tab.workspaceProfileId === profile.id
-      && tab.wslDistro === target.name && (tab.cli ?? 'copilot') === cli && !tab.remote && tab.wslWorktree?.path === root
-      && managedTabs.get(tab.id)?.session === session
-    const tab = tabsState.tabs.find(matches)
-    if (!tab || !wslBrowserAllowed(tab)) return
-    let conversation = session.lastSessionId
-    let changed = false
-    // A new Codex or Antigravity conversation gets its ID only after the start. Take that first one. Any other ID
-    // ends the access of this process, even if it later returns to the first conversation.
-    if (cli !== 'copilot') session.on('session-id', (id: string) => {
-      if (conversation === null) conversation = id
-      else if (id !== conversation) changed = true
-    })
-    const currentLaunch = () => {
-      const current = desktopConfig.profiles.find(p => p.id === profile.id)?.wsl
-      const live = tabsState.tabs.find(t => t.id === tab.id)
-      if (shuttingDown() || !current || current.name !== target.name || wslKey(current) !== wslKey(target) || !matches(live)
-        || (session.status !== 'running' && session.status !== 'approval-needed')) return false
-      const id = session.lastSessionId
-      if (cli === 'copilot') return !!conversation && id === conversation && live.lastSessionId === conversation
-      // The tab hears of the first ID just after the session, or not at all when it cannot take it.
-      return !changed && (conversation === null || id === conversation) && (live.lastSessionId === null || live.lastSessionId === id)
-    }
-    // Automatic PR reviewers are ordinary background tabs without the temporary reviewer flag.
-    const canRequest = !rule || rule.action === 'delivery' || rule.action === 'schedule'
-    const desktop = canRequest && desktopControl instanceof DesktopControl && desktopConfig.desktopControl
-      && conversation && wslSessionToolsAllowed(tab)
-      ? desktopControl.openWsl(tab.id, () => currentLaunch() && wslSessionToolsAllowed(tabsState.tabs.find(t => t.id === tab.id)))
-      : undefined
-    return projectTools().openWslBridge(tab.id, profile.id, target.name, currentLaunch, desktop)
-  }
-}
-
-/** Unlike the prompt monitor, the meeting connection is available for all four Linux CLIs. */
-const wslMeetings = new WeakMap<PtySession, WslMeeting>()
-
-/** `root`: the worktree the session runs in, when it is not the workspace's folder. */
-function wslMeetingFor(profile: WorkspaceProfile, cli: WslSession['cli'], root?: string): (session: PtySession) => WslMeeting {
-  const target = profile.wsl!
-  return session => {
-    const tabForLaunch = () => tabsState.tabs.find(t => t.workspaceProfileId === profile.id && managedTabs.get(t.id)?.session === session)
-    const intent = cli === 'copilot' ? new WslReviewIntent() : undefined
-    if (intent) wslReviewIntents.set(session, intent)
-    const host = wslHostFor(profile, tabForLaunch, intent, root)
-    const endpoint = new WslMeeting(guestMailbox, guestDeps, () => {
-      const tab = tabForLaunch()
-      const current = desktopConfig.profiles.find(p => p.id === profile.id)?.wsl
-      if (shuttingDown() || !current || wslKey(current) !== wslKey(target) || current.name !== target.name
-        || !tab || tab.wslDistro !== target.name || (tab.cli ?? 'copilot') !== cli || tab.remote || tab.sideChat || tab.wslWorktree?.path !== root
-        || (intent && !session.lastSessionId) || tab.lastSessionId !== session.lastSessionId
-        || (session.status !== 'running' && session.status !== 'approval-needed')) return null
-      return { title: 'WSL · ' + tab.title, tag: meetingTabTag(tab.id) }
-    }, { ...host, disconnect: () => {
-      host.disconnect?.()
-      wslMeetings.delete(session)
-      const tab = tabForLaunch()
-      if (tab) {
-        meetingHub.closeChatsForOwner(tab.id)
-        scheduleActivityBroadcast()
-      }
-    } })
-    wslMeetings.set(session, endpoint)
-    return endpoint
-  }
-}
-
-interface WslReviewGuard {
-  origin: string
-  pull: LinuxPull
-  checked: PullCheck
-  current(): boolean
-  client(): Promise<WslClient>
-}
-
-const linuxPulls = new WeakMap<TempReviewerGroup, WslReviewGuard>()
-
-/** Only a group created through this particular PTY can be observed or controlled here. Never
- * fall back to a saved group for the same tab and never forward native helper responses verbatim. */
-function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionTab | undefined,
-  delivery: WslDelivery, planned: () => CodePin | undefined, root?: string) {
-  const project = root ?? profile.wsl!.root
-  const client = async () => {
-    const tab = tabForLaunch()
-    if (!tab) throw new Error('The Linux session ended.')
-    return wslSessionClient(profile, root, tab.id)
-  }
-  let group: TempReviewerGroup | null = null
-  let approved: WslReviewGuard | undefined
-  let pushed: { grant: DeliveryGrant; head: string } | undefined
-  const grantFor = (request: Extract<WslPrAction, { action: 'start' | 'before-push' }>) =>
-    delivery.authorized(request.prompt, tabForLaunch()?.lastSessionId, profile.id, request.action === 'start' ? request.retryOf : undefined)
-  const failure = (message: string) => ({ ok: false, message })
-  const status = (review: TempReviewerGroup) => ({ ok: true, message: wslPrStatus(tempGroupStatusPayload(review)) })
-  const closed = 'There is no active PR review for this WSL launch.'
-  const invalid = 'Desktop could not verify this open, same-repository pull request and both exact commits. Check the forge, Git panels, account and reviewers in Desktop.'
-  return {
-    async approve(request: WslPrAction, current: () => boolean): Promise<boolean | string> {
-      const tab = tabForLaunch()
-      if (!tab || !current()) return false
-      if (request.action === 'before-push') return !!grantFor(request) && !!planned()
-      if (request.action === 'start') {
-        if (tempReviewers.activeForHost(tab.id)) return 'Finish or stop the current review first.'
-        if (request.prompt.intent === 'deliver-pr' && (!grantFor(request) || !planned())) {
-          return 'The delivery review needs a positive vote on the matching proposal in the same /deliver-pr turn.'
-        }
-      } else if (!group || group.stage === 'ended' || tempReviewers.activeForHost(tab.id) !== group) return closed
-      // A question about a review that ends meanwhile goes away with it.
-      const asking = request.action === 'start' ? null : group
-      const open = () => current() && (asking === null || (group === asking && asking.stage !== 'ended' && tempReviewers.activeForHost(tab.id) === asking))
-      if (request.action === 'start' || request.action === 'round') {
-        const url = request.action === 'start' ? request.pr : group!.prUrl
-        const pull = url && wslPull(url)
-        if (!pull) return invalid
-        const retry = request.action === 'start' && request.retryOf !== undefined
-        const previous = (request.action === 'round' || retry) && group ? linuxPulls.get(group) : undefined
-        if (retry && (!previous || previous.pull.url !== pull.url)) return invalid
-        const grant = request.action === 'start' ? grantFor(request) : null
-        if (grant && (grant.checkout !== project || grant.origin !== pull.repository)) return invalid
-        if (grant && !retry && (planned()?.head !== request.base || pushed?.grant !== grant || pushed.head !== request.head)) {
-          return 'Check the approved Linux branch and run before-push in the delivery turn.'
-        }
-        const identity = previous?.checked.pin.identity ?? (grant ? planned()?.identity : undefined)
-        const target = previous?.pull.target ?? grant?.target
-        const spec = { url: pull.url, head: request.head, base: request.base, ...(identity ? { identity } : {}), ...(target ? { target } : {}) }
-        try {
-          const checked = await (await client()).call({ op: 'pull-check', pull: spec, inspect: true, metadata: true })
-          if (!open() || !checked.inspection || !validLinuxPull(spec, checked, previous?.checked.snapshot)) return invalid
-          const refs = checked.snapshot.pull
-          if (!refs || (grant && checked.snapshot.actorId !== planned()?.actorId)) return invalid
-          approved = { origin: pull.repository, pull: { ...spec, identity: checked.pin.identity,
-            refs: { head: refs.headRef, base: refs.baseRef } }, checked, current: open, client }
-          return true
-        } catch (error) { return error instanceof Error ? error.message : invalid }
-      }
-      return open() || closed
-    },
-    async run(request: WslPrAction, current: () => boolean, signal: AbortSignal) {
-      const tab = tabForLaunch()
-      if (!tab || !current()) return failure(closed)
-      if (request.action === 'before-push') {
-        const grant = grantFor(request)
-        const beforePush = planned()
-        if (!grant || !beforePush || grant.checkout !== project) return failure('Delivery authorization expired.')
-        pushed = undefined
-        try {
-          const live = await (await client()).call({ op: 'code-pin', target: grant.target, beforePush })
-          if (!current() || grantFor(request) !== grant || live.identity !== beforePush.identity || live.repository !== grant.origin
-            || !fullCommit(live.head)) return failure('Delivery checkout or authorization changed.')
-          pushed = { grant, head: live.head }
-          return { ok: true, message: 'Verified Linux delivery head ' + live.head + '. Push only this tip to the new agreed branch.' }
-        } catch (error) { return failure(error instanceof Error ? error.message : invalid) }
-      }
-      if (request.action === 'start' || request.action === 'round') {
-        const selected = approved
-        approved = undefined
-        if (!selected || selected.pull.head !== request.head || selected.pull.base !== request.base || !current()) return failure(invalid)
-        const wsl = { ...selected, current }
-        if (request.action === 'start') {
-          const grant = grantFor(request)
-          if (request.prompt.intent === 'deliver-pr' && (!grant || (!request.retryOf && pushed?.grant !== grant))) return failure('Delivery authorization expired.')
-          const result = await startTempReviewersFlow({
-            profile, hostTabId: tab.id, hostSessionId: tab.lastSessionId, checkoutFolder: project,
-            nestedCheckout: true, prInput: request.pr, headInput: request.head, baseInput: request.base,
-            includeHostKey: true, askedFromPrompt: request.prompt.asked ?? null,
-            ...(grant ? { delivery: { grant, current: () => current() && grantFor(request) === grant } } : {}),
-            retryOf: request.retryOf,
-            wsl: { ...wsl, bind: created => {
-              group = created
-              linuxPulls.set(created, wsl)
-              pushed = undefined
-              if (!grant || created.retryOf) delivery.clear()
-            } },
-          }).catch(() => null)
-          return result?.ok && group && current() ? status(group) : failure(result?.message ?? invalid)
-        }
-        if (!group || tempReviewers.activeForHost(tab.id) !== group || group.projectPath !== project || group.origin !== selected.origin) return failure(closed)
-        const result = await advanceGroupTempReviewers(group, group.projectPath, request.head, request.base, request.text, { wsl }).catch(() => null)
-        return result?.ok && current() ? status(group) : failure('Check reviewer status, the round limit and both PR revisions before trying again.')
-      }
-      if (!group) return failure(closed)
-      if (request.action === 'wait') await waitGroupTempReviewers(group, request.seconds, signal)
-      else if (request.action === 'status') group.lastObservedHostSettledKey = tempReviewers.settledStateKey(group)
-      else {
-        if (tempReviewers.activeForHost(tab.id) !== group) return failure(closed)
-        const result = await finishGroupTempReviewers(group, request.action === 'finish' ? 'approved' : request.action === 'stop' ? 'stopped' : 'round-limit',
-          request.action === 'round-limit' ? { recordId: request.recordId,
-            ...(request.blockingHead ? { blockingHead: request.blockingHead } : {}) } : {}, current)
-        if (!result.ok) return failure('Check the current reviewer verdicts, exact head and base, and required PR evidence in Desktop before finishing.')
-      }
-      return status(group)
-    },
-    disconnect() {
-      if (group && group.stage !== 'ended') {
-        const seats = tempReviewers.endGroup(group.id, 'stopped', 'The WSL session disconnected.')
-        void teardownTempReviewerSeats(seats).catch(() => {})
-        broadcastState()
-      }
-    },
-  }
-}
-
-/**
- * What a question about a WSL session names: the folder the session runs in. A permission given for the workspace's
- * folder says nothing about a worktree beside it, so the person must see which of the two is asked about.
- */
-function wslAsked(profile: WorkspaceProfile, root: string | undefined): WorkspaceProfile {
-  return root === undefined || !profile.wsl ? profile : { ...profile, wsl: { ...profile.wsl, root } }
-}
-
-async function readWslMeetingPin(profile: WorkspaceProfile, root: string | undefined, tabId?: string, target?: DeliveryTarget): Promise<CodePin> {
-  const client = await wslSessionClient(profile, root, tabId)
-  const value = await client.call({ op: 'code-pin', ...(target ? { target } : {}) })
-  if (!fullCommit(value?.head) || !/^[a-f0-9]{64}$/.test(value.identity)
-    || (target && (!value.repository || !value.actorId))) throw new Error('Invalid Linux repository or delivery identity.')
-  return value
-}
-
-function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionTab | undefined, intent: WslReviewIntent | undefined, root?: string): WslHost {
-  const asked = wslAsked(profile, root)
-  const external = !intent
-  let pin: WslReviewPin = { project: '', commit: null }
-  let approved: WslReviewerApproval | undefined
-  const delivery = new WslDelivery(deliveryGrants)
-  let prepared: { grant: NativeDelivery; checkout: CodePin } | null = null
-  const pr = wslPrFor(profile, tabForLaunch, delivery, () => prepared?.checkout, root)
-  return {
-    external,
-    async prStart(request,current) {
-      const tab=tabForLaunch(),session=tab?managedTabs.get(tab.id)?.session:null
-      if (!tab || !session || external || !linuxTabProfile(tab,session)) return {ok:false,message:'Verify the Linux Copilot conversation first.'}
-      const submission=intent?.capture('other')
-      return linuxChatRequest(tab,profile,session,request,()=>current() && submission?.current()===true)
-    },
-    prReviewers: pr.run,
-    disconnect: () => {
-      intent?.invalidate()
-      approved = undefined
-      delivery.clear()
-      pr.disconnect()
-    },
-    reviewConsent: request => approved?.request === JSON.stringify(request) && approved.current() ? pin.review : undefined,
-    abandonReview: () => {
-      approved = undefined
-      pin = { project: '', commit: null }
-    },
-    approve: async (request, current, wanted = () => true) => {
-      if (request.command === 'pr-reviewers') return pr.approve(request, current)
-      if (request.command === 'share-changes') {
-        // Configured reviews carry their own live seat binding. Only manual hosts ask here.
-        if (pin.review) return false
-        return confirmWslAction(asked, 'Share uncommitted Linux changes with this meeting?',
-          'Allow the host to share the Git patch, including new files, with participants for this meeting only.', () => request.wanted() && current(), current)
-      }
-      if (request.command === 'join' && external) return confirmWslAction(asked, 'Join meeting ' + request.id + ' from WSL?',
-        'This session will receive meeting posts and can reply to the participants.' + (request.role ? '\nRole: ' + request.role : ''), current)
-      if (request.command !== 'start') {
-        if (!external || !['round', 'propose-close', 'end', 'retry-reviewer'].includes(request.command)) return false
-        if (request.command === 'round' && request.localReview) return false
-        return confirmWslAction(asked, 'Allow this WSL session to update its meeting?',
-          'Action: ' + request.command + ('text' in request ? '\n\n' + request.text.slice(0, 1200) : ''), current)
-      }
-      pin = { project: '', commit: null }
-      prepared = null
-      approved = undefined
-      delivery.clear()
-      let approval: WslReviewerApproval | undefined
-      const meetingCurrent = () => !!tabForLaunch()
-      const turn = request.reviewers ? intent?.capture(request.prompt.intent) : undefined
-      const authorize = (decision: WslReviewerApproval) => {
-        if (!current()) return false
-        if (!decision.current()) return 'The request or reviewer settings changed. Start again.'
-        approved = decision
-        return true
-      }
-      if (request.reviewers) {
-        const workspace = () => desktopConfig.profiles.find(p => p.id === profile.id && p.wsl)
-        const live = workspace()
-        if (!live) return false
-        const settings = () => {
-          const p = workspace()
-          return p?.wsl && JSON.stringify([wslKey(p.wsl), reviewSettings(p)])
-        }
-        const snapshot = settings()
-        const unchanged = () => settings() === snapshot
-        const valid = localReviewGuards(() => meetingCurrent(), unchanged, turn).opening
-        if (request.localReview) {
-          const local = request.localReview
-          const tab = tabForLaunch()
-          const session = tab && managedTabs.get(tab.id)?.session
-          if (!session) return 'The WSL session ended.'
-          const conversation = {}
-          wslLocalConversations.set(session, conversation)
-          const active = () => meetingCurrent() && unchanged() && wslLocalConversations.get(session) === conversation
-          const read = async (descriptor: typeof local) => {
-            const client = await wslSessionClient(profile, root, tabForLaunch()?.id)
-            return client.call({ op: 'local-pin', local: descriptor })
-          }
-          const pending = () => current() && active() && valid()
-          while (pending()) {
-            try {
-              const roster = await meetingRoster(live, true)
-              const limit = meetingCapacityError(roster.reviewers.length, 0)
-              if (limit) throw new Error(limit + ' Wait for another review to finish.')
-              const review = new LinuxReview(await read(local), local, active, read)
-              if (!pending()) break
-              pin = { project: asked.wsl!.root, commit: review.pin.head, local: review, review: { share: true, current: active } }
-              return authorize({ roster: { ...roster, allowAll: false }, request: JSON.stringify(request), current: () => active() && valid() })
-            } catch (error) {
-              const problem = error instanceof Error ? error.message : 'Check the Linux repository and reviewer settings.'
-              const retry = await queueReviewerDecision(() => askLocalSharing(wanted, pending, async () =>
-                await showWslQuestion(asked, 'Private Linux review could not start', problem +
-                  '\n\nRetry rechecks this request and snapshot. If the files or settings changed, cancel and start a fresh /review-and-fix-local.',
-                  pending, ['Cancel', 'Retry']) === 1))
-              if (retry === 'busy') return 'busy'
-              if (!retry) return problem
-            }
-          }
-          return 'The session or settings changed. Start /review-and-fix-local again.'
-        }
-        const roster = await meetingRoster(live, true).catch(error => error instanceof Error ? error.message : 'Could not resolve the reviewers.')
-        if (!current()) return false
-        if (typeof roster === 'string') return roster
-        const limit = meetingCapacityError(roster.reviewers.length, 0)
-        if (limit) return limit
-        approval = { roster: { ...roster, allowAll: false }, request: JSON.stringify(request), current: valid }
-        if (!approval.current()) return 'The request or reviewer settings changed. Start again.'
-      }
-      if (approval) {
-        const decision = approval
-        const delivering = request.prompt.intent === 'deliver-pr'
-        const target = delivering ? readDeliveryTarget(request.text) : null
-        const sessionId = tabForLaunch()?.lastSessionId
-        if (delivering && (!target || !sessionId)) return 'Start /deliver-pr in the original Linux Copilot session with the plan header.'
-        const project = asked.wsl!.root
-        const read = () => readWslMeetingPin(profile, root, tabForLaunch()?.id, target ?? undefined)
-        let code: CodePin | null = null
-        let postsReason = ''
-        try { code = await read() } catch (error) {
-          postsReason = error instanceof Error ? error.message : 'Check Linux Git and repository trust.'
-          if (request.requireCode || delivering) return postsReason
-        }
-        const validate = async (attaching = false) => {
-          if (!meetingCurrent()) throw new Error('The WSL session ended.')
-          if (!code) return
-          const live = await read()
-          if (!meetingCurrent()) throw new Error('The WSL session ended.')
-          return meetingHeadChange(code, live, delivering || attaching)
-        }
-        if (target && sessionId && code?.repository) {
-          prepared = { checkout: code, grant: { target, origin: code.repository, profileId: profile.id, sessionId, checkout: project } }
-        }
-        pin = { project, commit: code?.head ?? null, meeting: { code, validate }, postsReason,
-          review: { share: true, current: meetingCurrent } }
-        return authorize(decision)
-      }
-      return confirmWslAction(asked, request.coWork ? 'Host a co-work meeting from WSL?' : 'Host a review meeting from WSL?',
-        'Participants can read the posts and replies. Restarting this session ends the meeting.\n\nTopic: ' + request.topic, current)
-    },
-    reviewersCurrent: request => approved?.request === JSON.stringify(request) && approved.current(),
-    reviewers: async (seat, request, current) => {
-      const approval = approved
-      approved = undefined
-      const hostTab = tabForLaunch()
-      if (!hostTab || !current()) return 'This WSL session ended.'
-      if (!approval || approval.request !== JSON.stringify(request) || !approval.current()) {
-        return 'The reviewer settings or meeting request changed. No reviewers started. End this meeting and ask again in a new message.'
-      }
-      if (prepared && request.prompt.intent === 'deliver-pr') {
-        delivery.arm({ ...prepared.grant, meetingId: seat.meetingId, expiresAt: Date.now() + DELIVERY_GRANT_MS }, seat.id, request.prompt.offset)
-      }
-      if (pin.local) pin.local.host = seat
-      const message = await startMeetingReviewers({ meetingId: seat.meetingId, desktopTag: null, folder: null,
-        hostTabId: hostTab.id, wsl: { profile, hostTab, pin, approval } })
-      const scope = pin.commit ? 'Reviewing Linux commit ' + pin.commit + '. '
-        : 'Posts and patches only. Reviewers have no checkout. ' + (pin.postsReason ? pin.postsReason + ' ' : '')
-      return scope + message
-    },
-    validateUnattended: async () => { await pin.meeting?.validate(true) },
-    validateLocal: async (local, patch) => {
-      if (!pin.local) throw new Error('Missing local review approval.')
-      try { await pin.local.validate(local, patch) } catch (error) {
-        operationNotice('Private Linux review could not verify the snapshot. Check the Git panel and start a fresh review.')
-        throw error
-      }
-    },
-    changes: async (signal, local) => {
-      signal?.throwIfAborted()
-      if (local && (!pin.local?.current() || pin.local.selection !== selectionKey(local))) {
-        throw new Error('Local review authorization or selected files changed. Start a new review.')
-      }
-      // The worktree is confirmed again for every patch: a later round reads a new one, and the folder may have changed.
-      const patch = await wslSessionClient(profile, root, tabForLaunch()?.id)
-        .then(client => client.call({ op: 'meeting-changes', ...(local ? { localReview: local } : {}) }))
-        .catch(error => {
-          if (local && !signal?.aborted) operationNotice('Private Linux review could not attach changes. Check the Git panel and refresh the snapshot.')
-          throw error
-        })
-      signal?.throwIfAborted()
-      if (typeof patch !== 'string') throw new Error('Invalid Linux Git patch.')
-      return patch
-    },
-  }
-}
-
 /** Guests are answered once saved meetings are restored; before that a guest's meeting may only look closed. */
-let guestsReady = false
+export let guestsReady = false
 let guestsReadyAt = 0
 let guestSeatsWrite: Promise<void> = Promise.resolve()
 let guestEndpointWrite: Promise<void> = Promise.resolve()
-const guestMailbox = new GuestMailbox(realMeetingTimers, () => {
+export const guestMailbox: GuestMailbox = new GuestMailbox(realMeetingTimers, () => {
   const text = guestMailbox.serialize()
   guestSeatsWrite = guestSeatsWrite.then(() => writeFileAtomic(join(guestRoot(), GUEST_SEATS_FILE), text))
     .catch((error) => writeAppLog(`Could not save meeting guests: ${String(error)}`).catch(() => {}))
@@ -10673,54 +9890,8 @@ const guestMailbox = new GuestMailbox(realMeetingTimers, () => {
 }, (seat, delivery) => guestDeliveryText(seat, delivery, meetingHub.folderOf(delivery.meetingId), guestRoot()),
   (seatId, delivery) => !meetingHub.awaits(seatId, delivery))
 
-/** A meeting message for a guest: show commands in place of meeting files, and the file to write its reply to. */
-function deliverToGuest(seatId: string, delivery: MeetingDelivery): void {
-  if (delivery.kind === 'add-dir') return
-  // Kept as the hub wrote it; the mailbox words it for the guest's channel when `next` hands it out.
-  guestMailbox.enqueue(seatId, delivery)
-}
 
-const guestHostTitle = (seat: GuestSeat): string => `${seat.name} (guest)`
-
-let sharedMeetingGrants: MeetingGrants | null = null
-/** The questions an outside agent's request puts to the person: see `meeting-grants.ts`. */
-function meetingGrants(): MeetingGrants {
-  sharedMeetingGrants ??= new MeetingGrants({
-    file: join(app.getPath('userData'), 'meeting-change-grants.json'),
-    canonical: (folder) => realPathNative(folder),
-    ask: askMeetingGrant,
-    saveFailed: () => { void writeAppLog('Could not save the meeting permission. Approval applies to this meeting only.').catch(() => {}) },
-  })
-  return sharedMeetingGrants
-}
-
-async function askMeetingGrant(question: GrantQuestion): Promise<GrantAnswer> {
-  const owner = mainWindow
-  // Nobody to ask is a "no": the request came from a program, and only a person can say yes.
-  if (!owner || owner.isDestroyed()) return 'deny'
-  if (!owner.isVisible()) owner.show()
-  owner.focus()
-  if (!owner.isFocused()) owner.flashFrame(true)
-  const attach = question.kind === 'attach-changes'
-  const { response } = await dialog.showMessageBox(owner, {
-    type: 'question',
-    title: 'Review meeting',
-    message: attach
-      ? `Attach the uncommitted changes of this folder to a review meeting?\n\n${question.folder}`
-      : `Let “${question.agent}” read the changes shared in meeting ${question.meetingId}?`,
-    detail: 'Permission to share uncommitted changes is separate from your hidden reviewer setting.\n\n' + (attach
-      ? `An agent that calls itself “${question.agent}” is starting a review meeting and named this folder. It would get the folder's uncommitted changes and up to 100 of its new files, with secrets masked, and so would every reviewer in the meeting.\n\nThe meeting tools need no sign-in, so the name is only what the program said. Allow this only if you asked an agent to host a meeting for this project.`
-      : `It joined with the meeting's id only, not with an invitation you made. The post and the replies are already open to it; this is about the uncommitted changes the host attached.\n\nThe meeting tools need no sign-in, so the name is only what the program said. Allow this only if you told an agent to join this meeting.`),
-    buttons: attach ? ['Don’t allow', 'Allow for this meeting', 'Always allow for this folder'] : ['Don’t allow', 'Allow'],
-    // It can appear while the person is pressing Enter somewhere else.
-    defaultId: 0,
-    cancelId: 0,
-    noLink: true,
-  })
-  return response === 2 ? 'always' : response === 1 ? 'once' : 'deny'
-}
-
-const guestDeps: GuestDeps = {
+export const guestDeps: GuestDeps = {
   ready: () => guestsReady,
   isOpen: (id) => meetingHub.isOpen(id),
   isCoWork: (id) => meetingHub.isCoWork(id),
@@ -10815,34 +9986,10 @@ const guestDeps: GuestDeps = {
  * reviewer reads the snapshot page by page through it, and a Copilot tab hosts through a seat Desktop keeps for it.
  * The other systems' helper has neither command yet, so nothing there is told to use them.
  */
-const NATIVE_LOCAL_REVIEW = process.platform === 'win32'
-const NATIVE_LOCAL_REVIEW_UNAVAILABLE = 'Verified local review through this helper is available on Windows only.'
-const LOCAL_REVIEW_PROMPT = /^\s*[/$]review-and-fix-local(?=\s|$)/i
-
-/** The meeting's host attached a verified local snapshot in this run of the desktop. */
-function localReviewMeeting(meetingId: string, hostId = meetingHub.views().find(meeting => meeting.id === meetingId)?.hostTabId): boolean {
-  const host = hostId ? guestMailbox.seat(hostId) : null
-  return !!host && host.closed === null && guestMailbox.localReview.active(host)
-}
-
-/** The live session whose helper reads count for a hidden Copilot reviewer. A relaunch has another one. */
-function nativeReviewerSession(seat: MeetingReviewerSeat): PtySession | null {
-  if (seat.cli !== 'copilot' || seat.lifecycle !== 'joined' || !seat.tabId) return null
-  const session = managedTabs.get(seat.tabId)?.session
-  return session && session.status === 'running' ? session : null
-}
-
-/** A hidden Copilot reviewer of a verified local review is told to read the patch where Desktop can count its pages. */
-function nativeLocalReviewDelivery(tabId: string, delivery: MeetingDelivery): MeetingDelivery {
-  if (!NATIVE_LOCAL_REVIEW || delivery.kind !== 'post') return delivery
-  const found = meetingReviewers.seatByTabId(tabId)
-  if (!found || found.seat.cli !== 'copilot' || found.group.meetingId !== delivery.meetingId || !localReviewMeeting(delivery.meetingId)) return delivery
-  const folder = meetingHub.folderOf(delivery.meetingId)
-  return folder ? { ...delivery, text: nativeLocalReviewMessage(delivery.text, folder, delivery.round) } : delivery
-}
+export const NATIVE_LOCAL_REVIEW = process.platform === 'win32'
 
 /** Asked for every local review a Copilot tab hosts. A folder permission saved for ordinary meetings is not consulted. */
-const nativeHosts = new NativeLocalHosts(guestMailbox, guestDeps, {
+export const nativeHosts: NativeLocalHosts = new NativeLocalHosts(guestMailbox, guestDeps, {
   current: (tabId, owner) => !shuttingDown() && managedTabs.get(tabId)?.session === owner.session && (owner.session as PtySession).status === 'running'
     && tabsState.tabs.find((tab) => tab.id === tabId)?.lastSessionId === owner.sessionId,
   askSharing: async (_tab, _seat, _local, wanted, current) => wanted() && current(),
@@ -10850,127 +9997,6 @@ const nativeHosts = new NativeLocalHosts(guestMailbox, guestDeps, {
     ...(seat.folder ? { checkout: seat.folder } : {}), localReview: true }),
   changed: () => broadcastState(),
 })
-
-const NATIVE_CALLER_UNVERIFIED = 'This command needs the one verified, running Copilot conversation of this tab. Update Copilot CLI, or ask again in a moment.'
-
-type NativeLocalRoute = 'start' | 'relay' | 'reviewer'
-
-/** Which of the helper's commands belong to a verified local review, and whose: a hosting tab's or a hidden reviewer's. */
-function nativeLocalRoute(tabId: string, command: MeetingCommand, request: MeetingRequest): NativeLocalRoute | null {
-  if (command === 'start') return request.localReview !== undefined ? 'start' : null
-  if (command === 'show') return meetingCopilotSeatOf(tabId) ? 'reviewer' : 'relay'
-  if (command === 'next' || request.localReview !== undefined) return 'relay'
-  if (command !== 'round' && command !== 'propose-close' && command !== 'end' && command !== 'status' && command !== 'retry-reviewer') return null
-  // A closed seat keeps its last reading only until the tab takes part in another meeting.
-  const seat = nativeHosts.seatOf(tabId)
-  if (!seat && command === 'end' && nativeHosts.hosting(tabId)) return 'relay'
-  return seat && (seat.closed === null || !meetingHub.meetingOf(tabId)) ? 'relay' : null
-}
-
-/** The helper's caller as one verified conversation: a session id it sent, bound to this tab's running session. */
-async function nativeLocalCaller(tabId: string, command: MeetingCommand, request: MeetingRequest): Promise<{ ok: true; tab: DesktopSessionTab; session: PtySession; owner: NativeHostOwner } | { ok: false; response: MeetingResponse }> {
-  const checked = await validateMeetingCallerBinding(tabId, command, request)
-  if (!checked.ok) return checked
-  const { currentTab, callerSession } = checked
-  const binding = callerSession?.bindingDiagnostic
-  if (!callerSession || managedTabs.get(tabId)?.session !== callerSession || callerSession.status !== 'running'
-    || !request.sessionId || binding?.kind !== 'bound' || binding.sessionId !== request.sessionId) {
-    return { ok: false, response: { ok: false, message: NATIVE_CALLER_UNVERIFIED } }
-  }
-  return { ok: true, tab: currentTab, session: callerSession, owner: { session: callerSession, sessionId: request.sessionId } }
-}
-
-const nativeCallerSettled = (tabId: string, session: PtySession, sessionId: string): boolean => managedTabs.get(tabId)?.session === session
-  && session.status === 'running' && session.sessionBindingReady && tabsState.tabs.find((tab) => tab.id === tabId)?.lastSessionId === sessionId
-
-/** Everything a Copilot tab must be to open a verified local review, checked before a seat exists for it. */
-async function prepareNativeLocalStart(tabId: string, request: MeetingRequest, signal?: AbortSignal): Promise<{ ok: true; owner: NativeHostOwner; host: NativeHostTab } | { ok: false; response: MeetingResponse }> {
-  const refuse = (message: string) => ({ ok: false as const, response: { ok: false, message } })
-  const caller = await nativeLocalCaller(tabId, 'start', request)
-  if (!caller.ok) return caller
-  const { tab, session, owner } = caller
-  if (tab.cli) return refuse('Host a verified local review from this CLI with the Desktop meeting tools.')
-  const resolved = resolveMeetingHostTab(tabId)
-  if (!resolved.ok) return refuse(`${resolved.message} A verified local review needs a session tab of a local project workspace.`)
-  if (!request.reviewers || request.coWork || request.changes !== null) return refuse('Start a local review with -Reviewers and -LocalReview <descriptor.json>, without -Changes.')
-  const reader = meetingReader(tabId)
-  const prompt = reader.activePersonPrompt
-  // The person's own /review-and-fix-local message, still being answered: never a follow-up, a wake or a meeting turn.
-  if (reader.startRejection || prompt === null || !LOCAL_REVIEW_PROMPT.test(prompt)) {
-    return refuse('A verified local review starts only while you answer the person\'s own message that begins with /review-and-fix-local. Ask them to send it in a new message.')
-  }
-  if (meetingHub.meetingOf(tabId)) return refuse('This session is in a meeting. Finish or leave it before starting a local review.')
-  session.commitSessionBinding()
-  if (!nativeCallerSettled(tabId, session, owner.sessionId)) return refuse(NATIVE_CALLER_UNVERIFIED)
-  let folder = resolved.checkoutFolder
-  const issue = await meetingPreflight(resolved.profile, true)
-  if (issue) return refuse(issue)
-  const failure = await guestDeps.checkFolder(folder)
-  if (failure) return refuse(failure)
-  // Kept as the system names it: the person is asked about this folder, and a link must not change which one it was.
-  try { folder = await realPathNative(folder) } catch { return refuse(`${folder} is not a folder.`) }
-  const moved = await guestDeps.checkFolder(folder)
-  if (moved) return refuse(moved)
-  if (signal?.aborted) return refuse('The meeting request was cancelled.')
-  if (!nativeCallerSettled(tabId, session, owner.sessionId) || meetingReader(tabId).activePersonPrompt !== prompt || meetingHub.meetingOf(tabId)) {
-    return refuse('The session or the person\'s request changed. Ask again in a new message.')
-  }
-  followUpConfirmations.clear(tabId)
-  return { ok: true, owner, host: { title: tab.title, tag: meetingTabTag(tabId), folder } }
-}
-
-/** One page of a meeting's material for a hidden Copilot reviewer. Pages of a verified snapshot are counted for its session. */
-async function nativeReviewerShow(tabId: string, session: PtySession, show: NonNullable<MeetingRequest['show']>, signal?: AbortSignal): Promise<MeetingResponse> {
-  const found = meetingCopilotSeatOf(tabId)
-  if (!found) return { ok: false, message: 'This session is not a reviewer in an open meeting.' }
-  if (show.verifySnapshot !== undefined) return { ok: false, message: 'Only the host can verify a changes attachment.' }
-  const { seat, group } = found
-  const meetingId = group.meetingId
-  const name = show.name as 'post' | 'changes' | 'replies' | 'transcript'
-  const text = await guestDeps.material(meetingId, name, show.round)
-  // The read took a while: only the same joined seat, in the same live session, in a meeting still open, gets a page.
-  if (signal?.aborted || meetingCopilotSeatOf(tabId)?.seat !== seat || managedTabs.get(tabId)?.session !== session
-    || session.status !== 'running' || !session.sessionBindingReady || !meetingHub.isOpen(meetingId)) {
-    return { ok: false, message: 'This reviewer seat is no longer in the meeting.' }
-  }
-  if (text === null) return { ok: false, message: name === 'transcript' ? 'There is no transcript yet.' : `Round ${show.round} has no ${name}.` }
-  const call = (offset: number): string => name === 'changes' ? nativeChangesCall(show.round, offset)
-    : nativeChangesCall(show.round, offset).replace('-Name changes', `-Name ${name}`)
-  const page = materialPage(text, show.offset, call)
-  if (!page) return { ok: false, message: PAGE_OFFSET_ERROR }
-  if (name === 'changes' && localReviewMeeting(meetingId)) guestMailbox.localReview.page(session, show.round, text, show.offset, page.end)
-  return { ok: true, message: page.message }
-}
-
-/**
- * A local review command of the helper. The caller is verified inside the tab's queue; the command then runs outside
- * it, so a poll or a question on the person's screen never holds back status, end or a retry of the same tab.
- */
-async function runNativeLocalCommand(tabId: string, route: NativeLocalRoute, command: MeetingCommand, request: MeetingRequest, signal?: AbortSignal): Promise<MeetingResponse> {
-  if (!NATIVE_LOCAL_REVIEW) return { ok: false, message: NATIVE_LOCAL_REVIEW_UNAVAILABLE }
-  try {
-    if (route === 'start') {
-      const prepared = await queueMeetingCommand(tabId, () => prepareNativeLocalStart(tabId, request, signal))
-      if (!prepared.ok) return prepared.response
-      return await nativeHosts.start(tabId, prepared.owner, prepared.host, { topic: request.topic, text: request.text, localReview: request.localReview }, signal)
-    }
-    const caller = await queueMeetingCommand(tabId, async () => {
-      const checked = await nativeLocalCaller(tabId, command, request)
-      return checked.ok && !checked.session.sessionBindingReady ? { ok: false as const, response: { ok: false, message: NATIVE_CALLER_UNVERIFIED } } : checked
-    })
-    if (!caller.ok) return caller.response
-    if (route === 'reviewer') {
-      if (!request.show) return { ok: false, message: 'Use show -Name changes -Round <n>.' }
-      return await nativeReviewerShow(tabId, caller.session, request.show, signal)
-    }
-    return await nativeHosts.command(tabId, caller.owner, command as NativeRelayCommand, {
-      text: request.text, ...(request.seatId !== undefined ? { seatId: request.seatId } : {}),
-      ...(request.localReview !== undefined ? { localReview: request.localReview } : {}), ...(request.show ? { show: request.show } : {}),
-    }, signal)
-  } finally { broadcastState() }
-}
-
-const NATIVE_HOST_BUSY = 'This session hosts a local review. End it first with the helper\'s end command.'
 
 /** The helper and the endpoint file, written each time the endpoint starts: its port changes with every app start. */
 function writeGuestEndpoint(port: number): void {
@@ -10982,120 +10008,12 @@ function writeGuestEndpoint(port: number): void {
   }).catch((error) => writeAppLog(`Could not write the meeting guest endpoint: ${String(error)}`).catch(() => {}))
 }
 
-const tempReviewers = new TempReviewerRegistry()
-const meetingReviewers = new MeetingReviewerRegistry()
+export const tempReviewers: TempReviewerRegistry = new TempReviewerRegistry()
+export const meetingReviewers: MeetingReviewerRegistry = new MeetingReviewerRegistry()
 const stripRetention = new StripRetention()
-const SAFE_GIT_REF_INPUT = /^[A-Za-z0-9][A-Za-z0-9._/~^-]{0,127}$/
 
-async function resolveGitRevisionsForReview(
-  runner: GitRunner,
-  folder: string,
-  headInput?: string,
-  baseInput?: string,
-): Promise<{ ok: true; head: string; base: string; mergeBase: string; branch: string | null } | { ok: false; message: string }> {
-  const readGit = async (args: string[]): Promise<string | null> => {
-    const res = await runner.run({ cwd: folder, args, kind: 'read', disableHooks: true, timeoutMs: 30_000, maxStdoutBytes: 64_000 }).catch(() => null)
-    return res && res.exitCode === 0 ? res.stdout.toString('utf8').trim() : null
-  }
-  const headRef = headInput?.trim() || 'HEAD'
-  if (!SAFE_GIT_REF_INPUT.test(headRef)) {
-    return { ok: false, message: 'Invalid head revision.' }
-  }
-  const head = await readGit(['rev-parse', '--verify', `${headRef}^{commit}`])
-  if (!head || !/^[a-f0-9]{40,64}$/.test(head)) {
-    return { ok: false, message: `Could not resolve head commit "${headRef}" in ${folder}.` }
-  }
-  const branch = await readGit(['symbolic-ref', '--quiet', '--short', 'HEAD'])
 
-  if (baseInput && baseInput.trim()) {
-    const baseRef = baseInput.trim()
-    if (!SAFE_GIT_REF_INPUT.test(baseRef)) {
-      return { ok: false, message: 'Invalid base revision.' }
-    }
-    // Preserve the exact target branch tip SHA (`rev-parse`) for PR base / live forge verification,
-    // while computing `mergeBase` separately when available.
-    const targetTip = await readGit(['rev-parse', '--verify', `${baseRef}^{commit}`])
-    const merged = await readGit(['merge-base', targetTip ?? baseRef, head])
-    const resolvedBase = targetTip ?? merged
-    if (!resolvedBase || !/^[a-f0-9]{40,64}$/.test(resolvedBase)) {
-      return { ok: false, message: `Could not resolve base revision "${baseRef}" in ${folder}. Fetch the target branch first or pass a full commit SHA.` }
-    }
-    return { ok: true, head, base: resolvedBase, mergeBase: merged ?? resolvedBase, branch }
-  }
-
-  for (const candidate of ['refs/remotes/origin/HEAD', 'refs/remotes/origin/main', 'refs/remotes/origin/master', 'main', 'master']) {
-    const targetTip = await readGit(['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`])
-    if (!targetTip || !/^[a-f0-9]{40,64}$/.test(targetTip)) continue
-    const mb = await readGit(['merge-base', candidate, head])
-    if (targetTip !== head || (mb && mb !== head)) {
-      return { ok: true, head, base: targetTip, mergeBase: mb ?? targetTip, branch }
-    }
-  }
-  const parent = await readGit(['rev-parse', '--verify', '--quiet', `${head}~1^{commit}`])
-  if (parent && /^[a-f0-9]{40,64}$/.test(parent) && parent !== head) {
-    return { ok: true, head, base: parent, mergeBase: parent, branch }
-  }
-  return {
-    ok: false,
-    message: 'Could not infer a distinct base commit for HEAD; pass the target branch or base SHA explicitly (e.g. -Base origin/main or base: "origin/main").',
-  }
-}
-
-const tempSeatTimers = new Map<string, { timer: NodeJS.Timeout; finished: Promise<void>; finish: () => void }>()
-const tempGroupVerifyQueues = new Map<string, Promise<void>>()
-
-function tempSeatTimerKey(seat: Pick<TempReviewerSeat, 'groupId' | 'id' | 'generation'>): string {
-  return `${seat.groupId}:${seat.id}:${seat.generation}`
-}
-
-function clearTempSeatTimer(seat: Pick<TempReviewerSeat, 'groupId' | 'id' | 'generation'>): void {
-  clearTempSeatTimerByKey(tempSeatTimerKey(seat))
-}
-
-function clearTempSeatTimerByKey(key: string): void {
-  const existing = tempSeatTimers.get(key)
-  if (existing) {
-    clearTimeout(existing.timer)
-    tempSeatTimers.delete(key)
-    existing.finish()
-  }
-}
-
-function reviewerTimeoutOverrideMs(): number | null {
-  return prReviewerTimeoutOverrideMs(process.env.COPILOT_DESKTOP_REVIEWER_TIMEOUT_MS)
-}
-
-const tempSeatTabCloses = new Map<string, Promise<void>>()
-
-function stopAndCloseTempReviewerTabOnly(seat: TempReviewerSeat): Promise<void> {
-  clearTempSeatTimer(seat)
-  const key = `${seat.groupId}:${seat.id}`
-  const tabId = seat.tabId
-  seat.tabId = null
-  const previous = tempSeatTabCloses.get(key) ?? Promise.resolve()
-  const next = previous.catch(() => {}).then(async () => {
-    if (!tabId) return
-    const managed = managedTabs.get(tabId)
-    if (managed?.session.lastSessionId) {
-      seat.lastSessionId = managed.session.lastSessionId
-    }
-    const pid = managed?.session.processId ?? tabsState.tabs.find((t) => t.id === tabId)?.processId ?? null
-    if (process.platform === 'win32') await managed?.session.stop().catch(() => {})
-    else if (pid && pid > 1) {
-      await killProcessTree(pid).catch(() => {})
-    }
-    if (tabsState.tabs.some((tab) => tab.id === tabId)) {
-      await closeSessionTab(tabId).catch(() => {})
-    }
-  })
-  tempSeatTabCloses.set(key, next)
-  void next.finally(() => {
-    if (tempSeatTabCloses.get(key) === next) tempSeatTabCloses.delete(key)
-  })
-  return next
-}
-
-async function cleanupTempReviewerAreaOnly(seat: TempReviewerSeat): Promise<void> {
+export async function cleanupTempReviewerAreaOnly(seat: TempReviewerSeat): Promise<void> {
   const area = seat.area
   seat.area = null
   const store = reviewReservations()
@@ -11124,31 +10042,7 @@ async function cleanupTempReviewerAreaOnly(seat: TempReviewerSeat): Promise<void
   }
 }
 
-async function cleanupTempReviewerSeat(seat: TempReviewerSeat): Promise<void> {
-  const pendingLaunch = cancelTempSeatLaunch(seat)
-  await stopAndCloseTempReviewerTabOnly(seat)
-  if (pendingLaunch) await pendingLaunch
-  await stopAndCloseTempReviewerTabOnly(seat)
-  await withTempSeatArea(seat, () => cleanupTempReviewerAreaOnly(seat))
-}
-
-async function teardownTempReviewerSeats(seats: readonly TempReviewerSeat[]): Promise<void> {
-  for (const seat of seats) {
-    await cleanupTempReviewerSeat(seat)
-  }
-  broadcastState()
-}
-
-function explicitHttpOriginFromGitOrigin(rawOrigin: string): string | null {
-  if (!/^http:\/\//i.test(rawOrigin.trim())) return null
-  try {
-    return new URL(rawOrigin.trim()).origin.toLowerCase()
-  } catch {
-    return null
-  }
-}
-
-async function loadForgeEvidenceForGroup(
+export async function loadForgeEvidenceForGroup(
   group: Pick<TempReviewerGroup, 'origin' | 'prNumber' | 'prUrl' | 'repository' | 'projectPath'>,
   options: { metadataOnly?: boolean; liveBranchTips?: boolean } = {},
 ): Promise<{ supported: true; snapshot: ForgePullEvidenceSnapshot } | { supported: false }> {
@@ -11188,428 +10082,8 @@ async function loadForgeEvidenceForGroup(
   return { supported: true, snapshot }
 }
 
-function requireDeliveryEvidence(
-  pull: Pick<TempReviewerGroup, 'prNumber' | 'deliveryTarget'>,
-  loaded: Awaited<ReturnType<typeof loadForgeEvidenceForGroup>>,
-  head: string,
-  base: string,
-): void {
-  if (pull.deliveryTarget && (pull.prNumber === null || !loaded.supported
-    || !matchesDeliveryPull(loaded.snapshot, pull.deliveryTarget, pull.prNumber, head, base))) {
-    throw new Error('The host could not verify the open PR, its author, and the exact agreed repository, branches, and revisions.')
-  }
-}
 
-async function reconcileTempReviewerSeatEvidence(
-  group: TempReviewerGroup,
-  seat: TempReviewerSeat,
-  trigger: 'completed' | 'crashed' | 'receipt' | 'idle',
-  eventContext?: { expectedRound: number; expectedGeneration: string },
-): Promise<MeetingResponse> {
-  // Snapshot the originating round & seat generation BEFORE waiting on the per-group verification queue!
-  const expectedRound = eventContext?.expectedRound ?? group.round
-  const expectedGeneration = eventContext?.expectedGeneration ?? seat.generation
-  const deadline = tempSeatTimers.get(tempSeatTimerKey(seat))
-  const prev = tempGroupVerifyQueues.get(group.id) ?? Promise.resolve()
-  let result: MeetingResponse = { ok: false, message: 'Verification skipped.' }
-  const next = prev.catch(() => {}).then(async () => {
-    result = await reconcileSeatWithEvidenceLoader({
-      registry: tempReviewers,
-      group,
-      seat,
-      trigger,
-      expectedRound,
-      expectedGeneration,
-      isShuttingDown: shuttingDown,
-      // Rechecked after the forge read too: a Retry can cancel the launch while this event is being reconciled.
-      isSuperseded: () => tempSeatLaunchCancelled(seat),
-      onClearTimer: clearTempSeatTimer,
-      onBroadcast: broadcastState,
-      loadEvidence: async () => {
-        // A stalled read must release the verification queue when its seat times out or is replaced.
-        const read = loadForgeEvidenceForGroup(group)
-        const loaded = deadline ? await Promise.race([read, deadline.finished]) : await read
-        if (!loaded) throw new Error('Reviewer verification ended.')
-        requireDeliveryEvidence(group, loaded, group.head, group.base)
-        if (!loaded.supported) return { supported: false }
-        const verified = verifySeatOutcomeFromSnapshot({
-          snapshot: loaded.snapshot,
-          tag: seat.tag,
-          requireExactReviewerTags: group.requireExactReviewerTags,
-          head: group.head,
-          base: group.base,
-          baseMovedInGroup: group.baseMovedInGroup,
-          roundStartedAtMs: seat.roundStartedAt,
-          marker: group.marker,
-          claimedEvidenceKeys: group.claimedEvidenceKeys,
-          receipt: seat.submittedReceipt,
-        })
-        return { supported: true, verified }
-      },
-    })
-  })
-  tempGroupVerifyQueues.set(group.id, next)
-  void next.finally(() => {
-    if (tempGroupVerifyQueues.get(group.id) === next) tempGroupVerifyQueues.delete(group.id)
-  })
-  await next
-  return result
-}
-
-async function handleTempSeatRequest(payload: Record<string, unknown>, channel: 'receipt' | 'progress'): Promise<MeetingResponse> {
-  const groupId = typeof payload.groupId === 'string' ? payload.groupId : ''
-  const cli = payload.cli
-  const seatId = typeof payload.seatId === 'string' ? payload.seatId : ''
-  const generation = typeof payload.generation === 'string' ? payload.generation : ''
-  const seatToken = typeof payload.seatToken === 'string' ? payload.seatToken : ''
-  const round = Number(payload.round)
-  const head = typeof payload.head === 'string' ? payload.head.toLowerCase() : ''
-  const base = typeof payload.base === 'string' ? payload.base.toLowerCase() : ''
-  if (!groupId || !seatId || !isReviewerCli(cli) || !/^[a-f0-9]{64}$/.test(seatToken)) {
-    return { ok: false, message: 'Invalid seat receipt parameters.' }
-  }
-  const group = tempReviewers.group(groupId)
-  const seat = group?.requiredSeats.get(seatId)
-  if (!group || group.stage === 'ended' || !seat || seat.cli !== cli || !seat.seatReceiptTokenHash) {
-    return { ok: false, message: 'This temporary reviewer seat is no longer active.' }
-  }
-  const candidateHash = hashSeatReceiptToken(seatToken)
-  if (!constantTimeTokenEqual(candidateHash, seat.seatReceiptTokenHash)) {
-    return { ok: false, message: 'Seat receipt token did not match.' }
-  }
-  if (seat.generation !== generation || group.round !== round || group.head !== head || group.base !== base) {
-    return { ok: false, message: 'Stale seat receipt for an earlier round or revision.' }
-  }
-  if (channel === 'progress') {
-    const fields = ['groupId', 'seatId', 'cli', 'generation', 'round', 'head', 'base', 'seatToken', 'attempt', 'report']
-    if (payload.round !== round || Object.keys(payload).some(key => !fields.includes(key))
-      || tempSeatLaunchCancelled(seat) || !tempReviewers.recordProgress(seat, payload.attempt, payload.report)) {
-      return { ok: false, message: 'Invalid or stale verification progress.' }
-    }
-    scheduleActivityBroadcast()
-    return { ok: true, message: 'Recorded verification progress.' }
-  }
-  const kind = payload.kind
-  const remoteId = Number(payload.remoteId)
-  const itemType = typeof payload.itemType === 'string' ? payload.itemType : undefined
-  if ((itemType !== undefined && !['review', 'inline', 'issue', 'any'].includes(itemType))
-    || (kind !== 'approved' && kind !== 'findings') || !Number.isSafeInteger(remoteId) || remoteId < 1) {
-    return { ok: false, message: 'Invalid seat receipt parameters.' }
-  }
-  const receipt = { kind, remoteId, ...(itemType ? { itemType } : {}) } as const
-  return submitSeatReceipt(seat, receipt, () => reconcileTempReviewerSeatEvidence(group, seat, 'receipt', {
-    expectedRound: round,
-    expectedGeneration: generation,
-  }))
-}
-
-let interactiveSeatReconciler: NodeJS.Timeout | null = null
-let reconcilingInteractiveSeats = false
-/**
- * An interactive reviewer seat does not exit when its review is posted and reports no idle state, so once a minute the
- * PR host is asked whether the review of each such running seat is there. Nothing found changes nothing: the seat keeps
- * running until its receipt, a later check or the round timer.
- */
-function ensureInteractiveSeatReconciler(): void {
-  if (interactiveSeatReconciler) return
-  interactiveSeatReconciler = setInterval(() => {
-    if (reconcilingInteractiveSeats || shuttingDown()) return
-    reconcilingInteractiveSeats = true
-    void (async () => {
-      try {
-        for (const { group, seat } of interactiveSeatsToReconcile(tempReviewers.list())) {
-          await reconcileTempReviewerSeatEvidence(group, seat, 'idle', { expectedRound: group.round, expectedGeneration: seat.generation }).catch(() => {})
-        }
-      } finally { reconcilingInteractiveSeats = false }
-    })()
-  }, 60_000)
-  interactiveSeatReconciler.unref?.()
-}
-
-function startTempSeatRoundTimer(group: TempReviewerGroup, seat: TempReviewerSeat, timeoutMs: number): void {
-  clearTempSeatTimer(seat)
-  ensureInteractiveSeatReconciler()
-  const expectedGen = seat.generation
-  const expectedRound = group.round
-  const key = tempSeatTimerKey(seat)
-  let finish!: () => void
-  const finished = new Promise<void>(resolve => { finish = resolve })
-  const deadline = { timer: setTimeout(checkAtDeadline, timeoutMs), finished, finish }
-  deadline.timer.unref?.()
-  tempSeatTimers.set(key, deadline)
-
-  function stillActive(): boolean {
-    return tempSeatTimers.get(key) === deadline
-      && !shuttingDown()
-      && group.stage !== 'ended'
-      && group.round === expectedRound
-      && group.requiredSeats.get(seat.id) === seat
-      && seat.generation === expectedGen
-      && (seat.lifecycle === 'starting' || seat.lifecycle === 'running')
-      && !tempSeatLaunchCancelled(seat)
-  }
-
-  function checkAtDeadline(): void {
-    if (!stillActive()) return expire()
-    // Allow a last-minute post to count, but never wait indefinitely behind another seat or a slow forge.
-    deadline.timer = setTimeout(expire, Math.min(5_000, timeoutMs))
-    deadline.timer.unref?.()
-    void reconcileTempReviewerSeatEvidence(group, seat, 'idle', {
-      expectedRound, expectedGeneration: expectedGen,
-    }).then(expire, expire)
-  }
-
-  function expire(): void {
-    if (tempSeatTimers.get(key) !== deadline) return
-    const active = stillActive()
-    clearTempSeatTimerByKey(key)
-    if (!active) return
-    tempReviewers.recordSeatOutcome(seat, 'timed-out', {
-      error: `Reviewer timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s without completing its PR review; click Retry or Dismiss.`,
-    })
-    const launch = tempSeatLaunchesInFlight.get(seat)
-    if (launch) launch.cancel.timedOut = true
-    const snapshot = snapshotReviewerSeat(seat)
-    const closing = stopAndCloseTempReviewerTabOnly(seat)
-    broadcastState()
-    observe(closing.then(async () => {
-      await shutdownActiveReviewerSeats([snapshot], reviewReservations(), undefined, withTempSeatArea)
-      broadcastState()
-    }), 'Could not clean up a timed-out PR reviewer')
-  }
-}
-
-/**
- * Each seat's launch still in flight, settled either way, with the token that cancels it: a round that reuses or
- * replaces the seat cancels it and waits for it first.
- */
-interface TempSeatLaunchControl {
-  cancelled: boolean
-  timedOut?: boolean
-  controller: AbortController
-}
-
-const tempSeatLaunchesInFlight = new WeakMap<TempReviewerSeat, { settled: Promise<void>; cancel: TempSeatLaunchControl }>()
-
-/**
- * The generation of each seat whose takeover (by a round or a Retry) has begun. It stays recorded through the teardown
- * until the seat gets a new generation, so nothing its old tab does in between is taken as a verdict.
- */
-const supersededTempSeatGenerations = new WeakMap<TempReviewerSeat, string>()
-
-/** The seat's current launch has been cancelled or its takeover has begun, and it has no new generation yet. */
-function tempSeatLaunchCancelled(seat: TempReviewerSeat): boolean {
-  return tempSeatLaunchesInFlight.get(seat)?.cancel.cancelled === true || supersededTempSeatGenerations.get(seat) === seat.generation
-}
-
-/** A launch and an in-place Copilot refresh must rotate the receipt, disposable folder and brief together. */
-async function writeTempReviewerBrief(group: TempReviewerGroup, seat: TempReviewerSeat, area: ReviewerArea, round: number) {
-  const generation = seat.generation
-  const assertCurrent = () => {
-    if (group.round !== round || group.stage === 'ended' || !group.consentGranted || group.requiredSeats.get(seat.id) !== seat
-      || seat.generation !== generation || seat.area !== area || tempSeatLaunchCancelled(seat)) {
-      throw new Error('Temporary review changed during preparation.')
-    }
-  }
-  const { tools } = bundledPrWorkflows()
-  const seatStateDir = join(area.helper, 'pr-state')
-  const seatReceiptPath = join(area.helper, 'seat-receipt.json')
-  const briefPath = join(area.helper, 'reviewer-brief.md')
-  await mkdir(seatStateDir, { recursive: true, mode: 0o700 })
-  const port = await meetingControl.port()
-  assertCurrent()
-  const verification = await startVerificationAttempt(area.root, group.verificationMode)
-  assertCurrent()
-  const seatToken = randomBytes(32).toString('hex')
-  seat.verification = verification
-  seat.seatReceiptTokenHash = hashSeatReceiptToken(seatToken)
-  seat.submittedReceipt = null
-  seat.roundStartedAt = Date.now()
-  await writeFile(seatReceiptPath, JSON.stringify({
-    port,
-    seatToken,
-    attempt: verification.id,
-    verificationMode: group.verificationMode,
-    groupId: group.id,
-    seatId: seat.id,
-    cli: seat.cli,
-    generation: seat.generation,
-    round: group.round,
-    head: group.head,
-    base: group.base,
-  }), { encoding: 'utf8', mode: 0o600 })
-  assertCurrent()
-  const deferral = rememberMinorDeferral(group, round)
-  // Keep this round's budget and timer in sync even if Settings changes during launch.
-  const timeoutMs = reviewerTimeoutOverrideMs() ?? desktopConfig.prReviewerTimeoutMinutes * 60_000
-  await writeFile(briefPath, buildReviewerBrief({
-    tag: seat.tag,
-    repository: group.repository,
-    prLabel: group.prLabel,
-    prNumber: group.prNumber,
-    prUrl: group.prUrl,
-    round,
-    head: group.head,
-    base: group.base,
-    marker: group.marker,
-    reviewPrSkillPath: join(tools, 'skills', 'review-pr', 'SKILL.md'),
-    prToolsDir: tools,
-    seatStateDir,
-    checkoutPath: area.checkout,
-    roundHistory: group.roundHistory,
-    priorHead: seat.priorHead ?? null,
-    forceFullDiff: group.baseMovedInGroup || group.skippedSeatsForHead.has(seat.id),
-    seatReceiptConfigPath: seatReceiptPath,
-    verificationAttempt: verification.id,
-    verificationMode: group.verificationMode,
-    ...(verification.warning ? { verificationWarning: verification.warning } : {}),
-    timeoutMs,
-    ...deferral,
-  }), { encoding: 'utf8', mode: 0o600 })
-  assertCurrent()
-  return { tools, seatStateDir, seatReceiptPath, briefPath, timeoutMs, deferralRounds: deferral.minorDeferralRounds }
-}
-
-const linuxPosts = new WeakMap<TempReviewerSeat, { body: string; generation: string; round: number; followUps: string[] }>()
-
-async function runLinuxPullSeat(group: TempReviewerGroup, seat: TempReviewerSeat, profile: WorkspaceProfile,
-  guard: WslReviewGuard, cancel: TempSeatLaunchControl) {
-  const { generation, tag } = seat
-  const { round, head, base } = group
-  const { signal } = cancel.controller
-  const current = () => !signal.aborted && !shuttingDown() && group.stage !== 'ended' && group.round === round
-    && linuxPulls.get(group) === guard && group.requiredSeats.get(seat.id) === seat && seat.generation === generation
-    && (seat.lifecycle === 'starting' || seat.lifecycle === 'running')
-  const check = () => { if (!current()) throw new Error('Linux review cancelled.') }
-  let client: WslClient | undefined
-  let closing: Promise<void> | undefined
-  const close = () => closing ??= (async () => {
-    if (!client) return
-    try { await client.call({ op: 'reviewer-close' }) }
-    catch { operationNotice('Could not confirm Linux PR reviewer cleanup. Inspect /tmp/copilot-local-review-* in the distribution.') }
-    finally { client.close() }
-  })()
-  const stop = () => { void close() }
-  signal.addEventListener('abort', stop, { once: true })
-  const timer = setTimeout(() => {
-    if (!current()) return
-    cancel.timedOut = true
-    cancel.controller.abort()
-    tempReviewers.revokeSeat(seat, 'timed-out', 'Linux reviewer timed out. Check the PR and Retry.')
-    broadcastState()
-  }, reviewerTimeoutOverrideMs() ?? desktopConfig.prReviewerTimeoutMinutes * 60_000)
-  try {
-    if (!profile.wsl) throw new Error('The Linux workspace changed.')
-    const { snapshot, pin } = await refreshLinuxPull(guard)
-    check()
-    client = wsl.reviewer({ ...profile.wsl, root: group.projectPath }, () => {})
-    const { model, reasoningEffort } = seat.cli === 'copilot' ? seat.launch : seat.config
-    const reviewer = { id: seat.id, cli: seat.cli, ...(model ? { model } : {}), ...(reasoningEffort ? { reasoningEffort } : {}) }
-    const path = await client.call({ op: 'reviewer-open', code: pin, reviewer }, check)
-    check()
-    if (typeof path !== 'string' || !/^\/tmp\/copilot-local-review-[a-zA-Z0-9]{6}$/.test(path)) throw new Error('Invalid Linux reviewer checkout.')
-    seat.checkedOut = head
-    seat.checkedOutBase = base
-    seat.lifecycle = 'running'
-    seat.roundStartedAt = Date.now()
-    broadcastState()
-    const deferred = minorDeferralActive(rememberMinorDeferral(group, round).minorDeferralRounds, round)
-    // Trust only this seat's previous verified publication, never host-supplied PR text.
-    const pendingFollowUps = linuxPosts.get(seat)?.followUps ?? []
-    const reply = await client.call({ op: 'reviewer-turn', turn: {
-      deferral: deferred, pendingFollowUps,
-      mode: 'pr', kind: 'post', round, verification: group.verificationMode, snapshot: '', changes: '',
-      post: JSON.stringify({ url: group.prUrl, head, base, reviewContext: snapshot.reviewContext,
-        history: group.roundHistory, allowMinorFollowUps: deferred }),
-      replies: JSON.stringify(snapshot.items),
-    } }, check)
-    check()
-    const { body, kind, followUps } = linuxVerdict(reply, tag, head, base, generation, deferred, pendingFollowUps)
-    const workspace = await guard.client()
-    const remoteId = await workspace.call({ op: 'pull-publish', pull: guard.pull, body, actor: String(snapshot.actorId) },
-      check, async () => current() && await guard.client() === workspace && current())
-    check()
-    const live = await refreshLinuxPull(guard)
-    check()
-    if (!exactLinuxPost(live.snapshot, remoteId, body)) throw new Error('The PR verdict was changed or removed.')
-    const receipt = { kind, remoteId, itemType: 'issue' }
-    const verified = verifySeatOutcomeFromSnapshot({ snapshot: live.snapshot, head, base, tag, receipt,
-      requireExactReviewerTags: true, baseMovedInGroup: group.baseMovedInGroup, marker: group.marker,
-      claimedEvidenceKeys: group.claimedEvidenceKeys, roundStartedAtMs: seat.roundStartedAt })
-    if (verified?.verdict !== kind) throw new Error('Could not verify the reviewer verdict against the live PR.')
-    seat.submittedReceipt = receipt
-    linuxPosts.set(seat, { body, generation, round, followUps })
-    tempReviewers.recordSeatOutcome(seat, kind, { claimedKeys: verified.claimedKeys })
-  } catch (error) {
-    if (current()) tempReviewers.revokeSeat(seat, 'failed', error instanceof Error ? error.message : 'Linux PR review failed.')
-  } finally {
-    clearTimeout(timer)
-    signal.removeEventListener('abort', stop)
-    await close()
-    broadcastState()
-  }
-}
-
-async function launchTempReviewerSeat(
-  group: TempReviewerGroup,
-  seat: TempReviewerSeat,
-  profile: WorkspaceProfile,
-  options?: { reuseArea?: boolean },
-): Promise<void> {
-  const cancel: TempSeatLaunchControl = { cancelled: false, controller: new AbortController() }
-  const linux = linuxPulls.get(group)
-  const run = linux ? runLinuxPullSeat(group, seat, profile, linux, cancel)
-    : launchTempReviewerSeatNow(group, seat, profile, cancel, options)
-  const entry = { settled: run.then(() => {}, () => {}), cancel }
-  tempSeatLaunchesInFlight.set(seat, entry)
-  if (linux) {
-    void entry.settled.then(() => {
-      if (tempSeatLaunchesInFlight.get(seat) === entry) tempSeatLaunchesInFlight.delete(seat)
-    })
-    return
-  }
-  try {
-    await run
-  } catch (error) {
-    // Cancelled by whoever is taking the seat over (a round or a Retry): its own cleanup has run, and the seat is
-    // theirs to report on, so this is no failure.
-    if (cancel.cancelled) return
-    throw error
-  } finally {
-    if (tempSeatLaunchesInFlight.get(seat) === entry) tempSeatLaunchesInFlight.delete(seat)
-  }
-}
-
-/** Per seat, the teardown or area handover in progress: the next one waits for it, so no two touch one area at once. */
-const tempSeatAreaWork = new WeakMap<TempReviewerSeat, Promise<unknown>>()
-
-function withTempSeatArea<T>(seat: TempReviewerSeat, work: () => Promise<T>): Promise<T> {
-  const previous = tempSeatAreaWork.get(seat) ?? Promise.resolve()
-  const next = previous.catch(() => {}).then(work)
-  const tail = next.catch(() => {})
-  tempSeatAreaWork.set(seat, tail)
-  void tail.then(() => { if (tempSeatAreaWork.get(seat) === tail) tempSeatAreaWork.delete(seat) })
-  return next
-}
-
-function cancelTempSeatLaunch(seat: TempReviewerSeat): Promise<void> | null {
-  supersededTempSeatGenerations.set(seat, seat.generation)
-  const inFlight = tempSeatLaunchesInFlight.get(seat)
-  if (!inFlight) return null
-  inFlight.cancel.cancelled = true
-  inFlight.cancel.controller.abort()
-  return inFlight.settled
-}
-
-/**
- * Cancel a seat's earlier launch and wait for it, cleanup and reservation release included, to finish. It stops at its
- * next cancellation check; every wait before that is bounded (Git runs time out), so this ends.
- */
-async function settleTempSeatLaunch(seat: TempReviewerSeat): Promise<void> {
-  await cancelTempSeatLaunch(seat)
-}
-
-async function launchTempReviewerSeatNow(
+export async function launchTempReviewerSeatNow(
   group: TempReviewerGroup,
   seat: TempReviewerSeat,
   profile: WorkspaceProfile,
@@ -11946,1246 +10420,20 @@ async function launchTempReviewerSeatNow(
 
 let tempReviewerConsentChain: Promise<void> = Promise.resolve()
 
-function queueReviewerDecision<T>(ask: () => Promise<T>): Promise<T> {
+export function queueReviewerDecision<T>(ask: () => Promise<T>): Promise<T> {
   const answer = tempReviewerConsentChain.then(ask)
   tempReviewerConsentChain = answer.then(() => {}, () => {})
   return answer
-}
-
-/**
- * The deferral setting for a brief of this review's round, read once. A round that allows it is remembered, so later
- * rounds keep carrying the follow-ups already recorded even after the setting is turned off or its round raised.
- */
-function rememberMinorDeferral(group: TempReviewerGroup, round: number): { minorDeferralRounds: number | null; minorDeferralSeen: boolean } {
-  const rounds = minorDeferralRounds(desktopConfig)
-  if (minorDeferralActive(rounds, round)) group.minorDeferralSeen = true
-  return { minorDeferralRounds: rounds, minorDeferralSeen: group.minorDeferralSeen === true }
-}
-
-function tempGroupStatusPayload(group: TempReviewerGroup, hostKey?: string): string {
-  const parsed = JSON.parse(tempReviewers.statusPayload(group)) as Record<string, unknown>
-  // The author's view of the minor-finding deferral: null while the setting is off.
-  const afterRounds = minorDeferralRounds(desktopConfig)
-  const minorDeferral = afterRounds === null ? null : { afterRounds, active: minorDeferralActive(afterRounds, group.round) }
-  return JSON.stringify({ ...parsed, minorDeferral, ...(hostKey ? { hostKey } : {}) })
-}
-
-async function refreshLinuxPull(guard: WslReviewGuard, metadata = false, handoff = false) {
-  const result = await (await guard.client()).call({ op: 'pull-check', pull: guard.pull, metadata, handoff })
-  // Only the round-limit note follows moving tips. Keep the original review pin for every other read.
-  const expected = handoff ? { ...guard.pull, head: result.snapshot.head, base: result.snapshot.base } : guard.pull
-  if (!validLinuxPull(expected, result, guard.checked.snapshot)) throw new Error('The Linux pull request or account changed.')
-  return result
-}
-
-// Source access is automatic. Launching new repository-supplied CLI hooks would execute
-// PR code before a reviewer can inspect it. Reject that revision before mutating any seat.
-function reviewerConfigProblem(inspection: Awaited<ReturnType<typeof inspectReviewCommitAgentConfigs>>, group?: TempReviewerGroup): string | null {
-  if (!inspection.complete) return 'Could not inspect the review revision for CLI/MCP startup configuration.'
-  const changed = new Set(inspection.modifiedAgentConfigs)
-  if (group) for (const path of undisclosedAgentConfigs(group, inspection.presentAgentConfigObjects)) changed.add(path)
-  return changed.size ? 'Cannot launch hidden reviewers with changed CLI/MCP startup configuration: ' + [...changed].join(', ') : null
-}
-
-async function startTempReviewersFlow(options: {
-  wsl?: WslReviewGuard & { bind(group: TempReviewerGroup): void }
-  profile: WorkspaceProfile
-  hostTabId: string | null
-  hostSessionId: string | null
-  checkoutFolder: string
-  nestedCheckout?: boolean
-  prInput?: string | undefined
-  prUrlInput?: string | undefined
-  retryOf?: string | undefined
-  personTurn?: object | undefined
-  headInput?: string | undefined
-  baseInput?: string | undefined
-  context?: string | undefined
-  hostCurrent?: () => boolean
-  includeHostKey: boolean
-  askedFromPrompt?: { number: number | null; repository: string | null; prUrl?: string | null } | null
-  delivery?: { grant: DeliveryGrant; current: () => boolean }
-}): Promise<{ ok: boolean; message: string; hostKey?: string }> {
-  const session = options.hostTabId ? managedTabs.get(options.hostTabId)?.session : undefined
-  const hostLaunch = session && tempReviewers.hostLaunch(session, options.hostSessionId)
-  const runner = options.wsl ? null : await meetingGitRunner()
-  if ((!runner && !options.wsl) || options.profile.general) {
-    return { ok: false, message: 'Start temporary PR reviewers in a Git workspace project.' }
-  }
-  // A workspace whose own list is empty starts no reviewers, never the global ones; refuse before any host work. A
-  // review already running for this tab still answers with its status below.
-  const emptyOverride = emptyReviewerOverrideError(options.profile)
-  if (emptyOverride && !(options.hostTabId && tempReviewers.activeForHost(options.hostTabId))) return { ok: false, message: emptyOverride }
-  let parsedPr: ReturnType<typeof parseAnyPullRequestInput> | null = null
-  const rawPr = options.prInput?.trim() || options.prUrlInput?.trim() || options.askedFromPrompt?.prUrl || (options.askedFromPrompt?.number !== null && options.askedFromPrompt?.number !== undefined ? String(options.askedFromPrompt.number) : '')
-  if (rawPr) {
-    try {
-      parsedPr = parseAnyPullRequestInput(rawPr)
-    } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : 'Invalid pull request identifier.' }
-    }
-  }
-  if (options.prUrlInput && options.prUrlInput.trim() && (!parsedPr || !parsedPr.prUrl)) {
-    try {
-      const parsedUrl = parseAnyPullRequestInput(options.prUrlInput.trim())
-      if (parsedPr && parsedPr.number !== null && parsedUrl.number !== null && parsedPr.number !== parsedUrl.number) {
-        return { ok: false, message: `Conflicting PR numbers: ${parsedPr.number} vs ${parsedUrl.number}.` }
-      }
-      parsedPr = {
-        number: parsedPr?.number ?? parsedUrl.number,
-        prLabel: parsedPr?.prLabel ?? parsedUrl.prLabel,
-        prUrl: parsedUrl.prUrl,
-        repository: parsedUrl.repository ?? parsedPr?.repository ?? null,
-      }
-    } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : 'Invalid pr_url.' }
-    }
-  }
-  if (options.askedFromPrompt) {
-    if (options.askedFromPrompt.number !== null && parsedPr?.number !== null && parsedPr?.number !== undefined && options.askedFromPrompt.number !== parsedPr.number) {
-      return { ok: false, message: `The prompt asked for #${options.askedFromPrompt.number}, not #${parsedPr.number}.` }
-    }
-    if (options.askedFromPrompt.repository && parsedPr?.repository && options.askedFromPrompt.repository.toLowerCase() !== parsedPr.repository.toLowerCase()) {
-      return { ok: false, message: `The prompt asked for ${options.askedFromPrompt.repository}, not ${parsedPr.repository}.` }
-    }
-  }
-
-  const topLevelRes = await runner?.run({ cwd: options.checkoutFolder, args: ['rev-parse', '--show-toplevel'], kind: 'read', disableHooks: true, timeoutMs: 30_000, maxStdoutBytes: 64_000 }).catch(() => null)
-  const topLevel = topLevelRes?.exitCode === 0 ? topLevelRes.stdout.toString('utf8').trim() : ''
-  const checkoutRoot = options.wsl ? options.checkoutFolder : resolve(topLevel || options.checkoutFolder)
-  if (!options.wsl && options.nestedCheckout && (!topLevel || !isLocalFilesystemPath(topLevel)
-    || !await isSameFolder(checkoutRoot, options.checkoutFolder))) {
-    return { ok: false, message: 'Pass the exact Git checkout root inside this workspace.' }
-  }
-
-  const originRes = await runner?.run({ cwd: checkoutRoot, args: ['remote', 'get-url', 'origin'], kind: 'read', disableHooks: true, timeoutMs: 30_000, maxStdoutBytes: 64_000 }).catch(() => null)
-  const origin = options.wsl?.origin ?? (originRes && originRes.exitCode === 0 ? originRes.stdout.toString('utf8').trim() : '')
-  if (!origin) {
-    return { ok: false, message: 'This workspace has no Git remote "origin". Push your branch and open a pull request on your Git host first.' }
-  }
-  const repository = parsedPr?.repository ?? options.askedFromPrompt?.repository ?? repositoryLabelFromOrigin(origin, options.profile.name)
-  if (options.wsl && (origin !== options.wsl.origin || !options.wsl.current())) return { ok: false, message: 'The WSL checkout changed.' }
-
-  const revisions = options.wsl ? { ok: true as const, head: options.wsl.pull.head, base: options.wsl.pull.base } : await resolveGitRevisionsForReview(runner!, checkoutRoot, options.headInput, options.baseInput)
-  if (!revisions.ok) return { ok: false, message: revisions.message }
-
-  const prNumber = parsedPr?.number ?? options.askedFromPrompt?.number ?? null
-  const ghRepo = githubRemoteRepository(origin)
-  const prUrl = parsedPr?.prUrl ?? options.askedFromPrompt?.prUrl ?? (prNumber !== null && ghRepo ? `https://github.com/${ghRepo}/pull/${prNumber}` : null)
-  if (prNumber === null && !prUrl) {
-    return {
-      ok: false,
-      message: 'Pass the pull request number or URL (for example -Pr 12 or pr: "http://omaha:3001/org/repo/pulls/12"). Local branch-only reviews are not supported.',
-    }
-  }
-  if (options.nestedCheckout && (!prUrl || prNumber === null || !reviewOriginMatchesPull(origin, prUrl, prNumber))) {
-    return { ok: false, message: 'Pass a pull request URL matching the selected checkout’s Git remote "origin".' }
-  }
-  // A metadata outage cannot make a different repository's URL match this checkout.
-  if (ghRepo && prNumber !== null && prUrl && githubPullUrlKey(prUrl) !== `https://github.com/${ghRepo}/pull/${prNumber}`.toLowerCase()) {
-    return { ok: false, message: 'The reviewer URL does not match the GitHub pull request.' }
-  }
-  if (!ghRepo && !options.nestedCheckout && prNumber !== null && prUrl && !reviewOriginMatchesPull(origin, prUrl, prNumber, 'allow-custom-path')) {
-    return { ok: false, message: 'The pull request URL does not match this checkout’s Git remote "origin".' }
-  }
-  const prLabel = parsedPr?.prLabel ?? (prNumber !== null ? `PR #${prNumber}` : 'PR')
-  const deliveryTarget = options.delivery?.grant.target
-
-  if (options.delivery && deliveryTarget) {
-    const { grant } = options.delivery
-    if (origin !== grant.origin || prNumber === null || !prUrl
-      || !deliveryPullUrlMatches(origin, prUrl, prNumber, deliveryTarget)) {
-      return { ok: false, message: 'The PR or Git origin does not match the agreed delivery.' }
-    }
-  }
-
-  if (options.hostTabId) {
-    const existingForHost = tempReviewers.activeForHost(options.hostTabId)
-    if (existingForHost && options.wsl) return { ok: false, message: 'Another review is already active.' }
-    const samePull = existingForHost !== null && (
-      (prNumber !== null && existingForHost.prNumber !== null && existingForHost.repository.toLowerCase() === repository.toLowerCase() && existingForHost.prNumber === prNumber)
-      || (prUrl !== null && existingForHost.prUrl !== null && normalizePullUrlKey(existingForHost.prUrl) === normalizePullUrlKey(prUrl))
-    )
-    if (existingForHost && samePull) {
-      if (options.retryOf !== undefined) return { ok: false, message: 'A review is already active. Check status or wait to recover the running review.' }
-      if (deliveryTarget) return { ok: false, message: 'Stop the existing PR review before starting the agreed delivery review.' }
-      if (options.nestedCheckout && !await isSameFolder(existingForHost.projectPath, checkoutRoot)) {
-        return { ok: false, message: 'This tab is already reviewing the pull request from a different checkout.' }
-      }
-      return { ok: true, message: tempGroupStatusPayload(existingForHost) }
-    }
-  }
-  if (prNumber !== null && (linuxReviews?.has(repository,prNumber) || followups?.list().some((g) => g.enabled && g.role === 'reviewer' && g.repository.toLowerCase() === repository.toLowerCase() && g.number === prNumber))) {
-    return { ok: false, message: `${repository} ${prLabel} already has an active standalone review loop.` }
-  }
-
-  // Checked again with the list it guards: Settings can have changed while the revisions above were looked up.
-  const emptyOverrideNow = emptyReviewerOverrideError(options.profile)
-  if (emptyOverrideNow) return { ok: false, message: emptyOverrideNow }
-  const { entries } = workspaceReviewerList(options.profile, desktopConfig.reviewerEntries)
-  const clis = entries.map((entry) => entry.cli)
-  const allowAll = !options.wsl && desktopConfig.reviewerAllowAll
-  if (!options.wsl && !allowAll && clis.includes('copilot') && options.profile.permissionPreset === 'read-only') {
-    return {
-      ok: false,
-      message: `${options.profile.name} uses the Restricted (read-only) Copilot permission preset, which disables shell tools needed to access the pull request host. Enable "Allow all permissions in hidden reviewer sessions" in Settings → Reviewers, change the workspace permission preset, or remove Copilot CLI from Reviewers.`,
-    }
-  }
-  if (!options.wsl && !allowAll && clis.includes('codex') && options.profile.otherCli?.codex?.sandbox === 'read-only' && options.profile.otherCli?.codex?.approval !== 'allow-all') {
-    return {
-      ok: false,
-      message: `${options.profile.name} configures Codex CLI sandbox as Read only, which blocks network access to the pull request host. Enable "Allow all permissions in hidden reviewer sessions" in Settings → Reviewers, change Codex settings in Workspace Settings, or remove Codex CLI from Reviewers.`,
-    }
-  }
-  const inUseSeats = hiddenReviewerSlotsInUse()
-  if (inUseSeats + clis.length > MAX_TEMP_REVIEWER_TABS) {
-    return {
-      ok: false,
-      message: `Cannot start ${clis.length} temporary reviewer session(s): ${inUseSeats}/${MAX_TEMP_REVIEWER_TABS} temporary reviewer slots are already in use. Stop existing reviewers or reduce the reviewer list.`,
-    }
-  }
-
-  let reviewers: ResolvedReviewer[]
-  try {
-    reviewers = await resolveReviewerEntries(entries, options.profile, options.wsl ? async () => [] : getModelCatalog)
-  } catch (error) {
-    return { ok: false, message: error instanceof Error ? error.message : String(error) }
-  }
-  if (options.wsl) {
-    if (prUrl !== options.wsl.pull.url || !options.wsl.current()) return { ok: false, message: 'The Linux PR changed.' }
-    await refreshLinuxPull(options.wsl, true)
-  } else if (!deliveryTarget && ghRepo && prNumber !== null) {
-    try {
-      const api = await githubCliApi(app.getPath('userData'))
-      const snapshot = await readGithubPullMetadata(api, ghRepo, prNumber)
-      if (!snapshot.open) {
-        return { ok: false, message: `${ghRepo} ${prLabel} is closed.` }
-      }
-      if (!snapshot.baseRepository || snapshot.headRepository.toLowerCase() !== snapshot.baseRepository.toLowerCase()) {
-        return {
-          ok: false,
-          message: `Pull requests from external forks (${snapshot.headRepository}) cannot be reviewed by unsandboxed temporary reviewer sessions.`,
-        }
-      }
-      if (revisions.head !== snapshot.head) {
-        return {
-          ok: false,
-          message: `Local head ${revisions.head.slice(0, 12)} does not match ${ghRepo} ${prLabel} remote head ${snapshot.head.slice(0, 12)}. Push or fetch the pull request branch first.`,
-        }
-      }
-      if (/^[a-f0-9]{40,64}$/i.test(snapshot.base)) {
-        revisions.base = snapshot.base.toLowerCase()
-      }
-    } catch {
-      // The exact origin branch checks below still apply when metadata is unavailable.
-    }
-  } else if (!deliveryTarget && (prNumber !== null || prUrl)) {
-    // On Gitea/GitLab/GHE, sync the authoritative forge target branch tip SHA when reachable so divergent target branches match.
-    const preForge = await loadForgeEvidenceForGroup({
-      origin,
-      prNumber,
-      prUrl,
-      repository,
-      projectPath: checkoutRoot,
-    }).catch(() => null)
-    if (preForge?.supported) {
-      if (!preForge.snapshot.open) {
-        return { ok: false, message: `${repository} ${prLabel} is closed.` }
-      }
-      if (!preForge.snapshot.sameRepo) {
-        return {
-          ok: false,
-          message: `Pull requests from external forks cannot be reviewed by unsandboxed temporary reviewer sessions.`,
-        }
-      }
-      if (preForge.snapshot.head && revisions.head !== preForge.snapshot.head) {
-        return {
-          ok: false,
-          message: `Local head ${revisions.head.slice(0, 12)} does not match ${prLabel} remote head ${preForge.snapshot.head.slice(0, 12)}. Push or fetch the pull request branch first.`,
-        }
-      }
-      if (/^[a-f0-9]{40,64}$/i.test(preForge.snapshot.base)) {
-        revisions.base = preForge.snapshot.base.toLowerCase()
-      }
-    }
-  }
-
-  let configInspection: Awaited<ReturnType<typeof inspectReviewCommitAgentConfigs>>
-  try {
-    configInspection = options.wsl?.checked.inspection ?? await inspectReviewCommitAgentConfigs(runner!, checkoutRoot, origin, revisions.head, revisions.base)
-  } catch (error) {
-    return { ok: false, message: error instanceof Error ? error.message : 'Could not verify pull request revisions on origin.' }
-  }
-  if (deliveryTarget && !options.wsl) {
-    try {
-      const loaded = await loadForgeEvidenceForGroup({ origin, prNumber, prUrl, repository, projectPath: checkoutRoot })
-      requireDeliveryEvidence({ prNumber, deliveryTarget }, loaded, revisions.head, revisions.base)
-    } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : 'Could not verify the agreed delivery PR.' }
-    }
-  }
-  const issue = reviewerConfigProblem(configInspection)
-  if (issue) return { ok: false, message: issue }
-  // Checked again here, with nothing awaited before the group is recorded: another run may have taken the last free slots
-  // while the pull request was being read.
-  const seatsNow = hiddenReviewerSlotsInUse()
-  if (seatsNow + clis.length > MAX_TEMP_REVIEWER_TABS) {
-    return { ok: false, message: `Cannot start ${clis.length} temporary reviewer session(s): ${seatsNow}/${MAX_TEMP_REVIEWER_TABS} temporary reviewer slots are already in use. Stop existing reviewers or reduce the reviewer list.` }
-  }
-  if (options.hostCurrent && !options.hostCurrent()) return { ok: false, message: 'The review host changed.' }
-  if (session && options.hostTabId) {
-    const live = tabsState.tabs.find(tab => tab.id === options.hostTabId)
-    if (managedTabs.get(options.hostTabId)?.session !== session || !live || tempReviewers.hostLaunch(session, live.lastSessionId) !== hostLaunch) {
-      return { ok: false, message: 'The review host changed.' }
-    }
-  }
-  if ((options.delivery && !options.delivery.current()) || (options.wsl && !options.wsl.current())) {
-    return { ok: false, message: 'The authorized delivery turn is no longer active.' }
-  }
-  let created: { group: TempReviewerGroup; hostKey: string }
-  try {
-    if (shuttingDown()) return { ok: false, message: 'Desktop is closing.' }
-    created = tempReviewers.createGroup({
-      hostTabId: options.hostTabId,
-      hostSessionId: options.hostSessionId,
-      hostLaunch,
-      personTurn: options.personTurn,
-      profileId: options.profile.id,
-      projectPath: checkoutRoot,
-      wsl: !!options.wsl,
-      repository,
-      prLabel,
-      prNumber,
-      prUrl,
-      marker: DEFAULT_PR_MARKER,
-      head: revisions.head,
-      base: revisions.base,
-      maxRounds: desktopConfig.prReviewRoundLimit ? desktopConfig.prReviewMaxRounds : null,
-      retryOf: options.retryOf,
-      verificationMode: options.profile.prVerificationMode ?? desktopConfig.prVerificationMode,
-      reviewers,
-      allowAll,
-      origin,
-      ...(deliveryTarget ? { deliveryTarget } : {}),
-    })
-  } catch (error) {
-    return { ok: false, message: error instanceof Error ? error.message : 'Could not create temporary reviewer group.' }
-  }
-
-  const { group, hostKey } = created
-  if (options.delivery) options.delivery.grant.review = group
-  options.wsl?.bind(group)
-  broadcastState()
-
-  const firstRound = group.round
-  void (async () => {
-    const isOver = (): boolean => group.stage === 'ended' || group.round !== firstRound
-    try {
-      group.consentGranted = true
-      discloseAgentConfigs(group, configInspection.presentAgentConfigObjects, configInspection.presentAgentConfigs)
-      for (const seat of [...group.requiredSeats.values()]) {
-        if (isOver()) break
-        if (group.requiredSeats.get(seat.id) !== seat || seat.lifecycle !== 'starting') continue
-        try {
-          await launchTempReviewerSeat(group, seat, options.profile)
-        } catch (error) {
-          if (isOver() || group.requiredSeats.get(seat.id) !== seat) continue
-          tempReviewers.revokeSeat(seat, 'failed', error instanceof Error ? error.message : String(error))
-          broadcastState()
-        }
-      }
-      if (!isOver() && group.stage === 'starting') {
-        group.stage = 'active'
-        tempReviewers.wakeAll()
-        broadcastState()
-      }
-    } catch (error) {
-      if (!isOver()) {
-        const seats = tempReviewers.endGroup(group.id, 'stopped', error instanceof Error ? error.message : 'Temporary PR reviewers failed to start.')
-        await teardownTempReviewerSeats(seats)
-        broadcastState()
-      }
-    }
-  })()
-
-  return { ok: true, message: tempGroupStatusPayload(group, options.includeHostKey ? hostKey : undefined), hostKey }
-}
-
-async function startTempReviewersCommand(
-  tab: DesktopSessionTab,
-  sessionId: string | undefined,
-  request: Pick<MeetingRequest, 'pr' | 'head' | 'base' | 'text' | 'retryOf'>,
-): Promise<MeetingResponse> {
-  if (tab.remote || tab.sideChat || tab.tempReviewer || tab.reviewer) {
-    return { ok: false, message: 'Start temporary PR reviewers from a local foreground session.' }
-  }
-  const profile = desktopConfig.profiles.find((candidate) => candidate.id === tab.workspaceProfileId)
-  if (!profile || profile.wsl || profile.general) {
-    return { ok: false, message: 'Start temporary PR reviewers from a project workspace.' }
-  }
-  const host = managedTabs.get(tab.id)?.session
-  const folder = host?.sessionCwd ?? tab.worktree?.path ?? tab.launchWorktreePath ?? profile.path
-  const conversation = sessionId ?? tab.lastSessionId ?? null
-  const personTurn = !tab.cli ? meetingReader(tab.id).activePersonTurn ?? undefined : undefined
-  const hostCurrent = () => {
-    if (personTurn && meetingReader(tab.id).activePersonTurn !== personTurn) return false
-    const live = resolveMeetingHostTab(tab.id)
-    if (!host || managedTabs.get(tab.id)?.session !== host || host.status !== 'running' || !live.ok
-      || live.profile.id !== profile.id || live.checkoutFolder !== folder) return false
-    if (tab.cli) return !conversation || live.hostTab?.lastSessionId === conversation
-    const binding = host.bindingDiagnostic
-    return host.sessionBindingReady && binding.kind === 'bound' && binding.sessionId === conversation
-  }
-  let asked: ReturnType<typeof prReviewAndFixRequest> = null
-  let delivery: Parameters<typeof startTempReviewersFlow>[0]['delivery']
-  if (!tab.cli) {
-    const reader = meetingReader(tab.id)
-    const prompt = reader.activePersonPrompt
-    asked = prompt === null ? null : prReviewAndFixRequest(prompt)
-    if (!asked) {
-      const grant = deliveryGrants.get(tab.id)
-      const current = (): boolean => {
-        const journal = meetingJournalTurns.get(tab.id)
-        const session = managedTabs.get(tab.id)?.session
-        const cwd = session?.sessionCwd
-        return grant !== undefined && deliveryGrants.get(tab.id) === grant && session?.sessionBindingReady === true && cwd != null
-          && journal?.session === session && journal.sessionId === sessionId && !journal.stopping
-          && journal.promptsBefore !== undefined && reader.desktopPromptCount > journal.promptsBefore
-          && reader.activePersonPrompt === null
-          && deliveryGrantMatches({
-            grant, sessionId, profileId: tab.workspaceProfileId, checkout: resolve(cwd), retryOf: request.retryOf,
-            wake: meetingOutbox.inTurn(tab.id), agreedPost: grant.agreedPost ?? null, now: Date.now(),
-          })
-      }
-      if (!grant || !current()) {
-        return { ok: false, message: 'Start reviewers from the agreed delivery turn, or ask in a new message of your own, for example "review and fix PR 42".' }
-      }
-      // The delivery validates the canonical forge URL itself, including SSH origins on a custom SSH port.
-      delivery = { grant, current }
-    }
-  }
-  const res = await startTempReviewersFlow({
-    profile,
-    hostTabId: tab.id,
-    hostSessionId: conversation,
-    personTurn,
-    hostCurrent,
-    checkoutFolder: folder,
-    prInput: request.pr,
-    retryOf: request.retryOf,
-    headInput: request.head,
-    baseInput: request.base,
-    context: request.text,
-    includeHostKey: Boolean(tab.cli),
-    askedFromPrompt: asked,
-    ...(delivery ? { delivery } : {}),
-  })
-  if (res.ok && request.retryOf && delivery && deliveryGrants.get(tab.id) === delivery.grant) deliveryGrants.delete(tab.id)
-  return { ok: res.ok, message: res.message }
-}
-
-async function prepareNativeDelivery(
-  checkout: string,
-  profileId: string,
-  sessionId: string,
-  target: DeliveryTarget,
-): Promise<Omit<DeliveryGrant, 'meetingId' | 'expiresAt' | 'agreedPost'>> {
-  const runner = await meetingGitRunner()
-  if (!runner) throw new MeetingError('Git is unavailable for the delivery preflight.')
-  const git = async (args: string[]): Promise<string[]> => {
-    const result = await runner.run({ cwd: checkout, args, kind: 'read', disableHooks: true, timeoutMs: 30_000, maxStdoutBytes: 64_000 })
-    if (result.exitCode !== 0 || result.stdoutTruncated) throw new MeetingError('Could not verify the Git workspace, origin or delivery refs.')
-    return result.stdout.toString('utf8').trim().split(/\r?\n/).filter(Boolean)
-  }
-  const [[root], fetchUrls, pushUrls] = await Promise.all([
-    git(['rev-parse', '--show-toplevel']),
-    git(['remote', 'get-url', '--all', 'origin']),
-    git(['remote', 'get-url', '--push', '--all', 'origin']),
-  ])
-  const origin = fetchUrls[0]
-  const pushUrl = pushUrls[0]
-  // Git prints the root as it is spelled on disk; the session's folder may be spelled otherwise (case, on Windows).
-  const atRoot = !!root && (samePath(resolve(root), checkout) || await sameFolderOnDisk(root, checkout))
-  if (!atRoot || fetchUrls.length !== 1 || pushUrls.length !== 1 || !origin || !pushUrl) {
-    throw new MeetingError('Delivery requires the repository root and one fetch and push destination on origin.')
-  }
-  const endpoint = resolveTrustedForgeEndpoint({ origin, prNumber: 1, prUrl: null })
-  const pushEndpoint = resolveTrustedForgeEndpoint({ origin: pushUrl, prNumber: 1, prUrl: null })
-  if (!endpoint || !pushEndpoint || endpoint.httpOrigin !== pushEndpoint.httpOrigin
-    || endpoint.repoPath.toLowerCase() !== target.repository || pushEndpoint.repoPath.toLowerCase() !== target.repository) {
-    throw new MeetingError('Delivery requires the same agreed repository for fetch and push.')
-  }
-  const verified = await resolveVerifiedForgeKind({ endpoint, projectCwd: checkout, runner }).catch(() => null)
-  if (!verified || verified.forge === 'gitlab' || (verified.forge === 'gitea' && !await isVerifiedGitea(verified, checkout, runner).catch(() => false))) {
-    throw new MeetingError('Could not verify GitHub, Gitee or Gitea as the delivery provider.')
-  }
-  const baseRef = `refs/heads/${target.base}`
-  const headRef = `refs/heads/${target.head}`
-  const [remoteRefs, localTaskRefs] = await Promise.all([
-    git(['ls-remote', '--heads', 'origin', baseRef, headRef]),
-    git(['for-each-ref', '--format=%(refname)', headRef]),
-  ])
-  if (!remoteRefs.some(ref => ref.split('\t')[1] === baseRef)
-    || remoteRefs.some(ref => ref.split('\t')[1] === headRef) || localTaskRefs.includes(headRef)) {
-    throw new MeetingError('Delivery requires an existing remote target and a new task branch.')
-  }
-  return { sessionId, profileId, checkout, origin, target }
-}
-
-const checkoutRequired = { ok: false, message: 'Pass folder as the exact Git repository or linked worktree root inside this workspace.' } as const
-
-async function resolveMcpWorkspaceAndTab(desktopTag: string | null, folderInput?: string, purpose: 'meeting' | 'pr' = 'meeting'): Promise<
-  | { ok: true; profile: WorkspaceProfile; hostTab: DesktopSessionTab | null; checkoutFolder: string; nestedCheckout?: true }
-  | { ok: false; message: string }
-> {
-  const taggedTabId = desktopTag ? meetingTabTags.get(desktopTag) : undefined
-  const taggedTab = taggedTabId ? tabsState.tabs.find((t) => t.id === taggedTabId && !t.remote && !t.sideChat && !t.tempReviewer && !t.reviewer) ?? null : null
-  if (taggedTab) {
-    const profile = desktopConfig.profiles.find((p) => p.id === taggedTab.workspaceProfileId && !p.general)
-    if (!profile || profile.wsl) return { ok: false, message: 'This tab is not in a Git project workspace.' }
-    if (purpose === 'pr' && await nonGitWorkspace(profile.path)) {
-      const workspace = await localReviewFolder(profile.path)
-      const checkout = folderInput && await localReviewFolder(folderInput)
-      if (!workspace || !checkout || !await nestedPrCheckout(workspace, checkout)) return checkoutRequired
-      return { ok: true, profile, hostTab: taggedTab, checkoutFolder: checkout, nestedCheckout: true }
-    }
-    let checkoutFolder = managedTabs.get(taggedTab.id)?.session.sessionCwd ?? taggedTab.worktree?.path ?? taggedTab.launchWorktreePath ?? profile.path
-    if (folderInput && folderInput.trim()) {
-      if (!isAbsolute(folderInput) || folderInput.length > 4096 || !isLocalFilesystemPath(folderInput)) {
-        return { ok: false, message: 'Pass folder as a local absolute path.' }
-      }
-      const sameMain = await isSameFolder(folderInput, profile.path)
-      const linked = sameMain ? null : await resolveProjectWorktree(profile.path, folderInput).catch(() => null)
-      if (!sameMain && !linked) {
-        return { ok: false, message: `Folder ${folderInput} does not belong to this tab's workspace (${profile.path}).` }
-      }
-      checkoutFolder = linked?.root ?? profile.path
-    }
-    return { ok: true, profile, hostTab: taggedTab, checkoutFolder }
-  }
-
-  if (!folderInput || !folderInput.trim()) {
-    return { ok: false, message: 'Pass folder (absolute path to your workspace repository) when calling pr_reviewers_start.' }
-  }
-  if (!isAbsolute(folderInput) || folderInput.length > 4096 || !isLocalFilesystemPath(folderInput)) {
-    return { ok: false, message: 'Pass folder as a local absolute path.' }
-  }
-  let canonical: string
-  try {
-    canonical = await realPathNative(folderInput)
-  } catch {
-    return { ok: false, message: `${folderInput} does not exist.` }
-  }
-  if (!isLocalFilesystemPath(canonical)) return { ok: false, message: 'Pass folder as a local absolute path.' }
-  const resolveUntaggedAntigravityTab = async (profileId: string, targetCheckout: string): Promise<DesktopSessionTab | null> => {
-    const candidates = tabsState.tabs.filter((t) => (
-      t.workspaceProfileId === profileId
-      && t.cli === 'antigravity'
-      && !t.remote
-      && !t.sideChat
-      && !t.tempReviewer
-      && !t.reviewer
-      && tempReviewers.activeForHost(t.id) === null
-      && !meetingReviewers.list().some((g) => g.stage !== 'ended' && g.hostTabId === t.id)
-    ))
-    const matching: DesktopSessionTab[] = []
-    for (const tab of candidates) {
-      const folder = coWorkTabFolder(tab.id)
-      if (folder !== null && await isSameFolder(folder, targetCheckout)) matching.push(tab)
-    }
-    const activeAg = matching.find((t) => t.id === tabsState.activeTabId)
-    if (activeAg) return activeAg
-    return matching.length === 1 ? matching[0]! : null
-  }
-  for (const profile of desktopConfig.profiles) {
-    if (profile.general || profile.wsl) continue
-    if (await isSameFolder(canonical, profile.path)) {
-      if (purpose === 'pr' && await nonGitWorkspace(profile.path)) return checkoutRequired
-      return { ok: true, profile, hostTab: await resolveUntaggedAntigravityTab(profile.id, canonical), checkoutFolder: canonical }
-    }
-    const linked = await resolveProjectWorktree(profile.path, canonical).catch(() => null)
-    if (linked) {
-      return { ok: true, profile, hostTab: await resolveUntaggedAntigravityTab(profile.id, linked.root), checkoutFolder: linked.root }
-    }
-  }
-  // A containing workspace must never shadow an explicitly opened repository or its registered worktrees.
-  if (purpose === 'pr') {
-    let owner: { profile: WorkspaceProfile; workspace: string } | undefined
-    for (const profile of desktopConfig.profiles) {
-      if (profile.general || profile.wsl) continue
-      const workspace = await localReviewFolder(profile.path)
-      if (!workspace || !await containsCheckout(workspace, canonical)) continue
-      if (owner) return { ok: false, message: 'Several workspaces contain this checkout. Open the repository as a workspace to select it directly.' }
-      owner = { profile, workspace }
-    }
-    if (owner) {
-      const { profile, workspace } = owner
-      if (!await nonGitWorkspace(workspace) || !await nestedPrCheckout(workspace, canonical)) return checkoutRequired
-      return { ok: true, profile, hostTab: await resolveUntaggedAntigravityTab(profile.id, canonical), checkoutFolder: canonical, nestedCheckout: true }
-    }
-  }
-  return { ok: false, message: `Open ${canonical} as a workspace in Copilot CLI Desktop first, then call pr_reviewers_start.` }
-}
-
-function resolveMcpHostGroup(hostKey: string | null, desktopTag: string | null): TempReviewerGroup | null {
-  if (hostKey !== null) {
-    return tempReviewers.authorizeHostKey(hostKey)
-  }
-  const taggedTabId = desktopTag ? meetingTabTags.get(desktopTag) : undefined
-  if (taggedTabId) {
-    return tempReviewers.latestForHost(taggedTabId)
-  }
-  return null
-}
-
-async function startTempReviewersMcp(options: {
-  retryOf?: string
-  desktopTag: string | null
-  folder?: string
-  pr?: string
-  prUrl?: string
-  head?: string
-  base?: string
-  context?: string
-}): Promise<{ ok: boolean; message: string; hostKey?: string }> {
-  if (!app.isReady() || shuttingDown()) return { ok: false, message: 'Copilot CLI Desktop is still starting or shutting down; retry in a moment.' }
-  const host = boundReviewHost(options.desktopTag)
-  if (!host) return { ok: false, message: 'Start reviewers from a running Desktop project tab.' }
-  const resolved = await resolveMcpWorkspaceAndTab(options.desktopTag, options.folder, 'pr')
-  if (!resolved.ok) return resolved
-  if ((!resolved.nestedCheckout && !await isSameFolder(host.folder, resolved.checkoutFolder)) || !host.current()) {
-    return { ok: false, message: 'Use the checkout of the current Desktop tab.' }
-  }
-  return startTempReviewersFlow({
-    hostCurrent: host.current,
-    profile: resolved.profile,
-    hostTabId: resolved.hostTab?.id ?? null,
-    hostSessionId: resolved.hostTab?.lastSessionId ?? null,
-    checkoutFolder: resolved.checkoutFolder,
-    nestedCheckout: resolved.nestedCheckout === true,
-    prInput: options.pr,
-    prUrlInput: options.prUrl,
-    retryOf: options.retryOf,
-    headInput: options.head,
-    baseInput: options.base,
-    context: options.context,
-    includeHostKey: true,
-  })
 }
 
 // Hidden reviewers for a review meeting (docs/review-meeting-plan.md). The meeting is the hub's; this starts one hidden
 // session per configured reviewer CLI, each with a meeting seat the desktop made for it, holds round 1 until each has
 // joined or failed, and closes them when the meeting closes.
 
-/**
- * Hidden reviewer slots in use, for a pull request and for a meeting alike: every hidden reviewer tab that is open (a
- * failed or left seat keeps its tab for Peek until its run ends), plus every seat that is starting and has no tab yet.
- */
-function hiddenReviewerSlotsInUse(): number {
-  const pullSeats = tempReviewers.list().reduce((sum, group) => sum + (group.stage === 'ended' ? 0 : [...group.requiredSeats.values()].filter((seat) => seat.tabId === null && (seat.lifecycle === 'starting' || (linuxPulls.has(group) && seat.lifecycle === 'running'))).length), 0)
-  const meetingSeats = meetingReviewers.activeSeatCount(true)
-  return tempReviewerTabCount(tabsState) + pullSeats + meetingSeats + tieredReviews.slots() + (linuxReviews?.slots().length??0)
-}
 
-/** How long a started reviewer has to take its seat in the meeting before its seat counts as failed. */
-const DEFAULT_MEETING_SEAT_JOIN_MS = 4 * 60_000
-function meetingSeatJoinMs(): number {
-  const raw = Number(process.env.COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS)
-  return Number.isFinite(raw) && raw >= 1_000 && raw <= 60 * 60_000 ? raw : DEFAULT_MEETING_SEAT_JOIN_MS
-}
-/** One per launch of a seat, by its generation. */
-const meetingSeatJoinTimers = new Map<string, NodeJS.Timeout>()
-function clearMeetingSeatJoinTimer(seat: MeetingReviewerSeat): void {
-  const timer = meetingSeatJoinTimers.get(seat.generation)
-  if (timer) { clearTimeout(timer); meetingSeatJoinTimers.delete(seat.generation) }
-}
 
-/**
- * Round 1 opens once no planned seat is still coming up: each has joined, failed, left or been let go. With nobody in,
- * the meeting simply keeps waiting, as a meeting without hidden reviewers does, and the host is told why.
- */
-function settleMeetingReviewerGate(group: MeetingReviewerGroup): void {
-  if (group.stage !== 'starting' || !meetingReviewers.settled(group)) return
-  group.stage = 'active'
-  if (meetingReviewers.joinedCount(group) === 0) {
-    group.notice = group.linuxReview ? 'No Linux reviewer joined. Check the seat errors and Retry. Sign-off requires all configured reviewers.' : group.chat
-      ? 'No background session joined the chat. Retry a session or stop the chat.'
-      : `No hidden reviewer joined meeting ${group.meetingId}. Retry a seat here, or have an agent join with "join meeting ${group.meetingId}".`
-  }
-  meetingHub.release(group.meetingId)
-  broadcastState()
-}
 
-/**
- * A managed seat's meeting seat is gone by a road other than its session ending: its agent left, the person removed it
- * in the meeting strip, or the meeting took it out for its silence. The run says so, and the seat can be started again.
- * Its session may well be running still; the tab stays for the person to look at.
- */
-function onMeetingReviewerSeatGone(guestSeatId: string, why: string): void {
-  const found = meetingReviewers.seatByGuest(guestSeatId)
-  if (!found || found.group.stage === 'ended') return
-  const { group, seat } = found
-  if (!meetingReviewers.seatExited(seat, seat.generation, why)) return
-  void releaseMeetingReviewerSeat(seat, why, { keepTab: true }).then(() => {
-    settleMeetingReviewerGate(group)
-    broadcastState()
-  })
-}
-
-/** A managed seat's agent took its seat in the meeting. */
-function onMeetingReviewerJoined(guestSeatId: string): void {
-  const found = meetingReviewers.seatByGuest(guestSeatId)
-  if (!found || !meetingReviewers.seatJoined(guestSeatId)) return
-  clearMeetingSeatJoinTimer(found.seat)
-  settleMeetingReviewerGate(found.group)
-  broadcastState()
-}
-
-const meetingSeatLaunchesInFlight = new Map<string, { settled: Promise<void>; controller: AbortController }>()
-const meetingSeatAreaWork = new Map<string, Promise<unknown>>()
-const meetingSeatTabCloses = new Map<string, Promise<void>>()
-
-function meetingSeatAreaKey(seat: Pick<MeetingReviewerSeat, 'groupId' | 'id'>): string {
-  return `${seat.groupId}:${seat.id}`
-}
-
-function withMeetingSeatArea<T>(seat: Pick<MeetingReviewerSeat, 'groupId' | 'id'>, work: () => Promise<T>): Promise<T> {
-  const key = meetingSeatAreaKey(seat)
-  const previous = meetingSeatAreaWork.get(key) ?? Promise.resolve()
-  const next = previous.catch(() => {}).then(work)
-  const tail = next.catch(() => {})
-  meetingSeatAreaWork.set(key, tail)
-  void tail.then(() => { if (meetingSeatAreaWork.get(key) === tail) meetingSeatAreaWork.delete(key) })
-  return next
-}
-
-function abortMeetingSeatLaunch(seat: Pick<MeetingReviewerSeat, 'generation'>): Promise<void> | null {
-  const inFlight = meetingSeatLaunchesInFlight.get(seat.generation)
-  if (!inFlight) return null
-  inFlight.controller.abort()
-  return inFlight.settled
-}
-
-function closeMeetingReviewerSeatTabOnly(seat: MeetingReviewerSeat): Promise<void> {
-  const key = meetingSeatAreaKey(seat)
-  const tabId = seat.tabId
-  seat.tabId = null
-  const previous = meetingSeatTabCloses.get(key) ?? Promise.resolve()
-  const next = previous.catch(() => {}).then(async () => {
-    if (!tabId) return
-    const managed = managedTabs.get(tabId)
-    // A session that has not spawned yet has no process to kill, and closing its tab waits behind its start. Stopping it
-    // here aborts that start, so its CLI is not launched for a seat that is already over.
-    const stopping = managed?.session.stop().catch(() => {})
-    const pid = managed?.session.processId ?? tabsState.tabs.find((tab) => tab.id === tabId)?.processId ?? null
-    if (process.platform === 'win32') await stopping
-    else if (pid && pid > 1) await killProcessTree(pid).catch(() => {})
-    if (tabsState.tabs.some((tab) => tab.id === tabId)) await closeSessionTab(tabId).catch(() => {})
-  })
-  meetingSeatTabCloses.set(key, next)
-  void next.finally(() => {
-    if (meetingSeatTabCloses.get(key) === next) meetingSeatTabCloses.delete(key)
-  })
-  return next
-}
-
-/**
- * Take back what one launch of a seat holds: its meeting seat, its tab and its folder. Each part is taken once, so this
- * may be called again for the same launch (an exit, then the close of the meeting). Tab closure always runs outside the
- * per-seat area queue so `closeSessionTab` -> `releaseMeetingReviewerSeat` maintains a strict one-way lock order.
- */
-async function releaseMeetingReviewerSeat(
-  seat: MeetingReviewerSeat,
-  why: string,
-  options: { keepTab?: boolean; fromLaunchCatch?: boolean; fromCloseTab?: boolean } = {},
-): Promise<void> {
-  clearMeetingSeatJoinTimer(seat)
-  stopMeetingCopilotWatch(seat.generation)
-  const pendingLaunch = abortMeetingSeatLaunch(seat)
-  const linux = seat.stopLinux?.()
-  const guestSeatId = seat.guestSeatId
-  seat.guestSeatId = null
-  // A Copilot seat is in the meeting as its tab. It leaves here, before anything is awaited, whether its tab stays for
-  // the person to look at or is closed next: a round or a vote opened during that close must not count it.
-  if (!guestSeatId && seat.cli === 'copilot' && seat.tabId) forgetMeetingSession(seat.tabId)
-  if (guestSeatId) {
-    guestMailbox.close(guestSeatId, why)
-    // The hub counts a voter who leaves mid-vote as one who did not agree.
-    meetingHub.leave(guestSeatId)
-    void rm(guestSeatFolder(guestRoot(), guestSeatId), { recursive: true, force: true }).catch(() => {})
-  }
-  await linux
-  if (options.keepTab) return
-  if (!options.fromCloseTab) {
-    await closeMeetingReviewerSeatTabOnly(seat)
-    if (pendingLaunch && !options.fromLaunchCatch) {
-      await pendingLaunch
-      await closeMeetingReviewerSeatTabOnly(seat)
-    }
-  } else if (pendingLaunch && !options.fromLaunchCatch) {
-    await pendingLaunch
-  }
-  await withMeetingSeatArea(seat, async () => {
-    const area = seat.area
-    seat.area = null
-    if (!area) return
-    const store = reviewReservations()
-    const runner = await meetingGitRunner().catch(() => null)
-    const removal = await removeReviewerAreaDetailed(area, runner).catch((error): ReviewerAreaRemovalResult => ({ outcome: 'kept', reason: 'git-failed', detail: error instanceof Error ? error.message : String(error) }))
-    if (removal.outcome === 'removed') {
-      if (seat.launchId) await store?.release(seat.launchId).catch(() => {})
-    } else {
-      if (seat.launchId) await store?.keep(seat.launchId, removal.reason === 'detached' ? removal.detachedAt : undefined).catch(() => {})
-      seat.keptCheckoutPath = area.checkout
-    }
-  })
-}
-
-/**
- * Take every one of these seats out of the meeting now, in this turn of the event loop: their sessions are told to stop,
- * their meeting seats are closed and they leave the hub, all before anything is awaited. A run that is stopped while its first round is held releases that
- * round right after; without this the seats still waiting for their teardown would be sent the post the person just
- * stopped them from getting.
- */
-function revokeMeetingReviewerSeats(seats: readonly MeetingReviewerSeat[], why: string): void {
-  for (const seat of seats) {
-    clearMeetingSeatJoinTimer(seat)
-    stopMeetingCopilotWatch(seat.generation)
-    abortMeetingSeatLaunch(seat)
-    void seat.stopLinux?.()
-    // Every session is told to stop now, also one that has not spawned yet: the teardown below takes the seats one
-    // after another, and a CLI must not start for a seat that is waiting its turn to be torn down.
-    if (seat.tabId) void managedTabs.get(seat.tabId)?.session.stop().catch(() => {})
-    const guestSeatId = seat.guestSeatId
-    seat.guestSeatId = null
-    // A Copilot seat is in the meeting as its tab.
-    if (!guestSeatId && seat.cli === 'copilot' && seat.tabId) forgetMeetingSession(seat.tabId)
-    if (!guestSeatId) continue
-    guestMailbox.close(guestSeatId, why)
-    meetingHub.leave(guestSeatId)
-    void rm(guestSeatFolder(guestRoot(), guestSeatId), { recursive: true, force: true }).catch(() => {})
-  }
-}
-
-async function teardownMeetingReviewerSeats(seats: readonly MeetingReviewerSeat[], why: string): Promise<void> {
-  // One after another: each removes a worktree of the same repository.
-  for (const seat of seats) await releaseMeetingReviewerSeat(seat, why).catch((error) => writeAppLog(`Could not close a meeting reviewer seat: ${String(error)}`).catch(() => {}))
-  broadcastState()
-}
-
-/** Every run whose meeting is no longer open is over. Called on each change of the hub; ending a run twice does nothing. */
-function reapMeetingReviewers(): void {
-  for (const group of meetingReviewers.list()) {
-    if (group.stage === 'ended' || meetingHub.isOpen(group.meetingId)) continue
-    const seats = meetingReviewers.end(group.id, 'closed')
-    revokeMeetingReviewerSeats(seats, 'The meeting is closed.')
-    void teardownMeetingReviewerSeats(seats, 'The meeting is closed.')
-  }
-}
-
-/** The hidden Copilot seat that is in a meeting as this tab, if it is one. */
-function meetingCopilotSeatOf(tabId: string): { group: MeetingReviewerGroup; seat: MeetingReviewerSeat } | null {
-  const found = meetingReviewers.seatByTabId(tabId)
-  return found && found.group.stage !== 'ended' && found.seat.cli === 'copilot' && found.seat.lifecycle === 'joined' ? found : null
-}
-
-/** The meeting took a hidden Copilot seat out after two rounds without a reply (a turn that never ended, for one). */
-function onMeetingCopilotSeatSilent(tabId: string): void {
-  const found = meetingCopilotSeatOf(tabId)
-  if (!found) return
-  const { group, seat } = found
-  if (!meetingReviewers.seatExited(seat, seat.generation, `The meeting took it out after two rounds without a reply${meetingBlockReason(tabId) ? `: ${meetingBlockReason(tabId)}` : '.'} Look at its tab with Peek, then Retry or Dismiss.`)) return
-  void releaseMeetingReviewerSeat(seat, 'This reviewer did not reply for two rounds.', { keepTab: true }).then(() => {
-    settleMeetingReviewerGate(group)
-    broadcastState()
-  })
-}
-
-/**
- * A hidden Copilot seat's tab changed to another conversation (someone chose one in Peek). The seat is the conversation
- * the desktop started for it and no other: one still starting fails, and one in the meeting has left it.
- */
-function onMeetingCopilotSeatSwitched(tabId: string): void {
-  const found = meetingReviewers.seatByTabId(tabId)
-  if (!found || found.group.stage === 'ended' || found.seat.cli !== 'copilot') return
-  const { group, seat } = found
-  const changed = seat.lifecycle === 'starting'
-    ? meetingReviewers.failSeat(seat, seat.generation, 'Its tab changed to another conversation before it joined. Retry starts a new session, or Dismiss.')
-    : seat.lifecycle === 'joined' && meetingReviewers.seatExited(seat, seat.generation, 'Its tab changed to another conversation, so it left the meeting. Retry starts a new session, or Dismiss.')
-  if (!changed) return
-  meetingReaders.get(tabId)?.cancelExpectedDesktopPrompt()
-  void releaseMeetingReviewerSeat(seat, 'This reviewer\'s tab changed to another conversation.', { keepTab: true }).then(() => {
-    settleMeetingReviewerGate(group)
-    broadcastState()
-  })
-}
-
-/** A hidden reviewer's process ended. Its seat leaves the meeting; its tab stays for the person to look at until the run ends. */
-function onMeetingReviewerExit(tabId: string, status: 'completed' | 'crashed'): void {
-  const found = meetingReviewers.seatByTabId(tabId)
-  if (!found || found.group.stage === 'ended') return
-  const { group, seat } = found
-  const wasJoined = seat.lifecycle === 'joined'
-  if (!meetingReviewers.seatExited(seat, seat.generation, wasJoined
-    ? `Its session ${status === 'crashed' ? 'crashed' : 'ended'} before the meeting closed.`
-    : `Its session ${status === 'crashed' ? 'crashed' : 'ended'} before it joined the meeting.`)) return
-  void releaseMeetingReviewerSeat(seat, 'This reviewer\'s session ended.', { keepTab: true }).then(() => {
-    settleMeetingReviewerGate(group)
-    broadcastState()
-  })
-}
-
-/** The commit a meeting's reviewers are pinned to: the project's HEAD, or null where there is none to check out. */
-async function meetingReviewCommit(folder: string): Promise<{ project: string; commit: string | null }> {
-  const runner = await meetingGitRunner().catch(() => null)
-  if (!runner) return { project: resolve(folder), commit: null }
-  const read = async (args: string[]): Promise<string | null> => {
-    const result = await runner.run({ cwd: folder, args, kind: 'read', disableHooks: true, timeoutMs: 30_000, maxStdoutBytes: 64_000 }).catch(() => null)
-    const text = result && result.exitCode === 0 ? result.stdout.toString('utf8').trim() : ''
-    return text || null
-  }
-  const top = await read(['rev-parse', '--show-toplevel'])
-  if (!top) return { project: resolve(folder), commit: null }
-  const head = await read(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'])
-  return { project: resolve(top), commit: head && /^[a-f0-9]{40,64}$/.test(head) ? head : null }
-}
-
-/** A Copilot host's own tab: its workspace and the folder its session works in. */
-function resolveMeetingHostTab(tabId: string): { ok: true; profile: WorkspaceProfile; hostTab: DesktopSessionTab | null; checkoutFolder: string } | { ok: false; message: string } {
-  const tab = tabsState.tabs.find((candidate) => candidate.id === tabId && !candidate.wslDistro && !candidate.remote && !candidate.sideChat && !candidate.tempReviewer && !candidate.reviewer)
-  const profile = tab ? desktopConfig.profiles.find((candidate) => candidate.id === tab.workspaceProfileId && !candidate.general) : undefined
-  if (!tab || !profile || profile.wsl) return { ok: false, message: 'This tab is not in a project workspace.' }
-  return { ok: true, profile, hostTab: tab, checkoutFolder: managedTabs.get(tab.id)?.session.sessionCwd ?? tab.worktree?.path ?? tab.launchWorktreePath ?? profile.path }
-}
-
-async function meetingPreflight(profile: WorkspaceProfile, local: boolean): Promise<string | null> {
-  try {
-    const { reviewers } = await meetingRoster(profile)
-    return meetingCapacityError(reviewers.length, 0)
-      ?? (local && localReviewNeedsTools(reviewers) && !guestMcp.url() ? 'Desktop meeting tools are unavailable.' : null)
-  } catch (error) { return error instanceof Error ? error.message : 'Could not resolve reviewers.' }
-}
-
-// Only a tagged Desktop tab or an OS-identified Antigravity process can speak for a host.
-// A folder supplied by a local MCP client cannot identify that process.
-function boundReviewHost(tag: string | null) {
-  const id = tag && meetingTabTags.get(tag)
-  if (!id) return null
-  const resolved = resolveMeetingHostTab(id)
-  const session = managedTabs.get(id)?.session
-  if (!resolved.ok || !session || session.status !== 'running') return null
-  const { profile, checkoutFolder: folder } = resolved
-  const conversation = resolved.hostTab?.lastSessionId
-  const current = () => {
-    const live = resolveMeetingHostTab(id)
-    return !!tag && meetingTabTags.get(tag) === id && managedTabs.get(id)?.session === session && session.status === 'running'
-      && live.ok && live.profile.id === profile.id && live.checkoutFolder === folder
-      && (!conversation || live.hostTab?.lastSessionId === conversation)
-  }
-  return { id, profile, folder, current }
-}
-
-async function prepareMcpReview(tag: string | null, folder: string | null, local: boolean) {
-  const host = boundReviewHost(tag)
-  if (!tag || !host) return 'Start reviewers from a running Desktop project tab.'
-  if (folder && !await isSameFolder(host.folder, folder)) return 'Use the checkout of the current Desktop tab.'
-  const settings = reviewSettings(host.profile)
-  const problem = await meetingPreflight(host.profile, local)
-  if (problem) return problem
-  const current = (seat: GuestSeat) => {
-    if (!host.current()) return false
-    if (!seat.meetingId) {
-      const profile = desktopConfig.profiles.find(p => p.id === host.profile.id)
-      return !!profile && reviewSettings(profile) === settings
-    }
-    const group = meetingReviewers.forMeeting(seat.meetingId)
-    return group?.hostTabId === host.id && group.stage !== 'ended' && group.seats.size > 0
-  }
-  return host.current() ? { tag, current } : 'The review host changed.'
-}
-
-/** One reservation per meeting and tab. Terminal results stay on the strip until retry or meeting close. */
-const wslInvitations = new Map<string, Map<string, WslInvitation>>()
-const invitationReadiness = new WeakMap<WslPromptRelay, boolean>()
-
-function invitationLabel(value: string): string {
-  return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').trim()
-}
-
-function automaticWslLaunch(tab: DesktopSessionTab, session: PtySession): boolean {
-  return !!tab.issueDelivery || scheduledTabs.has(session) || reviewRuns.get(tab.id)?.session === session
-    || [...pendingAutomaticLaunches].some(run => run.tabId === tab.id)
-}
-
-/** Identity and exclusivity remain required after Enter, when the prompt should no longer be idle. */
-function wslInvitationContext(tab: DesktopSessionTab, own?: WslInvitation) {
-  const session = managedTabs.get(tab.id)?.session
-  const endpoint = session && wslMeetings.get(session)
-  const profile = session && linuxTabProfile(tab, session)
-  const relay = promptRelay(tab)
-  const recipient = desktopRecipient(tab)
-  const loop = keepGoingLoops.get(tab.id)
-  if (!session || !profile?.wsl || profile.general || !canCopyWslSkills(tab)
-    || !endpoint?.available || !relay?.connected || !recipient || !guestsReady || shuttingDown()
-    || (own ? endpoint.invitation !== own : relay.meeting || endpoint.meetingActive)
-    || meetingHub.meetingOf(tab.id) || meetingHub.meetingOf('chat:' + tab.id) || tempReviewers.activeForHost(tab.id)
-    || guestMailbox.views().some(guest => guest.desktopTag && meetingTabTags.get(guest.desktopTag) === tab.id)
-    || loop?.active || loop?.inFlight || hasActiveReservedTurn(tab.id) || automaticWslLaunch(tab, session)
-    || workflowError || deliveryError || !deliveryJournal || workflowsPaused(tab.workspaceProfileId)) return
-  try {
-    if (workflowStore?.active(tab.lastSessionId!)?.origin === 'automation') return
-  } catch { taskStoreUnavailable(); return }
-  const target = promptHash(JSON.stringify([wslLaunchIds.get(session), recipient, tab.lastSessionId,
-    wslKey(profile.wsl), tab.cliVersion, tab.sessionPermissionPreset]))
-  const label = [sessionCliLabel('copilot'), profile.wsl.name, relay.target.root, tab.title, tab.lastSessionId!]
-    .map(invitationLabel).join(' · ')
-  return { session, endpoint, relay, profile, recipient, target, label }
-}
-
-function wslInviteTarget(tab: DesktopSessionTab, own?: WslInvitation) {
-  if (!tab.wslDistro || tab.cli || tab.status !== 'running' || !meetingHub.hasOpenMeeting()) return
-  const context = wslInvitationContext(tab, own)
-  if (!context || context.relay.status?.userMessages === undefined
-    || desktopSendVersionRefusal(tab.cliVersion, context.relay.status.version)
-    || !desktopSendBound(tab.id, context.recipient) || !desktopSendQuiet(tab.id, context.recipient)) return
-  return context
-}
-
-function invitationHost(event: IpcMainInvokeEvent, meeting: MeetingView, phase: 'confirm' | 'send' = 'confirm'): boolean {
-  if (event.sender.isDestroyed()) return false
-  const tag = guestMailbox.seat(meeting.hostTabId)?.desktopTag
-  if ((tag ? meetingTabTags.get(tag) : undefined) !== meeting.hostDesktopTabId) return false
-  if (meeting.hostGuest && !meeting.hostDesktopTabId) return event.sender === mainWindow?.webContents
-  const host = meeting.hostDesktopTabId ?? meeting.hostTabId
-  return phase === 'confirm' ? canControlSessionChat(event, host) : ownsSessionTerminal(event, host)
-}
-
-async function inviteWslSession(event: IpcMainInvokeEvent, meetingId: string, tabId: unknown, role: unknown, target: unknown): Promise<void> {
-  const meeting = meetingViews().find(m => m.id === meetingId)
-  if (!meeting?.canInviteWsl || !invitationHost(event, meeting)) throw new Error('Only the host can invite a session to an open meeting with room.')
-  const tab = tabsState.tabs.find(t => t.id === tabId)
-  const candidate = tab && wslInviteTarget(tab)
-  if (!tab || !candidate || candidate.target !== target) throw new Error('This Linux conversation changed or is busy. Check Add session again.')
-  if (role != null && (typeof role !== 'string' || role.length > 200)) throw new Error('Invalid role')
-  const selected = role ? cleanRole(invitationLabel(role)) || null : null
-  const { session, relay, recipient, endpoint, profile, label } = candidate
-  const invitations = wslInvitations.get(meetingId) ?? new Map<string, WslInvitation>()
-  const liveTab = () => tabsState.tabs.find(t => t.id === tab.id)
-  const invitation: WslInvitation = new WslInvitation(meetingId, { tabId: tab.id, target, label, role: selected, state: 'confirming' }, () => {
-    const current = liveTab()
-    return !!current && wslInvitationContext(current, invitation)?.target === target
-      && invitations.get(tab.id) === invitation && meetingHub.isOpen(meetingId) && !localReviewMeeting(meetingId)
-      && meetingReviewerPlacesUsed(meetingId) <= MAX_MEETING_PARTICIPANTS
-  }, scheduleActivityBroadcast)
-  // Reserve both the launch and a reviewer place before yielding for the person's decision.
-  invitations.set(tab.id, invitation)
-  wslInvitations.set(meetingId, invitations)
-  endpoint.invitation = invitation
-  scheduleActivityBroadcast()
-  // A confirmed invitation can finish while the person switches tabs to approve the shell command.
-  const sending = () => invitation.current() && invitationHost(event, meeting, 'send')
-  const ready = () => sending() && wslInviteTarget(liveTab()!, invitation)?.target === target
-  try {
-    const scope = meeting.coWork ? 'a co-work attendee who can work in that workspace' : 'a reviewer'
-    const answer = await wslQuestion(wslAsked(profile, tab.wslWorktree?.path), 'Send a meeting invitation to this WSL session?',
-      'Host: ' + invitationLabel(meeting.hostTitle) + ' · ' + meetingId + '\nTopic: ' + invitationLabel(meeting.topic)
-      + '\nSession: ' + label + '\nRole: ' + (selected ?? 'No specific role')
-      + '\n\nDesktop will submit a prompt asking this conversation to join as ' + scope
-      + '. It will receive meeting messages. Sharing uncommitted changes still requires separate approval.',
-      () => invitation.current() && invitationHost(event, meeting), ['Decline', 'Send invitation'])
-    if (answer !== 1) return invitation.fail(answer === 0 ? 'declined' : 'cancelled')
-    invitation.sending()
-    const deadline = Date.now() + 4000
-    while (relay.busy && Date.now() < deadline && sending()) await new Promise(resolve => setTimeout(resolve, 50))
-    if (!sending() || relay.busy) return invitation.fail('failed')
-    const status = await relay.probe({ nonce: promptFirstLine(invitation.prompt), fresh: true })
-    if (!status?.idle || status.recorded || status.takeover || !ready()) return invitation.fail('failed')
-    const result = pasteWslPrompt(tab.id, session, relay, status.offset, invitation.prompt, {
-      beforePaste: ready,
-      // After Enter, both polling and accept verify the exact active user message in Linux.
-      // A local history-recall guess can also be Up in the approval menu.
-      beforeEnter: () => sending() && desktopSendBound(tab.id, recipient) && relay.status?.userMessages !== undefined
-        && !desktopSendVersionRefusal(tab.cliVersion, relay.status.version),
-      invitation: { recipient, submitted: () => invitation.submitted(status.offset) },
-      aborted: () => invitation.fail('failed'),
-    })
-    if (result.result !== 'sent') invitation.fail('failed')
-  } catch (error) {
-    invitation.fail('failed')
-    throw error
-  }
-}
-
-/** Includes places reserved for hidden reviewers before their invitations exist. */
-function meetingReviewerPlacesUsed(meetingId: string, view = meetingHub.views().find(meeting => meeting.id === meetingId)): number {
-  // The hub can publish a participant synchronously, just before the mailbox marks its seat joined.
-  const places = new Set(view?.participants.map(party => party.tabId))
-  for (const seat of guestMailbox.seatsOf(meetingId)) if (!seat.joined) places.add(seat.id)
-  const group = meetingReviewers.forMeeting(meetingId)
-  const pending = group ? [...group.seats.values()].filter((seat) => seat.lifecycle === 'starting' && !seat.guestSeatId).length : 0
-  const linux = [...(wslInvitations.get(meetingId)?.values() ?? [])].filter(invitation => invitation.pending).length
-  return places.size + pending + linux
-}
-
-/**
- * Hold the first round before resolving the reviewer entries so nobody sees it alone while Desktop starts the group.
- * The host gets the result while reviewers launch.
- */
-async function startMeetingReviewers(options: { meetingId: string; desktopTag: string | null; folder: string | null; hostTabId?: string
-  /** A Copilot tab's verified local review: the checkout the person approved, and a failure worded as a coverage gap. */
-  checkout?: string; localReview?: boolean
-  wsl?: { profile: WorkspaceProfile; hostTab: DesktopSessionTab; pin: WslReviewPin; approval: WslReviewerApproval }
-}): Promise<string> {
-  const { meetingId } = options
-  const chat = meetingHub.isChat(meetingId)
-  if (meetingHub.isCoWork(meetingId)) return 'Invite co-work attendees manually.'
-  if (!meetingHub.hold(meetingId)) return 'Hidden reviewers were not started: the meeting already has reviewers.'
-  const refuse = (reason: string): string => {
-    if (chat) {
-      meetingHub.closeChat(meetingId, reason)
-      return reason
-    }
-    meetingHub.release(meetingId)
-    if (options.wsl?.pin.local) operationNotice('Private Linux review could not start: ' + reason)
-    if (options.wsl?.pin.local || options.localReview) return `Local review coverage gap: ${reason} End this meeting without sign-off.`
-    return `Hidden reviewers were not started: ${reason} Add reviewers by telling an agent "join meeting ${meetingId}".`
-  }
-  const resolved = options.wsl ? { ok: true as const, profile: options.wsl.profile, hostTab: options.wsl.hostTab, checkoutFolder: options.wsl.pin.project }
-    : options.hostTabId !== undefined
-    ? resolveMeetingHostTab(options.hostTabId)
-    : await resolveMcpWorkspaceAndTab(options.desktopTag, options.folder ?? undefined).catch((error) => ({ ok: false as const, message: String(error) }))
-  if (!resolved.ok) return refuse(`${resolved.message.replace(/ when calling pr_reviewers_start\.?$/, '.').replace(/, then call pr_reviewers_start\.?$/, '.')}`)
-  if (!meetingHub.isOpen(meetingId)) { meetingHub.release(meetingId); return 'The meeting closed before its reviewers could start.' }
-  const { profile } = resolved
-  let roster: MeetingRoster
-  try {
-    roster = options.wsl?.approval.roster ?? await meetingRoster(profile)
-  } catch (error) {
-    return refuse(error instanceof Error ? error.message : String(error))
-  }
-  const { reviewers, allowAll } = roster
-  if (!meetingHub.isOpen(meetingId)) { meetingHub.release(meetingId); return 'The meeting closed before its reviewers could start.' }
-  const limit = meetingCapacityError(reviewers.length, meetingReviewerPlacesUsed(meetingId))
-  if (limit) return refuse(limit)
-  let group: MeetingReviewerGroup
-  try {
-    group = meetingReviewers.create({ meetingId, hostTabId: resolved.hostTab?.id ?? null, profileId: profile.id, projectPath: options.checkout ?? resolved.checkoutFolder, reviewers, allowAll, chat })
-  } catch (error) {
-    if (error instanceof MeetingReviewerError) return refuse(error.message)
-    meetingHub.release(meetingId)
-    throw error
-  }
-  broadcastState()
-  void runMeetingReviewers(group, profile, options.wsl?.pin).catch((error) => {
-    const reason = error instanceof Error ? error.message : String(error)
-    if (chat) { meetingHub.closeChat(meetingId, `Background sessions could not start. ${reason}`); return }
-    const seats = meetingReviewers.end(group.id, 'stopped', `Hidden reviewers could not be started: ${reason}`)
-    revokeMeetingReviewerSeats(seats, 'This reviewer was not started.')
-    meetingHub.release(meetingId)
-    void teardownMeetingReviewerSeats(seats, 'This reviewer was not started.')
-  })
-  return `Hidden reviewer sessions for meeting ${meetingId}: ${reviewers.map((reviewer) => reviewer.label).join(', ')}. Round 1 opens when each has joined or failed, so your first replies take a few minutes; ${options.hostTabId !== undefined ? 'the helper\'s status command' : 'meeting_status'} shows the seats.`
-}
-
-async function runMeetingReviewers(group: MeetingReviewerGroup, profile: WorkspaceProfile, wslPin?: WslReviewPin): Promise<void> {
-  const over = (): boolean => shuttingDown() || group.stage === 'ended' || !meetingHub.isOpen(group.meetingId)
-  const pinned = wslPin ?? await meetingReviewCommit(group.projectPath)
-  if (over()) return
-  group.projectPath = pinned.project
-  group.commit = pinned.commit
-  if (wslPin?.meeting) group.linuxMeeting = wslPin.meeting
-  if (wslPin?.local) group.linuxReview = wslPin.local
-  if (wslPin?.review) group.wslReviewCurrent = wslPin.review.current
-  group.stage = 'starting'
-  broadcastState()
-  for (const seat of [...group.seats.values()]) {
-    if (over()) return
-    if (group.seats.get(seat.id) !== seat || seat.lifecycle !== 'starting') continue
-    const generation = seat.generation
-    try {
-      await launchMeetingReviewerSeat(group, seat, profile)
-    } catch (error) {
-      if (meetingReviewers.failSeat(seat, generation, error instanceof Error ? error.message : String(error))) {
-        await releaseMeetingReviewerSeat(seat, 'This reviewer could not be started.')
-      }
-    }
-    broadcastState()
-  }
-  settleMeetingReviewerGate(group)
-}
-
-async function launchMeetingReviewerSeat(group: MeetingReviewerGroup, seat: MeetingReviewerSeat, profile: WorkspaceProfile): Promise<void> {
-  const controller = new AbortController()
-  const generation = seat.generation
-  const run = launchMeetingReviewerSeatNow(group, seat, profile, controller.signal)
-  const entry = { settled: run.then(() => {}, () => {}), controller }
-  meetingSeatLaunchesInFlight.set(generation, entry)
-  try {
-    await run
-  } finally {
-    if (meetingSeatLaunchesInFlight.get(generation) === entry) meetingSeatLaunchesInFlight.delete(generation)
-  }
-}
-
-async function launchLinuxReviewer(group: MeetingReviewerGroup, seat: MeetingReviewerSeat, profile: WorkspaceProfile,
-  review: LinuxReview | LinuxMeeting, cancelled: () => boolean) {
-  const local = 'code' in review ? undefined : review.attached(guestMailbox)
-  const validate = () => 'code' in review ? review.validate() : review.validate(local!)
-  const hostHead = await validate()
-  if (!profile.wsl || cancelled()) throw new Error('The WSL review was cancelled.')
-  const controller = new AbortController()
-  const { signal } = controller
-  const generation = seat.generation
-  const current = () => !signal.aborted && group.stage !== 'ended' && group.seats.get(seat.id) === seat
-    && seat.generation === generation && meetingHub.isOpen(group.meetingId)
-  const failed = (error: unknown) => {
-    if (!current()) return
-    const reason = error instanceof Error ? error.message : 'Linux reviewer disconnected. Retry the seat.'
-    if (!meetingReviewers.seatExited(seat, generation, reason)) return
-    void releaseMeetingReviewerSeat(seat, reason).then(() => { settleMeetingReviewerGate(group); broadcastState() })
-  }
-  // Before open resolves, its rejection owns the startup diagnostic. The connection
-  // may have failed before any request was sent to Linux.
-  let sent = false, opened = false
-  const client = wsl.reviewer({ ...profile.wsl, root: group.projectPath }, () => {
-    if (opened) failed(new Error('Linux reviewer disconnected. Retry the seat.'))
-  })
-  let checkout = '/tmp/copilot-local-review-*'
-  const close = async () => {
-    controller.abort()
-    try { if (sent) await client.call({ op: 'reviewer-close' }) }
-    catch {
-      const message = 'Could not confirm Linux reviewer cleanup in ' + profile.wsl!.name + '. Inspect ' + checkout + '.'
-      group.notice = message
-      operationNotice(message)
-      void writeAppLog(message).catch(() => {})
-    } finally { client.close() }
-  }
-  let stopping: Promise<void> | undefined
-  seat.stopLinux = () => stopping ??= close()
-  const { model, reasoningEffort } = seat.cli === 'copilot' ? seat.launch : seat.config
-  const reviewer = { id: seat.id, cli: seat.cli, ...(model ? { model } : {}), ...(reasoningEffort ? { reasoningEffort } : {}) }
-  const path = await client.call('code' in review ? { op: 'reviewer-open', code: review.code, reviewer, ...(hostHead ? { hostHead } : {}) }
-    : { op: 'reviewer-open', pin: review.pin, local: local!, reviewer }, () => {
-    if (cancelled() || signal.aborted) throw new Error('Linux reviewer startup cancelled.')
-    sent = true
-  })
-  opened = true
-  if (typeof path !== 'string' || !/^\/tmp\/copilot-local-review-[a-zA-Z0-9]{6}$/.test(path)) throw new Error('Invalid Linux reviewer checkout.')
-  checkout = path
-  await validate()
-  if (client.closed || cancelled() || (!('code' in review) && review.attached(guestMailbox).snapshot !== local!.snapshot)) throw new Error('Review changed during launch. Retry this seat.')
-  const { seat: guest } = guestMailbox.invite(group.meetingId, seat.label, null, { managed: true, granted: !group.chat, wsl: true })
-  seat.guestSeatId = guest.id
-  seat.guestName = guest.name
-  const error = guestDeps.join(guest)
-  if (error) throw new Error(error)
-  guestMailbox.joined(guest)
-  void driveLinuxReviewer(guestMailbox, guestDeps, guest, review, signal, current,
-    turn => client.call({ op: 'reviewer-turn', turn })).catch(failed)
-}
-
-async function launchMeetingReviewerSeatNow(
+export async function launchMeetingReviewerSeatNow(
   group: MeetingReviewerGroup,
   seat: MeetingReviewerSeat,
   profile: WorkspaceProfile,
@@ -13349,48 +10597,6 @@ async function launchMeetingReviewerSeatNow(
   }
 }
 
-/** How long a meeting message may wait to be typed into a hidden Copilot reviewer before its seat counts as lost. */
-const DEFAULT_MEETING_SEAT_DELIVERY_MS = 3 * 60_000
-function meetingSeatDeliveryMs(): number {
-  const raw = Number(process.env.COPILOT_DESKTOP_MEETING_SEAT_DELIVERY_MS)
-  return Number.isFinite(raw) && raw >= 1_000 && raw <= 60 * 60_000 ? raw : DEFAULT_MEETING_SEAT_DELIVERY_MS
-}
-/** One per joined Copilot seat, by its generation. */
-const meetingCopilotWatches = new Map<string, NodeJS.Timeout>()
-function stopMeetingCopilotWatch(generation: string): void {
-  const timer = meetingCopilotWatches.get(generation)
-  if (timer) { clearInterval(timer); meetingCopilotWatches.delete(generation) }
-}
-
-/**
- * A hidden Copilot reviewer gets its messages typed into its prompt, and nobody is looking at that tab. A message that
- * has not reached it for this long would hold its round: one that cannot be typed (a dialog, an approval, a session
- * that changed) holds it to its timeout, and one that was typed and never recorded holds it until the person settles
- * the handoff. So the seat leaves the meeting with the reason, for every delivery and not only the first. The tab stays
- * for Peek. This asks what the hub asks before it counts a reviewer as not asked.
- */
-function watchMeetingCopilotDeliveries(group: MeetingReviewerGroup, seat: MeetingReviewerSeat, tabId: string): void {
-  const generation = seat.generation
-  const limit = meetingSeatDeliveryMs()
-  let since: number | null = null
-  stopMeetingCopilotWatch(generation)
-  const timer = setInterval(() => {
-    if (seat.generation !== generation || seat.lifecycle !== 'joined' || seat.tabId !== tabId || group.stage === 'ended') { stopMeetingCopilotWatch(generation); return }
-    const why = meetingSeatStallReason({
-      waiting: meetingOutbox.undelivered(tabId, group.meetingId),
-      lost: lostMeetingDeliveries().some((item) => item.tabId === tabId && item.meetingId === group.meetingId),
-      blockReason: meetingBlockReason(tabId),
-    })
-    if (why === null) { since = null; return }
-    since ??= Date.now()
-    if (Date.now() - since < limit) return
-    stopMeetingCopilotWatch(generation)
-    if (!meetingReviewers.seatExited(seat, generation, `A meeting message did not reach it for ${Math.max(1, Math.round(limit / 60_000))} minute(s): ${why} Look at its tab with Peek, then Retry or Dismiss.`)) return
-    void releaseMeetingReviewerSeat(seat, 'A meeting message could not reach this reviewer.', { keepTab: true }).then(() => broadcastState())
-  }, Math.min(5_000, Math.max(250, Math.floor(limit / 4))))
-  timer.unref?.()
-  meetingCopilotWatches.set(generation, timer)
-}
 
 /**
  * A hidden Copilot reviewer: an interactive session (a one-shot one could take no second message) in the seat's checkout.
@@ -13482,638 +10688,7 @@ async function launchMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Extra
   }).finally(() => session.stopWatchingMeetingTrust())
 }
 
-class MeetingTrustDeclined extends Error {}
-
-/** The PTY checks the exact cwd, active choice and unchanged screen before sending input. */
-async function trustReviewerFolderOnce(session: PtySession, current: () => boolean): Promise<void> {
-  if (!current()) return
-  const prompt = await session.settledMeetingFolderTrust()
-  if (!current() || !prompt) return
-  if (prompt !== 'once' || !session.acceptMeetingFolderOnce()) {
-    throw new MeetingTrustDeclined('Could not verify one-time Copilot trust for the reviewer checkout.')
-  }
-}
-
-/** The first prompt, then the join, each as soon as the session can take it and both within the seat's join bound. */
-async function joinMeetingCopilotSeat(group: MeetingReviewerGroup, seat: MeetingReviewerSeat, tabId: string, session: PtySession, area: ReviewerArea, launchSessionId: string | null, cancelled: () => boolean): Promise<void> {
-  const generation = seat.generation
-  const joinMs = meetingSeatJoinMs()
-  let deadline = Date.now() + joinMs
-  const minutes = Math.max(1, Math.round(joinMs / 60_000))
-  // The conversation the first prompt went to, and how many desktop prompts its reader had recorded before it.
-  let primed: { sessionId: string; promptsBefore: number } | null = null
-  // A removed seat already has a cleanup owner. Revocation alone leaves the gate waiting
-  // for this join, so the launch failure handler must release its tab and settle the seat.
-  const stopped = () => {
-    if (!cancelled()) return false
-    if (group.stage !== 'ended' && group.seats.get(seat.id) === seat && seat.generation === generation
-      && seat.lifecycle === 'starting' && group.wslReviewCurrent?.() === false) {
-      throw new MeetingTrustDeclined('The WSL host disconnected while Copilot was joining.')
-    }
-    return true
-  }
-  for (;;) {
-    if (stopped()) return
-    const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
-    if (!tab || managedTabs.get(tabId)?.session !== session || tab.status === 'crashed' || tab.status === 'completed') return
-    const reader = meetingReader(tabId)
-    if (!primed) {
-      // The conversation this launch was started with, when the CLI takes an id for it: no other one is primed. (A
-      // change the tab has published already failed the seat; this is the one it has not published yet.)
-      if (launchSessionId !== null && ((tab.lastSessionId !== null && tab.lastSessionId !== launchSessionId) || (session.lastSessionId !== null && session.lastSessionId !== launchSessionId))) {
-        throw new Error('Its tab changed to another conversation before it joined. Retry starts a new session, or Dismiss.')
-      }
-      if (session.meetingFolderTrust) {
-        const current = () => !cancelled() && seat.tabId === tabId && managedTabs.get(tabId)?.session === session && session.acceptsInput
-          && (launchSessionId === null || session.lastSessionId === launchSessionId)
-        await trustReviewerFolderOnce(session, current)
-        continue
-      }
-      if (tab.lastSessionId && sameSessionRecipient(tabId, session, tab.lastSessionId) && meetingPromptSettled(tabId)) {
-        const text = meetingCopilotPrimer({ meetingId: group.meetingId, checkout: area.checkout, commit: group.commit, chat: group.chat === true })
-        const promptsBefore = reader.desktopPromptCount
-        const sessionId = tab.lastSessionId
-        // The ids the tab and the terminal hold are cached: a conversation chosen in the CLI a moment ago may not have
-        // reached them. So the recipient is read afresh, as the meeting's own deliveries do, and that reading stops
-        // holding with any input, output or binding change before the paste.
-        const verified = await session.prepareMeetingDelivery(sessionId)
-        if (stopped()) return
-        const sameRecipient = (): boolean => managedTabs.get(tabId)?.session === session && tabsState.tabs.find((candidate) => candidate.id === tabId)?.lastSessionId === sessionId
-        // The desktop's own turn: a prompt the person did not type authorizes nothing (starting a meeting, for one).
-        reader.expectDesktopPrompt(text)
-        const sent = sendSessionTask(tabId, text, false, {
-          beforePaste: () => sameRecipient() && verified(),
-          beforeEnter: () => sameRecipient() && session.sessionBindingReady && session.lastSessionId === sessionId && !cancelled(),
-          aborted: () => { reader.cancelExpectedDesktopPrompt(); primed = null },
-        })
-        if (sent.result === 'sent') primed = { sessionId, promptsBefore }
-        else reader.cancelExpectedDesktopPrompt()
-      }
-    } else if (tab.lastSessionId !== primed.sessionId) {
-      // Someone chose another conversation in this tab (Peek): the meeting's messages would go to that one.
-      reader.cancelExpectedDesktopPrompt()
-      throw new Error('Its tab changed to another conversation before it joined. Retry starts a new session, or Dismiss.')
-    } else if (reader.desktopPromptCount > primed.promptsBefore && meetingBlockReason(tabId) === null) {
-      // That session recorded the first prompt as the desktop's, and would take a message now.
-      break
-    }
-    if (Date.now() >= deadline) {
-      if (primed) reader.cancelExpectedDesktopPrompt()
-      throw new Error(primed
-        ? `It was not ready for meeting messages within ${minutes} minute(s): ${meetingBlockReason(tabId) ?? (reader.desktopPromptCount > primed.promptsBefore ? 'unknown' : 'Its session did not record its first prompt.')} Look at its tab with Peek, then Retry or Dismiss.`
-        : `Its session did not reach a prompt within ${minutes} minute(s). Look at its tab with Peek, then Retry or Dismiss.`)
-    }
-    await new Promise((resolveWait) => setTimeout(resolveWait, 250))
-  }
-  try {
-    meetingHub.join({ ...meetingParty(tabId), ...(group.chat ? { title: seat.label } : {}) }, group.meetingId, { role: null, ...(seat.replacement ? { nextRound: true } : {}), ...(group.chat ? { chatSeat: true } : {}) })
-  } catch (error) {
-    if (error instanceof MeetingError) throw new Error(`It could not join: ${error.message}`)
-    throw error
-  }
-  if (!meetingReviewers.markJoined(seat, generation)) { forgetMeetingSession(tabId); return }
-  watchMeetingCopilotDeliveries(group, seat, tabId)
-  settleMeetingReviewerGate(group)
-  broadcastState()
-}
-
-/** Remove a reviewer folder no seat holds any more, and settle its reservation. */
-async function discardMeetingReviewerArea(area: ReviewerArea, launchId: string): Promise<void> {
-  const store = reviewReservations()
-  const runner = await meetingGitRunner().catch(() => null)
-  const removal = await removeReviewerAreaDetailed(area, runner).catch((): ReviewerAreaRemovalResult => ({ outcome: 'kept', reason: 'git-failed' }))
-  if (removal.outcome === 'removed') await store?.release(launchId).catch(() => {})
-  else await store?.keep(launchId, removal.reason === 'detached' ? removal.detachedAt : undefined).catch(() => {})
-}
-
-/** The reviewer controls in the meeting strip's details, for a meeting's run. */
-async function meetingReviewerAction(group: MeetingReviewerGroup, action: unknown, payload: unknown, windowSessionId?: string): Promise<DesktopState> {
-  if (action === 'dismiss-ended') {
-    meetingReviewers.forgetEnded(group.id)
-    broadcastState()
-    return snapshot(windowSessionId)
-  }
-  if (action === 'stop') {
-    if (group.chat) {
-      meetingHub.closeChat(group.meetingId, 'You stopped the chat.')
-      return snapshot(windowSessionId)
-    }
-    const seats = meetingReviewers.end(group.id, 'stopped', 'Stopped by you. The meeting goes on without hidden reviewers.')
-    // All of them leave the meeting before the held round is released for whoever else is there.
-    revokeMeetingReviewerSeats(seats, 'The person stopped the hidden reviewers.')
-    meetingHub.release(group.meetingId)
-    await teardownMeetingReviewerSeats(seats, 'The person stopped the hidden reviewers.')
-    return snapshot(windowSessionId)
-  }
-  if (typeof payload !== 'string') throw new Error('Invalid reviewer seat')
-  if (action === 'dismiss') {
-    const removed = meetingReviewers.dismiss(group.id, payload)
-    if (group.stage === 'ended') {
-      if (group.chat) meetingHub.closeChat(group.meetingId, 'You dismissed all background sessions.')
-      else meetingHub.release(group.meetingId)
-    }
-    await releaseMeetingReviewerSeat(removed, 'The person removed this reviewer.')
-    settleMeetingReviewerGate(group)
-    broadcastState()
-    return snapshot(windowSessionId)
-  }
-  if (action === 'retry') {
-    await retryMeetingReviewer(group, payload, 'ui')
-    return snapshot(windowSessionId)
-  }
-  throw new Error('Invalid temporary reviewer action')
-}
-
-/** Resolve the meeting from the authenticated party, never from a workspace, display tab or supplied meeting id. */
-function retryHostedReviewer(partyId: string, seatId: string, expected?: Pick<MeetingReviewerSeat, 'generation' | 'lifecycle'> | null): MeetingResponse {
-  const meeting = meetingHub.meetingOf(partyId)
-  if (!meeting || meeting.role !== 'host' || meetingHub.isChat(meeting.id) || meetingHub.isCoWork(meeting.id)) {
-    return { ok: false, message: 'Only the host of an open review meeting can retry a hidden reviewer.' }
-  }
-  const group = meetingReviewers.forMeeting(meeting.id)
-  if (!group || group.chat) return { ok: false, message: 'This meeting has no active hidden reviewer run.' }
-  if (!seatId) return { ok: false, message: 'Specify a reviewer seat ID from meeting status.' }
-  const current = group.seats.get(seatId)
-  if (expected !== undefined && (current?.generation !== expected?.generation || current?.lifecycle !== expected?.lifecycle)) {
-    return { ok: false, message: 'This reviewer seat changed while the retry was pending. Check meeting status.' }
-  }
-  try {
-    // Keep the helper queue free for status and end while Desktop prepares the checkout and starts the CLI.
-    void retryMeetingReviewer(group, seatId, 'host').catch((error) => {
-      void writeAppLog(`Meeting reviewer retry failed: ${String(error)}`).catch(() => {})
-    })
-    return { ok: true, message: `Retry started for seat ${seatId}. Check meeting status for the outcome.` }
-  } catch (error) {
-    return { ok: false, message: error instanceof Error ? error.message : String(error) }
-  }
-}
-
-/** Validate and claim synchronously so callers see rejections before any background work begins. */
-function retryMeetingReviewer(group: MeetingReviewerGroup, seatId: string, caller: 'ui' | 'host'): Promise<void> {
-  if (shuttingDown() || !meetingHub.isOpen(group.meetingId)) throw new Error('The meeting is closed.')
-  if (group.wslReviewCurrent?.() === false) throw new Error('The WSL host or reviewer settings changed. Start a new review.')
-  const profile = desktopConfig.profiles.find((candidate) => candidate.id === group.profileId)
-  if (!profile) throw new Error('Workspace profile is no longer available')
-  // A seat that still has its tab keeps that slot through the retry; one without a tab needs a free one, like a start.
-  const current = group.seats.get(seatId)
-  if (current && current.tabId === null && current.lifecycle !== 'starting' && current.lifecycle !== 'joined' && hiddenReviewerSlotsInUse() + 1 > MAX_TEMP_REVIEWER_TABS) {
-    throw new Error(`All ${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are in use. Close a finished reviewer run, then retry.`)
-  }
-  if (current && current.lifecycle !== 'starting' && current.lifecycle !== 'joined' && meetingReviewerPlacesUsed(group.meetingId) >= MAX_MEETING_PARTICIPANTS) {
-    throw new Error(`Meeting ${group.meetingId} already has ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`)
-  }
-  const { previous, next } = meetingReviewers.replace(group.id, seatId, caller)
-  broadcastState()
-  return restartMeetingReviewer(group, previous, next, profile)
-}
-
-async function restartMeetingReviewer(group: MeetingReviewerGroup, previous: MeetingReviewerSeat, next: MeetingReviewerSeat, profile: WorkspaceProfile): Promise<void> {
-  try {
-    await releaseMeetingReviewerSeat(previous, 'This reviewer was started again.')
-    if (group.wslReviewCurrent?.() === false) throw new Error('The WSL host disconnected.')
-    if (group.stage === 'ended' || group.seats.get(next.id) !== next || next.lifecycle !== 'starting'
-      || shuttingDown() || !meetingHub.isOpen(group.meetingId)) return
-    await launchMeetingReviewerSeat(group, next, profile)
-  } catch (error) {
-    if (meetingReviewers.failSeat(next, next.generation, error instanceof Error ? error.message : String(error))) {
-      await releaseMeetingReviewerSeat(next, 'This reviewer could not be started.')
-    }
-    throw error
-  } finally {
-    settleMeetingReviewerGate(group)
-    broadcastState()
-  }
-}
-
-async function waitGroupTempReviewers(group: TempReviewerGroup, waitSeconds: number, signal?: AbortSignal): Promise<MeetingResponse> {
-  const isEnded = (): boolean => group.stage === 'ended'
-  if (isEnded()) return { ok: true, message: tempGroupStatusPayload(group) }
-  const baselineSettledKey = group.lastObservedHostSettledKey
-  const deadline = Date.now() + Math.min(60, Math.max(1, waitSeconds)) * 1000
-  while (!signal?.aborted) {
-    if (isEnded()) return { ok: true, message: tempGroupStatusPayload(group) }
-    const view = tempReviewers.view(group)
-    const settledKey = tempReviewers.settledStateKey(group, view)
-    if (settledKey !== null && settledKey !== baselineSettledKey) {
-      group.lastObservedHostSettledKey = settledKey
-      return { ok: true, message: tempGroupStatusPayload(group) }
-    }
-    const remaining = deadline - Date.now()
-    if (remaining <= 0) {
-      if (settledKey !== null) group.lastObservedHostSettledKey = settledKey
-      return { ok: true, message: tempGroupStatusPayload(group) }
-    }
-    const woken = await tempReviewers.waitForChange(Math.min(15_000, remaining), signal)
-    if (woken === 'aborted') return { ok: true, message: tempGroupStatusPayload(group) }
-  }
-  return { ok: true, message: tempGroupStatusPayload(group) }
-}
-
-async function waitHostTempReviewers(tabId: string, waitSeconds: number, signal?: AbortSignal): Promise<MeetingResponse> {
-  const group = tempReviewers.latestForHost(tabId)
-  if (!group) return { ok: false, message: 'No temporary PR reviewers have been started for this session.' }
-  return waitGroupTempReviewers(group, waitSeconds, signal)
-}
-
-async function waitMcpTempReviewers(hostKey: string | null, desktopTag: string | null, waitSeconds: number, signal?: AbortSignal): Promise<MeetingResponse> {
-  const group = resolveMcpHostGroup(hostKey, desktopTag)
-  if (!group) return { ok: false, message: 'No temporary PR reviewers are bound to this session; call pr_reviewers_start first (or pass host_key).' }
-  return waitGroupTempReviewers(group, waitSeconds, signal)
-}
-
-async function advanceGroupTempReviewers(
-  group: TempReviewerGroup,
-  checkoutFolder: string,
-  headInput: string,
-  baseInput: string | undefined,
-  summary: string,
-  options?: { force?: boolean; wsl?: WslReviewGuard },
-): Promise<MeetingResponse> {
-  if (!group.consentGranted) return { ok: false, message: 'Wait until the reviewers have started.' }
-  if (prReviewRoundLimitReached(group)) return { ok: false, message: `The ${group.maxRounds}-round PR review limit has been reached. Record the remaining findings on the PR before finishing at the limit.` }
-  const previousRound = group.round
-  if (!!options?.wsl !== linuxPulls.has(group)) return { ok: false, message: 'Use the original PR review session.' }
-  const runner = options?.wsl ? null : await meetingGitRunner()
-  if (!runner && !options?.wsl) return { ok: false, message: 'Git is not available.' }
-  const revisions = options?.wsl ? { ok: true as const, head: options.wsl.pull.head, base: options.wsl.pull.base } : await resolveGitRevisionsForReview(runner!, checkoutFolder, headInput, baseInput ?? group.base)
-  if (!revisions.ok) return { ok: false, message: revisions.message }
-  // The new head could not be confirmed on GitHub: the round still runs, but only after the person is asked.
-  try {
-    const ghRepo = githubRemoteRepository(group.origin)
-    if (options?.wsl) {
-      await refreshLinuxPull(options.wsl, true)
-    } else if (!group.deliveryTarget && ghRepo && group.prNumber !== null && !process.env.COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE) {
-      try {
-        const api = await githubCliApi(app.getPath('userData'))
-        const snapshot = await readGithubPullMetadata(api, ghRepo, group.prNumber)
-        if (!snapshot.open) {
-          return { ok: false, message: `${ghRepo} ${group.prLabel} is closed.` }
-        }
-        if (!snapshot.baseRepository || snapshot.headRepository.toLowerCase() !== snapshot.baseRepository.toLowerCase()) {
-          return {
-            ok: false,
-            message: `Pull requests from external forks (${snapshot.headRepository}) cannot be reviewed by unsandboxed temporary reviewer sessions.`,
-          }
-        }
-        if (revisions.head !== snapshot.head) {
-          return {
-            ok: false,
-            message: `Local head ${revisions.head.slice(0, 12)} does not match ${ghRepo} ${group.prLabel} remote head ${snapshot.head.slice(0, 12)}. Push the pull request branch first.`,
-          }
-        }
-        if (/^[a-f0-9]{40,64}$/i.test(snapshot.base)) {
-          revisions.base = snapshot.base.toLowerCase()
-        }
-      } catch {
-        // GitHub CLI read transiently unavailable: the origin branch check below still applies.
-      }
-    } else if (!group.deliveryTarget && !ghRepo && (group.prNumber !== null || group.prUrl) && !process.env.COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE) {
-      const preForge = await loadForgeEvidenceForGroup(group).catch(() => null)
-      if (preForge?.supported) {
-        if (!preForge.snapshot.open) {
-          return { ok: false, message: `${group.repository} ${group.prLabel} is closed.` }
-        }
-        if (!preForge.snapshot.sameRepo) {
-          return {
-            ok: false,
-            message: 'Pull requests from external forks cannot be reviewed by unsandboxed temporary reviewer sessions.',
-          }
-        }
-        if (preForge.snapshot.head && revisions.head !== preForge.snapshot.head) {
-          return {
-            ok: false,
-            message: `Local head ${revisions.head.slice(0, 12)} does not match ${group.prLabel} remote head ${preForge.snapshot.head.slice(0, 12)}. Push the pull request branch first.`,
-          }
-        }
-        if (/^[a-f0-9]{40,64}$/i.test(preForge.snapshot.base)) {
-          revisions.base = preForge.snapshot.base.toLowerCase()
-        }
-      }
-    }
-    const configInspection = options?.wsl?.checked.inspection ?? await inspectReviewCommitAgentConfigs(runner!, checkoutFolder, group.origin, revisions.head, revisions.base)
-    if (!options?.wsl && group.deliveryTarget) requireDeliveryEvidence(group, await loadForgeEvidenceForGroup(group), revisions.head, revisions.base)
-    if (!group.consentGranted || group.round !== previousRound) return { ok: false, message: 'The review round changed while preparing this revision.' }
-    const issue = reviewerConfigProblem(configInspection, group)
-    if (issue) return { ok: false, message: issue }
-    const additionalSlotsNeeded = [...group.requiredSeats.values()].filter((seat) => {
-      const canReuseInteractiveCopilot = !group.allowAll
-        && seat.cli === 'copilot'
-        && seat.lifecycle === 'running'
-        && Boolean(seat.tabId && seat.area)
-      return !canReuseInteractiveCopilot && seat.tabId === null && seat.lifecycle !== 'starting'
-    }).length
-    const slotsInUse = hiddenReviewerSlotsInUse()
-    if (additionalSlotsNeeded > 0 && slotsInUse + additionalSlotsNeeded > MAX_TEMP_REVIEWER_TABS) {
-      return {
-        ok: false,
-        message: `Cannot relaunch ${additionalSlotsNeeded} reviewer seat(s) for round ${group.round + 1}: ${slotsInUse}/${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are already in use. Stop existing reviewers and try again.`,
-      }
-    }
-    if (options?.wsl && !options.wsl.current()) return { ok: false, message: 'The WSL session ended.' }
-    tempReviewers.advanceRound(group.id, revisions.head, revisions.base, summary, options)
-    if (options?.wsl) linuxPulls.set(group, options.wsl)
-    const targetRound = group.round
-    // Each seat's generation as this round found it: a same-round Retry that moves one on owns that seat from then.
-    const plannedGenerations = new Map([...group.requiredSeats.values()].map((seat) => [seat.id, seat.generation]))
-    const plannedRelaunches = new Set<string>()
-    for (const seat of group.requiredSeats.values()) {
-      const canReuseInteractiveCopilot = !group.allowAll
-        && seat.cli === 'copilot'
-        && seat.lifecycle === 'running'
-        && Boolean(seat.tabId && seat.area)
-      if (!canReuseInteractiveCopilot) {
-        plannedRelaunches.add(seat.id)
-        seat.lifecycle = 'starting'
-        seat.needsAttention = false
-        seat.error = null
-      }
-    }
-    tempReviewers.wakeAll()
-    broadcastState()
-
-    void (async () => {
-      const isStaleOrEnded = (): boolean => group.stage === 'ended' || group.round !== targetRound
-      try {
-        const profile = desktopConfig.profiles.find((p) => p.id === group.profileId) ?? null
-        const relaunchSeatAtNewHead = async (seat: TempReviewerSeat, expectedGeneration?: string): Promise<void> => {
-          // A newer round (or a manual Retry, which moves the generation on) may take the seat over during any wait
-          // below: after each one, this round stops before it cancels or closes anything they started.
-          const superseded = (): boolean => isStaleOrEnded() || group.requiredSeats.get(seat.id) !== seat
-            || (expectedGeneration !== undefined && seat.generation !== expectedGeneration)
-          // Close tabs outside the per-seat area queue (`queueTabTransition` -> `withTempSeatArea` one-way order),
-          // then serialize area refresh/removal per seat before launching the next generation.
-          if (superseded()) return
-          const pendingLaunch = cancelTempSeatLaunch(seat)
-          await stopAndCloseTempReviewerTabOnly(seat)
-          if (pendingLaunch) await pendingLaunch
-          if (superseded()) return
-          await stopAndCloseTempReviewerTabOnly(seat)
-          const prepared = await withTempSeatArea(seat, async (): Promise<{ reset: TempReviewerSeat; canReuseWorktree: boolean } | null> => {
-            if (superseded()) return null
-            await settleTempSeatLaunch(seat)
-            if (superseded()) return null
-            if (!profile) {
-              tempReviewers.revokeSeat(seat, 'failed', 'Workspace profile is no longer available.')
-              broadcastState()
-              return null
-            }
-            let canReuseWorktree = false
-            if (runner && seat.area && seat.launchId) {
-              const refreshed = await refreshAgnosticReviewWorktree(
-                runner,
-                seat.area,
-                seat.origin,
-                revisions.head,
-                revisions.base,
-                group.prNumber,
-              ).catch(() => null)
-              if (refreshed) {
-                seat.checkedOut = refreshed
-                seat.checkedOutBase = revisions.base
-                canReuseWorktree = true
-              } else {
-                await cleanupTempReviewerAreaOnly(seat)
-              }
-            } else {
-              await cleanupTempReviewerAreaOnly(seat)
-            }
-            if (superseded()) return null
-            const reset = tempReviewers.resetSeatGeneration(group.id, seat.id, { keepArea: canReuseWorktree })
-            broadcastState()
-            return { reset, canReuseWorktree }
-          })
-          if (!prepared || !profile) return
-          await stopAndCloseTempReviewerTabOnly(seat)
-          const { reset, canReuseWorktree } = prepared
-          const launchedGeneration = reset.generation
-          try {
-            await launchTempReviewerSeat(group, reset, profile, { reuseArea: canReuseWorktree })
-          } catch (error) {
-            // A launch a newer round superseded leaves that round's seat alone.
-            if (isStaleOrEnded() || group.requiredSeats.get(reset.id) !== reset || reset.generation !== launchedGeneration) return
-            tempReviewers.revokeSeat(reset, 'failed', error instanceof Error ? error.message : String(error))
-            broadcastState()
-          }
-        }
-
-        for (const seat of [...group.requiredSeats.values()]) {
-          if (isStaleOrEnded()) break
-          if (!group.requiredSeats.has(seat.id)) continue
-          if (plannedRelaunches.has(seat.id)) {
-            await relaunchSeatAtNewHead(seat, plannedGenerations.get(seat.id))
-            continue
-          }
-          if (seat.cli === 'copilot' && seat.tabId && seat.area) {
-            const managed = managedTabs.get(seat.tabId)
-            if (managed && managed.session.activity === 'idle' && meetingPromptSettled(seat.tabId)) {
-              // Refreshed in the seat's queue like any other handover, and only while this round still owns the seat
-              // and its area; a relaunch, if needed, runs after (it takes the queue itself).
-              const refreshGeneration = plannedGenerations.get(seat.id) ?? seat.generation
-              await tempSeatTabCloses.get(`${seat.groupId}:${seat.id}`)?.catch(() => {})
-              const outcome = await withTempSeatArea(seat, async (): Promise<'done' | 'relaunch' | 'stale'> => {
-                // The generation too: a manual Retry moves it on and owns the seat from then.
-                const owned = (): boolean => !isStaleOrEnded() && group.requiredSeats.get(seat.id) === seat && seat.generation === refreshGeneration
-                const area = seat.area
-                if (!owned()) return 'stale'
-                if (!area || !seat.tabId) return 'relaunch'
-                // Its launch is still in flight: the relaunch path cancels it and waits for its cleanup first.
-                if (tempSeatLaunchesInFlight.has(seat)) return 'relaunch'
-                const refreshed = await refreshAgnosticReviewWorktree(runner!, area, seat.origin, revisions.head, revisions.base, group.prNumber).catch(() => null)
-                if (!owned()) return 'stale'
-                if (!refreshed || seat.area !== area || !seat.tabId) return 'relaunch'
-                seat.checkedOut = refreshed
-                seat.checkedOutBase = revisions.base
-                // Never send a new task pointing at a previous round's brief or receipt.
-                const brief = await writeTempReviewerBrief(group, seat, area, targetRound).catch(() => null)
-                if (!owned()) return 'stale'
-                if (!brief || seat.area !== area || !seat.tabId) return 'relaunch'
-                const { deferralRounds } = brief
-                if (group.deliveryTarget) {
-                  const tabId = seat.tabId
-                  const loaded = await loadForgeEvidenceForGroup(group).catch(() => ({ supported: false as const }))
-                  if (!owned()) return 'stale'
-                  if (seat.area !== area || seat.tabId !== tabId || managedTabs.get(tabId)?.session !== managed.session) return 'relaunch'
-                  requireDeliveryEvidence(group, loaded, revisions.head, revisions.base)
-                }
-                startTempSeatRoundTimer(group, seat, brief.timeoutMs)
-                // A session reused from an earlier round read its brief then: point it at the rewritten one, and say when
-                // the minor-finding deferral it describes now applies.
-                const deferralNote = minorDeferralActive(deferralRounds, targetRound)
-                  ? ' Deferring minor findings is active in this round: follow its section in the brief.'
-                  : ''
-                const sent = sendSessionTask(
-                  seat.tabId,
-                  `Round ${targetRound} is ready on ${group.prUrl ?? `${group.repository} ${group.prLabel}`} at head ${revisions.head} (base ${revisions.base}). Re-read the updated reviewer brief at ${join(area.helper, 'reviewer-brief.md')} first. Follow its ${PR_VERIFICATION_LABELS[group.verificationMode]} Review instructions for diffs, progress and receipts. Check 🤖 replies on the PR. Post your updated review or eligible approval starting with "Approved at ${revisions.head}" (with "Reviewed base: ${revisions.base}") and including "${seat.tag}" on its own line directly on the PR. On GitHub put the final verdict in a submitted review summary as specified in the brief.${deferralNote}`,
-                  false,
-                )
-                return sent.result === 'sent' ? 'done' : 'relaunch'
-              })
-              if (outcome === 'relaunch') await relaunchSeatAtNewHead(seat, refreshGeneration)
-            } else {
-              await relaunchSeatAtNewHead(seat, plannedGenerations.get(seat.id))
-            }
-          } else {
-            // Planned for reuse, but its tab or area went while earlier seats were handled (its old launch cleaned up):
-            // start it again rather than leave it running with no tab or timer.
-            await relaunchSeatAtNewHead(seat, plannedGenerations.get(seat.id))
-          }
-        }
-        if (!isStaleOrEnded() && group.stage === 'starting') {
-          group.stage = 'active'
-          tempReviewers.wakeAll()
-        }
-        broadcastState()
-      } catch (error) {
-        // Only the current round ends the run: a superseded round's failure is not about the seats running now.
-        if (!isStaleOrEnded()) {
-          const seats = tempReviewers.endGroup(group.id, 'stopped', error instanceof Error ? error.message : 'Could not advance temporary PR reviewers.')
-          await teardownTempReviewerSeats(seats)
-          broadcastState()
-        }
-      }
-    })()
-
-    return { ok: true, message: tempGroupStatusPayload(group) }
-  } catch (error) {
-    return { ok: false, message: error instanceof Error ? error.message : 'Could not advance review round.' }
-  }
-}
-
-async function roundMcpTempReviewers(
-  hostKey: string | null,
-  desktopTag: string | null,
-  options: { head: string; base?: string; summary: string; force?: boolean },
-): Promise<MeetingResponse> {
-  const group = resolveMcpHostGroup(hostKey, desktopTag)
-  if (!group) return { ok: false, message: 'No temporary PR reviewers are bound to this session; call pr_reviewers_start first (or pass host_key).' }
-  // The tab can stay in a non-Git parent or change directory between rounds.
-  return advanceGroupTempReviewers(group, group.projectPath, options.head, options.base, options.summary, options.force ? { force: true } : undefined)
-}
-
-async function verifyTempReviewerRoundLimitRecord(group: TempReviewerGroup, options: PrReviewerFinishOptions): Promise<void> {
-  const { recordId, confirmedRemoteRecord } = options
-  if (!group.consentGranted || !prReviewRoundLimitReached(group) || !tempReviewers.allSeatsSettledForRound(group)) {
-    throw new Error('Finish at the PR review round limit after all seats in the final round have settled.')
-  }
-  if (!isPrReviewRecordId(recordId)) {
-    throw new Error('Pass the PR conversation note ID after recording and reading back the remaining findings.')
-  }
-  const loaded = await loadForgeEvidenceForGroup(group, { liveBranchTips: true })
-  if (group.stage === 'ended') return
-  if (loaded.supported) {
-    const { snapshot } = loaded
-    // A moved revision still needs a handoff, but the PR's agreed repository, refs and author must match.
-    requireDeliveryEvidence(group, loaded, snapshot.head, snapshot.base)
-    if (!snapshot.open || snapshot.merged) throw new Error('The PR is no longer open. Stop reviewers and report the PR status.')
-    if ((options.blockingHead !== undefined && options.blockingHead !== snapshot.head)
-      || !hasPrReviewLimitRecord(snapshot, recordId, prReviewRoundLimitHeading(group))) {
-      throw new Error('The PR host did not confirm that note for this review and live PR revision. Check the note and retry.')
-    }
-    // Comment pagination can outlast the first metadata read. Recheck before accepting the note.
-    const live = await loadForgeEvidenceForGroup(group, { metadataOnly: true, liveBranchTips: true })
-    if (!live.supported || !live.snapshot.open || live.snapshot.merged
-      || live.snapshot.head !== snapshot.head || live.snapshot.base !== snapshot.base) {
-      throw new Error('The live PR state or revision changed while reading the round-limit note. Check the PR and retry.')
-    }
-    requireDeliveryEvidence(group, live, snapshot.head, snapshot.base)
-  } else {
-    requireDeliveryEvidence(group, loaded, group.head, group.base)
-    if (!confirmedRemoteRecord) {
-      throw new Error('Desktop cannot verify notes on this forge. Read back the PR note first, then confirm the remote record.')
-    }
-  }
-}
-
-async function finishGroupTempReviewers(group: TempReviewerGroup, outcome: PrReviewerFinishOutcome, options: PrReviewerFinishOptions = {}, wslCurrent?: () => boolean): Promise<MeetingResponse> {
-  try {
-    if (outcome === 'approved' && group.stage !== 'ended') {
-      if (!tempReviewers.allApprovedCurrentHead(group)) {
-        // Trigger finishByHost's exact refusal message without tearing down seats.
-        tempReviewers.finishByHost(group.id, 'approved')
-      }
-      const loaded = await loadForgeEvidenceForGroup(group)
-      requireDeliveryEvidence(group, loaded, group.head, group.base)
-      if (wslCurrent && (!loaded.supported || !loaded.snapshot.sameRepo || loaded.snapshot.merged)) {
-        return { ok: false, message: 'Could not verify this WSL pull request.' }
-      }
-      if (loaded.supported) {
-        const snap = loaded.snapshot
-        if (!snap.open) {
-          return {
-            ok: false,
-            message: snap.merged
-              ? `${group.prLabel} is already merged on the PR host; call pr_reviewers_finish with outcome "stopped" to close reviewers.`
-              : `${group.prLabel} is closed on the PR host; cannot finish as approved.`,
-          }
-        }
-        if (snap.head !== group.head || snap.base !== group.base) {
-          return {
-            ok: false,
-            message: `PR revision on host moved to head ${snap.head.slice(0, 12)} (base ${snap.base.slice(0, 12)}), which does not match reviewed head ${group.head.slice(0, 12)} (base ${group.base.slice(0, 12)}). Advance the round and re-verify first.`,
-          }
-        }
-        const liveClaimed = new Set<string>(group.priorRoundClaimedKeys)
-        const requiredList = [...group.requiredSeats.values()]
-        for (const seat of requiredList) {
-          if (linuxPulls.has(group)) {
-            const post = linuxPosts.get(seat)
-            if (!post || post.generation !== seat.generation || post.round !== group.round || !seat.submittedReceipt
-              || !exactLinuxPost(snap, seat.submittedReceipt.remoteId, post.body)) {
-              return { ok: false, message: 'Linux reviewer evidence was changed or removed.' }
-            }
-          }
-          const verified = verifySeatOutcomeFromSnapshot({
-            snapshot: snap,
-            tag: seat.tag,
-            requireExactReviewerTags: group.requireExactReviewerTags,
-            head: group.head,
-            base: group.base,
-            baseMovedInGroup: group.baseMovedInGroup,
-            roundStartedAtMs: seat.roundStartedAt,
-            marker: group.marker,
-            claimedEvidenceKeys: liveClaimed,
-            receipt: seat.submittedReceipt,
-          })
-          if (!verified || verified.verdict !== 'approved') {
-            return {
-              ok: false,
-              message: `Live verification on the PR host could not confirm a current-head approval from ${seat.label} at ${group.head.slice(0, 12)} (with zero open findings in this round).`,
-            }
-          }
-          for (const k of verified.claimedKeys) liveClaimed.add(k)
-        }
-      } else if (group.requireExactReviewerTags && !options.confirmedRemoteTags) {
-        return { ok: false, message: 'Desktop only has receipts for this PR host. Verify every required reviewer tag on the PR host, then confirm with confirmed_remote_tags: true.' }
-      }
-    }
-    if (outcome === 'round-limit' && group.stage !== 'ended') {
-      const settled = tempReviewers.settledStateKey(group)
-      await verifyTempReviewerRoundLimitRecord(group, options)
-      if (group.endedAt === null && tempReviewers.settledStateKey(group) !== settled) {
-        throw new Error('Reviewer status changed while verifying the PR note. Read the latest findings and retry.')
-      }
-    }
-    if (wslCurrent && !wslCurrent()) return { ok: false, message: 'The WSL session ended.' }
-    const { seats } = tempReviewers.finishByHost(group.id, outcome, options.recordId, options.blockingHead)
-    await teardownTempReviewerSeats(seats)
-    const payload = tempGroupStatusPayload(group)
-    if (outcome === 'stopped') {
-      tempReviewers.forgetEnded(group.id)
-    }
-    broadcastState()
-    return { ok: true, message: payload }
-  } catch (error) {
-    return { ok: false, message: error instanceof Error ? error.message : 'Could not finish temporary review group.' }
-  }
-}
-
-async function finishMcpTempReviewers(hostKey: string | null, desktopTag: string | null, outcome: PrReviewerFinishOutcome, options: PrReviewerFinishOptions): Promise<MeetingResponse> {
-  const group = resolveMcpHostGroup(hostKey, desktopTag)
-  if (!group) return { ok: false, message: 'No temporary PR reviewers are bound to this session; call pr_reviewers_start first (or pass host_key).' }
-  return finishGroupTempReviewers(group, outcome, options)
-}
-
-const meetingControl = new MeetingControlServer(handleMeetingCommand, {
+export const meetingControl: MeetingControlServer = new MeetingControlServer(handleMeetingCommand, {
   handle: async (token, command, fields, signal) => {
     const seat = guestMailbox.seatOf(token)
     if (!seat) return null
@@ -14124,64 +10699,7 @@ const meetingControl = new MeetingControlServer(handleMeetingCommand, {
 }, writeGuestEndpoint, handleTempSeatRequest, captureMeetingStart)
 
 // Start MCP before tabs can connect. The meeting hub tracks when restored meetings are ready to join.
-const guestMcp = new GuestMcpServer(guestMailbox, guestDeps, () => broadcastState(), antigravityMeetingTabTag)
-
-async function startGuestMcp(): Promise<void> {
-  const configured = Number(process.env.COPILOT_DESKTOP_MEETING_MCP_PORT ?? DEFAULT_GUEST_MCP_PORT)
-  const port = Number.isInteger(configured) && configured >= 0 && configured <= 65535 ? configured : DEFAULT_GUEST_MCP_PORT
-  // Claude Code tabs of an earlier run pointed at these; this run gives its tabs new tags.
-  await rm(meetingTabTagsFolder(), { recursive: true, force: true }).catch(() => {})
-  // A taken port used to leave the tools off for the whole run, which also left temporary PR reviewers unavailable.
-  const listening = await guestMcp.listenPreferring(port)
-  if (listening === null) {
-    await writeAppLog(`The meeting tools could not listen on port ${port} or on any free port; outside agents can still use the helper.`).catch(() => {})
-  } else if (listening.fallback) {
-    await writeAppLog(`Port ${port} was taken, so the meeting tools listen on port ${listening.port}; tabs started now get that address.`).catch(() => {})
-  }
-}
-
-/** The hub's views, with what only main knows: which parties are guests, and who is invited but not connected yet. */
-function meetingViews(): MeetingView[] {
-  const guests = guestMailbox.views()
-  const contactOf = (partyId: string): GuestContact | null => {
-    const seat = guests.find((guest) => guest.id === partyId)
-    if (!seat) return null
-    const { lastSeenAt, waiting, holding, wokenAt, reviewPending } = seat
-    return { lastSeenAt, waiting, holding, wokenAt: wokenAt ?? null, reviewPending }
-  }
-  const tabOfSeat = (partyId: string): string | null => {
-    const tag = guests.find((guest) => guest.id === partyId)?.desktopTag
-    const taggedTabId = tag ? meetingTabTags.get(tag) : undefined
-    const tabId = taggedTabId ?? meetingReviewers.seatByGuest(partyId)?.seat.tabId ?? undefined
-    return tabId && tabsState.tabs.some((tab) => tab.id === tabId) ? tabId : null
-  }
-  const blocked = stalledMeetingDeliveries()
-  return meetingHub.views().filter(meeting => !meetingHub.isChat(meeting.id)).map((meeting) => {
-    const hostGuest = contactOf(meeting.hostTabId)
-    const hostDesktopTabId = tabOfSeat(meeting.hostTabId)
-    const invites = [...(wslInvitations.get(meeting.id)?.values() ?? [])].map(invitation => invitation.view)
-    const canInviteWsl = meeting.stage !== 'closed' && !localReviewMeeting(meeting.id, meeting.hostTabId)
-      && meetingReviewerPlacesUsed(meeting.id, meeting) < MAX_MEETING_PARTICIPANTS
-    const reviewers = multipleDocuments && meetingReviewers.forMeeting(meeting.id)
-    const failed = meetingHub.failedTurns(meeting.id).map(({ tabId, error, since }) => ({ tabId, meetingId: meeting.id, since, reason: `It got the message, but its model failed each time: ${error} Try /model, then ask it yourself.` }))
-    const undelivered = [...blocked, ...failed].filter((delivery) => delivery.meetingId === meeting.id).map(({ tabId, reason, since }) => ({ tabId, reason, since, hasAnswer: meetingHub.owesReply(tabId) && (sessionAnswers.get(tabId)?.at ?? 0) >= since }))
-    return {
-      ...meeting,
-      canInviteWsl,
-      ...(invites.length ? { wslInvitations: invites } : {}),
-      ...(hostGuest ? { hostGuest } : {}),
-      ...(hostDesktopTabId ? { hostDesktopTabId } : {}),
-      ...(reviewers ? { reviewerGuestIds: [...reviewers.seats.values()].flatMap(seat => seat.guestSeatId ?? []) } : {}),
-      ...(undelivered.length ? { undelivered } : {}),
-      participants: meeting.participants.map((participant) => {
-        const guest = contactOf(participant.tabId)
-        const desktopTabId = tabOfSeat(participant.tabId)
-        return guest ? { ...participant, guest, ...(desktopTabId ? { desktopTabId } : {}) } : participant
-      }),
-      invited: guests.filter((guest) => guest.meetingId === meeting.id && !guest.joined).map(({ id, name, role }) => ({ id, name, role })),
-    }
-  })
-}
+export const guestMcp: GuestMcpServer = new GuestMcpServer(guestMailbox, guestDeps, () => broadcastState(), antigravityMeetingTabTag)
 
 /** Unused invitations expire; seats over for an hour are forgotten, with their reply folders. */
 const guestSweepTimer = setInterval(() => {
@@ -14224,11 +10742,7 @@ const guestContactTimer = setInterval(() => {
 }, 30_000)
 guestContactTimer.unref()
 
-async function restoreGuestSeats(): Promise<void> {
-  try { guestMailbox.restore(JSON.parse(await readFile(join(guestRoot(), GUEST_SEATS_FILE), 'utf8'))) } catch { /* None saved yet. */ }
-}
-
-function scheduleMeetingPump(delayMs = 1_000): void {
+export function scheduleMeetingPump(delayMs = 1_000): void {
   if (meetingPumpTimer) {
     if (delayMs > 0) return
     clearTimeout(meetingPumpTimer)
@@ -14240,8 +10754,7 @@ function scheduleMeetingPump(delayMs = 1_000): void {
   meetingPumpTimer.unref()
 }
 
-const stoppedMeetingSession = 'This session is stopped. Resume it from the desktop, then ask to start the meeting again.'
-const meetingStartFailures = {
+export const meetingStartFailures = {
   'missing-tab': 'This session is not open in the desktop.',
   'missing-session': 'Desktop cannot find the process for this tab. Check the tab and ask again.',
   replaced: 'The session in this tab was replaced. Ask to start the meeting again in the current conversation.',
@@ -14253,184 +10766,8 @@ const meetingStartFailures = {
   crashed: stoppedMeetingSession,
 }
 
-function rejectMeetingStart(reason: keyof typeof meetingStartFailures): MeetingResponse {
-  // Only fixed reason codes belong here. Neither the request nor terminal output is safe to log.
-  void writeAppLog(`Meeting start rejected: ${reason}`).catch(() => {})
-  return { ok: false, message: meetingStartFailures[reason] }
-}
 
-function rejectMissingMeetingSession(tab: DesktopSessionTab | undefined): MeetingResponse {
-  if (!tab || tab.remote || tab.wslDistro) return rejectMeetingStart('missing-tab')
-  const { status } = tab
-  return rejectMeetingStart(status === 'running' || status === 'approval-needed' ? 'missing-session' : status)
-}
-
-async function validateMeetingCallerBinding(
-  tabId: string,
-  command: MeetingCommand,
-  request: MeetingRequest,
-): Promise<{ ok: true; currentTab: DesktopSessionTab; callerSession: PtySession | undefined } | { ok: false; response: MeetingResponse }> {
-  const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
-  const unavailable = (reason: 'missing-tab' | 'replaced') => ({
-    ok: false as const,
-    response: command === 'start' ? rejectMeetingStart(reason) : { ok: false, message: meetingStartFailures['missing-tab'] },
-  })
-  if (!tab || tab.wslDistro || tab.remote) return unavailable('missing-tab')
-  const committedSessionId = tab.lastSessionId
-  const callerSession = managedTabs.get(tabId)?.session
-  const taskCommand = command === 'task-status' || command === 'task-report'
-  const rejectTaskBinding = () => {
-    const current = tabsState.tabs.find(candidate => candidate.id === tabId)
-    if (current && current.lastSessionId === committedSessionId && callerSession &&
-        managedTabs.get(tabId)?.session === callerSession && !callerSession.sessionBindingPending &&
-        taskWarnings.warn(current, 'binding')) broadcastState()
-    return { ok: false as const, response: { ok: false, message: 'Task reports require one verified foreground CLI session.' } }
-  }
-  const canRebind = command === 'start' || command === 'join'
-  try {
-    if (request.sessionId !== undefined && !canRebind && request.sessionId !== tab.lastSessionId) {
-      return { ok: false, response: { ok: command === 'status', message: 'This CLI session is not bound to an open meeting in this tab.' } }
-    }
-    if (canRebind || command === 'retry-reviewer' || request.sessionId !== undefined) await callerSession?.refreshSessionRecords(request.sessionId)
-    const currentTab = tabsState.tabs.find(candidate => candidate.id === tabId)
-    if (!currentTab || currentTab.remote || (command === 'start' && currentTab.wslDistro)) return unavailable('missing-tab')
-    const currentSession = managedTabs.get(tabId)?.session
-    if (command === 'start' && !currentSession) return { ok: false, response: rejectMissingMeetingSession(currentTab) }
-    if (currentSession !== callerSession) return unavailable('replaced')
-    if (command === 'start') {
-      // A stopped tab may no longer have a process or binding. For live sessions, verify
-      // the caller's identity below before reporting any pending approval or transition.
-      const status = callerSession?.status
-      if (status === 'dormant' || status === 'completed' || status === 'crashed') {
-        return { ok: false, response: rejectMeetingStart(status) }
-      }
-    }
-    if (!canRebind && (currentTab.lastSessionId !== committedSessionId ||
-      (request.sessionId !== undefined && request.sessionId !== currentTab.lastSessionId))) {
-      return { ok: false, response: { ok: command === 'status', message: 'This CLI session is not bound to an open meeting in this tab.' } }
-    }
-    if (request.sessionId !== undefined) {
-      const session = callerSession
-      const binding = session?.bindingDiagnostic
-      if (!session || managedTabs.get(tabId)?.session !== session || binding?.kind !== 'bound' || binding.sessionId !== request.sessionId) {
-        if (taskCommand) return rejectTaskBinding()
-        const diagnostic = JSON.stringify({ tabId, requestSessionId: isValidSessionId(request.sessionId) ? request.sessionId : '<invalid>',
-          binding: binding ?? null, ownership: session?.bindingOwnershipDiagnostic ?? null })
-        void writeAppLog(`Meeting request binding rejected: ${diagnostic}`).catch(() => {})
-        return { ok: false, response: { ok: false, message: `The meeting request could not be bound to this tab's CLI session. Ask again after the session has finished switching.\nDiagnostics: ${diagnostic}` } }
-      }
-      if (!canRebind) session.commitSessionBinding()
-    }
-    return { ok: true, currentTab, callerSession }
-  } catch {
-    if (taskCommand) return rejectTaskBinding()
-    return { ok: false, response: { ok: false, message: 'The desktop could not verify this session binding.' } }
-  }
-}
-
-function queueMeetingCommand<T>(tabId: string, run: () => Promise<T>): Promise<T> {
-  const previous = meetingCommands.get(tabId) ?? Promise.resolve()
-  const next = previous.catch(() => {}).then(run)
-  meetingCommands.set(tabId, next)
-  const release = (): void => { if (meetingCommands.get(tabId) === next) meetingCommands.delete(tabId) }
-  void next.then(release, release)
-  return next
-}
-
-const FOLLOW_UP_CONFIRMATION_PENDING: MeetingResponse = { ok: false, message: 'Desktop is already asking about a follow-up meeting.' }
-const FOLLOW_UP_CONFIRMATION_EXPIRED: MeetingResponse = { ok: false, message: 'The follow-up confirmation is no longer current. Start a new meeting from a new message from the person.' }
-
-function captureMeetingStart(tabId: string, sessionHint?: string): MeetingStartReceipt {
-  const session = managedTabs.get(tabId)?.session
-  const wake = meetingOutbox.inTurn(tabId)
-  const destinationSessionId = sessionHint ?? session?.lastSessionId ?? null
-  return {
-    confirmationPending: followUpConfirmations.isConfirming(tabId),
-    agreed: session && wake?.kind === 'agreed'
-      ? { wake, sessionId: meetingJournalTurns.get(tabId)?.sessionId ?? session.lastSessionId, destinationSessionId,
-        promptWasOnDisk: session.captureSessionRecordBoundary(destinationSessionId) }
-      : null,
-  }
-}
-
-function handleMeetingCommand(tabId: string, command: MeetingCommand, request: MeetingRequest, signal?: AbortSignal,
-  startReceipt = command === 'start' ? captureMeetingStart(tabId, request.sessionId) : null): Promise<MeetingResponse> {
-  if (command === 'start' && (startReceipt?.confirmationPending || followUpConfirmations.isConfirming(tabId))) {
-    return Promise.resolve(FOLLOW_UP_CONFIRMATION_PENDING)
-  }
-  if (command === 'retry-reviewer') {
-    // Pin the generation before queuing. The first retry can fail again while a concurrent helper waits for binding.
-    const seatId = request.seatId ?? ''
-    // A Copilot tab's local review is hosted by the seat Desktop keeps for it, not by the tab itself.
-    const relaySeat = nativeHosts.seatOf(tabId)
-    if (NATIVE_LOCAL_REVIEW && relaySeat && relaySeat.closed === null) {
-      const pinned = meetingReviewers.forMeeting(relaySeat.meetingId)?.seats.get(seatId)
-      const expected = pinned ? { generation: pinned.generation, lifecycle: pinned.lifecycle } : null
-      return queueMeetingCommand(tabId, async () => {
-        const caller = await nativeLocalCaller(tabId, command, request)
-        if (!caller.ok) return caller.response
-        if (!caller.session.sessionBindingReady) return { ok: false, message: NATIVE_CALLER_UNVERIFIED }
-        const host = nativeHosts.openSeatOf(tabId, caller.owner)
-        if (host !== relaySeat) return { ok: false, message: 'Retry a reviewer from the conversation that hosts this local review.' }
-        return retryHostedReviewer(host.id, seatId, expected)
-      }).finally(() => broadcastState())
-    }
-    const meeting = meetingHub.meetingOf(tabId)
-    const seat = meeting?.role === 'host' ? meetingReviewers.forMeeting(meeting.id)?.seats.get(seatId) : undefined
-    const expected = seat ? { generation: seat.generation, lifecycle: seat.lifecycle } : null
-    return queueMeetingCommand(tabId, async () => {
-      const checked = await validateMeetingCallerBinding(tabId, command, request)
-      if (!checked.ok) return checked.response
-      const { currentTab, callerSession } = checked
-      if (currentTab.tempReviewer || currentTab.reviewer || currentTab.sideChat || callerSession?.status !== 'running'
-        || !callerSession.sessionBindingReady || callerSession.lastSessionId !== currentTab.lastSessionId) {
-        return { ok: false, message: 'Retry a reviewer from the active meeting host conversation.' }
-      }
-      return retryHostedReviewer(tabId, seatId, expected)
-    })
-  }
-  const nativeRoute = nativeLocalRoute(tabId, command, request)
-  if (nativeRoute) return runNativeLocalCommand(tabId, nativeRoute, command, request, signal)
-  // Long-polling wait commands validate session binding atomically inside the per-tab queue, then await changes outside
-  // the queue so status/stop commands in the same tab are never blocked behind an open wait.
-  if (command === 'pr-reviewers' && (request.action ?? 'status').toLowerCase() === 'wait') {
-    return queueMeetingCommand(tabId, () => validateMeetingCallerBinding(tabId, command, request)).then(async (checked) => {
-      if (!checked.ok) return checked.response
-      return waitHostTempReviewers(tabId, request.wait ?? 45, signal)
-    })
-  }
-  // A refresh can stage a new binding. Keep its validation and publication atomic with respect to other helpers in this tab.
-  return queueMeetingCommand(tabId, () => runMeetingCommand(tabId, command, request, signal, startReceipt?.agreed ?? null))
-    .then((result) => 'confirm' in result ? result.confirm() : result)
-}
-
-function followUpContext(tabId: string, session: PtySession): FollowUpMatchContext | null {
-  const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
-  if (!tab || tab.wslDistro || tab.remote || shuttingDown() || managedTabs.get(tabId)?.session !== session || session.status !== 'running') return null
-  const binding = session.bindingDiagnostic
-  const journal = meetingJournalTurns.get(tabId)
-  const reader = meetingReader(tabId)
-  return {
-    now: Date.now(),
-    native: !tab.cli,
-    boundSessionId: binding.kind === 'bound' ? binding.sessionId : null,
-    bindingReady: session.sessionBindingReady,
-    profileId: tab.workspaceProfileId,
-    journal: journal ? { sameSession: journal.session === session, sessionId: journal.sessionId, meetingId: journal.meetingId,
-      stopping: journal.stopping, promptsBefore: journal.promptsBefore, deliveryId: journal.deliveryId } : null,
-    desktopPromptCount: reader.desktopPromptCount,
-    confirmedDeliveryId: reader.confirmedDesktopDeliveryId,
-    personPromptActive: reader.activePersonPrompt !== null,
-    wake: meetingOutbox.inTurn(tabId),
-  }
-}
-
-function followUpCheckout(tabId: string): string | null {
-  const host = resolveMeetingHostTab(tabId)
-  return host.ok ? host.checkoutFolder : meetingParty(tabId).folder
-}
-
-async function askFollowUpConfirmation(tabId: string, meetingId: string, checkout: string | null, request: MeetingRequest, signal: AbortSignal, stillCurrent: () => boolean): Promise<boolean> {
+export async function askFollowUpConfirmation(tabId: string, meetingId: string, checkout: string | null, request: MeetingRequest, signal: AbortSignal, stillCurrent: () => boolean): Promise<boolean> {
   if (signal.aborted) return false
   const answer = tempReviewerConsentChain.then(async () => {
     const owner = sessionWindows.get(tabId) ?? mainWindow
@@ -14474,560 +10811,6 @@ async function askFollowUpConfirmation(tabId: string, meetingId: string, checkou
   signal.addEventListener('abort', cancel, { once: true })
   try { return await Promise.race([answer, canceled]) }
   finally { signal.removeEventListener('abort', cancel) }
-}
-
-type NativeDelivery = Awaited<ReturnType<typeof prepareNativeDelivery>>
-
-async function startHostedMeeting(tab: DesktopSessionTab, session: PtySession, request: MeetingRequest, fromPerson: boolean, delivery?: NativeDelivery): Promise<MeetingResponse> {
-  const tabId = tab.id
-  session.commitSessionBinding()
-  if (shuttingDown()) throw new Error('Desktop is closing.')
-  if (request.reviewers && !request.coWork) {
-    const host = resolveMeetingHostTab(tabId)
-    if (!host.ok) return host
-    const original = session.bindingDiagnostic
-    const conversation = session.lastSessionId
-    const profileId = host.profile.id
-    const problem = await meetingPreflight(host.profile, false)
-    if (problem) return { ok: false, message: problem }
-    if (request.changes !== null && (!request.changesRoot || !await isSameFolder(request.changesRoot, (await meetingReviewCommit(host.checkoutFolder)).project))) {
-      return { ok: false, message: 'Run -Changes from the host checkout.' }
-    }
-    // The same PTY can resume a different conversation while Git is reading the checkout.
-    const live = resolveMeetingHostTab(tabId)
-    const current = session.bindingDiagnostic
-    if (managedTabs.get(tabId)?.session !== session || session.status !== 'running' || shuttingDown()
-      || !live.ok || live.profile.id !== profileId || live.checkoutFolder !== host.checkoutFolder
-      || session.sessionBindingPending || session.lastSessionId !== conversation || current.kind !== original.kind
-      || (original.kind === 'bound' && (current.kind !== 'bound' || current.sessionId !== original.sessionId))) {
-      return { ok: false, message: 'The meeting host changed.' }
-    }
-  }
-  const meeting = meetingHub.start(request.coWork === true ? coWorkMeetingParty(tabId) : meetingParty(tabId), {
-    topic: request.topic, post: request.text, changes: request.changes, coWork: request.coWork === true,
-  }, meetingReader(tabId).usage)
-  if (delivery) deliveryGrants.set(tabId, { ...delivery, meetingId: meeting.id, expiresAt: Date.now() + DELIVERY_GRANT_MS })
-  const binding = session.bindingDiagnostic
-  if (fromPerson && !meeting.coWork && !delivery && !tab.cli && binding.kind === 'bound' && session.sessionBindingReady) {
-    followUpConfirmations.record(tabId, { meetingId: meeting.id, sessionId: binding.sessionId, profileId: tab.workspaceProfileId, now: Date.now() })
-  } else followUpConfirmations.clear(tabId)
-  linkTaskContext(tabId,{meetingId:meeting.id})
-  const pause = meetingRecipientPause(session)
-  // No reply can arrive until the person acts or the desktop verifies the recipient.
-  const nextStep = (tell: string): string => pause
-    ? `${tell}, and tell them this: "${meetingPauseForPerson(pause)}" Then end your turn; the replies arrive as your next message once messages can be sent to this conversation.`
-    : `${tell}, then end your turn; the replies arrive as your next message.`
-  if (request.reviewers === true) {
-    // Hold the first round from the moment the meeting exists.
-    const reviewers = await startMeetingReviewers({ meetingId: meeting.id, desktopTag: null, folder: null, hostTabId: tabId }).catch((error) => `Hidden reviewers could not be started: ${error instanceof Error ? error.message : String(error)}`)
-    return { ok: true, message: `Meeting ${meeting.id} is open. ${reviewers} ${nextStep('Tell the person the meeting id')}` }
-  }
-  const meetingName = meeting.coWork ? 'Co-work meeting' : 'Meeting'
-  const purpose = meeting.coWork ? 'work on it' : 'review it'
-  return { ok: true, message: `${meetingName} ${meeting.id} is open. ${nextStep(`Tell the person to say "join meeting ${meeting.id}" in each session that should ${purpose}`)}` }
-}
-
-/** Wait for the person outside the command queue, then refresh and start inside it. */
-async function confirmFollowUpStart(tabId: string, session: PtySession, request: MeetingRequest, attempt: FollowUpMeetingConfirmation,
-  scope: { cwd: string | null; checkout: string | null }, connection?: AbortSignal): Promise<MeetingResponse> {
-  const deadline = AbortSignal.timeout(Math.max(0, Math.min(120_000, attempt.expiresAt - Date.now())))
-  const signal = AbortSignal.any(connection ? [attempt.signal, deadline, connection] : [attempt.signal, deadline])
-  const stillCurrent = (): boolean => {
-    const context = followUpContext(tabId, session)
-    return context !== null && followUpConfirmations.isCurrent(tabId, attempt, context)
-      && session.sessionCwd === scope.cwd && followUpCheckout(tabId) === scope.checkout && !meetingHub.meetingOf(tabId)
-  }
-  try {
-    const approved = await askFollowUpConfirmation(tabId, attempt.meetingId, scope.checkout, request, signal, stillCurrent)
-    if (signal.aborted || !stillCurrent()) return FOLLOW_UP_CONFIRMATION_EXPIRED
-    if (!approved) return { ok: false, message: 'Desktop did not approve the follow-up meeting. Ask the person for a new message to start another meeting.' }
-    return await queueMeetingCommand(tabId, async () => {
-      if (signal.aborted) return FOLLOW_UP_CONFIRMATION_EXPIRED
-      await session.refreshSessionRecords(request.sessionId)
-      const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
-      if (!tab || signal.aborted || !stillCurrent()) {
-        return FOLLOW_UP_CONFIRMATION_EXPIRED
-      }
-      return startHostedMeeting(tab, session, request, false)
-    })
-  } catch (error) {
-    if (error instanceof MeetingError) return { ok: false, message: error.message }
-    return { ok: false, message: 'Desktop could not confirm the follow-up meeting. Ask the person for a new message to start another meeting.' }
-  } finally {
-    followUpConfirmations.finish(tabId, attempt)
-  }
-}
-
-async function runMeetingCommand(tabId: string, command: Exclude<MeetingCommand, 'retry-reviewer'>, request: MeetingRequest, signal: AbortSignal | undefined,
-  agreedStart: MeetingStartReceipt['agreed']): Promise<MeetingResponse | { confirm: () => Promise<MeetingResponse> }> {
-  const validated = await validateMeetingCallerBinding(tabId, command, request)
-  if (!validated.ok) return validated.response
-  const { currentTab, callerSession } = validated
-  try {
-    switch (command) {
-      case 'pr-reviewers': {
-        const action = (request.action ?? 'status').toLowerCase()
-        if (!currentTab.cli) {
-          const binding = callerSession?.bindingDiagnostic
-          if (!request.sessionId || binding?.kind !== 'bound' || binding.sessionId !== request.sessionId || !callerSession?.sessionBindingReady) {
-            return { ok: false, message: 'Temporary PR reviewers require one verified foreground CLI session.' }
-          }
-        }
-        if (action === 'start') {
-          return startTempReviewersCommand(currentTab, request.sessionId, request)
-        }
-        if (action === 'status') {
-          const group = tempReviewers.latestForHost(tabId)
-          if (!group) return { ok: false, message: 'No temporary PR reviewers have been started for this session.' }
-          const settled = tempReviewers.settledStateKey(group)
-          if (settled !== null) group.lastObservedHostSettledKey = settled
-          return { ok: true, message: tempGroupStatusPayload(group) }
-        }
-        if (action === 'wait') {
-          return waitHostTempReviewers(tabId, request.wait ?? 45, signal)
-        }
-        if (action === 'round') {
-          const group = tempReviewers.activeForHost(tabId)
-          if (!group) return { ok: false, message: 'No active temporary PR reviewers for this session.' }
-          const folder = managedTabs.get(tabId)?.session.sessionCwd ?? currentTab.worktree?.path ?? currentTab.launchWorktreePath ?? group.projectPath
-          return advanceGroupTempReviewers(group, folder, request.head ?? '', request.base, request.text, request.force ? { force: true } : undefined)
-        }
-        if (action === 'finish' || action === 'round-limit') {
-          const group = tempReviewers.latestForHost(tabId)
-          if (!group) return { ok: false, message: 'No temporary PR reviewers have been started for this session.' }
-          return finishGroupTempReviewers(group, action === 'finish' ? 'approved' : 'round-limit', request)
-        }
-        if (action === 'stop') {
-          const group = tempReviewers.activeForHost(tabId)
-          if (!group) {
-            const latest = tempReviewers.latestForHost(tabId)
-            return latest
-              ? { ok: true, message: tempGroupStatusPayload(latest) }
-              : { ok: true, message: JSON.stringify({ done: true, outcome: 'stopped', group: null }) }
-          }
-          return finishGroupTempReviewers(group, 'stopped')
-        }
-        return { ok: false, message: 'Unknown pr-reviewers action; expected start, status, wait, round, finish, round-limit, or stop.' }
-      }
-      case 'pr-start': {
-        if (currentTab.tempReviewer || currentTab.reviewer) return { ok: false, message: 'Start a PR loop from a regular session tab.' }
-        // Like a meeting join: only what the person typed in this conversation starts a loop.
-        const binding = callerSession?.bindingDiagnostic
-        if (!request.sessionId || binding?.kind !== 'bound' || binding.sessionId !== request.sessionId || !callerSession?.sessionBindingReady)
-          return { ok: false, message: 'Starting a PR loop requires one verified foreground CLI session.' }
-        const prompt = meetingReader(tabId).activePersonPrompt
-        const queue = prompt === null ? null : prQueueRequest(prompt)
-        if (queue) return setReviewQueueFromChat(currentTab, queue.kind === 'queue-on')
-        const asked = prompt === null ? null : prLoopRequest(prompt)
-        if (!asked) return { ok: false, message: 'Ask in a new message of your own, for example "review PR 287", "watch PR 286 and fix the review feedback" or "review new PRs in this repo".' }
-        return startPrLoopFromChat(currentTab, request.sessionId, asked)
-      }
-      case 'pr-review':
-      case 'pr-read': {
-        const binding = callerSession?.bindingDiagnostic
-        if (!request.sessionId || binding?.kind !== 'bound' || binding.sessionId !== request.sessionId || !callerSession?.sessionBindingReady)
-          return { ok: false, message: 'PR reviews require one verified foreground CLI session.' }
-        if (!followups || !prPosts) return { ok: false, message: 'PR loops are not running in the desktop.' }
-        const findGrant = (): FollowupGrant | null => followups?.list().find((candidate) => candidate.enabled && candidate.role === 'reviewer' && candidate.sessionId === request.sessionId) ?? null
-        let grant = findGrant()
-        // The first review prompt is typed before the loop can be enrolled (the session is proven only by its first
-        // prompt), so a first-turn call waits for that enrollment instead of failing.
-        const enrolling = grant ? undefined : reviewEnrollments.get(request.sessionId)
-        if (enrolling) { await Promise.race([enrolling, new Promise((resolveWait) => setTimeout(resolveWait, 60_000))]); grant = findGrant() }
-        if (command === 'pr-read') {
-          if (!grant || !validReviewerTask(grant.taskId, currentTab)) return { ok: false, message: 'This session has no active review loop.' }
-          try { return { ok: true, message: await readPrFeedbackPage(await githubCliApi(app.getPath('userData')), grant.repository, grant.number, request.page) } } catch { return { ok: false, message: 'The page could not be read. If the PR changed, restart pr-read from page one.' } }
-        }
-        let parsed: unknown
-        try { parsed = JSON.parse(request.text) } catch { return { ok: false, message: 'The review file must be JSON: {"body": "...", "comments": [...], "approve": false}.' } }
-        const fields = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null
-        if (!fields || Object.keys(fields).some((key) => !['body', 'comments', 'approve', 'checks', 'approveAnyway'].includes(key)) || (fields.approve !== undefined && typeof fields.approve !== 'boolean')
-          || (fields.approveAnyway !== undefined && typeof fields.approveAnyway !== 'boolean'))
-          return { ok: false, message: 'The review file takes only "body", "comments", "approve", "checks" and "approveAnyway".' }
-        // An approval says which checks ran. One that could not run here turns it into a comment, until the person says
-        // "approve anyway" in this tab, in a message of their own: the code under review cannot say it for them.
-        const list = (value: unknown): string[] | null => Array.isArray(value) && value.length <= 50 && value.every((item) => typeof item === 'string' && item.trim() && item.length <= 200) ? value.map((item) => (item as string).trim()) : null
-        const checks = fields.checks && typeof fields.checks === 'object' && !Array.isArray(fields.checks) ? fields.checks as Record<string, unknown> : null
-        const ran = checks ? list(checks.ran ?? []) : null, missing = checks ? list(checks.missing ?? []) : null
-        if (fields.checks !== undefined && (!ran || !missing || Object.keys(checks!).some((key) => key !== 'ran' && key !== 'missing'))) return { ok: false, message: '"checks" is {"ran": [...], "missing": [...]}: the checks you ran, and the ones that could not run here.' }
-        if (fields.approve === true && !ran?.length) return { ok: false, message: 'An approval says which checks you ran: add "checks": {"ran": [...], "missing": [...]}.' }
-        let approve = fields.approve === true, body = typeof fields.body === 'string' ? fields.body : ''
-        if (approve && missing?.length) {
-          const personSaid = /^\s*(?:ok(?:ay)?[\s,]+)?(?:please\s+)?approve\s+(?:it\s+)?anyway\b/i.test(meetingReader(tabId).activePersonPrompt ?? '') && !/\b(?:don'?t|do\s+not|not)\b/i.test(meetingReader(tabId).activePersonPrompt ?? '')
-          if (fields.approveAnyway === true && !personSaid) return { ok: false, message: 'Only the person approves despite missing checks: they say "approve anyway" in this tab themselves.' }
-          if (fields.approveAnyway === true && grant && missingChecks.get(grant.id) !== grant.checkedOut) return { ok: false, message: 'Post the review with its missing checks for this head first; the person decides after seeing it.' }
-          if (fields.approveAnyway === true) body = `${body.trim()}\n\nApproved anyway by the person; these checks could not run in the sandbox: ${missing.join(', ')}.`
-          else {
-            approve = false
-            const head = grant?.checkedOut ?? ''
-            body = `Not approved yet at ${head.slice(0, 12)}: nothing to change was found, but these checks could not run in the sandbox: ${missing.join(', ')}.\nRan: ${ran!.join(', ')}.\nThe person can say "approve anyway" in the review tab.`
-          }
-        }
-        // The checkout must still be clean and at the head the desktop presented when the review is posted.
-        const review = grant ? reviewerTasks.get(grant.taskId) : undefined, runner = await meetingGitRunner()
-        if (grant && review && validReviewerTask(grant.taskId, currentTab) && runner) {
-          const checkout = await reviewCheckoutState(runner, review.area).catch(() => null)
-          if (!checkout || checkout.head !== grant.checkedOut || !checkout.clean) return { ok: false, message: 'Your checkout has local changes or is not at the head the desktop prepared. Remove the files you added and restore the ones you changed (git show HEAD:<path> > <path>), then review again.' }
-        } else if (grant) return { ok: false, message: 'This review loop\'s checkout is not known to the desktop; start a new review.' }
-        try {
-          const held = fields.approve === true && !approve
-          const receipt = await prPosts.review(grant, request.sessionId, { body,
-            comments: (Array.isArray(fields.comments) ? fields.comments : fields.comments === undefined ? [] : null) as never, approve, heldApproval: held },
-          (head, base) => { if (grant) followups?.markReviewed(grant.id, head, base) },
-          () => { const current = grant ? followups?.grant(grant.id) : null; return Boolean(current?.enabled && current.role === 'reviewer' && current.sessionId === request.sessionId && followups?.authorized(current)) })
-          if (grant) { if (held && receipt.head) missingChecks.set(grant.id, receipt.head); else missingChecks.delete(grant.id) }
-          broadcastState()
-          if (held) return { ok: true, message: `Posted as a comment, not an approval, because ${missing!.join(', ')} could not run here: ${receipt.url ?? receipt.head}. Tell the person which checks are missing and that they can say "approve anyway" in this tab; then post the approval again with "approveAnyway": true.` }
-          return { ok: true, message: `Posted the ${receipt.kind === 'approval' ? 'approval' : 'review'} of ${receipt.head}${receipt.url ? `: ${receipt.url}` : '.'}` }
-        } catch (error) {
-          broadcastState()
-          return { ok: false, message: error instanceof PrPostRejected ? error.message : 'The desktop could not post the review.' }
-        }
-      }
-      case 'pr-reply': {
-        const binding = callerSession?.bindingDiagnostic
-        if (!request.sessionId || binding?.kind !== 'bound' || binding.sessionId !== request.sessionId || !callerSession?.sessionBindingReady)
-          return { ok: false, message: 'PR replies require one verified foreground CLI session.' }
-        if (!followups || !prPosts) return { ok: false, message: prPostsError ?? 'PR loops are not running in the desktop.' }
-        const grant = followups.list().find((candidate) => candidate.enabled && (candidate.role === 'author' || candidate.role === 'reviewer') && candidate.sessionId === request.sessionId) ?? null
-        try {
-          const sessionId = request.sessionId
-          const live = (): boolean => { const current = grant ? followups?.grant(grant.id) : null; return Boolean(current?.enabled && current.role === grant?.role && current.sessionId === sessionId && followups?.authorized(current)) }
-          const receipt = await prPosts.reply(grant, sessionId, { to: request.to ?? '', body: request.text }, live)
-          broadcastState()
-          return { ok: true, message: `Posted${receipt.url ? `: ${receipt.url}` : '.'}` }
-        } catch (error) {
-          broadcastState()
-          return { ok: false, message: error instanceof PrPostRejected ? error.message : 'The desktop could not post the reply.' }
-        }
-      }
-      case 'task-status':
-      case 'task-report': {
-        if (!tabSupportsTaskReporting(currentTab)) return { ok: false, message: 'This session does not support task reporting.' }
-        const binding = callerSession?.bindingDiagnostic
-        if (!request.sessionId || binding?.kind !== 'bound' || binding.sessionId !== request.sessionId || !callerSession?.sessionBindingReady) {
-          if (callerSession && !callerSession.sessionBindingPending && taskWarnings.warn(currentTab, 'binding')) broadcastState()
-          return { ok: false, message: 'Task reports require one verified foreground CLI session.' }
-        }
-        const store = workflows()
-        if (!store) {
-          broadcastState()
-          return { ok: false, message: workflowError ?? 'Task tracking is unavailable.' }
-        }
-        const tracked=store.active(request.sessionId)
-        if (tracked?.repositoryPath?.startsWith('wsl:'))
-          return {ok:false,message:'Open the original task conversation.'}
-        const reporting = command === 'task-report'
-        let task
-        try {
-          task = reporting ? store.report(request.sessionId, JSON.parse(request.text.replace(/^\uFEFF/, ''))) : store.active(request.sessionId)
-        } catch {
-          if (taskWarnings.warn(currentTab, reporting ? 'report' : 'status')) broadcastState()
-          return { ok: false, message: reporting ? 'Invalid, stale, or foreign task report.' : 'Task status could not be read.' }
-        }
-        taskWarnings.clear(tabId, 'binding', 'status')
-        if (reporting && task) {
-          taskWarnings.clear(tabId, 'report')
-          keepGoingTaskReported(request.sessionId, task)
-        }
-        broadcastState()
-        return { ok: Boolean(task), message: task ? JSON.stringify({ version:1,taskId: task.id, assignmentId: task.assignmentId, scopeRevision: task.scopeRevision, outcome: task.outcome }) : 'No active task is tracked.' }
-      }
-      case 'join': {
-        const session = callerSession
-        if (nativeHosts.hosting(tabId)) return { ok: false, message: NATIVE_HOST_BUSY }
-        if (!session || currentTab.cli || session.status !== 'running') return { ok: false, message: 'This Copilot session is not running. Resume it from the desktop.' }
-        if (request.sessionId === undefined && !session.sessionBindingReady) {
-          return { ok: false, message: meetingRecipientPause(session) === 'retained'
-            ? 'The helper could not identify this Copilot conversation. Close the other running conversations in the Copilot CLI sidebar, then ask to join again.'
-            : 'The helper could not identify this Copilot conversation, and the desktop has not verified it yet. Update Copilot CLI, or ask to join again in a moment.' }
-        }
-        const reader = meetingReader(tabId)
-        const prompt = reader.activePersonPrompt
-        const join = prompt === null ? null : joinRequest(prompt)
-        if (!join) return { ok: false, message: 'Ask to join by meeting ID in a new message in this conversation.' }
-        const target = meetingHub.views().find(meeting => meeting.id === join.id && meeting.stage !== 'closed')
-        if (!target) return { ok: false, message: `There is no open meeting ${join.id}.` }
-        if (target.hostTabId === tabId) return { ok: false, message: `This tab hosts meeting ${join.id}.` }
-        // Reject a full meeting before publishing a switch that would remove the preceding conversation's seat.
-        if (meetingReviewerPlacesUsed(join.id) >= MAX_MEETING_PARTICIPANTS && !target.participants.some(participant => participant.tabId === tabId)) {
-          return { ok: false, message: `Meeting ${join.id} already has ${MAX_MEETING_PARTICIPANTS} participants.` }
-        }
-        session.commitSessionBinding()
-        nativeHosts.release(tabId)
-        joinMeetingFromPrompt(tabId, join, reader.usage)
-        const pause = meetingRecipientPause(session)
-        const joined = target.coWork
-          ? `Joined co-work meeting ${join.id} as an attendee. Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace. Work within the scope your person authorized.`
-          : `Joined meeting ${join.id} as a reviewer.`
-        return { ok: true, message: `${joined}${pause ? ` Tell the person this, then end your turn: "${meetingPauseForPerson(pause)}"` : ''}` }
-      }
-      case 'start': {
-        const session = callerSession
-        const currentSession = managedTabs.get(tabId)?.session
-        if (nativeHosts.hosting(tabId)) return { ok: false, message: NATIVE_HOST_BUSY }
-        if (!currentSession) return rejectMissingMeetingSession(tabsState.tabs.find(tab => tab.id === tabId))
-        if (!session || currentSession !== session) return rejectMeetingStart('replaced')
-        if (session.status !== 'running') return rejectMeetingStart(session.status)
-        if (request.sessionId === undefined && !session.sessionBindingReady) {
-          return { ok: false, message: meetingRecipientPause(session) === 'retained'
-            ? 'This tab has several retained CLI sessions, but the helper did not identify its session. Update Copilot CLI, or close the other running conversations in the Copilot CLI sidebar, then ask again.'
-            : 'The helper did not identify its session, and the desktop has not verified this conversation yet. Update Copilot CLI, or ask again in a moment.' }
-        }
-        const reader = meetingReader(tabId)
-        const rejection = reader.startRejection
-        if (signal?.aborted) return { ok: false, message: 'The meeting request was cancelled.' }
-        if (request.coWork && (request.reviewers || agreedStart || rejection ||
-          !/^\s*(?:[/$]co-work(?:\s|$)|(?:please\s+)?(?:start|host|open)\s+(?:a\s+)?co-work meeting\b)/i.test(reader.activePersonPrompt ?? ''))) {
-          return { ok: false, message: 'Start co-work from a new request from the person, using the co-work skill and manual invitations.' }
-        }
-        if (agreedStart) {
-          const binding = session.bindingDiagnostic
-          if (binding.kind !== 'bound' || binding.sessionId !== agreedStart.destinationSessionId) return FOLLOW_UP_CONFIRMATION_EXPIRED
-          const promptEnd = reader.activePersonPromptEnd
-          const identifiedTurn = rejection
-            ? binding.sessionId === agreedStart.sessionId && meetingOutbox.inTurn(tabId) === agreedStart.wake
-            : promptEnd !== null && agreedStart.promptWasOnDisk?.(promptEnd)
-          if (!identifiedTurn) return FOLLOW_UP_CONFIRMATION_EXPIRED
-        }
-        if (rejection) {
-          const context = followUpContext(tabId, session)
-          if (context?.wake?.kind === 'agreed') {
-            if (followUpConfirmations.isConfirming(tabId)) return FOLLOW_UP_CONFIRMATION_PENDING
-            meetingHub.validateStart(tabId, request.text)
-            const attempt = followUpConfirmations.begin(tabId, context)
-            if (attempt) {
-              const scope = { cwd: session.sessionCwd, checkout: followUpCheckout(tabId) }
-              return { confirm: () => confirmFollowUpStart(tabId, session, request, attempt, scope, signal) }
-            }
-          }
-          const diagnostic = JSON.stringify({ tabId, tabSessionId: tabsState.tabs.find(candidate => candidate.id === tabId)?.lastSessionId ?? null,
-            sessionId: session.lastSessionId, monitor: session.monitorDiagnostic, binding: session.bindingDiagnostic,
-            ownership: session.bindingOwnershipDiagnostic, ...reader.diagnostic })
-          void writeAppLog(`Meeting start rejected: ${diagnostic}`).catch(() => {})
-          return { ok: false, message: `${rejection}\nDiagnostics: ${diagnostic}` }
-        }
-        const prompt = reader.activePersonPrompt
-        let delivery: NativeDelivery | undefined
-        if (!currentTab.cli && isDeliverPrRequest(prompt)) {
-          const target = readDeliveryTarget(request.text)
-          const binding = session.bindingDiagnostic
-          const cwd = session.sessionCwd
-          if (request.coWork || !target || !request.reviewers || request.changes !== null || binding.kind !== 'bound' || !session.sessionBindingReady || cwd === null) {
-            return { ok: false, message: 'Start the delivery meeting with reviewers, a bound plan target, and no attached changes.' }
-          }
-          delivery = await prepareNativeDelivery(resolve(cwd), currentTab.workspaceProfileId, binding.sessionId, target)
-          const currentCwd = session.sessionCwd
-          if (reader.activePersonPrompt !== prompt || managedTabs.get(tabId)?.session !== session
-            || session.bindingDiagnostic.kind !== 'bound' || session.bindingDiagnostic.sessionId !== binding.sessionId
-            || currentCwd === null || resolve(currentCwd) !== delivery.checkout) {
-            return { ok: false, message: 'The session or user request changed during delivery preflight.' }
-          }
-        }
-        nativeHosts.release(tabId)
-        return await startHostedMeeting(currentTab, session, request, true, delivery)
-      }
-      case 'round':
-      case 'propose-close': {
-        const current = meetingHub.meetingOf(tabId)
-        const delivery = deliveryGrants.get(tabId)
-        if (command === 'propose-close' && delivery && current?.id === delivery.meetingId) {
-          const target = readDeliveryTarget(request.text)
-          if (!target || target.repository !== delivery.target.repository || target.base !== delivery.target.base || target.head !== delivery.target.head) {
-            return { ok: false, message: 'The closing proposal must include the same delivery repository, base and task branch as the opening plan.' }
-          }
-        }
-        const hostSessionId = currentTab.lastSessionId
-        const scope = current ? `meeting/${current.id}` : null
-        const priorIds = scope && hostSessionId && deliveryJournal && !deliveryError
-          ? new Set(deliveryViews().filter(d => d.scope === scope && d.sessionId === hostSessionId && (d.state === 'queued' || d.state === 'uncertain')).map(d => d.id))
-          : null
-        const session = managedTabs.get(tabId)?.session
-        const reviewers = current && meetingReviewers.forMeeting(current.id)
-        if (reviewers && request.changes !== null && (!request.changesRoot || !await isSameFolder(request.changesRoot, reviewers.projectPath)
-          || managedTabs.get(tabId)?.session !== session || meetingHub.meetingOf(tabId)?.id !== current?.id)) {
-          return { ok: false, message: 'Run -Changes from the host checkout.' }
-        }
-        const message = meetingHub.post(tabId, command, request.text, request.changes)
-        const pendingWrite = current ? meetingWrites.get(current.id) : undefined
-        if (current && scope && hostSessionId && priorIds && priorIds.size > 0) {
-          // Wait for the new round's durable snapshot before cancelling the prior digest, so a write failure or abrupt exit
-          // cannot leave a restored meeting in the old host round with an already-cancelled handoff.
-          await pendingWrite
-          if (meetingWrites.blocked(current.id)) {
-            deferredHostReceipts.add({ meetingId: current.id, sessionId: hostSessionId, ids: priorIds })
-          } else if (deliveryJournal && !deliveryError) {
-            settleHostDelivery(deliveryJournal, scope, hostSessionId, priorIds)
-            broadcastState()
-          }
-        }
-        scheduleMeetingPump(0)
-        return { ok: true, message }
-      }
-      case 'end':
-        if (followUpConfirmations.isConfirming(tabId)) {
-          followUpConfirmations.clear(tabId)
-          return { ok: true, message: 'The follow-up confirmation was cancelled.' }
-        }
-        meetingHub.end(tabId)
-        deliveryGrants.delete(tabId)
-        followUpConfirmations.clear(tabId)
-        scheduleMeetingPump(0)
-        return { ok: true, message: 'The meeting is closed.' }
-      case 'status': {
-        const hosted = meetingHub.meetingOf(tabId)
-        const reviewers = hosted ? meetingReviewers.statusText(hosted.id) : ''
-        return { ok: true, message: reviewers ? `${meetingStatus(tabId)}\n${reviewers}` : meetingStatus(tabId) }
-      }
-      // Routed to the local review commands before this point.
-      case 'next':
-      case 'show':
-        return { ok: false, message: NATIVE_LOCAL_REVIEW_UNAVAILABLE }
-    }
-  } catch (error) {
-    if (error instanceof MeetingError) return { ok: false, message: error.message }
-    throw error
-  }
-}
-
-/** Where a party's meeting stands, for its `status` command: a tab's, or an outside host's. */
-function meetingStatus(partyId: string): string {
-  const current = meetingHub.meetingOf(partyId)
-  const view = current ? meetingHub.views().find((meeting) => meeting.id === current.id) : undefined
-  if (!view) return 'You are not in an open meeting.'
-  const rounds = view.round > view.maxRounds
-    ? `round ${view.round}, ${view.vote ? 'a close vote ' : ''}past the limit of ${view.maxRounds}`
-    : `round ${view.round} of at most ${view.maxRounds}`
-  const stage = view.coWork && view.stage === 'reviewing' && !view.vote ? (view.discussing ? 'discussion' : 'working') : view.stage
-  return `${view.coWork ? 'Co-work meeting' : 'Meeting'} ${view.id}: you are the ${current!.role}; ${rounds}, ${stage}${view.vote ? ' (vote)' : ''}; ${view.participants.length} ${view.coWork ? 'attendee(s)' : 'reviewer(s)'}. ${meetingWaitingOn(view, partyId)}`
-}
-
-function joinMeetingFromPrompt(tabId: string, request: NonNullable<ReturnType<typeof joinRequest>>, usage: MeetingTurnReader['usage']): void {
-  const party = meetingHub.isCoWork(request.id) ? coWorkMeetingParty(tabId) : meetingParty(tabId)
-  meetingHub.join(party, request.id, { role: request.role, usage })
-  linkTaskContext(tabId, { meetingId: request.id })
-}
-
-/**
- * A record of a session's event log. Live ones may be a prompt the person typed asking to join a meeting, and usage totals
- * add to the session's meeting cost. History supplies usage and diagnostic metadata, never authorization or joins.
- */
-function onMeetingRecord(tabId: string, line: string, live: boolean, recordEnd: number): void {
-  const reader = meetingReader(tabId)
-  const prompt = reader.consume(line, live, recordEnd, () => {
-    const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
-    if (tab && managedTabs.get(tabId)?.session.sessionBindingReady && taskWarnings.warn(tab, 'prompt')) broadcastState()
-  })
-  const usage = reader.takeUsageChange()
-  // Every prompt the CLI records is one the terminal sent, whatever conversation the tab is bound to; it may prove the last
-  // command started a turn. This holds while a switch waits for a helper call too, and whether that call is accepted or not.
-  if (prompt) promptDrafts.get(tabId)?.promptRecorded(prompt.content)
-  if (managedTabs.get(tabId)?.session.sessionBindingPending) return
-  if (usage) meetingHub.usage(tabId, usage)
-  // A live user.message proves the submitted prompt started a conversation turn rather than opening a slash-command dialog.
-  if (prompt) promptDrafts.get(tabId)?.commandOpensNoDialog()
-  // Every live prompt starts a turn, the desktop's and a meeting's too: any of them can end in edited files.
-  if (prompt) noteTurn((turns) => turns.promptStarted(tabId, prompt.content))
-  if (prompt && !prompt.desktop) { deliveryGrants.delete(tabId); followUpConfirmations.clear(tabId); desktopSendTakenOver(tabId) }
-  if (prompt?.desktop) {
-    desktopSendRecorded(tabId, prompt.content)
-    const delivery = meetingOutbox.inTurn(tabId)
-    if (delivery?.id && reader.confirmedDesktopDeliveryId === delivery.id) meetingHub.hostDeliveryConfirmed(tabId, delivery)
-  }
-  if (!prompt || prompt.desktop || prompt.content.startsWith(MEETING_MARKER_PREFIX)) return
-  endAutomatic(tabId,false)
-  const journalRun=meetingJournalTurns.get(tabId)
-  // A message the session recorded did arrive, whatever the person asks it next: only one it never recorded may be lost.
-  if(journalRun){
-    const arrived=journalRun.promptsBefore!==undefined&&reader.desktopPromptCount>journalRun.promptsBefore
-    const delivery=meetingOutbox.turnEnded(tabId)
-    const again=arrived&&delivery?meetingHub.takenOver(tabId,delivery):null
-    if(again)meetingTurnsTakenOver.set(tabId,again)
-    endMeetingJournal(tabId,arrived)
-    reader.cancelExpectedDesktopPrompt()
-  }
-  const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
-  const session = managedTabs.get(tabId)?.session
-  if (tab?.lastSessionId && session?.sessionBindingReady && tabSupportsTaskReporting(tab)) {
-    const store = workflows()
-    if (store) {
-      try {
-        store.submitted(tab.lastSessionId, tab.workspaceProfileId, prompt.content, taskContext(tab))
-        taskWarnings.clear(tabId)
-      } catch (error) {
-        taskWarnings.warn(tab, error instanceof WorkflowTaskLimitError ? 'capacity' : 'save')
-      }
-    }
-    broadcastState()
-  }
-  const request = joinRequest(prompt.content)
-  if (!request) return
-  const { id } = request
-  if (!meetingHub.isOpen(id)) { showNotification('Copilot CLI Desktop', `There is no open meeting ${id}.`); return }
-  if (!nativeHosts.release(tabId)) { showNotification('Copilot CLI Desktop', 'This session hosts a local review. End that review before it joins another meeting.'); return }
-  try { joinMeetingFromPrompt(tabId, request, reader.usage) }
-  catch (error) {
-    if (!(error instanceof MeetingError)) throw error
-    showNotification('Copilot CLI Desktop', error.message)
-  }
-}
-
-/**
- * A session's answer to a meeting message. A local review's receipt counts it only when it is provably this round's:
- * the recorded prompt, a final answer of its own, and a reply the meeting still owed. Anything less is recorded as any
- * reply is and leaves the seat uncounted, as a manual "use this answer" does.
- */
-function completeMeetingTurn(tabId: string, delivery: MeetingDelivery, reply: string, turn: CompletedTurn | null): void {
-  const counted = delivery.kind === 'post' && verifiedMeetingReply(turn, delivery) && meetingHub.awaits(tabId, delivery)
-  const reviewer = counted ? meetingCopilotSeatOf(tabId) : null
-  const reader = reviewer && reviewer.group.meetingId === delivery.meetingId ? nativeReviewerSession(reviewer.seat) : null
-  meetingHub.turnCompleted(tabId, delivery, reply)
-  if (reader) guestMailbox.localReview.reply(reader, delivery.round)
-}
-
-/** The session went idle: a prompt the desktop typed (if that is what it answered) is done. */
-function onMeetingIdle(tabId: string): void {
-  const turn = meetingReaders.get(tabId)?.finish() ?? null
-  settleDesktopSend(tabId, turn, managedTabs.get(tabId)?.session.sessionBindingPending === true)
-  if (turn && !turn.desktop && !turn.failure && turn.reply.trim()) { sessionAnswers.set(tabId, { text: turn.reply, at: Date.now() }); broadcastState() }
-  if (managedTabs.get(tabId)?.session.sessionBindingPending) return
-  const delivery = meetingOutbox.turnEnded(tabId)
-  // A closed meeting is never asked again: its agreed close's turn, however it ended, was the follow-up's only chance.
-  followUpConfirmations.wakeEnded(tabId, delivery)
-  // WSL turn completion is proved by the Linux log, independently of terminal activity.
-  if (!automaticTurns.get(tabId)?.digest) endAutomatic(tabId,Boolean(turn?.desktop)&&!turn?.failure)
-  // Only a turn confirmed as the typed prompt answers it; otherwise the reviewer stays awaited and the handoff uncertain.
-  const reply = confirmedMeetingReply(turn)
-  if (delivery && reply !== null && turn?.failure) meetingHub.turnFailed(tabId, delivery, turn.failure)
-  else if (delivery && reply !== null) completeMeetingTurn(tabId, delivery, reply, turn)
-  else if (delivery) {
-    clearTimeout(meetingPromptChecks.get(tabId)); meetingPromptChecks.delete(tabId)
-    meetingReaders.get(tabId)?.cancelExpectedDesktopPrompt()
-    void writeAppLog(`Meeting ${delivery.meetingId}: session ${tabId} went idle without recording the typed message; the handoff is uncertain.`).catch(() => {})
-  }
-  endMeetingJournal(tabId,reply !== null)
-  const takenOver = meetingTurnsTakenOver.get(tabId)
-  if (takenOver) { meetingTurnsTakenOver.delete(tabId); meetingHub.askAgain(tabId, takenOver) }
-  scheduleMeetingPump(0)
-}
-
-function forgetMeetingSession(tabId: string): void {
-  automationCloses.forget(tabId)
-  nativeHosts.end(tabId)
-  meetingHub.closeChatsForOwner(tabId)
-  endDesktopSends(tabId, 'closed')
-  deliveryGrants.delete(tabId)
-  followUpConfirmations.clear(tabId)
-  meetingTurnsTakenOver.delete(tabId)
-  clearTimeout(meetingPromptChecks.get(tabId)); meetingPromptChecks.delete(tabId)
-  endAutomatic(tabId,false)
-  endMeetingJournal(tabId,false)
-  sessionLastOutputAt.delete(tabId)
-  meetingHub.leave(tabId)
-  meetingOutbox.forget(tabId)
-  taskWarnings.clear(tabId)
-  meetingReaders.delete(tabId)
-  sessionAnswers.delete(tabId)
 }
 
 /** Reads the session's name and acts on it: an unnamed tab takes Copilot's name, and a named one renames the session. */
@@ -15242,7 +11025,7 @@ interface SessionCloseOptions {
   sender?: CloseSummarySender
 }
 
-async function closeSessionTab(tabId: string, options: SessionCloseOptions = {}): Promise<DesktopState> {
+export async function closeSessionTab(tabId: string, options: SessionCloseOptions = {}): Promise<DesktopState> {
   if (options.automation && (inputTransitionPending(tabId) || !options.automation())) return snapshot()
   const previous = worktreeCloses.get(tabId)
   if (previous) return previous.result
@@ -16529,7 +12312,7 @@ function copilotTab(tab: Pick<DesktopSessionTab, 'cli' | 'sideChat'>): boolean {
 }
 
 /** A session that runs in the workspace folder itself, not in a worktree of its own (one it was given or the desktop made). */
-function runsInWorkspaceFolder(tab: Pick<DesktopSessionTab, 'launchWorktree' | 'launchWorktreePath'>): boolean {
+export function runsInWorkspaceFolder(tab: Pick<DesktopSessionTab, 'launchWorktree' | 'launchWorktreePath'>): boolean {
   return tab.launchWorktree !== true && !tab.launchWorktreePath
 }
 
@@ -18116,7 +13899,7 @@ async function restoreMeetings(): Promise<void> {
   }
 }
 
-function observe(operation: Promise<unknown>, context: string): void {
+export function observe(operation: Promise<unknown>, context: string): void {
   void operation.catch((error) => writeAppLog(`${context}: ${String(error)}`))
 }
 
@@ -21584,7 +17367,7 @@ ipcMain.handle('desktop:automation-pause',async(event,paused:unknown,projectId:u
   if(request!==automaticPauseRequest)throw new Error('Pause changed while resuming; try again')
   await controller.setPaused(paused,project);broadcastState()
 })
-function canControlSessionChat(event: IpcMainInvokeEvent, tabId: string): boolean {
+export function canControlSessionChat(event: IpcMainInvokeEvent, tabId: string): boolean {
   return ownsSessionTerminal(event, tabId) && (event.sender !== mainWindow?.webContents || mainChatOwnerTabId() === tabId)
 }
 
@@ -21970,7 +17753,7 @@ function validGitFilePath(path: unknown): string {
   return path
 }
 
-function hasActiveReservedTurn(tabId: string): boolean {
+export function hasActiveReservedTurn(tabId: string): boolean {
   return automaticTurns.has(tabId) || meetingJournalTurns.has(tabId) || desktopSendTurns.has(tabId) || desktopSendsStarting.has(tabId)
 }
 
