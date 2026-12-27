@@ -64,6 +64,22 @@ test('delivery history identifies each original repository and action after a ru
   assert.doesNotMatch(html,/Investigate issue #1/)
 })
 
+test('Resume explains assignment catch-up and Start follows the preview’s own project pause',()=>{
+  const rule={id:'rule',revision:'rev',projectId:'proj-b',scopeKey:'a'.repeat(64),repository:'org/repo',
+    template:'assigned-issue' as const,actors:[],mode:'preview' as const,seen:{},activatedAt:1,health:'preview',
+    launches:0,day:0,dayLaunches:0,dailyLimit:3}
+  const preview={id:'preview',ruleId:'rule',revision:'rev',key:'github/org/repo/issue/1',
+    version:'version',title:'Bug',summary:'Summary',createdAt:1,state:'preview' as const}
+  const render=(paused:boolean,pausedProjects:string[])=>renderToStaticMarkup(
+    <WorkflowAutomations profiles={[profile('proj-a'),profile('proj-b')]} rules={[rule]} previews={[preview]} paused={paused} pausedProjects={pausedProjects}/>)
+  const active=render(false,['proj-a'])
+  assert.match(active,/Resume.*pending.*assignments/i)
+  assert.match(active,/Off.*skips.*assignments/i)
+  assert.match(active,/<button type="button">Start selected preview<\/button>/)
+  for(const html of [render(true,[]),render(false,['proj-b'])])
+    assert.match(html,/<button disabled="" type="button">Start selected preview<\/button>/)
+})
+
 const profile = (id: string, name = id): WorkspaceProfile => ({
   id,
   name,
