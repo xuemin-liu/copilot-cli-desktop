@@ -175,11 +175,11 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
               </span>
               {!poppedOutTabIds.includes(tab.id) && <SessionTitleButton tab={tab}
                 onError={message => setTerminalError(message ? { id: tab.id, message } : null)} />}
-              {!tab.tempReviewer && !tab.reviewer && toolsControl}
-              <span className="terminal-pull-action-slot" id={terminalPullActionSlot(tab.id)} />
               {tab.wslDistro && visible && (tab.remote || toolbarObscured || poppedOutTabIds.includes(tab.id)
                 ? <span className="side-chat-badge">{tab.remote && 'Remote via '}WSL · {tab.wslDistro}</span>
                 : <WslSessionInfo tab={tab} distro={tab.wslDistro} tools={tab.wslSessionTools} chat={tab.wslChat} cli={tab.cli ?? 'copilot'} allowAll={tab.otherCliConfig?.approval === 'allow-all'} shellOnly={tab.terminalShellOnly === true} />)}
+              {!tab.tempReviewer && !tab.reviewer && toolsControl}
+              <span className="terminal-pull-action-slot" id={terminalPullActionSlot(tab.id)} />
               {tab.wslDistro && !tab.remote && visible && !poppedOutTabIds.includes(tab.id) && <AttachFiles tab={tab} />}
               {!poppedOutTabIds.includes(tab.id) && <CodexTerminalControl tab={tab}
                 onError={message => setTerminalError(message ? { id: tab.id, message } : null)} />}

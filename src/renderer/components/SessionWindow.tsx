@@ -50,13 +50,19 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
   const keepGoingShown = keepGoingAvailable(tab) && (keepGoingPanel || keepGoing !== undefined
     || schedules.some(view => view.sessionId === scheduleRecipient(tab) && (view.state === 'active' || view.pending !== null)))
   const showDesktop = desktopControl && showDesktopControl(tab, desktopControl.allowed, desktopControl.ready, desktopControl.view)
+  const hasTools = Boolean(toolsControl)
+  const wslInfo = tab.wslDistro && !tab.remote && (
+    <WslSessionInfo tab={tab} distro={tab.wslDistro} tools={tab.wslSessionTools} chat={tab.wslChat} cli={tab.cli ?? 'copilot'}
+      allowAll={tab.otherCliConfig?.approval === 'allow-all'} shellOnly={tab.terminalShellOnly === true} detached />
+  )
   return <main className="session-window" aria-label={`Session window: ${tab.title}`}>
     <header className="session-pane-header">
       <span className="session-pane-title" title={tab.title}>{tab.title}</span>
+      {hasTools && wslInfo}
       {toolsControl}
       <SessionTitleButton key={tab.id} tab={tab} onError={setToolError} />
       {tab.wslDistro && tab.remote && <span className="side-chat-badge">Remote via WSL · {tab.wslDistro}</span>}
-      {tab.wslDistro && !tab.remote && <WslSessionInfo tab={tab} distro={tab.wslDistro} tools={tab.wslSessionTools} chat={tab.wslChat} cli={tab.cli ?? 'copilot'} allowAll={tab.otherCliConfig?.approval === 'allow-all'} shellOnly={tab.terminalShellOnly === true} detached />}
+      {!hasTools && wslInfo}
       {tab.wslDistro && !tab.remote && <AttachFiles tab={tab} />}
       {gitControl}
       <span className="terminal-pull-action-slot" id={terminalPullActionSlot(tab.id)} />
