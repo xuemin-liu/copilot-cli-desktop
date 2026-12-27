@@ -46,23 +46,23 @@ async function setup(){
     assign:(id=assignments.length+1)=>{issue.updated_at=new Date(now+1).toISOString();assignments.push({id,event:'assigned',actor:{id:7},assignee:{id:8},issue:{number:1},created_at:new Date(now+1).toISOString()})},
   }
 }
-test('Linux baseline failure holds only its rule and does not replay paused events after restart',async()=>fixture(async h=>{
+test('Linux CI baseline failure holds only its rule and does not replay paused checks after restart',async()=>fixture(async h=>{
   const owner='1'.repeat(64)
   let available=true
   h.host.source=async project=>{
     if (project==='linux'&&!available) throw new Error('Distribution not running')
     return project==='linux'?{api:h.host.api,owner}:{api:h.host.api}
   }
-  await h.store.configure('linux','owner/repo','assigned-issue',['assigner'])
-  await h.store.configure('native','owner/repo','default-ci',['actions'])
+  await h.store.configure('linux','owner/repo','default-ci',['actions'])
+  await h.store.configure('native','owner/repo','assigned-issue',['assigner'])
   for(const rule of h.store.rules()) await h.store.setMode(rule.id,'automatic')
   await h.store.setPaused(true)
   available=false
   h.reopen()
-  h.assign()
+  h.fail(1)
   await h.store.setPaused(false)
   assert.equal(h.store.rules().find(r=>r.owner)?.held,true)
-  h.fail(1)
+  h.assign()
   h.advance()
   await h.store.tick()
   assert.equal(h.launches(),1)
@@ -72,10 +72,38 @@ test('Linux baseline failure holds only its rule and does not replay paused even
   assert.equal(h.store.rules().find(r=>r.owner)?.held,false)
   assert.equal(h.launches(),1)
   h.host.source=async project=>project==='linux'?{api:h.host.api,owner:'2'.repeat(64)}:{api:h.host.api}
-  h.assign()
+  h.fail(2)
   h.advance()
   await h.store.tick()
   assert.equal(h.launches(),1)
+}))
+
+test('a sleeping Linux source retries missed assignments after Resume without switching accounts',async()=>fixture(async h=>{
+  let owner='1'.repeat(64),available=true
+  h.host.source=async()=>{
+    if(!available)throw new Error('Distribution not running')
+    return {api:h.host.api,owner}
+  }
+  await assignedRule(h)
+  const rule=h.store.rules()[0]!
+  await h.store.setPaused(true,'project')
+  h.assign()
+  available=false
+  await h.store.setPaused(false,'project')
+  await h.store.tick()
+  assert.equal(h.store.rules()[0]!.revision,rule.revision)
+  assert.equal(h.store.rules()[0]!.health,'source unavailable')
+  assert.equal(h.store.previews().length,0)
+  h.reopen()
+  available=true
+  owner='2'.repeat(64)
+  await h.store.tick()
+  assert.equal(h.launches(),0)
+  assert.match(h.store.rules()[0]!.health,/GitHub polling changed/)
+  owner=rule.owner!
+  h.advance();await h.store.tick()
+  assert.equal(h.launches(),1)
+  assert.equal(h.store.previews()[0]!.revision,rule.revision)
 }))
 
 test('a new default branch commit during issue preflight retries the assignment at its new head',async()=>fixture(async h=>{
@@ -190,7 +218,8 @@ test('Automatic never starts a replacement, even after a refused manual start an
   await h.store.startPreview(next.id)
   assert.equal(h.store.previews()[0]!.refusal,'Not ready')
   h.host.launch=launch
-  h.reopen();h.advance();await h.store.tick()
+  await h.store.setPaused(true)
+  h.reopen();h.advance();await h.store.setPaused(false);await h.store.tick()
   assert.equal(h.launches(),0)
   assert.equal(h.store.rules()[0]!.launches,0)
   assert.equal(h.store.previews().length,2)
@@ -829,7 +858,246 @@ for(const outcome of ['refused','started','uncertain'] as const)
     assert.equal(attempts.length,outcome==='refused'?2:1)
     assert.equal(h.launches(),outcome==='uncertain'?0:1)
   }))
-test('global/project pause persists and resume baselines accumulated events',async()=>fixture(async h=>{
+/** A repository with several assigned issues, including direct reads to revalidate a queued start. */
+function issueQueue(h:Awaited<ReturnType<typeof setup>>){
+  const api=h.host.api
+  const issues=new Map<number,typeof h.issue & {actor:number}>()
+  h.host.api=async(path,paged)=>{
+    if(path===issueList)return [[...issues.values()].filter(i=>i.state==='open'&&i.assignees.some(a=>a.id===8))]
+    const number=Number(/\/issues\/(\d+)/.exec(path)?.[1])
+    const issue=issues.get(number)
+    if(!issue)return api(path,paged)
+    if(path===issueEvents(number))return [[{id:number,event:'assigned',actor:{id:issue.actor},assignee:{id:8},created_at:issue.updated_at}]]
+    if(path==='repos/owner/repo/issues/'+number)return issue
+    return api(path,paged)
+  }
+  return (number:number,actor=7)=>{
+    const issue={...h.issue,number,actor,updated_at:new Date(h.host.now!()).toISOString()}
+    issues.set(number,issue)
+    return issue
+  }
+}
+
+for(const scope of [undefined,'project'])test(`a ${scope??'global'} pause keeps pending deliveries and catches up once after restart`,async()=>fixture(async h=>{
+  const assign=issueQueue(h)
+  assign(1)
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'],undefined,deliveryChoice)
+  const first=h.store.rules()[0]!
+  await h.store.setMode(first.id,'automatic',first.revision)
+  const rule=h.store.rules()[0]!
+  h.host.ready=()=>false
+  assign(2)
+  const closed=assign(3),removed=assign(4)
+  await h.store.tick()
+  const pending=h.store.previews().find(p=>p.key.endsWith('/2'))!
+  const seen=observedVersions(h.path,rule.id)
+  assert.equal(seen.size,4)
+  await h.store.setPaused(true,scope)
+  h.advance()
+  closed.state='closed';removed.assignees=[]
+  assign(5);assign(6,999)
+  h.reopen()
+  h.host.ready=()=>true
+  assert.equal(h.store.paused('project'),true)
+  await h.store.tick()
+  await assert.rejects(h.store.startPreview(pending.id),/Check automatic work/)
+  assert.equal(h.launches(),0)
+  assert.equal(h.store.previews().length,3)
+  await h.store.setPaused(false,scope)
+  assert.deepEqual(h.store.rules()[0],rule)
+  assert.deepEqual(observedVersions(h.path,rule.id),seen)
+  await h.store.tick()
+  assert.equal(h.launches(),2)
+  h.reopen();h.advance();await h.store.tick()
+  assert.equal(h.launches(),2)
+  assert.equal(h.store.previews().find(p=>p.id===pending.id)?.state,'started')
+  assert.deepEqual(h.store.previews().map(p=>[p.key.split('/').at(-1),p.state]),
+    [['5','started'],['4','stale'],['3','stale'],['2','started']])
+}))
+
+for(const first of [undefined,'project'])test(`Preview waits for both pauses when ${first??'global'} resumes first`,async()=>fixture(async h=>{
+  const assign=issueQueue(h)
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  assign(1);await h.store.tick()
+  const preview=h.store.previews()[0]!
+  await h.store.setPaused(true)
+  await h.store.setPaused(true,'project')
+  assign(2)
+  await h.store.setPaused(false,first)
+  await h.store.tick()
+  await assert.rejects(h.store.startPreview(preview.id),/Check automatic work/)
+  assert.deepEqual(h.store.previews(),[preview])
+  await h.store.setPaused(false,first?undefined:'project')
+  await h.store.tick()
+  assert.equal(h.store.previews().length,2,'poll immediately even inside the previous poll interval')
+  assert.equal(h.launches(),0)
+  await h.store.startPreview(preview.id)
+  h.advance();await h.store.tick()
+  assert.equal(h.launches(),1)
+  assert.deepEqual(h.store.previews().map(p=>p.state),['preview','started'])
+}))
+
+test('caught-up assignments share existing owners, worker slots and the daily budget',async()=>fixture(async h=>{
+  const assign=issueQueue(h)
+  await assignedRule(h)
+  const rule=h.store.rules()[0]!
+  h.store.setLimits(rule.id,rule.revision,'',1,1,true)
+  await h.store.configure('other','owner/repo','assigned-issue',['assigner'])
+  await h.store.setPaused(true,'project')
+  assign(1);assign(2);assign(3)
+  await h.store.tick()
+  await h.store.startPreview(h.store.previews().find(p=>p.key.endsWith('/1'))!.id)
+  h.host.ready=()=>false
+  await h.store.setPaused(false,'project')
+  await h.store.tick()
+  const states=()=>h.store.previews().filter(p=>p.ruleId===rule.id).reverse().map(p=>p.state)
+  assert.deepEqual(states(),['preview','preview','preview'])
+  h.host.ready=()=>true
+  await h.store.tick()
+  assert.deepEqual(states(),['overlap','started','preview'])
+  assert.ok(h.store.previews().find(p=>p.ruleId===rule.id&&p.state==='preview')?.waitUntil)
+  await h.store.setPaused(true);h.reopen();await h.store.setPaused(false)
+  await h.store.tick()
+  assert.equal(h.launches(),2)
+  h.advance(86400000);await h.store.tick()
+  assert.deepEqual(states(),['overlap','started','started'])
+  assert.equal(h.launches(),3)
+}))
+
+test('Off during a pause discards queued issue work and skips assignments received while Off',async()=>fixture(async h=>{
+  const assign=issueQueue(h)
+  await assignedRule(h)
+  const rule=h.store.rules()[0]!
+  h.host.ready=()=>false
+  assign(1);await h.store.tick()
+  const old=h.store.previews()[0]!
+  await h.store.setPaused(true)
+  await h.store.setMode(rule.id,'off')
+  assign(2)
+  await h.store.setMode(rule.id,'automatic')
+  assign(3)
+  await h.store.setPaused(false)
+  h.host.ready=()=>true
+  await h.store.tick()
+  await assert.rejects(h.store.startPreview(old.id),/stale/)
+  assert.equal(h.launches(),1)
+  assert.deepEqual(h.store.previews().map(p=>p.key.split('/').at(-1)),['3','1'])
+}))
+
+test('a failed CI refresh leaves the project paused and assignment history intact for retry',async()=>fixture(async h=>{
+  const assign=issueQueue(h)
+  await assignedRule(h)
+  await h.store.configure('project','owner/repo','default-ci',['actions'])
+  h.host.ready=()=>false
+  assign(1);await h.store.tick()
+  const rule=h.store.rules().find(r=>r.template==='assigned-issue')!
+  const before=observedVersions(h.path,rule.id),pending=h.store.previews()
+  await h.store.setPaused(true,'project')
+  assign(2)
+  const api=h.host.api
+  h.host.api=async(path,paged)=>{if(path.includes('/check-runs'))throw new Error('CI unavailable');return api(path,paged)}
+  await assert.rejects(h.store.setPaused(false,'project'),/CI unavailable/)
+  assert.equal(h.store.paused('project'),true)
+  assert.deepEqual(h.store.rules().find(r=>r.id===rule.id),rule)
+  assert.deepEqual(observedVersions(h.path,rule.id),before)
+  assert.deepEqual(h.store.previews(),pending)
+  h.host.api=api;h.host.ready=()=>true
+  await h.store.setPaused(false,'project')
+  await h.store.tick()
+  assert.equal(h.launches(),2)
+}))
+
+for(const phase of ['poll','automatic','manual'])test(`a rapid pause and Resume cancels the in-flight ${phase} assignment read`,async()=>fixture(async h=>{
+  await assignedRule(h)
+  h.assign()
+  if(phase!=='poll'){
+    h.host.ready=()=>false
+    await h.store.tick()
+    h.host.ready=()=>true
+  }
+  const id=h.store.previews()[0]?.id
+  h.block(async()=>{await h.store.setPaused(true,'project');await h.store.setPaused(false,'project')})
+  if(phase==='manual')await h.store.startPreview(id!)
+  else await h.store.tick()
+  assert.equal(h.launches(),0)
+  assert.deepEqual(h.store.previews().map(p=>p.id),id?[id]:[])
+  await h.store.tick()
+  assert.equal(h.launches(),1)
+  assert.equal(h.store.previews().length,1)
+}))
+
+for(const phase of ['before creation','after creation','other project'])test(`issue launch authorization after pause and Resume: ${phase}`,async()=>fixture(async h=>{
+  await assignedRule(h)
+  const launch=h.host.launch,other=phase==='other project'
+  let stillAuthorized:boolean|undefined
+  h.host.launch=async(...args)=>{
+    const scope=other?'other':undefined
+    await h.store.setPaused(true,scope)
+    await h.store.setPaused(false,scope)
+    stillAuthorized=args[2]()
+    if(phase==='before creation')throw new AutomationLaunchRefused('Cancelled')
+    if(phase==='after creation')throw new Error('Lost receipt')
+    return launch(...args)
+  }
+  h.assign();await h.store.tick()
+  assert.equal(stillAuthorized,other)
+  assert.equal(h.store.previews()[0]?.state,other?'started':phase==='before creation'?'preview':'uncertain')
+  assert.equal(h.store.rules()[0]?.dayLaunches,phase==='before creation'?0:1)
+  h.host.launch=launch
+  h.reopen();h.advance();await h.store.tick()
+  assert.equal(h.launches(),phase==='after creation'?0:1)
+  assert.equal(h.store.previews().length,1)
+}))
+
+for(const mode of ['preview','automatic'] as const)for(const pauseAgain of [false,true])
+  test(`legacy held ${mode} assignment safely takes one baseline${pauseAgain?' after another pause':''}`,async()=>fixture(async h=>{
+    await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+    if(mode==='automatic')await h.store.setMode(h.store.rules()[0]!.id,mode)
+    h.host.ready=()=>false
+    h.assign();await h.store.tick()
+    const old=h.store.previews()[0]!
+    const held={...h.store.rules()[0]!,revision:randomUUID(),held:true,exhaustedOnUpgrade:mode==='preview'?true:undefined}
+    const db=new DatabaseSync(h.path)
+    try{
+      // A failed Resume in an older build changed the revision and erased all observations.
+      db.prepare('UPDATE rules SET value=? WHERE id=?').run(JSON.stringify(held),held.id)
+      db.prepare('DELETE FROM observations WHERE rule=?').run(held.id)
+    }finally{db.close()}
+    h.reopen()
+    h.host.ready=()=>true
+    if(pauseAgain){await h.store.setPaused(true);await h.store.setPaused(false)}
+    assert.equal(h.store.rules()[0]!.held,true)
+    await h.store.tick()
+    const recovered=h.store.rules()[0]!
+    assert.equal(recovered.held,false)
+    assert.equal(recovered.mode,mode)
+    if(mode==='preview')assert.match(recovered.health,/previously exhausted/)
+    assert.equal(observedVersions(h.path,held.id).size,1)
+    await assert.rejects(h.store.startPreview(old.id),/stale/)
+    h.advance();await h.store.tick()
+    assert.equal(h.launches(),0)
+    assert.deepEqual(h.store.previews(),[old])
+    h.assign();h.advance();await h.store.tick()
+    assert.equal(h.store.previews().length,2)
+    assert.equal(h.launches(),mode==='automatic'?1:0)
+  }))
+
+test('a resumed poll reports the assigned issue limit and retries when the count drops',async()=>fixture(async h=>{
+  const assign=issueQueue(h)
+  await assignedRule(h)
+  await h.store.setPaused(true)
+  const issues=Array.from({length:31},(_,i)=>assign(i+1))
+  await h.store.setPaused(false)
+  await h.store.tick()
+  assert.match(h.store.rules()[0]!.health,/30 open issues/)
+  assert.equal(h.store.previews().length,0)
+  for(const issue of issues.slice(1))issue.state='closed'
+  h.advance();await h.store.tick()
+  assert.equal(h.store.rules()[0]!.health,'automatic')
+  assert.equal(h.launches(),1)
+}))
+
+test('global/project pause persists and resume baselines accumulated CI events',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','default-ci',['actions']);await h.store.setMode(h.store.rules()[0]!.id,'automatic')
   await h.store.setPaused(true);assert.equal(h.interrupts(),1);h.reopen();assert.equal(h.store.paused('project'),true)
   h.advance();h.fail(1);await h.store.tick();assert.equal(h.store.previews().length,0)
@@ -1034,20 +1302,23 @@ async function upgradeSaturatedDelivery(h:Awaited<ReturnType<typeof setup>>):Pro
   h.advance();h.assign(42);h.advance();h.reopen()
 }
 
-for (const project of [undefined,'project']) test(`resuming a ${project??'global'} pause replaces the v1 upgrade cutoff`,async()=>fixture(async h=>{
+for (const project of [undefined,'project']) test(`resuming a ${project??'global'} pause keeps the v1 assignment cutoff`,async()=>fixture(async h=>{
   await upgradeSaturatedDelivery(h)
+  const cutoff=h.store.rules()[0]!.upgradeCutoff
+  assert.ok(cutoff)
+  await h.store.setPaused(true,project)
+  await h.store.setPaused(false,project)
+  await h.store.tick()
+  assert.equal(h.store.rules()[0]!.upgradeCutoff,cutoff)
+  assert.equal(h.store.previews().length,0,'the pre-upgrade reassignment is still skipped')
   await h.store.setPaused(true,project)
   h.advance();h.assign(43);h.advance()
-  // The issue is closed during the baseline scan and reopens with the same assignment.
-  const api=h.host.api
-  h.host.api=async(path,paged)=>path.includes('/issues?')?[[]]:api(path,paged)
   await h.store.setPaused(false,project)
-  h.host.api=api
   h.reopen();await h.store.tick()
-  assert.equal(h.launches(),0)
-  assert.equal(h.store.previews().length,0)
-  h.assign(44);h.advance();await h.store.tick()
-  assert.equal(h.launches(),1)
+  assert.equal(h.launches(),1,'the post-upgrade assignment during pause is eligible')
+  const rule=h.store.rules()[0]!
+  await h.store.setMode(rule.id,'preview')
+  assert.equal(h.store.rules()[0]!.upgradeCutoff,undefined)
 }))
 
 test('saturated v1 delivery skips an old reassignment and accepts the next new one',async()=>fixture(async h=>{
@@ -1130,7 +1401,7 @@ test('assignment source requires current open assignment and default-branch read
   let reads=0
   await assert.rejects(readAutomationEvents(async(path,paged)=>path==='repos/owner/repo/commits/main'&&++reads===2?{sha:'b'.repeat(40)}:api(path,paged),'owner/repo','default-ci'),/changed/)
 }))
-test('resuming invalidates earlier queued previews and a newer pause supersedes an awaited resume',async()=>fixture(async h=>{
+test('resuming invalidates earlier queued CI previews and a newer pause supersedes an awaited resume',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','default-ci',['actions']);const id=h.store.rules()[0]!.id
   h.fail(1);h.advance();await h.store.tick();const preview=h.store.previews()[0]!
   await h.store.setPaused(true);await h.store.setPaused(false)
@@ -1293,7 +1564,9 @@ test('a poll reads the events of an issue only until its assignment is certain, 
   await h.store.setMode(h.store.rules()[0]!.id,'automatic')
   assert.ok(take().includes(issueEvents()))
   await h.store.setPaused(true);await h.store.setPaused(false)
-  assert.ok(take().includes(issueEvents()))
+  assert.deepEqual(take(),[],'Resume does not establish a new assignment baseline')
+  await h.store.tick()
+  assert.ok(take().includes(issueEvents()),'the first resumed poll checks even a cached assignment')
   // A comment changes the issue, not its assignment.
   h.issue.updated_at='2026-11-02T13:00:00Z';h.advance();await h.store.tick()
   assert.ok(take().includes(issueEvents()))
@@ -1327,24 +1600,85 @@ for(const [what,hidden] of [['events',(path:string)=>path===issueEvents()],['iss
   assert.equal(h.launches(),1)
 }))
 
-for(const action of ['enabling','resuming'] as const)test(`${action} a rule fails while GitHub hides the events of an assigned issue, and starts nothing old`,async()=>fixture(async h=>{
+test('enabling a rule fails while GitHub hides the events of an assigned issue, and starts nothing old',async()=>fixture(async h=>{
   let hide=false
   const api=h.host.api
   h.host.api=async(path,paged)=>{if(hide&&path===issueEvents())throw new GithubReadFailed(404,false);return api(path,paged)}
   await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
   const id=h.store.rules()[0]!.id
-  if(action==='resuming'){await h.store.setMode(id,'automatic');await h.store.setPaused(true)}
   // GitHub's clock is ahead of this computer's, so the time of the assignment does not tell that it is old.
   h.assign(5);h.setClock(-30_000)
-  if(action==='enabling'){h.advance(0);await h.store.tick()}
+  await h.store.tick()
   const before=h.store.rules()[0]!
   hide=true
-  await assert.rejects(action==='enabling'?h.store.setMode(id,'automatic'):h.store.setPaused(false))
+  await assert.rejects(h.store.setMode(id,'automatic'))
   assert.deepEqual([h.store.rules()[0]!.mode,h.store.rules()[0]!.revision],[before.mode,before.revision])
   hide=false
-  await (action==='enabling'?h.store.setMode(id,'automatic'):h.store.setPaused(false))
+  await h.store.setMode(id,'automatic')
   for(let poll=0;poll<3;poll++){h.advance();await h.store.tick()}
   assert.equal(h.launches(),0)
+}))
+
+test('a failed batch after Resume retries all nine assignments without another Resume',async()=>fixture(async h=>{
+  const assign=issueQueue(h)
+  let unavailable=true
+  await assignedRule(h,path=>{if(unavailable&&path===issueEvents(5))throw new GithubReadFailed(502,false)})
+  const rule=h.store.rules()[0]!
+  await h.store.tick()
+  await h.store.setPaused(true)
+  h.advance(60_000)
+  for(let n=1;n<=9;n++)assign(n)
+  await h.store.setPaused(false)
+  await h.store.tick()
+  assert.equal(h.store.rules()[0]!.health,'source unavailable')
+  assert.equal(observedVersions(h.path,rule.id).size,0,'a partial read must not consume any assignments')
+  assert.equal(h.store.previews().length,0)
+  assert.equal(h.launches(),0)
+
+  unavailable=false
+  const launch=h.host.launch,started:string[]=[]
+  let active=0
+  h.host.ready=project=>active<h.store.projectLimits(project).limit
+  h.host.launch=async(...args)=>{
+    const receipt=await launch(...args)
+    active++
+    started.push(args[1].key)
+    return receipt
+  }
+  // Two concurrent slots and three starts per UTC day, using only ordinary polls.
+  for(let day=0;day<3;day++){
+    h.advance(day===0?120_001:86_400_000)
+    active=0
+    await h.store.tick()
+    assert.equal(started.length,day*3+2)
+    active=0
+    await h.store.tick()
+    h.advance();await h.store.tick()
+    assert.equal(started.length,day*3+3)
+  }
+  assert.equal(new Set(started).size,9)
+  assert.equal(h.store.previews().length,9)
+  assert.ok(h.store.previews().every(p=>p.state==='started'))
+}))
+
+test('another pause and Resume cannot bypass backoff after a failed assignment read',async()=>fixture(async h=>{
+  let hide=false
+  const {take}=await assignedRule(h,path=>{if(hide&&path===issueEvents())throw new GithubReadFailed(404,false)})
+  await h.store.tick()
+  await h.store.setPaused(true)
+  h.assign()
+  hide=true
+  await h.store.setPaused(false)
+  await h.store.tick()
+  assert.equal(h.store.rules()[0]!.health,'source unavailable')
+  assert.equal(h.store.previews().length,0)
+  hide=false
+  take()
+  await h.store.setPaused(true);await h.store.setPaused(false);await h.store.tick()
+  assert.deepEqual(take(),[],'pausing again does not bypass source backoff')
+  for(let i=0;i<3;i++){h.advance();await h.store.tick()}
+  assert.deepEqual(h.store.previews().map(p=>p.state),['started'])
+  assert.equal(h.launches(),1)
 }))
 
 test('an issue deleted while a poll reads its events is no failure',async()=>fixture(async h=>{

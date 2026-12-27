@@ -178,7 +178,9 @@ export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,paused,p
     </p>}
     {(failure||error)&&<p role="alert">{failure||error}</p>}
     <button type="button" disabled={pending} onClick={()=>run(()=>window.copilotDesktop.pauseAutomatic(!paused))}>{paused?'Resume all automatic work':'Pause all automatic work'}</button>
-    <p>Pause applies to schedules, task follow-ups and rule-created work, including tray sessions. Resume establishes a fresh baseline.</p>
+    <p>Pause applies to schedules, task follow-ups and rules, including in the tray. PR and CI rules start fresh on Resume.</p>
+    <p>Resume checks pending work and missed issue assignments once both project and global automation are running.
+      Automatic can start them. Preview waits for you. Re-enabling a rule after Off skips existing assignments.</p>
     <label>Project<select value={selectedProject} onChange={event=>setProject(event.target.value)}>{editing!==undefined&&!selectedProject&&<option value="" disabled>Choose a project</option>}{profiles.map(p=><option key={p.id} value={p.id}>{p.name}{p.wsl?' (WSL)':''}</option>)}</select></label>
     <button type="button" disabled={pending||!selectedProject} onClick={()=>run(()=>window.copilotDesktop.pauseAutomatic(!pausedProjects.includes(selectedProject),selectedProject))}>{pausedProjects.includes(selectedProject)?'Resume project':'Pause project'}</button>
     <form onSubmit={event=>{event.preventDefault();if(!selectedProject)return;run(async()=>{await window.copilotDesktop.configureAutomation(selectedProject,repository,template,actors.split(/[\s,]+/).filter(Boolean),editing,delivery,pullReview);resetEditor()})}}>
@@ -219,9 +221,10 @@ export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,paused,p
     </li>)}</ul>
     <h3>Preview history · {previews.length}</h3>
     <ul className="automation-history">{previews.slice(0,limit).map(p=>{
-      // A preview belongs to one version of its rule. Saving, turning off or resuming the rule ends it.
+      // Pending issue previews keep their revision across a pause.
       const rule=rules.find(r=>r.id===p.ruleId)
       const startable=p.state==='preview'&&rule?.revision===p.revision&&rule.mode!=='off'
+      const issuePaused=rule?.template==='assigned-issue'&&pausedProjects.includes(rule.projectId)
       return <li key={p.id}>
       <details open={p.state==='preview'}>
         <summary><strong>{previewHeading(p)}</strong> · {p.state}</summary>
@@ -240,7 +243,7 @@ export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,paused,p
         {startable&&p.needsPerson==='rule'&&' Change the project settings or this rule and save the rule. This preview then ends: to review this pull request, run review-pr with its URL in a CLI tab of this project.'}
       </p>}
       {p.pullReview&&p.state==='preview'&&!startable&&<p>This preview ended when its rule was saved, turned off or resumed. To review this pull request, run review-pr with its URL in a CLI tab of this project.</p>}
-      {startable&&<button disabled={pending||paused} type="button" onClick={()=>run(()=>window.copilotDesktop.automationAction(p.id,'start'))}>{p.delivery?'Start issue fix':p.pullReview?'Start PR review':'Start selected preview'}</button>}
+      {startable&&<button disabled={pending||paused||issuePaused} type="button" onClick={()=>run(()=>window.copilotDesktop.automationAction(p.id,'start'))}>{p.delivery?'Start issue fix':p.pullReview?'Start PR review':'Start selected preview'}</button>}
       {!p.delivery&&!p.pullReview&&p.sessionId&&<WorkflowSessionLink sessionId={p.sessionId} tabs={tabs} tasks={tasks}
         linuxProject={rule?.owner ? rule.projectId : undefined} label="Open task session" onError={setFailure} />}
       {startable&&p.waitUntil!==undefined&&<p role="status">This rule reached its daily limit. This one waits until {new Date(p.waitUntil).toLocaleString()} and is checked again before it starts.</p>}
