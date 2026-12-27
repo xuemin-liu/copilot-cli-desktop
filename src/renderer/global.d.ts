@@ -115,17 +115,12 @@ export interface CopilotDesktopBridge {
   onGitProgress(listener: (payload: { profileId: string; event: GitProgressEvent }) => void): () => void
   gitDiff(profileId: string, repoId: string, entryId: string, staged: boolean, wholeFile?: boolean): Promise<GitDiffView>
   gitDiffContext(report: import('../main/git-diff-notes.js').GitDiffContextReport | null, clearTarget?: { profileId: string; toolTabId: string }): Promise<void>
-  gitNotesGet(profileId: string, repoId: string, path: string, staged: boolean, wholeFile?: boolean): Promise<import('../main/git-diff-notes.js').GitDiffNotesFileView>
+  gitNotesGet(profileId: string, repoId: string, path: string, staged: boolean, wholeFile?: boolean, threadDiffHash?: string): Promise<import('../main/git-diff-notes.js').GitDiffNotesFileView>
   gitNotesDelete(profileId: string, repoId: string, path: string, staged: boolean, noteId: string): Promise<boolean>
   gitNotesClear(profileId: string, repoId: string, path: string, staged: boolean): Promise<boolean>
   gitNotesDeleteQuestion(profileId: string, repoId: string, path: string, staged: boolean, noteId: string, questionId: string): Promise<boolean>
   gitNotesRequest(report: import('../main/git-diff-notes.js').GitDiffContextReport, tabId: string): Promise<import('../main/git-diff-notes.js').GitNotesRequestOutcome>
-  gitNotesAsk(profileId: string, repoId: string, path: string, staged: boolean, wholeFile: boolean, noteId: string, tabId: string, question: string): Promise<
-    | { result: 'sent'; questionId: string }
-    | { result: 'pasted'; questionId: string }
-    | { result: 'paste'; questionId: string; prompt: string }
-    | { result: 'refused'; message: string }
-  >
+  gitNotesAsk(request: import('../main/git-diff-notes.js').GitNoteAskRequest): Promise<import('../main/git-diff-notes.js').GitNoteAskOutcome>
   onGitNotesChanged(listener: (payload: import('../main/git-diff-notes.js').GitDiffNotesChangedEvent) => void): () => void
   gitCommitDetails(profileId: string, repoId: string, oid: string): Promise<GitCommitDetails>
   gitCommitDiff(profileId: string, repoId: string, oid: string, path: string): Promise<{ text: string; truncated: boolean }>

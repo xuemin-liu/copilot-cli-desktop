@@ -27,10 +27,7 @@ import {
   heldKeysText,
   type NotesRequestState,
   runNotesRequestSubmit,
-  runWslNoteAskSubmit,
-  type WslNoteAskAutoSendState,
-  type WslNoteAskEnterState,
-  type WslNoteAskSubmitOutcome,
+  pasteLanded,
 } from './session-task.js'
 import {
   meetingJournalTurns,
@@ -73,6 +70,7 @@ import {
   writePromptPaste,
 } from './main-tool-windows.js'
 import { quoteTrust } from './main-file-tabs.js'
+import { wslPromptRelays } from './wsl-desktop-send.js'
 
 export let gitDiffNotesService: GitDiffNotesService | null = null
 const watchedGitNotesSenders = new Set<number>()
@@ -165,129 +163,10 @@ export function hasActiveReservedTurn(tabId: string): boolean {
   return automaticTurns.has(tabId) || meetingJournalTurns.has(tabId) || desktopSendTurns.has(tabId) || desktopSendsStarting.has(tabId)
 }
 
-export async function sendWslGitNoteQuestion(
-  tabId: string,
-  profileId: string,
-  initialSession: PtySession,
-  initialRecipientId: string | null,
-  prompt: string,
-  hooks: {
-    isActiveOwner(): boolean
-    canPaste(): boolean
-    canEnter(): boolean
-    onSubmitted(): void
-    onAborted(): Promise<void>
-  },
-): Promise<WslNoteAskSubmitOutcome> {
-  const readTab = () => tabsState.tabs.find(t => t.id === tabId && t.workspaceProfileId === profileId)
-  const readDraft = () => promptDrafts.get(tabId)
-  let held: string[] | null = null
-  const holding = (): boolean => held !== null && heldInput.get(tabId) === held
-  const releaseHeld = (): void => {
-    if (!holding() || !held) return
-    const queued = held
-    held = null
-    heldInput.delete(tabId)
-    if (!sameSessionRecipient(tabId, initialSession, initialRecipientId)) return
-    const current = managedTabs.get(tabId)?.session
-    for (const data of queued) {
-      if (current) quoteTrust.get(current)?.noteInput(data)
-      notePromptInput(tabId, data)
-      current?.write(data)
-    }
-  }
-  const discardHeld = (): void => {
-    if (!holding()) return
-    held = null
-    cancelHeldInput(tabId, true)
-  }
-  const readReady = (): WslNoteAskAutoSendState => {
-    const tab = readTab()
-    const draft = readDraft()
-    return {
-      wsl: Boolean(tab?.wslDistro),
-      cli: tab?.cli,
-      sideChat: tab?.sideChat === true,
-      remote: tab?.remote === true,
-      detached: false,
-      reviewer: Boolean(tab?.reviewer),
-      tempReviewer: Boolean(tab?.tempReviewer),
-      activeOwner: hooks.isActiveOwner(),
-      tabStatus: tab?.status ?? null,
-      sessionStatus: initialSession.status,
-      acceptsInput: initialSession.acceptsInput,
-      bracketedPaste: initialSession.bracketedPaste,
-      hasRecipient: Boolean(initialRecipientId),
-      sameRecipient: sameSessionRecipient(tabId, initialSession, initialRecipientId),
-      idleCopilotPrompt: initialSession.idleCopilotPrompt,
-      trustBlocked: quoteTrust.get(initialSession)?.blocked() !== false,
-      draftEmpty: Boolean(draft?.empty),
-      draftQuiet: Boolean(draft?.quiet()),
-      beforeFirstEnter: Boolean(draft?.beforeFirstEnter),
-      panelMayBeOpen: Boolean(draft?.panelMayBeOpen),
-      approvalPending: Boolean(draft?.approvalPending),
-      awaitingConversation: Boolean(draft?.awaitingConversation),
-      dialogOpen: sessionDialogMayBeOpen(tabId),
-      inputTransitionPending: inputTransitionPending(tabId),
-      heldInput: heldInput.has(tabId),
-      reservedTurn: hasActiveReservedTurn(tabId),
-      bridgeReady: projectTools().hasGitNotesBridge(tabId),
-    }
-  }
-  const readEnterState = (): WslNoteAskEnterState => {
-    const tab = readTab()
-    return {
-      holding: holding(),
-      hasRecipient: Boolean(initialRecipientId),
-      sameRecipient: sameSessionRecipient(tabId, initialSession, initialRecipientId),
-      activeOwner: hooks.isActiveOwner(),
-      tabStatus: tab?.status ?? null,
-      sessionStatus: initialSession.status,
-      acceptsInput: initialSession.acceptsInput,
-      bracketedPaste: initialSession.bracketedPaste,
-      inputTransitionPending: inputTransitionPending(tabId),
-      trustBlocked: quoteTrust.get(initialSession)?.blocked() !== false,
-      dialogOpen: sessionDialogMayBeOpen(tabId),
-      screenActivity: initialSession.screenActivity,
-      idleCopilotPrompt: initialSession.idleCopilotPrompt,
-      canEnter: hooks.canEnter(),
-    }
-  }
-  return runWslNoteAskSubmit(prompt, {
-    readReady,
-    canPaste: hooks.canPaste,
-    invalidateIntent: () => wslReviewIntents.get(initialSession)?.invalidate(),
-    beginHold: () => {
-      held = []
-      heldInput.set(tabId, held)
-    },
-    holding,
-    scheduleStage: (action, delayMs) => {
-      if (held) scheduleHeldInput(held, action, delayMs)
-    },
-    writePaste: sequence => writePromptPaste(tabId, initialSession, sequence),
-    readEnterState,
-    onSubmitted: hooks.onSubmitted,
-    writeEnter: () => {
-      initialSession.write('\r')
-      quoteTrust.get(initialSession)?.noteInput('\r')
-      notePromptInput(tabId, '\r')
-      promptDrafts.get(tabId)?.commandOpensNoDialog()
-    },
-    releaseHeld,
-    writeCtrlC: () => {
-      initialSession.write('\x03')
-      promptDrafts.get(tabId)?.note('\x03')
-    },
-    discardHeld,
-    onAborted: hooks.onAborted,
-  })
-}
-
-/** Type the request into the session and press Enter once its prompt box is seen holding it, on this computer or in WSL. */
-export async function submitGitNotesRequest(
-  tabId: string, session: PtySession, prompt: string, isActiveOwner: () => boolean, diff: () => 'same' | 'missing' | 'different',
-): Promise<Awaited<ReturnType<typeof runNotesRequestSubmit>>> {
+/** Capture the conversation before any async Git reads and recheck the very same one through Enter. */
+export function gitNotesReadiness(
+  tabId: string, session: PtySession, isActiveOwner: () => boolean, question = false,
+): (pasted?: string) => NotesRequestState {
   const recipientId = tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId ?? null
   // The other CLIs' prompt boxes and trust screens are followed apart from Copilot's.
   const input = () => {
@@ -296,32 +175,50 @@ export async function submitGitNotesRequest(
       ? other?.session === session ? { draft: other.draft, trust: other.trust } : undefined
       : { draft: promptDrafts.get(tabId), trust: quoteTrust.get(session) }
   }
-  const read = (): NotesRequestState => {
+  return (pasted?: string): NotesRequestState => {
     const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
     const draft = input()?.draft
+    const linuxQuestion = question && !!tab?.wslDistro
+    const sameRecipient = sameSessionRecipient(tabId, session, recipientId)
+    // Only rely on the WSL reader's more permissive transcript handling with the Linux idle log guard.
+    const status = linuxQuestion ? wslPromptRelays.get(session)?.status : null
+    const composer = linuxQuestion && (status?.idle === false || session.idleCopilotPrompt !== (pasted ? 'draft' : 'empty'))
+      ? null : status?.idle ? session.wslPasteComposer : session.composer
+    if (linuxQuestion && pasted && sameRecipient && pasteLanded(composer, pasted) && session.clearEchoApproval()) {
+      draft?.approvalEnded()
+    }
     return {
       turnRunning: tab?.cli || tab?.wslDistro ? session.screenActivity === 'working' || session.screenActivity === 'approval-needed'
         : session.activity !== 'idle' && session.activity !== null,
-      tabStatus: tab?.status ?? null,
+      // Clearing a verified echo can replace the tab's status synchronously.
+      tabStatus: tabsState.tabs.find(candidate => candidate.id === tabId)?.status ?? null,
       sessionStatus: session.status,
       acceptsInput: session.acceptsInput,
       bracketedPaste: session.bracketedPaste,
       activeOwner: isActiveOwner(),
-      sameRecipient: sameSessionRecipient(tabId, session, recipientId),
-      composer: session.composer,
+      sameRecipient,
+      composer,
       trustBlocked: input()?.trust?.blocked() !== false,
       draftEmpty: draft?.empty === true,
       draftQuiet: draft?.quiet() === true,
       beforeFirstEnter: draft?.beforeFirstEnter === true,
       approvalPending: draft?.approvalPending === true,
       awaitingConversation: draft?.awaitingConversation === true,
-      dialogOpen: !tab?.cli && sessionDialogMayBeOpen(tabId),
+      dialogOpen: !tab?.cli && (sessionDialogMayBeOpen(tabId) ||
+        (linuxQuestion && (!!draft?.panelMayBeOpen || session.copilotApprovalOutsidePrompt))),
       inputTransitionPending: inputTransitionPending(tabId),
       heldInput: heldInput.has(tabId),
       reservedTurn: hasActiveReservedTurn(tabId),
       bridgeReady: projectTools().hasGitNotesBridge(tabId),
     }
   }
+}
+
+/** Type one request and press Enter only once the prompt box is seen holding it. */
+export async function submitGitNotesRequest(
+  tabId: string, session: PtySession, prompt: string, read: ReturnType<typeof gitNotesReadiness>,
+  diff: () => 'same' | 'missing' | 'different',
+): Promise<Awaited<ReturnType<typeof runNotesRequestSubmit>>> {
   const type = (data: string): void => {
     quoteTrust.get(session)?.noteInput(data)
     notePromptInput(tabId, data)
@@ -348,7 +245,12 @@ export async function submitGitNotesRequest(
     },
     releaseHeld: () => {
       heldInput.delete(tabId)
-      for (const data of held) type(data)
+      let replayed = 0
+      try {
+        for (const data of held) { type(data); replayed++ }
+      } finally {
+        held.splice(0, replayed)
+      }
     },
     discardHeld: () => {
       // A hold that began after this one was cancelled is not ours to end.

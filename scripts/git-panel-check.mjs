@@ -239,7 +239,7 @@ if (!process.versions.electron) {
     window = new BrowserWindow({ width: activeSession ? 1200 : cursorOnly ? 1_000 : 460, height: 900, show: false, webPreferences: {
       preload: join(process.cwd(), 'dist', 'src', 'preload', 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false } })
     let drafts, holdStatus, prepared, removeNote
-    let sends = 0, preparing = false, notesRequest
+    let sends = 0, preparing = false, notesRequest, refuseQuestion = false
     let unsentText = '', dismissedUnsent
     if (wslResubscribe || activeSession) {
       window.webContents.setBackgroundThrottling(false)
@@ -261,9 +261,10 @@ if (!process.versions.electron) {
           return status
         },
         readRepoDiff: (profile, sender, repo, ...args) => service.getDiff(sender, profile, repo, ...args),
+        onChanged: payload => { if (seeded) window.webContents.send('desktop:git-notes-changed', payload) },
       })
       let seeded = false
-      ipcMain.handle('desktop:git-notes-get', async (event, profileId, repoId, path, staged, wholeFile) => {
+      ipcMain.handle('desktop:git-notes-get', async (event, profileId, repoId, path, staged, wholeFile, threadDiffHash) => {
         if (path !== 'a.txt' || staged) return { notes: [] }
         if (!seeded) {
           notes.reportDiffContext(event.sender.id, { profileId, toolTabId: 'git', repoId, path, staged, wholeFile })
@@ -273,7 +274,7 @@ if (!process.versions.electron) {
           assert.equal(result.added.length, 1)
           seeded = true
         }
-        return notes.getFileNotes(profileId, event.sender.id, repoId, path, staged, wholeFile)
+        return notes.getFileNotes(profileId, event.sender.id, repoId, path, staged, wholeFile, threadDiffHash)
       })
       removeNote = notes.deleteNoteFromUi.bind(notes)
       ipcMain.handle('desktop:unsent-input', () => unsentText)
@@ -282,10 +283,14 @@ if (!process.versions.electron) {
         notesRequest = { report, tabId, ...Promise.withResolvers() }
         return notesRequest.promise
       })
-      ipcMain.handle('desktop:git-notes-ask', async (event, profileId, repoId, path, staged, wholeFile, noteId, targetSessionId, question) => {
+      ipcMain.handle('desktop:git-notes-ask', async (event, request) => {
+        if (refuseQuestion) return { result: 'refused', message: 'Copilot is busy. Retry when it is idle.' }
         sends++
-        prepared = await notes.createQuestionFromUi({ profileId, senderId: event.sender.id, repoId, path, staged, wholeFile, noteId, question, targetSessionId })
-        return { result: 'sent' } // Simulate only the final delivery to a CLI.
+        prepared = await notes.createQuestionFromUi({ ...request, senderId: event.sender.id, recipientId: 'original' })
+        try {
+          await notes.markQuestionSubmitted(request.profileId, prepared.repoFolder, request.path, request.staged, prepared.note.id, prepared.questionId)
+          return { result: 'sent', questionId: prepared.questionId } // Simulate only delivery to the CLI.
+        } finally { prepared.release() }
       })
     }
     registerGitIpc({ ipcMain, service: () => service, assertTrustedSender: () => undefined, isMainWindowSender: event => event.sender.id === window.webContents.id })
@@ -1719,7 +1724,7 @@ ${point.missing}`)
       assert.deepEqual(await addNotes({ result: 'sent' }, 'will appear on this diff'), [])
       assert.deepEqual(await addNotes({ result: 'pasted' }, 'Check the terminal and press Enter'), [])
       assert.deepEqual(await addNotes({ result: 'changed' }, 'not submitted'), [])
-      assert.deepEqual(await addNotes({ result: 'changed', typed: true }, 'it is shown above the terminal'), [])
+      assert.deepEqual(await addNotes({ result: 'changed', typed: true }, 'It is shown above the terminal'), [])
       const shown = label => until(`document.querySelector(".unsent-input textarea")?.value === ${JSON.stringify(unsentText)}`, label)
       unsentText = 'p'.repeat(4_200) + ' and my words'
       await ui('window.__setUnsent(1)')
@@ -1802,7 +1807,7 @@ ${point.missing}`)
       await ui('window.__setTool("git")')
       await until('!!document.querySelector(".git-diff-note")', 'return to the note after sending')
       assert.equal(await ui('!!document.querySelector(".git-diff-note-ask-form")'), false)
-      await clickByText('.git-diff-note-actions button', 'Ask')
+      await clickByText('.git-diff-note-actions button', 'Ask follow-up')
       await until('document.querySelector(".git-diff-note-ask-form textarea")?.value === ""', 'sent text cleared')
       await clickByText('.git-diff-note-ask-form button', 'Cancel')
       assert.equal(sends, 1, 'never repeat the question')
@@ -1826,6 +1831,24 @@ ${point.missing}`)
       assert.equal(removed, true)
       await ui('window.__setTool("git")')
       await until(saved, 'return after removing an AI note')
+      // A rejected line Ask preserves the draft, never saves a comment and cannot fall back to pasting.
+      const insertions = await ui('window.__inserted.length')
+      await click('.git-diff-context .git-diff-gutter')
+      await until('document.querySelector(".git-diff-ask")?.disabled', 'empty Ask disabled')
+      window.webContents.insertText('Why keep this?')
+      await until('!!document.querySelector(".git-diff-ask:enabled")', 'ready to ask')
+      refuseQuestion = true
+      await click('.git-diff-ask')
+      await until('document.querySelector(".git-diff-ask")?.innerText === "Retry"', 'rejected question can retry')
+      assert.equal(await ui('document.querySelector(".git-diff-comment-input").value'), 'Why keep this?')
+      assert.equal(await ui('window.__inserted.length'), insertions)
+      refuseQuestion = false
+      await ui('document.querySelector(".git-diff-ask").click(); document.querySelector(".git-diff-ask")?.click()')
+      await until('document.querySelector(".git-diff-note-msg-text")?.innerText === "Why keep this?"', 'line question in its own thread')
+      assert.ok(await ui('document.querySelector(".git-diff-note-pending").innerText.includes("waiting")'))
+      assert.equal(await ui('document.querySelectorAll(".git-diff-comment").length'), 1, 'only the saved comment')
+      assert.equal(sends, 2, 'one new question despite the double click')
+      assert.equal(await ui('window.__inserted.length'), insertions)
       await click('.git-diff-comment-edit')
       await until(unfinished, 'edit saved comment')
       window.webContents.insertText(' more')
@@ -1837,6 +1860,7 @@ ${point.missing}`)
       await until('document.querySelector(".git-diff")?.innerText.includes("replacement line")', 'changed diff')
       assert.equal(await ui('!!document.querySelector(".git-diff-comment-input")'), false, 'never attach an edit to changed content')
 
+      await until('document.querySelector(".git-diff-recovered textarea")?.value.includes("more")', 'changed-diff draft is recoverable')
       service.stage = originalStage
       await click('.git-path-filter')
       window.webContents.insertText('new')

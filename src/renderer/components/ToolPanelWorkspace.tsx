@@ -95,6 +95,8 @@ function resolveProjectPrompt(project: ProjectTools, desktop: DesktopState, visi
   const promptTarget = gitSession ? { id: gitSession.id, title: gitSession.title, cwd: (profile?.wsl ? gitSession.wslWorktree?.path : gitSession.sessionCwd) ?? profile?.wsl?.root ?? profile?.path ?? null,
     manualOnly: !!profile?.wsl && !!gitSession.cli,
     gitNotesReady: Boolean(gitSession.gitNotesReady),
+    gitNotesManual: !!gitSession.cli,
+    questionUnavailable: gitSession.remote || gitSession.sideChat ? 'Switch to a local or WSL Copilot session to ask inline.' : undefined,
     taskBlocker: sessionTaskBlocker({ cli: gitSession.cli, status: gitSession.status, preset: gitSession.sessionPermissionPreset, sideChat: gitSession.sideChat === true, remote: gitSession.remote }) } : null
   return { profile, sessions, launcher, prompt, filePrompt: gitSession, browserPrompt, promptTarget }
 }

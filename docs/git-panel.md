@@ -295,15 +295,25 @@ In WSL, the docked Git panel uses the active session in the same workspace and d
 an idle Linux Copilot prompt on screen before attaching a line. During a turn, or if the prompt is uncertain after a
 command, Enter goes through unchanged. Use **Add to prompt** beside the selected line to paste the excerpt manually
 when the CLI is ready. Other WSL CLIs always use that manual action. All eligible WSL sessions can paste diffs,
-comments and commit-message requests for review. Unattended automatic tasks remain unavailable in WSL; **Add notes** and
-user-confirmed AI Note follow-up questions are sent directly when the docked WSL Copilot prompt is idle and empty.
+comments and commit-message requests for review. Unattended automatic tasks remain unavailable in WSL. **Ask**,
+**Confirm & Send** and **Add notes** can send directly to an idle, empty Copilot prompt in a docked WSL session.
 
 - **Add to prompt** puts the selected diff in the prompt box of the active session. Nothing is sent: review it and press
   Enter. The text is kept under 11,000 characters and says how many lines were left out. With **Whole file** on, it still
   adds the changes with their usual context, not the whole file.
-- **Ask about one line.** Select **+** beside the line, type your question and choose **Add to prompt** in the editor.
-  This saves the comment and puts the question, file, line number and nearby code in the CLI prompt. Review it and
-  press Enter to send. **Add comments to prompt** includes this comment again along with the others saved for the file.
+- **Ask about one line.** Select **+** beside an added, deleted or context line, type your question and choose **Ask**.
+  Desktop sends the question with the file, line number and nearby code to the active Copilot session. It uses the old
+  number for a deletion. You can also open **✎** and ask without changing the saved comment. The question and answer
+  appear under that line, in an existing matching thread if there is one. Choose **Ask follow-up** to continue or
+  **Remove** to delete the thread. Desktop keeps these conversations in its app data, outside your repository.
+- **If Ask cannot send.** Use a docked Git panel with a running local or WSL Copilot session. Desktop checks the
+  displayed diff and waits for the paste to appear in an idle, empty prompt before pressing Enter. If the prompt is
+  busy or already contains text, your draft stays in the editor for **Retry**. If the diff changes, copy the draft
+  and select the line again. If the panel says **Submission unconfirmed**, check the CLI prompt before retrying.
+  A copy may already be there. Retry uses the original question so a late answer can still reach it.
+- **Review a question before sending.** Choose **Add to prompt** in the line editor to save a comment and put it with
+  the selected code in the CLI prompt. Press Enter there to send. **Add comments to prompt** includes this comment
+  again along with the others saved for the file.
 - **Comments on diff lines.** Choose **Save** or press Ctrl+Enter to collect comments for later. Esc cancels the edit.
   An existing comment shows **✎** and can be edited or removed. Comments collect under
   the diff with a count, **Add comments to prompt** and **Clear**. **Add comments to prompt** puts a numbered list in the
@@ -337,8 +347,7 @@ your repository under Desktop's app data.
   *“add notes to the current file”*) or click **Add notes** in the diff header. The CLI inspects the open diff via
   `COPILOT_DESKTOP_GIT_NOTES_HELPER` (`current`), adds focused notes for each distinct changed hunk or logical block
   (up to 50 notes per `add` call, splitting larger diffs across additional calls), skips code ranges that already have an
-  anchored note (Desktop also enforces overlap deduplication server-side and returns `already-noted`), and never touches
-  any source files.
+  anchored AI note, and leaves source files untouched. Line questions can coexist with AI notes on the same code.
 - **Add notes sends the request for you.** The session writes the notes, so the request appears in its terminal like any
   prompt, and its usual approvals apply. In a docked panel Desktop types it and presses Enter by itself, for Copilot on this
   computer and in WSL, and for Claude Code, Codex and Antigravity on this computer. It does so only when the session is idle
@@ -346,11 +355,12 @@ your repository under Desktop's app data.
   and a message says why: the session is busy, the box already has text, the prompt could not be recognized, or the Git tab is
   in its own window. Press Enter to send it. If you switch file or session meanwhile, nothing is submitted.
   Keys you type during this moment are passed on after the request, or shown above the terminal to copy if it could not be confirmed.
-- **Ask follow-up questions inline.** Click **Ask** on any AI Note card, type your question, and click **Confirm & Send**.
-  For an idle, empty docked Host or WSL Copilot session, Desktop submits the question directly (falling back to pasting
-  when busy, non-empty, or unrecognized); for other CLIs and detached Host Git windows, Desktop pastes the prompt for
-  you to press Enter. The CLI posts its answer via `reply`, and the reply appears live inside that note's thread in the
-  diff panel.
+- **Ask follow-up questions inline.** Click **Ask** or **Ask follow-up** on an AI Note, type your question and choose
+  **Confirm & Send**. The same checks apply as for a line question. For other local CLIs and detached local Git windows,
+  the AI Note editor offers **Add to prompt** for manual submission.
+- **Waiting for a reply.** A sent question stays pending until the CLI calls the Git notes helper’s `reply` command
+  with the thread and question IDs. A reply printed only in the terminal cannot update the panel. If the helper fails,
+  you can ask the same session to retry the helper call or remove the pending question.
 - **Host and WSL workspaces.** Supported for eligible Host CLI sessions (Copilot, Claude Code, Codex, Antigravity) and
   native WSL Copilot sessions (via the WSL session tools socket relay). Detached Git windows stay disabled for WSL
   sessions.
@@ -508,8 +518,11 @@ error and is never opened. This is checked again before every command, not only 
 - `pnpm git:check` runs the real main process and the real bridge against throwaway repositories.
 - `pnpm git-panel:check` renders the real panel in Electron against a real service and saves screenshots under
   `test-results/git-panel/`.
-- On Windows, `node scripts/wsl-workspace-check.mjs Rocky10 --git-prompts` checks both ways of asking about a line
-  with Linux Copilot and a local mock model. Replace `Rocky10` with your distribution.
+- After building, run `node scripts/git-panel-app-check.mjs --questions` for local Copilot or
+  `node scripts/wsl-workspace-check.mjs Rocky10 --git-questions` for WSL Copilot. Both checks use a local model fixture
+  and the real reply helper for added, deleted and context lines and a follow-up. Replace `Rocky10` with your distribution.
+- On Windows, `node scripts/wsl-workspace-check.mjs Rocky10 --git-prompts` checks cursor context and **Add to prompt**
+  with Linux Copilot and a local model fixture.
 - `pnpm git-panel-app:check` starts the whole app with a real Copilot CLI session and checks the header button,
   `Ctrl+Shift+G` with the terminal focused, persistence across a reload, the narrow-window takeover, and that the terminal is
   never remounted. It starts a real session, so like the other real-session checks it is run by hand.

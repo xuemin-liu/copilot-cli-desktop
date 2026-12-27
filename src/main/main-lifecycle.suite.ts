@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { access, appendFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { existsSync, realpathSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
@@ -35,7 +35,7 @@ import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { RecordingLog } from './browser-recording.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
 import { WslWorktreeStore } from './wsl-worktree-store.js'
-import type { GitNotesRequestOutcome } from './git-diff-notes.js'
+import type { GitDiffNotesFileView, GitNoteAskOutcome, GitNotesRequestOutcome } from './git-diff-notes.js'
 import { bundledGuideHash, readWslSkillBundle } from './wsl-skills.js'
 import { repository } from './test/meeting-repository.js'
 import type { CompletedTurn } from './meeting-turns.js'
@@ -74,7 +74,8 @@ interface Harness {
   mockDocumentRepo(tabId: string): void
   /** The Git panel's repository is in `folder`. A WSL session also gets its notes bridge, as its launch opens it. */
   notesRepo(tabId: string, folder: string): void
-  stubNoteQuestion(): void
+  setQuestionDiff(text: string): void
+  replyToQuestion(tabId: string, profileId: string, noteId: string, questionId: string): Promise<unknown>
   observeGitRefresh(): string[]
   hasLiveTab(id: string): boolean
   /** Make the next Settings page loads fail, or succeed again. */
@@ -889,13 +890,15 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             wsl.repoFolder = () => folder;
             wslToolsFor(desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId), tab.cli ?? 'copilot')(managedTabs.get(tabId).session);
           },
-          stubNoteQuestion() {
-            gitDiffNotes().createQuestionFromUi = async () => ({
-              repoFolder: '/home/u/repo', repoName: 'repo', questionId: 'question-1', excerpt: 'line', sensitive: false,
-              note: { side: 'right', startLine: 1, endLine: 1, title: 'Test', body: 'Check this', thread: [] },
-            });
-            gitDiffNotes().markQuestionSubmitted = async () => {};
-            gitDiffNotes().deleteQuestionByFolder = async () => {};
+          setQuestionDiff(text) {
+            const entry = { id: 'entry-1', kind: 'changed', path: 'src/a.ts', originalPath: null };
+            const deps = gitDiffNotes().deps;
+            deps.readRepoStatus = async () => ({ unstaged: [entry], staged: [], untracked: [], conflicted: [] });
+            deps.readRepoDiff = async () => ({ entryId: entry.id, kind: 'text', path: entry.path, truncated: false, text });
+          },
+          replyToQuestion(tabId, profileId, noteId, questionId) {
+            return gitDiffNotes().handleCliRequest(tabId, profileId, projectTools().gitNotesOwner(tabId, profileId),
+              { action: 'reply', noteId, questionId, text: 'A reply from the CLI' });
           },
           simulateDocumentGit() {
             const state = { writing: false, writeDuringFlush: false, flushes: [] }
@@ -11209,8 +11212,12 @@ for (const where of ['host', 'wsl'] as const) {
     const report = { profileId: project.id, toolTabId: tools.projects[0].tabs.at(-1).id, repoId: 'repo-1', path: 'src/a.ts', staged: false, wholeFile: false }
     await h.request('desktop:git-diff-context', report)
     const spawn = h.spawns.at(-1)!
+    const text = '@@ -1,2 +1,2 @@\n-old\n+new\n context'
+    h.setQuestionDiff(text)
+    const line = { ...report, tabId: id, target: { kind: 'line', side: 'new', line: 1, text: '+new' },
+      question: 'What does this do?', diffHash: createHash('sha256').update(['text', '0', text].join('\0')).digest('hex') }
     const rule = '─'.repeat(78)
-    const draw = (rows: string[], hint: string) => spawn.emitData('\x1b[2J\x1b[H' + [rule, `❯ ${rows[0] ?? ''}`, ...rows.slice(1).map(row => '  ' + row), rule,
+    const draw = (rows: string[], hint: string, outside = '') => spawn.emitData('\x1b[2J\x1b[H' + outside + [rule, `❯ ${rows[0] ?? ''}`, ...rows.slice(1).map(row => '  ' + row), rule,
       ` Interactive · Manual Approval · ${hint}   Claude Sonnet 5.5 · Medium`].join('\r\n')
       // The click on Add notes took the focus, so Copilot hides its cursor and leaves it after the footer.
       + '\x1b[?25l')
@@ -11218,7 +11225,9 @@ for (const where of ['host', 'wsl'] as const) {
     draw([], '/ commands')
     await pause(400)
     return {
-      id, spawn, report,
+      id, spawn, report, line, draw,
+      question: (request: unknown = line) => h.request<GitNoteAskOutcome>('desktop:git-notes-ask', request),
+      read: () => h.request<GitDiffNotesFileView>('desktop:git-notes-get', report.profileId, report.repoId, report.path, false, false),
       ask: (asked: unknown = report) => h.request<GitNotesRequestOutcome>('desktop:git-notes-request', asked, id),
       typed: () => waitFor(() => spawn.written.length, count => count > 0, 'the request is typed'),
       /** The end of the paste, as a box shorter than it shows it. */
@@ -11244,9 +11253,80 @@ for (const where of ['host', 'wsl'] as const) {
     assert.deepEqual(spawn.written.slice(1), ['\r', 'next'])
   }))
 
+  test(`Line Ask verifies the paste, survives file navigation and receives a bound reply (${where})`, async () => fixture(async (h, directory) => {
+    const { id, spawn, report, typed, echo, question, ask, read } = await notesPanel(h, directory)
+    if (where === 'wsl') h.simulateLinuxPrompt(id, async () => null, true)
+    const outcome = question()
+    assert.equal((await question()).result, 'refused', 'one send even before the first await')
+    assert.equal((await ask()).result, 'refused', 'Add notes cannot race Ask')
+    await typed()
+    const [note] = (await read()).notes
+    assert.ok(note && note.kind === 'question')
+    assert.ok(note.thread[0]?.sending)
+    await assert.rejects(async () => h.request('desktop:git-notes-clear', report.profileId, report.repoId, report.path, false), /finish sending/)
+    await h.request('desktop:git-diff-context', { ...report, path: 'src/b.ts' })
+    await pause(750)
+    assert.equal(spawn.written.length, 1)
+    assert.match(spawn.written[0]!, /What does this do\?/)
+    assert.ok(spawn.written[0]!.includes(`reply ${note.id} ${note.thread[0]!.id}`))
+    echo()
+    assert.equal((await outcome).result, 'sent')
+    assert.deepEqual(spawn.written.slice(1), ['\r'])
+    assert.equal((await read()).notes[0]!.thread[0]?.deliveryState, 'submitted')
+    await h.replyToQuestion(id, report.profileId, note.id, note.thread[0]!.id)
+    assert.equal((await read()).notes[0]?.thread[1]?.text, 'A reply from the CLI')
+  }))
+
+  test(`Line Ask refuses a stale view, busy session or prompt draft without pasting (${where})`, async () => fixture(async (h, directory) => {
+    const { id, spawn, line, question, read } = await notesPanel(h, directory)
+    if (where === 'wsl') h.simulateLinuxPrompt(id, async () => null, true)
+    await assert.rejects(() => question({ ...line, diffHash: '0'.repeat(64) }), /diff changed/)
+    assert.equal((await question({ ...line, path: 'other.ts' })).result, 'refused')
+    await h.request('desktop:write-tab', id, 'my draft')
+    const result = await question()
+    assert.equal(result.result, 'refused')
+    assert.deepEqual(spawn.written, ['my draft'])
+    spawn.emitData('Allow this command?')
+    assert.equal((await question()).result, 'refused')
+    assert.deepEqual(spawn.written, ['my draft'])
+    assert.deepEqual((await read()).notes, [])
+  }))
+
+  test(`Line Ask keeps the pending question and held keys if a real approval appears after paste (${where})`, async () => fixture(async (h, directory) => {
+    const { id, spawn, report, draw, typed, question, read } = await notesPanel(h, directory)
+    if (where === 'wsl') h.simulateLinuxPrompt(id, async () => null, true)
+    const outcome = question()
+    await typed()
+    await h.request('desktop:write-tab', id, 'my next question')
+    const rows = spawn.written[0]!.slice(6, -6).replace(/\s+/g, ' ').match(/.{1,70}/g)!
+    draw(rows.slice(-6), '@ files/sessions', 'Allow this command? [y/n]\r\n')
+    const result = await outcome
+    assert.ok(result.result === 'unconfirmed' && result.typed)
+    assert.equal(spawn.written.length, 1, 'no Enter or Ctrl+C')
+    assert.equal(await h.request('desktop:unsent-input', id), 'my next question')
+    const [note] = (await read()).notes
+    assert.equal(note!.thread[0]!.deliveryState, 'prepared')
+    assert.equal(note!.thread[0]!.id, result.questionId)
+    await h.replyToQuestion(id, report.profileId, note!.id, result.questionId)
+    assert.equal((await read()).notes[0]!.thread[0]?.status, 'answered', 'a late helper reply still reaches the line')
+  }))
+
+  if (where === 'wsl') test('WSL Line Ask accepts approval-like text only in the verified pasted question', async () => fixture(async (h, directory) => {
+    const { id, spawn, line, draw, typed, question } = await notesPanel(h, directory)
+    h.simulateLinuxPrompt(id, async () => null, true)
+    const outcome = question({ ...line, question: 'Why does it say Do you want to proceed?' })
+    await typed()
+    const pasted = spawn.written[0]!.slice(6, -6).replace(/\s+/g, ' ')
+    const boundary = pasted.indexOf('Do you want to proceed')
+    assert.ok(boundary > 0)
+    const rows = [...pasted.slice(0, boundary).match(/.{1,70}/g)!, ...pasted.slice(boundary).match(/.{1,70}/g)!]
+    draw(rows, '@ files/sessions')
+    assert.equal((await outcome).result, 'sent')
+    assert.deepEqual(spawn.written.slice(1), ['\r'])
+  }))
+
   if (where === 'wsl') test('WSL desktop sends stop Keep going for a Git note question', async () => fixture(async (h, directory) => {
-    const { id, report, typed, echo } = await notesPanel(h, directory)
-    h.stubNoteQuestion()
+    const { id, typed, echo, question } = await notesPanel(h, directory)
     const control = h.simulateLinuxPrompt(id, async () => ({
       identity: '1'.repeat(64), offset: 12, userMessages: 1, version: null, mode: null,
       idle: true, end: null, tool: false, done: false, takeover: false, recorded: false,
@@ -11254,8 +11334,7 @@ for (const where of ['host', 'wsl'] as const) {
     h.desktopSendTick()
     await pause(250)
     await h.request('desktop:keep-going-set', id, true, { recipient: control.recipient })
-    const outcome = h.request<{ result: string }>('desktop:git-notes-ask', report.profileId, report.repoId, report.path,
-      false, false, 'note-1', id, 'What does this do?')
+    const outcome = question()
     await typed()
     echo()
     assert.equal((await outcome).result, 'sent')

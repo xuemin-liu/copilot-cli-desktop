@@ -1,3 +1,10 @@
+import type { GitDiffView } from './git-types.js'
+
+/** Compare the exact view shown to the person, even if Git reused its entry ID. */
+export function diffFingerprintText(diff: GitDiffView): string {
+  return `${diff.kind}\0${diff.truncated ? '1' : '0'}\0${diff.text}`
+}
+
 export const MAX_RENDERED_LINES = 4_000
 
 export type DiffLineKind = 'meta' | 'hunk' | 'add' | 'del' | 'context'

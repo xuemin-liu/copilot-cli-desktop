@@ -2380,7 +2380,10 @@ button:disabled {
 .git-diff-note-title { font-weight: 600; color: #eef2f8; }
 .git-diff-note-stale-tag { padding: 1px 6px; border-radius: 999px; background: rgba(255, 184, 77, 0.15); color: #ffb84d; font-size: 10px; font-weight: 600; }
 .git-diff-note-actions { margin-left: auto; display: flex; gap: 5px; }
-.git-diff-note-actions button, .git-diff-note-remove-q { padding: 2px 7px; font-size: 11px; }
+.git-diff-ask-hint, .git-diff-recovered { color: #bbc5d2; font: 12px/1.45 system-ui, sans-serif; white-space: normal; }
+.git-diff-recovered { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; }
+.git-diff-recovered textarea { width: 100%; }
+.git-diff-note-actions button, .git-diff-note-remove-q, .git-diff-note-retry { padding: 2px 7px; font-size: 11px; }
 .git-diff-note-body { color: #dce3ee; white-space: pre-wrap; overflow-wrap: anywhere; }
 .git-diff-note-thread { display: flex; flex-direction: column; gap: 6px; padding-top: 6px; border-top: 1px solid #222c38; }
 .git-diff-note-msg { display: flex; flex-direction: column; gap: 3px; padding: 5px 8px; border-radius: 4px; background: #0c1118; }
