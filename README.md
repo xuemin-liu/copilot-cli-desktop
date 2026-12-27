@@ -51,8 +51,8 @@ handle, only input/output/resize events.
 - **[Transfer a session](#transfer-a-session)** from the Sessions panel. Take editable conversation text
   from Copilot, Claude Code, Codex or Antigravity to a fresh session on another computer.
 - **Turn checkpoints** snapshot a Copilot session's Git project when you send a prompt and again when Copilot
-  finishes, so the changes of each turn can be told apart. Snapshots are kept in the app's data folder: nothing is
-  written to your repository. Ignored files, links, files over 25 MB and submodules are left out, and old
+  finishes, so the changes of each turn can be told apart. Desktop keeps snapshots outside the repository, in its
+  app data or the Linux home for WSL. Ignored untracked files, links, files over 25 MB and submodules are left out, and old
   snapshots are removed by themselves. The Git panel's **Turns** tab lists each prompt with the files changed
   during that turn and their diffs. Turn it off in Settings → Turn checkpoints, which also deletes the snapshots.
   See [Turns in the Git panel](docs/git-panel.md#turns).
@@ -236,13 +236,13 @@ handle, only input/output/resize events.
   (`desktop-<session title>-<6 hex>`), finds the session that runs in that
   worktree in the session store within about a minute, then monitors and
   resumes it as usual.
-  **Settings → General → When a worktree session closes** decides what happens to
-  that worktree when its tab is closed: by default it is removed when nothing is
-  lost (no uncommitted changes; its `desktop-*` branch is deleted too when every
-  commit on it is also on another branch, and kept otherwise), and a worktree with
-  changes is removed only after you confirm, to the Recycle Bin. **Ask every time**
-  and **Keep the worktree** are the other choices. An existing worktree a session
-  was started in, and one another open tab still uses, are never removed.
+  **Settings → General → When a worktree session closes** defaults to removing the
+  worktree when nothing is lost. **Ask every time** and **Keep the worktree** are
+  the other choices. Desktop leaves existing checkouts and those used by another tab alone.
+  For local projects, Desktop deletes the generated branch only if another branch contains
+  its commits and sends changed worktrees to the Recycle Bin only after confirmation.
+  [WSL workspaces](#wsl-workspaces) keep changed worktrees, including those with ignored
+  files or unique commits. Linux removal is permanent.
 - A Copilot management center that can install, repair, and update the official
   CLI; exposes Copilot's native session-start automatic updates with stable and
   prerelease channels; labels sessions still running an older CLI after an
@@ -1191,19 +1191,28 @@ Claude Code, Codex, or Antigravity CLI there. Copilot needs support for `--sessi
 2.30 or later for the Git panel. Browsing folders requires no agent CLI. You can use a WSL workspace without
 installing Copilot on Windows.
 
-**If the picker cannot connect**, check that you can open the selected distribution in WSL. Desktop looks for
-Node.js, Git and the agent CLIs in `~/.local/bin`, `/usr/local/bin`, `/usr/bin` and `/bin` in order, without reading
-your shell profile. A login shell can find a different version. If the picker reports missing or outdated Node.js,
-link the native Linux executable for Node.js 24 or later as `~/.local/bin/node` for the distribution's default user.
-For example, in a WSL terminal where `node --version` shows 24 or later, run
-`mkdir -p ~/.local/bin && ln -sf "$(command -v node)" ~/.local/bin/node`. The link stays on that version when nvm
-switches. You can also link a CLI that's only available in your login shell into `~/.local/bin`. Choose **Retry** to
-browse the same folder again.
+**Configure Linux tools.** In **Add workspace → WSL**, select the distribution and expand **Linux tools and search path**.
+You can edit this even when Node.js cannot start. **Recheck active tools** can start the distribution. It runs version
+and help checks from `/` and shows the Linux paths, versions and unavailable options. If Node.js cannot run, fix it
+first, then recheck and retry browsing.
 
-Sessions and the WSL terminal start with `PATH=~/.local/bin:/usr/local/bin:/usr/bin:/bin`. The terminal is an
-interactive shell that is not a login shell, so it reads `.bashrc` or `.zshrc` and can extend that path. Agent CLIs
-read neither file, so they do not see tools added there, such as nvm's Node.js. Link the tools they need into
-`~/.local/bin`.
+1. In a WSL terminal, use `command -v node` or `command -v copilot` to find the installation you want. For nvm, add
+   the actual version's bin directory, such as `/home/sam/.nvm/versions/node/v24.0.0/bin`. Change it again after
+   switching versions. A shim that reads project files can choose a different version in a workspace.
+2. Enter up to eight **trusted absolute Linux directories**, one per line. Use Linux storage and omit quotes,
+   trailing slashes, `~` and shell expressions. Choose **Save paths** and confirm the directories. Programs there can
+   run as your Linux user across all Desktop workspaces in that distribution. Settings stay on this PC, per WSL
+   registration. Re-importing a distribution creates a new registration.
+3. Desktop searches the directories from top to bottom, then `~/.local/bin`, `/usr/local/bin`, `/usr/bin` and `/bin`
+   for the distribution's default user. The first executable wins. Copilot can fall back to `gh copilot --`. With
+   the default path the Git panel can also try system Git if its first match fails. **Reset to defaults** clears
+   the added directories, including a missing or broken path.
+4. If the distribution is in use, its active path stays in effect for sessions, helpers and workspace terminals.
+   Finish your work and restart Desktop to apply the saved path, or save again once those tools are idle.
+
+Desktop launches agents and checks tools without loading shell startup files. The WSL workspace terminal starts
+with the same search path, but its interactive shell can change it in `.bashrc` or `.zshrc`. Standalone WSL terminals
+in Windows projects use their own shell settings.
 
 - **Sessions** run in the selected distribution as its default user. Desktop checks the Linux CLI’s available flags,
   uses its sign-in and conversation store, and restores saved tabs in their original folder. Enter approvals in the CLI.
@@ -1212,10 +1221,14 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   or **Start session**, even if the distribution is running. Background checks only reuse an existing connection.
   Open the workspace, use **Rescan repositories** in Git, **Refresh** in Workspace Folder or **Reload** in File to reconnect.
   Use the **Sessions** panel for saved conversations. The native Linux picker can change workspaces and stays disabled.
-  Desktop refuses a Linux Copilot CLI without `--session-id` and `--name`. It shows no **Old CLI** or **CLI changed**
-  badge for Linux CLIs. Update the CLI in a WSL terminal, then restart the tab.
+  Desktop refuses a Linux Copilot CLI without `--session-id` and `--name`.
   If you changed folder with Copilot's `/cwd`, restarting the tab returns the session to the workspace folder. This
   needs a Linux Copilot CLI that supports `-C`.
+- **CLI updates.** Live tabs check the installed Linux CLI about every two minutes over the existing connection.
+  **Old CLI** means a newer Copilot is installed. **CLI changed** means another version difference, including
+  a Copilot downgrade. Open the session's WSL details for Linux update instructions and **Recheck Linux CLI**.
+  Update the installation in that distribution, recheck, and restart the tab to use the new version. An in-place
+  upgrade needs no Desktop restart. A disconnected tab has no current version check.
 - **Names.** A new Linux Copilot session takes the tab’s title at launch, unless the title contains a double quote or
   control character. Renaming the tab later changes only the Desktop label, and names changed inside the Linux CLI
   are not read back. Other Linux CLIs keep their own names.
@@ -1257,6 +1270,9 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   in your home folder or a folder that contains it, and when your home folder path goes through a link. Untracked
   files on a Windows drive (`/mnt/c`) cannot be discarded. The folder picker notes these limits.
   The [Git panel](docs/git-panel.md) also syncs and publishes branches, switches and creates branches, and amends unpublished commits using Linux Git.
+- **[Git → Turns](docs/git-panel.md#turns)** shows each captured Copilot prompt, the files that changed and their
+  diffs for the selected repository or linked worktree. Snapshots require Linux Git 2.32 or later and are kept
+  under `~/.copilot-desktop-checkpoints` in that distribution. Disabling Turn checkpoints deletes the snapshots.
 - **Skills** offers all nine [bundled skills](#bundled-skills-picker). Desktop installs them in the Linux CLI’s user skills
   directory when a session starts. The matching PR tools and state live under `.copilot-desktop-workflows` in
   the CLI home. Keep that home in native Linux storage. Desktop preserves edited and independently installed
@@ -1298,6 +1314,32 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   is no longer one does not start and says so. Configured reviewers automatically receive requested
   changes from the session's worktree. Configured reviewers work in private Linux checkouts.
 
+  **Checking worktrees.** Open the original WSL workspace, connect to the distribution and choose **Git → Branches**.
+  The list shows linked folders, branches or detached commits, locks and the sessions using each folder, including
+  saved tabs. **Created by Desktop** means Desktop has a verified record on this machine. An older checkout, a
+  checkout created elsewhere or one with a similar name gets no cleanup permission from its name or a saved tab.
+
+  **When a worktree session closes** in Settings applies to a new worktree's creating session. Selecting an existing
+  folder under **Start in** never grants that session permission to remove it. **Keep the worktree** skips cleanup.
+  **Ask every time** previews eligible removals. **Remove the worktree when nothing is lost** can remove an unused,
+  clean checkout automatically. Closing the creator can reconnect to its distribution. If another session, workspace,
+  terminal or File tab uses the folder, Desktop leaves it in place. Once those are closed, check it manually.
+  Only close cleanup can also delete the original generated branch, and only at its starting commit when another
+  branch contains it. WSL review and investigation sessions keep their worktrees on close.
+
+  **Manual cleanup.** Select the repository in **Git → Branches** and choose **Preview cleanup**. Check the
+  distribution, Linux path, branch and commit in the confirmation. Manual cleanup keeps the branch. Linux removal
+  is permanent. Both methods keep changed or unverified checkouts, including staged, untracked and ignored files
+  such as `.env`, submodules, locks and commits missing from every other local or remote-tracking branch.
+  Stop external writers first. Desktop checks visible process working directories for the same Linux user and rechecks
+  Git before removal, but cannot exclude concurrent changes by other programs.
+
+  **Interrupted creation.** A timeout or dropped connection can leave Git running. Choose **Check again** under
+  **Git → Branches** to inspect the recorded folder, registration, lock and branch separately. In the distribution,
+  run `git worktree list --porcelain` from the repository and check the exact branch with `git branch --list`.
+  Wait for Git to finish. Back up any files and commits before attempting repairs. If the checkout is complete,
+  open it with **New session → Start in** and inspect `git status --ignored`. Desktop never adopts an uncertain
+  attempt for cleanup, unlocks it or forces deletion. Once all traces are gone, **Check again** clears the entry.
   Submodules are unsupported. For large repositories, adjust **Worktree timeout (minutes)** in Settings.
 - **Fan out into sessions.** Open the repository root or a linked checkout in WSL. In the sidebar's **More
   workspace actions** menu, choose **Fan out into sessions**. Preview the task, choose two to five Copilot
@@ -1313,19 +1355,17 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
 
   **Stop** prevents further attempts and allows an in-flight Git operation or session launch to finish.
   The report lists branches and paths, including checkouts left behind if launch fails. The shared sidebar label
-  lasts until restart. Compare running tabs in the Git panel's repository switcher. For a closed tab or a
-  checkout without a session, choose **New session → Start in** or inspect the path in a WSL terminal.
+  lasts until restart. Compare running tabs in the Git panel's repository switcher or compare committed
+  changes with `git diff <branch-a> <branch-b>`.
 
-  **Recovery and cleanup.** Closing a tab leaves the WSL worktree and branch in place. After a timeout or
-  disconnect, check `git worktree list --porcelain`, `git branch --list` and the reported folder before retrying.
-  A branch, a partial folder or a locked registration can remain. Leave existing or uncertain work untouched.
-  Check `git -C "<path>" status` and `git -C "<path>" diff HEAD` for each checkout. Compare committed changes
-  with `git diff <branch-a> <branch-b>`. Preserve useful commits and untracked files first. Once a checkout
-  is clean and unused, run `git worktree remove "<path>"` from the main checkout, then `git branch -d <branch>`
-  for a merged branch you no longer need. If Git refuses, inspect the reason before proceeding.
-- **Automation** in WSL projects is limited to rules for [new pull requests](docs/workflow-automations.md#pull-request-reviews).
-  They need Linux `gh`, signed in, and post as that account. Unavailable are issue and CI rules, automatic tasks, PR
-  follow-ups, PR automation started from chat, project schedules and manual PR review tiers. Use **Skills → review-meeting**, **review-and-fix-pr** or **deliver-pr**
+  **Cleanup.** Each new fan-out session follows **When a worktree session closes** independently. Choose
+  **Keep the worktree** before closing tabs if you want to inspect clean attempts later. A checkout with
+  changes or unique commits stays in place. If no session started, inspect the reported folder under
+  **Git → Branches**. Use **Check again** for an interrupted attempt or **Preview cleanup** for a verified
+  checkout. To continue in a retained checkout, choose **New session → Start in**.
+- **Automation** in WSL projects supports [rules for issue delivery, CI investigations and pull request reviews](docs/workflow-automations.md).
+  They need Linux `gh`, signed in, and post as that account. Automatic tasks, PR follow-ups, PR automation
+  started from chat, project schedules and manual PR review tiers are unavailable. Use **Skills → review-meeting**, **review-and-fix-pr** or **deliver-pr**
   in the session to [start reviewers from WSL](#reviewing-code-and-prs-from-wsl).
 - **File attachments.** Choose **New session with attachments** in the sidebar menu or use the paperclip in
   a running Copilot, Claude, Codex or Antigravity session. Browse the Linux workspace or the selected linked
@@ -1348,7 +1388,7 @@ read neither file, so they do not see tools added there, such as nvm's Node.js. 
   Removing text from the prompt does not remove a copy. Copies are temporary and normally go away when
   the session exits, restarts or loses its attachment connection. Reattach files after resuming.
   A forced shutdown can leave copies behind. Remove only folders you know are no longer in use.
-- **Desktop integrations** still unavailable include turn checkpoints and usage tracking.
+- See [usage tracking in WSL](docs/usage-ledger.md#windows-subsystem-for-linux) for supported sessions.
 
 ### Update skills and plugins in WSL
 

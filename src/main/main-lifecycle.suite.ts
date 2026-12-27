@@ -33,6 +33,7 @@ import type { AgentSwitchPreview, AgentSwitchResult } from './session-agent-swit
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { RecordingLog } from './browser-recording.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
+import { WslWorktreeStore } from './wsl-worktree-store.js'
 import type { GitNotesRequestOutcome } from './git-diff-notes.js'
 import { bundledGuideHash, readWslSkillBundle } from './wsl-skills.js'
 import { repository } from './test/meeting-repository.js'
@@ -60,6 +61,7 @@ interface Harness {
   }[]
   /** Settles once every worktree cleanup started by a tab close has finished. */
   worktreeCleanups(): Promise<void>
+  observeWslCleanups(): string[]
   gitSessionFolders(): Array<string | null>
   gitShouldPause(): boolean
   failMeetingSetup(): void
@@ -175,7 +177,7 @@ interface Harness {
    * set when the request went through a session's connection rooted in a worktree. */
   stubWsl(call: (profileId: string, request: { op: string; path?: string }, root?: string) => unknown, browse: (path: string) => string, connected?: () => boolean, existing?: () => boolean): void
   /** After `stubWsl`: sessions can start, on an inert terminal, and nothing here ever runs wsl.exe. */
-  startableWsl(): void
+  startableWsl(connected?: boolean): void
   /** The app's own rules, without their timer. */
   reviewRules(): Promise<import('./workflow-automations.js').WorkflowAutomations>
   advanceRuleClock(ms: number): void
@@ -203,6 +205,8 @@ interface Harness {
   sessionScreen(tabId: string, activity: 'working' | 'idle' | 'approval-needed' | null): void
   /** A WSL shell of a WSL workspace starts without asking Windows for the distribution, which no test machine is asked to have. */
   skipWslDistributionCheck(): void
+  wslToolFolders(profileId: string): { terminals: string[]; files: string[] }
+  reserveWslRemoval(guid: string, path: string): () => void
   /** What main holds for a WSL workspace: the worktrees its tabs are confirmed to run in, and whether a discard there must wait. */
   wslFacts(profileId: string): { worktrees: string[]; busy: boolean }
   /** The meeting host of a WSL session, as its launch builds it. `root`: the worktree the session runs in. */
@@ -623,6 +627,10 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         let absent = false;
         export function removeWsl() { absent = true; }
         export async function checkDistribution(target) { if (!absent) await real.checkDistribution(target); }
+        export async function checkWslToolDirectories(target, paths) {
+          if (!absent) return real.checkWslToolDirectories(target, paths);
+          if (paths.includes('/missing')) throw new Error('Missing directory');
+        }
         export async function distributionRunning(target) { return absent || real.distributionRunning(target); }
         export function wslLaunch(target, program, args = [], ...rest) {
           return absent ? { file: 'desktop-test-no-wsl', args: [program, ...args], cwd: process.cwd(), env: {} } : real.wslLaunch(target, program, args, ...rest);
@@ -1033,14 +1041,15 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             };
             wsl.browse = async (distribution, path) => { const folder = browse(path); return { path: folder, folders: [], truncated: false, target: { ...distribution, root: folder } }; };
           },
-          startableWsl() {
+          startableWsl(connected = false) {
             removeWsl();
             // The fixture's app folder has no resources: these are the repository's own skills.
             wslWorkflows = () => ({ tools: ${JSON.stringify(join(process.cwd(), 'resources', 'pr-workflows'))}, explicitOnly: false });
             const forSession = wsl.forSession;
             wsl.forSession = (id, root) => {
               const target = desktopConfig.profiles.find(profile => profile.id === id).wsl;
-              return { ...forSession(id, root), closed: false, target: { ...target, root: root ?? target.root }, discovery: async () => null };
+              return { ...forSession(id, root), closed: false, started: connected, retainSession: () => () => {},
+                toolSelection: wsl.tools.selection(target), target: { ...target, root: root ?? target.root }, discovery: async () => null };
             };
             wsl.discoverySource = (id, taken, root) => ({ current: () => wsl.forSession(id, root), existing: () => undefined, taken, claims: new Set() });
           },
@@ -1325,6 +1334,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             session.emit('screen-activity');
           },
           skipWslDistributionCheck() { projectTools().distributionCheck = async () => {}; },
+          wslToolFolders(id) { return projectTools().wslToolFolders(id); },
+          reserveWslRemoval(guid, path) { return wsl.reservations.reserve(guid, path, true); },
           wslFacts: profileId => ({ worktrees: wslSessionWorktrees(profileId), busy: wslFolderActivity(profileId) }),
           async startWslReviewer(profileId, tabId, snapshot) {
             let openReviewer;
@@ -2298,6 +2309,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           },
           setWslBusy(ids) { wsl.busy = id => ids.includes(id); },
           worktreeCleanups: () => worktreeCleanupQueue,
+          observeWslCleanups() {
+            const calls = [];
+            const closed = linuxWorktrees.closed.bind(linuxWorktrees);
+            linuxWorktrees.closed = tab => { calls.push(tab.id); return closed(tab) };
+            return calls;
+          },
           gitSessionFolders: () => gitServiceInstance().options.liveSessionFolders(),
           gitShouldPause: () => gitServiceInstance().options.shouldPause(),
           failMeetingSetup() { otherCliMeetingArgs = async () => { throw new Error('Meeting setup failed') } },
@@ -11459,6 +11476,10 @@ async function linkedWorktree(directory: string, name: string, branch: string): 
 
 const sameFolderText = (left: string | null, right: string): boolean => left !== null && left.replace(/[\\/]+$/, '').toLowerCase() === right.replace(/[\\/]+$/, '').toLowerCase()
 
+function wslCreationPlan(name: string, start = 'b'.repeat(40)) {
+  return { name, main: '/home/u/repo', path: '/home/u/repo.worktrees/' + name, start, repository: 'a'.repeat(64) }
+}
+
 function wslFanOutFixture(h: Harness, multipleDocuments = false) {
   const target = { name: 'Ubuntu', guid: randomUUID(), root: '/home/u/repo' }
   const project = createWorkspaceProfile(target, 'read-only')
@@ -11478,11 +11499,14 @@ function wslFanOutFixture(h: Harness, multipleDocuments = false) {
         assert.equal(session.launch.worktree, false)
         return { main: target.root, head }
       case 'fan-out-inspect': return { path, branch: false, folder: false, registered: false }
+      case 'worktree-prepare':
+        assert.equal(start, head)
+        return wslCreationPlan(name, start)
       case 'worktree':
         assert.equal(start, head)
         starts.push(path)
         await hooks.checkout?.()
-        return { path }
+        return { path, proof: 'e'.repeat(64) }
       case 'worktrees': {
         const branch = request.path?.split('/').at(-1)
         return [{ path: request.path, name: branch, branch }]
@@ -11511,6 +11535,8 @@ for (const multiple of [false, true]) test('WSL fan-out groups the exact session
   assert.deepEqual(tabs.map(tab => tab.wslWorktree?.path), starts)
   assert.deepEqual(tabs.map(tab => tab.id), result.tabIds)
   assert.ok(tabs[0]?.fanOutGroupId)
+  assert.ok(tabs.every(tab => tab.wslWorktreeOwner))
+  assert.equal(new Set(tabs.map(tab => tab.wslWorktreeOwner)).size, 2)
   for (const tab of tabs) {
     assert.equal(tab.workspaceProfileId, project.id)
     assert.equal(tab.fanOutLabel, result.label)
@@ -11577,8 +11603,8 @@ test('WSL fan-out skips a user-edited draft and never follows a popped-out termi
   assert.ok(!h.spawns.some(spawn => spawn.written.join('').includes('Compare')))
 }))
 
-test('WSL fan-out records a created checkout when PTY startup rolls back after registration', () => fixture(async h => {
-  const { start, starts, hooks } = wslFanOutFixture(h)
+test('WSL fan-out records a created checkout when PTY startup rolls back after registration', () => fixture(async (h, directory) => {
+  const { start, starts, hooks, run } = wslFanOutFixture(h)
   hooks.checkout = async () => {
     if (starts.length === 2) h.setNextSpawn(async () => { throw new Error('Launch failed') })
   }
@@ -11587,7 +11613,27 @@ test('WSL fan-out records a created checkout when PTY startup rolls back after r
   assert.deepEqual(result.wsl?.attempts.map(row => row.path), starts)
   assert.deepEqual(result.wsl?.attempts.map(row => row.status), ['started', 'created'])
   assert.equal(result.tabIds.length, 1)
-  assert.deepEqual((await h.request('desktop:get-state')).tabs.map(t => t.id), result.tabIds)
+  const tabs = (await h.request('desktop:get-state')).tabs
+  assert.deepEqual(tabs.map(t => t.id), result.tabIds)
+  const records = await new WslWorktreeStore(join(directory, 'wsl-worktrees.json')).list(run.target)
+  assert.deepEqual(records.map(record => record.plan.path), starts)
+  assert.ok(records.every(record => record.proof && record.purpose === 'session'))
+  assert.deepEqual(tabs.map(tab => tab.wslWorktreeOwner), [records[0]!.id])
+}))
+
+test('WSL fan-out keeps a lost checkout reply available for inspection without giving it an owner', () => fixture(async (h, directory) => {
+  const { start, starts, hooks, run } = wslFanOutFixture(h)
+  hooks.checkout = async () => {
+    if (starts.length === 2) throw new Error('WSL disconnected during checkout')
+  }
+  const result = await start()
+  assert.match(result.stopped ?? '', /disconnected/)
+  assert.deepEqual(result.wsl?.attempts.map(row => row.status), ['started', 'uncertain'])
+  const records = await new WslWorktreeStore(join(directory, 'wsl-worktrees.json')).list(run.target)
+  assert.deepEqual(records.map(record => record.plan.path), starts)
+  assert.ok(records[0]!.proof)
+  assert.equal(records[1]!.proof, undefined)
+  assert.deepEqual((await h.request('desktop:get-state')).tabs.map(tab => tab.wslWorktreeOwner), [records[0]!.id])
 }))
 
 test('WSL fan-out checks saved capacity before the first checkout', () => fixture(async h => {
@@ -11639,10 +11685,11 @@ test('a WSL new session in a worktree starts as a tab of the same workspace, in 
   const sibling = { path: '/home/u/repo.worktrees/other', name: 'other', branch: null }
   const asked: { op: string; path?: string; root: string | undefined }[] = []
   let chosen: (path: string) => unknown = path => [path === feature.path ? feature : { ...sibling, path }]
-  let made: (name: string) => unknown = name => ({ path: `/home/u/repo.worktrees/${name}` })
+  let made: (name: string) => unknown = name => ({ path: wslCreationPlan(name).path, proof: 'c'.repeat(64) })
   harness.stubWsl((profileId, request, root) => {
     asked.push({ op: request.op, ...(request.path === undefined ? {} : { path: request.path }), root })
     assert.equal(profileId, project.id, 'every request is for the one workspace')
+    if (request.op === 'worktree-prepare') return wslCreationPlan((request as unknown as { name: string }).name)
     if (request.op === 'worktree') return made((request as unknown as { name: string }).name)
     if (request.op === 'launch') {
       const { session } = request as unknown as { session: import('./wsl-protocol.js').WslSession }
@@ -11696,18 +11743,18 @@ test('a WSL new session in a worktree starts as a tab of the same workspace, in 
   chosen = path => [{ path, name: path.split('/').at(-1)!, branch: path.split('/').at(-1)! }]
   const before = asked.length
   await assert.rejects(async () => harness.request('desktop:create-tab', 'new', project.id, 'Fix login', { worktree: true }),
-    /^Error: The worktree (\S+) was created at \/home\/u\/repo\.worktrees\/\1, but its session did not start: No Linux here\. To use it, choose it under Start in for a new session\.$/)
+    /^Error: The worktree (\S+) was created at \/home\/u\/repo\.worktrees\/\1, but its session did not start: No Linux here\. Choose Start in or check Git → Branches\.$/)
   const created: { op: string; path?: string; root: string | undefined }[] = asked.slice(before)
-  assert.deepEqual(created.map(request => request.op), ['worktree', 'worktrees', 'launch'])
-  assert.match(created[1]!.path!, /^\/home\/u\/repo\.worktrees\/desktop-fix-login-[0-9a-f]+$/)
-  assert.deepEqual([created[0]!.root, created[1]!.root, created[2]!.root], [undefined, undefined, created[1]!.path], 'made and confirmed by the workspace, launched in the worktree')
+  assert.deepEqual(created.map(request => request.op), ['worktree-prepare', 'worktree', 'worktrees', 'launch'])
+  assert.match(created[2]!.path!, /^\/home\/u\/repo\.worktrees\/desktop-fix-login-[0-9a-f]+$/)
+  assert.deepEqual(created.map(request => request.root), [undefined, undefined, undefined, created[2]!.path], 'made and confirmed by the workspace, launched in the worktree')
   // Made, but Linux then does not confirm it, or names a folder Desktop cannot use: said with where it is, and nothing is launched.
   chosen = () => []
   await assert.rejects(async () => harness.request('desktop:create-tab', 'new', project.id, 'Fix login', { worktree: true }),
-    /was created at \/home\/u\/repo\.worktrees\/desktop-fix-login-[0-9a-f]+, but its session did not start: That folder is no longer a worktree of this project's repository\. To use it/)
+    /was created at \/home\/u\/repo\.worktrees\/desktop-fix-login-[0-9a-f]+, but its session did not start: That folder is no longer a worktree of this project's repository\. Choose Start in/)
   made = () => ({ path: '/somewhere/else' })
   await assert.rejects(async () => harness.request('desktop:create-tab', 'new', project.id, 'Fix login', { worktree: true }),
-    /^Error: The worktree desktop-fix-login-[0-9a-f]+ was created, but its session did not start: Linux reported a folder Desktop cannot use\. To use it/)
+    /Could not verify creation of desktop-fix-login-[0-9a-f]+.*Git → Branches/)
   assert.equal(asked.at(-1)!.op, 'worktree')
   await unchanged('a new worktree')
 }))
@@ -11855,6 +11902,12 @@ test('WSL Files follows the selected checkout and rejects stale listings and ope
   await assert.rejects(open(second.path), /worktree/)
   assert.ok(!calls.includes('list workspace') && !calls.some(call => call.startsWith('open ')))
   confirmed = true
+  // The stubbed worker can still answer an old file request during removal.
+  const release = h.reserveWslRemoval(location.guid, second.path)
+  try {
+    await assert.rejects(open(second.path), /checkout is being removed/)
+    assert.deepEqual(h.wslToolFolders(project.id).files, [])
+  } finally { release() }
   assert.equal((await open(second.path)).ok, true)
   const panel = await h.request<{ projects: { activeId: string; tabs: { id: string; file?: { root: string } }[] }[] }>('desktop:tools-state', 800)
   const { activeId, tabs } = panel.projects[0]!
@@ -11868,6 +11921,10 @@ test('WSL Files follows the selected checkout and rejects stale listings and ope
   confirmed = false
   assert.equal((await poll()).status, 'root-missing')
   assert.deepEqual(calls, ['file-worktree ' + second.path, 'read ' + second.path, 'file-worktree ' + second.path])
+  await h.request('desktop:close-tab', two)
+  assert.deepEqual(h.wslToolFolders(project.id).files, [second.path], 'the workspace File tab still holds its checkout')
+  await h.request('desktop:tools-action', project.id, { type: 'close', id: activeId })
+  assert.deepEqual(h.wslToolFolders(project.id).files, [])
 }))
 
 test('a WSL folder can refresh deliberately but repeated passive listings never request a launch', async () => fixture(async h => {
@@ -11931,6 +11988,63 @@ test('WSL Sessions ranks output ahead of unload, quit order and restoring the se
     assert.equal(h.spawns.length, 0)
   })
 })
+
+test('WSL tool paths require a trusted main window, native consent and a successful directory check', async () => fixture(async h => {
+  const distro = { name: 'Ubuntu', guid: randomUUID() }
+  h.configure(structuredClone(DEFAULT_DESKTOP_CONFIG), EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.startableWsl()
+  const paths = ['/home/u/.nvm/versions/node/v24/bin', '/home/u/cli tools']
+  const save = (value: string[]) => h.request('desktop:wsl-save-tool-paths', distro, value)
+  for (const name of ['desktop:wsl-tool-preferences', 'desktop:wsl-save-tool-paths', 'desktop:wsl-inspect-tools', 'desktop:wsl-recheck-cli']) {
+    await assert.rejects(async () => h.requestWithFrame(name, 'https://untrusted.test'), /untrusted renderer/i)
+    await assert.rejects(async () => h.requestSettings(name, distro, paths), /untrusted renderer/i)
+  }
+  const cancelled = h.answerMessageBoxes(0)
+  await assert.rejects(save(['/tmp:/bin']), /absolute Linux/)
+  assert.equal(cancelled.length, 0)
+  await assert.rejects(save(paths), /not changed/)
+  assert.equal(cancelled[0]?.defaultId, 0)
+  assert.equal(cancelled[0]?.cancelId, 0)
+  assert.ok(cancelled[0]?.detail.includes(paths.join('\n')))
+  const confirmed = h.answerMessageBoxes(1)
+  await assert.rejects(save(['/missing']), /Missing directory/)
+  assert.deepEqual(await h.request('desktop:wsl-tool-preferences', distro), { active: [], saved: [] })
+  assert.deepEqual(await save(paths), { active: paths, saved: paths })
+  assert.deepEqual(await save([]), { active: [], saved: [] })
+  assert.equal(confirmed.length, 2)
+  assert.equal(h.spawns.length, 0)
+}))
+
+test('a WSL tab sees the installed version change and stages path edits without changing its running version', async () => fixture(async h => {
+  const distro = { name: 'Ubuntu', guid: randomUUID() }
+  const project = createWorkspaceProfile({ ...distro, root: '/home/u/project' }, 'read-only')
+  project.tabs = [{ title: 'Saved', lastSessionId: SOURCE }]
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  let probes = 0
+  h.stubWsl((_id, request) => {
+    if (request.op === 'cli-version') { probes++; return '1.2.4' }
+    if (request.op === 'launch') return { program: '/bin/copilot', args: ['--resume=' + SOURCE], sessionId: SOURCE, warning: null, version: '1.2.3' }
+    return null
+  }, path => path)
+  h.startableWsl(true)
+  await h.restoreSaved()
+  const current = async () => (await h.request('desktop:get-state')).tabs[0]!
+  const id = (await current()).id
+  const recheck = () => h.request('desktop:wsl-recheck-cli', id)
+  await assert.rejects(async () => recheck(), /running WSL tab/)
+  await h.request('desktop:restart-tab', id)
+  assert.equal((await current()).wslCliCheck?.version, '1.2.3')
+  await recheck()
+  assert.equal(probes, 1)
+  assert.equal((await current()).cliVersion, '1.2.3')
+  assert.equal((await current()).wslCliCheck?.version, '1.2.4')
+  h.answerMessageBoxes(1)
+  const paths = ['/opt/node/bin']
+  assert.deepEqual(await h.request('desktop:wsl-save-tool-paths', distro, paths), { active: [], saved: paths })
+  assert.equal((await current()).wslCliCheck?.version, '1.2.4')
+}))
 
 test('WSL Sessions Continue launches the newest ID after passive selection and focuses it after failed validation', async () => fixture(async h => {
   const project = createWorkspaceProfile({ name: 'Ubuntu', guid: randomUUID(), root: '/home/u/project' }, 'read-only')
@@ -12381,6 +12495,7 @@ test('a shell opened by a WSL worktree session keeps that folder when it is move
   asked.length = 0
   await terminal({ action: 'split', id: shell.id })
   assert.equal(launched('its split, after the move'), feature.path)
+  assert.deepEqual(h.wslToolFolders(project.id).terminals, [feature.path, feature.path], 'both panes prevent worktree cleanup')
   await terminal({ action: 'restart', id: shell.id })
   assert.equal(launched('its restart, after the move'), feature.path)
   assert.deepEqual(asked, [feature.path, feature.path], 'Linux confirmed the folder before each launch')
@@ -12389,6 +12504,7 @@ test('a shell opened by a WSL worktree session keeps that folder when it is move
   count = h.spawns.length
   await terminal({ action: 'restart', id: shell.id })
   assert.equal(launched('its restart, with the session gone'), feature.path)
+  assert.ok(h.wslToolFolders(project.id).terminals.includes(feature.path), 'the moved terminal survives closing its session')
   // The folder is no longer a worktree of the repository: nothing starts, least of all in the workspace's own folder.
   confirmed = []
   await assert.rejects(terminal({ action: 'restart', id: shell.id }), /no longer a worktree of this project/)
@@ -14699,7 +14815,8 @@ async function linuxReviews(h: Harness, directory: string, preset: 'default' | '
   const nameOf = (path: unknown) => String(path).split('/').at(-1)!
   const usual: typeof answers = {
     'rule-preflight': () => ({ repository: 'owner/repo', start }),
-    worktree: ({ name }) => ({ path: '/home/u/repo.worktrees/' + name }),
+    'worktree-prepare': ({ name, start }) => wslCreationPlan(String(name), start as string | undefined),
+    worktree: ({ name }) => ({ path: '/home/u/repo.worktrees/' + name, proof: 'e'.repeat(64) }),
     worktrees: ({ path }) => path === undefined ? [] : [{ path, name: nameOf(path), branch: nameOf(path) }],
     'rule-worktree': ({ root }) => ({ repository: 'owner/repo', head: start, branch: nameOf(root), guide }),
     launch: ({ session }) => {
@@ -15005,12 +15122,32 @@ test('a WSL schedule checks the Linux folder twice and launches without a GitHub
   assert.equal((asked.find(item=>item.op==='launch')!.request.session as {automatic:string}).automatic,'schedule')
 }))
 
+test('a WSL schedule holds the active tool paths while preparing its session', async () => fixture(async (h, directory) => {
+  const { project, answers, start } = await linuxReviews(h, directory)
+  h.createTestWindow()
+  h.answerMessageBoxes(1)
+  const paths = ['/opt/node/bin']
+  answers['code-pin'] = () => ({ identity: 'a'.repeat(64), head: start })
+  answers.launch = async () => {
+    const saved = await h.request('desktop:wsl-save-tool-paths', project.wsl!, paths)
+    assert.deepEqual(saved, { active: [], saved: paths })
+    return { program: '/usr/bin/copilot', args: ['--linux'], version: '1.0.105', warning: null, sessionId: SOURCE }
+  }
+  await h.scheduleBeforeRestore(project.id, 'copilot')
+  assert.equal(h.spawns.length, 1)
+  assert.ok(!h.spawns[0]!.args.includes('tool-dir'))
+}))
+
 test('a WSL schedule refuses a changed Linux identity before spawn',async()=>fixture(async(h,directory)=>{
   const {project,answers,start}=await linuxReviews(h,directory)
   let checks=0
   answers['code-pin']=()=>({identity:(++checks===1?'a':'b').repeat(64),head:start})
   await assert.rejects(h.scheduleBeforeRestore(project.id,'copilot'),/changed/)
   assert.equal(h.spawns.length,0)
+  h.createTestWindow()
+  h.answerMessageBoxes(1)
+  const paths = ['/opt/node/bin']
+  assert.deepEqual(await h.request('desktop:wsl-save-tool-paths', project.wsl!, paths), { active: paths, saved: paths })
 }))
 
 test('a WSL rule refuses an account change between preflight and checkout',async()=>fixture(async(h,directory)=>{
@@ -15056,6 +15193,7 @@ for (const cli of ['copilot', 'codex'] as const) test(`a new pull request starts
   assert.equal(state.activeProfileId, active.id, 'the person stays where they are')
   assert.notEqual(state.activeTabId, tab.id)
   assert.equal(tab.wslWorktree?.path, folder)
+  assert.equal(tab.wslWorktreeOwner, undefined, 'a review keeps its checkout when its tab closes')
   assert.equal(h.reviewSlots(project.id), 1)
   await h.request('desktop:restart-tab', tab.id)
   assert.equal(h.spawns.length, 2)
@@ -15130,6 +15268,11 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
   const tabs = (await h.request('desktop:get-state')).tabs.filter(t => t.issueDelivery)
   const tab = tabs.find(t => t.title === 'Fix issue #1')!
   assert.equal(tab.issueDelivery,true)
+  if (linux) {
+    assert.ok(tab.wslWorktreeOwner)
+    const cleanups = h.observeWslCleanups()
+    t.after(() => assert.deepEqual(cleanups, [], 'an automatic close keeps the WSL checkout'))
+  }
   if (!tab.lastSessionId) h.updateSessionId(tab.id, SOURCE)
   const activity = linux || cli !== 'copilot' ? h.sessionScreen : h.sessionActivity
   for (const worker of tabs) activity(worker.id,'working')

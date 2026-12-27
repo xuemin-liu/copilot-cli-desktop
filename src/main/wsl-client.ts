@@ -3,16 +3,19 @@ import { readFile } from 'node:fs/promises'
 import { heldIncludesHash, type GitTrustStore } from './git-trust.js'
 import { GIT_SUBSCRIPTION_MISSING, WSL_WRITE_UNKNOWN } from './git-types.js'
 import { checkDistribution, wslLaunch } from './wsl-process.js'
+import { WslToolDirectoryError } from './wsl-tools.js'
+import { WslToolSelection } from './wsl-tool-settings.js'
 import { safeRepoSegments } from './git-untracked.js'
 import { normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
+import { linuxFoldersOverlap } from './wsl-worktree-workspace.js'
 import { validLinuxRoot, WSL_RECOVERY, type WslLocation } from './wsl-location.js'
-import { MAX_LINUX_REVIEW_STEPS, MAX_TOOL_REPLY, MAX_WSL_SESSION_WORKTREES, WSL_WORKTREE_PARTIAL, encodeFrame, FrameReader, trustActions, validSessionWorktrees, wslGitCommands, wslGitWrites, type TrustAction, type WslRelayResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
+import { MAX_LINUX_REVIEW_STEPS, MAX_TOOL_REPLY, MAX_WSL_SESSION_WORKTREES, WSL_WORKTREE_PARTIAL, encodeFrame, FrameReader, trustActions, validSessionWorktrees, wslGitCommands, wslGitWrites, wslTurnReads, type TrustAction, type WslRelayResponse, type WslRequest, type WslResponse } from './wsl-protocol.js'
 
 // Report the actual runtime before the host writes the bundle. In particular, let stdout drain
 // normally on old Node versions. Only the installed app's bytes may reach the module loader.
 const bootstrap = `
 const version = process.versions.node
-const hello = Buffer.from(JSON.stringify({ event: 'node', version }))
+const hello = Buffer.from(JSON.stringify({ event: 'node', version, path: process.execPath }))
 const header = Buffer.alloc(4)
 header.writeUInt32BE(hello.length)
 process.stdout.write(Buffer.concat([header, hello]))
@@ -30,10 +33,9 @@ if (Number(version.split('.')[0]) >= 24) process.stdin.on('data', load)
 `
 
 function nodeProblem(reason: string): Error {
-  return new Error(`${reason}. Install or link native Linux Node.js 24 or later at ~/.local/bin/node. `
-    + 'Desktop searches ~/.local/bin, /usr/local/bin, /usr/bin and /bin in order, without loading your shell profile. '
-    + 'If Node.js comes from nvm or your shell profile, open a WSL terminal where node --version shows 24 or later and run '
-    + 'mkdir -p ~/.local/bin && ln -sf "$(command -v node)" ~/.local/bin/node. The link keeps pointing at that version.')
+  return new Error(`${reason}. Install native Linux Node.js 24 or later. In Add workspace → WSL → Linux tools, `
+    + 'add its bin directory before the defaults (~/.local/bin, /usr/local/bin, /usr/bin and /bin). '
+    + 'Desktop does not load your shell profile. For nvm, use the bin directory of the installed version.')
 }
 
 type GitRequest = Extract<WslRequest, { op: 'git' }>
@@ -41,13 +43,21 @@ type GitRequest = Extract<WslRequest, { op: 'git' }>
 /** A read that timed out on its own. The channel stays open and the next poll may simply ask again. */
 export class WslReadTimeout extends Error {}
 
-const READ_OPS: ReadonlySet<WslRequest['op']> = new Set(['desktop-current', 'prompt-status', 'packs', 'plugins', 'browse', 'profile-check', 'list', 'open', 'read', 'file-proof', 'file-worktree', 'file-asset', 'quote-source', 'reveal-size', 'clis', 'session-title', 'switch-read', 'fan-out-base', 'fan-out-inspect', 'worktrees', 'session-worktrees', 'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'workflow-pull-check', 'rule-worktree', 'workflow-read', 'workflow-observe', 'workflow-checkout'])
+const READ_OPS: ReadonlySet<WslRequest['op']> = new Set([
+  'desktop-current', 'prompt-status', 'packs', 'plugins', 'browse', 'profile-check',
+  'list', 'open', 'read', 'file-proof', 'file-worktree', 'file-asset', 'quote-source', 'reveal-size',
+  'clis', 'session-title', 'switch-read', 'fan-out-base', 'fan-out-inspect',
+  'worktrees', 'worktree-prepare', 'worktree-evidence', 'worktree-preview', 'session-worktrees',
+  'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'workflow-pull-check',
+  'rule-worktree', 'workflow-read', 'workflow-observe', 'workflow-checkout',
+])
+const READ_GIT = new Set([...wslTurnReads, 'status', 'diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'head-commit', 'branches', 'worktrees', 'rescan'])
 
 /** These reads must neither start a distribution nor extend an otherwise idle connection. */
 function passiveFileRead(request: WslRequest): boolean {
   return request.op === 'file-worktree' || request.op === 'file-asset' || (request.op === 'read' && request.poll === true)
 }
-const READ_GIT = new Set(['status', 'diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'head-commit', 'branches', 'rescan'])
+
 // Room for timed-out reads whose answers may still arrive. Past it, the channel is closed as before.
 const MAX_EXPIRED = 64
 
@@ -62,7 +72,7 @@ function unknownResult(request: WslRequest, ending: 'timed out' | 'disconnected'
     return new Error(`WSL ${ending} during the fork. A copy may have been saved: check the Linux CLI's session list before forking again.`)
   }
   if (request.op === 'switch-create') return new Error(`WSL ${ending}. Check the destination CLI's history before switching again.`)
-  // Git may have been stopped part-way, leaving a folder, a branch or both. There is nothing to rescan for this one.
+  if (request.op === 'worktree-cleanup') return new Error(`WSL ${ending} while removing the worktree. ${WSL_WRITE_UNKNOWN}`)
   if (request.op === 'worktree') {
     return new Error(`WSL ${ending} while creating the worktree ${request.name}. ${WSL_WORKTREE_PARTIAL}`)
   }
@@ -71,6 +81,7 @@ function unknownResult(request: WslRequest, ending: 'timed out' | 'disconnected'
 
 /** Only these may time out alone: they change nothing, and their late answer can be recognised and dropped. */
 function isRead(request: WslRequest): boolean {
+  if (request.op === 'inspect-tools' || request.op === 'cli-version') return true
   if (request.op === 'git') return READ_GIT.has(request.channel)
   if (request.op === 'usage' || request.op === 'quota') return true
   if (request.op === 'discovery') return request.action === 'check'
@@ -81,7 +92,8 @@ function isRead(request: WslRequest): boolean {
 function isWrite(request: WslRequest): boolean {
   if (request.op === 'change-pack' || request.op === 'change-plugin') return true
   if (request.op === 'attachment-stage' || request.op === 'attachment-remove') return true
-  return request.op === 'pull-publish' || request.op === 'switch-create' || request.op === 'side-fork' || request.op === 'antigravity-fork' || request.op === 'import-skills' || request.op === 'worktree' || (request.op === 'git' && wslGitWrites.has(request.channel))
+  if (request.op === 'worktree' || request.op === 'worktree-cleanup') return true
+  return request.op === 'pull-publish' || request.op === 'switch-create' || request.op === 'side-fork' || request.op === 'antigravity-fork' || request.op === 'import-skills' || (request.op === 'git' && wslGitWrites.has(request.channel))
 }
 
 /** An approval must belong to the repository the person reviewed, with the exact displayed hash.
@@ -141,6 +153,7 @@ function switchPrompt(value: unknown, repo: string, args: unknown[], distro: str
 }
 
 interface Pending {
+  checkRemoval?: () => void
   reviewStep?: number
   confirmation?: { subscription: symbol; controller: AbortController; prompted: boolean }
   resolve(value: unknown): void
@@ -165,6 +178,7 @@ export interface WslToolsEndpoint extends WslRelayEndpoint {
 }
 
 interface ClientOptions {
+  toolSelection?: WslToolSelection
   signal?: AbortSignal
   gitHost?: WslGitHost
   trust?: GitTrustStore
@@ -198,10 +212,27 @@ export class WslClient {
   private toldWorktrees: string | null = '[]'
   private tellingWorktrees: { list: string; sent: Promise<void> } | undefined
 
-  constructor(readonly profileId: string, readonly target: WslLocation, private readonly options: ClientOptions = {}) {}
+  readonly toolSelection: WslToolSelection
+
+  constructor(readonly profileId: string, readonly target: WslLocation, private readonly options: ClientOptions = {}) {
+    this.toolSelection = options.toolSelection ?? new WslToolSelection([])
+    this.toolSelection.register(this)
+  }
+
+  /** Only idle, replaceable picker, workspace and worktree connections may be retired on a path change. */
+  get usingTools(): boolean {
+    return !!this.cancelStart || !!this.options.relay || ['reviewer', 'attachments', 'migration'].includes(this.profileId)
+      || !!(this.pending.size || this.subscriptions.size || this.discoveries.size || this.liveSessions.size)
+  }
 
   get busy(): boolean {
     return [...this.pending.values()].some(({ request }) => isWrite(request))
+  }
+
+  /** Usage, quota and CLI version probes run outside the checkout. Even passive file reads still need it. */
+  get inUse(): boolean {
+    return this.liveSessions.size > 0 || this.discoveries.size > 0
+      || [...this.pending.values()].some(({ request }) => !['usage', 'quota', 'cli-version'].includes(request.op))
   }
 
   /** A closed client never connects again. Callers holding one must fetch the workspace's current client. */
@@ -225,12 +256,19 @@ export class WslClient {
   }
 
   protected workerLaunch(bytes: number) {
-    return wslLaunch({ ...this.target, root: '/' }, 'worker', ['--input-type=module', '-e', bootstrap, String(bytes), this.profileId, this.target.root])
+    const { directories } = this.toolSelection
+    return wslLaunch({ ...this.target, root: '/' }, 'worker',
+      ['--input-type=module', '-e', bootstrap, String(bytes), this.profileId, this.target.root, this.target.guid, String(directories.length)],
+      { directories })
+  }
+
+  protected verifyDistribution() {
+    return checkDistribution(this.target, this.options.signal)
   }
 
   protected async prepareWorker() {
     const [, bundle] = await Promise.all([
-      checkDistribution(this.target, this.options.signal),
+      this.verifyDistribution(),
       readFile(new URL('./wsl-worker.bundle.mjs', import.meta.url))
         .catch(() => { throw new Error('Could not read the bundled WSL workspace helper. Reinstall Desktop and try again.') }),
     ])
@@ -277,6 +315,13 @@ export class WslClient {
     }
     const reader = new FrameReader(message => {
       if (this.stopped) return
+      if (message.event === 'invalid-directory' && (phase === 'launch' || phase === 'ready')) {
+        const directory = typeof message.index === 'number' && this.toolSelection.directories[message.index]
+        if (!directory) return this.close(failure())
+        const problem = new WslToolDirectoryError(directory)
+        if (phase === 'launch') return this.close(problem)
+        return this.receive({ id: message.id, error: problem.message })
+      }
       if (phase === 'ready') return this.receive(message)
       if (phase === 'launch' && message.event === 'node-missing') {
         return this.close(nodeProblem(`Desktop could not find Linux Node.js in ${name}`))
@@ -288,7 +333,10 @@ export class WslClient {
       if (phase === 'node' && message.event === 'node') {
         const version = message.version
         if (typeof version !== 'string' || !/^\d{1,5}\.\d{1,5}\.\d{1,5}(?:[-+][\w.-]{1,64})?$/.test(version)) return this.close(failure())
-        if (Number(version.split('.')[0]) < 24) return this.close(nodeProblem(`Desktop found Node.js ${version} in ${name}`))
+        if (Number(version.split('.')[0]) < 24) {
+          const path = validLinuxRoot(message.path) && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(message.path) ? ' at ' + message.path : ''
+          return this.close(nodeProblem(`Desktop found Node.js ${version} in ${name}${path}`))
+        }
         if (pipeTimer) return
         phase = 'helper'
         child.stdin.write(bundle)
@@ -422,6 +470,12 @@ export class WslClient {
     let checkResult = false
     try {
       const pending = this.pending.get(id)
+      if (pending?.request.op === 'worktree-cleanup' && pending.checkRemoval && prompt === undefined) {
+        await this.verifyDistribution()
+        pending.checkRemoval()
+        checkResult = this.pending.get(id) === pending && !this.stopped
+        return
+      }
       const host = this.options.gitHost
       if (!pending?.confirmation || !host || pending.request.op !== 'git') return
       const { sender, args } = pending.request
@@ -459,6 +513,20 @@ export class WslClient {
     finally { if (!this.stopped) this.child?.stdin.write(encodeFrame({ id: check, checkResult })) }
   }
 
+  /** Allow only read checks for a selected worktree until the last turn has drained. */
+  private readonly checkpointFolders = new Set<{ folder: string; finished: Promise<void> }>()
+  retainCheckpointFolder(folder: string): () => void {
+    if (!this.sessionWorktrees().includes(folder)) return () => {}
+    let finish!: () => void
+    const hold = { folder, finished: new Promise<void>(resolve => { finish = resolve }) }
+    this.checkpointFolders.add(hold)
+    return () => { this.checkpointFolders.delete(hold); finish() }
+  }
+
+  pendingCheckpoints(path: string): Promise<void>[] {
+    return [...this.checkpointFolders].filter(hold => linuxFoldersOverlap(path, hold.folder)).map(hold => hold.finished)
+  }
+
   private async approval(message: Record<string, unknown>): Promise<void> {
     const { id, folder, hash } = message
     const action = message.action as TrustAction
@@ -469,7 +537,8 @@ export class WslClient {
       if (!store || !trustActions.includes(action) || !validLinuxRoot(folder) || typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)
         || (folder !== this.target.root && !folder.startsWith(this.target.root === '/' ? '/' : this.target.root + '/')
           // Outside the workspace only a worktree its sessions run in now, and exactly that folder: never one below it.
-          && !this.sessionWorktrees().includes(folder))) return
+          && !this.sessionWorktrees().includes(folder)
+          && !(['isTrusted', 'areIncludesApproved'].includes(action) && [...this.checkpointFolders].some(hold => hold.folder === folder)))) return
       // The worker may never grant itself an approval through a background read.
       if (['trust', 'approveIncludes', 'approveHooks'].includes(action) && ![...this.pending.values()].some(({ request }) =>
         request.op === 'git' && typeof request.args[1] === 'string' && this.repositories.get(request.args[1]) === folder
@@ -480,7 +549,7 @@ export class WslClient {
   }
 
   private requestTimer(id: number, request: WslRequest): NodeJS.Timeout {
-    const writing = request.op === 'pull-publish' || (request.op === 'git' && wslGitWrites.has(request.channel))
+    const writing = request.op === 'worktree-cleanup' || request.op === 'pull-publish' || (request.op === 'git' && wslGitWrites.has(request.channel))
     const message = request.op === 'browse' ? `Timed out reading folders in ${this.target.name}. Try again.` : 'WSL did not answer in time. Try again.'
     return setTimeout(() => {
       const pending = this.pending.get(id)
@@ -499,7 +568,8 @@ export class WslClient {
       }
       this.close(new Error(request.op === 'browse' ? message : 'WSL timed out. Check the Linux workspace and reopen the tab.'))
       // A checkout gets the time the person allows worktrees, and a minute more so Linux Git reports its own timeout first.
-    }, request.op === 'prompt-status' || request.op === 'desktop-current' ? 3000 : request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000
+    }, request.op === 'checkpoints' ? 660_000 : request.op === 'cli-version' ? 25_000
+      : request.op === 'prompt-status' || request.op === 'desktop-current' ? 3000 : request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000
       : request.op === 'tier-run' || request.op === 'tier-prepare' || request.op === 'reviewer-turn' || request.op === 'reviewer-open' ? 660_000
       : request.op === 'usage' ? 3000 : request.op === 'quota' ? 25_000
       : request.op === 'change-plugin' ? 240_000
@@ -533,12 +603,15 @@ export class WslClient {
     if ((this.profileId === 'migration') !== (request.op === 'profile-check')) throw new Error('Invalid WSL profile check.')
     const passive = passiveFileRead(request)
     if ((passive || request.op === 'usage' || request.op === 'quota') && (!this.started || this.expired.size >= MAX_EXPIRED - 4)) throw this.disconnected()
+    if (request.op === 'cli-version' && (!this.started || !this.liveSessions.size || this.expired.size >= MAX_EXPIRED - 4)) throw this.disconnected()
     if (request.op === 'pull-publish' && !authorizePublish) throw new Error('Missing reviewer publication authorization.')
+    if (request.op === 'worktree-cleanup' && !beforeSend) throw new Error('Missing worktree reservation.')
     const subscription = request.op === 'git' && request.args[0] === this.profileId
       && (request.channel === 'discard' || (request.channel === 'branch' && request.args[2] === 'switch'))
       ? this.subscriptions.get(request.sender) : undefined
     try {
       await (this.connecting ??= this.start())
+      if (request.op === 'cli-version' && !this.liveSessions.size) throw this.disconnected()
       // A concurrent open() can arm idle cleanup as shared startup resolves.
       if (!passive) clearTimeout(this.idle)
       if (this.stopped || !this.child) throw this.stopped ?? this.disconnected()
@@ -552,7 +625,8 @@ export class WslClient {
         const timer = this.requestTimer(id, request)
         const state = subscription ? { confirmation: { subscription, controller: new AbortController(), prompted: false } } : {}
         if (request.op === 'pull-publish' && authorizePublish) this.publications.set(id, authorizePublish)
-        this.pending.set(id, { timer, request, ...state, resolve: result => resolve(result as WslResponse<T>), reject })
+        const cleanup = request.op === 'worktree-cleanup' && beforeSend ? { checkRemoval: beforeSend } : {}
+        this.pending.set(id, { timer, request, ...state, ...cleanup, resolve: result => resolve(result as WslResponse<T>), reject })
         this.child!.stdin.write(frame)
       })
     } finally {
@@ -592,8 +666,14 @@ export class WslClient {
     return telling.sent
   }
 
+  /** A queued read must still belong to the panel that requested it. */
+  gitSubscription(sender: number): symbol {
+    const token = this.subscriptions.get(sender)
+    if (!token) throw new Error(GIT_SUBSCRIPTION_MISSING)
+    return token
+  }
+
   async git(sender: number, channel: string, args: unknown[]): Promise<unknown> {
-    if (channel === 'turns') return { available: false, turns: [] }
     if (!wslGitCommands.has(channel)) throw new Error('This Git operation is unavailable in WSL. Use the Linux terminal.')
     // A dropped channel leaves the panel subscribed to a client that no longer exists. Report the
     // shared marker so the panel reopens and shows the current state. Nothing is sent or replayed.
@@ -624,6 +704,13 @@ export class WslClient {
     if (this.subscriptions.has(sender)) void this.git(sender, 'close', [this.profileId]).catch(() => {})
   }
 
+  /** Reject an answer to an old prompt after a Git panel closes, reconnects or moves to another workspace. */
+  gitSelection(sender: number, repoId: string): () => boolean {
+    const token = this.subscriptions.get(sender)
+    const folder = this.repoFolder(repoId)
+    return () => !!token && !!folder && !this.closed && this.subscriptions.get(sender) === token && this.repoFolder(repoId) === folder
+  }
+
   repoFolder(repoId: string): string | null {
     return this.repositories.get(repoId) ?? null
   }
@@ -646,6 +733,7 @@ export class WslClient {
   close(reason = this.disconnected()): void {
     if (this.stopped) return
     this.stopped = reason
+    this.toolSelection.unregister(this)
     this.cancelRelayCall()
     this.options.relay?.close()
     this.cancelStart?.(reason)

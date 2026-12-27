@@ -158,6 +158,10 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
     return () => ipcRenderer.removeListener('desktop:git-changed', handler)
   },
   wslDistributions: () => ipcRenderer.invoke('desktop:wsl-distributions'),
+  wslToolPreferences: distro => ipcRenderer.invoke('desktop:wsl-tool-preferences', distro),
+  saveWslToolPaths: (distro, directories) => ipcRenderer.invoke('desktop:wsl-save-tool-paths', distro, directories),
+  inspectWslTools: distro => ipcRenderer.invoke('desktop:wsl-inspect-tools', distro),
+  recheckWslCli: tabId => ipcRenderer.invoke('desktop:wsl-recheck-cli', tabId),
   browseWsl: (distro, path) => ipcRenderer.invoke('desktop:wsl-browse', distro, path),
   openWsl: (distro, path) => ipcRenderer.invoke('desktop:wsl-open', distro, path),
   selectWorkspace: () => ipcRenderer.invoke('desktop:select-workspace'),

@@ -14,6 +14,7 @@ import { WslClient, WslReadTimeout, type WslRelayEndpoint, type WslGitHost } fro
 import { wslLaunch } from './wsl-process.js'
 import { encodeFrame, FrameReader, WSL_WORKTREE_PARTIAL, type WslRequest, type WslSession } from './wsl-protocol.js'
 import { WslTelemetry } from './wsl-telemetry.js'
+import { WslToolSelection } from './wsl-tool-settings.js'
 
 const target = { name: 'Rocky10', guid: '11111111-2222-3333-4444-555555555555', root: '/' }
 const bundle = Buffer.from('workspace helper')
@@ -39,18 +40,19 @@ test('only the worker launch writes a binary lookup signal before Node output', 
 })
 
 // Exercise WslClient's actual framing, pipe handling, request timers and teardown on every CI OS.
-function createFixture(profile: string, meeting?: WslRelayEndpoint, discard?: WslGitHost) {
+function createFixture(profile: string, meeting?: WslRelayEndpoint, discard?: WslGitHost, toolSelection = new WslToolSelection([])) {
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
     exitCode: null as number | null, kill() { child.exitCode = 1 },
   })
   let disconnects = 0
   class Fixture extends WslClient {
+    launchArgs() { return this.workerLaunch(bundle.length).args }
     protected override async prepareWorker() {
       return { bundle, spawnWorker: () => child as unknown as ChildProcessWithoutNullStreams }
     }
   }
-  const client = new Fixture(profile, target, { ...(discard ? { gitHost: discard } : {}), ...(meeting ? { relay: meeting } : {}), disconnected: () => { disconnects++ } })
+  const client = new Fixture(profile, target, { toolSelection, ...(discard ? { gitHost: discard } : {}), ...(meeting ? { relay: meeting } : {}), disconnected: () => { disconnects++ } })
   function exit(code: number) {
     child.exitCode = code
     child.emit('exit', code)
@@ -68,6 +70,24 @@ async function start(profile = 'picker', meeting?: WslRelayEndpoint, discard?: W
   await Promise.resolve() // prepareWorker resolves before any child events.
   return { ...fixture, result }
 }
+
+test('worker launches pin literal paths across helpers and identify a broken entry before Node starts', async () => {
+  const paths = ['/opt/v 24/bin', '/nvm/bin']
+  const selection = new WslToolSelection(paths)
+  for (const profile of ['picker', 'tools', 'meeting', 'attachments', 'migration', 'reviewer', '0123456789abcdef']) {
+    const { client, child } = createFixture(profile, undefined, undefined, selection)
+    const args = client.launchArgs()
+    assert.deepEqual(args.slice(10, 14), ['worker-dir', paths[0], 'worker-dir', paths[1]])
+    assert.deepEqual(args.slice(-4), [profile, '/', target.guid, '2'])
+    const opening = client.open()
+    await Promise.resolve()
+    child.stdout.write(encodeFrame({ event: 'invalid-directory', index: 1 }))
+    await assert.rejects(opening, /\/nvm\/bin.*reset/)
+    assert.equal(client.closed, true)
+    assert.equal(child.stdin.read(), null)
+  }
+  assert.ok(selection.retireIfIdle())
+})
 
 test('attachment channel outlives workspace idle expiry and ends its worker on close', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
@@ -113,8 +133,10 @@ test('file polling and embedded images cannot start a worker or keep it awake', 
   t.mock.timers.tick(29_000)
   const read = client.call(poll)
   await flush()
+  assert.equal(client.inUse, true, 'an outstanding preview read still needs the checkout')
   answer(2, { status: 'unchanged' })
   assert.deepEqual(await read, { status: 'unchanged' })
+  assert.equal(client.inUse, false)
   const slow = client.call(poll)
   await flush()
   t.mock.timers.tick(1_000)
@@ -137,23 +159,32 @@ test('telemetry never starts a worker and timed out reads preserve shared sessio
   t.after(() => client.close())
   await assert.rejects(client.call({ op: 'usage', cursor: null }))
   await assert.rejects(client.call({ op: 'quota', cli: 'codex' }))
+  const versionCheck = { op: 'cli-version', cli: 'codex' } as const
+  await assert.rejects(client.call(versionCheck))
   assert.equal(client.started, false)
   const opening = client.open()
   await Promise.resolve()
   child.stdout.write(Buffer.concat([compatible, ready]))
   await opening
+  await assert.rejects(client.call(versionCheck))
   const one = client.retainSession(() => {})
   const two = client.retainSession(() => {})
   const pending = client.call({ op: 'usage', cursor: null })
+  const checking = client.call(versionCheck)
   await Promise.resolve()
   t.mock.timers.tick(3100)
   await assert.rejects(pending, WslReadTimeout)
   one()
   t.mock.timers.tick(31_000)
+  await assert.rejects(checking, WslReadTimeout)
   assert.equal(client.closed, false)
+  const late = client.call(versionCheck)
   two()
+  await assert.rejects(late)
+  await assert.rejects(client.call(versionCheck))
   t.mock.timers.tick(31_000)
   assert.equal(client.closed, true)
+  await assert.rejects(client.call(versionCheck))
 })
 
 test('WSL discard binds activity and one escaped confirmation to the current request and window', async t => {
@@ -256,6 +287,7 @@ test('missing, old and unusable Linux Node diagnostics survive a broken pipe and
   for (const [frame, expected] of [
     [encodeFrame({ event: 'node-missing' }), /could not find Linux Node.js/],
     [Buffer.concat([found, version('22.18.0')]), /Node.js 22\.18\.0/],
+    [Buffer.concat([found, encodeFrame({ event: 'node', version: '18.1.2', path: '/home/u/nvm/bin/node' })]), /18\.1\.2 in Rocky10 at \/home\/u\/nvm\/bin\/node/],
     [found, /could not run it.*exit code 9/],
     [Buffer.concat([found, version('24.0.0\nSECRET')]), /could not run it/],
   ] as const) {
@@ -426,6 +458,28 @@ async function connected(t: { after(fn: () => void): void }, host?: WslGitHost) 
   return { ...fixture, answer, flush: () => new Promise(resolve => setImmediate(resolve)) }
 }
 
+test('usage, quota and CLI version reads can outlive the last session without holding the checkout', async t => {
+  const { client, answer, flush } = await connected(t)
+  const release = client.retainSession(() => assert.fail('a live session must be kept'))
+  const usage = client.call({ op: 'usage', cursor: null })
+  const quota = client.call({ op: 'quota', cli: 'codex' })
+  const version = client.call({ op: 'cli-version', cli: 'codex' })
+  const pending = Promise.allSettled([usage, quota, version])
+  await flush()
+  assert.equal(client.inUse, true)
+  release()
+  assert.equal(client.inUse, false)
+  assert.equal(client.usingTools, true, 'the outstanding version check still uses the active tool selection')
+  const files = client.call({ op: 'list', path: '/project' })
+  await flush()
+  assert.equal(client.inUse, true)
+  answer(5, { entries: [] })
+  await files
+  assert.equal(client.inUse, false)
+  client.close()
+  assert.deepEqual((await pending).map(result => result.status), ['rejected', 'rejected', 'rejected'])
+})
+
 test('a read that times out fails alone; its one late answer is dropped and a second copy closes the channel', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { client, answer, flush } = await connected(t)
@@ -443,6 +497,22 @@ test('a read that times out fails alone; its one late answer is dropped and a se
   answer(2, { entries: [] })
   await flush()
   assert.equal(client.closed, true)
+})
+
+test('slow turn reads fail alone while the final snapshot drains on the same Linux channel', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, answer, flush } = await connected(t)
+  const ending = client.call({ op: 'checkpoints', action: 'end', launch: 'launch' })
+  const reads = ['turns', 'turn-files', 'turn-diff'].map(channel =>
+    client.call({ op: 'git', sender: 7, channel, args: [client.profileId, 'repo'] }))
+  await flush()
+  t.mock.timers.tick(90_000)
+  for (const read of reads) await assert.rejects(read, WslReadTimeout)
+  assert.equal(client.closed, false)
+  for (const id of [3, 4, 5]) answer(id, {})
+  answer(2, 'ok')
+  assert.equal(await ending, 'ok')
+  assert.equal(client.closed, false)
 })
 
 test('a late WSL file proof is discarded without interrupting the workspace', async t => {
@@ -616,11 +686,12 @@ test('creating a worktree waits as long as worktrees are allowed, and an unknown
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const name = 'desktop-fix-login-abcdef'
   // The same advice as the worker gives when Git itself is stopped part-way.
-  assert.match(WSL_WORKTREE_PARTIAL, /^It may be partly created\. In a WSL terminal, check "git worktree list" and the repository's \.worktrees folder, and remove what remains before trying again\.$/)
+  assert.match(WSL_WORKTREE_PARTIAL, /Git may still be running.*Branches.*folder, locks and branch/)
+  const plan = { name, main: '/home/u/repo', path: '/home/u/repo.worktrees/' + name, repository: 'a'.repeat(64), start: 'b'.repeat(40) }
   const lost = (ending: string) => ({ message: `WSL ${ending} while creating the worktree ${name}. ${WSL_WORKTREE_PARTIAL}` })
   for (const [timeoutMinutes, waits] of [[25, 26], [0, 11], [1e9, 11]] as const) {
     const { client, flush } = await connected(t)
-    const made = client.call({ op: 'worktree', name, timeoutMinutes })
+    const made = client.call({ op: 'worktree', name, plan, timeoutMinutes })
     await flush()
     assert.equal(client.busy, true, 'an update or a second Git change waits for it')
     // A checkout is not cut off at the limit of an ordinary request, or of a Git change.
@@ -632,18 +703,60 @@ test('creating a worktree waits as long as worktrees are allowed, and an unknown
     assert.equal(client.closed, true)
   }
   const { client, exit, answer, flush } = await connected(t)
-  const made = client.call({ op: 'worktree', name, timeoutMinutes: 10 })
+  const made = client.call({ op: 'worktree', name, plan, timeoutMinutes: 10 })
   await flush()
   exit(1)
   await assert.rejects(made, lost('disconnected'))
   assert.equal(client.closed, true)
   // The answer is what Linux reports. The host checks it before opening anything.
   const next = await connected(t)
-  const done = next.client.call({ op: 'worktree', name, timeoutMinutes: 10 })
+  const done = next.client.call({ op: 'worktree', name, plan, timeoutMinutes: 10 })
   await next.flush()
   next.answer(2, { path: '/home/u/repo.worktrees/' + name })
   assert.deepEqual(await done, { path: '/home/u/repo.worktrees/' + name })
   void answer
+})
+
+test('worktree and file preview timeouts leave the shared WSL channel open', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, flush } = await connected(t)
+  const name = 'desktop-clean-abcdef'
+  const plan = { name, main: '/home/repo', path: '/home/repo.worktrees/' + name, repository: 'a'.repeat(64), start: 'b'.repeat(40) }
+  const attempt = { plan, proof: 'c'.repeat(64) }
+  const reads: WslRequest[] = [
+    { op: 'fan-out-base', session: { cli: 'copilot', title: null, preset: 'default', launch: DEFAULT_SESSION_LAUNCH_CONFIG, resumeMode: 'new', id: null } },
+    { op: 'fan-out-inspect', name },
+    { op: 'worktree-prepare', name }, { op: 'worktree-evidence', attempt }, { op: 'worktree-preview', attempt },
+    { op: 'git', channel: 'worktrees', sender: 1, args: [client.profileId, 'repo'] },
+    { op: 'file-worktree', workspace: plan.main }, { op: 'file-asset', path: 'notes.md', href: 'logo.png' },
+    { op: 'quote-source', path: 'notes.md', revision: 'r1' }, { op: 'reveal-size', path: 'notes.md', revision: 'r1' },
+  ]
+  const timeouts = reads.map(request => assert.rejects(client.call(request), WslReadTimeout))
+  await flush()
+  t.mock.timers.tick(90_000)
+  await Promise.all(timeouts)
+  assert.equal(client.closed, false)
+})
+
+test('WSL cleanup requires a reservation, counts as a write and reports an unknown outcome on timeout or disconnect', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const name = 'desktop-clean-abcdef'
+  const plan = { name, main: '/home/repo', path: '/home/repo.worktrees/' + name, repository: 'a'.repeat(64), start: 'b'.repeat(40) }
+  const request = { op: 'worktree-cleanup', attempt: { plan, proof: 'c'.repeat(64) },
+    expected: { head: plan.start, stamp: 'd'.repeat(64) }, deleteBranch: false } as const
+  for (const timedOut of [true, false]) {
+    const { client, exit, flush } = await connected(t)
+    await assert.rejects(client.call(request), /reservation/)
+    const removing = client.call(request, () => {})
+    await flush()
+    assert.equal(client.busy, true)
+    t.mock.timers.tick(90_000)
+    assert.equal(client.closed, false)
+    if (timedOut) t.mock.timers.tick(570_000)
+    else exit(1)
+    await assert.rejects(removing, /while removing the worktree.*unknown/i)
+    assert.equal(client.closed, true)
+  }
 })
 
 test('timed-out reads count against the busy limit, and one more past the expired limit closes the channel', async t => {
@@ -654,6 +767,9 @@ test('timed-out reads count against the busy limit, and one more past the expire
   t.mock.timers.tick(90_000)
   for (const error of await Promise.all(first)) assert.ok(error instanceof WslReadTimeout)
   assert.equal(client.closed, false)
+  const release = client.retainSession(() => {})
+  await assert.rejects(client.call({ op: 'cli-version', cli: 'copilot' }), /disconnected/)
+  release()
   const second = Array.from({ length: 64 }, () => client.call({ op: 'clis' }).catch((error: Error) => error))
   await flush()
   await assert.rejects(client.call({ op: 'clis' }), /WSL is busy/)

@@ -1,10 +1,14 @@
 // Opt in with a registered distribution name: node scripts/wsl-worktree-session-check.mjs Ubuntu
+// Add --turns to run a real CLI edit using a Linux loopback model and check Git → Turns and deletion.
 // Pass --fan-out as the second argument to exercise the sidebar and two new worktree tabs instead.
 // Runs the built app against real WSL and the Linux Copilot CLI found there, with a disposable Linux home and project.
 // It proves that a new session started in an existing Linux worktree is a tab of the same WSL workspace: the session,
 // its files, its Git panel entry, its owned shell and its restored tab all use the worktree, and no workspace is added.
 import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { stripVTControlCharacters } from 'node:util'
+import { taskPasteSequence } from '../dist/src/main/session-task.js'
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
@@ -12,7 +16,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { listWslDistributions, wslLaunch } from '../dist/src/main/wsl-process.js'
 
-const [name, phase, workdir, temporary] = process.argv.slice(2)
+const [name, phase, workdir, temporary, port] = process.argv.slice(2)
+const turns = process.versions.electron ? !!port : phase === '--turns'
 const distro = (await listWslDistributions()).find(d => d.name === name)
 if (!distro) throw new Error('Pass the name of a registered WSL distribution.')
 
@@ -59,7 +64,29 @@ function fixture() {
     fs.rmSync(base, { recursive: true, force: true })
     throw error
   }
+  if (action === 'storage') {
+    const directory = base + '/.copilot-desktop-checkpoints'
+    return process.stdout.write(String(fs.existsSync(directory) ? fs.readdirSync(directory).length : 0))
+  }
+  if (action === 'trust') {
+    fs.mkdirSync(base + '/copilot-home')
+    fs.writeFileSync(base + '/copilot-home/config.json', JSON.stringify({ trustedFolders: [root, feature] }))
+    return
+  }
   if (action === 'processes') return process.stdout.write(JSON.stringify(running()))
+  if (action === 'edit-attempt' || action === 'inspect-attempt') {
+    if (!/^desktop-attempt-[12]-[a-f0-9]{6}$/.test(extra)) throw Error('Unexpected fan-out name.')
+    const folder = root + '.worktrees/' + extra
+    const draft = folder + '/draft.txt'
+    const present = fs.existsSync(folder)
+    if (present && fs.realpathSync(folder) !== folder) throw Error('Unexpected attempt folder.')
+    if (action === 'edit-attempt') return fs.writeFileSync(draft, 'keep this draft', { flag: 'wx' })
+    return process.stdout.write(JSON.stringify({
+      present, registered: git(root, 'worktree', 'list', '--porcelain').split('\n').includes('worktree ' + folder),
+      branch: git(root, 'branch', '--list', extra, '--format=%(refname:short)').trim() === extra,
+      draft: fs.existsSync(draft) ? fs.readFileSync(draft, 'utf8') : null,
+    }))
+  }
   if (action === 'edit') return fs.writeFileSync(feature + '/note.txt', 'edited in Linux\n')
   if (action === 'move') return fs.renameSync(feature + '/note.txt', feature + '/moved.txt')
   if (action === 'change-mail') return fs.appendFileSync(feature + '/mail.eml', 'edited')
@@ -103,6 +130,26 @@ async function until(check, label, timeout = 30_000) {
   throw new Error('Timed out waiting for ' + label)
 }
 
+// --turns runs the installed CLI against a loopback model with no sign-in. Only the CLI edits the file.
+async function startModel() {
+  const source = await readFile(new URL('./check-model-server.mjs', import.meta.url), 'utf8')
+  const script = source + '\n' + `
+    const server = createCheckModelServer({ delayMs: 1200, toolCall: { name: 'bash', arguments: {
+      command: 'printf "updated by Linux Copilot\\\\n" > src/a.txt', description: 'Update the worktree fixture',
+    } } })
+    server.listen(0, '127.0.0.1', () => console.log(server.address().port))
+    process.stdin.resume().once('end', () => { server.closeAllConnections(); server.close() })
+  `
+  const launch = wslLaunch({ ...distro, root: '/' }, 'node', ['--input-type=module', '-e', script])
+  const child = spawn(launch.file, launch.args, { cwd: launch.cwd, env: launch.env, windowsHide: true })
+  const exited = once(child, 'exit')
+  try {
+    const port = String((await once(child.stdout, 'data', { signal: AbortSignal.timeout(15000) }))[0]).trim()
+    assert.match(port, /^\d+$/)
+    return { port, async close() { child.stdin.end(); await exited } }
+  } catch (error) { child.kill(); throw error }
+}
+
 if (!process.versions.electron) {
   const directory = resolve('test-results/wsl-worktree-session/run-' + Date.now())
   await mkdir(directory, { recursive: true })
@@ -110,8 +157,11 @@ if (!process.versions.electron) {
   delete env.ELECTRON_RUN_AS_NODE
   const electron = (await import('electron')).default
   const base = linux('create', process.env.WSL_CHECK_COPILOT ?? '')
+  let model
   try {
-    for (const step of phase === '--fan-out' ? ['fan-out'] : ['open', 'restore']) {
+    if (turns) { linux('trust', base); model = await startModel() }
+    const steps = phase === '--fan-out' ? ['fan-out'] : turns ? ['open'] : ['open', 'restore']
+    for (const step of steps) {
       if (step === 'restore') {
         // A session's own tools belong to its own window: the second start uses one window per session.
         const file = join(directory, 'userdata', 'desktop.json')
@@ -121,15 +171,16 @@ if (!process.versions.electron) {
         assert.equal(saved.profiles.length, 1, 'only the one workspace was saved')
         await writeFile(file, JSON.stringify({ ...saved, multipleDocuments: true }))
       }
-      const child = spawn(electron, [fileURLToPath(import.meta.url), name, step, directory, base], { env, stdio: 'inherit', windowsHide: true })
+      const child = spawn(electron, [fileURLToPath(import.meta.url), name, step, directory, base, ...(model ? [model.port] : [])], { env, stdio: 'inherit', windowsHide: true })
       const timer = setTimeout(() => { console.error('Timed out waiting for phase ' + step); child.kill() }, 300_000)
       try { assert.equal(await new Promise((done, reject) => { child.once('error', reject); child.once('exit', done) }), 0, 'phase ' + step) }
       finally { clearTimeout(timer) }
       await until(() => JSON.parse(linux('processes', base)).length === 0, 'Linux sessions and helpers to stop', 30_000)
     }
-    console.log(phase === '--fan-out' ? 'PASS: WSL sidebar fan-out in ' + name
-      : 'PASS: a WSL worktree session is a tab of the workspace it was started from in ' + name + ' (session, files, Git panel, branch, shell, restore)')
-  } finally { linux('cleanup', base) }
+    if (turns) console.log('PASS: Linux CLI turn and worktree diff in ' + name)
+    else if (phase === '--fan-out') console.log('PASS: WSL sidebar fan-out in ' + name)
+    else console.log('PASS: a WSL worktree session is a tab of the workspace it was started from in ' + name + ' (session, files, Git panel, branch, shell, restore)')
+  } finally { await model?.close(); linux('cleanup', base) }
 } else {
   const { app, BrowserWindow, dialog, shell } = await import('electron')
   const revealed = [], external = []
@@ -144,6 +195,8 @@ if (!process.versions.electron) {
   const moduleUrl = new URL('../dist/src/main/wsl-process.js', import.meta.url).href
   const launches = []
   globalThis.wslWorktreeCheckLaunches = launches
+  const provider = port ? ['COPILOT_OFFLINE=true', 'COPILOT_PROVIDER_TYPE=openai',
+    'COPILOT_PROVIDER_BASE_URL=http://127.0.0.1:' + port + '/v1', 'OPENAI_API_KEY=local-check-only', 'COPILOT_MODEL=ui-check-model'] : []
   const isolated = `
     import * as real from ${JSON.stringify(moduleUrl)}
     export * from ${JSON.stringify(moduleUrl)}
@@ -152,7 +205,7 @@ if (!process.versions.electron) {
       const index = actual.args.indexOf('--exec')
       if (index < 0) throw Error('Expected a native WSL launch.')
       globalThis.wslWorktreeCheckLaunches.push({ root: args[0]?.root, kind: args[1] })
-      actual.args.splice(index + 1, 0, '/usr/bin/env', ${JSON.stringify('HOME=' + temporary)}, 'COPILOT_DISABLE_KEYTAR=1', 'COPILOT_AUTO_UPDATE=false', ${JSON.stringify('COPILOT_HOME=' + temporary + '/copilot-home')})
+      actual.args.splice(index + 1, 0, '/usr/bin/env', ${JSON.stringify('HOME=' + temporary)}, 'COPILOT_DISABLE_KEYTAR=1', 'COPILOT_AUTO_UPDATE=false', ...${JSON.stringify(provider)}, ${JSON.stringify('COPILOT_HOME=' + temporary + '/copilot-home')})
       return actual
     }`
   const isolatedUrl = 'data:text/javascript,' + encodeURIComponent(isolated)
@@ -175,8 +228,8 @@ if (!process.versions.electron) {
   const root = temporary + '/repo', feature = temporary + '/repo.worktrees/feature', other = temporary + '/repo.worktrees/other'
   const { DEFAULT_DESKTOP_CONFIG, writeDesktopConfig, createWorkspaceProfile } = await import('../dist/src/main/desktop-config.js')
   if (phase !== 'restore') await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
-    profiles: [{ ...createWorkspaceProfile({ ...distro, root }), manualSessionStart: true }],
-    closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
+    profiles: [{ ...createWorkspaceProfile({ ...distro, root }, turns ? 'full-auto' : 'default'), manualSessionStart: true }],
+    worktreeCleanup: 'safe', closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
   dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
   // No question is expected. One that appears is printed and declined, so the check fails on what it then misses.
   dialog.showMessageBox = async (owner, options) => {
@@ -235,6 +288,8 @@ if (!process.versions.electron) {
       const tabs = (await state()).tabs
       assert.equal(tabs.length, 2)
       assert.equal(new Set(tabs.map(t => t.wslWorktree.path)).size, 2)
+      assert.ok(tabs.every(t => t.wslWorktreeOwner))
+      assert.equal(new Set(tabs.map(t => t.wslWorktreeOwner)).size, 2)
       assert.ok(tabs[0].fanOutGroupId)
       for (const tab of tabs) {
         assert.equal(tab.fanOutGroupId, tabs[0].fanOutGroupId)
@@ -246,6 +301,19 @@ if (!process.versions.electron) {
       }
       assert.deepEqual(await workspaces(), [{ id, root }])
       await capture('fan-out-results')
+      const [edited, clean] = tabs
+      const inspect = tab => JSON.parse(linux('inspect-attempt', temporary, tab.wslWorktree.name))
+      linux('edit-attempt', temporary, edited.wslWorktree.name)
+      assert.deepEqual(inspect(clean), { present: true, registered: true, branch: true, draft: null })
+      // Closing the changed attempt first also checks that its refusal cannot block the next cleanup.
+      await ipc('closeTab', edited.id)
+      await ipc('closeTab', clean.id)
+      await until(() => {
+        const after = inspect(clean)
+        return !after.present && !after.registered && !after.branch
+      }, 'removal of only the clean fan-out attempt', 60_000)
+      assert.deepEqual(inspect(edited), { present: true, registered: true, branch: true, draft: 'keep this draft' })
+      console.log('Verified independent fan-out cleanup, including the retained draft, checkout and branch')
       app.quit()
       return
     }
@@ -313,7 +381,62 @@ if (!process.versions.electron) {
       const status = await ipc('gitStatus', id, repo.id)
       assert.deepEqual(status.untracked.map(entry => entry.path), ['note.txt'])
       assert.ok(view.repos.some(r => r.kind !== 'worktree' && r.folder === root), 'the workspace\'s own repository is still listed')
+      let main = view.repos.find(r => r.folder === root)
+      if (main.state === 'needs-review') main = (await ipc('gitTrust', id, main.id, main.configHash)).repos.find(r => r.id === main.id)
+      const worktrees = () => ipc('gitWorktrees', id, main.id)
+      const rows = await worktrees()
+      const using = rows.find(row => row.path === feature)
+      assert.equal(using.linux.origin, 'existing')
+      assert.deepEqual(using.linux.sessions, [tab.title])
+      assert.equal(rows.find(row => row.path === other).linux.origin, 'existing')
       console.log('Verified: Git panel lists ' + repo.folder + ' on ' + repo.branch + ' with untracked ' + JSON.stringify(status.untracked.map(e => e.path)))
+
+      if (turns) {
+        console.log('Checking Git Turns with Linux Copilot', tab.cliVersion, tab.sessionPermissionPreset)
+        await until(async () => (await ipc('getTabBacklog', tab.id)).includes('open sidebar'), 'the Copilot prompt', 60_000)
+        const prompt = 'Update src/a.txt in this worktree. wsl-turn-check'
+        await ipc('writeTab', tab.id, taskPasteSequence(prompt))
+        await until(async () => stripVTControlCharacters((await ipc('getTabSnapshot', tab.id)).data).replace(/\s/g, '').includes('wsl-turn-check'), 'prompt echo')
+        await delay(450)
+        await ipc('writeTab', tab.id, '\r')
+        const done = await until(async () => {
+          const list = await ipc('gitTurns', id, repo.id)
+          assert.ok(!list.warning && list.available, JSON.stringify(list))
+          const record = list.turns[0]
+          return record && record.state !== 'open' ? record : null
+        }, 'the completed Linux turn', 60_000)
+        assert.equal(done.label, prompt)
+        assert.equal(done.diffable, true, JSON.stringify(done))
+        assert.equal(done.unchanged, false)
+        const main = view.repos.find(r => r.folder === root)
+        assert.deepEqual((await ipc('gitTurns', id, main.id)).turns, [])
+        await ipc('gitClose', id)
+        await ipc('toolsAction', id, { type: 'add', kind: 'git' })
+        await element('.git-repo-switch')
+        await ui('[...document.querySelectorAll(".git-repo")].find(r => r.textContent.includes("feature/login")).click()')
+        await element('.git-tabs')
+        await ui('[...document.querySelectorAll(".git-tabs [role=tab]")].find(t => t.textContent === "Turns").click()')
+        await element('.git-turns .git-log-subject')
+        assert.equal(await ui('document.querySelector(".git-turns .git-log-subject").textContent'), prompt)
+        assert.match(await ui('document.querySelector(".git-turns").innerText'), /\/new.*\/resume.*New tab/)
+        await click('.git-turns .git-log-subject')
+        await element('.git-turns .git-commit-file')
+        assert.deepEqual(await ui('[...document.querySelectorAll(".git-turns .git-commit-file")].map(f => f.textContent)'), ['src/a.txt'])
+        await click('.git-turns .git-commit-file')
+        await until(() => ui('document.querySelector(".git-turns").innerText.includes("updated by Linux Copilot")'), 'the patch')
+        assert.match(await ui('document.querySelector(".git-turns").innerText'), /in the worktree/)
+        await capture('3-turn')
+        assert.equal(linux('storage', temporary), '1')
+        await ipc('openSettings')
+        const settings = await until(() => BrowserWindow.getAllWindows().find(w => w.webContents.getURL().endsWith('/settings.html')), 'Settings')
+        await until(() => settings.webContents.executeJavaScript('!!window.copilotDesktopSettings'), 'Settings ready')
+        await settings.webContents.executeJavaScript('window.copilotDesktopSettings.updatePreferences({turnCheckpoints:false})')
+        assert.equal(linux('storage', temporary), '0')
+        await until(() => ui('!document.querySelector(".git-turns .git-log-subject")'), 'Turns to clear')
+        console.log('Verified disabling Turn checkpoints removed the Linux store and cleared the panel.')
+        app.quit()
+        return
+      }
 
       // Use the real folder, Linux worker and Windows share. Capture the final shell calls without starting any viewers.
       const tools = action => ipc('toolsAction', id, action)
@@ -419,6 +542,24 @@ if (!process.versions.electron) {
       await capture('3-used-by')
       await ui('document.querySelector(".input-dialog-actions button[type=button]")?.click()')
       await capture('4-two-sessions')
+      // An actual CLI launch, PTY shutdown and cleanup in the original distribution. This workspace
+      // also has a session at its root and another in a hand-made checkout, both of which must survive.
+      await ipc('createTab', 'new', id, 'Cleanup check', { worktree: true })
+      const creator = await until(async () => (await state()).tabs.find(t => t.wslWorktreeOwner && t.status === 'running'),
+        'a running creator session', 120_000)
+      const checkout = creator.wslWorktree
+      assert.equal(checkout.path, root + '.worktrees/' + checkout.name)
+      const before = (await worktrees()).find(row => row.path === checkout.path)
+      assert.equal(before.linux.origin, 'desktop')
+      assert.deepEqual(before.linux.sessions, [creator.title])
+      await ipc('closeTab', creator.id)
+      const after = await until(async () => {
+        const current = await worktrees()
+        return current.some(row => row.path === checkout.path) ? null : current
+      }, 'safe cleanup of the verified checkout and branch')
+      assert.deepEqual(after.map(row => row.path).sort(), [root, feature, other].sort())
+      assert.equal((await state()).tabs.length, 2)
+      console.log('Verified clean creator close and retention of existing worktrees in ' + distro.name)
       app.quit()
       return
     }

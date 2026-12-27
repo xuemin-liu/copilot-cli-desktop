@@ -1,17 +1,21 @@
 import { join } from 'node:path'
 import { GIT_SUBSCRIPTION_MISSING } from './git-types.js'
 import { checkDistribution, disconnectedWorkspace } from './wsl-process.js'
-import { PROFILE_GIT_STATES, validSessionWorktrees, type WslProfileCheck } from './wsl-protocol.js'
+import { PROFILE_GIT_STATES, validSessionWorktrees, wslGitWrites, wslTurnReads, type WslProfileCheck } from './wsl-protocol.js'
 import { GitTrustStore } from './git-trust.js'
 import type { WorkspaceProfile } from './types.js'
 import { WslClient, type WslGitHost } from './wsl-client.js'
+import { WslToolSettings } from './wsl-tool-settings.js'
+import { checkWslToolReport } from './wsl-tools.js'
 import { trimLinuxPath, validDistribution, validLinuxRoot, wslKey, type WslDirectory, type WslDistribution, type WslLocation } from './wsl-location.js'
 import type { WslDiscoverySource } from './wsl-session.js'
-import { wslWorktreeChoice } from './wsl-worktree-workspace.js'
+import { linuxFoldersOverlap, wslWorktreeChoice } from './wsl-worktree-workspace.js'
+import { WorktreeReservations } from './wsl-worktree-access.js'
 
 type ClientFactory = (profileId: string, target: WslLocation, options: ConstructorParameters<typeof WslClient>[2]) => WslClient
 
 export class WslWorkspaces {
+  readonly reservations = new WorktreeReservations()
   private readonly projects = new Map<string, WslClient>()
   private readonly reviewers = new Set<WslClient>()
   private readonly checks = new Set<WslClient>()
@@ -25,10 +29,12 @@ export class WslWorkspaces {
   private readonly pickers = new Map<string, WslClient>()
   private readonly claims = new Map<string, Set<string>>()
   private readonly createClient: ClientFactory
+  readonly tools: WslToolSettings
   private stopped = false
 
   constructor(private readonly options: {
     gitHost: WslGitHost
+    readTurns?(client: WslClient, sender: number, channel: string, args: unknown[]): Promise<unknown>
     userData(): string
     profile(id: string): WorkspaceProfile | undefined
     notify(sender: number, profileId: string, event: 'changed' | 'progress' | 'disconnected', value: unknown): void
@@ -39,7 +45,26 @@ export class WslWorkspaces {
     checkDistribution?: typeof checkDistribution
     createClient?: ClientFactory
   }) {
-    this.createClient = options.createClient ?? ((profileId, target, clientOptions) => new WslClient(profileId, target, clientOptions))
+    this.tools = new WslToolSettings(options.userData)
+    const create: ClientFactory = options.createClient ?? ((profileId, target, clientOptions) => new WslClient(profileId, target, clientOptions))
+    this.createClient = (id, target, settings) => create(id, target, { ...settings, toolSelection: this.tools.selection(target) })
+  }
+
+  /** Only on explicit request. A fresh worker reports the Node that would bootstrap now, even after an upgrade. */
+  async inspectTools(distribution: unknown) {
+    if (this.stopped || !validDistribution(distribution)) throw new Error('Choose a WSL distribution.')
+    const { name, guid } = distribution
+    const client = this.createClient('picker', { name, guid, root: '/' }, {})
+    this.checks.add(client)
+    try {
+      const report = checkWslToolReport(await client.call({ op: 'inspect-tools' }))
+      await (this.options.checkDistribution ?? checkDistribution)(distribution)
+      if (client.closed) throw new Error('Linux tool paths changed or the distribution disconnected. Check again.')
+      return report
+    } finally {
+      this.checks.delete(client)
+      client.close()
+    }
   }
 
   private picker(distribution: WslDistribution): WslClient {
@@ -126,9 +151,18 @@ export class WslWorkspaces {
     return client
   }
 
+  /** A removed workspace still needs its distribution's tools to prune or clear snapshots. */
+  forCheckpointMaintenance(id: string, target: WslLocation): WslClient {
+    if (this.stopped) throw new Error('Desktop is closing.')
+    const client: WslClient = this.createClient(id, target, { disconnected: () => this.checks.delete(client) })
+    this.checks.add(client)
+    return client
+  }
+
   forProfile(id: string): WslClient {
     const target = this.options.profile(id)?.wsl
     if (!target || this.stopped) throw new Error('The WSL workspace is unavailable.')
+    if (this.reservations.busy(target.guid, target.root, true)) throw new Error('This Linux checkout is being removed.')
     const existing = this.projects.get(id)
     if (existing && existing.target.name === target.name && wslKey(existing.target) === wslKey(target)) return existing
     existing?.close()
@@ -168,6 +202,7 @@ export class WslWorkspaces {
     if (!target || this.stopped) throw new Error('The WSL workspace is unavailable.')
     if (root === undefined || root === null || root === target.root) return this.forProfile(id)
     if (!wslWorktreeChoice(root, target.root)) throw new Error('Invalid Linux worktree.')
+    if (this.reservations.busy(target.guid, root, true)) throw new Error('This Linux checkout is being removed.')
     const key = this.sessionKey(id, root)
     const workspace = target.name + '\0' + wslKey(target)
     const existing = this.sessions.get(key)
@@ -219,9 +254,14 @@ export class WslWorkspaces {
       return client ? client.git(sender, channel, [id]) : (this.options.disconnected ?? disconnectedWorkspace)(target)
     }
     const client = this.existing(id)
-    if (client) return client.git(sender, channel, args)
+    if (client) {
+      if (wslTurnReads.has(channel) && this.options.readTurns) return this.options.readTurns(client, sender, channel, args)
+      if (!wslGitWrites.has(channel)) return client.git(sender, channel, args)
+      // A branch write in a different workspace may still mutate this repository's shared refs.
+      const release = this.reservations.reserve(target.guid, '/')
+      return client.git(sender, channel, args).finally(release)
+    }
     if (channel === 'close' || channel === 'cancel') return Promise.resolve()
-    if (channel === 'turns') return Promise.resolve({ available: false, turns: [] })
     return Promise.reject(new Error(GIT_SUBSCRIPTION_MISSING))
   }
 
@@ -232,6 +272,19 @@ export class WslWorkspaces {
 
   busy(id: string): boolean {
     return !!this.projects.get(id)?.busy || [...this.sessions.values()].some(entry => entry.profileId === id && entry.client.busy)
+  }
+  /** A final turn reads the linked checkout through the workspace connection, even after the tab goes away. */
+  pendingCheckpoints(guid: string, path: string): Promise<void>[] {
+    return [...this.projects.values()].flatMap(client => client.target.guid === guid ? client.pendingCheckpoints(path) : [])
+  }
+  /** Once reserved no new use can start. Drop idle per-checkout clients without disturbing active sessions. */
+  releaseWorktree(guid: string, path: string): void {
+    if (this.pendingCheckpoints(guid, path).length) throw new Error('A Linux turn checkpoint is using the worktree.')
+    for (const { client } of [...this.sessions.values()]) {
+      if (client.target.guid !== guid || !linuxFoldersOverlap(client.target.root, path)) continue
+      if (client.inUse) throw new Error('A Linux session is still using the worktree.')
+      client.close()
+    }
   }
   repoFolder(id: string, repoId: string): string | null { return this.existing(id)?.repoFolder(repoId) ?? null }
   unsubscribe(sender: number): void { for (const client of this.projects.values()) client.unsubscribe(sender) }

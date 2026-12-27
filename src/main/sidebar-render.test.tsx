@@ -78,6 +78,25 @@ test('automation offers local and WSL projects and selects a local one first, ev
   assert.match(form, /<option value="two">Linux \(WSL\)<\/option>/)
 })
 
+test('WSL badges compare only known Linux versions on live tabs', () => {
+  const guest: WorkspaceProfile = { permissionPreset: 'default', defaultResumeMode: 'new', launch: DEFAULT_SESSION_LAUNCH_CONFIG,
+    tabs: [], id: 'guest', name: 'Linux', path: null, wsl: { name: 'Test', guid: '11111111-2222-3333-4444-555555555555', root: '/home/sam' } }
+  const tab: DesktopSessionTab = { id: 'tab', title: 'Chat', workspaceProfileId: guest.id, wslDistro: 'Test',
+    status: 'running', processId: 42, cliVersion: '1.0.10', sessionPermissionPreset: 'default', sessionPermissionMode: null,
+    permissionWarning: null, remote: false, lastSessionId: null, lastActivityAt: 1 }
+  const render = (version: string | null, changes: Partial<DesktopSessionTab> = {}) =>
+    renderAccess([guest], { ...tab, wslCliCheck: { version, checking: false }, ...changes })
+  assert.match(render('1.0.11'), /Old CLI.*restart this session to use 1\.0\.11/)
+  assert.match(render('1.0.9'), /CLI changed/)
+  for (const cli of ['claude', 'codex', 'antigravity'] as const) {
+    assert.match(render('1.0.11', { cli, status: 'approval-needed' }), /CLI changed/)
+  }
+  for (const html of [renderAccess([guest], tab), render(null), render('1.0.10'), render('1.0.11', { status: 'stopping' }),
+    render('1.0.11', { status: 'dormant' }), render('1.0.11', { cliVersion: null })]) {
+    assert.doesNotMatch(html, /Old CLI|CLI changed|restart this session to use 1\.0\.82/)
+  }
+})
+
 test('sidebar distinguishes an open process, active work, idle, and approval', () => {
   const profile: WorkspaceProfile = { id: 'one', name: 'one', path: 'D:/one', permissionPreset: 'default', defaultResumeMode: 'new', launch: { ...DEFAULT_SESSION_LAUNCH_CONFIG }, tabs: [] }
   const tab: DesktopSessionTab = { id: 'one', title: 'Chat', workspaceProfileId: 'one', status: 'running', processId: 42, cliVersion: '1.0.82', sessionPermissionPreset: 'default', sessionPermissionMode: null, permissionWarning: null, remote: false, lastSessionId: null, lastActivityAt: 1 }

@@ -385,11 +385,17 @@ test('fanOutAvailableSlots ignores hidden temporary reviewer tabs when computing
 test('a WSL tab keeps the Linux worktree it runs in, and a tab on this computer never has one', () => {
   const worktree = { path: '/home/u/repo.worktrees/feature', name: 'feature', branch: 'feature' }
   const input = { id: 'a', title: 'A', workspaceProfileId: 'p', cliVersion: null, sessionPermissionPreset: null, permissionWarning: null, remote: false }
-  const started = createTab(EMPTY_TABS_STATE, { ...input, wslDistro: 'Ubuntu', wslWorktree: worktree, issueDelivery: true })
+  const owner = '11111111-2222-3333-4444-555555555555'
+  const delivery = { ...input, wslDistro: 'Ubuntu', wslWorktree: worktree, wslWorktreeOwner: owner, issueDelivery: true }
+  const started = createTab(EMPTY_TABS_STATE, delivery)
   assert.deepEqual(started.tabs[0]!.wslWorktree, worktree)
+  assert.equal(started.tabs[0]!.wslWorktreeOwner, owner)
   assert.equal(started.tabs[0]!.issueDelivery, true)
-  const saved = addDormantTab(started, { ...input, id: 'b', wslDistro: 'Ubuntu', wslWorktree: worktree, issueDelivery: true })
+  const saved = addDormantTab(started, { ...delivery, id: 'b' })
   assert.deepEqual(saved.tabs[1]!.wslWorktree, worktree)
+  assert.equal(saved.tabs[1]!.wslWorktreeOwner, owner)
+  assert.equal(addDormantTab(saved, { ...delivery, id: 'c', invalidWslWorktree: true }).tabs[2]!.wslWorktreeOwner, undefined)
+  assert.equal(createTab(saved, { ...input, id: 'd', wslWorktree: worktree, wslWorktreeOwner: owner }).tabs[2]!.wslWorktreeOwner, undefined)
   assert.equal(saved.tabs[1]!.issueDelivery, true)
   assert.equal(createTab(saved, { ...input, id: 'd', wslWorktree: worktree, issueDelivery: true }).tabs[2]!.issueDelivery, undefined)
   assert.equal(addDormantTab(saved, { ...input, id: 'c', wslDistro: 'Ubuntu' }).tabs[2]!.wslWorktree, undefined)

@@ -1,4 +1,6 @@
 // Bundled as a single ESM module, streamed into Linux Node. Nothing here may import Electron.
+import { LinuxCheckpoints } from './wsl-linux-checkpoints.js'
+import { checkpointOffset } from './wsl-checkpoint-log.js'
 import { linuxForge } from './wsl-forge.js'
 import { linuxWorkflowRead } from './wsl-workflow.js'
 import { observeConversation } from './wsl-workflow-observer.js'
@@ -23,16 +25,19 @@ import { discoverRepos } from './git-discovery.js'
 import { registerGitIpc } from './git-ipc.js'
 import { GitService, type GitServiceOptions } from './git-service.js'
 import type { GitOperationResult } from './git-types.js'
-import { GitRunner, resolveGitExecutable } from './git-runner.js'
+import { GitRunner } from './git-runner.js'
+import { inspectLinuxTools, linuxCliVersion, resolveLinuxGit, verifyLinuxToolDirectories } from './wsl-linux-tools.js'
+import { wslToolDirectories, WslToolDirectoryError } from './wsl-tools.js'
 import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
-import { linuxClis, LinuxDiscoveries, linuxSession, linuxSessionTitle, nativeProgram, resolveCli } from './wsl-linux-session.js'
+import { linuxClis, LinuxDiscoveries, linuxSession, linuxSessionTitle, resolveCli } from './wsl-linux-session.js'
 import { linuxSideFork, linuxSideSession } from './wsl-linux-side-chat.js'
 import { LinuxAttachments } from './wsl-linux-attachments.js'
 import { createContinuation, verifyContinuation } from './switch-destination.js'
 import { linuxLaunchPid, switchHistory } from './switch-history.js'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { isForkSessionId } from './copilot-rpc.js'
-import { createLinuxWorktree, inspectLinuxAttempt, linuxFanOutBase, linuxWorktrees, sessionWorktreeCheck } from './wsl-linux-worktree.js'
+import { inspectLinuxAttempt, linuxFanOutBase, linuxWorktrees, sessionWorktreeCheck } from './wsl-linux-worktree.js'
+import { createPreparedWorktree, inspectAttempt, prepareLinuxWorktree, previewLinuxCleanup, removeLinuxWorktree } from './wsl-linux-cleanup.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { rulePreflight } from './wsl-rule-preflight.js'
 import { readRuleWorktree } from './rule-checkout.js'
@@ -46,6 +51,15 @@ import { encodeFrame, FrameReader, MAX_WSL_SESSION_WORKTREES, validSessionWorktr
 
 const profileId = process.argv[2]!
 const root = process.argv[3]!
+const guid = process.argv[4]!
+const directories = wslToolDirectories((process.env.PATH ?? '').split(':').slice(0, Number(process.argv[5] ?? 0)))
+const configuredPath = directories.length > 0
+// A connected workspace can outlive an nvm installation. Check before resolving a CLI, including
+// before operations that mask errors or change state. Git checks at its own resolution point.
+const cliRequests: ReadonlySet<WslRequest['op']> = new Set([
+  'launch', 'side-fork', 'cli-version', 'clis', 'quota', 'tier-catalog',
+  'switch-read', 'switch-create', 'packs', 'change-pack', 'plugins', 'change-plugin',
+])
 const picker = profileId === 'picker'
 const migration = profileId === 'migration'
 const isRelay = profileId === 'meeting' || profileId === 'tools'
@@ -109,11 +123,12 @@ const trustStore: GitServiceOptions['trustStore'] = {
 }
 
 let hooks: string | undefined
-async function gitRuntime() {
-  const executable = await resolveGitExecutable({ findExecutable: nativeProgram })
+async function gitRuntime(signal?: AbortSignal) {
+  if (configuredPath) await verifyLinuxToolDirectories(directories)
+  const executable = await resolveLinuxGit(configuredPath)
   if (!executable) return null
   hooks ??= await mkdtemp(join(tmpdir(), 'copilot-desktop-hooks-'))
-  return { executable, runner: new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: hooks }) }
+  return { executable, runner: new GitRunner({ signal, gitPath: executable.path, gitVersion: executable.version, hooksDirectory: hooks }) }
 }
 // Preserve the originating request across GitService's per-repository write queue.
 interface PendingWrite {
@@ -126,9 +141,11 @@ interface PendingWrite {
 const writeRequest = new AsyncLocalStorage<PendingWrite>()
 // A fresh subscription can have new repository IDs while the previous write is still unwinding.
 const writes = new Map<string, PendingWrite>()
+// Independent additions use exclusive paths and non-overwriting refs. Only removal needs the worker to itself.
+const additions = new Set<AbortController>()
+let removal: { controller: AbortController; sender: number | undefined } | undefined
 const checks = new Map<number, (answer: boolean) => void>()
-function checkGitWrite(prompt?: object, signal = writeRequest.getStore()?.controller.signal): Promise<boolean> {
-  const id = writeRequest.getStore()?.id
+function checkGitWrite(prompt?: object, signal = writeRequest.getStore()?.controller.signal, id = writeRequest.getStore()?.id): Promise<boolean> {
   if (stopping || id === undefined || !signal || signal.aborted) return Promise.resolve(false)
   return new Promise(resolve => {
     const check = ++approvalId
@@ -154,6 +171,10 @@ function checkGitWrite(prompt?: object, signal = writeRequest.getStore()?.contro
 let sessionFolders: readonly string[] = []
 const sessionWorktree = sessionWorktreeCheck(root, () => sessionFolders)
 
+const checkpoints = new LinuxCheckpoints({
+  root, profile: profileId, guid, worktrees: () => sessionFolders, runtime: gitRuntime, trust: trustStore,
+})
+
 const git = new GitService({
   writeSignal: () => writeRequest.getStore()?.controller.signal,
   onWriteStart: () => {
@@ -173,6 +194,7 @@ const git = new GitService({
   sessionWorktrees: id => id === profileId && !picker ? sessionFolders : [],
   sessionWorktreeOwner: sessionWorktree,
   maxSessionWorktrees: MAX_WSL_SESSION_WORKTREES,
+  listWorktreesOnly: true,
   getRuntime: gitRuntime,
   discover: async (folder, options) => {
     const result = await discoverRepos(folder, options)
@@ -187,6 +209,7 @@ const git = new GitService({
 const handlers = new Map<string, (event: never, ...args: unknown[]) => unknown>()
 registerGitIpc({
   ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
+  checkpoints: async () => checkpoints.store(),
   service: () => git, assertTrustedSender() {}, isMainWindowSender: () => true,
 })
 
@@ -313,7 +336,9 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     return request.op === 'meeting' ? dir : { dir, ...(helper.codexNode ? { node: helper.codexNode } : {}) }
   }
   if (picker && request.op === 'browse') return browse(request.path)
+  if (picker && request.op === 'inspect-tools') return inspectLinuxTools(configuredPath)
   if (picker || request.op === 'browse') throw new Error('The WSL folder picker cannot access project tools.')
+  if (request.op === 'checkpoints') return checkpoints.request(request)
   if (request.op === 'pause') return git.setPaused(request.paused)
   if (request.op === 'session-worktrees') {
     // Set before anything is awaited: a Git request sent after this one must already see the list.
@@ -333,7 +358,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       const repoId = args[1]
       if (typeof repoId !== 'string') throw new Error('Invalid repository')
       const folder = git.repoFolder(sender, profileId, repoId)
-      if (writes.has(folder)) throw new Error('Git is still working in this repository. Wait for it to finish and try again.')
+      if (removal || writes.has(folder)) throw new Error('Git is still working in this repository. Wait for it to finish and try again.')
       const controller = new AbortController()
       const write = { id, sender, repoId, controller, started: false }
       const branchPreflightCancelled = () => channel === 'branch' && controller.signal.aborted && !write.started
@@ -358,6 +383,8 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       }
     }
     if (channel === 'open' || channel === 'close' || channel === 'cancel') {
+      // A manual cleanup may still be verifying the files after the host's last check.
+      if (removal && removal.sender === sender) removal.controller.abort()
       for (const write of writes.values()) {
         // Replacing a subscription invalidates pending decisions. Let an approved command
         // finish under the folder lock unless the person explicitly cancels it.
@@ -368,11 +395,16 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     if (channel === 'open') {
       if (realpathSync.native(root) !== root) throw new Error('The Linux workspace folder has changed.')
     } else if (channel !== 'close' && channel !== 'cancel') await verifyRoot()
-    return invoke()
+    const result = await invoke()
+    if (channel === 'turns' && typeof args[1] === 'string' && checkpoints.problem(git.repoRootFor(sender, profileId, args[1]))) {
+      return { ...result as object, warning: 'Linux turn capture was interrupted. Restart the affected session to resume capture.' }
+    }
+    return result
   }
   if (request.op === 'read' || request.op === 'file-worktree') {
     try { await verifyRoot() } catch { return request.op === 'read' ? { status: 'root-missing' } : [] }
   } else await verifyRoot()
+  if (configuredPath && cliRequests.has(request.op)) await verifyLinuxToolDirectories(directories)
   switch (request.op) {
     case 'session-title': {
       const title = await linuxSessionTitle(root, request.source).catch(() => { throw new Error('Could not verify Linux session history.') })
@@ -383,6 +415,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     case 'switch-create':
       return linuxSwitch(request).catch(() => { throw new Error('Could not verify the Linux conversation. Check the session and its history before retrying.') })
     case 'clis': return linuxClis()
+    case 'cli-version': return linuxCliVersion(request.cli)
     case 'tier-catalog': return linuxCatalog(request.cli)
     case 'workflow-observe': return observeConversation(root,request.sessionId,request.launch).catch(()=>null)
     case 'workflow-checkout': {
@@ -462,6 +495,10 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
         const workflows = await installWslSkills(cli, request.skills).catch(() => undefined)
         if (workflows) command.workflows = workflows
       }
+      if (cli === 'copilot' && command.sessionId) {
+        try { command.checkpointBoundary = await checkpointOffset(copilotSessionRoot(process.env), command.sessionId) }
+        catch { /* A missing boundary must not block launching Copilot. */ }
+      }
       return command
     }
     case 'fan-out-base':
@@ -470,12 +507,43 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       const git = runtime && { supported: runtime.executable.supported, runner: runtime.runner }
       if (request.op === 'fan-out-inspect') return inspectLinuxAttempt(root, request.name, git, trustStore)
       const base = await linuxFanOutBase(root, git, trustStore)
+      // The selected CLI directory may have disappeared while Git checked the repository.
+      if (configuredPath) await verifyLinuxToolDirectories(directories)
       await linuxSession(root, request.session)
       return base
     }
+    case 'worktree-prepare':
+    case 'worktree-evidence':
+    case 'worktree-preview':
+    case 'worktree-cleanup':
     case 'worktree': {
       const runtime = await gitRuntime()
-      return createLinuxWorktree(root, request, runtime && { supported: runtime.executable.supported, runner: runtime.runner }, trustStore)
+      if (!runtime?.executable.supported) throw new Error('Install or update Git in this WSL distribution.')
+      const { runner } = runtime
+      const linuxGit = { supported: true, runner }
+      if (request.op === 'worktree-prepare') return prepareLinuxWorktree(root, request, linuxGit, trustStore)
+      if (request.op === 'worktree-evidence') return inspectAttempt(root, request.attempt, runner, trustStore)
+      if (request.op === 'worktree-preview') return previewLinuxCleanup(root, request.attempt, runner, trustStore)
+      if (stopping || removal || (request.op === 'worktree-cleanup' && (writes.size || additions.size))) {
+        throw new Error('Git is busy. Check the worktrees again when it finishes.')
+      }
+      const controller = new AbortController()
+      try {
+        if (request.op === 'worktree') {
+          additions.add(controller)
+          return await createPreparedWorktree(root, request, linuxGit, trustStore, controller.signal)
+        }
+        removal = { controller, sender: request.sender }
+        return await removeLinuxWorktree(root, request.attempt, request.expected, request.deleteBranch, runner, trustStore,
+          controller.signal, () => checkGitWrite(undefined, controller.signal, id), () => {
+            // Once removal has started, let Git finish even if the panel goes away.
+            if (removal) removal.sender = undefined
+          })
+      } finally {
+        if (request.op === 'worktree') additions.delete(controller)
+        else removal = undefined
+        git.requestRefresh(profileId)
+      }
     }
     case 'rule-worktree': {
       const runtime = await gitRuntime()
@@ -483,7 +551,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       const found = await readRuleWorktree(root, runtime.runner, trustStore, true)
       return { ...found, guide: await installedGuideHash(request.cli, request.skill ?? 'review-pr') }
     }
-    case 'rule-preflight': return rulePreflight(root, request, { trust: trustStore, git: async () => {
+    case 'rule-preflight': return rulePreflight(root, request, { directories, trust: trustStore, git: async () => {
       const runtime = await gitRuntime()
       return runtime && { supported: runtime.executable.supported, runner: runtime.runner }
     } })
@@ -523,6 +591,8 @@ const sideForks = new AbortController()
 async function stop(): Promise<void> {
   if (stopping) return
   stopping = true
+  removal?.controller.abort()
+  for (const controller of additions) controller.abort()
   for (const write of writes.values()) write.controller.abort()
   sideForks.abort(new Error('The WSL connection closed during the fork.'))
   // Give receipt and file changes time to finish before the host's eight-second shutdown deadline.
@@ -536,6 +606,7 @@ async function stop(): Promise<void> {
   for (const done of checks.values()) done(false)
   await seat?.close().catch(() => {})
   await tier?.close().catch(()=>{})
+  await checkpoints.stop().catch(() => {})
   await git.dispose().catch(() => {})
   if (hooks) await rmdir(hooks).catch(() => {})
   process.exit()
@@ -565,8 +636,12 @@ const reader = new FrameReader(({ id, request, publishResult, approvalResult, ch
   }
   if (stopping) return
   const work = handle(request as WslRequest, id)
-  if (['change-pack', 'side-fork', 'antigravity-fork'].includes((request as WslRequest).op)) packWrites.add(work)
+  if (['change-pack', 'side-fork', 'antigravity-fork', 'worktree', 'worktree-cleanup'].includes((request as WslRequest).op)) packWrites.add(work)
   void work.then(result => send({ id, result })).catch(error => {
+    // Use the bootstrap signal so a long path cannot crowd the recovery steps out of the error frame.
+    if (error instanceof WslToolDirectoryError) {
+      return send({ id, event: 'invalid-directory', index: directories.indexOf(error.directory) })
+    }
     send({ id, error: (error instanceof Error ? error.message : 'WSL request failed.').slice(0, 2048) })
   }).finally(() => packWrites.delete(work))
 })

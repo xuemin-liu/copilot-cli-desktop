@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { ArrowUp, Folder, House } from 'lucide-react'
 import { trimLinuxPath, type WslDirectory, type WslDistribution } from '../../main/wsl-location.js'
 import { errorMessage } from '../errors.js'
+import { WslTools } from './WslTools.js'
 
 /** The home folder the last listing reported for a distribution. Discard recovery depends on it. */
 export interface PickerHome { guid: string; path: string; linked: boolean }
@@ -105,6 +106,7 @@ export function WslPicker({ disabled, distro, path, change }: {
       {distros?.map(d => <option key={d.guid} value={d.guid}>{d.name}</option>)}
     </select>
     {distro && <>
+      <WslTools key={distro.guid + ':' + distro.name} distro={distro} disabled={disabled || busy} />
       <label htmlFor="wsl-folder">Linux folder</label>
       <div className="wsl-path">
         <button type="button" aria-label="Home folder" title="Home folder" disabled={disabled || busy} onClick={() => void browse(distro, null)}><House size={16} /></button>
@@ -128,7 +130,7 @@ export function WslPicker({ disabled, distro, path, change }: {
     {failure ? <div className="wsl-failure">
       <p className="input-dialog-error" role="alert" id="wsl-error">{failure.message}</p>
       <button type="button" aria-describedby="wsl-error" disabled={disabled || busy} onClick={retry}>Retry</button>
-    </div> : <p className="fork-hint">Browsing requires Linux Node.js 24 or later in ~/.local/bin, /usr/local/bin, /usr/bin or /bin.
-      If it comes from nvm, link it into ~/.local/bin. To start a session, install and sign in to your agent CLI inside WSL.</p>}
+    </div> : <p className="fork-hint">Browsing requires Linux Node.js 24 or later. Use Linux tools and search path to locate an nvm installation.
+      To start a session, install and sign in to your agent CLI inside WSL.</p>}
   </div>
 }

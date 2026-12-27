@@ -44,6 +44,8 @@ async function probeGitVersion(path: string, env: NodeJS.ProcessEnv): Promise<Gi
 
 export interface ResolveGitOptions {
   env?: NodeJS.ProcessEnv
+  /** WSL supplies only native Linux fallbacks, or none when the person chose a search path. */
+  posixFallbacks?: readonly string[]
   findExecutable?: (command: string, env: NodeJS.ProcessEnv) => Promise<string | null>
   probeVersion?: (path: string, env: NodeJS.ProcessEnv) => Promise<GitVersion | null>
   platform?: NodeJS.Platform
@@ -86,7 +88,8 @@ async function resolvePosixGit(env: NodeJS.ProcessEnv, platform: NodeJS.Platform
   probe: (path: string, env: NodeJS.ProcessEnv) => Promise<GitVersion | null>): Promise<GitExecutable | null> {
   const find = options.findExecutable ?? findPosixExecutable
   const located = await find('git', env).catch(() => null)
-  const candidates = [located, ...(platform === 'darwin' ? ['/opt/homebrew/bin/git'] : []), '/usr/local/bin/git', '/usr/bin/git']
+  const candidates = [located, ...(options.posixFallbacks ?? (platform === 'darwin'
+    ? ['/opt/homebrew/bin/git', '/usr/local/bin/git', '/usr/bin/git'] : ['/usr/local/bin/git', '/usr/bin/git']))]
   let developerTools: boolean | null = null
   for (const candidate of new Set(candidates)) {
     if (!candidate || !posix.isAbsolute(candidate)) continue
@@ -101,6 +104,8 @@ async function resolvePosixGit(env: NodeJS.ProcessEnv, platform: NodeJS.Platform
 }
 
 export interface GitRunnerOptions {
+  /** Lifetime of the owning service, including its background work. */
+  signal?: AbortSignal | undefined
   gitPath: string
   gitVersion: Pick<GitVersion, 'major' | 'minor'>
   /** An empty directory. Reads point `core.hooksPath` here so no repository hook can run. */
@@ -160,6 +165,8 @@ export class GitRunner {
   }
 
   async run(options: GitRunOptions): Promise<GitRunResult> {
+    const lifetime = this.options.signal
+    if (lifetime) options = { ...options, signal: options.signal ? AbortSignal.any([options.signal, lifetime]) : lifetime }
     const kind = options.kind ?? 'read'
     if (!hostPath.isAbsolute(options.cwd) || !isLocalFilesystemPath(options.cwd)) throw new Error('git must run in a local, absolute folder')
     assertGitArgument(options.cwd, 'working folder')

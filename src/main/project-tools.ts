@@ -109,12 +109,14 @@ interface Options {
   documentWindow?(profileId: string, ownerId: string): BrowserWindow | null
   flushDocument?(sessionId: string): Promise<void>
   project(id: string): { name: string; path: string | null; wsl?: WslLocation } | undefined
+  wslToolSelection?(target: WslLocation): import('./wsl-tool-settings.js').WslToolSelection
   /**
    * WSL only: the worktree a Linux shell owned by this session starts in, once Linux has confirmed it again, or
    * undefined for the workspace's folder. Rejects when the session runs in a worktree that cannot be confirmed: its
    * shell is then not started somewhere else instead.
    */
   wslTerminalRoot?(profileId: string, ownerId: string | undefined, started?: string): Promise<string | undefined>
+  reserveWslTerminal?(profileId: string, ownerId: string | undefined, started?: string): () => void
   session(id: string): (SessionToolsPolicy & { workspaceProfileId: string; status: string; browserProfileId?: string; sessionCwd?: string | null; launchWorktreePath?: string; wslWorktree?: { path: string } }) | undefined
   currentSession(): string | null
   currentProject?(): string | null
@@ -185,6 +187,7 @@ export class ProjectToolService {
   private distributionCheck = checkDistribution
   private readonly terminalLifecycles = new Map<string, { profileId: string; bell(data: string): void; retry: ReturnType<typeof createReconnectController> }>()
   private readonly terminals = new ToolTerminals(undefined, {
+    wslToolSelection: target => this.options.wslToolSelection?.(target),
     managed: (profileId, id, config, signal) => this.myTerminal(profileId).spawn(id, config.connectionId!, signal),
     started: (profileId, id) => { this.terminalLifecycles.get(id)?.retry.connected(); void this.myTerminal(profileId).started(id)?.catch(this.options.error) },
     output: (profileId, id, data) => { this.terminalServices.get(profileId)?.output(id, data); this.terminalLifecycles.get(id)?.bell(data) },
@@ -329,6 +332,18 @@ export class ProjectToolService {
   }
   localTerminalFolders(): string[] {
     return [...this.projects.values()].flatMap(project => project.tabs.flatMap(tab => tab.localCwd ? [tab.localCwd] : []))
+  }
+  /** Workspace File tabs and moved or split shells can outlive the session that opened them. */
+  wslToolFolders(profileId: string): { terminals: string[]; files: string[] } {
+    const target = this.options.project(profileId)?.wsl
+    const tabs = this.projects.get(profileId)?.tabs ?? []
+    const splits = [...this.splits.values()].filter(split => split.profileId === profileId).map(split => split.tab)
+    const terminals = [...tabs, ...splits].flatMap(tab => tab.kind === 'wsl' && tab.wslCwd ? [tab.wslCwd] : [])
+    const files = tabs.flatMap(tab => {
+      const root = target && tab.kind === 'file' && wslKeyRoot(target, tab.file?.root)
+      return root ? [root] : []
+    })
+    return { terminals, files }
   }
   profileIds(): string[] { return [this.global.browserProfileId, ...[...this.projects.values()].map(project => project.browserProfileId)] }
   hasPartition(partition: string): boolean { return [...this.groups.values()].some(group => group.browser.partition === partition) }
@@ -2083,6 +2098,9 @@ export class ProjectToolService {
     if (this.options.shuttingDown?.()) throw new Error('Desktop is closing.')
     if (this.releasing.has(this.terminalTab(profileId, id)?.ownerId ?? '')) throw new Error('Session tools are closing')
     const running = this.terminalStarts.get(id); if (running) return running
+    const starting = this.terminalTab(profileId, id)
+    const release = starting?.kind === 'wsl' && this.options.project(profileId)?.wsl
+      ? this.options.reserveWslTerminal?.(profileId, starting.ownerId, starting.wslCwd) : undefined
     const pending = (async () => {
       const target = this.options.project(profileId)?.wsl
       if (target && this.terminalTab(profileId, id)?.kind === 'wsl') await this.distributionCheck(target)
@@ -2130,7 +2148,7 @@ export class ProjectToolService {
       return this.terminals.start(profileId, id, tab.kind, tab.terminal ?? {}, tab.localCwd ?? this.options.project(profileId)?.path ?? null, terminalEnv)
     })()
     this.terminalStarts.set(id, pending)
-    try { return await pending } finally { this.terminalStarts.delete(id); this.cancelledStarts.delete(id) }
+    try { return await pending } finally { release?.(); this.terminalStarts.delete(id); this.cancelledStarts.delete(id) }
   }
   /** The renderer and authenticated helper share the same ownership and input checks. */
   async terminalAction(profileId: string, request: unknown, actor?: ToolActor): Promise<unknown> {
