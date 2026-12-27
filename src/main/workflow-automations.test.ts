@@ -1619,7 +1619,49 @@ test('enabling a rule fails while GitHub hides the events of an assigned issue, 
   assert.equal(h.launches(),0)
 }))
 
-test('a failed read after Resume backs off and retries the missed assignment without another Resume',async()=>fixture(async h=>{
+test('a failed batch after Resume retries all nine assignments without another Resume',async()=>fixture(async h=>{
+  const assign=issueQueue(h)
+  let unavailable=true
+  await assignedRule(h,path=>{if(unavailable&&path===issueEvents(5))throw new GithubReadFailed(502,false)})
+  const rule=h.store.rules()[0]!
+  await h.store.tick()
+  await h.store.setPaused(true)
+  h.advance(60_000)
+  for(let n=1;n<=9;n++)assign(n)
+  await h.store.setPaused(false)
+  await h.store.tick()
+  assert.equal(h.store.rules()[0]!.health,'source unavailable')
+  assert.equal(observedVersions(h.path,rule.id).size,0,'a partial read must not consume any assignments')
+  assert.equal(h.store.previews().length,0)
+  assert.equal(h.launches(),0)
+
+  unavailable=false
+  const launch=h.host.launch,started:string[]=[]
+  let active=0
+  h.host.ready=project=>active<h.store.projectLimits(project).limit
+  h.host.launch=async(...args)=>{
+    const receipt=await launch(...args)
+    active++
+    started.push(args[1].key)
+    return receipt
+  }
+  // Two concurrent slots and three starts per UTC day, using only ordinary polls.
+  for(let day=0;day<3;day++){
+    h.advance(day===0?120_001:86_400_000)
+    active=0
+    await h.store.tick()
+    assert.equal(started.length,day*3+2)
+    active=0
+    await h.store.tick()
+    h.advance();await h.store.tick()
+    assert.equal(started.length,day*3+3)
+  }
+  assert.equal(new Set(started).size,9)
+  assert.equal(h.store.previews().length,9)
+  assert.ok(h.store.previews().every(p=>p.state==='started'))
+}))
+
+test('another pause and Resume cannot bypass backoff after a failed assignment read',async()=>fixture(async h=>{
   let hide=false
   const {take}=await assignedRule(h,path=>{if(hide&&path===issueEvents())throw new GithubReadFailed(404,false)})
   await h.store.tick()
