@@ -1485,12 +1485,15 @@ import {
 
 export let migrationService: MigrationService | null = null
 export let pendingSessionCreations = 0
+function setPendingSessionCreations(value: typeof pendingSessionCreations): typeof pendingSessionCreations { return pendingSessionCreations = value }
 
 let usageService: UsageService | null = null
+function setUsageService(value: typeof usageService): typeof usageService { return usageService = value }
 export let cliQuotaService: CliQuotaService | null = null
 let usageQuitCleanupComplete = false
 export let preparingUpdate = false
 export let updatePreparationFailed = false
+function setUpdatePreparationFailed(value: typeof updatePreparationFailed): typeof updatePreparationFailed { return updatePreparationFailed = value }
 let updateQuitTimer: NodeJS.Timeout | undefined
 
 export const wslTelemetry: WslTelemetry = new WslTelemetry(() => usageService, () => {
@@ -1536,9 +1539,9 @@ function startCliQuotaCollection(packageSmokeTest: boolean): void {
 function recoverUpdateAttempt(): void {
   if (quittingAllSessions) return
   clearTimeout(updateQuitTimer)
-  if (preparingUpdate) { updatePreparationFailed = true; return }
-  installInProgress = false
-  explicitQuitRequested = false
+  if (preparingUpdate) { setUpdatePreparationFailed(true); return }
+  setInstallInProgress(false)
+  setExplicitQuitRequested(false)
   usageService?.resumeCollection()
   wslTelemetry.setEnabled(desktopConfig.showCliUsage)
   if (desktopConfig.showCliUsage) void cliQuotaService?.setEnabled(true).catch(() => {})
@@ -1550,8 +1553,8 @@ function recoverUpdateAttempt(): void {
 
 function startUsageCollection(): void {
   if (usageService || quittingAllSessions) return
-  usageService = new UsageService(join(app.getPath('userData'), 'usage.sqlite'), process.env.COPILOT_HOME || join(app.getPath('home'), '.copilot'),
-    (message) => { void writeAppLog(`Usage: ${message}`).catch(() => {}) })
+  setUsageService(new UsageService(join(app.getPath('userData'), 'usage.sqlite'), process.env.COPILOT_HOME || join(app.getPath('home'), '.copilot'),
+    (message) => { void writeAppLog(`Usage: ${message}`).catch(() => {}) }))
 }
 
 // Packaged smoke runs must never read/write the user's normal desktop profile.
@@ -1564,6 +1567,7 @@ export const GLOBAL_TOGGLE_SHORTCUT_LABEL = process.platform === 'darwin' ? 'Com
 export const RELEASES_URL = `${REPOSITORY_URL}/releases`
 
 export let mainWindow: BrowserWindow | null = null
+function setMainWindow(value: typeof mainWindow): typeof mainWindow { return mainWindow = value }
 export let projectToolService: ProjectToolService | null = null
 
 export function projectTools(): ProjectToolService {
@@ -1671,15 +1675,17 @@ export const toolWindows: ToolWindows<BrowserWindow> = new ToolWindows<BrowserWi
   error: error => logBrowserError(String(error)),
 })
 export function operationNotice(message: string): void {
-  workflowNotice = message
+  setWorkflowNotice(message)
   broadcastState()
 }
 
 
 
 let focusedPeekTabId: string | null = null
+function setFocusedPeekTabId(value: typeof focusedPeekTabId): typeof focusedPeekTabId { return focusedPeekTabId = value }
 // Only the saved mode controls window ownership. Config may be tentative while a write is pending.
 export let multipleDocuments = false
+function setMultipleDocuments(value: typeof multipleDocuments): typeof multipleDocuments { return multipleDocuments = value }
 export let switchingDocuments = false
 export let waitingForLauncher = false
 
@@ -1716,29 +1722,40 @@ let copilotResolutionProbePromise: Promise<{ resolution: CopilotResolution; sequ
 let copilotResolutionProbeSequence = 0
 let copilotResolutionRefreshFailureState = EMPTY_RESOLUTION_REFRESH_FAILURE_STATE
 export let installInProgress = false
+function setInstallInProgress(value: typeof installInProgress): typeof installInProgress { return installInProgress = value }
 export let quittingAllSessions = false
 export let explicitQuitRequested = false
+function setExplicitQuitRequested(value: typeof explicitQuitRequested): typeof explicitQuitRequested { return explicitQuitRequested = value }
 let trayHintShown = false
 export let closePromptWindow: BrowserWindow | null = null
+function setClosePromptWindow(value: typeof closePromptWindow): typeof closePromptWindow { return closePromptWindow = value }
 let closePromptAbort: AbortController | null = null
+function setClosePromptAbort(value: typeof closePromptAbort): typeof closePromptAbort { return closePromptAbort = value }
 let quitAfterClosePrompt = false
+function setQuitAfterClosePrompt(value: typeof quitAfterClosePrompt): typeof quitAfterClosePrompt { return quitAfterClosePrompt = value }
 export let desktopConfig: DesktopConfig = { ...DEFAULT_DESKTOP_CONFIG }
+function setDesktopConfig(value: typeof desktopConfig): typeof desktopConfig { return desktopConfig = value }
 let configWriteQueue: Promise<void> = Promise.resolve()
 /** Set when an unreadable desktop.json could not be preserved: never replace the only copy. */
 export let configWritesBlocked = false
+function setConfigWritesBlocked(value: typeof configWritesBlocked): typeof configWritesBlocked { return configWritesBlocked = value }
 export let workspaceUpgradeSource: Buffer | undefined
+function setWorkspaceUpgradeSource(value: typeof workspaceUpgradeSource): typeof workspaceUpgradeSource { return workspaceUpgradeSource = value }
 export let settingsWarning: string | undefined
+function setSettingsWarning(value: typeof settingsWarning): typeof settingsWarning { return settingsWarning = value }
 
 function useSettingsSnapshot(snapshot: DesktopConfigReadSnapshot, writesBlocked: boolean): void {
-  desktopConfig = snapshot.config
-  multipleDocuments = desktopConfig.multipleDocuments
-  configWritesBlocked = writesBlocked || !!snapshot.readOnlyReason
-  settingsWarning = snapshot.readOnlyReason ?? (writesBlocked ? 'Settings are read-only until recovery is complete.' : undefined)
+  setDesktopConfig(snapshot.config)
+  setMultipleDocuments(desktopConfig.multipleDocuments)
+  setConfigWritesBlocked(writesBlocked || !!snapshot.readOnlyReason)
+  setSettingsWarning(snapshot.readOnlyReason ?? (writesBlocked ? 'Settings are read-only until recovery is complete.' : undefined))
   workspaceUpgradeSource = snapshot.upgradeWorkspaceDefaults ? snapshot.rawBytes ?? undefined : undefined
 }
 let pendingFallbackExclusiveCreate = false
+function setPendingFallbackExclusiveCreate(value: typeof pendingFallbackExclusiveCreate): typeof pendingFallbackExclusiveCreate { return pendingFallbackExclusiveCreate = value }
 let appLogWriteQueue: Promise<void> = Promise.resolve()
 let nextTabSequence = 1
+function takeNextTabSequence(): number { return nextTabSequence++ }
 export let copilotCapabilities: CopilotCapabilities = { ...EMPTY_COPILOT_CAPABILITIES }
 let capabilityProbeGeneration = 0
 let capabilityProbe: {
@@ -1747,12 +1764,16 @@ let capabilityProbe: {
   promise: Promise<CopilotCapabilities>
 } | null = null
 export let copilotMaintenance: CopilotMaintenanceState = { ...DEFAULT_COPILOT_MAINTENANCE_STATE }
+function setCopilotMaintenance(value: typeof copilotMaintenance): typeof copilotMaintenance { return copilotMaintenance = value }
 export let copilotResources: CopilotResourcesState = { ...DEFAULT_COPILOT_RESOURCES_STATE }
+function setCopilotResources(value: typeof copilotResources): typeof copilotResources { return copilotResources = value }
 
 export let tabsState: TabsState = EMPTY_TABS_STATE
+function setTabsState(value: typeof tabsState): typeof tabsState { return tabsState = value }
 export const sessionNavigation: SessionNavigation = new SessionNavigation()
 /** The one pending activity broadcast, for every tab: see `scheduleActivityBroadcast`. */
 let activityBroadcastTimer: NodeJS.Timeout | null = null
+function setActivityBroadcastTimer(value: typeof activityBroadcastTimer): typeof activityBroadcastTimer { return activityBroadcastTimer = value }
 
 // The Git panel's service. Created on first use, and never again once shutdown starts, so no git process can
 // start while the app is closing. It runs git only while a renderer has the panel open.
@@ -1816,6 +1837,7 @@ const linuxWorktrees = new WslWorktreeLifecycle({
 })
 
 export let gitService: GitService | null = null
+function setGitService(value: typeof gitService): typeof gitService { return gitService = value }
 let gitServiceStopped = false
 let gitShutdown: Promise<void> | undefined
 /** Ask the main window for its new-session dialog, where the session is named before it starts (menu and tray). */
@@ -1840,7 +1862,7 @@ export function meetingGitRunner(): Promise<GitRunner | null> {
 
 export function gitServiceInstance(): GitService | null {
   if (gitServiceStopped || shuttingDown()) return null
-  gitService ??= new GitService({
+  gitService ?? setGitService(new GitService({
     getRuntime: async () => {
       const executable = await resolveGitExecutable()
       return executable ? { executable, runner: new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: join(app.getPath('userData'), 'git-no-hooks') }) } : null
@@ -1889,7 +1911,7 @@ export function gitServiceInstance(): GitService | null {
     // Hidden or minimized windows (including tray mode), shutdown and migration all pause refreshing.
     // Match recomputeGitPause, including Git panels in visible session windows.
     shouldPause: () => shuttingDown() || !gitViewShown(),
-  })
+  }))
   return gitService
 }
 
@@ -1901,13 +1923,13 @@ export function gitServiceInstance(): GitService | null {
  */
 export function scheduleActivityBroadcast(): void {
   if (activityBroadcastTimer) return
-  activityBroadcastTimer = setTimeout(() => {
-    activityBroadcastTimer = null
+  setActivityBroadcastTimer(setTimeout(() => {
+    setActivityBroadcastTimer(null)
     // Nothing is left to show it to once the app is closing.
     if (shuttingDown()) return
     syncTabState()
     broadcastState()
-  }, 1_000)
+  }, 1_000))
 }
 
 export const state: DesktopState = {
@@ -1955,6 +1977,7 @@ configureWindowsProcessWatchdogReporter((message) => void writeAppLog(message))
 
 export let deliveryJournal: WorkflowDeliveries | null = null
 export let deliveryError: string | null = null
+function setDeliveryError(value: typeof deliveryError): typeof deliveryError { return deliveryError = value }
 function meetingDeliveryNotice(delivery:MeetingDelivery,error:unknown):void {
   if(error instanceof WorkflowDeliveryRejected){
     const key=delivery.id??delivery.meetingId
@@ -1962,33 +1985,40 @@ function meetingDeliveryNotice(delivery:MeetingDelivery,error:unknown):void {
     meetingDeliveryNotices.set(key,error.message)
   }else {
     if(deliveryError)return
-    deliveryError='Meeting handoff history could not be saved; automatic delivery is disabled.'
+    setDeliveryError('Meeting handoff history could not be saved; automatic delivery is disabled.')
   }
   broadcastState()
 }
 export let workflowStore: WorkflowStore | null = null
+function setWorkflowStore(value: typeof workflowStore): typeof workflowStore { return workflowStore = value }
 export let workflowError: string | null = null
+function setWorkflowError(value: typeof workflowError): typeof workflowError { return workflowError = value }
 export let workflowNotice: string | null = null
+function setWorkflowNotice(value: typeof workflowNotice): typeof workflowNotice { return workflowNotice = value }
 export const taskWarnings: TaskWarnings = new TaskWarnings(message => { void writeAppLog(message) })
 
 export function taskStoreUnavailable(): void {
   if (!workflowError) void writeAppLog('Task tracking: store unavailable')
-  workflowError = 'Task tracking is unavailable. Your terminal sessions remain usable.'
+  setWorkflowError('Task tracking is unavailable. Your terminal sessions remain usable.')
 }
 export let followups: WorkflowFollowups | null = null
+function setFollowups(value: typeof followups): typeof followups { return followups = value }
 export let followupError: string | null = null
+function setFollowupError(value: typeof followupError): typeof followupError { return followupError = value }
 let followupOpening: Promise<WorkflowFollowups> | null = null
 /** The PR loops' checked GitHub writes and their receipts (pr-loop-posts.ts); opened with follow-ups. */
 export let prPosts: PrLoopPosts | null = null
 export let prPostsError: string | null = null
 let prPostTimer: NodeJS.Timeout | null = null
 export let automations:WorkflowAutomations|null=null
+function setAutomations(value: typeof automations): typeof automations { return automations = value }
 export let automationError:string|null=null
+function setAutomationError(value: typeof automationError): typeof automationError { return automationError = value }
 let automaticPauseRequest=0
 
 export function automationViews():{rules:AutomationRule[];previews:AutomationPreview[]} {
-  try {if(automations?.failed)automationError='Automatic work stopped after a storage failure. Restart Desktop to recover.';return {rules:automations?.views()??[],previews:automations?.previews()??[]}}
-  catch {automationError='Automation history is unavailable; automatic work is disabled.';automations?.stop();return {rules:[],previews:[]}}
+  try {if(automations?.failed)setAutomationError('Automatic work stopped after a storage failure. Restart Desktop to recover.');return {rules:automations?.views()??[],previews:automations?.previews()??[]}}
+  catch {setAutomationError('Automation history is unavailable; automatic work is disabled.');automations?.stop();return {rules:[],previews:[]}}
 }
 export const automationCloses: AutomationSessionCloses = new AutomationSessionCloses()
 
@@ -2016,8 +2046,8 @@ function openAutomations():WorkflowAutomations {
     loadReviewQueue:async()=>{if(reviewQueue||existsSync(join(app.getPath('userData'),QUEUE_FILE)))await openReviewQueue()},
     reviewQueueOn:repository=>reviewQueue?.reviews(repository)===true,
   })
-  automations=controller
-  automationError=null
+  setAutomations(controller)
+  setAutomationError(null)
   if (!startupConfigPending) controller.start()
   return controller
 }
@@ -2030,7 +2060,7 @@ function restoreDeliveryMarkers(controller:WorkflowAutomations|null):void {
     try { receipts=new Set(controller.previews().flatMap(p=>p.deliveryBranch?[p.deliveryBranch]:[])) }
     catch {
       controller.stop()
-      automationError='Automation history is unavailable; automatic work is disabled.'
+      setAutomationError('Automation history is unavailable; automatic work is disabled.')
     }
   }
   for (const profile of desktopConfig.profiles) for (const tab of profile.tabs) {
@@ -2105,7 +2135,7 @@ export async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDel
   // Keep maintenance out between this check and the session's own launch guard, including worktree creation.
   if (cli === 'copilot' && copilotBeingReplaced) throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
   const pending=beginAutomaticLaunch(projectId)
-  if (cli === 'copilot') pendingSessionCreations++
+  if (cli === 'copilot') setPendingSessionCreations(pendingSessionCreations + 1)
   // From here onward even a failure might have created a checkout. Never refund or retry it automatically.
   try {
     const title = 'Fix issue #' + event.key.split('/').at(-1)
@@ -2142,7 +2172,7 @@ export async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDel
     if (error instanceof AutomationLaunchRefused) throw new Error('Check issue worktree and session')
     throw error
   } finally {
-    if (cli === 'copilot') pendingSessionCreations--
+    if (cli === 'copilot') setPendingSessionCreations(pendingSessionCreations - 1)
     pendingAutomaticLaunches.delete(pending)
     broadcastState()
   }
@@ -2191,7 +2221,7 @@ export async function launchPullReview(rule:AutomationRule, choice:PullReview, e
   await recheck()
   free()
   const pending = beginAutomaticLaunch(projectId)
-  pendingSessionCreations++
+  setPendingSessionCreations(pendingSessionCreations + 1)
   // From here on a worktree may exist, so nothing is refunded or tried again by itself.
   try {
     const name = worktreeNameFor(title)
@@ -2223,7 +2253,7 @@ export async function launchPullReview(rule:AutomationRule, choice:PullReview, e
     if (error instanceof AutomationLaunchRefused) throw new Error('Check the review worktree and session')
     throw error
   } finally {
-    pendingSessionCreations--
+    setPendingSessionCreations(pendingSessionCreations - 1)
     pendingAutomaticLaunches.delete(pending)
     broadcastState()
   }
@@ -2248,7 +2278,7 @@ async function releaseLinuxTyping(held:string[], replay?: (input:string)=>void) 
     for (const input of held) replay(input)
     return
   }
-  workflowNotice='The Linux follow-up stopped. Inspect and clear any unsent automatic prompt before continuing.'
+  setWorkflowNotice('The Linux follow-up stopped. Inspect and clear any unsent automatic prompt before continuing.')
   broadcastState()
   // Offer plain text only, without terminal commands, navigation sequences or a trailing submission.
   const text=held.join('').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,'').replace(/\r\n?/g,'\n')
@@ -2327,17 +2357,19 @@ async function sendLinuxFollowup(controller:WorkflowFollowups,delivery:{id:strin
     if (owned) heldInput.delete(id)
     const replay=owned && submitted && linuxTabProfile(tab,session) && automaticTurns.get(id)?.deliveryId===delivery.id
     if (held.length || !submitted) void releaseLinuxTyping(held,replay ? input=>{notePromptInput(id,input);quoteTrust.get(session)?.noteInput(input);session.write(input)} : undefined)
-      .catch(()=>{ workflowNotice='Could not copy the unsent typing. Check the Linux prompt.';broadcastState() })
+      .catch(()=>{ setWorkflowNotice('Could not copy the unsent typing. Check the Linux prompt.');broadcastState() })
   }
 }
 
 export function followupViews(): FollowupGrant[] {
-  try { if(followups?.failed)followupError='Automatic follow-ups stopped after a storage failure. Restart Desktop to recover.'; return followups?.list()??[] }
-  catch { followupError='Follow-up history is unavailable; automatic work is disabled.';followups?.stop();return [] }
+  try { if(followups?.failed)setFollowupError('Automatic follow-ups stopped after a storage failure. Restart Desktop to recover.'); return followups?.list()??[] }
+  catch { setFollowupError('Follow-up history is unavailable; automatic work is disabled.');followups?.stop();return [] }
 }
 let startupConfigPending=false
 let legacyTabSanitizationUnflushed=false
+function setLegacyTabSanitizationUnflushed(value: typeof legacyTabSanitizationUnflushed): typeof legacyTabSanitizationUnflushed { return legacyTabSanitizationUnflushed = value }
 let configRecoveryHold=false
+function setConfigRecoveryHold(value: typeof configRecoveryHold): typeof configRecoveryHold { return configRecoveryHold = value }
 /**
  * A review loop ends when its PR is merged or closed; nothing is posted after that (the post path checks the PR is
  * open). The person is told if it merged at a head the loop had not approved, or with the last review's findings open.
@@ -2356,15 +2388,16 @@ async function reportEndedReviews():Promise<void>{
       // A failed or unclear read is no answer: the next pass (within a minute) asks GitHub again.
       if(!note)continue
       runningReviews.delete(grant.id)
-      workflowNotice=note;broadcastState()
+      setWorkflowNotice(note);broadcastState()
     }finally{reportingReviews.delete(grant.id)}
   }
 }
 let reservations:ReviewReservations|null=null
+function setReservations(value: typeof reservations): typeof reservations { return reservations = value }
 /** Which review owns which reviewer folder and worktree (pr-review-reservations.ts). */
 export function reviewReservations():ReviewReservations|null{
   if(typeof app.isReady==='function'&&!app.isReady())return null
-  try{return reservations??=new ReviewReservations(join(app.getPath('userData'),'pr-review-reservations.json'))}catch{return null}
+  try{return (reservations ?? setReservations(new ReviewReservations(join(app.getPath('userData'),'pr-review-reservations.json'))))}catch{return null}
 }
 let sweeping=false
 /**
@@ -2393,7 +2426,7 @@ export async function sweepReviewerAreas():Promise<void>{
           if(retryLookup.status==='resolved'){
             knownReviewerSessionIds.add(retryLookup.sessionId)
             if(await purgeResolvedLegacyReviewerSession(retryLookup.sessionId)){
-              legacyTabSanitizationUnflushed=true
+              setLegacyTabSanitizationUnflushed(true)
               await persistConfig().catch(()=>{})
             }
             if(legacyTabSanitizationUnflushed||configWritesBlocked||configRecoveryHold)continue
@@ -2422,8 +2455,8 @@ export async function sweepReviewerAreas():Promise<void>{
       if(record.taskId)reviewerTasks.delete(record.taskId)
       if(removal.outcome==='removed')await store.release(record.launchId)
       else if(removal.reason==='detached')await store.keep(record.launchId,removal.detachedAt)
-      else if(record.detachedAt!==undefined&&removal.reason==='dirty'){await store.undetach(record.launchId);workflowNotice=`Files were saved in the leftover review folder of PR #${record.number}, so it was kept: ${record.checkout}. Look at it, then delete the folder.`;broadcastState()}
-      else if(!record.kept){await store.keep(record.launchId);workflowNotice=`The review worktree of ${record.repository.startsWith('meeting/')?`meeting ${record.repository.slice(8)}`:`PR #${record.number}`} has changes, so it was kept: ${record.checkout}. Look at it, then remove it with git worktree remove.`;broadcastState()}
+      else if(record.detachedAt!==undefined&&removal.reason==='dirty'){await store.undetach(record.launchId);setWorkflowNotice(`Files were saved in the leftover review folder of PR #${record.number}, so it was kept: ${record.checkout}. Look at it, then delete the folder.`);broadcastState()}
+      else if(!record.kept){await store.keep(record.launchId);setWorkflowNotice(`The review worktree of ${record.repository.startsWith('meeting/')?`meeting ${record.repository.slice(8)}`:`PR #${record.number}`} has changes, so it was kept: ${record.checkout}. Look at it, then remove it with git worktree remove.`);broadcastState()}
     }
   }finally{sweeping=false}
 }
@@ -2437,6 +2470,7 @@ export const tieredReviews: TieredReviews = new TieredReviews(() => MAX_TEMP_REV
  */
 export const githubPollBudget: GithubPollBudget=new GithubPollBudget()
 export let linuxReviews:LinuxReviewJobs|undefined
+function setLinuxReviews(value: typeof linuxReviews): typeof linuxReviews { return linuxReviews = value }
 export function openLinuxReviews() {
   if (linuxReviews) return linuxReviews
   const tasks=workflows()
@@ -2472,8 +2506,8 @@ export function openLinuxReviews() {
       return !!p?.wsl && await confirmWslAction(p,'Post this Linux review comment?',url+'\n'+body,current)
     },
   })
-  linuxReviews=jobs
-  const tick=()=>{if (!shuttingDown())void jobs.tick().catch(()=>{workflowNotice='Check Linux review storage in Tasks.';broadcastState()})}
+  setLinuxReviews(jobs)
+  const tick=()=>{if (!shuttingDown())void jobs.tick().catch(()=>{setWorkflowNotice('Check Linux review storage in Tasks.');broadcastState()})}
   setInterval(tick,60_000).unref()
   tick()
   return jobs
@@ -2550,11 +2584,11 @@ export async function startPrLoopFromChat(tab:DesktopSessionTab,sessionId:string
       return {ok:true,message:`PR #${number} does not exist in ${repository} yet. The desktop checks every thirty seconds for the next hour and starts its review as soon as it opens. ${ruleReviewsNewPulls(repository)?'An Automation rule reviews other new pull requests there.':'After the review starts, Desktop also reviews new pull requests of yours in this project. Say "stop reviewing new PRs" to turn off discovery.'}`}
     }
     void startPrReview(url,profile?.id).then(async({profileId})=>{
-      workflowNotice=`Review loop started for PR #${number}.`
+      setWorkflowNotice(`Review loop started for PR #${number}.`)
       // Like /review-pr's Stage C: once a review started, the next new PRs of the project it used are reviewed too.
-      try{await (await openReviewQueue()).enable(profileId,repository!)}catch(error){workflowNotice+=error instanceof QueueBlocked?` ${error.message}`:' New pull requests could not be watched: GitHub did not list them.'}
+      try{await (await openReviewQueue()).enable(profileId,repository!)}catch(error){setWorkflowNotice(workflowNotice + (error instanceof QueueBlocked?` ${error.message}`:' New pull requests could not be watched: GitHub did not list them.'))}
       broadcastState()
-    },(error:unknown)=>{workflowNotice=`The review of PR #${number} did not start: ${error instanceof Error?error.message:'unknown error'}`;broadcastState()})
+    },(error:unknown)=>{setWorkflowNotice(`The review of PR #${number} did not start: ${error instanceof Error?error.message:'unknown error'}`);broadcastState()})
     return {ok:true,message:`Starting a sandboxed review of ${url} in a new tab. It posts its review on the PR and reviews again when the author pushes or replies; you confirm any approval. ${ruleReviewsNewPulls(repository)?'An Automation rule reviews other new pull requests there.':'Once it starts, new pull requests in that project are reviewed the same way as they open (say "stop reviewing new PRs" to turn that off).'} If it cannot start, the Tasks section says why.`}
   }
   try{
@@ -2582,7 +2616,7 @@ export async function openReviewQueue():Promise<PrReviewQueue>{
   return reviewQueue
 }
 export function followupDefaultViews():import('./workflow-followups.js').FollowupDefault[]{
-  try{return followups?.defaults()??[]}catch{followupError='Project follow-up defaults are unavailable; automatic work is disabled.';followups?.stop();return []}
+  try{return followups?.defaults()??[]}catch{setFollowupError('Project follow-up defaults are unavailable; automatic work is disabled.');followups?.stop();return []}
 }
 async function ensurePrLoopPosts():Promise<PrLoopPosts>{
   if(prPosts)return prPosts
@@ -2662,7 +2696,7 @@ export async function openFollowups():Promise<WorkflowFollowups> {
         return result.result==='sent'?'sent':'busy'
       },interrupt:interruptAutomatic,changed:()=>{broadcastState();void reportEndedReviews().catch(()=>{})},
     })
-    followups=controller;followupError=null;controller.start()
+    setFollowups(controller);setFollowupError(null);controller.start()
     // A project that had new-PR reviews on keeps them after a restart.
     void openReviewQueue().catch(()=>{})
     return controller
@@ -2671,7 +2705,7 @@ export async function openFollowups():Promise<WorkflowFollowups> {
 }
 export function workflows(): WorkflowStore | null {
   if (typeof app.isReady !== 'function' || !app.isReady() || workflowError) return null
-  try { return workflowStore ??= new WorkflowStore(join(app.getPath('userData'), 'workflows.sqlite')) }
+  try { return (workflowStore ?? setWorkflowStore(new WorkflowStore(join(app.getPath('userData'), 'workflows.sqlite')))) }
   catch { taskStoreUnavailable(); return null }
 }
 
@@ -2680,7 +2714,7 @@ export function deliveryViews(): import('./workflow-deliveries.js').WorkflowDeli
     return deliveryJournal?.list().map(row=>row.batch && row.state==='uncertain' && !followups?.canRetryBatch(row.scope,row.sessionId)
       ? {...row,retryUnavailable:true as const} : row) ?? []
   }
-  catch { deliveryError = 'Handoff history is unavailable; automatic delivery is disabled.'; return [] }
+  catch { setDeliveryError('Handoff history is unavailable; automatic delivery is disabled.'); return [] }
 }
 
 export const workflowResources: WorkflowResources=new WorkflowResources(async path=>{
@@ -2737,9 +2771,9 @@ function discardFailedSessionTab(id: string, before: ReturnType<typeof selection
   switchRecipients.delete(id)
   destroySessionWindow(id)
   const wasActive = tabsState.activeTabId === id
-  tabsState = closeTab(tabsState, id)
+  setTabsState(closeTab(tabsState, id))
   if (wasActive && (before.activeTabId === null || tabsState.tabs.some(tab => tab.id === before.activeTabId))) {
-    tabsState = { ...tabsState, activeTabId: before.activeTabId }
+    setTabsState({ ...tabsState, activeTabId: before.activeTabId })
   }
   if (lastFocusedWorkspaceTab.get(before.profileId) === id) {
     const previous = [before.remembered, before.saved && restoredSelections.get(before.saved)]
@@ -2753,6 +2787,7 @@ function discardFailedSessionTab(id: string, before: ReturnType<typeof selection
 }
 
 let modeTransition = Promise.resolve()
+function setModeTransition(value: typeof modeTransition): typeof modeTransition { return modeTransition = value }
 export function changeDocumentMode(enabled: boolean): Promise<void> {
   const apply = async (): Promise<void> => {
     if (multipleDocuments === enabled || shuttingDown()) return
@@ -2768,7 +2803,7 @@ export function changeDocumentMode(enabled: boolean): Promise<void> {
       projectToolService?.resetDocument()
       focusedPeekTabId = null
       windowPeeks.clear()
-      multipleDocuments = enabled
+      setMultipleDocuments(enabled)
       if (enabled) {
         for (const tab of tabsState.tabs) {
           if (tab.status !== 'dormant' || tab.id === tabsState.activeTabId) openDocument(tab.id, false)
@@ -2783,7 +2818,7 @@ export function changeDocumentMode(enabled: boolean): Promise<void> {
       recomputeGitPause()
     } finally { switchingDocuments = false }
   }
-  modeTransition = modeTransition.then(apply, apply)
+  setModeTransition(modeTransition.then(apply, apply))
   return modeTransition
 }
 
@@ -2809,7 +2844,7 @@ export async function persistConfig(change?: () => void, onFailure?: () => void,
         // Every writer passes this gate until a verified upgrade actually reaches disk.
         try {
           await writeDesktopConfig(configPath(), nextConfig, workspaceUpgradeSource)
-          workspaceUpgradeSource = undefined
+          setWorkspaceUpgradeSource(undefined)
           settingsWarning = undefined
         } catch (error) {
           if (error instanceof WorkspaceSourceChangedError) {
@@ -2923,25 +2958,25 @@ function hideWindowToTray(window: BrowserWindow): boolean {
 
 function finishClosePrompt(window: BrowserWindow, owner: AbortController | null): void {
   if (closePromptWindow !== window || closePromptAbort !== owner) return
-  closePromptWindow = null
-  closePromptAbort = null
+  setClosePromptWindow(null)
+  setClosePromptAbort(null)
   const shouldResumeQuit = quitAfterClosePrompt && explicitQuitRequested
-  quitAfterClosePrompt = false
+  setQuitAfterClosePrompt(false)
   if (shouldResumeQuit) setImmediate(() => app.quit())
 }
 
 function dismissClosePromptForUpdate(): void {
   closePromptAbort?.abort()
-  closePromptAbort = null
-  closePromptWindow = null
-  quitAfterClosePrompt = false
+  setClosePromptAbort(null)
+  setClosePromptWindow(null)
+  setQuitAfterClosePrompt(false)
 }
 
 async function promptForWindowClose(window: BrowserWindow): Promise<void> {
   if (closePromptWindow || window.isDestroyed()) return
-  closePromptWindow = window
+  setClosePromptWindow(window)
   const abort = new AbortController()
-  closePromptAbort = abort
+  setClosePromptAbort(abort)
   try {
     const canMinimizeToTray = tray !== null && !tray.isDestroyed()
     const buttons = canMinimizeToTray
@@ -3022,7 +3057,7 @@ export function updateTrayVisibility(): void {
 }
 
 export async function requestExplicitQuit(): Promise<void> {
-  explicitQuitRequested = true
+  setExplicitQuitRequested(true)
   app.quit()
 }
 
@@ -3130,7 +3165,7 @@ export async function applySessionCwd(id: string, session: PtySession, cwd: stri
   if (managedTabs.get(id)?.session !== session || sessionCwdGenerations.get(id) !== generation) return
   if (gitDir) sessionWorktreeGitDirs.set(id, gitDir)
   else sessionWorktreeGitDirs.delete(id)
-  tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => candidate.id === id ? { ...candidate, sessionCwd: cwd, worktree } : candidate) }
+  setTabsState({ ...tabsState, tabs: tabsState.tabs.map((candidate) => candidate.id === id ? { ...candidate, sessionCwd: cwd, worktree } : candidate) })
   meetingHub.setPartyFolder(id, cwd ?? coWorkTabFolder(id))
   linkTaskContext(id)
   syncTabState()
@@ -3172,7 +3207,7 @@ async function fanOutWslSessions(event: IpcMainInvokeEvent, profile: WorkspacePr
   const group = randomUUID()
   const release = holdStartingWorkspace(profile.id)
   activeWslFanOut = run
-  pendingSessionCreations++
+  setPendingSessionCreations(pendingSessionCreations + 1)
   const check = () => {
     if (run.stopped) throw new Error('Stopped at your request.')
     assertMainWindowSender(event)
@@ -3200,8 +3235,8 @@ async function fanOutWslSessions(event: IpcMainInvokeEvent, profile: WorkspacePr
           onCreated(id, session) {
             created = { id, session }
             wslFanOutPastes.set(session, run.runId)
-            tabsState = { ...tabsState, tabs: tabsState.tabs.map(tab => tab.id === id
-              ? { ...tab, fanOutLabel: label, fanOutGroupId: group } : tab) }
+            setTabsState({ ...tabsState, tabs: tabsState.tabs.map(tab => tab.id === id
+              ? { ...tab, fanOutLabel: label, fanOutGroupId: group } : tab) })
           },
         })
         // Registration precedes PTY startup and can be rolled back. Never target a replacement process.
@@ -3214,7 +3249,7 @@ async function fanOutWslSessions(event: IpcMainInvokeEvent, profile: WorkspacePr
     })
   } finally {
     activeWslFanOut = null
-    pendingSessionCreations--
+    setPendingSessionCreations(pendingSessionCreations - 1)
     release()
   }
 }
@@ -3245,7 +3280,7 @@ async function fanOutSessions(event: IpcMainInvokeEvent, profile: WorkspaceProfi
       tabIds.push(created.id)
       const session = managedTabs.get(created.id)?.session
       if (session && multipleDocuments) pendingFanOutPastes.add(session)
-      tabsState = { ...tabsState, tabs: tabsState.tabs.map((tab) => tab.id === created.id ? { ...tab, fanOutLabel: label,fanOutGroupId:comparisonGroup } : tab) }
+      setTabsState({ ...tabsState, tabs: tabsState.tabs.map((tab) => tab.id === created.id ? { ...tab, fanOutLabel: label,fanOutGroupId:comparisonGroup } : tab) })
       syncTabState()
       broadcastState()
       const deadline = Date.now() + FAN_OUT_WAIT_MS
@@ -3277,7 +3312,7 @@ async function refreshWorktreeBranches(): Promise<void> {
     const branch = await readWorktreeBranch(gitDir)
     const current = tabsState.tabs.find((candidate) => candidate.id === id)
     if (!current?.worktree || current.worktree.branch === branch || sessionWorktreeGitDirs.get(id) !== gitDir) continue
-    tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => candidate.id === id && candidate.worktree ? { ...candidate, worktree: { ...candidate.worktree, branch } } : candidate) }
+    setTabsState({ ...tabsState, tabs: tabsState.tabs.map((candidate) => candidate.id === id && candidate.worktree ? { ...candidate, worktree: { ...candidate.worktree, branch } } : candidate) })
     changed = true
   }
   if (changed) { syncTabState(); broadcastState() }
@@ -3307,12 +3342,12 @@ async function refreshWslWorktreeBranches(): Promise<void> {
       if (!client) continue
       const found = await confirmWslWorktree(profile, root, undefined, client).catch(() => null)
       if (!found) continue
-      tabsState = { ...tabsState, tabs: tabsState.tabs.map(candidate => {
+      setTabsState({ ...tabsState, tabs: tabsState.tabs.map(candidate => {
         const shown = candidate.wslWorktree
         if (candidate.workspaceProfileId !== profileId || shown?.path !== root || (shown.branch === found.branch && shown.name === found.name)) return candidate
         changed = true
         return { ...candidate, wslWorktree: found }
-      }) }
+      }) })
     }
     if (changed) { syncTabState(); broadcastState(); persistProfileTabs() }
   } finally { readingWslBranches = false }
@@ -3405,9 +3440,9 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
     noteDelivery('activity')
     noteReviewActivity(id, session)
     // The detail event follows this broadcast. Drop the prior turn's tools immediately.
-    tabsState = { ...tabsState, tabs: tabsState.tabs.map(tab => tab.id === id
+    setTabsState({ ...tabsState, tabs: tabsState.tabs.map(tab => tab.id === id
       ? { ...tab, activity: session.activity, activityDetail: session.activity === 'working' ? tab.activityDetail ?? null : null }
-      : tab) }
+      : tab) })
     gitResolvers.observe(sessionStateOf)
     syncTabState()
     broadcastState()
@@ -3441,7 +3476,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
   })
   session.on('activity-detail', () => {
     if (managedTabs.get(id)?.session !== session) return
-    tabsState = { ...tabsState, tabs: tabsState.tabs.map((tab) => tab.id === id ? { ...tab, activityDetail: session.activityDetail } : tab) }
+    setTabsState({ ...tabsState, tabs: tabsState.tabs.map((tab) => tab.id === id ? { ...tab, activityDetail: session.activityDetail } : tab) })
     // Tool starts and completions are frequent; ride the debounced broadcast and skip the Git refresh.
     scheduleActivityBroadcast()
   })
@@ -3455,9 +3490,9 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
     if (status === 'running' || status === 'approval-needed') startedSessions.add(session)
     const pidBeforeStatus = managedTabs.get(id)?.session === session ? session.processId : null
     if (status === 'approval-needed') promptDrafts.get(id)?.suppressContext()
-    tabsState = setTabStatus(tabsState, id, status)
+    setTabsState(setTabStatus(tabsState, id, status))
     noteDelivery('status')
-    tabsState = setTabProcessId(tabsState, id, session.processId)
+    setTabsState(setTabProcessId(tabsState, id, session.processId))
     const tempSeat = managedTabs.get(id)?.session === session ? tempReviewers.seatByTabId(id) : null
     // A launch whoever is taking the seat over has cancelled: what its tab does now is no verdict on the seat.
     if (tempSeat && tempSeat.group.stage !== 'ended' && !tempSeatLaunchCancelled(tempSeat.seat)) {
@@ -3487,7 +3522,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
     const sequence = (sessionOutputSequences.get(id) ?? 0) + 1
     sessionOutputSequences.set(id, sequence)
     // A Linux CLI may flush terminal output while being stopped or unloaded.
-    if (!wiredTab?.wslDistro || session.acceptsInput) tabsState = touchTab(tabsState, id)
+    if (!wiredTab?.wslDistro || session.acceptsInput) setTabsState(touchTab(tabsState, id))
     scheduleActivityBroadcast()
     // The PTY emits the redraw before parsing its session banner, which may span several chunks.
     const draft = otherInput?.draft ?? promptDrafts.get(id)
@@ -3525,7 +3560,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
       cancelGeneratedRename(id, true)
       if (wiredTab?.wslDistro) {
         copilotNames.delete(id)
-        tabsState = confirmTabRename(tabsState, id)
+        setTabsState(confirmTabRename(tabsState, id))
       }
       renamesSent.delete(id)
       wslLocalConversations.delete(session)
@@ -3543,7 +3578,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
       onMeetingCopilotSeatSwitched(id)
       nativeHosts.end(id)
     }
-    tabsState = setTabSessionId(tabsState, id, sessionId)
+    setTabsState(setTabSessionId(tabsState, id, sessionId))
     noteDelivery(previous && previous !== sessionId ? 'reset' : 'binding')
     const tab = tabsState.tabs.find((candidate) => candidate.id === id)
     if ((tab?.cli === 'codex' || tab?.cli === 'antigravity') && discoveredCloseSummarySessions.has(session)
@@ -3574,7 +3609,7 @@ function wireSessionEvents(id: string, session: PtySession, awaitingResumeId = f
     }
     usageService?.noteSourceChanged()
     if (managedTabs.get(id)?.session === session && session.lastSessionId) {
-      tabsState = setTabSessionId(tabsState, id, session.lastSessionId)
+      setTabsState(setTabSessionId(tabsState, id, session.lastSessionId))
       const tab = tabsState.tabs.find((candidate) => candidate.id === id)
       if (!tab?.wslDistro && !tab?.remote && !tab?.cli) usageService?.associate(session.lastSessionId, tab?.sideChat === true)
     }
@@ -3595,7 +3630,7 @@ function applySessionPermissionMode(id: string, session: PtySession, mode: Sessi
   if (managedTabs.get(id)?.session !== session) return
   const tab = tabsState.tabs.find((candidate) => candidate.id === id)
   if (!tab || tab.remote || tab.sessionPermissionMode === mode) return
-  tabsState = setTabPermissionMode(tabsState, id, mode)
+  setTabsState(setTabPermissionMode(tabsState, id, mode))
   syncTabState()
   persistProfileTabs()
   broadcastState()
@@ -3707,7 +3742,7 @@ export async function startWslTab(profile: WorkspaceProfile, request: WslSession
   // Preparing took a while: the main tab may be gone, changed or already paired by now.
   side?.check()
   const { session, config } = prepared
-  const id = `tab-${nextTabSequence++}`
+  const id = `tab-${takeNextTabSequence()}`
   const cli = request.cli
   const previousProfileId = desktopConfig.activeProfileId
   if (!remoteId) assertSavedTabCapacity(profile.id)
@@ -3725,7 +3760,7 @@ export async function startWslTab(profile: WorkspaceProfile, request: WslSession
     ...(side ? { sideChat: true as const, sideParentTabId: side.parentTabId, ...(side.forkFrom !== undefined ? { sideForkSourceId: side.forkFrom } : {}) } : {}),
   }, desktopConfig.maxSessionTabs)
   // A rule starts in the background: the person stays in the project and tab they are using.
-  tabsState = rule ? { ...withTab, activeTabId: tabsState.activeTabId } : withTab
+  setTabsState(rule ? { ...withTab, activeTabId: tabsState.activeTabId } : withTab)
   managedTabs.set(id, { session })
   if (files) sessionAttachments.set(session, files.attachments)
   onCreated?.(id, session)
@@ -3851,7 +3886,7 @@ export async function startSessionTab(
       sideOptions.checkSwitch ? restoreLastSessionId : null)
   }
 
-  const id = `tab-${nextTabSequence++}`
+  const id = `tab-${takeNextTabSequence()}`
   let resumeMode = resumeModeOverride ?? profile.defaultResumeMode
   let resumeSessionId = restoreLastSessionId
   let reusedSessionId: string | null = null
@@ -3991,7 +4026,7 @@ export async function startSessionTab(
   registerNewProfileTab(profile.id)
   if (session.lastSessionId && !connectSessionId) usageService?.associate(session.lastSessionId, sideOptions.sideChat === true)
   const previousProfileId = desktopConfig.activeProfileId
-  tabsState = sideOptions.scheduledSpawn ? { ...nextTabs, activeTabId: tabsState.activeTabId } : nextTabs
+  setTabsState(sideOptions.scheduledSpawn ? { ...nextTabs, activeTabId: tabsState.activeTabId } : nextTabs)
   if (!sideOptions.scheduledSpawn) desktopConfig.activeProfileId = profile.id
   syncWorkspaceState()
   syncTabState()
@@ -4150,11 +4185,11 @@ export function otherCliHelp(resolution: AgentCliResolution): Promise<string | n
 function setOtherCliBlocked(tabId: string, fields: IncompatibleField[] | null): void {
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
   if (!tab || (!fields && !tab.otherCliBlocked)) return
-  tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+  setTabsState({ ...tabsState, tabs: tabsState.tabs.map((candidate) => {
     if (candidate.id !== tabId) return candidate
     const { otherCliBlocked: _previous, ...rest } = candidate
     return fields && fields.length > 0 ? { ...rest, otherCliBlocked: fields } : rest
-  }) }
+  }) })
   syncTabState()
   broadcastState()
 }
@@ -4169,11 +4204,11 @@ export const sessionFolderChecks: ReplacementChecks = {
 function setFolderMissing(tabId: string, problem: SessionFolderMissing | null): void {
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
   if (!tab || (!problem && !tab.folderMissing)) return
-  tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+  setTabsState({ ...tabsState, tabs: tabsState.tabs.map((candidate) => {
     if (candidate.id !== tabId) return candidate
     const { folderMissing: _previous, ...rest } = candidate
     return problem ? { ...rest, folderMissing: problem } : rest
-  }) }
+  }) })
   syncTabState()
   broadcastState()
 }
@@ -4207,8 +4242,8 @@ export async function startOtherCliTab(
     assertSavedTabCapacity(profile.id)
     if (side) assertSideChatParent(side.parentTabId)
   }
-  const id = `tab-${nextTabSequence++}`
-  pendingSessionCreations++
+  const id = `tab-${takeNextTabSequence()}`
+  setPendingSessionCreations(pendingSessionCreations + 1)
   let resolution: AgentCliResolution
   let configArgs: string[]
   let inlineCodex: boolean
@@ -4289,7 +4324,7 @@ export async function startOtherCliTab(
     }
     if (error instanceof OtherCliSettingsError) throw new Error(`${error.message} Change this workspace's ${label} settings in Settings, then try again.`)
     throw launchFailure(error)
-  } finally { pendingSessionCreations-- }
+  } finally { setPendingSessionCreations(pendingSessionCreations - 1) }
   // Recheck synchronously after ALL awaits: another creation or a shutdown may have completed during setup.
   try {
     checkLaunch()
@@ -4314,7 +4349,7 @@ export async function startOtherCliTab(
       : createOtherCliSession(cli, resolution, cwd, continuation ?? (cli === 'claude' ? randomUUID() : null), !!continuation, configArgs, {
         inlineCodex, scheduledSpawn: options.scheduledSpawn, extraEnv: quotaSpawn?.envAdditions, toolEnv: sessionTools?.env,
       })
-    tabsState = createTab(tabsState, {
+    setTabsState(createTab(tabsState, {
       id,
       title: titleOverride?.trim().slice(0, 120) || label,
       cli,
@@ -4338,7 +4373,7 @@ export async function startOtherCliTab(
         sideParentTabId: side.parentTabId,
         ...(side.forkFrom !== undefined ? { sideForkSourceId: side.forkFrom } : {}),
       } : {}),
-    }, desktopConfig.maxSessionTabs)
+    }, desktopConfig.maxSessionTabs))
     if (options.scheduledSpawn) tabsState.activeTabId = before.activeTabId
   } catch (error) {
     await sessionTools?.bridge.dispose()
@@ -4461,7 +4496,7 @@ export function selectSessionInMain(tabId: string, raise = true): DesktopState {
         ?? null
     }
     if (realTargetId && realTargetId !== tabsState.activeTabId) {
-      tabsState = activateTab(tabsState, realTargetId)
+      setTabsState(activateTab(tabsState, realTargetId))
       syncTabState()
       if (tabsState.activeTabId !== previous) persistProfileTabs()
       followActiveTabWorkspace()
@@ -4482,8 +4517,8 @@ export function selectSessionInMain(tabId: string, raise = true): DesktopState {
     return snapshot()
   }
   const previous = tabsState.activeTabId
-  focusedPeekTabId = null
-  tabsState = activateTab(tabsState, tabId)
+  setFocusedPeekTabId(null)
+  setTabsState(activateTab(tabsState, tabId))
   syncTabState()
   // The saved tabs mark the one on screen, which a restart shows again.
   if (tabsState.activeTabId !== previous) persistProfileTabs()
@@ -4500,17 +4535,17 @@ export function selectSessionInMain(tabId: string, raise = true): DesktopState {
 
 export function cancelGeneratedRename(tabId: string, followCopilot = false): void {
   if (!generatedRenames.delete(tabId)) return
-  tabsState = confirmTabRename(tabsState, tabId, followCopilot)
+  setTabsState(confirmTabRename(tabsState, tabId, followCopilot))
 }
 
 export function renameSessionTab(tabId: string, title: string, generated?: GeneratedRename): DesktopState {
   titleRequests.get(tabId)?.abort()
   cancelGeneratedRename(tabId)
-  tabsState = renameTab(tabsState, tabId, title)
+  setTabsState(renameTab(tabsState, tabId, title))
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
   const sync = tab && !tab.cli && !tab.remote
   if (sync && generated) generatedRenames.set(tabId, generated)
-  if (!sync) tabsState = confirmTabRename(tabsState, tabId)
+  if (!sync) setTabsState(confirmTabRename(tabsState, tabId))
   syncTabState()
   persistProfileTabs()
   broadcastState()
@@ -4539,7 +4574,7 @@ export function cancelHeldInput(tabId: string,conversationChanged=false): void {
     const text = heldKeysText(held)
     if (text) keepUnsentInput(tabId, text)
   } else if(conversationChanged&&held?.length){
-    workflowNotice='Input held during a conversation switch was not sent. Inspect the prompt before continuing.'
+    setWorkflowNotice('Input held during a conversation switch was not sent. Inspect the prompt before continuing.')
     broadcastState()
   }
 }
@@ -4568,7 +4603,7 @@ function trackSessionName(tabId: string, env: NodeJS.ProcessEnv | null, picker: 
       // A later typed command supersedes either source. Preserve a manually
       // chosen sidebar label, while a generated label follows Copilot again.
       if (generated) cancelGeneratedRename(tabId, true)
-      else tabsState = confirmTabRename(tabsState, tabId)
+      else setTabsState(confirmTabRename(tabsState, tabId))
       syncTabState()
       persistProfileTabs()
       broadcastState()
@@ -4597,18 +4632,20 @@ let meetingPumpTimer: NodeJS.Timeout | null = null
 
 
 export let projectSchedules: ProjectSchedules | undefined
+function setProjectSchedules(value: typeof projectSchedules): typeof projectSchedules { return projectSchedules = value }
 export let projectScheduleError: string | undefined
+function setProjectScheduleError(value: typeof projectScheduleError): typeof projectScheduleError { return projectScheduleError = value }
 let projectScheduleTimer: NodeJS.Timeout | undefined
 
 function stopProjectSchedules(): void {
   clearInterval(projectScheduleTimer)
   projectSchedules?.close()
-  projectSchedules = undefined
+  setProjectSchedules(undefined)
 }
 
 export function failProjectSchedules(): void {
   stopProjectSchedules()
-  projectScheduleError = 'Project schedules stopped. Check Desktop storage and restart.'
+  setProjectScheduleError('Project schedules stopped. Check Desktop storage and restart.')
   broadcastState()
 }
 
@@ -4625,13 +4662,15 @@ ipcMain.handle('desktop:project-schedule-action', (event, id: string, action: Sc
 })
 
 let scheduleStore: WorkflowSchedules | null = null
+function setScheduleStore(value: typeof scheduleStore): typeof scheduleStore { return scheduleStore = value }
 export let scheduleError: string | null = null
+function setScheduleError(value: typeof scheduleError): typeof scheduleError { return scheduleError = value }
 let desktopSendTimer: NodeJS.Timeout | null = null
 
 export function workflowSchedules(): WorkflowSchedules | null {
   if (typeof app.isReady !== 'function' || !app.isReady() || scheduleError) return null
-  try { return scheduleStore ??= new WorkflowSchedules(join(app.getPath('userData'), 'workflow-schedules.sqlite')) }
-  catch { scheduleError = 'Scheduled prompts are unavailable: their history could not be opened.'; return null }
+  try { return (scheduleStore ?? setScheduleStore(new WorkflowSchedules(join(app.getPath('userData'), 'workflow-schedules.sqlite')))) }
+  catch { setScheduleError('Scheduled prompts are unavailable: their history could not be opened.'); return null }
 }
 
 
@@ -4659,7 +4698,7 @@ export async function startDesktopSend(request: DesktopSendRequest): Promise<'se
     let delivery: import('./workflow-deliveries.js').WorkflowDelivery
     try { delivery = journal.enqueue({ sessionId, source: request.kind, revision: request.revision, scope: request.scope, text: request.text }) }
     catch (error) {
-      if (!(error instanceof WorkflowDeliveryRejected)) deliveryError = 'Handoff history could not be saved; automatic delivery is disabled.'
+      if (!(error instanceof WorkflowDeliveryRejected)) setDeliveryError('Handoff history could not be saved; automatic delivery is disabled.')
       return 'refused'
     }
     const nonceLine = promptFirstLine(delivery.text)
@@ -4758,7 +4797,7 @@ function desktopSendTick(): void {
       }
       for (const occurrence of store.unsettled()) if (occurrence.state === 'minted' && occurrence.hold === null && occurrence.dueAt <= now) void sendOccurrence(store, occurrence).catch(reportDesktopSendFailure)
     } catch (error) {
-      if (!pauseForScheduleLock(error)) { scheduleError = 'Scheduled prompts stopped after a storage failure. Restart Desktop to recover.'; changed = true }
+      if (!pauseForScheduleLock(error)) { setScheduleError('Scheduled prompts stopped after a storage failure. Restart Desktop to recover.'); changed = true }
     }
   }
   for (const tab of tabsState.tabs) {
@@ -4807,7 +4846,7 @@ export function reconcileDesktopSends(): void {
       const ref = parseScheduleScope(scope)
       if (ref && !store.occurrence(ref.occurrenceId)) journal.retireScope(scope)
     }
-  } catch { scheduleError = 'Scheduled prompts could not be reconciled. Restart Desktop to recover.' }
+  } catch { setScheduleError('Scheduled prompts could not be reconciled. Restart Desktop to recover.') }
 }
 
 /** Once saved tabs and meetings are restored: from now on a due prompt finds its session if it is there. */
@@ -4821,7 +4860,7 @@ export function scheduleViewsNow(): ScheduleView[] {
   const store = workflowSchedules()
   if (!store) return []
   try { return scheduleViews(store.list(), store.unsettled()) }
-  catch { scheduleError = 'Scheduled prompts are unavailable: their history could not be read.'; return [] }
+  catch { setScheduleError('Scheduled prompts are unavailable: their history could not be read.'); return [] }
 }
 
 
@@ -4974,9 +5013,11 @@ export const meetingHub: MeetingHub = new MeetingHub(meetingRoot, {
 
 /** Guests are answered once saved meetings are restored; before that a guest's meeting may only look closed. */
 export let guestsReady = false
+function setGuestsReady(value: typeof guestsReady): typeof guestsReady { return guestsReady = value }
 let guestsReadyAt = 0
 let guestSeatsWrite: Promise<void> = Promise.resolve()
 export let guestEndpointWrite: Promise<void> = Promise.resolve()
+function setGuestEndpointWrite(value: typeof guestEndpointWrite): typeof guestEndpointWrite { return guestEndpointWrite = value }
 export const guestMailbox: GuestMailbox = new GuestMailbox(realMeetingTimers, () => {
   const text = guestMailbox.serialize()
   guestSeatsWrite = guestSeatsWrite.then(() => writeFileAtomic(join(guestRoot(), GUEST_SEATS_FILE), text))
@@ -5096,11 +5137,11 @@ export const nativeHosts: NativeLocalHosts = new NativeLocalHosts(guestMailbox, 
 /** The helper and the endpoint file, written each time the endpoint starts: its port changes with every app start. */
 function writeGuestEndpoint(port: number): void {
   const windows = process.platform === 'win32'
-  guestEndpointWrite = guestEndpointWrite.then(async () => {
+  setGuestEndpointWrite(guestEndpointWrite.then(async () => {
     await mkdir(guestRoot(), { recursive: true })
     await writeFileAtomic(join(guestRoot(), windows ? 'meeting-guest.ps1' : 'meeting-guest.sh'), windows ? GUEST_HELPER : GUEST_HELPER_SH)
     await writeFileAtomic(join(guestRoot(), GUEST_ENDPOINT_FILE), JSON.stringify({ pid: process.pid, port }))
-  }).catch((error) => writeAppLog(`Could not write the meeting guest endpoint: ${String(error)}`).catch(() => {}))
+  }).catch((error) => writeAppLog(`Could not write the meeting guest endpoint: ${String(error)}`).catch(() => {})))
 }
 
 export const tempReviewers: TempReviewerRegistry = new TempReviewerRegistry()
@@ -5133,7 +5174,7 @@ export async function cleanupTempReviewerAreaOnly(seat: TempReviewerSeat): Promi
       ? `The ${seat.label} review worktree for ${group?.prLabel ?? 'this PR'} has local changes and was kept at ${area.checkout}.`
       : `The ${seat.label} review worktree for ${group?.prLabel ?? 'this PR'} could not be removed (${removal.detail ?? removal.reason}) and was kept at ${area.checkout}.`
     if (group) group.notice = group.notice ? `${group.notice} ${msg}` : msg
-    workflowNotice = msg
+    setWorkflowNotice(msg)
   }
 }
 
@@ -5261,12 +5302,12 @@ export async function launchTempReviewerSeatNow(
     if (seat.cli === 'copilot') {
       const reviewerPreset: PermissionPreset = resolveCopilotReviewerPreset(seat.permissionPreset, allowAll, profile.name)
       const launchProfile: WorkspaceProfile = { ...profile, permissionPreset: reviewerPreset, launch: seat.launch }
-      const id = `tab-${nextTabSequence++}`
+      const id = `tab-${takeNextTabSequence()}`
       allocatedTabId = id
       const canResumeCopilot = seat.lastSessionId && await copilotSessionStored(seat.lastSessionId)
       const copilotResumeMode: ResumeMode = canResumeCopilot ? 'auto-resume' : 'new'
       const copilotResumeId = canResumeCopilot ? seat.lastSessionId : null
-      pendingSessionCreations++
+      setPendingSessionCreations(pendingSessionCreations + 1)
       let plan: SessionSpawnPlan
       try {
         plan = await buildSessionSpawnPlan(launchProfile, copilotResumeMode, copilotResumeId, [], null, title, area.checkout)
@@ -5285,7 +5326,7 @@ export async function launchTempReviewerSeatNow(
           ...(allowHttpOrigin ? { COPILOT_DESKTOP_ALLOW_HTTP_ORIGIN: allowHttpOrigin } : {}),
         }
       } finally {
-        pendingSessionCreations--
+        setPendingSessionCreations(pendingSessionCreations - 1)
       }
       if (isSeatCancelled()) throw new Error('Temporary review stopped while launching')
       assertWorkspaceListed(profile)
@@ -5320,7 +5361,7 @@ export async function launchTempReviewerSeatNow(
         seat.lastSessionId = deterministicSessionId
         usageService?.associate(deterministicSessionId, false)
       }
-      tabsState = createBackgroundTab(tabsState, {
+      setTabsState(createBackgroundTab(tabsState, {
         id,
         title,
         workspaceProfileId: profile.id,
@@ -5335,7 +5376,7 @@ export async function launchTempReviewerSeatNow(
         launchWorktree: false,
         autoTitle: false,
         tempReviewer: tempMeta,
-      })
+      }))
       seat.tabId = id
       seat.lifecycle = 'running'
       startTempSeatRoundTimer(group, seat, timeoutMs)
@@ -5419,7 +5460,7 @@ export async function launchTempReviewerSeatNow(
     })
     if (isSeatCancelled()) throw new Error('Temporary review stopped while launching')
     assertWorkspaceListed(profile)
-    const id = `tab-${nextTabSequence++}`
+    const id = `tab-${takeNextTabSequence()}`
     allocatedTabId = id
     const knownSessionId = cli === 'claude' ? (verifiedResumeId ?? seat.generation) : verifiedResumeId
     const session = new PtySession({
@@ -5439,7 +5480,7 @@ export async function launchTempReviewerSeatNow(
     if (knownSessionId) seat.lastSessionId = knownSessionId
     managedTabs.set(id, { session })
     registerNewProfileTab(profile.id)
-    tabsState = createBackgroundTab(tabsState, {
+    setTabsState(createBackgroundTab(tabsState, {
       id,
       title,
       cli,
@@ -5455,7 +5496,7 @@ export async function launchTempReviewerSeatNow(
       launchWorktree: false,
       autoTitle: false,
       tempReviewer: tempMeta,
-    })
+    }))
     seat.tabId = id
     seat.lifecycle = 'running'
     startTempSeatRoundTimer(group, seat, timeoutMs)
@@ -5490,7 +5531,7 @@ export async function launchTempReviewerSeatNow(
       forgetSessionName(allocatedTabId)
       meetingControl.forget(allocatedTabId)
       if (tabsState.tabs.some((t) => t.id === allocatedTabId)) {
-        tabsState = closeTab(tabsState, allocatedTabId)
+        setTabsState(closeTab(tabsState, allocatedTabId))
       }
       if (seat.generation === expectedGeneration) seat.tabId = null
       syncTabState()
@@ -5514,10 +5555,11 @@ export async function launchTempReviewerSeatNow(
 }
 
 let tempReviewerConsentChain: Promise<void> = Promise.resolve()
+function setTempReviewerConsentChain(value: typeof tempReviewerConsentChain): typeof tempReviewerConsentChain { return tempReviewerConsentChain = value }
 
 export function queueReviewerDecision<T>(ask: () => Promise<T>): Promise<T> {
   const answer = tempReviewerConsentChain.then(ask)
-  tempReviewerConsentChain = answer.then(() => {}, () => {})
+  setTempReviewerConsentChain(answer.then(() => {}, () => {}))
   return answer
 }
 
@@ -5621,7 +5663,7 @@ export async function launchMeetingReviewerSeatNow(
     })
     if (cancelled()) throw new Error('The meeting reviewer was stopped while starting')
     assertWorkspaceListed(profile)
-    const id = `tab-${nextTabSequence++}`
+    const id = `tab-${takeNextTabSequence()}`
     const session = new PtySession({
       file: resolution.command,
       args: [...resolution.prefixArgs, ...cliArgs],
@@ -5637,7 +5679,7 @@ export async function launchMeetingReviewerSeatNow(
       ...(cli === 'antigravity' ? { sessionIdDiscovery: new AntigravitySessionDiscovery({ root: antigravityDataRoot(env), cwd: area.checkout, claim: claimOtherCliSession }) } : {}),
     })
     // The tab first: when no hidden slot is free this throws, and nothing was registered for a tab that does not exist.
-    tabsState = createBackgroundTab(tabsState, {
+    setTabsState(createBackgroundTab(tabsState, {
       id,
       title: `Meeting ${group.meetingId} · ${label}`,
       cli,
@@ -5653,7 +5695,7 @@ export async function launchMeetingReviewerSeatNow(
       launchWorktree: false,
       autoTitle: false,
       tempReviewer: { groupId: group.id, seatId: seat.id, hostTabId: group.hostTabId, cli, repository: profile.name, prLabel: `Meeting ${group.meetingId}`, prNumber: null, prUrl: null, meetingId: group.meetingId },
-    })
+    }))
     managedTabs.set(id, { session })
     registerNewProfileTab(profile.id)
     seat.tabId = id
@@ -5703,9 +5745,9 @@ async function launchMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Extra
   const generation = seat.generation
   const preset: PermissionPreset = group.allowAll ? 'full-access' : seat.permissionPreset
   const launchProfile: WorkspaceProfile = { ...profile, permissionPreset: preset, launch: seat.launch }
-  const id = `tab-${nextTabSequence++}`
+  const id = `tab-${takeNextTabSequence()}`
   const title = `Meeting ${group.meetingId} · ${seat.label}`
-  pendingSessionCreations++
+  setPendingSessionCreations(pendingSessionCreations + 1)
   let plan: SessionSpawnPlan
   try {
     plan = await buildSessionSpawnPlan(launchProfile, 'new', null, [], null, title, area.checkout)
@@ -5716,7 +5758,7 @@ async function launchMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Extra
     meetingControl.forget(id)
     throw error
   } finally {
-    pendingSessionCreations--
+    setPendingSessionCreations(pendingSessionCreations - 1)
   }
   if (cancelled()) { meetingControl.forget(id); throw new Error('The meeting reviewer was stopped while starting') }
   assertWorkspaceListed(profile)
@@ -5740,7 +5782,7 @@ async function launchMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Extra
   })
   // The tab first: when no hidden slot is free this throws, and nothing was registered for a tab that does not exist.
   try {
-    tabsState = createBackgroundTab(tabsState, {
+    setTabsState(createBackgroundTab(tabsState, {
     id,
     title,
     workspaceProfileId: profile.id,
@@ -5755,7 +5797,7 @@ async function launchMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Extra
     launchWorktree: false,
     autoTitle: false,
     tempReviewer: { groupId: group.id, seatId: seat.id, hostTabId: group.hostTabId, cli: 'copilot', repository: profile.name, prLabel: `Meeting ${group.meetingId}`, prNumber: null, prUrl: null, meetingId: group.meetingId },
-    })
+    }))
   } catch (error) {
     meetingControl.forget(id)
     throw error
@@ -5900,7 +5942,7 @@ export async function askFollowUpConfirmation(tabId: string, meetingId: string, 
     })
     return response === 1
   })
-  tempReviewerConsentChain = answer.then(() => {}, () => {})
+  setTempReviewerConsentChain(answer.then(() => {}, () => {}))
   let cancel!: () => void
   const canceled = new Promise<boolean>((resolveCanceled) => { cancel = () => resolveCanceled(false) })
   signal.addEventListener('abort', cancel, { once: true })
@@ -5913,12 +5955,12 @@ export async function applySessionName(tabId: string): Promise<boolean> {
   if (!tab) return false
   const action = sessionNameAction(tab)
   if (action.kind === 'adopt') {
-    tabsState = adoptCopilotTitle(tabsState, tabId, action.title)
+    setTabsState(adoptCopilotTitle(tabsState, tabId, action.title))
     return true
   }
   if (action.kind === 'confirmed') {
     generatedRenames.delete(tabId)
-    tabsState = confirmTabRename(tabsState, tabId)
+    setTabsState(confirmTabRename(tabsState, tabId))
     return true
   }
   if (action.kind === 'rename') await sendSessionRename(tabId)
@@ -5977,7 +6019,7 @@ export async function unloadSessionTab(tabId: string, update?: {
         managed.session.removeAllListeners()
         managedTabs.delete(tabId)
         if (usesHostCliQuota(tab)) cliQuotaService?.noteRegularTabExited(tab.cli ?? 'copilot', tabId)
-        if (managed.session.lastSessionId) tabsState = setTabSessionId(tabsState, tabId, managed.session.lastSessionId)
+        if (managed.session.lastSessionId) setTabsState(setTabSessionId(tabsState, tabId, managed.session.lastSessionId))
       }
       forgetSessionName(tabId)
       // An unloaded session cannot answer: it leaves its meeting (closing it, for a host).
@@ -5986,10 +6028,10 @@ export async function unloadSessionTab(tabId: string, update?: {
       await projectToolService?.stopBridge(tabId)
       // Keep local folders and worktrees protected for Resume. An update only ends a remote connection.
       const status = tab.remote ? 'completed' : 'dormant'
-      tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => candidate.id === tabId
+      setTabsState({ ...tabsState, tabs: tabsState.tabs.map((candidate) => candidate.id === tabId
         ? { ...candidate, status, processId: null, activity: null, activityDetail: null,
             ...(update?.target.holdSideChat ? { withholdAutoStart: true as const } : {}) }
-        : candidate) }
+        : candidate) })
       if (multipleDocuments) destroySessionWindow(tabId)
       else sessionWindows.get(tabId)?.close()
       syncTabState()
@@ -6004,6 +6046,7 @@ export async function unloadSessionTab(tabId: string, update?: {
 
 
 let reopenQueue = Promise.resolve()
+function setReopenQueue(value: typeof reopenQueue): typeof reopenQueue { return reopenQueue = value }
 
 export async function queueSessionClose(tabId: string, options: SessionCloseOptions, early?: () => Promise<ToolRelease> | undefined): Promise<DesktopState> {
   const { automation } = options
@@ -6115,7 +6158,7 @@ export async function queueSessionClose(tabId: string, options: SessionCloseOpti
           }
         }
       }
-      tabsState = closeTab(tabsState, tabId)
+      setTabsState(closeTab(tabsState, tabId))
       const saved = options.failedCatalogResume
       if (closing && saved && saved !== true) {
         // Background restoration can drain siblings during spawn. Return only this tab, atomically with removal.
@@ -6124,7 +6167,7 @@ export async function queueSessionClose(tabId: string, options: SessionCloseOpti
           unrestoredProfileTabs.set(closing.workspaceProfileId, [...pending, saved])
         }
       }
-      if (focusedPeekTabId === tabId) focusedPeekTabId = null
+      if (focusedPeekTabId === tabId) setFocusedPeekTabId(null)
       if (closing?.tempReviewer) {
         const seat = tempReviewers.group(closing.tempReviewer.groupId)?.requiredSeats.get(closing.tempReviewer.seatId)
         if (seat && seat.tabId === tabId) {
@@ -6172,6 +6215,7 @@ export async function queueSessionClose(tabId: string, options: SessionCloseOpti
 
 /** Worktree cleanups run one at a time: two in one repository contend for its worktree records, and prompts would stack. */
 let worktreeCleanupQueue: Promise<void> = Promise.resolve()
+function setWorktreeCleanupQueue(value: typeof worktreeCleanupQueue): typeof worktreeCleanupQueue { return worktreeCleanupQueue = value }
 
 /**
  * After a session tab closes, remove the worktree the desktop made for it, as Settings → General says: without asking
@@ -6189,7 +6233,7 @@ function cleanUpSessionWorktree(tab: DesktopSessionTab): void {
   if (!folder) return
   if (desktopConfig.worktreeCleanup === 'keep') return
   const log = (message: string): void => { void writeAppLog(message).catch(() => {}) }
-  worktreeCleanupQueue = worktreeCleanupQueue.then(async () => {
+  setWorktreeCleanupQueue(worktreeCleanupQueue.then(async () => {
     if (shuttingDown() || await openTabUsesFolder(folder)) return
     if (tab.ownsLaunchWorktree) {
       // Dormant tabs may only have a saved path. Verify it still names a linked checkout of this project.
@@ -6231,7 +6275,7 @@ function cleanUpSessionWorktree(tab: DesktopSessionTab): void {
     // A rejected queue would skip every later cleanup, so a failing notification must not reject it.
     try { showNotification('Worktree cleanup failed', `${error instanceof Error ? error.message : ''}\n${folder}`.trim()) }
     catch (notifyError) { log(`Could not show a notification: ${String(notifyError)}`) }
-  })
+  }))
 }
 
 
@@ -6269,16 +6313,16 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
     if (shuttingDown()) throw new Error('The app is shutting down or updating.')
     const { session, config } = prepared
     managedTabs.set(tabId, { session })
-    tabsState = { ...tabsState, tabs: tabsState.tabs.map(candidate => {
+    setTabsState({ ...tabsState, tabs: tabsState.tabs.map(candidate => {
       if (candidate.id !== tabId) return candidate
       const { withholdAutoStart: _resumed, wslLaunchProblem: _issue, ...rest } = candidate
       // The name and branch Linux reports now, not the ones saved with the tab.
       return { ...rest, activity: null, activityDetail: null, sessionCwd: null, worktree: null, ...(worktree ? { wslWorktree: worktree } : {}) }
-    }) }
+    }) })
     if (worktree) wslTabWorktrees.set(tabId, { profileId: profile.id, root: worktree.path })
-    tabsState = setTabStatus(tabsState, tabId, 'starting')
-    tabsState = setTabLaunchConfig(tabsState, tabId, config)
-    tabsState = setTabSessionId(tabsState, tabId, session.lastSessionId)
+    setTabsState(setTabStatus(tabsState, tabId, 'starting'))
+    setTabsState(setTabLaunchConfig(tabsState, tabId, config))
+    setTabsState(setTabSessionId(tabsState, tabId, session.lastSessionId))
     syncTabState()
     broadcastState()
     refreshMenus()
@@ -6293,8 +6337,8 @@ async function restartWslTab(tab: DesktopSessionTab, profile: WorkspaceProfile, 
     prepared.session.removeAllListeners()
     managedTabs.delete(tabId)
     forgetSessionName(tabId)
-    tabsState = setTabStatus(tabsState, tabId, 'crashed')
-    tabsState = setTabProcessId(tabsState, tabId, null)
+    setTabsState(setTabStatus(tabsState, tabId, 'crashed'))
+    setTabsState(setTabProcessId(tabsState, tabId, null))
     syncTabState()
     broadcastState()
     throw error
@@ -6357,8 +6401,8 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
         const current = tabsState.tabs.find(t => t.id === tabId)
         if (current && (current.status === 'dormant' || current.status === 'crashed' || current.status === 'completed')) {
           const issue = error instanceof Error ? error.message.slice(0, 1024) : 'Check the WSL distribution and Linux CLI.'
-          tabsState = setTabStatus(tabsState, tabId, 'crashed')
-          tabsState = { ...tabsState, tabs: tabsState.tabs.map(t => t.id === tabId ? { ...t, wslLaunchProblem: issue } : t) }
+          setTabsState(setTabStatus(tabsState, tabId, 'crashed'))
+          setTabsState({ ...tabsState, tabs: tabsState.tabs.map(t => t.id === tabId ? { ...t, wslLaunchProblem: issue } : t) })
           syncTabState()
           broadcastState()
           refreshMenus()
@@ -6442,8 +6486,8 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
       const sessionId = managed?.session.lastSessionId ?? tab.lastSessionId ?? null
       const failStopped = (error: unknown): never => {
         managedTabs.delete(tabId)
-        tabsState = setTabStatus(tabsState, tabId, 'crashed')
-        tabsState = setTabProcessId(tabsState, tabId, null)
+        setTabsState(setTabStatus(tabsState, tabId, 'crashed'))
+        setTabsState(setTabProcessId(tabsState, tabId, null))
         cliQuotaService?.noteRegularTabExited(cli, tabId)
         syncTabState()
         broadcastState()
@@ -6527,8 +6571,8 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
           void quotaSpawn.cleanupFiles().catch(() => {})
         }
         managedTabs.delete(tabId)
-        tabsState = setTabStatus(tabsState, tabId, 'crashed')
-        tabsState = setTabProcessId(tabsState, tabId, null)
+        setTabsState(setTabStatus(tabsState, tabId, 'crashed'))
+        setTabsState(setTabProcessId(tabsState, tabId, null))
         cliQuotaService?.noteRegularTabExited(cli, tabId)
         syncTabState()
         broadcastState()
@@ -6543,19 +6587,19 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
         })
       }
       managedTabs.set(tabId, { session: replacement })
-      tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+      setTabsState({ ...tabsState, tabs: tabsState.tabs.map((candidate) => {
         if (candidate.id !== tabId) return candidate
         const { folderMissing: _found, withholdAutoStart: _resumed, ...rest } = candidate
         return { ...rest, activity: null, activityDetail: null, sessionCwd: null, worktree: null }
-      }) }
+      }) })
       sessionWorktreeGitDirs.delete(tabId)
-      tabsState = setTabStatus(tabsState, tabId, 'starting')
-      tabsState = setTabLaunchConfig(tabsState, tabId, {
+      setTabsState(setTabStatus(tabsState, tabId, 'starting'))
+      setTabsState(setTabLaunchConfig(tabsState, tabId, {
         cliVersion: resolution.version, sessionPermissionPreset: null, sessionPermissionMode: null,
         permissionWarning: sideCli ? otherCliSideChatWarning(sideCli) : null,
         canFork: sideCli ? false : otherCliCanFork(cli),
-      })
-      tabsState = setTabSessionId(tabsState, tabId, replacement.lastSessionId)
+      }))
+      setTabsState(setTabSessionId(tabsState, tabId, replacement.lastSessionId))
       cliQuotaService?.noteRegularTabOpened(
         cli,
         !sideCli && (cli === 'claude' || cli === 'antigravity') ? { tabId, bridged: quotaSpawn !== null, skipReason: quotaSkipReason } : undefined,
@@ -6572,8 +6616,8 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
         replacement.removeAllListeners()
         retireAndCleanupQuotaSpawn(tabId, true)
         managedTabs.delete(tabId)
-        tabsState = setTabStatus(tabsState, tabId, 'crashed')
-        tabsState = setTabProcessId(tabsState, tabId, null)
+        setTabsState(setTabStatus(tabsState, tabId, 'crashed'))
+        setTabsState(setTabProcessId(tabsState, tabId, null))
         cliQuotaService?.noteRegularTabExited(cli, tabId)
         syncTabState()
         broadcastState()
@@ -6689,8 +6733,8 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
     } catch (error) {
       // The old process is already gone: the tab must not look alive.
       managedTabs.delete(tabId)
-      tabsState = setTabStatus(tabsState, tabId, 'crashed')
-      tabsState = setTabProcessId(tabsState, tabId, null)
+      setTabsState(setTabStatus(tabsState, tabId, 'crashed'))
+      setTabsState(setTabProcessId(tabsState, tabId, null))
       syncTabState()
       broadcastState()
       throw error
@@ -6701,11 +6745,11 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
     }
     // Copilot already records the chosen folder for the session that resumes: the move is done.
     if (resumeSessionId && moveDecision === 'done') {
-      tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+      setTabsState({ ...tabsState, tabs: tabsState.tabs.map((candidate) => {
         if (candidate.id !== tabId || !candidate.moveOnResume) return candidate
         const { moveOnResume: _moved, ...rest } = candidate
         return rest
-      }) }
+      }) })
       tab = tabsState.tabs.find((candidate) => candidate.id === tabId) ?? tab
       syncTabState()
     }
@@ -6748,34 +6792,34 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
       // example capabilities changing during the awaits above) must not leave
       // the tab looking alive with no process behind it.
       managedTabs.delete(tabId)
-      tabsState = setTabStatus(tabsState, tabId, 'crashed')
-      tabsState = setTabProcessId(tabsState, tabId, null)
+      setTabsState(setTabStatus(tabsState, tabId, 'crashed'))
+      setTabsState(setTabProcessId(tabsState, tabId, null))
       syncTabState()
       broadcastState()
       throw error
     }
     managedTabs.set(tabId, { session })
     trackSessionName(tabId, { ...process.env, ...plan.env }, false)
-    tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+    setTabsState({ ...tabsState, tabs: tabsState.tabs.map((candidate) => {
       if (candidate.id !== tabId) return candidate
       const { folderMissing: _found, ...rest } = candidate
       return { ...rest, activity: null, activityDetail: null, sessionCwd: null, worktree: null }
-    }) }
+    }) })
     sessionCwdGenerations.set(tabId, (sessionCwdGenerations.get(tabId) ?? 0) + 1)
     sessionWorktreeGitDirs.delete(tabId)
-    tabsState = setTabStatus(tabsState, tabId, 'starting')
-    tabsState = setTabLaunchConfig(tabsState, tabId, {
+    setTabsState(setTabStatus(tabsState, tabId, 'starting'))
+    setTabsState(setTabLaunchConfig(tabsState, tabId, {
       cliVersion: plan.cliVersion,
       sessionPermissionPreset,
       sessionPermissionMode: tab.sessionPermissionMode,
       permissionWarning: tab.sideChat ? SIDE_CHAT_PERMISSION_WARNING : permissionCompatibilityWarning(sessionPermissionPreset, copilotCapabilities),
       canFork: !tab.sideChat && supportsSessionFork(state.resolution?.version ?? null),
-    })
+    }))
     // deterministicSessionId is already correct by construction: it's the
     // id finalizeSessionArgs actually baked into args above, computed from
     // the final (post-stop) freshSession decision rather than a frozen
     // pre-stop guess.
-    tabsState = setTabSessionId(tabsState, tabId, deterministicSessionId)
+    setTabsState(setTabSessionId(tabsState, tabId, deterministicSessionId))
     syncTabState()
     broadcastState()
     refreshMenus()
@@ -6791,25 +6835,25 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
       await session.start()
       // A fresh session starts in the chosen folder; a moved one stays pending until Copilot records that folder.
       if (!resumeSessionId) {
-        tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+        setTabsState({ ...tabsState, tabs: tabsState.tabs.map((candidate) => {
           if (candidate.id !== tabId || !candidate.moveOnResume) return candidate
           const { moveOnResume: _moved, ...rest } = candidate
           return rest
-        }) }
+        }) })
         syncTabState()
       }
       scheduleCopilotResolutionRefresh()
     } catch (error) {
       await desktopControl?.unregister(tabId, 'Turned off: the session failed to start.')
       managedTabs.delete(tabId)
-      tabsState = setTabStatus(tabsState, tabId, 'crashed')
+      setTabsState(setTabStatus(tabsState, tabId, 'crashed'))
       // The old process's PID is still sitting in tabsState from its own
       // last 'status' event ('stopping', emitted with the still-live PID
       // just before the kill) — its own exit is 'expected' and emits no
       // further status update to clear it, and the replacement above never
       // reached 'running' to overwrite it. Without this, diagnostics and
       // the tab UI would keep pointing at a PID that no longer exists.
-      tabsState = setTabProcessId(tabsState, tabId, null)
+      setTabsState(setTabProcessId(tabsState, tabId, null))
       syncTabState()
       broadcastState()
       const tools = sessionTools
@@ -6818,11 +6862,11 @@ export async function restartSessionTab(tabId: string, catalogResume?: { id: str
       throw error
     }
     if (tabsState.tabs.some((candidate) => candidate.id === tabId && candidate.withholdAutoStart)) {
-      tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+      setTabsState({ ...tabsState, tabs: tabsState.tabs.map((candidate) => {
         if (candidate.id !== tabId || !candidate.withholdAutoStart) return candidate
         const { withholdAutoStart: _cleared, ...rest } = candidate
         return rest
-      }) }
+      }) })
       syncTabState()
       broadcastState()
     }
@@ -6848,7 +6892,7 @@ export function addDormantSessionTab(profile: WorkspaceProfile, candidate: Resto
   if (profile.wsl && wsl.reservations.busy(profile.wsl.guid, candidate.wslWorktree?.path ?? profile.wsl.root, true)) {
     throw new Error('This Linux checkout is being removed.')
   }
-  const id = `tab-${nextTabSequence++}`
+  const id = `tab-${takeNextTabSequence()}`
   if (candidate.switched) switchRecipients.add(id)
   if (candidate.unverifiedDiscovery && candidate.lastSessionId) unverifiedSwitchSources.set(id, candidate.lastSessionId)
   if (profile.wsl && (candidate.launchWorktreePath || candidate.launchWorktree)) throw new Error('Unsupported WSL session type.')
@@ -6865,7 +6909,7 @@ export function addDormantSessionTab(profile: WorkspaceProfile, candidate: Resto
     // keeps its restriction notice and its pairing; a saved side chat of a CLI that cannot run one was dropped on load.
     const sideCli = candidate.sideChat && isSideChatOtherCli(candidate.cli) ? candidate.cli : null
     if (candidate.sideChat && !sideCli) throw new Error(`A ${sessionCliLabel(candidate.cli)} side chat cannot be restored`)
-    tabsState = addDormantTab(tabsState, {
+    setTabsState(addDormantTab(tabsState, {
       id,
       title: candidate.title.trim().slice(0, 120) || sessionCliLabel(candidate.cli),
       cli: candidate.cli,
@@ -6894,7 +6938,7 @@ export function addDormantSessionTab(profile: WorkspaceProfile, candidate: Resto
         ...(parent && !tabsState.tabs.some((tab) => tab.sideParentTabId === parent.id) ? { sideParentTabId: parent.id } : {}),
         ...(sideCli === 'claude' && candidate.sideForkSourceId ? { sideForkSourceId: candidate.sideForkSourceId } : {}),
       } : {}),
-    }, MAX_MAX_SESSION_TABS, takeFocusWhenEmpty)
+    }, MAX_MAX_SESSION_TABS, takeFocusWhenEmpty))
     profilesWithSessionTabs.add(profile.id)
     if (!profile.wsl && !sideCli && (candidate.cli === 'claude' || candidate.cli === 'antigravity')) {
       cliQuotaService?.noteStatusLineTabRestored(candidate.cli)
@@ -6902,7 +6946,7 @@ export function addDormantSessionTab(profile: WorkspaceProfile, candidate: Resto
     return id
   }
   const sessionPermissionPreset = candidate.sideChat ? 'read-only' : candidate.sessionPermissionPreset ?? profile.permissionPreset
-  tabsState = addDormantTab(tabsState, {
+  setTabsState(addDormantTab(tabsState, {
     id,
     title: candidate.title.trim().slice(0, 120) || profile.name,
     ...(profile.wsl ? { wslDistro: profile.wsl.name, canFork: false, ...(wslWorktree ? { wslWorktree } : {}), ...(invalidWslWorktree ? { invalidWslWorktree: true as const } : {}) } : {}),
@@ -6928,7 +6972,7 @@ export function addDormantSessionTab(profile: WorkspaceProfile, candidate: Resto
     renamePending: candidate.renamePending === true,
     ...(candidate.withholdAutoStart ? { withholdAutoStart: true as const } : {}),
     ...(candidate.moveOnResume ? { moveOnResume: true as const } : {}),
-  }, MAX_MAX_SESSION_TABS, takeFocusWhenEmpty)
+  }, MAX_MAX_SESSION_TABS, takeFocusWhenEmpty))
   profilesWithSessionTabs.add(profile.id)
   if (candidate.lastSessionId && !profile.wsl) {
     const reading = applyDormantSessionCwd(id, candidate.lastSessionId)
@@ -6952,11 +6996,11 @@ async function useCliSettingsForTab(tabId: string, keys: string[]): Promise<Desk
   if (!tab?.cli) throw new Error('This session tab does not run another CLI')
   const remaining: PerCliConfig = { ...(tab.otherCliConfig ?? {}) }
   for (const key of keys) delete remaining[key]
-  tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+  setTabsState({ ...tabsState, tabs: tabsState.tabs.map((candidate) => {
     if (candidate.id !== tabId) return candidate
     const { otherCliConfig: _old, otherCliBlocked: _blocked, ...rest } = candidate
     return Object.keys(remaining).length > 0 ? { ...rest, otherCliConfig: remaining } : rest
-  }) }
+  }) })
   syncTabState()
   broadcastState()
   persistProfileTabs()
@@ -6966,9 +7010,10 @@ async function useCliSettingsForTab(tabId: string, keys: string[]): Promise<Desk
 /** Folder repairs run one at a time, whichever workspace they are for: two dialogs cannot both commit, and two workspaces
  * cannot both be repaired to one folder. */
 let folderRepairs: Promise<unknown> = Promise.resolve()
+function setFolderRepairs(value: typeof folderRepairs): typeof folderRepairs { return folderRepairs = value }
 function queueFolderRepair<T>(work: () => Promise<T>): Promise<T> {
   const next = folderRepairs.catch(() => {}).then(work)
-  folderRepairs = next.catch(() => {})
+  setFolderRepairs(next.catch(() => {}))
   return next
 }
 
@@ -7055,12 +7100,12 @@ async function chooseTabFolder(tabId: string, owner: BrowserWindow | null): Prom
       applied = false
       currentProfile.path = profileBefore.path
       currentProfile.name = profileBefore.name
-      tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+      setTabsState({ ...tabsState, tabs: tabsState.tabs.map((candidate) => {
         const before = fieldsBefore.get(candidate.id)
         if (!before) return candidate
         const { moveOnResume: _move, launchWorktree: _made, launchWorktreePath: _chosen, ownsLaunchWorktree: _owned, issueDelivery: _delivery, folderMissing: _missing, ...rest } = candidate
         return { ...rest, ...Object.fromEntries(Object.entries(before).filter(([, value]) => value !== undefined)) } as DesktopSessionTab
-      }) }
+      }) })
       if (unrestoredBefore) unrestoredProfileTabs.set(currentProfile.id, unrestoredBefore)
       writeProfileTabsIntoConfig()
     }
@@ -7084,12 +7129,12 @@ async function chooseTabFolder(tabId: string, owner: BrowserWindow | null): Prom
         currentProfile.path = again.path
         currentProfile.name = repairedWorkspaceName(profileBefore.name, profileBefore.path, again.path)
         // Every session that runs in the workspace folder moves with it; one in its own worktree stays there.
-        tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+        setTabsState({ ...tabsState, tabs: tabsState.tabs.map((candidate) => {
           if (candidate.workspaceProfileId !== currentProfile.id) return candidate
           const { folderMissing, ...rest } = candidate
           const kept = folderMissing && folderMissing.kind !== 'workspace' ? { ...rest, folderMissing } : rest
           return runsInWorkspaceFolder(candidate) && copilotTab(candidate) ? { ...kept, moveOnResume: true as const } : kept
-        }) }
+        }) })
         const unrestored = unrestoredProfileTabs.get(currentProfile.id)
         // A saved tab from an older release has no launchWorktree: it is restored with the workspace's setting, so it is
         // judged by that here too.
@@ -7097,13 +7142,13 @@ async function chooseTabFolder(tabId: string, owner: BrowserWindow | null): Prom
           && runsInWorkspaceFolder({ launchWorktree: saved.launchWorktree ?? currentProfile.launch.worktree === true, ...(saved.launchWorktreePath ? { launchWorktreePath: saved.launchWorktreePath } : {}) })
           ? { ...saved, moveOnResume: true as const } : saved))
       } else if (again.kind === 'worktree') {
-        tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+        setTabsState({ ...tabsState, tabs: tabsState.tabs.map((candidate) => {
           if (candidate.id !== tabId) return candidate
           const { launchWorktreePath: _chosen, ownsLaunchWorktree: _owned, issueDelivery: _delivery, folderMissing: _missing, ...rest } = candidate
           // It runs in the folder chosen from now on, never in a new worktree of the desktop's, even on a fresh restart.
           return { ...rest, launchWorktree: false, ...(again.worktree ? { launchWorktreePath: again.worktree } : {}),
             ...(copilotTab(candidate) ? { moveOnResume: true as const } : {}) }
-        }) }
+        }) })
       }
       writeProfileTabsIntoConfig()
     }
@@ -7142,7 +7187,7 @@ export function startDormantTab(tabId: string): Promise<void> {
     if (error instanceof OtherCliSettingsError) return
     // Likewise a missing folder: the tab stays Not running and offers Check again or a replacement folder.
     if (error instanceof SessionFolderMissingError) return
-    tabsState = setTabStatus(tabsState, tabId, 'crashed')
+    setTabsState(setTabStatus(tabsState, tabId, 'crashed'))
     syncTabState()
     broadcastState()
     refreshMenus()
@@ -7190,12 +7235,13 @@ async function saveClosedSessionArchive(row: ClosedDesktopSession, tabId: string
     const archive = editDesktopSessionArchive()
     recordDesktopSessionClose(archive, row, intent)
     desktopConfig.sessionArchive = archive
-    tabsState = closeTab(tabsState, tabId)
+    setTabsState(closeTab(tabsState, tabId))
     writeProfileTabsIntoConfig()
   }, undefined, 'memory')
 }
 
 let agentSwitchReview: AgentSwitchReview | undefined
+function setAgentSwitchReview(value: typeof agentSwitchReview): typeof agentSwitchReview { return agentSwitchReview = value }
 export let latestSwitchRequest = 0
 
 
@@ -7231,7 +7277,7 @@ export async function readSwitch(current: ReturnType<typeof switchSource>, folde
 
 async function previewAgentSwitch(tabId: string): Promise<AgentSwitchPreview> {
   const request = ++latestSwitchRequest
-  agentSwitchReview = undefined
+  setAgentSwitchReview(undefined)
   const initial = switchSource(tabId)
   if (initial.session?.lastSessionId === null && (initial.tab.cli === 'codex' || initial.tab.cli === 'antigravity')) {
     await initial.session.refreshDiscoveredSessionId(AbortSignal.timeout(5_000)).catch(() => {})
@@ -7247,10 +7293,10 @@ async function previewAgentSwitch(tabId: string): Promise<AgentSwitchPreview> {
   const choices = available.filter(choice => choice.cli !== transfer.cli)
     .map(choice => agentSwitchChoice(profile, choice, profile.wsl ? '' : process.env.COPILOT_MODEL || providerModel))
   const token = randomUUID()
-  agentSwitchReview = {
+  setAgentSwitchReview({
     token, request, tabId, source, folder, revision,
     destinations: new Map(choices.filter(choice => !choice.error).map(choice => [choice.cli, switchSettings(profile, choice.cli)])),
-  }
+  })
   return { token, title: tab.title, folder: folder.cwd, transfer, choices }
 }
 
@@ -7263,14 +7309,14 @@ export function restoreClosePosition(tabId: string, recent?: RecentClose): void 
   const next = siblings.find(other => other.catalogId && recent.following?.includes(other.catalogId)) ?? siblings[recent.position]
   if (!next) return
   tabs.splice(tabs.indexOf(next), 0, tab)
-  tabsState = { ...tabsState, tabs }
+  setTabsState({ ...tabsState, tabs })
 }
 
 function reopenLastClosedSession(): Promise<void> {
   const cutoff = currentCloseSequence()
   const ready = Promise.allSettled([...explicitCloses, reopenQueue])
   const operation = ready.then(() => reopenThrough(cutoff))
-  reopenQueue = operation.catch(() => {})
+  setReopenQueue(operation.catch(() => {}))
   return operation
 }
 
@@ -7293,7 +7339,7 @@ export async function resumeWslCatalogSession(id: string, profile: WorkspaceProf
   }
   const releasePath = wsl.reservations.reserve(location.guid, launch.cwd)
   let release: (() => void) | undefined
-  pendingSessionCreations++
+  setPendingSessionCreations(pendingSessionCreations + 1)
   try {
     release = holdStartingWorkspace(profile.id)
     await pendingProfileRestores.get(profile.id)
@@ -7338,7 +7384,7 @@ export async function resumeWslCatalogSession(id: string, profile: WorkspaceProf
     if (error instanceof SessionCapacityError) throw error
     throw new Error(`${error instanceof Error ? error.message : String(error)} Check ${location.name}, open the original WSL workspace to reconnect, then retry.`)
   } finally {
-    pendingSessionCreations--
+    setPendingSessionCreations(pendingSessionCreations - 1)
     release?.()
     releasePath()
   }
@@ -7346,7 +7392,7 @@ export async function resumeWslCatalogSession(id: string, profile: WorkspaceProf
 
 export function publishRestoredTabs(profile: WorkspaceProfile, tabId: string | null): void {
   if (tabId) {
-    tabsState = activateTab(tabsState, tabId)
+    setTabsState(activateTab(tabsState, tabId))
     desktopConfig.activeProfileId = profile.id
     syncWorkspaceState()
   }
@@ -7404,7 +7450,7 @@ export async function restoreMeetings(): Promise<void> {
       for (const tabId of tabs ?? []) if (!GUEST_ID_PATTERN.test(tabId)) observe(startDormantTab(tabId), 'Could not start a session of a restored meeting')
     }
   } finally {
-    guestsReady = true
+    setGuestsReady(true)
     guestsReadyAt = Date.now()
     guestMailbox.closeEnded((id) => meetingHub.isOpen(id))
     broadcastState()
@@ -7415,13 +7461,13 @@ export async function activateProfile(profileId: string, { allowFreshSession = t
   const profile = desktopConfig.profiles.find((candidate) => candidate.id === profileId)
   if (!profile) throw new Error('The selected workspace profile no longer exists')
   desktopConfig.activeProfileId = profile.id
-  focusedPeekTabId = null
+  setFocusedPeekTabId(null)
   const activeTabBelongsToProfile = tabsState.tabs.some((tab) => tab.id === tabsState.activeTabId && !tab.tempReviewer && tab.workspaceProfileId === profile.id)
   const profileTab = activeTabBelongsToProfile ? undefined : workspaceTabToShow(profile.id)
   const needsRestore = !activeTabBelongsToProfile && !profileTab
   // A regular switch to a legacy workspace can retain the previous tab for a quick return.
   if (needsRestore && (profile.manualSessionStart || !allowFreshSession) && tabsState.activeTabId !== null) {
-    tabsState = { ...tabsState, activeTabId: null }
+    setTabsState({ ...tabsState, activeTabId: null })
     syncTabState()
   }
   syncWorkspaceState()
@@ -7497,7 +7543,7 @@ async function removeWorkspace(profileId: string): Promise<void> {
   if (fallbackProfileId && desktopConfig.activeProfileId === fallbackProfileId && tabsState.activeTabId === null) {
     const tab = workspaceTabToShow(fallbackProfileId)
     if (tab) {
-      tabsState = activateTab(tabsState, tab.id)
+      setTabsState(activateTab(tabsState, tab.id))
       syncTabState()
       persistProfileTabs()
     }
@@ -7642,7 +7688,7 @@ async function saveSettingsAtStartup(migrated: boolean): Promise<boolean> {
         for (const message of lateSnapshot.migrations) void writeAppLog(message)
         useSettingsSnapshot(lateSnapshot, false)
         const reSanitized = sanitizeLegacyReviewerTabsInConfig(desktopConfig)
-        legacyTabSanitizationUnflushed = reSanitized
+        setLegacyTabSanitizationUnflushed(reSanitized)
         syncWorkspaceState()
         if (configWritesBlocked) return false
         const versionChanged = recordDesktopVersion(desktopConfig, app.getVersion())
@@ -7720,10 +7766,10 @@ async function loadDesktopConfigWithRecovery(
       recovery = { ...recovery, writesBlocked: true }
     }
   }
-  pendingFallbackExclusiveCreate = fallbackCanCreateExclusively && !recovery.writesBlocked
+  setPendingFallbackExclusiveCreate(fallbackCanCreateExclusively && !recovery.writesBlocked)
   for (const message of snapshot.migrations) onMigrated?.(message)
   useSettingsSnapshot(snapshot, recovery.writesBlocked)
-  configRecoveryHold = Boolean(recovery.hold)
+  setConfigRecoveryHold(Boolean(recovery.hold))
   return { migrated: snapshot.migrations.length > 0, recovery }
 }
 
@@ -7745,11 +7791,11 @@ async function maintainCopilotCli(operation: 'install' | 'update'): Promise<void
   if (operation === 'update' && (!current || current.version === null)) {
     throw new Error('Copilot CLI is not installed; use Install first')
   }
-  copilotMaintenance = {
+  setCopilotMaintenance({
     status: 'running',
     operation,
     message: operation === 'install' ? 'Installing @github/copilot…' : 'Updating Copilot CLI…',
-  }
+  })
   // Set in the same turn as the checks above, before the first await: a session admitted while usage is being flushed
   // would otherwise start, and the command below would then replace the program under it.
   copilotBeingReplaced = true
@@ -7768,17 +7814,17 @@ async function maintainCopilotCli(operation: 'install' | 'update'): Promise<void
     if (!state.resolution || state.resolution.version === null) {
       throw new Error('The command completed, but Copilot CLI still could not be resolved')
     }
-    copilotMaintenance = {
+    setCopilotMaintenance({
       status: 'succeeded',
       operation,
       message: `${operation === 'install' ? 'Installed' : 'Updated'} Copilot CLI ${state.resolution.version}.${output ? ` ${output.slice(-500)}` : ''}`,
-    }
+    })
   } catch (error) {
-    copilotMaintenance = {
+    setCopilotMaintenance({
       status: 'failed',
       operation,
       message: error instanceof Error ? error.message : String(error),
-    }
+    })
     throw error
   }
 }
@@ -7787,24 +7833,24 @@ async function refreshCopilotResources(environment?: NodeJS.ProcessEnv): Promise
   if (activeWorkspaceProfile(desktopConfig)?.wsl) throw new Error('Use Copilot extensions in the active WSL workspace.')
   if (!copilotCapabilities.plugins) throw new Error('This Copilot CLI version does not expose plugin management; update it first')
   const previousOutput = copilotResources.output
-  copilotResources = { status: 'loading', output: copilotResources.output, message: 'Loading Copilot resources…' }
+  setCopilotResources({ status: 'loading', output: copilotResources.output, message: 'Loading Copilot resources…' })
   try {
     const result = await runCopilotCommand(resolvedCopilot(), ['plugins', 'list', '--json'], {
       cwd: activeWorkspaceProfile(desktopConfig)?.path ?? undefined,
       env: environment ?? resourceCopilotEnvironment(),
     })
     const output = (result.stdout || result.stderr).trim().slice(0, 500_000)
-    copilotResources = {
+    setCopilotResources({
       status: 'ready',
       output,
       message: output ? 'Resources discovered for the active workspace.' : 'No Copilot resources were reported.',
-    }
+    })
   } catch (error) {
-    copilotResources = {
+    setCopilotResources({
       status: 'error',
       output: previousOutput,
       message: error instanceof Error ? error.message : String(error),
-    }
+    })
     throw error
   }
 }
@@ -7821,11 +7867,11 @@ async function runCopilotResourceMutation(args: string[]): Promise<void> {
     await refreshCopilotResources(environment)
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    copilotResources = {
+    setCopilotResources({
       ...copilotResources,
       status: 'error',
       message: `The change succeeded, but resources could not be refreshed: ${message}`,
-    }
+    })
     void writeAppLog(`Copilot resource mutation succeeded but refresh failed: ${message}`).catch(() => {})
   }
 }
@@ -7921,7 +7967,7 @@ function createWindow(
   window.on('closed', () => {
     finishClosePrompt(window, closePromptAbort)
     cancelCloseSummaryForSender(mainSender)
-    mainWindow = null
+    setMainWindow(null)
     // Auxiliary windows must not keep the app alive after closing the main
     // window with Quit selected. before-quit owns all session cleanup.
     if (!explicitQuitRequested) app.quit()
@@ -8005,9 +8051,9 @@ export function settleTabsStoppedForShutdown(): void {
     if (!tab || managedTabs.has(id)) continue
     const regular = !tab.remote && !tab.tempReviewer && !tab.reviewer
     // A regular session resumes from Not running; the others are not resumed, so they show as ended. None is closed.
-    tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => candidate.id === id
+    setTabsState({ ...tabsState, tabs: tabsState.tabs.map((candidate) => candidate.id === id
       ? { ...candidate, status: regular ? 'dormant' as const : 'completed' as const, processId: null, activity: null, activityDetail: null }
-      : candidate) }
+      : candidate) })
     void projectToolService?.stopBridge(id).catch(error => logBrowserError(String(error)))
     void desktopControl?.unregister(id, 'Turned off: the session ended.').catch(error => logBrowserError(String(error)))
     if (usesHostCliQuota(tab)) cliQuotaService?.noteRegularTabExited(tab.cli ?? 'copilot', id)
@@ -8595,7 +8641,7 @@ ipcMain.handle('desktop:focused-peek-tab', (event, tabId: unknown) => {
     tab.id === tabId && Boolean(tab.tempReviewer) && tab.workspaceProfileId === desktopConfig.activeProfileId
   )) ? tabId : null
   if (focusedPeekTabId === next) return
-  focusedPeekTabId = next
+  setFocusedPeekTabId(next)
   refreshMenus()
 })
 ipcMain.handle('desktop:navigate-session', (event, direction: unknown) => {
@@ -8686,7 +8732,7 @@ ipcMain.handle('desktop:switch-session-agent', (event, token: unknown, cli: unkn
   const { profile, tab } = switchSource(review.tabId)
   const releasePath = profile.wsl && wsl.reservations.reserve(profile.wsl.guid, tab.wslWorktree?.path ?? profile.wsl.root)
   const launch = worktreeCleanupQueue.then(async () => {
-    pendingSessionCreations++
+    setPendingSessionCreations(pendingSessionCreations + 1)
     try {
       return await switchSessionAgent(event, review, destination, title)
     } catch (error) {
@@ -8697,9 +8743,9 @@ ipcMain.handle('desktop:switch-session-agent', (event, token: unknown, cli: unkn
         return { retry: true as const, tabId: '' }
       }
       throw error
-    } finally { pendingSessionCreations--; releasePath?.() }
+    } finally { setPendingSessionCreations(pendingSessionCreations - 1); releasePath?.() }
   })
-  worktreeCleanupQueue = launch.then(() => {}, () => {})
+  setWorktreeCleanupQueue(launch.then(() => {}, () => {}))
   return launch
 })
 
@@ -8712,7 +8758,7 @@ export let transferGrants = new WeakMap<PtySession, {
 
 export function resetSessionTransfers(): void {
   transferGrants = new WeakMap()
-  agentSwitchReview = undefined
+  setAgentSwitchReview(undefined)
   latestSwitchRequest++
 }
 
@@ -10860,7 +10906,7 @@ ipcMain.handle('desktop-settings:install-update', async (event) => {
       return
     }
     preparingUpdate = false
-    explicitQuitRequested = true
+    setExplicitQuitRequested(true)
     dismissClosePromptForUpdate()
     // quitAndInstall can return without quitting or emitting an error.
     updateQuitTimer = setTimeout(recoverUpdateAttempt, 10_000)
@@ -11166,9 +11212,9 @@ function reconcileMigratedWorkspaces(previous: DesktopConfig): void {
       destroySessionWindow(tab.id)
       switchRecipients.delete(tab.id)
       unverifiedSwitchSources.delete(tab.id)
-      tabsState = closeTab(tabsState, tab.id)
+      setTabsState(closeTab(tabsState, tab.id))
     }
-    if (focused) tabsState = { ...tabsState, activeTabId: null }
+    if (focused) setTabsState({ ...tabsState, activeTabId: null })
     if (!profile?.wsl || !listed.length) continue
     // Rebuild only previously listed tabs, without running restore/activation or scheduling a settings write.
     const pending: RestoredTab[] = []
@@ -11184,7 +11230,7 @@ function reconcileMigratedWorkspaces(previous: DesktopConfig): void {
     if (pending.length) unrestoredProfileTabs.set(old.id, pending)
     if (selected) {
       lastFocusedWorkspaceTab.set(old.id, selected)
-      if (focused) tabsState = activateTab(tabsState, selected)
+      if (focused) setTabsState(activateTab(tabsState, selected))
     }
   }
   syncTabState()
