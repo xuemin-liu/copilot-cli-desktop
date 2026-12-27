@@ -1,101 +1,430 @@
-import { documentMeeting, meetingInWindow, reviewerDocumentId, runInWindow } from './meeting-windows.js'
-import { buildAboutPanelOptions, REPOSITORY_URL, resolveAboutPanelIconPath } from './about-panel.js'
+import {
+  documentMeeting,
+  meetingInWindow,
+  reviewerDocumentId,
+  runInWindow,
+} from './meeting-windows.js'
+import {
+  buildAboutPanelOptions,
+  REPOSITORY_URL,
+  resolveAboutPanelIconPath,
+} from './about-panel.js'
 import { readPrFeedbackPage } from './pr-feedback-page.js'
-import { ProjectToolService, toolWindowActor, type PreparedSessionBridge } from './project-tools.js'
-import { ToolWindows, type ToolWindowEntry } from './tool-windows.js'
-import { GIT_BUSY_MESSAGE, isTerminalKind, toolWindowTabTitle, type ToolFile, type ToolsAction } from './tool-tabs.js'
-import { fitToolWindow, type ToolWindowBounds } from './tool-window-placement.js'
-import { automaticWorkVersionRefusal, desktopSendVersionRefusal, isWorkflowCliVersion, isTaskConversation, tabSupportsTaskReporting } from './workflow-capabilities.js'
+import {
+  type PreparedSessionBridge,
+  ProjectToolService,
+  toolWindowActor,
+} from './project-tools.js'
+import {
+  type ToolWindowEntry,
+  ToolWindows,
+} from './tool-windows.js'
+import {
+  GIT_BUSY_MESSAGE,
+  isTerminalKind,
+  type ToolFile,
+  type ToolsAction,
+  toolWindowTabTitle,
+} from './tool-tabs.js'
+import {
+  fitToolWindow,
+  type ToolWindowBounds,
+} from './tool-window-placement.js'
+import {
+  automaticWorkVersionRefusal,
+  desktopSendVersionRefusal,
+  isTaskConversation,
+  isWorkflowCliVersion,
+  tabSupportsTaskReporting,
+} from './workflow-capabilities.js'
 import { TaskWarnings } from './task-warnings.js'
-import { KEEP_GOING_MARKER, KeepGoingLoop, PERSON_STOPS, desktopNonceLine, keepGoingView, markerInFinal, newNonce, nudgeText, type KeepGoingStop, type KeepGoingView } from './keep-going.js'
-import { SCHEDULE_LATE_MS, ScheduleRejected, WorkflowSchedules, parseScheduleScope, recoverOccurrence, scheduleScope, scheduleTick, scheduleViews, scheduledText, type ScheduleView } from './workflow-schedules.js'
-import { randomBytes, randomUUID, createHash } from 'node:crypto'
+import {
+  desktopNonceLine,
+  KEEP_GOING_MARKER,
+  KeepGoingLoop,
+  type KeepGoingStop,
+  type KeepGoingView,
+  keepGoingView,
+  markerInFinal,
+  newNonce,
+  nudgeText,
+  PERSON_STOPS,
+} from './keep-going.js'
+import {
+  parseScheduleScope,
+  recoverOccurrence,
+  SCHEDULE_LATE_MS,
+  scheduledText,
+  ScheduleRejected,
+  scheduleScope,
+  scheduleTick,
+  type ScheduleView,
+  scheduleViews,
+  WorkflowSchedules,
+} from './workflow-schedules.js'
+import {
+  createHash,
+  randomBytes,
+  randomUUID,
+} from 'node:crypto'
 import { stripVTControlCharacters } from 'node:util'
 import { classifyScreen } from './terminal-activity.js'
-import { GithubPollBudget, WorkflowFollowups, type FollowupGrant } from './workflow-followups.js'
-import { PrLoopPosts, PrPostRejected } from './pr-loop-posts.js'
-import { prLoopRequest, prQueueRequest } from './pr-loop-request.js'
-import { PrReviewQueue, QUEUE_FILE, QueueBlocked, startupReopens } from './pr-review-queue.js'
-import { cloneForReview, endedReviewNote, firstReviewPrompt, githubPullUrlKey, inspectReviewCommitAgentConfigs, makeReviewerArea, planReviewerArea, prepareAgnosticReviewWorktree, prepareMeetingReviewWorktree, projectCredentialSettings, projectOrigin, pruneReviewerAreas, refreshAgnosticReviewWorktree, reviewCandidateReason, refreshReviewCheckout, removeReviewerAreaDetailed, reviewCheckoutState, verifyReviewerPolicy, withLocalGitWorktreeLock, writeReviewerPolicy, type ReviewerArea, type ReviewerAreaRemovalResult, type ReviewerPolicy } from './pr-review-launch.js'
-import { reviewerEnvironment, reviewerLaunchArguments } from './pr-reviewer-sandbox.js'
+import {
+  type FollowupGrant,
+  GithubPollBudget,
+  WorkflowFollowups,
+} from './workflow-followups.js'
+import {
+  PrLoopPosts,
+  PrPostRejected,
+} from './pr-loop-posts.js'
+import {
+  prLoopRequest,
+  prQueueRequest,
+} from './pr-loop-request.js'
+import {
+  PrReviewQueue,
+  QUEUE_FILE,
+  QueueBlocked,
+  startupReopens,
+} from './pr-review-queue.js'
+import {
+  cloneForReview,
+  endedReviewNote,
+  firstReviewPrompt,
+  githubPullUrlKey,
+  inspectReviewCommitAgentConfigs,
+  makeReviewerArea,
+  planReviewerArea,
+  prepareAgnosticReviewWorktree,
+  prepareMeetingReviewWorktree,
+  projectCredentialSettings,
+  projectOrigin,
+  pruneReviewerAreas,
+  refreshAgnosticReviewWorktree,
+  refreshReviewCheckout,
+  removeReviewerAreaDetailed,
+  reviewCandidateReason,
+  reviewCheckoutState,
+  type ReviewerArea,
+  type ReviewerAreaRemovalResult,
+  type ReviewerPolicy,
+  verifyReviewerPolicy,
+  withLocalGitWorktreeLock,
+  writeReviewerPolicy,
+} from './pr-review-launch.js'
+import {
+  reviewerEnvironment,
+  reviewerLaunchArguments,
+} from './pr-reviewer-sandbox.js'
 import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
-import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,hasRuleReview,parseGithubPullUrl,readGithubPull,readGithubPullMetadata } from './workflow-github.js'
-import { parseTerminalPullUrl, type TerminalPullPreview } from './terminal-pr-preview-types.js'
-import { authorizeTerminalPullPreview, readTerminalPullPreview, terminalPullRepository } from './terminal-pr-preview.js'
-import { wslPromptRelays, type WslPromptRelay } from './wsl-desktop-send.js'
-import { prepareWslRemote, prepareWslSession, wslLaunchIds, type WslRuleLaunch } from './wsl-session.js'
-import { bundledGuideHash, readWslSkillBundle } from './wsl-skills.js'
-import { switchHistory, type SwitchProgram } from './switch-history.js'
-import { createContinuation, verifyContinuation, type SwitchDestination } from './switch-destination.js'
-import { WslMeeting, type WslHost } from './wsl-meeting.js'
+import {
+  githubCliApi,
+  githubCliWrite,
+  GithubReadFailed,
+  githubRemoteRepository,
+  hasRuleReview,
+  parseGithubPullUrl,
+  readGithubPull,
+  readGithubPullMetadata,
+} from './workflow-github.js'
+import {
+  parseTerminalPullUrl,
+  type TerminalPullPreview,
+} from './terminal-pr-preview-types.js'
+import {
+  authorizeTerminalPullPreview,
+  readTerminalPullPreview,
+  terminalPullRepository,
+} from './terminal-pr-preview.js'
+import {
+  type WslPromptRelay,
+  wslPromptRelays,
+} from './wsl-desktop-send.js'
+import {
+  prepareWslRemote,
+  prepareWslSession,
+  wslLaunchIds,
+  type WslRuleLaunch,
+} from './wsl-session.js'
+import {
+  bundledGuideHash,
+  readWslSkillBundle,
+} from './wsl-skills.js'
+import {
+  switchHistory,
+  type SwitchProgram,
+} from './switch-history.js'
+import {
+  createContinuation,
+  type SwitchDestination,
+  verifyContinuation,
+} from './switch-destination.js'
+import {
+  type WslHost,
+  WslMeeting,
+} from './wsl-meeting.js'
 import { WslInvitation } from './wsl-meeting-invitation.js'
 import type { LocalReview } from '../../resources/pr-workflows/local-review-snapshot.mjs'
-import { askLocalSharing, driveLinuxReviewer, LinuxReview, localReviewNeedsTools, selectionKey } from './wsl-local-review.js'
-import { meetingHeadChange, type LinuxMeeting } from './wsl-local-review.js'
-import type { CodePin, LinuxPull, PullCheck } from './wsl-protocol.js'
-import { localReviewGuards, WslReviewIntent } from './wsl-review-intent.js'
-import { watchQuestion, WSL_QUESTION_CLOSED } from './wsl-question.js'
+import {
+  askLocalSharing,
+  driveLinuxReviewer,
+  LinuxReview,
+  localReviewNeedsTools,
+  selectionKey,
+} from './wsl-local-review.js'
+import {
+  type LinuxMeeting,
+  meetingHeadChange,
+} from './wsl-local-review.js'
+import type {
+  CodePin,
+  LinuxPull,
+  PullCheck,
+} from './wsl-protocol.js'
+import {
+  localReviewGuards,
+  WslReviewIntent,
+} from './wsl-review-intent.js'
+import {
+  watchQuestion,
+  WSL_QUESTION_CLOSED,
+} from './wsl-question.js'
 import { fullCommit } from './wsl-review-repo.js'
-import type { WslSession, WslPrAction, WslNameRead } from './wsl-protocol.js'
-import { validLinuxPull, linuxVerdict, exactLinuxPost } from './wsl-verdict.js'
-import { WslDelivery, wslPrStatus, wslPull } from './wsl-pr-review.js'
+import type {
+  WslNameRead,
+  WslPrAction,
+  WslSession,
+} from './wsl-protocol.js'
+import {
+  exactLinuxPost,
+  linuxVerdict,
+  validLinuxPull,
+} from './wsl-verdict.js'
+import {
+  WslDelivery,
+  wslPrStatus,
+  wslPull,
+} from './wsl-pr-review.js'
 import { WslCheckpoints } from './wsl-checkpoints.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
 import { WslWorktreeLifecycle } from './wsl-worktree-lifecycle.js'
-import { WslWorktreeStore, type WorktreePurpose } from './wsl-worktree-store.js'
+import {
+  type WorktreePurpose,
+  WslWorktreeStore,
+} from './wsl-worktree-store.js'
 import { worktreeHolders } from './wsl-worktree-access.js'
 import type { WslClient } from './wsl-client.js'
 import { WslTelemetry } from './wsl-telemetry.js'
 import { WslCliVersions } from './wsl-cli-versions.js'
-import { attachmentDraft, AttachmentBatch, SessionAttachments, sessionAttachments, WindowsChoices, wslPromptActivity,
-  type FileAction, type FileChoice, type FileTarget } from './wsl-attachments.js'
+import {
+  AttachmentBatch,
+  attachmentDraft,
+  type FileAction,
+  type FileChoice,
+  type FileTarget,
+  SessionAttachments,
+  sessionAttachments,
+  WindowsChoices,
+  wslPromptActivity,
+} from './wsl-attachments.js'
 import { snapshotSkills } from './wsl-personal-skills.js'
-import { checkDistribution, checkWslToolDirectories, distributionRunning, listWslDistributions } from './wsl-process.js'
-import { wslCheckerContext, wslSource, WorkflowSourceError, type OpenSource } from './wsl-workflow-source.js'
+import {
+  checkDistribution,
+  checkWslToolDirectories,
+  distributionRunning,
+  listWslDistributions,
+} from './wsl-process.js'
+import {
+  type OpenSource,
+  WorkflowSourceError,
+  wslCheckerContext,
+  wslSource,
+} from './wsl-workflow-source.js'
 import { LinuxReviewJobs } from './wsl-workflow-reviews.js'
 import { isRuleInvestigation } from './workflow-types.js'
-import { isWslShare, localFolder, readWslLocation, validDistribution, workspaceIdentity, workspaceLabel, wslKey, wslKeyRoot, type WslLocation } from './wsl-location.js'
+import {
+  isWslShare,
+  localFolder,
+  readWslLocation,
+  validDistribution,
+  workspaceIdentity,
+  workspaceLabel,
+  wslKey,
+  wslKeyRoot,
+  type WslLocation,
+} from './wsl-location.js'
 import { TieredReviews } from './tiered-review.js'
-import { openTieredReviewStorage, prepareTieredInput, reviewDiffLocations, readTieredRevision, sameTieredRevision } from './tiered-review-input.js'
+import {
+  openTieredReviewStorage,
+  prepareTieredInput,
+  readTieredRevision,
+  reviewDiffLocations,
+  sameTieredRevision,
+} from './tiered-review-input.js'
 import { tieredProvider } from './tiered-review-provider.js'
 import { validSessionTitle } from './session-title.js'
-import { generateCloseSummary, generateSessionTitle, type CloseSummaryPreview } from './session-close-summary.js'
+import {
+  type CloseSummaryPreview,
+  generateCloseSummary,
+  generateSessionTitle,
+} from './session-close-summary.js'
 import { readTransfer } from './session-transfer.js'
-import { importTransfer, writeTransfer } from './session-transfer-file.js'
-import { cleanTransferText, transferPrompt, transferSettings, validateTransfer, type SessionTransfer, type TransferDestination } from './session-transfer-format.js'
-import { agentSwitchChoice, agentSwitchFolder, type AgentSwitchPreview, type AgentSwitchResult, type SwitchFolder } from './session-agent-switch.js'
+import {
+  importTransfer,
+  writeTransfer,
+} from './session-transfer-file.js'
+import {
+  cleanTransferText,
+  type SessionTransfer,
+  type TransferDestination,
+  transferPrompt,
+  transferSettings,
+  validateTransfer,
+} from './session-transfer-format.js'
+import {
+  agentSwitchChoice,
+  agentSwitchFolder,
+  type AgentSwitchPreview,
+  type AgentSwitchResult,
+  type SwitchFolder,
+} from './session-agent-switch.js'
 import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
 import { stopWindowsCloseSummaryProbes } from './session-close-summary-windows.js'
-import { invalidTieredModel, tieredReviewPlan, validateTieredReview, REVIEW_TIER_LABEL, TIERED_REVIEW_CLIS, type TieredReviewSettings } from './tiered-review-settings.js'
+import {
+  invalidTieredModel,
+  REVIEW_TIER_LABEL,
+  TIERED_REVIEW_CLIS,
+  tieredReviewPlan,
+  type TieredReviewSettings,
+  validateTieredReview,
+} from './tiered-review-settings.js'
 import { ReviewReservations } from './pr-review-reservations.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
-import { interactivePromptArgs, LaunchBlocked, ProjectSchedules, scheduledArgs, scheduleSessionIds, type ProjectSchedule, type ProjectScheduleInput, type ScheduleAction } from './project-schedules.js'
-import { deliveryProfile, deliveryPrompt, pullRequestNumber, pullReviewProfile, pullReviewPrompt, pullReviewScope, validDelivery, validPullReview, validateDeliveryModel, type IssueDelivery, type PullReview } from './automation-delivery.js'
-import { AutomationSessionCloses, type RuleSession } from './automation-session-close.js'
-import { isRuleProblem, prepareRuleBase, readRuleCheckout, readRuleWorktree, ruleProblemNeeds, RuleRefusal } from './rule-checkout.js'
-import { scheduledProfile, schedulePermissions } from './project-schedule-policy.js'
+import {
+  interactivePromptArgs,
+  LaunchBlocked,
+  type ProjectSchedule,
+  type ProjectScheduleInput,
+  ProjectSchedules,
+  type ScheduleAction,
+  scheduledArgs,
+  scheduleSessionIds,
+} from './project-schedules.js'
+import {
+  deliveryProfile,
+  deliveryPrompt,
+  type IssueDelivery,
+  pullRequestNumber,
+  type PullReview,
+  pullReviewProfile,
+  pullReviewPrompt,
+  pullReviewScope,
+  validateDeliveryModel,
+  validDelivery,
+  validPullReview,
+} from './automation-delivery.js'
+import {
+  AutomationSessionCloses,
+  type RuleSession,
+} from './automation-session-close.js'
+import {
+  isRuleProblem,
+  prepareRuleBase,
+  readRuleCheckout,
+  readRuleWorktree,
+  ruleProblemNeeds,
+  RuleRefusal,
+} from './rule-checkout.js'
+import {
+  scheduledProfile,
+  schedulePermissions,
+} from './project-schedule-policy.js'
 import { DEFAULT_CONCURRENCY } from './automation-limits.js'
-import { WorkflowAutomations, AutomationLaunchRefused, deliveryScopeKey, type AutomationRule, type AutomationPreview } from './workflow-automations.js'
-import { assignmentStillCurrent, AUTOMATION_TEMPLATES, investigationText, type AutomationEvent, type AutomationTemplate } from './workflow-automation-source.js'
-import { journalMeetingDelivery, meetingDeliverySource, settleClosedMeeting, settleHostDelivery, settleSupersededHostDeliveries } from './workflow-meeting-journal.js'
-import { WorkflowStore, WorkflowTaskLimitError } from './workflow-store.js'
-import { WorkflowDeliveries, WorkflowDeliveryRejected } from './workflow-deliveries.js'
+import {
+  AutomationLaunchRefused,
+  type AutomationPreview,
+  type AutomationRule,
+  deliveryScopeKey,
+  WorkflowAutomations,
+} from './workflow-automations.js'
+import {
+  assignmentStillCurrent,
+  AUTOMATION_TEMPLATES,
+  type AutomationEvent,
+  type AutomationTemplate,
+  investigationText,
+} from './workflow-automation-source.js'
+import {
+  journalMeetingDelivery,
+  meetingDeliverySource,
+  settleClosedMeeting,
+  settleHostDelivery,
+  settleSupersededHostDeliveries,
+} from './workflow-meeting-journal.js'
+import {
+  WorkflowStore,
+  WorkflowTaskLimitError,
+} from './workflow-store.js'
+import {
+  WorkflowDeliveries,
+  WorkflowDeliveryRejected,
+} from './workflow-deliveries.js'
 import { writeFileAtomic } from './atomic-file.js'
-import { resolveConfigRecovery, type ConfigRecoveryOutcome, type RecoveryOperations } from './config-recovery.js'
-import { access, appendFile, lstat, mkdir, readdir, readFile, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises'
+import {
+  type ConfigRecoveryOutcome,
+  type RecoveryOperations,
+  resolveConfigRecovery,
+} from './config-recovery.js'
+import {
+  access,
+  appendFile,
+  lstat,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  rmdir,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
 import { SessionLogs } from './session-logs.js'
-import { createLocalStorageMeasure, type LocalStorageResult } from './local-storage.js'
-import { createGeneralWorkspaceFolder, GENERAL_WORKSPACES_FOLDER } from './general-workspace.js'
-import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, posix, resolve } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import {
+  createLocalStorageMeasure,
+  type LocalStorageResult,
+} from './local-storage.js'
+import {
+  createGeneralWorkspaceFolder,
+  GENERAL_WORKSPACES_FOLDER,
+} from './general-workspace.js'
+import {
+  existsSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+} from 'node:fs'
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  posix,
+  resolve,
+} from 'node:path'
+import {
+  fileURLToPath,
+  pathToFileURL,
+} from 'node:url'
 import {
   app,
+  type BaseWindow,
   BrowserWindow,
   clipboard,
   dialog,
   globalShortcut,
   ipcMain,
+  type IpcMainInvokeEvent,
   Menu,
   nativeImage,
   Notification,
@@ -105,175 +434,335 @@ import {
   session as electronSession,
   shell,
   Tray,
-  type BaseWindow,
-  type IpcMainInvokeEvent,
 } from 'electron'
 import electronUpdater from 'electron-updater'
 import { readAccessStatus } from './access-status.js'
 import {
   EMPTY_RESOLUTION_REFRESH_FAILURE_STATE,
-  TRANSIENT_REFRESH_FAILURE_TOLERANCE,
   sameCopilotResolution,
   shouldAdoptRefreshedResolution,
   trackResolutionRefreshFailure,
+  TRANSIENT_REFRESH_FAILURE_TOLERANCE,
 } from './copilot-resolution-state.js'
 import {
-  DEFAULT_DESKTOP_CONFIG,
   activateWorkspaceProfile,
-  profilePathKey,
   activeWorkspaceProfile,
+  type CloseBehavior,
+  DEFAULT_DESKTOP_CONFIG,
+  type DesktopConfig,
+  type DesktopConfigReadSnapshot,
+  type DesktopPreferences,
   isBrowserOverridesMode,
   isBrowserProfileMode,
   isCloseBehavior,
   preferenceRollback,
+  profilePathKey,
   queueConfigWrite,
   readDesktopConfigSnapshot,
-  WorkspaceSourceChangedError,
-  type DesktopConfigReadSnapshot,
+  recordDesktopVersion,
+  type RemovedWorkspaceProfile,
   removeWorkspaceProfile,
   restoreWorkspaceProfile,
-  recordDesktopVersion,
+  WorkspaceSourceChangedError,
   writeDesktopConfig,
   writeDesktopConfigExclusive,
-  type CloseBehavior,
-  type DesktopConfig,
-  type DesktopPreferences,
-  type RemovedWorkspaceProfile,
 } from './desktop-config.js'
 import {
-  assertWorkspaceChanges, changedWorkspaceFields, normalizeWorkspaceDefaults, replaceLaunchSettings,
-  usesDesktopDefaults, workspaceDraft, workspaceValue,
-  type DefaultsEdit, type WorkspaceChanges, type WorkspaceDefaults,
+  assertWorkspaceChanges,
+  changedWorkspaceFields,
+  type DefaultsEdit,
+  normalizeWorkspaceDefaults,
+  replaceLaunchSettings,
+  usesDesktopDefaults,
+  type WorkspaceChanges,
+  type WorkspaceDefaults,
+  workspaceDraft,
+  workspaceValue,
 } from './workspace-defaults.js'
-import { launchChecks, prepareDefaultsEdit, workspaceRevision } from './workspace-settings-save.js'
-import { formatDesktopDiagnostics, redactDiagnosticText } from './desktop-diagnostics.js'
-import { attentionTitle,workflowAttention,type AttentionItem } from './workflow-attention.js'
+import {
+  launchChecks,
+  prepareDefaultsEdit,
+  workspaceRevision,
+} from './workspace-settings-save.js'
+import {
+  formatDesktopDiagnostics,
+  redactDiagnosticText,
+} from './desktop-diagnostics.js'
+import {
+  type AttentionItem,
+  attentionTitle,
+  workflowAttention,
+} from './workflow-attention.js'
 import { WorkflowResources } from './workflow-resources.js'
 import { WorkflowNotifications } from './workflow-notifications.js'
 import { isWorktreeTimeoutMinutes } from './worktree-timeout.js'
 import {
+  type DesktopWorktreeState,
   inspectDesktopWorktree,
   isWorktreeCleanupMode,
   removalIsSafe,
   removeDesktopWorktree,
   worktreeCleanupDecision,
   worktreeCleanupPrompt,
-  type DesktopWorktreeState,
 } from './session-worktree-cleanup.js'
 import { evidenceReader } from './pr-test-evidence.js'
-import { appendBoundedLog, pruneSessionLogDirectories } from './log-retention.js'
 import {
-  EMPTY_COPILOT_CAPABILITIES,
-  discoverCopilotCapabilities,
-  runCopilotCommand,
+  appendBoundedLog,
+  pruneSessionLogDirectories,
+} from './log-retention.js'
+import {
   type CopilotCapabilities,
+  discoverCopilotCapabilities,
+  EMPTY_COPILOT_CAPABILITIES,
+  runCopilotCommand,
 } from './copilot-command.js'
 import {
+  type CopilotMaintenanceState,
   DEFAULT_COPILOT_MAINTENANCE_STATE,
   installCopilotCli,
   updateCopilotCli,
-  type CopilotMaintenanceState,
 } from './copilot-maintenance.js'
 import {
+  type CopilotAutoUpdateState,
   isCopilotUpdateChannel,
   readCopilotAutoUpdate,
   writeCopilotAutoUpdate,
-  type CopilotAutoUpdateState,
 } from './copilot-auto-update.js'
 import {
-  DEFAULT_COPILOT_RESOURCES_STATE,
   buildPluginInstallArgs,
   buildRemoteMcpAddArgs,
   buildResourceMutationArgs,
   buildSkillInstallArgs,
+  type CopilotResourcesState,
+  DEFAULT_COPILOT_RESOURCES_STATE,
   isCopilotResourceAction,
   isCopilotResourceKind,
-  type CopilotResourcesState,
 } from './copilot-resources.js'
 import { isLauncherShellUrl } from './renderer-trust.js'
-import { isLocalFilesystemPath, isPathWithinRoot, isSessionTabId, parseSafeHttpUrl } from './external-targets.js'
-import { composeFileQuote, readFileQuote } from './file-quote.js'
-import { collectionAliases, editCollections, resolveMembers, type CollectionAction } from './session-collections.js'
+import {
+  isLocalFilesystemPath,
+  isPathWithinRoot,
+  isSessionTabId,
+  parseSafeHttpUrl,
+} from './external-targets.js'
+import {
+  composeFileQuote,
+  readFileQuote,
+} from './file-quote.js'
+import {
+  type CollectionAction,
+  collectionAliases,
+  editCollections,
+  resolveMembers,
+} from './session-collections.js'
 import type { FileQuote } from './source-selection.js'
-import { checkedWslEmail, emailAttachmentFromBytes, previewWslEmail, fileOpenable, normalizeRelativePath, isInsideFolder, isSameFolder, locateInRoots, readViewerAsset, readEmailAttachment, readFileAsset, readFileView, resolveInRoot, type FileViewResult, type OpenFileResult } from './file-view.js'
-import { isWorkspaceFolderRoot, listWorkspaceFolder, workspaceFolderEntry, type WorkspaceFolderOpenResult } from './workspace-folder.js'
-import { copyWorkspaceFile, writeFileReference } from './file-clipboard.js'
-import { validCopySize, verifiedWslPath, wslCopyPath, wslOpenable } from './wsl-file-copy.js'
-import { openStagedEmailAttachment, pruneEmailAttachments } from './email-attachment-staging.js'
+import {
+  checkedWslEmail,
+  emailAttachmentFromBytes,
+  fileOpenable,
+  type FileViewResult,
+  isInsideFolder,
+  isSameFolder,
+  locateInRoots,
+  normalizeRelativePath,
+  type OpenFileResult,
+  previewWslEmail,
+  readEmailAttachment,
+  readFileAsset,
+  readFileView,
+  readViewerAsset,
+  resolveInRoot,
+} from './file-view.js'
+import {
+  isWorkspaceFolderRoot,
+  listWorkspaceFolder,
+  workspaceFolderEntry,
+  type WorkspaceFolderOpenResult,
+} from './workspace-folder.js'
+import {
+  copyWorkspaceFile,
+  writeFileReference,
+} from './file-clipboard.js'
+import {
+  validCopySize,
+  verifiedWslPath,
+  wslCopyPath,
+  wslOpenable,
+} from './wsl-file-copy.js'
+import {
+  openStagedEmailAttachment,
+  pruneEmailAttachments,
+} from './email-attachment-staging.js'
 import { spawnNodePty } from './node-pty-backend.js'
 import { GitService } from './git-service.js'
 import { projectActivity } from './git-branch.js'
-import { GitRunner, resolveGitExecutable } from './git-runner.js'
-import { CheckpointStore, clearCheckpointFolder } from './checkpoint-store.js'
+import {
+  GitRunner,
+  resolveGitExecutable,
+} from './git-runner.js'
+import {
+  CheckpointStore,
+  clearCheckpointFolder,
+} from './checkpoint-store.js'
 import { TurnCheckpoints } from './turn-checkpoints.js'
-import { checkpointGate, resolveCheckpointTarget } from './turn-checkpoint-target.js'
+import {
+  checkpointGate,
+  resolveCheckpointTarget,
+} from './turn-checkpoint-target.js'
 import { GitTrustStore } from './git-trust.js'
 import { registerGitIpc } from './git-ipc.js'
 import type { GitIpcEvent } from './git-ipc.js'
-import { GitDiffNotesService, removeWorkspaceGitDiffNotes, type GitDiffContextReport, type GitDiffNotesChangedEvent, type GitNotesRequestOutcome } from './git-diff-notes.js'
-import { composeAddDiffNotesPrompt, composeNoteQuestionPrompt } from './git-prompt.js'
-import type { GitDiffView, GitRepoStatusView } from './git-types.js'
+import {
+  type GitDiffContextReport,
+  type GitDiffNotesChangedEvent,
+  GitDiffNotesService,
+  type GitNotesRequestOutcome,
+  removeWorkspaceGitDiffNotes,
+} from './git-diff-notes.js'
+import {
+  composeAddDiffNotesPrompt,
+  composeNoteQuestionPrompt,
+} from './git-prompt.js'
+import type {
+  GitDiffView,
+  GitRepoStatusView,
+} from './git-types.js'
 import { configureWindowsProcessWatchdogReporter } from './windows-process-watchdog.js'
-import { describeProcessExit, observeProcessFailures, ReloadBudget } from './process-diagnostics.js'
+import {
+  describeProcessExit,
+  observeProcessFailures,
+  ReloadBudget,
+} from './process-diagnostics.js'
 import { fanOutReadiness } from './fan-out-readiness.js'
 import { runWslFanOut } from './wsl-fan-out.js'
-import type { WslFanOutPaste, WslFanOutRequest } from './types.js'
-import { PERMISSION_PRESET_INFO, assertPermissionPresetSupported, buildPermissionArgs, isPermissionPreset, permissionCompatibilityWarning, type PermissionCapabilities, type PermissionPreset } from './permission-presets.js'
-import { describeSessionPermission, type SessionPermissionMode } from './permission-modes.js'
+import type {
+  WslFanOutPaste,
+  WslFanOutRequest,
+} from './types.js'
 import {
+  assertPermissionPresetSupported,
+  buildPermissionArgs,
+  isPermissionPreset,
+  PERMISSION_PRESET_INFO,
+  type PermissionCapabilities,
+  permissionCompatibilityWarning,
+  type PermissionPreset,
+} from './permission-presets.js'
+import {
+  describeSessionPermission,
+  type SessionPermissionMode,
+} from './permission-modes.js'
+import {
+  type CopilotProviderConfig,
   isCopilotProviderType,
   providerEnvironment,
   validateProviderConfig,
-  type CopilotProviderConfig,
 } from './provider-config.js'
-import { PtySession, type PtySessionExit } from './pty-session.js'
-import { AntigravitySessionDiscovery, CodexSessionDiscovery, agentCliHelp, codexAcceptsMcpOverride, antigravityConversationInFolder, antigravityDataRoot, antigravitySessionStored, claudeProjectTrusted, claudeSessionCwd, claudeSessionStored, codexSessionCwd, codexSessionsRoot, buildAgentCliArgs, resolveAgentCli, storedOtherCliConfig, type AgentCliResolution } from './agent-cli.js'
+import {
+  PtySession,
+  type PtySessionExit,
+} from './pty-session.js'
+import {
+  agentCliHelp,
+  type AgentCliResolution,
+  antigravityConversationInFolder,
+  antigravityDataRoot,
+  AntigravitySessionDiscovery,
+  antigravitySessionStored,
+  buildAgentCliArgs,
+  claudeProjectTrusted,
+  claudeSessionCwd,
+  claudeSessionStored,
+  codexAcceptsMcpOverride,
+  codexSessionCwd,
+  CodexSessionDiscovery,
+  codexSessionsRoot,
+  resolveAgentCli,
+  storedOtherCliConfig,
+} from './agent-cli.js'
 import { createOtherCliCache } from './agent-cli-cache.js'
 import { ModelCatalogCache } from './model-catalog-cache.js'
-import { readCopilotModelCatalog, readOtherCliModelCatalog, type CliModelOption } from './cli-model-catalog.js'
-import { configureAntigravityMeetingMcp } from './antigravity-mcp.js'
-import { bundledSkillInstalled, cliHasExplicitEnvOverride, cliSkillsLocations, provisionExistingCliPrWorkflowSkills, provisionPrWorkflowSkillsForCli } from './pr-workflow-skills.js'
 import {
-  desktopReviewerWorkspaces, resolveReviewerEntries, reviewerCatalogClis, reviewerWorkspaceModels, saveWithReviewerCatalogs,
-  validateDesktopReviewerModels, validateReviewerEntries, validateReviewerModelOverrides,
-  emptyReviewerOverrideError, setWorkspaceReviewers, validateWorkspaceReviewerEntries, workspaceOwnReviewers, workspaceReviewerList,
+  type CliModelOption,
+  readCopilotModelCatalog,
+  readOtherCliModelCatalog,
+} from './cli-model-catalog.js'
+import { configureAntigravityMeetingMcp } from './antigravity-mcp.js'
+import {
+  bundledSkillInstalled,
+  cliHasExplicitEnvOverride,
+  cliSkillsLocations,
+  provisionExistingCliPrWorkflowSkills,
+  provisionPrWorkflowSkillsForCli,
+} from './pr-workflow-skills.js'
+import {
+  desktopReviewerWorkspaces,
+  emptyReviewerOverrideError,
+  type ResolvedReviewer,
+  resolveReviewerEntries,
+  reviewerCatalogClis,
+  type ReviewerEntry,
+  type ReviewerModelCatalogs,
   reviewersCheckedOnSave,
-  type ResolvedReviewer, type ReviewerEntry, type ReviewerModelCatalogs,
+  reviewerWorkspaceModels,
+  saveWithReviewerCatalogs,
+  setWorkspaceReviewers,
+  validateDesktopReviewerModels,
+  validateReviewerEntries,
+  validateReviewerModelOverrides,
+  validateWorkspaceReviewerEntries,
+  workspaceOwnReviewers,
+  workspaceReviewerList,
 } from './reviewer-settings.js'
-import { OTHER_CLIS, SESSION_CLIS, isReviewerCli, sessionCliLabel, type OtherCli, type ReviewerCli, type SessionCli, type SessionCliChoice } from './session-cli.js'
-import { nativeCliUpdatesDisabledByEnvironment, withNativeCliUpdatePreference } from './cli-update-preferences.js'
-import { checkCodexNpmUpdate, type CodexUpdateState } from './codex-npm-update.js'
+import {
+  isReviewerCli,
+  OTHER_CLIS,
+  type OtherCli,
+  type ReviewerCli,
+  SESSION_CLIS,
+  type SessionCli,
+  type SessionCliChoice,
+  sessionCliLabel,
+} from './session-cli.js'
+import {
+  nativeCliUpdatesDisabledByEnvironment,
+  withNativeCliUpdatePreference,
+} from './cli-update-preferences.js'
+import {
+  checkCodexNpmUpdate,
+  type CodexUpdateState,
+} from './codex-npm-update.js'
 import { constantTimeTokenEqual } from '../cli/runtime-core.js'
 import { killProcessTree } from './process-tree.js'
 import {
   fetchForgePullEvidence,
-  hashSeatReceiptToken,
-  resolveTrustedForgeEndpoint,
-  reviewOriginMatchesPull,
-  resolveVerifiedForgeKind,
-  verifySeatOutcomeFromSnapshot,
-  hasPrReviewLimitRecord,
   type ForgePullEvidenceSnapshot,
-  type ParsedForgeEndpoint,
+  hashSeatReceiptToken,
+  hasPrReviewLimitRecord,
   isVerifiedGitea,
+  type ParsedForgeEndpoint,
+  resolveTrustedForgeEndpoint,
+  resolveVerifiedForgeKind,
+  reviewOriginMatchesPull,
+  verifySeatOutcomeFromSnapshot,
 } from './pr-forge-evidence.js'
 import {
   buildCopilotOneShotReviewerArgs,
   buildOtherCliReviewerCliArgs,
-  otherCliReviewerOneShot,
-  claudeBypassesPermissions,
-  claudeTrustFolderForCheckout,
-  interactiveSeatsToReconcile,
   buildReviewerBrief,
   CLAUDE_REVIEWER_SETTINGS_FILE,
+  claudeBypassesPermissions,
+  claudeTrustFolderForCheckout,
   cleanupReviewerSeatCredentials,
+  discloseAgentConfigs,
+  interactiveSeatsToReconcile,
   normalizePullUrlKey,
+  otherCliReviewerOneShot,
   parseAnyPullRequestInput,
   prReviewAndFixRequest,
   prReviewRoundLimitHeading,
   prReviewRoundLimitReached,
   reconcileSeatWithEvidenceLoader,
-  submitSeatReceipt,
   recoverSweptReviewerCredentials,
   repositoryLabelFromOrigin,
   resolveCopilotReviewerPreset,
@@ -283,158 +772,480 @@ import {
   shutdownActiveReviewerSeats,
   snapshotReviewerSeat,
   snapshotReviewerSeats,
-  TempReviewerRegistry,
+  submitSeatReceipt,
   type TempReviewerGroup,
+  TempReviewerRegistry,
   type TempReviewerSeat,
   undisclosedAgentConfigs,
-  discloseAgentConfigs,
 } from './pr-temp-reviewers.js'
 import {
-  MEETING_REVIEWER_BRIEF_FILE, MeetingReviewerError, MeetingReviewerRegistry, meetingCopilotPrimer, meetingSeatStallReason, meetingReviewerBrief, meetingReviewerPromptLine,
-  type MeetingReviewerGroup, type MeetingReviewerSeat,
+  MEETING_REVIEWER_BRIEF_FILE,
+  meetingCopilotPrimer,
+  meetingReviewerBrief,
+  MeetingReviewerError,
+  type MeetingReviewerGroup,
+  meetingReviewerPromptLine,
+  MeetingReviewerRegistry,
+  type MeetingReviewerSeat,
+  meetingSeatStallReason,
 } from './meeting-reviewers.js'
-import { StripRetention, parseStripHideRequest, windowReviewerGroups } from './strip-retention.js'
-import { buildOtherCliLaunchArgs, conversationProcessArgs, helpListsFlag, incompatibleOtherCliFields, otherCliModelSelection, validateOtherCliConfig, withoutUnusableSelection, type IncompatibleField, type PerCliConfig } from './agent-cli-settings.js'
-import { assertAntigravityForkVersion, checkAntigravityForkStore, forkAntigravitySession } from './antigravity-fork.js'
-import { codexSideChatRootArgs, forkCodexThread } from './codex-side-chat.js'
-import { supportsSessionFork, isForkSessionId } from './copilot-rpc.js'
 import {
-  catalogNativeKey, closeBinding, type CloseIntent, type RecentClose, isCatalogTab, normalizeCatalogId, normalizeSessionSummary, pageDesktopSessions,
-  readDesktopSessionArchive, readDesktopSessionQuery, recordDesktopSessionClose,
-  type ClosedDesktopSession, type DesktopSessionArchive, type DesktopSessionRow, type DesktopSessionsPage,
+  parseStripHideRequest,
+  StripRetention,
+  windowReviewerGroups,
+} from './strip-retention.js'
+import {
+  buildOtherCliLaunchArgs,
+  conversationProcessArgs,
+  helpListsFlag,
+  type IncompatibleField,
+  incompatibleOtherCliFields,
+  otherCliModelSelection,
+  type PerCliConfig,
+  validateOtherCliConfig,
+  withoutUnusableSelection,
+} from './agent-cli-settings.js'
+import {
+  assertAntigravityForkVersion,
+  checkAntigravityForkStore,
+  forkAntigravitySession,
+} from './antigravity-fork.js'
+import {
+  codexSideChatRootArgs,
+  forkCodexThread,
+} from './codex-side-chat.js'
+import {
+  isForkSessionId,
+  supportsSessionFork,
+} from './copilot-rpc.js'
+import {
+  catalogNativeKey,
+  closeBinding,
+  type ClosedDesktopSession,
+  type CloseIntent,
+  type DesktopSessionArchive,
+  type DesktopSessionRow,
+  type DesktopSessionsPage,
+  isCatalogTab,
+  normalizeCatalogId,
+  normalizeSessionSummary,
+  pageDesktopSessions,
+  readDesktopSessionArchive,
+  readDesktopSessionQuery,
+  type RecentClose,
+  recordDesktopSessionClose,
 } from './desktop-session-catalog.js'
-import { isReopenShortcut, readRestoredTabs, workspaceRoomProblem } from './desktop-config.js'
-import { copilotSessionRoot, forkSessionSnapshot } from './session-fork.js'
-import { readSessionStart, worktreeNameFor } from './session-store-discovery.js'
-import { listStoredSessions, readStoredSession, storedSessionCwd, type SessionCatalogCache, type StoredSession } from './session-catalog.js'
-import { isRemoteSessionId, isValidSessionId } from './session-id.js'
-import { createOtherCliWorktree } from './session-worktree-launch.js'
-import { newSessionOptions, newSessionTitle, type NewSessionOptions } from './session-name.js'
-import { linuxFoldersOverlap, savedWslWorktree, wslChosenWorktree, wslWorktreeChoice, wslWorktreeHolding, wslWorktreeList } from './wsl-worktree-workspace.js'
-import { MAX_COPILOT_NAME_CHARS, PromptDraft, nameSyncAction, readCopilotSessionName, renameCommand, type CopilotSessionName } from './session-name-sync.js'
 import {
-  sessionTaskBlocker,
-  sessionTaskDecision,
-  taskPasteSequence,
+  isReopenShortcut,
+  readRestoredTabs,
+  workspaceRoomProblem,
+} from './desktop-config.js'
+import {
+  copilotSessionRoot,
+  forkSessionSnapshot,
+} from './session-fork.js'
+import {
+  readSessionStart,
+  worktreeNameFor,
+} from './session-store-discovery.js'
+import {
+  listStoredSessions,
+  readStoredSession,
+  type SessionCatalogCache,
+  type StoredSession,
+  storedSessionCwd,
+} from './session-catalog.js'
+import {
+  isRemoteSessionId,
+  isValidSessionId,
+} from './session-id.js'
+import { createOtherCliWorktree } from './session-worktree-launch.js'
+import {
+  type NewSessionOptions,
+  newSessionOptions,
+  newSessionTitle,
+} from './session-name.js'
+import {
+  linuxFoldersOverlap,
+  savedWslWorktree,
+  wslChosenWorktree,
+  wslWorktreeChoice,
+  wslWorktreeHolding,
+  wslWorktreeList,
+} from './wsl-worktree-workspace.js'
+import {
+  type CopilotSessionName,
+  MAX_COPILOT_NAME_CHARS,
+  nameSyncAction,
+  PromptDraft,
+  readCopilotSessionName,
+  renameCommand,
+} from './session-name-sync.js'
+import {
+  dialogOnScreen,
   heldKeysText,
+  isPassiveTerminalInput,
+  type NotesRequestState,
   pasteLanded,
   runNotesRequestSubmit,
   runWslNoteAskSubmit,
-  type NotesRequestState,
+  sessionTaskBlocker,
+  sessionTaskDecision,
   type SessionTaskSend,
+  taskPasteSequence,
   type WslNoteAskAutoSendState,
   type WslNoteAskEnterState,
   type WslNoteAskSubmitOutcome,
-  dialogOnScreen,
-  isPassiveTerminalInput,
 } from './session-task.js'
-import type { ToolPromptInsert, ToolPromptResult } from '../renderer/tool-window-state.js'
-import { readPackSource, skillPacks } from './skill-packs.js'
-import { samePackScope, type PackScope } from './pack-scope.js'
-import type { PackChange, PluginChange } from './wsl-protocol.js'
+import type {
+  ToolPromptInsert,
+  ToolPromptResult,
+} from '../renderer/tool-window-state.js'
+import {
+  readPackSource,
+  skillPacks,
+} from './skill-packs.js'
+import {
+  type PackScope,
+  samePackScope,
+} from './pack-scope.js'
+import type {
+  PackChange,
+  PluginChange,
+} from './wsl-protocol.js'
 import type { SkillPackPreview } from './skill-pack-format.js'
-import { bundledSkillsPickerShown, bundledSkillProblem, TrustScreenTracker, isPrWorkflowSkillName, skillInsertDecision, type PrWorkflowSkillName, type SkillInsertDecision, type SkillInsertOptions } from './bundled-skills.js'
-import { MeetingError, MeetingHub, joinRequest, MAX_MEETING_PARTICIPANTS, MEETING_ID_PATTERN, MEETING_STATE_FILE, realMeetingTimers, type MeetingDelivery, type MeetingView } from './meeting.js'
+import {
+  bundledSkillProblem,
+  bundledSkillsPickerShown,
+  isPrWorkflowSkillName,
+  type PrWorkflowSkillName,
+  type SkillInsertDecision,
+  skillInsertDecision,
+  type SkillInsertOptions,
+  TrustScreenTracker,
+} from './bundled-skills.js'
+import {
+  joinRequest,
+  MAX_MEETING_PARTICIPANTS,
+  MEETING_ID_PATTERN,
+  MEETING_STATE_FILE,
+  type MeetingDelivery,
+  MeetingError,
+  MeetingHub,
+  type MeetingView,
+  realMeetingTimers,
+} from './meeting.js'
 import { MAX_SESSION_CHAT_POST_CHARS } from './session-chat-types.js'
-import { DELIVERY_GRANT_MS, deliveryExpiresAt, deliveryGrantMatches, deliveryPullUrlMatches, isDeliverPrRequest, matchesDeliveryPull, readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
-import { FollowUpMeetingConfirmations, type FollowUpMatchContext, type FollowUpMeetingConfirmation } from './meeting-follow-up.js'
-import { isMeetingMaxRounds, isMeetingRoundTimeoutMinutes } from './meeting-settings.js'
-import { isMinorDeferralRounds, minorDeferralActive, minorDeferralRounds } from './review-deferral.js'
-import { isPrReviewMaxRounds, isPrReviewerTimeoutMinutes, prReviewerTimeoutOverrideMs, isPrReviewRecordId, type PrReviewerFinishOptions, type PrReviewerFinishOutcome } from './pr-review-limit.js'
-import { isPrVerificationMode, PR_VERIFICATION_LABELS, type PrVerificationMode } from './pr-verification.js'
-import { clearVerificationCopies, startVerificationAttempt } from './pr-verification-session.js'
-import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, isMaxSessionTabs } from './session-tab-limit.js'
+import {
+  DELIVERY_GRANT_MS,
+  deliveryExpiresAt,
+  type DeliveryGrant,
+  deliveryGrantMatches,
+  deliveryPullUrlMatches,
+  type DeliveryTarget,
+  isDeliverPrRequest,
+  matchesDeliveryPull,
+  readDeliveryTarget,
+} from './deliver-pr.js'
+import {
+  type FollowUpMatchContext,
+  type FollowUpMeetingConfirmation,
+  FollowUpMeetingConfirmations,
+} from './meeting-follow-up.js'
+import {
+  isMeetingMaxRounds,
+  isMeetingRoundTimeoutMinutes,
+} from './meeting-settings.js'
+import {
+  isMinorDeferralRounds,
+  minorDeferralActive,
+  minorDeferralRounds,
+} from './review-deferral.js'
+import {
+  isPrReviewerTimeoutMinutes,
+  isPrReviewMaxRounds,
+  isPrReviewRecordId,
+  type PrReviewerFinishOptions,
+  type PrReviewerFinishOutcome,
+  prReviewerTimeoutOverrideMs,
+} from './pr-review-limit.js'
+import {
+  isPrVerificationMode,
+  PR_VERIFICATION_LABELS,
+  type PrVerificationMode,
+} from './pr-verification.js'
+import {
+  clearVerificationCopies,
+  startVerificationAttempt,
+} from './pr-verification-session.js'
+import {
+  DEFAULT_MAX_SESSION_TABS,
+  isMaxSessionTabs,
+  MAX_MAX_SESSION_TABS,
+} from './session-tab-limit.js'
 import { MeetingOutbox } from './meeting-delivery.js'
 import { MeetingWrites } from './meeting-writes.js'
-import { guestContactKey, GuestStallNotices, meetingStalls, meetingWaitingOn, type GuestContact } from './meeting-contact.js'
-import { MeetingTurnReader, confirmedMeetingReply, promptFirstLine, verifiedMeetingReply, type CompletedTurn } from './meeting-turns.js'
-import { NativeLocalHosts, type NativeHostOwner, type NativeHostTab, type NativeRelayCommand } from './native-local-host.js'
-import { SessionActivityTracker } from './session-activity.js'
-import { MEETING_MARKER_PREFIX, MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS, cleanRole, cleanTopic, nativeChangesCall, nativeLocalReviewMessage, roundPaths } from './meeting-messages.js'
 import {
-  GUEST_ENDPOINT_FILE, GUEST_HELPER, GUEST_HELPER_SH, GUEST_ID_PATTERN, GUEST_MCP_SERVER_NAME, GUEST_SEATS_FILE, GuestMailbox, guestHelperCommand, guestHostInvitation, guestInvitation,
-  cleanGuestName, guestDeliveryText, guestSeatFolder, handleGuestRequest, materialPage, PAGE_OFFSET_ERROR, type GuestDeps, type GuestSeat,
+  type GuestContact,
+  guestContactKey,
+  GuestStallNotices,
+  meetingStalls,
+  meetingWaitingOn,
+} from './meeting-contact.js'
+import {
+  type CompletedTurn,
+  confirmedMeetingReply,
+  MeetingTurnReader,
+  promptFirstLine,
+  verifiedMeetingReply,
+} from './meeting-turns.js'
+import {
+  type NativeHostOwner,
+  type NativeHostTab,
+  NativeLocalHosts,
+  type NativeRelayCommand,
+} from './native-local-host.js'
+import { SessionActivityTracker } from './session-activity.js'
+import {
+  cleanRole,
+  cleanTopic,
+  MAX_MEETING_POST_CHARS,
+  MAX_MEETING_REPLY_CHARS,
+  MEETING_MARKER_PREFIX,
+  nativeChangesCall,
+  nativeLocalReviewMessage,
+  roundPaths,
+} from './meeting-messages.js'
+import {
+  cleanGuestName,
+  GUEST_ENDPOINT_FILE,
+  GUEST_HELPER,
+  GUEST_HELPER_SH,
+  GUEST_ID_PATTERN,
+  GUEST_MCP_SERVER_NAME,
+  GUEST_SEATS_FILE,
+  guestDeliveryText,
+  type GuestDeps,
+  guestHelperCommand,
+  guestHostInvitation,
+  guestInvitation,
+  GuestMailbox,
+  type GuestSeat,
+  guestSeatFolder,
+  handleGuestRequest,
+  materialPage,
+  PAGE_OFFSET_ERROR,
 } from './meeting-guests.js'
-import { DEFAULT_GUEST_MCP_PORT, GuestMcpServer } from './meeting-guest-mcp.js'
-import { guestWakeText, queueCodexWake } from './meeting-guest-wake.js'
+import {
+  DEFAULT_GUEST_MCP_PORT,
+  GuestMcpServer,
+} from './meeting-guest-mcp.js'
+import {
+  guestWakeText,
+  queueCodexWake,
+} from './meeting-guest-wake.js'
 import { folderChanges } from './meeting-folder-changes.js'
-import { MeetingControlServer, prepareMeetingSessionEnvironment, pruneMeetingFolders, writeMeetingFile, type MeetingCommand, type MeetingRequest, type MeetingResponse, type MeetingStartReceipt } from './meeting-session.js'
-import { GitResolverClaims, type SessionState } from './git-resolver.js'
-import { containsCheckout, localReviewFolder, nestedPrCheckout, nonGitWorkspace } from './pr-review-checkout.js'
-import { inspectSessionWorktree, listLinkedWorktrees, readWorktreeBranch, resolveLinkedWorktree, resolveProjectWorktree, sameFolderOnDisk } from './git-discovery.js'
-import type { DesktopSessionTab, FanOutResult, SessionFolderMissing, SessionWorktreeInfo } from './types.js'
-import { nearestExistingParent, repairedWorkspaceName, sessionFolderProblem, validateReplacement, type ReplacementChecks } from './folder-recovery.js'
+import {
+  type MeetingCommand,
+  MeetingControlServer,
+  type MeetingRequest,
+  type MeetingResponse,
+  type MeetingStartReceipt,
+  prepareMeetingSessionEnvironment,
+  pruneMeetingFolders,
+  writeMeetingFile,
+} from './meeting-session.js'
+import {
+  GitResolverClaims,
+  type SessionState,
+} from './git-resolver.js'
+import {
+  containsCheckout,
+  localReviewFolder,
+  nestedPrCheckout,
+  nonGitWorkspace,
+} from './pr-review-checkout.js'
+import {
+  inspectSessionWorktree,
+  listLinkedWorktrees,
+  readWorktreeBranch,
+  resolveLinkedWorktree,
+  resolveProjectWorktree,
+  sameFolderOnDisk,
+} from './git-discovery.js'
+import type {
+  DesktopSessionTab,
+  FanOutResult,
+  SessionFolderMissing,
+  SessionWorktreeInfo,
+} from './types.js'
+import {
+  nearestExistingParent,
+  repairedWorkspaceName,
+  type ReplacementChecks,
+  sessionFolderProblem,
+  validateReplacement,
+} from './folder-recovery.js'
 import { realPathNative } from './real-path.js'
 import { loopbackPeerPid } from './loopback-peer.js'
-import { MeetingGrants, type GrantAnswer, type GrantQuestion } from './meeting-grants.js'
-import { hostPath, isSameOrInside, samePath } from './host-path.js'
-import { desktopPosixPath } from './posix-executables.js'
-import { linuxAutostartEnabled, setLinuxAutostart } from './linux-autostart.js'
 import {
-  assertSideChatFlags, CLAUDE_SIDE_CHAT_ARGS, isSideChatOtherCli, otherCliSideChatWarning, sideChatProfile, SIDE_CHAT_PERMISSION_WARNING,
+  type GrantAnswer,
+  type GrantQuestion,
+  MeetingGrants,
+} from './meeting-grants.js'
+import {
+  hostPath,
+  isSameOrInside,
+  samePath,
+} from './host-path.js'
+import { desktopPosixPath } from './posix-executables.js'
+import {
+  linuxAutostartEnabled,
+  setLinuxAutostart,
+} from './linux-autostart.js'
+import {
+  assertSideChatFlags,
+  CLAUDE_SIDE_CHAT_ARGS,
+  isSideChatOtherCli,
+  otherCliSideChatWarning,
+  SIDE_CHAT_PERMISSION_WARNING,
   type SideChatOtherCli,
+  sideChatProfile,
 } from './side-chat.js'
-import { resolveCopilotBinary, windowsSystemDirectory, windowsSystemExecutable, withCopilotPathAdditions } from './resolve-copilot.js'
-import { runProbe, stopBackgroundExec } from './background-exec.js'
+import {
+  resolveCopilotBinary,
+  windowsSystemDirectory,
+  windowsSystemExecutable,
+  withCopilotPathAdditions,
+} from './resolve-copilot.js'
+import {
+  runProbe,
+  stopBackgroundExec,
+} from './background-exec.js'
 import { stopBackgroundGit } from './background-exec-git.js'
 import { stopPipedProcesses } from './piped-process.js'
-import { hasWindowsPtys, stopWindowsPtys } from './windows-pty.js'
-import { buildResumeArgs, isResumeMode, type ResumeMode } from './resume-args.js'
+import {
+  hasWindowsPtys,
+  stopWindowsPtys,
+} from './windows-pty.js'
+import {
+  buildResumeArgs,
+  isResumeMode,
+  type ResumeMode,
+} from './resume-args.js'
 import {
   checkedSessionLaunchArgs,
   normalizeSessionLaunchConfig,
   type SessionLaunchConfig,
 } from './session-launch.js'
 import {
-  SecureCredentialStore,
+  type CredentialName,
   isCredentialName,
   protectedStorage,
   secretEnvArgs,
+  SecureCredentialStore,
   withoutSensitiveEnvironment,
-  type CredentialName,
 } from './secure-credentials.js'
 import {
-  EMPTY_TABS_STATE,
-  MAX_TEMP_REVIEWER_TABS,
   activateTab,
   activeWorkspaceFor,
   addDormantTab,
   adoptCopilotTitle,
-  confirmTabRename,
   closeTab,
+  confirmTabRename,
   createBackgroundTab,
   createTab,
+  EMPTY_TABS_STATE,
   fanOutAvailableSlots,
+  MAX_TEMP_REVIEWER_TABS,
+  ownedSessionWorktree,
   regularTabCount,
   renameTab,
   setTabLaunchConfig,
-  setTabProcessId,
   setTabPermissionMode,
+  setTabProcessId,
   setTabSessionId as updateTabSessionId,
   setTabStatus,
+  type TabsState,
   tempReviewerTabCount,
   touchTab,
   visibleSessionTabs,
-  ownedSessionWorktree,
-  type TabsState,
 } from './session-tab-machine.js'
 import { SessionNavigation } from './session-navigation.js'
-import type { CopilotResolution, DesktopEvent, DesktopSendAvailability, DesktopState, RestoredTab, RevealPathResult, SessionHistoryEntry, SidebarView, TempReviewerGroupView, WorkspaceProfile } from './types.js'
-import { discardUnopenedDeb, updateFormat } from './update-artifact.js'
-import { DesktopUpdateController, type DesktopUpdateState } from './update-controller.js'
-import { UsageService, UsageServiceUnavailableError } from './usage-service.js'
-import { terminalCleanupPending, terminalUpdateBlocked } from './terminal-update.js'
+import type {
+  CopilotResolution,
+  DesktopEvent,
+  DesktopSendAvailability,
+  DesktopState,
+  RestoredTab,
+  RevealPathResult,
+  SessionHistoryEntry,
+  SidebarView,
+  TempReviewerGroupView,
+  WorkspaceProfile,
+} from './types.js'
+import {
+  discardUnopenedDeb,
+  updateFormat,
+} from './update-artifact.js'
+import {
+  DesktopUpdateController,
+  type DesktopUpdateState,
+} from './update-controller.js'
+import {
+  UsageService,
+  UsageServiceUnavailableError,
+} from './usage-service.js'
+import {
+  terminalCleanupPending,
+  terminalUpdateBlocked,
+} from './terminal-update.js'
 import { withShutdownDeadline } from './shutdown-deadline.js'
 import { BrowserDebug } from './browser-debug.js'
-import { browserSessionPaths, prepareBrowserSessionEnvironment, protectBrowserSessionsRoot } from './browser-session.js'
+import {
+  browserSessionPaths,
+  prepareBrowserSessionEnvironment,
+  protectBrowserSessionsRoot,
+} from './browser-session.js'
 import { prepareCodexTerminalMcp } from './codex-terminal-mcp.js'
-import { supportsVoiceRetry, VOICE_RETRY_DELAYS, VOICE_START_TIMEOUT, type VoiceBaseline } from './codex-voice.js'
-import { canCopyWslSkills, sessionBrowserAllowed, sessionDesktopAllowed, sessionTerminalAllowed, wslBrowserAllowed, wslSessionToolsAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
-import { LinuxDesktopControl, prepareLinuxDesktopSession } from './linux-desktop-control.js'
-import { DesktopControl, DesktopControlError, type DesktopControlHost } from './desktop-control.js'
+import {
+  supportsVoiceRetry,
+  VOICE_RETRY_DELAYS,
+  VOICE_START_TIMEOUT,
+  type VoiceBaseline,
+} from './codex-voice.js'
+import {
+  canCopyWslSkills,
+  sessionBrowserAllowed,
+  sessionDesktopAllowed,
+  sessionTerminalAllowed,
+  type SessionToolsPolicy,
+  wslBrowserAllowed,
+  wslSessionToolsAllowed,
+} from './session-tools-policy.js'
+import {
+  LinuxDesktopControl,
+  prepareLinuxDesktopSession,
+} from './linux-desktop-control.js'
+import {
+  DesktopControl,
+  DesktopControlError,
+  type DesktopControlHost,
+} from './desktop-control.js'
 import { prepareDesktopControlSessionEnvironment } from './desktop-control-session.js'
-import { SHARED_BROWSER_PROFILE_ID, browserProfilePaths, selectBrowserProfileId } from './browser-profile.js'
-import { browserProfileHasPartition, clearBrowserStorage, pruneBrowserProfiles, pruneBrowserLaunches, removeBrowserProfileSettings, removeBrowserLaunch } from './browser-cleanup.js'
+import {
+  browserProfilePaths,
+  selectBrowserProfileId,
+  SHARED_BROWSER_PROFILE_ID,
+} from './browser-profile.js'
+import {
+  browserProfileHasPartition,
+  clearBrowserStorage,
+  pruneBrowserLaunches,
+  pruneBrowserProfiles,
+  removeBrowserLaunch,
+  removeBrowserProfileSettings,
+} from './browser-cleanup.js'
 import { shareDevtoolsSettings } from './browser-devtools-settings.js'
 import { BrowserHistory } from './browser-history.js'
 import { SitePermissions } from './browser-permissions.js'
@@ -443,10 +1254,21 @@ import type { BrowserBounds } from './browser-debug-types.js'
 import { MigrationService } from './migration-service.js'
 import { recoverMigrationReport } from './migration-import.js'
 import { assertMigrationWritersStopped } from './migration-writers.js'
-import type { MigrationChoices, MigrationSelection, WslRepair } from './migration-types.js'
+import type {
+  MigrationChoices,
+  MigrationSelection,
+  WslRepair,
+} from './migration-types.js'
 import { CliQuotaService } from './cli-quota-service.js'
-import { emptyCliQuotasState, usesHostCliQuota, type CliQuotasState } from './cli-quota-types.js'
-import type { PreparedStatusLineSpawn, StatusLineBridgeSkipReason } from './cli-statusline-bridge.js'
+import {
+  type CliQuotasState,
+  emptyCliQuotasState,
+  usesHostCliQuota,
+} from './cli-quota-types.js'
+import type {
+  PreparedStatusLineSpawn,
+  StatusLineBridgeSkipReason,
+} from './cli-statusline-bridge.js'
 
 let migrationService: MigrationService | null = null
 let pendingSessionCreations = 0
