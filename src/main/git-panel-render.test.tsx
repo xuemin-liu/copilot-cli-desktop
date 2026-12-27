@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { GitDiffView, createNoteDrafts, diffChangeSignature, diffCommentKey, diffLineKind, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
+import { CommentRecovery, GitDiffView, createCommentDraft, createNoteDrafts, diffChangeSignature, diffCommentKey, diffLineKind, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
 import { GitMarkedBar, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, applyGitNotesRequestOutcome, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
 import { GitRepoOverview, groupOverviewRepos, overviewBranchLabel, overviewStatus } from '../renderer/components/GitRepoOverview.js'
 import { UnsentText } from '../renderer/components/UnsentInput.js'
@@ -1184,6 +1184,29 @@ test('Git selection maps rendered rows to both file sides and ignores metadata-o
     block: { end: 3, label: 'old lines 5–6, new lines 7–8' } })
   assert.equal(selectedDiffRows(rows, 2, 6)?.block?.label, 'old lines 6–19, new lines 7–35')
   assert.equal(selectedDiffRows(rows, 5, 5)?.block?.label, 'old line 19')
+})
+
+test('line submissions keep one pending draft across remounts and never move an edit to changed content', async () => {
+  const draft = createCommentDraft()
+  const value = diff('@@ -1 +1 @@\n-before\n+after')
+  const comments = { items: new Map(), draft, scope: 'one', onChange: () => true, onSend: async () => true }
+  draft.open('one', value, 'new:1', 'My question')
+  let release!: (sent: boolean) => void
+  const pending = draft.submit(() => new Promise<boolean>(resolve => { release = resolve }))
+  draft.cancel()
+  draft.open('two', value, 'old:1', 'other')
+  await draft.submit(async () => assert.fail('duplicate send'))
+  assert.equal(draft.sending(), true)
+  assert.match(renderToStaticMarkup(<GitDiffView diff={{ ...value }} comments={comments} />), /Sending…/)
+  release(false)
+  await pending
+  const changed = diff(value.text.replace('after', 'new text'))
+  assert.doesNotMatch(renderToStaticMarkup(<GitDiffView diff={changed} comments={comments} />), /<textarea/)
+  assert.match(renderToStaticMarkup(<CommentRecovery draft={draft} scope="one" diff={changed} />), /My question/)
+  assert.match(renderToStaticMarkup(<CommentRecovery draft={draft} scope="two" diff={value} />), /My question/)
+  assert.match(renderToStaticMarkup(<GitDiffView diff={value} comments={comments} />), /Enter to send to Copilot/)
+  await draft.submit(async () => true)
+  assert.equal(draft.read(), null)
 })
 
 test('note submissions survive card replacement and only clear the version sent', async () => {

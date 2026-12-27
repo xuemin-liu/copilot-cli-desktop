@@ -120,6 +120,7 @@ export interface CopilotDesktopBridge {
   gitNotesClear(profileId: string, repoId: string, path: string, staged: boolean): Promise<boolean>
   gitNotesDeleteQuestion(profileId: string, repoId: string, path: string, staged: boolean, noteId: string, questionId: string): Promise<boolean>
   gitNotesRequest(report: import('../main/git-diff-notes.js').GitDiffContextReport, tabId: string): Promise<import('../main/git-diff-notes.js').GitNotesRequestOutcome>
+  gitLineAsk(report: import('../main/git-diff-notes.js').GitDiffContextReport, tabId: string, anchor: import('../main/git-diff-notes.js').GitLineAnchor, question: string): Promise<import('../main/git-diff-notes.js').GitLineAskOutcome>
   gitNotesAsk(profileId: string, repoId: string, path: string, staged: boolean, wholeFile: boolean, noteId: string, tabId: string, question: string): Promise<
     | { result: 'sent'; questionId: string }
     | { result: 'pasted'; questionId: string }
