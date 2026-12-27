@@ -3,7 +3,7 @@ import { deliveryOutcome, IssueDeliveryWorkers, type CompletedDelivery, type Del
 import { DEFAULT_CONCURRENCY, DEFAULT_DAILY_LIMIT, UTC_DAY, increasedLimit, startsToday, validConcurrency, validDailyLimit, type DailyLimit, type ProjectCapacity } from './automation-limits.js'
 import { validDelivery, validPullReview, type IssueDelivery, type PullReview } from './automation-delivery.js'
 import { DatabaseSync } from 'node:sqlite'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
 import { validGithubRepository, type GithubApi } from './workflow-github.js'
 import { AUTOMATION_TEMPLATES,AssignmentMemory,automationActorKind,investigationDigest,readAutomationEvents,replacementVersion,resolveAutomationActors,type AssignedIssueRead,type AutomationActor,type AutomationEvent,type AutomationTemplate } from './workflow-automation-source.js'
@@ -39,7 +39,7 @@ export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectI
   deliveryCompleted?(live:LiveDelivery, evidence:CompletedDelivery):void
   closeCompleted?(allowed:(project:string)=>boolean):Promise<void>
   source?: OpenSource
-  scopeKey(projectId:string,delivery?:IssueDelivery,pullReview?:PullReview):string|null;
+  scopeKey(projectId:string,delivery?:IssueDelivery,pullReview?:PullReview,savedKey?:string):string|null;
   /** The chat queue that reviews new pull requests: loaded first, then asked in the same turn as the write it guards. */
   loadReviewQueue?():Promise<void>;reviewQueueOn?(repository:string):boolean;
   /**
@@ -51,6 +51,27 @@ export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectI
   elapsed?:()=>number}
 /** A rule whose sessions can act: they open a normal session in their own worktree instead of a restricted investigation. */
 export const sessionAction=(rule:Pick<AutomationRule,'delivery'|'pullReview'>):IssueDelivery|PullReview|undefined=>rule.delivery??rule.pullReview
+
+/** Older rules that allowed merging appended false. Match either encoding of the live settings even after a rewrite. */
+export function deliveryScopeKey(snapshot:unknown, choice:IssueDelivery, savedKey?:string):string {
+  const scope=['deliver-pr',snapshot,choice.cli,choice.model,choice.reasoningEffort]
+  const hash=(parts:unknown[])=>createHash('sha256').update(JSON.stringify(parts)).digest('hex')
+  const key=hash(scope)
+  if(savedKey && savedKey!==key && savedKey===hash([...scope,false]))return savedKey
+  return key
+}
+
+/** Only persisted issue deliveries can contain the retired checkbox. Keep all other validation strict. */
+function storedDelivery(value:unknown):IssueDelivery {
+  if(value && typeof value==='object' && Object.hasOwn(value,'requireMergeApproval')){
+    const {requireMergeApproval,...choice}=value as Record<string,unknown>
+    if(typeof requireMergeApproval!=='boolean')throw new Error('Invalid stored issue delivery')
+    value=choice
+  }
+  if(!validDelivery(value))throw new Error('Invalid stored issue delivery')
+  return value
+}
+
 const WORKTREE_NAME=/^desktop-[a-z0-9-]{1,60}$/
 const DRAFT_RECHECK_MS=120_000
 /** Observed instead of a version: a new pull request that has no preview yet, and one that was closed before it got one. */
@@ -281,7 +302,7 @@ export class WorkflowAutomations {
     this.checking.add(rule.id)
     try{await this.dispatch(rule,preview,true)}finally{this.checking.delete(rule.id)}
   }
-  private scope(rule:AutomationRule):string|null {return this.host.scopeKey(rule.projectId,rule.delivery,rule.pullReview)}
+  private scope(rule:AutomationRule):string|null {return this.host.scopeKey(rule.projectId,rule.delivery,rule.pullReview,rule.scopeKey)}
   /** Whether a rule set to Automatic reviews this repository's new pull requests. The chat queue then leaves them alone. */
   reviewsNewPulls(repository:string):boolean {
     return this.rules().some(rule=>rule.pullReview&&rule.mode==='automatic'&&rule.repository===repository.toLowerCase())
@@ -659,7 +680,8 @@ export class WorkflowAutomations {
   private savePreview(p:AutomationPreview):void {this.writePreview(p);this.host.changed()}
   private ruleValue(value:string):AutomationRule {
     const r=JSON.parse(value) as AutomationRule
-    if(!r||(r.template==='opened-pr')!==(r.pullReview!==undefined)||(r.pullReview!==undefined&&!validPullReview(r.pullReview))||(r.delivery!==undefined&&(r.template!=='assigned-issue'||!validDelivery(r.delivery)))||!/^[-a-f0-9]{36}$/.test(r.id)||!/^[-a-f0-9]{36}$/.test(r.revision)||typeof r.projectId!=='string'||!validGithubRepository(r.repository)
+    if(r?.delivery!==undefined)r.delivery=storedDelivery(r.delivery)
+    if(!r||(r.template==='opened-pr')!==(r.pullReview!==undefined)||(r.pullReview!==undefined&&!validPullReview(r.pullReview))||(r.delivery!==undefined&&r.template!=='assigned-issue')||!/^[-a-f0-9]{36}$/.test(r.id)||!/^[-a-f0-9]{36}$/.test(r.revision)||typeof r.projectId!=='string'||!validGithubRepository(r.repository)
       ||!AUTOMATION_TEMPLATES.includes(r.template)||!['off','preview','automatic'].includes(r.mode)||!Array.isArray(r.actors)||r.actors.length>10
       ||!r.actors.every(a=>Number.isSafeInteger(a.id)&&a.id>0&&typeof a.login==='string'&&/^[a-zA-Z0-9-]+(?:\[bot\])?$/.test(a.login)&&a.kind===automationActorKind(r.template))
       ||typeof r.scopeKey!=='string'||!/^[a-f0-9]{64}$/.test(r.scopeKey)||!r.seen||Object.keys(r.seen).length>1000||!Object.entries(r.seen).every(([k,v])=>k.startsWith('github/')&&k.length<=300&&/^[a-f0-9]{64}$/.test(v))
@@ -670,7 +692,8 @@ export class WorkflowAutomations {
   }
   private previewValue(value:string):AutomationPreview {
     const p=JSON.parse(value) as AutomationPreview
-    if(!p||(p.delivery!==undefined&&!validDelivery(p.delivery))
+    if(p?.delivery!==undefined)p.delivery=storedDelivery(p.delivery)
+    if(!p
       ||(p.pullReview!==undefined&&(!!p.delivery||!validPullReview(p.pullReview)))
       ||(p.worktreeName!==undefined&&(!p.pullReview||typeof p.worktreeName!=='string'||!WORKTREE_NAME.test(p.worktreeName)))
       ||(p.needsPerson!==undefined&&(!p.pullReview||!['start','rule'].includes(p.needsPerson)))

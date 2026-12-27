@@ -48,7 +48,7 @@ export const BUNDLED_SKILL_INFO: Record<PrWorkflowSkillName, BundledSkillInfo> =
     argument: { hint: 'the shared goal and who should work on each part', example: 'coordinate the settings migration across the app and tests' },
   },
   'deliver-pr': {
-    summary: 'Take one task from a reviewed plan to a merged pull request: plan meeting, implementation, PR review and merge.',
+    summary: 'Review the plan, implement the task, review and merge its pull request, then clean up the merged task branches when safe.',
     argument: { hint: 'the task to deliver', example: 'add a dark mode toggle to the settings page' },
   },
   'work-issue': {

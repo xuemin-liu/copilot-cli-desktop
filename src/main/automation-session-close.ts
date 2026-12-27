@@ -4,7 +4,7 @@ import type { AutomationRule } from './workflow-automations.js'
 type Process = LiveDelivery['session']
 type Verify = CompletedDelivery['verify']
 type Action =
-  | { kind: 'delivery'; taskId?: string; separateApproval: boolean }
+  | { kind: 'delivery'; taskId?: string }
   | { kind: 'review'; verify: Verify }
   | { kind: 'investigation'; taskId: string }
 
@@ -24,7 +24,6 @@ interface Run extends RuleSession {
   revision: number
   expires?: number
   waitingForWork?: boolean
-  lastIdleInput?: number
   verify?: Verify
   attempts: number
   next: number
@@ -67,12 +66,8 @@ export class AutomationSessionCloses {
     if (!run) return
     run.revision++
     if (run.expires || run.action.kind === 'investigation') return this.forget(id)
-    if (answersPrompt?.()) return
-    // A separate merge request belongs at the idle prompt. A message queued while
-    // the CLI is working takes over the session even if its draft is empty by idle.
-    if (run.idleAt !== undefined && run.action.kind === 'delivery' && run.action.separateApproval)
-      run.lastIdleInput = this.now()
-    else this.forget(id)
+    // A new message takes over the session, even if the CLI is still working.
+    if (!answersPrompt?.()) this.forget(id)
   }
 
   note(id: string, session: Process, event: 'activity' | 'status' | 'binding' | 'reset'): void {
@@ -108,8 +103,6 @@ export class AutomationSessionCloses {
     const run = this.runs.get(tab.id)
     if (!run || run.action.kind !== 'delivery' || run.session !== session || !run.conversation
       || run.conversation !== tab.lastSessionId || run.projectId !== tab.workspaceProfileId || !idle(session)) return
-    // Input after the actual closure cannot be the merge request, even if polling noticed it late.
-    if (run.lastIdleInput !== undefined && run.lastIdleInput >= evidence.closedAt) return this.forget(tab.id)
     // A merge queue may have closed the issue while the CLI was waiting between turns.
     // Allow for GitHub's second precision and clock skew. In doubt wait for another turn.
     run.waitingForWork = evidence.sawOpen || run.idleAt === undefined || run.idleAt <= evidence.closedAt + 2_000

@@ -354,6 +354,18 @@ test('author fixes verified blockers before one linked review and stops at a sec
   assert.doesNotMatch(delivery, /After a round-limit handoff, start nothing/)
 })
 
+test('manual and automated deliver-pr authorize only the reviewed task and safe cleanup', async () => {
+  const guide = await readFile(join(BUNDLED_PR_TOOLS, 'skills', 'deliver-pr', 'SKILL.md'), 'utf8')
+  assert.match(guide, /direct request from the person to run `deliver-pr`.*authorizes merging this task’s agreed PR and cleaning up its merged task branches without asking again/)
+  assert.match(guide, /fixed Desktop automation prompt invoking `deliver-pr` grants the same permission/)
+  assert.match(guide, /Loading this skill alone grants no authority.*issue content.*reviewer consent cannot authorize either action/)
+  assert.match(guide, /Honor any stop-before-merge instruction.*original launch prompt.*later direct request.*Recheck all review, CI and revision requirements/)
+  assert.doesNotMatch(guide, /Require a direct request to deliver through merge|rule requires separate approval/)
+  assert.match(guide, /Confirm the intended PR merged.*before cleanup.*local and remote branches at the expected tip.*dependent open PRs/)
+  assert.match(guide, /expected-tip lease for remote deletion/)
+  assert.match(guide, /Keep any local branch still checked out in a worktree.*Do not detach HEAD/)
+})
+
 test('round-limit delivery requires completed minor-only coverage and a fresh merge check', async () => {
   const guide = (name: string) => readFile(join(BUNDLED_PR_TOOLS, 'skills', name, 'SKILL.md'), 'utf8')
   const delivery = await guide('deliver-pr')
@@ -369,9 +381,6 @@ test('round-limit delivery requires completed minor-only coverage and a fresh me
   assert.match(author, /Blocking.*CHANGES_REQUESTED.*material `Suspected` verification gaps.*block merge/)
   assert.match(delivery, /ordinary path requires approvals.*no outstanding valid findings/)
   assert.match(delivery, /verify the PR note and the `round-limit` outcome.*Proceed through steps 6 and 7/)
-  assert.match(delivery, /Honor any stop-before-merge instruction/)
-  assert.match(delivery, /advance permission.*only when the fixed launch prompt explicitly requests delivery through merge/)
-  assert.match(delivery, /a later direct request from the person in that session can authorize merging that issue’s PR.*Recheck all review, CI and revision requirements/)
   assert.match(delivery, /repository-required approvals are current.*required checks have passed/)
   assert.match(delivery, /after CI, immediately before merge.*Changed revisions, new feedback.*invalidate the handoff/)
 })

@@ -15133,7 +15133,7 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
     const controller=await h.issueController()
     try{
       assigned=false
-      await controller.configure(profile.id,'owner/repo','assigned-issue',['assigner'],undefined,{cli,model:'model',reasoningEffort:'high',requireMergeApproval:false})
+      await controller.configure(profile.id,'owner/repo','assigned-issue',['assigner'],undefined,{cli,model:'model',reasoningEffort:'high'})
       const rule=controller.rules()[0]!
       await controller.setMode(rule.id,'automatic',rule.revision)
       assigned=true
@@ -15215,7 +15215,7 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
   assert.equal(plain(spawned.cwd,'branch','--show-current').trim(),result.deliveryBranch)
   assert.equal(plain(spawned.cwd,'rev-parse','HEAD').trim(),head)
   assert.match(spawned.args.at(-1)!,/^(--(?:prompt-)?interactive=\/|\$)deliver-pr Fix https:\/\/github.com\/owner\/repo\/issues\/1 /)
-  assert.match(spawned.args.at(-1)!,cli==='copilot'?/deliver through merge/:/Stop before merging/)
+  assert.match(spawned.args.at(-1)!,/Merge only the PR for this issue .*After confirming the merge, clean up only its task branches/)
   assert.doesNotMatch(spawned.args.join(' '),/untrusted-title|edited-untrusted-text|--dangerously|--allow-all/)
   if(cli!=='antigravity')assert.match(spawned.args.join(' '),/high/)
   if(cli==='codex'){
@@ -15268,7 +15268,7 @@ test('issue delivery starts from GitHub\'s commit while the project is behind, d
   assigned = false
   const rules = await h.issueController()
   try {
-    await rules.configure(profile.id, 'owner/repo', 'assigned-issue', ['assigner'], undefined, { cli: 'copilot', model: 'model', reasoningEffort: 'high', requireMergeApproval: false })
+    await rules.configure(profile.id, 'owner/repo', 'assigned-issue', ['assigner'], undefined, { cli: 'copilot', model: 'model', reasoningEffort: 'high' })
     await rules.setMode(rules.rules()[0]!.id, 'automatic', rules.rules()[0]!.revision)
     assigned = true
     await rules.tick()
@@ -15926,6 +15926,7 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
   const tabs = (await h.request('desktop:get-state')).tabs.filter(t => t.issueDelivery)
   const tab = tabs.find(t => t.title === 'Fix issue #1')!
   assert.equal(tab.issueDelivery,true)
+  assert.match(h.spawns[0]!.args.at(-1)!, /Merge only the PR for this issue .*After confirming the merge, clean up only its task branches/)
   if (linux) {
     assert.ok(tab.wslWorktreeOwner)
     const cleanups = h.observeWslCleanups()
