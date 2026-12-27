@@ -483,6 +483,22 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
     assert.doesNotMatch(singleDocWindowHtml, /data-close-session-id/)
     assert.doesNotMatch(singleDocWindowHtml, /\bsession-close\b/)
 
+    for (const label of ['Hide tabs', 'Show tabs', false] as const) {
+      const html = renderToStaticMarkup(
+        <SessionWindow tab={local} multipleDocuments={!!label} toolsControl={label && <button>{label}</button>}
+          error={null} onReturn={noop} onRestart={noop} onShowLog={noop} />,
+      )
+      assert.equal(html.match(/wsl-info-toggle/g)?.length, 1)
+      const badge = html.indexOf('wsl-info-toggle')
+      const rename = html.indexOf('session-title-button')
+      if (label) {
+        const toggle = html.indexOf(`</div><button>${label}</button>`)
+        assert.ok(badge < toggle && toggle < rename, `WSL info immediately precedes ${label} before Rename`)
+      } else {
+        assert.ok(rename >= 0 && rename < badge, 'pop-outs without tabs keep WSL info after Rename')
+      }
+    }
+
     const multiDocMainHtml = renderToStaticMarkup(
       <SessionWindow
         tab={tab}

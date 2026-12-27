@@ -578,12 +578,28 @@ if (!process.versions.electron) {
       assert.deepEqual(await ui('Array.from(document.querySelectorAll(".terminal-pull-targets button"), b => b.textContent)'), [pull(777)])
       await ui('document.querySelector(".terminal-pull-dialog .input-dialog-actions button").click()')
 
+      const checkWslOrder = async () => {
+        assert.equal(await ui(`(() => {
+          const header = document.querySelector('.session-pane-visible .session-pane-header');
+          const badge = header.querySelector('.wsl-info-toggle');
+          const toggle = header.querySelector('.session-tools-toggle');
+          const [area, info, tabs] = [header, badge, toggle].map(el => el.getBoundingClientRect());
+          return badge.popoverTargetElement?.nextElementSibling === toggle
+            && info.width > 0 && tabs.width > 0 && info.left >= area.left && tabs.right <= area.right
+            && info.right <= tabs.left && info.top < tabs.bottom && tabs.top < info.bottom;
+        })()`), true, 'WSL badge sits immediately to the left of the tabs toggle')
+      }
       window.setContentSize(900, 500)
-      for (const tab of [{ title: 'Running Copilot' }, { title: 'Running Antigravity', cli: 'antigravity', wslDistro: 'Ubuntu' }]) {
+      for (const tab of [
+        { title: 'Running Copilot' },
+        { title: 'Running Antigravity', cli: 'antigravity', wslDistro: 'Ubuntu' },
+        { title: 'Long distro name', cli: 'antigravity', wslDistro: 'Rocky10-'.repeat(10) },
+      ]) {
         await ui(`window.showWorkspace(${JSON.stringify(tab)})`)
         await until(() => ui(`document.querySelector('.session-pane-title')?.title === ${JSON.stringify(tab.title)}
           && !!document.querySelector('.session-pane-header .terminal-pull-action')`), 'preview button in ' + tab.title)
         await until(() => ui('Math.round(document.querySelector(".project-dock-main").getBoundingClientRect().width) === 480'), '480px docked session')
+        if (tab.wslDistro) await checkWslOrder()
         assert.equal(await ui(`(() => {
           const pane = document.querySelector('.session-pane-visible');
           const bounds = pane.getBoundingClientRect();
@@ -600,6 +616,28 @@ if (!process.versions.electron) {
           });
         })()`), true, 'Browser, Chat, Restart and Desktop Control stay together when present and controls remain reachable in a 480px docked session: ' + tab.title)
       }
+
+      const press = keyCode => {
+        for (const type of ['keyDown', 'keyUp']) window.webContents.sendInputEvent({ type, keyCode })
+      }
+      await ui('document.querySelector(".wsl-info-toggle").focus()')
+      press('Space')
+      await until(() => ui('!!document.querySelector(".wsl-toolbar-info:popover-open")'), 'Space opens WSL info')
+      assert.equal(await ui(`(() => {
+        const panel = document.querySelector('.wsl-toolbar-info:popover-open');
+        const box = panel.getBoundingClientRect();
+        const header = panel.parentElement.getBoundingClientRect();
+        return box.left >= header.left && box.right <= header.right && box.top >= header.bottom && box.bottom <= innerHeight;
+      })()`), true, 'WSL info stays within the session column')
+      press('Tab')
+      await until(() => ui('document.activeElement.matches(".wsl-toolbar-info")'), 'Tab enters WSL info')
+      press('Escape')
+      await until(() => ui('document.activeElement.matches(".wsl-info-toggle[aria-expanded=false]")'), 'Escape restores WSL badge focus')
+      press('Tab')
+      await until(() => ui('document.activeElement.matches(".session-tools-toggle")'), 'Tab moves from the badge to the tabs toggle')
+      window.setContentSize(1200, 500)
+      await until(() => ui('document.querySelector(".project-dock-main").clientWidth > 700'), 'wide docked session')
+      await checkWslOrder()
 
       // The preview control moves with focus. A wrapped header must not resize the other pane's terminal.
       window.setContentSize(980, 500)
