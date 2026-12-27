@@ -20,6 +20,7 @@ if (!process.versions.electron) {
       import { StrictMode, useState } from 'react';
       import { TerminalPane } from './src/renderer/components/TerminalPane';
       import { SessionStoppedNotice } from './src/renderer/components/SessionStoppedNotice';
+      import { SessionWindow } from './src/renderer/components/SessionWindow';
       import { SessionWorkspace } from './src/renderer/components/SessionWorkspace';
       import { ProjectDock } from './src/renderer/components/ProjectDock';
       import '@xterm/xterm/css/xterm.css';
@@ -36,9 +37,11 @@ if (!process.versions.electron) {
         window.showWorkspace = tab => setWorkspace(tab);
         if (workspace) {
           const noop = () => {};
-          const { split, focusSide, ...options } = workspace;
+          const { split, focusSide, popout, ...options } = workspace;
           const tab = { ...options, id: 'tab-1', workspaceProfileId: 'fixture', lastSessionId: '11111111-1111-4111-8111-111111111111',
             status: 'running', processId: 1, cliVersion: '1.0.129', remote: false, canFork: true, sessionPermissionPreset: 'default', sessionPermissionMode: null, permissionWarning: null, lastActivityAt: 1 };
+          if (popout) return <SessionWindow tab={tab} multipleDocuments onReturn={noop} onClose={noop} onRestart={noop} onShowLog={noop}
+            toolsControl={<button>New tab</button>} chatControl={<button>Chat</button>} />;
           const side = { ...tab, id: 'tab-2', title: 'Side chat', sideChat: true, sideParentTabId: tab.id, processId: 2 };
           return <div style={{ height: '100vh', display: 'flex', flexDirection: 'column' }}>
             <ProjectDock open={!split} width={420} onWidthChange={noop} panel={() => <div>Tools panel</div>}>
@@ -612,7 +615,34 @@ if (!process.versions.electron) {
       await until(() => ui('!!document.querySelector("#terminal-pull-action-tab-2 button")'), 'side chat preview')
       assert.deepEqual(await mainTerminal(), beforeFocusChange, 'focusing the side chat keeps the main terminal in place')
 
-      await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, checks: ['URL click', 'neutral missing file notice', 'notice over the terminal without resizing it', 'dismiss notice', 'workspace rejection alert', 'real IPC error formatting', 'backtick path with spaces', 'path inside inline-code command', 'line and column passed on', 'Ctrl click reveals', 'OSC 8 relative file and web links', 'OSC 8 hover destination preview', 'right-click does not open embedded link', 'unsupported OSC 8 protocols ignored', 'rejected file:// OSC 8 preserves visible path fallback', 'success clears notice', 'pending feedback', 'stale rejection ignored', 'deactivation clears pending and completed notices', 'no unhandled rejections', 'React StrictMode cleanup', 'persistent aligned and draggable scrollback thumb', 'explicit keyboard PR preview and OSC 8 provenance', 'cancellation and focus restoration'] }, null, 2))
+      // A change of activity must not move the pop-out controls or wrap the toolbar onto another line.
+      window.setContentSize(550, 500)
+      await ui('window.showWorkspace({ title: "Pop-out", popout: true, activity: "idle" })')
+      await until(() => ui('!!document.querySelector(".session-window .terminal-pull-action")'), 'pop-out preview before measuring activity')
+      let previousWidth = 0
+      for (const fontSize of [12, 20]) {
+        let baseline
+        for (const [activity, label] of [['idle', 'Idle'], ['working', 'Working'], ['approval-needed', 'Needs approval'], [null, 'Unknown']]) {
+          await ui(`window.showWorkspace(${JSON.stringify({ title: 'Pop-out', popout: true, activity })})`)
+          await until(() => ui(`document.querySelector('.session-window-statuses [role="status"]')?.textContent === ${JSON.stringify(label)}`), label)
+          const layout = await ui(`(() => {
+            const header = document.querySelector('.session-window .session-pane-header');
+            header.style.fontSize = '${fontSize}px';
+            const status = header.querySelector('[role="status"]');
+            const box = node => {
+              const { x, y, width, height } = node.getBoundingClientRect();
+              return [x, y, width, height];
+            };
+            return { status: box(status), header: box(header), buttons: Array.from(header.querySelectorAll('button'), box) };
+          })()`)
+          baseline ??= layout
+          assert.deepEqual(layout, baseline, 'pop-out layout at ' + fontSize + 'px for ' + label)
+        }
+        assert.ok(baseline.status[2] > previousWidth, 'status width follows the toolbar font size')
+        previousWidth = baseline.status[2]
+      }
+
+      await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, checks: ['URL click', 'neutral missing file notice', 'notice over the terminal without resizing it', 'dismiss notice', 'workspace rejection alert', 'real IPC error formatting', 'backtick path with spaces', 'path inside inline-code command', 'line and column passed on', 'Ctrl click reveals', 'OSC 8 relative file and web links', 'OSC 8 hover destination preview', 'right-click does not open embedded link', 'unsupported OSC 8 protocols ignored', 'rejected file:// OSC 8 preserves visible path fallback', 'success clears notice', 'pending feedback', 'stale rejection ignored', 'deactivation clears pending and completed notices', 'no unhandled rejections', 'React StrictMode cleanup', 'persistent aligned and draggable scrollback thumb', 'explicit keyboard PR preview and OSC 8 provenance', 'cancellation and focus restoration', 'stable pop-out toolbar across session activity and font sizes'] }, null, 2))
       console.log('PASS: Electron terminal links, feedback, and live and stopped scrollbars')
     } catch (error) {
       console.error(error)

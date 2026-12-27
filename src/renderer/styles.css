@@ -1701,6 +1701,15 @@ button:disabled {
 .session-terminal { flex: 1; position: relative; min-height: 0; }
 .session-window .session-pane-header { flex-wrap: wrap; }
 .session-window-statuses { display: inline-flex; align-items: center; gap: 10px; }
+/* Each label is a line in the current font. Only the widest line contributes width, with no extra height. */
+.session-window-statuses [data-status-labels]::after {
+  content: attr(data-status-labels);
+  display: block;
+  white-space: pre;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+}
 .session-document, .session-window { display: flex; flex-direction: column; height: 100%; min-width: 0; min-height: 0; }
 .side-chat-divider { grid-column: 2; grid-row: 1; background: #292d35; cursor: col-resize; touch-action: none; }
 .side-chat-divider:hover, .side-chat-divider:focus-visible { background: #4f88ff; outline: none; }

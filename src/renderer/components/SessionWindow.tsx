@@ -74,7 +74,7 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
         aria-label={`Keep going and scheduled prompts for ${tab.title}`} title="Keep going and scheduled prompts" onClick={() => setKeepGoingPanel(open => !open)}>⟳</button>}
       <span className="session-window-statuses">
         <CodexTerminalControl tab={tab} onError={setToolError} />
-        <span role="status"><SessionStatus tab={tab} /></span>
+        <span role="status"><SessionStatus tab={tab} reserveWidth /></span>
       </span>
       {tab.sideChat && <span className="side-chat-badge" title={tab.permissionWarning ?? undefined}>{sideChatBadge(tab)}</span>}
       {!multipleDocuments && <button type="button" onClick={onReturn} title="Close window without stopping the session (Ctrl+W)">Return to main window</button>}

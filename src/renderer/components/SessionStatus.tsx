@@ -6,6 +6,8 @@ const labels = {
   'approval-needed': 'Needs approval', stopping: 'Stopping', completed: 'Completed', crashed: 'Crashed', closed: 'Closed',
 }
 
+const statusLabels = Object.values(labels).join('\n')
+
 type StatusSource = Pick<DesktopSessionTab, 'activity' | 'screenActivity' | 'displayReady' | 'activityDetail'> & { status: DesktopSessionRow['status'] }
 
 export function sessionStatus(tab: StatusSource) {
@@ -13,9 +15,12 @@ export function sessionStatus(tab: StatusSource) {
   return { kind, label: labels[kind], detail: kind === 'working' ? tab.activityDetail : null }
 }
 
-export function SessionStatus({ tab }: { tab: StatusSource }) {
+export function SessionStatus({ tab, reserveWidth = false }: { tab: StatusSource; reserveWidth?: boolean }) {
   const { kind, label } = sessionStatus(tab)
-  return <span className="session-status"><span className={`sidebar-status-dot tab-status-${kind}`} aria-hidden="true" />{label}</span>
+  return <span className="session-status">
+    <span className={`sidebar-status-dot tab-status-${kind}`} aria-hidden="true" />
+    {reserveWidth ? <span data-status-labels={statusLabels}>{label}</span> : label}
+  </span>
 }
 
 export function CatalogStatus({ row, tabs }: { row: DesktopSessionRow; tabs: ReadonlyMap<string, DesktopSessionTab> }) {
