@@ -133,7 +133,7 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
       {page.latestWslId && <button type="button" disabled={busy || !!editing}
         onClick={() => void open()}>Continue most recent WSL session</button>}
       {' '}{!query.workspaceId && 'Filter by WSL workspace to continue its most recent session. '}
-      Resume connects to the original distribution. If unavailable, open the WSL workspace to reconnect and retry.
+      Resume and Export connect to the original distribution. If unavailable, open the WSL workspace to reconnect and retry.
     </div>}
     {notice && <p className="transfer-notice" role="status">{notice}</p>}
     {(loadError || page?.archiveError || actionError) && <div className="desktop-sessions-errors">
@@ -174,8 +174,8 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
               <button type="button" className="desktop-session-edit" disabled={busy || !!page.archiveError}
                 aria-label={`${row.summary ? 'Edit' : 'Add'} summary for ${row.title}`}
                 onClick={() => { setEditing({ id: row.id, text: row.summary }); setActionError(null) }}>{row.summary ? 'Edit summary' : 'Add summary'}</button>
-              {!row.wsl && <button type="button" className="desktop-session-edit" disabled={busy || !!editing}
-                aria-label={`Export session ${row.title}`} onClick={() => void transfer(row.id)}>Export…</button>}
+              <button type="button" className="desktop-session-edit" disabled={busy || !!editing}
+                aria-label={`Export session ${row.title}`} onClick={() => void transfer(row.id)}>Export…</button>
               <SessionMembership {...collectionProps} id={row.id} title={row.title} />
             </>}
           </li>
