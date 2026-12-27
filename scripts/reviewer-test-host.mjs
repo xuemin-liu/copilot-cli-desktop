@@ -8,11 +8,12 @@ export async function loadReviewerTestHost() {
     load(url, context, next) {
       const result = next(url, context)
       if (url !== entry) return result
-      return { ...result, source: Buffer.from(result.source).toString() + '\nexport { meetingTabTag }\n' }
+      // Under its own name: main.js may export meetingTabTag itself, and a second export of one name does not parse.
+      return { ...result, source: Buffer.from(result.source).toString() + '\nexport { meetingTabTag as testMeetingTabTag }\n' }
     },
   })
   try {
-    const { meetingTabTag } = await import(entry)
+    const { testMeetingTabTag: meetingTabTag } = await import(entry)
     return (url, id) => {
       if (!id) throw new Error('Missing foreground test tab')
       return url + '?tab=' + meetingTabTag(id)

@@ -767,8 +767,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
     const source = await readFile(mainPath, 'utf8')
     assert.ok(source.includes('void withShutdownDeadline(stopAllSessions()'))
     const testSource = source.replace('void withShutdownDeadline(stopAllSessions()', 'quitCleanupForTest = withShutdownDeadline(quitWorkForTest = stopAllSessions()')
-    const bundle = await build({
-      stdin: { contents: testSource + `
+    const harnessSource = testSource + `
         let quitCleanupForTest, quitWorkForTest, deferredTaskEnter;
         import { spawns, setNextSpawn } from './node-pty-backend.js';
         import { readAutomationEvents } from './workflow-automation-source.js';
@@ -793,6 +792,13 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { nativeSwitch } from './switch-destination.js';
         import { browserStorageClears } from 'electron';
         import { SessionBindingReader as BindingReaderForTest } from './session-binding.js';
+        // Names this code uses that main.ts no longer holds as values: parts of main.ts now in main-*.ts, and imports
+        // only those parts still use. If main.ts imports one of them again, drop it here: the bundle fails on a duplicate.
+        import { wslHostFor } from './main-wsl-meetings.js';
+        import { waitGroupTempReviewers, resolveMcpWorkspaceAndTab, advanceGroupTempReviewers, startTempReviewersFlow } from './main-pr-reviewers.js';
+        import { completeMeetingTurn } from './main-meeting-commands.js';
+        import { WslMeeting } from './wsl-meeting.js';
+        import { submitSeatReceipt } from './pr-temp-reviewers.js';
         const diagnosticWrites = [];
         let settingsSenderDestroyed = false;
         const originalWriteAppLog = writeAppLog;
@@ -2352,8 +2358,13 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             linuxReviews?.close(); linuxReviews = undefined;
             workflowAttentionReady=false;workflowNotifications.close();workflowResources.close();workflowError = 'test cleanup'; for(const run of automaticTurns.values())clearTimeout(run.timer);automaticTurns.clear();if(prPostTimer){clearInterval(prPostTimer);prPostTimer=null;}if(reviewQueueTimer){clearInterval(reviewQueueTimer);reviewQueueTimer=null;}reviewQueue=null;followups?.close();followups=null;prPosts?.close();prPosts=null;while(sweeping)await new Promise(r=>setTimeout(r,20));automations?.close();automations=null;workflowStore?.close(); workflowStore = null; clearTimeout(updateQuitTimer); await stopAllSessions();await desktopControl?.dispose();await projectToolService?.dispose();deliveryJournal?.close();deliveryJournal=null; scheduleError='test cleanup';scheduleStore?.close();scheduleStore=null;keepGoingLoops.clear();for(const timer of desktopSendChecks.values())clearTimeout(timer);desktopSendChecks.clear(); clearTimeout(meetingPumpTimer); await Promise.allSettled(meetingWrites.values()); await configWriteQueue; await quitCleanupForTest; await quitWorkForTest; await Promise.allSettled(diagnosticWrites); },
         };
-      `, resolveDir: dirname(mainPath), loader: 'js' },
-      bundle: true, platform: 'node', format: 'esm', packages: 'external', write: false,
+      `
+    // Parts of main.ts live in main-*.ts and import shared state back from './main.js'. Build from the real file and
+    // serve the test source for it, so those imports reach this one instance and never a second, untouched main.js.
+    const entry = realpathSync.native(mainPath)
+    const bundle = await build({
+      entryPoints: [mainPath],
+      bundle: true, platform: 'node', format: 'esm', packages: 'external', write: false, metafile: true,
       // The embedded MyTerminal source is CommonJS; keep Node built-in requires
       // working when the lifecycle fixture bundles it into a temporary ESM entry.
       banner: { js: `import { createRequire as createFixtureRequire } from 'node:module'; const require = createFixtureRequire(${JSON.stringify(import.meta.url)});` },
@@ -2362,8 +2373,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         builder.onResolve({ filter: /^(@xterm\/headless|js-yaml|jsonc-parser)$/ }, args => ({ path: import.meta.resolve(args.path), external: true }))
         builder.onResolve({ filter: /^(electron|electron-updater|\.\/(switch-destination|agent-cli|codex-side-chat|codex-npm-update|antigravity-fork|antigravity-mcp|pr-workflow-skills|browser-debug|background-exec-git|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|wsl-process|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
         builder.onLoad({ filter: /.*/, namespace: 'test-boundary' }, (args) => ({ contents: mocks[args.path]!, loader: 'js', resolveDir: dirname(mainPath) }))
+        builder.onLoad({ filter: /[\\/]main\.js$/ }, (args) => realpathSync.native(args.path) === entry ? { contents: harnessSource, loader: 'js', resolveDir: dirname(mainPath) } : null)
       } }],
     })
+    // Two copies would split the state the tests set from the state the moved code reads.
+    const mainCopies = Object.keys(bundle.metafile.inputs).filter((input) => /(^|[\\/])src[\\/]main[\\/]main\.js$/.test(input))
+    assert.equal(mainCopies.length, 1, `main.js must be in the lifecycle bundle exactly once, found: ${mainCopies.join(', ') || 'none'}`)
     lifecycleBundle = bundle.outputFiles[0]!.contents
   }
   return lifecycleBundle
