@@ -3,7 +3,7 @@ import { useState } from 'react'
 import type { JSX, ReactNode } from 'react'
 import type { DesktopControlTabView, DesktopSendAvailability, DesktopSessionTab } from '../../main/types.js'
 import { SessionTitleButton } from './SessionTitleButton.js'
-import { BrowserIcon } from './Icons.js'
+import { BrowserIcon, KeepGoingIcon } from './Icons.js'
 import { CodexTerminalControl } from './CodexTerminalControl.js'
 import { DesktopControlPanel, DesktopControlToggle, showDesktopControl } from './DesktopControlPanel.js'
 import { SessionTerminal } from './SessionTerminal.js'
@@ -69,9 +69,9 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
           disabled={tab.status === 'starting' || tab.status === 'stopping'} onClick={onRestart}>↻</button>}
         {showDesktop && <DesktopControlToggle view={desktopControl!.view} open={desktopPanel} onToggle={() => setDesktopPanel(open => !open)} />}
       </span>
-      {bundledSkillsPickerShown(tab) && <BundledSkillsMenu tab={tab} onManage={onManageSkillPacks} />}
       {keepGoingAvailable(tab) && <button type="button" className="icon-button session-keep-going-toggle" aria-pressed={keepGoingShown}
-        aria-label={`Keep going and scheduled prompts for ${tab.title}`} title="Keep going and scheduled prompts" onClick={() => setKeepGoingPanel(open => !open)}>⟳</button>}
+        aria-label={`Keep going and scheduled prompts for ${tab.title}`} title="Keep going and scheduled prompts" onClick={() => setKeepGoingPanel(open => !open)}><KeepGoingIcon /></button>}
+      {bundledSkillsPickerShown(tab) && <BundledSkillsMenu tab={tab} onManage={onManageSkillPacks} />}
       <span className="session-window-statuses">
         <CodexTerminalControl tab={tab} onError={setToolError} />
         <span role="status"><SessionStatus tab={tab} reserveWidth /></span>

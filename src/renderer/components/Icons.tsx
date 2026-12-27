@@ -81,3 +81,11 @@ export function DesktopControlIcon(): JSX.Element {
     <path d="M6.5 4.5l3.8 2.1-1.7.5-.6 1.6z" />
   </Icon>
 }
+
+/** A fingertip tapping to nudge the session forward. */
+export function KeepGoingIcon(): JSX.Element {
+  return <Icon>
+    <path d="M6.5 1v1.25M2.6 2.6l.95.95M10.4 2.6l-.95.95" />
+    <path d="M5.25 10V5.75a1.25 1.25 0 0 1 2.5 0V8l4.35 1a1.7 1.7 0 0 1 1.3 1.9l-.5 3.6H6l-3.5-3.65a1.2 1.2 0 0 1 1.6-1.78z" />
+  </Icon>
+}

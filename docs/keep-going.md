@@ -5,7 +5,8 @@ session to continue until the agent says the list is finished, and then stops by
 
 ## Turning it on
 
-Open the ⟳ control in a Copilot session's header and choose **Start**. Choose:
+Select the tapping hand (**Keep going and scheduled prompts**) in a Copilot session's header.
+Set the wait time and nudge limit, then select **Start**.
 
 - **Wait**: how long after each answer the nudge waits (20 s to 15 min; 60 s by default). Typing anything in that time
   turns keep going off.

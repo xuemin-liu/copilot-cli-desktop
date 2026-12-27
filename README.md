@@ -36,7 +36,7 @@ handle, only input/output/resize events.
   - **Investigate** remains the default read-only action. Failed CI checks support investigation only.
 - **Automation → New pull request opened** starts one **review-pr** session for each new GitHub pull request by the authors you list, in a local or WSL project. It posts findings and never approves. That is an instruction to the CLI, so answer its permission prompts with care. See [Pull request reviews](docs/workflow-automations.md#pull-request-reviews).
 - **[Project schedules](docs/scheduled-prompts.md#project-schedules)** open a new Copilot, Claude Code, Codex or Antigravity session in a local project once, at intervals or daily. Use **Schedules** in the sidebar to pause, resume or delete schedules and check recent launches. Desktop must be running.
-- **Keep going** (⟳ in a Copilot session's header) nudges an agent that stops after one item of its task list to
+- **Keep going** (the tapping hand in a Copilot session's header) nudges an agent that stops after one item of its task list to
   continue, after a wait you choose, until it reports, says `KEEP-GOING: DONE`, stops making progress, or uses up its
   nudges; typing in the session turns it off. **Scheduled prompts** send a message of yours to the session at a set
   time, once or every N minutes, while Desktop runs and the session is idle; a one-time prompt more than two minutes
@@ -1475,11 +1475,8 @@ ends the chat. If you switch conversations inside the Linux CLI, stop Chat yours
 a new one. Desktop may not detect that switch. Open **WSL · distribution** for missing prerequisites.
 
 The monitor button opens [Desktop control](docs/desktop-control.md#copilot-in-wsl) for eligible WSL Copilot
-sessions. The following control is unavailable in WSL. To use it, start a compatible CLI in a local Windows project.
-
-| Control | What it does |
-| --- | --- |
-| **⟳** | Opens **Keep going and scheduled prompts** for Copilot CLI. |
+sessions. The tapping hand opens [Keep going](docs/keep-going.md) and [scheduled prompts](docs/scheduled-prompts.md)
+in compatible Copilot sessions. In WSL, both require shell access and a connected helper for the conversation.
 
 Copilot, Codex, Claude Code and Antigravity can inspect the page in **Browser**, run UI tests and read recordings you add to the prompt.
 **Allow terminal** lets an eligible Codex session use its own WSL terminals. Claude Code and Antigravity need Desktop

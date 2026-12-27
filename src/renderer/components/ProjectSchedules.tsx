@@ -92,7 +92,7 @@ export function ScheduleDialog({ rows, profiles, activeProfileId, paused, paused
   return <dialog ref={dialog} className="input-dialog switch-agent-dialog project-schedules" aria-labelledby="project-schedule-heading"
     onCancel={event => { event.preventDefault(); close() }}>
     <header><h2 id="project-schedule-heading">Project schedules</h2><button type="button" onClick={close}>Close</button></header>
-    <p>Each run opens a new session in the project folder while Desktop is running. For an existing Copilot conversation, use ⟳ in its header.</p>
+    <p>Each run opens a new session in the project folder while Desktop is running. For an existing Copilot conversation, use the Keep going button in its header.</p>
     {(failure || error) && <p role="alert">{failure || error}</p>}
     {creating ? <form onSubmit={event => { event.preventDefault(); create() }}>
       <div className="switch-agent-fields">

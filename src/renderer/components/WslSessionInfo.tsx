@@ -6,7 +6,7 @@ import { errorMessage } from '../errors.js'
 import type { DesktopSessionTab } from '../../main/types.js'
 import { isSideChatOtherCli } from '../../main/side-chat.js'
 import { WORKFLOW_CLI_VERSION } from '../../main/workflow-capabilities.js'
-import { BrowserIcon, DesktopControlIcon, GitBranchIcon, SideChatIcon } from './Icons.js'
+import { BrowserIcon, DesktopControlIcon, GitBranchIcon, KeepGoingIcon, SideChatIcon } from './Icons.js'
 
 interface WslSessionInfoProps {
   tab?: Pick<DesktopSessionTab, 'id' | 'status' | 'cliVersion' | 'wslCliCheck' | 'sideChat'>
@@ -108,7 +108,7 @@ function ToolbarFeatures({ distro, cli, tools, chat, allowAll = false, shellOnly
           {cli === 'claude' && <p>The helpers are not supported with Claude Code’s shell sandbox (<code>/sandbox</code>).</p>}
           {cli === 'antigravity' && <p>The helpers are not supported with the <code>--sandbox</code> option of Antigravity.</p>}
         </>}
-      {cli === 'copilot' && <p>⟳ Keep going and scheduled prompts require the verified CLI version, shell access and a connected helper for this conversation.</p>}
+      {cli === 'copilot' && <p><KeepGoingIcon /> Keep going and scheduled prompts require the verified CLI version, shell access and a connected helper for this conversation.</p>}
       {cli === 'copilot' && <p><DesktopControlIcon /> Desktop control is off by default. Allow it in Settings and restart a Copilot session
         with shell access. Use the monitor button to manage Windows app approvals. Press Ctrl+Alt+Shift+X to stop.</p>}
       <h4>Unavailable in WSL</h4>

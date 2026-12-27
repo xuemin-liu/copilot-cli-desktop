@@ -56,8 +56,9 @@ and the session is idle.
 
 ## Scheduling
 
-Open the ⟳ control in a Copilot session's header and choose **Schedule a prompt…**. Write the message (up to 4,000
-characters; credentials are masked before it is saved), then choose:
+Select the tapping hand (**Keep going and scheduled prompts**) in a Copilot session's header, then choose
+**Schedule a prompt…**. Write up to 4,000 characters. Desktop masks credentials before saving the message.
+Choose when and how often to send it.
 
 - **In** a number of minutes, or **At** a time of day (today, or tomorrow if that time has passed).
 - **Every** N minutes (5 minutes to a week), ending:

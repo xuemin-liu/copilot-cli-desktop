@@ -13,7 +13,7 @@ import { ImportedContext } from './ImportedContext.js'
 import { UnsentInput } from './UnsentInput.js'
 import { terminalLayout } from '../tool-dock-state.js'
 import { resolveCompactVisibleTabId } from '../peek-state.js'
-import { BrowserIcon, GitBranchIcon, SideChatIcon } from './Icons.js'
+import { BrowserIcon, GitBranchIcon, KeepGoingIcon, SideChatIcon } from './Icons.js'
 import { OperationError } from './OperationError.js'
 import { SessionTitleButton } from './SessionTitleButton.js'
 import { CodexTerminalControl } from './CodexTerminalControl.js'
@@ -202,7 +202,7 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
                 )}
               </span>
               {keepGoingAvailable(tab) && <button type="button" className="icon-button session-keep-going-toggle" aria-pressed={keepGoingShown(tab)}
-                aria-label={`Keep going and scheduled prompts for ${tab.title}`} title="Keep going and scheduled prompts" onClick={() => toggleKeepGoingPanel(tab.id)}>⟳</button>}
+                aria-label={`Keep going and scheduled prompts for ${tab.title}`} title="Keep going and scheduled prompts" onClick={() => toggleKeepGoingPanel(tab.id)}><KeepGoingIcon /></button>}
               {!documentWindows && onPopOut && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button" title="Open in new window" aria-label={`Open ${tab.title} in new window`} onClick={() => onPopOut(tab.id)}>↗</button>}
               {tab.tempReviewer ? (
                 <>

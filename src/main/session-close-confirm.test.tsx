@@ -418,6 +418,8 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
       />,
     )
     assert.deepEqual(browserActions(workspaceHtml), ['Open browser', 'Open session chat', 'Restart Main session', 'Desktop control'])
+    const keepGoingButton = /session-keep-going-toggle[^>]*aria-label="Keep going and scheduled prompts for Main session"[^>]*><svg\b[^>]*aria-hidden="true".*?<\/svg><\/button>/
+    assert.match(workspaceHtml, keepGoingButton)
     assert.match(workspaceHtml, /data-close-session-id="tab-main"/)
     assert.match(workspaceHtml, /data-close-session-id="tab-side"/)
     assert.match(workspaceHtml, /title="Close session \(Shift\+click to skip confirmation\)"/)
@@ -505,6 +507,8 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
     assert.deepEqual(browserActions(singleDocWindowHtml), ['Show browser', 'Restart Main session'])
     assert.deepEqual(browserActions(multiDocMainHtml), ['Show browser', 'Open session chat', 'Restart Main session', 'Desktop control'])
     for (const html of [singleDocWindowHtml, multiDocMainHtml]) {
+      assert.match(html, keepGoingButton)
+      assert.match(html, /session-keep-going-toggle[^>]*><svg\b.*?<\/svg><\/button><div class="bundled-skills">/)
       assert.match(html, /aria-label="Show browser"[^>]*><svg\b/)
       assert.doesNotMatch(html, />Show browser</)
     }
