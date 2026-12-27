@@ -26,12 +26,12 @@ import {
   desktopConfig,
   linuxTurns,
   mainWindow,
-  settingsWindow,
   tabsState,
   writeAppLog,
   wslTelemetry,
   wslVersions,
 } from './main.js'
+import { settingsWindow } from './main-windows.js'
 import { managedTabs } from './main-state.js'
 import {
   settingsUrl,

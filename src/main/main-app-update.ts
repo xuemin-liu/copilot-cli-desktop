@@ -38,21 +38,23 @@ import {
   meetingOutbox,
   meetingReviewers,
   migrationService,
-  pendingSessionCreations,
   persistConfig,
-  preparingUpdate,
   projectToolService,
   quitAfterCodexUpdate,
   quittingAllSessions,
-  settingsWindow,
   tabsState,
   tempReviewers,
   tieredReviews,
-  unloadSessionTab,
-  updatePreparationFailed,
   writeProfileTabsIntoConfig,
   wsl,
 } from './main.js'
+import { pendingSessionCreations } from './main-session-spawn.js'
+import { unloadSessionTab } from './main-session-close-queue.js'
+import { settingsWindow } from './main-windows.js'
+import {
+  preparingUpdate,
+  updatePreparationFailed,
+} from './main-ipc-settings.js'
 import {
   managedTabs,
   pendingForks,

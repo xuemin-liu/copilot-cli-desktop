@@ -46,26 +46,28 @@ import { SitePermissions } from './browser-permissions.js'
 import { BrowserZoom } from './browser-zoom.js'
 import { sessionDialogMayBeOpen } from './main-meeting-delivery.js'
 import {
-  activateProfile,
-  activeFocusedPeekTabId,
   broadcastState,
   desktopConfig,
   gitResolvers,
   gitService,
-  gitServiceInstance,
   mainWindow,
   multipleDocuments,
-  operationNotice,
   preloadPath,
   projectToolService,
   rendererPath,
-  requestPeekReviewerInMain,
-  selectSessionInMain,
   tabsState,
   toolWindows,
   writeAppLog,
   wsl,
 } from './main.js'
+import { gitServiceInstance } from './main-git-service.js'
+import { operationNotice } from './main-workflow-stores.js'
+import {
+  activeFocusedPeekTabId,
+  requestPeekReviewerInMain,
+} from './main-document-mode.js'
+import { selectSessionInMain } from './main-tab-selection.js'
+import { activateProfile } from './main-workspace-switch.js'
 import {
   managedTabs,
   shuttingDown,

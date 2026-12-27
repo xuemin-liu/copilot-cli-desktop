@@ -50,42 +50,46 @@ import {
 } from './main-close-summary.js'
 import { coldCatalogTabs } from './main-session-catalog.js'
 import {
-  activeFocusedPeekTabId,
   automationError,
   automations,
-  automationViews,
   broadcastState,
   deliveryError,
-  deliveryViews,
   desktopConfig,
-  desktopControl,
-  followupDefaultViews,
   followupError,
-  followupViews,
   guestMcp,
   mainWindow,
   meetingHub,
   meetingReviewers,
   multipleDocuments,
-  operationNotice,
   projectScheduleError,
   projectSchedules,
   projectToolService,
   prPostsError,
   scheduleError,
-  scheduleViewsNow,
   sessionNavigation,
   state,
   stripRetention,
-  switchingDocuments,
   tabsState,
   taskWarnings,
   tempReviewers,
   tieredReviews,
-  waitingForLauncher,
   workflowError,
   wslVersions,
 } from './main.js'
+import { automationViews } from './main-automation-launch.js'
+import {
+  deliveryViews,
+  followupDefaultViews,
+  followupViews,
+  operationNotice,
+} from './main-workflow-stores.js'
+import {
+  activeFocusedPeekTabId,
+  switchingDocuments,
+} from './main-document-mode.js'
+import { scheduleViewsNow } from './main-send-timer.js'
+import { waitingForLauncher } from './main-windows.js'
+import { desktopControl } from './main-desktop-control-start.js'
 import {
   managedTabs,
   shuttingDown,

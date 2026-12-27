@@ -39,11 +39,13 @@ import {
   desktopConfig,
   followups,
   meetingGitRunner,
-  reviewReservations,
   tabsState,
-  workflows,
   workflowStore,
 } from './main.js'
+import {
+  reviewReservations,
+  workflows,
+} from './main-workflow-stores.js'
 import {
   managedTabs,
   unrestoredProfileTabs,

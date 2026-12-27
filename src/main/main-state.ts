@@ -21,12 +21,12 @@ import { titleRequests } from './main-close-summary.js'
 import {
   desktopConfig,
   explicitQuitRequested,
-  installInProgress,
   migrationService,
   quittingAllSessions,
   tabsState,
   writeAppLog,
 } from './main.js'
+import { installInProgress } from './main-ipc-settings.js'
 import { wslSessionWorktrees } from './main-session-start.js'
 
 export const GLOBAL_TOGGLE_SHORTCUT = 'CommandOrControl+Alt+H'

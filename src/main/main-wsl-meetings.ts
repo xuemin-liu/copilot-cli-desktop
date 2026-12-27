@@ -103,7 +103,6 @@ import {
   deliveryError,
   deliveryJournal,
   desktopConfig,
-  desktopControl,
   getModelCatalog,
   guestDeps,
   guestMailbox,
@@ -111,16 +110,17 @@ import {
   mainWindow,
   meetingHub,
   meetingTabTag,
-  operationNotice,
   projectTools,
-  queueReviewerDecision,
-  scheduleActivityBroadcast,
   tabsState,
-  taskStoreUnavailable,
   tempReviewers,
   workflowError,
   workflowStore,
 } from './main.js'
+import { taskStoreUnavailable } from './main-automation-launch.js'
+import { operationNotice } from './main-workflow-stores.js'
+import { scheduleActivityBroadcast } from './main-session-events.js'
+import { queueReviewerDecision } from './main-reviewer-seats.js'
+import { desktopControl } from './main-desktop-control-start.js'
 import {
   managedTabs,
   shuttingDown,

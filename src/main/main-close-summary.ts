@@ -37,10 +37,10 @@ import {
   ALLOWED_CLOSE_SUMMARY_OWNERSHIP_DETAILS,
   configWritesBlocked,
   desktopConfig,
-  renameSessionTab,
   tabsState,
   writeAppLog,
 } from './main.js'
+import { renameSessionTab } from './main-tab-selection.js'
 import {
   managedTabs,
   shuttingDown,

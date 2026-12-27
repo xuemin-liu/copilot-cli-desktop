@@ -42,30 +42,34 @@ import type {
   DesktopState,
 } from './types.js'
 import {
-  activeFocusedPeekTabId,
   broadcastState,
   desktopConfig,
   gitService,
-  installInProgress,
   mainWindow,
   multipleDocuments,
-  operationNotice,
   persistConfig,
   preloadPath,
   projectToolService,
   rendererPath,
-  requestExplicitQuit,
-  selectSessionInMain,
-  showSettingsWindow,
   state,
-  switchingDocuments,
   tabsState,
-  tray,
   workflowAttentionReady,
   workflowNotifications,
   writeAppLog,
   writeProfileTabsIntoConfig,
 } from './main.js'
+import { operationNotice } from './main-workflow-stores.js'
+import {
+  activeFocusedPeekTabId,
+  switchingDocuments,
+} from './main-document-mode.js'
+import {
+  requestExplicitQuit,
+  tray,
+} from './main-window-close.js'
+import { selectSessionInMain } from './main-tab-selection.js'
+import { showSettingsWindow } from './main-windows.js'
+import { installInProgress } from './main-ipc-settings.js'
 import { BACKGROUND_START_ARGUMENT } from './main-usage-update.js'
 import {
   GLOBAL_TOGGLE_SHORTCUT,

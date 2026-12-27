@@ -1,0 +1,376 @@
+/**
+ * Automation launches: delivery notices, the automation store, restoring delivery markers, and starting an issue
+ * delivery or a pull request review for a rule.
+ *
+ * Part of the main process, split out of main.ts. Three rules keep it working:
+ * - It imports shared state from main.ts, so importing this file loads main.ts and starts the app. It cannot be
+ *   unit-tested by itself; test through the main lifecycle suite.
+ * - Nothing at the top level here may read a value from main.ts or from another main-*.ts file: this file loads before
+ *   main.ts runs. Read them inside functions only.
+ * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
+ */
+import { randomUUID } from 'node:crypto'
+import { QUEUE_FILE } from './pr-review-queue.js'
+import {
+  githubCliApi,
+  githubRemoteRepository,
+  hasRuleReview,
+} from './workflow-github.js'
+import { verifyWorkflowCheckout } from './workflow-checkout.js'
+import {
+  interactivePromptArgs,
+  LaunchBlocked,
+} from './project-schedules.js'
+import {
+  deliveryPrompt,
+  type IssueDelivery,
+  pullRequestNumber,
+  type PullReview,
+  pullReviewPrompt,
+} from './automation-delivery.js'
+import {
+  prepareRuleBase,
+  RuleRefusal,
+} from './rule-checkout.js'
+import {
+  AutomationLaunchRefused,
+  type AutomationPreview,
+  type AutomationRule,
+  WorkflowAutomations,
+} from './workflow-automations.js'
+import {
+  assignmentStillCurrent,
+  type AutomationEvent,
+} from './workflow-automation-source.js'
+import { WorkflowDeliveryRejected } from './workflow-deliveries.js'
+import { existsSync } from 'node:fs'
+import {
+  basename,
+  join,
+} from 'node:path'
+import { app } from 'electron'
+import { spawnNodePty } from './node-pty-backend.js'
+import type { PtySession } from './pty-session.js'
+import { configureAntigravityMeetingMcp } from './antigravity-mcp.js'
+import { worktreeNameFor } from './session-store-discovery.js'
+import { createOtherCliWorktree } from './session-worktree-launch.js'
+import type { MeetingDelivery } from './meeting.js'
+import { resolveLinkedWorktree } from './git-discovery.js'
+import { regularTabCount } from './session-tab-machine.js'
+import { reviewSettings } from './main-wsl-meetings.js'
+import { meetingPreflight } from './main-meeting-reviewers.js'
+import { newMeetingTabTag } from './main-other-cli.js'
+import { COPILOT_MAINTENANCE_BLOCKS_SESSIONS } from './main-settings-windows.js'
+import {
+  managedTabs,
+  shuttingDown,
+} from './main-state.js'
+import { gitTrustStore } from './main-git-runtime.js'
+import {
+  automaticProjectReady,
+  automaticSlots,
+  automationScope,
+  beginAutomaticLaunch,
+  checkIssueDelivery,
+  checkLocalReview,
+  checkWslReview,
+  interruptAutomaticProject,
+  launchAutomationTask,
+  meetingDeliveryNotices,
+  pendingAutomaticLaunches,
+  projectSource,
+  readyToCloseAutomation,
+  type ReserveAutomationWorktree,
+  reviewRuns,
+  ruleRefused,
+  startLocalReview,
+  startWslReview,
+} from './main-automation.js'
+import { sameRealPath } from './main-reviewer-tasks.js'
+import {
+  assertSavedTabCapacity,
+  createSessionTab,
+} from './main-session-start.js'
+import { closeSessionTab } from './main-session-close.js'
+import {
+  automationCloses,
+  automations,
+  broadcastState,
+  deliveryError,
+  deliveryJournal,
+  desktopConfig,
+  guestMcp,
+  meetingGitRunner,
+  migrationService,
+  openReviewQueue,
+  otherCliMeetingArgs,
+  otherCliResolution,
+  prepareIssueSkills,
+  reviewQueue,
+  setAutomationError,
+  setAutomations,
+  setDeliveryError,
+  setWorkflowError,
+  startupConfigPending,
+  tabsState,
+  workflowError,
+  writeAppLog,
+} from './main.js'
+import { workflows } from './main-workflow-stores.js'
+import {
+  pendingSessionCreations,
+  setPendingSessionCreations,
+} from './main-session-spawn.js'
+import { copilotBeingReplaced } from './main-copilot-cli.js'
+
+export function meetingDeliveryNotice(delivery:MeetingDelivery,error:unknown):void {
+  if(error instanceof WorkflowDeliveryRejected){
+    const key=delivery.id??delivery.meetingId
+    if(meetingDeliveryNotices.get(key)===error.message)return
+    meetingDeliveryNotices.set(key,error.message)
+  }else {
+    if(deliveryError)return
+    setDeliveryError('Meeting handoff history could not be saved; automatic delivery is disabled.')
+  }
+  broadcastState()
+}
+
+export function taskStoreUnavailable(): void {
+  if (!workflowError) void writeAppLog('Task tracking: store unavailable')
+  setWorkflowError('Task tracking is unavailable. Your terminal sessions remain usable.')
+}
+
+export function automationViews():{rules:AutomationRule[];previews:AutomationPreview[]} {
+  try {if(automations?.failed)setAutomationError('Automatic work stopped after a storage failure. Restart Desktop to recover.');return {rules:automations?.views()??[],previews:automations?.previews()??[]}}
+  catch {setAutomationError('Automation history is unavailable; automatic work is disabled.');automations?.stop();return {rules:[],previews:[]}}
+}
+
+export function openAutomations():WorkflowAutomations {
+  if(automations)return automations
+  if(!deliveryJournal||deliveryError||!workflows())throw new Error('Workflow storage is unavailable')
+  let apiPromise:ReturnType<typeof githubCliApi>|null=null
+  const controller=new WorkflowAutomations(join(app.getPath('userData'),'workflow-automations.sqlite'),{
+    source:projectSource,
+    api:async(path,paged)=>{apiPromise??=githubCliApi(app.getPath('userData'));try{return await (await apiPromise)(path,paged)}catch(error){apiPromise=null;throw error}},
+    changed:()=>broadcastState(),interrupt:interruptAutomaticProject,scopeKey:automationScope,ready:automaticProjectReady,
+    capacity:projectId=>({active:automaticSlots(projectId).size,tabLimit:desktopConfig.maxSessionTabs}),
+    deliveries:()=>shuttingDown()?[]:tabsState.tabs.flatMap(tab=>{
+      if(!tab.issueDelivery || tab.sideChat || !['running','approval-needed'].includes(tab.status))return []
+      const profile=desktopConfig.profiles.find(p=>p.id===tab.workspaceProfileId)
+      if(!profile || profile.wsl?.name!==tab.wslDistro)return []
+      const session=managedTabs.get(tab.id)?.session
+      return session?[{tab,session}]:[]
+    }),
+    launch:launchAutomationTask,
+    deliveryCompleted:(live, evidence)=>automationCloses.delivered(live, evidence),
+    closeCompleted:allowed=>automationCloses.poll(allowed, readyToCloseAutomation, (id, valid) =>
+      closeSessionTab(id, { automation: valid })),
+    loadReviewQueue:async()=>{if(reviewQueue||existsSync(join(app.getPath('userData'),QUEUE_FILE)))await openReviewQueue()},
+    reviewQueueOn:repository=>reviewQueue?.reviews(repository)===true,
+  })
+  setAutomations(controller)
+  setAutomationError(null)
+  if (!startupConfigPending) controller.start()
+  return controller
+}
+
+// On upgrade, recover identity from the original worktree folder even if Git has switched branches.
+export function restoreDeliveryMarkers(controller:WorkflowAutomations|null):void {
+  // A rule can move projects after launch. The saved worktree belongs to the original profile.
+  let receipts:Set<string>|undefined
+  if (controller) {
+    try { receipts=new Set(controller.previews().flatMap(p=>p.deliveryBranch?[p.deliveryBranch]:[])) }
+    catch {
+      controller.stop()
+      setAutomationError('Automation history is unavailable; automatic work is disabled.')
+    }
+  }
+  for (const profile of desktopConfig.profiles) for (const tab of profile.tabs) {
+    if (!tab.ownsLaunchWorktree || !tab.launchWorktreePath || tab.sideChat || tab.issueDelivery!==undefined) continue
+    const folder=basename(tab.launchWorktreePath)
+    // V1 retained owned checkouts after rule deletion and history pruning. Only deliveries
+    // pre-created owned Copilot tabs. For other CLIs conservatively count matching delivery
+    // names (worktreeNameFor truncates the slug to 24 characters before adding six hex digits).
+    if (!tab.cli || receipts?.has(folder) || /^desktop-fix-issue-[1-9][0-9]{0,13}-[a-f0-9]{6}$/.test(folder))
+      tab.issueDelivery=true
+    else if (receipts) tab.issueDelivery=false
+  }
+}
+
+export async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, event:AutomationEvent, authorized:()=>boolean, reserve?:ReserveAutomationWorktree) {
+  const {projectId, repository} = rule
+  const {cli} = delivery
+  const runner = await meetingGitRunner()
+  const current = () => authorized() && !shuttingDown() && !migrationService?.exclusive
+  if (!runner || rule.template !== 'assigned-issue' || !current()) throw new AutomationLaunchRefused('Issue delivery is unavailable')
+  const prompt = deliveryPrompt(delivery, repository, event.key, event.head)
+  const snapshot = {repository, headRepository:repository, branch:event.branch, head:event.head, base:event.head,
+    open:true, checks:'absent' as const, feedback:[]}
+  let profile: Awaited<ReturnType<typeof checkIssueDelivery>>
+  try {
+    profile = await checkIssueDelivery(projectId, delivery)
+    if (profile.wsl) throw new Error('Use Linux delivery.')
+    assertSavedTabCapacity(projectId)
+    if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error('Session tab limit reached')
+    await prepareIssueSkills(cli)
+  } catch {
+    throw new AutomationLaunchRefused('Check CLI, model, skill and meeting availability, workspace permissions and tab capacity')
+  }
+  const verify = async (cwd:string, branch:string) => {
+    await verifyWorkflowCheckout(cwd, {...snapshot, branch}, runner, gitTrustStore())
+    // Match native delivery's single fetch and push requirement, even with an explicit pushurl.
+    for (const flags of [[], ['--push']]) {
+      const result = await runner.run({cwd, kind:'read', args:['remote','get-url',...flags,'--all','origin'], timeoutMs:15_000, maxStdoutBytes:4096})
+      const urls = result.stdout.toString('utf8').trim().split(/\r?\n/)
+      if (result.exitCode !== 0 || result.stdoutTruncated || result.cancelled || result.timedOut ||
+          urls.length !== 1 || githubRemoteRepository(urls[0]!) !== repository) throw new Error('Unexpected origin destination')
+    }
+  }
+  const { start } = await prepareRuleBase(profile.path, runner, gitTrustStore(), { repository, head:event.head, branch:event.branch }).catch(error => { throw ruleRefused(error) })
+  if (cli === 'codex') {
+    const args = await otherCliResolution(cli, true)
+      .then(resolution => otherCliMeetingArgs(cli, newMeetingTabTag(), resolution, profile.path, true))
+      .catch(() => [])
+    if (!args.length) throw new AutomationLaunchRefused('Check Codex MCP settings. Enable copilot-meeting and allow Desktop’s HTTP address and review tools.')
+  }
+  if (cli === 'antigravity') {
+    const url = guestMcp.url()
+    if (!url || !await configureAntigravityMeetingMcp(url).catch(() => false)) {
+      throw new AutomationLaunchRefused('Check Antigravity MCP settings. Enable copilot-meeting at the running Desktop address or let Desktop manage the entry.')
+    }
+  }
+  // Meetings use the workspace's full reviewer configuration, including an explicitly empty override.
+  const workspace = desktopConfig.profiles.find(p => p.id === projectId)
+  if (!workspace) throw new AutomationLaunchRefused('Select an existing local workspace')
+  const settings = reviewSettings(workspace)
+  const problem = await meetingPreflight(workspace, false)
+  if (problem) throw new AutomationLaunchRefused(problem)
+  const latest = desktopConfig.profiles.find(p => p.id === projectId)
+  if (!latest || reviewSettings(latest) !== settings) throw new AutomationLaunchRefused('Reviewer settings changed. Try again.')
+  if (!current() || !automaticProjectReady(projectId)) throw new AutomationLaunchRefused('Automatic work is paused or busy')
+  // Keep maintenance out between this check and the session's own launch guard, including worktree creation.
+  if (cli === 'copilot' && copilotBeingReplaced) throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
+  const pending=beginAutomaticLaunch(projectId)
+  if (cli === 'copilot') setPendingSessionCreations(pendingSessionCreations + 1)
+  // From here onward even a failure might have created a checkout. Never refund or retry it automatically.
+  try {
+    const title = 'Fix issue #' + event.key.split('/').at(-1)
+    const branch = worktreeNameFor(title)
+    const path = await createOtherCliWorktree(branch, {
+      cwd:profile.path, env:process.env, worktreeTimeoutMinutes:desktopConfig.worktreeTimeoutMinutes,
+    }, gitTrustStore(), start)
+    pending.path=path
+    let consumed = false
+    const scheduledSpawn: typeof spawnNodePty = (file, args, options) => spawnNodePty(file, args, options, () => {
+      const tab = tabsState.tabs.find(t => t.id === pending.tabId)
+      if (consumed || !current() || !tab?.launchWorktreePath || !sameRealPath(path, options.cwd)) throw new LaunchBlocked('Issue delivery cancelled')
+      // Use the resolved path that the tab saves, even when the original project path was a link.
+      reserve?.(branch, tab.launchWorktreePath)
+      consumed = true
+      return interactivePromptArgs(cli, prompt, file)
+    })
+    const checkSwitch = async (cwd:string) => {
+      if (!current() || !sameRealPath(path, cwd) || sameRealPath(profile.path,cwd)) throw new Error('Issue checkout changed')
+      const linked = await resolveLinkedWorktree(profile.path, cwd)
+      if (linked?.branch !== branch) throw new Error('Issue branch changed')
+      await verify(cwd, branch)
+    }
+    // The default branch may have moved on by now. The deliver-pr skill brings in what it needs before merging.
+    if (!await assignmentStillCurrent(await githubCliApi(app.getPath('userData')), repository, event)) throw new Error('Issue assignment changed')
+    await createSessionTab(profile, 'new', null, [], null, title, {
+      ...(cli==='copilot'?{}:{cli}), scheduledSpawn, issueDelivery:true, worktreePath:path, authorizeAutomatic:current, checkSwitch,
+    },null,null,(id,session)=>{pending.tabId=id;pending.session=session})
+    if (!consumed) throw new Error('Issue session did not start')
+    if (pending.tabId && pending.session && managedTabs.get(pending.tabId)?.session === pending.session && current())
+      automationCloses.started(pending.tabId, pending.session, rule, { kind:'delivery' }, prompt)
+    return {deliveryBranch:branch}
+  } catch (error) {
+    if (error instanceof AutomationLaunchRefused) throw new Error('Check issue worktree and session')
+    throw error
+  } finally {
+    if (cli === 'copilot') setPendingSessionCreations(pendingSessionCreations - 1)
+    pendingAutomaticLaunches.delete(pending)
+    broadcastState()
+  }
+}
+
+/** Starts one review of a new pull request, in its own worktree of the default branch. It never contains the pull request's code. */
+export async function launchPullReview(rule:AutomationRule, choice:PullReview, event:AutomationEvent, authorized:()=>boolean, reserve:(worktreeName:string)=>void, recheck:()=>Promise<void>) {
+  const { projectId, repository } = rule
+  const { cli } = choice
+  const number = pullRequestNumber(repository, event.key)
+  const title = 'Review PR #' + number
+  const current = () => authorized() && !shuttingDown() && !migrationService?.exclusive
+  const project = desktopConfig.profiles.find(p => p.id === projectId)
+  if (!project) throw new AutomationLaunchRefused('Select an existing project for this rule', 'rule')
+  /** What passes by itself. It is checked first, so waiting for a slot never starts a WSL distribution. */
+  const free = () => {
+    if (!current() || !automaticProjectReady(projectId)) throw new AutomationLaunchRefused('Automatic work is paused or busy')
+    if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new AutomationLaunchRefused('Close a session tab and retry')
+    try { assertSavedTabCapacity(projectId) }
+    catch { throw new AutomationLaunchRefused('Close a saved tab in this project and retry') }
+    if (!project.wsl && cli === 'copilot' && copilotBeingReplaced) throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
+  }
+  free()
+  const runner = project.wsl ? null : await meetingGitRunner()
+  if (!project.wsl && !runner) throw ruleRefused(new RuleRefusal('git'))
+  let start: string
+  try {
+    const found = runner ? await checkLocalReview(projectId, choice, event, runner) : await checkWslReview(projectId, choice, event, title)
+    if (found.repository !== repository) throw new RuleRefusal('origin')
+    start = found.start
+  } catch (error) {
+    if (error instanceof AutomationLaunchRefused) throw error
+    throw ruleRefused(error)
+  }
+  // Missing identity prevents automatic closing, not the already authorized review.
+  const source = async () => {
+    const result = await projectSource(projectId, repository, rule.owner)
+    if (result.owner !== rule.owner) throw new Error('Review source changed')
+    return result.api
+  }
+  const account = await source().then(api => api('user')).catch(() => null) as { id?: number } | null
+  const viewer = account?.id
+  const marker = viewer && Number.isSafeInteger(viewer) && viewer > 0 ? 'desktop-review:' + randomUUID().replaceAll('-', '') : undefined
+  const prompt = pullReviewPrompt(choice, repository, event.key, marker)
+  // The checks can take a while. The pull request must still be the one that was chosen, open and ready.
+  await recheck()
+  free()
+  const pending = beginAutomaticLaunch(projectId)
+  setPendingSessionCreations(pendingSessionCreations + 1)
+  // From here on a worktree may exist, so nothing is refunded or tried again by itself.
+  try {
+    const name = worktreeNameFor(title)
+    reserve(name)
+    let consumed = false
+    const initialArgs = (file:string) => {
+      if (consumed || !current()) throw new LaunchBlocked('Pull request review cancelled')
+      consumed = true
+      return interactivePromptArgs(cli, prompt, file)
+    }
+    const onCreated = (id:string, session:PtySession) => {
+      pending.tabId = id
+      pending.session = session
+      reviewRuns.set(id, { session, projectId, worked:false, finished:false })
+    }
+    const verify = (at:{ repository:string; head:string; branch:string }) => {
+      if (!current() || at.repository !== repository || at.head !== start || at.branch !== name) throw new Error('The review worktree changed')
+    }
+    const started = Date.now()
+    if (runner) await startLocalReview(projectId, choice, title, name, start, runner, { current, initialArgs, onCreated, verify })
+    else await startWslReview(project, choice, title, name, start, { current, initialArgs, onCreated, verify }, recheck)
+    if (!consumed) throw new Error('The review session did not start')
+    if (marker && viewer && pending.tabId && pending.session && managedTabs.get(pending.tabId)?.session === pending.session && current())
+      automationCloses.started(pending.tabId, pending.session, rule, { kind:'review',
+        verify: async valid => hasRuleReview(await source(), { repository, number, viewer, marker, started }, valid) }, prompt)
+    return { worktreeName:name }
+  } catch (error) {
+    void writeAppLog('A pull request review did not start: ' + (error instanceof Error ? error.message : String(error))).catch(() => {})
+    if (error instanceof AutomationLaunchRefused) throw new Error('Check the review worktree and session')
+    throw error
+  } finally {
+    setPendingSessionCreations(pendingSessionCreations - 1)
+    pendingAutomaticLaunches.delete(pending)
+    broadcastState()
+  }
+}

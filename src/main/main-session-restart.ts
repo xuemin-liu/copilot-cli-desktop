@@ -35,10 +35,10 @@ import { sessionWindows } from './main-tool-windows.js'
 import {
   desktopConfig,
   multipleDocuments,
-  restartSessionTab,
   wsl,
   wslWorkflows,
 } from './main.js'
+import { restartSessionTab } from './main-session-restart-run.js'
 import { observeWslSession } from './main-usage-update.js'
 import { openDocument } from './main-session-windows.js'
 import {

@@ -87,10 +87,10 @@ import {
   otherCliResolution,
   persistConfig,
   sessionFolderChecks,
-  startOtherCliTab,
   state,
   tabsState,
 } from './main.js'
+import { startOtherCliTab } from './main-other-cli-spawn.js'
 import {
   managedTabs,
   shuttingDown,

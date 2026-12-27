@@ -46,19 +46,19 @@ import {
 } from './main-close-summary.js'
 import { desktopSessionArchive } from './main-session-catalog.js'
 import {
-  cancelHeldInput,
   mainWindow,
   meetingHub,
   projectTools,
   projectToolService,
-  queueSessionClose,
-  reviewReservations,
-  settleTabsStoppedForShutdown,
   tabsState,
   tempReviewers,
   tieredReviews,
   wslTelemetry,
 } from './main.js'
+import { reviewReservations } from './main-workflow-stores.js'
+import { cancelHeldInput } from './main-tab-selection.js'
+import { queueSessionClose } from './main-session-close-queue.js'
+import { settleTabsStoppedForShutdown } from './main-windows.js'
 import { retireAndCleanupQuotaSpawn } from './main-usage-update.js'
 import {
   dormantFolderReads,

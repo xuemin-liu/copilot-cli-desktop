@@ -118,18 +118,13 @@ import {
   broadcastState,
   bundledPrWorkflows,
   configWritesBlocked,
-  copilotBeingReplaced,
   copilotCapabilities,
   deliveryError,
   deliveryJournal,
-  deliveryViews,
   desktopConfig,
   followupError,
-  followupViews,
   getModelCatalog,
   guestMcp,
-  launchIssueDelivery,
-  launchPullReview,
   linuxReviews,
   meetingGitRunner,
   meetingHub,
@@ -141,20 +136,29 @@ import {
   prepareIssueSkills,
   projectToolService,
   prPosts,
-  scheduleViewsNow,
   state,
   tabsState,
-  taskStoreUnavailable,
   taskWarnings,
   tempReviewers,
   workflowError,
   workflowResources,
-  workflows,
   workflowStore,
   wsl,
   wslWorkflows,
-  wslWorktreeSession,
 } from './main.js'
+import {
+  launchIssueDelivery,
+  launchPullReview,
+  taskStoreUnavailable,
+} from './main-automation-launch.js'
+import {
+  deliveryViews,
+  followupViews,
+  workflows,
+} from './main-workflow-stores.js'
+import { wslWorktreeSession } from './main-session-spawn.js'
+import { scheduleViewsNow } from './main-send-timer.js'
+import { copilotBeingReplaced } from './main-copilot-cli.js'
 import {
   managedTabs,
   pendingForks,

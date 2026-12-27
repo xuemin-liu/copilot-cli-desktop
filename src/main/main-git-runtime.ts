@@ -35,7 +35,6 @@ import {
 } from './main-tool-windows.js'
 import { restoreMainWindow } from './main-window-tray.js'
 import {
-  activateProfile,
   desktopConfig,
   linuxTurns,
   mainWindow,
@@ -45,6 +44,7 @@ import {
   tabsState,
   writeAppLog,
 } from './main.js'
+import { activateProfile } from './main-workspace-switch.js'
 import {
   managedTabs,
   shuttingDown,
