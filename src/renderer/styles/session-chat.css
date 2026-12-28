@@ -1,0 +1,143 @@
+.session-chat-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  gap: 8px;
+  padding: 12px;
+  container-type: size;
+  color: #f2f5fa;
+  overflow: auto;
+}
+
+.session-chat-panel[hidden] { display: none; }
+
+.session-chat-header {
+  flex: none;
+}
+
+.session-chat-header h2 {
+  margin: 0;
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-chat-history {
+  flex: 1 1 0;
+  min-height: min(56px, 14cqh);
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid #353d4b;
+  border-radius: 8px;
+  background: #10141c;
+}
+
+.session-chat-empty, .session-chat-status {
+  margin: 0;
+  color: #b8c0cc;
+}
+
+.session-chat-message {
+  margin: 6px 0 12px;
+  padding: 9px 12px;
+  border-radius: 7px;
+  border-left: 2px solid #597088;
+  background: #1a222e;
+  overflow-wrap: anywhere;
+}
+
+.session-chat-message-question {
+  margin-inline-start: clamp(12px, 9%, 56px);
+  border-left-color: #648aff;
+  background: #222e49;
+}
+
+.session-chat-message-discussion {
+  border-left-color: #53b3a8;
+}
+
+.session-chat-message-status {
+  color: #c4cbd7;
+  background: transparent;
+}
+
+.session-chat-message header span {
+  margin-inline-start: 9px;
+  color: #9cc8c4;
+  font-size: 0.85em;
+}
+
+.session-chat-message p {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+}
+
+.session-chat-seats {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.session-chat-seats, .session-chat-status, .session-chat-panel .input-dialog-error {
+  flex: none;
+  max-height: min(100px, 20cqh);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.session-chat-panel .input-dialog-error {
+  margin: 0;
+}
+
+.session-chat-seats li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.session-chat-composer {
+  flex: none;
+}
+
+.session-chat-composer label {
+  display: block;
+  margin-bottom: 4px;
+  color: #b8c0cc;
+}
+
+.session-chat-composer textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 58px;
+  /* Reserve space for the conversation and composer controls at short dock heights. */
+  max-height: max(58px, min(40cqh, 100cqh - 190px));
+  resize: vertical;
+  padding: 8px 10px;
+  border: 1px solid #414957;
+  border-radius: 7px;
+  background: #0d1118;
+  color: inherit;
+  font: inherit;
+}
+
+.session-chat-composer .input-dialog-actions {
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.session-chat-composer .input-dialog-actions button {
+  min-height: 30px;
+  padding-inline: 9px;
+}
+
+.session-chat-composer .session-chat-stop {
+  color: #ffadb3;
+}
+

@@ -1,0 +1,52 @@
+.reviewer-slot-list {
+  list-style: none;
+  max-height: 16rem;
+  overflow: auto;
+  padding: 0;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.reviewer-slot-list li {
+  padding: 8px 0;
+  border-top: 1px solid #303640;
+}
+
+.reviewer-slot-list span { color: #bfdbfe; }
+.reviewer-slot-history summary { cursor: pointer; font-size: 13px; }
+
+.reviewer-settings-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.reviewer-settings-list fieldset {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid #252a33;
+  border-radius: 8px;
+}
+
+.reviewer-settings-list legend {
+  padding: 0 4px;
+}
+
+.reviewer-settings-error {
+  margin: 0;
+  color: #fda4af;
+}
+
+.reviewer-settings-remove {
+  align-self: end;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.reviewer-settings-empty {
+  margin: 6px 0 10px;
+}
+

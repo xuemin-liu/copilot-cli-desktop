@@ -2,6 +2,7 @@
 import { build } from 'esbuild'
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
+import { inlineStyles } from './styles-inline.mjs'
 import { resolve } from 'node:path'
 
 const report = {
@@ -20,7 +21,7 @@ const bundle = await build({
     createRoot(document.getElementById('root')).render(<div className="settings-app"><UsageSettings/></div>);`, loader: 'tsx', resolveDir: process.cwd() },
   bundle: true, write: false, format: 'iife', platform: 'browser', jsx: 'automatic',
 })
-const css = await readFile(resolve('src/renderer/styles.css'))
+const css = await inlineStyles()
 createServer((request, response) => {
   if (request.url === '/app.js') { response.setHeader('Content-Type', 'text/javascript'); response.end(bundle.outputFiles[0].contents) }
   else if (request.url === '/styles.css') { response.setHeader('Content-Type', 'text/css'); response.end(css) }

@@ -1,0 +1,40 @@
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  color: #929baa;
+}
+
+.welcome-state h1 {
+  margin: 5px 0 -3px;
+  color: #f1f4f9;
+  font-size: 28px;
+  letter-spacing: -.03em;
+}
+
+.welcome-state p {
+  margin: 0;
+}
+
+.welcome-mark {
+  width: 58px;
+  height: 58px;
+  border-radius: 17px;
+  font-size: 24px;
+}
+
+.primary-button {
+  min-height: 40px;
+  padding: 0 17px;
+  border-color: transparent;
+  background: #386cf5;
+  font-weight: 700;
+}
+
+.primary-button:hover {
+  background: #4b7cff;
+}
+

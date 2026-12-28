@@ -1244,6 +1244,17 @@ which `corepack pnpm check:imports` also runs, fails when a channel called in `s
 has no handler, a handler has no entry there, a name is used twice, or an event is sent that
 no entry listens to. It does not check that an entry passes on the arguments its type names.
 
+The styles of the app are in `src/renderer/styles/`, one file for a component or a group of
+them (`git-panel.css`, `sidebar-sessions.css`, `settings-fields.css`, …). Put a rule in the
+file of its component, or add a file. `src/renderer/styles.css` only lists those files, in
+the order in which the rules apply; a later file wins over an earlier one, so add a new file
+where its rules should apply. The build puts the files together into the one
+`styles.css` the app loads. `scripts/styles-inline.test.mjs`, which
+`corepack pnpm check:imports` also runs, fails when a file is not listed, is listed twice, or
+does not end at the end of a rule. A file there cannot use `@import` or a relative `url(…)`.
+A script that reads `styles.css` itself must call `inlineStyles()` of
+`scripts/styles-inline.mjs` to get the whole stylesheet.
+
 `pnpm smoke` and `pnpm cli:smoke` are best-effort: without a real `copilot`
 binary on PATH they log that and exit successfully.
 With `copilot` installed locally, `pnpm smoke` resolves it and spawns a real,

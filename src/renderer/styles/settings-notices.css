@@ -1,0 +1,53 @@
+.settings-warning {
+  color: #d29922;
+}
+
+/* Save results float above the content so they show wherever the window is scrolled. */
+.settings-toast {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 3;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  max-width: min(480px, calc(100vw - 40px));
+  padding: 9px 8px 9px 12px;
+  border: 1px solid #3fb950;
+  border-radius: 8px;
+  background: #1c3a29;
+  box-shadow: 0 6px 20px rgb(0 0 0 / 45%);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.settings-toast-error {
+  border-color: #f85149;
+  background: #3a1c22;
+}
+
+.settings-toast-info {
+  border-color: #4f88ff;
+  background: #1b293d;
+}
+
+.settings-toast > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.settings-app .settings-toast button {
+  flex: none;
+  min-height: 0;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+  line-height: 1;
+}
+
+.settings-disclaimer {
+  color: #6b7280;
+  font-size: 11px;
+}
