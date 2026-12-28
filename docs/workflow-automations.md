@@ -5,7 +5,8 @@ and allowed actor identities. Local and WSL Git projects support all three trigg
 
 - **New issue assigned to my GitHub account** accepts assignment events from explicitly named GitHub users/bots.
   The issue must currently be open and assigned to the authenticated account. Editing its title or body does not count as a new assignment.
-  Polls read only currently open assigned issues (up to thirty) and each candidate's own events, avoiding repository-wide history.
+  Polls read only currently open assigned issues and each candidate's own events, avoiding repository-wide history.
+  Any number of issues can be assigned to you. See [Long lists of assigned issues](#long-lists-of-assigned-issues).
 - **Failed default-branch CI check** accepts current failed/timed-out check runs from explicitly named GitHub app slugs.
   App IDs and user IDs are distinct. The newest run for an app/check name supersedes older runs. Legacy commit statuses
   are supported by task follow-ups, but are not a rule-created investigation source in this release.
@@ -24,7 +25,8 @@ panel does not access a project folder. Every launch still checks the current fo
 
 **Last successful poll for this revision** records the last time Desktop checked the whole source and
 finished processing it for this version of the rule. Checking an individual issue, taking a new baseline and running out of
-history space do not advance that time. Older records and new rule versions show **None recorded** until
+history space do not advance that time. When more than 30 issues are assigned to you, it advances once every listed issue has been
+checked, which can take several polls. Older records and new rule versions show **None recorded** until
 the first complete poll. If a WSL distribution is stopped, start it again to let the next poll reach GitHub.
 
 Expand **pending** to see the order Desktop checks automatic items within the rule. A later item can
@@ -46,11 +48,33 @@ uncertain launch reservations persist. **Go to inspection** takes you to the
 [issue recovery controls](#recovering-an-uncertain-issue-launch) without starting an inspection or retry.
 For other uncertain work, **View guidance** takes you to the steps for checking existing sessions.
 
+## Long lists of assigned issues
+
+A poll reads the assignment events of at most 30 issues, so one long list cannot use up the GitHub quota or hold up other rules.
+With 30 or fewer open assigned issues, every poll checks all of them. With more, the rule works through the list:
+
+- New issues and issues that changed come first and get up to 20 of the 30 reads. An assignment updates its issue, so a new
+  one is normally read by the next poll.
+- The other reads go to the issues that waited longest, so busy issues cannot keep quiet ones waiting forever.
+- Once an issue has been checked, it is read again when it changes. Unchanged issues are also rechecked, at most ten per poll.
+- The rule status shows the progress, for example **Checked 60 of 95 assigned issues in this pass**.
+
+GitHub lists 100 issues and pull requests per page. A poll reads the first page and up to four more. With 500 or more rows the
+other pages take turns, and the status shows that more remain. An issue that moves between pages meanwhile is found in the next pass.
+
+Issues that were not read yet are never treated as closed, unassigned or already handled. A failed poll saves nothing it read.
+If one issue cannot be read, the rule tries it last from then on, and the others continue. With 30 or fewer issues, such an
+issue fails each poll until it can be read. Restarting Desktop starts a new pass without starting any issue twice.
+
+Creating a rule or changing its mode records the 30 most recently updated issues. Later polls record the rest as existing work
+without starting them. If this computer's clock is ahead of GitHub's, an assignment made right after that can be missed.
+
 ## Pausing assignment rules
 
 **Pause project** and **Pause all automatic work** stop new starts and keep pending issue previews and the record
 of assignments already seen, even if you restart Desktop. When neither pause applies, **Resume** lets the next
-successful poll pick up eligible assignments made during the pause. A failed read leaves the work for a later poll.
+successful poll pick up eligible assignments made during the pause. With more than 30 assigned issues, catching up can take
+several polls. A failed read leaves the work for a later poll.
 The same behavior applies to issue investigations and **Fix issue with deliver-pr**.
 
 **Preview** waits for you to select a preview. **Automatic** can start pending work and missed assignments as slots
@@ -142,6 +166,10 @@ review monitoring skips alternate passes.
 Worker completion and tab closure keep their own intervals. Restarting restores preferences, pauses,
 observations and ownership. In-memory polling and retry clocks start fresh. **Uncertain** launches
 always require manual recovery.
+
+A rule with a long list of assigned issues uses more of the quota. At the default interval, a first pass takes up to about
+36 requests per poll for a local rule with fewer than 100 rows and about 113 for a WSL rule with 100 to 199. Afterwards, quiet
+issues cost about 16 and 53 per poll, or 480 and 1,590 per hour. A list of 500 rows or more adds up to six more page reads per poll.
 
 ### Choosing intervals
 

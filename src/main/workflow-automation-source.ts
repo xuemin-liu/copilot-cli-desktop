@@ -102,32 +102,182 @@ export class AssignmentMemory {
     this.entries.set(key,entry)
   }
   newest(key:string):Assignment|undefined {return this.entries.get(key)?.latest}
+  /** Whether events asked for at `asked` can no longer lack what changed the issue. */
+  waited(key:string,asked:number):boolean {
+    const entry=this.entries.get(key)
+    return !!entry&&asked-entry.since>=SETTLED_MS
+  }
   /** `asked` is when the events were asked for. Call it after the list that follows them: if that shows another value, the wait starts again. */
   settle(key:string,asked:number):void {
     const entry=this.entries.get(key)
-    if(entry?.latest&&asked-entry.since>=SETTLED_MS)entry.settled=asked
+    if(entry?.latest&&this.waited(key,asked))entry.settled=asked
   }
+}
+/** How many issues one reading may ask GitHub's events of. It bounds the reading, not the number of assigned issues. */
+const BATCH=30
+/** While more issues are listed: the slots for new and changed ones, and the most that unchanged ones take in a poll. */
+const QUICK=20,REFRESH=10
+const PAGE_ROWS=100
+/** Every poll lists page 1, where a new assignment shows up, and this many more from the scan's cursor. */
+const WINDOW=4
+/** The last page that the Linux worker also accepts. */
+const LAST_PAGE=9999
+/** The most issues asked for by number because a list lacks them, and the most list pages for one hidden issue. */
+const SINGLES=30,SEARCH_PAGES=10
+
+/** What a poll has covered of a list that takes several polls. Absent once everything listed was checked. */
+export interface ScanProgress {checked:number;listed:number;
+  /** Further pages have not been listed in this pass. */
+  more:boolean
+  failed:number}
+interface Asked {turn:number;updated:string;
+  /** GitHub had long enough to show the event behind this `updated_at`. */
+  final:boolean
+  failed?:true}
+interface ScanState {
+  /** When each issue was last asked about. It survives failures and Resume, so the issue waiting longest is next. */
+  order:Map<number,Asked>
+  /** Read since the last start, Resume or failure. Only these may use an assignment from memory. */
+  trusted:Set<number>
+  /** Covered by the current pass over the whole list. */
+  checked:Set<number>
+  /**
+   * The one unreadable issue that this pass tries again, because each failure also delays the readable ones. It is the one of
+   * the last pass that waited longest, on whatever page, so that none keeps another from its turn.
+   */
+  retry:number|undefined
+  /** Unreadable issues that the pass went on without, so it does not count as complete. */
+  skipped:Set<number>
+  page:number
+  turn:number
+}
+interface ScanReading {
+  listed:readonly number[]
+  more:boolean
+  read:ReadonlyMap<number,Omit<Asked,'turn'>>
+  cached:readonly number[]
+}
+/**
+ * One rule's way through its assigned issues, a batch per poll. Its state moves on only with `commit()`, which the caller owes
+ * once the events of the reading are saved: until then nothing counts as read. A restart begins again, and saved observations
+ * tell which issues still wait for their first look.
+ */
+export class AssignmentScan {
+  private state:ScanState={order:new Map(),trusted:new Set(),checked:new Set(),retry:undefined,skipped:new Set(),page:2,turn:0}
+  private next:{state:ScanState;progress:ScanProgress|undefined;completes:boolean}|undefined
+  private blamed:number|undefined
+  progress:ScanProgress|undefined
+  constructor(private readonly observed:(key:string)=>boolean=()=>false){}
+  get page():number {return this.state.page}
+  /** Whether saving the last reading finishes a pass over everything listed. */
+  get completes():boolean {return this.next?.completes??false}
+  begin():void {this.next=undefined;this.blamed=undefined}
+  distrust():void {this.state.trusted.clear()}
+  trusts(number:number):boolean {return this.state.trusted.has(number)}
+  /** Remember which issue a failing request was about. */
+  blame(number:number):void {this.blamed??=number}
+  /** Ask the blamed issue last from now on. Only for a failure that may lie in the issue itself. */
+  fail():void {
+    const number=this.blamed
+    this.blamed=undefined
+    if(number===undefined)return
+    const {state}=this,asked=state.order.get(number)
+    state.order.set(number,{updated:'',final:false,...asked,turn:++state.turn,failed:true})
+    state.checked.delete(number)
+    if(state.retry===number)state.retry=undefined
+  }
+  /** The issues to ask about now, of those that need it. `whole`: a batch covers the whole list. `updated` is what the list shows. */
+  choose(need:readonly number[],whole:boolean,updated:(number:number)=>string,key:(number:number)=>string):number[] {
+    if(whole)return [...need]
+    const {order,trusted,checked,retry}=this.state
+    const newest=(a:number,b:number)=>Date.parse(updated(b))-Date.parse(updated(a))
+    const repeated=(number:number)=>order.get(number)?.updated===updated(number)
+    const able=need.filter(number=>!order.get(number)?.failed)
+    const settled=(number:number)=>repeated(number)&&order.get(number)!.final
+    const quick=able.filter(number=>!settled(number))
+      .sort((a,b)=>Number(repeated(a))-Number(repeated(b))||newest(a,b)).slice(0,QUICK)
+    const batch=new Set<number>()
+    // The rest had its turn. This one comes first, so that another failure costs few requests.
+    if(retry!==undefined&&need.includes(retry)&&able.every(number=>checked.has(number)))batch.add(retry)
+    for(const number of quick)batch.add(number)
+    // Nothing overtakes the one that waited longest, however busy the others are.
+    const turn=(number:number)=>order.get(number)?.turn??0
+    const unseen=new Set(able.filter(number=>!turn(number)&&!this.observed(key(number))))
+    let refreshed=0
+    for(const number of able.filter(number=>!batch.has(number))
+      .sort((a,b)=>turn(a)-turn(b)||Number(unseen.has(b))-Number(unseen.has(a))||newest(a,b))){
+      if(batch.size>=BATCH)break
+      if(settled(number)&&trusted.has(number)&&++refreshed>REFRESH)continue
+      batch.add(number)
+    }
+    return [...batch]
+  }
+  /** Work out what a finished reading leads to, without applying it. */
+  stage({listed,more,read,cached}:ScanReading):void {
+    const {state}=this,order=new Map(state.order),trusted=new Set(state.trusted),checked=new Set(state.checked)
+    let {turn}=state
+    for(const [number,asked] of read){order.set(number,{...asked,turn:++turn});trusted.add(number);checked.add(number)}
+    for(const number of cached)checked.add(number)
+    const open=listed.filter(number=>!checked.has(number))
+    const failed=new Set([...state.skipped,...open.filter(number=>order.get(number)?.failed)].filter(number=>!checked.has(number)))
+    // An unreadable issue holds up neither the pages after it nor the next pass.
+    const covered=open.every(number=>failed.has(number)&&number!==state.retry),skipped=covered?failed:state.skipped
+    const last=!more||state.page+2*WINDOW>LAST_PAGE
+    const partial=more||state.page>2
+    const completes=covered&&!more&&!skipped.size
+    const progress=completes?undefined:{checked:partial?checked.size:listed.length-open.length,listed:listed.length,more:partial,failed:failed.size}
+    const oldest=[...skipped].sort((a,b)=>order.get(a)!.turn-order.get(b)!.turn)[0]
+    this.next={completes,progress,state:covered&&last
+      ?{order,trusted,turn,checked:new Set(),retry:oldest,skipped:new Set(),page:2}
+      :{order,trusted,turn,checked,retry:state.retry,skipped,page:covered?state.page+WINDOW:state.page}}
+  }
+  commit():void {
+    if(!this.next)return
+    this.state=this.next.state
+    this.progress=this.next.progress
+    this.next=undefined
+  }
+}
+/** What a baseline leaves unread. Later polls read it, and need to know that it is not new. */
+export interface UnreadBaseline {
+  /** Every assignment of an issue that the baseline did not read is older than this. */
+  before?:number
 }
 export interface AssignedIssueRead {
   /** Read this issue alone. Then a list whose pages shift cannot hide it. */
   only?:string
   memory?:AssignmentMemory
-  /** Skip the events of issues that `memory` is certain about. Only for polls: a baseline or a start must see GitHub's own answer. */
-  reuse?:boolean
+  /** Read the next batch of a rule's issues. Without it, the most recently updated ones are read, as a baseline needs. */
+  scan?:AssignmentScan
+  unread?:UnreadBaseline
 }
-/** A fixed explanation safe to show in the rule's health when a background poll hits the limit. */
-export class AssignedIssueLimitError extends Error {
-  constructor(){super('More than 30 open issues are assigned to you in this repository. Reduce the count to 30 or fewer.')}
-}
-async function assignedIssues(api:GithubApi,root:string,repository:string,fullName:string,head:string,branch:string,{only,memory=new AssignmentMemory(),reuse}:AssignedIssueRead):Promise<AutomationEvent[]> {
+interface Listing {issues:Map<number,Record<string,unknown>>;
+  /** The newest `updated_at` of all rows, pull requests included. */
+  newest:number
+  /** GitHub has further pages, or can have them. */
+  more:boolean}
+async function assignedIssues(api:GithubApi,root:string,repository:string,fullName:string,head:string,branch:string,{only,memory=new AssignmentMemory(),scan,unread:rest={}}:AssignedIssueRead):Promise<AutomationEvent[]> {
   const account=object(await api('user')),viewer=id(account.id),login=str(account.login)
   if(!/^[a-zA-Z0-9-]+$/.test(login)||login.length>100)throw new Error('Invalid authenticated GitHub login')
   const prefix=`github/${repository.toLowerCase()}/issue/`,slot=(number:number):string=>`${viewer}/${prefix}${number}`
+  const updated=(issue:Record<string,unknown>):string=>str(issue.updated_at)
   // Repository history grows without bound. Inspect only currently open assigned issues and their own events.
-  const list=async():Promise<Map<number,Record<string,unknown>>>=>{
-    const rows=await pages(api,`${root}/issues?assignee=${encodeURIComponent(login)}&state=open&per_page=100`)
-    const found=new Map(rows.filter(issue=>!issue.pull_request).map(issue=>[id(issue.number),issue]))
-    for(const [number,issue] of found)memory.see(slot(number),str(issue.updated_at))
+  // An assignment updates its issue, so a new one is on the first page however long the list is.
+  const list=async(numbers:Iterable<number>,enough=Infinity):Promise<Listing>=>{
+    const found:Listing={issues:new Map(),newest:0,more:true}
+    for(const page of numbers){
+      const rows=await api(`${root}/issues?assignee=${encodeURIComponent(login)}&state=open&sort=updated&direction=desc&per_page=${PAGE_ROWS}&page=${page}`)
+      if(!Array.isArray(rows)||rows.length>PAGE_ROWS)throw new Error('Invalid GitHub page')
+      for(const issue of rows.map(object)){
+        found.newest=Math.max(found.newest,at(issue.updated_at))
+        if(issue.pull_request)continue
+        // Pages shift while they are read, so one issue can be on two of them.
+        found.issues.set(id(issue.number),issue)
+        memory.see(slot(id(issue.number)),updated(issue))
+      }
+      if(rows.length<PAGE_ROWS){found.more=false;break}
+      if(found.issues.size>=enough)break
+    }
     return found
   }
   /** By number, GitHub can also answer with an issue that has moved to another repository. */
@@ -151,46 +301,70 @@ async function assignedIssues(api:GithubApi,root:string,repository:string,fullNa
    * one for good, or let a baseline miss one that then starts. So a list read afterwards has to agree that it is gone.
    */
   const confirmGone=(number:number,after:Map<number,unknown>):void=>{
-    if(after.has(number))throw new Error('GitHub lists an assigned issue that it does not show')
+    if(after.has(number)){scan?.blame(number);throw new Error('GitHub lists an assigned issue that it does not show')}
+  }
+  const searchList=async(number:number):Promise<void>=>{
+    for(let page=1;page<=SEARCH_PAGES;page++){
+      const {issues,more}=await list([page])
+      confirmGone(number,issues)
+      if(more)continue
+      // An update moves an issue to the first page, which was read before the later ones.
+      if(page>1)confirmGone(number,(await list([1])).issues)
+      return
+    }
+    throw new Error('GitHub lists too many assigned issues to confirm that one is gone')
   }
   const issues=new Map<number,Record<string,unknown>|undefined>(),assigned=new Set<number>()
   if(only!==undefined){
     if(!only.startsWith(prefix))throw new Error('Invalid issue source')
     const number=id(Number(only.slice(prefix.length))),event=await newest(number),issue=event?await single(number):undefined
-    if(!issue)confirmGone(number,await list())
+    if(!issue)await searchList(number)
     if(event){memory.learn(slot(number),event);assigned.add(number);issues.set(number,issue)}
   }else{
-    const before=await list()
-    if(before.size>30)throw new AssignedIssueLimitError()
-    const unread:number[]=[]
-    for(const [number,issue] of before){
-      issues.set(number,issue)
-      if(reuse&&memory.certain(slot(number)))assigned.add(number)
-      else unread.push(number)
-    }
-    if(unread.length){
-      const asked=new Map<number,number>(),hidden:number[]=[]
+    scan?.begin()
+    const window=scan?[1,...Array.from({length:WINDOW},(_,index)=>scan.page+index)]:Array.from({length:1+WINDOW},(_,index)=>index+1)
+    const relist=():Promise<Listing>=>list(window,scan?Infinity:BATCH)
+    const before=await relist(),listed=[...before.issues.keys()]
+    const cached=listed.filter(number=>scan?.trusts(number)&&memory.certain(slot(number)))
+    const known=new Set(cached),need=listed.filter(number=>!known.has(number))
+    const batch=scan?scan.choose(need,!before.more&&scan.page===2&&listed.length<=BATCH,number=>updated(before.issues.get(number)!),number=>`${prefix}${number}`):need.slice(0,BATCH)
+    const read=new Map<number,{updated:string;final:boolean}>(),shown=new Set(cached)
+    for(const [number,issue] of before.issues)issues.set(number,issue)
+    let last=before
+    if(batch.length){
+      const asked=new Map<number,number>(),hidden:number[]=[],waiting=[...batch]
       // A few at a time, so Desktop's other GitHub reads still get their turn.
       await Promise.all(Array.from({length:4},async()=>{
-        for(let number:number|undefined;(number=unread.shift())!==undefined;){
+        for(let number:number|undefined;(number=waiting.shift())!==undefined;){
           asked.set(number,memory.now())
+          const final=memory.waited(slot(number),asked.get(number)!)
           // One failure fails the reading, so ask GitHub nothing more, such as when it limits requests.
-          const event=await newest(number).catch(error=>{unread.length=0;throw error})
+          const event=await newest(number).catch(error=>{waiting.length=0;scan?.blame(number!);throw error})
+          if(event===undefined){hidden.push(number);continue}
+          // Not the time of the later list, or a change between the two would count as read.
+          read.set(number,{updated:updated(before.issues.get(number)!),final})
           if(event){memory.learn(slot(number),event);assigned.add(number)}
-          else if(event===undefined)hidden.push(number)
         }
       }))
       // The issues as they are now, after their events.
-      const after=await list()
-      for(const number of hidden)confirmGone(number,after)
-      for(const number of assigned){
-        const issue=after.get(number)
-        // Closing one issue moves the others, and can move one past the page being read.
-        issues.set(number,issue??await single(number))
+      last=await relist()
+      for(const number of hidden)confirmGone(number,last.issues)
+      let singles=SINGLES
+      for(const number of [...assigned,...cached]){
+        let issue=last.issues.get(number)
         const since=asked.get(number)
         if(issue&&since!==undefined)memory.settle(slot(number),since)
+        // Closing one issue moves the others, and can move one past the page being read.
+        if(!issue){
+          if(!singles--){singles=0;read.delete(number);shown.delete(number);issues.set(number,undefined);continue}
+          issue=await single(number).catch(error=>{scan?.blame(number);throw error})
+        }
+        issues.set(number,issue)
       }
     }
+    for(const number of cached)assigned.add(number)
+    scan?.stage({listed:[...last.issues.keys()],more:last.more,read,cached:[...shown]})
+    if(before.more||last.more||need.length>batch.length)rest.before=Math.max(before.newest,last.newest)+1000
   }
   const result:AutomationEvent[]=[]
   for(const [number,issue] of issues){

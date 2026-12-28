@@ -15980,7 +15980,7 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
       const previous=body;body='edited-untrusted-text'
       return {number:1,repository_url:'https://api.github.com/repos/owner/repo',updated_at:new Date().toISOString(),state:'open',title:'untrusted-title',body:previous,assignees:[{id:8}]}
     }
-    if(path.includes('issues?'))return [assigned?[issue(),...(otherHidden?[{...issue(),number:2}]:[])]:[]]
+    if(path.includes('issues?'))return assigned?[issue(),...(otherHidden?[{...issue(),number:2}]:[])]:[]
     if(path.includes('/issues/2/'))throw new Error('GitHub hides the other issue')
     if(path.endsWith('/issues/1'))return issue()
     if(path.includes('/events?'))return [[{id:1,event:'assigned',actor:{id:7},assignee:{id:8},created_at:new Date().toISOString()}]]
@@ -16157,7 +16157,7 @@ test('issue delivery starts from GitHub\'s commit while the project is behind, d
     if (path === 'repos/owner/repo') return { default_branch: 'main' }
     if (path === 'repos/owner/repo/commits/main') { tipReads++; return { sha: tip } }
     const issue = { number: 1, repository_url: 'https://api.github.com/repos/owner/repo', updated_at: new Date().toISOString(), state: 'open', title: 'Title', body: 'Body', assignees: [{ id: 8 }] }
-    if (path.includes('issues?')) return [assigned ? [issue] : []]
+    if (path.includes('issues?')) return assigned ? [issue] : []
     if (path.includes('/events?')) return [[{ id: assignment, event: 'assigned', actor: { id: 7 }, assignee: { id: 8 }, created_at: new Date().toISOString() }]]
     if (path.endsWith('/issues/1')) return issue
     throw new Error('Unexpected GitHub read ' + path)
@@ -16774,7 +16774,7 @@ async function automaticWslIssue({ project, rules, answers, github }: Awaited<Re
   const issue={number:1,repository_url:'https://api.github.com/repos/owner/repo',title:'Bug',assignees:[{id:8}],state:'open',updated_at:new Date().toISOString()}
   const api=async(path:string)=>{
     if(path==='users/assigner')return {id:7,login:'assigner'}
-    if(path.includes('issues?'))return [assigned?[issue]:[]]
+    if(path.includes('issues?'))return assigned?[issue]:[]
     if(path.includes('/events?'))return [[{id:1,event:'assigned',actor:{id:7},assignee:{id:8},created_at:new Date(Date.now()+5000).toISOString()}]]
     if(path.endsWith('/issues/1'))return issue
     return github.api(path)
@@ -16888,7 +16888,7 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
       updated_at: new Date().toISOString(), state: 'open',
       ...(closed && number === 1 ? { state:'closed', state_reason:'completed', closed_at:closedAt } : {}),
     })
-    if (path.includes('issues?')) return [assigned ? Array.from({length:slots+1},(_,i)=>issue(i+1)).filter(i=>i.state==='open') : []]
+    if (path.includes('issues?')) return assigned ? Array.from({length:slots+1},(_,i)=>issue(i+1)).filter(i=>i.state==='open') : []
     const number = Number(path.match(/\/issues\/(\d+)/)?.[1])
     if (path.includes('/events?')) return [[{ id:number, event:'assigned', actor:{id:7}, assignee:{id:8}, created_at:new Date(Date.now()+5000).toISOString() }]]
     if (path === 'repos/owner/repo/issues/' + number) return issue(number)
@@ -17324,7 +17324,7 @@ test('a native issue investigation rechecks assignment before handoff with '+cha
     if(path.endsWith('/commits/main'))return {sha:spawned&&change==='new default tip'?'e'.repeat(40):head}
     const issue={number:1,repository_url:'https://api.github.com/repos/owner/repo',state:'open',title:'Bug',
       updated_at:new Date().toISOString(),body:spawned&&change==='edited text'?'changed':'initial',assignees:[{id:8}]}
-    if(path.includes('/issues?'))return [assigned?[issue]:[]]
+    if(path.includes('/issues?'))return assigned?[issue]:[]
     if(path.endsWith('/issues/1'))return issue
     if(path.includes('/events?'))return [[{id:1,event:'assigned',actor:{id:7},assignee:{id:8},created_at:new Date(Date.now()+1000).toISOString()}]]
     throw new Error('Unexpected source read')

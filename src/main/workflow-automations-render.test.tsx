@@ -6,9 +6,10 @@ import { matchesSearch, searchTerms } from '../renderer/settings-search.js'
 import { DEFAULT_AUTOMATION_SCHEDULE } from './automation-schedule.js'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import type { WorkspaceProfile } from './types.js'
-import type { AutomationStatus } from './automation-status.js'
+import type { AutomationRuleView, AutomationStatus } from './automation-status.js'
 import type { AutomationPreview } from './workflow-automations.js'
 import { WorkflowTasks } from '../renderer/components/WorkflowTasks.js'
+import { scanSummary } from '../renderer/components/AutomationRuleStatus.js'
 import { IssueLaunchReport, WorkflowAutomations, resolveAutomationProject } from '../renderer/components/WorkflowAutomations.js'
 
 test('stopped polling distinguishes restart from Resume and a pending retry leaves the controls available',()=>{
@@ -215,12 +216,12 @@ test('uncertain issue history offers inspection for either action but only a ver
   assert.match(eligible,/may merge/)
 })
 
-function renderRuleStatus(status: AutomationStatus, extra: AutomationPreview[] = []) {
+function renderRuleStatus(status: AutomationStatus, extra: AutomationPreview[] = [], scan?: AutomationRuleView['scan']) {
   const project={...profile('p'),path:null,wsl:{name:'Ubuntu',guid:'11111111-2222-3333-4444-555555555555',root:'/repo'}}
   const delivery={cli:'codex' as const,model:'',reasoningEffort:''}
   const rule={id:'rule',revision:'now',projectId:'p',scopeKey:'a'.repeat(64),repository:'org/repo',
     template:'assigned-issue' as const,actors:[],mode:'automatic' as const,seen:{},activatedAt:1,health:'source unavailable',
-    launches:2,day:0,dayLaunches:0,dailyLimit:3,delivery,lastPollAt:Date.parse('2026-11-02T12:00:00Z'),status,
+    launches:2,day:0,dayLaunches:0,dailyLimit:3,delivery,lastPollAt:Date.parse('2026-11-02T12:00:00Z'),status,...(scan?{scan}:{}),
     capacity:{active:1,limit:2,tabLimit:10,version:'version'}}
   const previews=['later','manual','first','old','launch','uncertain-ci'].map((id,i):AutomationPreview=>({
     id,ruleId:rule.id,revision:i===3?'old':'now',key:i===5?'github/org/repo/ci/'+'a'.repeat(40)+'/'+'b'.repeat(24):'github/org/repo/issue/'+(i+1),
@@ -254,6 +255,16 @@ test('rule status shows simultaneous blockers, independent pools and recovery ac
   assert.match(html,/Go to inspection · Fix org\/repo#4/)
   assert.match(html,/View guidance · Issue 6 · Commit aaaaaaa · Check bbbbbb/)
   assert.doesNotMatch(html,/Next check eligible|will start at|starts at/i)
+})
+
+test('a long list of assigned issues shows how far this pass has come',()=>{
+  assert.equal(scanSummary({checked:60,listed:95,more:false,failed:0}),'Checked 60 of 95 assigned issues in this pass.')
+  assert.equal(scanSummary({checked:340,listed:480,more:true,failed:0}),'Checked 340 assigned issues in this pass. More remain.')
+  assert.equal(scanSummary({checked:30,listed:31,more:false,failed:1}),
+    'Checked 30 of 31 assigned issues in this pass. 1 could not be read and will be tried again.')
+  const status:AutomationStatus={conditions:[],queue:[],manual:[],launching:[],uncertain:[]}
+  assert.match(renderRuleStatus(status,[],{checked:60,listed:95,more:false,failed:0}),/Checked 60 of 95 assigned issues in this pass/)
+  assert.doesNotMatch(renderRuleStatus(status),/in this pass/)
 })
 
 test('only an issue key links to inspection when a repository or owner is named issue',()=>{
