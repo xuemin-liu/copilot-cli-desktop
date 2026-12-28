@@ -50,6 +50,7 @@ import {
   pullSeatReserved,
   reviewerCapacityError,
 } from './main-meeting-reviewers.js'
+import { assertReviewerStopped } from './main-reviewer-capacity.js'
 import { persistReviewerSettings } from './main-other-cli.js'
 import {
   type DesktopSettingsSnapshot,
@@ -123,6 +124,7 @@ export function registerReviewIpc(): void {
     }
     if (action === 'stop') {
       const seats = tempReviewers.endGroup(groupId, 'stopped', 'Stopped by user.')
+      broadcastState() // A slow stop keeps its reservation visible until confirmed exit.
       await teardownTempReviewerSeats(seats)
       broadcastState()
       return snapshot(windowId)
@@ -130,6 +132,7 @@ export function registerReviewIpc(): void {
     if (action === 'dismiss') {
       if (typeof payload !== 'string') throw new Error('Invalid reviewer seat')
       const { removed } = tempReviewers.dismissSeat(groupId, payload)
+      broadcastState()
       await cleanupTempReviewerSeat(removed)
       broadcastState()
       return snapshot(windowId)
@@ -149,8 +152,7 @@ export function registerReviewIpc(): void {
       if (group.stage === 'starting' || !group.consentGranted) throw new Error('This run is still starting its reviewers. Retry once it has.')
       const profile = desktopConfig.profiles.find((p) => p.id === group.profileId)
       if (!profile) throw new Error('Workspace profile is no longer available')
-      // The slot limit is shared with meetings: a seat that still has its tab keeps that slot through the retry, and one
-      // without a tab needs a free one, or it would take the slot another run has already been admitted for.
+      // A retained Peek tab may have released its slot to a different meeting or PR.
       if (previous.lifecycle === 'starting') {
         throw new Error('That reviewer seat is already starting.')
       }
@@ -183,6 +185,7 @@ export function registerReviewIpc(): void {
           if (overtaken()) return null
           await settleTempSeatLaunch(previous)
           if (overtaken()) return null
+          assertReviewerStopped(previous)
           await cleanupTempReviewerAreaOnly(previous)
           if (overtaken()) return null
           return tempReviewers.resetSeatGeneration(groupId, payload, { clearForceSkip: true })

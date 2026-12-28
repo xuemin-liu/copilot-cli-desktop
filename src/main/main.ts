@@ -471,8 +471,8 @@ import {
   startTempReviewersMcp,
   waitMcpTempReviewers,
 } from './main-pr-reviewers.js'
+import { reviewerUsage } from './main-reviewer-capacity.js'
 import {
-  hiddenReviewerSlotsInUse,
   meetingCopilotSeatOf,
   meetingReviewerPlacesUsed,
   onMeetingCopilotSeatSilent,
@@ -1249,7 +1249,17 @@ export const workflowNotifications: WorkflowNotifications=new WorkflowNotificati
 }))
 
 
-let lastReviewerUsage: number | undefined
+let lastReviewerUsage: string | undefined
+
+function updateReviewerUsage(): void {
+  // Sample completions even when Settings is closed. Contact changes need updates at unchanged counts.
+  const usage = reviewerUsage()
+  if (settingsWindow && !settingsWindow.isDestroyed() && settingsWindow.webContents.getURL() === settingsUrl()) {
+    const key = JSON.stringify(usage)
+    if (key !== lastReviewerUsage) settingsWindow.webContents.send('desktop-settings:reviewer-usage', usage)
+    lastReviewerUsage = key
+  } else lastReviewerUsage = undefined
+}
 
 export function broadcastState(): void {
   // A periodic notification must not expose a partially reloaded tab list. Migration publishes once it unlocks.
@@ -1262,11 +1272,7 @@ export function broadcastState(): void {
   projectToolService?.refreshConnections()
   const windowData = sessionWindowData()
   const shared=snapshot(undefined, windowData)
-  if (settingsWindow && !settingsWindow.isDestroyed() && settingsWindow.webContents.getURL() === settingsUrl()) {
-    const used = hiddenReviewerSlotsInUse()
-    if (used !== lastReviewerUsage) settingsWindow.webContents.send('desktop-settings:reviewer-usage', used)
-    lastReviewerUsage = used
-  } else lastReviewerUsage = undefined
+  updateReviewerUsage()
   // Desktop notifications include background seats hosted in any window.
   if (workflowAttentionReady) workflowNotifications.update(attentionItems({ ...shared, tabs: windowData.tabs }), desktopConfig.notifications)
   const window = mainWindow
@@ -2090,6 +2096,7 @@ const guestContactTimer = setInterval(() => {
   reportBlockedDeliveries()
   const contact = guestContactKey(guestMailbox.views())
   if (contact !== guestContactShown) { guestContactShown = contact; broadcastState() }
+  else if (settingsWindow && !migrationService?.exclusive) updateReviewerUsage() // A quiet guest can cross the threshold without a new event.
 }, 30_000)
 guestContactTimer.unref()
 

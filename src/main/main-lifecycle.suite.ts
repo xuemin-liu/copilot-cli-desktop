@@ -219,7 +219,7 @@ interface Harness {
   /** The meeting host of a WSL session, as its launch builds it. `root`: the worktree the session runs in. */
   wslHost(profileId: string, tabId: string, root?: string, intent?: WslReviewIntent): import('./wsl-meeting.js').WslHost
   reviewerTrust(prompt: string, active: boolean): Promise<number>
-  startWslReviewer(profileId: string, tabId: string, snapshot?: string): Promise<{
+  startWslReviewer(profileId: string, tabId: string, snapshot?: string, onClose?: () => Promise<void>): Promise<{
     id: string; close(): void; join(): void; state(): { stage: string; lifecycle: string; tabId: string | null; error: string | null; notice: string | null }
   }>
   scheduleBeforeRestore(projectId: string, cli: 'codex' | 'copilot', cancel?: boolean): Promise<void>
@@ -283,6 +283,7 @@ interface Harness {
     checkoutPath: string | null
   }>
   waitForReviewerTimeout(groupId: string, exited: boolean): Promise<string>
+  startLinuxPrForTest(profileId: string, mode: 'never-sent' | 'turn-failed', onClose: () => Promise<void>): Promise<string>
   setupTempReviewerForTest(options: { profileId: string; projectPath: string; commit: string; cli?: 'claude' | 'codex' | 'copilot' }): Promise<{
     groupId: string
     seatId: string
@@ -355,6 +356,8 @@ interface Harness {
     onNextForgeRead(action: () => Promise<void>): void
     startMeeting(meetingId: string, hostTabId: string): Promise<string>
     slotsInUse(): number
+    reviewerContact(id: string, state: 'quiet' | 'connected' | 'left'): void
+    reviewerOutcome(groupId: string, outcome: 'failed' | 'approved'): void
     setMeetingGroupHostTab(groupId: string, hostTabId: string | null): void
     makeTempSeatTablessFailed(groupId: string, seatId: string): void
     fillHiddenSlots(profileId: string, projectPath: string, count: number): string[]
@@ -803,11 +806,13 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { SessionBindingReader as BindingReaderForTest } from './session-binding.js';
         // Names this code uses that main.ts no longer holds as values: parts of main.ts now in main-*.ts, and imports
         // only those parts still use. If main.ts imports one of them again, drop it here: the bundle fails on a duplicate.
-        import { wslHostFor, wslToolsFor, wslMeetingFor, wslMeetings } from './main-wsl-meetings.js';
+        import { wslHostFor, wslToolsFor, wslMeetingFor, wslMeetings, linuxPulls as testLinuxPulls } from './main-wsl-meetings.js';
+        import { launchTempReviewerSeat as launchTestReviewer } from './main-pr-reviewers.js';
         import { waitGroupTempReviewers, resolveMcpWorkspaceAndTab, advanceGroupTempReviewers, startTempReviewersFlow, startTempSeatRoundTimer, reconcileTempReviewerSeatEvidence, withTempSeatArea, writeTempReviewerBrief } from './main-pr-reviewers.js';
         import { completeMeetingTurn } from './main-meeting-commands.js';
         import { WslMeeting } from './wsl-meeting.js';
         import { submitSeatReceipt } from './pr-temp-reviewers.js';
+        import { hiddenReviewerSlotsInUse, reviewerPty } from './main-reviewer-capacity.js';
         import { OTHER_CLIS } from './session-cli.js';
         import { Notification, shell, BrowserWindow, clipboard, screen } from 'electron';
         import { linuxChatRequest } from './main-review-launch.js';
@@ -1455,10 +1460,16 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           wslToolFolders(id) { return projectTools().wslToolFolders(id); },
           reserveWslRemoval(guid, path) { return wsl.reservations.reserve(guid, path, true); },
           wslFacts: profileId => ({ worktrees: wslSessionWorktrees(profileId), busy: wslFolderActivity(profileId) }),
-          async startWslReviewer(profileId, tabId, snapshot) {
+          async startWslReviewer(profileId, tabId, snapshot, onClose) {
             let openReviewer;
             if (!snapshot) wsl.reviewer = () => ({
-              call: async request => {
+              closed: false,
+              async call(request, beforeSend) {
+                beforeSend?.();
+                if (onClose && request.op === 'reviewer-open') return '/tmp/copilot-local-review-abcdef';
+                if (onClose && request.op === 'reviewer-close') {
+                  try { await onClose(); } catch (error) { this.closed = true; throw error; }
+                }
                 if (request.op === 'reviewer-open') return new Promise(resolve => { openReviewer = () => resolve('/tmp/copilot-local-review-abcdef') });
                 if (request.op === 'reviewer-close') openReviewer?.();
                 return 'reviewed';
@@ -1481,7 +1492,10 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const seat = group.seats.get('one');
             return {
               id: group.id, close: () => relay.close(),
-              state: () => ({ stage: group.stage, lifecycle: seat.lifecycle, tabId: seat.tabId, error: seat.error, notice: group.notice }),
+              state() {
+                const current = group.seats.get('one') ?? seat;
+                return { stage: group.stage, lifecycle: current.lifecycle, tabId: current.tabId, error: current.error, notice: group.notice };
+              },
               join() { openReviewer() },
             };
           },
@@ -1848,7 +1862,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             meetingHub.join({ tabId: guest.id, title: 'Claude Code (guest)', folder: null }, started.id, { role: null });
             meetingReviewers.seatJoined(guest.id);
             const tabId = 'tab-' + (nextTabSequence++);
-            const session = new PtySession({ file: process.execPath, args: ['-e', 'setInterval(()=>{},1000)'], cwd: area.checkout, env: process.env, spawnPty: spawnNodePty, discoverSessionIdFromOutput: false, monitorSessionPermissions: false, detectApprovals: false });
+            const session = new PtySession({ file: process.execPath, args: ['-e', 'setInterval(()=>{},1000)'], cwd: area.checkout, env: process.env, spawnPty: reviewerPty(tabId), discoverSessionIdFromOutput: false, monitorSessionPermissions: false, detectApprovals: false });
             tabsState = createBackgroundTab(tabsState, {
               id: tabId,
               title: 'Meeting ' + started.id + ' · Claude Code',
@@ -1883,7 +1897,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             loadForgeEvidenceForGroup = async () => ++reads === 1 ? stalled.promise : { supported: false };
             startTempSeatRoundTimer(group, seat, 100);
             if (exited) {
-              settleEndedTempSeat({ group, seat }, 'completed', null, null);
+              spawns.at(-1).emitExit();
             } else {
               // An idle read owns the queue. A sibling receipt and the deadline check both queue behind it.
               const sibling = { ...seat, id: 'second', tag: '[Second]', tabId: null, area: null, launchId: '' };
@@ -1893,11 +1907,43 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               void submitSeatReceipt(sibling, { kind: 'approved', itemType: 'review', remoteId: 2 },
                 () => reconcileTempReviewerSeatEvidence(group, sibling, 'receipt'));
             }
+            const slotsDuringVerification = hiddenReviewerSlotsInUse();
             const first = JSON.parse((await waitGroupTempReviewers(group, 3)).message);
             const settled = first.allSeatsSettledForRound ? first : JSON.parse((await waitGroupTempReviewers(group, 3)).message);
             stalled.resolve({ supported: false });
             await new Promise(resolve => setImmediate(resolve));
-            return JSON.stringify({ first, settled, reads, claims: [...group.claimedEvidenceKeys], verdict: seat.lifecycle });
+            return JSON.stringify({ first, settled, reads, slotsDuringVerification, claims: [...group.claimedEvidenceKeys], verdict: seat.lifecycle });
+          },
+          async startLinuxPrForTest(profileId, mode, onClose) {
+            const profile = desktopConfig.profiles.find(p => p.id === profileId);
+            const head = 'a'.repeat(40), base = 'b'.repeat(40), url = 'https://github.com/owner/repo/pull/1';
+            const { group } = tempReviewers.createGroup({
+              hostTabId: null, hostSessionId: null, profileId, projectPath: profile.wsl.root, head, base,
+              repository: 'owner/repo', prLabel: 'PR #1', prNumber: 1, prUrl: url, marker: DEFAULT_PR_MARKER,
+              reviewers: [{ id: 'one', name: 'Claude', label: 'Claude Code', tag: '[Claude Code]', cli: 'claude', config: {} }],
+              allowAll: false, origin: 'https://github.com/owner/repo.git',
+            });
+            const checked = {
+              pin: { head, base, identity: 'c'.repeat(64), repository: 'https://github.com/owner/repo' },
+              snapshot: { head, base, sameRepo: true, actorId: 77, forge: 'github', open: true, merged: false, items: [],
+                pull: { number: 1, headRef: 'task', baseRef: 'main', headRepo: 'owner/repo', baseRepo: 'owner/repo' } },
+            };
+            testLinuxPulls.set(group, { pull: { head, base, url }, checked, current: () => true,
+              client: async () => ({ call: async () => checked }) });
+            wsl.reviewer = () => ({
+              async call(request, beforeSend) {
+                if (request.op === 'reviewer-close') return onClose();
+                if (mode === 'never-sent') throw new Error('Not connected');
+                beforeSend?.();
+                if (request.op === 'reviewer-open') return '/tmp/copilot-local-review-abcdef';
+                throw new Error('Reviewer turn interrupted');
+              }, close() {},
+            });
+            group.consentGranted = true;
+            group.stage = 'active';
+            broadcastState();
+            await launchTestReviewer(group, group.requiredSeats.get('one'), profile);
+            return group.id;
           },
           setupTempReviewerForTest: async ({ profileId, projectPath, commit, cli = 'claude' }) => {
             app.isReady = () => true;
@@ -1933,7 +1979,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             await makeReviewerArea(area);
             await prepareMeetingReviewWorktree(runner, projectPath, area, commit);
             const tabId = 'tab-' + (nextTabSequence++);
-            const session = new PtySession({ file: process.execPath, args: ['-e', 'setInterval(()=>{},1000)'], cwd: area.checkout, env: process.env, spawnPty: spawnNodePty, discoverSessionIdFromOutput: false, monitorSessionPermissions: false, detectApprovals: false });
+            const session = new PtySession({ file: process.execPath, args: ['-e', 'setInterval(()=>{},1000)'], cwd: area.checkout, env: process.env, spawnPty: reviewerPty(tabId), discoverSessionIdFromOutput: false, monitorSessionPermissions: false, detectApprovals: false });
             tabsState = createBackgroundTab(tabsState, {
               id: tabId,
               title: 'Review PR #1 · Claude Code',
@@ -2228,6 +2274,17 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             },
             slotsInUse() {
               return hiddenReviewerSlotsInUse();
+            },
+            reviewerContact(id, state) {
+              const guest = guestMailbox.seat(id);
+              if (state === 'left') onMeetingReviewerSeatGone(id, 'It left the meeting.');
+              else if (state === 'connected') guestMailbox.seen(guest);
+              broadcastState();
+            },
+            reviewerOutcome(groupId, outcome) {
+              const group = tempReviewers.group(groupId);
+              tempReviewers.recordSeatOutcome(group.requiredSeats.values().next().value, outcome);
+              broadcastState();
             },
             setMeetingGroupHostTab(groupId, hostTabId) {
               const group = meetingReviewers.group(groupId);
@@ -14212,6 +14269,7 @@ test('private WSL startup retains a connection failure and skips cleanup for a r
   const review = await h.startWslReviewer(project.id, await h.createWslCopilot(project.id), snapshot)
   try {
     await waitFor(review.state, state => state.stage === 'active', 'reviewer connection failed')
+    assert.equal(h.concurrentReviewerHelpersForTest().slotsInUse(), 0, 'the connection failed before sending a launch')
     assert.match(review.state().error!, /Install Linux Node/)
     assert.doesNotMatch(review.state().notice ?? '', /cleanup/)
   } finally { review.close() }
@@ -19348,6 +19406,189 @@ test('sandboxed PR review tabs enforce full isolation, provenance checks, close 
   }
 }))
 
+test('hidden reviewer slots follow process exit across lost contact, Peek, refused Retry and overlapping PRs', async t => fixture(async (h, directory) => {
+  const repo = join(directory, 'review-project')
+  await mkdir(repo)
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: 'pipe' }).trim()
+  git('init', '-q', '-b', 'main')
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'initial')
+  const commit = git('rev-parse', 'HEAD')
+  const { profile, capabilities } = configure(h, repo)
+  profile.tabs = [{ title: 'Main', cli: 'antigravity', lastSessionId: null }]
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id,
+    hiddenReviewerSlots: 1, reviewerEntries: [{ cli: 'claude', id: 'a' }], trayEnabled: false }, capabilities)
+  h.mockOtherCliSideChat()
+  h.stubDeliveryHelpers()
+  h.mockMeetingArgs(['--mcp-config', 'fixture'])
+  h.createTestWindow()
+  await h.restoreSaved()
+  await h.openSettings(process.platform)
+  const helpers = h.concurrentReviewerHelpersForTest()
+  const usage = () => h.requestSettings('desktop-settings:get') as Promise<import('./reviewer-slots.js').ReviewerUsage>
+  const updates = () => h.settingsWindow()!.messages.filter(message => message.channel === 'desktop-settings:reviewer-usage')
+  const action = (run: { groupId: string; seatId: string }, kind: string) =>
+    h.request('desktop:temp-reviewer-action', run.groupId, kind, run.seatId)
+  const init = { profileId: profile.id, projectPath: repo, commit }
+  const meeting = await h.setupHiddenMeetingReviewerForTest(init)
+  const first = h.spawns.at(-1)!
+  assert.equal((await usage()).reviewerSlots[0]?.state, 'Active')
+  helpers.reviewerContact(meeting.guestSeatId, 'connected')
+  const before = updates().length
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  try {
+    t.mock.timers.tick(300_000) // Advance past the startup grace period as well as the quiet threshold.
+    helpers.reviewerContact(meeting.guestSeatId, 'quiet')
+    assert.equal(helpers.slotsInUse(), 1)
+    assert.equal(updates().at(-1)?.payload.reviewerSlots[0]?.state, 'Quiet')
+    assert.equal(updates().at(-1)?.payload.reviewerSlots[0]?.finishedAt, null)
+    helpers.reviewerContact(meeting.guestSeatId, 'connected')
+    assert.equal(updates().at(-1)?.payload.reviewerSlots[0]?.state, 'Active')
+    assert.ok(updates().length >= before + 2, 'Settings receives state changes even with one occupied slot')
+  } finally { t.mock.timers.reset() }
+  helpers.reviewerContact(meeting.guestSeatId, 'left')
+  assert.equal(helpers.slotsInUse(), 1, 'leaving does not end the process')
+  const departed = (await usage()).reviewerSlots[0]!
+  assert.equal(departed.state, 'Disconnected')
+  assert.ok(departed.finishedAt)
+  first.emitExit(1)
+  await waitFor(() => helpers.slotsInUse(), count => count === 0, 'verified meeting exit')
+  const ended = await usage()
+  assert.equal(ended.reviewerSlots[0]?.state, 'Retained for inspection')
+  assert.equal(ended.reviewerSlots[0]?.run, 'Meeting ' + meeting.meetingId)
+  assert.equal(ended.recentReleases.length, 1)
+  assert.equal(ended.recentReleases[0]!.finishedAt, departed.finishedAt)
+  assert.ok(!JSON.stringify(ended.reviewerSlots).includes('review-project'))
+  assert.equal(existsSync(meeting.checkoutPath!), true)
+  await h.request('desktop:activate-tab', meeting.tabId!)
+  assert.ok(h.windowFor().messages.some(m => m.channel === 'desktop:peek-reviewer-request' && m.payload?.tabId === meeting.tabId))
+
+  const pull = await h.setupTempReviewerForTest(init)
+  const prSession = h.spawns.at(-1)!
+  git('update-ref', 'refs/remotes/origin/main', commit)
+  h.setGithubApi(async () => {
+    const repo = { full_name: 'owner/repo' }
+    return { state: 'open', user: { id: 77 }, head: { sha: commit, ref: 'feature', repo }, base: { sha: commit, ref: 'main', repo } }
+  })
+  const prView = async () => (await h.request('desktop:get-state')).tempReviewerGroups?.find(group => group.id === pull.groupId)
+  const advance = () => helpers.advanceTempRound(pull.groupId, commit, commit)
+  helpers.reviewerOutcome(pull.groupId, 'approved')
+  assert.equal(helpers.slotsInUse(), 1, 'a verdict alone does not release a live PR session')
+  await assert.rejects(action(meeting, 'retry'), /1\/1 hidden reviewer slots/)
+  assert.ok((await h.request('desktop:get-state')).tabs.some(t => t.id === meeting.tabId))
+  assert.equal(existsSync(meeting.checkoutPath!), true, 'refusal keeps inspection evidence')
+  prSession.emitExit()
+  assert.equal(helpers.slotsInUse(), 0)
+  assert.equal((await usage()).recentReleases.length, 2)
+  const retried = await action(meeting, 'retry')
+  const replacement = retried.tempReviewerGroups?.find(group => group.id === meeting.groupId)?.seats[0]
+  assert.ok(replacement?.tabId && replacement.tabId !== meeting.tabId)
+  assert.equal(helpers.slotsInUse(), 1)
+  first.emitExit()
+  assert.equal(helpers.slotsInUse(), 1, 'a delayed duplicate exit cannot release the replacement')
+  await assert.rejects(action(pull, 'retry'), /1\/1 hidden reviewer slots/)
+  const blocked = await advance()
+  assert.equal(blocked.ok, false)
+  assert.match(blocked.message, /1\/1 hidden reviewer slots/)
+  const unchanged = await prView()
+  assert.equal(unchanged?.round, 1)
+  assert.equal(unchanged?.seats[0]?.verdict, 'approved')
+  assert.equal(unchanged?.seats[0]?.tabId, pull.tabId)
+  assert.ok(existsSync(pull.checkoutPath))
+  await action(meeting, 'dismiss')
+  assert.equal(helpers.slotsInUse(), 0)
+  const nextRound = await advance()
+  assert.ok(nextRound.ok, nextRound.message)
+  assert.equal(helpers.slotsInUse(), 1)
+  const advanced = await waitFor(prView, view => view?.round === 2 && !!view.seats[0]?.tabId && view.seats[0].tabId !== pull.tabId, 'new PR reviewer tab')
+  assert.equal(advanced?.seats[0]?.verdict, 'reviewing')
+  prSession.emitExit()
+  assert.equal(helpers.slotsInUse(), 1, 'a stale PR exit cannot release a new round')
+  await action(pull, 'stop')
+  await h.request('desktop:meeting-action', meeting.meetingId, 'stop')
+  assert.equal(helpers.slotsInUse(), 0)
+  assert.equal((await usage()).recentReleases.length, 4, 'closing retained tabs does not release twice')
+}))
+
+test('Linux PR reviewer slots follow worker cleanup even after a failure or the end of the group', async () => fixture(async h => {
+  const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id,
+    reviewerEntries: [{ id: 'one', cli: 'claude' }], hiddenReviewerSlots: 1, trayEnabled: false }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const usage = () => h.requestSettings('desktop-settings:get') as Promise<import('./reviewer-slots.js').ReviewerUsage>
+  const stop = (id: string) => h.request('desktop:temp-reviewer-action', id, 'stop')
+  let closes = 0
+  const noLaunch = await h.startLinuxPrForTest(project.id, 'never-sent', async () => { closes++ })
+  await waitFor(usage, state => state.hiddenReviewerSlotsInUse === 0, 'failed Linux startup')
+  assert.equal(closes, 0)
+  await stop(noLaunch)
+  await h.openSettings(process.platform)
+  let finish!: () => void
+  const gate = new Promise<void>(resolve => { finish = resolve })
+  const failed = await h.startLinuxPrForTest(project.id, 'turn-failed', async () => { closes++; await gate })
+  try {
+    await waitFor(() => closes, count => count === 1, 'Linux PR worker closing')
+    const state = await usage()
+    assert.equal(state.hiddenReviewerSlotsInUse, 1)
+    assert.equal(state.reviewerSlots[0]?.state, 'Failed')
+    const closing = stop(failed)
+    try {
+      await waitFor(() => h.settingsWindow()!.messages.filter(m => m.channel === 'desktop-settings:reviewer-usage').at(-1)?.payload,
+        state => state?.reviewerSlots[0]?.state === 'Stopping', 'stopping Linux PR worker')
+      assert.equal((await usage()).hiddenReviewerSlotsInUse, 1)
+    } finally { finish() }
+    await closing
+    assert.equal((await usage()).hiddenReviewerSlotsInUse, 0)
+  } finally { finish() }
+
+  const lost = await h.startLinuxPrForTest(project.id, 'turn-failed', async () => { throw new Error('Lost connection') })
+  await waitFor(usage, state => state.reviewerSlots.some(slot => slot.reason.includes('cleanup unconfirmed')), 'unconfirmed PR hold')
+  await assert.rejects(h.request('desktop:temp-reviewer-action', lost, 'retry', 'one'), /1\/1 hidden reviewer slots/)
+  await stop(lost)
+  assert.equal((await usage()).hiddenReviewerSlotsInUse, 1)
+}))
+
+test('Linux reviewer slots stay held through close and require independent Retry capacity after disconnect', async () => fixture(async h => {
+  const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id,
+    hiddenReviewerSlots: 1, reviewerEntries: [{ id: 'one', cli: 'copilot' }], trayEnabled: false }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  h.windowFor().emit('show')
+  h.stubWsl(() => ({ problem: 'origin' }), path => path)
+  h.answerMessageBoxes(1)
+  const tab = await h.createWslCopilot(project.id)
+  let closes = 0
+  let finish!: () => void
+  const gate = new Promise<void>(resolve => { finish = resolve })
+  const review = await h.startWslReviewer(project.id, tab, undefined, async () => {
+    if (++closes === 1) throw new Error('Lost transport during close')
+    await gate
+  })
+  const usage = () => h.requestSettings('desktop-settings:get') as Promise<import('./reviewer-slots.js').ReviewerUsage>
+  const action = (kind: string) => h.request('desktop:temp-reviewer-action', review.id, kind, 'one')
+  try {
+    await waitFor(review.state, s => s.lifecycle === 'joined', 'Linux reviewer joined')
+    assert.equal((await usage()).hiddenReviewerSlotsInUse, 1)
+    await assert.rejects(action('retry'), /cleanup is unconfirmed.*1\/1 hidden reviewer slots/)
+    assert.equal(review.state().lifecycle, 'failed')
+    assert.equal((await usage()).hiddenReviewerSlotsInUse, 1, 'a disconnect during Retry cannot release the predecessor')
+    await assert.rejects(action('retry'), /1\/1 hidden reviewer slots/)
+    await h.requestSettings('desktop-settings:update-preferences', { hiddenReviewerSlots: 2 })
+    await action('retry')
+    assert.equal(review.state().lifecycle, 'joined')
+    assert.equal((await usage()).hiddenReviewerSlotsInUse, 2, 'the isolated replacement has its own reservation')
+    const dismissed = action('dismiss')
+    try {
+      await waitFor(() => closes, count => count === 2, 'replacement is closing')
+      assert.equal((await usage()).hiddenReviewerSlotsInUse, 2, 'dismissal must wait for the close acknowledgment')
+    } finally { finish() }
+    await dismissed
+    const after = await usage()
+    assert.equal(after.hiddenReviewerSlotsInUse, 1)
+    assert.match(after.reviewerSlots[0]!.reason, /cleanup unconfirmed/)
+    assert.equal(after.recentReleases.length, 1)
+  } finally { finish(); review.close() }
+}))
+
 test('hidden meeting reviewers link desktopTabId without tab tags, release held Round 1 on 0-seat dismiss, and serialize overlapping close-tab + stop teardown', async () => fixture(async (h, directory) => {
   const gitExe = await findGitForTests()
   if (!gitExe) return
@@ -19411,11 +19652,14 @@ test('hidden meeting reviewers link desktopTabId without tab tags, release held 
   let meetingStopDone = false
   const meetingStop = h.request('desktop:temp-reviewer-action', delayedMeetingRun.groupId, 'stop').then((res) => { meetingStopDone = true; return res })
   await pause(80)
-  assert.equal(meetingStopDone, false, 'meeting Stop waits for Retry in-flight tab close before resolving')
-  assert.equal(existsSync(delayedMeetingRun.checkoutPath!), true, 'meeting checkout is not removed while Retry tab close is still in flight')
-  releaseMeetingStop()
+  try {
+    assert.equal(meetingStopDone, false, 'meeting Stop waits for Retry in-flight tab close before resolving')
+    assert.equal(h.concurrentReviewerHelpersForTest().slotsInUse(), 1, 'the previous launch still owns the slot after the replacement was stopped')
+    assert.equal(existsSync(delayedMeetingRun.checkoutPath!), true, 'meeting checkout is not removed while Retry tab close is still in flight')
+  } finally { releaseMeetingStop() }
   await Promise.allSettled([meetingRetry, meetingStop])
   assert.equal(meetingStopDone, true)
+  assert.equal(h.concurrentReviewerHelpersForTest().slotsInUse(), 0)
   assert.equal(existsSync(delayedMeetingRun.checkoutPath!), false, 'meeting checkout removed after in-flight tab close finishes')
   await h.request('desktop:meeting-action', delayedMeetingRun.meetingId, 'stop')
 
@@ -19430,11 +19674,14 @@ test('hidden meeting reviewers link desktopTabId without tab tags, release held 
   let tempStopDone = false
   const tempStop = h.request('desktop:temp-reviewer-action', delayedTempRun.groupId, 'stop').then((res) => { tempStopDone = true; return res })
   await pause(80)
-  assert.equal(tempStopDone, false, 'temp Stop waits for Retry in-flight tab close before resolving')
-  assert.equal(existsSync(delayedTempRun.checkoutPath), true, 'temp checkout is not removed while Retry tab close is still in flight')
-  releaseTempStop()
+  try {
+    assert.equal(tempStopDone, false, 'temp Stop waits for Retry in-flight tab close before resolving')
+    assert.equal(h.concurrentReviewerHelpersForTest().slotsInUse(), 1, 'the previous PR session is still closing')
+    assert.equal(existsSync(delayedTempRun.checkoutPath), true, 'temp checkout is not removed while Retry tab close is still in flight')
+  } finally { releaseTempStop() }
   await Promise.allSettled([tempRetry, tempStop])
   assert.equal(tempStopDone, true)
+  assert.equal(h.concurrentReviewerHelpersForTest().slotsInUse(), 0)
   assert.equal(existsSync(delayedTempRun.checkoutPath), false, 'temp checkout removed after in-flight tab close finishes')
   assert.equal(h.reservationList().length, 0, 'all reviewer reservations released cleanly')
 }))
@@ -19689,7 +19936,8 @@ for (const exited of [false, true]) {
     const { profile } = configure(h, repo)
     h.createTestWindow()
     const run = await h.setupTempReviewerForTest({ profileId: profile.id, projectPath: repo, commit: git('rev-parse', 'HEAD') })
-    const { first, settled: status, reads, claims, verdict } = JSON.parse(await h.waitForReviewerTimeout(run.groupId, exited))
+    const { first, settled: status, reads, slotsDuringVerification, claims, verdict } = JSON.parse(await h.waitForReviewerTimeout(run.groupId, exited))
+    assert.equal(slotsDuringVerification, exited ? 0 : 1, 'exit releases capacity independently of PR verification')
     assert.equal(first.allSeatsSettledForRound, exited)
     assert.equal(first.group.seats[0].verdict, 'timed-out')
     assert.equal(reads, exited ? 1 : 2, 'expired queued checks skip the forge')
@@ -19846,10 +20094,15 @@ test('concurrent hidden reviewer runs in one workspace work across meetings and 
     assert.match(await helpers.startMeeting(contender, agyTab.id), /3\/2 hidden reviewer slots.*1 more requested/)
     await h.request('desktop:meeting-action', contender, 'stop')
   } finally { releaseStop() }
-  await Promise.allSettled([retryPromise])
+  await retryPromise
 
-  // 4. Retry and advanceGroupTempReviewers check capacity before relaunching tabless failed seats.
+  // 4. Dropping a tab is not evidence of process exit. Only the late exit releases its slot.
+  const replacement = h.spawns.at(-1)!
   helpers.makeTempSeatTablessFailed(pr1.groupId, pr1.seatId)
+  assert.equal(helpers.slotsInUse(), 3)
+  replacement.emitExit()
+  assert.equal(helpers.slotsInUse(), 2)
+  // Retry and advanceGroupTempReviewers check capacity before relaunching tabless failed seats.
   await assert.rejects(h.request('desktop:temp-reviewer-action', pr1.groupId, 'retry', pr1.seatId), /2\/2 hidden reviewer slots.*1 more requested/)
   await limits(13)
   const fillerGroups = helpers.fillHiddenSlots(profile.id, repo, 13 - helpers.slotsInUse())

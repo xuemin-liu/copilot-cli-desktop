@@ -794,7 +794,19 @@ Choose **Save reviewer limits** to apply changes to future launches and retries 
 | Reviewers per list | 8 | 1–16 | Entries in each Desktop, workspace or tiered reviewer list |
 | Participants per meeting | 8 | 1–16 | Reviewers, other participants and pending invitations. The host is excluded. |
 
-With all 12 slots free, six pairs can run at once. Starting reviewers and tabs kept for **Peek** also use slots.
+With all 12 slots free, six pairs can run at once. **Reviewer capacity** lists each run and reviewer,
+its current state, and why it holds a slot. **Recent releases** shows the last 20 releases in this Desktop
+session and the delay from the first observed failure, completion or stop. An exit observed first takes 0 ms.
+
+Starting reviewers reserve a slot. A failed, quiet or disconnected reviewer can still be running.
+Use **Peek** to inspect it, **Retry** to replace it, **Dismiss** to remove its seat, or stop the run.
+Posting a review does not end the process. Once Desktop observes the process exit, keeping the tab for
+**Peek** costs no slot. The review still needs its required verdicts and approvals.
+
+Linux meeting and PR reviewers hold capacity during cleanup. If a disconnect prevents Desktop from
+confirming termination, the old slot stays charged and a replacement needs a separate slot. Inspect the
+distribution and verify that the reviewer has stopped before restarting Desktop to clear an unconfirmed hold.
+
 A meeting or standard PR review needs room for its whole configured group. Desktop reports the slots in use,
 the limit and the additional slots requested if the group cannot fit. Tiered PR reviews reserve concurrent seats
 and may run a longer list in waves. More reviewers can increase memory, CPU, disk usage and model costs.
@@ -805,6 +817,9 @@ the meeting limit can still run a PR review. Raise the participant limit to star
 Desktop rejects decreases that would make an active reviewer list exceed the list or shared slot limit.
 You can lower capacity below current usage across runs. Existing sessions and reserved places stay intact.
 A launch or retry that needs additional slots can proceed once enough slots are free.
+Between PR rounds other work can take released slots. If Desktop refuses a round for lack of capacity,
+wait for enough free slots, recheck the live revisions and request the same round again if they still match.
+The refusal leaves the round number and inspection evidence unchanged.
 
 #### Running a review
 

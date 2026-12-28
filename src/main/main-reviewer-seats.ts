@@ -29,7 +29,7 @@ import {
   resolve,
 } from 'node:path'
 import { dialog } from 'electron'
-import { spawnNodePty } from './node-pty-backend.js'
+import { reviewerPty } from './main-reviewer-capacity.js'
 import {
   permissionCompatibilityWarning,
   type PermissionPreset,
@@ -348,7 +348,7 @@ export async function launchTempReviewerSeatNow(
         args,
         cwd: plan.cwd,
         env: plan.env,
-        spawnPty: spawnNodePty,
+        spawnPty: reviewerPty(id),
         worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
         sessionId: deterministicSessionId,
         discoverSessionIdFromOutput: deterministicSessionId === null,
@@ -471,7 +471,7 @@ export async function launchTempReviewerSeatNow(
       args: [...resolution.prefixArgs, ...cliArgs],
       cwd: area.checkout,
       env,
-      spawnPty: spawnNodePty,
+      spawnPty: reviewerPty(id),
       sessionId: knownSessionId,
       discoverSessionIdFromOutput: false,
       monitorSessionPermissions: false,
@@ -662,7 +662,7 @@ export async function launchMeetingReviewerSeatNow(
       args: [...resolution.prefixArgs, ...cliArgs],
       cwd: area.checkout,
       env,
-      spawnPty: spawnNodePty,
+      spawnPty: reviewerPty(id),
       sessionId: cli === 'claude' ? generation : null,
       discoverSessionIdFromOutput: false,
       monitorSessionPermissions: false,
@@ -767,7 +767,7 @@ async function launchMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Extra
     cols: Math.min(512, Math.max(160, area.checkout.length + 16)),
     rows: 42,
     watchMeetingTrust: true,
-    spawnPty: spawnNodePty,
+    spawnPty: reviewerPty(id),
     worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
     sessionId: deterministicSessionId,
     discoverSessionIdFromOutput: deterministicSessionId === null,

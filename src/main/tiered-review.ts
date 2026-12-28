@@ -264,6 +264,10 @@ export class TieredReviews {
   constructor(private readonly capacityError: (plan: ReviewPlan) => string | null, private readonly onChange: () => void) {}
 
   views(): TieredReviewView[] { return [...this.runs.values()].map(run => run.view).reverse() }
+  reservations() {
+    return [...this.runs.values()].filter(run => run.slots > 0)
+      .map(({ view, slots }) => ({ id: view.id, phase: view.phase, slots }))
+  }
   slots(): number { return [...this.runs.values()].reduce((total, run) => total + run.slots, 0) }
   hasActive(): boolean { return this.slots() > 0 }
 

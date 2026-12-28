@@ -165,6 +165,10 @@ import {
   resolveMeetingHostTab,
   reviewerCapacityError,
 } from './main-meeting-reviewers.js'
+import {
+  assertReviewerStopped,
+  holdLinuxReviewer,
+} from './main-reviewer-capacity.js'
 
 const SAFE_GIT_REF_INPUT = /^[A-Za-z0-9][A-Za-z0-9._/~^-]{0,127}$/
 
@@ -595,11 +599,21 @@ async function runLinuxPullSeat(group: TempReviewerGroup, seat: TempReviewerSeat
   const check = () => { if (!current()) throw new Error('Linux review cancelled.') }
   let client: WslClient | undefined
   let closing: Promise<void> | undefined
+  let release: ((confirmed: boolean) => void) | undefined
+  let sent = false, completed = false
   const close = () => closing ??= (async () => {
     if (!client) return
-    try { await client.call({ op: 'reviewer-close' }) }
-    catch { operationNotice('Could not confirm Linux PR reviewer cleanup. Inspect /tmp/copilot-local-review-* in the distribution.') }
-    finally { client.close() }
+    let confirmed = !sent
+    try {
+      if (sent) await client.call({ op: 'reviewer-close' })
+      confirmed = true
+    } catch {
+      confirmed = !sent || (completed && !client.closed)
+      operationNotice('Could not confirm Linux PR reviewer cleanup. Inspect /tmp/copilot-local-review-* in the distribution.')
+    } finally {
+      client.close()
+      release?.(confirmed)
+    }
   })()
   const stop = () => { void close() }
   signal.addEventListener('abort', stop, { once: true })
@@ -615,9 +629,11 @@ async function runLinuxPullSeat(group: TempReviewerGroup, seat: TempReviewerSeat
     const { snapshot, pin } = await refreshLinuxPull(guard)
     check()
     client = wsl.reviewer({ ...profile.wsl, root: group.projectPath }, () => {})
+    release = holdLinuxReviewer(group, seat)
     const { model, reasoningEffort } = seat.cli === 'copilot' ? seat.launch : seat.config
     const reviewer = { id: seat.id, cli: seat.cli, ...(model ? { model } : {}), ...(reasoningEffort ? { reasoningEffort } : {}) }
-    const path = await client.call({ op: 'reviewer-open', code: pin, reviewer }, check)
+    const path = await client.call({ op: 'reviewer-open', code: pin, reviewer }, () => { check(); sent = true })
+    sent = true
     check()
     if (typeof path !== 'string' || !/^\/tmp\/copilot-local-review-[a-zA-Z0-9]{6}$/.test(path)) throw new Error('Invalid Linux reviewer checkout.')
     seat.checkedOut = head
@@ -635,6 +651,7 @@ async function runLinuxPullSeat(group: TempReviewerGroup, seat: TempReviewerSeat
         history: group.roundHistory, allowMinorFollowUps: deferred }),
       replies: JSON.stringify(snapshot.items),
     } }, check)
+    completed = true
     check()
     const { body, kind, followUps } = linuxVerdict(reply, tag, head, base, generation, deferred, pendingFollowUps)
     const workspace = await guard.client()
@@ -657,8 +674,9 @@ async function runLinuxPullSeat(group: TempReviewerGroup, seat: TempReviewerSeat
   } finally {
     clearTimeout(timer)
     signal.removeEventListener('abort', stop)
-    await close()
+    // Publish the outcome while the worker still owns its slot, including a slow close.
     broadcastState()
+    await close()
   }
 }
 
@@ -668,6 +686,7 @@ export async function launchTempReviewerSeat(
   profile: WorkspaceProfile,
   options?: { reuseArea?: boolean },
 ): Promise<void> {
+  assertReviewerStopped(seat)
   const cancel: TempSeatLaunchControl = { cancelled: false, controller: new AbortController() }
   const linux = linuxPulls.get(group)
   const run = linux ? runLinuxPullSeat(group, seat, profile, linux, cancel)
@@ -1461,7 +1480,8 @@ export async function advanceGroupTempReviewers(
       const canReuseInteractiveCopilot = !group.allowAll
         && seat.cli === 'copilot'
         && seat.lifecycle === 'running'
-        && Boolean(seat.tabId && seat.area)
+        && Boolean(seat.tabId && seat.area && managedTabs.get(seat.tabId)?.session.acceptsInput)
+        && pullSeatReserved(group, seat)
       if (!canReuseInteractiveCopilot) {
         plannedRelaunches.add(seat.id)
         seat.lifecycle = 'starting'
@@ -1503,6 +1523,11 @@ export async function advanceGroupTempReviewers(
             if (superseded()) return null
             await settleTempSeatLaunch(seat)
             if (superseded()) return null
+            try { assertReviewerStopped(seat) } catch (error) {
+              tempReviewers.revokeSeat(seat, 'failed', error instanceof Error ? error.message : String(error))
+              broadcastState()
+              return null
+            }
             if (!profile) {
               tempReviewers.revokeSeat(seat, 'failed', 'Workspace profile is no longer available.')
               broadcastState()
@@ -1566,24 +1591,26 @@ export async function advanceGroupTempReviewers(
                 const owned = (): boolean => !isStaleOrEnded() && group.requiredSeats.get(seat.id) === seat && seat.generation === refreshGeneration
                 const area = seat.area
                 if (!owned()) return 'stale'
-                if (!area || !seat.tabId) return 'relaunch'
+                const live = () => !!seat.tabId && managedTabs.get(seat.tabId)?.session === managed.session
+                  && managed.session.acceptsInput && pullSeatReserved(group, seat)
+                if (!area || !live()) return 'relaunch'
                 // Its launch is still in flight: the relaunch path cancels it and waits for its cleanup first.
                 if (tempSeatLaunchesInFlight.has(seat)) return 'relaunch'
                 const refreshed = await refreshAgnosticReviewWorktree(runner!, area, seat.origin, revisions.head, revisions.base, group.prNumber).catch(() => null)
                 if (!owned()) return 'stale'
-                if (!refreshed || seat.area !== area || !seat.tabId) return 'relaunch'
+                if (!refreshed || seat.area !== area || !live()) return 'relaunch'
                 seat.checkedOut = refreshed
                 seat.checkedOutBase = revisions.base
                 // Never send a new task pointing at a previous round's brief or receipt.
                 const brief = await writeTempReviewerBrief(group, seat, area, targetRound).catch(() => null)
                 if (!owned()) return 'stale'
-                if (!brief || seat.area !== area || !seat.tabId) return 'relaunch'
+                if (!brief || seat.area !== area || !seat.tabId || !live()) return 'relaunch'
                 const { deferralRounds } = brief
                 if (group.deliveryTarget) {
                   const tabId = seat.tabId
                   const loaded = await loadForgeEvidenceForGroup(group).catch(() => ({ supported: false as const }))
                   if (!owned()) return 'stale'
-                  if (seat.area !== area || seat.tabId !== tabId || managedTabs.get(tabId)?.session !== managed.session) return 'relaunch'
+                  if (seat.area !== area || seat.tabId !== tabId || !live()) return 'relaunch'
                   requireDeliveryEvidence(group, loaded, revisions.head, revisions.base)
                 }
                 startTempSeatRoundTimer(group, seat, brief.timeoutMs)

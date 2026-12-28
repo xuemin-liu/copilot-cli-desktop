@@ -19,7 +19,8 @@ import {
   reviewerLimits,
   validateActiveList,
 } from './reviewer-capacity.js'
-import { hiddenReviewerSlotsInUse } from './main-meeting-reviewers.js'
+import { reviewerUsage } from './main-reviewer-capacity.js'
+import type { ReviewerUsage } from './reviewer-slots.js'
 import { join } from 'node:path'
 import {
   app,
@@ -430,8 +431,7 @@ export function recoverMainWindowPage(window: BrowserWindow): void {
   window.on('responsive', () => { void writeAppLog('Main window is responding again') })
 }
 
-export interface DesktopSettingsSnapshot extends DesktopPreferences {
-  hiddenReviewerSlotsInUse: number
+export interface DesktopSettingsSnapshot extends DesktopPreferences, ReviewerUsage {
   workspaceDefaults: WorkspaceDefaults
   workspaceRevision: string
   settingsWarning?: string
@@ -517,7 +517,7 @@ export async function settingsSnapshot(): Promise<DesktopSettingsSnapshot> {
   ])
   return {
     ...settingsPreferences(),
-    hiddenReviewerSlotsInUse: hiddenReviewerSlotsInUse(),
+    ...reviewerUsage(),
     workspaceDefaults: structuredClone(desktopConfig.workspaceDefaults),
     workspaceRevision: workspaceRevision(desktopConfig),
     settingsReadOnly: configWritesBlocked,
