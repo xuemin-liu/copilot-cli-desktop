@@ -49,6 +49,33 @@ test('issue history separates open PRs and active claims from historical referen
   assert.doesNotMatch(JSON.stringify(found),/secret/)
 })
 
+test('manual PR links use the timeline subject and missing subjects do not hide later links',async()=>{
+  const connection=(state:string,number:number)=>({event:'connected',subject:{
+    type:'pull_request',repository:{full_name:'owner/repo'},number,state,url:'https://api.github.com/repos/owner/repo/pulls/'+number,
+  }})
+  for(const incomplete of [true,false]){
+    const found=empty()
+    await inspectGithub(async path=>path.includes('/timeline?')?[[
+      ...(incomplete?[{event:'connected'}]:[]),connection('merged',42),connection('closed',43),
+      {event:'cross-referenced',source:{type:'issue',issue:{pull_request:{},state:'closed',html_url:'https://github.com/owner/repo/pull/44'}}},
+    ]]:api(path),target,found)
+    assert.deepEqual(found.pulls,[42,43,44].map(n=>'https://github.com/owner/repo/pull/'+n))
+    assert.equal(found.blockers.length,incomplete?1:0)
+  }
+  const open=empty()
+  await inspectGithub(async path=>path.includes('/timeline?')?[[connection('open',45)]]:api(path),target,open)
+  assert.match(open.blockers.join(' '),/open pull request/)
+})
+
+test('a confirmed Linux delivery links the original session even without native Copilot history',()=>{
+  const report=empty()
+  inspectSessions({...target,owner:'a'.repeat(64)},report,{
+    tabs:[],saved:[],tasks:[],history:[],
+    journal:[{id:'d',source:target.key,state:'submitted',sessionId:'linux-session',scope:'rule',revision:'v',text:'private'}],
+  })
+  assert.deepEqual(report.sessions,['linux-session'])
+})
+
 test('incomplete pages, unverified URLs and failed GitHub reads block retry without losing other evidence',async()=>{
   const report=empty()
   await inspectGithub(async path=>{
@@ -89,6 +116,12 @@ test('real Git inspection finds orphan folders, registered worktrees and branche
     git.plain(root,'remote','add','origin','https://github.com/owner/repo.git')
     const inspect=()=>inspectIssueCheckout(root,git.runner,{isTrusted:async()=>false,areIncludesApproved:async()=>false},'owner/repo',82)
     assert.deepEqual(await inspect(),{worktree:false,folder:false,branch:false})
+    for(const [number,prefix] of [[1234567,'refs/heads/'],[8765432,'refs/remotes/origin/']] as const){
+      const ref=prefix+worktreeNamePrefix('Investigate issue #'+number)+'-123abc'
+      git.plain(root,'update-ref',ref,'HEAD')
+      const found=await inspectIssueCheckout(root,git.runner,{isTrusted:async()=>false,areIncludesApproved:async()=>false},'owner/repo',number)
+      assert.deepEqual(found,{worktree:false,folder:false,branch:true})
+    }
     const area=root+'.worktrees'
     const orphan=join(area,'desktop-fix-issue-82-abc123')
     mkdirSync(orphan,{recursive:true})

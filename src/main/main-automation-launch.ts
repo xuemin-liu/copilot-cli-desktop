@@ -10,7 +10,12 @@
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
 import { inspectIssueCheckout } from './issue-launch-checkout.js'
-import { inspectSessions, issueNameMatches, type IssueTarget, type IssueEvidence } from './issue-launch-inspection.js'
+import {
+  inspectSessions,
+  type IssueEvidence,
+  issueNameMatches,
+  type IssueTarget,
+} from './issue-launch-inspection.js'
 import { coldCatalogTabs } from './main-session-catalog.js'
 import { listStoredSessions } from './session-catalog.js'
 import { copilotSessionRoot } from './session-fork.js'
@@ -106,9 +111,8 @@ import {
   deliveryJournal,
   desktopConfig,
   guestMcp,
-  meetingGitRunner,
-  wsl,
   linuxWorktrees,
+  meetingGitRunner,
   migrationService,
   openReviewQueue,
   otherCliMeetingArgs,
@@ -123,6 +127,7 @@ import {
   tabsState,
   workflowError,
   writeAppLog,
+  wsl,
 } from './main.js'
 import { workflows } from './main-workflow-stores.js'
 import {

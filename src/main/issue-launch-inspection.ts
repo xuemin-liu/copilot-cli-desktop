@@ -37,7 +37,7 @@ export function issueTarget(p: AutomationPreview, projectId: string, owner: stri
 
 /** Match the exact number, or a Desktop slug (possibly truncated) followed by its random suffix. */
 export function issueNameMatches(number: number, name: string) {
-  const value = name.toLowerCase()
+  const value = name.toLowerCase().replace(/^refs\/(?:heads|remotes\/origin)\//, '')
   if (new RegExp('(?:^|[/_-])issue[-_/]?' + number + '(?:$|[/_.-])').test(value)) return true
   return ['Fix issue #', 'Investigate issue #'].some(title =>
     value.replace(/-[0-9a-f]{6}$/, '') === worktreeNamePrefix(title + number))
@@ -87,6 +87,8 @@ export function inspectSessions(target: IssueTarget, report: IssueEvidence, data
     if (known || possible(path) || ['Fix issue #'+number, 'Investigate issue #'+number].includes(tab.title))
       report.blockers.push('A matching live or saved tab exists. Check the project’s sessions.')
   }
+  // WSL has no native history catalog. Its task and delivery records identify the session to resume in Linux.
+  if (target.owner) report.sessions.push(...sessions)
   for (const entry of data.history) {
     const known = sessions.has(entry.sessionId) || exact(entry.cwd)
     if (known) report.sessions.push(entry.sessionId)
@@ -141,15 +143,33 @@ export async function inspectGithub(api: GithubApi, target: IssueTarget, report:
       if (event === 'commented' && /\b(?:claim(?:ed|ing)?|working on|in[- ]progress)\b/i.test(string(row.body)))
         report.notes.push('A comment may indicate earlier work. Check the issue conversation.')
       if (event !== 'cross-referenced' && event !== 'connected') continue
-      const source = record(row.source)
-      if (source.type !== 'issue') continue
-      const linked = record(source.issue)
-      if (!linked.pull_request) continue
-      const url = string(linked.html_url)
-      const pull = parseGithubPullUrl(url)
-      report.pulls.push('https://github.com/' + pull.repository + '/pull/' + pull.number)
-      if (linked.state !== 'closed') report.blockers.push('An open pull request references this issue.')
-      else report.notes.push('A closed pull request references the issue. Check its outcome.')
+      try {
+        // A manual link carries a subject, whereas a mention carries source.issue.
+        let url: string, state: unknown
+        if (event === 'connected') {
+          const subject = record(row.subject)
+          if (subject.type === 'issue') continue
+          const repo = string(record(subject.repository).full_name)
+          if (subject.type !== 'pull_request' || !validGithubRepository(repo) ||
+              !Number.isSafeInteger(subject.number) || Number(subject.number) < 1) throw new Error('Missing PR identity')
+          url = 'https://github.com/' + repo + '/pull/' + subject.number
+          state = subject.state
+        } else {
+          const source = record(row.source)
+          if (source.type !== 'issue') continue
+          const linked = record(source.issue)
+          if (!linked.pull_request) continue
+          const pull = parseGithubPullUrl(string(linked.html_url))
+          url = 'https://github.com/' + pull.repository + '/pull/' + pull.number
+          state = linked.state
+        }
+        report.pulls.push(url)
+        if (state === 'closed' || state === 'merged') report.notes.push('A closed pull request references the issue. Check its outcome.')
+        else if (state === 'open') report.blockers.push('An open pull request references this issue.')
+        else throw new Error('Missing PR state')
+      } catch {
+        report.blockers.push('A GitHub link could not be verified. Check the issue timeline for linked pull requests.')
+      }
     }
   })
   await probe('open pull requests', async () => {

@@ -155,5 +155,8 @@ test('uncertain issue history offers inspection for either action but only a ver
   const eligible=renderToStaticMarkup(<IssueLaunchReport preview={delivery} report={{...report,legacy:false,tabs:[],pulls:[],blockers:[],confirmation:'verified'}}
     disabled={false} retry={()=>{}} onError={()=>{}}/>)
   assert.match(eligible,/Retry issue launch/)
+  const linux=renderToStaticMarkup(<IssueLaunchReport preview={preview} report={{...report,linuxProject:'project',sessions:['linux-session']}}
+    disabled retry={()=>{}} onError={()=>{}}/>)
+  assert.match(linux,/The WSL tab is closed.*linux-session/)
   assert.match(eligible,/may merge/)
 })
