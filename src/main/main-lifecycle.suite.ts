@@ -19112,6 +19112,19 @@ test('MCP PR reviewers use an explicit nested checkout under a non-Git workspace
   assert.equal((await helpers.resolveMcp(null, fixtureRepo, 'pr')).ok, false, 'Git workspace does not opt in to nested checkouts')
 }))
 
+// Exercise the real ls-remote ref lookup without contacting the PR host.
+async function localReviewBranches(h: Harness, repo: string): Promise<void> {
+  const runner = (await h.meetingGitRunner())!
+  const run = runner.run.bind(runner)
+  runner.run = options => {
+    if (options.args[0] === 'ls-remote') {
+      assert.deepEqual(options.args.slice(0, 3), ['ls-remote', '--heads', '--'])
+      return run({ ...options, args: [...options.args.slice(0, 3), repo, ...options.args.slice(4)] })
+    }
+    return run(options)
+  }
+}
+
 for (const scenario of ['subfolder', 'switch', 'close']) {
   const nested = scenario !== 'close'
   test(scenario === 'switch' ? 'native reviewer preflight cannot carry changes into another conversation on the same PTY'
@@ -19177,11 +19190,17 @@ for (const scenario of ['subfolder', 'switch', 'close']) {
         await h.meetingCommand(tab, 'end', sessionId)
       } else {
         let closed = false
-        h.setGithubApi(async () => {
-          await h.request('desktop:close-tab', tab)
-          closed = !(await h.request('desktop:get-state')).tabs.some(t => t.id === tab)
-          const owner = { full_name: 'owner/repo' }
-          return { state: 'open', user: { id: 77 }, head: { sha: head, ref: 'task', repo: owner }, base: { sha: head, ref: 'main', repo: owner } }
+        await localReviewBranches(h, repo)
+        for (const branch of ['main', 'task']) plain(repo, 'update-ref', 'refs/heads/' + branch, head)
+        h.setGithubApi(async apiPath => {
+          if (apiPath === 'user') return { id: 77 }
+          if (apiPath.includes('/branches/')) return { name: apiPath.split('/').at(-1), commit: { sha: head } }
+          if (!closed) {
+            await h.request('desktop:close-tab', tab)
+            closed = !(await h.request('desktop:get-state')).tabs.some(t => t.id === tab)
+          }
+          const owner = { id: 9, full_name: 'owner/repo' }
+          return { number: 42, state: 'open', user: { id: 77 }, head: { sha: head, ref: 'task', repo: owner }, base: { sha: head, ref: 'main', repo: owner } }
         })
         const result = await h.meetingCommand(tab, 'pr-reviewers', sessionId, '', { action: 'start', pr: '42', head, base: head })
         assert.ok(closed, result.message)
@@ -19210,12 +19229,20 @@ test('configured PR reviewers start without prompts and reject unsafe startup ch
   let account: number | null = 77
   let author: number | null = 77
   let head = base
+  await localReviewBranches(h, repo)
+  git('update-ref', 'refs/heads/feature', head)
+  let unavailable = false
   const feedback: string[] = []
   h.setGithubApi(async path => {
     if (path === 'user' && account !== null) return { id: account }
-    if (path === 'repos/owner/repo/pulls/42') {
-      const repo = { full_name: 'owner/repo' }
-      return { state: 'open', user: { id: author }, head: { sha: head, ref: 'feature', repo }, base: { sha: base, ref: 'main', repo } }
+    if (path.endsWith('/branches/feature')) return { name: 'feature', commit: { sha: head } }
+    if (path.endsWith('/branches/main')) {
+      if (unavailable) throw new Error('Branch unavailable')
+      return { name: 'main', commit: { sha: base } }
+    }
+    if (path === 'repos/owner/repo/pulls/42' || path === 'repos/proj/repo/pulls/42') {
+      const repo = { id: 9, full_name: path.split('/').slice(1, 3).join('/') }
+      return { number: 42, state: 'open', user: { id: author }, head: { sha: head, ref: 'feature', repo }, base: { sha: 'd'.repeat(40), ref: 'main', repo } }
     }
     if (path !== 'user') feedback.push(path)
     throw new Error('Unavailable')
@@ -19247,6 +19274,9 @@ test('configured PR reviewers start without prompts and reject unsafe startup ch
     assert.deepEqual(asked, [])
     return result.message
   }
+  unavailable = true
+  assert.match(await refused(), /Branch unavailable/)
+  unavailable = false
   assert.match(await refused('https://github.com/other/repo/pull/42'), /does not match/)
   assert.match(await refused('https://github.com/other/repo/pull/99'), /does not match/)
   assert.deepEqual(feedback, [], 'URL mismatch is rejected before the unavailable metadata call')
@@ -19262,17 +19292,32 @@ test('configured PR reviewers start without prompts and reject unsafe startup ch
   ] as const) {
     git('remote', 'set-url', 'origin', origin)
     assert.match(await refused(url.replace(/\/proj\//i, '/other/')), /does not match/)
-    assert.deepEqual(await start(url), [])
+    if (url.startsWith('https://gitlab.com/')) {
+      const original = globalThis.fetch
+      try {
+        globalThis.fetch = async input => {
+          const path = new URL(String(input)).pathname
+          if (path.endsWith('/user')) return Response.json({ id: 77 })
+          if (path.includes('/branches/')) return Response.json({ name: path.split('/').at(-1), commit: { id: head } })
+          return Response.json({ iid: 42, state: 'opened', source_project_id: 9, target_project_id: 9,
+            source_branch: 'feature', target_branch: 'main' })
+        }
+        assert.deepEqual(await start(url), [])
+      } finally { globalThis.fetch = original }
+    } else assert.deepEqual(await start(url), [])
   }
   git('remote', 'set-url', 'origin', 'https://github.com/owner/repo.git')
   await writeFile(join(repo, '.mcp.json'), '{}')
   git('add', '.mcp.json')
   git('commit', '-qm', 'add config')
   head = git('rev-parse', 'HEAD')
+  git('update-ref', 'refs/heads/main', base)
+  git('update-ref', 'refs/heads/feature', head)
   git('update-ref', 'refs/remotes/origin/feature', head)
   assert.match(await refused(), /startup configuration.*mcp/ )
   // No common ancestor means the changed paths cannot be scanned, even with an empty tree.
   head = git('commit-tree', git('rev-parse', base + '^{tree}'), '-m', 'unrelated')
+  git('update-ref', 'refs/heads/feature', head)
   git('update-ref', 'refs/remotes/origin/feature', head)
   assert.match(await refused(), /Could not inspect/)
   head = base

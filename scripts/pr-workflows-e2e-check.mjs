@@ -288,6 +288,7 @@ class AgyStub {
     // Start real local mock Gitea HTTP API server for PR #12!
     let giteaHead = ''
     let giteaBase = ''
+    let reportedBase = ''
     let moveBaseOnReviewComments = ''
     let nextIssueCommentId = 900
     const giteaReviews = []
@@ -308,6 +309,13 @@ class AgyStub {
         res.end(JSON.stringify({ id: 7, login: 'e2e-user' }))
         return
       }
+      if (url.pathname.endsWith('/info/refs')) return res.end(giteaBase + '\trefs/heads/main\n' + giteaHead + '\trefs/heads/feat/gitea-pr-12\n')
+      if (url.pathname.endsWith('/HEAD')) return res.end('ref: refs/heads/main\n')
+      if (url.pathname.startsWith('/api/v1/repos/daq/daq-service/branches/')) {
+        const name = decodeURIComponent(url.pathname.split('/').pop())
+        res.writeHead(200, { 'content-type': 'application/json' })
+        return res.end(JSON.stringify({ name, commit: { id: name === 'main' ? giteaBase : giteaHead } }))
+      }
       if (url.pathname === '/api/v1/repos/daq/daq-service/pulls/12') {
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({
@@ -316,7 +324,7 @@ class AgyStub {
           merged: false,
           user: { id: 7, login: 'e2e-user' },
           head: { ref: 'feat/gitea-pr-12', sha: giteaHead, repo: { id: 42, full_name: 'daq/daq-service' } },
-          base: { ref: 'main', sha: giteaBase, repo: { id: 42, full_name: 'daq/daq-service' } },
+          base: { ref: 'main', sha: reportedBase, repo: { id: 42, full_name: 'daq/daq-service' } },
         }))
         return
       }
@@ -436,6 +444,7 @@ class AgyStub {
     git('update-ref', 'refs/remotes/origin/main', baseSha)
     git('worktree', 'add', '-q', '--detach', linked, head1Sha)
 
+    reportedBase = mergeBaseSha // The PR response never catches up to main.
     giteaBase = baseSha
     giteaHead = head1Sha
 
@@ -581,6 +590,8 @@ class AgyStub {
     const wrongRepo = await callReviewerTool('pr_reviewers_start', { folder: repo, pr: 12, pr_url: prUrl.replace('daq-service', 'other') })
     assert.equal(wrongRepo.isError, true)
     assert.match(wrongRepo.content[0].text, /matching .*origin/)
+    const staleStart = await callReviewerTool('pr_reviewers_start', { folder: linked, pr: 12, pr_url: prUrl, head: head1Sha, base: mergeBaseSha })
+    assert.equal(staleStart.isError, true, 'a stale request must not create a group even though the PR metadata matches')
     const startRes = await callReviewerTool('pr_reviewers_start', { folder: linked, pr: 12, pr_url: prUrl, head: 'HEAD', base: 'origin/main' })
     assert.equal(startRes.isError, undefined, startRes.content[0].text)
     const startPayload = JSON.parse(startRes.content[0].text)
@@ -742,6 +753,10 @@ class AgyStub {
     git('update-ref', 'refs/remotes/origin/feat/gitea-pr-12', head2Sha)
     giteaHead = head2Sha
 
+    await assert.rejects(ui(`window.copilotDesktop.tempReviewerAction(${JSON.stringify(groupId)}, 'retry', 'pr-first')`),
+      /live branches|advance the whole group/i, 'a UI retry cannot launch on the previous tip')
+    const staleRound = await callReviewerTool('pr_reviewers_round', { head: head2Sha, base: mergeBaseSha, summary: 'Stale request' })
+    assert.equal(staleRound.isError, true, 'a stale request must not consume a round')
     const roundRes = await mcpPost(
       mcpUrl,
       {
@@ -788,6 +803,10 @@ class AgyStub {
     assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath1, encoding: 'utf8', stdio: 'pipe' }).trim(), head2Sha, 'reused Round 1 worktree cleanly at head2Sha')
 
     // A changed startup configuration is rejected before changing rounds.
+    giteaBase = mergeBaseSha
+    const staleFinish = await callReviewerTool('pr_reviewers_finish', { outcome: 'approved' })
+    assert.equal(staleFinish.isError, true, 'an approved round must be invalidated by a moving target')
+    giteaBase = baseSha
     await mkdir(join(repo, '.claude'), { recursive: true })
     await writeFile(join(repo, '.claude', 'settings.json'), '{}\n')
     git('add', '.claude/settings.json')
@@ -944,7 +963,7 @@ class AgyStub {
     moveBaseOnReviewComments = baseSha
     const raced = await finishAtLimit()
     assert.equal(raced.isError, true)
-    assert.match(raced.content[0].text, /live PR state or revision changed/)
+    assert.match(raced.content[0].text, /live PR state or revision changed|did not confirm that note/)
     assert.equal(giteaBase, baseSha)
     note.body = note.body.replace(`Live base: ${head1Sha}`, `Live base: ${giteaBase}`)
     const handedOff = await finishAtLimit()

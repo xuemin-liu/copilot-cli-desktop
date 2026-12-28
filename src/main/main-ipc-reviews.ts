@@ -41,6 +41,7 @@ import {
   cancelTempSeatLaunch,
   cleanupTempReviewerSeat,
   launchTempReviewerSeat,
+  requireCurrentReview,
   settleTempSeatLaunch,
   stopAndCloseTempReviewerTabOnly,
   teardownTempReviewerSeats,
@@ -147,6 +148,14 @@ export function registerReviewIpc(): void {
       // A round still starting its seats (its confirmation perhaps still open) launches them itself: a Retry now would
       // start a reviewer on a revision nobody has confirmed yet.
       if (group.stage === 'starting' || !group.consentGranted) throw new Error('This run is still starting its reviewers. Retry once it has.')
+      if (group.refs || group.deliveryTarget) {
+        const { generation, lifecycle } = previous
+        await requireCurrentReview(group)
+        if (group.round !== retryRound || group.stage !== 'active' || !group.consentGranted
+          || group.requiredSeats.get(payload) !== previous || previous.generation !== generation || previous.lifecycle !== lifecycle) {
+          throw new Error('Reviewer status changed while checking the PR. Read the latest status before retrying.')
+        }
+      }
       const profile = desktopConfig.profiles.find((p) => p.id === group.profileId)
       if (!profile) throw new Error('Workspace profile is no longer available')
       // The slot limit is shared with meetings: a seat that still has its tab keeps that slot through the retry, and one

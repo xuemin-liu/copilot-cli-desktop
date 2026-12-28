@@ -116,6 +116,8 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
     if (path === '/api/v1/version') return json({ version: '1.22.0' })
     if (path === '/swagger.v1.json') return json({ info: { title: 'Gitea API' } })
     if (path === '/api/v1/user') return json(authenticated ? user : {})
+    if (path.endsWith('/branches/main')) return json({ name: target.base, commit: { id: base } })
+    if (path.endsWith('/branches/feat%2Ftask')) return json({ name: target.head, commit: { id: head } })
     if (path.endsWith('/reviews')) return json([{ id: 50, user, comments_count: 1 }])
     if (path.endsWith('/reviews/50/comments')) {
       return json([{ id: 51, user, body: 'Keep this unchanged', path: 'fix.txt', line: 1, side: 'RIGHT', new_position: 1 }])
@@ -130,7 +132,7 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
       return json(notes)
     }
     return json({ number: 12, state: 'open', title: 'Timeout', body: 'Client only', user, head: { sha: head, ref: target.head, repo: project },
-      base: { sha: base, ref: target.base, repo: project } })
+      base: { sha: code.head, ref: target.base, repo: project } })
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
@@ -166,6 +168,7 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
   assert.throws(() => meetingHeadChange(code, { ...movedPin, identity: 'other' }, false), /changed/)
   await review(code, base)
   await assert.rejects(run(check))
+  occupied = true
   git('update-ref', 'refs/remotes/origin/main', base)
   git('update-ref', 'refs/remotes/origin/feat/task', head)
   const pull = { url: url + '/pulls/12', head, base, identity: planned.identity, target }

@@ -8,6 +8,7 @@ import { constantTimeTokenEqual } from '../cli/runtime-core.js'
 import { parseSafeHttpUrl } from './external-targets.js'
 import { helpListsFlag, otherCliModelSelection, type PerCliConfig } from './agent-cli-settings.js'
 import type { DeliveryTarget } from './deliver-pr.js'
+import type { ReviewRefs } from './pr-review-revision.js'
 import type { PermissionPreset } from './permission-presets.js'
 import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
 import { reviewOriginMatchesPull } from './pr-forge-evidence.js'
@@ -594,6 +595,7 @@ ${verification}
 1. ${skillRef}
    - **Reuse this detached worktree (${checkoutNote}) directly** — verify \`git rev-parse HEAD\` equals \`${options.head}\` and do **not** run \`git worktree add\` or create nested worktrees.
 2. **Access the PR directly on its remote repository host**: inspect \`git remote -v\` and use the matching CLI or REST API available in this session (\`gh pr view\` / \`gh api\` on GitHub; \`tea\`, \`pr-poll.mjs --snapshot\`, or \`/api/v1/repos/<owner>/<repo>/pulls/<index>\` + \`git credential fill\` on Gitea/Forgejo; \`glab\`, \`pr-poll.mjs --snapshot\`, or \`/api/v4/projects/<encoded-path>/merge_requests/<iid>\` on GitLab; or the matching API on other hosts).
+   - Check the exact source and target branch tips against this brief before work and before posting. The PR base SHA can lag the target branch. If the branches or tips changed, report the movement to the host and stop this turn. Do not follow a new revision, post a verdict or send a receipt for it.
 3. **Post all reviews, inline findings, thread replies, and approvals directly onto the PR on its remote host** — never do a local-only review or leave findings only in terminal output:
    - Diff \`git diff ${options.base}...${options.head}\`, inspect modified files and callers, and follow the \`review-pr\` validation policy when eligible, using Prior Round Context to verify earlier coverage and evidence of unrelated failures (on Windows use \`npm.cmd\`, not \`npm\`; if dependencies are missing in this isolated worktree, either run a lockfile-pinned offline-preferred install inside this worktree without modifying tracked files or disclose which checks could not run — never junction or modify the main checkout's \`node_modules\`). Write any temporary request payload files in the system temp folder (\`$env:TEMP\` / \`/tmp\`), verify the post landed on the PR host, and remove temporary files so \`git status --porcelain=v1 --untracked-files=normal\` stays empty.
    - Label every actionable finding **Blocking**, **Non-blocking**, or **Nit**, and include your reviewer tag \`${tag}\` on its own unquoted line in your review summary and any individually posted comments. Use only this seat's tag.
@@ -774,6 +776,9 @@ export interface TempReviewerGroup {
   minorDeferralSeen?: boolean
   origin: string
   deliveryTarget?: DeliveryTarget
+  refs?: ReviewRefs
+  /** A confirmed move invalidates approval, even if a branch moves back. */
+  obsolete?: string
   stage: 'starting' | 'active' | 'ended'
   outcome: TempReviewerGroupView['outcome']
   roundLimitRecordId: string | null
@@ -839,10 +844,11 @@ export function normalizePullUrlKey(url: string): string {
     .replace(/(\/(?:pull|pulls|merge_requests|pull-requests)\/\d+)\/(?:files|commits|checks|diffs|diff|changes|overview|pipelines)(\/.*)?$/, '$1')
 }
 
-type RetryPull = Pick<TempReviewerGroup, 'origin' | 'prNumber' | 'prUrl' | 'repository'>
+type RetryPull = Pick<TempReviewerGroup, 'origin' | 'prNumber' | 'prUrl' | 'repository' | 'refs'>
 
 function sameRetryPull(prior: RetryPull, next: RetryPull): boolean {
   if (prior.origin !== next.origin || prior.prNumber !== next.prNumber) return false
+  if (prior.refs && (next.refs?.headRef !== prior.refs.headRef || next.refs.baseRef !== prior.refs.baseRef)) return false
   const sameLabel = prior.repository.toLowerCase() === next.repository.toLowerCase()
   if (prior.prUrl && next.prUrl) return sameLabel && normalizePullUrlKey(prior.prUrl) === normalizePullUrlKey(next.prUrl)
   const url = prior.prUrl ?? next.prUrl
@@ -988,6 +994,7 @@ export class TempReviewerRegistry {
     allowAll: boolean
     origin: string
     deliveryTarget?: DeliveryTarget
+    refs?: ReviewRefs
     retryOf?: string | undefined
   }): { group: TempReviewerGroup; hostKey: string } {
     if (init.reviewers.length === 0) throw new Error('Choose at least one PR reviewer')
@@ -1107,6 +1114,7 @@ export class TempReviewerRegistry {
       baseMovedInGroup: false,
       origin: init.origin,
       ...(init.deliveryTarget ? { deliveryTarget: init.deliveryTarget } : {}),
+      ...(init.refs ? { refs: init.refs } : {}),
       stage: 'starting',
       outcome: null,
       roundLimitRecordId: null,
@@ -1172,8 +1180,9 @@ export class TempReviewerRegistry {
     for (const seat of group.requiredSeats.values()) {
       seat.priorHead = (seat.lifecycle === 'approved' || seat.lifecycle === 'findings')
         && seat.checkedOut === group.head && seat.checkedOutBase === group.base
-        && !group.baseMovedInGroup && !group.skippedSeatsForHead.has(seat.id) ? group.head : null
+        && !group.obsolete && !group.baseMovedInGroup && !group.skippedSeatsForHead.has(seat.id) ? group.head : null
     }
+    delete group.obsolete
     group.round += 1
     group.head = head
     group.base = base
@@ -1340,7 +1349,7 @@ export class TempReviewerRegistry {
   }
 
   allApprovedCurrentHead(group: TempReviewerGroup): boolean {
-    if (!this.allSeatsSettledForRound(group)) return false
+    if (group.obsolete || !this.allSeatsSettledForRound(group)) return false
     if (group.skippedSeatsForHead.size > 0) return false
     for (const seat of group.requiredSeats.values()) {
       if (
@@ -1379,6 +1388,7 @@ export class TempReviewerRegistry {
       const seats = this.endGroup(groupId, outcome, `Reached the ${group.maxRounds}-round review limit. Remaining findings are recorded on the PR (note ${recordId}).`)
       return { seats, view: this.view(group) }
     }
+    if (group.obsolete) throw new Error(group.obsolete)
     const currentView = this.view(group)
     if (group.stage !== 'active' || currentView.seats.length === 0) {
       throw new Error('Cannot finish as approved while temporary reviewers are still starting or no reviewer seats remain.')
@@ -1451,7 +1461,7 @@ export class TempReviewerRegistry {
       stage: group.stage,
       outcome: group.outcome,
       seats,
-      notice: group.notice,
+      notice: group.stage === 'ended' ? group.notice : group.obsolete ?? group.notice,
       endedAt: group.endedAt,
       ...(group.hostTabClosedAt !== null ? { hostTabClosedAt: group.hostTabClosedAt } : {}),
     }
@@ -1473,7 +1483,7 @@ export class TempReviewerRegistry {
     const seatSig = view.seats
       .map((s) => `${s.id}:${group.requiredSeats.get(s.id)?.generation ?? ''}:${s.verdict}:${s.checkedOut ?? ''}:${s.needsAttention ? '1' : '0'}:${s.error ?? ''}`)
       .join('|')
-    return `${group.round}:${group.head}:${group.base}:${allSettled ? 'settled' : 'partial'}:${seatSig}`
+    return `${group.round}:${group.head}:${group.base}:${allSettled ? 'settled' : 'partial'}:${group.obsolete ?? ''}:${seatSig}`
   }
 
   statusPayload(group: TempReviewerGroup): string {
@@ -1492,6 +1502,8 @@ export class TempReviewerRegistry {
       },
       dismissedReviewerTags: group.dismissedReviewerTags,
       allSeatsSettledForRound: this.allSeatsSettledForRound(group),
+      refs: group.refs,
+      obsolete: group.obsolete,
       allApprovedCurrentHead: this.allApprovedCurrentHead(group),
       skippedSeatsForHead: [...group.skippedSeatsForHead],
       expectedReviewerTags,
@@ -1596,7 +1608,7 @@ export async function reconcileSeatWithEvidenceLoader(options: {
   onClearTimer?: (seat: TempReviewerSeat) => void
   onBroadcast?: () => void
   loadEvidence: () => Promise<
-    | { supported: true; verified: { verdict: 'approved' | 'findings'; claimedKeys: string[] } | null }
+    | { supported: true; verified: { verdict: 'approved' | 'findings'; claimedKeys: string[] } | null; obsolete?: string }
     | { supported: false }
   >
 }): Promise<{ ok: boolean; message: string }> {
@@ -1648,6 +1660,7 @@ export async function reconcileSeatWithEvidenceLoader(options: {
       return { ok: false, message: 'Seat changed or timed out while verifying PR evidence.' }
     }
     if (loaded.supported) {
+      if (loaded.obsolete) group.obsolete ??= loaded.obsolete
       if (loaded.verified) {
         onClearTimer?.(seat)
         registry.recordSeatOutcome(seat, loaded.verified.verdict, {
@@ -1659,6 +1672,12 @@ export async function reconcileSeatWithEvidenceLoader(options: {
           ok: true,
           message: `Verified ${loaded.verified.verdict} on PR (${loaded.verified.claimedKeys.join(', ')}).`,
         }
+      }
+      if (group.obsolete) {
+        onClearTimer?.(seat)
+        registry.recordSeatOutcome(seat, 'incomplete', { error: group.obsolete })
+        onBroadcast?.()
+        return { ok: false, message: group.obsolete }
       }
     } else if (seat.submittedReceipt) {
       const { itemType, remoteId, kind } = seat.submittedReceipt

@@ -16,11 +16,15 @@ import {
   type ReviewerArea,
 } from './pr-review-launch.js'
 import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
+import { githubRemoteRepository } from './workflow-github.js'
 import {
-  githubCliApi,
-  githubRemoteRepository,
-  readGithubPullMetadata,
-} from './workflow-github.js'
+  confirmReviewRevision,
+  originReviewTips,
+  ReviewMoved,
+  reviewRefs,
+  revisionChange,
+  type ReviewRefs,
+} from './pr-review-revision.js'
 import {
   exactLinuxPost,
   linuxVerdict,
@@ -82,7 +86,6 @@ import {
   deliveryGrantMatches,
   deliveryPullUrlMatches,
   type DeliveryTarget,
-  matchesDeliveryPull,
 } from './deliver-pr.js'
 import {
   minorDeferralActive,
@@ -173,7 +176,7 @@ async function resolveGitRevisionsForReview(
   folder: string,
   headInput?: string,
   baseInput?: string,
-): Promise<{ ok: true; head: string; base: string; mergeBase: string; branch: string | null } | { ok: false; message: string }> {
+): Promise<{ ok: true; head: string; base: string } | { ok: false; message: string }> {
   const readGit = async (args: string[]): Promise<string | null> => {
     const res = await runner.run({ cwd: folder, args, kind: 'read', disableHooks: true, timeoutMs: 30_000, maxStdoutBytes: 64_000 }).catch(() => null)
     return res && res.exitCode === 0 ? res.stdout.toString('utf8').trim() : null
@@ -186,35 +189,27 @@ async function resolveGitRevisionsForReview(
   if (!head || !/^[a-f0-9]{40,64}$/.test(head)) {
     return { ok: false, message: `Could not resolve head commit "${headRef}" in ${folder}.` }
   }
-  const branch = await readGit(['symbolic-ref', '--quiet', '--short', 'HEAD'])
 
   if (baseInput && baseInput.trim()) {
     const baseRef = baseInput.trim()
     if (!SAFE_GIT_REF_INPUT.test(baseRef)) {
       return { ok: false, message: 'Invalid base revision.' }
     }
-    // Preserve the exact target branch tip SHA (`rev-parse`) for PR base / live forge verification,
-    // while computing `mergeBase` separately when available.
-    const targetTip = await readGit(['rev-parse', '--verify', `${baseRef}^{commit}`])
-    const merged = await readGit(['merge-base', targetTip ?? baseRef, head])
-    const resolvedBase = targetTip ?? merged
+    const resolvedBase = await readGit(['rev-parse', '--verify', `${baseRef}^{commit}`])
     if (!resolvedBase || !/^[a-f0-9]{40,64}$/.test(resolvedBase)) {
       return { ok: false, message: `Could not resolve base revision "${baseRef}" in ${folder}. Fetch the target branch first or pass a full commit SHA.` }
     }
-    return { ok: true, head, base: resolvedBase, mergeBase: merged ?? resolvedBase, branch }
+    return { ok: true, head, base: resolvedBase }
   }
 
   for (const candidate of ['refs/remotes/origin/HEAD', 'refs/remotes/origin/main', 'refs/remotes/origin/master', 'main', 'master']) {
     const targetTip = await readGit(['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`])
     if (!targetTip || !/^[a-f0-9]{40,64}$/.test(targetTip)) continue
-    const mb = await readGit(['merge-base', candidate, head])
-    if (targetTip !== head || (mb && mb !== head)) {
-      return { ok: true, head, base: targetTip, mergeBase: mb ?? targetTip, branch }
-    }
+    if (targetTip !== head) return { ok: true, head, base: targetTip }
   }
   const parent = await readGit(['rev-parse', '--verify', '--quiet', `${head}~1^{commit}`])
   if (parent && /^[a-f0-9]{40,64}$/.test(parent) && parent !== head) {
-    return { ok: true, head, base: parent, mergeBase: parent, branch }
+    return { ok: true, head, base: parent }
   }
   return {
     ok: false,
@@ -300,15 +295,81 @@ export function explicitHttpOriginFromGitOrigin(rawOrigin: string): string | nul
   }
 }
 
-export function requireDeliveryEvidence(
-  pull: Pick<TempReviewerGroup, 'prNumber' | 'deliveryTarget'>,
-  loaded: Awaited<ReturnType<typeof loadForgeEvidenceForGroup>>,
-  head: string,
-  base: string,
-): void {
-  if (pull.deliveryTarget && (pull.prNumber === null || !loaded.supported
-    || !matchesDeliveryPull(loaded.snapshot, pull.deliveryTarget, pull.prNumber, head, base))) {
-    throw new Error('The host could not verify the open PR, its author, and the exact agreed repository, branches, and revisions.')
+type ReviewSubject = Pick<TempReviewerGroup, 'origin' | 'prNumber' | 'prUrl' | 'repository' | 'projectPath' | 'deliveryTarget' | 'refs'>
+
+async function currentOriginTips(subject: ReviewSubject, runner: GitRunner, refs: ReviewRefs) {
+  const { projectPath: cwd, origin } = subject
+  const result = await runner.run({ cwd, args: ['remote', 'get-url', 'origin'], kind: 'read', disableHooks: true,
+    timeoutMs: 30_000, maxStdoutBytes: 64_000 })
+  if (result.exitCode !== 0 || result.stdoutTruncated || result.stdout.toString('utf8').trim() !== origin) {
+    throw new Error('Git origin changed or could not be verified. Check the review checkout.')
+  }
+  return originReviewTips(runner, cwd, origin, refs)
+}
+
+async function prepareReviewRevision(
+  subject: ReviewSubject, runner: GitRunner | null, headInput?: string, baseInput?: string, linux?: WslReviewGuard,
+) {
+  if (linux) {
+    if (subject.prUrl !== linux.pull.url || !linux.current() || !linux.checked.inspection) throw new Error('The Linux PR changed.')
+    const { snapshot } = await refreshLinuxPull(linux, true)
+    const refs = reviewRefs(subject, { supported: true, snapshot })
+    return { revisions: linux.pull, configInspection: linux.checked.inspection, refs }
+  }
+  if (!runner) throw new Error('Git is not available.')
+  const read = () => loadForgeEvidenceForGroup(subject, { liveBranchTips: true, metadataOnly: true })
+  let pin = subject
+  if (!baseInput?.trim()) {
+    const initial = await read()
+    const refs = reviewRefs(subject, initial)
+    if (refs && initial.supported) {
+      pin = { ...subject, refs }
+      baseInput = initial.snapshot.base
+    }
+  }
+  const revisions = await resolveGitRevisionsForReview(runner, subject.projectPath, headInput, baseInput)
+  if (!revisions.ok) throw new Error(revisions.message)
+  const configInspection = await inspectReviewCommitAgentConfigs(runner, subject.projectPath, subject.origin, revisions.head, revisions.base)
+  const refs = await confirmReviewRevision(pin, revisions, read, names => currentOriginTips(subject, runner, names))
+  if (refs) {
+    for (const [input, ref] of [[headInput, refs.headRef], [baseInput, refs.baseRef]] as const) {
+      const named = /^(?:refs\/heads\/|(?:refs\/remotes\/)?origin\/)(.+)$/.exec(input?.trim() ?? '')
+      if (named && named[1] !== ref) throw new ReviewMoved('Requested branch does not match the live PR. Check the source and target refs.')
+    }
+  }
+  return { revisions, configInspection, refs }
+}
+
+function obsoleteMessage(group: TempReviewerGroup, reason: string): string {
+  return reason + (prReviewRoundLimitReached(group)
+    ? ' After all seats settle, record the round-limit handoff on the live revision.'
+    : ' After all seats settle, check the PR branches and advance the whole group on the live revision.')
+}
+
+/** Never replace a seat or its checkout on the strength of an old round pin. */
+export async function requireCurrentReview(group: TempReviewerGroup): Promise<void> {
+  if (group.obsolete) throw new ReviewMoved(group.obsolete)
+  if (!group.refs && !group.deliveryTarget) return
+  const { round, head, base } = group
+  const current = () => group.round === round && group.stage !== 'ended'
+  try {
+    const read = () => loadForgeEvidenceForGroup(group, { metadataOnly: true, liveBranchTips: true })
+    const linux = linuxPulls.get(group)
+    // The Linux worker checks the actual Git remote on each read.
+    await confirmReviewRevision(group, { head, base }, read, linux ? null : async refs => {
+      const runner = await meetingGitRunner()
+      if (!runner) throw new Error('Git is not available.')
+      return currentOriginTips(group, runner, refs)
+    })
+    if (!current() || group.obsolete) throw new Error(group.obsolete ?? 'The review round changed.')
+  } catch (error) {
+    if (error instanceof ReviewMoved && current()) {
+      group.obsolete ??= obsoleteMessage(group, error.message)
+      tempReviewers.wakeAll()
+      broadcastState()
+      throw new ReviewMoved(group.obsolete)
+    }
+    throw error
   }
 }
 
@@ -339,10 +400,15 @@ export async function reconcileTempReviewerSeatEvidence(
       onBroadcast: broadcastState,
       loadEvidence: async () => {
         // A stalled read must release the verification queue when its seat times out or is replaced.
-        const read = loadForgeEvidenceForGroup(group)
+        const read = loadForgeEvidenceForGroup(group, { liveBranchTips: true })
         const loaded = deadline ? await Promise.race([read, deadline.finished]) : await read
         if (!loaded) throw new Error('Reviewer verification ended.')
-        requireDeliveryEvidence(group, loaded, group.head, group.base)
+        try {
+          reviewRefs(group, loaded)
+        } catch (error) {
+          if (error instanceof ReviewMoved) return { supported: true, verified: null, obsolete: obsoleteMessage(group, error.message) }
+          throw error
+        }
         if (!loaded.supported) return { supported: false }
         const verified = verifySeatOutcomeFromSnapshot({
           snapshot: loaded.snapshot,
@@ -356,7 +422,8 @@ export async function reconcileTempReviewerSeatEvidence(
           claimedEvidenceKeys: group.claimedEvidenceKeys,
           receipt: seat.submittedReceipt,
         })
-        return { supported: true, verified }
+        const moved = revisionChange(group, loaded.snapshot)
+        return { supported: true, verified, ...(moved && { obsolete: obsoleteMessage(group, moved) }) }
       },
     })
   })
@@ -417,11 +484,8 @@ export async function handleTempSeatRequest(payload: Record<string, unknown>, ch
 
 let interactiveSeatReconciler: NodeJS.Timeout | null = null
 let reconcilingInteractiveSeats = false
-/**
- * An interactive reviewer seat does not exit when its review is posted and reports no idle state, so once a minute the
- * PR host is asked whether the review of each such running seat is there. Nothing found changes nothing: the seat keeps
- * running until its receipt, a later check or the round timer.
- */
+/** Non-Copilot interactive sessions do not report idle. A normal poll without
+ * evidence keeps them running. A confirmed move ends work on the old pair. */
 function ensureInteractiveSeatReconciler(): void {
   if (interactiveSeatReconciler) return
   interactiveSeatReconciler = setInterval(() => {
@@ -549,6 +613,7 @@ export async function writeTempReviewerBrief(group: TempReviewerGroup, seat: Tem
     round: group.round,
     head: group.head,
     base: group.base,
+    refs: group.refs,
   }), { encoding: 'utf8', mode: 0o600 })
   assertCurrent()
   const deferral = rememberMinorDeferral(group, round)
@@ -612,7 +677,10 @@ async function runLinuxPullSeat(group: TempReviewerGroup, seat: TempReviewerSeat
   }, reviewerTimeoutOverrideMs() ?? desktopConfig.prReviewerTimeoutMinutes * 60_000)
   try {
     if (!profile.wsl) throw new Error('The Linux workspace changed.')
-    const { snapshot, pin } = await refreshLinuxPull(guard)
+    if (group.obsolete) throw new ReviewMoved(group.obsolete)
+    const { snapshot, pin } = await refreshLinuxPull(guard, false, true)
+    const moved = revisionChange({ head, base }, snapshot)
+    if (moved) throw new ReviewMoved(moved)
     check()
     client = wsl.reviewer({ ...profile.wsl, root: group.projectPath }, () => {})
     const { model, reasoningEffort } = seat.cli === 'copilot' ? seat.launch : seat.config
@@ -641,8 +709,10 @@ async function runLinuxPullSeat(group: TempReviewerGroup, seat: TempReviewerSeat
     const remoteId = await workspace.call({ op: 'pull-publish', pull: guard.pull, body, actor: String(snapshot.actorId) },
       check, async () => current() && await guard.client() === workspace && current())
     check()
-    const live = await refreshLinuxPull(guard)
+    const live = await refreshLinuxPull(guard, false, true)
     check()
+    const changed = revisionChange({ head, base }, live.snapshot)
+    if (changed) group.obsolete ??= obsoleteMessage(group, changed)
     if (!exactLinuxPost(live.snapshot, remoteId, body)) throw new Error('The PR verdict was changed or removed.')
     const receipt = { kind, remoteId, itemType: 'issue' }
     const verified = verifySeatOutcomeFromSnapshot({ snapshot: live.snapshot, head, base, tag, receipt,
@@ -653,7 +723,13 @@ async function runLinuxPullSeat(group: TempReviewerGroup, seat: TempReviewerSeat
     linuxPosts.set(seat, { body, generation, round, followUps })
     tempReviewers.recordSeatOutcome(seat, kind, { claimedKeys: verified.claimedKeys })
   } catch (error) {
-    if (current()) tempReviewers.revokeSeat(seat, 'failed', error instanceof Error ? error.message : 'Linux PR review failed.')
+    if (current() && error instanceof ReviewMoved) group.obsolete ??= obsoleteMessage(group, error.message)
+    if (current() && !group.obsolete && seat.lifecycle === 'running') {
+      // The worker may have refused to publish because a tip changed during the turn.
+      await requireCurrentReview(group).catch(() => {})
+    }
+    if (current()) tempReviewers.revokeSeat(seat, group.obsolete ? 'incomplete' : 'failed',
+      group.obsolete ?? (error instanceof Error ? error.message : 'Linux PR review failed.'))
   } finally {
     clearTimeout(timer)
     signal.removeEventListener('abort', stop)
@@ -741,7 +817,7 @@ export function tempGroupStatusPayload(group: TempReviewerGroup, hostKey?: strin
 
 export async function refreshLinuxPull(guard: WslReviewGuard, metadata = false, handoff = false) {
   const result = await (await guard.client()).call({ op: 'pull-check', pull: guard.pull, metadata, handoff })
-  // Only the round-limit note follows moving tips. Keep the original review pin for every other read.
+  // Status and handoff can observe movement. The worker still checks bound refs, origin and identity.
   const expected = handoff ? { ...guard.pull, head: result.snapshot.head, base: result.snapshot.base } : guard.pull
   if (!validLinuxPull(expected, result, guard.checked.snapshot)) throw new Error('The Linux pull request or account changed.')
   return result
@@ -835,9 +911,6 @@ export async function startTempReviewersFlow(options: {
   const repository = parsedPr?.repository ?? options.askedFromPrompt?.repository ?? repositoryLabelFromOrigin(origin, options.profile.name)
   if (options.wsl && (origin !== options.wsl.origin || !options.wsl.current())) return { ok: false, message: 'The WSL checkout changed.' }
 
-  const revisions = options.wsl ? { ok: true as const, head: options.wsl.pull.head, base: options.wsl.pull.base } : await resolveGitRevisionsForReview(runner!, checkoutRoot, options.headInput, options.baseInput)
-  if (!revisions.ok) return { ok: false, message: revisions.message }
-
   const prNumber = parsedPr?.number ?? options.askedFromPrompt?.number ?? null
   const ghRepo = githubRemoteRepository(origin)
   const prUrl = parsedPr?.prUrl ?? options.askedFromPrompt?.prUrl ?? (prNumber !== null && ghRepo ? `https://github.com/${ghRepo}/pull/${prNumber}` : null)
@@ -920,79 +993,14 @@ export async function startTempReviewersFlow(options: {
   } catch (error) {
     return { ok: false, message: error instanceof Error ? error.message : String(error) }
   }
-  if (options.wsl) {
-    if (prUrl !== options.wsl.pull.url || !options.wsl.current()) return { ok: false, message: 'The Linux PR changed.' }
-    await refreshLinuxPull(options.wsl, true)
-  } else if (!deliveryTarget && ghRepo && prNumber !== null) {
-    try {
-      const api = await githubCliApi(app.getPath('userData'))
-      const snapshot = await readGithubPullMetadata(api, ghRepo, prNumber)
-      if (!snapshot.open) {
-        return { ok: false, message: `${ghRepo} ${prLabel} is closed.` }
-      }
-      if (!snapshot.baseRepository || snapshot.headRepository.toLowerCase() !== snapshot.baseRepository.toLowerCase()) {
-        return {
-          ok: false,
-          message: `Pull requests from external forks (${snapshot.headRepository}) cannot be reviewed by unsandboxed temporary reviewer sessions.`,
-        }
-      }
-      if (revisions.head !== snapshot.head) {
-        return {
-          ok: false,
-          message: `Local head ${revisions.head.slice(0, 12)} does not match ${ghRepo} ${prLabel} remote head ${snapshot.head.slice(0, 12)}. Push or fetch the pull request branch first.`,
-        }
-      }
-      if (/^[a-f0-9]{40,64}$/i.test(snapshot.base)) {
-        revisions.base = snapshot.base.toLowerCase()
-      }
-    } catch {
-      // The exact origin branch checks below still apply when metadata is unavailable.
-    }
-  } else if (!deliveryTarget && (prNumber !== null || prUrl)) {
-    // On Gitea/GitLab/GHE, sync the authoritative forge target branch tip SHA when reachable so divergent target branches match.
-    const preForge = await loadForgeEvidenceForGroup({
-      origin,
-      prNumber,
-      prUrl,
-      repository,
-      projectPath: checkoutRoot,
-    }).catch(() => null)
-    if (preForge?.supported) {
-      if (!preForge.snapshot.open) {
-        return { ok: false, message: `${repository} ${prLabel} is closed.` }
-      }
-      if (!preForge.snapshot.sameRepo) {
-        return {
-          ok: false,
-          message: `Pull requests from external forks cannot be reviewed by unsandboxed temporary reviewer sessions.`,
-        }
-      }
-      if (preForge.snapshot.head && revisions.head !== preForge.snapshot.head) {
-        return {
-          ok: false,
-          message: `Local head ${revisions.head.slice(0, 12)} does not match ${prLabel} remote head ${preForge.snapshot.head.slice(0, 12)}. Push or fetch the pull request branch first.`,
-        }
-      }
-      if (/^[a-f0-9]{40,64}$/i.test(preForge.snapshot.base)) {
-        revisions.base = preForge.snapshot.base.toLowerCase()
-      }
-    }
-  }
-
-  let configInspection: Awaited<ReturnType<typeof inspectReviewCommitAgentConfigs>>
+  let prepared: Awaited<ReturnType<typeof prepareReviewRevision>>
   try {
-    configInspection = options.wsl?.checked.inspection ?? await inspectReviewCommitAgentConfigs(runner!, checkoutRoot, origin, revisions.head, revisions.base)
+    prepared = await prepareReviewRevision({ origin, prNumber, prUrl, repository, projectPath: checkoutRoot, ...(deliveryTarget ? { deliveryTarget } : {}) },
+      runner, options.headInput, options.baseInput, options.wsl)
   } catch (error) {
     return { ok: false, message: error instanceof Error ? error.message : 'Could not verify pull request revisions on origin.' }
   }
-  if (deliveryTarget && !options.wsl) {
-    try {
-      const loaded = await loadForgeEvidenceForGroup({ origin, prNumber, prUrl, repository, projectPath: checkoutRoot })
-      requireDeliveryEvidence({ prNumber, deliveryTarget }, loaded, revisions.head, revisions.base)
-    } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : 'Could not verify the agreed delivery PR.' }
-    }
-  }
+  const { revisions, configInspection, refs } = prepared
   const issue = reviewerConfigProblem(configInspection)
   if (issue) return { ok: false, message: issue }
   // Checked again here, with nothing awaited before the group is recorded: another run may have taken the last free slots
@@ -1035,6 +1043,7 @@ export async function startTempReviewersFlow(options: {
       reviewers,
       allowAll,
       origin,
+      ...(refs ? { refs } : {}),
       ...(deliveryTarget ? { deliveryTarget } : {}),
     })
   } catch (error) {
@@ -1380,6 +1389,24 @@ export async function waitMcpTempReviewers(hostKey: string | null, desktopTag: s
   return waitGroupTempReviewers(group, waitSeconds, signal)
 }
 
+function roundCapacityError(group: TempReviewerGroup): MeetingResponse | null {
+  const additionalSlotsNeeded = [...group.requiredSeats.values()].filter((seat) => {
+    const canReuseInteractiveCopilot = !group.allowAll
+      && seat.cli === 'copilot'
+      && seat.lifecycle === 'running'
+      && Boolean(seat.tabId && seat.area)
+    return !canReuseInteractiveCopilot && seat.tabId === null && seat.lifecycle !== 'starting'
+  }).length
+  const slotsInUse = hiddenReviewerSlotsInUse()
+  if (additionalSlotsNeeded > 0 && slotsInUse + additionalSlotsNeeded > MAX_TEMP_REVIEWER_TABS) {
+    return {
+      ok: false,
+      message: `Cannot relaunch ${additionalSlotsNeeded} reviewer seat(s) for round ${group.round + 1}: ${slotsInUse}/${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are already in use. Stop existing reviewers and try again.`,
+    }
+  }
+  return null
+}
+
 export async function advanceGroupTempReviewers(
   group: TempReviewerGroup,
   checkoutFolder: string,
@@ -1392,84 +1419,22 @@ export async function advanceGroupTempReviewers(
   if (prReviewRoundLimitReached(group)) return { ok: false, message: `The ${group.maxRounds}-round PR review limit has been reached. Record the remaining findings on the PR before finishing at the limit.` }
   const previousRound = group.round
   if (!!options?.wsl !== linuxPulls.has(group)) return { ok: false, message: 'Use the original PR review session.' }
+  const busy = roundCapacityError(group)
+  if (busy) return busy
   const runner = options?.wsl ? null : await meetingGitRunner()
   if (!runner && !options?.wsl) return { ok: false, message: 'Git is not available.' }
-  const revisions = options?.wsl ? { ok: true as const, head: options.wsl.pull.head, base: options.wsl.pull.base } : await resolveGitRevisionsForReview(runner!, checkoutFolder, headInput, baseInput ?? group.base)
-  if (!revisions.ok) return { ok: false, message: revisions.message }
-  // The new head could not be confirmed on GitHub: the round still runs, but only after the person is asked.
   try {
-    const ghRepo = githubRemoteRepository(group.origin)
-    if (options?.wsl) {
-      await refreshLinuxPull(options.wsl, true)
-    } else if (!group.deliveryTarget && ghRepo && group.prNumber !== null && !process.env.COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE) {
-      try {
-        const api = await githubCliApi(app.getPath('userData'))
-        const snapshot = await readGithubPullMetadata(api, ghRepo, group.prNumber)
-        if (!snapshot.open) {
-          return { ok: false, message: `${ghRepo} ${group.prLabel} is closed.` }
-        }
-        if (!snapshot.baseRepository || snapshot.headRepository.toLowerCase() !== snapshot.baseRepository.toLowerCase()) {
-          return {
-            ok: false,
-            message: `Pull requests from external forks (${snapshot.headRepository}) cannot be reviewed by unsandboxed temporary reviewer sessions.`,
-          }
-        }
-        if (revisions.head !== snapshot.head) {
-          return {
-            ok: false,
-            message: `Local head ${revisions.head.slice(0, 12)} does not match ${ghRepo} ${group.prLabel} remote head ${snapshot.head.slice(0, 12)}. Push the pull request branch first.`,
-          }
-        }
-        if (/^[a-f0-9]{40,64}$/i.test(snapshot.base)) {
-          revisions.base = snapshot.base.toLowerCase()
-        }
-      } catch {
-        // GitHub CLI read transiently unavailable: the origin branch check below still applies.
-      }
-    } else if (!group.deliveryTarget && !ghRepo && (group.prNumber !== null || group.prUrl) && !process.env.COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE) {
-      const preForge = await loadForgeEvidenceForGroup(group).catch(() => null)
-      if (preForge?.supported) {
-        if (!preForge.snapshot.open) {
-          return { ok: false, message: `${group.repository} ${group.prLabel} is closed.` }
-        }
-        if (!preForge.snapshot.sameRepo) {
-          return {
-            ok: false,
-            message: 'Pull requests from external forks cannot be reviewed by unsandboxed temporary reviewer sessions.',
-          }
-        }
-        if (preForge.snapshot.head && revisions.head !== preForge.snapshot.head) {
-          return {
-            ok: false,
-            message: `Local head ${revisions.head.slice(0, 12)} does not match ${group.prLabel} remote head ${preForge.snapshot.head.slice(0, 12)}. Push the pull request branch first.`,
-          }
-        }
-        if (/^[a-f0-9]{40,64}$/i.test(preForge.snapshot.base)) {
-          revisions.base = preForge.snapshot.base.toLowerCase()
-        }
-      }
-    }
-    const configInspection = options?.wsl?.checked.inspection ?? await inspectReviewCommitAgentConfigs(runner!, checkoutFolder, group.origin, revisions.head, revisions.base)
-    if (!options?.wsl && group.deliveryTarget) requireDeliveryEvidence(group, await loadForgeEvidenceForGroup(group), revisions.head, revisions.base)
+    const { revisions, configInspection, refs } = await prepareReviewRevision(
+      { ...group, projectPath: checkoutFolder }, runner, headInput, baseInput, options?.wsl)
     if (!group.consentGranted || group.round !== previousRound) return { ok: false, message: 'The review round changed while preparing this revision.' }
     const issue = reviewerConfigProblem(configInspection, group)
     if (issue) return { ok: false, message: issue }
-    const additionalSlotsNeeded = [...group.requiredSeats.values()].filter((seat) => {
-      const canReuseInteractiveCopilot = !group.allowAll
-        && seat.cli === 'copilot'
-        && seat.lifecycle === 'running'
-        && Boolean(seat.tabId && seat.area)
-      return !canReuseInteractiveCopilot && seat.tabId === null && seat.lifecycle !== 'starting'
-    }).length
-    const slotsInUse = hiddenReviewerSlotsInUse()
-    if (additionalSlotsNeeded > 0 && slotsInUse + additionalSlotsNeeded > MAX_TEMP_REVIEWER_TABS) {
-      return {
-        ok: false,
-        message: `Cannot relaunch ${additionalSlotsNeeded} reviewer seat(s) for round ${group.round + 1}: ${slotsInUse}/${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are already in use. Stop existing reviewers and try again.`,
-      }
-    }
+    // Keep reservation and admission synchronous after the final live read.
+    const capacity = roundCapacityError(group)
+    if (capacity) return capacity
     if (options?.wsl && !options.wsl.current()) return { ok: false, message: 'The WSL session ended.' }
     tempReviewers.advanceRound(group.id, revisions.head, revisions.base, summary, options)
+    if (refs) group.refs = refs
     if (options?.wsl) linuxPulls.set(group, options.wsl)
     const targetRound = group.round
     // Each seat's generation as this round found it: a same-round Retry that moves one on owns that seat from then.
@@ -1587,13 +1552,18 @@ export async function advanceGroupTempReviewers(
                 if (!owned()) return 'stale'
                 if (!brief || seat.area !== area || !seat.tabId) return 'relaunch'
                 const { deferralRounds } = brief
-                if (group.deliveryTarget) {
-                  const tabId = seat.tabId
-                  const loaded = await loadForgeEvidenceForGroup(group).catch(() => ({ supported: false as const }))
-                  if (!owned()) return 'stale'
-                  if (seat.area !== area || seat.tabId !== tabId || managedTabs.get(tabId)?.session !== managed.session) return 'relaunch'
-                  requireDeliveryEvidence(group, loaded, revisions.head, revisions.base)
+                const tabId = seat.tabId
+                try {
+                  await requireCurrentReview(group)
+                } catch (error) {
+                  if (owned()) {
+                    clearTempSeatTimer(seat)
+                    tempReviewers.revokeSeat(seat, 'incomplete', error instanceof Error ? error.message : 'Could not verify this revision.')
+                  }
+                  return 'stale'
                 }
+                if (!owned()) return 'stale'
+                if (seat.area !== area || seat.tabId !== tabId || managedTabs.get(tabId)?.session !== managed.session) return 'relaunch'
                 startTempSeatRoundTimer(group, seat, brief.timeoutMs)
                 // A session reused from an earlier round read its brief then: point it at the rewritten one, and say when
                 // the minor-finding deferral it describes now applies.
@@ -1662,7 +1632,7 @@ async function verifyTempReviewerRoundLimitRecord(group: TempReviewerGroup, opti
   if (loaded.supported) {
     const { snapshot } = loaded
     // A moved revision still needs a handoff, but the PR's agreed repository, refs and author must match.
-    requireDeliveryEvidence(group, loaded, snapshot.head, snapshot.base)
+    reviewRefs(group, loaded)
     if (!snapshot.open || snapshot.merged) throw new Error('The PR is no longer open. Stop reviewers and report the PR status.')
     if ((options.blockingHead !== undefined && options.blockingHead !== snapshot.head)
       || !hasPrReviewLimitRecord(snapshot, recordId, prReviewRoundLimitHeading(group))) {
@@ -1674,9 +1644,9 @@ async function verifyTempReviewerRoundLimitRecord(group: TempReviewerGroup, opti
       || live.snapshot.head !== snapshot.head || live.snapshot.base !== snapshot.base) {
       throw new Error('The live PR state or revision changed while reading the round-limit note. Check the PR and retry.')
     }
-    requireDeliveryEvidence(group, live, snapshot.head, snapshot.base)
+    reviewRefs(group, live)
   } else {
-    requireDeliveryEvidence(group, loaded, group.head, group.base)
+    reviewRefs(group, loaded)
     if (!confirmedRemoteRecord) {
       throw new Error('Desktop cannot verify notes on this forge. Read back the PR note first, then confirm the remote record.')
     }
@@ -1690,26 +1660,30 @@ export async function finishGroupTempReviewers(group: TempReviewerGroup, outcome
         // Trigger finishByHost's exact refusal message without tearing down seats.
         tempReviewers.finishByHost(group.id, 'approved')
       }
-      const loaded = await loadForgeEvidenceForGroup(group)
-      requireDeliveryEvidence(group, loaded, group.head, group.base)
+      const settled = tempReviewers.settledStateKey(group)
+      const loaded = await loadForgeEvidenceForGroup(group, { liveBranchTips: true })
+      if (tempReviewers.settledStateKey(group) !== settled) throw new Error('The review state changed. Read the latest verdicts and retry.')
+      try {
+        reviewRefs(group, loaded)
+      } catch (error) {
+        if (error instanceof ReviewMoved) {
+          group.obsolete ??= obsoleteMessage(group, error.message)
+          tempReviewers.wakeAll()
+          broadcastState()
+        }
+        throw error
+      }
       if (wslCurrent && (!loaded.supported || !loaded.snapshot.sameRepo || loaded.snapshot.merged)) {
         return { ok: false, message: 'Could not verify this WSL pull request.' }
       }
       if (loaded.supported) {
         const snap = loaded.snapshot
-        if (!snap.open) {
-          return {
-            ok: false,
-            message: snap.merged
-              ? `${group.prLabel} is already merged on the PR host; call pr_reviewers_finish with outcome "stopped" to close reviewers.`
-              : `${group.prLabel} is closed on the PR host; cannot finish as approved.`,
-          }
-        }
-        if (snap.head !== group.head || snap.base !== group.base) {
-          return {
-            ok: false,
-            message: `PR revision on host moved to head ${snap.head.slice(0, 12)} (base ${snap.base.slice(0, 12)}), which does not match reviewed head ${group.head.slice(0, 12)} (base ${group.base.slice(0, 12)}). Advance the round and re-verify first.`,
-          }
+        const moved = revisionChange(group, snap)
+        if (moved) {
+          group.obsolete ??= obsoleteMessage(group, moved)
+          tempReviewers.wakeAll()
+          broadcastState()
+          throw new ReviewMoved(group.obsolete)
         }
         const liveClaimed = new Set<string>(group.priorRoundClaimedKeys)
         const requiredList = [...group.requiredSeats.values()]
@@ -1744,6 +1718,8 @@ export async function finishGroupTempReviewers(group: TempReviewerGroup, outcome
       } else if (group.requireExactReviewerTags && !options.confirmedRemoteTags) {
         return { ok: false, message: 'Desktop only has receipts for this PR host. Verify every required reviewer tag on the PR host, then confirm with confirmed_remote_tags: true.' }
       }
+      await requireCurrentReview(group)
+      if (tempReviewers.settledStateKey(group) !== settled) throw new Error('The review state changed. Read the latest verdicts and retry.')
     }
     if (outcome === 'round-limit' && group.stage !== 'ended') {
       const settled = tempReviewers.settledStateKey(group)

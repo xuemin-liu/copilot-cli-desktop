@@ -6,6 +6,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { GitRunner } from './git-runner.js'
 import { githubCliApi, readFailure } from './workflow-github.js'
+import { readLiveRevision } from '../../resources/pr-workflows/pr-revision.mjs'
 
 // Set only in the dedicated Linux workspace process. Never resolve credentials
 // in an untrusted checkout or use Windows executables from the interop PATH.
@@ -39,6 +40,8 @@ export interface ForgePullEvidenceSnapshot {
   merged: boolean
   head: string
   base: string
+  /** PR metadata for diagnostics only. It can lag the live target branch indefinitely. */
+  reportedBase?: string
   sameRepo: boolean
   actorId: string | number | null
   actorLogin: string | null
@@ -175,6 +178,10 @@ export function resolveTrustedForgeEndpoint(options: {
   allowHttpOrigin?: string | null
 }): ParsedForgeEndpoint | null {
   const parsedOrigin = parseRemoteOrigin(options.origin)
+  // These SSH transports use the same public API as their canonical PR URL.
+  // Keep the original Git URL for branch verification.
+  const webHost = parsedOrigin?.scheme === 'ssh' && reviewWebHosts.get(parsedOrigin.host)
+  if (parsedOrigin && webHost) parsedOrigin.host = parsedOrigin.hostname = webHost
   let parsedUrl: URL | null = null
   if (options.prUrl) {
     try {
@@ -867,8 +874,10 @@ export async function fetchForgePullEvidence(options: {
     let inlineRaw: unknown[]
     let issueRaw: unknown[]
     if (linuxTools && !linuxTools.gh) throw new Error('Missing Linux gh.')
+    let get: (path: string) => Promise<unknown>
     if (endpoint.hostname === 'github.com' && !linuxTools) {
       const api = await githubCliApi(userDataDir)
+      get = api
       ;[pullRaw, meRaw, reviewsRaw, inlineRaw, issueRaw] = await Promise.all([
         api(root) as Promise<Record<string, unknown>>,
         api('user').catch(() => null) as Promise<{ id?: number; login?: string } | null>,
@@ -878,6 +887,7 @@ export async function fetchForgePullEvidence(options: {
       ])
     } else {
       const meter = options.githubMeter
+      get = path => runGhEnterpriseJson(endpoint.hostname, path, false, meter)
       const reads = [
         runGhEnterpriseJson(endpoint.hostname, root, false, meter) as Promise<Record<string, unknown>>,
         runGhEnterpriseJson(endpoint.hostname, 'user', false, meter).catch(() => null) as Promise<{ id?: number; login?: string } | null>,
@@ -935,13 +945,16 @@ export async function fetchForgePullEvidence(options: {
         createdAtMs: parseTimestampMs(rec.updated_at ?? rec.created_at),
       })
     }
+    const tips = liveBranchTips && pullRaw.state === 'open' && !pullRaw.merged
+      ? await readLiveRevision(endpoint, pullRaw, get) : null
     return {
       forge: 'github',
       ...reviewContext(pullRaw),
       open: pullRaw.state === 'open' && !pullRaw.merged,
       merged: Boolean(pullRaw.merged),
-      head: String(headObj.sha ?? '').toLowerCase(),
-      base: String(baseObj.sha ?? '').toLowerCase(),
+      head: tips?.head ?? String(headObj.sha ?? '').toLowerCase(),
+      base: tips?.base ?? String(baseObj.sha ?? '').toLowerCase(),
+      ...(tips && { reportedBase: tips.reportedBase }),
       sameRepo: Number.isSafeInteger(baseObj.repo?.id) && baseObj.repo?.id === headObj.repo?.id,
       actorId: meRaw?.id ?? null,
       actorLogin: meRaw?.login ?? null,
@@ -951,6 +964,7 @@ export async function fetchForgePullEvidence(options: {
   }
 
   const authHeaders = await readCredentialsViaGit(runner, projectCwd, endpoint)
+  const get = (path: string) => safeForgeGetJson(endpoint.httpOrigin, path, authHeaders)
   if (endpoint.forge === 'gitee') {
     const pullApi = `/api/v5/repos/${endpoint.repoPath}/pulls/${endpoint.prNumber}`
     const [pullRaw, meRaw, comments] = await Promise.all([
@@ -977,13 +991,15 @@ export async function fetchForgePullEvidence(options: {
       }
     })
     const merged = Boolean(pullRaw.merged_at) || pullRaw.state === 'merged'
+    const tips = liveBranchTips && pullRaw.state === 'open' && !merged ? await readLiveRevision(endpoint, pullRaw, get) : null
     return {
       forge: 'gitee',
       ...reviewContext(pullRaw),
       open: pullRaw.state === 'open' && !merged,
       merged,
-      head: String(head.sha ?? '').toLowerCase(),
-      base: String(base.sha ?? '').toLowerCase(),
+      head: tips?.head ?? String(head.sha ?? '').toLowerCase(),
+      base: tips?.base ?? String(base.sha ?? '').toLowerCase(),
+      ...(tips && { reportedBase: tips.reportedBase }),
       sameRepo: Number.isSafeInteger(base.repo?.id) && base.repo?.id === head.repo?.id,
       actorId: meRaw?.id ?? null,
       actorLogin: meRaw?.login ?? null,
@@ -1067,13 +1083,16 @@ export async function fetchForgePullEvidence(options: {
         createdAtMs: parseTimestampMs(rec.updated_at ?? rec.created_at),
       })
     }
+    const tips = liveBranchTips && pullRaw.state === 'open' && !pullRaw.merged
+      ? await readLiveRevision(endpoint, pullRaw, get) : null
     return {
       forge: 'gitea',
       ...reviewContext(pullRaw),
       open: String(pullRaw.state ?? '').toLowerCase() === 'open' && !pullRaw.merged,
       merged: Boolean(pullRaw.merged),
-      head: String(headObj.sha ?? '').toLowerCase(),
-      base: String(baseObj.sha ?? '').toLowerCase(),
+      head: tips?.head ?? String(headObj.sha ?? '').toLowerCase(),
+      base: tips?.base ?? String(baseObj.sha ?? '').toLowerCase(),
+      ...(tips && { reportedBase: tips.reportedBase }),
       sameRepo: Number.isSafeInteger(baseObj.repo?.id) && baseObj.repo?.id === headObj.repo?.id,
       actorId: meRaw?.id ?? null,
       actorLogin: meRaw?.login ?? null,
@@ -1091,39 +1110,8 @@ export async function fetchForgePullEvidence(options: {
     metadataOnly ? [] : safeForgePaginateArray(endpoint.httpOrigin, `${mrApi}/notes`, authHeaders, 'gitlab'),
   ])
   const diffRefs = (mrRaw.diff_refs ?? {}) as { head_sha?: string; base_sha?: string }
-  const targetProjSpec = Number.isSafeInteger(mrRaw.target_project_id) && mrRaw.target_project_id !== mrRaw.source_project_id
-    ? String(mrRaw.target_project_id)
-    : encodedProject
-  const readBranchTip = async (project: string, branch: unknown): Promise<string> => {
-    if (typeof branch !== 'string' || !branch.trim()) return ''
-    const branchRaw = await safeForgeGetJson(
-      endpoint.httpOrigin,
-      `/api/v4/projects/${project}/repository/branches/${encodeURIComponent(branch.trim())}`,
-      authHeaders,
-    ) as Record<string, unknown> | null
-    const commitId = ((branchRaw?.commit ?? {}) as { id?: unknown }).id
-    return typeof commitId === 'string' && SHA_RE.test(commitId.trim()) ? commitId.trim().toLowerCase() : ''
-  }
   const mrState = String(mrRaw.state ?? '').toLowerCase()
-  const verifyTips = liveBranchTips && mrState === 'opened'
-  const sourceProject = mrRaw.source_project_id
-  const [targetBranchTipSha, sourceBranchTipSha] = await Promise.all([
-    readBranchTip(targetProjSpec, mrRaw.target_branch),
-    verifyTips && Number.isSafeInteger(sourceProject) && Number(sourceProject) > 0
-      ? readBranchTip(String(sourceProject), mrRaw.source_branch)
-      : '',
-  ])
-  if (verifyTips) {
-    if (!sourceBranchTipSha || !targetBranchTipSha) {
-      throw new Error('GitLab did not return both live branch tips. Check the merge request and retry.')
-    }
-    // A branch lookup can complete after a merge request is closed or retargeted.
-    const current = await safeForgeGetJson(endpoint.httpOrigin, mrApi, authHeaders) as Record<string, unknown> | null
-    const reviewedFields = ['state', 'source_project_id', 'source_branch', 'target_project_id', 'target_branch']
-    if (!current || reviewedFields.some((field) => current[field] !== mrRaw[field])) {
-      throw new Error('The GitLab merge request state or branches changed while checking the branch tips. Check the merge request and retry.')
-    }
-  }
+  const tips = mrState === 'opened' ? await readLiveRevision(endpoint, mrRaw, get) : null
   const items: ForgeEvidenceItem[] = []
   for (const n of notesRaw) {
     const rec = n as Record<string, unknown>
@@ -1146,16 +1134,17 @@ export async function fetchForgePullEvidence(options: {
     ...reviewContext(mrRaw),
     open: mrState === 'opened',
     merged: mrState === 'merged',
-    head: sourceBranchTipSha || String(diffRefs.head_sha ?? mrRaw.sha ?? '').toLowerCase(),
-    base: targetBranchTipSha || String(diffRefs.base_sha ?? '').toLowerCase(),
+    head: tips?.head ?? String(diffRefs.head_sha ?? mrRaw.sha ?? '').toLowerCase(),
+    base: tips?.base ?? String(diffRefs.base_sha ?? '').toLowerCase(),
+    ...(tips && { reportedBase: tips.reportedBase }),
     sameRepo: Number.isSafeInteger(mrRaw.target_project_id) && mrRaw.target_project_id === mrRaw.source_project_id,
     actorId: meRaw?.id ?? null,
     actorLogin: meRaw?.username ?? null,
-    ...(linuxTools ? { pull: {
+    pull: {
       number: Number(mrRaw.iid), authorId: null,
       headRef: String(mrRaw.source_branch ?? ''), baseRef: String(mrRaw.target_branch ?? ''),
       headRepo: endpoint.repoPath, baseRepo: endpoint.repoPath,
-    } } : {}),
+    },
     items,
   }
 }
@@ -1277,14 +1266,16 @@ export function verifySeatOutcomeFromSnapshot(options: {
 
   if (eligible.length === 0) return null
 
+  const requireBoundBase = baseMovedInGroup || snapshot.base !== base
+    || (snapshot.reportedBase !== undefined && snapshot.reportedBase !== base)
   const approvalItem = eligible.find((item) => {
-    if (!isItemExplicitApproval(item, head, base, baseMovedInGroup)) return false
+    if (!isItemExplicitApproval(item, head, base, requireBoundBase)) return false
     if (receipt && !matchesReceipt(item)) return false
     return true
   })
 
   const findingItems = eligible.filter((item) => {
-    if (item === approvalItem || isItemExplicitApproval(item, head, base, baseMovedInGroup)) return false
+    if (item === approvalItem || isItemExplicitApproval(item, head, base, requireBoundBase)) return false
     if (receipt?.kind === 'findings' && matchesReceipt(item)) return true
     if (item.kind === 'review' && item.state === 'CHANGES_REQUESTED') return true
     return hasAffirmativeFindingLabel(item.body)

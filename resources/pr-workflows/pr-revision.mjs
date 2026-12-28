@@ -1,0 +1,57 @@
+// Shared by Desktop, the WSL worker and the standalone author/reviewer tools.
+// A PR can report an old base SHA indefinitely. Read the branches in the repository
+// selected by the caller, then check that the PR still names those branches.
+const commit = value => typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(value) ? value.toLowerCase() : ''
+
+function branchName(ref) {
+  if (typeof ref !== 'string' || !ref || ref.length > 1024 || ref.includes('..') || ref.includes('@{')
+    || /[\x00-\x20\x7f~^:?*\[\\]/.test(ref) || ref.endsWith('.')
+    || ref.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.lock'))) {
+    throw new Error('Missing or invalid PR branch name.')
+  }
+  return ref
+}
+
+export async function readLiveRevision({ forge, repoPath, prNumber }, pull, get) {
+  const gitlab = forge === 'gitlab'
+  const project = encodeURIComponent(repoPath)
+  const prefix = forge === 'github' ? '' : forge === 'gitee' ? '/api/v5/' : '/api/v1/'
+  const repo = prefix + 'repos/' + repoPath
+  const path = gitlab ? '/api/v4/projects/' + project + '/merge_requests/' + prNumber : repo + '/pulls/' + prNumber
+  const identity = pr => gitlab ? [
+    pr.iid, pr.state, pr.source_project_id, pr.target_project_id, pr.source_branch, pr.target_branch, pr.author?.id,
+  ] : [
+    pr.number, pr.state, Boolean(pr.merged || pr.merged_at), pr.head?.repo?.id, pr.base?.repo?.id,
+    pr.head?.repo?.full_name, pr.base?.repo?.full_name, pr.head?.ref, pr.base?.ref, pr.head?.sha, pr.user?.id,
+  ]
+  const headRef = branchName(gitlab ? pull.source_branch : pull.head?.ref)
+  const baseRef = branchName(gitlab ? pull.target_branch : pull.base?.ref)
+  const source = gitlab ? pull.source_project_id : pull.head?.repo?.id
+  const target = gitlab ? pull.target_project_id : pull.base?.repo?.id
+  if ((gitlab ? pull.iid : pull.number) !== prNumber || (gitlab ? pull.state !== 'opened' : pull.state !== 'open' || pull.merged || pull.merged_at)
+    || !Number.isSafeInteger(target) || target < 1 || !Number.isSafeInteger(source) || source < 1
+    || (!gitlab && pull.base.repo.full_name?.toLowerCase() !== repoPath.toLowerCase())) {
+    throw new Error('PR closed or changed. Verify the repository and pull request.')
+  }
+  const branch = async (ref, projectId) => {
+    const root = gitlab ? '/api/v4/projects/' + projectId + '/repository' : repo
+    const result = await get(root + '/branches/' + encodeURIComponent(ref))
+    if (result?.name !== ref) throw new Error('The forge returned a different branch. Check the PR and retry.')
+    return commit(result.commit?.sha ?? result.commit?.id)
+  }
+  // Standalone tools can read forks. Never construct a second repository URL
+  // from a PR-supplied repository name. Desktop separately refuses fork PRs.
+  const [head, base] = await Promise.all([
+    gitlab || source === target ? branch(headRef, source) : commit(pull.head.sha),
+    branch(baseRef, gitlab && source !== target ? target : project),
+  ])
+  if (!head || !base) throw new Error('The forge did not return both live branch tips. Check the PR and retry.')
+  const current = await get(path)
+  if (!current || JSON.stringify(identity(current)) !== JSON.stringify(identity(pull))) {
+    throw new Error('The pull or merge request state or branches changed while checking the branch tips. Check the PR and retry.')
+  }
+  // GitLab stores a separate, potentially older diff version. Its source branch wins too.
+  if (!gitlab && head !== commit(pull.head.sha)) throw new Error('PR closed or changed. The PR head and source branch disagree. Refresh and retry.')
+  const reportedBase = commit(gitlab ? pull.diff_refs?.base_sha : pull.base?.sha)
+  return { head, base, headRef, baseRef, reportedBase }
+}

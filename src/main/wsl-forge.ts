@@ -4,6 +4,7 @@ import { matchesDeliveryPull, readDeliveryTarget } from './deliver-pr.js'
 import { fetchForgePullEvidence, ghEnterpriseChildEnv, isVerifiedGitea, linuxDeliveryActor, readCredentialsViaGit,
   resolveTrustedForgeEndpoint, resolveVerifiedForgeKind, reviewOriginMatchesPull, setLinuxForgeTools } from './pr-forge-evidence.js'
 import { inspectReviewCommitAgentConfigs } from './pr-review-launch.js'
+import { originReviewTips, revisionChange } from './pr-review-revision.js'
 import type { FolderChangesDeps } from './meeting-folder-changes.js'
 import type { CodePin, PullCheck, WslRequest } from './wsl-protocol.js'
 import { codePin, repositoryIdentity } from './wsl-linux-review.js'
@@ -93,6 +94,9 @@ export async function linuxForge(root: string, deps: FolderChangesDeps, request:
         || identity !== await repositoryIdentity(root)
         || (await readReviewRepo(root, runner, deps.trust)).revision.repository !== revision.repository) {
         throw new ReviewError('PR identity or revisions changed. Verify the open same-repository PR and both exact tips in Linux.')
+      }
+      if (revisionChange(snap, await originReviewTips(runner, root, origin, refs))) {
+        throw new ReviewError('The Linux origin and PR branch tips disagree. Refresh the branches and retry.')
       }
       return snap
     }
