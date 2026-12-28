@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { checkoutFailure } from './checkout-failure.js'
 import assert from 'node:assert/strict'
 import {createHash,randomUUID} from 'node:crypto'
 import {DatabaseSync} from 'node:sqlite'
@@ -46,6 +47,77 @@ async function setup(){
     assign:(id=assignments.length+1)=>{issue.updated_at=new Date(now+1).toISOString();assignments.push({id,event:'assigned',actor:{id:7},assignee:{id:8},issue:{number:1},created_at:new Date(now+1).toISOString()})},
   }
 }
+test('pause aborts the checkout before creation, refunds once and allows an assignment to resume',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  h.assign()
+  await h.store.tick()
+  const id=h.store.previews()[0]!.id
+  const launch=h.host.launch
+  let entered!:()=>void
+  const checking=new Promise<void>(resolve=>{entered=resolve})
+  h.host.launch=async(_rule,_event,authorized,_reserve,_recheck,signal)=>{
+    entered()
+    await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}))
+    assert.equal(authorized(),false)
+    throw new AutomationLaunchRefused(checkoutFailure('list','cancelled',30000,71).message)
+  }
+  const running=h.store.startPreview(id)
+  await checking
+  await h.store.setPaused(true,'project')
+  await running
+  const [preview]=h.store.previews()
+  assert.equal(preview!.state,'preview')
+  assert.match(preview!.refusal!,/worktree list was cancelled/)
+  assert.equal(preview!.needsPerson,undefined)
+  assert.equal(h.store.rules()[0]!.dayLaunches,0)
+  await h.store.setPaused(false,'project')
+  h.host.launch=launch
+  await h.store.startPreview(id)
+  assert.equal(h.launches(),1)
+  assert.equal(h.store.rules()[0]!.dayLaunches,1)
+}))
+
+test('shutdown aborts an in-flight checkout and leaves ownership intact on restart',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  h.assign()
+  await h.store.tick()
+  const id=h.store.previews()[0]!.id
+  let entered!:(signal:AbortSignal)=>void
+  const checking=new Promise<AbortSignal>(resolve=>{entered=resolve})
+  h.host.launch=async(_rule,_event,_authorized,_reserve,_recheck,signal)=>{
+    entered(signal)
+    await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}))
+    throw new AutomationLaunchRefused('Cancelled')
+  }
+  const running=h.store.startPreview(id)
+  const signal=await checking
+  h.store.stop()
+  assert.ok(signal.aborted)
+  await running
+  h.reopen()
+  assert.equal(h.store.previews()[0]!.state,'uncertain')
+  assert.equal(h.store.rules()[0]!.dayLaunches,1)
+  await assert.rejects(h.store.startPreview(id),/stale/)
+}))
+
+test('after a possible checkout a Git timeout survives restart without refund or duplicate launch',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  const failure=checkoutFailure('revision','timeout',42000,42002)
+  h.host.launch=async()=>{throw failure}
+  h.assign()
+  await h.store.tick()
+  const id=h.store.previews()[0]!.id
+  await h.store.startPreview(id)
+  h.reopen()
+  h.advance()
+  await h.store.tick()
+  const [preview]=h.store.previews()
+  assert.equal(preview!.state,'uncertain')
+  assert.deepEqual(preview!.checkoutFailure,failure.diagnostic)
+  assert.equal(h.store.rules()[0]!.dayLaunches,1)
+  await assert.rejects(h.store.startPreview(id),/stale/)
+}))
+
 test('Linux CI baseline failure holds only its rule and does not replay paused checks after restart',async()=>fixture(async h=>{
   const owner='1'.repeat(64)
   let available=true

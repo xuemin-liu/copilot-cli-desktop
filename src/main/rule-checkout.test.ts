@@ -3,6 +3,7 @@ import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createGitFixture, type GitFixture } from './fixtures/git-fixture.js'
+import { CheckoutFailure } from './checkout-failure.js'
 import { scanRepoConfig } from './git-trust.js'
 import { prepareRuleBase, readRuleCheckout, readRuleWorktree, ruleProblemNeeds, RULE_PROBLEMS, RuleRefusal, type RuleProblem } from './rule-checkout.js'
 import { addSessionWorktree } from './session-worktree-launch.js'
@@ -97,7 +98,7 @@ test('with real Git: a commit the project lacks is fetched, and nothing of the p
     assert.deepEqual(await p.prepare(), { repository: 'owner/repo', start: p.head })
     assert.equal(p.calls.length, 1)
     assert.equal(p.calls[0]!.disableHooks, true)
-    assert.equal(p.calls[0]!.timeoutMs, 120_000)
+    assert.equal(p.calls[0]!.timeoutMs, 180_000)
     assert.deepEqual(state(), before)
     assert.equal(p.run('for-each-ref', '--format=%(refname) %(objectname)', 'refs/remotes').split('\n').filter(line => !line.includes('/HEAD ')).join(),
       `refs/remotes/origin/main ${p.head}`)
@@ -124,12 +125,42 @@ test('a rule never starts from an older commit when its own one cannot be fetche
   try {
     const p = behindProject(git)
     p.runner.source = join(p.origin, 'gone')
-    await assert.rejects(p.prepare(), refused('fetch'))
+    const fetchExit = (error: unknown) => error instanceof CheckoutFailure
+      && error.diagnostic.operation === 'fetch' && error.diagnostic.reason === 'exit'
+    await assert.rejects(p.prepare(), fetchExit)
     p.runner.source = p.origin
-    await assert.rejects(p.prepare({ branch: 'missing' }), refused('fetch'))
+    await assert.rejects(p.prepare({ branch: 'missing' }), fetchExit)
     await assert.rejects(p.prepare({ head: 'f'.repeat(40) }), refused('fetch'), 'fetched, but without that commit')
     assert.equal(p.calls.length, 3, 'one attempt each')
     assert.equal(p.run('rev-parse', 'HEAD'), p.old)
+  } finally { git.cleanup() }
+})
+
+test('a timed-out fetch is reported only when the exact commit is still missing', async t => {
+  const git = await createGitFixture()
+  if (!git) return t.skip('Git unavailable')
+  try {
+    const p = behindProject(git)
+    const calls: number[] = []
+    const normal = p.runner.run
+    let concurrent = false
+    p.runner.run = async request => {
+      calls.push(request.timeoutMs!)
+      if (request.kind !== 'network') return normal(request)
+      if (concurrent) await normal(request)
+      return { exitCode: null, stderr: 'private', stdout: Buffer.alloc(0), stdoutTruncated: false,
+        cancelled: false, timedOut: true, durationMs: 249_001 }
+    }
+    const prepare = () => prepareRuleBase(p.root, p.runner, untrusted,
+      { repository: 'owner/repo', head: p.head, branch: 'main' },
+      { context: { gitReadTimeoutSeconds: 41, gitFetchTimeoutSeconds: 249 } })
+    await assert.rejects(prepare(), /Git fetch timed out after 249001 ms .*249 s/)
+    assert.equal(calls.at(-1), 41_000, 'recheck the commit')
+    assert.equal(calls.at(-2), 249_000)
+    concurrent = true
+    assert.equal((await prepare()).start, p.head)
+    assert.equal(calls.at(-1), 60_000, 'object verification remains independent')
+    assert.ok(calls.slice(0, -1).every(ms => ms === 41_000 || ms === 249_000))
   } finally { git.cleanup() }
 })
 
@@ -241,7 +272,13 @@ test('a Git that cannot list worktrees the way Desktop makes them is refused bef
       const result = await git.runner.run(options)
       return options.args[0] === 'worktree' && options.args.includes('-z') ? { ...result, exitCode: 129, stdout: Buffer.alloc(0) } : result
     } }
-    await assert.rejects(readRuleCheckout(root, older, trusted, base), refused('git'))
+    await assert.rejects(readRuleCheckout(root, older, trusted, base), (error: unknown) =>
+      error instanceof CheckoutFailure && error.diagnostic.operation === 'list' && error.diagnostic.exitCode === 129)
+    const malformed = { run: async (options: Parameters<typeof git.runner.run>[0]) => {
+      const result = await git.runner.run(options)
+      return options.args[0] === 'worktree' ? { ...result, stdout: Buffer.from('worktree relative/secret\0'), durationMs: 427 } : result
+    } }
+    await assert.rejects(readRuleCheckout(root, malformed, trusted, base), /Git worktree list found an invalid checkout after 427 ms \(limit 30 s\)/)
     assert.equal(ruleProblemNeeds('git'), 'start')
     assert.equal((await readRuleCheckout(root, older, trusted, base, { exactRoot: true })).start, head, 'Linux does not need it')
   } finally { git.cleanup() }
@@ -310,6 +347,23 @@ test('the Linux preflight checks everything and installs the skill last', async 
     if (problem !== 'skill') assert.equal(run.order.includes('skill'), false, 'nothing is installed after a refusal')
   }
   for (const text of Object.values(RULE_PROBLEMS)) assert.doesNotMatch(text, /\.$/)
+})
+
+test('WSL preflight reports the cancelled layout command and never continues to skill installation', async () => {
+  const controller = new AbortController()
+  const check = steps({
+    git: async () => ({ supported: true, runner: { run: async options => {
+      assert.equal(options.timeoutMs, 210_000)
+      controller.abort()
+      assert.equal(options.signal?.aborted, true)
+      return { stdout: Buffer.alloc(0), stderr: 'private stderr', stdoutTruncated: false, cancelled: true,
+        timedOut: false, exitCode: null, durationMs: 425 }
+    } } }),
+    layout: async (cwd, git) => git.runner.run({ cwd, args: ['worktree', 'list'] }),
+  })
+  await assert.rejects(rulePreflight('/r', { ...request, gitReadTimeoutSeconds: 210 }, check.steps, undefined, controller.signal),
+    /Git worktree list was cancelled after 425 ms .*210 s/)
+  assert.deepEqual(check.order, ['checkout'])
 })
 
 test('a step that hangs ends within the time allowed for all of them', async () => {

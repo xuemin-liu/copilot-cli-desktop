@@ -3,6 +3,7 @@ import { access, realpath, stat, statfs } from 'node:fs/promises'
 import { agentCliHelp } from './agent-cli.js'
 import { helpListsFlag } from './agent-cli-settings.js'
 import { discoverCopilotCapabilities, runCopilotCommand } from './copilot-command.js'
+import { resolveCheckoutGit, type CheckoutContext } from './checkout-git.js'
 import { resolveGitExecutable } from './git-runner.js'
 import { findPosixExecutable } from './posix-executables.js'
 import { defaultExecFile, type ExecFileFn } from './resolve-copilot.js'
@@ -33,10 +34,11 @@ export async function linuxCliVersion(cli: SessionCli): Promise<string | null> {
 }
 
 /** Keep the Git panel's legacy fallback for default workspaces. A configured first match must not be bypassed. */
-export async function resolveLinuxGit(configured: boolean) {
+export async function resolveLinuxGit(configured: boolean, checkout?: CheckoutContext) {
   const fallback = configured ? [] : await Promise.all(['/usr/local/bin', '/usr/bin'].map(
     PATH => nativeProgram('git', { PATH }).catch(() => null)))
-  return resolveGitExecutable({ findExecutable: nativeProgram, posixFallbacks: fallback.filter(path => path !== null) })
+  const options = { findExecutable: nativeProgram, posixFallbacks: fallback.filter(path => path !== null) }
+  return checkout ? resolveCheckoutGit(options, checkout.signal) : resolveGitExecutable(options)
 }
 
 async function failedProbe(name: string, path: string | null): Promise<string> {

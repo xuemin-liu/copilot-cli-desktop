@@ -32,6 +32,10 @@ import {
 import type { WorkspaceDefaults } from './workspace-defaults.js'
 import { workspaceRevision } from './workspace-settings-save.js'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
+import {
+  isGitFetchSeconds,
+  isGitReadSeconds,
+} from './checkout-timeouts.js'
 import { isWorktreeTimeoutMinutes } from './worktree-timeout.js'
 import { isWorktreeCleanupMode } from './session-worktree-cleanup.js'
 import type { CopilotCapabilities } from './copilot-command.js'
@@ -466,6 +470,8 @@ function settingsPreferences(): DesktopPreferences {
     reopenShortcut: desktopConfig.reopenShortcut,
     browserProfile: desktopConfig.browserProfile,
     browserOverrides: desktopConfig.browserOverrides,
+    gitReadTimeoutSeconds: desktopConfig.gitReadTimeoutSeconds,
+    gitFetchTimeoutSeconds: desktopConfig.gitFetchTimeoutSeconds,
     worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
     worktreeCleanup: desktopConfig.worktreeCleanup,
     meetingMaxRounds: desktopConfig.meetingMaxRounds,
@@ -573,6 +579,8 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     'reopenShortcut',
     'browserProfile',
     'browserOverrides',
+    'gitReadTimeoutSeconds',
+    'gitFetchTimeoutSeconds',
     'worktreeTimeoutMinutes',
     'worktreeCleanup',
     'meetingMaxRounds',
@@ -610,6 +618,8 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     || ('globalShortcutEnabled' in values && typeof values.globalShortcutEnabled !== 'boolean')
     || ('browserProfile' in values && !isBrowserProfileMode(values.browserProfile))
     || ('browserOverrides' in values && !isBrowserOverridesMode(values.browserOverrides))
+    || ('gitReadTimeoutSeconds' in values && !isGitReadSeconds(values.gitReadTimeoutSeconds))
+    || ('gitFetchTimeoutSeconds' in values && !isGitFetchSeconds(values.gitFetchTimeoutSeconds))
     || ('worktreeTimeoutMinutes' in values && !isWorktreeTimeoutMinutes(values.worktreeTimeoutMinutes))
     || ('worktreeCleanup' in values && !isWorktreeCleanupMode(values.worktreeCleanup))
     || ('meetingMaxRounds' in values && !isMeetingMaxRounds(values.meetingMaxRounds))
@@ -683,6 +693,8 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     // Only new sessions follow it; the new-session dialog shows it as its default.
     overridesChanged = isBrowserOverridesMode(values.browserOverrides) && desktopConfig.browserOverrides !== values.browserOverrides
     if (isBrowserOverridesMode(values.browserOverrides)) desktopConfig.browserOverrides = values.browserOverrides
+    if (isGitReadSeconds(values.gitReadTimeoutSeconds)) desktopConfig.gitReadTimeoutSeconds = values.gitReadTimeoutSeconds
+    if (isGitFetchSeconds(values.gitFetchTimeoutSeconds)) desktopConfig.gitFetchTimeoutSeconds = values.gitFetchTimeoutSeconds
     if (isWorktreeTimeoutMinutes(values.worktreeTimeoutMinutes)) desktopConfig.worktreeTimeoutMinutes = values.worktreeTimeoutMinutes
     if (isWorktreeCleanupMode(values.worktreeCleanup)) desktopConfig.worktreeCleanup = values.worktreeCleanup
     // Open meetings keep their round limit; the round timeout applies from the next round.

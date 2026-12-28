@@ -26,6 +26,9 @@ import { discoverRepos } from './git-discovery.js'
 import { registerGitIpc } from './git-ipc.js'
 import { GitService, type GitServiceOptions } from './git-service.js'
 import type { GitOperationResult } from './git-types.js'
+import { CheckoutFailure } from './checkout-failure.js'
+import { checkoutRunner, type CheckoutContext } from './checkout-git.js'
+import { WslCheckoutRequests } from './wsl-checkout.js'
 import { GitRunner } from './git-runner.js'
 import { inspectLinuxTools, linuxCliVersion, resolveLinuxGit, verifyLinuxToolDirectories } from './wsl-linux-tools.js'
 import { wslToolDirectories, WslToolDirectoryError } from './wsl-tools.js'
@@ -125,9 +128,9 @@ const trustStore: GitServiceOptions['trustStore'] = {
 }
 
 let hooks: string | undefined
-async function gitRuntime(signal?: AbortSignal) {
+async function gitRuntime(signal?: AbortSignal, checkout?: CheckoutContext) {
   if (configuredPath) await verifyLinuxToolDirectories(directories)
-  const executable = await resolveLinuxGit(configuredPath)
+  const executable = await resolveLinuxGit(configuredPath, checkout)
   if (!executable) return null
   hooks ??= await mkdtemp(join(tmpdir(), 'copilot-desktop-hooks-'))
   return { executable, runner: new GitRunner({ signal, gitPath: executable.path, gitVersion: executable.version, hooksDirectory: hooks }) }
@@ -274,7 +277,7 @@ let tier: LinuxTieredInput | undefined
 let closingSeat = false
 let opening: Promise<string> | undefined
 
-async function handle(request: WslRequest, id: number): Promise<unknown> {
+async function handle(request: WslRequest, id: number, checkout?: CheckoutContext): Promise<unknown> {
   if (migration || request.op === 'profile-check') {
     if (!migration || request.op !== 'profile-check') throw new Error('Invalid WSL profile check.')
     return checkLinuxProfile(root, request.worktrees, gitRuntime, trustStore)
@@ -439,14 +442,15 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     case 'tier-catalog': return linuxCatalog(request.cli)
     case 'workflow-observe': return observeConversation(root,request.sessionId,request.launch).catch(()=>null)
     case 'workflow-checkout': {
-      const runtime = await gitRuntime()
+      const runtime = await gitRuntime(checkout?.signal, checkout)
       if (!runtime) return false
-      const repo = await readReviewRepo(root,runtime.runner,trustStore)
+      const runner = checkout ? checkoutRunner(runtime.runner, checkout) : runtime.runner
+      const repo = await readReviewRepo(root,runner,trustStore)
       if (repo.revision.repository !== 'https://github.com/' + request.repository.toLowerCase()) return false
       await verifyWorkflowCheckout(root, {
         repository:request.repository,headRepository:request.repository,branch:request.branch,head:request.head,
         base:request.head,open:true,checks:'absent',feedback:[],
-      },runtime.runner,trustStore)
+      },runtime.runner,trustStore,checkout)
       return true
     }
     case 'workflow-read': {
@@ -537,10 +541,10 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     case 'worktree-preview':
     case 'worktree-cleanup':
     case 'worktree': {
-      const runtime = await gitRuntime()
+      const runtime = await gitRuntime(checkout?.signal, checkout)
       if (!runtime?.executable.supported) throw new Error('Install or update Git in this WSL distribution.')
       const { runner } = runtime
-      const linuxGit = { supported: true, runner }
+      const linuxGit = { supported: true, runner: checkout ? checkoutRunner(runner, checkout) : runner }
       if (request.op === 'worktree-prepare') return prepareLinuxWorktree(root, request, linuxGit, trustStore)
       if (request.op === 'worktree-evidence') return inspectAttempt(root, request.attempt, runner, trustStore)
       if (request.op === 'worktree-preview') return previewLinuxCleanup(root, request.attempt, runner, trustStore)
@@ -551,7 +555,8 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       try {
         if (request.op === 'worktree') {
           additions.add(controller)
-          return await createPreparedWorktree(root, request, linuxGit, trustStore, controller.signal)
+          return await createPreparedWorktree(root, request, linuxGit, trustStore,
+            checkout?.signal ? AbortSignal.any([controller.signal, checkout.signal]) : controller.signal)
         }
         removal = { controller, sender: request.sender }
         return await removeLinuxWorktree(root, request.attempt, request.expected, request.deleteBranch, runner, trustStore,
@@ -566,15 +571,15 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
       }
     }
     case 'rule-worktree': {
-      const runtime = await gitRuntime()
+      const runtime = await gitRuntime(checkout?.signal, checkout)
       if (!runtime) throw new Error('Install Git in this WSL distribution.')
-      const found = await readRuleWorktree(root, runtime.runner, trustStore, true)
+      const found = await readRuleWorktree(root, runtime.runner, trustStore, true, checkout)
       return { ...found, guide: await installedGuideHash(request.cli, request.skill ?? 'review-pr') }
     }
-    case 'rule-preflight': return rulePreflight(root, request, { directories, trust: trustStore, git: async () => {
-      const runtime = await gitRuntime()
+    case 'rule-preflight': return rulePreflight(root, request, { directories, trust: trustStore, git: async signal => {
+      const runtime = await gitRuntime(signal, checkout && { ...checkout, signal })
       return runtime && { supported: runtime.executable.supported, runner: runtime.runner }
-    } })
+    } }, undefined, checkout?.signal)
     case 'worktrees': return linuxWorktrees(root, request.path)
     case 'discovery': return discoveries.run(root, request)
     case 'list': return listWorkspaceFolder(root, request.path)
@@ -604,6 +609,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
   }
 }
 
+const checkouts = new WslCheckoutRequests()
 let stopping = false
 const packWrites = new Set<Promise<unknown>>()
 /** Aborted at the end, so a fork under way publishes nothing more and removes its private copy. */
@@ -611,6 +617,7 @@ const sideForks = new AbortController()
 async function stop(): Promise<void> {
   if (stopping) return
   stopping = true
+  checkouts.stop()
   terminalPulls.close()
   removal?.controller.abort()
   for (const controller of additions) controller.abort()
@@ -633,7 +640,7 @@ async function stop(): Promise<void> {
   process.exit()
 }
 
-const reader = new FrameReader(({ id, request, publishResult, approvalResult, checkResult, relayResult, toolChunk }) => {
+const reader = new FrameReader(({ id, request, cancelCheckout, publishResult, approvalResult, checkResult, relayResult, toolChunk }) => {
   if (typeof id !== 'number' || !Number.isSafeInteger(id)) throw new Error('Invalid request.')
   if (profileId === 'tools' && typeof toolChunk === 'string') {
     relay?.chunk(id, toolChunk)
@@ -656,9 +663,11 @@ const reader = new FrameReader(({ id, request, publishResult, approvalResult, ch
     return
   }
   if (stopping) return
-  const work = handle(request as WslRequest, id)
+  if (cancelCheckout === true) return checkouts.cancel(id)
+  const work = checkouts.run(id, request as WslRequest, checkout => handle(request as WslRequest, id, checkout))
   if (['change-pack', 'side-fork', 'antigravity-fork', 'worktree', 'worktree-cleanup'].includes((request as WslRequest).op)) packWrites.add(work)
   void work.then(result => send({ id, result })).catch(error => {
+    if (error instanceof CheckoutFailure) return send({ id, checkoutFailure: error.diagnostic })
     // Use the bootstrap signal so a long path cannot crowd the recovery steps out of the error frame.
     if (error instanceof WslToolDirectoryError) {
       return send({ id, event: 'invalid-directory', index: directories.indexOf(error.directory) })

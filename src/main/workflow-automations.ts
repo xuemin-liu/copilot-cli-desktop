@@ -1,3 +1,4 @@
+import { CheckoutFailure, validCheckoutDiagnostic, type CheckoutDiagnostic } from './checkout-failure.js'
 import { WorkflowSourceError, type OpenSource } from './wsl-workflow-source.js'
 import { deliveryOutcome, IssueDeliveryWorkers, type CompletedDelivery, type DeliveryOutcome, type LiveDelivery } from './issue-delivery-workers.js'
 import { DEFAULT_CONCURRENCY, DEFAULT_DAILY_LIMIT, UTC_DAY, increasedLimit, startsToday, validConcurrency, validDailyLimit, type DailyLimit, type ProjectCapacity } from './automation-limits.js'
@@ -24,6 +25,7 @@ class InvestigationEdited extends AutomationLaunchRefused {
 const EXHAUSTED_NOTICE='Review this previously exhausted rule before enabling Automatic again.'
 export interface AutomationRule {owner?:string;held?:boolean;upgradeCutoff?:number;exhaustedOnUpgrade?:true;dailyLimit:DailyLimit;capacity?:ProjectCapacity;delivery?:IssueDelivery;pullReview?:PullReview;id:string;revision:string;projectId:string;scopeKey:string;repository:string;template:AutomationTemplate;actors:AutomationActor[];mode:'off'|'preview'|'automatic';seen:Record<string,string>;activatedAt:number;health:string;launches:number;day:number;dayLaunches:number}
 export interface AutomationPreview {delivery?:IssueDelivery;deliveryBranch?:string;pullReview?:PullReview;
+  checkoutFailure?: CheckoutDiagnostic
   deliveryOutcome?:DeliveryOutcome
   /** The worktree of a pull request review, saved before it is made, so an interrupted start still names it. */
   worktreeName?:string
@@ -46,7 +48,7 @@ export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectI
    * `reserve` records a review's name before creation, or a delivery's exact path before launch. `recheck` reads the source again
    * and refuses when the event is gone or a draft: the last check, for a host whose own checks took a while.
    */
-  launch(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean,reserve:(worktreeName:string,path?:string)=>void,recheck:()=>Promise<void>):Promise<{sessionId:string;taskId:string}|{deliveryBranch:string}|{worktreeName:string}>;now?:()=>number;
+  launch(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean,reserve:(worktreeName:string,path?:string)=>void,recheck:()=>Promise<void>,signal:AbortSignal):Promise<{sessionId:string;taskId:string}|{deliveryBranch:string}|{worktreeName:string}>;now?:()=>number;
   /** Milliseconds that never jump when the computer's time is set. */
   elapsed?:()=>number}
 /** A rule whose sessions can act: they open a normal session in their own worktree instead of a restricted investigation. */
@@ -96,7 +98,7 @@ export class WorkflowAutomations {
    * The source being started. Its preview is no longer waiting, so nothing else notes what a reading shows meanwhile: that it
    * was closed, which stays so, or whether it is a draft, where the newest reading counts.
    */
-  private starting=new Set<{key:string;owner:string|undefined;closed:boolean;draft:boolean}>()
+  private starting=new Set<{rule:AutomationRule;controller:AbortController;key:string;owner:string|undefined;closed:boolean;draft:boolean}>()
   private checking=new Set<string>()
   private readonly sourceRetryAt=new Map<string,number>()
   private readonly assignments:AssignmentMemory
@@ -236,7 +238,10 @@ export class WorkflowAutomations {
         else if(!this.paused(rule.projectId))this.next.delete(rule.id)
       }
     }
-    if(paused)this.host.interrupt(projectId)
+    if(paused){
+      for(const start of this.starting)if(affected(start.rule))start.controller.abort()
+      this.host.interrupt(projectId)
+    }
     this.host.changed()
   }
   async configure(projectId:string,repository:string,template:AutomationTemplate,names:string[],id?:string,delivery?:IssueDelivery,pullReview?:PullReview):Promise<void>{
@@ -385,7 +390,11 @@ export class WorkflowAutomations {
     try{await this.tick()}catch{if(!this.stopped){this.failed=true;this.host.changed()}}
     if(!this.stopped&&!this.failed){this.timer=setTimeout(()=>{void run()},10000);this.timer.unref()}
   };void run()}
-  stop():void{this.stopped=true;if(this.timer)clearTimeout(this.timer)}
+  stop():void{
+    this.stopped=true
+    for(const start of this.starting)start.controller.abort()
+    if(this.timer)clearTimeout(this.timer)
+  }
   close():void{this.stop();this.db.close()}
   private makePreview(rule:AutomationRule,event:AutomationEvent,reviewRequired?:AutomationPreview['reviewRequired']):AutomationPreview {
     const id=randomUUID()
@@ -479,7 +488,7 @@ export class WorkflowAutomations {
       this.host.changed()
       return
     }
-    const starting={key:preview.key,owner:rule.owner,closed:false,draft:false}
+    const starting={rule,controller:new AbortController(),key:preview.key,owner:rule.owner,closed:false,draft:false}
     this.starting.add(starting)
     try{
       this.host.changed()
@@ -502,7 +511,7 @@ export class WorkflowAutomations {
         if(!rule.pullReview&&(latest.head!==event.head||latest.branch!==event.branch))
           throw new AutomationLaunchRefused('The default branch changed. Check the updated checkout before retrying.')
         if(latest.draft)throw new AutomationLaunchRefused('The pull request became a draft while Desktop checked the project')
-      })
+      },starting.controller.signal)
       if(!this.stopped)this.savePreview({...preview,...receipt,state:'started'})
     }catch(error){
       if(this.stopped)return
@@ -529,7 +538,8 @@ export class WorkflowAutomations {
           else this.nextLaunch.set(preview.id,this.now()+120000)
         }catch(failure){this.db.exec('ROLLBACK');throw failure}
         this.host.changed()
-      }else this.savePreview({...preview,state:'uncertain'})
+      }else this.savePreview({...preview,state:'uncertain',
+        ...(error instanceof CheckoutFailure && validCheckoutDiagnostic(error.diagnostic) ? { checkoutFailure:error.diagnostic } : {})})
     }finally{this.starting.delete(starting)}
   }
   private async read(rule:AutomationRule,explicit=false,assigned:AssignedIssueRead={}):Promise<AutomationEvent[]>{
@@ -577,6 +587,8 @@ export class WorkflowAutomations {
     for(const start of this.starting)if(start.owner===owner&&start.key.startsWith(`github/${repository}/pull/`)){
       if(!open.has(start.key))start.closed=true
       start.draft=events.some(e=>e.key===start.key&&e.draft)
+      // Stop outstanding Git work. Eligibility still follows the most recent draft state.
+      if(start.closed||start.draft)start.controller.abort()
     }
     const rules=this.pullRules(repository,owner)
     if(!rules.size)return
@@ -691,6 +703,7 @@ export class WorkflowAutomations {
         this.writeRule({...fresh,seen:{}})
         this.db.exec('COMMIT')
       } catch(error) {this.db.exec('ROLLBACK');throw error}
+      for(const start of this.starting)if(start.rule.id===rule.id)start.controller.abort()
       this.next.delete(rule.id);this.failures.delete(rule.id);this.sourceRetryAt.delete(rule.id)
     } else this.writeRule(rule)
     this.host.changed()
@@ -726,6 +739,7 @@ export class WorkflowAutomations {
       ||(p.deliveryBranch!==undefined&&(!p.delivery||typeof p.deliveryBranch!=='string'||!WORKTREE_NAME.test(p.deliveryBranch)))
       ||!/^[-a-f0-9]{36}$/.test(p.id)||!/^[-a-f0-9]{36}$/.test(p.ruleId)||!/^[-a-f0-9]{36}$/.test(p.revision)||typeof p.key!=='string'||!p.key.startsWith('github/')||p.key.length>300||!/^[a-f0-9]{64}$/.test(p.version)
       ||typeof p.title!=='string'||p.title!==clean(p.title,120)||typeof p.summary!=='string'||p.summary!==clean(p.summary,2000)||!Number.isFinite(p.createdAt)
+      ||(p.checkoutFailure!==undefined&&!validCheckoutDiagnostic(p.checkoutFailure))
       ||(p.refusal!==undefined&&(typeof p.refusal!=='string'||p.refusal!==clean(p.refusal,300)))
       ||(p.waitUntil!==undefined&&!Number.isSafeInteger(p.waitUntil))
       ||!['preview','launching','started','uncertain','stale','overlap','limit'].includes(p.state))throw new Error('Invalid preview record')

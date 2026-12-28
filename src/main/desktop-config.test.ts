@@ -149,6 +149,22 @@ test('the session tab limit defaults to 20 and keeps only a whole number from 1 
   for (const value of [1, 8, 50]) assert.equal(normalizeDesktopConfig({ maxSessionTabs: value }).maxSessionTabs, value)
 })
 
+test('Git rule deadlines default independently on upgrade and survive round-trip and reset', async () => {
+  const values = (config: DesktopConfig) => [config.gitReadTimeoutSeconds, config.gitFetchTimeoutSeconds]
+  assert.deepEqual(values(normalizeDesktopConfig({})), [30, 180])
+  for (const value of [null, '10', 0, -1, 1.5, 1801, NaN, Infinity]) {
+    assert.deepEqual(values(normalizeDesktopConfig({ gitReadTimeoutSeconds: value, gitFetchTimeoutSeconds: 120 })), [30, 120])
+    assert.deepEqual(values(normalizeDesktopConfig({ gitReadTimeoutSeconds: 10, gitFetchTimeoutSeconds: value })), [10, 180])
+  }
+  assert.deepEqual(values(normalizeDesktopConfig({ gitReadTimeoutSeconds: 301, gitFetchTimeoutSeconds: 301 })), [30, 301])
+  await withTempFile(async filename => {
+    for (const [read, fetch] of [[1, 1], [300, 1800], [30, 180]] as const) {
+      await writeDesktopConfig(filename, { ...DEFAULT_DESKTOP_CONFIG, gitReadTimeoutSeconds: read, gitFetchTimeoutSeconds: fetch })
+      assert.deepEqual(values(await readDesktopConfig(filename)), [read, fetch])
+    }
+  })
+})
+
 test('worktree timeout defaults to ten minutes, validates saved values and persists changes', async () => {
   assert.equal(normalizeDesktopConfig({}).worktreeTimeoutMinutes, 10)
   for (const value of [null, '20', 0, -1, 1.5, 1441, NaN, Infinity]) {
@@ -598,6 +614,8 @@ test('a failed preference save restores the values it changed but not a newer ch
     reopenShortcut: config.reopenShortcut,
     browserProfile: config.browserProfile,
     browserOverrides: config.browserOverrides,
+    gitReadTimeoutSeconds: config.gitReadTimeoutSeconds,
+    gitFetchTimeoutSeconds: config.gitFetchTimeoutSeconds,
     worktreeTimeoutMinutes: config.worktreeTimeoutMinutes,
     worktreeCleanup: config.worktreeCleanup,
     meetingMaxRounds: config.meetingMaxRounds,

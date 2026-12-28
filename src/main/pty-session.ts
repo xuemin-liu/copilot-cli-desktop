@@ -47,6 +47,7 @@ export interface PtySessionOptions {
   spawnPty: SpawnPtyFn
   /** Called only for a started process. Cleanup survives removal of tab event listeners. */
   onProcessStarted?: () => () => void
+  ruleCheckout?: import('./checkout-git.js').CheckoutContext
   worktreeTimeoutMinutes?: number
   /** The full commit a new worktree starts from, for a rule. Without it, that is the project's own `HEAD`. */
   worktreeStart?: string
@@ -669,6 +670,7 @@ export class PtySession extends EventEmitter {
         cols: spawnCols,
         rows: spawnRows,
         signal: this.startupAbort.signal,
+        ...(this.options.ruleCheckout ? { ruleCheckout: this.options.ruleCheckout } : {}),
         worktreeTimeoutMinutes: this.options.worktreeTimeoutMinutes,
         ...(this.options.worktreeStart ? { worktreeStart: this.options.worktreeStart } : {}),
       })

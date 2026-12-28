@@ -56,6 +56,22 @@ test('worktree checkout uses the configured timeout in minutes', async () => {
   assert.equal(calls[0]!.timeoutMs, undefined, 'repository discovery keeps its own timeout')
 })
 
+test('an investigation uses the read deadline on both sides of worktree creation, keeping the add limit separate', async () => {
+  const calls: GitRunOptions[] = []
+  const start = 'a'.repeat(40)
+  const ruleCheckout = { gitReadTimeoutSeconds: 57, gitFetchTimeoutSeconds: 400 }
+  const options = { cwd: project, env: {}, cols: 80, rows: 24, worktreeStart: start, worktreeTimeoutMinutes: 12, ruleCheckout }
+  await prepareSessionWorktree(['--worktree=' + name], options, async request => {
+    calls.push(request)
+    return success(request.args[0] === 'worktree' ? 'worktree ' + printed + '\0\0' : start)
+  })
+  assert.deepEqual(calls.map(c => c.timeoutMs), [57_000, 720_000, 57_000])
+  await assert.rejects(prepareSessionWorktree(['--worktree=' + name], options, async request =>
+    request.args[0] === 'worktree' ? success('worktree ' + printed + '\0\0') :
+      { ...success(), exitCode: 128, stderr: '/private/folder SECRET' }), error =>
+    error instanceof Error && /Git worktree add.*128.*720 s/.test(error.message) && !/private|SECRET/.test(error.message))
+})
+
 test('checkout failures and cancellation prevent a CLI launch', async () => {
   for (const cancelled of [false, true]) {
     let calls = 0

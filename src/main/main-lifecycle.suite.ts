@@ -243,7 +243,8 @@ interface Harness {
   launchIssue(projectId:string,cli:'copilot'|'codex'|'antigravity',head:string):Promise<{deliveryBranch:string}>
   launchInvestigation(projectId:string,head:string,authorized:()=>boolean):Promise<{sessionId:string;taskId:string}>
   /** Sends a rule's fetch from github.com/owner/repo to this folder instead. `fetching` runs first, once per fetch. */
-  serveRuleFetch(folder:string,fetching?:()=>void):Promise<void>
+  serveRuleFetch(folder:string,fetching?:(timeoutMs:number)=>void):Promise<void>
+  checkoutFailure:typeof import('./checkout-failure.js').checkoutFailure
   launchRuleEvent(rule:{id:string;revision:string;projectId:string;repository:string;scopeKey?:string},eventKey:string,version:string,title:string,head:string,authorized:()=>boolean):Promise<{sessionId:string;taskId:string}>
   interruptAutomaticTurn(tabId:string):void
   pauseAutomaticProject(projectId?:string):void
@@ -822,6 +823,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { worktreeCloses } from './main-session-close.js';
         import { registerNewProfileTab, createSessionTab, wslTabWorktrees, settleEndedTempSeat } from './main-session-start.js';
         import { WorkflowAutomations } from './workflow-automations.js';
+        import { checkoutFailure } from './checkout-failure.js';
         import { automaticSlots, taskContext, interruptAutomaticProject, automaticProjectReady, reviewRuns, pendingAutomaticLaunches, automationScope, launchAutomationTask } from './main-automation.js';
         import { sessionLastOutputAt, meetingParty, pumpMeetingOutbox } from './main-meeting-delivery.js';
         import { WorkflowFollowups } from './workflow-followups.js';
@@ -1688,11 +1690,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const [event]=await readAutomationEvents(api,rule.repository,rule.template);
             return launchAutomationTask(rule,{...event,head},()=>true);
           },
+          checkoutFailure,
           serveRuleFetch: async (folder, fetching) => {
             const runner = await meetingGitRunner(), instead = 'url.' + folder.replaceAll(String.fromCharCode(92), '/') + '.insteadOf=https://github.com/owner/repo.git';
             const redirected = Object.create(runner, { run: { value: options => {
               if (options.args[0] !== 'fetch') return runner.run(options);
-              fetching?.();
+              fetching?.(options.timeoutMs);
               return runner.run({ ...options, args: ['-c', instead, ...options.args] });
             } } });
             meetingGitRunner = async () => redirected;
@@ -2612,6 +2615,21 @@ test('worktree timeout settings validate and persist, and new sessions and resta
     { ...EMPTY_COPILOT_CAPABILITIES, sessionIdentity: true, toolAllowlist: true })
   const first = await harness.createMain()
   assert.equal(harness.spawns[0]!.worktreeTimeoutMinutes, 10)
+  const save = (values: Record<string, unknown>) =>
+    harness.requestSettings('desktop-settings:update-preferences', values) as Promise<typeof DEFAULT_DESKTOP_CONFIG>
+  for (const value of [0, -1, 1.5, '30', null, 1801]) {
+    await assert.rejects(save({ gitFetchTimeoutSeconds: value }), /Invalid desktop preferences/)
+    await assert.rejects(save({ gitReadTimeoutSeconds: value }), /Invalid desktop preferences/)
+  }
+  await assert.rejects(save({ gitReadTimeoutSeconds: 301, gitFetchTimeoutSeconds: 800 }), /Invalid desktop preferences/)
+  const changed = await save({ gitReadTimeoutSeconds: 55 })
+  assert.deepEqual([changed.gitReadTimeoutSeconds, changed.gitFetchTimeoutSeconds], [55, 180])
+  await save({ gitFetchTimeoutSeconds: 360 })
+  await harness.flushConfig()
+  const settings = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8'))
+  assert.deepEqual([settings.gitReadTimeoutSeconds, settings.gitFetchTimeoutSeconds], [55, 360])
+  const reset = await save({ gitReadTimeoutSeconds: 30, gitFetchTimeoutSeconds: 180 })
+  assert.deepEqual([reset.gitReadTimeoutSeconds, reset.gitFetchTimeoutSeconds, reset.worktreeTimeoutMinutes], [30, 180, 10])
   for (const value of [0, -1, 1.5, 1441, '25', null]) {
     await assert.rejects(async () => harness.requestSettings('desktop-settings:update-preferences', { worktreeTimeoutMinutes: value }), /Invalid desktop preferences/)
   }
@@ -15616,8 +15634,11 @@ test('issue delivery starts from GitHub\'s commit while the project is behind, d
   const before = checkout()
   assigned = true
   // GitHub cannot be reached: nothing is made, and an older commit is not used instead.
-  await h.serveRuleFetch(join(directory, 'unreachable'))
+  await h.requestSettings('desktop-settings:update-preferences', { trayEnabled: false, gitFetchTimeoutSeconds: 316 })
+  let fetchLimit = 0
+  await h.serveRuleFetch(join(directory, 'unreachable'), limit => { fetchLimit = limit })
   await assert.rejects(h.launchIssue(profile.id, 'copilot', head), error => error instanceof Error && error.constructor.name === 'AutomationLaunchRefused' && /Could not fetch/.test(error.message))
+  assert.equal(fetchLimit, 316_000)
   assert.equal(worktrees(), 1)
   assigned = false
   const rules = await h.issueController()
@@ -16188,6 +16209,10 @@ for (const cli of ['copilot', 'codex'] as const) test(`a new pull request starts
   assert.equal(steps[0], 'rule-preflight', 'everything is checked before a worktree exists')
   assert.deepEqual(asked.filter(item => item.op === 'worktree').map(item => [item.request.name, item.request.start]), [[preview!.worktreeName, start]])
   assert.deepEqual([asked[0]!.request.head, asked[0]!.request.branch], [tip, 'main'])
+  for (const item of asked.filter(item => ['rule-preflight', 'worktree-prepare', 'worktree', 'rule-worktree'].includes(item.op))) {
+    assert.equal(item.request.gitReadTimeoutSeconds, 30)
+    assert.equal('gitFetchTimeoutSeconds' in item.request, false)
+  }
   assert.equal(steps.at(-1), 'rule-worktree', 'the folder is looked at last')
   assert.equal(asked.at(-1)!.root, folder)
   assert.equal(asked.at(-1)!.request.cli, cli)
@@ -16480,6 +16505,42 @@ test('a WSL review waits for a free slot without asking Linux, and the next one 
   assert.equal(h.spawns.length, 3)
 }))
 
+test('a WSL review keeps its read limit through verification and refunds only a preflight timeout', async () => fixture(async (h, directory) => {
+  const { project, asked, answers, github, rules, start } = await linuxReviews(h, directory)
+  const save = (gitReadTimeoutSeconds: number) => h.requestSettings('desktop-settings:update-preferences', { trayEnabled: false, gitReadTimeoutSeconds })
+  await automaticReviews(rules, project.id, 'copilot')
+  await save(47)
+  github.open(1)
+  answers['rule-preflight'] = () => { throw h.checkoutFailure('config', 'timeout', 47_000, 47_012) }
+  await rules.tick()
+  const [waiting] = rules.previews()
+  assert.equal(asked[0]!.request.gitReadTimeoutSeconds, 47)
+  assert.equal(waiting!.state, 'preview')
+  assert.equal(waiting!.needsPerson, 'start')
+  assert.match(waiting!.refusal!, /Git config timed out after 47012 ms \(limit 47 s\)/)
+  assert.equal(rules.rules()[0]!.dayLaunches, 0)
+  asked.length = 0
+  await save(56)
+  answers['rule-preflight'] = async () => {
+    await save(61)
+    return { repository: 'owner/repo', start }
+  }
+  const failure = h.checkoutFailure('revision', 'timeout', 56_000, 56_008)
+  answers['rule-worktree'] = () => { throw failure }
+  await rules.startPreview(waiting!.id)
+  const [uncertain] = rules.previews()
+  assert.deepEqual(asked.filter(item => 'gitReadTimeoutSeconds' in item.request)
+    .map(item => [item.op, item.request.gitReadTimeoutSeconds]),
+    [['rule-preflight', 56], ['worktree-prepare', 56], ['worktree', 56], ['rule-worktree', 56]])
+  assert.equal(uncertain!.state, 'uncertain')
+  assert.ok(uncertain!.worktreeName)
+  assert.deepEqual(uncertain!.checkoutFailure, failure.diagnostic)
+  assert.equal(rules.rules()[0]!.dayLaunches, 1)
+  await rules.tick()
+  assert.equal(asked.filter(item => item.op === 'worktree').length, 1)
+  assert.equal(h.spawns.length, 0)
+}))
+
 test('what Linux refuses or cannot answer is refunded and waits for Start', async () => fixture(async (h, directory) => {
   const { project, asked, answers, github, rules } = await linuxReviews(h, directory)
   await automaticReviews(rules, project.id, 'copilot')
@@ -16487,8 +16548,8 @@ test('what Linux refuses or cannot answer is refunded and waits for Start', asyn
   const refusals: [() => unknown, RegExp, 'start' | 'rule'][] = [
     [() => ({ problem: 'gh-auth' }), /gh auth login/, 'start'],
     [() => ({ problem: 'settings' }), /does not accept the model/, 'rule'],
-    [() => ({ problem: '/home/u/secret' }), /Install or update Git/, 'start'],
-    [() => null, /Install or update Git/, 'start'],
+    [() => ({ problem: '/home/u/secret' }), /verify the Git checkout/, 'start'],
+    [() => null, /verify the Git checkout/, 'start'],
     [() => { throw new Error('WSL disconnected') }, /did not answer/, 'start'],
     [() => ({ repository: 'other/repo', start: 'b'.repeat(40) }), /one fetch URL and one push URL/, 'start'],
   ]

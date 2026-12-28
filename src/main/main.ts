@@ -194,6 +194,10 @@ import { GitService } from './git-service.js'
 import './git-service.js'
 import './git-branch.js'
 import {
+  type CheckoutContext,
+  resolveCheckoutGit,
+} from './checkout-git.js'
+import {
   GitRunner,
   resolveGitExecutable,
 } from './git-runner.js'
@@ -1086,10 +1090,12 @@ export const gitResolvers: GitResolverClaims = new GitResolverClaims()
 
 /** A hardened Git runner, as the Git panel has, for the changes an outside host attaches; null without Git. */
 let meetingRunner: Promise<GitRunner | null> | null = null
-export function meetingGitRunner(): Promise<GitRunner | null> {
-  meetingRunner ??= resolveGitExecutable().then((executable) => executable?.supported
-    ? new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: join(app.getPath('userData'), 'git-no-hooks') })
-    : null)
+export function meetingGitRunner(checkout?: CheckoutContext): Promise<GitRunner | null> {
+  const runner = (executable: NonNullable<Awaited<ReturnType<typeof resolveGitExecutable>>>) =>
+    new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: join(app.getPath('userData'), 'git-no-hooks') })
+  // An automation launch needs a fresh, cancellable probe with a specific failure reason.
+  if (checkout) return resolveCheckoutGit({}, checkout.signal).then(runner)
+  meetingRunner ??= resolveGitExecutable().then(executable => executable?.supported ? runner(executable) : null)
   // Git installed later is found on the next try.
   void meetingRunner.then((runner) => { if (!runner) meetingRunner = null })
   return meetingRunner
