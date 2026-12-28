@@ -22,6 +22,7 @@ import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import type { RestoredTab, WorkspaceProfile } from './types.js'
 import { readWslLocation, wslKey, type WslLocation, type WorkspaceLocation } from './wsl-location.js'
 import { savedWslWorktree } from './wsl-worktree-workspace.js'
+import { checkoutTimeouts, DEFAULT_CHECKOUT_TIMEOUTS } from './checkout-timeouts.js'
 import { DEFAULT_WORKTREE_TIMEOUT_MINUTES, normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
 import { DEFAULT_WORKTREE_CLEANUP, isWorktreeCleanupMode, type WorktreeCleanupMode } from './session-worktree-cleanup.js'
 import { DEFAULT_MEETING_MAX_ROUNDS, DEFAULT_MEETING_ROUND_TIMEOUT_MINUTES, normalizeMeetingMaxRounds, normalizeMeetingRoundTimeoutMinutes } from './meeting-settings.js'
@@ -60,6 +61,8 @@ export interface DesktopConfig extends CliUpdatePreferences, ReviewerLimits {
   browserProfile: BrowserProfileMode
   /** Whether a new session's browser uses the DevTools settings and Local Overrides every session shares, or its own. */
   browserOverrides: BrowserOverridesMode
+  gitReadTimeoutSeconds: number
+  gitFetchTimeoutSeconds: number
   worktreeTimeoutMinutes: number
   /** What happens to the worktree the desktop made for a session when its tab is closed. */
   worktreeCleanup: WorktreeCleanupMode
@@ -103,7 +106,7 @@ function tieredProfileFields(value: unknown): { tieredReview?: TieredReviewSetti
 export type DesktopPreferences = CliUpdatePreferences & ReviewerLimits & Pick<
   DesktopConfig,
   'prVerificationMode' |
-  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
+  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
 >
 
 export function sameReviewerEntries(left: readonly ReviewerEntry[], right: readonly ReviewerEntry[]): boolean {
@@ -199,6 +202,7 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   launchAtLogin: false,
   browserProfile: 'separate',
   browserOverrides: 'shared',
+  ...DEFAULT_CHECKOUT_TIMEOUTS,
   worktreeTimeoutMinutes: DEFAULT_WORKTREE_TIMEOUT_MINUTES,
   worktreeCleanup: DEFAULT_WORKTREE_CLEANUP,
   meetingMaxRounds: DEFAULT_MEETING_MAX_ROUNDS,
@@ -622,6 +626,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     launchAtLogin: typeof value.launchAtLogin === 'boolean' ? value.launchAtLogin : false,
     browserProfile: isBrowserProfileMode(value.browserProfile) ? value.browserProfile : 'separate',
     browserOverrides: isBrowserOverridesMode(value.browserOverrides) ? value.browserOverrides : 'shared',
+    ...checkoutTimeouts(value),
     worktreeTimeoutMinutes: normalizeWorktreeTimeoutMinutes(value.worktreeTimeoutMinutes),
     worktreeCleanup: isWorktreeCleanupMode(value.worktreeCleanup) ? value.worktreeCleanup : DEFAULT_WORKTREE_CLEANUP,
     meetingMaxRounds: normalizeMeetingMaxRounds(value.meetingMaxRounds),

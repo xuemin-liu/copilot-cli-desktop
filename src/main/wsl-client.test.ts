@@ -10,6 +10,8 @@ import test from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
+import { CheckoutFailure } from './checkout-failure.js'
+import { checkoutBudget, WslCheckoutRequests } from './wsl-checkout.js'
 import { WslClient, WslReadTimeout, type WslRelayEndpoint, type WslGitHost } from './wsl-client.js'
 import { wslLaunch } from './wsl-process.js'
 import { encodeFrame, FrameReader, WSL_WORKTREE_PARTIAL, type WslRequest, type WslSession } from './wsl-protocol.js'
@@ -501,6 +503,100 @@ test('a read that times out fails alone; its one late answer is dropped and a se
   answer(2, { entries: [] })
   await flush()
   assert.equal(client.closed, true)
+})
+
+test('a slow automation preflight can expire without interrupting a shared Git write', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, child, answer, flush } = await connected(t)
+  const request = { op: 'rule-preflight', gitReadTimeoutSeconds: 300 } as WslRequest
+  const check = client.call(request)
+  await flush()
+  const budget = checkoutBudget(request)!
+  assert.equal(budget.reads, 930_000)
+  assert.equal(budget.workerMs, 990_000)
+  assert.equal(budget.hostMs, 1_020_000)
+  t.mock.timers.tick(budget.hostMs - 1)
+  const write = client.call({ op: 'git', sender: 7, channel: 'commit', args: [client.profileId, 'repo'] })
+  await flush()
+  child.stdin.read()
+  t.mock.timers.tick(1)
+  await assert.rejects(check, /WSL preflight timed out/)
+  assert.deepEqual(child.stdin.read(), encodeFrame({ id: 2, cancelCheckout: true }))
+  answer(2, { problem: 'timeout' })
+  answer(3, { ok: true })
+  assert.deepEqual(await write, { ok: true })
+  assert.equal(client.closed, false)
+  assert.equal(checkoutBudget({ op: 'worktree-prepare', name: 'manual' }), null)
+  assert.equal(checkoutBudget({ op: 'worktree', name: 'auto', gitReadTimeoutSeconds: 300,
+    timeoutMinutes: 10, plan: {} as never })!.workerMs, 1_530_000)
+})
+
+test('only the cancelled checkout receives an abort and only fixed diagnostics cross the worker boundary', async t => {
+  const { client, child, answer, flush } = await connected(t)
+  const controller = new AbortController()
+  const request = { op: 'rule-worktree', cli: 'copilot', gitReadTimeoutSeconds: 30 } as const
+  const pending = client.call(request, undefined, undefined, controller.signal)
+  const other = client.call(request)
+  await flush()
+  child.stdin.read()
+  controller.abort()
+  assert.deepEqual(child.stdin.read(), encodeFrame({ id: 2, cancelCheckout: true }))
+  const diagnostic = { operation: 'list', reason: 'cancelled', elapsedMs: 145, timeoutMs: 30_000 }
+  child.stdout.write(encodeFrame({ id: 2, checkoutFailure: diagnostic }))
+  await assert.rejects(pending, (error: unknown) => error instanceof CheckoutFailure && /worktree list.*cancelled.*145 ms/.test(error.message))
+  answer(3, { ok: true })
+  assert.deepEqual(await other, { ok: true })
+  const malformed = client.call(request)
+  await flush()
+  child.stdout.write(encodeFrame({ id: 4, checkoutFailure: { ...diagnostic, path: '/private' }, error: 'private text' }))
+  await assert.rejects(malformed, /^Error: Invalid WSL checkout response\.$/)
+  assert.equal(client.closed, false)
+})
+
+test('an unresponsive worker cannot hold a cancelled launch until the worktree deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, child, answer, flush } = await connected(t)
+  const controller = new AbortController()
+  const creation = client.call({ op: 'worktree', name: 'auto', gitReadTimeoutSeconds: 300,
+    timeoutMinutes: 1440, plan: {} as never }, undefined, undefined, controller.signal)
+  const other = client.call({ op: 'session-folder' })
+  await flush()
+  child.stdin.read()
+  controller.abort()
+  assert.deepEqual(child.stdin.read(), encodeFrame({ id: 2, cancelCheckout: true }))
+  t.mock.timers.tick(8_000)
+  await assert.rejects(creation, (error: unknown) => error instanceof CheckoutFailure
+    && error.diagnostic.operation === 'create' && error.diagnostic.reason === 'cancelled')
+  answer(2, { path: '/late' })
+  answer(3, '/safe')
+  assert.equal(await other, '/safe')
+  await assert.rejects(client.call({ op: 'rule-worktree', cli: 'copilot', gitReadTimeoutSeconds: 30 },
+    undefined, undefined, controller.signal), /cancelled/)
+  assert.equal(child.stdin.read(), null, 'an already cancelled request is not sent')
+  assert.equal(client.closed, false)
+})
+
+test('a mismatched Linux checkout reports invalid verification only for tagged launches', async () => {
+  const requests = new WslCheckoutRequests()
+  const request = { op: 'workflow-checkout', repository: 'owner/repo', branch: 'main', head: 'e'.repeat(40) } as const
+  assert.equal(await requests.run(1, request, async () => false), false)
+  await assert.rejects(requests.run(2, { ...request, gitReadTimeoutSeconds: 20 }, async () => false),
+    /WSL checkout verification found an invalid checkout.*limit 90 s/)
+})
+
+test('a Linux checkout receives only its own signal, including during repeated preparation', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const requests = new WslCheckoutRequests()
+  const request = { op: 'worktree-prepare', name: 'auto', gitReadTimeoutSeconds: 5 } as const
+  const hold = (id: number) => requests.run(id, request, async context => {
+    assert.equal(context?.gitReadTimeoutSeconds, 5)
+    await new Promise(resolve => context!.signal!.addEventListener('abort', resolve, { once: true }))
+  })
+  const first = hold(1), second = hold(2)
+  requests.cancel(1)
+  await assert.rejects(first, /preparation was cancelled/)
+  t.mock.timers.tick(45_000)
+  await assert.rejects(second, /preparation timed out/)
 })
 
 test('slow turn and notes reads fail alone while the final snapshot drains on the same Linux channel', async t => {

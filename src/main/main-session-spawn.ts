@@ -155,6 +155,7 @@ export function setPendingSessionCreations(value: typeof pendingSessionCreations
 /** `where`: an existing worktree's `path`, or the `name` and `start` commit of a new one. */
 export async function wslWorktreeSession(source: WorkspaceProfile, title: string | null,
   where: { path: string } | { purpose: WorktreePurpose; name?: string; start?: string }, starter: {
+  ruleCheckout?: import('./checkout-git.js').CheckoutContext
   made?(path: string): void
   /** Throws when whoever asked may not start this any more. */
   check(): void
@@ -198,7 +199,7 @@ export async function wslWorktreeSession(source: WorkspaceProfile, title: string
     }
     const name = where.name ?? worktreeNameFor(title ?? source.name)
     return await linuxWorktrees.create(source.id, target, name, where.start, desktopConfig.worktreeTimeoutMinutes,
-      where.purpose, () => { ready(); starter.check() }, launch, starter.made)
+      where.purpose, () => { ready(); starter.check() }, launch, starter.made, starter.ruleCheckout)
   } finally {
     pendingSessionCreations--
     release()
@@ -317,6 +318,7 @@ export async function startSessionTab(
     /** Explicit dialog request only. Other CLIs never inherit Copilot's worktree setting. */
     newWorktree?: true
     /** Copilot's own new worktree, for a rule: the commit it starts from instead of the project's `HEAD`. */
+    ruleCheckout?: import('./checkout-git.js').CheckoutContext
     worktreeStart?: string
     plannedWorktree?: string
     /** WSL only: the linked worktree, just confirmed in Linux, that the session runs in instead of the workspace's folder. */
@@ -484,6 +486,7 @@ export async function startSessionTab(
       closeSummaryLaunch: { command: plan.file, prefixArgs: plan.prefixArgs, version: plan.cliVersion, cwd: plan.cwd, env: plan.env },
       toolEnv: sessionToolEnv(sessionTools, desktopEnvironment),
       spawnPty: sideOptions.scheduledSpawn ?? spawnNodePty,
+      ...(sideOptions.ruleCheckout ? { ruleCheckout: sideOptions.ruleCheckout } : {}),
       ...(sideOptions.worktreeStart ? { worktreeStart: sideOptions.worktreeStart } : {}),
       worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
       sessionId: deterministicSessionId,

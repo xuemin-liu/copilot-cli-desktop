@@ -27,6 +27,7 @@ import { UsageSettings } from './UsageSettings.js'
 import { MigrationSettings } from './MigrationSettings.js'
 import { LocalStorageSettings } from './LocalStorageSettings.js'
 import { isLinux, isMac, isWindows, TRASH_LABEL } from '../platform.js'
+import { DEFAULT_CHECKOUT_TIMEOUTS, MAX_GIT_FETCH_SECONDS, MAX_GIT_READ_SECONDS } from '../../main/checkout-timeouts.js'
 import { MAX_WORKTREE_TIMEOUT_MINUTES } from '../../main/worktree-timeout.js'
 import { MAX_MEETING_MAX_ROUNDS, MAX_MEETING_ROUND_TIMEOUT_MINUTES } from '../../main/meeting-settings.js'
 import { MAX_MINOR_DEFERRAL_ROUNDS, MIN_MINOR_DEFERRAL_ROUNDS } from '../../main/review-deferral.js'
@@ -1481,7 +1482,7 @@ export function SettingsApp(): JSX.Element | null {
     patch: Partial<Pick<
       DesktopSettingsSnapshot,
       'prVerificationMode' |
-      keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
+      keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
     >>,
   ): void => {
     const changesCheckpoints = patch.turnCheckpoints !== undefined
@@ -1698,6 +1699,34 @@ export function SettingsApp(): JSX.Element | null {
           Removing a worktree with changes requires confirmation and moves it to the {TRASH_LABEL}.
           Local cleanup includes ignored files such as build output and node_modules.
         </p>
+      </section>
+
+      <section>
+        <h2>Automation &amp; Review</h2>
+        <p className="settings-disclaimer">
+          New rule launches use these Git timeouts. Worktree creation uses the timeout in Worktrees.
+          Checking all objects in a commit has a separate 60-second limit.
+        </p>
+        {([
+          ['gitReadTimeoutSeconds', 'Git read and worktree list', MAX_GIT_READ_SECONDS, 'Local and WSL checkouts'],
+          ['gitFetchTimeoutSeconds', 'Git fetch', MAX_GIT_FETCH_SECONDS, 'Local issue deliveries and investigations only'],
+        ] as const).map(([field, label, max, scope]) => <div key={field}>
+          <label className="settings-row settings-row-number">
+            {label} timeout (seconds)
+            <input key={snapshot[field]} type="number" min={1} max={max} step={1} required
+              defaultValue={snapshot[field]}
+              onBlur={event => {
+                const input = event.currentTarget
+                if (!input.reportValidity()) {
+                  input.value = String(snapshot[field])
+                  return
+                }
+                if (input.valueAsNumber !== snapshot[field]) updatePreference({ [field]: input.valueAsNumber })
+              }} />
+          </label>
+          <p className="settings-disclaimer">{scope}. Enter 1–{max} seconds. Default {DEFAULT_CHECKOUT_TIMEOUTS[field]} seconds.</p>
+        </div>)}
+        <button type="button" onClick={() => updatePreference(DEFAULT_CHECKOUT_TIMEOUTS)}>Reset Git timeouts</button>
       </section>
 
       <section>

@@ -9,6 +9,14 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import {
+  checkoutFailure,
+  CheckoutFailure,
+} from './checkout-failure.js'
+import {
+  checkoutRunner,
+  type CheckoutContext,
+} from './checkout-git.js'
 import { inspectIssueCheckout } from './issue-launch-checkout.js'
 import {
   inspectSessions,
@@ -277,11 +285,11 @@ export function restoreDeliveryMarkers(controller:WorkflowAutomations|null):void
 }
 
 export async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, event:AutomationEvent, authorized:()=>boolean,
-  reserve?:ReserveAutomationWorktree, checkpoint?:IssueCheckpoint, checkReviewers?:()=>void) {
+  context:CheckoutContext, reserve?:ReserveAutomationWorktree, checkpoint?:IssueCheckpoint, checkReviewers?:()=>void) {
   const {projectId, repository} = rule
   const {cli} = delivery
   const verifyReviewers = deliveryReviewerGuard(projectId, checkReviewers)
-  const runner = await meetingGitRunner()
+  const runner = await meetingGitRunner(context).catch(error => { throw ruleRefused(error) })
   const current = () => authorized() && !shuttingDown() && !migrationService?.exclusive
   if (!runner || rule.template !== 'assigned-issue' || !current()) throw new AutomationLaunchRefused('Issue delivery is unavailable')
   const prompt = deliveryPrompt(delivery, repository, event.key, event.head)
@@ -297,17 +305,18 @@ export async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDel
   } catch {
     throw new AutomationLaunchRefused('Check CLI, model, skill and meeting availability, workspace permissions and tab capacity')
   }
+  const git = checkoutRunner(runner, context)
   const verify = async (cwd:string, branch:string) => {
-    await verifyWorkflowCheckout(cwd, {...snapshot, branch}, runner, gitTrustStore())
+    await verifyWorkflowCheckout(cwd, {...snapshot, branch}, runner, gitTrustStore(), context)
     // Match native delivery's single fetch and push requirement, even with an explicit pushurl.
     for (const flags of [[], ['--push']]) {
-      const result = await runner.run({cwd, kind:'read', args:['remote','get-url',...flags,'--all','origin'], timeoutMs:15_000, maxStdoutBytes:4096})
+      const result = await git.run({cwd, kind:'read', args:['remote','get-url',...flags,'--all','origin'], maxStdoutBytes:4096})
       const urls = result.stdout.toString('utf8').trim().split(/\r?\n/)
       if (result.exitCode !== 0 || result.stdoutTruncated || result.cancelled || result.timedOut ||
-          urls.length !== 1 || githubRemoteRepository(urls[0]!) !== repository) throw new Error('Unexpected origin destination')
+          urls.length !== 1 || githubRemoteRepository(urls[0]!) !== repository) throw checkoutFailure('origin', 'invalid', context.gitReadTimeoutSeconds * 1000, result.durationMs)
     }
   }
-  const { start } = await prepareRuleBase(profile.path, runner, gitTrustStore(), { repository, head:event.head, branch:event.branch }).catch(error => { throw ruleRefused(error) })
+  const { start } = await prepareRuleBase(profile.path, runner, gitTrustStore(), { repository, head:event.head, branch:event.branch }, { context }).catch(error => { throw ruleRefused(error) })
   if (cli === 'codex') {
     const args = await otherCliResolution(cli, true)
       .then(resolution => otherCliMeetingArgs(cli, newMeetingTabTag(), resolution, profile.path, true))
@@ -337,7 +346,7 @@ export async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDel
     const branch = worktreeNameFor(title)
     checkpoint?.('creating',{name:branch})
     const path = await createOtherCliWorktree(branch, {
-      cwd:profile.path, env:process.env, worktreeTimeoutMinutes:desktopConfig.worktreeTimeoutMinutes,
+      cwd:profile.path, env:process.env, ruleCheckout:context, worktreeTimeoutMinutes:desktopConfig.worktreeTimeoutMinutes,
     }, gitTrustStore(), start)
     pending.path=path
     checkpoint?.('checkout')
@@ -381,7 +390,7 @@ export async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDel
 }
 
 /** Starts one review of a new pull request, in its own worktree of the default branch. It never contains the pull request's code. */
-export async function launchPullReview(rule:AutomationRule, choice:PullReview, event:AutomationEvent, authorized:()=>boolean, reserve:(worktreeName:string)=>void, recheck:()=>Promise<void>) {
+export async function launchPullReview(rule:AutomationRule, choice:PullReview, event:AutomationEvent, authorized:()=>boolean, reserve:(worktreeName:string)=>void, recheck:()=>Promise<void>, context:CheckoutContext) {
   const { projectId, repository } = rule
   const { cli } = choice
   const number = pullRequestNumber(repository, event.key)
@@ -398,11 +407,11 @@ export async function launchPullReview(rule:AutomationRule, choice:PullReview, e
     if (!project.wsl && cli === 'copilot' && copilotBeingReplaced) throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
   }
   free()
-  const runner = project.wsl ? null : await meetingGitRunner()
+  const runner = project.wsl ? null : await meetingGitRunner(context).catch(error => { throw ruleRefused(error) })
   if (!project.wsl && !runner) throw ruleRefused(new RuleRefusal('git'))
   let start: string
   try {
-    const found = runner ? await checkLocalReview(projectId, choice, event, runner) : await checkWslReview(projectId, choice, event, title)
+    const found = runner ? await checkLocalReview(projectId, choice, event, runner, context) : await checkWslReview(projectId, choice, event, title, context)
     if (found.repository !== repository) throw new RuleRefusal('origin')
     start = found.start
   } catch (error) {
@@ -443,15 +452,15 @@ export async function launchPullReview(rule:AutomationRule, choice:PullReview, e
       if (!current() || at.repository !== repository || at.head !== start || at.branch !== name) throw new Error('The review worktree changed')
     }
     const started = Date.now()
-    if (runner) await startLocalReview(projectId, choice, title, name, start, runner, { current, initialArgs, onCreated, verify })
-    else await startWslReview(project, choice, title, name, start, { current, initialArgs, onCreated, verify }, recheck)
+    if (runner) await startLocalReview(projectId, choice, title, name, start, runner, { current, initialArgs, onCreated, verify, context })
+    else await startWslReview(project, choice, title, name, start, { current, initialArgs, onCreated, verify, context }, recheck)
     if (!consumed) throw new Error('The review session did not start')
     if (marker && viewer && pending.tabId && pending.session && managedTabs.get(pending.tabId)?.session === pending.session && current())
       automationCloses.started(pending.tabId, pending.session, rule, { kind:'review',
         verify: async valid => hasRuleReview(await source(), { repository, number, viewer, marker, started }, valid) }, prompt)
     return { worktreeName:name }
   } catch (error) {
-    void writeAppLog('A pull request review did not start: ' + (error instanceof Error ? error.message : String(error))).catch(() => {})
+    void writeAppLog('A pull request review did not start: ' + (error instanceof CheckoutFailure ? error.message : 'Check the review worktree and session.')).catch(() => {})
     if (error instanceof AutomationLaunchRefused) throw new Error('Check the review worktree and session')
     throw error
   } finally {

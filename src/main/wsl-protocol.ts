@@ -294,8 +294,8 @@ export type WslRequest =
   | { op: 'launch'; session: WslSession; skills?: WslSkillBundle }
   | LinuxSideForkRequest
   /** Makes `<main checkout>.worktrees/<name>` on a new branch `<name>` from `start`, or from HEAD. A session of the workspace then starts there. */
-  | { op: 'worktree-prepare'; name: string; start?: string }
-  | { op: 'worktree'; name: string; timeoutMinutes: number; start?: string; plan: WorktreePlan }
+  | { op: 'worktree-prepare'; gitReadTimeoutSeconds?: number; name: string; start?: string }
+  | { op: 'worktree'; gitReadTimeoutSeconds?: number; name: string; timeoutMinutes: number; start?: string; plan: WorktreePlan }
   | { op: 'worktree-evidence'; attempt: WorktreeAttempt }
   | { op: 'worktree-preview'; attempt: WorktreeAttempt }
   /** Only sent by the host for the exact checkout it has reserved. Never forwarded from renderer arguments. */
@@ -304,12 +304,12 @@ export type WslRequest =
   | { op: 'fan-out-inspect'; name: string }
   /** `rule-worktree`: what this folder is on, and the hash of the CLI's review guide, read just before a rule's session starts in it.
    * `rule-preflight`: whether a rule can review a pull request here, before anything is made. It installs the skill, so it is no read. */
-  | { op: 'rule-worktree'; cli: SessionCli; skill?: "deliver-pr" | "review-pr" }
+  | { op: 'rule-worktree'; gitReadTimeoutSeconds?: number; cli: SessionCli; skill?: "deliver-pr" | "review-pr" }
   | { op: 'workflow-observe'; sessionId: string; launch: string }
-  | { op: 'workflow-checkout'; repository: string; branch: string; head: string }
+  | { op: 'workflow-checkout'; gitReadTimeoutSeconds?: number; repository: string; branch: string; head: string }
   | { op: 'issue-checkout'; repository: string; number: number }
   | { op: 'workflow-read'; repository: string; path: string; paged: boolean; owner?: string }
-  | { op: 'rule-preflight'; session: WslSession; head: string; branch: string; skills: WslSkillBundle }
+  | { op: 'rule-preflight'; gitReadTimeoutSeconds?: number; session: WslSession; head: string; branch: string; skills: WslSkillBundle }
   /** The repository's existing linked worktrees, or with `path` only that folder if it is one. Changes nothing. */
   | { op: 'worktrees'; path?: string }
   /** `taken` is merged on every action. A `check` for a scan the worker lacks restores it from `snapshot`, never a new read. */

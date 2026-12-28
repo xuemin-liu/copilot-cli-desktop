@@ -24,6 +24,7 @@ export interface PtyLike {
 }
 
 export interface SpawnOptions {
+  ruleCheckout?: import('./checkout-git.js').CheckoutContext
   worktreeTimeoutMinutes?: number | undefined
   /** The full commit a new `--worktree` starts from. Without it, that is the project's own `HEAD`. */
   worktreeStart?: string | undefined

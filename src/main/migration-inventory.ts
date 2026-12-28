@@ -112,6 +112,8 @@ export async function portableDesktop(path: string): Promise<Buffer> {
     wsl ? [{ id, name, wsl, permissionPreset, launch: { ...launch, worktree: false }, ...(otherCli ? { otherCli } : {}) }] : [])
   return jsonBytes({ closeBehavior: config.closeBehavior, trayEnabled: config.trayEnabled, notifications: config.notifications,
     automaticUpdateChecks: config.automaticUpdateChecks, globalShortcutEnabled: config.globalShortcutEnabled,
+    gitReadTimeoutSeconds: config.gitReadTimeoutSeconds,
+    gitFetchTimeoutSeconds: config.gitFetchTimeoutSeconds,
     worktreeTimeoutMinutes: config.worktreeTimeoutMinutes, worktreeCleanup: config.worktreeCleanup,
     provider: { type: config.provider.type, model: config.provider.model, offline: config.provider.offline },
     ...(wslProfiles.length ? { wslProfiles } : {}),

@@ -1,3 +1,4 @@
+import { checkoutMessage } from '../../main/checkout-failure.js'
 import {useEffect,useReducer,useState,type JSX} from 'react'
 import {deliveryEfforts, deliverySettings, type IssueDelivery, type PullReview} from '../../main/automation-delivery.js'
 import type {AutomationTemplate} from '../../main/workflow-automation-source.js'
@@ -313,6 +314,7 @@ export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,paused,p
         linuxProject={rule?.owner ? rule.projectId : undefined} label="Open task session" onError={setFailure} />}
       {startable&&p.waitUntil!==undefined&&<p role="status">This rule reached its daily limit. This one waits until {new Date(p.waitUntil).toLocaleString()} and is checked again before it starts.</p>}
       {p.state==='limit'&&<p role="status">Skipped under the former lifetime limit.</p>}
+      {p.state==='uncertain'&&p.checkoutFailure&&<p role="status">{checkoutMessage(p.checkoutFailure)}</p>}
       {p.state==='uncertain'&&(issueReference(p.key)
         ? <IssueRecovery preview={p} tabs={tabs} tasks={tasks} paused={paused||!!issuePaused||pending}/>
         : <p>Launch may have created a session or checkout. Inspect Tasks and sessions; this event will not be launched again automatically.</p>)}

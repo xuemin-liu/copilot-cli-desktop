@@ -2,6 +2,9 @@ import type { GitOperationResult, GitWorktreeView } from './git-types.js'
 import { GIT_SUBSCRIPTION_MISSING } from './git-types.js'
 import type { WorktreeCleanupMode } from './session-worktree-cleanup.js'
 import type { DesktopSessionTab, WorkspaceProfile } from './types.js'
+import { callCheckout } from './wsl-checkout.js'
+import { CheckoutFailure } from './checkout-failure.js'
+import type { CheckoutContext } from './checkout-git.js'
 import type { WslClient } from './wsl-client.js'
 import { wslKey, type WslLocation } from './wsl-location.js'
 import { checkDistribution } from './wsl-process.js'
@@ -61,11 +64,11 @@ export class WslWorktreeLifecycle {
 
   async create<T>(id: string, location: WslLocation, name: string, start: string | undefined, timeoutMinutes: number,
     purpose: WorktreePurpose, check: () => void, launch: (path: string, owner?: string) => Promise<T>,
-    made?: (path: string) => void): Promise<T> {
+    made?: (path: string) => void, checkout?: CheckoutContext): Promise<T> {
     const { wsl } = this.options
     const client = wsl.forProfile(id)
     const request = { name, ...(start === undefined ? {} : { start }) }
-    const plan = await client.call({ op: 'worktree-prepare', ...request })
+    const plan = await callCheckout(client, checkout, { op: 'worktree-prepare', ...request })
     if (!validWorktreePlan(plan, location.root) || plan.name !== name || (start !== undefined && start !== plan.start)) throw new Error(stale)
     const release = wsl.reservations.reserve(location.guid, plan.path)
     try {
@@ -73,7 +76,7 @@ export class WslWorktreeLifecycle {
       ready()
       const store = this.options.store()
       const attempt = await store.begin(location, plan, purpose)
-      const result = await client.call({ op: 'worktree', ...request, plan, timeoutMinutes }, ready)
+      const result = await callCheckout(client, checkout, { op: 'worktree', ...request, plan, timeoutMinutes }, ready)
       if (result?.path !== plan.path) {
         throw new Error(`Could not verify creation of ${name} at ${plan.path}. Check Git → Branches before trying again.`)
       }
@@ -83,7 +86,8 @@ export class WslWorktreeLifecycle {
         const record = await store.promote(attempt, result.proof)
         if (closeEligible(record, record.id)) owner = record.id
       } catch (error) {
-        this.options.notify('Automatic cleanup is unavailable for ' + plan.path + '. ' + reason(error))
+        this.options.notify(checkout ? 'Automatic cleanup is unavailable for the new rule worktree.'
+          : 'Automatic cleanup is unavailable for ' + plan.path + '. ' + reason(error))
       }
       try {
         // Report a confirmed checkout even when Stop arrived during Git or the session cannot start.
@@ -91,6 +95,7 @@ export class WslWorktreeLifecycle {
         ready()
         return await launch(plan.path, owner)
       } catch (error) {
+        if (error instanceof CheckoutFailure) throw error
         throw new Error(`The worktree ${name} was created at ${plan.path}, but its session did not start: ${reason(error).replace(/[.\s]+$/, '')}. Choose Start in or check Git → Branches.`)
       }
     } finally { release() }

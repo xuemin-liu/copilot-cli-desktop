@@ -11,6 +11,8 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { GitTrustStore } from './git-trust.js'
+import { CheckoutFailure } from './checkout-failure.js'
+import { callCheckout } from './wsl-checkout.js'
 import type { GitNotesDiff, GitOperationResult, GitProjectView, GitRepoStatusView, GitWorktreeView } from './git-types.js'
 import { checkStagedNotes, stageNotesFixture } from './fixtures/git-notes.js'
 import type { DesktopSessionTab, WorkspaceProfile } from './types.js'
@@ -665,6 +667,66 @@ test('the migration worker inspects a physical folder, linked checkouts and dest
   await writeFile(join(home, 'bad-config'), 'this is not valid Git configuration')
   assert.equal((await check()).git, 'includes')
   assert.deepEqual((await check(feature)).linked, [])
+})
+
+test('a Linux rule cancels or times out one Git command while another checkout verification succeeds', {
+  skip: process.platform !== 'linux', timeout: 45_000,
+}, async t => {
+  const { home, root, git, LinuxClient, profile } = await linuxGit(t)
+  git(home, 'init', '-b', 'main', root)
+  git(root, 'commit', '--allow-empty', '-m', 'base')
+  git(root, 'remote', 'add', 'origin', 'https://github.com/owner/repo.git')
+  const head = git(root, 'rev-parse', 'HEAD')
+  // Only the worker sees the delay. A missed cancel would leave the request pending until sleep exits.
+  await writeFile(join(home, '.local/bin/git'), `#!/bin/sh
+case " $* " in
+  *" worktree list "*) if test -f "$HOME/invalid"; then
+    echo "worktree private-path?token=test-secret"
+    exit 0
+  elif test -f "$HOME/hold"; then
+    echo "private-path?token=test-secret" >&2
+    touch "$HOME/entered"
+    exec sleep 15
+  fi ;;
+esac
+exec /usr/bin/git "$@"
+`, { mode: 0o755 })
+  const client = new LinuxClient(profile, { name: 'Linux', guid: '11111111-2222-3333-4444-555555555555', root }, {
+    trust: new GitTrustStore(join(home, 'trust.json')),
+  })
+  t.after(() => client.close())
+  const controller = new AbortController()
+  const context = { gitReadTimeoutSeconds: 300, gitFetchTimeoutSeconds: 180 }
+  const request = { op: 'worktree-prepare', name: 'desktop-test-aabbcc', start: head } as const
+  const failure = (reason: 'timeout' | 'cancelled' | 'invalid', limit: number) => (error: unknown) => {
+    assert.ok(error instanceof CheckoutFailure)
+    assert.equal(error.diagnostic.operation, 'list')
+    assert.equal(error.diagnostic.reason, reason)
+    assert.equal(error.diagnostic.timeoutMs, limit)
+    assert.doesNotMatch(error.message + JSON.stringify(error), /private-path|test-secret|desktop-wsl-git-/)
+    return true
+  }
+  await writeFile(join(home, 'hold'), '')
+  const pending = callCheckout(client, { ...context, signal: controller.signal }, request)
+  let settled = false
+  const done = () => { settled = true }
+  void pending.then(done, done)
+  const entered = join(home, 'entered'), deadline = Date.now() + 10_000
+  try {
+    while (!settled && !existsSync(entered) && Date.now() < deadline) await delay(10)
+    assert.ok(existsSync(entered), 'Git reached the blocked listing')
+    assert.equal(await callCheckout(client, context, { op: 'workflow-checkout', repository: 'owner/repo', head, branch: 'main' }), true)
+    assert.equal(settled, false, 'the verification finished while the listing was still blocked')
+  } finally {
+    controller.abort()
+    await assert.rejects(pending, failure('cancelled', 300_000))
+  }
+  await assert.rejects(callCheckout(client, { ...context, gitReadTimeoutSeconds: 1 }, request), failure('timeout', 1_000))
+  await rm(join(home, 'hold'))
+  await writeFile(join(home, 'invalid'), '')
+  await assert.rejects(callCheckout(client, context, request), failure('invalid', 300_000))
+  await rm(join(home, 'invalid'))
+  assert.equal((await callCheckout(client, context, request)).start, head)
 })
 
 test('Linux branch cancellation during preflight, the write and lock retry', {
