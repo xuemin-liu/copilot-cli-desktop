@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { hostPath } from './host-path.js'
 import { tmpdir } from 'node:os'
 import { checkoutFailure, CheckoutFailure } from './checkout-failure.js'
-import { checkoutRunner, resolveCheckoutGit } from './checkout-git.js'
+import { checkoutRunner, invalidCheckout, resolveCheckoutGit } from './checkout-git.js'
 import { projectRepository } from './git-discovery.js'
 import { scanRepoConfig, type GitTrustStore } from './git-trust.js'
 import { GitRunner, gitSucceeded, resolveGitExecutable } from './git-runner.js'
@@ -39,6 +39,7 @@ async function createLocalSessionWorktree(name: string, options: CheckoutOptions
   // Only intercept worktrees named by the desktop, never arbitrary paths or CLI options.
   if (!DESKTOP_WORKTREE_NAME.test(name)) throw new Error('Invalid session worktree name')
   const context = options.ruleCheckout
+  const started = performance.now()
   const signal = context?.signal && options.signal ? AbortSignal.any([context.signal, options.signal]) : context?.signal ?? options.signal
   options = { ...options, signal }
   if (runGit) return createSessionWorktree(options, name, context ? checkoutRunner({ run: runGit }, context).run : runGit, start)
@@ -67,7 +68,7 @@ async function createLocalSessionWorktree(name: string, options: CheckoutOptions
     }, { signal: options.signal })
   } catch (error) {
     if (!context || error instanceof CheckoutFailure) throw error
-    throw checkoutFailure('checkout', signal?.aborted ? 'cancelled' : 'invalid', context.gitReadTimeoutSeconds * 1000)
+    throw checkoutFailure('checkout', signal?.aborted ? 'cancelled' : 'invalid', context.gitReadTimeoutSeconds * 1000, performance.now() - started)
   } finally {
     await rm(hooksDirectory, { recursive: true, force: true }).catch(() => {})
   }
@@ -98,7 +99,8 @@ export async function addSessionWorktree(run: RunGit, cwd: string, name: string,
     timeoutMs: normalizeWorktreeTimeoutMinutes(timeoutMinutes) * 60_000 })
   if (start === undefined) return
   const made = await run({ cwd: target, kind: 'read', disableHooks: true, args: ['rev-parse', '--verify', 'HEAD^{commit}'], timeoutMs: 30_000 })
-  if (made.stdout.toString('utf8').trim() !== start) throw new Error(`The worktree ${name} is not at the commit it was asked for.`)
+  if (made.stdout.toString('utf8').trim() !== start)
+    throw invalidCheckout(made, new Error(`The worktree ${name} is not at the commit it was asked for.`))
 }
 
 async function createSessionWorktree(
@@ -108,9 +110,8 @@ async function createSessionWorktree(
   // The first entry is the main checkout, even when launched from a linked worktree or subfolder.
   const listed = await run({ cwd: options.cwd, args: ['worktree', 'list', '--porcelain', '-z'] })
   const first = listed.stdout.toString('utf8').split('\0')[0]
-  if (options.ruleCheckout && (!first?.startsWith('worktree ') || !hostPath.isAbsolute(first.slice('worktree '.length))))
-    throw checkoutFailure('list', 'invalid', options.ruleCheckout.gitReadTimeoutSeconds * 1000, listed.durationMs)
-  if (!first?.startsWith('worktree ')) throw new Error('Could not locate the main Git checkout')
+  if (!first?.startsWith('worktree ') || (options.ruleCheckout && !hostPath.isAbsolute(first.slice('worktree '.length))))
+    throw invalidCheckout(listed, new Error('Could not locate the main Git checkout'))
   const target = hostPath.join(`${first.slice('worktree '.length)}.worktrees`, name)
   await addSessionWorktree(run, options.cwd, name, target, options.worktreeTimeoutMinutes, start)
   return target

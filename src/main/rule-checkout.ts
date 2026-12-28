@@ -1,7 +1,6 @@
 // Shared by Desktop and the Linux workspace worker. Nothing here may import Electron.
-import { checkoutFailure, CheckoutFailure, type CheckoutDiagnostic } from './checkout-failure.js'
-import { checkoutRunner, type CheckoutContext } from './checkout-git.js'
-import { DEFAULT_CHECKOUT_TIMEOUTS } from './checkout-timeouts.js'
+import { CheckoutFailure, type CheckoutDiagnostic } from './checkout-failure.js'
+import { checkoutRunner, invalidCheckout, type CheckoutContext } from './checkout-git.js'
 import { configGetArgs } from './git-commands.js'
 import { enclosingRepository, projectRepository } from './git-discovery.js'
 import type { GitRunner } from './git-runner.js'
@@ -59,10 +58,12 @@ type Trust = Pick<GitTrustStore, 'isTrusted' | 'areIncludesApproved'>
 type Runner = Pick<GitRunner, 'run'>
 
 function reader(runner: Runner, cwd: string, signal?: AbortSignal, timeoutMs?: number) {
-  return async (args: string[]): Promise<string | null> => {
+  return async (args: string[], valid?: (value: string | null) => boolean): Promise<string | null> => {
     const result = await runner.run({ cwd, args, kind: 'read', disableHooks: true, maxStdoutBytes: 16_384, signal, timeoutMs })
     if (result.cancelled || result.timedOut) throw new RuleRefusal('checkout')
-    return result.exitCode === 0 && !result.stdoutTruncated ? result.stdout.toString('utf8').trim() : null
+    const value = result.exitCode === 0 && !result.stdoutTruncated ? result.stdout.toString('utf8').trim() : null
+    if (valid && !valid(value)) throw invalidCheckout(result, new RuleRefusal('checkout'))
+    return value
   }
 }
 
@@ -100,8 +101,8 @@ export async function readRuleWorktree(folder: string, runner: Runner, trust: Tr
   const git = context ? checkoutRunner(runner, context) : runner
   const read = reader(git, await reviewedRoot(folder, git, trust, exactRoot, context?.signal), context?.signal, context ? undefined : 10_000)
   const repository = await onlyOrigin(read)
-  const head = await read(['rev-parse', '--verify', 'HEAD^{commit}'])
-  const branch = await read(['symbolic-ref', '--quiet', '--short', 'HEAD'])
+  const head = await read(['rev-parse', '--verify', 'HEAD^{commit}'], fullCommit)
+  const branch = await read(['symbolic-ref', '--quiet', '--short', 'HEAD'], Boolean)
   if (!fullCommit(head) || !branch) throw new RuleRefusal('checkout')
   return { repository, head, branch }
 }
@@ -181,8 +182,8 @@ async function ruleProject(folder: string, runner: Runner, trust: Trust, options
   if (!options.exactRoot) {
     const listed = await git.run({ cwd, args: ['worktree', 'list', '--porcelain', '-z'], kind: 'read', disableHooks: true, signal })
     const first = listed.stdout.toString('utf8').split('\0', 1)[0]
-    if (!first?.startsWith('worktree ') || !hostPath.isAbsolute(first.slice('worktree '.length))) throw checkoutFailure('list', 'invalid',
-      (options.context?.gitReadTimeoutSeconds ?? DEFAULT_CHECKOUT_TIMEOUTS.gitReadTimeoutSeconds) * 1000, listed.durationMs)
+    if (!first?.startsWith('worktree ') || !hostPath.isAbsolute(first.slice('worktree '.length)))
+      throw invalidCheckout(listed, new RuleRefusal('checkout'))
   }
   // An approval covers one checkout, so in a new worktree these settings would wait for a person.
   if ((await scanRepoConfig(git, cwd, signal, undefined, 'shared')).items.length) throw new RuleRefusal('shared')

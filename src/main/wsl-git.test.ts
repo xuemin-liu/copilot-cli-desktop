@@ -654,7 +654,10 @@ test('a Linux rule cancels or times out one Git command while another checkout v
   // Only the worker sees the delay. A missed cancel would leave the request pending until sleep exits.
   await writeFile(join(home, '.local/bin/git'), `#!/bin/sh
 case " $* " in
-  *" worktree list "*) if test -f "$HOME/hold"; then
+  *" worktree list "*) if test -f "$HOME/invalid"; then
+    echo "worktree private-path?token=test-secret"
+    exit 0
+  elif test -f "$HOME/hold"; then
     echo "private-path?token=test-secret" >&2
     touch "$HOME/entered"
     exec sleep 15
@@ -669,7 +672,7 @@ exec /usr/bin/git "$@"
   const controller = new AbortController()
   const context = { gitReadTimeoutSeconds: 300, gitFetchTimeoutSeconds: 180 }
   const request = { op: 'worktree-prepare', name: 'desktop-test-aabbcc', start: head } as const
-  const failure = (reason: 'timeout' | 'cancelled', limit: number) => (error: unknown) => {
+  const failure = (reason: 'timeout' | 'cancelled' | 'invalid', limit: number) => (error: unknown) => {
     assert.ok(error instanceof CheckoutFailure)
     assert.equal(error.diagnostic.operation, 'list')
     assert.equal(error.diagnostic.reason, reason)
@@ -694,6 +697,9 @@ exec /usr/bin/git "$@"
   }
   await assert.rejects(callCheckout(client, { ...context, gitReadTimeoutSeconds: 1 }, request), failure('timeout', 1_000))
   await rm(join(home, 'hold'))
+  await writeFile(join(home, 'invalid'), '')
+  await assert.rejects(callCheckout(client, context, request), failure('invalid', 300_000))
+  await rm(join(home, 'invalid'))
   assert.equal((await callCheckout(client, context, request)).start, head)
 })
 

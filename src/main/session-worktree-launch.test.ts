@@ -68,6 +68,9 @@ test('an investigation uses the read deadline on both sides of worktree creation
   assert.deepEqual(calls.map(c => c.timeoutMs), [57_000, 720_000, 57_000])
   await assert.rejects(prepareSessionWorktree(['--worktree=' + name], options, async request =>
     request.args[0] === 'worktree' ? success('worktree ' + printed + '\0\0') :
+      { ...success('b'.repeat(40)), durationMs: 789 }), /Git rev-parse found an invalid checkout after 789 ms \(limit 57 s\)/)
+  await assert.rejects(prepareSessionWorktree(['--worktree=' + name], options, async request =>
+    request.args[0] === 'worktree' ? success('worktree ' + printed + '\0\0') :
       { ...success(), exitCode: 128, stderr: '/private/folder SECRET' }), error =>
     error instanceof Error && /Git worktree add.*128.*720 s/.test(error.message) && !/private|SECRET/.test(error.message))
 })

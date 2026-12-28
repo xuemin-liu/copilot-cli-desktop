@@ -7,6 +7,16 @@ import { GitCheckoutUnavailableError, GitUnavailableError, probeGitVersion, reso
 export type CheckoutContext = CheckoutTimeouts & { signal?: AbortSignal | undefined }
 type Runner = Pick<GitRunner, 'run'>
 
+// These two fields travel only with a rule's in-process result. A parser can discover an invalid
+// checkout after Git exits successfully. Keep the command's own timing and never quote its output.
+type CheckoutResult = GitRunResult & { checkout?: { operation: CheckoutOperation; timeoutMs: number } }
+
+export function invalidCheckout(result: CheckoutResult, fallback: Error): Error {
+  return result.checkout
+    ? checkoutFailure(result.checkout.operation, 'invalid', result.checkout.timeoutMs, result.durationMs)
+    : fallback
+}
+
 /** A missing candidate may be followed by a valid fallback. Keep evidence of a failed probe until all have failed. */
 export async function resolveCheckoutGit(options: ResolveGitOptions, signal?: AbortSignal) {
   const started = performance.now()
@@ -60,7 +70,7 @@ function absent(op: CheckoutOperation, args: readonly string[], code: number | n
 /** Scope the override to one launch, including reads inside trust scans and the worktree lock. */
 export function checkoutRunner(runner: Runner, context: Partial<CheckoutContext> = {}): Runner {
   const limits = checkoutTimeouts(context)
-  const run = async (request: GitRunOptions): Promise<GitRunResult> => {
+  const run = async (request: GitRunOptions): Promise<CheckoutResult> => {
     const op = operation(request.args)
     const timeoutMs = op === 'add' ? request.timeoutMs ?? 600_000
       : op === 'objects' ? 60_000
@@ -82,7 +92,7 @@ export function checkoutRunner(runner: Runner, context: Partial<CheckoutContext>
       : result.stdoutTruncated ? 'truncated' : result.exitCode === null ? 'failed'
       : result.exitCode !== 0 && !absent(op, request.args, result.exitCode) ? 'exit' : null
     if (reason) throw checkoutFailure(op, reason, timeoutMs, result.durationMs, result.exitCode)
-    return result
+    return { ...result, checkout: { operation: op, timeoutMs } }
   }
   return { run }
 }

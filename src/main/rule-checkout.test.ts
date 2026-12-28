@@ -41,6 +41,9 @@ test('with real Git: the start commit is GitHub\'s when it is here, else the fet
     await addSessionWorktree(options => runner.run(options), root, 'desktop-review-pr-1-abcdef', target, 5, first)
     assert.deepEqual(await readRuleWorktree(target, runner, trust), { repository: 'owner/repo', head: first, branch: 'desktop-review-pr-1-abcdef' })
     assert.equal(run('rev-parse', 'HEAD'), second)
+    git.plain(target, 'checkout', '--detach', '-q')
+    await assert.rejects(readRuleWorktree(target, runner, trust, false, { gitReadTimeoutSeconds: 81, gitFetchTimeoutSeconds: 180 }),
+      /Git symbolic-ref found an invalid checkout after \d+ ms \(limit 81 s\)/)
     await assert.rejects(addSessionWorktree(options => runner.run(options), root, 'x', target + '2', 5, 'main'), /Invalid session worktree commit/)
 
     run('remote', 'set-url', '--push', 'origin', 'https://github.com/other/repo.git')
