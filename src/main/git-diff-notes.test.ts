@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -13,6 +13,7 @@ import {
   gitDiffNotesStorePath,
   parseGitNotesRequest,
   removeWorkspaceGitDiffNotes,
+  type GitDiffNote,
   type GitDiffNotesChangedEvent,
   type GitDiffNotesDeps,
 } from './git-diff-notes.js'
@@ -1156,4 +1157,257 @@ test('line threads coexist with range annotations and use only a current exact m
   assert.notEqual(changed.note.id, first.note.id)
   changed.release()
   assert.equal((await view()).notes.find(n => n.id === first.note.id)?.stale, true)
+})
+
+const appPath = 'src/app.ts'
+const session = ['session-a', PROFILE, 'owner-a'] as const
+const displayedHash = (text: string) => createHash('sha256').update(['text', '0', text].join('\0')).digest('hex')
+const additions = (...lines: string[]) => ['@@ -0,0 +1,' + lines.length + ' @@', ...lines.map(line => '+' + line)].join('\n')
+
+async function notebook(t: test.TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), 'git-note-changes-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const fx = makeFixture(dir)
+  const { service } = fx
+  const report = { profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: appPath, staged: false, wholeFile: false }
+  const select = (staged = false, wholeFile = false) => {
+    report.staged = staged
+    report.wholeFile = wholeFile
+    service.reportDiffContext(10, report)
+  }
+  select()
+  const read = (staged = report.staged, whole = report.wholeFile) =>
+    service.getFileNotes(PROFILE, 10, 'repo-1', appPath, staged, whole)
+  const cli = (request: unknown) => service.handleCliRequest(...session, request)
+  const current = () => cli({ action: 'current' }) as Promise<{ contextId: string; notes: GitDiffNote[] }>
+  const list = (contextId: string) => cli({ action: 'list', contextId }) as Promise<{ notes: GitDiffNote[]; diff: string }>
+  const add = async (startLine: number, endLine = startLine, contextId?: string, body = 'Saved explanation') =>
+    cli({ action: 'add', contextId: contextId ?? (await current()).contextId, notes: [{ side: 'new', startLine, endLine, body }] }) as
+      Promise<{ added: GitDiffNote[]; skipped: { reason: string }[] }>
+  const ask = async (noteId: string) => {
+    const q = await service.createQuestionFromUi({ ...fx.askInput(), target: { kind: 'note', noteId }, question: 'Why?' })
+    q.release()
+    return q.questionId
+  }
+  return { ...fx, dir, report, select, read, cli, current, list, add, ask }
+}
+
+test('hidden context stays on the original staging side and has a verified Whole file destination', async t => {
+  const fx = await notebook(t)
+  fx.select(false, true)
+  const whole = sampleWhole(SAMPLE_HUNK).replace(' earlier', ' unique')
+  fx.setDiff(SAMPLE_HUNK, whole)
+  const saved = (await fx.add(1)).added[0]!
+  fx.setStagedDiff(whole)
+  fx.select(true)
+  assert.equal((await fx.current()).notes.length, 0, 'opening the other side cannot steal hidden context')
+  fx.select()
+  const hidden = (await fx.read()).notes[0]!
+  assert.equal(hidden.id, saved.id)
+  assert.equal(hidden.location, 'outside')
+  assert.equal(hidden.stale, false)
+  assert.equal((await fx.current()).notes[0]!.unanchored, false)
+  assert.equal((await fx.read(false, true)).notes[0]!.location, undefined)
+  assert.equal((await fx.read()).notes[0]!.location, 'outside')
+})
+
+test('CLI-first staging migrates the existing conversation before checking coverage, including on unstage', async t => {
+  const fx = await notebook(t)
+  const text = additions('one', 'two')
+  fx.setDiff(text)
+  const note = (await fx.add(1)).added[0]!
+  const questionId = await fx.ask(note.id)
+  fx.setWorkingExists(false)
+  fx.setStagedDiff(text)
+  fx.select(true)
+  const firstRead = await fx.current()
+  assert.equal(firstRead.notes[0]!.id, note.id)
+  assert.equal((await fx.add(1, 1, firstRead.contextId)).skipped[0]?.reason, 'already-noted')
+  await fx.cli({ action: 'reply', noteId: note.id, questionId, text: 'Because.' })
+  fx.setStagedExists(false)
+  fx.setWorkingExists(true)
+  fx.select(false)
+  const restored = await fx.read()
+  assert.equal(restored.notes.length, 1)
+  assert.equal(restored.notes[0]!.id, note.id)
+  assert.equal(restored.notes[0]!.thread[1]?.text, 'Because.')
+})
+
+test('edited leftovers stay visible after a commit even for withheld, failed, and non-text diffs', async t => {
+  const fx = await notebook(t)
+  fx.setWorkingExists(false)
+  fx.setStagedDiff(additions('previous change'))
+  fx.select(true)
+  const saved = (await fx.add(1)).added[0]!
+  fx.setStagedExists(false)
+  fx.setWorkingExists(true)
+  fx.select()
+  const check = async () => {
+    const result = await fx.read()
+    assert.equal(result.notes[0]?.id, saved.id)
+    assert.equal(result.notes[0]?.sourceStaged, true)
+  }
+  await check()
+  const original = fx.deps.readRepoDiff
+  fx.deps.readRepoDiff = async (...args) => ({ ...await original(...args), withheldReason: 'sensitive-path' })
+  await check()
+  fx.deps.readRepoDiff = async (...args) => ({ ...await original(...args), kind: 'too-large' })
+  await check()
+  fx.deps.readRepoDiff = async () => { throw new Error('Unavailable') }
+  await check()
+  const status = fx.deps.readRepoStatus
+  fx.deps.readRepoStatus = async (...args) => ({ ...await status(...args), truncated: true })
+  assert.equal((await fx.read()).notes.length, 0, 'an incomplete status does not prove absence')
+})
+
+test('an exact move uses the entire range, and a changed tail or duplicate never silently moves a conversation', async t => {
+  const fx = await notebook(t)
+  const block = ['x'.repeat(650), 'tail']
+  fx.setDiff(additions(...block))
+  const note = (await fx.add(1, 2)).added[0]!
+  assert.equal(note.quote.length, 600)
+  fx.setDiff(additions('inserted', ...block))
+  const moved = (await fx.read()).notes[0]!
+  assert.equal(moved.startLine, 2)
+  assert.equal(moved.endLine, 3)
+  assert.equal(moved.stale, false)
+  fx.setDiff(additions('inserted', block[0]!, 'different tail'))
+  const edited = (await fx.read()).notes[0]!
+  assert.equal(edited.location, 'changed')
+  assert.equal(edited.stale, true)
+  fx.setDiff(additions(...block, ...block))
+  const duplicate = (await fx.read()).notes[0]!
+  assert.equal(duplicate.location, 'ambiguous')
+  assert.equal(duplicate.startLine, 2)
+  fx.setDiff(additions('only'))
+  assert.equal((await fx.read()).notes[0]?.location, 'missing')
+})
+
+test('contiguous ranges reject hunk gaps and incomplete Whole file evidence never proves absence', async t => {
+  const fx = await notebook(t)
+  const short = '@@ -1 +1,2 @@\n first\n+add\n@@ -6 +7,2 @@\n last\n+end'
+  const full = '@@ -1,6 +1,8 @@\n first\n+add\n gap\n gap\n hidden\n gap\n last\n+end'
+  fx.setDiff(short, full)
+  assert.equal((await fx.add(2, 8)).skipped[0]?.reason, 'invalid-line-range')
+  fx.select(false, true)
+  await fx.add(5)
+  fx.select()
+  assert.equal((await fx.read()).notes[0]?.location, 'outside')
+  const original = fx.deps.readRepoDiff
+  fx.deps.readRepoDiff = async (...args) => {
+    const view = await original(...args)
+    return args[5] ? { ...view, text: full.replace(' first', ' other') } : view
+  }
+  assert.equal((await fx.read()).notes[0]?.location, 'unavailable')
+  fx.deps.readRepoDiff = original
+  fx.setDiff(short, full.replace('-1,6 +1,8', '-1,4006 +1,4008') + '\n context'.repeat(4000))
+  assert.equal((await fx.read()).notes[0]?.location, 'unavailable')
+  fx.setWholeTruncated(true)
+  assert.equal((await fx.read()).notes[0]?.location, 'unavailable')
+})
+
+test('pure changed rows still migrate with a large file, without migrating a split range by content alone', async t => {
+  const fx = await notebook(t)
+  fx.setDiff(additions('a', 'b', 'c'))
+  await fx.add(1)
+  await fx.add(2, 3)
+  const partial = '@@ -1,2 +1,3 @@\n a\n b\n+c'
+  const full = partial.replace('-1,2 +1,3', '-1,4002 +1,4003') + '\n context'.repeat(4000)
+  fx.setDiff(partial, full)
+  fx.setStagedDiff(additions('a', 'b'))
+  fx.select(true)
+  assert.deepEqual((await fx.current()).notes.map(n => n.startLine), [1])
+  fx.setDiff(partial, partial)
+  fx.select()
+  const split = (await fx.read()).notes
+  assert.equal(split.length, 1)
+  assert.equal(split[0]?.location, 'context')
+  assert.equal(split[0]?.stale, true)
+})
+
+const noteRef = (note: GitDiffNote) => ({ noteId: note.id, revision: note.revision ?? 0 })
+
+test('reattach a duplicate explicitly without losing replies, or retrying at the new anchor', async t => {
+  const fx = await notebook(t)
+  fx.setDiff(additions('old'))
+  const saved = (await fx.add(1)).added[0]!
+  const questionId = await fx.ask(saved.id)
+  const text = additions('foo', 'old', 'old')
+  fx.setDiff(text)
+  const unmatched = (await fx.read()).notes[0]!
+  assert.equal(unmatched.location, 'ambiguous')
+  const target = { ...noteRef(unmatched), sourceStaged: false, diffHash: displayedHash(text), side: 'new', startLine: 3, endLine: 3 }
+  const attach = (overrides: object = {}) => fx.service.reattachFromUi(10, fx.report, { ...target, ...overrides })
+  await assert.rejects(attach({ revision: 0 }), /conversation changed/)
+  await assert.rejects(attach({ diffHash: '0'.repeat(64) }), /could not be verified/)
+  await assert.rejects(attach({ side: 'old' }), /visible range/)
+  await assert.rejects(attach({ endLine: 5 }), /visible range/)
+  await attach()
+  const note = (await fx.read()).notes[0]!
+  assert.equal(note.startLine, 3)
+  assert.equal(note.location, undefined)
+  assert.equal(note.id, saved.id)
+  assert.equal(note.thread[0]?.id, questionId)
+  await assert.rejects(attach(), /conversation changed/)
+  await assert.rejects(fx.service.createQuestionFromUi({ ...fx.askInput(), target: { kind: 'retry', noteId: saved.id, questionId }, question: '' }), /original diff and session/)
+  await fx.cli({ action: 'reply', noteId: saved.id, questionId, text: 'Late reply' })
+  assert.equal((await fx.read()).notes[0]?.thread[1]?.text, 'Late reply')
+})
+
+test('leftovers can be reattached across buckets and cleared only for a confirmed source and version', async t => {
+  const fx = await notebook(t)
+  fx.setDiff(additions('old', 'gone'))
+  const saved = (await fx.add(1)).added[0]!
+  const questionId = await fx.ask(saved.id)
+  const second = (await fx.add(2)).added[0]!
+  fx.setWorkingExists(false)
+  const text = additions('unrelated', 'a new location')
+  fx.setStagedDiff(text)
+  fx.select(true)
+  await fx.add(1)
+  const request = { ...noteRef((await fx.read()).notes.find(n => n.id === saved.id)!), sourceStaged: false,
+    diffHash: displayedHash(text), side: 'new', startLine: 1, endLine: 1 }
+  await assert.rejects(fx.service.reattachFromUi(10, fx.report, request), /already attached/)
+  await fx.service.reattachFromUi(10, fx.report, { ...request, startLine: 2, endLine: 2 })
+  const notes = (await fx.read()).notes
+  assert.equal(notes.length, 3)
+  assert.equal(notes.find(n => n.id === saved.id)?.sourceStaged, undefined)
+  assert.equal(notes.find(n => n.id === saved.id)?.thread[0]?.id, questionId)
+  const clear = (note: GitDiffNote) => fx.service.clearFileNotesFromUi(PROFILE, 10, 'repo-1', appPath, true,
+    { leftovers: true, notes: [noteRef(note)] })
+  await assert.rejects(clear(saved), /conversations changed/)
+  fx.setWorkingExists(true)
+  await assert.rejects(clear(second), /staged files changed/)
+  fx.setWorkingExists(false)
+  await clear(second)
+  assert.deepEqual((await fx.read()).notes.map(n => n.startLine), [1, 2])
+})
+
+test('reattachment refuses a hidden target or changed tab and retains cached history on write failure', async t => {
+  const fx = await notebook(t)
+  fx.setDiff(additions('old'))
+  const saved = (await fx.add(1)).added[0]!
+  const text = additions('changed', 'target')
+  fx.setDiff(text)
+  const item = (await fx.read()).notes[0]!
+  const request = { ...noteRef(item), diffHash: displayedHash(text), side: 'new', startLine: 2, endLine: 2, sourceStaged: false }
+  const attach = () => fx.service.reattachFromUi(10, fx.report, request)
+  fx.service.reportDiffContext(10, { ...fx.report, path: 'different' })
+  await assert.rejects(attach(), /open diff changed/)
+  fx.select()
+  const original = fx.deps.readRepoDiff
+  fx.deps.readRepoDiff = async (...args) => ({ ...await original(...args), redactedKeys: ['new:2'] })
+  await assert.rejects(attach(), /redacted lines/)
+  fx.deps.readRepoDiff = async (...args) => ({ ...await original(...args), withheldReason: 'sensitive-path' })
+  await assert.rejects(attach(), /could not be verified/)
+  fx.deps.readRepoDiff = original
+  const file = gitDiffNotesStorePath(fx.dir, PROFILE)
+  await rename(file, file + '.bak')
+  await mkdir(file)
+  await assert.rejects(attach())
+  assert.equal((await fx.read()).notes[0]?.quote, saved.quote)
+  await rm(file, { recursive: true })
+  await rename(file + '.bak', file)
+  await attach()
+  assert.equal((await fx.read()).notes[0]?.quote, '+target')
 })
