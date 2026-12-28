@@ -10,7 +10,7 @@ import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { CO_WORK_GRACE_MS, MeetingHub, type MeetingDelivery, type MeetingTimers } from './meeting.js'
+import { CO_WORK_GRACE_MS, MEETING_TURN_RETRY_MS, MeetingHub, type MeetingDelivery, type MeetingTimers } from './meeting.js'
 import {
   GUEST_ENDPOINT_FILE, GUEST_HELPER, GUEST_HELPER_SH, GUEST_PAGE_CHARS, GUEST_UNUSED_SEAT_MS, GuestMailbox, MANAGED_SEAT_RESTARTED, guestHelperCommand,
   guestDeliveryText, guestHostInvitation, guestInvitation, guestMessage, guestReplyPath, handleGuestRequest, materialPage, NATIVE_HOST_COMMANDS, type GuestChannel, type GuestDeps, type GuestSeat,
@@ -2032,6 +2032,60 @@ test('a seat the desktop made for a hidden reviewer is over after a restart; oth
   assert.equal(again.seat(managed.id)!.closed, 'The person removed this reviewer.')
 })
 
+test('a burst of MCP polls after the digest or a manual resume leaves the host able to post', async () => {
+  const { mailbox, hub, call, timers, deps } = meeting()
+  const host = mailbox.invite('', 'Claude Code', null, { kind: 'host' }).seat
+  const reviewer = mailbox.invite('K7QF', 'Codex', null).seat
+  const poll = () => call(host, 'next', { wait: 1 }, 'mcp')
+  const abortPoll = () => handleGuestRequest(mailbox, deps, host, 'next', {}, AbortSignal.abort(), 'mcp')
+  await call(host, 'start', { topic: 'race', text: 'Plan' })
+  await call(reviewer, 'next')
+  await call(reviewer, 'reply', { text: 'Finding' })
+  assert.match(await poll(), /round 1 · replies/)
+  await abortPoll()
+  assert.equal(mailbox.given(host.id)?.kind, 'digest')
+  const reminder = await poll()
+  assert.match(reminder, /reminder · from the desktop/)
+  assert.equal(await poll(), reminder)
+  timers.advance(1999)
+  assert.equal(await poll(), reminder)
+  assert.equal(hub.views()[0]!.stage, 'host')
+  timers.advance(1)
+  await abortPoll()
+  assert.equal(mailbox.given(host.id)?.kind, 'reminder')
+  await poll()
+  assert.equal(hub.views()[0]!.stage, 'paused', 'replays do not extend the two-second window')
+
+  hub.resume('K7QF')
+  timers.advance(5000) // The new window starts on handout, not enqueue.
+  const fresh = await poll()
+  assert.match(fresh, /reminder · from the desktop/)
+  assert.deepEqual(await Promise.all([poll(), poll()]), [fresh, fresh])
+  assert.equal(hub.views()[0]!.stage, 'host')
+  assert.match(await call(host, 'round', { text: 'Plan v2' }, 'mcp'), /^Sent round 2/)
+  assert.equal(mailbox.given(host.id), null)
+})
+
+test('MCP co-work hosts keep their delayed reminder retry schedule', async () => {
+  const { mailbox, hub, call, timers, deps } = meeting()
+  deps.isCoWork = id => hub.isCoWork(id)
+  const host = mailbox.invite('', 'Host', null, { kind: 'host' }).seat
+  const { id } = hub.start({ tabId: host.id, title: 'Host', folder: null }, { topic: 'work', post: 'Edit the fixture.', changes: null, coWork: true })
+  mailbox.started(host, id)
+  const attendee = mailbox.invite(id, 'Attendee', null).seat
+  await call(attendee, 'next')
+  await call(attendee, 'reply', { text: 'Done' })
+  await call(host, 'next', {}, 'mcp')
+  for (let retry = 0; retry < 2; retry++) {
+    const pending = handleGuestRequest(mailbox, deps, host, 'next', {}, undefined, 'mcp')
+    assert.equal(mailbox.given(host.id), null)
+    timers.advance(MEETING_TURN_RETRY_MS)
+    assert.match((await pending).message, /reminder · from the desktop/)
+  }
+  await call(host, 'next', { wait: 1 }, 'mcp')
+  assert.equal(hub.views()[0]!.hostBlock, 'unanswered')
+})
+
 test('GuestMailbox skips superseded host notices and stale reviewer prompts, preserves late replies and agreed notices, and never consumes items on aborted next', async () => {
   // 1. Host stale digest replaced by Remind (resume), plus round/propose-close dropping unread queued digest/reminder:
   const m = meeting()
@@ -2081,8 +2135,8 @@ test('GuestMailbox skips superseded host notices and stale reviewer prompts, pre
   const round2Digest = await m.call(host, 'next', { wait: 5 }, 'mcp')
   assert.match(round2Digest, /round 2 · replies/, 'next live call receives round 2 digest without false silence')
 
-  // Suppose a stale digest remained in `given` when the meeting paused and the user clicked Remind the host (`resume`):
   await m.call(host, 'next', { wait: 1 }, 'mcp') // reminder
+  m.timers.advance(2000)
   await m.call(host, 'next', { wait: 1 }, 'mcp') // pauses meeting
   assert.equal(m.hub.views()[0]!.stage, 'paused')
   // Seed an older digest with a stale id into `given` before `resume()` queues the fresh reminder:
