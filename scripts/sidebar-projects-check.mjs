@@ -90,7 +90,9 @@ if (!process.versions.electron) {
   await writeFile(join(artifacts, 'index.html'), '<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="fixture.css"></head><body><div id="root" style="display:flex;height:100vh"></div><script src="fixture.js"></script></body></html>')
   const env = { ...process.env }
   delete env.ELECTRON_RUN_AS_NODE
-  const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url)], { env, stdio: 'inherit', windowsHide: true })
+  // Run at a fixed display scale. At 125%, Windows snaps a content size of 786 to 788, and subpixel rounding makes two
+  // headings that touch measure as overlapping by millionths of a pixel. Some comparisons below allow for that, not all.
+  const child = spawn((await import('electron')).default, ['--force-device-scale-factor=1', fileURLToPath(import.meta.url)], { env, stdio: 'inherit', windowsHide: true })
   const timer = setTimeout(() => child.kill(), 90000)
   try {
     const code = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', accept) })
