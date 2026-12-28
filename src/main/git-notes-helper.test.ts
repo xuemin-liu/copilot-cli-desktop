@@ -257,13 +257,14 @@ test('host and WSL guides teach plain-text notes and replies with usable example
     assert.equal(add.action, 'add')
     assert.deepEqual(add.notes.map(note => note.startLine), [12, 42])
     assert.ok(add.notes.every(note => note.title && note.title.length < MAX_NOTE_TITLE_CHARS))
+
+    const reply = guide.match(/\{"action":"reply".*\}/)?.[0]
+    assert.ok(reply)
+    const json = reply.replace('NOTE_ID', 'n-12345678').replace('QUESTION_ID', 'q-12345678')
+    assert.equal(parseGitNotesRequest(JSON.parse(json)).action, 'reply')
     if (guide === WSL_GIT_NOTES_GUIDE) {
       assert.match(guide, /reply NOTE_ID QUESTION_ID <<'REPLY'\n[^\n]+\nREPLY\n/)
-    } else {
-      const reply = guide.match(/\{"action":"reply".*\}/)?.[0]
-      assert.ok(reply)
-      const json = reply.replace('NOTE_ID', 'n-12345678').replace('QUESTION_ID', 'q-12345678')
-      assert.equal(parseGitNotesRequest(JSON.parse(json)).action, 'reply')
+      assert.match(guide, /HELPER" reply \/tmp\/git-reply\.json/)
     }
   }
 })
@@ -283,7 +284,8 @@ test('note replies keep answer-first guidance and the exact command even with li
     assert.ok(advice)
     assert.match(advice, /^[\x20-\x7e]+$/)
     assert.match(prompt, /HELPER" reply n-12345678 q-87654321/)
-    assert.ok(prompt.includes(platform === 'win32' && !wsl ? windowsGuide : shellGuide))
+    const guide = platform === 'win32' && !wsl ? windowsGuide : shellGuide
+    assert.ok(prompt.includes(`${guide} for JSON file usage`))
   }
 })
 
@@ -308,7 +310,8 @@ test('composeAddDiffNotesPrompt works without a Node process global (sandboxed r
   for (const [prompt, guide] of [[out.win, windowsGuide], [out.wsl, shellGuide], [out.fallback, shellGuide]] as const) {
     assert.ok(prompt.length <= PROMPT_BUDGET)
     assertNoteWriting(prompt)
-    assert.ok(prompt.includes(guide))
+    assert.ok(prompt.includes(`${guide} for helper commands, JSON file usage`))
+    assert.doesNotMatch(prompt, /For wording only/)
     assert.match(prompt, /withheldReason.*Never guess line numbers/)
     assert.match(prompt, /one focused note for each distinct changed hunk or logical code block/i)
     assert.match(prompt, /up to 50 notes per `add` call/i)
@@ -384,7 +387,8 @@ test('refresh prompts use the scoped list and add pair on every bridge', () => {
       assert.ok(request.length <= PROMPT_BUDGET)
       assert.match(request, /^[\n\x20-\x7e]+$/)
       assertNoteWriting(request)
-      assert.ok(request.includes(platform === 'win32' && !wsl ? windowsGuide : shellGuide))
+      const guide = platform === 'win32' && !wsl ? windowsGuide : shellGuide
+      assert.ok(request.includes(`For wording only, see ${guide}`))
       assert.ok(request.includes('list ' + contextId))
       assert.ok(request.includes('"contextId":"' + contextId + '"'))
       assert.equal(request.includes('powershell.exe'), !wsl && platform === 'win32')
