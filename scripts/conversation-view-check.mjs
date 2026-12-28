@@ -1,0 +1,178 @@
+// Use the actual session toolbar, xterm, lazy Markdown bundle and CSS. The
+// only simulated boundaries are the desktop bridge, CLI output and histories.
+import './check-electron-output.mjs'
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+
+const dir = resolve('test-results/conversation-view')
+const result = join(dir, 'result.json')
+if (!process.versions.electron) {
+  const { build } = await import('esbuild')
+  await mkdir(dir, { recursive: true })
+  await writeFile(result, '{"passed":false}')
+  await copyFile('dist/src/renderer/viewer-text.js', join(dir, 'viewer-text.js'))
+  await build({
+    stdin: { contents: `
+      import { createRoot } from 'react-dom/client'
+      import { useState } from 'react'
+      import { SessionWorkspace } from './src/renderer/components/SessionWorkspace'
+      import './src/renderer/styles.css'
+      import '@xterm/xterm/css/xterm.css'
+      const listeners = new Set()
+      let sequence = 0
+      window.output = data => listeners.forEach(send => send({ tabId: 'one', data, sequence: ++sequence }))
+      window.writes = []
+      window.links = []
+      window.sizes = []
+      const api = {
+        getTabSnapshot: async () => ({ data: '', sequence: 0 }),
+        onTabOutput: callback => { listeners.add(callback); return () => listeners.delete(callback) },
+        writeTab: async (_, data) => { writes.push(data); return {} },
+        resizeTab: async (_, cols, rows) => { sizes.push([cols, rows]) },
+        openExternalUrl: async href => { links.push(href) },
+        readConversation: async () => window.historyView,
+        setConversationOnly: async (_, enabled) => change({ conversationOnly: enabled }),
+      }
+      window.copilotDesktop = new Proxy(api, { get: (target, key) => target[key]
+        ?? (String(key).startsWith('on') ? () => () => {} : () => new Promise(() => {})) })
+      function Fixture() {
+        const [tab, setTab] = useState({ id: 'one', title: 'Explain a change', status: 'running', remote: false,
+          processId: 42, lastSessionId: 'first', workspaceProfileId: 'test' })
+        window.change = info => setTab(before => ({ ...before, ...info }))
+        return <SessionWorkspace tabs={[tab]} activeTabId="one" canOpenTab poppedOutTabIds={[]}
+          onActivate={() => {}} onCreate={() => {}} onFork={() => {}} onClose={() => {}} onRestart={() => {}} onShowLog={() => {}} />
+      }
+      createRoot(document.getElementById('root')).render(<Fixture />)
+    `, loader: 'tsx', resolveDir: process.cwd() },
+    bundle: true, outfile: join(dir, 'fixture.js'), platform: 'browser', jsx: 'automatic',
+  })
+  await writeFile(join(dir, 'index.html'), '<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="fixture.css"><div id="root" style="display:flex;height:100vh"></div><script src="fixture.js"></script>')
+  const env = { ...process.env }
+  delete env.ELECTRON_RUN_AS_NODE
+  const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url)], { env, stdio: 'inherit', windowsHide: true })
+  const timeout = setTimeout(() => child.kill(), 60_000)
+  try {
+    const code = await new Promise((done, fail) => { child.once('error', fail); child.once('exit', done) })
+    assert.equal(code, 0)
+    assert.equal(JSON.parse(await readFile(result, 'utf8')).passed, true)
+  } finally { clearTimeout(timeout) }
+} else {
+  const { app, BrowserWindow } = await import('electron')
+  app.setPath('userData', join(dir, 'user-data'))
+  void run().catch(error => { console.error(error); app.exit(1) })
+
+  async function run() {
+    await app.whenReady()
+    const window = new BrowserWindow({ width: 1024, height: 780, show: false, webPreferences: { offscreen: true, backgroundThrottling: false } })
+    const web = window.webContents
+    const ui = code => web.executeJavaScript(code)
+    const resources = []
+    web.session.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (request, done) => {
+      resources.push(request.url)
+      done({ cancel: true })
+    })
+    web.on('console-message', details => { if (details.level === 'error') console.error(details.message) })
+    const until = async expression => {
+      for (let i = 0; i < 100; i++) {
+        if (await ui('Boolean(' + expression + ')')) return
+        await delay(50)
+      }
+      throw new Error('Timed out waiting for ' + expression)
+    }
+    const shot = async name => {
+      web.invalidate()
+      await delay(250)
+      await writeFile(join(dir, name + '.png'), (await web.capturePage()).toPNG())
+    }
+    const toggle = () => ui("document.querySelector('.conversation-toggle').click()")
+    const shown = "document.querySelector('.conversation-reader')"
+    const turn = { prompts: ['Explain the change.\nInclude a code sample.'], state: 'complete',
+      answer: 'Use **one** call. See [the guide](https://example.com/guide).\n\n~~~js\n  const value = await read()\n~~~' }
+    const waiting = { prompts: ['Check this too'], state: 'pending', answer: null }
+    const history = last => JSON.stringify({ kind: 'ready', turns: [turn, last] })
+    const rule = '─'.repeat(72)
+    const layouts = {
+      copilot: [rule, '❯ draft', '  second line', rule, '◉ Working ctrl+c interrupt   ui-check-model'],
+      claude: ['──── Explain a change ────', '❯ draft', '  second line', rule, '⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt'],
+      codex: ['• Working (3s • esc to interrupt)', '› draft', '  second line', 'GPT-6.3-Astra medium · ~/repo', '← for agents · ? for shortcuts'],
+      antigravity: [rule, '> draft', '  second line', rule, 'esc to cancel     auto · Gemini 4 Neon · high'],
+    }
+    const paint = async rows => {
+      const top = await ui('sizes.at(-1)[1]') - rows.length
+      await ui('output(' + JSON.stringify('\x1b[2J\x1b[Hcommand output\x1b[' + top + ';1H' + rows.join('\r\n')) + ')')
+    }
+    try {
+      await window.loadFile(join(dir, 'index.html'))
+      await until("document.querySelector('.xterm-screen') && sizes.length")
+      await ui("window.originalTerminal = document.querySelector('.xterm'); window.initialSize = sizes.at(-1)")
+      for (const [cli, layout] of Object.entries(layouts)) {
+        await ui('historyView = ' + history(waiting) + '; change({ cli: ' + JSON.stringify(cli) + ', status: "running" })')
+        await paint(layout)
+        await toggle()
+        await until("document.querySelector('.conversation-answer pre code')")
+        assert.equal(await ui("document.querySelector('.conversation-answer pre code').textContent"), '  const value = await read()\n')
+        assert.equal(await ui("document.querySelectorAll('.conversation-turn').length"), 2)
+        assert.match(await ui(shown + '.innerText'), /Working…/)
+        assert.doesNotMatch(await ui(shown + '.innerText'), /command output|draft/)
+        assert.equal(await ui("document.elementFromPoint(200, 150).closest('.conversation-reader') != null"), true)
+        assert.deepEqual(await ui('sizes.at(-1)'), await ui('initialSize'))
+        assert.ok(await ui("originalTerminal === document.querySelector('.xterm')"))
+        await ui("originalTerminal.querySelector('textarea').focus(); writes.length = 0")
+        web.sendInputEvent({ type: 'char', keyCode: 'x' })
+        await until("writes.join('') === 'x'")
+        if (cli === 'copilot') {
+          await shot('working')
+          await ui("document.querySelector('.conversation-answer a').click()")
+          assert.deepEqual(await ui('links'), ['https://example.com/guide'])
+        }
+        await ui(shown + ".querySelector('button').click()")
+        await until('!' + shown)
+        await toggle()
+        await until(shown)
+        for (const dialog of [['Permission required', '1. Yes', '2. No'], ['Which one?', '❯ 1. First', '  2. Second'], ['API Error: retry']]) {
+          await paint([...dialog, ...layout])
+          await until('!' + shown)
+          await paint(layout)
+          await until(shown)
+        }
+        await ui("change({status: 'approval-needed'})")
+        await until('!' + shown)
+        await ui('historyView = ' + history({ ...waiting, state: 'interrupted' }) + '; change({status: "running"})')
+        await until(shown + "?.innerText.includes('Turn interrupted.')")
+        assert.equal(await ui("document.querySelectorAll('.conversation-answer').length"), 1)
+        await ui('change({ lastSessionId: Math.random().toString() })')
+        await until(shown + "?.innerText.includes('Turn interrupted.')")
+        assert.equal(await ui("document.querySelectorAll('.conversation-turn').length"), 2)
+        await paint(['A different CLI layout'])
+        await until('!' + shown)
+        await until("document.querySelector('.conversation-notice').textContent.includes('Full Terminal')")
+        await toggle()
+        await until("document.querySelector('.conversation-toggle').getAttribute('aria-pressed') === 'false'")
+        assert.ok(await ui("originalTerminal === document.querySelector('.xterm')"))
+        assert.deepEqual(await ui('writes'), ['x'])
+        console.log('PASS ' + cli)
+      }
+      const unsafe = '![label](https://example.com/image.png) <img src=x> [file](file:///local) [bad](https://user@example.com/) [script](javascript:alert(1))'
+      await ui('historyView = ' + history({ ...turn, answer: unsafe }) + '; change({cli: "copilot"})')
+      await paint(layouts.copilot)
+      await toggle()
+      await until("document.querySelectorAll('.conversation-markdown').length === 4")
+      assert.equal(await ui("document.querySelector('.conversation-turn:last-child').querySelectorAll('img, [src], [href], [data-url], script').length"), 0)
+      assert.deepEqual(resources, [])
+      await ui('historyView = {kind:"unsupported"}; change({lastSessionId: "replacement"})')
+      await until("document.querySelector('.conversation-notice').textContent.includes('history format')")
+      assert.ok(await ui('!' + shown))
+      await shot('fallback')
+      await writeFile(result, JSON.stringify({ passed: true }))
+    } catch (error) {
+      await shot('failure')
+      console.error(await ui("document.querySelector('.conversation-notice')?.textContent"))
+      throw error
+    } finally { window.destroy() }
+    app.exit(0)
+  }
+}

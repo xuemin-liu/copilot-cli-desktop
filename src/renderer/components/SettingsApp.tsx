@@ -1587,7 +1587,7 @@ export function SettingsApp(): JSX.Element | null {
       DesktopSettingsSnapshot,
       'meetingSeatJoinMinutes' | 'meetingSeatDeliveryMinutes' |
       'prVerificationMode' |
-      keyof AutomationSchedule | keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'rereviewOnTargetAdvance' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
+      keyof AutomationSchedule | keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'conversationOnly' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'rereviewOnTargetAdvance' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
     >>,
   ): void => {
     const changesCheckpoints = patch.turnCheckpoints !== undefined
@@ -1735,6 +1735,15 @@ export function SettingsApp(): JSX.Element | null {
           </select>
         </label>
         <p className="settings-disclaimer">Multiple documents opens each session in its own window. Closing a session window keeps the CLI running. Select it in the sidebar to reopen it. Switching to Single document returns sessions to the main window.</p>
+        <label className="settings-row settings-row-select">
+          Default session view
+          <select value={snapshot.conversationOnly ? 'conversation' : 'terminal'}
+            onChange={event => updatePreference({ conversationOnly: event.target.value === 'conversation' })}>
+            <option value="terminal">Full Terminal</option>
+            <option value="conversation">Conversation Only</option>
+          </select>
+        </label>
+        <p className="settings-disclaimer">Conversation Only shows your prompts and confirmed final answers above the CLI input. Full Terminal appears for interactions or when the conversation is unavailable. Use the session toolbar to override this setting for one tab.</p>
         <label className="settings-row settings-row-number">
           Most session tabs open at once
           <input

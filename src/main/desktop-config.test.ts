@@ -701,6 +701,7 @@ test('a failed preference save restores the values it changed but not a newer ch
     meetingDiscussion: config.meetingDiscussion,
     multipleDocuments: config.multipleDocuments,
     maxSessionTabs: config.maxSessionTabs,
+    conversationOnly: config.conversationOnly,
     hiddenReviewerSlots: config.hiddenReviewerSlots,
     reviewerListLimit: config.reviewerListLimit,
     meetingParticipantLimit: config.meetingParticipantLimit,
@@ -735,6 +736,10 @@ test('a failed preference save restores the values it changed but not a newer ch
   assert.deepEqual(preferenceRollback(before, deep, deep), { prVerificationMode: 'verified' })
   assert.deepEqual(preferenceRollback(before, deep, { ...deep, prVerificationMode: 'quick' }), {})
   const appliedQuota = { ...before, showCliUsage: false }
+  const appliedView = { ...before, conversationOnly: true }
+  assert.deepEqual(preferenceRollback(before, appliedView, appliedView), { conversationOnly: false })
+  for (const value of [undefined, 'true', 1, false]) assert.equal(normalizeDesktopConfig({ conversationOnly: value }).conversationOnly, false)
+  assert.equal(normalizeDesktopConfig(JSON.parse(JSON.stringify(appliedView))).conversationOnly, true)
   assert.deepEqual(preferenceRollback(before, appliedQuota, appliedQuota), { showCliUsage: true })
   assert.equal(normalizeDesktopConfig({ showCliUsage: false }).showCliUsage, false)
   assert.equal(normalizeDesktopConfig({}).showCliUsage, true)

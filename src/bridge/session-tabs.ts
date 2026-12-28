@@ -62,6 +62,8 @@ export interface SessionTabsBridge {
   stopWslFanOut(runId: string): Promise<void>
   pasteWslFanOut(runId: string, tabId: string, prompt: string): Promise<import('../main/types.js').WslFanOutPaste>
   activateTab(tabId: string): Promise<DesktopState>
+  setConversationOnly(tabId: string, enabled: boolean): Promise<void>
+  readConversation(tabId: string): Promise<import('../main/conversation-view.js').ConversationView>
   documentPeek(tabId: string, action: 'show' | 'hide' | 'focus' | 'blur'): Promise<void>
   setFocusedPeekTab(tabId: string | null): Promise<void>
   onPeekReviewerRequest(listener: (payload: { tabId: string; peekKey: string }) => void): () => void
@@ -125,6 +127,8 @@ export const sessionTabsBridge = ({ ipcRenderer }: DesktopBridgeParts): SessionT
   stopWslFanOut: runId => ipcRenderer.invoke('desktop:stop-wsl-fan-out', runId),
   pasteWslFanOut: (runId, tabId, prompt) => ipcRenderer.invoke('desktop:paste-wsl-fan-out', runId, tabId, prompt),
   activateTab: (tabId) => ipcRenderer.invoke('desktop:activate-tab', tabId),
+  setConversationOnly: (tabId, enabled) => ipcRenderer.invoke('desktop:set-conversation-only', tabId, enabled),
+  readConversation: tabId => ipcRenderer.invoke('desktop:read-conversation', tabId),
   documentPeek: (tabId, action) => ipcRenderer.invoke('desktop:document-peek', tabId, action),
   setFocusedPeekTab: (tabId) => ipcRenderer.invoke('desktop:focused-peek-tab', tabId ?? null),
   onPeekReviewerRequest: (listener) => {

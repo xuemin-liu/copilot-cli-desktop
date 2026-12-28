@@ -51,7 +51,7 @@ export class WslReviewerCleanupError extends Error {}
 const READ_OPS: ReadonlySet<WslRequest['op']> = new Set([
   'desktop-current', 'prompt-status', 'packs', 'plugins', 'browse', 'profile-check',
   'list', 'open', 'read', 'file-proof', 'file-worktree', 'file-asset', 'quote-source', 'reveal-size',
-  'clis', 'session-title', 'session-folder', 'connect', 'session-export', 'transfer-ready', 'session-name',
+  'clis', 'session-title', 'session-folder', 'connect', 'session-export', 'transfer-ready', 'session-name', 'conversation-view',
   'switch-read', 'fan-out-base', 'fan-out-inspect',
   'worktrees', 'worktree-prepare', 'worktree-evidence', 'worktree-preview', 'session-worktrees',
   'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'workflow-pull-check',
@@ -62,7 +62,7 @@ const READ_GIT = new Set([...wslTurnReads, 'status', 'diff', 'notes-diff', 'log'
 
 /** These reads must neither start a distribution nor extend an otherwise idle connection. */
 function passiveFileRead(request: WslRequest): boolean {
-  return request.op === 'file-worktree' || request.op === 'file-asset' || (request.op === 'read' && request.poll === true)
+  return request.op === 'conversation-view' || request.op === 'file-worktree' || request.op === 'file-asset' || (request.op === 'read' && request.poll === true)
 }
 
 // Room for timed-out reads whose answers may still arrive. Past it, the channel is closed as before.
@@ -599,7 +599,7 @@ export class WslClient {
     }, budget ? budget.hostMs : request.op === 'checkpoints' ? 660_000 : request.op === 'cli-version' ? 25_000
       : request.op === 'prompt-status' || request.op === 'desktop-current' ? 3000 : request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000
       : request.op === 'tier-run' || request.op === 'tier-prepare' || request.op === 'reviewer-turn' || request.op === 'reviewer-open' ? 660_000
-      : request.op === 'usage' || request.op === 'session-name' ? 3000 : request.op === 'quota' ? 25_000
+      : request.op === 'usage' || request.op === 'session-name' || request.op === 'conversation-view' ? 3000 : request.op === 'quota' ? 25_000
       : request.op === 'change-plugin' ? 240_000
       : request.op === 'change-pack' || request.op === 'plugins' || request.op === 'switch-create' || request.op === 'side-fork' || request.op === 'antigravity-fork' ? 180_000
       : writing ? 660_000 : 90_000)

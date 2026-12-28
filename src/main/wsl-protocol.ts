@@ -283,6 +283,7 @@ export type WslRequest =
   | { op: 'usage'; cursor: import('./wsl-usage.js').UsageCursor | null }
   | { op: 'quota'; cli: 'copilot' | 'codex'; check?: string }
   | { op: 'session-title'; source: LinuxSwitchSource }
+  | { op: 'conversation-view'; source: LinuxSwitchSource; project: string }
   | { op: 'antigravity-fork'; sourceId: string; launchId: string }
   | { op: 'session-folder' }
   | { op: 'session-export'; source: LinuxSwitchSource }
@@ -371,6 +372,7 @@ interface Responses {
   usage: import('./wsl-usage.js').UsagePage | null
   quota: import('./wsl-linux-quota.js').LinuxQuota | null
   'session-title': string | null
+  'conversation-view': import('./conversation-view.js').ConversationView
   'antigravity-fork': string
   'session-export': SessionTransfer | null
   'transfer-ready': boolean

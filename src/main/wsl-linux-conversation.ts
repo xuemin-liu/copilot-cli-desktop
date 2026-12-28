@@ -2,6 +2,8 @@
 import { lstat, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isForkSessionId } from './copilot-rpc.js'
+import { ConversationReader } from './conversation-reader.js'
+import type { ConversationView } from './conversation-view.js'
 import { resolveProjectWorktree } from './git-discovery.js'
 import { SessionBindingReader } from './session-binding.js'
 import { SESSION_CLIS } from './session-cli.js'
@@ -13,6 +15,26 @@ import { checkSourceOwner, linuxLaunchPid } from './switch-history.js'
 import { copilotFolder, copilotStartedIn } from './wsl-copilot-folder.js'
 import { observeConversation } from './wsl-workflow-observer.js'
 import type { WslRequest, WslNameRead } from './wsl-protocol.js'
+
+// Keep incremental cursors only for recently visible sessions in this worker.
+const readers = new Map<string, { reader: ConversationReader; expires: NodeJS.Timeout }>()
+
+export async function linuxConversationView(cwd: string, request: Extract<WslRequest, { op: 'conversation-view' }>): Promise<ConversationView> {
+  const { cli, id, launchId } = request.source
+  if (!SESSION_CLIS.includes(cli) || !isForkSessionId(id) || !isForkSessionId(launchId)) return { kind: 'unverified' }
+  const linked = async () => request.project === cwd || (await resolveProjectWorktree(request.project, cwd))?.root === cwd
+  const pid = await linuxLaunchPid(launchId)
+  if (!await linked()) return { kind: 'unverified' }
+  const previous = readers.get(launchId)
+  if (previous) clearTimeout(previous.expires)
+  const source = previous?.reader.source
+  const reader = previous && source?.pid === pid && source.cli === cli && source.id === id && source.cwd === cwd
+    ? previous.reader : new ConversationReader({ cli, id, pid, cwd, env: process.env })
+  readers.set(launchId, { reader, expires: setTimeout(() => readers.delete(launchId), 30_000).unref() })
+  const view = await reader.read()
+  if (await linuxLaunchPid(launchId) !== pid || !await linked()) return { kind: 'unverified' }
+  return view
+}
 
 /** Only the explicit paste into a new, never-submitted tab can precede a CLI's first saved record. */
 export async function linuxTransferReady(cwd: string, { cli, id, launchId, linked }: Extract<WslRequest, { op: 'transfer-ready' }>): Promise<boolean> {
