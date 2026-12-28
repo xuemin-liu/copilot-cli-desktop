@@ -351,6 +351,18 @@ export function registerAutomationIpc(): void {
       throw new Error('Invalid automation limits')
     openAutomations().setLimits(id,revision,version,daily,concurrency,confirmed)
   })
+  ipcMain.handle('desktop:inspect-issue-launch',(event,id:unknown)=>{
+    assertTrustedIpcSender(event)
+    if(typeof id!=='string'||!isValidSessionId(id))throw new Error('Invalid issue launch')
+    return openAutomations().inspectIssue(id)
+  })
+  ipcMain.handle('desktop:retry-issue-launch',async(event,id:unknown,confirmation:unknown)=>{
+    assertTrustedIpcSender(event)
+    if(typeof id!=='string'||!isValidSessionId(id)||typeof confirmation!=='string'||!/^[a-f0-9]{64}$/.test(confirmation))
+      throw new Error('Inspect the issue launch before retrying')
+    await openAutomations().retryIssue(id,confirmation)
+    broadcastState()
+  })
   ipcMain.handle('desktop:automation-action',async(event,id:unknown,action:unknown,revision:unknown,version:unknown,confirmed:unknown):Promise<void>=>{
     assertTrustedIpcSender(event)
     if(typeof id!=='string'||!isValidSessionId(id)||!['off','preview','automatic','start','delete'].includes(String(action)))throw new Error('Invalid automation action')

@@ -568,6 +568,41 @@ exec /usr/bin/git "$@"
   await next.call({ ...open, action: 'clear' })
 })
 
+test('the Linux issue inspector reports partial and registered work without changing either checkout', {
+  skip: process.platform !== 'linux', timeout: 45_000,
+}, async t => {
+  const { home, root, git, LinuxClient, profile } = await linuxGit(t)
+  git(home, 'init', '-b', 'main', root)
+  git(root, 'commit', '--allow-empty', '-m', 'base')
+  git(root, 'remote', 'add', 'origin', 'https://github.com/owner/repo.git')
+  const target = { name: 'Linux', guid: '11111111-2222-3333-4444-555555555555', root }
+  const wsl = new WslWorkspaces({
+    profile: () => ({ id: profile, wsl: target }) as WorkspaceProfile, userData: () => home, notify() {},
+    gitHost: { idle: () => true, confirm: async () => false },
+    createClient: (...args) => new LinuxClient(...args),
+  })
+  t.after(() => wsl.dispose())
+  const client = wsl.forProfile(profile)
+  const inspect = (number: number) => client.call({ op: 'issue-checkout', repository: 'owner/repo', number })
+  const absent = { worktree: false, folder: false, branch: false }
+  assert.deepEqual(await inspect(829), absent)
+
+  const area = root + '.worktrees'
+  const orphan = join(area, 'desktop-fix-issue-829-111abc')
+  await mkdir(orphan, { recursive: true })
+  await writeFile(join(orphan, 'pending'), 'untouched')
+  assert.deepEqual(await inspect(829), { ...absent, folder: true })
+
+  const name = 'desktop-fix-issue-829-222abc'
+  git(root, 'worktree', 'add', '-b', name, join(area, name), 'HEAD')
+  const before = git(root, 'worktree', 'list', '--porcelain')
+  assert.deepEqual(await inspect(829), { worktree: true, folder: true, branch: true })
+  assert.deepEqual(await inspect(82), absent)
+  await assert.rejects(client.call({ op: 'issue-checkout', repository: 'owner/other', number: 829 }))
+  assert.equal(git(root, 'worktree', 'list', '--porcelain'), before)
+  assert.equal(await readFile(join(orphan, 'pending'), 'utf8'), 'untouched')
+})
+
 test('the migration worker inspects a physical folder, linked checkouts and destination trust without granting access', {
   skip: process.platform !== 'linux', timeout: 60_000,
 }, async t => {
