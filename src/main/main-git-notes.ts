@@ -214,11 +214,11 @@ export function gitNotesReadiness(
     // Only rely on the WSL reader's more permissive transcript handling with the Linux idle log guard.
     const status = linuxQuestion ? wslPromptRelays.get(session)?.status : null
     const composer = linuxQuestion && (status?.idle === false || session.settledCopilotPrompt !== (pasted ? 'draft' : 'empty'))
-      ? null : status?.idle ? session.wslPasteComposer : session.composer
+      ? null : (status?.idle ? session.wslPasteComposer : null) ?? session.composer
     const activeOwner = isActiveOwner()
     const turnRunning = tab?.cli || tab?.wslDistro ? session.screenActivity === 'working' || session.screenActivity === 'approval-needed'
       : session.activity !== 'idle' && session.activity !== null
-    const dialogOpen = !tab?.cli && (sessionDialogMayBeOpen(tabId) || (linuxQuestion && !!draft?.panelMayBeOpen) ||
+    const dialogOpen = !tab?.cli && (sessionDialogMayBeOpen(tabId) || (linuxQuestion && !!draft?.panelStillPossible) ||
       (question && (session.copilotApprovalOutsidePrompt || session.copilotApprovalVisible)))
     const trustBlocked = input()?.trust?.blocked() !== false
     const transitioning = inputTransitionPending(tabId)
