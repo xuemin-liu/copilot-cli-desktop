@@ -808,7 +808,7 @@ export class WorkflowAutomations {
     try{events=await this.read(rule,check)}catch{return}
     if(!authorized()||(!manual&&this.backingOff(rule.id)))return
     if(!this.ready(rule.projectId,starting)){
-      if(manual&&hold)throw new Error(PROJECT_UNAVAILABLE)
+      if(manual)throw new Error(PROJECT_UNAVAILABLE)
       return
     }
     // A concurrent poll may have closed this preview while we read. No await from here to reservation.

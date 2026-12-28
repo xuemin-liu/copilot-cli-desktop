@@ -1052,6 +1052,20 @@ test('a second native rule cannot take the last slot while the first revalidates
   assert.deepEqual(order,['assigned-issue','default-ci'])
 }))
 
+test('a manual investigation reports a slot lost during revalidation and can start when it returns',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  h.assign();await h.store.tick()
+  const preview=h.store.previews()[0]!
+  h.block(async()=>{h.host.ready=()=>false})
+  await assert.rejects(h.store.startPreview(preview.id),/available project slots/)
+  assert.equal(h.launches(),0)
+  assert.equal(h.store.rules()[0]!.dayLaunches,0)
+  assert.deepEqual(h.store.previews(),[preview])
+  h.host.ready=()=>true
+  await h.store.startPreview(preview.id)
+  assert.equal(h.launches(),1)
+}))
+
 test('a dispatch guards rule edits and rechecks capacity after awaiting fresh evidence',async()=>fixture(async h=>{
   await assignedRule(h)
   const rule=h.store.rules()[0]!

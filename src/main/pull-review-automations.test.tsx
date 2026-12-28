@@ -110,6 +110,26 @@ test('a deleted account or fork is skipped without stopping the rule', async () 
   assert.equal(events[0]!.head, head)
 }))
 
+test('a manual PR review reports a slot lost during revalidation without consuming the preview', async () => fixture(async h => {
+  await h.rule(false)
+  h.open(1)
+  await h.tick()
+  const preview = h.store.previews()[0]!, api = h.host.api
+  h.host.api = async (path, paged) => {
+    const result = await api(path, paged)
+    h.host.ready = () => false
+    return result
+  }
+  await assert.rejects(h.store.startPreview(preview.id), /available project slots/)
+  assert.deepEqual(h.started, [])
+  assert.equal(h.store.rules()[0]!.dayLaunches, 0)
+  assert.deepEqual(h.store.previews(), [preview])
+  h.host.api = api
+  h.host.ready = () => true
+  await h.store.startPreview(preview.id)
+  assert.deepEqual(h.started, [key(1)])
+}))
+
 test('a draft waits until it is ready; a draft from before activation never starts', async () => fixture(async h => {
   const old = h.open(1, { draft: true })
   await h.rule()
