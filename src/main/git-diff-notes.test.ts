@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/p
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { parseSessionCommand } from './wsl-session-command.js'
 import { classifyPrivateKeyLines } from './git-diff-lines.js'
 import { inspectNotesDiff } from './git-notes-inspection.js'
 import { emptyResult } from './git-process.js'
@@ -1410,4 +1411,160 @@ test('reattachment refuses a hidden target or changed tab and retains cached his
   await rename(file + '.bak', file)
   await attach()
   assert.equal((await fx.read()).notes[0]?.quote, '+target')
+})
+
+test('Regenerate updates exactly one explanation, preserving Q&A and bounded history across reload', async t => {
+  const fx = await notebook(t)
+  const text = additions('first', 'other')
+  fx.setDiff(text)
+  const first = (await fx.add(1)).added[0]!
+  const second = (await fx.add(2)).added[0]!
+  const issue = (note: GitDiffNote) => fx.service.prepareRefresh(10, fx.report, session[0], session[2],
+    { mode: 'regenerate', ...noteRef(note), diffHash: displayedHash(text) })
+  const stale = await issue(first)
+  const questionId = await fx.ask(first.id)
+  await assert.rejects(fx.list(stale.scope.contextId), /note changed/)
+  await assert.rejects(issue((await fx.read()).notes[0]!), /pending question/)
+  await fx.cli({ action: 'reply', noteId: first.id, questionId, text: 'The answer' })
+  const original = (await fx.read()).notes[0]!
+  const refresh = await issue(original)
+  assert.equal(refresh.scope.mode, 'regenerate')
+  const id = refresh.scope.contextId
+  assert.match((await fx.list(id)).diff, /new:1 \+first/)
+  await assert.rejects(fx.add(2, 2, id), /exactly the selected range/)
+  await assert.rejects(fx.cli({ action: 'delete', contextId: id, noteId: first.id }), /contextId/)
+  const replace = () => fx.add(1, 1, id, 'New explanation')
+  const file = gitDiffNotesStorePath(fx.dir, PROFILE)
+  await rename(file, file + '.bak')
+  await mkdir(file)
+  await assert.rejects(replace())
+  assert.deepEqual((await fx.read()).notes[0], original, 'failed save leaves the previous explanation and request intact')
+  await rm(file, { recursive: true })
+  await rename(file + '.bak', file)
+  const attempts = await Promise.allSettled([replace(), replace()])
+  assert.deepEqual(attempts.map(a => a.status), ['fulfilled', 'rejected'])
+  await assert.rejects(replace(), /refresh again/)
+  const reloaded = await new GitDiffNotesService(fx.deps).getFileNotes(PROFILE, 10, 'repo-1', appPath, false)
+  assert.equal(reloaded.notes.length, 2)
+  assert.equal(reloaded.notes[1]?.id, second.id)
+  const note = reloaded.notes[0]!
+  assert.equal(note.id, first.id)
+  assert.equal(note.body, 'New explanation')
+  assert.equal(note.previous?.[0]?.body, first.body)
+  assert.deepEqual(note.thread, original.thread)
+  assert.equal((await fx.current()).notes[0]?.previous, undefined, 'history stays out of the helper')
+  for (let i = 1; i < 5; i++) {
+    const next = await issue((await fx.read()).notes[0]!)
+    await fx.add(1, 1, next.scope.contextId, 'Revision ' + i)
+  }
+  const full = (await fx.read()).notes[0]!
+  await assert.rejects(issue(full), /five previous explanations/)
+  assert.equal(full.previous?.length, 5)
+  assert.equal(full.previous?.[0]?.body, first.body)
+})
+
+test('a scoped WSL list/add refresh protects existing and edited explanations and supports batches across reload', async t => {
+  const fx = await notebook(t)
+  await fx.add(11)
+  const changed = SAMPLE_HUNK.replace('compute()', 'other()')
+  fx.setDiff(changed)
+  const refresh = await fx.service.prepareRefresh(10, fx.report, session[0], session[2], { mode: 'uncovered', diffHash: displayedHash(changed) })
+  const contextId = refresh.scope.contextId
+  const request = (action: string, extra = {}) => {
+    const command = parseSessionCommand({ tool: { kind: 'git-notes', request: { action, contextId, ...extra } } })
+    assert.equal(command.kind, 'git-notes')
+    return fx.cli(command.request)
+  }
+  assert.match(JSON.stringify(await request('list')), /new:12/)
+  await assert.rejects(fx.service.handleCliRequest('other-session', PROFILE, session[2], { action: 'list', contextId }), /refresh again/)
+  const batch = (lines: number[]) => request('add', {
+    notes: lines.map(startLine => ({ side: 'new', startLine, body: 'A fresh explanation' })),
+  }) as Promise<{ added: GitDiffNote[]; skipped: { reason: string }[] }>
+  const first = await batch([10, 11, 12])
+  assert.deepEqual(first.skipped.map(s => s.reason), ['not-an-uncovered-addition', 'changed-note-reattach-first'])
+  assert.deepEqual(first.added.map(n => n.startLine), [12])
+  fx.service.reportDiffContext(10, null, fx.report)
+  await assert.rejects(batch([12]), /reloading/)
+  fx.select()
+  assert.equal((await batch([12])).skipped[0]?.reason, 'already-noted')
+  fx.select(false, true)
+  await assert.rejects(request('list'), /refresh again/)
+  fx.select()
+  await assert.rejects(batch([11]), /refresh again/)
+  assert.equal((await fx.add(11)).skipped[0]?.reason, 'changed-note-reattach-first', 'ordinary add cannot replace the edited note')
+  assert.equal((await fx.read()).notes.length, 2)
+})
+
+test('uncovered refresh skips shifted legacy quote prefixes and ambiguous matches on an absent side', async t => {
+  const fx = await notebook(t)
+  const long = 'x'.repeat(650)
+  fx.setDiff(additions(long, 'dupe'))
+  await fx.add(1)
+  await fx.add(2)
+  const file = gitDiffNotesStorePath(fx.dir, PROFILE)
+  const store = JSON.parse(await readFile(file, 'utf8')) as { buckets: Record<string, { notes: GitDiffNote[] }> }
+  for (const bucket of Object.values(store.buckets)) for (const note of bucket.notes) delete note.anchor
+  await writeFile(file, JSON.stringify(store))
+  fx.service.invalidateWorkspace(PROFILE)
+  fx.select()
+  const text = additions('first', 'second', 'third', long, 'dupe', 'dupe')
+  fx.setDiff(text)
+  const begin = () => fx.service.prepareRefresh(10, fx.report, session[0], session[2], { mode: 'uncovered', diffHash: displayedHash(text) })
+  const verify = async () => {
+    const { scope } = await begin()
+    for (const line of [4, 5, 6]) {
+      const result = await fx.add(line, line, scope.contextId)
+      assert.equal(result.skipped[0]?.reason, 'possible-match-reattach-first')
+    }
+  }
+  await verify()
+  fx.setWorkingExists(false)
+  fx.setStagedDiff(text)
+  fx.select(true)
+  await verify()
+  assert.equal((await fx.read()).notes.length, 2)
+})
+
+test('refresh binds evidence, caller, view and lifetime before issuing or applying a request', async t => {
+  const fx = await notebook(t)
+  const begin = (diffHash = displayedHash(SAMPLE_HUNK)) =>
+    fx.service.prepareRefresh(10, fx.report, session[0], session[2], { mode: 'uncovered', diffHash })
+  await assert.rejects(begin('0'.repeat(64)), /changed or could not be verified/)
+  const first = await begin()
+  first.revoke()
+  await assert.rejects(fx.list(first.scope.contextId), /refresh again/)
+  const second = await begin()
+  fx.setDiff(SAMPLE_HUNK, sampleWhole(SAMPLE_HUNK).replace(' earlier', ' -----BEGIN PRIVATE KEY-----'))
+  await assert.rejects(fx.list(second.scope.contextId), /refresh again/)
+  fx.setDiff(SAMPLE_HUNK)
+  await assert.rejects(fx.add(11, 11, second.scope.contextId), /refresh again/)
+  const third = await begin()
+  fx.service.invalidateWorkspace(PROFILE)
+  fx.select()
+  await assert.rejects(fx.list(third.scope.contextId), /refresh again/)
+  const fourth = await begin()
+  fx.service.releaseSender(10)
+  fx.select()
+  await assert.rejects(fx.list(fourth.scope.contextId), /refresh again/)
+  const last = await begin()
+  const later = Date.now() + 60 * 60_000
+  t.mock.method(Date, 'now', () => later)
+  await assert.rejects(fx.list(last.scope.contextId), /refresh again/)
+  assert.equal((await fx.read()).notes.length, 0)
+})
+
+test('unreadable opposite evidence cannot cause a duplicate refresh or an automatic migration', async t => {
+  const fx = await notebook(t)
+  await fx.add(11)
+  const text = additions('const nextVal = compute()')
+  fx.setStagedDiff(text)
+  fx.select(true)
+  const original = fx.deps.readRepoDiff
+  fx.deps.readRepoDiff = async (...args) => {
+    if (!args[4]) throw new Error('Opposite side unavailable')
+    return original(...args)
+  }
+  assert.deepEqual((await fx.read()).notes, [])
+  await assert.rejects(fx.service.prepareRefresh(10, fx.report, session[0], session[2],
+    { mode: 'uncovered', diffHash: displayedHash(text) }), /could not be verified/)
 })

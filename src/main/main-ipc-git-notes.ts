@@ -14,6 +14,7 @@ import type {
   GitLineAskOutcome,
   GitNoteAskOutcome,
   GitNoteAskRequest,
+  GitNoteClearSelection,
   GitNotesRequestOutcome,
 } from './git-diff-notes.js'
 import {
@@ -90,7 +91,7 @@ export function registerGitNoteIpc(): void {
   })
 
 
-  ipcMain.handle('desktop:git-notes-request', async (event, report: unknown, tabId: unknown): Promise<GitNotesRequestOutcome> => {
+  ipcMain.handle('desktop:git-notes-request', async (event, report: unknown, tabId: unknown, refresh?: unknown): Promise<GitNotesRequestOutcome> => {
     const asked = validGitDiffContext(event, report)
     if (!isSessionTabId(tabId)) throw new Error('Invalid notes request')
     const refused = (message: string): GitNotesRequestOutcome => ({ result: 'refused', message })
@@ -112,18 +113,32 @@ export function registerGitNoteIpc(): void {
     if (!repo) return refused('This repository is no longer available. Rescan repositories and try again.')
     const diff = () => gitDiffNotes().openDiffMatches(tabId, ownerId, senderId, asked)
     if (diff() !== 'same') return refused('This session would read another open diff. Close its other Git tab, or select this file there, and try again.')
-    const prompt = composeAddDiffNotesPrompt({ repoName: repo.name, folder: repo.folder, path: asked.path, staged: asked.staged, wsl: Boolean(tab.wslDistro) })
-    if (detached) return { result: 'paste', reason: 'detached', prompt }
     gitNotesRequests.add(tabId)
+    let revoke: (() => void) | undefined
     try {
+      const prepared = refresh === undefined ? undefined : await gitDiffNotes().prepareRefresh(senderId, asked, tabId, ownerId, refresh)
+      revoke = prepared?.revoke
+      if (prepared && (managedTabs.get(tabId)?.session !== session || !projectTools().hasGitNotesBridge(tabId) ||
+        projectTools().gitNotesOwner(tabId, asked.profileId) !== ownerId || gitNotesRepo(asked.profileId, senderId, asked.repoId)?.folder !== repo.folder ||
+        diff() !== 'same')) return refused('The session or open file changed. Check the file and refresh again.')
+      const prompt = composeAddDiffNotesPrompt({ repoName: repo.name, folder: repo.folder, path: asked.path,
+        staged: asked.staged, wsl: Boolean(tab.wslDistro), refresh: prepared?.scope })
+      if (detached) {
+        revoke = undefined
+        return { result: 'paste', reason: 'detached', prompt }
+      }
       const read = gitNotesReadiness(tabId, session, () => ownsActiveSession(event, tabId, asked.profileId))
       const outcome = await submitGitNotesRequest(tabId, session, prompt, read, diff)
+      if (outcome.result !== 'changed') revoke = undefined
       if (outcome.result === 'paste') return { ...outcome, prompt }
       if (!outcome.typed) return { result: outcome.result }
       // Kept here, because the Git panel and any window can move or close before this answer arrives.
       keepUnsentInput(tabId, outcome.typed)
       return { result: outcome.result, typed: true }
-    } finally { gitNotesRequests.delete(tabId) }
+    } finally {
+      revoke?.()
+      gitNotesRequests.delete(tabId)
+    }
   })
 
   ipcMain.handle('desktop:git-line-ask', async (event, report: unknown, tabId: unknown, anchor: unknown, question: unknown): Promise<GitLineAskOutcome> => {
@@ -196,10 +211,13 @@ export function registerGitNoteIpc(): void {
     return gitDiffNotes().deleteNoteFromUi(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged, noteId)
   })
 
-  ipcMain.handle('desktop:git-notes-clear', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown) => {
+  ipcMain.handle('desktop:git-notes-reattach', (event, report: unknown, request: unknown) =>
+    gitDiffNotes().reattachFromUi(event.sender.id, validGitDiffContext(event, report), request))
+
+  ipcMain.handle('desktop:git-notes-clear', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, selection?: GitNoteClearSelection) => {
     const pid = assertGitNotesSender(event, profileId)
     if (typeof staged !== 'boolean') throw new Error('Invalid note request')
-    return gitDiffNotes().clearFileNotesFromUi(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged)
+    return gitDiffNotes().clearFileNotesFromUi(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged, selection)
   })
 
   ipcMain.handle('desktop:git-notes-delete-question', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, noteId: unknown, questionId: unknown) => {
