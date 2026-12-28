@@ -85,7 +85,9 @@ if (!process.versions.electron) {
   const env = { ...process.env, GIT_PANEL_CHECK_DIR: directory, GIT_PANEL_CHECK_ARTIFACTS: artifacts }
   delete env.ELECTRON_RUN_AS_NODE
   const flags = process.argv.slice(2).filter(flag => ['--change-navigation', '--worktree-storage', '--cursor-context', '--active-session', '--subscription-recovery', '--wsl-resubscribe', '--refresh-notes'].includes(flag))
-  const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...flags], { env, stdio: 'inherit', windowsHide: true })
+  // The layout checks of the notes compare pixels, which a scaled display would make fractional.
+  const scale = refreshNotes ? ['--force-device-scale-factor=1'] : []
+  const child = spawn((await import('electron')).default, [...scale, fileURLToPath(import.meta.url), ...flags], { env, stdio: 'inherit', windowsHide: true })
   const timer = setTimeout(() => child.kill(), subscriptionOnly ? 120_000 : 360_000)
   try {
     const code = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', accept) })
