@@ -3,7 +3,7 @@ import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { JSX, KeyboardEvent, ReactNode, RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import type { NumberedDiffLine } from '../../main/git-diff-lines.js'
-import { changeAtScroll, changeMarkers, contextHeight, diffChanges, markerTarget } from '../diff-navigation.js'
+import { changeAtScroll, changeMarkers, contextHeight, diffChanges, markerTarget, selectedChange } from '../diff-navigation.js'
 import type { ChangeBounds, ChangeMarker, ChangePosition, DiffChange } from '../diff-navigation.js'
 
 export interface ChangeNavigation {
@@ -103,9 +103,8 @@ function GitDiffNavigation({ root, content, changes, toolbar, ready, truncated }
         }))
         setLayout({ changes, markers: changeMarkers(bounds, pre) })
       }
-      const index = changeAtScroll(bounds, pre, position.current, resized)
-      position.current = { index, scrollTop: pre.scrollTop }
-      setCurrent(index)
+      position.current = changeAtScroll(bounds, pre, position.current, resized)
+      setCurrent(position.current.index)
     }
     const scroll = (): void => sync(false)
     const observer = new ResizeObserver(() => sync(true))
@@ -127,31 +126,30 @@ function GitDiffNavigation({ root, content, changes, toolbar, ready, truncated }
     }
   }, [changes, root, content])
 
-  const jump = (index: number): void => {
+  const count = changes.length
+  const jump = (destination: number | 'previous' | 'next'): void => {
+    const index = typeof destination === 'number' ? destination : position.current?.[destination] ?? (destination === 'next' ? 0 : count - 1)
     const pre = root.current
     const target = changes[index]
     if (!ready || !target || !pre?.clientHeight) return
     const top = pre.getBoundingClientRect().top
     const offset = codeLine(content, target.start).getBoundingClientRect().top - top
     pre.scrollTop += offset - contextHeight(pre.clientHeight)
-    position.current = { index, scrollTop: pre.scrollTop }
+    position.current = selectedChange(count, index, pre.scrollTop)
     setCurrent(index)
     clearHighlight.current?.()
     clearHighlight.current = highlight(content, target, top + pre.clientHeight)
   }
-  const count = changes.length
   const summary = `${count} ${count === 1 ? 'change' : 'changes'}${truncated ? ' shown' : ''}`
-  const next = (current + 1) % count
-  const previous = current <= 0 ? count - 1 : current - 1
   const overviewKey = (event: KeyboardEvent<HTMLDivElement>): void => {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
-    let target: number
+    let target: number | 'previous' | 'next'
     switch (event.key) {
-      case 'ArrowUp': target = previous; break
-      case 'ArrowDown': target = next; break
+      case 'ArrowUp': target = 'previous'; break
+      case 'ArrowDown': target = 'next'; break
       case 'Home': target = 0; break
       case 'End': target = count - 1; break
-      case 'Enter': case ' ': target = Math.max(0, current); break
+      case 'Enter': case ' ': target = current < 0 ? 'next' : current; break
       default: return
     }
     event.preventDefault()
@@ -163,13 +161,13 @@ function GitDiffNavigation({ root, content, changes, toolbar, ready, truncated }
   return (
     <>
       {createPortal(<>
-        <button type="button" aria-label="Previous change" title="Previous change" aria-disabled={!ready} onClick={() => jump(previous)}>
+        <button type="button" aria-label="Previous change" title="Previous change" aria-disabled={!ready} onClick={() => jump('previous')}>
           <ChevronUp size={15} aria-hidden="true" />
         </button>
         <span className="git-change-count" role="status" aria-atomic="true" data-total={summary}>
           <span>{current < 0 ? summary : `${current + 1} of ${count}${truncated ? ' shown' : ''}`}</span>
         </span>
-        <button type="button" aria-label="Next change" title="Next change" aria-disabled={!ready} onClick={() => jump(next)}>
+        <button type="button" aria-label="Next change" title="Next change" aria-disabled={!ready} onClick={() => jump('next')}>
           <ChevronDown size={15} aria-hidden="true" />
         </button>
       </>, toolbar)}

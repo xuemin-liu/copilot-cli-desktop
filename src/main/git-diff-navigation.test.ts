@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { MAX_RENDERED_LINES, numberDiffLines } from './git-diff-lines.js'
-import { changeAtScroll, changeMarkers, diffChanges, markerTarget } from '../renderer/diff-navigation.js'
+import { changeAtScroll, changeMarkers, diffChanges, markerTarget, selectedChange } from '../renderer/diff-navigation.js'
 
 const changes = (lines: string[]) => diffChanges(numberDiffLines(lines.slice(0, MAX_RENDERED_LINES)))
 
@@ -55,25 +55,45 @@ const bounds = [
 const view = { clientHeight: 200, scrollHeight: 1000, scrollTop: 0 }
 
 test('the first jump is explicit, and clamped or repeated jumps do not swallow the next real scroll', () => {
-  assert.equal(changeAtScroll(bounds, view, null, true), -1)
-  assert.equal(changeAtScroll(bounds, view, { index: -1, scrollTop: 0 }, true), -1)
-  const firstPair = { index: 1, scrollTop: 0 }
-  const lastPair = { index: 3, scrollTop: 800 }
-  assert.equal(changeAtScroll(bounds, view, firstPair, false), 1)
-  assert.equal(changeAtScroll(bounds, { ...view, scrollTop: 800 }, lastPair, false), 3)
-  assert.equal(changeAtScroll(bounds, { ...view, scrollTop: 800 }, firstPair, false), 4)
-  assert.equal(changeAtScroll(bounds, view, lastPair, false), 0)
-  assert.equal(changeAtScroll(bounds, { ...view, scrollTop: 122 }, firstPair, false), 1)
-  assert.equal(changeAtScroll(bounds, { ...view, scrollTop: 235 }, firstPair, false), 2)
-  assert.equal(changeAtScroll(bounds, { ...view, scrollTop: 570 }, lastPair, false), 2)
+  const initial = changeAtScroll(bounds, view, null, true)
+  assert.deepEqual(initial, { index: -1, scrollTop: 0, previous: 4, next: 0 })
+  assert.deepEqual(changeAtScroll(bounds, view, initial, true), initial)
+  const firstPair = selectedChange(bounds.length, 1, 0)
+  const lastPair = selectedChange(bounds.length, 3, 800)
+  assert.deepEqual(changeAtScroll(bounds, view, firstPair, false), { index: 1, scrollTop: 0, previous: 0, next: 2 })
+  assert.deepEqual(changeAtScroll(bounds, { ...view, scrollTop: 800 }, lastPair, false), { index: 3, scrollTop: 800, previous: 2, next: 4 })
+  assert.equal(changeAtScroll(bounds, { ...view, scrollTop: 800 }, firstPair, false).index, 4)
+  assert.equal(changeAtScroll(bounds, view, lastPair, false).index, 0)
+  assert.equal(changeAtScroll(bounds, { ...view, scrollTop: 235 }, firstPair, false).index, 2)
+  assert.equal(changeAtScroll(bounds, { ...view, scrollTop: 570 }, lastPair, false).index, 2)
+})
+
+test('scrolling into unchanged lines preserves the adjacent destination in both directions', () => {
+  assert.deepEqual(changeAtScroll([], view, null, true), { index: -1, scrollTop: 0, previous: -1, next: -1 })
+  const edits = [500, 1500, 2500].map(top => ({ top, bottom: top + 20 }))
+  const viewport = { ...view, scrollHeight: 3000 }
+  let position = selectedChange(edits.length, 1, 1450)
+  for (const [scrollTop, previous, next] of [
+    [100, 2, 0], [300, 2, 0], [520, 0, 1], [600, 0, 1], [1300, 0, 1], [1600, 1, 2], [2800, 2, 0], [0, 2, 0],
+  ] as const) {
+    const scrolled = { ...viewport, scrollTop }
+    position = changeAtScroll(edits, scrolled, position, false)
+    assert.deepEqual(position, { index: -1, scrollTop, previous, next })
+    assert.deepEqual(changeAtScroll(edits, scrolled, position, true), position)
+  }
+  // A change with even one pixel in view is visible. The nearer, off-screen change must not take its place.
+  const partial = [{ top: 80, bottom: 99 }, { top: 299, bottom: 320 }]
+  assert.equal(changeAtScroll(partial, { ...view, scrollTop: 100 }, position, false).index, 1)
+  assert.equal(changeAtScroll(edits, { ...viewport, scrollTop: 519 }, position, false).index, 0)
 })
 
 test('an anchored resize keeps the requested visible change, but recalculates when it leaves the viewport', () => {
   const anchored = { ...view, scrollTop: 100, scrollHeight: 1100 }
   const shifted = bounds.map(({ top, bottom }) => ({ top: top + 100, bottom: bottom + 100 }))
-  assert.equal(changeAtScroll(shifted, anchored, { index: 0, scrollTop: 0 }, true), 0)
-  assert.equal(changeAtScroll(shifted, anchored, { index: 0, scrollTop: 0 }, false), 1)
-  assert.equal(changeAtScroll(shifted, anchored, { index: 4, scrollTop: 800 }, true), 1)
+  const first = selectedChange(bounds.length, 0, 0)
+  assert.equal(changeAtScroll(shifted, anchored, first, true).index, 0)
+  assert.equal(changeAtScroll(shifted, anchored, first, false).index, 1)
+  assert.equal(changeAtScroll(shifted, anchored, selectedChange(bounds.length, 4, 800), true).index, 1)
 })
 
 test('proportional markers stay inside the track and every dense change is reachable by pointer', () => {

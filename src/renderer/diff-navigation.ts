@@ -51,32 +51,49 @@ export function diffChanges(rows: readonly NumberedDiffLine[]): DiffChange[] {
 
 export interface ChangeBounds { top: number; bottom: number }
 export interface DiffViewport { scrollTop: number; scrollHeight: number; clientHeight: number }
-export interface ChangePosition { index: number; scrollTop: number }
+export interface ChangePosition { index: number; scrollTop: number; previous: number; next: number }
 
 export const contextHeight = (height: number): number => Math.min(54, height / 4)
 
+export function selectedChange(count: number, index: number, scrollTop: number): ChangePosition {
+  return { index, scrollTop, previous: index === 0 ? count - 1 : index - 1, next: (index + 1) % count }
+}
+
 /** Several destinations can share one clamped scrollTop. A jump may generate a delayed scroll event or none at all. */
-export function changeAtScroll(bounds: readonly ChangeBounds[], view: DiffViewport, previous: ChangePosition | null, resized: boolean): number {
+export function changeAtScroll(bounds: readonly ChangeBounds[], view: DiffViewport, previous: ChangePosition | null, resized: boolean): ChangePosition {
   const { scrollTop, scrollHeight, clientHeight } = view
-  if (!bounds.length || (!previous && !scrollTop)) return -1
-  if (previous && !resized && previous.scrollTop === scrollTop) return previous.index
-  if (previous && resized) {
-    const selected = bounds[previous.index]
-    if (selected && selected.top < scrollTop + clientHeight && selected.bottom > scrollTop) return previous.index
-    if (!selected && !scrollTop) return -1
+  const count = bounds.length
+  if (!count) return { index: -1, scrollTop, previous: -1, next: -1 }
+  // With no visible edit, step from the gap so neither neighbor is skipped.
+  const gap = (below: number): ChangePosition => ({
+    index: -1, scrollTop, previous: below === 0 ? count - 1 : below - 1, next: below === count ? 0 : below,
+  })
+  const visible = (index: number): boolean => {
+    const block = bounds[index]
+    return !!block && block.top < scrollTop + clientHeight && block.bottom > scrollTop
   }
-  if (!scrollTop) return 0
-  if (scrollTop + clientHeight >= scrollHeight - 1) return bounds.length - 1
+  if (!previous && !scrollTop) return gap(0)
+  if (previous && !resized && previous.scrollTop === scrollTop) return previous
+  if (previous && resized) {
+    if (visible(previous.index)) return selectedChange(count, previous.index, scrollTop)
+    if (previous.index < 0 && !scrollTop) return gap(0)
+  }
+  if (!scrollTop && visible(0)) return selectedChange(count, 0, scrollTop)
+  if (scrollTop + clientHeight >= scrollHeight - 1 && visible(count - 1)) return selectedChange(count, count - 1, scrollTop)
   const anchor = scrollTop + contextHeight(clientHeight)
-  // Find the first block that spans or follows the reading position, then compare the preceding gap.
+  // Find the first block that spans or follows the reading position. Compare only visible candidates.
   let low = 0
-  let high = bounds.length
+  let high = count
   while (low < high) {
     const mid = (low + high) >>> 1
     if (bounds[mid]!.bottom < anchor) low = mid + 1
     else high = mid
   }
-  return low > 0 && (low === bounds.length || anchor - bounds[low - 1]!.bottom < bounds[low]!.top - anchor) ? low - 1 : low
+  const before = visible(low - 1)
+  const after = visible(low)
+  if (!before && !after) return gap(low)
+  const nearerBefore = before && (!after || anchor - bounds[low - 1]!.bottom < bounds[low]!.top - anchor)
+  return selectedChange(count, nearerBefore ? low - 1 : low, scrollTop)
 }
 
 export interface ChangeMarker extends ChangeBounds { first: number; last: number }

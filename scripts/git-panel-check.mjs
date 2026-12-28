@@ -142,9 +142,15 @@ if (!process.versions.electron) {
       const lines = Array.from({ length: 900 }, (_, index) => `line ${index + 1}\n`)
       lines[24] = 'wide '.repeat(100) + '\n'
       await writeFile(join(alpha, 'navigation.txt'), lines.join(''))
+      await writeFile(join(alpha, 'gaps.txt'), lines.join(''))
       await writeFile(join(alpha, 'limited.txt'), 'same\n'.repeat(4010))
-      git(alpha, 'add', 'navigation.txt', 'limited.txt')
-      git(alpha, 'commit', '-qm', 'navigation baseline', '--', 'navigation.txt', 'limited.txt')
+      git(alpha, 'add', 'navigation.txt', 'gaps.txt', 'limited.txt')
+      git(alpha, 'commit', '-qm', 'navigation baseline', '--', 'navigation.txt', 'gaps.txt', 'limited.txt')
+      const gaps = lines.slice()
+      gaps[299] = 'gap A\n'
+      gaps[599] = 'gap B\n'
+      gaps[799] = 'gap C\n'
+      await writeFile(join(alpha, 'gaps.txt'), gaps.join(''))
       lines[0] = 'first edit\n'
       lines[1] += 'nearby addition\n'
       lines[449] = lines[450] = ''
@@ -2240,6 +2246,35 @@ ${point.missing}`)
       await click(previous)
       await at(5, '-line 900', 5)
 
+      // Neither button nor the keyboard should step past an unseen edit when scrolling in unchanged code.
+      await clickByText('.git-entry', 'gaps.txt')
+      await until(`${ready} && ${count} === '3 changes'`, 'file with leading and trailing context')
+      const gap = async offset => {
+        await ui(`${pre}.scrollTop = ${offset}`)
+        await frames()
+        await until(`${count} === '3 changes' && !document.querySelector('.git-change-marker[aria-current]')`, 'no active edit in this gap')
+      }
+      const height = await ui(`${pre}.scrollHeight`)
+      await gap(100)
+      await click(next)
+      await at(1, '+gap A', 3)
+      await gap(height * .55)
+      await click(next)
+      await at(2, '+gap B', 3)
+      await gap(height * .4)
+      await click(previous)
+      await at(1, '+gap A', 3)
+      await gap(height)
+      await click(previous)
+      await at(3, '+gap C', 3)
+      await ui('document.querySelector(".git-change-overview").focus({preventScroll:true})')
+      await gap(height * .75)
+      pressDiffKey([], 'Up')
+      await at(2, '+gap B', 3)
+      await gap(height * .8)
+      pressDiffKey([], 'Down')
+      await at(3, '+gap C', 3)
+
       await clickByText('.git-entry', 'limited.txt')
       await until('document.querySelector(".git-diff-notice")?.innerText.includes("Showing the first")', 'all edits past row cap')
       assert.equal(await ui('!!document.querySelector(".git-change-marker, .git-change-count")'), false)
@@ -2250,9 +2285,10 @@ ${point.missing}`)
       await clickByText('.git-entry', 'limited.txt')
       await until(`${ready} && ${count} === '1 change shown'`, 'only the reachable change counts')
       await ui(`${pre}.scrollTop = 5000`)
-      await until(`${count} === '1 of 1 shown'`, 'manual scroll on one change')
+      await frames()
+      assert.equal(await ui(`${count} === '1 change shown' && !window.navVisible("+first")`), true)
       await click(next)
-      await until('window.navVisible("+first")', 'single change can be revisited')
+      await until(`${count} === '1 of 1 shown' && window.navVisible("+first")`, 'single change can be revisited')
       await writeFile(join(alpha, 'limited.txt'), 'same\n'.repeat(4010) + 'past the limit\n')
       await ui('window.dispatchEvent(new Event("focus"))')
       await until(`!!${pre} && !window.navLine("+first")`, 'focus refresh loads the version with all edits past the cap')
