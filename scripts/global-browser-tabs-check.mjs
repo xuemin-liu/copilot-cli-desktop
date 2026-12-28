@@ -360,6 +360,25 @@ if (!process.versions.electron) {
     const s2Snap = await httpReq(ep2, '/read/snapshot')
     assert.equal(s2Snap.status, 200)
     assert.equal(s2Snap.json.pageId, g1.pageId)
+    const marked = () => {
+      const { global, projects } = tools.state()
+      return [...global.tabs, ...projects.flatMap(project => project.tabs)]
+        .filter(tab => tab.browserTest).map(tab => [tab.pageId, tab.browserTest.sessionId])
+    }
+    assert.deepEqual(marked(), [], 'a read-only snapshot leaves all tabs idle')
+    const globalWait = { description: 'Global page', expected: 'Waiting for the viewer',
+      steps: [{ action: 'waitFor', selector: '#pending', condition: 'visible' }, { action: 'assert', selector: '#btn', condition: 'visible' }] }
+    tools.bounds(g1.resource, { x: 0, y: 0, width: 800, height: 600 })
+    const manifestWrite = tools.writing
+    const pendingGlobal = httpReq(ep2, '/test', 'POST', globalWait)
+    await until(() => tools.resource(g1.resource).browser.snapshot.testing.currentAction?.action === 'waitFor', 'global test waiting')
+    assert.deepEqual(marked(), [[g1.pageId, 's2']])
+    assert.equal(tools.writing, manifestWrite, 'test activity does not schedule a manifest write')
+    currentProject = 'p1'; currentSession = 's1'; tools.showProject('p1')
+    assert.deepEqual(marked(), [], 'global access was revoked')
+    currentProject = 'p2'; currentSession = 's2'; tools.showProject('p2')
+    assert.deepEqual(marked(), [], 'returning cannot restore the revoked global run')
+    assert.equal((await pendingGlobal).json.status, 'cancelled')
     // test-targets with a numeric frameId (must NOT be treated as a pageId!).
     const s2Frames = await httpReq(ep2, '/read/frames')
     assert.equal(s2Frames.status, 200)
@@ -398,6 +417,13 @@ if (!process.versions.electron) {
     const wslStatus = await wslRelay.request({ tool: { kind: 'browser', command: 'status', args: [] } }, new AbortController().signal)
     assert.equal(wslStatus.ok, true)
     assert.equal(JSON.parse(wslStatus.message).activePageId, g1.pageId)
+    const transport = new AbortController()
+    const wslRun = wslRelay.request({ tool: { kind: 'browser', command: 'test', args: [], plan: globalWait } }, transport.signal)
+    await until(() => marked().length, 'WSL test activity')
+    assert.deepEqual(marked(), [[g1.pageId, 'swsl']])
+    transport.abort()
+    assert.deepEqual(marked(), [], 'transport loss clears the badge before WSL cleanup')
+    await wslRun
     const wslNumericFrame = await wslRelay.request({ tool: { kind: 'browser', command: 'test-targets', args: ['999999'] } }, new AbortController().signal)
     assert.equal(wslNumericFrame.ok, false)
     assert.match(wslNumericFrame.message, /Test frame is unavailable/)
@@ -426,9 +452,10 @@ if (!process.versions.electron) {
     tools.bounds(p1Tab.resource, { x: 0, y: 0, width: 800, height: 600 })
     const testPlan = { description: 'private survives switch', expected: 'ready appears', steps: [{ action: 'waitFor', selector: '#ready', condition: 'visible', timeoutMs: 8000 }, { action: 'assert', selector: '#ready', condition: 'visible' }] }
     const privateTestPromise = httpReq(ep1, '/test', 'POST', testPlan)
-    await delay(150)
+    await until(() => marked().length, 'private activity')
     currentProject = 'p2'; currentSession = 's2'
     tools.showProject('p2')
+    assert.deepEqual(marked(), [[p1Tab.pageId, 's1']], 'only the private background page keeps its owner')
     assert.equal(s1Bridge.revision, revBeforeSwitch, 'leaving active workspace does NOT bump private revision')
     assert.ok(s1Bridge.globalRevision > globalRevBeforeSwitch, 'leaving active workspace bumps globalRevision')
     assert.equal(s1Bridge.pageId, p1Tab.pageId, 'private cursor preserved')
@@ -437,6 +464,7 @@ if (!process.versions.electron) {
     // Now make #ready visible in s1's private page while p2 is still in front: private test must pass!
     await wc(p1Tab.pageId).executeJavaScript(`(() => { const d = document.createElement('div'); d.id = 'ready'; d.textContent = 'ok'; document.body.appendChild(d) })()`)
     const privateTestRes = await privateTestPromise
+    assert.deepEqual(marked(), [], 'a completed report is not live activity')
     assert.equal(privateTestRes.status, 200, `private test should survive workspace switch: ${privateTestRes.text}`)
     assert.equal(privateTestRes.json.status, 'passed', `private test expected passed, got: ${privateTestRes.text}`)
     currentProject = 'p1'; currentSession = 's1'
@@ -574,7 +602,8 @@ if (!process.versions.electron) {
       ],
     }
     const busySelPromise = httpReq(ep1, '/test', 'POST', busySelPlan)
-    await delay(150)
+    await until(() => marked().length, 'activity on the page selected by the helper')
+    assert.deepEqual(marked(), [[p1Tab.pageId, 's1']], 'the other visible Browser tab stays idle')
     const sameGroupSel = await httpReq(ep1, `/read/select?arg=${concOtherTab.pageId}`, 'POST')
     assert.equal(sameGroupSel.status, 400, `same-group select during /test should fail 400: ${sameGroupSel.text}`)
     assert.match(sameGroupSel.json.message, /Another browser inspection/)

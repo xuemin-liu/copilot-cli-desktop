@@ -104,7 +104,8 @@ export default function TabBar({ host }) {
             onDragEnd={() => { setDragIdx(null); setDragOverIdx(null) }}
           >
             {tab.color && <span className="tab-color-dot" style={{ background: tab.color }} />}
-            <button type="button" role="tab" data-tab-id={tab.id} aria-selected={tab.id === activeTabId} aria-controls={`tool-content-${tab.id}`} tabIndex={tab.id === activeTabId ? 0 : -1} title={tab.label} onClick={() => setActiveTab(tab.id)}>
+            <button type="button" role="tab" data-tab-id={tab.id} aria-selected={tab.id === activeTabId} aria-controls={`tool-content-${tab.id}`} tabIndex={tab.id === activeTabId ? 0 : -1} title={tab.badge?.title ?? tab.label} aria-label={tab.badge?.title} onClick={() => setActiveTab(tab.id)}>
+              {tab.badge?.icon}
               <span className="tab-label">{tab.label}</span>
             </button>
             <button className="tab-close tool-tab-close" aria-label={`Close ${tab.label} tab`} onClick={(e) => handleClose(e, tab.id)} title="Close tab">

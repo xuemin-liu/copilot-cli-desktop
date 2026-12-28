@@ -235,8 +235,28 @@ if (!process.versions.electron) {
     assert.equal((await s1('/status')).body.activePageId, a.pageId)
     assert.equal((await s1(`/read/window?arg=${a.pageId}&arg=pop-out`, 'POST')).status, 409, 'the shared page cannot be moved')
     assert.equal((await s2('/status')).status, 409)
+    const waiting = { description: 'Wait on the selected page', expected: 'An element appears',
+      steps: [{ action: 'waitFor', selector: '#pending', condition: 'visible' }, { action: 'assert', selector: '#touch', condition: 'visible' }] }
+    const badges = () => state().tabs.filter(tab => tab.browserTest).map(tab => [tab.id, tab.browserTest.sessionId])
+    tools.bounds(a.resource, { x: 0, y: 0, width: 800, height: 600 })
+    const onA = s1('/test', 'POST', waiting)
+    await until(() => tools.resource(a.resource).browser.snapshot.testing.currentAction?.action === 'waitFor', 'test waiting on shared A')
+    assert.deepEqual(badges(), [[a.id, 's1']])
     await action({ type: 'select', id: b.id })
+    assert.deepEqual(badges(), [], 'selecting B stops A and cannot move the indicator to B')
+    const stoppedA = await onA
+    assert.equal(stoppedA.body.status, 'cancelled', JSON.stringify(stoppedA.body))
     assert.equal((await s1('/status')).body.activePageId, b.pageId)
+    tools.bounds(b.resource, { x: 0, y: 0, width: 800, height: 600 })
+    const onB = s1('/test', 'POST', waiting)
+    await until(() => tools.resource(b.resource).browser.snapshot.testing.currentAction?.action === 'waitFor', 'test waiting on shared B')
+    assert.deepEqual(badges(), [[b.id, 's1']])
+    currentSession = 's2'; tools.refreshConnections()
+    assert.deepEqual(badges(), [], 'a shared page loses its original caller')
+    currentSession = 's1'; tools.refreshConnections()
+    assert.deepEqual(badges(), [], 'switching back cannot resurrect that run')
+    const stoppedB = await onB
+    assert.equal(stoppedB.body.status, 'cancelled', JSON.stringify(stoppedB.body))
     // Non-browser panel selections must not recurse through reader cursor validation.
     for (const kind of ['git', 'new']) {
       await action({ type: 'add', kind })
@@ -355,15 +375,28 @@ if (!process.versions.electron) {
     assert.deepEqual(outReply.body, { pageId: reopened.pageId, window: true, ready: true, changed: true })
     assert.equal((await s2('/status')).body.activePageId, reopened.pageId)
     assert.deepEqual((await s2(placement('pop-out'), 'POST')).body, { ...outReply.body, changed: false })
+    const windowBadge = () => browser.pages.get(reopened.pageId).chrome.toolbar.view.webContents.executeJavaScript(
+      `document.querySelector('#test-activity:not([hidden])')?.getAttribute('aria-label') ?? null`)
+    const viewport = () => browser.pages.get(reopened.pageId).view.getBounds()
+    const beforeTest = viewport()
     const inFlight = s2('/test', 'POST', {
       description: 'Wait in the detached browser', expected: 'The viewer signals readiness',
-      steps: [{ action: 'waitFor', condition: 'attribute', selector: '#touch', attribute: 'data-viewer-ready', expected: 'yes', timeoutMs: 3000 },
+      steps: [{ action: 'waitFor', condition: 'attribute', selector: '#touch', attribute: 'data-viewer-ready', expected: 'yes', timeoutMs: 15000 },
         { action: 'assert', condition: 'visible', selector: '#touch' }],
     })
     await until(() => browser.snapshot.testing.running, 'test running in the detached browser')
+    await until(async () => await windowBadge() === 'Agent test running', 'unnamed session in detached window')
+    assert.deepEqual(badges(), [[reopened.id, 's2']])
+    sessions.get('s2').title = 'Viewer test'
+    tools.refreshConnections()
+    await until(async () => await windowBadge() === 'Agent test running · Viewer test', 'verified owner rename')
+    assert.deepEqual(viewport(), beforeTest)
+    assert.ok(!JSON.stringify((await s2('/status')).body).includes('Viewer test'), 'session title stays out of CLI metadata')
     assert.equal((await s2(placement('return'), 'POST')).status, 409, 'an active test blocks the window move')
     await sameContents.executeJavaScript('document.querySelector("#touch").dataset.viewerReady = "yes"')
     assert.equal((await inFlight).body.status, 'passed')
+    await until(async () => await windowBadge() === null, 'completed test clears the detached toolbar')
+    assert.deepEqual(badges(), [])
     await tools.startRecording(reopened.resource, { includeText: false, labels: false })
     assert.equal((await s2(placement('return'), 'POST')).status, 409, 'a recording blocks the window move')
     const stopped = await tools.stopRecording(reopened.resource)
@@ -380,9 +413,26 @@ if (!process.versions.electron) {
     options.documentWindow = (profileId, owner) => profileId === 'p1' && owner === reopened.ownerId ? win : null
     assert.deepEqual((await s2(placement('pop-out'), 'POST')).body, outReply.body)
     assert.deepEqual((await s2(placement('pop-out'), 'POST')).body, { ...outReply.body, changed: false })
-    sessions.set('sibling', { browserProfileId: '33333333-3333-4333-8333-333333333333', workspaceProfileId: 'p1', status: 'running' })
+    sessions.set('sibling', { browserProfileId: '33333333-3333-4333-8333-333333333334', workspaceProfileId: 'p1', status: 'running' })
     const sibling = await bridge('sibling')
     assert.equal((await sibling(placement('return'), 'POST')).status, 409, 'another session cannot return the page')
+    const documentRun = s2('/test', 'POST', waiting)
+    await until(() => browser.snapshot.testing.currentAction?.action === 'waitFor', 'waiting in the detached document')
+    await until(async () => await windowBadge() === 'Agent test running · Viewer test', 'test in a detached document')
+    const documentState = id => tools.panelState({ profileId: 'p1', ownerId: sessions.get(id).browserProfileId, sessionId: id })
+    assert.equal(documentState('s2').projects[0].tabs.find(tab => tab.id === reopened.id).browserTest.sessionId, 's2')
+    assert.ok(!documentState('sibling').projects[0].tabs.some(tab => tab.browserTest))
+    browser.action('testing:off')
+    assert.equal((await documentRun).body.stop.reason, 'user-stopped')
+    await until(async () => await windowBadge() === null, 'Stop clears the document toolbar')
+    const beforeExit = s2('/test', 'POST', waiting)
+    await until(() => browser.snapshot.testing.currentAction?.action === 'waitFor', 'test started before session exit')
+    await until(async () => Boolean(await windowBadge()), 'badge before session exit')
+    sessions.get('s2').status = 'completed'; tools.refreshConnections()
+    assert.deepEqual(badges(), [], 'the session ended while its page stayed open')
+    await until(async () => await windowBadge() === null, 'session exit clears the detached toolbar')
+    assert.equal((await beforeExit).body.status, 'cancelled')
+    sessions.get('s2').status = 'running'; tools.refreshConnections()
     await tools.stopBridge('sibling')
     sessions.delete('sibling')
     assert.deepEqual((await s2(placement('return'), 'POST')).body, returnReply.body)

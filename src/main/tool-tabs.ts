@@ -118,6 +118,8 @@ export interface ToolTab {
   color?: string
   url?: string
   pageId?: number
+  /** Live activity on this page, added only to snapshots for the desktop. */
+  browserTest?: { sessionId: string | null }
   resource?: string
   /** The page is in its own window: the strip hides this record and the panel never selects it. */
   detached?: boolean
@@ -167,7 +169,13 @@ export interface GlobalTools {
   tabs: ToolTab[]
 }
 export interface BrowserConnection { sessionId: string; profileId: string; pageId: number | null }
-export interface ToolsState { global: GlobalTools; projects: ProjectTools[]; connections: BrowserConnection[]; recent?: string[]; windowsHome?: string }
+export interface ToolsState { sequence: number; global: GlobalTools; projects: ProjectTools[]; connections: BrowserConnection[]; recent?: string[]; windowsHome?: string }
+
+/** Initial reads and action replies can arrive after a newer push cleared a page's test activity. */
+export function latestToolsState(current: ToolsState, next: ToolsState): ToolsState {
+  return next.sequence > current.sequence ? next : current
+}
+
 export type ToolsAction = { expectedOwnerId?: string | null } & (
   | { type: 'add'; kind: ToolTabKind; scope?: 'global'; replaceId?: string; url?: string; terminal?: TerminalConfig; windowsShell?: true }
   | { type: 'select' | 'close' | 'promote' | 'promote-global' | 'return'; id: string }

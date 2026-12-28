@@ -93,13 +93,23 @@ if (!process.versions.electron) {
       const pending = run([wait, click, visible])
       await delay(150)
       browser.setBounds(null)
+      assert.equal(browser.testActivity?.pageId, contents.id, 'a background-capable test stays indicated')
       await js('document.body.id="ready"')
       assert.equal((await pending).status, 'passed')
+      assert.equal(browser.testActivity, null)
       const stopped = run([{ ...wait, selector: '#never' }, visible])
       await delay(150)
+      await assert.rejects(run([visible]), /Another browser inspection/)
+      assert.equal(browser.testActivity?.pageId, contents.id, 'a refused test cannot clear a live one')
       browser.action('testing:off')
+      assert.equal(browser.testActivity, null, 'Stop clears activity before report cleanup')
       assert.equal((await stopped).stop.reason, 'user-stopped')
       assert.equal(contents.getBackgroundThrottling(), true)
+      const frames = browser.reader.frames
+      browser.reader.frames = async () => { throw new Error('fixture setup failure') }
+      try { await assert.rejects(run([visible]), /fixture setup failure/) }
+      finally { browser.reader.frames = frames }
+      assert.equal(browser.testActivity, null, 'setup failure clears the admitted run')
       let revoked = false
       const cursor = {
         active: () => contents.id,
@@ -108,6 +118,7 @@ if (!process.versions.electron) {
       const interrupted = browser.reader.withCursor(cursor, () => run([{ ...wait, selector: '#never' }, click, visible]))
       await delay(300)
       revoked = true
+      assert.equal(browser.testActivity, null, 'an invalid session stops being indicated immediately')
       assert.equal((await interrupted).stop.reason, 'client-disconnected')
       assert.equal(contents.getBackgroundThrottling(), true)
       assert.equal((await run([{ action: 'reload' }, visible])).status, 'passed')
@@ -126,6 +137,7 @@ if (!process.versions.electron) {
         // A hidden fill must not proceed when the queued selection events have not been confirmed.
         const unpainted = await run([{ action: 'fill', selector: '#field', value: 'new' }, visible])
         assert.equal(unpainted.status, 'failed', JSON.stringify(unpainted.steps))
+        assert.equal(browser.testActivity, null)
         assert.match(JSON.stringify(unpainted.steps), /page-not-painting/)
         assert.deepEqual(await js('[field.value,field.hasAttribute("data-changed"),field.hasAttribute("data-key")]'), ['old', false, false])
       } finally {
@@ -137,6 +149,7 @@ if (!process.versions.electron) {
         await delay(200)
         assert.equal(browser.snapshot.testing.running, true)
         browser[move](contents.id)
+        assert.equal(browser.testActivity, null, 'a move that cancels the test clears its badge')
         const report = await moving
         assert.equal(report.status, 'cancelled')
         assert.equal(report.stop.reason, 'page-hidden')

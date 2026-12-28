@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm'
 import { MAX_TOOLBAR_ADDRESS, MAX_WINDOW_REVIEW_LINE, MAX_WINDOW_REVIEW_LINES, TOOLBAR_HTML, TOOLBAR_SCRIPT, WINDOW_REVIEW_HEIGHT, WINDOW_STATUS_HEIGHT, parseToolbarCommand, toolbarHeight, toolbarReviewScript, toolbarUpdateScript, type ToolbarReview, type ToolbarState } from './browser-popout-toolbar-page.js'
 
 const base = 'https://browser-popout.invalid'
-const defaultState: ToolbarState = { url: '', canGoBack: false, canGoForward: false, loading: false, devtools: false,
+const defaultState: ToolbarState = { testLabel: null, url: '', canGoBack: false, canGoForward: false, loading: false, devtools: false,
   controlsOpen: false, certificateBypass: false, zoomFactor: 1, error: null, addressError: null, recording: 'unavailable', notice: null, moveBusy: false }
 
 test('toolbar commands are parsed from its own forms only', () => {
@@ -84,7 +84,7 @@ function fakeToolbar() {
     return node
   }
   const elements: Record<string, ReturnType<typeof element>> = Object.fromEntries(['toolbar', 'return', 'back', 'forward', 'reload', 'hard', 'address', 'go', 'error', 'devtools', 'notice', 'record-form', 'record',
-    'stop-form', 'stop', 'rec-dot', 'rec', 'more', 'window-controls', 'warning', 'zoom'].map(id => [id, element(id)]))
+    'stop-form', 'stop', 'rec-dot', 'rec', 'more', 'window-controls', 'warning', 'test-activity', 'zoom'].map(id => [id, element(id)]))
   // The review's elements: every id the toolbar markup has.
   for (const [, id] of TOOLBAR_HTML.matchAll(/ id="(review[^"]*)"/g)) elements[id!] ??= element(id!)
   const document = { getElementById: (id: string) => elements[id], hasFocus: () => false,
@@ -96,6 +96,30 @@ function fakeToolbar() {
   const review = (value: ToolbarReview | null): void => { runInNewContext(toolbarReviewScript(value), context) }
   return { elements, update, review, submitted, fire: (key: string, event: unknown = {}) => listeners.get(key)?.(event), context }
 }
+
+test('the window toolbar announces only live activity, independently of recording, errors and address editing', () => {
+  const toolbar = fakeToolbar()
+  const badge = toolbar.elements['test-activity']!
+  const address = toolbar.elements.address!
+  assert.equal(badge.hidden, true)
+  address.focus()
+  address.value = 'my edit'
+  const testLabel = 'Agent test running · <b>session</b>'
+  toolbar.update({ ...defaultState, testLabel, certificateBypass: true, error: 'Page error' })
+  assert.equal(badge.hidden, false)
+  assert.equal(badge.getAttribute('aria-label'), testLabel)
+  assert.equal(badge.title, testLabel)
+  assert.equal(toolbar.elements.warning!.hidden, false)
+  assert.equal(toolbar.elements.error!.textContent, 'Page error')
+  assert.equal(toolbar.elements['stop-form']!.hidden, true)
+  toolbar.update({ ...defaultState, testLabel: testLabel.repeat(10) })
+  assert.equal(badge.title.length, 120)
+  toolbar.update(defaultState)
+  assert.equal(badge.hidden, true)
+  assert.equal(badge.getAttribute('aria-label'), '')
+  assert.equal(badge.title, '')
+  assert.equal(address.value, 'my edit')
+})
 
 test('toolbar shows page state as text and keeps an address being edited', () => {
   const toolbar = fakeToolbar()

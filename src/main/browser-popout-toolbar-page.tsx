@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { Bot } from 'lucide-react'
 import { BROWSER_TOOLBAR_DEVTOOLS, BrowserToolbar, MAX_BROWSER_ADDRESS } from '../renderer/components/BrowserToolbar.js'
 import { RECORDING_PROMPT_TITLES, RecordingReviewView, recordingOmittedLine } from '../renderer/components/BrowserRecordingReview.js'
 
@@ -134,6 +135,7 @@ export function toolbarReviewScript(review: ToolbarReview | null): string {
 
 /** What the window's toolbar shows about its page. */
 export interface ToolbarState {
+  testLabel: string | null
   url: string
   canGoBack: boolean
   canGoForward: boolean
@@ -159,6 +161,7 @@ export interface ToolbarState {
  */
 export function toolbarUpdateScript(state: ToolbarState): string {
   const value: ToolbarState = { url: String(state.url).slice(0, MAX_TOOLBAR_ADDRESS), canGoBack: Boolean(state.canGoBack),
+    testLabel: typeof state.testLabel === 'string' ? state.testLabel.slice(0, 120) : null,
     canGoForward: Boolean(state.canGoForward), loading: Boolean(state.loading), devtools: Boolean(state.devtools),
     controlsOpen: Boolean(state.controlsOpen), certificateBypass: Boolean(state.certificateBypass),
     zoomFactor: Number.isFinite(state.zoomFactor) ? state.zoomFactor : 1,
@@ -180,6 +183,7 @@ export const TOOLBAR_END_EDIT_SCRIPT = 'globalThis.toolbarEndEdit()'
 export const TOOLBAR_SCRIPT = `(()=>{
 const $=id=>document.getElementById(id),address=$('address'),go=$('go'),toolbar=$('toolbar'),error=$('error'),notice=$('notice')
 const more=$('more'),controls=$('window-controls'),tools=$('devtools'),warning=toolbar.querySelector('.browser-not-secure')
+const test=$('test-activity')
 const toolLabels=${JSON.stringify(BROWSER_TOOLBAR_DEVTOOLS)}
 let state={url:'',canGoBack:false,canGoForward:false,loading:false,devtools:false,controlsOpen:false,certificateBypass:false,zoomFactor:1,error:null,addressError:null,recording:'unavailable',notice:null,moveBusy:false}
 let editing=false,refused=false
@@ -191,6 +195,7 @@ const show=()=>{
   tools.setAttribute('aria-pressed',String(state.devtools))
   tools.setAttribute('aria-label',tool.label);tools.title=tool.title;tools.textContent=tool.glyph
   toolbar.setAttribute('data-loading',String(state.loading));warning.hidden=!state.certificateBypass
+  test.hidden=!state.testLabel;test.title=state.testLabel||'';test.setAttribute('aria-label',test.title)
   more.setAttribute('aria-expanded',String(state.controlsOpen))
   if(!state.controlsOpen&&document.hasFocus()&&controls.contains(document.activeElement))more.focus()
   controls.hidden=!state.controlsOpen
@@ -289,7 +294,10 @@ const toolbarMarkup = renderToStaticMarkup(<BrowserToolbar id="toolbar" formActi
   canGoBack={false} canGoForward={false} canReload={false} toolsOpen={false} placement="window" controlsId={WINDOW_CONTROLS_ID} controlsOpen={false}
   buttons={{ back: submitter('back'), forward: submitter('forward'), reload: submitter('reload'), go: { id: 'go' },
     devtools: submitter('devtools'), move: submitter('return'), more: submitter('more') }}
-  status={<span id="error" className="browser-toolbar-message browser-toolbar-error" role="status" hidden />}
+  status={<>
+    <span id="test-activity" role="img" hidden><Bot className="browser-test-badge" size={16} aria-hidden="true" /></span>
+    <span id="error" className="browser-toolbar-message browser-toolbar-error" role="status" hidden />
+  </>}
 />)
 const reviewSubmitter = (command: typeof COMMANDS[number]) => ({ id: command, form: `${command}-form`, type: 'submit' as const, disabled: true })
 const reviewMarkup = renderToStaticMarkup(<RecordingReviewView id="review-view" timelineId="review-timeline" lines={[]} canShare={false}
