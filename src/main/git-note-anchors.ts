@@ -123,16 +123,19 @@ export class GitNoteRows {
     const length = note.endLine - note.startLine + 1
     const prefix = withoutMarkers(note.quote)
     const first = prefix.split('\n', 1)[0]!
-    for (let i = Math.max(1, start - length + 1); i <= end; i++) {
-      const row = this.line('new', i)
-      if (!row || !row.text.slice(1).startsWith(first)) continue
+    // Legacy ranges can span very large gaps. Only probe actual starts in rendered rows.
+    for (const [i, row] of this.rows.new) {
+      if (i > end) break
+      if (i + length <= start || !row.text.slice(1).startsWith(first)) continue
       let text = row.text.slice(1)
       for (let j = i + 1; j < i + length && text.length < prefix.length; j++) {
         const next = this.line('new', j)
         if (!next) break
         text += '\n' + next.text.slice(1)
       }
-      if (text.startsWith(prefix) || prefix.startsWith(text + '\n')) return true
+      // A complete short quote (especially a blank line) must not veto every longer line.
+      if (text === prefix || (note.quote.length >= MAX_NOTE_QUOTE_CHARS && text.startsWith(prefix)) ||
+        prefix.startsWith(text + '\n')) return true
     }
     return false
   }
@@ -158,19 +161,27 @@ export class GitNoteEvidence {
   }
 }
 
-/** Both inspected reads must describe the same file. In particular a matching change signature
- * alone says nothing about the context around a hunk, where a conversation may be anchored. */
-export function agreesWithWhole(shown: readonly NumberedDiffLine[], whole: readonly NumberedDiffLine[]): boolean {
-  const selected = shown.filter(row => row.oldLine !== null || row.newLine !== null)
+interface InspectedRows {
+  numberedLines: readonly NumberedDiffLine[]
+  redactedKeys: ReadonlySet<string>
+}
+
+/** Both inspected reads must agree on every displayed row, including the context
+ * where a conversation may be anchored and the redaction state of each side. */
+export function agreesWithWhole(shown: InspectedRows, whole: InspectedRows): boolean {
+  const selected = shown.numberedLines.filter(row => row.oldLine !== null || row.newLine !== null)
+  const sameVisibility = (key: string) => shown.redactedKeys.has(key) === whole.redactedKeys.has(key)
   let index = 0
-  for (const row of whole) {
+  for (const row of whole.numberedLines) {
     if (row.oldLine === null && row.newLine === null) continue
     const expected = selected[index]
     if (!expected || row.oldLine !== expected.oldLine || row.newLine !== expected.newLine) {
       if (row.kind !== 'context') return false
       continue
     }
-    if (row.text !== expected.text) return false
+    if (row.text !== expected.text ||
+      (row.oldLine !== null && !sameVisibility('old:' + row.oldLine)) ||
+      (row.newLine !== null && !sameVisibility('new:' + row.newLine))) return false
     index++
   }
   return index === selected.length

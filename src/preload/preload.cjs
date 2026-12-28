@@ -135,7 +135,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   gitStatus: (profileId, repoId) => ipcRenderer.invoke('desktop:git-status', profileId, repoId),
   gitDiff: (profileId, repoId, entryId, staged, wholeFile) => ipcRenderer.invoke('desktop:git-diff', profileId, repoId, entryId, staged, wholeFile),
   gitDiffContext: (report, clearTarget) => ipcRenderer.invoke('desktop:git-diff-context', report, clearTarget),
-  gitNotesGet: (profileId, repoId, path, staged, wholeFile, threadDiffHash) => ipcRenderer.invoke('desktop:git-notes-get', profileId, repoId, path, staged, wholeFile, threadDiffHash),
+  gitNotesGet: (profileId, repoId, path, staged, wholeFile, threadDiffHash, displayedHash) => ipcRenderer.invoke('desktop:git-notes-get', profileId, repoId, path, staged, wholeFile, threadDiffHash, displayedHash),
   gitNotesDelete: (profileId, repoId, path, staged, noteId) => ipcRenderer.invoke('desktop:git-notes-delete', profileId, repoId, path, staged, noteId),
   gitNotesClear: (profileId, repoId, path, staged, selection) => ipcRenderer.invoke('desktop:git-notes-clear', profileId, repoId, path, staged, selection),
   gitNotesReattach: (report, request) => ipcRenderer.invoke('desktop:git-notes-reattach', report, request),

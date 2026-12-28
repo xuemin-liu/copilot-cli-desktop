@@ -115,7 +115,7 @@ export interface CopilotDesktopBridge {
   onGitProgress(listener: (payload: { profileId: string; event: GitProgressEvent }) => void): () => void
   gitDiff(profileId: string, repoId: string, entryId: string, staged: boolean, wholeFile?: boolean): Promise<GitDiffView>
   gitDiffContext(report: import('../main/git-diff-notes.js').GitDiffContextReport | null, clearTarget?: { profileId: string; toolTabId: string }): Promise<void>
-  gitNotesGet(profileId: string, repoId: string, path: string, staged: boolean, wholeFile?: boolean, threadDiffHash?: string): Promise<import('../main/git-diff-notes.js').GitDiffNotesFileView>
+  gitNotesGet(profileId: string, repoId: string, path: string, staged: boolean, wholeFile?: boolean, threadDiffHash?: string, displayedHash?: string): Promise<import('../main/git-diff-notes.js').GitDiffNotesFileView>
   gitNotesDelete(profileId: string, repoId: string, path: string, staged: boolean, noteId: string): Promise<boolean>
   gitNotesClear(profileId: string, repoId: string, path: string, staged: boolean, selection?: import('../main/git-diff-notes.js').GitNoteClearSelection): Promise<boolean>
   gitNotesReattach(report: import('../main/git-diff-notes.js').GitDiffContextReport, request: import('../main/git-diff-notes.js').GitNoteReattachment): Promise<void>

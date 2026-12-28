@@ -901,9 +901,10 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           setQuestionDiff(text, beforeRead) {
             const entry = { id: 'entry-1', kind: 'changed', path: 'src/a.ts', originalPath: null };
             const deps = gitDiffNotes().deps;
-            deps.readRepoStatus = async () => {
+            deps.readRepoStatus = async (profileId, senderId, repoId) => {
               await beforeRead?.()
-              return { unstaged: [entry], staged: [], untracked: [], conflicted: [] }
+              const summary = await deps.resolveRepoFolder(profileId, senderId, repoId)
+              return { summary, truncated: false, unstaged: [entry], staged: [], untracked: [], conflicted: [] }
             };
             deps.readRepoDiff = async () => ({ entryId: entry.id, kind: 'text', path: entry.path, truncated: false, text,
                 withheldReason: null, redactedKeys: [] });

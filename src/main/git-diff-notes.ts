@@ -569,6 +569,13 @@ export class GitDiffNotesService {
     const resolved = this.deps.resolveTab(report.profileId, report.toolTabId, senderId)
     if (!resolved) return
     const key = this.contextKey(report.profileId, report.toolTabId)
+    // Clearing and reporting the same selection is normal during a reload. A real switch
+    // invalidates a delivered request even if the person switches back before the CLI responds.
+    for (const [id, ctx] of this.refreshes) {
+      if (ctx.profileId === report.profileId && ctx.toolTabId === report.toolTabId &&
+        (ctx.senderId !== senderId || ctx.repoId !== report.repoId || ctx.path !== report.path ||
+          ctx.staged !== report.staged || ctx.wholeFile !== report.wholeFile)) this.refreshes.delete(id)
+    }
     this.activeContexts.set(key, {
       senderId,
       profileId: report.profileId,
@@ -678,12 +685,13 @@ export class GitDiffNotesService {
 
   private getSessionContext(sessionId: string, profileId: string, ownerId: string, contextId: string): SessionDiffContext | null {
     const ctx = this.sessionContexts.get(sessionId)?.get(contextId)
-    if (!ctx || ctx.profileId !== profileId) return null
-    const tab = this.deps.resolveTab(profileId, ctx.toolTabId, ctx.senderId)
-    if (!tab) return null
-    if (tab.ownerId === ownerId) return ctx
-    if (tab.ownerId === undefined && this.deps.canAccessSharedTab(sessionId, profileId)) return ctx
-    return null
+    return ctx?.profileId === profileId && this.canReadContext(ctx, ownerId) ? ctx : null
+  }
+
+  private canReadContext(ctx: SessionDiffContext, ownerId: string): boolean {
+    const tab = this.deps.resolveTab(ctx.profileId, ctx.toolTabId, ctx.senderId)
+    return !!tab && (tab.ownerId === ownerId ||
+      (tab.ownerId === undefined && this.deps.canAccessSharedTab(ctx.sessionId, ctx.profileId)))
   }
 
   private async loadAuthoritativeDiff(
@@ -699,6 +707,7 @@ export class GitDiffNotesService {
     if (!repo) throw new Error('The Git repository is no longer available.')
     const readOnce = async (known?: GitRepoStatusView) => {
       const status = known ?? await this.deps.readRepoStatus(profileId, senderId, repoId)
+      if (status.summary.folder !== repo.folder) throw new Error('The selected repository changed.')
       const entry = findEntryOnSide(status, path, staged)
       if (!entry) throw new Error('The selected file is no longer in this Git view.')
       const diff = await this.deps.readRepoDiff(profileId, senderId, repoId, entry.id, staged, wholeFile)
@@ -744,7 +753,7 @@ export class GitDiffNotesService {
       const full = await this.loadAuthoritativeDiff(profileId, senderId, repoId, viewDiff.path, staged, true, status).catch(() => null)
       if (full && full.repoFolder === snapshot.repoFolder && full.viewDiff.entryId === viewDiff.entryId &&
         full.viewDiff.kind === 'text' && !full.viewDiff.withheldReason && !full.viewDiff.truncated &&
-        full.numberedLines.length <= MAX_RENDERED_LINES && agreesWithWhole(numberedLines, full.numberedLines)) {
+        full.numberedLines.length <= MAX_RENDERED_LINES && agreesWithWhole(snapshot, full)) {
         return new GitNoteEvidence(rows, true, full.rows)
       }
     }
@@ -865,6 +874,7 @@ export class GitDiffNotesService {
     staged: boolean,
     wholeFile = false,
     threadDiffHash?: string,
+    displayedHash?: string,
   ): Promise<GitDiffNotesFileView> {
     return this.enqueue(profileId, async () => {
       const repo = await this.deps.resolveRepoFolder(profileId, senderId, repoId)
@@ -878,16 +888,20 @@ export class GitDiffNotesService {
       const threadUpdate = threadDiffHash && current?.some(n => n.thread.some(m => m.diffHash === threadDiffHash))
       const snapshot = threadUpdate ? null
         : await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, staged, wholeFile).catch(() => null)
+      // A status refresh can race the renderer's separate diff read. Never present or
+      // move a conversation against a different snapshot at the same file coordinates.
+      const mismatch = snapshot && (snapshot.repoFolder !== repo.folder ||
+        (displayedHash !== undefined && displayedHash !== hashText(diffFingerprintText(snapshot.viewDiff))))
       let locations = new Map<string, NoteLocation>()
       let leftovers: GitDiffNote[] = []
-      if (snapshot && snapshot.repoFolder === repo.folder) {
+      if (snapshot && !mismatch) {
         const result = await this.readReconciled(data, snapshot)
         locations = result.locations
         leftovers = result.leftovers
       } else if (!threadUpdate) {
         for (const note of current ?? []) locations.set(note.id, 'unavailable')
         // Even a failed or non-text diff must not hide a conversation from the now absent side.
-        const status = other && await this.deps.readRepoStatus(profileId, senderId, repoId).catch(() => null)
+        const status = other && (snapshot?.status ?? await this.deps.readRepoStatus(profileId, senderId, repoId).catch(() => null))
         if (status && status.summary.folder === repo.folder && !status.truncated &&
           findEntryOnSide(status, path, staged) && !findEntryOnSide(status, path, !staged)) leftovers = other!.notes
       }
@@ -901,7 +915,7 @@ export class GitDiffNotesService {
         path,
         staged,
         ...(threadUpdate ? { threadOnly: true as const } : {}),
-        withheldReason: threadUpdate ? null : snapshot ? snapshot.viewDiff.withheldReason : 'unavailable',
+        withheldReason: threadUpdate ? null : mismatch ? 'snapshot-mismatch' : snapshot ? snapshot.viewDiff.withheldReason : 'unavailable',
         notes,
       }
     })
@@ -1255,9 +1269,12 @@ export class GitDiffNotesService {
       const id = 'refresh-' + randomBytes(16).toString('hex')
       const scope = this.refreshScope(id, request, view, snapshot)
       this.checkPanel(senderId, report)
-      if (this.openDiffMatches(sessionId, ownerId, senderId, report) !== 'same') throw new Error('The open diff changed.')
       const { repoFolder, repoName, diffHash } = snapshot
-      this.refreshes.set(id, { ...report, id, senderId, sessionId, repoFolder, repoName, diffHash, request, expires: Date.now() + REFRESH_TTL })
+      const ctx = { ...report, id, senderId, sessionId, repoFolder, repoName, diffHash, request, expires: Date.now() + REFRESH_TTL }
+      if (!this.canReadContext(ctx, ownerId) || this.openDiffMatches(sessionId, ownerId, senderId, report) !== 'same') {
+        throw new Error('The open diff changed.')
+      }
+      this.refreshes.set(id, ctx)
       while (this.refreshes.size > MAX_REFRESH_CONTEXTS) this.refreshes.delete(this.refreshes.keys().next().value!)
       return { scope, revoke: () => this.refreshes.delete(id) }
     })
@@ -1268,8 +1285,7 @@ export class GitDiffNotesService {
       this.refreshes.delete(ctx.id)
       throw new Error(REFRESH_EXPIRED)
     }
-    if (this.refreshes.get(ctx.id) !== ctx || Date.now() >= ctx.expires ||
-      !this.deps.resolveTab(ctx.profileId, ctx.toolTabId, ctx.senderId)) expire()
+    if (this.refreshes.get(ctx.id) !== ctx || Date.now() >= ctx.expires || !this.canReadContext(ctx, ownerId)) expire()
     const same = this.openDiffMatches(ctx.sessionId, ownerId, ctx.senderId, ctx)
     if (same === 'missing') throw new Error('The Git panel may be reloading. Try the same refresh ID again.')
     if (same !== 'same') expire()

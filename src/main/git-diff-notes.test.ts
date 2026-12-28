@@ -1568,3 +1568,70 @@ test('unreadable opposite evidence cannot cause a duplicate refresh or an automa
   await assert.rejects(fx.service.prepareRefresh(10, fx.report, session[0], session[2],
     { mode: 'uncovered', diffHash: displayedHash(text) }), /could not be verified/)
 })
+
+test('refresh cannot resume after a view switch or use another tab to bypass a change of owner', async t => {
+  const fx = await notebook(t)
+  const begin = () => fx.service.prepareRefresh(10, fx.report, session[0], session[2],
+    { mode: 'uncovered', diffHash: displayedHash(SAMPLE_HUNK) })
+  const first = await begin()
+  fx.select(false, true)
+  fx.select()
+  await assert.rejects(fx.list(first.scope.contextId), /refresh again/)
+
+  const second = await begin()
+  fx.service.reportDiffContext(10, { ...fx.report, toolTabId: TAB_SHARED })
+  fx.tabs.get(TAB_A)!.ownerId = 'owner-b'
+  await assert.rejects(fx.add(11, 11, second.scope.contextId), /refresh again/)
+  await assert.rejects(begin(), /open diff changed/)
+  fx.tabs.get(TAB_A)!.ownerId = 'owner-a'
+  await assert.rejects(fx.list(second.scope.contextId), /refresh again/)
+  assert.deepEqual((await fx.read()).notes, [])
+})
+
+test('a different renderer snapshot cannot move a note or reveal a jump to unrelated code', async t => {
+  const fx = await notebook(t)
+  const before = additions('one', 'two')
+  const after = additions('moved', 'one', 'two')
+  fx.setDiff(before)
+  const original = (await fx.add(1)).added[0]!
+  fx.setDiff(after)
+  const read = (text: string) => fx.service.getFileNotes(PROFILE, 10, 'repo-1', appPath, false, false, undefined, displayedHash(text))
+  const mismatch = await read(before)
+  assert.equal(mismatch.withheldReason, 'snapshot-mismatch')
+  assert.equal(mismatch.notes[0]?.startLine, 1)
+  assert.equal(mismatch.notes[0]?.location, 'unavailable')
+  const verified = (await read(after)).notes[0]!
+  assert.equal(verified.id, original.id)
+  assert.equal(verified.startLine, 2)
+  assert.equal(verified.location, undefined)
+})
+
+test('a Whole file read that disagrees on redactions is not proof of a reachable hidden note', async t => {
+  const fx = await notebook(t)
+  fx.select(false, true)
+  fx.setDiff(SAMPLE_HUNK, sampleWhole(SAMPLE_HUNK).replace(' earlier', ' unique'))
+  await fx.add(1)
+  fx.select()
+  const original = fx.deps.readRepoDiff
+  fx.deps.readRepoDiff = async (...args) => {
+    const diff = await original(...args)
+    return args[5] ? { ...diff, redactedKeys: ['new:11'] } : diff
+  }
+  assert.equal((await fx.read()).notes[0]?.location, 'unavailable')
+  fx.deps.readRepoDiff = original
+  assert.equal((await fx.read()).notes[0]?.location, 'outside')
+})
+
+test('a removed blank line or short complete quote does not veto unrelated additions that start the same way', async t => {
+  const fx = await notebook(t)
+  fx.setDiff(additions('a', 'b', 'c', '', 'const x'))
+  await fx.add(4)
+  await fx.add(5)
+  const next = additions('fresh', 'const xy = 1')
+  fx.setDiff(next)
+  const { scope } = await fx.service.prepareRefresh(10, fx.report, session[0], session[2],
+    { mode: 'uncovered', diffHash: displayedHash(next) })
+  assert.equal((await fx.add(1, 1, scope.contextId)).added.length, 1)
+  assert.equal((await fx.add(2, 2, scope.contextId)).added.length, 1)
+  assert.equal((await fx.read()).notes.filter(note => note.location === 'missing').length, 2)
+})

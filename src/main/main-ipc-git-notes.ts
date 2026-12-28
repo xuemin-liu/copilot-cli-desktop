@@ -198,11 +198,12 @@ export function registerGitNoteIpc(): void {
     gitDiffNotes().reportDiffContext(event.sender.id, validGitDiffContext(event, report))
   })
 
-  ipcMain.handle('desktop:git-notes-get', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, wholeFile?: unknown, threadDiffHash?: unknown) => {
+  ipcMain.handle('desktop:git-notes-get', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, wholeFile?: unknown, threadDiffHash?: unknown, displayedHash?: unknown) => {
     const pid = assertGitNotesSender(event, profileId)
     if (typeof staged !== 'boolean') throw new Error('Invalid diff side')
     return gitDiffNotes().getFileNotes(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged, wholeFile === true,
-      typeof threadDiffHash === 'string' && /^[0-9a-f]{64}$/.test(threadDiffHash) ? threadDiffHash : undefined)
+      typeof threadDiffHash === 'string' && /^[0-9a-f]{64}$/.test(threadDiffHash) ? threadDiffHash : undefined,
+      typeof displayedHash === 'string' ? displayedHash : undefined)
   })
 
   ipcMain.handle('desktop:git-notes-delete', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, noteId: unknown) => {
