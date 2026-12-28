@@ -63,18 +63,30 @@ export function diffQuestionReply(request) {
   if (chat || / list review-[0-9a-f]{32}/.test(content)) {
     return explainAllReply(chat, commit, content, messages.slice(index + 1).filter(m => m.role === 'tool').map(m => JSON.stringify(m.content)))
   }
-  const key = content.match(/ask-(?:add|del|context|follow|note|commit)/g)?.at(-1)
+  const key = content.match(/ask-(?:add|del|context|follow|note|commit|fix)/g)?.at(-1)
   if (!key) return
   const done = (text) => ({ role: 'assistant', content: text })
   if (messages.slice(index + 1).some(m => m.role === 'tool')) return done('Finished ' + key)
   const ids = content.match(/reply (n-[0-9a-f]{8,16} q-[0-9a-f]{8,16})\b/)?.[1]
-  const [line, quote] = key === 'ask-del' ? ['old line 2', '-return counter']
+  const [line, quote] = key === 'ask-commit' ? ['line 2', '+return counter + 43'] : key === 'ask-del' ? ['old line 2', '-return counter']
     : key === 'ask-context' || key === 'ask-note' ? ['line 1', 'Upper'] : ['line 2', '+return counter + 42']
   if (!ids || !content.includes(line + ' of ') || !content.includes(quote) ||
     !content.includes('COPILOT_DESKTOP_GIT_NOTES_HELPER') || (key === 'ask-note' && !content.includes('Fixture AI note')) ||
     (key === 'ask-follow' && !content.includes('answer-ask-add')) ||
     (key === 'ask-commit' && !/, commit [0-9a-f]{12} in /.test(content))) {
     return done('Missing question context for ' + key)
+  }
+  if (key === 'ask-fix') {
+    // Edit the file, then answer with the new place and explanation of the note.
+    const [, path, folder] = content.match(/ of `([^`]+)`, working tree in `[^`]*` at (`.*?`)\)/) ?? []
+    if (!path || !content.includes('Fix a problem that the person found')) return done('Missing fix request')
+    const [noteId, questionId] = ids.split(' ')
+    const reply = JSON.stringify({ action: 'reply', noteId, questionId, text: 'answer-ask-fix', fixed: { startLine: 2, endLine: 2, title: 'The answer is 43 higher', body: 'Fixed note. Not tested.' } })
+    const command = process.platform === 'win32'
+      ? `$file = Join-Path '${folder.slice(1, -1).replaceAll('\\\\', '\\')}' '${path}'; (Get-Content $file -Raw).Replace('+ 42', '+ 43') | Set-Content $file -NoNewline; $reply = Join-Path $env:TEMP 'git-fix-reply.json'; '${reply}' | Set-Content $reply; powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_GIT_NOTES_HELPER" reply $reply; Remove-Item $reply`
+      : `cd "$(git rev-parse --show-toplevel)" && sed -i 's/+ 42/+ 43/' '${path}' && reply=$(mktemp) && echo '${reply}' > "$reply" && sh "$COPILOT_DESKTOP_GIT_NOTES_HELPER" reply "$reply"; rm -f "$reply"`
+    return { role: 'assistant', content: null, tool_calls: [{ id: 'call_ask-fix', type: 'function',
+      function: { name: process.platform === 'win32' ? 'powershell' : 'bash', arguments: JSON.stringify({ command, description: 'Fix the test change and reply in the Git panel' }) } }] }
   }
   const windows = process.platform === 'win32'
   const name = windows ? 'powershell' : 'bash'
@@ -325,6 +337,28 @@ export async function checkDiffQuestions(win, tabId, commitAll, commands = [], c
   await wait(`!!document.querySelector('.git-entry-selected[title^="logo.bin"]')`, 'the listed file opens')
   console.log('Files without an explanation are listed with the reason and open with a click')
 
+  // Say what is wrong on a note. The session edits the file, and the note follows its code with a new explanation.
+  await ui('[...document.querySelectorAll(\'.git-group[aria-label="Changes"] .git-entry\')].find(node => /^a\\.txt/i.test(node.title)).click()')
+  const typeInto = async (note, selector, text, label) => {
+    await wait(`!!${note}?.querySelector(${JSON.stringify(selector)}) && !${note}.querySelector(${JSON.stringify(selector)}).disabled`, selector + ' ' + label)
+    await ui(`${note}.querySelector(${JSON.stringify(selector)}).click()`)
+    await wait(`!!${note}.querySelector('.git-diff-note-ask-form textarea')`, 'editor ' + label)
+    await ui(`(() => {
+      const area = ${note}.querySelector('.git-diff-note-ask-form textarea')
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(area, ${JSON.stringify(text)})
+      area.dispatchEvent(new Event('input', { bubbles: true }))
+    })()`)
+    await wait(`!!${note}.querySelector('.git-diff-note-ask-form button:first-child:enabled')`, 'send ' + label)
+    await ui(`${note}.querySelector('.git-diff-note-ask-form button:first-child').click()`)
+  }
+  const inline = title => `[...document.querySelectorAll('.git-diff-lines .git-diff-note')].find(node => node.textContent.includes('${title}'))`
+  await waitForIdle()
+  await typeInto(inline('The answer is 42 higher'), '.git-diff-note-wrong', 'It must be 43: ask-fix', 'for the fix')
+  await wait(`${inline('The answer is 43 higher')}?.textContent.includes('answer-ask-fix')`, 'the note on the fixed code with its answer')
+  assert.match(await ui('document.querySelector(".git-diff-lines").innerText'), /return counter \+ 43/)
+  assert.equal(await ui(`!!${inline('The answer is 42 higher')}`), false)
+  console.log('This is wrong: the session fixed the code and the note moved to it')
+
   // Commit everything. The notes move to the commit, so it needs no new explanation.
   await waitForIdle()
   commitAll()
@@ -334,7 +368,7 @@ export async function checkDiffQuestions(win, tabId, commitAll, commands = [], c
   await wait('/^Notes explain all [1-9]\\d* changes that could be read/.test(document.querySelector(".git-commit-details .git-notes-coverage")?.textContent ?? "")', 'the earlier notes explain the commit')
   console.log('The notes came along with the commit:', await ui('document.querySelector(".git-commit-details .git-notes-coverage").textContent'))
   await ui('[...document.querySelectorAll(".git-commit-file")].find(node => /^a\\.txt$/i.test(node.textContent)).click()')
-  const moved = `[...document.querySelectorAll('.git-commit-details .git-diff-note')].find(node => node.textContent.includes('The answer is 42 higher'))`
+  const moved = `[...document.querySelectorAll('.git-commit-details .git-diff-note')].find(node => node.textContent.includes('The answer is 43 higher'))`
   await wait('!!' + moved, 'a note on the diff of the commit')
   await ui(`[...${moved}.querySelectorAll('.git-diff-note-actions button')].find(node => /ask|follow/i.test(node.textContent)).click()`)
   await wait(`!!${moved}.querySelector('.git-diff-note-ask-form textarea')`, 'question editor on the commit')

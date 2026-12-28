@@ -420,6 +420,13 @@ and refreshed notes to explain why the code matters first, and for replies to an
   Enter or choose **Confirm & Send**. Ctrl+Enter (Cmd+Enter on Mac) also confirms. Shift+Enter or Alt+Enter starts
   a new line. Esc cancels the question. The same checks apply as for a line question. For other local CLIs and
   detached local Git windows, the AI Note editor offers **Add to prompt** for manual submission.
+- **Say what is wrong.** Choose **This is wrong** on an AI Note or a question, write what should happen instead, and choose **Ask for a fix**.
+  The session checks your point, changes the code only if you are right, runs the tests that cover it and answers on the note. It is told not to
+  commit or stage. The note then moves to the changed lines with a new explanation, and the earlier one stays under **Previous explanations**.
+  Desktop only moves a note to lines that the current diff shows. If the answer names no such lines, the conversation stays readable below the diff.
+  - This works for Copilot on this computer and in WSL. For Claude Code, Codex and Antigravity the request goes to the prompt box for you to send.
+  - A session that can only read files refuses, such as a **Restricted** one, a side chat or a reviewer.
+  - On a commit, the fix is made in your current files. The commit and its note stay as they are.
 - **Keep a draft.** A follow-up you have typed stays on its note while you look at other files.
 - **Waiting for a reply.** A sent question stays pending until the CLI calls the Git notes helper’s `reply` command
   with the thread and question IDs. A reply printed only in the terminal cannot update the panel. If the helper fails,
