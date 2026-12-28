@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { promisify } from 'node:util'
 import vm from 'node:vm'
+import { MAX_NOTE_TITLE_CHARS, parseGitNotesRequest } from './git-diff-notes.js'
 import { composeAddDiffNotesPrompt, composeLineQuestionPrompt, composeNoteQuestionPrompt, PROMPT_BUDGET } from './git-prompt.js'
 import { GIT_NOTES_HELPER_PS, GIT_NOTES_HELPER_SH, gitNotesInstructions, handleGitNotesHttpRequest, readBoundedStdin, WSL_GIT_NOTES_GUIDE, type BoundedStdinStream } from './git-notes-helper.js'
 import { sessionBrowserAllowed, wslSessionToolsAllowed } from './session-tools-policy.js'
@@ -230,6 +231,62 @@ test('reserved-turn collision guard prevents auto-send on an otherwise idle sess
   assert.equal(canAutoSend('tab-1'), true)
 })
 
+const windowsGuide = '"$env:COPILOT_DESKTOP_GIT_NOTES_GUIDE"'
+const shellGuide = '"$COPILOT_DESKTOP_GIT_NOTES_GUIDE"'
+
+function assertNoteWriting(text: string) {
+  assert.match(text, /plain English/)
+  assert.match(text, /why the block exists/)
+  assert.match(text, /title.*what the block achieves/)
+  assert.match(text, /2-5 sentences.*1-2 for a one-line change/)
+}
+
+test('host and WSL guides teach plain-text notes and replies with usable examples', () => {
+  for (const guide of [gitNotesInstructions('win32'), gitNotesInstructions('linux'), WSL_GIT_NOTES_GUIDE]) {
+    const writing = guide.split('For normal Add notes')[0]!
+    assertNoteWriting(writing)
+    assert.match(writing, /plain text without Markdown/)
+    assert.match(writing, /Replies.*first sentence/s)
+    assert.match(writing, /identifiers.*first use/)
+
+    const example = guide.match(/\{.*"contextId":"<contextId>".*\}/)?.[0]
+    assert.ok(example)
+    const payload = JSON.parse(example.replace('<contextId>', 'ctx-0123456789abcdef'))
+    // The WSL helper fills in the action. The POSIX host sends the file verbatim.
+    const add = parseGitNotesRequest(guide === WSL_GIT_NOTES_GUIDE ? { ...payload, action: 'add' } : payload)
+    assert.equal(add.action, 'add')
+    assert.deepEqual(add.notes.map(note => note.startLine), [12, 42])
+    assert.ok(add.notes.every(note => note.title && note.title.length < MAX_NOTE_TITLE_CHARS))
+    if (guide === WSL_GIT_NOTES_GUIDE) {
+      assert.match(guide, /reply NOTE_ID QUESTION_ID <<'REPLY'\n[^\n]+\nREPLY\n/)
+    } else {
+      const reply = guide.match(/\{"action":"reply".*\}/)?.[0]
+      assert.ok(reply)
+      const json = reply.replace('NOTE_ID', 'n-12345678').replace('QUESTION_ID', 'q-12345678')
+      assert.equal(parseGitNotesRequest(JSON.parse(json)).action, 'reply')
+    }
+  }
+})
+
+test('note replies keep answer-first guidance and the exact command even with little room for context', () => {
+  for (const [platform, wsl] of [['win32', false], ['linux', false], ['win32', true]] as const) {
+    const long = 'a'.repeat(8_000)
+    const prompt = composeNoteQuestionPrompt({
+      platform, wsl, repoName: long, folder: long, path: long, staged: false,
+      noteId: 'n-12345678', questionId: 'q-87654321', side: 'new', startLine: 1, endLine: 2,
+      noteBody: long, excerpt: long, sensitive: false, question: '`'.repeat(2_000),
+      history: Array.from({ length: 10 }, () => ({ role: 'user' as const, text: long })),
+    })
+    assert.ok(prompt.length <= PROMPT_BUDGET)
+    assert.match(prompt, /plain English/)
+    const advice = prompt.split('\n').find(line => line.startsWith('Answer the question directly in the first sentence'))
+    assert.ok(advice)
+    assert.match(advice, /^[\x20-\x7e]+$/)
+    assert.match(prompt, /HELPER" reply n-12345678 q-87654321/)
+    assert.ok(prompt.includes(platform === 'win32' && !wsl ? windowsGuide : shellGuide))
+  }
+})
+
 test('composeAddDiffNotesPrompt works without a Node process global (sandboxed renderer) for both Host and WSL', async () => {
   const source = await readFile(new URL('./git-prompt.js', import.meta.url), 'utf8')
   const body = source
@@ -248,8 +305,10 @@ test('composeAddDiffNotesPrompt works without a Node process global (sandboxed r
   assert.match(out.win, /powershell\.exe.*COPILOT_DESKTOP_GIT_NOTES_HELPER/)
   assert.match(out.wsl, /sh "\$COPILOT_DESKTOP_GIT_NOTES_HELPER" current/)
   assert.match(out.fallback, /sh "\$COPILOT_DESKTOP_GIT_NOTES_HELPER" current/)
-  for (const prompt of [out.win, out.wsl, out.fallback]) {
-    assert.ok(prompt.length <= 11_000)
+  for (const [prompt, guide] of [[out.win, windowsGuide], [out.wsl, shellGuide], [out.fallback, shellGuide]] as const) {
+    assert.ok(prompt.length <= PROMPT_BUDGET)
+    assertNoteWriting(prompt)
+    assert.ok(prompt.includes(guide))
     assert.match(prompt, /withheldReason.*Never guess line numbers/)
     assert.match(prompt, /one focused note for each distinct changed hunk or logical code block/i)
     assert.match(prompt, /up to 50 notes per `add` call/i)
@@ -264,11 +323,8 @@ test('composeAddDiffNotesPrompt works without a Node process global (sandboxed r
   for (const guide of [hostGuide, gitNotesInstructions('win32'), WSL_GIT_NOTES_GUIDE]) {
     assert.match(guide, /withheldReason.*Never guess line numbers/)
   }
-  assert.match(hostGuide, /"action":"add"/)
   assert.match(hostGuide, /up to 50 notes/i)
-  assert.match(hostGuide, /"startLine":12.*"startLine":42/)
   assert.match(WSL_GIT_NOTES_GUIDE, /up to 50 notes/i)
-  assert.match(WSL_GIT_NOTES_GUIDE, /"startLine":12.*"startLine":42/)
 })
 
 test('GIT_NOTES_HELPER_PS accepts add payloads without action and preserves UTF-8 responses', { skip: process.platform !== 'win32' }, async () => {
@@ -318,18 +374,23 @@ test('GIT_NOTES_HELPER_PS accepts add payloads without action and preserves UTF-
 test('refresh prompts use the scoped list and add pair on every bridge', () => {
   const contextId = 'refresh-' + 'b'.repeat(32)
   for (const platform of ['win32', 'linux'] as const) for (const wsl of [true, false]) {
-    const base = { repoName: 'demo', path: 'src/a.ts', folder: '/home/u/repo', staged: false, wsl, platform }
+    const base = { repoName: 'demo', path: 'p'.repeat(12_000), folder: 'f'.repeat(4_096), staged: false, wsl, platform }
     const prompt = composeAddDiffNotesPrompt({ ...base, refresh: { mode: 'uncovered', contextId } })
-    assert.ok(prompt.includes('list ' + contextId))
-    assert.ok(prompt.includes('"contextId":"' + contextId + '"'))
-    assert.equal(prompt.includes('powershell.exe'), !wsl && platform === 'win32')
     assert.match(prompt, /only uncovered added lines/)
-    assert.doesNotMatch(prompt, /HELPER" current/)
     const single = composeAddDiffNotesPrompt({ ...base, refresh: { mode: 'regenerate', contextId,
       noteId: 'n-12345678', side: 'old', startLine: 9, endLine: 12 } })
     assert.match(single, /only the explanation for n-12345678.*side "old", startLine 9 and endLine 12/)
-    assert.match(single, /Never substitute a context/)
-    assert.ok(single.length <= PROMPT_BUDGET)
+    for (const request of [prompt, single]) {
+      assert.ok(request.length <= PROMPT_BUDGET)
+      assert.match(request, /^[\n\x20-\x7e]+$/)
+      assertNoteWriting(request)
+      assert.ok(request.includes(platform === 'win32' && !wsl ? windowsGuide : shellGuide))
+      assert.ok(request.includes('list ' + contextId))
+      assert.ok(request.includes('"contextId":"' + contextId + '"'))
+      assert.equal(request.includes('powershell.exe'), !wsl && platform === 'win32')
+      assert.doesNotMatch(request, /HELPER" current/)
+      assert.match(request, /Never substitute a context/)
+    }
   }
   for (const guide of [gitNotesInstructions('win32'), gitNotesInstructions('linux'), WSL_GIT_NOTES_GUIDE]) {
     assert.match(guide, /list REFRESH_ID.*contextId to add/)
