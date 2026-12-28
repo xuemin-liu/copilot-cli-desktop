@@ -5,7 +5,8 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import type { JSX, KeyboardEvent } from 'react'
 import type { GitBranchView, GitDiffView as GitDiff, GitHeadCommitView, GitEntryView, GitOperationResult, GitProjectChange, GitProjectView, GitRepoStatusView, GitRepoSummary, GitWorktreeView } from '../../main/git-types.js'
 import { GIT_OPEN_CANCELLED, GIT_SUBSCRIPTION_MISSING, WSL_WRITE_UNKNOWN } from '../../main/git-types.js'
-import { composeCommitMessagePrompt, composeDiffPrompt, composeGitCursorContext, composeResolvePullPrompt, composeReviewCommentsPrompt } from '../../main/git-prompt.js'
+import { composeCommitMessagePrompt, composeDiffPrompt, composeGitCursorContext, composeResolvePullPrompt, composeReviewCommentsPrompt, gitNotesWithheldMessage } from '../../main/git-prompt.js'
+import type { GitNotesWithheldReason } from '../../main/git-types.js'
 import type { GitDiffNote, GitNotesRequestOutcome } from '../../main/git-diff-notes.js'
 import type { ResolvePullSituation } from '../../main/git-prompt.js'
 import { filesInTheWay } from '../../main/git-sync.js'
@@ -38,6 +39,17 @@ import type { MarkMode, MarkSide, Marks } from '../git-marks.js'
 import { GIT_CURSOR_CONTEXT_EVENT } from '../git-cursor-context.js'
 import type { GitCursorContextRequest } from '../git-cursor-context.js'
 import { GitRequestContext } from '../git-request.js'
+
+export function GitNotesNotice({ reason, wholeFile }: { reason: GitNotesWithheldReason; wholeFile: boolean }): JSX.Element {
+  // Keep actions for the person out of the explanations shared with CLI prompts.
+  return <p className="git-message" role="status">
+    {wholeFile && reason === 'whole-file-truncated'
+      ? 'The whole-file view is truncated. Turn off Whole file to request AI notes on just the changes.'
+      : 'AI notes withheld the code. ' + gitNotesWithheldMessage(reason)}
+    {(reason === 'snapshot-mismatch' || reason === 'unavailable') && ' Use Rescan repositories (↻) to try again.'}
+    {reason === 'diff-truncated' && ' Try staging a smaller change.'}
+  </p>
+}
 
 export interface GitPanelProps {
   profileId: string
@@ -1164,7 +1176,9 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   }, [profileId, diffKey, waitingForStatus, view, focusReload, requests]) // eslint-disable-line react-hooks/exhaustive-deps
   const diffReady = !!diff && diff.key === diffKey && !waitingForStatus && !diffError && !currentStatusError
   const notesKey = repo && selection ? JSON.stringify([profileId, repo.id, selection.path, selection.staged]) : null
-  const [aiNotes, setAiNotes] = useState<{ key: string; items: GitDiffNote[] } | null>(null)
+  const [aiNotes, setAiNotes] = useState<{
+    key: string; items: GitDiffNote[]; diffKey: string; withheldReason: GitNotesWithheldReason | null
+  } | null>(null)
   const [notesReload, setNotesReload] = useState(0)
   const currentAiNotes = notesKey && aiNotes?.key === notesKey ? aiNotes.items : []
   // Report the currently visible diff selection to main so the CLI's `git-notes current` knows which file is open.
@@ -1194,14 +1208,14 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     })
   }, [profileId])
   useEffect(() => {
-    if (!repo || !selection || !notesKey || !diffReady || !window.copilotDesktop.gitNotesGet) {
+    if (!repo || !selection || !notesKey || !diffKey || !diffReady || !window.copilotDesktop.gitNotesGet) {
       if (!notesKey) setAiNotes(null)
       return
     }
     let stale = false
     const key = notesKey
     window.copilotDesktop.gitNotesGet(profileId, repo.id, selection.path, selection.staged, wholeFile)
-      .then(result => { if (!stale) setAiNotes({ key, items: result.notes }) })
+      .then(result => { if (!stale) setAiNotes({ key, items: result.notes, diffKey, withheldReason: result.withheldReason }) })
       .catch(() => { if (!stale) setAiNotes(current => current?.key === key ? null : current) })
     return () => { stale = true }
   }, [profileId, repo?.id, selection?.path, selection?.staged, notesKey, wholeFile, diffReady, diffKey, notesReload])
@@ -1911,6 +1925,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
           onClick={() => {
             // A successful scan may return identical metadata and otherwise never retry the failed read.
             if (currentStatusError) setStatusRetry(count => count + 1)
+            setNotesReload(count => count + 1)
             setBranchReload(count => count + 1)
             rescan()
           }}>↻</button>
@@ -2119,6 +2134,9 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                         </button>
                       </div>
                       {feedbackAt('diff')}
+                      {diffReady && aiNotes && aiNotes.key === notesKey && aiNotes.diffKey === diffKey && aiNotes.withheldReason && (
+                        <GitNotesNotice reason={aiNotes.withheldReason} wholeFile={wholeFile} />
+                      )}
                       {diffError && <p className="git-message git-message-error" role="alert">{diffError}</p>}
                       {!diffError && selectedEntry === null && currentStatus?.truncated && <p className="git-message" role="status">This file is outside the displayed changes.</p>}
                       {diff && diff.scope === diffScope && (

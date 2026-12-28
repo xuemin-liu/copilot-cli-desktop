@@ -1,0 +1,61 @@
+import assert from 'node:assert/strict'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { GitDiffNotesService, type GitDiffNotesDeps } from '../git-diff-notes.js'
+
+/** Identical staged edits in a small file and beyond the panel's whole-file preview in a large one. */
+export function stageNotesFixture(root: string, git: (cwd: string, ...args: string[]) => string): void {
+  const write = (revision: string) => {
+    for (const [name, count] of [['small.cc', 20], ['large.cc', 12_000]] as const) {
+      const rows = Array.from({ length: count }, (_, i) => `// Row ${i} of the source file, unchanged between revisions`)
+      rows.push('-----BEGIN PRIVATE KEY-----', ...rows.slice(0, 8), revision + '_PAYLOAD', ...rows.slice(8, 16),
+        '-----END PRIVATE KEY-----', ...rows.slice(0, 10), `int ${revision}Value = 7;`)
+      writeFileSync(join(root, name), rows.join('\n'))
+    }
+  }
+  write('before')
+  git(root, 'add', 'small.cc', 'large.cc')
+  git(root, 'commit', '-qm', 'initial files')
+  write('staged')
+  git(root, 'add', 'small.cc', 'large.cc')
+  write('unstaged')
+}
+
+export async function checkStagedNotes(
+  userData: string, profileId: string, repoId: string, folder: string,
+  reads: Pick<GitDiffNotesDeps, 'readRepoStatus' | 'readRepoDiff'>,
+): Promise<void> {
+  const service = new GitDiffNotesService({
+    userData, ...reads,
+    resolveTab: () => ({ ownerId: 'owner', detached: false }),
+    canAccessSharedTab: () => false,
+    resolveRepoFolder: async () => ({ folder, name: 'project' }),
+  })
+  const request = (value: unknown) => service.handleCliRequest('session', profileId, 'owner', value)
+  for (const [path, line] of [['small.cc', 50], ['large.cc', 12_030]] as const) {
+    const report = { profileId, toolTabId: 'notes', repoId, path, staged: true, wholeFile: false }
+    service.reportDiffContext(7, report)
+    const current = await request({ action: 'current' }) as {
+      contextId: string; sensitive: boolean; truncated: boolean; diff: string
+    }
+    assert.equal(current.sensitive, false, path)
+    assert.equal(current.truncated, false)
+    assert.ok(current.diff.includes(`new:${line} +int stagedValue = 7;`))
+    assert.ok(current.diff.includes(`old:${line} -int beforeValue = 7;`))
+    assert.match(current.diff, /\[REDACTED PRIVATE KEY\]/)
+    assert.doesNotMatch(current.diff, /PAYLOAD|unstaged/)
+    const { added } = await request({ action: 'add', contextId: current.contextId, notes: [
+      { side: 'new', startLine: line, endLine: line, body: 'The staged edit' },
+      { side: 'old', startLine: line - 20, endLine: line - 20, body: 'The replaced value' },
+    ] }) as { added: { id: string; quote: string; redacted: boolean }[] }
+    assert.equal(added.length, 2)
+    assert.equal(added[0]!.quote, '+int stagedValue = 7;')
+    assert.equal(added[1]!.redacted, true)
+    assert.equal(added[1]!.quote, '')
+    const ask = (noteId: string) => service.createQuestionFromUi({
+      ...report, senderId: 7, noteId, question: 'Explain this change', targetSessionId: 'session',
+    })
+    assert.equal((await ask(added[0]!.id)).excerpt, added[0]!.quote)
+    assert.equal((await ask(added[1]!.id)).excerpt, null)
+  }
+}

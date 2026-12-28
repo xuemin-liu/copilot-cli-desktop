@@ -57,7 +57,20 @@ worktree, and one fetch and one push URL that both match the rule. If Desktop ha
 `origin/<default branch>` is an alias for another branch, it refuses to start, because the fetch would change that branch. So
 such a project can start until the default branch moves on. Desktop also refuses if a partial clone lacks files of the commit.
 So a partial clone with a sparse checkout cannot be used, because files outside its folders are missing.
-A refused start is refunded and the preview shows the reason. In Automatic, it is tried again every two minutes.
+A refused start is refunded and the preview shows the reason. In Automatic, most refusals retry after two minutes.
+
+**Waiting for reviewers.** Before preparing a local or WSL issue delivery, Desktop checks whether the entire
+workspace reviewer group fits in the shared pool used by meetings and pull request reviews. Each group also
+has to fit the **Reviewers per list** and **Participants per meeting** limits in **Settings → Reviewers**. If it doesn't fit,
+the issue stays in Preview without using a start. Automatic rules check again when enough seats become available,
+with a fallback on the next scheduler pass (normally every ten seconds). A Preview-mode rule still needs **Start**.
+Releasing reviewers or raising a limit can wake waiting work. These notifications don't shorten GitHub or other error delays.
+
+Older eligible issues get priority across rules. A smaller group can go first while a larger one doesn't fit,
+so a large group may wait a long time. Desktop counts concurrent starts and groups already started during the
+same pass, and checks again before creating a worktree. This doesn't reserve seats for a future meeting.
+Another pass or another review may use those seats before the agent opens its meeting. The meeting checks
+capacity again and requires the full group.
 
 **When the default branch moves later.** Other work can merge while a session runs. If its pull request then conflicts, or
 the repository requires up-to-date branches, the session merges the default branch into its own branch, resolves the conflict,
@@ -235,7 +248,8 @@ Off rules collect nothing. Desktop must remain running (tray is supported).
 A durable source owner prevents overlapping rules or revisions from launching the same issue/check twice, including
 after restart. An interrupted launch becomes **Uncertain** and never retries automatically. On the initial launch,
 a verified refusal before creating a session or checkout releases the owner and refunds the start. The preview
-shows a redacted reason and automatic retries wait two minutes. Other failures keep the owner and its charge.
+shows a redacted reason and automatic retries wait two minutes except when waiting for reviewers as described
+above. Other failures keep the owner and its charge.
 Source owner keys survive preview deletion. Desktop keeps one latest observation per source for each rule's
 current baseline. These small records grow with distinct sources on disk. A new baseline replaces the rule's
 observations. Desktop accepts up to five rules and keeps up to 1,000 previews per project. It prunes ordinary
@@ -267,8 +281,10 @@ A restart without a saved result is identified separately from a caught failure.
    investigation requires separate review. A refused retry keeps the issue uncertain and reserved.
 
 A retry reuses its existing start on the same UTC day. On a later day it needs one available daily start and moves
-the daily charge to that day, even if launch is refused. Further retries that day reuse that charge. Deleting a rule
-also deletes its previews and inspection history. Its issue reservations remain, so deletion cannot enable a duplicate.
+the daily charge to that day, even for ordinary refusals. If reviewer capacity runs out before checkout creation,
+the original charge stays on its previous day. The issue remains reserved and still requires a manual retry.
+Further retries on a charged day reuse that charge. Deleting a rule also deletes its previews and inspection
+history. Its issue reservations remain, so deletion cannot enable a duplicate.
 
 ### Validation
 

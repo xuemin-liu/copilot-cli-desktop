@@ -124,6 +124,11 @@ export class IssueAttempts {
     this.save(a, { ...a, failure, at: this.now() })
   }
 
+  refuseRetryForCapacity(a: IssueAttempt, previous: IssueAttempt) {
+    if (a.previous !== previous.id || a.stage !== 'preflight' || a.failure) throw new Error('Issue launch already advanced')
+    this.save(a, { ...a, budgetDay: previous.budgetDay, failure: 'refused', at: this.now() })
+  }
+
   interrupt(preview: string) {
     const { attempts, invalid } = this.read(preview)
     const last = attempts.at(-1)

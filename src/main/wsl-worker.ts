@@ -23,7 +23,7 @@ import { readWslAsset } from './wsl-file-view.js'
 import { proveWslFile, wslRevealSize } from './wsl-file-copy.js'
 import { listWorkspaceFolder, workspaceFolderEntry } from './workspace-folder.js'
 import { discoverRepos } from './git-discovery.js'
-import { registerGitIpc } from './git-ipc.js'
+import { gitDiffReadArgs, registerGitIpc, type GitIpcEvent } from './git-ipc.js'
 import { GitService, type GitServiceOptions } from './git-service.js'
 import type { GitOperationResult } from './git-types.js'
 import { GitRunner } from './git-runner.js'
@@ -215,6 +215,8 @@ registerGitIpc({
   checkpoints: async () => checkpoints.store(),
   service: () => git, assertTrustedSender() {}, isMainWindowSender: () => true,
 })
+// Internal notes read from main. The renderer still has only the ordinary display diff.
+handlers.set('desktop:git-notes-diff', (event: GitIpcEvent, ...args) => git.getNotesDiff(event.sender.id, ...gitDiffReadArgs(args)))
 
 const discoveries = new LinuxDiscoveries()
 const terminalPulls = new LinuxTerminalPulls()
