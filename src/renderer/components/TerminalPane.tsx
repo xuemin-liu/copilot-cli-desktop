@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type { JSX } from 'react'
 import { createPortal } from 'react-dom'
+import type { DesktopSessionTab } from '../../main/types.js'
+import { ConversationPane } from './ConversationPane.js'
 import { GitPullRequest } from 'lucide-react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
@@ -42,6 +44,7 @@ import {
 
 export interface TerminalPaneProps {
   tabId: string
+  conversation?: DesktopSessionTab | undefined
   active: boolean
   focused?: boolean
   retryCodexVoice?: boolean
@@ -69,7 +72,7 @@ function terminalHasText(terminal: Terminal): boolean {
   return false
 }
 
-export function TerminalPane({ tabId, active, focused = active, sessionProcessId, workspaceId, wslDistro, stopped = false, retryCodexVoice = false, onHasTextChange }: TerminalPaneProps): JSX.Element {
+export function TerminalPane({ tabId, conversation, active, focused = active, sessionProcessId, workspaceId, wslDistro, stopped = false, retryCodexVoice = false, onHasTextChange }: TerminalPaneProps): JSX.Element {
   const onHasTextChangeRef = useRef(onHasTextChange)
   onHasTextChangeRef.current = onHasTextChange
   // A stopped session cannot redraw its screen, and xterm drops the rows that no longer fit when it shrinks. So while
@@ -698,5 +701,8 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     {active && focused && pullView && <TerminalPullPreview view={pullView} wslDistro={wslDistro} onSelect={selectPull}
       onMore={loadPulls} onBack={backToPulls} onClose={() => closePull(true)} changeFocus={changePreviewFocus} />}
     <div ref={containerRef} className={`terminal-viewport${stopped ? ' terminal-viewport-stopped' : ''}`} />
+    {active && conversation && <ConversationPane
+      key={JSON.stringify([tabId, workspaceId, wslDistro, conversation.cli, sessionProcessId, conversation.lastSessionId, conversation.catalogId])}
+      tab={conversation} terminal={terminalRef} />}
   </div>
 }

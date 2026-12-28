@@ -124,6 +124,8 @@ export type WorkspaceProfile = import('./wsl-location.js').WorkspaceLocation & {
 export type CodexTerminalAccess = 'allow-all' | 'granted' | 'available' | 'restart' | 'ineligible'
 
 export interface DesktopSessionTab {
+  /** Effective view in the window that currently owns the terminal. */
+  conversationOnly?: boolean
   /** Transient count only. File names are available to the owning window on request. */
   wslAttachmentCount?: number
   wslAttachmentError?: boolean

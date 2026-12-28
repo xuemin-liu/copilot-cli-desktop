@@ -1,4 +1,6 @@
 import type { JSX, ReactNode } from 'react'
+import { MessagesSquare, SquareTerminal } from 'lucide-react'
+import { conversationNoticeSlot } from '../conversation-screen.js'
 import { bundledSkillsPickerShown } from '../../main/bundled-skills.js'
 import { sideChatBadge } from '../../main/side-chat.js'
 import type { DesktopSessionTab } from '../../main/types.js'
@@ -50,7 +52,9 @@ export function SessionToolbar({
         cli={tab.cli ?? 'copilot'} allowAll={tab.otherCliConfig?.approval === 'allow-all'} shellOnly={tab.terminalShellOnly === true} detached={inWindow} />)
   const closeLabel = inWindow ? sessionCloseButtonLabel(tab) : tab.sideChat ? 'Close side chat' : 'Close'
   return <header className="session-pane-header">
-    <span className="session-pane-title" title={tab.title}>{tab.title}{titleExtras}</span>
+    <span className="session-pane-title" title={tab.title}>
+      <span className="conversation-notice" id={conversationNoticeSlot(tab.id)} /><span>{tab.title}{titleExtras}</span>
+    </span>
     {Boolean(toolsControl) && wslInfo}
     {toolsControl}
     {!poppedOut && <SessionTitleButton key={tab.id} tab={tab} onError={onError} />}
@@ -70,6 +74,15 @@ export function SessionToolbar({
       {desktopControl}
     </span>
     <div className="session-prompt-actions">
+      {!poppedOut && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button conversation-toggle"
+        aria-label={tab.conversationOnly ? 'Show Full Terminal' : 'Show Conversation Only'} aria-pressed={!!tab.conversationOnly}
+        aria-describedby={tab.conversationOnly ? conversationNoticeSlot(tab.id) : undefined}
+        title={tab.conversationOnly ? 'Show Full Terminal' : 'Conversation Only — show prompts and final answers'}
+        onMouseDown={event => event.preventDefault()}
+        onClick={() => { void window.copilotDesktop.setConversationOnly(tab.id, !tab.conversationOnly)
+          .catch(() => onError('Could not change this session’s view.')) }}>
+        {tab.conversationOnly ? <SquareTerminal size={16} /> : <MessagesSquare size={16} />}
+      </button>}
       {keepGoingAvailable(tab) && <button type="button" className="icon-button session-keep-going-toggle" aria-pressed={keepGoingShown}
         aria-label={`Keep going and scheduled prompts for ${tab.title}`} title="Keep going and scheduled prompts" onClick={onToggleKeepGoing}><KeepGoingIcon /></button>}
       {!poppedOut && bundledSkillsPickerShown(tab) && <BundledSkillsMenu tab={tab} onManage={onManageSkillPacks} />}

@@ -176,6 +176,8 @@ export function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups
       desktopConfig.profiles.find(profile => profile.id === tab.workspaceProfileId)?.wsl, tab.cli ?? 'copilot')
     const invite = wslInviteTarget(tab)
     return { ...tab, gitNotesReady,
+      ...(!tab.reviewer && !tab.tempReviewer && (tab.conversationOnly ?? desktopConfig.conversationOnly)
+        ? { conversationOnly: true } : {}),
       ...(invite ? { wslInvite: { target: invite.target, label: invite.label } } : {}),
       ...(tab.wslDistro && !tab.cli ? { wslPromptRecipient: desktopRecipient(tab) } : {}),
       ...(tab.cli === 'codex' ? {

@@ -23,6 +23,7 @@ await copyIfExists('src/renderer/settings.html', 'dist/src/renderer/settings.htm
 await copyIfExists('src/renderer/styles.css', 'dist/src/renderer/styles.css')
 await cp('src/renderer/cli-icons', 'dist/src/renderer/cli-icons', { recursive: true })
 await copyIfExists('src/renderer/browser-toolbar.css', 'dist/src/renderer/browser-toolbar.css')
+await copyIfExists('src/renderer/conversation.css', 'dist/src/renderer/conversation.css')
 await copyIfExists('src/preload/preload.cjs', 'dist/src/preload/preload.cjs')
 await copyIfExists('src/preload/settings-preload.cjs', 'dist/src/preload/settings-preload.cjs')
 await copyIfExists('node_modules/@xterm/xterm/css/xterm.css', 'dist/src/renderer/xterm.css')

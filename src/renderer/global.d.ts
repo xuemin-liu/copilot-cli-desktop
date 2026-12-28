@@ -294,6 +294,8 @@ export interface CopilotDesktopBridge {
   getTabSnapshot(tabId: string): Promise<{ data: string; sequence: number }>
   openSettings(): Promise<void>
   showSessionLog(tabId: string): Promise<void>
+  setConversationOnly(tabId: string, enabled: boolean): Promise<void>
+  readConversation(tabId: string): Promise<import('../main/conversation-view.js').ConversationView>
   readClipboardText(): Promise<string>
   copyText(text: string): Promise<void>
   showTerminalContextMenu(text: string): Promise<void>

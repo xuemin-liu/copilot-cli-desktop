@@ -518,6 +518,7 @@ function settingsPreferences(scheduleLimits = currentScheduleLimits()): DesktopP
     meetingDiscussion: desktopConfig.meetingDiscussion,
     multipleDocuments: desktopConfig.multipleDocuments,
     maxSessionTabs: desktopConfig.maxSessionTabs,
+    conversationOnly: desktopConfig.conversationOnly,
     hiddenReviewerSlots: desktopConfig.hiddenReviewerSlots,
     reviewerListLimit: desktopConfig.reviewerListLimit,
     meetingParticipantLimit: desktopConfig.meetingParticipantLimit,
@@ -638,6 +639,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     'meetingDiscussion',
     'multipleDocuments',
     'maxSessionTabs',
+    'conversationOnly',
     ...REVIEWER_LIMIT_FIELDS.map(field => field.key),
     'desktopControl',
     'openFilesOutsideWorkspace',
@@ -682,6 +684,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     || ('meetingDiscussion' in values && typeof values.meetingDiscussion !== 'boolean')
     || ('multipleDocuments' in values && typeof values.multipleDocuments !== 'boolean')
     || ('maxSessionTabs' in values && !isMaxSessionTabs(values.maxSessionTabs))
+    || ('conversationOnly' in values && typeof values.conversationOnly !== 'boolean')
     || ('desktopControl' in values && typeof values.desktopControl !== 'boolean')
     || ('openFilesOutsideWorkspace' in values && typeof values.openFilesOutsideWorkspace !== 'boolean')
     || ('turnCheckpoints' in values && typeof values.turnCheckpoints !== 'boolean')
@@ -791,6 +794,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     // Tabs already open stay open when the limit is lowered; only opening more is refused.
     maxTabsChanged = isMaxSessionTabs(values.maxSessionTabs) && values.maxSessionTabs !== desktopConfig.maxSessionTabs
     if (isMaxSessionTabs(values.maxSessionTabs)) desktopConfig.maxSessionTabs = values.maxSessionTabs
+    if (typeof values.conversationOnly === 'boolean') desktopConfig.conversationOnly = values.conversationOnly
     // Sessions started from now on get the helper; turning it off also turns control off everywhere at once.
     desktopControlChanged = typeof values.desktopControl === 'boolean' && desktopConfig.desktopControl !== values.desktopControl
     if (typeof values.desktopControl === 'boolean') desktopConfig.desktopControl = values.desktopControl
@@ -846,7 +850,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
   const scheduleChanged = AUTOMATION_FIELDS.some(({ key }) => key in values)
   if (scheduleChanged) automations?.setSchedule(automationSchedule(desktopConfig))
   if (scheduleChanged || 'scheduleLimits' in values || overridesChanged || isReopenShortcut(values.reopenShortcut)
-    || REVIEWER_LIMIT_FIELDS.some(({ key }) => key in values)) broadcastState()
+    || 'conversationOnly' in values || REVIEWER_LIMIT_FIELDS.some(({ key }) => key in values)) broadcastState()
   if (typeof values.multipleDocuments === 'boolean') await changeDocumentMode(values.multipleDocuments)
   if (maxTabsChanged) { syncWorkspaceState(); broadcastState(); refreshMenus() }
   if (desktopControlChanged) {

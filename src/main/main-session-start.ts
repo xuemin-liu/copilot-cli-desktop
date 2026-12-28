@@ -294,7 +294,10 @@ export async function confirmWslWorktree(profile: WorkspaceProfile, root: string
  * The connection for what a WSL session reads outside its terminal: the workspace's, or for a session in a worktree one
  * rooted there, after Linux has confirmed the worktree again. Never kept by a caller: a connection closes when idle.
  */
-export async function wslSessionClient(profile: WorkspaceProfile, root: string | undefined, tabId?: string): Promise<WslClient> {
+export async function wslSessionClient(profile: WorkspaceProfile, root: string | undefined, tabId?: string, passive = false): Promise<WslClient> {
+  // The passive conversation read verifies the linked worktree inside its
+  // existing worker. Even confirming it here must not start a distribution.
+  if (passive) return wsl.passive(profile.id, root)
   if (root === undefined) return wsl.forProfile(profile.id)
   if (!await confirmWslWorktree(profile, root, tabId)) throw new Error(NOT_A_PROJECT_WORKTREE + '.')
   return wsl.forSession(profile.id, root)

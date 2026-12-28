@@ -83,6 +83,8 @@ export interface DesktopConfig extends CliUpdatePreferences, ReviewerLimits, Aut
   /** How many session tabs may be open at once; lowering it leaves tabs already open alone. */
   multipleDocuments: boolean
   maxSessionTabs: number
+  /** Initial view of interactive sessions. Toolbar overrides live only for the open tab. */
+  conversationOnly: boolean
   /** Lets a session that starts while this is on use desktop control, which the person still turns on per session (Windows only). */
   desktopControl: boolean
   /** A clicked path outside the session's workspace opens in a File tab too. Off: such paths are refused, as before. */
@@ -118,7 +120,7 @@ export type DesktopPreferences = CliUpdatePreferences & ReviewerLimits & Automat
   'meetingSeatJoinMinutes' | 'meetingSeatDeliveryMinutes' |
   'prVerificationMode' | 'rereviewOnTargetAdvance' |
   'scheduleLimits' |
-  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
+  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'conversationOnly' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
 >
 
 export function sameReviewerEntries(left: readonly ReviewerEntry[], right: readonly ReviewerEntry[]): boolean {
@@ -233,6 +235,7 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   maxSessionTabs: DEFAULT_MAX_SESSION_TABS,
   desktopControl: false,
   openFilesOutsideWorkspace: false,
+  conversationOnly: false,
   turnCheckpoints: true,
   ...DEFAULT_REVIEWER_LIMITS,
   reviewerEntries: normalizeReviewerEntries(undefined, undefined, DEFAULT_REVIEWER_CLIS),
@@ -664,6 +667,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     maxSessionTabs: normalizeMaxSessionTabs(value.maxSessionTabs),
     desktopControl: value.desktopControl === true,
     openFilesOutsideWorkspace: value.openFilesOutsideWorkspace === true,
+    conversationOnly: value.conversationOnly === true,
     turnCheckpoints: value.turnCheckpoints !== false,
     ...reviewerLimits(value),
     reviewerEntries: normalizeReviewerEntries(value.reviewerEntries, value.reviewerClis, DEFAULT_REVIEWER_CLIS),

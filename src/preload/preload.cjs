@@ -296,6 +296,8 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   getTabSnapshot: (tabId) => ipcRenderer.invoke('desktop:get-tab-snapshot', tabId),
   openSettings: () => ipcRenderer.invoke('desktop:open-settings'),
   showSessionLog: (tabId) => ipcRenderer.invoke('desktop:show-session-log', tabId),
+  setConversationOnly: (tabId, enabled) => ipcRenderer.invoke('desktop:set-conversation-only', tabId, enabled),
+  readConversation: tabId => ipcRenderer.invoke('desktop:read-conversation', tabId),
   readClipboardText: () => ipcRenderer.invoke('desktop:read-clipboard-text'),
   copyText: (text) => ipcRenderer.invoke('desktop:copy-text', text),
   showTerminalContextMenu: (text) => ipcRenderer.invoke('desktop:show-terminal-context-menu', text),

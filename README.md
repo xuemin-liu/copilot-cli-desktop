@@ -17,6 +17,8 @@ handle, only input/output/resize events.
 
 ## Features
 
+- **[Conversation Only](#conversation-only)** lets you read your prompts and final answers above the running CLI's input.
+  Switch back to **Full Terminal** for the complete output.
 - **[WSL workspaces](#wsl-workspaces)** on Windows open a Linux folder in a local distribution and run sessions,
   terminals, file previews and Git there.
 - **Task outcomes** work with every detected Copilot CLI version. They track submitted work locally and accept structured
@@ -324,6 +326,23 @@ See [Google's Antigravity installation guide](https://antigravity.google/docs/ge
 
 `pnpm other-cli:check` checks how the desktop launches and restarts these tabs. It uses Claude Code and Codex CLI
 with isolated homes, and a local executable fixture for `agy`.
+
+## Conversation Only
+
+Select **Show Conversation Only** (speech bubbles) in the session toolbar. Type in the CLI's usual input.
+The reader shows saved prompts and confirmed final answers, including Markdown, code and links. **Working…**
+indicates a turn in progress. Click **Full Terminal** to see commands, tool output and progress at any time.
+Switching views keeps the running process, draft, terminal size and scrollback. To type after selecting
+text in the reader, click the CLI input or press Escape.
+
+Choose **Settings → Window and startup → Default session view** to set the default. It starts at **Full Terminal**.
+A toolbar choice overrides the default for that open tab, including in its own window. Reopening a closed session
+uses the default and reads the CLI's history again.
+
+Desktop reveals the terminal for approvals, questions, errors and unrecognized input layouts. Respond there
+as usual. When Desktop can identify the CLI input again it restores the reader. If the session cannot be
+verified, the toolbar explains why the terminal is visible. An interrupted or unconfirmed turn can have a
+prompt with no answer. See [CLI and platform support](docs/conversation-only.md) for details.
 
 ## Switch AI agent
 

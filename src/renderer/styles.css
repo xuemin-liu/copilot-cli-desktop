@@ -1,4 +1,5 @@
 @import './browser-toolbar.css';
+@import './conversation.css';
 
 :root {
   color-scheme: dark;
