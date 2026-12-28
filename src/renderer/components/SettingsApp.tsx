@@ -15,6 +15,7 @@ import {
 import type { WorkspaceProfile } from '../../main/types.js'
 import { REASONING_EFFORTS } from '../../main/session-launch.js'
 import { REVIEWER_LIMIT_FIELDS, type ReviewerLimits } from '../../main/reviewer-capacity.js'
+import { DEFAULT_SCHEDULE_LIMITS, SCHEDULE_LIMIT_FIELDS, scheduleLimitsError, type ScheduleLimits } from '../../main/schedule-limits.js'
 import type { TimedReviewerSlot } from '../../main/reviewer-slots.js'
 import { reviewerEfforts, profileModelEffortError, reviewerModelEffortError, reviewerWorkspaceModels, type ReviewerEntry } from '../../main/reviewer-settings.js'
 import type { CliModelOption } from '../../main/cli-model-catalog.js'
@@ -249,6 +250,45 @@ function ReviewerSlotList({ slots, recent = false }: { slots: TimedReviewerSlot[
       </li>
     })}
   </ul>
+}
+
+export function ScheduleLimitSettings({ limits, save }: { limits: ScheduleLimits; save: Save }): JSX.Element {
+  const [draft, setDraft] = useState<Partial<Record<keyof ScheduleLimits, string>>>({})
+  const [saving, setSaving] = useState(false)
+  const next = { ...limits }
+  for (const { key } of SCHEDULE_LIMIT_FIELDS) if (draft[key] !== undefined) next[key] = Number(draft[key])
+  const error = scheduleLimitsError(next)
+  const changed = SCHEDULE_LIMIT_FIELDS.some(({ key }) => next[key] !== limits[key])
+  const apply = (scheduleLimits: ScheduleLimits): void => {
+    setSaving(true)
+    void save(window.copilotDesktopSettings.updatePreferences({ scheduleLimits }).then(snapshot => {
+      setDraft({})
+      return snapshot
+    }), 'Schedule limits saved.').finally(() => setSaving(false))
+  }
+  return <fieldset className="settings-form-grid" disabled={saving}>
+    <legend>Copilot session prompts</legend>
+    <p className="settings-disclaimer settings-grid-wide">
+      These limits apply across local and WSL conversations. Project schedules have separate limits.
+      Held prompts count toward both quotas. You can add a schedule when both counts are below their limits.
+    </p>
+    {SCHEDULE_LIMIT_FIELDS.map(({ key, label, min, max }) => <label key={key}>
+      {label} ({min}–{max})
+      <input type="number" min={min} max={max} step={1} required value={draft[key] ?? limits[key]}
+        onChange={event => setDraft({ ...draft, [key]: event.target.value })} />
+    </label>)}
+    <p className="settings-disclaimer settings-grid-wide">
+      Existing schedules keep their timing and grace until you change when they run.
+      Beyond the grace period, one-time prompts wait for you and repeats skip missed times.
+      Reset saves all six defaults immediately.
+    </p>
+    {error && <p className="settings-grid-wide reviewer-settings-error" role="alert">{error}</p>}
+    <div className="settings-actions settings-grid-wide">
+      <button type="button" disabled={!!error || !changed} onClick={() => apply(next)}>Save schedule limits</button>
+      <button type="button" onClick={() => apply(DEFAULT_SCHEDULE_LIMITS)}>Reset schedule limits</button>
+      {Object.keys(draft).length > 0 && <button type="button" onClick={() => setDraft({})}>Discard changes</button>}
+    </div>
+  </fieldset>
 }
 
 export function ReviewerCapacitySettings({ snapshot, save }: {
@@ -1752,6 +1792,11 @@ export function SettingsApp(): JSX.Element | null {
           <p className="settings-disclaimer">{scope}. Enter 1–{max} seconds. Default {DEFAULT_CHECKOUT_TIMEOUTS[field]} seconds.</p>
         </div>)}
         <button type="button" onClick={() => updatePreference(DEFAULT_CHECKOUT_TIMEOUTS)}>Reset Git timeouts</button>
+      </section>
+
+      <section>
+        <h2>Advanced schedule limits</h2>
+        <ScheduleLimitSettings limits={snapshot.scheduleLimits} save={save} />
       </section>
 
       <section>

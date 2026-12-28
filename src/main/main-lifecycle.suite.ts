@@ -262,6 +262,7 @@ interface Harness {
   readHeldInputForTest(tabId:string):string[]|undefined
   /** One pass of the keep-going and schedule timer, which the app runs every second. */
   desktopSendTick():void
+  reopenSchedules(): void
   expireReceiptWait(tabId: string): void
   insertDesktopText(tabId: string, text: string): void
   refuseNextDesktopJournalBegin(beforeRefusal: () => void): void
@@ -826,6 +827,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { DEFAULT_PR_MARKER } from './pr-loop-rules.js';
         import { knownUnboundReviewerReservations, reviewLaunches, currentRunReviewLaunchIds, reviewerTasks, unverifiedProvenanceLaunchIds } from './main-reviewer-tasks.js';
         import { revealOnStartup } from './main-settings-windows.js';
+        import { reconcileDesktopSends } from './main-send-timer.js';
         import { refreshMenus } from './main-window-tray.js';
         import { emptyCliQuotasState } from './cli-quota-types.js';
         import { releaseLinuxTyping, sendLinuxFollowup, sweeping } from './main-workflow-stores.js';
@@ -1771,6 +1773,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           seedHeldInputForTest: (tabId, items) => { heldInput.set(tabId, [...items]); },
           readHeldInputForTest: (tabId) => heldInput.get(tabId),
           desktopSendTick: () => desktopSendTick(),
+          reopenSchedules() {
+            scheduleStore?.close();
+            scheduleStore = null;
+            reconcileDesktopSends();
+          },
           insertDesktopText(tabId, text) {
             writePromptPaste(tabId, managedTabs.get(tabId).session, taskPasteSequence(text));
           },
@@ -21975,6 +21982,75 @@ test('a keep-going nudge the session never records becomes uncertain and stops t
   assert.equal(loop.stopReason,'lost');assert.equal(loop.needsAttention,true)
   assert.deepEqual(state.workflowDeliveries!.filter(d=>d.scope.startsWith('keep-going:')).map(d=>d.state),['uncertain'])
   await assert.rejects(async()=>h.request('desktop:delivery-action',state.workflowDeliveries!.find(d=>d.scope.startsWith('keep-going:'))!.id,'retry'),/Discard/)
+}))
+
+test('schedule limits save as a group and a failed write cannot affect a new prompt', async () => fixture(async (h, directory) => {
+  const { tab } = await desktopSendSession(h, directory)
+  const save = (scheduleLimits: unknown) => h.requestSettings('desktop-settings:update-preferences', { trayEnabled: false, scheduleLimits }) as Promise<DesktopConfig>
+  const limits = { ...DEFAULT_DESKTOP_CONFIG.scheduleLimits, maxActive: 5, maxPerSession: 3, lateGraceMinutes: 4 }
+  await assert.rejects(save({ maxActive: 5 }), /six schedule limits/)
+  await assert.rejects(save({ ...limits, lateGraceMinutes: 5 }), /shorter/)
+  assert.deepEqual((await save(limits)).scheduleLimits, limits)
+  assert.deepEqual((await readDesktopConfig(join(directory, 'desktop.json'))).scheduleLimits, limits)
+  const state = () => h.request('desktop:get-state')
+  let fail!: () => void
+  const held = new Promise<void>(resolve => { fail = resolve })
+  const writing = new Promise<void>(started => h.holdDesktopConfigWrite(config => config.scheduleLimits.maxActive === 50,
+    async () => { await held; throw new Error('disk full') }, started))
+  const failed = assert.rejects(save(DEFAULT_DESKTOP_CONFIG.scheduleLimits), /disk full/)
+  await writing
+  try {
+    assert.deepEqual((await state()).scheduleLimits, limits)
+    assert.deepEqual((await h.requestSettings('desktop-settings:get') as DesktopConfig).scheduleLimits, limits)
+    await h.request('desktop:schedule-create', tab, { text: 'Later', kind: 'once', at: Date.now() + 60_000 })
+  } finally { fail(); await failed }
+  assert.deepEqual((await state()).scheduleLimits, limits)
+  const id = (await state()).schedules![0]!.id
+  const edit = await h.request('desktop:schedule-edit', tab, id) as import('./workflow-schedules.js').ScheduleEdit
+  assert.equal(edit.lateGraceMinutes, 4)
+  await h.requestSettings('desktop-settings:update-preferences', { notifications: false })
+  assert.deepEqual((await readDesktopConfig(join(directory, 'desktop.json'))).scheduleLimits, limits)
+}))
+
+test('schedule limits preserve paused prompts through restart, edits and Send now over quota', async () => fixture(async (h, directory) => {
+  const { tab, turn, ready, typed } = await desktopSendSession(h, directory)
+  await turn('w1', 'Start', 'Started.')
+  await ready()
+  const create = (input: object) => h.request('desktop:schedule-create', tab, input)
+  const state = () => h.request('desktop:get-state')
+  await h.request('desktop:automation-pause', true)
+  await h.requestSettings('desktop-settings:update-preferences', { trayEnabled: false, scheduleLimits: { ...DEFAULT_DESKTOP_CONFIG.scheduleLimits, lateGraceMinutes: 1 } })
+  await create({ text: 'While paused', kind: 'once', at: Date.now() })
+  const future = { text: 'Recurring', kind: 'every', at: Date.now() + 600_000, everyMinutes: 5 }
+  await assert.rejects(async () => create({ ...future, everyMinutes: '5' }), /repeat interval/)
+  await create(future)
+  h.desktopSendTick()
+  const [once, repeat] = (await state()).schedules!
+  assert.equal(once!.pending?.hold, null)
+  assert.deepEqual(typed('scheduled'), [])
+  const limits = { ...DEFAULT_DESKTOP_CONFIG.scheduleLimits, maxActive: 1, maxPerSession: 1, minEveryMinutes: 10, lateGraceMinutes: 8 }
+  await h.requestSettings('desktop-settings:update-preferences', { scheduleLimits: limits })
+  await assert.rejects(async () => create({ ...future, everyMinutes: 10 }), /across Desktop/)
+  const edit = await h.request('desktop:schedule-edit', tab, repeat!.id) as import('./workflow-schedules.js').ScheduleEdit
+  await create({ ...future, editId: edit.id, revision: edit.revision, text: 'Updated' })
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(join(directory, 'workflow-schedules.sqlite'))
+  try {
+    db.prepare('UPDATE occurrences SET due_at=? WHERE id=?').run(Date.now() - 90_000, once!.pending!.id)
+  } finally { db.close() }
+  h.reopenSchedules()
+  assert.equal((await state()).schedules![0]!.pending?.hold, 'missed', 'restart uses the original one-minute grace')
+  await h.request('desktop:automation-pause', false)
+  h.desktopSendTick()
+  assert.deepEqual(typed('scheduled'), [])
+  await h.request('desktop:schedule-occurrence', once!.pending!.id, 'send-now')
+  h.desktopSendTick()
+  h.desktopSendTick()
+  await waitFor(() => typed('scheduled'), texts => texts.length === 1, 'one manual send over quota')
+  await pause(400)
+  h.desktopSendTick()
+  assert.equal(typed('scheduled').length, 1)
+  assert.equal((await state()).schedules![1]!.nextAt, future.at)
 }))
 
 test('a scheduled prompt is sent once at its time into the idle session and ends as sent',async()=>fixture(async(h,directory)=>{

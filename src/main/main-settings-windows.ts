@@ -11,6 +11,10 @@
  */
 import { GIT_BUSY_MESSAGE } from './tool-tabs.js'
 import {
+  type ScheduleLimits,
+  scheduleLimitsError,
+} from './schedule-limits.js'
+import {
   type TieredReviewSettings,
   validateTierCapacity,
 } from './tiered-review-settings.js'
@@ -468,7 +472,14 @@ export function copilotUserSettingsPath(): string {
   return join(configDirectory, 'settings.json')
 }
 
-function settingsPreferences(): DesktopPreferences {
+// The write queue stages preferences in memory before writing desktop.json. A prompt created
+// during that write must never capture a grace period that fails to reach disk.
+let previousScheduleLimits: ScheduleLimits | undefined
+export function currentScheduleLimits(): ScheduleLimits {
+  return previousScheduleLimits ?? desktopConfig.scheduleLimits
+}
+
+function settingsPreferences(scheduleLimits = currentScheduleLimits()): DesktopPreferences {
   return {
     closeBehavior: desktopConfig.closeBehavior,
     trayEnabled: desktopConfig.trayEnabled,
@@ -481,6 +492,7 @@ function settingsPreferences(): DesktopPreferences {
     reopenShortcut: desktopConfig.reopenShortcut,
     browserProfile: desktopConfig.browserProfile,
     browserOverrides: desktopConfig.browserOverrides,
+    scheduleLimits: { ...scheduleLimits },
     gitReadTimeoutSeconds: desktopConfig.gitReadTimeoutSeconds,
     gitFetchTimeoutSeconds: desktopConfig.gitFetchTimeoutSeconds,
     worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
@@ -594,6 +606,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     'reopenShortcut',
     'browserProfile',
     'browserOverrides',
+    'scheduleLimits',
     'gitReadTimeoutSeconds',
     'gitFetchTimeoutSeconds',
     'worktreeTimeoutMinutes',
@@ -679,6 +692,10 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
       )
     : null
   await persistReviewerSettings(requiredClis, (catalogs) => {
+    if ('scheduleLimits' in values) {
+      const error = scheduleLimitsError(values.scheduleLimits)
+      if (error) throw new Error(error)
+    }
     // A catalog probe or another queued write can change the lists and limits together.
     const limits = reviewerLimits(values, desktopConfig)
     const decreased = limits.reviewerListLimit < desktopConfig.reviewerListLimit
@@ -702,6 +719,10 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     if (typeof values.multipleDocuments === 'boolean' && values.multipleDocuments !== multipleDocuments
       && projectToolService?.documentGitBusy()) throw new Error(GIT_BUSY_MESSAGE)
     before = settingsPreferences()
+    if ('scheduleLimits' in values) {
+      previousScheduleLimits = desktopConfig.scheduleLimits
+      desktopConfig.scheduleLimits = { ...values.scheduleLimits as ScheduleLimits }
+    }
     updateChecksChanged = typeof values.automaticUpdateChecks === 'boolean'
       && desktopConfig.automaticUpdateChecks !== values.automaticUpdateChecks
     shortcutChanged = typeof values.globalShortcutEnabled === 'boolean'
@@ -766,19 +787,22 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     }
     if (shortcutChanged) applyGlobalShortcut(desktopConfig.globalShortcutEnabled)
     updateTrayVisibility()
-    applied = settingsPreferences()
+    applied = settingsPreferences(desktopConfig.scheduleLimits)
   }, () => {
     // Settings reads this in-memory config, so an unsaved change would otherwise
     // keep showing, keep taking effect, and be written by the next save.
     // When applying the change threw partway, undo whatever it had set.
     if (!before) return
-    Object.assign(desktopConfig, preferenceRollback(before, applied ?? settingsPreferences(), settingsPreferences()))
+    const current = settingsPreferences(desktopConfig.scheduleLimits)
+    Object.assign(desktopConfig, preferenceRollback(before, applied ?? current, current))
+    if ('scheduleLimits' in values) previousScheduleLimits = undefined
     if (shortcutChanged) applyGlobalShortcut(desktopConfig.globalShortcutEnabled)
     updateTrayVisibility()
     broadcastSettingsPreferences()
   })
+  if ('scheduleLimits' in values) previousScheduleLimits = undefined
   broadcastSettingsPreferences()
-  if (overridesChanged || isReopenShortcut(values.reopenShortcut) || REVIEWER_LIMIT_FIELDS.some(({ key }) => key in values)) broadcastState()
+  if (overridesChanged || 'scheduleLimits' in values || isReopenShortcut(values.reopenShortcut) || REVIEWER_LIMIT_FIELDS.some(({ key }) => key in values)) broadcastState()
   if (typeof values.multipleDocuments === 'boolean') await changeDocumentMode(values.multipleDocuments)
   if (maxTabsChanged) { syncWorkspaceState(); broadcastState(); refreshMenus() }
   if (desktopControlChanged) {

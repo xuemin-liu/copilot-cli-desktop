@@ -431,6 +431,7 @@ export interface DesktopState {
   projectSchedules?: (Omit<import('./project-schedules.js').ProjectSchedule, 'snapshot' | 'text'> & { preview: string })[]
   projectScheduleError?: string | null
   schedules?: import('./workflow-schedules.js').ScheduleView[]
+  scheduleLimits?: import('./schedule-limits.js').ScheduleLimits
   scheduleError?: string | null
   workflowDeliveries?: import('./workflow-deliveries.js').WorkflowDelivery[]
   workflowDeliveryError?: string | null
