@@ -1,12 +1,25 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  MeetingReviewerError, MeetingReviewerRegistry, meetingReviewerBrief, meetingReviewerPromptLine, meetingSeatStallReason,
+  meetingDeliveryTimeout, MeetingReviewerError, MeetingReviewerRegistry, meetingReviewerBrief, meetingReviewerPromptLine, meetingSeatStallReason,
 } from './meeting-reviewers.js'
 
 import { sessionCliLabel, type ReviewerCli } from './session-cli.js'
 import type { ResolvedReviewer } from './reviewer-settings.js'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
+
+test('a delivery stall keeps its original limit and the next stall uses the latest setting', () => {
+  let limit = 180_000
+  const timedOut = meetingDeliveryTimeout(() => limit)
+  assert.equal(timedOut(true, 0), null)
+  limit = 60_000
+  assert.equal(timedOut(true, 60_000), null, 'a shorter setting cannot interrupt the current wait')
+  assert.equal(timedOut(false, 70_000), null, 'the delivery recovered')
+  assert.equal(timedOut(true, 80_000), null)
+  limit = 600_000
+  assert.equal(timedOut(true, 139_999), null)
+  assert.equal(timedOut(true, 140_000), 60_000, 'a longer setting cannot extend an existing wait')
+})
 
 const resolvedReviewers = (clis: readonly ReviewerCli[]): ResolvedReviewer[] => clis.map((cli) => {
   const name = sessionCliLabel(cli)

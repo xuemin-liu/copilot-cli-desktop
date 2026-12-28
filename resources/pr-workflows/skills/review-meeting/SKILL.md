@@ -50,7 +50,7 @@ An ordinary attachment shows tracked changes from HEAD to the working tree. An u
    - If they decline, the meeting stays open: tell them reviewers can still join with "join meeting <id>".
 4. Keep the seat key a tool answer gives you; it gets your host seat back after a desktop restart.
 
-The first round opens only when each hidden reviewer has joined or failed to, so the first replies take a few minutes. Each reviewer has four minutes from its own start to join, and counts as failed after that; the person's answer and the preparation of the checkouts come before that and take their own time.
+The first round opens when each hidden reviewer has joined, failed or been dismissed. Settings → Automation & Review shows the effective join timeout for local reviewers (four minutes by default). Each wait starts after the session launches, excluding checkout preparation. A separate delivery timeout covers stalled messages to interactive Copilot reviewers (three minutes by default). These settings also apply to background Session Chat participants. WSL Linux workers use neither timer.
 
 ## 2. Follow the seats
 

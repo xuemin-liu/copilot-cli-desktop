@@ -815,7 +815,8 @@ export class GuestMailbox {
     const now = this.timers.now()
     const removed: GuestSeat[] = []
     for (const seat of this.seats.values()) {
-      if (seat.closed === null && !seat.joined && !this.starting.has(seat.id) && now - seat.createdAt > GUEST_UNUSED_SEAT_MS) this.close(seat.id, 'The invitation expired. Ask the person for a new one.')
+      // Managed invitations belong to the reviewer launch. Its join timer can outlast an ordinary invitation.
+      if (!seat.managed && seat.closed === null && !seat.joined && !this.starting.has(seat.id) && now - seat.createdAt > GUEST_UNUSED_SEAT_MS) this.close(seat.id, 'The invitation expired. Ask the person for a new one.')
       if (seat.closedAt !== null && now - seat.closedAt > GUEST_CLOSED_SEAT_MS) removed.push(seat)
     }
     for (const seat of removed) {

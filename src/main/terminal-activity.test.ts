@@ -1703,6 +1703,53 @@ test('the last first-column marker above the box decides whether Claude is worki
   }
 })
 
+// Claude Code 2.1.358 puts the queued prompt and hint above the progress row.
+const claudeQueued = '  ⎿  Queued · ctrl+x ctrl+s to send now'
+const claudeQueuedNarrow = '  ctrl+x ctrl+s to send now'
+
+test('a queued Claude prompt confirms reduced-motion progress before the timer appears', () => {
+  const draft = box('❯ my draft', claudeModeLine)
+  const progress = '● Billowing…'
+  for (const hint of [claudeQueued, claudeQueuedNarrow]) {
+    const queue = ['❯ first', '❯ second', hint]
+    assert.equal(classifyScreen('claude', [...queue, progress, ...draft]), 'working')
+    assert.equal(classifyScreen('claude', [...queue, '● Billowing… (16s)', ...draft]), 'working')
+    assert.equal(classifyScreen('claude', [...queue, '✢ Processing…', ...draft]), 'working')
+    // Neither a hint alone nor an older queue turns a later reply into progress.
+    for (const above of [
+      [hint], ['  ❯ example', hint], ['❯ explain ' + hint], ['❯ second', hint + ' later'],
+      [...queue, '● done'], [...queue, '❯ next question'], [...queue, '✻ Worked for 15s'],
+    ]) {
+      assert.equal(classifyScreen('claude', [...above, progress, ...draft]), null, above.join('\n'))
+    }
+    for (const later of ['● done', '❯ next question', '✻ Worked for 15s', '∷ Interrupted']) {
+      assert.equal(classifyScreen('claude', [...queue, later, ...draft]), 'idle', later)
+    }
+  }
+})
+
+test('Claude ConPTY keeps a queued turn working through a draft and releases the composer after completion', async t => {
+  for (const [cols, hint] of [[136, claudeQueued], [40, claudeQueued], [32, claudeQueuedNarrow]] as const) {
+    const bar = '─'.repeat(cols)
+    const screen = new TerminalActivity('claude', { cols, rows: 35 }, () => {})
+    t.after(() => screen.dispose())
+    // ConPTY can wrap directly from the padded last line of a queued prompt into its hint.
+    const queued = cols === 136 ? '❯ second' : '❯ second\r\n' + '  continued'.padEnd(cols)
+    const queue = '❯ first\r\n' + queued.padEnd(cols) + hint.padEnd(cols)
+    const draft = bar + '❯\u00a0draft\r\n' + bar + '  ⏵⏵ auto mode on'
+    screen.output(redraw + queue + '\r\n● Inferring…\r\n' + draft)
+    for (let i = 0; i < 100 && !screen.currentRows(); i++) await delay(1)
+    assert.ok(screen.currentRows())
+    assert.equal(screen.activity, null)
+    assert.equal(screen.composer, null)
+    await expectState(screen, 'working')
+    assert.equal(screen.composer, null)
+    screen.output(redraw + '❯ second\r\n● done\r\n✻ Worked for 12s\r\n' + draft)
+    await expectState(screen, 'idle')
+    assert.partialDeepStrictEqual(screen.composer, { state: 'text', text: 'draft' })
+  }
+})
+
 test('a Claude turn with reduced motion is never idle once a draft is typed', () => {
   const classify = (above: string[], footer = claudeModeLine) => classifyScreen('claude', [...above, ...box('❯ my draft', footer)])
   for (const row of ["● Beboppin'… (6s · ↓ 13 tokens)", '● Gusting… (running UserPromptSubmit hook · 0s)', '● Gusting… (1m 4s · thinking)']) {

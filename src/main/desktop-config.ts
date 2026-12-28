@@ -27,7 +27,10 @@ import { savedWslWorktree } from './wsl-worktree-workspace.js'
 import { checkoutTimeouts, DEFAULT_CHECKOUT_TIMEOUTS } from './checkout-timeouts.js'
 import { DEFAULT_WORKTREE_TIMEOUT_MINUTES, normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
 import { DEFAULT_WORKTREE_CLEANUP, isWorktreeCleanupMode, type WorktreeCleanupMode } from './session-worktree-cleanup.js'
-import { DEFAULT_MEETING_MAX_ROUNDS, DEFAULT_MEETING_ROUND_TIMEOUT_MINUTES, normalizeMeetingMaxRounds, normalizeMeetingRoundTimeoutMinutes } from './meeting-settings.js'
+import {
+  DEFAULT_MEETING_MAX_ROUNDS, DEFAULT_MEETING_ROUND_TIMEOUT_MINUTES, DEFAULT_MEETING_SEAT_TIMEOUTS,
+  isMeetingSeatMinutes, normalizeMeetingMaxRounds, normalizeMeetingRoundTimeoutMinutes,
+} from './meeting-settings.js'
 import { DEFAULT_MINOR_DEFERRAL_ROUNDS, isMinorDeferralRounds } from './review-deferral.js'
 import { DEFAULT_PR_REVIEW_ROUNDS, isPrReviewMaxRounds, DEFAULT_PR_REVIEWER_TIMEOUT_MINUTES, isPrReviewerTimeoutMinutes } from './pr-review-limit.js'
 import { DEFAULT_PR_VERIFICATION, isPrVerificationMode, type PrVerificationMode } from './pr-verification.js'
@@ -73,6 +76,8 @@ export interface DesktopConfig extends CliUpdatePreferences, ReviewerLimits, Aut
   meetingMaxRounds: number
   /** How long a meeting round waits for every reviewer's reply. */
   meetingRoundTimeoutMinutes: number
+  meetingSeatJoinMinutes: number
+  meetingSeatDeliveryMinutes: number
   /** After a meeting round's reviews are in, each reviewer reads the others' and answers them before the host sees all of it. */
   meetingDiscussion: boolean
   /** How many session tabs may be open at once; lowering it leaves tabs already open alone. */
@@ -108,7 +113,9 @@ function tieredProfileFields(value: unknown): { tieredReview?: TieredReviewSetti
 
 export type DesktopPreferences = CliUpdatePreferences & ReviewerLimits & AutomationSchedule & Pick<
   DesktopConfig,
-  'prVerificationMode' | 'scheduleLimits' |
+  'meetingSeatJoinMinutes' | 'meetingSeatDeliveryMinutes' |
+  'prVerificationMode' |
+  'scheduleLimits' |
   'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
 >
 
@@ -218,6 +225,7 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   worktreeCleanup: DEFAULT_WORKTREE_CLEANUP,
   meetingMaxRounds: DEFAULT_MEETING_MAX_ROUNDS,
   meetingRoundTimeoutMinutes: DEFAULT_MEETING_ROUND_TIMEOUT_MINUTES,
+  ...DEFAULT_MEETING_SEAT_TIMEOUTS,
   meetingDiscussion: false,
   multipleDocuments: false,
   maxSessionTabs: DEFAULT_MAX_SESSION_TABS,
@@ -644,6 +652,10 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     worktreeCleanup: isWorktreeCleanupMode(value.worktreeCleanup) ? value.worktreeCleanup : DEFAULT_WORKTREE_CLEANUP,
     meetingMaxRounds: normalizeMeetingMaxRounds(value.meetingMaxRounds),
     meetingRoundTimeoutMinutes: normalizeMeetingRoundTimeoutMinutes(value.meetingRoundTimeoutMinutes),
+    meetingSeatJoinMinutes: isMeetingSeatMinutes(value.meetingSeatJoinMinutes)
+      ? value.meetingSeatJoinMinutes : DEFAULT_MEETING_SEAT_TIMEOUTS.meetingSeatJoinMinutes,
+    meetingSeatDeliveryMinutes: isMeetingSeatMinutes(value.meetingSeatDeliveryMinutes)
+      ? value.meetingSeatDeliveryMinutes : DEFAULT_MEETING_SEAT_TIMEOUTS.meetingSeatDeliveryMinutes,
     meetingDiscussion: value.meetingDiscussion === true,
     multipleDocuments: value.multipleDocuments === true,
     maxSessionTabs: normalizeMaxSessionTabs(value.maxSessionTabs),

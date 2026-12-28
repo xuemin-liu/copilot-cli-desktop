@@ -356,6 +356,8 @@ export interface DesktopSettingsSnapshot extends DesktopPreferences, ReviewerUsa
   cliAutoUpdate: CopilotAutoUpdateState
   codexUpdate: CodexUpdateState
   prReviewerTimeoutOverrideMs: number | null
+  meetingSeatJoinOverrideMs: import('../main/meeting-settings.js').MeetingSeatOverride
+  meetingSeatDeliveryOverrideMs: import('../main/meeting-settings.js').MeetingSeatOverride
   nativeCliUpdatesBlocked: OtherCli[]
   resources: CopilotResourcesState
 }
