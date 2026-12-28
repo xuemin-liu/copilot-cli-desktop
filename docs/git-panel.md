@@ -364,15 +364,15 @@ your repository under Desktop's app data.
 
 - **Add notes from the CLI or diff header.** Open a file in the Git diff panel and either ask the CLI (for example,
   *“add notes to the current file”*) or click **Add notes** in the diff header. The CLI inspects the diff via
-  `COPILOT_DESKTOP_GIT_NOTES_HELPER` (`list` with the ID of your request, or `current`), adds focused notes for each distinct changed hunk or logical block
-  (up to 50 notes per `add` call, splitting larger diffs across additional calls), skips code ranges that already have an
-  current AI note, and leaves source files untouched. Line questions can coexist with AI notes on the same code.
+  `COPILOT_DESKTOP_GIT_NOTES_HELPER` (`list` with the ID of your request, or `current`), adds focused notes for each
+  distinct changed hunk or logical block (up to 50 notes per `add` call, splitting larger diffs across additional calls),
+  skips code ranges that already have a current AI note, and leaves source files untouched. Line questions can coexist with AI notes on the same code.
 - **Written for reading without the code.** Each note is asked to say in plain words what behaves differently now, what
   could break or who is affected, and which test or command was run with its result, or “Not tested”. The session that
   made the change knows this best. Another session can only report what it can see.
 - **Look at something else meanwhile.** A request stays on the file, side and view you clicked. You can open another file,
   switch session, hide the Git panel or close its tab, also in WSL, and the notes are still saved for that file. The
-  request ends when the session ends, when the workspace is closed or switched, or after 30 minutes without use.
+  request ends when the session ends, when the workspace is removed or its WSL setup changes, or after 30 minutes without use.
 - **Add notes sends the request for you.** The session writes the notes, so the request appears in its terminal like any
   prompt, and its usual approvals apply. In a docked panel Desktop types it and presses Enter by itself, for Copilot on this
   computer and in WSL, and for Claude Code, Codex and Antigravity on this computer. It does so only when the session is idle
@@ -389,8 +389,8 @@ your repository under Desktop's app data.
   line numbers and check the preview. **Confirm reattachment** keeps the explanation and conversation together.
   After staging or unstaging, look for a group labelled with the previous side if a thread could not move with its code.
 - **Outdated explanations are replaced.** When the explained code changed, a new note for those lines takes the old one's
-  place and keeps the old text under **Previous explanations** (up to five). A note with a question is never replaced.
-  Reattach that one yourself.
+  place and keeps the old text under **Previous explanations** (up to five). A note with a question, or whose code moved elsewhere,
+  is never replaced. Reattach that one yourself.
 - **Refresh notes** asks the session to explain uncovered additions. Current notes and possible matches are skipped.
   To update one explanation, reattach it first if needed, then choose **Regenerate** on the inline note. Questions
   and answers stay in place. **Previous explanations** holds up to five earlier versions. At that limit Desktop

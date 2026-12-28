@@ -622,8 +622,9 @@ export class GitDiffNotesService {
     }
   }
 
-  /** The process that was asked is gone. One started in its place never got the request. */
+  /** The process that was asked is gone. One started in its place must not use the IDs that this one got. */
   endSession(sessionId: string): void {
+    this.sessionContexts.delete(sessionId)
     for (const ctx of [...this.requests.values()]) if (ctx.sessionId === sessionId) this.endRequest(ctx)
   }
 
@@ -1482,11 +1483,12 @@ export class GitDiffNotesService {
       if (uncovered && (side !== 'new' || !range.anchor?.changesOnly)) { skip('not-an-uncovered-addition'); continue }
       const overlap = bucket.notes.find(n => occupiesRange(n, undefined, side, startLine, endLine))
       if (overlap) { skip('already-noted', overlap); continue }
-      // The code under these was edited. A conversation stays with the person. An explanation alone gives way to the new one.
+      // An explanation whose own code was edited gives way to the new one. One with a conversation stays with the person, and
+      // so does one whose code still exists elsewhere, since other code only took its old lines.
       const outdated = bucket.notes.filter(n => !n.kind && n.stale && !n.unanchored && n.side === side &&
         rangesOverlap(n.startLine, n.endLine, startLine, endLine))
-      const conversation = outdated.find(n => n.thread.length > 0)
-      if (conversation) { skip('changed-note-reattach-first', conversation); continue }
+      const kept = outdated.find(n => n.thread.length > 0 || view.locations.get(n.id) !== 'changed')
+      if (kept) { skip('changed-note-reattach-first', kept); continue }
       if (uncovered) {
         const possible = unresolved.find(n => !outdated.includes(n) && !replaced.includes(n.id) && uncovered.possibleOverlap(n, startLine, endLine))
         if (possible) { skip('possible-match-reattach-first', possible); continue }
@@ -1588,13 +1590,18 @@ export class GitDiffNotesService {
       if (!ctx) {
         throw new Error('Stale or invalid contextId. Call current again to inspect the open diff.')
       }
+      // The workspace can go or the tab pass to another owner while this waits or reads.
+      const check = (): void => {
+        if (this.getSessionContext(sessionId, profileId, ownerId, ctx.id) !== ctx) throw new Error('Stale or invalid contextId. Call current again.')
+      }
       return this.enqueue(profileId, async () => {
+        check()
         // The panel may show another file or be hidden by now, so read this one without it.
         const reader = this.reads.hold(profileId)
         try {
           const snapshot = await reader.read(ctx.repoFolder, (id, repoId) =>
             this.loadAuthoritativeDiff(profileId, id, repoId, ctx.path, ctx.staged, ctx.wholeFile))
-          return await this.addToDiff(ctx, snapshot, request.notes, 'Call current again before adding notes.')
+          return await this.addToDiff(ctx, snapshot, request.notes, 'Call current again before adding notes.', check)
         } finally { reader.release() }
       })
     }

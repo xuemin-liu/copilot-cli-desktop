@@ -80,10 +80,7 @@ import {
   noteTurn,
   sessionStateOf,
 } from './main-git-runtime.js'
-import {
-  gitDiffNotesService,
-  wslQuestionEchoes,
-} from './main-git-notes.js'
+import { wslQuestionEchoes } from './main-git-notes.js'
 import { noteReviewActivity } from './main-automation.js'
 import { endAutomatic } from './main-followups.js'
 import { knownReviewerSessionIds } from './main-reviewer-tasks.js'
@@ -414,7 +411,6 @@ export function wireSessionEvents(id: string, session: PtySession, awaitingResum
     if (managedTabs.get(id)?.session === session) {
       // Not for a session a restart already replaced: the tab's open turn would be the new session's.
       noteTurn((turns) => turns.tabClosed(id))
-      gitDiffNotesService?.endSession(id)
       void projectToolService?.stopBridge(id).catch(error => logBrowserError(String(error)))
       void desktopControl?.unregister(id, 'Turned off: the session ended.').catch(error => logBrowserError(String(error)))
     }

@@ -566,7 +566,9 @@ for (const where of ['host', 'wsl'] as const) {
     assert.match(listed.diff, /new:1 \+new/)
     await h.gitNotesAction(id, report.profileId, { action: 'add', contextId, notes: [{ side: 'new', startLine: 1, endLine: 1, body: 'It says new now.' }] })
     assert.equal((await h.request<GitDiffNotesFileView>('desktop:git-notes-get', report.profileId, report.repoId, report.path, false, false)).notes.length, 1)
-    spawn.emitExit(0)
+    // A restart starts another process in the same tab, which must not use this ID either.
+    if (where === 'host') await h.request('desktop:restart-tab', id)
+    else spawn.emitExit(0)
     await waitFor(() => h.gitNotesAction(id, report.profileId, { action: 'list', contextId }).then(() => '', String),
       message => message.includes('Add notes again'), 'the request ends with its process')
   }))

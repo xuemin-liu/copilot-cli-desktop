@@ -2020,3 +2020,44 @@ test('a new explanation never replaces an outdated one with a conversation', asy
   assert.equal(notes.length, 2, 'the one without a conversation is not lost either')
   assert.equal(notes.find(n => n.id === kept.id)?.thread[0]?.id, questionId)
 })
+
+test('a new explanation keeps an older one whose code still exists elsewhere', async t => {
+  const fx = await notebook(t)
+  fx.setDiff(additions('first', 'return null', 'last'))
+  const kept = (await fx.add(2)).added[0]!
+  // The statement now appears twice, so Desktop cannot tell which one the note is for.
+  const text = additions('one', 'two', 'first', 'return null', 'return null', 'last')
+  fx.setDiff(text)
+  assert.equal((await fx.read()).notes[0]!.location, 'ambiguous')
+  const { scope } = await fx.service.prepareRefresh(10, fx.report, session[0], session[2], { mode: 'uncovered', diffHash: displayedHash(text) })
+  for (const contextId of [undefined, scope.contextId]) {
+    const result = await fx.add(2, 2, contextId, 'About other code')
+    assert.equal(result.skipped[0]?.reason, 'changed-note-reattach-first')
+    assert.equal(result.replaced, undefined)
+  }
+  assert.deepEqual((await fx.read()).notes.map(n => n.id), [kept.id])
+})
+
+test('notes asked for in the chat are not saved once their workspace, owner or process ended, even while they wait or read', async t => {
+  const fx = await notebook(t)
+  const readDiff = fx.deps.readRepoDiff
+  const endings: [string, () => void][] = [
+    ['workspace', () => fx.service.invalidateWorkspace(PROFILE)],
+    ['owner', () => { fx.tabs.get(TAB_A)!.ownerId = 'owner-b' }],
+    ['process', () => fx.service.endSession(session[0])],
+  ]
+  for (const [name, end] of endings) for (const during of ['wait', 'read']) {
+    fx.tabs.get(TAB_A)!.ownerId = 'owner-a'
+    fx.select()
+    const { contextId } = await fx.current()
+    if (during === 'read') fx.deps.readRepoDiff = async (...args) => { end(); return readDiff(...args) }
+    const adding = fx.add(11, 11, contextId)
+    if (during === 'wait') end()
+    await assert.rejects(adding, /Stale or invalid contextId/, `${name}, ${during}`)
+    fx.deps.readRepoDiff = readDiff
+    assert.equal(fx.held.size, 0)
+  }
+  fx.tabs.get(TAB_A)!.ownerId = 'owner-a'
+  fx.select()
+  assert.deepEqual((await fx.read()).notes, [])
+})

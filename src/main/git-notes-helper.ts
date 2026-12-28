@@ -99,7 +99,7 @@ export async function readBoundedStdin(
 
 const REQUEST_GUIDE = `When the request supplies an ID (notes-... or refresh-...), inspect it with list ID and pass that exact ID as contextId to add. It stays on the requested file while the person looks at something else, so never replace it with one from current. If the diff changed, run list with the same notes ID again. On expiry ask the person to choose the action again.
 For a Refresh notes request, regenerate only the specified note and exact range, or explain only uncovered contiguous new-side additions as requested. Leave possible matches for Reattach.
-A new explanation replaces an outdated (stale) one on the same lines. One with a conversation is never replaced: Desktop reports changed-note-reattach-first, and the person reattaches it.
+A new explanation replaces an outdated (stale) one on the same lines. One with a conversation, or whose code moved elsewhere, is never replaced: Desktop reports changed-note-reattach-first, and the person reattaches it.
 What to write in each note: ${NOTE_CONTENT}`
 
 /** Host and WSL helper scripts & instructions for notebook-style AI notes in the Git diff panel. */

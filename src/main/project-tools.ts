@@ -135,6 +135,8 @@ interface Options {
   /** Ask where to save a recording, from a page window, and write it there; false when the person cancels. */
   saveRecording?(window: BaseWindow, name: string, json: string): Promise<boolean>
   /** Notebook-style AI notes in the Git diff panel, shared by Host HTTP and WSL socket bridges. */
+  /** The helpers of this session's process stopped, because it ends or another one takes its place. */
+  bridgeStopped?(sessionId: string): void
   gitNotesAction?(sessionId: string, profileId: string, ownerId: string, request: unknown): Promise<unknown>
   changed(): void
   error(error: unknown): void
@@ -2703,6 +2705,7 @@ export class ProjectToolService {
     const bridge = this.bridges.get(sessionId)
     if (!bridge) return this.closingBridges.get(sessionId)
     this.bridges.delete(sessionId)
+    this.options.bridgeStopped?.(sessionId)
     const closing = this.closeBridge(bridge)
     this.closingBridges.set(sessionId, closing)
     try { await closing }

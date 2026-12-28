@@ -976,6 +976,7 @@ export function projectTools(): ProjectToolService {
     },
     saveRecording: (window, name, json) => saveBrowserRecording(window, name, json),
     gitNotesAction: (sessionId, profileId, ownerId, request) => gitDiffNotes().handleCliRequest(sessionId, profileId, ownerId, request),
+    bridgeStopped: sessionId => gitDiffNotesService?.endSession(sessionId),
     windows: {
       open: (profileId, tab, atCursor) => { toolWindows.open(profileId, tab, atCursor) }, close: id => toolWindows.close(id), focus: id => toolWindows.focus(id), window: id => toolWindows.window(id),
       flush: async id => {
