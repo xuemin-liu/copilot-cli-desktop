@@ -60,12 +60,13 @@ async function worktrees(cwd: string, runGit: RunGit, signal?: AbortSignal): Pro
   const legacy = result.exitCode === 129 && !result.cancelled && !result.timedOut && !result.stdoutTruncated
   if (legacy) result = await runGit({ cwd, args, kind: 'read', signal })
   const output = result.stdout.toString('utf8')
-  if (!complete(result) || !isUtf8(result.stdout) || (legacy ? !output.endsWith('\n\n') : !output.endsWith('\0\0') || /[\r\n]/.test(output))) {
+  const separator = legacy ? '\n' : '\0'
+  const endRecord = separator + separator
+  if (!complete(result) || !isUtf8(result.stdout) || !output.endsWith(endRecord)) {
     throw new Error('Incomplete worktree list')
   }
-  const text = output.replaceAll('\0', '\n')
-  const records = text.slice(0, -2).split('\n\n')
-  const entries = parseWorktrees(text, Infinity)
+  const records = output.slice(0, -2).split(endRecord)
+  const entries = parseWorktrees(output, Infinity, separator)
   if (records.length !== entries.length || entries.some((entry, i) => !records[i]?.startsWith('worktree ')
     || !hostPath.isAbsolute(entry.path) || (!entry.bare && (!entry.head || !!entry.branch === entry.detached)))) {
     throw new Error('Invalid worktree list')

@@ -310,6 +310,25 @@ test('a fresh worktree is removed with its branch, whatever the main checkout ha
   })
 })
 
+test('a sibling worktree with a multiline lock reason does not block idle cleanup', async t => {
+  await withWorktree(t, async (fixture, repo, worktree) => {
+    if (!supportsNulWorktreeList(fixture.plain, repo)) return t.skip('Git lacks NUL-delimited worktree listings')
+    const sibling = join(fixture.root, 'other checkout')
+    fixture.plain(repo, 'worktree', 'add', '-q', '--detach', sibling, 'HEAD')
+    const reason = 'Maintenance in progress\n\nworktree on removable storage'
+    fixture.plain(repo, 'worktree', 'lock', '--reason', reason, sibling)
+
+    const run: RunGit = request => fixture.runner.run(request)
+    const inspected = await inspectDesktopWorktree(worktree, run)
+    assert.ok(inspected)
+    assert.equal(worktreeCleanupDecision('safe', inspected), 'remove')
+    const removed = await removeDesktopWorktree(inspected, run, { trash: async () => assert.fail('unexpected trash') })
+    assert.equal(removed.branchDeleted, true)
+    assert.equal(existsSync(worktree), false)
+    assert.ok(fixture.plain(repo, 'worktree', 'list', '--porcelain', '-z').includes('locked ' + reason + '\0'))
+  })
+})
+
 test('ignored build output does not count as a change', async t => {
   await withWorktree(t, async (fixture, _repo, worktree) => {
     mkdirSync(join(worktree, 'build'))
@@ -468,7 +487,6 @@ test('a lock during trash stops unregister, branch and config cleanup and report
     })
     assert.ok(commands.length > 0)
     assert.ok(commands.every(command => command.kind === 'read' && command.args[1] === 'list' && command.cwd === inspected.mainPath))
-    assert.ok(branches(fixture, repo).includes(name))
     assert.ok(branches(fixture, repo).includes(name))
   })
 })
