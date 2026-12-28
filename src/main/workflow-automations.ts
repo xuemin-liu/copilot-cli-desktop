@@ -1,3 +1,5 @@
+import { automationSchedule, DEFAULT_AUTOMATION_SCHEDULE, type AutomationSchedule } from './automation-schedule.js'
+import { GithubPollBudget } from './workflow-followups.js'
 import { CheckoutFailure, validCheckoutDiagnostic, type CheckoutDiagnostic } from './checkout-failure.js'
 import { IssueAttempts, launchFailure, type IssueAttempt, type IssueCheckpoint } from './issue-launch-attempts.js'
 import { inspectAttempts, inspectGithub, issueNameMatches, issueTarget, type IssueEvidence, type IssueInspection, type IssueTarget } from './issue-launch-inspection.js'
@@ -18,6 +20,8 @@ export class AutomationLaunchRefused extends Error {
    */
   constructor(message:string,readonly needsPerson?:'start'|'rule',readonly checkoutFailure?:CheckoutDiagnostic){super(message)}
 }
+/** A project worker or tab filled during preflight. Its release can wake dispatch. */
+export class ProjectCapacityRefused extends AutomationLaunchRefused {}
 /** Refused because what the rule was about to work on is gone. It is refunded like any refusal, and never tried again. */
 export class AutomationSourceClosed extends AutomationLaunchRefused {}
 /** Only a temporary shortage of seats can be retried on a capacity notification. */
@@ -43,14 +47,21 @@ interface ReviewerHold {
   /** SQLite counts the start from reservation, and the host counts the worker from worktree creation. */
   phase:'reading'|'reserved'|'creating'|'committed'
 }
+class DraftRefused extends AutomationLaunchRefused {}
+class SourceReadRefused extends AutomationLaunchRefused {}
 class InvestigationEdited extends AutomationLaunchRefused {
   constructor(readonly latest:AutomationEvent){super('The issue changed. Review its updated text before starting.')}
 }
 
 const EXHAUSTED_NOTICE='Review this previously exhausted rule before enabling Automatic again.'
 const PROJECT_UNAVAILABLE='Check automatic work, project settings and available project slots.'
-export interface AutomationRule {owner?:string;held?:boolean;upgradeCutoff?:number;exhaustedOnUpgrade?:true;dailyLimit:DailyLimit;capacity?:ProjectCapacity;delivery?:IssueDelivery;pullReview?:PullReview;id:string;revision:string;projectId:string;scopeKey:string;repository:string;template:AutomationTemplate;actors:AutomationActor[];mode:'off'|'preview'|'automatic';seen:Record<string,string>;activatedAt:number;health:string;launches:number;day:number;dayLaunches:number}
+export interface AutomationRule {
+  /** A lower bound in the live view only. */
+  nextCheckAt?:number
+  owner?:string;held?:boolean;upgradeCutoff?:number;exhaustedOnUpgrade?:true;dailyLimit:DailyLimit;capacity?:ProjectCapacity;delivery?:IssueDelivery;pullReview?:PullReview;id:string;revision:string;projectId:string;scopeKey:string;repository:string;template:AutomationTemplate;actors:AutomationActor[];mode:'off'|'preview'|'automatic';seen:Record<string,string>;activatedAt:number;health:string;launches:number;day:number;dayLaunches:number}
 export interface AutomationPreview {delivery?:IssueDelivery;deliveryBranch?:string;pullReview?:PullReview;
+  /** A lower bound in the live view only. */
+  nextRetryAt?:number
   checkoutFailure?: CheckoutDiagnostic
   deliveryOutcome?:DeliveryOutcome
   /** The worktree of a pull request review, saved before it is made, so an interrupted start still names it. */
@@ -63,6 +74,9 @@ export interface AutomationPreview {delivery?:IssueDelivery;deliveryBranch?:stri
   /** The rule had used its starts for the day: this one waits until then, and its evidence is read again before it starts. */
   waitUntil?:number}
 export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectId?:string,ruleId?:string):void;ready(projectId:string):boolean; capacity?(projectId:string):{active:number;tabLimit:number};
+  schedule?:AutomationSchedule
+  budget?:GithubPollBudget
+  tabRefusal?(projectId:string):string|undefined
   reviewers?:DeliveryReviewers
   inspectIssue?(target:IssueTarget,report:IssueEvidence):Promise<void>
   deliveries?():LiveDelivery[]
@@ -107,6 +121,7 @@ function storedDelivery(value:unknown):IssueDelivery {
 
 const WORKTREE_NAME=/^desktop-[a-z0-9-]{1,60}$/
 const DRAFT_RECHECK_MS=120_000
+type LaunchWait = {kind:'daily';until:number} | {kind:'draft'|'retry';since:number}
 interface SourceFailure {count:number;retryAt:number;health:string}
 interface SourceRead extends AssignedIssueRead {explicit?:boolean;reserved?:boolean}
 interface PendingStart {key:string;rule:AutomationRule;controller?:AbortController;owner:string|undefined;manual:boolean;closed:boolean;draft:boolean}
@@ -122,11 +137,15 @@ const clean=(value:string,max:number):string=>{
 /** Person-owned rules. Source payloads cannot enable rules or change the fixed investigation launch profile. */
 export class WorkflowAutomations {
   private db:DatabaseSync;private discovering=false;private stopped=false;private timer:NodeJS.Timeout|null=null
-  private next=new Map<string,number>();private now:()=>number
+  private readonly pollStarted=new Map<string,number>()
+  private readonly now:()=>number
+  private readonly budget:GithubPollBudget
+  private preferences:AutomationSchedule
+  private readonly waitingProjects=new Set<string>()
   private pauseEpoch=0
   /** Assignment revisions survive Resume. Only a pause covering this rule cancels its in-flight reads and launches. */
   private readonly assignmentPauses=new Map<string,number>()
-  private readonly nextLaunch=new Map<string,number>()
+  private readonly nextLaunch=new Map<string,LaunchWait>()
   // Delivery setup borrows capacity only from other deliveries. Actual meetings claim their own seats later.
   private readonly reviewerHolds=new Map<string,ReviewerHold>()
   private occupiedSeats(pass=this.deliveryPass):number {
@@ -159,7 +178,10 @@ export class WorkflowAutomations {
   readonly workers:IssueDeliveryWorkers
   failed=false
   constructor(path:string,private host:AutomationHost){
-    this.now=host.now??Date.now;this.assignments=new AssignmentMemory(host.elapsed);this.db=new DatabaseSync(path)
+    this.now=host.now??Date.now
+    this.preferences=automationSchedule(host.schedule??DEFAULT_AUTOMATION_SCHEDULE)
+    this.budget=host.budget??new GithubPollBudget(this.now)
+    this.assignments=new AssignmentMemory(host.elapsed);this.db=new DatabaseSync(path)
     try{
       const version=(this.db.prepare('PRAGMA user_version').get() as {user_version:number}).user_version
       if(version!==0&&version!==1&&version!==2)throw new Error('Unsupported automation schema')
@@ -220,10 +242,64 @@ export class WorkflowAutomations {
     return {limit:row.concurrency,version:row.version}
   }
 
+  setSchedule(values:AutomationSchedule):void {
+    const previous=this.preferences
+    this.preferences=automationSchedule(values)
+    if(previous.automationDiscoverySeconds!==this.preferences.automationDiscoverySeconds ||
+       previous.automationRetrySeconds!==this.preferences.automationRetrySeconds)this.wake()
+  }
+
+  private checkRuleLimit():void {
+    const limit=this.preferences.automationRuleLimit
+    if(this.rules().length>=limit)throw new Error(`Automation rule limit reached (${limit}). Change it in Settings → Automation & Review.`)
+  }
+
+  private sourceDeadline(id:string):number {
+    return Math.max(this.sourceFailures.get(id)?.retryAt??0,this.budget.limitedUntil)
+  }
+  private discoveryDeadline(id:string):number {
+    const start=this.pollStarted.get(id)
+    return Math.max(start===undefined?0:start+this.preferences.automationDiscoverySeconds*1000,this.sourceDeadline(id))
+  }
+  private launchDeadline(id:string):number {
+    const wait=this.nextLaunch.get(id)
+    if(!wait)return 0
+    if(wait.kind==='daily')return wait.until
+    return wait.since+(wait.kind==='draft'
+      ? Math.max(DRAFT_RECHECK_MS,this.preferences.automationDiscoverySeconds*1000)
+      : this.preferences.automationRetrySeconds*1000)
+  }
+
   views():AutomationRule[] {
-    return this.rules().map(rule=>({...rule,capacity:{
-      ...this.projectLimits(rule.projectId),...(this.host.capacity?.(rule.projectId)??{active:0,tabLimit:0}),
-    }}))
+    return this.rules().map(rule=>{
+      const due=this.discoveryDeadline(rule.id)
+      const active=!this.stopped&&!this.failed&&rule.mode!=='off'&&!this.paused(rule.projectId)
+      return {...rule,...(active&&due>0?{nextCheckAt:due}:{}),capacity:{
+        ...this.projectLimits(rule.projectId),...(this.host.capacity?.(rule.projectId)??{active:0,tabLimit:0}),
+      }}
+    })
+  }
+
+  // A broadcast can update one worker while thousands of history records stay unchanged.
+  // Reuse only identical, already validated JSON for display. Never use this cache to launch.
+  private viewCache=new Map<string,AutomationPreview>()
+  previewViews(rules:AutomationRule[]):AutomationPreview[] {
+    const enabled=new Map(rules.filter(r=>r.mode==='automatic'&&!r.held&&!this.paused(r.projectId)).map(r=>[r.id,r.revision]))
+    const now=this.now()
+    const cache=new Map<string,AutomationPreview>()
+    const rows=this.db.prepare('SELECT p.value,w.outcome FROM previews p LEFT JOIN issue_workers w ON w.id=p.id ORDER BY p.rowid DESC').all()
+    const views=rows.map(row=>{
+      const value=row.value as string
+      const preview=this.viewCache.get(value)??this.previewValue(value)
+      if(cache.size<5000)cache.set(value,preview)
+      const outcome=deliveryOutcome(row.outcome)
+      const p=outcome?{...preview,deliveryOutcome:outcome}:{...preview}
+      if(this.stopped||this.failed||p.state!=='preview'||p.reviewRequired||p.needsPerson||enabled.get(p.ruleId)!==p.revision)return p
+      const due=Math.max(this.launchDeadline(p.id),this.sourceDeadline(p.ruleId),p.waitUntil??0)
+      return due>now?{...p,nextRetryAt:due}:p
+    })
+    this.viewCache=cache
+    return views
   }
 
   // An edit does not rotate the evidence revision. The project version protects
@@ -231,14 +307,14 @@ export class WorkflowAutomations {
   setLimits(id:string, revision:string, version:string, daily:unknown, concurrency:unknown, confirmed:unknown):void {
     if (!validDailyLimit(daily) || !validConcurrency(concurrency) || typeof confirmed!=='boolean')
       throw new Error('Invalid automation limits')
-    if (this.discovering || this.dispatchingRules.get(id)==='starting' || this.stopped || this.failed) throw new Error('Automation is busy. Try again shortly.')
+    if (this.pollingRules.has(id) || this.dispatchingRules.get(id)==='starting' || this.stopped || this.failed) throw new Error('Automation is busy. Try again shortly.')
     const rule=this.rules().find(r=>r.id===id)
     if (!rule || revision!==rule.revision) throw new Error('Rule changed. Review the limits again.')
     const current=this.projectLimits(rule.projectId)
     if (current.version!==version) throw new Error('Limits changed. Review them again.')
     if (!confirmed && (increasedLimit(rule.dailyLimit,daily) || concurrency>current.limit))
       throw new Error('Confirm the increase in automatic work.')
-    const previews=this.previews().filter(p=>p.ruleId===id && p.revision===revision)
+    const previews=this.previews(id).filter(p=>p.ruleId===id && p.revision===revision)
     if (previews.some(p=>p.state==='launching')) throw new Error('A session is launching. Try again shortly.')
     this.db.exec('BEGIN IMMEDIATE')
     try {
@@ -248,22 +324,31 @@ export class WorkflowAutomations {
         for (const p of previews) if (p.state==='preview' && p.waitUntil!==undefined) {
           const {waitUntil,...rest}=p
           this.writePreview(rest)
-          if (this.nextLaunch.get(p.id)===waitUntil) this.nextLaunch.delete(p.id)
+          if (this.nextLaunch.get(p.id)?.kind==='daily') this.nextLaunch.delete(p.id)
         }
       }
       this.db.exec('COMMIT')
     } catch (error) {this.db.exec('ROLLBACK');throw error}
+    if(increasedLimit(rule.dailyLimit,daily)||concurrency>current.limit)this.wake()
     this.host.changed()
   }
 
   rules():AutomationRule[]{return (this.db.prepare('SELECT value FROM rules ORDER BY rowid').all() as {value:string}[]).map(row=>this.ruleValue(row.value))}
-  previews():AutomationPreview[]{
-    const rows=this.db.prepare('SELECT p.value,w.outcome FROM previews p LEFT JOIN issue_workers w ON w.id=p.id ORDER BY p.rowid DESC').all()
+  previews(ruleId?:string):AutomationPreview[]{
+    const query='SELECT p.value,w.outcome FROM previews p LEFT JOIN issue_workers w ON w.id=p.id'
+    const rows=ruleId===undefined?this.db.prepare(query+' ORDER BY p.rowid DESC').all()
+      :this.db.prepare(query+' WHERE p.rule=? ORDER BY p.rowid DESC').all(ruleId)
     return rows.map(row=>{
       const preview=this.previewValue(row.value as string)
       const outcome=deliveryOutcome(row.outcome)
       return outcome ? {...preview,deliveryOutcome:outcome} : preview
     })
+  }
+  private waitingPreviews(ruleId?:string):AutomationPreview[]{
+    const query="SELECT value FROM previews WHERE json_extract(value,'$.state')='preview'"
+    const rows=ruleId===undefined?this.db.prepare(query+' ORDER BY rowid DESC').all()
+      :this.db.prepare(query+' AND rule=? ORDER BY rowid DESC').all(ruleId)
+    return rows.map(row=>this.previewValue(row.value as string))
   }
   paused(projectId?:string):boolean {
     const ids=projectId?['all',`project/${projectId}`]:['all']
@@ -293,7 +378,7 @@ export class WorkflowAutomations {
         if(rule.template!=='assigned-issue'||!affected(rule))continue
         if(paused)this.assignmentPauses.set(rule.id,epoch)
         // Make the first poll due, without lifting a source or launch retry delay.
-        else if(!this.paused(rule.projectId))this.next.delete(rule.id)
+        else if(!this.paused(rule.projectId))this.pollStarted.delete(rule.id)
       }
     }
     if(paused){
@@ -310,9 +395,9 @@ export class WorkflowAutomations {
     const scopeKey=this.host.scopeKey(projectId,delivery,pullReview)
     if(!scopeKey)throw new Error(pullReview?'Select a repository project whose settings allow edits. Read-only and plan mode cannot review':'Select a supported local project first')
     if(id&&!previous)throw new Error('Unknown automation rule')
-    if(!previous&&this.rules().length>=5)throw new Error('Five rules maximum')
-    const source=await this.host.source?.(projectId,repository,undefined,true)
-    const api=source?.api??this.host.api
+    if(!previous)this.checkRuleLimit()
+    const source=await this.host.source?.(projectId,repository,undefined,true,this.budget.record)
+    const api=this.counted(source?.api??this.host.api,source?.metered)
     const actors=await resolveAutomationActors(api,template,names)
     const asked=this.now()
     const events=pullReview?await this.listOpen(repository.toLowerCase(),source?.owner,()=>readAutomationEvents(api,repository,template,()=>this.waitingFor(repository.toLowerCase(),source?.owner)))
@@ -321,7 +406,7 @@ export class WorkflowAutomations {
     if(this.host.scopeKey(projectId,delivery,pullReview)!==scopeKey)throw new Error('Project settings changed; try again')
     const current=previous?this.rules().find(r=>r.id===id):undefined
     if(previous&&current?.revision!==previous.revision)throw new Error('Rule changed; try again')
-    if(!previous&&this.rules().length>=5)throw new Error('Five rules maximum')
+    if(!previous)this.checkRuleLimit()
     if(previous)this.host.interrupt(previous.projectId,previous.id)
     this.saveRule({...(source?.owner?{owner:source.owner}:{}),dailyLimit:current ? current.dailyLimit : DEFAULT_DAILY_LIMIT,...(delivery?{delivery}:{}),...(pullReview?{pullReview}:{}),id:previous?.id??randomUUID(),revision:randomUUID(),projectId,scopeKey,repository:repository.toLowerCase(),template,actors,mode:'preview',
       seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.activation(asked,pullReview),health:'preview',launches:current?.launches??0,day:current?.day??Math.floor(this.now()/86400000),dayLaunches:current?.dayLaunches??0})
@@ -355,19 +440,19 @@ export class WorkflowAutomations {
    * events were handled is kept, so no other rule starts the same event again.
    */
   async remove(id:string):Promise<void>{
-    if(this.discovering||this.dispatchingRules.get(id)==='starting')throw new Error('Automation is checking sources; try again shortly')
+    if(this.pollingRules.has(id)||this.dispatchingRules.get(id)==='starting')throw new Error('Automation is checking sources; try again shortly')
     const rule=this.rules().find(r=>r.id===id);if(!rule)throw new Error('Unknown rule')
-    if(this.previews().some(p=>p.ruleId===id&&p.state==='launching'))throw new Error('This rule is starting a session; delete it when that has finished')
+    if(this.previews(id).some(p=>p.ruleId===id&&p.state==='launching'))throw new Error('This rule is starting a session; delete it when that has finished')
     this.host.interrupt(rule.projectId,rule.id)
     this.db.exec('BEGIN IMMEDIATE')
     try{
-      for(const preview of this.previews().filter(p=>p.ruleId===id))this.nextLaunch.delete(preview.id)
+      for(const preview of this.previews(id).filter(p=>p.ruleId===id))this.nextLaunch.delete(preview.id)
       this.db.prepare('DELETE FROM previews WHERE rule=?').run(id)
       this.db.prepare('DELETE FROM observations WHERE rule=?').run(id)
       this.db.prepare('DELETE FROM rules WHERE id=?').run(id)
       this.db.exec('COMMIT')
     }catch(error){this.db.exec('ROLLBACK');throw error}
-    this.next.delete(id);this.sourceFailures.delete(id);this.assignmentPauses.delete(id)
+    this.pollStarted.delete(id);this.sourceFailures.delete(id);this.assignmentPauses.delete(id)
     this.host.changed()
   }
   async startPreview(id:string):Promise<void>{
@@ -537,14 +622,16 @@ export class WorkflowAutomations {
     if(this.stopped||this.failed)return
     const check=async(rule:AutomationRule)=>{
       if(this.stopped||this.failed||rule.mode==='off'||this.paused(rule.projectId))return
+      // Other rules can be edited or removed while this one waits for its turn.
+      if(!this.db.prepare("SELECT 1 FROM rules WHERE id=? AND json_extract(value,'$.revision')=?").get(rule.id,rule.revision))return
       const uninterrupted=this.pauseGuard(rule)
       this.pollingRules.add(rule.id)
       try {
-        if(Math.max(this.next.get(rule.id)??0,this.sourceFailures.get(rule.id)?.retryAt??0)<=this.now()){
+        if(this.discoveryDeadline(rule.id)<=this.now()){
           // Ask for assignment events on the first poll after Resume, even for a previously settled issue.
-          const reuse=!rule.held&&this.next.has(rule.id)&&!this.sourceFailures.has(rule.id)
-          this.next.set(rule.id,this.now()+120000)
+          const reuse=!rule.held&&this.pollStarted.has(rule.id)&&!this.sourceFailures.has(rule.id)
           const asked=this.now()
+          this.pollStarted.set(rule.id,asked)
           const events=await this.read(rule,{reuse}).catch(()=>null)
           if(this.stopped||this.failed||!events||!uninterrupted())return
           const current=this.rules().find(r=>r.id===rule.id)
@@ -571,21 +658,32 @@ export class WorkflowAutomations {
     // queued delivery whose rule has not reached dispatch yet. Break age ties by insertion order.
     if(this.host.reviewers&&rules.some(r=>r.delivery)){
       const automatic=new Map(rules.filter(r=>r.delivery&&r.mode==='automatic'&&!r.held&&!this.dispatchingRules.has(r.id)).map(r=>[r.id,r.revision]))
-      const waiting=this.previews().reverse().filter(p=>p.delivery&&p.state==='preview'&&automatic.get(p.ruleId)===p.revision)
+      const waiting=this.waitingPreviews().reverse().filter(p=>p.delivery&&automatic.get(p.ruleId)===p.revision)
       for(const p of waiting.sort((a,b)=>a.createdAt-b.createdAt))pass.queued.set(p.id,p)
     }
     const native=async()=>{for(const rule of rules)if(!rule.owner&&!this.stopped)await check(rule)}
-    await Promise.all([native(),...rules.filter(rule=>rule.owner).map(check)])
+    // Retain the old upper bound on simultaneous Linux source reads as the rule limit grows.
+    const linux=rules.filter(rule=>rule.owner)
+    const worker=async()=>{
+      while(linux.length&&!this.stopped&&!this.failed)await check(linux.shift()!)
+    }
+    await Promise.all([native(),...Array.from({length:Math.min(5,linux.length)},worker)])
   }
   private async dispatchPending(rule:AutomationRule,uninterrupted:()=>boolean,pass:DeliveryPass):Promise<void>{
     this.dispatchingRules.set(rule.id,'starting')
     try{
       // A refusal can leave a row eligible. Visit it once and leave new arrivals for the next pass.
-      const pending=this.previews().filter(p=>p.ruleId===rule.id&&p.revision===rule.revision&&p.state==='preview'&&!p.reviewRequired&&!p.needsPerson).reverse()
+      const pending=this.waitingPreviews(rule.id).filter(p=>p.revision===rule.revision&&!p.reviewRequired&&!p.needsPerson).reverse()
       if(rule.delivery)pending.sort((a,b)=>a.createdAt-b.createdAt)
       for(const {id} of pending){
-        if(this.stopped||this.failed||!uninterrupted()||this.backingOff(rule.id)||!this.ready(rule.projectId))return
-        if((this.nextLaunch.get(id)??0)>this.now())continue
+        if(this.stopped||this.failed||!uninterrupted()||this.backingOff(rule.id))return
+        if(this.launchDeadline(id)>this.now())continue
+        // Consumed waits cannot be revived by lengthening a preference after a later capacity refusal.
+        this.nextLaunch.delete(id)
+        if(!this.ready(rule.projectId)){
+          this.waitingProjects.add(rule.projectId)
+          return
+        }
         const latest=this.rules().find(r=>r.id===rule.id)
         if(latest?.revision!==rule.revision)return
         const preview=this.pendingPreview(latest,id)
@@ -597,7 +695,7 @@ export class WorkflowAutomations {
     }
   }
   private backingOff(id:string):boolean {
-    return (this.sourceFailures.get(id)?.retryAt??0)>this.now()
+    return this.sourceDeadline(id)>this.now()
   }
   private pendingPreview(rule:AutomationRule,id:string,manual=false):AutomationPreview|undefined {
     const row=this.db.prepare('SELECT value FROM previews WHERE id=?').get(id)
@@ -634,10 +732,26 @@ export class WorkflowAutomations {
     if(this.discovering)return
     this.wakePending=false
     this.waitingGroups.clear()
+    this.waitingProjects.clear()
     void this.tick().catch(()=>this.fail())
   }
-  /** Broadcasts also fire on unrelated UI activity. Only a real increase or an unused hold can wake work. */
-  reviewerCapacityChanged():void {this.wakeForReviewers(false)}
+  private wake():void {
+    // Broadcasts can run inside a transaction. Never enter the scheduler inline.
+    if(!this.timer||this.stopped||this.failed||this.wakePending)return
+    this.wakePending=true
+    if(!this.discovering)this.schedule(0)
+  }
+  /** Broadcasts also fire on unrelated UI activity. Wake only projects that were blocked. */
+  reviewerCapacityChanged():void {
+    if(!this.timer||this.stopped||this.failed||this.wakePending)return
+    for(const project of this.waitingProjects){
+      if(this.ready(project)&&!this.host.tabRefusal?.(project)){
+        this.wake()
+        return
+      }
+    }
+    this.wakeForReviewers(false)
+  }
   private wakeForReviewers(releasedHold:boolean):void {
     if(!this.timer||this.stopped||this.failed||this.wakePending||!this.waitingGroups.size||!this.host.reviewers)return
     const pool=this.host.reviewers,limit=pool.groupLimit(),free=pool.available()
@@ -646,9 +760,7 @@ export class WorkflowAutomations {
       const available=seats>limit?0:free
       this.waitingGroups.set(seats,available)
       if(available-held<seats||(!releasedHold&&available<=previous))continue
-      // Broadcasts can run inside a database transaction. Never enter the scheduler inline.
-      this.wakePending=true
-      if(!this.discovering)this.schedule(0)
+      this.wake()
       return
     }
   }
@@ -675,7 +787,7 @@ export class WorkflowAutomations {
   private atDailyLimit(rule:AutomationRule,preview:AutomationPreview,day:number,manual:boolean):boolean {
     if(rule.dailyLimit===null || startsToday(rule,day)<rule.dailyLimit) return false
     const waitUntil=(day+1)*UTC_DAY
-    this.nextLaunch.set(preview.id,waitUntil)
+    this.nextLaunch.set(preview.id,{kind:'daily',until:waitUntil})
     if(preview.waitUntil!==waitUntil)this.savePreview({...preview,waitUntil})
     if(manual)throw new Error(`This rule has started ${rule.dayLaunches} sessions today. It can start this one tomorrow.`)
     return true
@@ -701,13 +813,13 @@ export class WorkflowAutomations {
     const projectSlots=new Map<string,number>()
     for(const older of pass.queued.values()){
       if(older.id===preview.id||older.createdAt>preview.createdAt)break
-      if(older.ruleId===preview.ruleId||(this.nextLaunch.get(older.id)??0)>now||this.backingOff(older.ruleId))continue
+      if(older.ruleId===preview.ruleId||this.launchDeadline(older.id)>now||this.backingOff(older.ruleId))continue
       if(this.sourceStarting(older.key))continue
       let demand=demands.get(older.ruleId)
       if(!demand){
         const rule=rules.find(r=>r.id===older.ruleId)
         if(!rule||rule.revision!==older.revision)continue
-        const required=this.permitted(rule)&&this.host.ready(rule.projectId)
+        const required=this.permitted(rule)&&this.host.ready(rule.projectId)&&!this.host.tabRefusal?.(rule.projectId)
           ?pool.required(rule.projectId):undefined
         // A rule can have only one dispatch in progress. Its initial GitHub read precedes the durable charge.
         const reading=this.reviewerHolds.get(rule.id)?.phase==='reading'
@@ -778,6 +890,13 @@ export class WorkflowAutomations {
       return
     }
     if(this.atDailyLimit(rule,preview,Math.floor(this.now()/UTC_DAY),manual))return
+    const tabRefusal=this.host.tabRefusal?.(rule.projectId)
+    if(tabRefusal){
+      if(rule.mode==='automatic')this.waitingProjects.add(rule.projectId)
+      if(preview.refusal!==tabRefusal)this.savePreview({...preview,refusal:tabRefusal})
+      if(manual)throw new ProjectCapacityRefused(tabRefusal)
+      return
+    }
     const clearedLimit=preview.waitUntil!==undefined
     if(clearedLimit){const {waitUntil:_waited,...rest}=preview;preview=rest}
     let hold:ReviewerHold|undefined
@@ -792,9 +911,10 @@ export class WorkflowAutomations {
       if(!(error instanceof AutomationLaunchRefused)||!rule.delivery)throw error
       if(this.stopped||this.failed)return
       const refusal=clean(error.message,300)
-      if(clearedLimit||preview.refusal!==refusal)this.savePreview({...preview,refusal})
       if(error instanceof ReviewerCapacityRefused)shortage=error
-      else this.nextLaunch.set(preview.id,this.now()+120000)
+      else this.nextLaunch.set(preview.id,{kind:'retry',since:this.now()})
+      if(clearedLimit||preview.refusal!==refusal)this.savePreview({...preview,refusal})
+      else if(!shortage)this.host.changed()
     }finally{
       pass?.queued.delete(preview.id)
       if(hold)this.releaseReviewers(rule.id,hold)
@@ -817,6 +937,7 @@ export class WorkflowAutomations {
     try{events=await this.read(rule,check)}catch{return}
     if(!authorized()||(!manual&&this.backingOff(rule.id)))return
     if(!this.ready(rule.projectId,starting)){
+      if(rule.mode==='automatic')this.waitingProjects.add(rule.projectId)
       if(manual)throw new Error(PROJECT_UNAVAILABLE)
       return
     }
@@ -829,7 +950,8 @@ export class WorkflowAutomations {
     if(!event){this.savePreview({...preview,state:'stale'});return}
     if(event.draft||starting.draft){
       // Every waiting preview reads the source again, so a draft is asked about no more often than the source is polled.
-      this.nextLaunch.set(preview.id,this.now()+DRAFT_RECHECK_MS)
+      this.nextLaunch.set(preview.id,{kind:'draft',since:this.now()})
+      this.host.changed()
       if(manual)throw new Error('This pull request is a draft. It can start when it is ready for review.')
       return
     }
@@ -900,7 +1022,7 @@ export class WorkflowAutomations {
       },async()=>{
         if(!authorized())throw new AutomationLaunchRefused('Automatic work is paused or unavailable')
         const alone=rule.template==='assigned-issue'?{only:event.key}:{}
-        const latest=(await this.read(rule,{...alone,explicit:starting.manual,reserved:true}).catch(()=>{throw new AutomationLaunchRefused('GitHub could not be read')}))
+        const latest=(await this.read(rule,{...alone,explicit:starting.manual,reserved:true}).catch(()=>{throw new SourceReadRefused('GitHub could not be read')}))
           .find(e=>e.key===event.key&&e.version===event.version&&e.actorId===event.actorId&&e.viewer===event.viewer)
         if(!authorized())throw new AutomationLaunchRefused('Automatic work is paused or unavailable')
         if(!latest||starting.closed)throw new AutomationSourceClosed(rule.pullReview
@@ -910,7 +1032,7 @@ export class WorkflowAutomations {
           throw new InvestigationEdited(latest)
         if(!rule.pullReview&&(latest.head!==event.head||latest.branch!==event.branch))
           throw new AutomationLaunchRefused('The default branch changed. Check the updated checkout before retrying.')
-        if(latest.draft)throw new AutomationLaunchRefused('The pull request became a draft while Desktop checked the project')
+        if(latest.draft)throw new DraftRefused('The pull request became a draft while Desktop checked the project')
       },checkpoint?(stage,refs)=>{
         if(this.stopped)throw new Error('Automation stopped before recording the issue launch')
         checkpoint(stage,refs)
@@ -948,7 +1070,12 @@ export class WorkflowAutomations {
           }
           this.db.exec('COMMIT')
           if(closed)this.nextLaunch.delete(preview.id)
-          else if(!(error instanceof ReviewerCapacityRefused))this.nextLaunch.set(preview.id,this.now()+120000)
+          else if(error instanceof DraftRefused)this.nextLaunch.set(preview.id,{kind:'draft',since:this.now()})
+          else if(error instanceof ProjectCapacityRefused){
+            if(rule.mode==='automatic')this.waitingProjects.add(rule.projectId)
+          }else if(!(error instanceof ReviewerCapacityRefused||error instanceof SourceReadRefused)){
+            this.nextLaunch.set(preview.id,{kind:'retry',since:this.now()})
+          }
         }catch(failure){this.db.exec('ROLLBACK');throw failure}
         this.host.changed()
         if(error instanceof ReviewerCapacityRefused&&!starting.closed)return error
@@ -1014,21 +1141,33 @@ export class WorkflowAutomations {
     }
     this.saveRule({...current,health})
   }
+  private counted(api:GithubApi,metered=false):GithubApi {
+    if(metered)return api
+    return async(path,paged)=>{
+      this.budget.record(1)
+      const response=await api(path,paged)
+      if(paged&&Array.isArray(response)&&response.length>1)this.budget.record(response.length-1)
+      return response
+    }
+  }
   private async read(rule:AutomationRule,{explicit=false,reserved=false,...assigned}:SourceRead={}):Promise<AutomationEvent[]>{
     const prior=this.sourceFailures.get(rule.id)
     // WSL rechecks after creating the worktree. A reserved start must still verify its source,
     // without changing the poll's retry deadline or granting manual access.
     const preserveBackoff=reserved&&this.backingOff(rule.id)
     // A poll can have waited behind a PR listing that just failed, or for its source to open.
-    const available=()=>!this.stopped&&!this.failed&&(reserved||explicit||this.sourceFailures.get(rule.id)===prior||!this.backingOff(rule.id))
+    const available=()=>!this.stopped&&!this.failed&&(reserved||explicit||
+      (!this.budget.limited()&&(this.sourceFailures.get(rule.id)===prior||!this.backingOff(rule.id))))
     const list=async()=>{
       if(!available())throw new Error('Automation is unavailable')
       try{
-        const source=this.host.source ? await this.host.source(rule.projectId,rule.repository,rule.owner,explicit) : undefined
+        const source=this.host.source ? await this.host.source(rule.projectId,rule.repository,rule.owner,explicit,this.budget.record) : undefined
         if(!available())throw new Error('Automation is unavailable')
         if(source?.owner!==rule.owner)throw new WorkflowSourceError('GitHub polling changed. Edit and save this rule to establish a new baseline.')
-        return await readAutomationEvents(source?.api??this.host.api,rule.repository,rule.template,()=>this.waitingFor(rule.repository,rule.owner),{...assigned,memory:this.assignments})
+        const api=this.counted(source?.api??this.host.api,source?.metered)
+        return await readAutomationEvents(api,rule.repository,rule.template,()=>this.waitingFor(rule.repository,rule.owner),{...assigned,memory:this.assignments})
       }catch(error){
+        this.budget.backoff(error)
         if(!preserveBackoff)this.sourceFailed(rule,prior,error)
         throw error
       }
@@ -1066,7 +1205,7 @@ export class WorkflowAutomations {
     if(this.stopped||this.failed)return []
     const rules=this.pullRules(repository,owner),prefix=`github/${repository}/pull/`
     const pending=this.db.prepare('SELECT source FROM observations WHERE rule=? AND version=?')
-    const keys=[...this.previews().filter(p=>p.state==='preview'&&rules.get(p.ruleId)?.revision===p.revision).map(p=>p.key),
+    const keys=[...this.waitingPreviews().filter(p=>rules.get(p.ruleId)?.revision===p.revision).map(p=>p.key),
       ...[...rules.keys()].flatMap(rule=>(pending.all(rule,PENDING) as {source:string}[]).map(row=>row.source)),
       ...[...this.starting].filter(s=>s.owner===owner).map(s=>s.key)]
     return [...new Set(keys)].filter(key=>key.startsWith(prefix))
@@ -1086,7 +1225,7 @@ export class WorkflowAutomations {
     }
     const rules=this.pullRules(repository,owner)
     if(!rules.size)return
-    const closed=this.previews().filter(p=>p.state==='preview'&&rules.get(p.ruleId)?.revision===p.revision&&!open.has(p.key))
+    const closed=this.waitingPreviews().filter(p=>rules.get(p.ruleId)?.revision===p.revision&&!open.has(p.key))
     const pending=this.db.prepare('SELECT source FROM observations WHERE rule=? AND version=?')
     const known=this.db.prepare('SELECT 1 FROM observations WHERE rule=? AND source=?')
     const observed=[...rules.values()].map(rule=>{
@@ -1179,7 +1318,7 @@ export class WorkflowAutomations {
         this.db.exec('COMMIT')
       } catch(error) {this.db.exec('ROLLBACK');throw error}
       for(const start of this.starting)if(start.rule.id===rule.id)start.controller?.abort()
-      this.next.delete(rule.id);this.sourceFailures.delete(rule.id)
+      this.pollStarted.delete(rule.id);this.sourceFailures.delete(rule.id)
     } else this.writeRule(rule)
     this.host.changed()
   }

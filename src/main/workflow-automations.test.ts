@@ -8,7 +8,8 @@ import {DatabaseSync} from 'node:sqlite'
 import {mkdtemp,rm,readFile} from 'node:fs/promises'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
-import {WorkflowAutomations,AutomationLaunchRefused,deliveryScopeKey,type AutomationHost} from './workflow-automations.js'
+import {GithubPollBudget} from './workflow-followups.js'
+import {WorkflowAutomations,AutomationLaunchRefused,ProjectCapacityRefused,deliveryScopeKey,type AutomationHost} from './workflow-automations.js'
 import {AssignmentMemory,assignmentStillCurrent,readAutomationEvents} from './workflow-automation-source.js'
 import {GithubReadFailed} from './workflow-github.js'
 import {AutomationSessionCloses} from './automation-session-close.js'
@@ -1038,6 +1039,240 @@ function issueQueue(h:Awaited<ReturnType<typeof setup>>){
     return issue
   }
 }
+
+const fastSchedule={automationRuleLimit:20,automationDiscoverySeconds:60,automationRetrySeconds:30}
+
+test('the global rule limit applies only to new rules, including racing saves and restart',async()=>fixture(async h=>{
+  const add=(project='project',id?:string)=>h.store.configure(project,'owner/repo','default-ci',['actions'],id)
+  for(let i=0;i<19;i++)await add()
+  const held=barrier()
+  h.block(()=>held.wait)
+  const pending=add('other')
+  await flush()
+  await add()
+  held.release()
+  await assert.rejects(pending,/limit reached \(20\)/)
+  const reads=h.reads()
+  await assert.rejects(add('other'),/limit reached \(20\)/)
+  assert.equal(h.reads(),reads)
+  const first=h.store.rules()[0]!
+  await h.store.setMode(first.id,'automatic')
+  h.host.schedule={...fastSchedule,automationRuleLimit:1}
+  h.store.setSchedule(h.host.schedule)
+  h.reopen()
+  assert.equal(h.store.rules().length,20)
+  assert.equal(h.store.rules().find(r=>r.id===first.id)?.mode,'automatic')
+  h.fail(1)
+  await h.store.tick()
+  assert.equal(h.launches(),1)
+  await add('project',h.store.rules()[0]!.id)
+  await assert.rejects(add(),/limit reached \(1\)/)
+  h.store.setSchedule({...fastSchedule,automationRuleLimit:21})
+  await add()
+  assert.equal(h.store.rules().length,21)
+}))
+
+test('a lower rule limit is checked again after setup and an unrelated rule can be removed during discovery',async()=>fixture(async h=>{
+  const add=()=>h.store.configure('project','owner/repo','default-ci',['actions'])
+  await add()
+  h.block(async()=>h.store.setSchedule({...fastSchedule,automationRuleLimit:1}))
+  await assert.rejects(add(),/limit reached/)
+  h.store.setSchedule(fastSchedule)
+  await add()
+  const [first,second]=h.store.rules()
+  const held=barrier()
+  h.block(()=>held.wait)
+  const poll=h.store.tick()
+  try{
+    await flush()
+    await assert.rejects(h.store.remove(first!.id),/checking/)
+    h.store.setLimits(second!.id,second!.revision,'',1,1,true)
+    await h.store.remove(second!.id)
+  }finally{held.release();await poll}
+  assert.deepEqual(h.store.rules().map(r=>r.id),[first!.id])
+}))
+
+test('live settings during discovery coalesce into one wake and retain the poll origin',async t=>fixture(async h=>{
+  await assignedRule(h)
+  const held=barrier()
+  const start=h.host.now!()
+  h.block(()=>held.wait)
+  t.mock.timers.enable({apis:['setTimeout']})
+  const passes=t.mock.method(h.store,'tick')
+  h.store.start()
+  try{
+    await flush()
+    h.advance(65_000)
+    h.store.setSchedule({...fastSchedule,automationDiscoverySeconds:90})
+    h.store.setSchedule(fastSchedule)
+    assert.equal(h.store.views()[0]?.nextCheckAt,start+60_000)
+    assert.equal(passes.mock.callCount(),1)
+  }finally{held.release();await flush()}
+  t.mock.timers.tick(1);await flush()
+  assert.equal(passes.mock.callCount(),2)
+  assert.equal(h.store.views()[0]?.nextCheckAt,start+125_000)
+  assert.equal(h.store.rules()[0]?.nextCheckAt,undefined)
+  h.store.setSchedule({...fastSchedule,automationDiscoverySeconds:600})
+  const reads=h.reads()
+  t.mock.timers.tick(1);await flush()
+  h.advance(60_000);t.mock.timers.tick(10_000);await flush()
+  assert.equal(passes.mock.callCount(),4)
+  assert.equal(h.reads(),reads)
+  assert.equal(h.store.views()[0]?.nextCheckAt,start+665_000)
+  h.store.stop()
+  h.store.setSchedule(fastSchedule)
+  t.mock.timers.tick(60_000);await flush()
+  assert.equal(passes.mock.callCount(),4)
+  assert.equal(h.store.views()[0]?.nextCheckAt,undefined)
+}))
+
+test('live retry delay follows the refusal time through pause and resume without replaying an uncertain launch',async()=>fixture(async h=>{
+  await assignedRule(h)
+  h.assign()
+  let attempts=0
+  h.host.launch=async()=>{
+    if(++attempts===1)throw new AutomationLaunchRefused('Temporary refusal')
+    throw new Error('No receipt')
+  }
+  const retry=()=>h.store.previewViews(h.store.views())[0]?.nextRetryAt
+  const at=h.host.now!()
+  await h.store.tick()
+  assert.equal(retry(),at+120_000)
+  assert.equal(h.store.previews()[0]?.nextRetryAt,undefined)
+  h.advance(30_000)
+  h.store.setSchedule({...fastSchedule,automationRetrySeconds:600})
+  assert.equal(retry(),at+600_000)
+  await h.store.setPaused(true)
+  h.store.setSchedule(fastSchedule)
+  assert.equal(retry(),undefined)
+  assert.equal(h.store.views()[0]?.nextCheckAt,undefined)
+  await h.store.tick()
+  assert.equal(attempts,1)
+  await h.store.setPaused(false)
+  await h.store.tick()
+  assert.equal(attempts,2)
+  assert.equal(h.store.previews()[0]?.state,'uncertain')
+  h.reopen()
+  h.store.setSchedule(fastSchedule)
+  h.advance()
+  await h.store.tick()
+  assert.equal(retry(),undefined)
+  assert.equal(attempts,2)
+}))
+
+for(const block of ['project','tab','race'])test('capacity wakes only on release, without the transient delay: '+block,async t=>fixture(async h=>{
+  await assignedRule(h)
+  h.assign()
+  let full=block!=='race'
+  h.host.ready=()=>block!=='project'||!full
+  h.host.tabRefusal=()=>block!=='project'&&full?'No more tabs':undefined
+  const launch=h.host.launch
+  let raced=false
+  h.host.launch=async(...args)=>{
+    if(block==='race'&&!raced){
+      full=raced=true
+      throw new ProjectCapacityRefused('Last tab taken')
+    }
+    return launch(...args)
+  }
+  t.mock.timers.enable({apis:['setTimeout']})
+  const passes=t.mock.method(h.store,'tick')
+  h.store.start();await flush()
+  assert.equal(h.launches(),0)
+  assert.equal(h.store.rules()[0]?.dayLaunches,0)
+  assert.equal(h.store.previewViews(h.store.views())[0]?.nextRetryAt,undefined)
+  h.store.reviewerCapacityChanged()
+  t.mock.timers.tick(1);await flush()
+  assert.equal(passes.mock.callCount(),1)
+  full=false
+  h.store.reviewerCapacityChanged()
+  h.store.reviewerCapacityChanged()
+  t.mock.timers.tick(1);await flush()
+  assert.equal(passes.mock.callCount(),2)
+  assert.equal(h.launches(),1)
+  assert.equal(h.store.rules()[0]?.dayLaunches,1)
+}))
+
+test('preview snapshots reflect current updates and removals even with the history cache warm',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  h.assign()
+  await h.store.tick()
+  const views=()=>h.store.previewViews(h.store.views())
+  const preview=views()[0]!
+  assert.equal(views()[0]?.state,'preview')
+  await h.store.startPreview(preview.id)
+  assert.equal(views()[0]?.state,'started')
+  assert.equal(preview.state,'preview')
+  await h.store.remove(preview.ruleId)
+  assert.deepEqual(views(),[])
+}))
+
+test('more Linux rules share five discovery slots and a removed queued rule never polls',async()=>fixture(async h=>{
+  const held=barrier()
+  const checked:string[]=[]
+  let started=false
+  h.host.source=async project=>{
+    if(started){checked.push(project);await held.wait}
+    return {owner:'1'.repeat(64),api:h.host.api}
+  }
+  for(let i=0;i<7;i++)await h.store.configure(String(i),'owner/repo','default-ci',['actions'])
+  started=true
+  const first=h.store.tick()
+  try{
+    await flush()
+    assert.deepEqual(checked,['0','1','2','3','4'])
+    await h.store.remove(h.store.rules().at(-1)!.id)
+  }finally{held.release();await first}
+  assert.deepEqual(checked,['0','1','2','3','4','5'])
+}))
+
+test('a shared GitHub rate limit blocks competing rules independently of live schedule changes and source failures',async()=>fixture(async h=>{
+  const budget=h.host.budget=new GithubPollBudget(h.host.now)
+  h.reopen()
+  for(const project of ['one','two'])await h.store.configure(project,'owner/repo','default-ci',['actions'])
+  const at=h.host.now!(),api=h.host.api,before=budget.lastHour()
+  let calls=0
+  h.host.api=async(...args)=>{
+    if(++calls===1)throw new GithubReadFailed(429,true)
+    return api(...args)
+  }
+  await h.store.tick()
+  assert.equal(calls,1)
+  assert.equal(budget.lastHour(),before+1)
+  h.store.setSchedule(fastSchedule)
+  assert.deepEqual(h.store.views().map(r=>r.nextCheckAt),[at+300_000,at+300_000])
+  h.advance(299_999);await h.store.tick()
+  assert.equal(calls,1)
+  h.advance(1);await h.store.tick()
+  assert.equal(calls,9)
+  assert.equal(budget.lastHour(),before+9)
+  assert.ok(h.store.views().every(r=>r.nextCheckAt===at+360_000))
+}))
+
+test('metered Linux reads retain their worker counts and source errors delay only the failed rule',async()=>fixture(async h=>{
+  const budget=h.host.budget=new GithubPollBudget(h.host.now)
+  h.reopen()
+  let broken=false
+  h.host.source=async(project,_repo,_owner,_explicit,record)=>({
+    owner:'1'.repeat(64),metered:true,api:async(...args)=>{
+      record!(3)
+      if(broken&&project==='one')throw new Error('Offline')
+      return h.host.api(...args)
+    },
+  })
+  for(const project of ['one','two'])await h.store.configure(project,'owner/repo','default-ci',['actions'])
+  broken=true
+  const before=budget.lastHour(),at=h.host.now!()
+  await h.store.tick()
+  h.store.setSchedule(fastSchedule)
+  assert.equal(budget.lastHour(),before+15)
+  const due=(project:string)=>h.store.views().find(r=>r.projectId===project)?.nextCheckAt
+  assert.equal(due('one'),at+120_000)
+  assert.equal(due('two'),at+60_000)
+  h.advance(60_000);await h.store.tick()
+  assert.equal(budget.lastHour(),before+27)
+  assert.equal(due('one'),at+120_000)
+}))
 
 function barrier(){
   let release!:()=>void
@@ -2201,6 +2436,9 @@ test('an event over the daily limit waits for the next day, is read again, and s
   assert.equal(h.launches(),3)
   const held=h.store.previews().filter(p=>p.state==='preview')
   assert.equal(held.length,2)
+  h.store.setSchedule(fastSchedule)
+  assert.deepEqual(h.store.previewViews(h.store.views()).filter(p=>p.state==='preview').map(p=>p.nextRetryAt),
+    held.map(p=>p.waitUntil))
   // Asked for by hand the same day: refused with the reason, and still waiting.
   await assert.rejects(h.store.startPreview(held[0]!.id),/started 3 sessions today.*tomorrow/)
   assert.equal(h.store.previews().find(p=>p.id===held[0]!.id)?.state,'preview')
@@ -2239,8 +2477,9 @@ test('a rule can be deleted: its previews go, the sessions it started and its ha
   await h.store.configure('project','owner/repo','default-ci',['actions']);const first=h.store.rules()[0]!.id;await h.store.setMode(first,'automatic')
   h.advance();h.fail(1);await h.store.tick()
   assert.equal(h.launches(),1)
+  h.store.setSchedule({...fastSchedule,automationRuleLimit:5})
   for(let i=0;i<4;i++)await h.store.configure('project','owner/repo','default-ci',['actions'])
-  await assert.rejects(h.store.configure('project','owner/repo','default-ci',['actions']),/Five rules maximum/)
+  await assert.rejects(h.store.configure('project','owner/repo','default-ci',['actions']),/limit reached \(5\)/)
   const interrupts=h.interrupts()
   await h.store.remove(first)
   assert.equal(h.interrupts(),interrupts+1)
