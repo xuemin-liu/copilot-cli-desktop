@@ -301,11 +301,14 @@ comments and commit-message requests for review. Unattended automatic tasks rema
 - **Add to prompt** puts the selected diff in the prompt box of the active session. Nothing is sent: review it and press
   Enter. The text is kept under 11,000 characters and says how many lines were left out. With **Whole file** on, it still
   adds the changes with their usual context, not the whole file.
-- **Ask about one line.** Select **+** beside an added, deleted or context line, type your question and choose **Ask**.
+- **Ask about one line.** Select **+** beside an added, deleted or context line, type your question and choose **Ask** or press Enter.
+  Shift+Enter or Alt+Enter starts a new line. Esc cancels the edit.
   Desktop sends the question with the file, line number and nearby code to the active Copilot session. It uses the old
   number for a deletion. You can also open **✎** and ask without changing the saved comment. The question and answer
   appear under that line, in an existing matching thread if there is one. Choose **Ask follow-up** to continue or
   **Remove** to delete the thread. Desktop keeps these conversations in its app data, outside your repository.
+  If a running Copilot session has no Git notes helper, **Ask** is disabled. When the shortcut says to read the
+  reply in the CLI, Enter sends there directly. That shortcut does not create an inline conversation.
 - **If Ask cannot send.** Use a docked Git panel with a running local or WSL Copilot session. Desktop checks the
   displayed diff and waits for the paste to appear in an idle, empty prompt before pressing Enter. If the prompt is
   busy or already contains text, your draft stays in the editor for **Retry**. If the diff changes, copy the draft
@@ -314,7 +317,8 @@ comments and commit-message requests for review. Unattended automatic tasks rema
 - **Review a question before sending.** Choose **Add to prompt** in the line editor to save a comment and put it with
   the selected code in the CLI prompt. Press Enter there to send. **Add comments to prompt** includes this comment
   again along with the others saved for the file.
-- **Comments on diff lines.** Choose **Save** or press Ctrl+Enter to collect comments for later. Esc cancels the edit.
+- **Comments on diff lines.** Choose **Save** or press Ctrl+Enter (Cmd+Enter on Mac) to collect comments for later.
+  A blank edit cannot overwrite a comment. Choose **Remove** to delete it.
   An existing comment shows **✎** and can be edited or removed. Comments collect under
   the diff with a count, **Add comments to prompt** and **Clear**. **Add comments to prompt** puts a numbered list in the
   prompt box, each item naming its line ("Line 45" in the new file, "Old line 12" for a deleted line) and quoting the diff
@@ -355,9 +359,10 @@ your repository under Desktop's app data.
   and a message says why: the session is busy, the box already has text, the prompt could not be recognized, or the Git tab is
   in its own window. Press Enter to send it. If you switch file or session meanwhile, nothing is submitted.
   Keys you type during this moment are passed on after the request, or shown above the terminal to copy if it could not be confirmed.
-- **Ask follow-up questions inline.** Click **Ask** or **Ask follow-up** on an AI Note, type your question and choose
-  **Confirm & Send**. The same checks apply as for a line question. For other local CLIs and detached local Git windows,
-  the AI Note editor offers **Add to prompt** for manual submission.
+- **Ask follow-up questions inline.** Click **Ask** or **Ask follow-up** on an AI Note, type your question and press
+  Enter or choose **Confirm & Send**. Ctrl+Enter (Cmd+Enter on Mac) also confirms. Shift+Enter or Alt+Enter starts
+  a new line. Esc cancels the question. The same checks apply as for a line question. For other local CLIs and
+  detached local Git windows, the AI Note editor offers **Add to prompt** for manual submission.
 - **Waiting for a reply.** A sent question stays pending until the CLI calls the Git notes helper’s `reply` command
   with the thread and question IDs. A reply printed only in the terminal cannot update the panel. If the helper fails,
   you can ask the same session to retry the helper call or remove the pending question.

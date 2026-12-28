@@ -133,7 +133,7 @@ export function sessionTaskAvailability(tabId:string,needsWrite=true):SessionTas
   return sessionTaskDecision({status:tab.status,activity:session.activity,promptVisible:session.recentOutputText.includes('open sidebar'),preset:tab.sessionPermissionPreset,
     sideChat:tab.sideChat===true,remote:tab.remote,cli:tab.cli,draft:!draft.empty,recentInput:!draft.quiet(),picker:draft.beforeFirstEnter,dialog:sessionDialogMayBeOpen(tabId),typing:heldInput.has(tabId),bracketedPaste:session.bracketedPaste},needsWrite)
 }
-export function sendSessionTask(tabId: string, text: string, needsWrite = true, hooks?: {beforePaste():boolean;beforeEnter():boolean;aborted():void;maximumChars?:number}): SessionTaskSend {
+export function sendSessionTask(tabId: string, text: string, needsWrite = true, hooks?: {beforePaste():boolean;beforeEnter():boolean;aborted():void;submitted?():void;maximumChars?:number}): SessionTaskSend {
   if(!hooks&&(automaticTurns.has(tabId)||meetingJournalTurns.has(tabId)||desktopSendTurns.has(tabId)||desktopSendsStarting.has(tabId)))return {result:'busy',message:'An automatic task turn is still running.'}
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
   const managed = managedTabs.get(tabId)
@@ -162,7 +162,7 @@ export function sendSessionTask(tabId: string, text: string, needsWrite = true, 
   // Copilot needs a moment to take a large paste before Enter submits it.
   scheduleHeldInput(held,() => {
     if (holding() && sameSessionRecipient(tabId,session,recipientId)) {
-      if(!hooks||hooks.beforeEnter()){session.write('\r'); promptDrafts.get(tabId)?.note('\r'); promptDrafts.get(tabId)?.commandOpensNoDialog()}
+      if(!hooks||hooks.beforeEnter()){session.write('\r'); promptDrafts.get(tabId)?.note('\r'); promptDrafts.get(tabId)?.commandOpensNoDialog();hooks?.submitted?.()}
       else {session.write('\x03');draft.note('\x03');hooks.aborted();noteTurn((turns) => turns.sendAborted(tabId))}
     } else {if(holding())cancelHeldInput(tabId,true);hooks?.aborted();noteTurn((turns) => turns.sendAborted(tabId))}
     release()

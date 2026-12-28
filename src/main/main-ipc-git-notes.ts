@@ -11,6 +11,7 @@
 import { ipcMain } from 'electron'
 import { isSessionTabId } from './external-targets.js'
 import type {
+  GitLineAskOutcome,
   GitNoteAskOutcome,
   GitNoteAskRequest,
   GitNotesRequestOutcome,
@@ -103,7 +104,7 @@ export function registerGitNoteIpc(): void {
     }
     const detached = toolWindows.forSender(event.sender)?.kind === 'git'
     if (detached && tab.wslDistro) return refused('Return this Git tab to the panel to send to a WSL session.')
-    if (gitNotesRequests.has(tabId)) return refused('A request for notes is already being sent to this session.')
+    if (gitNotesRequests.has(tabId)) return refused('A Git diff request is already being sent to this session.')
     const senderId = event.sender.id
     const repo = gitNotesRepo(asked.profileId, senderId, asked.repoId)
     if (!repo) return refused('This repository is no longer available. Rescan repositories and try again.')
@@ -118,6 +119,51 @@ export function registerGitNoteIpc(): void {
       if (outcome.result === 'paste') return { ...outcome, prompt }
       if (!outcome.typed) return { result: outcome.result }
       // Kept here, because the Git panel and any window can move or close before this answer arrives.
+      keepUnsentInput(tabId, outcome.typed)
+      return { result: outcome.result, typed: true }
+    } finally { gitNotesRequests.delete(tabId) }
+  })
+
+  ipcMain.handle('desktop:git-line-ask', async (event, report: unknown, tabId: unknown, anchor: unknown, question: unknown): Promise<GitLineAskOutcome> => {
+    const asked = validGitDiffContext(event, report)
+    if (!isSessionTabId(tabId) || typeof (report as Record<string, unknown>).staged !== 'boolean'
+      || typeof (report as Record<string, unknown>).wholeFile !== 'boolean') throw new Error('Invalid line question request')
+    const refused = (message: string): GitLineAskOutcome => ({ result: 'refused', message })
+    const { profileId, repoId, toolTabId } = asked
+    const senderId = event.sender.id
+    const initialTab = tabsState.tabs.find(tab => tab.id === tabId && tab.workspaceProfileId === profileId)
+    const session = managedTabs.get(tabId)?.session
+    const eligible = (): boolean => {
+      const tab = tabsState.tabs.find(candidate => candidate.id === tabId && candidate.workspaceProfileId === profileId)
+      // gitNotesOwner verifies the workspace and excludes remote, side chat and reviewer sessions without requiring a bridge.
+      return !!tab && !tab.cli && !!projectTools().gitNotesOwner(tabId, profileId)
+        && ownsActiveSession(event, tabId, profileId)
+    }
+    if (initialTab?.status !== 'running' || !session || !eligible()) return refused('Open an active, docked Host or WSL Copilot session to send a line question.')
+    const recipient = initialTab.lastSessionId
+    // Enter may explicitly target the CLI when the tab lacks a reply helper. Never fall back here from an inline Ask.
+    const read = gitNotesReadiness(tabId, session, eligible, 'cli-only')
+    const panel = projectTools().resolveGitTab(profileId, toolTabId, senderId)
+    const repo = gitNotesRepo(profileId, senderId, repoId)
+    if (!panel || panel.detached || !repo || (panel.ownerId && panel.ownerId !== projectTools().gitNotesOwner(tabId, profileId))) {
+      return refused('Open this diff in the current session’s Git panel and try again.')
+    }
+    if (gitNotesRequests.has(tabId)) return refused('A Git diff request is already being sent to this session.')
+    gitNotesRequests.add(tabId)
+    try {
+      const prompt = await gitDiffNotes().prepareLineQuestion(senderId, asked, anchor, question)
+      const current = projectTools().resolveGitTab(profileId, toolTabId, senderId)
+      if (!eligible() || !sameSessionRecipient(tabId, session, recipient) || !current || current.detached
+        || current.ownerId !== panel.ownerId || gitNotesRepo(profileId, senderId, repoId)?.folder !== repo.folder) {
+        return refused('The session or Git panel changed before the question could be sent.')
+      }
+      const outcome = await submitGitNotesRequest(tabId, session, prompt, read, () => 'same', !!initialTab.wslDistro)
+      if (outcome.result === 'paste') {
+        if (outcome.reason === 'busy') return refused('Copilot is busy. Wait for it to finish and try again.')
+        if (outcome.reason === 'draft') return refused('The CLI prompt already contains text. Review it before trying again.')
+        return refused('Desktop could not verify an idle, empty Copilot prompt. Check the session and try again.')
+      }
+      if (!outcome.typed) return { result: outcome.result }
       keepUnsentInput(tabId, outcome.typed)
       return { result: outcome.result, typed: true }
     } finally { gitNotesRequests.delete(tabId) }
@@ -193,7 +239,7 @@ export function registerGitNoteIpc(): void {
     if (gitNotesRequests.has(tabId)) return refuse('A request is already being sent to this session.')
     gitNotesRequests.add(tabId)
     try {
-      const read = gitNotesReadiness(tabId, session, sameOwner, true)
+      const read = gitNotesReadiness(tabId, session, sameOwner, 'inline')
       const reason = manual ? null : notesRequestBlocker(read())
       if (reason) return blocked(reason)
       const created = await notes.createQuestionFromUi({ ...asked, tabId, target, question, diffHash, senderId, recipientId })

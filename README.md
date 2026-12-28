@@ -28,7 +28,8 @@ handle, only input/output/resize events.
   WSL, temporary reviewers and other CLIs. If **Tasks** shows **Check tracking**, expand it for the affected session
   and update the outcome manually. See [task diagnostics](docs/workflow-capabilities.md#task-diagnostics).
 - **Review and fix pull requests from chat**. Type __fix-pr__ in one project chat and __review-pr__ in another. Each uses the current branch’s PR, or you can supply its number or URL. The reviewer posts findings, the author pushes fixes and replies, and the reviewer checks the updated commit. Desktop includes both commands and their watcher. [PR workflows](docs/workflow-followups.md#starting-from-chat)
-- **Automation → Fix issue with deliver-pr** starts an interactive CLI session in a new worktree for a newly assigned GitHub issue. Pick a local repository project, enter `owner/repo`, choose the assignment trigger and list trusted assigners. Select an available CLI, model and supported reasoning effort, then save in **Preview**. Start a matching preview yourself or choose **Enable Automatic for new events**. Existing assignments are skipped. Editing returns the rule to Preview.
+- **Automation → Fix issue with deliver-pr** starts an interactive CLI session in a new worktree for a newly assigned GitHub issue. Pick a local repository project, enter `owner/repo`, choose the assignment trigger and list trusted assigners. Select an available CLI, model and supported reasoning effort, then save in **Preview**. Start a matching preview yourself or choose **Enable Automatic for new events**. Editing returns the rule to Preview.
+  - **Resume** keeps pending work and picks up eligible assignments made during a pause. **Automatic** can start them once both project and global pauses are lifted. Enabling a rule, including after **Off**, skips existing assignments. See [pausing assignment rules](docs/workflow-automations.md#pausing-assignment-rules).
   - Desktop must be running with GitHub CLI signed in. Each session starts from the default branch's current commit on GitHub, fetched when needed, so your own checkout can be behind or have unsaved work. Its `origin` needs matching fetch and push destinations. Check **Preview history** for a blocked start or the session branch. Review changes to project settings by editing and saving the rule again.
   - **Merge and cleanup.** Starting `deliver-pr` manually or through automation authorizes it to merge that task’s PR after reviews and checks pass, then delete its task branches when safe. This applies to new starts from existing rules and pending previews, even if the rule previously required separate approval. Running sessions keep their original instructions. Local branches still checked out in a worktree are kept.
   - The session uses the same permission limits as project schedules. It can edit files, test, push a task branch and open a PR. Check **Needs you** for approval requests. Pausing prevents new launches and leaves existing delivery tabs open. Open **Limits** on a saved rule to change its daily starts (default three per UTC day, or choose Unlimited) and shared project concurrency (default two). Rules have no lifetime start limit.
@@ -126,6 +127,19 @@ handle, only input/output/resize events.
   On native Linux you can start a separate virtual X11 display in each worktree session. Launch test apps through
   that session’s helper so they can run side by side without covering each other. Use test data only. The Linux
   helper cannot recognize password fields. **Stop** closes the apps on that display.
+- **Preview GitHub PR** in the session toolbar (Ctrl+Shift+P, or Cmd+Shift+P on macOS) looks for open pull requests
+  when you open it. Choose a current-branch match, filter loaded PRs by title or number, or use **Load more**.
+  Enter a number such as `42` or `#42` to preview any PR in the displayed repository, including closed or merged PRs.
+  A full URL such as `https://github.com/owner/repo/pull/42` and links visible in the terminal also work.
+  Use the arrow keys and Enter to select a result. Escape closes the preview and returns focus to the session.
+  - Desktop uses the GitHub `origin` of the project root or its verified session worktree. It matches the exact local
+    branch name against PRs from that same repository. If the branch was pushed under another name, browse the list.
+    For a PR from your fork into an upstream repository, enter its full URL. Changing directories inside the CLI
+    does not change the lookup. A project opened at a subfolder without its own Git entry can still use URLs.
+  - Sign in with GitHub CLI. In WSL, run `gh auth login` in the session's distribution. WSL previews use that
+    distribution's account, including for links. Desktop asks before reading another repository or a URL when the
+    workspace repository is unknown. Preview reads the PR details and current-head checks without starting a review,
+    posting to GitHub or changing files.
 - **Git panel** (Ctrl+Shift+G) shows the repositories in your project folder beside the
   session: branch, changed files, diffs and history, updated as Copilot works. It can
   add a diff, comments on its lines, or a request for a commit message, to the prompt box. It can stage and
@@ -1460,6 +1474,7 @@ Select **WSL · distribution** in the session header to see which controls are a
 Neither window width nor tab visibility changes which features the session supports.
 
 In the main window, the branch icon opens **Git**, the globe opens **Browser**, and **↻** restarts the session.
+The single speech bubble opens **Chat**.
 The overlapping speech bubbles open [Fork into side chat](#side-chats-in-wsl) for a running Copilot CLI, Claude Code or Codex session.
 Antigravity offers [Fork into new tab](#fork-an-antigravity-conversation).
 You can also open the session in a separate window or close it. In the separate window, the globe brings the session’s browser page forward.

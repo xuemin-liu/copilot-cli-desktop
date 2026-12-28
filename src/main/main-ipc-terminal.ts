@@ -9,14 +9,28 @@
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
+import { randomUUID } from 'node:crypto'
+import type {
+  WslRequest,
+  WslResponse,
+} from './wsl-protocol.js'
 import {
+  isTerminalPullRepository,
   parseTerminalPullUrl,
+  type TerminalPullDiscovery,
+  type TerminalPullPage,
   type TerminalPullPreview,
+  type TerminalPullTarget,
 } from './terminal-pr-preview-types.js'
 import {
   authorizeTerminalPullPreview,
+  checkedPullList,
+  checkedPullPreview,
+  isPullPage,
   readTerminalPullPreview,
+  readTerminalPulls,
   terminalPullRepository,
+  terminalPullWorkspace,
 } from './terminal-pr-preview.js'
 import { workspaceIdentity } from './wsl-location.js'
 import {
@@ -24,6 +38,7 @@ import {
   BrowserWindow,
   clipboard,
   dialog,
+  type IpcMainInvokeEvent,
   ipcMain,
   Menu,
 } from 'electron'
@@ -42,6 +57,7 @@ import {
   showSessionLog,
 } from './main-window-tray.js'
 import { assertMainWindowSender } from './main-file-tabs.js'
+import { gitTrustStore } from './main-git-runtime.js'
 import {
   managedTabs,
   sessionOutputSequences,
@@ -54,7 +70,10 @@ import {
   terminalPullRequests,
 } from './main-session-windows.js'
 import { pendingFanOutPastes } from './main-session-launch.js'
-import { createSessionTab } from './main-session-start.js'
+import {
+  createSessionTab,
+  wslSessionClient,
+} from './main-session-start.js'
 import {
   heldInput,
   terminalSizes,
@@ -154,39 +173,90 @@ export function registerTerminalIpc(): void {
       { label: 'Copy', click: () => clipboard.writeText(text) },
     ]).popup(owner ? { window: owner } : {})
   })
-  ipcMain.handle('desktop:terminal-pr-preview', async (event, tabId: unknown, id: unknown, url: unknown, processId: unknown): Promise<TerminalPullPreview> => {
-    assertTrustedIpcSender(event)
-    const target = parseTerminalPullUrl(url)
-    if (!isSessionTabId(tabId) || typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id) || !target) return { kind: 'unavailable' }
+  type PullAction = { page: TerminalPullPage | null } | { target: TerminalPullTarget }
+  const localPullRuntime = async () => {
+    const runner = await meetingGitRunner()
+    return runner && { runner, trust: gitTrustStore() }
+  }
+  async function requestPull(event: IpcMainInvokeEvent, tabId: unknown, id: unknown, processId: unknown,
+    action: PullAction): Promise<TerminalPullPreview | TerminalPullDiscovery> {
+    const failure = (kind: 'unavailable' | 'cancelled') => 'page' in action ? { kind, workspace: null } : { kind }
+    if (!isSessionTabId(tabId) || typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) return failure('unavailable')
     const context = terminalPullContext(event, tabId)
-    if (!context || context.tab.processId !== processId) return { kind: 'cancelled' }
+    if (!context || context.tab.processId !== processId) return failure('cancelled')
+    const { profile, tab, folder, eligible } = context
+    // An invalid Linux session cannot read even a confirmed URL. Do not prompt or switch accounts.
+    if (tab.invalidWslWorktree || tab.wslDistro !== profile.wsl?.name) return failure('unavailable')
     terminalPullRequests.get(tabId)?.controller.abort()
     const controller = new AbortController()
+    const { signal } = controller
     const current = () => !controller.signal.aborted && terminalPullContext(event, tabId)?.identity === context.identity
     const entry = { id, sender: event.sender, controller, current }
     terminalPullRequests.set(tabId, entry)
     const destroyed = () => controller.abort()
     event.sender.once('destroyed', destroyed)
+    const linuxRead = async <T extends Extract<WslRequest, { op: 'terminal-pr-origin' | 'terminal-pr-list' | 'terminal-pr-detail' }>>(request: T): Promise<WslResponse<T>> => {
+      if (!current()) throw new Error('Session changed')
+      const client = await wslSessionClient(profile, tab.wslWorktree?.path, tab.id)
+      const cancel = () => { void client.call({ op: 'terminal-pr-cancel', key: request.key }).catch(() => undefined) }
+      try {
+        const result = await client.call(request, () => {
+          if (!current()) throw new Error('Session changed')
+          signal.addEventListener('abort', cancel, { once: true })
+        })
+        if (!current()) throw new Error('Session changed')
+        return result
+      } finally { signal.removeEventListener('abort', cancel) }
+    }
     try {
-      const authorized = await authorizeTerminalPullPreview(target, current,
-        () => terminalPullRepository(context.folder, context.tab.launchWorktreePath, controller.signal, meetingGitRunner), async repository => {
+      if ('page' in action) {
+        const { page } = action
+        if (!eligible) return { kind: 'unknown', workspace: null }
+        if (profile.wsl) return checkedPullList(await linuxRead({ op: 'terminal-pr-list', page, key: randomUUID() }), page)
+        const workspace = await terminalPullWorkspace(folder, tab.launchWorktreePath, signal, localPullRuntime,
+          context.autoWorktree === undefined ? {} : { autoWorktree: context.autoWorktree })
+        return await readTerminalPulls(workspace, page, app.getPath('userData'), signal, current)
+      }
+      const { target } = action
+      let expectedOrigin: string | null = null
+      const workspaceRepository = async () => {
+        if (!eligible) return null
+        if (!profile.wsl) return terminalPullRepository(folder, tab.launchWorktreePath, signal, localPullRuntime)
+        expectedOrigin = await linuxRead({ op: 'terminal-pr-origin', key: randomUUID() })
+        if (expectedOrigin !== null && !isTerminalPullRepository(expectedOrigin)) throw new Error('Invalid origin')
+        return expectedOrigin
+      }
+      const authorized = await authorizeTerminalPullPreview(target, current, workspaceRepository, async repository => {
         const owner = BrowserWindow.fromWebContents(event.sender)
         if (!owner) return false
         const consent = await dialog.showMessageBox(owner, {
           type: 'question', title: 'Preview GitHub PR', message: `Read ${target.owner}/${target.repository} with your signed-in GitHub account?`,
-          detail: `Workspace repository: ${repository ?? 'Unknown'}\n${target.url}`,
+          detail: `${profile.wsl ? 'GitHub CLI in ' + profile.wsl.name + '\n' : ''}Workspace repository: ${repository ?? 'Unknown'}\n${target.url}`,
           buttons: ['Cancel', 'Preview'], defaultId: 0, cancelId: 0, signal: controller.signal,
         })
         return consent.response === 1
       })
       if (!authorized) return { kind: 'cancelled' }
+      if (profile.wsl) return checkedPullPreview(await linuxRead({ op: 'terminal-pr-detail', key: randomUUID(),
+        url: target.url, ...(eligible ? { expectedOrigin } : {}) }))
       return await readTerminalPullPreview(target, app.getPath('userData'), controller.signal, current)
     } catch {
-      return { kind: current() ? 'unavailable' : 'cancelled' }
+      return failure(current() ? 'unavailable' : 'cancelled')
     } finally {
       event.sender.removeListener('destroyed', destroyed)
       if (terminalPullRequests.get(tabId) === entry) terminalPullRequests.delete(tabId)
     }
+  }
+  ipcMain.handle('desktop:terminal-pr-list', (event, tabId: unknown, id: unknown, page: unknown, processId: unknown) => {
+    assertTrustedIpcSender(event)
+    if (page !== null && !isPullPage(page)) return { kind: 'unavailable', workspace: null }
+    return requestPull(event, tabId, id, processId, { page })
+  })
+  ipcMain.handle('desktop:terminal-pr-preview', (event, tabId: unknown, id: unknown, url: unknown, processId: unknown) => {
+    assertTrustedIpcSender(event)
+    const target = parseTerminalPullUrl(url)
+    if (!target) return { kind: 'unavailable' }
+    return requestPull(event, tabId, id, processId, { target })
   })
   ipcMain.handle('desktop:cancel-terminal-pr-preview', (event, tabId: unknown, id: unknown) => {
     assertTrustedIpcSender(event)

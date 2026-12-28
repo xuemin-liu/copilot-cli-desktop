@@ -176,8 +176,9 @@ export function hasActiveReservedTurn(tabId: string): boolean {
 
 /** Capture the conversation before any async Git reads and recheck the very same one through Enter. */
 export function gitNotesReadiness(
-  tabId: string, session: PtySession, isActiveOwner: () => boolean, question = false,
+  tabId: string, session: PtySession, isActiveOwner: () => boolean, mode: 'notes' | 'inline' | 'cli-only' = 'notes',
 ): (pasted?: string) => NotesRequestState {
+  const question = mode !== 'notes'
   const recipientId = tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId ?? null
   let clearedTranscript = false
   // The other CLIs' prompt boxes and trust screens are followed apart from Copilot's.
@@ -237,7 +238,7 @@ export function gitNotesReadiness(
       inputTransitionPending: transitioning,
       heldInput: heldInput.has(tabId),
       reservedTurn,
-      bridgeReady: projectTools().hasGitNotesBridge(tabId),
+      bridgeReady: mode === 'cli-only' || projectTools().hasGitNotesBridge(tabId),
     }
   }
 }

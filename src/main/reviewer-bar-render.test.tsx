@@ -574,21 +574,34 @@ test('SessionWorkspace strips right-panel/tool/pop-out controls from tempReviewe
     assert.doesNotMatch(sandboxedHtml, /session-restart/, 'sandboxed reviewer omits Restart')
 
     // Under the same layout, Windows-only integrations have explanations instead of active WSL controls.
-    const toolbar = (tab: DesktopSessionTab, label: string) => renderToStaticMarkup(
-      <SessionWorkspace tabs={[tab]} activeTabId={tab.id} activeProfileId={PROFILE.id} canOpenTab desktopControlAllowed
+    const toolbar = (tab: DesktopSessionTab, label: string, toolbarObscured = false) => renderToStaticMarkup(
+      <SessionWorkspace tabs={[tab]} activeTabId={tab.id} activeProfileId={PROFILE.id} canOpenTab desktopControlAllowed toolbarObscured={toolbarObscured}
         toolsControl={<button>{label}</button>} onOpenBrowser={noop} onToggleGit={noop} onPopOut={noop}
         onActivate={noop} onFork={noop} onClose={noop} onRestart={noop} onShowLog={noop} onCreate={noop} />,
     )
     for (const label of ['Show tabs', 'Hide tabs']) {
       const local = toolbar(host, label)
-      const wsl = toolbar({ ...host, wslDistro: 'Rocky10' }, label)
-      for (const html of [local, wsl]) {
-        for (const control of [label, 'session-git-toggle', 'session-browser-toggle', 'Open in new window', 'session-restart', 'session-close']) {
+      const wslTab = { ...host, wslDistro: 'Rocky10' }
+      const wsl = toolbar(wslTab, label)
+      // The popover also mentions both labels, so match the actual toggle button.
+      const toggle = `<button>${label}</button>`
+      const badge = wsl.indexOf('wsl-info-toggle')
+      const popover = wsl.indexOf('wsl-toolbar-info')
+      assert.ok(badge >= 0 && badge < popover && popover < wsl.indexOf(`</div>${toggle}`),
+        `WSL info immediately precedes ${label}`)
+      const obscured = toolbar(wslTab, label, true)
+      assert.ok(obscured.includes(`WSL · Rocky10</span>${toggle}`), 'static badge keeps its position')
+      assert.doesNotMatch(obscured, /wsl-info-toggle/)
+      for (const html of [local, wsl, obscured]) {
+        const rename = html.indexOf('session-title-button')
+        const git = html.indexOf('session-git-toggle')
+        assert.ok(html.includes(toggle) && html.indexOf(toggle) < rename && rename < git && git < html.indexOf('terminal-pull-action-slot'),
+          `${label} precedes Rename, Git and the PR action`)
+        for (const control of ['session-git-toggle', 'session-browser-toggle', 'Open in new window', 'session-restart', 'session-close']) {
           assert.ok(html.includes(control), control)
         }
       }
-      assert.match(wsl, /wsl-info-toggle/)
-      assert.doesNotMatch(local, /wsl-info-toggle/)
+      assert.doesNotMatch(local, /wsl-info-toggle|WSL ·/)
       assert.match(wsl, /bundled-skills-toggle/)
       assert.match(wsl, /Insert a bundled skill in WSL/)
       assert.match(wsl, /or manage skill packs/)

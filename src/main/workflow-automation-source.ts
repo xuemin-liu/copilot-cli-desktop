@@ -115,6 +115,10 @@ export interface AssignedIssueRead {
   /** Skip the events of issues that `memory` is certain about. Only for polls: a baseline or a start must see GitHub's own answer. */
   reuse?:boolean
 }
+/** A fixed explanation safe to show in the rule's health when a background poll hits the limit. */
+export class AssignedIssueLimitError extends Error {
+  constructor(){super('More than 30 open issues are assigned to you in this repository. Reduce the count to 30 or fewer.')}
+}
 async function assignedIssues(api:GithubApi,root:string,repository:string,fullName:string,head:string,branch:string,{only,memory=new AssignmentMemory(),reuse}:AssignedIssueRead):Promise<AutomationEvent[]> {
   const account=object(await api('user')),viewer=id(account.id),login=str(account.login)
   if(!/^[a-zA-Z0-9-]+$/.test(login)||login.length>100)throw new Error('Invalid authenticated GitHub login')
@@ -157,7 +161,7 @@ async function assignedIssues(api:GithubApi,root:string,repository:string,fullNa
     if(event){memory.learn(slot(number),event);assigned.add(number);issues.set(number,issue)}
   }else{
     const before=await list()
-    if(before.size>30)throw new Error('More than thirty current assigned issues; narrow the repository source')
+    if(before.size>30)throw new AssignedIssueLimitError()
     const unread:number[]=[]
     for(const [number,issue] of before){
       issues.set(number,issue)

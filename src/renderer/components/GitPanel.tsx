@@ -21,7 +21,7 @@ import type { AmendState } from './GitCommitBox.js'
 import { GitSyncBar } from './GitSyncBar.js'
 import { GitBranchList } from './GitBranchList.js'
 import type { GitSyncKind } from './GitSyncBar.js'
-import { GitDiffView, createNoteDrafts, diffChangeSignature } from './GitDiffView.js'
+import { CommentRecovery, GitDiffView, createCommentDraft, createNoteDrafts, diffChangeSignature } from './GitDiffView.js'
 import { CacheRecoveryResult, GitWorktreeList } from './GitWorktreeList.js'
 import type { WorktreeSession } from './GitWorktreeList.js'
 import type { DiffCommentAnchor, DiffCursor } from './GitDiffView.js'
@@ -48,7 +48,7 @@ export interface GitPanelProps {
   selectionKey?: string | undefined
   /** The session whose prompt box receives text, or null when there is none or it lives in another window. `cwd` is the folder it
    * works in; `taskBlocker` says why it cannot take a task that edits files and runs Git. */
-  promptTarget: ({ id: string; cwd?: string | null; manualOnly?: boolean; gitNotesReady?: boolean; gitNotesManual?: boolean; questionUnavailable?: string | undefined } & ResolveTarget) | null
+  promptTarget: ({ id: string; cwd?: string | null; manualOnly?: boolean; canSendLine?: boolean; gitNotesReady?: boolean; gitNotesManual?: boolean; questionUnavailable?: string | undefined } & ResolveTarget) | null
   /** The active session's worktree folder, when it runs in one: the panel shows that worktree's repository entry. */
   sessionWorktreePath?: string | null | undefined
   /** Every session that runs in a worktree, so the worktree list can say who uses which. */
@@ -1030,8 +1030,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const pathFilter = filter?.repoId === stateKey ? filter.value : ''
   const marks = marked?.repoId === stateKey ? marked : null
   const selection = picked?.repoId === stateKey ? picked : null
-  // Retain unfinished edits across remounts, including WSL subscription changes.
-  const drafts = useMemo(createNoteDrafts, [profileId, selectionKey, picked?.repoId, picked?.path, picked?.staged, wholeFile])
+  // These outlive the diff view (including WSL resubscription). A draft belongs to its original file and side.
+  const commentDraft = useMemo(createCommentDraft, [profileId, selectionKey, folder])
+  const commentScope = JSON.stringify([picked?.repoId, picked?.path, picked?.staged, wholeFile])
+  const noteDrafts = useMemo(createNoteDrafts, [profileId, selectionKey, folder, picked?.repoId, picked?.path, picked?.staged, wholeFile])
   const amending = amend !== null && amend.repoId === stateKey
   const amendRepo = amend && (stateKeys?.drafts ?? view?.repos)?.find(item => item.id === amend.repoId)
   const amendReady = amendRepo?.state === 'ready' && amendRepo.statusLoaded !== false
@@ -1480,6 +1482,45 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')
       return false
     }
+  }
+
+  const lineUnavailable = !promptTarget ? noPromptTarget
+    : detached ? 'Return this Git tab to the panel to send a question.'
+    : !active || !toolTabId || !promptTarget.canSendLine ? 'Open a running Host or WSL Copilot session to send a question.'
+    : requestingNotes || askingQuestion ? 'A request is already being sent.'
+    : undefined
+
+  const sendLine = async (anchor: DiffCommentAnchor, text: string): Promise<boolean> => {
+    if (lineUnavailable || !repo || !selection || !diffReady || !toolTabId || !promptTarget || promptTarget.gitNotesReady
+      || questionInFlight.current || !text.trim()) return false
+    const { path, staged } = selection
+    const { id, title } = promptTarget
+    const owner = { id: repo.id, key: repo.relativePath }
+    questionInFlight.current = true
+    setAskingQuestion(true)
+    setInterruptedAction(null)
+    updateFeedback(owner.id, { area: 'diff' })
+    try {
+      const result = await window.copilotDesktop.gitLineAsk({ profileId, toolTabId, repoId: owner.id, path, staged, wholeFile }, id, anchor, text)
+      if (result.result === 'refused') {
+        updateFeedback(owner.id, { area: 'diff', error: `Question not sent. ${result.message}` })
+        return false
+      }
+      setCursor(current => current?.id === cursor?.id ? null : current)
+      const held = result.typed ? ' Your unsent keys are shown above the terminal.' : ''
+      if (result.result === 'sent') {
+        updateFeedback(owner.id, { area: 'diff', notice: `Sent your question about ${path} to “${title}”. Read the reply in the CLI.${held}` })
+        return true
+      }
+      const reason = result.result === 'changed' ? 'The session changed.' : 'Desktop could not confirm the paste.'
+      updateFeedback(owner.id, { area: 'diff', error: `${reason} Question not submitted. Check “${title}” for pasted text before trying again.${held}` })
+    } catch (cause) {
+      reportActionError(cause, owner, 'diff')
+    } finally {
+      questionInFlight.current = false
+      setAskingQuestion(false)
+    }
+    return false
   }
 
   const addLineToPrompt = async (anchor: DiffCursor, text = ''): Promise<boolean> => {
@@ -1997,6 +2038,9 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
               </div>
 
               {currentStatusError && <p className="git-message git-message-error" role="alert">{currentStatusError}</p>}
+              {tab === 'changes' && (!selection || diffError || diff?.scope === diffScope) && (
+                <CommentRecovery draft={commentDraft} scope={commentScope} diff={diff?.scope === diffScope ? diff.value : null} />
+              )}
 
               {tab === 'changes' && (
                 // While a diff is shown, the list and the commit box scroll on their own above it, and the divider sets how
@@ -2107,12 +2151,14 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                       {diff && diff.scope === diffScope && (
                         <GitDiffView key={diff.scope} diff={diff.value} cursor={activeCursor}
                           {...(detached || !diffReady ? {} : { onCursor: (anchor: DiffCursor) => setCursor({ scope: cursorScope, diffText: diff.value.text, anchor, id: ++cursorSequence.current, declined: false }) })}
-                          comments={{ refreshing: !diffReady, askUnavailable,
+                          comments={{ refreshing: !diffReady, draft: commentDraft, scope: commentScope, askUnavailable,
                             onAskLine: ({ side, line, quote }, question) => keepSubscribed(askQuestion({ kind: 'line', side, line, text: quote }, question)),
                             items: new Map([...(activeComments?.items ?? [])].map(([key, item]) => [key, item.text])), onChange: changeComment,
+                            ...(lineUnavailable ? { sendUnavailable: lineUnavailable } : !promptTarget?.gitNotesReady
+                              ? { onSend: (anchor, text) => keepSubscribed(sendLine(anchor, text)) } : {}),
                             ...(canInsert ? { onAddToPrompt: addLineToPrompt } : { promptUnavailable: noPromptTarget }) }}
                           notes={{
-                            drafts, items: currentAiNotes, refreshing: !diffReady, busy: askingQuestion || requestingNotes,
+                            drafts: noteDrafts, items: currentAiNotes, refreshing: !diffReady, busy: askingQuestion || requestingNotes,
                             canAsk, manual: manualNotes, askUnavailable,
                             onAsk: (noteId, question) => keepSubscribed(askQuestion({ kind: 'note', noteId, manual: manualNotes }, question)),
                             onRetry: (noteId, questionId) => { void keepSubscribed(askQuestion({ kind: 'retry', noteId, questionId }, '')) },

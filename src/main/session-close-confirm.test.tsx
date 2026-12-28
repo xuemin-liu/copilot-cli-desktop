@@ -417,7 +417,7 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
         chatControl={chatControl}
       />,
     )
-    assert.deepEqual(browserActions(workspaceHtml), ['Open browser', 'Open session chat', 'Restart Main session', 'Desktop control'])
+    assert.deepEqual(browserActions(workspaceHtml), ['Open browser', 'Open session chat', 'Fork into side chat', 'Restart Main session', 'Desktop control'])
     const keepGoingButton = /session-keep-going-toggle[^>]*aria-label="Keep going and scheduled prompts for Main session"[^>]*><svg\b[^>]*aria-hidden="true".*?<\/svg><\/button>/
     assert.match(workspaceHtml, keepGoingButton)
     assert.match(workspaceHtml, /data-close-session-id="tab-main"/)
@@ -483,13 +483,29 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
     assert.doesNotMatch(singleDocWindowHtml, /data-close-session-id/)
     assert.doesNotMatch(singleDocWindowHtml, /\bsession-close\b/)
 
+    for (const label of ['Hide tabs', 'Show tabs', false] as const) {
+      const html = renderToStaticMarkup(
+        <SessionWindow tab={local} multipleDocuments={!!label} toolsControl={label && <button>{label}</button>}
+          error={null} onReturn={noop} onRestart={noop} onShowLog={noop} />,
+      )
+      assert.equal(html.match(/wsl-info-toggle/g)?.length, 1)
+      const badge = html.indexOf('wsl-info-toggle')
+      const rename = html.indexOf('session-title-button')
+      if (label) {
+        const toggle = html.indexOf(`</div><button>${label}</button>`)
+        assert.ok(badge < toggle && toggle < rename, `WSL info immediately precedes ${label} before Rename`)
+      } else {
+        assert.ok(rename >= 0 && rename < badge, 'pop-outs without tabs keep WSL info after Rename')
+      }
+    }
+
     const multiDocMainHtml = renderToStaticMarkup(
       <SessionWindow
         tab={tab}
         tabs={[tab, side]}
         multipleDocuments
         toolsControl={<button>New tab</button>}
-        gitControl={<button>Git</button>}
+        onToggleGit={noop}
         desktopControl={{ allowed: true, ready: true, view: undefined }}
         chatControl={chatControl}
         error={null}
@@ -503,7 +519,7 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
     const headerButtons = multiDocMainHtml.match(/<button\b.*?<\/button>/g) ?? []
     assert.equal(headerButtons[0], '<button>New tab</button>')
     assert.match(headerButtons[1] ?? '', /aria-label="Rename from chat history"/)
-    assert.equal(headerButtons[2], '<button>Git</button>')
+    assert.match(headerButtons[2] ?? '', /aria-label="Show Git panel"/)
     assert.deepEqual(browserActions(singleDocWindowHtml), ['Show browser', 'Restart Main session'])
     assert.deepEqual(browserActions(multiDocMainHtml), ['Show browser', 'Open session chat', 'Restart Main session', 'Desktop control'])
     for (const html of [singleDocWindowHtml, multiDocMainHtml]) {
@@ -516,6 +532,26 @@ test('Sidebar, SessionWorkspace and SessionWindow render close controls and sess
     assert.match(multiDocMainHtml, /aria-label="Close session Main session"/)
     assert.match(multiDocMainHtml, /title="Close session \(Shift\+click to skip confirmation\)"/)
     assert.match(multiDocMainHtml, /<button[^>]*class="icon-button session-close"[^>]*data-close-session-id="tab-main"[^>]*>×<\/button>/)
+
+    // Check both the terminal access button and the passive indicator in each host.
+    for (const terminalAccess of ['available', 'allow-all'] as const) {
+      const codex = { ...tab, cli: 'codex' as const, terminalAccess }
+      const controls = { toolsControl: <button>New tab</button>, chatControl, onToggleGit: noop, onRestart: noop, onShowLog: noop, onClose: noop }
+      const docked = renderToStaticMarkup(<SessionWorkspace {...controls} tabs={[codex]} activeTabId={codex.id}
+        activeProfileId={PROFILE.id} canOpenTab onActivate={noop} onCreate={noop} onFork={noop} onOpenBrowser={noop} onPopOut={noop} />)
+      const document = renderToStaticMarkup(<SessionWindow {...controls} tab={codex} multipleDocuments error={null} onReturn={noop} />)
+      for (const [mode, html] of Object.entries({ workspace: docked, window: document })) {
+        const order = ['New tab', 'session-title-button', 'session-git-toggle', 'terminal-pull-action-slot',
+          mode === 'workspace' ? 'Open browser' : 'Show browser', 'Open session chat', 'session-restart', 'bundled-skills-toggle',
+          terminalAccess === 'available' ? 'Allow terminal' : 'Terminal on', mode === 'workspace' ? 'Open in new window' : 'role="status"', 'session-close']
+        let previous = -1
+        for (const control of order) {
+          const index = html.indexOf(control)
+          assert.ok(index > previous, `${control} missing or out of order in ${mode}`)
+          previous = index
+        }
+      }
+    }
 
     // The terminal indicator stays beside session activity, even with Skills and Chat in the toolbar.
     for (const multipleDocuments of [false, true]) {

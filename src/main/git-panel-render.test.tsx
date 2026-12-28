@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { GitDiffView, createNoteDrafts, diffChangeSignature, diffCommentKey, diffLineKind, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
+import { CommentRecovery, GitDiffView, createCommentDraft, createNoteDrafts, diffChangeSignature, diffCommentKey, diffLineKind, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
 import { GitMarkedBar, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, applyGitNotesRequestOutcome, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
 import { GitRepoOverview, groupOverviewRepos, overviewBranchLabel, overviewStatus } from '../renderer/components/GitRepoOverview.js'
 import { UnsentText } from '../renderer/components/UnsentInput.js'
@@ -1186,6 +1186,29 @@ test('Git selection maps rendered rows to both file sides and ignores metadata-o
   assert.equal(selectedDiffRows(rows, 5, 5)?.block?.label, 'old line 19')
 })
 
+test('line submissions keep one pending draft across remounts and never move an edit to changed content', async () => {
+  const draft = createCommentDraft()
+  const value = diff('@@ -1 +1 @@\n-before\n+after')
+  const comments = { items: new Map(), draft, scope: 'one', onChange: () => true, onSend: async () => true }
+  draft.open('one', value, 'new:1', 'My question')
+  let release!: (sent: boolean) => void
+  const pending = draft.submit(() => new Promise<boolean>(resolve => { release = resolve }))
+  draft.cancel()
+  draft.open('two', value, 'old:1', 'other')
+  await draft.submit(async () => assert.fail('duplicate send'))
+  assert.equal(draft.sending(), true)
+  assert.match(renderToStaticMarkup(<GitDiffView diff={{ ...value }} comments={comments} />), /Sending…/)
+  release(false)
+  await pending
+  const changed = diff(value.text.replace('after', 'new text'))
+  assert.doesNotMatch(renderToStaticMarkup(<GitDiffView diff={changed} comments={comments} />), /<textarea/)
+  assert.match(renderToStaticMarkup(<CommentRecovery draft={draft} scope="one" diff={changed} />), /My question/)
+  assert.match(renderToStaticMarkup(<CommentRecovery draft={draft} scope="two" diff={value} />), /My question/)
+  assert.match(renderToStaticMarkup(<GitDiffView diff={value} comments={comments} />), /Enter to send to Copilot/)
+  await draft.submit(async () => true)
+  assert.equal(draft.read(), null)
+})
+
 test('note submissions survive card replacement and only clear the version sent', async () => {
   const drafts = createNoteDrafts()
   drafts.toggle('one')
@@ -1277,34 +1300,32 @@ test('GitDiffView renders AI Notes as plain text with threads, pending states, u
 })
 
 test('a line Ask retains a failed draft, blocks duplicates and closes only when accepted', async () => {
-  const drafts = createNoteDrafts()
-  const original = { key: 'old:1', diff: diff('@@ -1 +1 @@\n-old\n+new'), text: ' Why remove this? ' }
-  drafts.editLine(original)
+  const draft = createCommentDraft()
+  const original = diff('@@ -1 +1 @@\n-old\n+new')
+  draft.open('one', original, 'old:1', ' Why remove this? ')
   let resolve!: (ok: boolean) => void
-  const sending = drafts.askLine(question => {
+  const sending = draft.submit(question => {
     assert.equal(question, 'Why remove this?')
     return new Promise(done => { resolve = done })
-  })
-  await drafts.askLine(() => assert.fail('sent twice'))
-  drafts.editLine(null)
-  assert.ok(drafts.comment()?.sending)
+  }, 'ask')
+  await draft.submit(() => assert.fail('sent twice'), 'ask')
+  draft.cancel()
+  assert.equal(draft.read()?.pending, 'ask')
   resolve(false)
   await sending
-  assert.equal(drafts.comment()?.text, original.text)
-  assert.equal(drafts.comment()?.retry, true)
-  const props = {
-    comments: { items: new Map<string, string>(), onChange: () => assert.fail('Ask must not save') },
-    notes: { drafts, items: [], canAsk: false, onAsk: async () => true, onDeleteNote() {}, onDeleteQuestion() {} },
-  }
-  const html = renderToStaticMarkup(<GitDiffView diff={original.diff} {...props} />)
+  assert.equal(draft.read()?.text, ' Why remove this? ')
+  assert.equal(draft.read()?.retry, true)
+  const comments = { draft, scope: 'one', items: new Map<string, string>(), onChange: () => assert.fail('Ask must not save') }
+  const html = renderToStaticMarkup(<GitDiffView diff={original} comments={comments} />)
   assert.match(html, /Save<\/button>.*git-diff-ask" disabled="".*Retry<\/button>.*Add to prompt/)
   assert.match(html, /Open a docked Copilot session first/)
-  const changed = renderToStaticMarkup(<GitDiffView diff={diff('@@ -1 +1 @@\n-other\n+new')} {...props} />)
-  assert.match(changed, /Draft from the previous diff/)
-  assert.match(changed, /Why remove this/)
-  assert.doesNotMatch(changed, /git-diff-comment-editor/)
-  await drafts.askLine(async () => true)
-  assert.equal(drafts.comment(), null)
+  const ready = renderToStaticMarkup(<GitDiffView diff={original} comments={{ ...comments, onAskLine: async () => true }} />)
+  assert.match(ready, /Enter to ask inline/)
+  const changed = diff('@@ -1 +1 @@\n-other\n+new')
+  assert.doesNotMatch(renderToStaticMarkup(<GitDiffView diff={changed} comments={comments} />), /git-diff-comment-editor/)
+  assert.match(renderToStaticMarkup(<CommentRecovery draft={draft} scope="one" diff={changed} />), /Why remove this/)
+  await draft.submit(async () => true, 'ask')
+  assert.equal(draft.read(), null)
 })
 
 test('Ask never falls back to pasting and only the manual action needs paste rollback', async () => {

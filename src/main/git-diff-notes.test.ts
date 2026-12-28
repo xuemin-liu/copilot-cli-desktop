@@ -135,6 +135,33 @@ function makeFixture(userData: string) {
   }
 }
 
+test('line questions use the sending panel and verify the visible row against a fresh diff', async () => {
+  const fx = makeFixture(tmpdir())
+  const report = { profileId: PROFILE, toolTabId: TAB_SHARED, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false }
+  const anchor = { side: 'new', line: 11, order: 6, quote: '+const nextVal = compute()' }
+  const ask = (row = anchor, question = 'Why?') => fx.service.prepareLineQuestion(10, report, row, question)
+  await assert.rejects(ask(), /open diff changed/)
+  fx.service.reportDiffContext(10, report)
+  fx.service.reportDiffContext(10, { ...report, toolTabId: TAB_A, path: 'another.ts' })
+  assert.equal(fx.service.openDiffMatches('session-a', 'owner-a', 10, report), 'different')
+  assert.match(await ask(), /new line 11[\s\S]*new:11 \+const nextVal = compute\(\)[\s\S]*Why\?/)
+  assert.match(await ask({ side: 'old', line: 11, order: 5, quote: '-const oldVal = 2' }), /old line 11/)
+  assert.match(await ask({ side: 'new', line: 10, order: 4, quote: ' const keep = 1' }), /new line 10/)
+  for (const invalid of [{ side: 'old' }, { line: 12 }, { order: 4 }, { order: 4000 }, { quote: 'wrong' }]) {
+    await assert.rejects(ask({ ...anchor, ...invalid }), /line changed|Invalid line/)
+  }
+  for (const text of ['   ', 'x'.repeat(2001)]) await assert.rejects(ask(anchor, text), /Invalid line/)
+  await assert.rejects(fx.service.prepareLineQuestion(20, report, anchor, 'Why?'), /open diff changed/)
+  await assert.rejects(fx.service.prepareLineQuestion(10, { ...report, staged: true }, anchor, 'Why?'), /open diff changed/)
+  fx.setDiff(SAMPLE_HUNK.replace('compute()', 'other()'))
+  await assert.rejects(ask(), /line changed/)
+  fx.setDiff(SAMPLE_HUNK)
+  const reading = ask()
+  fx.service.reportDiffContext(10, { ...report, wholeFile: true })
+  await assert.rejects(reading, /open diff changed/)
+  assert.deepEqual(fx.changed, [], 'sending never creates or updates a saved note')
+})
+
 test('current -> add persists notes outside source code, deduplicates overlaps, and survives reload', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'git-notes-test-'))
   try {
@@ -290,6 +317,11 @@ test('independent old/new private-key classification redacts replaced multiline 
     assert.equal(secret.note.quote, '')
     secret.release()
     assert.doesNotMatch(await readFile(gitDiffNotesStorePath(dir, PROFILE), 'utf8'), /NEW_MID_KEY_SECRET/)
+    const linePrompt = () => fx.service.prepareLineQuestion(10, {
+      profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
+    }, { side: 'new', line: 5, order: 6, quote: '+NEW_MID_KEY_SECRET' }, 'Why this change?')
+    assert.doesNotMatch(await linePrompt(), /OLD_MID_KEY_SECRET|NEW_MID_KEY_SECRET/)
+    assert.match(await linePrompt(), /\[REDACTED PRIVATE KEY\]/)
 
     // Adding a note on the deleted old line stores redacted: true and empty quote
     const added = await fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', {
@@ -307,6 +339,7 @@ test('independent old/new private-key classification redacts replaced multiline 
     }
     assert.equal(curTrunc.sensitive, true)
     assert.equal(curTrunc.diff, null)
+    assert.match(await linePrompt(), /excerpt withheld/)
 
     const asked = await fx.service.createQuestionFromUi({
       ...fx.askInput(),

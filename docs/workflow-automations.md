@@ -12,6 +12,25 @@ and allowed actor identities. Local and WSL Git projects support all three trigg
 - **New pull request opened** accepts pull requests opened by explicitly named GitHub users/bots, including from forks.
   See [Pull request reviews](#pull-request-reviews).
 
+## Pausing assignment rules
+
+**Pause project** and **Pause all automatic work** stop new starts and keep pending issue previews and the record
+of assignments already seen, even if you restart Desktop. When neither pause applies, **Resume** lets the next
+successful poll pick up eligible assignments made during the pause. A failed read leaves the work for a later poll.
+The same behavior applies to issue investigations and **Fix issue with deliver-pr**.
+
+**Preview** waits for you to select a preview. **Automatic** can start pending work and missed assignments as slots
+and daily starts become available. Desktop checks the assignment and allowed actor again before starting. Closed
+issues and issues no longer assigned to you are skipped. An issue already claimed by another rule cannot start twice.
+Previews that require manual review still wait for you.
+
+Choose **Off** to stop collecting assignments and discard pending starts for that rule. Re-enabling it takes a
+fresh baseline and skips assignments made while it was off.
+
+**Upgrading from an older version.** If an earlier Resume failed after clearing a rule's assignment history,
+Desktop must first record the current assignments without starting them. This one-time step prevents old work
+from running again. A rule that was simply paused before the upgrade keeps its history and catches up normally.
+
 ## Issue delivery
 
 For assigned issues, choose **Fix issue with deliver-pr** to open an interactive session in a separate worktree.
@@ -91,7 +110,9 @@ the newest one the project fetched.
 
 **WSL setup.** Open the distribution, trust the Git project in Linux and set a matching GitHub origin. Install Git, Node.js 24 or newer, your chosen CLI and GitHub CLI inside the distribution. Run `gh auth login` there. Discovery, source checks and reviews use that Linux account. After upgrading, edit and save existing WSL PR rules to establish a fresh Preview baseline. Repeat this if the account or distribution changes.
 
-Desktop skips background polling while the distribution is stopped. Start it and check the rule status to resume. If a baseline cannot be refreshed during Resume, that rule waits for a fresh baseline while other projects continue. Work that arrived during the pause is skipped.
+Desktop skips background polling while the distribution is stopped. Start it and check the rule status to resume.
+PR and CI rules that cannot refresh during Resume wait for a fresh baseline and skip work from the pause.
+Assigned-issue rules [catch up](#pausing-assignment-rules) when the Linux source is available again.
 
 Investigations require Linux Copilot 1.0.105 with the explicit read-only tool allowlist. WSL issue delivery requires Copilot and the deliver-pr skill so Desktop can verify permission before a push. Keep the project on the clean current default branch. Open Tasks to check progress. If a handoff is uncertain, inspect the original session and checkout before taking further action.
 
@@ -119,7 +140,8 @@ Desktop marks the preview stale and shows a new preview. Review the issue on Git
 redact changes. The replacement requires **Start selected preview** even under Automatic. This check covers the issue
 title and up to 5,000 characters of the body within the investigation's 6,000-character source limit.
 **Enable Automatic for new events** records a fresh baseline and new rule revision. It never executes existing previews.
-Changing the rule definition, changing mode or resuming a project/global pause invalidates older pending preview authorization.
+Changing the rule definition or mode invalidates older previews. Resuming a pause keeps pending issue previews.
+CI investigations start fresh on Resume.
 
 Automatic investigations use a new dedicated worktree and a fixed restricted read/search tool allowlist, with the
 project's configured model/provider. They inspect the source and propose next steps for the person. They cannot edit
@@ -196,8 +218,10 @@ The app does not claim a token/credit cost cap. Pausing requests interruption on
 retains uncertain delivery evidence until reconciled. Manual sessions and drafts keep their normal behavior.
 
 **Pause project** and **Pause all automatic work** persist across restart and apply to both rule-created tasks and
-task follow-ups. A global pause takes precedence. Resume refreshes source baselines before allowing new work; a newer
-pause request supersedes an in-flight resume. Off rules collect nothing. Desktop must remain running (tray is supported).
+task follow-ups. A global pause takes precedence. [Assigned-issue rules](#pausing-assignment-rules) keep their history.
+Resume refreshes the baselines for CI, pull request reviews and task follow-ups before allowing new work. If that
+prevents Resume from completing, the pause stays in effect. A newer pause request supersedes an in-flight resume.
+Off rules collect nothing. Desktop must remain running (tray is supported).
 
 A durable source owner prevents overlapping rules or revisions from launching the same issue/check twice, including
 after restart. A possibly interrupted launch becomes Uncertain and never automatically retries. Inspect Tasks, sessions

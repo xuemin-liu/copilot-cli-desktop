@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { createHash, randomUUID } from 'node:crypto'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
 import { validGithubRepository, type GithubApi } from './workflow-github.js'
-import { AUTOMATION_TEMPLATES,AssignmentMemory,automationActorKind,investigationDigest,readAutomationEvents,replacementVersion,resolveAutomationActors,type AssignedIssueRead,type AutomationActor,type AutomationEvent,type AutomationTemplate } from './workflow-automation-source.js'
+import { AUTOMATION_TEMPLATES,AssignedIssueLimitError,AssignmentMemory,automationActorKind,investigationDigest,readAutomationEvents,replacementVersion,resolveAutomationActors,type AssignedIssueRead,type AutomationActor,type AutomationEvent,type AutomationTemplate } from './workflow-automation-source.js'
 /** Only the host may assert that it refused before creating a session, checkout or submitting input. */
 export class AutomationLaunchRefused extends Error {
   /**
@@ -87,6 +87,8 @@ export class WorkflowAutomations {
   private db:DatabaseSync;private busy=false;private stopped=false;private timer:NodeJS.Timeout|null=null
   private next=new Map<string,number>();private failures=new Map<string,number>();private now:()=>number
   private pauseEpoch=0
+  /** Assignment revisions survive Resume. Only a pause covering this rule cancels its in-flight reads and launches. */
+  private readonly assignmentPauses=new Map<string,number>()
   private readonly nextLaunch=new Map<string,number>()
   /** The last reading of open pull requests that is under way or waiting, by repository. */
   private readonly listings=new Map<string,Promise<unknown>>()
@@ -211,8 +213,10 @@ export class WorkflowAutomations {
   async setPaused(paused:boolean,projectId?:string):Promise<void>{
     if(typeof paused!=='boolean'||(projectId!==undefined&&(typeof projectId!=='string'||projectId.length>200)))throw new Error('Invalid pause control')
     const epoch=++this.pauseEpoch
-    // Keep paused throughout a refresh. Resuming never executes accumulated source backlog.
-    if(!paused)await Promise.all(this.rules().filter(r=>r.mode!=='off'&&(!projectId||r.projectId===projectId)).map(async rule=>{
+    const resuming=!paused&&(projectId?this.projectPaused(projectId):this.paused())
+    const affected=(rule:AutomationRule)=>rule.mode!=='off'&&(!projectId||rule.projectId===projectId)
+    // Only CI and PR rules start fresh. Assignment observations and pending previews belong to the existing revision.
+    if(!paused)await Promise.all(this.rules().filter(r=>affected(r)&&r.template!=='assigned-issue').map(async rule=>{
       const asked=this.now()
       const events=await this.read(rule).catch(error=>{if(!rule.owner && !(error instanceof WorkflowSourceError))throw error;return null})
       if(this.stopped)return
@@ -224,6 +228,14 @@ export class WorkflowAutomations {
     if(this.stopped)return
     if(epoch!==this.pauseEpoch)throw new Error('Pause changed while resuming; try again')
     this.db.prepare('INSERT OR REPLACE INTO switches VALUES(?,?)').run(projectId?`project/${projectId}`:'all',paused?'paused':'running')
+    if(paused||resuming){
+      for(const rule of this.rules()){
+        if(rule.template!=='assigned-issue'||!affected(rule))continue
+        if(paused)this.assignmentPauses.set(rule.id,epoch)
+        // Make the first poll due, without lifting a source or launch retry delay.
+        else if(!this.paused(rule.projectId))this.next.delete(rule.id)
+      }
+    }
     if(paused)this.host.interrupt(projectId)
     this.host.changed()
   }
@@ -292,7 +304,7 @@ export class WorkflowAutomations {
       this.db.prepare('DELETE FROM rules WHERE id=?').run(id)
       this.db.exec('COMMIT')
     }catch(error){this.db.exec('ROLLBACK');throw error}
-    this.next.delete(id);this.failures.delete(id);this.sourceRetryAt.delete(id)
+    this.next.delete(id);this.failures.delete(id);this.sourceRetryAt.delete(id);this.assignmentPauses.delete(id)
     this.host.changed()
   }
   async startPreview(id:string):Promise<void>{
@@ -312,6 +324,10 @@ export class WorkflowAutomations {
     const current=this.rules().find(r=>r.id===rule.id)
     return !rule.held&&!this.stopped&&!this.failed&&!this.paused(rule.projectId)&&this.scope(rule)===rule.scopeKey&&current?.revision===rule.revision&&(manual?current.mode!=='off':current.mode==='automatic')
   }
+  private pauseGuard(rule:AutomationRule):()=>boolean {
+    const pause=this.assignmentPauses.get(rule.id)
+    return ()=>this.assignmentPauses.get(rule.id)===pause
+  }
   async tick():Promise<void>{
     if(this.stopped||this.busy||this.failed)return
     this.busy=true
@@ -323,27 +339,32 @@ export class WorkflowAutomations {
       if(this.stopped||this.failed)return
       const check=async(rule:AutomationRule)=>{
         if(rule.mode==='off'||this.paused(rule.projectId)||this.checking.has(rule.id))return
+        const uninterrupted=this.pauseGuard(rule)
         this.checking.add(rule.id)
         try {
           if(Math.max(this.next.get(rule.id)??0,this.sourceRetryAt.get(rule.id)??0)<=this.now()){
+            // Ask for assignment events on the first poll after Resume, even for a previously settled issue.
+            const reuse=!rule.held&&this.next.has(rule.id)&&!this.sourceRetryAt.has(rule.id)
             this.next.set(rule.id,this.now()+120000)
             const asked=this.now()
-            const events=await this.read(rule,false,{reuse:!rule.held}).catch(()=>null)
-            if(this.stopped||!events)return
+            const events=await this.read(rule,false,{reuse}).catch(()=>null)
+            if(this.stopped||!events||!uninterrupted())return
             const current=this.rules().find(r=>r.id===rule.id)
             if(current?.revision!==rule.revision||current.mode==='off'||this.paused(rule.projectId))return
+            const health=current.exhaustedOnUpgrade ? EXHAUSTED_NOTICE : current.mode
             if(current.held){
-              this.saveRule({...current,held:false,health:current.mode,revision:randomUUID(),seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.activation(asked,rule.pullReview)})
+              // Older versions already erased the observations of held assignment rules. Rebuild them once without replay.
+              this.saveRule({...current,held:false,health:current.template==='assigned-issue'?health:current.mode,
+                revision:randomUUID(),seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.activation(asked,rule.pullReview)})
               return
             }
             const changed=sessionAction(current)&&this.scope(current)!==current.scopeKey
-            const health=current.exhaustedOnUpgrade ? EXHAUSTED_NOTICE : current.mode
             this.collect(current,events,changed?'Project settings changed. Edit and save the rule.':health)
           }
           if(rule.mode!=='automatic'||rule.held)return
           const saved=this.db.prepare('SELECT value FROM previews WHERE id=?')
           for(const preview of this.previews().filter(p=>p.ruleId===rule.id&&p.revision===rule.revision&&p.state==='preview'&&!p.reviewRequired&&!p.needsPerson).reverse()){
-            if(this.stopped)return
+            if(this.stopped||!uninterrupted())return
             if(!this.host.ready(rule.projectId))break
             // A preceding dispatch may have pruned or closed another preview in this snapshot.
             const row=saved.get(preview.id) as {value:string}|undefined
@@ -388,7 +409,9 @@ export class WorkflowAutomations {
   }
   private async dispatch(rule:AutomationRule,preview:AutomationPreview,manual=false):Promise<void>{
     if(!manual&&preview.reviewRequired)return
-    if(!this.permitted(rule,manual)||!this.host.ready(rule.projectId)){
+    const uninterrupted=this.pauseGuard(rule)
+    const authorized=()=>uninterrupted()&&this.permitted(rule,manual)
+    if(!authorized()||!this.host.ready(rule.projectId)){
       if(manual)throw new Error('Check automatic work, project settings and available project slots.')
       return
     }
@@ -400,7 +423,7 @@ export class WorkflowAutomations {
     const alone=rule.template==='assigned-issue'?{only:preview.key}:{}
     let events:AutomationEvent[]
     try{events=await this.read(rule,manual,alone)}catch{return}
-    if(!this.permitted(rule,manual))return
+    if(!authorized())return
     const current=(e:AutomationEvent)=>e.key===preview.key&&rule.actors.some(a=>a.id===e.actorId)
       &&(preview.reviewRequired?replacementVersion(e,preview.id):e.version)===preview.version
     const event=events.find(current)
@@ -424,6 +447,7 @@ export class WorkflowAutomations {
     this.db.exec('BEGIN IMMEDIATE')
     let day:number
     try{
+      if(!uninterrupted()){this.db.exec('ROLLBACK');return}
       const current=this.rules().find(r=>r.id===rule.id)
       if(!current || current.revision!==rule.revision)throw new Error('Rule changed before reservation')
       day=Math.floor(this.now()/UTC_DAY)
@@ -459,7 +483,7 @@ export class WorkflowAutomations {
     this.starting.add(starting)
     try{
       this.host.changed()
-      const receipt=await this.host.launch(rule,event,()=>!starting.closed&&!starting.draft&&this.permitted(rule,manual),(worktreeName,path)=>{
+      const receipt=await this.host.launch(rule,event,()=>!starting.closed&&!starting.draft&&authorized(),(worktreeName,path)=>{
         if(rule.delivery && path && WORKTREE_NAME.test(worktreeName)){
           this.workers.register(preview.id,rule,event,path)
           return
@@ -587,7 +611,7 @@ export class WorkflowAutomations {
         if(current?.revision===rule.revision){
           const failures=(this.failures.get(rule.id)??0)+1;this.failures.set(rule.id,failures)
           this.sourceRetryAt.set(rule.id,this.now()+Math.min(1800000,120000*2**Math.min(failures-1,4)))
-          this.saveRule({...current,health:error instanceof WorkflowSourceError?error.message:'source unavailable'})
+          this.saveRule({...current,health:error instanceof WorkflowSourceError||error instanceof AssignedIssueLimitError?error.message:'source unavailable'})
         }
       }
       throw error
@@ -662,7 +686,7 @@ export class WorkflowAutomations {
       try {
         this.db.prepare('DELETE FROM observations WHERE rule=?').run(rule.id)
         this.observe(rule.id,rule.seen)
-        // Every new revision has its own baseline, including resumes after a pause.
+        // Every new revision has its own baseline. Resuming an assignment rule keeps its revision.
         const {upgradeCutoff:_cutoff,...fresh}=rule
         this.writeRule({...fresh,seen:{}})
         this.db.exec('COMMIT')

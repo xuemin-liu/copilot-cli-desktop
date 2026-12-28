@@ -324,8 +324,11 @@ export function terminalPullContext(event: IpcMainInvokeEvent, tabId: string) {
   const activeId = documentId ? focusedDocumentReviewer(documentId) ?? documentId : activeFocusedPeekTabId() ?? activeWorkspaceRegularTabId()
   if (activeId !== tabId) return null
   // Only the Desktop's chosen launch folder can establish the repository. The running CLI can report any sessionCwd.
-  const folder = !tab.remote && !profile.general && !profile.wsl ? profile.path : null
-  return { tab, folder, identity: JSON.stringify([profile.id, profile.path, profile.wsl, profile.general, tab.processId, tab.status, tab.launchWorktreePath, tab.remote, tab.wslDistro, documentId]) }
+  const eligible = !tab.remote && !profile.general && !tab.reviewer && !tab.tempReviewer && !tab.invalidWslWorktree
+  const folder = eligible && !profile.wsl ? profile.path : null
+  const autoWorktree = folder && tab.launchWorktree && !tab.launchWorktreePath ? tab.worktree?.path ?? null : undefined
+  return { tab, profile, eligible, folder, autoWorktree, identity: JSON.stringify([profile.id, profile.path, profile.wsl, eligible, autoWorktree,
+    tab.processId, tab.status, tab.launchWorktree, tab.launchWorktreePath, tab.remote, tab.wslDistro, tab.wslWorktree?.path, documentId]) }
 }
 
 export function terminalWindow(tabId: string): BrowserWindow | null {

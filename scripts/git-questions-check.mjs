@@ -51,7 +51,7 @@ export async function checkDiffQuestions(win, tabId) {
   await wait(`window.copilotDesktop.getTabBacklog(${JSON.stringify(tabId)}).then(text => text.includes('commands'))`, 'initial Copilot prompt', 90_000)
   const session = managedTabs.get(tabId).session
   const { MEETING_SETTLE_MS, sessionLastOutputAt } = await import('../dist/src/main/main-meeting-delivery.js')
-  const read = gitNotesReadiness(tabId, session, () => true, true)
+  const read = gitNotesReadiness(tabId, session, () => true, 'inline')
   const waitForIdle = async () => {
     for (const end = Date.now() + 60_000; Date.now() < end; await delay(200)) {
       // Only the UI action itself may retire a stale host badge. Never clear it by polling the submission code here.
@@ -99,7 +99,13 @@ export async function checkDiffQuestions(win, tabId) {
     })()`)
     await waitForIdle()
     const send = editor + (follow ? ' button:first-child:enabled' : ' .git-diff-ask:enabled')
-    await click(send)
+    if (key === 'ask-context' || key === 'ask-follow') {
+      await wait('!!' + find(send), 'Enter can send the question')
+      await ui(find(editor + ' textarea') + '.focus()')
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' })
+      win.webContents.sendInputEvent({ type: 'char', keyCode: '\r' })
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' })
+    } else await click(send)
     const hasMessage = (role, text) => `[...document.querySelectorAll(${JSON.stringify(scope + ' .git-diff-note-msg-' + role)})]
       .some(node => node.textContent.includes(${JSON.stringify(text)}))`
     await wait(hasMessage('user', question), 'submitted question for ' + key)
