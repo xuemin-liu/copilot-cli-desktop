@@ -60,6 +60,7 @@ import {
 } from './rule-checkout.js'
 import { scheduledProfile } from './project-schedule-policy.js'
 import { DEFAULT_CONCURRENCY } from './automation-limits.js'
+import type { ProjectBlock } from './automation-status.js'
 import {
   AutomationLaunchRefused,
   ProjectCapacityRefused,
@@ -366,17 +367,32 @@ export function automaticSlots(projectId:string):Set<string|PendingAutomation> {
   return slots
 }
 
+function automaticHostBlock():ProjectBlock|undefined {
+  if(workflowError||deliveryError)return 'storage'
+  if(shuttingDown())return 'shutdown'
+}
+
+function automaticTabBlock(projectId:string):'tabs'|'saved-tabs'|undefined {
+  try { assertSavedTabCapacity(projectId) }
+  catch { return 'saved-tabs' }
+  if(regularTabCount(tabsState)>=desktopConfig.maxSessionTabs)return 'tabs'
+}
+
+export function automaticProjectBlock(projectId:string):ProjectBlock|undefined {
+  return automaticHostBlock()??automaticTabBlock(projectId)
+}
+
 export function automaticProjectReady(projectId:string,existingTab?:string):boolean {
-  if(workflowsPaused(projectId)||workflowError||deliveryError||shuttingDown())return false
+  if(workflowsPaused(projectId)||automaticHostBlock())return false
   const slots=automaticSlots(projectId)
   const limit=automations?.projectLimits(projectId).limit ?? DEFAULT_CONCURRENCY
   return (existingTab!==undefined && slots.has(existingTab)) || slots.size<limit
 }
 
 export function automaticTabRefusal(projectId:string):string|undefined {
-  try { assertSavedTabCapacity(projectId) }
-  catch { return 'Close a saved tab in this project and retry' }
-  if (regularTabCount(tabsState)>=desktopConfig.maxSessionTabs) return 'Close a session tab and retry'
+  const block=automaticTabBlock(projectId)
+  if (block==='saved-tabs') return 'Close a saved tab in this project and retry'
+  if (block==='tabs') return 'Close a session tab and retry'
 }
 
 export function checkAutomationCapacity(projectId:string):void {

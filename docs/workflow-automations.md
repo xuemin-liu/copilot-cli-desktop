@@ -12,6 +12,40 @@ and allowed actor identities. Local and WSL Git projects support all three trigg
 - **New pull request opened** accepts pull requests opened by explicitly named GitHub users/bots, including from forks.
   See [Pull request reviews](#pull-request-reviews).
 
+## Reading a rule’s status
+
+**Mode** is the setting you chose. **Status** explains what Desktop can do now. For example, an Automatic
+rule can have a free project worker and still be waiting for reviewers. **Workers** counts the project's
+occupied slots. **Shared reviewers** counts seats in use across Desktop and shows how many this delivery
+needs together. Another delivery can be checking its launch before it opens a meeting. These checks
+can delay your group without adding to the number of occupied reviewer seats.
+Project availability and settings reflect the most recent discovery or launch check. Opening the
+panel does not access a project folder. Every launch still checks the current folder and settings.
+
+**Last successful poll for this revision** records the last time Desktop checked the whole source and
+finished processing it for this version of the rule. Checking an individual issue, taking a new baseline and running out of
+history space do not advance that time. Older records and new rule versions show **None recorded** until
+the first complete poll. If a WSL distribution is stopped, start it again to let the next poll reach GitHub.
+
+Expand **pending** to see the order Desktop checks automatic items within the rule. A later item can
+pass one that is waiting. Across issue delivery rules, older eligible items have priority when their
+reviewer groups fit. The count includes previews that need your input, listed separately. Launches in
+progress and uncertain launches have their own entries. Select an item to find it in **Preview history**.
+
+**Next check eligible** is the earliest time for another automatic check, in your local time. Desktop
+waits for all applicable delays, including a shared GitHub cooldown, source backoff, a draft or
+refused launch retry and the UTC daily reset. Changing the [schedule](#rule-limits-and-scheduling)
+updates the applicable times. If work also needs an action or free capacity, the item shows what it needs. A check can
+happen later and always revalidates the source before starting. Manual Start can recheck sooner but
+still requires the usual permissions, worker and reviewer capacity and daily budget.
+For manual work, **Last attempt** retains a refusal such as a checkout error across restarts.
+Capacity warnings clear when the worker, tab or reviewer seats become available.
+
+Restarting Desktop clears temporary backoff and retry timers. The daily budget, poll record and
+uncertain launch reservations persist. **Go to inspection** takes you to the
+[issue recovery controls](#recovering-an-uncertain-issue-launch) without starting an inspection or retry.
+For other uncertain work, **View guidance** takes you to the steps for checking existing sessions.
+
 ## Pausing assignment rules
 
 **Pause project** and **Pause all automatic work** stop new starts and keep pending issue previews and the record
@@ -352,9 +386,11 @@ two minutes with backoff up to thirty minutes after failures.
 
 ### When polling fails
 
-Open **Automation** to see what failed. The last successful poll is the time Desktop saved a scheduled
-source read in this session. The panel shows the affected rule's time for a source failure and the most
-recent success across all rules for a scheduler failure. Checking for free slots does not count as a poll.
+Open **Automation** to see what failed. The retry and stopped messages show the last scheduled source
+read saved **this session**. A source failure shows the affected rule's time. A scheduler failure shows
+the latest time across all rules. These times reset on restart and can include a scheduled baseline or
+a read that filled history. Each rule separately keeps its [last complete poll](#reading-a-rules-status)
+across restarts. Checking for free slots does not count as a poll.
 
 **Retry pending** means Desktop can keep checking other rules. A failed GitHub read delays that rule.
 The [discovery interval and shared GitHub rate limit](#rule-limits-and-scheduling) can delay the next

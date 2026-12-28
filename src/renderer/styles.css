@@ -2685,6 +2685,13 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .automation-history summary { cursor: pointer; }
 .workflow-automations ul { list-style: none; margin: 4px 0; padding: 0; }
 .workflow-automations li { margin: 8px 0; overflow-wrap: anywhere; }
+.workflow-automations .automation-status { margin: 6px 0; border-left: 2px solid var(--border); padding-left: 8px; }
+.automation-status p { margin: 4px 0; }
+.automation-queue summary { cursor: pointer; font-weight: 600; }
+.automation-queue ol { padding-left: 22px; margin: 4px 0; }
+.automation-queue button, .automation-recovery button { max-width: 100%; text-align: left; overflow-wrap: anywhere; }
+.automation-recovery button { display: block; margin-top: 4px; }
+.automation-history li:focus-within { outline: 1px solid currentColor; outline-offset: 2px; }
 .workflow-automations label, .workflow-followups label { display: block; margin: 6px 0; }
 .workflow-automations input:not([type=checkbox]), .workflow-automations select, .workflow-followups input:not([type=checkbox]) { display: block; width: 100%; min-width: 0; box-sizing: border-box; }
 .workflow-automations .issue-launch-report { margin: 6px 0; padding: 8px; border-left: 2px solid var(--border); overflow-wrap: anywhere; }

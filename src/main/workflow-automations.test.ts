@@ -12,6 +12,7 @@ import {GithubPollBudget} from './workflow-followups.js'
 import {WorkflowAutomations,AutomationLaunchRefused,ProjectCapacityRefused,deliveryScopeKey,type AutomationHost} from './workflow-automations.js'
 import {AssignmentMemory,assignmentStillCurrent,readAutomationEvents} from './workflow-automation-source.js'
 import {GithubReadFailed} from './workflow-github.js'
+import {WorkflowSourceError} from './wsl-workflow-source.js'
 import {AutomationSessionCloses} from './automation-session-close.js'
 import {WorkflowDeliveries} from './workflow-deliveries.js'
 import {createTab, EMPTY_TABS_STATE} from './session-tab-machine.js'
@@ -443,7 +444,7 @@ for(const approval of [undefined,true,false])for(const automatic of [false,true]
       h.reopen()
       for(let i=0;i<2;i++){h.advance();await h.store.tick()}
       h.reopen()
-      assert.deepEqual(h.store.rules()[0],{...rule,scopeKey})
+      assert.deepEqual(h.store.rules()[0],{...rule,scopeKey,lastPollAt:h.host.now!()})
       assert.deepEqual(h.store.previews(),[other,preview])
       assert.equal(db.prepare("SELECT json_type(value,'$.delivery.requireMergeApproval') AS flag FROM rules").get()?.flag,null)
     }finally{db.close()}
@@ -1145,6 +1146,12 @@ test('live retry delay follows the refusal time through pause and resume without
   h.advance(30_000)
   h.store.setSchedule({...fastSchedule,automationRetrySeconds:600})
   assert.equal(retry(),at+600_000)
+  assert.equal(h.store.snapshot().rules[0]?.status?.queue[0]?.retryAt,at+600_000)
+  h.host.capacity=()=>({active:2,tabLimit:10})
+  const blocked=h.store.snapshot()
+  assert.deepEqual(blocked.rules[0]?.status?.queue[0]?.reasons,['workers','refused'])
+  assert.equal(blocked.previews[0]?.nextRetryAt,undefined,'no time alone can release a project slot')
+  delete h.host.capacity
   await h.store.setPaused(true)
   h.store.setSchedule(fastSchedule)
   assert.equal(retry(),undefined)
@@ -1274,6 +1281,9 @@ test('a shared GitHub rate limit blocks competing rules independently of live sc
   assert.equal(budget.lastHour(),before+1)
   h.store.setSchedule(fastSchedule)
   assert.deepEqual(h.store.views().map(r=>r.nextCheckAt),[at+300_000,at+300_000])
+  const conditions=new Map(h.store.views().map(r=>[r.projectId,r.status?.conditions]))
+  assert.deepEqual(conditions.get('one'),['cooldown','source'])
+  assert.deepEqual(conditions.get('two'),['cooldown'])
   assert.deepEqual(h.store.polling().retries,[{
     scope:'GitHub source',ruleId:firstRule,lastPoll:null,retryAt:at+300_000,
   }])
@@ -1613,7 +1623,8 @@ test('a pause during a slow launch invalidates the rest of its pass even after R
 }))
 
 function reviewerPool(h:Awaited<ReturnType<typeof setup>>,required:(project:string)=>number=()=>2){
-  const pool={free:0,limit:8,available:()=>pool.free,groupLimit:()=>pool.limit,refusal:()=>null,required}
+  const pool={free:0,limit:8,available:()=>pool.free,groupLimit:()=>pool.limit,refusal:()=>null,required,
+    usage:()=>({used:8-pool.free,limit:8,listLimit:pool.limit,meetingLimit:8})}
   h.host.reviewers=pool
   return pool
 }
@@ -1638,6 +1649,297 @@ function deliveryQueue(h:Awaited<ReturnType<typeof setup>>){
   }
   return {pool,add,assign,attempts}
 }
+
+test('status separates mixed delivery waits, visit order, live usage and actual retry gates',async()=>fixture(async h=>{
+  const {pool,add,assign}=deliveryQueue(h)
+  const rule=await add()
+  h.host.capacity=()=>({active:0,tabLimit:10})
+  pool.free=2
+  const launch=h.host.launch
+  h.host.launch=async()=>{
+    pool.free=1
+    throw new AutomationLaunchRefused('Check Git')
+  }
+  assign(8);assign(3);assign(5)
+  await h.store.tick()
+  const history=h.store.previews()
+  const status=()=>h.store.views()[0]!.status!
+  const view=status()
+  const byId=new Map(history.map(p=>[p.id,p.key.split('/').at(-1)]))
+  assert.deepEqual(view.queue.map(p=>byId.get(p.id)),['8','3','5'],'insertion order breaks delivery time ties')
+  assert.deepEqual(view.queue.map(p=>p.reasons),[['reviewers','refused'],['reviewers'],['reviewers']])
+  assert.deepEqual(view.queue.map(p=>!!p.showRefusal),[true,false,false],'only the active checkout error is a current diagnostic')
+  assert.ok(view.queue.every(p=>p.retryAt===undefined),'no promised time while seats are unavailable')
+  assert.deepEqual(view.reviewers,{used:7,limit:8,needed:2,listLimit:8,meetingLimit:8})
+  const reads=h.reads()
+  pool.free=2
+  const eligible=status()
+  assert.deepEqual(eligible.queue.map(p=>p.reasons),[['refused'],['check'],['check']])
+  assert.deepEqual(eligible.queue.map(p=>!!p.showRefusal),[true,false,false])
+  assert.equal(eligible.queue[0]!.retryAt,h.host.now!()+120_000)
+  assert.equal(h.reads(),reads,'opening a view never reads GitHub')
+  assert.deepEqual(h.store.previews(),history,'the view leaves stored evidence untouched')
+  h.host.capacity=()=>({active:2,tabLimit:10})
+  assert.deepEqual(status().queue[0]?.reasons,['workers','refused'])
+  h.host.capacity=()=>({active:0,tabLimit:10})
+  h.host.projectBlock=()=>'storage'
+  assert.deepEqual(status().queue[1]?.reasons,['storage'])
+  h.host.projectBlock=()=>'saved-tabs'
+  assert.deepEqual(status().queue[1]?.reasons,['saved-tabs'])
+  delete h.host.projectBlock
+  pool.limit=1
+  assert.deepEqual(status().queue[1]?.reasons,['reviewer-limit'])
+  pool.limit=8
+  h.host.launch=launch
+  await h.store.setPaused(true,'project')
+  assert.ok(status().queue.every(p=>p.reasons.includes('project-paused')&&p.retryAt===undefined))
+  await h.store.setPaused(false,'project')
+  pool.free=4
+  await h.store.tick()
+  assert.deepEqual(status().queue.map(p=>byId.get(p.id)),['8'],'later items may go ahead')
+  h.advance()
+  await h.store.tick()
+  assert.deepEqual(status().queue,[])
+  assert.deepEqual(status().conditions,['daily'],'all three daily starts have now been used')
+  h.advance(86_400_000)
+  assert.deepEqual(status().conditions,[])
+  await h.store.setMode(rule.id,'off',rule.revision)
+  assert.deepEqual(status().conditions,['off'])
+}))
+
+test('a failed WSL poll preserves the last complete poll and overlaps a later item delay',async()=>fixture(async h=>{
+  const {pool,assign,add}=deliveryQueue(h)
+  let offline=false
+  h.host.source=async()=>{
+    if(offline)throw new WorkflowSourceError('Distribution not running. Start it in WSL to resume polling.')
+    return {api:h.host.api,owner:'1'.repeat(64)}
+  }
+  pool.free=2
+  const rule=await add()
+  const view=()=>h.store.views()[0]!
+  assert.equal(view().lastPollAt,undefined)
+  assert.ok(view().status!.conditions.includes('startup'))
+  assign(9)
+  h.host.ready=()=>false
+  await h.store.tick()
+  const poll=h.host.now!()
+  assert.equal(view().lastPollAt,poll)
+  h.advance()
+  offline=true
+  await h.store.tick()
+  const failure=view().status!.source!
+  assert.match(failure.message,/Start it in WSL/)
+  assert.equal(failure.retryAt,h.host.now!()+120_000)
+  assert.deepEqual(h.store.polling().retries,[{scope:'GitHub source',ruleId:rule.id,lastPoll:poll,retryAt:failure.retryAt}])
+  assert.equal(view().lastPollAt,poll)
+  offline=false
+  h.host.ready=()=>true
+  h.advance(30_000)
+  h.host.launch=async()=>{throw new AutomationLaunchRefused('Check Git')}
+  await h.store.startPreview(h.store.previews()[0]!.id)
+  const delayed=view().status!.queue[0]!
+  assert.deepEqual(delayed.reasons,['source','refused'])
+  assert.equal(delayed.retryAt,h.host.now!()+120_000)
+  assert.equal(view().lastPollAt,poll,'explicit one-item revalidation is not a poll')
+  h.advance(90_001)
+  await h.store.tick()
+  assert.equal(view().status!.source,undefined)
+  assert.deepEqual(h.store.polling().retries,[])
+  assert.deepEqual(view().status!.queue[0]?.reasons,['refused'])
+  assert.equal(view().lastPollAt,h.host.now!())
+  h.reopen()
+  assert.equal(h.store.polling().lastPoll,null,'the transient failure panel is scoped to this session')
+  assert.equal(view().lastPollAt,h.host.now!())
+  assert.equal(view().status!.queue[0]?.retryAt,undefined,'memory-only delays do not survive restart')
+  await h.store.setMode(rule.id,'preview',rule.revision)
+  assert.equal(view().lastPollAt,undefined,'a new baseline starts a fresh revision')
+  assert.deepEqual(view().status!.manual,[],'the previous revision is history')
+}))
+
+test('snapshot reuses project checks without resolving idle delivery folders on each broadcast',async()=>fixture(async h=>{
+  const {add}=deliveryQueue(h)
+  await add()
+  await h.store.tick()
+  const scope=h.host.scopeKey
+  let checks=0
+  h.host.scopeKey=()=>{checks++;return null}
+  for(let i=0;i<10;i++)h.store.snapshot()
+  assert.equal(checks,0)
+  h.advance()
+  await h.store.tick()
+  assert.equal(checks,1)
+  assert.ok(h.store.snapshot().rules[0]?.status?.conditions.includes('unavailable'))
+  assert.equal(checks,1)
+  h.host.scopeKey=scope
+  h.advance()
+  await h.store.tick()
+  assert.ok(!h.store.views()[0]?.status?.conditions.includes('unavailable'))
+}))
+
+test('a manual delivery keeps its refusal through time and restart but clears a resolved capacity wait',async()=>fixture(async h=>{
+  const {add,assign,pool}=deliveryQueue(h)
+  await add('project',2,false)
+  assign(1)
+  await h.store.tick()
+  pool.free=2
+  const id=h.store.previews()[0]!.id
+  h.host.launch=async()=>{throw new AutomationLaunchRefused('Check Git')}
+  await h.store.startPreview(id)
+  const manual=()=>h.store.snapshot().rules[0]!.status!.manual[0]!
+  assert.equal(manual().showRefusal,true)
+  h.advance()
+  assert.equal(manual().showRefusal,true)
+  h.reopen()
+  await h.store.tick()
+  assert.equal(h.store.previews()[0]?.refusal,'Check Git')
+  assert.equal(manual().showRefusal,true)
+  pool.free=0
+  await assert.rejects(h.store.startPreview(id),/Waiting/)
+  assert.ok(manual().reasons.includes('reviewers'))
+  pool.free=2
+  h.reopen()
+  await h.store.tick()
+  assert.deepEqual(manual().reasons,['start'])
+  assert.equal(manual().showRefusal,undefined)
+}))
+
+test('a launch using the last reviewer seats does not wait on its own hold',async()=>fixture(async h=>{
+  const {add,assign,pool}=deliveryQueue(h)
+  await add()
+  assign(1)
+  pool.free=2
+  const launch=h.host.launch
+  let during:ReturnType<typeof h.store.views>[number]|undefined
+  h.host.launch=async(...args)=>{
+    during=h.store.snapshot().rules[0]
+    return launch(...args)
+  }
+  await h.store.tick()
+  assert.equal(during?.status?.launching.length,1)
+  assert.deepEqual(during?.status?.conditions,[])
+  assert.deepEqual(during?.status?.queue,[])
+}))
+
+test('a shared cooldown bounds a pending check even without a failure of its own source',async()=>fixture(async h=>{
+  const budget=h.host.budget=new GithubPollBudget(h.host.now)
+  h.reopen()
+  const {add,assign,pool}=deliveryQueue(h)
+  await add()
+  assign(1)
+  await h.store.tick()
+  budget.backoff(new GithubReadFailed(429,true))
+  const waiting=()=>h.store.snapshot().rules[0]!.status!.queue[0]!
+  assert.deepEqual(waiting().reasons,['reviewers','cooldown'])
+  assert.equal(waiting().retryAt,undefined)
+  pool.free=2
+  assert.deepEqual(waiting().reasons,['cooldown'])
+  assert.equal(waiting().retryAt,budget.limitedUntil)
+  assert.equal(h.store.snapshot().previews[0]?.nextRetryAt,budget.limitedUntil)
+  h.advance(300_000)
+  assert.deepEqual(waiting().reasons,['check'])
+  assert.equal(h.store.snapshot().previews[0]?.nextRetryAt,undefined)
+}))
+
+test('actual published status follows revalidation, launch, refusal and cleanup without double counting',async()=>fixture(async h=>{
+  const {pool,assign,add}=deliveryQueue(h)
+  pool.free=2
+  await add()
+  assign(1);assign(2)
+  const view=()=>h.store.views()[0]!
+  let last=view(),updates=0
+  h.host.changed=()=>{last=view();updates++}
+  const read=barrier(),launch=barrier()
+  const api=h.host.api
+  h.host.api=async(path,paged)=>{
+    if(path.endsWith('/issues/1'))await read.wait
+    return api(path,paged)
+  }
+  h.host.launch=async(_rule,event,_authorized,_reserve,_recheck,_checkpoint,check)=>{
+    check!()
+    if(event.key.endsWith('/1')){
+      h.host.capacity=()=>({active:1,tabLimit:10})
+      await launch.wait
+      return {deliveryBranch:'desktop-delivery'}
+    }
+    throw new AutomationLaunchRefused('Checkout failed')
+  }
+  const tick=h.store.tick()
+  try{
+    await flush();await flush()
+    const [second,first]=h.store.previews()
+    assert.deepEqual(last.status?.launching,[first!.id])
+    assert.deepEqual(last.status?.queue.map(p=>p.id),[second!.id])
+    assert.equal(last.capacity!.active,0)
+    assert.equal(last.status!.reviewers!.used,6,'temporary holds are not real shared seats')
+    read.release()
+    await flush()
+    assert.equal(view().capacity!.active,1)
+    assert.deepEqual(view().status!.launching,[first!.id])
+    assert.ok(!view().status!.conditions.includes('workers'))
+    // The first group still counts against this pass after its setup finishes.
+    pool.free=4
+  }finally{read.release();launch.release();await tick}
+  await flush()
+  assert.deepEqual(last.status!.launching,[])
+  assert.deepEqual(last.status!.queue[0]?.reasons,['refused'])
+  assert.equal(last.status!.queue[0]?.retryAt,h.host.now!()+120_000)
+  const before=updates
+  await h.store.tick();await flush()
+  assert.equal(updates,before,'unchanged scheduler passes are silent')
+  h.host.launch=async()=>({deliveryBranch:'desktop-second'})
+  h.advance()
+  await h.store.tick();await flush()
+  assert.deepEqual(last.status!.launching,[])
+  assert.deepEqual(last.status!.queue,[])
+  assert.deepEqual(last.status!.conditions,[])
+}))
+
+test('status distinguishes missing CLI, changed investigation settings, manual work and a paused clock rollover',async t=>fixture(async h=>{
+  const assign=issueQueue(h)
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  const rule=h.store.rules()[0]!
+  h.store.setLimits(rule.id,rule.revision,'',1,2,false)
+  assign(1);assign(2)
+  t.mock.timers.enable({apis:['setTimeout']})
+  const view=()=>h.store.views()[0]!.status!
+  let last=view()
+  h.host.changed=()=>{last=view()}
+  h.store.start()
+  await flush()
+  assert.equal(last.manual.length,2)
+  assert.deepEqual(last.queue,[])
+  const getScope=h.host.scopeKey
+  h.host.scopeKey=()=>null
+  h.advance();await h.store.tick()
+  assert.deepEqual(view().manual[0]?.reasons,['unavailable','start'])
+  h.host.scopeKey=()=>'b'.repeat(64)
+  h.advance();await h.store.tick()
+  assert.deepEqual(view().manual[0]?.reasons,['settings','start'])
+  h.host.scopeKey=getScope
+  await h.store.startPreview(last.manual[0]!.id)
+  await h.store.setPaused(true)
+  await flush()
+  assert.deepEqual(last.manual[0]?.reasons,['paused','daily','start'],'even an unvisited preview waits for daily budget')
+  h.advance(86_400_000)
+  t.mock.timers.tick(10_000)
+  await flush()
+  assert.deepEqual(last.manual[0]?.reasons,['paused','start'],'reset without a poll or DB write')
+}))
+
+test('uncertain launches have their own recovery links across mode changes, cleared after retry',async()=>fixture(async h=>{
+  const id=await uncertainIssue(h)
+  const view=()=>h.store.views()[0]!
+  assert.deepEqual(view().status!.queue,[])
+  assert.deepEqual(view().status!.uncertain,[id])
+  await h.store.setMode(view().id,'preview',view().revision)
+  assert.deepEqual(view().status!.uncertain,[id])
+  const {confirmation}=await h.store.inspectIssue(id)
+  assert.ok(confirmation)
+  h.host.launch=async()=>({deliveryBranch:'desktop-retry'})
+  await h.store.retryIssue(id,confirmation)
+  assert.deepEqual(view().status!.uncertain,[])
+  assert.deepEqual(view().status!.launching,[])
+}))
 
 test('a delivery holds its reviewer seats across polls and a larger pool wakes another rule before release',async t=>fixture(async h=>{
   const {pool,add,assign,attempts}=deliveryQueue(h)
@@ -1980,6 +2282,9 @@ test('parallel Linux reviewer priority does not count a reserved start or active
   h.advance(1);assign(3)
   const launch=h.host.launch
   h.host.capacity=project=>({active:attempts.filter(s=>s.startsWith(project+'/')).length,tabLimit:10})
+  const younger=()=>h.store.views().find(r=>r.projectId==='younger')!.status!
+  let yielded=false
+  h.host.changed=()=>{if(younger().queue[0]?.reasons.includes('older-delivery'))yielded=true}
   h.host.launch=async(...args)=>{
     const result=await launch(...args)
     // The host now counts the first worker. Discover issue 3 while its checkout is still being made.
@@ -1992,6 +2297,8 @@ test('parallel Linux reviewer priority does not count a reserved start or active
   await h.store.tick()
   assert.deepEqual(attempts,['older/1','older/2'])
   assert.match(h.store.previews().find(p=>p.key.endsWith('/3'))!.refusal!,/older issue delivery/)
+  assert.ok(yielded,'the live pass reports the decision while the older delivery starts')
+  assert.deepEqual(younger().queue[0]?.reasons,['check'],'priority is reconsidered on the next pass')
 }))
 
 for(const free of [3,4])test('parallel Linux delivery requests share '+free+' seats and never retry an uncertain start',async()=>fixture(async h=>{
@@ -2072,8 +2379,12 @@ for(const manual of [false,true])test('losing reviewer seats in preflight refund
   assert.match(preview().refusal!,/Waiting for 2/)
   assert.equal(h.store.rules()[0]!.launches,0)
   assert.equal(h.store.rules()[0]!.dayLaunches,0)
+  const pending=()=>h.store.views()[0]!.status![manual?'manual':'queue'][0]!
+  assert.ok(pending().reasons.includes('reviewers'))
   h.host.launch=launch
   pool.free=2
+  assert.deepEqual(pending().reasons,[manual?'start':'check'])
+  assert.equal(pending().showRefusal,undefined,'recovered capacity clears the warning before the next launch')
   await h.store.tick()
   if(manual){
     assert.deepEqual(attempts,[])
@@ -2287,11 +2598,12 @@ for(const scope of [undefined,'project'])test(`a ${scope??'global'} pause keeps 
   await h.store.configure('project','owner/repo','assigned-issue',['assigner'],undefined,deliveryChoice)
   const first=h.store.rules()[0]!
   await h.store.setMode(first.id,'automatic',first.revision)
-  const rule=h.store.rules()[0]!
   h.host.ready=()=>false
   assign(2)
   const closed=assign(3),removed=assign(4)
   await h.store.tick()
+  const rule=h.store.rules()[0]!
+  assert.equal(rule.lastPollAt,h.host.now!())
   const pending=h.store.previews().find(p=>p.key.endsWith('/2'))!
   const seen=observedVersions(h.path,rule.id)
   assert.equal(seen.size,4)
@@ -2790,9 +3102,12 @@ test('full pending history survives age pruning, obsolete revisions no longer bl
     }
     db.exec('COMMIT')
   }finally{db.close()}
+  const lastPollAt=h.store.views()[0]!.lastPollAt
   h.advance(31*86400000);h.fail(2);await h.store.tick()
   assert.equal(h.store.previews().length,1000)
   assert.equal(h.store.rules()[0]?.health,'history limit')
+  assert.equal(h.store.views()[0]?.lastPollAt,lastPollAt)
+  assert.equal(h.store.views()[0]?.status?.manual.length,1000)
   await h.store.setMode(rule.id,'preview')
   h.fail(3);h.advance();await h.store.tick()
   assert.equal(h.store.previews().length,1)

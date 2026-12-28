@@ -94,6 +94,7 @@ import {
 } from './main-state.js'
 import { gitTrustStore } from './main-git-runtime.js'
 import {
+  automaticProjectBlock,
   automaticProjectReady,
   automaticSlots,
   automaticTabRefusal,
@@ -176,7 +177,7 @@ export function taskStoreUnavailable(): void {
 export function automationViews(profiles: readonly {id:string}[]) {
   const controller=automations
   if(controller&&!controller.failed)try{
-    const rules=controller.views(),previews=controller.previewViews(rules)
+    const {rules,previews}=controller.snapshot()
     const workflowPausedProjects=profiles.filter(p=>controller.projectPaused(p.id)).map(p=>p.id)
     return {workflowAutomation:{rules,previews,polling:controller.polling()},workflowPausedProjects}
   }catch(error){controller.storeUnavailable(error)}
@@ -186,6 +187,10 @@ export function automationViews(profiles: readonly {id:string}[]) {
 }
 
 const deliveryReviewers: DeliveryReviewers = {
+  usage: () => ({
+    used: hiddenReviewerSlotsInUse(), limit: desktopConfig.hiddenReviewerSlots,
+    listLimit: desktopConfig.reviewerListLimit, meetingLimit: desktopConfig.meetingParticipantLimit,
+  }),
   available: () => desktopConfig.hiddenReviewerSlots - hiddenReviewerSlotsInUse(),
   groupLimit: () => Math.min(desktopConfig.reviewerListLimit, desktopConfig.meetingParticipantLimit),
   refusal: seats => meetingCapacityError(seats, 0),
@@ -266,6 +271,7 @@ function createAutomations():WorkflowAutomations {
     api:async(path,paged)=>{apiPromise??=githubCliApi(app.getPath('userData'));try{return await (await apiPromise)(path,paged)}catch(error){apiPromise=null;throw error}},
     changed:()=>broadcastState(),interrupt:interruptAutomaticProject,scopeKey:automationScope,ready:automaticProjectReady,
     capacity:projectId=>({active:automaticSlots(projectId).size,tabLimit:desktopConfig.maxSessionTabs}),
+    projectBlock:automaticProjectBlock,
     deliveries:()=>shuttingDown()?[]:tabsState.tabs.flatMap(tab=>{
       if(!tab.issueDelivery || tab.sideChat || !['running','approval-needed'].includes(tab.status))return []
       const profile=desktopConfig.profiles.find(p=>p.id===tab.workspaceProfileId)
