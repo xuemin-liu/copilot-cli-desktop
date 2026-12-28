@@ -76,6 +76,11 @@ if (!process.versions.electron) {
     delete env.SHELL
     // The second phase is a new Desktop process on the same profile: what the first saved must come back after a restart.
     for (const phase of documentsOnly ? ['documents'] : chatOnly ? ['chat'] : ['main', 'restart']) {
+      if (phase === 'main') env.COPILOT_DESKTOP_MEETING_SEAT_DELIVERY_MS = 'invalid-test-value'
+      if (phase === 'restart') {
+        delete env.COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS
+        env.COPILOT_DESKTOP_MEETING_SEAT_DELIVERY_MS = '1500.5'
+      }
       const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url)], { env: { ...env, E2E_PHASE: phase }, stdio: 'inherit', windowsHide: true })
       clearTimeout(timer)
       timer = setTimeout(() => child.kill(), 300_000)
@@ -191,7 +196,8 @@ if (!process.versions.electron) {
     const reviewerBase = join(directory, 'userdata-pr-reviewers')
     const leftovers = async () => (await readdir(reviewerBase).catch(() => [])).length
     const worktrees = () => git('worktree', 'list', '--porcelain').split('\n').filter((line) => line.startsWith('worktree ')).length
-    const dumps = async () => Promise.all((await readdir(dumpDir)).map(async (name) => JSON.parse(await readFile(join(dumpDir, name), 'utf8'))))
+    const dumps = async () => Promise.all((await readdir(dumpDir)).filter(name => name.endsWith('.json'))
+      .map(async name => JSON.parse(await readFile(join(dumpDir, name), 'utf8'))))
     const nextMessage = async (call, ms = 20_000) => until('a meeting message', async () => { const got = await call('meeting_next', { wait_seconds: 1 }); return /^Nothing yet/.test(got.text) ? null : got.text }, ms)
 
     if (documents) {
@@ -794,7 +800,7 @@ if (!process.versions.electron) {
     await outsiderB('meeting_join', { meeting: meetingB })
     assert.match((await outsiderB('meeting_next', { wait_seconds: 1 })).text, /^Nothing yet/)
     const failed = await until('the seat to fail', async () => { const group = await groupOf(meetingB); return group?.seats[0].verdict === 'failed' ? group : null }, 30_000)
-    assert.match(failed.seats[0].error, /did not join the meeting within/)
+    assert.ok(failed.seats[0].error.includes(`did not join the meeting within ${Number(process.env.COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS) / 1000} seconds`))
     assert.equal(failed.stage, 'active')
     assert.match(await nextMessage(outsiderB), /round 1/, 'the held round opened for the reviewer who was there')
     // Dismissing the failed seat closes its tab; the meeting goes on.
@@ -867,7 +873,17 @@ if (!process.versions.electron) {
     assert.match(await nextMessage(hostH), /Stub review: looks fine\./, 'its one review reached the host')
     await writeFile(behaviorFile, JSON.stringify({ mode: 'review' }))
     assert.equal((await hostH('meeting_retry_reviewer', { seat_id: gone.seats[0].id })).isError, false)
-    await until('the retried seat to be in the meeting', async () => (await groupOf(meetingH))?.seats[0].verdict === 'reviewing')
+    // Retry first closes the old tab and prepares another worktree. The join timer starts after launch.
+    await until('a replacement tab for the departed reviewer', async () => {
+      const seat = (await groupOf(meetingH))?.seats[0]
+      if (seat?.verdict === 'failed') throw new Error(seat.error)
+      return seat?.tabId && seat.tabId !== gone.seats[0].tabId
+    }, 30_000)
+    await until('the retried seat to be in the meeting', async () => {
+      const seat = (await groupOf(meetingH))?.seats[0]
+      if (seat?.needsAttention) throw new Error(seat.error)
+      return seat?.verdict === 'reviewing'
+    }, 30_000)
     assert.match((await hostH('meeting_round', { post: 'Plan H, revised.' })).text, /Sent round 2 to 1 reviewer/)
     assert.match(await nextMessage(hostH), /Stub review:/)
     await hostH('meeting_end')
@@ -908,6 +924,41 @@ if (!process.versions.electron) {
       select.dispatchEvent(new Event('change', { bubbles: true }))
     })()`)
     await until('reviewer settings to render', () => sui(`Boolean(document.querySelector('${list}'))`))
+    const joinField = 'meetingSeatJoinMinutes'
+    const deliveryField = 'meetingSeatDeliveryMinutes'
+    const help = field => sui(`document.getElementById('${field}Help').textContent`)
+    const editTimeout = (field, value) => sui(`(() => {
+      const input = document.getElementById('${field}')
+      input.focus()
+      input.value = '${value}'
+      input.blur()
+      return input.value
+    })()`)
+    const savedTimeouts = (join, delivery) => until('the meeting timeouts to persist', async () => {
+      const config = await readDesktopConfig(configPath)
+      return config.meetingSeatJoinMinutes === join && config.meetingSeatDeliveryMinutes === delivery
+    })
+    const joinHelp = await help(joinField)
+    assert.match(joinHelp, /COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS overrides the saved value/)
+    assert.ok(joinHelp.includes(`Effective ${Number(process.env.COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS) / 1000} seconds`))
+    assert.match(await help(deliveryField), /COPILOT_DESKTOP_MEETING_SEAT_DELIVERY_MS is invalid and ignored/)
+    assert.doesNotMatch(await help(deliveryField), /invalid-test-value/)
+    assert.equal(await editTimeout(joinField, 1.5), '4')
+    await editTimeout(joinField, 6)
+    await savedTimeouts(6, 3)
+    assert.equal(await help(joinField), joinHelp, 'the override is still effective')
+    await editTimeout(deliveryField, 9)
+    await savedTimeouts(6, 9)
+    assert.match(await help(deliveryField), /Effective 9 minutes/)
+    await sui(`document.getElementById('${joinField}Reset').click()`)
+    await savedTimeouts(4, 9)
+    await editTimeout(joinField, 6)
+    await savedTimeouts(6, 9)
+    assert.equal(await editTimeout(deliveryField, ''), '9')
+    await sui(`document.getElementById('${deliveryField}Reset').click()`)
+    await savedTimeouts(6, 3)
+    await editTimeout(deliveryField, 5)
+    await savedTimeouts(6, 5)
     const capacity = `[...document.querySelectorAll('fieldset')].find(field => field.querySelector('legend')?.textContent === 'Reviewer capacity')`
     const usage = `${capacity}?.querySelector('[role=status]')?.textContent`
     assert.match(await sui(usage), /0 of 12 hidden slots in use.*12 available/)
@@ -1041,7 +1092,7 @@ if (!process.versions.electron) {
     await ui(`window.copilotDesktop.tempReviewerAction(${JSON.stringify(pair.id)}, 'dismiss', ${JSON.stringify(firstSeat.id)})`)
     assert.deepEqual((await groupOf(meetingJ)).seats.map((seat) => seat.id), [secondSeat.id])
     await hostJ('meeting_end')
-    await until('both reviewers to clean up', async () => !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0)
+    await until('both reviewers to clean up', async () => !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0, 30_000)
 
     await until('Settings to show released slots', async () => /0 of 14 hidden slots in use.*14 available/.test(await soui(usage)))
     settingsOff.close()
@@ -1158,6 +1209,10 @@ if (!process.versions.electron) {
     const overrideBox = `[...document.querySelectorAll('label.settings-row')].find(label => label.textContent.includes('Override the global reviewer list'))?.querySelector('input')`
     await until('the workspace settings to render', () => sui(`Boolean(${overrideBox})`))
     const limits = await sui('window.copilotDesktopSettings.get()')
+    assert.deepEqual([limits.meetingSeatJoinMinutes, limits.meetingSeatDeliveryMinutes], [6, 5])
+    assert.match(await sui("document.getElementById('meetingSeatJoinMinutesHelp').textContent"), /Effective 6 minutes/)
+    assert.match(await sui("document.getElementById('meetingSeatDeliveryMinutesHelp').textContent"),
+      /Effective 1500\.5 ms\. COPILOT_DESKTOP_MEETING_SEAT_DELIVERY_MS overrides the saved value/)
     assert.deepEqual([limits.hiddenReviewerSlots, limits.reviewerListLimit, limits.meetingParticipantLimit], [14, 10, 9])
     assert.equal(await sui(`${overrideBox}.checked`), false, 'the override stays off after the restart')
     assert.equal(await sui(`Boolean(document.querySelector('${own}'))`), false, 'its editor stays collapsed')

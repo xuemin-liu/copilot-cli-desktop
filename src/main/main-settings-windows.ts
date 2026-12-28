@@ -77,6 +77,9 @@ import { isReopenShortcut } from './desktop-config.js'
 import {
   isMeetingMaxRounds,
   isMeetingRoundTimeoutMinutes,
+  isMeetingSeatMinutes,
+  type MeetingSeatOverride,
+  meetingSeatOverride,
 } from './meeting-settings.js'
 import { isMinorDeferralRounds } from './review-deferral.js'
 import {
@@ -459,6 +462,8 @@ export interface DesktopSettingsSnapshot extends DesktopPreferences, ReviewerUsa
   cliAutoUpdate: CopilotAutoUpdateState
   codexUpdate: CodexUpdateState
   prReviewerTimeoutOverrideMs: number | null
+  meetingSeatJoinOverrideMs: MeetingSeatOverride
+  meetingSeatDeliveryOverrideMs: MeetingSeatOverride
   nativeCliUpdatesBlocked: ReturnType<typeof nativeCliUpdatesDisabledByEnvironment>
   resources: CopilotResourcesState
 }
@@ -487,6 +492,8 @@ function settingsPreferences(): DesktopPreferences {
     worktreeCleanup: desktopConfig.worktreeCleanup,
     meetingMaxRounds: desktopConfig.meetingMaxRounds,
     meetingRoundTimeoutMinutes: desktopConfig.meetingRoundTimeoutMinutes,
+    meetingSeatJoinMinutes: desktopConfig.meetingSeatJoinMinutes,
+    meetingSeatDeliveryMinutes: desktopConfig.meetingSeatDeliveryMinutes,
     meetingDiscussion: desktopConfig.meetingDiscussion,
     multipleDocuments: desktopConfig.multipleDocuments,
     maxSessionTabs: desktopConfig.maxSessionTabs,
@@ -546,6 +553,8 @@ export async function settingsSnapshot(): Promise<DesktopSettingsSnapshot> {
     cliAutoUpdate,
     codexUpdate: codexUpdateState,
     prReviewerTimeoutOverrideMs: reviewerTimeoutOverrideMs(),
+    meetingSeatJoinOverrideMs: meetingSeatOverride(process.env.COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS),
+    meetingSeatDeliveryOverrideMs: meetingSeatOverride(process.env.COPILOT_DESKTOP_MEETING_SEAT_DELIVERY_MS),
     nativeCliUpdatesBlocked: nativeCliUpdatesDisabledByEnvironment(process.env),
     resources: { ...copilotResources },
     update: updateController?.snapshot ?? {
@@ -600,6 +609,8 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     'worktreeCleanup',
     'meetingMaxRounds',
     'meetingRoundTimeoutMinutes',
+    'meetingSeatJoinMinutes',
+    'meetingSeatDeliveryMinutes',
     'meetingDiscussion',
     'multipleDocuments',
     'maxSessionTabs',
@@ -640,6 +651,8 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     || ('worktreeCleanup' in values && !isWorktreeCleanupMode(values.worktreeCleanup))
     || ('meetingMaxRounds' in values && !isMeetingMaxRounds(values.meetingMaxRounds))
     || ('meetingRoundTimeoutMinutes' in values && !isMeetingRoundTimeoutMinutes(values.meetingRoundTimeoutMinutes))
+    || ('meetingSeatJoinMinutes' in values && !isMeetingSeatMinutes(values.meetingSeatJoinMinutes))
+    || ('meetingSeatDeliveryMinutes' in values && !isMeetingSeatMinutes(values.meetingSeatDeliveryMinutes))
     || ('meetingDiscussion' in values && typeof values.meetingDiscussion !== 'boolean')
     || ('multipleDocuments' in values && typeof values.multipleDocuments !== 'boolean')
     || ('maxSessionTabs' in values && !isMaxSessionTabs(values.maxSessionTabs))
@@ -731,6 +744,8 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     // Open meetings keep their round limit; the round timeout applies from the next round.
     if (isMeetingMaxRounds(values.meetingMaxRounds)) desktopConfig.meetingMaxRounds = values.meetingMaxRounds
     if (isMeetingRoundTimeoutMinutes(values.meetingRoundTimeoutMinutes)) desktopConfig.meetingRoundTimeoutMinutes = values.meetingRoundTimeoutMinutes
+    if (isMeetingSeatMinutes(values.meetingSeatJoinMinutes)) desktopConfig.meetingSeatJoinMinutes = values.meetingSeatJoinMinutes
+    if (isMeetingSeatMinutes(values.meetingSeatDeliveryMinutes)) desktopConfig.meetingSeatDeliveryMinutes = values.meetingSeatDeliveryMinutes
     // Read when a round's reviews are all in, so it applies to open meetings from their next round.
     if (typeof values.meetingDiscussion === 'boolean') desktopConfig.meetingDiscussion = values.meetingDiscussion
     if (typeof values.multipleDocuments === 'boolean') desktopConfig.multipleDocuments = values.multipleDocuments

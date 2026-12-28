@@ -2744,6 +2744,30 @@ test('reviewer capacity settings validate queued changes, preserve inactive rows
   await h.request('desktop:meeting-action', id, 'stop')
 }))
 
+test('meeting seat timeouts validate partial updates and persist only the saved limits', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  const update = (values: object) => h.requestSettings('desktop-settings:update-preferences', values)
+  for (const value of [0, 61, 1.5, '5', null]) {
+    await assert.rejects(update({ meetingSeatJoinMinutes: value }), /Invalid desktop preferences/)
+    await assert.rejects(update({ meetingSeatJoinMinutes: 8, meetingSeatDeliveryMinutes: value }), /Invalid desktop preferences/)
+  }
+  await assert.rejects(update({ meetingSeatJoinOverrideMs: 1000 }), /Invalid desktop preferences/)
+  await assert.rejects(update({ meetingSeatDeliveryOverrideMs: 1000 }), /Invalid desktop preferences/)
+  const first = await update({ meetingSeatDeliveryMinutes: 60 }) as typeof DEFAULT_DESKTOP_CONFIG
+  assert.equal(first.meetingSeatJoinMinutes, 4)
+  await update({ meetingSeatJoinMinutes: 1 })
+  await h.flushConfig()
+  const config = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8'))
+  assert.equal(config.meetingSeatJoinMinutes, 1)
+  assert.equal(config.meetingSeatDeliveryMinutes, 60)
+  assert.equal(config.meetingRoundTimeoutMinutes, 10)
+  assert.equal(config.prReviewerTimeoutMinutes, 45)
+  assert.equal('meetingSeatJoinOverrideMs' in config, false)
+  assert.equal('meetingSeatDeliveryOverrideMs' in config, false)
+}))
+
 test('PR reviewer timeout validates and persists while the override is read-only', async () => fixture(async (h, directory) => {
   const { profile, capabilities } = configure(h, directory)
   h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
@@ -19534,6 +19558,46 @@ test('sandboxed PR review tabs enforce full isolation, provenance checks, close 
   } finally {
     h.setGithubApi(null)
     h.setProjectOriginOverride(null)
+  }
+}))
+
+test('meeting join timeout stays fixed during startup and Retry uses the new limit', async t => fixture(async (h, directory) => {
+  const repo = join(directory, 'review-project')
+  await mkdir(repo)
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: 'pipe' }).trim()
+  git('init', '-q', '-b', 'main')
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'initial')
+  const { profile, capabilities } = configure(h, repo)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id, trayEnabled: false,
+    meetingSeatJoinMinutes: 20, reviewerEntries: [{ cli: 'claude', id: 'a' }] }, capabilities)
+  h.mockOtherCliSideChat()
+  h.stubDeliveryHelpers()
+  h.mockMeetingArgs(['--mcp-config', 'fixture'])
+  h.createTestWindow()
+  const run = await h.setupHiddenMeetingReviewerForTest({ profileId: profile.id, projectPath: repo, commit: git('rev-parse', 'HEAD') })
+  const helpers = h.concurrentReviewerHelpersForTest()
+  helpers.reviewerContact(run.guestSeatId, 'left')
+  const retry = () => h.request('desktop:temp-reviewer-action', run.groupId, 'retry', run.seatId)
+  const seat = async () => (await h.request('desktop:get-state')).tempReviewerGroups!.find(g => g.id === run.groupId)!.seats[0]!
+  const previous = process.env.COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS
+  delete process.env.COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    await retry()
+    await h.requestSettings('desktop-settings:update-preferences', { meetingSeatJoinMinutes: 1 })
+    t.mock.timers.tick(20 * 60_000 - 1)
+    assert.equal((await seat()).verdict, 'starting')
+    t.mock.timers.tick(1)
+    assert.match((await seat()).error ?? '', /within 20 minutes/)
+    assert.equal(helpers.slotsInUse(), 1, 'the failed reviewer is still running for Peek')
+    await retry()
+    t.mock.timers.tick(60_000)
+    assert.match((await seat()).error ?? '', /within 1 minute\./)
+  } finally {
+    t.mock.timers.reset()
+    if (previous === undefined) delete process.env.COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS
+    else process.env.COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS = previous
+    await h.request('desktop:meeting-action', run.meetingId, 'stop')
   }
 }))
 
