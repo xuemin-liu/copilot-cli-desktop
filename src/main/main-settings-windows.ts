@@ -89,6 +89,11 @@ import {
   type SecureCredentialStore,
   withoutSensitiveEnvironment,
 } from './secure-credentials.js'
+import {
+  AUTOMATION_FIELDS,
+  automationSchedule,
+  validAutomationValue,
+} from './automation-schedule.js'
 import { regularTabCount } from './session-tab-machine.js'
 import type {
   CopilotResolution,
@@ -97,6 +102,7 @@ import type {
 import type { DesktopUpdateState } from './update-controller.js'
 import { reviewerTimeoutOverrideMs } from './main-pr-reviewers.js'
 import {
+  automations,
   broadcastState,
   cliQuotaService,
   configWritesBlocked,
@@ -483,6 +489,7 @@ function settingsPreferences(): DesktopPreferences {
     browserOverrides: desktopConfig.browserOverrides,
     gitReadTimeoutSeconds: desktopConfig.gitReadTimeoutSeconds,
     gitFetchTimeoutSeconds: desktopConfig.gitFetchTimeoutSeconds,
+    ...automationSchedule(desktopConfig),
     worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
     worktreeCleanup: desktopConfig.worktreeCleanup,
     meetingMaxRounds: desktopConfig.meetingMaxRounds,
@@ -596,6 +603,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     'browserOverrides',
     'gitReadTimeoutSeconds',
     'gitFetchTimeoutSeconds',
+    ...AUTOMATION_FIELDS.map(field => field.key),
     'worktreeTimeoutMinutes',
     'worktreeCleanup',
     'meetingMaxRounds',
@@ -634,6 +642,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     || ('globalShortcutEnabled' in values && typeof values.globalShortcutEnabled !== 'boolean')
     || ('browserProfile' in values && !isBrowserProfileMode(values.browserProfile))
     || ('browserOverrides' in values && !isBrowserOverridesMode(values.browserOverrides))
+    || AUTOMATION_FIELDS.some(field => field.key in values && !validAutomationValue(field, values[field.key]))
     || ('gitReadTimeoutSeconds' in values && !isGitReadSeconds(values.gitReadTimeoutSeconds))
     || ('gitFetchTimeoutSeconds' in values && !isGitFetchSeconds(values.gitFetchTimeoutSeconds))
     || ('worktreeTimeoutMinutes' in values && !isWorktreeTimeoutMinutes(values.worktreeTimeoutMinutes))
@@ -746,6 +755,10 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     checkpointsTurnedOn = values.turnCheckpoints === true && !desktopConfig.turnCheckpoints
     checkpointsTurnedOff = values.turnCheckpoints === false && desktopConfig.turnCheckpoints
     if (typeof values.turnCheckpoints === 'boolean') desktopConfig.turnCheckpoints = values.turnCheckpoints
+    for (const field of AUTOMATION_FIELDS) {
+      const value = values[field.key]
+      if (validAutomationValue(field, value)) desktopConfig[field.key] = value
+    }
     Object.assign(desktopConfig, limits)
     if (validatedReviewerEntries) desktopConfig.reviewerEntries = validatedReviewerEntries
     if (typeof values.reviewerAllowAll === 'boolean') desktopConfig.reviewerAllowAll = values.reviewerAllowAll
@@ -778,7 +791,10 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     broadcastSettingsPreferences()
   })
   broadcastSettingsPreferences()
-  if (overridesChanged || isReopenShortcut(values.reopenShortcut) || REVIEWER_LIMIT_FIELDS.some(({ key }) => key in values)) broadcastState()
+  // Only a committed preference change may wake automatic work.
+  const scheduleChanged = AUTOMATION_FIELDS.some(({ key }) => key in values)
+  if (scheduleChanged) automations?.setSchedule(automationSchedule(desktopConfig))
+  if (scheduleChanged || overridesChanged || isReopenShortcut(values.reopenShortcut) || REVIEWER_LIMIT_FIELDS.some(({ key }) => key in values)) broadcastState()
   if (typeof values.multipleDocuments === 'boolean') await changeDocumentMode(values.multipleDocuments)
   if (maxTabsChanged) { syncWorkspaceState(); broadcastState(); refreshMenus() }
   if (desktopControlChanged) {
