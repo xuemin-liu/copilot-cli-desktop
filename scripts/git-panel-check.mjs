@@ -123,7 +123,8 @@ if (!process.versions.electron) {
       git(repo, 'init', '-q')
       await writeFile(join(repo, 'a.txt'), 'one\n')
       // Enough lines that a change at the end leaves the first line out of the usual diff's context.
-      await writeFile(join(repo, 'b.txt'), `bee\n${Array.from({ length: 8 }, (_, index) => `filler ${index + 1}\n`).join('')}`)
+      const prefix = wslResubscribe && name === 'alpha' ? ('x'.repeat(550) + '\n').repeat(1000) : ''
+      await writeFile(join(repo, 'b.txt'), `bee\n${prefix}${Array.from({ length: 8 }, (_, index) => `filler ${index + 1}\n`).join('')}`)
       git(repo, 'add', '.')
       git(repo, 'commit', '-q', '-m', `init ${name}`)
     }
@@ -271,10 +272,11 @@ if (!process.versions.electron) {
           if (holdStatus) { preparing = true; await holdStatus.promise }
           return status
         },
-        readRepoDiff: (profile, sender, repo, ...args) => service.getDiff(sender, profile, repo, ...args),
+        readRepoDiff: (profile, sender, repo, ...args) => service.getNotesDiff(sender, profile, repo, ...args),
       })
       let seeded = false
       ipcMain.handle('desktop:git-notes-get', async (event, profileId, repoId, path, staged, wholeFile) => {
+        if (path === 'b.txt' && staged) return notes.getFileNotes(profileId, event.sender.id, repoId, path, staged, wholeFile)
         if (path !== 'a.txt' || staged) return { notes: [] }
         if (!seeded) {
           notes.reportDiffContext(event.sender.id, { profileId, toolTabId: GIT_TAB, repoId, path, staged, wholeFile })
@@ -1761,12 +1763,16 @@ ${point.missing}`)
       await until('document.querySelector(".git-diff-lines")?.innerText.includes("buzz")', 'staged diff')
       await click('.git-diff-whole-file')
       await until('document.querySelector(".git-diff-lines")?.innerText.includes("bee")', 'whole file loaded')
+      const wholeNotice = 'document.querySelector(".git-diff-area")?.innerText.includes("Turn off Whole file")'
+      await until(wholeNotice, 'AI notes explain a truncated whole-file view even without a saved note')
       const compact = await switchDuringPrompt(() => click('.git-diff-head .git-diff-add-prompt'))
       assert.match(compact, /staged change to .*b\.txt[\s\S]*\+buzz/)
       assert.doesNotMatch(compact, /^ bee$/m)
       await until('document.querySelector(".git-diff-lines")?.innerText.includes("bee")', 'whole file restored')
       await click('.git-diff-whole-file')
       await until('document.querySelector(".git-diff-whole-file")?.ariaPressed === "false"', 'reset whole file')
+      await until('document.querySelector(".git-diff-lines")?.innerText.includes("buzz")', 'changes beyond the preview')
+      assert.equal(await ui(wholeNotice), false, 'the notice does not carry over to changes only')
 
       await choose()
       await until('!!document.querySelector(".git-diff-note")', 'note seeded')

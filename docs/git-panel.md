@@ -365,6 +365,14 @@ your repository under Desktop's app data.
 - **Privacy and safety.** Notes never modify source files. Sensitive paths (`.env*`, `*.pem`, `*.key`, etc.) and
   multiline private keys (classified independently across old and new file streams) are withheld/redacted from diff
   excerpts, stored quotes, note text, and prompts. All note content is rendered as plain text.
+- **Large files.** Leave **Whole file** off to annotate a small change anywhere in a large tracked file. Host and WSL
+  verify the changes and their context against a separate whole-file Git read. The panel still reads up to 512 KiB
+  and shows up to 4,000 lines. Verification reads up to 8 MiB, with at most 512 KiB per line and fewer than one
+  million rows. Each scan has a 15-second Git timeout. Queued note requests can wait for a scan and its cleanup.
+- **When code is withheld.** The panel explains why. The helper's `current` result has `diff: null` and a
+  `withheldReason` such as `whole-file-truncated` or `snapshot-mismatch`. Only a sensitive path sets `sensitive`.
+  A display, verification or annotated-output limit sets `truncated`. Never guess missing anchors. Previously
+  redacted notes have no saved quote, so they cannot follow moved code by matching its text.
 
 ## Worktree sessions
 

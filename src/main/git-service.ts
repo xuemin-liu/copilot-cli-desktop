@@ -25,9 +25,10 @@ import { formatReviewText, isReviewable } from './git-review-format.js'
 import { GitTrustStore, configItemsHash, repoTrustKey, scanRepoConfig } from './git-trust.js'
 import type { RepoConfigScan } from './git-trust.js'
 import { readUntrackedFile } from './git-untracked.js'
+import { inspectNotesDiff } from './git-notes-inspection.js'
 import { GIT_OPEN_CANCELLED, GIT_SUBSCRIPTION_MISSING } from './git-types.js'
 import type {
-  GitBranchView, GitCommitDetails, GitCommitHead, GitConfirmRequest, GitDiffView, GitHeadCommitView, GitEntryView, GitLogEntry, GitLogPage, GitOperationResult, GitProgressEvent, GitProjectView, GitRepoState, GitRepoStatusView, GitRepoSummary, GitResolverView, GitWorktreeView,
+  GitBranchView, GitCommitDetails, GitCommitHead, GitConfirmRequest, GitDiffView, GitNotesDiff, GitHeadCommitView, GitEntryView, GitLogEntry, GitLogPage, GitOperationResult, GitProgressEvent, GitProjectView, GitRepoState, GitRepoStatusView, GitRepoSummary, GitResolverView, GitWorktreeView,
 } from './git-types.js'
 import { ALLOWED_PROTOCOLS, checkFetchRefspecs, checkRemoteUrl, describeSyncFailure } from './git-sync.js'
 import type { SyncOperation } from './git-sync.js'
@@ -40,6 +41,15 @@ import type { GithubApi } from './workflow-github.js'
 export interface GitRuntime {
   runner: GitRunner
   executable: GitExecutable
+}
+
+interface DiffSource {
+  entryId: string
+  entry: GitStatusEntry
+  root: string
+  runner: GitRunner
+  signal: AbortSignal
+  checkOwned(): Promise<void>
 }
 
 export interface GitServiceOptions {
@@ -844,6 +854,16 @@ export class GitService {
 
   /** With `wholeFile`, the diff carries every unchanged line as context (an untracked file is always shown whole). */
   async getDiff(subscriberId: number, profileId: string, repoId: string, entryId: string, staged: boolean, wholeFile = false): Promise<GitDiffView> {
+    return this.readDiff(await this.diffSource(subscriberId, profileId, repoId, entryId), staged, wholeFile)
+  }
+
+  async getNotesDiff(subscriberId: number, profileId: string, repoId: string, entryId: string, staged: boolean, wholeFile: boolean): Promise<GitNotesDiff> {
+    const source = await this.diffSource(subscriberId, profileId, repoId, entryId)
+    const view = await this.readDiff(source, staged, wholeFile)
+    return inspectNotesDiff(view, source, staged, wholeFile)
+  }
+
+  private async diffSource(subscriberId: number, profileId: string, repoId: string, entryId: string): Promise<DiffSource> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
     const runtime = await this.runtimeFor(project, repo)
@@ -851,12 +871,18 @@ export class GitService {
     await this.requireGate(project, repo, runtime)
     const entry = repo.entries.get(entryId)
     if (!entry) throw new GitStaleError()
+    return {
+      entryId, entry, root: repo.discovered.root, runner: runtime.runner, signal: project.abort.signal,
+      checkOwned: () => this.requireOwned(project, repo, runtime),
+    }
+  }
+
+  private async readDiff({ entryId, entry, root, runner, signal, checkOwned }: DiffSource, staged: boolean, wholeFile: boolean): Promise<GitDiffView> {
     const base = { entryId, path: entry.path }
-    const root = repo.discovered.root
 
     if (entry.kind === 'untracked') {
       // The gate above read the repository's settings after it asked about ownership, and finding the file takes time too.
-      const read = await readUntrackedFile(root, entry.path, undefined, () => this.requireOwned(project, repo, runtime))
+      const read = await readUntrackedFile(root, entry.path, undefined, checkOwned)
       if (read.kind === 'directory') return { ...base, kind: 'directory', text: '', truncated: false, added: null, deleted: null }
       if (read.kind === 'binary') return { ...base, kind: 'binary', text: '', truncated: false, added: null, deleted: null }
       if (read.kind === 'too-large') return { ...base, kind: 'too-large', text: '', truncated: true, added: null, deleted: null }
@@ -868,15 +894,14 @@ export class GitService {
     }
 
     const paths = { path: entry.path, alsoPath: entry.originalPath, staged: entry.kind === 'unmerged' ? false : staged }
-    const signal = project.abort.signal
-    const stats = await runtime.runner.run({ cwd: root, args: diffArgs({ ...paths, numstat: true }), signal })
+    const stats = await runner.run({ cwd: root, args: diffArgs({ ...paths, numstat: true }), signal })
     if (!gitSucceeded(stats)) throw new Error(describeFailure(stats, 'git diff', root))
     const counts = parseNumstat(stats.stdout.toString('utf8'))
     const binary = counts.length > 0 && counts.every(count => count.binary)
     if (binary) return { ...base, kind: 'binary', text: '', truncated: false, added: null, deleted: null }
     const added = counts.reduce((sum, count) => sum + (count.added ?? 0), 0)
     const deleted = counts.reduce((sum, count) => sum + (count.deleted ?? 0), 0)
-    const diff = await runtime.runner.run({ cwd: root, args: diffArgs({ ...paths, wholeFile }), signal, maxStdoutBytes: MAX_DIFF_BYTES + 64 * 1024 })
+    const diff = await runner.run({ cwd: root, args: diffArgs({ ...paths, wholeFile }), signal, maxStdoutBytes: MAX_DIFF_BYTES + 64 * 1024 })
     if (diff.cancelled) throw new Error('Cancelled')
     if (!gitSucceeded(diff) && !diff.stdoutTruncated) throw new Error(describeFailure(diff, 'git diff', root))
     const bounded = boundText(diff.stdout, MAX_DIFF_BYTES)

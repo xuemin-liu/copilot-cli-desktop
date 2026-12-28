@@ -267,6 +267,7 @@ export function registerGitNoteIpc(): void {
       noteBody: created.note.body,
       excerpt: created.excerpt,
       sensitive: created.sensitive,
+      withheldReason: created.withheldReason,
       history,
       question,
       wsl: Boolean(liveTab.wslDistro),

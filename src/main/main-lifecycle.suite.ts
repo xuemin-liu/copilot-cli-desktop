@@ -899,6 +899,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               return { unstaged: [{ id: 'entry-1', path: 'src/a.ts', kind: 'changed', originalPath: null }] }
             }
             deps.readRepoDiff = async () => ({
+              entryId: 'entry-1', withheldReason: null, redactedKeys: [],
               kind: 'text', path: 'src/a.ts', text: '@@ -1 +1 @@\\n-before()\\n+after()', truncated: false,
             })
           },

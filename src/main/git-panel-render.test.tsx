@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { CommentRecovery, GitDiffView, createCommentDraft, createNoteDrafts, diffChangeSignature, diffCommentKey, diffLineKind, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
-import { GitMarkedBar, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, applyGitNotesRequestOutcome, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
+import { GitMarkedBar, GitNotesNotice, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, applyGitNotesRequestOutcome, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
 import { GitRepoOverview, groupOverviewRepos, overviewBranchLabel, overviewStatus } from '../renderer/components/GitRepoOverview.js'
 import { UnsentText } from '../renderer/components/UnsentInput.js'
 import type { GitMarkedBarProps, GitPanelIpcClient } from '../renderer/components/GitPanel.js'
@@ -23,6 +23,18 @@ import type { GitBranchView, GitDiffView as GitDiff, GitProjectView, GitRepoSumm
 import { GIT_OPEN_CANCELLED, GIT_SUBSCRIPTION_MISSING } from './git-types.js'
 
 const diff = (text: string, extra: Partial<GitDiff> = {}): GitDiff => ({ entryId: 'e1-0', path: 'a.ts', kind: 'text', text, truncated: false, added: 1, deleted: 1, ...extra })
+
+test('the notes notice distinguishes a clipped preview, inspection failure, changed snapshots and a sensitive file', () => {
+  const notice = (reason: Parameters<typeof GitNotesNotice>[0]['reason'], wholeFile = false) =>
+    renderToStaticMarkup(<GitNotesNotice reason={reason} wholeFile={wholeFile} />)
+  assert.match(notice('whole-file-truncated', true), /role="status".*Turn off Whole file/)
+  assert.match(notice('whole-file-truncated'), /too large to verify/)
+  assert.doesNotMatch(notice('whole-file-truncated'), /secret|sensitive|Turn off/)
+  assert.match(notice('snapshot-mismatch'), /did not match/)
+  assert.match(notice('unavailable'), /could not verify/)
+  assert.match(notice('sensitive-path'), /original path may contain secrets/)
+  assert.match(notice('combined-diff'), /combined conflict diff/)
+})
 
 test('the worktree a session runs in is found by its folder in a WSL workspace, wherever the panel lists it', () => {
   const repo = (relativePath: string, folder: string, extra: Partial<GitRepoSummary> = {}): GitRepoSummary => ({ relativePath, folder, changeCount: 1, state: 'ready', id: relativePath, kind: 'nested', ...extra } as GitRepoSummary)

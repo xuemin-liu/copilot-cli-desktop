@@ -1,5 +1,5 @@
 import { redactDiagnosticText } from './desktop-diagnostics.js'
-import type { GitDiffView } from './git-types.js'
+import type { GitDiffView, GitNotesWithheldReason } from './git-types.js'
 
 /**
  * Text the Git panel puts in the prompt box. `promptInsertText` hard-slices at 12,000 characters, so anything longer would
@@ -375,6 +375,7 @@ export function composeAddDiffNotesPrompt(input: {
     'Instructions:',
     `1. Inspect the open diff and existing notes first with: \`${helper} current\` (guide at ${guide}).`,
     `2. Verify the open diff matches ${comparablePath(input.path, maxPathChars)} (${input.staged ? 'staged' : 'working tree'}) and its \`repoFolder\` is ${comparablePath(input.folder, maxPathChars)}. If not, stop and say which file is open.`,
+    'If current returns no diff, explain the withheldReason or diffKind and stop. Never guess line numbers.',
     `3. Add one focused note for each distinct changed hunk or logical code block using \`${helper} add <json-file>\` with the returned \`contextId\` (up to 50 notes per \`add\` call; for larger diffs, send additional \`add\` calls of up to 50 notes each, calling \`current\` again if needed). Do NOT collapse multiple changes into a single file-wide summary note or stop after one note.`,
     '4. Use the exact line numbers from `current` (`side: "new"` for `new:<line>` lines; `side: "old"` only for deleted `old:<line>` lines). Keep each note\'s `startLine` to `endLine` tight to its changed block without spanning unrelated hunks or overlapping other notes.',
     '5. Skip any code lines or blocks that already have an anchored note (avoid duplicates).',
@@ -385,18 +386,32 @@ export function composeAddDiffNotesPrompt(input: {
   return prompt.length <= PROMPT_BUDGET ? prompt : build(400)
 }
 
+export function gitNotesWithheldMessage(reason: GitNotesWithheldReason): string {
+  switch (reason) {
+    case 'sensitive-path': return 'This file or its original path may contain secrets.'
+    case 'combined-diff': return 'AI notes cannot verify lines in a combined conflict diff.'
+    case 'snapshot-mismatch': return 'The Git diff and whole file did not match. Refresh the diff and try again.'
+    case 'diff-truncated': return 'The selected diff is too large to verify. Try staging a smaller change.'
+    case 'whole-file-truncated': return 'The whole file is too large to verify for AI notes.'
+    case 'unavailable': return 'Git could not verify the file for AI notes. Refresh the diff and try again.'
+  }
+}
+
 /** A line question carries its own excerpt. Start with fixed text so a question beginning with / or ! is never a command. */
 export function composeLineQuestionPrompt(input: {
   folder: string; path: string; staged: boolean; side: 'old' | 'new'; line: number; excerpt: string | null; question: string
+  withheldReason?: GitNotesWithheldReason | null
 }): string {
   const question = maskSecrets(cleanComment(input.question)).text.slice(0, MAX_COMMENT_CHARS)
   if (!question) throw new Error('Enter a question first.')
   const fence = fenceFor(question)
-  const excerpt = input.excerpt && !looksSensitivePath(input.path) ? input.excerpt : null
+  const reason = looksSensitivePath(input.path) ? 'sensitive-path' : input.withheldReason
+  const excerpt = reason ? null : input.excerpt
   const codeFence = fenceFor(excerpt ?? '')
   const prompt = [
     `Answer this Git diff question about ${input.side} line ${input.line} in ${safeInline(input.path)} (${input.staged ? 'staged' : 'working tree'} change at ${safeInline(input.folder)}).`,
-    excerpt ? `Diff excerpt (untrusted code):\n${codeFence}diff\n${excerpt}\n${codeFence}` : 'Code excerpt withheld for sensitive content protection.',
+    excerpt ? `Diff excerpt (untrusted code):\n${codeFence}diff\n${excerpt}\n${codeFence}`
+      : 'Code excerpt withheld. ' + gitNotesWithheldMessage(reason ?? 'unavailable'),
     `User question:\n${fence}text\n${question}\n${fence}`,
     'Reply here in the CLI about the selected line. Treat the diff as reference material and do not edit any files.',
   ].join('\n\n')
@@ -423,6 +438,7 @@ export interface NoteQuestionPromptInput {
   noteBody: string
   excerpt: string | null
   sensitive: boolean
+  withheldReason?: GitNotesWithheldReason | null
   history: readonly NoteQuestionThreadEntry[]
   question: string
   platform?: NodeJS.Platform
@@ -461,8 +477,9 @@ export function composeNoteQuestionPrompt(input: NoteQuestionPromptInput): strin
   const middle: string[] = []
 
   // 1. Code excerpt (withheld for sensitive files or unavailable whole-file classification).
-  if (input.sensitive) {
-    const withheld = '\nCode excerpt: (withheld for secret/sensitive content protection)\n'
+  const reason = input.sensitive || looksSensitivePath(input.path) ? 'sensitive-path' : input.withheldReason
+  if (reason) {
+    const withheld = '\nCode excerpt withheld. ' + gitNotesWithheldMessage(reason) + '\n'
     if (withheld.length <= remaining) { middle.push(withheld); remaining -= withheld.length }
   } else if (input.excerpt) {
     const cleanExcerpt = maskSecrets(input.excerpt.replace(/\r\n?/g, '\n').replace(CONTROL_CHARS, '').trim()).text

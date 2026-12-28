@@ -95,6 +95,16 @@ test('composeNoteQuestionPrompt stays under PROMPT_BUDGET, preserves tail IDs/co
   assert.match(wslPrompt, /Do NOT edit or add comments to any source code files/)
 })
 
+test('a follow-up explains failed verification without including an excerpt or claiming the path is sensitive', () => {
+  const prompt = composeNoteQuestionPrompt({
+    repoName: 'demo', folder: '/repo', path: 'src/app.ts', staged: true, noteId: 'n-deadbeef', questionId: 'q-cafebabe',
+    side: 'new', startLine: 10, endLine: 10, noteBody: 'Earlier note', excerpt: 'unverified text',
+    sensitive: false, withheldReason: 'snapshot-mismatch', history: [], question: 'What changed?',
+  })
+  assert.match(prompt, /excerpt withheld.*did not match/)
+  assert.doesNotMatch(prompt, /sensitive|unverified text/)
+})
+
 test('the request to add notes never asks the CLI to compare with a shortened path as if it were whole', () => {
   const step = (folder: string, path = 'src/a.ts') => {
     const prompt = composeAddDiffNotesPrompt({ repoName: 'demo', folder, path, staged: false, wsl: true })
@@ -231,6 +241,7 @@ test('composeAddDiffNotesPrompt works without a Node process global (sandboxed r
   assert.match(out.fallback, /sh "\$COPILOT_DESKTOP_GIT_NOTES_HELPER" current/)
   for (const prompt of [out.win, out.wsl, out.fallback]) {
     assert.ok(prompt.length <= 11_000)
+    assert.match(prompt, /withheldReason.*Never guess line numbers/)
     assert.match(prompt, /one focused note for each distinct changed hunk or logical code block/i)
     assert.match(prompt, /up to 50 notes per `add` call/i)
     assert.match(prompt, /Do NOT collapse multiple changes into a single file-wide summary note/i)
@@ -241,6 +252,9 @@ test('composeAddDiffNotesPrompt works without a Node process global (sandboxed r
   }
   assert.match(GIT_NOTES_HELPER_SH, /gsub\(\/\\\\\/, "&&"\)/)
   const hostGuide = gitNotesInstructions('linux')
+  for (const guide of [hostGuide, gitNotesInstructions('win32'), WSL_GIT_NOTES_GUIDE]) {
+    assert.match(guide, /withheldReason.*Never guess line numbers/)
+  }
   assert.match(hostGuide, /"action":"add"/)
   assert.match(hostGuide, /up to 50 notes/i)
   assert.match(hostGuide, /"startLine":12.*"startLine":42/)

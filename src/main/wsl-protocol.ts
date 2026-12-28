@@ -412,7 +412,7 @@ export type TrustAction = keyof GitTrustStore
 export const trustActions: readonly TrustAction[] = ['isTrusted', 'trust', 'areIncludesApproved', 'approveIncludes', 'areHooksApproved', 'approveHooks']
 export const wslGitWrites = new Set(['stage', 'unstage', 'commit', 'commit-selected', 'discard', 'sync', 'branch', 'amend'])
 export const wslTurnReads = new Set(['turns', 'turn-files', 'turn-diff'])
-export const wslGitCommands = new Set([...wslGitWrites, ...wslTurnReads, 'open', 'close', 'rescan', 'trust', 'status', 'diff', 'branches', 'worktrees',
+export const wslGitCommands = new Set([...wslGitWrites, ...wslTurnReads, 'open', 'close', 'rescan', 'trust', 'status', 'diff', 'notes-diff', 'branches', 'worktrees',
   'head-commit', 'log', 'log-page', 'commit-details', 'commit-diff', 'cancel'])
 
 /**

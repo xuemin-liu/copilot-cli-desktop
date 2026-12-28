@@ -36,6 +36,8 @@ export interface GitProcessSpec {
   maxStdoutBytes: number
   stdin?: string | Uint8Array | undefined
   captureStdout?: boolean | undefined
+  /** Apply maxStdoutBytes before sending stream-only output to the host. */
+  limitStream?: boolean
   /** A commit that runs hooks: it ends when git exits, even if a hook's background job still holds the output pipes. */
   hookCommit: boolean
 }
@@ -103,7 +105,7 @@ export function runGitProcess(spec: GitProcessSpec, hooks: GitProcessHooks = {})
       hooks.signal?.removeEventListener('abort', onAbort)
       lease?.release()
       if (hooks.onOutput) {
-        const tailOut = decoders.stdout.end()
+        const tailOut = spec.limitStream && (truncated || timedOut || cancelled) ? '' : decoders.stdout.end()
         if (tailOut) try { hooks.onOutput('stdout', tailOut) } catch { /* ignored */ }
         const tailErr = decoders.stderr.end()
         if (tailErr) try { hooks.onOutput('stderr', tailErr) } catch { /* ignored */ }
@@ -147,6 +149,17 @@ export function runGitProcess(spec: GitProcessSpec, hooks: GitProcessHooks = {})
     }
     const onStdout = (chunk: Buffer): void => {
       if (settled) return
+      // Count raw bytes here in the Git child owner. Waiting for a cancellation from the
+      // consumer would let an arbitrarily large backlog cross the Windows helper channel.
+      if (spec.limitStream) {
+        if (truncated || timedOut || cancelled) return
+        stdoutBytes += chunk.length
+        if (stdoutBytes > spec.maxStdoutBytes) {
+          truncated = true
+          stop()
+          return
+        }
+      }
       emit('stdout', chunk)
       if (spec.captureStdout === false || truncated) return
       const room = spec.maxStdoutBytes - stdoutBytes
