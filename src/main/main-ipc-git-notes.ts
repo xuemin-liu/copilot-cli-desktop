@@ -45,6 +45,7 @@ import {
   ownsActiveSession,
 } from './main-ipc-helpers.js'
 import {
+  automationCloses,
   desktopConfig,
   gitResolvers,
   multipleDocuments,
@@ -75,6 +76,7 @@ export function registerGitNoteIpc(): void {
     const folder = service.repoFolder(event.sender.id, profileId, repoId)
     const title = tabsState.tabs.find((tab) => tab.id === tabId)?.title ?? 'A session'
     const decision = gitResolvers.request(folder, tabId, title, sessionStateOf, () => sendSessionTask(tabId, text))
+    if (decision.result === 'sent') automationCloses.input(tabId)
     if (decision.result !== 'refused') service.requestRefresh(profileId)
     return decision
   })
@@ -262,7 +264,10 @@ export function registerGitNoteIpc(): void {
           void rollback()
         },
       })
-      if (decision.result === 'sent') return { result: 'sent' as const, questionId: created.questionId }
+      if (decision.result === 'sent') {
+        automationCloses.input(tabId)
+        return { result: 'sent' as const, questionId: created.questionId }
+      }
       if (decision.result === 'refused') {
         await rollback()
         return { result: 'refused' as const, message: decision.message }

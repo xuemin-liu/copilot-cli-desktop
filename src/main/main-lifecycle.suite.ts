@@ -182,6 +182,8 @@ interface Harness {
   startableWsl(connected?: boolean): void
   /** The app's own rules, without their timer. */
   reviewRules(): Promise<import('./workflow-automations.js').WorkflowAutomations>
+  /** Track a rule's delivery on a live session and return the signal for verified issue closure. */
+  trackRuleDelivery(tabId: string): () => void
   advanceRuleClock(ms: number): void
   endInvestigation(id: string): void
   stubDeliveryHelpers(): void
@@ -1124,6 +1126,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             return openAutomations();
           },
           reviewSlots: projectId => automaticSlots(projectId).size,
+          trackRuleDelivery(tabId) {
+            const tab = tabsState.tabs.find(t => t.id === tabId)
+            const { session } = managedTabs.get(tabId)
+            automationCloses.started(tabId, session, { id: 'rule', projectId: tab.workspaceProfileId }, { kind: 'delivery' })
+            return () => automationCloses.delivered({ tab, session }, {
+              closedAt: automationCloses.now(), sawOpen: true, verify: async () => true,
+            })
+          },
           advanceRuleClock(ms) {
             const now = automationCloses.now() + ms;
             automationCloses.now = () => now;
@@ -11193,6 +11203,51 @@ test('Enter appends Git cursor context once to an ordinary prompt and holds subs
   assert.deepEqual(await harness.request('desktop:write-tab', id, '\r', context), { gitCursorContextAttached: false })
   assert.deepEqual(spawn.written.slice(approval), ['\r'], 'approval input never receives code context')
 }))
+
+for (const action of ['Resolve with Copilot', 'Git note question']) {
+  const resolve = action === 'Resolve with Copilot'
+  const message = resolve ? 'Resolve conflicts' : 'Why this line?'
+  for (const busy of [false, true]) test(
+    `${action} ${busy ? 'preserves automatic tab close when busy' : 'cancels automatic tab close when sent'}`, async () => fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    profile.defaultResumeMode = 'new'
+    h.createTestWindow()
+    const rules = await h.reviewRules()
+    const id = (await h.createMain()).activeTabId!
+    const spawn = h.spawns[0]!
+    h.updateSessionId(id, SOURCE)
+    h.notesRepo(id, directory)
+    if (!resolve) h.stubNoteQuestion()
+    spawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+    h.sessionActivity(id, busy ? 'working' : 'idle')
+    const reportClosed = h.trackRuleDelivery(id)
+    h.deferTaskEnter()
+    const outcome = resolve
+      ? await h.request<{ result: string }>('desktop:git-resolve', profile.id, 'repo-1', id, message)
+      : await h.request<{ result: string }>('desktop:git-notes-ask', profile.id, 'repo-1', 'src/a.ts', false, false, 'note-1', id, message)
+    h.flushTaskEnter()
+    if (busy) {
+      assert.equal(outcome.result, resolve ? 'busy' : 'paste')
+      assert.deepEqual(spawn.written, [])
+    } else {
+      assert.equal(outcome.result, 'sent')
+      assert.ok(spawn.written[0]?.includes(message))
+      assert.equal(spawn.written.at(-1), '\r')
+      await pause(2100) // Let the submitted draft settle independently of the rule clock.
+    }
+
+    // Closure between turns requires another working turn to finish before the tab can close.
+    h.focusMainWindow(false)
+    h.sessionActivity(id, 'idle')
+    reportClosed()
+    h.sessionActivity(id, 'working')
+    h.sessionActivity(id, 'idle')
+    h.advanceRuleClock(11000)
+    await rules.tick()
+    assert.equal(spawn.stopped, busy)
+    assert.equal(h.hasLiveTab(id), !busy)
+  }))
+}
 
 for (const where of ['host', 'wsl'] as const) {
   /** An idle Copilot session with `src/a.ts` open in its Git panel. */
