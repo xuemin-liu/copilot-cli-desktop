@@ -42,6 +42,10 @@ function fixture() {
     fs.rmSync(base, { recursive: true })
     return
   }
+  if (action === 'conversations') {
+    const store = base + '/copilot-home/session-state/'
+    return process.stdout.write(JSON.stringify(fs.readdirSync(store).filter(id => fs.existsSync(store + id + '/events.jsonl'))))
+  }
   if (action === 'tools-home') {
     const bin = base + '/.local/bin'
     fs.mkdirSync(bin, { recursive: true })
@@ -966,7 +970,7 @@ if (!process.versions.electron) {
     if (gitQuestions) {
       return checkDiffQuestions(win, tab.id, [
         { command: '/new', conversation: true }, { command: '/clear', conversation: true }, { command: '/cwd /tmp' },
-      ])
+      ], () => JSON.parse(linux('conversations', temporary)))
     }
     await click('.git-diff-add')
     await element('.git-diff-cursor')

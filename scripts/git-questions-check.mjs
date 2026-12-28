@@ -45,7 +45,8 @@ export function diffQuestionReply(request) {
 }
 
 /** Real renderer, PTY, Copilot and reply helper. The only model is the loopback fixture above. */
-export async function checkDiffQuestions(win, tabId, commands = []) {
+/** `conversations` lists the IDs that Linux Copilot has stored. The desktop keeps showing the conversation that it launched. */
+export async function checkDiffQuestions(win, tabId, commands = [], conversations = () => []) {
   const ui = code => win.webContents.executeJavaScript(code)
   const wait = async (code, label, timeout = 60_000) => {
     for (const end = Date.now() + timeout; Date.now() < end; await delay(100)) {
@@ -182,7 +183,7 @@ export async function checkDiffQuestions(win, tabId, commands = []) {
     for (const end = Date.now() + 60_000; session.screenActivity !== 'idle' || session.composer?.state !== 'empty'; await delay(200)) {
       assert.ok(Date.now() < end, 'no idle prompt for ' + command)
     }
-    const before = session.lastSessionId
+    const before = conversations()
     await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tabId)}, ${JSON.stringify(command)})`)
     await delay(800)
     await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tabId)}, '\\r')`)
@@ -205,8 +206,8 @@ export async function checkDiffQuestions(win, tabId, commands = []) {
     await wait(`!!${answered}.querySelector('.git-diff-note-ask-form button:first-child:enabled')`, 'Ask after ' + command)
     await ui(`${answered}.querySelector('.git-diff-note-ask-form button:first-child').click()`)
     await wait(answers + ' === ' + (count + 1), 'inline answer after ' + command)
-    // Copilot names a new conversation with its first message.
-    for (const end = Date.now() + 30_000; conversation && session.lastSessionId === before; await delay(200)) {
+    // Copilot stores a new conversation with its first message.
+    for (const end = Date.now() + 30_000; conversation && conversations().every(id => before.includes(id)); await delay(1000)) {
       assert.ok(Date.now() < end, command + ' started no other conversation\n' + plain(await backlog()).slice(-400))
     }
 
