@@ -905,7 +905,8 @@ export class TempReviewerRegistry {
   private endedCount = 0
   private readonly waiters = new Set<Waiter>()
 
-  constructor(private readonly clock: () => number = Date.now) {}
+  constructor(private readonly clock: () => number = Date.now,
+    private readonly observe?: (group: TempReviewerGroup, settled: boolean) => void) {}
 
   list(): TempReviewerGroup[] {
     return [...this.groups.values()]
@@ -1543,7 +1544,10 @@ export class TempReviewerRegistry {
   }
 
   wakeAll(): void {
-    for (const group of this.groups.values()) this.wakes.get(group)?.check()
+    for (const group of this.groups.values()) {
+      this.wakes.get(group)?.check()
+      this.observe?.(group, this.allSeatsSettledForRound(group))
+    }
     for (const waiter of [...this.waiters]) waiter.resolve()
   }
 }

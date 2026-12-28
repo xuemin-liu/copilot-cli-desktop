@@ -22,7 +22,7 @@ async function fixture(t: TestContext) {
 test('WSL transfers only the bundled guides and their PR programs, controls insertion per launch', async () => {
   const skills = await bundle()
   assert.deepEqual(Object.keys(skills.files).filter(name => !name.startsWith('skills/')).sort(), [
-    'local-review-snapshot.mjs', 'local-review.mjs', 'pr-approve.mjs', 'pr-forge.mjs', 'pr-poll.mjs', 'pr-revision.mjs', 'pr-seat-receipt.mjs', 'pr-verify.mjs',
+    'delivery-timing.mjs', 'local-review-snapshot.mjs', 'local-review.mjs', 'pr-approve.mjs', 'pr-forge.mjs', 'pr-poll.mjs', 'pr-revision.mjs', 'pr-seat-receipt.mjs', 'pr-verify.mjs',
   ])
   assert.ok(encodeFrame({ skills }).length < 2 ** 20)
   for (const name of PR_WORKFLOW_SKILL_NAMES) {

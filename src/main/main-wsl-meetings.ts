@@ -102,6 +102,7 @@ import {
   broadcastState,
   deliveryError,
   deliveryJournal,
+  deliveryTiming,
   desktopConfig,
   getModelCatalog,
   guestDeps,
@@ -226,8 +227,9 @@ export async function meetingRoster(profile: WorkspaceProfile, linux = false): P
   return { reviewers, allowAll }
 }
 
-export function meetingCapacityError(count: number, used: number): string | null {
+export function meetingCapacityError(count: number, used: number, hostTabId?: string): string | null {
   const slots = hiddenReviewerSlotsInUse()
+  if (slots + count > MAX_TEMP_REVIEWER_TABS) deliveryTiming?.mark(hostTabId, 'plan-wait')
   if (slots + count > MAX_TEMP_REVIEWER_TABS) return `${slots} of ${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are in use, and ${count} more are needed.`
   if (used + count > MAX_MEETING_PARTICIPANTS) return `A meeting takes at most ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`
   return null
@@ -573,7 +575,7 @@ export function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => Deskto
         const roster = await meetingRoster(live, true).catch(error => error instanceof Error ? error.message : 'Could not resolve the reviewers.')
         if (!current()) return false
         if (typeof roster === 'string') return roster
-        const limit = meetingCapacityError(roster.reviewers.length, 0)
+        const limit = meetingCapacityError(roster.reviewers.length, 0, tabForLaunch()?.id)
         if (limit) return limit
         approval = { roster: { ...roster, allowAll: false }, request: JSON.stringify(request), current: valid }
         if (!approval.current()) return 'The request or reviewer settings changed. Start again.'

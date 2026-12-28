@@ -120,6 +120,7 @@ import { MAX_TEMP_REVIEWER_TABS } from './session-tab-machine.js'
 import type { WorkspaceProfile } from './types.js'
 import {
   automationCloses,
+  deliveryTiming,
   broadcastState,
   bundledPrWorkflows,
   desktopConfig,
@@ -295,7 +296,7 @@ export function explicitHttpOriginFromGitOrigin(rawOrigin: string): string | nul
   }
 }
 
-type ReviewSubject = Pick<TempReviewerGroup, 'origin' | 'prNumber' | 'prUrl' | 'repository' | 'projectPath' | 'deliveryTarget' | 'refs'>
+type ReviewSubject = Pick<TempReviewerGroup, 'hostTabId' | 'origin' | 'prNumber' | 'prUrl' | 'repository' | 'projectPath' | 'deliveryTarget' | 'refs'>
 
 async function currentOriginTips(subject: ReviewSubject, runner: GitRunner, refs: ReviewRefs) {
   const { projectPath: cwd, origin } = subject
@@ -313,6 +314,7 @@ async function prepareReviewRevision(
   if (linux) {
     if (subject.prUrl !== linux.pull.url || !linux.current() || !linux.checked.inspection) throw new Error('The Linux PR changed.')
     const { snapshot } = await refreshLinuxPull(linux, true)
+    deliveryTiming?.revision(subject.hostTabId, subject.prNumber, linux.pull, snapshot)
     const refs = reviewRefs(subject, { supported: true, snapshot })
     return { revisions: linux.pull, configInspection: linux.checked.inspection, refs }
   }
@@ -330,7 +332,11 @@ async function prepareReviewRevision(
   const revisions = await resolveGitRevisionsForReview(runner, subject.projectPath, headInput, baseInput)
   if (!revisions.ok) throw new Error(revisions.message)
   const configInspection = await inspectReviewCommitAgentConfigs(runner, subject.projectPath, subject.origin, revisions.head, revisions.base)
-  const refs = await confirmReviewRevision(pin, revisions, read, names => currentOriginTips(subject, runner, names))
+  const refs = await confirmReviewRevision(pin, revisions, async () => {
+    const live = await read()
+    if (live.supported) deliveryTiming?.revision(subject.hostTabId, subject.prNumber, revisions, live.snapshot)
+    return live
+  }, names => currentOriginTips(subject, runner, names))
   if (refs) {
     for (const [input, ref] of [[headInput, refs.headRef], [baseInput, refs.baseRef]] as const) {
       const named = /^(?:refs\/heads\/|(?:refs\/remotes\/)?origin\/)(.+)$/.exec(input?.trim() ?? '')
@@ -981,6 +987,7 @@ export async function startTempReviewersFlow(options: {
   }
   const inUseSeats = hiddenReviewerSlotsInUse()
   if (inUseSeats + clis.length > MAX_TEMP_REVIEWER_TABS) {
+    if (prNumber) deliveryTiming?.mark(options.hostTabId, 'pr-wait', { pr: prNumber, round: 1 })
     return {
       ok: false,
       message: `Cannot start ${clis.length} temporary reviewer session(s): ${inUseSeats}/${MAX_TEMP_REVIEWER_TABS} temporary reviewer slots are already in use. Stop existing reviewers or reduce the reviewer list.`,
@@ -995,7 +1002,7 @@ export async function startTempReviewersFlow(options: {
   }
   let prepared: Awaited<ReturnType<typeof prepareReviewRevision>>
   try {
-    prepared = await prepareReviewRevision({ origin, prNumber, prUrl, repository, projectPath: checkoutRoot, ...(deliveryTarget ? { deliveryTarget } : {}) },
+    prepared = await prepareReviewRevision({ hostTabId: options.hostTabId, origin, prNumber, prUrl, repository, projectPath: checkoutRoot, ...(deliveryTarget ? { deliveryTarget } : {}) },
       runner, options.headInput, options.baseInput, options.wsl)
   } catch (error) {
     return { ok: false, message: error instanceof Error ? error.message : 'Could not verify pull request revisions on origin.' }
@@ -1007,6 +1014,7 @@ export async function startTempReviewersFlow(options: {
   // while the pull request was being read.
   const seatsNow = hiddenReviewerSlotsInUse()
   if (seatsNow + clis.length > MAX_TEMP_REVIEWER_TABS) {
+    if (prNumber) deliveryTiming?.mark(options.hostTabId, 'pr-wait', { pr: prNumber, round: 1 })
     return { ok: false, message: `Cannot start ${clis.length} temporary reviewer session(s): ${seatsNow}/${MAX_TEMP_REVIEWER_TABS} temporary reviewer slots are already in use. Stop existing reviewers or reduce the reviewer list.` }
   }
   if (options.hostCurrent && !options.hostCurrent()) return { ok: false, message: 'The review host changed.' }
@@ -1053,6 +1061,7 @@ export async function startTempReviewersFlow(options: {
   const { group, hostKey } = created
   // The GitHub URL and number were checked against origin above. The display label may differ.
   if (session) automationCloses.bindDeliveryPull(session, group, ghRepo)
+  deliveryTiming?.begin(group)
   if (options.delivery) options.delivery.grant.review = group
   options.wsl?.bind(group)
   broadcastState()
@@ -1399,6 +1408,7 @@ function roundCapacityError(group: TempReviewerGroup): MeetingResponse | null {
   }).length
   const slotsInUse = hiddenReviewerSlotsInUse()
   if (additionalSlotsNeeded > 0 && slotsInUse + additionalSlotsNeeded > MAX_TEMP_REVIEWER_TABS) {
+    if (group.prNumber) deliveryTiming?.mark(group.hostTabId, 'pr-wait', { pr: group.prNumber, round: group.round + 1 })
     return {
       ok: false,
       message: `Cannot relaunch ${additionalSlotsNeeded} reviewer seat(s) for round ${group.round + 1}: ${slotsInUse}/${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are already in use. Stop existing reviewers and try again.`,
@@ -1433,7 +1443,9 @@ export async function advanceGroupTempReviewers(
     const capacity = roundCapacityError(group)
     if (capacity) return capacity
     if (options?.wsl && !options.wsl.current()) return { ok: false, message: 'The WSL session ended.' }
+    const previous = deliveryTiming && { head: group.head, base: group.base }
     tempReviewers.advanceRound(group.id, revisions.head, revisions.base, summary, options)
+    deliveryTiming?.begin(group, previous)
     if (refs) group.refs = refs
     if (options?.wsl) linuxPulls.set(group, options.wsl)
     const targetRound = group.round
@@ -1731,6 +1743,7 @@ export async function finishGroupTempReviewers(group: TempReviewerGroup, outcome
     if (wslCurrent && !wslCurrent()) return { ok: false, message: 'The WSL session ended.' }
     const { seats } = tempReviewers.finishByHost(group.id, outcome, options.recordId, options.blockingHead)
     await teardownTempReviewerSeats(seats)
+    if (seats.length && group.prNumber) deliveryTiming?.mark(group.hostTabId, 'pr-release', { pr: group.prNumber, round: group.round })
     const payload = tempGroupStatusPayload(group)
     if (outcome === 'stopped') {
       tempReviewers.forgetEnded(group.id)

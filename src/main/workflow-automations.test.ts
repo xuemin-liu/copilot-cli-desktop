@@ -457,6 +457,24 @@ async function startedDelivery(h: Awaited<ReturnType<typeof setup>>, linux=false
   return {closed,live,tab,screen,released,poll,rule,api,owner}
 }
 
+for (const linux of [false, true]) {
+  test(`delivery timing starts at dispatch and cannot change the launch result (Linux=${linux})`, async () => fixture(async h => {
+    const calls: unknown[][] = []
+    h.host.deliveryStarted = (...args) => {
+      calls.push(args)
+      throw new Error('Observer unavailable')
+    }
+    await startedDelivery(h, linux)
+    const preview = h.store.previews()[0]!
+    assert.deepEqual(calls, [[preview.deliveryBranch, preview.createdAt, h.host.now!()]])
+    assert.equal(preview.state, 'started')
+    h.reopen()
+    h.advance()
+    await h.store.tick()
+    assert.equal(calls.length, 1)
+  }))
+}
+
 for (const linux of [false,true]) {
   test(`issue release survives restart and needs fresh closure after idle (Linux=${linux})`,async()=>fixture(async h=>{
     const {screen,live,closed,released,poll,rule,tab}=await startedDelivery(h,linux)

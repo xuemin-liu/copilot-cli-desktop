@@ -78,6 +78,7 @@ import { canControlSessionChat } from './main-side-chats.js'
 import { assertRunWindow } from './main-meeting-windows.js'
 import {
   broadcastState,
+  deliveryTiming,
   desktopConfig,
   followups,
   getModelCatalog,
@@ -164,10 +165,12 @@ export function registerReviewIpc(): void {
         throw new Error('That reviewer seat is already starting.')
       }
       if (previous.tabId === null && !(linuxPulls.has(group) && previous.lifecycle === 'running') && hiddenReviewerSlotsInUse() + 1 > MAX_TEMP_REVIEWER_TABS) {
+        if (group.prNumber) deliveryTiming?.mark(group.hostTabId, 'pr-wait', { pr: group.prNumber, round: group.round, reason: 'retry' })
         throw new Error(`All ${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are in use. Close a finished reviewer run, then retry.`)
       }
       // Reserve the slot synchronously before awaiting tab/area cleanup so a concurrent start cannot claim it mid-retry.
       previous.lifecycle = 'starting'
+      if (group.prNumber) deliveryTiming?.mark(group.hostTabId, 'pr-retry', { pr: group.prNumber, round: group.round, reason: 'retry' })
       previous.needsAttention = false
       previous.error = null
       // In the seat's queue, like a round's handover: an earlier launch is cancelled and settled, and a refresh in

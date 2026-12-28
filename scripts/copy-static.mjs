@@ -17,6 +17,7 @@ for (const name of ['display.py', 'desktop.py']) {
 // The main process and the packaged standalone host command share the snapshot format and Git reads.
 await copyIfExists('resources/pr-workflows/local-review-snapshot.mjs', 'dist/resources/pr-workflows/local-review-snapshot.mjs')
 await copyIfExists('resources/pr-workflows/pr-revision.mjs', 'dist/resources/pr-workflows/pr-revision.mjs')
+await copyIfExists('resources/pr-workflows/delivery-timing.mjs', 'dist/resources/pr-workflows/delivery-timing.mjs')
 await copyIfExists('src/renderer/index.html', 'dist/src/renderer/index.html')
 await copyIfExists('src/renderer/settings.html', 'dist/src/renderer/settings.html')
 await copyIfExists('src/renderer/styles.css', 'dist/src/renderer/styles.css')

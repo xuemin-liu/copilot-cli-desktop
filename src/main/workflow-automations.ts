@@ -36,6 +36,7 @@ export interface AutomationPreview {delivery?:IssueDelivery;deliveryBranch?:stri
   waitUntil?:number}
 export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectId?:string,ruleId?:string):void;ready(projectId:string):boolean; capacity?(projectId:string):{active:number;tabLimit:number};
   deliveries?():LiveDelivery[]
+  deliveryStarted?(name:string,queued:number,worker:number):void
   deliveryCompleted?(live:LiveDelivery, evidence:CompletedDelivery):void
   closeCompleted?(allowed:(project:string)=>boolean):Promise<void>
   source?: OpenSource
@@ -483,9 +484,12 @@ export class WorkflowAutomations {
     this.starting.add(starting)
     try{
       this.host.changed()
+      let workerStart:number|undefined
       const receipt=await this.host.launch(rule,event,()=>!starting.closed&&!starting.draft&&authorized(),(worktreeName,path)=>{
         if(rule.delivery && path && WORKTREE_NAME.test(worktreeName)){
           this.workers.register(preview.id,rule,event,path)
+          // Native and Linux call reserve immediately before handing the CLI its prompt.
+          if(this.host.deliveryStarted)workerStart=this.now()
           return
         }
         if(!rule.pullReview||!WORKTREE_NAME.test(worktreeName))throw new Error('Invalid worktree name')
@@ -503,6 +507,9 @@ export class WorkflowAutomations {
           throw new AutomationLaunchRefused('The default branch changed. Check the updated checkout before retrying.')
         if(latest.draft)throw new AutomationLaunchRefused('The pull request became a draft while Desktop checked the project')
       })
+      if(workerStart!==undefined && 'deliveryBranch' in receipt){
+        try{this.host.deliveryStarted?.(receipt.deliveryBranch,preview.createdAt,workerStart)}catch{ /* Observers never own a launch. */ }
+      }
       if(!this.stopped)this.savePreview({...preview,...receipt,state:'started'})
     }catch(error){
       if(this.stopped)return

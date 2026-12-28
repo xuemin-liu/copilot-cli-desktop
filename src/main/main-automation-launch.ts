@@ -98,6 +98,7 @@ import {
   broadcastState,
   deliveryError,
   deliveryJournal,
+  deliveryTiming,
   desktopConfig,
   guestMcp,
   meetingGitRunner,
@@ -162,6 +163,7 @@ export function openAutomations():WorkflowAutomations {
       return session?[{tab,session}]:[]
     }),
     launch:launchAutomationTask,
+    ...(deliveryTiming && { deliveryStarted: deliveryTiming.start.bind(deliveryTiming) }),
     deliveryCompleted:(live, evidence)=>automationCloses.delivered(live, evidence),
     closeCompleted:allowed=>automationCloses.poll(allowed, readyToCloseAutomation, (id, valid) =>
       closeSessionTab(id, { automation: valid })),

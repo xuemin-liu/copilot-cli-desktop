@@ -46,6 +46,9 @@ export class AutomationSessionCloses {
 
   constructor(private now: () => number = Date.now) {}
 
+  /** Measurement may follow only the original automated conversation. */
+  ownsDelivery(id: string): boolean { return this.runs.get(id)?.action.kind === 'delivery' }
+
   forget(id: string): void { this.runs.delete(id) }
 
   started(id: string, session: Process, rule: Pick<AutomationRule, 'id' | 'projectId'>, action: Action, prompt?: string): void {
