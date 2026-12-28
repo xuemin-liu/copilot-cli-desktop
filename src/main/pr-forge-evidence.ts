@@ -1136,7 +1136,6 @@ export async function fetchForgePullEvidence(options: {
     merged: mrState === 'merged',
     head: tips?.head ?? String(diffRefs.head_sha ?? mrRaw.sha ?? '').toLowerCase(),
     base: tips?.base ?? String(diffRefs.base_sha ?? '').toLowerCase(),
-    ...(tips && { reportedBase: tips.reportedBase }),
     sameRepo: Number.isSafeInteger(mrRaw.target_project_id) && mrRaw.target_project_id === mrRaw.source_project_id,
     actorId: meRaw?.id ?? null,
     actorLogin: meRaw?.username ?? null,

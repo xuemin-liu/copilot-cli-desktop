@@ -127,6 +127,10 @@ export function resolveForgeEndpoint({
 }) {
   const originRaw = originOption !== undefined ? originOption : readOriginFromGit(cwd)
   const parsedOrigin = parseGitRemoteEndpoint(originRaw)
+  const webHost = parsedOrigin?.scheme === 'ssh' && new Map([
+    ['ssh.github.com:443', 'github.com'], ['altssh.gitlab.com:443', 'gitlab.com'],
+  ]).get(parsedOrigin.host)
+  if (webHost) parsedOrigin.host = parsedOrigin.hostname = webHost
   const allowedHttpOrigin = (allowHttpOriginOption || process.env.COPILOT_DESKTOP_ALLOW_HTTP_ORIGIN || '').trim().replace(/\/+$/, '').toLowerCase()
 
   const rawPr = String(prInput ?? '').trim()
@@ -148,6 +152,9 @@ export function resolveForgeEndpoint({
       }
     }
     if (parsedOrigin) {
+      if (webHost && (parsedUrl.httpOrigin !== 'https://' + webHost || parsedOrigin.repoPath.toLowerCase() !== parsedUrl.repoPath.toLowerCase())) {
+        throw new Error('Pull request URL does not match the SSH origin repository.')
+      }
       if (parsedOrigin.hostname !== parsedUrl.hostname) {
         throw new Error(`Pull request URL host (${parsedUrl.hostname}) does not match Git origin host (${parsedOrigin.hostname}).`)
       }

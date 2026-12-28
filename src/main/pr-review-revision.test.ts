@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readLiveRevision } from '../../resources/pr-workflows/pr-revision.mjs'
+import { verifySeatOutcomeFromSnapshot } from './pr-forge-evidence.js'
 import type { GitRunner } from './git-runner.js'
 import { confirmReviewRevision, originReviewTips, ReviewMoved, reviewRefs, type ReviewEvidence } from './pr-review-revision.js'
 
@@ -43,6 +44,19 @@ test('permanently lagging PR metadata permits the live base but never substitute
   assert.equal(attempts, 2)
   assert.equal(request.base, old)
   await assert.rejects(confirmReviewRevision(target, { head: old, base }, read, remote), ReviewMoved)
+})
+
+test('a lagging PR base cannot admit an unbound approval on the first round', async () => {
+  const { snapshot } = await read()
+  const tag = '[Review A]'
+  const approve = (body: string) => {
+    snapshot.items = [{ kind: 'review', state: 'APPROVED', id: 9, body, userId: 8, user: 'owner', commitId: head, createdAtMs: 100 }]
+    return verifySeatOutcomeFromSnapshot({ snapshot, tag, requireExactReviewerTags: true, head, base,
+      baseMovedInGroup: false, roundStartedAtMs: 50, marker: '🤖 ', claimedEvidenceKeys: new Set() })
+  }
+  assert.equal(approve(tag), null)
+  assert.equal(approve(tag + '\nReviewed base: ' + old), null)
+  assert.equal(approve(tag + '\nReviewed base: ' + base)?.verdict, 'approved')
 })
 
 test('a single refresh can resolve disagreement, persistent origin drift fails closed', async () => {

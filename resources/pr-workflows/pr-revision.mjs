@@ -52,6 +52,7 @@ export async function readLiveRevision({ forge, repoPath, prNumber }, pull, get)
   }
   // GitLab stores a separate, potentially older diff version. Its source branch wins too.
   if (!gitlab && head !== commit(pull.head.sha)) throw new Error('PR closed or changed. The PR head and source branch disagree. Refresh and retry.')
-  const reportedBase = commit(gitlab ? pull.diff_refs?.base_sha : pull.base?.sha)
+  // GitLab's diff_refs.base_sha is the merge base, not a target-tip observation.
+  const reportedBase = gitlab ? '' : commit(pull.base?.sha)
   return { head, base, headRef, baseRef, reportedBase }
 }

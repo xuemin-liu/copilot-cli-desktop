@@ -1397,6 +1397,15 @@ test('pr-forge-evidence + pr-forge.mjs handle strict approval matching, untagged
   assert.equal(sshCliEp.httpOrigin, 'https://gitea.example.com')
   assert.equal(sshCliEp.host, 'gitea.example.com')
 
+  for (const [endpoint, web] of [
+    ['ssh.github.com', 'https://github.com/owner/repo/pull/42'],
+    ['altssh.gitlab.com', 'https://gitlab.com/owner/repo/-/merge_requests/42'],
+  ] as const) {
+    const originOption = 'ssh://git@' + endpoint + ':443/owner/repo.git'
+    assert.equal(resolveForgeEndpoint({ prInput: web, originOption }).httpOrigin, new URL(web).origin)
+    assert.throws(() => resolveForgeEndpoint({ prInput: web.replace('owner', 'other'), originOption }), /repository/)
+  }
+
   // Host-prefixed repoOption ('omaha:3001/daq/daq-service') is normalized cleanly, and GitHub Enterprise '/pull/<n>' URLs infer forge 'github':
   const hostPrefixedEp = resolveForgeEndpoint({
     prInput: '12',
