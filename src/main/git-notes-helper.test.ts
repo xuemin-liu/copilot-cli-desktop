@@ -62,6 +62,20 @@ test('parseSessionCommand accepts valid WSL git-notes payloads and rejects malfo
   assert.throws(() => parseSessionCommand({ tool: { kind: 'git-notes', request: { action: 'current' }, extra: true } }))
 })
 
+test('a caller that Linux checked only by its process can use git-notes and no other tool', () => {
+  const notes = { kind: 'git-notes', request: { action: 'current' } }
+  assert.deepEqual(parseSessionCommand({ tool: notes, caller: 'process' }), notes)
+  assert.throws(() => parseSessionCommand({ tool: notes, caller: 'anything' }))
+  for (const tool of [
+    { kind: 'terminal', request: { action: 'list' } },
+    { kind: 'browser', command: 'tabs', args: [] },
+    { kind: 'desktop', command: 'windows', args: [] },
+  ]) {
+    assert.doesNotThrow(() => parseSessionCommand({ tool }))
+    assert.throws(() => parseSessionCommand({ tool, caller: 'process' }))
+  }
+})
+
 test('composeNoteQuestionPrompt stays under PROMPT_BUDGET, preserves tail IDs/command, masks secrets, and uses fenceFor', () => {
   const prompt = composeNoteQuestionPrompt({
     repoName: 'demo',

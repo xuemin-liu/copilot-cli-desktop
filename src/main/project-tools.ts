@@ -134,9 +134,9 @@ interface Options {
   deliverPrompt?(window: BaseWindow, profileId: string, sessionId: string, text: string, current: () => boolean): Promise<{ result: 'pasted' | 'cancelled' } | { result: 'refused'; message: string }>
   /** Ask where to save a recording, from a page window, and write it there; false when the person cancels. */
   saveRecording?(window: BaseWindow, name: string, json: string): Promise<boolean>
-  /** Notebook-style AI notes in the Git diff panel, shared by Host HTTP and WSL socket bridges. */
   /** The helpers of this session's process stopped, because it ends or another one takes its place. */
   bridgeStopped?(sessionId: string): void
+  /** Notebook-style AI notes in the Git diff panel, shared by Host HTTP and WSL socket bridges. */
   gitNotesAction?(sessionId: string, profileId: string, ownerId: string, request: unknown): Promise<unknown>
   changed(): void
   error(error: unknown): void

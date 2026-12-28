@@ -405,3 +405,26 @@ test('local harnesses receive a process-owned browser helper and rotate it on re
     else process.env[inherited] = previous
   }
 }))
+
+test('WSL diff notes follow their process into a new conversation, while every other tool stops there', async () => fixture(async h => {
+  const profile = configureWsl(h)
+  const id = await h.createWslCli(profile.id, 'copilot')
+  const tab = async () => (await h.request<DesktopState>('desktop:get-state')).tabs.find(t => t.id === id)!
+  const tools = h.wslTools(id, { sessionId: SOURCE })!
+  const notes = (caller?: string) => tools.ask({ kind: 'git-notes', request: { action: 'current' } }, caller)
+  // No diff is open here, so the notes service itself answers. A refused connection says to use the original session.
+  const reached = /No file diff is currently open/
+  assert.match((await notes('process')).message, reached)
+  assert.equal((await tools.ask(wslTerminal('list'))).ok, true)
+  // As after /new or /clear.
+  h.updateSessionId(id, FORK)
+  assert.match((await notes('process')).message, reached)
+  assert.equal((await tab()).gitNotesReady, true, 'the panel still offers this session')
+  for (const other of [wslTerminal('list'), wslBrowser('tabs')]) {
+    assert.match((await tools.ask(other)).message, /original running WSL session/)
+    assert.equal((await tools.ask(other, 'process')).ok, false)
+  }
+  tools.replaceProcess()
+  assert.match((await notes('process')).message, /original running WSL session/)
+  assert.equal((await tab()).gitNotesReady, false)
+}))
