@@ -1,7 +1,7 @@
 // Local browser fixture: real renderer/xterm, in-memory IPC and no CLI.
 // Run after `pnpm build`; never included in the packaged application.
 import { createServer } from 'node:http'
-import { readFile } from 'node:fs/promises'
+import { readFile, readdir } from 'node:fs/promises'
 import { inlineStyles } from './styles-inline.mjs'
 import { build } from 'esbuild'
 
@@ -52,12 +52,16 @@ const built = await build({
   bundle: true, platform: 'browser', write: false, jsx: 'automatic', loader: { '.css': 'empty' },
 })
 const bundle = built.outputFiles[0].contents
+// The other files the page asks for, as the build copies them: the stylesheets that index.html and styles.css name,
+// and the icons of the New session dialog.
+const renderer = 'dist/src/renderer'
+const types = { css: 'text/css', svg: 'image/svg+xml', png: 'image/png' }
+const assets = ['xterm.css', 'myterminal.css', 'browser-toolbar.css',
+  ...(await readdir(`${renderer}/cli-icons`)).map(name => `cli-icons/${name}`)].filter(name => name.split('.').pop() in types)
 const files = new Map([
   ['/app.js', { type: 'text/javascript', body: bundle }],
   ['/styles.css', { type: 'text/css', body: await inlineStyles() }],
-  // The other stylesheets that index.html and styles.css ask for, as the build copies them.
-  ...await Promise.all(['xterm.css', 'myterminal.css', 'browser-toolbar.css', 'cli-icons/run-picker.css'].map(async name =>
-    [`/${name}`, { type: 'text/css', body: await readFile(`dist/src/renderer/${name}`) }])),
+  ...await Promise.all(assets.map(async name => [`/${name}`, { type: types[name.split('.').pop()], body: await readFile(`${renderer}/${name}`) }])),
   ['/', { type: 'text/html', body: await readFile('src/renderer/index.html') }],
 ])
 const server = createServer((request, response) => {
