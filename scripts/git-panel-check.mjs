@@ -11,10 +11,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const storageOnly = process.argv.includes('--worktree-storage')
 const cursorOnly = process.argv.includes('--cursor-context')
+const navigationOnly = process.argv.includes('--change-navigation')
 const activeSession = process.argv.includes('--active-session')
 const wslResubscribe = process.argv.includes('--wsl-resubscribe')
 const subscriptionOnly = process.argv.includes('--subscription-recovery')
-const artifacts = resolve(storageOnly ? 'test-results/git-worktree-storage' : activeSession ? 'test-results/git-active-session' : cursorOnly ? 'test-results/git-cursor-context'
+const artifacts = resolve(navigationOnly ? 'test-results/git-change-navigation' : storageOnly ? 'test-results/git-worktree-storage' : activeSession ? 'test-results/git-active-session' : cursorOnly ? 'test-results/git-cursor-context'
   : wslResubscribe ? 'test-results/git-wsl-resubscribe' : subscriptionOnly ? 'test-results/git-subscription-recovery' : 'test-results/git-panel')
 const delay = ms => new Promise(accept => setTimeout(accept, ms))
 const PROFILE = '0123456789abcdef'
@@ -69,7 +70,7 @@ if (!process.versions.electron) {
           tabs:[{id:'git',kind:'git',title:'Git'},{id:'browser',kind:'browser',title:'Browser',resource:'tool:browser',pageId:1}]}],connections:[]}}
         obscured={false} act={()=>{}}><div data-active-session={target ?? ''} data-active-profile={profile}>CLI</div></ToolPanelWorkspace>;
       return open
-        ? <><div style={{ width: '100%', minWidth: 0, display: 'flex' }}><GitPanel active={tool === 'git'} wsl={${wslResubscribe}} toolTabId={${wslResubscribe || cursorOnly} ? "${GIT_TAB}" : undefined}
+        ? <><div style={{ width: '100%', minWidth: 0, display: ${navigationOnly} && tool !== 'git' ? 'none' : 'flex' }}><GitPanel active={tool === 'git'} wsl={${wslResubscribe}} toolTabId={${wslResubscribe || cursorOnly} ? "${GIT_TAB}" : undefined}
           profileId="${PROFILE}" promptTarget={{ id: target, title: 'Main session', canSendLine: availability === 'running', gitNotesReady: ${wslResubscribe} && availability === 'running' }}
           onClose={() => setOpen(false)} sessionWorktreePath={sessionWorktree} /></div>
             <UnsentInput tab={{ id: 'tab-1', unsentInput: unsent }} />
@@ -82,14 +83,14 @@ if (!process.versions.electron) {
   const directory = await mkdtemp(join(tmpdir(), 'git-panel-check-'))
   const env = { ...process.env, GIT_PANEL_CHECK_DIR: directory, GIT_PANEL_CHECK_ARTIFACTS: artifacts }
   delete env.ELECTRON_RUN_AS_NODE
-  const flags = process.argv.slice(2).filter(flag => ['--worktree-storage', '--cursor-context', '--active-session', '--subscription-recovery', '--wsl-resubscribe'].includes(flag))
+  const flags = process.argv.slice(2).filter(flag => ['--change-navigation', '--worktree-storage', '--cursor-context', '--active-session', '--subscription-recovery', '--wsl-resubscribe'].includes(flag))
   const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...flags], { env, stdio: 'inherit', windowsHide: true })
   const timer = setTimeout(() => child.kill(), subscriptionOnly ? 120_000 : 360_000)
   try {
     const code = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', accept) })
     assert.equal(code, 0, 'Git panel check failed')
     assert.equal(JSON.parse(await readFile(join(artifacts, 'result.json'), 'utf8')).passed, true)
-    console.log(storageOnly ? 'Git panel: on-demand worktree storage, cancellation and recovery safeguards passed.' : activeSession ? 'Project tools: current-session prompt delivery, session switching, no destination UI and unavailable-session guards passed.' : cursorOnly ? 'Git cursor context: native pointer, terminal Enter, preload IPC, target isolation and invalidation passed.'
+    console.log(navigationOnly ? 'Git Whole file change navigation passed.' : storageOnly ? 'Git panel: on-demand worktree storage, cancellation and recovery safeguards passed.' : activeSession ? 'Project tools: current-session prompt delivery, session switching, no destination UI and unavailable-session guards passed.' : cursorOnly ? 'Git cursor context: native pointer, terminal Enter, preload IPC, target isolation and invalidation passed.'
       : wslResubscribe ? 'Git panel: saved WSL comments and failed write feedback survive resubscription.'
       : subscriptionOnly ? 'Git panel: navigation lifecycle and subscription recovery work in Electron.'
         : 'Git panel: repositories, changes, diffs, history, trust review, add-to-prompt, live refresh, subscription recovery and teardown all work in Electron.')
@@ -115,9 +116,8 @@ if (!process.versions.electron) {
     await mkdir(workspace, { recursive: true })
     await writeFile(join(directory, 'gitconfig'), '[user]\n\tname = Check\n\temail = check@example.com\n[init]\n\tdefaultBranch = main\n')
     const git = (cwd, ...args) => execFileSync('git', args, { cwd, env: process.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
-    // The storage check exercises a real linked worktree of alpha. Skip unrelated history
-    // and trust fixtures so their Git processes do not compete with storage inspections.
-    for (const name of storageOnly ? ['alpha'] : ['alpha', 'beta', 'gamma']) {
+    // These focused checks only use alpha. Skip the unrelated history and trust fixtures.
+    for (const name of storageOnly || navigationOnly ? ['alpha'] : ['alpha', 'beta', 'gamma']) {
       const repo = join(workspace, name)
       await mkdir(repo)
       git(repo, 'init', '-q')
@@ -138,7 +138,24 @@ if (!process.versions.electron) {
     }
     await writeFile(join(alpha, 'new.txt'), 'hello\n')               // untracked
     const delta = join(workspace, 'delta')
-    if (!storageOnly) {
+    if (navigationOnly) {
+      const lines = Array.from({ length: 900 }, (_, index) => `line ${index + 1}\n`)
+      lines[24] = 'wide '.repeat(100) + '\n'
+      await writeFile(join(alpha, 'navigation.txt'), lines.join(''))
+      await writeFile(join(alpha, 'limited.txt'), 'same\n'.repeat(4010))
+      git(alpha, 'add', 'navigation.txt', 'limited.txt')
+      git(alpha, 'commit', '-qm', 'navigation baseline', '--', 'navigation.txt', 'limited.txt')
+      lines[0] = 'first edit\n'
+      lines[1] += 'nearby addition\n'
+      lines[449] = lines[450] = ''
+      lines[674] += 'later addition\n'
+      lines[897] = 'near the end\n'
+      lines[899] = ''
+      await writeFile(join(alpha, 'navigation.txt'), lines.join(''))
+      await writeFile(join(alpha, 'limited.txt'), 'same\n'.repeat(4010) + 'past the limit\n')
+      await writeFile(join(alpha, 'empty.txt'), '')
+      await writeFile(join(alpha, 'added.txt'), Array.from({ length: 600 }, (_, i) => `added ${i + 1}\n`).join(''))
+    } else if (!storageOnly) {
       git(beta, 'checkout', '-qb', 'other-tip')
       git(beta, 'commit', '--allow-empty', '-qm', 'Other branch message')
       git(join(workspace, 'gamma'), 'config', 'core.sshCommand', 'ssh -i check') // needs review
@@ -247,6 +264,16 @@ if (!process.versions.electron) {
     const lineRequests = []
     const noteAttempts = []
     let refuseNote = false
+    let navigationNoteLine = 120, navigationNoteSize = 8
+    if (navigationOnly) {
+      window.webContents.setBackgroundThrottling(false)
+      ipcMain.handle('desktop:git-notes-get', (_event, _profile, _repo, path, _staged, whole) => ({
+        notes: path === 'navigation.txt' && whole ? [{
+          id: 'navigation', side: 'new', startLine: navigationNoteLine, endLine: navigationNoteLine,
+          body: 'Inline note\n'.repeat(navigationNoteSize), thread: [],
+        }] : [],
+      }))
+    }
     if (wslResubscribe || activeSession || cursorOnly) {
       window.webContents.setBackgroundThrottling(false)
       ipcMain.handle('desktop:git-line-ask', (_event, report, tabId, anchor, question) => {
@@ -306,7 +333,7 @@ if (!process.versions.electron) {
     await window.loadFile(join(out, 'index.html'))
 
     const ui = code => window.webContents.executeJavaScript(code)
-    const until = async (code, label, timeout = wslResubscribe ? 30_000 : 12_000) => {
+    const until = async (code, label, timeout = wslResubscribe || navigationOnly ? 30_000 : 12_000) => {
       const end = Date.now() + timeout
       while (Date.now() < end) { if (await ui(code)) return; await delay(40) }
       const text = await ui('document.body.innerText.slice(0, 1500)')
@@ -410,10 +437,12 @@ ${point.missing}`)
     }
 
     // 1. The panel opens on the repository with changes and lists the others.
-    if (storageOnly) await until('!!document.querySelector(".git-tabs")', 'storage repository ready', 60_000)
+    if (navigationOnly) await until('!!document.querySelector(".git-entry")', 'navigation repository and file list ready', 60_000)
+    else if (storageOnly) await until('!!document.querySelector(".git-tabs")', 'storage repository ready', 60_000)
     else await until('!!document.querySelector(".git-repo-selected")', 'repositories listed')
-    if (subscriptionOnly || wslResubscribe || storageOnly) {
-      if (storageOnly) await checkStorage()
+    if (subscriptionOnly || wslResubscribe || storageOnly || navigationOnly) {
+      if (navigationOnly) await checkChangeNavigation()
+      else if (storageOnly) await checkStorage()
       else if (wslResubscribe) await checkWslResubscribe()
       else await checkSubscriptionRecovery()
       await service.dispose()
@@ -2051,6 +2080,198 @@ ${point.missing}`)
         }
         assert.equal(attempts, success ? 2 : 1, 'one request per explicit click')
       }
+    }
+
+    async function checkChangeNavigation() {
+      const next = '[aria-label="Next change"]'
+      const previous = '[aria-label="Previous change"]'
+      const count = 'document.querySelector(".git-change-count")?.innerText'
+      const pre = 'document.querySelector(".git-diff-lines")'
+      const ready = `document.querySelector('${next}')?.ariaDisabled === 'false'`
+      const frames = () => ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+      const at = async (n, code, total = 6) => {
+        await until(`${count} === '${n} of ${total}' && window.navVisible(${JSON.stringify(code)})`, `change ${n} at ${code}`)
+        await frames()
+        assert.equal(await text('.git-change-count'), `${n} of ${total}`, 'the asynchronous scroll kept the chosen block')
+      }
+      await clickByText('.git-entry', 'navigation.txt')
+      await until('!!document.querySelector(".git-diff-add")', 'changes only')
+      assert.equal(await ui('!!document.querySelector(".git-change-overview, .git-change-count, .git-diff-viewport")'), false)
+      await click('.git-diff-whole-file')
+      await until(`${ready} && ${count} === '6 changes' && !!document.querySelector('.git-diff-note') && !!document.querySelector('.git-change-marker')`, 'whole file and note')
+      await ui(`
+        window.navLine = text => [...document.querySelectorAll('.git-diff-code')].find(line => line.textContent === text)
+        window.navVisible = text => {
+          const rect = window.navLine(text)?.getBoundingClientRect()
+          const scroller = ${pre}
+          const top = scroller.getBoundingClientRect().top
+          return rect && rect.top >= top && rect.bottom <= top + scroller.clientHeight
+        }
+        window.navMarker = () => document.querySelector('.git-change-deletion').parentElement
+        true`)
+      await frames()
+      assert.match(await ui('window.navMarker().ariaLabel'), /deletion, old lines 450–451/)
+      assert.equal(await ui('document.querySelector(".git-change-overview").tabIndex'), 0)
+      assert.ok(await ui('document.querySelector(".git-change-overview").compareDocumentPosition(document.querySelector(".git-diff-gutter")) & Node.DOCUMENT_POSITION_FOLLOWING'), 'overview comes before thousands of comment tab stops')
+      assert.equal(await ui('[...document.querySelectorAll(".git-change-marker")].every(m => m.tabIndex === -1)'), true)
+      const nextLeft = `document.querySelector('${next}').getBoundingClientRect().left`
+      const buttonStart = await ui(nextLeft)
+      await click(next)
+      await at(1, '+first edit')
+      assert.equal(await ui(nextLeft), buttonStart, 'the count does not shift Next under the pointer')
+      assert.equal(await ui(`document.activeElement.matches('${next}')`), true)
+      pressDiffKey()
+      await at(2, '+nearby addition')
+      await click(previous)
+      await at(1, '+first edit')
+
+      // Opening a comment changes the height of the first row. Jump past it and a tall inline note.
+      await click('.git-diff-gutter[aria-label="Comment on line 1"]')
+      await until(`!!${editor}`, 'comment on first change')
+      await replaceEditorText('A comment that wraps across several lines. '.repeat(8))
+      await clickByText('.git-diff-comment-actions button', 'Save')
+      await until('!!document.querySelector(".git-diff-comment")', 'saved comment')
+      await ui(`${pre}.scrollLeft = 80; document.querySelector('${next}').focus({preventScroll:true})`)
+      const scrolls = `[${pre}.scrollLeft, document.querySelector('.git-panel').scrollTop]`
+      const before = await ui(scrolls)
+      assert.ok(before[0] > 0)
+      pressDiffKey()
+      await at(2, '+nearby addition')
+      pressDiffKey()
+      await at(3, '-line 450')
+      assert.deepEqual(await ui(scrolls), before)
+      assert.equal(await ui('window.__cursorContext("tab-1")'), undefined)
+      assert.equal(await ui('!!document.querySelector(".git-diff-cursor")'), false)
+      await ui(`${pre}.scrollLeft = 0`)
+      const changeNote = async (line, size) => {
+        const markerTop = await ui('window.navMarker().style.top')
+        navigationNoteLine = line
+        navigationNoteSize = size
+        window.webContents.send('desktop:git-notes-changed', { profileId: PROFILE, repoFolder: alpha, path: 'navigation.txt', staged: false })
+        await until(`window.navMarker().style.top !== ${JSON.stringify(markerTop)}`, `marker follows note at ${line} without manual scrolling`)
+      }
+      await changeNote(120, 90)
+      await at(3, '-line 450')
+      const withNote = await ui(`${pre}.scrollHeight`)
+      await changeNote(720, 90)
+      assert.equal(await ui(`${pre}.scrollHeight`), withNote, 'moving an existing note keeps total height unchanged')
+      await at(3, '-line 450')
+      const middle = await ui(`${pre}.scrollTop`)
+      await ui('window.__setTool("browser")')
+      await until(`${pre}.clientHeight === 0`, 'hidden panel')
+      await frames()
+      await ui('window.__setTool("git")')
+      await until(`${pre}.clientHeight > 0 && ${ready}`, 'shown panel')
+      await at(3, '-line 450')
+      assert.equal(await ui(`${pre}.scrollTop`), middle)
+      await click(next)
+      await at(4, '+later addition')
+      await click(next)
+      await at(5, '+near the end')
+      const clamped = await ui(`${pre}.scrollTop`)
+      await click(next)
+      await at(6, '-line 900')
+      assert.equal(await ui(`${pre}.scrollTop`), clamped)
+      await click(next)
+      await at(1, '+first edit')
+      await click(previous)
+      await at(6, '-line 900')
+      await ui(`${pre}.scrollTop = ${middle}`)
+      await at(3, '-line 450')
+      await ui(`${pre}.scrollTop = 0`)
+      await at(1, '+first edit')
+
+      // Dense edits share a hit target but remain distinct at the bottom limit.
+      await click('.git-change-marker:last-child')
+      await at(5, '+near the end')
+      await click('.git-change-marker:last-child')
+      await at(6, '-line 900')
+      await click('.git-change-marker:has(.git-change-deletion)')
+      await at(3, '-line 450')
+      assert.equal(await ui('document.activeElement.matches(".git-change-overview")'), true)
+      pressDiffKey([], 'Home')
+      await at(1, '+first edit')
+      pressDiffKey([], 'Down')
+      await at(2, '+nearby addition')
+      pressDiffKey([], 'End')
+      await at(6, '-line 900')
+      pressDiffKey([], 'Up')
+      await at(5, '+near the end')
+      window.setContentSize(320, 900)
+      await until('window.innerWidth === 320', 'minimum dock width')
+      await frames()
+      assert.ok(await ui('document.querySelector(".git-diff-path").clientWidth > 0 && [...document.querySelectorAll(".git-diff-head button")].every(b => b.getBoundingClientRect().right <= 320)'))
+      await screenshot('narrow.png')
+      window.setContentSize(560, 900)
+      await until('window.innerWidth === 560', 'restore width')
+      // Inspect the temporary style in the same renderer task as the jump, before its timer can expire.
+      assert.ok(await ui(`(() => {
+        window.navMarker().click()
+        const line = window.navLine('-line 450').parentElement
+        return line.hasAttribute('data-jump') && getComputedStyle(line).backgroundImage !== 'none'
+      })()`), 'the chosen block is highlighted')
+      await at(3, '-line 450')
+      await screenshot('navigation.png')
+      await until('!document.querySelector(".git-diff-line[data-jump]")', 'temporary highlight cleared')
+
+      // Hold a same-scope refresh so Enter cannot act on stale destinations or lose keyboard focus.
+      await ui(`window.oldDiff = ${pre}; document.querySelector('${next}').focus({preventScroll:true})`)
+      const oldTop = await ui('window.oldDiff.scrollTop')
+      const path = join(alpha, 'navigation.txt')
+      const updated = (await readFile(path, 'utf8')).replace('later addition\n', '')
+      holdContext()
+      await writeFile(path, updated)
+      service.requestRefresh(PROFILE)
+      await until(`document.querySelector('${next}')?.ariaDisabled === 'true'`, 'navigation unavailable during refresh')
+      pressDiffKey()
+      await frames()
+      assert.equal(await text('.git-change-count'), '3 of 6')
+      releaseContext()
+      await until(`${ready} && ${count} === '3 of 5'`, 'refresh updates change count')
+      assert.ok(await ui(`window.oldDiff === ${pre} && document.activeElement.matches('${next}')`))
+      assert.equal(await ui(`${pre}.scrollTop`), oldTop)
+      pressDiffKey()
+      await at(4, '+near the end', 5)
+      git(alpha, 'add', 'navigation.txt')
+      service.requestRefresh(PROFILE)
+      await until(`document.querySelector('.git-group[aria-label="Staged"]')?.innerText.includes('navigation.txt')`, 'file staged')
+      await clickByText('.git-entry', 'navigation.txt')
+      await until(`${count} === '5 changes' && document.querySelector('.git-diff-side').innerText === 'staged'`, 'staged file resets selection')
+      await click(previous)
+      await at(5, '-line 900', 5)
+
+      await clickByText('.git-entry', 'limited.txt')
+      await until('document.querySelector(".git-diff-notice")?.innerText.includes("Showing the first")', 'all edits past row cap')
+      assert.equal(await ui('!!document.querySelector(".git-change-marker, .git-change-count")'), false)
+      await clickByText('.git-entry', 'empty.txt')
+      await until('document.querySelector(".git-diff-notice")?.innerText.includes("No textual change")', 'empty file')
+      assert.equal(await ui('!!document.querySelector(".git-change-overview, .git-change-count")'), false)
+      await writeFile(join(alpha, 'limited.txt'), 'first\n' + 'same\n'.repeat(4010) + 'past the limit\n')
+      await clickByText('.git-entry', 'limited.txt')
+      await until(`${ready} && ${count} === '1 change shown'`, 'only the reachable change counts')
+      await ui(`${pre}.scrollTop = 5000`)
+      await until(`${count} === '1 of 1 shown'`, 'manual scroll on one change')
+      await click(next)
+      await until('window.navVisible("+first")', 'single change can be revisited')
+      await writeFile(join(alpha, 'limited.txt'), 'same\n'.repeat(4010) + 'past the limit\n')
+      await ui('window.dispatchEvent(new Event("focus"))')
+      await until(`!!${pre} && !window.navLine("+first")`, 'focus refresh loads the version with all edits past the cap')
+      assert.equal(await ui('!!document.querySelector(".git-change-count, .git-change-overview")'), false)
+      assert.equal(await ui('document.activeElement.matches(".git-diff-whole-file")'), true, 'focus returns to Whole file when the last visible change disappears')
+
+      await clickByText('.git-entry', 'added.txt')
+      await until(`${ready} && document.querySelector(".git-change-marker")?.ariaLabel.includes("new lines 1–600")`, 'one tall block')
+      await ui(`${pre}.scrollTop = 5000; document.querySelector('.git-change-overview').focus({preventScroll:true})`)
+      await until(`${count} === '1 of 1' && !window.navVisible('+added 1')`, 'scrolled away from start')
+      const highlighted = await ui(`(() => {
+        document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+        return document.querySelectorAll('.git-diff-line[data-jump]').length
+      })()`)
+      await at(1, '+added 1', 1)
+      assert.ok(highlighted > 0 && highlighted < 600, 'only the visible part of a tall change animates')
+      await click('.git-diff-whole-file')
+      await until('document.querySelector(".git-diff-lines") && !document.querySelector(".git-change-count, .git-change-overview, .git-diff-viewport")', 'changes only restored')
+      results.changeNavigation = true
     }
 
     async function checkStorage() {
