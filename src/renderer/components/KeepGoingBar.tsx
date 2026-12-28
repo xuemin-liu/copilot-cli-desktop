@@ -3,6 +3,7 @@ import type { FormEvent, JSX } from 'react'
 import type { DesktopSendAvailability, DesktopSessionTab } from '../../main/types.js'
 import type { KeepGoingView } from '../../main/keep-going.js'
 import type { ScheduleEdit, ScheduleEnd, ScheduleView } from '../../main/workflow-schedules.js'
+import { DEFAULT_SCHEDULE_LIMITS, scheduleQuotaReason, type ScheduleLimits } from '../../main/schedule-limits.js'
 import { scheduleRecipient, keepGoingSignals, keepGoingStatus, nextTimeOfDay, scheduleLabel } from '../keep-going-format.js'
 import { sendHeldPrompt } from '../held-prompt.js'
 
@@ -18,12 +19,13 @@ function WslPasteNotice({ text }: { text: string }): JSX.Element | null {
 }
 
 /** Keep going and scheduled prompts for one Copilot session (docs/keep-going.md, docs/scheduled-prompts.md). */
-export function KeepGoingBar({ tab, loop, schedules, availability, storeError = null, now: fixedNow }: {
+export function KeepGoingBar({ tab, loop, schedules, scheduleLimits = DEFAULT_SCHEDULE_LIMITS, availability, storeError = null, now: fixedNow }: {
   tab: DesktopSessionTab
   /** Scheduled prompts are unavailable (their history could not be opened or saved). */
   storeError?: string | null
   loop: KeepGoingView | undefined
   schedules: readonly ScheduleView[]
+  scheduleLimits?: ScheduleLimits | undefined
   availability: DesktopSendAvailability | undefined
   now?: number
 }): JSX.Element {
@@ -45,8 +47,9 @@ export function KeepGoingBar({ tab, loop, schedules, availability, storeError = 
   const mine = schedules.filter(schedule => schedule.sessionId === scheduleRecipient(tab))
   const startReason = availability ? availability.start : 'Checking this session’s compatibility…'
   const scheduleReason = availability ? availability.schedule : startReason
+  const createReason = scheduleReason ?? scheduleQuotaReason(schedules, scheduleRecipient(tab), scheduleLimits)
   const moreReason = availability ? availability.allowMore : startReason
-  const reasons = [...new Set([active ? null : startReason, loop?.canAllowMore ? moreReason : null, scheduleReason])]
+  const reasons = [...new Set([active ? null : startReason, loop?.canAllowMore ? moreReason : null, createReason])]
   return <section className="keep-going-bar" aria-label={`Keep going: ${tab.title}`}>
     <div className="keep-going-row">
       <span className="keep-going-title">Keep going</span>
@@ -76,8 +79,8 @@ export function KeepGoingBar({ tab, loop, schedules, availability, storeError = 
             onClick={() => run(window.copilotDesktop.keepGoingAction(tab.id, 'more'))}>Allow {Math.min(10, loop.ceiling - loop.budget)} more</button>}
         {loop && <button type="button" className="meeting-bar-button" onClick={() => run(window.copilotDesktop.keepGoingAction(tab.id, 'dismiss'))}>Dismiss</button>}
       </>}
-      <button type="button" className="meeting-bar-button" aria-expanded={!!scheduling} disabled={!scheduling && scheduleReason !== null}
-        title={scheduleReason ?? undefined} onClick={() => setScheduling(open => open ? false : 'new')}>Schedule a prompt…</button>
+      <button type="button" className="meeting-bar-button" aria-expanded={!!scheduling} disabled={!scheduling && createReason !== null}
+        title={createReason ?? undefined} onClick={() => setScheduling(open => open ? false : 'new')}>Schedule a prompt…</button>
     </div>
     {tab.wslDistro && !active && <WslPasteNotice text={extra} />}
     {reasons.map(reason => reason && reason !== storeError && <p className="keep-going-error" role="status" key={reason}>{reason}</p>)}
@@ -97,7 +100,8 @@ export function KeepGoingBar({ tab, loop, schedules, availability, storeError = 
       </li>)}
     </ul>}
     {scheduling && <ScheduleForm key={scheduling === 'new' ? 'new' : scheduling.revision}
-      edit={scheduling === 'new' ? null : scheduling} recipient={scheduleRecipient(tab)} tabId={tab.id} now={now} blocked={scheduleReason} onDone={() => setScheduling(false)} onError={setError} />}
+      edit={scheduling === 'new' ? null : scheduling} recipient={scheduleRecipient(tab)} tabId={tab.id} now={now}
+      limits={scheduleLimits} blocked={scheduling === 'new' ? createReason : scheduleReason} onDone={() => setScheduling(false)} onError={setError} />}
     {storeError && <p className="keep-going-error" role="status">{storeError}</p>}
     {error && <p className="keep-going-error" role="alert">{error}</p>}
   </section>
@@ -111,33 +115,46 @@ function localTime(at: number): string {
   return [date.getHours(), date.getMinutes()].map(value => String(value).padStart(2, '0')).join(':')
 }
 
-export function ScheduleForm({ tabId, edit = null, recipient, now, blocked = null, onDone, onError }: {
+export function ScheduleForm({ tabId, edit = null, recipient, now, limits = DEFAULT_SCHEDULE_LIMITS, blocked = null, onDone, onError }: {
+  limits?: ScheduleLimits
   edit?: ScheduleEdit | null; recipient?: string | null; tabId: string; now: number; blocked?: string | null; onDone(): void; onError(message: string | null): void
 }): JSX.Element {
   const initialWhen = edit?.kind === 'once' ? 'at' : edit ? 'every' : 'in'
   const initialTime = edit ? localTime(edit.nextAt) : '09:00'
   const [text, setText] = useState(edit?.text ?? '')
   const [when, setWhen] = useState<When>(initialWhen)
-  const [minutes, setMinutes] = useState(edit?.everyMs ? edit.everyMs / 60_000 : 30)
+  const [delay, setDelay] = useState('30')
+  const [interval, setIntervalMinutes] = useState(edit?.everyMs ? String(edit.everyMs / 60_000) : null)
+  const repeat = interval ?? String(Math.max(limits.minEveryMinutes, Math.min(30, limits.maxEveryMinutes)))
+  const minutes = Number(when === 'every' ? repeat : delay)
   const [time, setTime] = useState(initialTime)
   const [end, setEnd] = useState<EndChoice>(edit?.end.kind ?? 'marker')
   const [count, setCount] = useState(edit?.end.kind === 'count' ? edit.end.count : 5)
   const [until, setUntil] = useState(edit?.end.kind === 'until' ? localTime(edit.end.at) : '18:00')
   const [saving, setSaving] = useState(false)
+  const keepTiming = edit && when === initialWhen && (when === 'every' ? minutes * 60_000 === edit.everyMs : time === initialTime)
+  const grace = keepTiming ? edit.lateGraceMinutes : limits.lateGraceMinutes
+  // Let the browser submit an unchanged interval even when it is now outside the allowed range.
+  const min = when === 'every' ? (keepTiming ? Math.min(minutes, limits.minEveryMinutes) : limits.minEveryMinutes) : 1
+  const max = when === 'every' ? (keepTiming ? Math.max(minutes, limits.maxEveryMinutes) : limits.maxEveryMinutes) : limits.horizonDays * 1_440
   const submit = (event: FormEvent): void => {
     event.preventDefault()
     if (blocked || saving) return
     onError(null)
     const current = Date.now()
     let at: number
-    if (edit && when === initialWhen && (when === 'every' ? minutes * 60_000 === edit.everyMs : time === initialTime)) {
+    if (keepTiming) {
       at = edit.nextAt
     } else if (when === 'at') {
       const next = nextTimeOfDay(time, current)
       if (next === null) { onError('Write the time as HH:MM.'); return }
       at = next
     } else at = when === 'in' ? current + minutes * 60_000 : current
-    if (edit && when === 'every' && at === current) at += minutes * 60_000
+    if (edit && when === 'every' && !keepTiming) at += minutes * 60_000
+    if (!keepTiming && at - current > limits.horizonDays * 1_440 * 60_000) {
+      onError(`Choose a time within ${limits.horizonDays * 24} hours.`)
+      return
+    }
     let ending: ScheduleEnd = { kind: 'none' }
     if (when === 'every') {
       if (end === 'count') ending = { kind: 'count', count }
@@ -164,8 +181,8 @@ export function ScheduleForm({ tabId, edit = null, recipient, now, blocked = nul
       </select>
       {when === 'at'
         ? <input type="time" value={time} onChange={event => setTime(event.target.value)} aria-label="Time of day" required />
-        : <label className="keep-going-field"><input type="number" min={when === 'every' ? 5 : 1} max={10_080} value={minutes} aria-label="Minutes"
-            onChange={event => setMinutes(Math.max(1, Math.round(Number(event.target.value) || 0)))} /> min</label>}
+        : <label className="keep-going-field"><input type="number" required min={min} max={max} step={1} value={when === 'every' ? repeat : delay} aria-label="Minutes"
+            onChange={event => when === 'every' ? setIntervalMinutes(event.target.value) : setDelay(event.target.value)} /> min</label>}
       {when === 'every' && <>
         <select value={end} onChange={event => setEnd(event.target.value as EndChoice)} aria-label="Until">
           <option value="marker">until the agent says done</option>
@@ -179,6 +196,7 @@ export function ScheduleForm({ tabId, edit = null, recipient, now, blocked = nul
       <button type="submit" className="meeting-bar-button" disabled={blocked !== null || saving} title={blocked ?? undefined}>{edit ? 'Save changes' : 'Schedule'}</button>
       <button type="button" className="meeting-bar-button" onClick={onDone}>Cancel</button>
     </div>
-    <p className="keep-going-note">Sent only while this session is idle and Desktop is running. A one-time prompt more than two minutes late waits in Needs you. Repeating prompts skip missed times.</p>
+    <p className="keep-going-note">Sent only while this session is idle and Desktop is running. A one-time prompt more than {grace} {grace === 1 ? 'minute' : 'minutes'} late waits in Needs you. Repeating prompts skip missed times.</p>
+    {when === 'every' && <p className="keep-going-note">New intervals must be {limits.minEveryMinutes}–{limits.maxEveryMinutes} minutes.</p>}
   </form>
 }

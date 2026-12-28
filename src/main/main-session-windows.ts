@@ -87,6 +87,7 @@ import {
   switchingDocuments,
 } from './main-document-mode.js'
 import { scheduleViewsNow } from './main-send-timer.js'
+import { currentScheduleLimits } from './main-settings-windows.js'
 import { waitingForLauncher } from './main-windows.js'
 import { desktopControl } from './main-desktop-control-start.js'
 import {
@@ -240,6 +241,7 @@ export function snapshot(windowSessionId?: string, windowData = sessionWindowDat
     workflowDeliveries: deliveryViews(),
     keepGoing: keepGoingViews(),
     desktopSendAvailability: availability,
+    scheduleLimits: currentScheduleLimits(),
     schedules: schedules.map(schedule => {
       if (schedule.pending?.hold !== 'target' && schedule.pending?.hold !== 'receipt') return schedule
       const reason = heldRecipientRefusal(schedule.sessionId, availability).reason

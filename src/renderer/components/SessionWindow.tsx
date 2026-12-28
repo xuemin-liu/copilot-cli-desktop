@@ -13,7 +13,7 @@ import { keepGoingAvailable, scheduleRecipient } from '../keep-going-format.js'
 import type { KeepGoingView } from '../../main/keep-going.js'
 import type { ScheduleView } from '../../main/workflow-schedules.js'
 
-export function SessionWindow({ active = true, focused = true, multipleDocuments, toolsControl, gitOpen = false, onToggleGit, onManageSkillPacks, tab, tabs, error, onReturn, onClose, onRestart, onShowLog, onChooseFolder, onDismissError, desktopControl, keepGoing, desktopSendAvailability, schedules = [], scheduleError = null, chatControl }: {
+export function SessionWindow({ active = true, focused = true, multipleDocuments, toolsControl, gitOpen = false, onToggleGit, onManageSkillPacks, tab, tabs, error, onReturn, onClose, onRestart, onShowLog, onChooseFolder, onDismissError, desktopControl, keepGoing, desktopSendAvailability, schedules = [], scheduleLimits, scheduleError = null, chatControl }: {
   tab: DesktopSessionTab
   tabs?: readonly Pick<DesktopSessionTab, 'id' | 'status'>[]
   active?: boolean
@@ -22,6 +22,7 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
   keepGoing?: KeepGoingView | undefined
   desktopSendAvailability?: DesktopSendAvailability | undefined
   schedules?: readonly ScheduleView[]
+  scheduleLimits?: import('../../main/schedule-limits.js').ScheduleLimits | undefined
   desktopControl?: { allowed: boolean; ready: boolean; view: DesktopControlTabView | undefined }
   error: string | null
   onManageSkillPacks?: (tab: DesktopSessionTab) => void
@@ -55,7 +56,7 @@ export function SessionWindow({ active = true, focused = true, multipleDocuments
       windowControl={!multipleDocuments && <button type="button" onClick={onReturn} title="Close window without stopping the session (Ctrl+W)">Return to main window</button>}
       onClose={multipleDocuments ? onClose : undefined} />
     {showDesktop && desktopPanel && <DesktopControlPanel tab={tab} allowed={desktopControl!.allowed} ready={desktopControl!.ready} view={desktopControl!.view} />}
-    {keepGoingShown && <KeepGoingBar key={scheduleRecipient(tab) ?? tab.id} tab={tab} loop={keepGoing} availability={desktopSendAvailability} schedules={schedules} storeError={scheduleError} />}
+    {keepGoingShown && <KeepGoingBar key={scheduleRecipient(tab) ?? tab.id} tab={tab} loop={keepGoing} availability={desktopSendAvailability} schedules={schedules} scheduleLimits={scheduleLimits} storeError={scheduleError} />}
     {toolError && <OperationError message={toolError} onDismiss={() => setToolError(null)} />}
     {error && <OperationError message={error} {...(onDismissError ? { onDismiss: onDismissError } : {})} />}
     <UnsentInput tab={tab} />
