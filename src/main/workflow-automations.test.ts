@@ -1321,6 +1321,28 @@ test('an expired cooldown supplies no deadline to an unpolled rule',async()=>fix
   assert.equal(h.store.views()[0]?.nextCheckAt,undefined)
 }))
 
+for(const damage of ['DROP TABLE rules', "UPDATE rules SET value='not-json'"])
+test('a queued rule revision read reports storage failure during cooldown: '+damage,async()=>fixture(async h=>{
+  const budget=h.host.budget=new GithubPollBudget(h.host.now)
+  h.reopen()
+  for(const project of ['one','two'])await h.store.configure(project,'owner/repo','default-ci',['actions'])
+  const opened:string[]=[]
+  h.host.source=async project=>{
+    opened.push(project)
+    editRecovery(h,damage)
+    // The first read yields to the cooldown. The queued rule must still check its revision.
+    budget.backoff(new GithubReadFailed(429,true))
+    return {api:h.host.api}
+  }
+  await h.store.tick()
+  assert.deepEqual(opened,['one'])
+  assert.equal(h.store.polling().stopped,'Automation storage')
+  assert.equal(h.store.polling().reason,'Desktop could not read, verify or save automation records.')
+  assert.equal(h.store.polling().lastPoll,null)
+  assert.deepEqual(h.store.polling().retries,[])
+  assert.equal(h.launches(),0)
+}))
+
 test('a shared cooldown while a second Linux source opens does not mark it unavailable',async()=>fixture(async h=>{
   const budget=h.host.budget=new GithubPollBudget(h.host.now)
   h.reopen()
@@ -3706,6 +3728,20 @@ function editRecovery(h:RecoveryFixture,sql:string){
   const db=new DatabaseSync(h.path)
   try{db.exec(sql)}finally{db.close()}
 }
+
+test('a manual retry rolls back without exposing SQLite diagnostics or losing ownership',async()=>fixture(async h=>{
+  const id=await uncertainIssue(h)
+  const token=(await h.store.inspectIssue(id)).confirmation!
+  editRecovery(h,"CREATE TRIGGER blocked BEFORE INSERT ON issue_attempts BEGIN SELECT RAISE(ABORT,'private retry data'); END")
+  await assert.rejects(h.store.retryIssue(id,token),{message:'Automation storage is unavailable.'})
+  assert.equal(h.store.polling().stopped,'Automation storage')
+  assert.doesNotMatch(JSON.stringify(h.store.polling()),/private retry data/)
+  editRecovery(h,'DROP TRIGGER blocked')
+  h.reopen()
+  assert.equal(h.store.previews()[0]?.state,'uncertain')
+  assert.equal(h.store.rules()[0]?.dayLaunches,1)
+  assert.equal(h.launches(),0)
+}))
 
 test('a retry clears the previous Git diagnostic without releasing the issue reservation',async()=>fixture(async h=>{
   const failure=checkoutFailure('revision','timeout',30_000,30_010)

@@ -767,7 +767,8 @@ export class WorkflowAutomations {
     const poll=async(rule:AutomationRule)=>{
       if(this.stopped||this.failed||rule.mode==='off'||this.paused(rule.projectId))return
       // Other rules can be edited or removed while this one waits for its turn.
-      if(!this.db.prepare("SELECT 1 FROM rules WHERE id=? AND json_extract(value,'$.revision')=?").get(rule.id,rule.revision))return
+      if(!this.storage(()=>this.db.prepare("SELECT 1 FROM rules WHERE id=? AND json_extract(value,'$.revision')=?")
+        .get(rule.id,rule.revision)))return
       const uninterrupted=this.pauseGuard(rule)
       this.pollingRules.add(rule.id)
       try {
@@ -878,16 +879,19 @@ export class WorkflowAutomations {
   private storage<T>(operation:()=>T):T {
     try{return operation()}catch(error){
       this.storeUnavailable(error)
-      // SQLite and JSON diagnostics can quote paths or record contents in an IPC rejection.
-      if(!this.opening&&(sqliteError(error)||error instanceof SyntaxError))throw new Error('Automation storage is unavailable.')
-      throw error
+      this.rethrowStorage(error)
     }
+  }
+  private rethrowStorage(error:unknown):never {
+    // SQLite and JSON diagnostics can quote paths or record contents in an IPC rejection.
+    if(!this.opening&&(sqliteError(error)||error instanceof SyntaxError))throw new Error('Automation storage is unavailable.')
+    throw error
   }
   private rollback(error:unknown):never {
     // SQLite may already have rolled back the transaction (disk full, I/O error).
     if(sqliteError(error)||error instanceof LaunchOwnershipError)this.storeUnavailable(error)
     if(this.db.isTransaction)this.storage(()=>this.db.exec('ROLLBACK'))
-    throw error
+    this.rethrowStorage(error)
   }
   private ensureActive():void {
     if(this.failed||this.stopped)throw new Error('Automation is unavailable. Quit and restart Desktop to recheck storage.')
