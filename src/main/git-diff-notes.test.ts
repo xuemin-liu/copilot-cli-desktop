@@ -2123,6 +2123,66 @@ test('a long diff is read in pages, and a note needs every page of its range', a
   assert.equal((await fx.add(200, 200, contextId)).skipped[0]?.reason, 'page-not-read', 'pages of the earlier diff do not count')
 })
 
+test('a fix request is answered with the new place and explanation of the note, checked against the diff', async t => {
+  const fx = await notebook(t)
+  fx.setDiff(additions('one', 'two', 'three'))
+  const note = (await fx.add(2)).added[0]!
+  const request = async (question: string) => {
+    const asked = await fx.service.createQuestionFromUi({ ...fx.askInput(), diffHash: displayedHash(text), target: { kind: 'note', noteId: note.id }, question, fix: true })
+    await fx.service.markQuestionSubmitted(PROFILE, '/repo/demo', appPath, false, note.id, asked.questionId)
+    asked.release()
+    assert.equal(asked.fix, true)
+    return asked.questionId
+  }
+  let text = additions('one', 'two', 'three')
+  const questionId = await request('It should say 2')
+  // The session edits the file, so the note no longer matches its code.
+  text = additions('zero', 'one', '2', 'three')
+  fx.setDiff(text)
+  const reply = (fixed: object | undefined, id = questionId) =>
+    fx.cli({ action: 'reply', noteId: note.id, questionId: id, text: 'You were right. It says 2 now. The test passes.', ...(fixed && { fixed }) })
+  await assert.rejects(reply({ startLine: 40, endLine: 41, body: 'x' }), /not in the working tree diff/)
+  await assert.rejects(reply({ startLine: 3, endLine: 3 }), /needs a body/)
+  await assert.rejects(reply({ startLine: 3, endLine: 2, body: 'x' }), /Invalid fixed/)
+  await assert.rejects(reply({ startLine: 3, endLine: 3, body: 'x', path: '/etc/passwd' }), /Invalid fixed/)
+  assert.equal((await fx.read()).notes[0]!.thread.at(-1)!.status, 'pending', 'a refused reply changes nothing')
+  const done = await reply({ startLine: 3, endLine: 3, title: 'Says 2', body: 'The number is shown as a digit.' }) as { attachedTo: unknown }
+  assert.deepEqual(done.attachedTo, { startLine: 3, endLine: 3, quote: '+2' })
+  const [moved] = (await fx.read()).notes
+  assert.deepEqual([moved!.id, moved!.startLine, moved!.title, moved!.body, moved!.stale, moved!.location], [note.id, 3, 'Says 2', 'The number is shown as a digit.', false, undefined])
+  assert.equal(moved!.previous?.at(-1)?.body, 'Saved explanation')
+  assert.deepEqual(moved!.thread.map(message => [message.role, message.fix ?? false, message.status]), [['user', true, 'answered'], ['assistant', false, undefined]])
+  // Without a change, the answer stays plain. Only an answer to a fix request can move a note.
+  await reply(undefined, await request('Still wrong'))
+  const plain = await fx.service.createQuestionFromUi({ ...fx.askInput(), diffHash: displayedHash(text), target: { kind: 'note', noteId: note.id }, question: 'Why?' })
+  plain.release()
+  await assert.rejects(reply({ startLine: 1, endLine: 1, body: 'x' }, plain.questionId), /Only the answer to a fix request/)
+  assert.equal((await fx.read()).notes[0]!.startLine, 3)
+})
+
+test('a fix of a staged change moves the conversation to the new uncommitted lines, but never onto another note', async t => {
+  const fx = await notebook(t)
+  const text = additions('one', 'two')
+  fx.setWorkingExists(false)
+  fx.setStagedDiff(text)
+  fx.select(true)
+  const note = (await fx.add(2)).added[0]!
+  const asked = await fx.service.createQuestionFromUi({ ...fx.askInput(), staged: true, diffHash: displayedHash(text), target: { kind: 'note', noteId: note.id }, question: 'Wrong', fix: true })
+  asked.release()
+  const reply = (startLine: number) => fx.cli({ action: 'reply', noteId: note.id, questionId: asked.questionId, text: 'Fixed.', fixed: { startLine, endLine: startLine, body: 'Now two.' } })
+  fx.setWorkingExists(true)
+  fx.setDiff(['@@ -1,2 +1,3 @@', ' one', '-two', '+TWO', '+three'].join('\n'))
+  fx.select(false)
+  const other = (await fx.add(3)).added[0]!
+  fx.changed.length = 0
+  await assert.rejects(reply(3), /Another note is attached/)
+  await reply(2)
+  assert.deepEqual((await fx.read(false)).notes.filter(n => n.sourceStaged === undefined).map(n => [n.id, n.startLine]).sort(), [[note.id, 2], [other.id, 3]].sort())
+  assert.equal((await fx.read(true)).notes.filter(n => n.sourceStaged === undefined).length, 0)
+  assert.deepEqual(fx.changed.slice(-2).map(event => event.staged).sort(), [false, true], 'both sides show the change')
+  assert.equal(fx.held.size, 0, 'no Git read stays open')
+})
+
 test('Refresh and Regenerate read a long diff in pages, starting at the range to explain', async t => {
   const fx = await notebook(t)
   const text = longDiff()

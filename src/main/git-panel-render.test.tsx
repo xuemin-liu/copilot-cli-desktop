@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { fixBlocker } from './session-task.js'
 import type { GitDiffNote } from './git-diff-notes.js'
 import { GitNotesBar, GitNotesLimit, mergeNoteThreads } from '../renderer/components/GitNotesBar.js'
 import { GitNotesOverviewView } from '../renderer/components/GitNotesOverview.js'
@@ -1241,12 +1242,32 @@ test('note submissions survive card replacement and only clear the version sent'
   finish(true)
   await sent
   assert.deepEqual(drafts.question('one'), { text: 'new text', sending: false })
-  assert.equal(drafts.asking(), 'one')
+  assert.deepEqual(drafts.asking(), { id: 'one', fix: false })
+  drafts.toggle('one', true)
+  assert.deepEqual(drafts.asking(), { id: 'one', fix: true }, 'the text stays when the question becomes a request for a fix')
+  assert.equal(drafts.question('one')?.text, 'new text')
   await drafts.submit('one', async () => false)
   assert.deepEqual(drafts.question('one'), { text: 'new text', sending: false, retry: true })
   await drafts.submit('one', async () => true)
   assert.equal(drafts.question('one'), undefined)
   assert.equal(drafts.asking(), null)
+})
+
+test('This is wrong is offered on a current note, and a session that only reads files says why not', () => {
+  const note = { id: 'n-11111111', side: 'new' as const, startLine: 1, endLine: 1, quote: '+const b = 2', redacted: false, body: 'Note',
+    createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', thread: [{ id: 'q-22222222', role: 'user' as const, text: 'Should be 3',
+      createdAt: '2026-01-01T00:00:00Z', status: 'answered' as const, fix: true as const }] }
+  const render = (props: object): string => renderToStaticMarkup(<GitDiffView diff={diff(['@@ -0,0 +1 @@', '+const b = 2'].join('\n'))} notes={{ items: [note], canAsk: true,
+    onAsk: async () => true, onDeleteNote: () => {}, onDeleteQuestion: () => {}, ...props }} />)
+  const button = (html: string): string => /<button[^>]*git-diff-note-wrong[^>]*>/.exec(html)![0]
+  assert.doesNotMatch(button(render({})), /disabled/)
+  assert.match(render({}), /You asked for a fix/)
+  const blocked = fixBlocker({ sessionPermissionPreset: 'read-only' })
+  assert.match(button(render({ fixUnavailable: blocked })), /disabled.*can only read files/)
+  assert.equal(fixBlocker({ sessionPermissionPreset: 'default' }), undefined)
+  assert.ok(fixBlocker({ cli: 'codex', otherCliConfig: { sandbox: 'read-only', approval: 'never' } }))
+  assert.equal(fixBlocker({ cli: 'codex', otherCliConfig: { sandbox: 'read-only', approval: 'allow-all' } }), undefined, 'that setting turns the sandbox off')
+  assert.ok(fixBlocker({ sideChat: true, sessionPermissionPreset: 'default' }))
 })
 
 test('a question to a closed session and a full workspace say what the person can do', () => {

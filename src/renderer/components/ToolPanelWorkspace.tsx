@@ -7,7 +7,7 @@ import type { ProjectTools, ToolsAction, ToolsState, ToolTab, ToolTabKind } from
 import { dockedReorder, isTerminalKind, panelTabs } from '../../main/tool-tabs.js'
 import { visibleSessionTabs } from '../../main/session-tab-machine.js'
 import { resolveToolPanelPromptTarget } from '../peek-state.js'
-import { sessionTaskBlocker } from '../../main/session-task.js'
+import { fixBlocker, sessionTaskBlocker } from '../../main/session-task.js'
 import { ProjectDock } from './ProjectDock.js'
 import { BrowserPanel } from './BrowserPanel.js'
 import { GitPanel } from './GitPanel.js'
@@ -99,6 +99,7 @@ function resolveProjectPrompt(project: ProjectTools, desktop: DesktopState, visi
     gitNotesReady: Boolean(gitSession.gitNotesReady),
     gitNotesManual: !!gitSession.cli,
     questionUnavailable: gitSession.remote || gitSession.sideChat ? 'Switch to a local or WSL Copilot session to ask inline.' : undefined,
+    fixUnavailable: fixBlocker(gitSession),
     taskBlocker: sessionTaskBlocker({ cli: gitSession.cli, status: gitSession.status, preset: gitSession.sessionPermissionPreset, sideChat: gitSession.sideChat === true, remote: gitSession.remote }) } : null
   return { profile, sessions, launcher, prompt, filePrompt: gitSession, browserPrompt, promptTarget }
 }

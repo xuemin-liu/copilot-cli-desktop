@@ -138,6 +138,26 @@ test('a follow-up explains failed verification without including an excerpt or c
   assert.doesNotMatch(prompt, /sensitive|unverified text|Refresh the diff|Rescan repositories/)
 })
 
+test('a fix request tells the session to check, fix, test and answer, also for a note on a commit', () => {
+  const input = {
+    repoName: 'demo', folder: '/repo', path: 'src/app.ts', staged: false, noteId: 'n-deadbeef', questionId: 'q-cafebabe', side: 'new' as const,
+    startLine: 10, endLine: 10, noteBody: 'Earlier note', excerpt: '+const a = 1', sensitive: false, withheldReason: null, history: [], question: 'It must be 2', wsl: true,
+  }
+  const prompt = composeNoteQuestionPrompt({ ...input, fix: true })
+  assert.match(prompt, /^Fix a problem that the person found/)
+  assert.match(prompt, /What the person says is wrong[\s\S]*It must be 2/)
+  assert.match(prompt, /If the code is right, change nothing/)
+  assert.match(prompt, /Do not commit, stage/)
+  assert.doesNotMatch(prompt, /Do NOT edit source files/)
+  const example = JSON.parse(/^ +(\{"action":"reply".*\})$/m.exec(prompt)![1]!) as unknown
+  assert.deepEqual((parseGitNotesRequest(example) as { fixed?: object }).fixed, { startLine: 10, endLine: 14, title: 'Short title', body: 'What this code does now' })
+  const onCommit = composeNoteQuestionPrompt({ ...input, fix: true, commit: 'a'.repeat(40) })
+  assert.match(onCommit, /commit a{12} in/)
+  assert.match(onCommit, /Leave that commit as it is/)
+  assert.doesNotMatch(onCommit, /fixed/)
+  assert.match(composeNoteQuestionPrompt(input), /Do NOT edit source files/)
+})
+
 test('a line question explains truncation without asking the CLI to stage changes', () => {
   const prompt = composeLineQuestionPrompt({
     folder: '/repo', path: 'src/app.ts', staged: true, side: 'new', line: 10,

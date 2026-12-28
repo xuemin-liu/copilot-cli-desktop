@@ -26,6 +26,8 @@ export interface GitDiffNoteMessage {
   createdAt: string
   replyToId?: string | undefined
   status?: 'pending' | 'answered' | undefined
+  /** The person said that the code is wrong and asked the session to fix it. */
+  fix?: true
   targetSessionId?: string | undefined
   deliveryState?: DiffNoteDeliveryState | undefined
   anchorRevision?: number | undefined
@@ -117,6 +119,8 @@ export type GitNoteQuestionTarget =
 export interface GitNoteAskRequest extends GitDiffContextReport {
   tabId: string
   diffHash: string
+  /** Ask for a fix instead of an answer. The question says what is wrong. */
+  fix?: boolean
   target: GitNoteQuestionTarget
   question: string
 }
@@ -156,11 +160,14 @@ export type GitDiffNotesRequest =
   | { action: 'current' }
   | { action: 'list'; contextId?: string | undefined; page?: number | undefined }
   | { action: 'add'; contextId: string; notes: GitDiffNoteDraftInput[] }
-  | { action: 'reply'; noteId: string; questionId?: string | undefined; text: string }
+  | { action: 'reply'; noteId: string; questionId?: string | undefined; text: string; fixed?: GitNoteFixed }
   | { action: 'delete'; noteId: string; contextId?: string | undefined }
   | { action: 'targets' }
   | { action: 'open'; targetId: string }
   | { action: 'summary'; contextId: string; text: string }
+
+/** Where the code of a note is after a fix, by the line numbers of the file, and what it does now. */
+export interface GitNoteFixed { startLine: number; endLine: number; title?: string | undefined; body?: string | undefined }
 
 export interface GitDiffNotesChangedEvent {
   /** The commit that the note belongs to. Absent for uncommitted changes. */
@@ -449,6 +456,17 @@ function knownContextId(id: string, review = false): boolean {
 }
 
 /** Validate untrusted request JSON from Host HTTP or WSL socket before dispatching. */
+function parseFixed(value: unknown): GitNoteFixed {
+  const { startLine, endLine, title, body, ...rest } = (value && typeof value === 'object' && !Array.isArray(value) ? value : {}) as Record<string, unknown>
+  if (Object.keys(rest).length || !Number.isSafeInteger(startLine) || !Number.isSafeInteger(endLine) ||
+    (startLine as number) < 1 || (endLine as number) < (startLine as number) || (endLine as number) > 1_000_000 ||
+    (title !== undefined && (typeof title !== 'string' || title.length > MAX_NOTE_TITLE_CHARS * 2)) ||
+    (body !== undefined && (typeof body !== 'string' || body.length > MAX_NOTE_BODY_CHARS * 2))) {
+    throw new Error('Invalid fixed. Use {"startLine":LINE,"endLine":LINE,"title":"...","body":"..."} with the line numbers of the file after the fix.')
+  }
+  return { startLine: startLine as number, endLine: endLine as number, title: title as string | undefined, body: body as string | undefined }
+}
+
 export function parseGitNotesRequest(value: unknown): GitDiffNotesRequest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('Invalid git-notes request.')
@@ -515,7 +533,7 @@ export function parseGitNotesRequest(value: unknown): GitDiffNotesRequest {
     return { action: 'add', contextId: obj.contextId, notes }
   }
   if (action === 'reply') {
-    allow(['action', 'noteId', 'questionId', 'text'])
+    allow(['action', 'noteId', 'questionId', 'text', 'fixed'])
     if (typeof obj.noteId !== 'string' || !NOTE_ID_RE.test(obj.noteId)) throw new Error('Invalid noteId.')
     if (obj.questionId !== undefined && (typeof obj.questionId !== 'string' || !QUESTION_ID_RE.test(obj.questionId))) {
       throw new Error('Invalid questionId.')
@@ -528,6 +546,7 @@ export function parseGitNotesRequest(value: unknown): GitDiffNotesRequest {
       noteId: obj.noteId,
       ...(typeof obj.questionId === 'string' ? { questionId: obj.questionId } : {}),
       text: obj.text,
+      ...(obj.fixed !== undefined && { fixed: parseFixed(obj.fixed) }),
     }
   }
   if (action === 'delete') {
@@ -1193,6 +1212,54 @@ export class GitDiffNotesService {
     })
   }
 
+  /**
+   * After a fix, attach the thread to the lines that the session names. Desktop reads the diff itself and takes only lines that
+   * it shows, so the thread cannot end up on code that has not changed. Nothing is saved here.
+   */
+  private async moveToFix(data: StoredWorkspaceNotes, at: { profileId: string; senderId: number; repoId: string; repoFolder: string; path: string; staged: boolean },
+    noteId: string, fixed: GitNoteFixed, now: string): Promise<StoredBucket> {
+    const { profileId, senderId, repoId, repoFolder, path } = at
+    const again = ' Or send the reply without fixed.'
+    if (this.deps.commit) throw new Error('A note on a commit stays there. Send the reply without fixed.')
+    const status = await this.deps.readRepoStatus(profileId, senderId, repoId)
+    // A fix is in the working tree, unless the session staged it.
+    const staged = !findEntryOnSide(status, path, false)
+    if (staged && !findEntryOnSide(status, path, true)) throw new Error('This file has no uncommitted changes. Send the reply without fixed.')
+    const snapshot = await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, staged, false, status)
+    const { startLine, endLine } = fixed
+    const range = snapshot.rows.range('new', startLine, endLine)
+    if (!range?.anchor) {
+      throw new Error(`Lines ${startLine}-${endLine} are not in the ${staged ? 'staged' : 'working tree'} diff of this file. Use line numbers of the file after the fix, at or next to the changed lines.` + again)
+    }
+    const { target } = await this.reconcile(data, snapshot)
+    const key = this.bucketKey(repoFolder, path, staged)
+    const otherKey = this.bucketKey(repoFolder, path, !staged)
+    const moving = !target.notes.some(n => n.id === noteId)
+    const source = moving ? data.buckets[otherKey]?.notes ?? [] : target.notes
+    const own = source.find(n => n.id === noteId)
+    if (!own) throw new Error('The conversation changed. Try the same reply again.')
+    if (target.notes.some(n => n !== own && occupiesRange(n, own.kind, 'new', startLine, endLine))) {
+      throw new Error('Another note is attached to these lines. Name only the lines of this fix.' + again)
+    }
+    if (!own.kind) {
+      const body = fixed.body ? maskAndClean(fixed.body, MAX_NOTE_BODY_CHARS) : ''
+      if (!body) throw new Error('fixed needs a body that explains what the code does after the fix.')
+      own.previous = [...own.previous ?? [], { title: own.title, body: own.body, savedAt: now }].slice(-MAX_PREVIOUS_EXPLANATIONS)
+      own.title = fixed.title ? maskAndClean(fixed.title, MAX_NOTE_TITLE_CHARS) : undefined
+      own.body = body
+    }
+    if (moving) {
+      if (target.notes.length >= MAX_NOTES_PER_FILE) throw new Error('The notes limit for this file has been reached. Send the reply without fixed.')
+      source.splice(source.indexOf(own), 1)
+      if (!source.length) delete data.buckets[otherKey]
+      target.notes.push(own)
+    }
+    data.buckets[key] = target
+    Object.assign(own, range, { side: 'new', startLine, endLine, stale: false, unanchored: false })
+    advanceRevision(own, true)
+    return target
+  }
+
   /** A confirmation only covers the exact bucket contents that the person saw. */
   async clearFileNotesFromUi(profileId: string, senderId: number, repoId: string, path: string, staged: boolean, selection?: GitNoteClearSelection): Promise<boolean> {
     return this.enqueue(profileId, async () => {
@@ -1264,6 +1331,7 @@ export class GitDiffNotesService {
     if (typeof input.question !== 'string' || input.question.length > MAX_NOTE_QUESTION_CHARS) throw new Error('Invalid question.')
     const recipientHash = recipientId ? hashText(recipientId) : undefined
     const cleaned = maskAndClean(input.question, MAX_NOTE_QUESTION_CHARS)
+    if (input.fix && target.kind === 'line') throw new Error('Ask for a fix on a note.')
     if (!cleaned && target.kind !== 'retry') throw new Error('Enter a question first.')
     const read = async () => {
       const snapshot = await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, staged, wholeFile)
@@ -1331,14 +1399,14 @@ export class GitDiffNotesService {
         message = previous
       } else {
         const pending = note.thread.filter(m => m.role === 'user' && m.status === 'pending')
-        if (pending.some(m => m.text === cleaned && m.targetSessionId === tabId)) {
+        if (pending.some(m => m.text === cleaned && !!m.fix === !!input.fix && m.targetSessionId === tabId)) {
           throw new Error('This question is already pending. Check the thread before sending it again.')
         }
         if (note.thread.length + pending.length + 2 > MAX_THREAD_MESSAGES) {
           throw new Error(`This note has reached the ${MAX_THREAD_MESSAGES}-message thread limit. Remove the thread to start over.`)
         }
         message = {
-          id: `q-${randomBytes(8).toString('hex')}`, role: 'user', text: cleaned, createdAt: now, status: 'pending',
+          id: `q-${randomBytes(8).toString('hex')}`, role: 'user', text: cleaned, createdAt: now, status: 'pending', ...(input.fix && { fix: true as const }),
           targetSessionId: tabId, recipientHash, diffHash: input.diffHash, anchorRevision: note.anchorRevision ?? 0,
           deliveryState: target.kind === 'note' && target.manual ? 'manual' : 'prepared',
         }
@@ -1355,7 +1423,7 @@ export class GitDiffNotesService {
       const pending = (): boolean => this.sending.has(questionId) && !!this.cache.get(profileId)?.buckets[key]?.notes
         .find(n => n.id === noteId)?.thread.some(m => m.id === questionId && m.status === 'pending' && m.deliveryState !== 'submitted')
       return {
-        questionId, repoFolder, repoName, note: this.cloneNote(note), question: message.text,
+        questionId, repoFolder, repoName, note: this.cloneNote(note), question: message.text, fix: message.fix === true,
         excerpt: anchor.redacted || note.redacted ? null : anchor.quote,
         sensitive: snapshot.viewDiff.withheldReason === 'sensitive-path',
         withheldReason: snapshot.viewDiff.withheldReason,
@@ -2135,6 +2203,8 @@ export class GitDiffNotesService {
     if (request.action === 'reply') {
       const replyText = maskAndClean(request.text, MAX_NOTE_REPLY_CHARS)
       if (!replyText) throw new Error('Reply text cannot be empty.')
+      const { fixed } = request
+      const reader = fixed && this.reads.hold(profileId)
       return this.enqueue(profileId, async () => {
         const data = await this.loadWorkspace(profileId)
         let matchedBucket: StoredBucket | null = null
@@ -2171,6 +2241,15 @@ export class GitDiffNotesService {
           throw new Error(`This note has reached the ${MAX_THREAD_MESSAGES}-message thread limit.`)
         }
         const now = new Date().toISOString()
+        const from = { repoFolder: matchedBucket.repoFolder, path: matchedBucket.path, staged: matchedBucket.staged }
+        if (fixed && reader) {
+          if (!targetQuestion.fix) throw new Error('Only the answer to a fix request can use fixed. Send the reply without it.')
+          matchedBucket = await reader.read(from.repoFolder, (senderId, repoId) =>
+            this.moveToFix(data, { profileId, senderId, repoId, ...from }, request.noteId, fixed, now))
+          // Reading Git can find the note under another copy of it.
+          matchedNote = matchedBucket.notes.find(n => n.id === request.noteId)!
+          targetQuestion = matchedNote.thread.find(m => m.id === targetQuestion!.id)!
+        }
         targetQuestion.status = 'answered'
         const replyMsg: GitDiffNoteMessage = {
           id: `r-${randomBytes(4).toString('hex')}`,
@@ -2188,14 +2267,16 @@ export class GitDiffNotesService {
           repoFolder: matchedBucket.repoFolder,
           path: matchedBucket.path,
           staged: matchedBucket.staged,
-          threadDiffHash: targetQuestion.diffHash,
+          ...(!fixed && { threadDiffHash: targetQuestion.diffHash }),
         })
+        if (matchedBucket.staged !== from.staged) this.changed({ profileId, ...from })
         return {
           noteId: matchedNote.id,
           questionId: targetQuestion.id,
           reply: { ...replyMsg },
+          ...(fixed && { attachedTo: { startLine: matchedNote.startLine, endLine: matchedNote.endLine, quote: matchedNote.quote } }),
         }
-      })
+      }).finally(() => reader?.release())
     }
 
     // action === 'delete'

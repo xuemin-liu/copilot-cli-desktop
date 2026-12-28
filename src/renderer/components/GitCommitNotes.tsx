@@ -27,9 +27,10 @@ export interface CommitNotesHost {
   targetTitle: string | undefined
   unavailable: string | undefined
   askUnavailable: string | undefined
+  fixUnavailable: string | undefined
   feedback: JSX.Element | null
   onExplain(oid: string, subject: string): void
-  onAsk(target: GitNoteQuestionTarget, question: string, place: AskPlace): Promise<boolean>
+  onAsk(target: GitNoteQuestionTarget, question: string, place: AskPlace, fix?: boolean): Promise<boolean>
   onError(cause: unknown): void
   keepSubscribed<T>(action: Promise<T>): Promise<T>
 }
@@ -77,8 +78,8 @@ export function useCommitNotes({ profileId, repoId, oid, path, diff, host }: {
     void window.copilotDesktop.gitDiffContext?.({ profileId, toolTabId, repoId: repo, path, staged: false, wholeFile: false }).catch(() => undefined)
     return () => { void window.copilotDesktop.gitDiffContext?.(null, { profileId, toolTabId }).catch(() => undefined) }
   }, [active, readable, profileId, toolTabId, repo, path])
-  const ask = useCallback((target: GitNoteQuestionTarget, question: string): Promise<boolean> => host && diff
-    ? host.onAsk(target, question, { repoId: repo, path, staged: false, wholeFile: false, diff, isSame: () => mounted.current })
+  const ask = useCallback((target: GitNoteQuestionTarget, question: string, fix?: boolean): Promise<boolean> => host && diff
+    ? host.onAsk(target, question, { repoId: repo, path, staged: false, wholeFile: false, diff, isSame: () => mounted.current }, fix)
     : Promise.resolve(false), [host, repo, path, diff])
   if (!host || !readable) return { notes: undefined, message: null }
   const remove = (action: Promise<boolean>): void => {
@@ -88,8 +89,8 @@ export function useCommitNotes({ profileId, repoId, oid, path, diff, host }: {
   return {
     notes: {
       drafts: host.drafts, items: view?.notes ?? [], refreshing: !view, busy: host.busy,
-      canAsk: !askUnavailable, manual: host.manual, askUnavailable,
-      onAsk: (noteId, question) => ask({ kind: 'note', noteId, manual: host.manual }, question),
+      canAsk: !askUnavailable, manual: host.manual, askUnavailable, fixUnavailable: host.fixUnavailable,
+      onAsk: (noteId, question, fix) => ask({ kind: 'note', noteId, manual: host.manual }, question, fix),
       onRetry: (noteId, questionId) => { void ask({ kind: 'retry', noteId, questionId }, '') },
       onDeleteNote: noteId => remove(window.copilotDesktop.gitNotesDelete(profileId, repo, path, false, noteId)),
       onDeleteQuestion: (noteId, questionId) => remove(window.copilotDesktop.gitNotesDeleteQuestion(profileId, repo, path, false, noteId, questionId)),

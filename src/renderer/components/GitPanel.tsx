@@ -64,7 +64,7 @@ export interface GitPanelProps {
   selectionKey?: string | undefined
   /** The session whose prompt box receives text, or null when there is none or it lives in another window. `cwd` is the folder it
    * works in; `taskBlocker` says why it cannot take a task that edits files and runs Git. */
-  promptTarget: ({ id: string; cwd?: string | null; manualOnly?: boolean; canSendLine?: boolean; gitNotesReady?: boolean; gitNotesManual?: boolean; questionUnavailable?: string | undefined } & ResolveTarget) | null
+  promptTarget: ({ id: string; cwd?: string | null; manualOnly?: boolean; canSendLine?: boolean; gitNotesReady?: boolean; gitNotesManual?: boolean; questionUnavailable?: string | undefined; fixUnavailable?: string | undefined } & ResolveTarget) | null
   /** The active session's worktree folder, when it runs in one: the panel shows that worktree's repository entry. */
   sessionWorktreePath?: string | null | undefined
   /** Every session that runs in a worktree, so the worktree list can say who uses which. */
@@ -1541,7 +1541,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   }
 
   /** `commit` is the open file of a commit. Without it the question is about the selected uncommitted file. */
-  const askQuestion = async (target: GitNoteQuestionTarget, question: string, commit?: AskPlace): Promise<boolean> => {
+  const askQuestion = async (target: GitNoteQuestionTarget, question: string, commit?: AskPlace, fix = false): Promise<boolean> => {
     const manual = target.kind === 'note' && target.manual
     const place = commit ?? (selection && diffReady && repo ? { ...selection, repoId: repo.id, wholeFile, diff: diff.value, isSame: () => true } : null)
     if (!repo || !place || !toolTabId || !promptTarget || !window.copilotDesktop.gitNotesAsk ||
@@ -1560,7 +1560,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       if (!isSame()) return false
       if (!commit) askedDiffs.set(place.diff, diffHash)
       const outcome = await window.copilotDesktop.gitNotesAsk({
-        profileId, toolTabId, repoId, path, staged, wholeFile: place.wholeFile, diffHash, target, tabId: promptTarget.id, question,
+        profileId, toolTabId, repoId, path, staged, wholeFile: place.wholeFile, diffHash, target, tabId: promptTarget.id, question, ...(fix && { fix }),
       })
       return await applyGitNoteAskOutcome(outcome, promptTarget.title, {
         isSame,
@@ -2313,8 +2313,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                             } } : {}),
                             onReattach: (...args) => keepSubscribed(reattachNote(...args)),
                             onRegenerate: note => requestAiNotes({ mode: 'regenerate', noteId: note.id, revision: note.revision ?? 0 }),
-                            canAsk, manual: manualNotes, askUnavailable,
-                            onAsk: (noteId, question) => keepSubscribed(askQuestion({ kind: 'note', noteId, manual: manualNotes }, question)),
+                            canAsk, manual: manualNotes, askUnavailable, fixUnavailable: promptTarget?.fixUnavailable,
+                            onAsk: (noteId, question, fix) => keepSubscribed(askQuestion({ kind: 'note', noteId, manual: manualNotes }, question, undefined, fix)),
                             onRetry: (noteId, questionId) => { void keepSubscribed(askQuestion({ kind: 'retry', noteId, questionId }, '')) },
                             onDeleteNote: deleteAiNote,
                             onDeleteQuestion: deleteAiNoteQuestion,
@@ -2399,9 +2399,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                 notes={{
                   folder: repo.folder, toolTabId, active, busy: notesBusy, manual: manualNotes, drafts: noteDrafts,
                   targetTitle: promptTarget?.title, unavailable: gitNotesUnavailable, askUnavailable: commitAskUnavailable,
+                  fixUnavailable: promptTarget?.fixUnavailable,
                   feedback: feedbackAt('history'), keepSubscribed,
                   onExplain: (oid, subject) => explainAll({ oid, subject }),
-                  onAsk: (target, question, place) => keepSubscribed(askQuestion(target, question, place)),
+                  onAsk: (target, question, place, fix) => keepSubscribed(askQuestion(target, question, place, fix)),
                   onError: cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'history'),
                 }} />}
             </>
