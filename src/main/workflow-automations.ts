@@ -26,7 +26,13 @@ export interface DeliveryReviewers {
   /** An invalid workspace or reviewer list is a configuration error, not a busy pool. */
   required(projectId:string):number|string
 }
-interface ReviewerHold { seats:number; check():void; committed:boolean }
+interface ReviewerHold {
+  seats:number
+  projectId:string
+  check():void
+  /** SQLite counts the start from reservation, and the host counts the worker from worktree creation. */
+  phase:'reading'|'reserved'|'creating'|'committed'
+}
 class InvestigationEdited extends AutomationLaunchRefused {
   constructor(readonly latest:AutomationEvent){super('The issue changed. Review its updated text before starting.')}
 }
@@ -57,7 +63,7 @@ export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectI
   /**
    * `reserve` records a review's name before creation, or a delivery's exact path before launch. `recheck` reads the source again
    * and refuses when the event is gone or a draft: the last check, for a host whose own checks took a while.
-   * For issue deliveries call checkReviewers immediately before creating the checkout, while a refusal is refundable.
+   * For issue deliveries call checkReviewers once, immediately before synchronously claiming the project slot.
    */
   launch(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean,reserve:(worktreeName:string,path?:string)=>void,recheck:()=>Promise<void>,checkReviewers?:()=>void):Promise<{sessionId:string;taskId:string}|{deliveryBranch:string}|{worktreeName:string}>;now?:()=>number;
   /** Milliseconds that never jump when the computer's time is set. */
@@ -104,7 +110,12 @@ export class WorkflowAutomations {
   private readonly assignmentPauses=new Map<string,number>()
   private readonly nextLaunch=new Map<string,number>()
   // Delivery setup borrows capacity only from other deliveries. Actual meetings claim their own seats later.
-  private heldSeats=0
+  private readonly reviewerHolds=new Map<string,ReviewerHold>()
+  private get heldSeats():number {
+    let total=0
+    for(const hold of this.reviewerHolds.values())total+=hold.seats
+    return total
+  }
   private admittedThisTick=0
   private readonly queuedDeliveries=new Map<string,AutomationPreview>()
   private yieldedSeats=Infinity
@@ -465,7 +476,15 @@ export class WorkflowAutomations {
     if(manual)throw new Error(`This rule has started ${rule.dayLaunches} sessions today. It can start this one tomorrow.`)
     return true
   }
+  private freeDeliveryWorkers(projectId:string):number {
+    let slots=this.projectLimits(projectId).limit-(this.host.capacity?.(projectId).active??0)
+    for(const hold of this.reviewerHolds.values()){
+      if(hold.projectId===projectId&&(hold.phase==='reading'||hold.phase==='reserved'))slots--
+    }
+    return slots
+  }
   private fitsInTurn(project:string,preview:AutomationPreview,seats:number,free:number,pool:DeliveryReviewers):boolean {
+    if(this.reviewerHolds.size&&this.freeDeliveryWorkers(project)<=0)return false
     if(!this.queuedDeliveries.size)return true
     const now=this.now(),day=Math.floor(now/UTC_DAY)
     // Many waiting previews may share one rule. Check its live settings and budget once.
@@ -481,14 +500,16 @@ export class WorkflowAutomations {
         if(!rule||rule.revision!==older.revision)continue
         const required=this.permitted(rule)&&this.host.ready(rule.projectId)
           ?pool.required(rule.projectId):undefined
+        // A rule can have only one dispatch in progress. Its initial GitHub read precedes the durable charge.
+        const reading=this.reviewerHolds.get(rule.id)?.phase==='reading'
         demand={projectId:rule.projectId,seats:typeof required==='number'?required:Infinity,
-          remaining:rule.dailyLimit!==null?rule.dailyLimit-startsToday(rule,day):Infinity}
+          remaining:rule.dailyLimit!==null?rule.dailyLimit-startsToday(rule,day)-(reading?1:0):Infinity}
         demands.set(older.ruleId,demand)
       }
       if(demand.remaining<=0||demand.seats>free)continue
       // Project concurrency is shared by all its rules, independently of their daily limits.
       const {projectId}=demand
-      const slots=projectSlots.get(projectId)??(this.projectLimits(projectId).limit-(this.host.capacity?.(projectId).active??0))
+      const slots=projectSlots.get(projectId)??this.freeDeliveryWorkers(projectId)
       if(slots<=0)continue
       projectSlots.set(projectId,slots-1)
       demand.remaining--
@@ -513,12 +534,13 @@ export class WorkflowAutomations {
       this.yieldedSeats=Math.min(this.yieldedSeats,seats)
       throw new ReviewerCapacityRefused(seats,'Waiting for an older issue delivery to take its turn.')
     }
-    this.heldSeats+=seats
-    return {seats,committed:false,check:()=>{
+    const hold:ReviewerHold={seats,projectId:rule.projectId,phase:'reading',check:()=>{
       if(pool.required(rule.projectId)!==seats)throw new AutomationLaunchRefused('Reviewer settings changed. Try again.')
       // Our group is already included in heldSeats. Never charge it twice.
       check(seats)
     }}
+    this.reviewerHolds.set(rule.id,hold)
+    return hold
   }
   private async dispatch(rule:AutomationRule,preview:AutomationPreview,manual=false):Promise<void>{
     if(!manual&&preview.reviewRequired)return
@@ -549,8 +571,8 @@ export class WorkflowAutomations {
     }finally{
       this.queuedDeliveries.delete(preview.id)
       if(hold){
-        this.heldSeats-=hold.seats
-        if(hold.committed){
+        this.reviewerHolds.delete(rule.id)
+        if(hold.phase==='committed'){
           if(this.busy)this.admittedThisTick+=hold.seats
         }else{
           // The older preview may have gone stale or been cancelled before spending its turn.
@@ -628,6 +650,7 @@ export class WorkflowAutomations {
       this.host.changed()
       return
     }
+    if(hold)hold.phase='reserved'
     const starting={key:preview.key,owner:rule.owner,closed:false,draft:false}
     this.starting.add(starting)
     try{
@@ -651,8 +674,11 @@ export class WorkflowAutomations {
         if(!rule.pullReview&&(latest.head!==event.head||latest.branch!==event.branch))
           throw new AutomationLaunchRefused('The default branch changed. Check the updated checkout before retrying.')
         if(latest.draft)throw new AutomationLaunchRefused('The pull request became a draft while Desktop checked the project')
-      },hold?.check)
-      if(hold)hold.committed=true
+      },hold?()=>{
+        hold.check()
+        hold.phase='creating'
+      }:undefined)
+      if(hold)hold.phase='committed'
       if(!this.stopped)this.savePreview({...preview,...receipt,state:'started'})
     }catch(error){
       if(this.stopped)return
@@ -681,7 +707,7 @@ export class WorkflowAutomations {
         this.host.changed()
         if(error instanceof ReviewerCapacityRefused&&!starting.closed)return error
       }else{
-        if(hold)hold.committed=true
+        if(hold)hold.phase='committed'
         this.savePreview({...preview,state:'uncertain'})
       }
     }finally{this.starting.delete(starting)}

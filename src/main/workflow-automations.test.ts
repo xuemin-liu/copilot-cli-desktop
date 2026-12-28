@@ -1137,6 +1137,57 @@ test('an older issue that went stale gives its turn back without another ten-sec
   assert.deepEqual(attempts,['younger/2'])
 }))
 
+for(const limit of ['worker','daily','neither'] as const)
+  test('parallel Linux reviewer priority accounts for the start in progress, limiting factor: '+limit,async()=>fixture(async h=>{
+    const {pool,add,assign,attempts}=deliveryQueue(h)
+    h.host.source=async project=>({api:h.host.api,owner:(project==='older'?'1':'2').repeat(64)})
+    const older=await add('older',3)
+    h.store.setLimits(older.id,older.revision,'',limit==='daily'?1:3,limit==='worker'?1:3,true)
+    assign(1);assign(2)
+    await h.store.tick()
+    await add('younger',3)
+    h.advance(1);assign(3)
+    await h.store.tick()
+    const active=(project:string)=>attempts.filter(attempt=>attempt.startsWith(project+'/')).length
+    h.host.capacity=project=>({active:active(project),tabLimit:10})
+    h.host.ready=project=>active(project)<h.store.projectLimits(project).limit
+    assert.equal(h.store.rules()[0]!.projectId,'older')
+    pool.free=8
+    await h.store.tick()
+    // The second older issue deserves priority only if the first leaves it a worker and a daily start.
+    assert.deepEqual(attempts.sort(),['older/1',limit==='neither'?'older/2':'younger/3'])
+  }))
+
+test('parallel Linux reviewer priority does not count a reserved start or active worker twice',async()=>fixture(async h=>{
+  const {pool,add,assign,attempts}=deliveryQueue(h)
+  let claimed!:()=>void,delay=false
+  const worker=new Promise<void>(resolve=>{claimed=resolve})
+  h.host.source=async project=>{
+    if(delay&&project==='younger')await worker
+    return {api:h.host.api,owner:(project==='older'?'1':'2').repeat(64)}
+  }
+  const older=await add('older',3)
+  h.store.setLimits(older.id,older.revision,'',2,2,true)
+  assign(1);assign(2)
+  await h.store.tick()
+  await add('younger',3)
+  h.advance(1);assign(3)
+  const launch=h.host.launch
+  h.host.capacity=project=>({active:attempts.filter(s=>s.startsWith(project+'/')).length,tabLimit:10})
+  h.host.launch=async(...args)=>{
+    const result=await launch(...args)
+    // The host now counts the first worker. Discover issue 3 while its checkout is still being made.
+    claimed()
+    await new Promise(resolve=>setImmediate(resolve))
+    return result
+  }
+  delay=true
+  pool.free=8
+  await h.store.tick()
+  assert.deepEqual(attempts,['older/1','older/2'])
+  assert.match(h.store.previews().find(p=>p.key.endsWith('/3'))!.refusal!,/older issue delivery/)
+}))
+
 for(const free of [3,4])test('parallel Linux delivery requests share '+free+' seats and never retry an uncertain start',async()=>fixture(async h=>{
   const {pool,add,assign,attempts}=deliveryQueue(h)
   h.host.source=async project=>({

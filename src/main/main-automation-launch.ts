@@ -182,7 +182,9 @@ export function deliveryReviewerGuard(projectId: string, check?: () => void): ()
     if (typeof seats === 'string') throw new AutomationLaunchRefused(seats)
     if (seats > deliveryReviewers.available()) throw new ReviewerCapacityRefused(seats)
   }
-  verify()
+  // The scheduler checked its hold before reservation. Its callback hands off the worker
+  // count to beginAutomaticLaunch, so run it only at that final boundary.
+  if (!check) verify()
   return verify
 }
 
