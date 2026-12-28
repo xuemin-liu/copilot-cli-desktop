@@ -6,6 +6,7 @@ import { existsSync } from 'node:fs'
 import { constants } from 'node:os'
 import { dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { isatty } from 'node:tty'
 import { fileURLToPath } from 'node:url'
 import { appendTiming } from './delivery-timing.mjs'
 import { acquire, kinds, limits, root } from './local-check-queue.mjs'
@@ -75,6 +76,21 @@ function cancellation() {
   return controller.signal
 }
 
+// An inherited IPC pipe can look connected until the first I/O poll, even after
+// the launcher has died. Require a live reply before touching the queue or child.
+function confirmLauncher(signal) {
+  if (!process.connected || signal.aborted) return false
+  return new Promise(resolve => {
+    const cancel = () => resolve(false)
+    signal.addEventListener('abort', cancel, { once: true })
+    process.once('message', message => {
+      signal.removeEventListener('abort', cancel)
+      resolve(message === 'start' && process.connected && !signal.aborted)
+    })
+    process.send('ready', error => { if (error) cancel() })
+  })
+}
+
 async function stopTree(child, exit) {
   const pid = child.pid
   if (!pid || child.exitCode !== null || child.signalCode !== null) return false
@@ -88,19 +104,27 @@ async function stopTree(child, exit) {
     } else {
       const send = signal => {
         try { process.kill(-pid, signal); return true } catch (error) {
-          if (error.code !== 'ESRCH') throw error
-          return false
+          if (error.code === 'ESRCH') return false
+          // macOS can report EPERM while only zombies remain. An inconclusive
+          // probe is neither permission to signal nor confirmation of exit.
+          if (signal === 0 && error.code === 'EPERM') return null
+          throw error
         }
       }
-      send('SIGTERM')
-      for (let i = 0; i < 30 && send(0); i++) {
-        if (i === 10) send('SIGKILL')
+      let present = send('SIGTERM'), escalated = false
+      for (let i = 1; i <= 30 && present !== false; i++) {
         await delay(100)
+        present = send(0)
+        if (present && !escalated && i >= 10) {
+          present = send('SIGKILL')
+          escalated = true
+        }
       }
-      if (send(0)) return false
+      if (present !== false) return false
     }
     return await Promise.race([exit.then(() => true), delay(2000, false, { ref: false })])
-  } catch {
+  } catch (error) {
+    if (error.code) console.error('[local-check] Tree termination error: ' + error.code)
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
     return false
   }
@@ -164,15 +188,36 @@ async function main(args) {
     console.log(JSON.stringify({ environment, root, config }))
     return 0
   }
-  const supervisor = args[0] === '--supervisor' && process.channel
+  const supervisor = args[0] === '--supervisor' && typeof process.send === 'function'
   if (supervisor) args.shift()
   const options = parse([...args])
   const signal = cancellation()
   if (supervisor) {
-    try { return await supervise(options, signal) } finally { if (process.connected) process.disconnect() }
+    try {
+      if (!await confirmLauncher(signal)) return signalCode(signal.reason ?? 'SIGTERM')
+      return await supervise(options, signal)
+    } finally { if (process.connected) process.disconnect() }
   }
+  // A detached Windows supervisor cannot use its launcher's console handles.
+  // Relay only those streams. Files, pipes and POSIX descriptors stay inherited.
+  const stdio = [0, 1, 2].map(fd => windows && isatty(fd) ? 'pipe' : 'inherit')
   const worker = fork(script, ['--supervisor', ...args], {
-    stdio: ['inherit', 'inherit', 'inherit', 'ipc'], detached: windows, windowsHide: true, execArgv: [],
+    stdio: [...stdio, 'ipc'], detached: windows, windowsHide: true, execArgv: [],
+  })
+  worker.stdout?.pipe(process.stdout, { end: false })
+  worker.stderr?.pipe(process.stderr, { end: false })
+  if (worker.stdin) {
+    worker.stdin.on('error', () => process.stdin.unpipe(worker.stdin))
+    process.stdin.pipe(worker.stdin)
+    worker.once('exit', () => {
+      process.stdin.unpipe(worker.stdin)
+      process.stdin.pause()
+    })
+  }
+  worker.once('message', message => {
+    if (message === 'ready' && worker.connected && !signal.aborted) {
+      worker.send('start', error => { if (error && worker.connected) worker.disconnect() })
+    }
   })
   signal.addEventListener('abort', () => { if (worker.connected) worker.disconnect() }, { once: true })
   return new Promise((resolve, reject) => {

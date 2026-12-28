@@ -104,6 +104,9 @@ For a POSIX build, use `node "$COPILOT_DESKTOP_PR_TOOLS/local-check.mjs" build -
 Pass an executable and separate arguments after `--`. On Windows use `node`, a real
 `.exe` or `npm` (Node runs its bundled `npm-cli.js`). For a package manager installed as
 a shell shim, pass `node` and the absolute JS entry point. No shell syntax is evaluated.
+On Windows the launcher relays console input and output through pipes so the supervisor
+can survive a closed console long enough to stop the check. Use noninteractive checks.
+Programs that detect a terminal may change colors or prompts when they see a pipe.
 The helper filters Desktop control variables and common forge credential variables.
 Use an already authorized, isolated validation environment.
 

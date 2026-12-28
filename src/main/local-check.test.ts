@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -72,7 +73,7 @@ async function fixture(t: TestContext) {
       },
     }
   }
-  return { store, logs, a, b, configure, launch }
+  return { home, store, logs, a, b, configure, launch }
 }
 
 test('local limits default off, preserve argv, streams and failures and keep observations separate', async t => {
@@ -101,6 +102,56 @@ test('local limits default off, preserve argv, streams and failures and keep obs
     [false, 'disabled', 'failed', true, 'limited', 'timeout', false, 'limited', 'launch-error'])
   assert.equal((await f.launch(['unknown', ...hold]).done).code, 1)
   if (process.platform === 'win32') assert.match((await f.launch(['build', '--', 'pnpm.cmd', 'build']).done).stderr, /JS entry/)
+})
+
+test('Windows console relays command streams and queue timeout diagnostics', { skip: process.platform !== 'win32' }, async t => {
+  const pty = await import('node-pty')
+  const f = await fixture(t)
+  async function consoleCheck(args: string[]) {
+    const terminal = pty.spawn(process.execPath, [helper, 'build', ...args], {
+      useConpty: true, cols: 160, cwd: f.b,
+      env: { ...process.env, HOME: f.home, USERPROFILE: f.home, COPILOT_DESKTOP_LOCAL_PARENT: '' },
+    })
+    let output = '', sent = false
+    return new Promise<{ code: number, output: string }>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        terminal.kill()
+        reject(new Error('Console did not finish: ' + output))
+      }, 60_000)
+      terminal.onData(data => {
+        output += data
+        if (!sent && output.includes('send input')) {
+          sent = true
+          terminal.write('probe\r')
+        }
+      })
+      terminal.onExit(({ exitCode }) => {
+        clearTimeout(timer)
+        resolve({ code: exitCode, output })
+      })
+    })
+  }
+  const command = node('-e', "console.log('out stream'); console.error('err stream'); process.exitCode = 7")
+  const off = await consoleCheck(command)
+  assert.equal(off.code, 7)
+  assert.match(off.output, /out stream/)
+  assert.match(off.output, /err stream/)
+  await f.configure()
+  const on = await consoleCheck(node('-e', [
+    "console.log('send input')",
+    "process.stdin.once('data', data => { process.stdin.destroy(); console.error('received ' + data.toString().trim()) })",
+  ].join(';')))
+  assert.equal(on.code, 0, on.output)
+  assert.match(on.output, /received probe/)
+  const first = f.launch(['build', ...hold])
+  await first.until(/ready /)
+  await f.configure({ ...defaults, waitMs: 2000 })
+  const timeout = await consoleCheck(command)
+  assert.equal(timeout.code, 75, timeout.output)
+  assert.match(timeout.output, /queued, position 1/)
+  assert.match(timeout.output, /Command not started/)
+  assert.doesNotMatch(timeout.output, /out stream/)
+  await first.release()
 })
 
 test('worktrees with distinct CLI state share FIFO, drain lower caps, accept increases and stop waiting on disable', async t => {
@@ -240,6 +291,51 @@ test('kernel locks cover entry publication, queued and active crashes without ex
   await later.release()
   const db = new DatabaseSync(join(f.store, 'queue.sqlite'), { readOnly: true })
   try { assert.deepEqual(db.prepare('SELECT * FROM checks').all(), []) } finally { db.close() }
+})
+
+test('startup disconnect never enters the queue or starts a command', async t => {
+  const f = await fixture(t)
+  for (const enabled of [false, true]) {
+    if (enabled) await f.configure()
+    const supervisor = spawn(process.execPath, [helper, '--supervisor', 'build',
+      ...node('-e', "require('node:fs').writeFileSync('ran', 'yes')")], {
+      stdio: ['ignore', 'ignore', 'pipe', 'ipc'], cwd: f.a, windowsHide: true,
+      env: { ...process.env, HOME: f.home, USERPROFILE: f.home },
+    })
+    let errors = ''
+    supervisor.stderr!.on('data', data => { errors += data })
+    const exit = once(supervisor, 'exit')
+    const drained = once(supervisor.stderr!, 'end')
+    supervisor.disconnect()
+    assert.equal((await exit)[0], 143, errors)
+    await drained
+    assert.doesNotMatch(errors, /Teardown incomplete/)
+    assert.deepEqual(await readdir(f.store), enabled ? ['config.json'] : [])
+    await assert.rejects(readFile(join(f.a, 'ran')), { code: 'ENOENT' })
+  }
+})
+
+test('POSIX teardown retries an inconclusive group probe and requires proof of exit', { skip: process.platform === 'win32' }, async t => {
+  const f = await fixture(t)
+  await f.configure()
+  for (const persistent of [false, true]) {
+    await writeFile(join(f.a, 'probe.cjs'), [
+      'const send = process.kill; let probed = false',
+      'process.kill = (pid, signal) => {',
+      '  if (pid < 0 && signal === 0 && (!probed || ' + persistent + ')) {',
+      "    if (!probed) console.error('simulated EPERM')",
+      "    probed = true; throw Object.assign(new Error(), { code: 'EPERM' })",
+      '  }',
+      '  return send(pid, signal)',
+      '}',
+    ].join('\n'))
+    const active = f.launch(['build', ...hold], f.a, { NODE_OPTIONS: '--require=./probe.cjs' })
+    await active.until(/ready /)
+    active.child.kill('SIGKILL')
+    const result = await active.done
+    assert.match(result.stderr, /simulated EPERM/)
+    assert.equal(result.stderr.includes('Teardown incomplete'), persistent, result.stderr)
+  }
 })
 
 test('killing a queued launcher cancels its request without disturbing an independent check', async t => {
