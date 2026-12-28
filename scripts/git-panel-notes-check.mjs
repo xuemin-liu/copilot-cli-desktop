@@ -35,6 +35,7 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
     userData: directory,
     resolveTab: () => ({ ownerId: 'tab-1', detached: false }),
     canAccessSharedTab: () => true,
+    sessionExists: () => true,
     tabOwner: () => ({ ownerId: 'tab-1' }),
     openReads: (profile, reader) => service.subscribe(reader, profile),
     closeReads: (profile, reader) => service.unsubscribe(reader, profile),
