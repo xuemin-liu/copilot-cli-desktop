@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
@@ -20,9 +20,12 @@ const pending = { prompts: [question], answer: null, state: 'pending' }
 const ready = { kind: 'ready', turns: [completed] }
 const line = (record: object) => JSON.stringify(record) + '\n'
 
-async function folder(t: TestContext) {
+async function folder(t: TestContext, beforeRemove?: () => Promise<void>) {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'desktop-reader-')))
-  t.after(() => rm(home, { recursive: true, force: true }))
+  t.after(async () => {
+    await beforeRemove?.()
+    await rm(home, { recursive: true, force: true })
+  })
   return home
 }
 
@@ -34,7 +37,8 @@ async function claude(home: string, pid: number) {
   const file = join(project, id + '.jsonl')
   await writeFile(owner, JSON.stringify({ sessionId: id, pid, cwd: home }))
   const base = { sessionId: id, cwd: home }
-  const user = line({ ...base, type: 'user', parentUuid: null, uuid: 'a', message: { role: 'user', content: question } })
+  const user = line({ ...base, type: 'user', parentUuid: null, uuid: 'a', promptSource: 'typed',
+    origin: { kind: 'human' }, message: { role: 'user', content: question } })
   const reply = line({ ...base, type: 'assistant', parentUuid: 'a', uuid: 'b',
     message: { role: 'assistant', id: 'm', stop_reason: 'end_turn', content: [{ type: 'text', text: answer }] } })
   await writeFile(file, user + reply)
@@ -68,6 +72,22 @@ test('Claude reader follows complete records, rebuilds on rewrite and checks own
   await writeFile(file, user.replace(JSON.stringify(cwd), JSON.stringify(tmpdir())))
   assert.equal((await reader.read()).kind, 'unsupported')
   assert.equal((await new ConversationReader({ ...source, id: '../invalid' }).read()).kind, 'unverified')
+})
+
+test('Claude verifies the launch folder even when a shell tool changes directory mid-turn', async t => {
+  const cwd = await folder(t)
+  const pid = process.pid
+  const { file, user, reply } = await claude(cwd, pid)
+  const subfolder = join(cwd, 'src')
+  await mkdir(subfolder)
+  const changed = (line: string) => line.replace(JSON.stringify(cwd), JSON.stringify(subfolder))
+  const reader = new ConversationReader({ cli: 'claude', id, cwd, pid, env: { CLAUDE_CONFIG_DIR: cwd } })
+  await writeFile(file, user)
+  assert.deepEqual(await reader.read(), { kind: 'ready', turns: [pending] })
+  await appendFile(file, changed(reply))
+  assert.deepEqual(await reader.read(), ready)
+  await writeFile(file, changed(user) + reply)
+  assert.equal((await reader.read()).kind, 'unsupported', 'a later matching directory cannot prove the launch folder')
 })
 
 function database(file: string, setup: (db: DatabaseSync) => void) {
@@ -134,11 +154,43 @@ test('Antigravity checks native steps against indexed UTF-8 bytes and never subs
   await assert.rejects(read())
 })
 
-for (const cli of ['copilot', 'claude', 'codex', 'antigravity'] as const) {
-  test('conversation reader verifies the live ' + cli + ' launch in its own workspace', {
+test('Antigravity ignores transient WAL housekeeping, but detects committed changes in an active WAL', async t => {
+  const cwd = await folder(t)
+  const env = { ANTIGRAVITY_GEMINI_DIR: cwd }
+  const { index, trajectory } = await antigravity(cwd)
+  for (const file of [index, trajectory]) database(file, db => db.exec('PRAGMA journal_mode=WAL'))
+  const stamp = async () => (await antigravityFiles(id, env)).stamp
+  const before = await stamp()
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(await antigravityConversation(id, cwd, await antigravityFiles(id, env)), ready)
+    assert.equal(await stamp(), before)
+  }
+  const writer = new DatabaseSync(index)
+  try {
+    writer.exec('PRAGMA wal_autocheckpoint=0; UPDATE conversation_summaries SET has_waiting_steps=1')
+    const changed = await stamp()
+    assert.notEqual(changed, before)
+    assert.deepEqual(await antigravityConversation(id, cwd, await antigravityFiles(id, env)), { kind: 'ready', turns: [pending] })
+    assert.equal(await stamp(), changed)
+    writer.exec('UPDATE conversation_summaries SET has_waiting_steps=0')
+    assert.notEqual(await stamp(), changed)
+    assert.deepEqual(await antigravityConversation(id, cwd, await antigravityFiles(id, env)), ready)
+  } finally { writer.close() }
+})
+
+for (const fixture of ['copilot', 'claude', 'codex', 'antigravity', 'antigravity-presence'] as const) {
+  test('conversation reader verifies the live ' + fixture + ' launch in its own workspace', {
     skip: !['linux', 'darwin', 'win32'].includes(process.platform),
   }, async t => {
-    const home = await folder(t)
+    const cli = fixture === 'antigravity-presence' ? 'antigravity' : fixture
+    let holder: ChildProcess | undefined
+    const home = await folder(t, async () => {
+      // Windows cannot remove a running child process's working directory.
+      if (!holder?.pid || holder.exitCode !== null || holder.signalCode !== null) return
+      const stopped = once(holder, 'exit')
+      holder.kill()
+      await stopped
+    })
     const original = process.env
     t.after(() => { process.env = original })
     const env = { HOME: home, PATH: '/usr/bin:/bin', CLAUDE_CONFIG_DIR: home, CODEX_HOME: home, COPILOT_HOME: home, ANTIGRAVITY_GEMINI_DIR: home }
@@ -146,7 +198,16 @@ for (const cli of ['copilot', 'claude', 'codex', 'antigravity'] as const) {
     if (linux) process.env = env
     const launchId = randomUUID()
     let store = ''
-    if (cli === 'antigravity') store = (await antigravity(home)).trajectory
+    if (cli === 'antigravity') {
+      const { index, trajectory } = await antigravity(home)
+      for (const file of [index, trajectory]) database(file, db => db.exec('PRAGMA journal_mode=WAL'))
+      store = trajectory
+      if (fixture === 'antigravity-presence') {
+        const presence = join(home, 'antigravity-cli', 'presence')
+        await mkdir(presence)
+        store = join(presence, id + '.lock')
+      }
+    }
     if (cli === 'codex') {
       const folder = join(home, 'sessions', '2026', '12', '28')
       await mkdir(folder, { recursive: true })
@@ -161,7 +222,7 @@ for (const cli of ['copilot', 'claude', 'codex', 'antigravity'] as const) {
     const child = linux
       ? spawn('/bin/sh', ['-c', 'export COPILOT_DESKTOP_LAUNCH="$1:$$"; exec "$2" -e "$3" "$4"', 'sh', launchId, process.execPath, script, store], { cwd: home })
       : spawn(process.execPath, ['-e', script, store], { cwd: home, windowsHide: true })
-    t.after(() => { child.kill() })
+    holder = child
     await Promise.race([once(child.stdout, 'data'), once(child, 'exit').then(() => { throw new Error('Fixture exited') })])
     assert.ok(child.pid)
     if (cli === 'claude') await claude(home, child.pid)

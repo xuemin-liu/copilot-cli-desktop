@@ -25,11 +25,17 @@ export async function antigravityFiles(id: string, env: NodeJS.ProcessEnv) {
         if (error.code === 'ENOENT' && suffix) return null
         throw error
       })
-      if (!info) { stamp.push(null); continue }
-      if (!info.isFile()) throw new Error(invalid)
-      bytes += info.size
-      if (bytes > 256 * 1024 * 1024) throw new RangeError()
-      stamp.push([info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs])
+      if (info) {
+        if (!info.isFile()) throw new Error(invalid)
+        bytes += info.size
+        if (bytes > 256 * 1024 * 1024) throw new RangeError()
+      }
+      // A read-only connection can create an empty WAL and update its
+      // shared-memory index. Validate both files above, but only a nonempty
+      // WAL can carry new page data. Keep watching checkpoints in the DB.
+      if (suffix === '-shm') continue
+      stamp.push(!info || (suffix === '-wal' && !info.size) ? null
+        : [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs])
     }
   }
   return { index, trajectory, stamp: JSON.stringify(stamp) }

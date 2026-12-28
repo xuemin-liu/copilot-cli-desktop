@@ -189,6 +189,35 @@ test('Claude follows the active branch and combines split answers, without tool,
   expect(reader, completed, interrupted, unavailable, { ...pending, state: 'error' })
 })
 
+test('Claude accepts typed and queued human input, but not task notifications or nonhuman origins', () => {
+  const { reader, user, reply, append } = claude()
+  const origin = { kind: 'human' }
+  user('a', question, { origin, promptSource: 'typed' })
+  reply('b', 'm1', answer)
+  append('c', 'attachment', { attachment: { type: 'queued_command', commandMode: 'prompt', origin, prompt: question, promptId: 'q' } })
+  user('d', question, { origin, promptSource: 'queued', promptId: 'q' })
+  user('e', question, { origin, promptSource: 'queued', promptId: 'q2' })
+  reply('f', 'm2', answer)
+  user('g', 'INTERNAL', { origin: { kind: 'agent' }, promptSource: 'typed' })
+  reply('h', 'm3', 'INTERNAL')
+  user('i', 'INTERNAL', { promptSource: 'task-notification' })
+  reply('j', 'm4', 'INTERNAL')
+  expect(reader, completed, { ...completed, prompts: [question, question] })
+})
+
+test('Claude tool-supplied skill instructions stay hidden without ending the human turn', () => {
+  const { reader, user, reply } = claude()
+  user('a', question)
+  reply('b', 'm1', [{ type: 'tool_use', name: 'Skill', id: 'skill' }], { stop_reason: 'tool_use' })
+  user('c', [{ type: 'tool_result', tool_use_id: 'skill', content: 'INTERNAL' }])
+  user('d', 'INTERNAL', { isMeta: true, sourceToolUseID: 'skill' })
+  expect(reader, pending)
+  reply('e', 'm2', answer)
+  user('f', 'INTERNAL', { isMeta: true })
+  reply('g', 'm3', 'INTERNAL')
+  expect(reader, completed)
+})
+
 test('Claude rejects missing parents, cycles, missing compaction links and unlinked messages', () => {
   for (const data of [{ parentUuid: 'absent' }, { parentUuid: 'a' }, { subtype: 'compact_boundary' }, { parentUuid: undefined }]) {
     const { reader, user } = claude()

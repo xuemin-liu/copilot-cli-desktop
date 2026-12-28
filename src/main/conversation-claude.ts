@@ -22,13 +22,19 @@ function entry(event: RecordFields, uuid: string): Entry {
   }
   const queued = event.type === 'attachment' && attachment.type === 'queued_command'
   if (!queued && (event.type !== 'user' || message.role !== 'user')) return { kind: 'skip' }
+  // Skill instructions are tool context inside this turn. Keep their parent
+  // link, but neither display them nor detach the eventual answer.
+  if (event.isMeta && identifier(event.sourceToolUseID)) return { kind: 'skip' }
   const text = parts(queued ? attachment.prompt : content)
   if (/^\s*\[Request interrupted by user\b/i.test(text)) return { kind: 'interrupt' }
   if (blocks.some(block => block.type === 'tool_result')) return { kind: 'tool' }
   const origin = fields(queued ? attachment.origin : event.origin).kind
   if (queued && (attachment.commandMode !== 'prompt' || origin !== 'human')) return { kind: 'skip' }
-  if (event.isMeta || (origin !== undefined && origin !== 'human') || (event.promptSource !== undefined
-    && !['user', 'prompt', 'human', 'cli'].includes(String(event.promptSource))) || !humanPrompt(text)) return { kind: 'boundary' }
+  const source = event.promptSource
+  if (event.isMeta || (origin !== undefined && origin !== 'human') || !humanPrompt(text)
+    || (source !== undefined && (typeof source !== 'string' || !['typed', 'queued', 'user', 'prompt', 'human', 'cli'].includes(source)))) {
+    return { kind: 'boundary' }
+  }
   return { kind: 'user', text, id: identifier(event.promptId ?? attachment.promptId ?? attachment.uuid) ?? uuid }
 }
 
@@ -60,7 +66,9 @@ export class ClaudeConversation implements ConversationProjection {
       if (JSON.stringify(previous) !== JSON.stringify(node)) throw new Error('Conflicting records')
       return
     }
-    if (important && typeof event.cwd === 'string') this.cwd = event.cwd
+    // Later records follow the shell's cd. Compare the launch folder with
+    // the workspace, alongside the independent live PID/session check.
+    if (important && typeof event.cwd === 'string') this.cwd ??= event.cwd
     if ('text' in value && (this.retained += value.text.length) > MAX_TEXT * 2) throw new RangeError()
     this.nodes.set(uuid, node)
     if (important) this.tip = uuid
