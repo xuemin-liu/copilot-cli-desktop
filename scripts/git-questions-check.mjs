@@ -106,7 +106,7 @@ export async function checkDiffQuestions(win, tabId, commitAll, commands = [], c
     await ui(find(selector) + '.click()')
   }
   const { managedTabs } = await import('../dist/src/main/main-state.js')
-  const { gitNotesReadiness, gitDiffNotes } = await import('../dist/src/main/main-git-notes.js')
+  const { gitNotesReadiness, gitDiffNotes, gitCommitNotes } = await import('../dist/src/main/main-git-notes.js')
   const { notesRequestBlocker } = await import('../dist/src/main/session-task.js')
   await wait(`window.copilotDesktop.getTabBacklog(${JSON.stringify(tabId)}).then(text => text.includes('commands'))`, 'initial Copilot prompt', 90_000)
   const session = managedTabs.get(tabId).session
@@ -134,7 +134,7 @@ export async function checkDiffQuestions(win, tabId, commitAll, commands = [], c
     const { projectTools } = await import('../dist/src/main/main.js')
     const profile = await ui('window.copilotDesktop.getState().then(s => s.activeProfileId)')
     const owner = projectTools().gitNotesOwner(tabId, profile)
-    const request = input => gitDiffNotes().handleCliRequest(tabId, profile, owner, input)
+    const request = input => gitCommitNotes().handleCliRequest(tabId, profile, owner, input)
     const { contextId } = await request({ action: 'current' })
     const result = await request({ action: 'add', contextId,
       notes: [{ side: 'new', startLine: 1, body: 'Fixture AI note' }] })
@@ -186,8 +186,10 @@ export async function checkDiffQuestions(win, tabId, commitAll, commands = [], c
   const { wsl } = await import('../dist/src/main/main.js')
   const [{ repoId, senderId }] = [...service.activeContexts.values()]
   const seen = []
-  const handle = service.handleCliRequest.bind(service)
-  service.handleCliRequest = async (tab, profile, owner, request) => {
+  // What the sessions send arrives here, also when it is about a commit.
+  const requests = gitCommitNotes()
+  const handle = requests.handleCliRequest.bind(requests)
+  requests.handleCliRequest = async (tab, profile, owner, request) => {
     const panel = await ui('!!document.querySelector(".git-panel")?.getBoundingClientRect().width')
     // In WSL the hidden panel has let go of Git by now. This is what used to end the request.
     const panelRead = await wsl.git(profile, senderId, 'status', [profile, repoId])?.then(() => 'open', String)
@@ -209,7 +211,7 @@ export async function checkDiffQuestions(win, tabId, commitAll, commands = [], c
   assert.deepEqual(seen.map(step => [step.action, step.panel, step.error]), [['list', false, undefined], ['add', false, undefined]])
   assert.ok(seen.every(step => /^notes-[0-9a-f]{32}$/.test(step.id)))
   assert.ok(seen.every(step => step.panelRead === undefined || step.panelRead.includes('git-subscription-missing')), JSON.stringify(seen))
-  service.handleCliRequest = handle
+  requests.handleCliRequest = handle
   await click('.session-git-toggle')
   await wait(entries + '.length > 1', 'file list again')
   await ui(`${entries}[${clicked}].click()`)
@@ -264,7 +266,7 @@ export async function checkDiffQuestions(win, tabId, commitAll, commands = [], c
     }
     await waitForIdle()
     seen.length = 0
-    service.handleCliRequest = async (tab, profile, owner, request) => {
+    requests.handleCliRequest = async (tab, profile, owner, request) => {
       const step = { action: request.action }
       seen.push(step)
       try { return await handle(tab, profile, owner, request) } catch (error) { step.error = String(error); throw error }
@@ -275,7 +277,7 @@ export async function checkDiffQuestions(win, tabId, commitAll, commands = [], c
       || Date.now() - sessionLastOutputAt.get(tabId) < 2000; await delay(200)) {
       assert.ok(Date.now() < end, 'Add notes after ' + command + ' ' + JSON.stringify(seen) + '\n' + plain(await backlog()).slice(-600))
     }
-    service.handleCliRequest = handle
+    requests.handleCliRequest = handle
     assert.deepEqual(seen, [{ action: 'list' }, { action: 'add' }])
     console.log('Ask and Add notes work after', command)
   }
@@ -285,7 +287,7 @@ export async function checkDiffQuestions(win, tabId, commitAll, commands = [], c
   const explainAll = async (label, start, first) => {
     await waitForIdle()
     seen.length = 0
-    service.handleCliRequest = async (tab, profile, owner, request) => {
+    requests.handleCliRequest = async (tab, profile, owner, request) => {
       const step = { action: request.action }
       seen.push(step)
       try { return await handle(tab, profile, owner, request) } catch (error) { step.error = String(error); throw error }
@@ -297,7 +299,7 @@ export async function checkDiffQuestions(win, tabId, commitAll, commands = [], c
       || Date.now() - sessionLastOutputAt.get(tabId) < 2000; await delay(200)) {
       assert.ok(Date.now() < end, 'Explain all changes ' + label + ' ' + JSON.stringify(seen) + '\n' + plain(await backlog()).slice(-900))
     }
-    service.handleCliRequest = handle
+    requests.handleCliRequest = handle
     assert.deepEqual(seen.filter(step => step.error), [])
     assert.deepEqual(seen.slice(0, first.length).map(step => step.action), first)
     assert.ok(!seen.some(step => step.action === 'current'), 'no open diff is needed')
