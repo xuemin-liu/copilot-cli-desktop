@@ -75,6 +75,8 @@ test('WSL Git notes verify staged edits beyond the whole-file preview in the Lin
       assert.ok(JSON.stringify(result).length < 4000, 'only the selected hunks and their redactions cross WSL')
       return result
     },
+    openReads: (id, sender) => client.git(sender, 'open', [id]) as Promise<GitProjectView>,
+    closeReads: (id, sender) => { void client.git(sender, 'close', [id]) },
   })
 })
 

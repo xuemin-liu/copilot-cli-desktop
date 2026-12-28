@@ -135,6 +135,8 @@ interface Options {
   /** Ask where to save a recording, from a page window, and write it there; false when the person cancels. */
   saveRecording?(window: BaseWindow, name: string, json: string): Promise<boolean>
   /** Notebook-style AI notes in the Git diff panel, shared by Host HTTP and WSL socket bridges. */
+  /** The helpers of this session's process stopped, because it ends or another one takes its place. */
+  bridgeStopped?(sessionId: string): void
   gitNotesAction?(sessionId: string, profileId: string, ownerId: string, request: unknown): Promise<unknown>
   changed(): void
   error(error: unknown): void
@@ -574,6 +576,11 @@ export class ProjectToolService {
     const tab = this.projects.get(profileId)?.tabs.find(entry => entry.id === id && entry.kind === 'git')
     if (!tab || !this.rendersTab(profileId, id, senderId)) return null
     return { ownerId: tab.ownerId, detached: tab.detached === true }
+  }
+  /** A Git tab's owner, also while its panel is hidden or another window takes it over. Null once it is closed. */
+  gitTabOwner(profileId: string, id: string): { ownerId: string | undefined } | null {
+    const tab = this.projects.get(profileId)?.tabs.find(entry => entry.id === id && entry.kind === 'git')
+    return tab ? { ownerId: tab.ownerId } : null
   }
   /** Whether an eligible live session may read a shared workspace Git tab of `profileId`. */
   canAccessSharedTab(sessionId: string, profileId: string): boolean {
@@ -2687,6 +2694,7 @@ export class ProjectToolService {
     const bridge = this.bridges.get(sessionId)
     if (!bridge) return this.closingBridges.get(sessionId)
     this.bridges.delete(sessionId)
+    this.options.bridgeStopped?.(sessionId)
     const closing = this.closeBridge(bridge)
     this.closingBridges.set(sessionId, closing)
     try { await closing }

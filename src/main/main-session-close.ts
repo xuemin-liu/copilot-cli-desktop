@@ -69,6 +69,7 @@ import {
   queueTabTransition,
   tabTransitionQueue,
 } from './main-state.js'
+import { gitDiffNotesService } from './main-git-notes.js'
 import { noteTurn } from './main-git-runtime.js'
 import { knownReviewerSessionIds } from './main-reviewer-tasks.js'
 import { snapshot } from './main-session-windows.js'
@@ -251,6 +252,7 @@ export async function stopAllSessions(): Promise<void> {
     // A stop can return before `exit` fires, and the listeners go next.
     retireAndCleanupQuotaSpawn(tabId, true)
     noteTurn((turns) => turns.tabClosed(tabId))
+    gitDiffNotesService?.endSession(tabId)
     managed.session.removeAllListeners()
     managedTabs.delete(tabId)
     tabsStoppedForShutdown.add(tabId)

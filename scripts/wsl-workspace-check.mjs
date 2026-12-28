@@ -111,8 +111,12 @@ function fixture() {
   }
   if (action === 'recover') return fs.renameSync(root + '.moved', root)
   if (action === 'git-prompts' || action === 'git-questions') {
-    if (action === 'git-questions') fs.writeFileSync(root + '/A.txt', 'Upper\nreturn counter\n')
-    git('add', 'A.txt')
+    if (action === 'git-questions') {
+      fs.writeFileSync(root + '/A.txt', 'Upper\nreturn counter\n')
+      fs.writeFileSync(root + '/other.txt', 'Another file\n')
+    }
+    git('add', 'A.txt', ...(action === 'git-questions' ? ['other.txt'] : []))
+    if (action === 'git-questions') fs.writeFileSync(root + '/other.txt', 'Another file changed\n')
     return fs.writeFileSync(root + '/A.txt', 'Upper\nreturn counter + 42\n')
   }
   if (action === 'trust') {
