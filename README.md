@@ -782,6 +782,31 @@ in a meeting"** or `/review-meeting`. The bundled `review-meeting` skill starts 
 desktop starts one hidden session for each row under **Settings → Reviewers**. A workspace can choose its own list.
 Each row follows that workspace's model and reasoning settings unless you choose overrides. You can add the same CLI more than once.
 
+#### Reviewer capacity
+
+Under **Settings → Reviewers**, check how many hidden slots are in use and how many are available.
+Choose **Save reviewer limits** to apply changes to future launches and retries without restarting.
+
+| Setting | Default | Range | What counts |
+| --- | ---: | ---: | --- |
+| Shared hidden reviewer slots | 12 | 1–50 | Hidden reviewers across all workspaces, including meetings, session chats and PR reviews |
+| Reviewers per list | 8 | 1–16 | Entries in each Desktop, workspace or tiered reviewer list |
+| Participants per meeting | 8 | 1–16 | Reviewers, other participants and pending invitations. The host is excluded. |
+
+With all 12 slots free, six pairs can run at once. Starting reviewers and tabs kept for **Peek** also use slots.
+A meeting or standard PR review needs room for its whole configured group. Desktop reports the slots in use,
+the limit and the additional slots requested if the group cannot fit. Tiered PR reviews reserve concurrent seats
+and may run a longer list in waves. More reviewers can increase memory, CPU, disk usage and model costs.
+Regular tab limits and automation concurrency are independent.
+
+An invitation reserves a meeting place. Inviting an existing session takes no hidden slot. A list larger than
+the meeting limit can still run a PR review. Raise the participant limit to start the entire list in a meeting.
+Desktop rejects decreases that would make an active reviewer list exceed the list or shared slot limit.
+You can lower capacity below current usage across runs. Existing sessions and reserved places stay intact.
+A launch or retry that needs additional slots can proceed once enough slots are free.
+
+#### Running a review
+
 - **Adding a reviewer authorizes source access.** Configured reviewers can read the host's source,
   diffs and shared new files across workspaces and worktrees. They can send that material to their
   AI providers using your accounts. Desktop starts, updates, retries and closes the review without

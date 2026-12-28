@@ -1,12 +1,10 @@
 import { otherCliReasoningEfforts, type OtherCliConfig, type PerCliConfig } from './agent-cli-settings.js'
 import type { CliModelOption } from './cli-model-catalog.js'
 import type { PermissionPreset } from './permission-presets.js'
-import { MAX_TEMP_REVIEWER_TABS } from './session-tab-limit.js'
+import { MAX_REVIEWER_ENTRIES } from './reviewer-capacity.js'
 import { REASONING_EFFORTS, type ReasoningEffort, type SessionLaunchConfig } from './session-launch.js'
 import { isReviewerCli, normalizeReviewerClis, sessionCliLabel, type OtherCli, type ReviewerCli } from './session-cli.js'
 import type { WorkspaceProfile } from './types.js'
-
-export const MAX_REVIEWER_ENTRIES = MAX_TEMP_REVIEWER_TABS
 
 export interface ReviewerEntry {
   id: string

@@ -67,8 +67,8 @@ if (!process.versions.electron) {
       E2E_STUB_DUMP_DIR: join(directory, 'stub-dumps'),
       E2E_STUB_BEHAVIOR_FILE: join(directory, 'stub-behavior.json'),
       COPILOT_DESKTOP_MEETING_MCP_PORT: '0',
-      // A seat that has not joined after this long has failed: short, so the cases that wait for it stay quick.
-      COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS: chatOnly ? '20000' : '7000',
+      // Leave time for the Windows stub process to start or exit before the never-join deadline.
+      COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS: chatOnly || process.platform === 'win32' ? '20000' : '7000',
       ANTIGRAVITY_GEMINI_DIR: join(directory, 'gemini-home'),
       [pathKey]: [bin, process.env[pathKey]].filter(Boolean).join(delimiter),
     }
@@ -728,7 +728,12 @@ if (!process.versions.electron) {
     const groupA = await until('the run to appear', () => groupOf(meetingA))
     assert.equal(groupA.prLabel, `Meeting ${meetingA}`)
     assert.equal(consents.length, 0)
-    assert.match((await host('meeting_status')).text, /Hidden reviewers are starting; round 1 opens when each has joined or failed/)
+    // A reserved group is visible while Git is still pinning the checkout.
+    const startingStatus = await until('the reserved seat to start', async () => {
+      const { text } = await host('meeting_status')
+      return text.includes('Hidden reviewers: preparing to start.') ? null : text
+    })
+    assert.match(startingStatus, /Hidden reviewers are starting; round 1 opens when each has joined or failed/)
     // Both get round 1 together, once the seat has joined.
     const firstForOutsider = await nextMessage(outsider)
     assert.match(firstForOutsider, /round 1/)
@@ -888,6 +893,9 @@ if (!process.versions.electron) {
     await hostI('meeting_end')
     await until('everything to be closed', async () => !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0, 30_000)
 
+    // Run I delayed joining to exercise Stop during launch. The following pairs should join normally.
+    await writeFile(behaviorFile, JSON.stringify({ mode: 'review' }))
+
     // 11. Use the Settings renderer to save two rows for the same CLI, with one model inherited from the workspace.
     await ui('window.copilotDesktop.openSettings()')
     const settings = await until('Settings to open', () => BrowserWindow.getAllWindows().find((window) => window.webContents.getURL().endsWith('settings.html')))
@@ -900,6 +908,25 @@ if (!process.versions.electron) {
       select.dispatchEvent(new Event('change', { bubbles: true }))
     })()`)
     await until('reviewer settings to render', () => sui(`Boolean(document.querySelector('${list}'))`))
+    const capacity = `[...document.querySelectorAll('fieldset')].find(field => field.querySelector('legend')?.textContent === 'Reviewer capacity')`
+    const usage = `${capacity}?.querySelector('[role=status]')?.textContent`
+    assert.match(await sui(usage), /0 of 12 hidden slots in use.*12 available/)
+    const editLimit = (index, value) => sui(`(() => {
+      const input = ${capacity}.querySelectorAll('input')[${index}]
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '${value}')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })()`)
+    await editLimit(0, 1.5)
+    assert.ok(await sui(`${capacity}.querySelector('button').disabled`))
+    await editLimit(0, 14)
+    await editLimit(1, 10)
+    await editLimit(2, 9)
+    await clickSetting('Save reviewer limits')
+    await until('the new reviewer limits to apply', async () => {
+      const config = await readDesktopConfig(configPath)
+      return config.hiddenReviewerSlots === 14 && config.reviewerListLimit === 10 && config.meetingParticipantLimit === 9
+        && /0 of 14 hidden slots in use/.test(await sui(usage))
+    })
     await clickSetting('Add reviewer', `document.querySelector('${list}').parentElement`)
     await choose(`${list} li:nth-child(2) select`, 'antigravity')
     await choose(`${list} li:nth-child(2) .model-field select`, '--custom-model')
@@ -966,6 +993,7 @@ if (!process.versions.electron) {
     assert.ok(meetingK, startK.text)
     const ownSeats = await until('the workspace reviewers to join', async () => {
       const group = await groupOf(meetingK)
+      if (group?.seats.some(seat => seat.needsAttention)) throw new Error((await hostK('meeting_status')).text)
       return group?.seats.length === 2 && group.seats.every((seat) => seat.verdict === 'reviewing') ? group : null
     }, 30_000)
     assert.deepEqual(ownSeats.seats.map((seat) => seat.id), ownList.map((row) => row.id), 'only the workspace list, in its order')
@@ -988,8 +1016,6 @@ if (!process.versions.electron) {
       return profile.reviewerOverride === false && profile.reviewerEntries === undefined && JSON.stringify(profile.inactiveReviewerEntries) === JSON.stringify(ownList)
     })
     await until('profile save to finish', () => soui(`[...document.querySelectorAll('button')].some(button => button.textContent === 'Save profile' && !button.disabled)`))
-    settingsOff.close()
-
     const hostJ = await client('claude-code', reviewTab.id)
     const startJ = await hostJ('meeting_start', { topic: 'same CLI', post: 'Plan J.', folder: repo, reviewers: true })
     const meetingJ = meetingIdOf(startJ.text)
@@ -998,6 +1024,7 @@ if (!process.versions.electron) {
       const group = await groupOf(meetingJ)
       return group?.seats.length === 2 && group.seats.every((seat) => seat.verdict === 'reviewing') ? group : null
     }, 30_000)
+    await until('Settings to show two occupied slots', async () => /2 of 14 hidden slots in use.*12 available/.test(await soui(usage)))
     assert.deepEqual(pair.seats.map((seat) => seat.id), saved.map((row) => row.id), 'with the override off, only the global list')
     assert.equal(new Set(pair.seats.map((seat) => seat.label)).size, 2)
     const pairTabs = (await getState()).tabs.filter((tab) => tab.tempReviewer?.groupId === pair.id)
@@ -1015,6 +1042,9 @@ if (!process.versions.electron) {
     assert.deepEqual((await groupOf(meetingJ)).seats.map((seat) => seat.id), [secondSeat.id])
     await hostJ('meeting_end')
     await until('both reviewers to clean up', async () => !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0)
+
+    await until('Settings to show released slots', async () => /0 of 14 hidden slots in use.*14 available/.test(await soui(usage)))
+    settingsOff.close()
 
     // 12. Minor-finding deferral, set in Settings: with the round limit and the threshold both at 2, the close vote right
     // after round 2 goes out instead of pausing. An objection still keeps the meeting open (follow-ups or not), and AGREE
@@ -1126,6 +1156,8 @@ if (!process.versions.electron) {
     const own = '.settings-card .reviewer-settings-list'
     const overrideBox = `[...document.querySelectorAll('label.settings-row')].find(label => label.textContent.includes('Override the global reviewer list'))?.querySelector('input')`
     await until('the workspace settings to render', () => sui(`Boolean(${overrideBox})`))
+    const limits = await sui('window.copilotDesktopSettings.get()')
+    assert.deepEqual([limits.hiddenReviewerSlots, limits.reviewerListLimit, limits.meetingParticipantLimit], [14, 10, 9])
     assert.equal(await sui(`${overrideBox}.checked`), false, 'the override stays off after the restart')
     assert.equal(await sui(`Boolean(document.querySelector('${own}'))`), false, 'its editor stays collapsed')
     await sui(`${overrideBox}.click()`)

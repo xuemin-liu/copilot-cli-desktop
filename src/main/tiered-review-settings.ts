@@ -1,5 +1,5 @@
 import { validateWorkspaceReviewerEntries, type ReviewerEntry } from './reviewer-settings.js'
-import { MAX_TEMP_REVIEWER_TABS } from './session-tab-limit.js'
+import { MAX_REVIEWER_ENTRIES, reviewerListError, validateActiveList, type ReviewerLimits } from './reviewer-capacity.js'
 import type { CliModelOption } from './cli-model-catalog.js'
 
 export const REVIEW_TIERS = ['existing', 'lite', 'balanced', 'max'] as const
@@ -60,10 +60,22 @@ export function validateTieredReview(value: unknown): TieredReviewSettings {
     tier: tier as ReviewTier,
     reviewers: validateWorkspaceReviewerEntries(reviewers),
     checker: checker == null ? null : validateWorkspaceReviewerEntries([checker])[0]!,
-    concurrency: setting('concurrency', MAX_TEMP_REVIEWER_TABS),
-    quorum: setting('quorum', MAX_TEMP_REVIEWER_TABS),
+    concurrency: setting('concurrency', MAX_REVIEWER_ENTRIES),
+    quorum: setting('quorum', MAX_REVIEWER_ENTRIES),
     timeoutMinutes: setting('timeoutMinutes', 60),
   }
+}
+
+/** Check the number of simultaneous seats. A tier can run a longer list in waves. */
+export function validateTierCapacity(settings: TieredReviewSettings, limits: ReviewerLimits, label: string): void {
+  if (settings.tier === 'existing') return
+  const error = reviewerListError(settings.reviewers.length, limits, label)
+  if (error) throw new Error(error)
+  const defaults = tierDefaults(settings.tier)
+  if (settings.tier === 'lite' && (settings.quorum ?? defaults.quorum) > limits.reviewerListLimit) {
+    throw new Error(`${label} requires more votes than Reviewers per list (${limits.reviewerListLimit}).`)
+  }
+  validateActiveList(Math.min(settings.concurrency ?? defaults.seats, settings.reviewers.length), limits, label)
 }
 
 export function normalizeTieredReview(value: unknown): TieredReviewSettings | undefined {

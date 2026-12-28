@@ -22,7 +22,8 @@ import {
   app,
   dialog,
 } from 'electron'
-import { activeWorkspaceProfile } from './desktop-config.js'
+import { activeWorkspaceProfile, sameReviewerEntries } from './desktop-config.js'
+import { reviewerListError, validateActiveList } from './reviewer-capacity.js'
 import {
   assertWorkspaceChanges,
   changedWorkspaceFields,
@@ -357,6 +358,16 @@ export async function updateWorkspaceProfile(
     const { settings, checks } = draft()
     checks.validate(catalogs)
     const next = nextReviewers()
+    if (next && next !== 'clear' && !profile.general) {
+      const changed = !sameReviewerEntries(next.own ?? [], workspaceOwnReviewers(profile) ?? [])
+      const label = `Workspace "${normalizedName}"`
+      if (next.override && (changed || !profile.reviewerOverride)) {
+        validateActiveList(next.own?.length ?? 0, desktopConfig, label)
+      } else if (changed) {
+        const error = reviewerListError(next.own?.length ?? 0, desktopConfig, label)
+        if (error) throw new Error(error)
+      }
+    }
     before = {
       profile: { ...profile },
       reviewers: { reviewerOverride: profile.reviewerOverride, reviewerEntries: profile.reviewerEntries, inactiveReviewerEntries: profile.inactiveReviewerEntries },

@@ -76,7 +76,6 @@ import { sessionCliLabel } from './session-cli.js'
 import type { TempReviewerGroup } from './pr-temp-reviewers.js'
 import { MeetingReviewerError } from './meeting-reviewers.js'
 import {
-  MAX_MEETING_PARTICIPANTS,
   type MeetingDelivery,
   type MeetingView,
 } from './meeting.js'
@@ -90,7 +89,7 @@ import { promptFirstLine } from './meeting-turns.js'
 import { cleanRole } from './meeting-messages.js'
 import type { GuestSeat } from './meeting-guests.js'
 import type { DesktopSessionTab } from './types.js'
-import { MAX_TEMP_REVIEWER_TABS } from './session-tab-machine.js'
+import { meetingPlaceError } from './reviewer-capacity.js'
 import type { WorkspaceProfile } from './types.js'
 import {
   canCopyWslSkills,
@@ -168,8 +167,8 @@ import {
   waitGroupTempReviewers,
 } from './main-pr-reviewers.js'
 import {
-  hiddenReviewerSlotsInUse,
-  meetingReviewerPlacesUsed,
+  reviewerCapacityError,
+  meetingPlaceProblem,
   startMeetingReviewers,
 } from './main-meeting-reviewers.js'
 
@@ -227,10 +226,7 @@ export async function meetingRoster(profile: WorkspaceProfile, linux = false): P
 }
 
 export function meetingCapacityError(count: number, used: number): string | null {
-  const slots = hiddenReviewerSlotsInUse()
-  if (slots + count > MAX_TEMP_REVIEWER_TABS) return `${slots} of ${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are in use, and ${count} more are needed.`
-  if (used + count > MAX_MEETING_PARTICIPANTS) return `A meeting takes at most ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`
-  return null
+  return reviewerCapacityError(count, count) ?? meetingPlaceError(used, desktopConfig.meetingParticipantLimit, count)
 }
 
 export function reviewSettings(profile: WorkspaceProfile): string {
@@ -722,6 +718,8 @@ function invitationHost(event: IpcMainInvokeEvent, meeting: MeetingView, phase: 
 
 export async function inviteWslSession(event: IpcMainInvokeEvent, meetingId: string, tabId: unknown, role: unknown, target: unknown): Promise<void> {
   const meeting = meetingViews().find(m => m.id === meetingId)
+  const capacity = meetingPlaceProblem(meetingId, meeting)
+  if (capacity) throw new Error(capacity)
   if (!meeting?.canInviteWsl || !invitationHost(event, meeting)) throw new Error('Only the host can invite a session to an open meeting with room.')
   const tab = tabsState.tabs.find(t => t.id === tabId)
   const candidate = tab && wslInviteTarget(tab)
@@ -735,7 +733,6 @@ export async function inviteWslSession(event: IpcMainInvokeEvent, meetingId: str
     const current = liveTab()
     return !!current && wslInvitationContext(current, invitation)?.target === target
       && invitations.get(tab.id) === invitation && meetingHub.isOpen(meetingId) && !localReviewMeeting(meetingId)
-      && meetingReviewerPlacesUsed(meetingId) <= MAX_MEETING_PARTICIPANTS
   }, scheduleActivityBroadcast)
   // Reserve both the launch and a reviewer place before yielding for the person's decision.
   invitations.set(tab.id, invitation)

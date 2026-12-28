@@ -36,7 +36,7 @@ the existing reviewer settings. The reviewers join, answer each round, and are c
 2. **State.** A separate meeting reviewer group registry. The launcher, the hidden-tab lifecycle and the capacity
    accounting are shared with pull request reviewers. Multiple hidden reviewer groups may run concurrently in the same
    workspace across different host sessions, meetings, or pull requests, bounded by the shared global hidden-reviewer
-   slot cap (`MAX_TEMP_REVIEWER_TABS = 8`), per-session/per-meeting/per-PR uniqueness, and per-repository Git
+   slot cap (12 by default, configured under Settings → Reviewers), per-session/per-meeting/per-PR uniqueness, and per-repository Git
    worktree/fetch serialization.
 3. **Consent.** Explicit, default-decline, once per meeting. It names the configured CLIs, the provider exposure of
    the post, the checkout and the attachments, whether later attachments are covered, and what full access grants,
