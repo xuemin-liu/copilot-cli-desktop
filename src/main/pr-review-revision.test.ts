@@ -71,6 +71,17 @@ test('a single refresh can resolve disagreement, persistent origin drift fails c
   await assert.rejects(read({ ...pr, base: { ...pr.base, ref: 'release' } }), /changed/)
 })
 
+test('an open PR with a missing or renamed repository explains the failed identity check before reading branches', async () => {
+  const reads: string[] = []
+  const check = (pull: Record<string, unknown>) => readLiveRevision(endpoint, pull, async path => { reads.push(path) })
+  await assert.rejects(check({ ...pr, head: { ...pr.head, repo: null } }), /source repository.*access/)
+  await assert.rejects(check({ ...pr, base: { ...pr.base, repo: null } }), /target repository.*access/)
+  const renamed = { ...repo, full_name: 'owner/renamed' }
+  await assert.rejects(check({ ...pr, head: { ...pr.head, repo: renamed }, base: { ...pr.base, repo: renamed } }),
+    /target repository.*origin/)
+  assert.deepEqual(reads, [])
+})
+
 test('a closed or merged PR directs the author to stop even at the round limit', async () => {
   for (const merged of [false, true]) {
     const evidence = await read()

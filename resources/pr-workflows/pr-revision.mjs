@@ -24,15 +24,23 @@ export async function readLiveRevision({ forge, repoPath, prNumber }, pull, get)
     pr.number, pr.state, Boolean(pr.merged || pr.merged_at), pr.head?.repo?.id, pr.base?.repo?.id,
     pr.head?.repo?.full_name, pr.base?.repo?.full_name, pr.head?.ref, pr.base?.ref, pr.head?.sha, pr.user?.id,
   ]
-  const headRef = branchName(gitlab ? pull.source_branch : pull.head?.ref)
-  const baseRef = branchName(gitlab ? pull.target_branch : pull.base?.ref)
-  const source = gitlab ? pull.source_project_id : pull.head?.repo?.id
-  const target = gitlab ? pull.target_project_id : pull.base?.repo?.id
-  if ((gitlab ? pull.iid : pull.number) !== prNumber || (gitlab ? pull.state !== 'opened' : pull.state !== 'open' || pull.merged || pull.merged_at)
-    || !Number.isSafeInteger(target) || target < 1 || !Number.isSafeInteger(source) || source < 1
-    || (!gitlab && pull.base.repo.full_name?.toLowerCase() !== repoPath.toLowerCase())) {
+  if ((gitlab ? pull.iid : pull.number) !== prNumber
+    || (gitlab ? pull.state !== 'opened' : pull.state !== 'open' || pull.merged || pull.merged_at)) {
     throw new Error('PR closed or changed. Verify the repository and pull request.')
   }
+  const source = gitlab ? pull.source_project_id : pull.head?.repo?.id
+  const target = gitlab ? pull.target_project_id : pull.base?.repo?.id
+  if (!Number.isSafeInteger(source) || source < 1) {
+    throw new Error('Cannot verify the PR source repository. Check that it still exists and you have access.')
+  }
+  if (!Number.isSafeInteger(target) || target < 1) {
+    throw new Error('Cannot verify the PR target repository. Check the PR URL and your access.')
+  }
+  if (!gitlab && (typeof pull.base.repo.full_name !== 'string' || pull.base.repo.full_name.toLowerCase() !== repoPath.toLowerCase())) {
+    throw new Error('The PR target repository does not match the requested repository. Check the current PR URL and origin after a rename or transfer.')
+  }
+  const headRef = branchName(gitlab ? pull.source_branch : pull.head?.ref)
+  const baseRef = branchName(gitlab ? pull.target_branch : pull.base?.ref)
   const branch = async (ref, projectId) => {
     const root = gitlab ? '/api/v4/projects/' + projectId + '/repository' : repo
     const result = await get(root + '/branches/' + encodeURIComponent(ref))
