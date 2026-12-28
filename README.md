@@ -1201,8 +1201,10 @@ corepack pnpm start
 ```
 
 Before pushing, run `corepack pnpm typecheck`. It checks the one-name-per-line import
-convention in `src/main/main.ts` and `main-*.ts` before TypeScript runs. For a quick
-check while editing, `corepack pnpm check:imports` runs that same test without a build.
+convention in `src/main/main.ts`, `main-*.ts` and the main lifecycle test files
+(`main-lifecycle*.suite.ts`), and that `main-lifecycle.suite.ts` lists every area file,
+before TypeScript runs. For a quick check while editing, `corepack pnpm check:imports`
+runs those same tests without a build.
 
 `pnpm smoke` and `pnpm cli:smoke` are best-effort: without a real `copilot`
 binary on PATH they log that and exit successfully.

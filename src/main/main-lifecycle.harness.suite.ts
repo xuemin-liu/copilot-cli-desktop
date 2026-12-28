@@ -782,70 +782,182 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
     const testSource = source.replace('void withShutdownDeadline(stopAllSessions()', 'quitCleanupForTest = withShutdownDeadline(quitWorkForTest = stopAllSessions()')
     const harnessSource = testSource + `
         let quitCleanupForTest, quitWorkForTest, deferredTaskEnter;
-        import { spawns, setNextSpawn } from './node-pty-backend.js';
+        import {
+          setNextSpawn,
+          spawns,
+        } from './node-pty-backend.js';
         import { readAutomationEvents } from './workflow-automation-source.js';
         import { scanRepoConfig } from './git-trust.js';
-        import { maintenanceCalls, holdCopilotCommand } from './copilot-maintenance.js';
+        import {
+          holdCopilotCommand,
+          maintenanceCalls,
+        } from './copilot-maintenance.js';
         import { holdCodexUpdate } from './codex-npm-update.js';
-        import { sessionFolders, installedForSwitch, allowTerminalMcp } from './agent-cli.js';
+        import {
+          allowTerminalMcp,
+          installedForSwitch,
+          sessionFolders,
+        } from './agent-cli.js';
         import { codexSideChatFixture } from './codex-side-chat.js';
-        import { lastBounds, blockBrowserDispose, browserConfigs, refuseNextBrowserClose } from './browser-debug.js';
+        import {
+          blockBrowserDispose,
+          browserConfigs,
+          lastBounds,
+          refuseNextBrowserClose,
+        } from './browser-debug.js';
         import { blockWorktreeLookups } from './git-discovery.js';
         import { holdMeetingWrite } from './meeting-session.js';
         import { holdDesktopConfigWrite } from './desktop-config.js';
         import { setTestGithubApi } from './workflow-github.js';
         import { removeWsl } from './wsl-process.js';
-        import { WslClient as TestRelay, WslReviewerCleanupError as TestCleanupError } from './wsl-client.js';
+        import {
+          WslClient as TestRelay,
+          WslReviewerCleanupError as TestCleanupError,
+        } from './wsl-client.js';
         import { gitHelper } from './background-exec-git.js';
         import { reviewSkill } from './pr-workflow-skills.js';
         import { setTestProjectOrigin } from './pr-review-launch.js';
         import { setCloseSummaryGenerator } from './session-close-summary.js';
-        import { closeSummaryOwners, closeSummaryOwnerReasons, setCloseSummaryOwnershipHook } from './session-close-summary-owner.js';
+        import {
+          closeSummaryOwnerReasons,
+          closeSummaryOwners,
+          setCloseSummaryOwnershipHook,
+        } from './session-close-summary-owner.js';
         import { agyFork } from './antigravity-fork.js';
         import { nativeSwitch } from './switch-destination.js';
         import { browserStorageClears } from 'electron';
         import { SessionBindingReader as BindingReaderForTest } from './session-binding.js';
         // Names this code uses that main.ts no longer holds as values: parts of main.ts now in main-*.ts, and imports
         // only those parts still use. If main.ts imports one of them again, drop it here: the bundle fails on a duplicate.
-        import { wslHostFor, wslToolsFor, wslMeetingFor, wslMeetings, linuxPulls as testLinuxPulls } from './main-wsl-meetings.js';
-        import { launchTempReviewerSeat as launchTestReviewer, waitGroupTempReviewers, resolveMcpWorkspaceAndTab, advanceGroupTempReviewers, finishGroupTempReviewers as finishTestReviewers, settleTempSeatLaunch, startTempReviewersFlow, startTempSeatRoundTimer, reconcileTempReviewerSeatEvidence, withTempSeatArea, writeTempReviewerBrief } from './main-pr-reviewers.js';
+        import {
+          linuxPulls as testLinuxPulls,
+          wslHostFor,
+          wslMeetingFor,
+          wslMeetings,
+          wslToolsFor,
+        } from './main-wsl-meetings.js';
+        import {
+          advanceGroupTempReviewers,
+          finishGroupTempReviewers as finishTestReviewers,
+          launchTempReviewerSeat as launchTestReviewer,
+          reconcileTempReviewerSeatEvidence,
+          resolveMcpWorkspaceAndTab,
+          settleTempSeatLaunch,
+          startTempReviewersFlow,
+          startTempSeatRoundTimer,
+          waitGroupTempReviewers,
+          withTempSeatArea,
+          writeTempReviewerBrief,
+        } from './main-pr-reviewers.js';
         import { completeMeetingTurn } from './main-meeting-commands.js';
         import { WslMeeting } from './wsl-meeting.js';
         import { submitSeatReceipt } from './pr-temp-reviewers.js';
-        import { hiddenReviewerSlotsInUse, reviewerPty } from './main-reviewer-capacity.js';
+        import {
+          hiddenReviewerSlotsInUse,
+          reviewerPty,
+        } from './main-reviewer-capacity.js';
         import { OTHER_CLIS } from './session-cli.js';
-        import { Notification, shell, BrowserWindow, clipboard, screen } from 'electron';
+        import {
+          BrowserWindow,
+          clipboard,
+          Notification,
+          screen,
+          shell,
+        } from 'electron';
         import { linuxChatRequest } from './main-review-launch.js';
         import { scheduledProfile } from './project-schedule-policy.js';
         import { deliveryProfile } from './automation-delivery.js';
-        import { holdLinuxTurn, endAutomatic, followupReady, followupPermission } from './main-followups.js';
+        import {
+          endAutomatic,
+          followupPermission,
+          followupReady,
+          holdLinuxTurn,
+        } from './main-followups.js';
         import { attachmentDraft } from './wsl-attachments.js';
-        import { desktopSendChecks, desktopSendConfirmExpired, desktopSendQuiet, reserveWslReceipt, wslPromptRecovery, keepGoingLoops } from './main-desktop-sends.js';
+        import {
+          desktopSendChecks,
+          desktopSendConfirmExpired,
+          desktopSendQuiet,
+          keepGoingLoops,
+          reserveWslReceipt,
+          wslPromptRecovery,
+        } from './main-desktop-sends.js';
         import { DEFAULT_PR_MARKER } from './pr-loop-rules.js';
-        import { knownUnboundReviewerReservations, reviewLaunches, currentRunReviewLaunchIds, reviewerTasks, unverifiedProvenanceLaunchIds } from './main-reviewer-tasks.js';
+        import {
+          currentRunReviewLaunchIds,
+          knownUnboundReviewerReservations,
+          reviewerTasks,
+          reviewLaunches,
+          unverifiedProvenanceLaunchIds,
+        } from './main-reviewer-tasks.js';
         import { revealOnStartup } from './main-settings-windows.js';
         import { reconcileDesktopSends } from './main-send-timer.js';
         import { refreshMenus } from './main-window-tray.js';
         import { emptyCliQuotasState } from './cli-quota-types.js';
-        import { releaseLinuxTyping, sendLinuxFollowup, sweeping } from './main-workflow-stores.js';
-        import { tabTransitionQueue, sessionOutputSequences, queueTabTransition, sessionCwdGenerations } from './main-state.js';
+        import {
+          releaseLinuxTyping,
+          sendLinuxFollowup,
+          sweeping,
+        } from './main-workflow-stores.js';
+        import {
+          queueTabTransition,
+          sessionCwdGenerations,
+          sessionOutputSequences,
+          tabTransitionQueue,
+        } from './main-state.js';
         import { worktreeCloses } from './main-session-close.js';
-        import { registerNewProfileTab, createSessionTab, wslTabWorktrees, settleEndedTempSeat } from './main-session-start.js';
+        import {
+          createSessionTab,
+          registerNewProfileTab,
+          settleEndedTempSeat,
+          wslTabWorktrees,
+        } from './main-session-start.js';
         import { WorkflowAutomations } from './workflow-automations.js';
         import { checkoutFailure } from './checkout-failure.js';
-        import { automaticSlots, taskContext, interruptAutomaticProject, automaticProjectReady, reviewRuns, pendingAutomaticLaunches, automationScope, launchAutomationTask } from './main-automation.js';
-        import { sessionLastOutputAt, meetingParty, pumpMeetingOutbox } from './main-meeting-delivery.js';
+        import {
+          automaticProjectReady,
+          automaticSlots,
+          automationScope,
+          interruptAutomaticProject,
+          launchAutomationTask,
+          pendingAutomaticLaunches,
+          reviewRuns,
+          taskContext,
+        } from './main-automation.js';
+        import {
+          meetingParty,
+          pumpMeetingOutbox,
+          sessionLastOutputAt,
+        } from './main-meeting-delivery.js';
         import { WorkflowFollowups } from './workflow-followups.js';
-        import { wslGitQuestionRelays, wslPromptRelays } from './wsl-desktop-send.js';
-        import { promptDrafts, heldInput, otherCliInput, wslReviewIntents } from './main-session-names.js';
-        import { trustReviewerFolderOnce, settleMeetingReviewerGate } from './main-meeting-reviewers.js';
+        import {
+          wslGitQuestionRelays,
+          wslPromptRelays,
+        } from './wsl-desktop-send.js';
+        import {
+          heldInput,
+          otherCliInput,
+          promptDrafts,
+          wslReviewIntents,
+        } from './main-session-names.js';
+        import {
+          settleMeetingReviewerGate,
+          trustReviewerFolderOnce,
+        } from './main-meeting-reviewers.js';
         import { PtySession } from './pty-session.js';
-        import { createTab, createBackgroundTab } from './session-tab-machine.js';
+        import {
+          createBackgroundTab,
+          createTab,
+        } from './session-tab-machine.js';
         import { wireSessionEvents } from './main-session-events.js';
         import { projectTarget } from './main-schedules.js';
         import { addDormantSessionTab } from './main-dormant-tabs.js';
         import { writePromptPaste } from './main-tool-windows.js';
-        import { planReviewerArea, makeReviewerArea, prepareMeetingReviewWorktree } from './pr-review-launch.js';
+        import {
+          makeReviewerArea,
+          planReviewerArea,
+          prepareMeetingReviewWorktree,
+        } from './pr-review-launch.js';
         import { setTabSessionId } from './main-close-summary.js';
         import { applySessionCwd } from './main-fan-out.js';
         import { PromptDraft } from './session-name-sync.js';
