@@ -172,7 +172,7 @@ test('a post-commit background job can write to inherited pipes after the commit
   assert.equal(fixture.plain(repo, 'log', '-1', '--format=%s').trim(), 'background')
 })
 
-function controlledGit(args: string[], kill = async (): Promise<void> => {}) {
+function controlledGit(args: string[], kill = async (): Promise<void> => {}, stream = false) {
   const child = Object.assign(new EventEmitter(), { pid: 123, stdout: new PassThrough(), stderr: new PassThrough() })
   const signal = new AbortController()
   const events: string[] = []
@@ -183,9 +183,28 @@ function controlledGit(args: string[], kill = async (): Promise<void> => {}) {
     trackProcess: () => ({ release: () => events.push('release') }),
   })
   const result = runner.run({ cwd: resolve('.'), kind: 'write', args, timeoutMs: 1000, signal: signal.signal,
-    maxStdoutBytes: 16, onOutput: (_stream, text) => events.push(text) })
+    maxStdoutBytes: 16, captureStdout: !stream, onOutput: (_stream, text) => events.push(text) })
   return { child, signal, events, result }
 }
+
+test('a limited Git stream stops before sending overflow, late chunks or a partial UTF-8 tail', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const reason of ['overflow', 'cancel', 'timeout']) {
+    const { child, signal, events, result } = controlledGit(['diff'], undefined, true)
+    child.stdout.write('a'.repeat(15))
+    child.stdout.write(Buffer.from([0xc3]))
+    if (reason === 'cancel') signal.abort()
+    if (reason === 'timeout') t.mock.timers.tick(1001)
+    child.stdout.write(Buffer.from([0xa9]))
+    child.stdout.write('late')
+    child.emit('close', 0)
+    const done = await result
+    assert.equal(done.stdoutTruncated, reason === 'overflow')
+    assert.equal(done.stdout.length, 0)
+    assert.equal(gitSucceeded(done), false)
+    assert.deepEqual(events, ['a'.repeat(15), 'kill', 'release'])
+  }
+})
 
 test('a finished commit drains its summary but ignores late cancellation, overflow and output after settlement', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })

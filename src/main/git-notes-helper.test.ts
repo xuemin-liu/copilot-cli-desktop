@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { promisify } from 'node:util'
 import vm from 'node:vm'
-import { composeAddDiffNotesPrompt, composeNoteQuestionPrompt, PROMPT_BUDGET } from './git-prompt.js'
+import { composeAddDiffNotesPrompt, composeLineQuestionPrompt, composeNoteQuestionPrompt, PROMPT_BUDGET } from './git-prompt.js'
 import { GIT_NOTES_HELPER_PS, GIT_NOTES_HELPER_SH, gitNotesInstructions, handleGitNotesHttpRequest, readBoundedStdin, WSL_GIT_NOTES_GUIDE, type BoundedStdinStream } from './git-notes-helper.js'
 import { sessionBrowserAllowed, wslSessionToolsAllowed } from './session-tools-policy.js'
 import { sessionTaskDecision, type SessionTaskState } from './session-task.js'
@@ -93,6 +93,25 @@ test('composeNoteQuestionPrompt stays under PROMPT_BUDGET, preserves tail IDs/co
   assert.ok(wslPrompt.length <= PROMPT_BUDGET)
   assert.match(wslPrompt, /sh "\$COPILOT_DESKTOP_GIT_NOTES_HELPER" current/)
   assert.match(wslPrompt, /Do NOT edit or add comments to any source code files/)
+})
+
+test('a follow-up explains failed verification without including an excerpt or claiming the path is sensitive', () => {
+  const prompt = composeNoteQuestionPrompt({
+    repoName: 'demo', folder: '/repo', path: 'src/app.ts', staged: true, noteId: 'n-deadbeef', questionId: 'q-cafebabe',
+    side: 'new', startLine: 10, endLine: 10, noteBody: 'Earlier note', excerpt: 'unverified text',
+    sensitive: false, withheldReason: 'snapshot-mismatch', history: [], question: 'What changed?',
+  })
+  assert.match(prompt, /excerpt withheld.*did not match/)
+  assert.doesNotMatch(prompt, /sensitive|unverified text|Refresh the diff|Rescan repositories/)
+})
+
+test('a line question explains truncation without asking the CLI to stage changes', () => {
+  const prompt = composeLineQuestionPrompt({
+    folder: '/repo', path: 'src/app.ts', staged: true, side: 'new', line: 10,
+    excerpt: 'unverified text', withheldReason: 'diff-truncated', question: 'What changed?',
+  })
+  assert.match(prompt, /excerpt withheld.*too large to verify/)
+  assert.doesNotMatch(prompt, /unverified text|Try staging|Rescan repositories/)
 })
 
 test('the request to add notes never asks the CLI to compare with a shortened path as if it were whole', () => {
@@ -231,6 +250,7 @@ test('composeAddDiffNotesPrompt works without a Node process global (sandboxed r
   assert.match(out.fallback, /sh "\$COPILOT_DESKTOP_GIT_NOTES_HELPER" current/)
   for (const prompt of [out.win, out.wsl, out.fallback]) {
     assert.ok(prompt.length <= 11_000)
+    assert.match(prompt, /withheldReason.*Never guess line numbers/)
     assert.match(prompt, /one focused note for each distinct changed hunk or logical code block/i)
     assert.match(prompt, /up to 50 notes per `add` call/i)
     assert.match(prompt, /Do NOT collapse multiple changes into a single file-wide summary note/i)
@@ -241,6 +261,9 @@ test('composeAddDiffNotesPrompt works without a Node process global (sandboxed r
   }
   assert.match(GIT_NOTES_HELPER_SH, /gsub\(\/\\\\\/, "&&"\)/)
   const hostGuide = gitNotesInstructions('linux')
+  for (const guide of [hostGuide, gitNotesInstructions('win32'), WSL_GIT_NOTES_GUIDE]) {
+    assert.match(guide, /withheldReason.*Never guess line numbers/)
+  }
   assert.match(hostGuide, /"action":"add"/)
   assert.match(hostGuide, /up to 50 notes/i)
   assert.match(hostGuide, /"startLine":12.*"startLine":42/)

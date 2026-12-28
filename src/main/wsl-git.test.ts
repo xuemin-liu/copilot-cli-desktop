@@ -13,7 +13,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { GitTrustStore } from './git-trust.js'
 import { CheckoutFailure } from './checkout-failure.js'
 import { callCheckout } from './wsl-checkout.js'
-import type { GitOperationResult, GitProjectView, GitRepoStatusView, GitWorktreeView } from './git-types.js'
+import type { GitNotesDiff, GitOperationResult, GitProjectView, GitRepoStatusView, GitWorktreeView } from './git-types.js'
+import { checkStagedNotes, stageNotesFixture } from './fixtures/git-notes.js'
 import type { DesktopSessionTab, WorkspaceProfile } from './types.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
 import { worktreeHolders } from './wsl-worktree-access.js'
@@ -51,6 +52,31 @@ async function linuxGit(t: TestContext) {
   const profile = '0123456789abcdef'
   return { home, root, git, LinuxClient, profile, env }
 }
+
+test('WSL Git notes verify staged edits beyond the whole-file preview in the Linux worker', {
+  skip: process.platform !== 'linux', timeout: 90_000,
+}, async t => {
+  const { home, root, git, LinuxClient, profile } = await linuxGit(t)
+  git(home, 'init', '-b', 'main', root)
+  stageNotesFixture(root, git)
+  const client = new LinuxClient(profile, { name: 'Linux', guid: '11111111-2222-3333-4444-555555555555', root }, {
+    notify: () => {}, trust: new GitTrustStore(join(home, 'trust.json')),
+    gitHost: { idle: () => true, confirm: async () => false },
+  })
+  t.after(() => client.close())
+  const opened = await client.git(7, 'open', [profile]) as GitProjectView
+  const repo = opened.repos.find(item => item.folder === root)
+  assert.ok(repo && repo.state === 'ready')
+  await assert.rejects(client.git(7, 'notes-diff', [profile, repo.id, '../not-an-entry', true, false]), /Invalid file/)
+  await checkStagedNotes(home, profile, repo.id, root, {
+    readRepoStatus: (id, sender, repoId) => client.git(sender, 'status', [id, repoId]) as Promise<GitRepoStatusView>,
+    readRepoDiff: async (id, sender, ...args) => {
+      const result = await client.git(sender, 'notes-diff', [id, ...args]) as GitNotesDiff
+      assert.ok(JSON.stringify(result).length < 4000, 'only the selected hunks and their redactions cross WSL')
+      return result
+    },
+  })
+})
 
 test('the WSL host journals independent grouped creations and cleans only authorized, idle checkouts through the worker', {
   skip: process.platform !== 'linux', timeout: 90_000,
