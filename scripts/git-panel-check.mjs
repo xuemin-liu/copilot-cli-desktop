@@ -1765,7 +1765,7 @@ ${point.missing}`)
       assert.match(message, /### b\.txt/)
       await clickByText('.git-entry', 'b.txt')
       await until('document.querySelector(".git-diff-lines")?.innerText.includes("buzz")', 'staged diff')
-      const retryNotice = 'document.querySelector(".git-diff-area")?.innerText.includes("Refresh the diff")'
+      const retryNotice = 'document.querySelector(".git-diff-area")?.innerText.includes("Rescan repositories")'
       await until(retryNotice, 'transient AI notes failure')
       await click('button[aria-label="Rescan repositories"]')
       await until('document.querySelector(".git-diff-lines")?.innerText.includes("buzz") && !' + retryNotice, 'rescan retries notes on an unchanged diff')

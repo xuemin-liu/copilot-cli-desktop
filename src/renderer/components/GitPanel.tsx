@@ -41,10 +41,13 @@ import type { GitCursorContextRequest } from '../git-cursor-context.js'
 import { GitRequestContext } from '../git-request.js'
 
 export function GitNotesNotice({ reason, wholeFile }: { reason: GitNotesWithheldReason; wholeFile: boolean }): JSX.Element {
+  // Keep actions for the person out of the explanations shared with CLI prompts.
   return <p className="git-message" role="status">
     {wholeFile && reason === 'whole-file-truncated'
       ? 'The whole-file view is truncated. Turn off Whole file to request AI notes on just the changes.'
       : 'AI notes withheld the code. ' + gitNotesWithheldMessage(reason)}
+    {(reason === 'snapshot-mismatch' || reason === 'unavailable') && ' Use Rescan repositories (↻) to try again.'}
+    {reason === 'diff-truncated' && ' Try staging a smaller change.'}
   </p>
 }
 

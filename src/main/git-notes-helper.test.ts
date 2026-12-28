@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { promisify } from 'node:util'
 import vm from 'node:vm'
-import { composeAddDiffNotesPrompt, composeNoteQuestionPrompt, PROMPT_BUDGET } from './git-prompt.js'
+import { composeAddDiffNotesPrompt, composeLineQuestionPrompt, composeNoteQuestionPrompt, PROMPT_BUDGET } from './git-prompt.js'
 import { GIT_NOTES_HELPER_PS, GIT_NOTES_HELPER_SH, gitNotesInstructions, handleGitNotesHttpRequest, readBoundedStdin, WSL_GIT_NOTES_GUIDE, type BoundedStdinStream } from './git-notes-helper.js'
 import { sessionBrowserAllowed, wslSessionToolsAllowed } from './session-tools-policy.js'
 import { sessionTaskDecision, type SessionTaskState } from './session-task.js'
@@ -102,7 +102,16 @@ test('a follow-up explains failed verification without including an excerpt or c
     sensitive: false, withheldReason: 'snapshot-mismatch', history: [], question: 'What changed?',
   })
   assert.match(prompt, /excerpt withheld.*did not match/)
-  assert.doesNotMatch(prompt, /sensitive|unverified text/)
+  assert.doesNotMatch(prompt, /sensitive|unverified text|Refresh the diff|Rescan repositories/)
+})
+
+test('a line question explains truncation without asking the CLI to stage changes', () => {
+  const prompt = composeLineQuestionPrompt({
+    folder: '/repo', path: 'src/app.ts', staged: true, side: 'new', line: 10,
+    excerpt: 'unverified text', withheldReason: 'diff-truncated', question: 'What changed?',
+  })
+  assert.match(prompt, /excerpt withheld.*too large to verify/)
+  assert.doesNotMatch(prompt, /unverified text|Try staging|Rescan repositories/)
 })
 
 test('the request to add notes never asks the CLI to compare with a shortened path as if it were whole', () => {
