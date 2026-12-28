@@ -71,6 +71,22 @@ test('a single refresh can resolve disagreement, persistent origin drift fails c
   await assert.rejects(read({ ...pr, base: { ...pr.base, ref: 'release' } }), /changed/)
 })
 
+test('a closed or merged PR directs the author to stop even at the round limit', async () => {
+  for (const merged of [false, true]) {
+    const evidence = await read()
+    evidence.snapshot.open = false
+    evidence.snapshot.merged = merged
+    assert.throws(() => reviewRefs(target, evidence), error => {
+      assert.ok(error instanceof ReviewMoved)
+      for (const atLimit of [false, true]) {
+        assert.match(error.notice(atLimit), /pr_reviewers_finish.*stopped/)
+        assert.doesNotMatch(error.notice(atLimit), /advance|handoff/)
+      }
+      return true
+    })
+  }
+})
+
 test('retargeting even to the same commit invalidates the pin, including during a refresh', async () => {
   const changed = await read()
   changed.snapshot.pull!.baseRef = 'different'

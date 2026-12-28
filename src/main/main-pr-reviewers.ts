@@ -296,7 +296,7 @@ export function explicitHttpOriginFromGitOrigin(rawOrigin: string): string | nul
   }
 }
 
-type ReviewSubject = Pick<TempReviewerGroup, 'hostTabId' | 'origin' | 'prNumber' | 'prUrl' | 'repository' | 'projectPath' | 'deliveryTarget' | 'refs'>
+type ReviewSubject = Pick<TempReviewerGroup, 'hostTabId' | 'origin' | 'prNumber' | 'prUrl' | 'repository' | 'projectPath' | 'deliveryTarget' | 'refs'> & { base?: string }
 
 async function currentOriginTips(subject: ReviewSubject, runner: GitRunner, refs: ReviewRefs) {
   const { projectPath: cwd, origin } = subject
@@ -327,6 +327,9 @@ async function prepareReviewRevision(
     if (refs && initial.supported) {
       pin = { ...subject, refs }
       baseInput = initial.snapshot.base
+    } else if (!initial.supported) {
+      // A manual host has no branch API. Only the first round may infer a default.
+      baseInput = subject.base
     }
   }
   const revisions = await resolveGitRevisionsForReview(runner, subject.projectPath, headInput, baseInput)
@@ -346,10 +349,9 @@ async function prepareReviewRevision(
   return { revisions, configInspection, refs }
 }
 
-function obsoleteMessage(group: TempReviewerGroup, reason: string): string {
-  return reason + (prReviewRoundLimitReached(group)
-    ? ' After all seats settle, record the round-limit handoff on the live revision.'
-    : ' After all seats settle, check the PR branches and advance the whole group on the live revision.')
+function obsoleteMessage(group: TempReviewerGroup, reason: string | ReviewMoved): string {
+  const change = typeof reason === 'string' ? new ReviewMoved(reason) : reason
+  return change.notice(prReviewRoundLimitReached(group))
 }
 
 /** Never replace a seat or its checkout on the strength of an old round pin. */
@@ -370,7 +372,7 @@ export async function requireCurrentReview(group: TempReviewerGroup): Promise<vo
     if (!current() || group.obsolete) throw new Error(group.obsolete ?? 'The review round changed.')
   } catch (error) {
     if (error instanceof ReviewMoved && current()) {
-      group.obsolete ??= obsoleteMessage(group, error.message)
+      group.obsolete ??= obsoleteMessage(group, error)
       tempReviewers.wakeAll()
       broadcastState()
       throw new ReviewMoved(group.obsolete)
@@ -412,7 +414,7 @@ export async function reconcileTempReviewerSeatEvidence(
         try {
           reviewRefs(group, loaded)
         } catch (error) {
-          if (error instanceof ReviewMoved) return { supported: true, verified: null, obsolete: obsoleteMessage(group, error.message) }
+          if (error instanceof ReviewMoved) return { supported: true, verified: null, obsolete: obsoleteMessage(group, error) }
           throw error
         }
         if (!loaded.supported) return { supported: false }
@@ -428,6 +430,8 @@ export async function reconcileTempReviewerSeatEvidence(
           claimedEvidenceKeys: group.claimedEvidenceKeys,
           receipt: seat.submittedReceipt,
         })
+        // The named branch (not the PR's cached base SHA) changed after admission.
+        // A later return to the original tip cannot restore this round's approvals.
         const moved = revisionChange(group, loaded.snapshot)
         return { supported: true, verified, ...(moved && { obsolete: obsoleteMessage(group, moved) }) }
       },
@@ -729,7 +733,7 @@ async function runLinuxPullSeat(group: TempReviewerGroup, seat: TempReviewerSeat
     linuxPosts.set(seat, { body, generation, round, followUps })
     tempReviewers.recordSeatOutcome(seat, kind, { claimedKeys: verified.claimedKeys })
   } catch (error) {
-    if (current() && error instanceof ReviewMoved) group.obsolete ??= obsoleteMessage(group, error.message)
+    if (current() && error instanceof ReviewMoved) group.obsolete ??= obsoleteMessage(group, error)
     if (current() && !group.obsolete && seat.lifecycle === 'running') {
       // The worker may have refused to publish because a tip changed during the turn.
       await requireCurrentReview(group).catch(() => {})
@@ -1637,9 +1641,9 @@ async function verifyTempReviewerRoundLimitRecord(group: TempReviewerGroup, opti
   if (group.stage === 'ended') return
   if (loaded.supported) {
     const { snapshot } = loaded
+    if (!snapshot.open || snapshot.merged) throw new Error('The PR is no longer open. Stop reviewers and report the PR status.')
     // A moved revision still needs a handoff, but the PR's agreed repository, refs and author must match.
     reviewRefs(group, loaded)
-    if (!snapshot.open || snapshot.merged) throw new Error('The PR is no longer open. Stop reviewers and report the PR status.')
     if ((options.blockingHead !== undefined && options.blockingHead !== snapshot.head)
       || !hasPrReviewLimitRecord(snapshot, recordId, prReviewRoundLimitHeading(group))) {
       throw new Error('The PR host did not confirm that note for this review and live PR revision. Check the note and retry.')
@@ -1673,9 +1677,10 @@ export async function finishGroupTempReviewers(group: TempReviewerGroup, outcome
         reviewRefs(group, loaded)
       } catch (error) {
         if (error instanceof ReviewMoved) {
-          group.obsolete ??= obsoleteMessage(group, error.message)
+          group.obsolete ??= obsoleteMessage(group, error)
           tempReviewers.wakeAll()
           broadcastState()
+          throw new ReviewMoved(group.obsolete)
         }
         throw error
       }

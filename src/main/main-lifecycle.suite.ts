@@ -358,7 +358,8 @@ interface Harness {
     makeTempSeatTablessFailed(groupId: string, seatId: string): void
     fillHiddenSlots(profileId: string, projectPath: string, count: number): string[]
     releaseHiddenSlots(groups: string[]): void
-    advanceTempRound(groupId: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
+    settleTempRound(groupId: string): Promise<void>
+    advanceTempRound(groupId: string, head: string, base?: string): Promise<{ ok: boolean; message: string }>
     writeCopilotBrief(groupId: string, nextRound: boolean): Promise<number>
     startUrlOnlyPrOnHost(hostTabId: string | null, profileId: string, projectPath: string, prUrl: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
   }
@@ -803,7 +804,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         // Names this code uses that main.ts no longer holds as values: parts of main.ts now in main-*.ts, and imports
         // only those parts still use. If main.ts imports one of them again, drop it here: the bundle fails on a duplicate.
         import { wslHostFor, wslToolsFor, wslMeetingFor, wslMeetings } from './main-wsl-meetings.js';
-        import { waitGroupTempReviewers, resolveMcpWorkspaceAndTab, advanceGroupTempReviewers, startTempReviewersFlow, startTempSeatRoundTimer, reconcileTempReviewerSeatEvidence, withTempSeatArea, writeTempReviewerBrief } from './main-pr-reviewers.js';
+        import { waitGroupTempReviewers, resolveMcpWorkspaceAndTab, advanceGroupTempReviewers, settleTempSeatLaunch, startTempReviewersFlow, startTempSeatRoundTimer, reconcileTempReviewerSeatEvidence, withTempSeatArea, writeTempReviewerBrief } from './main-pr-reviewers.js';
         import { completeMeetingTurn } from './main-meeting-commands.js';
         import { WslMeeting } from './wsl-meeting.js';
         import { submitSeatReceipt } from './pr-temp-reviewers.js';
@@ -2260,6 +2261,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             releaseHiddenSlots(groups) {
               for (const id of groups) meetingReviewers.end(id, 'closed');
               broadcastState();
+            },
+            async settleTempRound(groupId) {
+              const group = tempReviewers.group(groupId);
+              for (const seat of group.requiredSeats.values()) {
+                await settleTempSeatLaunch(seat);
+                tempReviewers.recordSeatOutcome(seat, 'findings');
+              }
+              group.stage = 'active';
             },
             advanceTempRound(groupId, head, base) {
               const group = tempReviewers.group(groupId);
@@ -19396,6 +19405,43 @@ for (const scenario of ['subfolder', 'switch', 'close']) {
     })
   })
 }
+
+test('a new round without a base keeps the non-default target on a manual review host', async () => fixture(async (h, directory) => {
+  const repo = join(directory, 'repo')
+  await mkdir(repo)
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: repo, encoding: 'utf8' }).trim()
+  git('init', '-q', '-b', 'feature')
+  git('remote', 'add', 'origin', 'https://bitbucket.org/owner/repo.git')
+  const commit = (label: string) => {
+    git('commit', '--allow-empty', '-qm', label)
+    return git('rev-parse', 'HEAD')
+  }
+  const main = commit('main')
+  const release = commit('release')
+  const head = commit('first review')
+  const nextHead = commit('updated feature')
+  git('update-ref', 'refs/remotes/origin/main', main)
+  git('update-ref', 'refs/remotes/origin/release', release)
+  git('update-ref', 'refs/remotes/origin/feature', nextHead)
+  const profile = createWorkspaceProfile(repo, 'default')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const helpers = h.concurrentReviewerHelpersForTest()
+  const started = await helpers.startUrlOnlyPrOnHost(null, profile.id, repo, 'https://bitbucket.org/owner/repo/pull-requests/42', head, release)
+  assert.ok(started.ok, started.message)
+  const { group } = JSON.parse(started.message)
+  try {
+    assert.equal(group.base, release)
+    await helpers.settleTempRound(group.id)
+    const advanced = await helpers.advanceTempRound(group.id, nextHead, undefined)
+    assert.ok(advanced.ok, advanced.message)
+    const next = JSON.parse(advanced.message).group
+    assert.equal(next.head, nextHead)
+    assert.equal(next.base, release)
+  } finally {
+    await h.request('desktop:temp-reviewer-action', group.id, 'stop')
+  }
+}))
 
 test('configured PR reviewers start without prompts and reject unsafe startup changes before launch', async () => fixture(async (h, directory) => {
   const repo = join(directory, 'repo')

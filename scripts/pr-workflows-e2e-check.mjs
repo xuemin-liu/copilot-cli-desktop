@@ -807,6 +807,8 @@ class AgyStub {
     const staleFinish = await callReviewerTool('pr_reviewers_finish', { outcome: 'approved' })
     assert.equal(staleFinish.isError, true, 'an approved round must be invalidated by a moving target')
     giteaBase = baseSha
+    const restoredFinish = await callReviewerTool('pr_reviewers_finish', { outcome: 'approved' })
+    assert.equal(restoredFinish.isError, true, 'returning to the original target must not revive obsolete approvals')
     await mkdir(join(repo, '.claude'), { recursive: true })
     await writeFile(join(repo, '.claude', 'settings.json'), '{}\n')
     git('add', '.claude/settings.json')

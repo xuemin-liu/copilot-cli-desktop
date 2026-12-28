@@ -8,7 +8,18 @@ export interface ReviewIdentity { prNumber: number | null; refs?: ReviewRefs; de
 export type ReviewEvidence = { supported: true; snapshot: ForgePullEvidenceSnapshot } | { supported: false }
 
 /** A positive observation of movement is different from an unavailable forge. */
-export class ReviewMoved extends Error {}
+export class ReviewMoved extends Error {
+  constructor(message: string, private readonly action: 'advance' | 'stop' = 'advance') {
+    super(message)
+  }
+
+  notice(atLimit: boolean): string {
+    if (this.action === 'stop') return this.message + ' Call pr_reviewers_finish with outcome "stopped".'
+    return this.message + (atLimit
+      ? ' After all seats settle, record the round-limit handoff on the live revision.'
+      : ' After all seats settle, check the PR branches and advance the whole group on the live revision.')
+  }
+}
 
 export function reviewRefs(target: ReviewIdentity, evidence: ReviewEvidence): ReviewRefs | undefined {
   if (!evidence.supported) {
@@ -17,7 +28,7 @@ export function reviewRefs(target: ReviewIdentity, evidence: ReviewEvidence): Re
   }
   const live = evidence.snapshot
   const pull = live.pull
-  if (!live.open || live.merged) throw new ReviewMoved('The PR is no longer open.')
+  if (!live.open || live.merged) throw new ReviewMoved('The PR is no longer open.', 'stop')
   if (!live.sameRepo || !pull || pull.number !== target.prNumber || !pull.headRef || !pull.baseRef
     || !pull.baseRepo || pull.headRepo.toLowerCase() !== pull.baseRepo.toLowerCase()) {
     throw new ReviewMoved('Could not confirm the same-repository PR and its branches. External forks cannot be reviewed here.')
