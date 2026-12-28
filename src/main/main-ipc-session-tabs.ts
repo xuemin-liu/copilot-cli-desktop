@@ -100,15 +100,17 @@ import {
   requestReopenInMain,
 } from './main-ipc-helpers.js'
 import {
+  sessionNavigation,
+  wsl,
+} from './main.js'
+import {
   desktopConfig,
   mainWindow,
   multipleDocuments,
-  sessionNavigation,
   setWorktreeCleanupQueue,
   tabsState,
   worktreeCleanupQueue,
-  wsl,
-} from './main.js'
+} from './main-variables.js'
 import {
   focusedPeekTabId,
   setFocusedPeekTabId,

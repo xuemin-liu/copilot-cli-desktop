@@ -35,15 +35,17 @@ import {
 } from './main-tool-windows.js'
 import { restoreMainWindow } from './main-window-tray.js'
 import {
-  desktopConfig,
   linuxTurns,
-  mainWindow,
-  multipleDocuments,
   projectTools,
-  projectToolService,
-  tabsState,
   writeAppLog,
 } from './main.js'
+import {
+  desktopConfig,
+  mainWindow,
+  multipleDocuments,
+  projectToolService,
+  tabsState,
+} from './main-variables.js'
 import { activateProfile } from './main-workspace-switch.js'
 import {
   managedTabs,

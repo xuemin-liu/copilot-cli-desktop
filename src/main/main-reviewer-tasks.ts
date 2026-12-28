@@ -36,12 +36,14 @@ import type { DesktopSessionTab } from './types.js'
 import { samePath } from './host-path.js'
 import type { RestoredTab } from './types.js'
 import {
+  meetingGitRunner,
+} from './main.js'
+import {
   desktopConfig,
   followups,
-  meetingGitRunner,
   tabsState,
   workflowStore,
-} from './main.js'
+} from './main-variables.js'
 import {
   reviewReservations,
   workflows,

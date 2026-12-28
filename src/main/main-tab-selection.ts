@@ -57,15 +57,17 @@ import {
 } from './main-session-names.js'
 import {
   broadcastState,
+  persistConfig,
+  writeAppLog,
+} from './main.js'
+import {
   desktopConfig,
   mainWindow,
   multipleDocuments,
-  persistConfig,
   setTabsState,
   setWorkflowNotice,
   tabsState,
-  writeAppLog,
-} from './main.js'
+} from './main-variables.js'
 import {
   requestPeekReviewerInMain,
   setFocusedPeekTabId,

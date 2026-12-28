@@ -23,6 +23,9 @@ import {
 } from './main-window-tray.js'
 import { iconPath } from './main-paths.js'
 import {
+  writeAppLog,
+} from './main.js'
+import {
   closePromptAbort,
   closePromptWindow,
   desktopConfig,
@@ -34,8 +37,7 @@ import {
   setClosePromptWindow,
   setExplicitQuitRequested,
   setQuitAfterClosePrompt,
-  writeAppLog,
-} from './main.js'
+} from './main-variables.js'
 
 export let tray: Tray | null = null
 

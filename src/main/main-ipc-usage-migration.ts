@@ -31,11 +31,13 @@ import {
   refreshQuotas,
 } from './main-ipc-helpers.js'
 import {
+  wslTelemetry,
+} from './main.js'
+import {
   cliQuotaService,
   desktopConfig,
   usageService,
-  wslTelemetry,
-} from './main.js'
+} from './main-variables.js'
 
 export function registerUsageIpc(): void {
   ipcMain.handle('desktop-settings:usage-report', async (event, month: unknown, scope: unknown, timezone: unknown) => {

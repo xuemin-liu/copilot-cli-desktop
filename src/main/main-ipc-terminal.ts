@@ -80,12 +80,14 @@ import {
 } from './main-session-names.js'
 import { openWorkflowUrl } from './main-ipc-helpers.js'
 import {
-  desktopConfig,
   meetingGitRunner,
-  multipleDocuments,
   retryResolution,
-  tabsState,
 } from './main.js'
+import {
+  desktopConfig,
+  multipleDocuments,
+  tabsState,
+} from './main-variables.js'
 import { maintainCopilotCli } from './main-copilot-cli.js'
 import { showSettingsWindow } from './main-windows.js'
 

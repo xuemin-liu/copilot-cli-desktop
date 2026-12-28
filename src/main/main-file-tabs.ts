@@ -59,15 +59,17 @@ import {
   sessionLastOutputAt,
 } from './main-meeting-delivery.js'
 import {
-  desktopConfig,
-  mainWindow,
-  multipleDocuments,
   projectTools,
-  projectToolService,
-  tabsState,
   toolWindows,
   wsl,
 } from './main.js'
+import {
+  desktopConfig,
+  mainWindow,
+  multipleDocuments,
+  projectToolService,
+  tabsState,
+} from './main-variables.js'
 import { activeFocusedPeekTabId } from './main-document-mode.js'
 import {
   managedTabs,

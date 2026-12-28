@@ -28,7 +28,7 @@ import {
   mainWindow,
   projectToolService,
   tabsState,
-} from './main.js'
+} from './main-variables.js'
 import { desktopControl } from './main-desktop-control-start.js'
 import { assertTrustedIpcSender } from './main-paths.js'
 import { sessionWindowId } from './main-session-windows.js'

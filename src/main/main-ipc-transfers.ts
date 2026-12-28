@@ -66,9 +66,11 @@ import {
 } from './main-session-transfer.js'
 import {
   broadcastState,
-  mainWindow,
   wsl,
 } from './main.js'
+import {
+  mainWindow,
+} from './main-variables.js'
 import { wslWorktreeSession } from './main-session-spawn.js'
 import { transferGrants } from './main-session-reopen.js'
 

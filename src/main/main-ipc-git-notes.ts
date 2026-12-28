@@ -55,13 +55,15 @@ import {
 } from './main-ipc-helpers.js'
 import {
   automationCloses,
-  desktopConfig,
   gitResolvers,
-  multipleDocuments,
   projectTools,
-  tabsState,
   toolWindows,
 } from './main.js'
+import {
+  desktopConfig,
+  multipleDocuments,
+  tabsState,
+} from './main-variables.js'
 import { gitServiceInstance } from './main-git-service.js'
 
 export function registerGitNoteIpc(): void {

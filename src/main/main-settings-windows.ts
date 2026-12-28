@@ -109,8 +109,18 @@ import type {
 import type { DesktopUpdateState } from './update-controller.js'
 import { reviewerTimeoutOverrideMs } from './main-pr-reviewers.js'
 import {
-  automations,
   broadcastState,
+  GLOBAL_TOGGLE_SHORTCUT_LABEL,
+  linuxTurns,
+  RELEASES_URL,
+  rendererPath,
+  state,
+  toolWindows,
+  writeAppLog,
+  wslTelemetry,
+} from './main.js'
+import {
+  automations,
   cliQuotaService,
   configWritesBlocked,
   copilotCapabilities,
@@ -118,21 +128,13 @@ import {
   copilotResources,
   credentialStore,
   desktopConfig,
-  GLOBAL_TOGGLE_SHORTCUT_LABEL,
-  linuxTurns,
   mainWindow,
   multipleDocuments,
   projectToolService,
-  RELEASES_URL,
-  rendererPath,
   settingsWarning,
-  state,
   tabsState,
-  toolWindows,
   updateController,
-  writeAppLog,
-  wslTelemetry,
-} from './main.js'
+} from './main-variables.js'
 import { operationNotice } from './main-workflow-stores.js'
 import {
   activeFocusedPeekTabId,

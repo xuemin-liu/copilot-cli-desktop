@@ -76,18 +76,20 @@ import {
 import { quoteTrust } from './main-file-tabs.js'
 import {
   broadcastState,
+  meetingHub,
+  meetingOutbox,
+  scheduleTaskEnter,
+  tempReviewers,
+  writeAppLog,
+} from './main.js'
+import {
   deliveryError,
   deliveryJournal,
   desktopConfig,
   desktopSendsStartedAt,
-  meetingHub,
-  meetingOutbox,
   scheduleError,
-  scheduleTaskEnter,
   tabsState,
-  tempReviewers,
-  writeAppLog,
-} from './main.js'
+} from './main-variables.js'
 import {
   deliveryViews,
   workflows,

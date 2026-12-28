@@ -29,20 +29,22 @@ import {
   tabTransitionQueue,
 } from './main-state.js'
 import {
+  refreshCopilotResolutionIfChanged,
+  retryResolution,
+  state,
+  writeAppLog,
+} from './main.js'
+import {
   cliQuotaService,
   copilotCapabilities,
   copilotMaintenance,
   copilotResources,
   desktopConfig,
-  refreshCopilotResolutionIfChanged,
-  retryResolution,
   setCopilotMaintenance,
   setCopilotResources,
-  state,
   tabsState,
   usageService,
-  writeAppLog,
-} from './main.js'
+} from './main-variables.js'
 import { pendingSessionCreations } from './main-session-spawn.js'
 
 export let copilotResolutionRefreshTimer: NodeJS.Timeout | null = null

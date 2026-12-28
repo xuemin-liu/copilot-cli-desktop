@@ -94,14 +94,10 @@ import {
 import {
   automationCloses,
   broadcastState,
-  deliveryError,
-  deliveryJournal,
   followUpConfirmations,
-  followups,
   guestDeps,
   guestMailbox,
   guestMcp,
-  mainWindow,
   meetingGitRunner,
   meetingHub,
   meetingOutbox,
@@ -109,17 +105,23 @@ import {
   meetingStartFailures,
   meetingTabTag,
   meetingWrites,
-  multipleDocuments,
   NATIVE_LOCAL_REVIEW,
   nativeHosts,
+  taskWarnings,
+  tempReviewers,
+  writeAppLog,
+} from './main.js'
+import {
+  deliveryError,
+  deliveryJournal,
+  followups,
+  mainWindow,
+  multipleDocuments,
   prPosts,
   prPostsError,
   tabsState,
-  taskWarnings,
-  tempReviewers,
   workflowError,
-  writeAppLog,
-} from './main.js'
+} from './main-variables.js'
 import {
   deliveryViews,
   startPrLoopFromChat,

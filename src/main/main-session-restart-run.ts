@@ -139,23 +139,25 @@ import {
   broadcastState,
   buildSessionSpawnPlan,
   bundledPrWorkflows,
-  cliQuotaService,
-  copilotCapabilities,
   copilotSessionStored,
-  desktopConfig,
   meetingControl,
   meetingHub,
   meetingTabTag,
   otherCliHelp,
   otherCliLaunchResolution,
   otherCliMeetingArgs,
-  projectToolService,
   sessionFolderChecks,
-  setTabsState,
   state,
-  tabsState,
   wsl,
 } from './main.js'
+import {
+  cliQuotaService,
+  copilotCapabilities,
+  desktopConfig,
+  projectToolService,
+  setTabsState,
+  tabsState,
+} from './main-variables.js'
 import { wireSessionEvents } from './main-session-events.js'
 import {
   setFolderMissing,

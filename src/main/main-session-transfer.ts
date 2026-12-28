@@ -29,7 +29,7 @@ import {
   desktopConfig,
   mainWindow,
   tabsState,
-} from './main.js'
+} from './main-variables.js'
 import { activeFocusedPeekTabId } from './main-document-mode.js'
 import { transferGrants } from './main-session-reopen.js'
 import {

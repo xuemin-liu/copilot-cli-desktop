@@ -63,7 +63,6 @@ import type {
 import {
   broadcastState,
   deliveryTiming,
-  desktopConfig,
   guestDeps,
   guestMailbox,
   guestMcp,
@@ -71,10 +70,13 @@ import {
   meetingHub,
   meetingOutbox,
   meetingReviewers,
-  tabsState,
   writeAppLog,
   wsl,
 } from './main.js'
+import {
+  desktopConfig,
+  tabsState,
+} from './main-variables.js'
 import {
   operationNotice,
   reviewReservations,

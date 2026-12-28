@@ -36,16 +36,18 @@ import { withCopilotPathAdditions } from './resolve-copilot.js'
 import { regularTabCount } from './session-tab-machine.js'
 import type { WorkspaceProfile } from './types.js'
 import {
-  configWritesBlocked,
-  copilotCapabilities,
-  desktopConfig,
   otherCliLaunchResolution,
   otherCliResolution,
   persistConfig,
   readSwitch,
   state,
-  tabsState,
 } from './main.js'
+import {
+  configWritesBlocked,
+  copilotCapabilities,
+  desktopConfig,
+  tabsState,
+} from './main-variables.js'
 import { latestSwitchRequest } from './main-session-reopen.js'
 import { copilotBeingReplaced } from './main-copilot-cli.js'
 import { managedTabs } from './main-state.js'

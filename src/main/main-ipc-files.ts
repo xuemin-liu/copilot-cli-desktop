@@ -115,15 +115,17 @@ import {
   panelActor,
 } from './main-ipc-helpers.js'
 import {
-  desktopConfig,
-  mainWindow,
-  multipleDocuments,
   projectTools,
   rendererPath,
-  tabsState,
   toolWindows,
   wsl,
 } from './main.js'
+import {
+  desktopConfig,
+  mainWindow,
+  multipleDocuments,
+  tabsState,
+} from './main-variables.js'
 
 export function registerWslFileIpc(): void {
   ipcMain.handle('desktop:wsl-files', (event, target: FileTarget) => {

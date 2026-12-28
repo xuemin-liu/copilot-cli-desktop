@@ -33,11 +33,13 @@ import {
 } from './main-wsl-meetings.js'
 import { sessionWindows } from './main-tool-windows.js'
 import {
-  desktopConfig,
-  multipleDocuments,
   wsl,
   wslWorkflows,
 } from './main.js'
+import {
+  desktopConfig,
+  multipleDocuments,
+} from './main-variables.js'
 import { restartSessionTab } from './main-session-restart-run.js'
 import { observeWslSession } from './main-usage-update.js'
 import { openDocument } from './main-session-windows.js'

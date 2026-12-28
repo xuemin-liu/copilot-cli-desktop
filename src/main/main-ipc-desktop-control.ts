@@ -32,10 +32,12 @@ import {
 } from './main-desktop-control.js'
 import {
   broadcastState,
-  mainWindow,
   projectTools,
-  tabsState,
 } from './main.js'
+import {
+  mainWindow,
+  tabsState,
+} from './main-variables.js'
 import { desktopControl } from './main-desktop-control-start.js'
 
 export function registerDesktopControlIpc(): void {

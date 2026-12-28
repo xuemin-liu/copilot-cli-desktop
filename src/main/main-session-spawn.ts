@@ -127,21 +127,23 @@ import {
   broadcastState,
   buildSessionSpawnPlan,
   bundledPrWorkflows,
-  copilotCapabilities,
   copilotSessionStored,
-  desktopConfig,
   launchId,
   linuxWorktrees,
   meetingControl,
-  setTabsState,
   state,
-  tabsState,
   takeNextTabSequence,
-  usageService,
   writeAppLog,
   wsl,
   wslWorkflows,
 } from './main.js'
+import {
+  copilotCapabilities,
+  desktopConfig,
+  setTabsState,
+  tabsState,
+  usageService,
+} from './main-variables.js'
 import { discardFailedSessionTab } from './main-document-mode.js'
 import { wireSessionEvents } from './main-session-events.js'
 import { startOtherCliTab } from './main-other-cli-spawn.js'

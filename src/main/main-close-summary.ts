@@ -35,11 +35,13 @@ import {
 import type { RestoredTab } from './types.js'
 import {
   ALLOWED_CLOSE_SUMMARY_OWNERSHIP_DETAILS,
+  writeAppLog,
+} from './main.js'
+import {
   configWritesBlocked,
   desktopConfig,
   tabsState,
-  writeAppLog,
-} from './main.js'
+} from './main-variables.js'
 import { renameSessionTab } from './main-tab-selection.js'
 import {
   managedTabs,

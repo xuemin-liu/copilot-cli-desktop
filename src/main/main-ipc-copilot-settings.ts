@@ -43,10 +43,12 @@ import {
 import { assertTrustedSettingsSender } from './main-paths.js'
 import { linuxPluginContext } from './main-skills.js'
 import {
-  cliQuotaService,
-  credentialStore,
   recheckCopilotCapabilities,
 } from './main.js'
+import {
+  cliQuotaService,
+  credentialStore,
+} from './main-variables.js'
 import {
   maintainCopilotCli,
   refreshCopilotResources,

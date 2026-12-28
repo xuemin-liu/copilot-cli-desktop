@@ -47,19 +47,21 @@ import { BrowserZoom } from './browser-zoom.js'
 import { sessionDialogMayBeOpen } from './main-meeting-delivery.js'
 import {
   broadcastState,
-  desktopConfig,
   gitResolvers,
-  gitService,
-  mainWindow,
-  multipleDocuments,
   preloadPath,
-  projectToolService,
   rendererPath,
-  tabsState,
   toolWindows,
   writeAppLog,
   wsl,
 } from './main.js'
+import {
+  desktopConfig,
+  gitService,
+  mainWindow,
+  multipleDocuments,
+  projectToolService,
+  tabsState,
+} from './main-variables.js'
 import { gitServiceInstance } from './main-git-service.js'
 import { operationNotice } from './main-workflow-stores.js'
 import {

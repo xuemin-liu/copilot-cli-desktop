@@ -72,9 +72,11 @@ import {
 } from './main-prompt-input.js'
 import {
   automationCloses,
+} from './main.js'
+import {
   mainWindow,
   tabsState,
-} from './main.js'
+} from './main-variables.js'
 import { cancelHeldInput } from './main-tab-selection.js'
 import { unloadSessionTab } from './main-session-close-queue.js'
 import {

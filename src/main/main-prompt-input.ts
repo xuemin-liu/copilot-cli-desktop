@@ -18,8 +18,10 @@ import { sessionDialogMayBeOpen } from './main-meeting-delivery.js'
 import { quoteTrust } from './main-file-tabs.js'
 import {
   automationCloses,
-  tabsState,
 } from './main.js'
+import {
+  tabsState,
+} from './main-variables.js'
 import {
   managedTabs,
   sessionOutputSequences,

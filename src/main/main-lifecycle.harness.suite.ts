@@ -784,6 +784,21 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
     const harnessSource = testSource + `
         let quitCleanupForTest, quitWorkForTest, deferredTaskEnter;
         import {
+          copilotMaintenance,
+          quitAfterClosePrompt,
+          setClosePromptAbort,
+          setClosePromptWindow,
+          setConfigRecoveryHold,
+          setDesktopConfig,
+          setGitService,
+          setGuestsReady,
+          setLinuxReviews,
+          setMultipleDocuments,
+          setReservations,
+          workflowNotice,
+          worktreeCleanupQueue,
+        } from './main-variables.js';
+        import {
           setNextSpawn,
           spawns,
         } from './node-pty-backend.js';
@@ -975,7 +990,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           ownedCloseSummarySessions: () => closeSummaryOwners,
           closeSummaryOwnerReasons: () => closeSummaryOwnerReasons,
           setCloseSummaryOwnershipHook,
-          blockCloseSummaryConfigWrites() { configWritesBlocked = true; },
+          blockCloseSummaryConfigWrites() { setConfigWritesBlocked(true); },
           waitForCloseSummaryWrite() {
             return new Promise(resolve => {
               const save = saveClosedSessionPreview;
@@ -1049,9 +1064,9 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             }
             return state
           },
-          createTestWindow() { mainWindow = createWindow(false); mainWindow.url = shellUrl(); },
+          createTestWindow() { setMainWindow(createWindow(false)); mainWindow.url = shellUrl(); },
           startupWindow(hidden, platform) {
-            mainWindow = createWindow(false);
+            setMainWindow(createWindow(false));
             if (consumeStartupVisibility(hidden)) revealOnStartup(mainWindow, platform);
           },
           secondInstance(args) { handleSecondInstance(args, 'linux'); },
@@ -1086,10 +1101,10 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           quitCalls: () => app.quitCalls,
           windowFor: (tabId) => tabId ? sessionWindows.get(tabId) : mainWindow,
           requestIn: (tabId, name, ...args) => ipcMain.invoke(name, { senderFrame: { url: shellUrl() }, sender: sessionWindows.get(tabId).webContents }, ...args),
-          configureMigration(busy, exclusive) { migrationService = { busy, exclusive }; },
-          reloadMigration(config) { const previous = desktopConfig; desktopConfig = config; reconcileMigratedWorkspaces(previous); syncWorkspaceState(); },
+          configureMigration(busy, exclusive) { setMigrationService({ busy, exclusive }); },
+          reloadMigration(config) { const previous = desktopConfig; setDesktopConfig(config); reconcileMigratedWorkspaces(previous); syncWorkspaceState(); },
           assertWslRepairIdle,
-          configureMigrationExport(service, path, senderDestroyed = false) { migrationService = service; settingsSenderDestroyed = senderDestroyed; dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }); dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] }); },
+          configureMigrationExport(service, path, senderDestroyed = false) { setMigrationService(service); settingsSenderDestroyed = senderDestroyed; dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }); dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] }); },
           configureBrowserExportDialog(result) { dialog.showSaveDialog = async (owner) => { if (!owner || owner.isDestroyed()) throw new Error('Missing live export owner'); return result; }; },
           holdMaintenance(work) { usageService.noteSourceChanged ??= () => {}; holdCopilotCommand(work); },
           startTestCodexUpdate(work, installing) { const fixture = holdCodexUpdate(work, installing); desktopConfig.autoUpdateCodex = true; startCodexStartupUpdate(); return fixture; },
@@ -1103,7 +1118,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           watchProjectRemovals() { const service = projectTools(), original = service.removeProject.bind(service), seen = []; service.removeProject = async (id) => { seen.push(id); return original(id); }; return seen; },
           refuseNextBrowserClose,
           countBrowserSnapshots(resource) { const browser = projectTools().resource(resource).browser, state = browser.snapshot, calls = { count: 0 }; Object.defineProperty(browser, 'snapshot', { configurable: true, get() { calls.count++; return state; } }); return calls; },
-          recheckFinds(capabilities) { const calls = { count: 0 }; recheckCopilotCapabilities = async () => { calls.count++; copilotCapabilities = capabilities; }; return calls; },
+          recheckFinds(capabilities) { const calls = { count: 0 }; recheckCopilotCapabilities = async () => { calls.count++; setCopilotCapabilities(capabilities); }; return calls; },
           activityChanged(tabId) { managedTabs.get(tabId).session.emit('activity-detail', null); },
           countBroadcasts() { const original = broadcastState, calls = { count: 0 }; broadcastState = (...args) => { calls.count++; return original(...args); }; return calls; },
           blockSpawnPlan(work) { const original = buildSessionSpawnPlan; buildSessionSpawnPlan = async (...args) => { await work; return original(...args); }; },
@@ -1117,7 +1132,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             otherCliLaunchResolution = async () => ({ kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '2.1.0', error: null, pathAdditions: [] });
             otherCliHelp = async () => '--settings';
             let calls = 0;
-            cliQuotaService = {
+            setCliQuotaService({
               bridge: { retireTabTokens: () => {} },
               prepareStatusLineSpawn: async () => {
                 calls++;
@@ -1136,7 +1151,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               setEnabled: async () => {},
               invalidateCopilotContext: async () => {},
               stop: async () => {},
-            };
+            });
           },
           mockFileClipboard() {
             const state = { writes: 0, ignore: false, uri: 'file:///sentinel' }
@@ -1169,14 +1184,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               if (inlineHelp === 'unavailable') return null;
               return inlineHelp === 'supported' ? help + '\\n  --no-alt-screen' : help;
             };
-            cliQuotaService = null;
+            setCliQuotaService(null);
             return { folders: sessionFolders, codex: codexSideChatFixture, agy: agyFork };
           },
           mockMeetingArgs(args, finalArgs = args) { const calls = { count: 0 }; otherCliMeetingArgs = async () => [...(calls.count++ ? finalArgs : args)]; return calls; },
           mockOtherCliHelp(help) { otherCliHelp = async () => help; },
           mockDormantCliQuotaResolution() {
             const lookedUp = [];
-            cliQuotaService = new CliQuotaService({
+            setCliQuotaService(new CliQuotaService({
               userDataDir: app.getPath('userData'),
               initialEnabled: true,
               getCopilotResolution: () => null,
@@ -1187,7 +1202,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               },
               hasOpenRegularTab: (cli) => tabsState.tabs.some((tab) => tab.cli === cli),
               onChange: broadcastCliQuotas,
-            });
+            }));
             return lookedUp;
           },
           blockSpawnPlanWhen(accept, work) { const original = buildSessionSpawnPlan; buildSessionSpawnPlan = async (...args) => { if (accept(args[0])) await work; return original(...args); }; },
@@ -1216,8 +1231,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           refreshCodexCatalog() {
             return modelCatalogs.get('codex', '', true, async () => [{ id: 'small', label: 'Small', efforts: ['low'] }])
           },
-          configure(config, capabilities) { desktopConfig = config; multipleDocuments = config.multipleDocuments; copilotCapabilities = capabilities;
-            deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
+          configure(config, capabilities) { setDesktopConfig(config); setMultipleDocuments(config.multipleDocuments); setCopilotCapabilities(capabilities);
+            deliveryJournal ?? setDeliveryJournal(new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite')));
             state.resolution = { kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '1.0.82', error: null, pathAdditions: ['C:/Program Files/nodejs'] }; syncWorkspaceState(); },
           createMain: () => createSessionTab(),
           stubWsl(call, browse, connected = () => true, { existing = connected, opened = () => {} } = {}) {
@@ -1258,7 +1273,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           async reviewRules(investigation=false) {
             if (investigation) state.resolution.version='1.0.105'
             app.isReady = () => true; refreshCopilotResolutionIfChanged = async () => {};
-            workflows(); deliveryJournal ??= new WorkflowDeliveries(join(app.getPath('userData'), 'workflow-deliveries.sqlite'));
+            workflows(); deliveryJournal ?? setDeliveryJournal(new WorkflowDeliveries(join(app.getPath('userData'), 'workflow-deliveries.sqlite')));
             getModelCatalog = async () => [{ id: 'model', label: 'Model', efforts: ['high'] }];
             prepareIssueSkills = async () => {};
             copilotCapabilities.supportedOptions.push('--interactive');
@@ -1350,13 +1365,13 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const original=followups,active=tempReviewers.activeForPull
             try {
               tempReviewers.activeForPull=(repo,n)=>kind==='hidden'&&n===1?{}:null
-              followups={list:()=>kind==='follow-up'?[{repository:'owner/repo',number:1,enabled:true,role:'follow-up'}]:[]}
+              setFollowups({list:()=>kind==='follow-up'?[{repository:'owner/repo',number:1,enabled:true,role:'follow-up'}]:[]})
               await queue.enable(projectId)
               open()
               await queue.tick()
               await queue.tick()
               return {waiting:queue.views()[projectId].waiting,started}
-            } finally {followups=original;tempReviewers.activeForPull=active}
+            } finally {setFollowups(original);tempReviewers.activeForPull=active}
           },
           linuxChatFixture(tabId,kind) {
             const {session,tab}=this.prepareLinuxTab(tabId)
@@ -1364,7 +1379,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const launch=kind!=='delivery'?scheduledProfile(project,'copilot'):deliveryProfile(project,{cli:'copilot',model:'model',reasoningEffort:'high'})
             if(launch.permissionPreset==='full-access')throw new Error('Unattended launch retained full access')
             linuxProof=async()=>{throw new Error('Reached post-confirmation verification')}
-            if(kind==='fix')linuxReviews={has:()=>true,slots:()=>[],count:()=>1,close(){},interrupt(){}}
+            if(kind==='fix')setLinuxReviews({has:()=>true,slots:()=>[],count:()=>1,close(){},interrupt(){}})
             const loop=kind==='fix'?{kind:'fix',number:null}:{kind:'review',number:1}
             return linuxChatRequest(tab,launch,session,{command:'pr-start',loop,offset:1},()=>true)
           },
@@ -1529,7 +1544,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
                 return path.includes('/check-runs?')?[{check_runs:[]}]:[[]]
               }
             })
-            followups=controller
+            setFollowups(controller)
             const grant=await controller.enroll(task.id,'https://github.com/owner/repo/pull/1',['reviewer'],false)
             comment={id:1,user:{id:7},body:'Please check this',updated_at:new Date().toISOString()}
             await controller.tick()
@@ -1551,7 +1566,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             let activity='working'
             linuxProof=async()=>working?{digest:'test',activity,offset:1,owner:'fixture'}:null
             let interrupts=0
-            linuxReviews={slots:()=>[],count:()=>0,has:()=>false,interrupt:()=>{interrupts++},close:()=>{}}
+            setLinuxReviews({slots:()=>[],count:()=>0,has:()=>false,interrupt:()=>{interrupts++},close:()=>{}})
             const grant={id:item.id,projectId,sessionId,taskId:randomUUID()}
             const timer=setTimeout(()=>interruptAutomatic(grant),600000)
             timer.unref()
@@ -1597,7 +1612,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               call: async () => { disconnected(); throw new Error('Install Linux Node.js in Ubuntu.') },
               close: disconnected,
             });
-            guestsReady = true;
+            setGuestsReady(true);
             app.isReady = () => true;
             const host = wslHostFor(desktopConfig.profiles.find(p => p.id === profileId), () => tabsState.tabs.find(t => t.id === tabId));
             const relay = new WslMeeting(guestMailbox, guestDeps, () => ({ title: 'Linux', tag: 'WSL' }), host);
@@ -1627,14 +1642,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             () => tabsState.tabs.find(tab => tab.id === tabId), intent, root),
           wslAttachmentDraft: id => attachmentDraft(otherCliInput.get(id)?.draft ?? promptDrafts.get(id), sessionOutputSequences.get(id)),
           connectWslMeeting(tabId, policy) {
-            guestsReady = true;
+            setGuestsReady(true);
             const tab = tabsState.tabs.find(candidate => candidate.id === tabId);
             const { session } = managedTabs.get(tabId);
             const profile = desktopConfig.profiles.find(profile => profile.id === tab.workspaceProfileId);
-            tabsState = { ...tabsState, tabs: tabsState.tabs.map(t => t.id !== tabId ? t : {
+            setTabsState({ ...tabsState, tabs: tabsState.tabs.map(t => t.id !== tabId ? t : {
               ...t, sessionPermissionPreset: t.cli ? null : policy === 'read-only' ? 'read-only' : 'default',
               issueDelivery: policy === 'delivery',
-            }) };
+            }) });
             if (policy === 'review') reviewRuns.set(tabId, { session, projectId: profile.id, worked: false, finished: false });
             syncTabState();
             return wslMeetingFor(profile, tab.cli ?? 'copilot', tab.wslWorktree?.path)(session);
@@ -1661,11 +1676,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const id = 'tab-' + nextTabSequence++, sessionId = randomUUID();
             const session = new PtySession({ file: 'inert-pty', args: [], cwd: app.getPath('userData'), spawnPty: spawnNodePty,
               sessionId, screenCli: cli, monitorSessionPermissions: false, detectApprovals: true });
-            tabsState = createTab(tabsState, { id, title: 'WSL ' + (cli === 'copilot' ? 'Copilot' : cli),
+            setTabsState(createTab(tabsState, { id, title: 'WSL ' + (cli === 'copilot' ? 'Copilot' : cli),
               cli: cli === 'copilot' ? undefined : cli, wslDistro: desktopConfig.profiles.find(p => p.id === profileId)?.wsl?.name ?? 'Ubuntu', workspaceProfileId: profileId,
               remote: false, lastSessionId: sessionId, sessionPermissionPreset: 'default', sessionPermissionMode: null,
               permissionWarning: null, cliVersion: '1.0.104', canFork: false, launchWorktree: false, autoTitle: false,
-              ...(browserProfileId ? { browserProfileId } : {}), ...(worktree ? { wslWorktree: worktree } : {}) }, desktopConfig.maxSessionTabs);
+              ...(browserProfileId ? { browserProfileId } : {}), ...(worktree ? { wslWorktree: worktree } : {}) }, desktopConfig.maxSessionTabs));
             managedTabs.set(id, { session });
             if (worktree) wslTabWorktrees.set(id, { profileId, root: worktree.path });
             wslLaunchIds.set(session, randomUUID());
@@ -1677,8 +1692,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           wslTools(tabId, { config, sessionId, cli, root, rule } = {}) {
             const found = tabsState.tabs.find(t => t.id === tabId), { session } = managedTabs.get(tabId), own = found.cli ?? 'copilot';
             if (sessionId !== undefined) session.lastKnownSessionId = sessionId;
-            tabsState = { ...tabsState, tabs: tabsState.tabs.map(t => t.id !== tabId ? t : { ...t, lastSessionId: session.lastSessionId,
-              ...(t.cli ? { sessionPermissionPreset: null } : {}), ...(config ? { otherCliConfig: config } : {}) }) };
+            setTabsState({ ...tabsState, tabs: tabsState.tabs.map(t => t.id !== tabId ? t : { ...t, lastSessionId: session.lastSessionId,
+              ...(t.cli ? { sessionPermissionPreset: null } : {}), ...(config ? { otherCliConfig: config } : {}) }) });
             syncTabState();
             const profile = desktopConfig.profiles.find(p => p.id === found.workspaceProfileId), tools = projectTools();
             const endpoint = wslToolsFor(profile, cli ?? own, root, rule && { action: rule })(session);
@@ -1721,12 +1736,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           async addBackgroundReviewer(profileId, hostTabId, id = 'tab-' + nextTabSequence++) {
             const session = new PtySession({ file: 'inert-pty', args: [], cwd: app.getPath('userData'), env: process.env, spawnPty: spawnNodePty, sessionId: null, discoverSessionIdFromOutput: false, monitorSessionPermissions: false, detectApprovals: false });
             managedTabs.set(id, { session });
-            tabsState = createBackgroundTab(tabsState, {
+            setTabsState(createBackgroundTab(tabsState, {
               id, title: 'Review · Claude Code', cli: 'claude', workspaceProfileId: profileId,
               sessionPermissionPreset: null, sessionPermissionMode: null, permissionWarning: null,
               remote: false, cliVersion: '2.1.0', lastSessionId: null, canFork: false, launchWorktree: false, autoTitle: false,
               tempReviewer: { groupId: 'g-test', hostTabId, seatId: 'claude', cli: 'claude', repository: 'o/r', prLabel: 'Meeting T1', prNumber: null, prUrl: null, meetingId: 'T1' },
-            });
+            }));
             syncTabState();
             broadcastState();
             refreshMenus();
@@ -1738,7 +1753,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           enableTasks: (tabId,supported=true) => {
             app.isReady = () => true;
             tabsState.tabs.find(t => t.id === tabId).cliVersion = typeof supported === 'string' ? supported : supported ? '1.0.105' : null;
-            workflows();deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
+            workflows();deliveryJournal ?? setDeliveryJournal(new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite')));
           },
           workflowNotice: operationNotice,
           failNextTaskSave() {
@@ -1748,10 +1763,10 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           setTemporaryReviewer(tabId) { tabsState.tabs.find(t=>t.id===tabId).tempReviewer = {groupId:'test',seatId:'hidden'} },
           invalidateWslWorktree(tabId) { tabsState.tabs.find(t => t.id === tabId).invalidWslWorktree = true },
           canFollowUp(sessionId) { return !!followupPermission(workflows().active(sessionId)) },
-          captureWorkflowNotifications:()=>{Notification.enabled=true;desktopConfig.notifications=true;workflowNotifications.prime(attentionItems());workflowAttentionReady=true;return Notification.shown},
+          captureWorkflowNotifications:()=>{Notification.enabled=true;desktopConfig.notifications=true;workflowNotifications.prime(attentionItems());setWorkflowAttentionReady(true);return Notification.shown},
           flushWorkflowNotifications:()=>workflowNotifications.flush(),
           seedWorkflowHistory:count=>{const store=workflows();for(let n=0;n<count;n++){const task=store.submitted('history-'+n,'project','R'.repeat(3800));store.report(task.sessionId,{taskId:task.id,assignmentId:task.assignmentId,scopeRevision:1,outcome:'ready',summary:'S'.repeat(1000)});if(n<Math.floor(count*0.9))store.finish(task.id,'completed')}},
-          workflowBroadcastReads:active=>{workflowAttentionReady=active;const store=workflows(),original=store.list;let calls=0;store.list=function(){calls++;return original.call(this)};try{broadcastState()}finally{store.list=original}return calls},
+          workflowBroadcastReads:active=>{setWorkflowAttentionReady(active);const store=workflows(),original=store.list;let calls=0;store.list=function(){calls++;return original.call(this)};try{broadcastState()}finally{store.list=original}return calls},
           automaticPaste: (tabId,authorized) => sendSessionTask(tabId,'bounded automatic continuation',true,{
             beforePaste:authorized,beforeEnter:authorized,aborted:()=>meetingReader(tabId).cancelExpectedDesktopPrompt(),
           }),
@@ -1760,9 +1775,9 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             if(!tab)throw new Error('Delivery tab not marked');
             const before=tabsState,previous=automations;
             try{
-              automations={paused:()=>false,projectLimits:()=>({limit:1}),reviewerCapacityChanged:()=>{}};
+              setAutomations({paused:()=>false,projectLimits:()=>({limit:1}),reviewerCapacityChanged:()=>{}});
               const other={...tab,id:'ordinary',cli:'codex',issueDelivery:undefined,ownsLaunchWorktree:true,launchWorktreePath:tab.launchWorktreePath+'-other'};
-              tabsState={...before,tabs:[{...tab,status:'running'},other]};
+              setTabsState({...before,tabs:[{...tab,status:'running'},other]});
               writeProfileTabsIntoConfig();
               const profile=desktopConfig.profiles.find(p=>p.id===projectId);
               let saved=profile.tabs.find(t=>t.issueDelivery);
@@ -1776,7 +1791,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
                 if(recover){
                   // First boot has no controller. Persist the restored tabs and reload the saved values.
                   restoreDeliveryMarkers(null);
-                  tabsState={...before,tabs:[]};
+                  setTabsState({...before,tabs:[]});
                   for(const candidate of profile.tabs)addDormantSessionTab(profile,candidate);
                   writeProfileTabsIntoConfig();
                   profile.tabs=JSON.parse(JSON.stringify(profile.tabs));
@@ -1786,7 +1801,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
                 }
                 restoreDeliveryMarkers(legacy);
                 if(profile.tabs.some(t=>t!==saved&&t.issueDelivery))throw new Error('Marked unrelated worktree');
-                tabsState={...before,tabs:[]};
+                setTabsState({...before,tabs:[]});
                 addDormantSessionTab(profile,saved);
                 tabsState.tabs[0].status='running';
                 const active=automaticSlots(projectId).size,canStart=automaticProjectReady(projectId);
@@ -1799,13 +1814,13 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               const active=automaticSlots(projectId).size;
               automaticTurns.delete(tab.id);pendingAutomaticLaunches.delete(pending);
               const canStart=automaticProjectReady(projectId),sameTab=automaticProjectReady(projectId,tab.id),otherTab=automaticProjectReady(projectId,other.id);
-              tabsState={...before,tabs:[{...tab,status:'completed'},other]};
+              setTabsState({...before,tabs:[{...tab,status:'completed'},other]});
               const stopped=automaticSlots(projectId).size;
-              tabsState={...before,tabs:[]};
+              setTabsState({...before,tabs:[]});
               addDormantSessionTab(profile,saved);
               tabsState.tabs[0].status='approval-needed';
               return {active,canStart,sameTab,otherTab,stopped,restored:automaticSlots(projectId).size};
-            }finally{tabsState=before;automations=previous}
+            }finally{setTabsState(before);setAutomations(previous)}
           },
           issueController: async () => new WorkflowAutomations(join(app.getPath('userData'),'fixture-issue.sqlite'),{
             api:await githubCliApi(app.getPath('userData')), changed:()=>{}, interrupt:()=>{},
@@ -1818,7 +1833,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           },
           launchIssue: async (projectId, cli, head) => {
             app.isReady=()=>true; refreshCopilotResolutionIfChanged=async()=>{};
-            workflows(); deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
+            workflows(); deliveryJournal ?? setDeliveryJournal(new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite')));
             getModelCatalog=async()=>[{id:'model',label:'Model',efforts:['high']}];
             prepareIssueSkills=async()=>{};
             guestMcp.url=()=>'http://127.0.0.1:10000/mcp';
@@ -1841,12 +1856,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             meetingGitRunner = async () => redirected;
           },
           launchInvestigation: (projectId,head,authorized) => {
-            app.isReady=()=>true;state.resolution.version='1.0.105';refreshCopilotResolutionIfChanged=async()=>{};workflows();deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
+            app.isReady=()=>true;state.resolution.version='1.0.105';refreshCopilotResolutionIfChanged=async()=>{};workflows();deliveryJournal ?? setDeliveryJournal(new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite')));
             const rule={id:randomUUID(),revision:randomUUID(),projectId,repository:'owner/repo',scopeKey:automationScope(projectId)};
             return launchAutomationTask(rule,{key:'github/owner/repo/issue/1',version:'a'.repeat(64),actorId:7,at:Date.now(),title:'Investigate issue',body:'Investigate token=fixture-secret',head,branch:'main'},authorized);
           },
           launchRuleEvent: (rule,eventKey,version,title,head,authorized) => {
-            app.isReady=()=>true;state.resolution.version='1.0.105';refreshCopilotResolutionIfChanged=async()=>{};workflows();deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
+            app.isReady=()=>true;state.resolution.version='1.0.105';refreshCopilotResolutionIfChanged=async()=>{};workflows();deliveryJournal ?? setDeliveryJournal(new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite')));
             return launchAutomationTask({...rule,scopeKey:rule.scopeKey??automationScope(rule.projectId)},{key:eventKey,version,actorId:7,at:Date.now(),title,body:'Investigate concurrent run',head,branch:'main'},authorized);
           },
           interruptAutomaticTurn: (tabId) => {
@@ -1861,7 +1876,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             state.resolution.version = '1.0.105';
             refreshCopilotResolutionIfChanged = async () => {};
             workflows();
-            deliveryJournal ??= new WorkflowDeliveries(join(app.getPath('userData'), 'workflow-deliveries.sqlite'));
+            deliveryJournal ?? setDeliveryJournal(new WorkflowDeliveries(join(app.getPath('userData'), 'workflow-deliveries.sqlite')));
             return startPrReview(url, profileId);
           },
           sweepReviewerAreasForTest: () => { app.isReady = () => true; return sweepReviewerAreas(); },
@@ -1878,7 +1893,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           openFollowupsForTest: () => {
             app.isReady = () => true;
             workflows();
-            deliveryJournal ??= new WorkflowDeliveries(join(app.getPath('userData'), 'workflow-deliveries.sqlite'));
+            deliveryJournal ?? setDeliveryJournal(new WorkflowDeliveries(join(app.getPath('userData'), 'workflow-deliveries.sqlite')));
             return openFollowups();
           },
           seedHeldInputForTest: (tabId, items) => { heldInput.set(tabId, [...items]); },
@@ -1886,7 +1901,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           desktopSendTick: () => desktopSendTick(),
           reopenSchedules() {
             scheduleStore?.close();
-            scheduleStore = null;
+            setScheduleStore(null);
             reconcileDesktopSends();
           },
           insertDesktopText(tabId, text) {
@@ -1939,7 +1954,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               composer: { get: () => control.screen === 'draft' ? { state: 'text', cursorAtEnd: true,
                 text: displayed()?.replace(/\\s+/g, '') ?? '' } : null }
             });
-            tabsState = { ...tabsState, tabs: tabsState.tabs.map(t => t.id === tabId ? { ...t, cliVersion: toolsOnlyVersion ?? '1.0.105', wslSkills: ['review-pr'] } : t) };
+            setTabsState({ ...tabsState, tabs: tabsState.tabs.map(t => t.id === tabId ? { ...t, cliVersion: toolsOnlyVersion ?? '1.0.105', wslSkills: ['review-pr'] } : t) });
             syncTabState();
             sessionLastOutputAt.delete(tabId);
             return control;
@@ -1952,7 +1967,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           meetingIsGathering: (meetingId) => meetingHub.isGathering(meetingId),
           setupHiddenMeetingReviewerForTest: async ({ profileId, projectPath, commit, cli = 'claude' }) => {
             app.isReady = () => true;
-            guestsReady = true;
+            setGuestsReady(true);
             const hostInvite = guestMailbox.invite('', 'Outside Host', null, { kind: 'host', folder: projectPath });
             const started = meetingHub.start({ tabId: hostInvite.seat.id, title: 'Outside Host (guest)', folder: projectPath }, { topic: 'audit', post: 'Plan v1', changes: null });
             guestMailbox.started(hostInvite.seat, started.id);
@@ -1987,7 +2002,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             meetingReviewers.seatJoined(guest.id);
             const tabId = 'tab-' + (nextTabSequence++);
             const session = new PtySession({ file: process.execPath, args: ['-e', 'setInterval(()=>{},1000)'], cwd: area.checkout, env: process.env, spawnPty: reviewerPty(tabId), discoverSessionIdFromOutput: false, monitorSessionPermissions: false, detectApprovals: false });
-            tabsState = createBackgroundTab(tabsState, {
+            setTabsState(createBackgroundTab(tabsState, {
               id: tabId,
               title: 'Meeting ' + started.id + ' · Claude Code',
               cli,
@@ -2003,7 +2018,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               launchWorktree: false,
               autoTitle: false,
               tempReviewer: { groupId: group.id, seatId: seat.id, hostTabId: null, cli, repository: 'local', prLabel: 'Meeting ' + started.id, prNumber: null, prUrl: null, meetingId: started.id },
-            });
+            }));
             managedTabs.set(tabId, { session });
             seat.tabId = tabId;
             wireSessionEvents(tabId, session);
@@ -2122,7 +2137,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             await prepareMeetingReviewWorktree(runner, projectPath, area, commit);
             const tabId = 'tab-' + (nextTabSequence++);
             const session = new PtySession({ file: process.execPath, args: ['-e', 'setInterval(()=>{},1000)'], cwd: area.checkout, env: process.env, spawnPty: reviewerPty(tabId), discoverSessionIdFromOutput: false, monitorSessionPermissions: false, detectApprovals: false });
-            tabsState = createBackgroundTab(tabsState, {
+            setTabsState(createBackgroundTab(tabsState, {
               id: tabId,
               title: 'Review PR #1 · Claude Code',
               cli,
@@ -2138,7 +2153,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               launchWorktree: false,
               autoTitle: false,
               tempReviewer: { groupId: group.id, seatId: seat.id, hostTabId: null, cli, repository: 'owner/repo', prLabel: 'PR #1', prNumber: 1, prUrl: 'https://github.com/owner/repo/pull/1' },
-            });
+            }));
             managedTabs.set(tabId, { session });
             seat.tabId = tabId;
             seat.lifecycle = 'running';
@@ -2168,7 +2183,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           resetRuntimeForColdStartForTest: async () => {
             await stopAllSessions();
             await configWriteQueue.catch(() => {});
-            tabsState = { tabs: [], activeTabId: null };
+            setTabsState({ tabs: [], activeTabId: null });
             profilesWithSessionTabs.clear();
             unrestoredProfileTabs.clear();
             lastFocusedWorkspaceTab.clear();
@@ -2176,20 +2191,20 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             knownUnboundReviewerReservations.clear();
             unverifiedProvenanceLaunchIds.clear();
             currentRunReviewLaunchIds.clear();
-            startupConfigPending = false;
-            legacyTabSanitizationUnflushed = false;
-            configRecoveryHold = false;
-            configWritesBlocked = false;
+            setStartupConfigPending(false);
+            setLegacyTabSanitizationUnflushed(false);
+            setConfigRecoveryHold(false);
+            setConfigWritesBlocked(false);
             pendingFallbackExclusiveCreate = false;
             workflowStore?.close();
-            workflowStore = null;
-            workflowError = null;
-            reservations = null;
+            setWorkflowStore(null);
+            setWorkflowError(null);
+            setReservations(null);
             syncTabState();
           },
           runStartupConfigAndSweepForTest: async (options = {}) => {
             app.isReady = () => true;
-            startupConfigPending = true;
+            setStartupConfigPending(true);
             collectKnownReviewerSessionIds();
             if (options.earlySweepBeforeConfigRead) {
               await sweepReviewerAreas();
@@ -2235,7 +2250,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             })() : undefined;
             const { migrated, recovery } = await loadDesktopConfigWithRecovery(undefined, options.betweenReadAndRecovery, recoveryOps);
             const sanitized = sanitizeLegacyReviewerTabsInConfig(desktopConfig);
-            if (sanitized) legacyTabSanitizationUnflushed = true;
+            if (sanitized) setLegacyTabSanitizationUnflushed(true);
             syncWorkspaceState();
             if (options.betweenLoadAndStartupSave) {
               await options.betweenLoadAndStartupSave();
@@ -2248,7 +2263,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               await saveSettingsAtStartup(migrated || sanitized);
             } finally {
               persistConfig = originalPersist;
-              startupConfigPending = false;
+              setStartupConfigPending(false);
             }
             await sweepReviewerAreas();
             return { ...recovery, writesBlocked: configWritesBlocked };
@@ -2259,7 +2274,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const delivery=deliveryJournal.enqueue({sessionId:grant.sessionId,source:'github/interrupt',revision:'v1',scope:grant.id,text:'Automatic work'});
             deliveryJournal.begin(delivery.id,()=>true);deliveryJournal.submitted(delivery.id);
             const current=foreign?'${FORK}':grant.sessionId;
-            tabsState=setTabSessionId(tabsState,tabId,current);session.lastKnownSessionId=current;session.bindingState={kind:'bound',sessionId:current,deliveryReady:true};
+            setTabsState(setTabSessionId(tabsState,tabId,current));session.lastKnownSessionId=current;session.bindingState={kind:'bound',sessionId:current,deliveryReady:true};
             const timer=setTimeout(()=>{},100000);timer.unref();automaticTurns.set(tabId,{deliveryId:delivery.id,grant,session,timer,stopping:false,authorized:()=>false});
             interruptAutomatic(grant);endAutomatic(tabId,false);
           },
@@ -2287,7 +2302,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             meetingReviewers.failSeat(seat, seat.generation, 'Did not join.');
           },
           localReviewForTest: () => ({
-            ready() { guestsReady = true; nativeHosts.options.startReviewers = async () => 'Fixture reviewer'; },
+            ready() { setGuestsReady(true); nativeHosts.options.startReviewers = async () => 'Fixture reviewer'; },
             hostSeat(tabId) {
               const seat = nativeHosts.seatOf(tabId);
               return seat ? { id: seat.id, meetingId: seat.meetingId, closed: seat.closed, folder: seat.folder, native: seat.native === true } : null;
@@ -2324,7 +2339,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           guestMeetingForTest: () => ({
             tagTab(tabId, tag) { meetingTabTags.set(tag, tabId); },
             startHost(name, folder, coWork, topic, post) {
-              guestsReady = true;
+              setGuestsReady(true);
               const { seat } = guestMailbox.invite('', name, null, { kind: 'host', folder });
               const started = guestDeps.start(seat, topic, post, null, coWork);
               if ('error' in started) throw new Error(started.error);
@@ -2332,7 +2347,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               return { seatId: seat.id, meetingId: started.meetingId };
             },
             joinGuest(meetingId, name, tag) {
-              guestsReady = true;
+              setGuestsReady(true);
               const { seat } = guestMailbox.invite(meetingId, name, null);
               if (tag !== null) guestMailbox.setDesktopTag(seat, tag);
               const failure = guestDeps.join(seat);
@@ -2437,7 +2452,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               const seat = group?.requiredSeats.get(seatId);
               if (!group || !seat) throw new Error('Unknown seat');
               if (seat.tabId && tabsState.tabs.some((t) => t.id === seat.tabId)) {
-                tabsState = closeTab(tabsState, seat.tabId);
+                setTabsState(closeTab(tabsState, seat.tabId));
               }
               seat.tabId = null;
               tempReviewers.revokeSeat(seat, 'failed', 'failed before launch');
@@ -2525,9 +2540,9 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           beginQuit() { let prevented = false; app.emit('before-quit', { preventDefault() { prevented = true; } }); return prevented; },
           waitForQuit: async () => { await quitCleanupForTest; },
           configureGitHelperStop(stop) { gitHelper.stop = stop; },
-          configureGitPanelStop(dispose) { gitService = { dispose }; },
-          configureUsageStop(stop) { usageService = { stop, abort: async () => {} }; },
-          configureBlockedConfig(work) { configWriteQueue = work; },
+          configureGitPanelStop(dispose) { setGitService({ dispose }); },
+          configureUsageStop(stop) { setUsageService({ stop, abort: async () => {} }); },
+          configureBlockedConfig(work) { setConfigWriteQueue(work); },
           updateSessionId(id, sessionId, atStop = false) {
             const { session } = managedTabs.get(id)
             if (atStop) {
@@ -2553,7 +2568,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
                 profile.tabs = profile.tabs.filter(t => t.browserProfileId !== tab.browserProfileId)
               }
             }
-            if (mode === 'blocked') configWritesBlocked = true
+            if (mode === 'blocked') setConfigWritesBlocked(true)
             if (mode === 'write') persistConfig = async () => { throw new Error('ENOSPC') }
             if (mode === 'refuse') projectTools().releaseSession = async () => null
             if (mode === 'fail') session.stop = async () => { throw new Error('stop failed') }
@@ -2599,7 +2614,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           },
           async reloadToolPanels() {
             await projectToolService.dispose()
-            projectToolService = null
+            setProjectToolService(null)
             projectTools().showProject(desktopConfig.activeProfileId)
           },
           wslPaneRequest(profileId, ownerId, request) {
@@ -2637,13 +2652,13 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           },
           configureUpdate(flush, install, deb = null, openError = '', duringStage) {
             shell.openPath = async target => { shell.calls.push({ action: 'installer', target }); return openError; };
-            usageService = { flush, stop: flush, abort: async () => {}, pauseCollection() {}, resumeCollection() {}, noteSourceChanged() {}, associate() {}, collect: async () => {} }; updateController = { snapshot: { canInstall: true }, prepareInstall: async () => { duringStage?.(); return deb; }, install, installationDidNotQuit() {} }; },
+            setUsageService({ flush, stop: flush, abort: async () => {}, pauseCollection() {}, resumeCollection() {}, noteSourceChanged() {}, associate() {}, collect: async () => {} }); setUpdateController({ snapshot: { canInstall: true }, prepareInstall: async () => { duringStage?.(); return deb; }, install, installationDidNotQuit() {} }); },
           configureUsageUnavailable(phase) {
             const error = new UsageServiceUnavailableError('Usage worker repeatedly failed');
             if (phase === 'pause') usageService.pauseCollection = () => { throw error; };
             else usageService.flush = async () => { throw error; };
           },
-          configureClosePrompt() { closePromptWindow = { isDestroyed: () => false }; closePromptAbort = new AbortController(); },
+          configureClosePrompt() { setClosePromptWindow({ isDestroyed: () => false }); setClosePromptAbort(new AbortController()); },
           closePromptDismissed: () => closePromptWindow === null,
           promptClose(window, result) { dialog.showMessageBox = () => result; return promptForWindowClose(window); },
           answerMessageBoxes(response, beforeAnswer) { const asked = []; dialog.showMessageBox = async (owner, options) => { asked.push(options ?? owner); await beforeAnswer?.(); return { response }; }; return asked; },
@@ -2672,7 +2687,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           updateError: recoverUpdateAttempt,
           updateBusy: () => installInProgress,
           configureMaintenance() {
-            usageService = { associate() {}, flush: async () => { throw new Error('usage unavailable'); }, collect: async () => { throw new Error('backup disk full'); } };
+            setUsageService({ associate() {}, flush: async () => { throw new Error('usage unavailable'); }, collect: async () => { throw new Error('backup disk full'); } });
             state.resolution = { kind: 'direct', command: 'inert', prefixArgs: [], resolvedPath: null, version: '1.0.82', error: null };
             retryResolution = async () => { maintenanceCalls.push('retry-resolution'); return snapshot(); };
           },
@@ -2686,8 +2701,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           blockBrowserDispose,
           request: (name, ...args) => ipcMain.invoke(name, { senderFrame: { url: shellUrl() }, sender: mainWindow?.webContents }, ...args),
           async cleanup() {
-            linuxReviews?.close(); linuxReviews = undefined;
-            workflowAttentionReady=false;workflowNotifications.close();workflowResources.close();workflowError = 'test cleanup'; for(const run of automaticTurns.values())clearTimeout(run.timer);automaticTurns.clear();if(prPostTimer){clearInterval(prPostTimer);prPostTimer=null;}if(reviewQueueTimer){clearInterval(reviewQueueTimer);reviewQueueTimer=null;}reviewQueue=null;followups?.close();followups=null;prPosts?.close();prPosts=null;while(sweeping)await new Promise(r=>setTimeout(r,20));automations?.close();automations=null;workflowStore?.close(); workflowStore = null; clearTimeout(updateQuitTimer); await stopAllSessions();await desktopControl?.dispose();await projectToolService?.dispose();deliveryJournal?.close();deliveryJournal=null; scheduleError='test cleanup';scheduleStore?.close();scheduleStore=null;keepGoingLoops.clear();for(const timer of desktopSendChecks.values())clearTimeout(timer);desktopSendChecks.clear(); clearTimeout(meetingPumpTimer); await Promise.allSettled(meetingWrites.values()); await configWriteQueue; await quitCleanupForTest; await quitWorkForTest; await Promise.allSettled(diagnosticWrites); },
+            linuxReviews?.close(); setLinuxReviews(undefined);
+            setWorkflowAttentionReady(false);workflowNotifications.close();workflowResources.close();setWorkflowError('test cleanup'); for(const run of automaticTurns.values())clearTimeout(run.timer);automaticTurns.clear();if(prPostTimer){clearInterval(prPostTimer);prPostTimer=null;}if(reviewQueueTimer){clearInterval(reviewQueueTimer);reviewQueueTimer=null;}setReviewQueue(null);followups?.close();setFollowups(null);prPosts?.close();setPrPosts(null);while(sweeping)await new Promise(r=>setTimeout(r,20));automations?.close();setAutomations(null);workflowStore?.close(); setWorkflowStore(null); clearTimeout(updateQuitTimer); await stopAllSessions();await desktopControl?.dispose();await projectToolService?.dispose();deliveryJournal?.close();setDeliveryJournal(null); setScheduleError('test cleanup');scheduleStore?.close();setScheduleStore(null);keepGoingLoops.clear();for(const timer of desktopSendChecks.values())clearTimeout(timer);desktopSendChecks.clear(); clearTimeout(meetingPumpTimer); await Promise.allSettled(meetingWrites.values()); await configWriteQueue; await quitCleanupForTest; await quitWorkForTest; await Promise.allSettled(diagnosticWrites); },
         };
       `
     // Parts of main.ts live in main-*.ts and import shared state back from './main.js'. Build from the real file and
