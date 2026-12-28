@@ -14,6 +14,7 @@ import {
   type RecoveryOperations,
   resolveConfigRecovery,
 } from './config-recovery.js'
+import { automationSchedule } from './automation-schedule.js'
 import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { app } from 'electron'
@@ -31,6 +32,7 @@ import { configPath } from './main-paths.js'
 import { sanitizeLegacyReviewerTabsInConfig } from './main-reviewer-tasks.js'
 import { syncWorkspaceState } from './main-session-windows.js'
 import {
+  automations,
   cliQuotaService,
   configWritesBlocked,
   desktopConfig,
@@ -84,6 +86,8 @@ export function setWorkspaceUpgradeSource(value: typeof workspaceUpgradeSource):
 
 function useSettingsSnapshot(snapshot: DesktopConfigReadSnapshot, writesBlocked: boolean): void {
   setDesktopConfig(snapshot.config)
+  // An existing rule database opens before startup settings load. Imports and recovery also replace the snapshot.
+  automations?.setSchedule(automationSchedule(desktopConfig))
   setMultipleDocuments(desktopConfig.multipleDocuments)
   setConfigWritesBlocked(writesBlocked || !!snapshot.readOnlyReason)
   setSettingsWarning(snapshot.readOnlyReason ?? (writesBlocked ? 'Settings are read-only until recovery is complete.' : undefined))

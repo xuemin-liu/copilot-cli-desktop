@@ -143,6 +143,52 @@ if (!process.versions.electron) {
     }
     await ui('(async()=>{for(const tab of (await window.copilotDesktop.getState()).tabs) await window.copilotDesktop.unloadTab(tab.id)})()')
     try {
+      if (process.argv.includes('--git-navigation')) {
+        // Open the real Git tool window with two different diffs for the same path.
+        const git = (...args) => execFileSync('git', args, { cwd: workspace, stdio: 'pipe' })
+        const path = join(workspace, 'navigation.txt')
+        const lines = Array.from({ length: 360 }, (_, i) => `line ${i + 1}\n`)
+        await writeFile(path, lines.join(''))
+        git('add', 'navigation.txt')
+        git('-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-qm', 'baseline')
+        lines[1] = 'staged start\n'
+        lines[359] = 'staged end\n'
+        await writeFile(path, lines.join(''))
+        git('add', 'navigation.txt')
+        lines[120] = ''
+        lines[269] = 'working tree edit\n'
+        await writeFile(path, lines.join(''))
+        await ui(`window.copilotDesktop.toolsAction(${P}, {type:'add',kind:'git'})`)
+        const tab = (await project()).tabs.find(item => item.kind === 'git')
+        const { webContents: contents } = await popOut(tab.id, 'Git navigation')
+        const entries = `[...document.querySelectorAll('.git-entry')].filter(button => button.innerText.includes('navigation.txt'))`
+        await until(`${entries}.length === 2`, 'staged and working tree entries in the detached panel', contents)
+        const count = 'document.querySelector(".git-change-count")?.innerText'
+        const next = 'document.querySelector(\'[aria-label="Next change"]\')'
+        const visible = text => `(() => {
+          const row = [...document.querySelectorAll('.git-diff-code')].find(line => line.textContent === ${JSON.stringify(text)})
+          const view = document.querySelector('.git-diff-lines').getBoundingClientRect()
+          return row && row.getBoundingClientRect().top >= view.top && row.getBoundingClientRect().bottom <= view.bottom
+        })()`
+        await run(contents, `${entries}[0].click()`)
+        await until('document.querySelector(".git-diff-side")?.innerText === "staged" && document.querySelector(".git-diff-lines")', 'staged changes only', contents)
+        assert.equal(await run(contents, `!!${next}`), false)
+        await run(contents, 'document.querySelector(".git-diff-whole-file").click()')
+        await until(`${count} === '2 changes' && document.querySelectorAll('.git-change-marker').length === 2`, 'staged whole file', contents)
+        await run(contents, 'document.querySelectorAll(".git-change-marker")[1].click()')
+        await until(`${count} === '2 of 2' && ${visible('+staged end')}`, 'staged marker at the end', contents)
+        await run(contents, `${next}.click()`)
+        await until(`${count} === '1 of 2' && ${visible('+staged start')}`, 'wrap to first staged edit', contents)
+        await run(contents, `${entries}[1].click()`)
+        await until(`${count} === '2 changes' && document.querySelector('.git-change-deletion')`, 'new working tree destinations', contents)
+        await run(contents, `${next}.click()`)
+        await until(`${count} === '1 of 2' && ${visible('-line 121')}`, 'deleted line in the working tree', contents)
+        await run(contents, 'document.querySelectorAll(".git-change-marker")[1].click()')
+        await until(`${count} === '2 of 2' && ${visible('+working tree edit')}`, 'working tree replacement', contents)
+        assert.equal(await run(contents, '!!document.querySelector(".git-diff-cursor")'), false)
+        console.log('Detached Git window passed staged and working tree change navigation.')
+        return
+      }
       // ---- Terminal with a split pane -------------------------------------------------------------------
       await ui(`window.copilotDesktop.toolsAction(${P}, {type:'add',kind:'local'})`)
       const terminal = (await project()).tabs.find(tab => tab.kind === 'local')

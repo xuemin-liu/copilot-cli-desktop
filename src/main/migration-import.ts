@@ -157,7 +157,8 @@ export async function planMigrationImport(archive: MigrationArchive, roots: Migr
       const problem = before && workspaceConfigProblem(previous, current)
       if (problem) throw new Error(problem)
       const merged = { ...current }
-      for (const key of ['closeBehavior', 'trayEnabled', 'notifications', 'automaticUpdateChecks', 'worktreeTimeoutMinutes', 'gitReadTimeoutSeconds', 'gitFetchTimeoutSeconds', 'worktreeCleanup'] as const) {
+      for (const key of ['closeBehavior', 'trayEnabled', 'notifications', 'automaticUpdateChecks', 'worktreeTimeoutMinutes', 'gitReadTimeoutSeconds', 'gitFetchTimeoutSeconds', 'worktreeCleanup',
+        'automationRuleLimit', 'automationDiscoverySeconds', 'automationRetrySeconds'] as const) {
         if (!(key in rawIncoming)) continue
         const value = incoming[key]
         if (addChange(`${file.path}#${key}`, `${target} → ${key}`, 'desktop', before ? jsonBytes(current[key]) : null, jsonBytes(value), `Incoming: ${JSON.stringify(value)}`, true)) Object.assign(merged, { [key]: value })

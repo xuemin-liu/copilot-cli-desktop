@@ -300,6 +300,7 @@ export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,polling,
     <ul>{rules.map(rule=><li key={rule.id}><strong>{rule.repository} · {rule.template}</strong><p>{rule.delivery?deliveryDescription(rule.delivery):rule.pullReview?reviewDescription(rule.pullReview):'Read-only investigation'}</p>
       {rule.delivery&&<p>{deliveryNotice} Pause leaves opened tabs running.</p>}
       {rule.pullReview&&<p>Interactive session · posts one review. Pause leaves opened tabs running.</p>}
+      {rule.nextCheckAt!==undefined&&<p>Next discovery check no earlier than {new Date(rule.nextCheckAt).toLocaleString()}</p>}
       <p>{rule.mode}{rule.health!==rule.mode?' · '+rule.health:''} · actors: {rule.actors.map(a=>a.login).join(', ')}</p>
       <RuleLimits key={rule.revision+'-'+rule.capacity?.version} rule={rule} pending={pending} run={run} projectName={profiles.find(p=>p.id===rule.projectId)?.name??'this project'}/>
       {rule.mode==='automatic'&&rule.capacity&&rule.capacity.active>=rule.capacity.limit&&<p role="status">All project slots are in use. New work waits for a free slot.</p>}
@@ -336,6 +337,7 @@ export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,polling,
       {startable&&<button disabled={pending||paused||issuePaused} type="button" onClick={()=>run(()=>window.copilotDesktop.automationAction(p.id,'start'))}>{p.delivery?'Start issue fix':p.pullReview?'Start PR review':'Start selected preview'}</button>}
       {!p.delivery&&!p.pullReview&&p.sessionId&&<WorkflowSessionLink sessionId={p.sessionId} tabs={tabs} tasks={tasks}
         linuxProject={rule?.owner ? rule.projectId : undefined} label="Open task session" onError={setFailure} />}
+      {startable&&p.nextRetryAt!==undefined&&<p>Next retry check no earlier than {new Date(p.nextRetryAt).toLocaleString()}</p>}
       {startable&&p.waitUntil!==undefined&&<p role="status">This rule reached its daily limit. This one waits until {new Date(p.waitUntil).toLocaleString()} and is checked again before it starts.</p>}
       {p.state==='limit'&&<p role="status">Skipped under the former lifetime limit.</p>}
       {p.state==='uncertain'&&p.checkoutFailure&&<p role="status">{checkoutMessage(p.checkoutFailure)}</p>}
