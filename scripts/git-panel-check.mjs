@@ -244,6 +244,7 @@ if (!process.versions.electron) {
       preload: join(process.cwd(), 'dist', 'src', 'preload', 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false } })
     let drafts, holdStatus, prepared, removeNote
     let sends = 0, preparing = false, notesRequest
+    let stagedNotesReads = 0
     let unsentText = '', dismissedUnsent
     const lineRequests = []
     const noteAttempts = []
@@ -276,7 +277,10 @@ if (!process.versions.electron) {
       })
       let seeded = false
       ipcMain.handle('desktop:git-notes-get', async (event, profileId, repoId, path, staged, wholeFile) => {
-        if (path === 'b.txt' && staged) return notes.getFileNotes(profileId, event.sender.id, repoId, path, staged, wholeFile)
+        if (path === 'b.txt' && staged) {
+          if (++stagedNotesReads === 1) return { notes: [], withheldReason: 'unavailable' }
+          return notes.getFileNotes(profileId, event.sender.id, repoId, path, staged, wholeFile)
+        }
         if (path !== 'a.txt' || staged) return { notes: [] }
         if (!seeded) {
           notes.reportDiffContext(event.sender.id, { profileId, toolTabId: GIT_TAB, repoId, path, staged, wholeFile })
@@ -1761,6 +1765,11 @@ ${point.missing}`)
       assert.match(message, /### b\.txt/)
       await clickByText('.git-entry', 'b.txt')
       await until('document.querySelector(".git-diff-lines")?.innerText.includes("buzz")', 'staged diff')
+      const retryNotice = 'document.querySelector(".git-diff-area")?.innerText.includes("Refresh the diff")'
+      await until(retryNotice, 'transient AI notes failure')
+      await click('button[aria-label="Rescan repositories"]')
+      await until('document.querySelector(".git-diff-lines")?.innerText.includes("buzz") && !' + retryNotice, 'rescan retries notes on an unchanged diff')
+      assert.ok(stagedNotesReads >= 2)
       await click('.git-diff-whole-file')
       await until('document.querySelector(".git-diff-lines")?.innerText.includes("bee")', 'whole file loaded')
       const wholeNotice = 'document.querySelector(".git-diff-area")?.innerText.includes("Turn off Whole file")'

@@ -120,7 +120,7 @@ export interface GitCommitHead {
 export type GitDiffKind = 'text' | 'binary' | 'directory' | 'too-large' | 'empty'
 
 export type GitNotesWithheldReason =
-  | 'sensitive-path' | 'combined-diff' | 'diff-truncated' | 'whole-file-truncated' | 'snapshot-mismatch' | 'unavailable'
+  | 'sensitive-path' | 'combined-diff' | 'ambiguous-lines' | 'diff-truncated' | 'whole-file-truncated' | 'snapshot-mismatch' | 'unavailable'
 
 /** Internal Host/WSL result. Only the selected display and its redactions cross the worker boundary. */
 export interface GitNotesDiff extends GitDiffView {

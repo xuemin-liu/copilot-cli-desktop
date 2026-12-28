@@ -62,7 +62,14 @@ test('inspection matches suppressed blank context, no-newline markers, metadata 
   const add = 'diff --git a/a b/a\nnew file mode 100644\n--- /dev/null\n+++ b/a\n@@ -0,0 +1 @@\n+++i;\n\\ No newline at end of file\n'
   const del = 'diff --git a/z b/z\ndeleted file mode 100644\n--- a/z\n+++ /dev/null\n@@ -1 +0,0 @@\n---i;\n'
   for (const text of [mode, add + del, del + add]) assert.equal((await inspect(text, text)).withheldReason, null)
-  assert.equal((await inspect(add + add, add + add)).withheldReason, 'snapshot-mismatch')
+  const binary = 'diff --git a/b b/b\nnew file mode 100644\nindex 0000000..1234567\nBinary files /dev/null and b/b differ\n'
+  for (const mixed of [binary + del, del + binary]) {
+    assert.equal((await inspect(mixed, mixed)).withheldReason, null)
+    assert.equal((await inspect(mixed, mixed.replace('b/b differ', 'b/y differ'))).withheldReason, 'snapshot-mismatch')
+  }
+  // A staged copy plus an edit to its source has two new sides, even when both reads agree.
+  assert.equal((await inspect(add + changes, add + complete)).withheldReason, 'ambiguous-lines')
+  assert.equal((await inspect(add + add, add + add)).withheldReason, 'ambiguous-lines')
 })
 
 test('a complete whole or untracked view is its own input, and the panel display cap still withholds partial views', async () => {
@@ -78,6 +85,11 @@ test('a complete whole or untracked view is its own input, and the panel display
   for (const wholeFile of [true, false]) {
     const result = await inspect(whole, '', { wholeFile, onRead, view: { truncated: true } })
     assert.equal(result.withheldReason, wholeFile ? 'whole-file-truncated' : 'diff-truncated')
+    const clipped = await inspect(untracked, '', { untracked: true, wholeFile, onRead, view: { truncated: true } })
+    assert.equal(clipped.withheldReason, 'diff-truncated')
+    const oversized = await inspect('', '', { untracked: true, wholeFile, onRead, view: { kind: 'too-large', truncated: true } })
+    assert.equal(oversized.withheldReason, null)
+    assert.equal(oversized.truncated, true)
   }
   assert.equal(reads, 0)
 })

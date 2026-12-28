@@ -390,6 +390,7 @@ export function gitNotesWithheldMessage(reason: GitNotesWithheldReason): string 
   switch (reason) {
     case 'sensitive-path': return 'This file or its original path may contain secrets.'
     case 'combined-diff': return 'AI notes cannot verify lines in a combined conflict diff.'
+    case 'ambiguous-lines': return 'Multiple files in this diff share line numbers. AI notes cannot tell which file a line belongs to.'
     case 'snapshot-mismatch': return 'The Git diff and whole file did not match. Refresh the diff and try again.'
     case 'diff-truncated': return 'The selected diff is too large to verify. Try staging a smaller change.'
     case 'whole-file-truncated': return 'The whole file is too large to verify for AI notes.'

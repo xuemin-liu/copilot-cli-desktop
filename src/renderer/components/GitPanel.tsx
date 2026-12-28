@@ -1922,6 +1922,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
           onClick={() => {
             // A successful scan may return identical metadata and otherwise never retry the failed read.
             if (currentStatusError) setStatusRetry(count => count + 1)
+            setNotesReload(count => count + 1)
             setBranchReload(count => count + 1)
             rescan()
           }}>↻</button>

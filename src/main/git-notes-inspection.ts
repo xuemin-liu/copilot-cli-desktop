@@ -49,7 +49,9 @@ class DiffReader {
       if (this.whole) {
         // The scan limit is smaller than Git's context argument. A complete side has just
         // one contiguous range. --no-renames can give us a deletion and an addition in either order.
-        if (hunk || (next.oldLeft && this.oldSeen) || (next.newLeft && this.newSeen)) mismatch()
+        if (hunk) mismatch()
+        // A copy and its modified source can both contribute new lines. A side and line alone cannot identify the file.
+        if ((next.oldLeft && this.oldSeen) || (next.newLeft && this.newSeen)) throw new InspectionFailure('ambiguous-lines')
         if (next.oldNext !== (next.oldLeft ? 1 : 0) || next.newNext !== (next.newLeft ? 1 : 0)) tooLarge()
         this.oldSeen ||= next.oldLeft > 0
         this.newSeen ||= next.newLeft > 0
@@ -58,7 +60,8 @@ class DiffReader {
       return null
     }
     if (text.startsWith('diff --git ')) this.hunk = null
-    else if (hunk || !/^(?:index |--- |\+\+\+ |(?:old|new|new file|deleted file) mode )/.test(text)) mismatch()
+    // Attributes can make one half of a rename binary. Compare its marker exactly like the other headers.
+    else if (hunk || !/^(?:index |--- |\+\+\+ |(?:old|new|new file|deleted file) mode |Binary files .+ differ$)/.test(text)) mismatch()
     return { text, kind: 'meta', oldLine: null, newLine: null, position: null }
   }
 
@@ -180,8 +183,8 @@ export async function inspectNotesDiff(
   const withhold = (withheldReason: GitNotesWithheldReason | null): GitNotesDiff => ({ ...view, withheldReason, redactedKeys: [] })
   if (looksSensitivePath(view.path) || (entry.originalPath && looksSensitivePath(entry.originalPath))) return withhold('sensitive-path')
   if (entry.kind === 'unmerged' || /^(?:diff --(?:cc|combined) |@{3,} )/m.test(view.text)) return withhold('combined-diff')
-  if (view.truncated) return withhold(wholeFile ? 'whole-file-truncated' : 'diff-truncated')
   if (view.kind !== 'text') return withhold(null)
+  if (view.truncated) return withhold(wholeFile && entry.kind !== 'untracked' ? 'whole-file-truncated' : 'diff-truncated')
 
   try {
     const complete = wholeFile || entry.kind === 'untracked'
