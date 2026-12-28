@@ -947,6 +947,570 @@ function issueQueue(h:Awaited<ReturnType<typeof setup>>){
   }
 }
 
+function reviewerPool(h:Awaited<ReturnType<typeof setup>>,required:(project:string)=>number=()=>2){
+  const pool={free:0,limit:8,available:()=>pool.free,groupLimit:()=>pool.limit,refusal:()=>null,required}
+  h.host.reviewers=pool
+  return pool
+}
+
+function deliveryQueue(h:Awaited<ReturnType<typeof setup>>){
+  const assign=issueQueue(h)
+  const seats=new Map<string,number>()
+  const pool=reviewerPool(h,project=>seats.get(project)??2)
+  const attempts:string[]=[]
+  h.host.launch=async(rule,event,authorized,_reserve,_recheck,_checkpoint,check)=>{
+    check!()
+    assert.ok(authorized())
+    attempts.push(rule.projectId+'/'+event.key.split('/').at(-1))
+    return {deliveryBranch:'desktop-delivery'}
+  }
+  async function add(project='project',size=2,automatic=true){
+    seats.set(project,size)
+    await h.store.configure(project,'owner/repo','assigned-issue',['assigner'],undefined,deliveryChoice)
+    const rule=h.store.rules().at(-1)!
+    if(automatic)await h.store.setMode(rule.id,'automatic',rule.revision)
+    return h.store.rules().find(r=>r.id===rule.id)!
+  }
+  return {pool,add,assign,attempts}
+}
+
+test('a partial reviewer group waits without repeated setup, writes or budget use and unrelated work proceeds',async()=>fixture(async h=>{
+  const {pool,add,assign,attempts}=deliveryQueue(h)
+  const delivery=await add()
+  await h.store.configure('other','owner/repo','default-ci',['actions'])
+  await h.store.setMode(h.store.rules().find(r=>!r.delivery)!.id,'automatic')
+  const launch=h.host.launch
+  h.host.launch=async(...args)=>args[0].delivery?launch(...args):{sessionId:'ci',taskId:'ci'}
+  let writes=0,reads=0
+  h.host.changed=()=>{writes++}
+  const api=h.host.api
+  h.host.api=async(path,paged)=>{reads++;return api(path,paged)}
+  pool.free=1
+  const stale=assign(1)
+  assign(2);assign(3);h.fail(1);h.advance()
+  await h.store.tick()
+  assert.equal(h.store.previews().find(p=>!p.delivery)?.state,'started')
+  const waiting=()=>h.store.previews().filter(p=>p.ruleId===delivery.id).reverse()
+  assert.equal(waiting().length,3)
+  for(const p of waiting()){
+    assert.equal(p.state,'preview')
+    assert.match(p.refusal!,/Waiting for 2 hidden reviewer slots/)
+  }
+  const before={writes,reads}
+  for(let i=0;i<4;i++){h.advance(10000);await h.store.tick()}
+  assert.deepEqual({writes,reads},before)
+  assert.deepEqual(attempts,[])
+  const usage=()=>h.store.rules().find(r=>r.id===delivery.id)!
+  assert.equal(usage().launches,0)
+  assert.equal(usage().dayLaunches,0)
+  stale.assignees=[]
+  pool.free=2
+  await h.store.tick()
+  assert.deepEqual(waiting().map(p=>p.state),['stale','started','preview'])
+  assert.equal(waiting()[0]!.refusal,undefined)
+  assert.equal(waiting()[1]!.refusal,undefined)
+  assert.deepEqual(attempts,['project/2'])
+  await h.store.tick()
+  assert.deepEqual(attempts,['project/2','project/3'])
+  assert.equal(usage().dayLaunches,2)
+}))
+
+for(const outcome of ['fits','partial','paused','busy','delayed'] as const)
+  test('reviewer seats go to the oldest eligible full group across rules: '+outcome,async()=>fixture(async h=>{
+    const {pool,add,assign,attempts}=deliveryQueue(h)
+    const older=await add('older',3)
+    assign(1)
+    await h.store.tick()
+    await add('younger',2)
+    h.advance()
+    assign(2)
+    await h.store.tick()
+    if(outcome==='paused')await h.store.setPaused(true,'older')
+    if(outcome==='busy')h.host.ready=project=>project!=='older'
+    if(outcome==='delayed'){
+      pool.free=3
+      const launch=h.host.launch
+      h.host.launch=async()=>{throw new AutomationLaunchRefused('Git unavailable')}
+      for(const p of h.store.previews().filter(p=>p.ruleId===older.id))await h.store.startPreview(p.id)
+      h.host.launch=launch
+    }
+    // Updating the older rule puts its row last. Within a rule ties use preview insertion order.
+    h.store.setLimits(older.id,older.revision,'',1,1,true)
+    assert.equal(h.store.rules()[0]!.projectId,'younger')
+    pool.free=outcome==='partial'?2:3
+    await h.store.tick()
+    assert.deepEqual(attempts,[outcome==='fits'?'older/1':'younger/2'])
+    if(outcome==='fits'){
+      await h.store.tick()
+      assert.deepEqual(attempts,['older/1','younger/2'],'exhausted older rule yields')
+    }
+  }))
+
+for(const shared of [false,true])test('older deliveries share only the available project slots when taking priority for reviewers, two rules='+shared,async()=>fixture(async h=>{
+  const {pool,add,assign,attempts}=deliveryQueue(h)
+  const older=await add('older',3)
+  const other=shared?await add('older',3):undefined
+  assign(1);assign(2)
+  await h.store.tick()
+  await add('younger',3)
+  h.advance(1);assign(3)
+  await h.store.tick()
+  h.store.setLimits(older.id,older.revision,'',shared?1:3,shared?2:1,true)
+  if(other)h.store.setLimits(other.id,other.revision,h.store.projectLimits('older').version,1,2,true)
+  assert.equal(h.store.rules()[0]!.projectId,'younger')
+  const active=(project:string)=>(shared&&project==='older'?1:0)+attempts.filter(attempt=>attempt.startsWith(project+'/')).length
+  h.host.capacity=project=>({active:active(project),tabLimit:10})
+  h.host.ready=project=>active(project)<h.store.projectLimits(project).limit
+  pool.free=8
+  await h.store.tick()
+  assert.deepEqual(attempts.sort(),['older/1','younger/3'])
+  assert.equal(h.store.previews().find(p=>p.key.endsWith('/3'))!.refusal,undefined)
+}))
+
+test('reviewer availability gives the last project slot to the older rule even when both groups fit',async()=>fixture(async h=>{
+  const {pool,add,assign,attempts}=deliveryQueue(h)
+  const older=await add()
+  assign(1)
+  await h.store.tick()
+  const younger=await add()
+  h.advance(1);assign(2)
+  await h.store.tick()
+  h.store.setLimits(older.id,older.revision,'',3,1,true)
+  assert.equal(h.store.rules()[0]!.id,younger.id)
+  h.host.capacity=()=>({active:attempts.length,tabLimit:10})
+  h.host.ready=()=>attempts.length===0
+  pool.free=8
+  await h.store.tick()
+  assert.deepEqual(attempts,['project/1'])
+}))
+
+test('manual delivery reports a project that became busy during assignment revalidation',async()=>fixture(async h=>{
+  const {pool,add,assign,attempts}=deliveryQueue(h)
+  await add('manual',2,false)
+  assign(1)
+  await h.store.tick()
+  pool.free=2
+  h.block(async()=>{h.host.ready=()=>false})
+  const id=h.store.previews()[0]!.id
+  await assert.rejects(h.store.startPreview(id),/available project slots/)
+  assert.equal(h.store.rules()[0]!.launches,0)
+  h.host.ready=()=>true
+  await h.store.startPreview(id)
+  assert.deepEqual(attempts,['manual/1'])
+}))
+
+test('a repeated reviewer shortage clears an expired daily limit notice once',async()=>fixture(async h=>{
+  const {pool,add,assign}=deliveryQueue(h)
+  const rule=await add()
+  h.store.setLimits(rule.id,rule.revision,'',1,2,true)
+  assign(1);assign(2)
+  await h.store.tick()
+  const second=()=>h.store.previews().find(p=>p.key.endsWith('/2'))!
+  const refusal=second().refusal
+  assert.match(refusal!,/Waiting for 2/)
+  pool.free=2
+  await h.store.tick()
+  assert.ok(second().waitUntil)
+  pool.free=0
+  h.advance(86400000)
+  await h.store.tick()
+  assert.equal(second().waitUntil,undefined)
+  assert.equal(second().refusal,refusal)
+  let writes=0
+  h.host.changed=()=>{writes++}
+  await h.store.tick()
+  assert.equal(writes,0)
+}))
+
+test('reviewer availability respects each group limit and wakes a larger group on a settings change',async t=>fixture(async h=>{
+  const {pool,add,assign,attempts}=deliveryQueue(h)
+  const older=await add('older',3)
+  assign(1)
+  await h.store.tick()
+  const younger=await add('younger',2)
+  h.store.setLimits(younger.id,younger.revision,'',3,3,true)
+  h.advance(1)
+  assign(2);assign(3);assign(4)
+  await h.store.tick()
+  h.store.setLimits(older.id,older.revision,'',1,1,true)
+  pool.free=4
+  pool.limit=2
+  t.mock.timers.enable({apis:['setTimeout']})
+  h.store.start()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(attempts,['younger/2','younger/3'])
+  assert.equal(h.store.rules().find(r=>r.id===older.id)!.dayLaunches,0)
+  // The third waiting pair still sees four shared slots. Only the group of three sees an increase.
+  pool.limit=3
+  h.store.reviewerCapacityChanged()
+  t.mock.timers.tick(1)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(attempts,['younger/2','younger/3','older/1'])
+}))
+
+for(const stale of [true,false])test('reviewer availability wakes an issue that yielded priority, older issue stale='+stale,async t=>fixture(async h=>{
+  const {pool,add,assign,attempts}=deliveryQueue(h)
+  const older=await add('older')
+  const issue=assign(1)
+  await h.store.tick()
+  await add('younger')
+  h.advance(1)
+  assign(2)
+  await h.store.tick()
+  h.store.setLimits(older.id,older.revision,'',1,1,true)
+  if(stale)issue.assignees=[]
+  pool.free=2
+  t.mock.timers.enable({apis:['setTimeout']})
+  h.store.start()
+  await new Promise(resolve=>setImmediate(resolve))
+  if(!stale){
+    assert.deepEqual(attempts,['older/1'])
+    pool.free=4
+    h.store.reviewerCapacityChanged()
+  }
+  t.mock.timers.tick(1)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(attempts,stale?['younger/2']:['older/1','younger/2'])
+}))
+
+for(const limit of ['worker','daily','neither'] as const)
+  test('parallel Linux reviewer priority accounts for the start in progress, limiting factor: '+limit,async()=>fixture(async h=>{
+    const {pool,add,assign,attempts}=deliveryQueue(h)
+    h.host.source=async project=>({api:h.host.api,owner:(project==='older'?'1':'2').repeat(64)})
+    const older=await add('older',3)
+    h.store.setLimits(older.id,older.revision,'',limit==='daily'?1:3,limit==='worker'?1:3,true)
+    assign(1);assign(2)
+    await h.store.tick()
+    await add('younger',3)
+    h.advance(1);assign(3)
+    await h.store.tick()
+    const active=(project:string)=>attempts.filter(attempt=>attempt.startsWith(project+'/')).length
+    h.host.capacity=project=>({active:active(project),tabLimit:10})
+    h.host.ready=project=>active(project)<h.store.projectLimits(project).limit
+    assert.equal(h.store.rules()[0]!.projectId,'older')
+    pool.free=8
+    await h.store.tick()
+    // The second older issue deserves priority only if the first leaves it a worker and a daily start.
+    assert.deepEqual(attempts.sort(),['older/1',limit==='neither'?'older/2':'younger/3'])
+  }))
+
+test('parallel Linux reviewer priority does not count a reserved start or active worker twice',async()=>fixture(async h=>{
+  const {pool,add,assign,attempts}=deliveryQueue(h)
+  let claimed!:()=>void,delay=false
+  const worker=new Promise<void>(resolve=>{claimed=resolve})
+  h.host.source=async project=>{
+    if(delay&&project==='younger')await worker
+    return {api:h.host.api,owner:(project==='older'?'1':'2').repeat(64)}
+  }
+  const older=await add('older',3)
+  h.store.setLimits(older.id,older.revision,'',2,2,true)
+  assign(1);assign(2)
+  await h.store.tick()
+  await add('younger',3)
+  h.advance(1);assign(3)
+  const launch=h.host.launch
+  h.host.capacity=project=>({active:attempts.filter(s=>s.startsWith(project+'/')).length,tabLimit:10})
+  h.host.launch=async(...args)=>{
+    const result=await launch(...args)
+    // The host now counts the first worker. Discover issue 3 while its checkout is still being made.
+    claimed()
+    await new Promise(resolve=>setImmediate(resolve))
+    return result
+  }
+  delay=true
+  pool.free=8
+  await h.store.tick()
+  assert.deepEqual(attempts,['older/1','older/2'])
+  assert.match(h.store.previews().find(p=>p.key.endsWith('/3'))!.refusal!,/older issue delivery/)
+}))
+
+for(const free of [3,4])test('parallel Linux delivery requests share '+free+' seats and never retry an uncertain start',async()=>fixture(async h=>{
+  const {pool,add,assign,attempts}=deliveryQueue(h)
+  pool.limit=2 // Per-group limits do not cap the total number of reviewers across groups.
+  h.host.source=async project=>({
+    owner:(project==='one'?'1':'2').repeat(64),
+    api:async(path,paged)=>{
+      if(path===issueList){
+        const [issues]=await h.host.api(path,paged) as {number:number}[][]
+        return [issues!.filter(issue=>issue.number===(project==='one'?1:2))]
+      }
+      return h.host.api(path,paged)
+    },
+  })
+  await add('one')
+  await add('two')
+  assign(1);assign(2)
+  await h.store.tick()
+  const launch=h.host.launch
+  let concurrent=0,peak=0
+  h.host.launch=async(...args)=>{
+    peak=Math.max(peak,++concurrent)
+    await new Promise(resolve=>setImmediate(resolve))
+    concurrent--
+    const result=await launch(...args)
+    if(attempts.length===1)throw new Error('Lost receipt')
+    return result
+  }
+  pool.free=free
+  await h.store.tick()
+  assert.equal(peak,Math.floor(free/2))
+  assert.equal(attempts.length,peak)
+  await h.store.tick()
+  assert.deepEqual(attempts.sort(),['one/1','two/2'])
+  assert.deepEqual(h.store.previews().map(p=>p.state).sort(),['started','uncertain'])
+  assert.deepEqual(h.store.rules().map(r=>r.dayLaunches),[1,1])
+}))
+
+test('concurrent manual and automatic delivery attempts share holds, released on cancellation',async()=>fixture(async h=>{
+  const {pool,add,assign,attempts}=deliveryQueue(h)
+  const manual=await add('manual',2,false)
+  assign(1)
+  await h.store.tick()
+  await add('auto')
+  assign(2)
+  pool.free=3
+  let started!:()=>void,finish!:()=>void
+  const reading=new Promise<void>(resolve=>{started=resolve})
+  h.block(async()=>{started();await new Promise<void>(resolve=>{finish=resolve})})
+  const first=h.store.startPreview(h.store.previews()[0]!.id)
+  await reading
+  try{
+    await h.store.tick()
+    assert.deepEqual(attempts,[])
+    assert.match(h.store.previews().find(p=>p.ruleId!==manual.id)!.refusal!,/Waiting/)
+    await h.store.setPaused(true,'manual')
+    await h.store.setPaused(false,'manual')
+  }finally{finish();await first}
+  await h.store.tick()
+  assert.deepEqual(attempts,['auto/2'])
+  assert.equal(h.store.rules().find(r=>r.id===manual.id)!.launches,0)
+}))
+
+for(const manual of [false,true])test('losing reviewer seats in preflight refunds ownership without a new launch delay, manual='+manual,async()=>fixture(async h=>{
+  const {pool,add,assign,attempts}=deliveryQueue(h)
+  await add('project',2,!manual)
+  assign(1)
+  await h.store.tick()
+  const preview=()=>h.store.previews()[0]!
+  if(manual)await assert.rejects(h.store.startPreview(preview().id),/Waiting for 2/)
+  const launch=h.host.launch
+  h.host.launch=async(...args)=>{pool.free=1;return launch(...args)}
+  pool.free=2
+  if(manual)await assert.rejects(h.store.startPreview(preview().id),/Waiting for 2/)
+  else await h.store.tick()
+  assert.equal(preview().state,'preview')
+  assert.match(preview().refusal!,/Waiting for 2/)
+  assert.equal(h.store.rules()[0]!.launches,0)
+  assert.equal(h.store.rules()[0]!.dayLaunches,0)
+  h.host.launch=launch
+  pool.free=2
+  await h.store.tick()
+  if(manual){
+    assert.deepEqual(attempts,[])
+    await h.store.startPreview(preview().id)
+  }
+  assert.deepEqual(attempts,['project/1'])
+  assert.equal(h.store.rules()[0]!.launches,1)
+  assert.equal(preview().refusal,undefined)
+}))
+
+for(const when of ['during a tick','idle','missed notification','stopped'] as const)
+  test('reviewer availability coalesces through the scheduler: '+when,async t=>fixture(async h=>{
+    const {pool,add,assign,attempts}=deliveryQueue(h)
+    await add()
+    assign(1)
+    const flush=()=>new Promise<void>(resolve=>setImmediate(resolve))
+    t.mock.timers.enable({apis:['setTimeout']})
+    let passes=0
+    h.host.closeCompleted=async()=>{passes++}
+    const release=()=>{
+      pool.free=2
+      for(let i=0;i<4;i++)h.store.reviewerCapacityChanged()
+    }
+    h.host.changed=()=>{
+      if(when==='during a tick'&&h.store.previews()[0]?.refusal)release()
+    }
+    h.store.reviewerCapacityChanged()
+    t.mock.timers.tick(1)
+    await flush()
+    assert.equal(passes,0,'no wake before startup')
+    h.store.start()
+    h.store.start()
+    await flush()
+    assert.equal(passes,1)
+    if(when==='idle'){
+      pool.free=1
+      h.store.reviewerCapacityChanged()
+      t.mock.timers.tick(1)
+      await flush()
+      assert.equal(passes,1,'the group still does not fit')
+    }
+    if(when==='missed notification'){
+      pool.free=2
+      t.mock.timers.tick(9999)
+      await flush()
+    }else if(when!=='during a tick')release()
+    assert.equal(passes,1,'no synchronous re-entry')
+    if(when==='stopped'){h.store.stop();release()}
+    t.mock.timers.tick(1)
+    await flush()
+    t.mock.timers.tick(1)
+    await flush()
+    assert.equal(passes,when==='stopped'?1:2)
+    assert.deepEqual(attempts,when==='stopped'?[]:['project/1'])
+    assert.equal(h.store.failed,false)
+    h.store.stop()
+    t.mock.timers.tick(20000)
+    await flush()
+    assert.equal(passes,when==='stopped'?1:2)
+  }))
+
+for(const refused of [false,true])test('an issue already starting cannot claim priority twice or wake the scheduler repeatedly, refused='+refused,async t=>fixture(async h=>{
+  const {pool,add,assign,attempts}=deliveryQueue(h)
+  const manual=await add('manual',3,false)
+  const older=await add('older',3)
+  assign(1)
+  await h.store.tick()
+  await add('younger',3)
+  h.advance(1)
+  assign(2)
+  await h.store.tick()
+  // Run younger first. The other copy of issue 1 would leave fewer than three seats for issue 2.
+  h.store.setLimits(older.id,older.revision,'',1,1,true)
+  pool.free=8
+  let finish!:()=>void,passes=0
+  const launch=h.host.launch
+  h.host.launch=async(...args)=>{
+    if(args[0].id===manual.id){
+      await new Promise<void>(resolve=>{finish=resolve})
+      if(refused)throw new AutomationLaunchRefused('Git unavailable')
+    }
+    return launch(...args)
+  }
+  h.host.closeCompleted=async()=>{passes++}
+  const flush=()=>new Promise<void>(resolve=>setImmediate(resolve))
+  t.mock.timers.enable({apis:['setTimeout']})
+  const first=h.store.startPreview(h.store.previews().find(p=>p.ruleId===manual.id)!.id)
+  await flush()
+  try{
+    h.store.start()
+    await flush()
+    const reads=h.reads()
+    t.mock.timers.tick(1)
+    await flush()
+    assert.equal(passes,1)
+    assert.equal(h.reads(),reads)
+    assert.deepEqual(attempts,['younger/2'])
+  }finally{finish();await first}
+  // A refusal gives the claim back immediately. A successful start leaves cleanup to the normal pass.
+  t.mock.timers.tick(refused?1:9999)
+  await flush()
+  assert.equal(passes,2)
+  assert.deepEqual(attempts,['younger/2',refused?'older/1':'manual/1'])
+  assert.equal(h.store.previews().find(p=>p.ruleId===older.id)!.state,refused?'started':'overlap')
+  assert.equal(h.store.rules().find(r=>r.id===older.id)!.dayLaunches,refused?1:0)
+}))
+
+for(const mode of ['native','parallel','manual'] as const)
+  test('a successful '+mode+' delivery does not wake another on an unrelated broadcast',async t=>fixture(async h=>{
+    const {pool,add,assign,attempts}=deliveryQueue(h)
+    if(mode==='parallel')h.host.source=async project=>({api:h.host.api,owner:(project==='one'?'1':'2').repeat(64)})
+    const one=await add('one',2,mode!=='manual')
+    assign(1)
+    await h.store.tick()
+    await add('two')
+    h.advance(1)
+    assign(2)
+    await h.store.tick()
+    const flush=()=>new Promise<void>(resolve=>setImmediate(resolve))
+    t.mock.timers.enable({apis:['setTimeout']})
+    pool.free=2
+    let finish!:()=>void
+    const launch=h.host.launch
+    h.host.launch=async(...args)=>{
+      if(args[0].id===one.id)await new Promise<void>(resolve=>{finish=resolve})
+      return launch(...args)
+    }
+    const manual=mode==='manual'?h.store.startPreview(h.store.previews().find(p=>p.ruleId===one.id)!.id):undefined
+    await flush()
+    h.store.start()
+    await flush()
+    finish()
+    await manual
+    await flush()
+    assert.deepEqual(attempts,['one/1'])
+    h.store.reviewerCapacityChanged()
+    t.mock.timers.tick(1)
+    await flush()
+    assert.deepEqual(attempts,['one/1'])
+    // Real capacity increases can wake a waiter. A missed notification still has the normal timer.
+    if(mode==='parallel'){
+      pool.free=4
+      h.store.reviewerCapacityChanged()
+      t.mock.timers.tick(1)
+    }else t.mock.timers.tick(9999)
+    await flush()
+    assert.deepEqual(attempts,['one/1','two/2'])
+  }))
+
+test('a manual setup that refuses wakes automatic work waiting on its reviewer hold',async t=>fixture(async h=>{
+  const {pool,add,assign,attempts}=deliveryQueue(h)
+  await add('manual',2,false)
+  assign(1)
+  await h.store.tick()
+  await add('auto')
+  assign(2)
+  pool.free=2
+  t.mock.timers.enable({apis:['setTimeout']})
+  let finish!:()=>void
+  const launch=h.host.launch
+  h.host.launch=async(...args)=>{
+    if(args[0].projectId==='manual'){
+      await new Promise<void>(resolve=>{finish=resolve})
+      throw new AutomationLaunchRefused('Git unavailable')
+    }
+    return launch(...args)
+  }
+  const manual=h.store.startPreview(h.store.previews()[0]!.id)
+  await new Promise(resolve=>setImmediate(resolve))
+  h.store.start()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(attempts,[])
+  finish()
+  await manual
+  t.mock.timers.tick(1)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(attempts,['auto/2'])
+  assert.equal(h.store.rules().find(r=>r.projectId==='manual')!.dayLaunches,0)
+}))
+
+test('manual capacity refusal cannot lift an automatic launch delay, and a source failure keeps its own delay',async()=>fixture(async h=>{
+  const {pool,add,assign,attempts}=deliveryQueue(h)
+  await add()
+  assign(1)
+  const launch=h.host.launch
+  pool.free=2
+  h.host.launch=async()=>{throw new AutomationLaunchRefused('Git unavailable')}
+  await h.store.tick()
+  h.host.launch=launch
+  pool.free=0
+  await assert.rejects(h.store.startPreview(h.store.previews()[0]!.id),/Waiting/)
+  pool.free=2
+  await h.store.tick()
+  assert.deepEqual(attempts,[])
+  h.advance()
+  h.block(async()=>{throw new Error('offline')})
+  await h.store.tick()
+  pool.free=0
+  await h.store.tick()
+  pool.free=2
+  await h.store.tick()
+  assert.deepEqual(attempts,[])
+  h.advance()
+  await h.store.tick()
+  assert.deepEqual(attempts,['project/1'])
+}))
+
 for(const scope of [undefined,'project'])test(`a ${scope??'global'} pause keeps pending deliveries and catches up once after restart`,async()=>fixture(async h=>{
   const assign=issueQueue(h)
   assign(1)
@@ -1971,6 +2535,58 @@ test('same-day retries re-inspect and compete for just the original reservation 
   const [rule]=h.store.rules()
   assert.deepEqual([rule!.launches,rule!.dayLaunches],[1,1])
   await assert.rejects(h.store.retryIssue(id,token))
+}))
+
+test('a delivery retry waits before repeating inspection and checks reviewers again before charging a new day',async()=>fixture(async h=>{
+  const id=await uncertainIssue(h)
+  const pool=reviewerPool(h)
+  const report=await h.store.inspectIssue(id)
+  assert.ok(report.confirmation,'read-only inspection is available even with no free seats')
+  const original=h.store.rules()[0]!
+  h.advance(86400000)
+  const reads=h.reads()
+  await assert.rejects(h.store.retryIssue(id,report.confirmation),/Waiting for 2/)
+  assert.equal(h.reads(),reads)
+  pool.free=2
+  h.host.inspectIssue=async()=>{pool.free=1}
+  await assert.rejects(h.store.retryIssue(id,report.confirmation),/Waiting for 2/)
+  assert.equal(h.store.rules()[0]!.day,original.day)
+  assert.equal(h.store.previews()[0]!.state,'uncertain')
+  assert.equal((await h.store.inspectIssue(id)).history.length,1)
+  assert.equal(h.launches(),0)
+}))
+
+for(const later of [false,true])test('a late reviewer shortage on retry preserves prior ownership, evidence and charges, later day='+later,async()=>fixture(async h=>{
+  const id=await uncertainIssue(h)
+  const pool=reviewerPool(h)
+  pool.free=2
+  const original=await h.store.inspectIssue(id)
+  assert.ok(original.confirmation)
+  if(later)h.advance(86400000)
+  const launch=h.host.launch
+  h.host.launch=async(...args)=>{
+    pool.free=1
+    args[6]!()
+    return launch(...args)
+  }
+  await assert.rejects(h.store.retryIssue(id,original.confirmation),/Waiting for 2/)
+  assert.equal(h.launches(),0)
+  h.reopen()
+  assert.equal(h.store.previews()[0]!.state,'uncertain')
+  const rule=h.store.rules()[0]!
+  assert.deepEqual([rule.launches,rule.dayLaunches],[1,later?0:1])
+  const report=await h.store.inspectIssue(id)
+  assert.equal(report.history.length,2)
+  assert.deepEqual(report.history[0],original.history[0])
+  assert.match(report.history[1]!.reason,/refused/)
+  assert.ok(report.confirmation,JSON.stringify(report.blockers))
+  pool.free=2
+  h.host.launch=launch
+  await assert.rejects(h.store.retryIssue(id,original.confirmation),/changed/)
+  await h.store.retryIssue(id,report.confirmation)
+  assert.equal(h.launches(),1)
+  assert.equal(h.store.previews()[0]!.state,'started')
+  assert.deepEqual(h.store.rules().map(r=>[r.launches,r.dayLaunches]),[[1,1]])
 }))
 
 test('refusal on a later UTC day keeps the owner, earlier evidence and exactly one current charge',async()=>fixture(async h=>{

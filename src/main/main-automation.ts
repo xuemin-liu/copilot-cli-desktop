@@ -149,6 +149,7 @@ import {
   wslWorkflows,
 } from './main.js'
 import {
+  deliveryReviewerGuard,
   launchIssueDelivery,
   launchPullReview,
   taskStoreUnavailable,
@@ -522,13 +523,14 @@ export async function startWslReview(project:WorkspaceProfile, choice:PullReview
 }
 
 async function launchLinuxAutomation(project:WorkspaceProfile, rule:AutomationRule, event:AutomationEvent,
-  authorized:()=>boolean, recheck:()=>Promise<void>, reserve?:ReserveAutomationWorktree, checkpoint?:IssueCheckpoint) {
+  authorized:()=>boolean, recheck:()=>Promise<void>, reserve?:ReserveAutomationWorktree, checkpoint?:IssueCheckpoint, checkReviewers?:()=>void) {
   const { projectId, repository, delivery } = rule
   const store = workflows(), journal = deliveryJournal
   const current = () => authorized() && !shuttingDown() && !migrationService?.exclusive
   if (!project.wsl || !store || !journal || !current() || !automaticProjectReady(projectId))
     throw new AutomationLaunchRefused('Open the WSL project and check automatic work.')
   if (delivery && delivery.cli !== 'copilot') throw new AutomationLaunchRefused('WSL issue delivery requires Copilot.')
+  const verifyReviewers = delivery ? deliveryReviewerGuard(projectId, checkReviewers) : undefined
   const derive = (p:WorkspaceProfile):WorkspaceProfile => delivery ? deliveryProfile(p,delivery)
     : { ...scheduledProfile(p,'copilot'), permissionPreset:'read-only' }
   const profile = derive(project)
@@ -556,6 +558,8 @@ async function launchLinuxAutomation(project:WorkspaceProfile, rule:AutomationRu
     if (error instanceof AutomationLaunchRefused) throw error
     throw new AutomationLaunchRefused('Check the Linux distribution, Git trust and clean default branch at the current GitHub revision.')
   }
+  if (!current()) throw new AutomationLaunchRefused('Automatic work was paused or changed.')
+  verifyReviewers?.()
   const pending = beginAutomaticLaunch(projectId)
   const name = worktreeNameFor(title)
   let sessionId='',taskId='',receipt='',consumed=false
@@ -635,13 +639,14 @@ async function launchLinuxAutomation(project:WorkspaceProfile, rule:AutomationRu
   } finally { pendingAutomaticLaunches.delete(pending); broadcastState() }
 }
 
-export async function launchAutomationTask(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean,reserve?:ReserveAutomationWorktree,recheck?:()=>Promise<void>,checkpoint?:IssueCheckpoint) {
+export async function launchAutomationTask(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean,
+  reserve?:ReserveAutomationWorktree,recheck?:()=>Promise<void>,checkpoint?:IssueCheckpoint,checkReviewers?:()=>void) {
   const linux = desktopConfig.profiles.find(p => p.id === rule.projectId && p.wsl)
   if (linux && !rule.pullReview) {
     if (!recheck || !rule.owner) throw new AutomationLaunchRefused('Save the WSL rule again to verify Linux access')
-    return launchLinuxAutomation(linux, rule, event, authorized, recheck, reserve, checkpoint)
+    return launchLinuxAutomation(linux, rule, event, authorized, recheck, reserve, checkpoint, checkReviewers)
   }
-  if (rule.delivery) return launchIssueDelivery(rule, rule.delivery, event, authorized, reserve, checkpoint)
+  if (rule.delivery) return launchIssueDelivery(rule, rule.delivery, event, authorized, reserve, checkpoint, checkReviewers)
   if (rule.pullReview) {
     if (!reserve || !recheck) throw new AutomationLaunchRefused('Pull request review is unavailable')
     return launchPullReview(rule, rule.pullReview, event, authorized, reserve, recheck)
