@@ -177,7 +177,6 @@ export async function checkDiffQuestions(win, tabId, commands = [], conversation
   // The same process goes on in another conversation or folder. Notes and questions still work there.
   const backlog = () => ui(`window.copilotDesktop.getTabBacklog(${JSON.stringify(tabId)})`)
   const plain = text => text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\s/g, '')
-  const times = (text, part) => text.split(part).length - 1
   for (const { command, conversation } of commands) {
     // The redrawn transcript can quote a question that looks like an approval. The person can still type, so only the screen counts.
     for (const end = Date.now() + 60_000; session.screenActivity !== 'idle' || session.composer?.state !== 'empty'; await delay(200)) {
@@ -211,8 +210,17 @@ export async function checkDiffQuestions(win, tabId, commands = [], conversation
       assert.ok(Date.now() < end, command + ' started no other conversation\n' + plain(await backlog()).slice(-400))
     }
 
+    // This thread quotes an approval question. In a new conversation the badge that this can leave stays until a key is pressed.
+    for (const end = Date.now() + 60_000; session.screenActivity !== 'idle' || session.composer?.state !== 'empty'
+      || Date.now() - sessionLastOutputAt.get(tabId) < 2000; await delay(200)) {
+      assert.ok(Date.now() < end, 'no idle prompt after the answer to ' + command)
+    }
+    if (session.status === 'approval-needed') {
+      console.log('Pressing Esc to clear the badge of a quoted approval question')
+      await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tabId)}, '\\x1b')`)
+      await delay(1000)
+    }
     await waitForIdle()
-    const finished = times(plain(await backlog()), 'Finishedadd-notes')
     seen.length = 0
     service.handleCliRequest = async (tab, profile, owner, request) => {
       const step = { action: request.action }
@@ -220,7 +228,9 @@ export async function checkDiffQuestions(win, tabId, commands = [], conversation
       try { return await handle(tab, profile, owner, request) } catch (error) { step.error = String(error); throw error }
     }
     await click('.git-diff-add-notes:enabled')
-    for (const end = Date.now() + 90_000; seen.length < 2 || times(plain(await backlog()), 'Finishedadd-notes') === finished; await delay(200)) {
+    // The turn is over once the screen is idle again and stays so. Counting its lines fails, as /clear removes earlier ones.
+    for (const end = Date.now() + 90_000; seen.length < 2 || session.screenActivity !== 'idle'
+      || Date.now() - sessionLastOutputAt.get(tabId) < 2000; await delay(200)) {
       assert.ok(Date.now() < end, 'Add notes after ' + command + ' ' + JSON.stringify(seen) + '\n' + plain(await backlog()).slice(-600))
     }
     service.handleCliRequest = handle

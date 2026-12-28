@@ -969,7 +969,7 @@ if (!process.versions.electron) {
     await click('.git-group[aria-label="Changes"] .git-entry[title^="A.txt"]')
     if (gitQuestions) {
       return checkDiffQuestions(win, tab.id, [
-        { command: '/new', conversation: true }, { command: '/clear', conversation: true }, { command: '/cwd /tmp' },
+        { command: '/new', conversation: true }, { command: '/clear', conversation: true }, { command: '/cwd Nested' },
       ], () => JSON.parse(linux('conversations', temporary)))
     }
     await click('.git-diff-add')
