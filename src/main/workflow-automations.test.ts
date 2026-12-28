@@ -878,6 +878,203 @@ function issueQueue(h:Awaited<ReturnType<typeof setup>>){
   }
 }
 
+function barrier(){
+  let release!:()=>void
+  const wait=new Promise<void>(resolve=>{release=resolve})
+  return {wait,release}
+}
+const flush=()=>new Promise<void>(resolve=>setImmediate(resolve))
+
+for(const source of ['native','WSL'])test(`scheduled ${source} discovery continues across a slow launch without duplicating starts`,async t=>fixture(async h=>{
+  const assign=issueQueue(h)
+  if(source==='WSL')h.host.source=async project=>({api:h.host.api,...(project==='project'?{owner:'1'.repeat(64)}:{})})
+  const {take}=await assignedRule(h)
+  await h.store.configure('other','owner/repo','default-ci',['actions'])
+  await h.store.setMode(h.store.rules().find(r=>r.projectId==='other')!.id,'automatic')
+  const held=barrier(),launch=h.host.launch,attempts:string[]=[]
+  h.host.launch=async(...args)=>{
+    const event=args[1]
+    attempts.push(event.key)
+    if(event.key.endsWith('/issue/1'))await held.wait
+    return launch(...args)
+  }
+  let passes=0
+  h.host.closeCompleted=async()=>{passes++}
+  t.mock.timers.enable({apis:['setInterval','setTimeout']})
+  const advance=async(steps:number)=>{
+    for(let i=0;i<steps;i++){h.advance(10_000);t.mock.timers.tick(10_000);await flush()}
+  }
+  const history=()=>h.store.previews().filter(p=>p.key.includes('/issue/')).reverse().map(p=>[p.key.split('/').at(-1),p.state])
+  assign(1)
+  h.store.start()
+  h.store.start()
+  try{
+    await flush()
+    assert.deepEqual(history(),[['1','launching']])
+    take()
+    assign(2);const stale=assign(3);assign(4);h.fail(1)
+    await advance(11)
+    assert.deepEqual(take(),[],'waiting for the next due poll costs no source reads')
+    await advance(1)
+    assert.deepEqual(history(),[['1','launching'],['2','preview'],['3','preview'],['4','preview']])
+    assert.equal(attempts.filter(key=>key.includes('/ci/')).length,1,'another rule starts before release')
+    assert.equal(passes,13,'only one timer runs, even when start is repeated during the first pass')
+    const second=h.store.previews().find(p=>p.key.endsWith('/issue/2'))!
+    await assert.rejects(h.store.startPreview(second.id),/checking|starting/)
+    await advance(12)
+    assert.equal(take().filter(path=>path===issueList).length,4,'one two-list poll per interval')
+    assert.equal(attempts.length,2)
+    stale.state='closed'
+  }finally{held.release();await flush()}
+  assert.equal(attempts.length,2,'the original pass has a finite snapshot')
+  await advance(1)
+  await advance(12)
+  assert.deepEqual(history(),[['1','started'],['2','started'],['3','stale'],['4','started']])
+  assert.deepEqual(attempts.filter(key=>key.includes('/issue/')).map(key=>key.split('/').at(-1)),['1','2','4'])
+  assert.equal(h.launches(),4)
+}))
+
+test('a manual preflight occupies the last project slot without blocking discovery on either rule',async()=>fixture(async h=>{
+  const assign=issueQueue(h)
+  await assignedRule(h)
+  const rule=h.store.rules()[0]!
+  await h.store.configure('project','owner/repo','default-ci',['actions'])
+  await h.store.setMode(h.store.rules().find(r=>r.template==='default-ci')!.id,'automatic')
+  h.store.setLimits(rule.id,rule.revision,'',3,1,true)
+  h.host.ready=()=>false
+  assign(1);await h.store.tick()
+  // The host does not count this worker until the end of preflight.
+  h.host.ready=()=>true
+  const held=barrier(),launch=h.host.launch
+  let attempts=0
+  h.host.launch=async(...args)=>{attempts++;await held.wait;return launch(...args)}
+  const manual=h.store.startPreview(h.store.previews()[0]!.id)
+  try{
+    await flush()
+    h.advance();assign(2);h.fail(1)
+    await h.store.tick()
+    assert.equal(attempts,1)
+    assert.deepEqual(h.store.previews().map(p=>p.state),['preview','preview','launching'])
+  }finally{held.release();await manual}
+  await h.store.tick()
+  await h.store.tick()
+  assert.equal(h.launches(),3,'both queued items remain eligible without a refusal delay')
+}))
+
+test('a second native rule cannot take the last slot while the first revalidates',async()=>fixture(async h=>{
+  await assignedRule(h)
+  const rule=h.store.rules()[0]!
+  h.store.setLimits(rule.id,rule.revision,'',3,1,true)
+  await h.store.configure('project','owner/repo','default-ci',['actions'])
+  const ci=h.store.rules().find(r=>r.template==='default-ci')!
+  await h.store.setMode(ci.id,'automatic',ci.revision,h.store.projectLimits('project').version)
+  h.host.ready=()=>false
+  h.assign();h.fail(1);await h.store.tick()
+  const held=barrier(),order:string[]=[],launch=h.host.launch
+  h.host.ready=()=>true
+  h.host.launch=async(...args)=>{order.push(args[0].template);return launch(...args)}
+  h.block(()=>held.wait)
+  const first=h.store.tick()
+  try{
+    await flush()
+    assert.deepEqual(order,[],'the slower check keeps its place')
+  }finally{held.release();await first}
+  await h.store.tick()
+  assert.deepEqual(order,['assigned-issue','default-ci'])
+}))
+
+test('a dispatch guards rule edits and rechecks capacity after awaiting fresh evidence',async()=>fixture(async h=>{
+  await assignedRule(h)
+  const rule=h.store.rules()[0]!
+  h.host.ready=()=>false
+  h.assign();await h.store.tick()
+  h.host.ready=()=>true
+  const held=barrier()
+  h.block(()=>held.wait)
+  const first=h.store.tick()
+  try{
+    await flush()
+    assert.throws(()=>h.store.setLimits(rule.id,rule.revision,'',1,1,true),/busy/)
+    await assert.rejects(h.store.remove(rule.id),/checking/)
+    h.host.ready=()=>false
+  }finally{held.release();await first}
+  assert.equal(h.store.previews()[0]!.state,'preview')
+  assert.equal(h.store.rules()[0]!.launches,0)
+  h.host.ready=()=>true
+  await h.store.tick()
+  assert.equal(h.launches(),1)
+}))
+
+for(const refused of [false,true])test(`a native competitor waits for a slow claim, refused=${refused}`,async()=>fixture(async h=>{
+  for(let i=0;i<2;i++){
+    await h.store.configure('project','owner/repo','default-ci',['actions'])
+    await h.store.setMode(h.store.rules().at(-1)!.id,'automatic')
+  }
+  const held=barrier(),launch=h.host.launch
+  let attempts=0
+  h.host.launch=async(...args)=>{
+    if(++attempts===1){
+      await held.wait
+      if(refused)throw new AutomationLaunchRefused('No worktree created')
+    }
+    return launch(...args)
+  }
+  h.fail(1)
+  const first=h.store.tick()
+  try{
+    await flush()
+    h.advance();await h.store.tick()
+    assert.equal(attempts,1)
+    assert.deepEqual(h.store.previews().map(p=>p.state),['preview','launching'])
+  }finally{held.release();await first}
+  await h.store.tick()
+  assert.deepEqual(h.store.previews().map(p=>p.state),refused?['started','preview']:['overlap','started'])
+  assert.equal(h.launches(),1)
+}))
+
+test('a reassignment during a slow start is recorded once and cannot start beside the original',async()=>fixture(async h=>{
+  await assignedRule(h)
+  const held=barrier(),launch=h.host.launch
+  h.host.launch=async(...args)=>{await held.wait;return launch(...args)}
+  h.assign(1)
+  const first=h.store.tick()
+  try{
+    await flush()
+    h.advance();h.assign(2);await h.store.tick()
+    h.advance();await h.store.tick()
+    assert.deepEqual(h.store.previews().map(p=>p.state),['preview','launching'])
+    assert.equal(new Set(h.store.previews().map(p=>p.version)).size,2)
+  }finally{held.release();await first}
+  await h.store.tick()
+  assert.deepEqual(h.store.previews().map(p=>p.state),['overlap','started'])
+  assert.equal(h.launches(),1)
+}))
+
+test('a pause during a slow launch invalidates the rest of its pass even after Resume',async()=>fixture(async h=>{
+  const assign=issueQueue(h)
+  await assignedRule(h)
+  const held=barrier(),launch=h.host.launch
+  h.host.launch=async(...args)=>{
+    await held.wait
+    if(!args[2]())throw new AutomationLaunchRefused('Paused')
+    return launch(...args)
+  }
+  assign(1);assign(2)
+  const first=h.store.tick()
+  try{
+    await flush()
+    await h.store.setPaused(true)
+    h.advance();assign(3);await h.store.tick()
+    assert.equal(h.store.previews().length,2)
+    await h.store.setPaused(false)
+    await h.store.tick()
+  }finally{held.release();await first}
+  assert.equal(h.launches(),0)
+  assert.deepEqual(h.store.previews().map(p=>p.state),['preview','preview','preview'])
+  await h.store.tick()
+  assert.equal(h.launches(),2,'only the cancelled start has a retry delay')
+}))
+
 for(const scope of [undefined,'project'])test(`a ${scope??'global'} pause keeps pending deliveries and catches up once after restart`,async()=>fixture(async h=>{
   const assign=issueQueue(h)
   assign(1)
@@ -1498,6 +1695,114 @@ for(const phase of ['intake','dispatch'] as const)test(`failed ${phase} read can
   assert.equal(h.store.rules()[0]!.mode,'off');assert.equal(h.store.rules()[0]!.revision,revision)
   await h.store.tick();assert.equal(h.launches(),0)
 }))
+for(const result of ['success','failure','limit'])test(`a late poll ${result} preserves one outage and the latest source error`,async()=>fixture(async h=>{
+  const assign=issueQueue(h)
+  await assignedRule(h)
+  const launch=barrier(),poll=barrier()
+  h.host.launch=async(_rule,_event,_allowed,_reserve,recheck)=>{
+    await launch.wait
+    await recheck()
+    return {sessionId:'session',taskId:'task'}
+  }
+  assign(1)
+  const first=h.store.tick()
+  await flush()
+  h.advance()
+  if(result==='limit')for(let i=2;i<=31;i++)assign(i)
+  h.block(async()=>{await poll.wait;if(result==='failure')throw new Error('Offline')})
+  const pending=h.store.tick()
+  try{
+    await flush()
+    const before=h.reads()
+    await h.store.tick();await h.store.tick()
+    assert.equal(h.reads(),before,'discovery is single-flight')
+    h.block(async()=>{throw new Error('Recheck failed')})
+    launch.release();await first
+    assert.equal(h.store.rules()[0]!.health,'source unavailable')
+  }finally{launch.release();poll.release();await Promise.all([first,pending])}
+  assert.match(h.store.rules()[0]!.health,result==='limit'?/30 open issues/:/source unavailable/)
+  let retries=0
+  h.host.api=async()=>{retries++;throw new Error('Still offline')}
+  await h.store.tick()
+  assert.equal(retries,0)
+  h.advance();await h.store.tick()
+  assert.equal(retries,1,'overlapping failures count only once')
+  h.advance();await h.store.tick()
+  assert.equal(retries,1,'a late success did not reset exponential backoff')
+  h.advance();await h.store.tick()
+  assert.equal(retries,2)
+}))
+
+test('a successful manual one-issue recheck cannot clear the full-list limit',async()=>fixture(async h=>{
+  const assign=issueQueue(h)
+  const {take}=await assignedRule(h)
+  h.host.ready=()=>false
+  assign(1);await h.store.tick()
+  h.host.ready=()=>true
+  const held=barrier(),launch=h.host.launch
+  h.host.launch=async(...args)=>{await held.wait;await args[4]();return launch(...args)}
+  const first=h.store.startPreview(h.store.previews()[0]!.id)
+  try{
+    await flush()
+    for(let i=2;i<=31;i++)assign(i)
+    h.advance();await h.store.tick()
+    assert.match(h.store.rules()[0]!.health,/30 open issues/)
+  }finally{held.release();await first}
+  assert.equal(h.launches(),1)
+  h.advance();await h.store.tick()
+  take()
+  h.advance();await h.store.tick()
+  assert.deepEqual(take(),[],'the second full-list failure still backs off for four minutes')
+}))
+
+test('closing during a launch blocks late worktree recording and source checks',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'],undefined,deliveryChoice)
+  const rule=h.store.rules()[0]!
+  await h.store.setMode(rule.id,'automatic',rule.revision)
+  const held=barrier(),branch='desktop-fix-issue-1-abcdef'
+  let callbacks!:Parameters<AutomationHost['launch']>,changes=0
+  h.host.changed=()=>{changes++}
+  h.host.launch=async(...args)=>{callbacks=args;await held.wait;return {deliveryBranch:branch}}
+  h.assign()
+  const first=h.store.tick()
+  await flush()
+  h.reopen()
+  const before=[changes,h.reads()]
+  try{
+    assert.equal(callbacks[2](),false)
+    assert.throws(()=>callbacks[3](branch,'/repo/worktree'),/interrupted/)
+    await assert.rejects(callbacks[4](),AutomationLaunchRefused)
+  }finally{held.release();await first}
+  assert.deepEqual([changes,h.reads()],before)
+  assert.equal(h.store.previews()[0]!.state,'uncertain')
+}))
+
+test('an unexpected background dispatch error disables the scheduler and notifies once',async t=>fixture(async h=>{
+  const assign=issueQueue(h)
+  await assignedRule(h)
+  assign(1);assign(2)
+  const held=barrier(),launch=h.host.launch
+  let notices=0
+  h.host.changed=()=>{if(h.store.failed)notices++}
+  h.host.launch=async(...args)=>{
+    await held.wait
+    h.host.ready=()=>{throw new Error('Capacity unavailable')}
+    return launch(...args)
+  }
+  t.mock.timers.enable({apis:['setInterval','setTimeout']})
+  const tick=t.mock.method(h.store,'tick')
+  h.store.start()
+  await flush()
+  held.release();await flush()
+  assert.equal(h.store.failed,true)
+  h.store.start()
+  t.mock.timers.tick(30_000)
+  await flush()
+  assert.equal(tick.mock.callCount(),1)
+  assert.equal(notices,1)
+  assert.equal(h.launches(),1)
+}))
+
 test('queued previews share source-failure backoff instead of one request per preview every tick',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','default-ci',['actions']);await h.store.setMode(h.store.rules()[0]!.id,'automatic')
   h.host.ready=()=>false;for(let id=1;id<=3;id++)h.fail(id);h.advance();await h.store.tick();assert.equal(h.store.previews().length,3)

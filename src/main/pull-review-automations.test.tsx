@@ -377,6 +377,56 @@ test('a pull request counts from the second its rule was turned on, and also whi
   assert.deepEqual(h.started, [key(2), key(3)])
 }))
 
+test('a poll queued behind a failed PR recheck respects the new source retry time', async () => fixture(async h => {
+  await h.rule()
+  h.open(1)
+  const { api, launch } = h.host
+  let release!: () => void, calls = 0
+  const held = new Promise<void>(resolve => { release = resolve })
+  h.host.launch = async (...args) => {
+    h.host.api = async () => { calls++; await held; throw new Error('Offline') }
+    return launch(...args)
+  }
+  const first = h.tick()
+  await new Promise(resolve => setImmediate(resolve))
+  const poll = h.tick()
+  await new Promise(resolve => setImmediate(resolve))
+  release()
+  await Promise.all([first, poll])
+  assert.equal(calls, 1, 'the queued poll makes no new request during backoff')
+  assert.equal(h.store.rules()[0]!.health, 'source unavailable')
+  h.host.api = api
+  h.host.launch = launch
+  await h.tick()
+  assert.deepEqual(h.started, [key(1)])
+}))
+
+for (const state of ['closed', 'draft']) test(`a rule's own poll stops a held review that becomes ${state}`, async () => fixture(async h => {
+  await h.rule()
+  const pull = h.open(1)
+  let release!: () => void, authorized!: () => boolean
+  const held = new Promise<void>(resolve => { release = resolve })
+  h.host.launch = async (_rule, event, current, reserve) => {
+    reserve(worktreeName)
+    authorized = current
+    await held
+    if (!current()) throw new Error('Interrupted after worktree creation')
+    h.started.push(event.key)
+    return { worktreeName }
+  }
+  const first = h.tick()
+  try {
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(authorized(), true)
+    if (state === 'closed') h.pulls.length = 0
+    else pull.draft = true
+    await h.tick()
+    assert.equal(authorized(), false)
+  } finally { release(); await first }
+  const preview = h.store.previews()[0]!
+  assert.deepEqual([h.started, preview.state, preview.worktreeName], [[], 'uncertain', worktreeName])
+}))
+
 test('a closure that saving another rule saw during the checks before a start stops that start', async () => fixture(async h => {
   await h.rule()
   const pull = h.open(1), { launch } = h.host
