@@ -111,7 +111,14 @@ function fixture() {
   }
   if (action === 'recover') return fs.renameSync(root + '.moved', root)
   if (action === 'git-prompts' || action === 'git-questions') {
-    if (action === 'git-questions') fs.writeFileSync(root + '/A.txt', 'Upper\nreturn counter\n')
+    if (action === 'git-questions') {
+      fs.writeFileSync(root + '/A.txt', 'Upper\nreturn counter\n')
+      for (const name of ['git-note-fixture-a', 'git-note-fixture-b']) {
+        const path = base + '/copilot-home/skills/' + name
+        fs.mkdirSync(path, { recursive: true })
+        fs.writeFileSync(path + '/SKILL.md', '---\nname: ' + name + '\ndescription: Test a Git note follow-up\n---\nReply with a short answer.')
+      }
+    }
     git('add', 'A.txt')
     return fs.writeFileSync(root + '/A.txt', 'Upper\nreturn counter + 42\n')
   }
@@ -948,18 +955,53 @@ if (!process.versions.electron) {
     const { PtySession } = await import('../dist/src/main/pty-session.js')
     const write = PtySession.prototype.write
     const excerpts = []
+    let followUp, enters = 0, pastes = 0
     PtySession.prototype.write = function (data, source) {
       if (data.includes('Git panel cursor context')) excerpts.push(data)
+      if (this === followUp) {
+        if (data === '\r') enters++
+        if (data.startsWith('\x1b[200~')) pastes++
+      }
       return write.call(this, data, source)
     }
     await click('.workspace-new-session:enabled')
     await click('.input-dialog-actions button[type=submit]:enabled')
     const tab = await until(live, 'Linux Copilot tab', 90_000)
     const output = async () => stripScreen(await ipc('getTabBacklog', tab.id))
+    if (gitQuestions) {
+      assert.ok(tab.cliVersion && tab.cliVersion !== WORKFLOW_CLI_VERSION, 'Use a CLI without background workflow polling for this check')
+      await until(async () => (await live())?.screenActivity === 'idle', 'first idle Copilot prompt')
+      await ipc('writeTab', tab.id, 'Prepare the fixture conversation')
+      await until(async () => (await output()).includes('Prepare the fixture conversation'), 'warmup prompt')
+      await ipc('writeTab', tab.id, '\r')
+      await until(async () => (await output()).includes('Fixture prepared.'), 'warmup answer')
+      await ipc('restartTab', tab.id)
+      await until(() => processes().some(p => p.session === '--resume=' + tab.lastSessionId && p.isolated), 'resumed CLI')
+      assert.equal((await until(live, 'resumed tab')).id, tab.id)
+      console.log('Resumed Linux Copilot', tab.cliVersion, 'for Git questions')
+    }
     await click('.session-git-toggle')
     await click('.git-review .primary-button:enabled')
     await click('.git-group[aria-label="Changes"] .git-entry[title^="A.txt"]')
-    if (gitQuestions) return checkDiffQuestions(win, tab.id)
+    if (gitQuestions) {
+      await checkDiffQuestions(win, tab.id, async (session, read) => {
+        const writeKey = key => ipc('writeTab', tab.id, key)
+        const previous = (await output()).length
+        await writeKey('/git-note-fixt')
+        await until(async () => (await output()).slice(previous).includes('git-note-fixture-b'), 'fixture slash choices')
+        await writeKey('\x1b[B')
+        await delay(250)
+        await writeKey('\r')
+        await until(async () => (await output()).slice(previous).includes('desktop-side-chat-42'), 'completed slash command')
+        await until(() => session.idleCopilotPrompt === 'empty', 'empty composer after the slash turn')
+        await writeKey('\x1b')
+        await delay(2300)
+        assert.ok(read().awaitingConversation, 'a Down-selected slash command still needs conversation verification after Esc')
+        followUp = session
+      })
+      assert.deepEqual({ enters, pastes }, { enters: 1, pastes: 1 })
+      return
+    }
     await click('.git-diff-add')
     await element('.git-diff-cursor')
     await until(async () => (await live())?.screenActivity === 'idle', 'idle Linux CLI prompt')

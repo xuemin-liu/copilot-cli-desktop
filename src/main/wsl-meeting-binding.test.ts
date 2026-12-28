@@ -461,6 +461,9 @@ test('Linux desktop prompts require the launch PID, its sole lock and the exact 
   assert.equal(await tools.probe({ ...gitProbe, fresh: false }), null)
   assert.equal(await tools.probe({ ...gitProbe, nonce: message }), null)
   assert.equal(await tools.probe({ ...gitProbe, recover: true }), null)
+  assert.equal(await relay.gitQuestionReadiness(), null, 'Git readiness is restricted to the tools connection')
+  assert.deepEqual(await tools.gitQuestionReadiness(), { identity: verified.identity, idle: false },
+    'a Git question sees only the current history and activity')
   const checked = await tools.probe(gitProbe)
   assert.ok(checked && checked !== 'partial' && checked !== 'more' && checked.manualMatch && !checked.idle)
   const refuseOtherCommands = async () => {

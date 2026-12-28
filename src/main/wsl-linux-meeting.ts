@@ -308,10 +308,22 @@ export class LinuxSessionRelay {
 
   private probing = false
   async probe(request: import('./wsl-protocol.js').WslProbe) {
-    if (!this.launchId || this.cli !== 'copilot') return null
-    // The session tools connection only checks an exact Git question receipt. It cannot monitor or recover sends.
+    // On the tools connection prompt-status is only for an exact Git question receipt.
     if (this.tools && (request.fresh !== true || request.nonce !== undefined || request.recover !== undefined
       || typeof request.manualDigest !== 'string' || !/^[a-f0-9]{64}$/.test(request.manualDigest))) return null
+    return this.readPrompt(request)
+  }
+
+  /** Recheck the single live owner and log at the launch boundary. Expose no workflow or receipt details. */
+  async gitQuestionReadiness() {
+    if (!this.tools) return null
+    const status = await this.readPrompt({ op: 'prompt-status', fresh: true })
+    if (!status || typeof status === 'string') return status
+    return { identity: status.identity, idle: status.idle }
+  }
+
+  private async readPrompt(request: import('./wsl-protocol.js').WslProbe) {
+    if (!this.launchId || this.cli !== 'copilot') return null
     // A Windows read timeout does not cancel the outstanding Linux read.
     if (this.probing) return 'partial' as const
     this.probing = true

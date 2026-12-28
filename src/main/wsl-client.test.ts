@@ -615,6 +615,21 @@ test('slow turn and notes reads fail alone while the final snapshot drains on th
   assert.equal(client.closed, false)
 })
 
+test('a late Git readiness check cannot interrupt the tools connection or authorize the next Ask', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { client, answer, flush } = await connected(t)
+  const first = client.call({ op: 'git-question-readiness' })
+  await flush()
+  t.mock.timers.tick(3000)
+  await assert.rejects(first, WslReadTimeout)
+  const second = client.call({ op: 'git-question-readiness' })
+  await flush()
+  answer(2, { identity: '1'.repeat(64), idle: true })
+  answer(3, null)
+  assert.equal(await second, null)
+  assert.equal(client.closed, false)
+})
+
 test('a late WSL file proof is discarded without interrupting the workspace', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { client, answer, flush } = await connected(t)

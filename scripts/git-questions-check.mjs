@@ -6,15 +6,18 @@ export function diffQuestionReply(request) {
   const messages = request.messages ?? []
   const index = messages.findLastIndex(m => m.role === 'user')
   const content = JSON.stringify(messages[index]?.content ?? '')
-  const key = content.match(/ask-(?:add|del|context|follow|note)/g)?.at(-1)
+  const key = content.match(/ask-(?:add|del|context|follow|note|again)/g)?.at(-1)
+  if (!key && content.includes('Prepare the fixture conversation')) return { role: 'assistant', content: 'Fixture prepared.' }
   if (!key) return
   const done = (text) => ({ role: 'assistant', content: text })
   if (messages.slice(index + 1).some(m => m.role === 'tool')) return done('Finished ' + key)
   const ids = content.match(/reply (n-[0-9a-f]{8,16} q-[0-9a-f]{8,16})\b/)?.[1]
+  const note = key === 'ask-note' || key === 'ask-again'
   const [line, quote] = key === 'ask-del' ? ['old line 2', '-return counter']
-    : key === 'ask-context' || key === 'ask-note' ? ['line 1', 'Upper'] : ['line 2', '+return counter + 42']
+    : key === 'ask-context' || note ? ['line 1', 'Upper'] : ['line 2', '+return counter + 42']
   if (!ids || !content.includes(line + ' of ') || !content.includes(quote) ||
-    !content.includes('COPILOT_DESKTOP_GIT_NOTES_HELPER') || (key === 'ask-note' && !content.includes('Fixture AI note')) ||
+    !content.includes('COPILOT_DESKTOP_GIT_NOTES_HELPER') || (note && !content.includes('Fixture AI note')) ||
+    (key === 'ask-again' && !content.includes('answer-ask-note')) ||
     (key === 'ask-follow' && !content.includes('answer-ask-add'))) {
     return done('Missing question context for ' + key)
   }
@@ -28,7 +31,7 @@ export function diffQuestionReply(request) {
 }
 
 /** Real renderer, PTY, Copilot and reply helper. The only model is the loopback fixture above. */
-export async function checkDiffQuestions(win, tabId) {
+export async function checkDiffQuestions(win, tabId, beforeFollowUp) {
   const ui = code => win.webContents.executeJavaScript(code)
   const wait = async (code, label, timeout = 60_000) => {
     for (const end = Date.now() + timeout; Date.now() < end; await delay(100)) {
@@ -60,7 +63,7 @@ export async function checkDiffQuestions(win, tabId) {
           && !session.copilotApprovalVisible && Date.now() - sessionLastOutputAt.get(tabId) >= MEETING_SETTLE_MS) return
       } else if (!notesRequestBlocker(read())) return
     }
-    const state = gitNotesReadiness(tabId, session, () => true)()
+    const state = read()
     const { wslPromptRelays } = await import('../dist/src/main/wsl-desktop-send.js')
     const relay = wslPromptRelays.get(session)
     throw Error('No idle Copilot prompt ' + JSON.stringify({ ...state, composer: state.composer?.state,
@@ -79,17 +82,21 @@ export async function checkDiffQuestions(win, tabId) {
       notes: [{ side: 'new', startLine: 1, body: 'Fixture AI note' }] })
     assert.equal(result.added.length, 1)
   }
-  for (const key of ['ask-add', 'ask-follow', 'ask-del', 'ask-context', 'ask-note']) {
-    const existing = key === 'ask-note'
+  const cases = ['ask-add', 'ask-follow', 'ask-del', 'ask-context', 'ask-note']
+  if (beforeFollowUp) cases.push('ask-again')
+  for (const key of cases) {
+    const again = key === 'ask-again'
+    const existing = key === 'ask-note' || again
     const question = 'Please explain ' + key + (key === 'ask-add' ? '. Why does it say Do you want to proceed?'
       : existing ? '. Does this allow null?' : '')
     if (key !== 'ask-add') await waitForIdle()
-    if (existing) await seedNote()
+    if (again) await beforeFollowUp(session, read)
+    else if (existing) await seedNote()
     const follow = key === 'ask-follow' || existing
     const kind = existing ? 'context' : follow ? 'add' : key.slice(4)
     const row = '.git-diff-row:has(> .git-diff-' + kind + ')'
     const scope = row + (existing ? ' .git-diff-note:has(.git-diff-note-body)' : '')
-    await click(scope + (follow ? ' .git-diff-note-actions button:first-child:enabled' : ' .git-diff-gutter:enabled'))
+    await click(scope + (follow ? ' .git-diff-note-actions button[title="Ask a follow-up question about this line"]:enabled' : ' .git-diff-gutter:enabled'))
     const editor = scope + (follow ? ' .git-diff-note-ask-form' : ' .git-diff-comment-editor')
     await wait('!!' + find(editor + ' textarea'), 'question editor')
     await ui(`(() => {
@@ -97,7 +104,8 @@ export async function checkDiffQuestions(win, tabId) {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(area, ${JSON.stringify(question)})
       area.dispatchEvent(new Event('input', { bubbles: true }))
     })()`)
-    await waitForIdle()
+    // Only an actual Ask may reconcile the ambiguous command, so do not poll the old blocker first.
+    if (!again) await waitForIdle()
     const send = editor + (follow ? ' button:first-child:enabled' : ' .git-diff-ask:enabled')
     if (key === 'ask-context' || key === 'ask-follow') {
       await wait('!!' + find(send), 'Enter can send the question')
@@ -112,7 +120,7 @@ export async function checkDiffQuestions(win, tabId) {
     await wait(hasMessage('assistant', 'answer-' + key), 'inline helper reply for ' + key)
     assert.ok(await ui('!!document.activeElement.closest(".git-diff-area")'), 'focus stayed in the diff')
     assert.equal(await ui(`document.querySelectorAll(${JSON.stringify(row + ' .git-diff-note')}).length`), existing ? 2 : 1)
-    assert.equal(await ui(`document.querySelectorAll(${JSON.stringify(scope + ' .git-diff-note-msg-user')}).length`), key === 'ask-follow' ? 2 : 1)
+    assert.equal(await ui(`document.querySelectorAll(${JSON.stringify(scope + ' .git-diff-note-msg-user')}).length`), key === 'ask-follow' || again ? 2 : 1)
     await wait(`window.copilotDesktop.getTabBacklog(${JSON.stringify(tabId)}).then(text => text.replace(/\\s/g, '').includes('Finished' + ${JSON.stringify(key)}))`, 'final CLI reply')
     console.log('Inline Git answer received for', key)
   }
