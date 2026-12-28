@@ -1,3 +1,5 @@
+import { IssueAttempts, launchFailure, type IssueAttempt, type IssueCheckpoint } from './issue-launch-attempts.js'
+import { inspectAttempts, inspectGithub, issueNameMatches, issueTarget, type IssueEvidence, type IssueInspection, type IssueTarget } from './issue-launch-inspection.js'
 import { WorkflowSourceError, type OpenSource } from './wsl-workflow-source.js'
 import { deliveryOutcome, IssueDeliveryWorkers, type CompletedDelivery, type DeliveryOutcome, type LiveDelivery } from './issue-delivery-workers.js'
 import { DEFAULT_CONCURRENCY, DEFAULT_DAILY_LIMIT, UTC_DAY, increasedLimit, startsToday, validConcurrency, validDailyLimit, type DailyLimit, type ProjectCapacity } from './automation-limits.js'
@@ -35,6 +37,7 @@ export interface AutomationPreview {delivery?:IssueDelivery;deliveryBranch?:stri
   /** The rule had used its starts for the day: this one waits until then, and its evidence is read again before it starts. */
   waitUntil?:number}
 export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectId?:string,ruleId?:string):void;ready(projectId:string):boolean; capacity?(projectId:string):{active:number;tabLimit:number};
+  inspectIssue?(target:IssueTarget,report:IssueEvidence):Promise<void>
   deliveries?():LiveDelivery[]
   deliveryCompleted?(live:LiveDelivery, evidence:CompletedDelivery):void
   closeCompleted?(allowed:(project:string)=>boolean):Promise<void>
@@ -46,7 +49,7 @@ export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectI
    * `reserve` records a review's name before creation, or a delivery's exact path before launch. `recheck` reads the source again
    * and refuses when the event is gone or a draft: the last check, for a host whose own checks took a while.
    */
-  launch(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean,reserve:(worktreeName:string,path?:string)=>void,recheck:()=>Promise<void>):Promise<{sessionId:string;taskId:string}|{deliveryBranch:string}|{worktreeName:string}>;now?:()=>number;
+  launch(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean,reserve:(worktreeName:string,path?:string)=>void,recheck:()=>Promise<void>,checkpoint?:IssueCheckpoint):Promise<{sessionId:string;taskId:string}|{deliveryBranch:string}|{worktreeName:string}>;now?:()=>number;
   /** Milliseconds that never jump when the computer's time is set. */
   elapsed?:()=>number}
 /** A rule whose sessions can act: they open a normal session in their own worktree instead of a restricted investigation. */
@@ -100,6 +103,7 @@ export class WorkflowAutomations {
   private checking=new Set<string>()
   private readonly sourceRetryAt=new Map<string,number>()
   private readonly assignments:AssignmentMemory
+  private readonly attempts:IssueAttempts
   readonly workers:IssueDeliveryWorkers
   failed=false
   constructor(path:string,private host:AutomationHost){
@@ -117,10 +121,14 @@ export class WorkflowAutomations {
         CREATE TABLE IF NOT EXISTS project_limits(project TEXT PRIMARY KEY,concurrency INTEGER NOT NULL,version TEXT NOT NULL);
         PRAGMA user_version=2;`)
       this.workers=new IssueDeliveryWorkers(this.db,host)
+      this.attempts=new IssueAttempts(this.db,this.now)
       if(version===1)this.upgradeRules()
       // Validate existing rules while startup can still disable only the automation store.
       for (const rule of this.rules()) this.projectLimits(rule.projectId)
-      for(const preview of this.previews().filter(p=>p.state==='launching'))this.savePreview({...preview,state:'uncertain'})
+      for(const preview of this.previews().filter(p=>p.state==='launching')){
+        this.attempts.interrupt(preview.id)
+        this.savePreview({...preview,state:'uncertain'})
+      }
       this.db.exec('COMMIT')
     }catch(error){this.db.close();throw error}
   }
@@ -314,6 +322,110 @@ export class WorkflowAutomations {
     this.checking.add(rule.id)
     try{await this.dispatch(rule,preview,true)}finally{this.checking.delete(rule.id)}
   }
+  private uncertainIssue(id:string){
+    const preview=this.previews().find(p=>p.id===id)
+    const rule=preview&&this.rules().find(r=>r.id===preview.ruleId)
+    if(!preview||!rule||preview.state!=='uncertain'||preview.pullReview||!preview.key.includes('/issue/'))
+      throw new Error('This issue launch is no longer uncertain. Refresh the history.')
+    return {preview,rule}
+  }
+
+  /** Return a reason, never release the owner or turn the evidence into a stale/overlap preview. */
+  private retryBlocker(rule:AutomationRule,preview:AutomationPreview,attempts:IssueAttempt[],day:number):string|undefined{
+    const last=attempts.at(-1)
+    if(!last)return 'No verified launch reservation is available.'
+    if(rule.template!=='assigned-issue'||!preview.key.startsWith('github/'+rule.repository+'/issue/')||
+      Boolean(preview.delivery)!==Boolean(rule.delivery)||attempts.some(a=>a.projectId!==rule.projectId||
+        a.repository!==rule.repository||a.scopeKey!==rule.scopeKey||a.owner!==(rule.owner??null)||a.viewer!==last.viewer))
+      return 'The original rule, project, account or permissions changed.'
+    if(!this.db.prepare('SELECT 1 FROM owners WHERE source=? AND preview=?').get(preview.key,preview.id))
+      return 'The issue ownership record changed.'
+    if(!this.permitted(rule,true)||!this.host.ready(rule.projectId))return 'Check the rule mode, pause, project settings and available slots.'
+    if([...this.starting].some(s=>s.key===preview.key))return 'Another launch is in progress.'
+    const count=startsToday(rule,day), charged=last.budgetDay===day
+    if(last.budgetDay>day||rule.day>day||count+(charged?0:1)>rule.launches||(charged&&!count))
+      return 'The original launch charge could not be verified.'
+    if(rule.dailyLimit!==null&&count+(charged?0:1)>rule.dailyLimit)return 'This rule has reached its daily limit.'
+  }
+
+  private async inspect(id:string){
+    const {preview,rule}=this.uncertainIssue(id)
+    const uninterrupted=this.pauseGuard(rule)
+    const {attempts,invalid}=this.attempts.read(id)
+    const first=attempts[0],last=attempts.at(-1)
+    const target=issueTarget(preview,first?.projectId??rule.projectId,first?first.owner??undefined:rule.owner,attempts)
+    const limits=this.projectLimits(rule.projectId)
+    const report:IssueInspection={history:[],notes:[],blockers:[],pulls:[],tabs:[],sessions:[],
+      issueUrl:'https://github.com/'+target.repository+'/issues/'+target.number,legacy:!attempts.length,
+      ...(target.owner?{linuxProject:target.projectId}:{})}
+    inspectAttempts(report,attempts,invalid)
+    if(!first&&preview.revision!==rule.revision)report.blockers.push('The rule changed and the original project cannot be verified.')
+    if(attempts.some(a=>a.name&&!issueNameMatches(target.number,a.name)))
+      report.blockers.push('A recorded worktree name does not match this issue.')
+    const workers=this.db.prepare('SELECT path,project FROM issue_workers WHERE id=? OR (repository=? AND issue=?)')
+      .all(id,target.repository,target.number)
+    if(workers.length)report.blockers.push('A delivery worker was registered for this issue.')
+    let event:AutomationEvent|undefined
+    try{
+      const source=await this.host.source?.(target.projectId,target.repository,target.owner,true)
+      if(source?.owner!==target.owner)throw new Error('Account changed')
+      const api=source?.api??this.host.api
+      await inspectGithub(api,target,report)
+      const events=await readAutomationEvents(api,target.repository,'assigned-issue',undefined,{only:target.key})
+      event=events.find(e=>e.key===target.key&&rule.actors.some(a=>a.id===e.actorId)&&(!last||e.viewer===last.viewer))
+      if(!event)report.blockers.push('Check the current assignment, GitHub account and allowed assigner.')
+      else if(!preview.delivery&&preview.issueDigest!==investigationDigest(event))
+        report.blockers.push('The investigation text changed or could not be verified.')
+    }catch{report.blockers.push('Could not verify the original GitHub account and assignment.')}
+    try{
+      if(!this.host.inspectIssue)throw new Error('No inspection available')
+      await this.host.inspectIssue({...target,workerPaths:workers.map(w=>String(w.path))},report)
+    }catch{report.blockers.push('Could not verify the original project, sessions and checkout.')}
+    const current=this.uncertainIssue(id).rule
+    const blocked=this.retryBlocker(current,preview,attempts,Math.floor(this.now()/UTC_DAY))
+    if(blocked)report.blockers.push(blocked)
+    if(!uninterrupted()||rule.revision!==current.revision||limits.version!==this.projectLimits(rule.projectId).version)
+      report.blockers.push('The rule or pause changed during inspection. Inspect again.')
+    for(const field of ['blockers','notes','pulls','tabs','sessions'] as const)report[field]=[...new Set(report[field])]
+    if(!report.blockers.length&&event&&last){
+      if(last.assignment!==event.version)report.notes.push('The issue was reassigned. Retry uses the current assignment.')
+      report.confirmation=createHash('sha256').update(JSON.stringify([id,last.id,rule.revision,limits.version,event.version,event.viewer])).digest('hex')
+    }
+    return {report,event,rule,preview,attempts,uninterrupted}
+  }
+
+  async inspectIssue(id:string):Promise<IssueInspection>{return (await this.inspect(id)).report}
+
+  async retryIssue(id:string,confirmation:string):Promise<void>{
+    const {rule}=this.uncertainIssue(id)
+    if(this.checking.has(rule.id))throw new Error('This rule is busy. Inspect again shortly.')
+    this.checking.add(rule.id)
+    try{
+      const {report,event,preview,attempts,uninterrupted}=await this.inspect(id)
+      const previous=attempts.at(-1)
+      if(!event||!previous||!report.confirmation||confirmation!==report.confirmation)
+        throw new Error(report.blockers[0]??'The launch or assignment changed. Inspect again.')
+      const authorized=()=>uninterrupted()&&this.permitted(rule,true)
+      this.db.exec('BEGIN IMMEDIATE')
+      let attempt:IssueAttempt, day:number
+      try{
+        const current=this.uncertainIssue(id).rule
+        const evidence=this.attempts.read(id)
+        day=Math.floor(this.now()/UTC_DAY)
+        if(!authorized()||evidence.invalid||JSON.stringify(evidence.attempts)!==JSON.stringify(attempts)||
+          this.db.prepare('SELECT 1 FROM issue_workers WHERE id=? OR (repository=? AND issue=?)')
+            .get(id,rule.repository,Number(preview.key.split('/').at(-1))))throw new Error('Issue launch evidence changed. Inspect again.')
+        const blocked=this.retryBlocker(current,preview,attempts,day)
+        if(blocked)throw new Error(blocked)
+        attempt=this.attempts.begin(preview,current,event,day,previous.id)
+        this.writePreview({...preview,state:'launching'})
+        if(previous.budgetDay!==day)this.writeRule({...current,day,dayLaunches:startsToday(current,day)+1})
+        this.db.exec('COMMIT')
+      }catch(error){this.db.exec('ROLLBACK');throw error}
+      await this.launch(rule,preview,event,day,true,authorized,attempt,true)
+    }finally{this.checking.delete(rule.id)}
+  }
+
   private scope(rule:AutomationRule):string|null {return this.host.scopeKey(rule.projectId,rule.delivery,rule.pullReview,rule.scopeKey)}
   /** Whether a rule set to Automatic reviews this repository's new pull requests. The chat queue then leaves them alone. */
   reviewsNewPulls(repository:string):boolean {
@@ -445,7 +557,7 @@ export class WorkflowAutomations {
     const needsReview=rule.template==='assigned-issue'&&!rule.delivery&&preview.issueDigest!==investigationDigest(event)
     // Re-read usage after the network call. UTC midnight may have passed in the meantime.
     this.db.exec('BEGIN IMMEDIATE')
-    let day:number
+    let day:number,attempt:IssueAttempt|undefined
     try{
       if(!uninterrupted()){this.db.exec('ROLLBACK');return}
       const current=this.rules().find(r=>r.id===rule.id)
@@ -470,6 +582,7 @@ export class WorkflowAutomations {
       }else{
         this.db.prepare('INSERT INTO owners VALUES(?,?)').run(event.key,preview.id)
         this.writePreview({...preview,state:'launching'})
+        if(rule.template==='assigned-issue')attempt=this.attempts.begin(preview,rule,event,day)
         this.writeRule({...current,launches:current.launches+1,day,dayLaunches:count+1})
       }
       this.db.exec('COMMIT')
@@ -479,6 +592,11 @@ export class WorkflowAutomations {
       this.host.changed()
       return
     }
+    await this.launch(rule,preview,event,day,manual,authorized,attempt,false)
+  }
+
+  private async launch(rule:AutomationRule,preview:AutomationPreview,event:AutomationEvent,day:number,manual:boolean,
+    authorized:()=>boolean,attempt:IssueAttempt|undefined,retry:boolean):Promise<void>{
     const starting={key:preview.key,owner:rule.owner,closed:false,draft:false}
     this.starting.add(starting)
     try{
@@ -493,7 +611,9 @@ export class WorkflowAutomations {
         preview={...preview,worktreeName}
         this.savePreview({...preview,state:'launching'})
       },async()=>{
-        const latest=(await this.read(rule,manual,alone).catch(()=>{throw new AutomationLaunchRefused('GitHub could not be read')})).find(current)
+        const alone=rule.template==='assigned-issue'?{only:event.key}:{}
+        const latest=(await this.read(rule,manual,alone).catch(()=>{throw new AutomationLaunchRefused('GitHub could not be read')}))
+          .find(e=>e.key===event.key&&e.version===event.version&&e.actorId===event.actorId&&e.viewer===event.viewer)
         if(!latest||starting.closed)throw new AutomationSourceClosed(rule.pullReview
           ? 'The pull request was closed while Desktop checked the project'
           : 'The source is no longer available for this rule')
@@ -502,11 +622,11 @@ export class WorkflowAutomations {
         if(!rule.pullReview&&(latest.head!==event.head||latest.branch!==event.branch))
           throw new AutomationLaunchRefused('The default branch changed. Check the updated checkout before retrying.')
         if(latest.draft)throw new AutomationLaunchRefused('The pull request became a draft while Desktop checked the project')
-      })
+      },attempt?this.attempts.checkpoint(attempt):undefined)
       if(!this.stopped)this.savePreview({...preview,...receipt,state:'started'})
     }catch(error){
       if(this.stopped)return
-      if(error instanceof AutomationLaunchRefused){
+      if(!retry && error instanceof AutomationLaunchRefused && (!attempt || attempt.stage==='preflight')){
         // This typed host assertion is emitted only before session/worktree creation. Refund exactly our reservation.
         this.db.exec('BEGIN IMMEDIATE')
         try{
@@ -515,6 +635,7 @@ export class WorkflowAutomations {
           this.db.prepare('DELETE FROM owners WHERE source=? AND preview=?').run(preview.key,preview.id)
           const current=this.rules().find(r=>r.id===rule.id)
           if(!current)throw new Error('Launch rule is missing')
+          if(attempt)this.attempts.discard(attempt)
           const refunded={...current,launches:Math.max(0,current.launches-1),dayLaunches:current.day===day?Math.max(0,current.dayLaunches-1):current.dayLaunches}
           this.writeRule(refunded)
           const {worktreeName:_unused,needsPerson:_earlier,...rest}=preview
@@ -529,7 +650,17 @@ export class WorkflowAutomations {
           else this.nextLaunch.set(preview.id,this.now()+120000)
         }catch(failure){this.db.exec('ROLLBACK');throw failure}
         this.host.changed()
-      }else this.savePreview({...preview,state:'uncertain'})
+      }else{
+        if(attempt){
+          try{this.attempts.fail(attempt,launchFailure(attempt,error,error instanceof AutomationLaunchRefused))}
+          catch{
+            // A missing outcome is itself a permanent retry blocker. Still preserve the owning preview.
+            this.savePreview({...preview,state:'uncertain'})
+            throw new Error('Could not save the issue launch result')
+          }
+        }
+        this.savePreview({...preview,state:'uncertain'})
+      }
     }finally{this.starting.delete(starting)}
   }
   private async read(rule:AutomationRule,explicit=false,assigned:AssignedIssueRead={}):Promise<AutomationEvent[]>{

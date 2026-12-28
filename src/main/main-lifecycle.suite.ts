@@ -15533,6 +15533,11 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
     const {DatabaseSync}=await import('node:sqlite')
     const db=new DatabaseSync(join(directory,'fixture-issue.sqlite'))
     try{
+      const attempt=db.prepare('SELECT value FROM issue_attempts').get()
+      const evidence=JSON.parse(String(attempt?.value))
+      assert.equal(evidence.stage,'handoff')
+      assert.equal(evidence.name,result.deliveryBranch)
+      assert.ok(evidence.tabId)
       db.exec(`UPDATE rules SET value=json_remove(json_set(value,'$.projectId','moved','$.revision','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'),'$.dailyLimit');
         PRAGMA user_version=1; DROP TABLE observations; DROP TABLE project_limits;`)
     }finally{db.close()}

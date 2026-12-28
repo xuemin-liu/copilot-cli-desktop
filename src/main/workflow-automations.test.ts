@@ -1930,3 +1930,260 @@ test('events of many issues are read four at a time, and one failure fails the r
   for(let turn=0;turn<50;turn++)await new Promise(resolve=>setImmediate(resolve))
   assert.ok(calls<=4+10,`${calls} requests: nothing more is asked after the failure`)
 }))
+
+type RecoveryFixture = Awaited<ReturnType<typeof setup>>
+async function uncertainIssue(h:RecoveryFixture, delivery=true, fail?:AutomationHost['launch']){
+  const api=h.host.api
+  h.host.api=async(path,paged)=>{
+    if(path.endsWith('/issues/1'))return {...h.issue,labels:[]}
+    if(paged&&/\/(timeline|branches|pulls)\?/.test(path))return [[]]
+    return api(path,paged)
+  }
+  h.host.inspectIssue=async()=>{}
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'],undefined,delivery?deliveryChoice:undefined)
+  const rule=h.store.rules()[0]!
+  h.store.setLimits(rule.id,rule.revision,'',1,2,false)
+  await h.store.setMode(rule.id,'automatic',rule.revision,h.store.projectLimits('project').version)
+  h.assign()
+  const launch=h.host.launch
+  h.host.launch=fail??(async()=>{throw new Error('token=never-record-this')})
+  await h.store.tick()
+  h.host.launch=launch
+  return h.store.previews()[0]!.id
+}
+function editRecovery(h:RecoveryFixture,sql:string){
+  const db=new DatabaseSync(h.path)
+  try{db.exec(sql)}finally{db.close()}
+}
+
+test('same-day retries re-inspect and compete for just the original reservation even at the daily limit',async()=>fixture(async h=>{
+  const id=await uncertainIssue(h)
+  const report=await h.store.inspectIssue(id)
+  assert.ok(report.confirmation,JSON.stringify(report.blockers))
+  assert.equal(report.history[0]?.stage,'preflight')
+  assert.match(report.history[0]!.reason,/checks failed/)
+  assert.doesNotMatch(JSON.stringify(report),/never-record-this/)
+  const token=report.confirmation
+  const results=await Promise.allSettled([h.store.retryIssue(id,token),h.store.retryIssue(id,token)])
+  assert.deepEqual(results.map(r=>r.status).sort(),['fulfilled','rejected'])
+  assert.equal(h.launches(),1)
+  assert.equal(h.store.previews()[0]!.state,'started')
+  const [rule]=h.store.rules()
+  assert.deepEqual([rule!.launches,rule!.dayLaunches],[1,1])
+  await assert.rejects(h.store.retryIssue(id,token))
+}))
+
+test('refusal on a later UTC day keeps the owner, earlier evidence and exactly one current charge',async()=>fixture(async h=>{
+  const id=await uncertainIssue(h,true,async(_r,_e,_a,_reserve,_check,record)=>{
+    record!('creating',{name:'desktop-fix-issue-1-123abc'})
+    record!('checkout')
+    throw new Error('private checkout error')
+  })
+  const launch=h.host.launch
+  h.advance(86400000)
+  h.host.launch=async()=>{throw new AutomationLaunchRefused('private refusal')}
+  const token=(await h.store.inspectIssue(id)).confirmation!
+  await h.store.retryIssue(id,token)
+  h.reopen()
+  const report=await h.store.inspectIssue(id)
+  assert.deepEqual(report.history.map(a=>a.stage),['checkout','preflight'])
+  assert.equal(report.history[0]?.name,'desktop-fix-issue-1-123abc')
+  assert.match(report.history[1]!.reason,/refused/)
+  assert.ok(report.confirmation)
+  assert.doesNotMatch(JSON.stringify(report),/private/)
+  h.host.launch=launch
+  await assert.rejects(h.store.retryIssue(id,token))
+  h.host.inspectIssue=async(target,report)=>{
+    if(target.attempts.some(a=>a.name))report.blockers.push('earlier worktree returned')
+  }
+  await assert.rejects(h.store.retryIssue(id,report.confirmation),/earlier worktree/)
+  h.host.inspectIssue=async()=>{}
+  await h.store.retryIssue(id,report.confirmation)
+  const rule=h.store.rules()[0]!
+  assert.deepEqual([rule.launches,rule.dayLaunches,rule.day,h.launches()],[1,1,Math.floor(h.host.now!()/86400000),1])
+}))
+
+for(const phase of ['preflight','creating','checkout','handoff'] as const)
+test('restart during '+phase+' keeps issue ownership and distinguishes interrupted creation',async()=>fixture(async h=>{
+  const id=await uncertainIssue(h,true,async(_r,_e,_a,_reserve,_check,record)=>{
+    if(phase!=='preflight')record!('creating',{name:'desktop-fix-issue-1-123abc'})
+    if(phase==='checkout'||phase==='handoff')record!('checkout')
+    if(phase==='handoff')record!('handoff',{tabId:'tab-2',sessionId:'abc'})
+    h.store.stop()
+    throw new Error('shutdown')
+  })
+  h.reopen()
+  const result=await h.store.inspectIssue(id)
+  assert.match(result.history[0]!.reason,/restarted/)
+  assert.equal(result.history[0]?.stage,phase)
+  assert.equal(!!result.confirmation,phase==='preflight')
+  h.advance()
+  await h.store.tick()
+  assert.equal(h.launches(),0)
+  assert.equal(h.store.previews()[0]!.state,'uncertain')
+}))
+
+test('a retry that crashes after creation intent cannot run again after restart',async()=>fixture(async h=>{
+  const id=await uncertainIssue(h)
+  h.host.launch=async(_r,_e,_a,_reserve,_check,record)=>{
+    record!('creating',{name:'desktop-fix-issue-1-123abc'})
+    h.store.stop()
+    throw new Error('shutdown')
+  }
+  await h.store.retryIssue(id,(await h.store.inspectIssue(id)).confirmation!)
+  h.reopen()
+  const result=await h.store.inspectIssue(id)
+  assert.equal(result.history.length,2)
+  assert.equal(result.confirmation,undefined)
+  assert.equal(h.store.rules()[0]!.launches,1)
+}))
+
+test('reassignment never launches by itself, and requires a new explicit inspection',async()=>fixture(async h=>{
+  const id=await uncertainIssue(h)
+  const token=(await h.store.inspectIssue(id)).confirmation!
+  h.issue.assignees=[]
+  await assert.rejects(h.store.retryIssue(id,token),/assignment/)
+  h.issue.assignees=[{id:8}]
+  h.assign(9);h.advance()
+  await h.store.tick()
+  assert.equal(h.launches(),0)
+  await assert.rejects(h.store.retryIssue(id,token),/assignment/)
+  const report=await h.store.inspectIssue(id)
+  assert.match(report.notes.join(' '),/reassigned/)
+  await h.store.retryIssue(id,report.confirmation!)
+  assert.equal(h.launches(),1)
+  assert.equal(h.store.rules()[0]!.launches,1)
+}))
+
+test('even with a clean checkout and no session, handoff and worker evidence block another launch',async()=>fixture(async h=>{
+  const id=await uncertainIssue(h,true,async(_r,_e,_a,reserve,_check,record)=>{
+    const name='desktop-fix-issue-1-abcdef'
+    record!('creating',{name})
+    record!('handoff',{tabId:'tab-8'})
+    reserve(name,'/tmp/'+name)
+    throw new Error('receipt lost')
+  })
+  h.reopen()
+  const result=await h.store.inspectIssue(id)
+  assert.equal(result.confirmation,undefined)
+  assert.match(result.blockers.join(' '),/delivered.*worker/)
+  editRecovery(h,'DELETE FROM issue_attempts')
+  const legacy=await h.store.inspectIssue(id)
+  assert.equal(legacy.legacy,true)
+  assert.match(legacy.blockers.join(' '),/older record.*worker/)
+  assert.equal(legacy.confirmation,undefined)
+}))
+
+test('corrupt attempt diagnostics cannot disable the store or grant a retry',async()=>fixture(async h=>{
+  const id=await uncertainIssue(h)
+  editRecovery(h,"UPDATE issue_attempts SET value='not-json'")
+  h.reopen()
+  assert.equal(h.store.failed,false)
+  const report=await h.store.inspectIssue(id)
+  assert.equal(report.confirmation,undefined)
+  assert.match(report.blockers.join(' '),/damaged/)
+  assert.equal(h.store.previews()[0]?.state,'uncertain')
+}))
+
+test('a missing legacy delivery ledger after a rule move cannot prove a clean launch',async()=>fixture(async h=>{
+  const id=await uncertainIssue(h)
+  editRecovery(h,'DELETE FROM issue_attempts')
+  const rule=h.store.rules()[0]!
+  await h.store.configure('other','owner/repo','assigned-issue',['assigner'],rule.id,deliveryChoice)
+  const result=await h.store.inspectIssue(id)
+  assert.match(result.blockers.join(' '),/original project/)
+  assert.equal(result.confirmation,undefined)
+  await assert.rejects(h.store.retryIssue(id,'0'.repeat(64)))
+}))
+
+test('in-flight rule deletion aborts retry and prunes attempts without freeing the issue',async()=>fixture(async h=>{
+  const id=await uncertainIssue(h),rule=h.store.rules()[0]!
+  const token=(await h.store.inspectIssue(id)).confirmation!
+  h.host.inspectIssue=async()=>h.store.remove(rule.id)
+  await assert.rejects(h.store.retryIssue(id,token))
+  const db=new DatabaseSync(h.path)
+  try{
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM issue_attempts').get()?.n,0)
+    assert.equal(db.prepare('SELECT preview FROM owners').get()?.preview,id)
+  }finally{db.close()}
+  assert.equal(h.launches(),0)
+}))
+
+test('a retry revalidates investigation text, pause epochs, limits, settings and available slots',async()=>fixture(async h=>{
+  const id=await uncertainIssue(h,false),token=(await h.store.inspectIssue(id)).confirmation!
+  const original=h.issue.body
+  h.issue.body='Changed after inspection'
+  await assert.rejects(h.store.retryIssue(id,token),/text changed/)
+  h.issue.body=original
+  h.host.ready=()=>false
+  await assert.rejects(h.store.retryIssue(id,token),/slots/)
+  h.host.ready=()=>true
+  h.host.inspectIssue=async()=>{
+    await h.store.setPaused(true,'project')
+    await h.store.setPaused(false,'project')
+  }
+  await assert.rejects(h.store.retryIssue(id,token),/pause changed/)
+  h.host.inspectIssue=async()=>{}
+  h.revoke()
+  await assert.rejects(h.store.retryIssue(id,token))
+  assert.equal(h.store.previews()[0]?.state,'uncertain')
+  assert.equal(h.store.rules()[0]!.dayLaunches,1)
+  assert.equal(h.launches(),0)
+}))
+
+test('failed checkpoint prevents prompt handoff, and an indeterminate checkout cannot be retried',async()=>fixture(async h=>{
+  let sent=false
+  const id=await uncertainIssue(h,false,async(_r,_e,_a,_reserve,_check,record)=>{
+    record!('creating',{name:'desktop-investigate-issue-1-123abc'})
+    editRecovery(h,`CREATE TRIGGER broken BEFORE UPDATE ON issue_attempts
+      WHEN json_extract(NEW.value,'$.stage')='handoff' BEGIN SELECT RAISE(ABORT,'write failed'); END;`)
+    record!('handoff',{sessionId:'session'})
+    sent=true
+    throw new Error('not reached')
+  })
+  assert.equal(sent,false)
+  h.host.launch=async(_r,_e,_a,_reserve,_check,record)=>{
+    record!('creating',{name:'desktop-investigate-issue-1-456abc'})
+    throw new Error('Could not create session worktree: timed out')
+  }
+  await h.store.retryIssue(id,(await h.store.inspectIssue(id)).confirmation!)
+  const report=await h.store.inspectIssue(id)
+  assert.equal(report.confirmation,undefined)
+  assert.match(report.history.at(-1)!.reason,/timeout/)
+}))
+
+test('an intervening charge prevents moving a retry into a full UTC day',async()=>fixture(async h=>{
+  const id=await uncertainIssue(h)
+  const token=(await h.store.inspectIssue(id)).confirmation!
+  h.advance(86400000)
+  const day=Math.floor(h.host.now!()/86400000)
+  editRecovery(h,`UPDATE rules SET value=json_set(value,'$.day',${day},'$.launches',2,'$.dayLaunches',1)`)
+  await assert.rejects(h.store.retryIssue(id,token),/daily limit/)
+  const rule=h.store.rules()[0]!
+  assert.deepEqual([rule.launches,rule.dayLaunches,h.store.previews()[0]!.state],[2,1,'uncertain'])
+}))
+
+test('inspection never grants a retry on a failed probe or a new claim, even after an earlier clean inspection',async()=>fixture(async h=>{
+  const id=await uncertainIssue(h)
+  const token=(await h.store.inspectIssue(id)).confirmation!
+  const api=h.host.api
+  h.host.api=async(path,paged)=>path.endsWith('/issues/1')?{...h.issue,labels:[{name:'in-progress'}]}:api(path,paged)
+  await assert.rejects(h.store.retryIssue(id,token),/label/)
+  h.host.api=api
+  h.host.inspectIssue=async()=>{throw new Error('private path')}
+  await assert.rejects(h.store.retryIssue(id,token),/Could not verify the original project/)
+  assert.equal(h.store.previews()[0]?.state,'uncertain')
+  assert.equal(h.launches(),0)
+}))
+
+test('an unchanged action can recover after mode change only when the rule is enabled and re-inspected',async()=>fixture(async h=>{
+  const id=await uncertainIssue(h)
+  const token=(await h.store.inspectIssue(id)).confirmation!
+  const rule=h.store.rules()[0]!
+  await h.store.setMode(rule.id,'off',rule.revision)
+  await assert.rejects(h.store.retryIssue(id,token),/mode/)
+  await h.store.setMode(rule.id,'preview',h.store.rules()[0]!.revision)
+  await assert.rejects(h.store.retryIssue(id,token),/changed/)
+  await h.store.retryIssue(id,(await h.store.inspectIssue(id)).confirmation!)
+  assert.equal(h.launches(),1)
+}))

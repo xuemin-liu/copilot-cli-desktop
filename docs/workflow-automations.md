@@ -233,10 +233,9 @@ prevents Resume from completing, the pause stays in effect. A newer pause reques
 Off rules collect nothing. Desktop must remain running (tray is supported).
 
 A durable source owner prevents overlapping rules or revisions from launching the same issue/check twice, including
-after restart. A possibly interrupted launch becomes Uncertain and never automatically retries. Inspect Tasks, sessions
-and worktrees to recover that work manually. No cleanup operation deletes those resources. Source owner tombstones
-are released, and the budget refunded, when the host proves it refused before creating a session or checkout. That
-preview stays retryable with a redacted reason; automatic retries back off for two minutes. Other failures remain uncertain.
+after restart. An interrupted launch becomes **Uncertain** and never retries automatically. On the initial launch,
+a verified refusal before creating a session or checkout releases the owner and refunds the start. The preview
+shows a redacted reason and automatic retries wait two minutes. Other failures keep the owner and its charge.
 Source owner keys survive preview deletion. Desktop keeps one latest observation per source for each rule's
 current baseline. These small records grow with distinct sources on disk. A new baseline replaces the rule's
 observations. Desktop accepts up to five rules and keeps up to 1,000 previews per project. It prunes ordinary
@@ -244,6 +243,34 @@ history after 30 days or sooner when space is needed. Stale previews are pruned 
 Pending and uncertain work is protected. If no record
 can be pruned safely, intake waits for space. GitHub reads are paginated and bounded; polling is every two minutes with
 backoff up to thirty minutes after failures. Store/source errors appear in the panel and disable affected automatic work.
+
+### Recovering an uncertain issue launch
+
+In **Automation → Preview history**, choose **Inspect issue launch** on the uncertain issue. Inspection is read-only.
+It shows each recorded attempt’s last stage, time, failure reason and available checkout, tab, session or task references.
+A restart without a saved result is identified separately from a caught failure.
+
+1. Open any linked tab, conversation or related pull request and check the issue on GitHub. A related PR may only
+   mention the issue. Check **Tasks** and **Git → Branches** for the recorded checkout and any partial work.
+   Desktop checks live and saved tabs, delivery records, Git worktrees, the adjacent `.worktrees` folder, local and
+   remote branches named for the issue, GitHub labels and PR references. Session history is supplementary and
+   can miss older conversations, other CLIs or custom branch names.
+2. Continue existing work when you find it. Inspection never deletes files, branches or sessions. If a check
+   fails, restore access to the original project and account and select **Inspect again**. Older records have no
+   reliable evidence of whether the CLI received its prompt. Desktop can help locate that work but cannot relaunch
+   it. Only after independently verifying that nothing started, use a project CLI tab to run `deliver-pr` with the
+   issue URL, or investigate manually in read-only mode.
+3. **Retry issue launch** appears only when every attempt is known to have stopped before prompt delivery, no
+   conflicting work was found and the issue is eligible. A restart after checkout creation began or an indeterminate
+   Git operation blocks retry. Reassignment alone never starts another session. Confirming retry repeats inspection
+   and verifies the current assignment, allowed assigner, project settings, rule, pause, slots and budget. An edited
+   investigation requires separate review. A refused retry keeps the issue uncertain and reserved.
+
+A retry reuses its existing start on the same UTC day. On a later day it needs one available daily start and moves
+the daily charge to that day, even if launch is refused. Further retries that day reuse that charge. Deleting a rule
+also deletes its previews and inspection history. Its issue reservations remain, so deletion cannot enable a duplicate.
+
+### Validation
 
 Validation includes real SQLite state and deterministic GitHub fixtures for preview side effects, promotion, Off,
 overlap/restart, actor allowlists, pause races, limits, redaction and uncertain launches. The production main lifecycle

@@ -35,6 +35,8 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   automationModels: (cli) => ipcRenderer.invoke('desktop:automation-models', cli),
   configureAutomation: (projectId, repository, template, actors, id, delivery, pullReview) => ipcRenderer.invoke('desktop:automation-configure', projectId, repository, template, actors, id, delivery, pullReview),
   setAutomationLimits: (id, revision, version, daily, concurrency, confirmed) => ipcRenderer.invoke('desktop:automation-limits', id, revision, version, daily, concurrency, confirmed),
+  inspectIssueLaunch: id => ipcRenderer.invoke('desktop:inspect-issue-launch', id),
+  retryIssueLaunch: (id, confirmation) => ipcRenderer.invoke('desktop:retry-issue-launch', id, confirmation),
   automationAction: (id, action, revision, version, confirmed) => ipcRenderer.invoke('desktop:automation-action', id, action, revision, version, confirmed),
   pauseAutomatic: (paused, projectId) => ipcRenderer.invoke('desktop:automation-pause', paused, projectId),
   deliveryAction: (id, action) => ipcRenderer.invoke('desktop:delivery-action', id, action),

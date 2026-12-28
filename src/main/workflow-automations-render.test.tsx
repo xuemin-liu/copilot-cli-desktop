@@ -3,7 +3,7 @@ import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import type { WorkspaceProfile } from './types.js'
-import { WorkflowAutomations, resolveAutomationProject } from '../renderer/components/WorkflowAutomations.js'
+import { IssueLaunchReport, WorkflowAutomations, resolveAutomationProject } from '../renderer/components/WorkflowAutomations.js'
 
 test('saved limits show current UTC usage, shared capacity and unlimited daily starts without a lifetime cap',()=>{
   const rule={id:'id',revision:'rev',projectId:'proj-a',scopeKey:'a'.repeat(64),repository:'owner/repo',
@@ -135,4 +135,25 @@ test('WorkflowAutomations disables project actions with no profiles and binds Pa
     <WorkflowAutomations profiles={[a, b]} rules={[]} previews={[]} paused={false} pausedProjects={['proj-b']} />,
   )
   assert.match(activeHtml, /<button type="button">Pause project<\/button>/)
+})
+
+test('uncertain issue history offers inspection for either action but only a verified report offers a retry',()=>{
+  const preview={id:'id',ruleId:'rule',revision:'rev',key:'github/owner/repo/issue/82',version:'old',title:'Investigate issue #82',
+    summary:'Summary',createdAt:1,state:'uncertain' as const}
+  const delivery={...preview,id:'fix',delivery:{cli:'codex' as const,model:'',reasoningEffort:''}}
+  const history=renderToStaticMarkup(<WorkflowAutomations profiles={[]} rules={[]} paused pausedProjects={[]} previews={[preview,delivery]}/>)
+  assert.equal(history.match(/Inspect issue launch/g)?.length,2)
+  assert.doesNotMatch(history,/Retry issue launch/)
+  const report={legacy:true,history:[],tabs:['tab-1'],sessions:[],notes:[],pulls:['https://github.com/owner/repo/pull/123'],
+    issueUrl:'https://github.com/owner/repo/issues/82',blockers:['Earlier prompt possible']}
+  const blocked=renderToStaticMarkup(<IssueLaunchReport preview={delivery} report={report} disabled={false} retry={()=>{}} onError={()=>{}}/>)
+  assert.match(blocked,/Open matching tab/)
+  assert.match(blocked,/Related PR/)
+  assert.match(blocked,/Earlier prompt possible/)
+  assert.match(blocked,/cannot retry older launches/)
+  assert.doesNotMatch(blocked,/Retry issue launch/)
+  const eligible=renderToStaticMarkup(<IssueLaunchReport preview={delivery} report={{...report,legacy:false,tabs:[],pulls:[],blockers:[],confirmation:'verified'}}
+    disabled={false} retry={()=>{}} onError={()=>{}}/>)
+  assert.match(eligible,/Retry issue launch/)
+  assert.match(eligible,/may merge/)
 })
