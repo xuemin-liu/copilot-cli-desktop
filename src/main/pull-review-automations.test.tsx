@@ -110,6 +110,26 @@ test('a deleted account or fork is skipped without stopping the rule', async () 
   assert.equal(events[0]!.head, head)
 }))
 
+test('a manual PR review reports a slot lost during revalidation without consuming the preview', async () => fixture(async h => {
+  await h.rule(false)
+  h.open(1)
+  await h.tick()
+  const preview = h.store.previews()[0]!, api = h.host.api
+  h.host.api = async (path, paged) => {
+    const result = await api(path, paged)
+    h.host.ready = () => false
+    return result
+  }
+  await assert.rejects(h.store.startPreview(preview.id), /available project slots/)
+  assert.deepEqual(h.started, [])
+  assert.equal(h.store.rules()[0]!.dayLaunches, 0)
+  assert.deepEqual(h.store.previews(), [preview])
+  h.host.api = api
+  h.host.ready = () => true
+  await h.store.startPreview(preview.id)
+  assert.deepEqual(h.started, [key(1)])
+}))
+
 test('a draft waits until it is ready; a draft from before activation never starts', async () => fixture(async h => {
   const old = h.open(1, { draft: true })
   await h.rule()
@@ -375,6 +395,94 @@ test('a pull request counts from the second its rule was turned on, and also whi
   h.host.api = api
   await h.tick(); await h.tick()
   assert.deepEqual(h.started, [key(2), key(3)])
+}))
+
+for (const queued of [false, true]) test(`a reserved WSL review can recheck despite a failed poll, queued=${queued}`, async () => fixture(async h => {
+  h.host.source = async () => ({ api: h.host.api, owner: '1'.repeat(64) })
+  await h.rule()
+  h.open(1); h.open(2)
+  let resume!: () => void, fail!: () => void, listings = 0
+  const worktree = new Promise<void>(resolve => { resume = resolve })
+  const poll = new Promise<void>(resolve => { fail = resolve })
+  h.host.launch = async (_rule, event, current, reserve, recheck) => {
+    await recheck()
+    reserve(worktreeName)
+    await worktree
+    try { await recheck() } catch (error) { throw new Error('Inspect the WSL worktree', { cause: error }) }
+    if (!current()) throw new Error('Interrupted')
+    h.started.push(event.key)
+    return { worktreeName }
+  }
+  const first = h.tick()
+  await new Promise(resolve => setImmediate(resolve))
+  const { api } = h.host
+  h.host.api = async (path, paged) => {
+    if (path.includes('/pulls?') && ++listings === 1) { await poll; throw new Error('Offline') }
+    return api(path, paged)
+  }
+  const next = h.tick()
+  await new Promise(resolve => setImmediate(resolve))
+  if (queued) { resume(); await new Promise(resolve => setImmediate(resolve)) }
+  fail()
+  await next
+  resume()
+  await first
+  await h.tick(10_000)
+  assert.deepEqual(h.started, [key(1)], 'only the reserved review may finish during backoff')
+  assert.equal(listings, 2, 'one failed poll and one successful guard')
+  assert.equal(h.store.rules()[0]!.health, 'source unavailable')
+  await h.tick(110_000)
+  assert.deepEqual(h.started, [key(1), key(2)])
+}))
+
+test('a poll queued behind a failed PR recheck respects the new source retry time', async () => fixture(async h => {
+  await h.rule()
+  h.open(1)
+  const { api, launch } = h.host
+  let release!: () => void, calls = 0
+  const held = new Promise<void>(resolve => { release = resolve })
+  h.host.launch = async (...args) => {
+    h.host.api = async () => { calls++; await held; throw new Error('Offline') }
+    return launch(...args)
+  }
+  const first = h.tick()
+  await new Promise(resolve => setImmediate(resolve))
+  const poll = h.tick()
+  await new Promise(resolve => setImmediate(resolve))
+  release()
+  await Promise.all([first, poll])
+  assert.equal(calls, 1, 'the queued poll makes no new request during backoff')
+  assert.equal(h.store.rules()[0]!.health, 'source unavailable')
+  h.host.api = api
+  h.host.launch = launch
+  await h.tick()
+  assert.deepEqual(h.started, [key(1)])
+}))
+
+for (const state of ['closed', 'draft']) test(`a rule's own poll stops a held review that becomes ${state}`, async () => fixture(async h => {
+  await h.rule()
+  const pull = h.open(1)
+  let release!: () => void, authorized!: () => boolean
+  const held = new Promise<void>(resolve => { release = resolve })
+  h.host.launch = async (_rule, event, current, reserve) => {
+    reserve(worktreeName)
+    authorized = current
+    await held
+    if (!current()) throw new Error('Interrupted after worktree creation')
+    h.started.push(event.key)
+    return { worktreeName }
+  }
+  const first = h.tick()
+  try {
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(authorized(), true)
+    if (state === 'closed') h.pulls.length = 0
+    else pull.draft = true
+    await h.tick()
+    assert.equal(authorized(), false)
+  } finally { release(); await first }
+  const preview = h.store.previews()[0]!
+  assert.deepEqual([h.started, preview.state, preview.worktreeName], [[], 'uncertain', worktreeName])
 }))
 
 test('a closure that saving another rule saw during the checks before a start stops that start', async () => fixture(async h => {

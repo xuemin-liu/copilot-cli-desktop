@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { access, appendFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { existsSync, realpathSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
@@ -35,7 +35,7 @@ import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { RecordingLog } from './browser-recording.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
 import { WslWorktreeStore } from './wsl-worktree-store.js'
-import type { GitLineAskOutcome, GitNotesRequestOutcome } from './git-diff-notes.js'
+import type { GitDiffNotesFileView, GitLineAskOutcome, GitNoteAskOutcome, GitNotesRequestOutcome } from './git-diff-notes.js'
 import { bundledGuideHash, readWslSkillBundle } from './wsl-skills.js'
 import { repository } from './test/meeting-repository.js'
 import type { CompletedTurn } from './meeting-turns.js'
@@ -74,8 +74,9 @@ interface Harness {
   mockDocumentRepo(tabId: string): void
   /** The Git panel's repository is in `folder`. A WSL session also gets its notes bridge, as its launch opens it. */
   notesRepo(tabId: string, folder: string): void
-  stubLineDiff(beforeRead?: () => Promise<void>): void
-  stubNoteQuestion(): { submitted: number; deleted: number }
+  setQuestionDiff(text: string, beforeRead?: () => Promise<void>): void
+  replyToQuestion(tabId: string, profileId: string, noteId: string, questionId: string): Promise<unknown>
+  seedNote(tabId: string, profileId: string): Promise<string>
   observeGitRefresh(): string[]
   hasLiveTab(id: string): boolean
   /** Make the next Settings page loads fail, or succeed again. */
@@ -184,8 +185,8 @@ interface Harness {
   /** The app's own rules, without their timer. */
   reviewRules(investigation?:boolean): Promise<import('./workflow-automations.js').WorkflowAutomations>
   reviewDelivery(tabId: string, head: string): Promise<void>
-  /** Track a live delivery and return the signal for closure of its issue and PR. */
-  trackRuleDelivery(tabId: string): () => void
+  /** Track a live delivery and signal closure of its issue and PR. */
+  trackRuleDelivery(tabId: string): { tracked(): boolean; reportClosed(): void }
   advanceRuleClock(ms: number): void
   endInvestigation(id: string): void
   stubDeliveryHelpers(): void
@@ -265,8 +266,8 @@ interface Harness {
   refuseNextDesktopJournalBegin(beforeRefusal: () => void): void
   /** The tab's keep-going loop is due now instead of after its wait. */
   keepGoingDue(tabId:string):void
-  simulateLinuxPrompt(tabId: string, read: () => Promise<import('./wsl-protocol.js').WslPromptStatus | null>, realScreen?: boolean,
-    Relay?: typeof import('./wsl-desktop-send.js').WslPromptRelay): { screen: string; connected: boolean; recipient: string; partial: boolean; expired: boolean }
+  simulateLinuxPrompt(tabId: string, read: (options: { fresh?: boolean; manualDigest?: string }) => Promise<import('./wsl-protocol.js').WslPromptStatus | null>,
+    realScreen?: boolean, Relay?: typeof import('./wsl-desktop-send.js').WslPromptRelay, toolsOnlyVersion?: string): { screen: string; connected: boolean; recipient: string; partial: boolean; expired: boolean }
   /** The tab's desktop send waited its full confirmation time without being recorded. */
   expireDesktopSend(tabId:string):void
   /** Each time the journal acknowledges an answer: how each schedule had ended by then. */
@@ -829,7 +830,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { automaticSlots, taskContext, interruptAutomaticProject, automaticProjectReady, reviewRuns, pendingAutomaticLaunches, automationScope, launchAutomationTask } from './main-automation.js';
         import { sessionLastOutputAt, meetingParty, pumpMeetingOutbox } from './main-meeting-delivery.js';
         import { WorkflowFollowups } from './workflow-followups.js';
-        import { wslPromptRelays } from './wsl-desktop-send.js';
+        import { wslGitQuestionRelays, wslPromptRelays } from './wsl-desktop-send.js';
         import { promptDrafts, heldInput, otherCliInput, wslReviewIntents } from './main-session-names.js';
         import { trustReviewerFolderOnce, settleMeetingReviewerGate } from './main-meeting-reviewers.js';
         import { PtySession } from './pty-session.js';
@@ -898,26 +899,25 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             wsl.repoFolder = () => folder;
             wslToolsFor(desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId), tab.cli ?? 'copilot')(managedTabs.get(tabId).session);
           },
-          stubLineDiff(beforeRead) {
-            const { deps } = gitDiffNotes()
+          setQuestionDiff(text, beforeRead) {
+            const entry = { id: 'entry-1', kind: 'changed', path: 'src/a.ts', originalPath: null };
+            const deps = gitDiffNotes().deps;
             deps.readRepoStatus = async () => {
               await beforeRead?.()
-              return { unstaged: [{ id: 'entry-1', path: 'src/a.ts', kind: 'changed', originalPath: null }] }
-            }
-            deps.readRepoDiff = async () => ({
-              entryId: 'entry-1', withheldReason: null, redactedKeys: [],
-              kind: 'text', path: 'src/a.ts', text: '@@ -1 +1 @@\\n-before()\\n+after()', truncated: false,
-            })
+              return { unstaged: [entry], staged: [], untracked: [], conflicted: [] }
+            };
+            deps.readRepoDiff = async () => ({ entryId: entry.id, kind: 'text', path: entry.path, truncated: false, text,
+                withheldReason: null, redactedKeys: [] });
           },
-          stubNoteQuestion() {
-            const changes = { submitted: 0, deleted: 0 }
-            gitDiffNotes().createQuestionFromUi = async () => ({
-              repoFolder: '/home/u/repo', repoName: 'repo', questionId: 'question-1', excerpt: 'line', sensitive: false,
-              note: { side: 'right', startLine: 1, endLine: 1, title: 'Test', body: 'Check this', thread: [] },
-            });
-            gitDiffNotes().markQuestionSubmitted = async () => { changes.submitted++ };
-            gitDiffNotes().deleteQuestionByFolder = async () => { changes.deleted++ };
-            return changes
+          replyToQuestion(tabId, profileId, noteId, questionId) {
+            return gitDiffNotes().handleCliRequest(tabId, profileId, projectTools().gitNotesOwner(tabId, profileId),
+              { action: 'reply', noteId, questionId, text: 'A reply from the CLI' });
+          },
+          async seedNote(tabId, profileId) {
+            const send = request => gitDiffNotes().handleCliRequest(tabId, profileId, projectTools().gitNotesOwner(tabId, profileId), request)
+            const { contextId } = await send({ action: 'current' })
+            const { added } = await send({ action: 'add', contextId, notes: [{ side: 'new', startLine: 1, body: 'Test note' }] })
+            return added[0].id
           },
           simulateDocumentGit() {
             const state = { writing: false, writeDuringFlush: false, flushes: [] }
@@ -1184,10 +1184,13 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             automationCloses.bindDeliveryPull(session, {
               hostTabId: tabId, profileId: tab.workspaceProfileId, hostSessionId: tab.lastSessionId, prNumber: 42,
             }, 'owner/repo')
-            return () => automationCloses.delivered({ tab, session }, {
-              closedAt: automationCloses.now(), sawOpen: true,
-              verify: async (current, pull) => current() && pull.repository === 'owner/repo' && pull.number === 42,
-            })
+            return {
+              tracked: () => automationCloses.runs.has(tabId),
+              reportClosed: () => automationCloses.delivered({ tab, session }, {
+                closedAt: automationCloses.now(), sawOpen: true,
+                verify: async (current, pull) => current() && pull.repository === 'owner/repo' && pull.number === 42,
+              }),
+            }
           },
           advanceRuleClock(ms) {
             const now = automationCloses.now() + ms;
@@ -1761,7 +1764,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const journal = deliveryJournal, begin = journal.begin;
             journal.begin = () => { journal.begin = begin; beforeRefusal(); return null; };
           },
-          simulateLinuxPrompt(tabId, read, realScreen = false, Relay) {
+          simulateLinuxPrompt(tabId, read, realScreen = false, Relay, toolsOnlyVersion) {
             app.isReady = () => true;
             const session = managedTabs.get(tabId).session;
             const tab = tabsState.tabs.find(t => t.id === tabId);
@@ -1776,14 +1779,15 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               recipient: () => control.recipient,
               async probe(options) {
                 if (options.fresh) control.expired = false;
-                return this.last = control.partial ? null : await read();
+                return this.last = control.partial ? null : await read(options);
               }
             };
+            const relays = toolsOnlyVersion ? wslGitQuestionRelays : wslPromptRelays;
             if (Relay) {
               const live = new Relay({ started: true, target: relay.target, call: read }, wslMeetings.get(session) ?? {}, tab.lastSessionId);
-              wslPromptRelays.set(session, live);
+              relays.set(session, live);
               Object.defineProperty(control, 'recipient', { get: () => live.recipient(tab.workspaceProfileId) });
-            } else wslPromptRelays.set(session, relay);
+            } else relays.set(session, relay);
             const displayed = () => {
               const text = spawns.at(-1).written.findLast(data => data.startsWith('/rename ') || data.includes('Copilot CLI Desktop'));
               return text?.startsWith('/rename ') ? text : text?.slice(6, -6);
@@ -1798,7 +1802,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               composer: { get: () => control.screen === 'draft' ? { state: 'text', cursorAtEnd: true,
                 text: displayed()?.replace(/\\s+/g, '') ?? '' } : null }
             });
-            tabsState = { ...tabsState, tabs: tabsState.tabs.map(t => t.id === tabId ? { ...t, cliVersion: '1.0.105', wslSkills: ['review-pr'] } : t) };
+            tabsState = { ...tabsState, tabs: tabsState.tabs.map(t => t.id === tabId ? { ...t, cliVersion: toolsOnlyVersion ?? '1.0.105', wslSkills: ['review-pr'] } : t) };
             syncTabState();
             sessionLastOutputAt.delete(tabId);
             return control;
@@ -11441,86 +11445,29 @@ test('Enter appends Git cursor context once to an ordinary prompt and holds subs
   assert.deepEqual(spawn.written.slice(approval), ['\r'], 'approval input never receives code context')
 }))
 
-for (const [action, scenario] of [
-  ['Resolve with Copilot', 'sent'],
-  ['Resolve with Copilot', 'busy'],
-  ['Git note question', 'sent'],
-  ['Git note question', 'busy'],
-  ['Git note question', 'aborted'],
-] as const) {
-  const resolve = action === 'Resolve with Copilot'
-  const message = resolve ? 'Resolve conflicts' : 'Why this line?'
-  const busy = scenario === 'busy'
-  const aborted = scenario === 'aborted'
-  const effect = {
-    busy: 'preserves automatic tab close when busy',
-    sent: 'cancels automatic tab close when sent',
-    aborted: 'cancels automatic tab close when Enter is aborted after paste',
-  }[scenario]
-  test(`${action} ${effect}`, async () => fixture(async (h, directory) => {
-    const { profile } = configure(h, directory)
-    profile.defaultResumeMode = 'new'
-    h.createTestWindow()
-    const rules = await h.reviewRules()
-    const id = (await h.createMain()).activeTabId!
-    const spawn = h.spawns[0]!
-    h.updateSessionId(id, SOURCE)
-    h.notesRepo(id, directory)
-    if (!resolve) h.stubNoteQuestion()
-    spawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
-    h.sessionActivity(id, busy ? 'working' : 'idle')
-    const reportClosed = h.trackRuleDelivery(id)
-    if (!busy) h.deferTaskEnter()
-    const pending = resolve
-      ? h.request<{ result: string }>('desktop:git-resolve', profile.id, 'repo-1', id, message)
-      : h.request<{ result: string }>('desktop:git-notes-ask', profile.id, 'repo-1', 'src/a.ts', false, false, 'note-1', id, message)
-    if (!busy) {
-      await waitFor(() => spawn.written.length, count => count > 0, 'the Git panel prompt is pasted')
-      // Switching tabs prevents Enter without changing the original session or typing into it.
-      if (aborted) await h.request('desktop:create-tab', 'new', profile.id)
-      h.flushTaskEnter()
-    }
-    const outcome = await pending
-    if (busy) {
-      assert.equal(outcome.result, resolve ? 'busy' : 'paste')
-      assert.deepEqual(spawn.written, [])
-    } else {
-      assert.equal(outcome.result, aborted ? 'refused' : 'sent')
-      assert.ok(spawn.written[0]?.includes(message))
-      assert.equal(spawn.written.at(-1), aborted ? '\x03' : '\r')
-      await pause(2100) // Let the draft settle independently of the rule clock.
-    }
-
-    // Closure between turns requires another working turn to finish before the tab can close.
-    h.focusMainWindow(false)
-    h.sessionActivity(id, 'idle')
-    reportClosed()
-    h.sessionActivity(id, 'working')
-    h.sessionActivity(id, 'idle')
-    h.advanceRuleClock(11000)
-    await rules.tick()
-    assert.equal(spawn.stopped, busy)
-    assert.equal(h.hasLiveTab(id), !busy)
-  }))
-}
-
 for (const where of ['host', 'wsl'] as const) {
   /** An idle Copilot session with `src/a.ts` open in its Git panel. */
-  const notesPanel = async (h: Harness, directory: string) => {
+  const notesPanel = async (h: Harness, directory: string, ruleDelivery = false) => {
     const wsl = where === 'wsl'
     const { profile, capabilities } = configure(h, directory)
     const project = wsl ? createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default') : profile
     project.defaultResumeMode = 'new'
     h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [project], activeProfileId: project.id }, capabilities)
     h.createTestWindow()
+    const rules = ruleDelivery ? await h.reviewRules() : undefined
     const id = wsl ? await h.createWslCopilot(project.id) : (await h.createMain()).activeTabId!
-    h.notesRepo(id, wsl ? '/home/u/repo' : 'C:\\work\\repo')
+    if (ruleDelivery) h.updateSessionId(id, SOURCE)
+    h.notesRepo(id, wsl ? '/home/u/repo' : ruleDelivery ? directory : 'C:\\work\\repo')
     const tools = await h.request<any>('desktop:tools-action', project.id, { type: 'add', kind: 'git' })
     const report = { profileId: project.id, toolTabId: tools.projects[0].tabs.at(-1).id, repoId: 'repo-1', path: 'src/a.ts', staged: false, wholeFile: false }
     await h.request('desktop:git-diff-context', report)
     const spawn = h.spawns.at(-1)!
+    const text = '@@ -1,2 +1,2 @@\n-old\n+new\n context'
+    h.setQuestionDiff(text)
+    const line = { ...report, tabId: id, target: { kind: 'line', side: 'new', line: 1, text: '+new' },
+      question: 'What does this do?', diffHash: createHash('sha256').update(['text', '0', text].join('\0')).digest('hex') }
     const rule = '─'.repeat(78)
-    const draw = (rows: string[], hint: string) => spawn.emitData('\x1b[2J\x1b[H' + [rule, `❯ ${rows[0] ?? ''}`, ...rows.slice(1).map(row => '  ' + row), rule,
+    const draw = (rows: string[], hint: string, outside = '') => spawn.emitData('\x1b[2J\x1b[H' + outside + [rule, `❯ ${rows[0] ?? ''}`, ...rows.slice(1).map(row => '  ' + row), rule,
       ` Interactive · Manual Approval · ${hint}   Claude Sonnet 5.5 · Medium`].join('\r\n')
       // The click on Add notes took the focus, so Copilot hides its cursor and leaves it after the footer.
       + '\x1b[?25l')
@@ -11528,23 +11475,91 @@ for (const where of ['host', 'wsl'] as const) {
     draw([], '/ commands')
     await pause(400)
     return {
-      id, spawn, report,
+      id, spawn, report, line, draw, rules,
+      question: (request: unknown = line) => h.request<GitNoteAskOutcome>('desktop:git-notes-ask', request),
+      read: () => h.request<GitDiffNotesFileView>('desktop:git-notes-get', report.profileId, report.repoId, report.path, false, false),
       ask: (asked: unknown = report) => h.request<GitNotesRequestOutcome>('desktop:git-notes-request', asked, id),
-      line: () => h.request<GitLineAskOutcome>('desktop:git-line-ask', report, id,
-        { side: 'new', line: 1, order: 2, quote: '+after()' }, 'Why change this?'),
+      directLine: () => h.request<GitLineAskOutcome>('desktop:git-line-ask', report, id,
+        { side: 'new', line: 1, order: 2, quote: '+new' }, 'Why change this?'),
       typed: () => waitFor(() => spawn.written.length, count => count > 0, 'the request is typed'),
       /** The end of the paste, as a box shorter than it shows it. */
       echo: () => draw(/\x1b\[200~([\s\S]*)\x1b\[201~/.exec(spawn.written.join(''))![1]!.replace(/\s+/g, ' ').match(/.{1,70}/g)!.slice(-6), '@ files/sessions'),
     }
   }
 
+  if (where === 'host') for (const [action, scenario] of [
+    ['Resolve with Copilot', 'sent'],
+    ['Resolve with Copilot', 'busy'],
+    ['Git note question', 'sent'],
+    ['Git note question', 'busy'],
+    ['Git note question', 'aborted'],
+    ['Line Ask', 'sent'],
+    ['Line Ask', 'busy'],
+    ['Line Ask', 'aborted'],
+  ] as const) {
+    const resolve = action === 'Resolve with Copilot'
+    const message = resolve ? 'Resolve conflicts' : 'Why this line?'
+    const busy = scenario === 'busy'
+    const aborted = scenario === 'aborted'
+    const effect = {
+      busy: 'preserves automatic tab close when busy',
+      sent: 'cancels automatic tab close when sent',
+      aborted: 'cancels automatic tab close when Enter is aborted after paste',
+    }[scenario]
+    test(`${action} ${effect}`, async () => fixture(async (h, directory) => {
+      const { id, spawn, report, rules, line, question, typed, echo } = await notesPanel(h, directory, true)
+      assert.ok(rules)
+      const target = action === 'Git note question'
+        ? { kind: 'note', noteId: await h.seedNote(id, report.profileId) } : line.target
+      h.sessionActivity(id, busy ? 'working' : 'idle')
+      const { tracked, reportClosed } = h.trackRuleDelivery(id)
+      assert.ok(tracked())
+      if (resolve && !busy) h.deferTaskEnter()
+      const pending = resolve
+        ? h.request<{ result: string }>('desktop:git-resolve', report.profileId, report.repoId, id, message)
+        : question({ ...line, target, question: message })
+      if (!busy) {
+        await typed()
+        // A draft also vetoes closing later. Verify takeover at the paste, before allowing any Enter.
+        assert.equal(tracked(), false)
+        if (aborted) await h.request('desktop:create-tab', 'new', report.profileId)
+        if (resolve) h.flushTaskEnter()
+        else echo()
+      }
+      const outcome = await pending
+      if (busy) {
+        assert.equal(outcome.result, resolve ? 'busy' : 'refused')
+        assert.ok(tracked())
+        assert.deepEqual(spawn.written, [])
+      } else {
+        assert.equal(outcome.result, aborted ? 'unconfirmed' : 'sent')
+        assert.ok(spawn.written[0]?.includes(message))
+        assert.deepEqual(spawn.written.slice(1), aborted ? [] : ['\r'])
+        await pause(2100) // Let the draft settle independently of the rule clock.
+      }
+
+      if (aborted) await h.request('desktop:activate-tab', id)
+      // An open session tool independently prevents closing the tab, even if the request wrote nothing.
+      await h.request('desktop:tools-action', report.profileId, { type: 'close', id: report.toolTabId })
+      // Closure between turns requires another working turn to finish before the tab can close.
+      h.focusMainWindow(false)
+      h.sessionActivity(id, 'idle')
+      reportClosed()
+      h.sessionActivity(id, 'working')
+      h.sessionActivity(id, 'idle')
+      h.advanceRuleClock(11000)
+      await rules.tick()
+      assert.equal(spawn.stopped, busy)
+      assert.equal(h.hasLiveTab(id), !busy)
+    }))
+  }
+
   test(`Git line question sends once after the prompt confirms its paste (${where})`, async () => fixture(async (h, directory) => {
-    const { id, spawn, report, line, typed, echo } = await notesPanel(h, directory)
-    h.stubLineDiff()
+    const { id, spawn, report, directLine: line, typed, echo } = await notesPanel(h, directory)
     const pending = line()
     await typed()
     assert.equal(spawn.written.length, 1)
-    assert.match(spawn.written[0]!, /^\x1b\[200~Answer[\s\S]*new line 1[\s\S]*src\/a\.ts[\s\S]*new:1 \+after\(\)[\s\S]*Why change this\?[\s\S]*\x1b\[201~$/)
+    assert.match(spawn.written[0]!, /^\x1b\[200~Answer[\s\S]*new line 1[\s\S]*src\/a\.ts[\s\S]*new:1 \+new[\s\S]*Why change this\?[\s\S]*\x1b\[201~$/)
     assert.equal((await line()).result, 'refused')
     // Once pasted, this self-contained question no longer needs the panel to stay on the same file.
     await h.request('desktop:git-diff-context', { ...report, path: 'src/b.ts' })
@@ -11555,21 +11570,39 @@ for (const where of ['host', 'wsl'] as const) {
     assert.deepEqual(spawn.written.slice(1), ['\r', 'later'])
   }))
 
+  test(`Git line question keeps keys the terminal rejects after Enter (${where})`, async () => fixture(async (h, directory) => {
+    const { id, spawn, directLine, typed, echo } = await notesPanel(h, directory)
+    const pending = directLine()
+    await typed()
+    await h.request('desktop:write-tab', id, 'held text')
+    const write = spawn.written.push.bind(spawn.written)
+    spawn.written.push = (...keys) => {
+      if (keys.includes('held text')) throw new Error('Terminal closed during replay')
+      return write(...keys)
+    }
+    echo()
+    assert.deepEqual(await pending, { result: 'sent', typed: true })
+    assert.deepEqual(spawn.written.slice(1), ['\r'])
+    assert.equal(await h.request('desktop:unsent-input', id), 'held text')
+  }))
+
   test(`Git line question never pastes over a draft or into a switched conversation (${where})`, async () => fixture(async (h, directory) => {
-    const { id, spawn, line, ask } = await notesPanel(h, directory)
+    const { id, spawn, line: selection, directLine: line, ask, question } = await notesPanel(h, directory)
+    const diff = '@@ -1,2 +1,2 @@\n-old\n+new\n context'
     let release!: () => void
     const reading = new Promise<void>(resolve => {
-      h.stubLineDiff(() => new Promise<void>(done => { release = done; resolve() }))
+      h.setQuestionDiff(diff, () => new Promise<void>(done => { release = done; resolve() }))
     })
     const pending = line()
     await reading
     assert.equal((await line()).result, 'refused')
     assert.equal((await ask()).result, 'refused', 'the same tab cannot concurrently send Add notes')
+    assert.equal((await question(selection)).result, 'refused', 'the same tab cannot concurrently send inline Ask')
     h.updateSessionId(id, SOURCE)
     release()
     assert.equal((await pending).result, 'refused')
     assert.deepEqual(spawn.written, [])
-    h.stubLineDiff()
+    h.setQuestionDiff(diff)
     await h.request('desktop:write-tab', id, 'existing draft')
     const blocked = await line()
     assert.ok(blocked.result === 'refused')
@@ -11579,21 +11612,21 @@ for (const where of ['host', 'wsl'] as const) {
 
   if (where === 'host') for (const abort of [false, true]) {
     test(`Host note question waits for delayed Enter (abort = ${abort})`, async () => fixture(async (h, directory) => {
-      const { id, spawn, report, typed } = await notesPanel(h, directory)
-      const changes = h.stubNoteQuestion()
-      spawn.emitData('\r\n← open sidebar · / commands')
-      h.deferTaskEnter()
+      const { id, spawn, report, line, typed, echo, question, read } = await notesPanel(h, directory)
+      const noteId = await h.seedNote(id, report.profileId)
       let finished = false
-      const pending = h.request<{ result: string }>('desktop:git-notes-ask', report.profileId, report.repoId, report.path,
-        false, false, 'note-1', id, 'Why this change?').then(result => { finished = true; return result })
+      const pending = question({ ...line, target: { kind: 'note', noteId } }).then(result => { finished = true; return result })
       await typed()
-      await pause(25)
+      await pause(160)
       assert.equal(finished, false)
       assert.equal(spawn.written.length, 1)
+      assert.ok((await read()).notes[0]!.thread[0]?.sending)
       if (abort) h.updateSessionId(id, SOURCE)
-      h.flushTaskEnter()
-      assert.equal((await pending).result, abort ? 'refused' : 'sent')
-      assert.deepEqual(changes, abort ? { submitted: 0, deleted: 1 } : { submitted: 1, deleted: 0 })
+      echo()
+      assert.equal((await pending).result, abort ? 'unconfirmed' : 'sent')
+      const thread = (await read()).notes[0]!.thread
+      assert.equal(thread.length, 1, 'keep the original question for a possible late reply')
+      assert.equal(thread[0]?.deliveryState, abort ? 'prepared' : 'submitted')
       assert.deepEqual(spawn.written.slice(1), abort ? [] : ['\r'])
     }))
   }
@@ -11616,9 +11649,197 @@ for (const where of ['host', 'wsl'] as const) {
     assert.deepEqual(spawn.written.slice(1), ['\r', 'next'])
   }))
 
+  test(`Line Ask verifies the paste, survives file navigation and receives a bound reply (${where})`, async () => fixture(async (h, directory) => {
+    const { id, spawn, report, typed, echo, question, ask, read } = await notesPanel(h, directory)
+    if (where === 'wsl') h.simulateLinuxPrompt(id, async () => null, true)
+    const outcome = question()
+    assert.equal((await question()).result, 'refused', 'one send even before the first await')
+    assert.equal((await ask()).result, 'refused', 'Add notes cannot race Ask')
+    await typed()
+    const [note] = (await read()).notes
+    assert.ok(note && note.kind === 'question')
+    assert.ok(note.thread[0]?.sending)
+    await assert.rejects(async () => h.request('desktop:git-notes-clear', report.profileId, report.repoId, report.path, false), /finish sending/)
+    await h.request('desktop:git-diff-context', { ...report, path: 'src/b.ts' })
+    await pause(750)
+    assert.equal(spawn.written.length, 1)
+    assert.match(spawn.written[0]!, /What does this do\?/)
+    assert.ok(spawn.written[0]!.includes(`reply ${note.id} ${note.thread[0]!.id}`))
+    echo()
+    assert.equal((await outcome).result, 'sent')
+    assert.deepEqual(spawn.written.slice(1), ['\r'])
+    assert.equal((await read()).notes[0]!.thread[0]?.deliveryState, 'submitted')
+    await h.replyToQuestion(id, report.profileId, note.id, note.thread[0]!.id)
+    assert.equal((await read()).notes[0]?.thread[1]?.text, 'A reply from the CLI')
+  }))
+
+  test(`Line Ask refuses a stale view, busy session or prompt draft without pasting (${where})`, async () => fixture(async (h, directory) => {
+    const { id, spawn, line, question, read } = await notesPanel(h, directory)
+    if (where === 'wsl') h.simulateLinuxPrompt(id, async () => null, true)
+    await assert.rejects(() => question({ ...line, diffHash: '0'.repeat(64) }), /diff changed/)
+    assert.equal((await question({ ...line, path: 'other.ts' })).result, 'refused')
+    await h.request('desktop:write-tab', id, 'my draft')
+    const result = await question()
+    assert.equal(result.result, 'refused')
+    assert.deepEqual(spawn.written, ['my draft'])
+    spawn.emitData('Allow this command?')
+    assert.equal((await question()).result, 'refused')
+    assert.deepEqual(spawn.written, ['my draft'])
+    assert.deepEqual((await read()).notes, [])
+  }))
+
+  test(`Line Ask keeps the pending question and held keys if a real approval appears after paste (${where})`, async () => fixture(async (h, directory) => {
+    const { id, spawn, line, report, draw, typed, question, read } = await notesPanel(h, directory)
+    if (where === 'wsl') h.simulateLinuxPrompt(id, async () => null, true)
+    const outcome = question({ ...line, question: 'Why does it say Do you want to proceed?' })
+    await typed()
+    await h.request('desktop:write-tab', id, 'my next question')
+    const rows = spawn.written[0]!.slice(6, -6).replace(/\s+/g, ' ').match(/.{1,70}/g)!
+    draw(rows.slice(-6), '@ files/sessions', 'Allow this command? [y/n]\r\n')
+    const result = await outcome
+    assert.ok(result.result === 'unconfirmed' && result.typed)
+    assert.equal(spawn.written.length, 1, 'no Enter or Ctrl+C')
+    assert.equal((await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.status, 'approval-needed')
+    assert.equal(await h.request('desktop:unsent-input', id), 'my next question')
+    const [note] = (await read()).notes
+    assert.equal(note!.thread[0]!.deliveryState, 'prepared')
+    assert.equal(note!.thread[0]!.id, result.questionId)
+    await h.replyToQuestion(id, report.profileId, note!.id, result.questionId)
+    assert.equal((await read()).notes[0]!.thread[0]?.status, 'answered', 'a late helper reply still reaches the line')
+  }))
+
+  if (where === 'host') test('Line Ask on an idle host distinguishes an old quoted approval from a live one before paste', async () => fixture(async (h, directory) => {
+    const { id, spawn, draw, typed, question } = await notesPanel(h, directory)
+    h.sessionActivity(id, 'idle')
+    const paint = async (outside: string) => {
+      draw([], '/ commands', outside)
+      await pause(150)
+      h.advanceRuleClock(2_000)
+      assert.equal((await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.status, 'approval-needed')
+    }
+    await paint('Allow this command? [y/n]\r\n')
+    assert.equal((await question()).result, 'refused')
+    assert.equal(spawn.written.length, 0)
+    const transcript = 'Why does it say Do you want to proceed?\r\nThat is an old message.\r\n'
+    await paint(transcript)
+    const outcome = question()
+    await typed()
+    const rows = spawn.written[0]!.slice(6, -6).replace(/\s+/g, ' ').match(/.{1,70}/g)!
+    draw(rows.slice(-6), '@ files/sessions', transcript)
+    assert.equal((await outcome).result, 'sent')
+    assert.deepEqual(spawn.written.slice(1), ['\r'])
+  }))
+
+  for (const repaint of ['synchronized', 'empty box', 'transcript only']) {
+    for (const approval of ['an earlier quoted approval', 'a live approval']) {
+      const live = approval === 'a live approval'
+      test(`Line Ask waits for a split repaint with ${approval} (${where}, ${repaint})`, async () => fixture(async (h, directory) => {
+        const { id, spawn, draw, typed, question } = await notesPanel(h, directory)
+        if (where === 'wsl') h.simulateLinuxPrompt(id, async () => null, true)
+        const outcome = question()
+        await typed()
+        const transcript = live ? 'Allow this command? [y/n]\r\n' : 'Why does it say Do you want to proceed?\r\nThat is an old message.\r\n'
+        if (repaint === 'synchronized') spawn.emitData('\x1b[?2026h')
+        if (repaint === 'transcript only') spawn.emitData('\x1b[2J\x1b[H' + transcript)
+        else draw([], '/ commands', transcript)
+        await pause(150)
+        assert.equal((await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.status, 'approval-needed')
+        assert.equal(spawn.written.length, 1)
+        const rows = spawn.written[0]!.slice(6, -6).replace(/\s+/g, ' ').match(/.{1,70}/g)!
+        draw(rows.slice(-6), '@ files/sessions', transcript)
+        if (repaint === 'synchronized') spawn.emitData('\x1b[?2026l')
+        assert.equal((await outcome).result, live ? 'unconfirmed' : 'sent')
+        assert.deepEqual(spawn.written.slice(1), live ? [] : ['\r'])
+        assert.equal((await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.status, live ? 'approval-needed' : 'running')
+      }))
+    }
+  }
+
+  for (const echo of ['visible', 'delayed', 'split', 'clipped']) {
+    test(`Line Ask verifies a ${echo} approval-like echo before Enter (${where})`, async () => fixture(async (h, directory) => {
+      const { id, spawn, line, draw, typed, question } = await notesPanel(h, directory)
+      if (where === 'wsl') h.simulateLinuxPrompt(id, async () => null, true)
+      const phrase = echo === 'visible' ? 'Does this allow null?' : 'Why does it say Do you want to proceed?'
+      const outcome = question({ ...line, question: phrase + (echo === 'clipped' ? '\n' + 'More context. '.repeat(40) : '') })
+      await typed()
+      const pasted = spawn.written[0]!.slice(6, -6).replace(/\s+/g, ' ')
+      const at = pasted.indexOf(phrase)
+      assert.ok(at > 0)
+      const rows = [...pasted.slice(0, at).match(/.{1,70}/g)!, phrase, ...pasted.slice(at + phrase.length).match(/.{1,70}/g)!]
+      const status = async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.status
+      if (echo === 'visible' || echo === 'delayed') {
+        if (echo === 'delayed') await pause(48)
+        draw(rows, '@ files/sessions')
+      } else {
+        // The raw PTY sees the question before xterm has a complete frame. The next repaint can scroll it out of view.
+        spawn.emitData('\x1b[?2026h')
+        draw([phrase], '@ files/sessions')
+        assert.equal(await status(), 'approval-needed')
+        if (echo === 'split') await pause(150)
+        assert.equal(spawn.written.length, 1)
+        const visible = echo === 'clipped' ? rows.slice(-6) : rows
+        assert.equal(visible.includes(phrase), echo !== 'clipped')
+        draw(visible, '@ files/sessions')
+        spawn.emitData('\x1b[?2026l')
+      }
+      assert.equal((await outcome).result, 'sent')
+      assert.deepEqual(spawn.written.slice(1), ['\r'])
+      assert.equal(await status(), 'running')
+    }))
+  }
+
+  if (where === 'wsl') for (const repaint of ['instant', 'working', 'queued']) {
+    test('WSL Line Ask checks only its own quoted question without a meeting relay, repaint = ' + repaint, async () => fixture(async (h, directory) => {
+      const { id, spawn, line, draw, typed, echo, question } = await notesPanel(h, directory)
+      let digest = '', idle = false, match = false, checks = 0
+      h.simulateLinuxPrompt(id, async options => {
+        checks++
+        assert.equal(options.fresh, true)
+        assert.equal(options.manualDigest, digest)
+        return { identity: '1'.repeat(64), offset: 12, userMessages: 1, version: '1.0.129', mode: null,
+          idle, end: null, tool: false, done: false, takeover: false, recorded: false, ...(match && { manualMatch: true as const }) }
+      }, true, (await import('./wsl-desktop-send.js')).WslPromptRelay, '1.0.129')
+      const outcome = question({ ...line, question: 'Why does it say Do you want to proceed?' })
+      await typed()
+      digest = createHash('sha256').update(spawn.written[0]!.slice(6, -6).trim()).digest('hex')
+      echo()
+      assert.equal((await outcome).result, 'sent')
+      const status = async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.status
+      // A quick answer can skip the working frame. A slow one clears the raw badge's draft suppression first.
+      if (repaint !== 'instant') {
+        spawn.emitData('\x1b[2J\x1b[HWhy does it say Do you want to proceed?\r\n────────\r\n❯ \r\n────────\r\n● Working esc esc edit prompt')
+        await pause(250)
+        assert.equal(await status(), 'approval-needed')
+      }
+      if (repaint === 'queued') await h.request('desktop:write-tab', id, 'a different question\r')
+      draw([], '/ commands', 'Why does it say Do you want to proceed?\r\nAnswer delivered.\r\n')
+      await pause(2150)
+      const tick = async () => { h.desktopSendTick(); await pause(80); return status() }
+      if (repaint === 'queued') {
+        idle = match = true
+        assert.equal(await tick(), 'approval-needed', 'a later submission cannot use the first question’s receipt')
+        assert.equal(checks, 0)
+        assert.deepEqual(spawn.written.slice(1), ['\r', 'a different question\r'])
+        return
+      }
+      assert.equal(await tick(), 'approval-needed', 'the Linux turn is still active')
+      assert.equal(checks, 1, 'check the latest user message on an idle-looking screen')
+      idle = true
+      assert.equal(await tick(), 'approval-needed', 'an idle log alone is insufficient')
+      match = true
+      assert.equal(await tick(), 'running', 'the same question has finished in an empty composer')
+      assert.equal(checks, 3)
+      draw([], '/ commands', 'Allow this command? [y/n]\r\n')
+      await pause(2150)
+      assert.equal(await tick(), 'approval-needed')
+      assert.equal(checks, 3, 'the one-off check does not enable regular workflow polling')
+      assert.deepEqual(spawn.written.slice(1), ['\r'], 'no other input')
+    }))
+  }
+
   if (where === 'wsl') test('WSL desktop sends stop Keep going for a Git note question', async () => fixture(async (h, directory) => {
-    const { id, spawn, report, typed, echo } = await notesPanel(h, directory)
-    const changes = h.stubNoteQuestion()
+    const { id, spawn, report, line, typed, echo, question, read } = await notesPanel(h, directory)
+    const noteId = await h.seedNote(id, report.profileId)
     const control = h.simulateLinuxPrompt(id, async () => ({
       identity: '1'.repeat(64), offset: 12, userMessages: 1, version: null, mode: null,
       idle: true, end: null, tool: false, done: false, takeover: false, recorded: false,
@@ -11626,14 +11847,13 @@ for (const where of ['host', 'wsl'] as const) {
     h.desktopSendTick()
     await pause(250)
     await h.request('desktop:keep-going-set', id, true, { recipient: control.recipient })
-    const outcome = h.request<{ result: string }>('desktop:git-notes-ask', report.profileId, report.repoId, report.path,
-      false, false, 'note-1', id, 'What does this do?')
+    const outcome = question({ ...line, target: { kind: 'note', noteId } })
     await typed()
     assert.equal(spawn.written.length, 1)
     echo()
     assert.equal((await outcome).result, 'sent')
     assert.deepEqual(spawn.written.slice(1), ['\r'])
-    assert.deepEqual(changes, { submitted: 1, deleted: 0 })
+    assert.equal((await read()).notes[0]!.thread[0]?.deliveryState, 'submitted')
     assert.equal((await h.request('desktop:get-state')).keepGoing![0]?.stopReason, 'person-typed')
   }))
 

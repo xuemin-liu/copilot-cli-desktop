@@ -326,7 +326,7 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
     if (request.op === 'desktop-current' && profileId === 'tools' && relay) {
       return relay.desktopProof().catch(() => 'unavailable')
     }
-    if (request.op === 'prompt-status' && profileId === 'meeting' && relay) {
+    if (request.op === 'prompt-status' && relay) {
       // Never forward an exception containing Linux event data or filesystem paths.
       try { return await relay.probe(request) } catch { return null }
     }
