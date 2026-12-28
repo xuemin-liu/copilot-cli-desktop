@@ -320,12 +320,17 @@ export class LinuxSessionRelay {
     } finally { this.probing = false }
   }
 
-  private async request(line: string): Promise<WslMeetingRequest | { tool: unknown }> {
+  private async request(line: string): Promise<WslMeetingRequest | { tool: unknown; caller?: 'process' }> {
     const { secret, args, pid, sessionId, text, tool } = JSON.parse(line)
     if (secret !== this.secret || !Array.isArray(args) || args.length > 20
       || args.some(arg => typeof arg !== 'string' || arg.length > 4096 || arg.includes('\0'))) throw new Error('Invalid meeting request.')
     const launchPid = await this.pid()
     if (this.tools) {
+      // Notes say which diff they are for and Desktop checks that. The conversation can be a later one of this process.
+      if ((tool as { kind?: unknown } | null)?.kind === 'git-notes') {
+        await this.binding.verifyCaller(launchPid, pid)
+        return { tool, caller: 'process' }
+      }
       await this.binding.verify(launchPid, pid, sessionId, null)
       return { tool }
     }

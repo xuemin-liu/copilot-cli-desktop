@@ -222,6 +222,14 @@ export class LinuxMeetingBinding {
     return { ...result.status, identity }
   }
 
+  /** Only that the caller runs in the launched process tree, whatever conversation or folder it works in now. */
+  async verifyCaller(launchPid: number, callerPid: number): Promise<void> {
+    if (!Number.isSafeInteger(launchPid) || launchPid <= 1 || !Number.isSafeInteger(callerPid) || callerPid <= 1
+      || callerPid === launchPid || !(await ownedProcessIds(launchPid)).has(callerPid)) {
+      throw new Error('The WSL meeting caller does not belong to this session.')
+    }
+  }
+
   async verify(launchPid: number, callerPid: number, sessionId: unknown, need: 'host' | 'join' | 'accept' | null): Promise<Join | Accept | WslHostPrompt | null> {
     if (!Number.isSafeInteger(launchPid) || launchPid <= 1
       || !Number.isSafeInteger(callerPid) || callerPid <= 1 || await realpath(this.cwd) !== this.cwd) {
@@ -231,9 +239,7 @@ export class LinuxMeetingBinding {
       if (need === 'accept') throw new WslCommandError('This CLI cannot accept a direct invitation. Stop here.')
       // Other CLIs can discover their id after launch. Never consult Copilot logs for them or
       // authorize a user intent on their behalf. Desktop confirms privileged actions separately.
-      if (callerPid === launchPid || !(await ownedProcessIds(launchPid)).has(callerPid)) {
-        throw new Error('The WSL meeting caller does not belong to this session.')
-      }
+      await this.verifyCaller(launchPid, callerPid)
       return need ? { intent: 'confirm', offset: 0 } : null
     }
     if (!this.id || sessionId !== this.id) throw new Error('This is not the launched Copilot session.')
