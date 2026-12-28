@@ -80,13 +80,19 @@ export class WslDelivery {
   }
 }
 
+function retained(value: unknown) {
+  const { reviewedHead, reviewedBase, liveBase } = (value ?? {}) as Record<string, string>
+  return [reviewedHead, reviewedBase, liveBase].every(sha => fullCommit(sha)) ? { reviewedHead, reviewedBase, liveBase } : null
+}
+
 /** Exclude Windows paths, host credentials, tab references and free-form diagnostics. */
 export function wslPrStatus(payload: string): string {
   const { done, outcome, retryOf, roundLimit, dismissedReviewerTags, allSeatsSettledForRound, allApprovedCurrentHead,
-    skippedSeatsForHead, expectedReviewerTags, requireExactReviewerTags, minorDeferral, obsolete, group } = JSON.parse(payload)
+    skippedSeatsForHead, expectedReviewerTags, requireExactReviewerTags, minorDeferral, obsolete, rereviewOnTargetAdvance, retainedReview, group } = JSON.parse(payload)
   const { repository, prLabel, prNumber, prUrl, head, base, stage, round, seats, awaitingConsent } = group as TempReviewerGroupView
   return JSON.stringify({ done, outcome, retryOf, roundLimit, dismissedReviewerTags, allSeatsSettledForRound, allApprovedCurrentHead,
     skippedSeatsForHead, expectedReviewerTags, requireExactReviewerTags, minorDeferral, obsolete: Boolean(obsolete),
+    rereviewOnTargetAdvance: rereviewOnTargetAdvance === true, retainedReview: retained(retainedReview),
     group: { repository, prLabel, prNumber, prUrl, head, base, stage, round, outcome, awaitingConsent,
       seats: seats.map(({ id, label, tag, cli, verdict, checkedOut, needsAttention, error }) => ({
         id, label, tag, cli, verdict, checkedOut: fullCommit(checkedOut) ? checkedOut : null, needsAttention,

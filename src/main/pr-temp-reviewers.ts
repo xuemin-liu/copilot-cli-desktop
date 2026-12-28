@@ -16,6 +16,7 @@ import type { ReviewerArea } from './pr-review-launch.js'
 import type { ReviewReservation, ReviewReservations } from './pr-review-reservations.js'
 import { sessionCliLabel, type ReviewerCli } from './session-cli.js'
 import { minorDeferralActive, prReviewerDeferralSection, prReviewerPendingFollowUpsSection } from './review-deferral.js'
+import type { RetainedReview } from './pr-review-retention.js'
 import { DEFAULT_PR_REVIEW_ROUNDS, isBlockingHead, isPrReviewRecordId, type PrReviewerFinishOutcome } from './pr-review-limit.js'
 import type { ResolvedReviewer } from './reviewer-settings.js'
 import { DEFAULT_PR_VERIFICATION, followUpReview, prVerificationInstructions, type PrVerificationMode } from './pr-verification.js'
@@ -779,6 +780,10 @@ export interface TempReviewerGroup {
   refs?: ReviewRefs
   /** A confirmed move invalidates approval, even if a branch moves back. */
   obsolete?: string
+  /** Set while a completed approval is kept although its target branch advanced. `base` stays the reviewed one. */
+  retainedReview?: RetainedReview
+  /** The last target tip a check accepted. A later tip that does not contain it means rewritten history. */
+  acceptedBase?: string
   stage: 'starting' | 'active' | 'ended'
   outcome: TempReviewerGroupView['outcome']
   roundLimitRecordId: string | null
@@ -1184,6 +1189,8 @@ export class TempReviewerRegistry {
         && !group.obsolete && !group.baseMovedInGroup && !group.skippedSeatsForHead.has(seat.id) ? group.head : null
     }
     delete group.obsolete
+    delete group.retainedReview
+    delete group.acceptedBase
     group.round += 1
     group.head = head
     group.base = base
@@ -1364,12 +1371,39 @@ export class TempReviewerRegistry {
     return true
   }
 
+  /** Whether a run that already ended still carries every required approval of the pair it reviewed. */
+  approvalHeld(group: TempReviewerGroup): boolean {
+    return group.stage === 'ended' && group.outcome === 'approved' && !group.obsolete
+      && group.skippedSeatsForHead.size === 0 && group.requiredSeats.size > 0
+      && [...group.requiredSeats.values()].every(seat => seat.lifecycle === 'approved'
+        && seat.checkedOut === group.head && seat.checkedOutBase === group.base)
+  }
+
+  /** Record what the check just accepted. `liveBase` equal to the reviewed base means nothing had to be retained. */
+  acceptBase(group: TempReviewerGroup, liveBase: string): void {
+    const { head: reviewedHead, base: reviewedBase } = group
+    group.acceptedBase = liveBase
+    if (liveBase === reviewedBase) delete group.retainedReview
+    else group.retainedReview = { reviewedHead, reviewedBase, liveBase }
+    if (group.stage === 'ended') group.notice = this.approvedNotice(group)
+  }
+
+  private approvedNotice(group: TempReviewerGroup): string {
+    const done = `Completed ${group.requiredSeats.size} temporary reviewer session(s) for ${group.prLabel} at ${group.head.slice(0, 12)} (round ${group.round}).`
+    const kept = group.retainedReview
+    return kept ? `${done} Review kept: the target branch advanced from ${kept.reviewedBase.slice(0, 12)} to ${kept.liveBase.slice(0, 12)} without conflicts. The new target commits were not independently reviewed.` : done
+  }
+
   finishByHost(groupId: string, outcome: PrReviewerFinishOutcome, recordId?: string, blockingHead?: string): { seats: TempReviewerSeat[]; view: TempReviewerGroupView } {
     const group = this.groups.get(groupId)
     if (!group) throw new Error('Unknown temporary review group.')
     if (group.stage === 'ended') {
       if (outcome === 'round-limit' && (group.outcome !== outcome || group.roundLimitRecordId !== recordId || group.blockingHead !== blockingHead)) {
         throw new Error('The completed round-limit handoff cannot be changed.')
+      }
+      // A repeated approval is the check before a merge, so it must never read as one for a run that ended otherwise.
+      if (outcome === 'approved' && !this.approvalHeld(group)) {
+        throw new Error(group.obsolete ?? `This review ended as ${group.outcome ?? 'unfinished'}, not approved. It cannot authorize a merge.`)
       }
       return { seats: [], view: this.view(group) }
     }
@@ -1414,7 +1448,7 @@ export class TempReviewerRegistry {
     const seats = this.endGroup(
       groupId,
       'approved',
-      `Completed ${currentView.seats.length} temporary reviewer session(s) for ${group.prLabel} at ${group.head.slice(0, 12)} (round ${group.round}).`,
+      this.approvedNotice(group),
     )
     return { seats, view: this.view(group) }
   }
@@ -1505,6 +1539,7 @@ export class TempReviewerRegistry {
       allSeatsSettledForRound: this.allSeatsSettledForRound(group),
       refs: group.refs,
       obsolete: group.obsolete,
+      retainedReview: group.retainedReview ?? null,
       allApprovedCurrentHead: this.allApprovedCurrentHead(group),
       skippedSeatsForHead: [...group.skippedSeatsForHead],
       expectedReviewerTags,

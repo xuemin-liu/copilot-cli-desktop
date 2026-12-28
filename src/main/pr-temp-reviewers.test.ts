@@ -848,6 +848,22 @@ test('TempReviewerRegistry refuses local-only / PR-less runs, tracks hidden revi
   assert.equal(finished.view.stage, 'ended')
   assert.equal(finished.view.outcome, 'approved')
   assert.equal(finished.seats.length, 2)
+
+  // Repeating it is the check before a merge. The reviewed base is never replaced by the live one.
+  assert.equal(registry.finishByHost(group.id, 'approved').seats.length, 0)
+  registry.acceptBase(group, HEAD)
+  const kept = JSON.parse(registry.statusPayload(group))
+  assert.deepEqual(kept.retainedReview, { reviewedHead: HEAD2, reviewedBase: BASE, liveBase: HEAD })
+  assert.equal(kept.group.base, BASE)
+  assert.match(kept.group.notice, /were not independently reviewed/)
+  registry.acceptBase(group, BASE)
+  assert.equal(JSON.parse(registry.statusPayload(group)).retainedReview, null)
+  assert.doesNotMatch(JSON.parse(registry.statusPayload(group)).group.notice, /Review kept/)
+  group.obsolete = 'The PR changed.'
+  assert.throws(() => registry.finishByHost(group.id, 'approved'), /The PR changed/)
+  delete group.obsolete
+  group.skippedSeatsForHead.add('claude')
+  assert.throws(() => registry.finishByHost(group.id, 'approved'), /cannot authorize a merge/)
 })
 
 function blockerReview() {
@@ -932,6 +948,7 @@ test('a verified blocker handoff allows one linked review of the fix, even at a 
   assert.throws(() => registry.createGroup(fix), /handoff/)
   assert.throws(() => registry.finishByHost(first.id, 'round-limit', '41', 'HEAD'), /full live head/)
   registry.finishByHost(first.id, 'round-limit', '41', HEAD2)
+  assert.throws(() => registry.finishByHost(first.id, 'approved'), /ended as round-limit, not approved/)
   assert.throws(() => registry.createGroup(init), /new user message/)
   assert.throws(() => registry.createGroup({ ...fix, personTurn: {} }), /handoff/)
   assert.equal(JSON.parse(registry.statusPayload(first)).roundLimit.blockingHead, HEAD2)

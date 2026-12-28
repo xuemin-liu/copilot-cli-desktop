@@ -9,7 +9,7 @@ export type ReviewEvidence = { supported: true; snapshot: ForgePullEvidenceSnaps
 
 /** A positive observation of movement is different from an unavailable forge. */
 export class ReviewMoved extends Error {
-  constructor(message: string, private readonly action: 'advance' | 'stop' = 'advance') {
+  constructor(message: string, readonly action: 'advance' | 'stop' = 'advance') {
     super(message)
   }
 

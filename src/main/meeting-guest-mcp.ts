@@ -180,7 +180,7 @@ export const GUEST_MCP_TOOLS = [
   },
   {
     name: 'pr_reviewers_finish',
-    description: 'Close hidden reviewers and clean worktrees after verified approval, after recording outstanding findings on the PR at the configured round limit, or when cancelled. Save settled status before round-limit finish and continue authorized steps under the bundled delivery rules. This outcome grants no approval.',
+    description: 'Close hidden reviewers and clean worktrees after verified approval (repeat "approved" on an approved run right before merging to recheck it; retainedReview reports a review kept although only the target branch advanced), after recording outstanding findings on the PR at the configured round limit, or when cancelled. Save settled status before round-limit finish and continue authorized steps under the bundled delivery rules. This outcome grants no approval.',
     inputSchema: {
       type: 'object',
       properties: {

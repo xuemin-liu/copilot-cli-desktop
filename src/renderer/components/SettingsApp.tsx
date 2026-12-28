@@ -1587,7 +1587,7 @@ export function SettingsApp(): JSX.Element | null {
       DesktopSettingsSnapshot,
       'meetingSeatJoinMinutes' | 'meetingSeatDeliveryMinutes' |
       'prVerificationMode' |
-      keyof AutomationSchedule | keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
+      keyof AutomationSchedule | keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'rereviewOnTargetAdvance' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
     >>,
   ): void => {
     const changesCheckpoints = patch.turnCheckpoints !== undefined
@@ -2064,6 +2064,19 @@ export function SettingsApp(): JSX.Element | null {
           {snapshot.prReviewerTimeoutOverrideMs !== null && <>
             {' '}COPILOT_DESKTOP_REVIEWER_TIMEOUT_MS currently overrides this setting with {snapshot.prReviewerTimeoutOverrideMs} ms.
           </>}
+        </p>
+        <label className="settings-row">
+          <input
+            type="checkbox"
+            checked={snapshot.rereviewOnTargetAdvance}
+            onChange={(event) => updatePreference({ rereviewOnTargetAdvance: event.target.checked })}
+          />
+          Require re-review when the target branch advances without conflicts
+        </label>
+        <p className="settings-disclaimer">
+          Off by default: a completed review is kept when only the target branch moved forward and the pull request still
+          merges cleanly. The new target commits are not reviewed again. New commits, conflicts, a changed target branch or
+          rewritten history always need a fresh review. Applies to running reviews at their next check.
         </p>
         {/* Only the checkbox and its text are its label: a click by the round field must not toggle the setting. */}
         <div className="settings-row settings-deferral-row">

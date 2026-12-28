@@ -42,6 +42,8 @@ export interface ForgePullEvidenceSnapshot {
   base: string
   /** PR metadata for diagnostics only. It can lag the live target branch indefinitely. */
   reportedBase?: string
+  /** The forge's own answer, which can lag the live base. Null or missing: not known. */
+  mergeable?: boolean | null
   sameRepo: boolean
   actorId: string | number | null
   actorLogin: string | null
@@ -954,7 +956,7 @@ export async function fetchForgePullEvidence(options: {
       merged: Boolean(pullRaw.merged),
       head: tips?.head ?? String(headObj.sha ?? '').toLowerCase(),
       base: tips?.base ?? String(baseObj.sha ?? '').toLowerCase(),
-      ...(tips && { reportedBase: tips.reportedBase }),
+      ...(tips && { reportedBase: tips.reportedBase, mergeable: tips.mergeable }),
       sameRepo: Number.isSafeInteger(baseObj.repo?.id) && baseObj.repo?.id === headObj.repo?.id,
       actorId: meRaw?.id ?? null,
       actorLogin: meRaw?.login ?? null,
@@ -999,7 +1001,7 @@ export async function fetchForgePullEvidence(options: {
       merged,
       head: tips?.head ?? String(head.sha ?? '').toLowerCase(),
       base: tips?.base ?? String(base.sha ?? '').toLowerCase(),
-      ...(tips && { reportedBase: tips.reportedBase }),
+      ...(tips && { reportedBase: tips.reportedBase, mergeable: tips.mergeable }),
       sameRepo: Number.isSafeInteger(base.repo?.id) && base.repo?.id === head.repo?.id,
       actorId: meRaw?.id ?? null,
       actorLogin: meRaw?.login ?? null,
@@ -1092,7 +1094,7 @@ export async function fetchForgePullEvidence(options: {
       merged: Boolean(pullRaw.merged),
       head: tips?.head ?? String(headObj.sha ?? '').toLowerCase(),
       base: tips?.base ?? String(baseObj.sha ?? '').toLowerCase(),
-      ...(tips && { reportedBase: tips.reportedBase }),
+      ...(tips && { reportedBase: tips.reportedBase, mergeable: tips.mergeable }),
       sameRepo: Number.isSafeInteger(baseObj.repo?.id) && baseObj.repo?.id === headObj.repo?.id,
       actorId: meRaw?.id ?? null,
       actorLogin: meRaw?.login ?? null,
@@ -1136,6 +1138,7 @@ export async function fetchForgePullEvidence(options: {
     merged: mrState === 'merged',
     head: tips?.head ?? String(diffRefs.head_sha ?? mrRaw.sha ?? '').toLowerCase(),
     base: tips?.base ?? String(diffRefs.base_sha ?? '').toLowerCase(),
+    ...(tips && { mergeable: tips.mergeable }),
     sameRepo: Number.isSafeInteger(mrRaw.target_project_id) && mrRaw.target_project_id === mrRaw.source_project_id,
     actorId: meRaw?.id ?? null,
     actorLogin: meRaw?.username ?? null,

@@ -4,6 +4,7 @@ import { matchesDeliveryPull, readDeliveryTarget } from './deliver-pr.js'
 import { fetchForgePullEvidence, ghEnterpriseChildEnv, isVerifiedGitea, linuxDeliveryActor, readCredentialsViaGit,
   resolveTrustedForgeEndpoint, resolveVerifiedForgeKind, reviewOriginMatchesPull, setLinuxForgeTools } from './pr-forge-evidence.js'
 import { inspectReviewCommitAgentConfigs } from './pr-review-launch.js'
+import { inspectTargetAdvance } from './pr-review-retention.js'
 import { originReviewTips, revisionChange, type ReviewRefs } from './pr-review-revision.js'
 import type { FolderChangesDeps } from './meeting-folder-changes.js'
 import type { CodePin, PullCheck, WslRequest } from './wsl-protocol.js'
@@ -105,9 +106,12 @@ export async function linuxForge(root: string, deps: FolderChangesDeps, request:
       return snap
     }
     if (request.op === 'pull-check') {
+      const from = handoff ? request.advancedFrom : undefined
+      if (from !== undefined && !fullCommit(from)) throw new ReviewError('Invalid target branch commit.')
       const snapshot = await read(request.metadata === true)
       const result: PullCheck = { pin: { identity, head: snapshot.head, base: snapshot.base, repository: revision.repository },
-        snapshot, ...(inspection ? { inspection } : {}) }
+        snapshot, ...(inspection ? { inspection } : {}),
+        ...(from && (from !== base || snapshot.base !== base) ? { advance: await inspectTargetAdvance(runner, root, from, snapshot) } : {}) }
       if (Buffer.byteLength(JSON.stringify(result)) > 10 * 1024 * 1024) throw new ReviewError('PR evidence exceeds the Linux review limit.')
       return result
     }

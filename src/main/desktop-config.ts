@@ -97,6 +97,8 @@ export interface DesktopConfig extends CliUpdatePreferences, ReviewerLimits, Aut
   prReviewRoundLimit: boolean
   prReviewMaxRounds: number
   prReviewerTimeoutMinutes: number
+  /** Repeat a completed review when only the target branch advanced and the PR still merges cleanly. */
+  rereviewOnTargetAdvance: boolean
   tieredReview: TieredReviewSettings
   /** From `minorFindingDeferralRounds` review rounds on, reviewers may record minor findings as follow-ups (off by default). */
   minorFindingDeferral: boolean
@@ -114,7 +116,7 @@ function tieredProfileFields(value: unknown): { tieredReview?: TieredReviewSetti
 export type DesktopPreferences = CliUpdatePreferences & ReviewerLimits & AutomationSchedule & Pick<
   DesktopConfig,
   'meetingSeatJoinMinutes' | 'meetingSeatDeliveryMinutes' |
-  'prVerificationMode' |
+  'prVerificationMode' | 'rereviewOnTargetAdvance' |
   'scheduleLimits' |
   'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
 >
@@ -239,6 +241,7 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   prVerificationMode: DEFAULT_PR_VERIFICATION,
   prReviewMaxRounds: DEFAULT_PR_REVIEW_ROUNDS,
   prReviewerTimeoutMinutes: DEFAULT_PR_REVIEWER_TIMEOUT_MINUTES,
+  rereviewOnTargetAdvance: false,
   tieredReview: DEFAULT_TIERED_REVIEW,
   minorFindingDeferral: false,
   minorFindingDeferralRounds: DEFAULT_MINOR_DEFERRAL_ROUNDS,
@@ -668,6 +671,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     minorFindingDeferralRounds: isMinorDeferralRounds(value.minorFindingDeferralRounds) ? value.minorFindingDeferralRounds : DEFAULT_MINOR_DEFERRAL_ROUNDS,
     reviewerAllowAll: value.reviewerAllowAll !== false,
     prReviewRoundLimit: value.prReviewRoundLimit !== false,
+    rereviewOnTargetAdvance: value.rereviewOnTargetAdvance === true,
     prVerificationMode: isPrVerificationMode(value.prVerificationMode) ? value.prVerificationMode : DEFAULT_PR_VERIFICATION,
     prReviewerTimeoutMinutes: isPrReviewerTimeoutMinutes(value.prReviewerTimeoutMinutes)
       ? value.prReviewerTimeoutMinutes : DEFAULT_PR_REVIEWER_TIMEOUT_MINUTES,

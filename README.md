@@ -679,6 +679,12 @@ A meeting lets several sessions review one session's plan or local changes witho
 - **PR reviewer timeout** under Settings → Reviewers gives each pull request reviewer 1–120 minutes per round
   (default 45). Changes apply to new rounds and retries. Setting `COPILOT_DESKTOP_REVIEWER_TIMEOUT_MS` to a value
   from 500 to 2147483647 milliseconds overrides this preference.
+- **Require re-review when the target branch advances without conflicts** (Settings → Reviewers, off by default):
+  when off, a completed PR review is kept if only the same target branch moved forward and the PR head did not change. Desktop
+  rechecks the live branches, history, the exact merge, the host's answer and every approval, both when the review finishes and
+  before the merge. It reports the reviewed base and the live base, because the new target commits were not reviewed. A new
+  head, conflict, retarget or rewritten history always needs a fresh review. This needs Git 2.38 or later and the
+  target commit fetched locally. Turn it on to review every new target revision.
 - **Test evidence** in a GitHub PR reviewer run (including ended runs in the strip) uses the signed-in GitHub CLI
   on demand. It lists check runs and PR artifacts for the reviewed commit, with unassociated artifacts shown separately.
   Links open GitHub in your browser. A report alone cannot tell you whether tests passed, and checks can run without a report.

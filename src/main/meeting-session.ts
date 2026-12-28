@@ -568,7 +568,12 @@ export interface MeetingRequest extends PrReviewerFinishOptions { changesRoot?: 
   show?: { name: string; round: number; offset: number; verifySnapshot?: string }
   /** start, round: a verified local review's descriptor as its file gave it; null when that was no JSON. */
   localReview?: unknown }
-export interface MeetingResponse { ok: boolean; message: string }
+export interface MeetingResponse {
+  ok: boolean
+  message: string
+  /** A refusal made only of fixed wording and commit ids, safe to show in a WSL session. */
+  reason?: string
+}
 export interface MeetingStartReceipt {
   confirmationPending: boolean
   agreed: {

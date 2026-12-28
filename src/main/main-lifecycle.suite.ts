@@ -167,7 +167,7 @@ interface Harness {
   createWslCli(profileId: string, cli: SessionCli, intent?: WslReviewIntent, worktree?: { path: string; name: string; branch: string | null }): Promise<string>
   connectWslMeeting(tabId: string, policy?: 'read-only' | 'delivery' | 'review'): import('./wsl-meeting.js').WslMeeting
   startInvitationHost(tabId: string, reserved: number): string
-  mockChatReviewers(): { root: string; op: string; turn?: import('./wsl-protocol.js').LinuxReviewTurn; code?: { head: string } }[]
+  mockChatReviewers(reply?: string): { root: string; op: string; turn?: import('./wsl-protocol.js').LinuxReviewTurn; code?: { head: string } }[]
   /** The browser and terminal connection that a launch of this tab opens, with fake panes. Null when it gets none. */
   wslTools(tabId: string, launch?: { config?: Record<string, string>; sessionId?: string | null; cli?: SessionCli; root?: string; rule?: 'review' | 'delivery' }): {
     ask(tool: object): Promise<{ ok: boolean; message: string; rejected?: true }>
@@ -287,7 +287,7 @@ interface Harness {
   waitForReviewerTimeout(groupId: string, exited: boolean): Promise<string>
   startLinuxPrForTest(profileId: string, mode: 'never-sent' | 'turn-failed' | 'active', onClose: () => Promise<'cleanup-error' | void>): Promise<string>
   holdLinuxPrHandover(groupId: string): { locked: Promise<void>; unlock(): void; advance(): Promise<MeetingResponse> }
-  setupTempReviewerForTest(options: { profileId: string; projectPath: string; commit: string; cli?: 'claude' | 'codex' | 'copilot' }): Promise<{
+  setupTempReviewerForTest(options: { profileId: string; projectPath: string; commit: string; base?: string; cli?: 'claude' | 'codex' | 'copilot' }): Promise<{
     groupId: string
     seatId: string
     tabId: string
@@ -366,6 +366,7 @@ interface Harness {
     fillHiddenSlots(profileId: string, projectPath: string, count: number): string[]
     releaseHiddenSlots(groups: string[]): void
     settleTempRound(groupId: string): Promise<void>
+    finishTempGroup(groupId: string, outcome?: 'approved' | 'stopped'): Promise<MeetingResponse>
     advanceTempRound(groupId: string, head: string, base?: string): Promise<{ ok: boolean; message: string }>
     writeCopilotBrief(groupId: string, nextRound: boolean): Promise<number>
     startUrlOnlyPrOnHost(hostTabId: string | null, profileId: string, projectPath: string, prUrl: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
@@ -811,7 +812,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         // Names this code uses that main.ts no longer holds as values: parts of main.ts now in main-*.ts, and imports
         // only those parts still use. If main.ts imports one of them again, drop it here: the bundle fails on a duplicate.
         import { wslHostFor, wslToolsFor, wslMeetingFor, wslMeetings, linuxPulls as testLinuxPulls } from './main-wsl-meetings.js';
-        import { launchTempReviewerSeat as launchTestReviewer, waitGroupTempReviewers, resolveMcpWorkspaceAndTab, advanceGroupTempReviewers, settleTempSeatLaunch, startTempReviewersFlow, startTempSeatRoundTimer, reconcileTempReviewerSeatEvidence, withTempSeatArea, writeTempReviewerBrief } from './main-pr-reviewers.js';
+        import { launchTempReviewerSeat as launchTestReviewer, waitGroupTempReviewers, resolveMcpWorkspaceAndTab, advanceGroupTempReviewers, finishGroupTempReviewers as finishTestReviewers, settleTempSeatLaunch, startTempReviewersFlow, startTempSeatRoundTimer, reconcileTempReviewerSeatEvidence, withTempSeatArea, writeTempReviewerBrief } from './main-pr-reviewers.js';
         import { completeMeetingTurn } from './main-meeting-commands.js';
         import { WslMeeting } from './wsl-meeting.js';
         import { submitSeatReceipt } from './pr-temp-reviewers.js';
@@ -1533,14 +1534,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             for (let index = 0; index < reserved; index++) guestMailbox.invite(id, 'Guest ' + index, null);
             return id;
           },
-          mockChatReviewers() {
+          mockChatReviewers(reply) {
             const calls = [];
             wsl.reviewer = target => ({
               call: async (request, beforeSend) => {
                 beforeSend?.();
                 calls.push({ root: target.root, ...request });
                 if (request.op === 'reviewer-open') return '/tmp/copilot-local-review-abcdef';
-                if (request.op === 'reviewer-turn') return 'Linux answer ' + request.turn.round;
+                if (request.op === 'reviewer-turn') return reply ?? 'Linux answer ' + request.turn.round;
               }, close() {},
             });
             return calls;
@@ -1975,7 +1976,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             return { locked: locked.promise, unlock: gate.resolve, advance: () => advanceGroupTempReviewers(
               group, group.projectPath, group.head, group.base, 'Superseding round', { force: true, wsl: testLinuxPulls.get(group) }) };
           },
-          setupTempReviewerForTest: async ({ profileId, projectPath, commit, cli = 'claude' }) => {
+          setupTempReviewerForTest: async ({ profileId, projectPath, commit, base = commit, cli = 'claude' }) => {
             app.isReady = () => true;
             const created = tempReviewers.createGroup({
               hostTabId: null,
@@ -1988,8 +1989,9 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               prUrl: 'https://github.com/owner/repo/pull/1',
               marker: DEFAULT_PR_MARKER,
               head: commit,
-              base: commit,
+              base,
               reviewers: [{ id: cli, name: cli, label: 'Claude Code', tag: '[Claude Code]', cli, config: {} }],
+              ...(base !== commit && { refs: { headRef: 'feature', baseRef: 'main' } }),
               allowAll: false,
               origin: 'https://github.com/owner/repo.git',
             });
@@ -2004,7 +2006,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             seat.launchId = launchId;
             seat.area = area;
             seat.checkedOut = commit;
-            seat.checkedOutBase = commit;
+            seat.checkedOutBase = base;
             await store.reserve({ launchId, repository: 'owner/repo', number: 1, reviewer: 'temp:' + group.id + ':' + seat.id, project: projectPath, root: area.root, checkout: area.checkout, ref: area.ref });
             await makeReviewerArea(area);
             await prepareMeetingReviewWorktree(runner, projectPath, area, commit);
@@ -2359,6 +2361,9 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
                 tempReviewers.recordSeatOutcome(seat, 'findings');
               }
               group.stage = 'active';
+            },
+            finishTempGroup(groupId, outcome = 'approved') {
+              return finishTestReviewers(tempReviewers.group(groupId), outcome);
             },
             advanceTempRound(groupId, head, base) {
               const group = tempReviewers.group(groupId);
@@ -2790,6 +2795,27 @@ test('PR reviewer timeout validates and persists while the override is read-only
   const config = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8'))
   assert.equal(config.prReviewerTimeoutMinutes, 25)
   assert.equal('prReviewerTimeoutOverrideMs' in config, false)
+}))
+
+test('the re-review setting validates, persists and is restored when saving fails', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  const update = (values: object) => h.requestSettings('desktop-settings:update-preferences', values) as Promise<{ rereviewOnTargetAdvance: boolean }>
+  const saved = async () => JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')).rereviewOnTargetAdvance
+  for (const value of ['true', 1, null]) await assert.rejects(update({ rereviewOnTargetAdvance: value }), /Invalid desktop preferences/)
+  assert.equal((await update({ notifications: false })).rereviewOnTargetAdvance, false)
+  assert.equal((await update({ rereviewOnTargetAdvance: true })).rereviewOnTargetAdvance, true)
+  await h.flushConfig()
+  assert.equal(await saved(), true)
+  const failed = Promise.reject(new Error('disk full'))
+  failed.catch(() => {})
+  h.holdConfigWrite(failed)
+  await assert.rejects(update({ rereviewOnTargetAdvance: false }), /disk full/)
+  assert.equal((await update({ notifications: true })).rereviewOnTargetAdvance, true, 'a failed save restores the setting')
+  await update({ rereviewOnTargetAdvance: false })
+  await h.flushConfig()
+  assert.equal(await saved(), false)
 }))
 
 test('automation schedule preferences reject malformed patches and save and reset independently', async () => fixture(async (h, directory) => {
@@ -20122,6 +20148,277 @@ test('MCP PR reviewers use an explicit nested checkout under a non-Git workspace
 }))
 
 // Exercise the real ls-remote ref lookup without contacting the PR host.
+async function retentionFixture(h: Harness, directory: string) {
+  const repo = join(directory, 'retention-project')
+  await mkdir(repo, { recursive: true })
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim()
+  const commit = async (file: string, text: string) => {
+    await writeFile(join(repo, file), text + '\n')
+    git('add', file)
+    git('commit', '-qm', text)
+    return git('rev-parse', 'HEAD')
+  }
+  git('init', '-qb', 'main')
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.invalid')
+  git('remote', 'add', 'origin', 'https://github.com/owner/repo.git')
+  const base = await commit('shared.txt', 'base')
+  git('checkout', '-qb', 'feature')
+  const head = await commit('shared.txt', 'feature')
+  git('checkout', '-q', 'main')
+  const clean = await commit('one.txt', 'one')
+  const cleaner = await commit('two.txt', 'two')
+  const conflict = await commit('shared.txt', 'conflict')
+  git('checkout', '-qb', 'unrelated', base)
+  const rewritten = await commit('three.txt', 'three')
+  const newHead = git('commit-tree', head + '^{tree}', '-p', head, '-m', 'same tree')
+
+  const { profile, capabilities } = configure(h, directory)
+  const live = { head, base, baseRef: 'main', mergeable: true as boolean | null, state: 'open', merged: false, down: false,
+    items: [] as object[], onPull: null as null | (() => void) }
+  const at = (change: Partial<typeof live>) => {
+    Object.assign(live, change)
+    git('update-ref', 'refs/heads/feature', live.head)
+    git('update-ref', 'refs/heads/main', live.base)
+    git('update-ref', 'refs/heads/release', live.base)
+    git('update-ref', 'refs/remotes/origin/feature', live.head)
+    git('update-ref', 'refs/remotes/origin/main', live.base)
+  }
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [{ ...profile, path: repo }],
+    activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  await localReviewBranches(h, repo)
+  h.setGithubApi(async path => {
+    if (live.down) throw new Error('Forge unavailable')
+    if (path === 'user') return { id: 77, login: 'author' }
+    if (path.endsWith('/branches/feature')) return { name: 'feature', commit: { sha: live.head } }
+    if (/\/branches\/(main|release)$/.test(path)) return { name: path.split('/').at(-1), commit: { sha: live.base } }
+    if (path.includes('/issues/1/comments')) return [live.items]
+    if (/\/(reviews|comments)\?/.test(path)) return [[]]
+    live.onPull?.()
+    const repository = { id: 9, full_name: 'owner/repo' }
+    return { number: 1, state: live.state, merged: live.merged, mergeable: live.mergeable, user: { id: 77 },
+      head: { sha: live.head, ref: 'feature', repo: repository }, base: { sha: base, ref: live.baseRef, repo: repository } }
+  })
+  const helpers = h.concurrentReviewerHelpersForTest()
+  const view = async (id: string) => (await h.request('desktop:get-state')).tempReviewerGroups?.find(group => group.id === id)
+  let ids = 100
+  const approved = async () => {
+    at({ head, base, baseRef: 'main', mergeable: true, state: 'open', merged: false, down: false, items: [], onPull: null })
+    const { groupId } = await h.setupTempReviewerForTest({ profileId: profile.id, projectPath: repo, commit: head, base })
+    const posted = new Date(Date.now() + 1000).toISOString()
+    live.items = [{ id: ++ids, user: { id: 77, login: 'author' }, created_at: posted, updated_at: posted,
+      body: 'Approved at ' + head + '\n[Claude Code]\nReviewed base: ' + base }]
+    helpers.reviewerOutcome(groupId, 'approved')
+    const finish = async () => {
+      const result = await helpers.finishTempGroup(groupId)
+      return { ...result, status: result.ok ? JSON.parse(result.message) : null }
+    }
+    const kept = async (liveBase: string | null) => {
+      const result = await finish()
+      assert.ok(result.ok, result.message)
+      assert.equal(result.status.done, true)
+      assert.equal(result.status.group.base, base, 'the reviewed base is never replaced')
+      assert.deepEqual(result.status.retainedReview, liveBase && { reviewedHead: head, reviewedBase: base, liveBase })
+      return result.status
+    }
+    const refused = async (message: RegExp) => {
+      const result = await finish()
+      assert.equal(result.ok, false)
+      assert.match(result.message, message)
+      return result.message
+    }
+    return { groupId, finish, kept, refused, view: () => view(groupId) }
+  }
+  const setting = (rereviewOnTargetAdvance: boolean) => h.requestSettings('desktop-settings:update-preferences', { rereviewOnTargetAdvance })
+  return { head, base, clean, cleaner, conflict, rewritten, newHead, live, at, approved, setting, helpers }
+}
+
+test('a completed review is kept while the target only advances cleanly, and rechecked before each merge', async () => fixture(async (h, directory) => {
+  const f = await retentionFixture(h, directory)
+  const run = await f.approved()
+  f.at({ base: f.clean })
+  const status = await run.kept(f.clean)
+  assert.equal(status.rereviewOnTargetAdvance, false)
+  assert.match(status.group.notice, /not independently reviewed/)
+  await run.kept(f.clean)
+  f.at({ base: f.cleaner })
+  await run.kept(f.cleaner)
+  // Nothing proven either way: refused now, usable later.
+  f.at({ mergeable: null })
+  assert.match(await run.refused(/not confirmed yet/), /Retry finish/)
+  f.at({ mergeable: true, down: true })
+  await run.refused(/unavailable/i)
+  f.at({ down: false })
+  await run.kept(f.cleaner)
+  // The setting is read at each check and does not void the ended run.
+  await f.setting(true)
+  await run.refused(/Settings require a fresh review/)
+  await f.setting(false)
+  await run.kept(f.cleaner)
+  // The forge still says mergeable from an older base, but the exact pair conflicts.
+  f.at({ base: f.conflict })
+  await run.refused(/conflicts with it[\s\S]*Start a new review/)
+  f.at({ base: f.cleaner })
+  await run.refused(/conflicts with it/)
+  assert.match((await run.view())?.notice ?? '', /conflicts with it/)
+
+  const first = await f.approved()
+  await first.kept(null)
+  f.at({ base: f.clean })
+  await first.kept(f.clean)
+  f.at({ base: f.base })
+  await first.refused(/rewritten/)
+}))
+
+test('a changed PR or lost approval voids a completed review', async () => fixture(async (h, directory) => {
+  const f = await retentionFixture(h, directory)
+  for (const [change, message, final] of [
+    [{ head: f.newHead }, /head/, true],
+    [{ base: f.rewritten, start: f.clean }, /rewritten/, true],
+    [{ baseRef: 'release' }, /target branch changed/, true],
+    [{ base: f.clean, items: [] }, /could not confirm/, false],
+    [{ state: 'closed' }, /no longer open/, false],
+    [{ state: 'closed', merged: true, base: f.clean }, /no longer open/, false],
+  ] as const) {
+    const run = await f.approved()
+    const { start = null, ...live } = { start: null, ...change } as { start?: string | null } & Partial<typeof f.live>
+    if (start) f.at({ base: start })
+    await run.kept(start)
+    const before = { ...f.live }
+    f.at(live)
+    await run.refused(message)
+    f.at(before)
+    if (final) await run.refused(message)
+    else await run.kept(start)
+  }
+}))
+
+test('a finish check that a new round overtakes cannot void that round', async () => fixture(async (h, directory) => {
+  const f = await retentionFixture(h, directory)
+  const run = await f.approved()
+  let round: Promise<{ ok: boolean; message: string }> | undefined
+  let reads = 0
+  // The head changes during the last check, and the author moves the group to it before that check gives up.
+  f.live.onPull = () => {
+    if (++reads !== 3) return
+    f.at({ head: f.newHead })
+    round = f.helpers.advanceTempRound(run.groupId, f.newHead, f.base)
+  }
+  await run.refused(/state changed|head changed/)
+  const advanced = await round!
+  assert.ok(advanced.ok, advanced.message)
+  const status = JSON.parse(advanced.message)
+  assert.equal(status.group.round, 2)
+  assert.doesNotMatch((await run.view())?.notice ?? '', /head changed/)
+}))
+
+test('a WSL launch rechecks its own finished review and never another one', async () => fixture(async h => {
+  const [head, base, clean, conflict] = ['a', 'b', 'c', 'd'].map(digit => digit.repeat(40)) as [string, string, string, string]
+  const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id,
+    reviewerEntries: [{ id: 'one', cli: 'codex' }], trayEnabled: false }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const live = { base, mergeable: true as boolean | null, open: true, items: [] as object[] }
+  const froms: unknown[] = []
+  h.stubWsl((_id, raw) => {
+    const request = raw as { op: string; body?: string; inspect?: boolean; handoff?: boolean; advancedFrom?: string }
+    if (request.op === 'pull-publish') {
+      live.items.push({ kind: 'issue', id: 100, body: request.body, userId: 77, user: 'author', commitId: null, createdAtMs: Date.now() + 1000 })
+      return 100
+    }
+    assert.equal(request.op, 'pull-check')
+    if (request.advancedFrom) froms.push(request.advancedFrom)
+    return {
+      pin: { head, base: live.base, identity: 'e'.repeat(64), repository: 'https://github.com/owner/repo' },
+      ...(request.inspect ? { inspection: { complete: true, modifiedAgentConfigs: [], presentAgentConfigs: [], presentAgentConfigObjects: {} } } : {}),
+      ...(request.advancedFrom && live.base !== base ? { advance: { ancestry: 'ancestor', merge: live.base === conflict ? 'conflict' : 'clean' } } : {}),
+      snapshot: { head, base: live.base, sameRepo: true, actorId: 77, actorLogin: 'author', forge: 'github', open: live.open, merged: false,
+        mergeable: live.mergeable, items: structuredClone(live.items),
+        pull: { number: 1, authorId: 77, headRef: 'task', baseRef: 'main', headRepo: 'owner/repo', baseRepo: 'owner/repo' } },
+    }
+  }, path => path)
+  h.mockChatReviewers(JSON.stringify({ verdict: 'approved', summary: 'Checked the callers.', findings: [], followUps: [] }))
+  const intent = new WslReviewIntent()
+  const tabId = await h.createWslCopilot(project.id, intent)
+  h.updateSessionId(tabId, SOURCE)
+  const launch = () => h.wslHost(project.id, tabId, undefined, intent)
+  const host = launch()
+  const current = () => true
+  type PrRequest = Parameters<NonNullable<typeof host.prReviewers>>[0]
+  const ask = async (request: PrRequest, from = host) => {
+    const allowed = await from.approve({ command: 'pr-reviewers', ...request } as Parameters<typeof host.approve>[0], current)
+    if (allowed !== true) return { ok: false, message: String(allowed), status: null }
+    const result = await from.prReviewers!(request, current, new AbortController().signal)
+    return { ...result, status: result.ok ? JSON.parse(result.message) : null }
+  }
+  const pr = 'https://github.com/owner/repo/pull/1'
+  const start = async () => {
+    Object.assign(live, { base, mergeable: true, open: true, items: [] })
+    const started = await ask({ action: 'start', pr, head, base,
+      prompt: { intent: 'review-and-fix-pr', offset: 42, asked: { repository: 'owner/repo', number: 1, prUrl: pr } } })
+    assert.ok(started.ok, started.message)
+    const settled = await waitFor(() => ask({ action: 'status' }), result => result.status?.allSeatsSettledForRound === true, 'Linux verdict')
+    assert.equal(settled.status.allApprovedCurrentHead, true, settled.message)
+  }
+  await start()
+  live.base = clean
+  const finished = await ask({ action: 'finish' })
+  assert.ok(finished.ok, finished.message)
+  const kept = { reviewedHead: head, reviewedBase: base, liveBase: clean }
+  assert.deepEqual(finished.status.retainedReview, kept)
+  assert.equal(finished.status.rereviewOnTargetAdvance, false)
+  // The reviewers are gone. The same launch may repeat the check, and nothing else.
+  assert.deepEqual((await ask({ action: 'finish' })).status?.retainedReview, kept)
+  assert.deepEqual(froms, [base, clean], 'the worker compares with the last accepted target')
+  assert.match((await ask({ action: 'stop' })).message, /no active PR review/)
+  assert.match((await ask({ action: 'finish' }, launch())).message, /no active PR review/)
+  live.mergeable = null
+  assert.match((await ask({ action: 'finish' })).message, /not confirmed yet/)
+  Object.assign(live, { mergeable: true, open: false })
+  assert.match((await ask({ action: 'finish' })).message, /Check the current reviewer verdicts/, 'worker errors stay generic')
+  Object.assign(live, { open: true, base: conflict })
+  assert.match((await ask({ action: 'finish' })).message, /conflicts with it[\s\S]*ask the person for a new message/)
+  live.base = clean
+  assert.match((await ask({ action: 'finish' })).message, /conflicts with it/, 'a conflict is final')
+
+  await start()
+  assert.ok((await ask({ action: 'stop' })).ok)
+  assert.equal((await ask({ action: 'finish' })).ok, false, 'a stopped review cannot become an approval')
+}))
+
+test('with re-review required, any target movement needs a fresh round', async () => fixture(async (h, directory) => {
+  const f = await retentionFixture(h, directory)
+  await f.setting(true)
+  const run = await f.approved()
+  f.at({ base: f.clean })
+  await run.refused(/live branches are at/)
+  f.at({ base: f.base })
+  await run.refused(/live branches are at/)
+  assert.notEqual((await run.view())?.stage, 'ended')
+  await f.helpers.finishTempGroup(run.groupId, 'stopped')
+
+  const steady = await f.approved()
+  assert.equal((await steady.kept(null)).rereviewOnTargetAdvance, true)
+}))
+
+test('an unproven target advance keeps the reviewers, and overlapping finishes are ordered', async () => fixture(async (h, directory) => {
+  const f = await retentionFixture(h, directory)
+  const run = await f.approved()
+  f.at({ base: f.clean, mergeable: null })
+  await run.refused(/not confirmed yet/)
+  assert.notEqual((await run.view())?.stage, 'ended')
+  // The target moves once more while the first of two finishes is verifying. Neither result may name the older tip.
+  f.at({ mergeable: true })
+  let reads = 0
+  f.live.onPull = () => { if (++reads === 3) f.at({ base: f.cleaner }) }
+  const results = await Promise.all([run.finish(), run.finish()])
+  assert.equal(results[0].ok, false)
+  assert.match(results[0].message, /moved again/)
+  assert.ok(results[1].ok, results[1].message)
+  assert.equal(results[1].status.retainedReview.liveBase, f.cleaner)
+}))
+
 async function localReviewBranches(h: Harness, repo: string): Promise<void> {
   const runner = (await h.meetingGitRunner())!
   const run = runner.run.bind(runner)
