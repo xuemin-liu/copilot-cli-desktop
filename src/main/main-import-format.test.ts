@@ -17,7 +17,7 @@ const PACKED_IMPORT = /^\s*import\b[^'"${]*\{[^}]*,[^}]*\}/
  * the merge conflicts. One name per line lets Git merge them.
  */
 test('main.ts, main-*.ts and the main lifecycle tests list imported names one per line', async () => {
-  const files = (await readdir(folder)).filter(name => /^main(-[a-z-]+)?\.ts$/.test(name) || /^main-lifecycle(-[a-z-]+|\.harness|\.helpers)?\.suite\.ts$/.test(name))
+  const files = (await readdir(folder)).filter(name => /^main(-[a-z-]+)?\.ts$/.test(name) || /^main-lifecycle.*\.suite\.ts$/.test(name))
   for (const expected of ['main.ts', 'main-lifecycle.suite.ts', 'main-lifecycle.harness.suite.ts', 'main-lifecycle.helpers.suite.ts']) assert.ok(files.includes(expected), expected)
   const packed: string[] = []
   for (const file of files) {
@@ -46,12 +46,13 @@ test('the one-name-per-line check finds indented imports and passes template val
 
 /**
  * Only the shard files end in .test.ts, and they import main-lifecycle.suite.ts. An area file that the list leaves out
- * would never run, and nothing else would say so.
+ * would never run, and nothing else would say so. Any name counts, also one with a digit: a file that the pattern
+ * skipped would be left out without a word.
  */
 test('main-lifecycle.suite.ts lists every main lifecycle area file once', async () => {
-  const areas = (await readdir(folder)).filter(name => /^main-lifecycle-[a-z-]+\.suite\.ts$/.test(name)).sort()
+  const areas = (await readdir(folder)).filter(name => /^main-lifecycle-.+\.suite\.ts$/.test(name)).sort()
   const lines = (await readFile(new URL('main-lifecycle.suite.ts', folder), 'utf8')).split(/\r?\n/).filter(line => line.trim() && !line.startsWith('//'))
-  const listed = lines.map(line => /^import '\.\/(main-lifecycle-[a-z-]+\.suite)\.js'$/.exec(line)?.[1] ?? line)
+  const listed = lines.map(line => /^import '\.\/(main-lifecycle-.+\.suite)\.js'$/.exec(line)?.[1] ?? line)
   assert.ok(areas.length > 0)
   assert.deepEqual(listed.map(name => `${name}.ts`).sort(), areas, 'main-lifecycle.suite.ts holds one import per main-lifecycle-*.suite.ts file and nothing else.')
 })
