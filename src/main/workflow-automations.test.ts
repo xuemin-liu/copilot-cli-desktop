@@ -962,7 +962,7 @@ function deliveryQueue(h:Awaited<ReturnType<typeof setup>>){
   async function add(project='project',size=2,automatic=true){
     seats.set(project,size)
     await h.store.configure(project,'owner/repo','assigned-issue',['assigner'],undefined,deliveryChoice)
-    const rule=h.store.rules().find(r=>r.projectId===project)!
+    const rule=h.store.rules().at(-1)!
     if(automatic)await h.store.setMode(rule.id,'automatic',rule.revision)
     return h.store.rules().find(r=>r.id===rule.id)!
   }
@@ -1040,6 +1040,82 @@ for(const outcome of ['fits','partial','paused','busy','delayed'] as const)
       assert.deepEqual(attempts,['older/1','younger/2'],'exhausted older rule yields')
     }
   }))
+
+for(const shared of [false,true])test('older deliveries share only the available project slots when taking priority for reviewers, two rules='+shared,async()=>fixture(async h=>{
+  const {pool,add,assign,attempts}=deliveryQueue(h)
+  const older=await add('older',3)
+  const other=shared?await add('older',3):undefined
+  assign(1);assign(2)
+  await h.store.tick()
+  await add('younger',3)
+  h.advance(1);assign(3)
+  await h.store.tick()
+  h.store.setLimits(older.id,older.revision,'',shared?1:3,shared?2:1,true)
+  if(other)h.store.setLimits(other.id,other.revision,h.store.projectLimits('older').version,1,2,true)
+  assert.equal(h.store.rules()[0]!.projectId,'younger')
+  const active=(project:string)=>(shared&&project==='older'?1:0)+attempts.filter(attempt=>attempt.startsWith(project+'/')).length
+  h.host.capacity=project=>({active:active(project),tabLimit:10})
+  h.host.ready=project=>active(project)<h.store.projectLimits(project).limit
+  pool.free=8
+  await h.store.tick()
+  assert.deepEqual(attempts.sort(),['older/1','younger/3'])
+  assert.equal(h.store.previews().find(p=>p.key.endsWith('/3'))!.refusal,undefined)
+}))
+
+test('reviewer availability gives the last project slot to the older rule even when both groups fit',async()=>fixture(async h=>{
+  const {pool,add,assign,attempts}=deliveryQueue(h)
+  const older=await add()
+  assign(1)
+  await h.store.tick()
+  const younger=await add()
+  h.advance(1);assign(2)
+  await h.store.tick()
+  h.store.setLimits(older.id,older.revision,'',3,1,true)
+  assert.equal(h.store.rules()[0]!.id,younger.id)
+  h.host.capacity=()=>({active:attempts.length,tabLimit:10})
+  h.host.ready=()=>attempts.length===0
+  pool.free=8
+  await h.store.tick()
+  assert.deepEqual(attempts,['project/1'])
+}))
+
+test('manual delivery reports a project that became busy during assignment revalidation',async()=>fixture(async h=>{
+  const {pool,add,assign,attempts}=deliveryQueue(h)
+  await add('manual',2,false)
+  assign(1)
+  await h.store.tick()
+  pool.free=2
+  h.block(async()=>{h.host.ready=()=>false})
+  const id=h.store.previews()[0]!.id
+  await assert.rejects(h.store.startPreview(id),/available project slots/)
+  assert.equal(h.store.rules()[0]!.launches,0)
+  h.host.ready=()=>true
+  await h.store.startPreview(id)
+  assert.deepEqual(attempts,['manual/1'])
+}))
+
+test('a repeated reviewer shortage clears an expired daily limit notice once',async()=>fixture(async h=>{
+  const {pool,add,assign}=deliveryQueue(h)
+  const rule=await add()
+  h.store.setLimits(rule.id,rule.revision,'',1,2,true)
+  assign(1);assign(2)
+  await h.store.tick()
+  const second=()=>h.store.previews().find(p=>p.key.endsWith('/2'))!
+  const refusal=second().refusal
+  assert.match(refusal!,/Waiting for 2/)
+  pool.free=2
+  await h.store.tick()
+  assert.ok(second().waitUntil)
+  pool.free=0
+  h.advance(86400000)
+  await h.store.tick()
+  assert.equal(second().waitUntil,undefined)
+  assert.equal(second().refusal,refusal)
+  let writes=0
+  h.host.changed=()=>{writes++}
+  await h.store.tick()
+  assert.equal(writes,0)
+}))
 
 test('an older issue that went stale gives its turn back without another ten-second wait',async t=>fixture(async h=>{
   const {pool,add,assign,attempts}=deliveryQueue(h)

@@ -19,7 +19,7 @@ export class AutomationLaunchRefused extends Error {
 export class AutomationSourceClosed extends AutomationLaunchRefused {}
 /** Only a temporary shortage of seats can be retried on a capacity notification. */
 export class ReviewerCapacityRefused extends AutomationLaunchRefused {
-  constructor(seats:number){super(`Waiting for ${seats} hidden reviewer slot${seats===1?'':'s'} for this issue delivery.`)}
+  constructor(seats:number,reason?:string){super(reason??`Waiting for ${seats} hidden reviewer slot${seats===1?'':'s'} for this issue delivery.`)}
 }
 export interface DeliveryReviewers {
   available():number
@@ -32,6 +32,7 @@ class InvestigationEdited extends AutomationLaunchRefused {
 }
 
 const EXHAUSTED_NOTICE='Review this previously exhausted rule before enabling Automatic again.'
+const PROJECT_UNAVAILABLE='Check automatic work, project settings and available project slots.'
 export interface AutomationRule {owner?:string;held?:boolean;upgradeCutoff?:number;exhaustedOnUpgrade?:true;dailyLimit:DailyLimit;capacity?:ProjectCapacity;delivery?:IssueDelivery;pullReview?:PullReview;id:string;revision:string;projectId:string;scopeKey:string;repository:string;template:AutomationTemplate;actors:AutomationActor[];mode:'off'|'preview'|'automatic';seen:Record<string,string>;activatedAt:number;health:string;launches:number;day:number;dayLaunches:number}
 export interface AutomationPreview {delivery?:IssueDelivery;deliveryBranch?:string;pullReview?:PullReview;
   deliveryOutcome?:DeliveryOutcome
@@ -464,28 +465,35 @@ export class WorkflowAutomations {
     if(manual)throw new Error(`This rule has started ${rule.dayLaunches} sessions today. It can start this one tomorrow.`)
     return true
   }
-  private fitsInTurn(preview:AutomationPreview,seats:number,free:number,pool:DeliveryReviewers):boolean {
+  private fitsInTurn(project:string,preview:AutomationPreview,seats:number,free:number,pool:DeliveryReviewers):boolean {
     if(!this.queuedDeliveries.size)return true
     const now=this.now(),day=Math.floor(now/UTC_DAY)
     // Many waiting previews may share one rule. Check its live settings and budget once.
     const rules=this.rules()
-    const demands=new Map<string,{seats:number;remaining:number}>()
+    const demands=new Map<string,{projectId:string;seats:number;remaining:number}>()
+    const projectSlots=new Map<string,number>()
     for(const older of this.queuedDeliveries.values()){
       if(older.id===preview.id||older.createdAt>preview.createdAt)break
       if(older.ruleId===preview.ruleId||(this.nextLaunch.get(older.id)??0)>now||(this.sourceRetryAt.get(older.ruleId)??0)>now)continue
       let demand=demands.get(older.ruleId)
       if(!demand){
         const rule=rules.find(r=>r.id===older.ruleId)
-        const required=rule&&rule.revision===older.revision&&this.permitted(rule)&&this.host.ready(rule.projectId)
+        if(!rule||rule.revision!==older.revision)continue
+        const required=this.permitted(rule)&&this.host.ready(rule.projectId)
           ?pool.required(rule.projectId):undefined
-        demand={seats:typeof required==='number'?required:Infinity,
-          remaining:rule&&rule.dailyLimit!==null?rule.dailyLimit-startsToday(rule,day):Infinity}
+        demand={projectId:rule.projectId,seats:typeof required==='number'?required:Infinity,
+          remaining:rule.dailyLimit!==null?rule.dailyLimit-startsToday(rule,day):Infinity}
         demands.set(older.ruleId,demand)
       }
       if(demand.remaining<=0||demand.seats>free)continue
+      // Project concurrency is shared by all its rules, independently of their daily limits.
+      const {projectId}=demand
+      const slots=projectSlots.get(projectId)??(this.projectLimits(projectId).limit-(this.host.capacity?.(projectId).active??0))
+      if(slots<=0)continue
+      projectSlots.set(projectId,slots-1)
       demand.remaining--
       free-=demand.seats
-      if(free<seats)return false
+      if(free<seats||(projectId===project&&slots===1))return false
     }
     return true
   }
@@ -501,9 +509,9 @@ export class WorkflowAutomations {
       return available-this.admittedThisTick
     }
     const free=check(0)
-    if(!manual&&!this.fitsInTurn(preview,seats,free,pool)){
+    if(!manual&&!this.fitsInTurn(rule.projectId,preview,seats,free,pool)){
       this.yieldedSeats=Math.min(this.yieldedSeats,seats)
-      throw new ReviewerCapacityRefused(seats)
+      throw new ReviewerCapacityRefused(seats,'Waiting for an older issue delivery to take its turn.')
     }
     this.heldSeats+=seats
     return {seats,committed:false,check:()=>{
@@ -517,13 +525,14 @@ export class WorkflowAutomations {
     const uninterrupted=this.pauseGuard(rule)
     const authorized=()=>uninterrupted()&&this.permitted(rule,manual)
     if(!authorized()||!this.host.ready(rule.projectId)){
-      if(manual)throw new Error('Check automatic work, project settings and available project slots.')
+      if(manual)throw new Error(PROJECT_UNAVAILABLE)
       return
     }
     if(!manual&&(this.sourceRetryAt.get(rule.id)??0)>this.now())return
     if(!manual&&(this.nextLaunch.get(preview.id)??0)>this.now())return
     if(this.atDailyLimit(rule,preview,Math.floor(this.now()/UTC_DAY),manual))return
-    if(preview.waitUntil!==undefined){const {waitUntil:_waited,...rest}=preview;preview=rest}
+    const clearedLimit=preview.waitUntil!==undefined
+    if(clearedLimit){const {waitUntil:_waited,...rest}=preview;preview=rest}
     let hold:ReviewerHold|undefined
     let shortage:ReviewerCapacityRefused|void=undefined
     try{
@@ -534,7 +543,7 @@ export class WorkflowAutomations {
       if(!(error instanceof AutomationLaunchRefused)||!rule.delivery)throw error
       if(this.stopped)return
       const refusal=clean(error.message,300)
-      if(preview.refusal!==refusal)this.savePreview({...preview,refusal})
+      if(clearedLimit||preview.refusal!==refusal)this.savePreview({...preview,refusal})
       if(error instanceof ReviewerCapacityRefused)shortage=error
       else this.nextLaunch.set(preview.id,this.now()+120000)
     }finally{
@@ -559,7 +568,10 @@ export class WorkflowAutomations {
     let events:AutomationEvent[]
     try{events=await this.read(rule,manual,alone)}catch{return}
     if(!authorized())return
-    if(hold&&!this.host.ready(rule.projectId))return
+    if(hold&&!this.host.ready(rule.projectId)){
+      if(manual)throw new Error(PROJECT_UNAVAILABLE)
+      return
+    }
     const current=(e:AutomationEvent)=>e.key===preview.key&&rule.actors.some(a=>a.id===e.actorId)
       &&(preview.reviewRequired?replacementVersion(e,preview.id):e.version)===preview.version
     const event=events.find(current)
