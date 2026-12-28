@@ -56,6 +56,7 @@ import type {
 } from './types.js'
 import {
   broadcastState,
+  deliveryTiming,
   desktopConfig,
   guestDeps,
   guestMailbox,
@@ -75,6 +76,7 @@ import {
 import { launchMeetingReviewerSeatNow } from './main-reviewer-seats.js'
 import {
   assertReviewerStopped,
+  closeLinuxReviewer,
   hiddenReviewerSlotsInUse,
   holdLinuxReviewer,
   reviewerSeatReserved,
@@ -115,9 +117,10 @@ export function pullSeatReserved(group: TempReviewerGroup, seat: TempReviewerSea
   return group.stage !== 'ended' && reviewerSeatReserved(seat)
 }
 
-export function reviewerCapacityError(requested: number, listSize?: number): string | null {
-  return hiddenSlotError(hiddenReviewerSlotsInUse(), desktopConfig.hiddenReviewerSlots, requested)
-    ?? (listSize === undefined ? null : reviewerListError(listSize, desktopConfig))
+export function reviewerCapacityError(requested: number, listSize?: number, onSlotWait?: () => void): string | null {
+  const slots = hiddenSlotError(hiddenReviewerSlotsInUse(), desktopConfig.hiddenReviewerSlots, requested)
+  if (slots) onSlotWait?.()
+  return slots ?? (listSize === undefined ? null : reviewerListError(listSize, desktopConfig))
 }
 
 export function meetingPlaceProblem(meetingId: string, view?: MeetingView): string | null {
@@ -315,9 +318,11 @@ async function teardownMeetingReviewerSeats(seats: readonly MeetingReviewerSeat[
 export function reapMeetingReviewers(): void {
   for (const group of meetingReviewers.list()) {
     if (group.stage === 'ended' || meetingHub.isOpen(group.meetingId)) continue
+    deliveryTiming?.mark(group.hostTabId, 'plan-settled')
     const seats = meetingReviewers.end(group.id, 'closed')
     revokeMeetingReviewerSeats(seats, 'The meeting is closed.')
     void teardownMeetingReviewerSeats(seats, 'The meeting is closed.')
+      .then(() => deliveryTiming?.mark(group.hostTabId, 'plan-release'))
   }
 }
 
@@ -396,10 +401,10 @@ export function resolveMeetingHostTab(tabId: string): { ok: true; profile: Works
   return { ok: true, profile, hostTab: tab, checkoutFolder: managedTabs.get(tab.id)?.session.sessionCwd ?? tab.worktree?.path ?? tab.launchWorktreePath ?? profile.path }
 }
 
-export async function meetingPreflight(profile: WorkspaceProfile, local: boolean): Promise<string | null> {
+export async function meetingPreflight(profile: WorkspaceProfile, local: boolean, hostTabId?: string): Promise<string | null> {
   try {
     const { reviewers } = await meetingRoster(profile)
-    return meetingCapacityError(reviewers.length, 0)
+    return meetingCapacityError(reviewers.length, 0, hostTabId)
       ?? (local && localReviewNeedsTools(reviewers) && !guestMcp.url() ? 'Desktop meeting tools are unavailable.' : null)
   } catch (error) { return error instanceof Error ? error.message : 'Could not resolve reviewers.' }
 }
@@ -428,7 +433,7 @@ export async function prepareMcpReview(tag: string | null, folder: string | null
   if (!tag || !host) return 'Start reviewers from a running Desktop project tab.'
   if (folder && !await isSameFolder(host.folder, folder)) return 'Use the checkout of the current Desktop tab.'
   const settings = reviewSettings(host.profile)
-  const problem = await meetingPreflight(host.profile, local)
+  const problem = await meetingPreflight(host.profile, local, local ? undefined : host.id)
   if (problem) return problem
   const current = (seat: GuestSeat) => {
     if (!host.current()) return false
@@ -493,7 +498,7 @@ export async function startMeetingReviewers(options: { meetingId: string; deskto
   }
   const { reviewers, allowAll } = roster
   if (!meetingHub.isOpen(meetingId)) { meetingHub.release(meetingId); return 'The meeting closed before its reviewers could start.' }
-  const limit = meetingCapacityError(reviewers.length, meetingReviewerPlacesUsed(meetingId))
+  const limit = meetingCapacityError(reviewers.length, meetingReviewerPlacesUsed(meetingId), resolved.hostTab?.id)
   if (limit) return refuse(limit)
   let group: MeetingReviewerGroup
   try {
@@ -503,6 +508,7 @@ export async function startMeetingReviewers(options: { meetingId: string; deskto
     meetingHub.release(meetingId)
     throw error
   }
+  if (!chat && !options.localReview) deliveryTiming?.mark(group.hostTabId, 'plan-start')
   broadcastState()
   void runMeetingReviewers(group, profile, options.wsl?.pin).catch((error) => {
     const reason = error instanceof Error ? error.message : String(error)
@@ -579,26 +585,15 @@ export async function launchLinuxReviewer(group: MeetingReviewerGroup, seat: Mee
     if (opened) failed(new Error('Linux reviewer disconnected. Retry the seat.'))
   })
   let release: ((confirmed: boolean) => void) | undefined
-  let turnPending = false
   let checkout = '/tmp/copilot-local-review-*'
   const close = async () => {
     controller.abort()
-    let confirmed = !sent
-    try {
-      if (sent) await client.call({ op: 'reviewer-close' })
-      confirmed = true
-    }
-    catch {
-      // A connected worker can report a checkout cleanup failure after the command has already finished.
-      confirmed = opened && !turnPending && !client.closed
+    await closeLinuxReviewer(client, sent, release, () => {
       const message = 'Could not confirm Linux reviewer cleanup in ' + profile.wsl!.name + '. Inspect ' + checkout + '.'
       group.notice = message
       operationNotice(message)
       void writeAppLog(message).catch(() => {})
-    } finally {
-      client.close()
-      release?.(confirmed)
-    }
+    })
   }
   let stopping: Promise<void> | undefined
   seat.stopLinux = () => stopping ??= close()
@@ -623,12 +618,7 @@ export async function launchLinuxReviewer(group: MeetingReviewerGroup, seat: Mee
   if (error) throw new Error(error)
   guestMailbox.joined(guest)
   void driveLinuxReviewer(guestMailbox, guestDeps, guest, review, signal, current,
-    async turn => {
-      turnPending = true
-      const reply = await client.call({ op: 'reviewer-turn', turn })
-      turnPending = false
-      return reply
-    }).catch(failed)
+    turn => client.call({ op: 'reviewer-turn', turn })).catch(failed)
 }
 
 /** How long a meeting message may wait to be typed into a hidden Copilot reviewer before its seat counts as lost. */

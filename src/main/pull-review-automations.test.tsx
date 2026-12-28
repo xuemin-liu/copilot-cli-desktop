@@ -505,10 +505,12 @@ for (const now of ['a draft', 'ready again']) test(`a review starts only when th
   await h.rule()
   const pull = h.open(1), { launch } = h.host
   const save = () => h.store.configure('other', 'owner/repo', 'opened-pr', ['author'], undefined, undefined, choice)
-  h.host.launch = async (_rule, event, authorized, reserve, recheck) => {
+  h.host.launch = async (_rule, event, authorized, reserve, recheck, _checkpoint, _reviewers, signal) => {
     await recheck()
     reserve(worktreeName)
+    assert.equal(signal.aborted, false)
     pull.draft = true; await save()
+    assert.equal(signal.aborted, true, 'a Git command in progress must stop')
     assert.equal(authorized(), false)
     if (now === 'ready again') { pull.draft = false; await save() }
     if (!authorized()) throw new Error('cancelled')

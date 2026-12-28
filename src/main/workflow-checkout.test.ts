@@ -19,6 +19,8 @@ test('unattended checkout verification requires clean matching origin, branch, h
     await assert.rejects(verifyWorkflowCheckout(root,{...snapshot,branch:'other'},f.runner,trust),/clean PR branch/)
     writeFileSync(join(root,'a.txt'),'dirty')
     await assert.rejects(verifyWorkflowCheckout(root,snapshot,f.runner,trust),/clean PR branch/)
+    await assert.rejects(verifyWorkflowCheckout(root,snapshot,f.runner,trust,{gitReadTimeoutSeconds:45,gitFetchTimeoutSeconds:120}),
+      /Git status found an invalid checkout.*limit 45 s/)
     f.plain(root,'config','filter.probe.clean','echo unwanted')
     await assert.rejects(verifyWorkflowCheckout(root,snapshot,f.runner,trust),/Git panel/)
   }finally{f.cleanup()}

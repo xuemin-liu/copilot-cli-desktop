@@ -91,6 +91,7 @@ import './workflow-checkout.js'
 import { ProjectSchedules } from './project-schedules.js'
 import './automation-delivery.js'
 import { AutomationSessionCloses } from './automation-session-close.js'
+import { DeliveryTiming } from './delivery-timing.js'
 import './rule-checkout.js'
 import './project-schedule-policy.js'
 import './automation-limits.js'
@@ -193,6 +194,10 @@ import { spawnNodePty } from './node-pty-backend.js'
 import { GitService } from './git-service.js'
 import './git-service.js'
 import './git-branch.js'
+import {
+  type CheckoutContext,
+  resolveCheckoutGit,
+} from './checkout-git.js'
 import {
   GitRunner,
   resolveGitExecutable,
@@ -1089,10 +1094,12 @@ export const gitResolvers: GitResolverClaims = new GitResolverClaims()
 
 /** A hardened Git runner, as the Git panel has, for the changes an outside host attaches; null without Git. */
 let meetingRunner: Promise<GitRunner | null> | null = null
-export function meetingGitRunner(): Promise<GitRunner | null> {
-  meetingRunner ??= resolveGitExecutable().then((executable) => executable?.supported
-    ? new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: join(app.getPath('userData'), 'git-no-hooks') })
-    : null)
+export function meetingGitRunner(checkout?: CheckoutContext): Promise<GitRunner | null> {
+  const runner = (executable: NonNullable<Awaited<ReturnType<typeof resolveGitExecutable>>>) =>
+    new GitRunner({ gitPath: executable.path, gitVersion: executable.version, hooksDirectory: join(app.getPath('userData'), 'git-no-hooks') })
+  // An automation launch needs a fresh, cancellable probe with a specific failure reason.
+  if (checkout) return resolveCheckoutGit({}, checkout.signal).then(runner)
+  meetingRunner ??= resolveGitExecutable().then(executable => executable?.supported ? runner(executable) : null)
   // Git installed later is found on the next try.
   void meetingRunner.then((runner) => { if (!runner) meetingRunner = null })
   return meetingRunner
@@ -1168,6 +1175,14 @@ export let automationError:string|null=null
 export function setAutomationError(value: typeof automationError): typeof automationError { return automationError = value }
 
 export const automationCloses: AutomationSessionCloses = new AutomationSessionCloses()
+export const deliveryTiming = process.env.COPILOT_DESKTOP_DELIVERY_TIMING === '1'
+  ? new DeliveryTiming(() => join(app.getPath('userData'), 'delivery-timing'), id => {
+    if (!automationCloses.ownsDelivery(id)) return
+    const tab = tabsState.tabs.find(candidate => candidate.id === id && candidate.issueDelivery)
+    const path = tab?.wslWorktree?.path ?? tab?.launchWorktreePath
+    return path ? basename(path) : undefined
+  })
+  : undefined
 
 
 export async function prepareIssueSkills(cli: SessionCli) {
@@ -1988,7 +2003,7 @@ export const nativeHosts: NativeLocalHosts = new NativeLocalHosts(guestMailbox, 
   changed: () => broadcastState(),
 })
 
-export const tempReviewers: TempReviewerRegistry = new TempReviewerRegistry()
+export const tempReviewers: TempReviewerRegistry = new TempReviewerRegistry(Date.now, deliveryTiming?.observe.bind(deliveryTiming))
 export const meetingReviewers: MeetingReviewerRegistry = new MeetingReviewerRegistry()
 export const stripRetention: StripRetention = new StripRetention()
 

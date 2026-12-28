@@ -4,7 +4,7 @@ import type { SpawnPtyFn } from './pty-backend.js'
 export interface ReviewerSlot {
   run: string
   reviewer: string
-  state: 'Launching' | 'Active' | 'Failed' | 'Quiet' | 'Disconnected' | 'Stopping' | 'Completed' | 'Retained for inspection' | 'Released'
+  state: 'Launching' | 'Active' | 'Failed' | 'Quiet' | 'Disconnected' | 'Stopping' | 'Stopped' | 'Completed' | 'Retained for inspection' | 'Released'
   held: boolean
   reason: string
 }
@@ -79,6 +79,9 @@ export function observeReviewerPty(spawn: SpawnPtyFn, starting: () => () => void
       throw error
     }
     pty.onExit(finish)
+    // On Windows, buffered output delays onExit until a reader attaches. A cancelled startup
+    // never installs that reader, but the backend can still confirm that the console closed.
+    void pty.closed?.then(finish, () => { /* A rejected close is not proof of exit. */ })
     void pty.ready?.catch(finish)
     return pty
   }

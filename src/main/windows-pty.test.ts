@@ -9,6 +9,8 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { setImmediate as turn, setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { PtySession } from './pty-session.js'
+import { observeReviewerPty } from './reviewer-slots.js'
 import { spawnWindowsPty, type PtyEvent, type PtyRequest } from './windows-pty.js'
 
 class Host extends EventEmitter {
@@ -88,6 +90,31 @@ test('guard runs once at dispatch, startup abort detaches and console close pres
   await pty.closed
   pty.onExit(event => received.push(String(event.exitCode)))
   assert.deepEqual(received, ['last', 'first', '37'])
+})
+
+test('cancelled reviewer startup releases on confirmed Windows close even when early output delays onExit', async () => {
+  const { host, started } = launch()
+  let released = 0
+  const session = new PtySession({
+    file: 'test', args: [], cwd: process.cwd(), env: {},
+    spawnPty: observeReviewerPty(() => started, () => () => { released++ }),
+  })
+  const cancelled = assert.rejects(session.start(), /cancelled/)
+  host.say({ ready: true })
+  host.say({ pid: 100 })
+  host.say({ output: 'early' })
+  host.say({ exit: { exitCode: 1 } })
+  const stop = session.stop()
+  await turn()
+  assert.equal(released, 0, 'the helper has not confirmed cleanup')
+  host.emit('exit', 0)
+  await Promise.all([cancelled, stop])
+  assert.equal(released, 1)
+  const output: string[] = []
+  const pty = await started
+  pty.onData(text => output.push(text))
+  assert.deepEqual(output, ['early'])
+  assert.equal(released, 1, 'the delayed exit event cannot release the slot twice')
 })
 
 test('a late consumer receives early output before the exit even when a relay subscribed first', async () => {

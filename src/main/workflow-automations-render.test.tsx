@@ -21,6 +21,17 @@ test('saved limits show current UTC usage, shared capacity and unlimited daily s
   assert.doesNotMatch(html,/\/10 starts|ten per rule/)
 })
 
+test('an uncertain worktree shows the failed Git command and keeps the inspection warning', () => {
+  const preview = { id:'attempt', ruleId:'rule', revision:'rev', key:'github/org/repo/issue/1', version:'v',
+    title:'Issue', summary:'Summary', createdAt:1, state:'uncertain' as const,
+    checkoutFailure: { operation:'list' as const, reason:'timeout' as const, timeoutMs:30_000, elapsedMs:30_045 } }
+  const html=renderToStaticMarkup(<WorkflowAutomations profiles={[]} rules={[]} previews={[preview]} paused={false} pausedProjects={[]} />)
+  assert.match(html,/Git worktree list timed out after 30045 ms .*30 s/)
+  assert.match(html,/will not retry automatically/)
+  assert.match(html,/Inspect issue launch/)
+  assert.doesNotMatch(html,/Retry issue launch/)
+})
+
 test('replacement previews explain why manual review is required even with identical summaries',()=>{
   const previews=(['changed','legacy'] as const).map(reviewRequired=>({
     id:reviewRequired,reviewRequired,ruleId:'rule',revision:'rev',key:'github/org/issue/issue/7',version:'version',

@@ -1,4 +1,7 @@
 // Runs only under Linux Node inside the chosen distribution.
+import { CheckoutFailure, checkoutFailure } from './checkout-failure.js'
+import { checkoutRunner, type CheckoutContext } from './checkout-git.js'
+import { checkoutBudget } from './wsl-checkout.js'
 import { execFile } from 'node:child_process'
 import { agentCliHelp, claudeProjectTrusted } from './agent-cli.js'
 import { helpListsFlag } from './agent-cli-settings.js'
@@ -15,16 +18,13 @@ import { WslToolDirectoryError } from './wsl-tools.js'
 
 type Request = Extract<WslRequest, { op: 'rule-preflight' }>
 
-/**
- * All of it stays well below the 90 seconds after which the host closes this connection. The Git panel shares the
- * connection, so a step that hangs here must never end a commit someone is making.
- */
+/** Legacy requests keep their original total, below the client's 90-second limit. */
 export const RULE_PREFLIGHT_MS = 60_000
 
 /** Replaced in tests, which have no Linux distribution. */
 export interface RulePreflightSteps {
   directories?: readonly string[]
-  git(): Promise<{ supported: boolean; runner: Pick<GitRunner, 'run'> } | null>
+  git(signal: AbortSignal): Promise<{ supported: boolean; runner: Pick<GitRunner, 'run'> } | null>
   trust: Pick<GitTrustStore, 'isTrusted' | 'areIncludesApproved'>
   checkout?: typeof readRuleCheckout
   layout?: (root: string, git: { runner: Pick<GitRunner, 'run'> }) => Promise<unknown>
@@ -34,34 +34,58 @@ export interface RulePreflightSteps {
 }
 
 /** Everything that can refuse a rule's review in this workspace, checked before a worktree exists. */
-export async function rulePreflight(root: string, request: Request, steps: RulePreflightSteps, total = RULE_PREFLIGHT_MS): Promise<RuleCheckout | { problem: RuleProblem }> {
-  const deadline = Date.now() + total
+export async function rulePreflight(root: string, request: Request, steps: RulePreflightSteps, total?: number, parent?: AbortSignal): Promise<RuleCheckout | { problem: RuleProblem }> {
+  const budget = checkoutBudget(request)
+  const started = performance.now()
+  const deadline = started + (total ?? budget?.workerMs ?? RULE_PREFLIGHT_MS)
+  const gitDeadline = started + (budget?.reads ?? RULE_PREFLIGHT_MS)
   const step = async <T>(ms: number, problem: RuleProblem, work: (signal: AbortSignal) => Promise<T>): Promise<T> => {
     const controller = new AbortController()
-    let timer: NodeJS.Timeout | undefined
+    const signal = parent ? AbortSignal.any([parent, controller.signal]) : controller.signal
+    const gitStep = problem === 'git' || problem === 'checkout' || problem === 'layout'
+    const limit = Math.max(0, Math.min(ms, deadline - performance.now()))
+    const timeout = () => budget && gitStep
+      ? checkoutFailure('preflight', 'timeout', budget.reads, performance.now() - started)
+      : new RuleRefusal('timeout')
+    if (!limit) throw timeout()
+    signal.throwIfAborted()
+    const timer = setTimeout(() => controller.abort(timeout()), limit)
+    // Let Git acknowledge a user cancellation with the actual command and elapsed time.
+    // The step deadline still cuts off a stalled filesystem or a helper ignoring the signal.
+    const cutoff = gitStep ? controller.signal : signal
+    let cancel!: () => void
     const late = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => { reject(new RuleRefusal('timeout')); controller.abort() }, Math.max(0, Math.min(ms, deadline - Date.now())))
+      cancel = () => reject(cutoff.reason)
+      cutoff.addEventListener('abort', cancel, { once: true })
     })
-    try { return await Promise.race([work(controller.signal), late]) }
+    try { return await Promise.race([work(signal), late]) }
     catch (error) {
+      if (error instanceof CheckoutFailure) throw error
       if (error instanceof WslToolDirectoryError) throw new RuleRefusal('tool-path')
       throw error instanceof RuleRefusal ? error : new RuleRefusal(problem)
     }
-    finally { clearTimeout(timer) }
+    finally { clearTimeout(timer); cutoff.removeEventListener('abort', cancel) }
   }
   try {
-    const git = await step(10_000, 'git', () => steps.git())
+    const remaining = (legacy: number) => budget ? gitDeadline - performance.now() : legacy
+    const context = (signal: AbortSignal): CheckoutContext | undefined => budget ? { ...budget.limits, signal } : undefined
+    const git = await step(remaining(10_000), 'git', signal => steps.git(signal))
     if (!git?.supported) throw new RuleRefusal('git')
-    const found = await step(20_000, 'git', signal =>
-      (steps.checkout ?? readRuleCheckout)(root, git.runner, steps.trust, { head: request.head, branch: request.branch }, { exactRoot: true, signal }))
+    const found = await step(remaining(20_000), 'checkout', signal =>
+      (steps.checkout ?? readRuleCheckout)(root, git.runner, steps.trust, { head: request.head, branch: request.branch },
+        { exactRoot: true, signal, context: context(signal) }))
     // What the worktree itself will ask. Its refusal would come after the start was recorded.
-    await step(10_000, 'layout', () => (steps.layout ?? linuxMainCheckout)(root, git))
+    await step(remaining(10_000), 'layout', signal => (steps.layout ?? linuxMainCheckout)(root,
+      { runner: checkoutRunner(git.runner, context(signal) ?? { signal }) }))
     await step(25_000, 'cli', () => (steps.cli ?? checkCli)(root, request.session, steps.directories))
     await step(15_000, 'gh-auth', signal => (steps.github ?? checkGithub)(signal, steps.directories))
     // Last, because it is the only step that writes. Installing again over the same files changes nothing.
     if (request.session.automatic !== 'investigation' && !await step(15_000, 'skill', () => (steps.skill ?? installSkill)(request))) throw new RuleRefusal('skill')
     return found
-  } catch (error) { return { problem: error instanceof RuleRefusal ? error.problem : 'git' } }
+  } catch (error) {
+    if (error instanceof CheckoutFailure && budget) throw error
+    return { problem: error instanceof RuleRefusal ? error.problem : 'checkout' }
+  }
 }
 
 async function checkCli(root: string, session: WslSession, directories: readonly string[] = []): Promise<void> {

@@ -40,6 +40,7 @@ import {
   cancelTempSeatLaunch,
   cleanupTempReviewerSeat,
   launchTempReviewerSeat,
+  requireCurrentReview,
   settleTempSeatLaunch,
   stopAndCloseTempReviewerTabOnly,
   teardownTempReviewerSeats,
@@ -78,6 +79,7 @@ import { canControlSessionChat } from './main-side-chats.js'
 import { assertRunWindow } from './main-meeting-windows.js'
 import {
   broadcastState,
+  deliveryTiming,
   desktopConfig,
   followups,
   getModelCatalog,
@@ -150,6 +152,14 @@ export function registerReviewIpc(): void {
       // A round still starting its seats (its confirmation perhaps still open) launches them itself: a Retry now would
       // start a reviewer on a revision nobody has confirmed yet.
       if (group.stage === 'starting' || !group.consentGranted) throw new Error('This run is still starting its reviewers. Retry once it has.')
+      if (group.refs || group.deliveryTarget) {
+        const { generation, lifecycle } = previous
+        await requireCurrentReview(group)
+        if (group.round !== retryRound || group.stage !== 'active' || !group.consentGranted
+          || group.requiredSeats.get(payload) !== previous || previous.generation !== generation || previous.lifecycle !== lifecycle) {
+          throw new Error('Reviewer status changed while checking the PR. Read the latest status before retrying.')
+        }
+      }
       const profile = desktopConfig.profiles.find((p) => p.id === group.profileId)
       if (!profile) throw new Error('Workspace profile is no longer available')
       // A retained Peek tab may have released its slot to a different meeting or PR.
@@ -157,9 +167,13 @@ export function registerReviewIpc(): void {
         throw new Error('That reviewer seat is already starting.')
       }
       const capacity = reviewerCapacityError(pullSeatReserved(group, previous) ? 0 : 1)
-      if (capacity) throw new Error(capacity)
+      if (capacity) {
+        if (group.prNumber) deliveryTiming?.mark(group.hostTabId, 'pr-wait', { pr: group.prNumber, round: group.round, reason: 'retry' })
+        throw new Error(capacity)
+      }
       // Reserve the slot synchronously before awaiting tab/area cleanup so a concurrent start cannot claim it mid-retry.
       previous.lifecycle = 'starting'
+      if (group.prNumber) deliveryTiming?.mark(group.hostTabId, 'pr-retry', { pr: group.prNumber, round: group.round, reason: 'retry' })
       previous.needsAttention = false
       previous.error = null
       broadcastState()

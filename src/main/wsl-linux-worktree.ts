@@ -1,6 +1,7 @@
 // Runs only under Linux Node inside the chosen distribution.
 import { lstat, realpath, stat } from 'node:fs/promises'
 import { posix } from 'node:path'
+import { invalidCheckout } from './checkout-git.js'
 import { enclosingRepository, listLinkedWorktrees, projectRepository, resolveProjectWorktree, type SessionWorktree } from './git-discovery.js'
 import type { GitRunner } from './git-runner.js'
 import { scanRepoConfig, type GitTrustStore } from './git-trust.js'
@@ -149,7 +150,7 @@ export async function linuxMainCheckout(root: string, git: Pick<LinuxWorktreeGit
   // tells a whole path from the first line of one that holds a line break.
   const [first = '', second = ''] = listed.stdout.toString('utf8').split('\n')
   const main = first.startsWith('worktree ') && /^(HEAD [0-9a-f]+|bare)$/.test(second) ? first.slice('worktree '.length) : ''
-  if (!validLinuxRoot(main)) throw new Error('Could not locate the main Git checkout.')
+  if (!validLinuxRoot(main)) throw invalidCheckout(listed, new Error('Could not locate the main Git checkout.'))
   if (main.split('/').includes('.git')) throw new Error(submodule)
   return main
 }

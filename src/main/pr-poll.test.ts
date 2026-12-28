@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer, type Server } from 'node:http'
+import { createServer, type Server, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -97,6 +97,16 @@ function closeServer(server: Server): Promise<void> {
   return new Promise((resolveClose) => server.close(() => resolveClose()))
 }
 
+function branchResponse(url: URL, res: ServerResponse, headRef: string, head = HEAD_1, base = BASE_1): boolean {
+  const path = '/api/v1/repos/daq/service/branches/'
+  if (!url.pathname.startsWith(path)) return false
+  const name = decodeURIComponent(url.pathname.slice(path.length))
+  assert.ok(name === 'main' || name === headRef)
+  res.writeHead(200, { 'content-type': 'application/json' })
+  res.end(JSON.stringify({ name, commit: { id: name === 'main' ? base : head } }))
+  return true
+}
+
 test('pr-poll.mjs + pr-approve.mjs work end-to-end on Gitea REST API, preserve approvalForHead across --mark, detect comment edits, and invalidate approval when base moves while head stays', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'pr-poll-gitea-'))
   let currentHead = HEAD_1
@@ -159,6 +169,7 @@ test('pr-poll.mjs + pr-approve.mjs work end-to-end on Gitea REST API, preserve a
       res.end(JSON.stringify({ id: 7, login: 'alice' }))
       return
     }
+    if (branchResponse(url, res, 'feat/test', currentHead, currentBase)) return
     if (url.pathname === '/api/v1/repos/daq/service/pulls/12') {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({
@@ -167,7 +178,8 @@ test('pr-poll.mjs + pr-approve.mjs work end-to-end on Gitea REST API, preserve a
         merged: false,
         user: { id: 7, login: 'alice' },
         head: { ref: 'feat/test', sha: currentHead, repo: { id: 99, full_name: 'daq/service' } },
-        base: { ref: 'main', sha: currentBase, repo: { id: 99, full_name: 'daq/service' } },
+        // The PR endpoint permanently lags the target, including after a refresh.
+        base: { ref: 'main', sha: BASE_1, repo: { id: 99, full_name: 'daq/service' } },
       }))
       return
     }
@@ -394,7 +406,13 @@ test('pr-poll.mjs + pr-approve.mjs work end-to-end on Gitea REST API, preserve a
       assert.equal(trustedEp?.forge, 'probe')
       const verifiedEp = await resolveVerifiedForgeKind({ endpoint: trustedEp!, projectCwd: dir, runner: null })
       assert.equal(verifiedEp?.forge, 'gitea')
-      const liveEv = await fetchForgePullEvidence({ endpoint: verifiedEp!, userDataDir: dir, projectCwd: dir, runner: null })
+      const evidence = () => fetchForgePullEvidence({ endpoint: verifiedEp!, userDataDir: dir, projectCwd: dir, runner: null, liveBranchTips: true })
+      currentBase = BASE_2
+      const moved = await evidence()
+      assert.equal(moved.base, BASE_2)
+      assert.equal(moved.reportedBase, BASE_1)
+      currentBase = BASE_1
+      const liveEv = await evidence()
       const inlineEv = liveEv.items.find((i) => i.kind === 'inline' && i.id === 21)
       assert.ok(inlineEv, 'Desktop fetchForgePullEvidence reads Gitea /reviews/11/comments')
       assert.equal(inlineEv.parentReviewId, 11)
@@ -740,6 +758,10 @@ test('pr-poll.mjs + pr-approve.mjs work end-to-end on Gitea REST API, preserve a
     assert.equal(baseMovedWake.code, 0, baseMovedWake.stderr)
     const baseMovedJson = JSON.parse(baseMovedWake.stdout)
     assert.equal(baseMovedJson.headChanged, false)
+    assert.equal(baseMovedJson.baseSha, BASE_2)
+    assert.equal(baseMovedJson.reportedBase, BASE_1)
+    const stale = await runNodeScript(PR_APPROVE, [prUrl, '12', HEAD_1, BASE_1, noteClaude, '--origin', gitOrigin], { env })
+    assert.match(stale.stderr, /PR closed or changed/)
     assert.equal(baseMovedJson.baseChanged, true, 'base-only move wakes --watch-head')
 
     const authorBaseMovedSnap = await runNodeScript(
@@ -1115,6 +1137,8 @@ test('alternate SSH clone endpoints match only the canonical PR host, project an
   ] as const) {
     const origin = 'ssh://git@' + host + '/owner/repo.git'
     assert.ok(reviewOriginMatchesPull(origin, url, 42), origin)
+    const api = resolveTrustedForgeEndpoint({ origin, prNumber: 42, prUrl: url })
+    if (!url.includes('bitbucket')) assert.equal(api?.httpOrigin, new URL(url).origin)
     for (const wrong of [url.replace('owner', 'other'), url.replace('/repo/', '/other/'), url.replace('https://', 'https://other.'), url.replace('42', '43')]) {
       assert.equal(reviewOriginMatchesPull(origin, wrong, 42, 'allow-custom-path'), false, wrong)
     }
@@ -1223,6 +1247,7 @@ test('pr-forge-evidence + pr-forge.mjs handle strict approval matching, untagged
       res.end(JSON.stringify({ id: 7, login: 'alice' }))
       return
     }
+    if (branchResponse(url, res, 'feat/p')) return
     if (url.pathname === '/api/v1/repos/daq/service/pulls/12') {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({
@@ -1371,6 +1396,15 @@ test('pr-forge-evidence + pr-forge.mjs handle strict approval matching, untagged
   })
   assert.equal(sshCliEp.httpOrigin, 'https://gitea.example.com')
   assert.equal(sshCliEp.host, 'gitea.example.com')
+
+  for (const [endpoint, web] of [
+    ['ssh.github.com', 'https://github.com/owner/repo/pull/42'],
+    ['altssh.gitlab.com', 'https://gitlab.com/owner/repo/-/merge_requests/42'],
+  ] as const) {
+    const originOption = 'ssh://git@' + endpoint + ':443/owner/repo.git'
+    assert.equal(resolveForgeEndpoint({ prInput: web, originOption }).httpOrigin, new URL(web).origin)
+    assert.throws(() => resolveForgeEndpoint({ prInput: web.replace('owner', 'other'), originOption }), /repository/)
+  }
 
   // Host-prefixed repoOption ('omaha:3001/daq/daq-service') is normalized cleanly, and GitHub Enterprise '/pull/<n>' URLs infer forge 'github':
   const hostPrefixedEp = resolveForgeEndpoint({
@@ -1755,6 +1789,7 @@ test('pr-forge-evidence + pr-forge.mjs handle strict approval matching, untagged
         res.end(JSON.stringify({ id: 7, login: 'alice' }))
         return
       }
+      if (branchResponse(url, res, 'feat/p')) return
       if (url.pathname === '/api/v1/repos/daq/service/pulls/12') {
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({
@@ -1922,6 +1957,7 @@ test('pr-forge-evidence + pr-forge.mjs handle strict approval matching, untagged
           res.end(JSON.stringify({ id: 7, login: 'alice' }))
           return
         }
+        if (branchResponse(url, res, 'feat/p')) return
         if (url.pathname === '/api/v1/repos/daq/service/pulls/12') {
           res.writeHead(200, { 'content-type': 'application/json' })
           res.end(JSON.stringify({
@@ -2094,6 +2130,8 @@ test('Gitee uses v5 with paginated PR evidence and verified explicit approvals',
       response.setHeader('content-type', 'application/json')
       response.end(JSON.stringify(value))
     }
+    if (path.pathname === '/api/v5/repos/owner/project/branches/main') return json({ name: 'main', commit: { sha: BASE_1 } })
+    if (path.pathname === '/api/v5/repos/owner/project/branches/feat%2Ftask') return json({ name: 'feat/task', commit: { sha: HEAD_1 } })
     if (path.pathname === pullPath) {
       json({ number: 42, state: 'open', user: actor,
         head: { repo, ref: 'feat/task', sha: HEAD_1 }, base: { repo, ref: 'main', sha: BASE_1 } })
@@ -2259,6 +2297,7 @@ test('Gitea: a review with 50+ inline comments is read in one request, a dismiss
     const json = (body: unknown): void => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)) }
     if (url.pathname === '/api/v1/version') return json({ version: '1.22.0' })
     if (url.pathname === '/api/v1/user') return json({ id: 7, login: 'alice' })
+    if (branchResponse(url, res, 'feat/test')) return
     if (url.pathname === '/api/v1/repos/daq/service/pulls/12') {
       return json({
         number: 12, state: 'open', merged: false, user: { id: 7, login: 'alice' },
@@ -2387,7 +2426,13 @@ test('GitHub approvals use a submitted, verified review per Desktop attempt', as
       const mode = process.env.TEST_MODE
       const reviews = existsSync('reviews') ? JSON.parse(readFileSync('reviews')) : []
       if (path === 'user') return '7'
-      if (path === root) return JSON.stringify({ state: 'open', head, base: mode === 'moved' ? '${BASE_2}' : '${BASE_1}' })
+      const repo = { id: 99, full_name: 'one/two' }
+      const target = mode === 'retarget' ? 'release' : 'main'
+      if (path === root) return JSON.stringify({ state: 'open', number: 1,
+        head: { ref: 'feat/test', sha: head, repo }, base: { ref: target, sha: '${BASE_1}', repo } })
+      if (path === 'repos/one/two/branches/' + target) return JSON.stringify({ name: target,
+        commit: { sha: mode === 'moved' ? '${BASE_2}' : '${BASE_1}' } })
+      if (path === 'repos/one/two/branches/feat%2Ftest') return JSON.stringify({ name: 'feat/test', commit: { sha: head } })
       if (path === root + '/reviews' && args.includes('--paginate')) {
         return reviews.map(r => JSON.stringify(mode === 'dismissed' ? { ...r, state: 'DISMISSED' } : r)).join('\\n')
       }
@@ -2407,7 +2452,7 @@ test('GitHub approvals use a submitted, verified review per Desktop attempt', as
     syncBuiltinESMExports()
   `)
   const run = (marker: string, mode = '') => {
-    writeFileSync(receipt, JSON.stringify({ head: HEAD_1, base: BASE_1, attempt: marker.repeat(16) }))
+    writeFileSync(receipt, JSON.stringify({ head: HEAD_1, base: BASE_1, attempt: marker.repeat(16), refs: { headRef: 'feat/test', baseRef: 'main' } }))
     return runNodeScript('--import', [pathToFileURL(stub).href, PR_APPROVE, 'https://github.com/one/two/pull/1',
       '1', HEAD_1, BASE_1, note, '--origin', 'https://github.com/one/two.git'], {
       cwd: dir, env: { TEST_MODE: mode, PR_POLL_GH: 'stub-gh', COPILOT_DESKTOP_SEAT_RECEIPT: receipt },
@@ -2418,6 +2463,7 @@ test('GitHub approvals use a submitted, verified review per Desktop attempt', as
   assert.deepEqual(JSON.parse(first.stdout), { id: 1, kind: 'review', head: HEAD_1, base: BASE_1 })
   assert.equal((await run('a')).stdout, first.stdout)
   assert.match((await run('a', 'moved')).stderr, /PR closed or changed/)
+  assert.match((await run('a', 'retarget')).stderr, /PR closed or changed/)
   assert.match((await run('a', 'draft')).stderr, /could not be verified/)
   assert.equal(JSON.parse((await run('a', 'dismissed')).stdout).id, 2)
   assert.equal(JSON.parse((await run('b')).stdout).id, 3)

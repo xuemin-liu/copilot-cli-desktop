@@ -18,6 +18,10 @@ import {
 import { sessionCliLabel } from './session-cli.js'
 import type { TempReviewerTabInfo } from './types.js'
 import {
+  type WslClient,
+  WslReviewerCleanupError,
+} from './wsl-client.js'
+import {
   broadcastState,
   desktopConfig,
   guestMailbox,
@@ -41,7 +45,13 @@ const history = new ReviewerReleaseHistory()
 // During a serialized handover the waiting replacement and its predecessor share the same key.
 const launches = new Map<string, Launch>()
 const unconfirmed = new Map<string, ReviewerSlot>()
-const refusedHandover = new WeakMap<Seat, string>()
+const refusedHandover = new WeakMap<Seat, { generation: string; round: number | undefined; message: string }>()
+
+// PR seats are mutable. An overtaken Retry can leave before consuming its refusal.
+function handoverError(seat: Seat): string | undefined {
+  const refusal = refusedHandover.get(seat)
+  if (refusal?.generation === seat.generation && refusal.round === tempReviewers.group(seat.groupId)?.round) return refusal.message
+}
 
 function owner(groupId: string, id: string, cli: Seat['cli'], meetingId?: string, prNumber?: number | null, chat?: boolean): Owner {
   const run = meetingId ? (chat ? 'Chat ' : 'Meeting ') + meetingId
@@ -57,7 +67,7 @@ function tabOwner(info: TempReviewerTabInfo): Owner {
 
 export function assertReviewerStopped(seat: Seat): void {
   if (launches.has(keyOf(seat))) throw new Error('The previous reviewer has not confirmed exit. Wait for it to stop, then Retry.')
-  const refusal = refusedHandover.get(seat)
+  const refusal = handoverError(seat)
   if (refusal) {
     refusedHandover.delete(seat)
     throw new Error(refusal)
@@ -102,7 +112,10 @@ export function holdLinuxReviewer(group: MeetingReviewerGroup | TempReviewerGrou
       const waiting = 'meetingId' in group ? group.seats.get(seat.id) : group.requiredSeats.get(seat.id)
       if (waiting?.lifecycle === 'starting') {
         const error = hiddenSlotError(hiddenReviewerSlotsInUse(), desktopConfig.hiddenReviewerSlots, 1)
-        if (error) refusedHandover.set(waiting, 'Linux reviewer cleanup is unconfirmed. ' + error)
+        if (error) refusedHandover.set(waiting, {
+          generation: waiting.generation, round: 'meetingId' in group ? undefined : group.round,
+          message: 'Linux reviewer cleanup is unconfirmed. ' + error,
+        })
       }
       unconfirmed.set(generation, {
         ...label, reviewer: label.reviewer + ' · ' + generation.slice(0, 8), held: true, state: 'Disconnected',
@@ -115,12 +128,30 @@ export function holdLinuxReviewer(group: MeetingReviewerGroup | TempReviewerGrou
   }
 }
 
+/** Even an error reply to reviewer-close follows the pending turn. A local rejection or a dropped link does not. */
+export async function closeLinuxReviewer(client: WslClient, sent: boolean, release: ((confirmed: boolean) => void) | undefined,
+  warn: () => void): Promise<void> {
+  let confirmed = !sent
+  try {
+    if (sent) await client.call({ op: 'reviewer-close' })
+    confirmed = true
+  } catch (error) {
+    confirmed = error instanceof WslReviewerCleanupError
+    warn()
+  } finally {
+    client.close()
+    release?.(confirmed)
+  }
+}
+
 function seatSlot(label: Owner, seat: Seat, held: boolean, retained: boolean, quiet: boolean): ReviewerSlot {
   const state = seat.lifecycle
   const failed = state === 'failed' || state === 'left' || state === 'timed-out' || state === 'incomplete'
   if (!held && retained) return { ...label, held, state: 'Retained for inspection',
     reason: (failed ? 'Failed or left. ' : state === 'running' ? 'Review verification pending. ' : '') + 'Session ended. Peek remains available.' }
-  if (held && state === 'stopped') return { ...label, held, state: 'Stopping', reason: 'Waiting for confirmed session exit.' }
+  if (state === 'stopped') return held
+    ? { ...label, held, state: 'Stopping', reason: 'Waiting for confirmed session exit.' }
+    : { ...label, held, state: 'Stopped', reason: 'Stopped without a verdict. Retry needs a free slot.' }
   if (failed) return { ...label, held, state: state === 'left' ? 'Disconnected' : 'Failed',
     reason: held ? 'Session may still be running. Retry, Dismiss or stop the run.' : 'No live session. Retry needs a free slot.' }
   if (!held || state === 'approved' || state === 'findings') return { ...label, held, state: 'Completed',
@@ -150,7 +181,7 @@ function reviewerSlots(now: number, details = false) {
   const contacts = new Map(details ? guestMailbox.views().map(guest => [guest.id, guest]) : [])
   function add(seat: Seat, label: Owner) {
     const key = keyOf(seat)
-    const held = slots.has(key) || (seat.lifecycle === 'starting' && !refusedHandover.has(seat))
+    const held = slots.has(key) || (seat.lifecycle === 'starting' && !handoverError(seat))
     const contact = 'guestSeatId' in seat && seat.guestSeatId ? contacts.get(seat.guestSeatId) : undefined
     if (unconfirmed.has(seat.generation) && !held) return
     slots.set(key, seatSlot(label, seat, held, retained.has(key), !!contact && guestStalled(contact, now, guestsReadyAt)))

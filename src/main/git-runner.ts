@@ -17,6 +17,8 @@ import { findWindowsExecutable, windowsSystemDirectory, windowsSystemExecutable 
 
 export type { GitRunResult } from './git-process.js'
 
+export class GitCheckoutUnavailableError extends Error {}
+
 export class GitUnavailableError extends Error {
   constructor(message: string) {
     super(message)
@@ -31,15 +33,15 @@ export interface GitExecutable {
   supported: boolean
 }
 
-const VERSION_PROBE_TIMEOUT_MS = 8_000
+export const VERSION_PROBE_TIMEOUT_MS = 8_000
 
-async function probeGitVersion(path: string, env: NodeJS.ProcessEnv): Promise<GitVersion | null> {
+export async function probeGitVersion(path: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<GitVersion | null> {
   // The working directory is System32 (or the root folder), never a workspace, so a planted `git.exe` cannot win a lookup.
   const cwd = process.platform === 'win32' ? windowsSystemDirectory(env) : POSIX_PROBE_DIRECTORY
   const result = await runProbe(path, ['--version'], {
-    cwd, env: buildGitEnvironment(env), timeout: VERSION_PROBE_TIMEOUT_MS, windowsHide: true,
-  }).catch(() => null)
-  return result ? parseGitVersion(result.stdout) : null
+    cwd, env: buildGitEnvironment(env), timeout: VERSION_PROBE_TIMEOUT_MS, windowsHide: true, ...(signal ? { signal } : {}),
+  })
+  return parseGitVersion(result.stdout)
 }
 
 export interface ResolveGitOptions {
@@ -66,7 +68,7 @@ function macDeveloperToolsInstalled(): Promise<boolean> {
 export async function resolveGitExecutable(options: ResolveGitOptions = {}): Promise<GitExecutable | null> {
   const env = options.env ?? process.env
   const platform = options.platform ?? process.platform
-  const probe = options.probeVersion ?? probeGitVersion
+  const probe = options.probeVersion ?? ((path, environment) => probeGitVersion(path, environment).catch(() => null))
   if (platform !== 'win32') return resolvePosixGit(env, platform, options, probe)
   const find = options.findExecutable ?? ((command, environment) => findWindowsExecutable(command, environment))
   const candidates: string[] = []
@@ -122,6 +124,8 @@ export interface GitRunOptions {
   kind?: GitCommandKind
   stdin?: string | Buffer | undefined
   timeoutMs?: number | undefined
+  /** Rule checkouts apply their own read deadline and diagnostics to Git 2.54's extra config query. */
+  hookConfigRead?: (request: GitRunOptions) => Promise<GitRunResult>
   /** Also limits a stream-only read when specified. The default buffer cap does not apply to streams. */
   maxStdoutBytes?: number | undefined
   signal?: AbortSignal | undefined
@@ -152,7 +156,7 @@ function isDirectory(path: string): boolean {
  */
 function spawnFailure(error: unknown, cwd: string): unknown {
   const code = (error as NodeJS.ErrnoException | null)?.code
-  if ((code === 'ENOENT' || code === 'ENOTDIR') && !isDirectory(cwd)) return new Error(`The folder ${cwd} no longer exists`)
+  if ((code === 'ENOENT' || code === 'ENOTDIR') && !isDirectory(cwd)) return new GitCheckoutUnavailableError(`The folder ${cwd} no longer exists`)
   return code === 'ENOENT' ? new GitUnavailableError('git was not found') : error
 }
 
@@ -215,7 +219,8 @@ export class GitRunner {
   /** Git 2.54 only has per-name switches. Query keys only, using the same repository and
    * global options. Never forward the caller's stdin, output stream or capture settings. */
   private async hookSwitches254(options: GitRunOptions, index: number): Promise<string[]> {
-    const result = await this.run({
+    const read = options.hookConfigRead ?? this.run.bind(this)
+    const result = await read({
       cwd: options.cwd, environment: options.environment, signal: options.signal,
       args: [...options.args.slice(0, index), 'config', '--includes', '-z', '--name-only', '--get-regexp', '^(hook\\..*\\.event|includeif\\..+)$'],
       timeoutMs: Math.min(options.timeoutMs ?? 15_000, 15_000), maxStdoutBytes: 64 * 1024,

@@ -8,7 +8,8 @@ import test from 'node:test'
  * name per line lets Git merge them.
  */
 test('main.ts and main-*.ts list imported names one per line', async () => {
-  const folder = new URL('../../../src/main/', import.meta.url)
+  // Node 24 runs this check straight from source before typecheck. CI also runs the compiled test.
+  const folder = new URL(import.meta.url.endsWith('.ts') ? './' : '../../../src/main/', import.meta.url)
   const files = (await readdir(folder)).filter(name => /^main(-[a-z-]+)?\.ts$/.test(name))
   assert.ok(files.includes('main.ts'))
   const packed: string[] = []

@@ -944,7 +944,7 @@ test('recovery refuses to overwrite changes made after interruption', async (t) 
 test('workspace mapping normalizes IDs, skips unmapped profiles, and does not restore sessions or OS integration', async (t) => {
   const { root, target } = await fixture(t)
   const workspace = join(root, 'destination-repo'); await mkdir(workspace)
-  const data = archive(fileEntry('desktop/preferences.json', 'desktop', jsonBytes({ ...DEFAULT_DESKTOP_CONFIG, worktreeTimeoutMinutes: 25, launchAtLogin: true, globalShortcutEnabled: true, provider: { type: 'openai', model: 'test', baseUrl: 'SECRET' }, profiles: [{ name: 'Work', path: 'D:\\old\\work', permissionPreset: 'full-access', launch: { mode: 'autopilot' }, tabs: [{ title: 'old', lastSessionId: 'old' }] }] })))
+  const data = archive(fileEntry('desktop/preferences.json', 'desktop', jsonBytes({ ...DEFAULT_DESKTOP_CONFIG, worktreeTimeoutMinutes: 25, gitReadTimeoutSeconds: 40, gitFetchTimeoutSeconds: 240, launchAtLogin: true, globalShortcutEnabled: true, provider: { type: 'openai', model: 'test', baseUrl: 'SECRET' }, profiles: [{ name: 'Work', path: 'D:\\old\\work', permissionPreset: 'full-access', launch: { mode: 'autopilot' }, tabs: [{ title: 'old', lastSessionId: 'old' }] }] })))
   const id = 'aaaaaaaaaaaaaaaa'
   data.manifest.projects = [{ id, name: 'Work', sourcePath: 'D:\\old\\work' }]
   await applyMigrationImport(await planMigrationImport(data, target, { [id]: workspace }, choices), target)
@@ -955,6 +955,8 @@ test('workspace mapping normalizes IDs, skips unmapped profiles, and does not re
   assert.deepEqual(config.profiles[0]?.tabs, [])
   assert.equal(config.launchAtLogin, false)
   assert.equal(config.worktreeTimeoutMinutes, 25)
+  assert.equal(config.gitReadTimeoutSeconds, 40)
+  assert.equal(config.gitFetchTimeoutSeconds, 240)
   assert.equal(config.globalShortcutEnabled, false)
   assert.equal(config.provider.baseUrl, '')
 })
@@ -1082,11 +1084,12 @@ test('the exported desktop preferences keep each workspace\'s settings for other
   t.after(() => rm(root, { recursive: true, force: true }))
   const path = join(root, 'desktop.json')
   const otherCli = { claude: { approval: 'plan', model: 'claude-sonnet-5' }, codex: { sandbox: 'read-only' } }
-  await writeDesktopConfig(path, { ...DEFAULT_DESKTOP_CONFIG, profiles: [
+  await writeDesktopConfig(path, { ...DEFAULT_DESKTOP_CONFIG, gitReadTimeoutSeconds: 33, gitFetchTimeoutSeconds: 256, profiles: [
     { ...normalizeDesktopConfig({ profiles: [{ path: join(root, 'a'), name: 'a' }] }).profiles[0]!, otherCli },
     normalizeDesktopConfig({ profiles: [{ path: join(root, 'b'), name: 'b' }] }).profiles[0]!,
   ] })
-  const exported = jsonObject(await portableDesktop(path)) as { profiles: Array<Record<string, unknown>> }
+  const exported = jsonObject(await portableDesktop(path)) as { profiles: Array<Record<string, unknown>> } & Record<string, unknown>
+  assert.deepEqual([exported.gitReadTimeoutSeconds, exported.gitFetchTimeoutSeconds], [33, 256])
   assert.deepEqual(exported.profiles[0]!.otherCli, otherCli)
   assert.equal('otherCli' in exported.profiles[1]!, false)
 })

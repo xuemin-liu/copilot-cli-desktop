@@ -94,7 +94,7 @@ function scanFailure(result: GitRunResult, what: string): Error {
  * that was cut short, timed out or failed has not shown that the config is harmless, so it must not count as "nothing
  * to review".
  */
-async function query(runner: GitRunner, options: GitRunOptions, what: string): Promise<string | null> {
+async function query(runner: Pick<GitRunner, 'run'>, options: GitRunOptions, what: string): Promise<string | null> {
   const result = await runner.run(options)
   if (result.cancelled || result.timedOut || result.stdoutTruncated) throw scanFailure(result, what)
   if (result.exitCode === 0) return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(result.stdout)
@@ -129,7 +129,7 @@ function reviewable(found: GitReviewItem[]): GitReviewItem[] {
  * exact lines, is Git run in the repository. Until then the scan is `held`, and its hash matches nothing that was
  * trusted before.
  */
-export async function scanRepoConfig(runner: GitRunner, repoRoot: string, signal?: AbortSignal, approvals?: IncludeApprovals, scope: 'checkout' | 'shared' = 'checkout'): Promise<RepoConfigScan> {
+export async function scanRepoConfig(runner: Pick<GitRunner, 'run'>, repoRoot: string, signal?: AbortSignal, approvals?: IncludeApprovals, scope: 'checkout' | 'shared' = 'checkout'): Promise<RepoConfigScan> {
   const files = await repoConfigFiles(repoRoot)
   if (!files) throw new Error('Could not find the repository config')
   const outside = tmpdir()

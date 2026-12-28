@@ -1,6 +1,7 @@
 // Shared by the Linux workspace worker and Desktop. The wire format contains only a credential-free
 // repository identity and a revision. No filesystem path, executable or remote to run comes from WSL.
 import { enclosingRepository } from './git-discovery.js'
+import { CheckoutFailure } from './checkout-failure.js'
 import type { GitRunner } from './git-runner.js'
 import { scanRepoConfig, type GitTrustStore } from './git-trust.js'
 
@@ -62,7 +63,12 @@ export function validRevision(value: unknown, meeting = false): value is WslRevi
   return !!rev && typeof rev.repository === 'string' && reviewRepository(rev.repository, meeting) === rev.repository && fullCommit(rev.head)
 }
 
-export async function readReviewRepo(folder: string, runner: GitRunner, trust: Pick<GitTrustStore, 'isTrusted' | 'areIncludesApproved'>,
+function unavailable(error: unknown): string {
+  if (error instanceof CheckoutFailure) throw error
+  return ''
+}
+
+export async function readReviewRepo(folder: string, runner: Pick<GitRunner, 'run'>, trust: Pick<GitTrustStore, 'isTrusted' | 'areIncludesApproved'>,
   purpose?: string | { meeting: true } | { code: true }): Promise<{ revision: WslRevision; origin: string; root: string }> {
   const repository = await enclosingRepository(folder)
   if (repository.kind !== 'found' || repository.issue || repository.root !== repository.folder) {
@@ -76,10 +82,10 @@ export async function readReviewRepo(folder: string, runner: GitRunner, trust: P
     if (result.exitCode !== 0 || result.stdoutTruncated) throw new Error('Could not read the project revision and origin.')
     return result.stdout.toString('utf8').replace(/\r?\n$/, '')
   }
-  const origin = await git(['remote', 'get-url', '--all', 'origin']).catch(() => '')
+  const origin = await git(['remote', 'get-url', '--all', 'origin']).catch(unavailable)
   const name = reviewRepository(origin, typeof purpose === 'object' && 'meeting' in purpose)
   if (!name && !(typeof purpose === 'object' && 'code' in purpose)) throw new ReviewRepoError('origin')
-  const head = await git(['rev-parse', '--verify', 'HEAD^{commit}']).catch(() => '')
+  const head = await git(['rev-parse', '--verify', 'HEAD^{commit}']).catch(unavailable)
   if (!fullCommit(head)) throw new ReviewRepoError('head')
   if (typeof purpose === 'string') {
     const deliveryBranch = purpose

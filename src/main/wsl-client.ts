@@ -6,6 +6,8 @@ import { checkDistribution, wslLaunch } from './wsl-process.js'
 import { WslToolDirectoryError } from './wsl-tools.js'
 import { WslToolSelection } from './wsl-tool-settings.js'
 import { safeRepoSegments } from './git-untracked.js'
+import { CheckoutFailure, checkoutFailure, validCheckoutDiagnostic } from './checkout-failure.js'
+import { checkoutBudget } from './wsl-checkout.js'
 import { normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
 import { linuxFoldersOverlap } from './wsl-worktree-workspace.js'
 import { validLinuxRoot, WSL_RECOVERY, type WslLocation } from './wsl-location.js'
@@ -42,6 +44,9 @@ type GitRequest = Extract<WslRequest, { op: 'git' }>
 
 /** A read that timed out on its own. The channel stays open and the next poll may simply ask again. */
 export class WslReadTimeout extends Error {}
+
+/** The worker answered reviewer-close after awaiting its pending turn. Transport errors lack this proof. */
+export class WslReviewerCleanupError extends Error {}
 
 const READ_OPS: ReadonlySet<WslRequest['op']> = new Set([
   'desktop-current', 'prompt-status', 'packs', 'plugins', 'browse', 'profile-check',
@@ -426,8 +431,12 @@ export class WslClient {
     this.publications.delete(id as number)
     this.pending.delete(id as number)
     pending.confirmation?.controller.abort()
-    if (typeof error === 'string') pending.reject(new Error(error))
-    else {
+    if ('checkoutFailure' in message && checkoutBudget(pending.request)) {
+      pending.reject(validCheckoutDiagnostic(message.checkoutFailure)
+        ? new CheckoutFailure(message.checkoutFailure) : new Error('Invalid WSL checkout response.'))
+    } else if (typeof error === 'string') {
+      pending.reject(pending.request.op === 'reviewer-close' ? new WslReviewerCleanupError(error) : new Error(error))
+    } else {
       if (pending.request.op === 'git') this.rememberRepositories(result)
       if (pending.request.op === 'read' && result && typeof result === 'object' && 'bytes' in result && typeof result.bytes === 'string') {
         result.bytes = Buffer.from(result.bytes, 'base64')
@@ -550,12 +559,29 @@ export class WslClient {
     finally { if (!this.stopped && typeof id === 'number') this.child?.stdin.write(encodeFrame({ id, approvalResult })) }
   }
 
+  /** A late answer consumes exactly one ID. Keep any uncertain write and the shared channel intact. */
+  private expireCheckout(id: number, error: CheckoutFailure): void {
+    const pending = this.pending.get(id)
+    if (!pending) return
+    clearTimeout(pending.timer)
+    this.pending.delete(id)
+    this.expired.add(id)
+    pending.reject(error)
+  }
+
   private requestTimer(id: number, request: WslRequest): NodeJS.Timeout {
+    const budget = checkoutBudget(request)
+    const started = performance.now()
     const writing = request.op === 'worktree-cleanup' || request.op === 'pull-publish' || (request.op === 'git' && wslGitWrites.has(request.channel))
     const message = request.op === 'browse' ? `Timed out reading folders in ${this.target.name}. Try again.` : 'WSL did not answer in time. Try again.'
     return setTimeout(() => {
       const pending = this.pending.get(id)
       if (!pending) return
+      if (budget) {
+        this.expireCheckout(id, checkoutFailure(budget.operation, 'timeout', budget.hostMs, performance.now() - started))
+        this.child?.stdin.write(encodeFrame({ id, cancelCheckout: true }))
+        return
+      }
       // A read changed nothing, so it can fail alone while the rest of the channel carries on.
       if (isRead(request) && this.expired.size < MAX_EXPIRED) {
         this.pending.delete(id)
@@ -570,7 +596,7 @@ export class WslClient {
       }
       this.close(new Error(request.op === 'browse' ? message : 'WSL timed out. Check the Linux workspace and reopen the tab.'))
       // A checkout gets the time the person allows worktrees, and a minute more so Linux Git reports its own timeout first.
-    }, request.op === 'checkpoints' ? 660_000 : request.op === 'cli-version' ? 25_000
+    }, budget ? budget.hostMs : request.op === 'checkpoints' ? 660_000 : request.op === 'cli-version' ? 25_000
       : request.op === 'prompt-status' || request.op === 'desktop-current' ? 3000 : request.op === 'worktree' ? (normalizeWorktreeTimeoutMinutes(request.timeoutMinutes) + 1) * 60_000
       : request.op === 'tier-run' || request.op === 'tier-prepare' || request.op === 'reviewer-turn' || request.op === 'reviewer-open' ? 660_000
       : request.op === 'usage' || request.op === 'session-name' ? 3000 : request.op === 'quota' ? 25_000
@@ -600,7 +626,12 @@ export class WslClient {
 
   private readonly publications = new Map<number, () => Promise<boolean>>()
 
-  async call<T extends WslRequest>(request: T, beforeSend?: () => void, authorizePublish?: () => Promise<boolean>): Promise<WslResponse<T>> {
+  async call<T extends WslRequest>(request: T, beforeSend?: () => void, authorizePublish?: () => Promise<boolean>, checkoutSignal?: AbortSignal): Promise<WslResponse<T>> {
+    const budget = checkoutBudget(request)
+    const check = () => {
+      if (budget && checkoutSignal?.aborted) throw checkoutFailure(budget.operation, 'cancelled', budget.hostMs)
+    }
+    check()
     if (this.stopped) throw this.stopped
     if ((this.profileId === 'migration') !== (request.op === 'profile-check')) throw new Error('Invalid WSL profile check.')
     const passive = passiveFileRead(request)
@@ -611,6 +642,7 @@ export class WslClient {
     const subscription = request.op === 'git' && request.args[0] === this.profileId
       && (request.channel === 'discard' || (request.channel === 'branch' && request.args[2] === 'switch'))
       ? this.subscriptions.get(request.sender) : undefined
+    let cancel: (() => void) | undefined
     try {
       await (this.connecting ??= this.start())
       if (request.op === 'cli-version' && !this.liveSessions.size) throw this.disconnected()
@@ -623,15 +655,32 @@ export class WslClient {
       const id = ++this.nextId
       const frame = encodeFrame({ id, request })
       beforeSend?.()
+      check()
       return await new Promise<WslResponse<T>>((resolve, reject) => {
         const timer = this.requestTimer(id, request)
         const state = subscription ? { confirmation: { subscription, controller: new AbortController(), prompted: false } } : {}
         if (request.op === 'pull-publish' && authorizePublish) this.publications.set(id, authorizePublish)
         const cleanup = request.op === 'worktree-cleanup' && beforeSend ? { checkRemoval: beforeSend } : {}
         this.pending.set(id, { timer, request, ...state, ...cleanup, resolve: result => resolve(result as WslResponse<T>), reject })
+        if (checkoutSignal && budget) {
+          const started = performance.now()
+          cancel = () => {
+            const pending = this.pending.get(id)
+            if (!pending) return
+            // Allow Git's six-second process cleanup grace plus time to return the command.
+            // A stalled worker must not hold a cancelled launch for the full worktree allowance.
+            clearTimeout(pending.timer)
+            pending.timer = setTimeout(() => this.expireCheckout(id,
+              checkoutFailure(budget.operation, 'cancelled', budget.hostMs, performance.now() - started)),
+              Math.max(0, Math.min(8_000, budget.hostMs - (performance.now() - started))))
+            this.child?.stdin.write(encodeFrame({ id, cancelCheckout: true }))
+          }
+          checkoutSignal.addEventListener('abort', cancel, { once: true })
+        }
         this.child!.stdin.write(frame)
       })
     } finally {
+      if (cancel) checkoutSignal?.removeEventListener('abort', cancel)
       if (!passive) this.armIdle()
     }
   }

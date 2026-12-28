@@ -104,6 +104,7 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
   await writeFile(shallow, base + '\n', { flag: 'wx' })
   try { await review(code) } finally { await unlink(shallow) }
   let head = '', occupied = false, authenticated = true
+  let staleBranchOnce = false
   const notes: unknown[] = []
   const user = { id: 7, login: 'fixture' }
   const project = { id: 1, full_name: 'org/repo' }
@@ -116,6 +117,12 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
     if (path === '/api/v1/version') return json({ version: '1.22.0' })
     if (path === '/swagger.v1.json') return json({ info: { title: 'Gitea API' } })
     if (path === '/api/v1/user') return json(authenticated ? user : {})
+    if (path.endsWith('/branches/main')) {
+      const id = staleBranchOnce ? code.head : base
+      staleBranchOnce = false
+      return json({ name: target.base, commit: { id } })
+    }
+    if (path.endsWith('/branches/feat%2Ftask')) return json({ name: target.head, commit: { id: head } })
     if (path.endsWith('/reviews')) return json([{ id: 50, user, comments_count: 1 }])
     if (path.endsWith('/reviews/50/comments')) {
       return json([{ id: 51, user, body: 'Keep this unchanged', path: 'fix.txt', line: 1, side: 'RIGHT', new_position: 1 }])
@@ -130,7 +137,7 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
       return json(notes)
     }
     return json({ number: 12, state: 'open', title: 'Timeout', body: 'Client only', user, head: { sha: head, ref: target.head, repo: project },
-      base: { sha: base, ref: target.base, repo: project } })
+      base: { sha: code.head, ref: target.base, repo: project } })
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
@@ -166,12 +173,16 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
   assert.throws(() => meetingHeadChange(code, { ...movedPin, identity: 'other' }, false), /changed/)
   await review(code, base)
   await assert.rejects(run(check))
+  occupied = true
   git('update-ref', 'refs/remotes/origin/main', base)
   git('update-ref', 'refs/remotes/origin/feat/task', head)
   const pull = { url: url + '/pulls/12', head, base, identity: planned.identity, target }
   const inspect = { op: 'pull-check', pull, inspect: true } as const
+  staleBranchOnce = true
   const checked = await run(inspect) as PullCheck
   assert.ok(validLinuxPull(pull, checked))
+  assert.equal(checked.snapshot.base, base)
+  assert.equal(checked.snapshot.reportedBase, code.head)
   assert.deepEqual(checked.snapshot.reviewContext, { title: 'Timeout', description: 'Client only' })
   const inline = checked.snapshot.items.find(item => item.kind === 'inline')
   assert.equal(inline?.body, 'Keep this unchanged')
@@ -196,7 +207,7 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
   assert.equal(exactLinuxPost(checked.snapshot, 100, body), false)
   base = await commit('moved.txt', 'base moved')
   await assert.rejects(run(inspect))
-  await assert.rejects(run(publish), /identity/)
+  await assert.rejects(run(publish), error => error instanceof Error && error.message.includes(pull.base) && error.message.includes(base))
   const handoff = { op: 'pull-check', pull, handoff: true } as const
   const live = await run(handoff) as PullCheck
   assert.ok(validLinuxPull({ ...pull, base }, live, checked.snapshot))

@@ -98,7 +98,7 @@ import { guestRoot } from './main-wsl-meetings.js'
 import {
   clearTempSeatTimer,
   explicitHttpOriginFromGitOrigin,
-  requireDeliveryEvidence,
+  requireCurrentReview,
   startTempSeatRoundTimer,
   type TempSeatLaunchControl,
   writeTempReviewerBrief,
@@ -153,7 +153,6 @@ import {
   guestEndpointWrite,
   guestMailbox,
   guestMcp,
-  loadForgeEvidenceForGroup,
   mainWindow,
   meetingControl,
   meetingGitRunner,
@@ -281,11 +280,9 @@ export async function launchTempReviewerSeatNow(
       seat.checkedOut = head
       seat.checkedOutBase = base
     }
-    if (group.deliveryTarget) {
-      requireDeliveryEvidence(group, await loadForgeEvidenceForGroup(group), head, base)
-      if (isSeatCancelled()) throw new Error('Temporary review stopped')
-    }
     const { tools, seatStateDir, seatReceiptPath, briefPath, timeoutMs } = await writeTempReviewerBrief(group, seat, area, expectedRound)
+    await requireCurrentReview(group)
+    if (isSeatCancelled()) throw new Error('Temporary review stopped')
     const allowHttpOrigin = explicitHttpOriginFromGitOrigin(seat.origin)
     const prompt = reviewerPromptLine(group.prUrl ?? `${group.repository} ${group.prLabel}`, briefPath)
     const tempMeta = {
