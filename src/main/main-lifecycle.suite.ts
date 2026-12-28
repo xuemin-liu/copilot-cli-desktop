@@ -16288,9 +16288,11 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
     if (path === 'users/assigner') return { id: 7, login: 'assigner' }
     if (path === 'repos/owner/repo') return { default_branch: 'main' }
     if (path.endsWith('/commits/main')) return { sha: head }
+    if (path === 'repos/owner/repo/branches/task') return { name: 'task', commit: { sha: head } }
+    if (path === 'repos/owner/repo/branches/main') return { name: 'main', commit: { sha: head } }
     if (path === 'repos/owner/repo/pulls/42') {
       pullReads++
-      const repo = { full_name:'owner/repo' }
+      const repo = { id: 9, full_name: 'owner/repo' }
       return { number:42, url:'https://api.github.com/repos/owner/repo/pulls/42', user:{id:8},
         head:{sha:head,ref:'task',repo}, base:{sha:head,ref:'main',repo},
         state:pullClosed ? 'closed' : 'open', closed_at:pullClosed ? closedAt : null,
@@ -16336,6 +16338,9 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
     if (cli === 'antigravity') h.mockOtherCliHelp('Options: --model --prompt-interactive --no-server --conversation')
     h.mockMeetingArgs(['--mcp-config','fixture'])
     h.setGithubApi(api)
+    plain(repo, 'update-ref', 'refs/heads/task', head)
+    plain(repo, 'update-ref', 'refs/heads/main', head)
+    await localReviewBranches(h, repo)
     rules = await h.reviewRules()
   }
   await rules.configure(project.id,'owner/repo','assigned-issue',['assigner'],undefined,{cli,model:'model',reasoningEffort:cli === 'antigravity' ? '' : 'high'})
