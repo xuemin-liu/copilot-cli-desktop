@@ -1,0 +1,504 @@
+import assert from 'node:assert/strict'
+import {
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
+import { join } from 'node:path'
+import { shardedTest as test } from './fixtures/sharded-test.js'
+import {
+  createWorkspaceProfile,
+  DEFAULT_DESKTOP_CONFIG,
+  readDesktopConfig,
+} from './desktop-config.js'
+import { EMPTY_COPILOT_CAPABILITIES } from './copilot-command.js'
+import { fixture } from './main-lifecycle.harness.suite.js'
+import { configure } from './main-lifecycle.helpers.suite.js'
+
+test('reviewer capacity settings validate queued changes, preserve inactive rows and apply to new meetings', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  const rows = Array.from({ length: 9 }, (_, i) => ({ id: String(i), cli: 'claude' as const }))
+  profile.reviewerOverride = false
+  profile.inactiveReviewerEntries = rows
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  const update = (values: object) => h.requestSettings('desktop-settings:update-preferences', values)
+  const workspace = (override: boolean, entries?: typeof rows) => h.requestSettings('desktop-settings:update-workspace-profile',
+    profile.id, 'Test workspace', profile.permissionPreset, profile.defaultResumeMode, profile.launch, undefined, entries, override)
+  for (const [key, max] of [['hiddenReviewerSlots', 50], ['reviewerListLimit', 16], ['meetingParticipantLimit', 16]] as const) {
+    for (const value of [0, -1, 1.5, '12', null, max + 1]) await assert.rejects(update({ [key]: value }), /whole number/)
+  }
+  await assert.rejects(update({ hiddenReviewerSlotsInUse: 0 }), /Invalid desktop preferences/)
+  await workspace(false, rows)
+  await assert.rejects(workspace(true), /Test workspace.*9 reviewers/)
+  await update({ reviewerListLimit: 9, reviewerEntries: rows, meetingParticipantLimit: 1 })
+  await workspace(true)
+  await assert.rejects(update({ reviewerListLimit: 8, reviewerEntries: rows.slice(0, 1) }), /Test workspace.*9 reviewers/)
+  await assert.rejects(update({ hiddenReviewerSlots: 8 }), /Desktop list needs 9/)
+  await workspace(false, rows)
+  const [lower, incompatible] = await Promise.allSettled([
+    update({ reviewerListLimit: 2, reviewerEntries: rows.slice(0, 2), hiddenReviewerSlots: 2 }),
+    workspace(true, rows),
+  ])
+  assert.equal(lower.status, 'fulfilled')
+  assert.equal(incompatible.status, 'rejected')
+  await h.flushConfig()
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.equal(saved.hiddenReviewerSlots, 2)
+  assert.equal(saved.reviewerListLimit, 2)
+  assert.equal(saved.meetingParticipantLimit, 1)
+  assert.deepEqual(saved.profiles[0]?.inactiveReviewerEntries, rows)
+  assert.deepEqual(saved.reviewerEntries, rows.slice(0, 2))
+  const tab = (await h.createMain()).activeTabId!
+  const id = h.startInvitationHost(tab, 0)
+  const helpers = h.concurrentReviewerHelpersForTest()
+  assert.match(await helpers.startMeeting(id, tab), /0\/1 meeting places.*2 more requested/)
+  assert.equal(helpers.slotsInUse(), 0)
+  await h.request('desktop:meeting-action', id, 'stop')
+}))
+
+test('meeting seat timeouts validate partial updates and persist only the saved limits', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  const update = (values: object) => h.requestSettings('desktop-settings:update-preferences', values)
+  for (const value of [0, 61, 1.5, '5', null]) {
+    await assert.rejects(update({ meetingSeatJoinMinutes: value }), /Invalid desktop preferences/)
+    await assert.rejects(update({ meetingSeatJoinMinutes: 8, meetingSeatDeliveryMinutes: value }), /Invalid desktop preferences/)
+  }
+  await assert.rejects(update({ meetingSeatJoinOverrideMs: 1000 }), /Invalid desktop preferences/)
+  await assert.rejects(update({ meetingSeatDeliveryOverrideMs: 1000 }), /Invalid desktop preferences/)
+  const first = await update({ meetingSeatDeliveryMinutes: 60 }) as typeof DEFAULT_DESKTOP_CONFIG
+  assert.equal(first.meetingSeatJoinMinutes, 4)
+  await update({ meetingSeatJoinMinutes: 1 })
+  await h.flushConfig()
+  const config = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8'))
+  assert.equal(config.meetingSeatJoinMinutes, 1)
+  assert.equal(config.meetingSeatDeliveryMinutes, 60)
+  assert.equal(config.meetingRoundTimeoutMinutes, 10)
+  assert.equal(config.prReviewerTimeoutMinutes, 45)
+  assert.equal('meetingSeatJoinOverrideMs' in config, false)
+  assert.equal('meetingSeatDeliveryOverrideMs' in config, false)
+}))
+
+test('PR reviewer timeout validates and persists while the override is read-only', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  const update = (values: object) => h.requestSettings('desktop-settings:update-preferences', values)
+  for (const value of [0, 121, 1.5, '25', null]) {
+    await assert.rejects(update({ prReviewerTimeoutMinutes: value }), /Invalid desktop preferences/)
+  }
+  await assert.rejects(update({ prReviewerTimeoutOverrideMs: 500 }), /Invalid desktop preferences/)
+  const saved = await update({ prReviewerTimeoutMinutes: 25 }) as { prReviewerTimeoutMinutes: number }
+  assert.equal(saved.prReviewerTimeoutMinutes, 25)
+  await h.flushConfig()
+  const config = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8'))
+  assert.equal(config.prReviewerTimeoutMinutes, 25)
+  assert.equal('prReviewerTimeoutOverrideMs' in config, false)
+}))
+
+test('the re-review setting validates, persists and is restored when saving fails', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  const update = (values: object) => h.requestSettings('desktop-settings:update-preferences', values) as Promise<{ rereviewOnTargetAdvance: boolean }>
+  const saved = async () => JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')).rereviewOnTargetAdvance
+  for (const value of ['true', 1, null]) await assert.rejects(update({ rereviewOnTargetAdvance: value }), /Invalid desktop preferences/)
+  assert.equal((await update({ notifications: false })).rereviewOnTargetAdvance, false)
+  assert.equal((await update({ rereviewOnTargetAdvance: true })).rereviewOnTargetAdvance, true)
+  await h.flushConfig()
+  assert.equal(await saved(), true)
+  const failed = Promise.reject(new Error('disk full'))
+  failed.catch(() => {})
+  h.holdConfigWrite(failed)
+  await assert.rejects(update({ rereviewOnTargetAdvance: false }), /disk full/)
+  assert.equal((await update({ notifications: true })).rereviewOnTargetAdvance, true, 'a failed save restores the setting')
+  await update({ rereviewOnTargetAdvance: false })
+  await h.flushConfig()
+  assert.equal(await saved(), false)
+}))
+
+test('automation schedule preferences reject malformed patches and save and reset independently', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  await h.createMain()
+  const save = (patch: Record<string, unknown>) =>
+    h.requestSettings('desktop-settings:update-preferences', { trayEnabled: false, ...patch }) as Promise<typeof DEFAULT_DESKTOP_CONFIG>
+  const schedule = { automationRuleLimit: 25, automationDiscoverySeconds: 65, automationRetrySeconds: 30 }
+  for (const [field, value] of Object.entries({ automationRuleLimit: 101, automationDiscoverySeconds: 59, automationRetrySeconds: 29 })) {
+    for (const invalid of [value, null, '65', 80.5, 3601]) {
+      await assert.rejects(save({ ...schedule, [field]: invalid }), /Invalid desktop preferences/)
+    }
+  }
+  const initial = await save({ gitReadTimeoutSeconds: 57 })
+  assert.deepEqual([initial.automationRuleLimit, initial.automationDiscoverySeconds, initial.automationRetrySeconds], [20, 120, 120])
+  await save(schedule)
+  await save({ automationDiscoverySeconds: 300 })
+  await h.flushConfig()
+  const settings = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8'))
+  assert.deepEqual([settings.automationRuleLimit, settings.automationDiscoverySeconds, settings.automationRetrySeconds], [25, 300, 30])
+  const reset = await save({ automationRuleLimit: 20, automationDiscoverySeconds: 120, automationRetrySeconds: 120 })
+  assert.equal(reset.gitReadTimeoutSeconds, 57)
+  assert.deepEqual([reset.automationRuleLimit, reset.automationDiscoverySeconds, reset.automationRetrySeconds], [20, 120, 120])
+}))
+
+test('worktree timeout settings validate and persist, and new sessions and restarts use the latest value', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.defaultResumeMode = 'new'
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id },
+    { ...EMPTY_COPILOT_CAPABILITIES, sessionIdentity: true, toolAllowlist: true })
+  const first = await harness.createMain()
+  assert.equal(harness.spawns[0]!.worktreeTimeoutMinutes, 10)
+  const save = (values: Record<string, unknown>) =>
+    harness.requestSettings('desktop-settings:update-preferences', values) as Promise<typeof DEFAULT_DESKTOP_CONFIG>
+  for (const value of [0, -1, 1.5, '30', null, 1801]) {
+    await assert.rejects(save({ gitFetchTimeoutSeconds: value }), /Invalid desktop preferences/)
+    await assert.rejects(save({ gitReadTimeoutSeconds: value }), /Invalid desktop preferences/)
+  }
+  await assert.rejects(save({ gitReadTimeoutSeconds: 301, gitFetchTimeoutSeconds: 800 }), /Invalid desktop preferences/)
+  const changed = await save({ gitReadTimeoutSeconds: 55 })
+  assert.deepEqual([changed.gitReadTimeoutSeconds, changed.gitFetchTimeoutSeconds], [55, 180])
+  await save({ gitFetchTimeoutSeconds: 360 })
+  await harness.flushConfig()
+  const settings = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8'))
+  assert.deepEqual([settings.gitReadTimeoutSeconds, settings.gitFetchTimeoutSeconds], [55, 360])
+  const reset = await save({ gitReadTimeoutSeconds: 30, gitFetchTimeoutSeconds: 180 })
+  assert.deepEqual([reset.gitReadTimeoutSeconds, reset.gitFetchTimeoutSeconds, reset.worktreeTimeoutMinutes], [30, 180, 10])
+  for (const value of [0, -1, 1.5, 1441, '25', null]) {
+    await assert.rejects(async () => harness.requestSettings('desktop-settings:update-preferences', { worktreeTimeoutMinutes: value }), /Invalid desktop preferences/)
+  }
+  const saved = await harness.requestSettings('desktop-settings:update-preferences', { worktreeTimeoutMinutes: 25 }) as { worktreeTimeoutMinutes: number }
+  assert.equal(saved.worktreeTimeoutMinutes, 25)
+  await harness.flushConfig()
+  assert.equal(JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')).worktreeTimeoutMinutes, 25)
+  await harness.request('desktop:create-tab', 'new', profile.id)
+  assert.equal(harness.spawns.at(-1)!.worktreeTimeoutMinutes, 25)
+  assert.equal(harness.spawns[0]!.worktreeTimeoutMinutes, 10, 'an in-flight launch keeps its captured timeout')
+  await harness.request('desktop:restart-tab', first.activeTabId)
+  assert.equal(harness.spawns.at(-1)!.worktreeTimeoutMinutes, 25)
+}))
+
+test('the Settings page turns opening files outside the workspace on and off, saved, and accepts only true or false', async () => fixture(async (harness, directory) => {
+  const profile = createWorkspaceProfile(directory, 'default')
+  // The tray off, as the other preference tests: the harness has no tray to create when a save refreshes it.
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  const get = async (): Promise<boolean> => (await harness.requestSettings('desktop-settings:get') as { openFilesOutsideWorkspace: boolean }).openFilesOutsideWorkspace
+  assert.equal(await get(), false, 'off by default')
+  for (const value of ['true', 1, null]) {
+    await assert.rejects(async () => harness.requestSettings('desktop-settings:update-preferences', { openFilesOutsideWorkspace: value }), /Invalid desktop preferences/)
+  }
+  assert.equal(await get(), false)
+  await harness.requestSettings('desktop-settings:update-preferences', { openFilesOutsideWorkspace: true })
+  assert.equal(await get(), true)
+  await harness.flushConfig()
+  assert.equal(JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')).openFilesOutsideWorkspace, true)
+  await harness.requestSettings('desktop-settings:update-preferences', { openFilesOutsideWorkspace: false })
+  await harness.flushConfig()
+  assert.equal(JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')).openFilesOutsideWorkspace, false)
+}))
+
+test('workspace IPC checks changed efforts during catalog refresh even without reviewers', async () => fixture(async (harness, directory) => {
+  const profile = createWorkspaceProfile(directory, 'default')
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, reviewerEntries: [], profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  harness.createTestWindow()
+  const refresh = harness.refreshCodexCatalog()
+  const save = (reasoningEffort: string) => harness.requestSettings('desktop-settings:update-workspace-profile',
+    profile.id, profile.name, profile.permissionPreset, profile.defaultResumeMode, profile.launch,
+    { codex: { model: 'small', reasoningEffort } })
+  await assert.rejects(save('high'), /small does not support high reasoning effort/)
+  await refresh
+  assert.equal(profile.otherCli?.codex?.reasoningEffort, undefined)
+  await save('low')
+  assert.equal(profile.otherCli?.codex?.reasoningEffort, 'low')
+}))
+
+test('a provider or workspace save that cannot be written is undone, and the next save does not write it', async () => fixture(async (harness, directory) => {
+  const profile = createWorkspaceProfile(directory, 'default')
+  // No reviewers, so a workspace save needs no CLI's model list.
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, reviewerEntries: [], profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  harness.createTestWindow()
+  type Snapshot = { provider: { type: string; baseUrl: string; model: string; offline: boolean }; profiles: { id: string; name: string; otherCli?: unknown }[] }
+  const get = async (): Promise<Snapshot> => await harness.requestSettings('desktop-settings:get') as Snapshot
+  const original = await get()
+  const originalName = original.profiles.find(p => p.id === profile.id)!.name
+  const unsavedProvider = { type: 'openai', baseUrl: 'https://unsaved.example.test/v1', model: 'unsaved-model', offline: false }
+  const saveWorkspace = (name: string) => harness.requestSettings('desktop-settings:update-workspace-profile',
+    profile.id, name, profile.permissionPreset, profile.defaultResumeMode, profile.launch, undefined)
+
+  // A save that works first, so desktop.json exists.
+  await harness.requestSettings('desktop-settings:update-preferences', { openFilesOutsideWorkspace: false })
+  await harness.flushConfig()
+  const config = join(directory, 'desktop.json')
+  const saved = await readFile(config, 'utf8')
+  await rm(config); await mkdir(config)
+  await assert.rejects(async () => harness.requestSettings('desktop-settings:update-provider', unsavedProvider))
+  const beforeWorkspaceFailure = harness.windowFor().messages.length
+  await assert.rejects(async () => saveWorkspace('Unsaved name'))
+  // An open window is told the restored profile, so one shown the unsaved name while the write was pending does not keep it.
+  const restoredStates = harness.windowFor().messages.slice(beforeWorkspaceFailure).filter(message => message.channel === 'desktop:state-changed')
+  assert.ok(restoredStates.length > 0, 'a failed workspace save broadcasts the restored state')
+  assert.equal((restoredStates.at(-1)!.payload as Snapshot).profiles.find(p => p.id === profile.id)!.name, originalName)
+  const afterFailure = await get()
+  assert.deepEqual(afterFailure.provider, original.provider, 'the provider that was not saved is not in effect')
+  const failedProfile = afterFailure.profiles.find(p => p.id === profile.id)!
+  assert.equal(failedProfile.name, originalName, 'the workspace name that was not saved is not in effect')
+  assert.equal('otherCli' in failedProfile, 'otherCli' in original.profiles.find(p => p.id === profile.id)!, 'an absent field stays absent')
+
+  // Another save once the file can be written again carries neither failed change.
+  await rm(config, { recursive: true }); await writeFile(config, saved)
+  await harness.requestSettings('desktop-settings:update-preferences', { openFilesOutsideWorkspace: true })
+  await harness.flushConfig()
+  const written = JSON.parse(await readFile(config, 'utf8')) as Snapshot
+  assert.notEqual(written.provider.baseUrl, unsavedProvider.baseUrl)
+  assert.equal(written.profiles.find(p => p.id === profile.id)!.name, originalName)
+
+  // And a save that is written takes effect as before.
+  await harness.requestSettings('desktop-settings:update-provider', unsavedProvider)
+  await saveWorkspace('Saved name')
+  await harness.flushConfig()
+  const later = JSON.parse(await readFile(config, 'utf8')) as Snapshot
+  assert.equal(later.provider.baseUrl, unsavedProvider.baseUrl)
+  assert.equal(later.profiles.find(p => p.id === profile.id)!.name, 'Saved name')
+}))
+
+test('the Settings page turns turn checkpoints off and on, saved, and turning them off deletes the snapshots', async () => fixture(async (harness, directory) => {
+  const profile = createWorkspaceProfile(directory, 'default')
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  const get = async (): Promise<boolean> => (await harness.requestSettings('desktop-settings:get') as { turnCheckpoints: boolean }).turnCheckpoints
+  assert.equal(await get(), true, 'on by default')
+  for (const value of ['false', 0, null]) {
+    await assert.rejects(async () => harness.requestSettings('desktop-settings:update-preferences', { turnCheckpoints: value }), /Invalid desktop preferences/)
+  }
+  // A store as the app names one, and a neighbour that is not a store.
+  const store = join(directory, 'checkpoints', 'a'.repeat(24))
+  const other = join(directory, 'checkpoints', 'not-a-store')
+  await mkdir(store, { recursive: true })
+  await mkdir(other, { recursive: true })
+  await writeFile(join(store, 'meta.json'), '{}')
+  await harness.requestSettings('desktop-settings:update-preferences', { turnCheckpoints: true })
+  assert.equal((await stat(store)).isDirectory(), true, 'saving the same value deletes nothing')
+  await harness.requestSettings('desktop-settings:update-preferences', { turnCheckpoints: false })
+  assert.equal(await get(), false)
+  await harness.flushConfig()
+  assert.equal(JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')).turnCheckpoints, false)
+  for (let attempt = 0; attempt < 200 && await stat(store).then(() => true, () => false); attempt++) await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(await stat(store).then(() => true, () => false), false, 'the snapshots are deleted')
+  assert.equal((await stat(other)).isDirectory(), true, 'and nothing else')
+  await harness.requestSettings('desktop-settings:update-preferences', { turnCheckpoints: true })
+  await harness.flushConfig()
+  assert.equal(JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')).turnCheckpoints, true)
+}))
+
+test('outside files: a link back into the workspace uses its tab, turning the setting off stops watching outside folders, and a link to a share is refused', async () => fixture(async (harness, directory) => {
+  const workspace = join(directory, 'workspace'), outside = join(directory, 'outside')
+  await mkdir(join(workspace, 'src'), { recursive: true }); await mkdir(outside)
+  await writeFile(join(workspace, 'src', 'inside.txt'), 'inside\n'); await writeFile(join(outside, 'secret.txt'), 'outside\n')
+  // From outside, a link back into the workspace's src folder.
+  await symlink(join(workspace, 'src'), join(outside, 'back'), process.platform === 'win32' ? 'junction' : 'dir')
+  // The workspace is known by a path that is not its real one, as a temp folder is on macOS (/var is /private/var) and
+  // on Windows runners (a short 8.3 name): resolving the link above gives the real path, which must still match it.
+  const alias = join(directory, 'workspace-alias')
+  await symlink(workspace, alias, process.platform === 'win32' ? 'junction' : 'dir')
+  const profile = createWorkspaceProfile(alias, 'default')
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  harness.createTestWindow()
+  const open = (path: string) => harness.request('desktop:open-file', { profileId: profile.id, folder: alias }, path, null) as Promise<{ ok: boolean; reason?: string; revealed?: boolean }>
+  const fileTabs = async () => (await harness.request('desktop:tools-state', 800) as { projects: { profileId: string; tabs: { id: string; kind: string; file?: { root: string; path: string } }[] }[] }).projects.find(p => p.profileId === profile.id)!.tabs.filter(tab => tab.kind === 'file')
+  await harness.requestSettings('desktop-settings:update-preferences', { openFilesOutsideWorkspace: true })
+
+  // A link from outside that leads back into the workspace opens the workspace file in the tab it already has.
+  assert.deepEqual(await open('src/inside.txt'), { ok: true })
+  assert.deepEqual(await open(join(outside, 'back', 'inside.txt')), { ok: true })
+  const inside = await fileTabs()
+  assert.equal(inside.length, 1, 'one tab for the workspace file, however it was reached')
+  assert.equal(inside[0]!.file!.path, 'src/inside.txt')
+
+  // An outside file, watched while it is shown; turning the setting off stops that watch, the workspace one stays.
+  assert.deepEqual(await open(join(outside, 'secret.txt')), { ok: true })
+  const outsideTab = (await fileTabs()).find(tab => tab.file!.path === 'secret.txt')!
+  const viewed = await harness.request<{ revision: string; copyable: boolean }>('desktop:file-read', profile.id, outsideTab.id, null)
+  assert.equal(viewed.copyable, false)
+  await assert.rejects(harness.request('desktop:file-command', profile.id, outsideTab.id, 'copy-file', viewed.revision), /local workspace/)
+  await harness.request('desktop:file-watch', profile.id, outsideTab.id, true)
+  await harness.request('desktop:file-watch', profile.id, inside[0]!.id, true)
+  assert.ok(harness.watchedFile(outsideTab.id)?.endsWith('secret.txt'))
+  assert.ok(harness.watchedFile(inside[0]!.id)?.endsWith('inside.txt'))
+  const fileChanges = (from: number) => harness.windowFor().messages.slice(from).filter(message => message.channel === 'desktop:file-changed').map(message => message.payload)
+  // A save that fails is rolled back: the setting stays on, the outside tab stays watched and is not told to clear.
+  await harness.flushConfig()
+  const config = join(directory, 'desktop.json')
+  const saved = await readFile(config, 'utf8')
+  await rm(config); await mkdir(config)
+  const beforeFailure = harness.windowFor().messages.length
+  await assert.rejects(async () => harness.requestSettings('desktop-settings:update-preferences', { openFilesOutsideWorkspace: false }))
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal((await harness.requestSettings('desktop-settings:get') as { openFilesOutsideWorkspace: boolean }).openFilesOutsideWorkspace, true, 'rolled back')
+  assert.ok(harness.watchedFile(outsideTab.id)?.endsWith('secret.txt'), 'a failed save leaves the watch alone')
+  assert.deepEqual(fileChanges(beforeFailure), [], 'a failed save tells no tab to read again')
+  await rm(config, { recursive: true }); await writeFile(config, saved)
+  const changed = harness.windowFor().messages.length
+  await harness.requestSettings('desktop-settings:update-preferences', { openFilesOutsideWorkspace: false })
+  // Rechecked once the save is done, before the request answers.
+  assert.equal(harness.watchedFile(outsideTab.id), null, 'no folder outside the workspace stays watched')
+  assert.ok(harness.watchedFile(inside[0]!.id)?.endsWith('inside.txt'), 'the workspace file is still watched')
+  const told = harness.windowFor().messages.slice(changed).filter(message => message.channel === 'desktop:file-changed').map(message => message.payload)
+  assert.ok(told.includes(outsideTab.id), 'the outside tab is told to read again, so it clears')
+  // The workspace tab, reached through the outside link, still reads with the setting off.
+  const read = await harness.request('desktop:file-read', profile.id, inside[0]!.id, null) as { status: string }
+  assert.equal(read.status, 'ok')
+
+  // A link that resolves to a network path is refused, even with the setting on, and nothing is shown in the file
+  // manager. This computer's own admin share stands in for a network share; the case runs only where it resolves.
+  if (process.platform === 'win32') {
+    await harness.requestSettings('desktop-settings:update-preferences', { openFilesOutsideWorkspace: true })
+    const share = '\\\\localhost\\c$\\Windows'
+    const { realpath, readlink } = await import('node:fs/promises')
+    const reachable = await realpath(share).then(real => real.startsWith('\\\\'), () => false)
+    await symlink(share, join(outside, 'share'), 'dir').catch(() => undefined)
+    const linked = await readlink(join(outside, 'share')).catch(() => null)
+    if (reachable && linked) {
+      const reveals = harness.shellCalls.length
+      assert.deepEqual(await open(join(outside, 'share')), { ok: false, reason: 'outside-workspace' }, 'a folder behind a link to a network path')
+      assert.equal(harness.shellCalls.length, reveals, 'nothing was shown in the file manager')
+    } else console.log(`# network-path link case not run: share reachable ${reachable}, link made ${Boolean(linked)}`)
+  }
+}))
+
+test('project Local Overrides are separate from legacy CLI tab preferences', async()=>fixture(async(harness,directory)=>{
+  const {profile}=configure(harness,directory);harness.createTestWindow();
+  await harness.request('desktop:tools-action',profile.id,{type:'overrides',mode:'private'});
+  const tools=await harness.request<any>('desktop:tools-action',profile.id,{type:'add',kind:'browser'});
+  assert.equal(harness.browserConfigs[0]!.options.devtoolsPartition,`persist:browser-devtools:${tools.projects[0].browserProfileId}`);
+  await harness.createMain();await harness.createMain();
+  assert.equal(harness.browserConfigs.length,1,'CLI launches do not create browser groups');
+}))
+
+test('PR verification IPC validates, preserves legacy workspace saves, resets and rolls back independently', async () => fixture(async (h, directory) => {
+  const profile = createWorkspaceProfile(directory, 'default')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  const get = async () => h.requestSettings('desktop-settings:get') as Promise<import('../renderer/global.js').DesktopSettingsSnapshot>
+  const global = (mode: unknown) => h.requestSettings('desktop-settings:update-preferences', { prVerificationMode: mode })
+  const save = (mode?: unknown) => h.requestSettings('desktop-settings:update-workspace-profile', profile.id,
+    profile.name, profile.permissionPreset, profile.defaultResumeMode, profile.launch, undefined, undefined, undefined, {}, undefined, mode)
+  assert.equal((await get()).prVerificationMode, 'verified')
+  await assert.rejects(global('invalid'), /Invalid desktop preferences/)
+  await assert.rejects(save(false), /Invalid PR verification mode/)
+  await global('deep')
+  await save('quick')
+  await save()
+  assert.equal((await get()).profiles[0]!.prVerificationMode, 'quick')
+  h.holdDesktopConfigWrite(() => true, async () => { throw new Error('disk full') })
+  await assert.rejects(save(null), /disk full/)
+  assert.equal(profile.prVerificationMode, 'quick')
+  await save(null)
+  assert.equal(profile.prVerificationMode, undefined)
+  assert.equal((await get()).prVerificationMode, 'deep')
+}))
+
+test('Desktop defaults IPC updates only inherited launches, rejects stale edits, and rolls back on failure', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  const get = async () => h.requestSettings('desktop-settings:get') as Promise<import('../renderer/global.js').DesktopSettingsSnapshot>
+  const initial = await get()
+  const edit = { revision: initial.workspaceRevision, changes: { 'launch.agent': { value: 'shared' }, permissionPreset: { value: 'read-only' } } }
+  h.holdDesktopConfigWrite(() => true, async () => { throw new Error('disk full') })
+  await assert.rejects(h.requestSettings('desktop-settings:update-workspace-defaults', edit), /disk full/)
+  assert.equal((await get()).workspaceRevision, initial.workspaceRevision)
+  assert.equal(profile.launch.agent, '')
+  await h.requestSettings('desktop-settings:update-workspace-defaults', edit)
+  assert.equal(profile.launch.agent, 'shared')
+  await assert.rejects(h.requestSettings('desktop-settings:update-workspace-defaults', edit), /changed/)
+  const save = (changes: object) => h.requestSettings('desktop-settings:update-workspace-profile', profile.id,
+    'Name', 'default', 'auto-resume', initial.workspaceDefaults.launch, undefined, undefined, undefined, changes)
+  await save({})
+  assert.deepEqual(profile.overriddenFields, [])
+  assert.equal(profile.permissionPreset, 'read-only')
+  await save({ 'launch.agent': { value: '' } })
+  const changed = await get()
+  await h.requestSettings('desktop-settings:update-workspace-defaults', {
+    revision: changed.workspaceRevision, changes: { 'launch.agent': { value: 'new' } },
+  })
+  assert.equal(profile.launch.agent, '')
+  await save({ 'launch.agent': 'reset' })
+  assert.equal(profile.launch.agent, 'new')
+  assert.deepEqual(profile.overriddenFields, [])
+  await h.createMain()
+  assert.ok(h.spawns[0]!.args.includes('--available-tools=view,glob,grep,ask_user'))
+  assert.ok(h.spawns[0]!.args.includes('--agent=new') || h.spawns[0]!.args.includes('new'))
+  await h.flushConfig()
+  assert.equal((await readDesktopConfig(join(directory, 'desktop.json'))).profiles[0]!.launch.agent, 'new')
+}))
+
+test('installed upgrade respects late restores, retries failed publication and protects a newer file from all later saves', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  const file = join(directory, 'desktop.json')
+  const legacy = (name: string) => JSON.stringify({ trayEnabled: false, profiles: [{ path: directory, name, launch: { agent: 'local' } }] })
+  await writeFile(file, legacy('first'))
+  await h.runStartupConfigAndSweepForTest({ betweenLoadAndStartupSave: () => writeFile(file, legacy('restored')) })
+  const restored = await readDesktopConfig(file)
+  assert.equal(restored.profiles[0]?.name, 'restored')
+  assert.deepEqual(restored.profiles[0]?.overriddenFields, ['launch.agent'])
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).workspaceDefaultsVersion, 1)
+  const backups = () => readdir(directory).then(files => files.filter(name => name.startsWith('desktop.json.pre-defaults-')))
+  const count = (await backups()).length
+  await h.runStartupConfigAndSweepForTest()
+  assert.equal((await backups()).length, count)
+  await writeFile(file, legacy('retry'))
+  h.holdDesktopConfigWrite(() => true, async () => { throw new Error('ENOSPC') })
+  await h.runStartupConfigAndSweepForTest()
+  assert.equal(await readFile(file, 'utf8'), legacy('retry'))
+  const save = () => h.requestSettings('desktop-settings:update-preferences', { notifications: false })
+  await save()
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).workspaceDefaultsVersion, 1)
+  assert.equal((await backups()).length, count + 1)
+  const newer = JSON.stringify({ ...restored, workspaceDefaultsVersion: 42 })
+  await writeFile(file, newer)
+  assert.equal((await h.runStartupConfigAndSweepForTest()).writesBlocked, true)
+  const blocked = await h.requestSettings('desktop-settings:get') as import('../renderer/global.js').DesktopSettingsSnapshot
+  assert.equal(blocked.settingsReadOnly, true)
+  assert.equal(blocked.profiles[0]?.launch.agent, 'local')
+  await assert.rejects(save(), /newer version/)
+  await assert.rejects(h.requestSettings('desktop-settings:update-workspace-defaults', {
+    revision: blocked.workspaceRevision, changes: { permissionPreset: { value: 'full-access' } },
+  }), /newer version/)
+  await h.flushConfig()
+  assert.equal(await readFile(file, 'utf8'), newer)
+}))
+
+test('workspace launch switch rolls back both directions and retains future selectors across a legacy rename', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.otherCli = { claude: { approval: 'future-level' } }
+  profile.launch.agent = 'mine'
+  profile.overriddenFields = ['launch.agent', 'otherCli.claude.approval']
+  const own = structuredClone(profile)
+  const save = (follow: boolean, changes = {}, shown = follow ? DEFAULT_DESKTOP_CONFIG.workspaceDefaults : own) =>
+    h.requestSettings('desktop-settings:update-workspace-profile',
+      profile.id, 'Project', shown.permissionPreset, shown.defaultResumeMode, shown.launch, shown.otherCli,
+      undefined, undefined, changes, follow)
+  await assert.rejects(save(true, {}, own), /Launch settings changed/)
+  const fail = () => h.holdDesktopConfigWrite(() => true, async () => { throw new Error('disk full') })
+  fail()
+  await assert.rejects(save(true), /disk full/)
+  assert.equal(profile.launch.agent, 'mine')
+  assert.equal(profile.useDesktopDefaults, undefined)
+  assert.equal(profile.inactiveLaunchPins, undefined)
+  await save(true)
+  assert.equal(profile.launch.agent, '')
+  assert.equal(profile.otherCli, undefined)
+  const hidden = structuredClone(profile)
+  await h.requestSettings('desktop-settings:update-workspace-profile', profile.id, 'Renamed',
+    profile.permissionPreset, profile.defaultResumeMode, profile.launch, profile.otherCli)
+  assert.deepEqual(profile.inactiveLaunchPins, hidden.inactiveLaunchPins)
+  fail()
+  await assert.rejects(save(false), /disk full/)
+  assert.deepEqual(profile, { ...hidden, name: 'Renamed' })
+  await assert.rejects(save(false, { 'otherCli.claude.approval': { value: 'unknown' } }), /does not support/)
+  await save(false)
+  const restored = (await readDesktopConfig(join(directory, 'desktop.json'))).profiles[0]!
+  assert.equal(restored.otherCli?.claude?.approval, 'future-level')
+  assert.equal(restored.launch.agent, 'mine')
+  assert.equal(restored.inactiveLaunchPins, undefined)
+}))

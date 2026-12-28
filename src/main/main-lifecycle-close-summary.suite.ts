@@ -1,0 +1,658 @@
+import assert from 'node:assert/strict'
+import {
+  mkdir,
+  readFile,
+  writeFile,
+} from 'node:fs/promises'
+import { join } from 'node:path'
+import { shardedTest as test } from './fixtures/sharded-test.js'
+import { DEFAULT_DESKTOP_CONFIG } from './desktop-config.js'
+import type { DesktopState } from './types.js'
+import type { DesktopSessionsPage } from './desktop-session-catalog.js'
+import {
+  fixture,
+  FORK,
+  type Harness,
+} from './main-lifecycle.harness.suite.js'
+import {
+  CODEX_FORK,
+  configure,
+  previewSwitch,
+  SOURCE,
+  titleGate,
+  waitFor,
+} from './main-lifecycle.helpers.suite.js'
+
+test('a confirmed close saves the preview and discards it after a browser veto', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [{ title: 'Login recovery', lastSessionId: SOURCE }]
+  harness.createTestWindow()
+  await harness.restore()
+  const tabId = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!.id
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  harness.setCloseSummaryGenerator(async () => ({ source: 'model', text: 'Fixed refresh token recovery.' }))
+  const prepare = (key: string) => harness.request('desktop:prepare-close-summary', tabId, key) as Promise<import('./session-close-summary.js').CloseSummaryPreview>
+  const vetoed = await prepare(SOURCE)
+  assert.equal(vetoed.text, 'Fixed refresh token recovery.')
+  assert.equal(vetoed.source, 'model')
+  assert.equal((await list())[0]?.summary, '')
+  await harness.request('desktop:tools-action', profile.id, { type: 'add', kind: 'browser' })
+  harness.refuseNextBrowserClose()
+  await harness.request('desktop:close-tab', tabId, vetoed.token)
+  assert.equal((await list())[0]?.summary, '')
+  assert.equal((await list())[0]?.status, 'running')
+  await harness.request('desktop:save-session-summary', (await list())[0]!.id, 'Existing manual note')
+  const confirmed = await prepare(FORK)
+  assert.notEqual(confirmed.token, vetoed.token)
+  assert.equal(confirmed.previous, 'Existing manual note')
+  assert.equal((await list())[0]?.summary, confirmed.previous, 'reading the Sessions list does not invalidate the preview')
+  await harness.request('desktop:close-tab', tabId, confirmed.token)
+  const [closed] = await list()
+  assert.equal(closed?.summary, confirmed.text)
+  assert.equal(closed?.status, 'closed')
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8'))
+  assert.equal(saved.sessionArchive.summaries[closed!.id], confirmed.text)
+  assert.deepEqual(saved.sessionArchive.recentCloses.map((item: { id: string }) => item.id), [closed!.id])
+  await harness.request('desktop:save-session-summary', closed!.id, 'Reviewed and edited')
+  assert.equal((await list())[0]?.summary, 'Reviewed and edited')
+}))
+
+test('canceling a close summary aborts generation and an edit after preview wins on close', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [{ title: 'Login recovery', lastSessionId: SOURCE }]
+  harness.createTestWindow()
+  await harness.restore()
+  const tabId = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!.id
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  const catalogId = (await list())[0]!.id
+  let didStart!: (signal: AbortSignal) => void
+  const started = new Promise<AbortSignal>(resolve => { didStart = resolve })
+  harness.setCloseSummaryGenerator(signal => new Promise(resolve => {
+    signal.addEventListener('abort', () => resolve({ source: 'local', text: 'A late preview' }), { once: true })
+    didStart(signal)
+  }))
+  const canceled = harness.request('desktop:prepare-close-summary', tabId, SOURCE)
+  const signal = await started
+  await harness.request('desktop:cancel-close-summary', SOURCE)
+  assert.equal(await canceled, null)
+  assert.equal(signal.aborted, true)
+  assert.equal((await list())[0]?.status, 'running')
+  harness.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Generated note' }))
+  const preview = await harness.request('desktop:prepare-close-summary', tabId, FORK) as import('./session-close-summary.js').CloseSummaryPreview
+  // Even an explicit clear of an already blank note is a newer edit.
+  await harness.request('desktop:save-session-summary', catalogId, '')
+  await harness.request('desktop:close-tab', tabId, preview.token)
+  assert.equal((await list())[0]?.status, 'closed')
+  assert.equal((await list())[0]?.summary, '')
+}))
+
+test('close summary requires ownership for fresh Codex tabs and remembers it after exit', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  harness.mockOtherCliSideChat()
+  harness.createTestWindow()
+  const previousCodexHome = process.env.CODEX_HOME
+  process.env.CODEX_HOME = join(directory, 'codex')
+  try {
+    const date = new Date().toISOString().slice(0, 10)
+    const rollouts = join(process.env.CODEX_HOME, 'sessions', ...date.split('-'))
+    await mkdir(rollouts, { recursive: true })
+    const store = (id: string) => writeFile(join(rollouts, 'rollout-' + date + '-' + id + '.jsonl'),
+      JSON.stringify({ type: 'session_meta', payload: { id, cwd: directory } }) + '\n')
+    const create = async (title: string) => {
+      const state = await harness.request('desktop:create-tab', 'new', profile.id, title, { cli: 'codex' })
+      return state.tabs.find(tab => tab.title === title)!
+    }
+    const calls: string[][] = []
+    const generate: Parameters<Harness['setCloseSummaryGenerator']>[0] = async (_signal, cli, id) => {
+      calls.push([cli, id])
+      return { source: 'local', text: 'Checked the release notes.' }
+    }
+    harness.setCloseSummaryGenerator(generate)
+    const unowned = await create('Unowned')
+    assert.equal(unowned.lastSessionId, null)
+    await store(SOURCE)
+    assert.equal(await harness.request('desktop:prepare-close-summary', unowned.id, SOURCE), null)
+    assert.match(await harness.request<string>('desktop:rename-from-history', unowned.id), /verify/)
+    assert.equal((await harness.request('desktop:get-state')).tabs.find(tab => tab.id === unowned.id)?.lastSessionId, SOURCE)
+    assert.deepEqual(calls, [], 'a workspace match alone does not read the transcript')
+    harness.spawns.at(-1)!.emitExit()
+    await assert.rejects(previewSwitch(harness, unowned.id), /before the agent stopped/)
+    await harness.request('desktop:unload-tab', unowned.id)
+    await assert.rejects(previewSwitch(harness, unowned.id), /before the agent stopped/)
+    await harness.request('desktop:close-tab', unowned.id)
+
+    const owned = await create('Owned')
+    const ownedId = '44444444-4444-4444-8444-444444444444'
+    harness.ownedCloseSummarySessions().add(ownedId)
+    await store(ownedId)
+    const storedId = async (tabId: string) => (await harness.request('desktop:get-state')).tabs.find(tab => tab.id === tabId)?.lastSessionId
+    await waitFor(() => storedId(owned.id), id => id === ownedId, 'the running PTY discovers its ID before exit')
+    const checking = titleGate<void>()
+    const resume = titleGate<void>()
+    harness.setCloseSummaryGenerator(async () => {
+      harness.setCloseSummaryOwnershipHook(async () => {
+        checking.resolve()
+        await resume.promise
+        return true
+      })
+      return { source: 'local', text: 'Stale title' }
+    })
+    const naming = harness.request('desktop:rename-from-history', owned.id)
+    await checking.promise
+    await harness.request('desktop:rename-tab', owned.id, 'Manual title')
+    resume.resolve()
+    assert.equal(await naming, null)
+    harness.setCloseSummaryOwnershipHook(null)
+    assert.equal((await harness.request('desktop:get-state')).tabs.find(tab => tab.id === owned.id)?.title, 'Manual title')
+    harness.setCloseSummaryGenerator(generate)
+    harness.spawns.at(-1)!.emitExit()
+    harness.ownedCloseSummarySessions().delete(ownedId)
+    const completed = await harness.request<import('./session-close-summary.js').CloseSummaryPreview>('desktop:prepare-close-summary', owned.id, FORK)
+    assert.equal(completed.source, 'local', 'a completed PTY retains its previously verified native ID')
+    await harness.request('desktop:close-tab', owned.id, completed.token)
+
+    const first = await create('First')
+    const second = await create('Second')
+    assert.equal(first.lastSessionId, null)
+    assert.equal(second.lastSessionId, null)
+    await store(FORK)
+    await store(CODEX_FORK)
+    assert.equal(await harness.request('desktop:prepare-close-summary', first.id, FORK), null)
+    await harness.request('desktop:close-tab', first.id)
+    await waitFor(() => storedId(second.id), id => Boolean(id), 'the remaining overlapping tab discovers an ID')
+    assert.equal(await harness.request('desktop:prepare-close-summary', second.id, CODEX_FORK), null)
+    assert.deepEqual(calls, [['codex', ownedId]], 'neither ambiguous preview read a transcript')
+  } finally {
+    if (previousCodexHome === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previousCodexHome
+  }
+}))
+
+test('prepareCloseSummary logs allowlisted path-free diagnostics when unavailable and stays quiet on cancel', async t => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  harness.mockOtherCliSideChat()
+  harness.createTestWindow()
+  const previousCodexHome = process.env.CODEX_HOME
+  process.env.CODEX_HOME = join(directory, 'codex')
+  try {
+    const date = new Date().toISOString().slice(0, 10)
+    const rollouts = join(process.env.CODEX_HOME, 'sessions', ...date.split('-'))
+    await mkdir(rollouts, { recursive: true })
+    const store = (id: string) => writeFile(join(rollouts, 'rollout-' + date + '-' + id + '.jsonl'),
+      JSON.stringify({ type: 'session_meta', payload: { id, cwd: directory } }) + '\n')
+    const create = async (title: string) => {
+      const state = await harness.request('desktop:create-tab', 'new', profile.id, title, { cli: 'codex' })
+      return state.tabs.find(tab => tab.title === title)!
+    }
+    const readAppLog = async () => {
+      await harness.flushAppLog()
+      return readFile(join(directory, 'logs', 'app.log'), 'utf8').catch(() => '')
+    }
+
+    // Pre-generation ownership failure logs allowlisted detail and sanitizes non-allowlisted strings/paths.
+    const unowned = await create('Diag Unowned')
+    await store(SOURCE)
+    harness.closeSummaryOwnerReasons().set(SOURCE, 'no-store-handle')
+    assert.equal(await harness.request('desktop:prepare-close-summary', unowned.id, SOURCE), null)
+    harness.closeSummaryOwnerReasons().set(SOURCE, 'C:\\secret\\user\\path\\leak.db')
+    assert.equal(await harness.request('desktop:prepare-close-summary', unowned.id, FORK), null)
+    // Pre-generation exited-unverified after PTY stops without prior proof.
+    harness.spawns.at(-1)!.emitExit()
+    assert.equal(await harness.request('desktop:prepare-close-summary', unowned.id, CODEX_FORK), null)
+    await harness.request('desktop:close-tab', unowned.id)
+
+    // Post-generation ownership failure (both live handle failure and exit during post-generation check).
+    const postFail = await create('Diag Post Fail')
+    const postId = '55555555-5555-4555-8555-555555555555'
+    harness.ownedCloseSummarySessions().add(postId)
+    await store(postId)
+    harness.setCloseSummaryGenerator(async () => {
+      harness.ownedCloseSummarySessions().delete(postId)
+      harness.closeSummaryOwnerReasons().set(postId, 'handle-query-failed')
+      return { source: 'local', text: 'Generated before ownership dropped.' }
+    })
+    assert.equal(await harness.request('desktop:prepare-close-summary', postFail.id, SOURCE), null)
+
+    harness.ownedCloseSummarySessions().add(postId)
+    harness.closeSummaryOwnerReasons().delete(postId)
+    let ownershipCalls = 0
+    harness.setCloseSummaryOwnershipHook(async id => {
+      ownershipCalls++
+      if (ownershipCalls === 2) {
+        harness.spawns.at(-1)!.emitExit()
+        return true
+      }
+      return harness.ownedCloseSummarySessions().has(id)
+    })
+    harness.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Generated before exit.' }))
+    assert.equal(await harness.request('desktop:prepare-close-summary', postFail.id, FORK), null)
+    harness.setCloseSummaryOwnershipHook(null)
+    await harness.request('desktop:close-tab', postFail.id)
+
+    // Empty result, thrown error with sensitive message, and 30 s timeout each log allowlisted reasons only.
+    const errors = await create('Diag Errors')
+    const errId = '66666666-6666-4666-8666-666666666666'
+    harness.ownedCloseSummarySessions().add(errId)
+    await store(errId)
+    harness.setCloseSummaryGenerator(async () => null)
+    assert.equal(await harness.request('desktop:prepare-close-summary', errors.id, SOURCE), null)
+    harness.setCloseSummaryGenerator(async () => { throw new Error('SECRET_TOKEN C:\\private\\leak.txt') })
+    assert.equal(await harness.request('desktop:prepare-close-summary', errors.id, FORK), null)
+
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal)
+    const mockedTimeout = t.mock.method(AbortSignal, 'timeout', (ms: number) => realTimeout(ms === 30_000 ? 50 : ms))
+    try {
+      harness.setCloseSummaryGenerator(signal => new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      }))
+      assert.equal(await harness.request('desktop:prepare-close-summary', errors.id, CODEX_FORK), null)
+    } finally { mockedTimeout.mock.restore() }
+
+    const beforeCancel = await readAppLog()
+    assert.match(beforeCancel, /Close summary unavailable \(codex\): ownership-unverified:no-store-handle/)
+    assert.match(beforeCancel, /Close summary unavailable \(codex\): ownership-unverified:unverified/)
+    assert.match(beforeCancel, /Close summary unavailable \(codex\): ownership-unverified:exited-unverified/)
+    assert.match(beforeCancel, /Close summary unavailable \(codex\): ownership-unverified:handle-query-failed/)
+    assert.match(beforeCancel, /Close summary unavailable \(codex\): empty-or-unsupported/)
+    assert.match(beforeCancel, /Close summary unavailable \(codex\): error/)
+    assert.match(beforeCancel, /Close summary unavailable \(codex\): timeout/)
+    assert.doesNotMatch(beforeCancel, /secret|SECRET_TOKEN|leak\.db|leak\.txt/i)
+    const exitedMatches = beforeCancel.match(/Close summary unavailable \(codex\): ownership-unverified:exited-unverified/g) ?? []
+    assert.equal(exitedMatches.length, 2, 'logs exited-unverified on both pre- and post-generation checks')
+
+    // User cancel and late completion after cancel must not log any diagnostic line.
+    let started!: (signal: AbortSignal) => void
+    const waitStarted = new Promise<AbortSignal>(resolve => { started = resolve })
+    let releaseLate!: () => void
+    const lateGate = new Promise<void>(resolve => { releaseLate = resolve })
+    harness.setCloseSummaryGenerator(signal => {
+      started(signal)
+      return lateGate.then(() => ({ source: 'local', text: 'Late after cancel' }))
+    })
+    const canceled = harness.request('desktop:prepare-close-summary', errors.id, SOURCE)
+    const signal = await waitStarted
+    await harness.request('desktop:cancel-close-summary', SOURCE)
+    assert.equal(signal.aborted, true)
+    releaseLate()
+    assert.equal(await canceled, null)
+    assert.equal(await readAppLog(), beforeCancel)
+  } finally {
+    harness.setCloseSummaryOwnershipHook(null)
+    harness.closeSummaryOwnerReasons().clear()
+    if (previousCodexHome === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previousCodexHome
+  }
+}))
+
+test('closing before the close summary arrives cancels generation and preserves the saved note', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [{ title: 'Fast close', lastSessionId: SOURCE }]
+  harness.createTestWindow()
+  await harness.restore()
+  const tabId = (await harness.request('desktop:get-state')).tabs[0]!.id
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)).rows
+  await harness.request('desktop:save-session-summary', (await list())[0]!.id, 'My original summary')
+  let notifyStarted!: (signal: AbortSignal) => void
+  const started = new Promise<AbortSignal>(resolve => { notifyStarted = resolve })
+  harness.setCloseSummaryGenerator(signal => new Promise(resolve => {
+    signal.addEventListener('abort', () => resolve({ source: 'local', text: 'Late summary' }), { once: true })
+    notifyStarted(signal)
+  }))
+  const pending = harness.request('desktop:prepare-close-summary', tabId, SOURCE)
+  const signal = await started
+  await harness.request('desktop:close-tab', tabId)
+  assert.equal(await pending, null)
+  assert.equal(signal.aborted, true)
+  assert.equal((await list())[0]?.summary, 'My original summary')
+  assert.equal((await list())[0]?.status, 'closed')
+}))
+
+test('a close summary write failure keeps the session and its previous note in the catalog', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [{ title: 'Login recovery', lastSessionId: SOURCE }]
+  harness.createTestWindow()
+  await harness.restore()
+  const tabId = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!.id
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  await harness.request('desktop:save-session-summary', (await list())[0]!.id, 'Existing note')
+  harness.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Generated note' }))
+  const preview = await harness.request('desktop:prepare-close-summary', tabId, SOURCE) as import('./session-close-summary.js').CloseSummaryPreview
+  harness.blockCloseSummaryConfigWrites()
+  await assert.rejects(harness.request('desktop:close-tab', tabId, preview.token), /summary could not be saved/)
+  assert.equal((await list())[0]?.status, 'closed')
+  assert.equal((await list())[0]?.summary, 'Existing note')
+  await assert.rejects(harness.request('desktop:reopen-session'), /no readable copy/)
+  await assert.rejects(harness.request('desktop:reopen-session'), /No recently closed/)
+}))
+
+test('a manual summary save queued ahead of close still finds the tab and wins', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [{ title: 'Login recovery', lastSessionId: SOURCE }]
+  harness.createTestWindow()
+  await harness.restore()
+  await harness.flushConfig()
+  const tabId = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!.id
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  const catalogId = (await list())[0]!.id
+  harness.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Generated note' }))
+  const preview = await harness.request('desktop:prepare-close-summary', tabId, SOURCE) as import('./session-close-summary.js').CloseSummaryPreview
+  let release!: () => void
+  harness.configureBlockedConfig(new Promise<void>(resolve => { release = resolve }))
+  const reached = harness.waitForCloseSummaryWrite()
+  const edit = harness.request('desktop:save-session-summary', catalogId, 'Queued manual note')
+  const close = harness.request('desktop:close-tab', tabId, preview.token)
+  try {
+    await reached
+  } finally { release() }
+  await Promise.all([edit, close])
+  assert.equal((await list())[0]?.status, 'closed')
+  assert.equal((await list())[0]?.summary, 'Queued manual note')
+}))
+
+test('a concurrent ordinary close overlapping a failed close summary write preserves the earlier note', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [
+    { title: 'Session A', lastSessionId: SOURCE, active: true },
+    { title: 'Session B', lastSessionId: FORK },
+  ]
+  harness.createTestWindow()
+  await harness.restore()
+  const state = await harness.request('desktop:get-state') as DesktopState
+  const tabA = state.tabs.find(tab => tab.title === 'Session A')!.id
+  const tabB = state.tabs.find(tab => tab.title === 'Session B')!.id
+  await harness.request('desktop:restart-tab', tabB)
+  await harness.request('desktop:activate-tab', tabA)
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  const rowA = (await list()).find(row => row.title === 'Session A')!
+  const rowB = (await list()).find(row => row.title === 'Session B')!
+  await harness.request('desktop:save-session-summary', rowA.id, 'Existing note')
+  harness.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Generated note' }))
+  const preview = await harness.request('desktop:prepare-close-summary', tabA, SOURCE) as import('./session-close-summary.js').CloseSummaryPreview
+  assert.equal(preview.text, 'Generated note')
+  assert.equal(preview.previous, 'Existing note')
+  await harness.flushConfig()
+
+  let writeStarted!: () => void
+  const started = new Promise<void>(resolve => { writeStarted = resolve })
+  let finishWrite!: (error: Error) => void
+  let settled = false
+  const heldWrite = new Promise<void>((_resolve, reject) => {
+    finishWrite = error => { if (!settled) { settled = true; reject(error) } }
+  })
+  harness.holdDesktopConfigWrite(
+    config => (config.sessionArchive as { summaries?: Record<string, string> } | undefined)?.summaries?.[rowA.id] === 'Generated note',
+    () => heldWrite,
+    writeStarted,
+  )
+
+  let closeBResolved = false
+  let closeA!: Promise<unknown>
+  let closeB!: Promise<unknown>
+  try {
+    closeA = harness.request('desktop:close-tab', tabA, preview.token)
+    void closeA.catch(() => {})
+    await started
+    const queuedB = harness.waitForCloseArchiveEnqueue(tabB)
+    closeB = harness.request('desktop:close-tab', tabB).then(result => { closeBResolved = true; return result })
+    await queuedB
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(closeBResolved, false, 'ordinary close B must wait behind A on configWriteQueue')
+  } finally {
+    finishWrite(new Error('Simulated disk write failure'))
+  }
+
+  await assert.rejects(closeA, /summary could not be saved/)
+  await closeB
+  await harness.flushConfig()
+
+  const rows = await list()
+  const archivedA = rows.find(row => row.id === rowA.id)
+  const archivedB = rows.find(row => row.id === rowB.id)
+  assert.equal(archivedA?.status, 'closed')
+  assert.equal(archivedB?.status, 'closed')
+  assert.equal(archivedA?.summary, 'Existing note')
+
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as {
+    profiles: { tabs: { catalogId?: string }[] }[]
+    sessionArchive: { closed: { id: string }[]; summaries: Record<string, string> }
+  }
+  assert.deepEqual(saved.sessionArchive.closed.map(row => row.id).sort(), [rowA.id, rowB.id].sort())
+  assert.equal(saved.sessionArchive.summaries[rowA.id], 'Existing note')
+  assert.ok(!Object.values(saved.sessionArchive.summaries).includes('Generated note'), 'rejected preview must not be persisted under any key')
+  const openCatalogIds = saved.profiles.flatMap(p => p.tabs.map(t => t.catalogId))
+  assert.ok(!openCatalogIds.includes(rowA.id) && !openCatalogIds.includes(rowB.id), 'neither closed session remains in saved open tabs')
+}))
+
+test('a concurrent ordinary close overlapping a failed manual summary save preserves the earlier note', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [
+    { title: 'Session A', lastSessionId: SOURCE, active: true },
+    { title: 'Session B', lastSessionId: FORK },
+  ]
+  harness.createTestWindow()
+  await harness.restore()
+  const state = await harness.request('desktop:get-state') as DesktopState
+  const tabA = state.tabs.find(tab => tab.title === 'Session A')!.id
+  const tabB = state.tabs.find(tab => tab.title === 'Session B')!.id
+  await harness.request('desktop:restart-tab', tabB)
+  await harness.request('desktop:activate-tab', tabA)
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  const rowA = (await list()).find(row => row.title === 'Session A')!
+  const rowB = (await list()).find(row => row.title === 'Session B')!
+  await harness.request('desktop:save-session-summary', rowA.id, 'Existing note')
+  await harness.flushConfig()
+
+  let writeStarted!: () => void
+  const started = new Promise<void>(resolve => { writeStarted = resolve })
+  let finishWrite!: (error: Error) => void
+  let settled = false
+  const heldWrite = new Promise<void>((_resolve, reject) => {
+    finishWrite = error => { if (!settled) { settled = true; reject(error) } }
+  })
+  harness.holdDesktopConfigWrite(
+    config => (config.sessionArchive as { summaries?: Record<string, string> } | undefined)?.summaries?.[rowA.id] === 'Failed manual note',
+    () => heldWrite,
+    writeStarted,
+  )
+
+  let saveA!: Promise<unknown>
+  let closeB!: Promise<unknown>
+  try {
+    saveA = harness.request('desktop:save-session-summary', rowA.id, 'Failed manual note')
+    void saveA.catch(() => {})
+    await started
+    const queuedB = harness.waitForCloseArchiveEnqueue(tabB)
+    closeB = harness.request('desktop:close-tab', tabB)
+    await queuedB
+  } finally {
+    finishWrite(new Error('Simulated manual save failure'))
+  }
+
+  await assert.rejects(saveA, /Simulated manual save failure/)
+  await closeB
+  await harness.flushConfig()
+
+  const rows = await list()
+  assert.equal(rows.find(row => row.id === rowA.id)?.summary, 'Existing note')
+  assert.equal(rows.find(row => row.id === rowB.id)?.status, 'closed')
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as {
+    sessionArchive: { closed: { id: string }[]; summaries: Record<string, string> }
+  }
+  assert.ok(saved.sessionArchive.closed.some(row => row.id === rowB.id))
+  assert.equal(saved.sessionArchive.summaries[rowA.id], 'Existing note')
+  assert.ok(!Object.values(saved.sessionArchive.summaries).includes('Failed manual note'))
+}))
+
+test('multiple-document close summary authorizes only the owning window and isolates concurrent previews', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  profile.tabs = [
+    { title: 'Session A', lastSessionId: SOURCE, active: true },
+    { title: 'Session B', lastSessionId: FORK },
+  ]
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  harness.createTestWindow()
+  harness.windowFor().emit('show')
+  await harness.restore()
+  const state = await harness.request('desktop:get-state') as DesktopState
+  const tabA = state.tabs.find(tab => tab.title === 'Session A')!.id
+  const tabB = state.tabs.find(tab => tab.title === 'Session B')!.id
+  await harness.request('desktop:restart-tab', tabB)
+  await harness.request('desktop:activate-tab', tabA)
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  harness.setCloseSummaryGenerator(async (_signal, _cli, id) => ({ source: 'local', text: `Summary for ${id}` }))
+
+  // Single-document pop-out cannot prepare, cancel, or submit a close summary preview.
+  await harness.request('desktop:pop-out-tab', tabA)
+  await assert.rejects(async () => harness.requestIn(tabA, 'desktop:prepare-close-summary', tabA, SOURCE), /Invalid session summary request/)
+  await assert.rejects(async () => harness.requestIn(tabA, 'desktop:cancel-close-summary', SOURCE), /Invalid session summary request/)
+  await assert.rejects(async () => harness.requestIn(tabA, 'desktop:close-tab', tabA, SOURCE), /Invalid session summary preview/)
+  await harness.request('desktop:dock-tab', tabA)
+
+  // Switch to multiple-document mode and open both session windows.
+  await harness.requestSettings('desktop-settings:update-preferences', { multipleDocuments: true })
+  await harness.request('desktop:activate-tab', tabA)
+  await harness.request('desktop:activate-tab', tabB)
+
+  await assert.rejects(async () => harness.requestIn(tabB, 'desktop:rename-from-history', tabA), /Invalid session title request/)
+  harness.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Session A' }))
+  assert.equal(await harness.requestIn(tabA, 'desktop:rename-from-history', tabA), null)
+  harness.setCloseSummaryGenerator(async (_signal, _cli, id) => ({ source: 'local', text: 'Summary for ' + id }))
+
+  // Cross-window summary preparation is rejected; sibling cancel cannot abort another window's request.
+  await assert.rejects(async () => harness.requestIn(tabB, 'desktop:prepare-close-summary', tabA, SOURCE), /Invalid session summary request/)
+  const previewA = await harness.requestIn(tabA, 'desktop:prepare-close-summary', tabA, SOURCE) as import('./session-close-summary.js').CloseSummaryPreview
+  assert.equal(previewA.text, `Summary for ${SOURCE}`)
+  await harness.requestIn(tabB, 'desktop:cancel-close-summary', SOURCE)
+
+  // Concurrent preparation in window B does not evict window A's ready preview, and closing window B aborts only window B's request.
+  let signalB!: AbortSignal
+  let startedB!: () => void
+  const waitingB = new Promise<void>(resolve => { startedB = resolve })
+  harness.setCloseSummaryGenerator(signal => new Promise(resolve => {
+    signalB = signal
+    signal.addEventListener('abort', () => resolve({ source: 'local', text: 'Late B' }), { once: true })
+    startedB()
+  }))
+  const pendingB = harness.requestIn(tabB, 'desktop:prepare-close-summary', tabB, FORK)
+  await waitingB
+  // Sibling window A trying to cancel B's request is a no-op.
+  await harness.requestIn(tabA, 'desktop:cancel-close-summary', FORK)
+  assert.equal(signalB.aborted, false)
+  // Closing window B cancels B's in-flight summary without affecting A's ready preview.
+  harness.windowFor(tabB).close()
+  assert.equal(await pendingB, null)
+  assert.equal(signalB.aborted, true)
+
+  // Confirming A from A's own window destroys A's window and saves A's preview.
+  await harness.requestIn(tabA, 'desktop:close-tab', tabA, previewA.token)
+  assert.equal(harness.windowFor(tabA)?.destroyed ?? true, true)
+  const closedA = (await list()).find(row => row.title === 'Session A')
+  assert.equal(closedA?.status, 'closed')
+  assert.equal(closedA?.summary, `Summary for ${SOURCE}`)
+
+  // Late cancel from an open document window after completion is a harmless no-op.
+  await harness.request('desktop:activate-tab', tabB)
+  await harness.requestIn(tabB, 'desktop:cancel-close-summary', FORK)
+}))
+
+test('same-tab beforeunload Stay preserves a peer window close summary and committed close aborts peer generation', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  profile.tabs = [{ title: 'Guarded session', lastSessionId: SOURCE, active: true }]
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  harness.createTestWindow()
+  harness.windowFor().emit('show')
+  await harness.restore()
+  const tabId = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!.id
+  await harness.request('desktop:activate-tab', tabId)
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+
+  let count = 0
+  harness.setCloseSummaryGenerator(async () => ({ source: 'local', text: `Preview ${++count}` }))
+  const launcherPreview = await harness.request('desktop:prepare-close-summary', tabId, SOURCE) as import('./session-close-summary.js').CloseSummaryPreview
+  const docPreview = await harness.requestIn(tabId, 'desktop:prepare-close-summary', tabId, FORK) as import('./session-close-summary.js').CloseSummaryPreview
+  assert.equal(launcherPreview.text, 'Preview 1')
+  assert.equal(docPreview.text, 'Preview 2')
+
+  // Guarded browser tab vetoes launcher close (Stay); document window's ready preview survives intact.
+  await harness.requestIn(tabId, 'desktop:tools-action', profile.id, { type: 'add', kind: 'browser' })
+  harness.refuseNextBrowserClose()
+  await harness.request('desktop:close-tab', tabId, launcherPreview.token)
+  assert.equal((await list())[0]?.status, 'running')
+
+  // Start a fresh in-flight summary in launcher, then confirm the surviving document preview.
+  let launcherSignal!: AbortSignal
+  let launcherStarted!: () => void
+  const waitingLauncher = new Promise<void>(resolve => { launcherStarted = resolve })
+  harness.setCloseSummaryGenerator(signal => new Promise(resolve => {
+    launcherSignal = signal
+    signal.addEventListener('abort', () => resolve({ source: 'local', text: 'Aborted launcher preview' }), { once: true })
+    launcherStarted()
+  }))
+  const pendingLauncher = harness.request('desktop:prepare-close-summary', tabId, SOURCE)
+  await waitingLauncher
+
+  await harness.requestIn(tabId, 'desktop:close-tab', tabId, docPreview.token)
+  assert.equal(await pendingLauncher, null)
+  assert.equal(launcherSignal.aborted, true, 'committed close aborts peer window summary generation')
+  const [closed] = await list()
+  assert.equal(closed?.status, 'closed')
+  assert.equal(closed?.summary, 'Preview 2', 'surviving document preview was persisted after peer Stay')
+}))
+
+test('mainWindow reload cancels its close summary and destroyed document summary write failure alerts launcher', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  profile.tabs = [{ title: 'Notice session', lastSessionId: SOURCE, active: true }]
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, multipleDocuments: true, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  harness.createTestWindow()
+  harness.windowFor().emit('show')
+  await harness.restore()
+  const tabId = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!.id
+  await harness.request('desktop:activate-tab', tabId)
+
+  const startPendingInMain = async (reqId: string) => {
+    let signal!: AbortSignal
+    let started!: () => void
+    const ready = new Promise<void>(resolve => { started = resolve })
+    harness.setCloseSummaryGenerator(s => new Promise(resolve => {
+      signal = s
+      s.addEventListener('abort', () => resolve({ source: 'local', text: 'Aborted' }), { once: true })
+      started()
+    }))
+    const pending = harness.request('desktop:prepare-close-summary', tabId, reqId)
+    await ready
+    return { pending, signal }
+  }
+
+  const nav = await startPendingInMain(SOURCE)
+  harness.windowFor().webContents.emit('did-navigate')
+  assert.equal(await nav.pending, null)
+  assert.equal(nav.signal.aborted, true, 'mainWindow did-navigate aborts its pending close summary')
+
+  const gone = await startPendingInMain(FORK)
+  harness.windowFor().webContents.emit('render-process-gone', {}, { reason: 'clean-exit' })
+  assert.equal(await gone.pending, null)
+  assert.equal(gone.signal.aborted, true, 'mainWindow render-process-gone aborts its pending close summary')
+
+  harness.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Unwritable note' }))
+  const preview = await harness.requestIn(tabId, 'desktop:prepare-close-summary', tabId, SOURCE) as import('./session-close-summary.js').CloseSummaryPreview
+  const docWindow = harness.windowFor(tabId)
+  harness.blockCloseSummaryConfigWrites()
+  await assert.rejects(harness.requestIn(tabId, 'desktop:close-tab', tabId, preview.token), /summary could not be saved/)
+  assert.equal(docWindow.destroyed, true)
+  assert.ok(
+    harness.windowFor().messages.some(
+      message => message.channel === 'desktop:tool-window-notice'
+        && message.payload === 'The session closed, but its summary could not be saved.',
+    ),
+    'destroyed session window surfaces summary write failure directly to the launcher alert channel',
+  )
+}))
