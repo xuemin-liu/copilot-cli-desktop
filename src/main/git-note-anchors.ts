@@ -156,7 +156,7 @@ export class GitNoteRows {
 
   /** An incomplete quote may veto adding a duplicate, but can never identify a new anchor. */
   possibleOverlap(note: GitDiffNote, start: number, end: number): boolean {
-    if (note.side !== 'new' || note.redacted || !note.quote) return false
+    if (note.redacted || !note.quote) return false
     const length = note.endLine - note.startLine + 1
     const prefix = withoutMarkers(note.quote)
     // Legacy quotes do not record whether control characters were stripped.
@@ -166,13 +166,13 @@ export class GitNoteRows {
     const leading = literal.split('\n').map(line => line.slice(1))
     let budget = MAX_PROBE_CHARS
     // Legacy ranges can span very large gaps. Only probe actual starts in rendered rows.
-    candidate: for (const i of this.rows.new.keys()) {
+    candidate: for (const i of this.rows[note.side].keys()) {
       if (i > end) break
       if (i + length <= start) continue
       const lines: string[] = []
       let size = 0
       for (let j = i; j < i + length; j++) {
-        const next = this.line('new', j)
+        const next = this.line(note.side, j)
         if (!next) break
         const expected = leading[j - i]
         if (expected) {
@@ -184,6 +184,8 @@ export class GitNoteRows {
         // Masked blocks need the same whole-range sanitization used to save the quote.
         if (!clean && size > prefix.length) break
       }
+      // Shared context is addressed as new, so nothing on the old side starts there.
+      if (!lines.length) continue
       budget -= size
       if (budget < 0) return true
       const raw = lines.join('\n')

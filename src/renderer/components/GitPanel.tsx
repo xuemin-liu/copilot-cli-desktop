@@ -10,6 +10,7 @@ import type { GitNotesWithheldReason } from '../../main/git-types.js'
 import type { DiffNoteSide, GitDiffNote, GitDiffNotesChangedEvent, GitNoteAskOutcome, GitNoteClearSelection, GitNoteQuestionTarget, GitNotesRequestOutcome } from '../../main/git-diff-notes.js'
 import type { GitNoteRefresh } from '../../main/git-note-refresh.js'
 import { GitNotesBar, GitNotesLimit, mergeNoteThreads } from './GitNotesBar.js'
+import { GitNotesOverview } from './GitNotesOverview.js'
 import { diffFingerprintText } from '../../main/git-diff-lines.js'
 import type { ResolvePullSituation } from '../../main/git-prompt.js'
 import { filesInTheWay } from '../../main/git-sync.js'
@@ -243,6 +244,7 @@ const NOTES_PASTE_REASON: Record<Extract<GitNotesRequestOutcome, { result: 'past
 
 /** Report what became of **Add notes**, pasting the prompt when main typed nothing. `isSame` tells whether the panel still shows
  * the file and session the request was for. */
+/** `path` names what was asked about, and `action` the button for it. */
 export async function applyGitNotesRequestOutcome(
   outcome: GitNotesRequestOutcome,
   targetTitle: string,
@@ -254,6 +256,7 @@ export async function applyGitNotesRequestOutcome(
     setNotice(message: string): void
     setError(message: string): void
   },
+  action = 'Add notes',
 ): Promise<void> {
   if (outcome.result === 'refused') { actions.setError(outcome.message); return }
   const unsent = outcome.result !== 'paste' && outcome.typed ? ' What you typed meanwhile was not sent. It is shown above the terminal.' : ''
@@ -262,14 +265,14 @@ export async function applyGitNotesRequestOutcome(
     return
   }
   if (outcome.result === 'paste') {
-    if (!actions.isSame()) { actions.setError(`The session or the open file changed, so nothing was sent for ${path}. Choose Add notes again.`); return }
+    if (!actions.isSame()) { actions.setError(`The session or the open file changed, so nothing was sent for ${path}. Choose ${action} again.`); return }
     if (await actions.paste(outcome.prompt)) {
       actions.setNotice(`Added the request for ${path} to the prompt box of “${targetTitle}”, because ${NOTES_PASTE_REASON[outcome.reason]}. Press Enter to send it.`)
     }
     return
   }
   actions.clearCursor()
-  if (outcome.result === 'sent') actions.setNotice(`Asked “${targetTitle}” to add AI notes for ${path}. They will appear on its diff. You can look at something else meanwhile.${unsent}`)
+  if (outcome.result === 'sent') actions.setNotice(`Asked “${targetTitle}” to add AI notes for ${path}. They will appear ${action === 'Add notes' ? 'on its diff' : 'here and on each diff'}. You can look at something else meanwhile.${unsent}`)
   else actions.setNotice(`Added the request for ${path} to the prompt box of “${targetTitle}”, but could not confirm it there. Check the terminal and press Enter to send it.${unsent}`)
 }
 
@@ -1404,7 +1407,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       .catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'trust'))).finally(() => setWorking(false))
   }
 
-  const pasteContext = async (targetId: string, text: string, area: 'diff' | 'commit'): Promise<boolean> => {
+  const pasteContext = async (targetId: string, text: string, area: 'diff' | 'commit' | 'files'): Promise<boolean> => {
     if (!repo) return false
     if (await insert(targetId, text, repo.id) === false) {
       // A detached tool window also returns false when the person cancels.
@@ -1461,6 +1464,9 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     return () => { currentNotesScope.current = null }
   }, [notesScope])
 
+  const promptTargetId = useRef<string | undefined>(undefined)
+  useLayoutEffect(() => { promptTargetId.current = promptTarget?.id }, [promptTarget?.id])
+
   const [reattaching, setReattaching] = useState(false)
   const notesBusy = askingQuestion || requestingNotes || reattaching
   const verifyUnavailable = !toolTabId || !notesReady ? 'Wait for the notes to load.'
@@ -1490,6 +1496,27 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       })
     }
     void keepSubscribed(send()).catch(cause => reportActionError(cause, owner, 'diff')).finally(() => setRequestingNotes(false))
+  }
+
+  const explainAll = (): void => {
+    if (!repo || !promptTarget || !canUseGitNotes || notesBusy) return
+    const owner = { id: repo.id, key: repo.relativePath }
+    const { id: targetId, title } = promptTarget
+    if (!toolTabId) { updateFeedback(owner.id, { area: 'files', error: 'Open this repository in a Git tab to add notes.' }); return }
+    updateFeedback(owner.id, { area: 'files' })
+    setRequestingNotes(true)
+    const send = async (): Promise<void> => {
+      const outcome = await window.copilotDesktop.gitNotesExplainAll(profileId, owner.id, toolTabId, targetId)
+      await applyGitNotesRequestOutcome(outcome, title, `all changes in ${repo.name}`, {
+        // The request names its repository, so the open file does not matter.
+        isSame: () => promptTargetId.current === targetId,
+        paste: prompt => pasteContext(targetId, prompt, 'files'),
+        clearCursor: () => undefined,
+        setNotice: notice => updateFeedback(owner.id, { area: 'files', notice }),
+        setError: error => updateFeedback(owner.id, { area: 'files', error }),
+      }, 'Explain all changes')
+    }
+    void keepSubscribed(send()).catch(cause => reportActionError(cause, owner, 'files')).finally(() => setRequestingNotes(false))
   }
 
   const reattachNote = async (note: GitDiffNote, side: DiffNoteSide, startLine: number, endLine: number): Promise<boolean> => {
@@ -2150,6 +2177,12 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                   {feedbackAt('files')}
                   {currentStatus && merging && !conflicted && <p className="git-message" role="status">Merge in progress. Enter a commit message to finish the merge.</p>}
                   {currentStatus && !merging && currentStatus.totalEntries === 0 && <p className="git-message" role="status">Nothing to commit. The working tree is clean.</p>}
+                  {currentStatus && currentStatus.totalEntries > 0 && (
+                    <GitNotesOverview key={JSON.stringify([profileId, repo.id])} profileId={profileId} repoId={repo.id} folder={repo.folder} active={active}
+                      changeCount={currentStatus.totalEntries} refreshKey={JSON.stringify([repo.generation, repo.contentStamp, repo.headOid])}
+                      busy={notesBusy} unavailable={gitNotesUnavailable} targetTitle={promptTarget?.title} onExplain={explainAll}
+                      onOpen={(path, staged) => { if (stateKey) setSelection({ repoId: stateKey, path, staged }) }} />
+                  )}
                   {currentStatus && (
                     <div className="git-files" onKeyDown={event => {
                       if (event.key === 'Escape' && pathFilter) {

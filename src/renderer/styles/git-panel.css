@@ -261,6 +261,14 @@
 .git-diff-notes-unanchored summary:focus-visible { outline: 2px solid #4f88ff; outline-offset: -2px; }
 .git-diff-notes-bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 8px; border-top: 1px solid #252a33; font-size: 11px; color: #929baa; }
 .git-diff-notes-bar button { padding: 4px 9px; font-size: 11px; }
+.git-notes-overview { padding: 6px 8px; border-bottom: 1px solid #252a33; font-size: 12px; }
+.git-notes-overview button { padding: 3px 8px; font-size: 11px; }
+.git-notes-overview-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.git-notes-overview p { margin: 4px 0; }
+.git-notes-summary-text { max-height: 14em; overflow-y: auto; scrollbar-width: thin; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
+.git-notes-missing summary { cursor: pointer; }
+.git-notes-missing ul { margin: 4px 0; padding-left: 18px; }
+.git-notes-overview .git-notes-missing-file { padding: 0; border: 0; background: none; color: #7f9fd6; text-align: left; overflow-wrap: anywhere; }
 .git-notes-limit { flex: none; max-height: 40%; overflow-y: auto; scrollbar-width: thin; font-size: 11px; }
 .git-notes-limit button { padding: 3px 8px; font-size: 11px; }
 .git-notes-limit details { margin: 0 8px 6px; }

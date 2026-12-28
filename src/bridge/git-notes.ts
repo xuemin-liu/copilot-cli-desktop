@@ -18,6 +18,11 @@ export interface GitNotesBridge {
   gitNotesReattach(report: import('../main/git-diff-notes.js').GitDiffContextReport, request: import('../main/git-diff-notes.js').GitNoteReattachment): Promise<void>
   gitNotesDeleteQuestion(profileId: string, repoId: string, path: string, staged: boolean, noteId: string, questionId: string): Promise<boolean>
   gitNotesRequest(report: import('../main/git-diff-notes.js').GitDiffContextReport, tabId: string, refresh?: import('../main/git-note-refresh.js').GitNoteRefreshRequest): Promise<import('../main/git-diff-notes.js').GitNotesRequestOutcome>
+  /** Ask the session to explain everything uncommitted in one repository, file by file and as a whole. */
+  gitNotesExplainAll(profileId: string, repoId: string, toolTabId: string, tabId: string): Promise<import('../main/git-diff-notes.js').GitNotesRequestOutcome>
+  /** The summary, and which changes no current note explains. Reads every changed file. */
+  gitNotesOverview(profileId: string, repoId: string): Promise<import('../main/git-notes-review.js').GitNotesOverview>
+  gitNotesClearSummary(profileId: string, repoId: string): Promise<void>
   gitLineAsk(report: import('../main/git-diff-notes.js').GitDiffContextReport, tabId: string, anchor: import('../main/git-diff-notes.js').GitLineAnchor, question: string): Promise<import('../main/git-diff-notes.js').GitLineAskOutcome>
   gitNotesAsk(request: import('../main/git-diff-notes.js').GitNoteAskRequest): Promise<import('../main/git-diff-notes.js').GitNoteAskOutcome>
   onGitNotesChanged(listener: (payload: import('../main/git-diff-notes.js').GitDiffNotesChangedEvent) => void): () => void
@@ -36,6 +41,9 @@ export const gitNotesBridge = ({ ipcRenderer, listen }: DesktopBridgeParts): Git
   gitNotesReattach: (report, request) => ipcRenderer.invoke('desktop:git-notes-reattach', report, request),
   gitNotesDeleteQuestion: (profileId, repoId, path, staged, noteId, questionId) => ipcRenderer.invoke('desktop:git-notes-delete-question', profileId, repoId, path, staged, noteId, questionId),
   gitNotesRequest: (report, tabId, refresh) => ipcRenderer.invoke('desktop:git-notes-request', report, tabId, refresh),
+  gitNotesExplainAll: (profileId, repoId, toolTabId, tabId) => ipcRenderer.invoke('desktop:git-notes-explain-all', profileId, repoId, toolTabId, tabId),
+  gitNotesOverview: (profileId, repoId) => ipcRenderer.invoke('desktop:git-notes-overview', profileId, repoId),
+  gitNotesClearSummary: (profileId, repoId) => ipcRenderer.invoke('desktop:git-notes-clear-summary', profileId, repoId),
   gitLineAsk: (report, tabId, anchor, question) => ipcRenderer.invoke('desktop:git-line-ask', report, tabId, anchor, question),
   gitNotesAsk: request => ipcRenderer.invoke('desktop:git-notes-ask', request),
   onGitNotesChanged: (listener) => listen('desktop:git-notes-changed', listener),

@@ -71,6 +71,7 @@ function makeFixture(userData: string) {
   ])
   const sharedAccess = new Set<string>(['session-a'])
   const closedSessions = new Set<string>()
+  let sessionFolder: string | null = null
   const changed: GitDiffNotesChangedEvent[] = []
   /** Git reads that main holds itself, by subscriber. */
   const held = new Set<number>()
@@ -85,6 +86,7 @@ function makeFixture(userData: string) {
     tabOwner: (_profileId, toolTabId) => tabs.get(toolTabId) ?? null,
     canAccessSharedTab: (sessionId) => sharedAccess.has(sessionId),
     sessionExists: (sessionId) => !closedSessions.has(sessionId),
+    sessionFolder: () => sessionFolder,
     openReads: async (_profileId, subscriberId) => {
       held.add(subscriberId)
       return { repos: [{ id: 'repo-1', folder: '/repo/demo' }] } as GitProjectView
@@ -1484,7 +1486,7 @@ test('a scoped WSL list/add refresh replaces outdated explanations and supports 
     notes: lines.map(startLine => ({ side: 'new', startLine, body: 'A fresh explanation' })),
   }) as Promise<{ added: GitDiffNote[]; skipped: { reason: string }[] }>
   const first = await batch([10, 11, 12])
-  assert.deepEqual(first.skipped.map(s => s.reason), ['not-an-uncovered-addition'])
+  assert.deepEqual(first.skipped.map(s => s.reason), ['not-an-uncovered-change'])
   assert.deepEqual(first.added.map(n => n.startLine), [11, 12])
   fx.service.reportDiffContext(10, null, fx.report)
   assert.equal((await batch([12])).skipped[0]?.reason, 'already-noted')
@@ -1748,7 +1750,7 @@ test('uncovered refresh checks actual addition markers when masking spans two li
   fx.setDiff(mixed)
   const original = await fx.service.prepareRefresh(10, fx.report, session[0], session[2],
     { mode: 'uncovered', diffHash: displayedHash(mixed) })
-  assert.equal((await fx.add(1, 2, original.scope.contextId)).skipped[0]?.reason, 'not-an-uncovered-addition')
+  assert.equal((await fx.add(1, 2, original.scope.contextId)).skipped[0]?.reason, 'not-an-uncovered-change')
 
   const text = additions('properties:', '  token:', '    type: string', 'other: 1')
   fx.setDiff(text)
@@ -1761,6 +1763,19 @@ test('uncovered refresh checks actual addition markers when masking spans two li
   assert.equal(current.location, undefined)
   assert.match(current.quote, /\[REDACTED\]/)
   assert.equal((await fx.add(2, 3, scope.contextId)).skipped[0]?.reason, 'already-noted')
+})
+
+test('uncovered refresh explains lines that were only deleted, once', async t => {
+  const fx = await notebook(t)
+  const text = '@@ -1,4 +1,2 @@\n keep\n-  checkAccess(user)\n-  audit(user)\n end'
+  fx.setDiff(text)
+  const { scope } = await fx.service.prepareRefresh(10, fx.report, session[0], session[2],
+    { mode: 'uncovered', diffHash: displayedHash(text) })
+  const add = (startLine: number, endLine: number) => fx.service.handleCliRequest(...session, { action: 'add', contextId: scope.contextId,
+    notes: [{ side: 'old', startLine, endLine, body: 'Access is no longer checked' }] }) as Promise<{ added: GitDiffNote[]; skipped: { reason: string }[] }>
+  assert.equal((await add(1, 2)).skipped[0]?.reason, 'invalid-line-range', 'shared context is not on the old side')
+  assert.equal((await add(2, 3)).added[0]?.side, 'old')
+  assert.equal((await add(3, 3)).skipped[0]?.reason, 'already-noted')
 })
 
 test('uncovered refresh skips a shifted multi-line masked quote but accepts an unrelated addition', async t => {
