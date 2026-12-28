@@ -56,18 +56,16 @@ import type {
 } from './types.js'
 import {
   broadcastState,
+  deliveryTiming,
   desktopConfig,
   guestDeps,
   guestMailbox,
   guestMcp,
-  linuxReviews,
   meetingGitRunner,
   meetingHub,
   meetingOutbox,
   meetingReviewers,
   tabsState,
-  tempReviewers,
-  tieredReviews,
   writeAppLog,
   wsl,
 } from './main.js'
@@ -76,6 +74,13 @@ import {
   reviewReservations,
 } from './main-workflow-stores.js'
 import { launchMeetingReviewerSeatNow } from './main-reviewer-seats.js'
+import {
+  assertReviewerStopped,
+  closeLinuxReviewer,
+  hiddenReviewerSlotsInUse,
+  holdLinuxReviewer,
+  reviewerSeatReserved,
+} from './main-reviewer-capacity.js'
 import {
   managedTabs,
   shuttingDown,
@@ -97,7 +102,6 @@ import {
 } from './main-meeting-delivery.js'
 import {
   guestRoot,
-  linuxPulls,
   meetingCapacityError,
   type MeetingRoster,
   meetingRoster,
@@ -110,37 +114,13 @@ import { forgetMeetingSession } from './main-meeting-commands.js'
 import { resolveMcpWorkspaceAndTab } from './main-pr-reviewers.js'
 
 export function pullSeatReserved(group: TempReviewerGroup, seat: TempReviewerSeat): boolean {
-  return seat.tabId !== null || seat.lifecycle === 'starting' || (linuxPulls.has(group) && seat.lifecycle === 'running')
+  return group.stage !== 'ended' && reviewerSeatReserved(seat)
 }
 
-/** Count every tab, including failed seats kept for Peek. During a replacement the old tab
- * can still be closing after its seat switched to starting. They hold one reservation. */
-export function hiddenReviewerSlotsInUse(): number {
-  const occupied = new Set<string>()
-  let used = tieredReviews.slots() + (linuxReviews?.slots().length ?? 0)
-  for (const { tempReviewer } of tabsState.tabs) {
-    if (!tempReviewer) continue
-    used++
-    occupied.add(`${tempReviewer.groupId}:${tempReviewer.seatId}`)
-  }
-  for (const group of tempReviewers.list()) {
-    if (group.stage === 'ended') continue
-    for (const seat of group.requiredSeats.values()) {
-      if (pullSeatReserved(group, seat) && !occupied.has(`${group.id}:${seat.id}`)) used++
-    }
-  }
-  for (const group of meetingReviewers.list()) {
-    if (group.stage === 'ended') continue
-    for (const seat of group.seats.values()) {
-      if ((seat.lifecycle === 'starting' || seat.lifecycle === 'joined') && !occupied.has(`${group.id}:${seat.id}`)) used++
-    }
-  }
-  return used
-}
-
-export function reviewerCapacityError(requested: number, listSize?: number): string | null {
-  return hiddenSlotError(hiddenReviewerSlotsInUse(), desktopConfig.hiddenReviewerSlots, requested)
-    ?? (listSize === undefined ? null : reviewerListError(listSize, desktopConfig))
+export function reviewerCapacityError(requested: number, listSize?: number, onSlotWait?: () => void): string | null {
+  const slots = hiddenSlotError(hiddenReviewerSlotsInUse(), desktopConfig.hiddenReviewerSlots, requested)
+  if (slots) onSlotWait?.()
+  return slots ?? (listSize === undefined ? null : reviewerListError(listSize, desktopConfig))
 }
 
 export function meetingPlaceProblem(meetingId: string, view?: MeetingView): string | null {
@@ -274,6 +254,7 @@ export async function releaseMeetingReviewerSeat(
     meetingHub.leave(guestSeatId)
     void rm(guestSeatFolder(guestRoot(), guestSeatId), { recursive: true, force: true }).catch(() => {})
   }
+  if (linux || (seat.tabId && !options.keepTab)) broadcastState()
   await linux
   if (options.keepTab) return
   if (!options.fromCloseTab) {
@@ -337,9 +318,11 @@ async function teardownMeetingReviewerSeats(seats: readonly MeetingReviewerSeat[
 export function reapMeetingReviewers(): void {
   for (const group of meetingReviewers.list()) {
     if (group.stage === 'ended' || meetingHub.isOpen(group.meetingId)) continue
+    deliveryTiming?.mark(group.hostTabId, 'plan-settled')
     const seats = meetingReviewers.end(group.id, 'closed')
     revokeMeetingReviewerSeats(seats, 'The meeting is closed.')
     void teardownMeetingReviewerSeats(seats, 'The meeting is closed.')
+      .then(() => deliveryTiming?.mark(group.hostTabId, 'plan-release'))
   }
 }
 
@@ -418,10 +401,10 @@ export function resolveMeetingHostTab(tabId: string): { ok: true; profile: Works
   return { ok: true, profile, hostTab: tab, checkoutFolder: managedTabs.get(tab.id)?.session.sessionCwd ?? tab.worktree?.path ?? tab.launchWorktreePath ?? profile.path }
 }
 
-export async function meetingPreflight(profile: WorkspaceProfile, local: boolean): Promise<string | null> {
+export async function meetingPreflight(profile: WorkspaceProfile, local: boolean, hostTabId?: string): Promise<string | null> {
   try {
     const { reviewers } = await meetingRoster(profile)
-    return meetingCapacityError(reviewers.length, 0)
+    return meetingCapacityError(reviewers.length, 0, hostTabId)
       ?? (local && localReviewNeedsTools(reviewers) && !guestMcp.url() ? 'Desktop meeting tools are unavailable.' : null)
   } catch (error) { return error instanceof Error ? error.message : 'Could not resolve reviewers.' }
 }
@@ -450,7 +433,7 @@ export async function prepareMcpReview(tag: string | null, folder: string | null
   if (!tag || !host) return 'Start reviewers from a running Desktop project tab.'
   if (folder && !await isSameFolder(host.folder, folder)) return 'Use the checkout of the current Desktop tab.'
   const settings = reviewSettings(host.profile)
-  const problem = await meetingPreflight(host.profile, local)
+  const problem = await meetingPreflight(host.profile, local, local ? undefined : host.id)
   if (problem) return problem
   const current = (seat: GuestSeat) => {
     if (!host.current()) return false
@@ -515,7 +498,7 @@ export async function startMeetingReviewers(options: { meetingId: string; deskto
   }
   const { reviewers, allowAll } = roster
   if (!meetingHub.isOpen(meetingId)) { meetingHub.release(meetingId); return 'The meeting closed before its reviewers could start.' }
-  const limit = meetingCapacityError(reviewers.length, meetingReviewerPlacesUsed(meetingId))
+  const limit = meetingCapacityError(reviewers.length, meetingReviewerPlacesUsed(meetingId), resolved.hostTab?.id)
   if (limit) return refuse(limit)
   let group: MeetingReviewerGroup
   try {
@@ -525,6 +508,7 @@ export async function startMeetingReviewers(options: { meetingId: string; deskto
     meetingHub.release(meetingId)
     throw error
   }
+  if (!chat && !options.localReview) deliveryTiming?.mark(group.hostTabId, 'plan-start')
   broadcastState()
   void runMeetingReviewers(group, profile, options.wsl?.pin).catch((error) => {
     const reason = error instanceof Error ? error.message : String(error)
@@ -600,19 +584,20 @@ export async function launchLinuxReviewer(group: MeetingReviewerGroup, seat: Mee
   const client = wsl.reviewer({ ...profile.wsl, root: group.projectPath }, () => {
     if (opened) failed(new Error('Linux reviewer disconnected. Retry the seat.'))
   })
+  let release: ((confirmed: boolean) => void) | undefined
   let checkout = '/tmp/copilot-local-review-*'
   const close = async () => {
     controller.abort()
-    try { if (sent) await client.call({ op: 'reviewer-close' }) }
-    catch {
+    await closeLinuxReviewer(client, sent, release, () => {
       const message = 'Could not confirm Linux reviewer cleanup in ' + profile.wsl!.name + '. Inspect ' + checkout + '.'
       group.notice = message
       operationNotice(message)
       void writeAppLog(message).catch(() => {})
-    } finally { client.close() }
+    })
   }
   let stopping: Promise<void> | undefined
   seat.stopLinux = () => stopping ??= close()
+  release = holdLinuxReviewer(group, seat)
   const { model, reasoningEffort } = seat.cli === 'copilot' ? seat.launch : seat.config
   const reviewer = { id: seat.id, cli: seat.cli, ...(model ? { model } : {}), ...(reasoningEffort ? { reasoningEffort } : {}) }
   const path = await client.call('code' in review ? { op: 'reviewer-open', code: review.code, reviewer, ...(hostHead ? { hostHead } : {}) }
@@ -621,6 +606,7 @@ export async function launchLinuxReviewer(group: MeetingReviewerGroup, seat: Mee
     sent = true
   })
   opened = true
+  sent = true
   if (typeof path !== 'string' || !/^\/tmp\/copilot-local-review-[a-zA-Z0-9]{6}$/.test(path)) throw new Error('Invalid Linux reviewer checkout.')
   checkout = path
   await validate()
@@ -850,10 +836,11 @@ function retryMeetingReviewer(group: MeetingReviewerGroup, seatId: string, calle
   if (group.wslReviewCurrent?.() === false) throw new Error('The WSL host or reviewer settings changed. Start a new review.')
   const profile = desktopConfig.profiles.find((candidate) => candidate.id === group.profileId)
   if (!profile) throw new Error('Workspace profile is no longer available')
-  // A seat that still has its tab keeps that slot through the retry; one without a tab needs a free one, like a start.
+  // Peek can outlive its process. Claim any additional capacity before replacing the seat.
   const current = group.seats.get(seatId)
-  if (current && current.lifecycle !== 'starting' && current.lifecycle !== 'joined') {
-    const error = reviewerCapacityError(current.tabId === null ? 1 : 0) ?? meetingPlaceProblem(group.meetingId)
+  if (current && current.lifecycle !== 'starting') {
+    const error = reviewerCapacityError(reviewerSeatReserved(current) ? 0 : 1)
+      ?? (current.lifecycle === 'joined' ? null : meetingPlaceProblem(group.meetingId))
     if (error) throw new Error(error)
   }
   const { previous, next } = meetingReviewers.replace(group.id, seatId, caller)
@@ -867,6 +854,7 @@ async function restartMeetingReviewer(group: MeetingReviewerGroup, previous: Mee
     if (group.wslReviewCurrent?.() === false) throw new Error('The WSL host disconnected.')
     if (group.stage === 'ended' || group.seats.get(next.id) !== next || next.lifecycle !== 'starting'
       || shuttingDown() || !meetingHub.isOpen(group.meetingId)) return
+    assertReviewerStopped(next)
     await launchMeetingReviewerSeat(group, next, profile)
   } catch (error) {
     if (meetingReviewers.failSeat(next, next.generation, error instanceof Error ? error.message : String(error))) {

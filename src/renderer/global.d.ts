@@ -8,6 +8,7 @@ import type { PermissionPreset } from '../main/permission-presets.js'
 import type { ResumeMode } from '../main/resume-args.js'
 import type { NewSessionOptions } from '../main/session-name.js'
 import type { ReviewerEntry } from '../main/reviewer-settings.js'
+import type { ReviewerUsage } from '../main/reviewer-slots.js'
 import type { ReviewTier, TieredReviewSettings } from '../main/tiered-review-settings.js'
 import type { WslDirectory, WslDistribution } from '../main/wsl-location.js'
 import type { WslToolInfo, WslToolPreferences } from '../main/wsl-tools.js'
@@ -328,8 +329,7 @@ export interface CopilotDesktopBridge {
   onTabExit(listener: (payload: TabExitPayload) => void): () => void
 }
 
-export interface DesktopSettingsSnapshot extends DesktopPreferences {
-  hiddenReviewerSlotsInUse: number
+export interface DesktopSettingsSnapshot extends DesktopPreferences, ReviewerUsage {
   workspaceDefaults: WorkspaceDefaults
   workspaceRevision: string
   settingsWarning?: string
@@ -434,7 +434,7 @@ export interface CopilotDesktopSettingsBridge {
   addCopilotMcp(name: string, url: string, transport: 'http' | 'sse'): Promise<DesktopSettingsSnapshot>
   openCopilotConfig(): Promise<void>
   onUpdateStateChanged(listener: (state: DesktopSettingsSnapshot['update']) => void): () => void
-  onReviewerUsageChanged(listener: (used: number) => void): () => void
+  onReviewerUsageChanged(listener: (usage: ReviewerUsage) => void): () => void
   onPreferencesChanged(listener: (preferences: DesktopPreferences) => void): () => void
   onCodexUpdateChanged(listener: (state: CodexUpdateState) => void): () => void
   onCopilotStateChanged(

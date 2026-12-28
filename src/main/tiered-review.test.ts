@@ -257,11 +257,13 @@ test('shared admission rejects missing capacity and retains the reservation acro
       if (entry.id !== 'verify') { started++; return { message: reviewResponse } }
       assert.equal(started, reviewers.length)
       assert.equal(runs.slots(), 2)
+      assert.deepEqual(runs.reservations(), [{ id: runs.views()[0]!.id, phase: 'checking', slots: 2 }])
       assert.ok('context' in packet)
       return { message: '{"decisions":[{"id":1,"verdict":"confirmed","reason":"The caller must validate first","path":"head:src/helpers.ts","quote":"return value.trim()"}]}' }
     },
   })
   await until(() => !runs.hasActive())
+  assert.deepEqual(runs.reservations(), [])
   assert.equal(candidate(runs).findings[0]?.decision?.verdict, 'confirmed')
   assert.equal(candidate(runs).freshness, 'current')
 })

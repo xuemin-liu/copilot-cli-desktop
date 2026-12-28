@@ -39,6 +39,7 @@ Run long builds and test suites in the background when available so you can answ
 If there is no unaddressed reviewer feedback yet (and no current-head approval), record the observed comment watermarks, start your waiter if available, and wait for reviewer feedback. Otherwise:
 
 1. Read the PR's open/closed state, source branch, exact `head` and `base` SHAs, and **all** paginated reviews, inline comments/threads, and conversation comments in full.
+   - Verify the source and target repositories, branch names and live branch tips again before pushing or accepting approvals. The target branch tip is the base even if `pull.base.sha` lags. Refresh any disagreement with origin. A retarget or a moved tip requires fresh review on the verified pair.
 2. Triage every unmarked reviewer point against the current codebase:
    - Answer material questions or verification limits with evidence where possible. Treat a **Suspected** issue as a question. Check the claim before making any change. An unanswered verification gap never counts as approval.
    - **Valid**: implement the smallest clean root-cause fix and add or update meaningful tests for behavior changes.
@@ -47,6 +48,7 @@ If there is no unaddressed reviewer feedback yet (and no current-head approval),
 3. Run the project's required local typecheck and build checks. Run only tests relevant to the changed functionality by default, selecting specific test files or cases for changed code and affected callers. After a minor review fix, rerun only tests affected by that fix. Run full regression suites locally only when explicitly requested, explicitly required by the repository for local validation, or justified by changes to shared infrastructure. State the justification in the PR. A documented default test command alone does not require a full local suite. Suites required in CI run in CI.
    - Failures in required local checks, related failures and failures whose relevance is uncertain block the commit. Confirm unrelated pre-existing test failures with evidence, such as the same failure on the base revision. Record the failing check, command, base SHA and evidence in the PR description or a `🤖 ` author comment. Avoid repeated investigation unless the failure, affected code or evidence changes.
    - Use local validation as your gate unless asked to wait on CI. Required CI checks and merge protections remain enforced.
+   - Include cheap repository-defined checks relevant to the changes before each push.
 4. Immediately before pushing, re-check that the PR is still open and check whether the remote source branch moved; if it moved, integrate cleanly without force-pushing or discarding others' commits. Commit and `git push` to the PR's source branch and record the exact pushed full SHA.
 5. **Prefix every author comment or thread reply with `🤖 `** (including fixes, already-fixed notes, and reasoned rebuttals), citing what changed and the pushed commit SHA. Write reply payloads to a temporary file rather than interpolating Markdown into shell commands, verify the reply landed on the PR host, and remove temporary files.
 

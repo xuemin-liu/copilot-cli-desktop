@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { JSX } from 'react'
 import type { DiffNoteSide, GitDiffNote, GitLineAnchor } from '../../main/git-diff-notes.js'
 import { regenerationBlocker } from '../../main/git-note-refresh.js'
@@ -6,6 +6,7 @@ import type { GitDiffView as GitDiff } from '../../main/git-types.js'
 import { isMac } from '../platform.js'
 import { diffChangeSignature, diffLineKind, MAX_RENDERED_LINES, numberDiffLines } from '../../main/git-diff-lines.js'
 import type { DiffLineKind, NumberedDiffLine } from '../../main/git-diff-lines.js'
+import { DiffViewport, type ChangeNavigation } from './GitDiffNavigation.js'
 
 export { diffChangeSignature, diffLineKind, MAX_RENDERED_LINES, numberDiffLines }
 export type { DiffLineKind, NumberedDiffLine }
@@ -549,8 +550,9 @@ function selectedCursor(root: HTMLElement, range: Range, rows: NumberedDiffLine[
   return selectedDiffRows(rows, start, end)
 }
 
-export function GitDiffView({ diff, comments, notes, cursor, onCursor }: {
+export function GitDiffView({ diff, comments, notes, cursor, onCursor, navigation }: {
   diff: GitDiff; comments?: DiffCommentsProps; notes?: DiffNotesProps; cursor?: DiffCursor | null; onCursor?: (anchor: DiffCursor) => void
+  navigation?: ChangeNavigation
 }): JSX.Element {
   const [localDraft] = useState(createCommentDraft)
   const draft = comments?.draft ?? localDraft
@@ -565,6 +567,10 @@ export function GitDiffView({ diff, comments, notes, cursor, onCursor }: {
   const [localDrafts] = useState(createNoteDrafts)
   const noteDrafts = notes?.drafts ?? localDrafts
   const root = useRef<HTMLPreElement>(null)
+  const { lineCount, shown } = useMemo(() => {
+    const lines = diff.kind === 'text' ? diff.text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n') : []
+    return { lineCount: lines.length, shown: numberDiffLines(lines.slice(0, MAX_RENDERED_LINES)) }
+  }, [diff.kind, diff.text])
   const dragging = useRef<{ diff: GitDiff; x: number; y: number } | null>(null)
   const captured = useRef(false)
   useEffect(() => {
@@ -600,9 +606,7 @@ export function GitDiffView({ diff, comments, notes, cursor, onCursor }: {
     if (!notes?.items.length) return notice
     return <div className="git-diff">{notice}<OtherNotes notes={notes} items={[...notes.items]} drafts={noteDrafts} lines={shownKeys} /></div>
   }
-  const lines = diff.text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n')
-  const shown = numberDiffLines(lines.slice(0, MAX_RENDERED_LINES))
-  const cutOff = lines.length > shown.length || diff.truncated
+  const cutOff = lineCount > shown.length || diff.truncated
   for (const line of shown) {
     const key = diffCommentKey(line)
     if (key !== null) shownKeys.set(key, line)
@@ -626,7 +630,7 @@ export function GitDiffView({ diff, comments, notes, cursor, onCursor }: {
         {diff.added !== null && <span className="git-diff-added">+{diff.added}</span>}
         {diff.deleted !== null && <span className="git-diff-deleted">−{diff.deleted}</span>}
       </div>
-      <pre ref={root} tabIndex={-1} className="git-diff-lines" style={{ userSelect: 'text' }}>
+      <DiffViewport root={root} rows={shown} navigation={navigation} truncated={cutOff}>
         {shown.map((line, index) => {
           const key = diffCommentKey(line)
           const existing = key !== null ? comments?.items.get(key) : undefined
@@ -666,11 +670,11 @@ export function GitDiffView({ diff, comments, notes, cursor, onCursor }: {
             </span>
           )
         })}
-      </pre>
+      </DiffViewport>
       {notes && <OtherNotes notes={notes} items={unanchoredNotes} drafts={noteDrafts} lines={shownKeys} />}
       {cutOff && (
         <p className="git-diff-notice" role="status">
-          {lines.length > shown.length ? `Showing the first ${shown.length.toLocaleString()} of ${lines.length.toLocaleString()} lines.` : 'The diff is larger than the panel reads, so it ends early.'}
+          {lineCount > shown.length ? `Showing the first ${shown.length.toLocaleString()} of ${lineCount.toLocaleString()} lines.` : 'The diff is larger than the panel reads, so it ends early.'}
           {comments ? ' Lines past this point cannot be commented on.' : ''}
         </p>
       )}

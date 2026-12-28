@@ -976,6 +976,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const [diff, setDiff] = useState<{ key: string; scope: string; value: GitDiff } | null>(null)
   const [diffFailure, setDiffFailure] = useState<{ key: string; message: string } | null>(null)
   const [wholeFile, setWholeFile] = useState(readWholeFile)
+  const [changeToolbar, setChangeToolbar] = useState<HTMLSpanElement | null>(null)
   const [listShare, setListShare] = useState(readListShare)
   const changesRef = useRef<HTMLDivElement>(null)
   const [cursor, setCursor] = useState<{ scope: string; diffText: string; anchor: DiffCursor; id: number; declined: boolean } | null>(null)
@@ -2219,19 +2220,24 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                       <div className="git-diff-head">
                         <span className="git-diff-path" title={selection.path}>{selection.path}</span>
                         <span className="git-diff-side">{selection.staged ? 'staged' : 'working tree'}</span>
-                        <button type="button" className="git-diff-whole-file" aria-pressed={wholeFile} onClick={toggleWholeFile}
-                          title={wholeFile ? 'Show only the changes and the lines around them' : 'Show the whole file with the changes in place'}>
-                          Whole file
-                        </button>
-                        <button type="button" className="git-diff-open-file" onClick={openSelectedFile} title="Open this file in a File tab">Open file</button>
-                        <button type="button" className="git-diff-add-notes" disabled={!canUseGitNotes || !diffReady || notesBusy} onClick={() => requestAiNotes()}
-                          title={canUseGitNotes ? `Ask “${promptTarget?.title}” to add AI notes explaining the changed code without editing source files` : gitNotesUnavailable}>
-                          {requestingNotes ? 'Asking…' : 'Add notes'}
-                        </button>
-                        <button type="button" className="git-diff-add-prompt" disabled={!canInsert || !diffReady} onClick={addToPrompt}
-                          title={canInsert ? `Put this diff in the prompt box of “${promptTarget?.title}”` : noPromptTarget}>
-                          Add to prompt
-                        </button>
+                        <span className="git-diff-mode">
+                          <button type="button" className="git-diff-whole-file" aria-pressed={wholeFile} onClick={toggleWholeFile}
+                            title={wholeFile ? 'Show only the changes and the lines around them' : 'Show the whole file with the changes in place'}>
+                            Whole file
+                          </button>
+                          {wholeFile && <span ref={setChangeToolbar} className="git-change-tools" />}
+                        </span>
+                        <span className="git-diff-file-actions">
+                          <button type="button" className="git-diff-open-file" onClick={openSelectedFile} title="Open this file in a File tab">Open file</button>
+                          <button type="button" className="git-diff-add-notes" disabled={!canUseGitNotes || !diffReady || notesBusy} onClick={() => requestAiNotes()}
+                            title={canUseGitNotes ? `Ask “${promptTarget?.title}” to add AI notes explaining the changed code without editing source files` : gitNotesUnavailable}>
+                            {requestingNotes ? 'Asking…' : 'Add notes'}
+                          </button>
+                          <button type="button" className="git-diff-add-prompt" disabled={!canInsert || !diffReady} onClick={addToPrompt}
+                            title={canInsert ? `Put this diff in the prompt box of “${promptTarget?.title}”` : noPromptTarget}>
+                            Add to prompt
+                          </button>
+                        </span>
                       </div>
                       {feedbackAt('diff')}
                       {notesReady && aiNotes.withheldReason && (
@@ -2241,6 +2247,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                       {!diffError && selectedEntry === null && currentStatus?.truncated && <p className="git-message" role="status">This file is outside the displayed changes.</p>}
                       {diff && diff.scope === diffScope && (
                         <GitDiffView key={diff.scope} diff={diff.value} cursor={activeCursor}
+                          {...(wholeFile ? { navigation: { toolbar: changeToolbar, ready: diffReady } } : {})}
                           {...(detached || !diffReady ? {} : { onCursor: (anchor: DiffCursor) => setCursor({ scope: cursorScope, diffText: diff.value.text, anchor, id: ++cursorSequence.current, declined: false }) })}
                           comments={{ refreshing: !diffReady, draft: commentDraft, scope: commentScope, askUnavailable,
                             onAskLine: ({ side, line, quote }, question) => keepSubscribed(askQuestion({ kind: 'line', side, line, text: quote }, question)),

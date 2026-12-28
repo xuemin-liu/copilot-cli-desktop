@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { lstat, mkdir, readFile, readdir, stat } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
+import { CheckoutFailure } from './checkout-failure.js'
 import type { GitRunner } from './git-runner.js'
 import { githubRemoteRepository, type GithubSnapshot } from './workflow-github.js'
 import { reviewerDeniedPaths, writeReviewerHome, verifyReviewerHome, type ReviewerPathRoots } from './pr-reviewer-sandbox.js'
@@ -263,12 +264,15 @@ const localRepoLocks = new Map<string, Promise<void>>()
 const originFetchLocks = new Map<string, Promise<void>>()
 
 async function repoLockKey(
-  runner: GitRunner,
+  runner: Pick<GitRunner, 'run'>,
   cwd: string,
   prefix: readonly string[] = [],
   signal?: AbortSignal,
 ): Promise<string> {
-  const raw = await git(runner, cwd, [...prefix, 'rev-parse', '--path-format=absolute', '--git-common-dir'], 'read', signal).catch(() => '')
+  const raw = await git(runner, cwd, [...prefix, 'rev-parse', '--path-format=absolute', '--git-common-dir'], 'read', signal).catch(error => {
+    if (error instanceof CheckoutFailure) throw error
+    return ''
+  })
   const resolved = raw ? await realPath(resolve(cwd, raw)) : await realPath(resolve(cwd))
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved
 }
@@ -324,7 +328,7 @@ async function withKeyLock<T>(
  * Slow network fetches stay outside this lock.
  */
 export async function withLocalGitWorktreeLock<T>(
-  runner: GitRunner,
+  runner: Pick<GitRunner, 'run'>,
   cwd: string,
   fn: () => Promise<T>,
   options?: ReviewLaunchAbortOptions,
@@ -347,7 +351,7 @@ function throwIfLaunchCancelled(options?: ReviewLaunchAbortOptions): void {
 }
 
 async function git(
-  runner: GitRunner,
+  runner: Pick<GitRunner, 'run'>,
   cwd: string,
   args: readonly string[],
   kind: 'read' | 'write' | 'network' = 'write',
@@ -626,6 +630,13 @@ export async function prepareAgnosticReviewWorktree(
   }, options)
   area.gitdir = await git(runner, area.project, ['-C', area.checkout, 'rev-parse', '--absolute-git-dir'], 'read', options?.signal)
   area.commonDir = await git(runner, area.project, ['rev-parse', '--path-format=absolute', '--git-common-dir'], 'read', options?.signal)
+  await verifyReviewCheckout(runner, area, head, base, options?.signal)
+}
+
+async function verifyReviewCheckout(runner: GitRunner, area: Pick<ReviewerArea, 'checkout' | 'gitdir' | 'root'>, head: string, base: string, signal?: AbortSignal): Promise<void> {
+  const revisions = await git(runner, area.root, reviewGit(area, ['rev-parse', 'HEAD', `${base}^{commit}`]), 'read', signal)
+  const [checkedOut, target] = revisions.split(/\r?\n/)
+  if (checkedOut !== head || target !== base) throw new Error('The reviewer checkout does not match the requested head and base.')
 }
 
 /** The private repo is the registered worktree owner even on recovery after a crash. */
@@ -698,8 +709,8 @@ export async function refreshAgnosticReviewWorktree(
   if (REVIEW_REF.test(area.ref)) {
     await withLocalGitWorktreeLock(runner, area.root, () => git(runner, area.root, reviewGit(area, ['update-ref', area.ref, head]), 'write'), undefined, reviewGit(area, []))
   }
-  if (current === head) return head
-  await git(runner, area.root, reviewGit(area, ['checkout', '--quiet', '--detach', head]))
+  if (current !== head) await git(runner, area.root, reviewGit(area, ['checkout', '--quiet', '--detach', head]))
+  await verifyReviewCheckout(runner, area, head, base)
   return head
 }
 

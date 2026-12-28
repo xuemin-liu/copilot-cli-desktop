@@ -29,7 +29,7 @@ import {
   resolve,
 } from 'node:path'
 import { dialog } from 'electron'
-import { spawnNodePty } from './node-pty-backend.js'
+import { reviewerPty } from './main-reviewer-capacity.js'
 import {
   permissionCompatibilityWarning,
   type PermissionPreset,
@@ -98,7 +98,7 @@ import { guestRoot } from './main-wsl-meetings.js'
 import {
   clearTempSeatTimer,
   explicitHttpOriginFromGitOrigin,
-  requireDeliveryEvidence,
+  requireCurrentReview,
   startTempSeatRoundTimer,
   type TempSeatLaunchControl,
   writeTempReviewerBrief,
@@ -153,7 +153,6 @@ import {
   guestEndpointWrite,
   guestMailbox,
   guestMcp,
-  loadForgeEvidenceForGroup,
   mainWindow,
   meetingControl,
   meetingGitRunner,
@@ -281,11 +280,9 @@ export async function launchTempReviewerSeatNow(
       seat.checkedOut = head
       seat.checkedOutBase = base
     }
-    if (group.deliveryTarget) {
-      requireDeliveryEvidence(group, await loadForgeEvidenceForGroup(group), head, base)
-      if (isSeatCancelled()) throw new Error('Temporary review stopped')
-    }
     const { tools, seatStateDir, seatReceiptPath, briefPath, timeoutMs } = await writeTempReviewerBrief(group, seat, area, expectedRound)
+    await requireCurrentReview(group)
+    if (isSeatCancelled()) throw new Error('Temporary review stopped')
     const allowHttpOrigin = explicitHttpOriginFromGitOrigin(seat.origin)
     const prompt = reviewerPromptLine(group.prUrl ?? `${group.repository} ${group.prLabel}`, briefPath)
     const tempMeta = {
@@ -348,7 +345,7 @@ export async function launchTempReviewerSeatNow(
         args,
         cwd: plan.cwd,
         env: plan.env,
-        spawnPty: spawnNodePty,
+        spawnPty: reviewerPty(id),
         worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
         sessionId: deterministicSessionId,
         discoverSessionIdFromOutput: deterministicSessionId === null,
@@ -471,7 +468,7 @@ export async function launchTempReviewerSeatNow(
       args: [...resolution.prefixArgs, ...cliArgs],
       cwd: area.checkout,
       env,
-      spawnPty: spawnNodePty,
+      spawnPty: reviewerPty(id),
       sessionId: knownSessionId,
       discoverSessionIdFromOutput: false,
       monitorSessionPermissions: false,
@@ -662,7 +659,7 @@ export async function launchMeetingReviewerSeatNow(
       args: [...resolution.prefixArgs, ...cliArgs],
       cwd: area.checkout,
       env,
-      spawnPty: spawnNodePty,
+      spawnPty: reviewerPty(id),
       sessionId: cli === 'claude' ? generation : null,
       discoverSessionIdFromOutput: false,
       monitorSessionPermissions: false,
@@ -767,7 +764,7 @@ async function launchMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Extra
     cols: Math.min(512, Math.max(160, area.checkout.length + 16)),
     rows: 42,
     watchMeetingTrust: true,
-    spawnPty: spawnNodePty,
+    spawnPty: reviewerPty(id),
     worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
     sessionId: deterministicSessionId,
     discoverSessionIdFromOutput: deterministicSessionId === null,

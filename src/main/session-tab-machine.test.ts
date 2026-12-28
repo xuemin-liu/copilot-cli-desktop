@@ -214,6 +214,14 @@ test('reserved reviewer tabs can finish starting above the default while regular
   assert.equal(state.tabs.length, 51)
   assert.equal(state.activeTabId, 'host')
   assert.throws(() => add('extra'), /50/)
+  // A synthetic shutdown status alone does not prove an exit. The real backend signal frees the slot.
+  state = { ...state, tabs: state.tabs.map(tab => tab.id === '0' ? { ...tab, status: 'completed' as const } : tab) }
+  assert.throws(() => add('extra'), /50/)
+  state = { ...state, tabs: state.tabs.map(tab => tab.id === '0' ? { ...tab, tempReviewer: { ...tab.tempReviewer!, endedAt: 42 } } : tab) }
+  state = add('extra')
+  assert.equal(state.tabs.length, 52)
+  assert.equal(state.tabs.find(tab => tab.id === '0')?.tempReviewer?.endedAt, 42)
+  assert.throws(() => add('overflow'), /50/)
 })
 
 test('createBackgroundTab preserves activeTabId, uses its own cap, and closeTab skips hidden reviewers', () => {

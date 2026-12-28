@@ -77,7 +77,7 @@ export function regularTabCount(state: Pick<TabsState, 'tabs'>): number {
 }
 
 export function tempReviewerTabCount(state: Pick<TabsState, 'tabs'>): number {
-  return state.tabs.filter((tab) => Boolean(tab.tempReviewer)).length
+  return state.tabs.filter(tab => tab.tempReviewer && tab.tempReviewer.endedAt === undefined).length
 }
 
 export function createTab(state: TabsState, input: NewTabInput, maxTabs = MAX_SESSION_TABS): TabsState {

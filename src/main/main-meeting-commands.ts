@@ -636,7 +636,7 @@ async function startHostedMeeting(tab: DesktopSessionTab, session: PtySession, r
     const original = session.bindingDiagnostic
     const conversation = session.lastSessionId
     const profileId = host.profile.id
-    const problem = await meetingPreflight(host.profile, false)
+    const problem = await meetingPreflight(host.profile, false, tabId)
     if (problem) return { ok: false, message: problem }
     if (request.changes !== null && (!request.changesRoot || !await isSameFolder(request.changesRoot, (await meetingReviewCommit(host.checkoutFolder)).project))) {
       return { ok: false, message: 'Run -Changes from the host checkout.' }

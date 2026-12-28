@@ -76,9 +76,16 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
     const messages = () => ui(`document.querySelectorAll('${thread} .git-diff-note-thread .git-diff-note-msg').length`)
     assert.equal(await messages(), 20)
     const sizes = []
-    for (const [width, height] of [[460, 900], [360, 560]]) {
+    const checkLayout = async (width, height, view) => {
       window.setContentSize(width, height)
       await until(`innerWidth === ${width} && innerHeight === ${height}`, 'size updated')
+      if (view === 'whole') {
+        await until(`(() => {
+          const top = document.querySelector('.git-diff-notes-unanchored').getBoundingClientRect().top
+          const marker = document.querySelector('.git-change-marker')
+          return marker && marker.getBoundingClientRect().bottom <= top + 1
+        })()`, 'the change marker stays above the archive after resizing')
+      }
       const size = await ui(`(() => {
         const code = document.querySelector('.git-diff-lines')
         const other = document.querySelector('.git-diff-notes-unanchored')
@@ -90,11 +97,13 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
         return { code: a.height, notes: b.height, scroll: [code.scrollTop, other.scrollTop], footer: c.bottom,
           visible: within(code, a) && within(bar, c) && a.bottom <= b.top && b.bottom <= c.top }
       })()`)
-      sizes.push(size)
-      await screenshot('expanded-' + width + '.png')
+      sizes.push({ view, width, ...size })
+      await screenshot(view + '-' + width + '.png')
       assert.deepEqual(size.scroll, [30, 500])
       assert.ok(size.code >= 65 && size.code > size.notes && size.footer <= height && size.visible, JSON.stringify(size))
     }
+    await checkLayout(460, 900, 'expanded')
+    await checkLayout(360, 560, 'expanded')
 
     window.setContentSize(460, 900)
     await until('innerWidth === 460', 'width restored')
@@ -126,8 +135,21 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
     await until('document.activeElement.dataset.noteId === "n-00000001"', 'focus original location')
     assert.equal(await ui('localStorage.getItem("git-diff-whole-file")'), null)
     assert.equal(await ui('document.querySelector(".git-diff-comment-input")?.value'), 'Keep this draft')
+    const next = '[aria-label="Next change"]'
+    await until(`document.querySelector('${next}')?.ariaDisabled === 'false' && !!document.querySelector('.git-change-marker')`, 'whole file navigation ready')
+    if (!await ui('document.querySelector("[data-note-id=n-00000081]").closest("details").open')) {
+      await clickByText('.git-diff-notes-unanchored summary', 'Archive · missing code (36)')
+    }
+    await checkLayout(460, 900, 'whole')
+    await checkLayout(360, 560, 'whole')
+    await click(next)
+    await until(`document.querySelector('.git-change-count')?.innerText === '1 of 1' &&
+      document.querySelector('.git-diff-lines').scrollTop > 30`, 'navigate to the change with the conversation')
+    assert.equal(await messages(), 20)
+    assert.equal(await ui('document.querySelector(".git-diff-comment-input")?.value'), 'Keep this draft')
     await click('.git-diff-whole-file')
     await until('!!document.querySelector(".git-diff-notes-unanchored [data-note-id=n-00000001]") && !document.querySelector(".git-refresh-notes").disabled', 'changes view restored')
+    assert.equal(await ui('!!document.querySelector(".git-change-overview, .git-change-count")'), false)
     assert.equal(await ui('document.querySelector(".git-diff-comment-input")?.value'), 'Keep this draft')
     await clickByText('.git-diff-notes-bar button', 'Clear notes and questions')
     await until('document.querySelector(".git-diff-notes-bar").innerText.includes("Clear 39 current threads")', 'count before clearing')

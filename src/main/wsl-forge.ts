@@ -4,6 +4,7 @@ import { matchesDeliveryPull, readDeliveryTarget } from './deliver-pr.js'
 import { fetchForgePullEvidence, ghEnterpriseChildEnv, isVerifiedGitea, linuxDeliveryActor, readCredentialsViaGit,
   resolveTrustedForgeEndpoint, resolveVerifiedForgeKind, reviewOriginMatchesPull, setLinuxForgeTools } from './pr-forge-evidence.js'
 import { inspectReviewCommitAgentConfigs } from './pr-review-launch.js'
+import { originReviewTips, revisionChange, type ReviewRefs } from './pr-review-revision.js'
 import type { FolderChangesDeps } from './meeting-folder-changes.js'
 import type { CodePin, PullCheck, WslRequest } from './wsl-protocol.js'
 import { codePin, repositoryIdentity } from './wsl-linux-review.js'
@@ -80,19 +81,26 @@ export async function linuxForge(root: string, deps: FolderChangesDeps, request:
     if (inspection && (!inspection.complete || inspection.modifiedAgentConfigs.length)) {
       throw new ReviewError('Fetch both origin branches and check for changed CLI/MCP configuration or missing merge history.')
     }
-    const read = async (metadataOnly = false) => {
+    const read = async (metadataOnly = false, retry?: ReviewRefs): Promise<Awaited<ReturnType<typeof fetchForgePullEvidence>>> => {
       const snap = await fetchForgePullEvidence({ endpoint, projectCwd: '/', userDataDir: '/', runner, liveBranchTips: true, metadataOnly, githubMeter })
       if (!snap.actorId) throw new ReviewError('Sign in to the forge in this Linux distribution. For GitHub run gh auth login.')
       const refs = snap.pull
       if (!snap.open || snap.merged || !snap.sameRepo || !fullCommit(snap.head) || !fullCommit(snap.base)
-        || (!handoff && (snap.head !== head || snap.base !== base))
         || refs?.number !== endpoint.prNumber || !refs.headRef || !refs.baseRef
         || [refs.headRepo, refs.baseRepo].some(repo => repo.toLowerCase() !== endpoint.repoPath.toLowerCase())
         || (request.pull.refs && (request.pull.refs.head !== refs.headRef || request.pull.refs.base !== refs.baseRef))
+        || (retry && (retry.headRef !== refs.headRef || retry.baseRef !== refs.baseRef))
         || (target && !matchesDeliveryPull(snap, target, endpoint.prNumber, snap.head, snap.base))
         || identity !== await repositoryIdentity(root)
         || (await readReviewRepo(root, runner, deps.trust)).revision.repository !== revision.repository) {
         throw new ReviewError('PR identity or revisions changed. Verify the open same-repository PR and both exact tips in Linux.')
+      }
+      const disagreement = revisionChange(snap, await originReviewTips(runner, root, origin, refs))
+      const moved = !handoff && revisionChange({ head, base }, snap)
+      if (disagreement || moved) {
+        if (!retry) return read(metadataOnly, refs)
+        throw new ReviewError((disagreement ? 'The Linux origin and forge disagree. ' + disagreement : moved) +
+          ' Refresh the branches and retry.')
       }
       return snap
     }

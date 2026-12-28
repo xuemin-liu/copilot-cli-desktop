@@ -132,7 +132,9 @@ test('a working turn spanning closure qualifies after settling, including a reco
 test('a new message at the idle prompt takes over the delivery before the issue closes', async () => {
   const h = fixture()
   h.work()
+  assert.equal(h.closes.ownsDelivery(h.tab.id), true)
   h.closes.input(h.tab.id)
+  assert.equal(h.closes.ownsDelivery(h.tab.id), false)
   h.work()
   h.deliver()
   assert.deepEqual(await h.poll(), { closed:0, reads:0 })

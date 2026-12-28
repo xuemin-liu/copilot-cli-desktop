@@ -77,6 +77,38 @@ the repository requires up-to-date branches, the session merges the default bran
 tests again and returns to review. It never rebases or force-pushes. If the right resolution is unclear, or the default
 branch's history was rewritten, it stops and asks you. These are instructions in the **deliver-pr** skill.
 
+## Git checkout timeouts
+
+Use **Settings → Automation & Review** to adjust how long a new rule launch waits for Git. Enter whole
+seconds. **Reset Git timeouts** restores both defaults. A launch already in progress keeps the values it
+started with. Existing installations get the defaults for missing or invalid values independently.
+
+| Setting | Default | Range | Applies to |
+| --- | ---: | ---: | --- |
+| Git read and worktree list | 30 s | 1–300 s | Each local or WSL checkout read, including repository configuration, worktree listing and final verification |
+| Git fetch | 180 s | 1–1800 s | Getting a missing default-branch commit for a local issue delivery or investigation |
+
+PR review rules and WSL rules do not fetch. Worktree creation still uses **Worktrees → Worktree timeout**
+in minutes. Git version detection allows 8 seconds per candidate. Local verification that all Git objects
+are present has its own 60-second limit. The Git panel, manual worktrees and PR follow-ups keep their own limits.
+
+The defaults are provisional. A reported 6.9-second worktree listing left about three seconds under the old
+10-second limit. In disposable Linux repositories, a listing delayed by 12 seconds timed out at 10 seconds
+and passed at 30. A local-only fetch delayed by 122 seconds timed out at 120 seconds and passed at 180.
+These checks verify the limits. They do not establish optimal values or identify the cause of the earlier launch failure.
+
+WSL also limits a group of reads in one request to three times the read setting plus 30 seconds (120 seconds
+by default, 930 at the maximum). Preflight reserves 60 more seconds for CLI, sign-in and skill checks.
+A request that creates a worktree includes the creation allowance as well. The host allows another 30 seconds
+for the worker to reply. Pausing stops the affected launch's Git commands while other workspace operations continue.
+
+Preview history reports the operation, elapsed time and limit for a failed Git command. It omits command
+arguments, paths and Git output. A timeout does not mean Git is missing. Check the network and Git sign-in
+for fetch failures. After a preflight timeout, a PR review waits for **Start**. If a checkout might already
+exist, Desktop keeps the reservation across restarts. For an uncertain issue, choose
+[Inspect issue launch](#recovering-an-uncertain-issue-launch) before trying again. The preview shows the
+latest attempt’s Git failure. A retry clears that message and preserves the earlier inspection history.
+
 ## Pull request reviews
 
 Choose **New pull request opened** to start one review of each new pull request with the bundled **review-pr** skill.
