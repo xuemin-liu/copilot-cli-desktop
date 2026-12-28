@@ -1,20 +1,15 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import type { JSX } from 'react'
-import type { GitDiffNote } from '../../main/git-diff-notes.js'
+import type { GitDiffNote, GitLineAnchor } from '../../main/git-diff-notes.js'
 import type { GitDiffView as GitDiff } from '../../main/git-types.js'
+import { isMac } from '../platform.js'
 import { diffChangeSignature, diffLineKind, MAX_RENDERED_LINES, numberDiffLines } from '../../main/git-diff-lines.js'
 import type { DiffLineKind, NumberedDiffLine } from '../../main/git-diff-lines.js'
 
 export { diffChangeSignature, diffLineKind, MAX_RENDERED_LINES, numberDiffLines }
 export type { DiffLineKind, NumberedDiffLine }
 
-export interface DiffCommentAnchor {
-  side: 'new' | 'old'
-  line: number
-  /** The diff line as shown. */
-  quote: string
-  /** Index of the line in the diff as shown, to place it relative to private-key blocks. */
-  order: number
+export interface DiffCommentAnchor extends GitLineAnchor {
   /** `NumberedDiffLine.position`, so comments can be sent in reading order whichever view they were written in. */
   position: number
 }
@@ -26,21 +21,81 @@ export function diffCommentKey(line: NumberedDiffLine): string | null {
   return null
 }
 
-export interface DiffCommentDraft { key: string; text: string; diff: GitDiff }
+interface DiffCommentDraft { key: string; text: string; diff: GitDiff; scope: string; pending: 'send' | 'paste' | null }
+
+/** The panel owns one edit, including the interval while the terminal is confirming a paste. */
+export function createCommentDraft() {
+  const listeners = new Set<() => void>()
+  let draft: DiffCommentDraft | null = null
+  const update = (next: DiffCommentDraft | null): void => {
+    draft = next
+    for (const listener of listeners) listener()
+  }
+  return {
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    read: () => draft,
+    sending: () => !!draft?.pending,
+    matches(scope: string | null, diff: GitDiff | null): boolean {
+      return !!draft && draft.scope === scope && !!diff && draft.diff.kind === diff.kind
+        && draft.diff.text === diff.text && draft.diff.truncated === diff.truncated
+    },
+    open(scope: string, diff: GitDiff, key: string, text: string) {
+      if (!draft?.pending) update({ scope, diff, key, text, pending: null })
+    },
+    edit(text: string) {
+      if (draft && !draft.pending) update({ ...draft, text })
+    },
+    cancel() {
+      if (!draft?.pending) update(null)
+    },
+    async submit(send: (text: string) => Promise<boolean>, action: 'send' | 'paste' = 'send') {
+      if (!draft?.text.trim() || draft.pending) return
+      const pending = { ...draft, pending: action }
+      update(pending)
+      let sent = false
+      try {
+        sent = await send(pending.text)
+      } finally {
+        if (draft === pending) update(sent ? null : { ...pending, pending: null })
+      }
+    },
+  }
+}
+
+/** Do not attach a draft to whatever code happens to occupy the same line number after a refresh. */
+export function CommentRecovery({ draft, scope, diff }: {
+  draft: ReturnType<typeof createCommentDraft>; scope: string | null; diff: GitDiff | null
+}): JSX.Element | null {
+  const read = () => draft.matches(scope, diff) ? null : draft.read()
+  const edit = useSyncExternalStore(draft.subscribe, read, read)
+  if (!edit?.text.trim()) return null
+  return (
+    <div className="git-diff-comment-recovery">
+      <span role="status">{edit.pending ? 'Pending draft' : 'Unsent draft'} from {edit.diff.path}. The diff changed. Copy the text before starting another edit.</span>
+      <textarea readOnly aria-label="Previous line draft" rows={2} value={edit.text} />
+      <button type="button" disabled={!!edit.pending} onClick={draft.cancel}>Dismiss</button>
+    </div>
+  )
+}
 
 export interface DiffCommentsProps {
-  /** Optional, panel-owned scratch space for one unsaved edit of this file and side. */
-  draft?: { current: DiffCommentDraft | null }
+  draft?: ReturnType<typeof createCommentDraft>
+  scope?: string
   /** Comment text by `diffCommentKey`. */
   items: ReadonlyMap<string, string>
   refreshing?: boolean
   /** `text` null removes the comment. Return false to keep an unaccepted draft open. */
   onChange(key: string, anchor: DiffCommentAnchor, text: string | null): boolean | void
   onAddToPrompt?(anchor: DiffCommentAnchor, text: string): Promise<boolean>
+  onSend?(anchor: DiffCommentAnchor, text: string): Promise<boolean>
+  sendUnavailable?: string | undefined
   promptUnavailable?: string | undefined
 }
 
-/** A WSL note card can unmount and remount before its original IPC call settles.
+/** A note card can unmount and remount before its original IPC call settles.
  * Keep a single submission per note and notify whichever editor is mounted now. */
 export function createNoteDrafts() {
   const listeners = new Set<() => void>()
@@ -90,6 +145,7 @@ export interface DiffNotesProps {
   items: readonly GitDiffNote[]
   refreshing?: boolean
   canAsk: boolean
+  manualOnly?: boolean
   askUnavailable?: string | undefined
   onAsk(noteId: string, question: string): Promise<boolean>
   onDeleteNote(noteId: string): void
@@ -104,6 +160,49 @@ const NOTICE: Record<string, string> = {
 }
 
 const MAX_COMMENT_INPUT = 2_000
+const confirmKey = isMac ? 'Cmd+Enter' : 'Ctrl+Enter'
+
+function DiffEditorInput({ label, placeholder, text, hint, pending, onEdit, onEnter, onConfirm, onCancel }: {
+  label: string; placeholder: string; text: string; hint: string; pending: DiffCommentDraft['pending']
+  onEdit(text: string): void; onEnter(): void; onConfirm(): void; onCancel(): void
+}): JSX.Element {
+  const id = useId()
+  const shortcuts = pending === 'send' ? 'Sending…' : pending === 'paste' ? 'Adding to prompt…'
+    : `${hint} · Shift+Enter or Alt+Enter for a new line · Esc to cancel`
+  return (
+    <>
+      <textarea className="git-diff-comment-input" value={text} maxLength={MAX_COMMENT_INPUT} rows={2} autoFocus
+        aria-label={label} aria-describedby={id} title={shortcuts} placeholder={placeholder} readOnly={!!pending}
+        onChange={event => onEdit(event.target.value)}
+        onKeyDown={event => {
+          if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return
+          if (event.key !== 'Enter' && event.key !== 'Escape') return
+          event.stopPropagation()
+          const confirm = event.ctrlKey || event.metaKey
+          // Native Shift+Enter preserves Chromium's selection, length limit and undo history.
+          if (event.key === 'Enter' && event.shiftKey && !event.altKey && !confirm && !event.repeat && !pending) return
+          event.preventDefault()
+          if (pending || event.repeat) return
+          if (event.key === 'Escape') { onCancel(); return }
+          if (event.altKey || event.shiftKey) {
+            if (confirm) return
+            const input = event.currentTarget
+            if (input.value.length - (input.selectionEnd - input.selectionStart) >= MAX_COMMENT_INPUT) return
+            // Chromium's editing command preserves undo and fires the same input event as typing.
+            if (!document.execCommand('insertText', false, '\n')) {
+              input.setRangeText('\n', input.selectionStart, input.selectionEnd, 'end')
+              onEdit(input.value)
+            }
+            return
+          }
+          if (!text.trim()) return
+          if (confirm) onConfirm()
+          else onEnter()
+        }} />
+      <span className="git-diff-shortcuts" id={id}>{shortcuts}</span>
+    </>
+  )
+}
 
 function noteRangeLabel(note: GitDiffNote): string {
   if (note.unanchored) return 'Unanchored'
@@ -121,6 +220,8 @@ function NoteCard({ note, notes, drafts }: {
   const asking = useSyncExternalStore(drafts.subscribe, drafts.asking, drafts.asking) === note.id
   const question = draft?.text ?? ''
   const sending = draft?.sending ?? false
+  const hint = notes.refreshing ? 'Refreshing diff…' : !notes.canAsk ? notes.askUnavailable ?? 'Open an eligible CLI session first'
+    : `Enter or ${confirmKey} to ${notes.manualOnly ? 'paste for review in the CLI' : 'confirm and send'}`
   const onToggleAsk = (): void => drafts.toggle(note.id)
   const submit = (): void => {
     if (!notes.refreshing && notes.canAsk) void drafts.submit(note.id, notes.onAsk)
@@ -134,10 +235,10 @@ function NoteCard({ note, notes, drafts }: {
         {note.title && <span className="git-diff-note-title">{note.title}</span>}
         {note.stale && <span className="git-diff-note-stale-tag">Diff changed</span>}
         <span className="git-diff-note-actions">
-          <button type="button" disabled={notes.refreshing || !notes.canAsk}
+          <button type="button" disabled={sending || notes.refreshing || !notes.canAsk}
             title={notes.canAsk ? 'Ask a follow-up question about this note' : notes.askUnavailable ?? 'Open an eligible CLI session first'}
             onClick={onToggleAsk}>{asking ? 'Close' : 'Ask'}</button>
-          <button type="button" disabled={notes.refreshing} title="Remove this AI note"
+          <button type="button" disabled={sending || notes.refreshing} title="Remove this AI note"
             onClick={() => notes.onDeleteNote(note.id)}>Remove</button>
         </span>
       </span>
@@ -151,9 +252,10 @@ function NoteCard({ note, notes, drafts }: {
                 {msg.role === 'user' && msg.status === 'pending' && (
                   <>
                     <span className="git-diff-note-pending">
-                      {msg.deliveryState === 'submitted' ? 'Sent — waiting for CLI reply…' : 'Pasted — press Enter in CLI to send'}
+                      {msg.deliveryState === 'submitted' ? 'Sent — waiting for CLI reply…'
+                        : sending && msg === note.thread.at(-1) ? 'Preparing question…' : 'Pasted — press Enter in CLI to send'}
                     </span>
-                    <button type="button" className="git-diff-note-remove-q" disabled={notes.refreshing}
+                    <button type="button" className="git-diff-note-remove-q" disabled={sending || notes.refreshing}
                       title="Remove this pending question"
                       onClick={() => notes.onDeleteQuestion(note.id, msg.id)}>Remove</button>
                   </>
@@ -166,17 +268,13 @@ function NoteCard({ note, notes, drafts }: {
       )}
       {asking && (
         <span className="git-diff-note-ask-form" onMouseDown={event => event.stopPropagation()} onClick={event => event.stopPropagation()}>
-          <textarea className="git-diff-comment-input" value={question} maxLength={MAX_COMMENT_INPUT} rows={2} autoFocus
-            aria-label={`Ask a question about ${noteRangeLabel(note)}`}
-            placeholder="Ask why this is coded this way…"
-            onChange={event => drafts.edit(note.id, event.target.value)}
-            onKeyDown={event => {
-              if (event.key === 'Escape') { event.preventDefault(); onToggleAsk() }
-              if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); void submit() }
-            }} />
+          <DiffEditorInput label={`Ask a question about ${noteRangeLabel(note)}`} placeholder="Ask why this is coded this way…"
+            text={question} pending={sending ? notes.manualOnly ? 'paste' : 'send' : null} onEdit={text => drafts.edit(note.id, text)}
+            hint={hint}
+            onCancel={onToggleAsk} onEnter={submit} onConfirm={submit} />
           <span className="git-diff-comment-actions">
             <button type="button" disabled={sending || notes.refreshing || !question.trim() || !notes.canAsk}
-              title={notes.canAsk ? 'Confirm and send this question to the CLI (Ctrl+Enter)' : notes.askUnavailable ?? 'Open an eligible CLI session first'}
+              title={hint}
               onClick={() => void submit()}>{sending ? 'Sending…' : 'Confirm & Send'}</button>
             <button type="button" disabled={sending} onClick={onToggleAsk}>Cancel</button>
           </span>
@@ -186,27 +284,38 @@ function NoteCard({ note, notes, drafts }: {
   )
 }
 
-function CommentEditor({ initial, onEdit, refreshing, onSave, onCancel, onRemove, promptUnavailable }: {
-  onEdit(text: string): void
-  initial: string; refreshing: boolean; onSave(text: string, addToPrompt?: boolean): void; onCancel(): void; onRemove: (() => void) | null
-  promptUnavailable: string | undefined
-}): JSX.Element {
-  const [draft, setDraft] = useState(initial)
+function CommentEditor({ draft, comments, anchor, existing }: {
+  draft: ReturnType<typeof createCommentDraft>; comments: DiffCommentsProps; anchor: DiffCommentAnchor; existing: boolean
+}): JSX.Element | null {
+  const edit = useSyncExternalStore(draft.subscribe, draft.read, draft.read)
+  if (!edit) return null
+  const { text, key, pending } = edit
+  const sending = !!pending
+  const blocked = comments.refreshing || sending || !text.trim()
+  const save = (): void => {
+    if (!blocked && comments.onChange(key, anchor, text) !== false) draft.cancel()
+  }
+  const addToPrompt = (): void => {
+    const add = comments.onAddToPrompt
+    if (!blocked && add) void draft.submit(async value => comments.onChange(key, anchor, value) !== false && add(anchor, value.trim()), 'paste')
+  }
+  const send = (): void => {
+    const ask = comments.onSend
+    if (!blocked && ask) void draft.submit(value => ask(anchor, value.trim()))
+  }
+  const hint = comments.refreshing ? 'Refreshing diff…' : comments.onSend ? 'Enter to send to Copilot' : comments.sendUnavailable ?? 'Open a Copilot session to send'
   return (
     <span className="git-diff-comment-editor">
-      <textarea className="git-diff-comment-input" value={draft} maxLength={MAX_COMMENT_INPUT} rows={2} autoFocus
-        aria-label="Comment on this line" placeholder="Ask a question or suggest a change"
-        onChange={event => { setDraft(event.target.value); onEdit(event.target.value) }}
-        onKeyDown={event => {
-          if (event.key === 'Escape') { event.preventDefault(); onCancel() }
-          if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); if (!refreshing) onSave(draft) }
-        }} />
+      <DiffEditorInput label="Comment on this line" placeholder="Ask a question or suggest a change"
+        text={text} pending={pending} onEdit={draft.edit} hint={`${hint} · ${confirmKey} to save`}
+        onEnter={send} onConfirm={save} onCancel={draft.cancel} />
       <span className="git-diff-comment-actions">
-        <button type="button" disabled={refreshing} onClick={() => onSave(draft)} title="Save this comment (Ctrl+Enter)">Save</button>
-        <button type="button" disabled={refreshing || !draft.trim() || !!promptUnavailable} onClick={() => onSave(draft, true)}
-          title={promptUnavailable ?? 'Save this comment and put it with the selected code in the CLI prompt'}>Add to prompt</button>
-        <button type="button" onClick={onCancel} title="Discard the edit (Esc)">Cancel</button>
-        {onRemove && <button type="button" disabled={refreshing} onClick={onRemove} title="Remove this comment">Remove</button>}
+        <button type="button" disabled={blocked} onClick={save} title={`Save this comment (${confirmKey})`}>Save</button>
+        <button type="button" disabled={blocked || !comments.onAddToPrompt} onClick={addToPrompt}
+          title={comments.promptUnavailable ?? 'Save this comment and put it in the CLI prompt without sending'}>Add to prompt</button>
+        <button type="button" disabled={sending} onClick={draft.cancel} title="Discard the edit (Esc)">Cancel</button>
+        {existing && <button type="button" disabled={comments.refreshing || sending} title="Remove this comment"
+          onClick={() => { if (comments.onChange(key, anchor, null) !== false) draft.cancel() }}>Remove</button>}
       </span>
     </span>
   )
@@ -265,25 +374,18 @@ function selectedCursor(root: HTMLElement, range: Range, rows: NumberedDiffLine[
 export function GitDiffView({ diff, comments, notes, cursor, onCursor }: {
   diff: GitDiff; comments?: DiffCommentsProps; notes?: DiffNotesProps; cursor?: DiffCursor | null; onCursor?: (anchor: DiffCursor) => void
 }): JSX.Element {
-  const draft = comments?.draft
-  const [editing, setEditing] = useState<string | null>(null)
-  const editLine = (key: string | null): void => {
-    if (draft) draft.current = null
-    setEditing(key)
+  const [localDraft] = useState(createCommentDraft)
+  const draft = comments?.draft ?? localDraft
+  const scope = comments?.scope ?? diff.path
+  const readKey = () => draft.matches(scope, diff) ? draft.read()?.key : null
+  const editing = useSyncExternalStore(draft.subscribe, readKey, readKey)
+  const sending = useSyncExternalStore(draft.subscribe, draft.sending, draft.sending)
+  const editLine = (key: string): void => {
+    if (editing === key) draft.cancel()
+    else draft.open(scope, diff, key, comments?.items.get(key) ?? '')
   }
   const [localDrafts] = useState(createNoteDrafts)
   const noteDrafts = notes?.drafts ?? localDrafts
-  // Context lines can take comments too. Invalidate the editor on any content change,
-  // leaving the scroll container mounted for the same file, side and view.
-  useLayoutEffect(() => {
-    const saved = draft?.current
-    if (saved && saved.diff.kind === diff.kind && saved.diff.text === diff.text && saved.diff.truncated === diff.truncated) {
-      setEditing(saved.key)
-    } else {
-      if (draft) draft.current = null
-      setEditing(null)
-    }
-  }, [draft, diff.kind, diff.text, diff.truncated])
   const root = useRef<HTMLPreElement>(null)
   const dragging = useRef<{ diff: GitDiff; x: number; y: number } | null>(null)
   const captured = useRef(false)
@@ -359,29 +461,18 @@ export function GitDiffView({ diff, comments, notes, cursor, onCursor }: {
                 }}
                 onClick={() => { if (key !== null && !captured.current) onCursor?.(anchor()) }}>
                 {key !== null && comments && (
-                  <button type="button" className="git-diff-gutter" disabled={comments.refreshing} aria-label={`Comment on ${where}`} title={existing !== undefined ? 'Edit the comment on this line' : 'Comment on this line'}
-                    onClick={event => { event.stopPropagation(); editLine(editing === key ? null : key) }}>{existing !== undefined ? '✎' : '+'}</button>
+                  <button type="button" className="git-diff-gutter" disabled={comments.refreshing || sending} aria-label={`Comment on ${where}`} title={existing !== undefined ? 'Edit the comment on this line' : 'Comment on this line'}
+                    onClick={event => { event.stopPropagation(); editLine(key) }}>{existing !== undefined ? '✎' : '+'}</button>
                 )}
                 <span className="git-diff-code">{line.text === '' ? ' ' : line.text}</span>{'\n'}
               </span>
               {key !== null && comments && editing === key && (
-                <CommentEditor initial={draft?.current?.key === key ? draft.current.text : existing ?? ''}
-                  onEdit={text => { if (draft) draft.current = { key, text, diff } }}
-                  refreshing={!!comments.refreshing} promptUnavailable={comments.onAddToPrompt ? undefined : comments.promptUnavailable ?? 'Open a session first'}
-                  onSave={async (text, addToPrompt) => {
-                    const location = anchor()
-                    if (comments.refreshing || comments.onChange(key, location, text.trim() === '' ? null : text) === false) return
-                    if (addToPrompt && !await comments.onAddToPrompt?.(location, text.trim())) return
-                    if (draft?.current?.key === key && draft.current.text === text) draft.current = null
-                    setEditing(current => current === key ? null : current)
-                  }}
-                  onCancel={() => editLine(null)}
-                  onRemove={existing !== undefined ? () => { if (!comments.refreshing && comments.onChange(key, anchor(), null) !== false) editLine(null) } : null} />
+                <CommentEditor draft={draft} comments={comments} anchor={anchor()} existing={existing !== undefined} />
               )}
               {key !== null && comments && editing !== key && existing !== undefined && (
                 <span className="git-diff-comment" role="note" aria-label={`Comment on ${where}`}>
                   <span className="git-diff-comment-text">{existing}</span>
-                  <button type="button" className="git-diff-comment-edit" disabled={comments.refreshing} onClick={() => editLine(key)} title="Edit this comment">Edit</button>
+                  <button type="button" className="git-diff-comment-edit" disabled={comments.refreshing || sending} onClick={() => editLine(key)} title="Edit this comment">Edit</button>
                 </span>
               )}
               {notes && lineNotes?.map(note => (

@@ -3,7 +3,7 @@ import { mkdir, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { writeFileAtomic } from './atomic-file.js'
 import { classifyPrivateKeyLines, diffChangeSignature, MAX_RENDERED_LINES, numberDiffLines, type NumberedDiffLine } from './git-diff-lines.js'
-import { looksSensitivePath, maskSecrets } from './git-prompt.js'
+import { composeLineQuestionPrompt, looksSensitivePath, maskSecrets } from './git-prompt.js'
 import type { GitDiffView, GitEntryView, GitRepoStatusView } from './git-types.js'
 
 export type DiffNoteSide = 'new' | 'old'
@@ -59,6 +59,16 @@ export type GitNotesRequestOutcome =
   | { result: 'pasted' | 'changed'; typed?: true }
   | { result: 'paste'; prompt: string; reason: 'busy' | 'draft' | 'unverified' | 'detached' }
   | { result: 'refused'; message: string }
+
+/** A direct question never asks the renderer to paste over a busy or unverified prompt. */
+export type GitLineAskOutcome = Exclude<GitNotesRequestOutcome, { result: 'paste' }>
+
+export interface GitLineAnchor {
+  side: DiffNoteSide
+  line: number
+  order: number
+  quote: string
+}
 
 export interface GitDiffNoteDraftInput {
   side: DiffNoteSide
@@ -306,6 +316,7 @@ function annotateDiffForCli(
   limit: number,
   redactedKeys: ReadonlySet<string>,
   withholdContent: boolean,
+  maxLineChars = Infinity,
 ): { text: string | null; truncated: boolean } {
   if (withholdContent) return { text: null, truncated: false }
   const bounded = Math.min(lines.length, limit)
@@ -336,7 +347,7 @@ function annotateDiffForCli(
     } else {
       content = maskSecrets(content).text
     }
-    const row = `${prefix}${content}`
+    const row = prefix + (content.length > maxLineChars ? content.slice(0, maxLineChars) + '…' : content)
     if (chars + row.length + 1 > MAX_CURRENT_DIFF_CHARS) {
       truncated = true
       break
@@ -906,6 +917,37 @@ export class GitDiffNotesService {
       this.deps.onChanged?.({ profileId, repoFolder: repo.folder, path, staged })
       return true
     })
+  }
+
+  /** A line question uses this panel's selection, even when another Git tab would win a CLI 'current' lookup. */
+  async prepareLineQuestion(senderId: number, report: GitDiffContextReport, anchor: unknown, question: unknown): Promise<string> {
+    const { profileId, toolTabId, repoId, path, staged, wholeFile } = report
+    if (!anchor || typeof anchor !== 'object' || Array.isArray(anchor)) throw new Error('Invalid diff line.')
+    const { side, line, order, quote } = anchor as Partial<GitLineAnchor>
+    if ((side !== 'old' && side !== 'new') || typeof line !== 'number' || !Number.isSafeInteger(line) || line < 1
+      || typeof order !== 'number' || !Number.isInteger(order) || order < 0 || order >= MAX_RENDERED_LINES
+      || typeof quote !== 'string' || quote.length > 512 * 1024 || typeof question !== 'string'
+      || !question.trim() || question.length > MAX_NOTE_QUESTION_CHARS) throw new Error('Invalid line question.')
+    const checkPanel = (): void => {
+      const shown = this.activeContexts.get(this.contextKey(profileId, toolTabId))
+      if (!shown || shown.senderId !== senderId || shown.repoId !== repoId || shown.path !== path
+        || shown.staged !== staged || shown.wholeFile !== wholeFile || !this.deps.resolveTab(profileId, toolTabId, senderId)) {
+        throw new Error('The open diff changed. Review the selected line and try again.')
+      }
+    }
+    checkPanel()
+    const snapshot = await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, staged, wholeFile)
+    checkPanel()
+    const selected = snapshot.numberedLines[order]
+    if (!selected || selected.text !== quote || (selected.newLine === null ? 'old' : 'new') !== side
+      || (selected.newLine ?? selected.oldLine) !== line) {
+      throw new Error('The selected line changed. Refresh the diff and review the line before sending.')
+    }
+    // Classify on the whole file before clipping. A private key may start outside the displayed hunk.
+    const nearby = snapshot.numberedLines.slice(Math.max(0, order - 3), Math.min(order + 4, MAX_RENDERED_LINES))
+      .filter(row => row.newLine !== null || row.oldLine !== null)
+    const excerpt = annotateDiffForCli(nearby, nearby.length, snapshot.redactedKeys, snapshot.withholdContent, 320).text
+    return composeLineQuestionPrompt({ folder: snapshot.repoFolder, path, staged, side, line, excerpt, question })
   }
 
   /** Renderer UI: record a confirmed follow-up question on a note and return the authoritative context for prompt composition. */
