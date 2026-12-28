@@ -6357,6 +6357,42 @@ test('overall quit deadline releases repeated exit requests despite a stuck conf
   } finally { finish(); t.mock.timers.reset() }
 }))
 
+test('automation failure still publishes a stopped snapshot and prevents IPC resume',async()=>fixture(async(h,directory)=>{
+  const {profile}=configure(h,directory)
+  const rules=await h.reviewRules()
+  const {DatabaseSync}=await import('node:sqlite')
+  const db=new DatabaseSync(join(directory,'workflow-automations.sqlite'))
+  try{
+    db.prepare('INSERT INTO switches VALUES(?,?)').run('project/'+profile.id,'private-value')
+    const snapshot=await h.request('desktop:get-state')
+    assert.equal(snapshot.workflowAutomation?.polling?.stopped,'Automation storage')
+    assert.equal(snapshot.workflowAutomaticPaused,true)
+    assert.deepEqual(snapshot.workflowPausedProjects,[])
+    assert.doesNotMatch(JSON.stringify(snapshot.workflowAutomation),/private-value/)
+    assert.equal(rules.failed,true)
+    await assert.rejects(h.request('desktop:automation-pause',false),/Polling stopped/)
+    db.exec('DROP TABLE switches')
+    await assert.rejects(h.request('desktop:automation-pause',true),/Could not save the pause/)
+    assert.equal((await h.request('desktop:get-state')).workflowAutomation?.polling?.pauseSaved,false)
+  }finally{db.close()}
+}))
+
+test('automation open failure is latched even if storage becomes readable before an IPC request',async()=>fixture(async(h,directory)=>{
+  configure(h,directory)
+  const {DatabaseSync}=await import('node:sqlite')
+  const db=new DatabaseSync(join(directory,'workflow-automations.sqlite'))
+  try{
+    db.exec('PRAGMA user_version=99')
+    await assert.rejects(h.reviewRules(),/could not open or verify/)
+    db.exec('PRAGMA user_version=0')
+    await assert.rejects(h.request('desktop:automation-pause',false),/could not open or verify/)
+    const snapshot=await h.request('desktop:get-state')
+    assert.match(snapshot.workflowAutomationError!,/could not open or verify/)
+    assert.equal(snapshot.workflowAutomaticPaused,true)
+    assert.equal(db.prepare('PRAGMA user_version').get()?.user_version,0)
+  }finally{db.close()}
+}))
+
 function configure(harness: Harness, directory: string) {
   const profile = createWorkspaceProfile(directory, 'default')
   const capabilities = { ...EMPTY_COPILOT_CAPABILITIES, sessionIdentity: true, toolAllowlist: true,

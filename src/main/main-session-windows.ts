@@ -51,7 +51,6 @@ import {
 import { coldCatalogTabs } from './main-session-catalog.js'
 import {
   automationError,
-  automations,
   broadcastState,
   deliveryError,
   desktopConfig,
@@ -206,6 +205,8 @@ export function snapshot(windowSessionId?: string, windowData = sessionWindowDat
   const tasks = workflowViews()
   const schedules = scheduleViewsNow()
   const availability = desktopSendAvailability(tasks)
+  const paused = workflowsPaused()
+  const automation = automationViews(state.profiles)
   return {
     ...state,
     sessionNavigation: {
@@ -231,12 +232,11 @@ export function snapshot(windowSessionId?: string, windowData = sessionWindowDat
     workflowPrPostsError: prPostsError,
     workflowFollowupDefaults:followupDefaultViews(),
     workflowFollowupError: followupError,
-    workflowAutomation: automationViews(),
+    workflowAutomaticPaused: paused || !!automation.workflowAutomation.polling?.stopped,
+    ...automation,
     workflowAutomationError: automationError,
     projectSchedules: projectSchedules?.list().map(({ snapshot, text, ...row }) => ({ ...row, preview: text.slice(0, 160) })) ?? [],
     projectScheduleError: projectScheduleError ?? null,
-    workflowAutomaticPaused: workflowsPaused(),
-    workflowPausedProjects: state.profiles.filter(p=>automations?.projectPaused(p.id)).map(p=>p.id),
     workflowDeliveries: deliveryViews(),
     keepGoing: keepGoingViews(),
     desktopSendAvailability: availability,

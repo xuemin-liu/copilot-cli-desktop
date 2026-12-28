@@ -8,7 +8,7 @@ import {schedulePermissions} from '../../main/project-schedule-policy.js'
 import type {CliModelOption} from '../../main/cli-model-catalog.js'
 import { isWorkflowCliVersion, WORKFLOW_CLI_VERSION } from '../../main/workflow-capabilities.js'
 import type {WorkspaceProfile} from '../../main/types.js'
-import type {AutomationRule,AutomationPreview} from '../../main/workflow-automations.js'
+import type {AutomationPolling,AutomationRule,AutomationPreview} from '../../main/workflow-automations.js'
 import type { IssueInspection } from '../../main/issue-launch-inspection.js'
 import { WorkflowSessionLink, type WorkflowSessions } from './WorkflowSessionLink.js'
 function issueReference(key:string):string|undefined {
@@ -209,7 +209,11 @@ function IssueRecovery({preview,tabs,tasks,paused}:WorkflowSessions & {preview:A
   </div>
 }
 
-export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,paused,pausedProjects,error,installedCliVersion}:WorkflowSessions & {installedCliVersion?:string|null;profiles:WorkspaceProfile[];rules:AutomationRule[];previews:AutomationPreview[];paused:boolean;pausedProjects:string[];error?:string|null}):JSX.Element {
+function lastPoll(at:number|null):string {
+  return at===null?'None this session':new Date(at).toLocaleString()
+}
+
+export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,polling,paused,pausedProjects,error,installedCliVersion}:WorkflowSessions & {polling?:AutomationPolling|undefined;installedCliVersion?:string|null;profiles:WorkspaceProfile[];rules:AutomationRule[];previews:AutomationPreview[];paused:boolean;pausedProjects:string[];error?:string|null}):JSX.Element {
   const [project,setProject]=useState(resolveAutomationProject(profiles,'')),[repository,setRepository]=useState(''),[template,setTemplate]=useState<AutomationTemplate>('assigned-issue'),[actors,setActors]=useState('')
   const [failure,setFailure]=useState<string|null>(null),[pending,setPending]=useState(false),[limit,setLimit]=useState(30)
   const [editing,setEditing]=useState<string|undefined>(undefined)
@@ -238,11 +242,31 @@ export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,paused,p
     return ()=>{active=false}
   },[cli,selectedProject,linux,wrongProject])
   const run=(action:()=>Promise<unknown>):void=>{setPending(true);setFailure(null);void action().catch(e=>setFailure(e instanceof Error?e.message:'Automation settings could not be saved')).finally(()=>setPending(false))}
-  return <details className="workflow-automations"><summary>Automation · {paused?'Paused':`${rules.length} ${rules.length===1?'rule':'rules'}`}</summary>
+  if(error||polling?.stopped)return <details className="workflow-automations">
+    <summary>Automation · Polling stopped</summary>
+    <p role="alert">{error??`${polling?.stopped} failed. ${polling?.reason??''} Desktop stopped automatic work, including schedules and follow-ups.`}</p>
+    <p>Last successful poll (any rule) · {lastPoll(polling?.lastPoll??null)}</p>
+    <p>Check disk space, file access and locks. Quit Desktop and restart it to verify storage before polling resumes.
+      If storage is damaged, seek help restoring a verified backup. Deleting the database can start the same work twice.</p>
+    {polling?.stopped&&(polling.pauseSaved?<p role="status">All automatic work will stay paused after restart.</p>:
+      <button type="button" disabled={pending} onClick={()=>run(()=>window.copilotDesktop.pauseAutomatic(true))}>Keep paused after restart</button>)}
+    {failure&&<p role="alert">Could not confirm the change. Check the saved settings after restarting Desktop.</p>}
+  </details>
+  const retrying=!!polling?.retries.length
+  return <details className="workflow-automations"><summary>Automation · {paused?'Paused':retrying?'Retry pending':`${rules.length} ${rules.length===1?'rule':'rules'}`}</summary>
     {!linux && installedCliVersion && !isWorkflowCliVersion(installedCliVersion) && <p role="note">
       Automatic Copilot investigations and PR follow-ups in new Copilot sessions require CLI {WORKFLOW_CLI_VERSION}. Task tracking remains available.
     </p>}
-    {(failure||error)&&<p role="alert">{failure||error}</p>}
+    {failure&&<p role="alert">{failure}</p>}
+    {polling?.retries.map(({scope,ruleId,retryAt,lastPoll:at})=>{
+      const rule=rules.find(r=>r.id===ruleId)
+      const project=profiles.find(p=>p.id===rule?.projectId)
+      return <p role="status" key={ruleId??scope}>
+        {rule&&<strong>{project?.name} · {rule.repository} · {rule.template}<br/></strong>}
+        {scope} failed.{scope==='Worker release'&&' The slot remains in use.'} Next retry no earlier than {new Date(retryAt).toLocaleString()}.
+        {' '}Last successful poll ({rule?'this rule':'any rule'}) · {lastPoll(at)}
+      </p>
+    })}
     <button type="button" disabled={pending} onClick={()=>run(()=>window.copilotDesktop.pauseAutomatic(!paused))}>{paused?'Resume all automatic work':'Pause all automatic work'}</button>
     <p>Pause applies to schedules, task follow-ups and rules, including in the tray. PR and CI rules start fresh on Resume.</p>
     <p>Resume checks pending work and missed issue assignments once both project and global automation are running.

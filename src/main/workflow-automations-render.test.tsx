@@ -5,6 +5,28 @@ import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import type { WorkspaceProfile } from './types.js'
 import { IssueLaunchReport, WorkflowAutomations, resolveAutomationProject } from '../renderer/components/WorkflowAutomations.js'
 
+test('stopped polling distinguishes restart from Resume and a pending retry leaves the controls available',()=>{
+  const props={profiles:[],rules:[],previews:[],pausedProjects:[]}
+  const stopped=renderToStaticMarkup(<WorkflowAutomations {...props} paused polling={{stopped:'Launch ownership',lastPoll:null,retries:[]}}/>)
+  assert.match(stopped,/Automation · Polling stopped/)
+  assert.match(stopped,/Launch ownership failed/)
+  assert.match(stopped,/None this session/)
+  assert.match(stopped,/Keep paused after restart/)
+  assert.match(stopped,/Quit Desktop and restart/)
+  assert.doesNotMatch(stopped,/Resume all|Create Preview/)
+  const unavailable=renderToStaticMarkup(<WorkflowAutomations {...props} paused error="Storage unavailable"/>)
+  assert.match(unavailable,/Polling stopped/)
+  assert.doesNotMatch(unavailable,/Keep paused|Resume all/)
+  const retry=renderToStaticMarkup(<WorkflowAutomations {...props} paused={false} polling={{lastPoll:1,retries:[
+    {scope:'Session cleanup',retryAt:100,lastPoll:1},
+  ]}}/>)
+  assert.match(retry,/Retry pending/)
+  assert.match(retry,/Session cleanup failed/)
+  assert.match(retry,/Last successful poll/)
+  assert.match(retry,/Pause all automatic work/)
+  assert.doesNotMatch(retry,/Polling stopped/)
+})
+
 test('saved limits show current UTC usage, shared capacity and unlimited daily starts without a lifetime cap',()=>{
   const rule={id:'id',revision:'rev',projectId:'proj-a',scopeKey:'a'.repeat(64),repository:'owner/repo',
     template:'assigned-issue' as const,actors:[],mode:'automatic' as const,seen:{},activatedAt:1,health:'automatic',

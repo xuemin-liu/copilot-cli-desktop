@@ -363,6 +363,7 @@ function fillHistory(h:Awaited<ReturnType<typeof setup>>,state:'uncertain'|'stal
     for(let i=previews.length;i<capacity;i++){
       const row={...preview,key:'github/owner/repo/issue/'+(i+100),id:randomUUID(),state}
       insert.run(row.id,row.ruleId,row.revision,row.key,row.version,JSON.stringify(row))
+      if(state==='uncertain')db.prepare('INSERT INTO owners VALUES(?,?)').run(row.key,row.id)
     }
     db.exec('COMMIT')
   }finally{db.close()}
@@ -873,6 +874,7 @@ test('reset or a different conversation must work again, and a failed release wr
     await poll()
     assert.equal(released(),false)
     assert.equal(h.store.failed,false)
+    assert.equal(h.store.polling().retries[0]?.scope,'Worker release')
     db.exec('DROP TRIGGER block_release')
   } finally {db.close()}
   h.reopen()
@@ -2481,6 +2483,7 @@ test('preview reopen accepts legacy masked punctuation and retains uncertain lau
   const db = new DatabaseSync(h.path)
   try {
     const write = db.prepare('UPDATE previews SET value=? WHERE id=?')
+    db.prepare('INSERT INTO owners VALUES(?,?)').run(preview.key,preview.id)
     write.run(JSON.stringify(legacy), preview.id)
     h.reopen()
     assert.deepEqual(h.store.previews(), [{ ...legacy, state: 'uncertain' }])
@@ -2674,6 +2677,211 @@ test('closing during a launch blocks late worktree recording and source checks',
   }finally{held.release();await first}
   assert.deepEqual([changes,h.reads()],before)
   assert.equal(h.store.previews()[0]!.state,'uncertain')
+}))
+
+test('maintenance backs off independently while one scheduler keeps polling and honors pause and stop',async t=>fixture(async h=>{
+  const assign=issueQueue(h)
+  await assignedRule(h)
+  let checks=0,closes=0,offline=true
+  h.host.deliveries=()=>{checks++;if(offline)throw new Error('token=private-delivery');return []}
+  h.host.closeCompleted=async()=>{closes++;if(closes===1)throw new Error('/private/path')}
+  t.mock.timers.enable({apis:['setTimeout']})
+  const tick=t.mock.method(h.store,'tick')
+  const advance=async(ms:number)=>{h.advance(ms);t.mock.timers.tick(ms);await flush()}
+  const first=h.host.now!()
+  assign(1)
+  h.store.start();h.store.start();await flush()
+  assert.equal(h.launches(),1)
+  assert.equal(h.store.failed,false)
+  assert.deepEqual(h.store.polling(),{lastPoll:first,retries:[
+    {scope:'Delivery checks',lastPoll:first,retryAt:first+120000},
+    {scope:'Session cleanup',lastPoll:first,retryAt:first+120000},
+  ]})
+  for(let i=0;i<11;i++)await advance(10_000)
+  assert.equal(tick.mock.callCount(),12)
+  assert.deepEqual([checks,closes,h.store.polling().lastPoll],[1,1,first])
+  await h.store.setPaused(true)
+  assign(2)
+  await advance(10_000)
+  assert.deepEqual([checks,closes,h.launches()],[2,2,1])
+  assert.deepEqual(h.store.polling().retries,[{scope:'Delivery checks',lastPoll:first,retryAt:first+360000}])
+  await h.store.setPaused(false)
+  await advance(10_000)
+  assert.deepEqual([checks,closes,h.launches()],[2,3,2])
+  for(const delay of [480000,960000,1800000,1800000]){
+    const deadline=h.store.polling().retries[0]!.retryAt
+    await advance(deadline-h.host.now!()-10000)
+    assert.equal(h.store.polling().retries[0]!.retryAt,deadline)
+    await advance(10000)
+    assert.equal(h.store.polling().retries[0]!.retryAt,deadline+delay)
+  }
+  offline=false
+  await advance(1800000)
+  assert.deepEqual(h.store.polling().retries,[])
+  offline=true
+  await advance(10000)
+  assert.equal(h.store.polling().retries[0]!.retryAt,h.host.now!()+120000)
+  h.store.stop()
+  const before=[checks,closes,tick.mock.callCount()]
+  h.store.start();h.store.reviewerCapacityChanged();await advance(1800000)
+  assert.deepEqual([checks,closes,tick.mock.callCount()],before)
+  assert.equal(h.launches(),2)
+}))
+
+test('a failed native source leaves a sibling running and a slow WSL poll keeps discovery exclusive',async()=>fixture(async h=>{
+  const blocked=barrier()
+  let offline=false,reads=0
+  const api=h.host.api
+  h.host.source=async project=>({
+    ...(project==='linux'?{owner:'1'.repeat(64)}:{}),
+    api:async(path,paged)=>{
+      if(offline&&project==='broken')throw new Error('token=secret')
+      if(offline&&project==='linux'&&path==='user'){reads++;await blocked.wait}
+      return api(path,paged)
+    },
+  })
+  for(const project of ['broken','healthy','linux']){
+    await h.store.configure(project,'owner/repo','assigned-issue',['assigner'])
+    if(project==='healthy')await h.store.setMode(h.store.rules()[1]!.id,'automatic')
+  }
+  const before=h.host.now!()
+  await h.store.tick()
+  h.advance();h.assign();offline=true
+  const slow=h.store.tick()
+  try{
+    await flush()
+    assert.equal(h.launches(),1)
+    assert.equal(reads,1)
+    const {lastPoll,retries}=h.store.polling()
+    assert.equal(lastPoll,h.host.now!())
+    const broken=h.store.rules().find(rule=>rule.projectId==='broken')!
+    assert.deepEqual(retries,[{scope:'GitHub source',ruleId:broken.id,lastPoll:before,retryAt:lastPoll!+120000}])
+    assert.doesNotMatch(JSON.stringify([h.store.polling(),h.store.rules()]),/secret/)
+    h.advance();await h.store.tick()
+    assert.equal(reads,1)
+  }finally{blocked.release();await slow}
+  offline=false
+  await h.store.tick()
+  assert.deepEqual(h.store.polling().retries,[])
+  assert.equal(h.launches(),1)
+}))
+
+test('source health write failure stops polling and restart preserves pending work and a protective pause',async t=>fixture(async h=>{
+  const assign=issueQueue(h)
+  await assignedRule(h)
+  assign(1)
+  h.host.ready=()=>false
+  await h.store.tick()
+  const pending=h.store.previews()[0]!,lastPoll=h.host.now!()
+  const rule=h.store.rules()[0]!
+  editRecovery(h,"CREATE TRIGGER broken BEFORE INSERT ON rules BEGIN SELECT RAISE(ABORT,'private disk path'); END")
+  h.advance()
+  h.block(async()=>{throw new Error('token=secret')})
+  t.mock.timers.enable({apis:['setTimeout']})
+  const tick=t.mock.method(h.store,'tick')
+  h.store.start();await flush()
+  assert.equal(h.store.failed,true)
+  assert.deepEqual(h.store.polling(),{stopped:'Automation storage',reason:'Desktop could not read, verify or save automation records.',lastPoll,retries:[],pauseSaved:false})
+  h.host.ready=()=>true
+  await h.store.setPaused(true)
+  assert.equal(h.store.polling().pauseSaved,true)
+  await assert.rejects(h.store.setPaused(false),/unavailable/)
+  await assert.rejects(h.store.startPreview(pending.id),/unavailable/)
+  await assert.rejects(h.store.remove(rule.id),/unavailable/)
+  await assert.rejects(h.store.setMode(rule.id,'automatic'),/unavailable/)
+  await assert.rejects(h.store.configure('x','owner/repo','assigned-issue',['assigner']),/unavailable/)
+  h.store.start();h.store.reviewerCapacityChanged();t.mock.timers.tick(300000);await flush()
+  assert.equal(tick.mock.callCount(),1)
+  editRecovery(h,'DROP TRIGGER broken')
+  h.reopen()
+  assert.equal(h.store.paused(),true)
+  await h.store.tick()
+  assert.equal(h.launches(),0)
+  assert.equal(h.store.previews()[0]!.id,pending.id)
+  await h.store.setPaused(false)
+  await h.store.tick();h.advance();await h.store.tick()
+  assert.equal(h.launches(),1)
+  assert.equal(h.store.previews()[0]!.state,'started')
+}))
+
+test('a broken observer cannot change a successful start or prevent shutdown on ownership loss',async()=>fixture(async h=>{
+  await assignedRule(h)
+  h.host.changed=()=>{throw new Error('observer unavailable')}
+  h.assign();await h.store.tick()
+  assert.equal(h.store.previews()[0]!.state,'started')
+  editRecovery(h,'DELETE FROM owners')
+  h.advance();await h.store.tick();await flush()
+  assert.equal(h.store.polling().stopped,'Launch ownership')
+  assert.throws(()=>new WorkflowAutomations(h.path,h.host),/ownership/)
+  assert.equal(h.launches(),1)
+}))
+
+for(const sql of [
+  'DROP TABLE owners',
+  "INSERT INTO switches VALUES('all','typo')",
+  "INSERT INTO project_limits VALUES('unused',-1,'broken')",
+  "UPDATE rules SET id='moved'",
+  "UPDATE previews SET source='github/owner/repo/issue/99'",
+  "UPDATE observations SET version='invalid'",
+])test('recovery rejects damaged state before polling: '+sql,async()=>fixture(async h=>{
+  await assignedRule(h)
+  h.assign();h.host.ready=()=>false;await h.store.tick()
+  editRecovery(h,sql)
+  assert.throws(()=>new WorkflowAutomations(h.path,h.host),/Invalid/)
+  assert.equal(h.launches(),0)
+}))
+
+test('losing ownership during preflight revokes launch authorization before handoff',async()=>fixture(async h=>{
+  await assignedRule(h)
+  let checked=false
+  h.host.launch=async(_r,_e,authorized,_reserve,_recheck,record,_reviewers,signal)=>{
+    assert.equal(authorized(),true)
+    editRecovery(h,'DELETE FROM owners')
+    assert.equal(authorized(),false)
+    assert.equal(signal.aborted,true)
+    assert.throws(()=>record!('creating',{name:'desktop-fix-issue-1-abcdef'}),/Automation stopped/)
+    checked=true
+    throw new Error('preflight stopped')
+  }
+  h.assign()
+  await h.store.tick()
+  assert.equal(checked,true)
+  assert.equal(h.store.polling().stopped,'Launch ownership')
+  assert.equal(h.launches(),0)
+  assert.throws(()=>new WorkflowAutomations(h.path,h.host),/ownership/)
+}))
+
+test('a fatal parallel discovery aborts and refunds only a proven pre-creation refusal',async()=>fixture(async h=>{
+  const held=barrier()
+  const api=h.host.api
+  h.host.source=async project=>({api,...(project==='linux'?{owner:'a'.repeat(64)}:{})})
+  await assignedRule(h)
+  await h.store.configure('linux','owner/repo','default-ci',['actions'])
+  h.assign()
+  let attempts=0
+  const launch=h.host.launch
+  h.host.launch=async(_r,_e,_canStart,_reserve,_check,_record,_reviewers,signal)=>{
+    attempts++
+    await held.wait
+    if(!signal.aborted)throw new Error('Expected the scheduler to abort the preflight')
+    throw new AutomationLaunchRefused('Stopped before checkout')
+  }
+  const first=h.store.tick()
+  try{
+    await flush()
+    assert.equal(attempts,1)
+    editRecovery(h,"CREATE TRIGGER broken BEFORE INSERT ON rules BEGIN SELECT RAISE(ABORT,'write failed'); END")
+    h.advance()
+    await h.store.tick()
+    assert.equal(h.store.failed,true)
+    editRecovery(h,'DROP TRIGGER broken')
+  }finally{held.release();await first}
+  h.host.launch=launch
+  h.reopen()
+  assert.equal(h.store.previews()[0]?.state,'preview')
+  assert.equal(h.store.rules().find(r=>r.projectId==='project')?.launches,0)
+  await h.store.tick();await h.store.tick()
+  assert.equal(h.launches(),1)
 }))
 
 test('an unexpected background dispatch error disables the scheduler and notifies once',async t=>fixture(async h=>{
@@ -3409,6 +3617,10 @@ test('failed checkpoint prevents prompt handoff, and an indeterminate checkout c
     throw new Error('not reached')
   })
   assert.equal(sent,false)
+    assert.equal(h.store.polling().stopped,'Automation storage')
+    await assert.rejects(h.store.inspectIssue(id),/unavailable/)
+    editRecovery(h,'DROP TRIGGER broken')
+    h.reopen()
   h.host.launch=async(_r,_e,_a,_reserve,_check,record)=>{
     record!('creating',{name:'desktop-investigate-issue-1-456abc'})
     throw checkoutFailure('add','timeout',60_000,60_012)
