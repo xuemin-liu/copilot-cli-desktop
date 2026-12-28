@@ -23,8 +23,14 @@ export class ReviewerCapacityRefused extends AutomationLaunchRefused {
 }
 export interface DeliveryReviewers {
   available():number
+  /** Each group has to fit one list and meeting. Separate groups can share a larger pool. */
+  groupLimit():number
+  refusal(seats:number):string|null
   /** An invalid workspace or reviewer list is a configuration error, not a busy pool. */
   required(projectId:string):number|string
+}
+function slotsForGroup(pool:DeliveryReviewers,seats:number):number {
+  return seats>pool.groupLimit()?0:pool.available()
 }
 interface ReviewerHold {
   seats:number
@@ -453,7 +459,7 @@ export class WorkflowAutomations {
   reviewerCapacityChanged():void {this.wakeForReviewers(false)}
   private wakeForReviewers(releasedHold:boolean):void {
     if(!this.running||this.stopped||this.failed||this.wakePending||this.waitingSeats===Infinity||!this.host.reviewers)return
-    const available=this.host.reviewers.available()
+    const available=slotsForGroup(this.host.reviewers,this.waitingSeats)
     const increased=available>this.observedReviewerSlots
     this.observedReviewerSlots=available
     if(!releasedHold&&!increased)return
@@ -498,7 +504,7 @@ export class WorkflowAutomations {
   private fitsInTurn(project:string,preview:AutomationPreview,seats:number,free:number,pool:DeliveryReviewers):boolean {
     if(this.reviewerHolds.size&&this.freeDeliveryWorkers(project)<=0)return false
     if(!this.queuedDeliveries.size)return true
-    const now=this.now(),day=Math.floor(now/UTC_DAY)
+    const now=this.now(),day=Math.floor(now/UTC_DAY),groupLimit=pool.groupLimit()
     // Many waiting previews may share one rule. Check its live settings and budget once.
     const rules=this.rules()
     const demands=new Map<string,{projectId:string;seats:number;remaining:number}>()
@@ -519,7 +525,7 @@ export class WorkflowAutomations {
           remaining:rule.dailyLimit!==null?rule.dailyLimit-startsToday(rule,day)-(reading?1:0):Infinity}
         demands.set(older.ruleId,demand)
       }
-      if(demand.remaining<=0||demand.seats>free)continue
+      if(demand.remaining<=0||demand.seats>free||demand.seats>groupLimit)continue
       // Project concurrency is shared by all its rules, independently of their daily limits.
       const {projectId}=demand
       const slots=projectSlots.get(projectId)??this.freeDeliveryWorkers(projectId)
@@ -537,14 +543,14 @@ export class WorkflowAutomations {
     // Record the pool itself before broadcasting the refusal. Finishing a successful
     // setup removes its temporary hold without making any new reviewer slots available.
     const check=(own:number)=>{
-      const available=pool.available()
+      const available=slotsForGroup(pool,seats)
       const free=available-this.heldSeats+own-this.admittedThisTick
       if(free>=seats)return free
-      if(rule.mode==='automatic'){
-        this.waitingSeats=Math.min(this.waitingSeats,seats)
+      if(rule.mode==='automatic'&&seats<=this.waitingSeats){
+        this.waitingSeats=seats
         this.observedReviewerSlots=available
       }
-      throw new ReviewerCapacityRefused(seats)
+      throw new ReviewerCapacityRefused(seats,pool.refusal(seats)??undefined)
     }
     const free=check(0)
     if(!manual&&!this.fitsInTurn(rule.projectId,preview,seats,free,pool)){
@@ -570,9 +576,12 @@ export class WorkflowAutomations {
     if(!manual&&(this.sourceRetryAt.get(rule.id)??0)>this.now())return
     if(!manual&&(this.nextLaunch.get(preview.id)??0)>this.now())return
     // A competing launch may refund its claim. Wait for that release without holding a second group.
-    if(!manual&&rule.delivery&&this.sourceStarting(preview.key)){
-      const seats=this.host.reviewers?.required(rule.projectId)
-      if(typeof seats==='number')this.waitingSeats=Math.min(this.waitingSeats,seats)
+    if(!manual&&rule.delivery&&this.host.reviewers&&this.sourceStarting(preview.key)){
+      const seats=this.host.reviewers.required(rule.projectId)
+      if(typeof seats==='number'&&seats<this.waitingSeats){
+        this.waitingSeats=seats
+        this.observedReviewerSlots=slotsForGroup(this.host.reviewers,seats)
+      }
       return
     }
     if(this.atDailyLimit(rule,preview,Math.floor(this.now()/UTC_DAY),manual))return

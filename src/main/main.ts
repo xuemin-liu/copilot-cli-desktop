@@ -289,6 +289,9 @@ import './pack-scope.js'
 import './bundled-skills.js'
 import {
   MAX_MEETING_PARTICIPANTS,
+  meetingPlaceError,
+} from './reviewer-capacity.js'
+import {
   MeetingError,
   MeetingHub,
   realMeetingTimers,
@@ -385,7 +388,6 @@ import {
 import {
   closeTab,
   EMPTY_TABS_STATE,
-  MAX_TEMP_REVIEWER_TABS,
   type TabsState,
   visibleSessionTabs,
 } from './session-tab-machine.js'
@@ -479,6 +481,7 @@ import {
   prepareMcpReview,
   reapMeetingReviewers,
   retryHostedReviewer,
+  reviewerCapacityError,
   startMeetingReviewers,
 } from './main-meeting-reviewers.js'
 import {
@@ -1194,7 +1197,7 @@ export function setConfigRecoveryHold(value: typeof configRecoveryHold): typeof 
 export let reservations:ReviewReservations|null=null
 export function setReservations(value: typeof reservations): typeof reservations { return reservations = value }
 
-export const tieredReviews: TieredReviews = new TieredReviews(() => MAX_TEMP_REVIEWER_TABS - hiddenReviewerSlotsInUse(), () => broadcastState())
+export const tieredReviews: TieredReviews = new TieredReviews(plan => reviewerCapacityError(plan.concurrency, plan.reviewers.length), () => broadcastState())
 
 /**
  * Review a PR (docs/pr-loops-plan.md, Phases 2-3): the person's consent, a same-repository PR by the person's own account,
@@ -1246,6 +1249,8 @@ export const workflowNotifications: WorkflowNotifications=new WorkflowNotificati
 }))
 
 
+let lastReviewerUsage: number | undefined
+
 export function broadcastState(): void {
   // A periodic notification must not expose a partially reloaded tab list. Migration publishes once it unlocks.
   if (migrationService?.exclusive) return
@@ -1257,6 +1262,11 @@ export function broadcastState(): void {
   projectToolService?.refreshConnections()
   const windowData = sessionWindowData()
   const shared=snapshot(undefined, windowData)
+  if (settingsWindow && !settingsWindow.isDestroyed() && settingsWindow.webContents.getURL() === settingsUrl()) {
+    const used = hiddenReviewerSlotsInUse()
+    if (used !== lastReviewerUsage) settingsWindow.webContents.send('desktop-settings:reviewer-usage', used)
+    lastReviewerUsage = used
+  } else lastReviewerUsage = undefined
   // Desktop notifications include background seats hosted in any window.
   if (workflowAttentionReady) workflowNotifications.update(attentionItems({ ...shared, tabs: windowData.tabs }), desktopConfig.notifications)
   const window = mainWindow
@@ -1846,7 +1856,7 @@ export const meetingHub: MeetingHub = new MeetingHub(meetingRoot, {
       showNotification('Copilot CLI Desktop', `Meeting ${meetingId}: the model of "${title}" keeps failing, so it has not answered. ${error}`)
     }
   },
-}, () => ({ maxRounds: desktopConfig.meetingMaxRounds, roundTimeoutMinutes: desktopConfig.meetingRoundTimeoutMinutes, discussion: desktopConfig.meetingDiscussion, minorDeferralRounds: minorDeferralRounds(desktopConfig) }))
+}, () => ({ meetingParticipantLimit: desktopConfig.meetingParticipantLimit, maxRounds: desktopConfig.meetingMaxRounds, roundTimeoutMinutes: desktopConfig.meetingRoundTimeoutMinutes, discussion: desktopConfig.meetingDiscussion, minorDeferralRounds: minorDeferralRounds(desktopConfig) }))
 
 /** Guests are answered once saved meetings are restored; before that a guest's meeting may only look closed. */
 export let guestsReady = false
@@ -1868,9 +1878,11 @@ export const guestDeps: GuestDeps = {
   isOpen: (id) => meetingHub.isOpen(id),
   isCoWork: (id) => meetingHub.isCoWork(id),
   isChat: (id) => meetingHub.isChat(id),
-  join: (seat) => {
-    if (meetingReviewerPlacesUsed(seat.meetingId) > MAX_MEETING_PARTICIPANTS) {
-      return `Meeting ${seat.meetingId} already has ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`
+  join: (seat, reserved = false) => {
+    // A direct join by ID has just created its mailbox seat. Invitations secured their place earlier.
+    if (!reserved) {
+      const error = meetingPlaceError(meetingReviewerPlacesUsed(seat.meetingId) - 1, desktopConfig.meetingParticipantLimit)
+      if (error) return error
     }
     // A hidden reviewer that takes the place of an earlier launch of its seat starts with the next round.
     const managed = meetingReviewers.seatByGuest(seat.id)
@@ -1879,7 +1891,7 @@ export const guestDeps: GuestDeps = {
     const folder = meetingHub.isCoWork(seat.meetingId) && taggedTabId ? coWorkTabFolder(taggedTabId) : null
     const chatSeat = managed?.group.meetingId === seat.meetingId && managed.group.chat === true
     const title = chatSeat ? managed.seat.label : `${seat.name} (guest)`
-    try { meetingHub.join({ tabId: seat.id, title, folder }, seat.meetingId, { role: seat.role, ...(replacement ? { nextRound: true } : {}), ...(chatSeat ? { chatSeat: true } : {}) }) }
+    try { meetingHub.join({ tabId: seat.id, title, folder }, seat.meetingId, { reserved, role: seat.role, ...(replacement ? { nextRound: true } : {}), ...(chatSeat ? { chatSeat: true } : {}) }) }
     catch (error) { if (error instanceof MeetingError) return error.message; throw error }
     onMeetingReviewerJoined(seat.id)
     return null

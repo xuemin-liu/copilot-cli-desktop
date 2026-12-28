@@ -950,7 +950,7 @@ function issueQueue(h:Awaited<ReturnType<typeof setup>>){
 function deliveryQueue(h:Awaited<ReturnType<typeof setup>>){
   const assign=issueQueue(h)
   const seats=new Map<string,number>()
-  const pool={free:0,available:()=>pool.free,required:(project:string)=>seats.get(project)??2}
+  const pool={free:0,limit:8,available:()=>pool.free,groupLimit:()=>pool.limit,refusal:()=>null,required:(project:string)=>seats.get(project)??2}
   h.host.reviewers=pool
   const attempts:string[]=[]
   h.host.launch=async(rule,event,authorized,_reserve,_recheck,check)=>{
@@ -1117,6 +1117,30 @@ test('a repeated reviewer shortage clears an expired daily limit notice once',as
   assert.equal(writes,0)
 }))
 
+test('reviewer availability respects each group limit and wakes a larger group on a settings change',async t=>fixture(async h=>{
+  const {pool,add,assign,attempts}=deliveryQueue(h)
+  const older=await add('older',3)
+  assign(1)
+  await h.store.tick()
+  await add('younger',2)
+  h.advance(1)
+  assign(2)
+  await h.store.tick()
+  h.store.setLimits(older.id,older.revision,'',1,1,true)
+  pool.free=4
+  pool.limit=2
+  t.mock.timers.enable({apis:['setTimeout']})
+  h.store.start()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(attempts,['younger/2'])
+  assert.equal(h.store.rules().find(r=>r.id===older.id)!.dayLaunches,0)
+  pool.limit=3
+  h.store.reviewerCapacityChanged()
+  t.mock.timers.tick(1)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(attempts,['younger/2','older/1'])
+}))
+
 test('an older issue that went stale gives its turn back without another ten-second wait',async t=>fixture(async h=>{
   const {pool,add,assign,attempts}=deliveryQueue(h)
   const older=await add('older')
@@ -1190,6 +1214,7 @@ test('parallel Linux reviewer priority does not count a reserved start or active
 
 for(const free of [3,4])test('parallel Linux delivery requests share '+free+' seats and never retry an uncertain start',async()=>fixture(async h=>{
   const {pool,add,assign,attempts}=deliveryQueue(h)
+  pool.limit=2 // Per-group limits do not cap the total number of reviewers across groups.
   h.host.source=async project=>({
     owner:(project==='one'?'1':'2').repeat(64),
     api:async(path,paged)=>{

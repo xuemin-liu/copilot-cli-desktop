@@ -331,6 +331,7 @@ export interface CopilotDesktopBridge {
 }
 
 export interface DesktopSettingsSnapshot extends DesktopPreferences {
+  hiddenReviewerSlotsInUse: number
   workspaceDefaults: WorkspaceDefaults
   workspaceRevision: string
   settingsWarning?: string
@@ -435,6 +436,7 @@ export interface CopilotDesktopSettingsBridge {
   addCopilotMcp(name: string, url: string, transport: 'http' | 'sse'): Promise<DesktopSettingsSnapshot>
   openCopilotConfig(): Promise<void>
   onUpdateStateChanged(listener: (state: DesktopSettingsSnapshot['update']) => void): () => void
+  onReviewerUsageChanged(listener: (used: number) => void): () => void
   onPreferencesChanged(listener: (preferences: DesktopPreferences) => void): () => void
   onCodexUpdateChanged(listener: (state: CodexUpdateState) => void): () => void
   onCopilotStateChanged(

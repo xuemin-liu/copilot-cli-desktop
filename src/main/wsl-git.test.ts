@@ -18,6 +18,7 @@ import { worktreeHolders } from './wsl-worktree-access.js'
 import { WslWorktreeLifecycle } from './wsl-worktree-lifecycle.js'
 import { WslWorktreeStore } from './wsl-worktree-store.js'
 import { WslClient } from './wsl-client.js'
+import { WslCheckpoints } from './wsl-checkpoints.js'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -46,7 +47,7 @@ async function linuxGit(t: TestContext) {
     }
   }
   const profile = '0123456789abcdef'
-  return { home, root, git, LinuxClient, profile }
+  return { home, root, git, LinuxClient, profile, env }
 }
 
 test('the WSL host journals independent grouped creations and cleans only authorized, idle checkouts through the worker', {
@@ -169,6 +170,51 @@ test('the WSL host journals independent grouped creations and cleans only author
   }
   assert.deepEqual(await store.list(target), [])
   assert.equal(existsSync(existing), true)
+})
+
+test('Linux turn checkpoints reopen the original store after switching homes and back', {
+  skip: process.platform !== 'linux', timeout: 45_000,
+}, async t => {
+  const { home, root, git, LinuxClient, profile, env } = await linuxGit(t)
+  const other = await mkdtemp(join(home, 'second-home-'))
+  await mkdir(join(other, '.local/bin'), { recursive: true })
+  await symlink(process.execPath, join(other, '.local/bin/node'))
+  git(home, 'init', '-b', 'main', root)
+  git(root, 'commit', '--allow-empty', '-m', 'base')
+  const target = { name: 'Linux', guid: '11111111-2222-3333-4444-555555555555', root }
+  const wsl = new WslWorkspaces({
+    profile: () => ({ id: profile, wsl: target }) as WorkspaceProfile, userData: () => home, notify() {},
+    gitHost: { idle: () => true, confirm: async () => false },
+    createClient: (...args) => new LinuxClient(...args),
+  })
+  t.after(() => wsl.dispose())
+  const turns = new WslCheckpoints({
+    userData: () => home, enabled: () => true, workspaces: wsl, error: assert.fail, installed: async () => [target],
+  })
+  const storage = (path: string) => join(path, '.copilot-desktop-checkpoints')
+  const connect = async (path: string) => {
+    wsl.remove(profile)
+    env.HOME = path
+    const client = wsl.forProfile(profile)
+    const view = await client.git(7, 'open', [profile]) as GitProjectView
+    const repo = view.repos.find(r => r.folder === root)!
+    assert.deepEqual(await turns.read(client, 7, 'turns', [profile, repo.id]), { available: true, turns: [] })
+    const stores = await readdir(storage(path))
+    assert.equal(stores.length, 1)
+    return stores[0]!
+  }
+  const first = await connect(home)
+  const marker = join(storage(home), first, 'marker')
+  await writeFile(marker, 'original')
+  assert.notEqual(await connect(other), first)
+  assert.equal(await connect(home), first)
+  assert.equal(await readFile(marker, 'utf8'), 'original')
+
+  // The live worker still owns the first store, but a new worker can already reach the second.
+  env.HOME = other
+  await turns.clear()
+  assert.deepEqual(await readdir(storage(home)), [])
+  assert.deepEqual(await readdir(storage(other)), [])
 })
 
 test('Linux turn checkpoints follow two simultaneous linked sessions without touching their repositories', {

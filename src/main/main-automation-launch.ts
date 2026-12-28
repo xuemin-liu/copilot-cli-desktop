@@ -56,17 +56,12 @@ import type { PtySession } from './pty-session.js'
 import { configureAntigravityMeetingMcp } from './antigravity-mcp.js'
 import { worktreeNameFor } from './session-store-discovery.js'
 import { createOtherCliWorktree } from './session-worktree-launch.js'
-import {
-  MAX_MEETING_PARTICIPANTS,
-  type MeetingDelivery,
-} from './meeting.js'
+import type { MeetingDelivery } from './meeting.js'
 import { resolveLinkedWorktree } from './git-discovery.js'
+import { regularTabCount } from './session-tab-machine.js'
+import { hiddenReviewerSlotsInUse } from './main-meeting-reviewers.js'
 import {
-  MAX_TEMP_REVIEWER_TABS,
-  regularTabCount,
-} from './session-tab-machine.js'
-import {
-  availableReviewerSlots,
+  meetingCapacityError,
   meetingEntries,
   meetingRoster,
   reviewSettings,
@@ -157,15 +152,15 @@ export function automationViews():{rules:AutomationRule[];previews:AutomationPre
   catch {setAutomationError('Automation history is unavailable; automatic work is disabled.');automations?.stop();return {rules:[],previews:[]}}
 }
 
-export const deliveryReviewers: DeliveryReviewers = {
-  available: () => availableReviewerSlots(),
+const deliveryReviewers: DeliveryReviewers = {
+  available: () => desktopConfig.hiddenReviewerSlots - hiddenReviewerSlotsInUse(),
+  groupLimit: () => Math.min(desktopConfig.reviewerListLimit, desktopConfig.meetingParticipantLimit),
+  refusal: seats => meetingCapacityError(seats, 0),
   required(projectId) {
     const workspace = desktopConfig.profiles.find(p => p.id === projectId)
     if (!workspace) return 'Select an existing workspace'
     const entries = meetingEntries(workspace)
-    if (typeof entries === 'string') return entries
-    const maximum = Math.min(MAX_TEMP_REVIEWER_TABS, MAX_MEETING_PARTICIPANTS)
-    return entries.length > maximum ? `Issue delivery supports at most ${maximum} reviewers.` : entries.length
+    return typeof entries === 'string' ? entries : entries.length
   },
 }
 
@@ -180,7 +175,8 @@ export function deliveryReviewerGuard(projectId: string, check?: () => void): ()
     if (check) return check()
     const seats = deliveryReviewers.required(projectId)
     if (typeof seats === 'string') throw new AutomationLaunchRefused(seats)
-    if (seats > deliveryReviewers.available()) throw new ReviewerCapacityRefused(seats)
+    const problem = meetingCapacityError(seats, 0)
+    if (problem) throw new ReviewerCapacityRefused(seats, problem)
   }
   // The scheduler checked its hold before reservation. Its callback hands off the worker
   // count to beginAutomaticLaunch, so run it only at that final boundary.

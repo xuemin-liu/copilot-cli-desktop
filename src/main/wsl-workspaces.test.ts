@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import { wslDiscardHint } from '../renderer/components/WslPicker.js'
 import { GIT_SUBSCRIPTION_MISSING } from './git-types.js'
 import type { WorkspaceProfile } from './types.js'
@@ -14,7 +14,7 @@ import { WslCliVersions } from './wsl-cli-versions.js'
 import { WSL_TOOLS } from './wsl-tools.js'
 import type { WslLocation } from './wsl-location.js'
 import { encodeFrame, FrameReader, MAX_WSL_SESSION_WORKTREES, validSessionWorktrees, type WslRequest } from './wsl-protocol.js'
-import { WslCheckpoints } from './wsl-checkpoints.js'
+import { WslCheckpointAccountUnavailable, WslCheckpoints } from './wsl-checkpoints.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
 
 const distro = { name: 'Rocky10', guid: '11111111-2222-3333-4444-555555555555' }
@@ -41,7 +41,8 @@ function workspaces(answer: (request: WslRequest) => unknown, checkDistribution?
     let skip = bundle.length
     const reader = new FrameReader(({ id, request }) => {
       requests.push(request as WslRequest)
-      child.stdout.write(encodeFrame({ id, result: answer(request as WslRequest) }))
+      const result = answer(request as WslRequest)
+      child.stdout.write(encodeFrame(result instanceof Error ? { id, error: result.message } : { id, result }))
     })
     child.stdin.on('data', (chunk: Buffer) => {
       const header = Math.min(skip, chunk.length)
@@ -146,7 +147,7 @@ test('Linux turn scopes survive removed profiles and offline deletion retries wi
   await assert.rejects(next.read(reconnect, 8, 'turns', [profileId, 'repo-1']), /confirmed/)
   fail = false
   await next.read(reconnect, 8, 'turns', [profileId, 'repo-1'])
-  assert.deepEqual(actions, ['identity', 'open', 'clear', 'clear', 'clear', 'identity', 'open'])
+  assert.deepEqual(actions, ['identity', 'open', 'identity', 'clear', 'identity', 'clear', 'identity', 'clear', 'open'])
   assert.notEqual(registry()[0].scope, scope)
   wsl.remove(profileId)
   const before = clients.length
@@ -157,6 +158,125 @@ test('Linux turn scopes survive removed profiles and offline deletion retries wi
   assert.equal(clients[before]!.closed, true)
   assert.equal(wsl.existing(profileId), undefined)
   assert.deepEqual(registry(), [])
+})
+
+const first = { profile: profileId, target: project, owner: 'a'.repeat(64), scope: '1'.repeat(64), pending: false }
+const second = { ...first, owner: 'b'.repeat(64), scope: '2'.repeat(64) }
+
+function checkpointWorkspace(t: TestContext, entries: typeof first[]) {
+  const data = mkdtempSync(join(tmpdir(), 'wsl-turns-'))
+  t.after(() => rmSync(data, { force: true, recursive: true }))
+  const file = join(data, 'wsl-checkpoints.json')
+  writeFileSync(file, JSON.stringify(entries))
+  const registry = (): typeof first[] => JSON.parse(readFileSync(file, 'utf8'))
+  const reply = { identity: second.owner as string | Error, clear: () => 'ok' }
+  const { wsl, clients, workers } = workspaces(request => {
+    if (request.op !== 'checkpoints') return { repos: [], turns: [] }
+    if (request.action === 'identity') return reply.identity
+    if (request.action === 'clear') return reply.clear()
+    return 'ok'
+  })
+  t.after(() => wsl.dispose())
+  const options = {
+    userData: () => data, enabled: () => true, error: assert.fail, workspaces: wsl,
+    installed: async () => [distro], running: async () => true,
+  }
+  const turns = new WslCheckpoints(options)
+  const client = wsl.forProfile(profileId)
+  const read = () => turns.read(client, 7, 'turns', [profileId, 'repo-1'])
+  const requests = () => workers.flatMap(w => w.requests).filter(r => r.op === 'checkpoints')
+  return { client, turns, registry, reply, read, requests, clients, options, file }
+}
+
+test('a different account can capture and read without touching a previous active or pending Linux store', async t => {
+  for (const pending of [false, true]) {
+    const previous = { ...first, pending }
+    const { client, turns, registry, read, requests } = checkpointWorkspace(t, [previous])
+    await client.git(7, 'open', [profileId])
+    const watch = { launch: 'launch', sessionId: 'session', folder: project.root, boundary: null }
+    const release = turns.observe(profileId, project, watch)
+    assert.deepEqual(await read(), { repos: [], turns: [] })
+    const [old, current] = registry()
+    assert.deepEqual(old, previous)
+    assert.ok(current && current.owner === second.owner && !current.pending)
+    assert.notEqual(current.scope, previous.scope)
+    assert.deepEqual(requests(), [
+      { op: 'checkpoints', action: 'identity' },
+      { op: 'checkpoints', action: 'open', owner: second.owner, scope: current.scope },
+      { op: 'checkpoints', action: 'watch', scope: current.scope, watch },
+    ])
+    release()
+  }
+})
+
+test('Linux maintenance prunes and clears only the reachable account in either registry order', async t => {
+  for (const entries of [[first, second], [second, first]]) {
+    const { client, clients, turns, registry, requests } = checkpointWorkspace(t, entries)
+    await client.open()
+    await turns.prune()
+    assert.equal(clients.length, 1, 'passive mismatch did not launch another worker')
+    assert.deepEqual(registry(), entries)
+    await assert.rejects(turns.clear(), error =>
+      error instanceof AggregateError && error.errors.length === 1 && error.errors[0] instanceof WslCheckpointAccountUnavailable)
+    assert.equal(clients.length, 2)
+    assert.ok(clients[1]!.closed && !client.closed)
+    assert.deepEqual(requests().filter(r => 'scope' in r), [
+      { op: 'checkpoints', action: 'prune', owner: second.owner, scope: second.scope },
+      { op: 'checkpoints', action: 'clear', owner: second.owner, scope: second.scope },
+    ])
+    assert.deepEqual(registry(), [{ ...first, pending: true }])
+  }
+})
+
+test('passive maintenance retries pending deletion only for its owner', async t => {
+  const foreign = { ...first, pending: true }
+  const { turns, registry, requests, clients } = checkpointWorkspace(t, [foreign, { ...second, pending: true }])
+  await turns.prune()
+  assert.deepEqual(registry(), [foreign])
+  assert.deepEqual(requests().filter(r => 'scope' in r), [
+    { op: 'checkpoints', action: 'clear', owner: second.owner, scope: second.scope },
+  ])
+  assert.ok(clients.slice(1).every(c => c.closed))
+})
+
+test('an invalid or failed Linux identity cannot rotate, maintain or fall back to another worker', async t => {
+  for (const identity of ['invalid', new Error('identity failed')]) {
+    const { client, clients, turns, reply, registry, read, requests } = checkpointWorkspace(t, [first])
+    reply.identity = identity
+    await client.git(7, 'open', [profileId])
+    await assert.rejects(read(), /Invalid Linux checkpoint account|identity failed/)
+    await assert.rejects(turns.prune(), /maintained/)
+    assert.deepEqual(registry(), [first])
+    await assert.rejects(turns.clear(), /maintained/)
+    assert.deepEqual(registry(), [{ ...first, pending: true }])
+    assert.equal(clients.length, 1)
+    assert.deepEqual(requests().map(r => r.action), ['identity', 'identity', 'identity'])
+  }
+})
+
+test('returning to a pending Linux account retries failed clear and failed save before opening a fresh scope', async t => {
+  const entries = [first, { ...second, pending: true }]
+  const { client, reply, registry, read, requests, options, file } = checkpointWorkspace(t, entries)
+  await client.git(7, 'open', [profileId])
+  reply.clear = () => 'unconfirmed'
+  await assert.rejects(read(), /confirmed/)
+  assert.deepEqual(registry(), entries)
+  const userData = options.userData
+  // Fail the atomic save after Linux has confirmed deletion. The registry file cannot be a directory.
+  reply.clear = () => { options.userData = () => file; return 'ok' }
+  await assert.rejects(read(), { code: 'EEXIST' })
+  assert.deepEqual(registry(), entries)
+  options.userData = userData
+  reply.clear = () => 'ok'
+  await read()
+  const [old, current] = registry()
+  assert.deepEqual(old, first)
+  assert.ok(current && current.owner === second.owner && !current.pending)
+  assert.notEqual(current.scope, second.scope)
+  const clear = { op: 'checkpoints', action: 'clear', owner: second.owner, scope: second.scope }
+  assert.deepEqual(requests().filter(r => 'scope' in r), [
+    clear, clear, clear, { op: 'checkpoints', action: 'open', owner: second.owner, scope: current.scope },
+  ])
 })
 
 test('a replaced distribution cannot inherit turn snapshots or receive cleanup meant for its old registration', async t => {

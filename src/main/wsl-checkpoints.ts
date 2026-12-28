@@ -38,6 +38,14 @@ interface Options {
 const validKey = (key: unknown) => typeof key === 'string' && /^[a-f0-9]{64}$/.test(key)
 const same = (entry: Scope, client: WslClient) => entry.profile === client.profileId && wslKey(entry.target) === wslKey(client.target)
 
+export class WslCheckpointAccountUnavailable extends Error {}
+
+async function checkpointOwner(client: WslClient): Promise<string> {
+  const owner = await client.call({ op: 'checkpoints', action: 'identity' })
+  if (!validKey(owner)) throw new Error('Invalid Linux checkpoint account.')
+  return owner
+}
+
 /** The registry survives a removed profile, a stopped distribution and a failed Settings deletion. */
 export class WslCheckpoints {
   private queue = Promise.resolve()
@@ -74,15 +82,15 @@ export class WslCheckpoints {
     const known = this.opened.get(client)
     if (known && !known.pending) return known
     const entries = await this.records()
-    let entry = entries.find(e => same(e, client))
+    // A connection has a fixed account. A new one for this same workspace can have a different UID or home.
+    const owner = await checkpointOwner(client)
+    let entry = entries.find(e => same(e, client) && e.owner === owner)
     if (entry?.pending) {
       await this.control(client, entry, 'clear')
       entries.splice(entries.indexOf(entry), 1)
       entry = undefined
     }
     if (!entry) {
-      const owner = await client.call({ op: 'checkpoints', action: 'identity' })
-      if (!validKey(owner)) throw new Error('Invalid Linux checkpoint account.')
       entry = { profile: client.profileId, target: client.target, scope: randomBytes(32).toString('hex'), owner, pending: false }
       entries.push(entry)
       await this.save(entries)
@@ -204,8 +212,19 @@ export class WslCheckpoints {
       try {
         if (!explicit && !await (this.options.running ?? distributionRunning)(target)) continue
         const current = this.options.workspaces.existing(entry.profile)
-        const client = current && same(entry, current) ? current
-          : temporary = this.options.workspaces.forCheckpointMaintenance(entry.profile, target)
+        let client = current && same(entry, current) ? current : undefined
+        if (client && await checkpointOwner(client) !== entry.owner) {
+          if (!explicit) continue
+          // The default user may have changed while the workspace connection was still open.
+          client = undefined
+        }
+        if (!client) {
+          client = temporary = this.options.workspaces.forCheckpointMaintenance(entry.profile, target)
+          if (await checkpointOwner(client) !== entry.owner) {
+            if (explicit) failures.push(new WslCheckpointAccountUnavailable('The original Linux checkpoint account is unavailable.'))
+            continue
+          }
+        }
         await this.control(client, entry, entry.pending ? 'clear' : 'prune')
         if (entry.pending) keep.delete(entry)
       } catch (error) { failures.push(error) }

@@ -60,10 +60,11 @@ So a partial clone with a sparse checkout cannot be used, because files outside 
 A refused start is refunded and the preview shows the reason. In Automatic, most refusals retry after two minutes.
 
 **Waiting for reviewers.** Before preparing a local or WSL issue delivery, Desktop checks whether the entire
-workspace reviewer group fits in the shared pool used by meetings and pull request reviews. If it doesn't fit,
+workspace reviewer group fits in the shared pool used by meetings and pull request reviews. Each group also
+has to fit the **Reviewers per list** and **Participants per meeting** limits in **Settings → Reviewers**. If it doesn't fit,
 the issue stays in Preview without using a start. Automatic rules check again when enough seats become available,
 with a fallback on the next scheduler pass (normally every ten seconds). A Preview-mode rule still needs **Start**.
-These notifications don't shorten GitHub or other error delays.
+Releasing reviewers or raising a limit can wake waiting work. These notifications don't shorten GitHub or other error delays.
 
 Older eligible issues get priority across rules. A smaller group can go first while a larger one doesn't fit,
 so a large group may wait a long time. Desktop counts concurrent starts and groups already started during the

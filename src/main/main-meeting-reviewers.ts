@@ -32,8 +32,8 @@ import {
   meetingSeatStallReason,
 } from './meeting-reviewers.js'
 import {
-  MAX_MEETING_PARTICIPANTS,
   MeetingError,
+  type MeetingView,
 } from './meeting.js'
 import {
   type GuestSeat,
@@ -42,9 +42,14 @@ import {
 import type { MeetingResponse } from './meeting-session.js'
 import type { DesktopSessionTab } from './types.js'
 import {
-  MAX_TEMP_REVIEWER_TABS,
-  tempReviewerTabCount,
-} from './session-tab-machine.js'
+  hiddenSlotError,
+  meetingPlaceError,
+  reviewerListError,
+} from './reviewer-capacity.js'
+import type {
+  TempReviewerGroup,
+  TempReviewerSeat,
+} from './pr-temp-reviewers.js'
 import type {
   DesktopState,
   WorkspaceProfile,
@@ -104,14 +109,42 @@ import {
 import { forgetMeetingSession } from './main-meeting-commands.js'
 import { resolveMcpWorkspaceAndTab } from './main-pr-reviewers.js'
 
-/**
- * Hidden reviewer slots in use, for a pull request and for a meeting alike: every hidden reviewer tab that is open (a
- * failed or left seat keeps its tab for Peek until its run ends), plus every seat that is starting and has no tab yet.
- */
+export function pullSeatReserved(group: TempReviewerGroup, seat: TempReviewerSeat): boolean {
+  return seat.tabId !== null || seat.lifecycle === 'starting' || (linuxPulls.has(group) && seat.lifecycle === 'running')
+}
+
+/** Count every tab, including failed seats kept for Peek. During a replacement the old tab
+ * can still be closing after its seat switched to starting. They hold one reservation. */
 export function hiddenReviewerSlotsInUse(): number {
-  const pullSeats = tempReviewers.list().reduce((sum, group) => sum + (group.stage === 'ended' ? 0 : [...group.requiredSeats.values()].filter((seat) => seat.tabId === null && (seat.lifecycle === 'starting' || (linuxPulls.has(group) && seat.lifecycle === 'running'))).length), 0)
-  const meetingSeats = meetingReviewers.activeSeatCount(true)
-  return tempReviewerTabCount(tabsState) + pullSeats + meetingSeats + tieredReviews.slots() + (linuxReviews?.slots().length??0)
+  const occupied = new Set<string>()
+  let used = tieredReviews.slots() + (linuxReviews?.slots().length ?? 0)
+  for (const { tempReviewer } of tabsState.tabs) {
+    if (!tempReviewer) continue
+    used++
+    occupied.add(`${tempReviewer.groupId}:${tempReviewer.seatId}`)
+  }
+  for (const group of tempReviewers.list()) {
+    if (group.stage === 'ended') continue
+    for (const seat of group.requiredSeats.values()) {
+      if (pullSeatReserved(group, seat) && !occupied.has(`${group.id}:${seat.id}`)) used++
+    }
+  }
+  for (const group of meetingReviewers.list()) {
+    if (group.stage === 'ended') continue
+    for (const seat of group.seats.values()) {
+      if ((seat.lifecycle === 'starting' || seat.lifecycle === 'joined') && !occupied.has(`${group.id}:${seat.id}`)) used++
+    }
+  }
+  return used
+}
+
+export function reviewerCapacityError(requested: number, listSize?: number): string | null {
+  return hiddenSlotError(hiddenReviewerSlotsInUse(), desktopConfig.hiddenReviewerSlots, requested)
+    ?? (listSize === undefined ? null : reviewerListError(listSize, desktopConfig))
+}
+
+export function meetingPlaceProblem(meetingId: string, view?: MeetingView): string | null {
+  return meetingPlaceError(meetingReviewerPlacesUsed(meetingId, view), desktopConfig.meetingParticipantLimit)
 }
 
 /** How long a started reviewer has to take its seat in the meeting before its seat counts as failed. */
@@ -435,11 +468,13 @@ export async function prepareMcpReview(tag: string | null, folder: string | null
 export function meetingReviewerPlacesUsed(meetingId: string, view = meetingHub.views().find(meeting => meeting.id === meetingId)): number {
   // The hub can publish a participant synchronously, just before the mailbox marks its seat joined.
   const places = new Set(view?.participants.map(party => party.tabId))
-  for (const seat of guestMailbox.seatsOf(meetingId)) if (!seat.joined) places.add(seat.id)
+  for (const seat of guestMailbox.seatsOf(meetingId)) if (seat.kind === 'reviewer' && !seat.joined) places.add(seat.id)
   const group = meetingReviewers.forMeeting(meetingId)
-  const pending = group ? [...group.seats.values()].filter((seat) => seat.lifecycle === 'starting' && !seat.guestSeatId).length : 0
+  for (const seat of group?.seats.values() ?? []) {
+    if (seat.lifecycle === 'starting' && !seat.guestSeatId) places.add(seat.tabId ?? seat.generation)
+  }
   const linux = [...(wslInvitations.get(meetingId)?.values() ?? [])].filter(invitation => invitation.pending).length
-  return places.size + pending + linux
+  return places.size + linux
 }
 
 /**
@@ -593,7 +628,7 @@ export async function launchLinuxReviewer(group: MeetingReviewerGroup, seat: Mee
   const { seat: guest } = guestMailbox.invite(group.meetingId, seat.label, null, { managed: true, granted: !group.chat, wsl: true })
   seat.guestSeatId = guest.id
   seat.guestName = guest.name
-  const error = guestDeps.join(guest)
+  const error = guestDeps.join(guest, true)
   if (error) throw new Error(error)
   guestMailbox.joined(guest)
   void driveLinuxReviewer(guestMailbox, guestDeps, guest, review, signal, current,
@@ -727,7 +762,7 @@ export async function joinMeetingCopilotSeat(group: MeetingReviewerGroup, seat: 
     await new Promise((resolveWait) => setTimeout(resolveWait, 250))
   }
   try {
-    meetingHub.join({ ...meetingParty(tabId), ...(group.chat ? { title: seat.label } : {}) }, group.meetingId, { role: null, ...(seat.replacement ? { nextRound: true } : {}), ...(group.chat ? { chatSeat: true } : {}) })
+    meetingHub.join({ ...meetingParty(tabId), ...(group.chat ? { title: seat.label } : {}) }, group.meetingId, { reserved: true, role: null, ...(seat.replacement ? { nextRound: true } : {}), ...(group.chat ? { chatSeat: true } : {}) })
   } catch (error) {
     if (error instanceof MeetingError) throw new Error(`It could not join: ${error.message}`)
     throw error
@@ -817,11 +852,9 @@ function retryMeetingReviewer(group: MeetingReviewerGroup, seatId: string, calle
   if (!profile) throw new Error('Workspace profile is no longer available')
   // A seat that still has its tab keeps that slot through the retry; one without a tab needs a free one, like a start.
   const current = group.seats.get(seatId)
-  if (current && current.tabId === null && current.lifecycle !== 'starting' && current.lifecycle !== 'joined' && hiddenReviewerSlotsInUse() + 1 > MAX_TEMP_REVIEWER_TABS) {
-    throw new Error(`All ${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are in use. Close a finished reviewer run, then retry.`)
-  }
-  if (current && current.lifecycle !== 'starting' && current.lifecycle !== 'joined' && meetingReviewerPlacesUsed(group.meetingId) >= MAX_MEETING_PARTICIPANTS) {
-    throw new Error(`Meeting ${group.meetingId} already has ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`)
+  if (current && current.lifecycle !== 'starting' && current.lifecycle !== 'joined') {
+    const error = reviewerCapacityError(current.tabId === null ? 1 : 0) ?? meetingPlaceProblem(group.meetingId)
+    if (error) throw new Error(error)
   }
   const { previous, next } = meetingReviewers.replace(group.id, seatId, caller)
   broadcastState()
