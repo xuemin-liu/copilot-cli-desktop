@@ -76,13 +76,27 @@ export class GuestStallNotices {
   }
 }
 
+/** The host's instructions should name the same action the person sees in the meeting strip. */
+export function meetingResumeLabel(meeting: Pick<MeetingView, 'stage' | 'pauseReason'>): string {
+  if (meeting.stage !== 'paused') return 'Remind the host'
+  return meeting.pauseReason === 'round-limit' ? 'Allow 3 more rounds' : 'Resume meeting'
+}
+
+export function meetingResumeGuidance(meeting: Pick<MeetingView, 'id' | 'stage' | 'pauseReason'> & { coWork?: boolean }): string {
+  const chip = `${meeting.coWork ? 'Co-work' : 'Meeting'} ${meeting.id}`
+  return `The person can open ${chip} above the session in Desktop and choose "${meetingResumeLabel(meeting)}" to continue.`
+}
+
 /** Whom the meeting waits for, in the words of the party asking. From its state only: the desktop cannot know what anyone is doing. */
 export function meetingWaitingOn(meeting: MeetingView, partyId: string): string {
   const host = partyId === meeting.hostTabId ? 'your answer' : `the host, ${meeting.hostTitle}`
   switch (meeting.stage) {
     case 'waiting': return meeting.participants.length ? `Waiting for ${host}.` : 'Nobody has joined yet.'
     case 'host': return `Waiting for ${host}.`
-    case 'paused': return 'The meeting is paused; the person decides whether it goes on.'
+    case 'paused': {
+      if (partyId !== meeting.hostTabId) return 'The meeting is paused; the person decides whether it goes on.'
+      return `The meeting is paused. ${meetingResumeGuidance(meeting)}`
+    }
     case 'closed': return 'The meeting is closed.'
     case 'reviewing': {
       const others = meeting.waitingFor.filter((id) => id !== partyId)

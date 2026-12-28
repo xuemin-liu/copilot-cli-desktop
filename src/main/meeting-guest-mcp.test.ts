@@ -719,6 +719,8 @@ test('every answer on the way says to stay in the turn, since a meeting joined b
   const init = await rpc(undefined, 'initialize', {})
   assert.ok(String((init.body as { result: { instructions: string } }).result.instructions).includes(STAY))
   assert.match(GUEST_MCP_TOOLS.find((entry) => entry.name === 'meeting_next')!.description, /Keep calling it until the meeting is closed, answering each message first/)
+  assert.match(GUEST_MCP_INSTRUCTIONS, /Never queue or batch polls/)
+  assert.match(GUEST_MCP_TOOLS.find((entry) => entry.name === 'meeting_next')!.description, /Never queue or batch polls/)
   const host = init.sessionId!
   const started = await tool(host, 'meeting_start', { topic: 'login race', post: 'Plan v1' })
   assert.match(started.text, /Tell the person its id now, in a message that does not end your turn/)

@@ -50,6 +50,8 @@ export function guestAnswerMs(via: GuestChannel): number { return via === 'mcp' 
 export const SHARED_READ_MS = 2 * 60_000
 /** While another question is on the person's screen, a seat's question is put again this often. */
 const BUSY_RETRY_MS = 2_000
+/** Clients can send several meeting_next calls from one model response in quick succession. */
+const MCP_REMINDER_GRACE_MS = 2_000
 
 /** A question to the person about one seat, and the calls waiting on its answer. */
 interface SharedQuestion {
@@ -136,8 +138,8 @@ export interface GuestView extends GuestContact { id: string; meetingId: string;
 
 interface Queue {
   items: MeetingDelivery[]
-  /** The message `next` handed out and `reply` has not answered; `next` hands it out again until then. */
-  given: MeetingDelivery | null
+  /** Replaying a message keeps its first handout time. Answering or superseding it drops both. */
+  given: { delivery: MeetingDelivery; at: number } | null
 }
 
 interface Waiter { resolve(): void; cancel(): void }
@@ -456,6 +458,13 @@ export class GuestMailbox {
     return this.activeGiven(seatId)
   }
 
+  justGaveReminder(seatId: string): boolean {
+    const given = this.queues.get(seatId)?.given
+    if (given?.delivery.kind !== 'reminder') return false
+    const age = this.now() - given.at
+    return age >= 0 && age < MCP_REMINDER_GRACE_MS
+  }
+
   /** The seat a token belongs to, or null. Looked up by hash, so the time taken says nothing about the token. */
   seatOf(token: string): GuestSeat | null {
     if (!/^[0-9a-f]{64}$/.test(token)) return null
@@ -579,7 +588,7 @@ export class GuestMailbox {
 
   /** The message handed out is one a reviewer's meeting has stopped waiting for, and a deliverable one is queued behind it. */
   private passedOver(seatId: string, queue: Queue | undefined): boolean {
-    const given = queue?.given
+    const given = queue?.given?.delivery
     return Boolean(
       given
       && (given.kind === 'post' || given.kind === 'vote' || given.kind === 'discussion')
@@ -591,7 +600,7 @@ export class GuestMailbox {
   /** The currently handed-out message if still active (neither a stale host notice nor a passed-over reviewer prompt). */
   private activeGiven(seatId: string): MeetingDelivery | null {
     const queue = this.queues.get(seatId)
-    const given = queue?.given ?? null
+    const given = queue?.given?.delivery ?? null
     if (!given) return null
     if (this.staleHostNotice(seatId, given) || this.passedOver(seatId, queue)) return null
     return given
@@ -607,7 +616,7 @@ export class GuestMailbox {
   /** Clear `given` when it is a superseded host `digest` or `reminder`. */
   pruneStaleHostGiven(seatId: string): void {
     const queue = this.queues.get(seatId)
-    if (queue?.given && this.staleHostNotice(seatId, queue.given)) {
+    if (queue?.given && this.staleHostNotice(seatId, queue.given.delivery)) {
       queue.given = null
     }
   }
@@ -658,7 +667,7 @@ export class GuestMailbox {
     if (!seat || seat.closed !== null) return
     const queue = this.queue(seatId)
     const alreadyQueued = delivery.id !== undefined &&
-      (queue.given?.id === delivery.id || queue.items.some(item => item.id === delivery.id))
+      (queue.given?.delivery.id === delivery.id || queue.items.some(item => item.id === delivery.id))
     if (!alreadyQueued) queue.items.push(delivery)
     // A message or reminder is worth one more wake-up, where one can still be sent: a Codex thread takes any number, while an agent
     // woken through its background command has none left until it starts it again.
@@ -682,15 +691,15 @@ export class GuestMailbox {
   take(seatId: string): MeetingDelivery | null {
     const queue = this.queues.get(seatId)
     if (!queue) return null
-    if (this.staleHostNotice(seatId, queue.given) || this.passedOver(seatId, queue)) {
+    if (this.staleHostNotice(seatId, queue.given?.delivery) || this.passedOver(seatId, queue)) {
       queue.given = null
     }
-    const given = queue.given
+    const given = queue.given?.delivery
     if (given && !this.stale(seatId, given)) {
       // A Co-work follow-up asks for the same reply. Until the guest asks again, a direct reply still answers the original.
       const followUp = queue.items.findIndex((item) => item.again && item.meetingId === given.meetingId &&
         item.round === given.round && item.kind === given.kind && !this.staleQueuedNotice(seatId, item))
-      if (followUp >= 0) queue.given = queue.items.splice(followUp, 1)[0]!
+      if (followUp >= 0) queue.given = { delivery: queue.items.splice(followUp, 1)[0]!, at: this.now() }
     }
     while (!queue.given && queue.items.length > 0) {
       const candidate = queue.items.shift()!
@@ -702,9 +711,9 @@ export class GuestMailbox {
       ) {
         continue
       }
-      queue.given = candidate
+      queue.given = { delivery: candidate, at: this.now() }
     }
-    return queue.given
+    return queue.given?.delivery ?? null
   }
 
   /** What `next` hands out: the message to answer now, worded for the seat's channel at this moment. */
@@ -717,7 +726,7 @@ export class GuestMailbox {
   /** The guest replied: the message it answered, or null if it had none. */
   answer(seatId: string): MeetingDelivery | null {
     const queue = this.queues.get(seatId)
-    const given = queue?.given ?? null
+    const given = queue?.given?.delivery ?? null
     if (queue) queue.given = null
     if (given && this.staleHostNotice(seatId, given)) return null
     return given
@@ -764,7 +773,7 @@ export class GuestMailbox {
     const seat = this.seats.get(seatId)
     if (!seat || seat.closed !== null) return
     const queue = this.queues.get(seatId)
-    const agreed = [queue?.given, ...queue?.items ?? []].find((item) => item?.kind === 'agreed')
+    const agreed = [queue?.given?.delivery, ...queue?.items ?? []].find((item) => item?.kind === 'agreed')
     if (seat.kind === 'host' && agreed) seat.farewell = this.format(seat, agreed)
     seat.closed = message
     seat.closedAt = this.timers.now()
@@ -1042,6 +1051,7 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
   }
   switch (command) {
     case 'next': {
+      if (signal?.aborted) return { ok: true, message: nothingYet() }
       if (!seat.joined) {
         const failure = deps.join(seat, true)
         if (failure) return { ok: false, message: failure }
@@ -1052,10 +1062,13 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       if (!Number.isFinite(wait) || wait < 1 || wait > longest) return { ok: false, message: `The wait takes 1 to ${longest} seconds.` }
       // A host asking for the same replies again has let its turn pass without answering them, as a Copilot host's turn
       // ends: the hub reminds it once, then pauses the meeting. Superseded host notices (from a round already answered or
-      // replaced by a manual Remind) are cleared first so they never count as unanswered.
+      // replaced by a manual resume) are cleared first so they never count as unanswered.
       if (seat.kind === 'host') mailbox.pruneStaleHostGiven(seat.id)
       const unanswered = seat.kind === 'host' ? mailbox.given(seat.id) : null
-      if (unanswered && (unanswered.kind === 'digest' || unanswered.kind === 'reminder')) {
+      // A queued poll can reach Desktop before the model even sees the reminder. Replay it for that burst.
+      const replay = via === 'mcp' && unanswered?.kind === 'reminder' &&
+        !deps.isCoWork?.(seat.meetingId) && mailbox.justGaveReminder(seat.id)
+      if (!replay && unanswered && (unanswered.kind === 'digest' || unanswered.kind === 'reminder')) {
         mailbox.answer(seat.id)
         deps.turnCompleted(seat, unanswered, '')
       }

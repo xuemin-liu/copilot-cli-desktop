@@ -45,6 +45,16 @@ const meeting: MeetingView = {
   cost: { aiCredits: 1.2345, premiumRequests: 0 },
 }
 
+test('a paused host gets an explicit resume action separate from the round limit decision', () => {
+  const render = (pauseReason: MeetingView['pauseReason']): string => renderToStaticMarkup(
+    <StripMeetings meetings={[{ ...meeting, stage: 'paused', pauseReason }]} tabs={[tab('tab-host', 'host')]} activeTabId="tab-host" />,
+  )
+  assert.match(render('host-silent'), />Resume meeting</)
+  assert.match(render(null), />Resume meeting</)
+  assert.doesNotMatch(render('host-silent'), />Remind the host</)
+  assert.match(render('round-limit'), />Allow 3 more rounds</)
+})
+
 test('co-work can show a blocked host and a manual reminder while it stays active', () => {
   const tabs = [tab('tab-host', 'host'), tab('tab-b', 'attendee')]
   const blocked: MeetingView = { ...meeting, coWork: true, stage: 'host', hostBlock: 'model' }

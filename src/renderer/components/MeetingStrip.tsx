@@ -4,7 +4,7 @@ import { PrVerificationProgress } from './PrVerificationProgress.js'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties, JSX, ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { guestQuiet, guestStalled, type GuestContact } from '../../main/meeting-contact.js'
+import { guestQuiet, guestStalled, meetingResumeLabel, type GuestContact } from '../../main/meeting-contact.js'
 import type { MeetingView } from '../../main/meeting.js'
 import type { DesktopSessionTab, TempReviewerGroupView, TempReviewerSeatVerdict } from '../../main/types.js'
 import {
@@ -195,8 +195,9 @@ export function MeetingDetails({ ownsReviewers = true, meeting, meetings, tabs, 
             onClick={() => { drafts.setInviting(drafts.inviting === meeting.id ? null : meeting.id); drafts.setInvited(null); drafts.setJoinCopied(null) }}>Invite outside agent…</button>
         )}
         {(meeting.stage === 'paused' || (meeting.stage === 'host' && meeting.hostBlock && meeting.hostBlock !== 'delivery')) && (
-          <button type="button" className="meeting-bar-button" onClick={() => actions.meeting(meeting, 'resume')}>
-            {meeting.pauseReason === 'round-limit' ? 'Allow 3 more rounds' : 'Remind the host'}
+          <button type="button" className="meeting-bar-button" onClick={() => actions.meeting(meeting, 'resume')}
+            title={meeting.stage === 'paused' && meeting.pauseReason !== 'round-limit' ? 'Resume this round and remind the host to answer' : undefined}>
+            {meetingResumeLabel(meeting)}
           </button>
         )}
         <button type="button" className="meeting-bar-button" onClick={() => actions.meeting(meeting, 'transcript')}>Transcript</button>
