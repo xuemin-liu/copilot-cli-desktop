@@ -927,13 +927,30 @@ if (!process.versions.electron) {
     const joinField = 'meetingSeatJoinMinutes'
     const deliveryField = 'meetingSeatDeliveryMinutes'
     const help = field => sui(`document.getElementById('${field}Help').textContent`)
-    const editTimeout = (field, value) => sui(`(() => {
-      const input = document.getElementById('${field}')
-      input.focus()
-      input.value = '${value}'
-      input.blur()
-      return input.value
-    })()`)
+    const editTimeout = async (field, value) => {
+      settings.focus()
+      await sui(`(() => {
+        const input = document.getElementById('${field}')
+        input.focus()
+        input.value = '${value}'
+      })()`)
+      // Tab normally focuses Reset. Moving focus to the button must not activate it.
+      for (const type of ['keyDown', 'keyUp']) settings.webContents.sendInputEvent({ type, keyCode: 'Tab' })
+      await until('Tab to leave ' + field, () => sui(`document.activeElement.id !== '${field}'`))
+      return sui(`document.getElementById('${field}').value`)
+    }
+    const resetDraft = async (field, draft, expected) => {
+      const point = await sui(`(() => {
+        const input = document.getElementById('${field}')
+        input.scrollIntoView({ block: 'center' })
+        input.focus()
+        input.value = '${draft}'
+        const rect = document.getElementById('${field}Reset').getBoundingClientRect()
+        return { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) }
+      })()`)
+      for (const type of ['mouseDown', 'mouseUp']) settings.webContents.sendInputEvent({ type, button: 'left', clickCount: 1, ...point })
+      await until('Reset to replace the draft', () => sui(`document.getElementById('${field}').value === '${expected}'`))
+    }
     const savedTimeouts = (join, delivery) => until('the meeting timeouts to persist', async () => {
       const config = await readDesktopConfig(configPath)
       return config.meetingSeatJoinMinutes === join && config.meetingSeatDeliveryMinutes === delivery
@@ -944,13 +961,14 @@ if (!process.versions.electron) {
     assert.match(await help(deliveryField), /COPILOT_DESKTOP_MEETING_SEAT_DELIVERY_MS is invalid and ignored/)
     assert.doesNotMatch(await help(deliveryField), /invalid-test-value/)
     assert.equal(await editTimeout(joinField, 1.5), '4')
-    await editTimeout(joinField, 6)
+    await resetDraft(joinField, '', 4)
+    assert.equal(await editTimeout(joinField, 6), '6')
     await savedTimeouts(6, 3)
     assert.equal(await help(joinField), joinHelp, 'the override is still effective')
-    await editTimeout(deliveryField, 9)
+    assert.equal(await editTimeout(deliveryField, 9), '9')
     await savedTimeouts(6, 9)
     assert.match(await help(deliveryField), /Effective 9 minutes/)
-    await sui(`document.getElementById('${joinField}Reset').click()`)
+    await resetDraft(joinField, 12, 4)
     await savedTimeouts(4, 9)
     await editTimeout(joinField, 6)
     await savedTimeouts(6, 9)

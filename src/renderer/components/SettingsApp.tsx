@@ -1777,7 +1777,7 @@ export function SettingsApp(): JSX.Element | null {
                 required disabled={snapshot.settingsReadOnly} defaultValue={snapshot[field]} aria-describedby={field + 'Help'}
                 onBlur={event => {
                   const input = event.currentTarget
-                  if (event.relatedTarget?.id === field + 'Reset' || !input.checkValidity()) {
+                  if (!input.checkValidity()) {
                     input.value = String(snapshot[field])
                     return
                   }
@@ -1785,7 +1785,13 @@ export function SettingsApp(): JSX.Element | null {
                 }} />
               <button type="button" id={field + 'Reset'} disabled={snapshot.settingsReadOnly}
                 aria-label={`Reset ${label.toLowerCase()} timeout to ${minutes} minutes`}
-                onClick={() => updatePreference({ [field]: minutes })}>Reset</button>
+                // A pointer reset replaces the draft without a blur save. Tabbing to Reset still saves the edit.
+                onMouseDown={event => { if (event.button === 0) event.preventDefault() }}
+                onClick={() => {
+                  const input = document.getElementById(field)
+                  if (input instanceof HTMLInputElement) input.value = String(minutes)
+                  if (snapshot[field] !== minutes) updatePreference({ [field]: minutes })
+                }}>Reset</button>
             </div>
             <div id={field + 'Help'}>
               <small role="status" className={override === 'invalid' ? 'settings-warning' : undefined}>
