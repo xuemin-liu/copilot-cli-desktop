@@ -1435,7 +1435,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             draft.quiet=()=>true
             Object.defineProperties(session,{
               bracketedPaste:{get:()=>true},screenActivity:{get:()=>'idle'},
-              idleCopilotPrompt:{get:()=>echo?'draft':'empty'},
+              idleCopilotPrompt:{get:()=>echo?'draft':'empty'},settledCopilotPrompt:{get:()=>echo?'draft':'empty'},
               copilotInputFrame:{get:()=>echo?{body:echo.split('\\n'),empty:false,controls:'',outside:scenario==='approval'?'Allow this command?':''}:null},
               wslPasteComposer:{get:()=>echo?{state:'text',cursorAtEnd:true,text:echo.replace(/\\s+/g,'')}:{state:'empty'}}
             })
@@ -1954,7 +1954,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             if (!realScreen) Object.defineProperties(session, {
               bracketedPaste: { get: () => true },
               screenActivity: { get: () => control.screen === 'approval' ? 'approval-needed' : 'idle' },
-              idleCopilotPrompt: { get: () => control.screen },
+              idleCopilotPrompt: { get: () => control.screen }, settledCopilotPrompt: { get: () => control.screen },
               wslPasteComposer: { get: () => control.screen === 'empty' ? { state: 'empty' } : session.composer },
               copilotInputFrame: { get: () => control.screen === 'draft' ? { empty: false, controls: '', outside: '',
                 body: displayed()?.split('\\n') ?? [] } : null },

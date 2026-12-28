@@ -127,6 +127,7 @@ export function gitDiffNotes(): GitDiffNotesService {
     resolveTab: (profileId, toolTabId, senderId) => projectTools().resolveGitTab(profileId, toolTabId, senderId),
     tabOwner: (profileId, toolTabId) => projectTools().gitTabOwner(profileId, toolTabId),
     canAccessSharedTab: (sessionId, profileId) => projectTools().canAccessSharedTab(sessionId, profileId),
+    sessionExists: sessionId => tabsState.tabs.some(tab => tab.id === sessionId),
     // The session that was asked runs in this distribution, so a lost WSL connection may be started again for it.
     openReads: async (profileId, subscriberId): Promise<GitProjectView> => {
       const remote = wsl.git(profileId, subscriberId, 'open', [profileId, true])
@@ -212,7 +213,7 @@ export function gitNotesReadiness(
     const sameRecipient = sameSessionRecipient(tabId, session, recipientId)
     // Only rely on the WSL reader's more permissive transcript handling with the Linux idle log guard.
     const status = linuxQuestion ? wslPromptRelays.get(session)?.status : null
-    const composer = linuxQuestion && (status?.idle === false || session.idleCopilotPrompt !== (pasted ? 'draft' : 'empty'))
+    const composer = linuxQuestion && (status?.idle === false || session.settledCopilotPrompt !== (pasted ? 'draft' : 'empty'))
       ? null : status?.idle ? session.wslPasteComposer : session.composer
     const activeOwner = isActiveOwner()
     const turnRunning = tab?.cli || tab?.wslDistro ? session.screenActivity === 'working' || session.screenActivity === 'approval-needed'

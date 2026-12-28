@@ -1,5 +1,5 @@
-import { useState, type JSX } from 'react'
-import type { GitDiffNote, GitNoteClearSelection } from '../../main/git-diff-notes.js'
+import { useEffect, useState, type JSX } from 'react'
+import type { GitDiffNote, GitNoteClearSelection, GitNoteConversations } from '../../main/git-diff-notes.js'
 
 /** A reply changes the conversation, not the view used to classify its location. */
 export function mergeNoteThreads(previous: GitDiffNote[], updated: GitDiffNote[]): GitDiffNote[] {
@@ -13,6 +13,51 @@ export function mergeNoteThreads(previous: GitDiffNote[], updated: GitDiffNote[]
     return { ...note, location: old.location }
   })
   return [...current, ...[...byId.values()].filter(note => note.sourceStaged !== undefined)]
+}
+
+/** At the limit only the person can make room. Show each conversation before it goes, also of files that are gone. */
+export function GitNotesLimit({ profileId, full, onError }: { profileId: string; full: 'file' | 'workspace'; onError(cause: unknown): void }): JSX.Element {
+  const [files, setFiles] = useState<GitNoteConversations[] | null>(null)
+  const [confirm, setConfirm] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const read = async (): Promise<void> => setFiles(await window.copilotDesktop.gitNotesConversations(profileId))
+  // Another workspace has other conversations.
+  useEffect(() => { setFiles(null); setConfirm(null) }, [profileId])
+  const run = (work: () => Promise<void>): void => {
+    setBusy(true)
+    void work().catch(onError).finally(() => setBusy(false))
+  }
+  if (full === 'file') return <p className="git-message" role="status">This file has reached its notes limit. Remove notes here to add more.</p>
+  return (
+    <div className="git-notes-limit">
+      <p className="git-message" role="status">No more notes fit: only notes with a conversation are left, and those are never removed for you.{' '}
+        <button type="button" disabled={busy} onClick={() => files ? setFiles(null) : run(read)}>{files ? 'Hide conversations' : 'Review conversations'}</button>
+      </p>
+      {files?.map(file => {
+        const key = JSON.stringify([file.repoFolder, file.path, file.staged])
+        const clear = async (): Promise<void> => {
+          setConfirm(null)
+          try {
+            await window.copilotDesktop.gitNotesClearConversations(profileId, file.repoFolder, file.path, file.staged,
+              file.notes.map(note => ({ noteId: note.id, revision: note.revision ?? 0 })))
+          } finally { await read() }
+        }
+        return (
+          <details key={key}>
+            <summary title={file.repoFolder}>{file.path} ({file.notes.length}{file.staged ? ', staged' : ''})</summary>
+            {file.notes.map(note => <div key={note.id} className="git-notes-limit-note">
+              {note.title && <strong>{note.title}</strong>}
+              {note.thread.map(message => <p key={message.id}>{message.role === 'user' ? 'You' : 'AI reply'}: {message.text}</p>)}
+            </div>)}
+            {confirm === key ? <>
+              <button type="button" disabled={busy} onClick={() => run(clear)}>Confirm clear</button>
+              <button type="button" onClick={() => setConfirm(null)}>Cancel</button>
+            </> : <button type="button" disabled={busy} onClick={() => setConfirm(key)}>Clear these conversations</button>}
+          </details>
+        )
+      })}
+    </div>
+  )
 }
 
 export function GitNotesBar({ items, disabled, refreshUnavailable, onRefresh, onClear }: {

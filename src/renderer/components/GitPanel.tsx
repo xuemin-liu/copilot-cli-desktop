@@ -9,7 +9,7 @@ import { composeCommitMessagePrompt, composeDiffPrompt, composeGitCursorContext,
 import type { GitNotesWithheldReason } from '../../main/git-types.js'
 import type { DiffNoteSide, GitDiffNote, GitDiffNotesChangedEvent, GitNoteAskOutcome, GitNoteClearSelection, GitNoteQuestionTarget, GitNotesRequestOutcome } from '../../main/git-diff-notes.js'
 import type { GitNoteRefresh } from '../../main/git-note-refresh.js'
-import { GitNotesBar, mergeNoteThreads } from './GitNotesBar.js'
+import { GitNotesBar, GitNotesLimit, mergeNoteThreads } from './GitNotesBar.js'
 import { diffFingerprintText } from '../../main/git-diff-lines.js'
 import type { ResolvePullSituation } from '../../main/git-prompt.js'
 import { filesInTheWay } from '../../main/git-sync.js'
@@ -1053,7 +1053,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   // These outlive the diff view (including WSL resubscription). A draft belongs to its original file and side.
   const commentDraft = useMemo(createCommentDraft, [profileId, selectionKey, folder])
   const commentScope = JSON.stringify([picked?.repoId, picked?.path, picked?.staged, wholeFile])
-  const noteDrafts = useMemo(createNoteDrafts, [profileId, selectionKey, folder, picked?.repoId, picked?.path, picked?.staged])
+  // Every note has its own ID, so a draft waits while the person looks at another file.
+  const noteDrafts = useMemo(createNoteDrafts, [profileId, selectionKey, folder])
   const amending = amend !== null && amend.repoId === stateKey
   const amendRepo = amend && (stateKeys?.drafts ?? view?.repos)?.find(item => item.id === amend.repoId)
   const amendReady = amendRepo?.state === 'ready' && amendRepo.statusLoaded !== false
@@ -1183,8 +1184,9 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const diffReady = !!diff && diff.key === diffKey && !waitingForStatus && !diffError && !currentStatusError
   const notesKey = repo && selection ? JSON.stringify([profileId, repo.id, selection.path, selection.staged]) : null
   const [aiNotes, setAiNotes] = useState<{
-    key: string; items: GitDiffNote[]; diffKey: string; display: string; withheldReason: GitNotesWithheldReason | null
+    key: string; items: GitDiffNote[]; diffKey: string; display: string; withheldReason: GitNotesWithheldReason | null; full?: 'file' | 'workspace' | undefined
   } | null>(null)
+  const [notesFailure, setNotesFailure] = useState<{ key: string; message: string } | null>(null)
   const [notesReload, setNotesReload] = useState<{ event?: GitDiffNotesChangedEvent }>({})
   const [askedDiffs] = useState(() => new WeakMap<GitDiff, string>())
   const display = useMemo(() => diff ? diffFingerprintText(diff.value) : '', [diff])
@@ -1233,19 +1235,28 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       const hash = threadDiffHash ?? await displayedDiffHash(diff.value)
       if (stale) return
       const result = await window.copilotDesktop.gitNotesGet(profileId, repo.id, selection.path, selection.staged, wholeFile, threadDiffHash, hash)
+      if (!stale) setNotesFailure(null)
       if (!stale) setAiNotes(current => result.threadOnly && current?.key === key && current.diffKey === diffKey && current.display === display
-        ? { ...current, items: mergeNoteThreads(current.items, result.notes) }
-        : { key, items: result.notes, diffKey, display, withheldReason: result.withheldReason })
+        ? { ...current, items: mergeNoteThreads(current.items, result.notes), full: result.full }
+        : { key, items: result.notes, diffKey, display, withheldReason: result.withheldReason, full: result.full })
     }
     void load()
-      .catch(() => {
+      .catch((cause: unknown) => {
         if (!stale) {
+          setNotesFailure({ key, message: errorMessage(cause) })
           setAiNotes(current => current?.key === key ? null : current)
           setNoteJump(null)
         }
       })
     return () => { stale = true }
   }, [profileId, repo?.id, repo?.folder, selection?.path, selection?.staged, notesKey, wholeFile, diffReady, diffKey, display, notesReload, askedDiffs])
+  // A closed session can no longer answer. Its questions say so once another session is picked.
+  const notesSession = useRef(promptTarget?.id)
+  useEffect(() => {
+    if (notesSession.current === promptTarget?.id) return
+    notesSession.current = promptTarget?.id
+    setNotesReload({})
+  }, [promptTarget?.id])
   const [noteJump, setNoteJump] = useState<{ key: string; note: GitDiffNote } | null>(null)
   const notesReady = diffReady && sameDisplay
   useLayoutEffect(() => {
@@ -2270,6 +2281,14 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                             onDeleteNote: deleteAiNote,
                             onDeleteQuestion: deleteAiNoteQuestion,
                           }} />
+                      )}
+                      {!diffError && selectedEntry !== null && notesFailure && notesFailure.key === notesKey && !sameDisplay && (
+                        <p className="git-message git-message-error" role="alert">The notes could not be loaded: {notesFailure.message}{' '}
+                          <button type="button" onClick={() => { setNotesFailure(null); setNotesReload({}) }}>Try again</button></p>
+                      )}
+                      {!diffError && selectedEntry !== null && sameDisplay && aiNotes.full && (
+                        <GitNotesLimit profileId={profileId} full={aiNotes.full}
+                          onError={cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')} />
                       )}
                       {!diffError && selectedEntry !== null && currentAiNotes.length > 0 && (
                         <GitNotesBar key={notesKey} items={currentAiNotes} disabled={!notesReady || notesBusy}

@@ -30,6 +30,8 @@ export interface GitDiffNoteMessage {
   diffHash?: string | undefined
   /** View only. An interrupted prepare on disk is always unconfirmed. */
   sending?: boolean | undefined
+  /** View only. The session tab that got this question no longer exists, so no answer can come. */
+  sessionClosed?: true
 }
 
 export interface GitDiffNote {
@@ -65,6 +67,15 @@ export interface GitDiffNotesFileView {
   withheldReason: GitNotesWithheldReason | null
   /** A reply refresh leaves the panel's verification notice unchanged. */
   threadOnly?: true
+  /** No further note fits, in this file or because only conversations are left in the workspace. */
+  full?: 'file' | 'workspace'
+}
+
+export interface GitNoteConversations {
+  repoFolder: string
+  path: string
+  staged: boolean
+  notes: GitDiffNote[]
 }
 
 export interface GitNoteRef {
@@ -159,6 +170,8 @@ export interface GitDiffNotesDeps extends GitNotesReadsDeps {
   /** Who owns a Git tab, whichever window shows it and whether it is hidden. Null once it is closed. */
   tabOwner(profileId: string, toolTabId: string): { ownerId: string | undefined } | null
   canAccessSharedTab(sessionId: string, profileId: string): boolean
+  /** Whether this session tab still exists, running or not. */
+  sessionExists(sessionId: string): boolean
   readRepoStatus(profileId: string, senderId: number, repoId: string): Promise<GitRepoStatusView>
   readRepoDiff(profileId: string, senderId: number, repoId: string, entryId: string, staged: boolean, wholeFile: boolean): Promise<GitNotesDiff>
   resolveRepoFolder(profileId: string, senderId: number, repoId: string): Promise<{ folder: string; name: string } | null>
@@ -291,7 +304,7 @@ export async function removeWorkspaceGitDiffNotes(userData: string, profileId: s
   await rm(gitDiffNotesStorePath(userData, profileId), { force: true }).catch(() => undefined)
 }
 
-function fileBucketKey(repoFolder: string, path: string, staged: boolean): string {
+export function fileBucketKey(repoFolder: string, path: string, staged: boolean): string {
   return `${repoFolder}\0${staged ? 'staged' : 'working'}\0${path}`
 }
 
@@ -942,9 +955,17 @@ export class GitDiffNotesService {
       const notes = (data.buckets[key]?.notes ?? []).map(n => ({ ...this.cloneNote(n), location: locations.get(n.id) }))
       for (const note of leftovers) notes.push({ ...this.cloneNote(note), sourceStaged: !staged, location: 'unavailable' })
       for (const note of notes) {
-        for (const message of note.thread) if (this.sending.has(message.id)) message.sending = true
+        for (const message of note.thread) {
+          if (this.sending.has(message.id)) message.sending = true
+          if (message.role === 'user' && message.status === 'pending' && message.targetSessionId && !this.deps.sessionExists(message.targetSessionId)) {
+            message.sessionClosed = true
+          }
+        }
       }
+      const full = (current?.length ?? 0) >= MAX_NOTES_PER_FILE ? 'file' as const
+        : this.totalNotes(data) >= MAX_NOTES_PER_WORKSPACE && !this.removable(data, repo.folder, path) ? 'workspace' as const : undefined
       return {
+        ...(full && { full }),
         repoFolder: repo.folder,
         path,
         staged,
@@ -963,6 +984,33 @@ export class GitDiffNotesService {
     if (notes.some(note => (!noteId || note.id === noteId) && this.isSending(note))) {
       throw new Error('Wait for the question to finish sending before removing it.')
     }
+  }
+
+  /** Every file of the workspace with a conversation, for the person to review when the limit is reached. */
+  async listConversations(profileId: string): Promise<GitNoteConversations[]> {
+    return this.enqueue(profileId, async () => Object.values((await this.loadWorkspace(profileId)).buckets)
+      .map(({ repoFolder, path, staged, notes }) => ({ repoFolder, path, staged,
+        notes: notes.filter(n => n.kind || n.thread.length).map(n => this.cliNote(n)) }))
+      .filter(file => file.notes.length > 0))
+  }
+
+  /** Remove exactly the conversations that the person saw. The file or its repository may be gone by now. */
+  async clearConversations(profileId: string, repoFolder: string, path: string, staged: boolean, seen: { noteId: string; revision: number }[]): Promise<void> {
+    if (!Array.isArray(seen) || !seen.length) throw new Error('Invalid conversations.')
+    return this.enqueue(profileId, async () => {
+      const data = await this.loadWorkspace(profileId)
+      const key = fileBucketKey(repoFolder, path, staged)
+      const bucket = data.buckets[key]
+      const shown = bucket?.notes.filter(n => n.kind || n.thread.length) ?? []
+      if (!bucket || shown.length !== seen.length || shown.some((n, i) => seen[i]?.noteId !== n.id || seen[i]?.revision !== (n.revision ?? 0))) {
+        throw new Error('The conversations changed. Review them again before clearing them.')
+      }
+      this.assertRemovable(shown)
+      bucket.notes = bucket.notes.filter(n => !shown.includes(n))
+      if (!bucket.notes.length) delete data.buckets[key]
+      await this.saveWorkspace(profileId, data)
+      this.deps.onChanged?.({ profileId, repoFolder, path, staged })
+    })
   }
 
   /** Renderer UI: delete one note. */
@@ -1508,8 +1556,8 @@ export class GitDiffNotesService {
     return this.addNotes(ctx, data, snapshot, view, items)
   }
 
-  /** At the workspace limit the oldest explanations of other files make room. A conversation never does. Returns whether one did. */
-  private makeRoom(data: StoredWorkspaceNotes, repoFolder: string, path: string): StoredBucket | null {
+  /** The oldest explanation of another file, which can go when the workspace is full. A conversation never can. */
+  private removable(data: StoredWorkspaceNotes, repoFolder: string, path: string): { bucket: StoredBucket; note: GitDiffNote } | undefined {
     let oldest: { bucket: StoredBucket; note: GitDiffNote } | undefined
     for (const bucket of Object.values(data.buckets)) {
       if (bucket.repoFolder === repoFolder && bucket.path === path) continue
@@ -1517,6 +1565,11 @@ export class GitDiffNotesService {
         if (!note.kind && !note.thread.length && !this.isSending(note) && (!oldest || note.updatedAt < oldest.note.updatedAt)) oldest = { bucket, note }
       }
     }
+    return oldest
+  }
+
+  private makeRoom(data: StoredWorkspaceNotes, repoFolder: string, path: string): StoredBucket | null {
+    const oldest = this.removable(data, repoFolder, path)
     if (!oldest) return null
     const { bucket, note } = oldest
     bucket.notes = bucket.notes.filter(n => n !== note)

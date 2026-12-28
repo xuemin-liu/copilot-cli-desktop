@@ -12,6 +12,7 @@ import {
   GitDiffNotesService,
   MAX_NOTE_QUOTE_CHARS,
   MAX_NOTES_PER_WORKSPACE,
+  fileBucketKey,
   MAX_THREAD_MESSAGES,
   gitDiffNotesStorePath,
   parseGitNotesRequest,
@@ -69,6 +70,7 @@ function makeFixture(userData: string) {
     [TAB_SHARED, { senderId: 10, ownerId: undefined, detached: false }],
   ])
   const sharedAccess = new Set<string>(['session-a'])
+  const closedSessions = new Set<string>()
   const changed: GitDiffNotesChangedEvent[] = []
   /** Git reads that main holds itself, by subscriber. */
   const held = new Set<number>()
@@ -82,6 +84,7 @@ function makeFixture(userData: string) {
     },
     tabOwner: (_profileId, toolTabId) => tabs.get(toolTabId) ?? null,
     canAccessSharedTab: (sessionId) => sharedAccess.has(sessionId),
+    sessionExists: (sessionId) => !closedSessions.has(sessionId),
     openReads: async (_profileId, subscriberId) => {
       held.add(subscriberId)
       return { repos: [{ id: 'repo-1', folder: '/repo/demo' }] } as GitProjectView
@@ -149,6 +152,7 @@ function makeFixture(userData: string) {
     deps,
     tabs,
     sharedAccess,
+    closedSessions,
     changed,
     held,
     askInput: () => ({
@@ -2132,7 +2136,7 @@ async function fillWorkspace(fx: Awaited<ReturnType<typeof notebook>>, count: nu
   const data = await store.loadWorkspace(PROFILE)
   for (let i = 0; i < count; i++) {
     const path = `other-${i % 10}.txt`
-    const bucket = data.buckets[path] ??= { repoFolder: '/repo/demo', path, staged: false, notes: [] }
+    const bucket = data.buckets[fileBucketKey('/repo/demo', path, false)] ??= { repoFolder: '/repo/demo', path, staged: false, notes: [] }
     const at = new Date(1_700_000_000_000 + i).toISOString()
     const note: GitDiffNote = { ...template, id: 'n-' + i.toString(16).padStart(16, '0'), createdAt: at, updatedAt: at, thread: [] }
     change(note, i)
@@ -2168,10 +2172,44 @@ test('a workspace full of conversations refuses new notes and questions and remo
   const fx = await notebook(t)
   fx.setDiff(additions('one', 'two'))
   const ids = await fillWorkspace(fx, MAX_NOTES_PER_WORKSPACE, note => { note.thread = question() })
+  assert.equal((await fx.read()).full, 'workspace', 'the panel says why')
   assert.equal((await fx.add(1)).skipped[0]?.reason, 'limit-reached')
   await assert.rejects(fx.service.createQuestionFromUi({ ...fx.askInput(), target: { kind: 'line', side: 'new', line: 2, text: '+two' }, question: 'Why?' }),
     /limit has been reached/)
   assert.equal((await ids()).length, MAX_NOTES_PER_WORKSPACE)
+  // The person reviews one file, also one that Git no longer shows, and clears exactly what they saw.
+  const files = await fx.service.listConversations(PROFILE)
+  assert.deepEqual(files.map(file => file.notes.length), Array<number>(10).fill(50))
+  const { repoFolder, path, staged, notes } = files[3]!
+  const seen = notes.map(note => ({ noteId: note.id, revision: note.revision ?? 0 }))
+  const clear = (list: typeof seen) => fx.service.clearConversations(PROFILE, repoFolder, path, staged, list)
+  await assert.rejects(clear(seen.slice(1)), /Review them again/)
+  await assert.rejects(clear(seen.map((entry, i) => i ? entry : { ...entry, revision: 9 })), /Review them again/)
+  assert.equal((await ids()).length, MAX_NOTES_PER_WORKSPACE)
+  await clear(seen)
+  assert.equal((await ids()).length, MAX_NOTES_PER_WORKSPACE - 50)
+  assert.equal((await fx.read()).full, undefined)
+  assert.equal((await fx.add(1)).added.length, 1)
+})
+
+test('clearing conversations keeps the explanations of that file', async t => {
+  const fx = await notebook(t)
+  fx.setDiff(additions('one', 'two'))
+  const plain = (await fx.add(1)).added[0]!
+  await fx.ask((await fx.add(2)).added[0]!.id)
+  const [file] = await fx.service.listConversations(PROFILE)
+  assert.equal(file!.notes.length, 1)
+  await fx.service.clearConversations(PROFILE, file!.repoFolder, file!.path, file!.staged, file!.notes.map(n => ({ noteId: n.id, revision: n.revision ?? 0 })))
+  assert.deepEqual((await fx.read()).notes.map(n => n.id), [plain.id])
+})
+
+test('a waiting question says when the session that got it is closed', async t => {
+  const fx = await notebook(t)
+  fx.setDiff(additions('one'))
+  await fx.ask((await fx.add(1)).added[0]!.id)
+  assert.equal((await fx.read()).notes[0]!.thread[0]!.sessionClosed, undefined)
+  fx.closedSessions.add(session[0])
+  assert.equal((await fx.read()).notes[0]!.thread[0]!.sessionClosed, true)
 })
 
 test('the helper cannot remove a note with a conversation, and the person still can', async t => {
