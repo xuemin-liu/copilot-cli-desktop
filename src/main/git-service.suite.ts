@@ -12,6 +12,7 @@ import { basename, join, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type test from 'node:test'
 import { shardedTest } from './fixtures/sharded-test.js'
+import { checkStagedNotes, stageNotesFixture } from './fixtures/git-notes.js'
 import { createGitFixture, findGitForTests, folderLink, shellPath } from './fixtures/git-fixture.js'
 import { TRASH_NAME } from './host-path.js'
 import type { GitFixture } from './fixtures/git-fixture.js'
@@ -4247,4 +4248,22 @@ shardedTest('multi-repo summaries expose category counts, linked worktree identi
   await service.getStatus(SUBSCRIBER, PROFILE, alpha.id)
   assert.equal(published.at(-1)?.stale, false, 'non-rescan refresh clears stale once discovery succeeds')
   assert.equal(published.at(-1)?.notes.length, 0, 'recovery clears the earlier discovery error note')
+})
+
+shardedTest('Host Git notes verify staged edits beyond the whole-file preview', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    f.plain(project, 'init', '-q')
+    stageNotesFixture(project, f.plain)
+  })
+  const repo = repoAt(await h.service.subscribe(SUBSCRIBER, PROFILE), '.')!
+  const status = await h.service.getStatus(SUBSCRIBER, PROFILE, repo.id)
+  const entry = status.staged.find(item => item.path === 'large.cc')!
+  const preview = await h.service.getDiff(SUBSCRIBER, PROFILE, repo.id, entry.id, true, true)
+  assert.equal(preview.truncated, true)
+  assert.ok(Buffer.byteLength(preview.text) <= 512 * 1024)
+  assert.doesNotMatch(preview.text, /stagedValue/)
+  await checkStagedNotes(h.fixture.root, PROFILE, repo.id, h.project, {
+    readRepoStatus: async () => status,
+    readRepoDiff: (profile, sender, ...args) => h.service.getNotesDiff(sender, profile, ...args),
+  })
 })
