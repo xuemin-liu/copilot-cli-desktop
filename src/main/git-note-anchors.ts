@@ -5,6 +5,7 @@ import { maskSecrets } from './git-prompt.js'
 
 export const MAX_NOTE_QUOTE_CHARS = 600
 const MAX_PROBE_CHARS = 4 * 1024 * 1024
+const MASK_PREFIX = '[REDACTED'
 const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g
 
 /** Derived only from a complete, sanitized range. Never hash the raw value of a masked secret. */
@@ -31,6 +32,16 @@ function sanitized(text: string): string {
   return maskSecrets(text.replace(CONTROL_CHARS, '')).text
 }
 
+/** Only the text before a mask can be compared directly with unmasked rows. */
+function literalPrefix(quote: string): string {
+  const first = quote.indexOf(MASK_PREFIX)
+  if (first >= 0) return quote.slice(0, first)
+  if (quote.length < MAX_NOTE_QUOTE_CHARS) return quote
+  // The quote limit can leave just the beginning of the first mask, even a lone '['.
+  const last = quote.lastIndexOf('[')
+  return last >= 0 && MASK_PREFIX.startsWith(quote.slice(last)) ? quote.slice(0, last) : quote
+}
+
 function fingerprint(text: string, rows: string[], inPlaceOnly = false): GitNoteFingerprint {
   return {
     length: rows.length, exact: digest(text), content: digest(withoutMarkers(text)),
@@ -46,7 +57,7 @@ function completeQuote(note: GitDiffNote): boolean {
 }
 
 function inPlaceOnly(note: GitDiffNote): boolean {
-  return note.anchor ? note.anchor.inPlaceOnly === true : note.quote?.includes('[REDACTED') === true
+  return note.anchor ? note.anchor.inPlaceOnly === true : note.quote?.includes(MASK_PREFIX) === true
 }
 
 function identity(note: GitDiffNote): GitNoteFingerprint | undefined {
@@ -150,9 +161,8 @@ export class GitNoteRows {
     const prefix = withoutMarkers(note.quote)
     // Legacy quotes do not record whether control characters were stripped.
     const clean = !note.anchor || note.anchor.inPlaceOnly === true
-    // Text before the first mask must match, even if the mask later spans several lines.
     // Reject impossible starts before spending the probe budget on the full block.
-    const literal = clean ? note.quote.split('[REDACTED', 1)[0]! : note.quote
+    const literal = clean ? literalPrefix(note.quote) : note.quote
     const leading = literal.split('\n').map(line => line.slice(1))
     let budget = MAX_PROBE_CHARS
     // Legacy ranges can span very large gaps. Only probe actual starts in rendered rows.

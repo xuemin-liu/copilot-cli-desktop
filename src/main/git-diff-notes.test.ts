@@ -10,6 +10,7 @@ import { inspectNotesDiff } from './git-notes-inspection.js'
 import { emptyResult } from './git-process.js'
 import {
   GitDiffNotesService,
+  MAX_NOTE_QUOTE_CHARS,
   MAX_THREAD_MESSAGES,
   gitDiffNotesStorePath,
   parseGitNotesRequest,
@@ -1772,6 +1773,31 @@ test('uncovered refresh skips a shifted multi-line masked quote but accepts an u
   assert.equal((await fx.add(4, 4, scope.contextId)).skipped[0]?.reason, 'possible-match-reattach-first')
   assert.equal((await fx.add(5, 5, scope.contextId)).added.length, 1)
   assert.equal((await fx.read()).notes[0]!.startLine, 1)
+})
+
+test('uncovered refresh recognizes shifted notes when the quote ends inside a mask', async t => {
+  const mask = '[REDACTED]'
+  for (let cut = 1; cut < mask.length; cut++) {
+    const fx = await notebook(t)
+    const padding = 'x'.repeat(MAX_NOTE_QUOTE_CHARS - '+\n+  token: '.length - cut)
+    const block = [padding, '  token: string', '}']
+    fx.setDiff(additions(...block))
+    const saved = (await fx.add(1, 3)).added[0]!
+    const suffix = mask.slice(0, cut)
+    assert.equal(saved.quote.length, MAX_NOTE_QUOTE_CHARS)
+    assert.ok(saved.quote.endsWith(suffix))
+    const questionId = await fx.ask(saved.id)
+
+    const moved = additions('one', 'two', 'three', ...block, 'new')
+    fx.setDiff(moved)
+    const { scope } = await fx.service.prepareRefresh(10, fx.report, session[0], session[2],
+      { mode: 'uncovered', diffHash: displayedHash(moved) })
+    assert.equal((await fx.add(5, 5, scope.contextId)).skipped[0]?.reason, 'possible-match-reattach-first', suffix)
+    assert.equal((await fx.add(7, 7, scope.contextId)).added.length, 1)
+    const original = (await fx.read()).notes.find(note => note.id === saved.id)!
+    assert.equal(original.startLine, 1)
+    assert.equal(original.thread[0]?.id, questionId)
+  }
 })
 
 test('an unrelated addition remains refreshable beside a long detached masked note', async t => {
