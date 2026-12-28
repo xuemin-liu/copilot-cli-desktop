@@ -4,6 +4,7 @@
     "src/renderer/global.d.ts"
   ],
   "exclude": [
-    "src/renderer/**/*"
+    "src/renderer/**/*",
+    "src/preload/**/*"
   ]
 }

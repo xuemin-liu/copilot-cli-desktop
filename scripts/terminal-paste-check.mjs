@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { bundlePreload } from './preload-bundle.mjs'
 import { ui } from './check-helpers.mjs'
 
 const artifacts = resolve('test-results/terminal-paste')
@@ -12,6 +13,7 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 if (!process.versions.electron) {
   const { build } = await import('esbuild')
   await mkdir(artifacts, { recursive: true })
+  await bundlePreload('preload', join(artifacts, 'preload.cjs'))
   await build({ stdin: { contents: `
     import { createRoot } from 'react-dom/client';
     import { StrictMode } from 'react';
@@ -35,7 +37,7 @@ if (!process.versions.electron) {
     ipcMain.handle('desktop:get-tab-snapshot', () => ({ sequence: 0, data: 'ready' }))
     ipcMain.handle('desktop:resize-tab', () => {})
     ipcMain.handle('desktop:write-tab', (_event, tabId, data) => { assert.equal(tabId, 'paste'); writes.push(data) })
-    const window = new BrowserWindow({ show: false, webPreferences: { backgroundThrottling: false, preload: resolve('src/preload/preload.cjs') } })
+    const window = new BrowserWindow({ show: false, webPreferences: { backgroundThrottling: false, preload: join(artifacts, 'preload.cjs') } })
     await window.loadFile(join(artifacts, 'index.html'))
     async function until(read, label) {
       const end = Date.now() + 5_000

@@ -7,6 +7,7 @@ import { createServer as createHttpsServer } from 'node:https'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { bundlePreload } from './preload-bundle.mjs'
 import { promisify } from 'node:util'
 
 const artifacts = resolve('test-results/browser-certificate')
@@ -20,6 +21,7 @@ const until = async (read, label) => {
 if (!process.versions.electron) {
   await rm(artifacts, { recursive: true, force: true })
   await mkdir(artifacts, { recursive: true })
+  await bundlePreload('preload', join(artifacts, 'preload.cjs'))
   await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: false }))
   const { build } = await import('esbuild')
   await build({ stdin: { contents: `
@@ -83,7 +85,7 @@ if (!process.versions.electron) {
     const plain = `http://127.0.0.1:${plainPort}/`
 
     const window = new BrowserWindow({ width: 1200, height: 860, show: false, webPreferences: {
-      preload: resolve('src/preload/preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false,
+      preload: join(artifacts, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false,
     } })
     const browser = new BrowserDebug(window, join(artifacts, 'settings.json'), { popupWindows: () => true })
     ipcMain.handle('desktop:browser-open', () => browser.open())
