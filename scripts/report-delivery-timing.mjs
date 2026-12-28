@@ -21,6 +21,52 @@ function union(intervals) {
   return total
 }
 
+// Pair by invocation, never by command text, check number or reviewer round. The pilot
+// log can be truncated independently of the older delivery and review logs.
+function localChecks(rows) {
+  const operations = new Map()
+  for (const row of rows) {
+    const id = row.run + row.operation
+    if (!operations.has(id)) operations.set(id, [])
+    operations.get(id).push(row)
+  }
+  const byKind = {}
+  for (const kind of ['build', 'electron', 'wsl']) {
+    const waits = [], durations = []
+    const modes = { limited: 0, disabled: 0, bypass: 0 }
+    const outcomes = { passed: 0, failed: 0, 'launch-error': 0, 'queue-timeout': 0, timeout: 0, cancelled: 0, 'teardown-incomplete': 0 }
+    let attempts = 0, retries = 0, incomplete = 0
+    for (const events of operations.values()) {
+      if (events[0].kind !== kind) continue
+      const [queued, second, third] = events
+      const start = second?.event === 'local-start' ? second : undefined
+      const end = start ? third : second
+      if (queued.event !== 'local-queued' || events.some(event => event.kind !== kind)
+        || events.length > (start ? 3 : 2) || (end && end.event !== 'local-end')
+        || (end && !start && !['queue-timeout', 'cancelled'].includes(end.reason))
+        || (start && end?.reason === 'queue-timeout')) {
+        incomplete++
+        continue
+      }
+      attempts++
+      if (queued.retry) retries++
+      if (start) modes[start.mode]++
+      if (start || end) waits.push((start ?? end).at - queued.at)
+      if (!end) incomplete++
+      else {
+        outcomes[end.reason]++
+        if (start) durations.push(end.at - start.at)
+      }
+    }
+    const timeouts = outcomes.timeout + outcomes['queue-timeout']
+    byKind[kind] = {
+      attempts, incomplete, modes, outcomes, waitMs: distribution(waits), durationMs: distribution(durations),
+      retries, retryRate: attempts ? retries / attempts : null, timeoutRate: attempts ? timeouts / attempts : null,
+    }
+  }
+  return byKind
+}
+
 function sample(events, from, until) {
   const starts = events.filter(row => row.event === 'worker')
   if (starts.length !== 1 || starts[0].at < from || starts[0].at >= until) return null
@@ -45,7 +91,11 @@ function sample(events, from, until) {
     if (phase === 'release') delays.push(at - interval[0])
     pending.delete(key)
   }
-  for (const { event, pr, round, attempt, at, reason } of during) {
+  for (const { event, pr, round, attempt, at, reason, source } of during) {
+    if (source === 'local') {
+      if (reason === 'timeout' || reason === 'queue-timeout') timedOut = true
+      continue
+    }
     const [phase, action] = event.split('-')
     const stage = phase + '/' + (pr ?? attempt ?? '')
     const id = phase === 'pr' ? stage + '/' + round : stage
@@ -73,6 +123,7 @@ function sample(events, from, until) {
     elapsed: merge && merge.at - start, queue: queue && start - queue.at, cleanup: cleanup && cleanup.at - merge.at,
     phases, measured: intervals.length ? union(intervals) : undefined,
     incompleteWaits: [...pending.keys()].filter(key => key.endsWith('/wait')).length,
+    local: during.filter(row => row.source === 'local'),
     delays, timedOut, rounds, obsolete, reruns: attempts.size ? attempts.size - 1 : undefined,
   }
 }
@@ -107,6 +158,7 @@ export function report(study, rows) {
       measuredUnionMs: stats('measured'), settlementToReleaseMs: distribution(complete.flatMap(run => run.delays)),
       incompleteWaits: sum('incompleteWaits'), rounds: sum('rounds'), obsolete: sum('obsolete'),
       ciReruns: stats('reruns'), observedTimeouts: sum('timedOut'),
+      localChecks: localChecks(complete.flatMap(run => run.local)),
       observedTimeoutRate: complete.length ? sum('timedOut') / complete.length : null,
       mergesPerHour: elapsed.n * 3600000 / (until - from),
     }

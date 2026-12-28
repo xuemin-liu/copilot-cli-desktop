@@ -15,7 +15,18 @@ export interface DesktopEvent {
   requestedBase?: string
   reportedBase?: string
 }
-export function appendTiming(root: string, row: DesktopEvent): Promise<boolean>
+export type LocalCheckEvent = {
+  run: string
+  source: 'local'
+  at: number
+  kind: 'build' | 'electron' | 'wsl'
+  operation: string
+} & (
+  | { event: 'local-queued', retry: boolean }
+  | { event: 'local-start', mode: 'limited' | 'disabled' | 'bypass' }
+  | { event: 'local-end', reason: 'passed' | 'failed' | 'launch-error' | 'queue-timeout' | 'timeout' | 'cancelled' | 'teardown-incomplete' }
+)
+export function appendTiming(root: string, row: DesktopEvent | LocalCheckEvent): Promise<boolean>
 export function validTiming(row: unknown): boolean
 export function deliveryKey(name: string): string
 export function mergeTime(pull: unknown, repository: string, pr: number, head: string, target: string): number | undefined

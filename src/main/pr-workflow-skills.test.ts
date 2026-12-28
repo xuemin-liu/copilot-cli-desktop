@@ -410,6 +410,8 @@ test('delivery and PR review skills default to targeted testing while preserving
     assert.match(guide, /Confirm unrelated pre-existing test failures with evidence/, name)
     assert.match(guide, /Avoid repeated investigation unless the failure, affected code or evidence changes/, name)
     assert.match(guide, /Required CI checks and merge protections remain enforced/, name)
+    assert.match(guide, /local-check\.mjs status/, name)
+    assert.match(guide, /Command not started/, name)
   }
   const delivery = await readFile(join(BUNDLED_PR_TOOLS, 'skills', 'deliver-pr', 'SKILL.md'), 'utf8')
   assert.match(delivery, /non-optional CI applicable to the PR's exact current head to complete successfully/)
@@ -448,7 +450,7 @@ test('managed author guides separate Desktop settlement from forge evidence and 
 
 test('bundled skills name only helper flags, meeting tools and paths that exist', async () => {
   const tools = resolve('resources/pr-workflows')
-  const scripts = ['local-review.mjs', 'pr-poll.mjs', 'pr-approve.mjs', 'pr-seat-receipt.mjs', 'pr-verify.mjs'] as const
+  const scripts = ['local-check.mjs', 'local-review.mjs', 'pr-poll.mjs', 'pr-approve.mjs', 'pr-seat-receipt.mjs', 'pr-verify.mjs'] as const
   const sources = new Map<string, string>()
   for (const script of scripts) sources.set(script, await readFile(join(tools, script), 'utf8'))
   // A flag a script reads is written there as a quoted string: flag('--snapshot'), opt('--kind'), new Set(['--origin']).

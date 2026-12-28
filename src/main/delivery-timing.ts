@@ -16,7 +16,7 @@ export class DeliveryTiming {
 
   constructor(private readonly root: () => string,
     private readonly worktree: (tabId: string) => string | undefined,
-    private readonly write = appendTiming) {}
+    private readonly write: (root: string, row: DesktopEvent) => Promise<boolean> = appendTiming) {}
 
   private record(name: string, event: TimingEvent, fields: Fields, at = Date.now()): void {
     if (this.queued >= 256) return
