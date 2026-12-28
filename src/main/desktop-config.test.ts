@@ -178,6 +178,24 @@ test('the session tab limit defaults to 20 and keeps only a whole number from 1 
   for (const value of [1, 8, 50]) assert.equal(normalizeDesktopConfig({ maxSessionTabs: value }).maxSessionTabs, value)
 })
 
+test('automation scheduling upgrades and repairs fields independently and persists both boundaries', async () => {
+  const values = (c: DesktopConfig) => [c.automationRuleLimit, c.automationDiscoverySeconds, c.automationRetrySeconds]
+  assert.deepEqual(values(normalizeDesktopConfig({})), [20, 120, 120])
+  for (const value of [null, '60', -1, 0, 70.5, 3601, NaN, Infinity]) {
+    assert.deepEqual(values(normalizeDesktopConfig({ automationRuleLimit: value, automationDiscoverySeconds: value,
+      automationRetrySeconds: 45 })), [20, 120, 45])
+  }
+  assert.deepEqual(values(normalizeDesktopConfig({ automationRuleLimit: 101, automationDiscoverySeconds: 59,
+    automationRetrySeconds: 29 })), [20, 120, 120])
+  await withTempFile(async filename => {
+    for (const [limit, discovery, retry] of [[1, 60, 30], [100, 3600, 3600], [20, 120, 120]] as const) {
+      await writeDesktopConfig(filename, { ...DEFAULT_DESKTOP_CONFIG, automationRuleLimit: limit,
+        automationDiscoverySeconds: discovery, automationRetrySeconds: retry })
+      assert.deepEqual(values(await readDesktopConfig(filename)), [limit, discovery, retry])
+    }
+  })
+})
+
 test('Git rule deadlines default independently on upgrade and survive round-trip and reset', async () => {
   const values = (config: DesktopConfig) => [config.gitReadTimeoutSeconds, config.gitFetchTimeoutSeconds]
   assert.deepEqual(values(normalizeDesktopConfig({})), [30, 180])
@@ -671,6 +689,9 @@ test('a failed preference save restores the values it changed but not a newer ch
     gitReadTimeoutSeconds: config.gitReadTimeoutSeconds,
     scheduleLimits: { ...config.scheduleLimits },
     gitFetchTimeoutSeconds: config.gitFetchTimeoutSeconds,
+    automationRuleLimit: config.automationRuleLimit,
+    automationDiscoverySeconds: config.automationDiscoverySeconds,
+    automationRetrySeconds: config.automationRetrySeconds,
     worktreeTimeoutMinutes: config.worktreeTimeoutMinutes,
     worktreeCleanup: config.worktreeCleanup,
     meetingMaxRounds: config.meetingMaxRounds,

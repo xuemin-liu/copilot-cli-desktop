@@ -130,6 +130,31 @@ test('a manual PR review reports a slot lost during revalidation without consumi
   assert.deepEqual(h.started, [key(1)])
 }))
 
+test('a queued pull that becomes a draft waits for discovery with a two-minute floor', async () => fixture(async h => {
+  await h.rule()
+  h.host.ready = () => false
+  const pull = h.open(1)
+  await h.tick()
+  h.host.ready = () => true
+  pull.draft = true
+  await h.tick(1)
+  const since = h.host.now!()
+  const due = () => h.store.previewViews(h.store.views())[0]?.nextRetryAt
+  h.store.setSchedule({ automationRuleLimit:20, automationDiscoverySeconds:600, automationRetrySeconds:30 })
+  assert.equal(due(), since + 600_000)
+  const reads = h.reads()
+  await h.tick(120_000)
+  assert.equal(h.reads(), reads)
+  h.store.setSchedule({ automationRuleLimit:20, automationDiscoverySeconds:60, automationRetrySeconds:600 })
+  await h.tick(1)
+  assert.equal(due(), since + 240_001)
+  pull.draft = false
+  await h.tick(60_000)
+  assert.equal(h.started.length, 0)
+  await h.tick(60_000)
+  assert.deepEqual(h.started, [key(1)])
+}))
+
 test('a draft waits until it is ready; a draft from before activation never starts', async () => fixture(async h => {
   const old = h.open(1, { draft: true })
   await h.rule()
@@ -452,6 +477,8 @@ test('a poll queued behind a failed PR recheck respects the new source retry tim
   release()
   await Promise.all([first, poll])
   assert.equal(calls, 1, 'the queued poll makes no new request during backoff')
+  // A source outage at the final recheck must not inherit a longer transient launch delay.
+  h.store.setSchedule({ automationRuleLimit:20, automationDiscoverySeconds:60, automationRetrySeconds:3600 })
   assert.equal(h.store.rules()[0]!.health, 'source unavailable')
   h.host.api = api
   h.host.launch = launch

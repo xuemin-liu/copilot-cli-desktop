@@ -1,15 +1,33 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { AutomationScheduleSettings } from '../renderer/components/SettingsApp.js'
+import { matchesSearch, searchTerms } from '../renderer/settings-search.js'
+import { DEFAULT_AUTOMATION_SCHEDULE } from './automation-schedule.js'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import type { WorkspaceProfile } from './types.js'
 import { IssueLaunchReport, WorkflowAutomations, resolveAutomationProject } from '../renderer/components/WorkflowAutomations.js'
 
+test('schedule controls show units, validated ranges, estimated demand and independent reset',()=>{
+  const html=renderToStaticMarkup(<AutomationScheduleSettings snapshot={DEFAULT_AUTOMATION_SCHEDULE} update={()=>{}} />)
+  assert.match(html,/min="1" max="100".*value="20"/)
+  assert.match(html,/min="60" max="3600".*value="120"/)
+  assert.match(html,/min="30" max="3600".*value="120"/)
+  assert.match(html,/Reset automation schedule/)
+  assert.ok(html.includes((3000).toLocaleString()))
+  assert.ok(html.includes((8400).toLocaleString()))
+  assert.ok(matchesSearch(html.replace(/<[^>]*>/g,''),searchTerms('rule limit discovery seconds retry delay')))
+})
+
 test('saved limits show current UTC usage, shared capacity and unlimited daily starts without a lifetime cap',()=>{
   const rule={id:'id',revision:'rev',projectId:'proj-a',scopeKey:'a'.repeat(64),repository:'owner/repo',
     template:'assigned-issue' as const,actors:[],mode:'automatic' as const,seen:{},activatedAt:1,health:'automatic',
-    launches:34,day:0,dayLaunches:18,dailyLimit:null,capacity:{active:2,limit:2,version:'version',tabLimit:1}}
-  const html=renderToStaticMarkup(<WorkflowAutomations profiles={[profile('proj-a','My Project')]} rules={[rule]} previews={[]} paused={false} pausedProjects={[]} />)
+    nextCheckAt:123456789,launches:34,day:0,dayLaunches:18,dailyLimit:null,capacity:{active:2,limit:2,version:'version',tabLimit:1}}
+  const preview={id:'queued',ruleId:'id',revision:'rev',key:'github/owner/repo/issue/1',version:'v',
+    title:'Issue',summary:'Summary',createdAt:1,state:'preview' as const,nextRetryAt:123456700}
+  const html=renderToStaticMarkup(<WorkflowAutomations profiles={[profile('proj-a','My Project')]} rules={[rule]} previews={[preview]} paused={false} pausedProjects={[]} />)
+  assert.match(html,/Next discovery check no earlier than/)
+  assert.match(html,/Next retry check no earlier than/)
   assert.match(html,/0 of unlimited starts today/)
   assert.match(html,/2 of 2 project slots in use/)
   assert.match(html,/Unlimited daily starts/)

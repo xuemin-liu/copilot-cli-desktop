@@ -1,3 +1,4 @@
+import { automationSchedule, DEFAULT_AUTOMATION_SCHEDULE, type AutomationSchedule } from './automation-schedule.js'
 import { DEFAULT_REVIEWER_LIMITS, reviewerLimits, type ReviewerLimits } from './reviewer-capacity.js'
 import { DEFAULT_SCHEDULE_LIMITS, scheduleLimitsError, type ScheduleLimits } from './schedule-limits.js'
 import { isDeepStrictEqual } from 'node:util'
@@ -39,7 +40,7 @@ export function isReopenShortcut(value: unknown): value is ReopenShortcut {
   return value === 't' || value === 'j' || value === 'off'
 }
 
-export interface DesktopConfig extends CliUpdatePreferences, ReviewerLimits {
+export interface DesktopConfig extends CliUpdatePreferences, ReviewerLimits, AutomationSchedule {
   workspaceDefaultsVersion: 1
   workspaceDefaults: WorkspaceDefaults
   profiles: WorkspaceProfile[]
@@ -105,7 +106,7 @@ function tieredProfileFields(value: unknown): { tieredReview?: TieredReviewSetti
   return tieredReview ? { tieredReview } : {}
 }
 
-export type DesktopPreferences = CliUpdatePreferences & ReviewerLimits & Pick<
+export type DesktopPreferences = CliUpdatePreferences & ReviewerLimits & AutomationSchedule & Pick<
   DesktopConfig,
   'prVerificationMode' | 'scheduleLimits' |
   'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
@@ -210,6 +211,7 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   launchAtLogin: false,
   browserProfile: 'separate',
   browserOverrides: 'shared',
+  ...DEFAULT_AUTOMATION_SCHEDULE,
   ...DEFAULT_CHECKOUT_TIMEOUTS,
   scheduleLimits: { ...DEFAULT_SCHEDULE_LIMITS },
   worktreeTimeoutMinutes: DEFAULT_WORKTREE_TIMEOUT_MINUTES,
@@ -635,6 +637,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     launchAtLogin: typeof value.launchAtLogin === 'boolean' ? value.launchAtLogin : false,
     browserProfile: isBrowserProfileMode(value.browserProfile) ? value.browserProfile : 'separate',
     browserOverrides: isBrowserOverridesMode(value.browserOverrides) ? value.browserOverrides : 'shared',
+    ...automationSchedule(value),
     ...checkoutTimeouts(value),
     scheduleLimits: { ...(scheduleLimitsError(value.scheduleLimits) ? DEFAULT_SCHEDULE_LIMITS : value.scheduleLimits as ScheduleLimits) },
     worktreeTimeoutMinutes: normalizeWorktreeTimeoutMinutes(value.worktreeTimeoutMinutes),
