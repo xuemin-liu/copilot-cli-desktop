@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
+import type { GitDiffNote } from './git-diff-notes.js'
+import { GitNotesBar, mergeNoteThreads } from '../renderer/components/GitNotesBar.js'
 import { CommentRecovery, GitDiffView, createCommentDraft, createNoteDrafts, diffChangeSignature, diffCommentKey, diffLineKind, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
 import { GitMarkedBar, GitNotesNotice, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, applyGitNotesRequestOutcome, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
 import { GitRepoOverview, groupOverviewRepos, overviewBranchLabel, overviewStatus } from '../renderer/components/GitRepoOverview.js'
@@ -1416,4 +1418,59 @@ test('Add notes pastes only when nothing was typed and the panel still shows the
   assert.equal(moved.length, 1)
   assert.match(moved[0]!, /^error:.*nothing was sent/)
   assert.deepEqual(await run({ result: 'refused', message: 'No' }), ['error:No'])
+})
+
+function panelNote(id: string, extra: Partial<GitDiffNote> = {}): GitDiffNote {
+  return { id, side: 'new', startLine: 1, endLine: 1, quote: '+<b>old</b>', redacted: false,
+    body: 'Explanation', createdAt: '2026-01-01', updatedAt: '2026-01-02', thread: [], ...extra }
+}
+
+test('unmatched notes are counted, collapsed and separated from reachable, missing and leftover threads', () => {
+  const items = [
+    ...Array.from({ length: 37 }, (_, i) => panelNote('changed-' + i, { location: 'changed' })),
+    panelNote('outside', { location: 'outside' }),
+    panelNote('archive', { location: 'missing' }),
+    panelNote('leftover', { location: 'unavailable', sourceStaged: false }),
+    panelNote('current', { previous: [{ body: '<script>old</script>', savedAt: '2026-01-01' }] }),
+  ]
+  const html = renderToStaticMarkup(<GitDiffView diff={diff('@@ -0,0 +1 @@\n+new')} notes={{
+    items, canAsk: true, onAsk: async () => true, onDeleteQuestion() {}, onDeleteNote() {},
+    onReveal() {}, onRegenerate() {}, onReattach: async () => true,
+  }} />)
+  assert.equal(html.match(/<details><summary>/g)?.length, 4)
+  assert.match(html, /Check location \(37\)/)
+  assert.match(html, /Outside this view \(1\)/)
+  assert.match(html, /Archive · missing code \(1\)/)
+  assert.match(html, /From the working tree \(1\)/)
+  assert.equal(html.match(/Show in Whole file/g)?.length, 1)
+  assert.equal(html.match(/>Reattach</g)?.length, 39)
+  assert.equal(html.match(/>Regenerate</g)?.length, 1)
+  assert.match(html, /Previous explanations \(1\)/)
+  assert.doesNotMatch(html, /script>|<b>old|<details open/)
+  assert.match(html, /&lt;b&gt;old&lt;\/b&gt;/)
+  const bar = renderToStaticMarkup(<GitNotesBar items={items} disabled={false} onRefresh={() => {}} onClear={() => {}} />)
+  assert.match(bar, /Refresh notes/)
+  assert.match(bar, /Clear notes and questions/)
+  assert.match(bar, /Clear working tree notes \(1\)/)
+})
+
+test('withheld non-text diffs still offer existing conversations without disclosing quotes or enabling reattachment', () => {
+  const html = renderToStaticMarkup(<GitDiffView diff={diff('', { kind: 'binary' })} notes={{
+    items: [panelNote('old', { sourceStaged: true, quote: 'hidden code' })],
+    canAsk: false, onAsk: async () => false, onDeleteQuestion() {}, onDeleteNote() {},
+    verifyUnavailable: 'Require text', onReattach: async () => true,
+  }} />)
+  assert.match(html, /Binary file/)
+  assert.match(html, /From staged changes \(1\)/)
+  assert.match(html, /disabled="" title="Require text"[^>]*>Reattach/)
+  assert.doesNotMatch(html, /hidden code/)
+})
+
+test('reply-only reads preserve current view labels and the other bucket, without carrying old labels across reattachment', () => {
+  const old = panelNote('same', { location: 'outside', anchorRevision: 1 })
+  const other = panelNote('other', { sourceStaged: false })
+  const next = panelNote('same', { anchorRevision: 1, revision: 5 })
+  assert.deepEqual(mergeNoteThreads([old, other], [next]), [{ ...next, location: 'outside' }, other])
+  const moved = { ...next, anchorRevision: 2 }
+  assert.deepEqual(mergeNoteThreads([old], [moved]), [moved])
 })
