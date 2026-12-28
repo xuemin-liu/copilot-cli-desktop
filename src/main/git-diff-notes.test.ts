@@ -1498,21 +1498,23 @@ test('a scoped WSL list/add refresh protects existing and edited explanations an
 test('uncovered refresh skips shifted legacy quote prefixes and ambiguous matches on an absent side', async t => {
   const fx = await notebook(t)
   const long = 'x'.repeat(650)
-  fx.setDiff(additions(long, 'dupe'))
+  const control = 'style\x1b[0m'
+  fx.setDiff(additions(long, 'dupe', control))
   await fx.add(1)
   await fx.add(2)
+  await fx.add(3)
   const file = gitDiffNotesStorePath(fx.dir, PROFILE)
   const store = JSON.parse(await readFile(file, 'utf8')) as { buckets: Record<string, { notes: GitDiffNote[] }> }
   for (const bucket of Object.values(store.buckets)) for (const note of bucket.notes) delete note.anchor
   await writeFile(file, JSON.stringify(store))
   fx.service.invalidateWorkspace(PROFILE)
   fx.select()
-  const text = additions('first', 'second', 'third', long, 'dupe', 'dupe')
+  const text = additions('first', 'second', 'third', long, 'dupe', 'dupe', control)
   fx.setDiff(text)
   const begin = () => fx.service.prepareRefresh(10, fx.report, session[0], session[2], { mode: 'uncovered', diffHash: displayedHash(text) })
   const verify = async () => {
     const { scope } = await begin()
-    for (const line of [4, 5, 6]) {
+    for (const line of [4, 5, 6, 7]) {
       const result = await fx.add(line, line, scope.contextId)
       assert.equal(result.skipped[0]?.reason, 'possible-match-reattach-first')
     }
@@ -1522,7 +1524,7 @@ test('uncovered refresh skips shifted legacy quote prefixes and ambiguous matche
   fx.setStagedDiff(text)
   fx.select(true)
   await verify()
-  assert.equal((await fx.read()).notes.length, 2)
+  assert.equal((await fx.read()).notes.length, 3)
 })
 
 test('refresh binds evidence, caller, view and lifetime before issuing or applying a request', async t => {
@@ -1770,6 +1772,26 @@ test('uncovered refresh skips a shifted multi-line masked quote but accepts an u
   assert.equal((await fx.add(4, 4, scope.contextId)).skipped[0]?.reason, 'possible-match-reattach-first')
   assert.equal((await fx.add(5, 5, scope.contextId)).added.length, 1)
   assert.equal((await fx.read()).notes[0]!.startLine, 1)
+})
+
+test('an unrelated addition remains refreshable beside a long detached masked note', async t => {
+  const fx = await notebook(t)
+  const block = ['interface Configuration {', '  token: string', ...Array.from({ length: 297 }, (_, i) => `  part${i}: string`), '}']
+  fx.setDiff(additions(...Array<string>(600).fill('// old'), ...block))
+  const saved = (await fx.add(601, 900)).added[0]!
+  // Trying every overlapping 300-row block would exhaust the probe budget on this ordinary diff.
+  const lines = Array.from({ length: 580 }, (_, i) => `export const unit${i} = computeComponentForTheRevisedCalculation(input, options);`)
+  const text = additions(...lines)
+  fx.setDiff(text)
+  const { scope } = await fx.service.prepareRefresh(10, fx.report, session[0], session[2],
+    { mode: 'uncovered', diffHash: displayedHash(text) })
+  assert.equal((await fx.add(300, 300, scope.contextId)).added.length, 1)
+  const shifted = additions(...lines, ...block)
+  fx.setDiff(shifted)
+  const next = await fx.service.prepareRefresh(10, fx.report, session[0], session[2],
+    { mode: 'uncovered', diffHash: displayedHash(shifted) })
+  assert.equal((await fx.add(582, 582, next.scope.contextId)).skipped[0]?.reason, 'possible-match-reattach-first')
+  assert.equal((await fx.read()).notes.find(note => note.id === saved.id)?.startLine, 601)
 })
 
 test('redacted rows stay inline across views and allow refresh of other additions without exposing code', async t => {

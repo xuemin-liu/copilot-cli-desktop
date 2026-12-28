@@ -148,24 +148,33 @@ export class GitNoteRows {
     if (note.side !== 'new' || note.redacted || !note.quote) return false
     const length = note.endLine - note.startLine + 1
     const prefix = withoutMarkers(note.quote)
-    const first = prefix.split('\n', 1)[0]!
-    const clean = inPlaceOnly(note)
+    // Legacy quotes do not record whether control characters were stripped.
+    const clean = !note.anchor || note.anchor.inPlaceOnly === true
+    // Text before the first mask must match, even if the mask later spans several lines.
+    // Reject impossible starts before spending the probe budget on the full block.
+    const literal = clean ? note.quote.split('[REDACTED', 1)[0]! : note.quote
+    const leading = literal.split('\n').map(line => line.slice(1))
     let budget = MAX_PROBE_CHARS
     // Legacy ranges can span very large gaps. Only probe actual starts in rendered rows.
-    for (const [i, row] of this.rows.new) {
+    candidate: for (const i of this.rows.new.keys()) {
       if (i > end) break
-      if (i + length <= start || (!clean && !row.text.slice(1).startsWith(first))) continue
-      // Sanitize a masked range as one block, just as when saving it. A credential
-      // pattern can span lines. If repeated probes exceed the budget, skip the addition.
-      const lines = [row.text]
-      let size = row.text.length - 1
-      for (let j = i + 1; j < i + length && (clean || size < prefix.length); j++) {
+      if (i + length <= start) continue
+      const lines: string[] = []
+      let size = 0
+      for (let j = i; j < i + length; j++) {
         const next = this.line('new', j)
         if (!next) break
+        const expected = leading[j - i]
+        if (expected) {
+          const row = clean ? next.text.replace(CONTROL_CHARS, '') : next.text
+          if (!row.slice(1).startsWith(expected)) continue candidate
+        }
         lines.push(next.text)
         size += next.text.length
+        // Masked blocks need the same whole-range sanitization used to save the quote.
+        if (!clean && size > prefix.length) break
       }
-      budget -= size + 1
+      budget -= size
       if (budget < 0) return true
       const raw = lines.join('\n')
       const text = withoutMarkers(clean ? sanitized(raw) : raw)
