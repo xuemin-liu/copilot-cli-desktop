@@ -96,6 +96,21 @@ export class WslWorktreeLifecycle {
     } finally { release() }
   }
 
+  /** Unlike the Branches view this check never forgets an interrupted creation record. */
+  async inspectRecorded(id: string, location: WslLocation, matches: (name: string) => boolean): Promise<boolean> {
+    this.current(id, location)
+    const { wsl } = this.options
+    for (const attempt of await this.options.store().list(location)) {
+      if (!matches(attempt.plan.name)) continue
+      this.current(id, location)
+      const found = await wsl.forProfile(id).call({ op:'worktree-evidence', attempt })
+      if (!validEvidence(found) || !attempt.proof || found.directory || found.registration || found.locked || found.branch ||
+          wsl.reservations.busy(location.guid, attempt.plan.path)) return true
+    }
+    this.current(id, location)
+    return false
+  }
+
   private async list(client: WslClient, sender: number, repoId: string): Promise<GitWorktreeView[]> {
     const rows = await client.git(sender, 'worktrees', [client.profileId, repoId])
     if (!Array.isArray(rows) || !rows.length || rows[0]?.main !== true) throw new Error('Could not read Linux worktrees.')

@@ -23,7 +23,7 @@ import { readWslAsset } from './wsl-file-view.js'
 import { proveWslFile, wslRevealSize } from './wsl-file-copy.js'
 import { listWorkspaceFolder, workspaceFolderEntry } from './workspace-folder.js'
 import { discoverRepos } from './git-discovery.js'
-import { registerGitIpc } from './git-ipc.js'
+import { gitDiffReadArgs, registerGitIpc, type GitIpcEvent } from './git-ipc.js'
 import { GitService, type GitServiceOptions } from './git-service.js'
 import type { GitOperationResult } from './git-types.js'
 import { GitRunner } from './git-runner.js'
@@ -42,6 +42,7 @@ import { inspectLinuxAttempt, linuxFanOutBase, linuxWorktrees, sessionWorktreeCh
 import { createPreparedWorktree, inspectAttempt, prepareLinuxWorktree, previewLinuxCleanup, removeLinuxWorktree } from './wsl-linux-cleanup.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { rulePreflight } from './wsl-rule-preflight.js'
+import { inspectIssueCheckout } from './issue-launch-checkout.js'
 import { readRuleWorktree } from './rule-checkout.js'
 import { importPersonalSkills, installedGuideHash, installWslSkills } from './wsl-skills.js'
 import { linuxPacks, linuxPlugins } from './wsl-extensions.js'
@@ -214,6 +215,8 @@ registerGitIpc({
   checkpoints: async () => checkpoints.store(),
   service: () => git, assertTrustedSender() {}, isMainWindowSender: () => true,
 })
+// Internal notes read from main. The renderer still has only the ordinary display diff.
+handlers.set('desktop:git-notes-diff', (event: GitIpcEvent, ...args) => git.getNotesDiff(event.sender.id, ...gitDiffReadArgs(args)))
 
 const discoveries = new LinuxDiscoveries()
 const terminalPulls = new LinuxTerminalPulls()
@@ -448,6 +451,11 @@ async function handle(request: WslRequest, id: number): Promise<unknown> {
         base:request.head,open:true,checks:'absent',feedback:[],
       },runtime.runner,trustStore)
       return true
+    }
+    case 'issue-checkout': {
+      const runtime = await gitRuntime()
+      if (!runtime) throw new Error('Git is unavailable')
+      return inspectIssueCheckout(root, runtime.runner, trustStore, request.repository, request.number)
     }
     case 'workflow-read': {
       const runtime = await gitRuntime()

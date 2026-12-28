@@ -257,7 +257,8 @@ export function registerGitNoteIpc(): void {
         const prompt = composeNoteQuestionPrompt({
           repoName: created.repoName, folder: repoFolder, path, staged, noteId: note.id, questionId,
           side: note.side, startLine: note.startLine, endLine: note.endLine, title: note.title, noteBody: note.body,
-          excerpt: created.excerpt, sensitive: created.sensitive, question: created.question, wsl: !!tab.wslDistro,
+          excerpt: created.excerpt, sensitive: created.sensitive, withheldReason: created.withheldReason,
+          question: created.question, wsl: !!tab.wslDistro,
           history: note.thread.filter(m => m.id !== questionId).map(m => ({ role: m.role, text: m.text })),
         })
         if (manual) {

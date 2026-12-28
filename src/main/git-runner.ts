@@ -122,6 +122,7 @@ export interface GitRunOptions {
   kind?: GitCommandKind
   stdin?: string | Buffer | undefined
   timeoutMs?: number | undefined
+  /** Also limits a stream-only read when specified. The default buffer cap does not apply to streams. */
   maxStdoutBytes?: number | undefined
   signal?: AbortSignal | undefined
   environment?: GitEnvironmentOptions | undefined
@@ -199,6 +200,7 @@ export class GitRunner {
     const spec: GitProcessSpec = {
       gitPath: this.options.gitPath, args, cwd: options.cwd, env, timeoutMs, maxStdoutBytes: maxStdout,
       stdin: options.stdin, captureStdout: options.captureStdout, hookCommit,
+      limitStream: options.captureStdout === false && options.maxStdoutBytes !== undefined,
     }
     const hooks: GitProcessHooks = { signal: options.signal, onOutput: options.onOutput, spawn, killProcessTree, trackProcess }
     // Functions cannot be sent to the helper, so a runner with its own process functions runs git here.

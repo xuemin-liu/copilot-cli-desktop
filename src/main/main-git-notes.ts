@@ -20,7 +20,7 @@ import {
   GitDiffNotesService,
 } from './git-diff-notes.js'
 import type {
-  GitDiffView,
+  GitNotesDiff,
   GitRepoStatusView,
 } from './git-types.js'
 import { detectApprovalPrompt } from './approval-heuristic.js'
@@ -130,12 +130,12 @@ export function gitDiffNotes(): GitDiffNotesService {
       if (!service) throw new Error('The Git panel is not available while the app is closing')
       return service.getStatus(senderId, profileId, repoId)
     },
-    readRepoDiff: async (profileId, senderId, repoId, entryId, staged, wholeFile): Promise<GitDiffView> => {
-      const remote = wsl.git(profileId, senderId, 'diff', [profileId, repoId, entryId, staged, wholeFile])
-      if (remote) return await remote as GitDiffView
+    readRepoDiff: async (profileId, senderId, repoId, entryId, staged, wholeFile): Promise<GitNotesDiff> => {
+      const remote = wsl.git(profileId, senderId, 'notes-diff', [profileId, repoId, entryId, staged, wholeFile])
+      if (remote) return await remote as GitNotesDiff
       const service = gitServiceInstance()
       if (!service) throw new Error('The Git panel is not available while the app is closing')
-      return service.getDiff(senderId, profileId, repoId, entryId, staged, wholeFile)
+      return service.getNotesDiff(senderId, profileId, repoId, entryId, staged, wholeFile)
     },
     resolveRepoFolder: async (profileId, senderId, repoId) => gitNotesRepo(profileId, senderId, repoId),
     onChanged: broadcastGitNotesChanged,

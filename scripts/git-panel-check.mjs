@@ -123,7 +123,8 @@ if (!process.versions.electron) {
       git(repo, 'init', '-q')
       await writeFile(join(repo, 'a.txt'), 'one\n')
       // Enough lines that a change at the end leaves the first line out of the usual diff's context.
-      await writeFile(join(repo, 'b.txt'), `bee\n${Array.from({ length: 8 }, (_, index) => `filler ${index + 1}\n`).join('')}`)
+      const prefix = wslResubscribe && name === 'alpha' ? ('x'.repeat(550) + '\n').repeat(1000) : ''
+      await writeFile(join(repo, 'b.txt'), `bee\n${prefix}${Array.from({ length: 8 }, (_, index) => `filler ${index + 1}\n`).join('')}`)
       git(repo, 'add', '.')
       git(repo, 'commit', '-q', '-m', `init ${name}`)
     }
@@ -243,6 +244,7 @@ if (!process.versions.electron) {
       preload: join(process.cwd(), 'dist', 'src', 'preload', 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false } })
     let drafts, holdStatus, prepared, removeNote
     let sends = 0, preparing = false, notesRequest, refuseQuestion = false
+    let stagedNotesReads = 0
     let unsentText = '', dismissedUnsent
     const lineRequests = []
     const noteAttempts = []
@@ -271,11 +273,15 @@ if (!process.versions.electron) {
           if (holdStatus) { preparing = true; await holdStatus.promise }
           return status
         },
-        readRepoDiff: (profile, sender, repo, ...args) => service.getDiff(sender, profile, repo, ...args),
+        readRepoDiff: (profile, sender, repo, ...args) => service.getNotesDiff(sender, profile, repo, ...args),
         onChanged: payload => { if (seeded) window.webContents.send('desktop:git-notes-changed', payload) },
       })
       let seeded = false
       ipcMain.handle('desktop:git-notes-get', async (event, profileId, repoId, path, staged, wholeFile, threadDiffHash) => {
+        if (path === 'b.txt' && staged) {
+          if (++stagedNotesReads === 1) return { notes: [], withheldReason: 'unavailable' }
+          return notes.getFileNotes(profileId, event.sender.id, repoId, path, staged, wholeFile, threadDiffHash)
+        }
         if (path !== 'a.txt' || staged) return { notes: [] }
         if (!seeded) {
           notes.reportDiffContext(event.sender.id, { profileId, toolTabId: GIT_TAB, repoId, path, staged, wholeFile })
@@ -1763,14 +1769,23 @@ ${point.missing}`)
       assert.match(message, /### b\.txt/)
       await clickByText('.git-entry', 'b.txt')
       await until('document.querySelector(".git-diff-lines")?.innerText.includes("buzz")', 'staged diff')
+      const retryNotice = 'document.querySelector(".git-diff-area")?.innerText.includes("Rescan repositories")'
+      await until(retryNotice, 'transient AI notes failure')
+      await click('button[aria-label="Rescan repositories"]')
+      await until('document.querySelector(".git-diff-lines")?.innerText.includes("buzz") && !' + retryNotice, 'rescan retries notes on an unchanged diff')
+      assert.ok(stagedNotesReads >= 2)
       await click('.git-diff-whole-file')
       await until('document.querySelector(".git-diff-lines")?.innerText.includes("bee")', 'whole file loaded')
+      const wholeNotice = 'document.querySelector(".git-diff-area")?.innerText.includes("Turn off Whole file")'
+      await until(wholeNotice, 'AI notes explain a truncated whole-file view even without a saved note')
       const compact = await switchDuringPrompt(() => click('.git-diff-head .git-diff-add-prompt'))
       assert.match(compact, /staged change to .*b\.txt[\s\S]*\+buzz/)
       assert.doesNotMatch(compact, /^ bee$/m)
       await until('document.querySelector(".git-diff-lines")?.innerText.includes("bee")', 'whole file restored')
       await click('.git-diff-whole-file')
       await until('document.querySelector(".git-diff-whole-file")?.ariaPressed === "false"', 'reset whole file')
+      await until('document.querySelector(".git-diff-lines")?.innerText.includes("buzz")', 'changes beyond the preview')
+      assert.equal(await ui(wholeNotice), false, 'the notice does not carry over to changes only')
 
       await choose()
       await until('!!document.querySelector(".git-diff-note")', 'note seeded')

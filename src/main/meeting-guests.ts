@@ -891,7 +891,7 @@ export interface GuestDeps {
   isCoWork?(meetingId: string): boolean
   isChat?(meetingId: string): boolean
   /** Joins the seat to its meeting; an error message when it cannot. */
-  join(seat: GuestSeat): string | null
+  join(seat: GuestSeat, reserved?: boolean): string | null
   /** Called when a seat's Desktop tab tag changes (such as on invitation bind or restart recovery). */
   onDesktopTag?(seat: GuestSeat): void
   /**
@@ -1042,7 +1042,7 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
   switch (command) {
     case 'next': {
       if (!seat.joined) {
-        const failure = deps.join(seat)
+        const failure = deps.join(seat, true)
         if (failure) return { ok: false, message: failure }
         mailbox.joined(seat)
       }

@@ -211,12 +211,13 @@ const fullName=(repo:Record<string,unknown>,repository:string):string=>typeof re
  * name, but its commit is not read: other work merges while a launch prepares, and that is no reason to give this one up.
  * Only this issue is read, because trouble with another one would cost the start.
  */
-export async function assignmentStillCurrent(api:GithubApi,repository:string,event:AutomationEvent):Promise<boolean> {
+export async function assignmentStillCurrent(api:GithubApi,repository:string,event:AutomationEvent,options:{checkText?:boolean}={}):Promise<boolean> {
   if(!validGithubRepository(repository)||!event.key.startsWith(`github/${repository.toLowerCase()}/issue/`))return false
   const root=`repos/${repository}`,repo=object(await api(root))
   if(repo.default_branch!==event.branch)return false
   const found=await assignedIssues(api,root,repository,fullName(repo,repository),event.head,event.branch,{only:event.key})
-  return found.some(now=>now.key===event.key&&now.version===event.version&&now.actorId===event.actorId&&now.viewer===event.viewer)
+  return found.some(now=>now.key===event.key&&now.version===event.version&&now.actorId===event.actorId&&now.viewer===event.viewer
+    &&(!options.checkText||investigationDigest(now)===investigationDigest(event)))
 }
 /**
  * Current eligible evidence only; assignment history is rechecked against the current open issue. `expected` gives the keys of

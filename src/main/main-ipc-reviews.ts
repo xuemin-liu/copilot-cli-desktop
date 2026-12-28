@@ -17,6 +17,7 @@ import {
   TIERED_REVIEW_CLIS,
   tieredReviewPlan,
   type TieredReviewSettings,
+  validateTierCapacity,
   validateTieredReview,
 } from './tiered-review-settings.js'
 import {
@@ -34,9 +35,7 @@ import {
 } from './session-cli.js'
 import type { TempReviewerSeat } from './pr-temp-reviewers.js'
 import { isValidSessionId } from './session-id.js'
-import { MAX_TEMP_REVIEWER_TABS } from './session-tab-machine.js'
 import type { DesktopState } from './types.js'
-import { linuxPulls } from './main-wsl-meetings.js'
 import {
   cancelTempSeatLaunch,
   cleanupTempReviewerSeat,
@@ -47,8 +46,9 @@ import {
   withTempSeatArea,
 } from './main-pr-reviewers.js'
 import {
-  hiddenReviewerSlotsInUse,
   meetingReviewerAction,
+  pullSeatReserved,
+  reviewerCapacityError,
 } from './main-meeting-reviewers.js'
 import { persistReviewerSettings } from './main-other-cli.js'
 import {
@@ -154,13 +154,13 @@ export function registerReviewIpc(): void {
       if (previous.lifecycle === 'starting') {
         throw new Error('That reviewer seat is already starting.')
       }
-      if (previous.tabId === null && !(linuxPulls.has(group) && previous.lifecycle === 'running') && hiddenReviewerSlotsInUse() + 1 > MAX_TEMP_REVIEWER_TABS) {
-        throw new Error(`All ${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are in use. Close a finished reviewer run, then retry.`)
-      }
+      const capacity = reviewerCapacityError(pullSeatReserved(group, previous) ? 0 : 1)
+      if (capacity) throw new Error(capacity)
       // Reserve the slot synchronously before awaiting tab/area cleanup so a concurrent start cannot claim it mid-retry.
       previous.lifecycle = 'starting'
       previous.needsAttention = false
       previous.error = null
+      broadcastState()
       // In the seat's queue, like a round's handover: an earlier launch is cancelled and settled, and a refresh in
       // progress finishes, before the area goes and the generation moves on.
       // A round that began while this Retry waited owns the seat now: it relaunches it at its own revision.
@@ -257,18 +257,23 @@ export function registerReviewIpc(): void {
       }))
     }
     let previous: TieredReviewSettings | undefined
+    let applied = false
     await persistReviewerSettings(null, () => {
+      if (settings) validateTierCapacity(settings, desktopConfig, profile ? `Tiered review for "${profile.name}"` : 'Desktop tiered review')
       if (profile) {
         assertWorkspaceListed(profile)
         previous = profile.tieredReview
+        applied = true
         if (settings) profile.tieredReview = settings
         else delete profile.tieredReview
         syncWorkspaceState()
       } else {
         previous = desktopConfig.tieredReview
+        applied = true
         desktopConfig.tieredReview = settings!
       }
     }, () => {
+      if (!applied) return
       if (profile) {
         if (previous) profile.tieredReview = previous
         else delete profile.tieredReview
@@ -331,6 +336,18 @@ export function registerAutomationIpc(): void {
     if(typeof id!=='string'||!isValidSessionId(id)||typeof revision!=='string'||typeof version!=='string')
       throw new Error('Invalid automation limits')
     openAutomations().setLimits(id,revision,version,daily,concurrency,confirmed)
+  })
+  ipcMain.handle('desktop:inspect-issue-launch',(event,id:unknown)=>{
+    assertTrustedIpcSender(event)
+    if(typeof id!=='string'||!isValidSessionId(id))throw new Error('Invalid issue launch')
+    return openAutomations().inspectIssue(id)
+  })
+  ipcMain.handle('desktop:retry-issue-launch',async(event,id:unknown,confirmation:unknown)=>{
+    assertTrustedIpcSender(event)
+    if(typeof id!=='string'||!isValidSessionId(id)||typeof confirmation!=='string'||!/^[a-f0-9]{64}$/.test(confirmation))
+      throw new Error('Inspect the issue launch before retrying')
+    await openAutomations().retryIssue(id,confirmation)
+    broadcastState()
   })
   ipcMain.handle('desktop:automation-action',async(event,id:unknown,action:unknown,revision:unknown,version:unknown,confirmed:unknown):Promise<void>=>{
     assertTrustedIpcSender(event)

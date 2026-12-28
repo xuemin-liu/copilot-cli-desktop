@@ -29,7 +29,6 @@ import { sessionCliLabel } from './session-cli.js'
 import { parseStripHideRequest } from './strip-retention.js'
 import { isValidSessionId } from './session-id.js'
 import {
-  MAX_MEETING_PARTICIPANTS,
   MEETING_ID_PATTERN,
   MeetingError,
 } from './meeting.js'
@@ -50,7 +49,7 @@ import {
   inviteWslSession,
 } from './main-wsl-meetings.js'
 import {
-  meetingReviewerPlacesUsed,
+  meetingPlaceProblem,
   onMeetingReviewerSeatGone,
   resolveMeetingHostTab,
   startMeetingReviewers,
@@ -185,9 +184,8 @@ export function registerMeetingIpc(): void {
       if (role !== undefined && role !== null && (typeof role !== 'string' || role.length > 200)) throw new Error('Invalid role')
       if (nativeHosts.hosting(tabId)) throw new Error(`"${tab.title}" hosts a local review. End that review before adding it to another meeting.`)
       const meeting = meetingHub.views().find((candidate) => candidate.id === meetingId)
-      if (meetingReviewerPlacesUsed(meetingId) >= MAX_MEETING_PARTICIPANTS && !meeting?.participants.some((participant) => participant.tabId === tabId)) {
-        throw new Error(`Meeting ${meetingId} already has ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`)
-      }
+      const capacity = meetingPlaceProblem(meetingId, meeting)
+      if (capacity && !meeting?.participants.some(participant => participant.tabId === tabId)) throw new Error(capacity)
       const party = meetingHub.isCoWork(meetingId) ? coWorkMeetingParty(tabId) : meetingParty(tabId)
       nativeHosts.release(tabId)
       try { meetingHub.join(party, meetingId, { role: role || null, usage: meetingReaders.get(tabId)?.usage ?? null }) }
@@ -227,17 +225,21 @@ export function registerMeetingIpc(): void {
     await guestEndpointWrite
     if (!meetingHub.isOpen(meetingId)) throw new Error(`There is no open meeting ${meetingId}.`)
     assertMeetingWindow(event, meetingId)
-    if (meetingReviewerPlacesUsed(meetingId) >= MAX_MEETING_PARTICIPANTS) {
-      throw new Error(`Meeting ${meetingId} already has ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`)
-    }
+    const capacity = meetingPlaceProblem(meetingId)
+    if (capacity) throw new Error(capacity)
     const { seat, token } = guestMailbox.invite(meetingId, name, typeof role === 'string' ? role : null)
-    await mkdir(guestSeatFolder(guestRoot(), seat.id), { recursive: true })
-    const helper = join(guestRoot(), process.platform === 'win32' ? 'meeting-guest.ps1' : 'meeting-guest.sh')
-    const invitation = guestInvitation({
-      meetingId, role: seat.role, token, helper: guestHelperCommand(helper), tools: guestMcp.url() !== null, toolsOnly: short === true, coWork: meetingHub.isCoWork(meetingId),
-    })
-    clipboard.writeText(invitation)
-    return invitation
+    try {
+      await mkdir(guestSeatFolder(guestRoot(), seat.id), { recursive: true })
+      const helper = join(guestRoot(), process.platform === 'win32' ? 'meeting-guest.ps1' : 'meeting-guest.sh')
+      const invitation = guestInvitation({
+        meetingId, role: seat.role, token, helper: guestHelperCommand(helper), tools: guestMcp.url() !== null, toolsOnly: short === true, coWork: meetingHub.isCoWork(meetingId),
+      })
+      clipboard.writeText(invitation)
+      return invitation
+    } catch (error) {
+      guestMailbox.close(seat.id, 'The invitation could not be created.')
+      throw error
+    }
   })
 
   ipcMain.handle('desktop:meeting-host-invite', async (event, folder: unknown, short: unknown): Promise<string> => {
