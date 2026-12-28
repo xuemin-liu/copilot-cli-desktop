@@ -71,7 +71,7 @@ if (!process.versions.electron) {
           tabs:[{id:'git',kind:'git',title:'Git'},{id:'browser',kind:'browser',title:'Browser',resource:'tool:browser',pageId:1}]}],connections:[]}}
         obscured={false} act={()=>{}}><div data-active-session={target ?? ''} data-active-profile={profile}>CLI</div></ToolPanelWorkspace>;
       return open
-        ? <><div style={{ width: '100%', minWidth: 0, display: ${navigationOnly} && tool !== 'git' ? 'none' : 'flex' }}><GitPanel active={tool === 'git'} wsl={${wslResubscribe}} toolTabId={${wslResubscribe || cursorOnly || refreshNotes} ? "${GIT_TAB}" : undefined}
+        ? <><div style={{ width: '100%', minWidth: 0, display: ${navigationOnly || wslResubscribe} && tool !== 'git' ? 'none' : 'flex' }}><GitPanel active={tool === 'git'} wsl={${wslResubscribe}} toolTabId={${wslResubscribe || cursorOnly || refreshNotes} ? "${GIT_TAB}" : undefined}
           profileId="${PROFILE}" promptTarget={{ id: target, title: 'Main session', canSendLine: availability === 'running' || availability === 'cli-only', gitNotesReady: ${wslResubscribe || refreshNotes} && availability === 'running' }}
           onClose={() => setOpen(false)} sessionWorktreePath={sessionWorktree} /></div>
             <UnsentInput tab={{ id: 'tab-1', unsentInput: unsent }} />
@@ -93,7 +93,7 @@ if (!process.versions.electron) {
     assert.equal(JSON.parse(await readFile(join(artifacts, 'result.json'), 'utf8')).passed, true)
     console.log(navigationOnly ? 'Git Whole file change navigation passed.' : storageOnly ? 'Git panel: on-demand worktree storage, cancellation and recovery safeguards passed.' : activeSession ? 'Project tools: current-session prompt delivery, session switching, no destination UI and unavailable-session guards passed.' : cursorOnly ? 'Git cursor context: native pointer, terminal Enter, preload IPC, target isolation and invalidation passed.'
       : refreshNotes ? 'Git panel: bounded notes, location jumps, reattachment, scoped refresh and history passed.'
-      : wslResubscribe ? 'Git panel: saved WSL comments and failed write feedback survive resubscription.'
+      : wslResubscribe ? 'Git panel: WSL diff scroll, comments and failed write feedback survive resubscription.'
       : subscriptionOnly ? 'Git panel: navigation lifecycle and subscription recovery work in Electron.'
         : 'Git panel: repositories, changes, diffs, history, trust review, add-to-prompt, live refresh, subscription recovery and teardown all work in Electron.')
   } finally {
@@ -138,6 +138,7 @@ if (!process.versions.electron) {
     const additions = refreshNotes ? Array.from({ length: 40 }, (_, i) => 'addition ' + i + '\n').join('') : ''
     await writeFile(join(alpha, 'b.txt'), `${await readFile(join(alpha, 'b.txt'), 'utf8')}buzz\n${additions}`); git(alpha, 'add', 'b.txt') // staged change
     if (wslResubscribe) {
+      await writeFile(join(alpha, 'reading.txt'), Array.from({ length: 260 }, (_, i) => `row ${i + 1} ${'wide '.repeat(30)}\n`).join(''))
       await writeFile(join(alpha, 'new2.txt'), 'another match')
       await writeFile(join(alpha, 'other.txt'), 'not a match')
     }
@@ -210,12 +211,15 @@ if (!process.versions.electron) {
     await mkdir(copies, { recursive: true }); await mkdir(bin, { recursive: true })
     const { rename } = await import('node:fs/promises')
     let beforeDiscovery
+    let checkingScroll = false
     const service = new GitService({
       discover: (folder, options) => {
         const before = beforeDiscovery
         beforeDiscovery = undefined
         before?.()
-        return discoverRepos(folder, options)
+        // Only alpha is involved in the repeated scroll checks. Avoid running Git in three unrelated
+        // repositories on every resubscription, then restore normal discovery for the rest of the scenario.
+        return discoverRepos(folder, checkingScroll ? { ...options, skipNames: new Set(['beta', 'delta', 'gamma']) } : options)
       },
       sessionActivity: () => agentBusy ? { busy: true, detail: '"Main session" is working' } : { busy: false, detail: '' },
       sessionWorktrees: () => reportedWorktrees,
@@ -271,7 +275,7 @@ if (!process.versions.electron) {
       preload: join(process.cwd(), 'dist', 'src', 'preload', 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false } })
     let drafts, holdStatus, prepared, removeNote
     let sends = 0, preparing = false, notesRequest, refuseQuestion = false
-    let stagedNotesReads = 0
+    let stagedNotesReads = 0, readingNotes
     let unsentText = '', dismissedUnsent
     const lineRequests = []
     const noteAttempts = []
@@ -320,6 +324,10 @@ if (!process.versions.electron) {
       })
       let seeded = false
       ipcMain.handle('desktop:git-notes-get', async (event, profileId, repoId, path, staged, wholeFile, threadDiffHash) => {
+        if (path === 'reading.txt') {
+          if (readingNotes) { readingNotes.waiting = true; await readingNotes.promise }
+          return { notes: [{ id: 'reading', side: 'new', startLine: 10, endLine: 10, body: 'Explanation\n'.repeat(25), thread: [] }] }
+        }
         if (path === 'b.txt' && staged) {
           if (++stagedNotesReads === 1) return { notes: [], withheldReason: 'unavailable' }
           return notes.getFileNotes(profileId, event.sender.id, repoId, path, staged, wholeFile, threadDiffHash)
@@ -1808,7 +1816,147 @@ ${point.missing}`)
         assert.equal(prompts[before].tabId, 'tab-1')
         return prompts[before].text
       }
+      const hide = async () => {
+        await ui('window.__setTool("browser")')
+        await waitFor(() => !service.hasSubscribers(), 'unsubscribe while reading')
+      }
+      const pre = 'document.querySelector(".git-diff-lines")'
+      const frames = () => ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+      const position = () => ui(`(() => {
+        const lines = ${pre}
+        const top = lines.getBoundingClientRect().top
+        const row = [...lines.querySelectorAll('[data-line-number]')].find(line => {
+          const rect = line.getBoundingClientRect()
+          return rect.bottom > top && rect.top < top + lines.clientHeight
+        })
+        return { top: lines.scrollTop, left: lines.scrollLeft, row: row?.dataset.lineNumber }
+      })()`)
+      const scroll = async (top, left) => {
+        await ui(`${pre}.scrollTo(${left}, ${top})`)
+        await frames()
+        const result = await position()
+        assert.ok(result.top > 0 && result.left > 0 && result.row, 'read a long, wide diff')
+        return result
+      }
+      const note = '!!document.querySelector(".git-diff-lines [data-note-id=reading]")'
+      const annotated = async () => {
+        await until(note, 'long annotated diff restored')
+        await frames()
+      }
+      const returnToFile = async () => {
+        await ui('window.__setTool("git")')
+        await annotated()
+      }
+      const holdNotesOnReturn = async () => {
+        await hide()
+        readingNotes = Promise.withResolvers()
+        await ui('window.__setTool("git")')
+        await until(`${pre}?.innerText.includes("row 260")`, 'diff before inline notes')
+        await waitFor(() => readingNotes.waiting, 'notes read started')
+        await frames()
+        assert.equal(await ui(note), false)
+      }
+      const releaseNotes = async () => {
+        readingNotes.resolve()
+        readingNotes = undefined
+        await annotated()
+      }
+      const atStart = async label => assert.deepEqual(await ui(`[${pre}.scrollTop, ${pre}.scrollLeft]`), [0, 0], label)
       await until('!!document.querySelector(".git-commit-row")', 'staged file ready')
+      checkingScroll = true
+      await clickByText('.git-entry', 'reading.txt')
+      await annotated()
+      const middle = await scroll(2650, 120)
+      await holdNotesOnReturn()
+      assert.equal((await position()).top, middle.top, 'restore before the note arrives')
+      await releaseNotes()
+      assert.deepEqual(await position(), middle, 'return to the same row after Chromium lays out the note')
+      await hide()
+      await returnToFile()
+      assert.deepEqual(await position(), middle, 'switching twice without scrolling keeps the position')
+
+      // A draft remounts with autofocus, and until then the old offset is past the end of the diff.
+      await clickByText('.git-diff-note-actions button', 'Ask')
+      await until(`!!${editor}`, 'note editor open')
+      await replaceEditorText('Still reading')
+      const bottom = await scroll(100_000, 90)
+      await holdNotesOnReturn()
+      assert.ok((await position()).top < bottom.top, 'the provisional restore is clamped')
+      await ui(`${pre}.dispatchEvent(new KeyboardEvent('keydown', { key: 'Control', ctrlKey: true, bubbles: true }))`)
+      await hide()
+      readingNotes.resolve()
+      readingNotes = undefined
+      await returnToFile()
+      assert.equal(await ui(`document.activeElement === ${editor} && ${editor}.value`), 'Still reading')
+      assert.deepEqual(await position(), bottom, 'another switch while waiting cannot save a clamped offset or follow autofocus')
+      pressDiffKey([], 'Escape')
+      await until(`!${editor}`, 'draft closed')
+
+      await scroll(2600, 110)
+      await holdNotesOnReturn()
+      await ui(`${pre}.focus({ preventScroll: true })`)
+      pressDiffKey([], 'Home')
+      await until(`${pre}.scrollTop === 0`, 'reader moved while waiting')
+      await ui(`${pre}.scrollLeft = 0`)
+      await releaseNotes()
+      await atStart('late notes respect manual scrolling')
+      await hide()
+      await returnToFile()
+      await atStart('a deliberate return to zero survives a switch')
+
+      const beforeFailure = await scroll(2400, 80)
+      await holdNotesOnReturn()
+      readingNotes.reject(new Error('Simulated notes read failure'))
+      readingNotes = undefined
+      await frames()
+      assert.equal((await position()).top, beforeFailure.top, 'a failed notes read leaves the diff in place')
+      const lastTop = await ui(`${pre}.scrollTo(100, 1800); window.__setTool("browser"); ${pre}.scrollTop`)
+      assert.ok(lastTop > 0 && lastTop !== beforeFailure.top)
+      await waitFor(() => !service.hasSubscribers(), 'unsubscribe in the same task as a scroll')
+      await returnToFile()
+      assert.equal((await position()).top, lastTop, 'capture before the queued scroll event')
+
+      // Untracked files have identical content in both modes. The mode alone invalidates the saved position.
+      await click('.git-diff-whole-file')
+      await until('!!document.querySelector(".git-change-marker")', 'whole file navigation')
+      await annotated()
+      await atStart('Whole file starts at the top')
+      await scroll(2300, 50)
+      await holdNotesOnReturn()
+      await click('[aria-label="Next change"]')
+      await until(`document.querySelector('.git-diff-line[data-jump]')?.dataset.lineNumber === '1'`, 'jump to first change')
+      const jumped = await position()
+      assert.equal(jumped.row, '1')
+      await releaseNotes()
+      assert.deepEqual(await position(), jumped, 'late notes respect change navigation')
+      await click('.git-diff-whole-file')
+      await until('!document.querySelector(".git-change-marker")', 'back to changes only')
+      await annotated()
+      await atStart('the previous changes-only position was discarded')
+
+      await scroll(2100, 75)
+      await clickByText('.git-entry', 'other.txt')
+      await until(`${pre}?.innerText.includes("not a match")`, 'another file')
+      await clickByText('.git-entry', 'reading.txt')
+      await annotated()
+      await atStart('a file detour discards the position even without scrolling the other file')
+      await scroll(2300, 60)
+      await hide()
+      const path = join(alpha, 'reading.txt')
+      await writeFile(path, 'new first line\n' + await readFile(path, 'utf8'))
+      await returnToFile()
+      await atStart('changed content cannot reuse the position')
+      await scroll(2100, 70)
+      await hide()
+      git(alpha, 'add', 'reading.txt')
+      await returnToFile()
+      assert.equal(await text('.git-diff-side'), 'staged')
+      await atStart('a different side cannot inherit the position')
+      await hide()
+      checkingScroll = false
+      git(alpha, 'restore', '--staged', '--', 'reading.txt')
+      await returnToFile()
+
       const message = await switchDuringPrompt(() => clickByText('.git-commit-row button', 'Draft with Copilot'))
       assert.match(message, /conventional-commit message/)
       assert.match(message, /### b\.txt/)
@@ -1823,10 +1971,14 @@ ${point.missing}`)
       await until('document.querySelector(".git-diff-lines")?.innerText.includes("bee")', 'whole file loaded')
       const wholeNotice = 'document.querySelector(".git-diff-area")?.innerText.includes("Turn off Whole file")'
       await until(wholeNotice, 'AI notes explain a truncated whole-file view even without a saved note')
+      const plain = await scroll(3200, 80)
       const compact = await switchDuringPrompt(() => click('.git-diff-head .git-diff-add-prompt'))
       assert.match(compact, /staged change to .*b\.txt[\s\S]*\+buzz/)
       assert.doesNotMatch(compact, /^ bee$/m)
       await until('document.querySelector(".git-diff-lines")?.innerText.includes("bee")', 'whole file restored')
+      await until(wholeNotice, 'whole file notes settled')
+      await frames()
+      assert.deepEqual(await position(), plain, 'restore the diff after a pending action releases the hidden subscription')
       await click('.git-diff-whole-file')
       await until('document.querySelector(".git-diff-whole-file")?.ariaPressed === "false"', 'reset whole file')
       await until('document.querySelector(".git-diff-lines")?.innerText.includes("buzz")', 'changes beyond the preview')
@@ -2083,10 +2235,6 @@ ${point.missing}`)
       await until('document.querySelectorAll(".git-group[aria-label=Staged] .git-entry").length === 2', 'stage fresh matching entries')
       assert.deepEqual(git(alpha, 'diff', '--cached', '--name-only').trim().split(/\r?\n/).sort(), ['b.txt', 'new.txt', 'new2.txt'])
 
-      const hide = async () => {
-        await ui('window.__setTool("browser")')
-        await waitFor(() => !service.hasSubscribers(), 'unsubscribe while reading')
-      }
       await click('.git-overview-toggle')
       const overview = 'document.querySelectorAll(".git-overview-row").length === 4 && !document.querySelector(".git-repo-view")'
       await until(overview, 'read-only overview')

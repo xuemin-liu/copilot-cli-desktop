@@ -27,7 +27,7 @@ import type { GitSyncKind } from './GitSyncBar.js'
 import { CommentRecovery, GitDiffView, createCommentDraft, createNoteDrafts, diffChangeSignature } from './GitDiffView.js'
 import { CacheRecoveryResult, GitWorktreeList } from './GitWorktreeList.js'
 import type { WorktreeSession } from './GitWorktreeList.js'
-import type { DiffCommentAnchor, DiffCursor } from './GitDiffView.js'
+import type { DiffCommentAnchor, DiffCursor, DiffScroll } from './GitDiffView.js'
 import { anchorMovedComments, bucketKey, moveCommentBucket, orderedComments, pruneCommentBuckets, removeCommentBucket, updateCommentBucket } from '../diff-comments.js'
 import type { DiffCommentBuckets } from '../diff-comments.js'
 import { GIT_HANDOFF_LIMITS } from '../../main/tool-tabs.js'
@@ -1053,6 +1053,8 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   // These outlive the diff view (including WSL resubscription). A draft belongs to its original file and side.
   const commentDraft = useMemo(createCommentDraft, [profileId, selectionKey, folder])
   const commentScope = JSON.stringify([picked?.repoId, picked?.path, picked?.staged, wholeFile])
+  // The picked path and side survive a released WSL subscription. Live repo and entry IDs do not.
+  const diffScroll = useMemo<DiffScroll>(() => ({ position: null }), [profileId, selectionKey, folder, commentScope, tab, overviewOpen])
   const noteDrafts = useMemo(createNoteDrafts, [profileId, selectionKey, folder, picked?.repoId, picked?.path, picked?.staged])
   const amending = amend !== null && amend.repoId === stateKey
   const amendRepo = amend && (stateKeys?.drafts ?? view?.repos)?.find(item => item.id === amend.repoId)
@@ -1183,13 +1185,13 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const diffReady = !!diff && diff.key === diffKey && !waitingForStatus && !diffError && !currentStatusError
   const notesKey = repo && selection ? JSON.stringify([profileId, repo.id, selection.path, selection.staged]) : null
   const [aiNotes, setAiNotes] = useState<{
-    key: string; items: GitDiffNote[]; diffKey: string; display: string; withheldReason: GitNotesWithheldReason | null
+    key: string; items: GitDiffNote[] | null; diffKey: string; display: string; withheldReason: GitNotesWithheldReason | null
   } | null>(null)
   const [notesReload, setNotesReload] = useState<{ event?: GitDiffNotesChangedEvent }>({})
   const [askedDiffs] = useState(() => new WeakMap<GitDiff, string>())
   const display = useMemo(() => diff ? diffFingerprintText(diff.value) : '', [diff])
-  const sameDisplay = aiNotes?.key === notesKey && aiNotes.diffKey === diff?.key && aiNotes.display === display
-  const currentAiNotes = sameDisplay ? aiNotes.items : []
+  const notesSettled = aiNotes?.key === notesKey && aiNotes.diffKey === diff?.key && aiNotes.display === display
+  const currentAiNotes = notesSettled ? aiNotes.items ?? [] : []
   // Report the currently visible diff selection to main so the CLI's `git-notes current` knows which file is open.
   useEffect(() => {
     if (!toolTabId || !window.copilotDesktop.gitDiffContext) return
@@ -1233,28 +1235,29 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
       const hash = threadDiffHash ?? await displayedDiffHash(diff.value)
       if (stale) return
       const result = await window.copilotDesktop.gitNotesGet(profileId, repo.id, selection.path, selection.staged, wholeFile, threadDiffHash, hash)
-      if (!stale) setAiNotes(current => result.threadOnly && current?.key === key && current.diffKey === diffKey && current.display === display
+      if (!stale) setAiNotes(current => result.threadOnly && current?.key === key && current.diffKey === diffKey && current.display === display && current.items
         ? { ...current, items: mergeNoteThreads(current.items, result.notes) }
         : { key, items: result.notes, diffKey, display, withheldReason: result.withheldReason })
     }
     void load()
       .catch(() => {
         if (!stale) {
-          setAiNotes(current => current?.key === key ? null : current)
+          // A failed read settles the initial layout but cannot enable actions that require verified notes.
+          setAiNotes({ key, items: null, diffKey, display, withheldReason: null })
           setNoteJump(null)
         }
       })
     return () => { stale = true }
   }, [profileId, repo?.id, repo?.folder, selection?.path, selection?.staged, notesKey, wholeFile, diffReady, diffKey, display, notesReload, askedDiffs])
   const [noteJump, setNoteJump] = useState<{ key: string; note: GitDiffNote } | null>(null)
-  const notesReady = diffReady && sameDisplay
+  const notesReady = diffReady && notesSettled && aiNotes.items !== null
   useLayoutEffect(() => {
     if (!noteJump) return
     if (!wholeFile || noteJump.key !== notesKey || !active || showOverview || tab !== 'changes' || diffError || !repo) {
       setNoteJump(null)
       return
     }
-    if (!notesReady || !aiNotes) return
+    if (!notesReady || !aiNotes?.items) return
     const { note } = noteJump
     const current = aiNotes.items.find(n => n.id === note.id)
     const card = Array.from(changesRef.current?.querySelectorAll<HTMLElement>('.git-diff-lines .git-diff-note') ?? [])
@@ -2247,6 +2250,9 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                       {!diffError && selectedEntry === null && currentStatus?.truncated && <p className="git-message" role="status">This file is outside the displayed changes.</p>}
                       {diff && diff.scope === diffScope && (
                         <GitDiffView key={diff.scope} diff={diff.value} cursor={activeCursor}
+                          {...(wsl && !noteJump ? { scroll: {
+                            memory: diffScroll, display, active, pendingNotes: !notesSettled && !!window.copilotDesktop.gitNotesGet,
+                          } } : {})}
                           {...(wholeFile ? { navigation: { toolbar: changeToolbar, ready: diffReady } } : {})}
                           {...(detached || !diffReady ? {} : { onCursor: (anchor: DiffCursor) => setCursor({ scope: cursorScope, diffText: diff.value.text, anchor, id: ++cursorSequence.current, declined: false }) })}
                           comments={{ refreshing: !diffReady, draft: commentDraft, scope: commentScope, askUnavailable,
