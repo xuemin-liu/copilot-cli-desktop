@@ -212,6 +212,7 @@ const TARGET_ID_RE = /^target-[0-9a-f]{32}$/
 const MAX_TARGETS = 20
 /** The helpers give up after 30 seconds. What was not looked at by then is reported as such. */
 const REVIEW_READ_MS = 18_000
+const PANEL_READ_MS = 120_000
 const MAX_REQUESTS = 32
 const REQUEST_TTL = 30 * 60_000
 const REFRESH_EXPIRED = 'The refresh request expired or the diff changed. Ask the person to refresh again.'
@@ -1661,7 +1662,8 @@ export class GitDiffNotesService {
 
   /** What the panel shows about all changes of a repository. */
   async overview(profileId: string, senderId: number, repoId: string): Promise<GitNotesOverview> {
-    return (await this.measure(profileId, senderId, repoId)).overview
+    // The panel shows progress and has no request that times out, so it can read a large change to the end.
+    return (await this.measure(profileId, senderId, repoId, PANEL_READ_MS)).overview
   }
 
   async clearSummary(profileId: string, senderId: number, repoId: string): Promise<void> {
@@ -1680,8 +1682,8 @@ export class GitDiffNotesService {
    * Read every changed file and count which changes a current explanation covers. This takes a while, so it works on a copy
    * outside the queue: replies and other notes go on meanwhile, and nothing is saved here.
    */
-  private async measure(profileId: string, senderId: number, repoId: string): Promise<{ overview: GitNotesOverview; changes: string; partial: boolean }> {
-    const until = Date.now() + REVIEW_READ_MS
+  private async measure(profileId: string, senderId: number, repoId: string, budget = REVIEW_READ_MS): Promise<{ overview: GitNotesOverview; changes: string; partial: boolean }> {
+    const until = Date.now() + budget
     const status = await this.deps.readRepoStatus(profileId, senderId, repoId)
     if (status.summary.state !== 'ready') throw new Error('Git could not read this repository, or its settings need a review in the Git panel first.')
     const repoFolder = status.summary.folder

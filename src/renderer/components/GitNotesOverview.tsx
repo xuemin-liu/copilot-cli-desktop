@@ -13,7 +13,7 @@ export function gitNotesFileReasonText(reason: GitNotesFileReason): string {
     case 'too-large': return 'The file is too large to show.'
     case 'empty': return 'No changed lines, such as a new empty file, a rename or another file mode.'
     case 'too-many-lines': return 'Only the first part of this change can be shown and explained.'
-    case 'not-checked': return 'Not looked at in time. Check again.'
+    case 'not-checked': return 'Not looked at, because reading the files took too long.'
     default: return gitNotesWithheldMessage(reason)
   }
 }
@@ -120,6 +120,7 @@ export function GitNotesOverview({ profileId, repoId, folder, changeCount, refre
           {busy ? 'Asking…' : 'Explain all changes'}
         </button>
         {!automatic && active && <button type="button" onClick={() => setAsked(true)}>Check {changeCount} files</button>}
+        {overview?.files.some(file => file.reason === 'not-checked') && !reading && <button type="button" onClick={() => setReload({})}>Check again</button>}
         {reading && !overview && <span role="status">Reading the changes…</span>}
       </div>
       {error && <p className="git-message git-message-error" role="alert">What the notes explain could not be checked: {error}{' '}
