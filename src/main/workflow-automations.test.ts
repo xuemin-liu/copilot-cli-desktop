@@ -12,6 +12,7 @@ import {WorkflowAutomations,AutomationLaunchRefused,deliveryScopeKey,type Automa
 import {AssignmentMemory,assignmentStillCurrent,readAutomationEvents} from './workflow-automation-source.js'
 import {GithubReadFailed} from './workflow-github.js'
 import {AutomationSessionCloses} from './automation-session-close.js'
+import {WorkflowDeliveries} from './workflow-deliveries.js'
 import {createTab, EMPTY_TABS_STATE} from './session-tab-machine.js'
 import type {CompletedDelivery,LiveDelivery} from './issue-delivery-workers.js'
 const head='a'.repeat(40)
@@ -2882,6 +2883,63 @@ test('a fatal parallel discovery aborts and refunds only a proven pre-creation r
   assert.equal(h.store.rules().find(r=>r.projectId==='project')?.launches,0)
   await h.store.tick();await h.store.tick()
   assert.equal(h.launches(),1)
+}))
+
+for(const [problem,sql] of [
+  ['decode',"UPDATE previews SET value='private broken record'"],
+  ['identity',"UPDATE previews SET source='github/owner/repo/issue/9'"],
+  ['read','DROP TABLE previews'],
+] as const)test('manual revalidation stops on a preview '+problem+' failure during the source read',async()=>fixture(async h=>{
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'])
+  h.assign()
+  await h.store.tick()
+  const id=h.store.previews()[0]!.id
+  h.block(async()=>editRecovery(h,sql))
+  await assert.rejects(h.store.startPreview(id),/Automation storage|Invalid preview identity/)
+  assert.equal(h.store.polling().stopped,'Automation storage')
+  assert.equal(h.launches(),0)
+}))
+
+test('inspection stops polling on an unreadable issue attempt table',async()=>fixture(async h=>{
+  const id=await uncertainIssue(h)
+  editRecovery(h,'DROP TABLE issue_attempts')
+  await assert.rejects(h.store.inspectIssue(id),/Automation storage/)
+  assert.equal(h.store.polling().stopped,'Automation storage')
+  assert.equal(h.launches(),0)
+}))
+
+test('a failed switch from Off does not promise a retry for a disabled rule',async()=>fixture(async h=>{
+  await assignedRule(h)
+  const id=h.store.rules()[0]!.id
+  await h.store.setMode(id,'off')
+  h.block(async()=>{throw new Error('offline')})
+  await assert.rejects(h.store.setMode(id,'automatic'),/offline/)
+  assert.equal(h.store.rules()[0]!.mode,'off')
+  const reads=h.reads()
+  h.advance(1800000);await h.store.tick()
+  assert.equal(h.reads(),reads)
+  assert.deepEqual(h.store.polling().retries,[])
+}))
+
+test('a locked handoff journal leaves one launch uncertain without disabling other assignments',async()=>fixture(async h=>{
+  const assign=issueQueue(h)
+  await assignedRule(h)
+  const path=join(h.dir,'handoff.sqlite'),journal=new WorkflowDeliveries(path),lock=new DatabaseSync(path)
+  const launch=h.host.launch
+  try{
+    lock.exec('BEGIN IMMEDIATE')
+    h.host.launch=async(rule,event)=>{
+      journal.enqueue({sessionId:'session',source:event.key,revision:event.version,scope:rule.revision,text:'inspect'})
+      return {sessionId:'session',taskId:'unexpected'}
+    }
+    assign(1);await h.store.tick()
+    assert.equal(h.store.previews()[0]!.state,'uncertain')
+    assert.equal(h.store.failed,false)
+  }finally{lock.close();journal.close()}
+  h.host.launch=launch
+  assign(2);h.advance();await h.store.tick()
+  assert.equal(h.launches(),1)
+  assert.deepEqual(h.store.previews().map(p=>p.state),['started','uncertain'])
 }))
 
 test('an unexpected background dispatch error disables the scheduler and notifies once',async t=>fixture(async h=>{

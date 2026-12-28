@@ -330,9 +330,11 @@ export class WorkflowAutomations {
     })
   }
   previews():AutomationPreview[]{return this.storage(()=>this.readPreviews())}
-  private readPreviews():AutomationPreview[]{
-    const rows=this.db.prepare(`SELECT p.*,w.outcome,o.preview AS owner FROM previews p
-      LEFT JOIN issue_workers w ON w.id=p.id LEFT JOIN owners o ON o.source=p.source ORDER BY p.rowid DESC`).all()
+  private readPreviews(id?:string):AutomationPreview[]{
+    const query=`SELECT p.*,w.outcome,o.preview AS owner FROM previews p
+      LEFT JOIN issue_workers w ON w.id=p.id LEFT JOIN owners o ON o.source=p.source`
+    const rows=id===undefined?this.db.prepare(query+' ORDER BY p.rowid DESC').all()
+      :this.db.prepare(query+' WHERE p.id=?').all(id)
     return rows.map(row=>{
       const preview=this.previewValue(row.value as string)
       if(preview.id!==row.id||preview.ruleId!==row.rule||preview.revision!==row.revision||preview.key!==row.source||preview.version!==row.version)
@@ -509,7 +511,7 @@ export class WorkflowAutomations {
   private async inspect(id:string,own?:PendingStart){
     const {preview,rule}=this.uncertainIssue(id)
     const uninterrupted=this.pauseGuard(rule)
-    const {attempts,invalid}=this.attempts.read(id)
+    const {attempts,invalid}=this.storage(()=>this.attempts.read(id))
     const first=attempts[0],last=attempts.at(-1)
     const target=issueTarget(preview,first?.projectId??rule.projectId,first?first.owner??undefined:rule.owner,attempts)
     const limits=this.projectLimits(rule.projectId)
@@ -520,8 +522,8 @@ export class WorkflowAutomations {
     if(!first&&preview.revision!==rule.revision)report.blockers.push('The rule changed and the original project cannot be verified.')
     if(attempts.some(a=>a.name&&!issueNameMatches(target.number,a.name)))
       report.blockers.push('A recorded worktree name does not match this issue.')
-    const workers=this.db.prepare('SELECT path,project FROM issue_workers WHERE id=? OR (repository=? AND issue=?)')
-      .all(id,target.repository,target.number)
+    const workers=this.storage(()=>this.db.prepare('SELECT path,project FROM issue_workers WHERE id=? OR (repository=? AND issue=?)')
+      .all(id,target.repository,target.number))
     if(workers.length)report.blockers.push('A delivery worker was registered for this issue.')
     let event:AutomationEvent|undefined
     try{
@@ -642,7 +644,7 @@ export class WorkflowAutomations {
       if(this.failed||this.stopped)return
       // Only enumeration and the optional host cleanup pass are safe to repeat. Pause reads
       // latch a storage failure at the read itself, even inside a worker's local catch.
-      if(sqliteError(error)||(scope==='Delivery checks'&&!(error instanceof DeliveryCheckUnavailable)))throw error
+      if(scope==='Delivery checks'&&!(error instanceof DeliveryCheckUnavailable))throw error
       this.maintenanceFailures.set(scope,retryAfter(this.now(),prior))
       this.changed()
       return
@@ -681,7 +683,7 @@ export class WorkflowAutomations {
             return
           }
           const changed=sessionAction(current)&&this.scope(current)!==current.scopeKey
-          this.collect(current,events,changed?'Project settings changed. Edit and save the rule.':health)
+          this.storage(()=>this.collect(current,events,changed?'Project settings changed. Edit and save the rule.':health))
         }
       }finally{this.pollingRules.delete(rule.id)}
       if(this.stopped||this.failed||rule.mode!=='automatic'||rule.held||this.dispatchingRules.has(rule.id)||this.backingOff(rule.id))return
@@ -726,9 +728,9 @@ export class WorkflowAutomations {
     return (this.sourceFailures.get(id)?.retryAt??0)>this.now()
   }
   private pendingPreview(rule:AutomationRule,id:string,manual=false):AutomationPreview|undefined {
-    const row=this.db.prepare('SELECT value FROM previews WHERE id=?').get(id)
-    if(!row)return
-    const preview=this.previewValue(row.value as string)
+    // Revalidate indexed identity and ownership even if the record changed during a source read.
+    const preview=this.storage(()=>this.readPreviews(id)[0])
+    if(!preview)return
     if(preview.ruleId===rule.id&&preview.revision===rule.revision&&preview.state==='preview'
       &&(manual||(!preview.reviewRequired&&!preview.needsPerson)))return preview
   }
@@ -750,7 +752,7 @@ export class WorkflowAutomations {
   }
   private fail(scope:FailureScope,error?:unknown):void {
     if(this.opening||this.stopped||this.failed)return
-    const stopped=error instanceof LaunchOwnershipError?'Launch ownership':sqliteError(error)?'Automation storage':scope
+    const stopped=error instanceof LaunchOwnershipError?'Launch ownership':scope
     this.failure={stopped,reason:stopReason(stopped,error)}
     this.cancelScheduledWork()
     // A failure may be inside a transaction or the state broadcast itself.
@@ -760,6 +762,8 @@ export class WorkflowAutomations {
   private storage<T>(operation:()=>T):T {
     try{return operation()}catch(error){
       this.storeUnavailable(error)
+      // SQLite and JSON diagnostics can quote paths or record contents in an IPC rejection.
+      if(!this.opening&&(sqliteError(error)||error instanceof SyntaxError))throw new Error('Automation storage is unavailable.')
       throw error
     }
   }
@@ -1100,7 +1104,8 @@ export class WorkflowAutomations {
       if(!this.stopped&&this.owns(preview))this.savePreview({...preview,...receipt,state:'started'})
     }catch(error){
       if(this.stopped)return
-      if(sqliteError(error))this.storeUnavailable(error)
+      // The host also writes a separate handoff journal. Only the guarded automation
+      // store operations above can diagnose a failure of our own database.
       const refused=error instanceof AutomationLaunchRefused&&(!attempt||attempt.stage==='preflight')
       if(!previous&&refused){
         // This typed host assertion is emitted only before session/worktree creation. Refund exactly our reservation.
@@ -1176,7 +1181,8 @@ export class WorkflowAutomations {
   private sourceFailed(rule:AutomationRule,prior:SourceFailure|undefined,error:unknown):void {
     if(this.stopped||this.failed)return
     const current=this.rules().find(r=>r.id===rule.id)
-    if(current?.revision!==rule.revision)return
+    // An unsuccessful attempt to enable an Off rule leaves nothing for the scheduler to retry.
+    if(current?.revision!==rule.revision||current.mode==='off')return
     const health=error instanceof WorkflowSourceError||error instanceof AssignedIssueLimitError?error.message:'source unavailable'
     const failure=this.sourceFailures.get(rule.id)
     if(failure===prior){
