@@ -6,7 +6,8 @@ import type { DesktopSessionTab } from './types.js'
 import type { MeetingView } from './meeting.js'
 import { NeedsYou } from '../renderer/components/NeedsYou.js'
 import { keepGoingAvailable, scheduleRecipient } from '../renderer/keep-going-format.js'
-import { ScheduleForm } from '../renderer/components/KeepGoingBar.js'
+import { KeepGoingBar, ScheduleForm } from '../renderer/components/KeepGoingBar.js'
+import { DEFAULT_SCHEDULE_LIMITS } from './schedule-limits.js'
 import { actOnHandoff, DeliveryQueue } from '../renderer/components/WorkflowDeliveries.js'
 import type {WorkflowTask} from './workflow-types.js'
 
@@ -33,7 +34,7 @@ test('WSL toolbar and Needs you separate Linux prompts from a local conversation
   }])
   assert.deepEqual(items.map(item => item.tabId), ['linux'])
   const form = renderToStaticMarkup(<ScheduleForm tabId={wsl.id} now={0} onDone={() => {}} onError={() => {}}
-    edit={{ id: 's', kind: 'every', nextAt: 600000, everyMs: 600000, sent: 2, revision: 'r', text: 'Check CI', end: { kind: 'count', count: 4 } }} />)
+    edit={{ id: 's', kind: 'every', nextAt: 600000, everyMs: 600000, lateGraceMinutes: 2, sent: 2, revision: 'r', text: 'Check CI', end: { kind: 'count', count: 4 } }} />)
   assert.match(form, /Check CI/)
   assert.match(form, /2 sent/)
   assert.match(form, /Save changes/)
@@ -55,7 +56,7 @@ test('a held repeat can be deleted even without a verified WSL recipient', () =>
 test('WSL schedules explain uncertain character widths before saving the prompt', () => {
   const form = (recipient: string, text: string) => renderToStaticMarkup(<ScheduleForm tabId="tab" recipient={recipient}
     now={0} onDone={() => {}} onError={() => {}}
-    edit={{ id: 's', kind: 'every', everyMs: 600000, nextAt: 600000, sent: 0, revision: 'r', text, end: { kind: 'count', count: 1 } }} />)
+    edit={{ id: 's', kind: 'every', everyMs: 600000, lateGraceMinutes: 2, nextAt: 600000, sent: 0, revision: 'r', text, end: { kind: 'count', count: 1 } }} />)
   const linux = 'wsl:' + 'a'.repeat(64)
   for (const text of ['परीक्षण', 'পরীক্ষার', 'ทั้งหมด', '🇺🇸', '👍🏽', '1️⃣', 'cafe\u0301',
     'ทำงานตามคำแนะนำ', 'ກຳ', 'ﾃｽﾄﾚﾎﾟｰﾄ', '한국어'.normalize('NFD')]) {
@@ -85,9 +86,23 @@ test('Discard handoff shows the safe continuation result and clears it on succes
   assert.equal(await actOnHandoff('one', 'discard'), 'The handoff changed or could not be updated.')
 })
 
+test('schedule quotas block creation without disabling editing or sending held prompts', () => {
+  const active = { id: 'one', sessionId: 'session', title: 'Task', preview: 'Review', kind: 'once', everyMinutes: null,
+    end: { kind: 'none' }, nextAt: 500000, sent: 0, state: 'active', endReason: null, pending: null } as const
+  const markup = renderToStaticMarkup(<KeepGoingBar tab={{ ...tab, lastSessionId: 'session' }} loop={undefined}
+    availability={{ start: null, allowMore: null, schedule: null }}
+    scheduleLimits={{ ...DEFAULT_SCHEDULE_LIMITS, maxActive: 1, maxPerSession: 1 }}
+    schedules={[active, { ...active, id: 'two', pending: { id: 'held', state: 'minted', dueAt: 0, hold: 'target' } }]} />)
+  assert.match(markup, /<button[^>]*disabled[^>]*>Schedule a prompt/)
+  assert.match(markup, /role="status">There are 2 active schedules across Desktop/)
+  for (const action of ['Edit', 'Send now', 'Discard', 'Delete']) {
+    assert.match(markup, new RegExp(`<button(?![^>]*disabled)[^>]*>${action}</button>`))
+  }
+})
+
 test('scheduled prompt controls describe missed times and the result of discarding a handoff', () => {
   const form = renderToStaticMarkup(<ScheduleForm tabId={tab.id} now={0} onDone={() => {}} onError={() => {}} />)
-  assert.match(form, /A one-time prompt more than two minutes late waits in Needs you\. Repeating prompts skip missed times\./)
+  assert.match(form, /A one-time prompt more than 2 minutes late waits in Needs you\. Repeating prompts skip missed times\./)
   const handoffs = renderToStaticMarkup(<DeliveryQueue error={null} deliveries={[{
     id: 'one', sessionId: 'session', source: 'schedule', revision: 'one', scope: 'schedule:one', text: '', state: 'uncertain',
   }]} />)

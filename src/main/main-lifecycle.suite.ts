@@ -262,6 +262,7 @@ interface Harness {
   readHeldInputForTest(tabId:string):string[]|undefined
   /** One pass of the keep-going and schedule timer, which the app runs every second. */
   desktopSendTick():void
+  reopenSchedules(): void
   expireReceiptWait(tabId: string): void
   insertDesktopText(tabId: string, text: string): void
   refuseNextDesktopJournalBegin(beforeRefusal: () => void): void
@@ -826,6 +827,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { DEFAULT_PR_MARKER } from './pr-loop-rules.js';
         import { knownUnboundReviewerReservations, reviewLaunches, currentRunReviewLaunchIds, reviewerTasks, unverifiedProvenanceLaunchIds } from './main-reviewer-tasks.js';
         import { revealOnStartup } from './main-settings-windows.js';
+        import { reconcileDesktopSends } from './main-send-timer.js';
         import { refreshMenus } from './main-window-tray.js';
         import { emptyCliQuotasState } from './cli-quota-types.js';
         import { releaseLinuxTyping, sendLinuxFollowup, sweeping } from './main-workflow-stores.js';
@@ -1771,6 +1773,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           seedHeldInputForTest: (tabId, items) => { heldInput.set(tabId, [...items]); },
           readHeldInputForTest: (tabId) => heldInput.get(tabId),
           desktopSendTick: () => desktopSendTick(),
+          reopenSchedules() {
+            scheduleStore?.close();
+            scheduleStore = null;
+            reconcileDesktopSends();
+          },
           insertDesktopText(tabId, text) {
             writePromptPaste(tabId, managedTabs.get(tabId).session, taskPasteSequence(text));
           },
@@ -2742,6 +2749,30 @@ test('reviewer capacity settings validate queued changes, preserve inactive rows
   assert.match(await helpers.startMeeting(id, tab), /0\/1 meeting places.*2 more requested/)
   assert.equal(helpers.slotsInUse(), 0)
   await h.request('desktop:meeting-action', id, 'stop')
+}))
+
+test('meeting seat timeouts validate partial updates and persist only the saved limits', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  const update = (values: object) => h.requestSettings('desktop-settings:update-preferences', values)
+  for (const value of [0, 61, 1.5, '5', null]) {
+    await assert.rejects(update({ meetingSeatJoinMinutes: value }), /Invalid desktop preferences/)
+    await assert.rejects(update({ meetingSeatJoinMinutes: 8, meetingSeatDeliveryMinutes: value }), /Invalid desktop preferences/)
+  }
+  await assert.rejects(update({ meetingSeatJoinOverrideMs: 1000 }), /Invalid desktop preferences/)
+  await assert.rejects(update({ meetingSeatDeliveryOverrideMs: 1000 }), /Invalid desktop preferences/)
+  const first = await update({ meetingSeatDeliveryMinutes: 60 }) as typeof DEFAULT_DESKTOP_CONFIG
+  assert.equal(first.meetingSeatJoinMinutes, 4)
+  await update({ meetingSeatJoinMinutes: 1 })
+  await h.flushConfig()
+  const config = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8'))
+  assert.equal(config.meetingSeatJoinMinutes, 1)
+  assert.equal(config.meetingSeatDeliveryMinutes, 60)
+  assert.equal(config.meetingRoundTimeoutMinutes, 10)
+  assert.equal(config.prReviewerTimeoutMinutes, 45)
+  assert.equal('meetingSeatJoinOverrideMs' in config, false)
+  assert.equal('meetingSeatDeliveryOverrideMs' in config, false)
 }))
 
 test('PR reviewer timeout validates and persists while the override is read-only', async () => fixture(async (h, directory) => {
@@ -6378,6 +6409,42 @@ test('overall quit deadline releases repeated exit requests despite a stuck conf
     await new Promise<void>((resolve) => setImmediate(resolve))
     assert.equal(harness.beginQuit(), false)
   } finally { finish(); t.mock.timers.reset() }
+}))
+
+test('automation failure still publishes a stopped snapshot and prevents IPC resume',async()=>fixture(async(h,directory)=>{
+  const {profile}=configure(h,directory)
+  const rules=await h.reviewRules()
+  const {DatabaseSync}=await import('node:sqlite')
+  const db=new DatabaseSync(join(directory,'workflow-automations.sqlite'))
+  try{
+    db.prepare('INSERT INTO switches VALUES(?,?)').run('project/'+profile.id,'private-value')
+    const snapshot=await h.request('desktop:get-state')
+    assert.equal(snapshot.workflowAutomation?.polling?.stopped,'Automation storage')
+    assert.equal(snapshot.workflowAutomaticPaused,true)
+    assert.deepEqual(snapshot.workflowPausedProjects,[])
+    assert.doesNotMatch(JSON.stringify(snapshot.workflowAutomation),/private-value/)
+    assert.equal(rules.failed,true)
+    await assert.rejects(h.request('desktop:automation-pause',false),/Polling stopped/)
+    db.exec('DROP TABLE switches')
+    await assert.rejects(h.request('desktop:automation-pause',true),/Could not save the pause/)
+    assert.equal((await h.request('desktop:get-state')).workflowAutomation?.polling?.pauseSaved,false)
+  }finally{db.close()}
+}))
+
+test('automation open failure is latched even if storage becomes readable before an IPC request',async()=>fixture(async(h,directory)=>{
+  configure(h,directory)
+  const {DatabaseSync}=await import('node:sqlite')
+  const db=new DatabaseSync(join(directory,'workflow-automations.sqlite'))
+  try{
+    db.exec('PRAGMA user_version=99')
+    await assert.rejects(h.reviewRules(),/could not open or verify/)
+    db.exec('PRAGMA user_version=0')
+    await assert.rejects(h.request('desktop:automation-pause',false),/could not open or verify/)
+    const snapshot=await h.request('desktop:get-state')
+    assert.match(snapshot.workflowAutomationError!,/could not open or verify/)
+    assert.equal(snapshot.workflowAutomaticPaused,true)
+    assert.equal(db.prepare('PRAGMA user_version').get()?.user_version,0)
+  }finally{db.close()}
 }))
 
 function configure(harness: Harness, directory: string) {
@@ -19610,6 +19677,46 @@ test('sandboxed PR review tabs enforce full isolation, provenance checks, close 
   }
 }))
 
+test('meeting join timeout stays fixed during startup and Retry uses the new limit', async t => fixture(async (h, directory) => {
+  const repo = join(directory, 'review-project')
+  await mkdir(repo)
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: 'pipe' }).trim()
+  git('init', '-q', '-b', 'main')
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'initial')
+  const { profile, capabilities } = configure(h, repo)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id, trayEnabled: false,
+    meetingSeatJoinMinutes: 20, reviewerEntries: [{ cli: 'claude', id: 'a' }] }, capabilities)
+  h.mockOtherCliSideChat()
+  h.stubDeliveryHelpers()
+  h.mockMeetingArgs(['--mcp-config', 'fixture'])
+  h.createTestWindow()
+  const run = await h.setupHiddenMeetingReviewerForTest({ profileId: profile.id, projectPath: repo, commit: git('rev-parse', 'HEAD') })
+  const helpers = h.concurrentReviewerHelpersForTest()
+  helpers.reviewerContact(run.guestSeatId, 'left')
+  const retry = () => h.request('desktop:temp-reviewer-action', run.groupId, 'retry', run.seatId)
+  const seat = async () => (await h.request('desktop:get-state')).tempReviewerGroups!.find(g => g.id === run.groupId)!.seats[0]!
+  const previous = process.env.COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS
+  delete process.env.COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    await retry()
+    await h.requestSettings('desktop-settings:update-preferences', { meetingSeatJoinMinutes: 1 })
+    t.mock.timers.tick(20 * 60_000 - 1)
+    assert.equal((await seat()).verdict, 'starting')
+    t.mock.timers.tick(1)
+    assert.match((await seat()).error ?? '', /within 20 minutes/)
+    assert.equal(helpers.slotsInUse(), 1, 'the failed reviewer is still running for Peek')
+    await retry()
+    t.mock.timers.tick(60_000)
+    assert.match((await seat()).error ?? '', /within 1 minute\./)
+  } finally {
+    t.mock.timers.reset()
+    if (previous === undefined) delete process.env.COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS
+    else process.env.COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS = previous
+    await h.request('desktop:meeting-action', run.meetingId, 'stop')
+  }
+}))
+
 test('hidden reviewer slots follow process exit across lost contact, Peek, refused Retry and overlapping PRs', async t => fixture(async (h, directory) => {
   const repo = join(directory, 'review-project')
   await mkdir(repo)
@@ -22048,6 +22155,82 @@ test('a keep-going nudge the session never records becomes uncertain and stops t
   assert.equal(loop.stopReason,'lost');assert.equal(loop.needsAttention,true)
   assert.deepEqual(state.workflowDeliveries!.filter(d=>d.scope.startsWith('keep-going:')).map(d=>d.state),['uncertain'])
   await assert.rejects(async()=>h.request('desktop:delivery-action',state.workflowDeliveries!.find(d=>d.scope.startsWith('keep-going:'))!.id,'retry'),/Discard/)
+}))
+
+test('schedule limits save as a group and a failed write cannot affect a new prompt', async () => fixture(async (h, directory) => {
+  const { tab } = await desktopSendSession(h, directory)
+  const save = (scheduleLimits: unknown) => h.requestSettings('desktop-settings:update-preferences', { trayEnabled: false, scheduleLimits }) as Promise<DesktopConfig>
+  const limits = { ...DEFAULT_DESKTOP_CONFIG.scheduleLimits, maxActive: 5, maxPerSession: 3, lateGraceMinutes: 4 }
+  await assert.rejects(save({ maxActive: 5 }), /six schedule limits/)
+  await assert.rejects(save({ ...limits, lateGraceMinutes: 5 }), /shorter/)
+  await h.requestSettings('desktop-settings:update-preferences', { trayEnabled: false })
+  await h.flushConfig()
+  const state = () => h.request('desktop:get-state')
+  let fail!: () => void
+  const held = new Promise<void>(resolve => { fail = resolve })
+  const writing = new Promise<void>(started => h.holdDesktopConfigWrite(config => config.scheduleLimits.maxActive === 50,
+    async () => { await held; throw new Error('disk full') }, started))
+  // Saving a reviewer list adds an async catalog step after the config write. The next
+  // write can start before this first request returns to its caller.
+  const first = h.requestSettings('desktop-settings:update-preferences', {
+    scheduleLimits: limits, reviewerEntries: [{ id: 'reviewer', cli: 'claude' }],
+  }) as Promise<DesktopConfig>
+  const failed = assert.rejects(save(DEFAULT_DESKTOP_CONFIG.scheduleLimits), /disk full/)
+  try {
+    const [saved] = await Promise.all([first, writing])
+    assert.deepEqual(saved.scheduleLimits, limits)
+    assert.deepEqual((await readDesktopConfig(join(directory, 'desktop.json'))).scheduleLimits, limits)
+    assert.deepEqual((await state()).scheduleLimits, limits)
+    assert.deepEqual((await h.requestSettings('desktop-settings:get') as DesktopConfig).scheduleLimits, limits)
+    await h.request('desktop:schedule-create', tab, { text: 'Later', kind: 'once', at: Date.now() + 60_000 })
+  } finally { fail(); await failed }
+  assert.deepEqual((await state()).scheduleLimits, limits)
+  const id = (await state()).schedules![0]!.id
+  const edit = await h.request('desktop:schedule-edit', tab, id) as import('./workflow-schedules.js').ScheduleEdit
+  assert.equal(edit.lateGraceMinutes, 4)
+  await h.requestSettings('desktop-settings:update-preferences', { notifications: false })
+  assert.deepEqual((await readDesktopConfig(join(directory, 'desktop.json'))).scheduleLimits, limits)
+}))
+
+test('schedule limits preserve paused prompts through restart, edits and Send now over quota', async () => fixture(async (h, directory) => {
+  const { tab, turn, ready, typed } = await desktopSendSession(h, directory)
+  await turn('w1', 'Start', 'Started.')
+  await ready()
+  const create = (input: object) => h.request('desktop:schedule-create', tab, input)
+  const state = () => h.request('desktop:get-state')
+  await h.request('desktop:automation-pause', true)
+  await h.requestSettings('desktop-settings:update-preferences', { trayEnabled: false, scheduleLimits: { ...DEFAULT_DESKTOP_CONFIG.scheduleLimits, lateGraceMinutes: 1 } })
+  await create({ text: 'While paused', kind: 'once', at: Date.now() })
+  const future = { text: 'Recurring', kind: 'every', at: Date.now() + 600_000, everyMinutes: 5 }
+  await assert.rejects(async () => create({ ...future, everyMinutes: '5' }), /repeat interval/)
+  await create(future)
+  h.desktopSendTick()
+  const [once, repeat] = (await state()).schedules!
+  assert.equal(once!.pending?.hold, null)
+  assert.deepEqual(typed('scheduled'), [])
+  const limits = { ...DEFAULT_DESKTOP_CONFIG.scheduleLimits, maxActive: 1, maxPerSession: 1, minEveryMinutes: 10, lateGraceMinutes: 8 }
+  await h.requestSettings('desktop-settings:update-preferences', { scheduleLimits: limits })
+  await assert.rejects(async () => create({ ...future, everyMinutes: 10 }), /across Desktop/)
+  const edit = await h.request('desktop:schedule-edit', tab, repeat!.id) as import('./workflow-schedules.js').ScheduleEdit
+  await create({ ...future, editId: edit.id, revision: edit.revision, text: 'Updated' })
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(join(directory, 'workflow-schedules.sqlite'))
+  try {
+    db.prepare('UPDATE occurrences SET due_at=? WHERE id=?').run(Date.now() - 90_000, once!.pending!.id)
+  } finally { db.close() }
+  h.reopenSchedules()
+  assert.equal((await state()).schedules![0]!.pending?.hold, 'missed', 'restart uses the original one-minute grace')
+  await h.request('desktop:automation-pause', false)
+  h.desktopSendTick()
+  assert.deepEqual(typed('scheduled'), [])
+  await h.request('desktop:schedule-occurrence', once!.pending!.id, 'send-now')
+  h.desktopSendTick()
+  h.desktopSendTick()
+  await waitFor(() => typed('scheduled'), texts => texts.length === 1, 'one manual send over quota')
+  await pause(400)
+  h.desktopSendTick()
+  assert.equal(typed('scheduled').length, 1)
+  assert.equal((await state()).schedules![1]!.nextAt, future.at)
 }))
 
 test('a scheduled prompt is sent once at its time into the idle session and ends as sent',async()=>fixture(async(h,directory)=>{

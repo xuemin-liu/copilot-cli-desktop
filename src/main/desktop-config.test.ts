@@ -4,6 +4,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
+import { DEFAULT_SCHEDULE_LIMITS, SCHEDULE_LIMIT_FIELDS, scheduleLimitsError } from './schedule-limits.js'
 import {
   DEFAULT_DESKTOP_CONFIG,
   MAX_PROFILES,
@@ -647,6 +648,31 @@ test('PR verification defaults to Verified and workspace overrides survive indep
   })
 })
 
+test('schedule limits migrate and validate as one group', () => {
+  const defaults = { maxActive: 50, maxPerSession: 10, minEveryMinutes: 5, maxEveryMinutes: 10_080, horizonDays: 30, lateGraceMinutes: 2 }
+  assert.deepEqual(DEFAULT_SCHEDULE_LIMITS, defaults)
+  assert.deepEqual(normalizeDesktopConfig({}).scheduleLimits, defaults)
+  for (const limits of [
+    { maxActive: 1, maxPerSession: 1, minEveryMinutes: 2, maxEveryMinutes: 1_440, horizonDays: 1, lateGraceMinutes: 1 },
+    { maxActive: 200, maxPerSession: 50, minEveryMinutes: 43_200, maxEveryMinutes: 43_200, horizonDays: 90, lateGraceMinutes: 60 },
+  ]) {
+    assert.equal(scheduleLimitsError(limits), null)
+    assert.deepEqual(normalizeDesktopConfig({ scheduleLimits: limits }).scheduleLimits, limits)
+  }
+  const invalid: unknown[] = [null, [], {}, { maxActive: 12 }, { ...defaults, other: 1 },
+    { ...defaults, maxActive: 9 }, { ...defaults, minEveryMinutes: 6, maxEveryMinutes: 5 },
+    { ...defaults, horizonDays: 6 }, { ...defaults, lateGraceMinutes: 5 }, { ...defaults, lateGraceMinutes: 6 }]
+  for (const { key, min, max } of SCHEDULE_LIMIT_FIELDS) {
+    for (const value of [min - 1, max + 1, min + 0.5, NaN, Infinity, String(min), null, true]) {
+      invalid.push({ ...defaults, maxActive: 40, [key]: value })
+    }
+  }
+  for (const scheduleLimits of invalid) {
+    assert.ok(scheduleLimitsError(scheduleLimits))
+    assert.deepEqual(normalizeDesktopConfig({ scheduleLimits }).scheduleLimits, defaults)
+  }
+})
+
 test('a failed preference save restores the values it changed but not a newer change', () => {
   const preferences = (config: DesktopConfig) => ({
     closeBehavior: config.closeBehavior,
@@ -661,6 +687,7 @@ test('a failed preference save restores the values it changed but not a newer ch
     browserProfile: config.browserProfile,
     browserOverrides: config.browserOverrides,
     gitReadTimeoutSeconds: config.gitReadTimeoutSeconds,
+    scheduleLimits: { ...config.scheduleLimits },
     gitFetchTimeoutSeconds: config.gitFetchTimeoutSeconds,
     automationRuleLimit: config.automationRuleLimit,
     automationDiscoverySeconds: config.automationDiscoverySeconds,
@@ -669,6 +696,8 @@ test('a failed preference save restores the values it changed but not a newer ch
     worktreeCleanup: config.worktreeCleanup,
     meetingMaxRounds: config.meetingMaxRounds,
     meetingRoundTimeoutMinutes: config.meetingRoundTimeoutMinutes,
+    meetingSeatJoinMinutes: config.meetingSeatJoinMinutes,
+    meetingSeatDeliveryMinutes: config.meetingSeatDeliveryMinutes,
     meetingDiscussion: config.meetingDiscussion,
     multipleDocuments: config.multipleDocuments,
     maxSessionTabs: config.maxSessionTabs,
@@ -689,7 +718,12 @@ test('a failed preference save restores the values it changed but not a newer ch
     showCliUsage: config.showCliUsage,
   })
   const before = preferences({ ...DEFAULT_DESKTOP_CONFIG, closeBehavior: 'tray', trayEnabled: true, notifications: true, showCliUsage: true })
+  const changed = { ...before, scheduleLimits: { ...before.scheduleLimits, maxActive: 4, maxPerSession: 2 } }
+  assert.deepEqual(preferenceRollback(before, changed, structuredClone(changed)), { scheduleLimits: DEFAULT_SCHEDULE_LIMITS })
+  assert.deepEqual(preferenceRollback(before, changed, { ...changed, scheduleLimits: { ...changed.scheduleLimits, maxActive: 8 } }), {})
   assert.deepEqual(preferenceRollback(before, { ...before, hiddenReviewerSlots: 20 }, { ...before, hiddenReviewerSlots: 20 }), { hiddenReviewerSlots: 12 })
+  const waits = { ...before, meetingSeatJoinMinutes: 6, meetingSeatDeliveryMinutes: 2 }
+  assert.deepEqual(preferenceRollback(before, waits, { ...waits, meetingSeatJoinMinutes: 9 }), { meetingSeatDeliveryMinutes: 3 })
   // Turning the tray off also moved close behavior back to asking.
   const applied = { ...before, trayEnabled: false, closeBehavior: 'ask' as const }
   assert.deepEqual(preferenceRollback(before, applied, applied), { trayEnabled: true, closeBehavior: 'tray' })
@@ -706,6 +740,17 @@ test('a failed preference save restores the values it changed but not a newer ch
   const appliedReviewers = { ...before, reviewerEntries: [{ id: 'new', cli: 'codex' as const }] }
   assert.deepEqual(preferenceRollback(before, appliedReviewers, structuredClone(appliedReviewers)), { reviewerEntries: before.reviewerEntries })
   assert.deepEqual(preferenceRollback(before, appliedReviewers, { ...appliedReviewers, reviewerEntries: [{ id: 'new', cli: 'codex', model: 'edited' }] }), {})
+})
+
+test('meeting seat timeouts default independently on old or invalid saved settings', () => {
+  for (const invalid of [undefined, null, '5', 0, 1.5, 61, NaN, Infinity]) {
+    const join = normalizeDesktopConfig({ meetingSeatJoinMinutes: invalid, meetingSeatDeliveryMinutes: 60 })
+    assert.equal(join.meetingSeatJoinMinutes, 4)
+    assert.equal(join.meetingSeatDeliveryMinutes, 60)
+    const delivery = normalizeDesktopConfig({ meetingSeatJoinMinutes: 1, meetingSeatDeliveryMinutes: invalid })
+    assert.equal(delivery.meetingSeatJoinMinutes, 1)
+    assert.equal(delivery.meetingSeatDeliveryMinutes, 3)
+  }
 })
 
 test('PR reviewer timeout defaults to 45 minutes independently of the meeting timeout', () => {

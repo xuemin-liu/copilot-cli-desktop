@@ -264,7 +264,7 @@ export function automationScope(projectId:string, delivery?:IssueDelivery, pullR
 }
 export function workflowsPaused(projectId?:string):boolean {
   if(automationError||automations?.failed)return true
-  if(automations)return automations.paused(projectId)
+  if(automations)try{return automations.paused(projectId)}catch{return true} // A failed pause read stops the controller.
   return app.isReady?.()===true&&existsSync(join(app.getPath('userData'),'workflow-automations.sqlite'))
 }
 export function interruptAutomaticProject(projectId?:string,ruleId?:string):void {

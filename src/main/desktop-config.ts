@@ -1,5 +1,6 @@
 import { automationSchedule, DEFAULT_AUTOMATION_SCHEDULE, type AutomationSchedule } from './automation-schedule.js'
 import { DEFAULT_REVIEWER_LIMITS, reviewerLimits, type ReviewerLimits } from './reviewer-capacity.js'
+import { DEFAULT_SCHEDULE_LIMITS, scheduleLimitsError, type ScheduleLimits } from './schedule-limits.js'
 import { isDeepStrictEqual } from 'node:util'
 import {
   LEGACY_WORKSPACE_DEFAULTS, assertWorkspaceChanges, changedWorkspaceFields, launchSettings, normalizeWorkspaceDefaults,
@@ -26,7 +27,10 @@ import { savedWslWorktree } from './wsl-worktree-workspace.js'
 import { checkoutTimeouts, DEFAULT_CHECKOUT_TIMEOUTS } from './checkout-timeouts.js'
 import { DEFAULT_WORKTREE_TIMEOUT_MINUTES, normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
 import { DEFAULT_WORKTREE_CLEANUP, isWorktreeCleanupMode, type WorktreeCleanupMode } from './session-worktree-cleanup.js'
-import { DEFAULT_MEETING_MAX_ROUNDS, DEFAULT_MEETING_ROUND_TIMEOUT_MINUTES, normalizeMeetingMaxRounds, normalizeMeetingRoundTimeoutMinutes } from './meeting-settings.js'
+import {
+  DEFAULT_MEETING_MAX_ROUNDS, DEFAULT_MEETING_ROUND_TIMEOUT_MINUTES, DEFAULT_MEETING_SEAT_TIMEOUTS,
+  isMeetingSeatMinutes, normalizeMeetingMaxRounds, normalizeMeetingRoundTimeoutMinutes,
+} from './meeting-settings.js'
 import { DEFAULT_MINOR_DEFERRAL_ROUNDS, isMinorDeferralRounds } from './review-deferral.js'
 import { DEFAULT_PR_REVIEW_ROUNDS, isPrReviewMaxRounds, DEFAULT_PR_REVIEWER_TIMEOUT_MINUTES, isPrReviewerTimeoutMinutes } from './pr-review-limit.js'
 import { DEFAULT_PR_VERIFICATION, isPrVerificationMode, type PrVerificationMode } from './pr-verification.js'
@@ -62,6 +66,7 @@ export interface DesktopConfig extends CliUpdatePreferences, ReviewerLimits, Aut
   browserProfile: BrowserProfileMode
   /** Whether a new session's browser uses the DevTools settings and Local Overrides every session shares, or its own. */
   browserOverrides: BrowserOverridesMode
+  scheduleLimits: ScheduleLimits
   gitReadTimeoutSeconds: number
   gitFetchTimeoutSeconds: number
   worktreeTimeoutMinutes: number
@@ -71,6 +76,8 @@ export interface DesktopConfig extends CliUpdatePreferences, ReviewerLimits, Aut
   meetingMaxRounds: number
   /** How long a meeting round waits for every reviewer's reply. */
   meetingRoundTimeoutMinutes: number
+  meetingSeatJoinMinutes: number
+  meetingSeatDeliveryMinutes: number
   /** After a meeting round's reviews are in, each reviewer reads the others' and answers them before the host sees all of it. */
   meetingDiscussion: boolean
   /** How many session tabs may be open at once; lowering it leaves tabs already open alone. */
@@ -106,7 +113,9 @@ function tieredProfileFields(value: unknown): { tieredReview?: TieredReviewSetti
 
 export type DesktopPreferences = CliUpdatePreferences & ReviewerLimits & AutomationSchedule & Pick<
   DesktopConfig,
+  'meetingSeatJoinMinutes' | 'meetingSeatDeliveryMinutes' |
   'prVerificationMode' |
+  'scheduleLimits' |
   'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
 >
 
@@ -134,6 +143,12 @@ export function preferenceRollback(
 ): Partial<DesktopPreferences> {
   const rollback: Partial<DesktopPreferences> = {}
   for (const key of Object.keys(before) as Array<keyof DesktopPreferences>) {
+    if (key === 'scheduleLimits') {
+      if (!isDeepStrictEqual(before[key], applied[key]) && isDeepStrictEqual(current[key], applied[key])) {
+        rollback.scheduleLimits = { ...before[key] }
+      }
+      continue
+    }
     if (key === 'reviewerEntries') {
       if (!sameReviewerEntries(before.reviewerEntries, applied.reviewerEntries) && sameReviewerEntries(current.reviewerEntries, applied.reviewerEntries)) {
         rollback.reviewerEntries = before.reviewerEntries.map((entry) => ({ ...entry }))
@@ -205,10 +220,12 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   browserOverrides: 'shared',
   ...DEFAULT_AUTOMATION_SCHEDULE,
   ...DEFAULT_CHECKOUT_TIMEOUTS,
+  scheduleLimits: { ...DEFAULT_SCHEDULE_LIMITS },
   worktreeTimeoutMinutes: DEFAULT_WORKTREE_TIMEOUT_MINUTES,
   worktreeCleanup: DEFAULT_WORKTREE_CLEANUP,
   meetingMaxRounds: DEFAULT_MEETING_MAX_ROUNDS,
   meetingRoundTimeoutMinutes: DEFAULT_MEETING_ROUND_TIMEOUT_MINUTES,
+  ...DEFAULT_MEETING_SEAT_TIMEOUTS,
   meetingDiscussion: false,
   multipleDocuments: false,
   maxSessionTabs: DEFAULT_MAX_SESSION_TABS,
@@ -630,10 +647,15 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     browserOverrides: isBrowserOverridesMode(value.browserOverrides) ? value.browserOverrides : 'shared',
     ...automationSchedule(value),
     ...checkoutTimeouts(value),
+    scheduleLimits: { ...(scheduleLimitsError(value.scheduleLimits) ? DEFAULT_SCHEDULE_LIMITS : value.scheduleLimits as ScheduleLimits) },
     worktreeTimeoutMinutes: normalizeWorktreeTimeoutMinutes(value.worktreeTimeoutMinutes),
     worktreeCleanup: isWorktreeCleanupMode(value.worktreeCleanup) ? value.worktreeCleanup : DEFAULT_WORKTREE_CLEANUP,
     meetingMaxRounds: normalizeMeetingMaxRounds(value.meetingMaxRounds),
     meetingRoundTimeoutMinutes: normalizeMeetingRoundTimeoutMinutes(value.meetingRoundTimeoutMinutes),
+    meetingSeatJoinMinutes: isMeetingSeatMinutes(value.meetingSeatJoinMinutes)
+      ? value.meetingSeatJoinMinutes : DEFAULT_MEETING_SEAT_TIMEOUTS.meetingSeatJoinMinutes,
+    meetingSeatDeliveryMinutes: isMeetingSeatMinutes(value.meetingSeatDeliveryMinutes)
+      ? value.meetingSeatDeliveryMinutes : DEFAULT_MEETING_SEAT_TIMEOUTS.meetingSeatDeliveryMinutes,
     meetingDiscussion: value.meetingDiscussion === true,
     multipleDocuments: value.multipleDocuments === true,
     maxSessionTabs: normalizeMaxSessionTabs(value.maxSessionTabs),

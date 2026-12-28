@@ -22,8 +22,8 @@ can delay your group without adding to the number of occupied reviewer seats.
 Project availability and settings reflect the most recent discovery or launch check. Opening the
 panel does not access a project folder. Every launch still checks the current folder and settings.
 
-**Last successful poll** records the last time Desktop checked the whole source and finished processing
-it for this version of the rule. Checking an individual issue, taking a new baseline and running out of
+**Last successful poll for this revision** records the last time Desktop checked the whole source and
+finished processing it for this version of the rule. Checking an individual issue, taking a new baseline and running out of
 history space do not advance that time. Older records and new rule versions show **None recorded** until
 the first complete poll. If a WSL distribution is stopped, start it again to let the next poll reach GitHub.
 
@@ -382,7 +382,36 @@ observations. Desktop accepts 20 rules by default and keeps up to 1,000 previews
 history after 30 days or sooner when space is needed. Stale previews are pruned first at capacity.
 Pending and uncertain work is protected. If no record
 can be pruned safely, intake waits for space. GitHub reads are paginated and bounded. Discovery defaults to every
-two minutes with backoff up to thirty minutes after failures. Store/source errors appear in the panel and disable affected automatic work.
+two minutes with backoff up to thirty minutes after failures.
+
+### When polling fails
+
+Open **Automation** to see what failed. The retry and stopped messages show the last scheduled source
+read saved **this session**. A source failure shows the affected rule's time. A scheduler failure shows
+the latest time across all rules. These times reset on restart and can include a scheduled baseline or
+a read that filled history. Each rule separately keeps its [last complete poll](#reading-a-rules-status)
+across restarts. Checking for free slots does not count as a poll.
+
+**Retry pending** means Desktop can keep checking other rules. A failed GitHub read delays that rule.
+The [discovery interval and shared GitHub rate limit](#rule-limits-and-scheduling) can delay the next
+poll further. The transient launch retry setting applies to launch refusals only.
+Checking delivery sessions and cleaning up completed sessions each have their own retry time. Their delays
+start at two minutes and double up to thirty minutes. A failed worker release keeps its slot occupied
+until a later check can verify and save the release. Pause still applies when a retry is due.
+
+**Polling stopped** means Desktop could not verify storage or ownership, or encountered an unexpected
+scheduler error. Automatic work, including schedules and follow-ups, is held. Existing sessions can
+still be running.
+
+1. If available, use **Keep paused after restart** to save a global pause before recovery. Check for
+   confirmation. If the pause cannot be saved, the previous settings still apply on restart.
+2. Quit Desktop completely, including the tray. Check free disk space, file permissions and locks.
+   Do not delete `workflow-automations.sqlite` or its companion files. Losing ownership history can
+   start the same work twice. For a damaged database, seek help restoring a verified backup and
+   reconcile any work started since that backup before allowing automatic launches.
+3. Restart Desktop. It checks SQLite integrity, ownership, rules, limits and pauses before polling.
+   If verification fails, polling stays stopped. Pending assignments keep their original history.
+   Interrupted starts become **Uncertain**. Inspect them before considering a manual retry.
 
 ### Recovering an uncertain issue launch
 

@@ -109,6 +109,28 @@ One pull request each. Tests travel with the code they cover.
 - For each fix, a run that shows its test failing without the fix.
 - Phase 4 is the only step that uses real reviewer CLIs and the person's accounts.
 
+## Choosing the meeting timeouts (#836)
+
+Keep the join default at four minutes. Consider six if healthy launches repeatedly take 150–180 seconds or a
+healthy join exceeds four minutes. A higher default also makes everyone wait two more minutes for a stuck reviewer.
+Use **Settings → Automation & Review** to tune individual installations.
+
+On one Windows machine we timed successful joins in two isolated Electron checks. Temporary timing probes
+started when the join limit was read after session launch and stopped on guest join or Copilot readiness.
+Checkout preparation and the review itself were outside that interval.
+
+| Check | Successful joins | Observed range |
+| --- | ---: | ---: |
+| `review-meeting-e2e-check.mjs` with the Antigravity stub | 16 | 2.6–5.2 s |
+| `review-meeting-copilot-check.mjs` with Copilot CLI and a loopback model | 4 | 9.3–12.3 s |
+
+The checks included concurrent reviewers and used short test overrides (20 and 30 seconds respectively).
+In a separate live two-reviewer meeting, Claude Code and Antigravity joined about 12 and 23 seconds after
+meeting creation, including preparation, measured from local meeting file timestamps. Cache state was uncontrolled.
+These samples cannot estimate the slowest real-world starts or the frequency of false timeouts. The delivery
+check deliberately blocked a message to exercise recovery. It provides no evidence for changing the three-minute
+delivery default.
+
 ## Revision notes
 
 - X4QX, round 1: opening gate, desktop-made seats, readiness as a seat check, pinned checkout and plan-only mode,
@@ -117,8 +139,8 @@ One pull request each. Tests travel with the code they cover.
   case. Restricted launch as the default was proposed and deferred: no reviewer had a verified launch for any of the
   four CLIs that never stops at a permission prompt.
 - Phase 1, built: the host "explicitly proceeds" by dismissing a seat that is still starting or by stopping the run from
-  the bar; there is no separate tool for it. The first round also opens by itself when a seat's join bound (four
-  minutes) runs out. A seat's reviewer runs in its CLI's one-shot mode and stays in one turn for the whole meeting.
+  the bar; there is no separate tool for it. A seat that reaches its join timeout (four minutes by default)
+  stops holding the first round. A seat's reviewer runs in its CLI's one-shot mode and stays in one turn for the whole meeting.
   Copilot CLI in the reviewer settings is reported as a failed seat until phase 2, and the helper flag for a Copilot
   host comes with it. A voter roster is not saved: a vote restored after a restart counts whoever is back.
 - Phase 1, review (three reviewers, five rounds): the permission mode is the run's, not the setting's; a vote whose last
@@ -130,7 +152,7 @@ One pull request each. Tests travel with the code they cover.
 - Phase 2, built: a Copilot seat is an interactive session in the seat's checkout. It gets one first prompt (Copilot
   stores a session only then, and the desktop types only into a session it can prove is this one), and the desktop
   joins it once the delivery pump would accept a message. Starting does not wait for that join, so the other seats are
-  not held up. A message that cannot be typed into it for three minutes takes the seat out of the meeting with the
+  not held up. A message that cannot be typed into it within the delivery timeout (three minutes by default) takes the seat out of the meeting with the
   reason; its tab stays for Peek. A Copilot host asks for reviewers with `start -Reviewers` on the meeting helper.
 - Phase 2, review round 1: the delivery deadline of a Copilot seat asks what the hub asks, so a message that was typed
   and never recorded takes the seat out too; the first prompt is marked as the desktop's turn (it authorizes nothing),
@@ -171,7 +193,7 @@ One pull request each. Tests travel with the code they cover.
   and its binding is not delivery-ready, so the next round is not typed anywhere and the delivery deadline takes the
   seat out (three minutes by default). `onMeetingCopilotSeatSwitched` did not fire there; whether it fires on a switch
   that drops the old conversation is untested. The seat is not taken out sooner on such a binding, because a passing
-  failure to list the store looks the same, and closing the other conversation within the three minutes restores
+  failure to list the store looks the same, and closing the other conversation within the delivery timeout restores
   delivery.
 - Both Electron checks asserted the consent question the moment the start answered, though the run asks only once its
   commit is known; they wait for the question now. That was the "zero consent prompts" failure reviewers saw at times.

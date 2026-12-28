@@ -36,7 +36,6 @@ import {
   hasRuleReview,
 } from './workflow-github.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
-import type { AutomationRuleView } from './automation-status.js'
 import {
   interactivePromptArgs,
   LaunchBlocked,
@@ -54,7 +53,7 @@ import {
 } from './rule-checkout.js'
 import {
   AutomationLaunchRefused,
-  type AutomationPreview,
+  type AutomationPolling,
   type AutomationRule,
   type DeliveryReviewers,
   ProjectCapacityRefused,
@@ -124,6 +123,7 @@ import {
 import { closeSessionTab } from './main-session-close.js'
 import {
   automationCloses,
+  automationError,
   automations,
   broadcastState,
   deliveryError,
@@ -174,12 +174,16 @@ export function taskStoreUnavailable(): void {
   setWorkflowError('Task tracking is unavailable. Your terminal sessions remain usable.')
 }
 
-export function automationViews():{rules:AutomationRuleView[];previews:AutomationPreview[]} {
-  try {
-    if(automations?.failed)setAutomationError('Automatic work stopped after a storage failure. Restart Desktop to recover.')
-    return automations?.snapshot?.()??{rules:[],previews:[]}
-  }
-  catch {setAutomationError('Automation history is unavailable; automatic work is disabled.');automations?.stop();return {rules:[],previews:[]}}
+export function automationViews(profiles: readonly {id:string}[]) {
+  const controller=automations
+  if(controller&&!controller.failed)try{
+    const {rules,previews}=controller.snapshot()
+    const workflowPausedProjects=profiles.filter(p=>controller.projectPaused(p.id)).map(p=>p.id)
+    return {workflowAutomation:{rules,previews,polling:controller.polling()},workflowPausedProjects}
+  }catch(error){controller.storeUnavailable(error)}
+  // A failed query must not prevent the state snapshot from reporting that polling stopped.
+  const polling:AutomationPolling|undefined=controller?.polling()
+  return {workflowAutomation:{rules:[],previews:[],...(polling&&{polling})},workflowPausedProjects:[]}
 }
 
 const deliveryReviewers: DeliveryReviewers = {
@@ -242,9 +246,23 @@ async function inspectIssueWork(target:IssueTarget, report:IssueEvidence) {
   report.notes.push('Checks include Desktop tabs and tasks, issue-named branches and linked PRs. Other branch names and CLI histories may be missing.')
 }
 
-export function openAutomations():WorkflowAutomations {
-  if(automations)return automations
+export function openAutomations(pauseOnly=false):WorkflowAutomations {
+  if(automationError)throw new Error(automationError)
+  if(automations){
+    if(automations.failed&&!pauseOnly)throw new Error('Polling stopped. Quit and restart Desktop to recheck automation storage.')
+    return automations
+  }
   if(!deliveryJournal||deliveryError||!workflows())throw new Error('Workflow storage is unavailable')
+  try{return createAutomations()}catch{
+    // Never reopen under restored tabs. Their delivery markers must be reconciled at startup.
+    const message='Desktop could not open or verify automation storage. Automatic work is disabled.'
+    setAutomationError(message)
+    if(!startupConfigPending)broadcastState()
+    throw new Error(message)
+  }
+}
+
+function createAutomations():WorkflowAutomations {
   let apiPromise:ReturnType<typeof githubCliApi>|null=null
   const controller=new WorkflowAutomations(join(app.getPath('userData'),'workflow-automations.sqlite'),{
     schedule:automationSchedule(desktopConfig),budget:githubPollBudget,tabRefusal:automaticTabRefusal,
@@ -281,10 +299,7 @@ export function restoreDeliveryMarkers(controller:WorkflowAutomations|null):void
   let receipts:Set<string>|undefined
   if (controller) {
     try { receipts=new Set(controller.previews().flatMap(p=>p.deliveryBranch?[p.deliveryBranch]:[])) }
-    catch {
-      controller.stop()
-      setAutomationError('Automation history is unavailable; automatic work is disabled.')
-    }
+    catch(error){controller.storeUnavailable(error)}
   }
   for (const profile of desktopConfig.profiles) for (const tab of profile.tabs) {
     if (!tab.ownsLaunchWorktree || !tab.launchWorktreePath || tab.sideChat || tab.issueDelivery!==undefined) continue

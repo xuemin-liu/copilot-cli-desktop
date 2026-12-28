@@ -60,6 +60,7 @@ interface SessionWorkspaceProps {
   keepGoing?: readonly KeepGoingView[]
   desktopSendAvailability?: Record<string, DesktopSendAvailability>
   schedules?: readonly ScheduleView[]
+  scheduleLimits?: import('../../main/schedule-limits.js').ScheduleLimits | undefined
   scheduleError?: string | null
   /** Optional temporary reviewer tab being peeked in the right-hand split pane without leaving the host tab. */
   peekTabId?: string | null
@@ -76,7 +77,7 @@ function savedSplit(): number {
   } catch { return 55 }
 }
 
-export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, activeTabId, activeProfileId = null, canOpenTab, onActivate, onFork, onClose, onRestart, onUseCliSettings, onChooseFolder, onShowLog, onCreate, toolsControl, chatControl, documentWindows, poppedOutTabIds = [], toolbarObscured = false, onPopOut, browserOpenId = null, onOpenBrowser, gitOpen = false, onToggleGit, desktopControlAllowed = false, desktopControlReadyTabIds = [], desktopControl = {}, keepGoing = [], desktopSendAvailability = {}, schedules = [], scheduleError = null, peekTabId = null, focusedPeekTabId = null, onFocusPeek, onClearPeek }: SessionWorkspaceProps): JSX.Element {
+export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, activeTabId, activeProfileId = null, canOpenTab, onActivate, onFork, onClose, onRestart, onUseCliSettings, onChooseFolder, onShowLog, onCreate, toolsControl, chatControl, documentWindows, poppedOutTabIds = [], toolbarObscured = false, onPopOut, browserOpenId = null, onOpenBrowser, gitOpen = false, onToggleGit, desktopControlAllowed = false, desktopControlReadyTabIds = [], desktopControl = {}, keepGoing = [], desktopSendAvailability = {}, schedules = [], scheduleLimits, scheduleError = null, peekTabId = null, focusedPeekTabId = null, onFocusPeek, onClearPeek }: SessionWorkspaceProps): JSX.Element {
   const [terminalError, setTerminalError] = useState<{ id: string; message: string } | null>(null)
   const { main, side } = visibleSessionTabs({ tabs, activeTabId }, peekTabId, activeProfileId)
   const effectiveFocusedPeekId = focusedPeekTabId && focusedPeekTabId === peekTabId ? focusedPeekTabId : null
@@ -223,7 +224,7 @@ export function SessionWorkspace({ renderDocument, onManageSkillPacks, tabs, act
               <DesktopControlPanel tab={tab} allowed={desktopControlAllowed} ready={desktopReady} view={desktopControl[tab.id]} />
             )}
             {keepGoingShown(tab) && !poppedOut && <KeepGoingBar key={scheduleRecipient(tab) ?? tab.id} tab={tab} loop={keepGoing.find(view => view.tabId === tab.id)}
-              availability={desktopSendAvailability[tab.id]} schedules={schedules} storeError={scheduleError} />}
+              availability={desktopSendAvailability[tab.id]} schedules={schedules} scheduleLimits={scheduleLimits} storeError={scheduleError} />}
             {/* A popped-out session shows its terminal and its stopped notice in its own window only. */}
             {poppedOut ? (
               <div className="session-terminal">

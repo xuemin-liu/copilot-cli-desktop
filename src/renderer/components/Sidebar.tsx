@@ -690,7 +690,7 @@ export function Sidebar({
           automation={workflowAutomation} projectSchedules={projectSchedules} profiles={profiles} activeProfileId={activeProfileId} tieredReviewDefault={tieredReviewDefault} tieredReviews={tieredReviews} />}
         {!collapsed && <ProjectSchedules rows={projectSchedules} profiles={profiles} activeProfileId={activeProfileId}
           paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={projectScheduleError} />}
-        {!collapsed && <WorkflowAutomations tabs={tabs} tasks={workflowTasks} installedCliVersion={installedCliVersion} profiles={profiles.filter(p => !p.general)} rules={workflowAutomation.rules} previews={workflowAutomation.previews} paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={workflowAutomationError??null} />}
+        {!collapsed && <WorkflowAutomations tabs={tabs} tasks={workflowTasks} installedCliVersion={installedCliVersion} profiles={profiles.filter(p => !p.general)} rules={workflowAutomation.rules} previews={workflowAutomation.previews} polling={workflowAutomation.polling} paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={workflowAutomationError??null} />}
         {!collapsed && <DeliveryQueue tabs={tabs} tasks={workflowTasks} deliveries={workflowDeliveries} error={workflowDeliveryError ?? null} />}
       </div>
       {searchOpen && (

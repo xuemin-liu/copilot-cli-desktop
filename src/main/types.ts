@@ -431,6 +431,7 @@ export interface DesktopState {
   projectSchedules?: (Omit<import('./project-schedules.js').ProjectSchedule, 'snapshot' | 'text'> & { preview: string })[]
   projectScheduleError?: string | null
   schedules?: import('./workflow-schedules.js').ScheduleView[]
+  scheduleLimits?: import('./schedule-limits.js').ScheduleLimits
   scheduleError?: string | null
   workflowDeliveries?: import('./workflow-deliveries.js').WorkflowDelivery[]
   workflowDeliveryError?: string | null
@@ -442,7 +443,7 @@ export interface DesktopState {
   workflowPrPosts?: PrPostView[]
   workflowPrPostsError?: string | null
   workflowFollowupError?: string | null
-  workflowAutomation?: {rules:import('./automation-status.js').AutomationRuleView[];previews:import('./workflow-automations.js').AutomationPreview[]}
+  workflowAutomation?: {polling?:import('./workflow-automations.js').AutomationPolling;rules:import('./automation-status.js').AutomationRuleView[];previews:import('./workflow-automations.js').AutomationPreview[]}
   workflowAutomaticPaused?:boolean
   workflowPausedProjects?:string[]
   workflowAutomationError?:string|null

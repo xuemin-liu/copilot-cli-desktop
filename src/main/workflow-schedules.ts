@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { createHash, randomUUID } from 'node:crypto'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
 import { cleanSendText } from './keep-going.js'
+import { DEFAULT_SCHEDULE_LIMITS, scheduleQuotaReason, type ScheduleLimits } from './schedule-limits.js'
 import type { DeliveryState } from './workflow-deliveries.js'
 
 /**
@@ -15,14 +16,11 @@ import type { DeliveryState } from './workflow-deliveries.js'
  */
 
 export const SCHEDULE_TEXT_CHARS = 4_000
-export const SCHEDULE_MIN_EVERY_MINUTES = 5
+// Project schedules launch fresh tabs and retain their own fixed policies.
 export const SCHEDULE_MAX_EVERY_MINUTES = 7 * 24 * 60
-/** A one-shot may be set at most this far ahead. */
-export const SCHEDULE_MAX_AHEAD_MS = 30 * 24 * 60 * 60_000
-/** A due time this far in the past was missed (the desktop was closed, the computer slept). */
 export const SCHEDULE_LATE_MS = 2 * 60_000
 export const SCHEDULE_MAX_ACTIVE = 50
-export const SCHEDULE_MAX_PER_SESSION = 10
+const DAY_MS = 1_440 * 60_000
 /** Settled occurrences kept per schedule (the latest). */
 export const SCHEDULE_KEPT_OCCURRENCES = 20
 const MAX_ROWS = 1_000
@@ -37,6 +35,8 @@ export interface Schedule {
   text: string
   kind: 'once' | 'every'
   everyMs: number | null
+  /** Captured with the timing so a later preference change cannot revive missed slots. */
+  lateGraceMinutes: number
   end: ScheduleEnd
   createdAt: number
   /** The next slot; null when the schedule has ended or its one shot is minted. */
@@ -97,12 +97,17 @@ export type TickAction =
   | { kind: 'skip'; nextAt: number | null }
   | { kind: 'end'; reason: ScheduleEndReason }
 
+/** Apply the same inclusive window on a timer tick and when recovering an unsent prompt. */
+export function scheduleIsLate(schedule: Schedule, dueAt: number, now: number): boolean {
+  return now - dueAt > schedule.lateGraceMinutes * 60_000
+}
+
 /** What one schedule should do now. `pending`: one of its occurrences is not settled yet. */
-export function scheduleTick(schedule: Schedule, pending: boolean, now: number, lateMs = SCHEDULE_LATE_MS): TickAction {
+export function scheduleTick(schedule: Schedule, pending: boolean, now: number): TickAction {
   if (schedule.state !== 'active') return { kind: 'none' }
   if (schedule.end.kind === 'until' && now > schedule.end.at && !pending) return { kind: 'end', reason: 'until' }
   if (schedule.nextAt === null || schedule.nextAt > now) return { kind: 'none' }
-  const late = now - schedule.nextAt > lateMs
+  const late = scheduleIsLate(schedule, schedule.nextAt, now)
   if (schedule.kind === 'once') return pending ? { kind: 'none' } : { kind: 'mint', dueAt: schedule.nextAt, missed: late }
   if (late || pending) return { kind: 'skip', nextAt: nextSlot(schedule, schedule.nextAt, now + 1) }
   return { kind: 'mint', dueAt: schedule.nextAt, missed: false }
@@ -156,11 +161,11 @@ function validEnd(end: ScheduleEnd | undefined, kind: Schedule['kind'], now: num
   if (kind === 'once' || !end) return { kind: 'none' }
   if (end.kind === 'none' || end.kind === 'marker') return { kind: end.kind }
   if (end.kind === 'count' && Number.isInteger(end.count) && end.count >= 1 && end.count <= 1_000) return { kind: 'count', count: end.count }
-  if (end.kind === 'until' && Number.isFinite(end.at) && end.at > now && end.at - now <= SCHEDULE_MAX_AHEAD_MS * 12) return { kind: 'until', at: Math.round(end.at) }
+  if (end.kind === 'until' && Number.isFinite(end.at) && end.at > now && end.at - now <= 360 * DAY_MS) return { kind: 'until', at: Math.round(end.at) }
   throw new ScheduleRejected('Choose a valid end for the schedule.')
 }
 
-export type ScheduleEdit = Pick<Schedule, 'id' | 'kind' | 'text' | 'everyMs' | 'end' | 'sent'> & { nextAt: number; revision: string }
+export type ScheduleEdit = Pick<Schedule, 'id' | 'kind' | 'text' | 'everyMs' | 'lateGraceMinutes' | 'end' | 'sent'> & { nextAt: number; revision: string }
 const revision = (row: Schedule) => createHash('sha256').update(JSON.stringify(row)).digest('hex')
 const recipient = (value: unknown): value is string => id(value) || typeof value === 'string' && /^wsl:[0-9a-f]{64}$/.test(value)
 
@@ -168,21 +173,24 @@ const id = (value: unknown): value is string => typeof value === 'string' && /^[
 
 export class WorkflowSchedules {
   private db: DatabaseSync
-  constructor(path: string, private readonly clock: () => number = Date.now) {
+  constructor(path: string, private readonly clock: () => number = Date.now,
+    private readonly limits: () => ScheduleLimits = () => DEFAULT_SCHEDULE_LIMITS) {
     this.db = new DatabaseSync(path)
     try {
       const version = (this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
-      if (version !== 0 && version !== 1 && version !== 2) throw new Error('Unsupported schedule schema')
+      if (![0, 1, 2, 3].includes(version)) throw new Error('Unsupported schedule schema')
       this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
         BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS schedules(id TEXT PRIMARY KEY, session TEXT NOT NULL, project TEXT NOT NULL, title TEXT NOT NULL,
           body TEXT NOT NULL, kind TEXT NOT NULL, every_ms INTEGER, end_json TEXT NOT NULL, created_at INTEGER NOT NULL,
-          next_at INTEGER, sent INTEGER NOT NULL, state TEXT NOT NULL, end_reason TEXT, snapshot TEXT NOT NULL);
+          next_at INTEGER, sent INTEGER NOT NULL, state TEXT NOT NULL, end_reason TEXT, snapshot TEXT NOT NULL,
+          late_grace_minutes INTEGER NOT NULL DEFAULT 2);
         CREATE TABLE IF NOT EXISTS occurrences(id TEXT PRIMARY KEY, schedule TEXT NOT NULL, due_at INTEGER NOT NULL,
           state TEXT NOT NULL, outcome TEXT, hold TEXT, created_at INTEGER NOT NULL, recorded INTEGER NOT NULL DEFAULT 0);
         CREATE INDEX IF NOT EXISTS occurrences_schedule ON occurrences(schedule, state);
         ${version === 1 ? 'ALTER TABLE occurrences ADD COLUMN recorded INTEGER NOT NULL DEFAULT 0;' : ''}
-        PRAGMA user_version=2; COMMIT;`)
+        ${version === 1 || version === 2 ? 'ALTER TABLE schedules ADD COLUMN late_grace_minutes INTEGER NOT NULL DEFAULT 2;' : ''}
+        PRAGMA user_version=3; COMMIT;`)
     } catch (error) { this.db.close(); throw error }
   }
   close(): void { this.db.close() }
@@ -191,58 +199,62 @@ export class WorkflowSchedules {
     const row = this.get(scheduleId)
     if (!row || row.state !== 'active' || row.sessionId !== sessionId || row.snapshot !== snapshot
       || row.nextAt === null || this.pending(scheduleId)) throw new ScheduleRejected('This schedule changed or has a pending prompt.')
-    const { id, kind, text, everyMs, end, sent, nextAt } = row
-    return { id, kind, text, everyMs, end, sent, nextAt, revision: revision(row) }
+    const { id, kind, text, everyMs, lateGraceMinutes, end, sent, nextAt } = row
+    return { id, kind, text, everyMs, lateGraceMinutes, end, sent, nextAt, revision: revision(row) }
   }
 
   edit(scheduleId: string, expected: string, input: ScheduleInput): void {
     this.db.exec('BEGIN IMMEDIATE')
     try {
       const row = this.editDetails(scheduleId, input.sessionId, input.snapshot)
-      if (row.revision !== expected || row.nextAt <= this.clock()) throw new ScheduleRejected('This schedule changed or is due. Reopen it to edit.')
-      const { text, kind, everyMs, end, nextAt } = this.validate(input)
+      const now = this.clock()
+      if (row.revision !== expected || row.nextAt <= now) throw new ScheduleRejected('This schedule changed or is due. Reopen it to edit.')
+      const { text, kind, everyMs, lateGraceMinutes, end, nextAt } = this.validate(input, this.limits(), now, row)
       if (end.kind === 'count' && end.count <= row.sent) throw new ScheduleRejected('Choose a total greater than the number already sent.')
       if (end.kind === 'until' && end.at < nextAt) throw new ScheduleRejected('Choose an end time at or after the next prompt.')
-      this.db.prepare('UPDATE schedules SET body=?,kind=?,every_ms=?,end_json=?,next_at=? WHERE id=?')
-        .run(text, kind, everyMs, JSON.stringify(end), nextAt, scheduleId)
+      this.db.prepare('UPDATE schedules SET body=?,kind=?,every_ms=?,end_json=?,next_at=?,late_grace_minutes=? WHERE id=?')
+        .run(text, kind, everyMs, JSON.stringify(end), nextAt, lateGraceMinutes, scheduleId)
       this.db.exec('COMMIT')
     } catch (error) { this.db.exec('ROLLBACK'); throw error }
   }
 
-  private validate(input: ScheduleInput) {
-    const now = this.clock()
+  private validate(input: ScheduleInput, limits: ScheduleLimits, now: number, previous?: ScheduleEdit) {
     const text = redactDiagnosticText(cleanSendText(String(input.text ?? ''), SCHEDULE_TEXT_CHARS))
     if (!text) throw new ScheduleRejected('Write the message to send.')
     if (!recipient(input.sessionId) || typeof input.projectId !== 'string' || !input.projectId || typeof input.snapshot !== 'string') throw new ScheduleRejected('This session cannot take scheduled prompts.')
     if (input.kind !== 'once' && input.kind !== 'every') throw new ScheduleRejected('Choose when to send it.')
     if (!Number.isFinite(input.at)) throw new ScheduleRejected('Choose when to send it.')
     const at = Math.round(input.at)
-    let everyMs: number | null = null
-    if (input.kind === 'every') {
-      const minutes = input.everyMinutes
-      if (typeof minutes !== 'number' || !Number.isInteger(minutes) || minutes < SCHEDULE_MIN_EVERY_MINUTES || minutes > SCHEDULE_MAX_EVERY_MINUTES)
-        throw new ScheduleRejected(`Repeat every ${SCHEDULE_MIN_EVERY_MINUTES} minutes or more.`)
-      everyMs = minutes * 60_000
+    const minutes = input.everyMinutes
+    const everyMs = input.kind === 'every' && typeof minutes === 'number' ? minutes * 60_000 : null
+    const unchanged = previous && previous.kind === input.kind && previous.nextAt === at && previous.everyMs === everyMs
+    if (!unchanged) {
+      if (input.kind === 'every' && (typeof minutes !== 'number' || !Number.isInteger(minutes)
+        || minutes < limits.minEveryMinutes || minutes > limits.maxEveryMinutes))
+        throw new ScheduleRejected(`Choose a repeat interval from ${limits.minEveryMinutes} to ${limits.maxEveryMinutes} minutes.`)
+      if (at < now - 1_000 || at - now > limits.horizonDays * DAY_MS)
+        throw new ScheduleRejected(`Choose a time from now to ${limits.horizonDays} ${limits.horizonDays === 1 ? 'day' : 'days'} ahead.`)
     }
-    if (at < now - 1_000 || at - now > SCHEDULE_MAX_AHEAD_MS) throw new ScheduleRejected('Choose a time from now to 30 days ahead.')
+    const lateGraceMinutes = unchanged ? previous.lateGraceMinutes : limits.lateGraceMinutes
     const end = validEnd(input.end, input.kind, now)
-    return { text, kind: input.kind, everyMs, end, nextAt: Math.max(at, now), now }
+    return { text, kind: input.kind, everyMs, lateGraceMinutes, end, nextAt: Math.max(at, now) }
   }
 
   create(input: ScheduleInput): Schedule {
-    const { text, everyMs, end, nextAt, now } = this.validate(input)
-    const active = this.list().filter(schedule => schedule.state === 'active')
-    if (active.length >= SCHEDULE_MAX_ACTIVE) throw new ScheduleRejected(`At most ${SCHEDULE_MAX_ACTIVE} schedules can be active.`)
-    if (active.filter(schedule => schedule.sessionId === input.sessionId).length >= SCHEDULE_MAX_PER_SESSION) throw new ScheduleRejected(`At most ${SCHEDULE_MAX_PER_SESSION} schedules per session.`)
+    const limits = this.limits()
+    const now = this.clock()
+    const { text, everyMs, lateGraceMinutes, end, nextAt } = this.validate(input, limits, now)
+    const reason = scheduleQuotaReason(this.list(), input.sessionId, limits)
+    if (reason) throw new ScheduleRejected(reason)
     this.prune()
     if (this.count() >= MAX_ROWS) throw new ScheduleRejected('Schedule history is full; delete ended schedules first.')
     const schedule: Schedule = {
       id: randomUUID(), sessionId: input.sessionId, projectId: input.projectId, title: redactDiagnosticText(cleanSendText(String(input.title ?? ''), 120)) || 'Copilot session',
-      text, kind: input.kind, everyMs, end, createdAt: now, nextAt, sent: 0, state: 'active', endReason: null, snapshot: input.snapshot,
+      text, kind: input.kind, everyMs, lateGraceMinutes, end, createdAt: now, nextAt, sent: 0, state: 'active', endReason: null, snapshot: input.snapshot,
     }
-    this.db.prepare('INSERT INTO schedules(id,session,project,title,body,kind,every_ms,end_json,created_at,next_at,sent,state,end_reason,snapshot) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    this.db.prepare('INSERT INTO schedules(id,session,project,title,body,kind,every_ms,end_json,created_at,next_at,sent,state,end_reason,snapshot,late_grace_minutes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
       .run(schedule.id, schedule.sessionId, schedule.projectId, schedule.title, schedule.text, schedule.kind, schedule.everyMs, JSON.stringify(schedule.end),
-        schedule.createdAt, schedule.nextAt, 0, 'active', null, schedule.snapshot)
+        schedule.createdAt, schedule.nextAt, 0, 'active', null, schedule.snapshot, lateGraceMinutes)
     return schedule
   }
 
@@ -284,7 +296,7 @@ export class WorkflowSchedules {
     }
     this.db.exec('BEGIN IMMEDIATE')
     try {
-      if (this.pending(scheduleId)) { this.db.exec('COMMIT'); return null }
+      if (schedule.nextAt !== action.dueAt || this.pending(scheduleId)) { this.db.exec('COMMIT'); return null }
       const occurrence: Occurrence = { id: randomUUID(), scheduleId, dueAt: action.dueAt, state: 'minted', outcome: null, hold: action.missed ? 'missed' : null, createdAt: this.clock(), recorded: false }
       this.db.prepare('INSERT INTO occurrences(id,schedule,due_at,state,outcome,hold,created_at) VALUES(?,?,?,?,?,?,?)')
         .run(occurrence.id, scheduleId, occurrence.dueAt, 'minted', null, occurrence.hold, occurrence.createdAt)
@@ -399,11 +411,16 @@ export class WorkflowSchedules {
 
   private decodeSchedule(row: Record<string, unknown>): Schedule {
     const end = JSON.parse(String(row.end_json)) as ScheduleEnd
+    const everyMs = row.every_ms === null ? null : Number(row.every_ms)
+    const grace = Number(row.late_grace_minutes)
+    // A damaged window must never span two repeat slots.
+    const lateGraceMinutes = Number.isInteger(grace) && grace >= 1 && grace <= 60 && (everyMs === null || grace * 60_000 < everyMs)
+      ? grace : everyMs !== null && everyMs <= 120_000 ? 1 : DEFAULT_SCHEDULE_LIMITS.lateGraceMinutes
     if (!id(row.id) || !recipient(row.session) || !['once', 'every'].includes(String(row.kind)) || !['active', 'ended'].includes(String(row.state)) || typeof row.body !== 'string')
       throw new Error('Invalid stored schedule')
     return {
       id: row.id, sessionId: row.session, projectId: String(row.project), title: String(row.title), text: row.body, kind: row.kind as Schedule['kind'],
-      everyMs: row.every_ms === null ? null : Number(row.every_ms), end, createdAt: Number(row.created_at), nextAt: row.next_at === null ? null : Number(row.next_at),
+      everyMs, lateGraceMinutes, end, createdAt: Number(row.created_at), nextAt: row.next_at === null ? null : Number(row.next_at),
       sent: Number(row.sent), state: row.state as Schedule['state'], endReason: (row.end_reason ?? null) as ScheduleEndReason | null, snapshot: String(row.snapshot),
     }
   }

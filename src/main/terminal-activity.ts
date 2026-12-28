@@ -17,7 +17,11 @@ const claudePrompt = /^❯(?:\s|$)/
 const claudeProgress = /^[·✢✳✶✻✽*●] \S[^…]*…(?:\s*$| \(| {2})/
 /** What Claude starts in the first column: its progress row, replies, and what the person sent. `·` also separates the
  * details of the progress row, so a row that wraps there does not start a new one. */
-const startsClaudeRow = (row: string) => /^[✢✳✶✻✽*●❯]/.test(row) || claudeProgress.test(row)
+const claudeMarker = (row: string) => /^[✢✳✶✻✽*●❯]/.test(row) || claudeProgress.test(row)
+// ConPTY can wrap a padded prompt into its queue hint. Keep the hint on its own row in both screen readers.
+// A narrow pane omits the label and shows only the shortcut.
+const claudeQueueHint = /^  (?:⎿  Queued · )?ctrl\+x ctrl\+s to send now *$/
+const startsClaudeRow = (row: string) => claudeMarker(row) || claudeQueueHint.test(row)
 const claudeElapsed = /… \((?:.* · )?\d+[hms]\b/
 /** The mode that starts Claude's footer. A narrow pane or a background shell leaves no other sign of an idle prompt. */
 const claudeMode = /^(?:⏵⏵|⏸) (?:manual mode|accept edits|plan mode|auto mode|bypass permissions) on(?: |$)/i
@@ -76,12 +80,18 @@ function hasCodexModelOrContext(footer: string): boolean {
 }
 
 /** Tips and tasks can stand between the progress row and the composer, but they are indented. The last marker in the first
- * column decides, so a reply, a new prompt or a finished turn ends an earlier progress row. With reduced motion Claude marks
- * its progress row with the `●` of a reply: only the elapsed time tells it from a reply that ends in an ellipsis. */
+ * column decides, so a reply, a new prompt or a finished turn ends an earlier progress row. */
 function claudeTurn(above: string[]): 'running' | 'unclear' | 'none' {
-  const row = above.findLast(startsClaudeRow) ?? ''
+  const index = above.findLastIndex(claudeMarker)
+  const row = above[index] ?? ''
   if (!claudeProgress.test(row)) return 'none'
-  return row.startsWith('●') && !claudeElapsed.test(row) ? 'unclear' : 'running'
+  if (!row.startsWith('●') || claudeElapsed.test(row)) return 'running'
+  // Reduced motion uses the same ● as a reply ending in an ellipsis. Before the timer appears,
+  // a queued prompt with its send-now hint directly above the progress row confirms the turn.
+  if (!claudeQueueHint.test(above[index - 1] ?? '')) return 'unclear'
+  let prompt = index - 2
+  while (above[prompt]?.startsWith('  ')) prompt-- // Claude indents continuations of a multiline prompt.
+  return claudePrompt.test(above[prompt] ?? '') ? 'running' : 'unclear'
 }
 
 /** A narrow pane cuts off the end of the footer's hints, sometimes right after a separator. Only `← for agents` and

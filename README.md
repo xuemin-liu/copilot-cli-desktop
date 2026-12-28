@@ -40,8 +40,9 @@ handle, only input/output/resize events.
 - **Keep going** (the tapping hand in a Copilot session's header) nudges an agent that stops after one item of its task list to
   continue, after a wait you choose, until it reports, says `KEEP-GOING: DONE`, stops making progress, or uses up its
   nudges; typing in the session turns it off. **Scheduled prompts** send a message of yours to the session at a set
-  time, once or every N minutes, while Desktop runs and the session is idle; a one-time prompt more than two minutes
-  late (Desktop was closed or the computer slept) waits for you in Needs you, and a repeat skips missed times. See [keep going](docs/keep-going.md) and [scheduled prompts](docs/scheduled-prompts.md).
+  time, once or every N minutes, while Desktop runs and the session is idle. Beyond the grace period (two minutes by
+  default), a one-time prompt waits in Needs you and a repeat skips missed times. Adjust quotas and timing under
+  **Settings → Advanced schedule limits**. See [keep going](docs/keep-going.md) and [scheduled prompts](docs/scheduled-prompts.md).
 - **Needs you** collects approvals, crashed sessions, and paused review meetings across open projects. Open an item
   to reach its session; seeing it does not dismiss the underlying approval or question.
 - **Export and import your setup** from Settings → Migration: move CLI settings,
@@ -662,7 +663,19 @@ A meeting lets several sessions review one session's plan or local changes witho
   reviewer's role, and what the meeting has cost so far (the AI credits, and premium requests if any, its sessions used
   since they joined, read from each session's own usage records), with **Transcript** and **Stop**.
   A meeting pauses at its round limit (Settings, default 6) and asks whether to allow 3 more rounds. A round stops waiting
-  for a reviewer after the round timeout (Settings, default 10 minutes).
+  for a reply after the round timeout (Settings, default 10 minutes). A message still waiting for delivery can extend the round.
+- **Meeting reviewer timeouts** under Settings → Automation & Review apply to local hidden reviewers and background
+  Session Chat participants. Each field accepts 1–60 whole minutes and has its own **Reset** button.
+  - **Join** defaults to 4 minutes per reviewer, starting after its session launches. Checkout preparation is separate.
+    A reviewer that misses the deadline fails to join. Use **Peek**, **Retry** or **Dismiss** in the meeting details.
+  - **Delivery** defaults to 3 minutes per continuous stall for interactive Copilot reviewers. If a message cannot be
+    typed or its receipt cannot be confirmed in time, the reviewer leaves the meeting. Its tab stays available for **Peek**.
+  - Changes apply to new join attempts (including retries) and the next delivery stall. Active waits keep their deadlines.
+    WSL Linux workers join directly and use neither timer. Meeting round and PR reviewer timeouts have separate settings.
+  - `COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS` and `COPILOT_DESKTOP_MEETING_SEAT_DELIVERY_MS` override the respective
+    saved values when set to 1,000–3,600,000 milliseconds. Settings shows the effective limit and flags ignored values
+    outside that range or invalid numbers. You can edit or reset the saved value while an override is active.
+    Remove the override and restart Desktop to use the saved value.
 - **PR reviewer timeout** under Settings → Reviewers gives each pull request reviewer 1–120 minutes per round
   (default 45). Changes apply to new rounds and retries. Setting `COPILOT_DESKTOP_REVIEWER_TIMEOUT_MS` to a value
   from 500 to 2147483647 milliseconds overrides this preference.
@@ -829,9 +842,8 @@ The refusal leaves the round number and inspection evidence unchanged.
   asking again. Manual attendees retain separate access controls.
 - PR reviewers can use existing repository configuration. Desktop stops before launching a PR revision
   with changed CLI or MCP startup configuration or an incomplete configuration scan.
-- **Round 1 waits** until each hidden reviewer has joined or failed to, so a fast reviewer does not answer alone. Each
-  reviewer has four minutes from its own start to join; the preparation of the
-  checkouts come before that.
+- **Round 1 waits** until each hidden reviewer has joined, failed or been dismissed. You can adjust the join
+  timeout in Settings → Automation & Review.
 - **The meeting's details** (its chip in the strip above the terminal) show each seat: joining, in the meeting, failed or
   left, with **Peek** to look at its terminal, **Retry** to start it again (it joins from the next round), **Dismiss**, and **Stop** for all of them. A
   seat that fails says why.

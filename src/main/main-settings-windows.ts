@@ -11,6 +11,10 @@
  */
 import { GIT_BUSY_MESSAGE } from './tool-tabs.js'
 import {
+  type ScheduleLimits,
+  scheduleLimitsError,
+} from './schedule-limits.js'
+import {
   type TieredReviewSettings,
   validateTierCapacity,
 } from './tiered-review-settings.js'
@@ -77,6 +81,9 @@ import { isReopenShortcut } from './desktop-config.js'
 import {
   isMeetingMaxRounds,
   isMeetingRoundTimeoutMinutes,
+  isMeetingSeatMinutes,
+  type MeetingSeatOverride,
+  meetingSeatOverride,
 } from './meeting-settings.js'
 import { isMinorDeferralRounds } from './review-deferral.js'
 import {
@@ -465,6 +472,8 @@ export interface DesktopSettingsSnapshot extends DesktopPreferences, ReviewerUsa
   cliAutoUpdate: CopilotAutoUpdateState
   codexUpdate: CodexUpdateState
   prReviewerTimeoutOverrideMs: number | null
+  meetingSeatJoinOverrideMs: MeetingSeatOverride
+  meetingSeatDeliveryOverrideMs: MeetingSeatOverride
   nativeCliUpdatesBlocked: ReturnType<typeof nativeCliUpdatesDisabledByEnvironment>
   resources: CopilotResourcesState
 }
@@ -474,7 +483,14 @@ export function copilotUserSettingsPath(): string {
   return join(configDirectory, 'settings.json')
 }
 
-function settingsPreferences(): DesktopPreferences {
+// The write queue stages preferences in memory before writing desktop.json. A prompt created
+// during that write must never capture a grace period that fails to reach disk.
+let previousScheduleLimits: ScheduleLimits | undefined
+export function currentScheduleLimits(): ScheduleLimits {
+  return previousScheduleLimits ?? desktopConfig.scheduleLimits
+}
+
+function settingsPreferences(scheduleLimits = currentScheduleLimits()): DesktopPreferences {
   return {
     closeBehavior: desktopConfig.closeBehavior,
     trayEnabled: desktopConfig.trayEnabled,
@@ -487,6 +503,7 @@ function settingsPreferences(): DesktopPreferences {
     reopenShortcut: desktopConfig.reopenShortcut,
     browserProfile: desktopConfig.browserProfile,
     browserOverrides: desktopConfig.browserOverrides,
+    scheduleLimits: { ...scheduleLimits },
     gitReadTimeoutSeconds: desktopConfig.gitReadTimeoutSeconds,
     gitFetchTimeoutSeconds: desktopConfig.gitFetchTimeoutSeconds,
     ...automationSchedule(desktopConfig),
@@ -494,6 +511,8 @@ function settingsPreferences(): DesktopPreferences {
     worktreeCleanup: desktopConfig.worktreeCleanup,
     meetingMaxRounds: desktopConfig.meetingMaxRounds,
     meetingRoundTimeoutMinutes: desktopConfig.meetingRoundTimeoutMinutes,
+    meetingSeatJoinMinutes: desktopConfig.meetingSeatJoinMinutes,
+    meetingSeatDeliveryMinutes: desktopConfig.meetingSeatDeliveryMinutes,
     meetingDiscussion: desktopConfig.meetingDiscussion,
     multipleDocuments: desktopConfig.multipleDocuments,
     maxSessionTabs: desktopConfig.maxSessionTabs,
@@ -553,6 +572,8 @@ export async function settingsSnapshot(): Promise<DesktopSettingsSnapshot> {
     cliAutoUpdate,
     codexUpdate: codexUpdateState,
     prReviewerTimeoutOverrideMs: reviewerTimeoutOverrideMs(),
+    meetingSeatJoinOverrideMs: meetingSeatOverride(process.env.COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS),
+    meetingSeatDeliveryOverrideMs: meetingSeatOverride(process.env.COPILOT_DESKTOP_MEETING_SEAT_DELIVERY_MS),
     nativeCliUpdatesBlocked: nativeCliUpdatesDisabledByEnvironment(process.env),
     resources: { ...copilotResources },
     update: updateController?.snapshot ?? {
@@ -601,6 +622,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     'reopenShortcut',
     'browserProfile',
     'browserOverrides',
+    'scheduleLimits',
     'gitReadTimeoutSeconds',
     'gitFetchTimeoutSeconds',
     ...AUTOMATION_FIELDS.map(field => field.key),
@@ -608,6 +630,8 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     'worktreeCleanup',
     'meetingMaxRounds',
     'meetingRoundTimeoutMinutes',
+    'meetingSeatJoinMinutes',
+    'meetingSeatDeliveryMinutes',
     'meetingDiscussion',
     'multipleDocuments',
     'maxSessionTabs',
@@ -649,6 +673,8 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     || ('worktreeCleanup' in values && !isWorktreeCleanupMode(values.worktreeCleanup))
     || ('meetingMaxRounds' in values && !isMeetingMaxRounds(values.meetingMaxRounds))
     || ('meetingRoundTimeoutMinutes' in values && !isMeetingRoundTimeoutMinutes(values.meetingRoundTimeoutMinutes))
+    || ('meetingSeatJoinMinutes' in values && !isMeetingSeatMinutes(values.meetingSeatJoinMinutes))
+    || ('meetingSeatDeliveryMinutes' in values && !isMeetingSeatMinutes(values.meetingSeatDeliveryMinutes))
     || ('meetingDiscussion' in values && typeof values.meetingDiscussion !== 'boolean')
     || ('multipleDocuments' in values && typeof values.multipleDocuments !== 'boolean')
     || ('maxSessionTabs' in values && !isMaxSessionTabs(values.maxSessionTabs))
@@ -669,6 +695,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
 
   let before: DesktopPreferences | null = null
   let applied: DesktopPreferences | null = null
+  let stagedScheduleLimits: ScheduleLimits | undefined
   let updateChecksChanged = false
   let shortcutChanged = false
   let overridesChanged = false
@@ -688,6 +715,10 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
       )
     : null
   await persistReviewerSettings(requiredClis, (catalogs) => {
+    if ('scheduleLimits' in values) {
+      const error = scheduleLimitsError(values.scheduleLimits)
+      if (error) throw new Error(error)
+    }
     // A catalog probe or another queued write can change the lists and limits together.
     const limits = reviewerLimits(values, desktopConfig)
     const decreased = limits.reviewerListLimit < desktopConfig.reviewerListLimit
@@ -710,7 +741,14 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     }
     if (typeof values.multipleDocuments === 'boolean' && values.multipleDocuments !== multipleDocuments
       && projectToolService?.documentGitBusy()) throw new Error(GIT_BUSY_MESSAGE)
-    before = settingsPreferences()
+    // The previous queued write is already durable here, even if its caller is still
+    // returning from a reviewer-catalog save. Roll back to that committed group.
+    before = settingsPreferences(desktopConfig.scheduleLimits)
+    if ('scheduleLimits' in values) {
+      previousScheduleLimits = desktopConfig.scheduleLimits
+      stagedScheduleLimits = { ...values.scheduleLimits as ScheduleLimits }
+      desktopConfig.scheduleLimits = stagedScheduleLimits
+    }
     updateChecksChanged = typeof values.automaticUpdateChecks === 'boolean'
       && desktopConfig.automaticUpdateChecks !== values.automaticUpdateChecks
     shortcutChanged = typeof values.globalShortcutEnabled === 'boolean'
@@ -740,6 +778,8 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     // Open meetings keep their round limit; the round timeout applies from the next round.
     if (isMeetingMaxRounds(values.meetingMaxRounds)) desktopConfig.meetingMaxRounds = values.meetingMaxRounds
     if (isMeetingRoundTimeoutMinutes(values.meetingRoundTimeoutMinutes)) desktopConfig.meetingRoundTimeoutMinutes = values.meetingRoundTimeoutMinutes
+    if (isMeetingSeatMinutes(values.meetingSeatJoinMinutes)) desktopConfig.meetingSeatJoinMinutes = values.meetingSeatJoinMinutes
+    if (isMeetingSeatMinutes(values.meetingSeatDeliveryMinutes)) desktopConfig.meetingSeatDeliveryMinutes = values.meetingSeatDeliveryMinutes
     // Read when a round's reviews are all in, so it applies to open meetings from their next round.
     if (typeof values.meetingDiscussion === 'boolean') desktopConfig.meetingDiscussion = values.meetingDiscussion
     if (typeof values.multipleDocuments === 'boolean') desktopConfig.multipleDocuments = values.multipleDocuments
@@ -779,22 +819,27 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     }
     if (shortcutChanged) applyGlobalShortcut(desktopConfig.globalShortcutEnabled)
     updateTrayVisibility()
-    applied = settingsPreferences()
+    applied = settingsPreferences(desktopConfig.scheduleLimits)
   }, () => {
     // Settings reads this in-memory config, so an unsaved change would otherwise
     // keep showing, keep taking effect, and be written by the next save.
     // When applying the change threw partway, undo whatever it had set.
     if (!before) return
-    Object.assign(desktopConfig, preferenceRollback(before, applied ?? settingsPreferences(), settingsPreferences()))
+    const current = settingsPreferences(desktopConfig.scheduleLimits)
+    Object.assign(desktopConfig, preferenceRollback(before, applied ?? current, current))
+    if ('scheduleLimits' in values) previousScheduleLimits = undefined
     if (shortcutChanged) applyGlobalShortcut(desktopConfig.globalShortcutEnabled)
     updateTrayVisibility()
     broadcastSettingsPreferences()
   })
+  // A later queued save may already be staging its own group. Only publish ours.
+  if (desktopConfig.scheduleLimits === stagedScheduleLimits) previousScheduleLimits = undefined
   broadcastSettingsPreferences()
   // Only a committed preference change may wake automatic work.
   const scheduleChanged = AUTOMATION_FIELDS.some(({ key }) => key in values)
   if (scheduleChanged) automations?.setSchedule(automationSchedule(desktopConfig))
-  if (scheduleChanged || overridesChanged || isReopenShortcut(values.reopenShortcut) || REVIEWER_LIMIT_FIELDS.some(({ key }) => key in values)) broadcastState()
+  if (scheduleChanged || 'scheduleLimits' in values || overridesChanged || isReopenShortcut(values.reopenShortcut)
+    || REVIEWER_LIMIT_FIELDS.some(({ key }) => key in values)) broadcastState()
   if (typeof values.multipleDocuments === 'boolean') await changeDocumentMode(values.multipleDocuments)
   if (maxTabsChanged) { syncWorkspaceState(); broadcastState(); refreshMenus() }
   if (desktopControlChanged) {

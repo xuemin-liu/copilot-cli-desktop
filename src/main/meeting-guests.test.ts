@@ -1652,6 +1652,25 @@ test('a co-work guest can answer its held original or its follow-up without repl
   assert.doesNotMatch(toHost.at(-1)!.text, /No discussion reply in time/)
 })
 
+test('a slow managed reviewer can join beyond ordinary invitation expiry, unless revoked or restarted', async () => {
+  const { hub, mailbox, timers, call } = meeting()
+  hub.start({ tabId: 'tab-host', title: 'Host', folder: null }, { topic: 'Test', post: 'Plan', changes: null })
+  const ordinary = mailbox.invite('K7QF', 'Guest', null).seat
+  const slow = mailbox.invite('K7QF', 'Claude Code', null, { managed: true }).seat
+  const late = mailbox.invite('K7QF', 'Codex', null, { managed: true }).seat
+  timers.advance(59 * 60_000)
+  mailbox.sweep()
+  assert.match(ordinary.closed ?? '', /expired/)
+  assert.equal(slow.closed, null)
+  const restored = new GuestMailbox(timers)
+  restored.restore(JSON.parse(mailbox.serialize()))
+  assert.equal(restored.seat(slow.id)?.closed, MANAGED_SEAT_RESTARTED)
+  assert.match(await call(slow, 'next'), /Plan/)
+  mailbox.close(late.id, 'This reviewer did not join in time.')
+  assert.match(await call(late, 'next'), /did not join in time/)
+  assert.deepEqual(hub.views()[0]!.participants.map(p => p.tabId), [slow.id])
+})
+
 test('a guest joins with its first next, reviews, pages a long patch, votes, and hears that the meeting closed', async () => {
   const { hub, mailbox, call, toHost } = meeting()
   hub.start({ tabId: 'tab-host', title: 'fix login race', folder: 'D:\\api' }, { topic: 'login', post: 'Plan v1', changes: null })

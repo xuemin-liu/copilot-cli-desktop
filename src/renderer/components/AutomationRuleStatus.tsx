@@ -108,7 +108,7 @@ export function AutomationRuleStatus({ rule, ...nav }: Navigation & { rule: Auto
     <p role="status"><strong>Status</strong> · {automationSummary(rule)}</p>
     {source && <p>{source.message}{source.retryAt !== undefined && <> · Next poll eligible <Timestamp at={source.retryAt}/></>}</p>}
     {rule.exhaustedOnUpgrade && <p>Review this previously exhausted rule before enabling Automatic again.</p>}
-    <p>Last successful poll · {rule.lastPollAt === undefined ? 'None recorded' : <Timestamp at={rule.lastPollAt}/>}</p>
+    <p>Last successful poll for this revision · {rule.lastPollAt === undefined ? 'None recorded' : <Timestamp at={rule.lastPollAt}/>}</p>
     {workers}
     {reviewers && <p>Shared reviewers · {reviewers.used} of {reviewers.limit} seats in use · {reviewers.needed === null
       ? 'Group size unavailable' : <>{reviewers.needed} needed to start</>}

@@ -45,6 +45,7 @@ import {
   codexSessionsRoot,
 } from './agent-cli.js'
 import { sessionCliLabel } from './session-cli.js'
+import { formatMeetingSeatTimeout } from './meeting-settings.js'
 import { withNativeCliUpdatePreference } from './cli-update-preferences.js'
 import { killProcessTree } from './process-tree.js'
 import {
@@ -703,7 +704,7 @@ export async function launchMeetingReviewerSeatNow(
     const joinMs = meetingSeatJoinMs()
     const timer = setTimeout(() => {
       meetingSeatJoinTimers.delete(generation)
-      if (!meetingReviewers.failSeat(seat, generation, `It did not join the meeting within ${Math.max(1, Math.round(joinMs / 60_000))} minute(s). Look at its tab with Peek, then Retry or Dismiss.`)) return
+      if (!meetingReviewers.failSeat(seat, generation, `It did not join the meeting within ${formatMeetingSeatTimeout(joinMs)}. Look at its tab with Peek, then Retry or Dismiss.`)) return
       void releaseMeetingReviewerSeat(seat, 'This reviewer did not join in time.', { keepTab: true }).then(() => { settleMeetingReviewerGate(group); broadcastState() })
     }, joinMs)
     timer.unref?.()
