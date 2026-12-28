@@ -10,7 +10,7 @@ import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {GithubPollBudget} from './workflow-followups.js'
 import {WorkflowAutomations,AutomationLaunchRefused,ProjectCapacityRefused,deliveryScopeKey,type AutomationHost} from './workflow-automations.js'
-import {AssignmentMemory,assignmentStillCurrent,readAutomationEvents} from './workflow-automation-source.js'
+import {AssignmentMemory,AssignmentScan,assignmentStillCurrent,readAutomationEvents} from './workflow-automation-source.js'
 import {GithubReadFailed} from './workflow-github.js'
 import {WorkflowSourceError} from './wsl-workflow-source.js'
 import {AutomationSessionCloses} from './automation-session-close.js'
@@ -18,6 +18,7 @@ import {WorkflowDeliveries} from './workflow-deliveries.js'
 import {createTab, EMPTY_TABS_STATE} from './session-tab-machine.js'
 import type {CompletedDelivery,LiveDelivery} from './issue-delivery-workers.js'
 const head='a'.repeat(40)
+const issueList='repos/owner/repo/issues?assignee=viewer&state=open&sort=updated&direction=desc&per_page=100&page=1'
 async function fixture(action:(h:Awaited<ReturnType<typeof setup>>)=>Promise<void>):Promise<void>{const h=await setup();try{await action(h)}finally{h.close();await rm(h.dir,{recursive:true,force:true})}}
 async function setup(){
   const dir=await mkdtemp(join(tmpdir(),'workflow-rules-')),path=join(dir,'rules.sqlite')
@@ -36,7 +37,7 @@ async function setup(){
       if(path==='repos/owner/repo/commits/main')return {sha:head}
       if(path.endsWith('/check-runs?per_page=100'))return [{check_runs:checks}]
       if(path.endsWith('/issues/events?per_page=100'))return [assignments]
-      if(path==='repos/owner/repo/issues?assignee=viewer&state=open&per_page=100')return [issue.state==='open'&&issue.assignees.some(a=>a.id===8)?[{...issue}]:[]]
+      if(path===issueList)return issue.state==='open'&&issue.assignees.some(a=>a.id===8)?[{...issue}]:[]
       if(path==='repos/owner/repo/issues/1/events?per_page=100')return [assignments]
       if(path==='repos/owner/repo/issues/1')return issue
       throw new Error('Unexpected fixture path')
@@ -378,7 +379,7 @@ for(const nextIntake of [false,true])test(nextIntake
   const second={...h.issue,number:2,body:'Unchanged'},third={...second,number:3,body:'New issue'}
   const issues=[h.issue,second]
   h.host.api=async(path,paged)=>{
-    if(path.includes('/issues?assignee='))return [issues]
+    if(path===issueList)return issues
     if(path.endsWith('/issues/2'))return second
     if(path.endsWith('/issues/3'))return third
     return api(path.replace(/\/issues\/[23]\/events/,'/issues/1/events'),paged)
@@ -1029,7 +1030,7 @@ function issueQueue(h:Awaited<ReturnType<typeof setup>>){
   const api=h.host.api
   const issues=new Map<number,typeof h.issue & {actor:number}>()
   h.host.api=async(path,paged)=>{
-    if(path===issueList)return [[...issues.values()].filter(i=>i.state==='open'&&i.assignees.some(a=>a.id===8))]
+    if(path===issueList)return [...issues.values()].filter(i=>i.state==='open'&&i.assignees.some(a=>a.id===8))
     const number=Number(/\/issues\/(\d+)/.exec(path)?.[1])
     const issue=issues.get(number)
     if(!issue)return api(path,paged)
@@ -2308,8 +2309,8 @@ for(const free of [3,4])test('parallel Linux delivery requests share '+free+' se
     owner:(project==='one'?'1':'2').repeat(64),
     api:async(path,paged)=>{
       if(path===issueList){
-        const [issues]=await h.host.api(path,paged) as {number:number}[][]
-        return [issues!.filter(issue=>issue.number===(project==='one'?1:2))]
+        const issues=await h.host.api(path,paged) as {number:number}[]
+        return issues.filter(issue=>issue.number===(project==='one'?1:2))
       }
       return h.host.api(path,paged)
     },
@@ -2797,21 +2798,6 @@ for(const mode of ['preview','automatic'] as const)for(const pauseAgain of [fals
     assert.equal(h.launches(),mode==='automatic'?1:0)
   }))
 
-test('a resumed poll reports the assigned issue limit and retries when the count drops',async()=>fixture(async h=>{
-  const assign=issueQueue(h)
-  await assignedRule(h)
-  await h.store.setPaused(true)
-  const issues=Array.from({length:31},(_,i)=>assign(i+1))
-  await h.store.setPaused(false)
-  await h.store.tick()
-  assert.match(h.store.rules()[0]!.health,/30 open issues/)
-  assert.equal(h.store.previews().length,0)
-  for(const issue of issues.slice(1))issue.state='closed'
-  h.advance();await h.store.tick()
-  assert.equal(h.store.rules()[0]!.health,'automatic')
-  assert.equal(h.launches(),1)
-}))
-
 test('global/project pause persists and resume baselines accumulated CI events',async()=>fixture(async h=>{
   await h.store.configure('project','owner/repo','default-ci',['actions']);await h.store.setMode(h.store.rules()[0]!.id,'automatic')
   await h.store.setPaused(true);assert.equal(h.interrupts(),1);h.reopen();assert.equal(h.store.paused('project'),true)
@@ -3221,7 +3207,7 @@ for(const phase of ['intake','dispatch'] as const)test(`failed ${phase} read can
   assert.equal(h.store.rules()[0]!.mode,'off');assert.equal(h.store.rules()[0]!.revision,revision)
   await h.store.tick();assert.equal(h.launches(),0)
 }))
-for(const result of ['success','failure','limit'])test(`a late poll ${result} preserves one outage and the latest source error`,async()=>fixture(async h=>{
+for(const result of ['success','failure','explained'])test(`a late poll ${result} preserves one outage and the latest source error`,async()=>fixture(async h=>{
   const assign=issueQueue(h)
   await assignedRule(h)
   const launch=barrier(),poll=barrier()
@@ -3234,8 +3220,7 @@ for(const result of ['success','failure','limit'])test(`a late poll ${result} pr
   const first=h.store.tick()
   await flush()
   h.advance()
-  if(result==='limit')for(let i=2;i<=31;i++)assign(i)
-  h.block(async()=>{await poll.wait;if(result==='failure')throw new Error('Offline')})
+  h.block(async()=>{await poll.wait;if(result==='failure')throw new Error('Offline');if(result==='explained')throw new WorkflowSourceError('Sign in again')})
   const pending=h.store.tick()
   try{
     await flush()
@@ -3246,7 +3231,7 @@ for(const result of ['success','failure','limit'])test(`a late poll ${result} pr
     launch.release();await first
     assert.equal(h.store.rules()[0]!.health,'source unavailable')
   }finally{launch.release();poll.release();await Promise.all([first,pending])}
-  assert.match(h.store.rules()[0]!.health,result==='limit'?/30 open issues/:/source unavailable/)
+  assert.match(h.store.rules()[0]!.health,result==='explained'?/Sign in again/:/source unavailable/)
   let retries=0
   h.host.api=async()=>{retries++;throw new Error('Still offline')}
   await h.store.tick()
@@ -3262,6 +3247,9 @@ for(const result of ['success','failure','limit'])test(`a late poll ${result} pr
 for(const result of ['open','closed','unreadable'])test(`a reserved WSL delivery rechecks its ${result} issue during list backoff`,async()=>fixture(async h=>{
   const assign=issueQueue(h),held=barrier(),branch='desktop-fix-issue-1-abcdef'
   const explicitReads:(boolean|undefined)[]=[]
+  let unlisted=false
+  const listed=h.host.api
+  h.host.api=async(path,paged)=>{if(unlisted&&path===issueList)throw new WorkflowSourceError('The list failed');return listed(path,paged)}
   h.host.source=async(_project,_repository,_owner,explicit)=>{
     explicitReads.push(explicit)
     return {api:h.host.api,owner:'1'.repeat(64)}
@@ -3284,9 +3272,9 @@ for(const result of ['open','closed','unreadable'])test(`a reserved WSL delivery
   try{
     await flush()
     assert.equal(h.store.previews()[0]!.state,'launching')
-    for(let i=2;i<=31;i++)assign(i)
+    unlisted=true
     h.advance();await h.store.tick()
-    assert.match(h.store.rules()[0]!.health,/30 open issues/)
+    assert.equal(h.store.rules()[0]!.health,'The list failed')
     explicitReads.length=0
     if(result==='closed')issue.state='closed'
     const api=h.host.api
@@ -3301,12 +3289,13 @@ for(const result of ['open','closed','unreadable'])test(`a reserved WSL delivery
   assert.deepEqual(explicitReads,[false],'the guard never requests manual access')
   assert.equal(checks,1)
   assert.equal(h.store.previews()[0]!.state,result==='open'?'started':'uncertain')
-  assert.match(h.store.rules()[0]!.health,/30 open issues/)
+  assert.equal(h.store.rules()[0]!.health,'The list failed')
 }))
 
-test('a successful manual one-issue recheck cannot clear the full-list limit',async()=>fixture(async h=>{
+test('a successful manual one-issue recheck cannot clear a failed list',async()=>fixture(async h=>{
   const assign=issueQueue(h)
-  const {take}=await assignedRule(h)
+  let unlisted=false
+  const {take}=await assignedRule(h,path=>{if(unlisted&&path===issueList)throw new WorkflowSourceError('The list failed')})
   h.host.ready=()=>false
   assign(1);await h.store.tick()
   h.host.ready=()=>true
@@ -3315,9 +3304,9 @@ test('a successful manual one-issue recheck cannot clear the full-list limit',as
   const first=h.store.startPreview(h.store.previews()[0]!.id)
   try{
     await flush()
-    for(let i=2;i<=31;i++)assign(i)
+    unlisted=true
     h.advance();await h.store.tick()
-    assert.match(h.store.rules()[0]!.health,/30 open issues/)
+    assert.equal(h.store.rules()[0]!.health,'The list failed')
   }finally{held.release();await first}
   assert.equal(h.launches(),1)
   h.advance();await h.store.tick()
@@ -3675,7 +3664,7 @@ test('an assignment is asked about again without reading the default branch\'s c
     if(path==='user')return {id:8,login:'viewer'}
     if(path==='repos/owner/repo')return {default_branch:branch}
     if(path==='repos/owner/repo/commits/main')return {sha:head}
-    if(path.includes('issues?'))return [[issue()]]
+    if(path.includes('issues?'))return [issue()]
     if(path.includes('/issues/1/events?'))return [[{id:assignment,event:'assigned',actor:{id:actor},assignee:{id:8},created_at:'2026-12-01T00:00:00Z'}]]
     if(path==='repos/owner/repo/issues/1')return issue()
     throw new Error('Unexpected GitHub read '+path)
@@ -3695,7 +3684,6 @@ test('an assignment is asked about again without reading the default branch\'s c
   assert.equal(await assignmentStillCurrent(api,'owner/repo',{...event!,key:'github/owner/repo/pull/1'}),false)
 })
 
-const issueList='repos/owner/repo/issues?assignee=viewer&state=open&per_page=100'
 /** The fixture's rule on automatic, with the paths it reads. `intercept` can answer in place of the fixture. */
 async function assignedRule(h:Awaited<ReturnType<typeof setup>>,intercept:(path:string)=>unknown=()=>undefined):Promise<{paths:string[];take:()=>string[]}>{
   const paths:string[]=[],api=h.host.api
@@ -3878,13 +3866,13 @@ test('an issue that changes between the two lists stays uncertain',async()=>fixt
 
 test('the title and text of a certain issue are still the current ones',async()=>fixture(async h=>{
   h.assign(5)
-  const memory=new AssignmentMemory((()=>{let time=0;return()=>time+=200_000})())
-  const read=(reuse:boolean)=>readAutomationEvents(h.host.api,'owner/repo','assigned-issue',undefined,{memory,reuse})
-  const [first]=await read(true)
-  await read(true)
+  const memory=new AssignmentMemory((()=>{let time=0;return()=>time+=130_000})()),scan=new AssignmentScan()
+  const read=async()=>{const events=await readAutomationEvents(h.host.api,'owner/repo','assigned-issue',undefined,{memory,scan});scan.commit();return events}
+  const [first]=await read()
+  await read()
   const reads=h.reads()
   h.issue.title='New title'
-  const [later]=await read(true)
+  const [later]=await read()
   assert.equal(h.reads()-reads,5)
   assert.match(later!.body,/^Issue #1: New title\n/)
   assert.deepEqual({...later,body:''},{...first,body:''})
@@ -3934,7 +3922,7 @@ test('a slow reading that finishes after a newer one reports the newer assignmen
 
 test('a list whose pages shift hides no issue, also when the person selects Start',async()=>fixture(async h=>{
   let lists=0,hide=false
-  const {take}=await assignedRule(h,path=>path===issueList&&(++lists,hide)?[[]]:undefined)
+  const {take}=await assignedRule(h,path=>path===issueList&&(++lists,hide)?[]:undefined)
   h.host.ready=()=>false
   h.advance();h.assign(5)
   lists=0
@@ -3959,7 +3947,7 @@ for(const [what,answer] of [
   let removed=false
   const second={...h.issue,number:2}
   await assignedRule(h,path=>{
-    if(path===issueList)return [removed?[second]:[h.issue,second]]
+    if(path===issueList)return removed?[second]:[h.issue,second]
     if(path===issueEvents(2))return [[{id:Date.parse(h.issue.updated_at),event:'assigned',actor:{id:7},assignee:{id:8},created_at:new Date(Date.parse(h.issue.updated_at)).toISOString()}]]
     if(path.endsWith('/issues/2'))return second
     if(removed&&path.endsWith('/issues/1'))return answer(h.issue)
@@ -4001,7 +3989,7 @@ test('events of many issues are read four at a time, and one failure fails the r
   let open=0,most=0,calls=0,broken=false
   const api:typeof h.host.api=async(path,paged)=>{
     calls++
-    if(path===issueList)return [issues]
+    if(path===issueList)return issues
     const number=/issues\/(\d+)\/events/.exec(path)?.[1]
     if(!number)return h.host.api(path,paged)
     most=Math.max(most,++open)

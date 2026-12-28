@@ -405,7 +405,7 @@ async function automaticWslIssue({ project, rules, answers, github }: Awaited<Re
   const issue={number:1,repository_url:'https://api.github.com/repos/owner/repo',title:'Bug',assignees:[{id:8}],state:'open',updated_at:new Date().toISOString()}
   const api=async(path:string)=>{
     if(path==='users/assigner')return {id:7,login:'assigner'}
-    if(path.includes('issues?'))return [assigned?[issue]:[]]
+    if(path.includes('issues?'))return assigned?[issue]:[]
     if(path.includes('/events?'))return [[{id:1,event:'assigned',actor:{id:7},assignee:{id:8},created_at:new Date(Date.now()+5000).toISOString()}]]
     if(path.endsWith('/issues/1'))return issue
     return github.api(path)
@@ -519,7 +519,7 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
       updated_at: new Date().toISOString(), state: 'open',
       ...(closed && number === 1 ? { state:'closed', state_reason:'completed', closed_at:closedAt } : {}),
     })
-    if (path.includes('issues?')) return [assigned ? Array.from({length:slots+1},(_,i)=>issue(i+1)).filter(i=>i.state==='open') : []]
+    if (path.includes('issues?')) return assigned ? Array.from({length:slots+1},(_,i)=>issue(i+1)).filter(i=>i.state==='open') : []
     const number = Number(path.match(/\/issues\/(\d+)/)?.[1])
     if (path.includes('/events?')) return [[{ id:number, event:'assigned', actor:{id:7}, assignee:{id:8}, created_at:new Date(Date.now()+5000).toISOString() }]]
     if (path === 'repos/owner/repo/issues/' + number) return issue(number)
