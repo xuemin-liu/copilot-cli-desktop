@@ -117,7 +117,7 @@ interface Options {
    */
   wslTerminalRoot?(profileId: string, ownerId: string | undefined, started?: string): Promise<string | undefined>
   reserveWslTerminal?(profileId: string, ownerId: string | undefined, started?: string): () => void
-  session(id: string): (SessionToolsPolicy & { workspaceProfileId: string; status: string; browserProfileId?: string; sessionCwd?: string | null; launchWorktreePath?: string; wslWorktree?: { path: string } }) | undefined
+  session(id: string): (SessionToolsPolicy & { workspaceProfileId: string; status: string; title?: string; browserProfileId?: string; sessionCwd?: string | null; launchWorktreePath?: string; wslWorktree?: { path: string } }) | undefined
   currentSession(): string | null
   currentProject?(): string | null
   activateProject?(id: string, ownerId?: string): Promise<unknown>
@@ -142,6 +142,7 @@ interface Options {
 
 /** Owns project tabs and browser lifetimes. Only explicit add/select restores a runtime. */
 export class ProjectToolService {
+  private snapshotSequence = 0
   private readonly global: GlobalTools
   private readonly projects = new Map<string, PanelProject>()
   private readonly groups = new Map<string, Group>()
@@ -409,7 +410,7 @@ export class ProjectToolService {
     const connections = [...this.bridges].flatMap(([sessionId, bridge]) => bridge.connected && sessionId === document?.sessionId
       ? [{ sessionId, profileId: bridge.profileId, pageId: bridge.pageId }] : [])
     const global: GlobalTools = document ? { browserProfileId: this.global.browserProfileId, overrides: this.global.overrides, tabs: [] } : this.global
-    return structuredClone({ global, projects, connections, ...this.launcherOptions() })
+    return this.snapshot(global, projects, connections)
   }
 
   showDocument(profileId: string, width?: number): void { this.project(profileId, width) }
@@ -830,7 +831,22 @@ export class ProjectToolService {
     this.syncConnections()
     const connections: BrowserConnection[] = [...this.bridges].filter(([, bridge]) => bridge.connected)
       .map(([sessionId, bridge]) => ({ sessionId, profileId: bridge.profileId, pageId: bridge.pageId }))
-    return structuredClone({ global: this.global, projects: [...this.projects.values()].map(({ layouts: _layouts, revisions: _revisions, ...view }) => view), connections, ...this.launcherOptions() })
+    const projects = [...this.projects.values()].map(({ layouts: _layouts, revisions: _revisions, ...view }) => view)
+    return this.snapshot(this.global, projects, connections)
+  }
+  private snapshot(global: GlobalTools, projects: ProjectTools[], connections: BrowserConnection[]): ToolsState {
+    const state = structuredClone({ sequence: ++this.snapshotSequence, global, projects, connections, ...this.launcherOptions() })
+    // Match the actual page after document filtering. Neither the tab's saved owner nor the
+    // session in front identifies the caller on a shared page.
+    const markTest = (key: string, tabs: ToolTab[]): void => {
+      const test = this.groups.get(key)?.browser.testActivity
+      if (!test) return
+      const tab = tabs.find(entry => entry.kind === 'browser' && entry.pageId === test.pageId)
+      if (tab) tab.browserTest = { sessionId: test.session?.id ?? null }
+    }
+    markTest(GLOBAL_TOOLS_KEY, state.global.tabs)
+    for (const project of state.projects) markTest(project.profileId, project.tabs)
+    return state
   }
   private save(notify = true): void {
     if (this.stopping) return
@@ -929,6 +945,7 @@ export class ProjectToolService {
           const opener = project!.tabs.find(entry => entry.pageId === openerId)
           if (opener) project!.tabs.push({ id: randomUUID(), kind: 'browser', title: 'Browser', ownerId: opener.ownerId, pageId })
         },
+        testActivityChanged: () => { if (!this.stopping) this.options.changed() },
         changed: () => this.reconcile(groupKey), endpointPath: join(this.options.userData, 'unused-project-control', randomUUID()) })
       browser.setBounds(null)
       group = { browser, generation: randomUUID() }
@@ -2504,6 +2521,7 @@ export class ProjectToolService {
     const { profileId, revision, globalRevision } = bridge
     const allowsPage = (id: number): boolean => this.bridgeAllowsPage(sessionId, profileId, id)
     return {
+      testSession: { id: sessionId, title: () => this.options.session(sessionId)?.title },
       allowsPage,
       active: () => bridge.pageId ?? 0,
       select: id => {

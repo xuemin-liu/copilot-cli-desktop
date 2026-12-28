@@ -17,6 +17,7 @@ import type { BrowserTestCondition, BrowserTestState, BrowserTestStep, BrowserTe
 import { defaultPopupSince, PopupAlternatives, TestPopups } from './browser-test-popups.js'
 import { BrowserTestNetwork } from './browser-test-network.js'
 import { capturedActivePage } from './browser-active-page.js'
+import { BrowserTestActivity, type TestSession } from './browser-test-activity.js'
 import { discoverAfterInspectionStatus, INPUT_ACK_TIMEOUT, inspectionStatus, redactTestEvidence, runBrowserTest, type TestObservation } from './browser-test-runner.js'
 import { TestConsoleWatch, type ConsoleSource } from './browser-test-console.js'
 import { bitmapRed, compareCapture, type TestCapture } from './browser-test-compare.js'
@@ -103,12 +104,14 @@ export interface ReaderRecorderHooks {
   recording(pageId: number): boolean
 }
 export interface BrowserCursor {
+  testSession?: TestSession
   active(): number
   allowsPage?(id: number): boolean
   select(id: number): void
   validate(): void
 }
 export interface BrowserReaderOptions {
+  testActivityChanged?: () => void
   pages: () => WebContents[]
   active: () => number
   select: (id: number) => void
@@ -136,6 +139,7 @@ export class BrowserReader {
   private busy = false
   private disposed = false
   private testPageId: number | null = null
+  private readonly activity = new BrowserTestActivity(() => this.options.testActivityChanged?.())
   private testOrigin: string | null = null
   private testBlocked = false
   private testUnexpectedDialog: string | null = null
@@ -270,6 +274,7 @@ export class BrowserReader {
     return !owner.isDestroyed() && !owner.isMinimized() && owner.isVisible()
   }
 
+  get testActivity() { return this.activity.current }
   testingPage(id: number): boolean { return this.testPageId === id }
   testingHidden(id: number): boolean { return this.testingPage(id) && !this.shown(id) }
 
@@ -310,6 +315,7 @@ export class BrowserReader {
     // A popup some other page opened is, for this run, just another page selected.
     if (stop?.reason === 'popup-selected' && stop.openerId !== this.testPageId) stop = { reason: 'page-selected', ...(stop.pageId !== undefined ? { pageId: stop.pageId } : {}) }
     if (stop && this.testAbort && !this.testAbort.signal.aborted && !this.testStop) this.testStop = stop
+    this.activity.clear()
     this.testAbort?.abort()
     this.testPageId = null
     this.testOrigin = null
@@ -370,6 +376,7 @@ export class BrowserReader {
     const sessionPage = capturedActivePage(cursor, () => this.options.active())
     const active = (): boolean => !this.disposed && !page.contents.isDestroyed() && this.testPageId === page.contents.id
       && sessionPage() === page.contents.id && cursor?.allowsPage?.(page.contents.id) !== false
+    const endActivity = this.activity.start(page.contents.id, signal, active, cursor?.testSession)
     let executionStarted = false
     try {
       if (visibilityRequired) {
@@ -429,6 +436,7 @@ export class BrowserReader {
           if (completed) this.testProgress.lastCompletedAction = structuredClone(completed)
         },
       }, AbortSignal.any([signal, this.testAbort.signal]))
+      endActivity()
       report.origin = origin
       if (this.testBlocked && report.status === 'failed' && !report.stop) report.stop = { reason: 'navigation-blocked' }
       report.testingEnabled = active() && this.testState.enabled
@@ -455,6 +463,7 @@ export class BrowserReader {
       }
       throw error
     } finally {
+      endActivity()
       owner.off('minimize', hidden)
       owner.off('hide', hidden)
       if (!visibilityRequired && throttled && !page.contents.isDestroyed()) page.contents.setBackgroundThrottling(true)
@@ -485,6 +494,7 @@ export class BrowserReader {
     const page: PageReader = { testNetwork: null, dialog: null, dialogRule: null, dragIntercepted: null, contents, sessions: new Map(), contexts: new Map(), frameWatchers: new Set(), requests: new Map(), ready: null, capture: 'starting', runtimeUsers: new RuntimeHolds((method, sessionId) => this.command(page, method, {}, sessionId)) }
     this.readers.set(contents.id, page)
     contents.debugger.on('detach', (_event: unknown, reason: string) => {
+      this.activity.clear(contents.id)
       // The page is closing: a run on it stops as closed, even before Electron reports the page destroyed.
       if (reason === 'target closed') { page.targetClosed = true; this.pageClosed(contents.id) }
       this.recorder?.detached(contents.id)

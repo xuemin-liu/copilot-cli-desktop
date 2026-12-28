@@ -50,7 +50,7 @@ if (!process.versions.electron) {
     })
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
     const address = `http://127.0.0.1:${server.address().port}`
-    await import('../dist/src/main/main.js')
+    const { projectTools } = await import('../dist/src/main/main.js')
     await app.whenReady()
     let win
     for (let index = 0; index < 150 && !win; index++) { win = BrowserWindow.getAllWindows().find(window => window.webContents.getURL().endsWith('index.html')); if (!win) await delay(100) }
@@ -173,6 +173,43 @@ if (!process.versions.electron) {
         assert.ok(layout.scrollWidth <= layout.width, 'toolbar fits without horizontal overflow')
       }
       await checkRow(420)
+      // A long name must leave the activity visible and the actual tab button clickable.
+      const tools = projectTools()
+      const longName = 'Browser with a long label '.repeat(4).trim()
+      const button = `[role="tab"][data-tab-id="${tab.id}"]`
+      await until(`document.querySelector('${button}').title.endsWith('/popout')`, 'page title reaches the strip')
+      const originalTitle = await ui(`document.querySelector('${button}').title`)
+      const tabWidth = () => ui(`document.querySelector('${button}').getBoundingClientRect().width`)
+      const idleWidth = await tabWidth()
+      await tools.action(p1.id, { type: 'metadata', id: tab.id, label: longName })
+      await until(`document.querySelector('${button}').title.endsWith(${JSON.stringify(longName)})`, 'tab renamed')
+      await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))')
+      const idleTitle = await ui(`document.querySelector('${button}').title`)
+      const beforeTestBounds = dockedPage.getBounds()
+      const browser = tools.resource(tab.resource).browser
+      const running = browser.reader.test({ description: 'Wait for a manual stop', expected: 'Stopped',
+        steps: [{ action: 'waitFor', selector: '#never', condition: 'visible' }, { action: 'assert', selector: '#note', condition: 'visible' }],
+      }, new AbortController().signal)
+      await until(`document.querySelector('${button} .browser-test-badge')`, 'docked test badge appears')
+      const badge = await ui(`(() => {
+        const tab = document.querySelector('${button}'), icon = tab.querySelector('.browser-test-badge')
+        const rect = icon.getBoundingClientRect()
+        return { name: tab.getAttribute('aria-label'), title: tab.title, visible: icon.checkVisibility() && rect.width > 0,
+          target: document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2) === tab,
+          label: tab.querySelector('.tab-label').textContent }
+      })()`)
+      assert.deepEqual(badge, { name: idleTitle + ' — Agent test running', title: idleTitle + ' — Agent test running',
+        visible: true, target: true, label: idleTitle })
+      await until(`document.querySelector('.browser-footer-status button')?.textContent === 'Stop test'`, 'Stop stays available')
+      assert.deepEqual(dockedPage.getBounds(), beforeTestBounds, 'the badge leaves the native viewport alone')
+      await writeFile(join(directory, 'running-test.png'), (await win.webContents.capturePage()).toPNG())
+      await tools.action(p1.id, { type: 'metadata', id: tab.id, label: '' })
+      await until(`document.querySelector('${button}').title === ${JSON.stringify(originalTitle + ' — Agent test running')}`, 'renaming preserves activity')
+      assert.equal(await tabWidth(), idleWidth, 'a short tab keeps its width when the badge appears')
+      await click('.browser-footer-status button')
+      assert.equal((await running).stop.reason, 'user-stopped')
+      await until(`document.querySelector('${button}').title === ${JSON.stringify(originalTitle)} && !document.querySelector('${button} .browser-test-badge')`, 'idle name restored')
+      await until('document.querySelector(".browser-test-report")', 'Stop preserves the last report')
       const panelAppearance = await appearance(ui, `${dockedPanel} .browser-toolbar`)
       await writeFile(join(directory, 'docked-toolbar.png'), (await win.webContents.capturePage()).toPNG())
       await ui('document.querySelector(\'[aria-label="Resize tools panel"]\').focus()')
@@ -516,8 +553,24 @@ if (!process.versions.electron) {
       assert.deepEqual(await appearance(code => childBar.executeJavaScript(code)), panelAppearance, 'the child popup has the panel toolbar')
       assert.equal(await childBar.executeJavaScript('typeof window.copilotDesktop'), 'undefined')
       const [, childHeight] = child.getContentSize()
-      child.setContentSize(200, childHeight)
-      await settled(() => childBar.executeJavaScript('innerWidth <= 202'), 'the child toolbar reaches its minimum width')
+      for (const width of [400, 320, 300, 280, 250, 200]) {
+        child.setContentSize(width, childHeight)
+        await settled(() => childBar.executeJavaScript(`Math.abs(innerWidth - ${width}) <= 2`), 'child toolbar width')
+        // Exercise the worst case in the app-owned toolbar without changing certificate permissions.
+        const fits = await childBar.executeJavaScript(`(() => {
+          const test = document.querySelector('#test-activity'), warning = document.querySelector('.browser-not-secure')
+          const error = document.querySelector('#error'), bar = document.querySelector('#toolbar')
+          test.hidden = warning.hidden = error.hidden = false
+          error.textContent = 'Page error'
+          const rect = id => document.getElementById(id).getBoundingClientRect()
+          const ok = bar.scrollWidth <= innerWidth && bar.scrollHeight <= 40 && rect('test-activity').width >= 14
+            && rect('address').width >= 32 && rect('more').right <= innerWidth && rect('return').right <= innerWidth
+          test.hidden = warning.hidden = error.hidden = true
+          error.textContent = ''
+          return ok
+        })()`)
+        assert.ok(fits, `badge, warning, error and controls fit a ${width}px toolbar`)
+      }
       // In the narrow layout a refused address still says why, and a blank one says what is missing.
       for (const [typed, reason] of [['file:///C:/secret', 'HTTP'], ['   ', 'Enter a web address']]) {
         child.focus(); childBar.focus()

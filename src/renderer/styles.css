@@ -2803,6 +2803,9 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .workspace-tabbar-host .tabbar-tabs { min-width:0; gap:3px; }
 .workspace-tabbar-host .tab { padding:0; min-width:0; max-width:240px; border-radius:5px; }
 .workspace-tabbar-host .tab > [role="tab"] { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+.workspace-tabbar-host .tab > [role="tab"]:has(.browser-tab-icon) { display:flex; align-items:center; gap:4px; }
+.workspace-tabbar-host .browser-tab-icon { flex:none; pointer-events:none; }
+.workspace-tabbar-host .browser-tab-icon:not(.browser-test-badge) { color:#929baa; }
 .workspace-tabbar-host .tabbar-actions { flex:none; gap:3px; }
 .workspace-tabbar-host .tabbar-actions button { width:auto; min-width:28px; height:30px; white-space:nowrap; }
 .workspace-tabbar-host .broadcasting { border-bottom:2px solid #d29922; }

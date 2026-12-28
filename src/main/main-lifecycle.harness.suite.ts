@@ -457,6 +457,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           setBounds(bounds) { lastBounds = bounds; }
           setOwner() {}
           get activeRecording() { return null; }
+          get testActivity() { return null; }
           sweepRecording() { return null; }
           syncWindows() {}
           followRecording() {}
