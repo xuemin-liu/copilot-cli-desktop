@@ -309,6 +309,9 @@ if (!process.versions.electron) {
         userData: directory,
         resolveTab: () => ({ ownerId: 'tab-1', detached: false }),
         canAccessSharedTab: () => true,
+        tabOwner: () => ({ ownerId: 'tab-1' }),
+        openReads: (profile, reader) => service.subscribe(reader, profile),
+        closeReads: (profile, reader) => service.unsubscribe(reader, profile),
         resolveRepoFolder: async (profile, sender, repo) => ({ folder: service.repoFolder(sender, profile, repo), name: 'alpha' }),
         readRepoStatus: async (profile, sender, repo) => {
           const status = await service.getStatus(sender, profile, repo)
@@ -1852,7 +1855,7 @@ ${point.missing}`)
         await until('!document.querySelector(".git-diff-add-notes").disabled', 'ready again')
         return (await ui('window.__inserted')).slice(before)
       }
-      assert.deepEqual(await addNotes({ result: 'sent' }, 'will appear on this diff'), [])
+      assert.deepEqual(await addNotes({ result: 'sent' }, 'will appear on its diff'), [])
       assert.deepEqual(await addNotes({ result: 'pasted' }, 'Check the terminal and press Enter'), [])
       assert.deepEqual(await addNotes({ result: 'changed' }, 'not submitted'), [])
       assert.deepEqual(await addNotes({ result: 'changed', typed: true }, 'It is shown above the terminal'), [])

@@ -4268,5 +4268,7 @@ shardedTest('Host Git notes verify staged edits beyond the whole-file preview', 
   await checkStagedNotes(h.fixture.root, PROFILE, repo.id, folder, {
     readRepoStatus: async () => status,
     readRepoDiff: (profile, sender, ...args) => h.service.getNotesDiff(sender, profile, ...args),
+    openReads: (profile, sender) => h.service.subscribe(sender, profile),
+    closeReads: (profile, sender) => h.service.unsubscribe(sender, profile),
   })
 })

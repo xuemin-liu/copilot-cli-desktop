@@ -2,6 +2,11 @@ import type { DiffNoteSide, GitDiffNote, GitNoteRef } from './git-diff-notes.js'
 
 export const MAX_PREVIOUS_EXPLANATIONS = 5
 
+/** What every explanation says. Its reader decides from the notes whether the change is right, without reading the code. */
+export const NOTE_CONTENT = 'Write for a person who does not read the code. In plain words and short sentences, say what behaves differently now, '
+  + 'what could break or who is affected, and how it was checked: name the test or command that was run in this session and its result, or write "Not tested". '
+  + 'Never claim a check that was not run, and do not run any just for the note. Start the title with the effect, not with a function or variable name.'
+
 export type GitNoteRefresh = { mode: 'uncovered' } | ({ mode: 'regenerate' } & GitNoteRef)
 export type GitNoteRefreshRequest = GitNoteRefresh & { diffHash: string }
 export type GitNoteRefreshScope = { contextId: string } & ({ mode: 'uncovered' } |

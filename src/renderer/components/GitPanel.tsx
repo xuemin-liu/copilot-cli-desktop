@@ -258,7 +258,7 @@ export async function applyGitNotesRequestOutcome(
   if (outcome.result === 'refused') { actions.setError(outcome.message); return }
   const unsent = outcome.result !== 'paste' && outcome.typed ? ' What you typed meanwhile was not sent. It is shown above the terminal.' : ''
   if (outcome.result === 'changed') {
-    actions.setError(`The session or the open file changed, so the request for ${path} was not submitted. Check the prompt box of “${targetTitle}” for leftover text.${unsent}`)
+    actions.setError(`The session changed, so the request for ${path} was not submitted. Check the prompt box of “${targetTitle}” for leftover text.${unsent}`)
     return
   }
   if (outcome.result === 'paste') {
@@ -269,7 +269,7 @@ export async function applyGitNotesRequestOutcome(
     return
   }
   actions.clearCursor()
-  if (outcome.result === 'sent') actions.setNotice(`Asked “${targetTitle}” to add AI notes for ${path}. They will appear on this diff.${unsent}`)
+  if (outcome.result === 'sent') actions.setNotice(`Asked “${targetTitle}” to add AI notes for ${path}. They will appear on its diff. You can look at something else meanwhile.${unsent}`)
   else actions.setNotice(`Added the request for ${path} to the prompt box of “${targetTitle}”, but could not confirm it there. Check the terminal and press Enter to send it.${unsent}`)
 }
 

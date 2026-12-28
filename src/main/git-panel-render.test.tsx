@@ -1397,7 +1397,7 @@ test('Add notes pastes only when nothing was typed and the panel still shows the
   }
   const sent = await run({ result: 'sent' })
   assert.equal(sent[0], 'clear')
-  assert.match(sent[1]!, /^notice:Asked “Claude”.*will appear on this diff/)
+  assert.match(sent[1]!, /^notice:Asked “Claude”.*will appear on its diff/)
   const landed = await run({ result: 'pasted' })
   assert.equal(landed.length, 2)
   assert.match(landed[1]!, /^notice:.*Check the terminal and press Enter to send it\.$/)

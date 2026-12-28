@@ -575,6 +575,11 @@ export class ProjectToolService {
     if (!tab || !this.rendersTab(profileId, id, senderId)) return null
     return { ownerId: tab.ownerId, detached: tab.detached === true }
   }
+  /** A Git tab's owner, also while its panel is hidden or another window takes it over. Null once it is closed. */
+  gitTabOwner(profileId: string, id: string): { ownerId: string | undefined } | null {
+    const tab = this.projects.get(profileId)?.tabs.find(entry => entry.id === id && entry.kind === 'git')
+    return tab ? { ownerId: tab.ownerId } : null
+  }
   /** Whether an eligible live session may read a shared workspace Git tab of `profileId`. */
   canAccessSharedTab(sessionId: string, profileId: string): boolean {
     const owner = this.ownerFor(sessionId, profileId)

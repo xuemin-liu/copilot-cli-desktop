@@ -10,10 +10,13 @@ import test from 'node:test'
 import { promisify } from 'node:util'
 import vm from 'node:vm'
 import { composeAddDiffNotesPrompt, composeLineQuestionPrompt, composeNoteQuestionPrompt, PROMPT_BUDGET } from './git-prompt.js'
+import { NOTE_CONTENT } from './git-note-refresh.js'
 import { GIT_NOTES_HELPER_PS, GIT_NOTES_HELPER_SH, gitNotesInstructions, handleGitNotesHttpRequest, readBoundedStdin, WSL_GIT_NOTES_GUIDE, type BoundedStdinStream } from './git-notes-helper.js'
 import { sessionBrowserAllowed, wslSessionToolsAllowed } from './session-tools-policy.js'
 import { sessionTaskDecision, type SessionTaskState } from './session-task.js'
 import { parseSessionCommand } from './wsl-session-command.js'
+
+const REQUEST = 'notes-' + 'a'.repeat(32)
 
 class FakeStdin extends EventEmitter implements BoundedStdinStream {
   isTTY?: boolean
@@ -88,10 +91,10 @@ test('composeNoteQuestionPrompt stays under PROMPT_BUDGET, preserves tail IDs/co
   assert.doesNotMatch(prompt, /ghp_123456789012345678901234567890123456/)
 
   const wslPrompt = composeAddDiffNotesPrompt({
-    repoName: 'demo', folder: '/home/u/demo', path: 'src/a.ts', staged: true, wsl: true,
+    contextId: REQUEST, repoName: 'demo', folder: '/home/u/demo', path: 'src/a.ts', staged: true, wsl: true,
   })
   assert.ok(wslPrompt.length <= PROMPT_BUDGET)
-  assert.match(wslPrompt, /sh "\$COPILOT_DESKTOP_GIT_NOTES_HELPER" current/)
+  assert.ok(wslPrompt.includes('sh "$COPILOT_DESKTOP_GIT_NOTES_HELPER" list ' + REQUEST))
   assert.match(wslPrompt, /Do NOT edit or add comments to any source code files/)
 })
 
@@ -116,7 +119,7 @@ test('a line question explains truncation without asking the CLI to stage change
 
 test('the request to add notes never asks the CLI to compare with a shortened path as if it were whole', () => {
   const step = (folder: string, path = 'src/a.ts') => {
-    const prompt = composeAddDiffNotesPrompt({ repoName: 'demo', folder, path, staged: false, wsl: true })
+    const prompt = composeAddDiffNotesPrompt({ contextId: REQUEST, repoName: 'demo', folder, path, staged: false, wsl: true })
     assert.ok(prompt.length <= PROMPT_BUDGET)
     assert.match(prompt, /Never copy secrets into notes\.$/, 'the end is never cut off')
     return prompt.split('\n').find(line => line.startsWith('2. '))!
@@ -134,9 +137,9 @@ test('the request to add notes never asks the CLI to compare with a shortened pa
   // Raw, a carriage return in a name would be an Enter in a terminal without bracketed paste.
   const name = 'src/odd\rname\n\t"x"\u007f\u0085.txt'
   for (const [folder, path] of [['/repo', name], ['/home/u/odd\rname', 'src/a.ts']] as const) {
-    const prompt = composeAddDiffNotesPrompt({ repoName: 'demo', folder, path, staged: false, wsl: true })
+    const prompt = composeAddDiffNotesPrompt({ contextId: REQUEST, repoName: 'demo', folder, path, staged: false, wsl: true })
     assert.doesNotMatch(prompt, /[^\n\x20-\x7e]/)
-    assert.equal(prompt.split('\n').length, composeAddDiffNotesPrompt({ repoName: 'demo', folder: '/repo', path: 'a', staged: false, wsl: true }).split('\n').length)
+    assert.equal(prompt.split('\n').length, composeAddDiffNotesPrompt({ contextId: REQUEST, repoName: 'demo', folder: '/repo', path: 'a', staged: false, wsl: true }).split('\n').length)
     assert.doesNotMatch(promptInsertText(prompt, false), /[\r\n]/, 'nothing presses Enter for the person')
   }
   assert.equal(JSON.parse(/matches the JSON string (".*") \(working tree\)/.exec(step('/repo', name))![1]!), name)
@@ -235,22 +238,24 @@ test('composeAddDiffNotesPrompt works without a Node process global (sandboxed r
   const body = source
     .replace(/^import .*$/gm, '')
     .replace(/^export /gm, '')
-  const sandbox = { redactDiagnosticText: (s: string) => s }
+  const sandbox = { redactDiagnosticText: (s: string) => s, NOTE_CONTENT, REQUEST }
   const out = vm.runInNewContext(
     `${body}
     ({
-      win: composeAddDiffNotesPrompt({ repoName: 'demo', folder: 'D:\\\\repo', path: 'src/a.ts', staged: false, platform: 'win32', wsl: false }),
-      wsl: composeAddDiffNotesPrompt({ repoName: 'demo', folder: '/home/u/repo', path: 'src/a.ts', staged: true, wsl: true }),
-      fallback: composeAddDiffNotesPrompt({ repoName: 'demo', folder: '/repo', path: 'src/a.ts', staged: false }),
+      win: composeAddDiffNotesPrompt({ contextId: REQUEST, repoName: 'demo', folder: 'D:\\\\repo', path: 'src/a.ts', staged: false, platform: 'win32', wsl: false }),
+      wsl: composeAddDiffNotesPrompt({ contextId: REQUEST, repoName: 'demo', folder: '/home/u/repo', path: 'src/a.ts', staged: true, wsl: true }),
+      fallback: composeAddDiffNotesPrompt({ contextId: REQUEST, repoName: 'demo', folder: '/repo', path: 'src/a.ts', staged: false }),
     })`,
     sandbox,
   ) as { win: string; wsl: string; fallback: string }
   assert.match(out.win, /powershell\.exe.*COPILOT_DESKTOP_GIT_NOTES_HELPER/)
-  assert.match(out.wsl, /sh "\$COPILOT_DESKTOP_GIT_NOTES_HELPER" current/)
-  assert.match(out.fallback, /sh "\$COPILOT_DESKTOP_GIT_NOTES_HELPER" current/)
+  for (const prompt of [out.wsl, out.fallback]) assert.ok(prompt.includes('sh "$COPILOT_DESKTOP_GIT_NOTES_HELPER" list ' + REQUEST))
   for (const prompt of [out.win, out.wsl, out.fallback]) {
     assert.ok(prompt.length <= 11_000)
     assert.match(prompt, /withheldReason.*Never guess line numbers/)
+    assert.ok(prompt.includes(`{"action":"add","contextId":"${REQUEST}"`))
+    assert.doesNotMatch(prompt, /HELPER" current/, 'the open file can be another one by then')
+    assert.ok(prompt.includes(NOTE_CONTENT))
     assert.match(prompt, /one focused note for each distinct changed hunk or logical code block/i)
     assert.match(prompt, /up to 50 notes per `add` call/i)
     assert.match(prompt, /Do NOT collapse multiple changes into a single file-wide summary note/i)
@@ -318,7 +323,7 @@ test('GIT_NOTES_HELPER_PS accepts add payloads without action and preserves UTF-
 test('refresh prompts use the scoped list and add pair on every bridge', () => {
   const contextId = 'refresh-' + 'b'.repeat(32)
   for (const platform of ['win32', 'linux'] as const) for (const wsl of [true, false]) {
-    const base = { repoName: 'demo', path: 'src/a.ts', folder: '/home/u/repo', staged: false, wsl, platform }
+    const base = { contextId, repoName: 'demo', path: 'src/a.ts', folder: '/home/u/repo', staged: false, wsl, platform }
     const prompt = composeAddDiffNotesPrompt({ ...base, refresh: { mode: 'uncovered', contextId } })
     assert.ok(prompt.includes('list ' + contextId))
     assert.ok(prompt.includes('"contextId":"' + contextId + '"'))
@@ -332,7 +337,8 @@ test('refresh prompts use the scoped list and add pair on every bridge', () => {
     assert.ok(single.length <= PROMPT_BUDGET)
   }
   for (const guide of [gitNotesInstructions('win32'), gitNotesInstructions('linux'), WSL_GIT_NOTES_GUIDE]) {
-    assert.match(guide, /list REFRESH_ID.*contextId to add/)
+    assert.match(guide, /inspect it with list ID and pass that exact ID as contextId to add/)
+    assert.ok(guide.includes(NOTE_CONTENT))
     assert.match(guide, /changed-note-reattach-first/)
   }
 })

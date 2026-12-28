@@ -3,9 +3,26 @@ import { setTimeout as delay } from 'node:timers/promises'
 
 // Also serialized into the Linux loopback provider. Only a fixed fixture reply and validated IDs enter the shell.
 export function diffQuestionReply(request) {
+  // Like a real answer to Add notes: read the diff by the ID of the request, then add a note to it. It waits before each step,
+  // so that the person has moved on by then.
+  function addNotesReply(contextId, results) {
+    const done = text => ({ role: 'assistant', content: text })
+    if (results.length > 1) return done(/n-[0-9a-f]{16}/.test(results[1]) ? 'Finished add-notes' : 'Add notes failed: ' + results[1].slice(0, 300))
+    if (results.length && !results[0].includes('return counter + 42')) return done('Add notes read another diff: ' + results[0].slice(0, 300))
+    const windows = process.platform === 'win32'
+    const helper = windows ? 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_GIT_NOTES_HELPER"' : 'sh "$COPILOT_DESKTOP_GIT_NOTES_HELPER"'
+    const wait = windows ? 'Start-Sleep 5; ' : 'sleep 5; '
+    const notes = JSON.stringify({ action: 'add', contextId,
+      notes: [{ side: 'new', startLine: 2, endLine: 2, title: 'The answer is 42 higher', body: 'Requested note. Not tested.' }] })
+    const command = wait + (results.length ? `'${notes}' | ${helper} add`.replace(/^/, windows ? '' : 'echo ') : `${helper} list ${contextId}`)
+    return { role: 'assistant', content: null, tool_calls: [{ id: 'call_notes_' + results.length, type: 'function',
+      function: { name: windows ? 'powershell' : 'bash', arguments: JSON.stringify({ command, description: 'Explain the test change in the Git panel' }) } }] }
+  }
   const messages = request.messages ?? []
   const index = messages.findLastIndex(m => m.role === 'user')
   const content = JSON.stringify(messages[index]?.content ?? '')
+  const requested = content.match(/ list (notes-[0-9a-f]{32})/)?.[1]
+  if (requested) return addNotesReply(requested, messages.slice(index + 1).filter(m => m.role === 'tool').map(m => JSON.stringify(m.content)))
   const key = content.match(/ask-(?:add|del|context|follow|note)/g)?.at(-1)
   if (!key) return
   const done = (text) => ({ role: 'assistant', content: text })
@@ -89,7 +106,7 @@ export async function checkDiffQuestions(win, tabId) {
     const kind = existing ? 'context' : follow ? 'add' : key.slice(4)
     const row = '.git-diff-row:has(> .git-diff-' + kind + ')'
     const scope = row + (existing ? ' .git-diff-note:has(.git-diff-note-body)' : '')
-    await click(scope + (follow ? ' .git-diff-note-actions button:first-child:enabled' : ' .git-diff-gutter:enabled'))
+    await click(scope + (follow ? ' .git-diff-note-actions button:nth-last-child(2):enabled' : ' .git-diff-gutter:enabled'))
     const editor = scope + (follow ? ' .git-diff-note-ask-form' : ' .git-diff-comment-editor')
     await wait('!!' + find(editor + ' textarea'), 'question editor')
     await ui(`(() => {
@@ -118,4 +135,41 @@ export async function checkDiffQuestions(win, tabId) {
   }
   assert.equal(await ui('document.querySelectorAll(".git-diff-note").length'), 4)
   assert.equal(await ui('document.querySelectorAll(".git-diff-comment").length'), 0)
+
+  // Add notes, then look at something else at once. The CLI still explains the file that was clicked.
+  await waitForIdle()
+  const service = gitDiffNotes()
+  const seen = []
+  const handle = service.handleCliRequest.bind(service)
+  service.handleCliRequest = async (tab, profile, owner, request) => {
+    const panel = await ui('!!document.querySelector(".git-panel")?.getBoundingClientRect().width')
+    const step = { action: request.action, id: request.contextId, panel }
+    seen.push(step)
+    try { return await handle(tab, profile, owner, request) } catch (error) { step.error = String(error); throw error }
+  }
+  const noteBody = '[...document.querySelectorAll(".git-diff-note-body")].some(node => node.textContent.includes("Requested note"))'
+  const entries = '[...document.querySelectorAll(".git-group[aria-label=Changes] .git-entry")]'
+  const clicked = await ui(`${entries}.findIndex(node => node.matches('[aria-current="true"], .git-entry-selected, [aria-selected="true"]') || /^a\\.txt/i.test(node.title))`)
+  assert.ok(await ui(entries + '.length') > 1, 'the check needs another changed file to look at')
+  const [{ repoId, senderId }] = [...service.activeContexts.values()]
+  await click('.git-diff-add-notes:enabled')
+  await ui(`${entries}[${clicked === 0 ? 1 : 0}].click()`)
+  await wait('!document.querySelector(".git-diff-lines")?.innerText.includes("return counter + 42")', 'another file in the panel')
+  await click('.session-git-toggle')
+  await wait('!document.querySelector(".git-panel")?.getBoundingClientRect().width', 'hidden Git panel')
+  // In WSL the hidden panel lets go of Git. This is what used to end the request.
+  const { wsl } = await import('../dist/src/main/main.js')
+  const profileId = await ui('window.copilotDesktop.getState().then(s => s.activeProfileId)')
+  const panelRead = wsl.git(profileId, senderId, 'status', [profileId, repoId])
+  if (panelRead) await assert.rejects(panelRead, /git-subscription-missing/)
+  assert.deepEqual(seen, [], 'the CLI had not read anything yet')
+  await wait(`window.copilotDesktop.getTabBacklog(${JSON.stringify(tabId)}).then(text => text.replace(/\\s/g, '').includes('Finishedadd-notes'))`, 'notes added while the panel is hidden', 90_000)
+  assert.deepEqual(seen.map(step => [step.action, step.panel, step.error]), [['list', false, undefined], ['add', false, undefined]])
+  assert.ok(seen.every(step => /^notes-[0-9a-f]{32}$/.test(step.id)))
+  service.handleCliRequest = handle
+  await click('.session-git-toggle')
+  await wait(entries + '.length > 1', 'file list again')
+  await ui(`${entries}[${clicked}].click()`)
+  await wait(noteBody, 'the requested note on the clicked file')
+  console.log('Add notes reached the clicked file through the real helper with another file open and the panel hidden')
 }
