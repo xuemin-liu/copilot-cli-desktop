@@ -29,7 +29,10 @@ interface Observation {
   eligible: boolean
   next: number
   sawOpen: boolean
+  releaseFailed?: boolean
 }
+/** The set of live sessions could not be read. No launch authority comes from this snapshot. */
+export class DeliveryCheckUnavailable extends Error {}
 export interface DeliveryPull { repository: string; number: number }
 export interface CompletedDelivery {
   closedAt: number
@@ -87,6 +90,7 @@ async function closure(host: AutomationHost, worker: Worker, current: () => bool
 export class IssueDeliveryWorkers {
   private readonly workers = new Map<string, Worker | null>()
   private readonly observations = new WeakMap<Process, Observation>()
+  releaseRetryAt: number | undefined
 
   constructor(private db: DatabaseSync, private host: AutomationHost) {
     db.exec(`CREATE TABLE IF NOT EXISTS issue_workers(
@@ -168,13 +172,20 @@ export class IssueDeliveryWorkers {
 
   /** Runs before dispatch even when every slot is taken. Never carry an earlier closure into a later idle interval. */
   async poll(now: number, allowed: (project: string) => boolean): Promise<void> {
-    const live = this.host.deliveries
-    if (!live) return
+    const deliveries = this.host.deliveries
+    if (!deliveries) return
+    let unavailable = false
+    const live = () => {
+      try { return deliveries() }
+      catch { unavailable = true; return [] }
+    }
+    const active: Observation[] = []
     const due: { delivery: LiveDelivery; observation: Observation }[] = []
     for (const delivery of live()) {
       const { tab, session } = delivery
       if (!allowed(tab.workspaceProfileId)) continue
       const observation = this.note(tab, session, 'poll')
+      if (observation?.eligible) active.push(observation)
       // An ineligible observation can never use a reply. Becoming eligible makes a fresh read due immediately.
       if (observation?.eligible && observation.next <= now) due.push({ delivery, observation })
     }
@@ -191,12 +202,14 @@ export class IssueDeliveryWorkers {
           timer = setTimeout(() => { expired = true; resolve(undefined) }, READ_TIMEOUT)
         })])
         if (!result || !valid()) return
-        if (result === 'open') { observation.sawOpen = true; return }
+        if (result === 'open') { observation.sawOpen = true; observation.releaseFailed = false; return }
         const { outcome, closedAt } = result
         const current = live().find(item => item.tab.id === tab.id && item.session === session)
         if (!current || this.note(current.tab, session, 'poll') !== observation) return
         // No await between the final checks and publication. A failed write must leave the slot occupied.
+        observation.releaseFailed = true
         if (this.db.prepare('UPDATE issue_workers SET outcome=? WHERE id=? AND outcome IS NULL').run(outcome, worker.id).changes !== 1) return
+        observation.releaseFailed = false
         worker.outcome = outcome
         this.host.changed()
         if (outcome === 'completed') this.host.deliveryCompleted?.(current, {
@@ -210,5 +223,10 @@ export class IssueDeliveryWorkers {
       } catch { /* Missing access, a sleeping distribution or a failed save affects this delivery alone. */ }
       finally { clearTimeout(timer) }
     }))
+    // A second live read can fail while other workers are still checking. Wait for all of them.
+    if (unavailable) throw new DeliveryCheckUnavailable()
+    // A failed release holds only that slot. Keep the normal per-worker polling deadline.
+    const retry = active.filter(o => o.releaseFailed).map(o => o.next)
+    this.releaseRetryAt = retry.length ? Math.min(...retry) : undefined
   }
 }
