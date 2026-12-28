@@ -60,8 +60,8 @@ test('reviewer settings validate both the entry and roster without collapsing a 
   assert.throws(() => validateReviewerEntries([rows[0], rows[0]]), /reviewer 2/)
   assert.throws(() => validateReviewerEntries([{ id: 'one', cli: 'antigravity', reasoningEffort: 'high' }]), /reviewer 1/)
   assert.throws(() => validateReviewerEntries([{ id: 'one', cli: 'copilot', model: '--effort' }]), /reviewer 1/)
-  assert.throws(() => validateReviewerEntries([]), /between 1 and 8/)
-  assert.throws(() => validateReviewerEntries(Array.from({ length: 9 }, (_, i) => ({ id: String(i), cli: 'copilot' }))), /between 1 and 8/)
+  assert.throws(() => validateReviewerEntries([]), /between 1 and 16/)
+  assert.throws(() => validateReviewerEntries(Array.from({ length: 17 }, (_, i) => ({ id: String(i), cli: 'copilot' }))), /between 1 and 16/)
 })
 
 test('model catalog prefetch reads each CLI with a model to check once', async () => {

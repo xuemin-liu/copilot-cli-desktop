@@ -99,6 +99,13 @@ function boundedInteger(value: unknown, label: string, min: number, max: number)
   return value
 }
 
+export function gitDiffReadArgs([profileId, repoId, entryId, staged, wholeFile]: unknown[]) {
+  if (typeof entryId !== 'string' || !ENTRY_ID.test(entryId)) throw new Error('Invalid file')
+  if (typeof staged !== 'boolean') throw new Error('Invalid diff side')
+  if (wholeFile !== undefined && wholeFile !== null && typeof wholeFile !== 'boolean') throw new Error('Invalid diff view')
+  return [profileIdArg(profileId), repoIdArg(repoId), entryId, staged, wholeFile === true] as const
+}
+
 export function registerGitIpc(deps: GitIpcDeps): void {
   const watched = new Set<number>()
   const guard = (event: GitIpcEvent, profileId: unknown): GitService => {
@@ -151,12 +158,7 @@ export function registerGitIpc(deps: GitIpcDeps): void {
   })
   handle('desktop:git-status', (service, event, profileId: unknown, repoId: unknown) =>
     service.getStatus(event.sender.id, profileIdArg(profileId), repoIdArg(repoId)))
-  handle('desktop:git-diff', (service, event, profileId: unknown, repoId: unknown, entryId: unknown, staged: unknown, wholeFile: unknown) => {
-    if (typeof entryId !== 'string' || !ENTRY_ID.test(entryId)) throw new Error('Invalid file')
-    if (typeof staged !== 'boolean') throw new Error('Invalid diff side')
-    if (wholeFile !== undefined && wholeFile !== null && typeof wholeFile !== 'boolean') throw new Error('Invalid diff view')
-    return service.getDiff(event.sender.id, profileIdArg(profileId), repoIdArg(repoId), entryId, staged, wholeFile === true)
-  })
+  handle('desktop:git-diff', (service, event, ...args) => service.getDiff(event.sender.id, ...gitDiffReadArgs(args)))
   const entryIdsArg = (value: unknown): string[] => {
     if (!Array.isArray(value) || value.length < 1 || value.length > 5_000) throw new Error('Invalid file selection')
     for (const id of value) if (typeof id !== 'string' || !ENTRY_ID.test(id)) throw new Error('Invalid file')

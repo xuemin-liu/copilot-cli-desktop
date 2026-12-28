@@ -282,6 +282,7 @@ Desktop's Git diff panel supports notebook-style explanatory notes stored outsid
 1. Inspect the currently open diff and existing notes first:
    ${helper} current${bashNote}
    This returns JSON with \`open\`, \`contextId\`, \`repoFolder\`, \`path\`, \`staged\`, \`sensitive\`, annotated diff lines (\`new:<line>\` / \`old:<line>\`), and \`notes\` (existing notes and Q&A threads).
+   If \`diff\` is null, report \`withheldReason\` or \`diffKind\` and stop. Never guess line numbers. \`sensitive\` indicates a sensitive path. \`truncated\` indicates a limit on the display, verification or annotated output.
 2. Avoid duplicates: inspect \`notes\` from \`current\` and skip any lines or code blocks that already have an anchored note. Desktop also skips overlapping ranges on the same side as \`already-noted\`.
 3. Add one focused note per distinct changed hunk or logical code block (do NOT collapse the whole diff into a single summary note or stop after one note). Pass up to 50 notes in a single \`add\` call (for larger diffs, send additional \`add\` calls of up to 50 notes each, calling \`current\` again if needed). Use exact line numbers from \`current\` (\`side: "new"\` for \`new:<line>\` lines; \`side: "old"\` only for deleted \`old:<line>\` lines) and keep each \`startLine\`–\`endLine\` tight to its changed block without spanning unrelated hunks:
    Write a JSON payload to ${tempPath} (or pipe on stdin):
@@ -303,6 +304,7 @@ Never modify source code files when asked to add diff notes or answer a note que
 1. current — Inspect the currently open diff in the Git panel and its existing notes.
    sh "$COPILOT_DESKTOP_GIT_NOTES_HELPER" current
    Returns open, contextId, repoFolder, path, staged, sensitive, annotated diff lines, and existing notes.
+   If diff is null, report withheldReason or diffKind and stop. Never guess line numbers. sensitive indicates a sensitive path. truncated indicates a limit on the display, verification or annotated output.
 2. add — Add one focused note per distinct changed hunk or logical code block that does NOT already have an anchored note (avoid duplicates; do not collapse the whole diff into one summary note or stop after one note). Pass up to 50 notes in a single add call (for larger diffs, send additional add calls of up to 50 notes each, calling current again if needed). Use exact line numbers from current (side "new" for new:<line>; side "old" only for deleted old:<line>) and keep each startLine–endLine tight without spanning unrelated hunks or overlapping other notes.
    Pass a UTF-8 JSON file on Linux storage (e.g. /tmp/git-notes.json) or pipe JSON on stdin:
    {"contextId":"<contextId>","notes":[{"side":"new","startLine":12,"endLine":18,"title":"Guard invalid input","body":"Why this validation block is written this way."},{"side":"new","startLine":42,"endLine":50,"title":"Retry transient error","body":"Why this retry block is written this way."}]}

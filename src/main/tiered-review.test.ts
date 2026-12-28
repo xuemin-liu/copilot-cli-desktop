@@ -1,3 +1,4 @@
+import { hiddenSlotError } from './reviewer-capacity.js'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -47,7 +48,7 @@ test('old desktop settings inherit Existing and tier assignments are independent
   const saved = normalizeDesktopConfig({ tieredReview: settings })
   assert.deepEqual(saved.tieredReview.reviewers, reviewers)
   assert.deepEqual(saved.reviewerEntries, old.reviewerEntries)
-  assert.throws(() => validateTieredReview({ ...settings, concurrency: 9 }), /concurrency/)
+  assert.throws(() => validateTieredReview({ ...settings, concurrency: 17 }), /concurrency/)
   assert.throws(() => tieredReviewPlan({ ...settings, tier: 'max' }), /Assign a checker/)
 })
 
@@ -171,7 +172,7 @@ test('Linux checker keeps grounded decisions and reports incomplete symbol cover
   Object.assign(worker, { input: Promise.resolve(prepared) })
   const client = { call: (request: Extract<import('./wsl-protocol.js').WslRequest,{op:'tier-context'}>) =>
     worker.request('/tmp', null!, request) } as unknown as WslClient
-  const runs = new TieredReviews(() => 2, () => {})
+  const runs = new TieredReviews(plan => hiddenSlotError(0, 2, plan.concurrency), () => {})
   const plan = tieredReviewPlan({ ...settings, tier: 'balanced', checker: { ...reviewers[0]!, id: 'verify' } })
   runs.start('project', url, plan, {
     prepare: async () => ({ ...source, checkerContext: wslCheckerContext(client, () => {}), dispose: () => worker.close() }),
@@ -193,7 +194,7 @@ test('Linux checker keeps grounded decisions and reports incomplete symbol cover
 test('a checker quote mismatch keeps independently grounded decisions and marks the run degraded', async () => {
   const plan = tieredReviewPlan({ ...settings, tier: 'balanced', checker: { ...reviewers[0]!, id: 'verify' } })
   const twoFindings = JSON.stringify({ findings: [finding, { ...finding, failure: 'An independent operation fails' }] })
-  const runs = new TieredReviews(() => 2, () => {})
+  const runs = new TieredReviews(plan => hiddenSlotError(0, 2, plan.concurrency), () => {})
   runs.start('project', url, plan, {
     prepare: async () => input(),
     verify: async () => true,
@@ -212,7 +213,7 @@ test('a checker quote mismatch keeps independently grounded decisions and marks 
 
 test('partial failures and a moved base leave observed findings visible', async () => {
   let high = 0, active = 0, holdsFirstWave = false
-  const runs = new TieredReviews(() => 2, () => {})
+  const runs = new TieredReviews(plan => hiddenSlotError(0, 2, plan.concurrency), () => {})
   runs.start('project', url, tieredReviewPlan(settings), {
     prepare: async () => input(),
     verify: async exact => sameTieredRevision(exact, { ...revision, base: 'c'.repeat(40) }),
@@ -245,8 +246,8 @@ test('partial failures and a moved base leave observed findings visible', async 
 test('shared admission rejects missing capacity and retains the reservation across the checker handoff', async () => {
   const plan = tieredReviewPlan({ ...settings, tier: 'balanced', checker: { ...reviewers[0]!, id: 'verify' } })
   let free = 1
-  const runs = new TieredReviews(() => free - runs.slots(), () => {})
-  assert.throws(() => runs.start('project', url, plan, null!), /1 are free/)
+  const runs = new TieredReviews(plan => hiddenSlotError(runs.slots(), free, plan.concurrency), () => {})
+  assert.throws(() => runs.start('project', url, plan, null!), /0\/1 hidden reviewer slots.*2 more requested/)
   free = 2
   let started = 0
   runs.start('project', url, plan, {
@@ -267,7 +268,7 @@ test('shared admission rejects missing capacity and retains the reservation acro
 
 test('cancellation during preparation disposes an input that completed after cancellation', async () => {
   let disposed = false
-  const runs = new TieredReviews(() => 2, () => {})
+  const runs = new TieredReviews(plan => hiddenSlotError(0, 2, plan.concurrency), () => {})
   const id = runs.start('project', url, tieredReviewPlan(settings), {
     async prepare() { await delay(10); return input(async () => { disposed = true }) },
     verify: async () => { throw new Error('Should not verify') },
@@ -281,7 +282,7 @@ test('cancellation during preparation disposes an input that completed after can
 
 test('checker cancellation retains findings and timeout stops queued seats', async () => {
   const plan = tieredReviewPlan({ ...settings, tier: 'max', checker: { ...reviewers[0]!, id: 'verify' } })
-  const runs = new TieredReviews(() => 2, () => {})
+  const runs = new TieredReviews(plan => hiddenSlotError(0, 2, plan.concurrency), () => {})
   const id = runs.start('project', url, plan, {
     prepare: async () => input(),
     verify: async () => true,
@@ -296,7 +297,7 @@ test('checker cancellation retains findings and timeout stops queued seats', asy
   assert.equal(candidate(runs).phase, 'cancelled')
   assert.equal(candidate(runs).checker?.state, 'cancelled')
   assert.equal(candidate(runs).findings[0]?.sources.length, 3)
-  const history = new TieredReviews(() => 1, () => {})
+  const history = new TieredReviews(plan => hiddenSlotError(0, 1, plan.concurrency), () => {})
   history.start('project', url, { ...plan, concurrency: 1, timeoutMs: 20 }, {
     prepare: async () => input(),
     verify: async () => true,

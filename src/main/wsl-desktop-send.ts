@@ -5,6 +5,8 @@ import type { WslProbe, WslPromptStatus } from './wsl-protocol.js'
 import type { PtySession } from './pty-session.js'
 
 export const wslPromptRelays = new WeakMap<PtySession, WslPromptRelay>()
+// Git questions can run without meetings. Keep their receipt checks separate from scheduled send eligibility.
+export const wslGitQuestionRelays = new WeakMap<PtySession, WslPromptRelay>()
 
 function validStatus(s: WslPromptStatus | null): s is WslPromptStatus {
   return !!s && typeof s.identity === 'string' && /^[a-f0-9]{64}$/.test(s.identity)

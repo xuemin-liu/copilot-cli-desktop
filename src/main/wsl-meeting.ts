@@ -253,12 +253,12 @@ export class WslMeeting implements WslRelayEndpoint {
     try { return await this.dispatch(value, signal) } finally { this.requesting-- }
   }
 
-  private join(tab: { title: string; tag: string }, id: string, role: string | null, offset: number): string | null {
+  private join(tab: { title: string; tag: string }, id: string, role: string | null, offset: number, reserved = false): string | null {
     if (!this.deps.isOpen(id) || this.deps.isChat?.(id)) return `There is no open meeting ${id}.`
     // Neither an invitation nor joining by ID grants access to changes.
     const { seat } = this.mailbox.invite(id, tab.title, role, { wsl: true, granted: false })
     this.mailbox.setDesktopTag(seat, tab.tag)
-    const failure = this.deps.join(seat)
+    const failure = this.deps.join(seat, reserved)
     if (failure) {
       this.mailbox.close(seat.id, failure)
       return failure
@@ -285,7 +285,7 @@ export class WslMeeting implements WslRelayEndpoint {
     if (value.command === 'accept') {
       if (!this.deps.ready() || !this.invitation || this.host?.external || this.seat?.closed === null
         || this.starting || value.offset <= this.consumed) return refuse('No live invitation. Stop and ask the host to retry in Desktop.')
-      const error = this.invitation.accept(value.invitation, value.offset, (id, role) => this.join(tab, id, role, value.offset))
+      const error = this.invitation.accept(value.invitation, value.offset, (id, role) => this.join(tab, id, role, value.offset, true))
       return error ? refuse(error) : this.joined(this.seat!)
     }
     if (this.invitation?.pending) return refuse('A Desktop invitation is pending. Finish it before using other meeting commands.')

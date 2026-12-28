@@ -54,6 +54,7 @@ interface Host {
   paused(id:string):boolean
   allowed(id:string,workspace:string,settings?:string):boolean
   capacity(id:string,repository:string,number:number):boolean
+  reviewerCapacityError?(listSize?:number):string|null
   confirm(project:string,url:string,body:string,current:()=>boolean):Promise<boolean>
   changed():void
 }
@@ -147,6 +148,8 @@ export class LinuxReviewJobs {
   async startQueued(project:string,url:string,owner:string,workspace:string,current:()=>boolean) {
     if (!current()) return
     const {repository,number}=parseGithubPullUrl(url)
+    const capacity = this.host.reviewerCapacityError?.()
+    if (capacity) throw new ReviewCapacityBusy(capacity)
     if (this.budget.limited() || !this.host.capacity(project,repository,number))
       throw new ReviewCapacityBusy('Waiting for Linux reviewer capacity.')
     try {
@@ -194,6 +197,8 @@ export class LinuxReviewJobs {
       || !this.host.allowed(project,target.workspace,target.settings)
       || this.has(repository,number))
       throw new Error('Check GitHub identity, Linux reviewer capacity, existing reservations and automatic work.')
+    const capacity = this.host.reviewerCapacityError?.(target.reviewers.length)
+    if (capacity) throw new ReviewCapacityBusy(capacity)
     if (!this.host.capacity(project,repository,number)) throw new ReviewCapacityBusy('Waiting for Linux reviewer capacity.')
     const previous=this.list().find(job=>job.id===id)
     const key=keyOf(checked)
@@ -314,9 +319,12 @@ export class LinuxReviewJobs {
           'Review limit reached. Check the PR.','needs-input')
         return
       }
+      const capacity = this.host.reviewerCapacityError?.(target.reviewers.length)
+      if (capacity) { this.note(job, capacity, 'blocked'); return }
       if (!this.host.capacity(job.project,repository,number)) return
       guard()
       this.running.set(job.id,{project:job.project,stop(){stopped=true;worker?.close()}})
+      this.host.changed()
       const fresh=async()=>{
         const checked=await read()
         if (keyOf(checked)!==key) throw new Error('PR input changed.')
@@ -398,7 +406,7 @@ export class LinuxReviewJobs {
       } else if (limited) this.note(job,'GitHub rate limit reached. Review polling will resume in five minutes.','blocked')
       else this.note(job,'Start WSL, run gh auth login, check project trust and fetch both PR branches.','blocked')
     } finally {
-      this.running.delete(job.id)
+      if (this.running.delete(job.id)) this.host.changed()
       this.polling.delete(job.id)
     }
   }

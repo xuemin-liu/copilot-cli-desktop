@@ -22,7 +22,7 @@ export function diffCommentKey(line: NumberedDiffLine): string | null {
   return null
 }
 
-interface DiffCommentDraft { key: string; text: string; diff: GitDiff; scope: string; pending: 'send' | 'paste' | null }
+interface DiffCommentDraft { key: string; text: string; diff: GitDiff; scope: string; pending: 'send' | 'ask' | 'paste' | null; retry?: boolean }
 
 /** The panel owns one edit, including the interval while the terminal is confirming a paste. */
 export function createCommentDraft() {
@@ -47,20 +47,20 @@ export function createCommentDraft() {
       if (!draft?.pending) update({ scope, diff, key, text, pending: null })
     },
     edit(text: string) {
-      if (draft && !draft.pending) update({ ...draft, text })
+      if (draft && !draft.pending) update({ ...draft, text, retry: false })
     },
     cancel() {
       if (!draft?.pending) update(null)
     },
-    async submit(send: (text: string) => Promise<boolean>, action: 'send' | 'paste' = 'send') {
+    async submit(send: (text: string) => Promise<boolean>, action: 'send' | 'ask' | 'paste' = 'send') {
       if (!draft?.text.trim() || draft.pending) return
       const pending = { ...draft, pending: action }
       update(pending)
       let sent = false
       try {
-        sent = await send(pending.text)
+        sent = await send(action === 'ask' ? pending.text.trim() : pending.text)
       } finally {
-        if (draft === pending) update(sent ? null : { ...pending, pending: null })
+        if (draft === pending) update(sent ? null : { ...pending, pending: null, retry: action === 'ask' })
       }
     },
   }
@@ -90,6 +90,8 @@ export interface DiffCommentsProps {
   refreshing?: boolean
   /** `text` null removes the comment. Return false to keep an unaccepted draft open. */
   onChange(key: string, anchor: DiffCommentAnchor, text: string | null): boolean | void
+  onAskLine?(anchor: DiffCommentAnchor, question: string): Promise<boolean>
+  askUnavailable?: string | undefined
   onAddToPrompt?(anchor: DiffCommentAnchor, text: string): Promise<boolean>
   onSend?(anchor: DiffCommentAnchor, text: string): Promise<boolean>
   sendUnavailable?: string | undefined
@@ -102,7 +104,7 @@ export function createNoteDrafts() {
   const listeners = new Set<() => void>()
   const notify = (): void => { for (const listener of listeners) listener() }
   let asking: string | null = null
-  const questions = new Map<string, { text: string; sending: boolean }>()
+  const questions = new Map<string, { text: string; sending: boolean; retry?: boolean }>()
   return {
     subscribe(listener: () => void) {
       listeners.add(listener)
@@ -133,7 +135,7 @@ export function createNoteDrafts() {
           questions.delete(id)
           if (asking === id) asking = null
         } else if (current) {
-          questions.set(id, { text: current.text, sending: false })
+          questions.set(id, { text: current.text, sending: false, ...(!sent && current === pending && { retry: true }) })
         }
         notify()
       }
@@ -146,7 +148,9 @@ export interface DiffNotesProps {
   items: readonly GitDiffNote[]
   refreshing?: boolean
   canAsk: boolean
-  manualOnly?: boolean
+  manual?: boolean
+  busy?: boolean
+  onRetry?(noteId: string, questionId: string): void
   askUnavailable?: string | undefined
   onAsk(noteId: string, question: string): Promise<boolean>
   onDeleteNote(noteId: string): void
@@ -168,7 +172,7 @@ function DiffEditorInput({ label, placeholder, text, hint, pending, onEdit, onEn
   onEdit(text: string): void; onEnter(): void; onConfirm(): void; onCancel(): void
 }): JSX.Element {
   const id = useId()
-  const shortcuts = pending === 'send' ? 'Sending…' : pending === 'paste' ? 'Adding to prompt…'
+  const shortcuts = pending === 'send' || pending === 'ask' ? 'Sending…' : pending === 'paste' ? 'Adding to prompt…'
     : `${hint} · Shift+Enter or Alt+Enter for a new line · Esc to cancel`
   return (
     <>
@@ -211,41 +215,59 @@ function noteRangeLabel(note: GitDiffNote): string {
   return note.startLine === note.endLine ? `${prefix} ${note.startLine}` : `${prefix}s ${note.startLine}–${note.endLine}`
 }
 
+function keepDiffFocus(element: HTMLElement | null): void {
+  // The browser may drop focus to the body when the send button becomes disabled.
+  if (element && (document.activeElement === document.body || element.contains(document.activeElement))) {
+    element.focus({ preventScroll: true })
+  }
+}
+
 function NoteCard({ note, notes, drafts }: {
   note: GitDiffNote
   notes: DiffNotesProps
   drafts: ReturnType<typeof createNoteDrafts>
 }): JSX.Element {
+  const card = useRef<HTMLSpanElement>(null)
   const read = () => drafts.question(note.id)
   const draft = useSyncExternalStore(drafts.subscribe, read, read)
   const asking = useSyncExternalStore(drafts.subscribe, drafts.asking, drafts.asking) === note.id
   const question = draft?.text ?? ''
   const sending = draft?.sending ?? false
-  const hint = notes.refreshing ? 'Refreshing diff…' : !notes.canAsk ? notes.askUnavailable ?? 'Open an eligible CLI session first'
-    : `Enter or ${confirmKey} to ${notes.manualOnly ? 'paste for review in the CLI' : 'confirm and send'}`
+  const busy = sending || notes.busy || note.thread.some(message => message.sending)
+  const label = note.kind === 'question' ? 'Question' : 'AI Note'
+  const manual = !!notes.manual && note.kind !== 'question'
+  const unavailable = note.stale || note.unanchored ? 'Select a current line to ask about this code.'
+    : notes.canAsk || manual ? undefined : notes.askUnavailable ?? 'Open a docked Copilot session first.'
+  const hint = notes.refreshing ? 'Refreshing diff…' : unavailable ??
+    `Enter or ${confirmKey} to ${manual ? 'add to prompt for review in the CLI' : 'confirm and send'}`
   const onToggleAsk = (): void => drafts.toggle(note.id)
   const submit = (): void => {
-    if (!notes.refreshing && notes.canAsk) void drafts.submit(note.id, notes.onAsk)
+    if (busy || notes.refreshing || unavailable) return
+    void drafts.submit(note.id, async (id, text) => {
+      const accepted = await notes.onAsk(id, text)
+      if (accepted && !manual) keepDiffFocus(card.current)
+      return accepted
+    })
   }
   return (
-    <span className={`git-diff-note${note.stale ? ' git-diff-note-stale' : ''}`} role="note" aria-label={`AI Note on ${noteRangeLabel(note)}`}
+    <span ref={card} tabIndex={-1} className={`git-diff-note${note.stale ? ' git-diff-note-stale' : ''}`} role="note" aria-label={`${label} on ${noteRangeLabel(note)}`}
       onMouseDown={event => event.stopPropagation()} onClick={event => event.stopPropagation()}>
       <span className="git-diff-note-head">
-        <span className="git-diff-note-badge">AI Note</span>
+        <span className="git-diff-note-badge">{label}</span>
         <span className="git-diff-note-range">{noteRangeLabel(note)}</span>
         {note.title && <span className="git-diff-note-title">{note.title}</span>}
         {note.stale && <span className="git-diff-note-stale-tag">Diff changed</span>}
         <span className="git-diff-note-actions">
-          <button type="button" disabled={sending || notes.refreshing || !notes.canAsk}
-            title={notes.canAsk ? 'Ask a follow-up question about this note' : notes.askUnavailable ?? 'Open an eligible CLI session first'}
-            onClick={onToggleAsk}>{asking ? 'Close' : 'Ask'}</button>
-          <button type="button" disabled={sending || notes.refreshing} title="Remove this AI note"
+          <button type="button" disabled={busy || notes.refreshing || !!unavailable}
+            title={unavailable ?? 'Ask a follow-up question about this line'}
+            onClick={onToggleAsk}>{asking ? 'Close' : note.thread.length ? 'Ask follow-up' : 'Ask'}</button>
+          <button type="button" disabled={busy || notes.refreshing} title={note.kind === 'question' ? 'Remove this question and its conversation' : 'Remove this AI note and its conversation'}
             onClick={() => notes.onDeleteNote(note.id)}>Remove</button>
         </span>
       </span>
-      <span className="git-diff-note-body">{note.body}</span>
+      {note.body && <span className="git-diff-note-body">{note.body}</span>}
       {note.thread.length > 0 && (
-        <span className="git-diff-note-thread">
+        <span className="git-diff-note-thread" aria-live="polite">
           {note.thread.map(msg => (
             <span key={msg.id} className={`git-diff-note-msg git-diff-note-msg-${msg.role}`}>
               <span className="git-diff-note-msg-head">
@@ -253,10 +275,16 @@ function NoteCard({ note, notes, drafts }: {
                 {msg.role === 'user' && msg.status === 'pending' && (
                   <>
                     <span className="git-diff-note-pending">
-                      {msg.deliveryState === 'submitted' ? 'Sent — waiting for CLI reply…'
-                        : sending && msg === note.thread.at(-1) ? 'Preparing question…' : 'Pasted — press Enter in CLI to send'}
+                      {msg.sending ? 'Sending…' : msg.deliveryState === 'submitted' ? 'Sent — waiting for CLI reply…'
+                        : msg.deliveryState === 'manual' ? 'Manual submission. Waiting for a CLI reply.'
+                        : msg.diffHash ? 'Submission unconfirmed. Check the CLI prompt before retrying.' : 'Submission unconfirmed. Check the CLI prompt.'}
                     </span>
-                    <button type="button" className="git-diff-note-remove-q" disabled={sending || notes.refreshing}
+                    {!msg.sending && msg.deliveryState === 'prepared' && msg.diffHash && notes.onRetry && (
+                      <button type="button" className="git-diff-note-retry" disabled={busy || notes.refreshing || !notes.canAsk || !!unavailable}
+                        title={unavailable ?? notes.askUnavailable ?? 'Retry this question once the original prompt is empty'}
+                        onClick={() => notes.onRetry?.(note.id, msg.id)}>Retry</button>
+                    )}
+                    <button type="button" className="git-diff-note-remove-q" disabled={busy || notes.refreshing}
                       title="Remove this pending question"
                       onClick={() => notes.onDeleteQuestion(note.id, msg.id)}>Remove</button>
                   </>
@@ -270,14 +298,14 @@ function NoteCard({ note, notes, drafts }: {
       {asking && (
         <span className="git-diff-note-ask-form" onMouseDown={event => event.stopPropagation()} onClick={event => event.stopPropagation()}>
           <DiffEditorInput label={`Ask a question about ${noteRangeLabel(note)}`} placeholder="Ask why this is coded this way…"
-            text={question} pending={sending ? notes.manualOnly ? 'paste' : 'send' : null} onEdit={text => drafts.edit(note.id, text)}
+            text={question} pending={sending ? manual ? 'paste' : 'send' : null} onEdit={text => drafts.edit(note.id, text)}
             hint={hint}
-            onCancel={onToggleAsk} onEnter={submit} onConfirm={submit} />
+            onCancel={() => { if (!busy) onToggleAsk() }} onEnter={submit} onConfirm={submit} />
           <span className="git-diff-comment-actions">
-            <button type="button" disabled={sending || notes.refreshing || !question.trim() || !notes.canAsk}
+            <button type="button" disabled={busy || notes.refreshing || !question.trim() || !!unavailable}
               title={hint}
-              onClick={() => void submit()}>{sending ? 'Sending…' : 'Confirm & Send'}</button>
-            <button type="button" disabled={sending} onClick={onToggleAsk}>Cancel</button>
+              onClick={submit}>{sending ? 'Sending…' : manual ? 'Add to prompt' : draft?.retry ? 'Retry' : 'Confirm & Send'}</button>
+            <button type="button" disabled={busy} onClick={onToggleAsk}>Cancel</button>
           </span>
         </span>
       )}
@@ -285,7 +313,8 @@ function NoteCard({ note, notes, drafts }: {
   )
 }
 
-function CommentEditor({ draft, comments, anchor, existing }: {
+function CommentEditor({ draft, comments, anchor, existing, onSent }: {
+  onSent(): void
   draft: ReturnType<typeof createCommentDraft>; comments: DiffCommentsProps; anchor: DiffCommentAnchor; existing: boolean
 }): JSX.Element | null {
   const edit = useSyncExternalStore(draft.subscribe, draft.read, draft.read)
@@ -300,24 +329,44 @@ function CommentEditor({ draft, comments, anchor, existing }: {
     const add = comments.onAddToPrompt
     if (!blocked && add) void draft.submit(async value => comments.onChange(key, anchor, value) !== false && add(anchor, value.trim()), 'paste')
   }
-  const send = (): void => {
-    const ask = comments.onSend
-    if (!blocked && ask) void draft.submit(value => ask(anchor, value.trim()))
+  const inline = comments.onAskLine
+  const reason = comments.askUnavailable ?? (!inline ? 'Open a docked Copilot session first.'
+    : comments.refreshing ? 'Wait for the diff to refresh.' : !text.trim() ? 'Enter a question first.' : undefined)
+  const ask = (): void => {
+    if (blocked || !inline || reason) return
+    void draft.submit(async question => {
+      const accepted = await inline(anchor, question)
+      if (accepted) onSent()
+      return accepted
+    }, 'ask')
   }
-  const hint = comments.refreshing ? 'Refreshing diff…' : comments.onSend ? 'Enter to send to Copilot' : comments.sendUnavailable ?? 'Open a Copilot session to send'
+  // The panel offers the original CLI-only shortcut only when there is no reply helper.
+  const direct = comments.onSend
+  const enter = (): void => {
+    if (blocked) return
+    if (direct) void draft.submit(value => direct(anchor, value.trim()))
+    else ask()
+  }
+  const hint = comments.refreshing ? 'Refreshing diff…'
+    : direct ? 'Enter to send to Copilot and read the reply in the CLI'
+      : inline && !comments.askUnavailable ? 'Enter to ask inline'
+        : comments.sendUnavailable ?? reason ?? 'Open a Copilot session to send'
   return (
     <span className="git-diff-comment-editor">
       <DiffEditorInput label="Comment on this line" placeholder="Ask a question or suggest a change"
         text={text} pending={pending} onEdit={draft.edit} hint={`${hint} · ${confirmKey} to save`}
-        onEnter={send} onConfirm={save} onCancel={draft.cancel} />
+        onEnter={enter} onConfirm={save} onCancel={draft.cancel} />
       <span className="git-diff-comment-actions">
         <button type="button" disabled={blocked} onClick={save} title={`Save this comment (${confirmKey})`}>Save</button>
+        <button type="button" className="git-diff-ask" disabled={blocked || !!reason} onClick={ask}
+          title={reason ?? 'Ask Copilot and read the answer on this line (Enter)'}>{pending === 'ask' ? 'Sending…' : edit.retry ? 'Retry' : 'Ask'}</button>
         <button type="button" disabled={blocked || !comments.onAddToPrompt} onClick={addToPrompt}
           title={comments.promptUnavailable ?? 'Save this comment and put it in the CLI prompt without sending'}>Add to prompt</button>
         <button type="button" disabled={sending} onClick={draft.cancel} title="Discard the edit (Esc)">Cancel</button>
         {existing && <button type="button" disabled={comments.refreshing || sending} title="Remove this comment"
           onClick={() => { if (comments.onChange(key, anchor, null) !== false) draft.cancel() }}>Remove</button>}
       </span>
+      {reason && !sending && reason !== hint && <span className="git-diff-ask-hint" role="status">{reason}</span>}
     </span>
   )
 }
@@ -471,7 +520,8 @@ export function GitDiffView({ diff, comments, notes, cursor, onCursor, navigatio
                 <span className="git-diff-code">{line.text === '' ? ' ' : line.text}</span>{'\n'}
               </span>
               {key !== null && comments && editing === key && (
-                <CommentEditor draft={draft} comments={comments} anchor={anchor()} existing={existing !== undefined} />
+                <CommentEditor draft={draft} comments={comments} anchor={anchor()} existing={existing !== undefined}
+                  onSent={() => keepDiffFocus(root.current)} />
               )}
               {key !== null && comments && editing !== key && existing !== undefined && (
                 <span className="git-diff-comment" role="note" aria-label={`Comment on ${where}`}>
@@ -487,8 +537,8 @@ export function GitDiffView({ diff, comments, notes, cursor, onCursor, navigatio
         })}
       </DiffViewport>
       {notes && unanchoredNotes.length > 0 && (
-        <div className="git-diff-notes-unanchored" role="region" aria-label="Unanchored AI notes">
-          <p className="git-diff-comments-stale" role="status">AI notes whose code lines moved or are outside the current diff view:</p>
+        <div className="git-diff-notes-unanchored" role="region" aria-label="Unanchored notes and questions">
+          <p className="git-diff-comments-stale" role="status">These notes and questions refer to lines that moved or are outside the current diff.</p>
           {unanchoredNotes.map(note => (
             <NoteCard key={note.id} note={note} notes={notes} drafts={noteDrafts} />
           ))}

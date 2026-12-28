@@ -5,9 +5,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { classifyPrivateKeyLines } from './git-diff-lines.js'
+import { inspectNotesDiff } from './git-notes-inspection.js'
+import { emptyResult } from './git-process.js'
 import {
   GitDiffNotesService,
   MAX_THREAD_MESSAGES,
+  gitDiffNotesStorePath,
   parseGitNotesRequest,
   removeWorkspaceGitDiffNotes,
   type GitDiffNotesChangedEvent,
@@ -24,7 +27,7 @@ const SAMPLE_HUNK = [
   'diff --git a/src/app.ts b/src/app.ts',
   '--- a/src/app.ts',
   '+++ b/src/app.ts',
-  '@@ -10,3 +10,5 @@',
+  '@@ -10,3 +10,4 @@',
   ' const keep = 1',
   '-const oldVal = 2',
   '+const nextVal = compute()',
@@ -32,9 +35,23 @@ const SAMPLE_HUNK = [
   ' export { keep }',
 ].join('\n')
 
+function sampleWhole(hunk: string): string {
+  return hunk.replace('@@ -10,3 +10,4 @@', '@@ -1,12 +1,13 @@' + '\n earlier'.repeat(9))
+}
+
+function inspect(view: GitDiffView, whole: string, wholeFile: boolean, truncated: boolean, originalPath: string | null = null) {
+  return inspectNotesDiff(view, {
+    entry: { kind: 'changed', originalPath }, root: '/repo/demo', signal: new AbortController().signal,
+    runner: { run: async options => {
+      options.onOutput?.('stdout', whole)
+      return emptyResult({ exitCode: 0, stdoutTruncated: truncated })
+    } },
+  }, false, wholeFile)
+}
+
 function makeFixture(userData: string) {
   let currentHunk = SAMPLE_HUNK
-  let currentWhole = SAMPLE_HUNK
+  let currentWhole = sampleWhole(SAMPLE_HUNK)
   let stagedHunk = ''
   let stagedWhole = ''
   let workingExists = true
@@ -93,7 +110,7 @@ function makeFixture(userData: string) {
       untracked: [],
       conflicted: [],
     }),
-    readRepoDiff: async (_profileId, _senderId, _repoId, entryId, staged, wholeFile): Promise<GitDiffView> => {
+    readRepoDiff: async (_profileId, _senderId, _repoId, entryId, staged, wholeFile) => {
       if (throwStaleOnce) {
         throwStaleOnce = false
         entryGen++
@@ -102,7 +119,7 @@ function makeFixture(userData: string) {
         throw err
       }
       const text = staged ? (wholeFile ? stagedWhole : stagedHunk) : (wholeFile ? currentWhole : currentHunk)
-      return {
+      return inspect({
         entryId,
         path: 'src/app.ts',
         kind: 'text',
@@ -110,7 +127,7 @@ function makeFixture(userData: string) {
         truncated: wholeFile ? wholeTruncated : false,
         added: 2,
         deleted: 1,
-      }
+      }, staged ? stagedWhole : currentWhole, wholeFile, wholeTruncated)
     },
     onChanged: event => changed.push(event),
   }
@@ -121,7 +138,11 @@ function makeFixture(userData: string) {
     tabs,
     sharedAccess,
     changed,
-    setDiff(hunk: string, whole = hunk) { currentHunk = hunk; currentWhole = whole },
+    askInput: () => ({
+      profileId: PROFILE, senderId: 10, toolTabId: TAB_A, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
+      tabId: 'session-a', recipientId: 'conversation-a', diffHash: createHash('sha256').update(['text', '0', currentHunk].join('\0')).digest('hex'),
+    }),
+    setDiff(hunk: string, whole = sampleWhole(hunk)) { currentHunk = hunk; currentWhole = whole },
     setStagedDiff(hunk: string, whole = hunk) { stagedHunk = hunk; stagedWhole = whole; stagedExists = Boolean(hunk) },
     setWorkingExists(v: boolean) { workingExists = v },
     setStagedExists(v: boolean) { stagedExists = v },
@@ -275,7 +296,7 @@ test('independent old/new private-key classification redacts replaced multiline 
       'diff --git a/src/app.ts b/src/app.ts',
       '--- a/src/app.ts',
       '+++ b/src/app.ts',
-      '@@ -1,7 +1,7 @@',
+      '@@ -1,6 +1,6 @@',
       ' -----BEGIN PRIVATE KEY-----',
       ' line2',
       ' line3',
@@ -288,7 +309,7 @@ test('independent old/new private-key classification redacts replaced multiline 
       'diff --git a/src/app.ts b/src/app.ts',
       '--- a/src/app.ts',
       '+++ b/src/app.ts',
-      '@@ -4,3 +4,3 @@',
+      '@@ -4,2 +4,2 @@',
       ' line4',
       '-OLD_MID_KEY_SECRET',
       '+NEW_MID_KEY_SECRET',
@@ -304,6 +325,15 @@ test('independent old/new private-key classification redacts replaced multiline 
     assert.doesNotMatch(cur.diff, /OLD_MID_KEY_SECRET|NEW_MID_KEY_SECRET/)
     assert.match(cur.diff, /\[REDACTED PRIVATE KEY\]/)
 
+    const secret = await fx.service.createQuestionFromUi({
+      ...fx.askInput(), target: { kind: 'line', side: 'new', line: 5, text: '+NEW_MID_KEY_SECRET' }, question: 'Why change this?',
+    })
+    assert.equal(secret.sensitive, false)
+    assert.equal(secret.note.redacted, true)
+    assert.equal(secret.excerpt, null)
+    assert.equal(secret.note.quote, '')
+    secret.release()
+    assert.doesNotMatch(await readFile(gitDiffNotesStorePath(dir, PROFILE), 'utf8'), /NEW_MID_KEY_SECRET/)
     const linePrompt = () => fx.service.prepareLineQuestion(10, {
       profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
     }, { side: 'new', line: 5, order: 6, quote: '+NEW_MID_KEY_SECRET' }, 'Why this change?')
@@ -322,17 +352,28 @@ test('independent old/new private-key classification redacts replaced multiline 
     // If whole-file read is truncated, withhold diff consistently in current and Ask
     fx.setWholeTruncated(true)
     const curTrunc = await fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'current' }) as {
-      sensitive: boolean; diff: string | null
+      sensitive: boolean; diff: string | null; truncated: boolean; withheldReason: string
     }
-    assert.equal(curTrunc.sensitive, true)
+    assert.equal(curTrunc.sensitive, false)
+    assert.equal(curTrunc.truncated, true)
+    assert.equal(curTrunc.withheldReason, 'whole-file-truncated')
     assert.equal(curTrunc.diff, null)
-    assert.match(await linePrompt(), /excerpt withheld/)
+    assert.match(await linePrompt(), /excerpt withheld.*whole file/i)
+    const panel = await fx.service.getFileNotes(PROFILE, 10, 'repo-1', 'src/app.ts', false)
+    assert.equal(panel.withheldReason, 'whole-file-truncated')
+    await assert.rejects(fx.service.createQuestionFromUi({
+      ...fx.askInput(), target: { kind: 'line', side: 'new', line: 4, text: ' line4' }, question: 'What changed?',
+    }), /whole-file-truncated/)
+    await assert.rejects(fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', {
+      action: 'add', contextId: cur.contextId, notes: [{ side: 'new', startLine: 5, endLine: 5, body: 'No guessing' }],
+    }), /whole-file-truncated/)
 
     const asked = await fx.service.createQuestionFromUi({
-      profileId: PROFILE, senderId: 10, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
-      noteId: added.added[0]!.id, question: 'Why rotate ghp_123456789012345678901234567890123456?', targetSessionId: 'session-a',
+      ...fx.askInput(),
+      target: { kind: 'note', noteId: added.added[0]!.id }, question: 'Why rotate ghp_123456789012345678901234567890123456?',
     })
-    assert.equal(asked.sensitive, true)
+    assert.equal(asked.sensitive, false)
+    assert.equal(asked.withheldReason, 'whole-file-truncated')
     assert.equal(asked.excerpt, null)
     // User question itself must also be masked before persistence
     const saved = await readFile(join(dir, 'git-diff-notes', `${(await import('node:crypto')).createHash('sha256').update(PROFILE).digest('hex')}.json`), 'utf8')
@@ -340,6 +381,54 @@ test('independent old/new private-key classification redacts replaced multiline 
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('a failed scan preserves stale notes and the context expires when only the redactions change', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'git-notes-verification-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const fx = makeFixture(dir)
+  const report = { profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false }
+  fx.service.reportDiffContext(10, report)
+  const current = () => fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'current' }) as Promise<{
+    contextId: string; diff: string | null; sensitive: boolean; truncated: boolean; withheldReason: string | null
+  }>
+  const add = (contextId: string) => fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', {
+    action: 'add', contextId, notes: [{ side: 'new', startLine: 11, endLine: 11, body: 'The calculation' }],
+  })
+  const panel = () => fx.service.getFileNotes(PROFILE, 10, 'repo-1', 'src/app.ts', false)
+  const initial = await current()
+  fx.setDiff(SAMPLE_HUNK, sampleWhole(SAMPLE_HUNK).replace(' earlier', ' -----BEGIN PRIVATE KEY-----'))
+  assert.match((await current()).diff!, /REDACTED PRIVATE KEY/)
+  await assert.rejects(add(initial.contextId), /diff content changed/)
+
+  fx.setDiff(SAMPLE_HUNK)
+  await add((await current()).contextId)
+  const changed = SAMPLE_HUNK.replace('compute()', 'computeAgain()')
+  fx.setDiff(changed)
+  assert.equal((await panel()).notes[0]!.stale, true)
+  fx.setDiff(SAMPLE_HUNK, sampleWhole(changed))
+  const mismatch = await current()
+  assert.equal(mismatch.withheldReason, 'snapshot-mismatch')
+  assert.equal(mismatch.sensitive, false)
+  assert.equal(mismatch.truncated, false)
+  assert.equal(mismatch.diff, null)
+  await assert.rejects(add(mismatch.contextId), /snapshot-mismatch/)
+  const failed = await panel()
+  assert.equal(failed.notes[0]!.stale, true)
+  assert.equal(failed.withheldReason, 'snapshot-mismatch')
+  fx.setDiff(SAMPLE_HUNK)
+  assert.equal((await panel()).notes[0]!.stale, false)
+
+  const read = fx.deps.readRepoDiff
+  fx.deps.readRepoDiff = async (...args) => {
+    const result = await read(...args)
+    Reflect.deleteProperty(result, 'redactedKeys')
+    return result
+  }
+  const unverified = await current()
+  assert.equal(unverified.withheldReason, 'unavailable')
+  assert.equal(unverified.diff, null)
+  await assert.rejects(add(unverified.contextId), /unavailable/)
 })
 
 test('partial staging keeps working-tree notes intact and only migrates disappeared anchors without overlap', async () => {
@@ -350,7 +439,7 @@ test('partial staging keeps working-tree notes intact and only migrates disappea
       'diff --git a/src/app.ts b/src/app.ts',
       '--- a/src/app.ts',
       '+++ b/src/app.ts',
-      '@@ -1,4 +1,6 @@',
+      '@@ -1,3 +1,5 @@',
       ' const a = 1',
       '+const hunkOne = true',
       ' const b = 2',
@@ -358,6 +447,9 @@ test('partial staging keeps working-tree notes intact and only migrates disappea
       ' const c = 3',
     ].join('\n')
     fx.setDiff(workingBoth)
+    const target = { kind: 'line' as const, side: 'new' as const, line: 2, text: '+const hunkOne = true' }
+    const first = await fx.service.createQuestionFromUi({ ...fx.askInput(), target, question: 'Why add this?' })
+    first.release()
     fx.service.reportDiffContext(10, {
       profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
     })
@@ -376,7 +468,7 @@ test('partial staging keeps working-tree notes intact and only migrates disappea
       'diff --git a/src/app.ts b/src/app.ts',
       '--- a/src/app.ts',
       '+++ b/src/app.ts',
-      '@@ -2,3 +2,4 @@',
+      '@@ -2,2 +2,3 @@',
       ' const b = 2',
       '+const hunkTwo = true',
       ' const c = 3',
@@ -385,17 +477,23 @@ test('partial staging keeps working-tree notes intact and only migrates disappea
       'diff --git a/src/app.ts b/src/app.ts',
       '--- a/src/app.ts',
       '+++ b/src/app.ts',
-      '@@ -1,3 +1,4 @@',
+      '@@ -1,2 +1,3 @@',
       ' const a = 1',
       '+const hunkOne = true',
       ' const b = 2',
     ].join('\n')
-    fx.setDiff(workingRemaining)
+    fx.setDiff(workingRemaining, workingRemaining.replace('@@ -2,2 +2,3 @@', '@@ -1,3 +1,4 @@\n const a = 1'))
     fx.setStagedDiff(stagedPart)
 
+    // Ask also reconciles when it wins the race with the panel's first notes read on the staged side.
+    const second = await fx.service.createQuestionFromUi({ ...fx.askInput(), staged: true, target, question: 'And now?',
+      diffHash: createHash('sha256').update(['text', '0', stagedPart].join('\0')).digest('hex') })
+    assert.equal(second.note.id, first.note.id)
+    second.release()
     const stagedView = await fx.service.getFileNotes(PROFILE, 10, 'repo-1', 'src/app.ts', true)
-    assert.equal(stagedView.notes.length, 1)
-    assert.equal(stagedView.notes[0]!.body, 'Note on hunkOne')
+    assert.equal(stagedView.notes.length, 2)
+    assert.equal(stagedView.notes.find(n => n.id === first.note.id)?.thread.length, 2)
+    assert.ok(stagedView.notes.some(n => n.body === 'Note on hunkOne'))
 
     const workingView = await fx.service.getFileNotes(PROFILE, 10, 'repo-1', 'src/app.ts', false)
     assert.equal(workingView.notes.length, 1)
@@ -421,9 +519,10 @@ test('reply enforces strict session/question binding, rejects duplicates, and re
     const noteId = added.added[0]!.id
 
     const q1 = await fx.service.createQuestionFromUi({
-      profileId: PROFILE, senderId: 10, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
-      noteId, question: 'Why compute()?', targetSessionId: 'session-a',
+      ...fx.askInput(),
+      target: { kind: 'note', noteId }, question: 'Why compute()?',
     })
+    q1.release()
     // Cross-session reply rejected
     await assert.rejects(
       () => fx.service.handleCliRequest('session-b', PROFILE, 'owner-b', {
@@ -448,13 +547,15 @@ test('reply enforces strict session/question binding, rejects duplicates, and re
 
     // Ambiguous omitted questionId when 2 pending questions exist
     const q2 = await fx.service.createQuestionFromUi({
-      profileId: PROFILE, senderId: 10, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
-      noteId, question: 'Second question', targetSessionId: 'session-a',
+      ...fx.askInput(),
+      target: { kind: 'note', noteId }, question: 'Second question',
     })
+    q2.release()
     const q3 = await fx.service.createQuestionFromUi({
-      profileId: PROFILE, senderId: 10, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
-      noteId, question: 'Third question', targetSessionId: 'session-a',
+      ...fx.askInput(),
+      target: { kind: 'note', noteId }, question: 'Third question',
     })
+    q3.release()
     await assert.rejects(
       () => fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', {
         action: 'reply', noteId, text: 'Ambiguous reply',
@@ -467,9 +568,10 @@ test('reply enforces strict session/question binding, rejects duplicates, and re
     // Fill thread up to MAX_THREAD_MESSAGES (20): 6 messages exist; add 7 more pairs (= 14) -> 20 total
     for (let i = 0; i < (MAX_THREAD_MESSAGES - 6) / 2; i++) {
       const q = await fx.service.createQuestionFromUi({
-        profileId: PROFILE, senderId: 10, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
-        noteId, question: `Question ${i}`, targetSessionId: 'session-a',
+        ...fx.askInput(),
+        target: { kind: 'note', noteId }, question: `Question ${i}`,
       })
+      q.release()
       await fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', {
         action: 'reply', noteId, questionId: q.questionId, text: `Reply ${i}`,
       })
@@ -477,8 +579,8 @@ test('reply enforces strict session/question binding, rejects duplicates, and re
     // Next question must be rejected so reply capacity is never violated
     await assert.rejects(
       () => fx.service.createQuestionFromUi({
-        profileId: PROFILE, senderId: 10, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
-        noteId, question: 'Overflow question', targetSessionId: 'session-a',
+        ...fx.askInput(),
+        target: { kind: 'note', noteId }, question: 'Overflow question',
       }),
       /thread limit/i,
     )
@@ -630,6 +732,7 @@ test('hunk header source suffix is stripped and staged rename from sensitive ori
       ' line5',
       '-OLD_LINE_6',
       '+NEW_LINE_6',
+      ' -----END PRIVATE KEY-----',
     ].join('\n')
     fx.setDiff(hunkWithHeaderSuffix, wholeWithKey)
     fx.service.reportDiffContext(10, {
@@ -657,7 +760,7 @@ test('hunk header source suffix is stripped and staged rename from sensitive ori
         untracked: [],
         conflicted: [],
       }),
-      readRepoDiff: async () => ({
+      readRepoDiff: async () => inspect({
         entryId: 'e1-r',
         path: 'config.txt',
         kind: 'text',
@@ -665,16 +768,17 @@ test('hunk header source suffix is stripped and staged rename from sensitive ori
         truncated: false,
         added: 1,
         deleted: 1,
-      }),
+      }, '', false, false, '.env'),
     }
     const renameSvc = new GitDiffNotesService(renameDeps)
     renameSvc.reportDiffContext(10, {
       profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'config.txt', staged: true, wholeFile: false,
     })
     const renameCur = await renameSvc.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'current' }) as {
-      contextId: string; sensitive: boolean; diff: string | null
+      contextId: string; sensitive: boolean; diff: string | null; withheldReason: string
     }
     assert.equal(renameCur.sensitive, true)
+    assert.equal(renameCur.withheldReason, 'sensitive-path')
     assert.equal(renameCur.diff, null)
     const renameAdded = await renameSvc.handleCliRequest('session-a', PROFILE, 'owner-a', {
       action: 'add',
@@ -723,7 +827,7 @@ test('combined conflict diffs withhold content instead of exposing multiline pri
         untracked: [],
         conflicted: [{ id: 'e1-u', path: 'src/app.ts', originalPath: null, kind: 'unmerged', index: 'U', worktree: 'U', isDirectory: false, submodule: false }],
       }),
-      readRepoDiff: async () => ({
+      readRepoDiff: async () => inspect({
         entryId: 'e1-u',
         path: 'src/app.ts',
         kind: 'text',
@@ -731,16 +835,17 @@ test('combined conflict diffs withhold content instead of exposing multiline pri
         truncated: false,
         added: 4,
         deleted: 0,
-      }),
+      }, combinedDiffText, false, false),
     }
     const svc = new GitDiffNotesService(conflictDeps)
     svc.reportDiffContext(10, {
       profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
     })
     const cur = await svc.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'current' }) as {
-      sensitive: boolean; diff: string | null
+      sensitive: boolean; diff: string | null; withheldReason: string
     }
-    assert.equal(cur.sensitive, true)
+    assert.equal(cur.sensitive, false)
+    assert.equal(cur.withheldReason, 'combined-diff')
     assert.equal(cur.diff, null)
   } finally {
     await rm(dir, { recursive: true, force: true })
@@ -755,7 +860,7 @@ test('restoring previously removed lines does not re-anchor an unanchored note o
       'diff --git a/src/app.ts b/src/app.ts',
       '--- a/src/app.ts',
       '+++ b/src/app.ts',
-      '@@ -1,2 +1,2 @@',
+      '@@ -0,0 +1,2 @@',
       '+const first = 1',
       '+const second = 2',
     ].join('\n')
@@ -763,7 +868,7 @@ test('restoring previously removed lines does not re-anchor an unanchored note o
       'diff --git a/src/app.ts b/src/app.ts',
       '--- a/src/app.ts',
       '+++ b/src/app.ts',
-      '@@ -1,2 +1,1 @@',
+      '@@ -0,0 +1,1 @@',
       '+const first = 1',
     ].join('\n')
 
@@ -809,7 +914,7 @@ test('restoring previously removed lines does not re-anchor an unanchored note o
       'diff --git a/src/app.ts b/src/app.ts',
       '--- a/src/app.ts',
       '+++ b/src/app.ts',
-      '@@ -1,2 +1,2 @@',
+      '@@ -0,0 +1,2 @@',
       '+const first = 1',
       '+const second = 200',
     ].join('\n')
@@ -841,7 +946,8 @@ test('single add call persists multiple non-overlapping notes across multiple hu
       '+const z = logResult(y)',
       ' const w = 30',
     ].join('\n')
-    fx.setDiff(multiHunkDiff)
+    fx.setDiff(multiHunkDiff, multiHunkDiff.replace('@@ -1,3 +1,3 @@', '@@ -1,21 +1,23 @@')
+      .replace('@@ -20,2 +20,4 @@', Array(16).fill(' unchanged').join('\n')))
     fx.service.reportDiffContext(10, {
       profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
     })
@@ -883,9 +989,171 @@ test('openDiffMatches compares the clicked diff with the one the session would r
     service.reportDiffContext(10, { ...asked, toolTabId: TAB_A, repoId: 'repo-2' })
     service.reportDiffContext(10, asked)
     assert.equal(match(), 'different', 'the same relative path in another repository')
+    assert.ok(service.questionTabMatches('session-a', 'owner-a', 10, asked, false), 'Ask uses the exact shared tab clicked')
+    assert.ok(!service.questionTabMatches('session-b', 'owner-b', 10, asked, false), 'shared access is required')
+    assert.ok(!service.questionTabMatches('session-a', 'owner-a', 20, asked, false), 'wrong window')
+    assert.ok(!service.questionTabMatches('session-a', 'owner-a', 10, asked, true), 'different docking state')
+    assert.ok(!service.questionTabMatches('session-a', 'owner-a', 10, { ...asked, wholeFile: true }, false))
     service.reportDiffContext(10, { ...asked, toolTabId: TAB_A })
     assert.equal(match(), 'same')
     service.reportDiffContext(10, null, { profileId: PROFILE, toolTabId: TAB_SHARED })
     assert.equal(match(), 'missing', 'the panel is loading the diff again')
   } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('line questions verify the exact displayed row and survive reload, reply and follow-up', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'git-ask-line-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const fx = makeFixture(dir)
+  for (const [side, line, text] of [
+    ['new', 11, '+const nextVal = compute()'], ['old', 11, '-const oldVal = 2'], ['new', 10, ' const keep = 1'],
+  ] as const) {
+    const target = { kind: 'line' as const, side, line, text }
+    const request = { ...fx.askInput(), target, question: 'Why this line?' }
+    const first = await fx.service.createQuestionFromUi(request)
+    const noteId = first.note.id
+    assert.equal(first.note.kind, 'question')
+    assert.equal(first.note.body, '')
+    assert.equal(first.note.thread.length, 1)
+    assert.equal(first.note.thread[0]?.role, 'user')
+    assert.equal(first.excerpt, text)
+    await first.revalidate()
+    await assert.rejects(fx.service.createQuestionFromUi(request), /already being sent/)
+    await assert.rejects(fx.service.deleteNoteFromUi(PROFILE, 10, 'repo-1', 'src/app.ts', false, noteId), /finish sending/)
+    await assert.rejects(fx.service.deleteQuestionFromUi(PROFILE, 10, 'repo-1', 'src/app.ts', false, noteId, first.questionId), /finish sending/)
+    const events = fx.changed.length
+    await fx.service.markQuestionSubmitted(PROFILE, first.repoFolder, 'src/app.ts', false, noteId, first.questionId)
+    first.release()
+    assert.equal(fx.changed.length, events + 1, 'one refresh on settlement so duplicate Git reads do not delay the reply')
+    await assert.rejects(fx.service.createQuestionFromUi(request), /already pending/)
+    await fx.service.handleCliRequest('session-a', PROFILE, 'owner-a',
+      { action: 'reply', noteId, questionId: first.questionId, text: 'Here is why.' })
+    assert.equal(fx.changed.length, events + 2, 'the reply triggers another refresh')
+    const follow = await fx.service.createQuestionFromUi({ ...request, question: 'How does it work?' })
+    assert.equal(follow.note.id, noteId)
+    assert.equal(follow.note.thread[1]?.replyToId, first.questionId)
+    assert.equal(follow.note.thread.length, 3)
+    follow.release()
+  }
+  const restored = await makeFixture(dir).service.getFileNotes(PROFILE, 10, 'repo-1', 'src/app.ts', false)
+  assert.equal(restored.notes.length, 3)
+  assert.ok(restored.notes.every(n => n.thread[1]?.text === 'Here is why.' && !n.thread.some(m => m.sending)))
+})
+
+test('refreshing a verified conversation never queues another Git scan ahead of the reply', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'git-ask-refresh-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const fx = makeFixture(dir)
+  const input = fx.askInput()
+  const sent = await fx.service.createQuestionFromUi({ ...input,
+    target: { kind: 'line', side: 'new', line: 11, text: '+const nextVal = compute()' }, question: 'What changed?' })
+  await sent.revalidate()
+  await fx.service.markQuestionSubmitted(PROFILE, sent.repoFolder, input.path, false, sent.note.id, sent.questionId)
+  sent.release()
+  const read = fx.deps.readRepoStatus
+  let scans = 0
+  fx.deps.readRepoStatus = (...args) => { scans++; return read(...args) }
+  const refresh = (hash?: string) => fx.service.getFileNotes(PROFILE, 10, 'repo-1', input.path, false, false, hash)
+  assert.equal(fx.changed.at(-1)?.threadDiffHash, input.diffHash)
+  const question = refresh(fx.changed.at(-1)?.threadDiffHash)
+  await fx.service.handleCliRequest('session-a', PROFILE, 'owner-a',
+    { action: 'reply', noteId: sent.note.id, questionId: sent.questionId, text: 'A reply' })
+  assert.equal((await question).notes[0]?.thread[0]?.deliveryState, 'submitted')
+  assert.equal(fx.changed.at(-1)?.threadDiffHash, input.diffHash)
+  assert.equal((await refresh(fx.changed.at(-1)?.threadDiffHash)).notes[0]?.thread[1]?.text, 'A reply')
+  assert.equal(scans, 0)
+  await refresh('f'.repeat(64))
+  await refresh()
+  assert.equal(scans, 2, 'a different display or reopening the file reconciles against Git')
+})
+
+test('unconfirmed sends keep their original IDs, enforce retry binding and accept a late reply once', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'git-ask-retry-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const fx = makeFixture(dir)
+  const first = await fx.service.createQuestionFromUi({ ...fx.askInput(),
+    target: { kind: 'line', side: 'new', line: 11, text: '+const nextVal = compute()' }, question: 'What changed?' })
+  first.release()
+  const noteId = first.note.id, questionId = first.questionId
+  const request = { ...fx.askInput(), target: { kind: 'retry' as const, noteId, questionId }, question: '' }
+  await assert.rejects(fx.service.createQuestionFromUi({ ...request, recipientId: 'replacement' }), /original diff and session/)
+  await assert.rejects(fx.service.createQuestionFromUi({ ...request, tabId: 'other-tab' }), /original diff and session/)
+  const again = await fx.service.createQuestionFromUi(request)
+  assert.equal(again.question, 'What changed?')
+  assert.equal(again.questionId, questionId)
+  assert.equal(again.note.thread.length, 1)
+  const reply = (text: string) => fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'reply', noteId, questionId, text })
+  await assert.rejects(reply(''), /empty|Invalid/)
+  assert.ok(again.pending())
+  await reply('A late answer')
+  assert.equal(again.pending(), false, 'no Enter if the answer arrived during retry')
+  again.release()
+  await assert.rejects(reply('Another answer'), /already been answered/)
+  await assert.rejects(fx.service.createQuestionFromUi(request), /original diff and session/)
+})
+
+test('a changed diff, forged or hidden row cannot become a question or be substituted before typing', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'git-ask-stale-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const fx = makeFixture(dir)
+  const request = { ...fx.askInput(), target: { kind: 'line' as const, side: 'new' as const, line: 10, text: ' const keep = 1' }, question: 'Why?' }
+  for (const target of [
+    { ...request.target, text: ' forged' }, { ...request.target, side: 'old' as const },
+    { ...request.target, line: 4.5 }, { ...request.target, line: 1 },
+  ]) await assert.rejects(fx.service.createQuestionFromUi({ ...request, target }), /line/i)
+  await assert.rejects(fx.service.createQuestionFromUi({ ...request, staged: true }), /selected file/)
+  await assert.rejects(fx.service.createQuestionFromUi({ ...request, question: ' \u0007 ' }), /question/)
+  const first = await fx.service.createQuestionFromUi(request)
+  // The displayed diff can stay identical while inspection discovers a key in hidden context.
+  fx.setDiff(SAMPLE_HUNK, sampleWhole(SAMPLE_HUNK).replace(' earlier', ' -----BEGIN PRIVATE KEY-----'))
+  await assert.rejects(first.revalidate(), /diff or question changed/)
+  fx.setDiff(SAMPLE_HUNK.replace('compute()', 'changed()'))
+  await assert.rejects(first.revalidate(), /diff changed/)
+  await assert.rejects(fx.service.createQuestionFromUi(request), /diff changed/)
+  await fx.service.deleteQuestionByFolder(PROFILE, first.repoFolder, 'src/app.ts', false, first.note.id, first.questionId)
+  first.release()
+  assert.deepEqual((await fx.service.getFileNotes(PROFILE, 10, 'repo-1', 'src/app.ts', false)).notes, [])
+  fx.setDiff('@@ -1,4001 +1,4001 @@\n' + Array(4001).fill(' kept').join('\n'))
+  await assert.rejects(fx.service.createQuestionFromUi({ ...request, ...fx.askInput(), target: { ...request.target, line: 4000, text: ' kept' } }), /line/)
+})
+
+test('line threads coexist with range annotations and use only a current exact matching note', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'git-ask-match-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const fx = makeFixture(dir)
+  const { service } = fx
+  service.reportDiffContext(10, fx.askInput())
+  const { contextId } = await service.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'current' }) as { contextId: string }
+  const request = { ...fx.askInput(), target: { kind: 'line' as const, side: 'new' as const, line: 11, text: '+const nextVal = compute()' }, question: 'Why here?' }
+  const first = await service.createQuestionFromUi(request)
+  first.release()
+  const notes = [{ side: 'new', startLine: 11, endLine: 12, body: 'Range' }, { side: 'new', startLine: 10, endLine: 10, body: 'Single' }]
+  const { added } = await service.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'add', contextId, notes }) as { added: { id: string }[] }
+  assert.equal(added.length, 2)
+  const single = await service.createQuestionFromUi({ ...request, target: { ...request.target, line: 10, text: ' const keep = 1' } })
+  assert.equal(single.note.id, added[1]!.id)
+  single.release()
+  const inside = await service.createQuestionFromUi({ ...request, target: { ...request.target, line: 12, text: '+const retryLimit = 3' } })
+  assert.notEqual(inside.note.id, added[0]!.id)
+  assert.equal(inside.note.startLine, 12)
+  inside.release()
+  const manual = await service.createQuestionFromUi({ ...fx.askInput(), question: 'Review manually',
+    target: { kind: 'note', noteId: single.note.id, manual: true } })
+  assert.equal(manual.note.thread.at(-1)?.deliveryState, 'manual')
+  manual.release()
+  await assert.rejects(service.createQuestionFromUi({ ...fx.askInput(), question: '',
+    target: { kind: 'retry', noteId: single.note.id, questionId: manual.questionId } }), /original diff and session/)
+  await assert.rejects(service.createQuestionFromUi({ ...fx.askInput(), question: 'Manual fallback?',
+    target: { kind: 'note', noteId: inside.note.id, manual: true } }), /require docked Copilot/)
+  const remove = (q: typeof first) => service.deleteQuestionFromUi(PROFILE, 10, 'repo-1', 'src/app.ts', false, q.note.id, q.questionId)
+  await remove(inside)
+  await remove(single)
+  await remove(manual)
+  const view = () => service.getFileNotes(PROFILE, 10, 'repo-1', 'src/app.ts', false)
+  assert.deepEqual((await view()).notes.map(n => n.body), ['', 'Range', 'Single'])
+  fx.setDiff(SAMPLE_HUNK.replace('compute()', 'changed()'))
+  const changed = await service.createQuestionFromUi({ ...request, ...fx.askInput(), target: { ...request.target, text: '+const nextVal = changed()' } })
+  assert.notEqual(changed.note.id, first.note.id)
+  changed.release()
+  assert.equal((await view()).notes.find(n => n.id === first.note.id)?.stale, true)
 })

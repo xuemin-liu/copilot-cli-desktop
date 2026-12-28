@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { CommentRecovery, GitDiffView, createCommentDraft, createNoteDrafts, diffChangeSignature, diffCommentKey, diffLineKind, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
-import { GitMarkedBar, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, applyGitNotesRequestOutcome, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
+import { GitMarkedBar, GitNotesNotice, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, applyGitNotesRequestOutcome, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
 import { GitRepoOverview, groupOverviewRepos, overviewBranchLabel, overviewStatus } from '../renderer/components/GitRepoOverview.js'
 import { UnsentText } from '../renderer/components/UnsentInput.js'
 import type { GitMarkedBarProps, GitPanelIpcClient } from '../renderer/components/GitPanel.js'
@@ -23,6 +23,22 @@ import type { GitBranchView, GitDiffView as GitDiff, GitProjectView, GitRepoSumm
 import { GIT_OPEN_CANCELLED, GIT_SUBSCRIPTION_MISSING } from './git-types.js'
 
 const diff = (text: string, extra: Partial<GitDiff> = {}): GitDiff => ({ entryId: 'e1-0', path: 'a.ts', kind: 'text', text, truncated: false, added: 1, deleted: 1, ...extra })
+
+test('the notes notice distinguishes a clipped preview, inspection failure, changed snapshots and a sensitive file', () => {
+  const notice = (reason: Parameters<typeof GitNotesNotice>[0]['reason'], wholeFile = false) =>
+    renderToStaticMarkup(<GitNotesNotice reason={reason} wholeFile={wholeFile} />)
+  assert.match(notice('whole-file-truncated', true), /role="status".*Turn off Whole file/)
+  assert.match(notice('whole-file-truncated'), /too large to verify/)
+  assert.doesNotMatch(notice('whole-file-truncated'), /secret|sensitive|Turn off/)
+  assert.match(notice('snapshot-mismatch'), /did not match.*Rescan repositories/)
+  assert.match(notice('ambiguous-lines'), /Multiple files.*share line numbers/)
+  assert.doesNotMatch(notice('ambiguous-lines'), /Rescan|Refresh/)
+  assert.match(notice('diff-truncated', true), /staging a smaller change/)
+  assert.doesNotMatch(notice('diff-truncated', true), /Turn off Whole file|Rescan/)
+  assert.match(notice('unavailable'), /could not verify.*Rescan repositories/)
+  assert.match(notice('sensitive-path'), /original path may contain secrets/)
+  assert.match(notice('combined-diff'), /combined conflict diff/)
+})
 
 test('the worktree a session runs in is found by its folder in a WSL workspace, wherever the panel lists it', () => {
   const repo = (relativePath: string, folder: string, extra: Partial<GitRepoSummary> = {}): GitRepoSummary => ({ relativePath, folder, changeCount: 1, state: 'ready', id: relativePath, kind: 'nested', ...extra } as GitRepoSummary)
@@ -1223,7 +1239,7 @@ test('note submissions survive card replacement and only clear the version sent'
   assert.deepEqual(drafts.question('one'), { text: 'new text', sending: false })
   assert.equal(drafts.asking(), 'one')
   await drafts.submit('one', async () => false)
-  assert.deepEqual(drafts.question('one'), { text: 'new text', sending: false })
+  assert.deepEqual(drafts.question('one'), { text: 'new text', sending: false, retry: true })
   await drafts.submit('one', async () => true)
   assert.equal(drafts.question('one'), undefined)
   assert.equal(drafts.asking(), null)
@@ -1267,9 +1283,15 @@ test('GitDiffView renders AI Notes as plain text with threads, pending states, u
           unanchored: true,
           thread: [],
         },
+        {
+          id: 'n-33333333', kind: 'question', side: 'new', startLine: 1, endLine: 1, quote: ' const a = 1',
+          redacted: false, body: '', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z',
+          thread: [{ id: 'q-33333333', role: 'user', text: 'Why keep this?', createdAt: '2026-01-01T00:00:00Z', status: 'pending', deliveryState: 'prepared', diffHash: '0'.repeat(64) }],
+        },
       ],
       canAsk: false,
       askUnavailable: 'Bridge unavailable',
+      onRetry: () => undefined,
       onAsk: async () => true,
       onDeleteNote: () => undefined,
       onDeleteQuestion: () => undefined,
@@ -1279,37 +1301,76 @@ test('GitDiffView renders AI Notes as plain text with threads, pending states, u
   assert.match(html, /Lines 2–3/)
   assert.match(html, /Diff changed/)
   assert.match(html, /Kept separate for readability\./)
-  assert.match(html, /Pasted — press Enter in CLI to send/)
+  assert.match(html, /Submission unconfirmed/)
+  assert.match(html, /class="git-diff-note-retry" disabled=""/)
+  assert.doesNotMatch(html, /press Enter in CLI/)
   assert.match(html, /Sent — waiting for CLI reply…/)
-  assert.match(html, /Unanchored AI notes/)
+  assert.match(html, /Unanchored notes and questions/)
   assert.match(html, /Moved note stays readable\./)
   assert.match(html, /title="Bridge unavailable"/)
+  assert.match(html, /aria-label="Question on Line 1"/)
+  assert.match(html, /Ask follow-up/)
+  assert.match(html, /Select a current line/)
+  assert.doesNotMatch(html, /git-diff-note-body"><\/span>/)
   assert.match(html, /class="git-diff-note git-diff-note-stale"/)
 })
 
-test('applyGitNoteAskOutcome skips second paste and clears cursor on pasted, and rolls back on paste failure', async () => {
+test('a line Ask retains a failed draft, blocks duplicates and closes only when accepted', async () => {
+  const draft = createCommentDraft()
+  const original = diff('@@ -1 +1 @@\n-old\n+new')
+  draft.open('one', original, 'old:1', ' Why remove this? ')
+  let resolve!: (ok: boolean) => void
+  const sending = draft.submit(question => {
+    assert.equal(question, 'Why remove this?')
+    return new Promise(done => { resolve = done })
+  }, 'ask')
+  await draft.submit(() => assert.fail('sent twice'), 'ask')
+  draft.cancel()
+  assert.equal(draft.read()?.pending, 'ask')
+  resolve(false)
+  await sending
+  assert.equal(draft.read()?.text, ' Why remove this? ')
+  assert.equal(draft.read()?.retry, true)
+  const comments = { draft, scope: 'one', items: new Map<string, string>(), onChange: () => assert.fail('Ask must not save') }
+  const html = renderToStaticMarkup(<GitDiffView diff={original} comments={comments} />)
+  assert.match(html, /Save<\/button>.*git-diff-ask" disabled="".*Retry<\/button>.*Add to prompt/)
+  assert.match(html, /Open a docked Copilot session first/)
+  const ready = renderToStaticMarkup(<GitDiffView diff={original} comments={{ ...comments, onAskLine: async () => true }} />)
+  assert.match(ready, /Enter to ask inline/)
+  const changed = diff('@@ -1 +1 @@\n-other\n+new')
+  assert.doesNotMatch(renderToStaticMarkup(<GitDiffView diff={changed} comments={comments} />), /git-diff-comment-editor/)
+  assert.match(renderToStaticMarkup(<CommentRecovery draft={draft} scope="one" diff={changed} />), /Why remove this/)
+  await draft.submit(async () => true, 'ask')
+  assert.equal(draft.read(), null)
+})
+
+test('Ask never falls back to pasting and only the manual action needs paste rollback', async () => {
   const calls: string[] = []
   const notices: string[] = []
   const errors: string[] = []
   const actions = {
+    isSame: () => true,
     paste: async (prompt: string) => { calls.push(`paste:${prompt}`); return true },
     deleteQuestion: async (qid: string) => { calls.push(`delete:${qid}`) },
     clearCursor: () => { calls.push('clear-cursor') },
-    reloadNotes: () => { calls.push('reload') },
     setNotice: (m: string) => { notices.push(m) },
     setError: (m: string) => { errors.push(m) },
     reportError: (e: unknown) => { errors.push(String(e)) },
   }
 
-  // 'pasted' must NEVER paste a second time, and must clear active cursor selection.
-  assert.equal(await applyGitNoteAskOutcome({ result: 'pasted', questionId: 'q-11111111' }, 'WSL Copilot', actions), true)
-  assert.deepEqual(calls, ['clear-cursor', 'reload'])
-  assert.match(notices[0]!, /Inspect the terminal and press Enter/)
-
-  // 'sent' also clears cursor without pasting.
+  assert.equal(await applyGitNoteAskOutcome({ result: 'refused', message: 'Busy' }, 'WSL Copilot', actions), false)
+  assert.equal(calls.length, 0)
+  assert.equal(await applyGitNoteAskOutcome({ result: 'unconfirmed', questionId: 'q-11111111', typed: true }, 'WSL Copilot', actions), true)
+  assert.deepEqual(calls, ['clear-cursor'])
+  assert.match(errors[1]!, /unconfirmed.*above the terminal/)
+  assert.equal(await applyGitNoteAskOutcome({ result: 'sent', questionId: 'q-22222222' }, 'WSL Copilot', {
+    ...actions, isSame: () => false,
+  }), true)
+  assert.deepEqual(calls, ['clear-cursor'], 'a late response cannot clear a newer cursor or show success')
+  assert.deepEqual(notices, [])
   calls.length = 0
   assert.equal(await applyGitNoteAskOutcome({ result: 'sent', questionId: 'q-22222222' }, 'WSL Copilot', actions), true)
-  assert.deepEqual(calls, ['clear-cursor', 'reload'])
+  assert.deepEqual(calls, ['clear-cursor'])
 
   // 'paste' returning false rolls back the pending question.
   calls.length = 0
@@ -1340,7 +1401,7 @@ test('Add notes pastes only when nothing was typed and the panel still shows the
   assert.match(landed[1]!, /^notice:.*Check the terminal and press Enter to send it\.$/)
   const long = 'x'.repeat(5_000) + ' my words'
   for (const result of ['pasted', 'changed'] as const) {
-    assert.match((await run({ result, typed: true })).at(-1)!, /not sent; it is shown above the terminal\.$/)
+    assert.match((await run({ result, typed: true })).at(-1)!, /not sent\. It is shown above the terminal\.$/)
   }
   assert.ok(renderToStaticMarkup(<UnsentText text={long} dismiss={() => undefined} />).includes(long + '</textarea>'), 'all of it can be copied')
   const changed = await run({ result: 'changed' })

@@ -14,7 +14,8 @@ import {
 } from '../../main/workspace-defaults.js'
 import type { WorkspaceProfile } from '../../main/types.js'
 import { REASONING_EFFORTS } from '../../main/session-launch.js'
-import { MAX_REVIEWER_ENTRIES, reviewerEfforts, profileModelEffortError, reviewerModelEffortError, reviewerWorkspaceModels, type ReviewerEntry } from '../../main/reviewer-settings.js'
+import { REVIEWER_LIMIT_FIELDS, type ReviewerLimits } from '../../main/reviewer-capacity.js'
+import { reviewerEfforts, profileModelEffortError, reviewerModelEffortError, reviewerWorkspaceModels, type ReviewerEntry } from '../../main/reviewer-settings.js'
 import type { CliModelOption } from '../../main/cli-model-catalog.js'
 import { AGENT_CLI_SETTINGS, otherCliReasoningEfforts } from '../../main/agent-cli-settings.js'
 import { OTHER_CLIS, SESSION_CLIS, SUPPORTED_REVIEWER_CLIS, sessionCliLabel, type OtherCli, type ReviewerCli, type SessionCli } from '../../main/session-cli.js'
@@ -168,14 +169,14 @@ function ModelFields({ label, catalog, model, effort, fallbackEfforts = [], inhe
   </>
 }
 
-function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, minEntries = 1, maxEntries = MAX_REVIEWER_ENTRIES, checker = false, explicit = false, onChange }: {
+function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, minEntries = 1, maxEntries, checker = false, explicit = false, onChange }: {
   entries: readonly ReviewerEntry[]
   catalogs: ModelCatalogs
   workspaceModels?: Readonly<Record<ReviewerCli, string>>
   disabled?: boolean
   /** The global list keeps at least one reviewer; a workspace's own list may be emptied. */
   minEntries?: number
-  maxEntries?: number
+  maxEntries: number
   checker?: boolean
   explicit?: boolean
   onChange: (entries: ReviewerEntry[]) => void
@@ -233,6 +234,64 @@ function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, minEntri
   </>
 }
 
+export function ReviewerCapacitySettings({ snapshot, save }: {
+  snapshot: Pick<DesktopSettingsSnapshot, keyof ReviewerLimits | 'hiddenReviewerSlotsInUse' | 'profiles' | 'reviewerEntries'>
+  save: Save
+}): JSX.Element {
+  const [draft, setDraft] = useState<Partial<Record<keyof ReviewerLimits, string>>>({})
+  const [saving, setSaving] = useState(false)
+  const patch: Partial<ReviewerLimits> = {}
+  let error = ''
+  for (const { key, label, max } of REVIEWER_LIMIT_FIELDS) {
+    if (draft[key] === undefined) continue
+    const value = Number(draft[key])
+    if (!Number.isInteger(value) || value < 1 || value > max) {
+      error = `${label} must be a whole number from 1 to ${max}.`
+      break
+    }
+    if (value !== snapshot[key]) patch[key] = value
+  }
+  const used = snapshot.hiddenReviewerSlotsInUse
+  const meetingLimit = patch.meetingParticipantLimit ?? snapshot.meetingParticipantLimit
+  const tooLarge = [
+    ...(snapshot.reviewerEntries.length > meetingLimit ? ['Desktop'] : []),
+    ...snapshot.profiles.filter(p => !p.general && p.reviewerOverride && (p.reviewerEntries?.length ?? 0) > meetingLimit).map(p => p.name),
+  ]
+  return <fieldset className="settings-form-grid" disabled={saving}>
+    <legend>Reviewer capacity</legend>
+    <p className="settings-grid-wide" role="status">
+      <strong>{used} of {snapshot.hiddenReviewerSlots} hidden slots in use</strong> · {Math.max(0, snapshot.hiddenReviewerSlots - used)} available
+    </p>
+    {REVIEWER_LIMIT_FIELDS.map(({ key, label, max }) => <label key={key}>
+      {label} (1–{max})
+      <input type="number" min={1} max={max} step={1} required value={draft[key] ?? snapshot[key]}
+        onChange={event => setDraft({ ...draft, [key]: event.target.value })} />
+    </label>)}
+    <p className="settings-disclaimer settings-grid-wide">
+      Meetings and PR reviews share slots across workspaces. With all 12 default slots free, six pairs can run at once.
+      More slots can increase memory and CPU use. Lowering a limit keeps existing sessions and reservations.
+    </p>
+    <p className="settings-disclaimer settings-grid-wide">
+      Each configured reviewer needs a slot and, in a meeting, a participant place. Invitations reserve places too.
+      The host is excluded. Regular tabs and automation concurrency have separate limits.
+    </p>
+    {tooLarge.length > 0 && <p className="settings-grid-wide reviewer-settings-error" role="status">
+      The meeting limit of {meetingLimit} is too low for {tooLarge.join(', ')}. These lists can still run PR reviews.
+    </p>}
+    {error && <p className="settings-grid-wide reviewer-settings-error" role="alert">{error}</p>}
+    <div className="settings-actions settings-grid-wide">
+      <button type="button" disabled={!!error || !Object.keys(patch).length} onClick={() => {
+        setSaving(true)
+        void save(window.copilotDesktopSettings.updatePreferences(patch).then(next => {
+          setDraft({})
+          return next
+        }), 'Reviewer limits saved').finally(() => setSaving(false))
+      }}>Save reviewer limits</button>
+      {Object.keys(draft).length > 0 && <button type="button" onClick={() => setDraft({})}>Discard changes</button>}
+    </div>
+  </fieldset>
+}
+
 function TieredReviewEditor({ snapshot, catalogs, save }: { snapshot: DesktopSettingsSnapshot; catalogs: ModelCatalogs; save: Save }): JSX.Element {
   const [scope, setScope] = useState('')
   const [draft, setDraft] = useState<TieredReviewSettings | null>(null)
@@ -280,11 +339,11 @@ function TieredReviewEditor({ snapshot, catalogs, save }: { snapshot: DesktopSet
     {inherited && <p className="settings-grid-wide">This workspace inherits the Desktop default. Save changes here to override it.</p>}
     {current.tier === 'existing' ? <p className="settings-grid-wide">Run the existing review loop on GitHub.</p> : <>
       <p className="settings-grid-wide">Suggested reviewer count is {defaults.seats}. Reviewers independently analyze the same diff. {usesChecker(current.tier) ? 'A checker verifies findings against the pinned source.' : 'Findings are grouped and counted against the quorum.'}</p>
-      {numberField('Concurrent reviewers', 'concurrency', MAX_REVIEWER_ENTRIES, defaults.seats)}
-      {current.tier === 'lite' && numberField('Votes required', 'quorum', MAX_REVIEWER_ENTRIES, defaults.quorum)}
+      {numberField('Concurrent reviewers', 'concurrency', snapshot.reviewerListLimit, defaults.seats)}
+      {current.tier === 'lite' && numberField('Votes required', 'quorum', snapshot.reviewerListLimit, defaults.quorum)}
       {numberField('Total timeout (minutes)', 'timeoutMinutes', 60, defaults.timeoutMinutes)}
       <div className="settings-grid-wide">
-        <ReviewerEditor explicit entries={current.reviewers} catalogs={available} minEntries={0} onChange={reviewers => update({ reviewers })} />
+        <ReviewerEditor explicit maxEntries={snapshot.reviewerListLimit} entries={current.reviewers} catalogs={available} minEntries={0} onChange={reviewers => update({ reviewers })} />
         {usesChecker(current.tier) && <ReviewerEditor explicit checker entries={current.checker ? [current.checker] : []}
           catalogs={available} minEntries={0} maxEntries={1} onChange={entries => update({ checker: entries[0] ?? null })} />}
       </div>
@@ -709,6 +768,7 @@ function WorkspaceProfileEditor({
   active,
   defaults,
   defaultReviewers,
+  reviewerListLimit,
   defaultVerification,
   modelCatalogs,
   onSave,
@@ -717,6 +777,7 @@ function WorkspaceProfileEditor({
   active: boolean
   defaults: WorkspaceDefaults
   defaultReviewers: readonly ReviewerEntry[]
+  reviewerListLimit: number
   defaultVerification: PrVerificationMode
   modelCatalogs: ModelCatalogs
   onSave: Save
@@ -824,6 +885,7 @@ function WorkspaceProfileEditor({
             global list is not used while the override is on.
           </p>}
           <ReviewerEditor
+            maxEntries={reviewerListLimit}
             entries={ownReviewers ?? defaultReviewers}
             catalogs={modelCatalogs}
             workspaceModels={workspaceModels}
@@ -1345,6 +1407,9 @@ export function SettingsApp(): JSX.Element | null {
     const unsubscribeUpdate = window.copilotDesktopSettings.onUpdateStateChanged((update) => {
       setSnapshot((previous) => (previous ? { ...previous, update } : previous))
     })
+    const unsubscribeUsage = window.copilotDesktopSettings.onReviewerUsageChanged(hiddenReviewerSlotsInUse => {
+      setSnapshot(previous => previous ? { ...previous, hiddenReviewerSlotsInUse } : previous)
+    })
     const unsubscribePreferences = window.copilotDesktopSettings.onPreferencesChanged((preferences) => {
       for (const key of Object.keys(preferences)) preferenceEdits.current.delete(key)
       setSnapshot((previous) => (previous ? { ...previous, ...preferences } : previous))
@@ -1357,6 +1422,7 @@ export function SettingsApp(): JSX.Element | null {
     })
     return () => {
       unsubscribeUpdate()
+      unsubscribeUsage()
       unsubscribePreferences()
       unsubscribeCopilotState()
       unsubscribeCodexUpdate()
@@ -1438,7 +1504,7 @@ export function SettingsApp(): JSX.Element | null {
       })
       .catch((error: unknown) => {
         if (!scrollRef.current) return
-        notifyError(error, 'Setting not saved')
+        notifyError(error, changesCheckpoints ? 'Turn checkpoints' : 'Setting not saved')
         // Independent changes can fail together. Restore only fields still
         // owned by this edit, never a later edit or an incoming broadcast.
         const restore = (saved: DesktopSettingsSnapshot, readError?: unknown): void => {
@@ -1694,10 +1760,12 @@ export function SettingsApp(): JSX.Element | null {
 
       <section>
         <h2>Reviewers</h2>
+        <ReviewerCapacitySettings snapshot={snapshot} save={save} />
         <VerificationDepth mode={snapshot.prVerificationMode} onChange={mode => { if (mode) updatePreference({ prVerificationMode: mode }) }} />
         <TieredReviewEditor snapshot={snapshot} catalogs={modelCatalogs} save={save} />
         <p className="settings-disclaimer">Default reviewer list for meetings and pull requests. A workspace can set its own list.</p>
         <ReviewerEditor
+          maxEntries={snapshot.reviewerListLimit}
           entries={reviewerDraft ?? snapshot.reviewerEntries}
           catalogs={modelCatalogs}
           disabled={savingReviewers}
@@ -1907,7 +1975,8 @@ export function SettingsApp(): JSX.Element | null {
           snapshotted so you can compare them in Git → Turns. Desktop keeps snapshots outside your repository, in
           its app data or in your Linux home for WSL sessions. Local storage totals exclude Linux snapshots.
           Ignored untracked files, links, files over 25 MB and submodules are left out. Old snapshots expire automatically.
-          Turning this off deletes all snapshots and may start WSL distributions to remove their copies. On by default.
+          Turning this off deletes snapshots and may start WSL distributions. Cleanup can wait until the original
+          Linux user and home folder are available again. On by default.
         </p>
       </section>
 
@@ -1999,6 +2068,7 @@ export function SettingsApp(): JSX.Element | null {
             defaults={snapshot.workspaceDefaults}
             active={profile.id === snapshot.activeProfileId}
             defaultReviewers={snapshot.reviewerEntries}
+            reviewerListLimit={snapshot.reviewerListLimit}
             defaultVerification={snapshot.prVerificationMode}
             modelCatalogs={modelCatalogs}
             onSave={save}

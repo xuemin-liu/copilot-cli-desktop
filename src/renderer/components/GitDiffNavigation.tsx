@@ -20,7 +20,7 @@ export function DiffViewport({ root, rows, navigation, truncated, children }: {
   const changes = useMemo(() => wholeFile ? diffChanges(rows) : [], [wholeFile, rows])
   const [content, setContent] = useState<HTMLSpanElement | null>(null)
   const lines = (
-    <pre ref={root} className="git-diff-lines" style={{ userSelect: 'text' }}>
+    <pre ref={root} tabIndex={-1} className="git-diff-lines" style={{ userSelect: 'text' }}>
       {wholeFile ? <span ref={setContent} className="git-diff-content">{children}</span> : children}
     </pre>
   )

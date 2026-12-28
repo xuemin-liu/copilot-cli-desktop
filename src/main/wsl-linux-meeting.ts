@@ -308,7 +308,10 @@ export class LinuxSessionRelay {
 
   private probing = false
   async probe(request: import('./wsl-protocol.js').WslProbe) {
-    if (!this.launchId || this.tools || this.cli !== 'copilot') return null
+    if (!this.launchId || this.cli !== 'copilot') return null
+    // The session tools connection only checks an exact Git question receipt. It cannot monitor or recover sends.
+    if (this.tools && (request.fresh !== true || request.nonce !== undefined || request.recover !== undefined
+      || typeof request.manualDigest !== 'string' || !/^[a-f0-9]{64}$/.test(request.manualDigest))) return null
     // A Windows read timeout does not cancel the outstanding Linux read.
     if (this.probing) return 'partial' as const
     this.probing = true

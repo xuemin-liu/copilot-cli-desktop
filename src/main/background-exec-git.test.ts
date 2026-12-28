@@ -132,6 +132,15 @@ test('input, output, environment, folder and limits are the same as without the 
   assert.equal(streamed.stderr.trim(), `sent ${folder}`)
   assert.equal(seen.stderr, streamed.stderr, 'all output is delivered before the result')
 
+  let forwarded = 0
+  const limited = await git.run(spec("process.stdout.write('x'.repeat(50000)); setInterval(() => {}, 1000)",
+    { maxStdoutBytes: 1000, captureStdout: false, limitStream: true }), {
+    onOutput: (stream, chunk) => { if (stream === 'stdout') forwarded += Buffer.byteLength(chunk) },
+  })
+  assert.equal(limited.stdoutTruncated, true)
+  assert.equal(limited.stdout.length, 0)
+  assert.ok(forwarded <= 1000)
+
   const capped = await git.run(spec("process.stdout.write('x'.repeat(5000)); setInterval(() => {}, 1000)", { maxStdoutBytes: 1000 }))
   assert.deepEqual([capped.stdoutTruncated, capped.stdout.length], [true, 1000])
   const late = await git.run(spec('setInterval(() => {}, 1000)', { timeoutMs: 300 }))

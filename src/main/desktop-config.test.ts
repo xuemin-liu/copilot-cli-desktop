@@ -68,6 +68,34 @@ test('turn checkpoints are on by default and turn off only for an explicit false
   assert.equal(normalizeDesktopConfig(JSON.parse(JSON.stringify(normalizeDesktopConfig({ turnCheckpoints: false })))).turnCheckpoints, false, 'kept across a save and reload')
 })
 
+test('reviewer limits default independently and larger reviewer lists survive restart and invalid stored limits', async () => {
+  const limits = ({ hiddenReviewerSlots, reviewerListLimit, meetingParticipantLimit }: DesktopConfig) =>
+    [hiddenReviewerSlots, reviewerListLimit, meetingParticipantLimit]
+  for (const config of [DEFAULT_DESKTOP_CONFIG, normalizeDesktopConfig({}), normalizeDesktopConfig({
+    hiddenReviewerSlots: 51, reviewerListLimit: 3.5, meetingParticipantLimit: '12',
+  })]) assert.deepEqual(limits(config), [12, 8, 8])
+  await withTempFile(async filename => {
+    const config = structuredClone(DEFAULT_DESKTOP_CONFIG)
+    Object.assign(config, { hiddenReviewerSlots: 20, reviewerListLimit: 13, meetingParticipantLimit: 16 })
+    const entries = Array.from({ length: 12 }, (_, i) => ({ cli: 'codex' as const, id: String(i) }))
+    config.reviewerEntries = entries
+    config.tieredReview = { ...config.tieredReview, tier: 'lite', reviewers: entries, concurrency: 10, quorum: 9 }
+    const profile = activateWorkspaceProfile(config, dirname(filename))
+    profile.reviewerOverride = false
+    profile.inactiveReviewerEntries = entries
+    profile.tieredReview = config.tieredReview
+    await writeDesktopConfig(filename, config)
+    const loaded = await readDesktopConfig(filename)
+    assert.deepEqual(limits(loaded), [20, 13, 16])
+    const recovered = normalizeDesktopConfig({ ...loaded, reviewerListLimit: null })
+    assert.deepEqual(limits(recovered), [20, 8, 16])
+    assert.deepEqual(recovered.reviewerEntries, entries)
+    assert.deepEqual(recovered.profiles[0]?.inactiveReviewerEntries, entries)
+    assert.deepEqual(recovered.tieredReview, config.tieredReview)
+    assert.deepEqual(recovered.profiles[0]?.tieredReview, config.tieredReview)
+  })
+})
+
 test('reviewer entries migrate legacy CLIs and round-trip global and workspace overrides', async () => {
   assert.deepEqual(DEFAULT_DESKTOP_CONFIG.reviewerEntries.map((entry) => entry.cli), ['copilot'])
   assert.equal(DEFAULT_DESKTOP_CONFIG.reviewerAllowAll, true)
@@ -605,6 +633,9 @@ test('a failed preference save restores the values it changed but not a newer ch
     meetingDiscussion: config.meetingDiscussion,
     multipleDocuments: config.multipleDocuments,
     maxSessionTabs: config.maxSessionTabs,
+    hiddenReviewerSlots: config.hiddenReviewerSlots,
+    reviewerListLimit: config.reviewerListLimit,
+    meetingParticipantLimit: config.meetingParticipantLimit,
     desktopControl: config.desktopControl,
     openFilesOutsideWorkspace: config.openFilesOutsideWorkspace,
     turnCheckpoints: config.turnCheckpoints,
@@ -619,6 +650,7 @@ test('a failed preference save restores the values it changed but not a newer ch
     showCliUsage: config.showCliUsage,
   })
   const before = preferences({ ...DEFAULT_DESKTOP_CONFIG, closeBehavior: 'tray', trayEnabled: true, notifications: true, showCliUsage: true })
+  assert.deepEqual(preferenceRollback(before, { ...before, hiddenReviewerSlots: 20 }, { ...before, hiddenReviewerSlots: 20 }), { hiddenReviewerSlots: 12 })
   // Turning the tray off also moved close behavior back to asking.
   const applied = { ...before, trayEnabled: false, closeBehavior: 'ask' as const }
   assert.deepEqual(preferenceRollback(before, applied, applied), { trayEnabled: true, closeBehavior: 'tray' })

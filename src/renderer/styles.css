@@ -2443,7 +2443,8 @@ button:disabled {
 .git-diff-note-title { font-weight: 600; color: #eef2f8; }
 .git-diff-note-stale-tag { padding: 1px 6px; border-radius: 999px; background: rgba(255, 184, 77, 0.15); color: #ffb84d; font-size: 10px; font-weight: 600; }
 .git-diff-note-actions { margin-left: auto; display: flex; gap: 5px; }
-.git-diff-note-actions button, .git-diff-note-remove-q { padding: 2px 7px; font-size: 11px; }
+.git-diff-ask-hint { color: #bbc5d2; font: 12px/1.45 system-ui, sans-serif; white-space: normal; }
+.git-diff-note-actions button, .git-diff-note-remove-q, .git-diff-note-retry { padding: 2px 7px; font-size: 11px; }
 .git-diff-note-body { color: #dce3ee; white-space: pre-wrap; overflow-wrap: anywhere; }
 .git-diff-note-thread { display: flex; flex-direction: column; gap: 6px; padding-top: 6px; border-top: 1px solid #222c38; }
 .git-diff-note-msg { display: flex; flex-direction: column; gap: 3px; padding: 5px 8px; border-radius: 4px; background: #0c1118; }
@@ -2667,6 +2668,7 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .workflow-automations li { margin: 8px 0; overflow-wrap: anywhere; }
 .workflow-automations label, .workflow-followups label { display: block; margin: 6px 0; }
 .workflow-automations input:not([type=checkbox]), .workflow-automations select, .workflow-followups input:not([type=checkbox]) { display: block; width: 100%; min-width: 0; box-sizing: border-box; }
+.workflow-automations .issue-launch-report { margin: 6px 0; padding: 8px; border-left: 2px solid var(--border); overflow-wrap: anywhere; }
 .workflow-automations .automation-limits { margin: 6px 0; padding: 6px; border: 1px solid var(--border); border-radius: 6px; }
 .workflow-automations .automation-limits summary { cursor: pointer; }
 .workflow-automations .automation-limits input[type=checkbox] { display: inline-block; width: auto; vertical-align: middle; }

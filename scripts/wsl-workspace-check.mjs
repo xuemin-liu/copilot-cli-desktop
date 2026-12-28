@@ -12,12 +12,14 @@ import { PR_WORKFLOW_SKILL_NAMES } from '../dist/src/main/bundled-skills.js'
 import { WORKFLOW_CLI_VERSION } from '../dist/src/main/workflow-capabilities.js'
 import { checkHosting, checkMeeting, checkReviewHosting, startMeetingModel } from './wsl-meeting-check.mjs'
 import { startReviewForge } from './wsl-pr-check.mjs'
+import { checkDiffQuestions, diffQuestionReply } from './git-questions-check.mjs'
 import { checkSessionTools, startToolsModel } from './wsl-session-tools-check.mjs'
 
 const [name, phase, workdir, temporary] = process.argv.slice(2)
 const chatOnly = phase === '--meeting-chat' || process.argv[7] === '--meeting-chat'
 const reviewOnly = chatOnly || phase === '--review-meetings' || process.argv[7] === '--review-meetings'
-const gitPrompts = phase === '--git-prompts' || process.argv[7] === '--git-prompts'
+const gitQuestions = phase === '--git-questions' || process.argv[7] === '--git-questions'
+const gitPrompts = gitQuestions || phase === '--git-prompts' || process.argv[7] === '--git-prompts'
 const toolsOnly = gitPrompts || phase === '--tools' || process.argv[7] === '--tools'
 assert.equal(process.platform, 'win32', 'This check needs Windows and a local WSL distribution.')
 assert.ok(name, 'Pass the distribution name, for example Rocky10.')
@@ -108,7 +110,8 @@ function fixture() {
     return fs.renameSync(root, root + '.moved')
   }
   if (action === 'recover') return fs.renameSync(root + '.moved', root)
-  if (action === 'git-prompts') {
+  if (action === 'git-prompts' || action === 'git-questions') {
+    if (action === 'git-questions') fs.writeFileSync(root + '/A.txt', 'Upper\nreturn counter\n')
     git('add', 'A.txt')
     return fs.writeFileSync(root + '/A.txt', 'Upper\nreturn counter + 42\n')
   }
@@ -279,7 +282,7 @@ if (!process.versions.electron) {
   try {
     linux('tools-home', base, process.env.WSL_CHECK_COPILOT ?? '')
     if (toolsOnly) {
-      model = await startToolsModel(distro)
+      model = await startToolsModel(distro, gitQuestions ? diffQuestionReply : undefined)
     }
     if (phase === '--meetings' || reviewOnly) {
       model = await startMeetingModel(distro)
@@ -346,7 +349,7 @@ if (!process.versions.electron) {
       if (isPicker) picker.inject?.(actual.args, index)
       const home = args[1] === 'worker' && !isPicker ? [${JSON.stringify('HOME=' + temporary)}] : []
       actual.args.splice(index + 1, 0, '/usr/bin/env', ...home, 'COPILOT_DISABLE_KEYTAR=1', ${JSON.stringify('COPILOT_HOME=' + temporary + '/copilot-home')}, ...${JSON.stringify(provider)})
-      if (${Boolean(port) && !restricted && !gitPrompts} && args[2]?.some(a => /^--(session-id|resume)=/.test(a))) actual.args.push('--allow-tool=shell')
+      if (${Boolean(port) && !restricted && (!gitPrompts || gitQuestions)} && args[2]?.some(a => /^--(session-id|resume)=/.test(a))) actual.args.push('--allow-tool=shell')
       return actual
     }`
   const isolatedUrl = 'data:text/javascript,' + encodeURIComponent(isolated)
@@ -940,7 +943,7 @@ if (!process.versions.electron) {
     for (const tab of [folder.id, ...tabs]) await tools({ type: 'close', id: tab })
   }
   async function checkGitPrompts(live) {
-    linux('git-prompts', temporary)
+    linux(gitQuestions ? 'git-questions' : 'git-prompts', temporary)
     // Count writes, since a terminal repaint can echo the same transcript more than once.
     const { PtySession } = await import('../dist/src/main/pty-session.js')
     const write = PtySession.prototype.write
@@ -951,11 +954,12 @@ if (!process.versions.electron) {
     }
     await click('.workspace-new-session:enabled')
     await click('.input-dialog-actions button[type=submit]:enabled')
-    const tab = await until(live, 'Linux Copilot tab')
+    const tab = await until(live, 'Linux Copilot tab', 90_000)
     const output = async () => stripScreen(await ipc('getTabBacklog', tab.id))
     await click('.session-git-toggle')
     await click('.git-review .primary-button:enabled')
     await click('.git-group[aria-label="Changes"] .git-entry[title^="A.txt"]')
+    if (gitQuestions) return checkDiffQuestions(win, tab.id)
     await click('.git-diff-add')
     await element('.git-diff-cursor')
     await until(async () => (await live())?.screenActivity === 'idle', 'idle Linux CLI prompt')

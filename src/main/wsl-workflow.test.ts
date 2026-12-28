@@ -42,6 +42,12 @@ test('a missing Linux PR counts only under the same repository and verified acco
 test('only project GitHub reads are relayed, and background polling cannot start a stopped distro',async()=>{
   const route=(path:string,paged=false)=>workflowRoute({op:'workflow-read',repository,path,paged})
   assert.ok(route('repos/owner/repo/issues/1/events?per_page=100',true))
+  for(const path of ['branches?per_page=100','issues/82/timeline?per_page=100']){
+    assert.ok(route('repos/owner/repo/'+path,true))
+    assert.equal(route('repos/owner/repo/'+path),false)
+    assert.equal(route('repos/other/repo/'+path,true),false)
+    assert.equal(route('repos/owner/repo/'+path+'&extra=1',true),false)
+  }
   assert.ok(route('repos/owner/repo/pulls?state=open&per_page=100',true))
   for(const path of ['repos/other/repo/pulls/1','repos/owner/repo/../secret','repos/owner/repo/actions/secrets','user?foo','--method=POST'])
     assert.equal(route(path),false)

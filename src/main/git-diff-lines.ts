@@ -1,3 +1,10 @@
+import type { GitDiffView } from './git-types.js'
+
+/** Compare the exact view shown to the person, even if Git reused its entry ID. */
+export function diffFingerprintText(diff: GitDiffView): string {
+  return `${diff.kind}\0${diff.truncated ? '1' : '0'}\0${diff.text}`
+}
+
 export const MAX_RENDERED_LINES = 4_000
 
 export type DiffLineKind = 'meta' | 'hunk' | 'add' | 'del' | 'context'
@@ -23,33 +30,45 @@ export interface NumberedDiffLine {
   position: number | null
 }
 
-/** Give each diff line its file line numbers from the hunk headers. Inside a hunk, a line is content classified by its
- * first character for as long as the header's counts say the hunk continues (so `+++i;` is an added line, not a file
- * header); `\ No newline at end of file` markers carry no number. Headers, metadata and lines outside any hunk carry
- * none either. */
+export interface DiffHunk {
+  oldNext: number
+  oldLeft: number
+  newNext: number
+  newLeft: number
+}
+
+export function parseDiffHunk(text: string): DiffHunk | null {
+  const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(text)
+  return header && {
+    oldNext: Number(header[1]), oldLeft: header[2] === undefined ? 1 : Number(header[2]),
+    newNext: Number(header[3]), newLeft: header[4] === undefined ? 1 : Number(header[4]),
+  }
+}
+
+/** Consume one line in an open hunk. The display and notes inspection must assign identical coordinates. */
+export function numberHunkLine(hunk: DiffHunk, text: string): NumberedDiffLine {
+  if (text.startsWith('\\')) return { text, kind: 'context', oldLine: null, newLine: null, position: null }
+  if (text.startsWith('+') && hunk.newLeft > 0) {
+    hunk.newLeft--
+    return { text, kind: 'add', oldLine: null, newLine: hunk.newNext, position: hunk.newNext++ }
+  }
+  if (text.startsWith('-') && hunk.oldLeft > 0) {
+    hunk.oldLeft--
+    return { text, kind: 'del', oldLine: hunk.oldNext++, newLine: null, position: hunk.newNext - 0.5 }
+  }
+  hunk.oldLeft = Math.max(0, hunk.oldLeft - 1)
+  hunk.newLeft = Math.max(0, hunk.newLeft - 1)
+  return { text, kind: 'context', oldLine: hunk.oldNext++, newLine: hunk.newNext, position: hunk.newNext++ }
+}
+
+/** Inside a hunk the first character determines the kind, even for content like `+++i;`. */
 export function numberDiffLines(lines: readonly string[]): NumberedDiffLine[] {
-  let oldNext = 0
-  let newNext = 0
-  let oldLeft = 0
-  let newLeft = 0
+  let hunk: DiffHunk | null = null
   return lines.map(text => {
-    if (oldLeft === 0 && newLeft === 0) {
-      const kind = diffLineKind(text)
-      if (kind === 'hunk') {
-        const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(text)
-        if (header) {
-          oldNext = Number(header[1]); oldLeft = header[2] === undefined ? 1 : Number(header[2])
-          newNext = Number(header[3]); newLeft = header[4] === undefined ? 1 : Number(header[4])
-        }
-      }
-      return { text, kind, oldLine: null, newLine: null, position: null }
-    }
-    if (text.startsWith('\\')) return { text, kind: 'context', oldLine: null, newLine: null, position: null }
-    if (text.startsWith('+') && newLeft > 0) { newLeft -= 1; return { text, kind: 'add', oldLine: null, newLine: newNext, position: newNext++ } }
-    if (text.startsWith('-') && oldLeft > 0) { oldLeft -= 1; return { text, kind: 'del', oldLine: oldNext++, newLine: null, position: newNext - 0.5 } }
-    oldLeft = Math.max(0, oldLeft - 1)
-    newLeft = Math.max(0, newLeft - 1)
-    return { text, kind: 'context', oldLine: oldNext++, newLine: newNext, position: newNext++ }
+    if (hunk && (hunk.oldLeft || hunk.newLeft)) return numberHunkLine(hunk, text)
+    const kind = diffLineKind(text)
+    if (kind === 'hunk') hunk = parseDiffHunk(text)
+    return { text, kind, oldLine: null, newLine: null, position: null }
   })
 }
 
