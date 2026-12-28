@@ -360,7 +360,8 @@ comments and commit-message requests for review. Unattended automatic tasks rema
 
 For notebook-style code review without cluttering source files with excessive comments, Desktop's Git diff panel lets
 an eligible CLI session attach explanatory **AI Notes** directly to changed lines or small code blocks, stored outside
-your repository under Desktop's app data.
+your repository under Desktop's app data. By default, Desktop asks the CLI to write in plain English. It asks for new
+and refreshed notes to explain why the code matters first, and for replies to answer your question before giving reasons.
 
 - **Add notes from the CLI or diff header.** Open a file in the Git diff panel and either ask the CLI (for example,
   *“add notes to the current file”*) or click **Add notes** in the diff header. The CLI inspects the open diff via
