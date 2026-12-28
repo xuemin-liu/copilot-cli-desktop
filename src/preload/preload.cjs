@@ -295,6 +295,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   readClipboardText: () => ipcRenderer.invoke('desktop:read-clipboard-text'),
   copyText: (text) => ipcRenderer.invoke('desktop:copy-text', text),
   showTerminalContextMenu: (text) => ipcRenderer.invoke('desktop:show-terminal-context-menu', text),
+  listTerminalPulls: (tabId, id, page, processId) => ipcRenderer.invoke('desktop:terminal-pr-list', tabId, id, page, processId),
   previewTerminalPull: (tabId, id, url, processId) => ipcRenderer.invoke('desktop:terminal-pr-preview', tabId, id, url, processId),
   cancelTerminalPullPreview: (tabId, id) => ipcRenderer.invoke('desktop:cancel-terminal-pr-preview', tabId, id),
   openExternalUrl: (url) => ipcRenderer.invoke('desktop:open-external-url', url),
