@@ -28,6 +28,7 @@ if (!process.versions.electron) {
     stdin: { contents: `
       import { createRoot } from 'react-dom/client';
       import { StrictMode, useState } from 'react';
+      import { MessageCircle } from 'lucide-react';
       import { TerminalPane } from './src/renderer/components/TerminalPane';
       import { SessionStoppedNotice } from './src/renderer/components/SessionStoppedNotice';
       import { SessionWindow } from './src/renderer/components/SessionWindow';
@@ -47,17 +48,18 @@ if (!process.versions.electron) {
         window.showWorkspace = tab => setWorkspace(tab);
         if (workspace) {
           const noop = () => {};
-          const { split, focusSide, popout, stopped: isStopped, ...options } = workspace;
+          const { split, focusSide, popout, stopped: isStopped, toolbarObscured, ...options } = workspace;
+          const chat = <button className="icon-button session-chat-toggle" aria-label="Open session chat" title="Open session chat"><MessageCircle size={16} aria-hidden="true" /></button>;
           const tab = { ...options, id: 'tab-1', workspaceProfileId: 'fixture', lastSessionId: '11111111-1111-4111-8111-111111111111',
             status: isStopped ? 'crashed' : 'running', processId: isStopped ? null : 1, cliVersion: '1.0.129', remote: false, canFork: true, sessionPermissionPreset: 'default', sessionPermissionMode: null, permissionWarning: null, lastActivityAt: 1 };
           if (popout) return <SessionWindow tab={tab} multipleDocuments onReturn={noop} onClose={noop} onRestart={noop} onShowLog={noop}
-            toolsControl={<button>New tab</button>} chatControl={<button>Chat</button>} />;
+            toolsControl={<button>New tab</button>} chatControl={chat} />;
           const side = { ...tab, id: 'tab-2', title: 'Side chat', sideChat: true, sideParentTabId: tab.id, processId: 2 };
           return <div style={{ height: '100vh', display: 'flex', flexDirection: 'column' }}>
             <ProjectDock open={!split} width={420} onWidthChange={noop} panel={() => <div>Tools panel</div>}>
               <SessionWorkspace tabs={split ? [tab, side] : [tab]} activeTabId={focusSide ? side.id : tab.id} activeProfileId="fixture" canOpenTab onActivate={noop} onFork={noop} onClose={noop} onRestart={noop} onShowLog={noop} onCreate={noop}
                 onOpenBrowser={noop} onToggleGit={noop} onPopOut={noop} onManageSkillPacks={noop} desktopControlAllowed
-                toolsControl={<button className="session-tools-toggle">▥ Hide tabs</button>} chatControl={<button className="session-chat-toggle">Chat</button>} />
+                toolbarObscured={toolbarObscured} toolsControl={<button className="session-tools-toggle">▥ Hide tabs</button>} chatControl={chat} />
             </ProjectDock>
           </div>;
         }
@@ -626,18 +628,27 @@ if (!process.versions.electron) {
         assert.equal(await ui(`(() => {
           const pane = document.querySelector('.session-pane-visible');
           const bounds = pane.getBoundingClientRect();
-          const actions = ['.session-browser-toggle', '.session-chat-toggle', '.session-restart'];
+          const actions = ['.session-browser-toggle', '.session-chat-toggle', '.session-fork', '.session-restart'];
           if (${!tab.cli}) actions.push('.session-desktop-toggle');
-          const [browser, chat, restart, desktop] = actions.map(selector => pane.querySelector(selector).getBoundingClientRect());
+          const [browser, chat, fork, restart, desktop] = actions.map(selector => pane.querySelector(selector).getBoundingClientRect());
           if (desktop && (desktop.left < restart.right || desktop.top !== restart.top)) return false;
-          if (browser.right > chat.left || chat.right > restart.left || browser.top !== restart.top
+          if (browser.right > chat.left || chat.right > fork.left || fork.right > restart.left || fork.top !== restart.top || browser.top !== restart.top
             || chat.bottom <= browser.top || chat.top >= browser.bottom) return false;
-          return ['.terminal-pull-action', '.session-fork', ...actions, '.session-close'].every(selector => {
+          return ['.terminal-pull-action', ...actions, '.session-close'].every(selector => {
             const button = pane.querySelector(selector);
             const rect = button.getBoundingClientRect();
             return rect.left >= bounds.left && rect.right <= bounds.right && button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
           });
-        })()`), true, 'Browser, Chat, Restart and Desktop Control stay together when present and controls remain reachable in a 480px docked session: ' + tab.title)
+        })()`), true, 'Browser, Chat, Fork, Restart and Desktop Control stay together when present and controls remain reachable in a 480px docked session: ' + tab.title)
+        if (tab.wslDistro) {
+          await ui(`void (window.previewSlot = document.querySelector('.session-pane-visible .terminal-pull-action-slot'))`)
+          for (const toolbarObscured of [true, false]) {
+            await ui(`window.showWorkspace(${JSON.stringify({ ...tab, toolbarObscured })})`)
+            await until(() => ui(`!!document.querySelector('.wsl-info-toggle') === ${!toolbarObscured}`), 'WSL disclosure visibility')
+            assert.ok(await ui(`window.previewSlot.isConnected && !!window.previewSlot.querySelector('.terminal-pull-action')`),
+              'PR preview remains attached when the WSL disclosure changes')
+          }
+        }
       }
 
       const press = keyCode => {
