@@ -1,12 +1,15 @@
+import { isUtf8 } from 'node:buffer'
 import { lstat } from 'node:fs/promises'
 import { hostPath, TRASH_NAME } from './host-path.js'
 import { realPathNative } from './real-path.js'
-import { gitSucceeded } from './git-runner.js'
-import type { GitRunOptions, GitRunResult } from './git-runner.js'
-import { parseWorktrees } from './git-parse.js'
+import { gitSucceeded, type GitRunResult } from './git-runner.js'
+import { parseWorktrees, type GitWorktreeEntry } from './git-parse.js'
 import { sameFolder } from './git-discovery.js'
-
-type RunGit = (options: GitRunOptions) => Promise<GitRunResult>
+import { isLocalFilesystemPath } from './external-targets.js'
+import {
+  branchCleanupAllowed, keepReason, sameRegistration, worktreeOperation, worktreeRegistration,
+  type RunGit, type WorktreeOperation, type WorktreeRegistration,
+} from './session-worktree-operation.js'
 
 /** What happens to the worktree the desktop made for a session when that session's tab is closed. */
 export const WORKTREE_CLEANUP_MODES = ['safe', 'ask', 'keep'] as const
@@ -22,6 +25,7 @@ export const DESKTOP_WORKTREE_NAME = /^desktop-[a-z0-9-]+-[0-9a-f]{6}$/
 
 /** Whether a folder is where the desktop creates a session worktree: `<main checkout>.worktrees\desktop-<title>-<6 hex>`. */
 export function isDesktopWorktreeFolder(path: string): boolean {
+  if (!hostPath.isAbsolute(path) || !isLocalFilesystemPath(path)) return false
   const trimmed = hostPath.resolve(path)
   return DESKTOP_WORKTREE_NAME.test(hostPath.basename(trimmed)) && hostPath.basename(hostPath.dirname(trimmed)).toLowerCase().endsWith('.worktrees')
 }
@@ -37,46 +41,78 @@ export interface DesktopWorktreeState {
   branch: string | null
   head: string
   locked: boolean
+  operation: WorktreeOperation
+  registration: WorktreeRegistration
   /** Changed, staged and untracked files. Files Git ignores do not count. */
   changes: number
   /** Commits on HEAD that no other local or remote-tracking branch has. */
   uniqueCommits: number
 }
 
-/**
- * Read the state of a worktree the desktop created for a session. Null when the folder is not one (by its name and place,
- * and by git listing it as a linked worktree of its repository), or git cannot tell.
- */
+function complete(result: GitRunResult): boolean {
+  return gitSucceeded(result) && !result.stderr.trim()
+}
+
+/** Read all registrations, including prunable entries and those beyond the Git panel's display limit. */
+async function worktrees(cwd: string, runGit: RunGit, signal?: AbortSignal): Promise<GitWorktreeEntry[]> {
+  const args = ['worktree', 'list', '--porcelain']
+  let result = await runGit({ cwd, args: [...args, '-z'], kind: 'read', signal })
+  const legacy = result.exitCode === 129 && !result.cancelled && !result.timedOut && !result.stdoutTruncated
+  if (legacy) result = await runGit({ cwd, args, kind: 'read', signal })
+  const output = result.stdout.toString('utf8')
+  if (!complete(result) || !isUtf8(result.stdout) || (legacy ? !output.endsWith('\n\n') : !output.endsWith('\0\0') || /[\r\n]/.test(output))) {
+    throw new Error('Incomplete worktree list')
+  }
+  const text = output.replaceAll('\0', '\n')
+  const records = text.slice(0, -2).split('\n\n')
+  const entries = parseWorktrees(text, Infinity)
+  if (records.length !== entries.length || entries.some((entry, i) => !records[i]?.startsWith('worktree ')
+    || !hostPath.isAbsolute(entry.path) || (!entry.bare && (!entry.head || !!entry.branch === entry.detached)))) {
+    throw new Error('Invalid worktree list')
+  }
+  return entries
+}
+
+/** Null for an ineligible or missing folder. A failed inspection of an existing candidate must never authorize removal. */
 export async function inspectDesktopWorktree(path: string, runGit: RunGit, signal?: AbortSignal): Promise<DesktopWorktreeState | null> {
   if (!isDesktopWorktreeFolder(path)) return null
-  const run = async (request: GitRunOptions): Promise<GitRunResult | null> => {
-    const result = await runGit({ ...request, signal })
-    return gitSucceeded(result) ? result : null
-  }
-  const listed = await run({ cwd: path, args: ['worktree', 'list', '--porcelain'] })
-  if (!listed) return null
-  const entries = parseWorktrees(listed.stdout.toString('utf8'))
+  const real = await realPathNative(path).catch(() => null)
+  if (!real || !isDesktopWorktreeFolder(real)) return null
+  const registration = await worktreeRegistration(real).catch(() => null)
+  if (!registration) return null
+  const entries = await worktrees(real, runGit, signal).catch(() => null)
+  if (!entries) return null
   const main = entries[0]
-  // Git lists real paths; the folder may be spelled another way (a Windows short name, macOS's /var for /private/var).
-  const real = await realPathNative(path).catch(() => path)
-  const index = entries.findIndex(entry => sameFolder(entry.path, path) || sameFolder(entry.path, real))
-  const entry = entries[index]
-  // The main checkout is never a session worktree; a prunable entry has already lost its folder.
-  if (!main || index < 1 || !entry || entry.bare || entry.prunable !== null || !entry.head) return null
-  const status = await run({ cwd: entry.path, args: ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'] })
-  if (!status) return null
+  const [entry, duplicate] = entries.filter(item => sameFolder(item.path, real))
+  if (!main || !entry || entry === main || duplicate || entry.bare || entry.prunable !== null || !entry.head
+    || (!entry.branch && !entry.detached) || !isLocalFilesystemPath(main.path)) return null
+  // A bare or separate Git directory is itself the first listed path.
+  if (!sameFolder(main.path, registration.commonDir) && !sameFolder(hostPath.join(main.path, '.git'), registration.commonDir)) return null
+  const status = await runGit({ cwd: entry.path, args: ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], kind: 'read', signal })
+  if (!gitSucceeded(status) || (status.stdout.length && status.stdout.at(-1) !== 0)) return null
   const changes = status.stdout.toString('utf8').split('\0').filter(record => record !== '').length
   // Commits only this worktree's branch (or detached HEAD) has. Its own branch is left out of the comparison, and so is
   // every ref that is not a branch: a commit reachable from a tag alone still counts as unique.
   const exclude = entry.branch === null ? [] : [`--exclude=${entry.branch}`]
-  const unique = await run({ cwd: main.path, args: ['rev-list', '--count', entry.head, '--not', ...exclude, '--branches', '--remotes'] })
-  if (!unique) return null
-  const uniqueCommits = Number.parseInt(unique.stdout.toString('utf8').trim(), 10)
-  if (!Number.isInteger(uniqueCommits) || uniqueCommits < 0) return null
-  return {
+  const unique = await runGit({ cwd: main.path, args: ['rev-list', '--count', entry.head, '--not', ...exclude, '--branches', '--remotes'], kind: 'read', signal })
+  const count = unique.stdout.toString('utf8').trim()
+  if (!complete(unique) || !/^\d+$/.test(count) || !Number.isSafeInteger(Number(count))) return null
+  const state = {
     path: entry.path, name: hostPath.basename(hostPath.resolve(entry.path)), mainPath: main.path, branch: entry.branch, head: entry.head,
-    locked: entry.locked !== null, changes, uniqueCommits,
+    locked: entry.locked !== null, changes, uniqueCommits: Number(count), registration,
   }
+  // A branch sharing an operation ref's name can make status warn. Keep the specific reason when known,
+  // but never let status with a warning qualify a checkout for removal.
+  const operation = await worktreeOperation(state, runGit, signal)
+  return { ...state, operation: operation === 'idle' && status.stderr.trim() ? 'unknown' : operation }
+}
+
+/** A prompt describes this specific checkout, including which commits and branch would survive. */
+export function sameCleanupPreview(preview: DesktopWorktreeState, current: DesktopWorktreeState): boolean {
+  return sameFolder(preview.path, current.path) && sameFolder(preview.mainPath, current.mainPath)
+    && sameRegistration(preview.registration, current.registration) && preview.head === current.head && preview.branch === current.branch
+    && preview.changes === current.changes && preview.uniqueCommits === current.uniqueCommits
+    && !preview.locked && !current.locked && preview.operation === 'idle' && current.operation === 'idle'
 }
 
 /** The branch the desktop created with the worktree, while the worktree still has it checked out. Other branches are kept. */
@@ -86,18 +122,18 @@ function ownBranch(state: DesktopWorktreeState): string | null {
 
 /** Removing the worktree loses nothing: it has no changes, and any commit only it has stays on a branch that is kept. */
 export function removalIsSafe(state: DesktopWorktreeState): boolean {
-  return !state.locked && state.changes === 0 && (state.branch !== null || state.uniqueCommits === 0)
+  return !state.locked && state.operation === 'idle' && state.changes === 0 && (state.branch !== null || state.uniqueCommits === 0)
 }
 
 /** Whether removal also deletes the worktree's branch: only the desktop's own branch, and only when no commit is only there. */
 export function removalDeletesBranch(state: DesktopWorktreeState): boolean {
-  return ownBranch(state) !== null && state.uniqueCommits === 0
+  return !state.locked && state.operation === 'idle' && ownBranch(state) !== null && state.uniqueCommits === 0
 }
 
 export type WorktreeCleanupDecision = 'remove' | 'ask' | 'keep'
 
 export function worktreeCleanupDecision(mode: WorktreeCleanupMode, state: DesktopWorktreeState): WorktreeCleanupDecision {
-  if (mode === 'keep' || state.locked) return 'keep'
+  if (mode === 'keep' || state.locked || state.operation !== 'idle') return 'keep'
   if (mode === 'ask') return 'ask'
   return removalIsSafe(state) ? 'remove' : 'ask'
 }
@@ -127,7 +163,11 @@ export interface RemoveWorktreeOptions {
 
 export interface RemoveWorktreeResult {
   branchDeleted: boolean
+  warning?: string
 }
+
+/** Only thrown before the first mutation. Later errors must describe what may already have changed. */
+export class WorktreeKeptError extends Error {}
 
 /** A failed remove can still unregister the worktree and delete some of its files. Check each independently. */
 async function removalFailureSummary(state: DesktopWorktreeState, runGit: RunGit, signal?: AbortSignal): Promise<string> {
@@ -150,7 +190,7 @@ async function removalFailureSummary(state: DesktopWorktreeState, runGit: RunGit
       }
     }
   } catch { /* Preserve the removal error even if Git cannot start again. */ }
-  const warning = state.changes > 0 ? `Check the ${TRASH_NAME} for the folder.` : 'Some files may have been deleted.'
+  const warning = state.changes > 0 ? `Check the ${TRASH_NAME} for the folder and restore it to its original location before resuming work.` : 'Some files may have been deleted.'
   return `${registration} ${path} ${warning} Branch cleanup was skipped.`
 }
 
@@ -160,22 +200,32 @@ async function removalFailureSummary(state: DesktopWorktreeState, runGit: RunGit
  * `removalDeletesBranch` says so, and only if it still points at the commit that was checked.
  */
 export async function removeDesktopWorktree(state: DesktopWorktreeState, runGit: RunGit, options: RemoveWorktreeOptions): Promise<RemoveWorktreeResult> {
-  // Trashing a folder bypasses git's own refusal to remove a locked worktree, so a lock is refused here for both paths.
-  if (state.locked) throw new Error(`Worktree ${state.name} is locked`)
+  if (state.locked) throw new WorktreeKeptError(`Worktree ${state.name} is locked`)
+  if (!hostPath.isAbsolute(state.path) || state.path.endsWith('/') || state.path.endsWith(hostPath.sep) || state.path.includes('\0')) {
+    throw new Error(`Invalid worktree path: ${state.path}`)
+  }
+  // Neither trash nor Git's non-forced remove reliably refuses a clean-looking paused operation.
+  const operation = state.operation === 'idle' ? await worktreeOperation(state, runGit, options.signal) : state.operation
+  if (operation !== 'idle') throw new WorktreeKeptError(keepReason(operation))
   if (state.changes > 0) {
-    if (!hostPath.isAbsolute(state.path) || state.path.endsWith('/') || state.path.endsWith(hostPath.sep)) {
-      throw new Error(`Invalid worktree path: ${state.path}`)
-    }
     await options.trash(state.path)
     // Do not let Git remove a replacement at the same path, even a dangling symlink.
     const replacement = await lstat(state.path).catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return null
       throw error
     })
-    if (replacement) throw new Error(`Worktree path still exists after moving to the ${TRASH_NAME}: ${state.path}`)
+    if (replacement) throw new Error(`Worktree path still exists after moving to the ${TRASH_NAME}: ${state.path}. Branch cleanup was skipped.`)
   }
   // Git can unregister a missing worktree by path. Pruning here would also forget unrelated offline checkouts.
   try {
+    if (state.changes > 0) {
+      const entries = await worktrees(state.mainPath, runGit, options.signal)
+      const [current, duplicate] = entries.filter(entry => sameFolder(entry.path, state.path))
+      if (!current || duplicate || current.head !== state.head || current.branch !== state.branch || current.locked !== null
+        || !sameFolder(entries[0]!.path, state.mainPath)) throw new Error('The worktree registration changed after trash.')
+      const remaining = await worktreeOperation(state, runGit, options.signal, true)
+      if (remaining !== 'idle') throw new Error(keepReason(remaining))
+    }
     const result = await runGit({ cwd: state.mainPath, args: ['worktree', 'remove', '--', state.path],
       kind: 'write', disableHooks: true, signal: options.signal, timeoutMs: 120_000 })
     if (!gitSucceeded(result)) {
@@ -187,11 +237,44 @@ export async function removeDesktopWorktree(state: DesktopWorktreeState, runGit:
   }
   const branch = ownBranch(state)
   if (!branch || !removalDeletesBranch(state)) return { branchDeleted: false }
-  // Compare-and-delete: a branch moved since it was checked is left alone.
-  const deleted = await runGit({ cwd: state.mainPath, args: ['update-ref', '-d', `refs/heads/${branch}`, state.head],
-    kind: 'write', disableHooks: true, signal: options.signal })
-  if (!gitSucceeded(deleted)) return { branchDeleted: false }
-  // The branch's upstream and other settings went with it in `git branch -d`; do the same here, and ignore their absence.
-  await runGit({ cwd: state.mainPath, args: ['config', '--remove-section', `branch.${branch}`], kind: 'write', disableHooks: true, signal: options.signal })
-  return { branchDeleted: true }
+  return cleanUpBranch(state, branch, runGit, options.signal)
+}
+
+function absent(result: GitRunResult): boolean {
+  return result.exitCode === 1 && !result.cancelled && !result.timedOut && !result.stdoutTruncated && !result.stdout.length && !result.stderr.trim()
+}
+
+/** The checkout is gone. A branch may have moved, lost its last other reference or been checked out elsewhere. */
+async function cleanUpBranch(state: DesktopWorktreeState, branch: string, runGit: RunGit, signal?: AbortSignal): Promise<RemoveWorktreeResult> {
+  const ref = 'refs/heads/' + branch
+  const run = (args: string[], kind: 'read' | 'write' = 'read') => runGit({ cwd: state.mainPath, args, kind, disableHooks: true, signal })
+  const skipped = { branchDeleted: false, warning: `Check branch "${branch}". Desktop could not safely complete branch cleanup.` }
+  const settings = { branchDeleted: true, warning: `The branch was deleted. Check its remaining Git settings under branch.${branch}.` }
+  let branchDeleted = false
+  try {
+    const refs = await run(['for-each-ref', '--contains=' + state.head, '--format=%(refname)%00%(objectname)%00%(symref)', 'refs/heads', 'refs/remotes'])
+    if (!complete(refs)) return skipped
+    let own = false, other = false
+    for (const line of refs.stdout.toString().split(/\r?\n/)) {
+      const [name, oid, symbolic] = line.split('\0')
+      if (!name || !oid || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(oid) || symbolic !== '') continue
+      if (name === ref) own = oid === state.head
+      else if (name.startsWith('refs/heads/') || name.startsWith('refs/remotes/')) other = true
+    }
+    if (!own || !other) return skipped
+    const entries = await worktrees(state.mainPath, runGit, signal)
+    if (!sameFolder(entries[0]!.path, state.mainPath) || entries.some(entry => sameFolder(entry.path, state.path) || entry.branch === branch)
+      || signal?.aborted || !await branchCleanupAllowed(state)) return skipped
+    const deleted = await run(['update-ref', '--no-deref', '-d', ref, state.head], 'write')
+    if (!gitSucceeded(deleted)) return skipped
+    branchDeleted = true
+
+    // A missing section is normal. Do not strip settings from a branch someone has just recreated.
+    const section = await run(['config', '--local', '--name-only', '--get-regexp', `^branch\\.${branch}\\.`])
+    if (absent(section)) return { branchDeleted }
+    if (!complete(section) || !absent(await run(['show-ref', '--verify', '--quiet', ref]))
+      || signal?.aborted || !await branchCleanupAllowed(state)) return settings
+    const removed = await run(['config', '--local', '--remove-section', `branch.${branch}`], 'write')
+    return gitSucceeded(removed) ? { branchDeleted } : settings
+  } catch { return branchDeleted ? settings : skipped }
 }

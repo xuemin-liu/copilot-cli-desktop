@@ -105,6 +105,16 @@ function localAbsolute(base: string, value: string): string | null {
   return hostPath.isAbsolute(resolved) && isLocalFilesystemPath(resolved) ? resolved : null
 }
 
+/** Read a single line of worktree metadata only from a bounded, regular file. */
+export async function readWorktreeAdminLine(directory: string, name: '.git' | 'gitdir' | 'commondir' | 'HEAD'): Promise<string | null> {
+  const file = hostPath.join(directory, name)
+  if (!(await lstat(file)).isFile()) return null
+  const pointer = await readPointerFile(file, GIT_POINTER_MAX_BYTES)
+  if (pointer.kind !== 'text') return null
+  const line = pointer.text.replace(/\r?\n$/, '')
+  return line && line === line.trim() && !/[\0\r\n\ufffd]/.test(line) ? line : null
+}
+
 /**
  * Files inside a git directory that make git open another location. Any of them naming a share would let the first git
  * command touch it, and Windows would offer the user's credentials, so every one must stay on local storage. Git honors
