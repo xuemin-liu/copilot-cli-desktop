@@ -1,4 +1,5 @@
 import { startsToday, UTC_DAY, type ProjectCapacity } from './automation-limits.js'
+import type { ScanProgress } from './workflow-automation-source.js'
 import type { AutomationPreview, AutomationRule } from './workflow-automations.js'
 
 export interface ReviewerPoolUsage {
@@ -40,6 +41,8 @@ export interface AutomationStatus {
 }
 
 export interface AutomationRuleView extends AutomationRule {
+  /** Present while a long list of assigned issues has been read only in part. */
+  scan?: ScanProgress
   status?: AutomationStatus
 }
 

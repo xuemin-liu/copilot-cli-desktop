@@ -23,7 +23,7 @@ async function measure(rules, discovery, retry, assignments) {
       if (path === 'users/assigner') return { id: 7, login: 'assigner' }
       if (/^repos\/org\/r\d+$/.test(path)) return { default_branch: 'main' }
       if (path.endsWith('/commits/main')) return { sha: 'a'.repeat(40) }
-      if (path.includes('/issues?')) return [seconds > 0 && path.startsWith('repos/org/r0/') ? issues : []]
+      if (path.includes('/issues?')) return seconds > 0 && path.startsWith('repos/org/r0/') ? issues : []
       const issue = issues[Number(/\/issues\/(\d+)/.exec(path)?.[1]) - 1]
       assert.ok(issue, path)
       if (!path.includes('/events?')) return issue

@@ -21,7 +21,9 @@ export function workflowRoute({ path, repository, paged }: Read): boolean {
   const root = 'repos/' + repository
   if (path.slice(0,root.length).toLowerCase() !== root.toLowerCase()) return false
   const tail = path.slice(root.length)
-  if (paged) return /^\/(?:branches\?|pulls\?state=open&|issues\?assignee=[\w-]+&state=open&|(?:issues\/\d+\/(?:events|comments|timeline)|pulls\/\d+\/(?:reviews|comments)|commits\/[a-f0-9]{40,64}\/(?:check-runs|statuses))\?)per_page=100$/.test(tail)
+  if (paged) return /^\/(?:branches\?|pulls\?state=open&|(?:issues\/\d+\/(?:events|comments|timeline)|pulls\/\d+\/(?:reviews|comments)|commits\/[a-f0-9]{40,64}\/(?:check-runs|statuses))\?)per_page=100$/.test(tail)
+  // One page at a time, so the length of the list never decides how much is read.
+  if (/^\/issues\?assignee=[\w-]+&state=open&sort=updated&direction=desc&per_page=100&page=[1-9]\d{0,3}$/.test(tail)) return true
   return tail === '' || /^\/(?:issues|pulls)\/[1-9]\d*$/.test(tail)
     || (/^\/commits\/[\w.!~*'()%-]+$/.test(tail) && !/^(?:\.|\.\.)$/.test(tail.slice(9)) && !/%(?![A-Fa-f0-9]{2})/.test(tail))
 }

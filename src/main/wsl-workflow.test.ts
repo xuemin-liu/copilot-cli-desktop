@@ -49,6 +49,12 @@ test('only project GitHub reads are relayed, and background polling cannot start
     assert.equal(route('repos/owner/repo/'+path+'&extra=1',true),false)
   }
   assert.ok(route('repos/owner/repo/pulls?state=open&per_page=100',true))
+  const list='repos/owner/repo/issues?assignee=viewer&state=open&sort=updated&direction=desc&per_page=100&page='
+  for(const page of ['1','14','9999'])assert.ok(route(list+page))
+  assert.equal(route(list+'1',true),false,'gh would follow every further page')
+  for(const path of [list,list+'0',list+'10000',list+'1&state=all',list.replace('viewer','a%26b')+'1',list.replace('open','all')+'1',
+    list.replace('owner/repo','other/repo')+'1','repos/owner/repo/issues?assignee=viewer&state=open&per_page=100'])
+    assert.equal(route(path),false,path)
   for(const path of ['repos/other/repo/pulls/1','repos/owner/repo/../secret','repos/owner/repo/actions/secrets','user?foo','--method=POST'])
     assert.equal(route(path),false)
   let running=false, calls=0, owner=identity

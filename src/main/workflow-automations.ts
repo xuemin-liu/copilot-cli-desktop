@@ -12,8 +12,8 @@ import { validDelivery, validPullReview, type IssueDelivery, type PullReview } f
 import { DatabaseSync } from 'node:sqlite'
 import { createHash, randomUUID } from 'node:crypto'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
-import { validGithubRepository, type GithubApi } from './workflow-github.js'
-import { AUTOMATION_TEMPLATES,AssignedIssueLimitError,AssignmentMemory,automationActorKind,investigationDigest,readAutomationEvents,replacementVersion,resolveAutomationActors,type AssignedIssueRead,type AutomationActor,type AutomationEvent,type AutomationTemplate } from './workflow-automation-source.js'
+import { GithubReadFailed, validGithubRepository, type GithubApi } from './workflow-github.js'
+import { AUTOMATION_TEMPLATES,AssignmentMemory,AssignmentScan,automationActorKind,investigationDigest,readAutomationEvents,replacementVersion,resolveAutomationActors,type AssignedIssueRead,type AutomationActor,type AutomationEvent,type AutomationTemplate,type UnreadBaseline } from './workflow-automation-source.js'
 /** Only the host may assert that it refused before creating a session, checkout or submitting input. */
 export class AutomationLaunchRefused extends Error {
   /**
@@ -169,6 +169,9 @@ interface SourceRead extends AssignedIssueRead {
   reserved?:boolean
 }
 class ReadInterrupted extends Error {}
+/** A failure that may lie in the issue being read, not in the connection, the account or a request limit. */
+const aboutIssue=(error:unknown):boolean=>!(error instanceof ReadInterrupted||error instanceof WorkflowSourceError
+  ||error instanceof GithubReadFailed&&(error.rateLimited||error.status===401))
 interface PendingStart {id:string;key:string;rule:AutomationRule;controller?:AbortController;owner:string|undefined;manual:boolean;closed:boolean;draft:boolean}
 interface DeliveryPass {queued:Map<string,AutomationPreview>;admitted:number;yielded:Set<string>}
 /** Observed instead of a version: a new pull request that has no preview yet, and one that was closed before it got one. */
@@ -224,6 +227,8 @@ export class WorkflowAutomations {
   private readonly dispatchingRules=new Map<string,'inspecting'|'starting'>()
   private readonly sourceFailures=new Map<string,SourceFailure>()
   private readonly assignments:AssignmentMemory
+  /** How far each assignment rule has read its list. It belongs to one revision and is not saved. */
+  private readonly scans=new Map<string,AssignmentScan>()
   private readonly attempts:IssueAttempts
   readonly workers:IssueDeliveryWorkers
   private checkedVersion:number
@@ -420,7 +425,8 @@ export class WorkflowAutomations {
         projectBlock:this.host.projectBlock?.(projectId),scope:observed?.revision===rule.revision?observed.key:rule.scopeKey,
         failure:this.sourceFailures.get(rule.id),nextPoll:due,cooldown,delayFor:id=>this.launchDelay(id),
       })
-      return {...rule,...(active&&due>0?{nextCheckAt:due}:{}),capacity,status}
+      const scan=rule.mode==='off'?undefined:this.scans.get(rule.id)?.progress
+      return {...rule,...(active&&due>0?{nextCheckAt:due}:{}),...(scan?{scan}:{}),capacity,status}
     })
   }
 
@@ -570,10 +576,10 @@ export class WorkflowAutomations {
     const source=await this.host.source?.(projectId,repository,undefined,true,this.budget.record)
     const api=this.counted(source?.api??this.host.api,source?.metered)
     const actors=await resolveAutomationActors(api,template,names)
-    const asked=this.now()
+    const asked=this.now(),unread:UnreadBaseline={}
     this.ensureActive()
     const events=pullReview?await this.listOpen(repository.toLowerCase(),source?.owner,()=>readAutomationEvents(api,repository,template,()=>this.storage(()=>this.waitingFor(repository.toLowerCase(),source?.owner))))
-      :await readAutomationEvents(api,repository,template,undefined,{memory:this.assignments})
+      :await readAutomationEvents(api,repository,template,undefined,{memory:this.assignments,unread})
     this.ensureActive()
     if(this.host.scopeKey(projectId,delivery,pullReview)!==scopeKey)throw new Error('Project settings changed; try again')
     const current=previous?this.rules().find(r=>r.id===id):undefined
@@ -581,7 +587,7 @@ export class WorkflowAutomations {
     if(!previous)this.checkRuleLimit()
     if(previous)this.host.interrupt(previous.projectId,previous.id)
     this.saveRule({...(source?.owner?{owner:source.owner}:{}),dailyLimit:current ? current.dailyLimit : DEFAULT_DAILY_LIMIT,...(delivery?{delivery}:{}),...(pullReview?{pullReview}:{}),id:previous?.id??randomUUID(),revision:randomUUID(),projectId,scopeKey,repository:repository.toLowerCase(),template,actors,mode:'preview',
-      seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.activation(asked,pullReview),health:'preview',launches:current?.launches??0,day:current?.day??Math.floor(this.now()/86400000),dayLaunches:current?.dayLaunches??0})
+      seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.activation(asked,pullReview,unread),health:'preview',launches:current?.launches??0,day:current?.day??Math.floor(this.now()/86400000),dayLaunches:current?.dayLaunches??0})
   }
   async setMode(id:string,mode:AutomationRule['mode'],expectedRevision?:string,version='',confirmed=false):Promise<void>{
     this.ensureActive()
@@ -594,7 +600,8 @@ export class WorkflowAutomations {
         ((increasedLimit(DEFAULT_DAILY_LIMIT,rule.dailyLimit) || limits.limit>DEFAULT_CONCURRENCY) && confirmed!==true)))
       throw new Error('Review and confirm the current limits before enabling Automatic.')
     if(mode==='automatic'&&rule.pullReview)await this.host.loadReviewQueue?.()
-    const asked=this.now(),events=mode==='off'?[]:await this.read(rule,{baseline:true})
+    const asked=this.now(),unread:UnreadBaseline={}
+    const events=mode==='off'?[]:await this.read(rule,{baseline:true,unread})
     this.ensureActive()
     const current=this.rules().find(r=>r.id===id)
     if(current?.revision!==rule.revision)throw new Error('Rule changed; try again')
@@ -605,7 +612,7 @@ export class WorkflowAutomations {
     if(mode==='automatic'&&sessionAction(rule)&&this.scope(rule)!==rule.scopeKey)
       throw new Error('Project settings changed. Edit and save this rule before enabling it.')
     const {exhaustedOnUpgrade:_notice,...updated}=current
-    this.saveRule({...updated,held:false,mode,revision:randomUUID(),seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.activation(asked,rule.pullReview),health:mode})
+    this.saveRule({...updated,held:false,mode,revision:randomUUID(),seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.activation(asked,rule.pullReview,unread),health:mode})
     if(mode!=='automatic')this.host.interrupt(rule.projectId,rule.id)
   }
   /**
@@ -626,7 +633,7 @@ export class WorkflowAutomations {
       this.db.prepare('DELETE FROM rules WHERE id=?').run(id)
       this.db.exec('COMMIT')
     }catch(error){this.rollback(error)}
-    this.pollStarted.delete(id);this.sourceFailures.delete(id);this.lastPoll.delete(id);this.assignmentPauses.delete(id);this.observedScopes.delete(id)
+    this.pollStarted.delete(id);this.sourceFailures.delete(id);this.lastPoll.delete(id);this.assignmentPauses.delete(id);this.observedScopes.delete(id);this.scans.delete(id)
     this.changed()
   }
   async startPreview(id:string):Promise<void>{
@@ -857,7 +864,13 @@ export class WorkflowAutomations {
           const reuse=!rule.held&&this.pollStarted.has(rule.id)&&!this.sourceFailures.has(rule.id)
           const asked=this.now()
           this.pollStarted.set(rule.id,asked)
-          const events=await this.read(rule,{reuse}).catch(()=>null)
+          const unread:UnreadBaseline={},scan=rule.template==='assigned-issue'&&!rule.held?this.scan(rule):undefined
+          if(!reuse)scan?.distrust()
+          const events=await this.read(rule,scan?{scan}:{unread}).catch(error=>{
+            // Not when the reading was cut short, or failed for a reason that has nothing to do with the issue.
+            if(uninterrupted()&&!this.stopped&&!this.failed&&aboutIssue(error))scan?.fail()
+            return null
+          })
           if(this.stopped||this.failed||!events||!uninterrupted())return
           const current=this.rules().find(r=>r.id===rule.id)
           if(current?.revision!==rule.revision||current.mode==='off'||this.paused(rule.projectId))return
@@ -865,12 +878,12 @@ export class WorkflowAutomations {
           if(current.held){
             // Older versions already erased the observations of held assignment rules. Rebuild them once without replay.
             this.saveRule({...current,held:false,health:current.template==='assigned-issue'?health:current.mode,
-              revision:randomUUID(),seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.activation(asked,rule.pullReview)},true)
+              revision:randomUUID(),seen:Object.fromEntries(events.map(e=>[e.key,e.version])),activatedAt:this.activation(asked,rule.pullReview,unread)},true)
             return
           }
           const scope=this.scope(current)
           const changed=sessionAction(current)&&scope!==current.scopeKey
-          this.storage(()=>this.collect(current,events,changed?'Project settings changed. Edit and save the rule.':health))
+          this.storage(()=>this.collect(current,events,changed?'Project settings changed. Edit and save the rule.':health,scan))
         }
       }finally{this.pollingRules.delete(rule.id)}
       if(this.stopped||this.failed||rule.mode!=='automatic'||rule.held||this.dispatchingRules.has(rule.id)||this.backingOff(rule.id))return
@@ -896,6 +909,15 @@ export class WorkflowAutomations {
       while(linux.length&&!this.stopped&&!this.failed)await check(linux.shift()!)
     }
     await Promise.all([native(),...Array.from({length:Math.min(5,linux.length)},worker)])
+  }
+  private scan(rule:AutomationRule):AssignmentScan {
+    let scan=this.scans.get(rule.id)
+    if(!scan){
+      const seen=this.db.prepare('SELECT 1 FROM observations WHERE rule=? AND source=?')
+      scan=new AssignmentScan(key=>this.storage(()=>seen.get(rule.id,key))!==undefined)
+      this.scans.set(rule.id,scan)
+    }
+    return scan
   }
   private async dispatchPending(rule:AutomationRule,uninterrupted:()=>boolean,pass:DeliveryPass):Promise<void>{
     this.dispatchingRules.set(rule.id,'starting')
@@ -1453,7 +1475,7 @@ export class WorkflowAutomations {
     const current=this.rules().find(r=>r.id===rule.id)
     // An unsuccessful attempt to enable an Off rule leaves nothing for the scheduler to retry.
     if(current?.revision!==rule.revision||current.mode==='off')return
-    const health=error instanceof WorkflowSourceError||error instanceof AssignedIssueLimitError?error.message:'source unavailable'
+    const health=error instanceof WorkflowSourceError?error.message:'source unavailable'
     const failure=this.sourceFailures.get(rule.id)
     if(failure===prior){
       const retry=retryAfter(this.now(),prior)
@@ -1525,7 +1547,10 @@ export class WorkflowAutomations {
    * GitHub gives the second a pull request opened, and one can open while the baseline is being read. So these rules count from
    * the second the baseline was asked for: what it lists is already known, and is not new work.
    */
-  private activation(asked:number,pullReview?:PullReview):number {return pullReview?Math.floor(asked/1000)*1000:this.now()}
+  private activation(asked:number,pullReview?:PullReview,{before=0}:UnreadBaseline={}):number {
+    // Later polls read the issues that a baseline left out. Their assignments are old, also when GitHub's clock is ahead.
+    return pullReview?Math.floor(asked/1000)*1000:Math.max(this.now(),before)
+  }
   /** The pull request rules at work. An Off or paused rule collects nothing, and starts from a new baseline when it is back. */
   private pullRules(repository:string,owner:string|undefined):Map<string,AutomationRule>{
     return new Map(this.rules().filter(r=>r.owner===owner&&r.pullReview&&r.repository===repository&&r.mode!=='off'&&!this.paused(r.projectId)).map(r=>[r.id,r]))
@@ -1574,7 +1599,7 @@ export class WorkflowAutomations {
     for(const p of closed)this.nextLaunch.delete(p.id)
     if(closed.length)this.refreshStatus()
   }
-  private collect(rule:AutomationRule,events:AutomationEvent[],health:string):void {
+  private collect(rule:AutomationRule,events:AutomationEvent[],health:string,scan?:AssignmentScan):void {
     const previous=this.db.prepare('SELECT version FROM observations WHERE rule=? AND source=?')
     const seen=(key:string)=>{
       const row=previous.get(rule.id,key) as {version:string}|undefined
@@ -1582,7 +1607,7 @@ export class WorkflowAutomations {
     }
     const observed:Record<string,string>={}
     const hasPreview=this.db.prepare('SELECT id FROM previews WHERE rule=? AND revision=? AND source=? AND version=?')
-    let reserveSpace:(()=>boolean)|undefined
+    let reserveSpace:(()=>boolean)|undefined,full=false
     this.storage(()=>this.db.exec('BEGIN IMMEDIATE'))
     try {
       for (const event of events) {
@@ -1594,17 +1619,19 @@ export class WorkflowAutomations {
         if (eligible && rule.actors.some(a=>a.id===event.actorId)
             && !hasPreview.get(rule.id,rule.revision,event.key,event.version)) {
           reserveSpace??=this.historyCapacity(rule.projectId)
-          if (!reserveSpace()) {health='history limit';break}
+          if (!reserveSpace()) {health='history limit';full=true;break}
           this.writePreview(this.makePreview(rule,event))
         }
         observed[event.key]=event.version
       }
       this.observe(rule.id,observed)
-      // A baseline, one-item recheck, interrupted intake or superseded read is not a complete poll.
-      const complete=health!=='history limit'&&!this.sourceFailures.has(rule.id)
+      // A baseline, one-item recheck, interrupted intake, superseded read or part of a long list is not a complete poll.
+      const complete=health!=='history limit'&&!this.sourceFailures.has(rule.id)&&(!scan||scan.completes)
       this.writeRule({...rule,health,...(complete&&{lastPollAt:this.now()})})
       this.db.exec('COMMIT')
     } catch(error) {this.rollback(error)}
+    // Events after a full history were not saved, so the same batch comes again.
+    if(!full)scan?.commit()
     this.polled(rule.id)
     this.changed()
   }
@@ -1657,7 +1684,7 @@ export class WorkflowAutomations {
         this.db.exec('COMMIT')
       } catch(error) {this.rollback(error)}
       for(const start of this.starting)if(start.rule.id===rule.id)start.controller?.abort()
-      this.pollStarted.delete(rule.id);this.sourceFailures.delete(rule.id);this.lastPoll.delete(rule.id)
+      this.pollStarted.delete(rule.id);this.sourceFailures.delete(rule.id);this.lastPoll.delete(rule.id);this.scans.delete(rule.id)
     } else this.writeRule(rule)
   }
   private writeRule(rule:AutomationRule):void {

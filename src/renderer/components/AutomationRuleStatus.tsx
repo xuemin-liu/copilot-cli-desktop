@@ -68,6 +68,13 @@ export function refusalFilter(rules: AutomationRuleView[]) {
     && (!live.has(preview.ruleId) || visible.has(preview.id))
 }
 
+export function scanSummary({ checked, listed, more, failed }: NonNullable<AutomationRuleView['scan']>): string {
+  const progress = more
+    ? `Checked ${checked} assigned issue${checked === 1 ? '' : 's'} in this pass. More remain.`
+    : `Checked ${checked} of ${listed} assigned issues in this pass.`
+  return failed ? `${progress} ${failed} could not be read and will be tried again.` : progress
+}
+
 function Timestamp({ at }: { at: number }) {
   const date = new Date(at)
   return <time dateTime={date.toISOString()}>{date.toLocaleString()}</time>
@@ -109,6 +116,7 @@ export function AutomationRuleStatus({ rule, ...nav }: Navigation & { rule: Auto
     {source && <p>{source.message}{source.retryAt !== undefined && <> · Next poll eligible <Timestamp at={source.retryAt}/></>}</p>}
     {rule.exhaustedOnUpgrade && <p>Review this previously exhausted rule before enabling Automatic again.</p>}
     <p>Last successful poll for this revision · {rule.lastPollAt === undefined ? 'None recorded' : <Timestamp at={rule.lastPollAt}/>}</p>
+    {rule.scan && <p>{scanSummary(rule.scan)}</p>}
     {workers}
     {reviewers && <p>Shared reviewers · {reviewers.used} of {reviewers.limit} seats in use · {reviewers.needed === null
       ? 'Group size unavailable' : <>{reviewers.needed} needed to start</>}
