@@ -13,7 +13,7 @@ import { isWorkflowCliVersion } from './workflow-capabilities.js'
 import {
   parseScheduleScope,
   recoverOccurrence,
-  SCHEDULE_LATE_MS,
+  scheduleIsLate,
   scheduleScope,
   scheduleTick,
   type ScheduleView,
@@ -75,6 +75,7 @@ import {
   tabsState,
 } from './main.js'
 import { deliveryViews } from './main-workflow-stores.js'
+import { currentScheduleLimits } from './main-settings-windows.js'
 
 export function stopProjectSchedules(): void {
   clearInterval(projectScheduleTimer)
@@ -90,7 +91,7 @@ export function failProjectSchedules(): void {
 
 export function workflowSchedules(): WorkflowSchedules | null {
   if (typeof app.isReady !== 'function' || !app.isReady() || scheduleError) return null
-  try { return (scheduleStore ?? setScheduleStore(new WorkflowSchedules(join(app.getPath('userData'), 'workflow-schedules.sqlite')))) }
+  try { return (scheduleStore ?? setScheduleStore(new WorkflowSchedules(join(app.getPath('userData'), 'workflow-schedules.sqlite'), Date.now, currentScheduleLimits))) }
   catch { setScheduleError('Scheduled prompts are unavailable: their history could not be opened.'); return null }
 }
 
@@ -245,7 +246,7 @@ export function reconcileDesktopSends(): void {
       if (!schedule) continue
       const scope = scheduleScope(schedule.id, occurrence.id)
       const row = rows.filter(r => r.scope === scope).sort((a, b) => rank(a.state) - rank(b.state))[0] ?? null
-      const recovery = recoverOccurrence(occurrence, schedule.kind, row?.state ?? null, now - occurrence.dueAt > SCHEDULE_LATE_MS)
+      const recovery = recoverOccurrence(occurrence, schedule.kind, row?.state ?? null, scheduleIsLate(schedule, occurrence.dueAt, now))
       const cancelQueued = (): void => { journal.cancelScope(scope) }
       switch (recovery.kind) {
         case 'send': cancelQueued(); break

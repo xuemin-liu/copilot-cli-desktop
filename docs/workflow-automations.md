@@ -348,7 +348,34 @@ observations. Desktop accepts 20 rules by default and keeps up to 1,000 previews
 history after 30 days or sooner when space is needed. Stale previews are pruned first at capacity.
 Pending and uncertain work is protected. If no record
 can be pruned safely, intake waits for space. GitHub reads are paginated and bounded. Discovery defaults to every
-two minutes with backoff up to thirty minutes after failures. Store/source errors appear in the panel and disable affected automatic work.
+two minutes with backoff up to thirty minutes after failures.
+
+### When polling fails
+
+Open **Automation** to see what failed. The last successful poll is the time Desktop saved a scheduled
+source read in this session. The panel shows the affected rule's time for a source failure and the most
+recent success across all rules for a scheduler failure. Checking for free slots does not count as a poll.
+
+**Retry pending** means Desktop can keep checking other rules. A failed GitHub read delays that rule.
+The [discovery interval and shared GitHub rate limit](#rule-limits-and-scheduling) can delay the next
+poll further. The transient launch retry setting applies to launch refusals only.
+Checking delivery sessions and cleaning up completed sessions each have their own retry time. Their delays
+start at two minutes and double up to thirty minutes. A failed worker release keeps its slot occupied
+until a later check can verify and save the release. Pause still applies when a retry is due.
+
+**Polling stopped** means Desktop could not verify storage or ownership, or encountered an unexpected
+scheduler error. Automatic work, including schedules and follow-ups, is held. Existing sessions can
+still be running.
+
+1. If available, use **Keep paused after restart** to save a global pause before recovery. Check for
+   confirmation. If the pause cannot be saved, the previous settings still apply on restart.
+2. Quit Desktop completely, including the tray. Check free disk space, file permissions and locks.
+   Do not delete `workflow-automations.sqlite` or its companion files. Losing ownership history can
+   start the same work twice. For a damaged database, seek help restoring a verified backup and
+   reconcile any work started since that backup before allowing automatic launches.
+3. Restart Desktop. It checks SQLite integrity, ownership, rules, limits and pauses before polling.
+   If verification fails, polling stays stopped. Pending assignments keep their original history.
+   Interrupted starts become **Uncertain**. Inspect them before considering a manual retry.
 
 ### Recovering an uncertain issue launch
 

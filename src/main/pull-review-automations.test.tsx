@@ -71,6 +71,22 @@ async function setup() {
       return store.rules()[0]!
     } }
 }
+test('an opened PR observation write failure cannot be mistaken for an offline source',async()=>fixture(async h=>{
+  const {DatabaseSync}=await import('node:sqlite')
+  await h.rule()
+  const db=new DatabaseSync(join(h.dir,'rules.sqlite'))
+  try{
+    db.exec("CREATE TRIGGER broken BEFORE INSERT ON observations BEGIN SELECT RAISE(ABORT,'private details'); END")
+    h.open(1)
+    await h.tick()
+    assert.deepEqual(h.store.polling(),{stopped:'Automation storage',reason:'Desktop could not read, verify or save automation records.',lastPoll:null,retries:[],pauseSaved:false})
+    assert.deepEqual(h.started,[])
+    db.exec('DROP TRIGGER broken')
+    h.reopen();await h.tick();await h.tick()
+    assert.deepEqual(h.started,[key(1)])
+  }finally{db.close()}
+}))
+
 const key = (number: number) => `github/owner/repo/pull/${number}`
 
 test('only pull requests opened after activation by an allowed author start, once each', async () => fixture(async h => {

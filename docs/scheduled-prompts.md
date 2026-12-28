@@ -54,21 +54,54 @@ A scheduled prompt types a message of yours into a Copilot session at a set time
 in 30 minutes", "every hour, pull and rerun the failing tests until they pass". It is sent only while Desktop is running
 and the session is idle.
 
-## Scheduling
+### Advanced schedule limits
+
+Open **Settings → Advanced schedule limits** to change the limits for scheduled prompts in existing Copilot
+conversations. Local and WSL sessions share the Desktop total. Project schedules, issue polling, reviewer slots
+and CLI-native timers have separate rules.
+
+| Setting | Default | Supported whole numbers |
+| --- | ---: | ---: |
+| Active schedules across Desktop | 50 | 1–200 |
+| Active schedules per session | 10 | 1–50 |
+| Minimum interval (minutes) | 5 | 2–43,200 |
+| Maximum interval (minutes) | 10,080 (7 days) | 2–43,200 |
+| First-run horizon (days) | 30 | 1–90 |
+| Late-run grace (minutes) | 2 | 1–60 |
+
+Set the per-session limit at or below the total. The minimum interval must exceed the grace period and
+cannot exceed the maximum interval. The maximum interval must fit within the first-run horizon. Each day
+is 24 hours. The horizon includes its endpoint and applies to the first run or a rescheduled next run.
+It does not stop a repeat. An explicit end date can be up to 360 days ahead.
+
+**Save schedule limits** applies all six values together. **Discard changes** drops unsaved edits.
+**Reset schedule limits** immediately saves all six defaults. Missing or invalid settings load as a group
+with the defaults.
+
+Lowering a quota keeps existing schedules, including prompts waiting for you or paused under Automation.
+They count until they end or you delete them. To add a schedule, both the Desktop count and the count for
+that conversation must be below their respective limits. You can still edit, send or discard existing prompts.
+
+Each schedule keeps the grace period in effect when you set its timing. Older schedules start with two minutes.
+Changing only the message or end condition preserves the next run, interval and grace, even outside the new
+limits. Changing the timing applies the current limits and grace. Saving or resetting limits never replays
+missed times or releases held prompts.
+
+### Scheduling
 
 Select the tapping hand (**Keep going and scheduled prompts**) in a Copilot session's header, then choose
 **Schedule a prompt…**. Write up to 4,000 characters. Desktop masks credentials before saving the message.
 Choose when and how often to send it.
 
 - **In** a number of minutes, or **At** a time of day (today, or tomorrow if that time has passed).
-- **Every** N minutes (5 minutes to a week), ending:
+- **Every** N minutes (5 minutes to a week by default), ending:
   - **until the agent says done**: each prompt asks the agent to end its final answer with `KEEP-GOING: DONE` when the
     work is finished, and the schedule ends when it does;
   - after **a number of times**;
   - **until a time**; or
   - **with no end**, until you delete it.
 
-A session can have 10 active schedules, and Desktop 50 in all; each schedule keeps the record of its latest 20
+Each schedule keeps the record of its latest 20
 prompts. A prompt the session recorded counts towards **a number of times** even if its answer failed. Schedules
 belong to the conversation: they follow it if its tab is reopened, and are listed in the session's bar with **Delete**.
 
@@ -97,8 +130,10 @@ being answered is skipped, never queued up.
 
 A prompt is held for you, in **Needs you** and the session's bar with **Send now** and **Discard**, when:
 
-- **Scheduled prompt missed**: a one-shot's time passed more than two minutes ago, because Desktop was closed or the
-  computer slept. A repeat skips missed times instead and continues at the next one.
+- **Scheduled prompt missed** means Desktop first checked the time after the schedule's grace period, for example
+  after sleep. A one-time prompt exactly at the grace boundary is still on time. A repeat skips missed times
+  and continues at the next future slot. A prompt already waiting for an idle session or for Automation to
+  resume keeps waiting while Desktop is running. Restarting rechecks its original due time against its saved grace.
 - **Scheduled prompt not sent**: its conversation is not open in exactly one tab, or the session changed folder, CLI
   version or permissions, or can no longer take scheduled prompts.
 
@@ -107,11 +142,12 @@ session changed since the prompt was scheduled, Send now first shows its folder,
 are now and asks whether to send this prompt, and the later repeats, there; if the conversation is not open in exactly
 one tab, or still cannot take prompts, it says why and the prompt stays held. **Discard** settles that occurrence and
 ends the schedule if no slots are left. For two minutes after Desktop starts, a prompt whose session is not open yet waits for the saved
-sessions to be restored instead of being held.
+sessions to be restored instead of being held. This startup delay is fixed independently of late-run grace.
 
 ## Restarts and uncertain prompts
 
-Schedules and their pending prompts are saved in `workflow-schedules.sqlite` in the app's data folder, and every
+Desktop upgrades `workflow-schedules.sqlite` in its data folder to version 3 to store grace periods.
+Older builds cannot open the upgraded schedule database. Schedules and their pending prompts persist, and every
 prompt goes through the [handoff journal](workflow-deliveries.md) before it is typed. After a restart, a prompt that
 was not yet typed is sent (or held, if it is now late). A prompt that may have been typed is never sent again by
 itself. Check the linked session in Handoffs, then use **Discard handoff** to settle that occurrence. A prompt recorded

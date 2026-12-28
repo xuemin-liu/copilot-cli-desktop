@@ -2364,8 +2364,8 @@ ipcMain.handle('desktop:schedule-create', (event, tabId: unknown, input: unknown
     const sessionId = desktopRecipient(tab)!
     if (tab.wslDistro && value.recipient !== sessionId) throw new ScheduleRejected('The Linux conversation changed. Reopen the schedule.')
     const details = { sessionId, projectId: tab.workspaceProfileId, title: tab.title, snapshot,
-      text: typeof value.text === 'string' ? value.text.slice(0, 20_000) : '', kind: value.kind as 'once' | 'every', at: Number(value.at),
-      ...(value.everyMinutes !== undefined ? { everyMinutes: Number(value.everyMinutes) } : {}),
+      text: typeof value.text === 'string' ? value.text.slice(0, 20_000) : '', kind: value.kind as 'once' | 'every', at: typeof value.at === 'number' ? value.at : NaN,
+      ...(typeof value.everyMinutes === 'number' ? { everyMinutes: value.everyMinutes } : {}),
       ...(value.end && typeof value.end === 'object' ? { end: value.end as import('./workflow-schedules.js').ScheduleEnd } : {}) }
     if (value.editId === undefined) store.create(details)
     else {
@@ -2431,7 +2431,7 @@ if (!app.requestSingleInstanceLock()) {
     catch { deliveryError = 'Handoff history is unavailable; automatic delivery is disabled.' }
     // Opened from Finder or a launcher, the app lacks the PATH the person's shell sets up, where the Copilot CLI and Git live.
     if (process.platform !== 'win32') process.env.PATH = await desktopPosixPath()
-    if(existsSync(join(app.getPath('userData'),'workflow-automations.sqlite')))try{openAutomations()}catch{automationError='Automation history is unavailable; automatic work is disabled.'}
+    if(existsSync(join(app.getPath('userData'),'workflow-automations.sqlite')))try{openAutomations()}catch{automationError??='Workflow storage is unavailable. Automatic work is disabled.'}
     setInterval(()=>{for(const run of automaticTurns.values())if(!run.authorized())interruptAutomatic(run.grant)},1000).unref()
     try {
       projectSchedules = new ProjectSchedules(join(app.getPath('userData'), 'project-schedules.sqlite'), {

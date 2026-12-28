@@ -382,7 +382,7 @@ export function registerAutomationIpc(): void {
   ipcMain.handle('desktop:automation-pause',async(event,paused:unknown,projectId:unknown):Promise<void>=>{
     assertTrustedIpcSender(event)
     if(typeof paused!=='boolean'||(projectId!==undefined&&(typeof projectId!=='string'||!desktopConfig.profiles.some(p=>p.id===projectId))))throw new Error('Invalid pause control')
-    const request=++automaticPauseRequest,controller=openAutomations(),project=projectId as string|undefined
+    const request=++automaticPauseRequest,controller=openAutomations(paused),project=projectId as string|undefined
     if(paused)followups?.hold(project)
     else await followups?.rebaseline(project)
     if(request!==automaticPauseRequest)throw new Error('Pause changed while resuming; try again')

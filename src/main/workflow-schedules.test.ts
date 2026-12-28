@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { randomUUID } from 'node:crypto'
+import { DatabaseSync } from 'node:sqlite'
+import { DEFAULT_SCHEDULE_LIMITS } from './schedule-limits.js'
 import {
   SCHEDULE_LATE_MS, ScheduleRejected, WorkflowSchedules, nextSlot, parseScheduleScope, recoverOccurrence, scheduleScope, scheduleTick, scheduleViews, scheduledText,
   type Schedule,
@@ -28,7 +30,7 @@ const tick = (store: WorkflowSchedules, now: number): void => {
 
 test('creation validates and stores the redacted, bounded text', () => fixture((store, clock) => {
   assert.throws(() => store.create(base(clock, { text: ' \u0007 ' })), ScheduleRejected)
-  assert.throws(() => store.create(base(clock, { kind: 'every', everyMinutes: 4 })), /every 5 minutes/)
+  assert.throws(() => store.create(base(clock, { kind: 'every', everyMinutes: 4 })), /from 5 to 10080 minutes/)
   assert.throws(() => store.create(base(clock, { at: clock.now - 10 * MIN })), /from now to 30 days/)
   assert.throws(() => store.create(base(clock, { at: clock.now + 31 * 24 * 60 * MIN })), /from now to 30 days/)
   assert.throws(() => store.create(base(clock, { kind: 'every', everyMinutes: 10, end: { kind: 'count', count: 0 } })), /valid end/)
@@ -258,8 +260,7 @@ test('a prompt counts once, from the moment the session recorded it', () => fixt
   assert.equal(store.get(schedule.id)!.endReason, 'count', 'the recorded prompt used its slot')
 }))
 
-test('a version 1 schedule file gains the recorded column', async () => {
-  const { DatabaseSync } = await import('node:sqlite')
+test('a version 1 schedule file gains recording and grace together', () => {
   const dir = mkdtempSync(join(tmpdir(), 'schedules-v1-'))
   const path = join(dir, 'workflow-schedules.sqlite')
   const db = new DatabaseSync(path)
@@ -274,9 +275,102 @@ test('a version 1 schedule file gains the recorded column', async () => {
   const store = new WorkflowSchedules(path, () => clock.now)
   try {
     const schedule = store.create(base(clock, { at: clock.now }))
+    assert.equal(store.get(schedule.id)?.lateGraceMinutes, 2)
     tick(store, clock.now)
     assert.equal(store.pending(schedule.id)?.recorded, false)
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('v2 upgrade preserves pending work and gives old rows the original grace across restarts', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'schedules-v2-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const path = join(dir, 'schedules.sqlite')
+  const clock = { now: 1_700_000_000_000 }
+  const original = new WorkflowSchedules(path, () => clock.now)
+  const pending = original.create(base(clock, { at: clock.now }))
+  const repeat = original.create(base(clock, { kind: 'every', everyMinutes: 5 }))
+  tick(original, clock.now)
+  const occurrence = original.pending(pending.id)
+  original.close()
+  const db = new DatabaseSync(path)
+  db.exec('ALTER TABLE schedules DROP COLUMN late_grace_minutes; PRAGMA user_version=2')
+  db.close()
+  const longer = { ...DEFAULT_SCHEDULE_LIMITS, minEveryMinutes: 20, lateGraceMinutes: 15 }
+  const upgraded = new WorkflowSchedules(path, () => clock.now, () => longer)
+  assert.deepEqual(upgraded.pending(pending.id), occurrence)
+  assert.deepEqual(upgraded.get(repeat.id), repeat)
+  const fresh = upgraded.create(base(clock))
+  upgraded.close()
+  const reopened = new WorkflowSchedules(path, () => clock.now)
+  try {
+    assert.equal(reopened.get(fresh.id)?.lateGraceMinutes, 15)
+    clock.now += 13 * MIN
+    tick(reopened, clock.now)
+    assert.equal(reopened.pending(repeat.id), null)
+    assert.equal(reopened.get(repeat.id)?.nextAt, clock.now + 2 * MIN)
+    assert.equal(reopened.pending(fresh.id)?.hold, null)
+    assert.deepEqual(reopened.pending(pending.id), occurrence)
+  } finally { reopened.close() }
+})
+
+test('live quota decreases block only creation and preserve old timing until it changes', t => {
+  const clock = { now: 1_700_000_000_000 }
+  let limits = { ...DEFAULT_SCHEDULE_LIMITS, minEveryMinutes: 61, lateGraceMinutes: 60 }
+  const store = new WorkflowSchedules(':memory:', () => clock.now, () => limits)
+  t.after(() => store.close())
+  const input = base(clock, { kind: 'every', everyMinutes: 120, at: clock.now + 2 * 1_440 * MIN })
+  const { id } = store.create(input)
+  const old = store.create(base(clock))
+  limits = { ...DEFAULT_SCHEDULE_LIMITS, maxActive: 1, maxPerSession: 1, maxEveryMinutes: 30, horizonDays: 1 }
+  assert.throws(() => store.create(base(clock, { sessionId: randomUUID() })), /across Desktop/)
+  assert.equal(store.list().length, 2)
+  const edit = () => store.editDetails(id, session, 'snap')
+  store.edit(id, edit().revision, { ...input, text: 'Updated', end: { kind: 'count', count: 2 } })
+  assert.equal(edit().nextAt, input.at)
+  assert.equal(edit().lateGraceMinutes, 60)
+  assert.throws(() => store.edit(id, edit().revision, { ...input, everyMinutes: 30 }), /1 day ahead/)
+  assert.throws(() => store.edit(id, edit().revision, { ...input, at: clock.now + MIN }), /30 minutes/)
+  store.edit(id, edit().revision, { ...input, everyMinutes: 30, at: clock.now + 30 * MIN })
+  assert.equal(edit().lateGraceMinutes, 2)
+  store.edit(old.id, store.editDetails(old.id, session, 'snap').revision, base(clock, { kind: 'every', everyMinutes: 5 }))
+  assert.equal(store.get(old.id)?.lateGraceMinutes, 2)
+  limits = { ...limits, maxActive: 3 }
+  assert.throws(() => store.create(base(clock)), /per session/)
+  const other = store.create(base(clock, { sessionId: randomUUID() }))
+  store.end(id, 'deleted')
+  store.end(old.id, 'deleted')
+  assert.equal(store.get(other.id)?.state, 'active')
+  assert.ok(store.create(base(clock)))
+})
+
+test('custom timing boundaries are inclusive and clock changes never replay a settled slot', t => {
+  const clock = { now: 1_700_000_000_000 }
+  let limits = { ...DEFAULT_SCHEDULE_LIMITS, minEveryMinutes: 2, maxEveryMinutes: 15, horizonDays: 1, lateGraceMinutes: 1 }
+  const store = new WorkflowSchedules(':memory:', () => clock.now, () => limits)
+  t.after(() => store.close())
+  const last = clock.now + 1_440 * MIN
+  assert.equal(store.create(base(clock, { at: last })).nextAt, last)
+  assert.throws(() => store.create(base(clock, { at: last + 1 })), ScheduleRejected)
+  for (const everyMinutes of [1, 2.1, 16]) assert.throws(() => store.create(base(clock, { kind: 'every', everyMinutes })), ScheduleRejected)
+  const repeat = store.create(base(clock, { kind: 'every', everyMinutes: 2, at: clock.now }))
+  const missed = store.create(base(clock, { kind: 'every', everyMinutes: 15, at: clock.now - 1_000 }))
+  const once = store.create(base(clock, { at: clock.now }))
+  limits = { ...DEFAULT_SCHEDULE_LIMITS }
+  const action = scheduleTick(repeat, false, clock.now + MIN)
+  const first = store.apply(repeat.id, action)!
+  assert.equal(first.hold, null)
+  store.settle(first.id, 'answered')
+  assert.equal(store.apply(repeat.id, action), null)
+  tick(store, clock.now + MIN + 1)
+  assert.equal(store.pending(once.id)?.hold, 'missed')
+  assert.equal(store.pending(missed.id), null)
+  assert.equal(store.get(missed.id)?.nextAt, clock.now + 15 * MIN)
+  tick(store, clock.now - MIN)
+  tick(store, clock.now + 300 * MIN)
+  assert.equal(store.get(repeat.id)?.nextAt, clock.now + 302 * MIN)
+  assert.equal(store.pending(repeat.id), null)
+  assert.equal(store.occurrences().filter(row => row.scheduleId === repeat.id).length, 1)
+  assert.equal(store.pending(once.id)?.hold, 'missed')
 })
 
 test('Linux schedules retain their target, history and next slot across edits and missed repeats', () => fixture((store, clock) => {

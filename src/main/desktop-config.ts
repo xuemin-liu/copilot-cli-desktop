@@ -1,5 +1,6 @@
 import { automationSchedule, DEFAULT_AUTOMATION_SCHEDULE, type AutomationSchedule } from './automation-schedule.js'
 import { DEFAULT_REVIEWER_LIMITS, reviewerLimits, type ReviewerLimits } from './reviewer-capacity.js'
+import { DEFAULT_SCHEDULE_LIMITS, scheduleLimitsError, type ScheduleLimits } from './schedule-limits.js'
 import { isDeepStrictEqual } from 'node:util'
 import {
   LEGACY_WORKSPACE_DEFAULTS, assertWorkspaceChanges, changedWorkspaceFields, launchSettings, normalizeWorkspaceDefaults,
@@ -65,6 +66,7 @@ export interface DesktopConfig extends CliUpdatePreferences, ReviewerLimits, Aut
   browserProfile: BrowserProfileMode
   /** Whether a new session's browser uses the DevTools settings and Local Overrides every session shares, or its own. */
   browserOverrides: BrowserOverridesMode
+  scheduleLimits: ScheduleLimits
   gitReadTimeoutSeconds: number
   gitFetchTimeoutSeconds: number
   worktreeTimeoutMinutes: number
@@ -115,6 +117,7 @@ export type DesktopPreferences = CliUpdatePreferences & ReviewerLimits & Automat
   DesktopConfig,
   'meetingSeatJoinMinutes' | 'meetingSeatDeliveryMinutes' |
   'prVerificationMode' | 'rereviewOnTargetAdvance' |
+  'scheduleLimits' |
   'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
 >
 
@@ -142,6 +145,12 @@ export function preferenceRollback(
 ): Partial<DesktopPreferences> {
   const rollback: Partial<DesktopPreferences> = {}
   for (const key of Object.keys(before) as Array<keyof DesktopPreferences>) {
+    if (key === 'scheduleLimits') {
+      if (!isDeepStrictEqual(before[key], applied[key]) && isDeepStrictEqual(current[key], applied[key])) {
+        rollback.scheduleLimits = { ...before[key] }
+      }
+      continue
+    }
     if (key === 'reviewerEntries') {
       if (!sameReviewerEntries(before.reviewerEntries, applied.reviewerEntries) && sameReviewerEntries(current.reviewerEntries, applied.reviewerEntries)) {
         rollback.reviewerEntries = before.reviewerEntries.map((entry) => ({ ...entry }))
@@ -213,6 +222,7 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   browserOverrides: 'shared',
   ...DEFAULT_AUTOMATION_SCHEDULE,
   ...DEFAULT_CHECKOUT_TIMEOUTS,
+  scheduleLimits: { ...DEFAULT_SCHEDULE_LIMITS },
   worktreeTimeoutMinutes: DEFAULT_WORKTREE_TIMEOUT_MINUTES,
   worktreeCleanup: DEFAULT_WORKTREE_CLEANUP,
   meetingMaxRounds: DEFAULT_MEETING_MAX_ROUNDS,
@@ -640,6 +650,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     browserOverrides: isBrowserOverridesMode(value.browserOverrides) ? value.browserOverrides : 'shared',
     ...automationSchedule(value),
     ...checkoutTimeouts(value),
+    scheduleLimits: { ...(scheduleLimitsError(value.scheduleLimits) ? DEFAULT_SCHEDULE_LIMITS : value.scheduleLimits as ScheduleLimits) },
     worktreeTimeoutMinutes: normalizeWorktreeTimeoutMinutes(value.worktreeTimeoutMinutes),
     worktreeCleanup: isWorktreeCleanupMode(value.worktreeCleanup) ? value.worktreeCleanup : DEFAULT_WORKTREE_CLEANUP,
     meetingMaxRounds: normalizeMeetingMaxRounds(value.meetingMaxRounds),

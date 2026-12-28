@@ -1000,6 +1000,7 @@ export function App(): JSX.Element {
       desktopControl={state.desktopControl ?? {}}
       keepGoing={state.keepGoing ?? []}
       desktopSendAvailability={state.desktopSendAvailability ?? {}}
+      scheduleLimits={state.scheduleLimits}
       schedules={state.schedules ?? []}
       scheduleError={state.scheduleError ?? null}
       onPopOut={(tabId) => handleOperation(window.copilotDesktop.popOutTab(tabId))}
@@ -1022,6 +1023,7 @@ export function App(): JSX.Element {
       onManageSkillPacks={setPackSource} tab={tab} tabs={state.tabs} error={operationError} chatControl={chatControl}
       keepGoing={state.keepGoing?.find(view => view.tabId === tab.id)} desktopSendAvailability={state.desktopSendAvailability?.[tab.id]}
       schedules={state.schedules ?? []} scheduleError={state.scheduleError ?? null}
+      scheduleLimits={state.scheduleLimits}
       desktopControl={{ allowed: state.desktopControlAllowed === true, ready: (state.desktopControlReadyTabIds ?? []).includes(tab.id), view: state.desktopControl?.[tab.id] }}
       onDismissError={() => setOperationError(null)}
       onReturn={() => handleOperation(window.copilotDesktop.dockTab(tab.id))}
