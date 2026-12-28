@@ -1438,7 +1438,7 @@ export function SettingsApp(): JSX.Element | null {
       })
       .catch((error: unknown) => {
         if (!scrollRef.current) return
-        notifyError(error, 'Setting not saved')
+        notifyError(error, changesCheckpoints ? 'Turn checkpoints' : 'Setting not saved')
         // Independent changes can fail together. Restore only fields still
         // owned by this edit, never a later edit or an incoming broadcast.
         const restore = (saved: DesktopSettingsSnapshot, readError?: unknown): void => {
@@ -1907,7 +1907,8 @@ export function SettingsApp(): JSX.Element | null {
           snapshotted so you can compare them in Git → Turns. Desktop keeps snapshots outside your repository, in
           its app data or in your Linux home for WSL sessions. Local storage totals exclude Linux snapshots.
           Ignored untracked files, links, files over 25 MB and submodules are left out. Old snapshots expire automatically.
-          Turning this off deletes all snapshots and may start WSL distributions to remove their copies. On by default.
+          Turning this off deletes snapshots and may start WSL distributions. Cleanup can wait until the original
+          Linux user and home folder are available again. On by default.
         </p>
       </section>
 
