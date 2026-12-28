@@ -182,7 +182,7 @@ interface Harness {
   /** After `stubWsl`: sessions can start, on an inert terminal, and nothing here ever runs wsl.exe. */
   startableWsl(connected?: boolean): void
   /** The app's own rules, without their timer. */
-  reviewRules(): Promise<import('./workflow-automations.js').WorkflowAutomations>
+  reviewRules(investigation?:boolean): Promise<import('./workflow-automations.js').WorkflowAutomations>
   reviewDelivery(tabId: string, head: string): Promise<void>
   /** Track a live delivery and return the signal for closure of its issue and PR. */
   trackRuleDelivery(tabId: string): () => void
@@ -1133,7 +1133,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               throw new Error('No other Linux helpers');
             };
           },
-          async reviewRules() {
+          async reviewRules(investigation=false) {
+            if (investigation) state.resolution.version='1.0.105'
             app.isReady = () => true; refreshCopilotResolutionIfChanged = async () => {};
             workflows(); deliveryJournal ??= new WorkflowDeliveries(join(app.getPath('userData'), 'workflow-deliveries.sqlite'));
             getModelCatalog = async () => [{ id: 'model', label: 'Model', efforts: ['high'] }];
@@ -15609,6 +15610,11 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
     const {DatabaseSync}=await import('node:sqlite')
     const db=new DatabaseSync(join(directory,'fixture-issue.sqlite'))
     try{
+      const attempt=db.prepare('SELECT value FROM issue_attempts').get()
+      const evidence=JSON.parse(String(attempt?.value))
+      assert.equal(evidence.stage,'handoff')
+      assert.equal(evidence.name,result.deliveryBranch)
+      assert.ok(evidence.tabId)
       db.exec(`UPDATE rules SET value=json_remove(json_set(value,'$.projectId','moved','$.revision','aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'),'$.dailyLimit');
         PRAGMA user_version=1; DROP TABLE observations; DROP TABLE project_limits;`)
     }finally{db.close()}
@@ -16693,6 +16699,60 @@ for (const [what, change] of Object.entries({
   assert.equal(state.activeProfileId, active.id)
   await rules.tick()
   assert.equal(rules.previews().length, 1)
+}))
+
+for(const change of ['new default tip','failed read','edited text'] as const)
+test('a native issue investigation rechecks assignment before handoff with '+change,async t=>fixture(async(h,directory)=>{
+  const git=await findGitForTests()
+  if(!git)return t.skip('Git unavailable')
+  const {repo,plain}=await worktreeRepository(directory,git.path)
+  plain(repo,'remote','add','origin','https://github.com/owner/repo.git')
+  const head=plain(repo,'rev-parse','HEAD').trim()
+  const {capabilities}=configure(h,directory),profile=createWorkspaceProfile(repo,'default')
+  h.configure({...DEFAULT_DESKTOP_CONFIG,profiles:[profile],activeProfileId:profile.id},capabilities)
+  let assigned=false,reads=0
+  h.setGithubApi(async path=>{
+    const spawned=h.spawns.length>0
+    if(path==='user'){
+      if(spawned&&++reads===1&&change==='failed read')throw new Error('temporary read failure')
+      return {id:8,login:'viewer'}
+    }
+    if(path==='users/assigner')return {id:7,login:'assigner'}
+    if(path==='repos/owner/repo')return {default_branch:'main'}
+    if(path.endsWith('/commits/main'))return {sha:spawned&&change==='new default tip'?'e'.repeat(40):head}
+    const issue={number:1,repository_url:'https://api.github.com/repos/owner/repo',state:'open',title:'Bug',
+      updated_at:new Date().toISOString(),body:spawned&&change==='edited text'?'changed':'initial',assignees:[{id:8}]}
+    if(path.includes('/issues?'))return [assigned?[issue]:[]]
+    if(path.endsWith('/issues/1'))return issue
+    if(path.includes('/events?'))return [[{id:1,event:'assigned',actor:{id:7},assignee:{id:8},created_at:new Date(Date.now()+1000).toISOString()}]]
+    throw new Error('Unexpected source read')
+  })
+  const rules=await h.reviewRules(true)
+  await rules.configure(profile.id,'owner/repo','assigned-issue',['assigner'])
+  assigned=true
+  await rules.tick()
+  const id=rules.previews()[0]!.id
+  const launch=rules.startPreview(id)
+  void launch.catch(()=>{})
+  try {
+    await waitFor(async()=>h.spawns.length,n=>n===1,'the investigation starts one CLI',20000)
+    const spawn=h.spawns[0]!,tabId=(await h.request('desktop:get-state')).activeTabId!
+    const name=spawn.args.find(a=>a.startsWith('--worktree='))!.slice('--worktree='.length)
+    const cwd=join(repo+'.worktrees',name)
+    plain(repo,'worktree','add','-q','-b',name,cwd,'HEAD')
+    const log=join(directory,'session-state',SOURCE,'events.jsonl')
+    await mkdir(dirname(log),{recursive:true})
+    await writeFile(log,JSON.stringify({type:'session.start',data:{sessionId:SOURCE,startTime:new Date().toISOString(),context:{cwd}}})+'\n')
+    await writeFile(join(dirname(log),'inuse.7700.lock'),'')
+    h.configureBinding(tabId,7700,[7700])
+    spawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+    await waitFor(async()=>rules.previews()[0]!.state,state=>state!=='launching','the investigation settles',20000)
+    await launch
+    assert.equal(rules.previews()[0]!.state,change==='edited text'?'uncertain':'started')
+    assert.equal((await h.request('desktop:get-state')).workflowDeliveries?.[0]?.state,change==='edited text'?undefined:'submitted')
+    assert.ok(reads>=(change==='failed read'?2:1))
+    assert.equal(h.spawns.length,1)
+  } finally { await rules.setPaused(true);await launch.catch(()=>{}) }
 }))
 
 for(const unverifiedBeforeEnter of [false,true])test(`a rule investigation through a filesystem alias ${unverifiedBeforeEnter?'refuses Enter for an unverifiable recipient':'submits its verified recipient'}`,async t=>fixture(async(h,directory)=>{

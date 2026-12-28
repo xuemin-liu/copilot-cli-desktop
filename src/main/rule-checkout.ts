@@ -79,6 +79,13 @@ async function onlyOrigin(read: ReturnType<typeof reader>): Promise<string> {
   return name
 }
 
+/** Read-only inspection must bind both origin destinations without fetching or requiring a particular HEAD. */
+export async function inspectRuleRoot(folder: string, runner: Runner, trust: Trust, repository: string) {
+  const cwd = await reviewedRoot(folder, runner, trust, false)
+  if (await onlyOrigin(reader(runner, cwd)) !== repository) throw new RuleRefusal('origin')
+  return cwd
+}
+
 /** What a finished worktree is on, read again just before a session starts in it. */
 export async function readRuleWorktree(folder: string, runner: Runner, trust: Trust, exactRoot = false): Promise<{ repository: string; head: string; branch: string }> {
   const read = reader(runner, await reviewedRoot(folder, runner, trust, exactRoot))
