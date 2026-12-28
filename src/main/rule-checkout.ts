@@ -181,6 +181,11 @@ async function ruleProject(folder: string, runner: Runner, trust: Trust, options
   // Git before 2.36 cannot list worktrees this way, and Desktop needs that to make one here. Linux finds its main checkout without it.
   if (!options.exactRoot) {
     const listed = await git.run({ cwd, args: ['worktree', 'list', '--porcelain', '-z'], kind: 'read', disableHooks: true, signal })
+      .catch(error => {
+        if (error instanceof CheckoutFailure && error.diagnostic.operation === 'list' && error.diagnostic.exitCode === 129)
+          throw new RuleRefusal('git', error.message + ' For local rules, update Git to 2.36 or later', error.diagnostic)
+        throw error
+      })
     const first = listed.stdout.toString('utf8').split('\0', 1)[0]
     if (!first?.startsWith('worktree ') || !hostPath.isAbsolute(first.slice('worktree '.length)))
       throw invalidCheckout(listed, new RuleRefusal('checkout'))

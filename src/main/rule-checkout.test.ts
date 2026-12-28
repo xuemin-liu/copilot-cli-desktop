@@ -273,10 +273,17 @@ test('a Git that cannot list worktrees the way Desktop makes them is refused bef
     // Git 2.30 to 2.35: an unknown option is a usage error.
     const older = { run: async (options: Parameters<typeof git.runner.run>[0]) => {
       const result = await git.runner.run(options)
-      return options.args[0] === 'worktree' && options.args.includes('-z') ? { ...result, exitCode: 129, stdout: Buffer.alloc(0) } : result
+      return options.args[0] === 'worktree' && options.args.includes('-z')
+        ? { ...result, exitCode: 129, stdout: Buffer.alloc(0), durationMs: 34, stderr: 'private path' } : result
     } }
-    await assert.rejects(readRuleCheckout(root, older, trusted, base), (error: unknown) =>
-      error instanceof CheckoutFailure && error.diagnostic.operation === 'list' && error.diagnostic.exitCode === 129)
+    for (const check of [readRuleCheckout, prepareRuleBase]) {
+      await assert.rejects(check(root, older, trusted, { ...base, repository: 'owner/repo' }), (error: unknown) => {
+        assert.ok(error instanceof RuleRefusal && error.problem === 'git')
+        assert.equal(error.message, 'Git worktree list failed with a nonzero exit (129) after 34 ms (limit 30 s). For local rules, update Git to 2.36 or later')
+        assert.deepEqual(error.checkoutFailure, { operation: 'list', reason: 'exit', exitCode: 129, elapsedMs: 34, timeoutMs: 30_000 })
+        return true
+      })
+    }
     const malformed = { run: async (options: Parameters<typeof git.runner.run>[0]) => {
       const result = await git.runner.run(options)
       return options.args[0] === 'worktree' ? { ...result, stdout: Buffer.from('worktree relative/secret\0'), durationMs: 427 } : result
