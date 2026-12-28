@@ -83,4 +83,7 @@ test('whom the meeting waits for, in the words of the party asking', () => {
   assert.equal(meetingWaitingOn(reviewing, REVIEWER), 'Waiting for review tab.', 'not for itself')
   assert.equal(meetingWaitingOn(meeting({ stage: 'reviewing', waitingFor: [REVIEWER] }), REVIEWER), 'Waiting for the round to finish.')
   assert.equal(meetingWaitingOn(meeting({ stage: 'paused', pauseReason: 'round-limit' }), REVIEWER), 'The meeting is paused; the person decides whether it goes on.')
+  assert.match(meetingWaitingOn(meeting({ stage: 'paused', pauseReason: 'host-silent' }), HOST), /Meeting K7QF.*"Resume meeting"/)
+  assert.match(meetingWaitingOn(meeting({ stage: 'paused', pauseReason: 'round-limit' }), HOST), /Meeting K7QF.*"Allow 3 more rounds"/)
+  assert.match(meetingWaitingOn(meeting({ stage: 'paused', coWork: true }), HOST), /Co-work K7QF.*"Resume meeting"/)
 })

@@ -1,6 +1,7 @@
 import * as esbuild from 'esbuild'
 import { resolve } from 'node:path'
 import { cp, readFile, rm, writeFile } from 'node:fs/promises'
+import { bundlePreload, PRELOADS } from './preload-bundle.mjs'
 
 // Keep local builds debuggable. Packaged windows use React's production build.
 const release = process.argv.includes('--release')
@@ -22,6 +23,8 @@ for (const name of ['wsl-worker', 'wsl-tool-helper']) {
     bundle: true, platform: 'node', format: 'esm', target: 'node24', minify: release, logLevel: 'info',
   })
 }
+
+for (const name of PRELOADS) await bundlePreload(name, `dist/src/preload/${name}.cjs`)
 
 const entries = [
   { in: 'src/renderer/renderer.tsx', out: 'dist/src/renderer/app.js' },

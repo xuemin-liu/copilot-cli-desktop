@@ -93,6 +93,14 @@ for (const name of ['wsl-worker', 'wsl-tool-helper']) {
     throw new Error('Packaged application is missing ' + name)
   }
 }
+// Every window loads one of these. Each is bundled from src/preload/ and src/bridge/, whose unbundled output stays out.
+for (const name of ['preload', 'settings-preload']) {
+  if (!archiveEntries.some(entry => entry.replaceAll('\\', '/') === `/dist/src/preload/${name}.cjs`)) {
+    throw new Error('Packaged application is missing the preload script ' + name)
+  }
+}
+const unbundled = archiveEntries.map(entry => entry.replaceAll('\\', '/')).filter(entry => /^\/dist\/src\/bridge\/./.test(entry) || (/^\/dist\/src\/preload\/./.test(entry) && !entry.endsWith('.cjs')))
+if (unbundled.length > 0) throw new Error(`Packaged archive contains unbundled preload files: ${unbundled.join(', ')}`)
 if (!archiveEntries.some(entry => entry.replaceAll('\\', '/').endsWith('/@xterm/headless/lib-headless/xterm-headless.js'))) {
   throw new Error('Packaged application is missing the main process terminal parser')
 }

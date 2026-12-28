@@ -29,6 +29,25 @@ test('main.ts, main-*.ts and the main lifecycle tests list imported names one pe
   assert.deepEqual(packed, [], 'Put each imported name on its own line, sorted, each followed by a comma, as the imports around it are.')
 })
 
+/**
+ * The parts of the bridge (src/bridge/) and the preload scripts that put them together (src/preload/) are edited by
+ * every branch that adds a call between a page and the main process, so they follow the same rule.
+ */
+test('src/bridge/ and src/preload/ list imported names one per line', async () => {
+  const packed: string[] = []
+  for (const name of ['bridge', 'preload']) {
+    const files = (await readdir(new URL(`../${name}/`, folder))).filter(file => file.endsWith('.ts'))
+    assert.ok(files.length > 0, `src/${name}/ holds TypeScript files`)
+    for (const file of files) {
+      const lines = (await readFile(new URL(`../${name}/${file}`, folder), 'utf8')).split(/\r?\n/)
+      lines.forEach((line, index) => {
+        if (PACKED_IMPORT.test(line)) packed.push(`src/${name}/${file}:${index + 1}`)
+      })
+    }
+  }
+  assert.deepEqual(packed, [], 'Put each imported name on its own line, sorted, each followed by a comma, as the imports around it are.')
+})
+
 test('the one-name-per-line check finds indented imports and passes template values', () => {
   for (const line of [
     "import { a, b } from './x.js'",

@@ -1231,6 +1231,19 @@ that `src/main/main-variables.ts` loads neither `main.ts`, another `main-*.ts` f
 from there, not from `main.ts`, and read them inside functions only. For a quick check while editing, `corepack pnpm check:imports`
 runs those same tests without a build.
 
+A call from a page to the main process is defined once, in the file of its area in
+`src/bridge/`: `src/bridge/meetings.ts` goes with `src/main/main-ipc-meetings.ts`, and so on;
+`settings-*.ts` are the calls of the Settings window. The file holds the type of the call in
+its interface and, below it, the function the page calls, which names the channel. To add a
+call, add both there and `ipcMain.handle` with the same channel name, written out in quotes,
+in the handler file; `window.copilotDesktop` gets it from there. An event goes in the file of
+the calls it belongs to. The preload scripts (`src/preload/*.ts`) put the parts together, and
+the build bundles each into one file, because a sandboxed preload script can load nothing but
+`electron`; so files in `src/bridge/` import types only. `src/main/ipc-channels.test.ts`,
+which `corepack pnpm check:imports` also runs, fails when a channel called in `src/bridge/`
+has no handler, a handler has no entry there, a name is used twice, or an event is sent that
+no entry listens to. It does not check that an entry passes on the arguments its type names.
+
 `pnpm smoke` and `pnpm cli:smoke` are best-effort: without a real `copilot`
 binary on PATH they log that and exit successfully.
 With `copilot` installed locally, `pnpm smoke` resolves it and spawns a real,
