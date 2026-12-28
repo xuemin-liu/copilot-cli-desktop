@@ -4,11 +4,11 @@ import type { DesktopSessionTab, SessionLifecycleStatus, TempReviewerTabInfo } f
 import type { OtherCli } from './session-cli.js'
 import type { PerCliConfig } from './agent-cli-settings.js'
 
-import { DEFAULT_MAX_SESSION_TABS, MAX_TEMP_REVIEWER_TABS } from './session-tab-limit.js'
+import { DEFAULT_MAX_SESSION_TABS } from './session-tab-limit.js'
+import { MAX_HIDDEN_REVIEWER_SLOTS } from './reviewer-capacity.js'
 
 /** The default limit; the app passes the one set in Settings. */
 export const MAX_SESSION_TABS = DEFAULT_MAX_SESSION_TABS
-export { MAX_TEMP_REVIEWER_TABS } from './session-tab-limit.js'
 
 type WorktreeTab = Pick<DesktopSessionTab, 'cli' | 'worktree' | 'launchWorktree' | 'launchWorktreePath' | 'ownsLaunchWorktree' | 'sideChat' | 'remote'>
 
@@ -86,9 +86,9 @@ export function createTab(state: TabsState, input: NewTabInput, maxTabs = MAX_SE
 
 /**
  * Starts a hidden temporary PR reviewer tab in the background: never steals `activeTabId`, and uses a dedicated
- * temporary-reviewer cap so spawning reviewers does not consume the user's normal session tab slots.
+ * hard backstop. The group already reserved these slots before startup, possibly before a limit decrease.
  */
-export function createBackgroundTab(state: TabsState, input: NewTabInput, maxTempTabs = MAX_TEMP_REVIEWER_TABS): TabsState {
+export function createBackgroundTab(state: TabsState, input: NewTabInput, maxTempTabs = MAX_HIDDEN_REVIEWER_SLOTS): TabsState {
   if (!input.tempReviewer) throw new Error('Background reviewer tabs require tempReviewer metadata')
   if (tempReviewerTabCount(state) >= maxTempTabs) {
     throw new Error(`No more than ${maxTempTabs} temporary reviewer sessions can run at once`)

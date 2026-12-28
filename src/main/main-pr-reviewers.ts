@@ -116,7 +116,6 @@ import {
 import type { DesktopSessionTab } from './types.js'
 import { realPathNative } from './real-path.js'
 import { samePath } from './host-path.js'
-import { MAX_TEMP_REVIEWER_TABS } from './session-tab-machine.js'
 import type { WorkspaceProfile } from './types.js'
 import {
   automationCloses,
@@ -166,8 +165,9 @@ import {
 } from './main-wsl-meetings.js'
 import {
   boundReviewHost,
-  hiddenReviewerSlotsInUse,
+  pullSeatReserved,
   resolveMeetingHostTab,
+  reviewerCapacityError,
 } from './main-meeting-reviewers.js'
 
 const SAFE_GIT_REF_INPUT = /^[A-Za-z0-9][A-Za-z0-9._/~^-]{0,127}$/
@@ -985,14 +985,11 @@ export async function startTempReviewersFlow(options: {
       message: `${options.profile.name} configures Codex CLI sandbox as Read only, which blocks network access to the pull request host. Enable "Allow all permissions in hidden reviewer sessions" in Settings → Reviewers, change Codex settings in Workspace Settings, or remove Codex CLI from Reviewers.`,
     }
   }
-  const inUseSeats = hiddenReviewerSlotsInUse()
-  if (inUseSeats + clis.length > MAX_TEMP_REVIEWER_TABS) {
+  const onSlotWait = () => {
     if (prNumber) deliveryTiming?.mark(options.hostTabId, 'pr-wait', { pr: prNumber, round: 1 })
-    return {
-      ok: false,
-      message: `Cannot start ${clis.length} temporary reviewer session(s): ${inUseSeats}/${MAX_TEMP_REVIEWER_TABS} temporary reviewer slots are already in use. Stop existing reviewers or reduce the reviewer list.`,
-    }
   }
+  const initialCapacity = reviewerCapacityError(clis.length, clis.length, onSlotWait)
+  if (initialCapacity) return { ok: false, message: initialCapacity }
 
   let reviewers: ResolvedReviewer[]
   try {
@@ -1012,11 +1009,8 @@ export async function startTempReviewersFlow(options: {
   if (issue) return { ok: false, message: issue }
   // Checked again here, with nothing awaited before the group is recorded: another run may have taken the last free slots
   // while the pull request was being read.
-  const seatsNow = hiddenReviewerSlotsInUse()
-  if (seatsNow + clis.length > MAX_TEMP_REVIEWER_TABS) {
-    if (prNumber) deliveryTiming?.mark(options.hostTabId, 'pr-wait', { pr: prNumber, round: 1 })
-    return { ok: false, message: `Cannot start ${clis.length} temporary reviewer session(s): ${seatsNow}/${MAX_TEMP_REVIEWER_TABS} temporary reviewer slots are already in use. Stop existing reviewers or reduce the reviewer list.` }
-  }
+  const capacity = reviewerCapacityError(reviewers.length, reviewers.length, onSlotWait)
+  if (capacity) return { ok: false, message: capacity }
   if (options.hostCurrent && !options.hostCurrent()) return { ok: false, message: 'The review host changed.' }
   if (session && options.hostTabId) {
     const live = tabsState.tabs.find(tab => tab.id === options.hostTabId)
@@ -1399,22 +1393,11 @@ export async function waitMcpTempReviewers(hostKey: string | null, desktopTag: s
 }
 
 function roundCapacityError(group: TempReviewerGroup): MeetingResponse | null {
-  const additionalSlotsNeeded = [...group.requiredSeats.values()].filter((seat) => {
-    const canReuseInteractiveCopilot = !group.allowAll
-      && seat.cli === 'copilot'
-      && seat.lifecycle === 'running'
-      && Boolean(seat.tabId && seat.area)
-    return !canReuseInteractiveCopilot && seat.tabId === null && seat.lifecycle !== 'starting'
-  }).length
-  const slotsInUse = hiddenReviewerSlotsInUse()
-  if (additionalSlotsNeeded > 0 && slotsInUse + additionalSlotsNeeded > MAX_TEMP_REVIEWER_TABS) {
-    if (group.prNumber) deliveryTiming?.mark(group.hostTabId, 'pr-wait', { pr: group.prNumber, round: group.round + 1 })
-    return {
-      ok: false,
-      message: `Cannot relaunch ${additionalSlotsNeeded} reviewer seat(s) for round ${group.round + 1}: ${slotsInUse}/${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are already in use. Stop existing reviewers and try again.`,
-    }
-  }
-  return null
+  const additionalSlotsNeeded = [...group.requiredSeats.values()].filter(seat => !pullSeatReserved(group, seat)).length
+  const capacity = reviewerCapacityError(additionalSlotsNeeded)
+  if (!capacity) return null
+  if (group.prNumber) deliveryTiming?.mark(group.hostTabId, 'pr-wait', { pr: group.prNumber, round: group.round + 1 })
+  return { ok: false, message: `Cannot advance to round ${group.round + 1}. ${capacity}` }
 }
 
 export async function advanceGroupTempReviewers(
@@ -1479,6 +1462,17 @@ export async function advanceGroupTempReviewers(
           // Close tabs outside the per-seat area queue (`queueTabTransition` -> `withTempSeatArea` one-way order),
           // then serialize area refresh/removal per seat before launching the next generation.
           if (superseded()) return
+          // An interactive Copilot seat planned for reuse may have lost its tab during refresh.
+          if (!pullSeatReserved(group, seat)) {
+            const error = reviewerCapacityError(1)
+            if (error) {
+              if (group.prNumber) deliveryTiming?.mark(group.hostTabId, 'pr-wait', { pr: group.prNumber, round: group.round, reason: 'retry' })
+              tempReviewers.revokeSeat(seat, 'failed', error)
+              broadcastState()
+              return
+            }
+          }
+          seat.lifecycle = 'starting'
           const pendingLaunch = cancelTempSeatLaunch(seat)
           await stopAndCloseTempReviewerTabOnly(seat)
           if (pendingLaunch) await pendingLaunch

@@ -241,11 +241,18 @@ the files that changed between the start and the end of that turn, and open a fi
 - **Which sessions.** Local Copilot sessions, including worktree sessions. Not side chats, remote sessions or other
   CLIs' tabs, and not a repository above the project folder.
 - **How long turns are kept.** The newest 50 turns of a session and 200 of a repository, for 30 days, within 1 GiB
-  for a repository. Turns of a session Copilot no longer stores are removed.
+  for a repository. Turns of a session Copilot no longer stores are removed. In WSL, cleanup waits while the
+  distribution is stopped or the account that saved the snapshots is unavailable.
+- **Changing Linux accounts.** Each Linux user ID and home folder has its own history. After changing either,
+  reconnect the workspace to start using the new history. Switching back reopens the previous history unless
+  you requested deletion. If you moved your home folder, older snapshots can remain in
+  `~/.copilot-desktop-checkpoints` under the new path. That folder can also contain current history for other
+  workspaces. Deleting it by hand removes all of those snapshots.
 - **Turning it off.** Clear **Settings → Turn checkpoints** to delete snapshots, including those in WSL.
-  Routine cleanup waits for a distribution to be running. Turning checkpoints off can start it for deletion.
-  If deletion fails, restore access to the original distribution and Linux account and toggle the setting on
-  and off again. Desktop retries pending deletion before using that store again.
+  This can start a stopped distribution. If an account is unavailable, Desktop keeps its deletion request
+  pending. To retry, restore the original distribution, default Linux user and home folder path, then turn
+  checkpoints on and off again. Desktop also retries pending deletion before reusing that account's store
+  and during routine cleanup. There are no background retries while checkpoints are off.
 - There is no restore: Copilot's conversation cannot be rewound, so putting files back would leave it believing its
   edits still exist. Use the diff to copy what you need, or Git itself.
 

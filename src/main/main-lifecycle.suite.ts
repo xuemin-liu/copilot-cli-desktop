@@ -351,6 +351,8 @@ interface Harness {
     resolveMcp(desktopTag: string | null, folder?: string, purpose?: 'pr'): Promise<{ ok: boolean; hostTabId: string | null; checkoutFolder?: string; profileId?: string }>
     roundFromParent(groupId: string, tag: string, parent: string): Promise<MeetingResponse>
     consentGranted(id: string): boolean
+    onNextForgeRead(action: () => Promise<void>): void
+    startMeeting(meetingId: string, hostTabId: string): Promise<string>
     slotsInUse(): number
     setMeetingGroupHostTab(groupId: string, hostTabId: string | null): void
     makeTempSeatTablessFailed(groupId: string, seatId: string): void
@@ -2204,6 +2206,17 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               return roundMcpTempReviewers(null, tag, { head: 'HEAD', base: 'missing-base', summary: 'Round 2' });
             },
             consentGranted(id) { return tempReviewers.group(id)?.consentGranted; },
+            onNextForgeRead(action) {
+              const read = loadForgeEvidenceForGroup;
+              loadForgeEvidenceForGroup = async (...args) => {
+                loadForgeEvidenceForGroup = read;
+                await action();
+                return read(...args);
+              };
+            },
+            startMeeting(meetingId, hostTabId) {
+              return startMeetingReviewers({ meetingId, hostTabId, folder: null, desktopTag: null });
+            },
             slotsInUse() {
               return hiddenReviewerSlotsInUse();
             },
@@ -2586,6 +2599,48 @@ test('a newly launched CLI can request desktop approval before manual activation
   assert.ok(asked[0]!.message.includes(state.tabs.find(tab => tab.id === tabId)!.title))
   assert.match(asked[0]!.message, /list open windows/)
   assert.deepEqual(asked[0]!.buttons, ['Deny', 'Allow once', 'Allow for this session'])
+}))
+
+test('reviewer capacity settings validate queued changes, preserve inactive rows and apply to new meetings', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  const rows = Array.from({ length: 9 }, (_, i) => ({ id: String(i), cli: 'claude' as const }))
+  profile.reviewerOverride = false
+  profile.inactiveReviewerEntries = rows
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  const update = (values: object) => h.requestSettings('desktop-settings:update-preferences', values)
+  const workspace = (override: boolean, entries?: typeof rows) => h.requestSettings('desktop-settings:update-workspace-profile',
+    profile.id, 'Test workspace', profile.permissionPreset, profile.defaultResumeMode, profile.launch, undefined, entries, override)
+  for (const [key, max] of [['hiddenReviewerSlots', 50], ['reviewerListLimit', 16], ['meetingParticipantLimit', 16]] as const) {
+    for (const value of [0, -1, 1.5, '12', null, max + 1]) await assert.rejects(update({ [key]: value }), /whole number/)
+  }
+  await assert.rejects(update({ hiddenReviewerSlotsInUse: 0 }), /Invalid desktop preferences/)
+  await workspace(false, rows)
+  await assert.rejects(workspace(true), /Test workspace.*9 reviewers/)
+  await update({ reviewerListLimit: 9, reviewerEntries: rows, meetingParticipantLimit: 1 })
+  await workspace(true)
+  await assert.rejects(update({ reviewerListLimit: 8, reviewerEntries: rows.slice(0, 1) }), /Test workspace.*9 reviewers/)
+  await assert.rejects(update({ hiddenReviewerSlots: 8 }), /Desktop list needs 9/)
+  await workspace(false, rows)
+  const [lower, incompatible] = await Promise.allSettled([
+    update({ reviewerListLimit: 2, reviewerEntries: rows.slice(0, 2), hiddenReviewerSlots: 2 }),
+    workspace(true, rows),
+  ])
+  assert.equal(lower.status, 'fulfilled')
+  assert.equal(incompatible.status, 'rejected')
+  await h.flushConfig()
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.equal(saved.hiddenReviewerSlots, 2)
+  assert.equal(saved.reviewerListLimit, 2)
+  assert.equal(saved.meetingParticipantLimit, 1)
+  assert.deepEqual(saved.profiles[0]?.inactiveReviewerEntries, rows)
+  assert.deepEqual(saved.reviewerEntries, rows.slice(0, 2))
+  const tab = (await h.createMain()).activeTabId!
+  const id = h.startInvitationHost(tab, 0)
+  const helpers = h.concurrentReviewerHelpersForTest()
+  assert.match(await helpers.startMeeting(id, tab), /0\/1 meeting places.*2 more requested/)
+  assert.equal(helpers.slotsInUse(), 0)
+  await h.request('desktop:meeting-action', id, 'stop')
 }))
 
 test('PR reviewer timeout validates and persists while the override is read-only', async () => fixture(async (h, directory) => {
@@ -13636,8 +13691,12 @@ for (const linuxHost of [false, true]) test('direct WSL meeting invitation from 
     assert.equal((await view()).wslInvitations![0]?.state, 'confirming')
     assert.equal(await target(), undefined)
     assert.equal((await endpoint.request(manual, signal)).ok, false)
-    await assert.rejects(invite(), /Only the host|changed or is busy/)
-    if (!linuxHost) assert.match((await competitor.request(manual, signal)).message, /already has 8/)
+    await assert.rejects(invite(), /Only the host|changed or is busy|8\/8 meeting places/)
+    if (!linuxHost) {
+      assert.match((await competitor.request(manual, signal)).message, /8\/8 meeting places.*1 more requested/)
+      // The in-flight invitation has already reserved the eighth place.
+      await h.requestSettings('desktop-settings:update-preferences', { meetingParticipantLimit: 4 })
+    }
     await assert.rejects(async () => h.request('desktop:keep-going-set', tab, true, { recipient: control.recipient }), /review/)
   })
   await invite()
@@ -19438,7 +19497,7 @@ test('concurrent hidden reviewer runs in one workspace work across meetings and 
   const { profile, capabilities } = configure(h, directory)
   profile.path = repo
   profile.tabs = [{ title: 'Agy Main', cli: 'antigravity', lastSessionId: null }]
-  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
   h.mockOtherCliSideChat()
   h.createTestWindow()
   await h.restoreSaved()
@@ -19484,25 +19543,33 @@ test('concurrent hidden reviewer runs in one workspace work across meetings and 
   const retryPromise = h.request('desktop:temp-reviewer-action', pr1.groupId, 'retry', pr1.seatId)
   void retryPromise.catch(() => {})
   await waitFor(async () => stopEntered, Boolean, 'temp Retry entered session.stop')
-  assert.ok(helpers.slotsInUse() >= 3, 'retry keeps its slot reserved while awaiting tab teardown')
-  releaseStop()
+  const limits = (hiddenReviewerSlots: number) => h.requestSettings('desktop-settings:update-preferences', { hiddenReviewerSlots }) as Promise<{ hiddenReviewerSlotsInUse: number }>
+  try {
+    assert.equal(helpers.slotsInUse(), 3, 'retry holds exactly one slot during delayed teardown')
+    assert.equal((await limits(2)).hiddenReviewerSlotsInUse, 3, 'lowering preserves active reservations')
+    const contender = h.startInvitationHost(agyTab.id, 0)
+    assert.match(await helpers.startMeeting(contender, agyTab.id), /3\/2 hidden reviewer slots.*1 more requested/)
+    await h.request('desktop:meeting-action', contender, 'stop')
+  } finally { releaseStop() }
   await Promise.allSettled([retryPromise])
 
-  // 5. advanceGroupTempReviewers checks global slot capacity before relaunching tabless failed seats.
+  // 4. Retry and advanceGroupTempReviewers check capacity before relaunching tabless failed seats.
   helpers.makeTempSeatTablessFailed(pr1.groupId, pr1.seatId)
-  const fillerGroups = helpers.fillHiddenSlots(profile.id, repo, 8 - helpers.slotsInUse())
-  assert.equal(helpers.slotsInUse(), 8)
+  await assert.rejects(h.request('desktop:temp-reviewer-action', pr1.groupId, 'retry', pr1.seatId), /2\/2 hidden reviewer slots.*1 more requested/)
+  await limits(13)
+  const fillerGroups = helpers.fillHiddenSlots(profile.id, repo, 13 - helpers.slotsInUse())
+  assert.equal(helpers.slotsInUse(), 13)
   const blockedAdvance = await helpers.advanceTempRound(pr1.groupId, head, head)
   assert.equal(blockedAdvance.ok, false)
-  assert.match(blockedAdvance.message, /hidden reviewer slots are already in use/)
+  assert.match(blockedAdvance.message, /13\/13 hidden reviewer slots.*1 more requested/)
 
   // Clean up all groups.
   for (const fillerId of fillerGroups) await h.request('desktop:temp-reviewer-action', fillerId, 'stop').catch(() => {})
   await h.request('desktop:temp-reviewer-action', pr1.groupId, 'stop')
 
-  // 6. Retrying a seat on an ended temp-PR group is a clean no-op: does not mutate seat verdict/error or check slots.
-  const endedFillers = helpers.fillHiddenSlots(profile.id, repo, 8 - helpers.slotsInUse())
-  assert.equal(helpers.slotsInUse(), 8)
+  // 5. Retrying a seat on an ended temp-PR group is a clean no-op: does not mutate seat verdict/error or check slots.
+  const endedFillers = helpers.fillHiddenSlots(profile.id, repo, 13 - helpers.slotsInUse())
+  assert.equal(helpers.slotsInUse(), 13)
   const endedBefore = (await h.request('desktop:get-state')).tempReviewerGroups?.find((g) => g.id === pr1.groupId)
   assert.equal(endedBefore?.stage, 'ended')
   const seatBefore = endedBefore?.seats.find((s) => s.id === pr1.seatId)
@@ -19514,13 +19581,26 @@ test('concurrent hidden reviewer runs in one workspace work across meetings and 
   assert.equal(seatAfter?.error, 'failed before launch', 'retry on ended group must preserve original seat error')
   for (const fillerId of endedFillers) await h.request('desktop:temp-reviewer-action', fillerId, 'stop').catch(() => {})
 
-  // 7. Same-host idempotency for URL-only PRs (prNumber === null) matches by normalized URL, not null === null.
+  // 6. Competing requests and same-host idempotency for URL-only PRs.
   await h.request('desktop:temp-reviewer-action', m2.groupId, 'stop')
   await h.request('desktop:temp-reviewer-action', m1.groupId, 'stop')
   await h.request('desktop:meeting-action', m2.meetingId, 'stop')
   await h.request('desktop:meeting-action', m1.meetingId, 'stop')
   const dialogs = h.answerMessageBoxes(0)
   {
+    // The PR passes preflight. The meeting takes the last slot during the PR metadata read.
+    await limits(1)
+    const id = h.startInvitationHost(agyTab.id, 0)
+    let meeting = ''
+    helpers.onNextForgeRead(async () => { meeting = await helpers.startMeeting(id, agyTab.id) })
+    const pr = await helpers.startUrlOnlyPrOnHost(null, profile.id, repo, 'https://custom.forge.local/reviews/race', head, head)
+    assert.match(meeting, /Hidden reviewer sessions/)
+    assert.equal(pr.ok, false, pr.message)
+    assert.match(pr.message, /1\/1 hidden reviewer slots.*1 more requested/)
+    assert.equal(helpers.slotsInUse(), 1)
+    await h.request('desktop:meeting-action', id, 'stop')
+    await waitFor(() => helpers.slotsInUse(), value => value === 0, 'meeting released its reservation')
+    await limits(12)
     const urlPrA = await helpers.startUrlOnlyPrOnHost(agyTab.id, profile.id, repo, 'https://custom.forge.local/reviews/alpha', head, head)
     assert.equal(urlPrA.ok, true, urlPrA.message)
     const urlPrAGroupId = (JSON.parse(urlPrA.message) as { group: { id: string } }).group.id

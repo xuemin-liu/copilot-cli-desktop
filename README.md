@@ -55,7 +55,8 @@ handle, only input/output/resize events.
   finishes, so the changes of each turn can be told apart. Desktop keeps snapshots outside the repository, in its
   app data or the Linux home for WSL. Ignored untracked files, links, files over 25 MB and submodules are left out, and old
   snapshots are removed by themselves. The Git panel's **Turns** tab lists each prompt with the files changed
-  during that turn and their diffs. Turn it off in Settings → Turn checkpoints, which also deletes the snapshots.
+  during that turn and their diffs. Turn it off in Settings → Turn checkpoints to delete snapshots.
+  [WSL cleanup](docs/git-panel.md#turns) may need access to a previous Linux account.
   See [Turns in the Git panel](docs/git-panel.md#turns).
 - **Monthly token usage** in Settings counts local request tokens and saves collected
   totals in the app-data directory, independently of session history and software updates.
@@ -782,6 +783,31 @@ in a meeting"** or `/review-meeting`. The bundled `review-meeting` skill starts 
 desktop starts one hidden session for each row under **Settings → Reviewers**. A workspace can choose its own list.
 Each row follows that workspace's model and reasoning settings unless you choose overrides. You can add the same CLI more than once.
 
+#### Reviewer capacity
+
+Under **Settings → Reviewers**, check how many hidden slots are in use and how many are available.
+Choose **Save reviewer limits** to apply changes to future launches and retries without restarting.
+
+| Setting | Default | Range | What counts |
+| --- | ---: | ---: | --- |
+| Shared hidden reviewer slots | 12 | 1–50 | Hidden reviewers across all workspaces, including meetings, session chats and PR reviews |
+| Reviewers per list | 8 | 1–16 | Entries in each Desktop, workspace or tiered reviewer list |
+| Participants per meeting | 8 | 1–16 | Reviewers, other participants and pending invitations. The host is excluded. |
+
+With all 12 slots free, six pairs can run at once. Starting reviewers and tabs kept for **Peek** also use slots.
+A meeting or standard PR review needs room for its whole configured group. Desktop reports the slots in use,
+the limit and the additional slots requested if the group cannot fit. Tiered PR reviews reserve concurrent seats
+and may run a longer list in waves. More reviewers can increase memory, CPU, disk usage and model costs.
+Regular tab limits and automation concurrency are independent.
+
+An invitation reserves a meeting place. Inviting an existing session takes no hidden slot. A list larger than
+the meeting limit can still run a PR review. Raise the participant limit to start the entire list in a meeting.
+Desktop rejects decreases that would make an active reviewer list exceed the list or shared slot limit.
+You can lower capacity below current usage across runs. Existing sessions and reserved places stay intact.
+A launch or retry that needs additional slots can proceed once enough slots are free.
+
+#### Running a review
+
 - **Adding a reviewer authorizes source access.** Configured reviewers can read the host's source,
   diffs and shared new files across workspaces and worktrees. They can send that material to their
   AI providers using your accounts. Desktop starts, updates, retries and closes the review without
@@ -1304,7 +1330,9 @@ in Windows projects use their own shell settings.
   The [Git panel](docs/git-panel.md) also syncs and publishes branches, switches and creates branches, and amends unpublished commits using Linux Git.
 - **[Git → Turns](docs/git-panel.md#turns)** shows each captured Copilot prompt, the files that changed and their
   diffs for the selected repository or linked worktree. Snapshots require Linux Git 2.32 or later and are kept
-  under `~/.copilot-desktop-checkpoints` in that distribution. Disabling Turn checkpoints deletes the snapshots.
+  under `~/.copilot-desktop-checkpoints` in that distribution. A new Linux user or home folder gets a separate
+  history. If you turn checkpoints off, deletion of an unavailable account's snapshots stays pending until
+  Desktop can [retry under the original account and home folder](docs/git-panel.md#turns).
 - **Skills** offers all nine [bundled skills](#bundled-skills-picker). Desktop installs them in the Linux CLI’s user skills
   directory when a session starts. The matching PR tools and state live under `.copilot-desktop-workflows` in
   the CLI home. Keep that home in native Linux storage. Desktop preserves edited and independently installed

@@ -39,7 +39,6 @@ import type { MeetingReviewerSeat } from './meeting-reviewers.js'
 import { isValidSessionId } from './session-id.js'
 import {
   joinRequest,
-  MAX_MEETING_PARTICIPANTS,
   type MeetingDelivery,
   MeetingError,
   type MeetingView,
@@ -193,9 +192,9 @@ import {
 } from './main-pr-reviewers.js'
 import {
   meetingCopilotSeatOf,
+  meetingPlaceProblem,
   meetingPreflight,
   meetingReviewCommit,
-  meetingReviewerPlacesUsed,
   resolveMeetingHostTab,
   retryHostedReviewer,
   startMeetingReviewers,
@@ -420,7 +419,7 @@ export function meetingViews(): MeetingView[] {
     const hostDesktopTabId = tabOfSeat(meeting.hostTabId)
     const invites = [...(wslInvitations.get(meeting.id)?.values() ?? [])].map(invitation => invitation.view)
     const canInviteWsl = meeting.stage !== 'closed' && !localReviewMeeting(meeting.id, meeting.hostTabId)
-      && meetingReviewerPlacesUsed(meeting.id, meeting) < MAX_MEETING_PARTICIPANTS
+      && !meetingPlaceProblem(meeting.id, meeting)
     const reviewers = multipleDocuments && meetingReviewers.forMeeting(meeting.id)
     const failed = meetingHub.failedTurns(meeting.id).map(({ tabId, error, since }) => ({ tabId, meetingId: meeting.id, since, reason: `It got the message, but its model failed each time: ${error} Try /model, then ask it yourself.` }))
     const undelivered = [...blocked, ...failed].filter((delivery) => delivery.meetingId === meeting.id).map(({ tabId, reason, since }) => ({ tabId, reason, since, hasAnswer: meetingHub.owesReply(tabId) && (sessionAnswers.get(tabId)?.at ?? 0) >= since }))
@@ -899,9 +898,8 @@ async function runMeetingCommand(tabId: string, command: Exclude<MeetingCommand,
         if (!target) return { ok: false, message: `There is no open meeting ${join.id}.` }
         if (target.hostTabId === tabId) return { ok: false, message: `This tab hosts meeting ${join.id}.` }
         // Reject a full meeting before publishing a switch that would remove the preceding conversation's seat.
-        if (meetingReviewerPlacesUsed(join.id) >= MAX_MEETING_PARTICIPANTS && !target.participants.some(participant => participant.tabId === tabId)) {
-          return { ok: false, message: `Meeting ${join.id} already has ${MAX_MEETING_PARTICIPANTS} participants.` }
-        }
+        const capacity = meetingPlaceProblem(join.id, target)
+        if (capacity && !target.participants.some(participant => participant.tabId === tabId)) return { ok: false, message: capacity }
         session.commitSessionBinding()
         nativeHosts.release(tabId)
         joinMeetingFromPrompt(tabId, join, reader.usage)
@@ -1113,6 +1111,8 @@ export function onMeetingRecord(tabId: string, line: string, live: boolean, reco
   if (!request) return
   const { id } = request
   if (!meetingHub.isOpen(id)) { showNotification('Copilot CLI Desktop', `There is no open meeting ${id}.`); return }
+  const capacity = meetingPlaceProblem(id)
+  if (capacity && meetingHub.meetingOf(tabId)?.id !== id) { showNotification('Copilot CLI Desktop', capacity); return }
   if (!nativeHosts.release(tabId)) { showNotification('Copilot CLI Desktop', 'This session hosts a local review. End that review before it joins another meeting.'); return }
   try { joinMeetingFromPrompt(tabId, request, reader.usage) }
   catch (error) {
