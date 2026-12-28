@@ -30,10 +30,11 @@ interface Observation {
   next: number
   sawOpen: boolean
 }
+export interface DeliveryPull { repository: string; number: number }
 export interface CompletedDelivery {
   closedAt: number
   sawOpen: boolean
-  verify(current: () => boolean): Promise<boolean>
+  verify(current: () => boolean, pull: DeliveryPull): Promise<boolean>
 }
 const POLL_INTERVAL = 120_000
 const READ_TIMEOUT = 12_000
@@ -41,8 +42,20 @@ const MAX_READS_PER_TICK = 4
 const positive = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) > 0
 const key = (project: string, path: string) => JSON.stringify([project, path])
 
-/** A missing assignment, a redirected issue or a PR is never evidence that this issue closed. */
-async function closure(host: AutomationHost, worker: Worker, current: () => boolean) {
+function closedDeliveryPull(value: unknown, worker: Worker, number: number): boolean {
+  type Ref = { repo?: { full_name?: unknown } }
+  const pull = value as { number?: unknown; url?: unknown; base?: Ref; head?: Ref; user?: { id?: unknown }
+    state?: unknown; closed_at?: unknown } | null
+  const matches = (name: unknown) => typeof name === 'string' && name.toLowerCase() === worker.repository
+  return pull?.number === number && typeof pull.url === 'string'
+    && pull.url.toLowerCase() === `https://api.github.com/repos/${worker.repository}/pulls/${number}`
+    && matches(pull.base?.repo?.full_name) && matches(pull.head?.repo?.full_name)
+    && pull.user?.id === worker.viewer && pull.state === 'closed'
+    && typeof pull.closed_at === 'string' && Number.isFinite(Date.parse(pull.closed_at))
+}
+
+/** Only the final tab-close check requires a PR. Issue closure alone still releases the worker. */
+async function closure(host: AutomationHost, worker: Worker, current: () => boolean, pullNumber?: number) {
   const { project, repository, issue, owner, viewer } = worker
   const source = await host.source?.(project, repository, owner ?? undefined, false)
   if (!current() || source?.owner !== (owner ?? undefined)) return
@@ -55,8 +68,13 @@ async function closure(host: AutomationHost, worker: Worker, current: () => bool
     || typeof result.repository_url !== 'string' || result.repository_url.toLowerCase() !== 'https://api.github.com/repos/' + repository) return
   if (result.state === 'open') return 'open'
   if (result.state !== 'closed' || typeof result.closed_at !== 'string' || !Number.isFinite(Date.parse(result.closed_at))) return
-  if (!owner && !await sameViewer()) return
   const reason = result.state_reason
+  if (pullNumber !== undefined) {
+    if (reason !== 'completed') return
+    const pull = await api(`repos/${repository}/pulls/${pullNumber}`)
+    if (!current() || !closedDeliveryPull(pull, worker, pullNumber)) return
+  }
+  if ((!owner && !await sameViewer()) || !current()) return
   if (reason === 'completed' || reason === 'not_planned' || reason === 'duplicate' || reason === null)
     return { outcome: (reason ?? 'closed') as DeliveryOutcome, closedAt: Date.parse(result.closed_at) }
 }
@@ -183,8 +201,9 @@ export class IssueDeliveryWorkers {
         this.host.changed()
         if (outcome === 'completed') this.host.deliveryCompleted?.(current, {
           closedAt, sawOpen: !!observation.sawOpen,
-          verify: async stillCurrent => {
-            const fresh = await closure(this.host, worker, stillCurrent)
+          verify: async (stillCurrent, pull) => {
+            if (!stillCurrent() || !pull || pull.repository !== worker.repository || !positive(pull.number)) return false
+            const fresh = await closure(this.host, worker, stillCurrent, pull.number)
             return !!fresh && fresh !== 'open' && fresh.outcome === 'completed' && fresh.closedAt === closedAt
           },
         })

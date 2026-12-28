@@ -116,6 +116,7 @@ import { samePath } from './host-path.js'
 import { MAX_TEMP_REVIEWER_TABS } from './session-tab-machine.js'
 import type { WorkspaceProfile } from './types.js'
 import {
+  automationCloses,
   broadcastState,
   bundledPrWorkflows,
   desktopConfig,
@@ -1041,6 +1042,8 @@ export async function startTempReviewersFlow(options: {
   }
 
   const { group, hostKey } = created
+  // The GitHub URL and number were checked against origin above. The display label may differ.
+  if (session) automationCloses.bindDeliveryPull(session, group, ghRepo)
   if (options.delivery) options.delivery.grant.review = group
   options.wsl?.bind(group)
   broadcastState()

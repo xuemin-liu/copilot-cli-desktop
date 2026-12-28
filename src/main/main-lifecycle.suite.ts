@@ -183,6 +183,7 @@ interface Harness {
   startableWsl(connected?: boolean): void
   /** The app's own rules, without their timer. */
   reviewRules(): Promise<import('./workflow-automations.js').WorkflowAutomations>
+  reviewDelivery(tabId: string, head: string): Promise<void>
   advanceRuleClock(ms: number): void
   endInvestigation(id: string): void
   stubDeliveryHelpers(): void
@@ -1136,6 +1137,34 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             // The test runs each pass itself.
             WorkflowAutomations.prototype.start = () => {};
             return openAutomations();
+          },
+          async reviewDelivery(tabId, head) {
+            const tab = tabsState.tabs.find(t => t.id === tabId);
+            const profile = desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId);
+            const origin = 'https://github.com/owner/repo', url = origin + '/pull/42';
+            const checked = {
+              pin: { identity: 'a'.repeat(64), repository: origin, head, base: head },
+              snapshot: { open: true, merged: false, sameRepo: true, forge: 'github', actorId: 8, items: [], head, base: head,
+                pull: { number: 42, headRef: 'task', baseRef: 'main', headRepo: 'owner/repo', baseRepo: 'owner/repo' } },
+              inspection: { complete: true, modifiedAgentConfigs: [], presentAgentConfigs: [], presentAgentConfigObjects: {} },
+            };
+            // Exercise the shared production start path without launching any reviewer CLIs.
+            const create = tempReviewers.createGroup;
+            tempReviewers.createGroup = options => {
+              const created = create.call(tempReviewers, options);
+              tempReviewers.endGroup(created.group.id, 'stopped');
+              return created;
+            };
+            try {
+              const result = await startTempReviewersFlow({
+                profile, hostTabId: tabId, hostSessionId: tab.lastSessionId,
+                checkoutFolder: tab.wslWorktree?.path ?? tab.launchWorktreePath,
+                prInput: url, headInput: head, baseInput: head, includeHostKey: !!tab.cli || !!profile.wsl,
+                wsl: profile.wsl && { origin, pull: { url, head, base: head }, checked, current: () => true,
+                  client: async () => ({ call: async () => checked }), bind() {} },
+              });
+              if (!result.ok) throw new Error(result.message);
+            } finally { tempReviewers.createGroup = create; }
           },
           reviewSlots: projectId => automaticSlots(projectId).size,
           advanceRuleClock(ms) {
@@ -16116,12 +16145,21 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
   let agy: ReturnType<Harness['mockOtherCliSideChat']>['agy'] | undefined
   h.stubDeliveryHelpers()
   let assigned = false, closed = false, head: string
+  let pullClosed = false, pullReads = 0
   const closedAt = new Date().toISOString()
   const api = async (path: string) => {
     if (path === 'user') return { id: 8, login: 'viewer' }
     if (path === 'users/assigner') return { id: 7, login: 'assigner' }
     if (path === 'repos/owner/repo') return { default_branch: 'main' }
     if (path.endsWith('/commits/main')) return { sha: head }
+    if (path === 'repos/owner/repo/pulls/42') {
+      pullReads++
+      const repo = { full_name:'owner/repo' }
+      return { number:42, url:'https://api.github.com/repos/owner/repo/pulls/42', user:{id:8},
+        head:{sha:head,ref:'task',repo}, base:{sha:head,ref:'main',repo},
+        state:pullClosed ? 'closed' : 'open', closed_at:pullClosed ? closedAt : null,
+        merged:pullClosed && linux, merged_at:pullClosed && linux ? closedAt : null }
+    }
     const issue = (number: number) => ({
       number, repository_url: 'https://api.github.com/repos/owner/repo', title: 'Bug', assignees: [{id:8}],
       updated_at: new Date().toISOString(), state: 'open',
@@ -16130,7 +16168,8 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
     if (path.includes('issues?')) return [assigned ? Array.from({length:slots+1},(_,i)=>issue(i+1)).filter(i=>i.state==='open') : []]
     const number = Number(path.match(/\/issues\/(\d+)/)?.[1])
     if (path.includes('/events?')) return [[{ id:number, event:'assigned', actor:{id:7}, assignee:{id:8}, created_at:new Date(Date.now()+5000).toISOString() }]]
-    return issue(number)
+    if (path === 'repos/owner/repo/issues/' + number) return issue(number)
+    throw new Error('Unexpected delivery read: ' + path)
   }
   let project: WorkspaceProfile, rules: import('./workflow-automations.js').WorkflowAutomations
   if (linux) {
@@ -16152,6 +16191,7 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
     const {repo,plain} = await worktreeRepository(directory,git.path)
     plain(repo,'remote','add','origin','https://github.com/owner/repo.git')
     head = plain(repo,'rev-parse','HEAD').trim()
+    plain(repo,'update-ref','refs/remotes/origin/main',head)
     const {capabilities} = configure(h,directory)
     project = createWorkspaceProfile(repo,'default')
     h.configure({...DEFAULT_DESKTOP_CONFIG,worktreeCleanup:cli === 'codex' ? 'ask' : 'safe',profiles:[project],activeProfileId:project.id},capabilities)
@@ -16183,6 +16223,22 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
   if (!tab.lastSessionId) h.updateSessionId(tab.id, SOURCE)
   const activity = linux || cli !== 'copilot' ? h.sessionScreen : h.sessionActivity
   for (const worker of tabs) activity(worker.id,'working')
+  const lateReview = kind === 'codex' || limited
+  if (!lateReview) await h.reviewDelivery(tab.id, head)
+  const checkOpenPull = async () => {
+    if (lateReview) {
+      await rules.tick()
+      assert.equal(h.spawns[0]!.stopped,false,'no review yet')
+      assert.equal(pullReads,0)
+      await h.reviewDelivery(tab.id,head)
+    }
+    const before = pullReads
+    await rules.tick()
+    assert.equal(pullReads,before+1,'checked the delivery PR after issue completion')
+    assert.equal(h.spawns[0]!.stopped,false,'the delivery PR is still open')
+    pullClosed = true
+    h.advanceRuleClock(121000)
+  }
   if (linux) {
     closed = true
     await rules.tick()
@@ -16203,6 +16259,7 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
     assert.equal(rules.rules()[0]?.dayLaunches,1)
     assert.equal(h.spawns.length,1)
     h.advanceRuleClock(11000)
+    await checkOpenPull()
     await rules.tick()
     assert.equal(h.spawns[0]?.stopped, true)
     assert.ok(!(await h.request('desktop:get-state')).tabs.some(t => t.id === tab.id))
@@ -16219,6 +16276,7 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
   assert.deepEqual(live.wslWorktree ?? live.launchWorktreePath,tab.wslWorktree ?? tab.launchWorktreePath)
   h.advanceRuleClock(11000)
   if (kind === 'antigravity fork') {
+    pullClosed = true
     assert.ok(agy)
     h.setCloseSummaryOwnershipHook(id => id === live.lastSessionId)
     agy.stored.add(FORK)
@@ -16236,6 +16294,7 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
     assert.ok(h.spawns.every(spawn => !spawn.stopped))
     return
   }
+  await checkOpenPull()
   await rules.tick()
   assert.equal(h.spawns[0]!.stopped, true)
   assert.ok(h.spawns.slice(1).every(spawn => !spawn.stopped))

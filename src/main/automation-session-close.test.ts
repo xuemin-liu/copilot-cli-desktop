@@ -4,7 +4,7 @@ import { AutomationSessionCloses } from './automation-session-close.js'
 import type { LiveDelivery } from './issue-delivery-workers.js'
 import { createTab, EMPTY_TABS_STATE } from './session-tab-machine.js'
 
-function fixture() {
+function fixture(bound = true) {
   let now = 100_000, reads = 0, closed = 0
   const closes = new AutomationSessionCloses(() => now)
   const rule = { id: 'rule', projectId: 'project' }
@@ -15,13 +15,19 @@ function fixture() {
   tab.status = 'running'
   const session: LiveDelivery['session'] = { status:'running', activity:null, screenActivity:'idle', lastSessionId:tab.lastSessionId }
   const live = { tab, session }
+  const group = { hostTabId:tab.id, hostSessionId:tab.lastSessionId, profileId:rule.projectId, prNumber:42 }
+  const bind = (changes: Partial<typeof group> = {}, repository: string | null = 'owner/repo', process = session) =>
+    closes.bindDeliveryPull(process, { ...group, ...changes }, repository)
   const activity = (screenActivity: typeof session.screenActivity) => {
     Object.assign(session, { screenActivity })
     closes.note(tab.id, session, 'activity')
   }
   const work = () => { activity('working'); now += 5000; activity('idle') }
-  const deliver = (sawOpen = false, closedAt = now - 4000) => closes.delivered(live, {
-    sawOpen, closedAt, verify: async () => { reads++; return true },
+  const deliver = (sawOpen = false, closedAt = now - 4000, verify = () => true) => closes.delivered(live, {
+    sawOpen, closedAt, verify: async (_, pull) => {
+      reads++
+      return pull.repository === 'owner/repo' && pull.number === 42 && verify()
+    },
   })
   const poll = async (ms = 11_000, ready = true, beforeStop?: () => void) => {
     now += ms
@@ -33,8 +39,83 @@ function fixture() {
     return { closed, reads }
   }
   closes.started(tab.id, session, rule, { kind:'delivery' })
-  return { closes, rule, tab, session, activity, work, deliver, poll }
+  if (bound) bind()
+  return { closes, rule, tab, session, activity, work, deliver, poll, bind }
 }
+
+test('unbound deliveries spend no attempts and can bind after issue completion', async () => {
+  const h = fixture(false)
+  h.work()
+  h.deliver()
+  h.bind({hostTabId:'other'})
+  for (let i=0; i<4; i++) assert.deepEqual(await h.poll(121000), {closed:0, reads:0})
+  h.bind()
+  h.bind() // a retry on the same PR
+  assert.deepEqual(await h.poll(), {closed:1, reads:1})
+})
+
+test('an unbound delivery still expires and a later review cannot revive it', async () => {
+  const h = fixture(false)
+  h.work()
+  h.deliver()
+  assert.deepEqual(await h.poll(601000), {closed:0, reads:0})
+  h.bind()
+  assert.deepEqual(await h.poll(), {closed:0, reads:0})
+})
+
+for (const change of ['PR', 'repository', 'non-GitHub', 'project', 'conversation', 'late id', 'process', 'live id']) {
+  test('a conflicting review cancels automatic closure permanently: ' + change, async () => {
+    const h = fixture()
+    h.work()
+    h.deliver()
+    switch (change) {
+      case 'PR': h.bind({prNumber:43}); break
+      case 'repository': h.bind({}, 'other/repo'); break
+      case 'non-GitHub': h.bind({}, null); break
+      case 'project': h.bind({profileId:'other'}); break
+      case 'conversation': h.bind({hostSessionId:'other'}); break
+      case 'late id': h.bind({hostSessionId:null}); break
+      case 'process': h.bind({}, 'owner/repo', {...h.session}); break
+      case 'live id':
+        Object.assign(h.session, {lastSessionId:'other'})
+        h.bind()
+        Object.assign(h.session, {lastSessionId:h.tab.lastSessionId})
+        break
+    }
+    h.bind()
+    assert.deepEqual(await h.poll(), {closed:0, reads:0})
+  })
+}
+
+test('a stale check cannot close after a different PR binds during verification', async () => {
+  const h = fixture()
+  h.work()
+  h.deliver(false, 100000, () => { h.bind({prNumber:43}); return true })
+  assert.deepEqual(await h.poll(), {closed:0, reads:1})
+})
+
+test('retrying the same PR during verification requires a fresh check', async () => {
+  const h = fixture()
+  h.work()
+  let retry = true
+  h.deliver(false, 100000, () => {
+    if (retry) h.bind()
+    return true
+  })
+  assert.deepEqual(await h.poll(), {closed:0, reads:1})
+  retry = false
+  assert.deepEqual(await h.poll(121000), {closed:1, reads:2})
+})
+
+test('a PR still open on the third check needs a manual close even if it merges later', async () => {
+  const h = fixture()
+  let merged = false
+  h.work()
+  h.deliver(false, 100000, () => merged)
+  for (let reads=1; reads<=3; reads++) assert.deepEqual(await h.poll(121000), {closed:0, reads})
+  merged = true
+  assert.deepEqual(await h.poll(121000), {closed:0, reads:3})
+})
 
 test('a working turn spanning closure qualifies after settling, including a recognized prompt answer', async () => {
   const h = fixture()
@@ -63,6 +144,7 @@ for (const kind of ['review', 'delivery']) {
     h.closes.started(h.tab.id, h.session, h.rule, kind === 'review'
       ? { kind:'review', verify:async () => true }
       : { kind:'delivery' })
+    if (kind === 'delivery') h.bind()
     h.activity('working')
     h.closes.input(h.tab.id)
     h.activity('idle')
