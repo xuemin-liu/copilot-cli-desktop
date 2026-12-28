@@ -43,6 +43,7 @@ import {
 import type { CopilotResourcesState } from './copilot-resources.js'
 import { isLauncherShellUrl } from './renderer-trust.js'
 import { clearCheckpointFolder } from './checkpoint-store.js'
+import { WslCheckpointAccountUnavailable } from './wsl-checkpoints.js'
 import {
   describeProcessExit,
   ReloadBudget,
@@ -761,6 +762,9 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
       for (const result of results) if (result.status === 'rejected') throw result.reason
     } catch (error) {
       void writeAppLog(`Could not delete turn checkpoints: ${redactDiagnosticText(String(error)).slice(0, 300)}`).catch(() => {})
+      if (error instanceof AggregateError && error.errors.some(e => e instanceof WslCheckpointAccountUnavailable)) {
+        throw new Error('Turn checkpoints are now off, but some snapshots remain. For each affected WSL distribution, restore the original default Linux user and home folder, then turn the setting on and off again to retry.')
+      }
       throw new Error('Turn checkpoints are now off, but the saved snapshots could not all be deleted. Turn the setting on and off again to retry.')
     }
   }

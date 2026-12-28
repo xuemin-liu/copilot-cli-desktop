@@ -55,7 +55,8 @@ handle, only input/output/resize events.
   finishes, so the changes of each turn can be told apart. Desktop keeps snapshots outside the repository, in its
   app data or the Linux home for WSL. Ignored untracked files, links, files over 25 MB and submodules are left out, and old
   snapshots are removed by themselves. The Git panel's **Turns** tab lists each prompt with the files changed
-  during that turn and their diffs. Turn it off in Settings → Turn checkpoints, which also deletes the snapshots.
+  during that turn and their diffs. Turn it off in Settings → Turn checkpoints to delete snapshots.
+  [WSL cleanup](docs/git-panel.md#turns) may need access to a previous Linux account.
   See [Turns in the Git panel](docs/git-panel.md#turns).
 - **Monthly token usage** in Settings counts local request tokens and saves collected
   totals in the app-data directory, independently of session history and software updates.
@@ -1300,7 +1301,9 @@ in Windows projects use their own shell settings.
   The [Git panel](docs/git-panel.md) also syncs and publishes branches, switches and creates branches, and amends unpublished commits using Linux Git.
 - **[Git → Turns](docs/git-panel.md#turns)** shows each captured Copilot prompt, the files that changed and their
   diffs for the selected repository or linked worktree. Snapshots require Linux Git 2.32 or later and are kept
-  under `~/.copilot-desktop-checkpoints` in that distribution. Disabling Turn checkpoints deletes the snapshots.
+  under `~/.copilot-desktop-checkpoints` in that distribution. A new Linux user or home folder gets a separate
+  history. If you turn checkpoints off, deletion of an unavailable account's snapshots stays pending until
+  Desktop can [retry under the original account and home folder](docs/git-panel.md#turns).
 - **Skills** offers all nine [bundled skills](#bundled-skills-picker). Desktop installs them in the Linux CLI’s user skills
   directory when a session starts. The matching PR tools and state live under `.copilot-desktop-workflows` in
   the CLI home. Keep that home in native Linux storage. Desktop preserves edited and independently installed
