@@ -176,7 +176,7 @@ test('Linux turn checkpoints reopen the original store after switching homes and
   skip: process.platform !== 'linux', timeout: 45_000,
 }, async t => {
   const { home, root, git, LinuxClient, profile, env } = await linuxGit(t)
-  const other = join(home, 'second-home')
+  const other = await mkdtemp(join(home, 'second-home-'))
   await mkdir(join(other, '.local/bin'), { recursive: true })
   await symlink(process.execPath, join(other, '.local/bin/node'))
   git(home, 'init', '-b', 'main', root)
