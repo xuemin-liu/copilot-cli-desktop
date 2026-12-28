@@ -385,6 +385,19 @@ export function meetingSeatStallReason(input: { waiting: boolean; lost: boolean;
   return null
 }
 
+/** Sample the setting once per uninterrupted stall, even if the reason changes while waiting. */
+export function meetingDeliveryTimeout(limitMs: () => number): (stalled: boolean, now: number) => number | null {
+  let stall: { since: number; limit: number } | null = null
+  return (stalled, now) => {
+    if (!stalled) {
+      stall = null
+      return null
+    }
+    stall ??= { since: now, limit: limitMs() }
+    return now - stall.since >= stall.limit ? stall.limit : null
+  }
+}
+
 /** The one line a hidden reviewer is started with: the rest is in the file it names. */
 export function meetingReviewerPromptLine(meetingId: string, briefPath: string, chat = false): string {
   return `Join ${chat ? 'session chat' : 'review meeting'} ${meetingId} ${chat ? 'as a participant' : 'as a reviewer'} by reading and following the instructions in "${briefPath}".`

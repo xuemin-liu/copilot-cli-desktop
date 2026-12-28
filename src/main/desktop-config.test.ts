@@ -669,6 +669,8 @@ test('a failed preference save restores the values it changed but not a newer ch
     worktreeCleanup: config.worktreeCleanup,
     meetingMaxRounds: config.meetingMaxRounds,
     meetingRoundTimeoutMinutes: config.meetingRoundTimeoutMinutes,
+    meetingSeatJoinMinutes: config.meetingSeatJoinMinutes,
+    meetingSeatDeliveryMinutes: config.meetingSeatDeliveryMinutes,
     meetingDiscussion: config.meetingDiscussion,
     multipleDocuments: config.multipleDocuments,
     maxSessionTabs: config.maxSessionTabs,
@@ -690,6 +692,8 @@ test('a failed preference save restores the values it changed but not a newer ch
   })
   const before = preferences({ ...DEFAULT_DESKTOP_CONFIG, closeBehavior: 'tray', trayEnabled: true, notifications: true, showCliUsage: true })
   assert.deepEqual(preferenceRollback(before, { ...before, hiddenReviewerSlots: 20 }, { ...before, hiddenReviewerSlots: 20 }), { hiddenReviewerSlots: 12 })
+  const waits = { ...before, meetingSeatJoinMinutes: 6, meetingSeatDeliveryMinutes: 2 }
+  assert.deepEqual(preferenceRollback(before, waits, { ...waits, meetingSeatJoinMinutes: 9 }), { meetingSeatDeliveryMinutes: 3 })
   // Turning the tray off also moved close behavior back to asking.
   const applied = { ...before, trayEnabled: false, closeBehavior: 'ask' as const }
   assert.deepEqual(preferenceRollback(before, applied, applied), { trayEnabled: true, closeBehavior: 'tray' })
@@ -706,6 +710,17 @@ test('a failed preference save restores the values it changed but not a newer ch
   const appliedReviewers = { ...before, reviewerEntries: [{ id: 'new', cli: 'codex' as const }] }
   assert.deepEqual(preferenceRollback(before, appliedReviewers, structuredClone(appliedReviewers)), { reviewerEntries: before.reviewerEntries })
   assert.deepEqual(preferenceRollback(before, appliedReviewers, { ...appliedReviewers, reviewerEntries: [{ id: 'new', cli: 'codex', model: 'edited' }] }), {})
+})
+
+test('meeting seat timeouts default independently on old or invalid saved settings', () => {
+  for (const invalid of [undefined, null, '5', 0, 1.5, 61, NaN, Infinity]) {
+    const join = normalizeDesktopConfig({ meetingSeatJoinMinutes: invalid, meetingSeatDeliveryMinutes: 60 })
+    assert.equal(join.meetingSeatJoinMinutes, 4)
+    assert.equal(join.meetingSeatDeliveryMinutes, 60)
+    const delivery = normalizeDesktopConfig({ meetingSeatJoinMinutes: 1, meetingSeatDeliveryMinutes: invalid })
+    assert.equal(delivery.meetingSeatJoinMinutes, 1)
+    assert.equal(delivery.meetingSeatDeliveryMinutes, 3)
+  }
 })
 
 test('PR reviewer timeout defaults to 45 minutes independently of the meeting timeout', () => {
