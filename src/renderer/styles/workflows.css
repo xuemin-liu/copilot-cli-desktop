@@ -1,0 +1,100 @@
+/* Keep headings in place while their bodies scroll. If even the minimum
+   panel heights won't fit, scroll the group to reach the other sections. */
+.sidebar:not(.sidebar-collapsed) .sidebar-workflows {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 0 1 auto;
+  max-height: 45vh;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.sidebar:not(.sidebar-collapsed) .workspace-list { min-height: 56px; }
+.sidebar-workflows > details, .sidebar-workflows > section {
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid #2b2e35;
+}
+.sidebar-workflows > details[open], .sidebar-workflows > section:has(.needs-you-list) {
+  min-height: 88px;
+  max-height: min(30vh, 320px);
+}
+.sidebar-workflows > section:has([role=status]) { display: block; min-height: auto; max-height: none; }
+.sidebar-workflows > section > [role=status] { margin: 4px 8px; }
+.sidebar-workflows > details::details-content, .needs-you .needs-you-list {
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding-inline: 8px;
+  overflow-wrap: anywhere;
+}
+.sidebar-workflows > section:has([role=status]) .needs-you-list { min-height: 50px; max-height: 16vh; }
+@media (max-height: 400px) {
+  .sidebar:not(.sidebar-collapsed) { padding-block: 2px; }
+  .sidebar-brand { height: 28px; }
+  .sidebar-search { min-height: 24px; margin-block: 1px; }
+  .sidebar-access { padding-block: 0; margin-bottom: 0; }
+  .sidebar-settings { min-height: 26px; }
+}
+.sidebar-workflows > details > summary, .needs-you-heading {
+  flex: none;
+  padding: 6px 8px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.sidebar-workflows > details > summary:hover, .needs-you-heading:hover { background: #2b2e35; }
+.automation-history > li { border-top: 1px solid #343843; padding-top: 8px; }
+.automation-history summary { cursor: pointer; }
+.workflow-automations ul { list-style: none; margin: 4px 0; padding: 0; }
+.workflow-automations li { margin: 8px 0; overflow-wrap: anywhere; }
+.workflow-automations .automation-status { margin: 6px 0; border-left: 2px solid var(--border); padding-left: 8px; }
+.automation-status p { margin: 4px 0; }
+.automation-queue summary { cursor: pointer; font-weight: 600; }
+.automation-queue ol { padding-left: 22px; margin: 4px 0; }
+.automation-queue button, .automation-recovery button { max-width: 100%; text-align: left; overflow-wrap: anywhere; }
+.automation-recovery button { display: block; margin-top: 4px; }
+.automation-history li:focus-within { outline: 1px solid currentColor; outline-offset: 2px; }
+.workflow-automations label, .workflow-followups label { display: block; margin: 6px 0; }
+.workflow-automations input:not([type=checkbox]), .workflow-automations select, .workflow-followups input:not([type=checkbox]) { display: block; width: 100%; min-width: 0; box-sizing: border-box; }
+.workflow-automations .issue-launch-report { margin: 6px 0; padding: 8px; border-left: 2px solid var(--border); overflow-wrap: anywhere; }
+.workflow-automations .automation-limits { margin: 6px 0; padding: 6px; border: 1px solid var(--border); border-radius: 6px; }
+.workflow-automations .automation-limits summary { cursor: pointer; }
+.workflow-automations .automation-limits input[type=checkbox] { display: inline-block; width: auto; vertical-align: middle; }
+.workflow-automations button, .workflow-followups button { white-space: normal; overflow-wrap: anywhere; }
+.workflow-review-start label { display: block; margin: 6px 0; }
+.workflow-review-start input:not([type=checkbox]), .workflow-review-start select {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.workflow-review-start label.workflow-review-consent {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+.workflow-review-consent > input[type=checkbox] {
+  flex: none;
+  width: auto;
+  margin: 2px 0 0;
+}
+.workflow-review-start .workflow-review-consent > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: inherit;
+  opacity: 1;
+}
+.workflow-review-run { overflow-wrap: anywhere; }
+.needs-you-heading { width: 100%; text-align: left; background: transparent; border: 0; border-radius: 0; }
+.needs-you-heading::before { content: '▶'; display: inline-block; width: 14px; font-size: 10px; }
+.needs-you-heading[aria-expanded="true"]::before { content: '▼'; }
+.needs-you-list li + li { margin-top: 3px; }
+.needs-you-list strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.needs-you ul { list-style: none; margin: 4px 0; padding: 0; }
+.needs-you li button { width: 100%; text-align: left; padding: 6px; border-radius: 4px; }
+.needs-you strong, .needs-you span { display: block; overflow-wrap: anywhere; }
+.needs-you span { font-size: 11px; opacity: .8; }
+
+.workflow-tasks p, .workflow-tasks summary, .workflow-tasks button { white-space: normal; overflow-wrap: anywhere; }
+
+.workflow-tasks label { display: block; margin: 6px 0; }
+.workflow-tasks input, .workflow-tasks select { display: block; width: 100%; min-width: 0; box-sizing: border-box; }
+

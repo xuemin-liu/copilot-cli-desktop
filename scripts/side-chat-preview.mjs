@@ -2,6 +2,7 @@
 // Run after `pnpm build`; never included in the packaged application.
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
+import { inlineStyles } from './styles-inline.mjs'
 import { build } from 'esbuild'
 
 const built = await build({
@@ -46,7 +47,7 @@ const built = await build({
 const bundle = built.outputFiles[0].contents
 const files = new Map([
   ['/app.js', { type: 'text/javascript', body: bundle }],
-  ['/styles.css', { type: 'text/css', body: await readFile('src/renderer/styles.css') }],
+  ['/styles.css', { type: 'text/css', body: await inlineStyles() }],
   ['/xterm.css', { type: 'text/css', body: await readFile('dist/src/renderer/xterm.css') }],
   ['/', { type: 'text/html', body: await readFile('src/renderer/index.html') }],
 ])

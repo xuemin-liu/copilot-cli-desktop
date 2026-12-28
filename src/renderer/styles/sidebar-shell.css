@@ -1,0 +1,155 @@
+.sidebar {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 14px 12px 12px;
+  overflow: hidden;
+  border-right: 1px solid #272a32;
+  background: #17191f;
+}
+
+.sidebar-brand {
+  height: 48px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 7px;
+}
+
+.sidebar-collapse-button {
+  width: 26px;
+  height: 26px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #8992a1;
+  font-size: 22px;
+  line-height: 1;
+}
+
+.sidebar-collapse-button:hover {
+  background: #292c34;
+  color: #fff;
+}
+
+.brand-mark,
+.welcome-mark {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  background: linear-gradient(135deg, #7c5cff, #2f9cff);
+  color: white;
+  font-weight: 900;
+  box-shadow: 0 0 20px rgb(90 106 255 / 20%);
+}
+
+.brand-mark {
+  width: 27px;
+  height: 27px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.brand-name {
+  font-size: 17px;
+  font-weight: 750;
+  letter-spacing: -.02em;
+}
+
+.brand-product {
+  padding: 2px 5px;
+  border: 1px solid #505661;
+  border-radius: 4px;
+  color: #b9c0cd;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: .08em;
+}
+
+button {
+  border: 1px solid #343842;
+  border-radius: 8px;
+  background: #22252d;
+  color: #eef2f8;
+  font: inherit;
+  cursor: pointer;
+}
+
+button:hover {
+  background: #2a2e38;
+}
+
+button:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+
+.sidebar-section-heading {
+  min-height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 6px 0 5px;
+  color: #a9b0bd;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+/* The label gives way first so no action button is ever clipped off the edge. */
+.sidebar-section-heading > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-heading-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+
+.icon-button {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #9ca4b3;
+  font-size: 17px;
+}
+
+.icon-button:hover {
+  background: #292c34;
+  color: white;
+}
+
+.session-navigation {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.session-navigation .icon-button {
+  width: 22px;
+  height: 24px;
+}
+
+.session-navigation .icon-button:disabled {
+  background: transparent;
+  color: #9ca4b3;
+  cursor: default;
+}
+
+.workspace-list {
+  flex: 1;
+  min-height: 0;
+  padding: 6px 0 16px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
