@@ -16541,13 +16541,7 @@ for (const cli of ['copilot', 'codex'] as const) test(`a new pull request starts
   assert.equal(h.reviewSlots(project.id), 0)
 }))
 
-test('WSL issue delivery wakes on a saved limit increase and refunds a decrease during setup before creating a worktree',async()=>fixture(async(h,directory)=>{
-  const {project,active,rules,answers,asked,github,tip}=await linuxReviews(h,directory)
-  const reviewers=h.concurrentReviewerHelpersForTest()
-  h.createTestWindow()
-  const limit=(hiddenReviewerSlots:number)=>h.requestSettings('desktop-settings:update-preferences',{hiddenReviewerSlots,trayEnabled:false})
-  await limit(2)
-  reviewers.fillHiddenSlots(active.id,directory,2)
+async function automaticWslIssue({ project, rules, answers, github }: Awaited<ReturnType<typeof linuxReviews>>, action: 'delivery' | 'investigation') {
   let assigned=false
   const issue={number:1,repository_url:'https://api.github.com/repos/owner/repo',title:'Bug',assignees:[{id:8}],state:'open',updated_at:new Date().toISOString()}
   const api=async(path:string)=>{
@@ -16558,15 +16552,58 @@ test('WSL issue delivery wakes on a saved limit increase and refunds a decrease 
     return github.api(path)
   }
   answers['workflow-read']=async({path})=>({owner:'f'.repeat(64),data:await api(String(path))})
+  await rules.configure(project.id, 'owner/repo', 'assigned-issue', ['assigner'], undefined,
+    action === 'delivery' ? { cli: 'copilot', model: 'model', reasoningEffort: 'high' } : undefined)
+  const rule = rules.rules()[0]!
+  await rules.setMode(rule.id, 'automatic', rule.revision)
+  assigned = true
+}
+
+for (const [action, operation, git] of [
+  ['delivery', 'revision', 'rev-parse'], ['delivery', 'status', 'status'], ['investigation', 'branch', 'symbolic-ref'],
+] as const) test(`WSL issue ${action} explains the required checkout when Git ${git} detects a mismatch`, async () => fixture(async (h, directory) => {
+  const linux = await linuxReviews(h, directory)
+  const { rules, answers, asked, tip } = linux
+  await automaticWslIssue(linux, action)
+  answers['rule-preflight'] = () => ({ repository: 'owner/repo', start: tip })
+  answers['workflow-checkout'] = () => { throw h.checkoutFailure(operation, 'invalid', 30_000, 47) }
+  await rules.tick()
+  const [preview] = rules.previews()
+  assert.equal(preview?.state, 'preview')
+  assert.equal(preview.refusal, `Git ${git} found an invalid checkout after 47 ms (limit 30 s). `
+    + 'In WSL, use a clean checkout of the default branch at the current GitHub revision.')
+  assert.deepEqual(asked.map(call => call.op), ['rule-preflight', 'workflow-checkout'])
+  assert.equal(rules.rules()[0]!.dayLaunches, 0)
+  assert.equal(rules.rules()[0]!.launches, 0)
+  assert.equal(h.spawns.length, 0)
+}))
+
+test('WSL issue checkout timeout keeps the advice about Git timeouts', async () => fixture(async (h, directory) => {
+  const linux = await linuxReviews(h, directory)
+  const { rules, answers, tip } = linux
+  await automaticWslIssue(linux, 'delivery')
+  answers['rule-preflight'] = () => ({ repository: 'owner/repo', start: tip })
+  answers['workflow-checkout'] = () => { throw h.checkoutFailure('status', 'timeout', 30_000, 30_013) }
+  await rules.tick()
+  assert.equal(rules.previews()[0]?.refusal, 'Git status timed out after 30013 ms (limit 30 s). Check the Git timeouts in Automation & Review')
+  assert.equal(rules.rules()[0]!.dayLaunches, 0)
+  assert.equal(h.spawns.length, 0)
+}))
+
+test('WSL issue delivery wakes on a saved limit increase and refunds a decrease during setup before creating a worktree',async()=>fixture(async(h,directory)=>{
+  const linux=await linuxReviews(h,directory)
+  const {active,rules,answers,asked,tip}=linux
+  const reviewers=h.concurrentReviewerHelpersForTest()
+  h.createTestWindow()
+  const limit=(hiddenReviewerSlots:number)=>h.requestSettings('desktop-settings:update-preferences',{hiddenReviewerSlots,trayEnabled:false})
+  await limit(2)
+  reviewers.fillHiddenSlots(active.id,directory,2)
+  await automaticWslIssue(linux,'delivery')
   answers['workflow-checkout']=()=>true
   answers['rule-preflight']=async()=>{
     await limit(1)
     return {repository:'owner/repo',start:tip}
   }
-  await rules.configure(project.id,'owner/repo','assigned-issue',['assigner'],undefined,{cli:'copilot',model:'model',reasoningEffort:'high'})
-  const rule=rules.rules()[0]!
-  await rules.setMode(rule.id,'automatic',rule.revision)
-  assigned=true
   rules.start()
   const refusal=()=>rules.previews()[0]?.refusal??''
   await waitFor(refusal,value=>/2\/2 hidden reviewer slots/.test(value),'waiting before Linux setup')

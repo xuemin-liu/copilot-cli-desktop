@@ -568,7 +568,12 @@ async function launchLinuxAutomation(project:WorkspaceProfile, rule:AutomationRu
       throw ruleRefused(new RuleRefusal(delivery && problem === 'skill' ? 'delivery-skill' : problem))
     }
     if (result.repository !== repository || result.start !== event.head) throw new Error('Wrong checkout')
-    await check(client,event.branch)
+    // Only the original checkout needs the default branch. The final check runs on the new task branch.
+    await check(client,event.branch).catch(error => {
+      if (!(error instanceof CheckoutFailure) || error.diagnostic.reason !== 'invalid') throw error
+      const help = ' In WSL, use a clean checkout of the default branch at the current GitHub revision.'
+      throw new AutomationLaunchRefused(error.message + help, 'start', error.diagnostic)
+    })
     await recheck()
   } catch(error) {
     if (error instanceof AutomationLaunchRefused) throw error
