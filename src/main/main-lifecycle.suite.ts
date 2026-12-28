@@ -11657,26 +11657,29 @@ for (const where of ['host', 'wsl'] as const) {
     assert.deepEqual(spawn.written.slice(1), ['\r'])
   }))
 
-  for (const approval of ['an earlier quoted approval', 'a live approval']) {
-    const live = approval === 'a live approval'
-    test(`Line Ask waits for a split repaint with ${approval} (${where})`, async () => fixture(async (h, directory) => {
-      const { id, spawn, draw, typed, question } = await notesPanel(h, directory)
-      if (where === 'wsl') h.simulateLinuxPrompt(id, async () => null, true)
-      const outcome = question()
-      await typed()
-      const transcript = live ? 'Allow this command? [y/n]\r\n' : 'Why does it say Do you want to proceed?\r\nThat is an old message.\r\n'
-      spawn.emitData('\x1b[?2026h')
-      draw([], '/ commands', transcript)
-      await pause(150)
-      assert.equal((await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.status, 'approval-needed')
-      assert.equal(spawn.written.length, 1)
-      const rows = spawn.written[0]!.slice(6, -6).replace(/\s+/g, ' ').match(/.{1,70}/g)!
-      draw(rows.slice(-6), '@ files/sessions', transcript)
-      spawn.emitData('\x1b[?2026l')
-      assert.equal((await outcome).result, live ? 'unconfirmed' : 'sent')
-      assert.deepEqual(spawn.written.slice(1), live ? [] : ['\r'])
-      assert.equal((await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.status, live ? 'approval-needed' : 'running')
-    }))
+  for (const repaint of ['synchronized', 'empty box', 'transcript only']) {
+    for (const approval of ['an earlier quoted approval', 'a live approval']) {
+      const live = approval === 'a live approval'
+      test(`Line Ask waits for a split repaint with ${approval} (${where}, ${repaint})`, async () => fixture(async (h, directory) => {
+        const { id, spawn, draw, typed, question } = await notesPanel(h, directory)
+        if (where === 'wsl') h.simulateLinuxPrompt(id, async () => null, true)
+        const outcome = question()
+        await typed()
+        const transcript = live ? 'Allow this command? [y/n]\r\n' : 'Why does it say Do you want to proceed?\r\nThat is an old message.\r\n'
+        if (repaint === 'synchronized') spawn.emitData('\x1b[?2026h')
+        if (repaint === 'transcript only') spawn.emitData('\x1b[2J\x1b[H' + transcript)
+        else draw([], '/ commands', transcript)
+        await pause(150)
+        assert.equal((await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.status, 'approval-needed')
+        assert.equal(spawn.written.length, 1)
+        const rows = spawn.written[0]!.slice(6, -6).replace(/\s+/g, ' ').match(/.{1,70}/g)!
+        draw(rows.slice(-6), '@ files/sessions', transcript)
+        if (repaint === 'synchronized') spawn.emitData('\x1b[?2026l')
+        assert.equal((await outcome).result, live ? 'unconfirmed' : 'sent')
+        assert.deepEqual(spawn.written.slice(1), live ? [] : ['\r'])
+        assert.equal((await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.status, live ? 'approval-needed' : 'running')
+      }))
+    }
   }
 
   for (const echo of ['visible', 'delayed', 'split', 'clipped']) {

@@ -160,10 +160,14 @@ export class PtySession extends EventEmitter {
   get copilotQuestionStep() { return (this.screen ?? this.composerScreen)?.copilotQuestionStep ?? null }
   get copilotInputFrame() { return this.screen?.copilotInputFrame ?? null }
   private get approvalFrame() { return this.composerScreen?.copilotInputFrame ?? this.copilotInputFrame }
-  /** Synchronized output can finish before the activity sampler classifies the new prompt. */
-  get copilotPromptUnsettled(): boolean {
+  /** A split repaint can show an old quote alone or above an empty box. This only permits waiting. */
+  get copilotApprovalEchoPending(): boolean {
     const screen = this.composerScreen ?? this.screen
-    return !!screen && (screen.activity === null || screen.currentRows() === null)
+    if (!screen) return false
+    if (screen.activity === null) return true
+    const frame = this.approvalFrame
+    const outside = frame?.outside ?? screen.currentRows()?.join('\n')
+    return outside === undefined || (detectApprovalPrompt(outside) && !approvalOutsideIdleComposer(outside, frame?.controls ?? ''))
   }
   get copilotApprovalOutsidePrompt(): boolean {
     const frame = this.approvalFrame
