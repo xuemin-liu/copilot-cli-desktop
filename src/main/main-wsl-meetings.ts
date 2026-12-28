@@ -348,6 +348,9 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
     delivery.authorized(request.prompt, tabForLaunch()?.lastSessionId, profile.id, request.action === 'start' ? request.retryOf : undefined)
   const failure = (message: string) => ({ ok: false, message })
   const status = (review: TempReviewerGroup) => ({ ok: true, message: wslPrStatus(tempGroupStatusPayload(review)) })
+  // The check right before a merge comes after the reviewers exited. Only this launch's own approved run qualifies.
+  const recheck = (request: WslPrAction, tabId: string) => request.action === 'finish' && group?.stage === 'ended'
+    && group.outcome === 'approved' && tempReviewers.latestForHost(tabId) === group
   const closed = 'There is no active PR review for this WSL launch.'
   const invalid = 'Desktop could not verify this open, same-repository pull request and both exact commits. Check the forge, Git panels, account and reviewers in Desktop.'
   return {
@@ -360,10 +363,11 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
         if (request.prompt.intent === 'deliver-pr' && (!grantFor(request) || !planned())) {
           return 'The delivery review needs a positive vote on the matching proposal in the same /deliver-pr turn.'
         }
-      } else if (!group || group.stage === 'ended' || tempReviewers.activeForHost(tab.id) !== group) return closed
+      } else if (!recheck(request, tab.id) && (!group || group.stage === 'ended' || tempReviewers.activeForHost(tab.id) !== group)) return closed
       // A question about a review that ends meanwhile goes away with it.
       const asking = request.action === 'start' ? null : group
-      const open = () => current() && (asking === null || (group === asking && asking.stage !== 'ended' && tempReviewers.activeForHost(tab.id) === asking))
+      const open = () => current() && (asking === null || (group === asking
+        && (recheck(request, tab.id) || (asking.stage !== 'ended' && tempReviewers.activeForHost(tab.id) === asking))))
       if (request.action === 'start' || request.action === 'round') {
         const url = request.action === 'start' ? request.pr : group!.prUrl
         const pull = url && wslPull(url)
@@ -438,11 +442,11 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
       if (request.action === 'wait') await waitGroupTempReviewers(group, request.seconds, signal)
       else if (request.action === 'status') group.lastObservedHostSettledKey = tempReviewers.settledStateKey(group)
       else {
-        if (tempReviewers.activeForHost(tab.id) !== group) return failure(closed)
+        if (!recheck(request, tab.id) && tempReviewers.activeForHost(tab.id) !== group) return failure(closed)
         const result = await finishGroupTempReviewers(group, request.action === 'finish' ? 'approved' : request.action === 'stop' ? 'stopped' : 'round-limit',
           request.action === 'round-limit' ? { recordId: request.recordId,
             ...(request.blockingHead ? { blockingHead: request.blockingHead } : {}) } : {}, current)
-        if (!result.ok) return failure('Check the current reviewer verdicts, exact head and base, and required PR evidence in Desktop before finishing.')
+        if (!result.ok) return failure(result.reason ?? 'Check the current reviewer verdicts, exact head and base, and required PR evidence in Desktop before finishing.')
       }
       return status(group)
     },

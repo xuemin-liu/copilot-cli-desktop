@@ -262,6 +262,7 @@ import {
   resolveTrustedForgeEndpoint,
   resolveVerifiedForgeKind,
 } from './pr-forge-evidence.js'
+import type { TargetAdvance } from './pr-review-retention.js'
 import {
   type TempReviewerGroup,
   TempReviewerRegistry,
@@ -2010,10 +2011,14 @@ export const stripRetention: StripRetention = new StripRetention()
 
 export async function loadForgeEvidenceForGroup(
   group: Pick<TempReviewerGroup, 'origin' | 'prNumber' | 'prUrl' | 'repository' | 'projectPath'>,
-  options: { metadataOnly?: boolean; liveBranchTips?: boolean } = {},
-): Promise<{ supported: true; snapshot: ForgePullEvidenceSnapshot } | { supported: false }> {
+  options: { metadataOnly?: boolean; liveBranchTips?: boolean; advancedFrom?: string } = {},
+): Promise<{ supported: true; snapshot: ForgePullEvidenceSnapshot; advance?: TargetAdvance } | { supported: false }> {
   const linux = linuxPulls.get(group as TempReviewerGroup)
-  if (linux) return { supported: true, snapshot: (await refreshLinuxPull(linux, options.metadataOnly, options.liveBranchTips)).snapshot }
+  if (linux) {
+    // Only the Linux worker can inspect the Linux checkout, so its answer comes with the same read.
+    const { snapshot, advance } = await refreshLinuxPull(linux, options.metadataOnly, options.liveBranchTips, options.advancedFrom)
+    return { supported: true, snapshot, ...(advance ? { advance } : {}) }
+  }
   const allowHttpOrigin = explicitHttpOriginFromGitOrigin(group.origin)
   let endpoint: ParsedForgeEndpoint | null = resolveTrustedForgeEndpoint({
     origin: group.origin,

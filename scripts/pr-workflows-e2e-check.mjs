@@ -249,6 +249,8 @@ class AgyStub {
   const userData = join(directory, 'userdata')
   app.setPath('userData', userData)
 
+  // A covered or locked screen must not stop the windows from painting.
+  app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion')
   const prompts = []
   dialog.showMessageBox = async (...args) => {
     prompts.push(args.at(-1)?.title)
@@ -322,6 +324,7 @@ class AgyStub {
           number: 12,
           state: 'open',
           merged: false,
+          mergeable: true,
           user: { id: 7, login: 'e2e-user' },
           head: { ref: 'feat/gitea-pr-12', sha: giteaHead, repo: { id: 42, full_name: 'daq/daq-service' } },
           base: { ref: 'main', sha: reportedBase, repo: { id: 42, full_name: 'daq/daq-service' } },
@@ -802,13 +805,56 @@ class AgyStub {
     // Verify worktree was reused cleanly on Round 2 (same checkout path, updated to head2Sha)!
     assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath1, encoding: 'utf8', stdio: 'pipe' }).trim(), head2Sha, 'reused Round 1 worktree cleanly at head2Sha')
 
-    // A changed startup configuration is rejected before changing rounds.
-    giteaBase = mergeBaseSha
+    // The target branch advances twice without a conflict, then once with one.
+    const advanceMain = async (from, file, text) => {
+      const inLinked = (...args) => git('-C', linked, ...args)
+      inLinked('checkout', '-q', '--detach', from)
+      await writeFile(join(linked, file), text)
+      inLinked('add', file)
+      inLinked('commit', '-q', '-m', 'advance main: ' + file)
+      return inLinked('rev-parse', 'HEAD')
+    }
+    const cleanBase = await advanceMain(baseSha, 'clean-one.ts', 'export const one = 1\n')
+    const cleanerBase = await advanceMain(cleanBase, 'clean-two.ts', 'export const two = 2\n')
+    const conflictBase = await advanceMain(cleanerBase, 'service.ts', 'export const version = 99\n')
+    const LABEL = 'Require re-review when the target branch advances without conflicts'
+    await ui('window.copilotDesktop.openSettings()')
+    let rereviewSettings
+    for (let attempt = 0; attempt < 120 && !rereviewSettings; attempt++) {
+      rereviewSettings = BrowserWindow.getAllWindows().find((window) => window.webContents.getURL().endsWith('settings.html'))
+      if (!rereviewSettings) await delay(100)
+    }
+    assert.ok(rereviewSettings)
+    const checkbox = (action) => rereviewSettings.webContents.executeJavaScript(`(async () => {
+      for (let i = 0; i < 100; i++) {
+        const label = [...document.querySelectorAll('label')].find((item) => item.textContent.trim() === ${JSON.stringify(LABEL)})
+        const input = label?.querySelector('input[type=checkbox]')
+        if (input) { ${action}; return input.checked }
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      throw new Error('The re-review checkbox is missing')
+    })()`)
+    const setRereview = async (value) => {
+      if (await checkbox('') !== value) await checkbox('label.scrollIntoView({ block: "center" }); input.click()')
+      for (let i = 0; i < 100; i++) {
+        const saved = (await readDesktopConfig(join(userData, 'desktop.json'))).rereviewOnTargetAdvance
+        if (saved === value && await checkbox('') === value) return
+        await delay(50)
+      }
+      assert.fail('The re-review setting was not saved as ' + value)
+    }
+    assert.equal(await checkbox(''), false, 'off by default')
+    await setRereview(true)
+    await writeFile(join(out, 'settings-rereview.png'), (await rereviewSettings.webContents.capturePage()).toPNG())
+
+    // On: a clean advance needs a fresh round. A changed startup configuration is rejected before changing rounds.
+    giteaBase = cleanBase
     const staleFinish = await callReviewerTool('pr_reviewers_finish', { outcome: 'approved' })
     assert.equal(staleFinish.isError, true, 'an approved round must be invalidated by a moving target')
     giteaBase = baseSha
     const restoredFinish = await callReviewerTool('pr_reviewers_finish', { outcome: 'approved' })
     assert.equal(restoredFinish.isError, true, 'returning to the original target must not revive obsolete approvals')
+    await setRereview(false)
     await mkdir(join(repo, '.claude'), { recursive: true })
     await writeFile(join(repo, '.claude', 'settings.json'), '{}\n')
     git('add', '.claude/settings.json')
@@ -835,7 +881,8 @@ class AgyStub {
     }
     assert.equal(round3Approved, true, 'both seats approve the corrected revision')
 
-    // 3d. Finish review group as 'approved' (passes live Gitea verification) and verify hidden tabs + detached worktree are cleaned up!
+    // 3d. Finish review group as 'approved' (passes live Gitea verification, although main advanced cleanly) and verify hidden tabs + detached worktree are cleaned up!
+    giteaBase = cleanBase
     const finishRes = await mcpPost(
       mcpUrl,
       {
@@ -851,6 +898,28 @@ class AgyStub {
     assert.equal(finishPayload.done, true)
     assert.equal(finishPayload.group.outcome, 'approved')
     assert.equal(finishPayload.roundLimit.atLimit, true, 'approval is still available in the final allowed round')
+    assert.equal(finishPayload.group.base, baseSha, 'the reviewed base stays')
+    assert.deepEqual(finishPayload.retainedReview, { reviewedHead: head3Sha, reviewedBase: baseSha, liveBase: cleanBase })
+
+    // The check right before a merge, after the reviewers exited.
+    const recheck = () => callReviewerTool('pr_reviewers_finish', { outcome: 'approved' })
+    giteaBase = cleanerBase
+    const keptReview = await recheck()
+    assert.equal(keptReview.isError, undefined, keptReview.content[0].text)
+    assert.equal(JSON.parse(keptReview.content[0].text).retainedReview.liveBase, cleanerBase)
+    await setRereview(true)
+    const strict = await recheck()
+    assert.equal(strict.isError, true)
+    assert.match(strict.content[0].text, /Settings require a fresh review/)
+    await setRereview(false)
+    assert.equal((await recheck()).isError, undefined, 'the setting is read at each check')
+    giteaBase = conflictBase
+    const conflicted = await recheck()
+    assert.equal(conflicted.isError, true)
+    assert.match(conflicted.content[0].text, /conflicts with it/)
+    giteaBase = cleanerBase
+    assert.equal((await recheck()).isError, true, 'a conflict voids the kept review for good')
+    giteaBase = baseSha
 
     const finalState = await getState()
     assert.equal(

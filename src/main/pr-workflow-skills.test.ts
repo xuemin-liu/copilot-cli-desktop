@@ -336,10 +336,24 @@ test('deliver-pr brings in a moved target by merging it, within the review, and 
   assert.match(section, /confirm that another review round is available/)
   assert.match(section, /Never rebase, force-push or commit to the target/)
   assert.match(section, /git merge --abort.*leave the PR open and ask the person/)
-  assert.match(section, /including a moved base without a conflict/)
+  assert.match(section, /`rereviewOnTargetAdvance`/)
+  assert.match(section, /\*\*Off\*\* \(`false`, the default\).*Desktop checks the live PR, history, exact merge and approvals/)
+  assert.match(section, /\*\*On\*\* \(`true`\), or a status without the field: a moved base needs approvals for the live head and base/)
+  assert.match(section, /Never describe the new target commits as independently reviewed/)
+  assert.match(section, /call `pr_reviewers_finish` with `approved` again immediately before every merge attempt/)
+  assert.match(section, /If Desktop no longer has the run, the live base must equal the reviewed base exactly/)
+  assert.match(section, /Integrating the target changes the head, so it always needs a fresh review/)
   assert.match(section, /In native Copilot and WSL the delivery authorization is already used/)
   // Both gates point at it.
   assert.equal(guide.split('**When the target branch moves**').length - 1, 2)
+})
+
+test('review-and-fix-pr follows the re-review setting when only the base moved', async () => {
+  const guide = await readFile(join(BUNDLED_PR_TOOLS, 'skills', 'review-and-fix-pr', 'SKILL.md'), 'utf8')
+  assert.match(guide, /only the base moved, try `pr_reviewers_finish\(outcome: "approved"\)` first when `rereviewOnTargetAdvance` is `false`/)
+  assert.match(guide, /Base moved, head unchanged, every seat approved.*every approval is still live.*were not independently reviewed/)
+  assert.match(guide, /Base moved, new round needed.*`true` or absent.*earlier approvals stop counting/)
+  assert.match(guide, /never turns a stopped or round-limit run into an approval/)
 })
 
 test('author fixes verified blockers before one linked review and stops at a second blocking handoff', async () => {

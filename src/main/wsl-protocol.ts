@@ -55,6 +55,8 @@ export interface PullCheck {
   pin: CodePin
   snapshot: ForgePullEvidenceSnapshot
   inspection?: Awaited<ReturnType<typeof import('./pr-review-launch.js').inspectReviewCommitAgentConfigs>>
+  /** Present when the live target is not the requested base, or the last accepted tip was already past it. */
+  advance?: import('./pr-review-retention.js').TargetAdvance
 }
 
 export const MAX_LINUX_REVIEW_STEPS = 12
@@ -269,7 +271,7 @@ export type WslRequest =
   | { op: 'reviewer-open'; pin: LinuxReviewPin; local: LocalReview; reviewer: ReviewerEntry }
   | { op: 'reviewer-open'; code: CodePin | null; reviewer: ReviewerEntry; hostHead?: string }
   | { op: 'code-pin'; target?: DeliveryTarget; beforePush?: CodePin }
-  | { op: 'pull-check'; pull: LinuxPull; inspect?: boolean; metadata?: boolean; handoff?: boolean }
+  | { op: 'pull-check'; pull: LinuxPull; inspect?: boolean; metadata?: boolean; handoff?: boolean; advancedFrom?: string }
   | { op: 'workflow-pull-check'; pull: LinuxPull }
   | { op: 'pull-publish'; pull: LinuxPull; actor: string; body: string }
   | { op: 'reviewer-turn'; turn: LinuxReviewTurn }

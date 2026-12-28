@@ -516,6 +516,7 @@ function settingsPreferences(): DesktopPreferences {
     prVerificationMode: desktopConfig.prVerificationMode,
     prReviewMaxRounds: desktopConfig.prReviewMaxRounds,
     prReviewerTimeoutMinutes: desktopConfig.prReviewerTimeoutMinutes,
+    rereviewOnTargetAdvance: desktopConfig.rereviewOnTargetAdvance,
     minorFindingDeferral: desktopConfig.minorFindingDeferral,
     minorFindingDeferralRounds: desktopConfig.minorFindingDeferralRounds,
     showCliUsage: desktopConfig.showCliUsage,
@@ -632,6 +633,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     'prVerificationMode',
     'prReviewMaxRounds',
     'prReviewerTimeoutMinutes',
+    'rereviewOnTargetAdvance',
     'minorFindingDeferral',
     'minorFindingDeferralRounds',
     'showCliUsage',
@@ -672,6 +674,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     || ('prReviewRoundLimit' in values && typeof values.prReviewRoundLimit !== 'boolean')
     || ('prVerificationMode' in values && !isPrVerificationMode(values.prVerificationMode))
     || ('prReviewerTimeoutMinutes' in values && !isPrReviewerTimeoutMinutes(values.prReviewerTimeoutMinutes))
+    || ('rereviewOnTargetAdvance' in values && typeof values.rereviewOnTargetAdvance !== 'boolean')
     || ('prReviewMaxRounds' in values && !isPrReviewMaxRounds(values.prReviewMaxRounds))
     || ('minorFindingDeferral' in values && typeof values.minorFindingDeferral !== 'boolean')
     || ('minorFindingDeferralRounds' in values && !isMinorDeferralRounds(values.minorFindingDeferralRounds))
@@ -781,6 +784,8 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     if (typeof values.prReviewRoundLimit === 'boolean') desktopConfig.prReviewRoundLimit = values.prReviewRoundLimit
     if (isPrVerificationMode(values.prVerificationMode)) desktopConfig.prVerificationMode = values.prVerificationMode
     if (isPrReviewerTimeoutMinutes(values.prReviewerTimeoutMinutes)) desktopConfig.prReviewerTimeoutMinutes = values.prReviewerTimeoutMinutes
+    // Read at each finish and pre-merge check, so it applies to reviews already running.
+    if (typeof values.rereviewOnTargetAdvance === 'boolean') desktopConfig.rereviewOnTargetAdvance = values.rereviewOnTargetAdvance
     if (isPrReviewMaxRounds(values.prReviewMaxRounds)) desktopConfig.prReviewMaxRounds = values.prReviewMaxRounds
     // Read as each new review round is sent, so it applies to running reviews and meetings from their next round.
     if (typeof values.minorFindingDeferral === 'boolean') desktopConfig.minorFindingDeferral = values.minorFindingDeferral

@@ -213,6 +213,19 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
   assert.ok(validLinuxPull({ ...pull, base }, live, checked.snapshot))
   assert.ok(!validLinuxPull(pull, live, checked.snapshot))
   assert.equal((await run({ ...handoff, metadata: true }) as PullCheck).pin.base, base)
+  assert.equal(live.advance, undefined, 'only an approval check asks')
+  // The Linux checkout itself judges the advance, beside the evidence of the same read.
+  const advanced = async (from: string) => (await run({ ...handoff, advancedFrom: from }) as PullCheck).advance
+  assert.deepEqual(await advanced(pull.base), { ancestry: 'ancestor', merge: 'clean' })
+  await assert.rejects(advanced('main'), /Invalid target branch commit/)
+  const accepted = base
+  base = await commit('fix.txt', 'conflicting')
+  assert.deepEqual(await advanced(accepted), { ancestry: 'ancestor', merge: 'conflict' })
+  base = pull.base
+  assert.deepEqual(await advanced(accepted), { ancestry: 'rewritten', merge: 'unknown' }, 'back at the reviewed base after it moved')
+  assert.equal(await advanced(pull.base), undefined, 'the reviewed base needs no check')
+  base = 'e'.repeat(40)
+  assert.deepEqual(await advanced(accepted), { ancestry: 'missing', merge: 'unknown' })
   await assert.rejects(run({ ...handoff, pull: { ...pull, target: { ...target, base: 'other' } } }), /identity/)
   assert.equal(notes.length, 1)
 })

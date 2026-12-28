@@ -686,6 +686,7 @@ test('a failed preference save restores the values it changed but not a newer ch
     prReviewRoundLimit: config.prReviewRoundLimit,
     prReviewMaxRounds: config.prReviewMaxRounds,
     prReviewerTimeoutMinutes: config.prReviewerTimeoutMinutes,
+    rereviewOnTargetAdvance: config.rereviewOnTargetAdvance,
     minorFindingDeferral: config.minorFindingDeferral,
     minorFindingDeferralRounds: config.minorFindingDeferralRounds,
     showCliUsage: config.showCliUsage,
@@ -743,6 +744,20 @@ test('the PR review round limit defaults to nine and persists opt-out and a cust
     const saved = await readDesktopConfig(filename)
     assert.equal(saved.prReviewRoundLimit, false)
     assert.equal(saved.prReviewMaxRounds, 3)
+  })
+})
+
+test('re-review on a target advance is off unless it was explicitly turned on', async () => {
+  assert.equal(DEFAULT_DESKTOP_CONFIG.rereviewOnTargetAdvance, false)
+  for (const invalid of [undefined, null, 'true', 1, {}]) {
+    assert.equal(normalizeDesktopConfig({ rereviewOnTargetAdvance: invalid }).rereviewOnTargetAdvance, false)
+  }
+  await withTempFile(async filename => {
+    await writeFile(filename, JSON.stringify({ prReviewMaxRounds: 5 }))
+    const config = await readDesktopConfig(filename)
+    assert.equal(config.rereviewOnTargetAdvance, false, 'an existing installation without the setting')
+    await writeDesktopConfig(filename, { ...config, rereviewOnTargetAdvance: true })
+    assert.equal((await readDesktopConfig(filename)).rereviewOnTargetAdvance, true)
   })
 })
 

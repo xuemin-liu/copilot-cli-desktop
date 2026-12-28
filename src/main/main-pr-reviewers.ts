@@ -30,6 +30,13 @@ import {
   linuxVerdict,
   validLinuxPull,
 } from './wsl-verdict.js'
+import {
+  confirmLivePair,
+  inspectTargetAdvance,
+  requireCleanAdvance,
+  retentionAdvice,
+  RetentionRefused,
+} from './pr-review-retention.js'
 import type { WslClient } from './wsl-client.js'
 import {
   mkdir,
@@ -60,6 +67,7 @@ import {
   resolveTrustedForgeEndpoint,
   resolveVerifiedForgeKind,
   reviewOriginMatchesPull,
+  type ForgePullEvidenceSnapshot,
   verifySeatOutcomeFromSnapshot,
 } from './pr-forge-evidence.js'
 import {
@@ -832,11 +840,12 @@ export function tempGroupStatusPayload(group: TempReviewerGroup, hostKey?: strin
   // The author's view of the minor-finding deferral: null while the setting is off.
   const afterRounds = minorDeferralRounds(desktopConfig)
   const minorDeferral = afterRounds === null ? null : { afterRounds, active: minorDeferralActive(afterRounds, group.round) }
-  return JSON.stringify({ ...parsed, minorDeferral, ...(hostKey ? { hostKey } : {}) })
+  return JSON.stringify({ ...parsed, minorDeferral, rereviewOnTargetAdvance: desktopConfig.rereviewOnTargetAdvance, ...(hostKey ? { hostKey } : {}) })
 }
 
-export async function refreshLinuxPull(guard: WslReviewGuard, metadata = false, handoff = false) {
-  const result = await (await guard.client()).call({ op: 'pull-check', pull: guard.pull, metadata, handoff })
+export async function refreshLinuxPull(guard: WslReviewGuard, metadata = false, handoff = false, advancedFrom?: string) {
+  const result = await (await guard.client()).call({ op: 'pull-check', pull: guard.pull, metadata, handoff,
+    ...(advancedFrom ? { advancedFrom } : {}) })
   // Status and handoff can observe movement. The worker still checks bound refs, origin and identity.
   const expected = handoff ? { ...guard.pull, head: result.snapshot.head, base: result.snapshot.base } : guard.pull
   if (!validLinuxPull(expected, result, guard.checked.snapshot)) throw new Error('The Linux pull request or account changed.')
@@ -1681,74 +1690,133 @@ async function verifyTempReviewerRoundLimitRecord(group: TempReviewerGroup, opti
   }
 }
 
-export async function finishGroupTempReviewers(group: TempReviewerGroup, outcome: PrReviewerFinishOutcome, options: PrReviewerFinishOptions = {}, wslCurrent?: () => boolean): Promise<MeetingResponse> {
+/** Everything the PR host must still show for each required seat's approval of the pair it reviewed. */
+function requireLiveApprovals(group: TempReviewerGroup, snapshot: ForgePullEvidenceSnapshot): void {
+  const liveClaimed = new Set<string>(group.priorRoundClaimedKeys)
+  for (const seat of group.requiredSeats.values()) {
+    if (linuxPulls.has(group)) {
+      const post = linuxPosts.get(seat)
+      if (!post || post.generation !== seat.generation || post.round !== group.round || !seat.submittedReceipt
+        || !exactLinuxPost(snapshot, seat.submittedReceipt.remoteId, post.body)) {
+        throw new Error('Linux reviewer evidence was changed or removed.')
+      }
+    }
+    const verified = verifySeatOutcomeFromSnapshot({
+      snapshot,
+      tag: seat.tag,
+      requireExactReviewerTags: group.requireExactReviewerTags,
+      head: group.head,
+      base: group.base,
+      baseMovedInGroup: group.baseMovedInGroup,
+      roundStartedAtMs: seat.roundStartedAt,
+      marker: group.marker,
+      claimedEvidenceKeys: liveClaimed,
+      receipt: seat.submittedReceipt,
+    })
+    if (!verified || verified.verdict !== 'approved') {
+      throw new Error(`Live verification on the PR host could not confirm a current-head approval from ${seat.label} at ${group.head.slice(0, 12)} (with zero open findings in this round).`)
+    }
+    for (const k of verified.claimedKeys) liveClaimed.add(k)
+  }
+}
+
+/**
+ * Verify an approval against the live PR, either to finish the run or, for a run that already ended as approved, right
+ * before the merge. Returns the target tip it was accepted for, or null on a host Desktop cannot verify.
+ */
+async function verifyApprovedReview(group: TempReviewerGroup, options: PrReviewerFinishOptions, wsl: boolean): Promise<string | null> {
+  const ended = group.stage === 'ended'
+  if (group.obsolete) throw new ReviewMoved(group.obsolete)
+  // Throws the exact refusal without tearing down seats.
+  if (ended ? !tempReviewers.approvalHeld(group) : !tempReviewers.allApprovedCurrentHead(group)) tempReviewers.finishByHost(group.id, 'approved')
+  const settled = tempReviewers.settledStateKey(group)
+  const requireSameState = () => {
+    if (tempReviewers.settledStateKey(group) !== settled) throw new Error('The review state changed. Read the latest verdicts and retry.')
+  }
+  const from = group.acceptedBase ?? group.base
+  const linux = linuxPulls.has(group)
+  const loaded = await loadForgeEvidenceForGroup(group, { liveBranchTips: true, advancedFrom: from })
+  requireSameState()
+  reviewRefs(group, loaded)
+  if (wsl && (!loaded.supported || !loaded.snapshot.sameRepo || loaded.snapshot.merged)) {
+    throw new Error('Could not verify this WSL pull request.')
+  }
+  if (!loaded.supported) {
+    if (group.requireExactReviewerTags && !options.confirmedRemoteTags) {
+      throw new Error('Desktop only has receipts for this PR host. Verify every required reviewer tag on the PR host, then confirm with confirmed_remote_tags: true.')
+    }
+    return null
+  }
+  const { snapshot } = loaded
+  const live = { head: snapshot.head, base: snapshot.base }
+  if (live.head !== group.head) throw new ReviewMoved(revisionChange(group, live)!)
+  const advanced = live.base !== group.base || from !== group.base
+  const strict = desktopConfig.rereviewOnTargetAdvance
+  if (advanced && strict) {
+    const moved = revisionChange(group, live) ?? 'The target branch moved and came back.'
+    // An ended run stays usable: the setting is read again at the next check.
+    if (ended) throw new RetentionRefused(moved + ' Settings require a fresh review when the target branch advances.', 'setting')
+    throw new ReviewMoved(moved)
+  }
+  requireLiveApprovals(group, snapshot)
+  const runner = linux ? null : await meetingGitRunner()
+  if (!linux && !runner) throw new Error('Git is not available.')
+  if (advanced) {
+    const advance = runner ? await inspectTargetAdvance(runner, group.projectPath, from, live) : loaded.advance
+    requireCleanAdvance(advance, from, live)
+  }
+  if (strict && !ended) await requireCurrentReview(group)
+  else {
+    await confirmLivePair({ target: group, pair: live, mergeable: advanced,
+      read: () => loadForgeEvidenceForGroup(group, { metadataOnly: true, liveBranchTips: true }),
+      // The Linux worker checks the actual Git remote on each read.
+      origin: runner ? refs => currentOriginTips(group, runner, refs) : null })
+  }
+  requireSameState()
+  // The setting may have been turned on while the checks ran.
+  if (advanced && desktopConfig.rereviewOnTargetAdvance) throw new RetentionRefused('The re-review setting changed during this check.', 'retry')
+  return live.base
+}
+
+/** Turn a refused approval into the author's answer, and make a proven change of the PR stick. */
+function refuseApproval(group: TempReviewerGroup, error: unknown): MeetingResponse {
+  const ended = group.stage === 'ended'
+  // A merged or closed PR says nothing against the review that ended before it.
+  const closed = error instanceof ReviewMoved && error.action === 'stop'
+  if (ended && closed) return { ok: false, message: error.message, reason: error.message }
+  delete group.retainedReview
+  if (!(error instanceof ReviewMoved || error instanceof RetentionRefused)) {
+    return { ok: false, message: error instanceof Error ? error.message : 'Could not finish temporary review group.' }
+  }
+  let message = retentionAdvice(error, ended)
+  if (error instanceof ReviewMoved || error.needs === 'review') {
+    message = group.obsolete ??= ended ? message : obsoleteMessage(group, error instanceof ReviewMoved ? error : error.message)
+    if (ended) group.notice = message
+    tempReviewers.wakeAll()
+  }
+  broadcastState()
+  return { ok: false, message, reason: message }
+}
+
+const finishQueues = new WeakMap<TempReviewerGroup, Promise<unknown>>()
+
+/** Finishes of one run never overlap: a slow check must not overwrite what a later one found. Stopping never waits. */
+export function finishGroupTempReviewers(group: TempReviewerGroup, outcome: PrReviewerFinishOutcome, options: PrReviewerFinishOptions = {}, wslCurrent?: () => boolean): Promise<MeetingResponse> {
+  if (outcome === 'stopped') return finishGroupNow(group, outcome, options, wslCurrent)
+  const next = (finishQueues.get(group) ?? Promise.resolve()).then(() => finishGroupNow(group, outcome, options, wslCurrent))
+  finishQueues.set(group, next)
+  return next
+}
+
+async function finishGroupNow(group: TempReviewerGroup, outcome: PrReviewerFinishOutcome, options: PrReviewerFinishOptions, wslCurrent?: () => boolean): Promise<MeetingResponse> {
   try {
-    if (outcome === 'approved' && group.stage !== 'ended') {
-      if (!tempReviewers.allApprovedCurrentHead(group)) {
-        // Trigger finishByHost's exact refusal message without tearing down seats.
-        tempReviewers.finishByHost(group.id, 'approved')
-      }
-      const settled = tempReviewers.settledStateKey(group)
-      const loaded = await loadForgeEvidenceForGroup(group, { liveBranchTips: true })
-      if (tempReviewers.settledStateKey(group) !== settled) throw new Error('The review state changed. Read the latest verdicts and retry.')
+    let acceptedBase: string | null = null
+    if (outcome === 'approved') {
       try {
-        reviewRefs(group, loaded)
+        acceptedBase = await verifyApprovedReview(group, options, wslCurrent !== undefined)
       } catch (error) {
-        if (error instanceof ReviewMoved) {
-          group.obsolete ??= obsoleteMessage(group, error)
-          tempReviewers.wakeAll()
-          broadcastState()
-          throw new ReviewMoved(group.obsolete)
-        }
-        throw error
+        return refuseApproval(group, error)
       }
-      if (wslCurrent && (!loaded.supported || !loaded.snapshot.sameRepo || loaded.snapshot.merged)) {
-        return { ok: false, message: 'Could not verify this WSL pull request.' }
-      }
-      if (loaded.supported) {
-        const snap = loaded.snapshot
-        const moved = revisionChange(group, snap)
-        if (moved) {
-          group.obsolete ??= obsoleteMessage(group, moved)
-          tempReviewers.wakeAll()
-          broadcastState()
-          throw new ReviewMoved(group.obsolete)
-        }
-        const liveClaimed = new Set<string>(group.priorRoundClaimedKeys)
-        const requiredList = [...group.requiredSeats.values()]
-        for (const seat of requiredList) {
-          if (linuxPulls.has(group)) {
-            const post = linuxPosts.get(seat)
-            if (!post || post.generation !== seat.generation || post.round !== group.round || !seat.submittedReceipt
-              || !exactLinuxPost(snap, seat.submittedReceipt.remoteId, post.body)) {
-              return { ok: false, message: 'Linux reviewer evidence was changed or removed.' }
-            }
-          }
-          const verified = verifySeatOutcomeFromSnapshot({
-            snapshot: snap,
-            tag: seat.tag,
-            requireExactReviewerTags: group.requireExactReviewerTags,
-            head: group.head,
-            base: group.base,
-            baseMovedInGroup: group.baseMovedInGroup,
-            roundStartedAtMs: seat.roundStartedAt,
-            marker: group.marker,
-            claimedEvidenceKeys: liveClaimed,
-            receipt: seat.submittedReceipt,
-          })
-          if (!verified || verified.verdict !== 'approved') {
-            return {
-              ok: false,
-              message: `Live verification on the PR host could not confirm a current-head approval from ${seat.label} at ${group.head.slice(0, 12)} (with zero open findings in this round).`,
-            }
-          }
-          for (const k of verified.claimedKeys) liveClaimed.add(k)
-        }
-      } else if (group.requireExactReviewerTags && !options.confirmedRemoteTags) {
-        return { ok: false, message: 'Desktop only has receipts for this PR host. Verify every required reviewer tag on the PR host, then confirm with confirmed_remote_tags: true.' }
-      }
-      await requireCurrentReview(group)
-      if (tempReviewers.settledStateKey(group) !== settled) throw new Error('The review state changed. Read the latest verdicts and retry.')
     }
     if (outcome === 'round-limit' && group.stage !== 'ended') {
       const settled = tempReviewers.settledStateKey(group)
@@ -1758,6 +1826,8 @@ export async function finishGroupTempReviewers(group: TempReviewerGroup, outcome
       }
     }
     if (wslCurrent && !wslCurrent()) return { ok: false, message: 'The WSL session ended.' }
+    // Nothing runs between accepting the live target and finishing on it.
+    if (acceptedBase !== null) tempReviewers.acceptBase(group, acceptedBase)
     const { seats } = tempReviewers.finishByHost(group.id, outcome, options.recordId, options.blockingHead)
     await teardownTempReviewerSeats(seats)
     if (seats.length && group.prNumber) deliveryTiming?.mark(group.hostTabId, 'pr-release', { pr: group.prNumber, round: group.round })
