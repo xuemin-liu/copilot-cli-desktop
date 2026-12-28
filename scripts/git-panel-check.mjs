@@ -211,15 +211,15 @@ if (!process.versions.electron) {
     await mkdir(copies, { recursive: true }); await mkdir(bin, { recursive: true })
     const { rename } = await import('node:fs/promises')
     let beforeDiscovery
-    let checkingScroll = false
+    let alphaOnly = false
     const service = new GitService({
       discover: (folder, options) => {
         const before = beforeDiscovery
         beforeDiscovery = undefined
         before?.()
-        // Only alpha is involved in the repeated scroll checks. Avoid running Git in three unrelated
-        // repositories on every resubscription, then restore normal discovery for the rest of the scenario.
-        return discoverRepos(folder, checkingScroll ? { ...options, skipNames: new Set(['beta', 'delta', 'gamma']) } : options)
+        // The WSL reading and editing checks repeatedly release the last subscription. Run Git only
+        // in alpha during those checks, then restore the other repositories before opening Overview.
+        return discoverRepos(folder, alphaOnly ? { ...options, skipNames: new Set(['beta', 'delta', 'gamma']) } : options)
       },
       sessionActivity: () => agentBusy ? { busy: true, detail: '"Main session" is working' } : { busy: false, detail: '' },
       sessionWorktrees: () => reportedWorktrees,
@@ -372,6 +372,9 @@ if (!process.versions.electron) {
       const text = await ui('document.body.innerText.slice(0, 1500)')
       throw new Error(`Timed out: ${label}\n--- panel text ---\n${text}`)
     }
+    // A real Git read can take over 30 seconds on a busy Windows host. Wait separately for the
+    // result of that read so it doesn't consume the time for a renderer interaction.
+    const waitForGit = (code, label) => until(code, label, 90_000)
     const text = selector => ui(`(document.querySelector(${JSON.stringify(selector)}) || {}).innerText || ''`)
     const click = async (selector, modifiers = []) => {
       // A missing target is reported as a value, with what the panel was showing, so a failure says where it stopped.
@@ -1843,15 +1846,18 @@ ${point.missing}`)
         await until(note, 'long annotated diff restored')
         await frames()
       }
-      const returnToFile = async () => {
+      const showReading = async () => {
         await ui('window.__setTool("git")')
+        await waitForGit(`${pre}?.innerText.includes("row 260")`, 'diff before inline notes')
+      }
+      const returnToFile = async () => {
+        await showReading()
         await annotated()
       }
       const holdNotesOnReturn = async () => {
         await hide()
         readingNotes = Promise.withResolvers()
-        await ui('window.__setTool("git")')
-        await until(`${pre}?.innerText.includes("row 260")`, 'diff before inline notes')
+        await showReading()
         await waitFor(() => readingNotes.waiting, 'notes read started')
         await frames()
         assert.equal(await ui(note), false)
@@ -1863,7 +1869,7 @@ ${point.missing}`)
       }
       const atStart = async label => assert.deepEqual(await ui(`[${pre}.scrollTop, ${pre}.scrollLeft]`), [0, 0], label)
       await until('!!document.querySelector(".git-commit-row")', 'staged file ready')
-      checkingScroll = true
+      alphaOnly = true
       await clickByText('.git-entry', 'reading.txt')
       await annotated()
       const middle = await scroll(2650, 120)
@@ -1953,7 +1959,6 @@ ${point.missing}`)
       assert.equal(await text('.git-diff-side'), 'staged')
       await atStart('a different side cannot inherit the position')
       await hide()
-      checkingScroll = false
       git(alpha, 'restore', '--staged', '--', 'reading.txt')
       await returnToFile()
 
@@ -2200,7 +2205,7 @@ ${point.missing}`)
       assert.equal(lineRequests.length, 4, 'an inline rejection never triggers a CLI-only submit')
       refuseQuestion = false
       await ui('document.querySelector(".git-diff-ask").click(); document.querySelector(".git-diff-ask")?.click()')
-      await until('document.querySelector(".git-diff-note-msg-text")?.innerText === "Why keep this?"', 'line question in its own thread')
+      await waitForGit('document.querySelector(".git-diff-note-msg-text")?.innerText === "Why keep this?"', 'line question in its own thread')
       assert.ok(await ui('document.querySelector(".git-diff-note-pending").innerText.includes("waiting")'))
       assert.equal(await ui('document.querySelectorAll(".git-diff-comment").length'), 1, 'only the saved comment')
       assert.equal(sends, 2, 'one new question despite the double click')
@@ -2219,7 +2224,8 @@ ${point.missing}`)
       await until('document.querySelector(".git-diff-comment-recovery textarea")?.value.includes("more")', 'changed-diff draft is recoverable')
       service.stage = originalStage
       await click('.git-path-filter')
-      window.webContents.insertText('new')
+      await until('document.activeElement.matches(".git-path-filter")', 'filter focused before typing')
+      await window.webContents.insertText('new')
       await until('document.querySelectorAll(".git-entry").length === 2', 'filtered file list')
       await click('.git-entry')
       await ui('document.querySelectorAll(".git-entry")[1].setAttribute("data-second", "")')
@@ -2228,6 +2234,7 @@ ${point.missing}`)
       await until(marked, 'two files marked')
       await ui('window.__setTool("browser")')
       await waitFor(() => !service.hasSubscribers(), 'unsubscribe with marks')
+      alphaOnly = false
       await ui('window.__setTool("git")')
       await until(marked, 'both marked files restored')
       assert.equal(await ui('document.querySelector(".git-path-filter").value'), 'new')
@@ -2301,9 +2308,6 @@ ${point.missing}`)
       const pre = 'document.querySelector(".git-diff-lines")'
       const ready = `document.querySelector('${next}')?.ariaDisabled === 'false'`
       const frames = () => ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
-      // A real Git read can take over 30 seconds on a busy Windows host. Wait for its rows
-      // separately so a slow index update cannot be mistaken for a missed navigation event.
-      const waitForGit = (code, label) => until(code, label, 90_000)
       const waitForLine = line => waitForGit(`!!window.navLine(${JSON.stringify(line)})`, `Git diff containing ${line}`)
       const at = async (n, code, total = 6) => {
         await until(`${count} === '${n} of ${total}' && window.navVisible(${JSON.stringify(code)})`, `change ${n} at ${code}`)
