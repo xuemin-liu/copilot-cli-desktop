@@ -1,7 +1,7 @@
 // Exercise the real Git panel, preload, Git reads, persisted notes and CLI requests.
 // Only the terminal participant is simulated. Its response is deliberately deterministic.
 import assert from 'node:assert/strict'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { GitDiffNotesService, gitDiffNotesStorePath } from '../dist/src/main/git-diff-notes.js'
 
@@ -57,6 +57,8 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
   })
   ipcMain.handle('desktop:git-notes-reattach', (event, ...args) => notes.reattachFromUi(event.sender.id, ...args))
   ipcMain.handle('desktop:git-notes-clear', (event, profile, ...args) => notes.clearFileNotesFromUi(profile, event.sender.id, ...args))
+  ipcMain.handle('desktop:git-notes-conversations', (_event, profile) => notes.listConversations(profile))
+  ipcMain.handle('desktop:git-notes-clear-conversations', (_event, ...args) => notes.clearConversations(...args))
   ipcMain.handle('desktop:git-notes-request', async (event, report, owner, refresh) => {
     const { scope } = await notes.prepareRefresh(event.sender.id, report, 'session', owner, refresh)
     const invoke = request => notes.handleCliRequest('session', profileId, owner, { ...request, contextId: scope.contextId })
@@ -163,6 +165,29 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
     await until('!document.querySelector(".git-diff-notes-bar").innerText.includes("working tree")', 'cleared only leftovers')
     assert.equal(await messages(), 20)
     assert.equal(await ui('document.querySelectorAll(".git-diff-note").length'), 39)
+
+    // Five other files fill the workspace with conversations. Clearing one of them makes room, and the panel says so at once.
+    const store = gitDiffNotesStorePath(directory, profileId)
+    const saved = JSON.parse(await readFile(store, 'utf8'))
+    const { repoFolder } = Object.values(saved.buckets)[0]
+    const createdAt = new Date().toISOString()
+    for (let file = 1; file <= 5; file++) {
+      const path = 'other' + file + '.txt'
+      saved.buckets[repoFolder + '\0working\0' + path] = { repoFolder, path, staged: false, notes: Array.from({ length: 95 }, (_, i) => ({
+        id: 'n-' + file + String(i).padStart(7, '0'), side: 'new', startLine: i + 1, endLine: i + 1, quote: '+x', redacted: false, body: 'Explanation',
+        createdAt, updatedAt: createdAt, thread: [{ id: 'q-' + file + String(i).padStart(7, '0'), role: 'user', text: 'Why?', status: 'answered', createdAt }] })) }
+    }
+    await writeFile(store, JSON.stringify(saved))
+    notes.invalidateWorkspace(profileId)
+    window.webContents.send('desktop:git-notes-changed', { profileId, repoFolder, path: 'b.txt', staged: true })
+    await until('!!document.querySelector(".git-notes-limit")', 'the workspace is full')
+    await clickByText('.git-notes-limit button', 'Review conversations')
+    await until('document.querySelectorAll(".git-notes-limit details").length >= 5', 'conversations of the other files')
+    await ui('document.querySelector(".git-notes-limit details").open = true')
+    await clickByText('.git-notes-limit details[open] button', 'Clear these conversations')
+    await clickByText('.git-notes-limit details[open] button', 'Confirm clear')
+    await until('!document.querySelector(".git-notes-limit")', 'the message goes away once there is room')
+    assert.equal(await messages(), 20, 'the open file keeps its conversation')
     return sizes
   }
 }

@@ -1255,8 +1255,8 @@ test('a question to a closed session and a full workspace say what the person ca
     onAsk: async () => true, onRetry: () => {}, onDeleteNote: () => {}, onDeleteQuestion: () => {} }} />)
   assert.match(html, /session that got this question is closed/)
   assert.doesNotMatch(html, /git-diff-note-retry/)
-  assert.match(renderToStaticMarkup(<GitNotesLimit profileId="p" full="workspace" onError={() => {}} />), /never removed for you.*Review conversations/)
-  assert.doesNotMatch(renderToStaticMarkup(<GitNotesLimit profileId="p" full="file" onError={() => {}} />), /Review conversations/)
+  assert.match(renderToStaticMarkup(<GitNotesLimit profileId="p" full="workspace" onCleared={() => {}} onError={() => {}} />), /never removed for you.*Review conversations/)
+  assert.doesNotMatch(renderToStaticMarkup(<GitNotesLimit profileId="p" full="file" onCleared={() => {}} onError={() => {}} />), /Review conversations/)
 })
 
 test('GitDiffView renders AI Notes as plain text with threads, pending states, unanchored fallback, and drag-selection exclusion', () => {
