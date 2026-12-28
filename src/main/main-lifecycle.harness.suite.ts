@@ -72,6 +72,7 @@ export interface Harness {
   notesRepo(tabId: string, folder: string): void
   setQuestionDiff(text: string, beforeRead?: () => Promise<void>): void
   replyToQuestion(tabId: string, profileId: string, noteId: string, questionId: string): Promise<unknown>
+  gitNotesAction(tabId: string, profileId: string, request: unknown): Promise<unknown>
   seedNote(tabId: string, profileId: string): Promise<string>
   observeGitRefresh(): string[]
   hasLiveTab(id: string): boolean
@@ -1031,6 +1032,9 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           },
           notesRepo(tabId, folder) {
             const tab = tabsState.tabs.find(t => t.id === tabId);
+            const deps = gitDiffNotes().deps;
+            deps.openReads = async () => ({ repos: [{ id: 'repo-1', folder }] });
+            deps.closeReads = () => {};
             if (!tab.wslDistro) { gitServiceInstance().repoFolder = () => folder; return; }
             wsl.repoFolder = () => folder;
             wslToolsFor(desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId), tab.cli ?? 'copilot')(managedTabs.get(tabId).session);
@@ -1050,8 +1054,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             return gitDiffNotes().handleCliRequest(tabId, profileId, projectTools().gitNotesOwner(tabId, profileId),
               { action: 'reply', noteId, questionId, text: 'A reply from the CLI' });
           },
+          gitNotesAction(tabId, profileId, request) {
+            return gitDiffNotes().handleCliRequest(tabId, profileId, projectTools().gitNotesOwner(tabId, profileId) ?? tabId, request)
+          },
           async seedNote(tabId, profileId) {
-            const send = request => gitDiffNotes().handleCliRequest(tabId, profileId, projectTools().gitNotesOwner(tabId, profileId), request)
+            const send = request => this.gitNotesAction(tabId, profileId, request)
             const { contextId } = await send({ action: 'current' })
             const { added } = await send({ action: 'add', contextId, notes: [{ side: 'new', startLine: 1, body: 'Test note' }] })
             return added[0].id

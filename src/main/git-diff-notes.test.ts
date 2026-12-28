@@ -19,7 +19,7 @@ import {
   type GitDiffNotesChangedEvent,
   type GitDiffNotesDeps,
 } from './git-diff-notes.js'
-import type { GitDiffView, GitRepoStatusView } from './git-types.js'
+import type { GitDiffView, GitProjectView, GitRepoStatusView } from './git-types.js'
 
 const PROFILE = 'a1b2c3d4e5f60718'
 const TAB_A = '11111111-1111-4111-8111-111111111111'
@@ -69,6 +69,8 @@ function makeFixture(userData: string) {
   ])
   const sharedAccess = new Set<string>(['session-a'])
   const changed: GitDiffNotesChangedEvent[] = []
+  /** Git reads that main holds itself, by subscriber. */
+  const held = new Set<number>()
 
   const deps: GitDiffNotesDeps = {
     userData,
@@ -77,7 +79,13 @@ function makeFixture(userData: string) {
       if (!found || found.senderId !== senderId) return null
       return { ownerId: found.ownerId, detached: found.detached }
     },
+    tabOwner: (_profileId, toolTabId) => tabs.get(toolTabId) ?? null,
     canAccessSharedTab: (sessionId) => sharedAccess.has(sessionId),
+    openReads: async (_profileId, subscriberId) => {
+      held.add(subscriberId)
+      return { repos: [{ id: 'repo-1', folder: '/repo/demo' }] } as GitProjectView
+    },
+    closeReads: (_profileId, subscriberId) => { held.delete(subscriberId) },
     resolveRepoFolder: async (_profileId, _senderId, repoId) => (
       repoId === 'repo-1' ? { folder: '/repo/demo', name: 'demo' } : null
     ),
@@ -141,6 +149,7 @@ function makeFixture(userData: string) {
     tabs,
     sharedAccess,
     changed,
+    held,
     askInput: () => ({
       profileId: PROFILE, senderId: 10, toolTabId: TAB_A, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
       tabId: 'session-a', recipientId: 'conversation-a', diffHash: createHash('sha256').update(['text', '0', currentHunk].join('\0')).digest('hex'),
@@ -162,7 +171,6 @@ test('line questions use the sending panel and verify the visible row against a 
   await assert.rejects(ask(), /open diff changed/)
   fx.service.reportDiffContext(10, report)
   fx.service.reportDiffContext(10, { ...report, toolTabId: TAB_A, path: 'another.ts' })
-  assert.equal(fx.service.openDiffMatches('session-a', 'owner-a', 10, report), 'different')
   assert.match(await ask(), /new line 11[\s\S]*new:11 \+const nextVal = compute\(\)[\s\S]*Why\?/)
   assert.match(await ask({ side: 'old', line: 11, order: 5, quote: '-const oldVal = 2' }), /old line 11/)
   assert.match(await ask({ side: 'new', line: 10, order: 4, quote: ' const keep = 1' }), /new line 10/)
@@ -976,32 +984,19 @@ test('single add call persists multiple non-overlapping notes across multiple hu
   }
 })
 
-test('openDiffMatches compares the clicked diff with the one the session would read, and never writes', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'git-notes-test-'))
-  try {
-    const { service } = makeFixture(dir)
-    const asked = { profileId: PROFILE, toolTabId: TAB_SHARED, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false }
-    const match = (value = asked) => service.openDiffMatches('session-a', 'owner-a', 10, value)
-    assert.equal(match(), 'missing')
-    assert.equal(match(), 'missing', 'asking reports nothing')
-    service.reportDiffContext(10, asked)
-    assert.equal(match(), 'same')
-    assert.equal(service.openDiffMatches('session-b', 'owner-b', 10, asked), 'missing', 'a session that cannot read the shared tab')
-    for (const patch of [{ path: 'src/b.ts' }, { staged: true }, { wholeFile: true }, { repoId: 'repo-2' }]) assert.equal(match({ ...asked, ...patch }), 'different')
-    // The session's own tab comes first, whichever was reported last.
-    service.reportDiffContext(10, { ...asked, toolTabId: TAB_A, repoId: 'repo-2' })
-    service.reportDiffContext(10, asked)
-    assert.equal(match(), 'different', 'the same relative path in another repository')
-    assert.ok(service.questionTabMatches('session-a', 'owner-a', 10, asked, false), 'Ask uses the exact shared tab clicked')
-    assert.ok(!service.questionTabMatches('session-b', 'owner-b', 10, asked, false), 'shared access is required')
-    assert.ok(!service.questionTabMatches('session-a', 'owner-a', 20, asked, false), 'wrong window')
-    assert.ok(!service.questionTabMatches('session-a', 'owner-a', 10, asked, true), 'different docking state')
-    assert.ok(!service.questionTabMatches('session-a', 'owner-a', 10, { ...asked, wholeFile: true }, false))
-    service.reportDiffContext(10, { ...asked, toolTabId: TAB_A })
-    assert.equal(match(), 'same')
-    service.reportDiffContext(10, null, { profileId: PROFILE, toolTabId: TAB_SHARED })
-    assert.equal(match(), 'missing', 'the panel is loading the diff again')
-  } finally { await rm(dir, { recursive: true, force: true }) }
+test('a request or question is accepted only for the diff that the clicked tab shows to that session', () => {
+  const { service } = makeFixture(tmpdir())
+  const asked = { profileId: PROFILE, toolTabId: TAB_SHARED, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false }
+  const shows = (value = asked, sender = 10, detached = false) => service.tabShows('session-a', 'owner-a', sender, value, detached)
+  assert.ok(!shows(), 'nothing is reported yet')
+  service.reportDiffContext(10, asked)
+  // The session's own tab comes first for `current`, but a request names its own target.
+  service.reportDiffContext(10, { ...asked, toolTabId: TAB_A, repoId: 'repo-2' })
+  assert.ok(shows())
+  assert.ok(!service.tabShows('session-b', 'owner-b', 10, asked, false), 'shared access is required')
+  assert.ok(!shows(asked, 20), 'wrong window')
+  assert.ok(!shows(asked, 10, true), 'different docking state')
+  for (const patch of [{ path: 'src/b.ts' }, { staged: true }, { wholeFile: true }, { repoId: 'repo-2' }]) assert.ok(!shows({ ...asked, ...patch }))
 })
 
 test('line questions verify the exact displayed row and survive reload, reply and follow-up', async t => {
@@ -1185,13 +1180,15 @@ async function notebook(t: test.TestContext) {
   const list = (contextId: string) => cli({ action: 'list', contextId }) as Promise<{ notes: GitDiffNote[]; diff: string }>
   const add = async (startLine: number, endLine = startLine, contextId?: string, body = 'Saved explanation') =>
     cli({ action: 'add', contextId: contextId ?? (await current()).contextId, notes: [{ side: 'new', startLine, endLine, body }] }) as
-      Promise<{ added: GitDiffNote[]; skipped: { reason: string }[] }>
+      Promise<{ added: GitDiffNote[]; skipped: { reason: string }[]; replaced?: string[] }>
+  /** What **Add notes** issues for the open diff. */
+  const begin = () => service.prepareAdd(10, report, session[0], session[2], { folder: '/repo/demo', name: 'demo' })
   const ask = async (noteId: string) => {
     const q = await service.createQuestionFromUi({ ...fx.askInput(), target: { kind: 'note', noteId }, question: 'Why?' })
     q.release()
     return q.questionId
   }
-  return { ...fx, dir, report, select, read, cli, current, list, add, ask }
+  return { ...fx, dir, report, select, read, cli, current, list, add, begin, ask }
 }
 
 test('hidden context stays on the original staging side and has a verified Whole file destination', async t => {
@@ -1464,7 +1461,7 @@ test('Regenerate updates exactly one explanation, preserving Q&A and bounded his
   assert.equal(full.previous?.[0]?.body, first.body)
 })
 
-test('a scoped WSL list/add refresh protects existing and edited explanations and supports batches across reload', async t => {
+test('a scoped WSL list/add refresh replaces outdated explanations and supports batches while the panel shows something else', async t => {
   const fx = await notebook(t)
   await fx.add(11)
   const changed = SAMPLE_HUNK.replace('compute()', 'other()')
@@ -1482,17 +1479,14 @@ test('a scoped WSL list/add refresh protects existing and edited explanations an
     notes: lines.map(startLine => ({ side: 'new', startLine, body: 'A fresh explanation' })),
   }) as Promise<{ added: GitDiffNote[]; skipped: { reason: string }[] }>
   const first = await batch([10, 11, 12])
-  assert.deepEqual(first.skipped.map(s => s.reason), ['not-an-uncovered-addition', 'changed-note-reattach-first'])
-  assert.deepEqual(first.added.map(n => n.startLine), [12])
+  assert.deepEqual(first.skipped.map(s => s.reason), ['not-an-uncovered-addition'])
+  assert.deepEqual(first.added.map(n => n.startLine), [11, 12])
   fx.service.reportDiffContext(10, null, fx.report)
-  await assert.rejects(batch([12]), /reloading/)
-  fx.select()
   assert.equal((await batch([12])).skipped[0]?.reason, 'already-noted')
-  fx.select(false, true)
-  await assert.rejects(request('list'), /refresh again/)
+  fx.service.reportDiffContext(10, { ...fx.report, path: 'src/other.ts' })
+  assert.match(JSON.stringify(await request('list')), /new:12/)
   fx.select()
-  await assert.rejects(batch([11]), /refresh again/)
-  assert.equal((await fx.add(11)).skipped[0]?.reason, 'changed-note-reattach-first', 'ordinary add cannot replace the edited note')
+  assert.equal((await fx.add(11)).skipped[0]?.reason, 'already-noted')
   assert.equal((await fx.read()).notes.length, 2)
 })
 
@@ -1547,8 +1541,10 @@ test('refresh binds evidence, caller, view and lifetime before issuing or applyi
   await assert.rejects(fx.list(third.scope.contextId), /refresh again/)
   const fourth = await begin()
   fx.service.releaseSender(10)
+  await fx.list(fourth.scope.contextId)
+  fx.service.endSession(session[0])
+  await assert.rejects(fx.list(fourth.scope.contextId), /refresh again/, 'a reload keeps the request, the end of its process does not')
   fx.select()
-  await assert.rejects(fx.list(fourth.scope.contextId), /refresh again/)
   const last = await begin()
   const later = Date.now() + 60 * 60_000
   t.mock.method(Date, 'now', () => later)
@@ -1572,14 +1568,14 @@ test('unreadable opposite evidence cannot cause a duplicate refresh or an automa
     { mode: 'uncovered', diffHash: displayedHash(text) }), /could not be verified/)
 })
 
-test('refresh cannot resume after a view switch or use another tab to bypass a change of owner', async t => {
+test('refresh survives a view switch but not a change of owner', async t => {
   const fx = await notebook(t)
   const begin = () => fx.service.prepareRefresh(10, fx.report, session[0], session[2],
     { mode: 'uncovered', diffHash: displayedHash(SAMPLE_HUNK) })
   const first = await begin()
   fx.select(false, true)
+  await fx.list(first.scope.contextId)
   fx.select()
-  await assert.rejects(fx.list(first.scope.contextId), /refresh again/)
 
   const second = await begin()
   fx.service.reportDiffContext(10, { ...fx.report, toolTabId: TAB_SHARED })
@@ -1888,4 +1884,180 @@ test('a status from a different repository cannot authorize a note move or a ref
   assert.equal(view.notes[0]?.location, 'unavailable')
   await assert.rejects(fx.service.prepareRefresh(10, fx.report, session[0], session[2],
     { mode: 'uncovered', diffHash: displayedHash(SAMPLE_HUNK) }), /repository changed/)
+})
+
+test('requested notes stay on the clicked file while the panel shows another one, hides or reloads', async t => {
+  const fx = await notebook(t)
+  const { contextId, pending } = fx.begin()
+  assert.match(contextId, /^notes-[0-9a-f]{32}$/)
+  const command = parseSessionCommand({ tool: { kind: 'git-notes', request: { action: 'list', contextId } } })
+  assert.equal(command.kind, 'git-notes')
+  await assert.rejects(fx.add(11, 11, contextId), /list notes-[0-9a-f]{32} before adding/)
+  fx.service.reportDiffContext(10, { ...fx.report, path: 'src/other.ts' })
+  const listed = await fx.cli(command.request) as Record<string, unknown>
+  assert.equal(listed.contextId, contextId)
+  assert.equal(listed.path, appPath)
+  assert.equal(listed.repoFolder, '/repo/demo')
+  assert.match(String(listed.diff), /new:11 \+const nextVal/)
+  assert.equal((await fx.add(11, 11, contextId)).added.length, 1)
+  fx.service.reportDiffContext(10, null, fx.report)
+  assert.equal((await fx.add(12, 12, contextId)).added.length, 1)
+  fx.service.releaseSender(10)
+  // The tab can be closed too. The saved note is what the person asked for.
+  fx.tabs.delete(TAB_A)
+  assert.equal((await fx.list(contextId)).notes.length, 2)
+  assert.ok(pending())
+  assert.equal(fx.held.size, 1)
+  assert.deepEqual((await fx.read()).notes.map(n => n.startLine).sort(), [11, 12])
+})
+
+test('requested notes ask for another read of the same ID when the diff changed', async t => {
+  const fx = await notebook(t)
+  const { contextId } = fx.begin()
+  await fx.list(contextId)
+  fx.setDiff(SAMPLE_HUNK.replace('compute()', 'other()'))
+  await assert.rejects(fx.add(11, 11, contextId), new RegExp(`changed since it was read. Run list ${contextId} again`))
+  await fx.list(contextId)
+  assert.equal((await fx.add(11, 11, contextId)).added.length, 1)
+  fx.setWorkingExists(false)
+  await assert.rejects(fx.list(contextId))
+  fx.setWorkingExists(true)
+  await fx.list(contextId)
+})
+
+test('requested notes end with their session process, workspace, owner, withdrawal or time, and let go of their reads', async t => {
+  const fx = await notebook(t)
+  const ended = async (contextId: string) => {
+    await assert.rejects(fx.list(contextId), /Add notes again/)
+    assert.equal(fx.held.size, 0)
+    fx.select()
+  }
+  const first = fx.begin()
+  for (const [id, owner] of [['other-session', session[2]], [session[0], 'owner-b']] as const) {
+    const { contextId } = fx.begin()
+    await assert.rejects(fx.service.handleCliRequest(id, PROFILE, owner, { action: 'list', contextId }), /Add notes again/)
+  }
+  first.revoke()
+  fx.service.endSession('other-session')
+  fx.service.endSession(session[0])
+  await ended(first.contextId)
+  const second = fx.begin()
+  fx.service.invalidateWorkspace(PROFILE)
+  assert.ok(!second.pending())
+  await ended(second.contextId)
+  const third = fx.begin()
+  fx.tabs.get(TAB_A)!.ownerId = 'owner-b'
+  await assert.rejects(fx.list(third.contextId), /Add notes again/)
+  assert.throws(() => fx.begin(), /open diff changed/)
+  fx.tabs.get(TAB_A)!.ownerId = 'owner-a'
+  await ended(third.contextId)
+  // Use extends it. Silence ends it.
+  const start = Date.now()
+  let now = start
+  t.mock.method(Date, 'now', () => now)
+  const last = fx.begin()
+  for (const minutes of [20, 40, 60]) {
+    now = start + minutes * 60_000
+    await fx.list(last.contextId)
+  }
+  now += 31 * 60_000
+  await ended(last.contextId)
+  const many = Array.from({ length: 33 }, () => fx.begin())
+  assert.deepEqual([many[0]!.pending(), many[1]!.pending(), many[32]!.pending()], [false, true, true])
+  fx.service.endSession(session[0])
+  assert.equal(fx.held.size, 0)
+})
+
+test('notes asked for in the chat can be added after the panel moved on, while deleting still needs it', async t => {
+  const fx = await notebook(t)
+  const { contextId } = await fx.current()
+  fx.service.reportDiffContext(10, { ...fx.report, path: 'src/other.ts' })
+  const note = (await fx.add(11, 11, contextId)).added[0]!
+  fx.service.releaseSender(10)
+  assert.equal((await fx.add(12, 12, contextId)).added.length, 1)
+  assert.equal(fx.held.size, 0, 'nothing keeps reading after the add')
+  fx.tabs.set(TAB_A, { senderId: 99, ownerId: 'owner-a', detached: true })
+  await assert.rejects(fx.cli({ action: 'delete', noteId: note.id, contextId }), /Stale or invalid contextId/)
+  fx.tabs.set(TAB_A, { senderId: 10, ownerId: 'owner-b', detached: false })
+  await assert.rejects(fx.add(11, 11, contextId), /Stale or invalid contextId/)
+  fx.tabs.set(TAB_A, { senderId: 10, ownerId: 'owner-a', detached: false })
+  fx.select()
+  await fx.cli({ action: 'delete', noteId: note.id, contextId })
+  assert.equal((await fx.read()).notes.length, 1)
+})
+
+test('a new explanation replaces outdated ones that have no conversation and keeps what they said', async t => {
+  const fx = await notebook(t)
+  const old = [(await fx.add(11, 11, undefined, 'First')).added[0]!, (await fx.add(12, 12, undefined, 'Second')).added[0]!]
+  fx.setDiff(SAMPLE_HUNK.replace('compute()', 'other()').replace('retryLimit = 3', 'retryLimit = 4'))
+  assert.deepEqual((await fx.read()).notes.map(n => n.stale), [true, true])
+  assert.equal((await fx.add(400)).added.length, 0)
+  assert.equal((await fx.read()).notes.length, 2, 'an unusable new note removes nothing')
+  const result = await fx.add(11, 12, undefined, 'Both')
+  assert.deepEqual(result.replaced?.sort(), old.map(n => n.id).sort())
+  const [note, ...others] = (await fx.read()).notes
+  assert.equal(others.length, 0)
+  assert.equal(note!.body, 'Both')
+  assert.equal(note!.stale, false)
+  assert.deepEqual(note!.previous?.map(p => p.body).sort(), ['First', 'Second'])
+  for (let i = 1; i < 6; i++) {
+    fx.setDiff(SAMPLE_HUNK.replace('compute()', 'again' + i + '()'))
+    assert.equal((await fx.add(11, 12, undefined, 'Round ' + i)).replaced?.length, 1)
+  }
+  assert.deepEqual((await fx.read()).notes[0]!.previous?.map(p => p.body), ['Both', 'Round 1', 'Round 2', 'Round 3', 'Round 4'])
+})
+
+test('a new explanation never replaces an outdated one with a conversation', async t => {
+  const fx = await notebook(t)
+  const kept = (await fx.add(11)).added[0]!
+  await fx.add(12)
+  const questionId = await fx.ask(kept.id)
+  fx.setDiff(SAMPLE_HUNK.replace('compute()', 'other()').replace('retryLimit = 3', 'retryLimit = 4'))
+  const result = await fx.add(11, 12, undefined, 'Both')
+  assert.equal(result.skipped[0]?.reason, 'changed-note-reattach-first')
+  assert.equal(result.replaced, undefined)
+  const { notes } = await fx.read()
+  assert.equal(notes.length, 2, 'the one without a conversation is not lost either')
+  assert.equal(notes.find(n => n.id === kept.id)?.thread[0]?.id, questionId)
+})
+
+test('a new explanation keeps an older one whose code still exists elsewhere', async t => {
+  const fx = await notebook(t)
+  fx.setDiff(additions('first', 'return null', 'last'))
+  const kept = (await fx.add(2)).added[0]!
+  // The statement now appears twice, so Desktop cannot tell which one the note is for.
+  const text = additions('one', 'two', 'first', 'return null', 'return null', 'last')
+  fx.setDiff(text)
+  assert.equal((await fx.read()).notes[0]!.location, 'ambiguous')
+  const { scope } = await fx.service.prepareRefresh(10, fx.report, session[0], session[2], { mode: 'uncovered', diffHash: displayedHash(text) })
+  for (const contextId of [undefined, scope.contextId]) {
+    const result = await fx.add(2, 2, contextId, 'About other code')
+    assert.equal(result.skipped[0]?.reason, 'changed-note-reattach-first')
+    assert.equal(result.replaced, undefined)
+  }
+  assert.deepEqual((await fx.read()).notes.map(n => n.id), [kept.id])
+})
+
+test('notes asked for in the chat are not saved once their workspace, owner or process ended, even while they wait or read', async t => {
+  const fx = await notebook(t)
+  const readDiff = fx.deps.readRepoDiff
+  const endings: [string, () => void][] = [
+    ['workspace', () => fx.service.invalidateWorkspace(PROFILE)],
+    ['owner', () => { fx.tabs.get(TAB_A)!.ownerId = 'owner-b' }],
+    ['process', () => fx.service.endSession(session[0])],
+  ]
+  for (const [name, end] of endings) for (const during of ['wait', 'read']) {
+    fx.tabs.get(TAB_A)!.ownerId = 'owner-a'
+    fx.select()
+    const { contextId } = await fx.current()
+    if (during === 'read') fx.deps.readRepoDiff = async (...args) => { end(); return readDiff(...args) }
+    const adding = fx.add(11, 11, contextId)
+    if (during === 'wait') end()
+    await assert.rejects(adding, /Stale or invalid contextId/, `${name}, ${during}`)
+    fx.deps.readRepoDiff = readDiff
+    assert.equal(fx.held.size, 0)
+  }
+  fx.tabs.get(TAB_A)!.ownerId = 'owner-a'
+  fx.select()
+  assert.deepEqual((await fx.read()).notes, [])
 })

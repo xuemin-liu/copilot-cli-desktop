@@ -113,13 +113,15 @@ function fixture() {
   if (action === 'git-prompts' || action === 'git-questions') {
     if (action === 'git-questions') {
       fs.writeFileSync(root + '/A.txt', 'Upper\nreturn counter\n')
+      fs.writeFileSync(root + '/other.txt', 'Another file\n')
       for (const name of ['git-note-fixture-a', 'git-note-fixture-b']) {
         const path = base + '/copilot-home/skills/' + name
         fs.mkdirSync(path, { recursive: true })
         fs.writeFileSync(path + '/SKILL.md', '---\nname: ' + name + '\ndescription: Test a Git note follow-up\n---\nReply with a short answer.')
       }
     }
-    git('add', 'A.txt')
+    git('add', 'A.txt', ...(action === 'git-questions' ? ['other.txt'] : []))
+    if (action === 'git-questions') fs.writeFileSync(root + '/other.txt', 'Another file changed\n')
     return fs.writeFileSync(root + '/A.txt', 'Upper\nreturn counter + 42\n')
   }
   if (action === 'trust') {
@@ -987,13 +989,14 @@ if (!process.versions.electron) {
     if (gitQuestions) {
       await checkDiffQuestions(win, tab.id, async (session, read) => {
         const writeKey = key => ipc('writeTab', tab.id, key)
-        const previous = (await output()).length
+        // The terminal keeps a rolling backlog. A resize after Add notes can push older output off the front.
+        assert.ok(!/git-note-fixture-b|desktop-side-chat-42/.test(await output()), 'slash markers must be new')
         await writeKey('/git-note-fixt')
-        await until(async () => (await output()).slice(previous).includes('git-note-fixture-b'), 'fixture slash choices')
+        await until(async () => (await output()).includes('git-note-fixture-b'), 'fixture slash choices')
         await writeKey('\x1b[B')
         await delay(250)
         await writeKey('\r')
-        await until(async () => (await output()).slice(previous).includes('desktop-side-chat-42'), 'completed slash command')
+        await until(async () => (await output()).includes('desktop-side-chat-42'), 'completed slash command')
         await until(() => session.idleCopilotPrompt === 'empty', 'empty composer after the slash turn')
         await writeKey('\x1b')
         await delay(2300)

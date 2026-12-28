@@ -755,15 +755,26 @@ for (const where of ['host', 'wsl'] as const) {
     }))
   }
 
-  test(`Add notes never submits after the panel moves to another diff (${where})`, async () => fixture(async (h, directory) => {
-    const { spawn, report, ask, typed, echo } = await notesPanel(h, directory)
+  test(`Add notes keeps its file when the panel shows another diff or hides while it is typed (${where})`, async () => fixture(async (h, directory) => {
+    const { id, spawn, report, ask, typed, echo } = await notesPanel(h, directory)
     const outcome = ask()
     await typed()
     await h.request('desktop:git-diff-context', { ...report, path: 'src/b.ts' })
+    await h.request('desktop:git-diff-context', null, report)
     echo()
-    assert.deepEqual(await outcome, { result: 'changed' })
-    await pause(200)
-    assert.equal(spawn.written.length, 1)
+    assert.deepEqual(await outcome, { result: 'sent' })
+    assert.deepEqual(spawn.written.slice(1), ['\r'])
+    const contextId = /list (notes-[0-9a-f]{32})/.exec(spawn.written[0]!)![1]!
+    const listed = await h.gitNotesAction(id, report.profileId, { action: 'list', contextId }) as { path: string; diff: string }
+    assert.equal(listed.path, 'src/a.ts')
+    assert.match(listed.diff, /new:1 \+new/)
+    await h.gitNotesAction(id, report.profileId, { action: 'add', contextId, notes: [{ side: 'new', startLine: 1, endLine: 1, body: 'It says new now.' }] })
+    assert.equal((await h.request<GitDiffNotesFileView>('desktop:git-notes-get', report.profileId, report.repoId, report.path, false, false)).notes.length, 1)
+    // A restart starts another process in the same tab, which must not use this ID either.
+    if (where === 'host') await h.request('desktop:restart-tab', id)
+    else spawn.emitExit(0)
+    await waitFor(() => h.gitNotesAction(id, report.profileId, { action: 'list', contextId }).then(() => '', String),
+      message => message.includes('Add notes again'), 'the request ends with its process')
   }))
 
   if (where === 'host') test(`Add notes returns all held typing when the conversation switches (${where})`, async () => fixture(async (h, directory) => {

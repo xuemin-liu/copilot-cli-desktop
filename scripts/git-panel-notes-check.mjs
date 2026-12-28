@@ -35,6 +35,9 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
     userData: directory,
     resolveTab: () => ({ ownerId: 'tab-1', detached: false }),
     canAccessSharedTab: () => true,
+    tabOwner: () => ({ ownerId: 'tab-1' }),
+    openReads: (profile, reader) => service.subscribe(reader, profile),
+    closeReads: (profile, reader) => service.unsubscribe(reader, profile),
     resolveRepoFolder: async (profile, sender, repo) => ({ folder: service.repoFolder(sender, profile, repo), name: 'alpha' }),
     readRepoStatus: (profile, sender, repo) => status ??= service.getStatus(sender, profile, repo),
     readRepoDiff: (profile, sender, repo, entry, staged, whole) => {

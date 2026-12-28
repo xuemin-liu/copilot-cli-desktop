@@ -85,7 +85,9 @@ if (!process.versions.electron) {
   const env = { ...process.env, GIT_PANEL_CHECK_DIR: directory, GIT_PANEL_CHECK_ARTIFACTS: artifacts }
   delete env.ELECTRON_RUN_AS_NODE
   const flags = process.argv.slice(2).filter(flag => ['--change-navigation', '--worktree-storage', '--cursor-context', '--active-session', '--subscription-recovery', '--wsl-resubscribe', '--refresh-notes'].includes(flag))
-  const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...flags], { env, stdio: 'inherit', windowsHide: true })
+  // The layout checks of the notes compare pixels, which a scaled display would make fractional.
+  const scale = refreshNotes ? ['--force-device-scale-factor=1'] : []
+  const child = spawn((await import('electron')).default, [...scale, fileURLToPath(import.meta.url), ...flags], { env, stdio: 'inherit', windowsHide: true })
   const timer = setTimeout(() => child.kill(), subscriptionOnly ? 120_000 : 360_000)
   try {
     const code = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', accept) })
@@ -309,6 +311,9 @@ if (!process.versions.electron) {
         userData: directory,
         resolveTab: () => ({ ownerId: 'tab-1', detached: false }),
         canAccessSharedTab: () => true,
+        tabOwner: () => ({ ownerId: 'tab-1' }),
+        openReads: (profile, reader) => service.subscribe(reader, profile),
+        closeReads: (profile, reader) => service.unsubscribe(reader, profile),
         resolveRepoFolder: async (profile, sender, repo) => ({ folder: service.repoFolder(sender, profile, repo), name: 'alpha' }),
         readRepoStatus: async (profile, sender, repo) => {
           const status = await service.getStatus(sender, profile, repo)
@@ -897,6 +902,7 @@ ${point.missing}`)
     await click('button[aria-label="Switch to main"]')
     await until('!!document.querySelector(".git-branches .git-feedback button")', 'branch switch in progress')
     await clickByText('.git-tabs button', 'Changes')
+    await until('!!document.querySelector(".git-amend-open")', 'the Changes tab is shown')
     await click('.git-amend-open')
     assert.equal(await ui('!!document.querySelector(".git-amend-open:disabled")'), true, 'Amend stays locked during a pending branch switch')
     switchConfirmation.resolve(true)
@@ -1322,7 +1328,7 @@ ${point.missing}`)
     await until('/Cancelled/.test(document.querySelector(".git-message-error")?.innerText || "")', 'cancelled')
     assert.equal(await ui('document.querySelector(\'.git-feedback[data-area="commit"] details\').open'), false)
     await click('.git-feedback[data-area="commit"] summary')
-    assert.match(await text('.git-output'), /slow hook started/, 'the hook output belongs to the original repository')
+    await until('/slow hook started/.test(document.querySelector(".git-output")?.innerText || "")', 'the hook output belongs to the original repository')
     await chooseRepo('beta')
     await until('document.querySelector(".git-repo-selected")?.innerText.startsWith("beta")', 'manual switch after the failure')
     assert.equal(await ui('!!document.querySelector(".git-message-error, .git-output")'), false, 'manual switching hides another repository’s errors and output')
@@ -1637,7 +1643,7 @@ ${point.missing}`)
       assert.equal(await ui(valueOf('.git-commit textarea')), 'keep this draft')
     }
     await clickByText('.git-tabs button', 'Branches')
-    assert.match(await text('.git-feedback[data-area=branch]'), /Switched to same-tip/)
+    await until('/Switched to same-tip/.test(document.querySelector(".git-feedback[data-area=branch]")?.innerText || "")', 'the Branches tab still reports the switch')
     await clickByText('.git-tabs button', 'Changes')
     git(alpha, 'switch', '-q', 'main')
     service.requestRefresh(PROFILE)
@@ -1682,7 +1688,8 @@ ${point.missing}`)
     assert.notDeepEqual(oldPage, deepHashes.slice(0, 50), 'deepening reordered the first page')
     await click('.git-history > button')
     await until('document.querySelector(".git-history > button")?.disabled === false', 'deepened history loaded')
-    assert.deepEqual(await hashes(), deepHashes.slice(0, 50), 'a changed traversal restarts on the current first page')
+    // The button reads as enabled until the click above has been handled, so wait for the page the click loads.
+    await until(`JSON.stringify([...document.querySelectorAll(".git-log-meta code")].map(element => element.innerText)) === ${JSON.stringify(JSON.stringify(deepHashes.slice(0, 50)))}`, 'a changed traversal restarts on the current first page')
     await click('.git-history > button')
     await until('document.querySelectorAll(".git-log li").length === 100', 'deepened second page')
     assert.deepEqual(await hashes(), deepHashes.slice(0, 100))
@@ -1751,6 +1758,14 @@ ${point.missing}`)
     await delay(100)
     await clickByText('.git-overview-row', 'alpha\n')
     await until('!document.querySelector(".git-overview") && document.querySelector(".git-commit textarea")?.value === "draft: alpha overview"', 'alpha draft preserved across overview navigation')
+    // The draft typed into beta's message box above is kept with beta, and the subscription recovery check expects an
+    // empty box there, as it finds when it runs alone. Take the draft out while shared.txt is still staged: the commit
+    // button is then disabled only once the panel itself has dropped the draft.
+    await chooseRepo('beta')
+    await until('document.querySelector(".git-commit textarea")?.value === "draft: beta overview"', 'beta draft kept while alpha was open')
+    await until('!!document.querySelector(".git-commit-button:enabled")', 'beta can commit its draft')
+    await clearDraft()
+    await until('document.querySelector(".git-commit textarea")?.value === "" && !!document.querySelector(".git-commit-button:disabled")', 'beta draft cleared')
     // Restore clean beta and remove temporary overview fixtures before subscription recovery check.
     git(beta, 'reset', '-q', 'HEAD', '--', 'shared.txt')
     await rm(join(beta, 'shared.txt'), { force: true })
@@ -1852,7 +1867,7 @@ ${point.missing}`)
         await until('!document.querySelector(".git-diff-add-notes").disabled', 'ready again')
         return (await ui('window.__inserted')).slice(before)
       }
-      assert.deepEqual(await addNotes({ result: 'sent' }, 'will appear on this diff'), [])
+      assert.deepEqual(await addNotes({ result: 'sent' }, 'will appear on its diff'), [])
       assert.deepEqual(await addNotes({ result: 'pasted' }, 'Check the terminal and press Enter'), [])
       assert.deepEqual(await addNotes({ result: 'changed' }, 'not submitted'), [])
       assert.deepEqual(await addNotes({ result: 'changed', typed: true }, 'It is shown above the terminal'), [])

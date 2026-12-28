@@ -236,7 +236,7 @@ test('a notes request says why it cannot be typed now', () => {
 
 function notesHarness(ready: Partial<NotesRequestState> = {}, typed = '', fail?: 'paste' | 'enter' | 'release') {
   let clock = 0, held = false, stage: (() => void) | null = null
-  let state: NotesRequestState = { ...notesReady, ...ready }, diff: 'same' | 'missing' | 'different' = 'same'
+  let state: NotesRequestState = { ...notesReady, ...ready }, diff: 'same' | 'different' = 'same'
   const log: string[] = []
   const outcome = runNotesRequestSubmit(notesPrompt, {
     read: () => state, diff: () => diff, now: () => clock,
@@ -265,11 +265,7 @@ test('a notes request presses Enter once, after a late echo, and then passes the
   const h = notesHarness()
   h.step(200)
   assert.deepEqual(h.log, [pasteOf], 'no Enter before the box shows the text, even after 10 seconds')
-  h.setDiff('missing')
   h.set({ composer: shown(notesPrompt) })
-  h.step()
-  assert.deepEqual(h.log, [pasteOf], 'no Enter while the panel loads the diff again')
-  h.setDiff('same')
   h.step()
   assert.deepEqual(await h.outcome, { result: 'sent' })
   h.step(5)

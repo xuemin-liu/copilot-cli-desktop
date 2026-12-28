@@ -267,7 +267,7 @@ export type NotesRequestSubmit =
   | { result: 'sent'; typed?: string }
   /** The text is in the box, but was not seen there in time: the person checks it and presses Enter. */
   | { result: 'pasted'; typed?: string }
-  /** The session, its window or the open diff changed after the paste: nothing was submitted. */
+  /** The session or its window changed after the paste, or the request ended: nothing was submitted. */
   | { result: 'changed'; typed?: string }
   /** Nothing was typed. */
   | { result: 'paste'; reason: NotesRequestPasteReason }
@@ -275,8 +275,8 @@ export type NotesRequestSubmit =
 export interface NotesRequestController {
   read(pasted?: string): NotesRequestState
   beforePaste?(state: NotesRequestState, checks: ReturnType<typeof notesRequestChecks>): void
-  /** The diff the session would read now, against the one asked about. `missing` while the panel is loading it again. */
-  diff(): 'same' | 'missing' | 'different'
+  /** Whether the request still stands for the diff that was asked about. */
+  diff(): 'same' | 'different'
   /** Hold back the person's keys until the outcome is known. */
   beginHold(): void
   holding(): boolean
@@ -317,14 +317,13 @@ export async function runNotesRequestSubmit(text: string, controller: NotesReque
       let sent = false
       try {
         const state = controller.read(controller.holding() ? pasted : undefined)
-        const diff = controller.diff()
         const ready = notesRequestUnchanged(state)
         // A split repaint can set the approval badge before the paste can be verified. Only wait, under the same deadline.
         const waiting = state.approvalEchoPending && state.tabStatus === 'approval-needed' && state.sessionStatus === 'approval-needed'
           && notesRecipientUnchanged(state)
-        if (!controller.holding() || (!ready && !waiting) || diff === 'different') {
+        if (!controller.holding() || (!ready && !waiting) || controller.diff() === 'different') {
           finishWithHeldInput('changed')
-        } else if (ready && diff === 'same' && pasteLanded(state.composer, pasted)) {
+        } else if (ready && pasteLanded(state.composer, pasted)) {
           controller.writeEnter()
           sent = true
           controller.releaseHeld()
