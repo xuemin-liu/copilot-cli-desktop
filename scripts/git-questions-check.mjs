@@ -139,11 +139,15 @@ export async function checkDiffQuestions(win, tabId) {
   // Add notes, then look at something else at once. The CLI still explains the file that was clicked.
   await waitForIdle()
   const service = gitDiffNotes()
+  const { wsl } = await import('../dist/src/main/main.js')
+  const [{ repoId, senderId }] = [...service.activeContexts.values()]
   const seen = []
   const handle = service.handleCliRequest.bind(service)
   service.handleCliRequest = async (tab, profile, owner, request) => {
     const panel = await ui('!!document.querySelector(".git-panel")?.getBoundingClientRect().width')
-    const step = { action: request.action, id: request.contextId, panel }
+    // In WSL the hidden panel has let go of Git by now. This is what used to end the request.
+    const panelRead = await wsl.git(profile, senderId, 'status', [profile, repoId])?.then(() => 'open', String)
+    const step = { action: request.action, id: request.contextId, panel, panelRead }
     seen.push(step)
     try { return await handle(tab, profile, owner, request) } catch (error) { step.error = String(error); throw error }
   }
@@ -151,21 +155,16 @@ export async function checkDiffQuestions(win, tabId) {
   const entries = '[...document.querySelectorAll(".git-group[aria-label=Changes] .git-entry")]'
   const clicked = await ui(`${entries}.findIndex(node => node.matches('[aria-current="true"], .git-entry-selected, [aria-selected="true"]') || /^a\\.txt/i.test(node.title))`)
   assert.ok(await ui(entries + '.length') > 1, 'the check needs another changed file to look at')
-  const [{ repoId, senderId }] = [...service.activeContexts.values()]
   await click('.git-diff-add-notes:enabled')
   await ui(`${entries}[${clicked === 0 ? 1 : 0}].click()`)
   await wait('!document.querySelector(".git-diff-lines")?.innerText.includes("return counter + 42")', 'another file in the panel')
   await click('.session-git-toggle')
   await wait('!document.querySelector(".git-panel")?.getBoundingClientRect().width', 'hidden Git panel')
-  // In WSL the hidden panel lets go of Git. This is what used to end the request.
-  const { wsl } = await import('../dist/src/main/main.js')
-  const profileId = await ui('window.copilotDesktop.getState().then(s => s.activeProfileId)')
-  const panelRead = wsl.git(profileId, senderId, 'status', [profileId, repoId])
-  if (panelRead) await assert.rejects(panelRead, /git-subscription-missing/)
   assert.deepEqual(seen, [], 'the CLI had not read anything yet')
   await wait(`window.copilotDesktop.getTabBacklog(${JSON.stringify(tabId)}).then(text => text.replace(/\\s/g, '').includes('Finishedadd-notes'))`, 'notes added while the panel is hidden', 90_000)
   assert.deepEqual(seen.map(step => [step.action, step.panel, step.error]), [['list', false, undefined], ['add', false, undefined]])
   assert.ok(seen.every(step => /^notes-[0-9a-f]{32}$/.test(step.id)))
+  assert.ok(seen.every(step => step.panelRead === undefined || step.panelRead.includes('git-subscription-missing')), JSON.stringify(seen))
   service.handleCliRequest = handle
   await click('.session-git-toggle')
   await wait(entries + '.length > 1', 'file list again')
