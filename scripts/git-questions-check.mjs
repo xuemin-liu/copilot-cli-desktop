@@ -268,7 +268,7 @@ export async function checkDiffQuestions(win, tabId, commands = [], conversation
     }
     await click('.git-diff-add-notes:enabled')
     // The turn is over once the screen is idle again and stays so. Counting its lines fails, as /clear removes earlier ones.
-    for (const end = Date.now() + 90_000; seen.length < 2 || session.screenActivity !== 'idle'
+    for (const end = Date.now() + 90_000; seen.length < 2 || (session.screenActivity ?? session.activity) !== 'idle'
       || Date.now() - sessionLastOutputAt.get(tabId) < 2000; await delay(200)) {
       assert.ok(Date.now() < end, 'Add notes after ' + command + ' ' + JSON.stringify(seen) + '\n' + plain(await backlog()).slice(-600))
     }
@@ -290,7 +290,7 @@ export async function checkDiffQuestions(win, tabId, commands = [], conversation
     await start()
     await click('.session-git-toggle')
     await wait('!document.querySelector(".git-panel")?.getBoundingClientRect().width', 'hidden Git panel')
-    for (const end = Date.now() + 120_000; !seen.some(step => step.action === 'summary') || session.screenActivity !== 'idle'
+    for (const end = Date.now() + 120_000; !seen.some(step => step.action === 'summary') || (session.screenActivity ?? session.activity) !== 'idle'
       || Date.now() - sessionLastOutputAt.get(tabId) < 2000; await delay(200)) {
       assert.ok(Date.now() < end, 'Explain all changes ' + label + ' ' + JSON.stringify(seen) + '\n' + plain(await backlog()).slice(-900))
     }
