@@ -190,6 +190,17 @@ test('worktree list blocks are parsed with their flags, paths spelled the platfo
   assert.deepEqual(parseWorktrees(''), [])
 })
 
+test('NUL-delimited worktree fields preserve line breaks in paths and lock reasons', () => {
+  const path = '/tmp/first\nsecond\rthird'
+  const reason = 'Line one\r\n\nworktree /fake\nbranch refs/heads/fake'
+  const head = 'a'.repeat(40)
+  const output = ['worktree ' + path, 'HEAD ' + head, 'detached', 'locked ' + reason, '', ''].join('\0')
+  assert.deepEqual(parseWorktrees(output, Infinity, '\0'), [{
+    path: process.platform === 'win32' ? path.replace(/\//g, '\\') : path,
+    head, branch: null, detached: true, bare: false, locked: reason, prunable: null,
+  }])
+})
+
 test('countStatusEntries matches groupStatusEntries semantics including MM and conflicts', () => {
   const output = [
     '# branch.oid ' + 'a'.repeat(40),

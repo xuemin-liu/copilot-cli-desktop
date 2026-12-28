@@ -256,6 +256,9 @@ handle, only input/output/resize events.
   the other choices. Desktop leaves existing checkouts and those used by another tab alone.
   For local projects, Desktop deletes the generated branch only if another branch contains
   its commits and sends changed worktrees to the Recycle Bin only after confirmation.
+  Desktop keeps a worktree if it detects an unfinished Git operation or cannot verify
+  the operation state, even after confirmation. Run `git status` in that worktree
+  and finish or abort any paused operation before removing it.
   [WSL workspaces](#wsl-workspaces) keep changed worktrees, including those with ignored
   files or unique commits. Linux removal is permanent.
 - A Copilot management center that can install, repair, and update the official

@@ -15681,6 +15681,50 @@ test('a worktree a dormant tab resumes in is kept even while its saved folder is
   })
 })
 
+test('closing a worktree session explains a paused operation even if it began during confirmation', async t => {
+  const git = await findGitForTests()
+  if (!git) return t.skip('Git unavailable')
+  await fixture(async (h, directory) => {
+    const { profile, capabilities } = configure(h, directory)
+    profile.defaultResumeMode = 'new'
+    h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+    h.createTestWindow()
+    await h.createMain()
+    const notices = h.captureWorkflowNotifications()
+    const admin = (cwd: string) => execFileSync(git.path, ['rev-parse', '--absolute-git-dir'], { cwd, encoding: 'utf8' }).trim()
+    const first = await startWorktreeSession(h, directory, git.path)
+    await mkdir(join(admin(first.worktree), 'rebase-merge'))
+    const prompts = h.answerMessageBoxes(0)
+    await h.request('desktop:close-tab', first.tabId)
+    await h.worktreeCleanups()
+    assert.equal(prompts.length, 0)
+    assert.ok(existsSync(first.worktree))
+    assert.match(notices.find(n => n.title === 'Worktree kept')?.body ?? '', /rebase.*git status.*finish or abort/)
+
+    await h.requestSettings('desktop-settings:update-preferences', { worktreeCleanup: 'ask' })
+    const second = await startWorktreeSession(h, directory, git.path)
+    const notes = join(second.worktree, 'notes.txt')
+    writeFileSync(notes, 'uncommitted')
+    const accepted = h.answerMessageBoxes(0, () => mkdir(join(admin(second.worktree), 'sequencer')))
+    await h.request('desktop:close-tab', second.tabId)
+    await h.worktreeCleanups()
+    assert.equal(accepted.length, 1)
+    assert.equal(await readFile(notes, 'utf8'), 'uncommitted')
+    assert.ok(!h.shellCalls.some(call => call.action === 'trash'))
+    const kept = notices.filter(n => n.title === 'Worktree kept').at(-1)
+    assert.match(kept?.body ?? '', /cherry-pick or revert.*git status/)
+    assert.ok(kept?.body.includes(second.name))
+
+    const third = await startWorktreeSession(h, directory, git.path)
+    writeFileSync(join(admin(third.worktree), 'gitdir'), 'invalid backpointer\n')
+    await h.request('desktop:close-tab', third.tabId)
+    await h.worktreeCleanups()
+    assert.equal(accepted.length, 1, 'no confirmation offered for an unverifiable worktree')
+    assert.ok(existsSync(third.worktree))
+    assert.match(notices.find(n => n.title === 'Worktree kept' && n.body.includes(third.name))?.body ?? '', /could not verify.*git status/)
+  })
+})
+
 test('closing a worktree session reports failed cleanup without promising the folder was kept', async (t) => {
   const git = await findGitForTests()
   if (!git) return t.skip('Git unavailable')
@@ -15704,7 +15748,7 @@ test('closing a worktree session reports failed cleanup without promising the fo
     const second = await startWorktreeSession(harness, directory, git.path)
     writeFileSync(join(second.worktree, 'notes.txt'), 'unsaved')
     harness.answerMessageBoxes(0)
-    // Lock after the final inspection so Git refuses to unregister the now-missing worktree.
+    // A lock during trash must stop unregistering the now-missing worktree.
     harness.beforeTrash(() => { execFileSync(git.path, ['worktree', 'lock', second.worktree], { cwd: second.repo }) })
     await harness.request('desktop:close-tab', second.tabId)
     await harness.worktreeCleanups()
