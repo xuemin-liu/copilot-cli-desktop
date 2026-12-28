@@ -318,6 +318,7 @@ export async function startSessionTab(
     newWorktree?: true
     /** Copilot's own new worktree, for a rule: the commit it starts from instead of the project's `HEAD`. */
     worktreeStart?: string
+    plannedWorktree?: string
     /** WSL only: the linked worktree, just confirmed in Linux, that the session runs in instead of the workspace's folder. */
     wslWorktree?: SessionWorktreeInfo
     /** Only the session which created the checkout can trigger its close policy. */
@@ -471,7 +472,7 @@ export async function startSessionTab(
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
     assertWorkspaceListed(profile)
     if (!sideOptions.reviewer && !connectSessionId) assertSavedTabCapacity(profile.id)
-    const { args, deterministicSessionId, worktreeName } = finalizeSessionArgs(plan, resumeMode, resumeSessionId, !!sideOptions.checkSwitch)
+    const { args, deterministicSessionId, worktreeName } = finalizeSessionArgs(plan, resumeMode, resumeSessionId, !!sideOptions.checkSwitch, sideOptions.plannedWorktree)
     if (sideOptions.sideChat) args.push('--mode=interactive')
     if (sideOptions.reviewer) args.push(...reviewerLaunchArguments(sideOptions.reviewer.area.home))
 
