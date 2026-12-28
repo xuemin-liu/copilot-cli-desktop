@@ -6,12 +6,14 @@ import { maskSecrets } from './git-prompt.js'
 export const MAX_NOTE_QUOTE_CHARS = 600
 const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g
 
-/** Only saved for complete, unmasked ranges. The displayed quote alone can be a prefix. */
+/** Derived only from a complete, sanitized range. Never hash the raw value of a masked secret. */
 export interface GitNoteFingerprint {
   length: number
   exact: string
   content: string
   changesOnly: boolean
+  /** Masking or control removal can make unrelated lines identical. Never search for this text. */
+  inPlaceOnly?: true
 }
 
 export type NoteLocation = 'outside' | 'changed' | 'ambiguous' | 'unavailable' | 'context' | 'missing'
@@ -24,16 +26,29 @@ function withoutMarkers(text: string): string {
   return text.split('\n').map(line => line.slice(1)).join('\n')
 }
 
-function fingerprint(text: string, length: number): GitNoteFingerprint {
-  return { length, exact: digest(text), content: digest(withoutMarkers(text)), changesOnly: !text.split('\n').some(line => !/^[+-]/.test(line)) }
+function sanitized(text: string): string {
+  return maskSecrets(text.replace(CONTROL_CHARS, '')).text
+}
+
+function fingerprint(text: string, length: number, inPlaceOnly = false): GitNoteFingerprint {
+  return {
+    length, exact: digest(text), content: digest(withoutMarkers(text)),
+    changesOnly: !text.split('\n').some(line => !/^[+-]/.test(line)),
+    ...(inPlaceOnly && { inPlaceOnly: true }),
+  }
+}
+
+function completeQuote(note: GitDiffNote): boolean {
+  return !!note.quote && note.quote.length < MAX_NOTE_QUOTE_CHARS &&
+    note.quote.split('\n').length === note.endLine - note.startLine + 1
 }
 
 function identity(note: GitDiffNote): GitNoteFingerprint | undefined {
-  if (note.redacted || !note.quote) return undefined
+  if (note.redacted || !note.quote || note.anchor?.inPlaceOnly) return undefined
   const length = note.endLine - note.startLine + 1
   if (note.anchor) return note.anchor.length === length ? note.anchor : undefined
   // Version 1 notes may have been clipped, masked or collected across a gap in the hunks.
-  if (note.quote.length >= MAX_NOTE_QUOTE_CHARS || note.quote.includes('[REDACTED') || note.quote.split('\n').length !== length) return undefined
+  if (!completeQuote(note) || note.quote.includes('[REDACTED')) return undefined
   return fingerprint(note.quote, length)
 }
 
@@ -78,16 +93,21 @@ export class GitNoteRows {
     }
     if (redacted) return { quote: '', redacted: true, anchor: undefined }
     const raw = lines.join('\n')
-    const { text } = maskSecrets(raw.replace(CONTROL_CHARS, ''))
+    const text = sanitized(raw)
     return {
       quote: text.slice(0, MAX_NOTE_QUOTE_CHARS), redacted: false,
-      anchor: raw === text && text ? fingerprint(text, lines.length) : undefined,
+      anchor: text ? fingerprint(text, lines.length, raw !== text) : undefined,
     }
   }
 
   matches(note: GitDiffNote): boolean {
-    const saved = identity(note)
-    return !!saved && this.range(note.side, note.startLine, note.endLine)?.anchor?.exact === saved.exact
+    const current = this.range(note.side, note.startLine, note.endLine)
+    if (!current) return false
+    if (note.redacted || current.redacted) return note.redacted && current.redacted
+    // Older notes have only the bounded, sanitized quote. Require every line in place.
+    if (!note.anchor) return completeQuote(note) && note.quote === current.quote
+    return note.anchor.length === note.endLine - note.startLine + 1 &&
+      note.anchor.inPlaceOnly === current.anchor?.inPlaceOnly && note.anchor.exact === current.anchor?.exact
   }
 
   /** Marker-free matches are only for explaining a change of status. They never authorize a move. */
@@ -123,15 +143,18 @@ export class GitNoteRows {
     const length = note.endLine - note.startLine + 1
     const prefix = withoutMarkers(note.quote)
     const first = prefix.split('\n', 1)[0]!
+    const clean = note.anchor?.inPlaceOnly || note.quote.includes('[REDACTED')
+    const content = (line: string) => (clean ? sanitized(line) : line).slice(1)
     // Legacy ranges can span very large gaps. Only probe actual starts in rendered rows.
     for (const [i, row] of this.rows.new) {
       if (i > end) break
-      if (i + length <= start || !row.text.slice(1).startsWith(first)) continue
-      let text = row.text.slice(1)
+      if (i + length <= start) continue
+      let text = content(row.text)
+      if (!text.startsWith(first)) continue
       for (let j = i + 1; j < i + length && text.length < prefix.length; j++) {
         const next = this.line('new', j)
         if (!next) break
-        text += '\n' + next.text.slice(1)
+        text += '\n' + content(next.text)
       }
       // A complete short quote (especially a blank line) must not veto every longer line.
       if (text === prefix || (note.quote.length >= MAX_NOTE_QUOTE_CHARS && text.startsWith(prefix)) ||

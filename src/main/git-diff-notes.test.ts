@@ -1635,3 +1635,132 @@ test('a removed blank line or short complete quote does not veto unrelated addit
   assert.equal((await fx.add(2, 2, scope.contextId)).added.length, 1)
   assert.equal((await fx.read()).notes.filter(note => note.location === 'missing').length, 2)
 })
+
+for (const [label, code] of [
+  ['type annotation', '  token: string'],
+  ['masked value', 'example ghp_' + 'x'.repeat(36)],
+  ['control character', 'value\x1b[0m'],
+] as const) {
+  test(`in-place notes on a ${label} support line questions and explicit reattachment without automatic relocation`, async t => {
+    const fx = await notebook(t)
+    const text = additions(code, 'independent')
+    fx.setDiff(text)
+    const saved = (await fx.add(1)).added[0]!
+    const current = (await fx.read()).notes[0]!
+    assert.equal(current.location, undefined)
+    assert.equal(current.stale, false)
+    assert.notEqual(current.quote, '+' + code)
+    assert.equal((await fx.add(1)).skipped[0]?.reason, 'already-noted')
+    const ask = await fx.service.createQuestionFromUi({ ...fx.askInput(), question: 'Explain the type',
+      target: { kind: 'line', side: 'new', line: 1, text: '+' + code } })
+    ask.release()
+    assert.equal(ask.note.id, saved.id)
+    assert.equal(ask.excerpt, current.quote)
+    const moved = additions('something else', code)
+    fx.setDiff(moved)
+    const detached = (await fx.read()).notes[0]!
+    assert.equal(detached.startLine, 1)
+    assert.ok(detached.location)
+    const { scope } = await fx.service.prepareRefresh(10, fx.report, session[0], session[2],
+      { mode: 'uncovered', diffHash: displayedHash(moved) })
+    assert.equal((await fx.add(2, 2, scope.contextId)).added.length, 0, 'do not duplicate a possible match')
+    await fx.service.reattachFromUi(10, fx.report, { ...noteRef(detached), sourceStaged: false,
+      diffHash: displayedHash(moved), side: 'new', startLine: 2, endLine: 2 })
+    const updated = (await fx.read()).notes[0]!
+    assert.equal(updated.id, saved.id)
+    assert.equal(updated.startLine, 2)
+    assert.equal(updated.location, undefined)
+    assert.equal(updated.thread[0]?.id, ask.questionId)
+    await fx.ask(updated.id)
+    const stored = await readFile(gitDiffNotesStorePath(fx.dir, PROFILE), 'utf8')
+    assert.ok(!stored.includes(code))
+    assert.ok(!stored.includes(createHash('sha256').update('+' + code).digest('hex')))
+  })
+}
+
+test('short masked quotes from existing workspaces still match in place, including a whole block', async t => {
+  const fx = await notebook(t)
+  const text = additions('interface Login {', '  user: string', '  password: string', '}')
+  fx.setDiff(text)
+  const first = (await fx.add(1, 4)).added[0]!
+  const file = gitDiffNotesStorePath(fx.dir, PROFILE)
+  const data = JSON.parse(await readFile(file, 'utf8')) as { buckets: Record<string, { notes: GitDiffNote[] }> }
+  for (const bucket of Object.values(data.buckets)) for (const note of bucket.notes) delete note.anchor
+  await writeFile(file, JSON.stringify(data))
+  fx.service.invalidateWorkspace(PROFILE)
+  fx.select()
+  assert.equal((await fx.read()).notes[0]?.location, undefined)
+  await fx.ask(first.id)
+  fx.setDiff(text.replace('user: string', 'user: number'))
+  assert.ok((await fx.read()).notes[0]?.location)
+})
+
+test('redacted rows stay inline across views and allow refresh of other additions without exposing code', async t => {
+  const fx = await notebook(t)
+  const text = additions('-----BEGIN PRIVATE KEY-----', 'example-only', '-----END PRIVATE KEY-----', 'visible')
+  fx.setDiff(text)
+  const saved = (await fx.add(2)).added[0]!
+  assert.equal(saved.redacted, true)
+  for (const wholeFile of [false, true, false]) {
+    fx.select(false, wholeFile)
+    const current = (await fx.read()).notes[0]!
+    assert.equal(current.id, saved.id)
+    assert.equal(current.location, undefined)
+    assert.equal(current.stale, false)
+    assert.equal(current.quote, '')
+    assert.equal(current.anchor, undefined)
+  }
+  await fx.ask(saved.id)
+  const { scope } = await fx.service.prepareRefresh(10, fx.report, session[0], session[2],
+    { mode: 'uncovered', diffHash: displayedHash(text) })
+  assert.equal((await fx.add(4, 4, scope.contextId)).added.length, 1)
+  assert.doesNotMatch(await readFile(gitDiffNotesStorePath(fx.dir, PROFILE), 'utf8'), /example-only/)
+  fx.setDiff(additions('new', 'unrelated', 'code', 'visible'))
+  assert.ok((await fx.read()).notes[0]?.location, 'do not bind a redacted note to newly public code')
+  const ask = await fx.service.createQuestionFromUi({ ...fx.askInput(), question: 'Explain the new line',
+    target: { kind: 'line', side: 'new', line: 2, text: '+unrelated' } })
+  ask.release()
+  assert.notEqual(ask.note.id, saved.id)
+})
+
+test('sensitive paths keep visible questions on their original coordinates with follow-ups and no excerpts', async t => {
+  const fx = await notebook(t)
+  const path = '.env'
+  const status = fx.deps.readRepoStatus
+  fx.deps.readRepoStatus = async (...args) => {
+    const result = await status(...args)
+    return { ...result, unstaged: result.unstaged.map(entry => ({ ...entry, path })) }
+  }
+  const diff = fx.deps.readRepoDiff
+  fx.deps.readRepoDiff = async (...args) => ({ ...await diff(...args), path, withheldReason: 'sensitive-path' })
+  fx.setDiff(additions('private-row', 'second-row'))
+  const input = { ...fx.askInput(), path }
+  fx.service.reportDiffContext(10, { ...fx.report, path })
+  const note = (await fx.add(2)).added[0]!
+  const ask = await fx.service.createQuestionFromUi({ ...input, question: 'Why?',
+    target: { kind: 'line', side: 'new', line: 1, text: '+private-row' } })
+  ask.release()
+  const result = await fx.service.getFileNotes(PROFILE, 10, 'repo-1', path, false)
+  assert.equal(result.withheldReason, 'sensitive-path')
+  assert.deepEqual(result.notes.map(n => n.id), [note.id, ask.note.id])
+  assert.ok(result.notes.every(n => n.redacted && !n.location && !n.stale && !n.quote && !n.anchor))
+  const follow = await fx.service.createQuestionFromUi({ ...input, question: 'What else?', target: { kind: 'note', noteId: ask.note.id } })
+  follow.release()
+  assert.equal(follow.excerpt, null)
+  assert.doesNotMatch(await readFile(gitDiffNotesStorePath(fx.dir, PROFILE), 'utf8'), /private-row|second-row/)
+})
+
+test('a status from a different repository cannot authorize a note move or a refresh', async t => {
+  const fx = await notebook(t)
+  const first = (await fx.add(11)).added[0]!
+  const status = fx.deps.readRepoStatus
+  fx.deps.readRepoStatus = async (...args) => {
+    const result = await status(...args)
+    return { ...result, summary: { ...result.summary, folder: '/repo/other' } }
+  }
+  const view = await fx.read()
+  assert.equal(view.notes[0]?.id, first.id)
+  assert.equal(view.notes[0]?.location, 'unavailable')
+  await assert.rejects(fx.service.prepareRefresh(10, fx.report, session[0], session[2],
+    { mode: 'uncovered', diffHash: displayedHash(SAMPLE_HUNK) }), /repository changed/)
+})

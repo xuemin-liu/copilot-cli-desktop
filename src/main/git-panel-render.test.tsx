@@ -1474,3 +1474,18 @@ test('reply-only reads preserve current view labels and the other bucket, withou
   const moved = { ...next, anchorRevision: 2 }
   assert.deepEqual(mergeNoteThreads([old], [moved]), [moved])
 })
+
+test('a redacted conversation stays inline with follow-up and retry while code actions stay disabled', () => {
+  const note = panelNote('private', { redacted: true, quote: '', thread: [{
+    id: 'q-11111111', role: 'user', text: 'Why?', createdAt: '2026-01-01', status: 'pending',
+    deliveryState: 'prepared', diffHash: '1'.repeat(64),
+  }] })
+  const html = renderToStaticMarkup(<GitDiffView diff={diff('@@ -0,0 +1 @@\n+shown locally')} notes={{
+    items: [note], canAsk: true, onAsk: async () => true, onDeleteQuestion() {}, onDeleteNote() {},
+    onRetry() {}, onRegenerate() {}, verifyUnavailable: 'Code withheld',
+  }} />)
+  assert.doesNotMatch(html, /git-diff-notes-unanchored|git-note-quote/)
+  assert.match(html, /<button type="button" title="Ask a follow-up question about this line">Ask follow-up/)
+  assert.match(html, /class="git-diff-note-retry" title="Retry this question/)
+  assert.match(html, /disabled="" title="Code withheld">Regenerate/)
+})

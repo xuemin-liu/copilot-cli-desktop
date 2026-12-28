@@ -402,7 +402,8 @@ your repository under Desktop's app data.
 - **When code is withheld.** The panel explains why. The helper's `current` result has `diff: null` and a
   `withheldReason` such as `whole-file-truncated` or `snapshot-mismatch`. Only a sensitive path sets `sensitive`.
   A display, verification or annotated-output limit sets `truncated`. Never guess missing anchors. Previously
-  redacted notes have no saved quote, so they cannot follow moved code by matching its text.
+  redacted notes have no saved quote. They stay on their original lines while those lines remain visible and
+  redacted. Desktop can compare a masked quote in place, but it never uses one to move a conversation automatically.
 - **Retry verification.** If Git could not read the file or the two reads disagree, choose **Rescan repositories**
   (↻) to retry even if the file has not changed. A staged copy and its modified source can share line numbers.
   In that case the helper reports `ambiguous-lines` because a note could point to either file.

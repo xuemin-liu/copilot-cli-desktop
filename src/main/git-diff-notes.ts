@@ -776,7 +776,13 @@ export class GitDiffNotesService {
     let dirty = false
     let uncertain = status.truncated
     if (viewDiff.withheldReason || viewDiff.kind !== 'text' || viewDiff.truncated) {
-      for (const note of target.notes) locations.set(note.id, 'unavailable')
+      // A sensitive file can still accept questions without excerpts. Keep those
+      // conversations at their original visible coordinates, without enabling moves.
+      const sensitive = viewDiff.withheldReason === 'sensitive-path' && viewDiff.kind === 'text' && !viewDiff.truncated
+      for (const note of target.notes) {
+        if (sensitive && note.redacted && !note.stale && !note.unanchored && snapshot.rows.matches(note)) continue
+        locations.set(note.id, 'unavailable')
+      }
       return { target, locations, leftovers, dirty, uncertain: true }
     }
 
@@ -1112,7 +1118,7 @@ export class GitDiffNotesService {
           throw new Error('This line is no longer in the displayed diff. Check the selection and try again.')
         }
         const matches = bucket.notes.filter(n => !n.stale && !n.unanchored && n.side === side &&
-          n.startLine === line && n.endLine === line)
+          n.startLine === line && n.endLine === line && snapshot.rows.matches(n))
         note = matches.find(n => n.kind === 'question') ?? matches[0]
         if (!note) {
           if (bucket.notes.length >= MAX_NOTES_PER_FILE || this.totalNotes(data) >= MAX_NOTES_PER_WORKSPACE) {
@@ -1131,7 +1137,7 @@ export class GitDiffNotesService {
         if (target.kind === 'note' && target.manual && note.kind === 'question') throw new Error('Line questions require docked Copilot.')
       }
       const anchor = range(note.side, note.startLine, note.endLine)
-      if (note.stale || note.unanchored || !anchor || (!anchor.redacted && !note.redacted && !snapshot.rows.matches(note))) {
+      if (note.stale || note.unanchored || !anchor || (!anchor.redacted && !snapshot.rows.matches(note))) {
         throw new Error('The code for this thread changed. Select a current line to ask a question.')
       }
       if (this.isSending(note)) throw new Error('A question is already being sent on this line.')
