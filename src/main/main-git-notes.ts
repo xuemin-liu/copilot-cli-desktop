@@ -25,6 +25,7 @@ import type {
 } from './git-types.js'
 import { detectApprovalPrompt } from './approval-heuristic.js'
 import type { PtySession } from './pty-session.js'
+import type { PromptDraft } from './session-name-sync.js'
 import {
   heldKeysText,
   notesRequestChecks,
@@ -341,6 +342,7 @@ export function wslNoteAskReadiness(tabId: string, session: PtySession, read: Re
       record('before-paste', state, notesRequestChecks(state), undefined, change)
     },
     withheld(result: 'changed' | 'pasted') { record(result, latest) },
+    get verifiedDraft() { return latest.wslProof === 'idle' ? promptDrafts.get(tabId) : undefined },
     get refusal() { return refusal },
   }
 }
@@ -366,6 +368,7 @@ function wslQuestionRefusal(state: NotesRequestState, screen: string, explicit: 
 
 export const wslQuestionEchoes = new WeakMap<PtySession, {
   digest: string; relay: WslPromptRelay; revision: number; output: number; expires: number
+  verifiedDraft: PromptDraft | undefined
 }>()
 
 /** Outside workflow polling, retire a transcript badge only for the exact question that just finished. */
@@ -382,7 +385,10 @@ export async function checkWslGitQuestionEcho(id: string): Promise<void> {
     return tab?.status === 'approval-needed' && sameWslQuestionRelay(id, session, relay)
       && wslQuestionEchoes.get(session) === pending && Date.now() <= pending.expires && sessionOutputSequences.get(id) === output
       && promptDrafts.get(id) === draft && draft.revision === pending.revision && draft.empty && draft.quiet()
-      && !draft.beforeFirstEnter && !draft.awaitingConversation && !draft.panelMayBeOpen && !sessionDialogMayBeOpen(id)
+      // An Ask verified on this draft leaves a possible conversation change set for other consumers.
+      // Only the original receipt can clear its badge. Explicit switches still block the check.
+      && (!draft.awaitingConversation || (pending.verifiedDraft === draft && !draft.explicitResumePending))
+      && !draft.beforeFirstEnter && !draft.panelMayBeOpen && !sessionDialogMayBeOpen(id)
       && !heldInput.has(id) && !inputTransitionPending(id) && !hasActiveReservedTurn(id)
       && quoteTrust.get(session)?.blocked() === false && projectTools().hasGitNotesBridge(id)
       && session.status === 'approval-needed' && session.screenActivity !== 'working' && session.copilotInputFrame?.empty
@@ -426,12 +432,13 @@ export async function submitGitNotesRequest(
       writePromptPaste(tabId, session, sequence)
     },
     writeEnter: () => {
+      const verifiedDraft = ask?.verifiedDraft
       type('\r')
       const draft = promptDrafts.get(tabId)
       draft?.commandOpensNoDialog()
       const relay = digest && wslGitQuestionRelays.get(session)
       if (draft && digest && relay) {
-        wslQuestionEchoes.set(session, { digest, relay, revision: draft.revision,
+        wslQuestionEchoes.set(session, { digest, relay, revision: draft.revision, verifiedDraft,
           output: sessionOutputSequences.get(tabId) ?? 0, expires: Date.now() + 5 * 60_000 })
       }
     },

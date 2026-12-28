@@ -6,18 +6,19 @@ export function diffQuestionReply(request) {
   const messages = request.messages ?? []
   const index = messages.findLastIndex(m => m.role === 'user')
   const content = JSON.stringify(messages[index]?.content ?? '')
-  const key = content.match(/ask-(?:add|del|context|follow|note|again)/g)?.at(-1)
+  const key = content.match(/ask-(?:add|del|context|follow|note|again|next)/g)?.at(-1)
   if (!key && content.includes('Prepare the fixture conversation')) return { role: 'assistant', content: 'Fixture prepared.' }
   if (!key) return
   const done = (text) => ({ role: 'assistant', content: text })
   if (messages.slice(index + 1).some(m => m.role === 'tool')) return done('Finished ' + key)
   const ids = content.match(/reply (n-[0-9a-f]{8,16} q-[0-9a-f]{8,16})\b/)?.[1]
-  const note = key === 'ask-note' || key === 'ask-again'
+  const note = key === 'ask-note' || key === 'ask-again' || key === 'ask-next'
   const [line, quote] = key === 'ask-del' ? ['old line 2', '-return counter']
     : key === 'ask-context' || note ? ['line 1', 'Upper'] : ['line 2', '+return counter + 42']
   if (!ids || !content.includes(line + ' of ') || !content.includes(quote) ||
     !content.includes('COPILOT_DESKTOP_GIT_NOTES_HELPER') || (note && !content.includes('Fixture AI note')) ||
     (key === 'ask-again' && !content.includes('answer-ask-note')) ||
+    (key === 'ask-next' && !content.includes('answer-ask-again')) ||
     (key === 'ask-follow' && !content.includes('answer-ask-add'))) {
     return done('Missing question context for ' + key)
   }
@@ -55,8 +56,14 @@ export async function checkDiffQuestions(win, tabId, beforeFollowUp) {
   const session = managedTabs.get(tabId).session
   const { MEETING_SETTLE_MS, sessionLastOutputAt } = await import('../dist/src/main/main-meeting-delivery.js')
   const read = gitNotesReadiness(tabId, session, () => true, 'inline')
-  const waitForIdle = async () => {
+  const waitForIdle = async (afterSlash = false) => {
     for (const end = Date.now() + 60_000; Date.now() < end; await delay(200)) {
+      if (afterSlash) {
+        // Wait for the real prompt and any receipt check. Only the click can verify the conversation.
+        if (session.status === 'running' && session.idleCopilotPrompt === 'empty' && read().draftQuiet
+          && Date.now() - sessionLastOutputAt.get(tabId) >= MEETING_SETTLE_MS) return
+        continue
+      }
       // Only the UI action itself may retire a stale host badge. Never clear it by polling the submission code here.
       if (session.status === 'approval-needed') {
         if (session.activity === 'idle' && session.composer?.state === 'empty' && !session.copilotApprovalOutsidePrompt
@@ -83,15 +90,16 @@ export async function checkDiffQuestions(win, tabId, beforeFollowUp) {
     assert.equal(result.added.length, 1)
   }
   const cases = ['ask-add', 'ask-follow', 'ask-del', 'ask-context', 'ask-note']
-  if (beforeFollowUp) cases.push('ask-again')
+  if (beforeFollowUp) cases.push('ask-again', 'ask-next')
   for (const key of cases) {
-    const again = key === 'ask-again'
-    const existing = key === 'ask-note' || again
+    const next = key === 'ask-next'
+    const afterSlash = key === 'ask-again' || next
+    const existing = key === 'ask-note' || afterSlash
     const question = 'Please explain ' + key + (key === 'ask-add' ? '. Why does it say Do you want to proceed?'
       : existing ? '. Does this allow null?' : '')
-    if (key !== 'ask-add') await waitForIdle()
-    if (again) await beforeFollowUp(session, read)
-    else if (existing) await seedNote()
+    if (key !== 'ask-add') await waitForIdle(next)
+    if (key === 'ask-again') await beforeFollowUp(session, read)
+    if (key === 'ask-note') await seedNote()
     const follow = key === 'ask-follow' || existing
     const kind = existing ? 'context' : follow ? 'add' : key.slice(4)
     const row = '.git-diff-row:has(> .git-diff-' + kind + ')'
@@ -104,8 +112,7 @@ export async function checkDiffQuestions(win, tabId, beforeFollowUp) {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(area, ${JSON.stringify(question)})
       area.dispatchEvent(new Event('input', { bubbles: true }))
     })()`)
-    // Only an actual Ask may reconcile the ambiguous command, so do not poll the old blocker first.
-    if (!again) await waitForIdle()
+    await waitForIdle(afterSlash)
     const send = editor + (follow ? ' button:first-child:enabled' : ' .git-diff-ask:enabled')
     if (key === 'ask-context' || key === 'ask-follow') {
       await wait('!!' + find(send), 'Enter can send the question')
@@ -120,7 +127,8 @@ export async function checkDiffQuestions(win, tabId, beforeFollowUp) {
     await wait(hasMessage('assistant', 'answer-' + key), 'inline helper reply for ' + key)
     assert.ok(await ui('!!document.activeElement.closest(".git-diff-area")'), 'focus stayed in the diff')
     assert.equal(await ui(`document.querySelectorAll(${JSON.stringify(row + ' .git-diff-note')}).length`), existing ? 2 : 1)
-    assert.equal(await ui(`document.querySelectorAll(${JSON.stringify(scope + ' .git-diff-note-msg-user')}).length`), key === 'ask-follow' || again ? 2 : 1)
+    const expected = next ? 3 : key === 'ask-follow' || afterSlash ? 2 : 1
+    assert.equal(await ui(`document.querySelectorAll(${JSON.stringify(scope + ' .git-diff-note-msg-user')}).length`), expected)
     await wait(`window.copilotDesktop.getTabBacklog(${JSON.stringify(tabId)}).then(text => text.replace(/\\s/g, '').includes('Finished' + ${JSON.stringify(key)}))`, 'final CLI reply')
     console.log('Inline Git answer received for', key)
   }

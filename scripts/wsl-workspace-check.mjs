@@ -955,12 +955,13 @@ if (!process.versions.electron) {
     const { PtySession } = await import('../dist/src/main/pty-session.js')
     const write = PtySession.prototype.write
     const excerpts = []
-    let followUp, enters = 0, pastes = 0
+    const followUpWrites = []
+    let followUp
     PtySession.prototype.write = function (data, source) {
       if (data.includes('Git panel cursor context')) excerpts.push(data)
       if (this === followUp) {
-        if (data === '\r') enters++
-        if (data.startsWith('\x1b[200~')) pastes++
+        if (data === '\r') followUpWrites.push('enter')
+        if (data.startsWith('\x1b[200~')) followUpWrites.push('paste')
       }
       return write.call(this, data, source)
     }
@@ -999,7 +1000,7 @@ if (!process.versions.electron) {
         assert.ok(read().awaitingConversation, 'a Down-selected slash command still needs conversation verification after Esc')
         followUp = session
       })
-      assert.deepEqual({ enters, pastes }, { enters: 1, pastes: 1 })
+      assert.deepEqual(followUpWrites, ['paste', 'enter', 'paste', 'enter'])
       return
     }
     await click('.git-diff-add')

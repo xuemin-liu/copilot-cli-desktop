@@ -456,6 +456,13 @@ for (const where of ['host', 'wsl'] as const) {
       return (await readFile(join(directory, 'logs', 'app.log'), 'utf8')).split('\n')
         .filter(line => line.includes('WSL Git note Ask ')).map(line => JSON.parse(line.split('WSL Git note Ask ')[1]!))
     }
+    const slashTurn = async (h: Harness, id: string, spawn: Harness['spawns'][number]) => {
+      for (const key of ['/rep', '\x1b[B', '\r']) await h.request('desktop:write-tab', id, key)
+      spawn.emitData('\x1b[2J\x1b[H────────\r\n❯ \r\n────────\r\n● Working esc esc edit prompt')
+      await waitFor(async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.screenActivity,
+        value => value === 'working', 'a sampled working turn')
+      await h.request('desktop:write-tab', id, '\x1b')
+    }
     for (const cause of ['slash completion', 'transcript', 'both']) {
       test('WSL note Ask retries once in the original thread after ' + cause, async () => fixture(async (h, directory) => {
         const { id, spawn, line, report, draw, read, question, directLine } = await notesPanel(h, directory)
@@ -471,13 +478,7 @@ for (const where of ['host', 'wsl'] as const) {
         }, true, relay, '1.0.129')
         const transcript = cause === 'slash completion' ? '' : oldProgress
         const slash = cause !== 'transcript'
-        if (slash) {
-          for (const key of ['/rep', '\x1b[B', '\r']) await h.request('desktop:write-tab', id, key)
-          spawn.emitData('\x1b[2J\x1b[H────────\r\n❯ \r\n────────\r\n● Working esc esc edit prompt')
-          await waitFor(async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.screenActivity,
-            value => value === 'working', 'a sampled working turn')
-          await h.request('desktop:write-tab', id, '\x1b')
-        }
+        if (slash) await slashTurn(h, id, spawn)
         draw([], '/ commands', transcript)
         await pause(2150)
         h.desktopSendTick()
@@ -519,6 +520,52 @@ for (const where of ['host', 'wsl'] as const) {
           'Private question', 'Earlier prose', 'A reply from the CLI', '+new', '/rep']) assert.ok(!JSON.stringify(log).includes(secret))
       }))
     }
+
+    test('WSL note Ask can follow an approval-like reply after slash completion only with the exact receipt', async () => fixture(async (h, directory) => {
+      const { id, spawn, line, report, draw, read, question } = await notesPanel(h, directory)
+      const noteId = await h.seedNote(id, report.profileId)
+      const status = async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.status
+      let digest = '', match = false, receipts = 0, checks = 0
+      h.simulateLinuxPrompt(id, async request => {
+        if (request.op === 'git-question-readiness') { checks++; return linux }
+        assert.deepEqual(request, { op: 'prompt-status', fresh: true, manualDigest: digest })
+        receipts++
+        return { ...linux, ...(match && { manualMatch: true as const }) }
+      }, true, (await import('./wsl-desktop-send.js')).WslPromptRelay, '1.0.129')
+      const send = async (text: string) => {
+        const before = spawn.written.length
+        const pending = question({ ...line, target: { kind: 'note', noteId }, question: text })
+        await waitFor(() => spawn.written.length, length => length > before, 'question paste')
+        const paste = spawn.written[before]!.slice(6, -6)
+        digest = createHash('sha256').update(paste.trim()).digest('hex')
+        draw(paste.replace(/\s+/g, ' ').match(/.{1,70}/g)!.slice(-6), '@ files/sessions')
+        const sent = await pending
+        assert.equal(sent.result, 'sent')
+        assert.deepEqual(spawn.written.slice(before + 1), ['\r'])
+        await h.replyToQuestion(id, report.profileId, noteId, sent.questionId)
+      }
+      await slashTurn(h, id, spawn)
+      draw([], '/ commands')
+      await pause(2150)
+      await send('Does this allow null?')
+      draw([], '/ commands', 'Does this allow null?\r\nAnswer delivered.\r\n')
+      await pause(2150)
+      assert.equal(await status(), 'approval-needed')
+      const before = spawn.written.length
+      h.desktopSendTick()
+      await waitFor(() => receipts, n => n === 1, 'check the quoted question')
+      assert.equal(await status(), 'approval-needed', 'an idle log without a matching receipt is insufficient')
+      match = true
+      h.desktopSendTick()
+      await waitFor(status, s => s === 'running', 'retire only the verified echo')
+      assert.equal(receipts, 2)
+      assert.equal(spawn.written.length, before, 'checking a receipt never sends input')
+      await send('Which caller relies on it?')
+      assert.equal(checks, 2, 'each click still has to verify the conversation')
+      assert.deepEqual((await read()).notes[0]!.thread.map(m => m.text), [
+        'Does this allow null?', 'A reply from the CLI', 'Which caller relies on it?', 'A reply from the CLI',
+      ])
+    }))
 
     for (const change of ['typing', 'redraw during Git', 'expiry during Git', 'session switch', 'root change', 'Git tab change', 'relay lost after paste']) {
       test('WSL note Ask rechecks Linux evidence after ' + change, async t => fixture(async (h, directory) => {
