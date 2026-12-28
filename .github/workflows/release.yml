@@ -223,7 +223,7 @@ jobs:
             release/SHA256SUMS-win.txt
       - name: Create draft release
         if: steps.windows.outputs.skip != 'true'
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           draft: true
           name: Copilot CLI Desktop ${{ github.ref_name }}${{ needs.build.outputs.signed != 'true' && ' (unsigned)' || '' }}
