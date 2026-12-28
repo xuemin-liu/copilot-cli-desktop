@@ -130,19 +130,21 @@ import {
   deliveryTiming,
   broadcastState,
   bundledPrWorkflows,
-  desktopConfig,
-  followups,
   getModelCatalog,
-  linuxReviews,
   loadForgeEvidenceForGroup,
   meetingControl,
   meetingGitRunner,
   meetingOutbox,
   meetingReviewers,
-  tabsState,
   tempReviewers,
   wsl,
 } from './main.js'
+import {
+  desktopConfig,
+  followups,
+  linuxReviews,
+  tabsState,
+} from './main-variables.js'
 import {
   operationNotice,
   reviewReservations,

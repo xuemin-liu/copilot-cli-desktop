@@ -38,12 +38,14 @@ import {
 } from './main-tool-windows.js'
 import {
   automationCloses,
+  wsl,
+} from './main.js'
+import {
   desktopConfig,
   mainWindow,
   migrationService,
   tabsState,
-  wsl,
-} from './main.js'
+} from './main-variables.js'
 import {
   managedTabs,
   shuttingDown,

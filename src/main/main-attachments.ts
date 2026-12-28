@@ -51,10 +51,12 @@ import {
 } from './main-file-tabs.js'
 import {
   broadcastState,
+} from './main.js'
+import {
   desktopConfig,
   mainWindow,
   tabsState,
-} from './main.js'
+} from './main-variables.js'
 import {
   managedTabs,
   sessionOutputSequences,

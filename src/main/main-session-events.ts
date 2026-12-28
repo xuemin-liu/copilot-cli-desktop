@@ -105,29 +105,31 @@ import {
   wslPromptRecovery,
 } from './main-desktop-sends.js'
 import {
-  activityBroadcastTimer,
   automationCloses,
-  automations,
   broadcastState,
-  cliQuotaService,
-  desktopConfig,
   followUpConfirmations,
   gitResolvers,
-  gitService,
   meetingHub,
   meetingOutbox,
   nativeHosts,
-  projectToolService,
   sessionLogs,
-  setActivityBroadcastTimer,
-  setTabsState,
-  tabsState,
   taskWarnings,
   tempReviewers,
-  usageService,
   writeAppLog,
   wslTelemetry,
 } from './main.js'
+import {
+  activityBroadcastTimer,
+  automations,
+  cliQuotaService,
+  desktopConfig,
+  gitService,
+  projectToolService,
+  setActivityBroadcastTimer,
+  setTabsState,
+  tabsState,
+  usageService,
+} from './main-variables.js'
 import { applySessionCwd } from './main-fan-out.js'
 import {
   cancelGeneratedRename,

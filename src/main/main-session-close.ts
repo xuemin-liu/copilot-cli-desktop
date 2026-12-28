@@ -46,15 +46,17 @@ import {
 } from './main-close-summary.js'
 import { desktopSessionArchive } from './main-session-catalog.js'
 import {
-  mainWindow,
   meetingHub,
   projectTools,
-  projectToolService,
-  tabsState,
   tempReviewers,
   tieredReviews,
   wslTelemetry,
 } from './main.js'
+import {
+  mainWindow,
+  projectToolService,
+  tabsState,
+} from './main-variables.js'
 import { reviewReservations } from './main-workflow-stores.js'
 import { cancelHeldInput } from './main-tab-selection.js'
 import { queueSessionClose } from './main-session-close-queue.js'

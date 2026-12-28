@@ -32,11 +32,16 @@ import { configPath } from './main-paths.js'
 import { sanitizeLegacyReviewerTabsInConfig } from './main-reviewer-tasks.js'
 import { syncWorkspaceState } from './main-session-windows.js'
 import {
+  persistConfig,
+  setPendingFallbackExclusiveCreate,
+  writeAppLog,
+  wslTelemetry,
+} from './main.js'
+import {
   automations,
   cliQuotaService,
   configWritesBlocked,
   desktopConfig,
-  persistConfig,
   quittingAllSessions,
   setConfigRecoveryHold,
   setConfigWritesBlocked,
@@ -44,14 +49,11 @@ import {
   setExplicitQuitRequested,
   setLegacyTabSanitizationUnflushed,
   setMultipleDocuments,
-  setPendingFallbackExclusiveCreate,
   setSettingsWarning,
   setUsageService,
   updateController,
   usageService,
-  writeAppLog,
-  wslTelemetry,
-} from './main.js'
+} from './main-variables.js'
 import { settleTabsStoppedForShutdown } from './main-windows.js'
 import {
   preparingUpdate,

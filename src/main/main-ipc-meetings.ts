@@ -70,8 +70,6 @@ import {
 } from './main-meeting-windows.js'
 import {
   broadcastState,
-  deliveryJournal,
-  guestEndpointWrite,
   guestMailbox,
   guestMcp,
   meetingControl,
@@ -80,9 +78,13 @@ import {
   meetingWrites,
   nativeHosts,
   stripRetention,
-  tabsState,
   tempReviewers,
 } from './main.js'
+import {
+  deliveryJournal,
+  guestEndpointWrite,
+  tabsState,
+} from './main-variables.js'
 import { deliveryViews } from './main-workflow-stores.js'
 import { scheduleMeetingPump } from './main-reviewer-seats.js'
 

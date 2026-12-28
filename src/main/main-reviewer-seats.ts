@@ -148,13 +148,9 @@ import { sendSessionTask } from './main-desktop-sends.js'
 import {
   broadcastState,
   buildSessionSpawnPlan,
-  copilotCapabilities,
   copilotSessionStored,
-  desktopConfig,
-  guestEndpointWrite,
   guestMailbox,
   guestMcp,
-  mainWindow,
   meetingControl,
   meetingGitRunner,
   meetingHub,
@@ -162,17 +158,23 @@ import {
   otherCliHelp,
   otherCliLaunchResolution,
   otherCliMeetingArgs,
+  takeNextTabSequence,
+  tempReviewers,
+  writeAppLog,
+} from './main.js'
+import {
+  copilotCapabilities,
+  desktopConfig,
+  guestEndpointWrite,
+  mainWindow,
   setGuestEndpointWrite,
   setTabsState,
   setTempReviewerConsentChain,
   setWorkflowNotice,
   tabsState,
-  takeNextTabSequence,
   tempReviewerConsentChain,
-  tempReviewers,
   usageService,
-  writeAppLog,
-} from './main.js'
+} from './main-variables.js'
 import { reviewReservations } from './main-workflow-stores.js'
 import { wireSessionEvents } from './main-session-events.js'
 import {

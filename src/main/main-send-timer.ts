@@ -61,6 +61,8 @@ import {
 } from './main-desktop-sends.js'
 import {
   broadcastState,
+} from './main.js'
+import {
   deliveryError,
   deliveryJournal,
   projectSchedules,
@@ -73,7 +75,7 @@ import {
   setScheduleError,
   setScheduleStore,
   tabsState,
-} from './main.js'
+} from './main-variables.js'
 import { deliveryViews } from './main-workflow-stores.js'
 import { currentScheduleLimits } from './main-settings-windows.js'
 

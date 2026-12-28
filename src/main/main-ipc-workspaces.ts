@@ -36,14 +36,16 @@ import {
 import { activateWorkspace } from './main-session-start.js'
 import { openSelectedProfile } from './main-ipc-helpers.js'
 import {
+  wsl,
+  wslVersions,
+} from './main.js'
+import {
   configWritesBlocked,
   desktopConfig,
   mainWindow,
   multipleDocuments,
   tabsState,
-  wsl,
-  wslVersions,
-} from './main.js'
+} from './main-variables.js'
 import { removeWorkspace } from './main-workspace-switch.js'
 
 /** Ask the main window for its new-session dialog, where the session is named before it starts (menu and tray). */

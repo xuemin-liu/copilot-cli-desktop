@@ -123,22 +123,26 @@ import {
 import { closeSessionTab } from './main-session-close.js'
 import {
   automationCloses,
-  automationError,
-  automations,
   broadcastState,
-  deliveryError,
-  deliveryJournal,
   deliveryTiming,
-  desktopConfig,
   githubPollBudget,
   guestMcp,
   linuxWorktrees,
   meetingGitRunner,
-  migrationService,
   openReviewQueue,
   otherCliMeetingArgs,
   otherCliResolution,
   prepareIssueSkills,
+  writeAppLog,
+  wsl,
+} from './main.js'
+import {
+  automationError,
+  automations,
+  deliveryError,
+  deliveryJournal,
+  desktopConfig,
+  migrationService,
   reviewQueue,
   setAutomationError,
   setAutomations,
@@ -147,9 +151,7 @@ import {
   startupConfigPending,
   tabsState,
   workflowError,
-  writeAppLog,
-  wsl,
-} from './main.js'
+} from './main-variables.js'
 import { workflows } from './main-workflow-stores.js'
 import {
   pendingSessionCreations,

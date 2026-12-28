@@ -2,8 +2,9 @@
  * Session transfers between tabs: grants, digests, recipients and the trust shortcuts a transfer needs.
  *
  * Part of the main process, split out of main.ts. Three rules keep it working:
- * - It imports shared state from main.ts, so importing this file loads main.ts and starts the app. It cannot be
- *   unit-tested by itself; test through the main lifecycle suite.
+ * - It takes the shared variables from main-variables.ts and does not import main.ts itself, but the main-*.ts files
+ *   it imports do, so importing this file still loads main.ts and starts the app. It cannot be unit-tested by itself;
+ *   test through the main lifecycle suite.
  * - Nothing at the top level here may read a value from main.ts or from another main-*.ts file: this file loads before
  *   main.ts runs. Read them inside functions only.
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
@@ -29,7 +30,7 @@ import {
   desktopConfig,
   mainWindow,
   tabsState,
-} from './main.js'
+} from './main-variables.js'
 import { activeFocusedPeekTabId } from './main-document-mode.js'
 import { transferGrants } from './main-session-reopen.js'
 import {

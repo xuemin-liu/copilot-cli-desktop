@@ -14,14 +14,12 @@ import { TaskWarnings } from './task-warnings.js'
 import './keep-going.js'
 import {
   ScheduleRejected,
-  WorkflowSchedules,
 } from './workflow-schedules.js'
 import { randomUUID } from 'node:crypto'
 import 'node:util'
 import './terminal-activity.js'
 import {
   GithubPollBudget,
-  WorkflowFollowups,
 } from './workflow-followups.js'
 import { PrLoopPosts } from './pr-loop-posts.js'
 import './pr-loop-request.js'
@@ -65,7 +63,6 @@ import './wsl-attachments.js'
 import './wsl-personal-skills.js'
 import { distributionRunning } from './wsl-process.js'
 import './wsl-workflow-source.js'
-import { LinuxReviewJobs } from './wsl-workflow-reviews.js'
 import './wsl-workflow-reviews.js'
 import './workflow-types.js'
 import {
@@ -85,7 +82,6 @@ import './session-agent-switch.js'
 import './session-close-summary-owner.js'
 import { stopWindowsCloseSummaryProbes } from './session-close-summary-windows.js'
 import './tiered-review-settings.js'
-import { ReviewReservations } from './pr-review-reservations.js'
 import './pr-review-reservations.js'
 import './workflow-checkout.js'
 import { ProjectSchedules } from './project-schedules.js'
@@ -95,11 +91,9 @@ import { DeliveryTiming } from './delivery-timing.js'
 import './rule-checkout.js'
 import './project-schedule-policy.js'
 import './automation-limits.js'
-import { WorkflowAutomations } from './workflow-automations.js'
 import './workflow-automations.js'
 import './workflow-automation-source.js'
 import { journalMeetingDelivery } from './workflow-meeting-journal.js'
-import { WorkflowStore } from './workflow-store.js'
 import './workflow-store.js'
 import { WorkflowDeliveries } from './workflow-deliveries.js'
 import { writeFileAtomic } from './atomic-file.js'
@@ -145,8 +139,6 @@ import {
 } from './copilot-resolution-state.js'
 import {
   activeWorkspaceProfile,
-  DEFAULT_DESKTOP_CONFIG,
-  type DesktopConfig,
   queueConfigWrite,
   WorkspaceSourceChangedError,
   writeDesktopConfig,
@@ -172,15 +164,7 @@ import {
   EMPTY_COPILOT_CAPABILITIES,
   runCopilotCommand,
 } from './copilot-command.js'
-import {
-  type CopilotMaintenanceState,
-  DEFAULT_COPILOT_MAINTENANCE_STATE,
-} from './copilot-maintenance.js'
 import './copilot-auto-update.js'
-import {
-  type CopilotResourcesState,
-  DEFAULT_COPILOT_RESOURCES_STATE,
-} from './copilot-resources.js'
 import { isLauncherShellUrl } from './renderer-trust.js'
 import { isLocalFilesystemPath } from './external-targets.js'
 import './file-quote.js'
@@ -191,7 +175,6 @@ import './file-clipboard.js'
 import './wsl-file-copy.js'
 import { pruneEmailAttachments } from './email-attachment-staging.js'
 import { spawnNodePty } from './node-pty-backend.js'
-import { GitService } from './git-service.js'
 import './git-service.js'
 import './git-branch.js'
 import {
@@ -393,8 +376,6 @@ import {
 } from './secure-credentials.js'
 import {
   closeTab,
-  EMPTY_TABS_STATE,
-  type TabsState,
   visibleSessionTabs,
 } from './session-tab-machine.js'
 import { SessionNavigation } from './session-navigation.js'
@@ -405,11 +386,9 @@ import type {
 } from './types.js'
 import './update-artifact.js'
 import {
-  DesktopUpdateController,
   type DesktopUpdateState,
 } from './update-controller.js'
 import './update-controller.js'
-import { UsageService } from './usage-service.js'
 import './usage-service.js'
 import './terminal-update.js'
 import { withShutdownDeadline } from './shutdown-deadline.js'
@@ -586,6 +565,81 @@ import {
   WORKTREE_BRANCH_POLL_MS,
   wslFolderActivity,
 } from './main-state.js'
+import {
+  activityBroadcastTimer,
+  automationError,
+  automations,
+  cliQuotaService,
+  closePromptWindow,
+  configWriteQueue,
+  configWritesBlocked,
+  copilotCapabilities,
+  credentialStore,
+  deliveryError,
+  deliveryJournal,
+  desktopConfig,
+  explicitQuitRequested,
+  followups,
+  gitService,
+  guestsReady,
+  linuxReviews,
+  mainWindow,
+  migrationService,
+  multipleDocuments,
+  projectScheduleTimer,
+  projectToolService,
+  prPosts,
+  quitAfterCodexUpdate,
+  quittingAllSessions,
+  reviewQueue,
+  scheduleError,
+  scheduleStore,
+  setActivityBroadcastTimer,
+  setAutomationError,
+  setAutomations,
+  setCliQuotaService,
+  setConfigWriteQueue,
+  setConfigWritesBlocked,
+  setCopilotCapabilities,
+  setCredentialStore,
+  setDeliveryError,
+  setDeliveryJournal,
+  setDesktopSendsStartedAt,
+  setExplicitQuitRequested,
+  setFollowupError,
+  setFollowups,
+  setGitServiceStopped,
+  setLegacyTabSanitizationUnflushed,
+  setMainWindow,
+  setMigrationService,
+  setProjectScheduleError,
+  setProjectSchedules,
+  setProjectScheduleTimer,
+  setProjectToolService,
+  setPrPosts,
+  setPrPostsError,
+  setQuitAfterClosePrompt,
+  setQuitAfterCodexUpdate,
+  setQuittingAllSessions,
+  setReviewQueue,
+  setScheduleError,
+  setScheduleStore,
+  setSettingsWarning,
+  setStartupConfigPending,
+  setTabsState,
+  settingsWarning,
+  setUpdateController,
+  setUsageService,
+  setWorkflowAttentionReady,
+  setWorkflowError,
+  setWorkflowNotice,
+  setWorkflowStore,
+  tabsState,
+  updateController,
+  usageService,
+  workflowAttentionReady,
+  workflowStore,
+} from './main-variables.js'
 import {
   gitTrustStore,
   pruneTurnCheckpoints,
@@ -806,12 +860,11 @@ import {
   registerMigrationIpc,
   registerUsageIpc,
 } from './main-ipc-usage-migration.js'
+// For branches opened before these variables moved to main-variables.ts: they still import them from './main.js'.
+// New code imports from './main-variables.js'. Remove this line once those branches have merged (#872).
+export * from './main-variables.js'
 
-export let migrationService: MigrationService | null = null
 
-export let usageService: UsageService | null = null
-export function setUsageService(value: typeof usageService): typeof usageService { return usageService = value }
-export let cliQuotaService: CliQuotaService | null = null
 let usageQuitCleanupComplete = false
 
 export const wslTelemetry: WslTelemetry = new WslTelemetry(() => usageService, () => {
@@ -822,7 +875,7 @@ export const wslVersions: WslCliVersions = new WslCliVersions(() => { if (!quitt
 
 function startCliQuotaCollection(packageSmokeTest: boolean): void {
   if (cliQuotaService || quittingAllSessions) return
-  cliQuotaService = new CliQuotaService({
+  setCliQuotaService(new CliQuotaService({
     userDataDir: app.getPath('userData'),
     initialEnabled: desktopConfig.showCliUsage,
     getCopilotResolution: () => state.resolution,
@@ -847,9 +900,9 @@ function startCliQuotaCollection(packageSmokeTest: boolean): void {
     onChange: broadcastCliQuotas,
     diagnostic: (message) => { void writeAppLog(`CLI Quota: ${message}`).catch(() => {}) },
     skipStartupDeferredRefresh: packageSmokeTest,
-  })
+  }))
   wslTelemetry.setEnabled(desktopConfig.showCliUsage)
-  void cliQuotaService.start().catch((error) => {
+  void cliQuotaService!.start().catch((error) => {
     void writeAppLog(`CLI Quota startup failed: ${String(error)}`).catch(() => {})
   })
 }
@@ -863,12 +916,9 @@ if (app.isPackaged && process.env[PACKAGE_SMOKE_ENVIRONMENT] === '1') {
 export const GLOBAL_TOGGLE_SHORTCUT_LABEL = process.platform === 'darwin' ? 'Command+Alt+H' : 'Ctrl+Alt+H'
 export const RELEASES_URL = `${REPOSITORY_URL}/releases`
 
-export let mainWindow: BrowserWindow | null = null
-export function setMainWindow(value: typeof mainWindow): typeof mainWindow { return mainWindow = value }
-export let projectToolService: ProjectToolService | null = null
 
 export function projectTools(): ProjectToolService {
-  return projectToolService ??= new ProjectToolService({
+  return (projectToolService ?? setProjectToolService(new ProjectToolService({
     shuttingDown,
     userData: app.getPath('userData'), owner: () => mainWindow,
     multipleDocuments: () => multipleDocuments,
@@ -957,7 +1007,7 @@ export function projectTools(): ProjectToolService {
       notifyToolWindows()
     },
     error: error => logBrowserError(String(error)),
-  })
+  })))!
 }
 
 // --- Windows of detached tool tabs (Git, File, terminals) ------------------------
@@ -974,54 +1024,22 @@ export const toolWindows: ToolWindows<BrowserWindow> = new ToolWindows<BrowserWi
 
 
 
-// Only the saved mode controls window ownership. Config may be tentative while a write is pending.
-export let multipleDocuments = false
-export function setMultipleDocuments(value: typeof multipleDocuments): typeof multipleDocuments { return multipleDocuments = value }
 
-export let credentialStore: SecureCredentialStore | null = null
-export let updateController: DesktopUpdateController | null = null
 let copilotResolutionRefreshFailureState = EMPTY_RESOLUTION_REFRESH_FAILURE_STATE
-export let quittingAllSessions = false
-export let explicitQuitRequested = false
-export function setExplicitQuitRequested(value: typeof explicitQuitRequested): typeof explicitQuitRequested { return explicitQuitRequested = value }
-export let closePromptWindow: BrowserWindow | null = null
-export function setClosePromptWindow(value: typeof closePromptWindow): typeof closePromptWindow { return closePromptWindow = value }
-export let closePromptAbort: AbortController | null = null
-export function setClosePromptAbort(value: typeof closePromptAbort): typeof closePromptAbort { return closePromptAbort = value }
-export let quitAfterClosePrompt = false
-export function setQuitAfterClosePrompt(value: typeof quitAfterClosePrompt): typeof quitAfterClosePrompt { return quitAfterClosePrompt = value }
-export let desktopConfig: DesktopConfig = { ...DEFAULT_DESKTOP_CONFIG }
-export function setDesktopConfig(value: typeof desktopConfig): typeof desktopConfig { return desktopConfig = value }
-export let configWriteQueue: Promise<void> = Promise.resolve()
-/** Set when an unreadable desktop.json could not be preserved: never replace the only copy. */
-export let configWritesBlocked = false
-export function setConfigWritesBlocked(value: typeof configWritesBlocked): typeof configWritesBlocked { return configWritesBlocked = value }
-export let settingsWarning: string | undefined
-export function setSettingsWarning(value: typeof settingsWarning): typeof settingsWarning { return settingsWarning = value }
 
 let pendingFallbackExclusiveCreate = false
 export function setPendingFallbackExclusiveCreate(value: typeof pendingFallbackExclusiveCreate): typeof pendingFallbackExclusiveCreate { return pendingFallbackExclusiveCreate = value }
 let appLogWriteQueue: Promise<void> = Promise.resolve()
 let nextTabSequence = 1
 export function takeNextTabSequence(): number { return nextTabSequence++ }
-export let copilotCapabilities: CopilotCapabilities = { ...EMPTY_COPILOT_CAPABILITIES }
 let capabilityProbeGeneration = 0
 let capabilityProbe: {
   resolution: CopilotResolution
   generation: number
   promise: Promise<CopilotCapabilities>
 } | null = null
-export let copilotMaintenance: CopilotMaintenanceState = { ...DEFAULT_COPILOT_MAINTENANCE_STATE }
-export function setCopilotMaintenance(value: typeof copilotMaintenance): typeof copilotMaintenance { return copilotMaintenance = value }
-export let copilotResources: CopilotResourcesState = { ...DEFAULT_COPILOT_RESOURCES_STATE }
-export function setCopilotResources(value: typeof copilotResources): typeof copilotResources { return copilotResources = value }
 
-export let tabsState: TabsState = EMPTY_TABS_STATE
-export function setTabsState(value: typeof tabsState): typeof tabsState { return tabsState = value }
 export const sessionNavigation: SessionNavigation = new SessionNavigation()
-/** The one pending activity broadcast, for every tab: see `scheduleActivityBroadcast`. */
-export let activityBroadcastTimer: NodeJS.Timeout | null = null
-export function setActivityBroadcastTimer(value: typeof activityBroadcastTimer): typeof activityBroadcastTimer { return activityBroadcastTimer = value }
 
 // The Git panel's service. Created on first use, and never again once shutdown starts, so no git process can
 // start while the app is closing. It runs git only while a renderer has the panel open.
@@ -1084,9 +1102,6 @@ export const linuxWorktrees: WslWorktreeLifecycle = new WslWorktreeLifecycle({
   },
 })
 
-export let gitService: GitService | null = null
-export function setGitService(value: typeof gitService): typeof gitService { return gitService = value }
-export let gitServiceStopped = false
 let gitShutdown: Promise<void> | undefined
 
 /** Repositories sessions were asked to resolve a pull in (Resolve with Copilot). */
@@ -1151,29 +1166,9 @@ export const sessionLogs: SessionLogs = new SessionLogs(sessionLogPath)
 
 configureWindowsProcessWatchdogReporter((message) => void writeAppLog(message))
 
-export let deliveryJournal: WorkflowDeliveries | null = null
-export let deliveryError: string | null = null
-export function setDeliveryError(value: typeof deliveryError): typeof deliveryError { return deliveryError = value }
-export let workflowStore: WorkflowStore | null = null
-export function setWorkflowStore(value: typeof workflowStore): typeof workflowStore { return workflowStore = value }
-export let workflowError: string | null = null
-export function setWorkflowError(value: typeof workflowError): typeof workflowError { return workflowError = value }
-export let workflowNotice: string | null = null
-export function setWorkflowNotice(value: typeof workflowNotice): typeof workflowNotice { return workflowNotice = value }
 export const taskWarnings: TaskWarnings = new TaskWarnings(message => { void writeAppLog(message) })
 
-export let followups: WorkflowFollowups | null = null
-export function setFollowups(value: typeof followups): typeof followups { return followups = value }
-export let followupError: string | null = null
-export function setFollowupError(value: typeof followupError): typeof followupError { return followupError = value }
-/** The PR loops' checked GitHub writes and their receipts (pr-loop-posts.ts); opened with follow-ups. */
-export let prPosts: PrLoopPosts | null = null
-export let prPostsError: string | null = null
 let prPostTimer: NodeJS.Timeout | null = null
-export let automations:WorkflowAutomations|null=null
-export function setAutomations(value: typeof automations): typeof automations { return automations = value }
-export let automationError:string|null=null
-export function setAutomationError(value: typeof automationError): typeof automationError { return automationError = value }
 
 export const automationCloses: AutomationSessionCloses = new AutomationSessionCloses()
 export const deliveryTiming = process.env.COPILOT_DESKTOP_DELIVERY_TIMING === '1'
@@ -1205,13 +1200,6 @@ export async function linuxProof(tab:DesktopSessionTab,session:PtySession,pr?:Pi
   return proof
 }
 
-export let startupConfigPending=false
-export let legacyTabSanitizationUnflushed=false
-export function setLegacyTabSanitizationUnflushed(value: typeof legacyTabSanitizationUnflushed): typeof legacyTabSanitizationUnflushed { return legacyTabSanitizationUnflushed = value }
-export let configRecoveryHold=false
-export function setConfigRecoveryHold(value: typeof configRecoveryHold): typeof configRecoveryHold { return configRecoveryHold = value }
-export let reservations:ReviewReservations|null=null
-export function setReservations(value: typeof reservations): typeof reservations { return reservations = value }
 
 export const tieredReviews: TieredReviews = new TieredReviews(plan => reviewerCapacityError(plan.concurrency, plan.reviewers.length), () => broadcastState())
 
@@ -1221,19 +1209,16 @@ export const tieredReviews: TieredReviews = new TieredReviews(plan => reviewerCa
  * first review as its first prompt, and then the review loop.
  */
 export const githubPollBudget: GithubPollBudget=new GithubPollBudget()
-export let linuxReviews:LinuxReviewJobs|undefined
-export function setLinuxReviews(value: typeof linuxReviews): typeof linuxReviews { return linuxReviews = value }
 
-export let reviewQueue:PrReviewQueue|null=null
 let reviewQueueTimer:NodeJS.Timeout|null=null
 export async function openReviewQueue():Promise<PrReviewQueue>{
-  if(!reviewQueue)reviewQueue=new PrReviewQueue(join(app.getPath('userData'),QUEUE_FILE),{candidates:reviewCandidates,start:(url,profileId,owner,current)=>startPrReview(url,profileId,owner,current).then(()=>{}),
+  if(!reviewQueue)setReviewQueue(new PrReviewQueue(join(app.getPath('userData'),QUEUE_FILE),{candidates:reviewCandidates,start:(url,profileId,owner,current)=>startPrReview(url,profileId,owner,current).then(()=>{}),
       paused:profileId=>workflowsPaused(profileId) || githubPollBudget.limited(),
-      ruleReviews:ruleReviewsNewPulls,exists:profileId=>desktopConfig.profiles.some(profile=>profile.id===profileId)})
+      ruleReviews:ruleReviewsNewPulls,exists:profileId=>desktopConfig.profiles.some(profile=>profile.id===profileId)}))
   // Every caller waits for the one read of the file, also a second one that comes while the first still reads.
-  await reviewQueue.load()
+  await reviewQueue!.load()
   if(!reviewQueueTimer){reviewQueueTimer=setInterval(()=>{if(shuttingDown())return;void reviewQueue?.tick().then(()=>broadcastState()).catch(()=>{})},30_000);reviewQueueTimer.unref()}
-  return reviewQueue
+  return reviewQueue!
 }
 export async function ensurePrLoopPosts():Promise<PrLoopPosts>{
   if(prPosts)return prPosts
@@ -1241,25 +1226,24 @@ export async function ensurePrLoopPosts():Promise<PrLoopPosts>{
   const write=await githubCliWrite(app.getPath('userData'))
   if(shuttingDown())throw new Error('Desktop is closing')
   if(!prPosts){
-    try{prPosts=new PrLoopPosts(join(app.getPath('userData'),'pr-loop-posts.sqlite'),{api,write});prPostsError=null}
-    catch(error){prPostsError='PR loops are unavailable: their reply records could not be opened. Task follow-ups still work; restart Desktop to try again.';void writeAppLog('PR loop receipts could not be opened').catch(()=>{});throw error}
+    try{setPrPosts(new PrLoopPosts(join(app.getPath('userData'),'pr-loop-posts.sqlite'),{api,write}));setPrPostsError(null)}
+    catch(error){setPrPostsError('PR loops are unavailable: their reply records could not be opened. Task follow-ups still work; restart Desktop to try again.');void writeAppLog('PR loop receipts could not be opened').catch(()=>{});throw error}
   }
   if(!prPostTimer){prPostTimer=setInterval(()=>{void prPosts?.reconcile().then(()=>{tempReviewers.wakeAll();broadcastState()}).catch(()=>{});void sweepReviewerAreas().catch(()=>{});void reportEndedReviews().catch(()=>{})},60_000);prPostTimer.unref()}
-  return prPosts
+  return prPosts!
 }
 
 export const workflowResources: WorkflowResources=new WorkflowResources(async path=>{
   try{return (await stat(path)).isDirectory()}catch(error){return ['ENOENT','ENOTDIR'].includes((error as NodeJS.ErrnoException).code??'')?false:null}
 },()=>broadcastState())
-export let workflowAttentionReady=false
 export const workflowNotifications: WorkflowNotifications=new WorkflowNotifications((item:AttentionItem)=>!sessionIsFocused(item.tabId),notice=>showNotification(notice.title,notice.body,()=>{
   const item=notice.items.length===1?notice.items[0]:undefined
-  if(item?.recovery){restoreMainWindow();workflowNotice=item.recovery;broadcastState()}
+  if(item?.recovery){restoreMainWindow();setWorkflowNotice(item.recovery);broadcastState()}
   else if(item?.reviewUrl){
     restoreMainWindow()
-    void openWorkflowUrl(item.reviewUrl).catch(()=>{workflowNotice='The PR could not be opened. Check Tasks.';broadcastState()})
+    void openWorkflowUrl(item.reviewUrl).catch(()=>{setWorkflowNotice('The PR could not be opened. Check Tasks.');broadcastState()})
   }
-  else if(item?.sessionId){restoreMainWindow();void openSessionFromHistory(item.sessionId).catch(()=>{workflowNotice='The task session could not be opened. Its task record is retained.';broadcastState()})}
+  else if(item?.sessionId){restoreMainWindow();void openSessionFromHistory(item.sessionId).catch(()=>{setWorkflowNotice('The task session could not be opened. Its task record is retained.');broadcastState()})}
   else if(item&&tabsState.tabs.some(tab=>tab.id===item.tabId))activateSessionTab(item.tabId)
   else restoreMainWindow()
 }))
@@ -1310,8 +1294,6 @@ export function broadcastState(): void {
   stripRetention.arm(deadlines.length ? Math.min(...deadlines) : null, () => broadcastState())
 }
 
-export let modeTransition = Promise.resolve()
-export function setModeTransition(value: typeof modeTransition): typeof modeTransition { return modeTransition = value }
 
 /**
  * `change`, when given, runs when this write's turn comes, right before the config is copied, and
@@ -1336,27 +1318,27 @@ export async function persistConfig(change?: () => void, onFailure?: () => void,
         try {
           await writeDesktopConfig(configPath(), nextConfig, workspaceUpgradeSource)
           setWorkspaceUpgradeSource(undefined)
-          settingsWarning = undefined
+          setSettingsWarning(undefined)
         } catch (error) {
           if (error instanceof WorkspaceSourceChangedError) {
-            configWritesBlocked = true
-            settingsWarning = 'Desktop settings changed on disk. Restart to load the restored settings.'
+            setConfigWritesBlocked(true)
+            setSettingsWarning('Desktop settings changed on disk. Restart to load the restored settings.')
           } else if (workspaceUpgradeSource) {
-            settingsWarning = 'Could not back up and upgrade workspace settings. Desktop will retry on the next save.'
+            setSettingsWarning('Could not back up and upgrade workspace settings. Desktop will retry on the next save.')
           }
           throw error
         }
-        legacyTabSanitizationUnflushed = false
+        setLegacyTabSanitizationUnflushed(false)
         return
       }
       try {
         await writeDesktopConfigExclusive(configPath(), nextConfig)
         pendingFallbackExclusiveCreate = false
-        legacyTabSanitizationUnflushed = false
+        setLegacyTabSanitizationUnflushed(false)
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
           pendingFallbackExclusiveCreate = false
-          configWritesBlocked = true
+          setConfigWritesBlocked(true)
           throw new FallbackDestinationChangedError('desktop.json was created before fallback settings were written')
         }
         throw error
@@ -1364,7 +1346,7 @@ export async function persistConfig(change?: () => void, onFailure?: () => void,
     },
     () => { if (started) onFailure?.() },
   )
-  configWriteQueue = queue
+  setConfigWriteQueue(queue)
   await operation
 }
 
@@ -1539,7 +1521,7 @@ export async function applyDormantSessionCwd(id: string, sessionId: string): Pro
     .catch(() => ({ worktree: null }))
   // Woken meanwhile: the running session reports its own folder.
   if (tabsState.tabs.find((candidate) => candidate.id === id)?.status !== 'dormant') return
-  tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => candidate.id === id ? { ...candidate, sessionCwd: start.cwd, worktree } : candidate) }
+  setTabsState({ ...tabsState, tabs: tabsState.tabs.map((candidate) => candidate.id === id ? { ...candidate, sessionCwd: start.cwd, worktree } : candidate) })
   linkTaskContext(id)
   syncTabState()
   broadcastState()
@@ -1565,7 +1547,6 @@ export function wslWorkflows() {
 }
 
 
-export let quitAfterCodexUpdate = false
 export const codexStartupUpdateAbort: AbortController = new AbortController()
 export const otherCliResolution = createOtherCliCache(async (cli, fresh) => {
   if (cli === 'codex') await codexStartupUpdate
@@ -1702,18 +1683,9 @@ export const meetingWrites: MeetingWrites = new MeetingWrites(
 export const followUpConfirmations: FollowUpMeetingConfirmations = new FollowUpMeetingConfirmations()
 
 
-export let projectSchedules: ProjectSchedules | undefined
-export function setProjectSchedules(value: typeof projectSchedules): typeof projectSchedules { return projectSchedules = value }
-export let projectScheduleError: string | undefined
-export function setProjectScheduleError(value: typeof projectScheduleError): typeof projectScheduleError { return projectScheduleError = value }
-export let projectScheduleTimer: NodeJS.Timeout | undefined
 
 registerProjectScheduleIpc()
 
-export let scheduleStore: WorkflowSchedules | null = null
-export function setScheduleStore(value: typeof scheduleStore): typeof scheduleStore { return scheduleStore = value }
-export let scheduleError: string | null = null
-export function setScheduleError(value: typeof scheduleError): typeof scheduleError { return scheduleError = value }
 let desktopSendTimer: NodeJS.Timeout | null = null
 
 
@@ -1722,12 +1694,11 @@ let desktopSendTimer: NodeJS.Timeout | null = null
 
 
 
-export let desktopSendsStartedAt = 0
 
 
 /** Once saved tabs and meetings are restored: from now on a due prompt finds its session if it is there. */
 function startDesktopSendTimer(): void {
-  desktopSendsStartedAt = Date.now()
+  setDesktopSendsStartedAt(Date.now())
   desktopSendTimer ??= setInterval(desktopSendTick, 1_000)
   desktopSendTimer.unref?.()
 }
@@ -1880,12 +1851,7 @@ export const meetingHub: MeetingHub = new MeetingHub(meetingRoot, {
   },
 }, () => ({ meetingParticipantLimit: desktopConfig.meetingParticipantLimit, maxRounds: desktopConfig.meetingMaxRounds, roundTimeoutMinutes: desktopConfig.meetingRoundTimeoutMinutes, discussion: desktopConfig.meetingDiscussion, minorDeferralRounds: minorDeferralRounds(desktopConfig) }))
 
-/** Guests are answered once saved meetings are restored; before that a guest's meeting may only look closed. */
-export let guestsReady = false
-export function setGuestsReady(value: typeof guestsReady): typeof guestsReady { return guestsReady = value }
 let guestSeatsWrite: Promise<void> = Promise.resolve()
-export let guestEndpointWrite: Promise<void> = Promise.resolve()
-export function setGuestEndpointWrite(value: typeof guestEndpointWrite): typeof guestEndpointWrite { return guestEndpointWrite = value }
 export const guestMailbox: GuestMailbox = new GuestMailbox(realMeetingTimers, () => {
   const text = guestMailbox.serialize()
   guestSeatsWrite = guestSeatsWrite.then(() => writeFileAtomic(join(guestRoot(), GUEST_SEATS_FILE), text))
@@ -2054,8 +2020,6 @@ export async function loadForgeEvidenceForGroup(
 }
 
 
-export let tempReviewerConsentChain: Promise<void> = Promise.resolve()
-export function setTempReviewerConsentChain(value: typeof tempReviewerConsentChain): typeof tempReviewerConsentChain { return tempReviewerConsentChain = value }
 
 // Hidden reviewers for a review meeting (docs/review-meeting-plan.md). The meeting is the hub's; this starts one hidden
 // session per configured reviewer CLI, each with a meeting seat the desktop made for it, holds round 1 until each has
@@ -2134,18 +2098,9 @@ export const meetingStartFailures = {
 
 
 
-export let reopenQueue = Promise.resolve()
-export function setReopenQueue(value: typeof reopenQueue): typeof reopenQueue { return reopenQueue = value }
-
-/** Worktree cleanups run one at a time: two in one repository contend for its worktree records, and prompts would stack. */
-export let worktreeCleanupQueue: Promise<void> = Promise.resolve()
-export function setWorktreeCleanupQueue(value: typeof worktreeCleanupQueue): typeof worktreeCleanupQueue { return worktreeCleanupQueue = value }
 
 
-/** Folder repairs run one at a time, whichever workspace they are for: two dialogs cannot both commit, and two workspaces
- * cannot both be repaired to one folder. */
-export let folderRepairs: Promise<unknown> = Promise.resolve()
-export function setFolderRepairs(value: typeof folderRepairs): typeof folderRepairs { return folderRepairs = value }
+
 
 export const sameOrInside = isSameOrInside
 
@@ -2173,7 +2128,7 @@ export async function saveClosedSessionPreview(row: ClosedDesktopSession, reques
       && summaryNoteRevisions.get(row.id) === request.catalogNoteRevision) archive.summaries[row.id] = request.preview.text
     desktopConfig.sessionArchive = updated = archive
     // A manual save queued earlier still sees the open row until this archive update takes its turn.
-    tabsState = closeTab(tabsState, request.tabId)
+    setTabsState(closeTab(tabsState, request.tabId))
     writeProfileTabsIntoConfig()
   }, () => {
     if (updated && desktopConfig.sessionArchive === updated) desktopConfig.sessionArchive = fallback
@@ -2278,7 +2233,7 @@ export async function recheckCopilotCapabilities(): Promise<void> {
   const resolution = state.resolution
   if (!resolution || resolution.version === null) {
     capabilityProbeGeneration += 1
-    copilotCapabilities = { ...EMPTY_COPILOT_CAPABILITIES }
+    setCopilotCapabilities({ ...EMPTY_COPILOT_CAPABILITIES })
     return
   }
   if (capabilityProbe?.resolution === resolution) {
@@ -2292,7 +2247,7 @@ export async function recheckCopilotCapabilities(): Promise<void> {
   try {
     const discovered = await promise
     if (capabilityProbeGeneration === generation && state.resolution === resolution) {
-      copilotCapabilities = discovered
+      setCopilotCapabilities(discovered)
     }
   } finally {
     if (capabilityProbe?.generation === generation) capabilityProbe = null
@@ -2375,9 +2330,9 @@ ipcMain.handle('desktop:schedule-create', (event, tabId: unknown, input: unknown
   } catch (error) {
     if (error instanceof ScheduleRejected) throw new Error(error.message)
     if (pauseForScheduleLock(error)) throw new Error('Scheduled prompts are busy. Try saving again in a moment.')
-    scheduleError = 'Scheduled prompts are unavailable: their history could not be saved.'
+    setScheduleError('Scheduled prompts are unavailable: their history could not be saved.')
     broadcastState()
-    throw new Error(scheduleError)
+    throw new Error(scheduleError!)
   }
   broadcastState()
 })
@@ -2425,27 +2380,27 @@ if (!app.requestSingleInstanceLock()) {
   app.on('child-process-gone', (_event, details) => { void writeAppLog(`Helper process ended: ${describeProcessExit(details)}`) })
 
   app.whenReady().then(async () => {
-    startupConfigPending = true
+    setStartupConfigPending(true)
     workflows()
-    try { deliveryJournal = new WorkflowDeliveries(join(app.getPath('userData'), 'workflow-deliveries.sqlite')) }
-    catch { deliveryError = 'Handoff history is unavailable; automatic delivery is disabled.' }
+    try { setDeliveryJournal(new WorkflowDeliveries(join(app.getPath('userData'), 'workflow-deliveries.sqlite'))) }
+    catch { setDeliveryError('Handoff history is unavailable; automatic delivery is disabled.') }
     // Opened from Finder or a launcher, the app lacks the PATH the person's shell sets up, where the Copilot CLI and Git live.
     if (process.platform !== 'win32') process.env.PATH = await desktopPosixPath()
-    if(existsSync(join(app.getPath('userData'),'workflow-automations.sqlite')))try{openAutomations()}catch{automationError??='Workflow storage is unavailable. Automatic work is disabled.'}
+    if(existsSync(join(app.getPath('userData'),'workflow-automations.sqlite')))try{openAutomations()}catch{automationError ?? setAutomationError('Workflow storage is unavailable. Automatic work is disabled.')}
     setInterval(()=>{for(const run of automaticTurns.values())if(!run.authorized())interruptAutomatic(run.grant)},1000).unref()
     try {
-      projectSchedules = new ProjectSchedules(join(app.getPath('userData'), 'project-schedules.sqlite'), {
+      setProjectSchedules(new ProjectSchedules(join(app.getPath('userData'), 'project-schedules.sqlite'), {
         paused: workflowsPaused, busy: previousRunBusy, launch: launchProjectSchedule, changed: () => broadcastState(),
-      })
-    } catch { projectScheduleError = 'Project schedule storage unavailable.' }
+      }))
+    } catch { setProjectScheduleError('Project schedule storage unavailable.') }
     startDesktopSends()
     // Snapshot persisted reviewer session IDs synchronously before sweepReviewerAreas() can release reservations.
     collectKnownReviewerSessionIds()
     const reopen=startupReopens(name=>existsSync(join(app.getPath('userData'),name)))
     if(existsSync(join(app.getPath('userData'),'linux-reviews.sqlite'))) {
-      try {openLinuxReviews()} catch {workflowError='Linux review history unavailable. Check workflow storage and restart Desktop.'}
+      try {openLinuxReviews()} catch {setWorkflowError('Linux review history unavailable. Check workflow storage and restart Desktop.')}
     }
-    if(reopen.followups)void openFollowups().catch(()=>{followupError='Follow-ups are unavailable. Check GitHub CLI access and restart Desktop.';broadcastState()})
+    if(reopen.followups)void openFollowups().catch(()=>{setFollowupError('Follow-ups are unavailable. Check GitHub CLI access and restart Desktop.');broadcastState()})
     // A queue turned on before any review ran has no follow-up database yet: it restarts from its own file.
     if(reopen.queue)void openReviewQueue().catch(()=>{})
     setInterval(() => observe(refreshWorktreeBranches(), 'Could not read a worktree branch'), WORKTREE_BRANCH_POLL_MS).unref()
@@ -2464,7 +2419,7 @@ if (!app.requestSingleInstanceLock()) {
     })
     if (aboutPanelOptions) app.setAboutPanelOptions(aboutPanelOptions)
     const recovery = await recoverMigrationReport(app.getPath('userData'))
-    migrationService = new MigrationService({
+    setMigrationService(new MigrationService({
       roots: { copilot: process.env.COPILOT_HOME || join(app.getPath('home'), '.copilot'), agentSkills: join(app.getPath('home'), '.agents', 'skills'), desktop: app.getPath('userData') },
       appVersion: app.getVersion(), cliVersion: () => state.resolution?.version ?? null,
       assertIdle: async () => {
@@ -2490,14 +2445,14 @@ if (!app.requestSingleInstanceLock()) {
         const { migrated } = await loadDesktopConfigWithRecovery((message) => void writeAppLog(message))
         reconcileMigratedWorkspaces(previous)
         const sanitized = sanitizeLegacyReviewerTabsInConfig(desktopConfig)
-        if (sanitized) legacyTabSanitizationUnflushed = true
+        if (sanitized) setLegacyTabSanitizationUnflushed(true)
         if (migrated || sanitized) await saveSettingsAtStartup(true)
         syncWorkspaceState()
       },
       publishSettings: () => { broadcastState(); broadcastSettingsPreferences(); updateTrayVisibility() },
-    })
-    migrationService.recoveryIssues = recovery.issues
-    migrationService.recoveryJournals = recovery.journals
+    }))
+    migrationService!.recoveryIssues = recovery.issues
+    migrationService!.recoveryJournals = recovery.journals
     for (const issue of recovery.issues) void writeAppLog(issue)
     startUsageCollection()
     state.desktopVersion = app.getVersion()
@@ -2534,7 +2489,7 @@ if (!app.requestSingleInstanceLock()) {
       )
     }
     const legacyTabsSanitized = sanitizeLegacyReviewerTabsInConfig(desktopConfig)
-    if (legacyTabsSanitized) legacyTabSanitizationUnflushed = true
+    if (legacyTabsSanitized) setLegacyTabSanitizationUnflushed(true)
     await saveSettingsAtStartup(desktopConfigMigrated || legacyTabsSanitized)
     if (settingsWarning && !configRecovery.writesBlocked) {
       void writeAppLog(settingsWarning)
@@ -2545,7 +2500,7 @@ if (!app.requestSingleInstanceLock()) {
     if (!packageSmokeTest) startCodexStartupUpdate()
     // Even a locked store must not prevent recovery of legacy worktree identities.
     restoreDeliveryMarkers(automations)
-    startupConfigPending = false
+    setStartupConfigPending(false)
     // Week-old folders no record owns (from an older version); recorded ones are the sweep's, which checks their worktree.
     // Runs only after desktop.json has recorded withholdAutoStart / removed confirmed reviewer tabs (or held the reservation if saving failed or recovery is pending).
     if (!recoveryHold && !configWritesBlocked) {
@@ -2574,9 +2529,9 @@ if (!app.requestSingleInstanceLock()) {
     setInterval(pruneTurnCheckpoints, 6 * 60 * 60 * 1000).unref()
     syncWorkspaceState()
 
-    updateController = await createUpdateController()
+    setUpdateController(await createUpdateController())
     let notifiedVersion: string | null = null
-    updateController.on('state-changed', (update: DesktopUpdateState) => {
+    updateController!.on('state-changed', (update: DesktopUpdateState) => {
       if (installInProgress && update.status === 'error') {
         recoverUpdateAttempt()
       }
@@ -2591,7 +2546,7 @@ if (!app.requestSingleInstanceLock()) {
       }
     })
 
-    credentialStore = new SecureCredentialStore(protectedCredentialPath(), protectedStorage(safeStorage), (message) => void writeAppLog(message))
+    setCredentialStore(new SecureCredentialStore(protectedCredentialPath(), protectedStorage(safeStorage), (message) => void writeAppLog(message)))
 
     await startGuestMcp()
     const startHidden = process.argv.includes(BACKGROUND_START_ARGUMENT)
@@ -2603,16 +2558,16 @@ if (!app.requestSingleInstanceLock()) {
         void writeAppLog(`Could not provision PR workflow skills at startup: ${String(error)}`).catch(() => {})
       })
     }
-    mainWindow = createWindow(consumeStartupVisibility(startHidden), packageSmokeTest
+    setMainWindow(createWindow(consumeStartupVisibility(startHidden), packageSmokeTest
       ? {
         didFinishLoad: () => {
           // Loading the renderer alone cannot detect a worker missing from app.asar.
           void (async () => {
             await usageService?.collect()
             await usageService?.stop()
-            usageService = null
+            setUsageService(null)
             await cliQuotaService?.stop()
-            cliQuotaService = null
+            setCliQuotaService(null)
             // Desktop control's workers load koffi's native addon from app.asar.unpacked.
             if (process.platform === 'win32') {
               // Resolve the cache recovery bindings (including NtSetInformationFile) in the packaged main process.
@@ -2663,7 +2618,7 @@ if (!app.requestSingleInstanceLock()) {
           setTimeout(() => app.exit(1), 250)
         },
       }
-      : undefined)
+      : undefined))
     updateTrayVisibility()
     installApplicationMenu()
     applyGlobalShortcut(desktopConfig.globalShortcutEnabled)
@@ -2679,12 +2634,12 @@ if (!app.requestSingleInstanceLock()) {
       await restoreMeetings().catch((error) => writeAppLog(`Could not restore meetings: ${String(error)}`))
     }
     startDesktopSendTimer()
-    projectScheduleTimer = setInterval(tickProjectSchedules, 1000)
-    projectScheduleTimer.unref()
+    setProjectScheduleTimer(setInterval(tickProjectSchedules, 1000))
+    projectScheduleTimer!.unref()
     powerMonitor.on('resume', tickProjectSchedules)
     // A schedule's slot that passed while the computer slept is missed, not sent late: the tick sees how late it is.
     powerMonitor.on('resume', () => desktopSendTick())
-    workflowNotifications.prime(attentionItems());workflowAttentionReady=true
+    workflowNotifications.prime(attentionItems());setWorkflowAttentionReady(true)
     scheduleAutomaticUpdateCheck()
   }).catch((error) => {
     dialog.showErrorBox('Copilot CLI Desktop failed to start', String(error))
@@ -2693,7 +2648,7 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 app.on('before-quit', (event) => {
-  explicitQuitRequested = true
+  setExplicitQuitRequested(true)
   cancelAllCloseSummaries()
   for (const request of titleRequests.values()) request.abort()
   followUpConfirmations.clearAll()
@@ -2701,14 +2656,14 @@ app.on('before-quit', (event) => {
   if (codexUpdateState.status === 'updating' && codexStartupUpdate) {
     event.preventDefault()
     if (!quitAfterCodexUpdate) {
-      quitAfterCodexUpdate = true
+      setQuitAfterCodexUpdate(true)
       void codexStartupUpdate.then(() => app.quit())
     }
     return
   }
   codexStartupUpdateAbort.abort()
   // Stop the Git panel first: it aborts every git process it started and refuses new ones.
-  gitServiceStopped = true
+  setGitServiceStopped(true)
   wslGitShutdown.abort()
   // A confirmed cache move can still be flushing its recovery record. Keep the original
   // drain promise across repeated before-quit events, under the usual shutdown deadline.
@@ -2718,7 +2673,7 @@ app.on('before-quit', (event) => {
   if (installInProgress && !preparingUpdate) dismissClosePromptForUpdate()
   if (closePromptWindow && !closePromptWindow.isDestroyed()) {
     event.preventDefault()
-    quitAfterClosePrompt = true
+    setQuitAfterClosePrompt(true)
     return
   }
   if (quittingAllSessions) {
@@ -2729,7 +2684,7 @@ app.on('before-quit', (event) => {
   const commandsStopped = stopBackgroundExec()
   if (!gitShutdown && !commandsStopped && !hasWindowsPtys() && managedTabs.size === 0 && tempReviewers.list().length === 0 && !tieredReviews.hasActive() && !usageService && !cliQuotaService && !projectToolService && !desktopControl) return
   event.preventDefault()
-  quittingAllSessions = true
+  setQuittingAllSessions(true)
   // Each stopped session's 'exit' handler persists its final resume id via
   // persistProfileTabs()/persistConfig() without awaiting the write —
   // reading configWriteQueue here (after those synchronous handlers have
@@ -2740,8 +2695,8 @@ app.on('before-quit', (event) => {
   void withShutdownDeadline(stopAllSessions()
     .then(() => configWriteQueue)
     .finally(async () => {
-      usageService = null
-      cliQuotaService = null
+      setUsageService(null)
+      setCliQuotaService(null)
       wsl.dispose()
       clearTimeout(meetingPumpTimer ?? undefined)
       meetingHub.dispose()
@@ -2764,7 +2719,7 @@ app.on('will-quit', () => {
   stopWindowsCloseSummaryProbes()
   if (updateCheckTimer) clearTimeout(updateCheckTimer)
   if (copilotResolutionRefreshTimer) clearTimeout(copilotResolutionRefreshTimer)
-  if (activityBroadcastTimer) { clearTimeout(activityBroadcastTimer); activityBroadcastTimer = null }
+  if (activityBroadcastTimer) { clearTimeout(activityBroadcastTimer); setActivityBroadcastTimer(null) }
   globalShortcut.unregisterAll()
 })
 
@@ -2773,4 +2728,4 @@ app.on('window-all-closed', () => {
 })
 
 app.once('will-quit', stopProjectSchedules)
-app.once('will-quit', () => { if(desktopSendTimer)clearInterval(desktopSendTimer);desktopSendTimer=null;scheduleError='Desktop is quitting.';scheduleStore?.close();scheduleStore=null;workflowAttentionReady=false;workflowNotifications.close();workflowResources.close();automations?.close();automations=null;followups?.stop(); for(const run of automaticTurns.values())clearTimeout(run.timer); followups?.close(); followups=null; if(prPostTimer)clearInterval(prPostTimer); prPostTimer=null; if(reviewQueueTimer)clearInterval(reviewQueueTimer); reviewQueueTimer=null; prPosts?.close(); prPosts=null;linuxReviews?.close();workflowStore?.close(); workflowStore = null; deliveryJournal?.close(); deliveryJournal = null })
+app.once('will-quit', () => { if(desktopSendTimer)clearInterval(desktopSendTimer);desktopSendTimer=null;setScheduleError('Desktop is quitting.');scheduleStore?.close();setScheduleStore(null);setWorkflowAttentionReady(false);workflowNotifications.close();workflowResources.close();automations?.close();setAutomations(null);followups?.stop(); for(const run of automaticTurns.values())clearTimeout(run.timer); followups?.close(); setFollowups(null); if(prPostTimer)clearInterval(prPostTimer); prPostTimer=null; if(reviewQueueTimer)clearInterval(reviewQueueTimer); reviewQueueTimer=null; prPosts?.close(); setPrPosts(null);linuxReviews?.close();workflowStore?.close(); setWorkflowStore(null); deliveryJournal?.close(); setDeliveryJournal(null) })

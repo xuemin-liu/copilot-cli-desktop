@@ -50,31 +50,33 @@ import {
 } from './main-close-summary.js'
 import { coldCatalogTabs } from './main-session-catalog.js'
 import {
-  automationError,
   broadcastState,
+  guestMcp,
+  meetingHub,
+  meetingReviewers,
+  sessionNavigation,
+  state,
+  stripRetention,
+  taskWarnings,
+  tempReviewers,
+  tieredReviews,
+  wslVersions,
+} from './main.js'
+import {
+  automationError,
   deliveryError,
   desktopConfig,
   followupError,
-  guestMcp,
   mainWindow,
-  meetingHub,
-  meetingReviewers,
   multipleDocuments,
   projectScheduleError,
   projectSchedules,
   projectToolService,
   prPostsError,
   scheduleError,
-  sessionNavigation,
-  state,
-  stripRetention,
   tabsState,
-  taskWarnings,
-  tempReviewers,
-  tieredReviews,
   workflowError,
-  wslVersions,
-} from './main.js'
+} from './main-variables.js'
 import { automationViews } from './main-automation-launch.js'
 import {
   deliveryViews,

@@ -80,18 +80,20 @@ import { assertRunWindow } from './main-meeting-windows.js'
 import {
   broadcastState,
   deliveryTiming,
-  desktopConfig,
-  followups,
   getModelCatalog,
-  linuxReviews,
   meetingGitRunner,
   meetingReviewers,
-  prPosts,
   readReviewEvidence,
   tempReviewers,
   tieredReviews,
   wsl,
 } from './main.js'
+import {
+  desktopConfig,
+  followups,
+  linuxReviews,
+  prPosts,
+} from './main-variables.js'
 import { openAutomations } from './main-automation-launch.js'
 import { cleanupTempReviewerAreaOnly } from './main-reviewer-seats.js'
 

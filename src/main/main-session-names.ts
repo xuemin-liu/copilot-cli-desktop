@@ -49,15 +49,17 @@ import {
 import { titleRequests } from './main-close-summary.js'
 import {
   broadcastState,
-  desktopConfig,
   meetingHub,
   meetingOutbox,
-  multipleDocuments,
   persistConfig,
-  tabsState,
   writeAppLog,
   wsl,
 } from './main.js'
+import {
+  desktopConfig,
+  multipleDocuments,
+  tabsState,
+} from './main-variables.js'
 import {
   cancelGeneratedRename,
   cancelHeldInput,

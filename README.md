@@ -1205,8 +1205,11 @@ corepack pnpm start
 
 Before pushing, run `corepack pnpm typecheck`. It checks the one-name-per-line import
 convention in `src/main/main.ts`, `main-*.ts` and the main lifecycle test files
-(`main-lifecycle*.suite.ts`), and that `main-lifecycle.suite.ts` lists every area file,
-before TypeScript runs. For a quick check while editing, `corepack pnpm check:imports`
+(`main-lifecycle*.suite.ts`), that `main-lifecycle.suite.ts` lists every area file, and
+that `src/main/main-variables.ts` loads neither `main.ts`, another `main-*.ts` file nor
+`electron`, before TypeScript runs. That file holds the variables the main process shares
+(`desktopConfig`, `tabsState`, the windows and services), each with a setter: import them
+from there, not from `main.ts`, and read them inside functions only. For a quick check while editing, `corepack pnpm check:imports`
 runs those same tests without a build.
 
 `pnpm smoke` and `pnpm cli:smoke` are best-effort: without a real `copilot`

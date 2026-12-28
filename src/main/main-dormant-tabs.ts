@@ -90,22 +90,24 @@ import {
 import {
   applyDormantSessionCwd,
   broadcastState,
+  persistConfig,
+  sessionFolderChecks,
+  takeNextTabSequence,
+  writeAppLog,
+  writeProfileTabsIntoConfig,
+  wsl,
+} from './main.js'
+import {
   cliQuotaService,
   configWritesBlocked,
   copilotCapabilities,
   desktopConfig,
   folderRepairs,
   mainWindow,
-  persistConfig,
-  sessionFolderChecks,
   setFolderRepairs,
   setTabsState,
   tabsState,
-  takeNextTabSequence,
-  writeAppLog,
-  writeProfileTabsIntoConfig,
-  wsl,
-} from './main.js'
+} from './main-variables.js'
 import { setFolderMissing } from './main-other-cli-spawn.js'
 import { restartSessionTab } from './main-session-restart-run.js'
 

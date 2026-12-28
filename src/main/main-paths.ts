@@ -19,9 +19,11 @@ import { isLauncherShellUrl } from './renderer-trust.js'
 import { isSessionTabId } from './external-targets.js'
 import {
   launchId,
-  migrationService,
   rendererPath,
 } from './main.js'
+import {
+  migrationService,
+} from './main-variables.js'
 
 export function iconPath(): string {
   return join(app.getAppPath(), 'build', 'icon.png')

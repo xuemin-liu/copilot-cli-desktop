@@ -19,13 +19,15 @@ import type {
 import { showNotification } from './main-window-tray.js'
 import { titleRequests } from './main-close-summary.js'
 import {
+  writeAppLog,
+} from './main.js'
+import {
   desktopConfig,
   explicitQuitRequested,
   migrationService,
   quittingAllSessions,
   tabsState,
-  writeAppLog,
-} from './main.js'
+} from './main-variables.js'
 import { installInProgress } from './main-ipc-settings.js'
 import { wslSessionWorktrees } from './main-session-start.js'
 

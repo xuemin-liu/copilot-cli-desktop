@@ -65,13 +65,15 @@ import { gitDiffNotesService } from './main-git-notes.js'
 import { assertMainWindowSender } from './main-file-tabs.js'
 import {
   codexStartupUpdateAbort,
+  writeAppLog,
+  wsl,
+} from './main.js'
+import {
   desktopConfig,
   projectSchedules,
   projectToolService,
   tabsState,
-  writeAppLog,
-  wsl,
-} from './main.js'
+} from './main-variables.js'
 import { reviewReservations } from './main-workflow-stores.js'
 import { applySessionCwd } from './main-fan-out.js'
 import {

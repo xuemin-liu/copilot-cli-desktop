@@ -23,15 +23,17 @@ import {
 } from './wsl-client.js'
 import {
   broadcastState,
-  desktopConfig,
   guestMailbox,
-  linuxReviews,
   meetingReviewers,
-  setTabsState,
-  tabsState,
   tempReviewers,
   tieredReviews,
 } from './main.js'
+import {
+  desktopConfig,
+  linuxReviews,
+  setTabsState,
+  tabsState,
+} from './main-variables.js'
 import { guestsReadyAt } from './main-session-reopen.js'
 import { shuttingDown } from './main-state.js'
 

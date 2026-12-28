@@ -43,21 +43,23 @@ import type {
 } from './types.js'
 import {
   broadcastState,
-  desktopConfig,
-  gitService,
-  mainWindow,
-  multipleDocuments,
   persistConfig,
   preloadPath,
-  projectToolService,
   rendererPath,
   state,
-  tabsState,
-  workflowAttentionReady,
   workflowNotifications,
   writeAppLog,
   writeProfileTabsIntoConfig,
 } from './main.js'
+import {
+  desktopConfig,
+  gitService,
+  mainWindow,
+  multipleDocuments,
+  projectToolService,
+  tabsState,
+  workflowAttentionReady,
+} from './main-variables.js'
 import { operationNotice } from './main-workflow-stores.js'
 import {
   activeFocusedPeekTabId,

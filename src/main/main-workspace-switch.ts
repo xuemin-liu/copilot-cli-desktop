@@ -70,15 +70,17 @@ import { removeProjectSchedules } from './main-schedules.js'
 import { parentsFirst } from './main-session-restart.js'
 import {
   broadcastState,
+  persistConfig,
+  wsl,
+} from './main.js'
+import {
   desktopConfig,
   mainWindow,
   multipleDocuments,
-  persistConfig,
   projectToolService,
   setTabsState,
   tabsState,
-  wsl,
-} from './main.js'
+} from './main-variables.js'
 import { setFocusedPeekTabId } from './main-document-mode.js'
 import { selectSessionInMain } from './main-tab-selection.js'
 import { addDormantSessionTab } from './main-dormant-tabs.js'

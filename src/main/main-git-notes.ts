@@ -38,13 +38,15 @@ import {
   sessionLastOutputAt,
 } from './main-meeting-delivery.js'
 import {
-  desktopConfig,
-  mainWindow,
   projectTools,
-  tabsState,
   toolWindows,
   wsl,
 } from './main.js'
+import {
+  desktopConfig,
+  mainWindow,
+  tabsState,
+} from './main-variables.js'
 import { gitServiceInstance } from './main-git-service.js'
 import { cancelHeldInput } from './main-tab-selection.js'
 import {

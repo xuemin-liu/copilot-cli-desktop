@@ -39,13 +39,15 @@ import {
   recordingTab,
 } from './main-ipc-helpers.js'
 import {
+  projectTools,
+  toolWindows,
+} from './main.js'
+import {
   desktopConfig,
   mainWindow,
   multipleDocuments,
-  projectTools,
   tabsState,
-  toolWindows,
-} from './main.js'
+} from './main-variables.js'
 import { selectSessionInMain } from './main-tab-selection.js'
 import { activateProfile } from './main-workspace-switch.js'
 

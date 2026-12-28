@@ -25,16 +25,18 @@ import {
 import {
   automationCloses,
   broadcastState,
-  deliveryError,
-  deliveryJournal,
-  desktopConfig,
   linuxProof,
   meetingHub,
   meetingOutbox,
+} from './main.js'
+import {
+  deliveryError,
+  deliveryJournal,
+  desktopConfig,
   tabsState,
   workflowError,
   workflowStore,
-} from './main.js'
+} from './main-variables.js'
 import { deliveryViews } from './main-workflow-stores.js'
 import {
   managedTabs,

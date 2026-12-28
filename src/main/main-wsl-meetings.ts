@@ -99,23 +99,25 @@ import {
 import { DesktopControl } from './desktop-control.js'
 import {
   broadcastState,
-  deliveryError,
-  deliveryJournal,
   deliveryTiming,
-  desktopConfig,
   getModelCatalog,
   guestDeps,
   guestMailbox,
-  guestsReady,
-  mainWindow,
   meetingHub,
   meetingTabTag,
   projectTools,
-  tabsState,
   tempReviewers,
+} from './main.js'
+import {
+  deliveryError,
+  deliveryJournal,
+  desktopConfig,
+  guestsReady,
+  mainWindow,
+  tabsState,
   workflowError,
   workflowStore,
-} from './main.js'
+} from './main-variables.js'
 import { taskStoreUnavailable } from './main-automation-launch.js'
 import { operationNotice } from './main-workflow-stores.js'
 import { scheduleActivityBroadcast } from './main-session-events.js'

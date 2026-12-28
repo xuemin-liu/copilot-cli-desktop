@@ -136,27 +136,29 @@ import {
 } from './main-session-close.js'
 import {
   broadcastState,
-  cliQuotaService,
   copilotSessionStored,
-  desktopConfig,
-  followups,
   launchId,
   linuxWorktrees,
   meetingControl,
   meetingHub,
   meetingReviewers,
-  multipleDocuments,
   projectTools,
-  projectToolService,
   saveClosedSessionPreview,
   sessionLogs,
+  tempReviewers,
+  writeAppLog,
+} from './main.js'
+import {
+  cliQuotaService,
+  desktopConfig,
+  followups,
+  multipleDocuments,
+  projectToolService,
   setTabsState,
   setWorktreeCleanupQueue,
   tabsState,
-  tempReviewers,
   worktreeCleanupQueue,
-  writeAppLog,
-} from './main.js'
+} from './main-variables.js'
 import { gitServiceInstance } from './main-git-service.js'
 import {
   reviewReservations,

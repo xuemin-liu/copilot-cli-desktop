@@ -67,25 +67,27 @@ import {
   reviewSettings,
 } from './main-wsl-meetings.js'
 import {
-  automations,
   broadcastState,
-  desktopConfig,
-  followups,
   getModelCatalog,
   githubPollBudget,
   linuxProof,
-  linuxReviews,
   meetingGitRunner,
   openReviewQueue,
   otherCliResolution,
+  tempReviewers,
+  tieredReviews,
+  wsl,
+} from './main.js'
+import {
+  automations,
+  desktopConfig,
+  followups,
+  linuxReviews,
   prPosts,
   reviewQueue,
   tabsState,
-  tempReviewers,
-  tieredReviews,
   workflowNotice,
-  wsl,
-} from './main.js'
+} from './main-variables.js'
 import {
   openFollowups,
   openLinuxReviews,

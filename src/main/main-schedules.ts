@@ -48,13 +48,15 @@ import { regularTabCount } from './session-tab-machine.js'
 import type { DesktopSendAvailability } from './types.js'
 import { sessionDialogMayBeOpen } from './main-meeting-delivery.js'
 import {
+  taskWarnings,
+  wsl,
+} from './main.js'
+import {
   desktopConfig,
   migrationService,
   projectSchedules,
   tabsState,
-  taskWarnings,
-  wsl,
-} from './main.js'
+} from './main-variables.js'
 import {
   deliveryViews,
   workflows,

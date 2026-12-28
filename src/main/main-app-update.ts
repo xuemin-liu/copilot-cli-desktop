@@ -24,30 +24,32 @@ import {
   sessionLastOutputAt,
 } from './main-meeting-delivery.js'
 import {
-  closePromptWindow,
   codexStartupUpdateAbort,
-  configWritesBlocked,
-  copilotMaintenance,
   copilotSessionStored,
-  desktopConfig,
-  explicitQuitRequested,
   followUpConfirmations,
-  linuxReviews,
-  mainWindow,
   meetingHub,
   meetingOutbox,
   meetingReviewers,
-  migrationService,
   persistConfig,
-  projectToolService,
-  quitAfterCodexUpdate,
-  quittingAllSessions,
-  tabsState,
   tempReviewers,
   tieredReviews,
   writeProfileTabsIntoConfig,
   wsl,
 } from './main.js'
+import {
+  closePromptWindow,
+  configWritesBlocked,
+  copilotMaintenance,
+  desktopConfig,
+  explicitQuitRequested,
+  linuxReviews,
+  mainWindow,
+  migrationService,
+  projectToolService,
+  quitAfterCodexUpdate,
+  quittingAllSessions,
+  tabsState,
+} from './main-variables.js'
 import { pendingSessionCreations } from './main-session-spawn.js'
 import { unloadSessionTab } from './main-session-close-queue.js'
 import { settingsWindow } from './main-windows.js'

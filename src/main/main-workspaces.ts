@@ -74,12 +74,14 @@ import type {
 } from './types.js'
 import {
   broadcastState,
-  desktopConfig,
-  mainWindow,
   persistConfig,
-  tabsState,
   writeAppLog,
 } from './main.js'
+import {
+  desktopConfig,
+  mainWindow,
+  tabsState,
+} from './main-variables.js'
 import {
   addDormantSessionTab,
   startDormantTab,
