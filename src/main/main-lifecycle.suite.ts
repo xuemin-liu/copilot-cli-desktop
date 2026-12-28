@@ -2761,6 +2761,29 @@ test('PR reviewer timeout validates and persists while the override is read-only
   assert.equal('prReviewerTimeoutOverrideMs' in config, false)
 }))
 
+test('automation schedule preferences reject malformed patches and save and reset independently', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  await h.createMain()
+  const save = (patch: Record<string, unknown>) =>
+    h.requestSettings('desktop-settings:update-preferences', { trayEnabled: false, ...patch }) as Promise<typeof DEFAULT_DESKTOP_CONFIG>
+  const schedule = { automationRuleLimit: 25, automationDiscoverySeconds: 65, automationRetrySeconds: 30 }
+  for (const [field, value] of Object.entries({ automationRuleLimit: 101, automationDiscoverySeconds: 59, automationRetrySeconds: 29 })) {
+    for (const invalid of [value, null, '65', 80.5, 3601]) {
+      await assert.rejects(save({ ...schedule, [field]: invalid }), /Invalid desktop preferences/)
+    }
+  }
+  const initial = await save({ gitReadTimeoutSeconds: 57 })
+  assert.deepEqual([initial.automationRuleLimit, initial.automationDiscoverySeconds, initial.automationRetrySeconds], [20, 120, 120])
+  await save(schedule)
+  await save({ automationDiscoverySeconds: 300 })
+  await h.flushConfig()
+  const settings = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8'))
+  assert.deepEqual([settings.automationRuleLimit, settings.automationDiscoverySeconds, settings.automationRetrySeconds], [25, 300, 30])
+  const reset = await save({ automationRuleLimit: 20, automationDiscoverySeconds: 120, automationRetrySeconds: 120 })
+  assert.equal(reset.gitReadTimeoutSeconds, 57)
+  assert.deepEqual([reset.automationRuleLimit, reset.automationDiscoverySeconds, reset.automationRetrySeconds], [20, 120, 120])
+}))
+
 test('worktree timeout settings validate and persist, and new sessions and restarts use the latest value', async () => fixture(async (harness, directory) => {
   const { profile } = configure(harness, directory)
   profile.defaultResumeMode = 'new'
@@ -16969,6 +16992,47 @@ for (const scenario of ['idle', 'permission', 'boxed permission', 'quoted permis
   const shouldClose = scenario === 'idle' || scenario === 'permission' || scenario === 'boxed permission'
   assert.equal(spawn.stopped, shouldClose)
   assert.equal((await h.request('desktop:get-state')).tabs.some(t => t.id === tab.id), !shouldClose)
+}))
+
+test('schedule snapshots reach the controller opened before startup and again after an import', async () => fixture(async (h, directory) => {
+  // Existing automation databases open before Desktop reads desktop.json. Migration uses the same loader.
+  const { project, active, rules } = await linuxReviews(h, directory)
+  await automaticReviews(rules, project.id, 'copilot')
+  await rules.tick()
+  const original = rules.views()[0]!.nextCheckAt!
+  assert.ok(original)
+  const reload = async (limit: number, discovery: number) => {
+    await writeDesktopConfig(join(directory, 'desktop.json'), {
+      ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [active, project], activeProfileId: active.id,
+      automationRuleLimit: limit, automationDiscoverySeconds: discovery, automationRetrySeconds: 45,
+    })
+    await h.runStartupConfigAndSweepForTest()
+  }
+  await reload(1, 300)
+  assert.equal(rules.views()[0]!.nextCheckAt, original + 180_000)
+  const add = () => rules.configure(project.id, 'owner/repo', 'opened-pr', ['author'], undefined, undefined,
+    { cli: 'copilot', model: 'model', reasoningEffort: 'high' })
+  await assert.rejects(add(), /limit reached \(1\)/)
+  await reload(2, 90)
+  assert.equal(rules.views()[0]!.nextCheckAt, original - 30_000)
+  await add()
+  assert.equal(rules.rules().length, 2)
+}))
+
+test('automation schedule preferences update a live controller without resetting the poll', async () => fixture(async (h, directory) => {
+  const { project, rules } = await linuxReviews(h, directory)
+  await automaticReviews(rules, project.id, 'copilot')
+  await rules.tick()
+  const original = rules.views()[0]!.nextCheckAt!
+  assert.ok(original)
+  const save = (seconds: number) => h.requestSettings('desktop-settings:update-preferences',
+    { trayEnabled: false, automationDiscoverySeconds: seconds })
+  await save(60)
+  assert.equal(rules.views()[0]!.nextCheckAt, original - 60_000)
+  await assert.rejects(save(0), /Invalid desktop preferences/)
+  assert.equal(rules.views()[0]!.nextCheckAt, original - 60_000)
+  await save(120)
+  assert.equal(rules.views()[0]!.nextCheckAt, original)
 }))
 
 test('a WSL review waits for a free slot without asking Linux, and the next one starts when a review is done', async () => fixture(async (h, directory) => {

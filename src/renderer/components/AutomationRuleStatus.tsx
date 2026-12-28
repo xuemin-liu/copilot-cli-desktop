@@ -2,6 +2,11 @@ import { useState } from 'react'
 import type { AutomationRuleView, PendingItem, WaitReason } from '../../main/automation-status.js'
 import type { AutomationPreview } from '../../main/workflow-automations.js'
 
+export function issueReference(key:string):string|undefined {
+  const issue=/^github\/([\w.-]+\/[\w.-]+)\/issue\/([1-9]\d*)$/.exec(key)
+  return issue ? issue[1]+'#'+issue[2] : undefined
+}
+
 const reasons: Record<WaitReason, string> = {
   off: 'Polling stopped (Off)',
   stopped: 'Polling stopped',
@@ -11,6 +16,7 @@ const reasons: Record<WaitReason, string> = {
   'project-paused': 'Polling paused. Resume this project',
   baseline: 'Waiting for a fresh baseline',
   source: 'Source backoff',
+  cooldown: 'Shared GitHub rate limit. Waiting for the cooldown to end',
   unavailable: 'Project or CLI unavailable',
   settings: 'Project settings changed. Edit and save the rule',
   storage: 'Task or delivery history unavailable',
@@ -129,7 +135,7 @@ export function AutomationRuleStatus({ rule, ...nav }: Navigation & { rule: Auto
       {uncertain.slice(0, limit).map(id => {
         const preview = nav.previews.get(id)
         return preview && <button key={id} type="button" onClick={() => nav.reveal(id)}>
-          {preview.key.includes('/issue/') ? 'Go to inspection' : 'View guidance'} · {nav.heading(preview)}
+          {issueReference(preview.key) ? 'Go to inspection' : 'View guidance'} · {nav.heading(preview)}
         </button>
       })}
       {uncertain.length > limit && <button type="button" onClick={() => setLimit(limit + 10)}>Show more uncertain launches</button>}

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { AutomationScheduleSettings } from '../renderer/components/SettingsApp.js'
+import { matchesSearch, searchTerms } from '../renderer/settings-search.js'
+import { DEFAULT_AUTOMATION_SCHEDULE } from './automation-schedule.js'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import type { WorkspaceProfile } from './types.js'
 import type { AutomationStatus } from './automation-status.js'
@@ -8,11 +11,26 @@ import type { AutomationPreview } from './workflow-automations.js'
 import { WorkflowTasks } from '../renderer/components/WorkflowTasks.js'
 import { IssueLaunchReport, WorkflowAutomations, resolveAutomationProject } from '../renderer/components/WorkflowAutomations.js'
 
+test('schedule controls show units, validated ranges, estimated demand and independent reset',()=>{
+  const html=renderToStaticMarkup(<AutomationScheduleSettings snapshot={DEFAULT_AUTOMATION_SCHEDULE} update={()=>{}} />)
+  assert.match(html,/min="1" max="100".*value="20"/)
+  assert.match(html,/min="60" max="3600".*value="120"/)
+  assert.match(html,/min="30" max="3600".*value="120"/)
+  assert.match(html,/Reset automation schedule/)
+  assert.ok(html.includes((3000).toLocaleString()))
+  assert.ok(html.includes((8400).toLocaleString()))
+  assert.ok(matchesSearch(html.replace(/<[^>]*>/g,''),searchTerms('rule limit discovery seconds retry delay')))
+})
+
 test('saved limits show current UTC usage, shared capacity and unlimited daily starts without a lifetime cap',()=>{
   const rule={id:'id',revision:'rev',projectId:'proj-a',scopeKey:'a'.repeat(64),repository:'owner/repo',
     template:'assigned-issue' as const,actors:[],mode:'automatic' as const,seen:{},activatedAt:1,health:'automatic',
-    launches:34,day:0,dayLaunches:18,dailyLimit:null,capacity:{active:2,limit:2,version:'version',tabLimit:1}}
-  const html=renderToStaticMarkup(<WorkflowAutomations profiles={[profile('proj-a','My Project')]} rules={[rule]} previews={[]} paused={false} pausedProjects={[]} />)
+    nextCheckAt:123456789,launches:34,day:0,dayLaunches:18,dailyLimit:null,capacity:{active:2,limit:2,version:'version',tabLimit:1}}
+  const preview={id:'queued',ruleId:'id',revision:'rev',key:'github/owner/repo/issue/1',version:'v',
+    title:'Issue',summary:'Summary',createdAt:1,state:'preview' as const,nextRetryAt:123456700}
+  const html=renderToStaticMarkup(<WorkflowAutomations profiles={[profile('proj-a','My Project')]} rules={[rule]} previews={[preview]} paused={false} pausedProjects={[]} />)
+  assert.match(html,/Next discovery check no earlier than/)
+  assert.match(html,/Next retry check no earlier than/)
   assert.match(html,/0 of unlimited starts today/)
   assert.match(html,/2 of 2 project slots in use/)
   assert.match(html,/Unlimited daily starts/)
@@ -175,7 +193,7 @@ test('uncertain issue history offers inspection for either action but only a ver
   assert.match(eligible,/may merge/)
 })
 
-function renderRuleStatus(status: AutomationStatus) {
+function renderRuleStatus(status: AutomationStatus, extra: AutomationPreview[] = []) {
   const project={...profile('p'),path:null,wsl:{name:'Ubuntu',guid:'11111111-2222-3333-4444-555555555555',root:'/repo'}}
   const delivery={cli:'codex' as const,model:'',reasoningEffort:''}
   const rule={id:'rule',revision:'now',projectId:'p',scopeKey:'a'.repeat(64),repository:'org/repo',
@@ -189,7 +207,7 @@ function renderRuleStatus(status: AutomationStatus) {
     ...(i===5||i===1?{}:{delivery}),
     ...(i===2?{refusal:'Old capacity warning',waitUntil:1}:{}),
   }))
-  const automation={rules:[rule],previews}
+  const automation={rules:[rule],previews:previews.concat(extra)}
   return renderToStaticMarkup(<>
     <WorkflowAutomations profiles={[project]} {...automation} paused={false} pausedProjects={[]}/>
     <WorkflowTasks profiles={[project]} tasks={[]} automation={automation}/>
@@ -214,6 +232,19 @@ test('rule status shows simultaneous blockers, independent pools and recovery ac
   assert.match(html,/Go to inspection · Fix org\/repo#4/)
   assert.match(html,/View guidance · Issue 6 · Commit aaaaaaa · Check bbbbbb/)
   assert.doesNotMatch(html,/Next check eligible|will start at|starts at/i)
+})
+
+test('only an issue key links to inspection when a repository or owner is named issue',()=>{
+  const pullReview={cli:'codex' as const,model:'',reasoningEffort:''}
+  const other=['github/org/issue/pull/42','github/issue/repo/pull/7','github/org/issue/ci/'+'a'.repeat(40)+'/'+'b'.repeat(24)]
+    .map((key,i):AutomationPreview=>({id:'extra'+i,key,ruleId:'rule',revision:'now',createdAt:1,version:'v',
+      state:'uncertain',summary:'summary',title:'CI failure',...(i<2?{pullReview}:{})}))
+  const html=renderRuleStatus({conditions:[],queue:[],manual:[],launching:[],uncertain:['old',...other.map(p=>p.id)]},other)
+  assert.equal(html.match(/Go to inspection/g)?.length,1)
+  assert.match(html,/Go to inspection · Fix org\/repo#4/)
+  assert.match(html,/View guidance · Review org\/issue#42/)
+  assert.match(html,/View guidance · Review issue\/repo#7/)
+  assert.match(html,/View guidance · CI failure/)
 })
 
 test('timing describes eligibility and both panels drop recovered warnings',()=>{

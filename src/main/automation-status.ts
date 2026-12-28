@@ -11,13 +11,12 @@ export interface ReviewerPoolUsage {
 export interface LaunchDelay {
   at: number
   cause: 'daily' | 'draft' | 'refused'
-  refusal?: string
 }
 
 export type ProjectBlock = 'storage' | 'shutdown' | 'saved-tabs' | 'tabs'
 type PollBlock = 'off' | 'paused' | 'project-paused' | 'startup' | 'stopped' | 'failed'
 export type WaitReason = PollBlock | ProjectBlock | LaunchDelay['cause']
-  | 'baseline' | 'source' | 'unavailable' | 'settings' | 'workers' | 'preflight'
+  | 'baseline' | 'source' | 'cooldown' | 'unavailable' | 'settings' | 'workers' | 'preflight'
   | 'reviewer-settings' | 'reviewer-limit' | 'reviewers' | 'delivery-turn' | 'older-delivery'
   | 'same-source' | 'launch' | 'start' | 'review' | 'edit' | 'check'
 
@@ -60,7 +59,8 @@ interface StatusInput {
   pollBlock: PollBlock | undefined
   failure: { health: string; retryAt: number } | undefined
   nextPoll: number
-  delays: ReadonlyMap<string, LaunchDelay>
+  cooldown: number
+  delayFor(id: string): LaunchDelay | undefined
   yielded: ReadonlySet<string> | undefined
   scope: string | null
   projectBlock: ProjectBlock | undefined
@@ -104,6 +104,7 @@ export function automationStatus(rule: AutomationRule, capacity: ProjectCapacity
   const reset = rule.dailyLimit !== null && startsToday(rule, day) >= rule.dailyLimit ? (day + 1) * UTC_DAY : 0
   if (reset) gates.push('daily')
   const conditions = new Set(gates)
+  if (input.cooldown > now) conditions.add('cooldown')
   if (failure) {
     const eligible = Math.max(input.nextPoll, failure.retryAt)
     status.source = { message: failure.health, ...(!pollBlock && eligible > now && { retryAt: eligible }) }
@@ -114,10 +115,11 @@ export function automationStatus(rule: AutomationRule, capacity: ProjectCapacity
     if (input.starting.has(p.id)) continue
     const manual = rule.mode === 'preview' || requiresPerson(p)
     const reasons = [...gates]
-    const delay = input.delays.get(p.id)
+    const delay = input.delayFor(p.id)
     const item: PendingItem = { id: p.id, reasons }
-    if (p.refusal && ((manual && !p.delivery) ||
-      (delay?.cause === 'refused' && delay.at > now && delay.refusal === p.refusal))) item.showRefusal = true
+    // A manual diagnostic survives the automatic timer and restart. Capacity comes from the live snapshot.
+    if (p.refusal && p.refusalKind !== 'capacity' &&
+      (manual || (delay?.cause === 'refused' && delay.at > now))) item.showRefusal = true
     if (input.startingSources.has(p.key)) reasons.push('same-source')
     else if (status.launching.length) reasons.push('launch')
     if (manual) {
@@ -126,9 +128,13 @@ export function automationStatus(rule: AutomationRule, capacity: ProjectCapacity
       continue
     }
 
-    // Manual Start bypasses these two clocks. Normal poll cadence does not gate dispatch.
+    // Manual Start bypasses source and launch delays. Normal discovery cadence does not gate dispatch.
     if (input.yielded?.has(p.id)) reasons.push('older-delivery')
     let retryAt = reset
+    if (input.cooldown > now) {
+      retryAt = Math.max(retryAt, input.cooldown)
+      reasons.push('cooldown')
+    }
     if (failure && failure.retryAt > now) {
       retryAt = Math.max(retryAt, failure.retryAt)
       reasons.push('source')
@@ -138,7 +144,7 @@ export function automationStatus(rule: AutomationRule, capacity: ProjectCapacity
       reasons.push(delay.cause)
     }
     for (const reason of reasons) conditions.add(reason)
-    const timed = reasons.every(reason => ['daily', 'source', 'draft', 'refused'].includes(reason))
+    const timed = reasons.every(reason => ['daily', 'source', 'cooldown', 'draft', 'refused'].includes(reason))
     if (!reasons.length) reasons.push('check')
     if (timed && retryAt > now) item.retryAt = retryAt
     status.queue.push(item)

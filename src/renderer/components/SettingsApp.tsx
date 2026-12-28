@@ -14,6 +14,7 @@ import {
 } from '../../main/workspace-defaults.js'
 import type { WorkspaceProfile } from '../../main/types.js'
 import { REASONING_EFFORTS } from '../../main/session-launch.js'
+import { AUTOMATION_FIELDS, DEFAULT_AUTOMATION_SCHEDULE, type AutomationSchedule } from '../../main/automation-schedule.js'
 import { REVIEWER_LIMIT_FIELDS, type ReviewerLimits } from '../../main/reviewer-capacity.js'
 import type { TimedReviewerSlot } from '../../main/reviewer-slots.js'
 import { reviewerEfforts, profileModelEffortError, reviewerModelEffortError, reviewerWorkspaceModels, type ReviewerEntry } from '../../main/reviewer-settings.js'
@@ -249,6 +250,41 @@ function ReviewerSlotList({ slots, recent = false }: { slots: TimedReviewerSlot[
       </li>
     })}
   </ul>
+}
+
+export function AutomationScheduleSettings({ snapshot, update }: {
+  snapshot: AutomationSchedule
+  update: (patch: Partial<AutomationSchedule>) => void
+}): JSX.Element {
+  const polls = snapshot.automationRuleLimit * 3600 / snapshot.automationDiscoverySeconds
+  return <>
+    <p className="settings-disclaimer">
+      Lowering the limit only blocks new rules. Existing rules keep running. Discovery checks GitHub for new work.
+      Only refusals before creation can retry automatically. Capacity changes may wake waiting work sooner.
+    </p>
+    {AUTOMATION_FIELDS.map(({ key, label, min, max }) => <div key={key}>
+      <label className="settings-row settings-row-number">
+        {label}
+        <input key={snapshot[key]} type="number" min={min} max={max} step={1} required
+          defaultValue={snapshot[key]}
+          onBlur={event => {
+            const input = event.currentTarget
+            if (!input.reportValidity()) {
+              input.value = String(snapshot[key])
+              return
+            }
+            if (input.valueAsNumber !== snapshot[key]) update({ [key]: input.valueAsNumber })
+          }} />
+      </label>
+      <p className="settings-disclaimer">Enter a whole number from {min} to {max}. Default {DEFAULT_AUTOMATION_SCHEDULE[key]}.</p>
+    </div>)}
+    <p className="settings-disclaimer">
+      At this limit, idle assignment rules could use about {Math.ceil(5 * polls).toLocaleString()} GitHub requests
+      per hour locally or {Math.ceil(14 * polls).toLocaleString()} in WSL. Each retry can add requests per preview.
+      If you approach your account’s rate limit, increase the intervals.
+    </p>
+    <button type="button" onClick={() => update(DEFAULT_AUTOMATION_SCHEDULE)}>Reset automation schedule</button>
+  </>
 }
 
 export function ReviewerCapacitySettings({ snapshot, save }: {
@@ -1507,7 +1543,7 @@ export function SettingsApp(): JSX.Element | null {
     patch: Partial<Pick<
       DesktopSettingsSnapshot,
       'prVerificationMode' |
-      keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
+      keyof AutomationSchedule | keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
     >>,
   ): void => {
     const changesCheckpoints = patch.turnCheckpoints !== undefined
@@ -1728,6 +1764,7 @@ export function SettingsApp(): JSX.Element | null {
 
       <section>
         <h2>Automation &amp; Review</h2>
+        <AutomationScheduleSettings snapshot={snapshot} update={updatePreference} />
         <p className="settings-disclaimer">
           New rule launches use these Git timeouts. Worktree creation uses the timeout in Worktrees.
           Checking all objects in a commit has a separate 60-second limit.

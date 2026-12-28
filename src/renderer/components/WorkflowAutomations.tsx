@@ -10,13 +10,9 @@ import { isWorkflowCliVersion, WORKFLOW_CLI_VERSION } from '../../main/workflow-
 import type {WorkspaceProfile} from '../../main/types.js'
 import type {AutomationRule,AutomationPreview} from '../../main/workflow-automations.js'
 import type { AutomationRuleView } from '../../main/automation-status.js'
-import { AutomationRuleStatus, refusalFilter } from './AutomationRuleStatus.js'
+import { AutomationRuleStatus, issueReference, refusalFilter } from './AutomationRuleStatus.js'
 import type { IssueInspection } from '../../main/issue-launch-inspection.js'
 import { WorkflowSessionLink, type WorkflowSessions } from './WorkflowSessionLink.js'
-function issueReference(key:string):string|undefined {
-  const issue=/^github\/([\w.-]+\/[\w.-]+)\/issue\/([1-9]\d*)$/.exec(key)
-  return issue ? issue[1]+'#'+issue[2] : undefined
-}
 
 function previewHeading(preview:AutomationPreview):string {
   if(preview.pullReview){
@@ -297,6 +293,7 @@ export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,paused,p
       {rule.pullReview&&<p>Interactive session · posts one review. Pause leaves opened tabs running.</p>}
       <p>Mode · <strong>{rule.mode}</strong> · Actors · {rule.actors.map(a=>a.login).join(', ')}</p>
       <AutomationRuleStatus rule={rule} previews={byId} heading={previewHeading} reveal={setTarget}/>
+      {rule.nextCheckAt!==undefined&&rule.nextCheckAt!==rule.status?.source?.retryAt&&<p>Next discovery check no earlier than {new Date(rule.nextCheckAt).toLocaleString()}</p>}
       <RuleLimits key={rule.revision+'-'+rule.capacity?.version} rule={rule} pending={pending} run={run} projectName={profiles.find(p=>p.id===rule.projectId)?.name??'this project'}/>
       {!rule.status&&rule.mode==='automatic'&&rule.capacity&&rule.capacity.active>=rule.capacity.limit&&<p role="status">All project slots are in use. New work waits for a free slot.</p>}
       <button disabled={pending} type="button" onClick={()=>{setEditing(rule.id);setDelivery(rule.delivery??'reset');setReview(rule.pullReview??newReview);setProject(resolveAutomationProject(profiles,rule.projectId,true));setRepository(rule.repository);setTemplate(rule.template);setActors(rule.actors.map(a=>a.login).join(', '))}}>Edit rule</button>
@@ -332,6 +329,7 @@ export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,paused,p
       {startable&&<button disabled={pending||paused||issuePaused} type="button" onClick={()=>run(()=>window.copilotDesktop.automationAction(p.id,'start'))}>{p.delivery?'Start issue fix':p.pullReview?'Start PR review':'Start selected preview'}</button>}
       {!p.delivery&&!p.pullReview&&p.sessionId&&<WorkflowSessionLink sessionId={p.sessionId} tabs={tabs} tasks={tasks}
         linuxProject={rule?.owner ? rule.projectId : undefined} label="Open task session" onError={setFailure} />}
+      {startable&&p.nextRetryAt!==undefined&&<p>Next retry check no earlier than {new Date(p.nextRetryAt).toLocaleString()}</p>}
       {startable&&rule.status?.conditions.includes('daily')&&<p role="status">Daily limit reached. Check again after midnight UTC or raise the limit.</p>}
       {p.state==='limit'&&<p role="status">Skipped under the former lifetime limit.</p>}
       {p.state==='uncertain'&&p.checkoutFailure&&<p role="status">{checkoutMessage(p.checkoutFailure)}</p>}
