@@ -1812,9 +1812,12 @@ async function finishGroupNow(group: TempReviewerGroup, outcome: PrReviewerFinis
   try {
     let acceptedBase: string | null = null
     if (outcome === 'approved') {
+      const { round, stage } = group
       try {
         acceptedBase = await verifyApprovedReview(group, options, wslCurrent !== undefined)
       } catch (error) {
+        // A round or stop that got in first owns the review now. What this check found is about the old one.
+        if (group.round !== round || group.stage !== stage) return { ok: false, message: 'The review state changed. Read the latest verdicts and retry.' }
         return refuseApproval(group, error)
       }
     }

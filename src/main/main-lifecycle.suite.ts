@@ -20138,6 +20138,8 @@ async function retentionFixture(h: Harness, directory: string) {
     git('update-ref', 'refs/heads/feature', live.head)
     git('update-ref', 'refs/heads/main', live.base)
     git('update-ref', 'refs/heads/release', live.base)
+    git('update-ref', 'refs/remotes/origin/feature', live.head)
+    git('update-ref', 'refs/remotes/origin/main', live.base)
   }
   h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [{ ...profile, path: repo }],
     activeProfileId: profile.id }, capabilities)
@@ -20247,6 +20249,25 @@ test('a changed PR or lost approval voids a completed review', async () => fixtu
     if (final) await run.refused(message)
     else await run.kept(start)
   }
+}))
+
+test('a finish check that a new round overtakes cannot void that round', async () => fixture(async (h, directory) => {
+  const f = await retentionFixture(h, directory)
+  const run = await f.approved()
+  let round: Promise<{ ok: boolean; message: string }> | undefined
+  let reads = 0
+  // The head changes during the last check, and the author moves the group to it before that check gives up.
+  f.live.onPull = () => {
+    if (++reads !== 3) return
+    f.at({ head: f.newHead })
+    round = f.helpers.advanceTempRound(run.groupId, f.newHead, f.base)
+  }
+  await run.refused(/state changed|head changed/)
+  const advanced = await round!
+  assert.ok(advanced.ok, advanced.message)
+  const status = JSON.parse(advanced.message)
+  assert.equal(status.group.round, 2)
+  assert.doesNotMatch((await run.view())?.notice ?? '', /head changed/)
 }))
 
 test('a WSL launch rechecks its own finished review and never another one', async () => fixture(async h => {
