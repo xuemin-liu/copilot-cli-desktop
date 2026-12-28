@@ -1,6 +1,6 @@
 # Measuring issue delivery time
 
-This pilot is off by default. It changes no review rules, permissions, scheduling, timeouts, build limits or required checks. A missing measurement never blocks delivery. Timing records cannot authorize a post, approval, merge or cleanup.
+Timing and [local check limits](#limit-local-checks) are separate pilots, both off by default. Recording time changes no review rules, permissions, scheduling, timeouts, build limits or required checks. A missing measurement never blocks delivery. Timing records cannot authorize a post, approval, merge or cleanup.
 
 ## Collect an authorized sample
 
@@ -10,7 +10,7 @@ Desktop records preview creation and the instant of worker dispatch immediately 
 
 Desktop associates the original automated conversation with its randomly named launch worktree. It records admitted plan and PR groups, capacity refusals, observed and requested commit IDs, lagging PR metadata when available, rounds, retry or revision change reasons, settlements, obsolete rounds and teardown completion. It stops following a tab taken over by a later conversation. Group teardown completion is an upper bound on the last slot release. It includes cleanup and can occur later than individual seats becoming free. For multiple rounds with retained seats, measure the final settlement to release. Reserve each reviewer independently and keep the entire configured group.
 
-Both stores are local. Desktop writes `delivery-timing/delivery-desktop.jsonl` under its user data directory. The author helper writes `delivery-author.jsonl` in `COPILOT_DESKTOP_PR_STATE` and labels every record as self-reported. In WSL this is Linux-local temporary state. Retain authorized records there before ending the session. Never transfer credentials or copy the rest of the directory. Each file stops accepting events at 2 MiB. Records include timestamps, an opaque key derived from the generated worktree name, PR number, commit IDs, counters and fixed categories. They omit paths, prompts, free text, reviewer credentials and raw errors. Treat keys and commits as linkable local data. Archive or remove only these two pilot files when the operator is done. Full stores, interruptions, invalid events and late writes can leave gaps.
+All stores are local. Desktop writes `delivery-timing/delivery-desktop.jsonl` under its user data directory. The author helper writes `delivery-author.jsonl` in `COPILOT_DESKTOP_PR_STATE`. Author observations, including optional `delivery-local.jsonl` records, are self-reported. In WSL this is Linux-local temporary state. Retain authorized records there before ending the session. Never transfer credentials or copy the rest of the directory. Each file stops accepting events at 2 MiB. Records include timestamps, an opaque key derived from the generated worktree name, PR number, commit IDs, counters and fixed categories. They omit paths, prompts, free text, reviewer credentials and raw errors. Treat keys and commits as linkable local data. Archive or remove only the study files when the operator is done. Full stores, interruptions, invalid events and late writes can leave gaps.
 
 ## Author observations
 
@@ -32,6 +32,114 @@ gh api repos/OWNER/REPO/pulls/NUMBER --jq '{number,merged,merged_at,head:{sha:.h
 ```
 
 The helper checks the exact PR number, repositories, head, target, merged flag and timestamp. Use a fresh read and independently verify self-reported records during analysis. Never accept an issue event as merge evidence. A missing or failed helper leaves an unknown interval. Keep following the delivery workflow.
+
+## Limit local checks
+
+Desktop starts the CLI. The CLI or operator chooses which commands to run. The installed
+`local-check.mjs` helper queues **one participating command** across worktrees, repositories,
+CLI homes and Desktop versions on the same machine under the same OS account. It never
+reserves a reviewer or a delivery worker. Each session still runs and verifies its own checks
+and provides a fresh verdict on the current head and base. All required CI still runs.
+
+Use the installed helper from `COPILOT_DESKTOP_PR_TOOLS` in a native author session (shell
+or MCP), a native reviewer allowed to run checks, or an interactive or author session in
+Linux. WSL hidden reviewers have no shell. The Windows-side WSL integration commands use
+the Windows pool. Each Linux distribution and each account has a separate pool. With a
+build limit of three, Windows and two distributions could run nine builds on one host.
+Direct shell commands, old or personal guides that don't use the helper, tools without
+access to the private queue, other machines and remote CI are outside its control.
+
+### Configure an experiment
+
+Run `node "$COPILOT_DESKTOP_PR_TOOLS/local-check.mjs" status` in a POSIX shell or
+`node "$env:COPILOT_DESKTOP_PR_TOOLS/local-check.mjs" status` in PowerShell. This shows
+the environment, directory and settings without starting a check. The operator can create
+`config.json` under `~/.copilot-desktop-local-checks` (`%USERPROFILE%\.copilot-desktop-local-checks`
+on Windows). Use a private local home on native storage. Keep it outside the checkout and
+off network shares, synced folders and Windows mounts in WSL. On Unix use mode 700 for
+the directory and 600 for the file. Avoid links. Save a complete UTF-8 file by atomic
+replacement, including when changing an experiment in progress.
+
+```json
+{ "enabled": true, "build": 3, "electron": 2, "wsl": 1, "waitMs": 300000 }
+```
+
+These are trial values. Try one or two WSL checks. All three caps must be positive integers.
+`waitMs` limits time in the queue, from 1 to 3,600,000 ms. Omit it for five minutes.
+For **off**, use `{"enabled":false}` or remove the config. Disabled launches create no queue.
+New and waiting commands recheck the settings. Increases admit more work, decreases let
+active work drain, and disabling releases waiters. Already unlimited commands stay outside
+the count if you re-enable. Drain them before comparing settings. Malformed or unreadable
+settings, unavailable storage, unknown schema and persistent lock errors produce an
+unthrottled bypass warning on stderr. Exclude affected windows from a limits comparison.
+
+### Run one operation
+
+| Class | Capacity for the duration of one command |
+| --- | --- |
+| `build` | One build slot, for example a local compilation or bundle |
+| `electron` | One Electron slot for a direct integration check |
+| `wsl` | One WSL and one Electron slot together for a Windows-hosted WSL check |
+
+Builds have their own first-in, first-out queue. Electron and WSL share one. An earlier
+WSL waiter can hold back a later Electron check even with an idle Electron slot. This
+prevents a stream of shorter checks starving WSL. A nested helper with a live outer
+permit stays within that operation's budget and records no second sample. Start independent
+operations separately. A wrapper counts an invocation, regardless of internal parallelism.
+
+For this repository, install the locked dependencies first. In PowerShell the separate
+build and check steps for a study might look like this.
+
+```powershell
+$check = Join-Path $env:COPILOT_DESKTOP_PR_TOOLS 'local-check.mjs'
+node $check build -- npm run build
+if ($LASTEXITCODE) { throw 'Build incomplete' }
+node $check electron -- node scripts/review-meeting-e2e-check.mjs
+if ($LASTEXITCODE) { throw 'Electron check incomplete' }
+node $check wsl -- node scripts/wsl-workspace-check.mjs Rocky10
+```
+
+Choose only the relevant checks and replace `Rocky10` with a registered test distribution.
+For a POSIX build, use `node "$COPILOT_DESKTOP_PR_TOOLS/local-check.mjs" build -- npm run build`.
+Pass an executable and separate arguments after `--`. On Windows use `node`, a real
+`.exe` or `npm` (Node runs its bundled `npm-cli.js`). For a package manager installed as
+a shell shim, pass `node` and the absolute JS entry point. No shell syntax is evaluated.
+The helper filters Desktop control variables and common forge credential variables.
+Use an already authorized, isolated validation environment.
+
+Compound scripts such as `npm test`, `wsl:check` and `pr-workflows:check` include builds.
+Split them into their constituent commands, preserving order, conditions and all required
+steps. Never queue an entire session, a reviewer wait, a CI poll or unrelated AI work.
+Follow the same job in the background. While queued it prints its position to stderr.
+The review deadline keeps running. Exit 75 **with** `Command not started` means the
+queue wait expired. The check has no result. Leave time for validation and disclosure.
+
+The queue stores only tickets, classes, active state, slot numbers and random IDs.
+SQLite releases a slot's exclusive lock on process death. The next admission removes
+abandoned tickets. Leave the queue and slot files in place across restarts. The supervisor
+observes launcher disconnect and attempts bounded process-tree cleanup before releasing.
+Force-killing the supervisor, independently detached descendants or denying Windows
+tree termination can leave work running. On an incomplete teardown, inspect the original
+job before retrying. Never use a missing result as evidence of success.
+
+### Measure participating author commands
+
+For an authorized timing study only, add `--run <original-author-key>` before the separator
+in baseline and candidate invocations. Explicitly mark `--retry` only for another attempt
+of the same operation on the same revision after failure, timeout or cancellation. A new
+round or different command is a new observation. Use `--timeout-exit N` only for a tool
+with a known timeout exit code (1–255). The helper never sets a command runtime timeout.
+Without timing opt-in and an explicit key, checks provide no delivery observations.
+Do not attribute reviewer or unkeyed waits to a delivery.
+
+Pass `delivery-local.jsonl` as an additional log to the updated reporter. Older reporters
+can still use the original two files. `localChecks` reports per-class attempts, admission
+modes, outcomes, waits and durations. Waits end at admission or a recorded cancellation
+or timeout before launch. Incomplete pairs do not add zero durations. Retry and timeout
+rates use observed attempts as denominator. Timeouts include queue timeouts and declared
+tool timeouts. They also count toward the delivery's observed timeout rate. Keep these
+waits separate from reviewer capacity (`phasesMs.wait`) and CI reruns. An invocation can
+overlap other work. Do not add its time to the delivery elapsed time.
 
 ## Compare like tasks
 
@@ -56,7 +164,7 @@ Run `node scripts/report-delivery-timing.mjs study.json <desktop-log> <author-lo
 - Throughput is observed merges per hour of the declared window. Observed timeout rate is workers with a recorded timeout divided by observed workers. It is a lower bound when data is missing. Compare CI reruns, obsolete rounds, stage coverage and incomplete waits as well.
 - Capacity waits begin on the first refusal and end on admission for that delivery and stage or PR. Repeated refusals do not reset the clock. Abandoned waits with no admission remain incomplete. Release delay is separate from waiting for admission.
 - Each stage and the measured total use the union of paired time intervals. Never sum overlapping stage totals to estimate delivery time. Later conversations and cleanup are outside the merge interval.
-- Investigate Git deadlines (#835) and simultaneous local builds, Electron and WSL runs (#838) separately. Capture their attempt outcomes and load. Only after demonstrating contention, compare isolated limits against the same baseline. No scheduler or capacity changes are in this pilot. Revert any experimental tuning that adds timeouts or loses throughput without a measurable latency gain.
+- Investigate Git deadlines (#835) and simultaneous local builds, Electron and WSL runs (#838) separately. Record host load and unrelated work. Compare limits off and on for matched cohorts. Below 20 samples the nearest-rank p95 is the maximum. Local command comparisons alone cannot establish a delivery improvement. The [live delivery study](https://github.com/xuemin-liu/copilot-cli-desktop/issues/824) must compare worker-to-merge median and p95, throughput, waits, timeout and retry rates at one and multiple workers before choosing any defaults. Revert experimental tuning that adds timeouts or loses throughput without a measurable latency gain.
 
 ## Offline base-only re-review experiment
 

@@ -785,6 +785,10 @@ Each row follows that workspace's model and reasoning settings unless you choose
 
 #### Reviewer capacity
 
+To try limiting **local builds, Electron or WSL tests** across worktrees, see the
+[opt-in local check pilot](docs/delivery-timing.md#limit-local-checks). These limits start off
+and operate independently of delivery workers and reviewer slots.
+
 Under **Settings → Reviewers**, check how many hidden slots are in use and how many are available.
 Choose **Save reviewer limits** to apply changes to future launches and retries without restarting.
 
