@@ -1733,6 +1733,49 @@ for(const result of ['success','failure','limit'])test(`a late poll ${result} pr
   assert.equal(retries,2)
 }))
 
+for(const result of ['open','closed','unreadable'])test(`a reserved WSL delivery rechecks its ${result} issue during list backoff`,async()=>fixture(async h=>{
+  const assign=issueQueue(h),held=barrier(),branch='desktop-fix-issue-1-abcdef'
+  const explicitReads:(boolean|undefined)[]=[]
+  h.host.source=async(_project,_repository,_owner,explicit)=>{
+    explicitReads.push(explicit)
+    return {api:h.host.api,owner:'1'.repeat(64)}
+  }
+  await h.store.configure('project','owner/repo','assigned-issue',['assigner'],undefined,{...deliveryChoice,cli:'copilot'})
+  const rule=h.store.rules()[0]!
+  await h.store.setMode(rule.id,'automatic',rule.revision)
+  h.host.launch=async(_rule,_event,_current,reserve,recheck)=>{
+    await recheck()
+    // The Linux worktree exists by the time the CLI guard checks the assignment again.
+    await held.wait
+    try{await recheck()}catch(error){throw new Error('Inspect the WSL worktree',{cause:error})}
+    reserve(branch,'/repo.worktrees/'+branch)
+    return {deliveryBranch:branch}
+  }
+  const issue=assign(1),first=h.store.tick()
+  let checks=0
+  try{
+    await flush()
+    assert.equal(h.store.previews()[0]!.state,'launching')
+    for(let i=2;i<=31;i++)assign(i)
+    h.advance();await h.store.tick()
+    assert.match(h.store.rules()[0]!.health,/30 open issues/)
+    explicitReads.length=0
+    if(result==='closed')issue.state='closed'
+    const api=h.host.api
+    h.host.api=async(path,paged)=>{
+      if(path===issueEvents()){
+        checks++
+        if(result==='unreadable')throw new Error('Offline')
+      }
+      return api(path,paged)
+    }
+  }finally{held.release();await first}
+  assert.deepEqual(explicitReads,[false],'the guard never requests manual access')
+  assert.equal(checks,1)
+  assert.equal(h.store.previews()[0]!.state,result==='open'?'started':'uncertain')
+  assert.match(h.store.rules()[0]!.health,/30 open issues/)
+}))
+
 test('a successful manual one-issue recheck cannot clear the full-list limit',async()=>fixture(async h=>{
   const assign=issueQueue(h)
   const {take}=await assignedRule(h)

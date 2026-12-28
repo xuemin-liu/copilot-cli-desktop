@@ -377,6 +377,44 @@ test('a pull request counts from the second its rule was turned on, and also whi
   assert.deepEqual(h.started, [key(2), key(3)])
 }))
 
+for (const queued of [false, true]) test(`a reserved WSL review can recheck despite a failed poll, queued=${queued}`, async () => fixture(async h => {
+  h.host.source = async () => ({ api: h.host.api, owner: '1'.repeat(64) })
+  await h.rule()
+  h.open(1); h.open(2)
+  let resume!: () => void, fail!: () => void, listings = 0
+  const worktree = new Promise<void>(resolve => { resume = resolve })
+  const poll = new Promise<void>(resolve => { fail = resolve })
+  h.host.launch = async (_rule, event, current, reserve, recheck) => {
+    await recheck()
+    reserve(worktreeName)
+    await worktree
+    try { await recheck() } catch (error) { throw new Error('Inspect the WSL worktree', { cause: error }) }
+    if (!current()) throw new Error('Interrupted')
+    h.started.push(event.key)
+    return { worktreeName }
+  }
+  const first = h.tick()
+  await new Promise(resolve => setImmediate(resolve))
+  const { api } = h.host
+  h.host.api = async (path, paged) => {
+    if (path.includes('/pulls?') && ++listings === 1) { await poll; throw new Error('Offline') }
+    return api(path, paged)
+  }
+  const next = h.tick()
+  await new Promise(resolve => setImmediate(resolve))
+  if (queued) { resume(); await new Promise(resolve => setImmediate(resolve)) }
+  fail()
+  await next
+  resume()
+  await first
+  await h.tick(10_000)
+  assert.deepEqual(h.started, [key(1)], 'only the reserved review may finish during backoff')
+  assert.equal(listings, 2, 'one failed poll and one successful guard')
+  assert.equal(h.store.rules()[0]!.health, 'source unavailable')
+  await h.tick(110_000)
+  assert.deepEqual(h.started, [key(1), key(2)])
+}))
+
 test('a poll queued behind a failed PR recheck respects the new source retry time', async () => fixture(async h => {
   await h.rule()
   h.open(1)

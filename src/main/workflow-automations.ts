@@ -75,6 +75,7 @@ function storedDelivery(value:unknown):IssueDelivery {
 const WORKTREE_NAME=/^desktop-[a-z0-9-]{1,60}$/
 const DRAFT_RECHECK_MS=120_000
 interface SourceFailure {count:number;retryAt:number;health:string}
+interface SourceRead extends AssignedIssueRead {explicit?:boolean;reserved?:boolean}
 interface PendingStart {key:string;projectId:string;owner:string|undefined;closed:boolean;draft:boolean}
 /** Observed instead of a version: a new pull request that has no preview yet, and one that was closed before it got one. */
 const PENDING='pending',CLOSED='closed'
@@ -352,7 +353,7 @@ export class WorkflowAutomations {
             const reuse=!rule.held&&this.next.has(rule.id)&&!this.sourceFailures.has(rule.id)
             this.next.set(rule.id,this.now()+120000)
             const asked=this.now()
-            const events=await this.read(rule,false,{reuse}).catch(()=>null)
+            const events=await this.read(rule,{reuse}).catch(()=>null)
             if(this.stopped||this.failed||!events||!uninterrupted())return
             const current=this.rules().find(r=>r.id===rule.id)
             if(current?.revision!==rule.revision||current.mode==='off'||this.paused(rule.projectId))return
@@ -467,12 +468,11 @@ export class WorkflowAutomations {
   private async startChecked(rule:AutomationRule,preview:AutomationPreview,manual:boolean,starting:PendingStart):Promise<void>{
     const uninterrupted=this.pauseGuard(rule)
     const authorized=()=>uninterrupted()&&this.permitted(rule,manual)
-    const backingOff=()=>!manual&&this.backingOff(rule.id)
     // What GitHub says about this one issue now. The other events of the rule do not matter for its start.
-    const alone=rule.template==='assigned-issue'?{only:preview.key}:{}
+    const check={explicit:manual,...(rule.template==='assigned-issue'?{only:preview.key}:{})}
     let events:AutomationEvent[]
-    try{events=await this.read(rule,manual,alone)}catch{return}
-    if(!authorized()||backingOff()||!this.ready(rule.projectId,starting))return
+    try{events=await this.read(rule,check)}catch{return}
+    if(!authorized()||(!manual&&this.backingOff(rule.id))||!this.ready(rule.projectId,starting))return
     // A concurrent poll may have closed this preview while we read. No await from here to reservation.
     const live=this.pendingPreview(rule,preview.id,manual)
     if(!live||live.key!==preview.key||live.version!==preview.version||starting.closed)return
@@ -538,9 +538,9 @@ export class WorkflowAutomations {
         preview={...preview,worktreeName}
         this.savePreview({...preview,state:'launching'})
       },async()=>{
-        if(!authorized()||backingOff())throw new AutomationLaunchRefused('Automatic work is paused or unavailable')
-        const latest=(await this.read(rule,manual,alone).catch(()=>{throw new AutomationLaunchRefused('GitHub could not be read')})).find(current)
-        if(!authorized()||backingOff())throw new AutomationLaunchRefused('Automatic work is paused or unavailable')
+        if(!authorized())throw new AutomationLaunchRefused('Automatic work is paused or unavailable')
+        const latest=(await this.read(rule,{...check,reserved:true}).catch(()=>{throw new AutomationLaunchRefused('GitHub could not be read')})).find(current)
+        if(!authorized())throw new AutomationLaunchRefused('Automatic work is paused or unavailable')
         if(!latest||starting.closed)throw new AutomationSourceClosed(rule.pullReview
           ? 'The pull request was closed while Desktop checked the project'
           : 'The source is no longer available for this rule')
@@ -596,10 +596,13 @@ export class WorkflowAutomations {
     }
     this.saveRule({...current,health})
   }
-  private async read(rule:AutomationRule,explicit=false,assigned:AssignedIssueRead={}):Promise<AutomationEvent[]>{
+  private async read(rule:AutomationRule,{explicit=false,reserved=false,...assigned}:SourceRead={}):Promise<AutomationEvent[]>{
     const prior=this.sourceFailures.get(rule.id)
+    // WSL rechecks after creating the worktree. A reserved start must still verify its source,
+    // without changing the poll's retry deadline or granting manual access.
+    const preserveBackoff=reserved&&this.backingOff(rule.id)
     // A poll can have waited behind a PR listing that just failed, or for its source to open.
-    const available=()=>!this.stopped&&!this.failed&&(explicit||this.sourceFailures.get(rule.id)===prior||!this.backingOff(rule.id))
+    const available=()=>!this.stopped&&!this.failed&&(reserved||explicit||this.sourceFailures.get(rule.id)===prior||!this.backingOff(rule.id))
     const list=async()=>{
       if(!available())throw new Error('Automation is unavailable')
       try{
@@ -608,13 +611,13 @@ export class WorkflowAutomations {
         if(source?.owner!==rule.owner)throw new WorkflowSourceError('GitHub polling changed. Edit and save this rule to establish a new baseline.')
         return await readAutomationEvents(source?.api??this.host.api,rule.repository,rule.template,()=>this.waitingFor(rule.repository,rule.owner),{...assigned,memory:this.assignments})
       }catch(error){
-        this.sourceFailed(rule,prior,error)
+        if(!preserveBackoff)this.sourceFailed(rule,prior,error)
         throw error
       }
     }
     const events=await(rule.pullReview?this.listOpen(rule.repository,rule.owner,list):list())
     // A single issue says nothing about a failed list. An older success cannot clear a newer failure.
-    if(!this.stopped&&!this.failed&&!assigned.only&&prior&&this.sourceFailures.get(rule.id)===prior
+    if(!preserveBackoff&&!this.stopped&&!this.failed&&!assigned.only&&prior&&this.sourceFailures.get(rule.id)===prior
       &&this.rules().find(r=>r.id===rule.id)?.revision===rule.revision)this.sourceFailures.delete(rule.id)
     return events
   }
