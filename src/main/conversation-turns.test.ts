@@ -218,6 +218,54 @@ test('Claude tool-supplied skill instructions stay hidden without ending the hum
   expect(reader, completed)
 })
 
+const skill = '<command-message>review-pr</command-message>\n<command-name>/review-pr</command-name>'
+
+test('Claude keeps a human slash skill and its final answer, without the attached instructions', () => {
+  const { reader, user, reply } = claude()
+  const origin = { kind: 'human' }
+  const prompts = ['/review-pr 12\ncheck tests']
+  user('a', question)
+  reply('b', 'm1', answer)
+  user('c', skill + '\n<command-args>12\ncheck tests</command-args>', { origin, promptSource: 'typed' })
+  user('d', [{ type: 'text', text: 'INTERNAL skill instructions' }], { isMeta: true })
+  expect(reader, completed, { ...pending, prompts })
+  reply('e', 'm2', answer)
+  user('f', skill, { origin })
+  user('g', 'INTERNAL skill instructions', { isMeta: true })
+  user('h', '[Request interrupted by user]')
+  expect(reader, completed, { ...completed, prompts }, { ...interrupted, prompts: ['/review-pr'] })
+})
+
+test('Claude keeps local commands and injected skill exchanges out and only skips adjacent skill context', () => {
+  const { reader, user, reply } = claude()
+  user('a', '<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>INTERNAL</command-args>')
+  user('b', '<local-command-stdout>INTERNAL</local-command-stdout>')
+  user('c', skill, { origin: { kind: 'agent' } })
+  reply('d', 'm1', 'INTERNAL')
+  user('e', skill, { origin: { kind: 'human' }, promptSource: 'task-notification' })
+  reply('f', 'm2', 'INTERNAL')
+  user('g', skill + '\n<command-args></command-args>', { origin: { kind: 'human' } })
+  user('h', 'INTERNAL skill instructions', { isMeta: true })
+  user('i', 'INTERNAL automation', { isMeta: true })
+  reply('j', 'm3', 'INTERNAL')
+  user('k', question)
+  reply('l', 'm4', answer)
+  expect(reader, { ...unavailable, prompts: ['/review-pr'] }, completed)
+})
+
+test('Claude falls back for ambiguous skill records on the active branch', () => {
+  for (const [text, extra] of [[skill, {}], [skill + '\n<command-args>INTERNAL', { origin: { kind: 'human' } }]] as const) {
+    const { reader, user, reply } = claude()
+    user('a', question)
+    reply('b', 'm1', answer)
+    user('c', text, extra)
+    reply('d', 'm2', 'INTERNAL')
+    assert.deepEqual(reader.snapshot(), { kind: 'unsupported' })
+    user('e', question, { parentUuid: 'b' })
+    expect(reader, completed, pending)
+  }
+})
+
 test('Claude rejects missing parents, cycles, missing compaction links and unlinked messages', () => {
   for (const data of [{ parentUuid: 'absent' }, { parentUuid: 'a' }, { subtype: 'compact_boundary' }, { parentUuid: undefined }]) {
     const { reader, user } = claude()

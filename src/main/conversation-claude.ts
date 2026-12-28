@@ -2,9 +2,13 @@ import { fields, finish, humanPrompt, identifier, parts, turn, type Conversation
 import { conversationView, MAX_TEXT, type ConversationTurn, type ConversationView } from './conversation-view.js'
 
 type Entry =
-  | { kind: 'skip' | 'boundary' | 'interrupt' | 'error' | 'tool' }
-  | { kind: 'user'; text: string; id: string }
+  | { kind: 'skip' | 'boundary' | 'interrupt' | 'error' | 'tool' | 'meta' | 'unsupported' }
+  | { kind: 'user' | 'skill'; text: string; id: string }
   | { kind: 'assistant'; text: string; id: string; end: boolean; tools: boolean }
+
+// A typed skill starts with command-message. Local commands such as /model
+// start with command-name and stay behind the shared control-message filter.
+const SKILL = /^<command-message>[^<]+<\/command-message>\s*<command-name>(\/[^\s<>]+)<\/command-name>(?:\s*<command-args>([\s\S]*)<\/command-args>)?$/
 
 function entry(event: RecordFields, uuid: string): Entry {
   const message = fields(event.message)
@@ -31,11 +35,18 @@ function entry(event: RecordFields, uuid: string): Entry {
   const origin = fields(queued ? attachment.origin : event.origin).kind
   if (queued && (attachment.commandMode !== 'prompt' || origin !== 'human')) return { kind: 'skip' }
   const source = event.promptSource
-  if (event.isMeta || (origin !== undefined && origin !== 'human') || !humanPrompt(text)
+  if ((origin !== undefined && origin !== 'human') || event.sourceToolUseID
     || (source !== undefined && (typeof source !== 'string' || !['typed', 'queued', 'user', 'prompt', 'human', 'cli'].includes(source)))) {
     return { kind: 'boundary' }
   }
-  return { kind: 'user', text, id: identifier(event.promptId ?? attachment.promptId ?? attachment.uuid) ?? uuid }
+  if (event.isMeta) return { kind: queued ? 'boundary' : 'meta' }
+  const id = identifier(event.promptId ?? attachment.promptId ?? attachment.uuid) ?? uuid
+  if (!queued && text.trimStart().startsWith('<command-message>')) {
+    const skill = SKILL.exec(text.trim())
+    if (origin !== 'human' || !skill?.[1]) return { kind: 'unsupported' }
+    return { kind: 'skill', id, text: skill[2] ? skill[1] + ' ' + skill[2] : skill[1] }
+  }
+  return humanPrompt(text) ? { kind: 'user', text, id } : { kind: 'boundary' }
 }
 
 /** Follow the leaf, not file order. A rewind appends a sibling, leaving the
@@ -93,9 +104,12 @@ export class ClaudeConversation implements ConversationProjection {
       if (current && response?.end && !response.tools) finish(current, response.texts.join('\n'))
       response = undefined
     }
-    for (const value of path.reverse()) {
-      if (value.kind === 'skip') continue
-      if (value.kind === 'user') {
+    for (const [index, value] of path.reverse().entries()) {
+      if (value.kind === 'unsupported') return { kind: 'unsupported' }
+      // Only the direct child on the active branch supplies the skill's
+      // instructions. Later unrelated metadata still ends the exchange.
+      if (value.kind === 'skip' || (value.kind === 'meta' && path[index - 1]?.kind === 'skill')) continue
+      if (value.kind === 'user' || value.kind === 'skill') {
         if (prompts.has(value.id)) continue
         prompts.add(value.id)
         complete()
@@ -113,7 +127,7 @@ export class ClaudeConversation implements ConversationProjection {
         } else if (value.kind === 'tool') {
           response = undefined
         } else {
-          if (value.kind === 'boundary') complete()
+          if (value.kind === 'boundary' || value.kind === 'meta') complete()
           if (current.state === 'pending') finish(current, null,
             value.kind === 'interrupt' ? 'interrupted' : value.kind === 'error' ? 'error' : 'unconfirmed')
           current = undefined
