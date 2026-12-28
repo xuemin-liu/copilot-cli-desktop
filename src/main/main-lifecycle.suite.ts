@@ -35,7 +35,7 @@ import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import { RecordingLog } from './browser-recording.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
 import { WslWorktreeStore } from './wsl-worktree-store.js'
-import type { GitNotesRequestOutcome } from './git-diff-notes.js'
+import type { GitLineAskOutcome, GitNotesRequestOutcome } from './git-diff-notes.js'
 import { bundledGuideHash, readWslSkillBundle } from './wsl-skills.js'
 import { repository } from './test/meeting-repository.js'
 import type { CompletedTurn } from './meeting-turns.js'
@@ -74,7 +74,8 @@ interface Harness {
   mockDocumentRepo(tabId: string): void
   /** The Git panel's repository is in `folder`. A WSL session also gets its notes bridge, as its launch opens it. */
   notesRepo(tabId: string, folder: string): void
-  stubNoteQuestion(): void
+  stubLineDiff(beforeRead?: () => Promise<void>): void
+  stubNoteQuestion(): { submitted: number; deleted: number }
   observeGitRefresh(): string[]
   hasLiveTab(id: string): boolean
   /** Make the next Settings page loads fail, or succeed again. */
@@ -182,7 +183,8 @@ interface Harness {
   startableWsl(connected?: boolean): void
   /** The app's own rules, without their timer. */
   reviewRules(): Promise<import('./workflow-automations.js').WorkflowAutomations>
-  /** Track a rule's delivery on a live session and return the signal for verified issue closure. */
+  reviewDelivery(tabId: string, head: string): Promise<void>
+  /** Track a live delivery and return the signal for closure of its issue and PR. */
   trackRuleDelivery(tabId: string): () => void
   advanceRuleClock(ms: number): void
   endInvestigation(id: string): void
@@ -227,6 +229,7 @@ interface Harness {
   workflowNotice(message: string): void
   failNextTaskSave(): void
   setTemporaryReviewer(tabId: string): void
+  invalidateWslWorktree(tabId: string): void
   canFollowUp(sessionId: string): boolean
   captureWorkflowNotifications():{title:string;body:string}[]
   flushWorkflowNotifications():void
@@ -891,13 +894,25 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             wsl.repoFolder = () => folder;
             wslToolsFor(desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId), tab.cli ?? 'copilot')(managedTabs.get(tabId).session);
           },
+          stubLineDiff(beforeRead) {
+            const { deps } = gitDiffNotes()
+            deps.readRepoStatus = async () => {
+              await beforeRead?.()
+              return { unstaged: [{ id: 'entry-1', path: 'src/a.ts', kind: 'changed', originalPath: null }] }
+            }
+            deps.readRepoDiff = async () => ({
+              kind: 'text', path: 'src/a.ts', text: '@@ -1 +1 @@\\n-before()\\n+after()', truncated: false,
+            })
+          },
           stubNoteQuestion() {
+            const changes = { submitted: 0, deleted: 0 }
             gitDiffNotes().createQuestionFromUi = async () => ({
               repoFolder: '/home/u/repo', repoName: 'repo', questionId: 'question-1', excerpt: 'line', sensitive: false,
               note: { side: 'right', startLine: 1, endLine: 1, title: 'Test', body: 'Check this', thread: [] },
             });
-            gitDiffNotes().markQuestionSubmitted = async () => {};
-            gitDiffNotes().deleteQuestionByFolder = async () => {};
+            gitDiffNotes().markQuestionSubmitted = async () => { changes.submitted++ };
+            gitDiffNotes().deleteQuestionByFolder = async () => { changes.deleted++ };
+            return changes
           },
           simulateDocumentGit() {
             const state = { writing: false, writeDuringFlush: false, flushes: [] }
@@ -1082,8 +1097,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           createMain: () => createSessionTab(),
           stubWsl(call, browse, connected = () => true, { existing = connected, opened = () => {} } = {}) {
             const rootOf = id => desktopConfig.profiles.find(profile => profile.id === id)?.wsl?.root;
-            wsl.forProfile = id => ({ open: async () => opened(), call: async request => call(id, request) });
-            wsl.forSession = (id, root) => ({ open: async () => opened(), call: async request => call(id, request, root == null || root === rootOf(id) ? undefined : root) });
+            wsl.forProfile = id => ({ open: async () => opened(), call: async (request, beforeSend) => { beforeSend?.(); return call(id, request); } });
+            wsl.forSession = (id, root) => ({ open: async () => opened(), call: async (request, beforeSend) => { beforeSend?.(); return call(id, request, root == null || root === rootOf(id) ? undefined : root); } });
             wsl.existingSession = (id, root) => {
               const target = desktopConfig.profiles.find(profile => profile.id === id)?.wsl;
               return existing() && target ? { ...wsl.forSession(id, root), started: true, target: { ...target, root: root ?? target.root } } : undefined;
@@ -1125,13 +1140,45 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             WorkflowAutomations.prototype.start = () => {};
             return openAutomations();
           },
+          async reviewDelivery(tabId, head) {
+            const tab = tabsState.tabs.find(t => t.id === tabId);
+            const profile = desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId);
+            const origin = 'https://github.com/owner/repo', url = origin + '/pull/42';
+            const checked = {
+              pin: { identity: 'a'.repeat(64), repository: origin, head, base: head },
+              snapshot: { open: true, merged: false, sameRepo: true, forge: 'github', actorId: 8, items: [], head, base: head,
+                pull: { number: 42, headRef: 'task', baseRef: 'main', headRepo: 'owner/repo', baseRepo: 'owner/repo' } },
+              inspection: { complete: true, modifiedAgentConfigs: [], presentAgentConfigs: [], presentAgentConfigObjects: {} },
+            };
+            // Exercise the shared production start path without launching any reviewer CLIs.
+            const create = tempReviewers.createGroup;
+            tempReviewers.createGroup = options => {
+              const created = create.call(tempReviewers, options);
+              tempReviewers.endGroup(created.group.id, 'stopped');
+              return created;
+            };
+            try {
+              const result = await startTempReviewersFlow({
+                profile, hostTabId: tabId, hostSessionId: tab.lastSessionId,
+                checkoutFolder: tab.wslWorktree?.path ?? tab.launchWorktreePath,
+                prInput: url, headInput: head, baseInput: head, includeHostKey: !!tab.cli || !!profile.wsl,
+                wsl: profile.wsl && { origin, pull: { url, head, base: head }, checked, current: () => true,
+                  client: async () => ({ call: async () => checked }), bind() {} },
+              });
+              if (!result.ok) throw new Error(result.message);
+            } finally { tempReviewers.createGroup = create; }
+          },
           reviewSlots: projectId => automaticSlots(projectId).size,
           trackRuleDelivery(tabId) {
             const tab = tabsState.tabs.find(t => t.id === tabId)
             const { session } = managedTabs.get(tabId)
             automationCloses.started(tabId, session, { id: 'rule', projectId: tab.workspaceProfileId }, { kind: 'delivery' })
+            automationCloses.bindDeliveryPull(session, {
+              hostTabId: tabId, profileId: tab.workspaceProfileId, hostSessionId: tab.lastSessionId, prNumber: 42,
+            }, 'owner/repo')
             return () => automationCloses.delivered({ tab, session }, {
-              closedAt: automationCloses.now(), sawOpen: true, verify: async () => true,
+              closedAt: automationCloses.now(), sawOpen: true,
+              verify: async (current, pull) => current() && pull.repository === 'owner/repo' && pull.number === 42,
             })
           },
           advanceRuleClock(ms) {
@@ -1473,7 +1520,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const session = new PtySession({ file: 'inert-pty', args: [], cwd: app.getPath('userData'), spawnPty: spawnNodePty,
               sessionId, screenCli: cli, monitorSessionPermissions: false, detectApprovals: true });
             tabsState = createTab(tabsState, { id, title: 'WSL ' + (cli === 'copilot' ? 'Copilot' : cli),
-              cli: cli === 'copilot' ? undefined : cli, wslDistro: 'Ubuntu', workspaceProfileId: profileId,
+              cli: cli === 'copilot' ? undefined : cli, wslDistro: desktopConfig.profiles.find(p => p.id === profileId)?.wsl?.name ?? 'Ubuntu', workspaceProfileId: profileId,
               remote: false, lastSessionId: sessionId, sessionPermissionPreset: 'default', sessionPermissionMode: null,
               permissionWarning: null, cliVersion: '1.0.104', canFork: false, launchWorktree: false, autoTitle: false,
               ...(browserProfileId ? { browserProfileId } : {}), ...(worktree ? { wslWorktree: worktree } : {}) }, desktopConfig.maxSessionTabs);
@@ -1557,6 +1604,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             store.submitted = function() { store.submitted = original; throw new Error('private-write-error') }
           },
           setTemporaryReviewer(tabId) { tabsState.tabs.find(t=>t.id===tabId).tempReviewer = {groupId:'test',seatId:'hidden'} },
+          invalidateWslWorktree(tabId) { tabsState.tabs.find(t => t.id === tabId).invalidWslWorktree = true },
           canFollowUp(sessionId) { return !!followupPermission(workflows().active(sessionId)) },
           captureWorkflowNotifications:()=>{Notification.enabled=true;desktopConfig.notifications=true;workflowNotifications.prime(attentionItems());workflowAttentionReady=true;return Notification.shown},
           flushWorkflowNotifications:()=>workflowNotifications.flush(),
@@ -10876,6 +10924,122 @@ test('file links reveal existing workspace files and report missing targets', as
   })
 })
 
+test('terminal PR discovery rejects unowned, inactive and stale sessions before any lookup', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  h.createTestWindow()
+  const initial = await h.createMain()
+  const tab = initial.tabs.find(t => t.id === initial.activeTabId)!
+  const list = (pid: number | null, page: unknown = null) => h.request('desktop:terminal-pr-list', tab.id, randomUUID(), page, pid)
+  const cancelled = { kind: 'cancelled', workspace: null }
+  await assert.rejects(async () => h.requestWithFrame('desktop:terminal-pr-list', 'https://example.org/'))
+  assert.deepEqual(await list(-1), cancelled)
+  assert.deepEqual(await list(tab.processId, { repository: 'other/repo' }), { kind: 'unavailable', workspace: null })
+  assert.deepEqual(await list(tab.processId), { kind: 'unknown', workspace: null })
+  const messages = h.answerMessageBoxes(0)
+  const url = 'https://github.com/example/repo/pull/806'
+  assert.deepEqual(await h.request('desktop:terminal-pr-preview', tab.id, randomUUID(), url, tab.processId), { kind: 'cancelled' })
+  assert.equal(messages.length, 1)
+  assert.match(messages[0]!.detail, /Unknown/)
+  await h.createMain()
+  assert.deepEqual(await list(tab.processId), cancelled)
+  await h.request('desktop:activate-tab', tab.id)
+  await h.request('desktop:pop-out-tab', tab.id)
+  assert.deepEqual(await list(tab.processId), cancelled)
+  assert.deepEqual(await h.requestIn(tab.id, 'desktop:terminal-pr-list', tab.id, randomUUID(), null, tab.processId),
+    { kind: 'unknown', workspace: null })
+}))
+
+for (const name of ['Ubuntu', 'Rocky10']) test(`terminal PR discovery in ${name} stays on the verified session worker and rechecks consent`, async () => fixture(async h => {
+  const profile = createWorkspaceProfile({ name, guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
+  const tree = name === 'Ubuntu' ? undefined : { path: '/home/u/repo.worktrees/topic', name: 'topic', branch: 'topic' }
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const id = await h.createWslCli(profile.id, 'codex', undefined, tree)
+  const pid = (await h.request<DesktopState>('desktop:get-state')).tabs.find(tab => tab.id === id)!.processId
+  const calls: string[] = []
+  const workspace = { repository: 'org/repo', branch: 'topic' }
+  const list = { kind: 'ready', workspace, next: null, pulls: [{ number: 12, title: 'Topic', base: 'main', matchesBranch: true }] }
+  const target = 'https://github.com/org/repo/pull/12'
+  let origin: string | null = workspace.repository
+  let allowWorktree = true
+  const read = () => h.request('desktop:terminal-pr-list', id, randomUUID(), null, pid)
+  const preview = () => h.request('desktop:terminal-pr-preview', id, randomUUID(), target, pid)
+  h.stubWsl((profileId, raw, root) => {
+    if (raw.op === 'worktrees') return allowWorktree ? [tree] : []
+    const request = raw as import('./wsl-protocol.js').WslRequest
+    assert.equal(profileId, profile.id)
+    assert.equal(root, tree?.path)
+    calls.push(request.op)
+    if (request.op === 'terminal-pr-list') return list
+    if (request.op === 'terminal-pr-origin') return origin
+    if (request.op === 'terminal-pr-detail') {
+      assert.equal(request.expectedOrigin, origin)
+      assert.equal(request.url, target)
+      return { kind: 'signed-out' }
+    }
+    throw new Error('Unexpected operation')
+  }, path => path)
+  const messages = h.answerMessageBoxes(1)
+  assert.deepEqual(await read(), list)
+  assert.deepEqual(calls, ['terminal-pr-list'])
+  assert.deepEqual(await preview(), { kind: 'signed-out' })
+  assert.equal(messages.length, 0)
+  origin = 'elsewhere/project'
+  assert.deepEqual(await preview(), { kind: 'signed-out' })
+  assert.match(messages[0]!.detail, new RegExp(name))
+  assert.deepEqual(calls.slice(-3), ['terminal-pr-origin', 'terminal-pr-origin', 'terminal-pr-detail'])
+  origin = null
+  h.answerMessageBoxes(1, () => { origin = 'changed/project' })
+  assert.deepEqual(await preview(), { kind: 'cancelled' })
+  assert.deepEqual(calls.slice(-2), ['terminal-pr-origin', 'terminal-pr-origin'])
+  if (tree) {
+    allowWorktree = false
+    const before = calls.length
+    assert.deepEqual(await read(), { kind: 'unavailable', workspace: null })
+    assert.equal(calls.length, before, 'no fallback to the project or Windows account')
+    h.invalidateWslWorktree(id)
+  } else {
+    assert.ok(profile.wsl)
+    const changed = { ...profile, wsl: { ...profile.wsl, name: 'Different distribution' } }
+    h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [changed], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  }
+  const before = calls.length
+  const prompts = h.answerMessageBoxes(1)
+  assert.deepEqual(await read(), { kind: 'unavailable', workspace: null })
+  assert.deepEqual(await preview(), { kind: 'unavailable' })
+  assert.equal(prompts.length, 0, 'an invalid Linux session cannot honor consent')
+  assert.equal(calls.length, before)
+}))
+
+test('terminal PR discovery aborts the Linux read on a workspace change and rejects the late result', async () => fixture(async (h, directory) => {
+  const profile = configureWsl(h)
+  const other = createWorkspaceProfile(directory, 'default')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile, other], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const tab = await h.createWslCli(profile.id, 'codex')
+  const pid = (await h.request<DesktopState>('desktop:get-state')).tabs.find(item => item.id === tab)!.processId
+  let key: string | undefined
+  let finish!: (value: unknown) => void
+  const cancellations: string[] = []
+  h.stubWsl((_id, raw) => {
+    const request = raw as import('./wsl-protocol.js').WslRequest
+    if (request.op === 'terminal-pr-list') {
+      key = request.key
+      return new Promise(resolve => { finish = resolve })
+    }
+    if (request.op === 'terminal-pr-cancel') { cancellations.push(request.key); return null }
+    throw new Error('Unexpected operation')
+  }, path => path)
+  const lookup = h.request('desktop:terminal-pr-list', tab, randomUUID(), null, pid)
+  await waitFor(async () => key, value => !!value, 'Linux picker lookup started')
+  await h.request('desktop:cancel-terminal-pr-preview', tab, randomUUID())
+  assert.deepEqual(cancellations, [])
+  await h.request('desktop:activate-profile', other.id)
+  finish({ kind: 'unknown', workspace: null })
+  assert.deepEqual(await lookup, { kind: 'cancelled', workspace: null })
+  assert.deepEqual(cancellations, [key])
+}))
+
 test('desktop:open-file opens a workspace file whose filename contains spaces', async () => {
   await fixture(async (harness, directory) => {
     const { profile } = configure(harness, directory)
@@ -11204,11 +11368,23 @@ test('Enter appends Git cursor context once to an ordinary prompt and holds subs
   assert.deepEqual(spawn.written.slice(approval), ['\r'], 'approval input never receives code context')
 }))
 
-for (const action of ['Resolve with Copilot', 'Git note question']) {
+for (const [action, scenario] of [
+  ['Resolve with Copilot', 'sent'],
+  ['Resolve with Copilot', 'busy'],
+  ['Git note question', 'sent'],
+  ['Git note question', 'busy'],
+  ['Git note question', 'aborted'],
+] as const) {
   const resolve = action === 'Resolve with Copilot'
   const message = resolve ? 'Resolve conflicts' : 'Why this line?'
-  for (const busy of [false, true]) test(
-    `${action} ${busy ? 'preserves automatic tab close when busy' : 'cancels automatic tab close when sent'}`, async () => fixture(async (h, directory) => {
+  const busy = scenario === 'busy'
+  const aborted = scenario === 'aborted'
+  const effect = {
+    busy: 'preserves automatic tab close when busy',
+    sent: 'cancels automatic tab close when sent',
+    aborted: 'cancels automatic tab close when Enter is aborted after paste',
+  }[scenario]
+  test(`${action} ${effect}`, async () => fixture(async (h, directory) => {
     const { profile } = configure(h, directory)
     profile.defaultResumeMode = 'new'
     h.createTestWindow()
@@ -11221,19 +11397,25 @@ for (const action of ['Resolve with Copilot', 'Git note question']) {
     spawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
     h.sessionActivity(id, busy ? 'working' : 'idle')
     const reportClosed = h.trackRuleDelivery(id)
-    h.deferTaskEnter()
-    const outcome = resolve
-      ? await h.request<{ result: string }>('desktop:git-resolve', profile.id, 'repo-1', id, message)
-      : await h.request<{ result: string }>('desktop:git-notes-ask', profile.id, 'repo-1', 'src/a.ts', false, false, 'note-1', id, message)
-    h.flushTaskEnter()
+    if (!busy) h.deferTaskEnter()
+    const pending = resolve
+      ? h.request<{ result: string }>('desktop:git-resolve', profile.id, 'repo-1', id, message)
+      : h.request<{ result: string }>('desktop:git-notes-ask', profile.id, 'repo-1', 'src/a.ts', false, false, 'note-1', id, message)
+    if (!busy) {
+      await waitFor(() => spawn.written.length, count => count > 0, 'the Git panel prompt is pasted')
+      // Switching tabs prevents Enter without changing the original session or typing into it.
+      if (aborted) await h.request('desktop:create-tab', 'new', profile.id)
+      h.flushTaskEnter()
+    }
+    const outcome = await pending
     if (busy) {
       assert.equal(outcome.result, resolve ? 'busy' : 'paste')
       assert.deepEqual(spawn.written, [])
     } else {
-      assert.equal(outcome.result, 'sent')
+      assert.equal(outcome.result, aborted ? 'refused' : 'sent')
       assert.ok(spawn.written[0]?.includes(message))
-      assert.equal(spawn.written.at(-1), '\r')
-      await pause(2100) // Let the submitted draft settle independently of the rule clock.
+      assert.equal(spawn.written.at(-1), aborted ? '\x03' : '\r')
+      await pause(2100) // Let the draft settle independently of the rule clock.
     }
 
     // Closure between turns requires another working turn to finish before the tab can close.
@@ -11275,10 +11457,72 @@ for (const where of ['host', 'wsl'] as const) {
     return {
       id, spawn, report,
       ask: (asked: unknown = report) => h.request<GitNotesRequestOutcome>('desktop:git-notes-request', asked, id),
+      line: () => h.request<GitLineAskOutcome>('desktop:git-line-ask', report, id,
+        { side: 'new', line: 1, order: 2, quote: '+after()' }, 'Why change this?'),
       typed: () => waitFor(() => spawn.written.length, count => count > 0, 'the request is typed'),
       /** The end of the paste, as a box shorter than it shows it. */
       echo: () => draw(/\x1b\[200~([\s\S]*)\x1b\[201~/.exec(spawn.written.join(''))![1]!.replace(/\s+/g, ' ').match(/.{1,70}/g)!.slice(-6), '@ files/sessions'),
     }
+  }
+
+  test(`Git line question sends once after the prompt confirms its paste (${where})`, async () => fixture(async (h, directory) => {
+    const { id, spawn, report, line, typed, echo } = await notesPanel(h, directory)
+    h.stubLineDiff()
+    const pending = line()
+    await typed()
+    assert.equal(spawn.written.length, 1)
+    assert.match(spawn.written[0]!, /^\x1b\[200~Answer[\s\S]*new line 1[\s\S]*src\/a\.ts[\s\S]*new:1 \+after\(\)[\s\S]*Why change this\?[\s\S]*\x1b\[201~$/)
+    assert.equal((await line()).result, 'refused')
+    // Once pasted, this self-contained question no longer needs the panel to stay on the same file.
+    await h.request('desktop:git-diff-context', { ...report, path: 'src/b.ts' })
+    await h.request('desktop:write-tab', id, 'later')
+    assert.equal(spawn.written.length, 1)
+    echo()
+    assert.deepEqual(await pending, { result: 'sent' })
+    assert.deepEqual(spawn.written.slice(1), ['\r', 'later'])
+  }))
+
+  test(`Git line question never pastes over a draft or into a switched conversation (${where})`, async () => fixture(async (h, directory) => {
+    const { id, spawn, line, ask } = await notesPanel(h, directory)
+    let release!: () => void
+    const reading = new Promise<void>(resolve => {
+      h.stubLineDiff(() => new Promise<void>(done => { release = done; resolve() }))
+    })
+    const pending = line()
+    await reading
+    assert.equal((await line()).result, 'refused')
+    assert.equal((await ask()).result, 'refused', 'the same tab cannot concurrently send Add notes')
+    h.updateSessionId(id, SOURCE)
+    release()
+    assert.equal((await pending).result, 'refused')
+    assert.deepEqual(spawn.written, [])
+    h.stubLineDiff()
+    await h.request('desktop:write-tab', id, 'existing draft')
+    const blocked = await line()
+    assert.ok(blocked.result === 'refused')
+    assert.match(blocked.message, /already contains text/)
+    assert.deepEqual(spawn.written, ['existing draft'])
+  }))
+
+  if (where === 'host') for (const abort of [false, true]) {
+    test(`Host note question waits for delayed Enter (abort = ${abort})`, async () => fixture(async (h, directory) => {
+      const { id, spawn, report, typed } = await notesPanel(h, directory)
+      const changes = h.stubNoteQuestion()
+      spawn.emitData('\r\n← open sidebar · / commands')
+      h.deferTaskEnter()
+      let finished = false
+      const pending = h.request<{ result: string }>('desktop:git-notes-ask', report.profileId, report.repoId, report.path,
+        false, false, 'note-1', id, 'Why this change?').then(result => { finished = true; return result })
+      await typed()
+      await pause(25)
+      assert.equal(finished, false)
+      assert.equal(spawn.written.length, 1)
+      if (abort) h.updateSessionId(id, SOURCE)
+      h.flushTaskEnter()
+      assert.equal((await pending).result, abort ? 'refused' : 'sent')
+      assert.deepEqual(changes, abort ? { submitted: 0, deleted: 1 } : { submitted: 1, deleted: 0 })
+      assert.deepEqual(spawn.written.slice(1), abort ? [] : ['\r'])
+    }))
   }
 
   test(`Add notes types and submits the request itself (${where})`, async () => fixture(async (h, directory) => {
@@ -11300,8 +11544,8 @@ for (const where of ['host', 'wsl'] as const) {
   }))
 
   if (where === 'wsl') test('WSL desktop sends stop Keep going for a Git note question', async () => fixture(async (h, directory) => {
-    const { id, report, typed, echo } = await notesPanel(h, directory)
-    h.stubNoteQuestion()
+    const { id, spawn, report, typed, echo } = await notesPanel(h, directory)
+    const changes = h.stubNoteQuestion()
     const control = h.simulateLinuxPrompt(id, async () => ({
       identity: '1'.repeat(64), offset: 12, userMessages: 1, version: null, mode: null,
       idle: true, end: null, tool: false, done: false, takeover: false, recorded: false,
@@ -11312,8 +11556,11 @@ for (const where of ['host', 'wsl'] as const) {
     const outcome = h.request<{ result: string }>('desktop:git-notes-ask', report.profileId, report.repoId, report.path,
       false, false, 'note-1', id, 'What does this do?')
     await typed()
+    assert.equal(spawn.written.length, 1)
     echo()
     assert.equal((await outcome).result, 'sent')
+    assert.deepEqual(spawn.written.slice(1), ['\r'])
+    assert.deepEqual(changes, { submitted: 1, deleted: 0 })
     assert.equal((await h.request('desktop:get-state')).keepGoing![0]?.stopReason, 'person-typed')
   }))
 
@@ -15975,12 +16222,21 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
   let agy: ReturnType<Harness['mockOtherCliSideChat']>['agy'] | undefined
   h.stubDeliveryHelpers()
   let assigned = false, closed = false, head: string
+  let pullClosed = false, pullReads = 0
   const closedAt = new Date().toISOString()
   const api = async (path: string) => {
     if (path === 'user') return { id: 8, login: 'viewer' }
     if (path === 'users/assigner') return { id: 7, login: 'assigner' }
     if (path === 'repos/owner/repo') return { default_branch: 'main' }
     if (path.endsWith('/commits/main')) return { sha: head }
+    if (path === 'repos/owner/repo/pulls/42') {
+      pullReads++
+      const repo = { full_name:'owner/repo' }
+      return { number:42, url:'https://api.github.com/repos/owner/repo/pulls/42', user:{id:8},
+        head:{sha:head,ref:'task',repo}, base:{sha:head,ref:'main',repo},
+        state:pullClosed ? 'closed' : 'open', closed_at:pullClosed ? closedAt : null,
+        merged:pullClosed && linux, merged_at:pullClosed && linux ? closedAt : null }
+    }
     const issue = (number: number) => ({
       number, repository_url: 'https://api.github.com/repos/owner/repo', title: 'Bug', assignees: [{id:8}],
       updated_at: new Date().toISOString(), state: 'open',
@@ -15989,7 +16245,8 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
     if (path.includes('issues?')) return [assigned ? Array.from({length:slots+1},(_,i)=>issue(i+1)).filter(i=>i.state==='open') : []]
     const number = Number(path.match(/\/issues\/(\d+)/)?.[1])
     if (path.includes('/events?')) return [[{ id:number, event:'assigned', actor:{id:7}, assignee:{id:8}, created_at:new Date(Date.now()+5000).toISOString() }]]
-    return issue(number)
+    if (path === 'repos/owner/repo/issues/' + number) return issue(number)
+    throw new Error('Unexpected delivery read: ' + path)
   }
   let project: WorkspaceProfile, rules: import('./workflow-automations.js').WorkflowAutomations
   if (linux) {
@@ -16011,6 +16268,7 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
     const {repo,plain} = await worktreeRepository(directory,git.path)
     plain(repo,'remote','add','origin','https://github.com/owner/repo.git')
     head = plain(repo,'rev-parse','HEAD').trim()
+    plain(repo,'update-ref','refs/remotes/origin/main',head)
     const {capabilities} = configure(h,directory)
     project = createWorkspaceProfile(repo,'default')
     h.configure({...DEFAULT_DESKTOP_CONFIG,worktreeCleanup:cli === 'codex' ? 'ask' : 'safe',profiles:[project],activeProfileId:project.id},capabilities)
@@ -16042,6 +16300,22 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
   if (!tab.lastSessionId) h.updateSessionId(tab.id, SOURCE)
   const activity = linux || cli !== 'copilot' ? h.sessionScreen : h.sessionActivity
   for (const worker of tabs) activity(worker.id,'working')
+  const lateReview = kind === 'codex' || limited
+  if (!lateReview) await h.reviewDelivery(tab.id, head)
+  const checkOpenPull = async () => {
+    if (lateReview) {
+      await rules.tick()
+      assert.equal(h.spawns[0]!.stopped,false,'no review yet')
+      assert.equal(pullReads,0)
+      await h.reviewDelivery(tab.id,head)
+    }
+    const before = pullReads
+    await rules.tick()
+    assert.equal(pullReads,before+1,'checked the delivery PR after issue completion')
+    assert.equal(h.spawns[0]!.stopped,false,'the delivery PR is still open')
+    pullClosed = true
+    h.advanceRuleClock(121000)
+  }
   if (linux) {
     closed = true
     await rules.tick()
@@ -16062,6 +16336,7 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
     assert.equal(rules.rules()[0]?.dayLaunches,1)
     assert.equal(h.spawns.length,1)
     h.advanceRuleClock(11000)
+    await checkOpenPull()
     await rules.tick()
     assert.equal(h.spawns[0]?.stopped, true)
     assert.ok(!(await h.request('desktop:get-state')).tabs.some(t => t.id === tab.id))
@@ -16078,6 +16353,7 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
   assert.deepEqual(live.wslWorktree ?? live.launchWorktreePath,tab.wslWorktree ?? tab.launchWorktreePath)
   h.advanceRuleClock(11000)
   if (kind === 'antigravity fork') {
+    pullClosed = true
     assert.ok(agy)
     h.setCloseSummaryOwnershipHook(id => id === live.lastSessionId)
     agy.stored.add(FORK)
@@ -16095,6 +16371,7 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
     assert.ok(h.spawns.every(spawn => !spawn.stopped))
     return
   }
+  await checkOpenPull()
   await rules.tick()
   assert.equal(h.spawns[0]!.stopped, true)
   assert.ok(h.spawns.slice(1).every(spawn => !spawn.stopped))

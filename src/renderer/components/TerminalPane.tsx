@@ -25,7 +25,8 @@ import {
   type TerminalLinkTarget,
 } from '../terminal-links.js'
 import { installTerminalPullLinks } from '../terminal-pr-links.js'
-import { TerminalPullPreview, type PullPreviewView } from './TerminalPullPreview.js'
+import { TerminalPullPreview, updatePullList, type PullPreviewView } from './TerminalPullPreview.js'
+import type { TerminalPullPage } from '../../main/terminal-pr-preview-types.js'
 import { TERMINAL_PULL_PREVIEW_MODAL, terminalPullActionSlot } from '../terminal-pr-preview-events.js'
 import { LinkClickGate } from '../terminal-link-click.js'
 import { ClipboardWriteGate, decodeOsc52ClipboardWrite, stripOsc52Commands } from '../osc52-clipboard.js'
@@ -46,6 +47,7 @@ export interface TerminalPaneProps {
   retryCodexVoice?: boolean
   sessionProcessId: number | null
   workspaceId?: string
+  wslDistro?: string | undefined
   /** The session has no process (not running, crashed or ended): its notice owns the focus, not the terminal. */
   stopped?: boolean
   /** Told whether the terminal holds any text, so a stopped session's notice can leave old output in view. */
@@ -67,7 +69,7 @@ function terminalHasText(terminal: Terminal): boolean {
   return false
 }
 
-export function TerminalPane({ tabId, active, focused = active, sessionProcessId, workspaceId, stopped = false, retryCodexVoice = false, onHasTextChange }: TerminalPaneProps): JSX.Element {
+export function TerminalPane({ tabId, active, focused = active, sessionProcessId, workspaceId, wslDistro, stopped = false, retryCodexVoice = false, onHasTextChange }: TerminalPaneProps): JSX.Element {
   const onHasTextChangeRef = useRef(onHasTextChange)
   onHasTextChangeRef.current = onHasTextChange
   // A stopped session cannot redraw its screen, and xterm drops the rows that no longer fit when it shrinks. So while
@@ -89,7 +91,8 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
   const linkRequestRef = useRef(0)
   const linkClickRef = useRef<LinkClickGate | null>(null)
   const pullLinks = useRef<(() => string[]) | null>(null)
-  const [pullAvailable, setPullAvailable] = useState(false)
+  const [actionSlot, setActionSlot] = useState<HTMLElement | null>(null)
+  const pullOpener = useRef<HTMLElement | null>(null)
   const [pullView, setPullView] = useState<PullPreviewView | null>(null)
   const pullOpen = useRef(false)
   const pullRequest = useRef<string | null>(null)
@@ -104,38 +107,66 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     pullOpen.current = open
     window.dispatchEvent(new CustomEvent(TERMINAL_PULL_PREVIEW_MODAL, { detail: { tabId, open } }))
   }
-  const closePull = (restoreFocus = false): void => {
+  const cancelPullRequest = (): void => {
     const id = pullRequest.current
     pullRequest.current = null
     if (id) void window.copilotDesktop.cancelTerminalPullPreview(tabId, id).catch(() => undefined)
+  }
+  const closePull = (restoreFocus = false): void => {
+    cancelPullRequest()
     if (pullOpen.current) setPullOpen(false)
     setPullView(null)
-    if (restoreFocus && session.current.active && session.current.focused && !session.current.stopped) {
+    const opener = pullOpener.current
+    pullOpener.current = null
+    if (restoreFocus && session.current.active && session.current.focused) {
       requestAnimationFrame(() => {
-        if (!pullOpen.current && session.current.active && session.current.focused && !session.current.stopped) changePreviewFocus(() => terminalRef.current?.focus())
+        if (pullOpen.current || !session.current.active || !session.current.focused) return
+        changePreviewFocus(() => {
+          if (!session.current.stopped) terminalRef.current?.focus()
+          else if (opener?.isConnected) opener.focus()
+        })
       })
     }
   }
-  const openPullPicker = (): void => {
-    if (!session.current.active || !session.current.focused || pullOpen.current || !pullLinks.current) return
-    voiceRetry.current?.cancel()
-    setPullOpen(true)
-    setPullView({ links: pullLinks.current() })
-  }
-  const selectPull = (url: string): void => {
-    if (!pullOpen.current || !session.current.active || !session.current.focused || pullRequest.current) return
+  // One in-flight request per picker. A direct URL or visible link can preempt a slow list read.
+  const requestPull = <T,>(send: (id: string, processId: number | null) => Promise<T>, fallback: T,
+    apply: (view: PullPreviewView, result: T) => PullPreviewView): void => {
+    if (!pullOpen.current || !session.current.active || !session.current.focused) return
+    cancelPullRequest()
     const id = crypto.randomUUID()
     pullRequest.current = id
     const processId = session.current.sessionProcessId
     const workspace = session.current.workspaceId
-    const current = () => pullRequest.current === id && session.current.active && session.current.focused
-      && session.current.sessionProcessId === processId && session.current.workspaceId === workspace
-    setPullView({ url, result: null })
-    void window.copilotDesktop.previewTerminalPull(tabId, id, url, processId).then(result => {
-      if (current()) setPullView({ url, result })
-    }, () => {
-      if (current()) setPullView({ url, result: { kind: 'unavailable' } })
+    void send(id, processId).catch(() => fallback).then(result => {
+      if (pullRequest.current !== id) return
+      pullRequest.current = null
+      if (session.current.active && session.current.focused && session.current.sessionProcessId === processId
+        && session.current.workspaceId === workspace) setPullView(view => view && apply(view, result))
     })
+  }
+  const loadPulls = (page: TerminalPullPage | null): void => {
+    if (page) setPullView(view => view && { ...view, paging: true, pageError: null })
+    requestPull((id, pid) => window.copilotDesktop.listTerminalPulls(tabId, id, page, pid),
+      { kind: 'unavailable', workspace: null }, updatePullList)
+  }
+  const openPullPicker = (): void => {
+    if (!session.current.active || !session.current.focused || pullOpen.current) return
+    voiceRetry.current?.cancel()
+    pullOpener.current = document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+      ? document.activeElement : document.getElementById(terminalPullActionSlot(tabId))?.querySelector('button') ?? null
+    setPullOpen(true)
+    setPullView({ links: pullLinks.current?.() ?? [], discovery: null, paging: false, pageError: null, detail: null })
+    loadPulls(null)
+  }
+  const selectPull = (url: string): void => {
+    setPullView(view => view && { ...view, paging: false, detail: { url, result: null } })
+    requestPull((id, pid) => window.copilotDesktop.previewTerminalPull(tabId, id, url, pid),
+      { kind: 'unavailable' }, (view, result) => ({ ...view, detail: { url, result } }))
+  }
+  const backToPulls = (): void => {
+    cancelPullRequest()
+    setPullView(view => view && { ...view, detail: null })
+    if (!pullView?.discovery) loadPulls(null)
   }
 
   useEffect(() => {
@@ -314,7 +345,8 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     const pullLinkAdapter = installTerminalPullLinks(terminal)
     pullLinks.current = pullLinkAdapter?.visible ?? null
     const preserveRejected = Boolean(pullLinks.current)
-    setPullAvailable(preserveRejected)
+    // The toolbar slot is committed alongside the terminal. Link scanning is optional.
+    setActionSlot(document.getElementById(terminalPullActionSlot(tabId)))
     const osc8Filter = new Osc8LinkFilter(preserveRejected)
     // Reject unsupported OSC 8 destinations before xterm claims their cell range, so visible paths still fall back to scanLineForLinks.
     const osc8Disposable = terminal.parser.registerOscHandler(8, (data) => !isSupportedOsc8Payload(data)
@@ -415,8 +447,18 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     // Unmodified mouse gestures belong to Copilot's native TUI. A user can
     // still hold Shift to make an xterm selection; copy that fallback through
     // Electron, while Ctrl+C without an xterm selection reaches Copilot.
+    const pullShortcut = (event: KeyboardEvent) => (isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
+      && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'p'
+    const pane = container.closest<HTMLElement>('.session-pane, .session-window') ?? container.closest<HTMLElement>('.session-terminal')
+    const paneShortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.repeat || !pullShortcut(event) || container.contains(event.target as Node)
+        || !session.current.active || !session.current.focused || document.querySelector('dialog[open], [aria-modal="true"]')) return
+      event.preventDefault()
+      openPullPicker()
+    }
+    pane?.addEventListener('keydown', paneShortcut)
     terminal.attachCustomKeyEventHandler((event) => {
-      if ((isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'p' && pullLinks.current) {
+      if (pullShortcut(event)) {
         event.preventDefault()
         if (event.type === 'keydown' && !event.repeat) openPullPicker()
         return false
@@ -566,6 +608,7 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
       window.removeEventListener('blur', forgetLinkPress)
       linkClickRef.current = null
       closePull()
+      pane?.removeEventListener('keydown', paneShortcut)
       pullLinks.current = null
       container.removeEventListener('mousedown', handleMouseDown, true)
       container.removeEventListener('mousemove', handleMouseMove, true)
@@ -599,7 +642,7 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     clipboardRedrawRef.current?.rearm()
   }, [sessionProcessId])
 
-  useEffect(() => { closePull() }, [active, focused, sessionProcessId, tabId, workspaceId])
+  useEffect(() => { closePull() }, [active, focused, sessionProcessId, tabId, workspaceId, wslDistro, stopped])
 
   useEffect(() => {
     // Invalidate pending clicks as well as the visible notice when switching
@@ -643,7 +686,6 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     return () => cancelAnimationFrame(frame)
   }, [stopped, active])
 
-  const actionSlot = document.getElementById(terminalPullActionSlot(tabId))
   return <div className={`terminal-pane${active ? ' terminal-pane-active' : ''}`}>
     {active && voiceRetryNumber !== null && <div className="terminal-link-preview" role="status">
       Retrying Codex voice ({voiceRetryNumber}/{VOICE_RETRY_DELAYS.length}). Press Esc to cancel.
@@ -651,9 +693,10 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     {active && linkNotice && <OperationError message={linkNotice.message} tone={linkNotice.tone} className="terminal-link-error"
       onDismiss={() => { linkRequestRef.current++; setLinkNotice(null) }} />}
     {active && voiceRetryNumber === null && linkPreview && <div className="terminal-link-preview" role="status">{linkPreview}</div>}
-    {active && focused && pullAvailable && actionSlot && createPortal(<button type="button" className="icon-button terminal-pull-action" onMouseDown={event => event.preventDefault()} onClick={openPullPicker}
+    {active && focused && actionSlot && createPortal(<button type="button" className="icon-button terminal-pull-action" onMouseDown={event => event.preventDefault()} onClick={openPullPicker}
       aria-label="Preview GitHub PR" title={`Preview GitHub PR (${isMac ? 'Cmd' : 'Ctrl'}+Shift+P)`}><GitPullRequest size={16} aria-hidden="true" /></button>, actionSlot)}
-    {active && focused && pullView && <TerminalPullPreview view={pullView} onSelect={selectPull} onClose={() => closePull(true)} changeFocus={changePreviewFocus} />}
+    {active && focused && pullView && <TerminalPullPreview view={pullView} wslDistro={wslDistro} onSelect={selectPull}
+      onMore={loadPulls} onBack={backToPulls} onClose={() => closePull(true)} changeFocus={changePreviewFocus} />}
     <div ref={containerRef} className={`terminal-viewport${stopped ? ' terminal-viewport-stopped' : ''}`} />
   </div>
 }

@@ -301,10 +301,17 @@ user-confirmed AI Note follow-up questions are sent directly when the docked WSL
 - **Add to prompt** puts the selected diff in the prompt box of the active session. Nothing is sent: review it and press
   Enter. The text is kept under 11,000 characters and says how many lines were left out. With **Whole file** on, it still
   adds the changes with their usual context, not the whole file.
-- **Ask about one line.** Select **+** beside the line, type your question and choose **Add to prompt** in the editor.
-  This saves the comment and puts the question, file, line number and nearby code in the CLI prompt. Review it and
-  press Enter to send. **Add comments to prompt** includes this comment again along with the others saved for the file.
-- **Comments on diff lines.** Choose **Save** or press Ctrl+Enter to collect comments for later. Esc cancels the edit.
+- **Ask about one line.** Select **+** beside the line, type a question and press Enter. Desktop sends the question,
+  file, line number and nearby code to an idle, docked Host or WSL Copilot session with an empty prompt. Read the
+  answer in the CLI. Sending leaves your saved comments unchanged. Shift+Enter or Alt+Enter starts a new line.
+  Esc cancels the edit. If Desktop cannot submit the question, the panel keeps the text and explains what happened.
+  Check the terminal before retrying if the question may already be in the prompt. If the diff changes, copy the
+  draft before starting another edit.
+- **Add to prompt** in the line editor saves the comment and puts it with the code context in the CLI prompt.
+  Review it there and press Enter to send. **Add comments to prompt** includes this comment again along with the
+  others saved for the file.
+- **Comments on diff lines.** Choose **Save** or press Ctrl+Enter (Cmd+Enter on Mac) to collect comments for later.
+  To delete a saved comment, choose **Remove**. Saving a blank edit is disabled.
   An existing comment shows **✎** and can be edited or removed. Comments collect under
   the diff with a count, **Add comments to prompt** and **Clear**. **Add comments to prompt** puts a numbered list in the
   prompt box, each item naming its line ("Line 45" in the new file, "Old line 12" for a deleted line) and quoting the diff
@@ -346,11 +353,12 @@ your repository under Desktop's app data.
   and a message says why: the session is busy, the box already has text, the prompt could not be recognized, or the Git tab is
   in its own window. Press Enter to send it. If you switch file or session meanwhile, nothing is submitted.
   Keys you type during this moment are passed on after the request, or shown above the terminal to copy if it could not be confirmed.
-- **Ask follow-up questions inline.** Click **Ask** on any AI Note card, type your question, and click **Confirm & Send**.
-  For an idle, empty docked Host or WSL Copilot session, Desktop submits the question directly (falling back to pasting
-  when busy, non-empty, or unrecognized); for other CLIs and detached Host Git windows, Desktop pastes the prompt for
-  you to press Enter. The CLI posts its answer via `reply`, and the reply appears live inside that note's thread in the
-  diff panel.
+- **Ask follow-up questions inline.** Click **Ask** on an AI Note card, type your question and press Enter or choose
+  **Confirm & Send**. Ctrl+Enter (Cmd+Enter on Mac) also confirms. Shift+Enter or Alt+Enter starts a new line.
+  Esc cancels the question. Desktop submits directly to an idle, docked Host or WSL Copilot session with an empty
+  prompt. When Desktop can only paste, the note shows **Pasted**. Check the terminal and press Enter there to submit.
+  This can happen with a busy or nonempty prompt, another CLI or a detached Host Git window. The CLI posts its
+  answer via `reply`, and the reply appears in that note's thread in the diff panel.
 - **Host and WSL workspaces.** Supported for eligible Host CLI sessions (Copilot, Claude Code, Codex, Antigravity) and
   native WSL Copilot sessions (via the WSL session tools socket relay). Detached Git windows stay disabled for WSL
   sessions.

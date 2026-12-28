@@ -1,8 +1,9 @@
-import type { CompletedDelivery, LiveDelivery } from './issue-delivery-workers.js'
+import type { CompletedDelivery, DeliveryPull, LiveDelivery } from './issue-delivery-workers.js'
+import type { TempReviewerGroup } from './pr-temp-reviewers.js'
 import type { AutomationRule } from './workflow-automations.js'
 
 type Process = LiveDelivery['session']
-type Verify = CompletedDelivery['verify']
+type Verify = (current: () => boolean) => Promise<boolean>
 type Action =
   | { kind: 'delivery'; taskId?: string }
   | { kind: 'review'; verify: Verify }
@@ -24,6 +25,7 @@ interface Run extends RuleSession {
   revision: number
   expires?: number
   waitingForWork?: boolean
+  pull?: DeliveryPull
   verify?: Verify
   attempts: number
   next: number
@@ -99,6 +101,23 @@ export class AutomationSessionCloses {
     }
   }
 
+  /** Keep the reviewed PR on its original run, even after the reviewers have finished. */
+  bindDeliveryPull(session: Process, group: Pick<TempReviewerGroup, 'hostTabId' | 'profileId' | 'hostSessionId' | 'prNumber'>,
+    repository: string | null): void {
+    const { hostTabId, profileId, hostSessionId, prNumber } = group
+    const run = hostTabId && this.runs.get(hostTabId)
+    if (!run || run.action.kind !== 'delivery') return
+    // A second, different PR makes ownership ambiguous for the rest of this run.
+    if (run.session !== session || run.projectId !== profileId || !hostSessionId
+      || run.conversation !== hostSessionId || session.lastSessionId !== hostSessionId
+      || !repository || !prNumber || !Number.isSafeInteger(prNumber) || prNumber < 1
+      || run.pull && (run.pull.repository !== repository || run.pull.number !== prNumber)) {
+      return this.forget(run.id)
+    }
+    run.revision++
+    run.pull = { repository, number: prNumber }
+  }
+
   delivered({ tab, session }: LiveDelivery, evidence: CompletedDelivery): void {
     const run = this.runs.get(tab.id)
     if (!run || run.action.kind !== 'delivery' || run.session !== session || !run.conversation
@@ -107,7 +126,8 @@ export class AutomationSessionCloses {
     // Allow for GitHub's second precision and clock skew. In doubt wait for another turn.
     run.waitingForWork = evidence.sawOpen || run.idleAt === undefined || run.idleAt <= evidence.closedAt + 2_000
     run.expires = this.now() + LIFETIME
-    run.verify = evidence.verify
+    // The issue may have closed before this session started its PR review.
+    run.verify = async current => !!run.pull && evidence.verify(current, run.pull)
   }
 
   completed(taskId: string): void {
@@ -123,6 +143,7 @@ export class AutomationSessionCloses {
     const now = this.now()
     for (const run of this.runs.values()) {
       if (run.expires && run.expires <= now) { this.runs.delete(run.id); continue }
+      if (run.action.kind === 'delivery' && !run.pull) continue
       // Another project's pause can invalidate just this tick. interrupt() cancels the affected runs.
       if (!run.expires || !allowed(run.projectId) || run.waitingForWork || run.idleAt === undefined || now < run.idleAt + SETTLE
         || now < run.next || !run.conversation || !idle(run.session)) continue

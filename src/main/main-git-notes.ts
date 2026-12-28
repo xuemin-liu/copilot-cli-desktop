@@ -284,11 +284,12 @@ export async function sendWslGitNoteQuestion(
   })
 }
 
-/** Type the request into the session and press Enter once its prompt box is seen holding it, on this computer or in WSL. */
+/** Add notes needs a live bridge and the CLI's current diff. Line questions carry the code in the prompt itself. */
 export async function submitGitNotesRequest(
-  tabId: string, session: PtySession, prompt: string, isActiveOwner: () => boolean, diff: () => 'same' | 'missing' | 'different',
+  tabId: string, session: PtySession, prompt: string, isActiveOwner: () => boolean,
+  diff: (() => 'same' | 'missing' | 'different') | 'embedded',
+  recipientId = tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId ?? null,
 ): Promise<Awaited<ReturnType<typeof runNotesRequestSubmit>>> {
-  const recipientId = tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId ?? null
   // The other CLIs' prompt boxes and trust screens are followed apart from Copilot's.
   const input = () => {
     const other = otherCliInput.get(tabId)
@@ -319,7 +320,7 @@ export async function submitGitNotesRequest(
       inputTransitionPending: inputTransitionPending(tabId),
       heldInput: heldInput.has(tabId),
       reservedTurn: hasActiveReservedTurn(tabId),
-      bridgeReady: projectTools().hasGitNotesBridge(tabId),
+      bridgeReady: diff === 'embedded' || projectTools().hasGitNotesBridge(tabId),
     }
   }
   const type = (data: string): void => {
@@ -333,7 +334,7 @@ export async function submitGitNotesRequest(
   let turn: object | undefined
   const outcome = await runNotesRequestSubmit(prompt, {
     read,
-    diff,
+    diff: diff === 'embedded' ? () => 'same' : diff,
     beginHold: () => { heldInput.set(tabId, held) },
     holding,
     schedule: (action, delayMs) => scheduleHeldInput(held, action, delayMs),

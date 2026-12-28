@@ -1,11 +1,26 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { PROMPT_BUDGET, composeCommitMessagePrompt, composeDiffPrompt, composeGitCursorContext, composeResolvePullPrompt, composeReviewCommentsPrompt, fitLines, listNames, looksSensitivePath, maskSecrets, privateKeyLineRanges } from './git-prompt.js'
+import { PROMPT_BUDGET, composeCommitMessagePrompt, composeDiffPrompt, composeGitCursorContext, composeLineQuestionPrompt, composeResolvePullPrompt, composeReviewCommentsPrompt, fitLines, listNames, looksSensitivePath, maskSecrets, privateKeyLineRanges } from './git-prompt.js'
 import type { DiffComment } from './git-prompt.js'
 import type { GitDiffView } from './git-types.js'
 
 const textDiff = (text: string, extra: Partial<GitDiffView> = {}): GitDiffView => ({ entryId: 'e1-0', path: 'a.ts', kind: 'text', text, truncated: false, added: 1, deleted: 0, ...extra })
 const manyLines = (count: number): string => Array.from({ length: count }, (_item, index) => `+line ${index} ${'x'.repeat(40)}`).join('\n')
+
+test('a line question starts as a normal prompt, keeps its fences and stays within the paste budget', () => {
+  const input = { folder: '/work/project', path: 'src/a.ts', staged: true, side: 'old' as const, line: 2, excerpt: 'old:2 -```' }
+  for (const prefix of ['/', '!', '@']) {
+    const prompt = composeLineQuestionPrompt({ ...input, question: prefix + 'why?\n```\npassword: hunter2\x1b' })
+    assert.match(prompt, /^Answer .*old line 2.*src\/a\.ts.*staged.*\/work\/project/)
+    assert.ok(prompt.includes('````text\n' + prefix + 'why?\n```'))
+    assert.doesNotMatch(prompt, /hunter2|\x1b/)
+    assert.ok(prompt.split('\n').at(-1)!.replace(/\s/g, '').length >= 60)
+  }
+  const long = composeLineQuestionPrompt({ ...input, question: '`'.repeat(2_000), path: 'x'.repeat(10_000) })
+  assert.ok(long.length <= PROMPT_BUDGET)
+  assert.doesNotMatch(composeLineQuestionPrompt({ ...input, question: 'why?', path: '.env' }), /old:2/)
+  assert.throws(() => composeLineQuestionPrompt({ ...input, question: ' \x00 ' }), /question first/)
+})
 
 test('cursor context identifies the exact file, side and line with a bounded nearby excerpt', () => {
   const input = { folder: 'D:\\repo.worktrees\\one', path: 'src/a.ts', staged: true, side: 'old' as const, line: 42,

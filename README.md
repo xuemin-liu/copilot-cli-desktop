@@ -127,6 +127,19 @@ handle, only input/output/resize events.
   On native Linux you can start a separate virtual X11 display in each worktree session. Launch test apps through
   that session’s helper so they can run side by side without covering each other. Use test data only. The Linux
   helper cannot recognize password fields. **Stop** closes the apps on that display.
+- **Preview GitHub PR** in the session toolbar (Ctrl+Shift+P, or Cmd+Shift+P on macOS) looks for open pull requests
+  when you open it. Choose a current-branch match, filter loaded PRs by title or number, or use **Load more**.
+  Enter a number such as `42` or `#42` to preview any PR in the displayed repository, including closed or merged PRs.
+  A full URL such as `https://github.com/owner/repo/pull/42` and links visible in the terminal also work.
+  Use the arrow keys and Enter to select a result. Escape closes the preview and returns focus to the session.
+  - Desktop uses the GitHub `origin` of the project root or its verified session worktree. It matches the exact local
+    branch name against PRs from that same repository. If the branch was pushed under another name, browse the list.
+    For a PR from your fork into an upstream repository, enter its full URL. Changing directories inside the CLI
+    does not change the lookup. A project opened at a subfolder without its own Git entry can still use URLs.
+  - Sign in with GitHub CLI. In WSL, run `gh auth login` in the session's distribution. WSL previews use that
+    distribution's account, including for links. Desktop asks before reading another repository or a URL when the
+    workspace repository is unknown. Preview reads the PR details and current-head checks without starting a review,
+    posting to GitHub or changing files.
 - **Git panel** (Ctrl+Shift+G) shows the repositories in your project folder beside the
   session: branch, changed files, diffs and history, updated as Copilot works. It can
   add a diff, comments on its lines, or a request for a commit message, to the prompt box. It can stage and
@@ -1461,6 +1474,7 @@ Select **WSL · distribution** in the session header to see which controls are a
 Neither window width nor tab visibility changes which features the session supports.
 
 In the main window, the branch icon opens **Git**, the globe opens **Browser**, and **↻** restarts the session.
+The single speech bubble opens **Chat**.
 The overlapping speech bubbles open [Fork into side chat](#side-chats-in-wsl) for a running Copilot CLI, Claude Code or Codex session.
 Antigravity offers [Fork into new tab](#fork-an-antigravity-conversation).
 You can also open the session in a separate window or close it. In the separate window, the globe brings the session’s browser page forward.

@@ -120,6 +120,7 @@ export interface CopilotDesktopBridge {
   gitNotesClear(profileId: string, repoId: string, path: string, staged: boolean): Promise<boolean>
   gitNotesDeleteQuestion(profileId: string, repoId: string, path: string, staged: boolean, noteId: string, questionId: string): Promise<boolean>
   gitNotesRequest(report: import('../main/git-diff-notes.js').GitDiffContextReport, tabId: string): Promise<import('../main/git-diff-notes.js').GitNotesRequestOutcome>
+  gitLineAsk(report: import('../main/git-diff-notes.js').GitDiffContextReport, tabId: string, anchor: import('../main/git-diff-notes.js').GitLineAnchor, question: string): Promise<import('../main/git-diff-notes.js').GitLineAskOutcome>
   gitNotesAsk(profileId: string, repoId: string, path: string, staged: boolean, wholeFile: boolean, noteId: string, tabId: string, question: string): Promise<
     | { result: 'sent'; questionId: string }
     | { result: 'pasted'; questionId: string }
@@ -297,6 +298,7 @@ export interface CopilotDesktopBridge {
   readClipboardText(): Promise<string>
   copyText(text: string): Promise<void>
   showTerminalContextMenu(text: string): Promise<void>
+  listTerminalPulls(tabId: string, id: string, page: import('../main/terminal-pr-preview-types.js').TerminalPullPage | null, processId: number | null): Promise<import('../main/terminal-pr-preview-types.js').TerminalPullDiscovery>
   previewTerminalPull(tabId: string, id: string, url: string, processId: number | null): Promise<import('../main/terminal-pr-preview-types.js').TerminalPullPreview>
   cancelTerminalPullPreview(tabId: string, id: string): Promise<void>
   openExternalUrl(url: string): Promise<void>
