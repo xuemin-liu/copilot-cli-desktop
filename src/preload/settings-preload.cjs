@@ -72,6 +72,11 @@ contextBridge.exposeInMainWorld('copilotDesktopSettings', {
     ipcRenderer.on('desktop-settings:update-state-changed', handler)
     return () => ipcRenderer.removeListener('desktop-settings:update-state-changed', handler)
   },
+  onReviewerUsageChanged: (listener) => {
+    const handler = (_event, used) => listener(used)
+    ipcRenderer.on('desktop-settings:reviewer-usage', handler)
+    return () => ipcRenderer.removeListener('desktop-settings:reviewer-usage', handler)
+  },
   onPreferencesChanged: (listener) => {
     const handler = (_event, preferences) => listener(preferences)
     ipcRenderer.on('desktop-settings:preferences-changed', handler)

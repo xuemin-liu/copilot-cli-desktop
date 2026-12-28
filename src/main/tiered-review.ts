@@ -261,7 +261,7 @@ const live = (phase: TieredReviewView['phase']): boolean => ['preparing', 'revie
 export class TieredReviews {
   private readonly runs = new Map<string, { view: TieredReviewView; controller: AbortController; slots: number; done: Promise<void> }>()
 
-  constructor(private readonly available: () => number, private readonly onChange: () => void) {}
+  constructor(private readonly capacityError: (plan: ReviewPlan) => string | null, private readonly onChange: () => void) {}
 
   views(): TieredReviewView[] { return [...this.runs.values()].map(run => run.view).reverse() }
   slots(): number { return [...this.runs.values()].reduce((total, run) => total + run.slots, 0) }
@@ -281,8 +281,8 @@ export class TieredReviews {
     if (this.views().some(view => view.profileId === profileId && view.url === url && live(view.phase))) {
       throw new Error('A review of this pull request is already running in this workspace')
     }
-    const free = this.available()
-    if (plan.concurrency > free) throw new Error(`This review needs ${plan.concurrency} reviewer slots. ${free} are free.`)
+    const capacity = this.capacityError(plan)
+    if (capacity) throw new Error(capacity)
     const settled = this.views().filter(view => view.endedAt !== undefined)
     for (const view of settled.slice(11)) this.runs.delete(view.id)
     const id = randomUUID()

@@ -10,7 +10,16 @@
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
 import { GIT_BUSY_MESSAGE } from './tool-tabs.js'
-import type { TieredReviewSettings } from './tiered-review-settings.js'
+import {
+  type TieredReviewSettings,
+  validateTierCapacity,
+} from './tiered-review-settings.js'
+import {
+  REVIEWER_LIMIT_FIELDS,
+  reviewerLimits,
+  validateActiveList,
+} from './reviewer-capacity.js'
+import { hiddenReviewerSlotsInUse } from './main-meeting-reviewers.js'
 import { join } from 'node:path'
 import {
   app,
@@ -422,6 +431,7 @@ export function recoverMainWindowPage(window: BrowserWindow): void {
 }
 
 export interface DesktopSettingsSnapshot extends DesktopPreferences {
+  hiddenReviewerSlotsInUse: number
   workspaceDefaults: WorkspaceDefaults
   workspaceRevision: string
   settingsWarning?: string
@@ -474,6 +484,9 @@ function settingsPreferences(): DesktopPreferences {
     meetingDiscussion: desktopConfig.meetingDiscussion,
     multipleDocuments: desktopConfig.multipleDocuments,
     maxSessionTabs: desktopConfig.maxSessionTabs,
+    hiddenReviewerSlots: desktopConfig.hiddenReviewerSlots,
+    reviewerListLimit: desktopConfig.reviewerListLimit,
+    meetingParticipantLimit: desktopConfig.meetingParticipantLimit,
     desktopControl: desktopConfig.desktopControl,
     openFilesOutsideWorkspace: desktopConfig.openFilesOutsideWorkspace,
     turnCheckpoints: desktopConfig.turnCheckpoints,
@@ -504,6 +517,7 @@ export async function settingsSnapshot(): Promise<DesktopSettingsSnapshot> {
   ])
   return {
     ...settingsPreferences(),
+    hiddenReviewerSlotsInUse: hiddenReviewerSlotsInUse(),
     workspaceDefaults: structuredClone(desktopConfig.workspaceDefaults),
     workspaceRevision: workspaceRevision(desktopConfig),
     settingsReadOnly: configWritesBlocked,
@@ -581,6 +595,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     'meetingDiscussion',
     'multipleDocuments',
     'maxSessionTabs',
+    ...REVIEWER_LIMIT_FIELDS.map(field => field.key),
     'desktopControl',
     'openFilesOutsideWorkspace',
     'turnCheckpoints',
@@ -654,6 +669,21 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
       )
     : null
   await persistReviewerSettings(requiredClis, (catalogs) => {
+    // A catalog probe or another queued write can change the lists and limits together.
+    const limits = reviewerLimits(values, desktopConfig)
+    const decreased = limits.reviewerListLimit < desktopConfig.reviewerListLimit
+      || limits.hiddenReviewerSlots < desktopConfig.hiddenReviewerSlots
+    if (validatedReviewerEntries || decreased) {
+      validateActiveList((validatedReviewerEntries ?? desktopConfig.reviewerEntries).length, limits, 'The Desktop list')
+    }
+    if (decreased) {
+      validateTierCapacity(desktopConfig.tieredReview, limits, 'Desktop tiered review')
+      for (const profile of desktopConfig.profiles) {
+        if (profile.general) continue
+        if (profile.reviewerOverride) validateActiveList(profile.reviewerEntries?.length ?? 0, limits, `Workspace "${profile.name}"`)
+        if (profile.tieredReview) validateTierCapacity(profile.tieredReview, limits, `Tiered review for "${profile.name}"`)
+      }
+    }
     if (validatedReviewerEntries) {
       validateDesktopReviewerModels(validatedReviewerEntries, desktopConfig.profiles, catalogs)
       validateReviewerModelOverrides(validatedReviewerEntries, catalogs,
@@ -704,6 +734,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     checkpointsTurnedOn = values.turnCheckpoints === true && !desktopConfig.turnCheckpoints
     checkpointsTurnedOff = values.turnCheckpoints === false && desktopConfig.turnCheckpoints
     if (typeof values.turnCheckpoints === 'boolean') desktopConfig.turnCheckpoints = values.turnCheckpoints
+    Object.assign(desktopConfig, limits)
     if (validatedReviewerEntries) desktopConfig.reviewerEntries = validatedReviewerEntries
     if (typeof values.reviewerAllowAll === 'boolean') desktopConfig.reviewerAllowAll = values.reviewerAllowAll
     // Read when reviewers are about to start, so a start already waiting on its question still asks.
@@ -735,7 +766,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     broadcastSettingsPreferences()
   })
   broadcastSettingsPreferences()
-  if (overridesChanged || isReopenShortcut(values.reopenShortcut)) broadcastState()
+  if (overridesChanged || isReopenShortcut(values.reopenShortcut) || REVIEWER_LIMIT_FIELDS.some(({ key }) => key in values)) broadcastState()
   if (typeof values.multipleDocuments === 'boolean') await changeDocumentMode(values.multipleDocuments)
   if (maxTabsChanged) { syncWorkspaceState(); broadcastState(); refreshMenus() }
   if (desktopControlChanged) {
