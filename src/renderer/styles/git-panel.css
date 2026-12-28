@@ -266,6 +266,7 @@
 .git-notes-overview-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .git-notes-overview p { margin: 4px 0; }
 .git-notes-summary-text { max-height: 14em; overflow-y: auto; scrollbar-width: thin; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
+.git-changes-split .git-notes-summary-text { max-height: 6em; }
 .git-notes-missing summary { cursor: pointer; }
 .git-notes-missing ul { margin: 4px 0; padding-left: 18px; }
 .git-notes-overview .git-notes-missing-file { padding: 0; border: 0; background: none; color: #7f9fd6; text-align: left; overflow-wrap: anywhere; }

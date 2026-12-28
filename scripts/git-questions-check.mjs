@@ -281,7 +281,6 @@ export async function checkDiffQuestions(win, tabId, commands = [], conversation
   const summary = 'document.querySelector(".git-notes-summary-text")?.textContent ?? ""'
   const explainAll = async (label, start, first) => {
     await waitForIdle()
-    const finished = times(plain(await backlog()), 'Finishedexplain-all')
     seen.length = 0
     service.handleCliRequest = async (tab, profile, owner, request) => {
       const step = { action: request.action }
@@ -291,7 +290,8 @@ export async function checkDiffQuestions(win, tabId, commands = [], conversation
     await start()
     await click('.session-git-toggle')
     await wait('!document.querySelector(".git-panel")?.getBoundingClientRect().width', 'hidden Git panel')
-    for (const end = Date.now() + 120_000; !seen.some(step => step.action === 'summary') || times(plain(await backlog()), 'Finishedexplain-all') === finished; await delay(200)) {
+    for (const end = Date.now() + 120_000; !seen.some(step => step.action === 'summary') || session.screenActivity !== 'idle'
+      || Date.now() - sessionLastOutputAt.get(tabId) < 2000; await delay(200)) {
       assert.ok(Date.now() < end, 'Explain all changes ' + label + ' ' + JSON.stringify(seen) + '\n' + plain(await backlog()).slice(-900))
     }
     service.handleCliRequest = handle
@@ -301,7 +301,9 @@ export async function checkDiffQuestions(win, tabId, commands = [], conversation
     await click('.session-git-toggle')
     await wait(`(${summary}).startsWith(${JSON.stringify('Asked ' + label)})`, 'the summary asked for ' + label)
     await wait('/^Notes explain all [1-9]\\d* changes that could be read/.test(document.querySelector(".git-notes-coverage")?.textContent ?? "")', 'every change explained')
-    assert.equal(await ui('!!document.querySelector(".git-notes-summary .git-message")'), false, 'the summary is current')
+    const warning = await ui('document.querySelector(".git-notes-summary .git-message")?.textContent ?? ""')
+    assert.equal(warning, '', 'the summary is current ' + JSON.stringify(await ui(`window.copilotDesktop.getState().then(state =>
+      window.copilotDesktop.gitNotesOverview(state.activeProfileId, ${JSON.stringify(repoId)}))`)))
     console.log('Explain all changes works', label, JSON.stringify(seen.map(step => step.action)), await ui('document.querySelector(".git-notes-coverage").textContent'))
   }
   await wait('!!document.querySelector(".git-notes-coverage")', 'the overview of all changes')

@@ -266,8 +266,10 @@ interface ReviewFile {
 interface StoredSummary {
   text: string
   savedAt: string
-  /** Stands for all changes that it was written about, or null when not every file could be read. */
-  changes: string | null
+  /** Stands for all changes that it was written about. */
+  changes: string
+  /** Not every file could be read then, so a difference proves nothing. */
+  partial?: true
 }
 
 interface StoredWorkspaceNotes {
@@ -620,9 +622,9 @@ export class GitDiffNotesService {
       }
       const summaries = Object.create(null) as Record<string, StoredSummary>
       for (const [folder, entry] of Object.entries((raw as { summaries?: unknown }).summaries ?? {})) {
-        const { text, savedAt, changes } = (entry ?? {}) as Partial<StoredSummary>
-        if (typeof text === 'string' && typeof savedAt === 'string' && (changes === null || typeof changes === 'string')) {
-          summaries[folder] = { text: maskAndClean(text, MAX_SUMMARY_CHARS), savedAt: savedAt.slice(0, 32), changes }
+        const { text, savedAt, changes, partial } = (entry ?? {}) as Partial<StoredSummary>
+        if (typeof text === 'string' && typeof savedAt === 'string' && typeof changes === 'string') {
+          summaries[folder] = { text: maskAndClean(text, MAX_SUMMARY_CHARS), savedAt: savedAt.slice(0, 32), changes, ...(partial === true && { partial }) }
         }
       }
       const loaded: StoredWorkspaceNotes = { version: 1, buckets, summaries }
@@ -1646,11 +1648,11 @@ export class GitDiffNotesService {
     const text = maskAndClean(raw, MAX_SUMMARY_CHARS)
     if (!text) throw new Error('The summary is empty.')
     const { repoFolder } = ctx
-    const { overview, changes } = await ctx.reader.read(repoFolder, (reader, repoId) => this.measure(profileId, reader, repoId))
+    const { overview, changes, partial } = await ctx.reader.read(repoFolder, (reader, repoId) => this.measure(profileId, reader, repoId))
     await this.enqueue(profileId, async () => {
       check()
       const data = await this.loadWorkspace(profileId)
-      data.summaries[repoFolder] = { text, savedAt: new Date().toISOString(), changes }
+      data.summaries[repoFolder] = { text, savedAt: new Date().toISOString(), changes, ...(partial && { partial }) }
       await this.saveWorkspace(profileId, data)
     })
     this.deps.onChanged?.({ profileId, repoFolder })
@@ -1678,7 +1680,7 @@ export class GitDiffNotesService {
    * Read every changed file and count which changes a current explanation covers. This takes a while, so it works on a copy
    * outside the queue: replies and other notes go on meanwhile, and nothing is saved here.
    */
-  private async measure(profileId: string, senderId: number, repoId: string): Promise<{ overview: GitNotesOverview; changes: string | null }> {
+  private async measure(profileId: string, senderId: number, repoId: string): Promise<{ overview: GitNotesOverview; changes: string; partial: boolean }> {
     const until = Date.now() + REVIEW_READ_MS
     const status = await this.deps.readRepoStatus(profileId, senderId, repoId)
     if (status.summary.state !== 'ready') throw new Error('Git could not read this repository, or its settings need a review in the Git panel first.')
@@ -1713,12 +1715,12 @@ export class GitDiffNotesService {
       files.push({ path, staged, ...coverChanges(snapshot.numberedLines, current),
         ...((truncated || snapshot.numberedLines.length > MAX_RENDERED_LINES) && { reason: 'too-many-lines' as const }) })
     }
-    // A file that was not read could have changed or not.
-    const changes = files.some(file => file.reason === 'not-checked' || file.reason === 'unavailable') ? null : hashText(parts.join('\n'))
+    const changes = hashText(parts.join('\n'))
+    const partial = files.some(file => file.reason === 'not-checked' || file.reason === 'unavailable')
     const saved = data.summaries[repoFolder]
-    return { changes, overview: {
+    return { changes, partial, overview: {
       repoFolder, files, moreFiles: Math.max(entries.length, status.truncated ? status.totalEntries : 0) - files.length,
-      summary: saved ? { text: saved.text, savedAt: saved.savedAt, outdated: saved.changes && changes ? saved.changes !== changes : null } : null,
+      summary: saved ? { text: saved.text, savedAt: saved.savedAt, outdated: saved.changes === changes ? false : partial || saved.partial ? null : true } : null,
     } }
   }
 

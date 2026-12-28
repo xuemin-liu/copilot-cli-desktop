@@ -80,17 +80,20 @@ export function GitNotesOverview({ profileId, repoId, folder, changeCount, refre
   const [reload, setReload] = useState({})
   const inFlight = useRef(false)
   const again = useRef(false)
+  const took = useRef(0)
   const read = useCallback(async (): Promise<void> => {
     // One read at a time. A change meanwhile asks for one more, however many there were.
     if (inFlight.current) { again.current = true; return }
     inFlight.current = true
     setReading(true)
+    const started = Date.now()
     try {
       setOverview(await window.copilotDesktop.gitNotesOverview(profileId, repoId))
       setError(null)
     } catch (cause) { setError(errorMessage(cause)) }
     finally {
       inFlight.current = false
+      took.current = Date.now() - started
       setReading(false)
       if (again.current) { again.current = false; setReload({}) }
     }
@@ -98,8 +101,8 @@ export function GitNotesOverview({ profileId, repoId, folder, changeCount, refre
   const automatic = active && (asked || changeCount <= AUTOMATIC_FILES)
   useEffect(() => {
     if (!automatic) return
-    // Files often change in bursts, and so do notes.
-    const timer = setTimeout(() => void read(), 800)
+    // Files often change in bursts, and so do notes. While a session works, most of the time stays free for other Git reads.
+    const timer = setTimeout(() => void read(), Math.min(30_000, Math.max(800, took.current * 4)))
     return () => clearTimeout(timer)
   }, [automatic, read, refreshKey, reload])
   useEffect(() => window.copilotDesktop.onGitNotesChanged?.(payload => {

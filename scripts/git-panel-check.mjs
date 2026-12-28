@@ -300,6 +300,7 @@ if (!process.versions.electron) {
       ipcMain.handle('desktop:git-drafts', (_event, _profile, _tab, data) => { drafts = data })
     }
     if (activeSession || cursorOnly) ipcMain.handle('desktop:git-notes-get', () => ({ notes: [] }))
+    ipcMain.handle('desktop:git-notes-overview', () => ({ repoFolder: '', files: [], moreFiles: 0, summary: null }))
     let checkRefresh
     if (refreshNotes) {
       const { registerRefreshCheck } = await import('./git-panel-notes-check.mjs')

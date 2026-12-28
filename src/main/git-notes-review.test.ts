@@ -145,6 +145,7 @@ test('a file that could not be read leaves open whether the summary is outdated'
   assert.equal((await fx.service.overview(PROFILE, 10, 'repo-1')).summary?.outdated, false)
   fx.state.fail = true
   await fx.ask({ action: 'summary', contextId: review.reviewId, text: 'Written while Git failed' })
+  assert.equal((await fx.service.overview(PROFILE, 10, 'repo-1')).summary?.outdated, false, 'a file that can never be read is no difference')
   fx.state.fail = false
   const later = new GitDiffNotesService(fx.deps)
   assert.deepEqual({ ...(await later.overview(PROFILE, 10, 'repo-1')).summary, savedAt: '' }, { text: 'Written while Git failed', savedAt: '', outdated: null })
