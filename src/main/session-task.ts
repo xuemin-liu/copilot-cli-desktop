@@ -1,6 +1,6 @@
 import type { PermissionPreset } from './permission-presets.js'
 import type { SessionActivity } from './session-activity.js'
-import type { ScreenActivity, SessionLifecycleStatus } from './types.js'
+import type { SessionLifecycleStatus } from './types.js'
 import { sessionCliLabel, type OtherCli } from './session-cli.js'
 import type { Composer } from './terminal-activity.js'
 
@@ -120,225 +120,6 @@ export class BracketedPasteTracker {
   }
 }
 
-export interface WslNoteAskAutoSendState {
-  wsl: boolean
-  cli?: OtherCli | undefined
-  sideChat: boolean
-  remote: boolean
-  detached: boolean
-  reviewer: boolean
-  tempReviewer: boolean
-  activeOwner: boolean
-  tabStatus: SessionLifecycleStatus | null
-  sessionStatus: SessionLifecycleStatus
-  acceptsInput: boolean
-  bracketedPaste: boolean
-  hasRecipient: boolean
-  sameRecipient: boolean
-  idleCopilotPrompt: 'empty' | 'draft' | null
-  trustBlocked: boolean
-  draftEmpty: boolean
-  draftQuiet: boolean
-  beforeFirstEnter: boolean
-  panelMayBeOpen: boolean
-  approvalPending: boolean
-  awaitingConversation: boolean
-  dialogOpen: boolean
-  inputTransitionPending: boolean
-  heldInput: boolean
-  reservedTurn: boolean
-  bridgeReady: boolean
-}
-
-/** Narrow entry gate for auto-submitting a user-confirmed AI diff note question to an idle docked WSL Copilot CLI. */
-export function wslNoteAskAutoSendReady(state: WslNoteAskAutoSendState): boolean {
-  return state.wsl
-    && !state.cli
-    && !state.sideChat
-    && !state.remote
-    && !state.detached
-    && !state.reviewer
-    && !state.tempReviewer
-    && state.activeOwner
-    && state.tabStatus === 'running'
-    && state.sessionStatus === 'running'
-    && state.acceptsInput
-    && state.bracketedPaste
-    && state.hasRecipient
-    && state.sameRecipient
-    && state.idleCopilotPrompt === 'empty'
-    && !state.trustBlocked
-    && state.draftEmpty
-    && state.draftQuiet
-    && !state.beforeFirstEnter
-    && !state.panelMayBeOpen
-    && !state.approvalPending
-    && !state.awaitingConversation
-    && !state.dialogOpen
-    && !state.inputTransitionPending
-    && !state.heldInput
-    && !state.reservedTurn
-    && state.bridgeReady
-}
-
-export interface WslNoteAskEnterState {
-  holding: boolean
-  hasRecipient: boolean
-  sameRecipient: boolean
-  activeOwner: boolean
-  tabStatus: SessionLifecycleStatus | null
-  sessionStatus: SessionLifecycleStatus
-  acceptsInput: boolean
-  bracketedPaste: boolean
-  inputTransitionPending: boolean
-  trustBlocked: boolean
-  dialogOpen: boolean
-  screenActivity: ScreenActivity | null
-  idleCopilotPrompt: 'empty' | 'draft' | null
-  canEnter: boolean
-}
-
-export type WslNoteAskEnterAction = 'enter' | 'manual' | 'abort-clear' | 'abort-no-clear'
-
-/** Exhaustive T+settle decision for WSL user-confirmed AI diff note submission. */
-export function wslNoteAskEnterDecision(state: WslNoteAskEnterState): WslNoteAskEnterAction {
-  const safeLive = state.holding
-    && state.hasRecipient
-    && state.sameRecipient
-    && state.activeOwner
-    && state.tabStatus === 'running'
-    && state.sessionStatus === 'running'
-    && state.acceptsInput
-    && state.bracketedPaste
-    && !state.inputTransitionPending
-    && !state.trustBlocked
-    && !state.dialogOpen
-    && state.screenActivity !== 'working'
-    && state.screenActivity !== 'approval-needed'
-  if (!safeLive) return 'abort-no-clear'
-  if (state.idleCopilotPrompt === 'draft') {
-    return state.canEnter ? 'enter' : 'abort-clear'
-  }
-  if (state.idleCopilotPrompt === null && state.canEnter) {
-    return 'manual'
-  }
-  // Covers 'empty' after settle timeout (paste never echoed) and null + !canEnter.
-  return 'abort-no-clear'
-}
-
-export type WslNoteAskSubmitOutcome =
-  | { result: 'sent' }
-  | { result: 'pasted' }
-  | { result: 'paste' }
-  | { result: 'refused'; message: string }
-
-export interface WslNoteAskSubmitController {
-  readReady(): WslNoteAskAutoSendState
-  canPaste(): boolean
-  invalidateIntent(): void
-  beginHold(): void
-  holding(): boolean
-  scheduleStage(action: () => void, delayMs: number): void
-  writePaste(sequence: string): void
-  readEnterState(): WslNoteAskEnterState
-  onSubmitted(): void
-  writeEnter(): void
-  releaseHeld(): void
-  writeCtrlC(): void
-  discardHeld(): void
-  onAborted(): Promise<void> | void
-  initialDelayMs?: number | undefined
-  settleStepMs?: number | undefined
-  maxSettleMs?: number | undefined
-  now?: (() => number) | undefined
-}
-
-/**
- * Awaited WSL bracketed-paste -> bounded settle -> Enter controller for user-confirmed AI diff note questions.
- * Each settle retry is scheduled via `scheduleStage` so `heldInputStages` tracks the active timer across the full window.
- */
-export async function runWslNoteAskSubmit(
-  text: string,
-  controller: WslNoteAskSubmitController,
-): Promise<WslNoteAskSubmitOutcome> {
-  if (!wslNoteAskAutoSendReady(controller.readReady())) return { result: 'paste' }
-  if (!controller.canPaste()) return { result: 'paste' }
-
-  const initialDelayMs = controller.initialDelayMs ?? 300
-  const settleStepMs = controller.settleStepMs ?? 50
-  const maxSettleMs = controller.maxSettleMs ?? 300
-  const now = controller.now ?? (() => Date.now())
-
-  controller.invalidateIntent()
-  controller.beginHold()
-  const paste = taskPasteSequence(text)
-  controller.writePaste(paste)
-
-  return new Promise<WslNoteAskSubmitOutcome>((resolve) => {
-    let settled = false
-    let settleDeadline: number | null = null
-    const tick = (): void => {
-      if (settled) return
-      const state = controller.readEnterState()
-      const canSettle = state.holding
-        && state.hasRecipient
-        && state.sameRecipient
-        && state.activeOwner
-        && state.tabStatus === 'running'
-        && state.sessionStatus === 'running'
-        && state.acceptsInput
-        && state.bracketedPaste
-        && !state.inputTransitionPending
-        && !state.trustBlocked
-        && !state.dialogOpen
-        && state.screenActivity !== 'working'
-        && state.screenActivity !== 'approval-needed'
-        && state.canEnter
-        && state.idleCopilotPrompt !== 'draft'
-      if (canSettle) {
-        const currentNow = now()
-        if (settleDeadline === null) settleDeadline = currentNow + maxSettleMs
-        if (currentNow < settleDeadline) {
-          controller.scheduleStage(tick, Math.min(settleStepMs, settleDeadline - currentNow))
-          return
-        }
-      }
-
-      const action = wslNoteAskEnterDecision(state)
-      if (action === 'enter') {
-        settled = true
-        controller.onSubmitted()
-        controller.writeEnter()
-        controller.releaseHeld()
-        resolve({ result: 'sent' })
-        return
-      }
-      if (action === 'manual') {
-        settled = true
-        // Unverified frame (e.g. tall paste clipped the top divider): keep pasted draft, never replay held keys.
-        if (controller.holding()) controller.discardHeld()
-        resolve({ result: 'pasted' })
-        return
-      }
-      if (action === 'abort-clear') {
-        settled = true
-        controller.writeCtrlC()
-        controller.releaseHeld()
-        void Promise.resolve().then(() => controller.onAborted()).catch(() => undefined).finally(() => {
-          resolve({ result: 'refused', message: 'Authorization changed before the question was sent.' })
-        })
-        return
-      }
-      settled = true
-      if (controller.holding()) controller.discardHeld()
-      void Promise.resolve().then(() => controller.onAborted()).catch(() => undefined).finally(() => {
-        resolve({ result: 'refused', message: 'The WSL session changed before the question could be sent. Please try again.' })
-      })
-    }
-    controller.scheduleStage(tick, initialDelayMs)
-  })
-}
-
 /** Enough of a pasted task to recognise it when the CLI shows only its end. */
 const MIN_PASTE_EVIDENCE = 60
 
@@ -426,6 +207,8 @@ export interface NotesRequestState {
   draftQuiet: boolean
   beforeFirstEnter: boolean
   approvalPending: boolean
+  /** The paste may still be repainting approval-like text. Never authorizes Enter. */
+  approvalEchoPending?: boolean
   awaitingConversation: boolean
   dialogOpen: boolean
   inputTransitionPending: boolean
@@ -446,16 +229,19 @@ export function notesRequestBlocker(state: NotesRequestState): NotesRequestPaste
   return null
 }
 
+function notesRecipientUnchanged(state: NotesRequestState): boolean {
+  return !state.turnRunning && state.acceptsInput && state.bracketedPaste && state.activeOwner && state.sameRecipient
+    && !state.trustBlocked && !state.dialogOpen && !state.inputTransitionPending && !state.reservedTurn && state.bridgeReady
+}
+
 /** Whether Enter would still reach the session, conversation and window the paste went to. */
 export function notesRequestUnchanged(state: NotesRequestState): boolean {
-  return !state.turnRunning && state.tabStatus === 'running' && state.sessionStatus === 'running' && state.acceptsInput
-    && state.bracketedPaste && state.activeOwner && state.sameRecipient && !state.trustBlocked && !state.approvalPending
-    && !state.dialogOpen && !state.inputTransitionPending && !state.reservedTurn && state.bridgeReady
+  return state.tabStatus === 'running' && state.sessionStatus === 'running' && !state.approvalPending && notesRecipientUnchanged(state)
 }
 
 /** `typed` is what the person typed meanwhile, which was not passed on. */
 export type NotesRequestSubmit =
-  | { result: 'sent' }
+  | { result: 'sent'; typed?: string }
   /** The text is in the box, but was not seen there in time: the person checks it and presses Enter. */
   | { result: 'pasted'; typed?: string }
   /** The session, its window or the open diff changed after the paste: nothing was submitted. */
@@ -464,7 +250,7 @@ export type NotesRequestSubmit =
   | { result: 'paste'; reason: NotesRequestPasteReason }
 
 export interface NotesRequestController {
-  read(): NotesRequestState
+  read(pasted?: string): NotesRequestState
   /** The diff the session would read now, against the one asked about. `missing` while the panel is loading it again. */
   diff(): 'same' | 'missing' | 'different'
   /** Hold back the person's keys until the outcome is known. */
@@ -495,24 +281,40 @@ export async function runNotesRequestSubmit(text: string, controller: NotesReque
   const sequence = taskPasteSequence(text)
   const pasted = sequence.slice('\u001b[200~'.length, -'\u001b[201~'.length)
   controller.beginHold()
-  controller.writePaste(sequence)
-  const deadline = now() + NOTES_REQUEST_SETTLE_MS
   return new Promise(resolve => {
-    const check = (): void => {
-      const state = controller.read()
-      const diff = controller.diff()
-      if (!controller.holding() || !notesRequestUnchanged(state) || diff === 'different') {
-        const typed = controller.discardHeld()
-        resolve({ result: 'changed', ...(typed && { typed }) })
-      } else if (diff === 'same' && pasteLanded(state.composer, pasted)) {
-        controller.writeEnter()
-        controller.releaseHeld()
-        resolve({ result: 'sent' })
-      } else if (now() >= deadline) {
-        const typed = controller.discardHeld()
-        resolve({ result: 'pasted', ...(typed && { typed }) })
-      } else controller.schedule(check, NOTES_REQUEST_STEP_MS)
+    const deadline = now() + NOTES_REQUEST_SETTLE_MS
+    const finishWithHeldInput = (result: 'changed' | 'pasted' | 'sent'): void => {
+      const typed = controller.discardHeld()
+      resolve({ result, ...(typed && { typed }) })
     }
-    controller.schedule(check, NOTES_REQUEST_STEP_MS)
+    const check = (): void => {
+      let sent = false
+      try {
+        const state = controller.read(controller.holding() ? pasted : undefined)
+        const diff = controller.diff()
+        const ready = notesRequestUnchanged(state)
+        // A split repaint can set the approval badge before the paste can be verified. Only wait, under the same deadline.
+        const waiting = state.approvalEchoPending && state.tabStatus === 'approval-needed' && state.sessionStatus === 'approval-needed'
+          && notesRecipientUnchanged(state)
+        if (!controller.holding() || (!ready && !waiting) || diff === 'different') {
+          finishWithHeldInput('changed')
+        } else if (ready && diff === 'same' && pasteLanded(state.composer, pasted)) {
+          controller.writeEnter()
+          sent = true
+          controller.releaseHeld()
+          resolve({ result: 'sent' })
+        } else if (now() >= deadline) finishWithHeldInput('pasted')
+        else controller.schedule(check, NOTES_REQUEST_STEP_MS)
+      } catch {
+        // A PTY may close during a write. Retain unconfirmed questions and never retry after Enter succeeded.
+        finishWithHeldInput(sent ? 'sent' : 'changed')
+      }
+    }
+    try {
+      controller.writePaste(sequence)
+      controller.schedule(check, NOTES_REQUEST_STEP_MS)
+    } catch {
+      finishWithHeldInput('changed')
+    }
   })
 }

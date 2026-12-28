@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { repository } from './test/meeting-repository.js'
 import { fileURLToPath } from 'node:url'
 import { execFile, spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
 import { appendFile, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises'
 import { connect } from 'node:net'
@@ -411,6 +411,10 @@ test('Linux desktop prompts require the launch PID, its sole lock and the exact 
   }, 'copilot', undefined, launchId)
   const folder = await relay.open()
   t.after(() => relay.close())
+  const tools = new LinuxSessionRelay(home, id, () => assert.fail('receipt checks never call Desktop'), 'copilot',
+    { program: '', browserGuide: '' }, launchId)
+  const toolFolder = await tools.open()
+  t.after(() => tools.close())
   // Run the real sh helper as a descendant of the process holding this isolated conversation.
   const child = spawn('/bin/sh', ['-c', 'export COPILOT_DESKTOP_LAUNCH="$1:$$"; exec "$2" -e "$3"', 'sh', launchId, process.execPath, `
     require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
@@ -449,6 +453,16 @@ test('Linux desktop prompts require the launch PID, its sole lock and the exact 
   const message = wslInvitationPrompt(invitation)
   await relay.probe({ op: 'prompt-status', fresh: true, nonce: message })
   await appendFile(path, ask(message))
+  await writeFile(join(toolFolder, 'pid'), String(child.pid))
+  const manualDigest = createHash('sha256').update(message).digest('hex')
+  const gitProbe = { op: 'prompt-status', fresh: true, manualDigest } as const
+  assert.equal(await tools.probe({ op: 'prompt-status', fresh: true }), null)
+  assert.equal(await tools.probe({ ...gitProbe, manualDigest: 'invalid' }), null)
+  assert.equal(await tools.probe({ ...gitProbe, fresh: false }), null)
+  assert.equal(await tools.probe({ ...gitProbe, nonce: message }), null)
+  assert.equal(await tools.probe({ ...gitProbe, recover: true }), null)
+  const checked = await tools.probe(gitProbe)
+  assert.ok(checked && checked !== 'partial' && checked !== 'more' && checked.manualMatch && !checked.idle)
   const refuseOtherCommands = async () => {
     for (const command of [['join'], ['start'], ['pr-start'], ['pr-reviewers', '-Action', 'start'], ['pr-reviewers', '-Action', 'before-push']]) {
       assert.match((await send(...command)).message, /only permits accept/)

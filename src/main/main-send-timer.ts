@@ -33,6 +33,7 @@ import {
 } from './main-state.js'
 import { workflowDestinationBlocked } from './main-followups.js'
 import { heldInput } from './main-session-names.js'
+import { checkWslGitQuestionEcho } from './main-git-notes.js'
 import {
   abortDesktopSend,
   confirmDesktopSend,
@@ -214,8 +215,9 @@ export function desktopSendTick(): void {
     }
   }
   for (const tab of tabsState.tabs) {
-    if (!tab.wslDistro || tab.cli || !isWorkflowCliVersion(tab.cliVersion)) continue
-    const relay = promptRelay(tab)
+    if (!tab.wslDistro || tab.cli) continue
+    const relay = isWorkflowCliVersion(tab.cliVersion) ? promptRelay(tab) : undefined
+    if (!relay?.connected && tab.status === 'approval-needed') void checkWslGitQuestionEcho(tab.id).catch(() => {})
     if (!relay || relay.busy || heldInput.has(tab.id) || desktopSendsStarting.has(tab.id)) continue
     if (!relay.connected) {
       if (desktopSendTurns.has(tab.id)) { endDesktopSends(tab.id, 'closed'); changed = true }
