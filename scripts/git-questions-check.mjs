@@ -35,9 +35,10 @@ export async function checkDiffQuestions(win, tabId) {
       if (await ui(code)) return
     }
     const panel = await ui('document.querySelector(".git-diff-area")?.innerText')
+    const reason = await ui('document.querySelector(".git-diff-note-actions button:disabled")?.title')
     const terminal = await ui(`window.copilotDesktop.getTabBacklog(${JSON.stringify(tabId)})`)
     const tail = terminal.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').slice(-650)
-    throw Error('Timed out waiting for ' + label + '\n' + panel + '\nFixture terminal end: ' + tail)
+    throw Error('Timed out waiting for ' + label + (reason ? ' (' + reason + ')' : '') + '\n' + panel + '\nFixture terminal end: ' + tail)
   }
   const find = selector => `document.querySelector(${JSON.stringify(selector)})`
   const click = async selector => {
@@ -49,14 +50,24 @@ export async function checkDiffQuestions(win, tabId) {
   const { notesRequestBlocker } = await import('../dist/src/main/session-task.js')
   await wait(`window.copilotDesktop.getTabBacklog(${JSON.stringify(tabId)}).then(text => text.includes('commands'))`, 'initial Copilot prompt', 90_000)
   const session = managedTabs.get(tabId).session
+  const { MEETING_SETTLE_MS, sessionLastOutputAt } = await import('../dist/src/main/main-meeting-delivery.js')
   const read = gitNotesReadiness(tabId, session, () => true, true)
   const waitForIdle = async () => {
     for (const end = Date.now() + 60_000; Date.now() < end; await delay(200)) {
-      if (!notesRequestBlocker(read())) return
+      // Only the UI action itself may retire a stale host badge. Never clear it by polling the submission code here.
+      if (session.status === 'approval-needed') {
+        if (session.activity === 'idle' && session.composer?.state === 'empty' && !session.copilotApprovalOutsidePrompt
+          && !session.copilotApprovalVisible && Date.now() - sessionLastOutputAt.get(tabId) >= MEETING_SETTLE_MS) return
+      } else if (!notesRequestBlocker(read())) return
     }
-    const state = read()
+    const state = gitNotesReadiness(tabId, session, () => true)()
+    const { wslPromptRelays } = await import('../dist/src/main/wsl-desktop-send.js')
+    const relay = wslPromptRelays.get(session)
     throw Error('No idle Copilot prompt ' + JSON.stringify({ ...state, composer: state.composer?.state,
-      screen: session.screenActivity, idle: session.idleCopilotPrompt }))
+      screen: session.screenActivity, idle: session.idleCopilotPrompt, approval: session.copilotApprovalVisible,
+      approvalOutside: session.copilotApprovalOutsidePrompt, diagnostic: session.screenDiagnostic,
+      outputAge: Date.now() - sessionLastOutputAt.get(tabId), connected: relay?.connected, linuxIdle: relay?.status?.idle,
+      messages: relay?.status?.userMessages, meeting: relay?.meeting }))
   }
   const seedNote = async () => {
     const { projectTools } = await import('../dist/src/main/main.js')
@@ -70,6 +81,9 @@ export async function checkDiffQuestions(win, tabId) {
   }
   for (const key of ['ask-add', 'ask-follow', 'ask-del', 'ask-context', 'ask-note']) {
     const existing = key === 'ask-note'
+    const question = 'Please explain ' + key + (key === 'ask-add' ? '. Why does it say Do you want to proceed?'
+      : existing ? '. Does this allow null?' : '')
+    if (key !== 'ask-add') await waitForIdle()
     if (existing) await seedNote()
     const follow = key === 'ask-follow' || existing
     const kind = existing ? 'context' : follow ? 'add' : key.slice(4)
@@ -80,7 +94,7 @@ export async function checkDiffQuestions(win, tabId) {
     await wait('!!' + find(editor + ' textarea'), 'question editor')
     await ui(`(() => {
       const area = ${find(editor + ' textarea')}
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(area, 'Please explain ' + ${JSON.stringify(key)})
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(area, ${JSON.stringify(question)})
       area.dispatchEvent(new Event('input', { bubbles: true }))
     })()`)
     await waitForIdle()
@@ -88,7 +102,7 @@ export async function checkDiffQuestions(win, tabId) {
     await click(send)
     const hasMessage = (role, text) => `[...document.querySelectorAll(${JSON.stringify(scope + ' .git-diff-note-msg-' + role)})]
       .some(node => node.textContent.includes(${JSON.stringify(text)}))`
-    await wait(hasMessage('user', 'Please explain ' + key), 'submitted question for ' + key)
+    await wait(hasMessage('user', question), 'submitted question for ' + key)
     await wait(hasMessage('assistant', 'answer-' + key), 'inline helper reply for ' + key)
     assert.ok(await ui('!!document.activeElement.closest(".git-diff-area")'), 'focus stayed in the diff')
     assert.equal(await ui(`document.querySelectorAll(${JSON.stringify(row + ' .git-diff-note')}).length`), existing ? 2 : 1)

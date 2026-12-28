@@ -207,6 +207,8 @@ export interface NotesRequestState {
   draftQuiet: boolean
   beforeFirstEnter: boolean
   approvalPending: boolean
+  /** A question containing approval-like text is still echoing. Never authorizes Enter. */
+  approvalEchoPending?: boolean
   awaitingConversation: boolean
   dialogOpen: boolean
   inputTransitionPending: boolean
@@ -227,11 +229,14 @@ export function notesRequestBlocker(state: NotesRequestState): NotesRequestPaste
   return null
 }
 
+function notesRecipientUnchanged(state: NotesRequestState): boolean {
+  return !state.turnRunning && state.acceptsInput && state.bracketedPaste && state.activeOwner && state.sameRecipient
+    && !state.trustBlocked && !state.dialogOpen && !state.inputTransitionPending && !state.reservedTurn && state.bridgeReady
+}
+
 /** Whether Enter would still reach the session, conversation and window the paste went to. */
 export function notesRequestUnchanged(state: NotesRequestState): boolean {
-  return !state.turnRunning && state.tabStatus === 'running' && state.sessionStatus === 'running' && state.acceptsInput
-    && state.bracketedPaste && state.activeOwner && state.sameRecipient && !state.trustBlocked && !state.approvalPending
-    && !state.dialogOpen && !state.inputTransitionPending && !state.reservedTurn && state.bridgeReady
+  return state.tabStatus === 'running' && state.sessionStatus === 'running' && !state.approvalPending && notesRecipientUnchanged(state)
 }
 
 /** `typed` is what the person typed meanwhile, which was not passed on. */
@@ -287,9 +292,13 @@ export async function runNotesRequestSubmit(text: string, controller: NotesReque
       try {
         const state = controller.read(controller.holding() ? pasted : undefined)
         const diff = controller.diff()
-        if (!controller.holding() || !notesRequestUnchanged(state) || diff === 'different') {
+        const ready = notesRequestUnchanged(state)
+        // A split repaint can set the approval badge before the paste can be verified. Only wait, under the same deadline.
+        const waiting = state.approvalEchoPending && state.tabStatus === 'approval-needed' && state.sessionStatus === 'approval-needed'
+          && notesRecipientUnchanged(state)
+        if (!controller.holding() || (!ready && !waiting) || diff === 'different') {
           finishWithHeldInput('changed')
-        } else if (diff === 'same' && pasteLanded(state.composer, pasted)) {
+        } else if (ready && diff === 'same' && pasteLanded(state.composer, pasted)) {
           controller.writeEnter()
           sent = true
           controller.releaseHeld()

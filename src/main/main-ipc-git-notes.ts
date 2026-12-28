@@ -10,19 +10,27 @@
  */
 import { ipcMain } from 'electron'
 import { isSessionTabId } from './external-targets.js'
-import type { GitNoteAskOutcome, GitNoteAskRequest, GitNotesRequestOutcome } from './git-diff-notes.js'
+import type {
+  GitNoteAskOutcome,
+  GitNoteAskRequest,
+  GitNotesRequestOutcome,
+} from './git-diff-notes.js'
 import {
   composeAddDiffNotesPrompt,
   composeNoteQuestionPrompt,
 } from './git-prompt.js'
-import { notesRequestBlocker, type NotesRequestPasteReason, type SessionTaskSend } from './session-task.js'
+import {
+  notesRequestBlocker,
+  type NotesRequestPasteReason,
+  type SessionTaskSend,
+} from './session-task.js'
 import { activeWorkspaceRegularTabId } from './main-tool-windows.js'
 import {
   assertGitNotesSender,
   gitDiffNotes,
+  gitNotesReadiness,
   gitNotesRepo,
   gitNotesRequests,
-  gitNotesReadiness,
   submitGitNotesRequest,
   validGitDiffContext,
   validGitFilePath,
@@ -35,7 +43,10 @@ import {
   keepUnsentInput,
   ownsSessionTerminal,
 } from './main-session-windows.js'
-import { sameSessionRecipient, sendSessionTask } from './main-desktop-sends.js'
+import {
+  sameSessionRecipient,
+  sendSessionTask,
+} from './main-desktop-sends.js'
 import {
   documentActor,
   ownsActiveSession,
@@ -206,7 +217,8 @@ export function registerGitNoteIpc(): void {
           return { result: 'paste', questionId, prompt }
         }
         // Once typed, this self-contained question can still be answered if the person browses to another file.
-        const outcome = await submitGitNotesRequest(tabId, session, prompt, read, () => created.pending() ? 'same' : 'different')
+        const outcome = await submitGitNotesRequest(tabId, session, prompt, read,
+          () => created.pending() ? 'same' : 'different', !!tab.wslDistro)
         if (outcome.result === 'paste') return blocked(outcome.reason)
         keep = true
         if (outcome.typed) keepUnsentInput(tabId, outcome.typed)

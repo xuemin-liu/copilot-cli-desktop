@@ -261,8 +261,8 @@ interface Harness {
   refuseNextDesktopJournalBegin(beforeRefusal: () => void): void
   /** The tab's keep-going loop is due now instead of after its wait. */
   keepGoingDue(tabId:string):void
-  simulateLinuxPrompt(tabId: string, read: () => Promise<import('./wsl-protocol.js').WslPromptStatus | null>, realScreen?: boolean,
-    Relay?: typeof import('./wsl-desktop-send.js').WslPromptRelay): { screen: string; connected: boolean; recipient: string; partial: boolean; expired: boolean }
+  simulateLinuxPrompt(tabId: string, read: (options: { fresh?: boolean; manualDigest?: string }) => Promise<import('./wsl-protocol.js').WslPromptStatus | null>,
+    realScreen?: boolean, Relay?: typeof import('./wsl-desktop-send.js').WslPromptRelay, toolsOnlyVersion?: string): { screen: string; connected: boolean; recipient: string; partial: boolean; expired: boolean }
   /** The tab's desktop send waited its full confirmation time without being recorded. */
   expireDesktopSend(tabId:string):void
   /** Each time the journal acknowledges an answer: how each schedule had ended by then. */
@@ -821,7 +821,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { automaticSlots, taskContext, interruptAutomaticProject, automaticProjectReady, reviewRuns, pendingAutomaticLaunches, automationScope, launchAutomationTask } from './main-automation.js';
         import { sessionLastOutputAt, meetingParty, pumpMeetingOutbox } from './main-meeting-delivery.js';
         import { WorkflowFollowups } from './workflow-followups.js';
-        import { wslPromptRelays } from './wsl-desktop-send.js';
+        import { wslGitQuestionRelays, wslPromptRelays } from './wsl-desktop-send.js';
         import { promptDrafts, heldInput, otherCliInput, wslReviewIntents } from './main-session-names.js';
         import { trustReviewerFolderOnce, settleMeetingReviewerGate } from './main-meeting-reviewers.js';
         import { PtySession } from './pty-session.js';
@@ -1698,7 +1698,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             const journal = deliveryJournal, begin = journal.begin;
             journal.begin = () => { journal.begin = begin; beforeRefusal(); return null; };
           },
-          simulateLinuxPrompt(tabId, read, realScreen = false, Relay) {
+          simulateLinuxPrompt(tabId, read, realScreen = false, Relay, toolsOnlyVersion) {
             app.isReady = () => true;
             const session = managedTabs.get(tabId).session;
             const tab = tabsState.tabs.find(t => t.id === tabId);
@@ -1713,14 +1713,15 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               recipient: () => control.recipient,
               async probe(options) {
                 if (options.fresh) control.expired = false;
-                return this.last = control.partial ? null : await read();
+                return this.last = control.partial ? null : await read(options);
               }
             };
+            const relays = toolsOnlyVersion ? wslGitQuestionRelays : wslPromptRelays;
             if (Relay) {
               const live = new Relay({ started: true, target: relay.target, call: read }, wslMeetings.get(session) ?? {}, tab.lastSessionId);
-              wslPromptRelays.set(session, live);
+              relays.set(session, live);
               Object.defineProperty(control, 'recipient', { get: () => live.recipient(tab.workspaceProfileId) });
-            } else wslPromptRelays.set(session, relay);
+            } else relays.set(session, relay);
             const displayed = () => {
               const text = spawns.at(-1).written.findLast(data => data.startsWith('/rename ') || data.includes('Copilot CLI Desktop'));
               return text?.startsWith('/rename ') ? text : text?.slice(6, -6);
@@ -1735,7 +1736,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               composer: { get: () => control.screen === 'draft' ? { state: 'text', cursorAtEnd: true,
                 text: displayed()?.replace(/\\s+/g, '') ?? '' } : null }
             });
-            tabsState = { ...tabsState, tabs: tabsState.tabs.map(t => t.id === tabId ? { ...t, cliVersion: '1.0.105', wslSkills: ['review-pr'] } : t) };
+            tabsState = { ...tabsState, tabs: tabsState.tabs.map(t => t.id === tabId ? { ...t, cliVersion: toolsOnlyVersion ?? '1.0.105', wslSkills: ['review-pr'] } : t) };
             syncTabState();
             sessionLastOutputAt.delete(tabId);
             return control;
@@ -11293,9 +11294,9 @@ for (const where of ['host', 'wsl'] as const) {
   }))
 
   test(`Line Ask keeps the pending question and held keys if a real approval appears after paste (${where})`, async () => fixture(async (h, directory) => {
-    const { id, spawn, report, draw, typed, question, read } = await notesPanel(h, directory)
+    const { id, spawn, line, report, draw, typed, question, read } = await notesPanel(h, directory)
     if (where === 'wsl') h.simulateLinuxPrompt(id, async () => null, true)
-    const outcome = question()
+    const outcome = question({ ...line, question: 'Why does it say Do you want to proceed?' })
     await typed()
     await h.request('desktop:write-tab', id, 'my next question')
     const rows = spawn.written[0]!.slice(6, -6).replace(/\s+/g, ' ').match(/.{1,70}/g)!
@@ -11303,6 +11304,7 @@ for (const where of ['host', 'wsl'] as const) {
     const result = await outcome
     assert.ok(result.result === 'unconfirmed' && result.typed)
     assert.equal(spawn.written.length, 1, 'no Enter or Ctrl+C')
+    assert.equal((await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.status, 'approval-needed')
     assert.equal(await h.request('desktop:unsent-input', id), 'my next question')
     const [note] = (await read()).notes
     assert.equal(note!.thread[0]!.deliveryState, 'prepared')
@@ -11311,19 +11313,109 @@ for (const where of ['host', 'wsl'] as const) {
     assert.equal((await read()).notes[0]!.thread[0]?.status, 'answered', 'a late helper reply still reaches the line')
   }))
 
-  if (where === 'wsl') test('WSL Line Ask accepts approval-like text only in the verified pasted question', async () => fixture(async (h, directory) => {
-    const { id, spawn, line, draw, typed, question } = await notesPanel(h, directory)
-    h.simulateLinuxPrompt(id, async () => null, true)
-    const outcome = question({ ...line, question: 'Why does it say Do you want to proceed?' })
+  if (where === 'host') test('Line Ask on an idle host distinguishes an old quoted approval from a live one before paste', async () => fixture(async (h, directory) => {
+    const { id, spawn, draw, typed, question } = await notesPanel(h, directory)
+    h.sessionActivity(id, 'idle')
+    const paint = async (outside: string) => {
+      draw([], '/ commands', outside)
+      await pause(150)
+      h.advanceRuleClock(2_000)
+      assert.equal((await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.status, 'approval-needed')
+    }
+    await paint('Allow this command? [y/n]\r\n')
+    assert.equal((await question()).result, 'refused')
+    assert.equal(spawn.written.length, 0)
+    const transcript = 'Why does it say Do you want to proceed?\r\nThat is an old message.\r\n'
+    await paint(transcript)
+    const outcome = question()
     await typed()
-    const pasted = spawn.written[0]!.slice(6, -6).replace(/\s+/g, ' ')
-    const boundary = pasted.indexOf('Do you want to proceed')
-    assert.ok(boundary > 0)
-    const rows = [...pasted.slice(0, boundary).match(/.{1,70}/g)!, ...pasted.slice(boundary).match(/.{1,70}/g)!]
-    draw(rows, '@ files/sessions')
+    const rows = spawn.written[0]!.slice(6, -6).replace(/\s+/g, ' ').match(/.{1,70}/g)!
+    draw(rows.slice(-6), '@ files/sessions', transcript)
     assert.equal((await outcome).result, 'sent')
     assert.deepEqual(spawn.written.slice(1), ['\r'])
   }))
+
+  for (const echo of ['visible', 'delayed', 'split', 'clipped']) {
+    test(`Line Ask verifies a ${echo} approval-like echo before Enter (${where})`, async () => fixture(async (h, directory) => {
+      const { id, spawn, line, draw, typed, question } = await notesPanel(h, directory)
+      if (where === 'wsl') h.simulateLinuxPrompt(id, async () => null, true)
+      const phrase = echo === 'visible' ? 'Does this allow null?' : 'Why does it say Do you want to proceed?'
+      const outcome = question({ ...line, question: phrase + (echo === 'clipped' ? '\n' + 'More context. '.repeat(40) : '') })
+      await typed()
+      const pasted = spawn.written[0]!.slice(6, -6).replace(/\s+/g, ' ')
+      const at = pasted.indexOf(phrase)
+      assert.ok(at > 0)
+      const rows = [...pasted.slice(0, at).match(/.{1,70}/g)!, phrase, ...pasted.slice(at + phrase.length).match(/.{1,70}/g)!]
+      const status = async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.status
+      if (echo === 'visible' || echo === 'delayed') {
+        if (echo === 'delayed') await pause(48)
+        draw(rows, '@ files/sessions')
+      } else {
+        // The raw PTY sees the question before xterm has a complete frame. The next repaint can scroll it out of view.
+        spawn.emitData('\x1b[?2026h')
+        draw([phrase], '@ files/sessions')
+        assert.equal(await status(), 'approval-needed')
+        if (echo === 'split') await pause(150)
+        assert.equal(spawn.written.length, 1)
+        const visible = echo === 'clipped' ? rows.slice(-6) : rows
+        assert.equal(visible.includes(phrase), echo !== 'clipped')
+        draw(visible, '@ files/sessions')
+        spawn.emitData('\x1b[?2026l')
+      }
+      assert.equal((await outcome).result, 'sent')
+      assert.deepEqual(spawn.written.slice(1), ['\r'])
+      assert.equal(await status(), 'running')
+    }))
+  }
+
+  if (where === 'wsl') for (const repaint of ['instant', 'working', 'queued']) {
+    test('WSL Line Ask checks only its own quoted question without a meeting relay, repaint = ' + repaint, async () => fixture(async (h, directory) => {
+      const { id, spawn, line, draw, typed, echo, question } = await notesPanel(h, directory)
+      let digest = '', idle = false, match = false, checks = 0
+      h.simulateLinuxPrompt(id, async options => {
+        checks++
+        assert.equal(options.fresh, true)
+        assert.equal(options.manualDigest, digest)
+        return { identity: '1'.repeat(64), offset: 12, userMessages: 1, version: '1.0.129', mode: null,
+          idle, end: null, tool: false, done: false, takeover: false, recorded: false, ...(match && { manualMatch: true as const }) }
+      }, true, (await import('./wsl-desktop-send.js')).WslPromptRelay, '1.0.129')
+      const outcome = question({ ...line, question: 'Why does it say Do you want to proceed?' })
+      await typed()
+      digest = createHash('sha256').update(spawn.written[0]!.slice(6, -6).trim()).digest('hex')
+      echo()
+      assert.equal((await outcome).result, 'sent')
+      const status = async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.status
+      // A quick answer can skip the working frame. A slow one clears the raw badge's draft suppression first.
+      if (repaint !== 'instant') {
+        spawn.emitData('\x1b[2J\x1b[HWhy does it say Do you want to proceed?\r\n────────\r\n❯ \r\n────────\r\n● Working esc esc edit prompt')
+        await pause(250)
+        assert.equal(await status(), 'approval-needed')
+      }
+      if (repaint === 'queued') await h.request('desktop:write-tab', id, 'a different question\r')
+      draw([], '/ commands', 'Why does it say Do you want to proceed?\r\nAnswer delivered.\r\n')
+      await pause(2150)
+      const tick = async () => { h.desktopSendTick(); await pause(80); return status() }
+      if (repaint === 'queued') {
+        idle = match = true
+        assert.equal(await tick(), 'approval-needed', 'a later submission cannot use the first question’s receipt')
+        assert.equal(checks, 0)
+        assert.deepEqual(spawn.written.slice(1), ['\r', 'a different question\r'])
+        return
+      }
+      assert.equal(await tick(), 'approval-needed', 'the Linux turn is still active')
+      assert.equal(checks, 1, 'check the latest user message on an idle-looking screen')
+      idle = true
+      assert.equal(await tick(), 'approval-needed', 'an idle log alone is insufficient')
+      match = true
+      assert.equal(await tick(), 'running', 'the same question has finished in an empty composer')
+      assert.equal(checks, 3)
+      draw([], '/ commands', 'Allow this command? [y/n]\r\n')
+      await pause(2150)
+      assert.equal(await tick(), 'approval-needed')
+      assert.equal(checks, 3, 'the one-off check does not enable regular workflow polling')
+      assert.deepEqual(spawn.written.slice(1), ['\r'], 'no other input')
+    }))
+  }
 
   if (where === 'wsl') test('WSL desktop sends stop Keep going for a Git note question', async () => fixture(async (h, directory) => {
     const { id, typed, echo, question } = await notesPanel(h, directory)

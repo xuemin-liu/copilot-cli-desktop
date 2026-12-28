@@ -80,6 +80,7 @@ import {
   noteTurn,
   sessionStateOf,
 } from './main-git-runtime.js'
+import { wslQuestionEchoes } from './main-git-notes.js'
 import { noteReviewActivity } from './main-automation.js'
 import { endAutomatic } from './main-followups.js'
 import { knownReviewerSessionIds } from './main-reviewer-tasks.js'
@@ -220,10 +221,13 @@ export function wireSessionEvents(id: string, session: PtySession, awaitingResum
       const workingFrame = draft?.approvalPending && session.screenActivity === 'working' && session.copilotInputFrame
       if (draft?.approvalPending && (session.idleCopilotPrompt === 'empty' || (workingFrame && workingFrame.empty))) {
         const pending = wslPromptRecovery.get(draft)
+        const question = wslQuestionEchoes.get(session)
         const revision = draft.revision
         draft.clearApprovalInput()
         // This empty frame is itself the redraw after the last approval key.
         if (pending?.revision === revision) pending.revision = draft.revision
+        // Clearing the approval tracker is a redraw. Preserve the question only if no keys intervened.
+        if (question?.revision === revision) question.revision = draft.revision
       }
       else if (workingFrame || session.screenActivity === 'idle') draft?.approvalEnded()
     }

@@ -270,6 +270,36 @@ test('a notes request presses Enter once, after a late echo, and then passes the
   assert.deepEqual(h.log, [pasteOf, 'enter', 'release'])
 })
 
+test('a possible approval echo can wait, never submit or hide a recipient change', async () => {
+  const echo: Partial<NotesRequestState> = {
+    tabStatus: 'approval-needed', sessionStatus: 'approval-needed', approvalPending: true, approvalEchoPending: true,
+    composer: shown(notesPrompt),
+  }
+  const h = notesHarness()
+  h.set(echo)
+  h.step(4)
+  assert.deepEqual(h.log, [pasteOf])
+  h.set({ tabStatus: 'running', sessionStatus: 'running', approvalPending: false, approvalEchoPending: false })
+  h.step()
+  assert.deepEqual(await h.outcome, { result: 'sent' })
+  assert.deepEqual(h.log, [pasteOf, 'enter', 'release'])
+
+  const pending = notesHarness({}, 'my draft')
+  pending.set(echo)
+  pending.step(400)
+  assert.deepEqual(await pending.outcome, { result: 'pasted', typed: 'my draft' })
+  assert.deepEqual(pending.log, [pasteOf, 'discard'])
+
+  for (const change of [{ activeOwner: false }, { sameRecipient: false }, { trustBlocked: true }, { dialogOpen: true },
+    { bridgeReady: false }, { turnRunning: true }, { inputTransitionPending: true }, { reservedTurn: true }]) {
+    const moved = notesHarness()
+    moved.set({ ...echo, ...change })
+    moved.step()
+    assert.deepEqual(await moved.outcome, { result: 'changed' })
+    assert.deepEqual(moved.log, [pasteOf, 'discard'])
+  }
+})
+
 test('a PTY write failure releases the hold and preserves the status of an Enter already written', async () => {
   for (const failure of ['paste', 'enter', 'release'] as const) {
     const h = notesHarness({}, 'next', failure)

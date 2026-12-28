@@ -160,28 +160,32 @@ export class PtySession extends EventEmitter {
   get copilotQuestionStep() { return (this.screen ?? this.composerScreen)?.copilotQuestionStep ?? null }
   get copilotInputFrame() { return this.screen?.copilotInputFrame ?? null }
   get copilotApprovalOutsidePrompt(): boolean {
-    const frame = this.copilotInputFrame
+    const frame = (this.screen ?? this.composerScreen)?.copilotInputFrame
     return !!frame && approvalOutsideIdleComposer(frame.outside, frame.controls)
   }
-  /** A verified paste can repaint the transcript as well as the draft. */
-  clearEchoApproval(): boolean {
-    if (this.statusValue !== 'approval-needed' || this.screenActivity !== 'idle') return false
-    const frame = this.copilotInputFrame
-    if (!frame || !detectApprovalPrompt([...frame.body, frame.outside].join('\n'))
-      || approvalOutsideIdleComposer(frame.outside, frame.controls)) return false
+  /** Only after verifying the paste in the idle composer. A long question may already have scrolled out of its box. */
+  clearEchoApproval(verifiedQuestion?: string): boolean {
+    const screen = this.screen ?? (verifiedQuestion ? this.composerScreen : undefined)
+    if (this.statusValue !== 'approval-needed' || screen?.activity !== 'idle' || screen.copilotApprovalVisible) return false
+    const frame = screen.copilotInputFrame
+    if (!frame || approvalOutsideIdleComposer(frame.outside, frame.controls)) return false
+    // A verified paste can repaint earlier transcript text as well as the draft.
+    if (!detectApprovalPrompt([...frame.body, frame.outside].join('\n'))
+      && !(verifiedQuestion && detectApprovalPrompt(verifiedQuestion))) return false
     this.heuristicBuffer = ''
     this.setStatus('running')
     return true
   }
-  /** Called only after a fresh idle Linux log read over a quiet screen. */
+  /** Requires a quiet screen and idle activity from the host monitor or a fresh Linux log read. */
   clearStaleApproval(confirmedReceipt = false): boolean {
-    if (this.statusValue !== 'approval-needed') return false
-    const frame = this.copilotInputFrame
-    if (!frame?.empty || approvalOutsideIdleComposer(frame.outside, frame.controls)) return false
+    const screen = this.screen ?? this.composerScreen
+    if (this.statusValue !== 'approval-needed' || !screen || (this.composerScreen && this.activity !== 'idle')) return false
+    const frame = screen.copilotInputFrame
+    if (!frame?.empty || screen.copilotApprovalVisible || approvalOutsideIdleComposer(frame.outside, frame.controls)) return false
     // A fast reply can skip the sampled working frame. Retire the Enter
     // only after excluding an actual approval and verifying its receipt.
     if (confirmedReceipt) this.confirmEmptyCopilotPrompt()
-    if (this.idleCopilotPrompt !== 'empty') return false
+    if (screen.idleCopilotPrompt !== 'empty') return false
     this.heuristicBuffer = ''
     this.setStatus('running')
     return true
