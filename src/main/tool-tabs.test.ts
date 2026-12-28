@@ -1,10 +1,21 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { dockedNeighbor, dockedReorder, panelButtonLabel, panelTabs, removeToolTab, terminalEnvironmentLabel, toolWindowTabTitle, type ProjectTools, type ToolTab } from './tool-tabs.js'
+import { dockedNeighbor, dockedReorder, latestToolsState, panelButtonLabel, panelTabs, removeToolTab, terminalEnvironmentLabel, toolWindowTabTitle, type ProjectTools, type ToolsState, type ToolTab } from './tool-tabs.js'
 
 const tab = (id: string, detached = false, extra: Partial<ToolTab> = {}): ToolTab => ({ id, kind: 'browser', title: id, ...(detached ? { detached } : {}), ...extra })
 const project = (tabs: ToolTab[], activeId: string | null, extra: Partial<ProjectTools> = {}): ProjectTools =>
   ({ profileId: 'p', browserProfileId: 'b', overrides: 'shared', tabs, activeId, visible: true, width: 420, ...extra })
+
+test('a delayed tools action or initial read cannot undo a newer browser test notification', () => {
+  const initial: ToolsState = { sequence: 1, global: { browserProfileId: 'g', overrides: 'shared', tabs: [] },
+    projects: [project([tab('a'), tab('b')], 'b')], connections: [] }
+  const running = { ...initial, sequence: 2, projects: [project([tab('a', false, { browserTest: { sessionId: 's1' } }), tab('b')], 'b')] }
+  const stopped = { ...initial, sequence: 3 }
+  assert.equal(latestToolsState(initial, running), running)
+  assert.equal(latestToolsState(running, initial), running)
+  assert.equal(latestToolsState(running, stopped), stopped)
+  assert.equal(latestToolsState(stopped, running), stopped)
+})
 
 test('renaming a terminal cannot hide its environment or change its runtime distribution', () => {
   const host = tab('host', true, { kind: 'local', windowsShell: true, label: 'Build' })

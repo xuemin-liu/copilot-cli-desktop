@@ -15,6 +15,7 @@ import type { BrowserBounds, BrowserDebugState, BrowserNetworkEntry, BrowserView
 import { restorableUrl, sanitizedHeaders, sanitizedText, sanitizedUrl } from './browser-privacy.js'
 import { readableUrl } from './browser-read-privacy.js'
 import { BrowserReader, type BrowserCursor } from './browser-reader.js'
+import { browserTestLabel } from './browser-test-activity.js'
 import { BROWSER_READ_COMMANDS, browserReadMethod, validateBrowserReadCommand } from '../cli/browser-read-command.js'
 import { MAX_BASELINE_BYTES, MAX_TEST_BYTES, MAX_TEST_IMAGES, MAX_TEST_REQUEST_BYTES } from './browser-test-plan.js'
 import { replaceDevtoolsPreferencesScript, type DevtoolsPreferences } from './browser-devtools-settings.js'
@@ -248,7 +249,7 @@ export class BrowserDebug {
   }
 
   constructor(private owner: BrowserWindow, private readonly settingsPath: string,
-    options: { endpointPath?: string; partition?: string; devtoolsPartition?: string; reportError?: (message: string) => void; approveInteraction?: (description: string) => Promise<boolean>; approvePermission?: (description: string) => Promise<boolean>; tabId?: string; history?: BrowserHistory; sitePermissions?: SitePermissions; zoom?: BrowserZoom; notify?: (name: 'find' | 'find-close') => void; onAppShortcut?: (name: 'git-toggle' | 'close-window', pageId: number) => boolean; showMenu?: (menu: Menu, window: BaseWindow) => void; confirmLeave?: (window: BaseWindow) => Promise<boolean>; popupWindows?: () => boolean; projectMode?: boolean; panelAllowsPage?: (pageId: number) => boolean; changed?: () => void; canCreatePage?: () => string | null; onNewTab?: (pageId: number) => void; onPopup?: (id: number, openerId: number) => void; onReturnToPanel?: (pageId: number) => void | Promise<void>; onPageFocus?: (pageId: number) => void; recordControl?: WindowRecordControl } = {}) {
+    options: { endpointPath?: string; partition?: string; devtoolsPartition?: string; reportError?: (message: string) => void; approveInteraction?: (description: string) => Promise<boolean>; approvePermission?: (description: string) => Promise<boolean>; tabId?: string; history?: BrowserHistory; sitePermissions?: SitePermissions; zoom?: BrowserZoom; notify?: (name: 'find' | 'find-close') => void; onAppShortcut?: (name: 'git-toggle' | 'close-window', pageId: number) => boolean; showMenu?: (menu: Menu, window: BaseWindow) => void; confirmLeave?: (window: BaseWindow) => Promise<boolean>; popupWindows?: () => boolean; projectMode?: boolean; panelAllowsPage?: (pageId: number) => boolean; changed?: () => void; testActivityChanged?: () => void; canCreatePage?: () => string | null; onNewTab?: (pageId: number) => void; onPopup?: (id: number, openerId: number) => void; onReturnToPanel?: (pageId: number) => void | Promise<void>; onPageFocus?: (pageId: number) => void; recordControl?: WindowRecordControl } = {}) {
     this.projectMode = options.projectMode === true
     this.changed = () => {
       if (!this.disposed) queueMicrotask(() => {
@@ -296,6 +297,13 @@ export class BrowserDebug {
       return signal.aborted ? null : response === 1
     }
     this.reader = new BrowserReader({ pages: () => [...this.pages.values()].map(page => page.contents),
+      // A stop can be part of a selection change. Let it finish before taking snapshots, and
+      // bypass changed() so a transient indicator never reconciles or saves browser tabs.
+      testActivityChanged: () => queueMicrotask(() => {
+        if (this.disposed) return
+        this.syncWindows()
+        options.testActivityChanged?.()
+      }),
       panelAllowsPage: this.panelAllowsPage,
       opener: id => this.pages.get(id)?.opener ?? null,
       active: () => this.activePageId, select: id => { this.selectPage(id) }, owner: id => this.pages.get(id)?.window ?? this.owner,
@@ -461,6 +469,8 @@ export class BrowserDebug {
   }
 
   get readerBusy(): boolean { return this.reader.isBusy }
+
+  get testActivity() { return this.reader.testActivity }
 
   get windowMoveBusy(): boolean {
     return this.recording !== null || this.pendingClose.size > 0 || this.reader.windowMoveBusy
@@ -1014,7 +1024,9 @@ export class BrowserDebug {
     if (height !== chrome.height) { chrome.height = height; chrome.fit() }
     chrome.toolbar.review(review)
     const url = shownUrl(page)
+    const test = this.testActivity
     chrome.toolbar.update({ url, canGoBack: history.canGoBack(), canGoForward: history.canGoForward(),
+      testLabel: test?.pageId === page.contents.id ? browserTestLabel(test.session?.title()) : null,
       loading: page.loading, devtools: page.toolsHost === 'window', addressError: chrome.addressError,
       controlsOpen: chrome.controlsOpen, certificateBypass: !warning && certificateExceptions(page.contents.session).coversHost(url),
       zoomFactor: page.contents.getZoomFactor(), recording, notice: chrome.notice, moveBusy: chrome.reviewBusy,

@@ -1,5 +1,5 @@
 import { insertIntoPrompt } from './prompt-insert.js'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import type { FormEvent, JSX } from 'react'
 import { MessageCircle } from 'lucide-react'
 import type { DesktopSessionTab, DesktopState, FanOutResult, SessionHistoryEntry, SessionWorktreeInfo } from '../main/types.js'
@@ -24,7 +24,7 @@ import { DetachedSessionChatDock, SessionChatPanel, SESSION_CHAT_TOOL_ID } from 
 import { flushGitDrafts } from './git-drafts.js'
 import { flushTerminalHandoff } from './tool-terminal-handoff.js'
 import { ToolPanelWorkspace } from './components/ToolPanelWorkspace.js'
-import { panelTabs, panelButtonLabel, type ToolsAction, type ToolsState } from '../main/tool-tabs.js'
+import { latestToolsState, panelTabs, panelButtonLabel, type ToolsAction } from '../main/tool-tabs.js'
 import { readToolDockPreferences } from './tool-dock-state.js'
 import { OperationError } from './components/OperationError.js'
 import { MeetingStrip, type StripDock } from './components/MeetingStrip.js'
@@ -147,7 +147,7 @@ export function App(): JSX.Element {
   closeConfirmRef.current = closeConfirm
   const pendingCloseFocusRef = useRef<{ tabId: string; source: SessionCloseSource } | null>(null)
   const nextCloseRequestId = useRef(1)
-  const [tools, setTools] = useState<ToolsState>({ global: { browserProfileId: '', overrides: 'shared', tabs: [] }, projects: [], connections: [] })
+  const [tools, setTools] = useReducer(latestToolsState, { sequence: 0, global: { browserProfileId: '', overrides: 'shared', tabs: [] }, projects: [], connections: [] })
   const toolsProject = tools.projects.find(project => project.profileId === state.activeProfileId)
   const globalToolTabs = state.windowSessionId || toolsProject?.documentPanel ? [] : tools.global.tabs
   const projectPanel = toolsProject && { ...toolsProject, tabs: panelTabs(toolsProject, globalToolTabs) }
