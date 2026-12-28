@@ -1328,6 +1328,94 @@ for(const when of ['during a tick','idle','missed notification','stopped'] as co
     assert.equal(passes,when==='stopped'?1:2)
   }))
 
+for(const refused of [false,true])test('an issue already starting cannot claim priority twice or wake the scheduler repeatedly, refused='+refused,async t=>fixture(async h=>{
+  const {pool,add,assign,attempts}=deliveryQueue(h)
+  const manual=await add('manual',3,false)
+  const older=await add('older',3)
+  assign(1)
+  await h.store.tick()
+  await add('younger',3)
+  h.advance(1)
+  assign(2)
+  await h.store.tick()
+  // Run younger first. The other copy of issue 1 would leave fewer than three seats for issue 2.
+  h.store.setLimits(older.id,older.revision,'',1,1,true)
+  pool.free=8
+  let finish!:()=>void,passes=0
+  const launch=h.host.launch
+  h.host.launch=async(...args)=>{
+    if(args[0].id===manual.id){
+      await new Promise<void>(resolve=>{finish=resolve})
+      if(refused)throw new AutomationLaunchRefused('Git unavailable')
+    }
+    return launch(...args)
+  }
+  h.host.closeCompleted=async()=>{passes++}
+  const flush=()=>new Promise<void>(resolve=>setImmediate(resolve))
+  t.mock.timers.enable({apis:['setTimeout']})
+  const first=h.store.startPreview(h.store.previews().find(p=>p.ruleId===manual.id)!.id)
+  await flush()
+  try{
+    h.store.start()
+    await flush()
+    const reads=h.reads()
+    t.mock.timers.tick(1)
+    await flush()
+    assert.equal(passes,1)
+    assert.equal(h.reads(),reads)
+    assert.deepEqual(attempts,['younger/2'])
+  }finally{finish();await first}
+  // A refusal gives the claim back immediately. A successful start leaves cleanup to the normal pass.
+  t.mock.timers.tick(refused?1:9999)
+  await flush()
+  assert.equal(passes,2)
+  assert.deepEqual(attempts,['younger/2',refused?'older/1':'manual/1'])
+  assert.equal(h.store.previews().find(p=>p.ruleId===older.id)!.state,refused?'started':'overlap')
+  assert.equal(h.store.rules().find(r=>r.id===older.id)!.dayLaunches,refused?1:0)
+}))
+
+for(const mode of ['native','parallel','manual'] as const)
+  test('a successful '+mode+' delivery does not wake another on an unrelated broadcast',async t=>fixture(async h=>{
+    const {pool,add,assign,attempts}=deliveryQueue(h)
+    if(mode==='parallel')h.host.source=async project=>({api:h.host.api,owner:(project==='one'?'1':'2').repeat(64)})
+    const one=await add('one',2,mode!=='manual')
+    assign(1)
+    await h.store.tick()
+    await add('two')
+    h.advance(1)
+    assign(2)
+    await h.store.tick()
+    const flush=()=>new Promise<void>(resolve=>setImmediate(resolve))
+    t.mock.timers.enable({apis:['setTimeout']})
+    pool.free=2
+    let finish!:()=>void
+    const launch=h.host.launch
+    h.host.launch=async(...args)=>{
+      if(args[0].id===one.id)await new Promise<void>(resolve=>{finish=resolve})
+      return launch(...args)
+    }
+    const manual=mode==='manual'?h.store.startPreview(h.store.previews().find(p=>p.ruleId===one.id)!.id):undefined
+    await flush()
+    h.store.start()
+    await flush()
+    finish()
+    await manual
+    await flush()
+    assert.deepEqual(attempts,['one/1'])
+    h.store.reviewerCapacityChanged()
+    t.mock.timers.tick(1)
+    await flush()
+    assert.deepEqual(attempts,['one/1'])
+    // Real capacity increases can wake a waiter. A missed notification still has the normal timer.
+    if(mode==='parallel'){
+      pool.free=4
+      h.store.reviewerCapacityChanged()
+      t.mock.timers.tick(1)
+    }else t.mock.timers.tick(9999)
+    await flush()
+    assert.deepEqual(attempts,['one/1','two/2'])
+  }))
+
 test('a manual setup that refuses wakes automatic work waiting on its reviewer hold',async t=>fixture(async h=>{
   const {pool,add,assign,attempts}=deliveryQueue(h)
   await add('manual',2,false)

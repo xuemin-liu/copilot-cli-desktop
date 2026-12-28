@@ -120,6 +120,7 @@ export class WorkflowAutomations {
   private readonly queuedDeliveries=new Map<string,AutomationPreview>()
   private yieldedSeats=Infinity
   private waitingSeats=Infinity
+  private observedReviewerSlots=Infinity
   private running=false
   private wakePending=false
   /** The last reading of open pull requests that is under way or waiting, by repository. */
@@ -444,13 +445,20 @@ export class WorkflowAutomations {
     this.timer=null
     this.wakePending=false
     this.waitingSeats=Infinity
+    this.observedReviewerSlots=Infinity
     try{await this.tick()}catch{if(!this.stopped){this.failed=true;this.host.changed()}}
     if(!this.stopped&&!this.failed)this.schedule(this.wakePending?0:10000)
   }
-  /** Broadcasts can run inside a database transaction. Never enter the scheduler inline. */
-  reviewerCapacityChanged():void {
+  /** Broadcasts also fire on unrelated UI activity. Only a real increase or an unused hold can wake work. */
+  reviewerCapacityChanged():void {this.wakeForReviewers(false)}
+  private wakeForReviewers(releasedHold:boolean):void {
     if(!this.running||this.stopped||this.failed||this.wakePending||this.waitingSeats===Infinity||!this.host.reviewers)return
-    if(this.host.reviewers.available()-this.heldSeats-this.admittedThisTick<this.waitingSeats)return
+    const available=this.host.reviewers.available()
+    const increased=available>this.observedReviewerSlots
+    this.observedReviewerSlots=available
+    if(!releasedHold&&!increased)return
+    if(available-this.heldSeats-this.admittedThisTick<this.waitingSeats)return
+    // Broadcasts can run inside a database transaction. Never enter the scheduler inline.
     this.wakePending=true
     if(this.timer)this.schedule(0)
   }
@@ -476,6 +484,10 @@ export class WorkflowAutomations {
     if(manual)throw new Error(`This rule has started ${rule.dayLaunches} sessions today. It can start this one tomorrow.`)
     return true
   }
+  private sourceStarting(key:string):boolean {
+    for(const start of this.starting)if(start.key===key)return true
+    return false
+  }
   private freeDeliveryWorkers(projectId:string):number {
     let slots=this.projectLimits(projectId).limit-(this.host.capacity?.(projectId).active??0)
     for(const hold of this.reviewerHolds.values()){
@@ -494,6 +506,7 @@ export class WorkflowAutomations {
     for(const older of this.queuedDeliveries.values()){
       if(older.id===preview.id||older.createdAt>preview.createdAt)break
       if(older.ruleId===preview.ruleId||(this.nextLaunch.get(older.id)??0)>now||(this.sourceRetryAt.get(older.ruleId)??0)>now)continue
+      if(this.sourceStarting(older.key))continue
       let demand=demands.get(older.ruleId)
       if(!demand){
         const rule=rules.find(r=>r.id===older.ruleId)
@@ -521,13 +534,17 @@ export class WorkflowAutomations {
   private holdReviewers(pool:DeliveryReviewers,rule:AutomationRule,preview:AutomationPreview,manual:boolean):ReviewerHold {
     const seats=pool.required(rule.projectId)
     if(typeof seats==='string')throw new AutomationLaunchRefused(seats)
-    // Register before the preview write broadcasts state. Successful starts in this pass
-    // expire silently at tick end, so they alone must never arm an immediate retry.
+    // Record the pool itself before broadcasting the refusal. Finishing a successful
+    // setup removes its temporary hold without making any new reviewer slots available.
     const check=(own:number)=>{
-      const available=pool.available()-this.heldSeats+own
-      if(available<seats&&rule.mode==='automatic')this.waitingSeats=Math.min(this.waitingSeats,seats)
-      if(available-this.admittedThisTick<seats)throw new ReviewerCapacityRefused(seats)
-      return available-this.admittedThisTick
+      const available=pool.available()
+      const free=available-this.heldSeats+own-this.admittedThisTick
+      if(free>=seats)return free
+      if(rule.mode==='automatic'){
+        this.waitingSeats=Math.min(this.waitingSeats,seats)
+        this.observedReviewerSlots=available
+      }
+      throw new ReviewerCapacityRefused(seats)
     }
     const free=check(0)
     if(!manual&&!this.fitsInTurn(rule.projectId,preview,seats,free,pool)){
@@ -552,6 +569,12 @@ export class WorkflowAutomations {
     }
     if(!manual&&(this.sourceRetryAt.get(rule.id)??0)>this.now())return
     if(!manual&&(this.nextLaunch.get(preview.id)??0)>this.now())return
+    // A competing launch may refund its claim. Wait for that release without holding a second group.
+    if(!manual&&rule.delivery&&this.sourceStarting(preview.key)){
+      const seats=this.host.reviewers?.required(rule.projectId)
+      if(typeof seats==='number')this.waitingSeats=Math.min(this.waitingSeats,seats)
+      return
+    }
     if(this.atDailyLimit(rule,preview,Math.floor(this.now()/UTC_DAY),manual))return
     const clearedLimit=preview.waitUntil!==undefined
     if(clearedLimit){const {waitUntil:_waited,...rest}=preview;preview=rest}
@@ -577,7 +600,7 @@ export class WorkflowAutomations {
         }else{
           // The older preview may have gone stale or been cancelled before spending its turn.
           this.waitingSeats=Math.min(this.waitingSeats,this.yieldedSeats)
-          this.reviewerCapacityChanged()
+          this.wakeForReviewers(true)
         }
       }
     }
@@ -608,7 +631,7 @@ export class WorkflowAutomations {
     }
     // A competing launch may still refund its reservation. Leave this preview eligible
     // until the owner either commits (including an uncertain start) or releases it.
-    if([...this.starting].some(start=>start.key===event.key)){
+    if(this.sourceStarting(event.key)){
       if(manual)throw new Error('Another rule is starting this source. Try again when it finishes.')
       return
     }
