@@ -57,7 +57,19 @@ worktree, and one fetch and one push URL that both match the rule. If Desktop ha
 `origin/<default branch>` is an alias for another branch, it refuses to start, because the fetch would change that branch. So
 such a project can start until the default branch moves on. Desktop also refuses if a partial clone lacks files of the commit.
 So a partial clone with a sparse checkout cannot be used, because files outside its folders are missing.
-A refused start is refunded and the preview shows the reason. In Automatic, it is tried again every two minutes.
+A refused start is refunded and the preview shows the reason. In Automatic, most refusals retry after two minutes.
+
+**Waiting for reviewers.** Before preparing a local or WSL issue delivery, Desktop checks whether the entire
+workspace reviewer group fits in the shared pool used by meetings and pull request reviews. If it doesn't fit,
+the issue stays in Preview without using a start. Automatic rules check again when enough seats become available,
+with a fallback on the next scheduler pass (normally every ten seconds). A Preview-mode rule still needs **Start**.
+These notifications don't shorten GitHub or other error delays.
+
+Older eligible issues get priority across rules. A smaller group can go first while a larger one doesn't fit,
+so a large group may wait a long time. Desktop counts concurrent starts and groups already started during the
+same pass, and checks again before creating a worktree. This doesn't reserve seats for a future meeting.
+Another pass or another review may use those seats before the agent opens its meeting. The meeting checks
+capacity again and requires the full group.
 
 **When the default branch moves later.** Other work can merge while a session runs. If its pull request then conflicts, or
 the repository requires up-to-date branches, the session merges the default branch into its own branch, resolves the conflict,
@@ -236,7 +248,8 @@ A durable source owner prevents overlapping rules or revisions from launching th
 after restart. A possibly interrupted launch becomes Uncertain and never automatically retries. Inspect Tasks, sessions
 and worktrees to recover that work manually. No cleanup operation deletes those resources. Source owner tombstones
 are released, and the budget refunded, when the host proves it refused before creating a session or checkout. That
-preview stays retryable with a redacted reason; automatic retries back off for two minutes. Other failures remain uncertain.
+preview stays retryable with a redacted reason. Automatic retries back off for two minutes except when waiting
+for reviewer seats as described above. Other failures remain uncertain.
 Source owner keys survive preview deletion. Desktop keeps one latest observation per source for each rule's
 current baseline. These small records grow with distinct sources on disk. A new baseline replaces the rule's
 observations. Desktop accepts up to five rules and keeps up to 1,000 previews per project. It prunes ordinary

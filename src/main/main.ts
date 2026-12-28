@@ -1249,6 +1249,7 @@ export const workflowNotifications: WorkflowNotifications=new WorkflowNotificati
 export function broadcastState(): void {
   // A periodic notification must not expose a partially reloaded tab list. Migration publishes once it unlocks.
   if (migrationService?.exclusive) return
+  automations?.reviewerCapacityChanged()
   activeFocusedPeekTabId()
   for (const preview of terminalPullRequests.values()) if (!preview.current()) preview.controller.abort()
   const { main } = visibleSessionTabs(tabsState)

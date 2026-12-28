@@ -216,19 +216,29 @@ export interface WslReviewPin {
 
 export interface MeetingRoster { reviewers: ResolvedReviewer[]; allowAll: boolean }
 
-export async function meetingRoster(profile: WorkspaceProfile, linux = false): Promise<MeetingRoster> {
+/** Reading the configured group does not need a CLI or its model catalog. */
+export function meetingEntries(profile: WorkspaceProfile) {
   const error = emptyReviewerOverrideError(profile)
-  if (error) throw new MeetingReviewerError(error)
+  if (error) return error
   const { entries } = workspaceReviewerList(profile, desktopConfig.reviewerEntries)
-  if (!entries.length) throw new MeetingReviewerError('Choose at least one reviewer in Settings.')
+  return entries.length ? entries : 'Choose at least one reviewer in Settings.'
+}
+
+export async function meetingRoster(profile: WorkspaceProfile, linux = false): Promise<MeetingRoster> {
+  const entries = meetingEntries(profile)
+  if (typeof entries === 'string') throw new MeetingReviewerError(entries)
   const allowAll = desktopConfig.reviewerAllowAll
   const reviewers = await resolveReviewerEntries(entries, profile, linux ? async () => [] : getModelCatalog)
   return { reviewers, allowAll }
 }
 
+export function availableReviewerSlots(): number {
+  return MAX_TEMP_REVIEWER_TABS - hiddenReviewerSlotsInUse()
+}
+
 export function meetingCapacityError(count: number, used: number): string | null {
-  const slots = hiddenReviewerSlotsInUse()
-  if (slots + count > MAX_TEMP_REVIEWER_TABS) return `${slots} of ${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are in use, and ${count} more are needed.`
+  const free = availableReviewerSlots()
+  if (count > free) return `${MAX_TEMP_REVIEWER_TABS - free} of ${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are in use, and ${count} more are needed.`
   if (used + count > MAX_MEETING_PARTICIPANTS) return `A meeting takes at most ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`
   return null
 }

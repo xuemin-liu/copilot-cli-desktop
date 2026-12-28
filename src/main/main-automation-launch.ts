@@ -36,6 +36,8 @@ import {
   AutomationLaunchRefused,
   type AutomationPreview,
   type AutomationRule,
+  type DeliveryReviewers,
+  ReviewerCapacityRefused,
   WorkflowAutomations,
 } from './workflow-automations.js'
 import {
@@ -54,11 +56,21 @@ import type { PtySession } from './pty-session.js'
 import { configureAntigravityMeetingMcp } from './antigravity-mcp.js'
 import { worktreeNameFor } from './session-store-discovery.js'
 import { createOtherCliWorktree } from './session-worktree-launch.js'
-import type { MeetingDelivery } from './meeting.js'
+import {
+  MAX_MEETING_PARTICIPANTS,
+  type MeetingDelivery,
+} from './meeting.js'
 import { resolveLinkedWorktree } from './git-discovery.js'
-import { regularTabCount } from './session-tab-machine.js'
-import { reviewSettings } from './main-wsl-meetings.js'
-import { meetingPreflight } from './main-meeting-reviewers.js'
+import {
+  MAX_TEMP_REVIEWER_TABS,
+  regularTabCount,
+} from './session-tab-machine.js'
+import {
+  availableReviewerSlots,
+  meetingEntries,
+  meetingRoster,
+  reviewSettings,
+} from './main-wsl-meetings.js'
 import { newMeetingTabTag } from './main-other-cli.js'
 import { COPILOT_MAINTENANCE_BLOCKS_SESSIONS } from './main-settings-windows.js'
 import {
@@ -145,12 +157,42 @@ export function automationViews():{rules:AutomationRule[];previews:AutomationPre
   catch {setAutomationError('Automation history is unavailable; automatic work is disabled.');automations?.stop();return {rules:[],previews:[]}}
 }
 
+export const deliveryReviewers: DeliveryReviewers = {
+  available: () => availableReviewerSlots(),
+  required(projectId) {
+    const workspace = desktopConfig.profiles.find(p => p.id === projectId)
+    if (!workspace) return 'Select an existing workspace'
+    const entries = meetingEntries(workspace)
+    if (typeof entries === 'string') return entries
+    const maximum = Math.min(MAX_TEMP_REVIEWER_TABS, MAX_MEETING_PARTICIPANTS)
+    return entries.length > maximum ? `Issue delivery supports at most ${maximum} reviewers.` : entries.length
+  },
+}
+
+/** Pin the workspace settings across asynchronous setup, including WSL's separate Git preflight. */
+export function deliveryReviewerGuard(projectId: string, check?: () => void): () => void {
+  const workspace = desktopConfig.profiles.find(p => p.id === projectId)
+  if (!workspace) throw new AutomationLaunchRefused('Select an existing workspace')
+  const settings = reviewSettings(workspace)
+  const verify = () => {
+    const latest = desktopConfig.profiles.find(p => p.id === projectId)
+    if (!latest || reviewSettings(latest) !== settings) throw new AutomationLaunchRefused('Reviewer settings changed. Try again.')
+    if (check) return check()
+    const seats = deliveryReviewers.required(projectId)
+    if (typeof seats === 'string') throw new AutomationLaunchRefused(seats)
+    if (seats > deliveryReviewers.available()) throw new ReviewerCapacityRefused(seats)
+  }
+  verify()
+  return verify
+}
+
 export function openAutomations():WorkflowAutomations {
   if(automations)return automations
   if(!deliveryJournal||deliveryError||!workflows())throw new Error('Workflow storage is unavailable')
   let apiPromise:ReturnType<typeof githubCliApi>|null=null
   const controller=new WorkflowAutomations(join(app.getPath('userData'),'workflow-automations.sqlite'),{
     source:projectSource,
+    reviewers:deliveryReviewers,
     api:async(path,paged)=>{apiPromise??=githubCliApi(app.getPath('userData'));try{return await (await apiPromise)(path,paged)}catch(error){apiPromise=null;throw error}},
     changed:()=>broadcastState(),interrupt:interruptAutomaticProject,scopeKey:automationScope,ready:automaticProjectReady,
     capacity:projectId=>({active:automaticSlots(projectId).size,tabLimit:desktopConfig.maxSessionTabs}),
@@ -197,9 +239,10 @@ export function restoreDeliveryMarkers(controller:WorkflowAutomations|null):void
   }
 }
 
-export async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, event:AutomationEvent, authorized:()=>boolean, reserve?:ReserveAutomationWorktree) {
+export async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, event:AutomationEvent, authorized:()=>boolean, reserve?:ReserveAutomationWorktree, checkReviewers?:()=>void) {
   const {projectId, repository} = rule
   const {cli} = delivery
+  const verifyReviewers = deliveryReviewerGuard(projectId, checkReviewers)
   const runner = await meetingGitRunner()
   const current = () => authorized() && !shuttingDown() && !migrationService?.exclusive
   if (!runner || rule.template !== 'assigned-issue' || !current()) throw new AutomationLaunchRefused('Issue delivery is unavailable')
@@ -239,17 +282,15 @@ export async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDel
       throw new AutomationLaunchRefused('Check Antigravity MCP settings. Enable copilot-meeting at the running Desktop address or let Desktop manage the entry.')
     }
   }
-  // Meetings use the workspace's full reviewer configuration, including an explicitly empty override.
+  // Resolve the same group as meetingPreflight. Keep model errors separate from a seat shortage.
   const workspace = desktopConfig.profiles.find(p => p.id === projectId)
   if (!workspace) throw new AutomationLaunchRefused('Select an existing local workspace')
-  const settings = reviewSettings(workspace)
-  const problem = await meetingPreflight(workspace, false)
-  if (problem) throw new AutomationLaunchRefused(problem)
-  const latest = desktopConfig.profiles.find(p => p.id === projectId)
-  if (!latest || reviewSettings(latest) !== settings) throw new AutomationLaunchRefused('Reviewer settings changed. Try again.')
+  try { await meetingRoster(workspace) }
+  catch (error) { throw new AutomationLaunchRefused(error instanceof Error ? error.message : 'Could not resolve reviewers.') }
   if (!current() || !automaticProjectReady(projectId)) throw new AutomationLaunchRefused('Automatic work is paused or busy')
   // Keep maintenance out between this check and the session's own launch guard, including worktree creation.
   if (cli === 'copilot' && copilotBeingReplaced) throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
+  verifyReviewers()
   const pending=beginAutomaticLaunch(projectId)
   if (cli === 'copilot') setPendingSessionCreations(pendingSessionCreations + 1)
   // From here onward even a failure might have created a checkout. Never refund or retry it automatically.
