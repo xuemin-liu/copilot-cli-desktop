@@ -58,11 +58,12 @@ export function GitNotesOverviewView({ overview, onOpen, onClearSummary }: {
   </>
 }
 
-/** What all uncommitted changes do, for someone who reads this before (or instead of) the files. */
-export function GitNotesOverview({ profileId, repoId, folder, changeCount, refreshKey, active, busy, unavailable, targetTitle, onExplain, onOpen }: {
+/** What all uncommitted changes, or those of one commit, do, for someone who reads this before (or instead of) the files. */
+export function GitNotesOverview({ profileId, repoId, folder, commit, changeCount, refreshKey, active, busy, unavailable, targetTitle, onExplain, onOpen }: {
   profileId: string
   repoId: string
   folder: string
+  commit?: string
   changeCount: number
   /** Changes whenever the files do. */
   refreshKey: string
@@ -106,8 +107,8 @@ export function GitNotesOverview({ profileId, repoId, folder, changeCount, refre
     return () => clearTimeout(timer)
   }, [automatic, read, refreshKey, reload])
   useEffect(() => window.copilotDesktop.onGitNotesChanged?.(payload => {
-    if (payload.profileId === profileId && payload.repoFolder === folder) setReload({})
-  }), [profileId, folder])
+    if (payload.profileId === profileId && payload.repoFolder === folder && payload.commit === commit) setReload({})
+  }), [profileId, folder, commit])
   const clearSummary = (): void => {
     void window.copilotDesktop.gitNotesClearSummary(profileId, repoId).catch(cause => setError(errorMessage(cause)))
   }
@@ -116,8 +117,8 @@ export function GitNotesOverview({ profileId, repoId, folder, changeCount, refre
       <div className="git-notes-overview-head">
         <strong>What changed</strong>
         <button type="button" className="git-notes-explain-all" disabled={!!unavailable || busy} onClick={onExplain}
-          title={unavailable ?? `Ask “${targetTitle}” for a summary and for notes on every uncommitted change`}>
-          {busy ? 'Asking…' : 'Explain all changes'}
+          title={unavailable ?? `Ask “${targetTitle}” for a summary and for notes on every ${commit ? 'change in this commit' : 'uncommitted change'}`}>
+          {busy ? 'Asking…' : commit ? 'Explain this commit' : 'Explain all changes'}
         </button>
         {!automatic && active && <button type="button" onClick={() => setAsked(true)}>Check {changeCount} files</button>}
         {overview?.files.some(file => file.reason === 'not-checked') && !reading && <button type="button" onClick={() => setReload({})}>Check again</button>}

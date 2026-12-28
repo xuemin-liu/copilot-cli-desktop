@@ -1,6 +1,6 @@
 import { readdir, readFile, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { GitDiffNotesService, gitCommitNotesFolder, parseGitNotesRequest, type GitDiffNotesDeps } from './git-diff-notes.js'
+import { GitDiffNotesService, gitCommitNotesFolder, parseGitNotesRequest, type GitDiffContextReport, type GitDiffNotesDeps } from './git-diff-notes.js'
 import type { GitCommitDetails, GitEntryView, GitNotesDiff, GitRepoStatusView, GitRepoSummary } from './git-types.js'
 
 /** Older commits lose their explanations first. One with a conversation is never removed. */
@@ -118,7 +118,7 @@ export class GitCommitNotes {
         } finally { reader.release() }
       }
     }
-    if (request.action === 'reply' && !await this.working.holdsNote(profileId, request.noteId)) {
+    if ('noteId' in request && contextId === undefined && !await this.working.holdsNote(profileId, request.noteId)) {
       const commit = await this.withNote(profileId, request.noteId)
       if (commit) return commit.handleCliRequest(sessionId, profileId, ownerId, rawRequest)
     }
@@ -156,6 +156,14 @@ export class GitCommitNotes {
       await rm(path, { force: true }).catch(() => undefined)
       extra--
     }
+  }
+
+  /** A Git tab shows one diff at a time, of a commit or of uncommitted changes. */
+  reportDiffContext(senderId: number, report: GitDiffContextReport | null, target: { profileId: string; toolTabId: string }, oid: string | null): void {
+    const shown = report === null ? null : oid === null ? this.working : this.at(target.profileId, oid)
+    if (shown !== this.working) this.working.reportDiffContext(senderId, null, target)
+    this.each(notes => { if (notes !== shown) notes.reportDiffContext(senderId, null, target) }, target.profileId)
+    if (report) shown?.reportDiffContext(senderId, report)
   }
 
   private each(work: (notes: GitDiffNotesService) => void, profileId?: string): void {

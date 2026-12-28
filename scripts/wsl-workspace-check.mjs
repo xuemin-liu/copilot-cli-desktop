@@ -78,6 +78,10 @@ function fixture() {
     const file = base + '/copilot-home/' + process.argv[4] + '.json'
     return process.stdout.write(fs.existsSync(file) ? fs.readFileSync(file) : '')
   }
+  if (action === 'commit-all') {
+    git('add', '-A')
+    return git('commit', '-qm', 'Commit of the notes check')
+  }
   if (action === 'create') {
     try {
       fs.mkdirSync(root)
@@ -971,7 +975,7 @@ if (!process.versions.electron) {
     await click('.git-review .primary-button:enabled')
     await click('.git-group[aria-label="Changes"] .git-entry[title^="A.txt"]')
     if (gitQuestions) {
-      return checkDiffQuestions(win, tab.id, [
+      return checkDiffQuestions(win, tab.id, () => linux('commit-all', temporary), [
         { command: '/new', conversation: true }, { command: '/clear', conversation: true }, { command: '/cwd Nested' },
       ], () => JSON.parse(linux('conversations', temporary)))
     }

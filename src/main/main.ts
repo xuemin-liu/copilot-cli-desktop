@@ -543,8 +543,8 @@ import {
   switchSource,
 } from './main-agent-switch.js'
 import {
-  gitDiffNotes,
-  gitDiffNotesService,
+  gitCommitNotes,
+  gitNotesStores,
 } from './main-git-notes.js'
 import './main-file-tabs.js'
 import {
@@ -975,8 +975,8 @@ export function projectTools(): ProjectToolService {
       return deliverPromptToSession(window, profileId, sessionId, paste, current, write => { write(); return null })
     },
     saveRecording: (window, name, json) => saveBrowserRecording(window, name, json),
-    gitNotesAction: (sessionId, profileId, ownerId, request) => gitDiffNotes().handleCliRequest(sessionId, profileId, ownerId, request),
-    bridgeStopped: sessionId => gitDiffNotesService?.endSession(sessionId),
+    gitNotesAction: (sessionId, profileId, ownerId, request) => gitCommitNotes().handleCliRequest(sessionId, profileId, ownerId, request),
+    bridgeStopped: sessionId => gitNotesStores?.endSession(sessionId),
     windows: {
       open: (profileId, tab, atCursor) => { toolWindows.open(profileId, tab, atCursor) }, close: id => toolWindows.close(id), focus: id => toolWindows.focus(id), window: id => toolWindows.window(id),
       flush: async id => {
@@ -2273,7 +2273,7 @@ registerGitIpc({
     }
   },
   workspaceGit: (profileId, sender, channel, args) => linuxWorktrees.git(profileId, sender, channel, args) ?? wsl.git(profileId, sender, channel, args),
-  releaseWorkspaceGit: sender => { linuxWorktrees.cancel(sender); wsl.unsubscribe(sender); gitDiffNotesService?.releaseSender(sender) },
+  releaseWorkspaceGit: sender => { linuxWorktrees.cancel(sender); wsl.unsubscribe(sender); gitNotesStores?.releaseSender(sender) },
   assertTrustedSender: (event: GitIpcEvent) => assertTrustedIpcSender(event as unknown as IpcMainInvokeEvent),
   isMainWindowSender: (event: GitIpcEvent) => mainWindow !== null && !mainWindow.isDestroyed() && mainWindow.webContents.id === event.sender.id,
   // A Git tab's own window reaches its own workspace only.

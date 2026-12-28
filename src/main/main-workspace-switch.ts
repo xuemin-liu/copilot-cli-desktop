@@ -47,7 +47,7 @@ import {
   workspaceTabToShow,
 } from './main-workspaces.js'
 import { switchRecipients } from './main-agent-switch.js'
-import { gitDiffNotesService } from './main-git-notes.js'
+import { gitNotesStores } from './main-git-notes.js'
 import {
   profilesWithSessionTabs,
   unrestoredProfileTabs,
@@ -178,7 +178,7 @@ export async function removeWorkspace(profileId: string): Promise<void> {
     }
   }
   await projectToolService?.removeProject(profileId)
-  await (gitDiffNotesService ? gitDiffNotesService.removeWorkspace(profileId) : removeWorkspaceGitDiffNotes(app.getPath('userData'), profileId))
+  await (gitNotesStores ? gitNotesStores.removeWorkspace(profileId) : removeWorkspaceGitDiffNotes(app.getPath('userData'), profileId))
   broadcastState()
   refreshMenus()
 }
@@ -198,7 +198,7 @@ export function reconcileMigratedWorkspaces(previous: DesktopConfig): void {
     wsl.remove(old.id)
     wslWorktreesTold.delete(old.id)
     for (const [id, entry] of wslTabWorktrees) if (entry.profileId === old.id) wslTabWorktrees.delete(id)
-    gitDiffNotesService?.invalidateWorkspace(old.id)
+    gitNotesStores?.invalidateWorkspace(old.id)
     lastFocusedWorkspaceTab.delete(old.id)
     lastDockedToolSession.delete(old.id)
     profilesWithSessionTabs.delete(old.id)

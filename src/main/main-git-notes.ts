@@ -19,7 +19,10 @@ import {
   type GitDiffNotesChangedEvent,
   GitDiffNotesService,
 } from './git-diff-notes.js'
+import { GitCommitNotes, type GitCommitNotesDeps } from './git-commit-notes.js'
 import type {
+  GitCommitDetails,
+  GitLogEntry,
   GitNotesDiff,
   GitProjectView,
   GitRepoStatusView,
@@ -86,7 +89,9 @@ import {
   wslPromptRelays,
 } from './wsl-desktop-send.js'
 
-export let gitDiffNotesService: GitDiffNotesService | null = null
+/** The notes on uncommitted changes and on commits. Null until the first use. */
+export let gitNotesStores: GitCommitNotes | null = null
+let uncommittedNotes: GitDiffNotesService | null = null
 const watchedGitNotesSenders = new Set<number>()
 
 function broadcastGitNotesChanged(payload: GitDiffNotesChangedEvent): void {
@@ -121,8 +126,20 @@ export function gitNotesRepo(profileId: string, senderId: number, repoId: string
   }
 }
 
+/** The notes on uncommitted changes. */
 export function gitDiffNotes(): GitDiffNotesService {
-  return gitDiffNotesService ??= new GitDiffNotesService({
+  gitCommitNotes()
+  return uncommittedNotes!
+}
+
+export function gitCommitNotes(): GitCommitNotes {
+  if (gitNotesStores) return gitNotesStores
+  const service = () => {
+    const git = gitServiceInstance()
+    if (!git) throw new Error('The Git panel is not available while the app is closing')
+    return git
+  }
+  const deps: GitCommitNotesDeps = {
     userData: app.getPath('userData'),
     resolveTab: (profileId, toolTabId, senderId) => projectTools().resolveGitTab(profileId, toolTabId, senderId),
     tabOwner: (profileId, toolTabId) => projectTools().gitTabOwner(profileId, toolTabId),
@@ -161,8 +178,25 @@ export function gitDiffNotes(): GitDiffNotesService {
       return service.getNotesDiff(senderId, profileId, repoId, entryId, staged, wholeFile)
     },
     resolveRepoFolder: async (profileId, senderId, repoId) => gitNotesRepo(profileId, senderId, repoId),
+    readCommits: async (profileId, senderId, repoId, limit) => {
+      const entries = await (wsl.git(profileId, senderId, 'log', [profileId, repoId, limit, 0]) ?? service().getLog(senderId, profileId, repoId, limit, 0)) as GitLogEntry[]
+      return entries.map(({ hash, subject }) => ({ oid: hash, subject }))
+    },
+    readCommitDetails: async (profileId, senderId, repoId, oid) => await (wsl.git(profileId, senderId, 'commit-details', [profileId, repoId, oid])
+      ?? service().getCommitDetails(senderId, profileId, repoId, oid)) as GitCommitDetails,
+    readCommitDiff: async (profileId, senderId, repoId, oid, path, wholeFile) =>
+      await (wsl.git(profileId, senderId, 'commit-notes-diff', [profileId, repoId, oid, path, wholeFile])
+        ?? service().getCommitNotesDiff(senderId, profileId, repoId, oid, path, wholeFile)) as GitNotesDiff,
     onChanged: broadcastGitNotesChanged,
-  })
+  }
+  uncommittedNotes = new GitDiffNotesService(deps)
+  return gitNotesStores = new GitCommitNotes(deps, uncommittedNotes)
+}
+
+/** The panel names a commit as `repo-3@<commit>`. Everything after that works as for uncommitted changes. */
+export function gitNotesAt(profileId: string, repo: unknown): { notes: GitDiffNotesService; repoId: string; oid: string | null } {
+  const [, repoId, oid] = (typeof repo === 'string' && /^([^@]*)@([0-9a-f]{40}|[0-9a-f]{64})$/.exec(repo)) || [null, repo, null]
+  return { repoId: validGitRepoId(repoId), oid: oid ?? null, notes: oid ? gitCommitNotes().at(profileId, oid) : gitDiffNotes() }
 }
 
 export function assertGitNotesSender(event: IpcMainInvokeEvent, profileId: unknown): string {
@@ -175,7 +209,7 @@ export function assertGitNotesSender(event: IpcMainInvokeEvent, profileId: unkno
   const senderId = event.sender.id
   if (!watchedGitNotesSenders.has(senderId)) {
     watchedGitNotesSenders.add(senderId)
-    const release = () => { gitDiffNotesService?.releaseSender(senderId) }
+    const release = () => { gitNotesStores?.releaseSender(senderId) }
     event.sender.on('render-process-gone', release)
     event.sender.on('did-navigate', release)
     event.sender.on('destroyed', () => { release(); watchedGitNotesSenders.delete(senderId) })
@@ -359,6 +393,13 @@ export async function submitGitNotesRequest(
 }
 
 export const gitNotesRequests = new Set<string>()
+
+/** The diff that the panel names, with the notes that belong to it. */
+export function gitDiffContextAt(event: IpcMainInvokeEvent, report: unknown): { asked: GitDiffContextReport; notes: GitDiffNotesService; oid: string | null } {
+  const repo = (report as { repoId?: unknown } | null)?.repoId
+  const at = gitNotesAt(assertGitNotesSender(event, (report as { profileId?: unknown } | null)?.profileId), repo)
+  return { asked: validGitDiffContext(event, { ...report as object, repoId: at.repoId }), notes: at.notes, oid: at.oid }
+}
 
 export function validGitDiffContext(event: IpcMainInvokeEvent, report: unknown): GitDiffContextReport {
   if (!report || typeof report !== 'object' || Array.isArray(report)) throw new Error('Invalid diff context')

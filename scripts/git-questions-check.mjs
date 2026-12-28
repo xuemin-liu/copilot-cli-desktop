@@ -20,7 +20,7 @@ export function diffQuestionReply(request) {
   }
   // Like a real answer to Explain all changes: list the files, read each one, explain what is open, then save the summary.
   // Asked in the chat, it first picks the repository that Desktop marks as the default.
-  function explainAllReply(chat, content, results) {
+  function explainAllReply(chat, commit, content, results) {
     const done = text => ({ role: 'assistant', content: text })
     const plain = results.map(result => {
       const value = JSON.parse(result)
@@ -33,7 +33,7 @@ export function diffQuestionReply(request) {
       function: { name: windows ? 'powershell' : 'bash', arguments: JSON.stringify({ command, description: 'Explain all test changes in the Git panel' }) } }] })
     if (chat && !results.length) return run(helper + ' targets')
     if (chat && results.length === 1) {
-      const target = plain[0].match(/"targetId":\s*"(target-[0-9a-f]{32})"/)?.[1]
+      const target = plain[0].match(commit ? /"targetId":\s*"(target-[0-9a-f]{32})",\s*"kind":\s*"commit"/ : /"targetId":\s*"(target-[0-9a-f]{32})"/)?.[1]
       return target ? run(helper + ' open ' + target) : done('Explain all failed: ' + plain[0].slice(0, 300))
     }
     if (!chat && !results.length) return run(helper + ' list ' + content.match(/ list (review-[0-9a-f]{32})/)[1])
@@ -48,7 +48,7 @@ export function diffQuestionReply(request) {
         notes: file.ranges.map(range => ({ ...range, title: 'A new test text', body: 'Explained with all changes. Not tested.' })) }), 'add')).join('; '))
     }
     if (later.length === (open.length ? 2 : 0)) {
-      return run(pipe((chat ? 'Asked in the chat' : 'Asked with the button') + ': the test texts changed. Not tested.', 'summary ' + review))
+      return run(pipe((commit ? 'Asked about the last commit' : chat ? 'Asked in the chat' : 'Asked with the button') + ': the test texts changed. Not tested.', 'summary ' + review))
     }
     const saved = later.at(-1).replace(/\s/g, '')
     return done(saved.includes('"saved":true') && saved.includes('"unexplainedChanges":0') ? 'Finished explain-all' : 'Explain all failed: ' + later.at(-1).slice(0, 300))
@@ -58,11 +58,12 @@ export function diffQuestionReply(request) {
   const content = JSON.stringify(messages[index]?.content ?? '')
   const requested = content.match(/ list (notes-[0-9a-f]{32})/)?.[1]
   if (requested) return addNotesReply(requested, messages.slice(index + 1).filter(m => m.role === 'tool').map(m => JSON.stringify(m.content)))
-  const chat = content.includes('Explain all my uncommitted changes in the Git panel')
+  const commit = content.includes('Explain the last commit in the Git panel')
+  const chat = commit || content.includes('Explain all my uncommitted changes in the Git panel')
   if (chat || / list review-[0-9a-f]{32}/.test(content)) {
-    return explainAllReply(chat, content, messages.slice(index + 1).filter(m => m.role === 'tool').map(m => JSON.stringify(m.content)))
+    return explainAllReply(chat, commit, content, messages.slice(index + 1).filter(m => m.role === 'tool').map(m => JSON.stringify(m.content)))
   }
-  const key = content.match(/ask-(?:add|del|context|follow|note)/g)?.at(-1)
+  const key = content.match(/ask-(?:add|del|context|follow|note|commit)/g)?.at(-1)
   if (!key) return
   const done = (text) => ({ role: 'assistant', content: text })
   if (messages.slice(index + 1).some(m => m.role === 'tool')) return done('Finished ' + key)
@@ -71,7 +72,8 @@ export function diffQuestionReply(request) {
     : key === 'ask-context' || key === 'ask-note' ? ['line 1', 'Upper'] : ['line 2', '+return counter + 42']
   if (!ids || !content.includes(line + ' of ') || !content.includes(quote) ||
     !content.includes('COPILOT_DESKTOP_GIT_NOTES_HELPER') || (key === 'ask-note' && !content.includes('Fixture AI note')) ||
-    (key === 'ask-follow' && !content.includes('answer-ask-add'))) {
+    (key === 'ask-follow' && !content.includes('answer-ask-add')) ||
+    (key === 'ask-commit' && !/, commit [0-9a-f]{12} in /.test(content))) {
     return done('Missing question context for ' + key)
   }
   const windows = process.platform === 'win32'
@@ -84,8 +86,9 @@ export function diffQuestionReply(request) {
 }
 
 /** Real renderer, PTY, Copilot and reply helper. The only model is the loopback fixture above. */
+/** `commitAll` commits every change of the project outside the app. */
 /** `conversations` lists the IDs that Linux Copilot has stored. The desktop keeps showing the conversation that it launched. */
-export async function checkDiffQuestions(win, tabId, commands = [], conversations = () => []) {
+export async function checkDiffQuestions(win, tabId, commitAll, commands = [], conversations = () => []) {
   const ui = code => win.webContents.executeJavaScript(code)
   const wait = async (code, label, timeout = 60_000) => {
     for (const end = Date.now() + timeout; Date.now() < end; await delay(100)) {
@@ -319,4 +322,33 @@ export async function checkDiffQuestions(win, tabId, commands = [], conversation
   await ui(binary + '.querySelector("button").click()')
   await wait(`!!document.querySelector('.git-entry-selected[title^="logo.bin"]')`, 'the listed file opens')
   console.log('Files without an explanation are listed with the reason and open with a click')
+
+  // Commit everything. The notes move to the commit, so it needs no new explanation.
+  await waitForIdle()
+  commitAll()
+  await ui('[...document.querySelectorAll(".git-panel [role=tab]")].find(node => /history/i.test(node.textContent)).click()')
+  await wait('document.querySelector(".git-log-subject")?.textContent === "Commit of the notes check"', 'the new commit in History')
+  await click('.git-log-subject')
+  await wait('/^Notes explain all [1-9]\\d* changes that could be read/.test(document.querySelector(".git-commit-details .git-notes-coverage")?.textContent ?? "")', 'the earlier notes explain the commit')
+  console.log('The notes came along with the commit:', await ui('document.querySelector(".git-commit-details .git-notes-coverage").textContent'))
+  await ui('[...document.querySelectorAll(".git-commit-file")].find(node => /^a\\.txt$/i.test(node.textContent)).click()')
+  const moved = `[...document.querySelectorAll('.git-commit-details .git-diff-note')].find(node => node.textContent.includes('The answer is 42 higher'))`
+  await wait('!!' + moved, 'a note on the diff of the commit')
+  await ui(`[...${moved}.querySelectorAll('.git-diff-note-actions button')].find(node => /ask|follow/i.test(node.textContent)).click()`)
+  await wait(`!!${moved}.querySelector('.git-diff-note-ask-form textarea')`, 'question editor on the commit')
+  await ui(`(() => {
+    const area = ${moved}.querySelector('.git-diff-note-ask-form textarea')
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(area, 'Please explain ask-commit')
+    area.dispatchEvent(new Event('input', { bubbles: true }))
+  })()`)
+  await wait(`!!${moved}.querySelector('.git-diff-note-ask-form button:first-child:enabled')`, 'Ask on the commit')
+  await ui(`${moved}.querySelector('.git-diff-note-ask-form button:first-child').click()`)
+  await wait(`${moved}?.textContent.includes('answer-ask-commit')`, 'inline answer on the commit')
+  console.log('A question about a note of the commit is answered inline')
+  await explainAll('with the button', () => click('.git-commit-details .git-notes-explain-all:enabled'), ['list', 'summary'])
+  await explainAll('about the last commit', async () => {
+    await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tabId)}, 'Explain the last commit in the Git panel')`)
+    await delay(800)
+    await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tabId)}, '\\r')`)
+  }, ['targets', 'open', 'summary'])
 }
