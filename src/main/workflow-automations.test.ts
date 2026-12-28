@@ -1249,6 +1249,65 @@ test('a shared GitHub rate limit blocks competing rules independently of live sc
   assert.ok(h.store.views().every(r=>r.nextCheckAt===at+360_000))
 }))
 
+for(const action of ['mode','resume'])test('a shared cooldown permits a user baseline without starting WSL: '+action,async()=>fixture(async h=>{
+  const budget=h.host.budget=new GithubPollBudget(h.host.now)
+  h.reopen()
+  const flags:boolean[]=[]
+  h.host.source=async(project,_repo,_owner,explicit)=>{
+    if(project==='linux')flags.push(!!explicit)
+    return {api:h.host.api,...(project==='linux'?{owner:'1'.repeat(64)}:{})}
+  }
+  for(const project of ['native','linux'])await h.store.configure(project,'owner/repo','default-ci',['actions'])
+  const linux=h.store.rules()[1]!
+  const api=h.host.api
+  h.host.api=async()=>{throw new GithubReadFailed(429,true)}
+  await h.store.setPaused(true,'linux')
+  await h.store.tick()
+  assert.equal(budget.limited(),true)
+  h.host.api=api
+  flags.length=0
+  if(action==='mode')await h.store.setMode(linux.id,'automatic')
+  else await h.store.setPaused(false,'linux')
+  assert.deepEqual(flags,[false])
+  assert.ok(budget.limited())
+  const reads=h.reads()
+  await h.store.tick()
+  assert.equal(h.reads(),reads)
+}))
+
+test('an expired cooldown supplies no deadline to an unpolled rule',async()=>fixture(async h=>{
+  const budget=h.host.budget=new GithubPollBudget(h.host.now)
+  h.reopen()
+  budget.backoff(new GithubReadFailed(429,true))
+  h.advance(3_600_000)
+  await h.store.configure('project','owner/repo','default-ci',['actions'])
+  assert.equal(h.store.views()[0]?.nextCheckAt,undefined)
+}))
+
+test('a shared cooldown while a second Linux source opens does not mark it unavailable',async()=>fixture(async h=>{
+  const budget=h.host.budget=new GithubPollBudget(h.host.now)
+  h.reopen()
+  const held=barrier()
+  let polling=false
+  h.host.source=async project=>{
+    if(polling&&project==='two')await held.wait
+    return {owner:'1'.repeat(64),api:h.host.api}
+  }
+  for(const project of ['one','two'])await h.store.configure(project,'owner/repo','default-ci',['actions'])
+  let calls=0
+  h.host.api=async()=>{calls++;throw new GithubReadFailed(429,true)}
+  polling=true
+  const first=h.store.tick()
+  try{
+    await flush()
+    assert.ok(budget.limited())
+  }finally{held.release();await first}
+  assert.equal(calls,1)
+  const second=h.store.views().find(r=>r.projectId==='two')!
+  assert.equal(second.health,'preview')
+  assert.equal(second.nextCheckAt,budget.limitedUntil)
+}))
+
 test('metered Linux reads retain their worker counts and source errors delay only the failed rule',async()=>fixture(async h=>{
   const budget=h.host.budget=new GithubPollBudget(h.host.now)
   h.reopen()

@@ -16985,6 +16985,31 @@ for (const scenario of ['idle', 'permission', 'boxed permission', 'quoted permis
   assert.equal((await h.request('desktop:get-state')).tabs.some(t => t.id === tab.id), !shouldClose)
 }))
 
+test('schedule snapshots reach the controller opened before startup and again after an import', async () => fixture(async (h, directory) => {
+  // Existing automation databases open before Desktop reads desktop.json. Migration uses the same loader.
+  const { project, active, rules } = await linuxReviews(h, directory)
+  await automaticReviews(rules, project.id, 'copilot')
+  await rules.tick()
+  const original = rules.views()[0]!.nextCheckAt!
+  assert.ok(original)
+  const reload = async (limit: number, discovery: number) => {
+    await writeDesktopConfig(join(directory, 'desktop.json'), {
+      ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [active, project], activeProfileId: active.id,
+      automationRuleLimit: limit, automationDiscoverySeconds: discovery, automationRetrySeconds: 45,
+    })
+    await h.runStartupConfigAndSweepForTest()
+  }
+  await reload(1, 300)
+  assert.equal(rules.views()[0]!.nextCheckAt, original + 180_000)
+  const add = () => rules.configure(project.id, 'owner/repo', 'opened-pr', ['author'], undefined, undefined,
+    { cli: 'copilot', model: 'model', reasoningEffort: 'high' })
+  await assert.rejects(add(), /limit reached \(1\)/)
+  await reload(2, 90)
+  assert.equal(rules.views()[0]!.nextCheckAt, original - 30_000)
+  await add()
+  assert.equal(rules.rules().length, 2)
+}))
+
 test('automation schedule preferences update a live controller without resetting the poll', async () => fixture(async (h, directory) => {
   const { project, rules } = await linuxReviews(h, directory)
   await automaticReviews(rules, project.id, 'copilot')

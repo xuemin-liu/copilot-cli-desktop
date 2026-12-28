@@ -123,7 +123,13 @@ const WORKTREE_NAME=/^desktop-[a-z0-9-]{1,60}$/
 const DRAFT_RECHECK_MS=120_000
 type LaunchWait = {kind:'daily';until:number} | {kind:'draft'|'retry';since:number}
 interface SourceFailure {count:number;retryAt:number;health:string}
-interface SourceRead extends AssignedIssueRead {explicit?:boolean;reserved?:boolean}
+interface SourceRead extends AssignedIssueRead {
+  /** User-requested mode and Resume baselines can read during cooldown without starting a stopped distribution. */
+  baseline?:boolean
+  explicit?:boolean
+  reserved?:boolean
+}
+class ReadInterrupted extends Error {}
 interface PendingStart {key:string;rule:AutomationRule;controller?:AbortController;owner:string|undefined;manual:boolean;closed:boolean;draft:boolean}
 interface DeliveryPass {queued:Map<string,AutomationPreview>;admitted:number}
 /** Observed instead of a version: a new pull request that has no preview yet, and one that was closed before it got one. */
@@ -255,7 +261,7 @@ export class WorkflowAutomations {
   }
 
   private sourceDeadline(id:string):number {
-    return Math.max(this.sourceFailures.get(id)?.retryAt??0,this.budget.limitedUntil)
+    return Math.max(this.sourceFailures.get(id)?.retryAt??0,this.budget.limited()?this.budget.limitedUntil:0)
   }
   private discoveryDeadline(id:string):number {
     const start=this.pollStarted.get(id)
@@ -363,7 +369,7 @@ export class WorkflowAutomations {
     // Only CI and PR rules start fresh. Assignment observations and pending previews belong to the existing revision.
     if(!paused)await Promise.all(this.rules().filter(r=>affected(r)&&r.template!=='assigned-issue').map(async rule=>{
       const asked=this.now()
-      const events=await this.read(rule).catch(error=>{if(!rule.owner && !(error instanceof WorkflowSourceError))throw error;return null})
+      const events=await this.read(rule,{baseline:true}).catch(error=>{if(!rule.owner && !(error instanceof WorkflowSourceError))throw error;return null})
       if(this.stopped)return
       const current=this.rules().find(r=>r.id===rule.id)
       if(epoch!==this.pauseEpoch||current?.revision!==rule.revision)throw new Error('Pause or rule changed while resuming; try again')
@@ -421,7 +427,7 @@ export class WorkflowAutomations {
         ((increasedLimit(DEFAULT_DAILY_LIMIT,rule.dailyLimit) || limits.limit>DEFAULT_CONCURRENCY) && confirmed!==true)))
       throw new Error('Review and confirm the current limits before enabling Automatic.')
     if(mode==='automatic'&&rule.pullReview)await this.host.loadReviewQueue?.()
-    const asked=this.now(),events=mode==='off'?[]:await this.read(rule)
+    const asked=this.now(),events=mode==='off'?[]:await this.read(rule,{baseline:true})
     if(this.stopped)return
     const current=this.rules().find(r=>r.id===id)
     if(current?.revision!==rule.revision)throw new Error('Rule changed; try again')
@@ -1150,23 +1156,25 @@ export class WorkflowAutomations {
       return response
     }
   }
-  private async read(rule:AutomationRule,{explicit=false,reserved=false,...assigned}:SourceRead={}):Promise<AutomationEvent[]>{
+  private async read(rule:AutomationRule,{baseline=false,explicit=false,reserved=false,...assigned}:SourceRead={}):Promise<AutomationEvent[]>{
     const prior=this.sourceFailures.get(rule.id)
     // WSL rechecks after creating the worktree. A reserved start must still verify its source,
     // without changing the poll's retry deadline or granting manual access.
     const preserveBackoff=reserved&&this.backingOff(rule.id)
     // A poll can have waited behind a PR listing that just failed, or for its source to open.
     const available=()=>!this.stopped&&!this.failed&&(reserved||explicit||
-      (!this.budget.limited()&&(this.sourceFailures.get(rule.id)===prior||!this.backingOff(rule.id))))
+      ((baseline||!this.budget.limited())&&(this.sourceFailures.get(rule.id)===prior||!this.backingOff(rule.id))))
     const list=async()=>{
-      if(!available())throw new Error('Automation is unavailable')
+      if(!available())throw new ReadInterrupted('Automation is unavailable')
       try{
         const source=this.host.source ? await this.host.source(rule.projectId,rule.repository,rule.owner,explicit,this.budget.record) : undefined
-        if(!available())throw new Error('Automation is unavailable')
+        if(!available())throw new ReadInterrupted('Automation is unavailable')
         if(source?.owner!==rule.owner)throw new WorkflowSourceError('GitHub polling changed. Edit and save this rule to establish a new baseline.')
         const api=this.counted(source?.api??this.host.api,source?.metered)
         return await readAutomationEvents(api,rule.repository,rule.template,()=>this.waitingFor(rule.repository,rule.owner),{...assigned,memory:this.assignments})
       }catch(error){
+        // Yielding to another reader's cooldown is not a failure of this source.
+        if(error instanceof ReadInterrupted)throw error
         this.budget.backoff(error)
         if(!preserveBackoff)this.sourceFailed(rule,prior,error)
         throw error

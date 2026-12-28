@@ -100,7 +100,11 @@ override a pause, a daily limit, a source failure, or a pending transient retry.
 a draft waits at least 120 seconds or the discovery interval, whichever is longer, before another launch
 check. A source failure backs off for 2 to 30 minutes per rule. A GitHub rate-limit response also
 pauses automatic rule reads for five minutes across Desktop's shared polling budget, including WSL.
-The later deadline applies. Explicit and already reserved safety checks may still read GitHub.
+The later deadline applies. User-requested baseline reads (including mode changes and Resume),
+manual starts and already reserved safety checks may still read GitHub. Resume and mode changes
+do not start a stopped WSL distribution. Rule requests count toward Desktop's shared budget.
+Above 2,400 requests in the last hour, PR loops check every 30 seconds instead of 20, and Linux
+review monitoring skips alternate passes.
 Worker completion and tab closure keep their own intervals. Restarting restores preferences, pauses,
 observations and ownership. In-memory polling and retry clocks start fresh. **Uncertain** launches
 always require manual recovery.
