@@ -36,6 +36,7 @@ import {
   hasRuleReview,
 } from './workflow-github.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
+import type { AutomationRuleView } from './automation-status.js'
 import {
   interactivePromptArgs,
   LaunchBlocked,
@@ -93,6 +94,7 @@ import {
 } from './main-state.js'
 import { gitTrustStore } from './main-git-runtime.js'
 import {
+  automaticProjectBlock,
   automaticProjectReady,
   automaticSlots,
   automationScope,
@@ -169,12 +171,20 @@ export function taskStoreUnavailable(): void {
   setWorkflowError('Task tracking is unavailable. Your terminal sessions remain usable.')
 }
 
-export function automationViews():{rules:AutomationRule[];previews:AutomationPreview[]} {
-  try {if(automations?.failed)setAutomationError('Automatic work stopped after a storage failure. Restart Desktop to recover.');return {rules:automations?.views()??[],previews:automations?.previews()??[]}}
+export function automationViews():{rules:AutomationRuleView[];previews:AutomationPreview[]} {
+  try {
+    if(automations?.failed)setAutomationError('Automatic work stopped after a storage failure. Restart Desktop to recover.')
+    const previews=automations?.previews?.()??[]
+    return {rules:automations?.views?.(previews)??[],previews}
+  }
   catch {setAutomationError('Automation history is unavailable; automatic work is disabled.');automations?.stop();return {rules:[],previews:[]}}
 }
 
 const deliveryReviewers: DeliveryReviewers = {
+  usage: () => ({
+    used: hiddenReviewerSlotsInUse(), limit: desktopConfig.hiddenReviewerSlots,
+    listLimit: desktopConfig.reviewerListLimit, meetingLimit: desktopConfig.meetingParticipantLimit,
+  }),
   available: () => desktopConfig.hiddenReviewerSlots - hiddenReviewerSlotsInUse(),
   groupLimit: () => Math.min(desktopConfig.reviewerListLimit, desktopConfig.meetingParticipantLimit),
   refusal: seats => meetingCapacityError(seats, 0),
@@ -240,6 +250,7 @@ export function openAutomations():WorkflowAutomations {
     api:async(path,paged)=>{apiPromise??=githubCliApi(app.getPath('userData'));try{return await (await apiPromise)(path,paged)}catch(error){apiPromise=null;throw error}},
     changed:()=>broadcastState(),interrupt:interruptAutomaticProject,scopeKey:automationScope,ready:automaticProjectReady,
     capacity:projectId=>({active:automaticSlots(projectId).size,tabLimit:desktopConfig.maxSessionTabs}),
+    projectBlock:automaticProjectBlock,
     deliveries:()=>shuttingDown()?[]:tabsState.tabs.flatMap(tab=>{
       if(!tab.issueDelivery || tab.sideChat || !['running','approval-needed'].includes(tab.status))return []
       const profile=desktopConfig.profiles.find(p=>p.id===tab.workspaceProfileId)

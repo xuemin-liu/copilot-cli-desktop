@@ -442,7 +442,7 @@ export interface DesktopState {
   workflowPrPosts?: PrPostView[]
   workflowPrPostsError?: string | null
   workflowFollowupError?: string | null
-  workflowAutomation?: {rules:import('./workflow-automations.js').AutomationRule[];previews:import('./workflow-automations.js').AutomationPreview[]}
+  workflowAutomation?: {rules:import('./automation-status.js').AutomationRuleView[];previews:import('./workflow-automations.js').AutomationPreview[]}
   workflowAutomaticPaused?:boolean
   workflowPausedProjects?:string[]
   workflowAutomationError?:string|null

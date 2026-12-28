@@ -3,6 +3,9 @@ import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import type { WorkspaceProfile } from './types.js'
+import type { AutomationStatus } from './automation-status.js'
+import type { AutomationPreview } from './workflow-automations.js'
+import { WorkflowTasks } from '../renderer/components/WorkflowTasks.js'
 import { IssueLaunchReport, WorkflowAutomations, resolveAutomationProject } from '../renderer/components/WorkflowAutomations.js'
 
 test('saved limits show current UTC usage, shared capacity and unlimited daily starts without a lifetime cap',()=>{
@@ -170,4 +173,54 @@ test('uncertain issue history offers inspection for either action but only a ver
     disabled retry={()=>{}} onError={()=>{}}/>)
   assert.match(linux,/The WSL tab is closed.*linux-session/)
   assert.match(eligible,/may merge/)
+})
+
+function renderRuleStatus(status: AutomationStatus) {
+  const project={...profile('p'),path:null,wsl:{name:'Ubuntu',guid:'11111111-2222-3333-4444-555555555555',root:'/repo'}}
+  const delivery={cli:'codex' as const,model:'',reasoningEffort:''}
+  const rule={id:'rule',revision:'now',projectId:'p',scopeKey:'a'.repeat(64),repository:'org/repo',
+    template:'assigned-issue' as const,actors:[],mode:'automatic' as const,seen:{},activatedAt:1,health:'source unavailable',
+    launches:2,day:0,dayLaunches:0,dailyLimit:3,delivery,lastPollAt:Date.parse('2026-11-02T12:00:00Z'),status,
+    capacity:{active:1,limit:2,tabLimit:10,version:'version'}}
+  const previews=['later','manual','first','old','launch','uncertain-ci'].map((id,i):AutomationPreview=>({
+    id,ruleId:rule.id,revision:i===3?'old':'now',key:i===5?'github/org/repo/ci/'+'a'.repeat(40)+'/'+'b'.repeat(24):'github/org/repo/issue/'+(i+1),
+    version:'v',createdAt:1,title:'Issue '+(i+1),summary:'summary',
+    state:i===3||i===5?'uncertain':i===4?'launching':'preview',
+    ...(i===5||i===1?{}:{delivery}),
+    ...(i===2?{refusal:'Old capacity warning',waitUntil:1}:{}),
+  }))
+  const automation={rules:[rule],previews}
+  return renderToStaticMarkup(<>
+    <WorkflowAutomations profiles={[project]} {...automation} paused={false} pausedProjects={[]}/>
+    <WorkflowTasks profiles={[project]} tasks={[]} automation={automation}/>
+  </>)
+}
+
+test('rule status shows simultaneous blockers, independent pools and recovery across revisions',()=>{
+  const html=renderRuleStatus({
+    conditions:['source','reviewers'],source:{message:'Start the WSL distribution',retryAt:Date.parse('2026-11-02T12:02:00Z')},
+    reviewers:{used:5,limit:6,needed:2,listLimit:6,meetingLimit:8},
+    queue:[{id:'first',reasons:['reviewers']},{id:'later',reasons:['refused','reviewers']}],
+    manual:[{id:'manual',reasons:['review']}],launching:['launch'],uncertain:['old','uncertain-ci'],
+  })
+  assert.match(html,/Mode · <strong>automatic/)
+  assert.match(html,/Launch in progress.*Manual recovery needed.*Source backoff.*Waiting for shared reviewer seats/s)
+  assert.match(html,/Start the WSL distribution.*Next poll eligible.*Last successful poll/s)
+  assert.match(html,/Workers · 1 of 2 project slots in use/)
+  assert.match(html,/Shared reviewers · 5 of 6 seats in use · 2 needed to start/)
+  assert.match(html,/3 pending · 2 automatic · 1 manual/)
+  assert.match(html,/<ol>.*#3.*Waiting for shared reviewer seats.*#1.*Retry delay.*<\/ol>/s)
+  assert.match(html,/Review the issue on GitHub before selecting Start/)
+  assert.match(html,/Go to inspection · Fix org\/repo#4/)
+  assert.match(html,/View guidance · Issue 6 · Commit aaaaaaa · Check bbbbbb/)
+  assert.doesNotMatch(html,/Next check eligible|will start at|starts at/i)
+})
+
+test('timing describes eligibility and both panels drop recovered warnings',()=>{
+  const status:AutomationStatus={conditions:['refused'],manual:[],launching:[],uncertain:[],
+    queue:[{id:'later',reasons:['refused'],retryAt:Date.parse('2026-11-02T12:10:00Z')}]}
+  assert.match(renderRuleStatus(status),/Next check eligible <time dateTime="2026-11-02T12:10:00.000Z"/)
+  const recovered=renderRuleStatus({...status,conditions:[],queue:[{id:'first',reasons:['check']}]})
+  assert.doesNotMatch(recovered,/Next check eligible|Retry delay|Daily limit reached|Old capacity warning|source unavailable/)
+  assert.match(recovered,/WSL automatic work.*Waiting for the next automatic check/s)
 })

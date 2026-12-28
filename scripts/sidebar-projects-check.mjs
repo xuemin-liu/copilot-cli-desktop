@@ -528,6 +528,37 @@ if (!process.versions.electron) {
       assert.equal(formBounds,true,'automation controls fit the narrow sidebar')
       await writeFile(join(artifacts,'automation-preview.png'),(await window.webContents.capturePage()).toPNG())
       checks.push('Preview-first automation controls fit the narrow sidebar with scrolling')
+      // Jump from the current rule to older history without triggering inspection or starting work.
+      await ui(`window.setAutomation({rules:[{
+        id:'delivery',revision:'current',projectId:'project-1',repository:'org/repo',template:'assigned-issue',
+        actors:[{login:'teammate'}],mode:'automatic',health:'automatic',launches:0,day:0,dayLaunches:0,dailyLimit:3,
+        delivery:{cli:'codex',model:'',reasoningEffort:''},capacity:{active:1,limit:3,version:'',tabLimit:20},
+        lastPollAt:Date.now()-70000,status:{conditions:['reviewers'],launching:[],uncertain:['older'],manual:[],
+          queue:[{id:'queued',reasons:['reviewers']}],reviewers:{used:7,limit:8,needed:2,listLimit:8,meetingLimit:8}}
+      }],previews:[
+        ...Array.from({length:32},(_,i)=>({id:'past-'+i,state:'started',title:'Past launch '+i,key:'github/org/repo/issue/'+(i+1)})),
+        {id:'queued',ruleId:'delivery',revision:'current',state:'preview',key:'github/org/repo/issue/41',title:'Issue #41',
+          summary:'Current preview',delivery:{cli:'codex',model:'',reasoningEffort:''}},
+        {id:'older',ruleId:'delivery',revision:'prior',state:'uncertain',key:'github/org/repo/issue/40',title:'Issue #40',
+          summary:'Older preview',delivery:{cli:'codex',model:'',reasoningEffort:''}}
+      ]})`)
+      await until(`!!document.querySelector('.automation-recovery button')`, 'uncertain item has a link on its current rule')
+      assert.equal(await ui(`document.querySelectorAll('.automation-history li').length`), 30)
+      await click('.automation-queue summary')
+      await until(`document.querySelector('.automation-queue').open`, 'automatic check order expanded')
+      await ui(`document.querySelector('.automation-status').scrollIntoView({block:'center'})`)
+      assert.equal(await ui(`(() => {
+        const node=document.querySelector('.automation-status')
+        return node.scrollWidth<=node.clientWidth+1 && node.innerText.includes('2 needed to start')
+      })()`), true, 'reviewer counts and queue fit in a narrow sidebar')
+      await writeFile(join(artifacts,'automation-queue.png'),(await window.webContents.capturePage()).toPNG())
+      const beforeJump=await ui('window.fixture.calls.length')
+      await click('.automation-queue ol button')
+      await until(`document.activeElement.closest('.automation-history li')?.id==='automation-preview-queued'`, 'paged queue link targets the right preview')
+      await click('.automation-recovery button')
+      await until(`document.activeElement.matches('#automation-preview-older [data-inspect-issue]')`, 'paged recovery link focuses the inspection button')
+      assert.equal(await ui('window.fixture.calls.length'),beforeJump,'linking never launches work or inspects the issue')
+      checks.push('Rule status links to queued work and uncertain launches beyond the first 30 previews')
       await ui(`window.setAttentionTabs([727, 726, 728].map(number => ({
         id: 'review-' + number, title: 'Review PR #' + number + ' · Claude Code (sonnet, high effort)',
         workspaceProfileId: 'project-3', status: 'crashed', lastSessionId: null, lastActivityAt: number

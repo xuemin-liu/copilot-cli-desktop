@@ -599,7 +599,12 @@ test('a queued pull request that becomes a draft keeps its place and is not read
   await h.tick()
   h.host.ready = () => true
   pull.draft = true
+  let published = h.store.views()[0]!.status!
+  h.host.changed = () => { published = h.store.views()[0]!.status! }
   await h.store.tick()
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.deepEqual(published.queue[0]?.reasons, ['draft'])
+  assert.equal(published.queue[0]?.retryAt, h.host.now!() + 120_000)
   const reads = h.reads()
   await h.store.tick(); await h.store.tick()
   assert.equal(h.reads(), reads, 'waiting costs no GitHub request')
@@ -608,6 +613,9 @@ test('a queued pull request that becomes a draft keeps its place and is not read
   pull.draft = false
   await h.tick()
   assert.deepEqual(h.started, [key(1)])
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.deepEqual(published.queue, [])
+  assert.deepEqual(published.launching, [])
 }))
 
 test('a queued pull request closed before its start goes stale and does not start when it reopens', async () => fixture(async h => {
