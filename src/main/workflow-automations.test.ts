@@ -1127,9 +1127,10 @@ test('reviewer availability respects each group limit and wakes a larger group o
   const older=await add('older',3)
   assign(1)
   await h.store.tick()
-  await add('younger',2)
+  const younger=await add('younger',2)
+  h.store.setLimits(younger.id,younger.revision,'',3,3,true)
   h.advance(1)
-  assign(2)
+  assign(2);assign(3);assign(4)
   await h.store.tick()
   h.store.setLimits(older.id,older.revision,'',1,1,true)
   pool.free=4
@@ -1137,33 +1138,39 @@ test('reviewer availability respects each group limit and wakes a larger group o
   t.mock.timers.enable({apis:['setTimeout']})
   h.store.start()
   await new Promise(resolve=>setImmediate(resolve))
-  assert.deepEqual(attempts,['younger/2'])
+  assert.deepEqual(attempts,['younger/2','younger/3'])
   assert.equal(h.store.rules().find(r=>r.id===older.id)!.dayLaunches,0)
+  // The third waiting pair still sees four shared slots. Only the group of three sees an increase.
   pool.limit=3
   h.store.reviewerCapacityChanged()
   t.mock.timers.tick(1)
   await new Promise(resolve=>setImmediate(resolve))
-  assert.deepEqual(attempts,['younger/2','older/1'])
+  assert.deepEqual(attempts,['younger/2','younger/3','older/1'])
 }))
 
-test('an older issue that went stale gives its turn back without another ten-second wait',async t=>fixture(async h=>{
+for(const stale of [true,false])test('reviewer availability wakes an issue that yielded priority, older issue stale='+stale,async t=>fixture(async h=>{
   const {pool,add,assign,attempts}=deliveryQueue(h)
   const older=await add('older')
-  const stale=assign(1)
+  const issue=assign(1)
   await h.store.tick()
   await add('younger')
   h.advance(1)
   assign(2)
   await h.store.tick()
   h.store.setLimits(older.id,older.revision,'',1,1,true)
-  stale.assignees=[]
+  if(stale)issue.assignees=[]
   pool.free=2
   t.mock.timers.enable({apis:['setTimeout']})
   h.store.start()
   await new Promise(resolve=>setImmediate(resolve))
+  if(!stale){
+    assert.deepEqual(attempts,['older/1'])
+    pool.free=4
+    h.store.reviewerCapacityChanged()
+  }
   t.mock.timers.tick(1)
   await new Promise(resolve=>setImmediate(resolve))
-  assert.deepEqual(attempts,['younger/2'])
+  assert.deepEqual(attempts,stale?['younger/2']:['older/1','younger/2'])
 }))
 
 for(const limit of ['worker','daily','neither'] as const)

@@ -128,9 +128,8 @@ export class WorkflowAutomations {
   }
   private admittedThisTick=0
   private readonly queuedDeliveries=new Map<string,AutomationPreview>()
-  private yieldedSeats=Infinity
-  private waitingSeats=Infinity
-  private observedReviewerSlots=Infinity
+  // A higher list or meeting limit may unblock only a larger group. Track one reading per size.
+  private readonly waitingGroups=new Map<number,number>()
   private running=false
   private wakePending=false
   /** The last reading of open pull requests that is under way or waiting, by repository. */
@@ -553,7 +552,6 @@ export class WorkflowAutomations {
       await Promise.all([native(),...rules.filter(rule=>rule.owner).map(check)])
     }finally{
       this.queuedDeliveries.clear()
-      this.yieldedSeats=Infinity
       this.admittedThisTick=0
       this.busy=false
     }
@@ -571,23 +569,25 @@ export class WorkflowAutomations {
   private async run():Promise<void>{
     this.timer=null
     this.wakePending=false
-    this.waitingSeats=Infinity
-    this.observedReviewerSlots=Infinity
+    this.waitingGroups.clear()
     try{await this.tick()}catch{if(!this.stopped){this.failed=true;this.host.changed()}}
     if(!this.stopped&&!this.failed)this.schedule(this.wakePending?0:10000)
   }
   /** Broadcasts also fire on unrelated UI activity. Only a real increase or an unused hold can wake work. */
   reviewerCapacityChanged():void {this.wakeForReviewers(false)}
   private wakeForReviewers(releasedHold:boolean):void {
-    if(!this.running||this.stopped||this.failed||this.wakePending||this.waitingSeats===Infinity||!this.host.reviewers)return
-    const available=slotsForGroup(this.host.reviewers,this.waitingSeats)
-    const increased=available>this.observedReviewerSlots
-    this.observedReviewerSlots=available
-    if(!releasedHold&&!increased)return
-    if(available-this.heldSeats-this.admittedThisTick<this.waitingSeats)return
-    // Broadcasts can run inside a database transaction. Never enter the scheduler inline.
-    this.wakePending=true
-    if(this.timer)this.schedule(0)
+    if(!this.running||this.stopped||this.failed||this.wakePending||!this.waitingGroups.size||!this.host.reviewers)return
+    const pool=this.host.reviewers,limit=pool.groupLimit(),free=pool.available()
+    const held=this.heldSeats+this.admittedThisTick
+    for(const [seats,previous] of this.waitingGroups){
+      const available=seats>limit?0:free
+      this.waitingGroups.set(seats,available)
+      if(available-held<seats||(!releasedHold&&available<=previous))continue
+      // Broadcasts can run inside a database transaction. Never enter the scheduler inline.
+      this.wakePending=true
+      if(this.timer)this.schedule(0)
+      return
+    }
   }
   stop():void{this.stopped=true;this.wakePending=false;if(this.timer)clearTimeout(this.timer)}
   close():void{this.stop();this.db.close()}
@@ -667,15 +667,12 @@ export class WorkflowAutomations {
       const available=slotsForGroup(pool,seats)
       const free=available-this.heldSeats+own-this.admittedThisTick
       if(free>=seats)return free
-      if(rule.mode==='automatic'&&seats<=this.waitingSeats){
-        this.waitingSeats=seats
-        this.observedReviewerSlots=available
-      }
+      if(rule.mode==='automatic')this.waitingGroups.set(seats,available)
       throw new ReviewerCapacityRefused(seats,pool.refusal(seats)??undefined)
     }
     const free=check(0)
     if(!manual&&!this.fitsInTurn(rule.projectId,preview,seats,free,pool)){
-      this.yieldedSeats=Math.min(this.yieldedSeats,seats)
+      this.waitingGroups.set(seats,slotsForGroup(pool,seats))
       throw new ReviewerCapacityRefused(seats,'Waiting for an older issue delivery to take its turn.')
     }
     const hold:ReviewerHold={seats,projectId:rule.projectId,phase:'reading',check:()=>{
@@ -692,7 +689,6 @@ export class WorkflowAutomations {
       if(this.busy)this.admittedThisTick+=hold.seats
     }else{
       // The older preview may have gone stale or been cancelled before spending its turn.
-      this.waitingSeats=Math.min(this.waitingSeats,this.yieldedSeats)
       this.wakeForReviewers(true)
     }
   }
@@ -709,10 +705,7 @@ export class WorkflowAutomations {
     // A competing launch may refund its claim. Wait for that release without holding a second group.
     if(!manual&&rule.delivery&&this.host.reviewers&&this.sourceStarting(preview.key)){
       const seats=this.host.reviewers.required(rule.projectId)
-      if(typeof seats==='number'&&seats<this.waitingSeats){
-        this.waitingSeats=seats
-        this.observedReviewerSlots=slotsForGroup(this.host.reviewers,seats)
-      }
+      if(typeof seats==='number')this.waitingGroups.set(seats,slotsForGroup(this.host.reviewers,seats))
       return
     }
     if(this.atDailyLimit(rule,preview,Math.floor(this.now()/UTC_DAY),manual))return
