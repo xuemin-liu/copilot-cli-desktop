@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { bundlePreload } from './preload-bundle.mjs'
 
 const wsl = process.argv.indexOf('--wsl-pr')
 const artifacts = resolve(wsl >= 0 ? 'test-results/terminal-links-wsl' : 'test-results/terminal-links')
@@ -14,6 +15,7 @@ const delay = ms => new Promise(resolveWait => setTimeout(resolveWait, ms))
 if (!process.versions.electron) {
   const { build } = await import('esbuild')
   await mkdir(artifacts, { recursive: true })
+  await bundlePreload('preload', join(artifacts, 'preload.cjs'))
   await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: false }))
   await build({
     plugins: [{ name: 'optional-terminal-links', setup(builder) {
@@ -140,7 +142,7 @@ if (!process.versions.electron) {
       return { ok: true }
     })
     const window = new BrowserWindow({ width: 900, height: 500, show: false, webPreferences: {
-      backgroundThrottling: false, preload: resolve('src/preload/preload.cjs'),
+      backgroundThrottling: false, preload: join(artifacts, 'preload.cjs'),
     } })
     window.webContents.on('console-message', details => {
       if (details.level === 'error') console.error(details.message)
