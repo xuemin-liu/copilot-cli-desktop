@@ -158,7 +158,7 @@ if (!process.versions.electron) {
       lines[897] = 'near the end\n'
       lines[899] = ''
       await writeFile(join(alpha, 'navigation.txt'), lines.join(''))
-      await writeFile(join(alpha, 'limited.txt'), 'same\n'.repeat(4010) + 'past the limit\n')
+      await writeFile(join(alpha, 'limited.txt'), 'first\n' + 'same\n'.repeat(4010) + 'past the limit\n')
       await writeFile(join(alpha, 'empty.txt'), '')
       await writeFile(join(alpha, 'added.txt'), Array.from({ length: 600 }, (_, i) => `added ${i + 1}\n`).join(''))
     } else if (!storageOnly) {
@@ -2238,11 +2238,12 @@ ${point.missing}`)
       assert.equal(await ui(`${pre}.scrollTop`), oldTop)
       pressDiffKey()
       await at(4, '+near the end', 5)
-      git(alpha, 'add', 'navigation.txt')
-      service.requestRefresh(PROFILE)
-      await until(`document.querySelector('.git-group[aria-label="Staged"]')?.innerText.includes('navigation.txt')`, 'file staged')
-      await clickByText('.git-entry', 'navigation.txt')
-      await until(`${count} === '5 changes' && document.querySelector('.git-diff-side').innerText === 'staged'`, 'staged file resets selection')
+      // Stage through the panel so a second file click cannot mask stale navigation after an index move.
+      const stage = 'button[aria-label="Stage navigation.txt"]'
+      await until(`document.querySelector('${stage}')?.disabled === false`, 'stage button ready')
+      await click(stage)
+      await until(`document.querySelector('.git-group[aria-label="Staged"] .git-entry-selected')?.innerText.includes('navigation.txt')
+        && document.querySelector('.git-diff-side')?.innerText === 'staged' && ${ready} && ${count} === '5 changes'`, 'selection follows the staged file with navigation reset')
       await click(previous)
       await at(5, '-line 900', 5)
 
@@ -2275,13 +2276,10 @@ ${point.missing}`)
       pressDiffKey([], 'Down')
       await at(3, '+gap C', 3)
 
-      await clickByText('.git-entry', 'limited.txt')
-      await until('document.querySelector(".git-diff-notice")?.innerText.includes("Showing the first")', 'all edits past row cap')
-      assert.equal(await ui('!!document.querySelector(".git-change-marker, .git-change-count")'), false)
       await clickByText('.git-entry', 'empty.txt')
       await until('document.querySelector(".git-diff-notice")?.innerText.includes("No textual change")', 'empty file')
       assert.equal(await ui('!!document.querySelector(".git-change-overview, .git-change-count")'), false)
-      await writeFile(join(alpha, 'limited.txt'), 'first\n' + 'same\n'.repeat(4010) + 'past the limit\n')
+      // Exercise both sides of the row cap with a single file selection and a same-file refresh.
       await clickByText('.git-entry', 'limited.txt')
       await until(`${ready} && ${count} === '1 change shown'`, 'only the reachable change counts')
       await ui(`${pre}.scrollTop = 5000`)
@@ -2291,8 +2289,8 @@ ${point.missing}`)
       await until(`${count} === '1 of 1 shown' && window.navVisible("+first")`, 'single change can be revisited')
       await writeFile(join(alpha, 'limited.txt'), 'same\n'.repeat(4010) + 'past the limit\n')
       await ui('window.dispatchEvent(new Event("focus"))')
-      await until(`!!${pre} && !window.navLine("+first")`, 'focus refresh loads the version with all edits past the cap')
-      assert.equal(await ui('!!document.querySelector(".git-change-count, .git-change-overview")'), false)
+      await until(`!!${pre} && !window.navLine("+first") && document.querySelector('.git-diff-notice')?.innerText.includes('Showing the first')`, 'focus refresh loads the version with all edits past the cap')
+      assert.equal(await ui('!!document.querySelector(".git-change-count, .git-change-overview, .git-change-marker")'), false)
       assert.equal(await ui('document.activeElement.matches(".git-diff-whole-file")'), true, 'focus returns to Whole file when the last visible change disappears')
 
       await clickByText('.git-entry', 'added.txt')
