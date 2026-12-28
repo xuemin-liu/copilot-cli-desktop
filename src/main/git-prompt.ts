@@ -374,7 +374,7 @@ export function composeAddDiffNotesPrompt(input: {
   if (refresh) {
     return [
       `Refresh Desktop's Git notes for ${safeInline(input.path)} (${input.staged ? 'staged' : 'working tree'} in ${safeInline(input.folder)}).`,
-      `Inspect this request with \`${helper} list ${id}\`. Use only the returned diff and verify its refresh mode and contextId.`,
+      `Inspect this request with \`${helper} list ${id}\`. Use only the returned diff and verify its refresh mode and contextId. A long diff comes in pages, which \`${helper} list ${id} <page>\` reads.`,
       refresh.mode === 'regenerate'
         ? `Regenerate only the explanation for ${refresh.noteId}. Send exactly one note with side "${refresh.side}", startLine ${refresh.startLine} and endLine ${refresh.endLine}. Desktop preserves earlier explanations and questions.`
         : 'Explain only uncovered added lines. Use contiguous new-side + rows. Skip lines that a current explanation covers and possible matches that need Reattach. An outdated explanation is replaced, unless it has a conversation. Keep each range tight. Send up to 50 per batch.',
@@ -393,7 +393,7 @@ export function composeAddDiffNotesPrompt(input: {
     'Instructions:',
     `1. Inspect this request's diff and existing notes first with: \`${helper} list ${id}\` (guide at ${guide}). The ID stays on this file while the person looks at something else, so never use \`current\` for this request.`,
     `2. Verify the returned diff matches ${comparablePath(input.path, maxPathChars)} (${input.staged ? 'staged' : 'working tree'}) and its \`repoFolder\` is ${comparablePath(input.folder, maxPathChars)}. If not, stop and say what was returned.`,
-    'If list returns no diff, explain the withheldReason or diffKind and stop. Never guess line numbers.',
+    `If list returns no diff, explain the withheldReason or diffKind and stop. Never guess line numbers. A long diff comes in pages: while the result has \`more\`, read the next page with \`${helper} list ${id} <page>\` and explain that page too.`,
     `3. Add one focused note for each distinct changed hunk or logical code block using \`${helper} add <json-file>\` with {"action":"add","contextId":"${id}","notes":[...]} (up to 50 notes per \`add\` call; for larger diffs, send additional \`add\` calls of up to 50 notes each). If Desktop says that the diff changed, run list with the same ID again. If the request expired, stop and ask the person to choose Add notes again. Do NOT collapse multiple changes into a single file-wide summary note or stop after one note.`,
     '4. Use the exact line numbers from `list` (`side: "new"` for `new:<line>` lines; `side: "old"` only for deleted `old:<line>` lines). Keep each note\'s `startLine` to `endLine` tight to its changed block without spanning unrelated hunks or overlapping other notes.',
     '5. ' + NOTE_CONTENT,

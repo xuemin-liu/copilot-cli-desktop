@@ -45,7 +45,7 @@ export function diffQuestionReply(request) {
 }
 
 /** Real renderer, PTY, Copilot and reply helper. The only model is the loopback fixture above. */
-export async function checkDiffQuestions(win, tabId) {
+export async function checkDiffQuestions(win, tabId, commands = []) {
   const ui = code => win.webContents.executeJavaScript(code)
   const wait = async (code, label, timeout = 60_000) => {
     for (const end = Date.now() + timeout; Date.now() < end; await delay(100)) {
@@ -171,4 +171,58 @@ export async function checkDiffQuestions(win, tabId) {
   await ui(`${entries}[${clicked}].click()`)
   await wait(noteBody, 'the requested note on the clicked file')
   console.log('Add notes reached the clicked file through the real helper with another file open and the panel hidden')
+
+  // The same process goes on in another conversation or folder. Notes and questions still work there.
+  const backlog = () => ui(`window.copilotDesktop.getTabBacklog(${JSON.stringify(tabId)})`)
+  const plain = text => text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\s/g, '')
+  const times = (text, part) => text.split(part).length - 1
+  for (const { command, conversation } of commands) {
+    // The redrawn transcript can quote a question that looks like an approval. The person can still type, so only the screen counts.
+    for (const end = Date.now() + 60_000; session.screenActivity !== 'idle' || session.composer?.state !== 'empty'; await delay(200)) {
+      assert.ok(Date.now() < end, 'no idle prompt for ' + command)
+    }
+    const before = session.lastSessionId
+    await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tabId)}, ${JSON.stringify(command)})`)
+    await delay(800)
+    await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tabId)}, '\\r')`)
+    await delay(3000)
+    await waitForIdle()
+    const state = await ui(`window.copilotDesktop.getState().then(s => s.tabs.find(t => t.id === ${JSON.stringify(tabId)}))`)
+    assert.equal(state.gitNotesReady, true, 'notes are offered after ' + command)
+    console.log('After', command, 'the other tools are', state.wslSessionTools)
+
+    const answered = `[...document.querySelectorAll('.git-diff-note')].find(node => node.textContent.includes('answer-ask-add'))`
+    const answers = `[...${answered}.querySelectorAll('.git-diff-note-msg-assistant')].filter(node => node.textContent.includes('answer-ask-follow')).length`
+    const count = await ui(answers)
+    await ui(`${answered}.querySelector('.git-diff-note-actions button:nth-last-child(2)').click()`)
+    await wait(`!!${answered}.querySelector('.git-diff-note-ask-form textarea')`, 'question editor after ' + command)
+    await ui(`(() => {
+      const area = ${answered}.querySelector('.git-diff-note-ask-form textarea')
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(area, ${JSON.stringify('Please explain ask-follow after ' + command.split(' ')[0].slice(1))})
+      area.dispatchEvent(new Event('input', { bubbles: true }))
+    })()`)
+    await wait(`!!${answered}.querySelector('.git-diff-note-ask-form button:first-child:enabled')`, 'Ask after ' + command)
+    await ui(`${answered}.querySelector('.git-diff-note-ask-form button:first-child').click()`)
+    await wait(answers + ' === ' + (count + 1), 'inline answer after ' + command)
+    // Copilot names a new conversation with its first message.
+    for (const end = Date.now() + 30_000; conversation && session.lastSessionId === before; await delay(200)) {
+      assert.ok(Date.now() < end, command + ' started no other conversation\n' + plain(await backlog()).slice(-400))
+    }
+
+    await waitForIdle()
+    const finished = times(plain(await backlog()), 'Finishedadd-notes')
+    seen.length = 0
+    service.handleCliRequest = async (tab, profile, owner, request) => {
+      const step = { action: request.action }
+      seen.push(step)
+      try { return await handle(tab, profile, owner, request) } catch (error) { step.error = String(error); throw error }
+    }
+    await click('.git-diff-add-notes:enabled')
+    for (const end = Date.now() + 90_000; seen.length < 2 || times(plain(await backlog()), 'Finishedadd-notes') === finished; await delay(200)) {
+      assert.ok(Date.now() < end, 'Add notes after ' + command + ' ' + JSON.stringify(seen) + '\n' + plain(await backlog()).slice(-600))
+    }
+    service.handleCliRequest = handle
+    assert.deepEqual(seen, [{ action: 'list' }, { action: 'add' }])
+    console.log('Ask and Add notes work after', command)
+  }
 }

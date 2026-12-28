@@ -963,7 +963,11 @@ if (!process.versions.electron) {
     await click('.session-git-toggle')
     await click('.git-review .primary-button:enabled')
     await click('.git-group[aria-label="Changes"] .git-entry[title^="A.txt"]')
-    if (gitQuestions) return checkDiffQuestions(win, tab.id)
+    if (gitQuestions) {
+      return checkDiffQuestions(win, tab.id, [
+        { command: '/new', conversation: true }, { command: '/clear', conversation: true }, { command: '/cwd /tmp' },
+      ])
+    }
     await click('.git-diff-add')
     await element('.git-diff-cursor')
     await until(async () => (await live())?.screenActivity === 'idle', 'idle Linux CLI prompt')

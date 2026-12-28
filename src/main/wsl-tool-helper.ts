@@ -160,8 +160,8 @@ async function run(kind: string, command: string, args: string[]) {
     let request: Record<string, unknown>
     if (command === 'current' && args.length === 0) {
       request = { action: 'current' }
-    } else if (command === 'list' && args.length <= 1) {
-      request = { action: 'list', ...(args.length === 1 ? { contextId: args[0] } : {}) }
+    } else if (command === 'list' && (args.length <= 1 || args.length === 2 && /^\d{1,4}$/.test(args[1]!))) {
+      request = { action: 'list', ...(args.length ? { contextId: args[0] } : {}), ...(args.length === 2 ? { page: Number(args[1]) } : {}) }
     } else if (command === 'add' && args.length <= 1) {
       const raw = args.length === 1
         ? (await input(args[0]!, '.json', MAX_GIT_NOTES_STDIN)).toString('utf8')
@@ -183,7 +183,7 @@ async function run(kind: string, command: string, args: string[]) {
     } else if (command === 'delete' && (args.length === 1 || args.length === 2)) {
       request = { action: 'delete', noteId: args[0], ...(args.length === 2 ? { contextId: args[1] } : {}) }
     } else {
-      throw new Error('Use current, list [CONTEXT_ID], add [/tmp/notes.json], reply NOTE_ID [QUESTION_ID] (text on stdin) or delete NOTE_ID [CONTEXT_ID].')
+      throw new Error('Use current, list [CONTEXT_ID [PAGE]], add [/tmp/notes.json], reply NOTE_ID [QUESTION_ID] (text on stdin) or delete NOTE_ID [CONTEXT_ID].')
     }
     return send({ kind, request })
   }

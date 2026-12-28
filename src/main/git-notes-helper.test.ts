@@ -60,6 +60,11 @@ test('parseSessionCommand accepts valid WSL git-notes payloads and rejects malfo
 
   assert.throws(() => parseSessionCommand({ tool: { kind: 'git-notes', request: { action: 'add', contextId: 'bad', notes: [] } } }))
   assert.throws(() => parseSessionCommand({ tool: { kind: 'git-notes', request: { action: 'current' }, extra: true } }))
+  const list = (request: object) => () => parseSessionCommand({ tool: { kind: 'git-notes', request: { action: 'list', ...request } } })
+  assert.doesNotThrow(list({ contextId: REQUEST, page: 2 }))
+  for (const wrong of [{ page: 2 }, { contextId: REQUEST, page: 0 }, { contextId: REQUEST, page: 1.5 }, { contextId: REQUEST, page: '2' }]) {
+    assert.throws(list(wrong), /A page is a number/)
+  }
 })
 
 test('a caller that Linux checked only by its process can use git-notes and no other tool', () => {
@@ -328,6 +333,40 @@ test('GIT_NOTES_HELPER_PS accepts add payloads without action and preserves UTF-
     assert.equal(parsed.label, utf8Sample)
     assert.equal(received.length, 1)
     assert.equal((received[0] as { action?: string }).action, 'add')
+    const list = (...args: string[]) => execFileAsync('powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, 'list', 'ctx-0123456789abcdef', ...args],
+      { env: { ...process.env, COPILOT_DESKTOP_GIT_NOTES_STATE: statePath }, encoding: 'utf8', timeout: 30_000 })
+    await list('2')
+    assert.deepEqual(received[1], { action: 'list', contextId: 'ctx-0123456789abcdef', page: 2 })
+    await assert.rejects(list('x'), /page number/)
+    assert.equal(received.length, 2)
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('GIT_NOTES_HELPER_SH asks for one page of a long diff', { skip: process.platform === 'win32' }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'git-notes-sh-'))
+  const token = 'a'.repeat(64)
+  const received: unknown[] = []
+  const server = createServer((req, res) => {
+    void handleGitNotesHttpRequest(req, res, () => 'owner-1', async (_ownerId, body) => { received.push(body); return { ok: true } })
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const script = join(dir, 'git-notes.sh'), state = join(dir, 'control.json')
+    await writeFile(script, GIT_NOTES_HELPER_SH)
+    await writeFile(state, JSON.stringify({ port: (server.address() as { port: number }).port, token }))
+    const list = (...args: string[]) => promisify(execFile)('sh', [script, 'list', 'ctx-0123456789abcdef', ...args],
+      { env: { ...process.env, COPILOT_DESKTOP_GIT_NOTES_STATE: state }, timeout: 30_000 })
+    await list('02')
+    await list()
+    assert.deepEqual(received, [
+      { action: 'list', contextId: 'ctx-0123456789abcdef', page: 2 }, { action: 'list', contextId: 'ctx-0123456789abcdef' },
+    ])
+    for (const page of ['x', '1;2', '12345']) await assert.rejects(list(page), /page number/)
+    assert.equal(received.length, 2)
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()))
     await rm(dir, { recursive: true, force: true })
