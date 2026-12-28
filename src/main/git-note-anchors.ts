@@ -4,6 +4,7 @@ import type { DiffNoteSide, GitDiffNote } from './git-diff-notes.js'
 import { maskSecrets } from './git-prompt.js'
 
 export const MAX_NOTE_QUOTE_CHARS = 600
+const MAX_PROBE_CHARS = 4 * 1024 * 1024
 const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g
 
 /** Derived only from a complete, sanitized range. Never hash the raw value of a masked secret. */
@@ -30,10 +31,11 @@ function sanitized(text: string): string {
   return maskSecrets(text.replace(CONTROL_CHARS, '')).text
 }
 
-function fingerprint(text: string, length: number, inPlaceOnly = false): GitNoteFingerprint {
+function fingerprint(text: string, rows: string[], inPlaceOnly = false): GitNoteFingerprint {
   return {
-    length, exact: digest(text), content: digest(withoutMarkers(text)),
-    changesOnly: !text.split('\n').some(line => !/^[+-]/.test(line)),
+    length: rows.length, exact: digest(text), content: digest(withoutMarkers(text)),
+    // Masking a value on the next line can consume that line's diff marker.
+    changesOnly: rows.every(line => /^[+-]/.test(line)),
     ...(inPlaceOnly && { inPlaceOnly: true }),
   }
 }
@@ -43,13 +45,17 @@ function completeQuote(note: GitDiffNote): boolean {
     note.quote.split('\n').length === note.endLine - note.startLine + 1
 }
 
+function inPlaceOnly(note: GitDiffNote): boolean {
+  return note.anchor ? note.anchor.inPlaceOnly === true : note.quote?.includes('[REDACTED') === true
+}
+
 function identity(note: GitDiffNote): GitNoteFingerprint | undefined {
-  if (note.redacted || !note.quote || note.anchor?.inPlaceOnly) return undefined
+  if (note.redacted || !note.quote || inPlaceOnly(note)) return undefined
   const length = note.endLine - note.startLine + 1
   if (note.anchor) return note.anchor.length === length ? note.anchor : undefined
   // Version 1 notes may have been clipped, masked or collected across a gap in the hunks.
-  if (!completeQuote(note) || note.quote.includes('[REDACTED')) return undefined
-  return fingerprint(note.quote, length)
+  if (!completeQuote(note)) return undefined
+  return fingerprint(note.quote, note.quote.split('\n'))
 }
 
 export function coversChangesOnly(note: GitDiffNote): boolean {
@@ -96,7 +102,7 @@ export class GitNoteRows {
     const text = sanitized(raw)
     return {
       quote: text.slice(0, MAX_NOTE_QUOTE_CHARS), redacted: false,
-      anchor: text ? fingerprint(text, lines.length, raw !== text) : undefined,
+      anchor: text ? fingerprint(text, lines, raw !== text) : undefined,
     }
   }
 
@@ -119,7 +125,7 @@ export class GitNoteRows {
     const prefix = contentOnly ? first.slice(1) : first
     let found: number | null = null
     // Bound repeated long-prefix probes on generated files. Lack of proof never permits relocation.
-    let budget = 4 * 1024 * 1024
+    let budget = MAX_PROBE_CHARS
     for (const [start, row] of rows) {
       if (!(contentOnly ? row.text.slice(1) : row.text).startsWith(prefix)) continue
       const lines: string[] = []
@@ -143,19 +149,26 @@ export class GitNoteRows {
     const length = note.endLine - note.startLine + 1
     const prefix = withoutMarkers(note.quote)
     const first = prefix.split('\n', 1)[0]!
-    const clean = note.anchor?.inPlaceOnly || note.quote.includes('[REDACTED')
-    const content = (line: string) => (clean ? sanitized(line) : line).slice(1)
+    const clean = inPlaceOnly(note)
+    let budget = MAX_PROBE_CHARS
     // Legacy ranges can span very large gaps. Only probe actual starts in rendered rows.
     for (const [i, row] of this.rows.new) {
       if (i > end) break
-      if (i + length <= start) continue
-      let text = content(row.text)
-      if (!text.startsWith(first)) continue
-      for (let j = i + 1; j < i + length && text.length < prefix.length; j++) {
+      if (i + length <= start || (!clean && !row.text.slice(1).startsWith(first))) continue
+      // Sanitize a masked range as one block, just as when saving it. A credential
+      // pattern can span lines. If repeated probes exceed the budget, skip the addition.
+      const lines = [row.text]
+      let size = row.text.length - 1
+      for (let j = i + 1; j < i + length && (clean || size < prefix.length); j++) {
         const next = this.line('new', j)
         if (!next) break
-        text += '\n' + content(next.text)
+        lines.push(next.text)
+        size += next.text.length
       }
+      budget -= size + 1
+      if (budget < 0) return true
+      const raw = lines.join('\n')
+      const text = withoutMarkers(clean ? sanitized(raw) : raw)
       // A complete short quote (especially a blank line) must not veto every longer line.
       if (text === prefix || (note.quote.length >= MAX_NOTE_QUOTE_CHARS && text.startsWith(prefix)) ||
         prefix.startsWith(text + '\n')) return true
@@ -167,6 +180,12 @@ export class GitNoteRows {
 /** A short diff contains all changed rows. It may omit any amount of unchanged context. */
 export class GitNoteEvidence {
   constructor(readonly shown: GitNoteRows, readonly allChanges: boolean, readonly whole?: GitNoteRows) {}
+
+  /** Undo can restore a masked quote at its own coordinates, never on the other staging side. */
+  findInSameBucket(note: GitDiffNote): Match {
+    if (inPlaceOnly(note) && (this.shown.matches(note) || this.whole?.matches(note))) return note.startLine
+    return this.find(note)
+  }
 
   find(note: GitDiffNote): Match {
     if (this.allChanges && coversChangesOnly(note)) return this.shown.find(note)

@@ -1641,6 +1641,28 @@ for (const [label, code] of [
   ['masked value', 'example ghp_' + 'x'.repeat(36)],
   ['control character', 'value\x1b[0m'],
 ] as const) {
+  test(`undoing an edit restores a ${label} note at its original coordinates with its thread`, async t => {
+    const fx = await notebook(t)
+    const text = additions(code, 'independent')
+    fx.setDiff(text)
+    const saved = (await fx.add(1)).added[0]!
+    const questionId = await fx.ask(saved.id)
+    await fx.cli({ action: 'reply', noteId: saved.id, questionId, text: 'Original answer' })
+    fx.setDiff(additions('inserted', code, 'independent'))
+    const detached = (await fx.read()).notes[0]!
+    assert.equal(detached.startLine, 1)
+    assert.ok(detached.location)
+    fx.setDiff(text)
+    const restored = (await fx.read()).notes[0]!
+    assert.equal(restored.id, saved.id)
+    assert.equal(restored.startLine, 1)
+    assert.equal(restored.location, undefined)
+    assert.equal(restored.stale, false)
+    assert.equal(restored.thread[0]?.id, questionId)
+    assert.equal(restored.thread[1]?.text, 'Original answer')
+    await fx.ask(saved.id)
+  })
+
   test(`in-place notes on a ${label} support line questions and explicit reattachment without automatic relocation`, async t => {
     const fx = await notebook(t)
     const text = additions(code, 'independent')
@@ -1693,6 +1715,61 @@ test('short masked quotes from existing workspaces still match in place, includi
   await fx.ask(first.id)
   fx.setDiff(text.replace('user: string', 'user: number'))
   assert.ok((await fx.read()).notes[0]?.location)
+  fx.setDiff(text)
+  assert.equal((await fx.read()).notes[0]?.location, undefined)
+})
+
+test('in-place recovery never transfers a masked conversation to identical coordinates after staging', async t => {
+  const fx = await notebook(t)
+  const text = additions('  token: string')
+  fx.setDiff(text)
+  const saved = (await fx.add(1)).added[0]!
+  fx.setDiff(additions('other'))
+  assert.ok((await fx.read()).notes[0]?.location)
+  fx.setWorkingExists(false)
+  fx.setStagedDiff(text)
+  fx.select(true)
+  const staged = (await fx.read()).notes
+  assert.equal(staged.length, 1)
+  assert.equal(staged[0]?.id, saved.id)
+  assert.equal(staged[0]?.sourceStaged, false)
+  const { scope } = await fx.service.prepareRefresh(10, fx.report, session[0], session[2],
+    { mode: 'uncovered', diffHash: displayedHash(text) })
+  assert.equal((await fx.add(1, 1, scope.contextId)).skipped[0]?.reason, 'possible-match-reattach-first')
+})
+
+test('uncovered refresh checks actual addition markers when masking spans two lines', async t => {
+  const fx = await notebook(t)
+  const mixed = '@@ -1 +1,2 @@\n+  token:\n     type: string'
+  fx.setDiff(mixed)
+  const original = await fx.service.prepareRefresh(10, fx.report, session[0], session[2],
+    { mode: 'uncovered', diffHash: displayedHash(mixed) })
+  assert.equal((await fx.add(1, 2, original.scope.contextId)).skipped[0]?.reason, 'not-an-uncovered-addition')
+
+  const text = additions('properties:', '  token:', '    type: string', 'other: 1')
+  fx.setDiff(text)
+  const { scope } = await fx.service.prepareRefresh(10, fx.report, session[0], session[2],
+    { mode: 'uncovered', diffHash: displayedHash(text) })
+  const { added, skipped } = await fx.add(2, 3, scope.contextId)
+  assert.deepEqual(skipped, [])
+  const current = (await fx.read()).notes[0]!
+  assert.equal(current.id, added[0]!.id)
+  assert.equal(current.location, undefined)
+  assert.match(current.quote, /\[REDACTED\]/)
+  assert.equal((await fx.add(2, 3, scope.contextId)).skipped[0]?.reason, 'already-noted')
+})
+
+test('uncovered refresh skips a shifted multi-line masked quote but accepts an unrelated addition', async t => {
+  const fx = await notebook(t)
+  fx.setDiff(additions('  token:', '    type: string'))
+  await fx.add(1, 2)
+  const moved = additions('first', 'next', '  token:', '    type: string', 'new')
+  fx.setDiff(moved)
+  const { scope } = await fx.service.prepareRefresh(10, fx.report, session[0], session[2],
+    { mode: 'uncovered', diffHash: displayedHash(moved) })
+  assert.equal((await fx.add(4, 4, scope.contextId)).skipped[0]?.reason, 'possible-match-reattach-first')
+  assert.equal((await fx.add(5, 5, scope.contextId)).added.length, 1)
+  assert.equal((await fx.read()).notes[0]!.startLine, 1)
 })
 
 test('redacted rows stay inline across views and allow refresh of other additions without exposing code', async t => {

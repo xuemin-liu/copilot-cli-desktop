@@ -818,7 +818,7 @@ export class GitDiffNotesService {
       else unresolved.push(note)
     }
     for (const note of unresolved) {
-      const match = evidence.find(note)
+      const match = evidence.findInSameBucket(note)
       if (typeof match === 'number' && !this.isSending(note) &&
         !overlaps(accepted, note, match, match + note.endLine - note.startLine)) {
         place(note, match)
