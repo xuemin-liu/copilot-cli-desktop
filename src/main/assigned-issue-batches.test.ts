@@ -7,6 +7,9 @@ import {tmpdir} from 'node:os'
 import {WorkflowAutomations,type AutomationHost} from './workflow-automations.js'
 import {AssignmentMemory,assignmentStillCurrent,readAutomationEvents} from './workflow-automation-source.js'
 import {GithubReadFailed} from './workflow-github.js'
+import type {WslClient} from './wsl-client.js'
+import {readWorkflowAccount} from './wsl-workflow.js'
+import {wslSource} from './wsl-workflow-source.js'
 const root='repos/owner/repo',MINUTE=60_000
 const listPath=/^repos\/owner\/repo\/issues\?assignee=viewer&state=open&sort=updated&direction=desc&per_page=100&page=(\d+)$/
 interface Row {number:number;state:string;updated:number;assignees:{id:number}[];events:{id:number;at:number;actor:number}[];pull?:true}
@@ -269,6 +272,53 @@ for(const [what,failure] of [['answers 502',new GithubReadFailed(502,false)],['i
     assert.deepEqual(h.numbers(),[...range(1,31),40])
     assert.ok(h.rule.lastPollAt)
   }))
+
+test('one unreadable issue does not stop a WSL rule',async()=>fixture(async h=>{
+  const location={name:'Ubuntu',guid:'12345678-1234-1234-1234-123456789123',root:'/home/me/work'},identity='a'.repeat(64)
+  const client={call:async(request:Parameters<typeof readWorkflowAccount>[0])=>
+    readWorkflowAccount(request,h.github.api,'https://github.com/owner/repo',identity,async()=>identity)} as unknown as WslClient
+  h.host.source=async(_project,repository,owner,explicit)=>wslSource(location,repository,()=>client,()=>location,owner,explicit,async()=>true)
+  await configure(h)
+  h.advance();h.github.assignMany(1,31)
+  h.github.unreadable.set(30,new GithubReadFailed(502,false))
+  for(let poll=0;poll<4;poll++){await h.poll();h.advance(30*MINUTE)}
+  assert.deepEqual(h.numbers(),[...range(1,29),31])
+}))
+
+test('one unreadable issue among few on pages full of pull requests does not hide the pages after them',async()=>fixture(async h=>{
+  await configure(h)
+  h.advance();h.github.assignMany(101,100)
+  h.advance();h.github.assignMany(1,20);h.github.addPulls(2001,480)
+  h.github.unreadable.set(1,new GithubReadFailed(502,false))
+  for(let poll=0;poll<12;poll++){await h.poll();h.advance(30*MINUTE)}
+  assert.deepEqual(h.numbers(),[...range(2,19),...range(101,100)])
+}))
+
+test('an issue that stays unreadable does not keep one on a later page from its next try',async()=>fixture(async h=>{
+  h.github.assignMany(1,100)
+  h.advance();h.github.assignMany(101,500)
+  h.advance();await configure(h)
+  const failure=new GithubReadFailed(502,false)
+  h.github.unreadable.set(150,failure);h.github.unreadable.set(50,failure)
+  const counts=new Set<number|undefined>()
+  let polls=0
+  const pass=async()=>{
+    // A pass ends when the next one starts with fewer checked issues.
+    for(let checked=-1;polls<150;polls++){
+      await h.poll();h.advance(30*MINUTE)
+      const scan=h.view.scan
+      if(scan&&scan.checked<checked)return
+      checked=scan?.checked??0
+      if(checked>=598)counts.add(scan?.failed)
+    }
+  }
+  await pass()
+  assert.deepEqual([...counts],[2],'both stay in the count on the pages after them')
+  h.github.unreadable.delete(50)
+  await pass();await pass();await pass()
+  assert.ok(h.observed().includes(50))
+  assert.ok(!h.observed().includes(150))
+}))
 
 test('a restart in the middle continues with the issues that were not handled',async()=>fixture(async h=>{
   await configure(h);await h.automatic()

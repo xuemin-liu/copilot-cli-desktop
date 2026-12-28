@@ -170,7 +170,7 @@ interface SourceRead extends AssignedIssueRead {
 }
 class ReadInterrupted extends Error {}
 /** A failure that may lie in the issue being read, not in the connection, the account or a request limit. */
-const aboutIssue=(error:unknown):boolean=>!(error instanceof ReadInterrupted||error instanceof WorkflowSourceError
+const aboutIssue=(error:unknown):boolean=>!(error instanceof ReadInterrupted||error instanceof WorkflowSourceError&&!error.single
   ||error instanceof GithubReadFailed&&(error.rateLimited||error.status===401))
 interface PendingStart {id:string;key:string;rule:AutomationRule;controller?:AbortController;owner:string|undefined;manual:boolean;closed:boolean;draft:boolean}
 interface DeliveryPass {queued:Map<string,AutomationPreview>;admitted:number;yielded:Set<string>}

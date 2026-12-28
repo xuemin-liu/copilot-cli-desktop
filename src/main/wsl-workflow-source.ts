@@ -5,7 +5,10 @@ import type { WslLocation } from './wsl-location.js'
 import { wslKey } from './wsl-location.js'
 import { distributionRunning } from './wsl-process.js'
 
-export class WorkflowSourceError extends Error {}
+export class WorkflowSourceError extends Error {
+  /** `single`: only this read failed or took too long. The distribution, sign-in, account and repository may be fine. */
+  constructor(message: string, readonly single = false) { super(message) }
+}
 export type ProjectSource = { api: GithubApi; owner?: string; metered?: boolean }
 
 export function wslCheckerContext(client: Pick<WslClient,'call'>, current: () => void): import('./tiered-review.js').ReviewInput['checkerContext'] {
@@ -48,7 +51,7 @@ export async function wslSource(target: WslLocation, repository: string, client:
       check()
       if ('problem' in response) {
         if (response.problem === 'rate-limit') throw new GithubReadFailed(response.status, true)
-        throw new WorkflowSourceError(problems[response.problem] ?? problems.source)
+        throw new WorkflowSourceError(problems[response.problem] ?? problems.source, response.problem === 'source')
       }
       const key = createHash('sha256').update(JSON.stringify([wslKey(target),response.owner])).digest('hex')
       if (!/^[a-f0-9]{64}$/.test(response.owner) || (owner && key !== owner)) throw new WorkflowSourceError(problems.account)
@@ -59,7 +62,7 @@ export async function wslSource(target: WslLocation, repository: string, client:
     }
     try {
       return await Promise.race([read(),new Promise<never>((_,reject) => {
-        timer = setTimeout(() => reject(new WorkflowSourceError('Linux GitHub read timed out. Check the distribution and sign-in.')),explicit ? 30_000 : 12_000)
+        timer = setTimeout(() => reject(new WorkflowSourceError('Linux GitHub read timed out. Check the distribution and sign-in.', true)),explicit ? 30_000 : 12_000)
       })])
     } catch (error) {
       if (error instanceof WorkflowSourceError || error instanceof GithubReadFailed) throw error

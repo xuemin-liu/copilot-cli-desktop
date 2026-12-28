@@ -141,10 +141,13 @@ interface ScanState {
   trusted:Set<number>
   /** Covered by the current pass over the whole list. */
   checked:Set<number>
-  /** A pass tries one unreadable issue at most, because each failure also delays the readable ones. */
-  failing:boolean
-  /** The pass went on without an issue that it could not read, so it does not count as complete. */
-  skipped:boolean
+  /**
+   * The one unreadable issue that this pass tries again, because each failure also delays the readable ones. It is the one of
+   * the last pass that waited longest, on whatever page, so that none keeps another from its turn.
+   */
+  retry:number|undefined
+  /** Unreadable issues that the pass went on without, so it does not count as complete. */
+  skipped:Set<number>
   page:number
   turn:number
 }
@@ -160,7 +163,7 @@ interface ScanReading {
  * tell which issues still wait for their first look.
  */
 export class AssignmentScan {
-  private state:ScanState={order:new Map(),trusted:new Set(),checked:new Set(),failing:false,skipped:false,page:2,turn:0}
+  private state:ScanState={order:new Map(),trusted:new Set(),checked:new Set(),retry:undefined,skipped:new Set(),page:2,turn:0}
   private next:{state:ScanState;progress:ScanProgress|undefined;completes:boolean}|undefined
   private blamed:number|undefined
   progress:ScanProgress|undefined
@@ -181,23 +184,21 @@ export class AssignmentScan {
     const {state}=this,asked=state.order.get(number)
     state.order.set(number,{updated:'',final:false,...asked,turn:++state.turn,failed:true})
     state.checked.delete(number)
-    state.failing=true
+    if(state.retry===number)state.retry=undefined
   }
-  /** The issues to ask about now, of those that need it. `updated` is what the list shows. */
-  choose(need:readonly number[],listed:number,updated:(number:number)=>string,key:(number:number)=>string):number[] {
-    if(listed<=BATCH)return [...need]
-    const {order,trusted,checked,failing}=this.state
+  /** The issues to ask about now, of those that need it. `whole`: a batch covers the whole list. `updated` is what the list shows. */
+  choose(need:readonly number[],whole:boolean,updated:(number:number)=>string,key:(number:number)=>string):number[] {
+    if(whole)return [...need]
+    const {order,trusted,checked,retry}=this.state
     const newest=(a:number,b:number)=>Date.parse(updated(b))-Date.parse(updated(a))
     const repeated=(number:number)=>order.get(number)?.updated===updated(number)
-    const failed=need.filter(number=>order.get(number)?.failed)
     const able=need.filter(number=>!order.get(number)?.failed)
     const settled=(number:number)=>repeated(number)&&order.get(number)!.final
     const quick=able.filter(number=>!settled(number))
       .sort((a,b)=>Number(repeated(a))-Number(repeated(b))||newest(a,b)).slice(0,QUICK)
     const batch=new Set<number>()
     // The rest had its turn. This one comes first, so that another failure costs few requests.
-    if(failed.length&&!failing&&able.every(number=>checked.has(number)))
-      batch.add(failed.reduce((a,b)=>order.get(b)!.turn<order.get(a)!.turn?b:a))
+    if(retry!==undefined&&need.includes(retry)&&able.every(number=>checked.has(number)))batch.add(retry)
     for(const number of quick)batch.add(number)
     // Nothing overtakes the one that waited longest, however busy the others are.
     const turn=(number:number)=>order.get(number)?.turn??0
@@ -218,16 +219,17 @@ export class AssignmentScan {
     for(const [number,asked] of read){order.set(number,{...asked,turn:++turn});trusted.add(number);checked.add(number)}
     for(const number of cached)checked.add(number)
     const open=listed.filter(number=>!checked.has(number))
-    const failed=open.filter(number=>order.get(number)?.failed).length
+    const failed=new Set([...state.skipped,...open.filter(number=>order.get(number)?.failed)].filter(number=>!checked.has(number)))
     // An unreadable issue holds up neither the pages after it nor the next pass.
-    const covered=open.length===(state.failing?failed:0),skipped=state.skipped||covered&&open.length>0
+    const covered=open.every(number=>failed.has(number)&&number!==state.retry),skipped=covered?failed:state.skipped
     const last=!more||state.page+2*WINDOW>LAST_PAGE
     const partial=more||state.page>2
-    const completes=covered&&!more&&!skipped
-    const progress=completes?undefined:{checked:partial?checked.size:listed.length-open.length,listed:listed.length,more:partial,failed}
+    const completes=covered&&!more&&!skipped.size
+    const progress=completes?undefined:{checked:partial?checked.size:listed.length-open.length,listed:listed.length,more:partial,failed:failed.size}
+    const oldest=[...skipped].sort((a,b)=>order.get(a)!.turn-order.get(b)!.turn)[0]
     this.next={completes,progress,state:covered&&last
-      ?{order,trusted,turn,checked:new Set(),failing:false,skipped:false,page:2}
-      :{order,trusted,turn,checked,failing:state.failing,skipped,page:covered?state.page+WINDOW:state.page}}
+      ?{order,trusted,turn,checked:new Set(),retry:oldest,skipped:new Set(),page:2}
+      :{order,trusted,turn,checked,retry:state.retry,skipped,page:covered?state.page+WINDOW:state.page}}
   }
   commit():void {
     if(!this.next)return
@@ -325,7 +327,7 @@ async function assignedIssues(api:GithubApi,root:string,repository:string,fullNa
     const before=await relist(),listed=[...before.issues.keys()]
     const cached=listed.filter(number=>scan?.trusts(number)&&memory.certain(slot(number)))
     const known=new Set(cached),need=listed.filter(number=>!known.has(number))
-    const batch=scan?scan.choose(need,listed.length,number=>updated(before.issues.get(number)!),number=>`${prefix}${number}`):need.slice(0,BATCH)
+    const batch=scan?scan.choose(need,!before.more&&scan.page===2&&listed.length<=BATCH,number=>updated(before.issues.get(number)!),number=>`${prefix}${number}`):need.slice(0,BATCH)
     const read=new Map<number,{updated:string;final:boolean}>(),shown=new Set(cached)
     for(const [number,issue] of before.issues)issues.set(number,issue)
     let last=before

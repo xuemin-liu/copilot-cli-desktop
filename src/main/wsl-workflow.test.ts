@@ -10,7 +10,7 @@ import { BUSY_CALLS_PER_HOUR, GithubPollBudget, RATE_LIMIT_BACKOFF_MS } from './
 import { PrReviewQueue } from './pr-review-queue.js'
 import { readWorkflowAccount, workflowRoute } from './wsl-workflow.js'
 import { GithubReadFailed } from './workflow-github.js'
-import { wslSource } from './wsl-workflow-source.js'
+import { WorkflowSourceError, wslSource } from './wsl-workflow-source.js'
 import { WorkflowStore } from './workflow-store.js'
 import {wslKey} from './wsl-location.js'
 
@@ -73,6 +73,26 @@ test('only project GitHub reads are relayed, and background polling cannot start
   await assert.rejects(different.api('user'),/changed/)
   await assert.rejects(wslSource(location,repository,()=>({call:async()=>({problem:'auth'})} as unknown as WslClient),
     ()=>location,undefined,false,async()=>true),/gh auth login/)
+})
+
+test('a failed Linux read tells whether only that read is affected',async t=>{
+  let answer:()=>Promise<unknown>=async()=>({owner:identity,data:{id:1}})
+  const {api}=await wslSource(location,repository,()=>({call:async()=>answer()} as unknown as WslClient),()=>location,undefined,false,async()=>true)
+  const single=async()=>api('repos/owner/repo/issues/1').then(()=>assert.fail('The read succeeded'),error=>{
+    assert.ok(error instanceof WorkflowSourceError)
+    return error.single
+  })
+  for(const [problem,expected] of [['source',true],['auth',false],['account',false],['repository',false]] as const){
+    answer=async()=>({problem,calls:2})
+    assert.equal(await single(),expected,problem)
+  }
+  answer=async()=>{throw new Error('worker lost')}
+  assert.equal(await single(),false)
+  t.mock.timers.enable({apis:['setTimeout']})
+  answer=()=>new Promise(()=>{})
+  const late=single()
+  t.mock.timers.tick(12_000)
+  assert.equal(await late,true)
 })
 
 test('task ownership survives restart and rejects the same conversation in a different Linux workspace',async t=>{
