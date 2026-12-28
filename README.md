@@ -1474,6 +1474,7 @@ Select **WSL · distribution** in the session header to see which controls are a
 Neither window width nor tab visibility changes which features the session supports.
 
 In the main window, the branch icon opens **Git**, the globe opens **Browser**, and **↻** restarts the session.
+The single speech bubble opens **Chat**.
 The overlapping speech bubbles open [Fork into side chat](#side-chats-in-wsl) for a running Copilot CLI, Claude Code or Codex session.
 Antigravity offers [Fork into new tab](#fork-an-antigravity-conversation).
 You can also open the session in a separate window or close it. In the separate window, the globe brings the session’s browser page forward.

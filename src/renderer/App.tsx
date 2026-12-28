@@ -8,7 +8,7 @@ import { WslFanOutReport, prefillWslAttempt, type WslFanOutReportData } from './
 import { DiagnosticsView } from './components/DiagnosticsView.js'
 import { useRecentSessions } from './components/RecentSessionsDialog.js'
 import { Sidebar } from './components/Sidebar.js'
-import { GitBranchIcon, SessionArrowIcon } from './components/Icons.js'
+import { SessionArrowIcon } from './components/Icons.js'
 import { SessionWorkspace } from './components/SessionWorkspace.js'
 import { ImportedSessions } from './components/ImportedContext.js'
 import { SessionTransferPanel } from './components/SessionTransferPanel.js'
@@ -219,10 +219,9 @@ export function App(): JSX.Element {
   }, [currentChatTab])
   const chatControl = chatOwnerId && chatOwner && canStartChat(chatOwner) ? (
     <button type="button" aria-expanded={chatVisible} aria-label="Open session chat"
-      className={state.windowSessionId ? 'icon-button session-chat-toggle' : 'session-chat-toggle'}
-      title={state.windowSessionId ? 'Open session chat' : undefined}
+      className="icon-button session-chat-toggle" title="Open session chat"
       aria-controls={currentChatTab ? `tool-content-${SESSION_CHAT_TOOL_ID}` : undefined} onClick={() => showChat(true)}>
-      {state.windowSessionId ? <MessageCircle size={16} aria-hidden="true" focusable="false" /> : 'Chat'}
+      <MessageCircle size={16} aria-hidden="true" focusable="false" />
     </button>
   ) : null
   const chat = state.sessionChats?.find(view => view.ownerTabId === chatOwner?.id)
@@ -1019,9 +1018,7 @@ export function App(): JSX.Element {
     gitPanelAvailable.current = documentTools && !activeProfile?.general
     const renderSession = (active: boolean, focused: boolean) => <SessionWindow active={active} focused={focused} multipleDocuments={Boolean(state.multipleDocuments)}
       toolsControl={documentTools && toolsControl}
-      gitControl={documentTools && !activeProfile?.general &&
-        <button type="button" className="icon-button session-git-toggle" aria-pressed={gitOpen} aria-label={gitOpen ? 'Hide Git panel' : 'Show Git panel'}
-          title="Git (Ctrl+Shift+G)" onClick={toggleGit}><GitBranchIcon /></button>}
+      gitOpen={gitOpen} {...(documentTools && !activeProfile?.general ? { onToggleGit: toggleGit } : {})}
       onManageSkillPacks={setPackSource} tab={tab} tabs={state.tabs} error={operationError} chatControl={chatControl}
       keepGoing={state.keepGoing?.find(view => view.tabId === tab.id)} desktopSendAvailability={state.desktopSendAvailability?.[tab.id]}
       schedules={state.schedules ?? []} scheduleError={state.scheduleError ?? null}

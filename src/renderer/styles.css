@@ -772,9 +772,9 @@ button:disabled {
 }
 .terminal-pull-action-slot:empty { display: none; }
 /* The preview button follows focus. Reserve its space in a split so the main toolbar keeps the same rows. */
-.terminal-area-split .session-pane-header:has(> .session-fork) .terminal-pull-action-slot:empty { display: flex; height: 28px; }
+.terminal-area-split .session-pane-header:has(.session-fork) .terminal-pull-action-slot:empty { display: flex; height: 28px; }
 .session-pane-header:has(.terminal-pull-action),
-.terminal-area-split .session-pane-header:has(> .session-fork) { gap: 2px; padding-inline: 5px; }
+.terminal-area-split .session-pane-header:has(.session-fork) { gap: 2px; padding-inline: 5px; }
 .input-dialog.terminal-pull-dialog { width: min(600px, calc(100% - 32px)); color: inherit; max-height: calc(100vh - 32px); overflow: auto; }
 .terminal-pull-dialog::backdrop { background: rgb(4 6 10 / 72%); }
 .terminal-pull-url, .terminal-pull-dialog h3 { overflow-wrap: anywhere; }
@@ -1633,6 +1633,9 @@ button:disabled {
 .session-pane-header {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  flex-shrink: 0;
   gap: 4px;
   min-height: 38px;
   padding: 5px 10px;
@@ -1642,16 +1645,29 @@ button:disabled {
 }
 .session-pane-focused .session-pane-header { border-bottom-color: #4f88ff; }
 /* A docked pane can be just 480px wide. Keep the title readable and the trailing actions inside it. */
-.session-pane-header:has(> .session-fork) { flex-wrap: wrap; flex-shrink: 0; justify-content: flex-end; }
-.session-pane-header:has(> .session-fork) .session-pane-title { flex-basis: 8rem; }
+.session-window .session-pane-title,
+.session-pane-header:has(.session-fork) .session-pane-title { flex-basis: 8rem; }
 .session-pane-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.session-browser-actions { display: inline-flex; align-items: center; flex: none; gap: inherit; }
-.session-browser-actions:empty { display: none; }
+/* Let the header wrap between groups, keeping related controls on the same line. */
+.session-browser-actions, .session-prompt-actions, .session-toolbar-end, .session-window-actions {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: inherit;
+}
+.session-toolbar-end { max-width: 100%; flex-wrap: wrap; justify-content: flex-end; }
+:is(.session-browser-actions, .session-prompt-actions, .session-window-statuses, .session-window-actions):empty {
+  display: none;
+}
+.session-prompt-actions, .session-window-actions {
+  border-inline-start: 1px solid #343b48;
+  padding-inline-start: 5px;
+}
 .session-pane-header button { padding: 4px 8px; font-size: 12px; }
 .session-pane-header .icon-button { flex: 0 0 28px; padding: 0; font-size: 17px; }
 .icon-button { display: inline-flex; align-items: center; justify-content: center; }
 .icon-button .button-icon { flex: none; }
-.session-window .session-chat-toggle[aria-expanded="true"],
+.session-chat-toggle[aria-expanded="true"],
 .session-browser-toggle[aria-expanded="true"] { background: #1f3358; color: #9db9f5; }
 .bundled-skills { position: relative; flex: none; }
 .bundled-skills-toggle { white-space: nowrap; }
@@ -1715,7 +1731,6 @@ button:disabled {
 .wsl-toolbar-actions { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 8px; color: #dbe8f4; }
 .wsl-toolbar-actions > span { display: flex; align-items: center; gap: 5px; }
 .session-terminal { flex: 1; position: relative; min-height: 0; }
-.session-window .session-pane-header { flex-wrap: wrap; }
 .session-window-statuses { display: inline-flex; align-items: center; gap: 10px; }
 /* Each label is a line in the current font. Only the widest line contributes width, with no extra height. */
 .session-window-statuses [data-status-labels]::after {
