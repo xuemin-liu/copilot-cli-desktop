@@ -1,0 +1,82 @@
+/* Optional tool tabs: the panel itself never reserves space while hidden. */
+#root > .tool-panel-workspace { height: 100%; }
+.tool-panel-workspace { display:flex; flex:1; flex-direction:column; min-width:0; min-height:0; }
+.session-tools-toggle { flex:none; white-space:nowrap; }
+.workspace-tools[hidden], .tool-browser-host[hidden], .tool-git-host[hidden], .project-tools-content[hidden] { display:none; }
+.project-tools-content { display:contents; }
+.tool-launcher-global { display:flex; align-items:center; gap:6px; margin-top:8px; font-size:12px; color:#b7c0cf; }
+.tool-launcher-global input { flex:0 0 auto; width:auto; margin:0; }
+.tool-tab-strip { min-width:0; overflow-x:auto; scrollbar-width:thin; }
+.tool-tab { flex:0 0 auto; display:flex; align-items:center; border:1px solid transparent; border-radius:5px; max-width:220px; }
+.tool-tab-selected { background:#263b5b; border-color:#4f88ff; }
+.tool-tab [role=tab] { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; border:0; background:transparent; min-width:50px; }
+.tool-tab .tool-tab-close { flex:none; background:transparent; border:0; padding:4px 6px; }
+.tool-launcher { padding:22px 18px; overflow:auto; }
+.tool-empty-panel { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; color:#a5b1c3; font-size:13px; }
+.tool-empty-panel p { margin:0; }
+.tool-launcher h2 { font-size:17px; font-weight:500; margin:0 0 18px; }
+.tool-launcher form { display:flex; gap:6px; flex-wrap:wrap; }
+.tool-launcher input { min-width:100px; flex:1; padding:8px; border:1px solid #364153; border-radius:5px; background:#080b12; color:#e6edf3; }
+.tool-launcher-types { display:grid; gap:10px; margin-top:22px; }
+.tool-launcher-types button { display:grid; grid-template-columns:16px minmax(0,1fr); gap:5px 12px; padding:13px; text-align:left; overflow-wrap:anywhere; }
+.tool-launcher-types button > svg { grid-row:1 / 3; align-self:center; }
+.tool-launcher-types button > span { color:#a9b2c0; font-size:11px; }
+.tool-browser-host, .tool-git-host { display:flex; flex:1; min-height:0; min-width:0; }
+.tool-browser-host { container-type: inline-size; }
+.tool-browser-host > .browser-panel, .tool-git-host > .git-panel { flex:1; }
+.tool-terminal-host { display:flex; flex:1; min-height:0; min-width:0; }
+/* MyTerminal 0dd8c2b: inactive panes retain measurable width; never refit to zero columns. */
+.tool-terminal-host[hidden] { display:flex; position:absolute; inset:40px 0 0; visibility:hidden; pointer-events:none; }
+.myterminal-embedded .terminal-toolbar { flex-wrap:nowrap; height:32px; min-height:32px; overflow-x:auto; }
+.myterminal-embedded .terminal-toolbar-actions { flex-wrap:nowrap; flex-shrink:0; }
+.myterminal-embedded .terminal-toolbar-actions > button:not(.icon-btn) { padding:3px 6px; white-space:nowrap; }
+.myterminal-embedded .terminal-tab-root { position:relative; min-width:0; }
+.myterminal-embedded .terminal-toolbar-info { flex-shrink:0; }
+.myterminal-embedded .dialog { max-width:calc(100vw - 32px); max-height:calc(100vh - 48px); }
+.myterminal-embedded .dialog-body { overflow-y:auto; }
+.myterminal-connections { padding:10px 0; border-bottom:1px solid var(--border); }
+.myterminal-embedded .myterminal-connection-sidebar { width:100%; min-width:0; border:0; background:transparent; }
+.myterminal-embedded .myterminal-connection-sidebar .sidebar-header { flex-wrap:wrap; height:auto; padding:8px 0; }
+.myterminal-embedded .myterminal-connection-sidebar .session-info { display:flex; flex-direction:column; flex:1; min-width:0; text-align:left; }
+.myterminal-embedded .myterminal-connection-sidebar .session-list { max-height:340px; overflow:auto; }
+.workspace-tabbar-host { flex:none; min-width:0; }
+.workspace-tabbar-host .tabbar { min-width:0; height:auto; min-height:40px; padding:4px 6px; }
+.workspace-tabbar-host .tabbar-tabs { min-width:0; gap:3px; }
+.workspace-tabbar-host .tab { padding:0; min-width:0; max-width:240px; border-radius:5px; }
+.workspace-tabbar-host .tab > [role="tab"] { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+.workspace-tabbar-host .tab > [role="tab"]:has(.browser-tab-icon) { display:flex; align-items:center; gap:4px; }
+.workspace-tabbar-host .browser-tab-icon { flex:none; pointer-events:none; }
+.workspace-tabbar-host .browser-tab-icon:not(.browser-test-badge) { color:#929baa; }
+.workspace-tabbar-host .tabbar-actions { flex:none; gap:3px; }
+.workspace-tabbar-host .tabbar-actions button { width:auto; min-width:28px; height:30px; white-space:nowrap; }
+.workspace-tabbar-host .broadcasting { border-bottom:2px solid #d29922; }
+.workspace-tabbar-host .broadcast-active { color:#d29922; gap:4px; }
+.workspace-tabbar-host .tab-ctx-menu { position:fixed; width:230px; z-index:1000; }
+.myterminal-connection-actions { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px; }
+.myterminal-connection-row { display:flex; gap:6px; margin-top:6px; }
+.myterminal-connection-row > button:first-child { flex:1; overflow:hidden; text-overflow:ellipsis; text-align:left; }
+.myterminal-embedded .sftp-new-folder { display:flex; gap:4px; padding:6px; }
+.myterminal-embedded .sftp-new-folder input { min-width:0; flex:1; }
+.tool-terminal-panel { display:flex; flex-direction:column; flex:1; min-height:0; min-width:0; }
+.tool-terminal-environment { display:flex; flex:none; gap:10px; padding:4px 8px; background:#151c26; color:#c2ccda; font-size:11px; }
+.tool-terminal-environment span { flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.tool-terminal-screen { flex:1; min-height:0; min-width:0; overflow:hidden; background:#0b1020; padding:6px; }
+.tool-terminal-screen .xterm { height:100%; }
+.tool-terminal-toolbar, .tool-terminal-footer { display:flex; align-items:center; gap:4px; padding:4px 6px; flex:none; font-size:11px; }
+.tool-terminal-toolbar input { flex:1; min-width:45px; width:80px; background:#080b12; color:#e6edf3; border:1px solid #364153; padding:4px; }
+.tool-terminal-toolbar button, .tool-terminal-footer button { font-size:11px; white-space:nowrap; padding:3px 6px; }
+.tool-terminal-footer { min-height:28px; border-top:1px solid #303640; }
+.tool-terminal-footer span { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.tool-terminal-error { color:#ffb4aa; padding:6px; overflow-wrap:anywhere; max-height:100px; overflow:auto; }
+.tool-terminal-error button { float:right; }
+.tool-launcher .tool-connection-form { display:flex; flex-direction:column; gap:10px; padding-top:16px; }
+.tool-connection-form h3 { margin:0; }
+.tool-connection-form label { display:flex; flex-direction:column; gap:4px; font-size:12px; }
+.tool-connection-form p { color:#a9b2c0; font-size:12px; margin:0; }
+.tool-connection-form button { margin-right:6px; }
+.browser-capture-scope { margin:4px 8px; color:#a9b2c0; font-size:11px; }
+
+.tool-recents { display:flex; flex-direction:column; gap:6px; margin-top:20px; }
+.tool-recents button { text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
+

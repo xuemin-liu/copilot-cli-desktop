@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
-import { listPackage } from '@electron/asar'
+import { extractFile, listPackage } from '@electron/asar'
 import { FuseState, FuseV1Options, getCurrentFuseWire } from '@electron/fuses'
 
 /**
@@ -101,6 +101,16 @@ for (const name of ['preload', 'settings-preload']) {
 }
 const unbundled = archiveEntries.map(entry => entry.replaceAll('\\', '/')).filter(entry => /^\/dist\/src\/bridge\/./.test(entry) || (/^\/dist\/src\/preload\/./.test(entry) && !entry.endsWith('.cjs')))
 if (unbundled.length > 0) throw new Error(`Packaged archive contains unbundled preload files: ${unbundled.join(', ')}`)
+// The app loads one styles.css, which the build puts together from src/renderer/styles/. The parts stay out, and a
+// styles.css that still names a part would leave the rules of that part out of the app without any error.
+const styleParts = archiveEntries.map(entry => entry.replaceAll('\\', '/')).filter(entry => /^\/dist\/src\/renderer\/styles(?:\/|$)/.test(entry))
+if (styleParts.length > 0) throw new Error(`Packaged archive contains the parts of styles.css: ${styleParts.join(', ')}`)
+if (!archiveEntries.some(entry => entry.replaceAll('\\', '/') === '/dist/src/renderer/styles.css')) {
+  throw new Error('Packaged application is missing styles.css')
+}
+if (/@import[^;\n]*\/styles\//.test(extractFile(asarPath, join('dist', 'src', 'renderer', 'styles.css')).toString('utf8'))) {
+  throw new Error('Packaged styles.css names a part of src/renderer/styles/ instead of holding its rules')
+}
 if (!archiveEntries.some(entry => entry.replaceAll('\\', '/').endsWith('/@xterm/headless/lib-headless/xterm-headless.js'))) {
   throw new Error('Packaged application is missing the main process terminal parser')
 }
