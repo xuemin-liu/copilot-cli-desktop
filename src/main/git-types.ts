@@ -293,6 +293,8 @@ export interface GitLogPage { headOid: string; entries: GitLogEntry[]; restart: 
 
 export interface GitCommitDetails {
   body: string
+  /** Seconds since 1970, or null when Git gave no date. */
+  committedAt: number | null
   missingParent: string | null
   files: Array<{ path: string; added: number | null; deleted: number | null; binary: boolean }>
   truncated: boolean

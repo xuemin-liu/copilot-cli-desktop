@@ -58,7 +58,7 @@ const READ_OPS: ReadonlySet<WslRequest['op']> = new Set([
   'rule-worktree', 'issue-checkout', 'workflow-read', 'workflow-observe', 'workflow-checkout',
   'terminal-pr-origin', 'terminal-pr-list', 'terminal-pr-detail', 'terminal-pr-cancel',
 ])
-const READ_GIT = new Set([...wslTurnReads, 'status', 'diff', 'notes-diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'head-commit', 'branches', 'worktrees', 'rescan'])
+const READ_GIT = new Set([...wslTurnReads, 'status', 'diff', 'notes-diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'commit-notes-diff', 'head-commit', 'branches', 'worktrees', 'rescan'])
 
 /** These reads must neither start a distribution nor extend an otherwise idle connection. */
 function passiveFileRead(request: WslRequest): boolean {

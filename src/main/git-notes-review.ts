@@ -6,12 +6,10 @@ import type { GitDiffKind, GitEntryView, GitNotesWithheldReason, GitRepoStatusVi
 export const MAX_REVIEW_FILES = 300
 export const MAX_SUMMARY_CHARS = 8_000
 
-/** What a session can be asked to explain. Commits get their own kind. */
-export interface GitNotesTarget {
-  kind: 'uncommitted'
-  repoFolder: string
-  repoName: string
-}
+/** What a session can be asked to explain. */
+export type GitNotesTarget = { repoFolder: string; repoName: string } & (
+  | { kind: 'uncommitted' }
+  | { kind: 'commit'; oid: string; subject: string })
 
 /** Why no note can explain (a part of) a file. */
 export type GitNotesFileReason = GitNotesWithheldReason | Exclude<GitDiffKind, 'text'> | 'too-many-lines' | 'not-checked'
