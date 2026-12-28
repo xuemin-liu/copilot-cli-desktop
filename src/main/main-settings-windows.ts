@@ -673,6 +673,7 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
 
   let before: DesktopPreferences | null = null
   let applied: DesktopPreferences | null = null
+  let stagedScheduleLimits: ScheduleLimits | undefined
   let updateChecksChanged = false
   let shortcutChanged = false
   let overridesChanged = false
@@ -718,10 +719,13 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     }
     if (typeof values.multipleDocuments === 'boolean' && values.multipleDocuments !== multipleDocuments
       && projectToolService?.documentGitBusy()) throw new Error(GIT_BUSY_MESSAGE)
-    before = settingsPreferences()
+    // The previous queued write is already durable here, even if its caller is still
+    // returning from a reviewer-catalog save. Roll back to that committed group.
+    before = settingsPreferences(desktopConfig.scheduleLimits)
     if ('scheduleLimits' in values) {
       previousScheduleLimits = desktopConfig.scheduleLimits
-      desktopConfig.scheduleLimits = { ...values.scheduleLimits as ScheduleLimits }
+      stagedScheduleLimits = { ...values.scheduleLimits as ScheduleLimits }
+      desktopConfig.scheduleLimits = stagedScheduleLimits
     }
     updateChecksChanged = typeof values.automaticUpdateChecks === 'boolean'
       && desktopConfig.automaticUpdateChecks !== values.automaticUpdateChecks
@@ -800,7 +804,8 @@ export async function updateDesktopPreferences(values: Record<string, unknown>):
     updateTrayVisibility()
     broadcastSettingsPreferences()
   })
-  if ('scheduleLimits' in values) previousScheduleLimits = undefined
+  // A later queued save may already be staging its own group. Only publish ours.
+  if (desktopConfig.scheduleLimits === stagedScheduleLimits) previousScheduleLimits = undefined
   broadcastSettingsPreferences()
   if (overridesChanged || 'scheduleLimits' in values || isReopenShortcut(values.reopenShortcut) || REVIEWER_LIMIT_FIELDS.some(({ key }) => key in values)) broadcastState()
   if (typeof values.multipleDocuments === 'boolean') await changeDocumentMode(values.multipleDocuments)

@@ -21990,16 +21990,23 @@ test('schedule limits save as a group and a failed write cannot affect a new pro
   const limits = { ...DEFAULT_DESKTOP_CONFIG.scheduleLimits, maxActive: 5, maxPerSession: 3, lateGraceMinutes: 4 }
   await assert.rejects(save({ maxActive: 5 }), /six schedule limits/)
   await assert.rejects(save({ ...limits, lateGraceMinutes: 5 }), /shorter/)
-  assert.deepEqual((await save(limits)).scheduleLimits, limits)
-  assert.deepEqual((await readDesktopConfig(join(directory, 'desktop.json'))).scheduleLimits, limits)
+  await h.requestSettings('desktop-settings:update-preferences', { trayEnabled: false })
+  await h.flushConfig()
   const state = () => h.request('desktop:get-state')
   let fail!: () => void
   const held = new Promise<void>(resolve => { fail = resolve })
   const writing = new Promise<void>(started => h.holdDesktopConfigWrite(config => config.scheduleLimits.maxActive === 50,
     async () => { await held; throw new Error('disk full') }, started))
+  // Saving a reviewer list adds an async catalog step after the config write. The next
+  // write can start before this first request returns to its caller.
+  const first = h.requestSettings('desktop-settings:update-preferences', {
+    scheduleLimits: limits, reviewerEntries: [{ id: 'reviewer', cli: 'claude' }],
+  }) as Promise<DesktopConfig>
   const failed = assert.rejects(save(DEFAULT_DESKTOP_CONFIG.scheduleLimits), /disk full/)
-  await writing
   try {
+    const [saved] = await Promise.all([first, writing])
+    assert.deepEqual(saved.scheduleLimits, limits)
+    assert.deepEqual((await readDesktopConfig(join(directory, 'desktop.json'))).scheduleLimits, limits)
     assert.deepEqual((await state()).scheduleLimits, limits)
     assert.deepEqual((await h.requestSettings('desktop-settings:get') as DesktopConfig).scheduleLimits, limits)
     await h.request('desktop:schedule-create', tab, { text: 'Later', kind: 'once', at: Date.now() + 60_000 })
