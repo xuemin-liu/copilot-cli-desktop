@@ -136,8 +136,8 @@ async function probePane(key, discovered) {
   if (log.marker) console.log('Listing contains ' + log.marker)
 }
 
-function serve() {
-  const model = createCheckModelServer({ reply(request) {
+function serve(reply) {
+  const model = createCheckModelServer({ reply: reply ?? function (request) {
     const messages = request.messages ?? []
     const index = messages.findLastIndex(m => m.role === 'user')
     const content = JSON.stringify(messages[index]?.content ?? '')
@@ -174,9 +174,10 @@ function serve() {
   model.listen(0, '127.0.0.1', () => console.log(model.address().port))
   process.stdin.resume().once('end', () => { model.closeAllConnections(); model.close() })
 }
-export async function startToolsModel(distro) {
+export async function startToolsModel(distro, reply) {
   const source = await readFile(new URL('./check-model-server.mjs', import.meta.url), 'utf8')
-  const launch = wslLaunch({ ...distro, root: '/' }, 'node', ['--input-type=module', '-e', source + '\n' + probe + '\n' + probePane + '\n;(' + serve + ')()'])
+  const script = reply ? ';(' + serve + ')(' + reply + ')' : probe + '\n' + probePane + '\n;(' + serve + ')()'
+  const launch = wslLaunch({ ...distro, root: '/' }, 'node', ['--input-type=module', '-e', source + '\n' + script])
   const child = spawn(launch.file, launch.args, { cwd: launch.cwd, env: launch.env, windowsHide: true })
   const exited = once(child, 'exit')
   try {

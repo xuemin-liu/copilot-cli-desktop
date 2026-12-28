@@ -9,7 +9,7 @@ import type { SessionIdDiscovery } from './agent-cli.js'
 import { spawnNodePty } from './node-pty-backend.js'
 import { PtySession } from './pty-session.js'
 import { sessionCliLabel } from './session-cli.js'
-import { WslPromptRelay, wslPromptRelays } from './wsl-desktop-send.js'
+import { wslGitQuestionRelays, WslPromptRelay, wslPromptRelays } from './wsl-desktop-send.js'
 import { WslClient, WslReadTimeout, type WslRelayEndpoint, type WslToolsEndpoint } from './wsl-client.js'
 import { wslCodexMcpArgs } from './wsl-codex-mcp.js'
 import { isForkSessionId, supportsSessionFork } from './copilot-rpc.js'
@@ -367,6 +367,9 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
           ...(cli === 'codex' ? { codex: { program: command.program, server } } : {}),
         } })
         await endpoint.desktop?.connect(() => relay.call({ op: 'desktop-current' }))
+        if (cli === 'copilot' && command.sessionId) {
+          wslGitQuestionRelays.set(session, new WslPromptRelay(relay, endpoint, command.sessionId))
+        }
         const mcp = cli === 'codex' && folder.node
           ? wslCodexMcpArgs(folder.dir, folder.node, server, createHash('sha256').update(program).digest('hex')) : []
         if (cli === 'codex') endpoint.codexTools(mcp.length > 0)

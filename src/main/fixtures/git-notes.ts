@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { diffFingerprintText } from '../git-diff-lines.js'
 import { GitDiffNotesService, type GitDiffNotesDeps } from '../git-diff-notes.js'
 
 /** Identical staged edits in a small file and beyond the panel's whole-file preview in a large one. */
@@ -52,10 +54,19 @@ export async function checkStagedNotes(
     assert.equal(added[0]!.quote, '+int stagedValue = 7;')
     assert.equal(added[1]!.redacted, true)
     assert.equal(added[1]!.quote, '')
-    const ask = (noteId: string) => service.createQuestionFromUi({
-      ...report, senderId: 7, noteId, question: 'Explain this change', targetSessionId: 'session',
-    })
-    assert.equal((await ask(added[0]!.id)).excerpt, added[0]!.quote)
-    assert.equal((await ask(added[1]!.id)).excerpt, null)
+    const status = await reads.readRepoStatus(profileId, 7, repoId)
+    const entry = status.staged.find(item => item.path === path)!
+    const diff = await reads.readRepoDiff(profileId, 7, repoId, entry.id, true, false)
+    const diffHash = createHash('sha256').update(diffFingerprintText(diff)).digest('hex')
+    const ask = async (noteId: string) => {
+      const prepared = await service.createQuestionFromUi({
+        ...report, senderId: 7, target: { kind: 'note', noteId }, question: 'Explain this change',
+        tabId: 'session', recipientId: 'owner', diffHash,
+      })
+      prepared.release()
+      return prepared.excerpt
+    }
+    assert.equal(await ask(added[0]!.id), added[0]!.quote)
+    assert.equal(await ask(added[1]!.id), null)
   }
 }
