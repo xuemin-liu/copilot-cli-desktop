@@ -144,6 +144,15 @@ worktrees on close. **Reopen last closed session** still refers to tabs you clos
 - **Issue delivery** requires GitHub to report **completed** twice for the same closure. The CLI must have worked
   and returned to idle after the issue closed. If a merge queue closes it while the CLI is waiting, Desktop waits
   for another turn to finish. A duplicate, a decision not to proceed or an unspecified reason leaves the tab open.
+  Desktop also checks that the PR reviewed by this session has merged or closed. If someone completes the issue
+  by hand or another PR closes it, your tab stays open while your PR is open. The [worker slot](#limits) still
+  becomes available when Desktop confirms the issue closure.
+
+  Desktop needs to identify one PR in the same repository, opened by the account that started the delivery.
+  If there is no PR, the Desktop review never starts, or Desktop cannot verify which PR belongs to the session,
+  the tab stays open. Desktop makes up to three checks, two minutes apart, within ten minutes of confirming
+  completion. If the PR closes later or the CLI starts working again after becoming eligible to close, you may
+  need to close the tab yourself.
   Closing a WSL tab leaves its Tasks entry unchanged. You may still need to mark it complete.
 - **PR review** requires a submitted findings review or a **No findings** comment on that PR from the same GitHub
   account. Desktop asks the CLI to include a unique hidden HTML comment in its result. A missing marker or a failed

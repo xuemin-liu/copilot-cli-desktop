@@ -10,7 +10,7 @@ import {AssignmentMemory,assignmentStillCurrent,readAutomationEvents} from './wo
 import {GithubReadFailed} from './workflow-github.js'
 import {AutomationSessionCloses} from './automation-session-close.js'
 import {createTab, EMPTY_TABS_STATE} from './session-tab-machine.js'
-import type {LiveDelivery} from './issue-delivery-workers.js'
+import type {CompletedDelivery,LiveDelivery} from './issue-delivery-workers.js'
 const head='a'.repeat(40)
 async function fixture(action:(h:Awaited<ReturnType<typeof setup>>)=>Promise<void>):Promise<void>{const h=await setup();try{await action(h)}finally{h.close();await rm(h.dir,{recursive:true,force:true})}}
 async function setup(){
@@ -489,9 +489,17 @@ for (const change of ['pause another', 'resume another', 'pause own']) {
   }))
 }
 
+const deliveryPull = {repository:'owner/repo', number:42}
+const pullPath = 'repos/owner/repo/pulls/42'
+const closedPull = {
+  number:42, url:'https://api.github.com/repos/Owner/Repo/pulls/42', user:{id:8},
+  base:{repo:{full_name:'Owner/Repo'}}, head:{repo:{full_name:'owner/repo'}},
+  state:'closed', closed_at:'2026-11-02T12:02:00Z', merged:false,
+}
+
 test('only a newly saved completed closure arms a fresh check for the same closure',async()=>fixture(async h=>{
-  const {screen,closed,poll,live}=await startedDelivery(h)
-  const events:import('./issue-delivery-workers.js').CompletedDelivery[]=[]
+  const {screen,closed,poll,live,api}=await startedDelivery(h)
+  const events:CompletedDelivery[]=[]
   h.host.deliveryCompleted=(item,event)=>{assert.equal(item.session,live.session);events.push(event)}
   screen('working');screen('idle')
   await poll()
@@ -500,15 +508,76 @@ test('only a newly saved completed closure arms a fresh check for the same closu
   assert.equal(events.length,1)
   const event=events[0]!
   assert.equal(event.sawOpen,true)
-  assert.equal(await event.verify(()=>true),true)
+  const reads:string[]=[]
+  h.host.api=async path=>{
+    reads.push(path)
+    return path===pullPath ? closedPull : api(path)
+  }
+  assert.equal(await event.verify(()=>true,deliveryPull),true)
+  assert.deepEqual(reads,['user','repos/owner/repo/issues/1',pullPath,'user'])
   h.issue.state='open'
-  assert.equal(await event.verify(()=>true),false)
+  assert.equal(await event.verify(()=>true,deliveryPull),false)
   Object.assign(h.issue,closed,{closed_at:'2026-11-03T12:01:00Z'})
-  assert.equal(await event.verify(()=>true),false)
+  assert.equal(await event.verify(()=>true,deliveryPull),false)
+  h.host.api=api
   h.reopen()
   await poll()
   assert.equal(events.length,1,'no replay of released rows')
 }))
+
+for (const linux of [false,true]) {
+  test(`delivery close verifies the exact PR independently of worker release (Linux=${linux})`,async()=>fixture(async h=>{
+    const {screen,closed,poll,released,api,owner}=await startedDelivery(h,linux)
+    const events:CompletedDelivery[]=[]
+    h.host.deliveryCompleted=(_,event)=>events.push(event)
+    Object.assign(h.issue,closed)
+    screen('working');screen('idle')
+    await poll()
+    assert.equal(released(),true)
+    assert.equal(events.length,1)
+    const verify=()=>events[0]!.verify(()=>true,deliveryPull)
+    let response:unknown=closedPull, viewer=8, pullReads=0
+    const read=async(path:string)=>{
+      if(path==='user')return {id:viewer}
+      if(path!==pullPath)return api(path)
+      pullReads++
+      if(response instanceof Error)throw response
+      return response
+    }
+    if(linux) h.host.source=async(project,repository,pin,explicit)=>{
+      assert.deepEqual([project,repository,pin,explicit],['project','owner/repo',owner,false])
+      return {api:read,owner}
+    }
+    else h.host.api=read
+    assert.equal(await events[0]!.verify(()=>true,{...deliveryPull,repository:'other/repo'}),false)
+    assert.equal(await events[0]!.verify(()=>true,{...deliveryPull,number:0}),false)
+    assert.equal(pullReads,0)
+    for (const invalid of [
+      {state:'open'}, {state:undefined}, {number:41}, {url:'https://api.github.com/repos/other/repo/pulls/42'},
+      {user:{id:9}}, {base:{repo:{full_name:'other/repo'}}}, {head:{repo:{full_name:'fork/repo'}}},
+      {head:{repo:null}}, {closed_at:null}, {closed_at:'invalid'},
+    ]) {
+      response={...closedPull,...invalid}
+      assert.equal(await verify(),false,JSON.stringify(invalid))
+    }
+    for (const status of [404,410]) {
+      response=new GithubReadFailed(status,false)
+      await assert.rejects(verify,GithubReadFailed)
+    }
+    response=closedPull
+    assert.equal(await verify(),true,'closed unmerged')
+    response={...closedPull,merged:true,merged_at:closedPull.closed_at}
+    assert.equal(await verify(),true,'merged')
+    if(linux) h.host.source=async()=>({api:read,owner:'e'.repeat(64)})
+    else h.host.api=async path=>{
+      const result=await read(path)
+      if(path===pullPath)viewer=9
+      return result
+    }
+    assert.equal(await verify(),false,'different account')
+    assert.equal(released(),true)
+  }))
+}
 
 test('a resumed process can bind to the original conversation after its first idle frame',async()=>fixture(async h=>{
   const {screen,live,tab,closed,released,rule}=await startedDelivery(h)
