@@ -48,6 +48,7 @@ import {
   ownsActiveSession,
 } from './main-ipc-helpers.js'
 import {
+  automationCloses,
   desktopConfig,
   gitResolvers,
   multipleDocuments,
@@ -78,6 +79,7 @@ export function registerGitNoteIpc(): void {
     const folder = service.repoFolder(event.sender.id, profileId, repoId)
     const title = tabsState.tabs.find((tab) => tab.id === tabId)?.title ?? 'A session'
     const decision = gitResolvers.request(folder, tabId, title, sessionStateOf, () => sendSessionTask(tabId, text))
+    if (decision.result === 'sent') automationCloses.input(tabId)
     if (decision.result !== 'refused') service.requestRefresh(profileId)
     return decision
   })
@@ -309,7 +311,9 @@ export function registerGitNoteIpc(): void {
           },
           aborted: () => resolve({ result: 'refused', message: 'The question was not submitted. Check the CLI prompt before trying again.' }),
         })
-        if (started.result !== 'sent') resolve(started)
+        // Writing the person's prompt counts as takeover even if Enter is later cancelled.
+        if (started.result === 'sent') automationCloses.input(tabId)
+        else resolve(started)
       })
       if (decision.result === 'sent') return { result: 'sent' as const, questionId: created.questionId }
       if (decision.result === 'refused') {
