@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { classifyPrivateKeyLines } from './git-diff-lines.js'
+import { inspectNotesDiff } from './git-notes-inspection.js'
+import { emptyResult } from './git-process.js'
 import {
   GitDiffNotesService,
   MAX_THREAD_MESSAGES,
@@ -24,7 +26,7 @@ const SAMPLE_HUNK = [
   'diff --git a/src/app.ts b/src/app.ts',
   '--- a/src/app.ts',
   '+++ b/src/app.ts',
-  '@@ -10,3 +10,5 @@',
+  '@@ -10,3 +10,4 @@',
   ' const keep = 1',
   '-const oldVal = 2',
   '+const nextVal = compute()',
@@ -32,9 +34,23 @@ const SAMPLE_HUNK = [
   ' export { keep }',
 ].join('\n')
 
+function sampleWhole(hunk: string): string {
+  return hunk.replace('@@ -10,3 +10,4 @@', '@@ -1,12 +1,13 @@' + '\n earlier'.repeat(9))
+}
+
+function inspect(view: GitDiffView, whole: string, wholeFile: boolean, truncated: boolean, originalPath: string | null = null) {
+  return inspectNotesDiff(view, {
+    entry: { kind: 'changed', originalPath }, root: '/repo/demo', signal: new AbortController().signal,
+    runner: { run: async options => {
+      options.onOutput?.('stdout', whole)
+      return emptyResult({ exitCode: 0, stdoutTruncated: truncated })
+    } },
+  }, false, wholeFile)
+}
+
 function makeFixture(userData: string) {
   let currentHunk = SAMPLE_HUNK
-  let currentWhole = SAMPLE_HUNK
+  let currentWhole = sampleWhole(SAMPLE_HUNK)
   let stagedHunk = ''
   let stagedWhole = ''
   let workingExists = true
@@ -93,7 +109,7 @@ function makeFixture(userData: string) {
       untracked: [],
       conflicted: [],
     }),
-    readRepoDiff: async (_profileId, _senderId, _repoId, entryId, staged, wholeFile): Promise<GitDiffView> => {
+    readRepoDiff: async (_profileId, _senderId, _repoId, entryId, staged, wholeFile) => {
       if (throwStaleOnce) {
         throwStaleOnce = false
         entryGen++
@@ -102,7 +118,7 @@ function makeFixture(userData: string) {
         throw err
       }
       const text = staged ? (wholeFile ? stagedWhole : stagedHunk) : (wholeFile ? currentWhole : currentHunk)
-      return {
+      return inspect({
         entryId,
         path: 'src/app.ts',
         kind: 'text',
@@ -110,7 +126,7 @@ function makeFixture(userData: string) {
         truncated: wholeFile ? wholeTruncated : false,
         added: 2,
         deleted: 1,
-      }
+      }, staged ? stagedWhole : currentWhole, wholeFile, wholeTruncated)
     },
     onChanged: event => changed.push(event),
   }
@@ -121,7 +137,7 @@ function makeFixture(userData: string) {
     tabs,
     sharedAccess,
     changed,
-    setDiff(hunk: string, whole = hunk) { currentHunk = hunk; currentWhole = whole },
+    setDiff(hunk: string, whole = sampleWhole(hunk)) { currentHunk = hunk; currentWhole = whole },
     setStagedDiff(hunk: string, whole = hunk) { stagedHunk = hunk; stagedWhole = whole; stagedExists = Boolean(hunk) },
     setWorkingExists(v: boolean) { workingExists = v },
     setStagedExists(v: boolean) { stagedExists = v },
@@ -129,6 +145,33 @@ function makeFixture(userData: string) {
     setWholeTruncated(v: boolean) { wholeTruncated = v },
   }
 }
+
+test('line questions use the sending panel and verify the visible row against a fresh diff', async () => {
+  const fx = makeFixture(tmpdir())
+  const report = { profileId: PROFILE, toolTabId: TAB_SHARED, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false }
+  const anchor = { side: 'new', line: 11, order: 6, quote: '+const nextVal = compute()' }
+  const ask = (row = anchor, question = 'Why?') => fx.service.prepareLineQuestion(10, report, row, question)
+  await assert.rejects(ask(), /open diff changed/)
+  fx.service.reportDiffContext(10, report)
+  fx.service.reportDiffContext(10, { ...report, toolTabId: TAB_A, path: 'another.ts' })
+  assert.equal(fx.service.openDiffMatches('session-a', 'owner-a', 10, report), 'different')
+  assert.match(await ask(), /new line 11[\s\S]*new:11 \+const nextVal = compute\(\)[\s\S]*Why\?/)
+  assert.match(await ask({ side: 'old', line: 11, order: 5, quote: '-const oldVal = 2' }), /old line 11/)
+  assert.match(await ask({ side: 'new', line: 10, order: 4, quote: ' const keep = 1' }), /new line 10/)
+  for (const invalid of [{ side: 'old' }, { line: 12 }, { order: 4 }, { order: 4000 }, { quote: 'wrong' }]) {
+    await assert.rejects(ask({ ...anchor, ...invalid }), /line changed|Invalid line/)
+  }
+  for (const text of ['   ', 'x'.repeat(2001)]) await assert.rejects(ask(anchor, text), /Invalid line/)
+  await assert.rejects(fx.service.prepareLineQuestion(20, report, anchor, 'Why?'), /open diff changed/)
+  await assert.rejects(fx.service.prepareLineQuestion(10, { ...report, staged: true }, anchor, 'Why?'), /open diff changed/)
+  fx.setDiff(SAMPLE_HUNK.replace('compute()', 'other()'))
+  await assert.rejects(ask(), /line changed/)
+  fx.setDiff(SAMPLE_HUNK)
+  const reading = ask()
+  fx.service.reportDiffContext(10, { ...report, wholeFile: true })
+  await assert.rejects(reading, /open diff changed/)
+  assert.deepEqual(fx.changed, [], 'sending never creates or updates a saved note')
+})
 
 test('current -> add persists notes outside source code, deduplicates overlaps, and survives reload', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'git-notes-test-'))
@@ -248,7 +291,7 @@ test('independent old/new private-key classification redacts replaced multiline 
       'diff --git a/src/app.ts b/src/app.ts',
       '--- a/src/app.ts',
       '+++ b/src/app.ts',
-      '@@ -1,7 +1,7 @@',
+      '@@ -1,6 +1,6 @@',
       ' -----BEGIN PRIVATE KEY-----',
       ' line2',
       ' line3',
@@ -261,7 +304,7 @@ test('independent old/new private-key classification redacts replaced multiline 
       'diff --git a/src/app.ts b/src/app.ts',
       '--- a/src/app.ts',
       '+++ b/src/app.ts',
-      '@@ -4,3 +4,3 @@',
+      '@@ -4,2 +4,2 @@',
       ' line4',
       '-OLD_MID_KEY_SECRET',
       '+NEW_MID_KEY_SECRET',
@@ -277,6 +320,12 @@ test('independent old/new private-key classification redacts replaced multiline 
     assert.doesNotMatch(cur.diff, /OLD_MID_KEY_SECRET|NEW_MID_KEY_SECRET/)
     assert.match(cur.diff, /\[REDACTED PRIVATE KEY\]/)
 
+    const linePrompt = () => fx.service.prepareLineQuestion(10, {
+      profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
+    }, { side: 'new', line: 5, order: 6, quote: '+NEW_MID_KEY_SECRET' }, 'Why this change?')
+    assert.doesNotMatch(await linePrompt(), /OLD_MID_KEY_SECRET|NEW_MID_KEY_SECRET/)
+    assert.match(await linePrompt(), /\[REDACTED PRIVATE KEY\]/)
+
     // Adding a note on the deleted old line stores redacted: true and empty quote
     const added = await fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', {
       action: 'add',
@@ -289,16 +338,25 @@ test('independent old/new private-key classification redacts replaced multiline 
     // If whole-file read is truncated, withhold diff consistently in current and Ask
     fx.setWholeTruncated(true)
     const curTrunc = await fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'current' }) as {
-      sensitive: boolean; diff: string | null
+      sensitive: boolean; diff: string | null; truncated: boolean; withheldReason: string
     }
-    assert.equal(curTrunc.sensitive, true)
+    assert.equal(curTrunc.sensitive, false)
+    assert.equal(curTrunc.truncated, true)
+    assert.equal(curTrunc.withheldReason, 'whole-file-truncated')
     assert.equal(curTrunc.diff, null)
+    assert.match(await linePrompt(), /excerpt withheld.*whole file/i)
+    const panel = await fx.service.getFileNotes(PROFILE, 10, 'repo-1', 'src/app.ts', false)
+    assert.equal(panel.withheldReason, 'whole-file-truncated')
+    await assert.rejects(fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', {
+      action: 'add', contextId: cur.contextId, notes: [{ side: 'new', startLine: 5, endLine: 5, body: 'No guessing' }],
+    }), /whole-file-truncated/)
 
     const asked = await fx.service.createQuestionFromUi({
       profileId: PROFILE, senderId: 10, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
       noteId: added.added[0]!.id, question: 'Why rotate ghp_123456789012345678901234567890123456?', targetSessionId: 'session-a',
     })
-    assert.equal(asked.sensitive, true)
+    assert.equal(asked.sensitive, false)
+    assert.equal(asked.withheldReason, 'whole-file-truncated')
     assert.equal(asked.excerpt, null)
     // User question itself must also be masked before persistence
     const saved = await readFile(join(dir, 'git-diff-notes', `${(await import('node:crypto')).createHash('sha256').update(PROFILE).digest('hex')}.json`), 'utf8')
@@ -306,6 +364,54 @@ test('independent old/new private-key classification redacts replaced multiline 
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('a failed scan preserves stale notes and the context expires when only the redactions change', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'git-notes-verification-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const fx = makeFixture(dir)
+  const report = { profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false }
+  fx.service.reportDiffContext(10, report)
+  const current = () => fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'current' }) as Promise<{
+    contextId: string; diff: string | null; sensitive: boolean; truncated: boolean; withheldReason: string | null
+  }>
+  const add = (contextId: string) => fx.service.handleCliRequest('session-a', PROFILE, 'owner-a', {
+    action: 'add', contextId, notes: [{ side: 'new', startLine: 11, endLine: 11, body: 'The calculation' }],
+  })
+  const panel = () => fx.service.getFileNotes(PROFILE, 10, 'repo-1', 'src/app.ts', false)
+  const initial = await current()
+  fx.setDiff(SAMPLE_HUNK, sampleWhole(SAMPLE_HUNK).replace(' earlier', ' -----BEGIN PRIVATE KEY-----'))
+  assert.match((await current()).diff!, /REDACTED PRIVATE KEY/)
+  await assert.rejects(add(initial.contextId), /diff content changed/)
+
+  fx.setDiff(SAMPLE_HUNK)
+  await add((await current()).contextId)
+  const changed = SAMPLE_HUNK.replace('compute()', 'computeAgain()')
+  fx.setDiff(changed)
+  assert.equal((await panel()).notes[0]!.stale, true)
+  fx.setDiff(SAMPLE_HUNK, sampleWhole(changed))
+  const mismatch = await current()
+  assert.equal(mismatch.withheldReason, 'snapshot-mismatch')
+  assert.equal(mismatch.sensitive, false)
+  assert.equal(mismatch.truncated, false)
+  assert.equal(mismatch.diff, null)
+  await assert.rejects(add(mismatch.contextId), /snapshot-mismatch/)
+  const failed = await panel()
+  assert.equal(failed.notes[0]!.stale, true)
+  assert.equal(failed.withheldReason, 'snapshot-mismatch')
+  fx.setDiff(SAMPLE_HUNK)
+  assert.equal((await panel()).notes[0]!.stale, false)
+
+  const read = fx.deps.readRepoDiff
+  fx.deps.readRepoDiff = async (...args) => {
+    const result = await read(...args)
+    Reflect.deleteProperty(result, 'redactedKeys')
+    return result
+  }
+  const unverified = await current()
+  assert.equal(unverified.withheldReason, 'unavailable')
+  assert.equal(unverified.diff, null)
+  await assert.rejects(add(unverified.contextId), /unavailable/)
 })
 
 test('partial staging keeps working-tree notes intact and only migrates disappeared anchors without overlap', async () => {
@@ -316,7 +422,7 @@ test('partial staging keeps working-tree notes intact and only migrates disappea
       'diff --git a/src/app.ts b/src/app.ts',
       '--- a/src/app.ts',
       '+++ b/src/app.ts',
-      '@@ -1,4 +1,6 @@',
+      '@@ -1,3 +1,5 @@',
       ' const a = 1',
       '+const hunkOne = true',
       ' const b = 2',
@@ -342,7 +448,7 @@ test('partial staging keeps working-tree notes intact and only migrates disappea
       'diff --git a/src/app.ts b/src/app.ts',
       '--- a/src/app.ts',
       '+++ b/src/app.ts',
-      '@@ -2,3 +2,4 @@',
+      '@@ -2,2 +2,3 @@',
       ' const b = 2',
       '+const hunkTwo = true',
       ' const c = 3',
@@ -351,12 +457,12 @@ test('partial staging keeps working-tree notes intact and only migrates disappea
       'diff --git a/src/app.ts b/src/app.ts',
       '--- a/src/app.ts',
       '+++ b/src/app.ts',
-      '@@ -1,3 +1,4 @@',
+      '@@ -1,2 +1,3 @@',
       ' const a = 1',
       '+const hunkOne = true',
       ' const b = 2',
     ].join('\n')
-    fx.setDiff(workingRemaining)
+    fx.setDiff(workingRemaining, workingRemaining.replace('@@ -2,2 +2,3 @@', '@@ -1,3 +1,4 @@\n const a = 1'))
     fx.setStagedDiff(stagedPart)
 
     const stagedView = await fx.service.getFileNotes(PROFILE, 10, 'repo-1', 'src/app.ts', true)
@@ -596,6 +702,7 @@ test('hunk header source suffix is stripped and staged rename from sensitive ori
       ' line5',
       '-OLD_LINE_6',
       '+NEW_LINE_6',
+      ' -----END PRIVATE KEY-----',
     ].join('\n')
     fx.setDiff(hunkWithHeaderSuffix, wholeWithKey)
     fx.service.reportDiffContext(10, {
@@ -623,7 +730,7 @@ test('hunk header source suffix is stripped and staged rename from sensitive ori
         untracked: [],
         conflicted: [],
       }),
-      readRepoDiff: async () => ({
+      readRepoDiff: async () => inspect({
         entryId: 'e1-r',
         path: 'config.txt',
         kind: 'text',
@@ -631,16 +738,17 @@ test('hunk header source suffix is stripped and staged rename from sensitive ori
         truncated: false,
         added: 1,
         deleted: 1,
-      }),
+      }, '', false, false, '.env'),
     }
     const renameSvc = new GitDiffNotesService(renameDeps)
     renameSvc.reportDiffContext(10, {
       profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'config.txt', staged: true, wholeFile: false,
     })
     const renameCur = await renameSvc.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'current' }) as {
-      contextId: string; sensitive: boolean; diff: string | null
+      contextId: string; sensitive: boolean; diff: string | null; withheldReason: string
     }
     assert.equal(renameCur.sensitive, true)
+    assert.equal(renameCur.withheldReason, 'sensitive-path')
     assert.equal(renameCur.diff, null)
     const renameAdded = await renameSvc.handleCliRequest('session-a', PROFILE, 'owner-a', {
       action: 'add',
@@ -689,7 +797,7 @@ test('combined conflict diffs withhold content instead of exposing multiline pri
         untracked: [],
         conflicted: [{ id: 'e1-u', path: 'src/app.ts', originalPath: null, kind: 'unmerged', index: 'U', worktree: 'U', isDirectory: false, submodule: false }],
       }),
-      readRepoDiff: async () => ({
+      readRepoDiff: async () => inspect({
         entryId: 'e1-u',
         path: 'src/app.ts',
         kind: 'text',
@@ -697,16 +805,17 @@ test('combined conflict diffs withhold content instead of exposing multiline pri
         truncated: false,
         added: 4,
         deleted: 0,
-      }),
+      }, combinedDiffText, false, false),
     }
     const svc = new GitDiffNotesService(conflictDeps)
     svc.reportDiffContext(10, {
       profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
     })
     const cur = await svc.handleCliRequest('session-a', PROFILE, 'owner-a', { action: 'current' }) as {
-      sensitive: boolean; diff: string | null
+      sensitive: boolean; diff: string | null; withheldReason: string
     }
-    assert.equal(cur.sensitive, true)
+    assert.equal(cur.sensitive, false)
+    assert.equal(cur.withheldReason, 'combined-diff')
     assert.equal(cur.diff, null)
   } finally {
     await rm(dir, { recursive: true, force: true })
@@ -721,7 +830,7 @@ test('restoring previously removed lines does not re-anchor an unanchored note o
       'diff --git a/src/app.ts b/src/app.ts',
       '--- a/src/app.ts',
       '+++ b/src/app.ts',
-      '@@ -1,2 +1,2 @@',
+      '@@ -0,0 +1,2 @@',
       '+const first = 1',
       '+const second = 2',
     ].join('\n')
@@ -729,7 +838,7 @@ test('restoring previously removed lines does not re-anchor an unanchored note o
       'diff --git a/src/app.ts b/src/app.ts',
       '--- a/src/app.ts',
       '+++ b/src/app.ts',
-      '@@ -1,2 +1,1 @@',
+      '@@ -0,0 +1,1 @@',
       '+const first = 1',
     ].join('\n')
 
@@ -775,7 +884,7 @@ test('restoring previously removed lines does not re-anchor an unanchored note o
       'diff --git a/src/app.ts b/src/app.ts',
       '--- a/src/app.ts',
       '+++ b/src/app.ts',
-      '@@ -1,2 +1,2 @@',
+      '@@ -0,0 +1,2 @@',
       '+const first = 1',
       '+const second = 200',
     ].join('\n')
@@ -807,7 +916,8 @@ test('single add call persists multiple non-overlapping notes across multiple hu
       '+const z = logResult(y)',
       ' const w = 30',
     ].join('\n')
-    fx.setDiff(multiHunkDiff)
+    fx.setDiff(multiHunkDiff, multiHunkDiff.replace('@@ -1,3 +1,3 @@', '@@ -1,21 +1,23 @@')
+      .replace('@@ -20,2 +20,4 @@', Array(16).fill(' unchanged').join('\n')))
     fx.service.reportDiffContext(10, {
       profileId: PROFILE, toolTabId: TAB_A, repoId: 'repo-1', path: 'src/app.ts', staged: false, wholeFile: false,
     })

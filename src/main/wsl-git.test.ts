@@ -11,13 +11,15 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { GitTrustStore } from './git-trust.js'
-import type { GitOperationResult, GitProjectView, GitRepoStatusView, GitWorktreeView } from './git-types.js'
+import type { GitNotesDiff, GitOperationResult, GitProjectView, GitRepoStatusView, GitWorktreeView } from './git-types.js'
+import { checkStagedNotes, stageNotesFixture } from './fixtures/git-notes.js'
 import type { DesktopSessionTab, WorkspaceProfile } from './types.js'
 import { WslWorkspaces } from './wsl-workspaces.js'
 import { worktreeHolders } from './wsl-worktree-access.js'
 import { WslWorktreeLifecycle } from './wsl-worktree-lifecycle.js'
 import { WslWorktreeStore } from './wsl-worktree-store.js'
 import { WslClient } from './wsl-client.js'
+import { WslCheckpoints } from './wsl-checkpoints.js'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -46,8 +48,33 @@ async function linuxGit(t: TestContext) {
     }
   }
   const profile = '0123456789abcdef'
-  return { home, root, git, LinuxClient, profile }
+  return { home, root, git, LinuxClient, profile, env }
 }
+
+test('WSL Git notes verify staged edits beyond the whole-file preview in the Linux worker', {
+  skip: process.platform !== 'linux', timeout: 90_000,
+}, async t => {
+  const { home, root, git, LinuxClient, profile } = await linuxGit(t)
+  git(home, 'init', '-b', 'main', root)
+  stageNotesFixture(root, git)
+  const client = new LinuxClient(profile, { name: 'Linux', guid: '11111111-2222-3333-4444-555555555555', root }, {
+    notify: () => {}, trust: new GitTrustStore(join(home, 'trust.json')),
+    gitHost: { idle: () => true, confirm: async () => false },
+  })
+  t.after(() => client.close())
+  const opened = await client.git(7, 'open', [profile]) as GitProjectView
+  const repo = opened.repos.find(item => item.folder === root)
+  assert.ok(repo && repo.state === 'ready')
+  await assert.rejects(client.git(7, 'notes-diff', [profile, repo.id, '../not-an-entry', true, false]), /Invalid file/)
+  await checkStagedNotes(home, profile, repo.id, root, {
+    readRepoStatus: (id, sender, repoId) => client.git(sender, 'status', [id, repoId]) as Promise<GitRepoStatusView>,
+    readRepoDiff: async (id, sender, ...args) => {
+      const result = await client.git(sender, 'notes-diff', [id, ...args]) as GitNotesDiff
+      assert.ok(JSON.stringify(result).length < 4000, 'only the selected hunks and their redactions cross WSL')
+      return result
+    },
+  })
+})
 
 test('the WSL host journals independent grouped creations and cleans only authorized, idle checkouts through the worker', {
   skip: process.platform !== 'linux', timeout: 90_000,
@@ -169,6 +196,51 @@ test('the WSL host journals independent grouped creations and cleans only author
   }
   assert.deepEqual(await store.list(target), [])
   assert.equal(existsSync(existing), true)
+})
+
+test('Linux turn checkpoints reopen the original store after switching homes and back', {
+  skip: process.platform !== 'linux', timeout: 45_000,
+}, async t => {
+  const { home, root, git, LinuxClient, profile, env } = await linuxGit(t)
+  const other = await mkdtemp(join(home, 'second-home-'))
+  await mkdir(join(other, '.local/bin'), { recursive: true })
+  await symlink(process.execPath, join(other, '.local/bin/node'))
+  git(home, 'init', '-b', 'main', root)
+  git(root, 'commit', '--allow-empty', '-m', 'base')
+  const target = { name: 'Linux', guid: '11111111-2222-3333-4444-555555555555', root }
+  const wsl = new WslWorkspaces({
+    profile: () => ({ id: profile, wsl: target }) as WorkspaceProfile, userData: () => home, notify() {},
+    gitHost: { idle: () => true, confirm: async () => false },
+    createClient: (...args) => new LinuxClient(...args),
+  })
+  t.after(() => wsl.dispose())
+  const turns = new WslCheckpoints({
+    userData: () => home, enabled: () => true, workspaces: wsl, error: assert.fail, installed: async () => [target],
+  })
+  const storage = (path: string) => join(path, '.copilot-desktop-checkpoints')
+  const connect = async (path: string) => {
+    wsl.remove(profile)
+    env.HOME = path
+    const client = wsl.forProfile(profile)
+    const view = await client.git(7, 'open', [profile]) as GitProjectView
+    const repo = view.repos.find(r => r.folder === root)!
+    assert.deepEqual(await turns.read(client, 7, 'turns', [profile, repo.id]), { available: true, turns: [] })
+    const stores = await readdir(storage(path))
+    assert.equal(stores.length, 1)
+    return stores[0]!
+  }
+  const first = await connect(home)
+  const marker = join(storage(home), first, 'marker')
+  await writeFile(marker, 'original')
+  assert.notEqual(await connect(other), first)
+  assert.equal(await connect(home), first)
+  assert.equal(await readFile(marker, 'utf8'), 'original')
+
+  // The live worker still owns the first store, but a new worker can already reach the second.
+  env.HOME = other
+  await turns.clear()
+  assert.deepEqual(await readdir(storage(home)), [])
+  assert.deepEqual(await readdir(storage(other)), [])
 })
 
 test('Linux turn checkpoints follow two simultaneous linked sessions without touching their repositories', {
@@ -520,6 +592,41 @@ exec /usr/bin/git "$@"
   assert.equal(current[0]?.state, 'complete', JSON.stringify(current))
   assert.equal(current[0]?.unchanged, true)
   await next.call({ ...open, action: 'clear' })
+})
+
+test('the Linux issue inspector reports partial and registered work without changing either checkout', {
+  skip: process.platform !== 'linux', timeout: 45_000,
+}, async t => {
+  const { home, root, git, LinuxClient, profile } = await linuxGit(t)
+  git(home, 'init', '-b', 'main', root)
+  git(root, 'commit', '--allow-empty', '-m', 'base')
+  git(root, 'remote', 'add', 'origin', 'https://github.com/owner/repo.git')
+  const target = { name: 'Linux', guid: '11111111-2222-3333-4444-555555555555', root }
+  const wsl = new WslWorkspaces({
+    profile: () => ({ id: profile, wsl: target }) as WorkspaceProfile, userData: () => home, notify() {},
+    gitHost: { idle: () => true, confirm: async () => false },
+    createClient: (...args) => new LinuxClient(...args),
+  })
+  t.after(() => wsl.dispose())
+  const client = wsl.forProfile(profile)
+  const inspect = (number: number) => client.call({ op: 'issue-checkout', repository: 'owner/repo', number })
+  const absent = { worktree: false, folder: false, branch: false }
+  assert.deepEqual(await inspect(829), absent)
+
+  const area = root + '.worktrees'
+  const orphan = join(area, 'desktop-fix-issue-829-111abc')
+  await mkdir(orphan, { recursive: true })
+  await writeFile(join(orphan, 'pending'), 'untouched')
+  assert.deepEqual(await inspect(829), { ...absent, folder: true })
+
+  const name = 'desktop-fix-issue-829-222abc'
+  git(root, 'worktree', 'add', '-b', name, join(area, name), 'HEAD')
+  const before = git(root, 'worktree', 'list', '--porcelain')
+  assert.deepEqual(await inspect(829), { worktree: true, folder: true, branch: true })
+  assert.deepEqual(await inspect(82), absent)
+  await assert.rejects(client.call({ op: 'issue-checkout', repository: 'owner/other', number: 829 }))
+  assert.equal(git(root, 'worktree', 'list', '--porcelain'), before)
+  assert.equal(await readFile(join(orphan, 'pending'), 'utf8'), 'untouched')
 })
 
 test('the migration worker inspects a physical folder, linked checkouts and destination trust without granting access', {

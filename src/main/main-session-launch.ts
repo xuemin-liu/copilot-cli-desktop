@@ -177,6 +177,7 @@ export function finalizeSessionArgs(
   resumeMode: ResumeMode,
   restoreLastSessionId: string | null,
   imported = false,
+  plannedWorktree?: string,
 ): { args: string[]; deterministicSessionId: string | null; worktreeName: string | null } {
   const resumeArgs = buildResumeArgs({ mode: resumeMode, lastSessionId: restoreLastSessionId })
   const freshSession = !plan.connectSessionId
@@ -186,7 +187,7 @@ export function finalizeSessionArgs(
   // then reads back from the session store. `--name` is still accepted.
   const worktreeLaunch = freshSession && !plan.connectSessionId && plan.launch.worktree === true
   // The desktop names the worktree, so the session it starts can be told apart from any other by its cwd.
-  const worktreeName = worktreeLaunch ? worktreeNameFor(plan.sessionTitle) : null
+  const worktreeName = worktreeLaunch ? plannedWorktree ?? worktreeNameFor(plan.sessionTitle) : null
   const deterministicSessionId = freshSession && copilotCapabilities.sessionIdentity && !worktreeLaunch ? plan.sessionId ?? randomUUID() : restoreLastSessionId
   const name = plan.nameSession === false ? [] : [`--name=${plan.sessionTitle}`]
   const identity = plan.connectSessionId

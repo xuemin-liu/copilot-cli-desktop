@@ -57,7 +57,20 @@ worktree, and one fetch and one push URL that both match the rule. If Desktop ha
 `origin/<default branch>` is an alias for another branch, it refuses to start, because the fetch would change that branch. So
 such a project can start until the default branch moves on. Desktop also refuses if a partial clone lacks files of the commit.
 So a partial clone with a sparse checkout cannot be used, because files outside its folders are missing.
-A refused start is refunded and the preview shows the reason. In Automatic, it is tried again every two minutes.
+A refused start is refunded and the preview shows the reason. In Automatic, most refusals retry after two minutes.
+
+**Waiting for reviewers.** Before preparing a local or WSL issue delivery, Desktop checks whether the entire
+workspace reviewer group fits in the shared pool used by meetings and pull request reviews. Each group also
+has to fit the **Reviewers per list** and **Participants per meeting** limits in **Settings → Reviewers**. If it doesn't fit,
+the issue stays in Preview without using a start. Automatic rules check again when enough seats become available,
+with a fallback on the next scheduler pass (normally every ten seconds). A Preview-mode rule still needs **Start**.
+Releasing reviewers or raising a limit can wake waiting work. These notifications don't shorten GitHub or other error delays.
+
+Older eligible issues get priority across rules. A smaller group can go first while a larger one doesn't fit,
+so a large group may wait a long time. Desktop counts concurrent starts and groups already started during the
+same pass, and checks again before creating a worktree. This doesn't reserve seats for a future meeting.
+Another pass or another review may use those seats before the agent opens its meeting. The meeting checks
+capacity again and requires the full group.
 
 **When the default branch moves later.** Other work can merge while a session runs. If its pull request then conflicts, or
 the repository requires up-to-date branches, the session merges the default branch into its own branch, resolves the conflict,
@@ -166,6 +179,15 @@ worktrees on close. **Reopen last closed session** still refers to tabs you clos
 - **Issue delivery** requires GitHub to report **completed** twice for the same closure. The CLI must have worked
   and returned to idle after the issue closed. If a merge queue closes it while the CLI is waiting, Desktop waits
   for another turn to finish. A duplicate, a decision not to proceed or an unspecified reason leaves the tab open.
+  Desktop also checks that the PR reviewed by this session has merged or closed. If someone completes the issue
+  by hand or another PR closes it, your tab stays open while your PR is open. The [worker slot](#limits) still
+  becomes available when Desktop confirms the issue closure.
+
+  Desktop needs to identify one PR in the same repository, opened by the account that started the delivery.
+  If there is no PR, the Desktop review never starts, or Desktop cannot verify which PR belongs to the session,
+  the tab stays open. Desktop makes up to three checks, two minutes apart, within ten minutes of confirming
+  completion. If the PR closes later or the CLI starts working again after becoming eligible to close, you may
+  need to close the tab yourself.
   Closing a WSL tab leaves its Tasks entry unchanged. You may still need to mark it complete.
 - **PR review** requires a submitted findings review or a **No findings** comment on that PR from the same GitHub
   account. Desktop asks the CLI to include a unique hidden HTML comment in its result. A missing marker or a failed
@@ -224,10 +246,10 @@ prevents Resume from completing, the pause stays in effect. A newer pause reques
 Off rules collect nothing. Desktop must remain running (tray is supported).
 
 A durable source owner prevents overlapping rules or revisions from launching the same issue/check twice, including
-after restart. A possibly interrupted launch becomes Uncertain and never automatically retries. Inspect Tasks, sessions
-and worktrees to recover that work manually. No cleanup operation deletes those resources. Source owner tombstones
-are released, and the budget refunded, when the host proves it refused before creating a session or checkout. That
-preview stays retryable with a redacted reason; automatic retries back off for two minutes. Other failures remain uncertain.
+after restart. An interrupted launch becomes **Uncertain** and never retries automatically. On the initial launch,
+a verified refusal before creating a session or checkout releases the owner and refunds the start. The preview
+shows a redacted reason and automatic retries wait two minutes except when waiting for reviewers as described
+above. Other failures keep the owner and its charge.
 Source owner keys survive preview deletion. Desktop keeps one latest observation per source for each rule's
 current baseline. These small records grow with distinct sources on disk. A new baseline replaces the rule's
 observations. Desktop accepts up to five rules and keeps up to 1,000 previews per project. It prunes ordinary
@@ -235,6 +257,36 @@ history after 30 days or sooner when space is needed. Stale previews are pruned 
 Pending and uncertain work is protected. If no record
 can be pruned safely, intake waits for space. GitHub reads are paginated and bounded; polling is every two minutes with
 backoff up to thirty minutes after failures. Store/source errors appear in the panel and disable affected automatic work.
+
+### Recovering an uncertain issue launch
+
+In **Automation → Preview history**, choose **Inspect issue launch** on the uncertain issue. Inspection is read-only.
+It shows each recorded attempt’s last stage, time, failure reason and available checkout, tab, session or task references.
+A restart without a saved result is identified separately from a caught failure.
+
+1. Open any linked tab, conversation or related pull request and check the issue on GitHub. A related PR may only
+   mention the issue. Check **Tasks** and **Git → Branches** for the recorded checkout and any partial work.
+   Desktop checks live and saved tabs, delivery records, Git worktrees, the adjacent `.worktrees` folder, local and
+   remote branches named for the issue, GitHub labels and PR references. Session history is supplementary and
+   can miss older conversations, other CLIs or custom branch names.
+2. Continue existing work when you find it. Inspection never deletes files, branches or sessions. If a check
+   fails, restore access to the original project and account and select **Inspect again**. Older records have no
+   reliable evidence of whether the CLI received its prompt. Desktop can help locate that work but cannot relaunch
+   it. Only after independently verifying that nothing started, use a project CLI tab to run `deliver-pr` with the
+   issue URL, or investigate manually in read-only mode.
+3. **Retry issue launch** appears only when every attempt is known to have stopped before prompt delivery, no
+   conflicting work was found and the issue is eligible. A restart after checkout creation began or an indeterminate
+   Git operation blocks retry. Reassignment alone never starts another session. Confirming retry repeats inspection
+   and verifies the current assignment, allowed assigner, project settings, rule, pause, slots and budget. An edited
+   investigation requires separate review. A refused retry keeps the issue uncertain and reserved.
+
+A retry reuses its existing start on the same UTC day. On a later day it needs one available daily start and moves
+the daily charge to that day, even for ordinary refusals. If reviewer capacity runs out before checkout creation,
+the original charge stays on its previous day. The issue remains reserved and still requires a manual retry.
+Further retries on a charged day reuse that charge. Deleting a rule also deletes its previews and inspection
+history. Its issue reservations remain, so deletion cannot enable a duplicate.
+
+### Validation
 
 Validation includes real SQLite state and deterministic GitHub fixtures for preview side effects, promotion, Off,
 overlap/restart, actor allowlists, pause races, limits, redaction and uncertain launches. The production main lifecycle

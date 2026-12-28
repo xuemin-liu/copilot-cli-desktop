@@ -2,9 +2,9 @@ import { createHash, randomBytes } from 'node:crypto'
 import { mkdir, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { writeFileAtomic } from './atomic-file.js'
-import { classifyPrivateKeyLines, diffChangeSignature, MAX_RENDERED_LINES, numberDiffLines, type NumberedDiffLine } from './git-diff-lines.js'
-import { looksSensitivePath, maskSecrets } from './git-prompt.js'
-import type { GitDiffView, GitEntryView, GitRepoStatusView } from './git-types.js'
+import { MAX_RENDERED_LINES, numberDiffLines, type NumberedDiffLine } from './git-diff-lines.js'
+import { composeLineQuestionPrompt, maskSecrets } from './git-prompt.js'
+import type { GitEntryView, GitNotesDiff, GitNotesWithheldReason, GitRepoStatusView } from './git-types.js'
 
 export type DiffNoteSide = 'new' | 'old'
 export type DiffNoteDeliveryState = 'prepared' | 'submitted'
@@ -41,6 +41,7 @@ export interface GitDiffNotesFileView {
   path: string
   staged: boolean
   notes: GitDiffNote[]
+  withheldReason: GitNotesWithheldReason | null
 }
 
 export interface GitDiffContextReport {
@@ -59,6 +60,16 @@ export type GitNotesRequestOutcome =
   | { result: 'pasted' | 'changed'; typed?: true }
   | { result: 'paste'; prompt: string; reason: 'busy' | 'draft' | 'unverified' | 'detached' }
   | { result: 'refused'; message: string }
+
+/** A direct question never asks the renderer to paste over a busy or unverified prompt. */
+export type GitLineAskOutcome = Exclude<GitNotesRequestOutcome, { result: 'paste' }>
+
+export interface GitLineAnchor {
+  side: DiffNoteSide
+  line: number
+  order: number
+  quote: string
+}
 
 export interface GitDiffNoteDraftInput {
   side: DiffNoteSide
@@ -87,7 +98,7 @@ export interface GitDiffNotesDeps {
   resolveTab(profileId: string, toolTabId: string, senderId: number): { ownerId: string | undefined; detached: boolean } | null
   canAccessSharedTab(sessionId: string, profileId: string): boolean
   readRepoStatus(profileId: string, senderId: number, repoId: string): Promise<GitRepoStatusView>
-  readRepoDiff(profileId: string, senderId: number, repoId: string, entryId: string, staged: boolean, wholeFile: boolean): Promise<GitDiffView>
+  readRepoDiff(profileId: string, senderId: number, repoId: string, entryId: string, staged: boolean, wholeFile: boolean): Promise<GitNotesDiff>
   resolveRepoFolder(profileId: string, senderId: number, repoId: string): Promise<{ folder: string; name: string } | null>
   onChanged?(event: GitDiffNotesChangedEvent): void
 }
@@ -150,13 +161,8 @@ interface SessionDiffContext {
 interface AuthoritativeDiffSnapshot {
   repoFolder: string
   repoName: string
-  entryId: string
-  hunkDiff: GitDiffView
-  wholeDiff: GitDiffView
-  viewDiff: GitDiffView
+  viewDiff: GitNotesDiff
   diffHash: string
-  sensitivePath: boolean
-  withholdContent: boolean
   redactedKeys: Set<string>
   numberedLines: NumberedDiffLine[]
 }
@@ -193,10 +199,6 @@ function findEntryOnSide(status: GitRepoStatusView, path: string, staged: boolea
     if (found) return found
   }
   return undefined
-}
-
-function isCombinedDiff(text: string): boolean {
-  return /^(?:diff --(?:cc|combined) |@{3,} )/m.test(text)
 }
 
 function isStaleGitError(error: unknown): boolean {
@@ -306,6 +308,7 @@ function annotateDiffForCli(
   limit: number,
   redactedKeys: ReadonlySet<string>,
   withholdContent: boolean,
+  maxLineChars = Infinity,
 ): { text: string | null; truncated: boolean } {
   if (withholdContent) return { text: null, truncated: false }
   const bounded = Math.min(lines.length, limit)
@@ -336,7 +339,7 @@ function annotateDiffForCli(
     } else {
       content = maskSecrets(content).text
     }
-    const row = `${prefix}${content}`
+    const row = prefix + (content.length > maxLineChars ? content.slice(0, maxLineChars) + '…' : content)
     if (chars + row.length + 1 > MAX_CURRENT_DIFF_CHARS) {
       truncated = true
       break
@@ -651,61 +654,36 @@ export class GitDiffNotesService {
     path: string,
     staged: boolean,
     wholeFile: boolean,
+    initialStatus?: GitRepoStatusView,
   ): Promise<AuthoritativeDiffSnapshot> {
     const repo = await this.deps.resolveRepoFolder(profileId, senderId, repoId)
     if (!repo) throw new Error('The Git repository is no longer available.')
-    const readOnce = async (): Promise<{ entryId: string; entryKind: GitEntryView['kind']; originalPath: string | null; hunkDiff: GitDiffView; wholeDiff: GitDiffView }> => {
-      const status = await this.deps.readRepoStatus(profileId, senderId, repoId)
+    const readOnce = async (known?: GitRepoStatusView): Promise<GitNotesDiff> => {
+      const status = known ?? await this.deps.readRepoStatus(profileId, senderId, repoId)
       const entry = findEntryOnSide(status, path, staged)
       if (!entry) throw new Error('The selected file is no longer in this Git view.')
-      const [hunkDiff, wholeDiff] = await Promise.all([
-        this.deps.readRepoDiff(profileId, senderId, repoId, entry.id, staged, false),
-        this.deps.readRepoDiff(profileId, senderId, repoId, entry.id, staged, true),
-      ])
-      return { entryId: entry.id, entryKind: entry.kind, originalPath: entry.originalPath, hunkDiff, wholeDiff }
+      const diff = await this.deps.readRepoDiff(profileId, senderId, repoId, entry.id, staged, wholeFile)
+      if (diff.entryId !== entry.id || diff.path !== path) throw new Error('The file list changed since you looked.')
+      // A plain display diff from an incompatible worker has no proof that the selected lines were inspected.
+      if (diff.withheldReason === undefined || !Array.isArray(diff.redactedKeys)) {
+        return { ...diff, withheldReason: 'unavailable', redactedKeys: [] }
+      }
+      return diff
     }
-    let result: { entryId: string; entryKind: GitEntryView['kind']; originalPath: string | null; hunkDiff: GitDiffView; wholeDiff: GitDiffView }
+    let viewDiff: GitNotesDiff
     try {
-      result = await readOnce()
+      viewDiff = await readOnce(initialStatus)
     } catch (error) {
       if (!isStaleGitError(error)) throw error
-      result = await readOnce()
+      viewDiff = await readOnce()
     }
-    const { entryId, entryKind, originalPath, hunkDiff, wholeDiff } = result
-    const viewDiff = wholeFile ? wholeDiff : hunkDiff
-    const diffHash = hashText(`${viewDiff.kind}\0${viewDiff.truncated ? '1' : '0'}\0${viewDiff.text}`)
-    const sensitivePath = looksSensitivePath(path) || (originalPath !== null && looksSensitivePath(originalPath))
-    const combinedDiff = entryKind === 'unmerged'
-      || (hunkDiff.kind === 'text' && isCombinedDiff(hunkDiff.text))
-      || (wholeDiff.kind === 'text' && isCombinedDiff(wholeDiff.text))
-    let withholdContent = sensitivePath || combinedDiff
-    let redactedKeys = new Set<string>()
-    if (!withholdContent && viewDiff.kind === 'text') {
-      const signaturesMatch = wholeDiff.kind === 'text' && !wholeDiff.truncated && hunkDiff.kind === 'text'
-        && diffChangeSignature(wholeDiff.text) === diffChangeSignature(hunkDiff.text)
-      if (signaturesMatch) {
-        redactedKeys = classifyPrivateKeyLines(wholeDiff.text)
-      } else {
-        // Whole-file classification unavailable, truncated, or disagreed with hunk read: withhold content safely.
-        withholdContent = true
-      }
-    }
-    const numberedLines = viewDiff.kind === 'text'
-      ? numberDiffLines(viewDiff.text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n'))
+    // A key may begin outside the displayed hunk. Bind add to the verified classification as well as the visible text.
+    const { kind, truncated, text, withheldReason, redactedKeys } = viewDiff
+    const diffHash = hashText(JSON.stringify([kind, truncated, text, withheldReason, redactedKeys]))
+    const numberedLines = kind === 'text'
+      ? numberDiffLines(text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n', MAX_RENDERED_LINES + 1))
       : []
-    return {
-      repoFolder: repo.folder,
-      repoName: repo.name,
-      entryId,
-      hunkDiff,
-      wholeDiff,
-      viewDiff,
-      diffHash,
-      sensitivePath,
-      withholdContent,
-      redactedKeys,
-      numberedLines,
-    }
+    return { repoFolder: repo.folder, repoName: repo.name, viewDiff, diffHash, redactedKeys: new Set(redactedKeys), numberedLines }
   }
 
   /** Reconcile notes for one file against its current diff and migrate only disappeared anchors on partial staging. */
@@ -717,6 +695,8 @@ export class GitDiffNotesService {
     otherSidePresent: boolean | null,
     otherSideSnapshot: AuthoritativeDiffSnapshot | null,
   ): boolean {
+    // A failed verification says nothing about whether previously saved anchors have moved.
+    if (snapshot.viewDiff.withheldReason || snapshot.viewDiff.kind !== 'text' || snapshot.viewDiff.truncated) return false
     let dirty = false
     const key = fileBucketKey(snapshot.repoFolder, path, staged)
     const otherKey = fileBucketKey(snapshot.repoFolder, path, !staged)
@@ -724,7 +704,7 @@ export class GitDiffNotesService {
 
     // 1. Reconcile existing notes on the target side.
     const targetBucket = data.buckets[key]
-    if (targetBucket && snapshot.viewDiff.kind === 'text' && !snapshot.viewDiff.truncated) {
+    if (targetBucket) {
       const overlapsAnchored = (noteId: string, side: DiffNoteSide, startLine: number, endLine: number): boolean =>
         targetBucket.notes.some(
           other => other.id !== noteId && !other.unanchored && other.side === side && rangesOverlap(other.startLine, other.endLine, startLine, endLine),
@@ -737,10 +717,10 @@ export class GitDiffNotesService {
       for (const note of orderedNotes) {
         const current = extractRangeQuote(
           snapshot.numberedLines, bySideLine, note.side, note.startLine, note.endLine,
-          snapshot.redactedKeys, snapshot.withholdContent,
+          snapshot.redactedKeys, false,
         )
         const canAnchorAtCurrent = current.valid && (!note.unanchored || !overlapsAnchored(note.id, note.side, note.startLine, note.endLine))
-        if (canAnchorAtCurrent && (note.redacted || snapshot.withholdContent || current.quote === note.quote)) {
+        if (canAnchorAtCurrent && (note.redacted || current.quote === note.quote)) {
           if (note.stale || note.unanchored) {
             note.stale = false
             note.unanchored = false
@@ -748,7 +728,7 @@ export class GitDiffNotesService {
           }
           continue
         }
-        if (!note.redacted && !snapshot.withholdContent && note.quote) {
+        if (!note.redacted && note.quote) {
           const moved = findUniqueRangeQuote(snapshot.numberedLines, MAX_RENDERED_LINES, note.side, note.quote, snapshot.redactedKeys)
           if (moved && !overlapsAnchored(note.id, note.side, moved.startLine, moved.endLine)) {
             note.startLine = moved.startLine
@@ -776,8 +756,9 @@ export class GitDiffNotesService {
     // 2. Partial-staging migration: only migrate notes from the opposite side whose anchor disappeared there
     //    AND uniquely match a non-redacted quote here without overlapping any existing anchored note here.
     const otherBucket = data.buckets[otherKey]
-    if (otherBucket && otherBucket.notes.length > 0 && snapshot.viewDiff.kind === 'text' && !snapshot.viewDiff.truncated && !snapshot.withholdContent) {
-      const otherMap = otherSideSnapshot && otherSideSnapshot.viewDiff.kind === 'text' && !otherSideSnapshot.viewDiff.truncated
+    if (otherBucket?.notes.length) {
+      const otherMap = otherSideSnapshot && !otherSideSnapshot.viewDiff.withheldReason
+        && otherSideSnapshot.viewDiff.kind === 'text' && !otherSideSnapshot.viewDiff.truncated
         ? buildLineMap(otherSideSnapshot.numberedLines, MAX_RENDERED_LINES).bySideLine
         : null
       const remainingOther: GitDiffNote[] = []
@@ -789,11 +770,11 @@ export class GitDiffNotesService {
         } else if (otherSideSnapshot && otherMap) {
           const check = extractRangeQuote(
             otherSideSnapshot.numberedLines, otherMap, note.side, note.startLine, note.endLine,
-            otherSideSnapshot.redactedKeys, otherSideSnapshot.withholdContent,
+            otherSideSnapshot.redactedKeys, false,
           )
-          const stillOnOther = check.valid && (note.redacted || otherSideSnapshot.withholdContent || check.quote === note.quote)
+          const stillOnOther = check.valid && (note.redacted || check.quote === note.quote)
           if (!stillOnOther) {
-            const movedOther = !note.redacted && !otherSideSnapshot.withholdContent && note.quote
+            const movedOther = !note.redacted && note.quote
               ? findUniqueRangeQuote(otherSideSnapshot.numberedLines, MAX_RENDERED_LINES, note.side, note.quote, otherSideSnapshot.redactedKeys)
               : null
             if (!movedOther) disappeared = true
@@ -841,7 +822,7 @@ export class GitDiffNotesService {
   ): Promise<GitDiffNotesFileView> {
     return this.enqueue(profileId, async () => {
       const repo = await this.deps.resolveRepoFolder(profileId, senderId, repoId)
-      if (!repo) return { repoFolder: '', path, staged, notes: [] }
+      if (!repo) return { repoFolder: '', path, staged, notes: [], withheldReason: null }
       const data = await this.loadWorkspace(profileId)
       let snapshot: AuthoritativeDiffSnapshot | null = null
       let otherSidePresent: boolean | null = null
@@ -850,10 +831,10 @@ export class GitDiffNotesService {
         const status = await this.deps.readRepoStatus(profileId, senderId, repoId)
         otherSidePresent = findEntryOnSide(status, path, !staged) !== undefined
         if (findEntryOnSide(status, path, staged)) {
-          snapshot = await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, staged, wholeFile)
+          snapshot = await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, staged, wholeFile, status)
           const otherKey = fileBucketKey(repo.folder, path, !staged)
           if (otherSidePresent && data.buckets[otherKey]?.notes.length) {
-            otherSideSnapshot = await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, !staged, wholeFile).catch(() => null)
+            otherSideSnapshot = await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, !staged, wholeFile, status).catch(() => null)
           }
         }
       } catch {
@@ -868,6 +849,7 @@ export class GitDiffNotesService {
         repoFolder: repo.folder,
         path,
         staged,
+        withheldReason: snapshot ? snapshot.viewDiff.withheldReason : 'unavailable',
         notes: (bucket?.notes ?? []).map(n => this.cloneNote(n)),
       }
     })
@@ -908,6 +890,38 @@ export class GitDiffNotesService {
     })
   }
 
+  /** A line question uses this panel's selection, even when another Git tab would win a CLI 'current' lookup. */
+  async prepareLineQuestion(senderId: number, report: GitDiffContextReport, anchor: unknown, question: unknown): Promise<string> {
+    const { profileId, toolTabId, repoId, path, staged, wholeFile } = report
+    if (!anchor || typeof anchor !== 'object' || Array.isArray(anchor)) throw new Error('Invalid diff line.')
+    const { side, line, order, quote } = anchor as Partial<GitLineAnchor>
+    if ((side !== 'old' && side !== 'new') || typeof line !== 'number' || !Number.isSafeInteger(line) || line < 1
+      || typeof order !== 'number' || !Number.isInteger(order) || order < 0 || order >= MAX_RENDERED_LINES
+      || typeof quote !== 'string' || quote.length > 512 * 1024 || typeof question !== 'string'
+      || !question.trim() || question.length > MAX_NOTE_QUESTION_CHARS) throw new Error('Invalid line question.')
+    const checkPanel = (): void => {
+      const shown = this.activeContexts.get(this.contextKey(profileId, toolTabId))
+      if (!shown || shown.senderId !== senderId || shown.repoId !== repoId || shown.path !== path
+        || shown.staged !== staged || shown.wholeFile !== wholeFile || !this.deps.resolveTab(profileId, toolTabId, senderId)) {
+        throw new Error('The open diff changed. Review the selected line and try again.')
+      }
+    }
+    checkPanel()
+    const snapshot = await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, staged, wholeFile)
+    checkPanel()
+    const selected = snapshot.numberedLines[order]
+    if (!selected || selected.text !== quote || (selected.newLine === null ? 'old' : 'new') !== side
+      || (selected.newLine ?? selected.oldLine) !== line) {
+      throw new Error('The selected line changed. Refresh the diff and review the line before sending.')
+    }
+    // Classify on the whole file before clipping. A private key may start outside the displayed hunk.
+    const nearby = snapshot.numberedLines.slice(Math.max(0, order - 3), Math.min(order + 4, MAX_RENDERED_LINES))
+      .filter(row => row.newLine !== null || row.oldLine !== null)
+    const { withheldReason } = snapshot.viewDiff
+    const excerpt = annotateDiffForCli(nearby, nearby.length, snapshot.redactedKeys, !!withheldReason, 320).text
+    return composeLineQuestionPrompt({ folder: snapshot.repoFolder, path, staged, side, line, excerpt, withheldReason, question })
+  }
+
   /** Renderer UI: record a confirmed follow-up question on a note and return the authoritative context for prompt composition. */
   async createQuestionFromUi(input: {
     profileId: string
@@ -926,6 +940,7 @@ export class GitDiffNotesService {
     note: GitDiffNote
     excerpt: string | null
     sensitive: boolean
+    withheldReason: GitNotesWithheldReason | null
   }> {
     if (!NOTE_ID_RE.test(input.noteId)) throw new Error('Invalid note ID.')
     const cleaned = maskAndClean(input.question, MAX_NOTE_QUESTION_CHARS)
@@ -958,11 +973,11 @@ export class GitDiffNotesService {
       await this.saveWorkspace(input.profileId, data)
       this.deps.onChanged?.({ profileId: input.profileId, repoFolder: snapshot.repoFolder, path: input.path, staged: input.staged })
       let excerpt: string | null = null
-      if (!snapshot.withholdContent && snapshot.viewDiff.kind === 'text' && !note.unanchored) {
+      if (!snapshot.viewDiff.withheldReason && snapshot.viewDiff.kind === 'text' && !note.unanchored) {
         const { bySideLine } = buildLineMap(snapshot.numberedLines, MAX_RENDERED_LINES)
         const extracted = extractRangeQuote(
           snapshot.numberedLines, bySideLine, note.side, note.startLine, note.endLine,
-          snapshot.redactedKeys, snapshot.withholdContent,
+          snapshot.redactedKeys, false,
         )
         if (extracted.valid && !extracted.redacted) excerpt = extracted.quote
       }
@@ -972,7 +987,8 @@ export class GitDiffNotesService {
         repoName: snapshot.repoName,
         note: this.cloneNote(note),
         excerpt,
-        sensitive: snapshot.withholdContent,
+        sensitive: snapshot.viewDiff.withheldReason === 'sensitive-path',
+        withheldReason: snapshot.viewDiff.withheldReason,
       }
     })
   }
@@ -1050,8 +1066,9 @@ export class GitDiffNotesService {
           renderedLineLimit: MAX_RENDERED_LINES,
         })
         const bucket = data.buckets[fileBucketKey(snapshot.repoFolder, active.path, active.staged)]
+        const { withheldReason } = snapshot.viewDiff
         const annotated = snapshot.viewDiff.kind === 'text'
-          ? annotateDiffForCli(snapshot.numberedLines, MAX_RENDERED_LINES, snapshot.redactedKeys, snapshot.withholdContent)
+          ? annotateDiffForCli(snapshot.numberedLines, MAX_RENDERED_LINES, snapshot.redactedKeys, !!withheldReason)
           : { text: null, truncated: false }
         return {
           open: true,
@@ -1062,8 +1079,9 @@ export class GitDiffNotesService {
           staged: active.staged,
           wholeFile: active.wholeFile,
           diffKind: snapshot.viewDiff.kind,
-          sensitive: snapshot.withholdContent,
-          truncated: annotated.truncated || snapshot.viewDiff.truncated,
+          sensitive: withheldReason === 'sensitive-path',
+          withheldReason,
+          truncated: annotated.truncated || snapshot.viewDiff.truncated || withheldReason === 'whole-file-truncated',
           diff: annotated.text,
           notes: (bucket?.notes ?? []).map(n => this.cloneNote(n)),
         }
@@ -1111,6 +1129,10 @@ export class GitDiffNotesService {
         const snapshot = await this.loadAuthoritativeDiff(
           profileId, ctx.senderId, ctx.repoId, ctx.path, ctx.staged, ctx.wholeFile,
         )
+        const { withheldReason } = snapshot.viewDiff
+        if (withheldReason && withheldReason !== 'sensitive-path') {
+          throw new Error(`Cannot add notes because the diff could not be verified (${withheldReason}).`)
+        }
         if (snapshot.diffHash !== ctx.diffHash) {
           throw new Error('The diff content changed since current was read. Call current again before adding notes.')
         }
@@ -1129,7 +1151,7 @@ export class GitDiffNotesService {
         for (const item of request.notes) {
           const range = extractRangeQuote(
             snapshot.numberedLines, bySideLine, item.side, item.startLine, item.endLine,
-            snapshot.redactedKeys, snapshot.withholdContent,
+            snapshot.redactedKeys, !!withheldReason,
           )
           if (!range.valid) {
             skipped.push({ side: item.side, startLine: item.startLine, endLine: item.endLine, reason: 'invalid-line-range' })

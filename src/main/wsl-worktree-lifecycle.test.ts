@@ -160,6 +160,15 @@ test('intent failure stops Git, promotion failure keeps the attempt and withhold
   assert.deepEqual(after.calls, ['worktree-prepare', 'worktree'])
 })
 
+test('issue inspection never forgets an unverified Linux checkout, even when no artifact is visible', async t => {
+  const { lifecycle, store, state, calls } = await harness(t)
+  await store.begin(target, plan, 'delivery')
+  state.evidence.branch = false
+  assert.equal(await lifecycle.inspectRecorded(id, target, candidate => candidate === name), true)
+  assert.equal((await store.list(target)).length, 1)
+  assert.deepEqual(calls, ['worktree-evidence'])
+})
+
 test('a branch-only attempt appears without a linked row, and only complete absence retires it', async t => {
   const { lifecycle, store, state, wsl } = await harness(t)
   const list = () => lifecycle.git(id, 1, 'worktrees', [id, 'repo']) as Promise<{ path: string; linux: { recovery: string } }[]>

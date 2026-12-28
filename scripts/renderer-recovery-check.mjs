@@ -62,7 +62,7 @@ async function check(BrowserWindow, directory) {
         resolution: { command: 'copilot', version: '1.0', error: null }, recentLogs: [], error: null }
       const detached = { ...state, windowSessionId: 'detached',
         tabs: [{ id: 'detached', title: 'Detached', status: 'starting', processId: null }] }
-      const settings = { ...${JSON.stringify(DEFAULT_DESKTOP_CONFIG)}, cliAutoUpdate: { enabled: false, channel: 'stable', error: null },
+      const settings = { ...${JSON.stringify(DEFAULT_DESKTOP_CONFIG)}, hiddenReviewerSlotsInUse: 0, cliAutoUpdate: { enabled: false, channel: 'stable', error: null },
         access: {}, update: { downloadPercent: null }, nativeCliUpdatesBlocked: [], codexUpdate: {}, resources: {}, cliMaintenance: {} }
       let calls = 0
       const firstFails = async value => {
@@ -83,7 +83,7 @@ async function check(BrowserWindow, directory) {
         toolWindowState: async () => null, getState: () => firstFails(state),
         getTabSnapshot: async () => ({ data: '', sequence: 0 }), resizeTab: async () => {},
         reportSidebarView: async () => {}, setFocusedPeekTab: async () => {},
-        toolsState: async () => ({ projects: [], connections: [] }), listSessionClis: async () => [],
+        toolsState: async () => ({ global: { browserProfileId: 'default', overrides: 'shared', tabs: [] }, projects: [], connections: [] }), listSessionClis: async () => [],
         previewAgentSwitch: async () => ({
           token: 'token', title: 'Example', folder: '/project',
           transfer: { cli: 'claude', version: 1, partial: false, text: 'Notes' },

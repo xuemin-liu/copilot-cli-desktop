@@ -113,9 +113,9 @@ import {
 import type { DesktopSessionTab } from './types.js'
 import { realPathNative } from './real-path.js'
 import { samePath } from './host-path.js'
-import { MAX_TEMP_REVIEWER_TABS } from './session-tab-machine.js'
 import type { WorkspaceProfile } from './types.js'
 import {
+  automationCloses,
   broadcastState,
   bundledPrWorkflows,
   desktopConfig,
@@ -161,8 +161,9 @@ import {
 } from './main-wsl-meetings.js'
 import {
   boundReviewHost,
-  hiddenReviewerSlotsInUse,
+  pullSeatReserved,
   resolveMeetingHostTab,
+  reviewerCapacityError,
 } from './main-meeting-reviewers.js'
 
 const SAFE_GIT_REF_INPUT = /^[A-Za-z0-9][A-Za-z0-9._/~^-]{0,127}$/
@@ -905,13 +906,8 @@ export async function startTempReviewersFlow(options: {
       message: `${options.profile.name} configures Codex CLI sandbox as Read only, which blocks network access to the pull request host. Enable "Allow all permissions in hidden reviewer sessions" in Settings → Reviewers, change Codex settings in Workspace Settings, or remove Codex CLI from Reviewers.`,
     }
   }
-  const inUseSeats = hiddenReviewerSlotsInUse()
-  if (inUseSeats + clis.length > MAX_TEMP_REVIEWER_TABS) {
-    return {
-      ok: false,
-      message: `Cannot start ${clis.length} temporary reviewer session(s): ${inUseSeats}/${MAX_TEMP_REVIEWER_TABS} temporary reviewer slots are already in use. Stop existing reviewers or reduce the reviewer list.`,
-    }
-  }
+  const initialCapacity = reviewerCapacityError(clis.length, clis.length)
+  if (initialCapacity) return { ok: false, message: initialCapacity }
 
   let reviewers: ResolvedReviewer[]
   try {
@@ -996,10 +992,8 @@ export async function startTempReviewersFlow(options: {
   if (issue) return { ok: false, message: issue }
   // Checked again here, with nothing awaited before the group is recorded: another run may have taken the last free slots
   // while the pull request was being read.
-  const seatsNow = hiddenReviewerSlotsInUse()
-  if (seatsNow + clis.length > MAX_TEMP_REVIEWER_TABS) {
-    return { ok: false, message: `Cannot start ${clis.length} temporary reviewer session(s): ${seatsNow}/${MAX_TEMP_REVIEWER_TABS} temporary reviewer slots are already in use. Stop existing reviewers or reduce the reviewer list.` }
-  }
+  const capacity = reviewerCapacityError(reviewers.length, reviewers.length)
+  if (capacity) return { ok: false, message: capacity }
   if (options.hostCurrent && !options.hostCurrent()) return { ok: false, message: 'The review host changed.' }
   if (session && options.hostTabId) {
     const live = tabsState.tabs.find(tab => tab.id === options.hostTabId)
@@ -1041,6 +1035,8 @@ export async function startTempReviewersFlow(options: {
   }
 
   const { group, hostKey } = created
+  // The GitHub URL and number were checked against origin above. The display label may differ.
+  if (session) automationCloses.bindDeliveryPull(session, group, ghRepo)
   if (options.delivery) options.delivery.grant.review = group
   options.wsl?.bind(group)
   broadcastState()
@@ -1451,20 +1447,9 @@ export async function advanceGroupTempReviewers(
     if (!group.consentGranted || group.round !== previousRound) return { ok: false, message: 'The review round changed while preparing this revision.' }
     const issue = reviewerConfigProblem(configInspection, group)
     if (issue) return { ok: false, message: issue }
-    const additionalSlotsNeeded = [...group.requiredSeats.values()].filter((seat) => {
-      const canReuseInteractiveCopilot = !group.allowAll
-        && seat.cli === 'copilot'
-        && seat.lifecycle === 'running'
-        && Boolean(seat.tabId && seat.area)
-      return !canReuseInteractiveCopilot && seat.tabId === null && seat.lifecycle !== 'starting'
-    }).length
-    const slotsInUse = hiddenReviewerSlotsInUse()
-    if (additionalSlotsNeeded > 0 && slotsInUse + additionalSlotsNeeded > MAX_TEMP_REVIEWER_TABS) {
-      return {
-        ok: false,
-        message: `Cannot relaunch ${additionalSlotsNeeded} reviewer seat(s) for round ${group.round + 1}: ${slotsInUse}/${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are already in use. Stop existing reviewers and try again.`,
-      }
-    }
+    const additionalSlotsNeeded = [...group.requiredSeats.values()].filter(seat => !pullSeatReserved(group, seat)).length
+    const capacity = reviewerCapacityError(additionalSlotsNeeded)
+    if (capacity) return { ok: false, message: `Cannot advance to round ${group.round + 1}. ${capacity}` }
     if (options?.wsl && !options.wsl.current()) return { ok: false, message: 'The WSL session ended.' }
     tempReviewers.advanceRound(group.id, revisions.head, revisions.base, summary, options)
     if (options?.wsl) linuxPulls.set(group, options.wsl)
@@ -1499,6 +1484,16 @@ export async function advanceGroupTempReviewers(
           // Close tabs outside the per-seat area queue (`queueTabTransition` -> `withTempSeatArea` one-way order),
           // then serialize area refresh/removal per seat before launching the next generation.
           if (superseded()) return
+          // An interactive Copilot seat planned for reuse may have lost its tab during refresh.
+          if (!pullSeatReserved(group, seat)) {
+            const error = reviewerCapacityError(1)
+            if (error) {
+              tempReviewers.revokeSeat(seat, 'failed', error)
+              broadcastState()
+              return
+            }
+          }
+          seat.lifecycle = 'starting'
           const pendingLaunch = cancelTempSeatLaunch(seat)
           await stopAndCloseTempReviewerTabOnly(seat)
           if (pendingLaunch) await pendingLaunch

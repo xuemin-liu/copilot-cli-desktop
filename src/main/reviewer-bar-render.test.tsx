@@ -584,16 +584,19 @@ test('SessionWorkspace strips right-panel/tool/pop-out controls from tempReviewe
       const wslTab = { ...host, wslDistro: 'Rocky10' }
       const wsl = toolbar(wslTab, label)
       // The popover also mentions both labels, so match the actual toggle button.
-      const toggleAndSlot = `<button>${label}</button><span class="terminal-pull-action-slot"`
-      assert.ok(local.includes(toggleAndSlot), `${label} precedes the PR action`)
+      const toggle = `<button>${label}</button>`
       const badge = wsl.indexOf('wsl-info-toggle')
       const popover = wsl.indexOf('wsl-toolbar-info')
-      assert.ok(badge >= 0 && badge < popover && popover < wsl.indexOf(`</div>${toggleAndSlot}`),
-        `WSL info immediately precedes ${label} and the PR action`)
+      assert.ok(badge >= 0 && badge < popover && popover < wsl.indexOf(`</div>${toggle}`),
+        `WSL info immediately precedes ${label}`)
       const obscured = toolbar(wslTab, label, true)
-      assert.ok(obscured.includes(`WSL · Rocky10</span>${toggleAndSlot}`), 'static badge keeps its position')
+      assert.ok(obscured.includes(`WSL · Rocky10</span>${toggle}`), 'static badge keeps its position')
       assert.doesNotMatch(obscured, /wsl-info-toggle/)
-      for (const html of [local, wsl]) {
+      for (const html of [local, wsl, obscured]) {
+        const rename = html.indexOf('session-title-button')
+        const git = html.indexOf('session-git-toggle')
+        assert.ok(html.includes(toggle) && html.indexOf(toggle) < rename && rename < git && git < html.indexOf('terminal-pull-action-slot'),
+          `${label} precedes Rename, Git and the PR action`)
         for (const control of ['session-git-toggle', 'session-browser-toggle', 'Open in new window', 'session-restart', 'session-close']) {
           assert.ok(html.includes(control), control)
         }

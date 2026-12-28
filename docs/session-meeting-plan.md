@@ -135,7 +135,7 @@ the person approves).
   says so when the host runs autopilot or full access.
 - **Data stays local.** Only local sessions of this app can take part; remote sessions cannot. Patches can cross projects, which
   the start message says.
-- **Bounded:** posts 256 KB, patches 5 MB, one meeting per session, 8 participants per meeting, the round cap.
+- **Bounded:** posts 256 KB, patches 5 MB, one meeting per session, 8 participants per meeting by default, the round cap.
 
 ## Phases
 

@@ -307,6 +307,7 @@ export type WslRequest =
   | { op: 'rule-worktree'; cli: SessionCli; skill?: "deliver-pr" | "review-pr" }
   | { op: 'workflow-observe'; sessionId: string; launch: string }
   | { op: 'workflow-checkout'; repository: string; branch: string; head: string }
+  | { op: 'issue-checkout'; repository: string; number: number }
   | { op: 'workflow-read'; repository: string; path: string; paged: boolean; owner?: string }
   | { op: 'rule-preflight'; session: WslSession; head: string; branch: string; skills: WslSkillBundle }
   /** The repository's existing linked worktrees, or with `path` only that folder if it is one. Changes nothing. */
@@ -391,6 +392,7 @@ interface Responses {
   'rule-preflight': RuleCheckout | { problem: RuleProblem }
   'workflow-observe': import('./wsl-workflow-observer.js').ConversationProof | null
   'workflow-checkout': boolean
+  'issue-checkout': import('./issue-launch-checkout.js').CheckoutEvidence
   'workflow-read': import('./wsl-workflow.js').WorkflowRead
   worktrees: LinuxWorktree[]
   /** `start` answers with the pre-launch snapshot (null when too large to keep on the host); `check` with an ID or null. */
@@ -412,7 +414,7 @@ export type TrustAction = keyof GitTrustStore
 export const trustActions: readonly TrustAction[] = ['isTrusted', 'trust', 'areIncludesApproved', 'approveIncludes', 'areHooksApproved', 'approveHooks']
 export const wslGitWrites = new Set(['stage', 'unstage', 'commit', 'commit-selected', 'discard', 'sync', 'branch', 'amend'])
 export const wslTurnReads = new Set(['turns', 'turn-files', 'turn-diff'])
-export const wslGitCommands = new Set([...wslGitWrites, ...wslTurnReads, 'open', 'close', 'rescan', 'trust', 'status', 'diff', 'branches', 'worktrees',
+export const wslGitCommands = new Set([...wslGitWrites, ...wslTurnReads, 'open', 'close', 'rescan', 'trust', 'status', 'diff', 'notes-diff', 'branches', 'worktrees',
   'head-commit', 'log', 'log-page', 'commit-details', 'commit-diff', 'cancel'])
 
 /**

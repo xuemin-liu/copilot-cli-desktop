@@ -135,7 +135,7 @@ grows: the spike's 3-round meeting cost $1.23 on Opus.
 - **Reviewers do not act** is advice, not something the desktop can enforce on another harness. The invite dialog suggests
   running the outside agent in a mode that asks before edits.
 - **Guest replies are model text**, framed below the separator like any other reply, and bounded to 64 KB.
-- **Bounded:** 8 reviewers per meeting plus the host (guests and invitations count), one waiting `next` per seat (a newer
+- **Bounded:** 8 reviewers per meeting by default plus the host (guests and invitations count), one waiting `next` per seat (a newer
   call takes over, and a closed connection ends its wait), 15-minute expiry for unused seats, `show` pages of 20,000
   characters.
 

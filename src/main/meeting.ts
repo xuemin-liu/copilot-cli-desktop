@@ -1,3 +1,4 @@
+import { DEFAULT_REVIEWER_LIMITS, MAX_MEETING_PARTICIPANTS } from './reviewer-capacity.js'
 import { randomInt, randomUUID, createHash } from 'node:crypto'
 import { join } from 'node:path'
 import {
@@ -46,7 +47,6 @@ import { MAX_SESSION_CHAT_POST_CHARS, type SessionChatMessage, type SessionChatV
 export const MEETING_ID_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ'
 export const MEETING_ID_PATTERN = new RegExp(`^[${MEETING_ID_ALPHABET}]{4}$`)
 
-export const MAX_MEETING_PARTICIPANTS = 8
 /** Rounds added by the person's "More rounds" when a meeting pauses at its cap. */
 export const MEETING_EXTRA_ROUNDS = 3
 /** Copilot CLI counts usage in nano AI units; its `--max-ai-credits` multiplies credits by this (`NANO_AIU_PER_AIU`). */
@@ -179,7 +179,7 @@ export const realMeetingTimers: MeetingTimers = {
  * `discussion`: after a review round's replies are in, reviewers answer each other before the host sees them.
  * `minorDeferralRounds`: from this many review rounds on, minor findings may be deferred as follow-ups (null: off).
  */
-export interface MeetingSettings { maxRounds: number; roundTimeoutMinutes: number; discussion?: boolean; minorDeferralRounds?: number | null }
+export interface MeetingSettings { meetingParticipantLimit?: number; maxRounds: number; roundTimeoutMinutes: number; discussion?: boolean; minorDeferralRounds?: number | null }
 
 export class MeetingError extends Error {
   override name = 'MeetingError'
@@ -274,6 +274,8 @@ interface FailedTurn { round: number; kind: MeetingDeliveryKind; tries: number; 
 export interface StartMeeting { topic: string; post: string; changes: string | null; coWork?: boolean }
 
 export interface JoinOptions {
+  /** The host already counted this invitation or hidden seat before a possible decrease. */
+  reserved?: boolean
   role?: string | null
   usage?: MeetingUsage | null
   /** It takes no part in a round that is under way: its first message is the next round. For a seat that replaces another. */
@@ -589,7 +591,9 @@ export class MeetingHub {
     if (meeting.participants.has(participant.tabId)) return this.view(meeting)
     const current = this.meetingOf(participant.tabId)
     if (current) throw new MeetingError(`This session is already in meeting ${current.id}.`)
-    if (meeting.participants.size >= MAX_MEETING_PARTICIPANTS) throw new MeetingError(`Meeting ${id} already has ${MAX_MEETING_PARTICIPANTS} participants.`)
+    const limit = options.reserved ? MAX_MEETING_PARTICIPANTS
+      : this.settings().meetingParticipantLimit ?? DEFAULT_REVIEWER_LIMITS.meetingParticipantLimit
+    if (meeting.participants.size >= limit) throw new MeetingError(`Meeting ${id} already has ${limit} participants.`)
     const joinedLate = meeting.round > 1 || meeting.stage !== 'waiting'
     const role = options.role ? cleanRole(options.role) || null : null
     const joined: Participant = { tabId: participant.tabId, title: participant.title, folder: participant.folder, role, counted: options.usage ?? NO_USAGE, joinedRound: meeting.round, missed: 0 }
