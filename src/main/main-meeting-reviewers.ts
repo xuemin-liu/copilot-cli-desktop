@@ -31,15 +31,25 @@ import {
   type MeetingReviewerSeat,
   meetingSeatStallReason,
 } from './meeting-reviewers.js'
-import { MeetingError, type MeetingView } from './meeting.js'
+import {
+  MeetingError,
+  type MeetingView,
+} from './meeting.js'
 import {
   type GuestSeat,
   guestSeatFolder,
 } from './meeting-guests.js'
 import type { MeetingResponse } from './meeting-session.js'
 import type { DesktopSessionTab } from './types.js'
-import { hiddenSlotError, meetingPlaceError, reviewerListError } from './reviewer-capacity.js'
-import type { TempReviewerGroup, TempReviewerSeat } from './pr-temp-reviewers.js'
+import {
+  hiddenSlotError,
+  meetingPlaceError,
+  reviewerListError,
+} from './reviewer-capacity.js'
+import type {
+  TempReviewerGroup,
+  TempReviewerSeat,
+} from './pr-temp-reviewers.js'
 import type {
   DesktopState,
   WorkspaceProfile,

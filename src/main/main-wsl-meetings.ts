@@ -167,8 +167,8 @@ import {
   waitGroupTempReviewers,
 } from './main-pr-reviewers.js'
 import {
-  reviewerCapacityError,
   meetingPlaceProblem,
+  reviewerCapacityError,
   startMeetingReviewers,
 } from './main-meeting-reviewers.js'
 

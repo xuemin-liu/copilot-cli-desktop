@@ -10,8 +10,15 @@
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
 import { GIT_BUSY_MESSAGE } from './tool-tabs.js'
-import { validateTierCapacity, type TieredReviewSettings } from './tiered-review-settings.js'
-import { REVIEWER_LIMIT_FIELDS, reviewerLimits, validateActiveList } from './reviewer-capacity.js'
+import {
+  type TieredReviewSettings,
+  validateTierCapacity,
+} from './tiered-review-settings.js'
+import {
+  REVIEWER_LIMIT_FIELDS,
+  reviewerLimits,
+  validateActiveList,
+} from './reviewer-capacity.js'
 import { hiddenReviewerSlotsInUse } from './main-meeting-reviewers.js'
 import { join } from 'node:path'
 import {

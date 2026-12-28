@@ -162,8 +162,8 @@ import {
 import {
   boundReviewHost,
   pullSeatReserved,
-  reviewerCapacityError,
   resolveMeetingHostTab,
+  reviewerCapacityError,
 } from './main-meeting-reviewers.js'
 
 const SAFE_GIT_REF_INPUT = /^[A-Za-z0-9][A-Za-z0-9._/~^-]{0,127}$/

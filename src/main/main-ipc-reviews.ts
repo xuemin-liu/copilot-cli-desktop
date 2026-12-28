@@ -46,9 +46,9 @@ import {
   withTempSeatArea,
 } from './main-pr-reviewers.js'
 import {
+  meetingReviewerAction,
   pullSeatReserved,
   reviewerCapacityError,
-  meetingReviewerAction,
 } from './main-meeting-reviewers.js'
 import { persistReviewerSettings } from './main-other-cli.js'
 import {

@@ -22,8 +22,14 @@ import {
   app,
   dialog,
 } from 'electron'
-import { activeWorkspaceProfile, sameReviewerEntries } from './desktop-config.js'
-import { reviewerListError, validateActiveList } from './reviewer-capacity.js'
+import {
+  activeWorkspaceProfile,
+  sameReviewerEntries,
+} from './desktop-config.js'
+import {
+  reviewerListError,
+  validateActiveList,
+} from './reviewer-capacity.js'
 import {
   assertWorkspaceChanges,
   changedWorkspaceFields,

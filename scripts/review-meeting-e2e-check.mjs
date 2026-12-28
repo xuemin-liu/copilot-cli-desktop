@@ -1045,6 +1045,7 @@ if (!process.versions.electron) {
 
     await until('Settings to show released slots', async () => /0 of 14 hidden slots in use.*14 available/.test(await soui(usage)))
     settingsOff.close()
+    await until('Settings to close', () => settingsOff.isDestroyed())
 
     // 12. Minor-finding deferral, set in Settings: with the round limit and the threshold both at 2, the close vote right
     // after round 2 goes out instead of pausing. An objection still keeps the meeting open (follow-ups or not), and AGREE

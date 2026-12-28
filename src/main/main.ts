@@ -287,7 +287,10 @@ import { taskPasteSequence } from './session-task.js'
 import './skill-packs.js'
 import './pack-scope.js'
 import './bundled-skills.js'
-import { MAX_MEETING_PARTICIPANTS, meetingPlaceError } from './reviewer-capacity.js'
+import {
+  MAX_MEETING_PARTICIPANTS,
+  meetingPlaceError,
+} from './reviewer-capacity.js'
 import {
   MeetingError,
   MeetingHub,
@@ -470,7 +473,6 @@ import {
 } from './main-pr-reviewers.js'
 import {
   hiddenReviewerSlotsInUse,
-  reviewerCapacityError,
   meetingCopilotSeatOf,
   meetingReviewerPlacesUsed,
   onMeetingCopilotSeatSilent,
@@ -479,6 +481,7 @@ import {
   prepareMcpReview,
   reapMeetingReviewers,
   retryHostedReviewer,
+  reviewerCapacityError,
   startMeetingReviewers,
 } from './main-meeting-reviewers.js'
 import {
