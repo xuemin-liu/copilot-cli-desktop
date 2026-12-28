@@ -94,6 +94,19 @@ test('a stale check cannot close after a different PR binds during verification'
   assert.deepEqual(await h.poll(), {closed:0, reads:1})
 })
 
+test('retrying the same PR during verification requires a fresh check', async () => {
+  const h = fixture()
+  h.work()
+  let retry = true
+  h.deliver(false, 100000, () => {
+    if (retry) h.bind()
+    return true
+  })
+  assert.deepEqual(await h.poll(), {closed:0, reads:1})
+  retry = false
+  assert.deepEqual(await h.poll(121000), {closed:1, reads:2})
+})
+
 test('a PR still open on the third check needs a manual close even if it merges later', async () => {
   const h = fixture()
   let merged = false
