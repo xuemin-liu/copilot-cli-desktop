@@ -359,7 +359,8 @@ interface Harness {
     makeTempSeatTablessFailed(groupId: string, seatId: string): void
     fillHiddenSlots(profileId: string, projectPath: string, count: number): string[]
     releaseHiddenSlots(groups: string[]): void
-    advanceTempRound(groupId: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
+    settleTempRound(groupId: string): Promise<void>
+    advanceTempRound(groupId: string, head: string, base?: string): Promise<{ ok: boolean; message: string }>
     writeCopilotBrief(groupId: string, nextRound: boolean): Promise<number>
     startUrlOnlyPrOnHost(hostTabId: string | null, profileId: string, projectPath: string, prUrl: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
   }
@@ -804,7 +805,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         // Names this code uses that main.ts no longer holds as values: parts of main.ts now in main-*.ts, and imports
         // only those parts still use. If main.ts imports one of them again, drop it here: the bundle fails on a duplicate.
         import { wslHostFor, wslToolsFor, wslMeetingFor, wslMeetings } from './main-wsl-meetings.js';
-        import { waitGroupTempReviewers, resolveMcpWorkspaceAndTab, advanceGroupTempReviewers, startTempReviewersFlow, startTempSeatRoundTimer, reconcileTempReviewerSeatEvidence, withTempSeatArea, writeTempReviewerBrief } from './main-pr-reviewers.js';
+        import { waitGroupTempReviewers, resolveMcpWorkspaceAndTab, advanceGroupTempReviewers, settleTempSeatLaunch, startTempReviewersFlow, startTempSeatRoundTimer, reconcileTempReviewerSeatEvidence, withTempSeatArea, writeTempReviewerBrief } from './main-pr-reviewers.js';
         import { completeMeetingTurn } from './main-meeting-commands.js';
         import { WslMeeting } from './wsl-meeting.js';
         import { submitSeatReceipt } from './pr-temp-reviewers.js';
@@ -2264,6 +2265,14 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             releaseHiddenSlots(groups) {
               for (const id of groups) meetingReviewers.end(id, 'closed');
               broadcastState();
+            },
+            async settleTempRound(groupId) {
+              const group = tempReviewers.group(groupId);
+              for (const seat of group.requiredSeats.values()) {
+                await settleTempSeatLaunch(seat);
+                tempReviewers.recordSeatOutcome(seat, 'findings');
+              }
+              group.stage = 'active';
             },
             advanceTempRound(groupId, head, base) {
               const group = tempReviewers.group(groupId);
@@ -16574,9 +16583,11 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
     if (path === 'users/assigner') return { id: 7, login: 'assigner' }
     if (path === 'repos/owner/repo') return { default_branch: 'main' }
     if (path.endsWith('/commits/main')) return { sha: head }
+    if (path === 'repos/owner/repo/branches/task') return { name: 'task', commit: { sha: head } }
+    if (path === 'repos/owner/repo/branches/main') return { name: 'main', commit: { sha: head } }
     if (path === 'repos/owner/repo/pulls/42') {
       pullReads++
-      const repo = { full_name:'owner/repo' }
+      const repo = { id: 9, full_name: 'owner/repo' }
       return { number:42, url:'https://api.github.com/repos/owner/repo/pulls/42', user:{id:8},
         head:{sha:head,ref:'task',repo}, base:{sha:head,ref:'main',repo},
         state:pullClosed ? 'closed' : 'open', closed_at:pullClosed ? closedAt : null,
@@ -16622,6 +16633,9 @@ for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL 
     if (cli === 'antigravity') h.mockOtherCliHelp('Options: --model --prompt-interactive --no-server --conversation')
     h.mockMeetingArgs(['--mcp-config','fixture'])
     h.setGithubApi(api)
+    plain(repo, 'update-ref', 'refs/heads/task', head)
+    plain(repo, 'update-ref', 'refs/heads/main', head)
+    await localReviewBranches(h, repo)
     rules = await h.reviewRules()
   }
   await rules.configure(project.id,'owner/repo','assigned-issue',['assigner'],undefined,{cli,model:'model',reasoningEffort:cli === 'antigravity' ? '' : 'high'})
@@ -19511,6 +19525,19 @@ test('MCP PR reviewers use an explicit nested checkout under a non-Git workspace
   assert.equal((await helpers.resolveMcp(null, fixtureRepo, 'pr')).ok, false, 'Git workspace does not opt in to nested checkouts')
 }))
 
+// Exercise the real ls-remote ref lookup without contacting the PR host.
+async function localReviewBranches(h: Harness, repo: string): Promise<void> {
+  const runner = (await h.meetingGitRunner())!
+  const run = runner.run.bind(runner)
+  runner.run = options => {
+    if (options.args[0] === 'ls-remote') {
+      assert.deepEqual(options.args.slice(0, 3), ['ls-remote', '--heads', '--'])
+      return run({ ...options, args: [...options.args.slice(0, 3), repo, ...options.args.slice(4)] })
+    }
+    return run(options)
+  }
+}
+
 for (const scenario of ['subfolder', 'switch', 'close']) {
   const nested = scenario !== 'close'
   test(scenario === 'switch' ? 'native reviewer preflight cannot carry changes into another conversation on the same PTY'
@@ -19576,11 +19603,17 @@ for (const scenario of ['subfolder', 'switch', 'close']) {
         await h.meetingCommand(tab, 'end', sessionId)
       } else {
         let closed = false
-        h.setGithubApi(async () => {
-          await h.request('desktop:close-tab', tab)
-          closed = !(await h.request('desktop:get-state')).tabs.some(t => t.id === tab)
-          const owner = { full_name: 'owner/repo' }
-          return { state: 'open', user: { id: 77 }, head: { sha: head, ref: 'task', repo: owner }, base: { sha: head, ref: 'main', repo: owner } }
+        await localReviewBranches(h, repo)
+        for (const branch of ['main', 'task']) plain(repo, 'update-ref', 'refs/heads/' + branch, head)
+        h.setGithubApi(async apiPath => {
+          if (apiPath === 'user') return { id: 77 }
+          if (apiPath.includes('/branches/')) return { name: apiPath.split('/').at(-1), commit: { sha: head } }
+          if (!closed) {
+            await h.request('desktop:close-tab', tab)
+            closed = !(await h.request('desktop:get-state')).tabs.some(t => t.id === tab)
+          }
+          const owner = { id: 9, full_name: 'owner/repo' }
+          return { number: 42, state: 'open', user: { id: 77 }, head: { sha: head, ref: 'task', repo: owner }, base: { sha: head, ref: 'main', repo: owner } }
         })
         const result = await h.meetingCommand(tab, 'pr-reviewers', sessionId, '', { action: 'start', pr: '42', head, base: head })
         assert.ok(closed, result.message)
@@ -19592,6 +19625,43 @@ for (const scenario of ['subfolder', 'switch', 'close']) {
     })
   })
 }
+
+test('a new round without a base keeps the non-default target on a manual review host', async () => fixture(async (h, directory) => {
+  const repo = join(directory, 'repo')
+  await mkdir(repo)
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: repo, encoding: 'utf8' }).trim()
+  git('init', '-q', '-b', 'feature')
+  git('remote', 'add', 'origin', 'https://bitbucket.org/owner/repo.git')
+  const commit = (label: string) => {
+    git('commit', '--allow-empty', '-qm', label)
+    return git('rev-parse', 'HEAD')
+  }
+  const main = commit('main')
+  const release = commit('release')
+  const head = commit('first review')
+  const nextHead = commit('updated feature')
+  git('update-ref', 'refs/remotes/origin/main', main)
+  git('update-ref', 'refs/remotes/origin/release', release)
+  git('update-ref', 'refs/remotes/origin/feature', nextHead)
+  const profile = createWorkspaceProfile(repo, 'default')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const helpers = h.concurrentReviewerHelpersForTest()
+  const started = await helpers.startUrlOnlyPrOnHost(null, profile.id, repo, 'https://bitbucket.org/owner/repo/pull-requests/42', head, release)
+  assert.ok(started.ok, started.message)
+  const { group } = JSON.parse(started.message)
+  try {
+    assert.equal(group.base, release)
+    await helpers.settleTempRound(group.id)
+    const advanced = await helpers.advanceTempRound(group.id, nextHead, undefined)
+    assert.ok(advanced.ok, advanced.message)
+    const next = JSON.parse(advanced.message).group
+    assert.equal(next.head, nextHead)
+    assert.equal(next.base, release)
+  } finally {
+    await h.request('desktop:temp-reviewer-action', group.id, 'stop')
+  }
+}))
 
 test('configured PR reviewers start without prompts and reject unsafe startup changes before launch', async () => fixture(async (h, directory) => {
   const repo = join(directory, 'repo')
@@ -19609,12 +19679,20 @@ test('configured PR reviewers start without prompts and reject unsafe startup ch
   let account: number | null = 77
   let author: number | null = 77
   let head = base
+  await localReviewBranches(h, repo)
+  git('update-ref', 'refs/heads/feature', head)
+  let unavailable = false
   const feedback: string[] = []
   h.setGithubApi(async path => {
     if (path === 'user' && account !== null) return { id: account }
-    if (path === 'repos/owner/repo/pulls/42') {
-      const repo = { full_name: 'owner/repo' }
-      return { state: 'open', user: { id: author }, head: { sha: head, ref: 'feature', repo }, base: { sha: base, ref: 'main', repo } }
+    if (path.endsWith('/branches/feature')) return { name: 'feature', commit: { sha: head } }
+    if (path.endsWith('/branches/main')) {
+      if (unavailable) throw new Error('Branch unavailable')
+      return { name: 'main', commit: { sha: base } }
+    }
+    if (path === 'repos/owner/repo/pulls/42' || path === 'repos/proj/repo/pulls/42') {
+      const repo = { id: 9, full_name: path.split('/').slice(1, 3).join('/') }
+      return { number: 42, state: 'open', user: { id: author }, head: { sha: head, ref: 'feature', repo }, base: { sha: 'd'.repeat(40), ref: 'main', repo } }
     }
     if (path !== 'user') feedback.push(path)
     throw new Error('Unavailable')
@@ -19646,6 +19724,9 @@ test('configured PR reviewers start without prompts and reject unsafe startup ch
     assert.deepEqual(asked, [])
     return result.message
   }
+  unavailable = true
+  assert.match(await refused(), /Branch unavailable/)
+  unavailable = false
   assert.match(await refused('https://github.com/other/repo/pull/42'), /does not match/)
   assert.match(await refused('https://github.com/other/repo/pull/99'), /does not match/)
   assert.deepEqual(feedback, [], 'URL mismatch is rejected before the unavailable metadata call')
@@ -19661,17 +19742,32 @@ test('configured PR reviewers start without prompts and reject unsafe startup ch
   ] as const) {
     git('remote', 'set-url', 'origin', origin)
     assert.match(await refused(url.replace(/\/proj\//i, '/other/')), /does not match/)
-    assert.deepEqual(await start(url), [])
+    if (url.startsWith('https://gitlab.com/')) {
+      const original = globalThis.fetch
+      try {
+        globalThis.fetch = async input => {
+          const path = new URL(String(input)).pathname
+          if (path.endsWith('/user')) return Response.json({ id: 77 })
+          if (path.includes('/branches/')) return Response.json({ name: path.split('/').at(-1), commit: { id: head } })
+          return Response.json({ iid: 42, state: 'opened', source_project_id: 9, target_project_id: 9,
+            source_branch: 'feature', target_branch: 'main' })
+        }
+        assert.deepEqual(await start(url), [])
+      } finally { globalThis.fetch = original }
+    } else assert.deepEqual(await start(url), [])
   }
   git('remote', 'set-url', 'origin', 'https://github.com/owner/repo.git')
   await writeFile(join(repo, '.mcp.json'), '{}')
   git('add', '.mcp.json')
   git('commit', '-qm', 'add config')
   head = git('rev-parse', 'HEAD')
+  git('update-ref', 'refs/heads/main', base)
+  git('update-ref', 'refs/heads/feature', head)
   git('update-ref', 'refs/remotes/origin/feature', head)
   assert.match(await refused(), /startup configuration.*mcp/ )
   // No common ancestor means the changed paths cannot be scanned, even with an empty tree.
   head = git('commit-tree', git('rev-parse', base + '^{tree}'), '-m', 'unrelated')
+  git('update-ref', 'refs/heads/feature', head)
   git('update-ref', 'refs/remotes/origin/feature', head)
   assert.match(await refused(), /Could not inspect/)
   head = base

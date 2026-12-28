@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { readLiveRevision } from './pr-revision.mjs'
 
 const SHA_RE = /^[0-9a-f]{40,64}$/i
 const POSITIVE_INT_RE = /^[1-9]\d{0,8}$/
@@ -126,6 +127,10 @@ export function resolveForgeEndpoint({
 }) {
   const originRaw = originOption !== undefined ? originOption : readOriginFromGit(cwd)
   const parsedOrigin = parseGitRemoteEndpoint(originRaw)
+  const webHost = parsedOrigin?.scheme === 'ssh' && new Map([
+    ['ssh.github.com:443', 'github.com'], ['altssh.gitlab.com:443', 'gitlab.com'],
+  ]).get(parsedOrigin.host)
+  if (webHost) parsedOrigin.host = parsedOrigin.hostname = webHost
   const allowedHttpOrigin = (allowHttpOriginOption || process.env.COPILOT_DESKTOP_ALLOW_HTTP_ORIGIN || '').trim().replace(/\/+$/, '').toLowerCase()
 
   const rawPr = String(prInput ?? '').trim()
@@ -147,6 +152,9 @@ export function resolveForgeEndpoint({
       }
     }
     if (parsedOrigin) {
+      if (webHost && (parsedUrl.httpOrigin !== 'https://' + webHost || parsedOrigin.repoPath.toLowerCase() !== parsedUrl.repoPath.toLowerCase())) {
+        throw new Error('Pull request URL does not match the SSH origin repository.')
+      }
       if (parsedOrigin.hostname !== parsedUrl.hostname) {
         throw new Error(`Pull request URL host (${parsedUrl.hostname}) does not match Git origin host (${parsedOrigin.hostname}).`)
       }
@@ -462,6 +470,22 @@ function runGh(ghBin, args) {
   })
 }
 
+async function pullMetadata(endpoint, pull, get) {
+  const state = pull.merged || pull.merged_at || pull.state === 'merged' ? 'MERGED' : pull.state === 'open' ? 'OPEN' : 'CLOSED'
+  const live = state === 'OPEN' ? await readLiveRevision(endpoint, pull, get) : null
+  return {
+    state,
+    headRefOid: live?.head ?? String(pull.head?.sha ?? '').toLowerCase(),
+    headRefName: String(pull.head?.ref ?? ''),
+    baseRefOid: live?.base ?? String(pull.base?.sha ?? '').toLowerCase(),
+    baseRefName: String(pull.base?.ref ?? ''),
+    reportedBase: live?.reportedBase,
+    sameRepo: Number.isSafeInteger(pull.base?.repo?.id) && pull.base.repo.id === pull.head?.repo?.id,
+    authorId: pull.user?.id ?? null,
+    authorLogin: pull.user?.login ?? null,
+  }
+}
+
 export async function fetchForgePullSnapshot(endpoint, { includeActor = true, ghBin = process.env.PR_POLL_GH || 'gh' } = {}) {
   if (endpoint.forge === 'github') {
     const hostArgs = endpoint.hostname && endpoint.hostname !== 'github.com' && !process.env.PR_POLL_GH
@@ -469,15 +493,8 @@ export async function fetchForgePullSnapshot(endpoint, { includeActor = true, gh
       : []
     const repo = endpoint.repoPath || runGh(ghBin, ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner']).trim()
     const pr = endpoint.prNumber
-    const meta = JSON.parse(
-      runGh(ghBin, [
-        'api',
-        ...hostArgs,
-        `repos/${repo}/pulls/${pr}`,
-        '--jq',
-        '{state: (if .merged then "MERGED" else (.state | ascii_upcase) end), headRefOid: .head.sha, baseRefName: .base.ref, baseRefOid: .base.sha, authorId: .user.id, authorLogin: .user.login, headRepoId: .head.repo.id, baseRepoId: .base.repo.id}',
-      ]),
-    )
+    const get = path => JSON.parse(runGh(ghBin, ['api', ...hostArgs, path]))
+    const pull = get(`repos/${repo}/pulls/${pr}`)
     let actor = null
     if (includeActor) {
       try {
@@ -513,13 +530,7 @@ export async function fetchForgePullSnapshot(endpoint, { includeActor = true, gh
       repo,
       prNumber: pr,
       meta: {
-        state: meta.state,
-        headRefOid: String(meta.headRefOid ?? '').toLowerCase(),
-        baseRefName: meta.baseRefName ?? '',
-        baseRefOid: String(meta.baseRefOid ?? '').toLowerCase(),
-        sameRepo: Number.isSafeInteger(meta.baseRepoId) && meta.baseRepoId === meta.headRepoId,
-        authorId: meta.authorId ?? null,
-        authorLogin: meta.authorLogin ?? null,
+        ...await pullMetadata({ ...endpoint, repoPath: repo }, pull, get),
         actorId: actor?.id ?? null,
         actorLogin: actor?.login ?? null,
       },
@@ -534,6 +545,7 @@ export async function fetchForgePullSnapshot(endpoint, { includeActor = true, gh
     throw new Error('Pass --repo <owner/repo> or run inside a Git checkout with remote "origin".')
   }
 
+  const get = async path => (await forgeFetchJson(endpoint, path, { cred })).data
   if (endpoint.forge === 'gitee') {
     const pullApi = `/api/v5/repos/${endpoint.repoPath}/pulls/${endpoint.prNumber}`
     const [{ data: pull }, { data: actor }, comments] = await Promise.all([
@@ -572,14 +584,7 @@ export async function fetchForgePullSnapshot(endpoint, { includeActor = true, gh
       repo: endpoint.repoPath,
       prNumber: endpoint.prNumber,
       meta: {
-        state: pull.merged_at || pull.state === 'merged' ? 'MERGED' : pull.state === 'open' ? 'OPEN' : 'CLOSED',
-        headRefOid: String(pull.head?.sha ?? '').toLowerCase(),
-        headRefName: String(pull.head?.ref ?? ''),
-        baseRefOid: String(pull.base?.sha ?? '').toLowerCase(),
-        baseRefName: String(pull.base?.ref ?? ''),
-        sameRepo: Number.isSafeInteger(pull.base?.repo?.id) && pull.base.repo.id === pull.head?.repo?.id,
-        authorId: pull.user?.id ?? null,
-        authorLogin: pull.user?.login ?? null,
+        ...await pullMetadata(endpoint, pull, get),
         actorId: actor?.id ?? null,
         actorLogin: actor?.login ?? null,
       },
@@ -619,19 +624,12 @@ export async function fetchForgePullSnapshot(endpoint, { includeActor = true, gh
         }
       }
     }
-    const stateStr = pull.merged ? 'MERGED' : String(pull.state ?? 'open').toUpperCase() === 'OPEN' ? 'OPEN' : 'CLOSED'
     return {
       forge: 'gitea',
       repo: endpoint.repoPath,
       prNumber: endpoint.prNumber,
       meta: {
-        state: stateStr,
-        headRefOid: String(pull.head?.sha ?? '').toLowerCase(),
-        baseRefName: String(pull.base?.ref ?? ''),
-        baseRefOid: String(pull.base?.sha ?? '').toLowerCase(),
-        sameRepo: Number.isSafeInteger(pull.base?.repo?.id) && pull.base.repo.id === pull.head?.repo?.id,
-        authorId: pull.user?.id ?? null,
-        authorLogin: pull.user?.login ?? null,
+        ...await pullMetadata(endpoint, pull, get),
         actorId: actorRes.data?.id ?? null,
         actorLogin: actorRes.data?.login ?? null,
       },
@@ -695,28 +693,13 @@ export async function fetchForgePullSnapshot(endpoint, { includeActor = true, gh
   const { data: mr } = await forgeFetchJson(endpoint, mrApi, { cred })
   const actorRes = includeActor ? await forgeFetchJson(endpoint, '/api/v4/user', { cred }).catch(() => ({ data: null })) : { data: null }
   const rawNotes = await forgePaginateArray(endpoint, `${mrApi}/notes`, cred)
-  const targetBranch = typeof mr.target_branch === 'string' ? mr.target_branch.trim() : ''
-  const targetProjSpec = Number.isSafeInteger(mr.target_project_id) && mr.target_project_id !== mr.source_project_id
-    ? String(mr.target_project_id)
-    : encodedProject
-  let targetBranchTipSha = ''
-  if (targetBranch) {
-    const { data: branchObj } = await forgeFetchJson(
-      endpoint,
-      `/api/v4/projects/${targetProjSpec}/repository/branches/${encodeURIComponent(targetBranch)}`,
-      { cred },
-    )
-    const commitId = branchObj?.commit?.id
-    if (typeof commitId === 'string' && SHA_RE.test(commitId.trim())) {
-      targetBranchTipSha = commitId.trim().toLowerCase()
-    }
-  }
+  const live = mr.state === 'opened' ? await readLiveRevision(endpoint, mr, get) : null
   const userNotes = rawNotes.filter((n) => !n.system)
   const rawState = String(mr.state ?? '').toLowerCase()
   const stateStr = rawState === 'merged' ? 'MERGED' : rawState === 'opened' ? 'OPEN' : 'CLOSED'
-  const headSha = String(mr.diff_refs?.head_sha ?? mr.sha ?? '').toLowerCase()
+  const headSha = live?.head ?? String(mr.diff_refs?.head_sha ?? mr.sha ?? '').toLowerCase()
   const mergeBaseSha = String(mr.diff_refs?.base_sha ?? '').toLowerCase()
-  const baseSha = targetBranchTipSha || mergeBaseSha
+  const baseSha = live?.base ?? mergeBaseSha
   const inline = []
   const issue = []
   for (const n of userNotes) {
@@ -750,6 +733,7 @@ export async function fetchForgePullSnapshot(endpoint, { includeActor = true, gh
     meta: {
       state: stateStr,
       headRefOid: headSha,
+      headRefName: String(mr.source_branch ?? ''),
       baseRefName: String(mr.target_branch ?? ''),
       baseRefOid: baseSha,
       mergeBaseOid: mergeBaseSha,

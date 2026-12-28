@@ -64,6 +64,7 @@ export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectI
   reviewers?:DeliveryReviewers
   inspectIssue?(target:IssueTarget,report:IssueEvidence):Promise<void>
   deliveries?():LiveDelivery[]
+  deliveryStarted?(name:string,queued:number,worker:number):void
   deliveryCompleted?(live:LiveDelivery, evidence:CompletedDelivery):void
   closeCompleted?(allowed:(project:string)=>boolean):Promise<void>
   source?: OpenSource
@@ -874,10 +875,13 @@ export class WorkflowAutomations {
       if(this.stopped||this.failed)return
       const checkpoint=attempt?this.attempts.checkpoint(attempt):undefined
       const canLaunch=()=>!starting.closed&&!starting.draft&&authorized()
+      let workerStart:number|undefined
       const receipt=await this.host.launch(rule,event,canLaunch,(worktreeName,path)=>{
         if(!canLaunch())throw new Error('Automation was interrupted before recording the worktree')
         if(rule.delivery && path && WORKTREE_NAME.test(worktreeName)){
           this.workers.register(preview.id,rule,event,path)
+          // Native and Linux call reserve immediately before handing the CLI its prompt.
+          if(this.host.deliveryStarted)workerStart=this.now()
           return
         }
         if(!rule.pullReview||!WORKTREE_NAME.test(worktreeName))throw new Error('Invalid worktree name')
@@ -907,6 +911,9 @@ export class WorkflowAutomations {
         hold.phase='creating'
       }:undefined)
       if(hold)hold.phase='committed'
+      if(workerStart!==undefined && 'deliveryBranch' in receipt){
+        try{this.host.deliveryStarted?.(receipt.deliveryBranch,preview.createdAt,workerStart)}catch{ /* Observers never own a launch. */ }
+      }
       if(!this.stopped)this.savePreview({...preview,...receipt,state:'started'})
     }catch(error){
       if(this.stopped)return

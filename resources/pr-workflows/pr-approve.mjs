@@ -5,6 +5,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { readLiveRevision } from './pr-revision.mjs'
 import {
   forgeFetchJson,
   forgePaginateArray,
@@ -52,6 +53,16 @@ async function main() {
   }
 
   const body = `Approved at ${head}\n\n${note}\n\nReviewed base: ${base}`
+  const config = process.env.COPILOT_DESKTOP_SEAT_RECEIPT
+    ? JSON.parse(readFileSync(process.env.COPILOT_DESKTOP_SEAT_RECEIPT, 'utf8')) : null
+  if (config && (config.head !== head || config.base !== base)) throw new Error('Reviewer revision changed. Reassess before approving.')
+  const verify = async (pull, get) => {
+    const live = await readLiveRevision(endpoint, pull, get)
+    if (live.head !== head || live.base !== base || (config?.refs &&
+      (config.refs.headRef !== live.headRef || config.refs.baseRef !== live.baseRef))) {
+      throw new Error('PR closed or changed. Reassess before approving.')
+    }
+  }
 
   if (endpoint.forge === 'github') {
     const gh = process.env.PR_POLL_GH || 'gh'
@@ -64,9 +75,7 @@ async function main() {
     const actor = Number(api(['user', '--jq', '.id']))
     // The same note can be submitted again on a Retry. Only deduplicate within this seat attempt.
     let summary = body
-    if (process.env.COPILOT_DESKTOP_SEAT_RECEIPT) {
-      const config = JSON.parse(readFileSync(process.env.COPILOT_DESKTOP_SEAT_RECEIPT, 'utf8'))
-      if (config.head !== head || config.base !== base) throw new Error('Reviewer revision changed. Reassess before approving.')
+    if (config) {
       if (typeof config.attempt === 'string' && /^[a-f0-9]{16}$/.test(config.attempt)) {
         const marker = createHash('sha256').update(`desktop-approval:${config.attempt}`).digest('hex').slice(0, 32)
         summary += `\n\n<!-- desktop-approval ${marker} -->`
@@ -80,10 +89,7 @@ async function main() {
       .filter(Boolean)
       .map(line => JSON.parse(line))
       .find(matches)
-    const pull = JSON.parse(api([root, '--jq', '{state, head: .head.sha, base: .base.sha}']))
-    if (pull.state !== 'open' || String(pull.head).toLowerCase() !== head || String(pull.base).toLowerCase() !== base) {
-      throw new Error('PR closed or changed. Reassess before approving.')
-    }
+    await verify(JSON.parse(api([root])), path => JSON.parse(api([path])))
     const posted = existing ?? JSON.parse(
       api([`${root}/reviews`, '--method', 'POST', '--input', '-'], JSON.stringify({ body: summary, commit_id: head, event: 'COMMENT' })),
     )
@@ -102,6 +108,7 @@ async function main() {
       `No credentials available for ${endpoint.httpOrigin} (configure host-scoped Git credentials or an origin-bound forge token).`,
     )
   }
+  const get = async path => (await forgeFetchJson(endpoint, path, { cred })).data
 
   if (endpoint.forge === 'gitee') {
     const repoApi = `/api/v5/repos/${endpoint.repoPath}`
@@ -113,9 +120,7 @@ async function main() {
     if (!Number.isSafeInteger(actor?.id) || actor.id < 1) throw new Error('Could not verify the Gitee account.')
     const existing = comments.find((comment) => comment.user?.id === actor.id && comment.body === body && !comment.path && comment.diff_position_id == null)
     const { data: pull } = await forgeFetchJson(endpoint, pullApi, { cred })
-    if (pull.state !== 'open' || pull.merged_at || String(pull.head?.sha).toLowerCase() !== head || String(pull.base?.sha).toLowerCase() !== base) {
-      throw new Error('PR closed or changed on Gitee. Reassess before approving.')
-    }
+    await verify(pull, get)
     const posted = existing ?? (await forgeFetchJson(endpoint, `${pullApi}/comments`, {
       method: 'POST',
       cred,
@@ -136,14 +141,12 @@ async function main() {
       forgeFetchJson(endpoint, '/api/v1/user', { cred }),
       forgeFetchJson(endpoint, `${repoApi}/pulls/${endpoint.prNumber}`, { cred }),
     ])
-    if (pull.merged || String(pull.state).toLowerCase() !== 'open' || String(pull.head?.sha).toLowerCase() !== head || String(pull.base?.sha).toLowerCase() !== base) {
-      throw new Error('PR closed or changed on Gitea/Forgejo. Reassess before approving.')
-    }
     const reviews = await forgePaginateArray(endpoint, `${repoApi}/pulls/${endpoint.prNumber}/reviews`, cred)
     const existing = Array.isArray(reviews)
       // A dismissed review no longer approves, so it is never the approval to reuse.
       ? reviews.find((r) => r.user?.id === actor.id && String(r.commit_id ?? '').toLowerCase() === head && r.body === body && r.dismissed !== true)
       : null
+    await verify(pull, get)
     const created = existing ?? (await forgeFetchJson(endpoint, `${repoApi}/pulls/${endpoint.prNumber}/reviews`, {
       method: 'POST',
       cred,
@@ -172,29 +175,9 @@ async function main() {
     forgeFetchJson(endpoint, '/api/v4/user', { cred }),
     forgeFetchJson(endpoint, mrApi, { cred }),
   ])
-  const targetBranch = typeof mr.target_branch === 'string' ? mr.target_branch.trim() : ''
-  const targetProjSpec = Number.isSafeInteger(mr.target_project_id) && mr.target_project_id !== mr.source_project_id
-    ? String(mr.target_project_id)
-    : encodedProject
-  let targetBranchTipSha = ''
-  if (targetBranch) {
-    const { data: branchObj } = await forgeFetchJson(
-      endpoint,
-      `/api/v4/projects/${targetProjSpec}/repository/branches/${encodeURIComponent(targetBranch)}`,
-      { cred },
-    )
-    const commitId = branchObj?.commit?.id
-    if (typeof commitId === 'string' && SHA_RE.test(commitId.trim())) {
-      targetBranchTipSha = commitId.trim().toLowerCase()
-    }
-  }
-  const mrHead = String(mr.diff_refs?.head_sha ?? mr.sha ?? '').toLowerCase()
-  const mrBase = targetBranchTipSha || String(mr.diff_refs?.base_sha ?? '').toLowerCase()
-  if (String(mr.state).toLowerCase() !== 'opened' || mrHead !== head || mrBase !== base) {
-    throw new Error('Merge request closed or changed on GitLab. Reassess before approving.')
-  }
   const notes = await forgePaginateArray(endpoint, `${mrApi}/notes`, cred)
   const existing = Array.isArray(notes) ? notes.find((n) => n.author?.id === actor.id && n.body === body) : null
+  await verify(mr, get)
   const created = existing ?? (await forgeFetchJson(endpoint, `${mrApi}/notes`, {
     method: 'POST',
     cred,

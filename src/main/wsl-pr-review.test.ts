@@ -85,3 +85,13 @@ test('WSL status carries review evidence but omits Desktop control keys, tab ids
   assert.deepEqual(JSON.parse(payload).expectedReviewerTags, ['one'])
   assert.equal(JSON.parse(payload).group.seats[0].checkedOut, head)
 })
+
+test('WSL reports an obsolete round without forwarding Desktop diagnostics', () => {
+  const status = (obsolete?: string) => JSON.parse(wslPrStatus(JSON.stringify({
+    obsolete, group: { head, base, notice: obsolete, seats: [] },
+  })))
+  assert.equal(status().obsolete, false)
+  const moved = status('private diagnostic')
+  assert.equal(moved.obsolete, true)
+  assert.ok(!JSON.stringify(moved).includes('private diagnostic'))
+})

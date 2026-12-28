@@ -69,6 +69,13 @@ async function evaluateOnce({ prArg, stateFile }) {
     && String(meta.authorId) === String(meta.actorId)
 
   const state = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8').replace(/^\uFEFF/, '')) : {}
+  // A retarget to the same commit still invalidates this review. Do not
+  // acknowledge feedback on the new destination with the old watermark.
+  if (meta.state === 'OPEN' && ((state.baseRef && state.baseRef !== meta.baseRefName)
+    || (state.headRef && state.headRef !== meta.headRefName))) {
+    throw new Error('PR branch names changed. Verify the new target and start a fresh review with a new state file.')
+  }
+  const refs = { headRef: meta.headRefName, baseRef: meta.baseRefName }
   const top = (items) => items.reduce((highest, item) => Math.max(highest, Number(item.id) || 0), 0)
   const now = {
     maxReviewId: top(reviews),
@@ -124,7 +131,7 @@ async function evaluateOnce({ prArg, stateFile }) {
       throw err
     }
     const target = Object.fromEntries(keys.map((key, index) => [key, through?.[index] ?? now[key]]))
-    const next = { ...state }
+    const next = { ...state, ...refs }
     for (const key of keys) next[key] = flag('--mark') ? Math.max(state[key] ?? 0, target[key]) : now[key]
     const nextHeadSha = (headOpt ?? now.headSha).toLowerCase()
     const nextBaseSha = (baseOpt ?? now.baseSha).toLowerCase()
@@ -259,14 +266,14 @@ async function evaluateOnce({ prArg, stateFile }) {
   const allowedApprovers = multiOption('--allow-approver')
 
   // Compute current-(head, base) approval from the FULL paginated PR evidence (latest versions), never just `new*` above the watermark!
-  const fullApproval = authorMode
+  const fullApproval = authorMode && open
     ? evaluateRevisionApprovals({
         reviews,
         inline,
         issue,
         headSha: meta.headRefOid,
         baseSha: meta.baseRefOid,
-        baseChangedSinceWatermark: baseMovedForCurrentHead,
+        baseChangedSinceWatermark: baseMovedForCurrentHead || Boolean(meta.reportedBase && meta.reportedBase !== meta.baseRefOid),
         allowedApproverLogins: allowedApprovers,
         actorId: meta.actorId,
         actorLogin: meta.actorLogin,
@@ -294,6 +301,7 @@ async function evaluateOnce({ prArg, stateFile }) {
   try {
     writeStateAtomically({
       ...state,
+      ...refs,
       pendingSnapshots: nextPending,
     })
   } catch {
@@ -324,7 +332,8 @@ async function evaluateOnce({ prArg, stateFile }) {
       headSha: meta.headRefOid,
       previousHead: state.headSha ?? null,
       headChanged,
-      baseRef: meta.baseRefName,
+      ...refs,
+      ...(meta.reportedBase && meta.reportedBase !== meta.baseRefOid ? { reportedBase: meta.reportedBase } : {}),
       baseSha: meta.baseRefOid,
       ...(meta.mergeBaseOid ? { mergeBaseSha: meta.mergeBaseOid } : {}),
       previousBase: state.baseSha ?? null,

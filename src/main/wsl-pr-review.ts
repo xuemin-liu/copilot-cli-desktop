@@ -83,10 +83,10 @@ export class WslDelivery {
 /** Exclude Windows paths, host credentials, tab references and free-form diagnostics. */
 export function wslPrStatus(payload: string): string {
   const { done, outcome, retryOf, roundLimit, dismissedReviewerTags, allSeatsSettledForRound, allApprovedCurrentHead,
-    skippedSeatsForHead, expectedReviewerTags, requireExactReviewerTags, minorDeferral, group } = JSON.parse(payload)
+    skippedSeatsForHead, expectedReviewerTags, requireExactReviewerTags, minorDeferral, obsolete, group } = JSON.parse(payload)
   const { repository, prLabel, prNumber, prUrl, head, base, stage, round, seats, awaitingConsent } = group as TempReviewerGroupView
   return JSON.stringify({ done, outcome, retryOf, roundLimit, dismissedReviewerTags, allSeatsSettledForRound, allApprovedCurrentHead,
-    skippedSeatsForHead, expectedReviewerTags, requireExactReviewerTags, minorDeferral,
+    skippedSeatsForHead, expectedReviewerTags, requireExactReviewerTags, minorDeferral, obsolete: Boolean(obsolete),
     group: { repository, prLabel, prNumber, prUrl, head, base, stage, round, outcome, awaitingConsent,
       seats: seats.map(({ id, label, tag, cli, verdict, checkedOut, needsAttention, error }) => ({
         id, label, tag, cli, verdict, checkedOut: fullCommit(checkedOut) ? checkedOut : null, needsAttention,

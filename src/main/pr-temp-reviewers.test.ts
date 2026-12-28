@@ -1006,6 +1006,55 @@ test('a capped reviewer run refuses another round but retains its confirmed hand
   assert.equal(registry.advanceRound(uncapped.id, HEAD2, BASE, 'Fix', { force: true }).round, 31)
 })
 
+test('a moved base settles finished and idle Copilot seats without approving the new pair or losing a reviewer', async () => {
+  for (const posted of [true, false]) {
+    const registry = new TempReviewerRegistry()
+    const { group } = registry.createGroup({ ...blockerReview(), allowAll: false, maxRounds: 2,
+      refs: { headRef: 'topic', baseRef: 'main' }, reviewers: resolvedReviewers(['copilot', 'claude']) })
+    group.stage = 'active'
+    group.consentGranted = true
+    const cleared: string[] = []
+    for (const seat of group.requiredSeats.values()) {
+      seat.lifecycle = 'running'
+      seat.checkedOut = HEAD
+      seat.checkedOutBase = BASE
+      const approved = posted || seat.cli === 'claude'
+      await reconcileSeatWithEvidenceLoader({
+        registry, group, seat, trigger: seat.cli === 'copilot' ? 'idle' : 'completed',
+        onClearTimer: s => { cleared.push(s.id) },
+        loadEvidence: async () => ({ supported: true, obsolete: 'Target moved. Advance the group.',
+          verified: approved ? { verdict: 'approved', claimedKeys: ['review:' + seat.id] } : null }),
+      })
+      assert.equal(seat.lifecycle, approved ? 'approved' : 'incomplete')
+    }
+    assert.equal(cleared.length, 2)
+    assert.equal(registry.allSeatsSettledForRound(group), true)
+    assert.equal(registry.allApprovedCurrentHead(group), false)
+    assert.match(JSON.parse(registry.statusPayload(group)).obsolete, /Advance the group/)
+    assert.throws(() => registry.finishByHost(group.id, 'approved'), /Advance the group/)
+    registry.advanceRound(group.id, HEAD, HEAD2, 'Target advanced')
+    assert.equal(group.round, 2)
+    assert.equal(group.requiredSeats.size, 2)
+    assert.equal(group.obsolete, undefined)
+    assert.equal(registry.allApprovedCurrentHead(group), false)
+    assert.equal(group.requiredSeats.get('claude')!.priorHead, null)
+  }
+})
+
+test('an idle seat survives an inconclusive forge read without losing its timer', async () => {
+  const registry = new TempReviewerRegistry()
+  const { group } = registry.createGroup(blockerReview())
+  group.stage = 'active'
+  const seat = group.requiredSeats.get('copilot')!
+  seat.lifecycle = 'running'
+  let cleared = false
+  await reconcileSeatWithEvidenceLoader({ registry, group, seat, trigger: 'idle',
+    onClearTimer: () => { cleared = true }, loadEvidence: async () => { throw new Error('temporarily offline') } })
+  assert.equal(seat.lifecycle, 'running')
+  assert.equal(cleared, false)
+  assert.equal(group.obsolete, undefined)
+})
+
 test('reconcileSeatWithEvidenceLoader records nothing for a launch that was cancelled while its evidence was read', async () => {
   const registry = new TempReviewerRegistry()
   const { group } = registry.createGroup({

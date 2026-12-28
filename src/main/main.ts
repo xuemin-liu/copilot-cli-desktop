@@ -91,6 +91,7 @@ import './workflow-checkout.js'
 import { ProjectSchedules } from './project-schedules.js'
 import './automation-delivery.js'
 import { AutomationSessionCloses } from './automation-session-close.js'
+import { DeliveryTiming } from './delivery-timing.js'
 import './rule-checkout.js'
 import './project-schedule-policy.js'
 import './automation-limits.js'
@@ -1168,6 +1169,14 @@ export let automationError:string|null=null
 export function setAutomationError(value: typeof automationError): typeof automationError { return automationError = value }
 
 export const automationCloses: AutomationSessionCloses = new AutomationSessionCloses()
+export const deliveryTiming = process.env.COPILOT_DESKTOP_DELIVERY_TIMING === '1'
+  ? new DeliveryTiming(() => join(app.getPath('userData'), 'delivery-timing'), id => {
+    if (!automationCloses.ownsDelivery(id)) return
+    const tab = tabsState.tabs.find(candidate => candidate.id === id && candidate.issueDelivery)
+    const path = tab?.wslWorktree?.path ?? tab?.launchWorktreePath
+    return path ? basename(path) : undefined
+  })
+  : undefined
 
 
 export async function prepareIssueSkills(cli: SessionCli) {
@@ -1982,7 +1991,7 @@ export const nativeHosts: NativeLocalHosts = new NativeLocalHosts(guestMailbox, 
   changed: () => broadcastState(),
 })
 
-export const tempReviewers: TempReviewerRegistry = new TempReviewerRegistry()
+export const tempReviewers: TempReviewerRegistry = new TempReviewerRegistry(Date.now, deliveryTiming?.observe.bind(deliveryTiming))
 export const meetingReviewers: MeetingReviewerRegistry = new MeetingReviewerRegistry()
 export const stripRetention: StripRetention = new StripRetention()
 

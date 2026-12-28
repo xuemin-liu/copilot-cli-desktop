@@ -626,6 +626,13 @@ export async function prepareAgnosticReviewWorktree(
   }, options)
   area.gitdir = await git(runner, area.project, ['-C', area.checkout, 'rev-parse', '--absolute-git-dir'], 'read', options?.signal)
   area.commonDir = await git(runner, area.project, ['rev-parse', '--path-format=absolute', '--git-common-dir'], 'read', options?.signal)
+  await verifyReviewCheckout(runner, area, head, base, options?.signal)
+}
+
+async function verifyReviewCheckout(runner: GitRunner, area: Pick<ReviewerArea, 'checkout' | 'gitdir' | 'root'>, head: string, base: string, signal?: AbortSignal): Promise<void> {
+  const revisions = await git(runner, area.root, reviewGit(area, ['rev-parse', 'HEAD', `${base}^{commit}`]), 'read', signal)
+  const [checkedOut, target] = revisions.split(/\r?\n/)
+  if (checkedOut !== head || target !== base) throw new Error('The reviewer checkout does not match the requested head and base.')
 }
 
 /** The private repo is the registered worktree owner even on recovery after a crash. */
@@ -698,8 +705,8 @@ export async function refreshAgnosticReviewWorktree(
   if (REVIEW_REF.test(area.ref)) {
     await withLocalGitWorktreeLock(runner, area.root, () => git(runner, area.root, reviewGit(area, ['update-ref', area.ref, head]), 'write'), undefined, reviewGit(area, []))
   }
-  if (current === head) return head
-  await git(runner, area.root, reviewGit(area, ['checkout', '--quiet', '--detach', head]))
+  if (current !== head) await git(runner, area.root, reviewGit(area, ['checkout', '--quiet', '--detach', head]))
+  await verifyReviewCheckout(runner, area, head, base)
   return head
 }
 
