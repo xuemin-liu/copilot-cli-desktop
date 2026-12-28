@@ -52,7 +52,7 @@ const READ_OPS: ReadonlySet<WslRequest['op']> = new Set([
   'switch-read', 'fan-out-base', 'fan-out-inspect',
   'worktrees', 'worktree-prepare', 'worktree-evidence', 'worktree-preview', 'session-worktrees',
   'review-revision', 'meeting-changes', 'local-pin', 'code-pin', 'pull-check', 'workflow-pull-check',
-  'rule-worktree', 'workflow-read', 'workflow-observe', 'workflow-checkout',
+  'rule-worktree', 'issue-checkout', 'workflow-read', 'workflow-observe', 'workflow-checkout',
   'terminal-pr-origin', 'terminal-pr-list', 'terminal-pr-detail', 'terminal-pr-cancel',
 ])
 const READ_GIT = new Set([...wslTurnReads, 'status', 'diff', 'log', 'log-page', 'commit-details', 'commit-diff', 'head-commit', 'branches', 'worktrees', 'rescan'])

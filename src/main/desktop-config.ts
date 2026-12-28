@@ -1,3 +1,4 @@
+import { DEFAULT_REVIEWER_LIMITS, reviewerLimits, type ReviewerLimits } from './reviewer-capacity.js'
 import { isDeepStrictEqual } from 'node:util'
 import {
   LEGACY_WORKSPACE_DEFAULTS, assertWorkspaceChanges, changedWorkspaceFields, launchSettings, normalizeWorkspaceDefaults,
@@ -37,7 +38,7 @@ export function isReopenShortcut(value: unknown): value is ReopenShortcut {
   return value === 't' || value === 'j' || value === 'off'
 }
 
-export interface DesktopConfig extends CliUpdatePreferences {
+export interface DesktopConfig extends CliUpdatePreferences, ReviewerLimits {
   workspaceDefaultsVersion: 1
   workspaceDefaults: WorkspaceDefaults
   profiles: WorkspaceProfile[]
@@ -102,13 +103,13 @@ function tieredProfileFields(value: unknown): { tieredReview?: TieredReviewSetti
   return tieredReview ? { tieredReview } : {}
 }
 
-export type DesktopPreferences = CliUpdatePreferences & Pick<
+export type DesktopPreferences = CliUpdatePreferences & ReviewerLimits & Pick<
   DesktopConfig,
   'prVerificationMode' |
   'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'reopenShortcut' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'gitReadTimeoutSeconds' | 'gitFetchTimeoutSeconds' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'multipleDocuments' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'prReviewerTimeoutMinutes' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
 >
 
-function sameReviewerEntries(left: readonly ReviewerEntry[], right: readonly ReviewerEntry[]): boolean {
+export function sameReviewerEntries(left: readonly ReviewerEntry[], right: readonly ReviewerEntry[]): boolean {
   return left.length === right.length && left.every((entry, index) => {
     const other = right[index]!
     return entry.id === other.id && entry.cli === other.cli && entry.model === other.model && entry.reasoningEffort === other.reasoningEffort
@@ -212,6 +213,7 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   desktopControl: false,
   openFilesOutsideWorkspace: false,
   turnCheckpoints: true,
+  ...DEFAULT_REVIEWER_LIMITS,
   reviewerEntries: normalizeReviewerEntries(undefined, undefined, DEFAULT_REVIEWER_CLIS),
   reviewerAllowAll: true,
   prReviewRoundLimit: true,
@@ -635,6 +637,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     desktopControl: value.desktopControl === true,
     openFilesOutsideWorkspace: value.openFilesOutsideWorkspace === true,
     turnCheckpoints: value.turnCheckpoints !== false,
+    ...reviewerLimits(value),
     reviewerEntries: normalizeReviewerEntries(value.reviewerEntries, value.reviewerClis, DEFAULT_REVIEWER_CLIS),
     minorFindingDeferral: value.minorFindingDeferral === true,
     minorFindingDeferralRounds: isMinorDeferralRounds(value.minorFindingDeferralRounds) ? value.minorFindingDeferralRounds : DEFAULT_MINOR_DEFERRAL_ROUNDS,

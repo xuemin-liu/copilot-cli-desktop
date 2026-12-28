@@ -307,6 +307,7 @@ export type WslRequest =
   | { op: 'rule-worktree'; gitReadTimeoutSeconds?: number; cli: SessionCli; skill?: "deliver-pr" | "review-pr" }
   | { op: 'workflow-observe'; sessionId: string; launch: string }
   | { op: 'workflow-checkout'; gitReadTimeoutSeconds?: number; repository: string; branch: string; head: string }
+  | { op: 'issue-checkout'; repository: string; number: number }
   | { op: 'workflow-read'; repository: string; path: string; paged: boolean; owner?: string }
   | { op: 'rule-preflight'; gitReadTimeoutSeconds?: number; session: WslSession; head: string; branch: string; skills: WslSkillBundle }
   /** The repository's existing linked worktrees, or with `path` only that folder if it is one. Changes nothing. */
@@ -391,6 +392,7 @@ interface Responses {
   'rule-preflight': RuleCheckout | { problem: RuleProblem }
   'workflow-observe': import('./wsl-workflow-observer.js').ConversationProof | null
   'workflow-checkout': boolean
+  'issue-checkout': import('./issue-launch-checkout.js').CheckoutEvidence
   'workflow-read': import('./wsl-workflow.js').WorkflowRead
   worktrees: LinuxWorktree[]
   /** `start` answers with the pre-launch snapshot (null when too large to keep on the host); `check` with an ID or null. */

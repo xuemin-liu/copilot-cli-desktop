@@ -49,7 +49,6 @@ import { taskPasteSequence } from './session-task.js'
 import { clearVerificationCopies } from './pr-verification-session.js'
 import type { MeetingResponse } from './meeting-session.js'
 import type { DesktopSessionTab } from './types.js'
-import { MAX_TEMP_REVIEWER_TABS } from './session-tab-machine.js'
 import {
   meetingPromptSettled,
   meetingReader,
@@ -59,7 +58,7 @@ import {
   meetingRoster,
   reviewSettings,
 } from './main-wsl-meetings.js'
-import { hiddenReviewerSlotsInUse } from './main-meeting-reviewers.js'
+import { reviewerCapacityError } from './main-meeting-reviewers.js'
 import { quoteTrust } from './main-file-tabs.js'
 import {
   managedTabs,
@@ -380,9 +379,11 @@ export function openLinuxReviews() {
       return !!p?.wsl && wslKey(p.wsl)===workspace && (settings===undefined || reviewSettings(p)===settings)
         && !workflowsPaused(id) && !preparingUpdate && !shuttingDown() && !migrationService?.exclusive
     },
+    // Linux standalone jobs run their configured reviewers in sequence, holding one slot.
+    reviewerCapacityError: count => reviewerCapacityError(1, count),
     capacity(id,repo,number) {
       const grants=followups?.list().filter(g=>g.enabled)??[]
-      return automaticProjectReady(id) && hiddenReviewerSlotsInUse()<MAX_TEMP_REVIEWER_TABS
+      return automaticProjectReady(id)
         && grants.length+tempReviewers.activeCount()*2+jobs.count() <= (jobs.has(repo,number)?5:4)
         && !linuxPullReserved(repo,number,grants)
     },

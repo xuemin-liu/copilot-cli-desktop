@@ -9,6 +9,7 @@ import type {CliModelOption} from '../../main/cli-model-catalog.js'
 import { isWorkflowCliVersion, WORKFLOW_CLI_VERSION } from '../../main/workflow-capabilities.js'
 import type {WorkspaceProfile} from '../../main/types.js'
 import type {AutomationRule,AutomationPreview} from '../../main/workflow-automations.js'
+import type { IssueInspection } from '../../main/issue-launch-inspection.js'
 import { WorkflowSessionLink, type WorkflowSessions } from './WorkflowSessionLink.js'
 function issueReference(key:string):string|undefined {
   const issue=/^github\/([\w.-]+\/[\w.-]+)\/issue\/([1-9]\d*)$/.exec(key)
@@ -144,6 +145,70 @@ function enableAutomatic(rule:AutomationRule):Promise<void> {
   return window.copilotDesktop.automationAction(rule.id,'automatic',rule.revision,rule.capacity?.version??'',confirm)
 }
 
+export function IssueLaunchReport({report,preview,tabs,tasks,disabled,retry,onError}: WorkflowSessions & {
+  report:IssueInspection; preview:AutomationPreview; disabled:boolean; retry(confirmation:string):void; onError(message:string):void
+}) {
+  const open=(url:string)=>{void window.copilotDesktop.openExternalUrl(url).catch(()=>onError('The GitHub link could not be opened.'))}
+  const {confirmation}=report
+  return <div className="issue-launch-report">
+    {report.history.map(a=><div key={a.id}>
+      <strong>{new Date(a.at).toLocaleString()} · {a.stage}</strong>
+      <p>{a.reason}</p>
+      {a.name&&<p>Worktree and branch · <code>{a.name}</code></p>}
+      {a.tabId&&<p>Original tab · {a.tabId}</p>}
+      {a.sessionId&&<p>Session · {a.sessionId}</p>}
+      {a.taskId&&<p>Task · {a.taskId}</p>}
+      {a.deliveryId&&<p>Delivery · {a.deliveryId}</p>}
+    </div>)}
+    <button type="button" onClick={()=>open(report.issueUrl)}>Open {issueReference(preview.key)}</button>
+    {report.tabs.map(id=><button key={id} type="button" onClick={()=>{
+      void window.copilotDesktop.activateTab(id).catch(()=>onError('This tab is no longer available. Inspect again.'))
+    }}>Open matching tab · {id}</button>)}
+    {report.sessions.map(id=><WorkflowSessionLink key={id} sessionId={id} tabs={tabs} tasks={tasks}
+      linuxProject={report.linuxProject} label="Open matching session" onError={onError}/>)}
+    {report.pulls.map(url=><button type="button" key={url} onClick={()=>open(url)}>Related PR · {url.slice(19)}</button>)}
+    {report.notes.map(note=><p key={note}>{note}</p>)}
+    {report.blockers.length>0&&<div role="status">
+      <strong>Retry unavailable</strong>
+      {report.blockers.map(reason=><p key={reason}>{reason}</p>)}
+      <p>Ownership stays with this launch. Check Tasks, sessions and Git → Branches before continuing existing work.</p>
+      {report.legacy&&<p>Desktop cannot retry older launches. Only after independently verifying that no work started,
+        {preview.delivery?' run deliver-pr with the issue URL in a project CLI tab.':' open a read-only session to investigate manually.'}</p>}
+    </div>}
+    {confirmation&&<div>
+      <p>No earlier handoff or conflicting work found. Retry rechecks the issue and uses one start for today.</p>
+      {preview.delivery&&<p>{deliveryNotice}</p>}
+      <button type="button" disabled={disabled} onClick={()=>{
+        if(window.confirm('Retry '+previewHeading(preview)+' for the current assignment? '+(preview.delivery?deliveryNotice:'This starts a read-only investigation.')))
+          retry(confirmation)
+      }}>Retry issue launch</button>
+    </div>}
+  </div>
+}
+
+function IssueRecovery({preview,tabs,tasks,paused}:WorkflowSessions & {preview:AutomationPreview;paused:boolean}) {
+  const [report,setReport]=useState<IssueInspection>()
+  const [pending,setPending]=useState(false)
+  const [error,setError]=useState('')
+  const inspect=async(confirmation?:string)=>{
+    setPending(true)
+    setError('')
+    setReport(undefined)
+    try {
+      if(confirmation)await window.copilotDesktop.retryIssueLaunch(preview.id,confirmation)
+      else setReport(await window.copilotDesktop.inspectIssueLaunch(preview.id))
+    } catch(e){setError(e instanceof Error?e.message:'Could not check this launch. Inspect again.')}
+    finally{setPending(false)}
+  }
+  return <div>
+    <p>Desktop kept this issue’s reservation. It will not retry automatically.</p>
+    <button type="button" disabled={pending} onClick={()=>void inspect()}>{pending?'Checking launch…':report?'Inspect again':'Inspect issue launch'}</button>
+    {error&&<p role="alert">{error}</p>}
+    {report&&<IssueLaunchReport preview={preview} report={report} tabs={tabs} tasks={tasks} disabled={paused||pending}
+      retry={value=>void inspect(value)} onError={setError}/>}
+  </div>
+}
+
 export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,paused,pausedProjects,error,installedCliVersion}:WorkflowSessions & {installedCliVersion?:string|null;profiles:WorkspaceProfile[];rules:AutomationRule[];previews:AutomationPreview[];paused:boolean;pausedProjects:string[];error?:string|null}):JSX.Element {
   const [project,setProject]=useState(resolveAutomationProject(profiles,'')),[repository,setRepository]=useState(''),[template,setTemplate]=useState<AutomationTemplate>('assigned-issue'),[actors,setActors]=useState('')
   const [failure,setFailure]=useState<string|null>(null),[pending,setPending]=useState(false),[limit,setLimit]=useState(30)
@@ -250,7 +315,9 @@ export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,paused,p
       {startable&&p.waitUntil!==undefined&&<p role="status">This rule reached its daily limit. This one waits until {new Date(p.waitUntil).toLocaleString()} and is checked again before it starts.</p>}
       {p.state==='limit'&&<p role="status">Skipped under the former lifetime limit.</p>}
       {p.state==='uncertain'&&p.checkoutFailure&&<p role="status">{checkoutMessage(p.checkoutFailure)}</p>}
-      {p.state==='uncertain'&&<p>Launch may have created a session or checkout. Inspect Tasks and sessions; this event will not be launched again automatically.</p>}
+      {p.state==='uncertain'&&(issueReference(p.key)
+        ? <IssueRecovery preview={p} tabs={tabs} tasks={tasks} paused={paused||!!issuePaused||pending}/>
+        : <p>Launch may have created a session or checkout. Inspect Tasks and sessions; this event will not be launched again automatically.</p>)}
     </li>})}</ul>
     {previews.length>limit&&<button type="button" onClick={()=>setLimit(n=>n+30)}>Show more previews</button>}
   </details>

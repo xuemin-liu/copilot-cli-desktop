@@ -45,6 +45,7 @@ import { inspectLinuxAttempt, linuxFanOutBase, linuxWorktrees, sessionWorktreeCh
 import { createPreparedWorktree, inspectAttempt, prepareLinuxWorktree, previewLinuxCleanup, removeLinuxWorktree } from './wsl-linux-cleanup.js'
 import { LinuxSessionRelay } from './wsl-linux-meeting.js'
 import { rulePreflight } from './wsl-rule-preflight.js'
+import { inspectIssueCheckout } from './issue-launch-checkout.js'
 import { readRuleWorktree } from './rule-checkout.js'
 import { importPersonalSkills, installedGuideHash, installWslSkills } from './wsl-skills.js'
 import { linuxPacks, linuxPlugins } from './wsl-extensions.js'
@@ -452,6 +453,11 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
         base:request.head,open:true,checks:'absent',feedback:[],
       },runtime.runner,trustStore,checkout)
       return true
+    }
+    case 'issue-checkout': {
+      const runtime = await gitRuntime()
+      if (!runtime) throw new Error('Git is unavailable')
+      return inspectIssueCheckout(root, runtime.runner, trustStore, request.repository, request.number)
     }
     case 'workflow-read': {
       const runtime = await gitRuntime()

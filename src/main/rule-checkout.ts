@@ -1,5 +1,5 @@
 // Shared by Desktop and the Linux workspace worker. Nothing here may import Electron.
-import { checkoutFailure, CheckoutFailure } from './checkout-failure.js'
+import { checkoutFailure, CheckoutFailure, type CheckoutDiagnostic } from './checkout-failure.js'
 import { checkoutRunner, type CheckoutContext } from './checkout-git.js'
 import { DEFAULT_CHECKOUT_TIMEOUTS } from './checkout-timeouts.js'
 import { configGetArgs } from './git-commands.js'
@@ -38,7 +38,9 @@ export const RULE_PROBLEMS = {
 export type RuleProblem = keyof typeof RULE_PROBLEMS
 
 export class RuleRefusal extends Error {
-  constructor(readonly problem: RuleProblem, message: string = RULE_PROBLEMS[problem]) { super(message) }
+  constructor(readonly problem: RuleProblem, message: string = RULE_PROBLEMS[problem], readonly checkoutFailure?: CheckoutDiagnostic) {
+    super(message)
+  }
 }
 
 /** After changing the rule or its project settings, the waiting preview belongs to an older revision and cannot start. */
@@ -82,6 +84,13 @@ async function onlyOrigin(read: ReturnType<typeof reader>): Promise<string> {
   const [name] = names
   if (names.size !== 1 || !name) throw new RuleRefusal('origin')
   return name
+}
+
+/** Read-only inspection must bind both origin destinations without fetching or requiring a particular HEAD. */
+export async function inspectRuleRoot(folder: string, runner: Runner, trust: Trust, repository: string) {
+  const cwd = await reviewedRoot(folder, runner, trust, false)
+  if (await onlyOrigin(reader(runner, cwd, undefined, 10_000)) !== repository) throw new RuleRefusal('origin')
+  return cwd
 }
 
 /** What a finished worktree is on, read again just before a session starts in it. */
@@ -153,7 +162,7 @@ export async function prepareRuleBase(folder: string, runner: Runner, trust: Tru
   await git.run({ cwd, args: ['rev-list', '--objects', '--quiet', '--no-walk', base.head], kind: 'read', disableHooks: true, timeoutMs: 60_000, signal: options.signal })
     .catch(error => {
       if (error instanceof CheckoutFailure && error.diagnostic.operation === 'objects' && error.diagnostic.reason === 'exit')
-        throw new RuleRefusal('partial', error.message + ' ' + RULE_PROBLEMS.partial)
+        throw new RuleRefusal('partial', error.message + ' ' + RULE_PROBLEMS.partial, error.diagnostic)
       throw error
     })
   return { repository, start: base.head }

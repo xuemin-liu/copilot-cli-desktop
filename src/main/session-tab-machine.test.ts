@@ -203,6 +203,19 @@ test('tabsForWorkspace filters by workspace profile id', () => {
   assert.deepEqual(tabsForWorkspace(state, 'ws-2').map((tab) => tab.id), ['b'])
 })
 
+test('reserved reviewer tabs can finish starting above the default while regular tabs are full', () => {
+  let state = createTab(EMPTY_TABS_STATE, { id: 'host', title: 'Host', workspaceProfileId: 'ws-1' }, 1)
+  const add = (seatId: string) => createBackgroundTab(state, {
+    id: seatId, title: 'Reviewer', workspaceProfileId: 'ws-1',
+    cliVersion: '1.0', sessionPermissionPreset: null, permissionWarning: null, remote: false,
+    tempReviewer: { groupId: 'g', hostTabId: 'host', seatId, cli: 'claude', repository: 'o/r', prLabel: 'PR', prNumber: 1, prUrl: null },
+  })
+  for (let i = 0; i < 50; i++) state = add(String(i))
+  assert.equal(state.tabs.length, 51)
+  assert.equal(state.activeTabId, 'host')
+  assert.throws(() => add('extra'), /50/)
+})
+
 test('createBackgroundTab preserves activeTabId, uses its own cap, and closeTab skips hidden reviewers', () => {
   let state = createTab(EMPTY_TABS_STATE, { id: 'host', title: 'Author', workspaceProfileId: 'ws-1' }, 1)
   assert.equal(canOpenAnotherTab(state, 1), false, 'regular tab limit reached')

@@ -58,7 +58,7 @@ function harness(settings: MeetingSettings = { maxRounds: 6, roundTimeoutMinutes
     write: (_meetingId, path, text) => files.set(path, text),
     changed: () => {},
     notify: (_meetingId, message) => notes.push(message),
-    sessionIdOf: (tabId) => SESSIONS[tabId] ?? null,
+    sessionIdOf: (tabId) => tabId.startsWith('guest:') ? tabId : SESSIONS[tabId] ?? null,
     folderExists: (id) => existingFolders.includes(id),
     ...(dropsWhenSilent ? { dropsWhenSilent } : {}),
   }, () => settings, clock, (taken) => { while (taken(ids[0]!)) ids.shift(); return ids.shift()! })
@@ -82,6 +82,24 @@ const reviewerC = { tabId: 'tab-c', title: 'review gpt', folder: 'D:\\web' }
 const coWorkSettings = { maxRounds: 6, roundTimeoutMinutes: 1 }
 const coWorkRequest = { topic: 'Test changes', post: 'Work on the fixtures.', changes: null, coWork: true }
 const restoreParty = (sessionId: string) => [host, reviewerB, reviewerC].find(party => SESSIONS[party.tabId] === sessionId) ?? null
+
+test('the live meeting limit only applies to new places and restore retains larger meetings', () => {
+  const settings = { ...coWorkSettings, meetingParticipantLimit: 10 }
+  const h = harness(settings)
+  const { id } = h.hub.start(host, coWorkRequest)
+  const guest = (n: number) => ({ tabId: 'guest:' + n.toString(16).padStart(16, '0'), title: 'Guest ' + n, folder: null })
+  for (let i = 0; i < 9; i++) h.hub.join(guest(i), id)
+  settings.meetingParticipantLimit = 2
+  assert.throws(() => h.hub.join(guest(9), id), /participants/)
+  assert.equal(h.hub.join(guest(9), id, { reserved: true }).participants.length, 10)
+  assert.equal(h.hub.join(guest(0), id).participants.length, 10)
+  settings.meetingParticipantLimit = 11
+  assert.equal(h.hub.join(guest(10), id).participants.length, 11)
+  const raw = JSON.parse(h.files.get(at(id, 'meeting.json'))!)
+  const restored = harness({ ...settings, meetingParticipantLimit: 1 })
+  assert.ok(restored.hub.restore(raw, '', id => restoreParty(id) ?? { tabId: id, title: id, folder: null }))
+  assert.equal(restored.hub.views()[0]?.participants.length, 11)
+})
 
 test('session chat holds its question, admits managed seats, discusses once and keeps the owner terminal separate', () => {
   const h = harness({ maxRounds: 1, roundTimeoutMinutes: 1, discussion: false, minorDeferralRounds: 1 })
