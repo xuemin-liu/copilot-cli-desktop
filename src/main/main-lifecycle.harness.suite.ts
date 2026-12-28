@@ -2725,6 +2725,9 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
     // Two copies would split the state the tests set from the state the moved code reads.
     const mainCopies = Object.keys(bundle.metafile.inputs).filter((input) => /(^|[\\/])src[\\/]main[\\/]main\.js$/.test(input))
     assert.equal(mainCopies.length, 1, `main.js must be in the lifecycle bundle exactly once, found: ${mainCopies.join(', ') || 'none'}`)
+    // The same goes for main-variables.js, which holds the variables themselves.
+    const variableCopies = Object.keys(bundle.metafile.inputs).filter((input) => /(^|[\\/])src[\\/]main[\\/]main-variables\.js$/.test(input))
+    assert.equal(variableCopies.length, 1, `main-variables.js must be in the lifecycle bundle exactly once, found: ${variableCopies.join(', ') || 'none'}`)
     lifecycleBundle = bundle.outputFiles[0]!.contents
   }
   return lifecycleBundle
