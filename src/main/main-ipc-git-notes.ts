@@ -53,6 +53,7 @@ import {
   ownsActiveSession,
 } from './main-ipc-helpers.js'
 import {
+  automationCloses,
   desktopConfig,
   gitResolvers,
   multipleDocuments,
@@ -83,6 +84,7 @@ export function registerGitNoteIpc(): void {
     const folder = service.repoFolder(event.sender.id, profileId, repoId)
     const title = tabsState.tabs.find((tab) => tab.id === tabId)?.title ?? 'A session'
     const decision = gitResolvers.request(folder, tabId, title, sessionStateOf, () => sendSessionTask(tabId, text))
+    if (decision.result === 'sent') automationCloses.input(tabId)
     if (decision.result !== 'refused') service.requestRefresh(profileId)
     return decision
   })
@@ -262,6 +264,7 @@ export function registerGitNoteIpc(): void {
           keep = true
           return { result: 'paste', questionId, prompt }
         }
+        // writePromptPaste records the person's takeover via notePromptInput before waiting for Enter.
         // Once typed, this self-contained question can still be answered if the person browses to another file.
         const outcome = await submitGitNotesRequest(tabId, session, prompt, read,
           () => created.pending() ? 'same' : 'different', !!tab.wslDistro)

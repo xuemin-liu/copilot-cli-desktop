@@ -233,7 +233,9 @@ export function gitNotesReadiness(
       beforeFirstEnter: draft?.beforeFirstEnter === true,
       approvalPending: draft?.approvalPending === true,
       awaitingConversation: draft?.awaitingConversation === true,
-      approvalEchoPending: question && !!pasted && session.status === 'approval-needed' && (clearedTranscript || detectApprovalPrompt(pasted)),
+      // Even a plain question can repaint an earlier quoted approval before the prompt box is complete.
+      approvalEchoPending: question && !!pasted && session.status === 'approval-needed'
+        && (clearedTranscript || detectApprovalPrompt(pasted) || session.copilotPromptUnsettled),
       dialogOpen,
       inputTransitionPending: transitioning,
       heldInput: heldInput.has(tabId),

@@ -207,7 +207,7 @@ export interface NotesRequestState {
   draftQuiet: boolean
   beforeFirstEnter: boolean
   approvalPending: boolean
-  /** A question containing approval-like text is still echoing. Never authorizes Enter. */
+  /** The paste may still be repainting approval-like text. Never authorizes Enter. */
   approvalEchoPending?: boolean
   awaitingConversation: boolean
   dialogOpen: boolean

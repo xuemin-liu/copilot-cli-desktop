@@ -160,6 +160,11 @@ export class PtySession extends EventEmitter {
   get copilotQuestionStep() { return (this.screen ?? this.composerScreen)?.copilotQuestionStep ?? null }
   get copilotInputFrame() { return this.screen?.copilotInputFrame ?? null }
   private get approvalFrame() { return this.composerScreen?.copilotInputFrame ?? this.copilotInputFrame }
+  /** Synchronized output can finish before the activity sampler classifies the new prompt. */
+  get copilotPromptUnsettled(): boolean {
+    const screen = this.composerScreen ?? this.screen
+    return !!screen && (screen.activity === null || screen.currentRows() === null)
+  }
   get copilotApprovalOutsidePrompt(): boolean {
     const frame = this.approvalFrame
     return !!frame && approvalOutsideIdleComposer(frame.outside, frame.controls)
