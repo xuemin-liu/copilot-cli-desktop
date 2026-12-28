@@ -7,7 +7,8 @@ import { realPathNative } from './real-path.js'
 import { isLocalFilesystemPath } from './external-targets.js'
 import { ceilingDirectories } from './git-env.js'
 import { headRefArgs } from './git-commands.js'
-import type { GitRunner } from './git-runner.js'
+import { scanRepoConfig } from './git-trust.js'
+import type { FolderChangesDeps } from './meeting-folder-changes.js'
 import { reviewRepository } from './wsl-review-repo.js'
 import { isTerminalPullRepository, type TerminalPullDiscovery, type TerminalPullPage, type TerminalPullPreview,
   type TerminalPullSummary, type TerminalPullTarget, type TerminalPullWorkspace } from './terminal-pr-preview-types.js'
@@ -33,18 +34,18 @@ export async function authorizeTerminalPullPreview(target: TerminalPullTarget, i
   return await workspaceRepository() === repository && isCurrent()
 }
 
-type Runner = () => Promise<Pick<GitRunner, 'run'> | null>
+type Runtime = () => Promise<Pick<FolderChangesDeps, 'runner' | 'trust'> | null>
 
 export async function terminalPullRepository(folder: string | null, worktreePath: string | undefined, signal: AbortSignal,
-  getRunner: Runner): Promise<string | null> {
-  return (await terminalPullWorkspace(folder, worktreePath, signal, getRunner, { originOnly: true }))?.repository ?? null
+  runtime: Runtime): Promise<string | null> {
+  return (await terminalPullWorkspace(folder, worktreePath, signal, runtime, { originOnly: true }))?.repository ?? null
 }
 
 const validBranch = (branch: unknown): branch is string => typeof branch === 'string' && /^[^\x00-\x20\x7f]{1,1024}$/.test(branch)
 
 /** Only a verified launch folder can establish the origin. A detached HEAD still has a repository. */
 export async function terminalPullWorkspace(folder: string | null, worktreePath: string | undefined, signal: AbortSignal,
-  getRunner: Runner, options: { originOnly?: boolean; autoWorktree?: string | null } = {}): Promise<TerminalPullWorkspace | null> {
+  runtime: Runtime, options: { originOnly?: boolean; autoWorktree?: string | null } = {}): Promise<TerminalPullWorkspace | null> {
   if (!folder || !isAbsolute(folder) || !isLocalFilesystemPath(folder)) return null
   let cwd = await realPathNative(folder).catch(() => null)
   if (!cwd || !isLocalFilesystemPath(cwd)) return null
@@ -55,8 +56,14 @@ export async function terminalPullWorkspace(folder: string | null, worktreePath:
   }
   const entry = await inspectGitEntry(cwd).catch(() => null)
   if (!entry || entry.issue || signal.aborted) return null
-  const runner = await getRunner()
-  if (!runner || signal.aborted) return null
+  const deps = await runtime()
+  if (!deps || signal.aborted) return null
+  // Even a read from inside the checkout can follow config includes. Check the resolved checkout first.
+  const { runner, trust } = deps
+  const scan = await scanRepoConfig(runner, cwd, signal, trust).catch(() => null)
+  if (!scan || scan.includes === 'held' || signal.aborted) return null
+  if (scan.items.length && !await trust.isTrusted(cwd, scan.hash).catch(() => false)) return null
+  if (signal.aborted) return null
   const ceiling = ceilingDirectories(cwd)
   const read = async (args: string[]) => {
     const result = await runner.run({ cwd, args, kind: 'read', timeoutMs: 8_000, maxStdoutBytes: 8_192, signal,

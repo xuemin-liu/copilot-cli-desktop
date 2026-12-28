@@ -1,5 +1,4 @@
 import type { FolderChangesDeps } from './meeting-folder-changes.js'
-import { scanRepoConfig } from './git-trust.js'
 import { parseTerminalPullUrl } from './terminal-pr-preview-types.js'
 import { githubToken, readTerminalPullPreview, readTerminalPulls, terminalPullWorkspace } from './terminal-pr-preview.js'
 import { nativeProgram } from './wsl-linux-session.js'
@@ -32,13 +31,8 @@ export class LinuxTerminalPulls {
     this.requests.set(request.key, controller)
     try {
       const deps = await runtime(signal)
-      const workspace = await terminalPullWorkspace(root, undefined, signal, async () => {
-        if (!deps) return null
-        const scan = await scanRepoConfig(deps.runner, root, signal, deps.trust).catch(() => null)
-        if (!scan) return null
-        if (scan.items.length && !await deps.trust.isTrusted(root, scan.hash)) return null
-        return deps.runner
-      }, { originOnly: request.op !== 'terminal-pr-list' })
+      const workspace = await terminalPullWorkspace(root, undefined, signal, async () => deps,
+        { originOnly: request.op !== 'terminal-pr-list' })
       const origin = workspace?.repository ?? null
       if (request.op === 'terminal-pr-origin') return origin
       const current = () => !signal.aborted

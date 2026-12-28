@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createGitFixture } from './fixtures/git-fixture.js'
+import { GitRunner } from './git-runner.js'
 import { LinuxTerminalPulls } from './wsl-terminal-pr-preview.js'
 import { parseTerminalPullUrl, terminalPullInput, type TerminalPullPage } from './terminal-pr-preview-types.js'
 import { authorizeTerminalPullPreview, checkedPullList, checkedPullPreview, decodePullPreview, readTerminalPullPreview, readTerminalPulls,
@@ -84,6 +85,16 @@ test('cross-repository and unknown workspace require consent bound to current wo
   assert.equal(prompts, 1)
 })
 
+const untrusted = { isTrusted: async () => false, areIncludesApproved: async () => false }
+
+function cleanConfigFixture(read: GitRunner['run']) {
+  const runner = new GitRunner({ gitPath: join(tmpdir(), 'fixture-git'), gitVersion: { major: 2, minor: 50 }, hooksDirectory: tmpdir() })
+  runner.run = async options => options.args[0] === 'config'
+    ? { exitCode: 1, stdout: Buffer.alloc(0), stderr: '', stdoutTruncated: false, cancelled: false, timedOut: false, durationMs: 1 }
+    : read(options)
+  return async () => ({ runner, trust: untrusted })
+}
+
 test('repository discovery refuses linked or unsafe Git entries before invoking Git', async () => {
   const root = await mkdtemp(join(tmpdir(), 'terminal-pr-preview-'))
   try {
@@ -92,10 +103,10 @@ test('repository discovery refuses linked or unsafe Git entries before invoking 
     await mkdir(workspace)
     await mkdir(other)
     let reads = 0
-    const runner = async () => ({ run: async () => {
+    const runner = cleanConfigFixture(async () => {
       reads++
       return { exitCode: 0, stdout: Buffer.from('https://github.com/example/repo.git'), stderr: '', stdoutTruncated: false, cancelled: false, timedOut: false, durationMs: 1 }
-    } })
+    })
     const signal = new AbortController().signal
     await symlink(other, join(workspace, '.git'), process.platform === 'win32' ? 'junction' : 'dir')
     assert.equal(await terminalPullRepository(workspace, undefined, signal, runner), null)
@@ -151,17 +162,16 @@ test('origin and full symbolic HEAD use the verified launch directory and do not
     let status = 0
     let truncated = false
     const commands: string[][] = []
-    const read = () => terminalPullWorkspace(root, undefined, signal, async () => ({
-      run: async options => {
-        commands.push([...options.args])
-        assert.equal(options.kind, 'read')
-        assert.equal(options.signal, signal)
-        assert.ok(options.environment?.extra?.GIT_CEILING_DIRECTORIES)
-        const remote = options.args[0] === 'remote'
-        return { exitCode: remote ? 0 : status, stdout: Buffer.from(remote ? origin : ref),
-          stderr: '', stdoutTruncated: !remote && truncated, cancelled: false, timedOut: false, durationMs: 1 }
-      },
-    }))
+    const runtime = cleanConfigFixture(async options => {
+      commands.push([...options.args])
+      assert.equal(options.kind, 'read')
+      assert.equal(options.signal, signal)
+      assert.ok(options.environment?.extra?.GIT_CEILING_DIRECTORIES)
+      const remote = options.args[0] === 'remote'
+      return { exitCode: remote ? 0 : status, stdout: Buffer.from(remote ? origin : ref),
+        stderr: '', stdoutTruncated: !remote && truncated, cancelled: false, timedOut: false, durationMs: 1 }
+    })
+    const read = () => terminalPullWorkspace(root, undefined, signal, runtime)
     assert.deepEqual(await read(), workspace)
     assert.deepEqual(commands, [['remote', 'get-url', '--all', 'origin'], ['symbolic-ref', '--quiet', 'HEAD']])
     const detached = { ...workspace, branch: null }
@@ -210,7 +220,7 @@ test('linked session worktrees require the project registration and an unresolve
   const other = fixture.repo('other')
   fixture.plain(root, 'remote', 'add', 'origin', 'git@github.com:Example/Repo.git')
   fixture.plain(root, 'worktree', 'add', '-q', '-b', workspace.branch, linked)
-  const runner = async () => fixture.runner
+  const runner = async () => ({ runner: fixture.runner, trust: untrusted })
   assert.deepEqual(await terminalPullWorkspace(root, linked, signal, runner), workspace)
   assert.deepEqual(await terminalPullWorkspace(root, undefined, signal, runner, { autoWorktree: linked }), workspace)
   assert.equal(await terminalPullWorkspace(root, other, signal, runner), null)
@@ -219,6 +229,34 @@ test('linked session worktrees require the project registration and an unresolve
   }
   fixture.plain(linked, 'checkout', '-q', '--detach')
   assert.deepEqual(await terminalPullWorkspace(root, linked, signal, runner), { ...workspace, branch: null })
+})
+
+test('native list and preview check config before running Git in the project or its linked worktree', async t => {
+  const fixture = await createGitFixture()
+  if (!fixture) return t.skip('Git unavailable')
+  t.after(() => fixture.cleanup())
+  const root = fixture.repo('project')
+  const linked = join(fixture.root, 'linked')
+  fixture.plain(root, 'worktree', 'add', '-q', '-b', 'topic', linked)
+  await writeFile(join(root, '.git', 'extra.conf'), '[remote "origin"]\n\turl = https://github.com/example/repo.git\n')
+  fixture.plain(root, 'config', 'include.path', 'extra.conf')
+  const run = fixture.runner.run.bind(fixture.runner)
+  const commands: string[][] = []
+  fixture.runner.run = async options => {
+    commands.push([...options.args])
+    return run(options)
+  }
+  let approved = false
+  const trust = { isTrusted: async () => approved, areIncludesApproved: async () => approved }
+  const runtime = async () => ({ runner: fixture.runner, trust })
+  for (const tree of [undefined, linked]) {
+    assert.equal(await terminalPullWorkspace(root, tree, signal, runtime), null)
+    assert.equal(await terminalPullRepository(root, tree, signal, runtime), null)
+  }
+  assert.ok(commands.length > 0 && commands.every(args => args[0] === 'config' && args.includes('--file') && args.includes('--no-includes')))
+  approved = true
+  assert.deepEqual(await terminalPullWorkspace(root, linked, signal, runtime), { repository: workspace.repository, branch: 'topic' })
+  assert.equal(await terminalPullRepository(root, undefined, signal, runtime), workspace.repository)
 })
 
 test('Linux PR reads require trusted Git config and can be cancelled before the workspace opens', async t => {

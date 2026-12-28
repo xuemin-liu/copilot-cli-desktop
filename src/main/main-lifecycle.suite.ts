@@ -225,6 +225,7 @@ interface Harness {
   workflowNotice(message: string): void
   failNextTaskSave(): void
   setTemporaryReviewer(tabId: string): void
+  invalidateWslWorktree(tabId: string): void
   canFollowUp(sessionId: string): boolean
   captureWorkflowNotifications():{title:string;body:string}[]
   flushWorkflowNotifications():void
@@ -1547,6 +1548,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             store.submitted = function() { store.submitted = original; throw new Error('private-write-error') }
           },
           setTemporaryReviewer(tabId) { tabsState.tabs.find(t=>t.id===tabId).tempReviewer = {groupId:'test',seatId:'hidden'} },
+          invalidateWslWorktree(tabId) { tabsState.tabs.find(t => t.id === tabId).invalidWslWorktree = true },
           canFollowUp(sessionId) { return !!followupPermission(workflows().active(sessionId)) },
           captureWorkflowNotifications:()=>{Notification.enabled=true;desktopConfig.notifications=true;workflowNotifications.prime(attentionItems());workflowAttentionReady=true;return Notification.shown},
           flushWorkflowNotifications:()=>workflowNotifications.flush(),
@@ -10939,7 +10941,18 @@ for (const name of ['Ubuntu', 'Rocky10']) test(`terminal PR discovery in ${name}
     const before = calls.length
     assert.deepEqual(await read(), { kind: 'unavailable', workspace: null })
     assert.equal(calls.length, before, 'no fallback to the project or Windows account')
+    h.invalidateWslWorktree(id)
+  } else {
+    assert.ok(profile.wsl)
+    const changed = { ...profile, wsl: { ...profile.wsl, name: 'Different distribution' } }
+    h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [changed], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
   }
+  const before = calls.length
+  const prompts = h.answerMessageBoxes(1)
+  assert.deepEqual(await read(), { kind: 'unavailable', workspace: null })
+  assert.deepEqual(await preview(), { kind: 'unavailable' })
+  assert.equal(prompts.length, 0, 'an invalid Linux session cannot honor consent')
+  assert.equal(calls.length, before)
 }))
 
 test('terminal PR discovery aborts the Linux read on a workspace change and rejects the late result', async () => fixture(async (h, directory) => {

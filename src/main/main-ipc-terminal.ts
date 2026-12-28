@@ -10,7 +10,10 @@
  * - Keep it directly in src/main/: the lifecycle mocks and the WSL check hooks match "./name.js" imports literally.
  */
 import { randomUUID } from 'node:crypto'
-import type { WslRequest, WslResponse } from './wsl-protocol.js'
+import type {
+  WslRequest,
+  WslResponse,
+} from './wsl-protocol.js'
 import {
   isTerminalPullRepository,
   parseTerminalPullUrl,
@@ -54,6 +57,7 @@ import {
   showSessionLog,
 } from './main-window-tray.js'
 import { assertMainWindowSender } from './main-file-tabs.js'
+import { gitTrustStore } from './main-git-runtime.js'
 import {
   managedTabs,
   sessionOutputSequences,
@@ -66,7 +70,10 @@ import {
   terminalPullRequests,
 } from './main-session-windows.js'
 import { pendingFanOutPastes } from './main-session-launch.js'
-import { createSessionTab, wslSessionClient } from './main-session-start.js'
+import {
+  createSessionTab,
+  wslSessionClient,
+} from './main-session-start.js'
 import {
   heldInput,
   terminalSizes,
@@ -167,6 +174,10 @@ export function registerTerminalIpc(): void {
     ]).popup(owner ? { window: owner } : {})
   })
   type PullAction = { page: TerminalPullPage | null } | { target: TerminalPullTarget }
+  const localPullRuntime = async () => {
+    const runner = await meetingGitRunner()
+    return runner && { runner, trust: gitTrustStore() }
+  }
   async function requestPull(event: IpcMainInvokeEvent, tabId: unknown, id: unknown, processId: unknown,
     action: PullAction): Promise<TerminalPullPreview | TerminalPullDiscovery> {
     const failure = (kind: 'unavailable' | 'cancelled') => 'page' in action ? { kind, workspace: null } : { kind }
@@ -174,6 +185,8 @@ export function registerTerminalIpc(): void {
     const context = terminalPullContext(event, tabId)
     if (!context || context.tab.processId !== processId) return failure('cancelled')
     const { profile, tab, folder, eligible } = context
+    // An invalid Linux session cannot read even a confirmed URL. Do not prompt or switch accounts.
+    if (tab.invalidWslWorktree || tab.wslDistro !== profile.wsl?.name) return failure('unavailable')
     terminalPullRequests.get(tabId)?.controller.abort()
     const controller = new AbortController()
     const { signal } = controller
@@ -183,7 +196,7 @@ export function registerTerminalIpc(): void {
     const destroyed = () => controller.abort()
     event.sender.once('destroyed', destroyed)
     const linuxRead = async <T extends Extract<WslRequest, { op: 'terminal-pr-origin' | 'terminal-pr-list' | 'terminal-pr-detail' }>>(request: T): Promise<WslResponse<T>> => {
-      if (tab.invalidWslWorktree || tab.wslDistro !== profile.wsl?.name || !current()) throw new Error('WSL session unavailable')
+      if (!current()) throw new Error('Session changed')
       const client = await wslSessionClient(profile, tab.wslWorktree?.path, tab.id)
       const cancel = () => { void client.call({ op: 'terminal-pr-cancel', key: request.key }).catch(() => undefined) }
       try {
@@ -200,7 +213,7 @@ export function registerTerminalIpc(): void {
         const { page } = action
         if (!eligible) return { kind: 'unknown', workspace: null }
         if (profile.wsl) return checkedPullList(await linuxRead({ op: 'terminal-pr-list', page, key: randomUUID() }), page)
-        const workspace = await terminalPullWorkspace(folder, tab.launchWorktreePath, signal, meetingGitRunner,
+        const workspace = await terminalPullWorkspace(folder, tab.launchWorktreePath, signal, localPullRuntime,
           context.autoWorktree === undefined ? {} : { autoWorktree: context.autoWorktree })
         return await readTerminalPulls(workspace, page, app.getPath('userData'), signal, current)
       }
@@ -208,7 +221,7 @@ export function registerTerminalIpc(): void {
       let expectedOrigin: string | null = null
       const workspaceRepository = async () => {
         if (!eligible) return null
-        if (!profile.wsl) return terminalPullRepository(folder, tab.launchWorktreePath, signal, meetingGitRunner)
+        if (!profile.wsl) return terminalPullRepository(folder, tab.launchWorktreePath, signal, localPullRuntime)
         expectedOrigin = await linuxRead({ op: 'terminal-pr-origin', key: randomUUID() })
         if (expectedOrigin !== null && !isTerminalPullRepository(expectedOrigin)) throw new Error('Invalid origin')
         return expectedOrigin
