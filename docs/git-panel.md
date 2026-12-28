@@ -459,6 +459,14 @@ folder. Then:
   too when every commit on it is also on another local or remote-tracking branch and keeping it otherwise; after a
   confirmation when it has changes, moving the folder to the Recycle Bin. A locked worktree, an existing worktree
   the session was started in, and one another open tab runs in or was started in are left alone.
+- On Windows, macOS and Linux, a clean file list can still hide a paused rebase, patch application, merge,
+  cherry-pick, revert or bisect. Desktop checks the session worktree's own Git metadata and relevant shared
+  locks, including after a confirmation or a wait for cleanup. If an operation appears unfinished or the
+  check is inconclusive, Desktop skips removal. Run `git status` in the indicated worktree and decide whether
+  to finish or abort the operation. Stop other programs writing to the checkout before closing it.
+  Those programs can still change Git state between a check and removal. If cleanup stops after a move
+  to the Trash or Recycle Bin, check the reported registration and restore the folder to its original
+  location before resuming work.
 
 A worktree shares the main repository's settings and hooks but is reviewed on its own: if the
 repository's config names programs, the worktree asks for the same review before it is read.
