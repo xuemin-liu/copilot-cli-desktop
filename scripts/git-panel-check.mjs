@@ -366,15 +366,16 @@ if (!process.versions.electron) {
     await window.loadFile(join(out, 'index.html'))
 
     const ui = code => window.webContents.executeJavaScript(code)
-    const until = async (code, label, timeout = refreshNotes ? 45_000 : wslResubscribe || navigationOnly ? 30_000 : 12_000) => {
+    const until = async (condition, label, timeout = refreshNotes ? 45_000 : wslResubscribe || navigationOnly ? 30_000 : 12_000) => {
+      const ready = typeof condition === 'function' ? condition : () => ui(condition)
       const end = Date.now() + timeout
-      while (Date.now() < end) { if (await ui(code)) return; await delay(40) }
+      while (Date.now() < end) { if (await ready()) return; await delay(40) }
       const text = await ui('document.body.innerText.slice(0, 1500)')
       throw new Error(`Timed out: ${label}\n--- panel text ---\n${text}`)
     }
-    // A real Git read can take over 30 seconds on a busy Windows host. Wait separately for the
-    // result of that read so it doesn't consume the time for a renderer interaction.
-    const waitForGit = (code, label) => until(code, label, 90_000)
+    // Real Git operations can take over 30 seconds on a busy Windows host. Their completion
+    // can be visible in the renderer or in the main process while the panel is hidden.
+    const waitForGit = (condition, label) => until(condition, label, 90_000)
     const text = selector => ui(`(document.querySelector(${JSON.stringify(selector)}) || {}).innerText || ''`)
     const click = async (selector, modifiers = []) => {
       // A missing target is reported as a value, with what the panel was showing, so a failure says where it stopped.
@@ -1804,7 +1805,7 @@ ${point.missing}`)
         holdContext()
         try {
           await clickAction()
-          await waitFor(() => contextWaiting, 'prompt diff reached the IPC barrier')
+          await waitForGit(() => contextWaiting, 'prompt diff reached the IPC barrier')
           await ui('window.__setTool("browser")')
           await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
           assert.equal(service.hasSubscribers(), true, 'keep the prompt action subscribed while hidden')
@@ -2140,12 +2141,12 @@ ${point.missing}`)
       await ui('window.__setTool("browser")')
       await waitFor(() => !service.hasSubscribers(), 'unsubscribe while editing a question')
       await ui('window.__setTool("git")')
-      await until(question, 'restore the question on the same note')
+      await waitForGit(question, 'restore the question on the same note')
       holdStatus = Promise.withResolvers()
       await ui(`${editor}.focus()`)
       pressDiffKey()
       pressDiffKey()
-      await waitFor(() => preparing, 'question preparation reached status')
+      await waitForGit(() => preparing, 'question preparation reached status')
       assert.deepEqual(noteAttempts, ['Try this question', 'Try this question', 'Why this change?'])
       await ui('window.__setTool("browser")')
       await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
@@ -2156,7 +2157,7 @@ ${point.missing}`)
       await ui('window.__setTool("browser")')
       await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
       holdStatus.resolve()
-      await waitFor(() => !service.hasSubscribers(), 'release the hidden subscription after question preparation')
+      await waitForGit(() => !service.hasSubscribers(), 'release the hidden subscription after question preparation')
       assert.equal(prepared?.note.thread.length, 1)
       assert.equal(prepared.note.thread[0].text, 'Why this change?')
       await ui('window.__setTool("git")')
@@ -2290,7 +2291,7 @@ ${point.missing}`)
         await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
         assert.equal(service.hasSubscribers(), true, 'retain subscription while trusting')
         approval.resolve(success)
-        await waitFor(() => !service.hasSubscribers(), 'release after trust')
+        await waitForGit(() => !service.hasSubscribers(), 'release after trust')
         await ui('window.__setTool("git")')
         if (success) {
           await until('document.querySelector(".git-repo-selected")?.innerText.includes("gamma") && !!document.querySelector(".git-tabs")', 'trusted repository opens on return')
