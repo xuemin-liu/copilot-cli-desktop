@@ -382,9 +382,9 @@ function rangesOverlap(aStart: number, aEnd: number, bStart: number, bEnd: numbe
   return aStart <= bEnd && bStart <= aEnd
 }
 
-/** The rows of a diff as a session reads them, one for each line. A row never fills more than a page. */
-function annotateRows(lines: readonly NumberedDiffLine[], redactedKeys: ReadonlySet<string>, maxLineChars = MAX_CURRENT_DIFF_CHARS / 2): string[] {
-  return lines.map(entry => {
+/** The rows of a diff as a session reads them, one for each line. A row never fills more than a page. `cut` collects the rows that are not complete. */
+function annotateRows(lines: readonly NumberedDiffLine[], redactedKeys: ReadonlySet<string>, cut: Set<number>, maxLineChars = MAX_CURRENT_DIFF_CHARS / 2): string[] {
+  return lines.map((entry, index) => {
     let prefix = '        '
     let content = entry.text.replace(CONTROL_CHARS, '')
     if (entry.newLine !== null && entry.oldLine !== null) {
@@ -407,27 +407,33 @@ function annotateRows(lines: readonly NumberedDiffLine[], redactedKeys: Readonly
     } else {
       content = maskSecrets(content).text
     }
-    return prefix + (content.length > maxLineChars ? content.slice(0, maxLineChars) + '…' : content)
+    if (content.length <= maxLineChars) return prefix + content
+    cut.add(index)
+    return prefix + content.slice(0, maxLineChars) + '…'
   })
 }
 
-interface DiffPage { from: number; to: number; text: string }
+interface DiffPage { from: number; to: number; text: string; cut: boolean }
 
 /** Split a long diff between rows, so that every page fits in one answer. The same diff always gives the same pages. */
 function diffPages(snapshot: AuthoritativeDiffSnapshot): DiffPage[] {
-  const rows = annotateRows(snapshot.numberedLines.slice(0, MAX_RENDERED_LINES), snapshot.redactedKeys)
+  const cut = new Set<number>()
+  const rows = annotateRows(snapshot.numberedLines.slice(0, MAX_RENDERED_LINES), snapshot.redactedKeys, cut)
   const pages: DiffPage[] = []
+  const add = (from: number, to: number): void => {
+    pages.push({ from, to, text: rows.slice(from, to).join('\n'), cut: [...cut].some(row => row >= from && row < to) })
+  }
   let from = 0
   let chars = 0
   rows.forEach((row, index) => {
     if (chars && chars + row.length + 1 > MAX_CURRENT_DIFF_CHARS) {
-      pages.push({ from, to: index, text: rows.slice(from, index).join('\n') })
+      add(from, index)
       from = index
       chars = 0
     }
     chars += row.length + 1
   })
-  pages.push({ from, to: rows.length, text: rows.slice(from).join('\n') })
+  add(from, rows.length)
   return pages
 }
 
@@ -1032,7 +1038,8 @@ export class GitDiffNotesService {
           }
         }
       }
-      const full = (current?.length ?? 0) >= MAX_NOTES_PER_FILE ? 'file' as const
+      // Reading the notes can have moved them here from the other side.
+      const full = (data.buckets[key]?.notes.length ?? 0) >= MAX_NOTES_PER_FILE ? 'file' as const
         : this.totalNotes(data) >= MAX_NOTES_PER_WORKSPACE && !this.removable(data, repo.folder, path) ? 'workspace' as const : undefined
       return {
         ...(full && { full }),
@@ -1216,7 +1223,7 @@ export class GitDiffNotesService {
     const nearby = snapshot.numberedLines.slice(Math.max(0, order - 3), Math.min(order + 4, MAX_RENDERED_LINES))
       .filter(row => row.newLine !== null || row.oldLine !== null)
     const { withheldReason } = snapshot.viewDiff
-    const excerpt = withheldReason ? null : annotateRows(nearby, snapshot.redactedKeys, 320).join('\n')
+    const excerpt = withheldReason ? null : annotateRows(nearby, snapshot.redactedKeys, new Set(), 320).join('\n')
     return composeLineQuestionPrompt({ folder: snapshot.repoFolder, path, staged, side, line, excerpt, withheldReason, question })
   }
 
@@ -1734,7 +1741,7 @@ export class GitDiffNotesService {
     if (!shown) throw new Error(`This diff has ${pages.length} page${pages.length === 1 ? '' : 's'}.`)
     ctx.pagesRead.add(page)
     return {
-      diff: shown.text, truncated: snapshot.numberedLines.length > MAX_RENDERED_LINES,
+      diff: shown.text, truncated: shown.cut || snapshot.numberedLines.length > MAX_RENDERED_LINES,
       ...(pages.length > 1 && { page, pages: pages.length }),
       ...(page < pages.length && { more: `Read the next page with list ${ctx.id} ${page + 1}. Notes can only be added to pages that you have read.` }),
     }

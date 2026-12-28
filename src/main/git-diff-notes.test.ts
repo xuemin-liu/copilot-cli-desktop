@@ -2123,6 +2123,33 @@ test('a long diff is read in pages, and a note needs every page of its range', a
   assert.equal((await fx.add(200, 200, contextId)).skipped[0]?.reason, 'page-not-read', 'pages of the earlier diff do not count')
 })
 
+test('a file at its notes limit still says so after it was staged', async t => {
+  const fx = await notebook(t)
+  const text = additions(...Array.from({ length: 100 }, (_, i) => 'line ' + i))
+  fx.setDiff(text)
+  const { contextId } = await fx.current()
+  for (const from of [1, 51]) {
+    await fx.cli({ action: 'add', contextId, notes: Array.from({ length: 50 }, (_, i) => ({ side: 'new', startLine: from + i, endLine: from + i, body: 'Note' })) })
+  }
+  assert.equal((await fx.read()).full, 'file')
+  fx.setWorkingExists(false)
+  fx.setStagedDiff(text)
+  const staged = await fx.read(true)
+  assert.equal(staged.notes.length, 100)
+  assert.equal(staged.full, 'file')
+})
+
+test('a page says when it holds only the start of a very long line', async t => {
+  const fx = await notebook(t)
+  fx.setDiff(additions('const short = 1', 'x'.repeat(60_000) + 'END', ...Array.from({ length: 60 }, () => 'y'.repeat(1000))))
+  const { contextId } = fx.begin()
+  const first = await fx.cli({ action: 'list', contextId }) as PageResult
+  assert.equal(first.truncated, true)
+  assert.doesNotMatch(first.diff, /END/)
+  const last = await fx.cli({ action: 'list', contextId, page: first.pages! }) as PageResult
+  assert.equal(last.truncated, false, 'the other pages are complete')
+})
+
 test('Refresh and Regenerate read a long diff in pages, starting at the range to explain', async t => {
   const fx = await notebook(t)
   const text = longDiff()
