@@ -215,11 +215,17 @@ export interface WslReviewPin {
 
 export interface MeetingRoster { reviewers: ResolvedReviewer[]; allowAll: boolean }
 
-export async function meetingRoster(profile: WorkspaceProfile, linux = false): Promise<MeetingRoster> {
+/** Reading the configured group does not need a CLI or its model catalog. */
+export function meetingEntries(profile: WorkspaceProfile) {
   const error = emptyReviewerOverrideError(profile)
-  if (error) throw new MeetingReviewerError(error)
+  if (error) return error
   const { entries } = workspaceReviewerList(profile, desktopConfig.reviewerEntries)
-  if (!entries.length) throw new MeetingReviewerError('Choose at least one reviewer in Settings.')
+  return entries.length ? entries : 'Choose at least one reviewer in Settings.'
+}
+
+export async function meetingRoster(profile: WorkspaceProfile, linux = false): Promise<MeetingRoster> {
+  const entries = meetingEntries(profile)
+  if (typeof entries === 'string') throw new MeetingReviewerError(entries)
   const allowAll = desktopConfig.reviewerAllowAll
   const reviewers = await resolveReviewerEntries(entries, profile, linux ? async () => [] : getModelCatalog)
   return { reviewers, allowAll }

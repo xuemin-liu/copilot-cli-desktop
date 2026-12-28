@@ -358,6 +358,7 @@ interface Harness {
     setMeetingGroupHostTab(groupId: string, hostTabId: string | null): void
     makeTempSeatTablessFailed(groupId: string, seatId: string): void
     fillHiddenSlots(profileId: string, projectPath: string, count: number): string[]
+    releaseHiddenSlots(groups: string[]): void
     advanceTempRound(groupId: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
     writeCopilotBrief(groupId: string, nextRound: boolean): Promise<number>
     startUrlOnlyPrOnHost(hostTabId: string | null, profileId: string, projectPath: string, prUrl: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
@@ -1142,9 +1143,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             getModelCatalog = async () => [{ id: 'model', label: 'Model', efforts: ['high'] }];
             prepareIssueSkills = async () => {};
             copilotCapabilities.supportedOptions.push('--interactive');
-            // The test runs each pass itself.
+            // Suppress only the startup pass. Tests can still start the real scheduler explicitly.
+            const start = WorkflowAutomations.prototype.start;
             WorkflowAutomations.prototype.start = () => {};
-            return openAutomations();
+            try { return openAutomations(); }
+            finally { WorkflowAutomations.prototype.start = start; }
           },
           async reviewDelivery(tabId, head) {
             const tab = tabsState.tabs.find(t => t.id === tabId);
@@ -1624,7 +1627,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             if(!tab)throw new Error('Delivery tab not marked');
             const before=tabsState,previous=automations;
             try{
-              automations={paused:()=>false,projectLimits:()=>({limit:1})};
+              automations={paused:()=>false,projectLimits:()=>({limit:1}),reviewerCapacityChanged:()=>{}};
               const other={...tab,id:'ordinary',cli:'codex',issueDelivery:undefined,ownsLaunchWorktree:true,launchWorktreePath:tab.launchWorktreePath+'-other'};
               tabsState={...before,tabs:[{...tab,status:'running'},other]};
               writeProfileTabsIntoConfig();
@@ -2256,6 +2259,10 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
                 ids.push(group.id);
               }
               return ids;
+            },
+            releaseHiddenSlots(groups) {
+              for (const id of groups) meetingReviewers.end(id, 'closed');
+              broadcastState();
             },
             advanceTempRound(groupId, head, base) {
               const group = tempReviewers.group(groupId);
@@ -15533,6 +15540,16 @@ for(const cli of ['copilot','codex','antigravity'] as const)test('issue delivery
   })
   if(cli==='codex'){
     h.mockMeetingArgs([])
+    const reviewers=h.concurrentReviewerHelpersForTest()
+    const held=reviewers.fillHiddenSlots(profile.id,repo,DEFAULT_DESKTOP_CONFIG.hiddenReviewerSlots-1)
+    const override={...profile,reviewerOverride:true,reviewerEntries:[{id:'one',cli:'codex' as const},{id:'two',cli:'claude' as const}]}
+    h.configure({...DEFAULT_DESKTOP_CONFIG,profiles:[override],activeProfileId:profile.id},capabilities)
+    // A global group would fit. The workspace pair must wait before even checking the invalid CLI setup.
+    await assert.rejects(h.launchIssue(profile.id,cli,head),/11\/12 hidden reviewer slots.*2 more requested/)
+    reviewers.releaseHiddenSlots(held)
+    h.configure({...DEFAULT_DESKTOP_CONFIG,meetingParticipantLimit:1,profiles:[override],activeProfileId:profile.id},capabilities)
+    await assert.rejects(h.launchIssue(profile.id,cli,head),/0\/1 meeting places.*2 more requested/)
+    h.configure({...DEFAULT_DESKTOP_CONFIG,profiles:[profile],activeProfileId:profile.id},capabilities)
     await assert.rejects(h.launchIssue(profile.id,cli,head),err=>err instanceof Error&&err.constructor.name==='AutomationLaunchRefused'&&/Codex MCP/.test(err.message))
     assert.equal(plain(repo,'worktree','list','--porcelain').match(/^worktree /gm)?.length,1)
     h.mockMeetingArgs(['-c','fixture'])
@@ -16302,6 +16319,48 @@ for (const cli of ['copilot', 'codex'] as const) test(`a new pull request starts
   assert.equal(h.spawns.length, 2)
   assert.doesNotMatch(h.spawns[1]!.args.join(' '), /review-pr/)
   assert.equal(h.reviewSlots(project.id), 0)
+}))
+
+test('WSL issue delivery wakes on a saved limit increase and refunds a decrease during setup before creating a worktree',async()=>fixture(async(h,directory)=>{
+  const {project,active,rules,answers,asked,github,tip}=await linuxReviews(h,directory)
+  const reviewers=h.concurrentReviewerHelpersForTest()
+  h.createTestWindow()
+  const limit=(hiddenReviewerSlots:number)=>h.requestSettings('desktop-settings:update-preferences',{hiddenReviewerSlots,trayEnabled:false})
+  await limit(2)
+  reviewers.fillHiddenSlots(active.id,directory,2)
+  let assigned=false
+  const issue={number:1,repository_url:'https://api.github.com/repos/owner/repo',title:'Bug',assignees:[{id:8}],state:'open',updated_at:new Date().toISOString()}
+  const api=async(path:string)=>{
+    if(path==='users/assigner')return {id:7,login:'assigner'}
+    if(path.includes('issues?'))return [assigned?[issue]:[]]
+    if(path.includes('/events?'))return [[{id:1,event:'assigned',actor:{id:7},assignee:{id:8},created_at:new Date(Date.now()+5000).toISOString()}]]
+    if(path.endsWith('/issues/1'))return issue
+    return github.api(path)
+  }
+  answers['workflow-read']=async({path})=>({owner:'f'.repeat(64),data:await api(String(path))})
+  answers['workflow-checkout']=()=>true
+  answers['rule-preflight']=async()=>{
+    await limit(1)
+    return {repository:'owner/repo',start:tip}
+  }
+  await rules.configure(project.id,'owner/repo','assigned-issue',['assigner'],undefined,{cli:'copilot',model:'model',reasoningEffort:'high'})
+  const rule=rules.rules()[0]!
+  await rules.setMode(rule.id,'automatic',rule.revision)
+  assigned=true
+  rules.start()
+  const refusal=()=>rules.previews()[0]?.refusal??''
+  await waitFor(refusal,value=>/2\/2 hidden reviewer slots/.test(value),'waiting before Linux setup')
+  assert.equal(asked.length,0)
+  assert.equal(rules.rules()[0]!.launches,0)
+  await limit(3)
+  await waitFor(refusal,value=>/2\/1 hidden reviewer slots.*1 more requested/.test(value),'capacity loss during setup')
+  rules.stop()
+  assert.deepEqual(asked.map(call=>call.op),['rule-preflight','workflow-checkout'])
+  assert.equal(rules.previews()[0]!.state,'preview')
+  assert.equal(reviewers.slotsInUse(),2)
+  assert.equal(rules.rules()[0]!.dayLaunches,0)
+  assert.equal(rules.rules()[0]!.launches,0)
+  assert.equal(h.spawns.length,0)
 }))
 
 for (const kind of ['local','codex','antigravity','antigravity fork','WSL','WSL with four workers','WSL with limits']) test(
