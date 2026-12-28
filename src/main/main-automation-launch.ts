@@ -78,7 +78,7 @@ import { createOtherCliWorktree } from './session-worktree-launch.js'
 import type { MeetingDelivery } from './meeting.js'
 import { resolveLinkedWorktree } from './git-discovery.js'
 import { regularTabCount } from './session-tab-machine.js'
-import { hiddenReviewerSlotsInUse } from './main-meeting-reviewers.js'
+import { hiddenReviewerSlotsInUse } from './main-reviewer-capacity.js'
 import {
   meetingCapacityError,
   meetingEntries,

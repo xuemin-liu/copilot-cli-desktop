@@ -12,7 +12,7 @@ import { build } from 'esbuild'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import { CheckoutFailure } from './checkout-failure.js'
 import { checkoutBudget, WslCheckoutRequests } from './wsl-checkout.js'
-import { WslClient, WslReadTimeout, type WslRelayEndpoint, type WslGitHost } from './wsl-client.js'
+import { WslClient, WslReadTimeout, WslReviewerCleanupError, type WslRelayEndpoint, type WslGitHost } from './wsl-client.js'
 import { wslLaunch } from './wsl-process.js'
 import { encodeFrame, FrameReader, WSL_WORKTREE_PARTIAL, type WslRequest, type WslSession } from './wsl-protocol.js'
 import { WslTelemetry } from './wsl-telemetry.js'
@@ -910,6 +910,25 @@ test('a discovery that fails to start lets the channel idle out again', async t 
   await assert.rejects(started, /Folder changed/)
   t.mock.timers.tick(30_000)
   assert.equal(client.closed, true)
+})
+
+test('only a Linux reviewer-close response confirms a failed cleanup', async t => {
+  for (const replied of [true, false]) {
+    const { child, client, result, exit } = await start('reviewer')
+    t.after(() => client.close())
+    child.stdout.write(Buffer.concat([compatible, ready]))
+    await Promise.resolve()
+    child.stdout.write(encodeFrame({ id: 1, result: [] }))
+    await result
+    const close = client.call({ op: 'reviewer-close' })
+    const checked = assert.rejects(close, error => (error instanceof WslReviewerCleanupError) === replied)
+    await new Promise(resolve => setImmediate(resolve))
+    if (replied) child.stdout.write(encodeFrame({ id: 2, error: 'Could not remove the private checkout.' }))
+    else exit(1)
+    await checked
+    assert.equal(client.closed, !replied)
+    if (replied) { client.close(); exit(0) }
+  }
 })
 
 test('a private Linux reviewer stays connected between review rounds until explicitly stopped', async t => {

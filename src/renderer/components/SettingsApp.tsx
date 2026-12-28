@@ -15,6 +15,7 @@ import {
 import type { WorkspaceProfile } from '../../main/types.js'
 import { REASONING_EFFORTS } from '../../main/session-launch.js'
 import { REVIEWER_LIMIT_FIELDS, type ReviewerLimits } from '../../main/reviewer-capacity.js'
+import type { TimedReviewerSlot } from '../../main/reviewer-slots.js'
 import { reviewerEfforts, profileModelEffortError, reviewerModelEffortError, reviewerWorkspaceModels, type ReviewerEntry } from '../../main/reviewer-settings.js'
 import type { CliModelOption } from '../../main/cli-model-catalog.js'
 import { AGENT_CLI_SETTINGS, otherCliReasoningEfforts } from '../../main/agent-cli-settings.js'
@@ -235,8 +236,24 @@ function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, minEntri
   </>
 }
 
+function ReviewerSlotList({ slots, recent = false }: { slots: TimedReviewerSlot[]; recent?: boolean }): JSX.Element {
+  return <ul className="reviewer-slot-list" aria-label={recent ? 'Recent releases' : 'Current reviewer sessions'}>
+    {slots.map(({ run, reviewer, held, reason, state, finishedAt, releasedAt }, index) => {
+      const ms = releasedAt !== null && finishedAt !== null ? Math.max(0, releasedAt - finishedAt) : null
+      return <li key={index}>
+        <div><strong>{run}</strong> · {reviewer}</div>
+        <span>{recent ? new Date(releasedAt!).toLocaleTimeString() : state} · {held ? 'Slot held' : 'Slot released'}
+          {ms !== null && <> in {ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(1) + ' s'}</>}
+        </span>
+        {!recent && <div className="settings-disclaimer">{reason}</div>}
+      </li>
+    })}
+  </ul>
+}
+
 export function ReviewerCapacitySettings({ snapshot, save }: {
   snapshot: Pick<DesktopSettingsSnapshot, keyof ReviewerLimits | 'hiddenReviewerSlotsInUse' | 'profiles' | 'reviewerEntries'>
+    & Partial<Pick<DesktopSettingsSnapshot, 'reviewerSlots' | 'recentReleases'>>
   save: Save
 }): JSX.Element {
   const [draft, setDraft] = useState<Partial<Record<keyof ReviewerLimits, string>>>({})
@@ -263,6 +280,14 @@ export function ReviewerCapacitySettings({ snapshot, save }: {
     <p className="settings-grid-wide" role="status">
       <strong>{used} of {snapshot.hiddenReviewerSlots} hidden slots in use</strong> · {Math.max(0, snapshot.hiddenReviewerSlots - used)} available
     </p>
+    {!!snapshot.reviewerSlots?.length && <div className="settings-grid-wide">
+      <ReviewerSlotList slots={snapshot.reviewerSlots} />
+    </div>}
+    {!!snapshot.recentReleases?.length && <details className="settings-grid-wide reviewer-slot-history">
+      <summary>Recent releases ({snapshot.recentReleases.length})</summary>
+      <p className="settings-disclaimer">Time from the first observed completion, failure or stop to slot release. Kept until Desktop closes.</p>
+      <ReviewerSlotList slots={snapshot.recentReleases} recent />
+    </details>}
     {REVIEWER_LIMIT_FIELDS.map(({ key, label, max }) => <label key={key}>
       {label} (1–{max})
       <input type="number" min={1} max={max} step={1} required value={draft[key] ?? snapshot[key]}
@@ -1408,8 +1433,8 @@ export function SettingsApp(): JSX.Element | null {
     const unsubscribeUpdate = window.copilotDesktopSettings.onUpdateStateChanged((update) => {
       setSnapshot((previous) => (previous ? { ...previous, update } : previous))
     })
-    const unsubscribeUsage = window.copilotDesktopSettings.onReviewerUsageChanged(hiddenReviewerSlotsInUse => {
-      setSnapshot(previous => previous ? { ...previous, hiddenReviewerSlotsInUse } : previous)
+    const unsubscribeUsage = window.copilotDesktopSettings.onReviewerUsageChanged(usage => {
+      setSnapshot(previous => previous ? { ...previous, ...usage } : previous)
     })
     const unsubscribePreferences = window.copilotDesktopSettings.onPreferencesChanged((preferences) => {
       for (const key of Object.keys(preferences)) preferenceEdits.current.delete(key)

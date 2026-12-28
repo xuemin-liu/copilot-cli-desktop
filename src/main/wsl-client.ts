@@ -45,6 +45,9 @@ type GitRequest = Extract<WslRequest, { op: 'git' }>
 /** A read that timed out on its own. The channel stays open and the next poll may simply ask again. */
 export class WslReadTimeout extends Error {}
 
+/** The worker answered reviewer-close after awaiting its pending turn. Transport errors lack this proof. */
+export class WslReviewerCleanupError extends Error {}
+
 const READ_OPS: ReadonlySet<WslRequest['op']> = new Set([
   'desktop-current', 'prompt-status', 'packs', 'plugins', 'browse', 'profile-check',
   'list', 'open', 'read', 'file-proof', 'file-worktree', 'file-asset', 'quote-source', 'reveal-size',
@@ -431,8 +434,9 @@ export class WslClient {
     if ('checkoutFailure' in message && checkoutBudget(pending.request)) {
       pending.reject(validCheckoutDiagnostic(message.checkoutFailure)
         ? new CheckoutFailure(message.checkoutFailure) : new Error('Invalid WSL checkout response.'))
-    } else if (typeof error === 'string') pending.reject(new Error(error))
-    else {
+    } else if (typeof error === 'string') {
+      pending.reject(pending.request.op === 'reviewer-close' ? new WslReviewerCleanupError(error) : new Error(error))
+    } else {
       if (pending.request.op === 'git') this.rememberRepositories(result)
       if (pending.request.op === 'read' && result && typeof result === 'object' && 'bytes' in result && typeof result.bytes === 'string') {
         result.bytes = Buffer.from(result.bytes, 'base64')

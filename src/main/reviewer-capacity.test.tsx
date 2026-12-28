@@ -27,6 +27,20 @@ test('new requests must fit in full while existing reservations survive decrease
   assert.equal(raised.reviewerListLimit, 8)
 })
 
+test('Settings distinguishes live, disconnected and retained seats and shows release delay without hiding controls', () => {
+  const retained = { run: 'PR #23 · ab123456', reviewer: 'Claude Code', state: 'Retained for inspection' as const,
+    reason: 'Peek remains available.', held: false, finishedAt: 120, releasedAt: 145 }
+  const snapshot = { ...DEFAULT_DESKTOP_CONFIG, hiddenReviewerSlotsInUse: 1,
+    reviewerSlots: [retained, { ...retained, run: 'Meeting X7YP', state: 'Disconnected' as const,
+      held: true, releasedAt: null, reason: 'Waiting for confirmed session exit.' }], recentReleases: [retained] }
+  const html = renderToStaticMarkup(<ReviewerCapacitySettings snapshot={snapshot} save={async () => {}} />)
+  assert.match(html, /1 of 12 hidden slots in use/)
+  assert.match(html, /PR #23 · ab123456.*Retained for inspection · Slot released in 25 ms/)
+  assert.match(html, /Meeting X7YP.*Disconnected · Slot held.*Waiting for confirmed session exit/)
+  assert.match(html, /Recent releases \(1\)/)
+  assert.match(html, /Save reviewer limits/)
+})
+
 test('tiered assignments use the whole list but only concurrent reviewers need slots', () => {
   const tier = { ...DEFAULT_TIERED_REVIEW, tier: 'lite' as const, concurrency: 2,
     reviewers: Array.from({ length: 4 }, (_, i) => ({ id: String(i), cli: 'codex' as const })) }

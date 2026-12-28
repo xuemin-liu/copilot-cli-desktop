@@ -258,6 +258,8 @@ export interface SessionFolderMissing {
 }
 
 export interface TempReviewerTabInfo {
+  /** Set only by this launch's backend exit or a confirmed failure to spawn. Peek can keep the tab. */
+  endedAt?: number
   seatId: string
   groupId: string
   hostTabId: string | null
