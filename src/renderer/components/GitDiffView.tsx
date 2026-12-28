@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { JSX } from 'react'
-import type { GitDiffNote, GitLineAnchor } from '../../main/git-diff-notes.js'
+import type { DiffNoteSide, GitDiffNote, GitLineAnchor } from '../../main/git-diff-notes.js'
+import { regenerationBlocker } from '../../main/git-note-refresh.js'
 import type { GitDiffView as GitDiff } from '../../main/git-types.js'
 import { isMac } from '../platform.js'
 import { diffChangeSignature, diffLineKind, MAX_RENDERED_LINES, numberDiffLines } from '../../main/git-diff-lines.js'
@@ -151,6 +152,11 @@ export interface DiffNotesProps {
   manual?: boolean
   busy?: boolean
   onRetry?(noteId: string, questionId: string): void
+  onReveal?(note: GitDiffNote): void
+  onReattach?(note: GitDiffNote, side: DiffNoteSide, start: number, end: number): Promise<boolean>
+  onRegenerate?(note: GitDiffNote): void
+  verifyUnavailable?: string | undefined
+  refreshUnavailable?: string | undefined
   askUnavailable?: string | undefined
   onAsk(noteId: string, question: string): Promise<boolean>
   onDeleteNote(noteId: string): void
@@ -210,7 +216,6 @@ function DiffEditorInput({ label, placeholder, text, hint, pending, onEdit, onEn
 }
 
 function noteRangeLabel(note: GitDiffNote): string {
-  if (note.unanchored) return 'Unanchored'
   const prefix = note.side === 'old' ? 'Old line' : 'Line'
   return note.startLine === note.endLine ? `${prefix} ${note.startLine}` : `${prefix}s ${note.startLine}–${note.endLine}`
 }
@@ -222,12 +227,116 @@ function keepDiffFocus(element: HTMLElement | null): void {
   }
 }
 
-function NoteCard({ note, notes, drafts }: {
+type VisibleLines = ReadonlyMap<string, NumberedDiffLine>
+
+function rangeLines(lines: VisibleLines, side: DiffNoteSide, start: number, end: number): string[] | null {
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start || end - start >= MAX_RENDERED_LINES) return null
+  const result: string[] = []
+  for (let i = start; i <= end; i++) {
+    const row = lines.get(side + ':' + i)
+    if (!row) return null
+    result.push(row.text)
+  }
+  return result
+}
+
+function ReattachEditor({ note, notes, lines, busy, close }: {
+  note: GitDiffNote; notes: DiffNotesProps; lines: VisibleLines; busy: boolean; close(): void
+}): JSX.Element {
+  const [side, setSide] = useState(note.side)
+  const [from, setFrom] = useState(String(note.startLine))
+  const [to, setTo] = useState(String(note.endLine))
+  const start = Number(from)
+  const end = Number(to)
+  const range = rangeLines(lines, side, start, end)
+  const preview = range?.slice(0, 5).map(text => text.length > 200 ? text.slice(0, 200) + '…' : text).join('\n')
+  const disabled = busy || notes.refreshing || !!notes.verifyUnavailable
+  return (
+    <span className="git-reattach" role="group" aria-label="Reattach conversation">
+      <span className="git-reattach-range">
+        <select aria-label="Target side" value={side} disabled={disabled} onChange={e => setSide(e.target.value as DiffNoteSide)}>
+          <option value="new">New lines</option>
+          <option value="old">Deleted lines</option>
+        </select>
+        <label>From <input type="number" min={1} max={1_000_000} value={from} disabled={disabled}
+          onChange={e => { if (from === to) setTo(e.target.value); setFrom(e.target.value) }} /></label>
+        <label>To <input type="number" min={1} max={1_000_000} value={to} disabled={disabled} onChange={e => setTo(e.target.value)} /></label>
+      </span>
+      <span className="git-reattach-preview" role="status">{notes.verifyUnavailable ?? (!range
+        ? 'Choose consecutive lines shown in this diff.'
+        : preview + (range.length > 5 ? '\n…' : ''))}</span>
+      <span className="git-diff-comment-actions">
+        <button type="button" disabled={disabled || !range}
+          onClick={() => void notes.onReattach?.(note, side, start, end).then(ok => { if (ok) close() })}>Confirm reattachment</button>
+        <button type="button" onClick={close} disabled={busy}>Cancel</button>
+      </span>
+    </span>
+  )
+}
+
+const locationLabel = {
+  outside: 'Outside this view',
+  changed: 'Diff changed',
+  ambiguous: 'Check location',
+  unavailable: 'Location unverified',
+  context: 'Code still present · staging or context changed',
+  missing: 'Original range missing',
+}
+
+function PreviousExplanations({ note }: { note: GitDiffNote }): JSX.Element | null {
+  const [expanded, setExpanded] = useState(false)
+  if (!note.previous?.length) return null
+  return (
+    <span className="git-note-history">
+      <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        Previous explanations ({note.previous.length})
+      </button>
+      {expanded && note.previous.map((version, i) => (
+        <span key={i} className="git-diff-note-msg">
+          {version.title && <strong>{version.title}</strong>}
+          <span className="git-diff-note-body">{version.body}</span>
+        </span>
+      ))}
+    </span>
+  )
+}
+
+function OtherNotes({ notes, items, drafts, lines }: {
+  notes: DiffNotesProps
+  items: GitDiffNote[]
+  drafts: ReturnType<typeof createNoteDrafts>
+  lines: VisibleLines
+}): JSX.Element | null {
+  if (!items.length) return null
+  const groups = [
+    { title: 'Outside this view', items: items.filter(n => n.sourceStaged === undefined && n.location === 'outside') },
+    { title: 'Check location', items: items.filter(n => n.sourceStaged === undefined && n.location !== 'outside' && n.location !== 'missing') },
+    { title: 'Archive · missing code', items: items.filter(n => n.sourceStaged === undefined && n.location === 'missing') },
+    { title: 'From the working tree', items: items.filter(n => n.sourceStaged === false) },
+    { title: 'From staged changes', items: items.filter(n => n.sourceStaged === true) },
+  ]
+  return (
+    <div className="git-diff-notes-unanchored" role="region" aria-label="Unanchored notes and questions">
+      {groups.map(group => group.items.length > 0 && (
+        <details key={group.title}>
+          <summary>{group.title} ({group.items.length})</summary>
+          {group.items.map(note => (
+            <NoteCard key={note.id} note={note} notes={notes} drafts={drafts} lines={lines} />
+          ))}
+        </details>
+      ))}
+    </div>
+  )
+}
+
+function NoteCard({ note, notes, drafts, lines }: {
   note: GitDiffNote
   notes: DiffNotesProps
   drafts: ReturnType<typeof createNoteDrafts>
+  lines?: VisibleLines
 }): JSX.Element {
   const card = useRef<HTMLSpanElement>(null)
+  const [reattaching, setReattaching] = useState(false)
   const read = () => drafts.question(note.id)
   const draft = useSyncExternalStore(drafts.subscribe, read, read)
   const asking = useSyncExternalStore(drafts.subscribe, drafts.asking, drafts.asking) === note.id
@@ -236,7 +345,9 @@ function NoteCard({ note, notes, drafts }: {
   const busy = sending || notes.busy || note.thread.some(message => message.sending)
   const label = note.kind === 'question' ? 'Question' : 'AI Note'
   const manual = !!notes.manual && note.kind !== 'question'
-  const unavailable = note.stale || note.unanchored ? 'Select a current line to ask about this code.'
+  const status = note.location ? locationLabel[note.location] : note.stale ? 'Diff changed' : undefined
+  const regenerateReason = notes.verifyUnavailable ?? regenerationBlocker(note) ?? notes.refreshUnavailable
+  const unavailable = lines || note.stale || note.unanchored ? 'Select a current line to ask about this code.'
     : notes.canAsk || manual ? undefined : notes.askUnavailable ?? 'Open a docked Copilot session first.'
   const hint = notes.refreshing ? 'Refreshing diff…' : unavailable ??
     `Enter or ${confirmKey} to ${manual ? 'add to prompt for review in the CLI' : 'confirm and send'}`
@@ -250,14 +361,27 @@ function NoteCard({ note, notes, drafts }: {
     })
   }
   return (
-    <span ref={card} tabIndex={-1} className={`git-diff-note${note.stale ? ' git-diff-note-stale' : ''}`} role="note" aria-label={`${label} on ${noteRangeLabel(note)}`}
+    <span ref={card} data-note-id={note.id} tabIndex={-1} className={`git-diff-note${note.stale ? ' git-diff-note-stale' : ''}`} role="note" aria-label={`${label} on ${noteRangeLabel(note)}`}
       onMouseDown={event => event.stopPropagation()} onClick={event => event.stopPropagation()}>
       <span className="git-diff-note-head">
         <span className="git-diff-note-badge">{label}</span>
         <span className="git-diff-note-range">{noteRangeLabel(note)}</span>
         {note.title && <span className="git-diff-note-title">{note.title}</span>}
-        {note.stale && <span className="git-diff-note-stale-tag">Diff changed</span>}
+        {status && <span className="git-diff-note-stale-tag">{status}</span>}
         <span className="git-diff-note-actions">
+          {note.location === 'outside' && notes.onReveal && (
+            <button type="button" disabled={busy || notes.refreshing} onClick={() => notes.onReveal?.(note)}>Show in Whole file</button>
+          )}
+          {lines && note.location !== 'outside' && notes.onReattach && (
+            <button type="button" disabled={busy || notes.refreshing || !!notes.verifyUnavailable}
+              title={notes.verifyUnavailable ?? 'Attach this conversation to the lines you choose'}
+              aria-expanded={reattaching} onClick={() => setReattaching(!reattaching)}>Reattach</button>
+          )}
+          {!lines && !note.kind && notes.onRegenerate && (
+            <button type="button" disabled={busy || notes.refreshing || !!regenerateReason}
+              title={regenerateReason ?? 'Ask for a new explanation and keep the previous one and all questions'}
+              onClick={() => notes.onRegenerate?.(note)}>Regenerate</button>
+          )}
           <button type="button" disabled={busy || notes.refreshing || !!unavailable}
             title={unavailable ?? 'Ask a follow-up question about this line'}
             onClick={onToggleAsk}>{asking ? 'Close' : note.thread.length ? 'Ask follow-up' : 'Ask'}</button>
@@ -265,7 +389,12 @@ function NoteCard({ note, notes, drafts }: {
             onClick={() => notes.onDeleteNote(note.id)}>Remove</button>
         </span>
       </span>
+      {lines && note.quote && !note.redacted && !notes.verifyUnavailable &&
+        <span className="git-note-quote" aria-label="Original code">{note.quote}</span>}
+      {lines && reattaching &&
+        <ReattachEditor note={note} notes={notes} lines={lines} busy={busy} close={() => setReattaching(false)} />}
       {note.body && <span className="git-diff-note-body">{note.body}</span>}
+      <PreviousExplanations note={note} />
       {note.thread.length > 0 && (
         <span className="git-diff-note-thread" aria-live="polite">
           {note.thread.map(msg => (
@@ -279,7 +408,7 @@ function NoteCard({ note, notes, drafts }: {
                         : msg.deliveryState === 'manual' ? 'Manual submission. Waiting for a CLI reply.'
                         : msg.diffHash ? 'Submission unconfirmed. Check the CLI prompt before retrying.' : 'Submission unconfirmed. Check the CLI prompt.'}
                     </span>
-                    {!msg.sending && msg.deliveryState === 'prepared' && msg.diffHash && notes.onRetry && (
+                    {!msg.sending && msg.deliveryState === 'prepared' && msg.diffHash && (msg.anchorRevision ?? 0) === (note.anchorRevision ?? 0) && notes.onRetry && (
                       <button type="button" className="git-diff-note-retry" disabled={busy || notes.refreshing || !notes.canAsk || !!unavailable}
                         title={unavailable ?? notes.askUnavailable ?? 'Retry this question once the original prompt is empty'}
                         onClick={() => notes.onRetry?.(note.id, msg.id)}>Retry</button>
@@ -471,18 +600,23 @@ export function GitDiffView({ diff, comments, notes, cursor, onCursor, navigatio
       document.removeEventListener('mouseup', release)
     }
   })
-  if (diff.kind !== 'text') return <p className="git-diff-notice" role="status">{NOTICE[diff.kind] ?? 'Nothing to show.'}</p>
+  const shownKeys = new Map<string, NumberedDiffLine>()
+  if (diff.kind !== 'text') {
+    const notice = <p className="git-diff-notice" role="status">{NOTICE[diff.kind] ?? 'Nothing to show.'}</p>
+    if (!notes?.items.length) return notice
+    return <div className="git-diff">{notice}<OtherNotes notes={notes} items={[...notes.items]} drafts={noteDrafts} lines={shownKeys} /></div>
+  }
   const cutOff = lineCount > shown.length || diff.truncated
-  const shownKeys = new Set<string>()
   for (const line of shown) {
-    const k = diffCommentKey(line)
-    if (k !== null) shownKeys.add(k)
+    const key = diffCommentKey(line)
+    if (key !== null) shownKeys.set(key, line)
   }
   const anchoredNotes = new Map<string, GitDiffNote[]>()
   const unanchoredNotes: GitDiffNote[] = []
   for (const note of notes?.items ?? []) {
     const anchorKey = `${note.side}:${note.endLine}`
-    if (!note.unanchored && shownKeys.has(anchorKey)) {
+    if (!note.location && !note.unanchored && !note.stale && note.sourceStaged === undefined &&
+      rangeLines(shownKeys, note.side, note.startLine, note.endLine)) {
       const list = anchoredNotes.get(anchorKey) ?? []
       list.push(note)
       anchoredNotes.set(anchorKey, list)
@@ -506,6 +640,7 @@ export function GitDiffView({ diff, comments, notes, cursor, onCursor, navigatio
           return (
             <span key={index} className={`git-diff-row${existing !== undefined ? ' git-diff-row-commented' : ''}${lineNotes?.length ? ' git-diff-row-noted' : ''}`}>
               <span className={`git-diff-line git-diff-${line.kind}${cursor && index >= cursor.order && index <= (cursor.block?.end ?? cursor.order) ? ' git-diff-cursor' : ''}`}
+                data-line-number={line.newLine ?? line.oldLine ?? undefined}
                 onMouseDown={event => {
                   captured.current = false
                   if (onCursor && event.button === 0 && !(event.target as Element).closest('button, .git-diff-note, .git-diff-note-ask-form')) {
@@ -536,14 +671,7 @@ export function GitDiffView({ diff, comments, notes, cursor, onCursor, navigatio
           )
         })}
       </DiffViewport>
-      {notes && unanchoredNotes.length > 0 && (
-        <div className="git-diff-notes-unanchored" role="region" aria-label="Unanchored notes and questions">
-          <p className="git-diff-comments-stale" role="status">These notes and questions refer to lines that moved or are outside the current diff.</p>
-          {unanchoredNotes.map(note => (
-            <NoteCard key={note.id} note={note} notes={notes} drafts={noteDrafts} />
-          ))}
-        </div>
-      )}
+      {notes && <OtherNotes notes={notes} items={unanchoredNotes} drafts={noteDrafts} lines={shownKeys} />}
       {cutOff && (
         <p className="git-diff-notice" role="status">
           {lineCount > shown.length ? `Showing the first ${shown.length.toLocaleString()} of ${lineCount.toLocaleString()} lines.` : 'The diff is larger than the panel reads, so it ends early.'}

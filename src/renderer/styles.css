@@ -2378,6 +2378,13 @@ button:disabled {
 .git-changes-split .git-diff-area { flex: 1 1 0; min-height: min(240px, 65%); margin-top: 0; display: flex; flex-direction: column; }
 .git-changes-split .git-diff { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .git-changes-split .git-diff-lines { flex: 1; min-height: 0; max-height: none; }
+/* Leave space for code even when the controls wrap on a narrow or very short panel. */
+.git-changes-split .git-diff-area:has(.git-diff-notes-bar) { min-height: min(350px, calc(100% - 70px)); overflow-y: auto; scrollbar-width: thin; }
+/* The Whole file toolbar can wrap. Let a long delivery message scroll before it pushes the footer out. */
+.git-diff-area:has(.git-diff-notes-bar) .git-feedback { min-height: 2.5em; overflow-y: auto; scrollbar-width: thin; }
+.git-diff-area:has(.git-diff-notes-bar) .git-feedback .git-message { margin: 4px 8px 0; padding: 3px 8px; }
+.git-changes-split .git-diff:has(.git-diff-notes-unanchored) { min-height: 156px; }
+.git-changes-split .git-diff-notes-unanchored { max-height: min(42%, 22rem); }
 .splitter-horizontal { flex: none; height: 5px; margin: 2px 6px 4px; border-radius: 2px; background: #292d35; cursor: row-resize; touch-action: none; }
 .splitter-horizontal:hover, .splitter-horizontal:focus-visible { background: #4f88ff; outline: none; }
 .git-path-filter { box-sizing: border-box; width: 100%; margin-bottom: 3px; }
@@ -2397,7 +2404,7 @@ button:disabled {
 .git-actions button, .git-diff-head button, .git-history > button, .git-turns > button { padding: 4px 9px; font-size: 11px; }
 
 .git-diff-area { margin: 10px 6px 10px; border: 1px solid #252a33; border-radius: 6px; background: #0b0e14; min-width: 0; }
-.git-diff-head { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-bottom: 1px solid #252a33; }
+.git-diff-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 8px; border-bottom: 1px solid #252a33; }
 .git-diff-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; direction: rtl; text-align: left; }
 .git-diff-side { color: #929baa; font-size: 11px; }
 .git-diff-head .git-diff-whole-file[aria-pressed="true"] { border-color: #4f88ff; color: #a9c9ff; }
@@ -2456,12 +2463,14 @@ button:disabled {
 .git-diff-comments-stale { color: #ffb84d; }
 .git-diff-note { display: flex; flex-direction: column; gap: 6px; margin: 4px 8px 8px 24px; padding: 8px 10px; border: 1px solid #2b3a4a; border-left: 3px solid #2dd4bf; border-radius: 5px; background: #101720; font-family: system-ui, -apple-system, sans-serif; font-size: 12px; line-height: 1.45; white-space: normal; }
 .git-diff-note-stale { border-left-color: #ffb84d; }
+.git-diff-note:focus-visible { outline: 2px solid #4f88ff; }
+.git-diff-note, .git-diff-note-head > * { min-width: 0; overflow-wrap: anywhere; }
 .git-diff-note-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .git-diff-note-badge { padding: 1px 6px; border-radius: 999px; background: rgba(45, 212, 191, 0.16); color: #5eead4; font-size: 10px; font-weight: 600; letter-spacing: 0.02em; }
 .git-diff-note-range { font-size: 11px; color: #929baa; }
 .git-diff-note-title { font-weight: 600; color: #eef2f8; }
 .git-diff-note-stale-tag { padding: 1px 6px; border-radius: 999px; background: rgba(255, 184, 77, 0.15); color: #ffb84d; font-size: 10px; font-weight: 600; }
-.git-diff-note-actions { margin-left: auto; display: flex; gap: 5px; }
+.git-diff-note-actions { margin-left: auto; display: flex; flex-wrap: wrap; gap: 5px; }
 .git-diff-ask-hint { color: #bbc5d2; font: 12px/1.45 system-ui, sans-serif; white-space: normal; }
 .git-diff-note-actions button, .git-diff-note-remove-q, .git-diff-note-retry { padding: 2px 7px; font-size: 11px; }
 .git-diff-note-body { color: #dce3ee; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -2474,8 +2483,18 @@ button:disabled {
 .git-diff-note-pending { color: #ffb84d; font-style: italic; }
 .git-diff-note-msg-text { color: #e3e7ee; white-space: pre-wrap; overflow-wrap: anywhere; }
 .git-diff-note-ask-form { display: flex; flex-direction: column; gap: 6px; padding-top: 4px; }
-.git-diff-notes-unanchored { padding: 6px 8px; border-top: 1px solid #252a33; }
-.git-diff-notes-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 8px; border-top: 1px solid #252a33; font-size: 11px; color: #929baa; }
+.git-note-history, .git-reattach { display: flex; flex-direction: column; gap: 6px; }
+.git-note-history button { align-self: flex-start; padding: 2px 7px; font-size: 11px; }
+.git-reattach-range { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.git-reattach-range input { width: 7em; }
+.git-diff:has(details[open] .git-reattach) .git-diff-line::before { content: attr(data-line-number); display: inline-block; min-width: 5ch; margin-right: 8px; color: #a8b4c4; text-align: right; user-select: none; }
+.git-note-quote, .git-reattach-preview { padding: 4px 6px; background: #0b0e14; color: #bbc5d2; font: 11px/1.5 Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.git-note-quote { max-height: 6em; overflow-y: auto; }
+.git-diff-notes-unanchored { flex: 0 1 auto; min-height: 0; max-height: 32vh; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; border-top: 1px solid #252a33; scroll-padding-top: 2.4em; }
+.git-diff-notes-unanchored summary { position: sticky; top: 0; padding: 5px 8px; background: #111923; color: #c8d2e2; font-weight: 600; cursor: pointer; }
+.git-diff-notes-unanchored summary:hover { background: #192433; }
+.git-diff-notes-unanchored summary:focus-visible { outline: 2px solid #4f88ff; outline-offset: -2px; }
+.git-diff-notes-bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 8px; border-top: 1px solid #252a33; font-size: 11px; color: #929baa; }
 .git-diff-notes-bar button { padding: 4px 9px; font-size: 11px; }
 .git-diff-unanchored { flex-basis: 100%; min-width: 0; max-height: 8em; overflow-y: auto; }
 .git-diff-unanchored ul { margin: 4px 0; padding-left: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }

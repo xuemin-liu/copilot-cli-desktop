@@ -374,6 +374,21 @@ your repository under Desktop's app data.
   and a message says why: the session is busy, the box already has text, the prompt could not be recognized, or the Git tab is
   in its own window. Press Enter to send it. If you switch file or session meanwhile, nothing is submitted.
   Keys you type during this moment are passed on after the request, or shown above the terminal to copy if it could not be confirmed.
+- **Find a conversation after an edit.** A note stays with its code when Desktop can verify the original lines or
+  find a single exact match. Other conversations appear in collapsed groups below the diff. Expand a group to
+  scroll through it separately. **Outside this view** offers **Show in Whole file** when Desktop can verify the
+  original location. This jump leaves your saved view preference and any draft follow-up intact.
+- **Reattach a conversation.** Expand **Check location** for changed or ambiguous code, or **Archive · missing code**
+  for ranges that could no longer be found. Choose **Reattach**, select new or deleted lines, enter the first and last
+  line numbers and check the preview. **Confirm reattachment** keeps the explanation and conversation together.
+  After staging or unstaging, look for a group labelled with the previous side if a thread could not move with its code.
+- **Refresh notes** asks the session to explain uncovered additions. Existing notes and possible matches are skipped.
+  To update one explanation, reattach it first if needed, then choose **Regenerate** on the inline note. Questions
+  and answers stay in place. **Previous explanations** holds up to five earlier versions. At that limit Desktop
+  disables regeneration to keep every version. The same terminal checks apply as for **Add notes**. Keep this file,
+  side and view open while the CLI works. Start a new refresh if the request expires or the diff changes.
+- **Clear notes and questions** asks you to confirm the count for the current side, including hidden conversations,
+  archived notes and earlier explanations. The separate clear button for the previous side affects only that group.
 - **Ask follow-up questions inline.** Click **Ask** or **Ask follow-up** on an AI Note, type your question and press
   Enter or choose **Confirm & Send**. Ctrl+Enter (Cmd+Enter on Mac) also confirms. Shift+Enter or Alt+Enter starts
   a new line. Esc cancels the question. The same checks apply as for a line question. For other local CLIs and
@@ -395,7 +410,8 @@ your repository under Desktop's app data.
 - **When code is withheld.** The panel explains why. The helper's `current` result has `diff: null` and a
   `withheldReason` such as `whole-file-truncated` or `snapshot-mismatch`. Only a sensitive path sets `sensitive`.
   A display, verification or annotated-output limit sets `truncated`. Never guess missing anchors. Previously
-  redacted notes have no saved quote, so they cannot follow moved code by matching its text.
+  redacted notes have no saved quote. They stay on their original lines while those lines remain visible and
+  redacted. Desktop can compare a masked quote in place, but it never uses one to move a conversation automatically.
 - **Retry verification.** If Git could not read the file or the two reads disagree, choose **Rescan repositories**
   (↻) to retry even if the file has not changed. A staged copy and its modified source can share line numbers.
   In that case the helper reports `ambiguous-lines` because a note could point to either file.
@@ -550,6 +566,8 @@ error and is never opened. This is checked again before every command, not only 
 - `pnpm git:check` runs the real main process and the real bridge against throwaway repositories.
 - `pnpm git-panel:check` renders the real panel in Electron against a real service and saves screenshots under
   `test-results/git-panel/`.
+- After building, `node scripts/git-panel-check.mjs --refresh-notes` checks long threads, independent scrolling,
+  view changes, reattachment, regeneration and selective clearing with a simulated CLI response.
 - After building, run `node scripts/git-panel-app-check.mjs --questions` for local Copilot or
   `node scripts/wsl-workspace-check.mjs Rocky10 --git-questions` for WSL Copilot. Both checks use a local model fixture
   and the real reply helper for added, deleted and context lines and a follow-up. Replace `Rocky10` with your distribution.

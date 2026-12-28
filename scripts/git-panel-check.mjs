@@ -12,10 +12,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const storageOnly = process.argv.includes('--worktree-storage')
 const cursorOnly = process.argv.includes('--cursor-context')
 const navigationOnly = process.argv.includes('--change-navigation')
+const refreshNotes = process.argv.includes('--refresh-notes')
 const activeSession = process.argv.includes('--active-session')
 const wslResubscribe = process.argv.includes('--wsl-resubscribe')
 const subscriptionOnly = process.argv.includes('--subscription-recovery')
-const artifacts = resolve(navigationOnly ? 'test-results/git-change-navigation' : storageOnly ? 'test-results/git-worktree-storage' : activeSession ? 'test-results/git-active-session' : cursorOnly ? 'test-results/git-cursor-context'
+const artifacts = resolve(refreshNotes ? 'test-results/git-refresh-notes' : navigationOnly ? 'test-results/git-change-navigation' : storageOnly ? 'test-results/git-worktree-storage' : activeSession ? 'test-results/git-active-session' : cursorOnly ? 'test-results/git-cursor-context'
   : wslResubscribe ? 'test-results/git-wsl-resubscribe' : subscriptionOnly ? 'test-results/git-subscription-recovery' : 'test-results/git-panel')
 const delay = ms => new Promise(accept => setTimeout(accept, ms))
 const PROFILE = '0123456789abcdef'
@@ -70,8 +71,8 @@ if (!process.versions.electron) {
           tabs:[{id:'git',kind:'git',title:'Git'},{id:'browser',kind:'browser',title:'Browser',resource:'tool:browser',pageId:1}]}],connections:[]}}
         obscured={false} act={()=>{}}><div data-active-session={target ?? ''} data-active-profile={profile}>CLI</div></ToolPanelWorkspace>;
       return open
-        ? <><div style={{ width: '100%', minWidth: 0, display: ${navigationOnly} && tool !== 'git' ? 'none' : 'flex' }}><GitPanel active={tool === 'git'} wsl={${wslResubscribe}} toolTabId={${wslResubscribe || cursorOnly} ? "${GIT_TAB}" : undefined}
-          profileId="${PROFILE}" promptTarget={{ id: target, title: 'Main session', canSendLine: availability === 'running' || availability === 'cli-only', gitNotesReady: ${wslResubscribe} && availability === 'running' }}
+        ? <><div style={{ width: '100%', minWidth: 0, display: ${navigationOnly} && tool !== 'git' ? 'none' : 'flex' }}><GitPanel active={tool === 'git'} wsl={${wslResubscribe}} toolTabId={${wslResubscribe || cursorOnly || refreshNotes} ? "${GIT_TAB}" : undefined}
+          profileId="${PROFILE}" promptTarget={{ id: target, title: 'Main session', canSendLine: availability === 'running' || availability === 'cli-only', gitNotesReady: ${wslResubscribe || refreshNotes} && availability === 'running' }}
           onClose={() => setOpen(false)} sessionWorktreePath={sessionWorktree} /></div>
             <UnsentInput tab={{ id: 'tab-1', unsentInput: unsent }} />
             {terminal && <div style={{ width: 480, flexShrink: 0, position: 'relative' }}><TerminalPane tabId={target} active sessionProcessId={1} /></div>}</>
@@ -83,7 +84,7 @@ if (!process.versions.electron) {
   const directory = await mkdtemp(join(tmpdir(), 'git-panel-check-'))
   const env = { ...process.env, GIT_PANEL_CHECK_DIR: directory, GIT_PANEL_CHECK_ARTIFACTS: artifacts }
   delete env.ELECTRON_RUN_AS_NODE
-  const flags = process.argv.slice(2).filter(flag => ['--change-navigation', '--worktree-storage', '--cursor-context', '--active-session', '--subscription-recovery', '--wsl-resubscribe'].includes(flag))
+  const flags = process.argv.slice(2).filter(flag => ['--change-navigation', '--worktree-storage', '--cursor-context', '--active-session', '--subscription-recovery', '--wsl-resubscribe', '--refresh-notes'].includes(flag))
   const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...flags], { env, stdio: 'inherit', windowsHide: true })
   const timer = setTimeout(() => child.kill(), subscriptionOnly ? 120_000 : 360_000)
   try {
@@ -91,6 +92,7 @@ if (!process.versions.electron) {
     assert.equal(code, 0, 'Git panel check failed')
     assert.equal(JSON.parse(await readFile(join(artifacts, 'result.json'), 'utf8')).passed, true)
     console.log(navigationOnly ? 'Git Whole file change navigation passed.' : storageOnly ? 'Git panel: on-demand worktree storage, cancellation and recovery safeguards passed.' : activeSession ? 'Project tools: current-session prompt delivery, session switching, no destination UI and unavailable-session guards passed.' : cursorOnly ? 'Git cursor context: native pointer, terminal Enter, preload IPC, target isolation and invalidation passed.'
+      : refreshNotes ? 'Git panel: bounded notes, location jumps, reattachment, scoped refresh and history passed.'
       : wslResubscribe ? 'Git panel: saved WSL comments and failed write feedback survive resubscription.'
       : subscriptionOnly ? 'Git panel: navigation lifecycle and subscription recovery work in Electron.'
         : 'Git panel: repositories, changes, diffs, history, trust review, add-to-prompt, live refresh, subscription recovery and teardown all work in Electron.')
@@ -117,7 +119,8 @@ if (!process.versions.electron) {
     await writeFile(join(directory, 'gitconfig'), '[user]\n\tname = Check\n\temail = check@example.com\n[init]\n\tdefaultBranch = main\n')
     const git = (cwd, ...args) => execFileSync('git', args, { cwd, env: process.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
     // These focused checks only use alpha. Skip the unrelated history and trust fixtures.
-    for (const name of storageOnly || navigationOnly ? ['alpha'] : ['alpha', 'beta', 'gamma']) {
+    const singleRepo = storageOnly || navigationOnly || refreshNotes
+    for (const name of singleRepo ? ['alpha'] : ['alpha', 'beta', 'gamma']) {
       const repo = join(workspace, name)
       await mkdir(repo)
       git(repo, 'init', '-q')
@@ -132,7 +135,8 @@ if (!process.versions.electron) {
     const alpha = join(workspace, 'alpha')
     git(alpha, 'config', 'core.filemode', 'false')
     await writeFile(join(alpha, 'a.txt'), 'one\ntwo\npreview A\npreview B\n') // multiple changed lines for the short-window check
-    await writeFile(join(alpha, 'b.txt'), `${await readFile(join(alpha, 'b.txt'), 'utf8')}buzz\n`); git(alpha, 'add', 'b.txt') // staged change
+    const additions = refreshNotes ? Array.from({ length: 40 }, (_, i) => 'addition ' + i + '\n').join('') : ''
+    await writeFile(join(alpha, 'b.txt'), `${await readFile(join(alpha, 'b.txt'), 'utf8')}buzz\n${additions}`); git(alpha, 'add', 'b.txt') // staged change
     if (wslResubscribe) {
       await writeFile(join(alpha, 'new2.txt'), 'another match')
       await writeFile(join(alpha, 'other.txt'), 'not a match')
@@ -162,7 +166,7 @@ if (!process.versions.electron) {
       await writeFile(join(alpha, 'limited.txt'), 'first\n' + 'same\n'.repeat(4010) + 'past the limit\n')
       await writeFile(join(alpha, 'empty.txt'), '')
       await writeFile(join(alpha, 'added.txt'), Array.from({ length: 600 }, (_, i) => `added ${i + 1}\n`).join(''))
-    } else if (!storageOnly) {
+    } else if (!singleRepo) {
       git(beta, 'checkout', '-qb', 'other-tip')
       git(beta, 'commit', '--allow-empty', '-qm', 'Other branch message')
       git(join(workspace, 'gamma'), 'config', 'core.sshCommand', 'ssh -i check') // needs review
@@ -282,18 +286,23 @@ if (!process.versions.electron) {
         }] : [],
       }))
     }
-    if (wslResubscribe || activeSession || cursorOnly) {
+    if (wslResubscribe || activeSession || cursorOnly || refreshNotes) {
       window.webContents.setBackgroundThrottling(false)
       ipcMain.handle('desktop:git-line-ask', (_event, report, tabId, anchor, question) => {
         const request = { report, tabId, anchor, question, ...Promise.withResolvers() }
         lineRequests.push(request)
         return request.promise
       })
-      ipcMain.handle('desktop:git-diff-context', () => null)
+      if (!refreshNotes) ipcMain.handle('desktop:git-diff-context', () => null)
       ipcMain.handle('desktop:git-drafts-read', () => null)
       ipcMain.handle('desktop:git-drafts', (_event, _profile, _tab, data) => { drafts = data })
     }
     if (activeSession || cursorOnly) ipcMain.handle('desktop:git-notes-get', () => ({ notes: [] }))
+    let checkRefresh
+    if (refreshNotes) {
+      const { registerRefreshCheck } = await import('./git-panel-notes-check.mjs')
+      checkRefresh = await registerRefreshCheck({ ipcMain, service, directory, window, profileId: PROFILE })
+    }
     if (wslResubscribe) {
       const { GitDiffNotesService } = await import('../dist/src/main/git-diff-notes.js')
       const notes = new GitDiffNotesService({
@@ -349,7 +358,7 @@ if (!process.versions.electron) {
     await window.loadFile(join(out, 'index.html'))
 
     const ui = code => window.webContents.executeJavaScript(code)
-    const until = async (code, label, timeout = wslResubscribe || navigationOnly ? 30_000 : 12_000) => {
+    const until = async (code, label, timeout = refreshNotes ? 45_000 : wslResubscribe || navigationOnly ? 30_000 : 12_000) => {
       const end = Date.now() + timeout
       while (Date.now() < end) { if (await ui(code)) return; await delay(40) }
       const text = await ui('document.body.innerText.slice(0, 1500)')
@@ -454,10 +463,11 @@ ${point.missing}`)
 
     // 1. The panel opens on the repository with changes and lists the others.
     if (navigationOnly) await until('!!document.querySelector(".git-entry")', 'navigation repository and file list ready', 60_000)
-    else if (storageOnly) await until('!!document.querySelector(".git-tabs")', 'storage repository ready', 60_000)
+    else if (singleRepo) await until('!!document.querySelector(".git-tabs")', 'repository ready', 60_000)
     else await until('!!document.querySelector(".git-repo-selected")', 'repositories listed')
-    if (subscriptionOnly || wslResubscribe || storageOnly || navigationOnly) {
+    if (subscriptionOnly || wslResubscribe || singleRepo) {
       if (navigationOnly) await checkChangeNavigation()
+      else if (refreshNotes) results.refresh = await checkRefresh({ ui, until, click, clickByText, screenshot, replaceEditorText })
       else if (storageOnly) await checkStorage()
       else if (wslResubscribe) await checkWslResubscribe()
       else await checkSubscriptionRecovery()

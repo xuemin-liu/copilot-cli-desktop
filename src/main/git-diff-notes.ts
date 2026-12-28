@@ -3,6 +3,11 @@ import { mkdir, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { writeFileAtomic } from './atomic-file.js'
 import { diffFingerprintText, MAX_RENDERED_LINES, numberDiffLines, type NumberedDiffLine } from './git-diff-lines.js'
+import { agreesWithWhole, coversChangesOnly, GitNoteEvidence, GitNoteRows, type GitNoteFingerprint, type NoteLocation } from './git-note-anchors.js'
+import {
+  MAX_PREVIOUS_EXPLANATIONS, regenerationBlocker, type GitNoteRefresh, type GitNoteRefreshRequest,
+  type GitNoteRefreshScope, type PreviousExplanation,
+} from './git-note-refresh.js'
 import { composeLineQuestionPrompt, maskSecrets } from './git-prompt.js'
 import type { GitEntryView, GitNotesDiff, GitNotesWithheldReason, GitRepoStatusView } from './git-types.js'
 
@@ -18,6 +23,7 @@ export interface GitDiffNoteMessage {
   status?: 'pending' | 'answered' | undefined
   targetSessionId?: string | undefined
   deliveryState?: DiffNoteDeliveryState | undefined
+  anchorRevision?: number | undefined
   /** Pin a retry to the original conversation and diff. */
   recipientHash?: string | undefined
   diffHash?: string | undefined
@@ -40,6 +46,13 @@ export interface GitDiffNote {
   updatedAt: string
   stale?: boolean | undefined
   unanchored?: boolean | undefined
+  previous?: PreviousExplanation[] | undefined
+  anchor?: GitNoteFingerprint | undefined
+  revision?: number | undefined
+  anchorRevision?: number | undefined
+  /** Renderer only. A hidden range is not a change to the saved anchor. */
+  location?: NoteLocation | undefined
+  sourceStaged?: boolean | undefined
   thread: GitDiffNoteMessage[]
 }
 
@@ -51,6 +64,24 @@ export interface GitDiffNotesFileView {
   withheldReason: GitNotesWithheldReason | null
   /** A reply refresh leaves the panel's verification notice unchanged. */
   threadOnly?: true
+}
+
+export interface GitNoteRef {
+  noteId: string
+  revision: number
+}
+
+export interface GitNoteReattachment extends GitNoteRef {
+  diffHash: string
+  sourceStaged: boolean
+  side: DiffNoteSide
+  startLine: number
+  endLine: number
+}
+
+export interface GitNoteClearSelection {
+  leftovers: boolean
+  notes: GitNoteRef[]
 }
 
 export interface GitDiffContextReport {
@@ -138,7 +169,7 @@ export const MAX_NOTE_TITLE_CHARS = 120
 export const MAX_NOTE_BODY_CHARS = 8_000
 export const MAX_NOTE_QUESTION_CHARS = 2_000
 export const MAX_NOTE_REPLY_CHARS = 4_000
-export const MAX_NOTE_QUOTE_CHARS = 600
+export { MAX_NOTE_QUOTE_CHARS } from './git-note-anchors.js'
 export const MAX_ADD_BATCH = 50
 export const MAX_CURRENT_DIFF_CHARS = 80_000
 const MAX_CONTEXTS_PER_SESSION = 32
@@ -146,12 +177,29 @@ const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g
 const NOTE_ID_RE = /^n-[0-9a-f]{8,16}$/
 const QUESTION_ID_RE = /^q-[0-9a-f]{8,16}$/
 const CONTEXT_ID_RE = /^ctx-[0-9a-f]{16,32}$/
+const REFRESH_ID_RE = /^refresh-[0-9a-f]{32}$/
+const MAX_REFRESH_CONTEXTS = 32
+const REFRESH_TTL = 30 * 60_000
+const REFRESH_EXPIRED = 'The refresh request expired or the diff changed. Ask the person to refresh again.'
 
 interface StoredBucket {
   repoFolder: string
   path: string
   staged: boolean
   notes: GitDiffNote[]
+}
+
+interface ReconciledNotes {
+  target: StoredBucket
+  locations: Map<string, NoteLocation>
+  leftovers: GitDiffNote[]
+  dirty: boolean
+  uncertain: boolean
+}
+
+interface RefreshContext extends SessionDiffContext {
+  request: GitNoteRefresh
+  expires: number
 }
 
 interface StoredWorkspaceNotes {
@@ -183,10 +231,15 @@ interface SessionDiffContext {
   staged: boolean
   wholeFile: boolean
   diffHash: string
-  renderedLineLimit: number
 }
 
 interface AuthoritativeDiffSnapshot {
+  profileId: string
+  senderId: number
+  repoId: string
+  staged: boolean
+  wholeFile: boolean
+  rows: GitNoteRows
   repoFolder: string
   status: GitRepoStatusView
   repoName: string
@@ -244,94 +297,9 @@ function occupiesRange(note: GitDiffNote, kind: GitDiffNote['kind'], side: DiffN
     note.side === side && rangesOverlap(note.startLine, note.endLine, start, end)
 }
 
-function buildLineMap(lines: readonly NumberedDiffLine[], limit: number): {
-  bySideLine: Map<string, { order: number; line: NumberedDiffLine }>
-  uniqueQuotes: Map<string, { side: DiffNoteSide; startLine: number; endLine: number } | null>
-} {
-  const bySideLine = new Map<string, { order: number; line: NumberedDiffLine }>()
-  const uniqueQuotes = new Map<string, { side: DiffNoteSide; startLine: number; endLine: number } | null>()
-  const bounded = Math.min(lines.length, limit)
-  for (let order = 0; order < bounded; order++) {
-    const line = lines[order]!
-    if (line.newLine !== null) {
-      bySideLine.set(`new:${line.newLine}`, { order, line })
-    } else if (line.oldLine !== null) {
-      bySideLine.set(`old:${line.oldLine}`, { order, line })
-    }
-  }
-  // Build single-line unique quote index for re-anchoring.
-  for (const [key, item] of bySideLine) {
-    const [sideStr, lineNumStr] = key.split(':')
-    const side = sideStr as DiffNoteSide
-    const lineNum = Number(lineNumStr)
-    const masked = maskSecrets(item.line.text.replace(CONTROL_CHARS, '')).text
-    const quoteKey = `${side}:${masked.slice(0, MAX_NOTE_QUOTE_CHARS)}`
-    uniqueQuotes.set(quoteKey, uniqueQuotes.has(quoteKey) ? null : { side, startLine: lineNum, endLine: lineNum })
-  }
-  return { bySideLine, uniqueQuotes }
-}
-
-function extractRangeQuote(
-  lines: readonly NumberedDiffLine[],
-  bySideLine: ReadonlyMap<string, { order: number; line: NumberedDiffLine }>,
-  side: DiffNoteSide,
-  startLine: number,
-  endLine: number,
-  redactedKeys: ReadonlySet<string>,
-  withholdContent: boolean,
-): { valid: boolean; quote: string; redacted: boolean } {
-  const start = bySideLine.get(`${side}:${startLine}`)
-  const end = bySideLine.get(`${side}:${endLine}`)
-  if (!start || !end || start.order > end.order) return { valid: false, quote: '', redacted: false }
-  const collected: string[] = []
-  let redacted = withholdContent
-  for (let i = start.order; i <= end.order; i++) {
-    const entry = lines[i]!
-    const num = side === 'new' ? entry.newLine : (entry.newLine === null ? entry.oldLine : null)
-    if (num === null) continue
-    if (num < startLine || num > endLine) continue
-    if (redactedKeys.has(`${side}:${num}`)) redacted = true
-    collected.push(entry.text.replace(CONTROL_CHARS, ''))
-  }
-  if (collected.length === 0) return { valid: false, quote: '', redacted: false }
-  if (redacted) return { valid: true, quote: '', redacted: true }
-  const joined = maskSecrets(collected.join('\n')).text
-  return { valid: true, quote: joined.slice(0, MAX_NOTE_QUOTE_CHARS), redacted: false }
-}
-
-function findUniqueRangeQuote(
-  lines: readonly NumberedDiffLine[],
-  limit: number,
-  side: DiffNoteSide,
-  quote: string,
-  redactedKeys: ReadonlySet<string>,
-): { startLine: number; endLine: number } | null {
-  if (!quote) return null
-  const wantLines = quote.split('\n')
-  const stream: Array<{ lineNum: number; text: string }> = []
-  const bounded = Math.min(lines.length, limit)
-  for (let i = 0; i < bounded; i++) {
-    const entry = lines[i]!
-    const num = side === 'new' ? entry.newLine : (entry.newLine === null ? entry.oldLine : null)
-    if (num === null) continue
-    if (redactedKeys.has(`${side}:${num}`)) {
-      stream.push({ lineNum: num, text: '\0REDACTED\0' })
-    } else {
-      stream.push({ lineNum: num, text: maskSecrets(entry.text.replace(CONTROL_CHARS, '')).text })
-    }
-  }
-  let match: { startLine: number; endLine: number } | null = null
-  for (let i = 0; i + wantLines.length <= stream.length; i++) {
-    let ok = true
-    for (let j = 0; j < wantLines.length; j++) {
-      if (stream[i + j]!.text !== wantLines[j]) { ok = false; break }
-    }
-    if (!ok) continue
-    const candidate = { startLine: stream[i]!.lineNum, endLine: stream[i + wantLines.length - 1]!.lineNum }
-    if (match) return null // Ambiguous match
-    match = candidate
-  }
-  return match
+function advanceRevision(note: GitDiffNote, moved = false): void {
+  note.revision = (note.revision ?? 0) + 1
+  if (moved) note.anchorRevision = (note.anchorRevision ?? 0) + 1
 }
 
 function rangesOverlap(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
@@ -402,15 +370,15 @@ export function parseGitNotesRequest(value: unknown): GitDiffNotesRequest {
   }
   if (action === 'list') {
     allow(['action', 'contextId'])
-    if (obj.contextId !== undefined && (typeof obj.contextId !== 'string' || !CONTEXT_ID_RE.test(obj.contextId))) {
+    if (obj.contextId !== undefined && (typeof obj.contextId !== 'string' || (!CONTEXT_ID_RE.test(obj.contextId) && !REFRESH_ID_RE.test(obj.contextId)))) {
       throw new Error('Invalid contextId.')
     }
     return { action: 'list', ...(obj.contextId !== undefined ? { contextId: obj.contextId } : {}) }
   }
   if (action === 'add') {
     allow(['action', 'contextId', 'notes'])
-    if (typeof obj.contextId !== 'string' || !CONTEXT_ID_RE.test(obj.contextId)) {
-      throw new Error('add requires a valid contextId from current.')
+    if (typeof obj.contextId !== 'string' || (!CONTEXT_ID_RE.test(obj.contextId) && !REFRESH_ID_RE.test(obj.contextId))) {
+      throw new Error('add requires a valid contextId. For a refresh, use the supplied refresh ID.')
     }
     if (!Array.isArray(obj.notes) || obj.notes.length < 1 || obj.notes.length > MAX_ADD_BATCH) {
       throw new Error(`notes must be a non-empty array of at most ${MAX_ADD_BATCH} items.`)
@@ -484,6 +452,7 @@ export class GitDiffNotesService {
   private readonly queues = new Map<string, Promise<unknown>>()
   private readonly activeContexts = new Map<string, ActiveDiffContext>()
   private readonly sessionContexts = new Map<string, Map<string, SessionDiffContext>>()
+  private readonly refreshes = new Map<string, RefreshContext>()
   // These guards live only for the duration of an IPC send, including the wait for a paste echo.
   private readonly sending = new Set<string>()
   private contextSeq = 0
@@ -529,7 +498,21 @@ export class GitDiffNotesService {
           if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
           const b = entry as Partial<StoredBucket>
           if (typeof b.repoFolder === 'string' && typeof b.path === 'string' && typeof b.staged === 'boolean' && Array.isArray(b.notes)) {
-            buckets[k] = { repoFolder: b.repoFolder, path: b.path, staged: b.staged, notes: b.notes as GitDiffNote[] }
+            const notes = b.notes as GitDiffNote[]
+            for (const note of notes) {
+              if (note.previous === undefined) continue
+              if (!Array.isArray(note.previous) || note.previous.length > MAX_PREVIOUS_EXPLANATIONS) {
+                throw new Error('Invalid Git note history.')
+              }
+              note.previous = note.previous.map(entry => {
+                if (!entry || typeof entry.body !== 'string' || typeof entry.savedAt !== 'string') throw new Error('Invalid Git note history.')
+                return {
+                  body: maskAndClean(entry.body, MAX_NOTE_BODY_CHARS), savedAt: entry.savedAt.slice(0, 32),
+                  title: typeof entry.title === 'string' ? maskAndClean(entry.title, MAX_NOTE_TITLE_CHARS) : undefined,
+                }
+              })
+            }
+            buckets[k] = { repoFolder: b.repoFolder, path: b.path, staged: b.staged, notes }
           }
         }
       }
@@ -559,7 +542,14 @@ export class GitDiffNotesService {
   }
 
   private cloneNote(note: GitDiffNote): GitDiffNote {
-    return { ...note, thread: note.thread.map(m => ({ ...m })) }
+    return { ...note, anchor: note.anchor && { ...note.anchor }, previous: note.previous?.map(p => ({ ...p })), thread: note.thread.map(m => ({ ...m })) }
+  }
+
+  private cliNote(note: GitDiffNote): GitDiffNote {
+    const copy = this.cloneNote(note)
+    delete copy.previous
+    delete copy.anchor
+    return copy
   }
 
   private contextKey(profileId: string, toolTabId: string): string {
@@ -579,6 +569,13 @@ export class GitDiffNotesService {
     const resolved = this.deps.resolveTab(report.profileId, report.toolTabId, senderId)
     if (!resolved) return
     const key = this.contextKey(report.profileId, report.toolTabId)
+    // Clearing and reporting the same selection is normal during a reload. A real switch
+    // invalidates a delivered request even if the person switches back before the CLI responds.
+    for (const [id, ctx] of this.refreshes) {
+      if (ctx.profileId === report.profileId && ctx.toolTabId === report.toolTabId &&
+        (ctx.senderId !== senderId || ctx.repoId !== report.repoId || ctx.path !== report.path ||
+          ctx.staged !== report.staged || ctx.wholeFile !== report.wholeFile)) this.refreshes.delete(id)
+    }
     this.activeContexts.set(key, {
       senderId,
       profileId: report.profileId,
@@ -617,6 +614,7 @@ export class GitDiffNotesService {
 
   /** Clear contexts owned by a closed/reloaded renderer webContents. */
   releaseSender(senderId: number): void {
+    for (const [id, ctx] of this.refreshes) if (ctx.senderId === senderId) this.refreshes.delete(id)
     for (const [key, entry] of this.activeContexts) {
       if (entry.senderId === senderId) this.activeContexts.delete(key)
     }
@@ -628,6 +626,7 @@ export class GitDiffNotesService {
 
   /** Migration owns the files during a repair or rollback. Forget only the in-memory copy. */
   invalidateWorkspace(profileId: string): void {
+    for (const [id, ctx] of this.refreshes) if (ctx.profileId === profileId) this.refreshes.delete(id)
     this.cache.delete(profileId)
     for (const [key, entry] of this.activeContexts) {
       if (entry.profileId === profileId) this.activeContexts.delete(key)
@@ -686,12 +685,13 @@ export class GitDiffNotesService {
 
   private getSessionContext(sessionId: string, profileId: string, ownerId: string, contextId: string): SessionDiffContext | null {
     const ctx = this.sessionContexts.get(sessionId)?.get(contextId)
-    if (!ctx || ctx.profileId !== profileId) return null
-    const tab = this.deps.resolveTab(profileId, ctx.toolTabId, ctx.senderId)
-    if (!tab) return null
-    if (tab.ownerId === ownerId) return ctx
-    if (tab.ownerId === undefined && this.deps.canAccessSharedTab(sessionId, profileId)) return ctx
-    return null
+    return ctx?.profileId === profileId && this.canReadContext(ctx, ownerId) ? ctx : null
+  }
+
+  private canReadContext(ctx: SessionDiffContext, ownerId: string): boolean {
+    const tab = this.deps.resolveTab(ctx.profileId, ctx.toolTabId, ctx.senderId)
+    return !!tab && (tab.ownerId === ownerId ||
+      (tab.ownerId === undefined && this.deps.canAccessSharedTab(ctx.sessionId, ctx.profileId)))
   }
 
   private async loadAuthoritativeDiff(
@@ -707,6 +707,7 @@ export class GitDiffNotesService {
     if (!repo) throw new Error('The Git repository is no longer available.')
     const readOnce = async (known?: GitRepoStatusView) => {
       const status = known ?? await this.deps.readRepoStatus(profileId, senderId, repoId)
+      if (status.summary.folder !== repo.folder) throw new Error('The selected repository changed.')
       const entry = findEntryOnSide(status, path, staged)
       if (!entry) throw new Error('The selected file is no longer in this Git view.')
       const diff = await this.deps.readRepoDiff(profileId, senderId, repoId, entry.id, staged, wholeFile)
@@ -731,132 +732,143 @@ export class GitDiffNotesService {
     const numberedLines = kind === 'text'
       ? numberDiffLines(text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n', MAX_RENDERED_LINES + 1))
       : []
-    return { repoFolder: repo.folder, repoName: repo.name, status, viewDiff, diffHash, redactedKeys: new Set(redactedKeys), numberedLines }
+    const redactions = new Set(redactedKeys)
+    return {
+      profileId, senderId, repoId, staged, wholeFile, repoFolder: repo.folder, repoName: repo.name, status, viewDiff, diffHash,
+      redactedKeys: redactions, numberedLines, rows: new GitNoteRows(numberedLines, redactions, !!withheldReason),
+    }
   }
 
-  /** Reconcile notes for one file against its current diff and migrate only disappeared anchors on partial staging. */
-  private reconcileBucketInPlace(
-    data: StoredWorkspaceNotes,
-    snapshot: AuthoritativeDiffSnapshot,
-    path: string,
-    staged: boolean,
-    otherSidePresent: boolean | null,
-    otherSideSnapshot: AuthoritativeDiffSnapshot | null,
-  ): boolean {
-    // A failed verification says nothing about whether previously saved anchors have moved.
-    if (snapshot.viewDiff.withheldReason || snapshot.viewDiff.kind !== 'text' || snapshot.viewDiff.truncated) return false
-    let dirty = false
-    const key = fileBucketKey(snapshot.repoFolder, path, staged)
-    const otherKey = fileBucketKey(snapshot.repoFolder, path, !staged)
-    const { bySideLine } = buildLineMap(snapshot.numberedLines, MAX_RENDERED_LINES)
-
-    // 1. Reconcile existing notes on the target side.
-    const targetBucket = data.buckets[key]
-    if (targetBucket) {
-      const overlapsAnchored = (note: GitDiffNote, startLine: number, endLine: number): boolean =>
-        targetBucket.notes.some(other => other.id !== note.id && occupiesRange(other, note.kind, note.side, startLine, endLine))
-      // Reconcile currently anchored notes before attempting to re-anchor previously unanchored notes.
-      const orderedNotes = [
-        ...targetBucket.notes.filter(n => !n.unanchored),
-        ...targetBucket.notes.filter(n => n.unanchored),
-      ]
-      for (const note of orderedNotes) {
-        const current = extractRangeQuote(
-          snapshot.numberedLines, bySideLine, note.side, note.startLine, note.endLine,
-          snapshot.redactedKeys, false,
-        )
-        const canAnchorAtCurrent = current.valid && ((!note.unanchored && !note.stale) ||
-          !overlapsAnchored(note, note.startLine, note.endLine))
-        if (canAnchorAtCurrent && (note.redacted || current.quote === note.quote)) {
-          if (note.stale || note.unanchored) {
-            note.stale = false
-            note.unanchored = false
-            dirty = true
-          }
-          continue
-        }
-        if (!note.redacted && note.quote) {
-          const moved = findUniqueRangeQuote(snapshot.numberedLines, MAX_RENDERED_LINES, note.side, note.quote, snapshot.redactedKeys)
-          if (moved && !overlapsAnchored(note, moved.startLine, moved.endLine)) {
-            note.startLine = moved.startLine
-            note.endLine = moved.endLine
-            note.stale = false
-            note.unanchored = false
-            dirty = true
-            continue
-          }
-        }
-        if (canAnchorAtCurrent) {
-          if (!note.stale || note.unanchored) {
-            note.stale = true
-            note.unanchored = false
-            dirty = true
-          }
-        } else if (!note.unanchored || !note.stale) {
-          note.stale = true
-          note.unanchored = true
-          dirty = true
-        }
+  /** Read extra context only for an unresolved range. Never infer that a line is gone
+   * from a clipped Whole file view, or reuse a hidden row across Git snapshots. */
+  private async evidence(snapshot: AuthoritativeDiffSnapshot, notes: GitDiffNote[], incoming: GitDiffNote[] = []): Promise<GitNoteEvidence> {
+    const { profileId, senderId, repoId, staged, wholeFile, viewDiff, status, numberedLines, rows } = snapshot
+    const complete = viewDiff.kind === 'text' && !viewDiff.truncated && !viewDiff.withheldReason && numberedLines.length <= MAX_RENDERED_LINES
+    const whole = wholeFile || findEntryOnSide(status, viewDiff.path, staged)?.kind === 'untracked'
+    if (!complete || whole) return new GitNoteEvidence(rows, complete, complete ? rows : undefined)
+    const needWhole = incoming.some(note => !note.redacted && !coversChangesOnly(note)) ||
+      notes.some(note => !note.redacted && (note.stale || note.unanchored || !rows.matches(note)) &&
+        (!coversChangesOnly(note) || rows.find(note) === null))
+    if (needWhole) {
+      const full = await this.loadAuthoritativeDiff(profileId, senderId, repoId, viewDiff.path, staged, true, status).catch(() => null)
+      if (full && full.repoFolder === snapshot.repoFolder && full.viewDiff.entryId === viewDiff.entryId &&
+        full.viewDiff.kind === 'text' && !full.viewDiff.withheldReason && !full.viewDiff.truncated &&
+        full.numberedLines.length <= MAX_RENDERED_LINES && agreesWithWhole(snapshot, full)) {
+        return new GitNoteEvidence(rows, true, full.rows)
       }
     }
+    return new GitNoteEvidence(rows, true)
+  }
 
-    // 2. Partial-staging migration: only migrate notes from the opposite side whose anchor disappeared there
-    //    AND uniquely match a non-redacted quote here without overlapping any existing anchored note here.
-    const otherBucket = data.buckets[otherKey]
-    if (otherBucket?.notes.length) {
-      const otherMap = otherSideSnapshot && !otherSideSnapshot.viewDiff.withheldReason
-        && otherSideSnapshot.viewDiff.kind === 'text' && !otherSideSnapshot.viewDiff.truncated
-        ? buildLineMap(otherSideSnapshot.numberedLines, MAX_RENDERED_LINES).bySideLine
-        : null
-      const remainingOther: GitDiffNote[] = []
-      const targetNotes = data.buckets[key]?.notes ?? []
-      for (const note of otherBucket.notes) {
-        if (this.isSending(note)) { remainingOther.push(note); continue }
-        let disappeared = false
-        if (otherSidePresent === false) {
-          disappeared = true
-        } else if (otherSideSnapshot && otherMap) {
-          const check = extractRangeQuote(
-            otherSideSnapshot.numberedLines, otherMap, note.side, note.startLine, note.endLine,
-            otherSideSnapshot.redactedKeys, false,
-          )
-          const stillOnOther = check.valid && (note.redacted || check.quote === note.quote)
-          if (!stillOnOther) {
-            const movedOther = !note.redacted && note.quote
-              ? findUniqueRangeQuote(otherSideSnapshot.numberedLines, MAX_RENDERED_LINES, note.side, note.quote, otherSideSnapshot.redactedKeys)
-              : null
-            if (!movedOther) disappeared = true
-          }
-        }
-        if (disappeared && !note.redacted && note.quote) {
-          const matched = findUniqueRangeQuote(snapshot.numberedLines, MAX_RENDERED_LINES, note.side, note.quote, snapshot.redactedKeys)
-          const overlaps = matched
-            ? targetNotes.some(existing => occupiesRange(existing, note.kind, note.side, matched.startLine, matched.endLine))
-            : true
-          if (matched && !overlaps && targetNotes.length < MAX_NOTES_PER_FILE) {
-            if (!data.buckets[key]) {
-              data.buckets[key] = { repoFolder: snapshot.repoFolder, path, staged, notes: targetNotes }
-            }
-            targetNotes.push({
-              ...note,
-              startLine: matched.startLine,
-              endLine: matched.endLine,
-              stale: false,
-              unanchored: false,
-            })
-            dirty = true
-            continue
-          }
-        }
-        remainingOther.push(note)
+  /** The panel, CLI and question composer can each win the first read after staging.
+   * Check the other bucket before making any coverage or overlap decisions. */
+  private async reconcile(data: StoredWorkspaceNotes, snapshot: AuthoritativeDiffSnapshot): Promise<ReconciledNotes> {
+    const { profileId, senderId, repoId, repoFolder, staged, status, viewDiff } = snapshot
+    const { path } = viewDiff
+    const key = fileBucketKey(repoFolder, path, staged)
+    const otherKey = fileBucketKey(repoFolder, path, !staged)
+    const target = data.buckets[key] ?? { repoFolder, path, staged, notes: [] }
+    const other = data.buckets[otherKey]
+    const present = !!findEntryOnSide(status, path, !staged)
+    const absent = !status.truncated && !present
+    const locations = new Map<string, NoteLocation>()
+    const leftovers = absent ? other?.notes ?? [] : []
+    let dirty = false
+    let uncertain = status.truncated
+    if (viewDiff.withheldReason || viewDiff.kind !== 'text' || viewDiff.truncated) {
+      // A sensitive file can still accept questions without excerpts. Keep those
+      // conversations at their original visible coordinates, without enabling moves.
+      const sensitive = viewDiff.withheldReason === 'sensitive-path' && viewDiff.kind === 'text' && !viewDiff.truncated
+      for (const note of target.notes) {
+        if (sensitive && note.redacted && !note.stale && !note.unanchored && snapshot.rows.matches(note)) continue
+        locations.set(note.id, 'unavailable')
       }
-      if (remainingOther.length !== otherBucket.notes.length) {
-        if (remainingOther.length === 0) delete data.buckets[otherKey]
-        else otherBucket.notes = remainingOther
+      return { target, locations, leftovers, dirty, uncertain: true }
+    }
+
+    const evidence = await this.evidence(snapshot, target.notes, other?.notes)
+    const opposite = present && (other?.notes.length || target.notes.some(note => !snapshot.rows.matches(note)))
+      ? await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, !staged, false, status).catch(() => null)
+      : null
+    const source = opposite?.repoFolder === repoFolder && findEntryOnSide(status, path, !staged)?.id === opposite.viewDiff.entryId
+      ? await this.evidence(opposite, other?.notes ?? []) : null
+    const sourceUnknown = present && !source?.allChanges
+    const overlaps = (notes: GitDiffNote[], note: GitDiffNote, start: number, end: number): boolean =>
+      notes.some(other => occupiesRange(other, note.kind, note.side, start, end))
+    const accepted: GitDiffNote[] = []
+    const place = (note: GitDiffNote, start: number): void => {
+      const end = start + note.endLine - note.startLine
+      if (start !== note.startLine || note.stale || note.unanchored) {
+        note.startLine = start
+        note.endLine = end
+        note.stale = false
+        note.unanchored = false
+        advanceRevision(note, true)
+        dirty = true
+      }
+      if (!snapshot.rows.range(note.side, start, end)) locations.set(note.id, 'outside')
+      accepted.push(note)
+    }
+
+    // Reserve stable positions first, so a restored or displaced note cannot take them.
+    const unresolved: GitDiffNote[] = []
+    for (const note of target.notes) {
+      if (!note.stale && !note.unanchored && snapshot.rows.matches(note)) place(note, note.startLine)
+      else if (!note.stale && !note.unanchored && evidence.whole?.matches(note)) place(note, note.startLine)
+      else unresolved.push(note)
+    }
+    for (const note of unresolved) {
+      const match = evidence.findInSameBucket(note)
+      if (typeof match === 'number' && !this.isSending(note) &&
+        !overlaps(accepted, note, match, match + note.endLine - note.startLine)) {
+        place(note, match)
+        continue
+      }
+      let location = evidence.unresolved(note, match)
+      if (location === 'missing' && (status.truncated || sourceUnknown)) location = 'unavailable'
+      locations.set(note.id, location)
+      if (location === 'unavailable') uncertain = true
+      if (match === 'unavailable' || this.isSending(note)) continue
+      const unanchored = !(evidence.whole ?? snapshot.rows).range(note.side, note.startLine, note.endLine)
+        || overlaps(accepted, note, note.startLine, note.endLine)
+      if (!note.stale || !!note.unanchored !== unanchored) {
+        note.stale = true
+        note.unanchored = unanchored
+        advanceRevision(note)
         dirty = true
       }
     }
-    return dirty
+
+    if (other?.notes.length) {
+      if (sourceUnknown) uncertain = true
+      for (const note of [...other.notes]) {
+        if (this.isSending(note) || status.truncated) continue
+        if (!absent) {
+          if (source?.shown.matches(note)) continue
+          const remaining = source?.find(note)
+          if (remaining === 'unavailable') uncertain = true
+          if (remaining !== null) continue
+        }
+        const match = evidence.find(note)
+        if (match === 'unavailable') uncertain = true
+        if (typeof match !== 'number' || target.notes.length >= MAX_NOTES_PER_FILE ||
+          overlaps(target.notes, note, match, match + note.endLine - note.startLine)) continue
+        other.notes.splice(other.notes.indexOf(note), 1)
+        if (!other.notes.length) delete data.buckets[otherKey]
+        if (match === note.startLine && !note.stale && !note.unanchored) advanceRevision(note, true)
+        place(note, match)
+        target.notes.push(note)
+        data.buckets[key] = target
+        dirty = true
+      }
+    }
+    return { target, locations, leftovers, dirty, uncertain }
+  }
+
+  private async readReconciled(data: StoredWorkspaceNotes, snapshot: AuthoritativeDiffSnapshot) {
+    const result = await this.reconcile(data, snapshot)
+    if (result.dirty) await this.saveWorkspace(snapshot.profileId, data)
+    return result
   }
 
   /** Renderer read: get reconciled notes for a file currently open in a Git panel. */
@@ -868,6 +880,7 @@ export class GitDiffNotesService {
     staged: boolean,
     wholeFile = false,
     threadDiffHash?: string,
+    displayedHash?: string,
   ): Promise<GitDiffNotesFileView> {
     return this.enqueue(profileId, async () => {
       const repo = await this.deps.resolveRepoFolder(profileId, senderId, repoId)
@@ -881,15 +894,25 @@ export class GitDiffNotesService {
       const threadUpdate = threadDiffHash && current?.some(n => n.thread.some(m => m.diffHash === threadDiffHash))
       const snapshot = threadUpdate ? null
         : await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, staged, wholeFile).catch(() => null)
-      if (snapshot && snapshot.repoFolder === repo.folder) {
-        const otherSidePresent = !!findEntryOnSide(snapshot.status, path, !staged)
-        const opposite = otherSidePresent && other?.notes.length
-          ? await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, !staged, wholeFile, snapshot.status).catch(() => null)
-          : null
-        const dirty = this.reconcileBucketInPlace(data, snapshot, path, staged, otherSidePresent, opposite)
-        if (dirty) await this.saveWorkspace(profileId, data)
+      // A status refresh can race the renderer's separate diff read. Never present or
+      // move a conversation against a different snapshot at the same file coordinates.
+      const mismatch = snapshot && (snapshot.repoFolder !== repo.folder ||
+        (displayedHash !== undefined && displayedHash !== hashText(diffFingerprintText(snapshot.viewDiff))))
+      let locations = new Map<string, NoteLocation>()
+      let leftovers: GitDiffNote[] = []
+      if (snapshot && !mismatch) {
+        const result = await this.readReconciled(data, snapshot)
+        locations = result.locations
+        leftovers = result.leftovers
+      } else if (!threadUpdate) {
+        for (const note of current ?? []) locations.set(note.id, 'unavailable')
+        // Even a failed or non-text diff must not hide a conversation from the now absent side.
+        const status = other && (snapshot?.status ?? await this.deps.readRepoStatus(profileId, senderId, repoId).catch(() => null))
+        if (status && status.summary.folder === repo.folder && !status.truncated &&
+          findEntryOnSide(status, path, staged) && !findEntryOnSide(status, path, !staged)) leftovers = other!.notes
       }
-      const notes = (data.buckets[key]?.notes ?? []).map(n => this.cloneNote(n))
+      const notes = (data.buckets[key]?.notes ?? []).map(n => ({ ...this.cloneNote(n), location: locations.get(n.id) }))
+      for (const note of leftovers) notes.push({ ...this.cloneNote(note), sourceStaged: !staged, location: 'unavailable' })
       for (const note of notes) {
         for (const message of note.thread) if (this.sending.has(message.id)) message.sending = true
       }
@@ -898,7 +921,7 @@ export class GitDiffNotesService {
         path,
         staged,
         ...(threadUpdate ? { threadOnly: true as const } : {}),
-        withheldReason: threadUpdate ? null : snapshot ? snapshot.viewDiff.withheldReason : 'unavailable',
+        withheldReason: threadUpdate ? null : mismatch ? 'snapshot-mismatch' : snapshot ? snapshot.viewDiff.withheldReason : 'unavailable',
         notes,
       }
     })
@@ -935,41 +958,109 @@ export class GitDiffNotesService {
     })
   }
 
-  /** Renderer UI: clear all notes on one file/side. */
-  async clearFileNotesFromUi(profileId: string, senderId: number, repoId: string, path: string, staged: boolean): Promise<boolean> {
+  private checkPanel(senderId: number, report: GitDiffContextReport): void {
+    const { profileId, toolTabId, repoId, path, staged, wholeFile } = report
+    const shown = this.activeContexts.get(this.contextKey(profileId, toolTabId))
+    if (!shown || shown.senderId !== senderId || shown.repoId !== repoId || shown.path !== path
+      || shown.staged !== staged || shown.wholeFile !== wholeFile || !this.deps.resolveTab(profileId, toolTabId, senderId)) {
+      throw new Error('The open diff changed. Review the selected line and try again.')
+    }
+  }
+
+  private async verifiedDisplay(senderId: number, report: GitDiffContextReport, diffHash: string) {
+    const { profileId, repoId, path, staged, wholeFile } = report
+    this.checkPanel(senderId, report)
+    const snapshot = await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, staged, wholeFile)
+    this.checkPanel(senderId, report)
+    if (snapshot.viewDiff.withheldReason || snapshot.viewDiff.truncated || snapshot.viewDiff.kind !== 'text' ||
+      hashText(diffFingerprintText(snapshot.viewDiff)) !== diffHash) {
+      throw new Error('The displayed diff changed or could not be verified. Check the file and try again.')
+    }
+    return snapshot
+  }
+
+  /** Move the conversation itself. The renderer can select coordinates but cannot supply a quote. */
+  async reattachFromUi(senderId: number, report: GitDiffContextReport, request: unknown): Promise<void> {
+    if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('Invalid note selection.')
+    const { noteId, revision, diffHash, sourceStaged, side, startLine, endLine } = request as GitNoteReattachment
+    if (typeof noteId !== 'string' || !NOTE_ID_RE.test(noteId) || !Number.isSafeInteger(revision) || revision < 0 ||
+      typeof sourceStaged !== 'boolean' || typeof diffHash !== 'string' || (side !== 'new' && side !== 'old') ||
+      !Number.isSafeInteger(startLine) || startLine < 1 || !Number.isSafeInteger(endLine) || endLine < startLine || endLine > 1_000_000) {
+      throw new Error('Invalid note selection.')
+    }
+    const { profileId, path, staged } = report
+    return this.enqueue(profileId, async () => {
+      const snapshot = await this.verifiedDisplay(senderId, report, diffHash)
+      const { repoFolder, rows } = snapshot
+      const range = rows.range(side, startLine, endLine)
+      if (!range?.anchor) throw new Error('Choose a continuous, visible range without hidden or redacted lines.')
+      const data = await this.loadWorkspace(profileId)
+      const { target, leftovers } = await this.reconcile(data, snapshot)
+      this.checkPanel(senderId, report)
+      const moving = staged !== sourceStaged
+      const source = moving ? leftovers : target.notes
+      const note = source.find(n => n.id === noteId)
+      if (!note || (note.revision ?? 0) !== revision) throw new Error('The conversation changed. Review the note and try again.')
+      if (this.isSending(note)) throw new Error('Wait for the question to finish sending before reattaching it.')
+      if (target.notes.some(n => n !== note && occupiesRange(n, note.kind, side, startLine, endLine))) {
+        throw new Error('Another note or question is already attached to this range.')
+      }
+      if (moving) {
+        if (target.notes.length >= MAX_NOTES_PER_FILE) throw new Error('The notes limit for this file has been reached.')
+        source.splice(source.indexOf(note), 1)
+        if (!source.length) delete data.buckets[fileBucketKey(repoFolder, path, sourceStaged)]
+        data.buckets[fileBucketKey(repoFolder, path, staged)] = target
+        target.notes.push(note)
+      }
+      Object.assign(note, range, { side, startLine, endLine, stale: false, unanchored: false, updatedAt: new Date().toISOString() })
+      advanceRevision(note, true)
+      await this.saveWorkspace(profileId, data)
+      this.deps.onChanged?.({ profileId, repoFolder, path, staged })
+    })
+  }
+
+  /** A confirmation only covers the exact bucket contents that the person saw. */
+  async clearFileNotesFromUi(profileId: string, senderId: number, repoId: string, path: string, staged: boolean, selection?: GitNoteClearSelection): Promise<boolean> {
     return this.enqueue(profileId, async () => {
       const repo = await this.deps.resolveRepoFolder(profileId, senderId, repoId)
       if (!repo) return false
       const data = await this.loadWorkspace(profileId)
-      const key = fileBucketKey(repo.folder, path, staged)
-      if (!data.buckets[key]) return false
-      this.assertRemovable(data.buckets[key].notes)
+      const sourceStaged = selection?.leftovers ? !staged : staged
+      const key = fileBucketKey(repo.folder, path, sourceStaged)
+      const bucket = data.buckets[key]
+      if (!bucket) return false
+      this.assertRemovable(bucket.notes)
+      if (selection !== undefined) {
+        if (!selection || typeof selection.leftovers !== 'boolean' || !Array.isArray(selection.notes) ||
+          selection.notes.length !== bucket.notes.length || bucket.notes.some((note, index) =>
+            selection.notes[index]?.noteId !== note.id || selection.notes[index]?.revision !== (note.revision ?? 0))) {
+          throw new Error('The conversations changed. Check the count before clearing them.')
+        }
+        if (selection.leftovers) {
+          const status = await this.deps.readRepoStatus(profileId, senderId, repoId)
+          if (status.truncated || status.summary.folder !== repo.folder || !findEntryOnSide(status, path, staged) ||
+            findEntryOnSide(status, path, sourceStaged)) throw new Error('The staged files changed. Review the conversations again.')
+        }
+      }
       delete data.buckets[key]
       await this.saveWorkspace(profileId, data)
-      this.deps.onChanged?.({ profileId, repoFolder: repo.folder, path, staged })
+      this.deps.onChanged?.({ profileId, repoFolder: repo.folder, path, staged: sourceStaged })
       return true
     })
   }
 
   /** A line question uses this panel's selection, even when another Git tab would win a CLI 'current' lookup. */
   async prepareLineQuestion(senderId: number, report: GitDiffContextReport, anchor: unknown, question: unknown): Promise<string> {
-    const { profileId, toolTabId, repoId, path, staged, wholeFile } = report
+    const { profileId, repoId, path, staged, wholeFile } = report
     if (!anchor || typeof anchor !== 'object' || Array.isArray(anchor)) throw new Error('Invalid diff line.')
     const { side, line, order, quote } = anchor as Partial<GitLineAnchor>
     if ((side !== 'old' && side !== 'new') || typeof line !== 'number' || !Number.isSafeInteger(line) || line < 1
       || typeof order !== 'number' || !Number.isInteger(order) || order < 0 || order >= MAX_RENDERED_LINES
       || typeof quote !== 'string' || quote.length > 512 * 1024 || typeof question !== 'string'
       || !question.trim() || question.length > MAX_NOTE_QUESTION_CHARS) throw new Error('Invalid line question.')
-    const checkPanel = (): void => {
-      const shown = this.activeContexts.get(this.contextKey(profileId, toolTabId))
-      if (!shown || shown.senderId !== senderId || shown.repoId !== repoId || shown.path !== path
-        || shown.staged !== staged || shown.wholeFile !== wholeFile || !this.deps.resolveTab(profileId, toolTabId, senderId)) {
-        throw new Error('The open diff changed. Review the selected line and try again.')
-      }
-    }
-    checkPanel()
+    this.checkPanel(senderId, report)
     const snapshot = await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, staged, wholeFile)
-    checkPanel()
+    this.checkPanel(senderId, report)
     const selected = snapshot.numberedLines[order]
     if (!selected || selected.text !== quote || (selected.newLine === null ? 'old' : 'new') !== side
       || (selected.newLine ?? selected.oldLine) !== line) {
@@ -1012,14 +1103,9 @@ export class GitDiffNotesService {
       const { repoFolder, repoName } = snapshot
       const data = await this.loadWorkspace(profileId)
       const key = fileBucketKey(repoFolder, path, staged)
-      const otherSidePresent = !!findEntryOnSide(snapshot.status, path, !staged)
-      const other = otherSidePresent && data.buckets[fileBucketKey(repoFolder, path, !staged)]?.notes.length
-        ? await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, !staged, wholeFile, snapshot.status) : null
-      this.reconcileBucketInPlace(data, snapshot, path, staged, otherSidePresent, other)
-      const bucket = data.buckets[key] ??= { repoFolder, path, staged, notes: [] }
-      const { bySideLine } = buildLineMap(snapshot.numberedLines, MAX_RENDERED_LINES)
-      const range = (side: DiffNoteSide, start: number, end: number) =>
-        extractRangeQuote(snapshot.numberedLines, bySideLine, side, start, end, snapshot.redactedKeys, !!snapshot.viewDiff.withheldReason)
+      const { target: bucket } = await this.readReconciled(data, snapshot)
+      data.buckets[key] = bucket
+      const range = (side: DiffNoteSide, start: number, end: number) => snapshot.rows.range(side, start, end)
       const now = new Date().toISOString()
       let note: GitDiffNote | undefined
       if (target.kind === 'line') {
@@ -1028,20 +1114,20 @@ export class GitDiffNotesService {
           throw new Error(`Cannot ask about this line because the diff could not be verified (${withheldReason}).`)
         }
         const { side, line } = target
-        if (bySideLine.get(`${side}:${line}`)?.line.text !== target.text) {
+        if (snapshot.rows.line(side, line)?.text !== target.text) {
           throw new Error('This line is no longer in the displayed diff. Check the selection and try again.')
         }
         const matches = bucket.notes.filter(n => !n.stale && !n.unanchored && n.side === side &&
-          n.startLine === line && n.endLine === line)
+          n.startLine === line && n.endLine === line && snapshot.rows.matches(n))
         note = matches.find(n => n.kind === 'question') ?? matches[0]
         if (!note) {
           if (bucket.notes.length >= MAX_NOTES_PER_FILE || this.totalNotes(data) >= MAX_NOTES_PER_WORKSPACE) {
             throw new Error('The notes limit has been reached. Remove a note or question and try again.')
           }
-          const { quote, redacted } = range(side, line, line)
+          const { quote, redacted, anchor } = range(side, line, line)!
           note = {
             id: `n-${randomBytes(8).toString('hex')}`, kind: 'question', side, startLine: line, endLine: line,
-            quote, redacted, body: '', createdAt: now, updatedAt: now, thread: [],
+            quote, redacted, anchor, body: '', createdAt: now, updatedAt: now, thread: [],
           }
           bucket.notes.push(note)
         }
@@ -1051,7 +1137,7 @@ export class GitDiffNotesService {
         if (target.kind === 'note' && target.manual && note.kind === 'question') throw new Error('Line questions require docked Copilot.')
       }
       const anchor = range(note.side, note.startLine, note.endLine)
-      if (note.stale || note.unanchored || !anchor.valid || (!anchor.redacted && !note.redacted && anchor.quote !== note.quote)) {
+      if (note.stale || note.unanchored || !anchor || (!anchor.redacted && !snapshot.rows.matches(note))) {
         throw new Error('The code for this thread changed. Select a current line to ask a question.')
       }
       if (this.isSending(note)) throw new Error('A question is already being sent on this line.')
@@ -1059,6 +1145,7 @@ export class GitDiffNotesService {
       if (target.kind === 'retry') {
         const previous = note.thread.find(m => m.id === target.questionId && m.role === 'user')
         if (!previous || previous.status !== 'pending' || previous.deliveryState !== 'prepared' ||
+          (previous.anchorRevision ?? 0) !== (note.anchorRevision ?? 0) ||
           previous.targetSessionId !== tabId || previous.recipientHash !== recipientHash || previous.diffHash !== input.diffHash) {
           throw new Error('Only an unconfirmed question on its original diff and session can be retried.')
         }
@@ -1073,10 +1160,11 @@ export class GitDiffNotesService {
         }
         message = {
           id: `q-${randomBytes(8).toString('hex')}`, role: 'user', text: cleaned, createdAt: now, status: 'pending',
-          targetSessionId: tabId, recipientHash, diffHash: input.diffHash,
+          targetSessionId: tabId, recipientHash, diffHash: input.diffHash, anchorRevision: note.anchorRevision ?? 0,
           deliveryState: target.kind === 'note' && target.manual ? 'manual' : 'prepared',
         }
         note.thread.push(message)
+        advanceRevision(note)
         note.updatedAt = now
         await this.saveWorkspace(profileId, data)
       }
@@ -1112,7 +1200,8 @@ export class GitDiffNotesService {
       const bucket = data.buckets[fileBucketKey(repoFolder, path, staged)]
       const note = bucket?.notes.find(n => n.id === noteId)
       const msg = note?.thread.find(m => m.id === questionId && m.role === 'user')
-      if (!msg || msg.deliveryState === 'submitted') return
+      if (!note || !msg || msg.deliveryState === 'submitted') return
+      advanceRevision(note)
       msg.deliveryState = 'submitted'
       // Enter was already written. Even if the disk write fails, this session must never offer another send.
       this.cache.set(profileId, this.cloneWorkspace(data))
@@ -1143,6 +1232,7 @@ export class GitDiffNotesService {
     const before = note.thread.length
     note.thread = note.thread.filter(m => !(m.id === questionId && m.role === 'user' && m.status === 'pending'))
     if (note.thread.length === before) return false
+    advanceRevision(note)
     if (note.kind === 'question' && note.thread.length === 0 && bucket) {
       bucket.notes = bucket.notes.filter(n => n.id !== noteId)
       if (!bucket.notes.length) delete data.buckets[fileBucketKey(repoFolder, path, staged)]
@@ -1152,9 +1242,167 @@ export class GitDiffNotesService {
     return true
   }
 
+  private refreshScope(contextId: string, request: GitNoteRefresh, view: ReconciledNotes, snapshot: AuthoritativeDiffSnapshot): GitNoteRefreshScope {
+    if (request.mode === 'uncovered') {
+      if (view.uncertain || snapshot.numberedLines.length > MAX_RENDERED_LINES) {
+        throw new Error('Some note locations could not be verified. Check both staging views before refreshing notes.')
+      }
+      return { contextId, mode: 'uncovered' }
+    }
+    const note = view.target.notes.find(n => n.id === request.noteId)
+    if (!note || request.revision !== (note.revision ?? 0)) throw new Error('The note changed. Ask the person to refresh again.')
+    const reason = regenerationBlocker(note)
+    if (reason) throw new Error(reason)
+    if (this.isSending(note) || view.locations.has(note.id) || !snapshot.rows.matches(note)) {
+      throw new Error('This range cannot be verified. Reattach the note before regenerating it.')
+    }
+    return { contextId, mode: 'regenerate', noteId: note.id, side: note.side, startLine: note.startLine, endLine: note.endLine }
+  }
+
+  /** The CLI receives an opaque ID, not permission to choose which explanation to replace. */
+  async prepareRefresh(senderId: number, report: GitDiffContextReport, sessionId: string, ownerId: string, raw: unknown) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid refresh request.')
+    const input = raw as GitNoteRefreshRequest
+    if (typeof input.diffHash !== 'string' || !/^[0-9a-f]{64}$/.test(input.diffHash) ||
+      (input.mode !== 'uncovered' && (input.mode !== 'regenerate' || typeof input.noteId !== 'string' || !NOTE_ID_RE.test(input.noteId)
+        || !Number.isSafeInteger(input.revision) || input.revision < 0))) throw new Error('Invalid refresh request.')
+    const request: GitNoteRefresh = input.mode === 'uncovered' ? { mode: input.mode }
+      : { mode: input.mode, noteId: input.noteId, revision: input.revision }
+    const { profileId } = report
+    return this.enqueue(profileId, async () => {
+      const snapshot = await this.verifiedDisplay(senderId, report, input.diffHash)
+      const view = await this.readReconciled(await this.loadWorkspace(profileId), snapshot)
+      const id = 'refresh-' + randomBytes(16).toString('hex')
+      const scope = this.refreshScope(id, request, view, snapshot)
+      this.checkPanel(senderId, report)
+      const { repoFolder, repoName, diffHash } = snapshot
+      const ctx = { ...report, id, senderId, sessionId, repoFolder, repoName, diffHash, request, expires: Date.now() + REFRESH_TTL }
+      if (!this.canReadContext(ctx, ownerId) || this.openDiffMatches(sessionId, ownerId, senderId, report) !== 'same') {
+        throw new Error('The open diff changed.')
+      }
+      this.refreshes.set(id, ctx)
+      while (this.refreshes.size > MAX_REFRESH_CONTEXTS) this.refreshes.delete(this.refreshes.keys().next().value!)
+      return { scope, revoke: () => this.refreshes.delete(id) }
+    })
+  }
+
+  private checkRefresh(ctx: RefreshContext, ownerId: string): void {
+    const expire = (): never => {
+      this.refreshes.delete(ctx.id)
+      throw new Error(REFRESH_EXPIRED)
+    }
+    if (this.refreshes.get(ctx.id) !== ctx || Date.now() >= ctx.expires || !this.canReadContext(ctx, ownerId)) expire()
+    const same = this.openDiffMatches(ctx.sessionId, ownerId, ctx.senderId, ctx)
+    if (same === 'missing') throw new Error('The Git panel may be reloading. Try the same refresh ID again.')
+    if (same !== 'same') expire()
+  }
+
+  private async useRefresh(sessionId: string, profileId: string, ownerId: string, id: string, items?: GitDiffNoteDraftInput[]) {
+    const ctx = this.refreshes.get(id)
+    if (!ctx || ctx.sessionId !== sessionId || ctx.profileId !== profileId) throw new Error(REFRESH_EXPIRED)
+    this.checkRefresh(ctx, ownerId)
+    const { senderId, repoId, path, staged, wholeFile, repoFolder } = ctx
+    const snapshot = await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, staged, wholeFile)
+    if (snapshot.repoFolder !== repoFolder || snapshot.diffHash !== ctx.diffHash || snapshot.viewDiff.withheldReason ||
+      snapshot.viewDiff.kind !== 'text' || snapshot.viewDiff.truncated) {
+      this.refreshes.delete(id)
+      throw new Error(REFRESH_EXPIRED)
+    }
+    const data = await this.loadWorkspace(profileId)
+    const view = await this.readReconciled(data, snapshot)
+    this.checkRefresh(ctx, ownerId)
+    const scope = this.refreshScope(id, ctx.request, view, snapshot)
+    const annotated = annotateDiffForCli(snapshot.numberedLines, MAX_RENDERED_LINES, snapshot.redactedKeys, false)
+    const visible = annotated.truncated
+      ? new GitNoteRows(snapshot.numberedLines.slice(0, annotated.text ? annotated.text.split('\n').length : 0), snapshot.redactedKeys, false)
+      : snapshot.rows
+    if (scope.mode === 'regenerate' && !visible.range(scope.side, scope.startLine, scope.endLine)) {
+      throw new Error('The range is beyond the Git notes prompt limit. Try the changes-only view.')
+    }
+    if (!items) {
+      return {
+        open: true, contextId: id, repoFolder, path, staged, wholeFile, refresh: scope, diff: annotated.text,
+        truncated: annotated.truncated, notes: view.target.notes.map(note => this.cliNote(note)),
+      }
+    }
+    if (scope.mode === 'uncovered') return this.addNotes(data, snapshot, view, items, visible)
+
+    const item = items[0]!
+    if (items.length !== 1 || item.side !== scope.side || item.startLine !== scope.startLine || item.endLine !== scope.endLine) {
+      throw new Error('Regenerate requires exactly the selected range. Do not add other notes.')
+    }
+    const note = view.target.notes.find(n => n.id === scope.noteId)!
+    const body = maskAndClean(item.body, MAX_NOTE_BODY_CHARS)
+    if (!body) throw new Error('An explanation cannot be empty.')
+    const now = new Date().toISOString()
+    const previous = { title: note.title, body: note.body, savedAt: now }
+    note.previous = [...note.previous ?? [], previous]
+    note.title = item.title ? maskAndClean(item.title, MAX_NOTE_TITLE_CHARS) : undefined
+    note.body = body
+    note.updatedAt = now
+    Object.assign(note, visible.range(note.side, note.startLine, note.endLine))
+    advanceRevision(note)
+    await this.saveWorkspace(profileId, data)
+    this.refreshes.delete(id)
+    this.deps.onChanged?.({ profileId, repoFolder, path, staged })
+    return { repoFolder, path, staged, regenerated: this.cliNote(note) }
+  }
+
+  private async addNotes(data: StoredWorkspaceNotes, snapshot: AuthoritativeDiffSnapshot, view: ReconciledNotes,
+    items: GitDiffNoteDraftInput[], uncovered?: GitNoteRows) {
+    const { profileId, repoFolder, staged, viewDiff: { path } } = snapshot
+    const bucket = view.target
+    const added: GitDiffNote[] = []
+    const skipped: Array<{ side: DiffNoteSide; startLine: number; endLine: number; reason: string; existingNoteId?: string }> = []
+    let workspaceTotal = this.totalNotes(data)
+    const unresolved = [...bucket.notes.filter(n => n.stale || n.unanchored || view.locations.has(n.id)), ...view.leftovers]
+      .filter(n => !n.kind)
+
+    for (const item of items) {
+      const { side, startLine, endLine } = item
+      const skip = (reason: string, note?: GitDiffNote): void => {
+        skipped.push({ side, startLine, endLine, reason, ...(note && { existingNoteId: note.id }) })
+      }
+      const range = (uncovered ?? snapshot.rows).range(side, startLine, endLine)
+      if (!range) { skip('invalid-line-range'); continue }
+      if (uncovered && (side !== 'new' || !range.anchor?.changesOnly)) { skip('not-an-uncovered-addition'); continue }
+      const overlap = bucket.notes.find(n => occupiesRange(n, undefined, side, startLine, endLine))
+      if (overlap) { skip('already-noted', overlap); continue }
+      const changed = bucket.notes.find(n => !n.kind && n.stale && !n.unanchored && n.side === side &&
+        rangesOverlap(n.startLine, n.endLine, startLine, endLine))
+      if (changed) { skip('changed-note-reattach-first', changed); continue }
+      if (uncovered) {
+        const possible = unresolved.find(n => uncovered.possibleOverlap(n, startLine, endLine))
+        if (possible) { skip('possible-match-reattach-first', possible); continue }
+      }
+      if (bucket.notes.length >= MAX_NOTES_PER_FILE || workspaceTotal >= MAX_NOTES_PER_WORKSPACE) { skip('limit-reached'); continue }
+      const body = maskAndClean(item.body, MAX_NOTE_BODY_CHARS)
+      if (!body) { skip('empty-body'); continue }
+      const title = item.title ? maskAndClean(item.title, MAX_NOTE_TITLE_CHARS) : undefined
+      const now = new Date().toISOString()
+      const created: GitDiffNote = {
+        id: 'n-' + randomBytes(8).toString('hex'), side, startLine, endLine, ...range, ...(title ? { title } : {}),
+        body, createdAt: now, updatedAt: now, stale: false, unanchored: false, thread: [],
+      }
+      bucket.notes.push(created)
+      added.push(this.cliNote(created))
+      workspaceTotal++
+    }
+    if (added.length > 0) {
+      data.buckets[fileBucketKey(repoFolder, path, staged)] = bucket
+      await this.saveWorkspace(profileId, data)
+      this.deps.onChanged?.({ profileId, repoFolder, path, staged })
+    }
+    return { repoFolder, path, staged, added, skipped }
+  }
+
   /** CLI bridge entry point (shared by Host HTTP `/git-notes` and WSL socket relay). */
   async handleCliRequest(sessionId: string, profileId: string, ownerId: string, rawRequest: unknown): Promise<unknown> {
     const request = parseGitNotesRequest(rawRequest)
+    if ((request.action === 'list' || request.action === 'add') && request.contextId && REFRESH_ID_RE.test(request.contextId)) {
+      const id = request.contextId
+      return this.enqueue(profileId, () => this.useRefresh(sessionId, profileId, ownerId, id, request.action === 'add' ? request.notes : undefined))
+    }
 
     if (request.action === 'current') {
       const active = this.resolveSessionActiveContext(sessionId, profileId, ownerId)
@@ -1166,8 +1414,7 @@ export class GitDiffNotesService {
           profileId, active.senderId, active.repoId, active.path, active.staged, active.wholeFile,
         )
         const data = await this.loadWorkspace(profileId)
-        const dirty = this.reconcileBucketInPlace(data, snapshot, active.path, active.staged, null, null)
-        if (dirty) await this.saveWorkspace(profileId, data)
+        await this.readReconciled(data, snapshot)
         const contextId = `ctx-${randomBytes(12).toString('hex')}`
         this.rememberSessionContext({
           id: contextId,
@@ -1182,7 +1429,6 @@ export class GitDiffNotesService {
           staged: active.staged,
           wholeFile: active.wholeFile,
           diffHash: snapshot.diffHash,
-          renderedLineLimit: MAX_RENDERED_LINES,
         })
         const bucket = data.buckets[fileBucketKey(snapshot.repoFolder, active.path, active.staged)]
         const { withheldReason } = snapshot.viewDiff
@@ -1202,7 +1448,7 @@ export class GitDiffNotesService {
           withheldReason,
           truncated: annotated.truncated || snapshot.viewDiff.truncated || withheldReason === 'whole-file-truncated',
           diff: annotated.text,
-          notes: (bucket?.notes ?? []).map(n => this.cloneNote(n)),
+          notes: (bucket?.notes ?? []).map(n => this.cliNote(n)),
         }
       })
     }
@@ -1228,7 +1474,7 @@ export class GitDiffNotesService {
           repoFolder: target.repoFolder,
           path: target.path,
           staged: target.staged,
-          notes: (bucket?.notes ?? []).map(n => this.cloneNote(n)),
+          notes: (bucket?.notes ?? []).map(n => this.cliNote(n)),
         }
       })
     }
@@ -1252,82 +1498,15 @@ export class GitDiffNotesService {
         if (withheldReason && withheldReason !== 'sensitive-path') {
           throw new Error(`Cannot add notes because the diff could not be verified (${withheldReason}).`)
         }
-        if (snapshot.diffHash !== ctx.diffHash) {
+        if (snapshot.repoFolder !== ctx.repoFolder || snapshot.diffHash !== ctx.diffHash) {
           throw new Error('The diff content changed since current was read. Call current again before adding notes.')
         }
         if (snapshot.viewDiff.kind !== 'text') {
           throw new Error('Notes can only be attached to text diffs.')
         }
         const data = await this.loadWorkspace(profileId)
-        this.reconcileBucketInPlace(data, snapshot, ctx.path, ctx.staged, null, null)
-        const key = fileBucketKey(snapshot.repoFolder, ctx.path, ctx.staged)
-        const bucket = data.buckets[key] ?? { repoFolder: snapshot.repoFolder, path: ctx.path, staged: ctx.staged, notes: [] }
-        const { bySideLine } = buildLineMap(snapshot.numberedLines, ctx.renderedLineLimit)
-        const added: GitDiffNote[] = []
-        const skipped: Array<{ side: DiffNoteSide; startLine: number; endLine: number; reason: string; existingNoteId?: string }> = []
-        let workspaceTotal = this.totalNotes(data)
-
-        for (const item of request.notes) {
-          const range = extractRangeQuote(
-            snapshot.numberedLines, bySideLine, item.side, item.startLine, item.endLine,
-            snapshot.redactedKeys, !!withheldReason,
-          )
-          if (!range.valid) {
-            skipped.push({ side: item.side, startLine: item.startLine, endLine: item.endLine, reason: 'invalid-line-range' })
-            continue
-          }
-          const existingOverlap = bucket.notes.find(
-            n => occupiesRange(n, undefined, item.side, item.startLine, item.endLine),
-          )
-          if (existingOverlap) {
-            skipped.push({
-              side: item.side, startLine: item.startLine, endLine: item.endLine,
-              reason: 'already-noted', existingNoteId: existingOverlap.id,
-            })
-            continue
-          }
-          if (bucket.notes.length >= MAX_NOTES_PER_FILE || workspaceTotal >= MAX_NOTES_PER_WORKSPACE) {
-            skipped.push({ side: item.side, startLine: item.startLine, endLine: item.endLine, reason: 'limit-reached' })
-            continue
-          }
-          const body = maskAndClean(item.body, MAX_NOTE_BODY_CHARS)
-          if (!body) {
-            skipped.push({ side: item.side, startLine: item.startLine, endLine: item.endLine, reason: 'empty-body' })
-            continue
-          }
-          const title = item.title ? maskAndClean(item.title, MAX_NOTE_TITLE_CHARS) : undefined
-          const now = new Date().toISOString()
-          const created: GitDiffNote = {
-            id: `n-${randomBytes(4).toString('hex')}`,
-            side: item.side,
-            startLine: item.startLine,
-            endLine: item.endLine,
-            quote: range.quote,
-            redacted: range.redacted,
-            ...(title ? { title } : {}),
-            body,
-            createdAt: now,
-            updatedAt: now,
-            stale: false,
-            unanchored: false,
-            thread: [],
-          }
-          bucket.notes.push(created)
-          added.push(this.cloneNote(created))
-          workspaceTotal++
-        }
-        if (added.length > 0) {
-          data.buckets[key] = bucket
-          await this.saveWorkspace(profileId, data)
-          this.deps.onChanged?.({ profileId, repoFolder: snapshot.repoFolder, path: ctx.path, staged: ctx.staged })
-        }
-        return {
-          repoFolder: snapshot.repoFolder,
-          path: ctx.path,
-          staged: ctx.staged,
-          added,
-          skipped,
-        }
+        const view = await this.readReconciled(data, snapshot)
+        return this.addNotes(data, snapshot, view, request.notes)
       })
     }
 
@@ -1379,6 +1558,7 @@ export class GitDiffNotesService {
           replyToId: targetQuestion.id,
         }
         matchedNote.thread.push(replyMsg)
+        advanceRevision(matchedNote)
         matchedNote.updatedAt = now
         await this.saveWorkspace(profileId, data)
         this.deps.onChanged?.({

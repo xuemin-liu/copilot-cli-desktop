@@ -912,9 +912,10 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           setQuestionDiff(text, beforeRead) {
             const entry = { id: 'entry-1', kind: 'changed', path: 'src/a.ts', originalPath: null };
             const deps = gitDiffNotes().deps;
-            deps.readRepoStatus = async () => {
+            deps.readRepoStatus = async (profileId, senderId, repoId) => {
               await beforeRead?.()
-              return { unstaged: [entry], staged: [], untracked: [], conflicted: [] }
+              const summary = await deps.resolveRepoFolder(profileId, senderId, repoId)
+              return { summary, truncated: false, unstaged: [entry], staged: [], untracked: [], conflicted: [] }
             };
             deps.readRepoDiff = async () => ({ entryId: entry.id, kind: 'text', path: entry.path, truncated: false, text,
                 withheldReason: null, redactedKeys: [] });
@@ -11840,6 +11841,30 @@ for (const where of ['host', 'wsl'] as const) {
       assert.deepEqual(spawn.written.slice(1), abort ? [] : ['\r'])
     }))
   }
+
+  test(`Refresh notes binds the visible file, preserves drafts and validates reattachment (${where})`, async () => fixture(async (h, directory) => {
+    const { id, spawn, report, line, read } = await notesPanel(h, directory)
+    const noteId = await h.seedNote(id, report.profileId)
+    const refresh = (diffHash: string) => h.request<GitNotesRequestOutcome>('desktop:git-notes-request', report, id,
+      { mode: 'regenerate', revision: 0, noteId, diffHash })
+    await assert.rejects(refresh('0'.repeat(64)), /changed or could not be verified/)
+    assert.deepEqual(spawn.written, [])
+    await h.request('desktop:write-tab', id, 'existing draft')
+    const manual = await refresh(line.diffHash)
+    assert.ok(manual.result === 'paste')
+    assert.equal(manual.reason, 'draft')
+    assert.match(manual.prompt, /list refresh-[a-f0-9]{32}/)
+    assert.ok(manual.prompt.includes(noteId))
+    assert.deepEqual(spawn.written, ['existing draft'])
+    const selection = { noteId, revision: 0, diffHash: line.diffHash, sourceStaged: false, side: 'new', startLine: 2, endLine: 2 }
+    await assert.rejects(h.request('desktop:git-notes-reattach', { ...report, path: 'other.ts' }, selection), /open diff changed/)
+    await h.request('desktop:git-notes-reattach', report, selection)
+    const note = (await read()).notes[0]!
+    assert.equal(note.startLine, 2)
+    assert.equal(note.id, noteId)
+    await assert.rejects(refresh(line.diffHash), /note changed/)
+    assert.deepEqual(spawn.written, ['existing draft'])
+  }))
 
   test(`Add notes types and submits the request itself (${where})`, async () => fixture(async (h, directory) => {
     const { id, spawn, ask, typed, echo } = await notesPanel(h, directory)

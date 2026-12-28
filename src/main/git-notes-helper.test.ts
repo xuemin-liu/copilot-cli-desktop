@@ -314,3 +314,25 @@ test('GIT_NOTES_HELPER_PS accepts add payloads without action and preserves UTF-
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('refresh prompts use the scoped list and add pair on every bridge', () => {
+  const contextId = 'refresh-' + 'b'.repeat(32)
+  for (const platform of ['win32', 'linux'] as const) for (const wsl of [true, false]) {
+    const base = { repoName: 'demo', path: 'src/a.ts', folder: '/home/u/repo', staged: false, wsl, platform }
+    const prompt = composeAddDiffNotesPrompt({ ...base, refresh: { mode: 'uncovered', contextId } })
+    assert.ok(prompt.includes('list ' + contextId))
+    assert.ok(prompt.includes('"contextId":"' + contextId + '"'))
+    assert.equal(prompt.includes('powershell.exe'), !wsl && platform === 'win32')
+    assert.match(prompt, /only uncovered added lines/)
+    assert.doesNotMatch(prompt, /HELPER" current/)
+    const single = composeAddDiffNotesPrompt({ ...base, refresh: { mode: 'regenerate', contextId,
+      noteId: 'n-12345678', side: 'old', startLine: 9, endLine: 12 } })
+    assert.match(single, /only the explanation for n-12345678.*side "old", startLine 9 and endLine 12/)
+    assert.match(single, /Never substitute a context/)
+    assert.ok(single.length <= PROMPT_BUDGET)
+  }
+  for (const guide of [gitNotesInstructions('win32'), gitNotesInstructions('linux'), WSL_GIT_NOTES_GUIDE]) {
+    assert.match(guide, /list REFRESH_ID.*contextId to add/)
+    assert.match(guide, /changed-note-reattach-first/)
+  }
+})

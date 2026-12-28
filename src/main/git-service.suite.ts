@@ -4262,7 +4262,10 @@ shardedTest('Host Git notes verify staged edits beyond the whole-file preview', 
   assert.equal(preview.truncated, true)
   assert.ok(Buffer.byteLength(preview.text) <= 512 * 1024)
   assert.doesNotMatch(preview.text, /stagedValue/)
-  await checkStagedNotes(h.fixture.root, PROFILE, repo.id, h.project, {
+  // On macOS the temporary directory can be an alias for the discovered root.
+  const folder = h.service.repoFolder(SUBSCRIBER, PROFILE, repo.id)
+  assert.equal(realpathSync.native(folder), realpathSync.native(h.project))
+  await checkStagedNotes(h.fixture.root, PROFILE, repo.id, folder, {
     readRepoStatus: async () => status,
     readRepoDiff: (profile, sender, ...args) => h.service.getNotesDiff(sender, profile, ...args),
   })

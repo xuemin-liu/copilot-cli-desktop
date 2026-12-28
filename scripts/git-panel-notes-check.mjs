@@ -1,0 +1,164 @@
+// Exercise the real Git panel, preload, Git reads, persisted notes and CLI requests.
+// Only the terminal participant is simulated. Its response is deliberately deterministic.
+import assert from 'node:assert/strict'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { GitDiffNotesService, gitDiffNotesStorePath } from '../dist/src/main/git-diff-notes.js'
+
+async function seed(directory, profileId, repoFolder) {
+  const createdAt = new Date().toISOString()
+  const note = (line, quote) => ({
+    id: 'n-' + String(line).padStart(8, '0'), side: 'new', startLine: line, endLine: line, quote, redacted: false,
+    body: 'Explanation for ' + line, thread: [], createdAt, updatedAt: createdAt,
+  })
+  const notes = Array.from({ length: 37 }, (_, i) => note(80 + i, '+removed ' + i))
+  for (let i = 0; i < 10; i++) {
+    const id = 'q-0000000' + i
+    notes[0].thread.push({ id, role: 'user', text: 'Why ' + i + '?', status: 'answered', createdAt },
+      { id: 'r-0000000' + i, role: 'assistant', text: 'Reply ' + i + '. ' + 'Detailed explanation. '.repeat(12), replyToId: id, createdAt })
+  }
+  notes.push(note(1, ' bee'))
+  const path = 'b.txt'
+  await mkdir(join(directory, 'git-diff-notes'), { recursive: true })
+  await writeFile(gitDiffNotesStorePath(directory, profileId), JSON.stringify({ version: 1, buckets: {
+    [repoFolder + '\0staged\0' + path]: { repoFolder, path, staged: true, notes },
+    [repoFolder + '\0working\0' + path]: { repoFolder, path, staged: false, notes: [note(200, '+working')] },
+  } }))
+}
+
+export function registerRefreshCheck({ ipcMain, service, directory, window, profileId }) {
+  // This test edits conversations only. Take both inspected views of the fixed staged
+  // file once, so exercising each button doesn't launch another set of Git subprocesses.
+  let status
+  const views = new Map()
+  const notes = new GitDiffNotesService({
+    userData: directory,
+    resolveTab: () => ({ ownerId: 'tab-1', detached: false }),
+    canAccessSharedTab: () => true,
+    resolveRepoFolder: async (profile, sender, repo) => ({ folder: service.repoFolder(sender, profile, repo), name: 'alpha' }),
+    readRepoStatus: (profile, sender, repo) => status ??= service.getStatus(sender, profile, repo),
+    readRepoDiff: (profile, sender, repo, entry, staged, whole) => {
+      assert.equal(staged, true)
+      if (!views.has(whole)) views.set(whole, service.getNotesDiff(sender, profile, repo, entry, staged, whole))
+      return views.get(whole)
+    },
+    onChanged: payload => window.webContents.send('desktop:git-notes-changed', payload),
+  })
+  let seeded
+  ipcMain.handle('desktop:git-diff-context', (event, ...args) => notes.reportDiffContext(event.sender.id, ...args))
+  ipcMain.handle('desktop:git-notes-get', async (event, profile, repo, ...args) => {
+    seeded ??= seed(directory, profileId, service.repoFolder(event.sender.id, profile, repo))
+    await seeded
+    return notes.getFileNotes(profile, event.sender.id, repo, ...args)
+  })
+  ipcMain.handle('desktop:git-notes-reattach', (event, ...args) => notes.reattachFromUi(event.sender.id, ...args))
+  ipcMain.handle('desktop:git-notes-clear', (event, profile, ...args) => notes.clearFileNotesFromUi(profile, event.sender.id, ...args))
+  ipcMain.handle('desktop:git-notes-request', async (event, report, owner, refresh) => {
+    const { scope } = await notes.prepareRefresh(event.sender.id, report, 'session', owner, refresh)
+    const invoke = request => notes.handleCliRequest('session', profileId, owner, { ...request, contextId: scope.contextId })
+    const list = await invoke({ action: 'list' })
+    assert.match(list.diff, /addition 0/)
+    const update = scope.mode === 'regenerate'
+    const line = update ? 10 : 11
+    await invoke({ action: 'add', notes: [{ side: 'new', startLine: line, endLine: line,
+      body: update ? 'Fresh explanation' : 'Newly added code' }] })
+    return { result: 'sent' }
+  })
+
+  return async ({ ui, until, click, clickByText, screenshot, replaceEditorText }) => {
+    await until('!!document.querySelector(".git-group")', 'file list')
+    await clickByText('.git-group[aria-label="Staged"] .git-entry', 'b.txt')
+    await until('document.querySelectorAll(".git-diff-notes-unanchored summary").length === 3', 'three collapsed groups', 120_000)
+    assert.equal(await ui('document.querySelectorAll(".git-diff-notes-unanchored details[open]").length'), 0)
+    await clickByText('.git-diff-notes-unanchored summary', 'Archive · missing code (37)')
+    await until('!!document.querySelector(".git-diff-notes-unanchored details[open]")', 'archive expanded')
+    const thread = '[data-note-id="n-00000080"]'
+    const messages = () => ui(`document.querySelectorAll('${thread} .git-diff-note-thread .git-diff-note-msg').length`)
+    assert.equal(await messages(), 20)
+    const sizes = []
+    const checkLayout = async (width, height, view) => {
+      window.setContentSize(width, height)
+      await until(`innerWidth === ${width} && innerHeight === ${height}`, 'size updated')
+      if (view === 'whole') {
+        await until(`(() => {
+          const top = document.querySelector('.git-diff-notes-unanchored').getBoundingClientRect().top
+          const marker = document.querySelector('.git-change-marker')
+          return marker && marker.getBoundingClientRect().bottom <= top + 1
+        })()`, 'the change marker stays above the archive after resizing')
+      }
+      const size = await ui(`(() => {
+        const code = document.querySelector('.git-diff-lines')
+        const other = document.querySelector('.git-diff-notes-unanchored')
+        const bar = document.querySelector('.git-diff-notes-bar')
+        code.scrollTop = 30
+        other.scrollTop = 500
+        const a = code.getBoundingClientRect(), b = other.getBoundingClientRect(), c = bar.getBoundingClientRect()
+        const within = (element, rect) => element.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.bottom - 2))
+        return { code: a.height, notes: b.height, scroll: [code.scrollTop, other.scrollTop], footer: c.bottom,
+          visible: within(code, a) && within(bar, c) && a.bottom <= b.top && b.bottom <= c.top }
+      })()`)
+      sizes.push({ view, width, ...size })
+      await screenshot(view + '-' + width + '.png')
+      assert.deepEqual(size.scroll, [30, 500])
+      assert.ok(size.code >= 65 && size.code > size.notes && size.footer <= height && size.visible, JSON.stringify(size))
+    }
+    await checkLayout(460, 900, 'expanded')
+    await checkLayout(360, 560, 'expanded')
+
+    window.setContentSize(460, 900)
+    await until('innerWidth === 460', 'width restored')
+    await clickByText(thread + ' button', 'Reattach')
+    await until('!!document.querySelector(".git-reattach input")', 'range editor')
+    assert.equal(await ui('document.querySelector(".git-reattach button").disabled'), true)
+    assert.equal(await ui('getComputedStyle(document.querySelector(".git-diff-add"), "::before").content'), '"10"')
+    await ui('document.querySelector(".git-reattach input").select()')
+    await window.webContents.insertText('10')
+    await until('document.querySelector(".git-reattach-preview")?.textContent === "+buzz"', 'verified target preview')
+    await clickByText('.git-reattach button', 'Confirm reattachment')
+    await until(`!!document.querySelector('.git-diff-lines ${thread}')`, 'conversation moved inline')
+    assert.equal(await messages(), 20)
+    await clickByText(thread + ' button', 'Regenerate')
+    await until('document.querySelector(".git-note-history") && document.querySelector(".git-diff-lines").innerText.includes("Fresh explanation")', 'updated in place')
+    await click('.git-note-history button')
+    await until('document.querySelector(".git-note-history").innerText.includes("Explanation for 80")', 'earlier explanation')
+    assert.equal(await messages(), 20)
+    await until('!document.querySelector(".git-refresh-notes").disabled', 'ready for next request')
+    await click('.git-refresh-notes')
+    await until('document.querySelector(".git-diff-lines").innerText.includes("Newly added code")', 'uncovered addition')
+    assert.equal(await ui('document.querySelectorAll(".git-diff-lines .git-diff-note").length'), 2)
+
+    await clickByText(thread + ' button', 'Ask follow-up')
+    await until('!!document.querySelector(".git-diff-comment-input")', 'question editor')
+    await replaceEditorText('Keep this draft')
+    await clickByText('.git-diff-notes-unanchored summary', 'Outside this view')
+    await clickByText('[data-note-id="n-00000001"] button', 'Show in Whole file')
+    await until('document.activeElement.dataset.noteId === "n-00000001"', 'focus original location')
+    assert.equal(await ui('localStorage.getItem("git-diff-whole-file")'), null)
+    assert.equal(await ui('document.querySelector(".git-diff-comment-input")?.value'), 'Keep this draft')
+    const next = '[aria-label="Next change"]'
+    await until(`document.querySelector('${next}')?.ariaDisabled === 'false' && !!document.querySelector('.git-change-marker')`, 'whole file navigation ready')
+    if (!await ui('document.querySelector("[data-note-id=n-00000081]").closest("details").open')) {
+      await clickByText('.git-diff-notes-unanchored summary', 'Archive · missing code (36)')
+    }
+    await checkLayout(460, 900, 'whole')
+    await checkLayout(360, 560, 'whole')
+    await click(next)
+    await until(`document.querySelector('.git-change-count')?.innerText === '1 of 1' &&
+      document.querySelector('.git-diff-lines').scrollTop > 30`, 'navigate to the change with the conversation')
+    assert.equal(await messages(), 20)
+    assert.equal(await ui('document.querySelector(".git-diff-comment-input")?.value'), 'Keep this draft')
+    await click('.git-diff-whole-file')
+    await until('!!document.querySelector(".git-diff-notes-unanchored [data-note-id=n-00000001]") && !document.querySelector(".git-refresh-notes").disabled', 'changes view restored')
+    assert.equal(await ui('!!document.querySelector(".git-change-overview, .git-change-count")'), false)
+    assert.equal(await ui('document.querySelector(".git-diff-comment-input")?.value'), 'Keep this draft')
+    await clickByText('.git-diff-notes-bar button', 'Clear notes and questions')
+    await until('document.querySelector(".git-diff-notes-bar").innerText.includes("Clear 39 current threads")', 'count before clearing')
+    await clickByText('.git-diff-notes-bar button', 'Cancel')
+    await clickByText('.git-diff-notes-bar button', 'Clear working tree notes (1)')
+    await clickByText('.git-diff-notes-bar button', 'Confirm clear')
+    await until('!document.querySelector(".git-diff-notes-bar").innerText.includes("working tree")', 'cleared only leftovers')
+    assert.equal(await messages(), 20)
+    assert.equal(await ui('document.querySelectorAll(".git-diff-note").length'), 39)
+    return sizes
+  }
+}
