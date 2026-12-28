@@ -120,7 +120,10 @@ function fixture() {
       fs.writeFileSync(root + '/other.txt', 'Another file\n')
     }
     git('add', 'A.txt', ...(action === 'git-questions' ? ['other.txt'] : []))
-    if (action === 'git-questions') fs.writeFileSync(root + '/other.txt', 'Another file changed\n')
+    if (action === 'git-questions') {
+      fs.writeFileSync(root + '/other.txt', 'Another file changed\n')
+      fs.writeFileSync(root + '/logo.bin', Buffer.from([0, 1, 2, 3]))
+    }
     return fs.writeFileSync(root + '/A.txt', 'Upper\nreturn counter + 42\n')
   }
   if (action === 'trust') {

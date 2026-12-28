@@ -76,6 +76,7 @@ if (!process.versions.electron) {
     }
     await writeFile(join(workspace, 'alpha', 'a.txt'), questions ? 'Upper\nreturn counter + 42\n' : 'one\ntwo\n')
     await writeFile(join(workspace, 'alpha', 'b.txt'), 'alpha\nbeta\n')
+    if (questions) await writeFile(join(workspace, 'alpha', 'logo.bin'), Buffer.from([0, 1, 2, 3]))
 
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     const profile = createWorkspaceProfile(workspace, questions ? 'full-auto' : 'default')

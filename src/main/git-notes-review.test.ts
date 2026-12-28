@@ -20,7 +20,7 @@ async function fixture(t: TestContext) {
   t.after(() => rm(userData, { recursive: true, force: true }))
   const state = {
     files: [{ path: 'a.ts', text: HUNK }, { path: 'b.ts', text: HUNK, staged: true }] as TestFile[],
-    sessionFolder: null as string | null, access: true, repoState: 'ready' as GitRepoSummary['state'], reads: 0,
+    sessionFolder: null as string | null, access: true, repoState: 'ready' as GitRepoSummary['state'], reads: 0, fail: false,
   }
   const repos = [
     { id: 'repo-1', name: 'demo', folder: '/work/demo', kind: 'project', branch: 'main' },
@@ -45,6 +45,7 @@ async function fixture(t: TestContext) {
     },
     readRepoDiff: async (_profile, _sender, _id, entryId) => {
       state.reads++
+      if (state.fail) throw new Error('Git failed')
       const file = state.files[Number(entryId.slice(3))]!
       return { entryId, path: file.path, kind: file.kind ?? 'text', text: file.text ?? '', truncated: false, added: 1, deleted: 1,
         withheldReason: file.withheld ?? null, redactedKeys: [] } as GitNotesDiff
@@ -130,6 +131,23 @@ test('files that no note can explain are listed with the reason and never counte
   assert.deepEqual(review.files.map((file: { contextId?: string }) => !!file.contextId), [true, false, false, false, false, false])
   assert.equal(review.unexplainedChanges, 3)
   assert.doesNotMatch(JSON.stringify(review), /TWO/, 'the list carries no code')
+})
+
+test('a file that could not be read leaves open whether the summary is outdated', async t => {
+  const fx = await fixture(t)
+  const review = await fx.open()
+  await fx.ask({ action: 'summary', contextId: review.reviewId, text: 'Done' })
+  fx.state.fail = true
+  const overview = await fx.service.overview(PROFILE, 10, 'repo-1')
+  assert.equal(overview.summary?.outdated, null)
+  assert.ok(overview.files.every(file => file.reason === 'unavailable'))
+  fx.state.fail = false
+  assert.equal((await fx.service.overview(PROFILE, 10, 'repo-1')).summary?.outdated, false)
+  fx.state.fail = true
+  await fx.ask({ action: 'summary', contextId: review.reviewId, text: 'Written while Git failed' })
+  fx.state.fail = false
+  const later = new GitDiffNotesService(fx.deps)
+  assert.deepEqual({ ...(await later.overview(PROFILE, 10, 'repo-1')).summary, savedAt: '' }, { text: 'Written while Git failed', savedAt: '', outdated: null })
 })
 
 test('files keep their number while others come and go, and more than the limit is reported', async t => {

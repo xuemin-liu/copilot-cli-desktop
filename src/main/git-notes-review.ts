@@ -32,8 +32,8 @@ export interface GitNotesFileCoverage {
 export interface GitNotesSummary {
   text: string
   savedAt: string
-  /** The changes are not the ones that it was written about. */
-  outdated: boolean
+  /** The changes are not the ones that it was written about. Null when not every file could be read, so nobody can tell. */
+  outdated: boolean | null
 }
 
 export interface GitNotesOverview {

@@ -1280,6 +1280,9 @@ test('the overview shows the summary, what is not explained and why, and opens n
   assert.match(complete, /Notes explain all 3 changes that could be read/)
   assert.doesNotMatch(complete, /details|summary was written/)
   assert.equal(view({}), '')
+  const summary = (outdated: boolean | null) => view({ summary: { text: 'Done', savedAt: '', outdated } })
+  assert.match(summary(null), /may have changed after this summary/)
+  assert.doesNotMatch(summary(false), /changed after/)
 })
 
 test('GitDiffView renders AI Notes as plain text with threads, pending states, unanchored fallback, and drag-selection exclusion', () => {

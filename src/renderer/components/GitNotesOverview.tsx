@@ -38,6 +38,7 @@ export function GitNotesOverviewView({ overview, onOpen, onClearSummary }: {
   return <>
     {summary && <div className="git-notes-summary">
       {summary.outdated && <p className="git-message" role="status">The files changed after this summary was written.</p>}
+      {summary.outdated === null && <p className="git-message" role="status">Not every file could be read, so the files may have changed after this summary was written.</p>}
       <p className="git-notes-summary-text">{summary.text}</p>
       <button type="button" onClick={onClearSummary}>Remove summary</button>
     </div>}
