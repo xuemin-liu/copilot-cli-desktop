@@ -276,16 +276,18 @@ test('prune enforces the size cap, deletes a store whose folder is gone, and cle
   if (!made) return
   const { fixture, store, root } = made
   const repo = fixture.repo('cap')
-  for (let index = 0; index < 3; index++) {
-    writeFileSync(join(repo, 'blob.bin'), randomBytes(300_000))
+  const blobs = [randomBytes(300_000), randomBytes(300_000)]
+  for (const [index, blob] of blobs.entries()) {
+    writeFileSync(join(repo, 'blob.bin'), blob)
     const turn = await store.beginTurn(repo, 's', `turn ${index}`)
     await store.capture(repo, 's', turn, 'before')
     await store.capture(repo, 's', turn, 'after')
   }
   await store.prune({ sessionExists: () => true })
   const left = (await store.turns(repo)).s ?? []
-  assert.ok(left.length < 3, 'old turns went to get under the cap')
-  if (existsSync(store.storeDirectory(repo))) assert.ok(await folderBytes(store.storeDirectory(repo)) <= 500_000)
+  assert.deepEqual(left.map(turn => turn.n), [2], 'only the oldest turn went to get under the cap')
+  assert.ok(await folderBytes(store.storeDirectory(repo)) <= 500_000)
+  assert.deepEqual(await store.fileAt(repo, left[0]!.after!.commit!, 'blob.bin'), blobs[1], 'the newest turn can still be read')
 
   const vanished = fixture.repo('vanished')
   await snap(store, vanished)

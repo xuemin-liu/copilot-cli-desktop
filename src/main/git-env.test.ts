@@ -40,7 +40,9 @@ test('ssh batch mode applies only when the user has no ssh override', () => {
 })
 
 test('extra variables are applied last', () => {
-  assert.equal(buildGitEnvironment({}, { extra: { GIT_CEILING_DIRECTORIES: 'C:\\p', GIT_PAGER: 'less' } }).GIT_CEILING_DIRECTORIES, 'C:\\p')
+  const env = buildGitEnvironment({}, { extra: { GIT_CEILING_DIRECTORIES: 'C:\\p', GIT_PAGER: 'less' } })
+  assert.equal(env.GIT_CEILING_DIRECTORIES, 'C:\\p')
+  assert.equal(env.GIT_PAGER, 'less', 'an extra value wins over the fixed one')
 })
 
 test('reads redirect hooks and disable fsmonitor; writes keep the user\'s hooks', () => {

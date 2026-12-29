@@ -164,6 +164,32 @@ test('main tagging waits for all CI platforms and only runs on opted-in main pus
   assert.doesNotMatch(JSON.stringify(release.steps), /pnpm install|download-artifact/)
 })
 
+test('CI runs every part of the unit tests on every system, and everything else once per system', async () => {
+  const ci = load(await readFile('.github/workflows/ci.yml', 'utf8')) as {
+    jobs: { test: {
+      strategy: { matrix: { include: { os: string; shard: number; shards: number }[] } }
+      steps: { name?: string; uses?: string; if?: string; run?: string }[]
+    } }
+  }
+  const { strategy, steps } = ci.jobs.test
+  const { include } = strategy.matrix
+  assert.deepEqual([...new Set(include.map(entry => entry.os))].sort(), ['macos-latest', 'ubuntu-latest', 'windows-latest'])
+  for (const { os } of include) {
+    const entries = include.filter(entry => entry.os === os)
+    assert.deepEqual(entries.map(entry => `${entry.shard}/${entry.shards}`), entries.map((_, index) => `${index + 1}/${entries.length}`), os)
+  }
+
+  const everyPart = steps.filter(step => step.name && !step.if?.includes('matrix.shard == matrix.shards'))
+  assert.deepEqual(everyPart.map(step => step.name), ['Enable pinned pnpm', 'Install dependencies', 'Build', 'Unit tests'])
+  assert.ok(everyPart.every(step => step.if === undefined))
+  // The same command as `pnpm test`, with the part before the file pattern: Node ignores it after the pattern.
+  const { scripts } = JSON.parse(await readFile('package.json', 'utf8')) as { scripts: Record<string, string> }
+  const [build, once, all] = scripts.test!.split(' && ')
+  assert.deepEqual([build, once], ['npm run build', 'npm run test:scripts'])
+  assert.equal(everyPart.at(-1)!.run, all!.replace(' --test ', ' --test --test-shard=${{ matrix.shard }}/${{ matrix.shards }} '))
+  assert.equal(steps.find(step => step.name === 'Script tests')?.run, 'corepack pnpm test:scripts')
+})
+
 test('automatic publication is confined to pushed tags or exact CI dispatches and follows the verified builds', async () => {
   type Job = {
     needs: string
