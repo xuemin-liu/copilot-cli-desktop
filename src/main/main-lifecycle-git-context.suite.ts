@@ -880,6 +880,7 @@ async function otherCliPanel(h: Harness, directory: string, where: 'host' | 'wsl
   h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [project], activeProfileId: project.id }, capabilities)
   h.createTestWindow()
   if (!wsl) h.mockOtherCliSideChat()
+  h.allowTerminalMcp(!wsl && cli === 'codex')
   const id = wsl ? await h.createWslCli(project.id, cli)
     : (await h.request('desktop:create-tab', 'new', project.id, 'Task', { cli })).activeTabId!
   const folder = wsl ? '/home/u/repo' : 'C:\\work\\repo'
@@ -954,7 +955,8 @@ for (const where of ['host', 'wsl'] as const) for (const cli of OTHER_CLIS) {
     const [note] = await notes()
     const question = note!.thread[0]!
     assert.ok(text.includes(note!.id) && text.includes(question.id))
-    assert.equal(text.includes('session_git_notes_write'), where === 'wsl' && cli === 'codex')
+    // On this computer Codex gets its Desktop connection only on Windows.
+    assert.equal(text.includes('session_git_notes_write'), cli === 'codex' && (where === 'wsl' || process.platform === 'win32'))
     h.updateSessionId(id, SOURCE)
     echo(20)
     assert.equal((await first).result, 'sent')
