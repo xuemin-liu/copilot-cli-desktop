@@ -485,9 +485,14 @@ export class TerminalActivity {
     }
   }
 
+  /** xterm keeps the rows of the alternate screen at their old length when it gets narrower. What is past the edge is not on the screen. */
+  private rowText(line: headless.IBufferLine, trim = true): string {
+    return line.translateToString(trim, 0, this.term.cols)
+  }
+
   /** The cursor and wrapping both use terminal columns, including wide and combined glyphs. */
   private endColumn(line: headless.IBufferLine): number {
-    for (let x = line.length - 1; x >= 0; x--) {
+    for (let x = Math.min(line.length, this.term.cols) - 1; x >= 0; x--) {
       const cell = line.getCell(x)
       if (!cell?.getChars().trim()) continue
       const end = x + cell.getWidth()
@@ -541,7 +546,10 @@ export class TerminalActivity {
   currentRows(): string[] | null {
     if (!this.complete) return null
     const screen = this.term.buffer.active
-    return Array.from({ length: this.term.rows }, (_, i) => screen.getLine(screen.baseY + i)?.translateToString(true) ?? '')
+    return Array.from({ length: this.term.rows }, (_, i) => {
+      const line = screen.getLine(screen.baseY + i)
+      return line ? this.rowText(line) : ''
+    })
   }
 
   private publish(value: ScreenActivity | null): void {
@@ -880,8 +888,9 @@ export class TerminalActivity {
   private titledRuleAt(row: number): boolean {
     const screen = this.term.buffer.active
     const line = screen.getLine(row)
-    return !!line && titledRule.test(line.translateToString(true)) && this.endColumn(line) === this.term.cols
-      && claudePrompt.test(screen.getLine(row + 1)?.translateToString(true) ?? '')
+    const next = screen.getLine(row + 1)
+    return !!line && titledRule.test(this.rowText(line)) && this.endColumn(line) === this.term.cols
+      && !!next && claudePrompt.test(this.rowText(next))
   }
 
   private logicalTail(splitRules = this.cli === 'codex' || this.cli === 'claude'): string[] {
@@ -899,17 +908,18 @@ export class TerminalActivity {
     for (let i = screen.baseY + this.term.rows - 1; i >= screen.baseY && rows.length < limit; i--) {
       const line = screen.getLine(i)
       if (!line) break
-      let text = line.translateToString(true)
+      let text = this.rowText(line)
       if (titled(i)) {
         text = plainRule
         split = true
       }
       while (i > screen.baseY && screen.getLine(i)?.isWrapped) {
-        if (splitRules && this.cli === 'claude' && startsClaudeRow(screen.getLine(i)!.translateToString(true))) {
+        if (splitRules && this.cli === 'claude' && startsClaudeRow(this.rowText(screen.getLine(i)!))) {
           split = true
           break
         }
-        const previous = titled(i - 1) ? plainRule : screen.getLine(i - 1)?.translateToString(false) ?? ''
+        const above = screen.getLine(i - 1)
+        const previous = titled(i - 1) ? plainRule : above ? this.rowText(above, false) : ''
         // ConPTY can wrap directly into or out of a full-width rule.
         // Keep reflowed pieces of the same rule together, even a single cell.
         if (splitRules && rules < 2 && (

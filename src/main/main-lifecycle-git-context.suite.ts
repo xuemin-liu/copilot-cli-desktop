@@ -860,6 +860,58 @@ for (const where of ['host', 'wsl'] as const) {
   }))
 }
 
+for (const cli of ['claude', 'codex', 'antigravity'] as const) test(
+  'WSL ' + cli + ' gets Add notes sent, also after the panel narrowed its screen', async () => fixture(async (h, directory) => {
+  const { capabilities } = configure(h, directory)
+  const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default')
+  project.defaultResumeMode = 'new'
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [project], activeProfileId: project.id }, capabilities)
+  h.createTestWindow()
+  const id = await h.createWslCli(project.id, cli)
+  const bridge = h.wslTools(id)!
+  h.notesRepo(id, '/home/u/repo')
+  bridge.codexTools(cli === 'codex')
+  const tools = await h.request<any>('desktop:tools-action', project.id, { type: 'add', kind: 'git' })
+  const report = { profileId: project.id, toolTabId: tools.projects[0].tabs.at(-1).id, repoId: 'repo-1', path: 'src/a.ts', staged: false, wholeFile: false }
+  await h.request('desktop:git-diff-context', report)
+  h.setQuestionDiff('@@ -1,2 +1,2 @@\n-old\n+new\n context')
+  const spawn = h.spawns.at(-1)!
+  const screen = { claude: { glyph: '❯', idle: '  ⏸ manual mode on · ? for shortcuts', working: ['· Hatching…', '  ⏸ manual mode on · esc to interrupt'] },
+    codex: { glyph: '›', idle: '  ? for shortcuts', working: ['• Working (3s • esc to interrupt)', '  ? for shortcuts'] },
+    antigravity: { glyph: '>', idle: ' auto · Gemini 4 Neon · high', working: ['', ' esc to cancel'] } }[cli]
+  let cols = 120
+  // ConPTY lets Claude's full rules wrap into the next row.
+  const rule = () => '─'.repeat(cols) + (cli === 'claude' ? '' : '\r\n')
+  const draw = (rows: string[], footer = screen.idle, above = '') => spawn.emitData('\x1b[2J\x1b[H' + above + '\r\n' + rule() + [screen.glyph + ' ' + (rows[0] ?? ''),
+    ...rows.slice(1).map(row => '  ' + row), rule() + footer].join('\r\n') + (rows.length ? '\x1b[?25l' : '\x1b[3;3H'))
+  const activity = async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.screenActivity
+  const reach = (wanted: string) => waitFor(activity, value => value === wanted, cli + ' ' + wanted)
+  spawn.emitData('\x1b[?1049h\x1b[?2004h')
+  await h.request('desktop:resize-tab', id, cols, 40)
+  draw([])
+  await reach('idle')
+  cols = 80
+  await h.request('desktop:resize-tab', id, cols, 40)
+  for (const rows of [6, 24]) {
+    draw([])
+    await reach('idle')
+    // Desktop waits for a settled screen, and for two seconds after the last Enter.
+    await pause(2_100)
+    spawn.written.length = 0
+    const outcome = h.request<GitNotesRequestOutcome>('desktop:git-notes-request', report, id)
+    const text = await Promise.race([outcome.then(early => assert.fail(JSON.stringify(early))),
+      waitFor(() => /\x1b\[200~([\s\S]*)\x1b\[201~/.exec(spawn.written.join(''))?.[1], value => !!value, 'the request is typed')])
+    assert.ok(text!.includes('/home/u/repo') && text!.includes('src/a.ts'))
+    assert.equal(text!.includes('session_git_notes_read'), cli === 'codex')
+    assert.equal(text!.includes('COPILOT_DESKTOP_GIT_NOTES_HELPER'), cli !== 'codex', 'the shell of Codex cannot reach Desktop')
+    draw(text!.replace(/\s+/g, ' ').match(/.{1,70}/g)!.slice(-rows))
+    assert.deepEqual(await outcome, { result: 'sent' })
+    assert.equal(spawn.written.at(-1), '\r')
+    draw([], screen.working[1]!, screen.working[0]!)
+    await reach('working')
+  }
+}))
+
 test('only the owning document can submit Git context to a WSL session', async () => fixture(async (h, directory) => {
   const { profile, capabilities } = configure(h, directory)
   h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, capabilities)

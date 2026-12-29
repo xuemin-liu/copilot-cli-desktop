@@ -1,11 +1,37 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { PROMPT_BUDGET, composeCommitMessagePrompt, composeDiffPrompt, composeGitCursorContext, composeLineQuestionPrompt, composeResolvePullPrompt, composeReviewCommentsPrompt, fitLines, listNames, looksSensitivePath, maskSecrets, privateKeyLineRanges } from './git-prompt.js'
+import { PROMPT_BUDGET, composeAddDiffNotesPrompt, composeCommitMessagePrompt, composeDiffPrompt, composeExplainAllPrompt, composeGitCursorContext, composeLineQuestionPrompt, composeNoteQuestionPrompt, composeResolvePullPrompt, composeReviewCommentsPrompt, fitLines, listNames, looksSensitivePath, maskSecrets, privateKeyLineRanges } from './git-prompt.js'
 import type { DiffComment } from './git-prompt.js'
 import type { GitDiffView } from './git-types.js'
 
 const textDiff = (text: string, extra: Partial<GitDiffView> = {}): GitDiffView => ({ entryId: 'e1-0', path: 'a.ts', kind: 'text', text, truncated: false, added: 1, deleted: 0, ...extra })
 const manyLines = (count: number): string => Array.from({ length: count }, (_item, index) => `+line ${index} ${'x'.repeat(40)}`).join('\n')
+
+test('notes requests for Codex in WSL name its session tools and never the shell helper that its sandbox blocks', () => {
+  const at = { repoName: 'app', folder: '/home/u/app' }
+  const file = { ...at, path: 'a.ts', staged: false }
+  const question = { ...file, noteId: 'n'.repeat(32), questionId: 'q'.repeat(32), side: 'new' as const, startLine: 1, endLine: 2, noteBody: 'Body',
+    excerpt: null, sensitive: false, history: [], question: 'Why?' }
+  const refresh = { mode: 'missing' } as never
+  const all = (to: { wsl: true; tools: boolean }) => [
+    composeAddDiffNotesPrompt({ ...file, contextId: 'c1', ...to }), composeAddDiffNotesPrompt({ ...file, contextId: 'c1', refresh, ...to }),
+    composeExplainAllPrompt({ ...at, reviewId: 'c1', ...to }), composeExplainAllPrompt({ ...at, reviewId: 'c1', commit: { oid: 'a'.repeat(40), subject: 'Fix' }, ...to }),
+    composeNoteQuestionPrompt({ ...question, ...to }), composeNoteQuestionPrompt({ ...question, fix: true, ...to }),
+    composeNoteQuestionPrompt({ ...question, fix: true, commit: 'a'.repeat(40), ...to }),
+  ]
+  for (const prompt of all({ wsl: true, tools: true })) {
+    assert.doesNotMatch(prompt, /COPILOT_DESKTOP|stdin|json-file|JSON file/i)
+    assert.match(prompt, /session_git_notes_write/)
+    assert.match(prompt, /`session_git_notes_read` with \{"action":"guide"\}/)
+  }
+  for (const prompt of all({ wsl: true, tools: false })) {
+    assert.doesNotMatch(prompt, /session_git_notes/)
+    assert.match(prompt, /sh "\$COPILOT_DESKTOP_GIT_NOTES_HELPER" (?:add|reply)/)
+  }
+  // What Codex is told to send is a request that Desktop accepts.
+  const reply = all({ wsl: true, tools: true })[4]!.split('\n').find(line => line.includes('"action":"reply"'))!
+  assert.deepEqual(JSON.parse(reply), { action: 'reply', noteId: question.noteId, questionId: question.questionId, text: '...' })
+})
 
 test('a line question starts as a normal prompt, keeps its fences and stays within the paste budget', () => {
   const input = { folder: '/work/project', path: 'src/a.ts', staged: true, side: 'old' as const, line: 2, excerpt: 'old:2 -```' }

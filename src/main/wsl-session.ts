@@ -363,7 +363,7 @@ export async function prepareWslSession(client: WslClient, request: WslSession, 
           program, terminal: endpoint.terminal,
           ...(endpoint.desktop ? { desktop: true } : {}),
           browserGuide: 'Use absolute paths on Linux storage.\n\n' + browserInstructions('linux'),
-          ...(cli === 'copilot' ? { gitNotesGuide: WSL_GIT_NOTES_GUIDE } : {}),
+          gitNotesGuide: WSL_GIT_NOTES_GUIDE,
           ...(cli === 'codex' ? { codex: { program: command.program, server } } : {}),
         } })
         await endpoint.desktop?.connect(() => relay.call({ op: 'desktop-current' }))

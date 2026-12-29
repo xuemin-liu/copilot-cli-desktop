@@ -34,11 +34,11 @@ test('Codex browser tools relay fixed commands and read no file, environment var
   const sent: unknown[] = []
   let answer: unknown = { tabs: [] }
   const run = (name: string, args: Record<string, unknown>) =>
-    codexTool(name, args, async tool => { sent.push(tool); return answer }, async () => 'the guide')
+    codexTool(name, args, async tool => { sent.push(tool); return answer }, async topic => `the ${topic} guide`)
   assert.deepEqual(await run('session_browser_inspect', { command: 'tabs' }), [{ type: 'text', text: '{"tabs":[]}' }])
   await run('session_browser_control', { command: 'select', args: ['3'] })
   assert.deepEqual(sent.splice(0), [{ kind: 'browser', command: 'tabs', args: [] }, { kind: 'browser', command: 'select', args: ['3'] }])
-  assert.match(JSON.stringify(await run('session_browser_inspect', { command: 'guide' })), /session_browser_test.*the guide/)
+  assert.match(JSON.stringify(await run('session_browser_inspect', { command: 'guide' })), /session_browser_test.*the browser guide/)
   answer = { pageId: 1, imageBase64: 'AAAA' }
   assert.deepEqual(await run('session_browser_inspect', { command: 'screenshot' }),
     [{ type: 'text', text: '{"pageId":1}' }, { type: 'image', data: 'AAAA', mimeType: 'image/png' }])
@@ -62,6 +62,51 @@ test('Codex browser tools relay fixed commands and read no file, environment var
   await assert.rejects(run('session_browser_test', click)!, /Page moved. Check the page before repeating/)
   answer = { testFailure: { message: 'No page.' } }
   await assert.rejects(run('session_browser_test', click)!, /No page. Nothing ran/)
+})
+
+test('Codex notes tools send the request of the shell helper, and only deleting needs an approval', async () => {
+  const sent: unknown[] = []
+  const run = (name: string, args: Record<string, unknown>) =>
+    codexTool(name, args, async tool => { sent.push(tool); return { ok: true } }, async topic => `the ${topic} guide`)
+  const id = 'a'.repeat(32)
+  const note = { side: 'new', startLine: 3, endLine: 4, title: 'Why', body: 'Because.' }
+  const requests: [string, Record<string, unknown>][] = [
+    ['session_git_notes_read', { action: 'current' }], ['session_git_notes_read', { action: 'list', contextId: id, page: 2 }],
+    ['session_git_notes_read', { action: 'targets' }], ['session_git_notes_write', { action: 'add', contextId: id, notes: [note] }],
+    ['session_git_notes_write', { action: 'reply', noteId: 'n', questionId: 'q', text: 'Yes.', fixed: { startLine: 1 } }],
+    ['session_git_notes_write', { action: 'summary', contextId: id, text: 'All.' }], ['session_git_notes_write', { action: 'open', targetId: 't' }],
+  ]
+  for (const [name, request] of requests) {
+    assert.deepEqual(await run(name, request), [{ type: 'text', text: '{"ok":true}' }])
+    assert.deepEqual(sent.pop(), { kind: 'git-notes', request })
+  }
+  await run('session_git_notes_delete', { noteId: 'n' })
+  assert.deepEqual(sent.pop(), { kind: 'git-notes', request: { noteId: 'n', action: 'delete' } })
+  const guide = JSON.stringify(await run('session_git_notes_read', { action: 'guide' }))
+  assert.match(guide, /Do not run them here.*session_git_notes_write.*the git-notes guide/)
+  for (const [name, args] of [['session_git_notes_read', { action: 'add', contextId: id, notes: [note] }], ['session_git_notes_read', { action: 'guide', page: 1 }],
+    ['session_git_notes_write', { action: 'delete', noteId: 'n' }], ['session_git_notes_write', { action: 'add', path: '/etc/passwd' }],
+    ['session_git_notes_delete', { noteId: 'n', action: 'current' }], ['session_git_notes_read', {}]] as const) {
+    assert.equal(run(name, args), undefined, name + JSON.stringify(args))
+  }
+  await assert.rejects(run('session_git_notes_write', { action: 'reply', noteId: 'n', text: 'é'.repeat(33_000) })!, /exceeds 64 KiB. Nothing was saved/)
+  await assert.rejects(run('session_git_notes_write', { action: 'add', contextId: id, notes: [{ ...note, body: 'x'.repeat(257 * 1024) }] })!, /exceeds 256 KiB/)
+  assert.deepEqual(sent, [])
+
+  const input = new PassThrough(), output = new PassThrough()
+  let listed = ''
+  output.on('data', data => { listed += data })
+  const done = serveCodexMcp(input, output, async () => ({}), async () => '')
+  input.end(JSON.stringify(rpc(1, 'tools/list')) + '\n')
+  await done
+  // Codex takes a missing hint for true. It then asks for each call, or refuses it when it may not ask.
+  const hints = (JSON.parse(listed).result.tools as { name: string; annotations?: object }[])
+    .filter(tool => tool.name.startsWith('session_git_notes')).map(tool => [tool.name, tool.annotations])
+  assert.deepEqual(hints, [
+    ['session_git_notes_read', { readOnlyHint: true, destructiveHint: false, openWorldHint: false }],
+    ['session_git_notes_write', { readOnlyHint: false, destructiveHint: false, openWorldHint: false }],
+    ['session_git_notes_delete', { readOnlyHint: false, destructiveHint: true, openWorldHint: false }],
+  ])
 })
 
 test('Codex calls run one at a time, and a cancelled one is dropped or aborted without an answer', async () => {
@@ -105,8 +150,9 @@ test('each Linux launch gets only the helper files of its CLI and permissions', 
   const { dir: claude } = await relayFor(t, 'claude', { terminal: false })
   const { dir: codex } = await relayFor(t, 'codex', { terminal: true })
   const common = ['browser.md', 'browser.sh', 'helper.mjs', 'socket', 'state.json']
-  assert.deepEqual((await readdir(claude)).sort(), common)
-  assert.deepEqual((await readdir(codex)).sort(), [...common, 'terminal.md', 'terminal.sh'])
+  assert.deepEqual((await readdir(claude)).sort(), [...common, 'git-notes.md', 'git-notes.sh'].sort())
+  // Without the shell helper, the launch script names no notes helper that Codex's sandbox would block.
+  assert.deepEqual((await readdir(codex)).sort(), [...common, 'git-notes.md', 'terminal.md', 'terminal.sh'].sort())
 })
 
 test('the Codex server is offered only when that Codex accepts it, and runs only the bytes of its launch', linux, async t => {

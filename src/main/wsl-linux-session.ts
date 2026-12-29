@@ -1,7 +1,7 @@
 // Runs only under Linux Node inside the chosen distribution. No Windows launch settings or environment.
 import { assertAntigravityForkVersion, checkAntigravityForkStore, forkAntigravitySession } from './antigravity-fork.js'
 import { randomUUID } from 'node:crypto'
-import { realpath, stat, statfs } from 'node:fs/promises'
+import { open, realpath, stat, statfs } from 'node:fs/promises'
 import { join } from 'node:path'
 import { defaultExecFile, resolveCopilotBinary } from './resolve-copilot.js'
 import { discoverCopilotCapabilities } from './copilot-command.js'
@@ -27,12 +27,19 @@ import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
 import { validSnapshot, type DiscoveryStart, type LinuxCommand, type WslRequest, type WslSession } from './wsl-protocol.js'
 import { wslToolVersion } from './wsl-tools.js'
 
+async function isElf(path: string): Promise<boolean> {
+  const file = await open(path)
+  try { return (await file.read(Buffer.alloc(4), 0, 4, 0)).buffer.toString('latin1') === '\x7fELF' } finally { await file.close() }
+}
+
 /** The bootstrap supplies only Linux bin directories. Also refuse symlinks back to Windows interop shims. */
 export async function nativeProgram(name: string, env: NodeJS.ProcessEnv): Promise<string | null> {
   const candidate = await findPosixExecutable(name, env)
   if (!candidate) return null
   const path = await realpath(candidate)
-  if (/^\/mnt\/[a-z]\//i.test(path) || /\.(exe|bat|cmd)$/i.test(path) || (await statfs(path)).type === 0x01021997) return null
+  if (/^\/mnt\/[a-z]\//i.test(path) || /\.(bat|cmd)$/i.test(path) || (await statfs(path)).type === 0x01021997) return null
+  // The npm package of Claude Code calls its Linux program claude.exe too.
+  if (/\.exe$/i.test(path) && !await isElf(path)) return null
   return candidate
 }
 

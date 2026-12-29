@@ -100,6 +100,7 @@ test('WSL helper guidance distinguishes a missing bridge, a restricted session a
       for (const unavailable of [render('restart', cli), render('restricted', cli)]) assert.doesNotMatch(unavailable, /ls -A|Browser,/)
       assert.match(render('ready', cli), /inspect the page.*UI test.*Add to prompt.*recordings/)
       assert.match(render('ready', cli, { allowAll: true }), /ls -A/)
+      assert.equal(/In Git, choose Add notes/.test(render('ready', cli)), !detached)
     }
     assert.match(render('restricted', 'codex'), /writable sandbox/)
     assert.match(render('restricted', 'claude'), /plan mode/)
@@ -107,6 +108,7 @@ test('WSL helper guidance distinguishes a missing bridge, a restricted session a
     assert.doesNotMatch(render('ready', 'codex', { allowAll: true }), /Revoke terminal/)
     assert.doesNotMatch(render('ready', 'codex'), /did not accept/)
     assert.match(render('ready', 'codex', { shellOnly: true }), /did not accept the session tools/)
+    assert.doesNotMatch(render('ready', 'codex', { shellOnly: true }), /Add notes/)
     for (const cli of ['claude', 'antigravity'] as const) {
       assert.doesNotMatch(render('ready', cli), /ls -A/)
       assert.match(render('ready', cli), /launched with Desktop Allow all.*sandbox/)
@@ -134,21 +136,21 @@ test('WSL toolbar help describes the controls for this CLI and window without of
       assert.match(html, /popover="auto"/)
       assert.equal(html.match(/<button\b/g)?.length, 1, label)
       const text = html.replace(/<[^>]*>/g, '')
-      assert.match(text, /Skills.*Manage skill packs.*Unavailable in WSL/)
-      assert.match(text, /host-meeting.*review-meeting.*co-work.*To join.*K7QF.*Unavailable in WSL/)
+      // Only Copilot still lacks something here.
+      const [offered = '', unavailable] = text.split('Unavailable in WSL')
+      assert.equal(unavailable !== undefined, cli === 'copilot', label)
+      assert.match(offered, /Skills.*Manage skill packs/)
+      assert.match(offered, /host-meeting.*review-meeting.*co-work.*To join.*K7QF/)
       assert.equal(text.includes('COPILOT_DESKTOP_MEETING_HELPER'), cli !== 'copilot', label)
       if (cli === 'copilot') assert.match(text, /Keep going and scheduled prompts.*connected helper.*Unavailable in WSL/)
-      assert.doesNotMatch(text.split('Unavailable in WSL')[1]!, /Skills menu/)
-      assert.doesNotMatch(text.split('Unavailable in WSL')[1]!, /Desktop control/)
+      assert.doesNotMatch(unavailable ?? '', /Skills menu|Desktop control|side chat|AI notes/)
       for (const term of ['Chat', 'Skills', 'Restart', sessionCliLabel(cli)]) assert.ok(text.includes(term), label)
       for (const term of ['Show tabs', 'Hide tabs', ' Git<']) assert.equal((term.endsWith('<') ? html : text).includes(term), !detached, label)
-      assert.equal(text.split('Unavailable in WSL')[0]!.includes('Fork into side chat'), !detached && cli !== 'antigravity', label)
-      assert.equal(text.split('Unavailable in WSL')[0]!.includes('Fork into new tab'), !detached && cli === 'antigravity', label)
-      assert.doesNotMatch(text.split('Unavailable in WSL')[1]!, /side chat/)
+      assert.equal(offered.includes('Fork into side chat'), !detached && cli !== 'antigravity', label)
+      assert.equal(offered.includes('Fork into new tab'), !detached && cli === 'antigravity', label)
       for (const term of ['Desktop control', 'Keep going', 'scheduled prompts', 'join meeting']) {
         assert.equal(text.includes(term), cli === 'copilot', label)
       }
-      assert.equal(text.includes('AI notes in the Git diff'), cli !== 'copilot', label)
     }
   }
 })

@@ -342,7 +342,7 @@ test('note replies keep answer-first guidance and the exact command even with li
     assert.match(advice, /^[\x20-\x7e]+$/)
     assert.match(prompt, /HELPER" reply n-12345678 q-87654321/)
     const guide = platform === 'win32' && !wsl ? windowsGuide : shellGuide
-    assert.ok(prompt.includes(`${guide} for JSON file usage`))
+    assert.ok(prompt.includes(`${guide} for reply wording`))
   }
 })
 
@@ -366,7 +366,7 @@ test('composeAddDiffNotesPrompt works without a Node process global (sandboxed r
   for (const [prompt, guide] of [[out.win, windowsGuide], [out.wsl, shellGuide], [out.fallback, shellGuide]] as const) {
     assert.ok(prompt.length <= PROMPT_BUDGET)
     assertNoteWriting(prompt)
-    assert.ok(prompt.includes(`${guide} for helper commands, JSON file usage`))
+    assert.ok(prompt.includes(`${guide} for the commands and writing examples`))
     assert.doesNotMatch(prompt, /For wording only/)
     assert.match(prompt, /withheldReason.*Never guess line numbers/)
     assert.ok(prompt.includes(`{"action":"add","contextId":"${REQUEST}"`))
