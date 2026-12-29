@@ -6,7 +6,7 @@ import type { GitDiffNote } from './git-diff-notes.js'
 import { GitNotesBar, GitNotesLimit, mergeNoteThreads } from '../renderer/components/GitNotesBar.js'
 import { GitNotesOverviewView } from '../renderer/components/GitNotesOverview.js'
 import type { GitNotesOverview as GitNotesOverviewData } from './git-notes-review.js'
-import { CommentRecovery, GitDiffView, createCommentDraft, createNoteDrafts, diffChangeSignature, diffCommentKey, diffLineKind, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
+import { CommentRecovery, GitDiffView, createCommentDraft, createNoteDrafts, diffChangeSignature, diffCommentKey, diffLineKind, noteRows, numberDiffLines, selectedDiffRows } from '../renderer/components/GitDiffView.js'
 import { GitMarkedBar, GitNotesNotice, GitPanel, RepoRow, acquireGitProjectSubscription, applyGitNoteAskOutcome, applyGitNotesRequestOutcome, canDiscard, draftOf, pickRepo, sessionWorktreeRepo } from '../renderer/components/GitPanel.js'
 import { GitRepoOverview, groupOverviewRepos, overviewBranchLabel, overviewStatus } from '../renderer/components/GitRepoOverview.js'
 import { UnsentText } from '../renderer/components/UnsentInput.js'
@@ -1268,6 +1268,38 @@ test('This is wrong is offered on a current note, and a session that only reads 
   assert.ok(fixBlocker({ cli: 'codex', otherCliConfig: { sandbox: 'read-only', approval: 'never' } }))
   assert.equal(fixBlocker({ cli: 'codex', otherCliConfig: { sandbox: 'read-only', approval: 'allow-all' } }), undefined, 'that setting turns the sandbox off')
   assert.ok(fixBlocker({ sideChat: true, sessionPermissionPreset: 'default' }))
+})
+
+test('Notes only shows the notes in the order of the code, folds the code away and keeps unexplained changes visible', () => {
+  const at = { quote: '', redacted: false, createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', thread: [] }
+  const later = { ...at, id: 'n-11111111', side: 'new' as const, startLine: 21, endLine: 21, body: 'Second note' }
+  const first = { ...at, id: 'n-22222222', side: 'new' as const, startLine: 2, endLine: 2, body: 'First note' }
+  const question = { ...at, id: 'n-33333333', kind: 'question' as const, side: 'new' as const, startLine: 41, endLine: 41, body: '' }
+  const outside = { ...at, id: 'n-44444444', side: 'new' as const, startLine: 90, endLine: 90, body: 'Elsewhere', location: 'outside' as const }
+  const text = ['@@ -1,3 +1,3 @@', ' one', '-two', '+TWO', ' three', '@@ -20,2 +20,3 @@', ' x', '+secretless', ' y', '@@ -39,2 +40,3 @@', ' z', '+asked', ' end'].join('\n')
+  const render = (items: GitDiffNote[], props: object = {}): string => renderToStaticMarkup(<GitDiffView notesOnly diff={diff(text)} notes={{ items, canAsk: true,
+    onAsk: async () => true, onDeleteNote: () => {}, onDeleteQuestion: () => {}, ...props }} />)
+  const html = render([later, first, question, outside])
+  assert.match(html, /First note.*Second note.*Question.*Not explained: Line 41.*Outside this view \(1\)/s)
+  assert.doesNotMatch(html, /git-diff-code|\+TWO|\+secretless/, 'no code before it is unfolded')
+  assert.match(html, /git-diff-note-wrong/, 'the notes keep their actions')
+  assert.doesNotMatch(html, /No note explains/)
+  const none = render([])
+  assert.match(none, /No note explains this file yet/)
+  assert.equal(none.match(/Not explained: /g)!.length, 3)
+  assert.doesNotMatch(render([], { refreshing: true }), /Not explained|No note explains/, 'nothing is claimed before the notes are loaded')
+  assert.match(renderToStaticMarkup(<GitDiffView notesOnly diff={diff(text)} />), /git-diff-code/, 'without notes the code stays')
+})
+
+test('the code under a note includes the lines that it replaced, but not the rest of a large change', () => {
+  const rows = numberDiffLines(['@@ -1,4 +1,5 @@', ' one', '-two', '-three', '\\ No newline at end of file', '+TWO', '+THREE', '+FOUR', ' five'])
+  const code = (side: 'new' | 'old', startLine: number, endLine: number): string[] => noteRows(rows, { side, startLine, endLine }).map(row => row.text)
+  assert.deepEqual(code('new', 2, 3), ['-two', '-three', '\\ No newline at end of file', '+TWO', '+THREE'])
+  assert.deepEqual(code('new', 3, 4), ['+THREE', '+FOUR'])
+  assert.deepEqual(code('new', 1, 1), [' one'])
+  assert.deepEqual(code('old', 2, 2), ['-two'])
+  assert.deepEqual(code('old', 3, 3), ['-three', '\\ No newline at end of file', '+TWO', '+THREE', '+FOUR'])
+  assert.deepEqual(code('new', 40, 41), [])
 })
 
 test('a question to a closed session and a full workspace say what the person can do', () => {

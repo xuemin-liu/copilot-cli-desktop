@@ -11,7 +11,7 @@ import type { DiffNoteSide, GitDiffNote, GitDiffNotesChangedEvent, GitNoteAskOut
 import type { GitNoteRefresh } from '../../main/git-note-refresh.js'
 import { GitNotesBar, GitNotesLimit, mergeNoteThreads } from './GitNotesBar.js'
 import { GitNotesOverview } from './GitNotesOverview.js'
-import { commitNotesRepo, displayedDiffHash, type AskPlace } from './GitCommitNotes.js'
+import { commitNotesRepo, displayedDiffHash, NotesOnlyButton, useNotesOnly, type AskPlace } from './GitCommitNotes.js'
 import { diffFingerprintText } from '../../main/git-diff-lines.js'
 import type { ResolvePullSituation } from '../../main/git-prompt.js'
 import { filesInTheWay } from '../../main/git-sync.js'
@@ -974,7 +974,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   const previousStatus = useRef<GitRepoStatusView | null>(null)
   const [diff, setDiff] = useState<{ key: string; scope: string; value: GitDiff } | null>(null)
   const [diffFailure, setDiffFailure] = useState<{ key: string; message: string } | null>(null)
-  const [wholeFile, setWholeFile] = useState(readWholeFile)
+  const [notesOnly, setNotesOnly] = useNotesOnly()
+  const [wholeFileChosen, setWholeFile] = useState(readWholeFile)
+  // Without the code there is nothing more to show of the file.
+  const wholeFile = wholeFileChosen && !notesOnly
   const [changeToolbar, setChangeToolbar] = useState<HTMLSpanElement | null>(null)
   const [listShare, setListShare] = useState(readListShare)
   const changesRef = useRef<HTMLDivElement>(null)
@@ -1280,7 +1283,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
     }
     setNoteJump(null)
   }, [noteJump, notesKey, notesReady, aiNotes, repo, wholeFile, active, showOverview, tab, diffError, updateFeedback])
-  const cursorScope = JSON.stringify([repo?.id, repo?.branch, repo?.headOid, selection, wholeFile, tab, showOverview, promptTarget?.id])
+  const cursorScope = JSON.stringify([repo?.id, repo?.branch, repo?.headOid, selection, wholeFile, notesOnly, tab, showOverview, promptTarget?.id])
   const activeCursor = !showOverview && cursor?.scope === cursorScope && diffReady && tab === 'changes'
     && cursor.diffText === diff.value.text ? cursor.anchor : null
   useLayoutEffect(() => { setCursor(null) }, [cursorScope])
@@ -2270,10 +2273,11 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                         <span className="git-diff-path" title={selection.path}>{selection.path}</span>
                         <span className="git-diff-side">{selection.staged ? 'staged' : 'working tree'}</span>
                         <span className="git-diff-mode">
-                          <button type="button" className="git-diff-whole-file" aria-pressed={wholeFile} onClick={toggleWholeFile}
+                          <NotesOnlyButton notesOnly={notesOnly} onChange={setNotesOnly} />
+                          {!notesOnly && <button type="button" className="git-diff-whole-file" aria-pressed={wholeFile} onClick={toggleWholeFile}
                             title={wholeFile ? 'Show only the changes and the lines around them' : 'Show the whole file with the changes in place'}>
                             Whole file
-                          </button>
+                          </button>}
                           {wholeFile && <span ref={setChangeToolbar} className="git-change-tools" />}
                         </span>
                         <span className="git-diff-file-actions">
@@ -2295,7 +2299,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                       {diffError && <p className="git-message git-message-error" role="alert">{diffError}</p>}
                       {!diffError && selectedEntry === null && currentStatus?.truncated && <p className="git-message" role="status">This file is outside the displayed changes.</p>}
                       {diff && diff.scope === diffScope && (
-                        <GitDiffView key={diff.scope} diff={diff.value} cursor={activeCursor}
+                        <GitDiffView key={diff.scope} diff={diff.value} cursor={activeCursor} notesOnly={notesOnly}
                           {...(wholeFile ? { navigation: { toolbar: changeToolbar, ready: diffReady } } : {})}
                           {...(detached || !diffReady ? {} : { onCursor: (anchor: DiffCursor) => setCursor({ scope: cursorScope, diffText: diff.value.text, anchor, id: ++cursorSequence.current, declined: false }) })}
                           comments={{ refreshing: !diffReady, draft: commentDraft, scope: commentScope, askUnavailable,
@@ -2309,6 +2313,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                             verifyUnavailable, refreshUnavailable,
                             ...(!wholeFile && notesKey ? { onReveal: (note: GitDiffNote) => {
                               setNoteJump({ key: notesKey, note })
+                              setNotesOnly(false)
                               setWholeFile(true)
                             } } : {}),
                             onReattach: (...args) => keepSubscribed(reattachNote(...args)),

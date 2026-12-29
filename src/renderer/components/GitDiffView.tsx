@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } fro
 import type { JSX } from 'react'
 import type { DiffNoteSide, GitDiffNote, GitLineAnchor } from '../../main/git-diff-notes.js'
 import { regenerationBlocker } from '../../main/git-note-refresh.js'
+import { coverChanges, type GitNotesRange } from '../../main/git-notes-review.js'
 import type { GitDiffView as GitDiff } from '../../main/git-types.js'
 import { isMac } from '../platform.js'
 import { diffChangeSignature, diffLineKind, MAX_RENDERED_LINES, numberDiffLines } from '../../main/git-diff-lines.js'
@@ -218,7 +219,7 @@ function DiffEditorInput({ label, placeholder, text, hint, pending, onEdit, onEn
   )
 }
 
-function noteRangeLabel(note: GitDiffNote): string {
+function noteRangeLabel(note: GitNotesRange): string {
   const prefix = note.side === 'old' ? 'Old line' : 'Line'
   return note.startLine === note.endLine ? `${prefix} ${note.startLine}` : `${prefix}s ${note.startLine}–${note.endLine}`
 }
@@ -564,9 +565,65 @@ function selectedCursor(root: HTMLElement, range: Range, rows: NumberedDiffLine[
   return selectedDiffRows(rows, start, end)
 }
 
-export function GitDiffView({ diff, comments, notes, cursor, onCursor, navigation }: {
+/** The rows that a note explains. The deleted lines that its new lines replace belong to it, and the other way around. */
+export function noteRows(rows: readonly NumberedDiffLine[], { side, startLine, endLine }: Pick<GitDiffNote, 'side' | 'startLine' | 'endLine'>): NumberedDiffLine[] {
+  const numbered = (line: number) => (row: NumberedDiffLine): boolean => (side === 'new' ? row.newLine : row.oldLine) === line
+  let start = rows.findIndex(numbered(startLine))
+  let end = rows.findIndex(numbered(endLine))
+  if (start < 0 || end < start) return []
+  // "\\ No newline at end of file" sits between the two halves of one change.
+  const other = (row: NumberedDiffLine | undefined): boolean => !!row && (row.kind === (side === 'new' ? 'del' : 'add') || row.text.startsWith('\\'))
+  if (side === 'new' && rows[start]!.kind === 'add') while (other(rows[start - 1])) start--
+  if (side === 'old') while (other(rows[end + 1])) end++
+  return rows.slice(start, end + 1)
+}
+
+function FoldedCode({ label, rows }: { label: string; rows: NumberedDiffLine[] }): JSX.Element {
+  const [open, setOpen] = useState(false)
+  return (
+    <details className="git-reading-code" onToggle={event => setOpen(event.currentTarget.open)}>
+      <summary>{label}</summary>
+      {open && <pre className="git-diff-lines">
+        {rows.map((row, index) => <span key={index} className={`git-diff-line git-diff-${row.kind}`}>{row.text === '' ? ' ' : row.text}{'\n'}</span>)}
+      </pre>}
+    </details>
+  )
+}
+
+/** The notes in the order of the code, each with its code folded away. A change without an explanation keeps its place. */
+function NotesReading({ rows, items, notes, drafts }: {
+  rows: NumberedDiffLine[]
+  items: GitDiffNote[]
+  notes: DiffNotesProps
+  drafts: ReturnType<typeof createNoteDrafts>
+}): JSX.Element {
+  const { changes, missing } = coverChanges(rows, items.filter(note => !note.kind))
+  const at = ({ side, startLine }: Pick<GitDiffNote, 'side' | 'startLine'>): number =>
+    rows.findIndex(row => (side === 'new' ? row.newLine : row.oldLine) === startLine)
+  const blocks = [
+    ...items.map(note => ({ order: at(note), id: note.id, note, range: note })),
+    ...(notes.refreshing ? [] : missing.map(range => ({ order: at(range), id: `${range.side}:${range.startLine}`, note: null, range }))),
+  ].sort((a, b) => a.order - b.order)
+  return (
+    <div className="git-reading" role="region" aria-label="Notes without the code">
+      {!items.length && !notes.refreshing && changes > 0 && <p className="git-diff-notice" role="status">No note explains this file yet.</p>}
+      {blocks.map(({ id, note, range }) => note
+        ? <div key={id} className="git-reading-block">
+          <NoteCard note={note} notes={notes} drafts={drafts} />
+          <FoldedCode label="Code" rows={noteRows(rows, range)} />
+        </div>
+        : <div key={id} className="git-reading-block git-reading-missing">
+          <FoldedCode label={`Not explained: ${noteRangeLabel(range)}`} rows={noteRows(rows, range)} />
+        </div>)}
+    </div>
+  )
+}
+
+export function GitDiffView({ diff, comments, notes, cursor, onCursor, navigation, notesOnly }: {
   diff: GitDiff; comments?: DiffCommentsProps; notes?: DiffNotesProps; cursor?: DiffCursor | null; onCursor?: (anchor: DiffCursor) => void
   navigation?: ChangeNavigation
+  /** Show the notes and fold the code away. */
+  notesOnly?: boolean
 }): JSX.Element {
   const [localDraft] = useState(createCommentDraft)
   const draft = comments?.draft ?? localDraft
@@ -644,7 +701,8 @@ export function GitDiffView({ diff, comments, notes, cursor, onCursor, navigatio
         {diff.added !== null && <span className="git-diff-added">+{diff.added}</span>}
         {diff.deleted !== null && <span className="git-diff-deleted">−{diff.deleted}</span>}
       </div>
-      <DiffViewport root={root} rows={shown} navigation={navigation} truncated={cutOff}>
+      {notes && notesOnly ? <NotesReading rows={shown} items={[...anchoredNotes.values()].flat()} notes={notes} drafts={noteDrafts} />
+      : <DiffViewport root={root} rows={shown} navigation={navigation} truncated={cutOff}>
         {shown.map((line, index) => {
           const key = diffCommentKey(line)
           const existing = key !== null ? comments?.items.get(key) : undefined
@@ -684,7 +742,7 @@ export function GitDiffView({ diff, comments, notes, cursor, onCursor, navigatio
             </span>
           )
         })}
-      </DiffViewport>
+      </DiffViewport>}
       {notes && <OtherNotes notes={notes} items={unanchoredNotes} drafts={noteDrafts} lines={shownKeys} />}
       {cutOff && (
         <p className="git-diff-notice" role="status">

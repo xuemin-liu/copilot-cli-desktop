@@ -43,6 +43,26 @@ export async function displayedDiffHash(diff: GitDiff): Promise<string> {
   return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('')
 }
 
+const NOTES_ONLY_KEY = 'git-diff-notes-only'
+
+/** Whether diffs show only their notes, with the code folded away: one choice for uncommitted changes and commits. */
+export function useNotesOnly(): [boolean, (next: boolean) => void] {
+  const [notesOnly, setNotesOnly] = useState(() => {
+    try { return localStorage.getItem(NOTES_ONLY_KEY) === '1' } catch { return false }
+  })
+  return [notesOnly, next => {
+    setNotesOnly(next)
+    try { localStorage.setItem(NOTES_ONLY_KEY, next ? '1' : '0') } catch { /* Keep the in-memory choice. */ }
+  }]
+}
+
+export function NotesOnlyButton({ notesOnly, onChange }: { notesOnly: boolean; onChange(next: boolean): void }): JSX.Element {
+  return <button type="button" className="git-diff-notes-only" aria-pressed={notesOnly} onClick={() => onChange(!notesOnly)}
+    title={notesOnly ? 'Show the code with the notes between the lines' : 'Read the notes, with the code folded under each'}>
+    Notes only
+  </button>
+}
+
 /** The notes on one file of a commit. A commit cannot change, so its notes never need a refresh or another place. */
 export function useCommitNotes({ profileId, repoId, oid, path, diff, host }: {
   profileId: string; repoId: string; oid: string; path: string; diff: GitDiff | null; host: CommitNotesHost | undefined
