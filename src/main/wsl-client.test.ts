@@ -978,7 +978,10 @@ test('meeting transport outlasts a 20 minute round, ignores READ renewals and al
   t.mock.timers.tick(31 * 60_000)
   child.stdout.write(encodeFrame({ event: 'review-step', id: 3, step: 1 }))
   t.mock.timers.tick(60_000)
-  await assert.rejects(second, /WSL timed out waiting 32 minutes/)
+  // Fail on the next event loop turn if READ reset the timer. No real-time
+  // test timeout should be needed to detect a still-pending request.
+  const byNextTurn = Promise.race([second, new Promise(resolve => setImmediate(resolve))])
+  await assert.rejects(byNextTurn, /WSL timed out waiting 32 minutes/)
   assert.equal(client.closed, false)
   const closed = client.call({ op: 'reviewer-close' })
   await new Promise(resolve => setImmediate(resolve))

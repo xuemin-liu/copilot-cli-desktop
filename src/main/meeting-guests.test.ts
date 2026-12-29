@@ -410,22 +410,38 @@ function meeting(maxRounds = 6): {
   }
 }
 
-test('the host sees a missing reviewer on both an empty poll and a partial digest', async () => {
+for (const state of ['failed', 'left', 'starting'] as const) test(`the host sees a missing reviewer (${state}) on both an empty poll and a partial digest`, async () => {
   const { mailbox, deps, hub, call } = meeting()
   const { seat: host } = mailbox.invite('K7QF', 'Host', null, { kind: 'host', wsl: true })
   hub.start({ tabId: host.id, title: host.name, folder: null }, { topic: 'Review', post: 'Review', changes: null })
   mailbox.started(host, 'K7QF')
   const registry = new MeetingReviewerRegistry()
   const group = registry.create({ meetingId: 'K7QF', hostTabId: 'wsl', projectPath: '/', profileId: 'linux', allowAll: false,
-    reviewers: [{ cli: 'codex', id: 'one', label: 'Missing', name: 'Missing', config: {} }] })
+    reviewers: [{ cli: 'codex', id: 'one', label: 'Missing', name: 'Missing', config: {} },
+      { cli: 'codex', id: 'two', label: 'Remaining', name: 'Remaining', config: {} }] })
   const missing = group.seats.get('one')!
-  registry.failSeat(missing, missing.generation, 'Linux reviewer timed out')
+  const remaining = group.seats.get('two')!
+  group.stage = 'active'
+  assert.ok(registry.markJoined(remaining, remaining.generation))
+  if (state === 'left') assert.ok(registry.markJoined(missing, missing.generation))
+  assert.ok(registry.seatExited(missing, missing.generation, 'Linux reviewer timed out'))
+  if (state === 'starting') registry.replace(group.id, missing.id, 'host')
   deps.reviewRound = () => ({ view: hub.views()[0]!, group })
   const { seat } = mailbox.invite('K7QF', 'Remaining', null)
   await call(seat, 'next')
-  assert.match(await call(host, 'next', { wait: 1 }), /Nothing yet.*\nUnavailable reviewers: Missing \(failed\).*status/)
-  await call(seat, 'reply', { text: 'Checked' })
-  assert.match(await call(host, 'next'), /1 of 1 reviewers replied[\s\S]*Unavailable reviewers: Missing \(failed\)/)
+  const warning = `Unavailable reviewers: Missing (${state})`
+  const poll = await call(host, 'next', { wait: 1 })
+  assert.ok(poll.startsWith('Nothing yet.') && poll.includes(warning + '. Check status'))
+  const reply = 'Details\n-----\n```js\nconst x = 1'
+  await call(seat, 'reply', { text: reply })
+  const digest = await call(host, 'next', {}, 'mcp')
+  const boundary = digest.indexOf('\n-----\n')
+  assert.ok(boundary > 0)
+  const header = digest.slice(0, boundary)
+  assert.match(header, /1 of 1 reviewers replied/)
+  assert.ok(header.includes(warning + '. Check meeting_status'))
+  assert.ok(digest.slice(boundary).includes(reply))
+  assert.doesNotMatch(digest.slice(boundary), /Unavailable reviewers:/)
 })
 
 test('verified WSL host and managed MCP reviewer need the full staged and unstaged snapshot each round', async t => {

@@ -52,6 +52,30 @@ test('meeting and local turns use a bounded late reply window, separate from cha
   }
 })
 
+test('20-minute review commands outlive the ten-minute chat and PR limit', linux, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  // Node's mock clock does not advance native AbortSignal.timeout timers.
+  // Put the old CLI limit on the same clock as the worker deadline.
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    const controller = new AbortController()
+    setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), ms)
+    return controller.signal
+  })
+  const cli = copilotFixture("return 'Verified'")
+  const turn = { kind: 'post', round: 1, post: 'Check', replies: '', changes: '', snapshot: '' } as const
+  const signal = new AbortController().signal
+  for (const mode of [undefined, 'meeting', 'chat', 'pr'] as const) {
+    const input = mode ? { ...turn, mode } : turn
+    const budget = linuxMeetingBudget({ op: 'reviewer-turn', turn: input, roundTimeoutMinutes: 20 })
+    const deadline = budget ? performance.now() + budget.workerMs : undefined
+    const reply = runLinuxReview(cli, '/tmp', input, signal, deadline)
+    // Advance after spawn, before the event loop can deliver the child's reply.
+    t.mock.timers.tick(12 * 60_000)
+    if (!mode || mode === 'meeting') assert.equal(await reply, 'Verified')
+    else await assert.rejects(reply, /Linux reviewer command timed out/)
+  }
+})
+
 test('a labelled READ and its follow-up share one Linux worker deadline, then cleanup still works', { ...linux, timeout: 30_000 }, async t => {
   const repo = await repository()
   t.after(repo.cleanup)
@@ -69,6 +93,7 @@ test('a labelled READ and its follow-up share one Linux worker deadline, then cl
   const seat = new LinuxReviewSeat(repo.folder, repo, async () => cli)
   t.after(() => seat.close())
   const path = String(await seat.request({ op: 'reviewer-open', code: null, reviewer: { id: 'one', cli: 'copilot' } }))
+  const limits = t.mock.method(AbortSignal, 'timeout')
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const request = { op: 'reviewer-turn', roundTimeoutMinutes: 20, turn: { mode: 'meeting', kind: 'post', post: 'Check',
     round: 1, changes: '', replies: '', snapshot: '' } } as const
@@ -80,6 +105,7 @@ test('a labelled READ and its follow-up share one Linux worker deadline, then cl
   assert.equal(await Promise.race([step, running]), 1)
   t.mock.timers.tick(9 * 60_000)
   await checked
+  assert.ok(!limits.mock.calls.some(call => call.arguments[0] === 600_000), 'meeting lost its deadline on the way to the CLI')
   t.mock.timers.reset()
   await seat.close()
   await assert.rejects(access(path))
@@ -315,7 +341,10 @@ for (const linked of [false, true]) test('Linux private review without a remote,
     assert.equal(git(dir, 'rev-parse', 'HEAD').trim(), pin.head)
     assert.equal(git(dir, 'branch', '--show-current'), '')
     assert.equal(await readFile(join(dir, 'login.cfg'), 'utf8'), 'retry = 1\n')
-    assert.equal(await seat.request({ op: 'reviewer-turn', turn }), dir)
+    const limits = t.mock.method(AbortSignal, 'timeout')
+    assert.equal(await seat.request({ op: 'reviewer-turn', turn, roundTimeoutMinutes: 20 }), dir)
+    assert.ok(!limits.mock.calls.some(call => call.arguments[0] === 600_000), 'local review lost its deadline on the way to the CLI')
+    limits.mock.restore()
   }
   assert.equal(dirs.size, 2)
   assert.equal(repo.git('worktree', 'list', '--porcelain'), list)

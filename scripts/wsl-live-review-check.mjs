@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { GuestMailbox } from '../dist/src/main/meeting-guests.js'
+import { GuestMailbox, guestDeliveryText, handleGuestRequest } from '../dist/src/main/meeting-guests.js'
 import { MeetingHub, realMeetingTimers } from '../dist/src/main/meeting.js'
 import { roundPaths } from '../dist/src/main/meeting-messages.js'
 import { MeetingReviewerRegistry } from '../dist/src/main/meeting-reviewers.js'
@@ -73,7 +73,8 @@ SH
   const review = new LinuxReview(pin, local, () => !controller.signal.aborted, read)
   await review.validate(local, changes)
   const files = new Map()
-  const box = new GuestMailbox(realMeetingTimers)
+  const box = new GuestMailbox(realMeetingTimers, () => {},
+    (guest, item) => guestDeliveryText(guest, item, hub.folderOf(item.meetingId), 'guests'))
   const hub = new MeetingHub(() => 'meetings', {
     deliver: (id, item) => { if (item.kind !== 'add-dir') box.enqueue(id, { ...item, roundTimeoutMinutes }) },
     cancel: (meetingId, id) => box.cancel(meetingId, id),
@@ -96,7 +97,12 @@ SH
   group.commit = pin.head
   group.linuxReview = review
   group.stage = 'starting'
+  const answers = new Map()
   const deps = {
+    ready: () => true,
+    isOpen: id => hub.isOpen(id),
+    waitingOn: () => null,
+    reviewRound: () => ({ group, view: hub.views()[0] }),
     material: async (id, name, round) => files.get(roundPaths(hub.folderOf(id), round)[name]) ?? null,
     turnCompleted: (seat, item, reply) => hub.turnCompleted(seat.id, item, reply),
   }
@@ -124,17 +130,22 @@ SH
       assert.match(reply, /cap\.js/)
       assert.match(reply, /\b100\b/)
       assert.doesNotMatch(reply, /END-[a-f0-9-]{36}/)
+      answers.set(seat.id, reply)
       return reply
     }))
   }
   group.stage = 'active'
   hub.release(id)
   await Promise.race([...runs, box.wait(host.id, (roundTimeoutMinutes + 2) * 60_000, controller.signal)])
-  const digest = box.take(host.id)
-  assert.equal(digest?.kind, 'digest')
-  assert.match(digest.text, /2 of 2 reviewers replied/)
-  assert.ok(digest.text.includes('cap.js'))
-  log('Host digest received 2 of 2 reviews')
+  const digest = await handleGuestRequest(box, deps, host, 'next', { wait: 1 }, controller.signal)
+  assert.ok(digest.ok && box.given(host.id)?.kind === 'digest')
+  assert.match(digest.message, /2 of 2 reviewers replied/)
+  assert.doesNotMatch(digest.message, /Unavailable reviewers:/)
+  const replies = await deps.material(id, 'replies', 1)
+  for (const model of models) {
+    assert.ok(answers.has(model) && replies.includes(answers.get(model)))
+  }
+  log('Host next received 2 of 2 reviews and both full answers matched the replies document')
   box.localReview.page(host, 1, changes, 0, changes.length)
   const result = box.localReview.verify(box, host, { group, view: hub.views()[0] }, 1, changes, local.snapshot)
   log(result.message)

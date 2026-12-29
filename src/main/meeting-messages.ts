@@ -20,6 +20,12 @@ export const MAX_MEETING_TOPIC_CHARS = 200
 const MAX_TITLE_CHARS = 80
 const SEPARATOR = '\n-----\n'
 
+/** Desktop notices belong before the separator, even if a reply contains more separators. */
+export function meetingHeaderEnd(text: string): number {
+  const separator = text.indexOf(SEPARATOR)
+  return separator === -1 ? text.length : separator
+}
+
 /**
  * How Copilot runs the meeting helper from its shell tool: inside that PowerShell on Windows, `sh` elsewhere. A nested
  * `powershell.exe -ExecutionPolicy Bypass` was blocked on one computer with no output at all, so an agent could not tell why.
@@ -182,8 +188,8 @@ export function nativeChangesCall(round: number, offset = 0): string {
  * what a local review asks of a reviewer. Only the header is rewritten, never the material below the separator.
  */
 export function nativeLocalReviewMessage(text: string, folder: string, round: number): string {
-  const separator = text.indexOf(SEPARATOR)
-  const header = separator === -1 ? text : text.slice(0, separator)
+  const end = meetingHeaderEnd(text)
+  const header = text.slice(0, end)
   const line = changesLine(roundPaths(folder, round).changes)
   if (!header.split('\n').includes(line)) return text
   const lines = [
@@ -191,7 +197,7 @@ export function nativeLocalReviewMessage(text: string, folder: string, round: nu
     'Run that command first, then the command each page ends with, in order, until a page ends with [end]. Read every page before you answer, and do not open the patch file itself: Desktop counts only the pages it serves you, and a page you skip leaves this review without sign-off.' + MEETING_HELPER_NOTE,
     'Check each layer and the selected files against the manifest. Report the snapshot ID, coverage gaps, and findings by layer, file, line, severity and evidence. If HEAD differs from the manifest, report a gap.',
   ]
-  return header.split('\n').map(each => each === line ? lines.join('\n') : each).join('\n') + (separator === -1 ? '' : text.slice(separator))
+  return header.split('\n').map(each => each === line ? lines.join('\n') : each).join('\n') + text.slice(end)
 }
 
 export interface VoteMessage { id: string; round: number; host: MeetingParty; summary: string; folder: string; joinedLate: boolean; role?: string | null; deferral?: boolean; coWork?: boolean }
