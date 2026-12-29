@@ -1466,7 +1466,10 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
   }, [notesScope])
 
   const promptTargetId = useRef<string | undefined>(undefined)
-  useLayoutEffect(() => { promptTargetId.current = promptTarget?.id }, [promptTarget?.id])
+  useLayoutEffect(() => {
+    promptTargetId.current = promptTarget?.id
+    return () => { promptTargetId.current = undefined }
+  }, [promptTarget?.id])
 
   const [reattaching, setReattaching] = useState(false)
   const notesBusy = askingQuestion || requestingNotes || reattaching
@@ -2325,7 +2328,7 @@ export function GitPanel({ profileId, wsl = false, folder, selectionKey = profil
                           <button type="button" onClick={() => { setNotesFailure(null); setNotesReload({}) }}>Try again</button></p>
                       )}
                       {!diffError && selectedEntry !== null && sameDisplay && aiNotes.full && (
-                        <GitNotesLimit profileId={profileId} full={aiNotes.full}
+                        <GitNotesLimit profileId={profileId} full={aiNotes.full} onCleared={() => setNotesReload({})}
                           onError={cause => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff')} />
                       )}
                       {!diffError && selectedEntry !== null && currentAiNotes.length > 0 && (

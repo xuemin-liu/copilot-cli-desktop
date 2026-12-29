@@ -45,6 +45,7 @@ export class GitNotesReads {
     if (!entry) this.shared.set(profileId, entry = { subscriberId: this.nextSubscriber--, holders: 0, view: undefined })
     const held = entry
     held.holders++
+    let fresh = !held.view
     // Start before the panel can let go. A failure is reported by the first read, which opens again.
     this.open(profileId, held).catch(() => undefined)
     let released = false
@@ -52,8 +53,9 @@ export class GitNotesReads {
     return {
       repos: async () => {
         check()
-        // Repositories come and go while a request is open, so look again.
-        held.view = undefined
+        // Repositories come and go while a request is open, so look again, unless this request only just opened them.
+        if (!fresh) held.view = undefined
+        fresh = false
         const view = await this.open(profileId, held)
         check()
         return { subscriberId: held.subscriberId, repos: view.repos }
@@ -61,6 +63,7 @@ export class GitNotesReads {
       read: async (folder, work) => {
         for (let retried = false; ; retried = true) {
           check()
+          fresh = false
           const opening = this.open(profileId, held)
           try {
             const view = await opening

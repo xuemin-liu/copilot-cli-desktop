@@ -234,12 +234,16 @@ export const STATUS_TOO_LARGE_MESSAGE = 'This repository has too many changed fi
 const CONTENT_STAMP_FILES = 400
 
 /**
- * Changes when a file with unstaged changes is edited again. The status list cannot show that: the file was "modified"
+ * Changes when a changed file is edited again, but not when it is only staged. The status list cannot show that: the file was "modified"
  * before and is "modified" after, so nothing in the list changes and a diff that is open stays as it was.
  */
 export async function worktreeContentStamp(root: string, entries: readonly GitStatusEntry[]): Promise<string> {
   const hash = createHash('sha256')
-  const changed = entries.filter(entry => !entry.isDirectory && !entry.submodule && (entry.kind === 'untracked' || entry.kind === 'unmerged' || entry.worktree !== '.')).slice(0, CONTENT_STAMP_FILES)
+  const unstaged = (entry: GitStatusEntry): boolean => entry.kind === 'untracked' || entry.kind === 'unmerged' || entry.worktree !== '.'
+  const files = entries.filter(entry => !entry.isDirectory && !entry.submodule)
+  // Past the limit, unstaged files matter more. In the order of their paths, because staging moves a file in the list.
+  const changed = [...files.filter(unstaged), ...files.filter(entry => !unstaged(entry))].slice(0, CONTENT_STAMP_FILES)
+    .sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
   const facts = await Promise.all(changed.map(entry => lstat(join(root, entry.path)).then(info => `${info.mtimeMs}:${info.size}`, () => 'gone')))
   changed.forEach((entry, index) => hash.update(`${entry.path}\0${facts[index]}\0`))
   return hash.digest('hex').slice(0, 16)

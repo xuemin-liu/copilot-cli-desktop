@@ -11,7 +11,7 @@ import {
 import { GitNotesReads, REPOSITORY_GONE, type GitNotesReader, type GitNotesReadsDeps } from './git-notes-reads.js'
 import { composeLineQuestionPrompt, maskSecrets } from './git-prompt.js'
 import {
-  coverChanges, defaultRepo, MAX_REVIEW_FILES, MAX_SUMMARY_CHARS, reviewEntries,
+  changedCode, coverChanges, defaultRepo, MAX_REVIEW_FILES, MAX_SUMMARY_CHARS, reviewEntries,
   type GitNotesFileCoverage, type GitNotesFileReason, type GitNotesOverview, type GitNotesTarget,
 } from './git-notes-review.js'
 import { GIT_SUBSCRIPTION_MISSING, type GitEntryView, type GitNotesDiff, type GitNotesWithheldReason, type GitRepoStatusView } from './git-types.js'
@@ -278,6 +278,8 @@ interface StoredSummary {
   changes: string
   /** Not every file could be read then, so a difference proves nothing. */
   partial?: true
+  /** Size and time of the changed files, for those whose content nobody could compare. */
+  stamp?: string
 }
 
 interface StoredWorkspaceNotes {
@@ -395,9 +397,9 @@ function rangesOverlap(aStart: number, aEnd: number, bStart: number, bEnd: numbe
   return aStart <= bEnd && bStart <= aEnd
 }
 
-/** The rows of a diff as a session reads them, one for each line. A row never fills more than a page. */
-function annotateRows(lines: readonly NumberedDiffLine[], redactedKeys: ReadonlySet<string>, maxLineChars = MAX_CURRENT_DIFF_CHARS / 2): string[] {
-  return lines.map(entry => {
+/** The rows of a diff as a session reads them, one for each line. A row never fills more than a page. `cut` collects the rows that are not complete. */
+function annotateRows(lines: readonly NumberedDiffLine[], redactedKeys: ReadonlySet<string>, cut: Set<number>, maxLineChars = MAX_CURRENT_DIFF_CHARS / 2): string[] {
+  return lines.map((entry, index) => {
     let prefix = '        '
     let content = entry.text.replace(CONTROL_CHARS, '')
     if (entry.newLine !== null && entry.oldLine !== null) {
@@ -420,27 +422,33 @@ function annotateRows(lines: readonly NumberedDiffLine[], redactedKeys: Readonly
     } else {
       content = maskSecrets(content).text
     }
-    return prefix + (content.length > maxLineChars ? content.slice(0, maxLineChars) + '…' : content)
+    if (content.length <= maxLineChars) return prefix + content
+    cut.add(index)
+    return prefix + content.slice(0, maxLineChars) + '…'
   })
 }
 
-interface DiffPage { from: number; to: number; text: string }
+interface DiffPage { from: number; to: number; text: string; cut: boolean }
 
 /** Split a long diff between rows, so that every page fits in one answer. The same diff always gives the same pages. */
 function diffPages(snapshot: AuthoritativeDiffSnapshot): DiffPage[] {
-  const rows = annotateRows(snapshot.numberedLines.slice(0, MAX_RENDERED_LINES), snapshot.redactedKeys)
+  const cut = new Set<number>()
+  const rows = annotateRows(snapshot.numberedLines.slice(0, MAX_RENDERED_LINES), snapshot.redactedKeys, cut)
   const pages: DiffPage[] = []
+  const add = (from: number, to: number): void => {
+    pages.push({ from, to, text: rows.slice(from, to).join('\n'), cut: [...cut].some(row => row >= from && row < to) })
+  }
   let from = 0
   let chars = 0
   rows.forEach((row, index) => {
     if (chars && chars + row.length + 1 > MAX_CURRENT_DIFF_CHARS) {
-      pages.push({ from, to: index, text: rows.slice(from, index).join('\n') })
+      add(from, index)
       from = index
       chars = 0
     }
     chars += row.length + 1
   })
-  pages.push({ from, to: rows.length, text: rows.slice(from).join('\n') })
+  add(from, rows.length)
   return pages
 }
 
@@ -570,7 +578,7 @@ export class GitDiffNotesService {
   // These guards live only for the duration of an IPC send, including the wait for a paste echo.
   private readonly sending = new Set<string>()
   /** What `targets` offered to a session. It picks one of these and never names a folder itself. */
-  private readonly targets = new Map<string, Map<string, { profileId: string; target: GitNotesTarget }>>()
+  private readonly targets = new Map<string, { profileId: string; offered: Map<string, GitNotesTarget> }>()
   private contextSeq = 0
 
   constructor(private readonly deps: GitDiffNotesDeps) {
@@ -650,9 +658,9 @@ export class GitDiffNotesService {
       }
       const summaries = Object.create(null) as Record<string, StoredSummary>
       for (const [folder, entry] of Object.entries((raw as { summaries?: unknown }).summaries ?? {})) {
-        const { text, savedAt, changes, partial } = (entry ?? {}) as Partial<StoredSummary>
+        const { text, savedAt, changes, partial, stamp } = (entry ?? {}) as Partial<StoredSummary>
         if (typeof text === 'string' && typeof savedAt === 'string' && typeof changes === 'string') {
-          summaries[folder] = { text: maskAndClean(text, MAX_SUMMARY_CHARS), savedAt: savedAt.slice(0, 32), changes, ...(partial === true && { partial }) }
+          summaries[folder] = { text: maskAndClean(text, MAX_SUMMARY_CHARS), savedAt: savedAt.slice(0, 32), changes, ...(partial === true && { partial }), ...(typeof stamp === 'string' && { stamp: stamp.slice(0, 64) }) }
         }
       }
       const loaded: StoredWorkspaceNotes = { version: 1, buckets, summaries }
@@ -762,9 +770,7 @@ export class GitDiffNotesService {
         if (ctx.profileId === profileId) contexts.delete(id)
       }
     }
-    for (const offered of this.targets.values()) {
-      for (const [id, { profileId: owner }] of offered) if (owner === profileId) offered.delete(id)
-    }
+    for (const [sessionId, asked] of this.targets) if (asked.profileId === profileId) this.targets.delete(sessionId)
   }
 
   /** Remove all cached contexts and persisted notes when a workspace is removed. */
@@ -1060,7 +1066,8 @@ export class GitDiffNotesService {
           }
         }
       }
-      const full = (current?.length ?? 0) >= MAX_NOTES_PER_FILE ? 'file' as const
+      // Reading the notes can have moved them here from the other side.
+      const full = (data.buckets[key]?.notes.length ?? 0) >= MAX_NOTES_PER_FILE ? 'file' as const
         : this.totalNotes(data) >= MAX_NOTES_PER_WORKSPACE && !this.removable(data, repo.folder, path) ? 'workspace' as const : undefined
       return {
         ...(full && { full }),
@@ -1244,7 +1251,7 @@ export class GitDiffNotesService {
     const nearby = snapshot.numberedLines.slice(Math.max(0, order - 3), Math.min(order + 4, MAX_RENDERED_LINES))
       .filter(row => row.newLine !== null || row.oldLine !== null)
     const { withheldReason } = snapshot.viewDiff
-    const excerpt = withheldReason ? null : annotateRows(nearby, snapshot.redactedKeys, 320).join('\n')
+    const excerpt = withheldReason ? null : annotateRows(nearby, snapshot.redactedKeys, new Set(), 320).join('\n')
     return composeLineQuestionPrompt({ folder: snapshot.repoFolder, path, staged, side, line, excerpt, withheldReason, question })
   }
 
@@ -1594,12 +1601,14 @@ export class GitDiffNotesService {
   /** Offer the repositories of the workspace, the one that the session works in first. */
   private async listTargets(sessionId: string, profileId: string) {
     if (!this.deps.canAccessSharedTab(sessionId, profileId)) throw new Error('This session cannot read the Git panel of this workspace now. Ask the person to open its tab.')
+    // In place before the reads, so a session or workspace that ends meanwhile takes it away.
+    const offered = new Map<string, GitNotesTarget>()
+    this.targets.set(sessionId, { profileId, offered })
     const reader = this.reads.hold(profileId)
     try {
       const { subscriberId, repos } = await reader.repos()
       const first = defaultRepo(repos, this.deps.sessionFolder(sessionId))
       const listed = [...first ? [first] : [], ...repos.filter(repo => repo !== first)].slice(0, MAX_TARGETS)
-      const offered = new Map<string, { profileId: string; target: GitNotesTarget }>()
       const targets = []
       for (const repo of listed) {
         const about = { repoName: repo.name, repoFolder: repo.folder, branch: repo.branch, default: repo === first }
@@ -1610,24 +1619,23 @@ export class GitDiffNotesService {
           continue
         }
         const targetId = 'target-' + randomBytes(16).toString('hex')
-        offered.set(targetId, { profileId, target: { kind: 'uncommitted', repoFolder: repo.folder, repoName: repo.name } })
+        offered.set(targetId, { kind: 'uncommitted', repoFolder: repo.folder, repoName: repo.name })
         targets.push({ targetId, kind: 'uncommitted', ...about, changedFiles: reviewEntries(status).length + (status.truncated ? '+' : '') })
         const commits = await this.deps.readCommits?.(profileId, subscriberId, repo.id, repo === first ? MAX_RECENT_COMMITS : 1).catch(() => []) ?? []
         for (const { oid, subject } of commits) {
           const commitId = 'target-' + randomBytes(16).toString('hex')
-          offered.set(commitId, { profileId, target: { kind: 'commit', oid, subject, repoFolder: repo.folder, repoName: repo.name } })
+          offered.set(commitId, { kind: 'commit', oid, subject, repoFolder: repo.folder, repoName: repo.name })
           targets.push({ targetId: commitId, kind: 'commit', repoName: repo.name, repoFolder: repo.folder, commit: oid.slice(0, 12), subject: maskAndClean(subject, 200) })
         }
       }
-      this.targets.set(sessionId, offered)
       return { targets, ...(repos.length > listed.length && { moreRepositories: repos.length - listed.length }) }
     } finally { reader.release() }
   }
 
   /** What `targets` offered to this session under an ID. */
   offered(sessionId: string, profileId: string, targetId: string): GitNotesTarget | undefined {
-    const offered = this.targets.get(sessionId)?.get(targetId)
-    return offered?.profileId === profileId ? offered.target : undefined
+    const asked = this.targets.get(sessionId)
+    return asked?.profileId === profileId ? asked.offered.get(targetId) : undefined
   }
 
   /** Whether an ID, also one of a single file, belongs to a request that was made here. */
@@ -1710,8 +1718,13 @@ export class GitDiffNotesService {
 
   /** Start a request that the session chose itself, and answer with its files. */
   async openReview(input: { sessionId: string; ownerId: string; profileId: string; target: GitNotesTarget }) {
-    const { contextId } = this.prepareReview({ ...input, toolTabId: '' })
-    return this.listReview(input.sessionId, input.profileId, input.ownerId, contextId)
+    const { contextId, revoke } = this.prepareReview({ ...input, toolTabId: '' })
+    try { return await this.listReview(input.sessionId, input.profileId, input.ownerId, contextId) }
+    catch (error) {
+      // The session never got the ID.
+      revoke()
+      throw error
+    }
   }
 
   /** Bind a request to all changes of one repository. The files are listed when the session reads it. */
@@ -1773,11 +1786,11 @@ export class GitDiffNotesService {
     const text = maskAndClean(raw, MAX_SUMMARY_CHARS)
     if (!text) throw new Error('The summary is empty.')
     const { repoFolder } = ctx
-    const { overview, changes, partial } = await ctx.reader.read(repoFolder, (reader, repoId) => this.measure(profileId, reader, repoId))
+    const { overview, ...measured } = await ctx.reader.read(repoFolder, (reader, repoId) => this.measure(profileId, reader, repoId))
     await this.enqueue(profileId, async () => {
       check()
       const data = await this.loadWorkspace(profileId)
-      data.summaries[this.home(repoFolder)] = { text, savedAt: new Date().toISOString(), changes, ...(partial && { partial }) }
+      data.summaries[this.home(repoFolder)] = { text, savedAt: new Date().toISOString(), ...measured }
       await this.saveWorkspace(profileId, data)
     })
     this.changed({ profileId, repoFolder })
@@ -1806,7 +1819,7 @@ export class GitDiffNotesService {
    * Read every changed file and count which changes a current explanation covers. This takes a while, so it works on a copy
    * outside the queue: replies and other notes go on meanwhile, and nothing is saved here.
    */
-  private async measure(profileId: string, senderId: number, repoId: string, budget = REVIEW_READ_MS): Promise<{ overview: GitNotesOverview; changes: string; partial: boolean }> {
+  private async measure(profileId: string, senderId: number, repoId: string, budget = REVIEW_READ_MS): Promise<Pick<StoredSummary, 'changes' | 'partial' | 'stamp'> & { overview: GitNotesOverview }> {
     const until = Date.now() + budget
     const status = await this.deps.readRepoStatus(profileId, senderId, repoId)
     if (status.summary.state !== 'ready') throw new Error('Git could not read this repository, or its settings need a review in the Git panel first.')
@@ -1814,12 +1827,13 @@ export class GitDiffNotesService {
     const data = await this.enqueue(profileId, () => this.loadWorkspace(profileId))
     const entries = reviewEntries(status)
     const files: GitNotesFileCoverage[] = []
-    const parts: string[] = []
+    // Staging moves a change to the other side without changing it, so the side does not count.
+    const parts: [path: string, content: string][] = []
     for (const { entry, staged } of entries.slice(0, MAX_REVIEW_FILES)) {
       const { path } = entry
       const none = (reason: GitNotesFileReason): void => {
         files.push({ path, staged, changes: 0, explained: 0, missing: [], reason })
-        parts.push(JSON.stringify([path, staged, reason]))
+        parts.push([path, reason])
       }
       if (entry.isDirectory) { none('directory'); continue }
       if (Date.now() > until) { none('not-checked'); continue }
@@ -1831,7 +1845,7 @@ export class GitDiffNotesService {
         continue
       }
       const { kind, truncated, withheldReason } = snapshot.viewDiff
-      parts.push(JSON.stringify([path, staged, snapshot.diffHash]))
+      parts.push([path, kind === 'text' ? hashText(changedCode(snapshot.numberedLines)) : kind])
       if (kind !== 'text' || withheldReason) {
         files.push({ path, staged, changes: 0, explained: 0, missing: [], reason: withheldReason ?? (kind as Exclude<typeof kind, 'text'>) })
         continue
@@ -1841,12 +1855,17 @@ export class GitDiffNotesService {
       files.push({ path, staged, ...coverChanges(snapshot.numberedLines, current),
         ...((truncated || snapshot.numberedLines.length > MAX_RENDERED_LINES) && { reason: 'too-many-lines' as const }) })
     }
-    const changes = hashText(parts.join('\n'))
+    const changes = hashText(JSON.stringify(parts.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)))
     const partial = files.some(file => file.reason === 'not-checked' || file.reason === 'unavailable')
+    const moreFiles = Math.max(entries.length, status.truncated ? status.totalEntries : 0) - files.length
+    // Binary files and the like always look the same here. Their size and time tell when they may have changed.
+    const stamp = moreFiles > 0 || files.some(file => file.reason && file.reason !== 'empty') ? status.summary.contentStamp : undefined
     const saved = data.summaries[this.home(repoFolder)]
-    return { changes, partial, overview: {
-      repoFolder, files, moreFiles: Math.max(entries.length, status.truncated ? status.totalEntries : 0) - files.length,
-      summary: saved ? { text: saved.text, savedAt: saved.savedAt, outdated: saved.changes === changes ? false : partial || saved.partial ? null : true } : null,
+    const same = saved?.changes === changes
+    const unsure = same ? saved.stamp !== stamp : partial || saved?.partial
+    return { changes, ...(partial && { partial }), ...(stamp && { stamp }), overview: {
+      repoFolder, files, moreFiles,
+      summary: saved ? { text: saved.text, savedAt: saved.savedAt, outdated: unsure ? null : !same } : null,
     } }
   }
 
@@ -1858,7 +1877,7 @@ export class GitDiffNotesService {
     if (!shown) throw new Error(`This diff has ${pages.length} page${pages.length === 1 ? '' : 's'}.`)
     ctx.pagesRead.add(page)
     return {
-      diff: shown.text, truncated: snapshot.numberedLines.length > MAX_RENDERED_LINES,
+      diff: shown.text, truncated: shown.cut || snapshot.numberedLines.length > MAX_RENDERED_LINES,
       ...(pages.length > 1 && { page, pages: pages.length }),
       ...(page < pages.length && { more: `Read the next page with list ${ctx.id} ${page + 1}. Notes can only be added to pages that you have read.` }),
     }

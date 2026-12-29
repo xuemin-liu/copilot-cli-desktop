@@ -175,6 +175,13 @@ shardedTest('editing a changed file again is pushed as a change, with the file l
   h.service.requestRefresh(PROFILE)
   await new Promise(resolve => setTimeout(resolve, 300))
   assert.equal(h.events.length, baseline + 2, 'an unchanged poll pushes nothing')
+
+  // Staging moves both files in the list and changes neither.
+  h.fixture.plain(h.project, 'add', '.')
+  h.service.requestRefresh(PROFILE)
+  const staged = repoAt(await waitFor(() => h.events.length > baseline + 2 && h.events.at(-1)), '.')!
+  assert.equal((await h.service.getStatus(SUBSCRIBER, PROFILE, first.id)).staged.length, 2)
+  assert.equal(staged.contentStamp, third.contentStamp)
 })
 
 shardedTest('a status too large to read says so plainly, and lists nothing to act on', { skip }, async (t) => {
