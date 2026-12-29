@@ -155,13 +155,12 @@ test('a file that could not be read leaves open whether the summary is outdated'
 
 test('staging does not make a summary outdated, also for a new file, but an edit does', async t => {
   const fx = await fixture(t)
-  const added = ['@@ -0,0 +1,2 @@', '+one', '+two']
-  fx.state.files = [{ path: 'a.ts', text: HUNK }, { path: 'new.ts', text: ['diff --git a/new.ts b/new.ts', '--- /dev/null', '+++ b/new.ts', ...added].join('\r\n') }]
+  fx.state.files = [{ path: 'a.ts', text: HUNK }, { path: 'new.ts', text: ['--- /dev/null', '+++ b/new.ts', '@@ -0,0 +1,1 @@', '+one'].join('\r\n') }]
   const review = await fx.open()
   await fx.ask({ action: 'summary', contextId: review.reviewId, text: 'Done' })
   const outdated = async () => (await fx.service.overview(PROFILE, 10, 'repo-1')).summary?.outdated
   fx.state.stamp = 'stamp-2'
-  fx.state.files = [{ path: 'new.ts', staged: true, text: ['diff --git a/new.ts b/new.ts', 'new file mode 100644', 'index 0000000..814f4a4', '--- /dev/null', '+++ b/new.ts', ...added].join('\n') },
+  fx.state.files = [{ path: 'new.ts', staged: true, text: ['diff --git a/new.ts b/new.ts', 'new file mode 100644', 'index 0000000..814f4a4', '--- /dev/null', '+++ b/new.ts', '@@ -0,0 +1 @@', '+one', '\\ No newline at end of file'].join('\n') },
     { path: 'a.ts', staged: true, text: HUNK }]
   assert.equal(await outdated(), false)
   fx.state.files[1]!.text = HUNK.replace('+six', '+SIX')

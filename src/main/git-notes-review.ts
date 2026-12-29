@@ -75,14 +75,6 @@ export function coverChanges(lines: readonly NumberedDiffLine[], current: readon
   return { changes: runs.length, explained: runs.length - missing.length, missing }
 }
 
-/**
- * The changed code of one file, to tell later whether it is still the same. Git writes another header for a new file once it is
- * staged, and can change its line ends, so neither counts.
- */
-export function changedCode(lines: readonly NumberedDiffLine[]): string {
-  return lines.filter(line => line.kind !== 'meta').map(line => line.text.replace(/\r$/, '')).join('\n')
-}
-
 /** Every changed file, once for each side that it has changes on. */
 export function reviewEntries(status: GitRepoStatusView): { entry: GitEntryView; staged: boolean }[] {
   const seen = new Set<string>()
