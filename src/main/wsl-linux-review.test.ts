@@ -129,6 +129,25 @@ test('Copilot reads the complete UTF-8 patch and only its final answer reaches t
   assert.equal(await runLinuxReview(copilotFixture("return '" + verdict + "'"), '/tmp', pr, signal), verdict)
 })
 
+test('Copilot preserves Unicode line and paragraph separators inside JSONL records', linux, async () => {
+  const text = 'first\u2028second\u2029last'
+  const turn = { kind: 'post', round: 1, post: 'Check', replies: '', changes: '+' + text, snapshot: 'a'.repeat(64) } as const
+  const cli = fixture(String.raw`
+    const input = require('fs').readFileSync(0, 'utf8')
+    const receipt = input.split('\nReceipt: ').at(-1)
+    const text = JSON.parse(input.split('\n').at(-2)).changes.slice(1)
+    const events = [
+      { type: 'user.message', data: { content: input } },
+      { type: 'tool.execution_complete', data: { result: { content: text.repeat(12000) } } },
+      { type: 'assistant.message', data: { content: text + '\n' + receipt } },
+      { type: 'result', exitCode: 0 },
+    ]
+    // Include a multi-chunk file read, CRLF records and an unterminated final result.
+    process.stdout.write(events.map(event => JSON.stringify(event)).join('\r\n'))
+  `)
+  assert.equal(await runLinuxReview(cli, '/tmp', turn, new AbortController().signal), text)
+})
+
 test('Copilot can read many files without spending the reply budget on tool results', linux, async () => {
   const turn = { kind: 'post', round: 1, post: 'Check', replies: '', changes: '', snapshot: 'a'.repeat(64) } as const
   const run = (files: number, noise = 0) => runLinuxReview(fixture(String.raw`

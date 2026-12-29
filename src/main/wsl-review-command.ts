@@ -1,5 +1,4 @@
 import { spawn } from 'node:child_process'
-import { createInterface } from 'node:readline'
 import { prVerificationInstructions } from './pr-verification.js'
 import { REVIEW_DISCOVERY } from './review-guidance.js'
 import { randomUUID } from 'node:crypto'
@@ -52,14 +51,27 @@ async function execute(command: ReviewCommand, cwd: string, input: string, signa
     child.stdout.on('data', collect(out))
     child.stderr.on('data', collect(err))
     if (copilot) {
-      const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
-      lines.on('error', stop)
-      lines.on('line', line => {
-        if (error) return
+      // JSONL uses LF. readline would also split valid strings at U+2028
+      // and U+2029. Decode only complete records so UTF-8 can span chunks.
+      const parts: Buffer[] = []
+      const readLine = () => {
         // Never forward a parser's excerpt of the private review.
-        try { error = copilot.read(line) ?? '' } catch { error = failure }
+        try { error = copilot.read(Buffer.concat(parts)) ?? '' } catch { error = failure }
+        parts.length = 0
         if (error) stop()
+      }
+      child.stdout.on('error', stop)
+      child.stdout.on('data', (chunk: Buffer) => {
+        let start = 0
+        while (!error && start < chunk.length) {
+          const end = chunk.indexOf(0x0a, start)
+          if (end < 0) { parts.push(chunk.subarray(start)); break }
+          parts.push(chunk.subarray(start, end))
+          readLine()
+          start = end + 1
+        }
       })
+      child.stdout.once('end', () => { if (!error && parts.length) readLine() })
     }
     child.once('error', stop)
     child.once('exit', kill)
@@ -137,8 +149,8 @@ function copilotEvents(prompt: string) {
   let echoes = 0, tools = 0
   let reply: unknown
   let completed = false
-  function read(line: string) {
-    const event = JSON.parse(line)
+  function read(line: Buffer) {
+    const event = JSON.parse(line.toString('utf8'))
     if (completed || typeof event.type !== 'string' || event.type === 'session.error') return failure
     if (nestedCopilotRecord(event) || event.isSidechain || event.data?.isSidechain || event.detachedFromSpawningParentSessionId) return
     if (event.type === 'user.message') {
@@ -146,7 +158,7 @@ function copilotEvents(prompt: string) {
       const transformed = event.data.transformedContent
       echoes = typeof transformed === 'string' && transformed.includes(prompt) ? 2 : 1
     } else if (event.type === 'tool.execution_complete' && echoes) {
-      tools += Buffer.byteLength(line)
+      tools += line.length
       if (tools > toolLimit) return excessOutput
     } else if (event.type === 'assistant.message' && echoes) {
       reply = event.data?.toolRequests?.length ? undefined : event.data?.content
