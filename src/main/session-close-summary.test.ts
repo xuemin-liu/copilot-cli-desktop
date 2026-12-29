@@ -269,6 +269,9 @@ test('unsupported CLI modes and mismatched provider settings never launch a summ
   assert.equal(await generateSessionTitle('claude', id, { ...launch, env: { CLAUDE_CONFIG_DIR: claude } }, AbortSignal.timeout(5000)), 'Sensitive fixture text')
   assert.equal(await generateSessionTitle('codex', id, { ...launch, env: { CODEX_HOME: codex } }, AbortSignal.timeout(5000)), null)
   assert.equal(existsSync(called), false)
+  if (process.platform === 'win32') {
+    await t.test('the Windows device policy command returns a known status', () => device.verifyRegistryCommand())
+  }
 })
 
 test('Codex summarizes real user and final reply records in its configured store', async t => {
