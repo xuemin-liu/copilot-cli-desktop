@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
 // Also serialized into the Linux loopback provider. Only a fixed fixture reply and validated IDs enter the shell.
@@ -361,7 +363,10 @@ export async function checkDiffQuestions(win, tabId, { commitAll, commands = [],
         // The panel only says what became of the request while it is open.
         await click('.session-git-toggle')
         await delay(3000)
-        assert.fail('Explain all changes ' + label + ' ' + JSON.stringify(seen) + '\nThe panel said: ' + await ui(messages) + '\n' + state)
+        const { app } = await import('electron')
+        const log = (await readFile(join(app.getPath('userData'), 'logs', 'app.log'), 'utf8').catch(() => '')).split('\n')
+        assert.fail('Explain all changes ' + label + ' ' + JSON.stringify(seen) + '\nThe panel said: ' + await ui(messages) + '\n'
+          + log.filter(line => line.includes('request not sent')).join('\n') + '\n' + state)
       }
     }
     requests.handleCliRequest = handle

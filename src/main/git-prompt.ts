@@ -347,7 +347,7 @@ export const GIT_NOTE_WRITING = [
 ].join('\n')
 export const GIT_REPLY_WRITING = 'Answer the question directly in the first sentence, then briefly explain why.'
 
-/** Where the notes request goes. `tools`: a Codex in WSL, whose sandbox blocks the shell helper, uses its session tools. */
+/** Where the notes request goes. `tools`: a Codex, which cannot run the shell helper freely, uses its session tools. */
 interface NoteToolsTarget { platform?: NodeJS.Platform; wsl?: boolean; tools?: boolean }
 
 /** How this session reads and writes notes, in words that fit into the requests below. */

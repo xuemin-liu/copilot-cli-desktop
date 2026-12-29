@@ -7,7 +7,10 @@ import {
   createWorkspaceProfile,
   DEFAULT_DESKTOP_CONFIG,
 } from './desktop-config.js'
-import { SESSION_CLIS, type OtherCli } from './session-cli.js'
+import {
+  SESSION_CLIS,
+  type OtherCli,
+} from './session-cli.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
 import type {
   GitDiffNotesFileView,
@@ -842,6 +845,14 @@ for (const where of ['host', 'wsl'] as const) {
     assert.deepEqual(await outcome, { result: 'pasted', typed: true })
     assert.equal(await h.request('desktop:unsent-input', id), 'also explain the tests')
     assert.equal(spawn.written.length, 1, 'no Enter and no Ctrl+C')
+    const again = await ask()
+    assert.deepEqual([again.result, 'reason' in again && again.reason], ['paste', 'draft'])
+    const log = async () => (await readFile(join(directory, 'logs', 'app.log'), 'utf8').catch(() => '')).split('\n')
+      .filter(line => line.includes('Git notes request not sent ')).map(line => JSON.parse(line.split('not sent ')[1]!))
+    await waitFor(log, entries => entries.length === 2, 'the log says why')
+    const [pasted, refused] = await log()
+    assert.deepEqual([pasted.result, pasted.failed, refused.result], ['pasted', [], 'paste'])
+    assert.ok(refused.failed.includes('draftEmpty'))
     await h.request('desktop:write-tab', id, '\r')
     assert.deepEqual(spawn.written.slice(1), ['\r'], 'the keyboard works again')
   }))

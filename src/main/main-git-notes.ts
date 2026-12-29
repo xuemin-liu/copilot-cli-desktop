@@ -494,9 +494,10 @@ export async function submitGitNotesRequest(
   const held: string[] = []
   const holding = (): boolean => heldInput.get(tabId) === held
   let turn: object | undefined
+  let refused: AskChecks['failed'] = []
   const outcome = await runNotesRequestSubmit(prompt, {
     read: ask?.read ?? read,
-    ...(ask && { beforePaste: ask.beforePaste }),
+    beforePaste: (state, checks) => { refused = checks.failed; ask?.beforePaste(state, checks) },
     diff,
     beginHold: () => { heldInput.set(tabId, held) },
     holding,
@@ -533,6 +534,10 @@ export async function submitGitNotesRequest(
     },
   })
   if (outcome.result === 'changed' || outcome.result === 'pasted') ask?.withheld(outcome.result)
+  // A question in WSL Copilot has its own, longer entry. Names of checks only, never what the prompt box holds.
+  if (outcome.result !== 'sent' && !ask) {
+    void writeAppLog(`Git notes request not sent ${JSON.stringify({ result: outcome.result, failed: refused, screen: session.screenDiagnostic })}`).catch(() => {})
+  }
   if (outcome.result !== 'sent') noteTurn(turns => turns.sendWithheld(tabId, turn))
   return outcome
 }

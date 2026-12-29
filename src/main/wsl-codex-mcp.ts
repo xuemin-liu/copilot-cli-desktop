@@ -51,7 +51,7 @@ const NOTES_WRITE = ['add', 'reply', 'summary', 'open']
 const notesId = { type: 'string', maxLength: 128 }
 
 /** Notes never leave Desktop and never change a file. Only deleting one loses something, so that is a tool of its own. */
-const notesTools: readonly McpTool[] = [
+export const codexNotesTools: readonly McpTool[] = [
   {
     name: 'session_git_notes_read', annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     description: 'Read the AI notes and diffs of Desktop’s Git diff panel. guide explains all actions and how to write notes. list with the '
@@ -113,7 +113,7 @@ const tools: readonly McpTool[] = [
       + 'whose outcome is unknown.',
     inputSchema: { type: 'object', required: ['plan'], additionalProperties: false, properties: { plan: { type: 'object' } } },
   },
-  ...notesTools,
+  ...codexNotesTools,
 ]
 
 const GUIDE = `This guide shows shell commands. Do not run them here: the sandbox blocks that helper. Use the session tools instead.
@@ -140,7 +140,7 @@ function testPlan(plan: Record<string, unknown>): unknown {
 
 /** Desktop parses the request, as for the shell helper. Here only the shape and the helper's size limits are checked. */
 function notesRequest(name: string, args: Record<string, unknown>): Record<string, unknown> | undefined {
-  const tool = notesTools.find(entry => entry.name === name)
+  const tool = codexNotesTools.find(entry => entry.name === name)
   const { properties } = tool!.inputSchema as { properties: object }
   if (Object.keys(args).some(key => !Object.hasOwn(properties, key))) return
   const request = name === 'session_git_notes_delete' ? { ...args, action: 'delete' } : args
@@ -158,7 +158,7 @@ export type CodexGuide = (topic: 'browser' | 'git-notes') => Promise<string>
 export function codexTool(name: string, args: Record<string, unknown>, send: (tool: unknown) => Promise<unknown>,
   guide: CodexGuide): Promise<McpContent[]> | undefined {
   const text = (value: unknown): McpContent => ({ type: 'text', text: JSON.stringify(value) })
-  if (notesTools.some(tool => tool.name === name)) {
+  if (codexNotesTools.some(tool => tool.name === name)) {
     let request
     try { request = notesRequest(name, args) } catch (error) { return Promise.reject(error) }
     if (!request) return

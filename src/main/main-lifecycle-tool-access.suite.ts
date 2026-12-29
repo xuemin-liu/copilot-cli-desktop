@@ -208,6 +208,15 @@ test('Windows Codex General terminal discovery and input follow the live grant a
     return (await response.json() as { result: { content: { text: string }[] } }).result.content[0]!.text
   }
   assert.match(await call('list'), /Allow terminal.*WSL/)
+  const notes = async (action: string) => {
+    const response = await fetch(`http://127.0.0.1:${port}/terminal/mcp`, {
+      method: 'POST', headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'session_git_notes_read', arguments: { action } } }),
+    })
+    return (await response.json() as { result: { isError?: boolean; content: { text: string }[] } }).result
+  }
+  const listed = await notes('list')
+  assert.doesNotMatch(listed.content[0]!.text, /Allow terminal|unavailable|eligible/, 'notes need no terminal grant: ' + listed.content[0]!.text)
   h.answerMessageBoxes(1)
   await h.request('desktop:codex-terminal-access', id, true)
   assert.equal(await call('list'), '[]')

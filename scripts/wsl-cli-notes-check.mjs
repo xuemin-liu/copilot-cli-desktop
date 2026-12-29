@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -106,11 +106,6 @@ function serveModel() {
   }
   // Claude Code gets the shell command that Copilot uses.
   const command = request => {
-    if (windows && cli === 'codex') {
-      const helper = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_GIT_NOTES_HELPER" '
-      return request.action === 'list' ? helper + 'list ' + request.contextId
-        : request.action === 'summary' ? `'${request.text}' | ${helper}summary ${request.contextId}` : `'${JSON.stringify(request)}' | ${helper}${request.action}`
-    }
     const helper = (windows ? 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File' : 'sh') + ' "$COPILOT_DESKTOP_GIT_NOTES_HELPER" '
     if (request.action === 'list') return helper + 'list ' + request.contextId
     if (request.action === 'summary') return `echo '${request.text}' | ${helper}summary ${request.contextId}`
@@ -131,9 +126,7 @@ function serveModel() {
     const items = body.input ?? []
     const at = items.findLastIndex(item => item.role === 'user' && asks.test(textOf(item.content)))
     if (at < 0) return { text: 'Ready.' }
-    let answer = next(textOf(items[at].content), items.slice(at).filter(item => item.type === 'function_call_output').map(item => textOf(item.output?.content ?? item.output)))
-    // Codex on Windows runs the helper in its shell. In WSL it has tools for the notes.
-    if (windows && answer.request) answer = { shell: command(answer.request) }
+    const answer = next(textOf(items[at].content), items.slice(at).filter(item => item.type === 'function_call_output').map(item => textOf(item.output?.content ?? item.output)))
     if (answer.shell) {
       const tool = (body.tools ?? []).find(entry => ['exec_command', 'shell_command'].includes(entry.name))
       return tool ? { tool: { name: tool.name, arguments: JSON.stringify({ [tool.name === 'exec_command' ? 'cmd' : 'command']: answer.shell }) } }
@@ -160,7 +153,8 @@ function serveModel() {
       if (!answers) return json(url.endsWith('count_tokens') ? { input_tokens: 10 } : { object: 'list', data: [], models: [] })
       let answer
       try { answer = (cli === 'claude' ? claude : codex)(body) } catch (error) { answer = { text: 'CHECK-FAILED: ' + error.stack } }
-      appendFileSync(log, JSON.stringify({ url, answer, tools: (body.tools ?? []).map(tool => tool.name ?? tool.type) }) + '\n')
+      const outputs = (body.input ?? []).filter(item => item.type === 'function_call_output').map(item => textOf(item.output?.content ?? item.output).slice(0, 1500))
+      appendFileSync(log, JSON.stringify({ url, answer, output: outputs.at(-1), tools: (body.tools ?? []).map(tool => tool.name ?? tool.type) }) + '\n')
       const id = 'check' + ++calls
       if (cli === 'claude') {
         const block = answer.tool ? { type: 'tool_use', ...answer.tool } : { type: 'text', text: answer.text }
@@ -217,6 +211,9 @@ if (!process.versions.electron) {
     const timer = setTimeout(() => { console.error('Timed out'); child.kill() }, 240_000)
     try { assert.equal((await once(child, 'exit'))[0], 0) } finally { clearTimeout(timer) }
     console.log(`PASS: Git notes with ${cli}${approval ? ' (' + approval + ')' : ''} in ${name}`)
+  } catch (error) {
+    if (host) console.error('The model saw: ' + (await readFile(base + '/model.log', 'utf8').catch(() => '')).trim().split('\n').slice(-3).join('\n'))
+    throw error
   } finally {
     if (model) { model.stdin.end(); await once(model, 'exit') }
     linux('cleanup', cli, base)
@@ -316,7 +313,9 @@ if (!process.versions.electron) {
     const handle = service.handleCliRequest.bind(service)
     const seen = []
     let approvals = 0, asked = false
-    const watch = setInterval(() => { const now = session.status === 'approval-needed'; if (now && !asked) approvals++; asked = now }, 100)
+    const watch = setInterval(() => { const now = session.screenActivity === 'approval-needed'; if (now && !asked) approvals++; asked = now }, 100)
+    // Without its own sandbox on Windows, Codex asks before it changes a file, or refuses with Never prompt. Notes need neither.
+    const asksToEdit = host && cli === 'codex'
     service.handleCliRequest = async (tabOf, of, owner, request) => {
       const step = { action: request.action }
       seen.push(step)
@@ -331,7 +330,7 @@ if (!process.versions.electron) {
       assert.deepEqual(seen.filter(step => step.error), [])
       await idle('after ' + label)
       console.log(label, JSON.stringify(seen.splice(0).map(step => step.action)), 'approvals:', approvals)
-      assert.equal(approvals, 0, label + ' asks for no approval')
+      assert.equal(approvals, asksToEdit && label === 'This is wrong' ? 1 : 0, label + ' asks for no approval')
     }
 
     await click('.session-git-toggle')
@@ -357,8 +356,13 @@ if (!process.versions.electron) {
     await click('.git-notes-explain-all:enabled', 'Explain all changes')
     await answered('/^Notes explain all [1-9]/.test(document.querySelector(".git-notes-coverage")?.textContent ?? "") && !!document.querySelector(".git-notes-summary-text")?.textContent.startsWith("Asked with the button")', 'Explain all changes')
     console.log('The panel says:', await ui('document.querySelector(".git-notes-coverage").textContent'))
+    if (asksToEdit && approval === 'never') { clearInterval(watch); console.log('Skipped This is wrong: Codex refuses to change the file'); return }
     const noted = '.git-diff-lines .git-diff-note:has(.git-diff-note-body)'
     await ask(noted, '.git-diff-note-ask-form', '.git-diff-note-wrong:enabled', 'It should add 43.')
+    if (asksToEdit) {
+      await until(() => session.screenActivity === 'approval-needed', 'the question of Codex before its edit')
+      await ipc('writeTab', tabId, 'y')
+    }
     await answered(shows('Fixed by the check'), 'This is wrong')
     assert.match(await ui('document.querySelector(".git-diff-lines").innerText'), /return counter \+ 43/)
     clearInterval(watch)

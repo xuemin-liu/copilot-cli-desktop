@@ -456,8 +456,9 @@ and refreshed notes to explain why the code matters first, and for replies to an
 - **Only you remove a conversation.** The CLI can delete its own explanations when asked, but not a note with questions.
 - **Host and WSL workspaces.** Supported for eligible sessions of Copilot, Claude Code, Codex and Antigravity on this computer
   and in WSL, where the CLI must be a Linux version. Detached Git windows stay disabled for WSL sessions.
-  - Codex in WSL uses its own notes tools, because its sandbox blocks the shell helper. If Codex did not accept them when it
-    started, the panel says so. Update Codex or check its MCP support, then restart the session. Deleting a note needs your approval.
+  - Codex in WSL and on Windows uses its own notes tools, because it blocks the shell helper or asks before each use. If Codex
+    did not accept them when it started, the panel says so in WSL, and on Windows Codex falls back to the helper. Update Codex
+    or check its MCP support, then restart the session. Deleting a note needs your approval.
   - Notes do not work in WSL with Claude Code’s shell sandbox (`/sandbox`) or Antigravity’s `--sandbox` option, or in a
     session that started in plan mode or with a read-only sandbox.
 - **Privacy and safety.** Notes never modify source files. Sensitive paths (`.env*`, `*.pem`, `*.key`, etc.) and
@@ -642,8 +643,9 @@ error and is never opened. This is checked again before every command, not only 
   and the real reply helper for added, deleted and context lines and a follow-up. Replace `Rocky10` with your distribution.
   The WSL check also resumes a conversation and asks again after a slash command. Use a CLI without background
   workflow polling, such as Copilot CLI 1.0.129, for that regression check.
-- On Windows, `node scripts/wsl-cli-notes-check.mjs Rocky10 claude` checks **Add notes** and **Explain all changes** with
-  the installed Linux Claude Code, and `… codex on-request` or `… codex never` with Codex. Only the model is a stand-in.
+- On Windows, `node scripts/wsl-cli-notes-check.mjs Rocky10 claude` checks **Ask**, **Add notes**, **Explain all changes** and
+  **This is wrong** with the installed Linux Claude Code, and `… codex on-request` or `… codex never` with Codex. Use `Windows`
+  instead of the distribution for the CLI on this computer. Only the model is a stand-in.
 - On Windows, `node scripts/wsl-workspace-check.mjs Rocky10 --git-prompts` checks cursor context and **Add to prompt**
   with Linux Copilot and a local model fixture.
 - `pnpm git-panel-app:check` starts the whole app with a real Copilot CLI session and checks the header button,
