@@ -1467,21 +1467,31 @@ test('Antigravity retries transient SQLite busy locks within budget and aborts p
   }
 
   const launch = { command: 'unused', prefixArgs: [], version: null, cwd: home, env: { ANTIGRAVITY_GEMINI_DIR: home } }
-  const locker = await spawnLocker()
-  // Confirm a single 50 ms read attempt fails with SQLITE_BUSY while locked.
-  let singleAttemptErrcode: number | undefined
-  const probeDb = new DatabaseSync(file, { readOnly: true, timeout: 50 })
-  try {
-    probeDb.prepare('SELECT 1 FROM conversation_summaries LIMIT 1').get()
-  } catch (error) {
-    singleAttemptErrcode = (error as { errcode?: number }).errcode
-  } finally { probeDb.close() }
-  assert.equal((singleAttemptErrcode ?? 0) & 0xff, 5)
+  const assertBusy = () => {
+    let singleAttemptErrcode: number | undefined
+    const probeDb = new DatabaseSync(file, { readOnly: true, timeout: 50 })
+    try {
+      probeDb.prepare('SELECT 1 FROM conversation_summaries LIMIT 1').get()
+    } catch (error) {
+      singleAttemptErrcode = (error as { errcode?: number }).errcode
+    } finally { probeDb.close() }
+    assert.equal((singleAttemptErrcode ?? 0) & 0xff, 5)
+  }
+  // A slow SQLite call can consume the entire 500 ms budget before the first backoff.
+  // A positive step bounds retries even if cancellation breaks. The lock and timers stay real.
+  const summarize = async (signal: AbortSignal, stepMs: number) => {
+    let now = Date.now()
+    const clock = t.mock.method(Date, 'now', () => (now += stepMs))
+    try {
+      return await generateCloseSummary('antigravity', id, launch, signal)
+    } finally { clock.mock.restore() }
+  }
 
-  // Release after 140 ms (> 50 ms single timeout, < 500 ms retry budget) and verify full indexed summary succeeds.
+  const locker = await spawnLocker()
+  assertBusy()
   const lockerExited = once(locker, 'exit')
   locker.stdin!.write('140\n')
-  assert.deepEqual(await generateCloseSummary('antigravity', id, launch, AbortSignal.timeout(5_000)),
+  assert.deepEqual(await summarize(AbortSignal.timeout(5_000), 50),
     { source: 'local', text: 'Lock test goal. · Latest reply — Lock test reply.' })
   await lockerExited
 
@@ -1502,7 +1512,7 @@ test('Antigravity retries transient SQLite busy locks within budget and aborts p
   })
 
   const started = performance.now()
-  await assert.rejects(generateCloseSummary('antigravity', id, launch, signal), { name: 'AbortError' })
+  await assert.rejects(summarize(signal, 50), { name: 'AbortError' })
   const rejectedAt = performance.now()
   assert.ok(abortedAt !== undefined, 'expected cancellation during SQLite backoff')
   const elapsed = rejectedAt - abortedAt
@@ -1511,6 +1521,13 @@ test('Antigravity retries transient SQLite busy locks within budget and aborts p
   assert.equal(backoffs, 1, `SQLite retried after cancellation (${timing})`)
   // Only the timeout path explicitly removes the listener. A later throwIfAborted() can also yield AbortError.
   assert.equal(removeListener.mock.callCount(), 0, `SQLite backoff expired despite cancellation (${timing})`)
+
+  // A first busy read that uses the whole budget falls back to history without waiting.
+  assertBusy()
+  const exhausted = new AbortController().signal
+  const registrations = t.mock.method(exhausted, 'addEventListener')
+  assert.deepEqual(await summarize(exhausted, 500), { source: 'local', text: 'Lock test goal.' })
+  assert.equal(registrations.mock.callCount(), 0, 'SQLite entered backoff after the retry budget expired')
   longLocker.kill()
 })
 
