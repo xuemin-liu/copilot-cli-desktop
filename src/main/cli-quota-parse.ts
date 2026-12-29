@@ -78,7 +78,9 @@ export function parseCopilotQuotaResult(result: unknown, nowIso: string): CliQuo
     const entitlement = finiteNumber(entry.entitlementRequests)
     const used = finiteNumber(entry.usedRequests)
     const rawRemaining = finiteNumber(entry.remainingPercentage)
-    if (hasQuota === false && !unlimited) continue
+    // No quota left and no quota included look the same here. Only a plan that includes some can have used it up.
+    const exhausted = hasQuota === false && !unlimited
+    if (exhausted && !(entitlement !== null && entitlement > 0)) continue
     let remainingPercent: number | null = null
     let usedPercent: number | null = null
     if (!unlimited) {
@@ -88,6 +90,9 @@ export function parseCopilotQuotaResult(result: unknown, nowIso: string): CliQuo
       } else if (used !== null && entitlement !== null && entitlement > 0) {
         usedPercent = clampPercent((used / entitlement) * 100)
         remainingPercent = clampPercent(100 - usedPercent)
+      } else if (exhausted) {
+        usedPercent = 100
+        remainingPercent = 0
       }
     }
     const label = COPILOT_BUCKET_LABELS[key] ?? cleanLabel(key.replace(/_/g, ' ')) ?? key
@@ -300,6 +305,93 @@ export function parseClaudeStatusLineQuota(payload: unknown, nowIso: string): Cl
     error: null,
     windows,
   }
+}
+
+/** The UTC time of a clock time in a named zone, or null when the zone is unknown. */
+function zonedTime(year: number, month: number, day: number, hour: number, minute: number, zone: string): number | null {
+  const wanted = Date.UTC(year, month, day, hour, minute)
+  let format: Intl.DateTimeFormat
+  try {
+    format = new Intl.DateTimeFormat('en-US', { timeZone: zone, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric',
+      hour: 'numeric', minute: 'numeric' })
+  } catch { return null }
+  const shown = (at: number): number => {
+    const part = Object.fromEntries(format.formatToParts(at).map(({ type, value }) => [type, Number(value)]))
+    return Date.UTC(part.year!, part.month! - 1, part.day!, part.hour!, part.minute!)
+  }
+  // The second pass settles a guess that landed on the other side of a clock change.
+  let at = wanted
+  for (let i = 0; i < 2; i++) at += wanted - shown(at)
+  return at
+}
+
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
+const CLAUDE_RESET = /\bresets ([A-Z][a-z]{2})[a-z]* (\d{1,2})(?:, (\d{4}))?(?:,| at) (\d{1,2})(?::(\d{2}))? ?([ap]m) \(([\w+\-/]+)\)/
+
+/** `Dec 29, 4:10pm (America/Chicago)` and `Jan 5, 2027, 10am (America/Chicago)`: Claude leaves out the current year and full hours. */
+function claudeResetTime(text: string, nowMs: number): string | null {
+  const found = CLAUDE_RESET.exec(text)
+  if (!found) return null
+  const [, name, day, year, hour, minute, half, zone] = found
+  const month = MONTHS.indexOf(name!.toLowerCase())
+  if (month < 0 || Number(hour) < 1 || Number(hour) > 12) return null
+  const clock = Number(hour) % 12 + (half === 'pm' ? 12 : 0)
+  const at = (y: number): number | null => zonedTime(y, month, Number(day), clock, Number(minute ?? 0), zone!)
+  if (year) return normalizeQuotaTimestamp(at(Number(year)))
+  // These windows last a week at most. Around New Year the date can belong to the coming year, or still to the old one
+  // where the zone is behind UTC.
+  const thisYear = new Date(nowMs).getUTCFullYear()
+  const guess = at(thisYear)
+  const off = guess === null ? 0 : guess - nowMs
+  return normalizeQuotaTimestamp(Math.abs(off) > 180 * 86_400_000 ? at(thisYear - Math.sign(off)) : guess)
+}
+
+/**
+ * The limits in the text of Claude Code's own `/usage`. Only its `Current session` and `Current week` lines are read: the text
+ * goes on with other percentages. Null when none of them is there, as without a subscription.
+ */
+export function parseClaudeUsageText(text: string, nowIso: string): CliQuotaSnapshot | null {
+  const windows: CliQuotaWindow[] = []
+  for (const line of text.split(/\r?\n/)) {
+    const found = /^\s*Current (session|week)(?: \(([^)]{1,48})\))?: (\d{1,3}(?:\.\d+)?)% used\b/.exec(line)
+    if (!found) continue
+    const [, kind, scope, used] = found
+    // `Sonnet only` is the limit that the status line calls `seven_day_sonnet`.
+    const model = kind === 'week' && scope && scope.toLowerCase() !== 'all models' ? cleanLabel(scope.replace(/ only$/i, ''), 48) : null
+    const id = kind === 'session' ? 'five_hour'
+      : model ? 'seven_day_' + model.toLowerCase().replace(/[^a-z0-9]+/g, '_') : 'seven_day'
+    if (windows.some((window) => window.id === id)) continue
+    const usedPercent = clampPercent(Number(used))
+    windows.push({
+      id,
+      label: kind === 'session' ? '5h' : model ? `${model} weekly` : 'Weekly',
+      usedPercent,
+      remainingPercent: clampPercent(100 - usedPercent),
+      windowMinutes: kind === 'session' ? 300 : 10080,
+      resetsAt: claudeResetTime(line, Date.parse(nowIso)),
+    })
+  }
+  return windows.length === 0 ? null : {
+    cli: 'claude', installed: true, planLabel: null, source: 'check', provisional: false, updatedAt: nowIso, staleReason: null, error: null, windows,
+  }
+}
+
+/** The limits in `agy usage --json`. Its buckets have the names and fields the status line uses, one level deeper. */
+export function parseAntigravityUsage(result: unknown, nowIso: string): CliQuotaSnapshot | null {
+  const command = record(record(result).command)
+  const { groups } = record(command.data)
+  if (command.name !== 'usage' || !Array.isArray(groups)) return null
+  const quota: Record<string, unknown> = {}
+  for (const group of groups) {
+    const { buckets } = record(group)
+    if (!Array.isArray(buckets)) continue
+    for (const bucket of buckets) {
+      const id = cleanLabel(record(bucket).id, 64)
+      if (id && !Object.hasOwn(quota, id)) quota[id] = bucket
+    }
+  }
+  const snapshot = parseAntigravityStatusLineQuota({ quota }, nowIso)
+  return snapshot && { ...snapshot, source: 'check' }
 }
 
 const AGY_BUCKET_META: Record<string, { label: string; windowMinutes: number | null }> = {

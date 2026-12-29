@@ -18,6 +18,7 @@ import {
   DEFAULT_DESKTOP_CONFIG,
   writeDesktopConfig,
 } from './desktop-config.js'
+import type { AutoCliAnswer } from './auto-cli.js'
 import { realPathNative } from './real-path.js'
 import { findGitForTests } from './fixtures/git-fixture.js'
 import { fixture } from './main-lifecycle.harness.suite.js'
@@ -504,6 +505,76 @@ test('automation schedule preferences update a live controller without resetting
   assert.equal(rules.views()[0]!.nextCheckAt, original - 60_000)
   await save(120)
   assert.equal(rules.views()[0]!.nextCheckAt, original)
+}))
+
+test('an Auto schedule starts the CLI with the most limit left that can start by itself', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  capabilities.supportedOptions.push('--interactive')
+  h.mockSwitchClis()
+  h.mockOtherCliSideChat()
+  // Claude Code has the most left, but its trust question for this folder would wait for a person.
+  const asked = h.mockLimits({ copilot: 20, claude: 90, codex: 70 })
+  assert.equal(await h.scheduleBeforeRestore(profile.id, 'auto'), 'Auto chose Codex CLI (70% left)')
+  assert.deepEqual([...asked].sort(), ['antigravity', 'claude', 'codex', 'copilot'])
+  assert.equal(h.spawns.length, 1)
+  const [tab] = (await h.request('desktop:get-state')).tabs
+  assert.deepEqual([tab!.cli, tab!.title], ['codex', 'Scheduled · Auto · timer'])
+  await assert.rejects(h.scheduleBeforeRestore(profile.id, 'auto', true), /Automatic work stopped/)
+  assert.equal(h.spawns.length, 1)
+}))
+
+test('Auto asks no CLI for its limits while CLI usage is off', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.mockSwitchClis()
+  h.mockOtherCliSideChat()
+  const asked = h.mockLimits({ codex: 70 })
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), showCliUsage: false, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  const answer = await h.request('desktop:auto-cli', profile.id, true) as unknown as AutoCliAnswer
+  assert.deepEqual([answer.cli, answer.settled, asked], ['copilot', true, []])
+  assert.match(answer.reason, /turn on CLI usage/)
+}))
+
+test('the new session dialog first gets what is known, then the CLI with the most left', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.mockSwitchClis()
+  h.mockOtherCliSideChat()
+  h.mockLimits({ copilot: 20, claude: 90, codex: 70 })
+  const known = await h.request('desktop:auto-cli', profile.id, false) as unknown as AutoCliAnswer
+  assert.deepEqual([known.cli, known.settled], ['copilot', false])
+  assert.deepEqual(await h.request('desktop:auto-cli', profile.id, true), { cli: 'claude', reason: '90% left', settled: true })
+  assert.equal((await h.request('desktop:auto-cli', profile.id, false) as unknown as AutoCliAnswer).settled, true)
+}))
+
+test('an Auto issue delivery passes over a CLI that cannot start by itself and says which one it took', async t => fixture(async (h, directory) => {
+  const git = await findGitForTests()
+  if (!git) return t.skip('Git unavailable')
+  const { repo, plain } = await worktreeRepository(directory, git.path)
+  plain(repo, 'remote', 'add', 'origin', 'https://github.com/owner/repo.git')
+  const head = plain(repo, 'rev-parse', 'HEAD').trim()
+  const { capabilities } = configure(h, directory), profile = createWorkspaceProfile(repo, 'default')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.mockSwitchClis()
+  h.mockOtherCliSideChat()
+  h.mockMeetingArgs(['-c', 'fixture'])
+  h.setGithubApi(async path => {
+    if (path === 'user') return { id: 8, login: 'viewer' }
+    if (path === 'repos/owner/repo') return { default_branch: 'main' }
+    if (path.endsWith('/commits/main')) return { sha: head }
+    const issue = { number: 1, repository_url: 'https://api.github.com/repos/owner/repo', updated_at: new Date().toISOString(), state: 'open', title: 'Bug', body: '', assignees: [{ id: 8 }] }
+    if (path.includes('issues?')) return [issue]
+    if (path.endsWith('/issues/1')) return issue
+    if (path.includes('/events?')) return [[{ id: 1, event: 'assigned', actor: { id: 7 }, assignee: { id: 8 }, created_at: new Date().toISOString() }]]
+    throw new Error('Unexpected GitHub read')
+  })
+  await h.serveRuleFetch(repo)
+  h.mockLimits({ copilot: 20, claude: 90, codex: 70 })
+  // A problem of the project stops at the first CLI that could start.
+  await assert.rejects(h.launchIssue(profile.id, 'auto', '0'.repeat(40)), /^\S*: Could not fetch the default branch/)
+  const result = await h.launchIssue(profile.id, 'auto', head)
+  assert.equal(result.autoChoice, 'Auto chose Codex CLI (70% left)')
+  assert.equal(h.spawns.length, 1)
+  assert.match(h.spawns[0]!.args.at(-1)!, /^\$deliver-pr Fix /)
+  assert.equal(plain(repo, 'worktree', 'list', '--porcelain').match(/^worktree /gm)?.length, 2)
 }))
 
 for(const change of ['new default tip','failed read','edited text'] as const)

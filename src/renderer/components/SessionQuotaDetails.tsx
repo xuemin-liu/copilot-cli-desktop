@@ -27,6 +27,8 @@ function emptyStatusMessage(snapshot: CliQuotaSnapshot): string {
       return `No live limits reported by ${label} yet (may be disabled by hooks/policy or API-key auth).`
     case 'unsupported':
       return snapshot.error || `Live limits are unavailable for ${label}.`
+    case 'signed-out':
+      return `Sign in to ${label} to see its limits.`
     case 'error':
       return snapshot.error || `Could not read ${label} limits.`
     case 'window-reset':

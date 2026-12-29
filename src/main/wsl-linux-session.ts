@@ -14,6 +14,7 @@ import { buildPermissionArgs, permissionCompatibilityWarning } from './permissio
 import { checkedSessionLaunchArgs } from './session-launch.js'
 import { SESSION_CLIS, sessionCliLabel, type SessionCli, type SessionCliChoice } from './session-cli.js'
 import { copilotSessionRoot } from './session-fork.js'
+import type { OtherCliConfig } from './agent-cli-settings.js'
 import { copilotFolder, copilotStartedIn } from './wsl-copilot-folder.js'
 import { isForkSessionId } from './copilot-rpc.js'
 import { isRemoteSessionId } from './session-id.js'
@@ -48,13 +49,33 @@ export function resolveCli(cli: SessionCli, env = process.env, execFile = defaul
     : resolveAgentCli(cli, { env, execFile, findExecutable: nativeProgram })
 }
 
-export function linuxClis(): Promise<SessionCliChoice[]> {
+interface Unattended { cwd: string; config: OtherCliConfig }
+
+/** What would keep this CLI from starting by itself with a prompt here. `linuxSession` checks it again at the launch. */
+async function unattendedProblem(cli: SessionCli, resolution: Awaited<ReturnType<typeof resolveCli>>, { cwd, config }: Unattended): Promise<string | null> {
+  const label = sessionCliLabel(cli)
+  if (cli === 'copilot') {
+    const caps = 'cli' in resolution ? null : await discoverCopilotCapabilities(resolution)
+    return caps && !caps.probeFailed && caps.supportedOptions.includes('--interactive') ? null : 'Update Linux Copilot CLI to support interactive prompts.'
+  }
+  if (!('cli' in resolution)) return 'Check Linux ' + label + '.'
+  if (cli === 'claude' && !await claudeProjectTrusted([cwd])) return 'Open Claude Code and review Linux folder trust first.'
+  const wanted = config[cli] ?? {}
+  if (cli === 'claude' && !Object.keys(wanted).length) return null
+  const help = await agentCliHelp(resolution)
+  if (cli === 'antigravity' && !helpListsFlag(help ?? '', '--prompt-interactive')) return 'Update Antigravity in Linux to support interactive prompts.'
+  return incompatibleOtherCliFields(cli, wanted, help).length ? 'Check the Linux ' + label + ' settings.' : null
+}
+
+export function linuxClis(unattended?: Unattended): Promise<SessionCliChoice[]> {
   return Promise.all(SESSION_CLIS.map(async cli => {
     const label = sessionCliLabel(cli)
     const found = await resolveCli(cli).catch(() => null)
     // A usable CLI can print a nonstandard banner. Keep it selectable without forwarding the banner.
     const version = found?.version ? wslToolVersion(found.version) ?? 'unknown' : null
-    return { cli, label, version, error: version ? null : 'Check Linux ' + label + ' in Add workspace → WSL → Linux tools for this distribution.' }
+    if (!found || !version) return { cli, label, version, error: 'Check Linux ' + label + ' in Add workspace → WSL → Linux tools for this distribution.' }
+    const error = unattended ? await unattendedProblem(cli, found, unattended).catch(() => 'Check Linux ' + label + '.') : null
+    return { cli, label, version, error }
   }))
 }
 

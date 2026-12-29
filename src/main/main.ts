@@ -414,6 +414,8 @@ import { MigrationService } from './migration-service.js'
 import { recoverMigrationReport } from './migration-import.js'
 import { assertMigrationWritersStopped } from './migration-writers.js'
 import { CliQuotaService } from './cli-quota-service.js'
+import { LIMIT_CHECK_MS } from './auto-cli.js'
+import { checkCliLimits } from './cli-limit-check.js'
 import { usesHostCliQuota } from './cli-quota-types.js'
 import {
   confirmMeetingPrompt,
@@ -900,6 +902,7 @@ function startCliQuotaCollection(packageSmokeTest: boolean): void {
     onChange: broadcastCliQuotas,
     diagnostic: (message) => { void writeAppLog(`CLI Quota: ${message}`).catch(() => {}) },
     skipStartupDeferredRefresh: packageSmokeTest,
+    checkLimits: (cli, resolution, env, signal) => checkCliLimits(cli, resolution, env, AbortSignal.any([signal, AbortSignal.timeout(LIMIT_CHECK_MS)])),
   }))
   wslTelemetry.setEnabled(desktopConfig.showCliUsage)
   void cliQuotaService!.start().catch((error) => {

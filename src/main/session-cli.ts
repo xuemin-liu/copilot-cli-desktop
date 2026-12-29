@@ -8,6 +8,11 @@ export type OtherCli = typeof OTHER_CLIS[number]
 export const OTHER_CLIS = ['claude', 'codex', 'antigravity'] as const
 export const SESSION_CLIS = ['copilot', ...OTHER_CLIS] as const
 
+/** Stands for the CLI with the most of its limit left when a session starts. It is a choice only: no tab ever runs it. */
+export const AUTO_CLI = 'auto'
+export type CliChoice = SessionCli | typeof AUTO_CLI
+export const CLI_CHOICES = [...SESSION_CLIS, AUTO_CLI] as const
+
 /**
  * CLIs supported by hidden temporary PR reviews and review meetings.
  */
@@ -44,6 +49,13 @@ const LABELS: Record<SessionCli, string> = {
 export function sessionCliLabel(cli: SessionCli | undefined): string {
   return LABELS[cli ?? 'copilot']
 }
+
+export function cliChoiceLabel(choice: CliChoice): string {
+  return choice === AUTO_CLI ? 'Auto' : LABELS[choice]
+}
+
+/** Said wherever Auto is saved for unattended work, because the person approves more than one CLI. */
+export const AUTO_CLI_SCOPE = 'Auto may use any of the four CLIs, including one you install later.'
 
 export function isOtherCli(value: unknown): value is OtherCli {
   return OTHER_CLIS.some((cli) => cli === value)

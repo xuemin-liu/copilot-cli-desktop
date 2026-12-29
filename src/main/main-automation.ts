@@ -42,6 +42,7 @@ import {
 import {
   deliveryProfile,
   deliveryPrompt,
+  type CliRun,
   type IssueDelivery,
   type PullReview,
   pullReviewProfile,
@@ -50,9 +51,14 @@ import {
 } from './automation-delivery.js'
 import type { RuleSession } from './automation-session-close.js'
 import {
+  autoChoiceText,
+  autoRefusals,
+} from './auto-cli.js'
+import {
   isRuleProblem,
   prepareRuleBase,
   RULE_PROBLEMS,
+  type RuleProblem,
   readRuleCheckout,
   readRuleWorktree,
   ruleProblemNeeds,
@@ -84,7 +90,11 @@ import type { GitRunner } from './git-runner.js'
 import type { PtySession } from './pty-session.js'
 import { claudeProjectTrusted } from './agent-cli.js'
 import { bundledSkillInstalled } from './pr-workflow-skills.js'
-import type { SessionCli } from './session-cli.js'
+import {
+  AUTO_CLI,
+  SESSION_CLIS,
+  type SessionCli,
+} from './session-cli.js'
 import { helpListsFlag } from './agent-cli-settings.js'
 import { isForkSessionId } from './copilot-rpc.js'
 import { isCatalogTab } from './desktop-session-catalog.js'
@@ -212,6 +222,7 @@ import {
   sendSessionTask,
 } from './main-desktop-sends.js'
 import { projectTarget } from './main-schedules.js'
+import { rankUnattendedClis } from './main-auto-cli.js'
 import {
   provisionalCatalogTabs,
   worktreeCloses,
@@ -242,8 +253,17 @@ export function automationScope(projectId:string, delivery?:IssueDelivery, pullR
     try {
       const original = desktopConfig.profiles.find(p => p.id === projectId)
       if (shuttingDown() || !original) return null
-      const profile = pullReviewProfile(original, pullReview)
       const { cli } = pullReview
+      if (cli === AUTO_CLI) {
+        if (original.general) return null
+        // Whether each CLI can review is checked at each start. One in read-only mode must not take the rule away from the others.
+        const settings = original.wsl ? ['linux-gh-v1', original.id, original.wsl.name, wslKey(original.wsl), SESSION_CLIS.map(one => {
+          const { permissionPreset, launch, otherCli } = scheduledProfile(original, one)
+          return [one, one === 'copilot' ? [permissionPreset, launch] : otherCli?.[one]]
+        })] : projectTarget(projectId, cli).snapshot
+        return createHash('sha256').update(JSON.stringify(pullReviewScope(settings, pullReview))).digest('hex')
+      }
+      const profile = pullReviewProfile(original, { ...pullReview, cli })
       const snapshot = original.wsl
         ? ['linux-gh-v1',profile.id, original.wsl.name, wslKey(original.wsl), cli, cli === 'copilot' ? [profile.permissionPreset, profile.launch] : profile.otherCli?.[cli]]
         : projectTarget(projectId, cli).snapshot
@@ -253,8 +273,9 @@ export function automationScope(projectId:string, delivery?:IssueDelivery, pullR
   if (delivery) {
     try {
       if (shuttingDown()) return null
-      const { profile, snapshot } = projectTarget(projectId, delivery.cli)
-      deliveryProfile(profile, delivery)
+      const { cli } = delivery
+      const { profile, snapshot } = projectTarget(projectId, cli)
+      if (cli === AUTO_CLI ? !!profile.wsl : !deliveryProfile(profile, { ...delivery, cli })) return null
       return deliveryScopeKey(snapshot, delivery, savedKey)
     } catch { return null }
   }
@@ -412,7 +433,7 @@ export function beginAutomaticLaunch(projectId:string):PendingAutomation {
 }
 
 /** Whether a CLI can start on its own with a prompt here. The messages are for the person saving a rule. */
-async function checkUnattendedCli(profile:WorkspaceProfile, cli:SessionCli, meetings:boolean):Promise<void> {
+export async function checkUnattendedCli(profile:WorkspaceProfile, cli:SessionCli, meetings:boolean):Promise<void> {
   if (cli === 'copilot') {
     if (!isCopilotResolved() || copilotCapabilities.probeFailed || !copilotCapabilities.supportedOptions.includes('--interactive'))
       throw new RuleRefusal('prompt', 'Install Copilot CLI with interactive prompt support')
@@ -430,7 +451,17 @@ async function checkUnattendedCli(profile:WorkspaceProfile, cli:SessionCli, meet
   }
 }
 
-export async function checkIssueDelivery(projectId:string, delivery:IssueDelivery) {
+/** Auto can be saved when at least one CLI could do the work now. */
+export async function checkRuleCli(choice:IssueDelivery, check:(run:CliRun)=>Promise<unknown>):Promise<void> {
+  const { cli } = choice
+  if (cli !== AUTO_CLI) return void await check({ ...choice, cli })
+  const results = await Promise.allSettled(SESSION_CLIS.map(one => check({ ...choice, cli: one })))
+  if (results.some(result => result.status === 'fulfilled')) return
+  throw new Error('Auto found no CLI that can start here. ' + autoRefusals(results.map((result, i) => ({ cli: SESSION_CLIS[i]!,
+    why: result.status === 'rejected' && result.reason instanceof Error ? result.reason.message : 'Unavailable' }))))
+}
+
+export async function checkIssueDelivery(projectId:string, delivery:CliRun) {
   const {cli} = delivery
   const original = desktopConfig.profiles.find(p => p.id === projectId)
   if (!original || original.general) throw new Error('Select a repository')
@@ -453,7 +484,7 @@ async function prepareReviewSkill(cli: SessionCli) {
 export type ReserveAutomationWorktree = (name:string,path?:string)=>void
 
 /** The project for a rule's review, with what can be checked while the rule is saved. A WSL project is checked in Linux at each start. */
-export async function checkPullReview(projectId:string, choice:PullReview):Promise<WorkspaceProfile> {
+export async function checkPullReview(projectId:string, choice:CliRun):Promise<WorkspaceProfile> {
   const original = desktopConfig.profiles.find(p => p.id === projectId)
   if (!original) throw new RuleRefusal('settings', 'Select an existing project')
   let profile: WorkspaceProfile
@@ -466,6 +497,9 @@ export async function checkPullReview(projectId:string, choice:PullReview):Promi
   return profile
 }
 
+/** Another CLI may do where one has these. Every other problem is the project's, and the next CLI would only meet it again. */
+const CLI_PROBLEMS: ReadonlySet<RuleProblem> = new Set(['cli', 'prompt', 'settings', 'claude-trust', 'skill', 'delivery-skill'])
+
 /** Its messages are fixed or come from the project's own settings, never from a pull request or a command's output. */
 export function ruleRefused(error:unknown):AutomationLaunchRefused {
   if (error instanceof CheckoutFailure) {
@@ -477,11 +511,11 @@ export function ruleRefused(error:unknown):AutomationLaunchRefused {
     return new AutomationLaunchRefused((error.message + help).replace(/\.$/, ''), reason === 'cancelled' ? undefined : 'start', error.diagnostic)
   }
   const refusal = error instanceof RuleRefusal ? error : new RuleRefusal('checkout')
-  return new AutomationLaunchRefused(refusal.message, ruleProblemNeeds(refusal.problem), refusal.checkoutFailure)
+  return new AutomationLaunchRefused(refusal.message, ruleProblemNeeds(refusal.problem), refusal.checkoutFailure, CLI_PROBLEMS.has(refusal.problem))
 }
 
 /** Everything about this computer's project that can refuse a review, and the commit its worktree starts from. */
-export async function checkLocalReview(projectId:string, choice:PullReview, event:AutomationEvent, runner:GitRunner, context:CheckoutContext) {
+export async function checkLocalReview(projectId:string, choice:CliRun, event:AutomationEvent, runner:GitRunner, context:CheckoutContext) {
   let profile: WorkspaceProfile
   try { profile = await checkPullReview(projectId, choice) }
   catch (error) { throw error instanceof RuleRefusal ? error : new RuleRefusal('settings') }
@@ -491,7 +525,7 @@ export async function checkLocalReview(projectId:string, choice:PullReview, even
 }
 
 /** The same in Linux. This is the first step that can start a stopped distribution. */
-export async function checkWslReview(projectId:string, choice:PullReview, event:AutomationEvent, title:string, context:CheckoutContext) {
+export async function checkWslReview(projectId:string, choice:CliRun, event:AutomationEvent, title:string, context:CheckoutContext) {
   const profile = await checkPullReview(projectId, choice)
   const { cli } = choice, { tools, explicitOnly } = wslWorkflows()
   const skills = await readWslSkillBundle(tools, explicitOnly).catch(() => { throw new RuleRefusal('skill') })
@@ -519,7 +553,7 @@ interface ReviewLaunch {
   verify(at: { repository: string; head: string; branch: string }): void
 }
 
-export async function startLocalReview(projectId:string, choice:PullReview, title:string, name:string, start:string, runner:GitRunner, launch:ReviewLaunch):Promise<void> {
+export async function startLocalReview(projectId:string, choice:CliRun, title:string, name:string, start:string, runner:GitRunner, launch:ReviewLaunch):Promise<void> {
   const { cli } = choice
   const original = desktopConfig.profiles.find(p => p.id === projectId)
   if (!original || original.wsl) throw new Error('The project changed')
@@ -543,7 +577,7 @@ export async function startLocalReview(projectId:string, choice:PullReview, titl
   }, null, null, launch.onCreated)
 }
 
-export async function startWslReview(project:WorkspaceProfile, choice:PullReview, title:string, name:string, start:string, launch:ReviewLaunch, recheck:()=>Promise<void>):Promise<void> {
+export async function startWslReview(project:WorkspaceProfile, choice:CliRun, title:string, name:string, start:string, launch:ReviewLaunch, recheck:()=>Promise<void>):Promise<void> {
   const { cli } = choice, { tools, explicitOnly } = wslWorkflows()
   const guide = bundledGuideHash(await readWslSkillBundle(tools, explicitOnly), 'review-pr')
   await wslWorktreeSession(project, title, { name, start, purpose: 'review' }, {
@@ -568,13 +602,14 @@ export async function startWslReview(project:WorkspaceProfile, choice:PullReview
 
 async function launchLinuxAutomation(project:WorkspaceProfile, rule:AutomationRule, event:AutomationEvent,
   authorized:()=>boolean, recheck:()=>Promise<void>, context:CheckoutContext, reserve?:ReserveAutomationWorktree, checkpoint?:IssueCheckpoint, checkReviewers?:()=>void) {
-  const { projectId, repository, delivery } = rule
+  const { projectId, repository } = rule
+  const delivery = rule.delivery && { ...rule.delivery, cli: 'copilot' as const }
   const store = workflows(), journal = deliveryJournal
   const current = () => authorized() && !shuttingDown() && !migrationService?.exclusive
   if (!project.wsl || !store || !journal || !current())
     throw new AutomationLaunchRefused('Open the WSL project and check automatic work.')
   checkAutomationCapacity(projectId)
-  if (delivery && delivery.cli !== 'copilot') throw new AutomationLaunchRefused('WSL issue delivery requires Copilot.')
+  if (rule.delivery && rule.delivery.cli !== 'copilot') throw new AutomationLaunchRefused('WSL issue delivery requires Copilot.')
   const verifyReviewers = delivery ? deliveryReviewerGuard(projectId, checkReviewers) : undefined
   const derive = (p:WorkspaceProfile):WorkspaceProfile => delivery ? deliveryProfile(p,delivery)
     : { ...scheduledProfile(p,'copilot'), permissionPreset:'read-only' }
@@ -691,6 +726,34 @@ async function launchLinuxAutomation(project:WorkspaceProfile, rule:AutomationRu
   } finally { pendingAutomaticLaunches.delete(pending); broadcastState() }
 }
 
+/** Auto starts the CLI with the most of its limit left that can do the work. Each one goes through its usual checks. */
+async function launchRuleCli<T extends object>(rule:AutomationRule, choice:IssueDelivery, authorized:()=>boolean,
+  launch:(run:CliRun)=>Promise<T>):Promise<T & { autoChoice?: string }> {
+  const { cli } = choice
+  if (cli !== AUTO_CLI) return launch({ ...choice, cli })
+  const project = desktopConfig.profiles.find(p => p.id === rule.projectId)
+  if (!project) throw new AutomationLaunchRefused('Select an existing project for this rule', 'rule')
+  // Waiting for a slot must not ask any CLI or start a WSL distribution.
+  if (!authorized()) throw new AutomationLaunchRefused('Automatic work is paused or busy')
+  checkAutomationCapacity(rule.projectId)
+  const { ranks, reason, refused } = await rankUnattendedClis(project, one => scheduledProfile(project, one)).catch(() => {
+    throw new AutomationLaunchRefused('This WSL distribution did not answer. Check that it opens', 'start')
+  })
+  const needs: AutomationLaunchRefused['needsPerson'][] = refused.map(() => 'start')
+  for (const rank of ranks) {
+    try {
+      return { ...await launch({ ...choice, cli: rank.cli }), autoChoice: autoChoiceText(rank, reason(rank)) }
+    } catch (error) {
+      if (!(error instanceof AutomationLaunchRefused) || !error.cliOnly) throw error
+      refused.push({ cli: rank.cli, why: error.message })
+      needs.push(error.needsPerson)
+    }
+  }
+  // One that is only busy for now can start later by itself. A saved rule helps only when no CLI is left to fix elsewhere.
+  throw new AutomationLaunchRefused('Auto found no CLI that can start here. ' + autoRefusals(refused),
+    needs.includes(undefined) ? undefined : needs.every(need => need === 'rule') ? 'rule' : 'start')
+}
+
 export async function launchAutomationTask(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean,
   reserve?:ReserveAutomationWorktree,recheck?:()=>Promise<void>,checkpoint?:IssueCheckpoint,checkReviewers?:()=>void,signal?:AbortSignal) {
   const context = { ...checkoutTimeouts(desktopConfig), signal }
@@ -699,10 +762,11 @@ export async function launchAutomationTask(rule:AutomationRule,event:AutomationE
     if (!recheck || !rule.owner) throw new AutomationLaunchRefused('Save the WSL rule again to verify Linux access')
     return launchLinuxAutomation(linux, rule, event, authorized, recheck, context, reserve, checkpoint, checkReviewers)
   }
-  if (rule.delivery) return launchIssueDelivery(rule, rule.delivery, event, authorized, context, reserve, checkpoint, checkReviewers)
+  if (rule.delivery) return launchRuleCli(rule, rule.delivery, authorized,
+    run => launchIssueDelivery(rule, run, event, authorized, context, reserve, checkpoint, checkReviewers))
   if (rule.pullReview) {
     if (!reserve || !recheck) throw new AutomationLaunchRefused('Pull request review is unavailable')
-    return launchPullReview(rule, rule.pullReview, event, authorized, reserve, recheck, context)
+    return launchRuleCli(rule, rule.pullReview, authorized, run => launchPullReview(rule, run, event, authorized, reserve, recheck, context))
   }
   const profile=desktopConfig.profiles.find(p=>p.id===rule.projectId),runner=await meetingGitRunner(context).catch(error=>{throw ruleRefused(error)})
   const versionRefusal=automaticWorkVersionRefusal(state.resolution?.version)

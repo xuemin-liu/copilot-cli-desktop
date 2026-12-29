@@ -43,6 +43,7 @@ import {
   listSessionClis,
   OtherCliSettingsError,
 } from './main-other-cli.js'
+import { answerAutoCli } from './main-auto-cli.js'
 import {
   cancelCloseSummary,
   CLOSE_SUMMARY_SAVE_FAILED,
@@ -196,6 +197,13 @@ export function registerSessionCreateIpc(): void {
       }
     }
     return listSessionClis()
+  })
+  ipcMain.handle('desktop:auto-cli', (event, profileId: unknown, wait: unknown) => {
+    assertTrustedIpcSender(event)
+    const profile = desktopConfig.profiles.find(p => p.id === profileId)
+    if (!profile) throw new Error('The selected workspace is unavailable.')
+    if (profile.wsl) assertMainWindowSender(event)
+    return answerAutoCli(profile, wait === true)
   })
   ipcMain.handle('desktop:list-session-worktrees', async (event, profileId: unknown) => {
     assertTrustedIpcSender(event)

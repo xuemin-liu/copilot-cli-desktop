@@ -3,7 +3,9 @@ import test from 'node:test'
 import {
   normalizeQuotaTimestamp,
   parseAntigravityStatusLineQuota,
+  parseAntigravityUsage,
   parseClaudeStatusLineQuota,
+  parseClaudeUsageText,
   parseCodexRateLimitsResult,
   parseCodexRolloutLine,
   parseCopilotQuotaResult,
@@ -176,4 +178,52 @@ test('severity thresholds (80/95) and expired-window reset decay work accurately
   assert.equal(formatQuotaReset(PAST_ISO, NOW_MS), 'reset')
   assert.equal(formatQuotaReset(FUTURE_ISO, NOW_MS), 'in 4h')
   assert.equal(earliestUpcomingQuotaResetMs({ claude: expiredSnap }, NOW_MS), null)
+})
+
+test('a used-up Copilot quota shows nothing left, while a plan without that quota stays out', () => {
+  const bucket = { isUnlimitedEntitlement: false, usedRequests: 300, resetDate: FUTURE_ISO, hasQuota: false }
+  const { windows } = parseCopilotQuotaResult({ quotaSnapshots: {
+    premium_interactions: { ...bucket, entitlementRequests: 300, remainingPercentage: 0 },
+    chat: { ...bucket, entitlementRequests: 0, usedRequests: 0, remainingPercentage: 0 },
+  } }, NOW_ISO)
+  assert.deepEqual(windows.map((w) => [w.id, w.remainingPercent]), [['premium_interactions', 0]])
+})
+
+test('Claude Code usage text gives its session and weekly limits, and no other percentage', () => {
+  const now = '2026-12-29T18:00:00.000Z'
+  const snapshot = parseClaudeUsageText([
+    'You are currently using your subscription to power your Claude Code usage',
+    '',
+    'Current session: 6% used · resets Dec 29, 4:10pm (America/Chicago)',
+    'Current week (all models): 2% used · resets Jan 5, 2027, 10am (America/Chicago)',
+    'Current week (Opus): 37.5% used · resets Jan 5, 10am (America/Chicago)',
+    'What is using your limits: 80% of your usage came from subagents',
+    '  Current habits: 90% used',
+  ].join('\r\n'), now)!
+  assert.deepEqual(snapshot.windows.map((w) => [w.id, w.label, w.remainingPercent, w.resetsAt]), [
+    ['five_hour', '5h', 94, '2026-12-29T22:10:00.000Z'],
+    ['seven_day', 'Weekly', 98, '2027-01-05T16:00:00.000Z'],
+    ['seven_day_opus', 'Opus weekly', 62.5, '2027-01-05T16:00:00.000Z'],
+  ])
+  assert.deepEqual([snapshot.source, snapshot.provisional, snapshot.updatedAt], ['check', false, now])
+  assert.equal(parseClaudeUsageText('Total cost: $0.00\nUsage: 0 input', now), null)
+  assert.deepEqual(parseClaudeUsageText('Current week (Sonnet only): 95% used', now)!.windows.map((w) => [w.id, w.label]), [['seven_day_sonnet', 'Sonnet weekly']])
+  // It is already 2027 in UTC, but not yet in Chicago.
+  assert.equal(parseClaudeUsageText('Current session: 100% used · resets Dec 31, 11pm (America/Chicago)', '2027-01-01T01:00:00.000Z')!.windows[0]!.resetsAt,
+    '2027-01-01T05:00:00.000Z')
+  // A limit counts without a readable reset time.
+  for (const reset of ['', ' · resets Foo 5, 10am (America/Chicago)', ' · resets Jan 5, 10am (Nowhere/Land)', ' · resets Jan 5, 13pm (UTC)'])
+    assert.deepEqual(parseClaudeUsageText('Current session: 100% used' + reset, now)!.windows.map((w) => [w.remainingPercent, w.resetsAt]), [[0, null]])
+})
+
+test('Antigravity usage JSON gives the same limits as its status line', () => {
+  const answer = (name: string) => ({ command: { name, data: { groups: [
+    { buckets: [{ id: 'gemini-5h', remaining_fraction: 0.958, reset_time: FUTURE_ISO }, { id: 'gemini-weekly', remaining_fraction: 0 }] },
+    { buckets: [{ id: '3p-5h', remaining_fraction: 1 }] }, {}, null,
+  ] } } })
+  const snapshot = parseAntigravityUsage(answer('usage'), NOW_ISO)!
+  assert.deepEqual(snapshot.windows.map((w) => [w.id, w.remainingPercent]), [['gemini-5h', 95.8], ['gemini-weekly', 0], ['3p-5h', 100]])
+  assert.equal(snapshot.windows[0]!.resetsAt, FUTURE_ISO)
+  assert.equal(snapshot.source, 'check')
+  for (const other of [null, {}, answer('models'), { command: { name: 'usage', data: {} } }]) assert.equal(parseAntigravityUsage(other, NOW_ISO), null)
 })

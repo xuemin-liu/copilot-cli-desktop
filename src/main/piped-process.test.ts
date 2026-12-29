@@ -367,3 +367,13 @@ test('on the Windows Desktop a CLI starts in its helper, and killing only the br
     process.kill(browser as number)
     await until(() => !alive(pid) && !alive(helper), 'the helper and its program to end', 20_000)
   })
+
+for (const [where, start] of ways) test(`a program without input ${where} sees its end at once, and its errors stay out of the output`, async () => {
+  const program = start(command(`
+    process.stderr.write('noise'.repeat(50000))
+    process.stdin.resume().on('end', () => console.log('answer'))
+  `, { noInput: true }))
+  await program.started
+  assert.equal((await text(program.stdout)).trim(), 'answer')
+  await program.finish(5_000)
+})

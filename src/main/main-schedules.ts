@@ -37,16 +37,29 @@ import { spawnNodePty } from './node-pty-backend.js'
 import type { PtySession } from './pty-session.js'
 import { claudeProjectTrusted } from './agent-cli.js'
 import {
+  AUTO_CLI,
+  CLI_CHOICES,
+  type CliChoice,
+  cliChoiceLabel,
   SESSION_CLIS,
   type SessionCli,
-  sessionCliLabel,
 } from './session-cli.js'
+import {
+  autoChoiceText,
+  autoRefusals,
+} from './auto-cli.js'
 import { isValidSessionId } from './session-id.js'
 import type { PromptDraft } from './session-name-sync.js'
-import type { DesktopSessionTab } from './types.js'
+import type {
+  DesktopSessionTab,
+  WorkspaceProfile,
+} from './types.js'
 import { regularTabCount } from './session-tab-machine.js'
 import type { DesktopSendAvailability } from './types.js'
 import { sessionDialogMayBeOpen } from './main-meeting-delivery.js'
+import { checkUnattendedCli } from './main-automation.js'
+import { rankUnattendedClis } from './main-auto-cli.js'
+import { COPILOT_MAINTENANCE_BLOCKS_SESSIONS } from './main-settings-windows.js'
 import {
   taskWarnings,
   wsl,
@@ -93,11 +106,16 @@ import {
 
 export const scheduledTabs = new WeakMap<PtySession, string>()
 
-export function projectTarget(id: string, cli: SessionCli) {
+/** For Auto the snapshot covers the settings of every CLI, and `profile` is the project's own: a launch asks again for the CLI it took. */
+export function projectTarget(id: string, cli: CliChoice) {
   const original = desktopConfig.profiles.find(p => p.id === id && !p.general)
-  if (!original || !SESSION_CLIS.includes(cli)) throw new LaunchBlocked('Select an existing project and CLI.')
-  const profile = scheduledProfile(original, cli)
-  const settings = cli === 'copilot' ? [profile.permissionPreset, profile.launch, desktopConfig.provider] : profile.otherCli?.[cli]
+  if (!original || !CLI_CHOICES.includes(cli)) throw new LaunchBlocked('Select an existing project and CLI.')
+  const profile = cli === AUTO_CLI ? original : scheduledProfile(original, cli)
+  const settingsOf = (one: SessionCli) => {
+    const { permissionPreset, launch, otherCli } = scheduledProfile(original, one)
+    return one === 'copilot' ? [permissionPreset, launch, desktopConfig.provider] : otherCli?.[one]
+  }
+  const settings = cli === AUTO_CLI ? SESSION_CLIS.map(one => [one, settingsOf(one)]) : settingsOf(cli)
   const folder = profile.wsl ? [wslKey(profile.wsl),profile.wsl.name] : realpathSync.native(localFolder(profile))
   const snapshot = createHash('sha256').update(JSON.stringify([profile.id, profile.path, folder, cli, settings])).digest('hex')
   return { profile, snapshot, permissions: schedulePermissions(original, cli) }
@@ -106,7 +124,8 @@ export function projectTarget(id: string, cli: SessionCli) {
 export function previousRunBusy(row: ProjectSchedule): boolean {
   const known = scheduleSessionIds(row)
   return tabsState.tabs.some(tab => {
-    if (tab.workspaceProfileId !== row.projectId || (tab.cli ?? 'copilot') !== row.cli) return false
+    // The last run of an Auto schedule can have used any CLI.
+    if (tab.workspaceProfileId !== row.projectId || (row.cli !== AUTO_CLI && (tab.cli ?? 'copilot') !== row.cli)) return false
     if (tab.status === 'completed' || tab.status === 'crashed' || tab.status === 'dormant') return false
     const session = managedTabs.get(tab.id)?.session
     if ((!session || scheduledTabs.get(session) !== row.id) && !known.includes(tab.lastSessionId ?? '') && tab.title !== scheduleTitle(row)) return false
@@ -114,17 +133,44 @@ export function previousRunBusy(row: ProjectSchedule): boolean {
   })
 }
 
-function scheduleTitle(row: ProjectSchedule): string {
-  return 'Scheduled · ' + sessionCliLabel(row.cli) + ' · ' + row.id.slice(0, 8)
+/** The CLI an Auto schedule runs now. One that cannot start here by itself is passed over. */
+async function scheduledCli(project: WorkspaceProfile, chose: (choice: string) => void): Promise<SessionCli> {
+  const { ranks, reason, refused } = await rankUnattendedClis(project, cli => scheduledProfile(project, cli)).catch(() => {
+    throw new LaunchBlocked('Open the WSL distribution and check its CLIs.')
+  })
+  for (const rank of ranks) {
+    try {
+      if (!project.wsl) await checkUnattendedCli(scheduledProfile(project, rank.cli), rank.cli, false)
+      if (!project.wsl && rank.cli === 'copilot' && copilotBeingReplaced) throw new Error(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
+    } catch (error) {
+      refused.push({ cli: rank.cli, why: error instanceof Error ? error.message : 'Unavailable' })
+      continue
+    }
+    chose(autoChoiceText(rank, reason(rank)))
+    return rank.cli
+  }
+  throw new LaunchBlocked('Auto found no CLI that can start here. ' + autoRefusals(refused))
 }
 
-export async function launchProjectSchedule(row: ProjectSchedule, occurrence: string, current: () => boolean): Promise<string | null> {
-  const { cli, projectId } = row
+function scheduleTitle(row: ProjectSchedule): string {
+  return 'Scheduled · ' + cliChoiceLabel(row.cli) + ' · ' + row.id.slice(0, 8)
+}
+
+export async function launchProjectSchedule(row: ProjectSchedule, occurrence: string, current: () => boolean, chose: (choice: string) => void): Promise<string | null> {
+  const { projectId } = row
+  const unchanged = () => {
+    if (projectTarget(projectId, row.cli).snapshot !== row.snapshot) throw new LaunchBlocked('Project folder or settings changed. Recreate this schedule.')
+  }
+  if (row.cli === AUTO_CLI) {
+    unchanged()
+    if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new LaunchBlocked('Tab limit reached. Close a session before retrying.')
+  }
+  const cli = row.cli === AUTO_CLI ? await scheduledCli(projectTarget(projectId, AUTO_CLI).profile, chose) : row.cli
   const { profile } = projectTarget(projectId, cli)
   const authorized = () => {
     if (!current() || shuttingDown() || migrationService?.exclusive || (cli === 'copilot' && copilotBeingReplaced))
       throw new LaunchBlocked('Automatic work stopped.')
-    if (projectTarget(projectId, cli).snapshot !== row.snapshot) throw new LaunchBlocked('Project folder or settings changed. Recreate this schedule.')
+    unchanged()
     return true
   }
   authorized()

@@ -42,9 +42,8 @@ import {
 } from './project-schedules.js'
 import {
   deliveryPrompt,
-  type IssueDelivery,
+  type CliRun,
   pullRequestNumber,
-  type PullReview,
   pullReviewPrompt,
 } from './automation-delivery.js'
 import {
@@ -315,7 +314,7 @@ export function restoreDeliveryMarkers(controller:WorkflowAutomations|null):void
   }
 }
 
-export async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDelivery, event:AutomationEvent, authorized:()=>boolean,
+export async function launchIssueDelivery(rule:AutomationRule, delivery:CliRun, event:AutomationEvent, authorized:()=>boolean,
   context:CheckoutContext, reserve?:ReserveAutomationWorktree, checkpoint?:IssueCheckpoint, checkReviewers?:()=>void) {
   const {projectId, repository} = rule
   const {cli} = delivery
@@ -334,7 +333,7 @@ export async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDel
     await prepareIssueSkills(cli)
   } catch (error) {
     if (error instanceof ProjectCapacityRefused) throw error
-    throw new AutomationLaunchRefused('Check CLI, model, skill and meeting availability, and workspace permissions')
+    throw new AutomationLaunchRefused('Check CLI, model, skill and meeting availability, and workspace permissions', undefined, undefined, true)
   }
   const git = checkoutRunner(runner, context)
   const verify = async (cwd:string, branch:string) => {
@@ -347,19 +346,20 @@ export async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDel
           urls.length !== 1 || githubRemoteRepository(urls[0]!) !== repository) throw checkoutFailure('origin', 'invalid', context.gitReadTimeoutSeconds * 1000, result.durationMs)
     }
   }
-  const { start } = await prepareRuleBase(profile.path, runner, gitTrustStore(), { repository, head:event.head, branch:event.branch }, { context }).catch(error => { throw ruleRefused(error) })
   if (cli === 'codex') {
     const args = await otherCliResolution(cli, true)
       .then(resolution => otherCliMeetingArgs(cli, newMeetingTabTag(), resolution, profile.path, true))
       .catch(() => [])
-    if (!args.length) throw new AutomationLaunchRefused('Check Codex MCP settings. Enable copilot-meeting and allow Desktop’s HTTP address and review tools.')
+    if (!args.length) throw new AutomationLaunchRefused('Check Codex MCP settings. Enable copilot-meeting and allow Desktop’s HTTP address and review tools.', undefined, undefined, true)
   }
   if (cli === 'antigravity') {
     const url = guestMcp.url()
     if (!url || !await configureAntigravityMeetingMcp(url).catch(() => false)) {
-      throw new AutomationLaunchRefused('Check Antigravity MCP settings. Enable copilot-meeting at the running Desktop address or let Desktop manage the entry.')
+      throw new AutomationLaunchRefused('Check Antigravity MCP settings. Enable copilot-meeting at the running Desktop address or let Desktop manage the entry.', undefined, undefined, true)
     }
   }
+  // After everything that depends on the CLI: Auto can still move on to another one there, and this fetches.
+  const { start } = await prepareRuleBase(profile.path, runner, gitTrustStore(), { repository, head:event.head, branch:event.branch }, { context }).catch(error => { throw ruleRefused(error) })
   // Resolve the same group as meetingPreflight. Keep model errors separate from a seat shortage.
   const workspace = desktopConfig.profiles.find(p => p.id === projectId)
   if (!workspace) throw new AutomationLaunchRefused('Select an existing local workspace')
@@ -368,7 +368,7 @@ export async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDel
   if (!current()) throw new AutomationLaunchRefused('Automatic work is paused or busy')
   checkAutomationCapacity(projectId)
   // Keep maintenance out between this check and the session's own launch guard, including worktree creation.
-  if (cli === 'copilot' && copilotBeingReplaced) throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
+  if (cli === 'copilot' && copilotBeingReplaced) throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS, undefined, undefined, true)
   verifyReviewers()
   const pending=beginAutomaticLaunch(projectId)
   if (cli === 'copilot') setPendingSessionCreations(pendingSessionCreations + 1)
@@ -422,7 +422,7 @@ export async function launchIssueDelivery(rule:AutomationRule, delivery:IssueDel
 }
 
 /** Starts one review of a new pull request, in its own worktree of the default branch. It never contains the pull request's code. */
-export async function launchPullReview(rule:AutomationRule, choice:PullReview, event:AutomationEvent, authorized:()=>boolean, reserve:(worktreeName:string)=>void, recheck:()=>Promise<void>, context:CheckoutContext) {
+export async function launchPullReview(rule:AutomationRule, choice:CliRun, event:AutomationEvent, authorized:()=>boolean, reserve:(worktreeName:string)=>void, recheck:()=>Promise<void>, context:CheckoutContext) {
   const { projectId, repository } = rule
   const { cli } = choice
   const number = pullRequestNumber(repository, event.key)
@@ -434,7 +434,7 @@ export async function launchPullReview(rule:AutomationRule, choice:PullReview, e
   const free = () => {
     if (!current()) throw new AutomationLaunchRefused('Automatic work is paused or busy')
     checkAutomationCapacity(projectId)
-    if (!project.wsl && cli === 'copilot' && copilotBeingReplaced) throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS)
+    if (!project.wsl && cli === 'copilot' && copilotBeingReplaced) throw new AutomationLaunchRefused(COPILOT_MAINTENANCE_BLOCKS_SESSIONS, undefined, undefined, true)
   }
   free()
   const runner = project.wsl ? null : await meetingGitRunner(context).catch(error => { throw ruleRefused(error) })

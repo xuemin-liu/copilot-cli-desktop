@@ -7,8 +7,8 @@ import { tmpdir } from 'node:os'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createWorkspaceProfile } from './desktop-config.js'
 import { ProjectSchedules, nextDaily, scheduledArgs, scheduleSessionIds, type ProjectScheduleInput, type ScheduleHost } from './project-schedules.js'
-import { SESSION_CLIS, sessionCliLabel } from './session-cli.js'
-import { scheduledProfile } from './project-schedule-policy.js'
+import { AUTO_CLI_SCOPE, SESSION_CLIS, sessionCliLabel } from './session-cli.js'
+import { schedulePermissions, scheduledProfile } from './project-schedule-policy.js'
 import { ScheduleDialog, loadScheduleClis } from '../renderer/components/ProjectSchedules.js'
 
 const input: ProjectScheduleInput = { projectId: 'project', cli: 'codex', timing: { kind: 'once', at: 1000 }, text: 'inspect CI' }
@@ -503,7 +503,7 @@ test('a due WSL schedule passes the exact occurrence once across concurrent tick
   const linux:ScheduleHost={...host,launch:async(row,occurrence,current)=>{
     assert.equal(current(),true)
     assert.equal(row.snapshot,'a'.repeat(64))
-    calls.push(scheduledArgs(row.cli,occurrence,row.text,'/usr/bin/copilot'))
+    calls.push(scheduledArgs(row.cli as 'copilot',occurrence,row.text,'/usr/bin/copilot'))
     return 'linux-session'
   }}
   let store=new ProjectSchedules(file,linux)
@@ -521,6 +521,8 @@ test('creation dialog offers four CLIs and all timing modes with disclosure', ()
   const markup = renderToStaticMarkup(<ScheduleDialog rows={[]} profiles={[createWorkspaceProfile('.')]} activeProfileId={null}
     paused={false} pausedProjects={[]} error={null} close={() => {}} />)
   for (const cli of SESSION_CLIS) assert.ok(markup.includes(sessionCliLabel(cli)))
+  assert.match(markup, /<option value="auto"[^>]*>Auto/)
+  assert.ok(!markup.includes(AUTO_CLI_SCOPE), 'only for Auto')
   for (const label of ['Once', 'Interval', 'Daily', 'process arguments', 'Create schedule']) assert.ok(markup.includes(label))
 })
 
@@ -534,4 +536,31 @@ test('missing launch history fails recovery and releases the damaged file', t =>
   db.close()
   assert.throws(() => new ProjectSchedules(file, host), /Missing scheduled launch record/)
   rmSync(file)
+})
+
+test('an Auto schedule keeps the CLI each run took, also when that launch fails, and shows it', async () => {
+  let fail = false
+  const store = new ProjectSchedules(':memory:', { ...host, launch: async (_row, _occurrence, _current, chose) => {
+    chose(fail ? 'Auto chose Claude Code (40% left)' : 'Auto chose Codex CLI (85% left)')
+    if (fail) throw new Error('private error')
+    return 'session'
+  } })
+  store.create({ ...repeat, cli: 'auto' }, '', '', 0)
+  await store.tick(interval)
+  fail = true
+  await store.tick(interval * 2)
+  const [row] = store.list()
+  assert.equal(row!.cli, 'auto')
+  assert.deepEqual(row!.history.map(run => run.choice), ['Auto chose Claude Code (40% left)', 'Auto chose Codex CLI (85% left)'])
+  const markup = renderToStaticMarkup(<ScheduleDialog rows={store.list().map(one => ({ ...one, preview: one.text }))} profiles={[{ ...createWorkspaceProfile('.'), id: input.projectId }]}
+    activeProfileId={null} paused={false} pausedProjects={[]} error={null} close={() => {}} />)
+  assert.match(markup, /Auto chose Codex CLI \(85% left\)/)
+  store.close()
+})
+
+test('the permissions of an Auto schedule cover every CLI it may take', () => {
+  const profile = createWorkspaceProfile('.', 'full-access')
+  profile.otherCli = { claude: { approval: 'plan' } }
+  const text = schedulePermissions(profile, 'auto')
+  for (const cli of SESSION_CLIS) assert.ok(text.includes(sessionCliLabel(cli)), text)
 })

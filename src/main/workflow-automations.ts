@@ -20,7 +20,9 @@ export class AutomationLaunchRefused extends Error {
    * `needsPerson` stops automatic retries, because only the person can fix it: `start` when Start then works, `rule` when the
    * fix is in the rule or its project settings, which gives the rule a new revision and leaves this preview behind.
    */
-  constructor(message:string,readonly needsPerson?:'start'|'rule',readonly checkoutFailure?:CheckoutDiagnostic){super(message)}
+  constructor(message:string,readonly needsPerson?:'start'|'rule',readonly checkoutFailure?:CheckoutDiagnostic,
+    /** The project is fine and another CLI may start there, so Auto goes on to the next one. */
+    readonly cliOnly=false){super(message)}
 }
 /** A project worker or tab filled during preflight. Its release can wake dispatch. */
 export class ProjectCapacityRefused extends AutomationLaunchRefused {}
@@ -73,6 +75,8 @@ export interface AutomationPreview {delivery?:IssueDelivery;deliveryBranch?:stri
   deliveryOutcome?:DeliveryOutcome
   /** The worktree of a pull request review, saved before it is made, so an interrupted start still names it. */
   worktreeName?:string
+  /** Which CLI Auto started, and why. */
+  autoChoice?:string
   /** Refused for something only the person can fix. Nothing retries it until they select Start. */
   needsPerson?:'start'|'rule';id:string;ruleId:string;revision:string;key:string;version:string;title:string;summary:string;createdAt:number;state:'preview'|'launching'|'started'|'uncertain'|'stale'|'overlap'|'limit';refusal?:string;sessionId?:string;taskId?:string;
   issueDigest?:string
@@ -101,7 +105,7 @@ export interface AutomationHost {api:GithubApi;changed():void;interrupt(projectI
    * For issue deliveries call checkReviewers once, immediately before synchronously claiming the project slot.
    */
   launch(rule:AutomationRule,event:AutomationEvent,authorized:()=>boolean,reserve:(worktreeName:string,path?:string)=>void,
-    recheck:()=>Promise<void>,checkpoint:IssueCheckpoint|undefined,checkReviewers:(()=>void)|undefined,signal:AbortSignal):Promise<{sessionId:string;taskId:string}|{deliveryBranch:string}|{worktreeName:string}>;now?:()=>number;
+    recheck:()=>Promise<void>,checkpoint:IssueCheckpoint|undefined,checkReviewers:(()=>void)|undefined,signal:AbortSignal):Promise<({sessionId:string;taskId:string}|{deliveryBranch:string}|{worktreeName:string})&{autoChoice?:string}>;now?:()=>number;
   /** Milliseconds that never jump when the computer's time is set. */
   elapsed?:()=>number}
 /** A rule whose sessions can act: they open a normal session in their own worktree instead of a restricted investigation. */
@@ -1711,6 +1715,7 @@ export class WorkflowAutomations {
     const p=JSON.parse(value) as AutomationPreview
     if(p?.delivery!==undefined)p.delivery=storedDelivery(p.delivery)
     if(p?.refusalKind!==undefined&&p.refusalKind!=='capacity'&&p.refusalKind!=='launch')delete p.refusalKind
+    if(p?.autoChoice!==undefined&&(typeof p.autoChoice!=='string'||p.autoChoice!==clean(p.autoChoice,200)))delete p.autoChoice
     // An unreadable optional diagnostic must never lose the owning preview or block recovery.
     if(p?.checkoutFailure!==undefined&&(p.state!=='uncertain'||!validCheckoutDiagnostic(p.checkoutFailure)))delete p.checkoutFailure
     if(!p
