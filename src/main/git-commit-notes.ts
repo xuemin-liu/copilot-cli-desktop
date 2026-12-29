@@ -5,6 +5,8 @@ import type { GitCommitDetails, GitEntryView, GitNotesDiff, GitRepoStatusView, G
 
 /** Older commits lose their explanations first. One with a conversation is never removed. */
 const MAX_COMMIT_FILES = 200
+/** Notes get the time of Windows and commits that of WSL. The two can differ, for example after the computer slept. */
+const CLOCK_TOLERANCE_MS = 2 * 60_000
 const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 
 export interface GitCommitNotesDeps extends GitDiffNotesDeps {
@@ -96,7 +98,7 @@ export class GitCommitNotes {
       if (!paths.has(path)) continue
       await this.working.handOver(profileId, senderId, repoId, repo.folder, path, staged, candidates => {
         // An older commit can hold the same line. A note cannot be about a commit that was made before the note.
-        const written = candidates.filter(note => committedAt !== null && Date.parse(note.createdAt) < (committedAt + 1) * 1000)
+        const written = candidates.filter(note => committedAt !== null && Date.parse(note.createdAt) < committedAt * 1000 + CLOCK_TOLERANCE_MS)
         return written.length ? notes.adopt(profileId, senderId, repoId, path, written) : Promise.resolve(new Set<string>())
       })
     }

@@ -145,6 +145,7 @@ if (!process.versions.electron) {
       await checkDiffQuestions(main, id, () => {
         git(join(workspace, 'alpha'), 'add', '-A')
         git(join(workspace, 'alpha'), 'commit', '-qm', 'Commit of the notes check')
+        return []
       })
       assert.equal(await ui('window.__inserted.length'), 0, 'Ask never falls back to Add to prompt')
       await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true }))

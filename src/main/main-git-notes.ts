@@ -19,7 +19,10 @@ import {
   type GitDiffNotesChangedEvent,
   GitDiffNotesService,
 } from './git-diff-notes.js'
-import { GitCommitNotes, type GitCommitNotesDeps } from './git-commit-notes.js'
+import {
+  GitCommitNotes,
+  type GitCommitNotesDeps,
+} from './git-commit-notes.js'
 import type {
   GitCommitDetails,
   GitLogEntry,

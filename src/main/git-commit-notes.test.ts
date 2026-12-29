@@ -121,6 +121,8 @@ test('a note stays with the uncommitted changes when the commit is older, has ot
   }
   commit.committedAt = 1
   await kept('older commit')
+  commit.committedAt = Math.floor(Date.now() / 1000) - 600
+  await kept('commit from ten minutes before the note')
   commit.committedAt = null
   await kept('unknown date')
   commit.committedAt = 4_000_000_000
@@ -129,7 +131,8 @@ test('a note stays with the uncommitted changes when the commit is older, has ot
   commit.text = HUNK + '\n' + HUNK.replace('@@ -1,3 +1,4 @@', '@@ -40,3 +41,4 @@')
   await kept('twice')
   commit.text = MOVED
-  assert.equal((await fx.start().committed()).length, 1)
+  commit.committedAt = Math.floor(Date.now() / 1000) - 60
+  assert.equal((await fx.start().committed()).length, 1, 'the clock of WSL can be behind')
 })
 
 test('a failure while a note moves leaves it in at least one place, and the next look finishes the move', async t => {

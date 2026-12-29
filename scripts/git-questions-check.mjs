@@ -98,7 +98,7 @@ export function diffQuestionReply(request) {
 }
 
 /** Real renderer, PTY, Copilot and reply helper. The only model is the loopback fixture above. */
-/** `commitAll` commits every change of the project outside the app. */
+/** `commitAll` commits every change of the project outside the app. It returns the files that no note could explain before. */
 /** `conversations` lists the IDs that Linux Copilot has stored. The desktop keeps showing the conversation that it launched. */
 export async function checkDiffQuestions(win, tabId, commitAll, commands = [], conversations = () => []) {
   const ui = code => win.webContents.executeJavaScript(code)
@@ -106,7 +106,7 @@ export async function checkDiffQuestions(win, tabId, commitAll, commands = [], c
     for (const end = Date.now() + timeout; Date.now() < end; await delay(100)) {
       if (await ui(code)) return
     }
-    const panel = await ui('document.querySelector(".git-diff-area")?.innerText')
+    const panel = await ui('(document.querySelector(".git-diff-area") ?? document.querySelector(".git-panel"))?.innerText.slice(0, 3000)')
     const reason = await ui('document.querySelector(".git-diff-note-actions button:disabled")?.title')
     const terminal = await ui(`window.copilotDesktop.getTabBacklog(${JSON.stringify(tabId)})`)
     const tail = terminal.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').slice(-650)
@@ -359,13 +359,14 @@ export async function checkDiffQuestions(win, tabId, commitAll, commands = [], c
   assert.equal(await ui(`!!${inline('The answer is 42 higher')}`), false)
   console.log('This is wrong: the session fixed the code and the note moved to it')
 
-  // Commit everything. The notes move to the commit, so it needs no new explanation.
+  // Commit everything. The notes move to the commit. Only a file that could not be read before it was committed is still open.
   await waitForIdle()
-  commitAll()
+  const unread = commitAll()
   await ui('[...document.querySelectorAll(".git-panel [role=tab]")].find(node => /history/i.test(node.textContent)).click()')
   await wait('document.querySelector(".git-log-subject")?.textContent === "Commit of the notes check"', 'the new commit in History')
   await click('.git-log-subject')
-  await wait('/^Notes explain all [1-9]\\d* changes that could be read/.test(document.querySelector(".git-commit-details .git-notes-coverage")?.textContent ?? "")', 'the earlier notes explain the commit')
+  await wait(`!!document.querySelector('.git-commit-details .git-notes-coverage') && ${JSON.stringify(JSON.stringify(unread))} === JSON.stringify([...document.querySelectorAll('.git-commit-details .git-notes-missing li')]
+    .filter(node => node.textContent.includes('not explained')).map(node => node.querySelector('button').textContent))`, 'the earlier notes explain the commit')
   console.log('The notes came along with the commit:', await ui('document.querySelector(".git-commit-details .git-notes-coverage").textContent'))
   await ui('[...document.querySelectorAll(".git-commit-file")].find(node => /^a\\.txt$/i.test(node.textContent)).click()')
   const moved = `[...document.querySelectorAll('.git-commit-details .git-diff-note')].find(node => node.textContent.includes('The answer is 43 higher'))`
@@ -381,7 +382,7 @@ export async function checkDiffQuestions(win, tabId, commitAll, commands = [], c
   await ui(`${moved}.querySelector('.git-diff-note-ask-form button:first-child').click()`)
   await wait(`${moved}?.textContent.includes('answer-ask-commit')`, 'inline answer on the commit')
   console.log('A question about a note of the commit is answered inline')
-  await explainAll('with the button', () => click('.git-commit-details .git-notes-explain-all:enabled'), ['list', 'summary'])
+  await explainAll('with the button', () => click('.git-commit-details .git-notes-explain-all:enabled'), unread.length ? ['list', 'list', 'add', 'summary'] : ['list', 'summary'])
   await explainAll('about the last commit', async () => {
     await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tabId)}, 'Explain the last commit in the Git panel')`)
     await delay(800)
