@@ -1,9 +1,9 @@
 import { checkoutMessage } from '../../main/checkout-failure.js'
 import {useEffect,useReducer,useState,type JSX} from 'react'
-import {deliveryEfforts, deliverySettings, type IssueDelivery, type PullReview} from '../../main/automation-delivery.js'
+import {deliveryEfforts, deliverySettings, type CliRun, type IssueDelivery, type PullReview} from '../../main/automation-delivery.js'
 import type {AutomationTemplate} from '../../main/workflow-automation-source.js'
 import {DEFAULT_CONCURRENCY, DEFAULT_DAILY_LIMIT, MAX_CONCURRENCY, increasedLimit, startsToday, validConcurrency, validDailyLimit} from '../../main/automation-limits.js'
-import {SESSION_CLIS, sessionCliLabel, type SessionCliChoice} from '../../main/session-cli.js'
+import {AUTO_CLI, AUTO_CLI_SCOPE, CLI_CHOICES, SESSION_CLIS, cliChoiceLabel, type SessionCliChoice} from '../../main/session-cli.js'
 import {schedulePermissions} from '../../main/project-schedule-policy.js'
 import type {CliModelOption} from '../../main/cli-model-catalog.js'
 import { isWorkflowCliVersion, WORKFLOW_CLI_VERSION } from '../../main/workflow-capabilities.js'
@@ -28,12 +28,16 @@ function previewHeading(preview:AutomationPreview):string {
 }
 
 const deliveryNotice='The session can edit files, run tests, push and open a PR. It may merge the issue’s PR after reviews and checks pass, then delete its task branches when safe.'
+/** Auto has no model of its own: each CLI uses the project's. */
+function ruleSettings(choice:IssueDelivery) {
+  return [cliChoiceLabel(choice.cli),choice.model||'Project model',choice.reasoningEffort||'Project effort']
+}
 function deliveryDescription(choice:IssueDelivery) {
-  return ['deliver-pr',sessionCliLabel(choice.cli),choice.model||'Project model',choice.reasoningEffort||'Project effort'].join(' · ')
+  return ['deliver-pr',...ruleSettings(choice)].join(' · ')
 }
 
 function reviewDescription(choice:PullReview) {
-  return ['review-pr',sessionCliLabel(choice.cli),choice.model||'Project model',choice.reasoningEffort||'Project effort','Posts one review, never approves'].join(' · ')
+  return ['review-pr',...ruleSettings(choice),'Posts one review, never approves'].join(' · ')
 }
 
 const TRIGGERS:Record<AutomationTemplate,{label:string;actors:string;placeholder:string}>={
@@ -57,18 +61,27 @@ interface CliFieldsProps<T extends PullReview> {
   choice:T;profile:WorkspaceProfile|undefined;models:CliModelOption[];available:SessionCliChoice[];onChange:(choice:T)=>void
 }
 function CliFields<T extends PullReview>({choice,profile,models,available,onChange}:CliFieldsProps<T>):JSX.Element {
+  const {cli}=choice
+  return <>
+    <label>CLI<select value={cli} onChange={e=>{
+      const next=CLI_CHOICES.find(c=>c===e.target.value)
+      if(next)onChange({...choice,cli:next,model:'',reasoningEffort:''})
+    }}>
+      {CLI_CHOICES.map(one=>{
+        const unavailable=available.find(c=>c.cli===one)?.error
+        return <option key={one} value={one} disabled={!!unavailable}>{cliChoiceLabel(one)}{unavailable?' (unavailable)':''}</option>
+      })}
+    </select></label>
+    {cli===AUTO_CLI
+      ?<p>Each start uses the CLI with the most of its limit left at that time, with the project’s model for it. {AUTO_CLI_SCOPE}{profile&&<> {schedulePermissions(profile,AUTO_CLI)}. A CLI in read-only or plan mode is passed over.</>}</p>
+      :<ModelFields choice={{...choice,cli}} profile={profile} models={models} onChange={changed=>onChange({...choice,...changed})}/>}
+  </>
+}
+
+function ModelFields({choice,profile,models,onChange}:{choice:CliRun;profile:WorkspaceProfile|undefined;models:CliModelOption[];onChange:(choice:Pick<CliRun,'model'|'reasoningEffort'>)=>void}):JSX.Element {
   const current=profile?deliverySettings(profile,choice):choice
   const efforts=deliveryEfforts(choice.cli,models.find(m=>m.id===current.model))
   return <>
-    <label>CLI<select value={choice.cli} onChange={e=>{
-      const cli=SESSION_CLIS.find(c=>c===e.target.value)
-      if(cli)onChange({...choice,cli,model:'',reasoningEffort:''})
-    }}>
-      {SESSION_CLIS.map(cli=>{
-        const unavailable=available.find(c=>c.cli===cli)?.error
-        return <option key={cli} value={cli} disabled={!!unavailable}>{sessionCliLabel(cli)}{unavailable?' (unavailable)':''}</option>
-      })}
-    </select></label>
     {/* The list of models is for the CLIs on Windows. The ones in a WSL distribution can offer others. */}
     {profile?.wsl?<label>Model<input value={choice.model} maxLength={200} placeholder="Project default" onChange={e=>onChange({...choice,model:e.target.value.trim()})}/></label>
     :<label>Model<select value={choice.model} onChange={e=>onChange({...choice,model:e.target.value,reasoningEffort:''})}>
@@ -96,7 +109,7 @@ export function PullReviewFields(props:CliFieldsProps<PullReview>):JSX.Element {
   return <>
     <CliFields {...props}/>
     <p>One review of each new pull request, in its own worktree and posted as {props.profile?.wsl?'the GitHub account signed in to gh in this WSL distribution':'your GitHub account'}. Later pushes are not reviewed again. The session is told never to approve, edit, push or merge; that is an instruction, not an enforced block, so check permission prompts in its tab.</p>
-    {props.choice.cli==='copilot'&&<p>Copilot asks whether to trust each new worktree folder, and the review waits for your answer. To answer once, start Copilot in the {props.profile?.wsl?props.profile.wsl.root+'.worktrees':'“<project>.worktrees”'} folder next to the project and choose to remember it.</p>}
+    {(props.choice.cli==='copilot'||props.choice.cli===AUTO_CLI)&&<p>Copilot asks whether to trust each new worktree folder, and the review waits for your answer. To answer once, start Copilot in the {props.profile?.wsl?props.profile.wsl.root+'.worktrees':'“<project>.worktrees”'} folder next to the project and choose to remember it.</p>}
     <p>A review that waits for a permission keeps its project slot. Drafts wait until they are ready for review. While this rule is Automatic, “review new PRs” in chat stays off for this repository.</p>
   </>
 }
@@ -252,7 +265,7 @@ export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,polling,
     let active=true
     void window.copilotDesktop.listSessionClis(selectedProject).then(rows=>{if(active)setAvailable(rows)})
       .catch(()=>{if(active)setFailure('Could not check available CLIs')})
-    if(!linux)void window.copilotDesktop.automationModels(cli).then(rows=>{if(active)setModels(rows)})
+    if(!linux&&cli!==AUTO_CLI)void window.copilotDesktop.automationModels(cli).then(rows=>{if(active)setModels(rows)})
       .catch(()=>{if(active)setFailure('Could not load this CLI’s models')})
     return ()=>{active=false}
   },[cli,selectedProject,linux,wrongProject])
@@ -309,7 +322,7 @@ export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,polling,
         ? 'GitHub confirms the issue was completed and the CLI finishes work' : 'the investigation ends and you mark it complete in Tasks'}.
         {' '}History and worktrees are kept. Tabs in use or restarted stay open.</p>
       <p>New rules default to three starts per UTC day. Set limits on the saved rule. Model costs are not capped.</p>
-      <button disabled={pending||!selectedProject||wrongProject||!!((delivery||pullReview)&&(profile?.general||available.find(c=>c.cli===cli)?.error))} type="submit">{editing?'Save changes in Preview':'Create Preview rule'}</button>
+      <button disabled={pending||!selectedProject||wrongProject||!!((delivery||pullReview)&&(profile?.general||available.find(c=>c.cli===cli)?.error||(cli===AUTO_CLI&&available.length>0&&available.every(c=>c.error))))} type="submit">{editing?'Save changes in Preview':'Create Preview rule'}</button>
       {editing&&<button type="button" onClick={resetEditor}>Cancel editing</button>}
     </form>
     <ul>{rules.map(rule=><li key={rule.id}><strong>{rule.repository} · {rule.template}</strong><p>{rule.delivery?deliveryDescription(rule.delivery):rule.pullReview?reviewDescription(rule.pullReview):'Read-only investigation'}</p>
@@ -343,6 +356,7 @@ export function WorkflowAutomations({tabs,tasks,profiles,rules,previews,polling,
       </p>}
       {p.delivery&&<p>{deliveryDescription(p.delivery)}{p.deliveryBranch&&' · '+p.deliveryBranch}</p>}
       {p.delivery&&startable&&<p>{deliveryNotice}</p>}
+      {p.autoChoice&&<p>{p.autoChoice}</p>}
       {p.deliveryOutcome&&<p>Issue closed{p.deliveryOutcome==='closed'?'':' as '+p.deliveryOutcome.replace('_',' ')} · Worker slot released</p>}
       {p.pullReview&&<p>{reviewDescription(p.pullReview)}{p.worktreeName?' · Worktree '+p.worktreeName:''}</p>}
       {showRefusal(p)&&<p>Last attempt · {p.refusal}. No session or checkout was created. This refusal did not consume launch budget.

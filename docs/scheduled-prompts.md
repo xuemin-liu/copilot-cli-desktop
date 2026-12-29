@@ -20,6 +20,9 @@ such as `/every` are managed separately.
   A time in the spring daylight-saving gap moves forward by the gap that day.
   A repeated time in autumn runs only on the first occurrence.
 
+Choose **Auto** as the CLI to use the one with the most of its limit left each time the schedule runs. See
+[Auto](#auto).
+
 Use **Pause** and **Resume** for a schedule, or **Automation** to pause all automatic work or a project.
 A missed one-time run waits under **Schedules** for **Run now** or **Delete**. Repeats skip missed slots.
 Desktop treats a delay over two minutes as missed. It skips a repeat if a previous session is busy or its idle
@@ -33,6 +36,32 @@ Daily schedules also keep up to 20 recent session IDs so Desktop can recognize a
 even when skipped runs have pushed the launch out of History.
 Check the tab for sign-in, approvals and results. An interrupted launch can leave an uncertain entry.
 Check your sessions before retrying. Desktop keeps up to 10 schedules per project and 50 total, including finished ones.
+
+### Auto
+
+**Auto** can be chosen for a new session, a project schedule, an issue fix and a pull request review. Each time a session
+starts, Desktop compares Copilot CLI, Claude Code, Codex CLI and Antigravity CLI and starts one of them:
+
+1. It takes the CLI with the highest percentage left. A CLI with several limits, such as five hours and a week, counts with
+   the lowest one. Limits of a single model count only if the project selects that model for the CLI.
+2. CLIs that can start but report no limit, for example with an API key, come next, and then those with nothing left. A
+   signed-out CLI comes last. Between equals, Desktop prefers the CLI this project used last.
+3. For a schedule or a rule, a CLI that cannot start by itself is passed over, for example Claude Code in a folder you have
+   not trusted yet. If none can start, the run waits like that of any unavailable CLI, and says why for each one.
+
+The new session dialog shows the choice before you start. Schedules show it under **History** and rules in the preview, for
+example “Auto chose Codex CLI (85% left)”. The project's model for the chosen CLI applies. **Auto may use any of the four
+CLIs, including one you install later**, each with the permissions listed when you create the schedule or rule.
+
+**Reading limits.** A reading of the last five minutes is used as it is. Otherwise Desktop asks the CLIs first and waits up
+to 30 seconds. It runs `claude -p /usage` (2.1.356 or newer) and `agy usage --json`, which start no session and send no prompt.
+**Refresh** on the usage card does the same. Keep **Show automatic CLI usage alerts and details in sidebar** on in
+Settings → Live CLI quotas: while it is off, Desktop reads no limits and Auto only prefers the CLI the project used last. In WSL, Desktop reads the limits of the Linux CLIs, with their own sign-ins.
+
+**Limits of Auto.** Percentages of different plans are not the same amount of work. Claude Code's limits are read from its
+English text. After you switch accounts in a CLI, the previous account's reading can decide for up to five minutes. WSL issue
+fixes remain Copilot only. An older Desktop version cannot read a rule that uses Auto: it stops automatic work until you
+update again, and it puts an Auto schedule on hold.
 
 ### Permissions and privacy
 

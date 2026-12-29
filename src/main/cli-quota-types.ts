@@ -13,7 +13,8 @@ export const CLI_QUOTA_CRITICAL_PERCENT = 95
 
 export type CliQuotaSeverity = 'normal' | 'warning' | 'critical'
 
-export type CliQuotaSource = 'rpc' | 'rollout' | 'statusline' | 'cached' | 'none'
+/** `check`: the CLI's own usage command, run without a session. */
+export type CliQuotaSource = 'rpc' | 'rollout' | 'statusline' | 'check' | 'cached' | 'none'
 
 export type CliQuotaStaleReason =
   | 'not-installed'
@@ -22,6 +23,7 @@ export type CliQuotaStaleReason =
   | 'window-reset'
   | 'restart-required'
   | 'unsupported'
+  | 'signed-out'
   | 'error'
 
 export interface CliQuotaWindow {

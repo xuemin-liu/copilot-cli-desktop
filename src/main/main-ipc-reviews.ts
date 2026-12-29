@@ -66,6 +66,7 @@ import {
 import {
   checkIssueDelivery,
   checkPullReview,
+  checkRuleCli,
 } from './main-automation.js'
 import {
   startPrReview,
@@ -358,11 +359,11 @@ export function registerAutomationIpc(): void {
     if(typeof projectId!=='string'||typeof repository!=='string'||!AUTOMATION_TEMPLATES.includes(template as AutomationTemplate)||!Array.isArray(names)||!names.every(n=>typeof n==='string')||(id!==undefined&&typeof id!=='string'))throw new Error('Invalid automation settings')
     if (delivery !== undefined) {
       if (!validDelivery(delivery) || template !== 'assigned-issue') throw new Error('Invalid issue delivery settings')
-      await checkIssueDelivery(projectId, delivery)
+      await checkRuleCli(delivery, run => checkIssueDelivery(projectId, run))
     }
     if (pullReview !== undefined) {
       if (!validPullReview(pullReview) || template !== 'opened-pr') throw new Error('Invalid pull request review settings')
-      await checkPullReview(projectId, pullReview)
+      await checkRuleCli(pullReview, run => checkPullReview(projectId, run))
     }
     await openAutomations().configure(projectId,repository,template as AutomationTemplate,names,id as string|undefined,delivery,pullReview);broadcastState()
   })

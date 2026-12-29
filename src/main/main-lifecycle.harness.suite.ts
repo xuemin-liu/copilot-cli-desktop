@@ -222,7 +222,10 @@ export interface Harness {
   startWslReviewer(profileId: string, tabId: string, snapshot?: string, worker?: 'dirty-checkout' | (() => Promise<void>)): Promise<{
     id: string; close(): void; join(): void; state(): { stage: string; lifecycle: string; tabId: string | null; error: string | null; notice: string | null; roundTimeoutMinutes?: number }
   }>
-  scheduleBeforeRestore(projectId: string, cli: 'codex' | 'copilot', cancel?: boolean): Promise<void>
+  /** Resolves to what Auto chose. */
+  scheduleBeforeRestore(projectId: string, cli: 'codex' | 'copilot' | 'auto', cancel?: boolean): Promise<string | undefined>
+  /** The percentage each CLI reports, and which are asked for it. */
+  mockLimits(left: Partial<Record<SessionCli, number>>): SessionCli[]
   runOnceSchedule(projectId:string):Promise<{status:string;history:{result:string;sessionId?:string}[]}>
   addBackgroundReviewer(profileId: string, hostTabId: string | null, id?: string): Promise<string>
   setUnresolvedCopilot(): void
@@ -241,7 +244,7 @@ export interface Harness {
   checkDeliverySlots(projectId:string):{active:number;canStart:boolean;sameTab:boolean;otherTab:boolean;stopped:number;restored:number}
   issueController():Promise<import('./workflow-automations.js').WorkflowAutomations>
   trustIssueRepo(root:string):Promise<void>
-  launchIssue(projectId:string,cli:'copilot'|'codex'|'antigravity',head:string):Promise<{deliveryBranch:string}>
+  launchIssue(projectId:string,cli:'copilot'|'codex'|'antigravity'|'auto',head:string):Promise<{deliveryBranch:string;autoChoice?:string}>
   launchInvestigation(projectId:string,head:string,authorized:()=>boolean):Promise<{sessionId:string;taskId:string}>
   /** Sends a rule's fetch from github.com/owner/repo to this folder instead. `fetching` runs first, once per fetch. */
   serveRuleFetch(folder:string,fetching?:(timeoutMs:number)=>void):Promise<void>
@@ -924,7 +927,10 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { revealOnStartup } from './main-settings-windows.js';
         import { reconcileDesktopSends } from './main-send-timer.js';
         import { refreshMenus } from './main-window-tray.js';
-        import { emptyCliQuotasState } from './cli-quota-types.js';
+        import {
+          emptyCliQuotaSnapshot,
+          emptyCliQuotasState,
+        } from './cli-quota-types.js';
         import {
           releaseLinuxTyping,
           sendLinuxFollowup,
@@ -1753,11 +1759,25 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             } finally {schedules.close()}
           },
           async scheduleBeforeRestore(projectId, cli, cancel) {
-            if (cli !== 'copilot') state.resolution.version = null;
+            if (cli === 'codex') state.resolution.version = null;
             const { snapshot } = projectTarget(projectId, cli);
-            let checks = 0;
+            let checks = 0, choice;
             await launchProjectSchedule({ id: 'timer', projectId, cli, text: 'inspect CI', snapshot, history: [{ at: Date.now() }] },
-              'run', () => !cancel || ++checks < 3);
+              'run', () => !cancel || ++checks < 3, text => { choice = text });
+            return choice;
+          },
+          mockLimits(left) {
+            const asked = [], reading = cli => ({ ...emptyCliQuotaSnapshot(cli, true), source: 'check', staleReason: null, updatedAt: new Date().toISOString(),
+              windows: left[cli] === undefined ? [] : [{ id: 'five_hour', label: '5h', usedPercent: 100 - left[cli], remainingPercent: left[cli], windowMinutes: 300, resetsAt: null }] });
+            const read = new Set();
+            desktopConfig.showCliUsage = true;
+            setCliQuotaService({
+              ...Object.fromEntries(['noteRegularTabOpened', 'noteRegularTabExited', 'noteTabActivityCompleted', 'noteWindowVisibility', 'noteSettingsOpen'].map(name => [name, () => {}])),
+              bridge: { retireTabTokens: () => {} }, prepareStatusLineSpawn: async () => ({ prepared: null, skipReason: null }),
+              snapshot: () => emptyCliQuotasState(desktopConfig.showCliUsage), setEnabled: async () => {}, invalidateCopilotContext: async () => {}, stop: async () => {},
+              reading: cli => read.has(cli) ? reading(cli) : null, asked: cli => read.has(cli) ? { at: Date.now(), answered: true } : undefined,
+              readLimits: async cli => { asked.push(cli); read.add(cli) } });
+            return asked;
           },
           async addBackgroundReviewer(profileId, hostTabId, id = 'tab-' + nextTabSequence++) {
             const session = new PtySession({ file: 'inert-pty', args: [], cwd: app.getPath('userData'), env: process.env, spawnPty: spawnNodePty, sessionId: null, discoverSessionIdFromOutput: false, monitorSessionPermissions: false, detectApprovals: false });
@@ -1865,7 +1885,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             guestMcp.url=()=>'http://127.0.0.1:10000/mcp';
             copilotCapabilities.supportedOptions.push('--interactive');
             if(cli==='antigravity')otherCliHelp=async()=> 'Options: --model --prompt-interactive';
-            const delivery={cli,model:'model',reasoningEffort:cli==='antigravity'?'':'high'};
+            const delivery=cli==='auto'?{cli,model:'',reasoningEffort:''}:{cli,model:'model',reasoningEffort:cli==='antigravity'?'':'high'};
             const rule={id:randomUUID(),revision:randomUUID(),projectId,repository:'owner/repo',template:'assigned-issue',delivery};
             const api=await githubCliApi(app.getPath('userData'));
             const [event]=await readAutomationEvents(api,rule.repository,rule.template);

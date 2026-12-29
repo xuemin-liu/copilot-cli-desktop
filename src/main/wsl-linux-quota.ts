@@ -2,8 +2,11 @@ import { stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { codexSessionsRoot } from './agent-cli.js'
 import { defaultFetchCodexRateLimits, defaultFetchCopilotQuota } from './cli-quota-rpc.js'
+import { LIMIT_CHECK_MS } from './auto-cli.js'
+import { checkCliLimits } from './cli-limit-check.js'
 import { parseCodexRateLimitsResult, parseCopilotQuotaResult } from './cli-quota-parse.js'
 import type { CliQuotaSnapshot } from './cli-quota-types.js'
+import type { SessionCli } from './session-cli.js'
 import { copilotSessionRoot } from './session-fork.js'
 import { hash } from './usage-request.js'
 import { resolveCli } from './wsl-linux-session.js'
@@ -21,10 +24,11 @@ async function accountStamp(cli: RpcCli): Promise<string> {
   return hash([cli, ...[info.dev, info.ino, info.ctimeNs, info.mtimeNs, info.size].map(String)])
 }
 
-async function probe(cli: RpcCli): Promise<CliQuotaSnapshot> {
+async function probe(cli: SessionCli, timeout = 15_000): Promise<CliQuotaSnapshot> {
   const resolution = await resolveCli(cli)
   if (!resolution.version) throw new Error('Linux CLI unavailable')
-  const signal = AbortSignal.timeout(15_000)
+  const signal = AbortSignal.timeout(timeout)
+  if ((cli === 'claude' || cli === 'antigravity') && 'cli' in resolution) return checkCliLimits(cli, resolution, process.env, signal)
   if (cli === 'copilot' && !('cli' in resolution) && process.env.COPILOT_OFFLINE !== 'true') {
     const result = await defaultFetchCopilotQuota(resolution, process.env, signal)
     return parseCopilotQuotaResult(result, new Date().toISOString())
@@ -40,6 +44,14 @@ export async function linuxQuota(cli: RpcCli, check?: string, stamp = accountSta
   const context = await stamp(cli)
   if (check !== undefined) return { context }
   const snapshot = await fetch(cli)
-  if (context !== await stamp(cli) || snapshot.windows.length > 32 || JSON.stringify(snapshot).length > 16384) return null
+  if (context !== await stamp(cli) || !sendable(snapshot)) return null
   return { context, snapshot }
+}
+
+const sendable = (snapshot: CliQuotaSnapshot): boolean => snapshot.windows.length <= 32 && JSON.stringify(snapshot).length <= 16384
+
+/** For Auto, which asks without a live session. */
+export async function linuxLimits(cli: SessionCli, fetch = probe): Promise<CliQuotaSnapshot | null> {
+  const snapshot = await fetch(cli, LIMIT_CHECK_MS)
+  return sendable(snapshot) ? snapshot : null
 }

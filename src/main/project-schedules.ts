@@ -2,17 +2,18 @@ import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
 import { cleanSendText } from './keep-going.js'
-import { SESSION_CLIS, type SessionCli } from './session-cli.js'
+import { CLI_CHOICES, type CliChoice, type SessionCli } from './session-cli.js'
 import { SCHEDULE_KEPT_OCCURRENCES, SCHEDULE_LATE_MS, SCHEDULE_MAX_ACTIVE, SCHEDULE_MAX_EVERY_MINUTES, SCHEDULE_TEXT_CHARS } from './workflow-schedules.js'
 
 export interface ProjectScheduleInput {
   projectId: string
-  cli: SessionCli
+  cli: CliChoice
   text: string
   timing: { kind: 'once'; at: number } | { kind: 'every'; minutes: number } | { kind: 'daily'; time: string }
 }
 export type ScheduleAction = 'pause' | 'resume' | 'delete' | 'run'
-interface LaunchRecord { id: string; at: number; result: string; sessionId?: string }
+/** `choice`: which CLI Auto took for this run, and why. */
+interface LaunchRecord { id: string; at: number; result: string; sessionId?: string; choice?: string }
 export interface ProjectSchedule extends ProjectScheduleInput {
   id: string
   snapshot: string
@@ -136,7 +137,8 @@ function first(timing: ProjectScheduleInput['timing'], now: number) {
 export interface ScheduleHost {
   paused(projectId: string): boolean
   busy(schedule: ProjectSchedule): boolean
-  launch(schedule: ProjectSchedule, occurrence: string, current: () => boolean): Promise<string | null>
+  /** `chose` records what Auto took, also when the launch then fails. */
+  launch(schedule: ProjectSchedule, occurrence: string, current: () => boolean, chose: (choice: string) => void): Promise<string | null>
   changed(): void
 }
 
@@ -185,7 +187,7 @@ export class ProjectSchedules {
   create(input: ProjectScheduleInput, snapshot: string, permissions: string, now = Date.now()): void {
     const { projectId, cli } = input
     const timing = input.timing
-    if (!projectId || typeof projectId !== 'string' || !SESSION_CLIS.includes(cli)) throw new Error('Select a project and CLI.')
+    if (!projectId || typeof projectId !== 'string' || !CLI_CHOICES.includes(cli)) throw new Error('Select a project and CLI.')
     if (this.rows.size >= SCHEDULE_MAX_ACTIVE || this.list().filter(row => row.projectId === projectId).length >= 10)
       throw new Error('Delete an old schedule first. Desktop keeps 10 per project and 50 in total.')
     if (typeof input.text !== 'string' || input.text.length > SCHEDULE_TEXT_CHARS) throw new Error('Use at most 4,000 characters.')
@@ -254,7 +256,7 @@ export class ProjectSchedules {
         let status: ProjectSchedule['status'] = upcoming.next === null ? 'finished' : 'active'
         let result: LaunchRecord
         try {
-          const sessionId = await this.host.launch(claim, run.id, current)
+          const sessionId = await this.host.launch(claim, run.id, current, choice => { run.choice = choice })
           result = { ...run, result: 'Session opened', ...(sessionId ? { sessionId } : {}) }
         } catch (error) {
           status = 'held'

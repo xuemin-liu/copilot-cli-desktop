@@ -5,6 +5,7 @@
  * the channel. To add one, add both here and the handler there; an event goes with the calls it belongs to.
  * src/main/ipc-channels.test.ts fails when a channel here has no handler, or a handler has no entry in these files.
  */
+import type { AutoCliAnswer } from '../main/auto-cli.js'
 import type {
   DesktopSessionQuery,
   DesktopSessionsPage,
@@ -40,6 +41,8 @@ export interface SessionTabsBridge {
   listSessionWorktrees(profileId: string): Promise<SessionWorktreeInfo[]>
   /** The CLIs a new session tab can run, and whether each was found on this computer. */
   listSessionClis(profileId?: string): Promise<SessionCliChoice[]>
+  /** The CLI Auto takes in this workspace. `wait`: read the limits that are missing or old first, which can take 30 seconds. */
+  autoCli(profileId: string, wait: boolean): Promise<AutoCliAnswer>
   createTabWithAttachments(title?: string | null, options?: NewSessionOptions | null): Promise<DesktopState>
   newSessionFromWindow(): Promise<void>
   /** The menu or tray asked for a new session; the renderer names it in its dialog first. */
@@ -85,6 +88,7 @@ export const sessionTabsBridge = ({ ipcRenderer }: DesktopBridgeParts): SessionT
   createTab: (resumeMode, profileId, title, options) => ipcRenderer.invoke('desktop:create-tab', resumeMode ?? null, profileId, title ?? null, options ?? null),
   listSessionWorktrees: (profileId) => ipcRenderer.invoke('desktop:list-session-worktrees', profileId),
   listSessionClis: profileId => ipcRenderer.invoke('desktop:list-session-clis', profileId),
+  autoCli: (profileId, wait) => ipcRenderer.invoke('desktop:auto-cli', profileId, wait),
   createTabWithAttachments: (title, options) => ipcRenderer.invoke('desktop:create-tab-with-attachments', title ?? null, options ?? null),
   newSessionFromWindow: () => ipcRenderer.invoke('desktop:new-session-from-window'),
   onNewSessionRequest: (listener) => {

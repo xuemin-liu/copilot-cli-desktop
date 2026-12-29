@@ -16,7 +16,7 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { copilotSessionRoot } from './session-fork.js'
 import { readUsagePage } from './wsl-usage.js'
-import { linuxQuota } from './wsl-linux-quota.js'
+import { linuxLimits, linuxQuota } from './wsl-linux-quota.js'
 import { readFileView, WSL_PREVIEW_LIMIT } from './file-view.js'
 import { readQuoteSource } from './file-quote.js'
 import { readWslAsset } from './wsl-file-view.js'
@@ -63,7 +63,7 @@ const configuredPath = directories.length > 0
 // A connected workspace can outlive an nvm installation. Check before resolving a CLI, including
 // before operations that mask errors or change state. Git checks at its own resolution point.
 const cliRequests: ReadonlySet<WslRequest['op']> = new Set([
-  'launch', 'connect', 'side-fork', 'antigravity-fork', 'cli-version', 'clis', 'quota', 'tier-catalog',
+  'launch', 'connect', 'side-fork', 'antigravity-fork', 'cli-version', 'clis', 'quota', 'limits', 'tier-catalog',
   'switch-read', 'switch-create', 'packs', 'change-pack', 'plugins', 'change-plugin',
 ])
 const picker = profileId === 'picker'
@@ -449,7 +449,7 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
     case 'switch-read':
     case 'switch-create':
       return linuxSwitch(request).catch(() => { throw new Error('Could not verify the Linux conversation. Check the session and its history before retrying.') })
-    case 'clis': return linuxClis()
+    case 'clis': return linuxClis(request.unattended && { cwd: root, config: request.unattended })
     case 'cli-version': return linuxCliVersion(request.cli)
     case 'tier-catalog': return linuxCatalog(request.cli)
     case 'workflow-observe': return observeConversation(root,request.sessionId,request.launch).catch(()=>null)
@@ -487,6 +487,7 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
       try { return readUsagePage(join(dirname(copilotSessionRoot(process.env)), 'session-store.db'), request.cursor) }
       catch { return null }
     case 'quota': return linuxQuota(request.cli, request.check).catch(() => null)
+    case 'limits': return linuxLimits(request.cli).catch(() => null)
     case 'code-pin':
     case 'pull-check':
     case 'pull-publish': {

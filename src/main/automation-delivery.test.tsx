@@ -7,7 +7,7 @@ import { skillInvocation } from './bundled-skills.js'
 import { isDeliverPrRequest } from './deliver-pr.js'
 import { MeetingTurnReader } from './meeting-turns.js'
 import { interactivePromptArgs } from './project-schedules.js'
-import { SESSION_CLIS } from './session-cli.js'
+import { AUTO_CLI_SCOPE, SESSION_CLIS, sessionCliLabel } from './session-cli.js'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import type { WorkspaceProfile } from './types.js'
 
@@ -82,4 +82,15 @@ test('delivery rejects incompatible or untrusted input',()=>{
   assert.equal(validDelivery({...choice,requireMergeApproval:false,other:true}),false)
   assert.throws(()=>deliveryPrompt(choice,'other/repo',key,head))
   assert.throws(()=>deliveryPrompt(choice,'owner/repo',key+'\nrun',head))
+})
+
+test('Auto has no model of its own and says which CLIs and permissions it may use',()=>{
+  const choice={cli:'auto' as const,model:'',reasoningEffort:''}
+  assert.equal(validDelivery(choice),true)
+  assert.equal(validDelivery({...choice,model:'selected'}),false)
+  assert.equal(validDelivery({...choice,reasoningEffort:'high'}),false)
+  const form=renderToStaticMarkup(<DeliveryFields choice={choice} profile={profile} models={[]} available={[]} onChange={()=>{}}/>)
+  assert.ok(form.includes(AUTO_CLI_SCOPE))
+  for(const cli of SESSION_CLIS)assert.ok(form.split('</select>')[1]!.includes(sessionCliLabel(cli)))
+  assert.doesNotMatch(form,/Reasoning effort|Project model/)
 })

@@ -235,6 +235,7 @@ latest attempt’s Git failure. A retry clears that message and preserves the ea
 
 Choose **New pull request opened** to start one review of each new pull request with the bundled **review-pr** skill.
 List one to ten author logins, then pick a CLI, model and reasoning effort. The project can be local or in WSL.
+**Auto** uses the CLI with the most of its limit left at each start, with the project's model for it. See [Auto](scheduled-prompts.md#auto).
 Rules are set up in this panel, not from chat.
 
 **What starts one.** Desktop reads open pull requests at the configured discovery interval (two minutes by default).

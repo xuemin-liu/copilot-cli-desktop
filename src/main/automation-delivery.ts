@@ -2,16 +2,20 @@ import { otherCliReasoningEfforts } from './agent-cli-settings.js'
 import { skillInvocation } from './bundled-skills.js'
 import type { CliModelOption } from './cli-model-catalog.js'
 import { scheduledProfile } from './project-schedule-policy.js'
-import { SESSION_CLIS, type SessionCli } from './session-cli.js'
+import { AUTO_CLI, CLI_CHOICES, type CliChoice, type SessionCli } from './session-cli.js'
 import { REASONING_EFFORTS, type ReasoningEffort } from './session-launch.js'
 import type { WorkspaceProfile } from './types.js'
 
 // Absence means the original restricted investigation. Delivery is always opt-in.
 // Empty model and effort inherit the project. "default" explicitly clears the effort.
-export interface IssueDelivery { cli: SessionCli; model: string; reasoningEffort: string }
+// Auto leaves both empty: a model belongs to one CLI.
+export interface IssueDelivery { cli: CliChoice; model: string; reasoningEffort: string }
 
 /** A rule for new pull requests: one review with review-pr. It never fixes, approves or merges. */
-export interface PullReview { cli: SessionCli; model: string; reasoningEffort: string }
+export interface PullReview { cli: CliChoice; model: string; reasoningEffort: string }
+
+/** What a session starts with, once Auto has been settled. */
+export interface CliRun { cli: SessionCli; model: string; reasoningEffort: string }
 
 export function deliveryEfforts(cli: SessionCli, model?: CliModelOption): readonly string[] {
   const choices = cli === 'copilot' ? REASONING_EFFORTS : otherCliReasoningEfforts(cli)
@@ -23,13 +27,13 @@ export function validDelivery(value: unknown): value is IssueDelivery {
   const { cli, model, reasoningEffort } = value as IssueDelivery
   return Reflect.ownKeys(value).length === 3
     && ['cli', 'model', 'reasoningEffort'].every(key => Object.hasOwn(value, key))
-    && SESSION_CLIS.includes(cli)
+    && CLI_CHOICES.includes(cli)
     && typeof model === 'string' && model.length <= 200 && !/^-|[\p{Cc}\p{Cf}]/u.test(model) && model === model.trim()
-    && (reasoningEffort === '' || (deliveryEfforts(cli).length > 0 &&
+    && (cli === AUTO_CLI ? model === '' && reasoningEffort === '' : reasoningEffort === '' || (deliveryEfforts(cli).length > 0 &&
       (reasoningEffort === 'default' || deliveryEfforts(cli).includes(reasoningEffort))))
 }
 
-export function deliverySettings(profile: WorkspaceProfile, choice: IssueDelivery | PullReview) {
+export function deliverySettings(profile: WorkspaceProfile, choice: CliRun) {
   const { cli } = choice
   const current = cli === 'copilot' ? profile.launch : profile.otherCli?.[cli]
   return {
@@ -38,14 +42,14 @@ export function deliverySettings(profile: WorkspaceProfile, choice: IssueDeliver
   }
 }
 
-export function deliveryProfile(original: WorkspaceProfile, choice: IssueDelivery): WorkspaceProfile {
+export function deliveryProfile(original: WorkspaceProfile, choice: CliRun): WorkspaceProfile {
   if (original.general || !validDelivery(choice)) throw new Error('Choose a repository and a valid CLI')
   if (original.wsl && choice.cli !== 'copilot') throw new Error('WSL issue delivery requires Copilot to verify the delivery request before pushing.')
   return unattendedProfile(original, choice, 'Issue delivery')
 }
 
 /** The settings an unattended session starts with: never full access, never read-only or plan mode. */
-function unattendedProfile(original: WorkspaceProfile, choice: IssueDelivery | PullReview, action: string): WorkspaceProfile {
+function unattendedProfile(original: WorkspaceProfile, choice: CliRun, action: string): WorkspaceProfile {
   const { cli } = choice
   const profile = scheduledProfile(original, cli)
   const { model, reasoningEffort } = deliverySettings(original, choice)
@@ -64,7 +68,7 @@ function unattendedProfile(original: WorkspaceProfile, choice: IssueDelivery | P
   return { ...profile, otherCli: { [cli]: config } }
 }
 
-export function validateDeliveryModel(profile: WorkspaceProfile, choice: IssueDelivery | PullReview, models: readonly CliModelOption[]): void {
+export function validateDeliveryModel(profile: WorkspaceProfile, choice: CliRun, models: readonly CliModelOption[]): void {
   const selected = deliverySettings(profile, choice)
   const model = models.find(m => m.id === selected.model)
   if (selected.model && !model) throw new Error('The selected model is unavailable. Check the CLI settings.')
@@ -72,7 +76,7 @@ export function validateDeliveryModel(profile: WorkspaceProfile, choice: IssueDe
     throw new Error('The selected model does not support this reasoning effort')
 }
 
-export function deliveryPrompt(choice: IssueDelivery, repository: string, key: string, head: string): string {
+export function deliveryPrompt(choice: CliRun, repository: string, key: string, head: string): string {
   const number = key.split('/').at(-1)
   if (!/^[\w.-]+\/[\w.-]+$/.test(repository) || repository.split('/').some(p => p === '.' || p === '..')
     || !number || !/^[1-9]\d*$/.test(number) || !Number.isSafeInteger(Number(number))
@@ -93,7 +97,7 @@ export function pullReviewScope(snapshot: unknown, choice: PullReview) {
 }
 
 /** Unlike issue delivery, a review also runs in a WSL project. */
-export function pullReviewProfile(original: WorkspaceProfile, choice: PullReview): WorkspaceProfile {
+export function pullReviewProfile(original: WorkspaceProfile, choice: CliRun): WorkspaceProfile {
   if (original.general || !validPullReview(choice)) throw new Error('Choose a repository project and a valid CLI')
   return unattendedProfile(original, choice, 'Pull request review')
 }
@@ -110,7 +114,7 @@ export function pullRequestNumber(repository: string, key: string): number {
  * One line, from validated parts only: nothing a pull request says is in it. These limits are instructions to the CLI.
  * What enforces them is the CLI's own permission prompts, so the session never starts with full access.
  */
-export function pullReviewPrompt(choice: PullReview, repository: string, key: string, marker?: string): string {
+export function pullReviewPrompt(choice: CliRun, repository: string, key: string, marker?: string): string {
   if (marker !== undefined && !/^desktop-review:[a-f0-9]{32}$/.test(marker)) throw new Error('Invalid review marker')
   return skillInvocation(choice.cli, 'review-pr') + 'https://github.com/' + repository + '/pull/' + pullRequestNumber(repository, key) +
     ' once, at its current head. A Desktop automation rule started this, so follow these limits where the skill differs, including its sections 3 and 5. ' +

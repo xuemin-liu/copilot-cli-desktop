@@ -33,7 +33,8 @@ import { activeWorkspaceRegularTab, applyPeekReviewerRequest, clearPeekForActiva
 import { errorMessage } from './errors.js'
 import { canOpenSessionTab, desktopViewMode } from './desktop-view-state.js'
 import { MAX_SESSION_TITLE_CHARS, newSessionStartIn, offersExistingWorktrees, worktreeNamePrefix } from '../main/session-name.js'
-import { OTHER_CLI_UPDATES, OTHER_CLIS, otherCliLaunchKey, sessionCliLabel, type OtherCli, type SessionCli, type SessionCliChoice } from '../main/session-cli.js'
+import { AUTO_CLI, OTHER_CLI_UPDATES, OTHER_CLIS, otherCliLaunchKey, sessionCliLabel, type CliChoice, type OtherCli, type SessionCli, type SessionCliChoice } from '../main/session-cli.js'
+import { autoCliText, useAutoCli } from './auto-cli-choice.js'
 import { emptyCliQuotasState, type CliQuotasState } from '../main/cli-quota-types.js'
 import { isSideChatOtherCli, otherCliSideChatWarning } from '../main/side-chat.js'
 import { isShortcutModifier, isWindows } from './platform.js'
@@ -107,7 +108,7 @@ type InputDialog =
       /** Whether its browser uses the shared Local Overrides; null until changed, which means the Settings default. */
       sharedOverrides: boolean | null
       /** The CLI the tab runs. */
-      cli: SessionCli }
+      cli: CliChoice }
 
 export function App(): JSX.Element {
   const [snapshot, setState] = useState<DesktopState>(EMPTY_STATE)
@@ -444,8 +445,11 @@ export function App(): JSX.Element {
     ? state.profiles.find((profile) => profile.id === (inputDialog.profileId ?? state.activeProfileId)) ?? null
     : null
   const newSessionDefault = newSessionProfile?.name ?? null
+  // With Auto, everything below follows the CLI it stands for, and that CLI is what starts.
+  const newSessionAuto = inputDialog?.kind === 'new-session' && inputDialog.cli === AUTO_CLI
+  const autoCli = useAutoCli(newSessionAuto ? newSessionProfile?.id ?? null : null)
+  const newSessionCli: SessionCli = inputDialog?.kind !== 'new-session' ? 'copilot' : inputDialog.cli === AUTO_CLI ? autoCli?.cli ?? 'copilot' : inputDialog.cli
   // Only a fresh session can get one; 'continue' and the picker resume an earlier session where it ran.
-  const newSessionCli: SessionCli = inputDialog?.kind === 'new-session' ? inputDialog.cli : 'copilot'
   // Other CLIs always start fresh and only create a worktree on explicit request.
   const newSessionOther = newSessionCli !== 'copilot'
   const newSessionFresh = inputDialog?.kind === 'new-session' && (inputDialog.attachments || newSessionOther)
@@ -725,6 +729,7 @@ export function App(): JSX.Element {
       return
     }
     if (inputDialog.kind === 'new-session') {
+      if (newSessionAuto && !(autoCli?.settled && autoCli.cli)) return
       // An empty name keeps the default shown in the box: the project's name.
       // Linux can take a while over a WSL worktree. Keep the dialog on the project it was opened for, so trying again after
       // a failure starts in that workspace, whichever one is selected by then.
@@ -733,7 +738,7 @@ export function App(): JSX.Element {
       const options = {
         ...(newSessionStart?.options ?? {}),
         ...(inputDialog.sharedOverrides === null ? {} : { sharedOverrides: inputDialog.sharedOverrides }),
-        ...(inputDialog.cli !== 'copilot' ? { cli: inputDialog.cli } : {}),
+        ...(newSessionCli !== 'copilot' ? { cli: newSessionCli } : {}),
       }
       if (inputDialog.attachments && newSessionProfile?.wsl) {
         setInputDialog(null)
@@ -1317,7 +1322,8 @@ export function App(): JSX.Element {
               <>
                 <label htmlFor="new-session-cli">Run</label>
                 <select id="new-session-cli" name="cli" disabled={inputDialog.pending} value={inputDialog.cli}
-                  onChange={(event) => setInputDialog({ ...inputDialog, cli: event.target.value as SessionCli, error: null })}>
+                  onChange={(event) => setInputDialog({ ...inputDialog, cli: event.target.value as CliChoice, error: null })}>
+                  <option value={AUTO_CLI}>Auto (most limit left)</option>
                   {(['copilot', ...OTHER_CLIS] as const).map((cli) => {
                     const choice = sessionClis?.find((candidate) => candidate.cli === cli)
                     return <option key={cli} value={cli}>
@@ -1325,6 +1331,7 @@ export function App(): JSX.Element {
                     </option>
                   })}
                 </select>
+                {newSessionAuto && <p className="fork-hint" role="status">{autoCliText(autoCli)}</p>}
               </>
             )}
             {(inputDialog.kind !== 'add-workspace' || inputDialog.mode === 'general') && <>
@@ -1438,6 +1445,7 @@ export function App(): JSX.Element {
               <button type="submit" className="primary-button" disabled={inputDialog.pending
                 || (inputDialog.kind === 'fan-out' && inputDialog.count > state.maxSessionTabs - openRegularTabCount)
                 || (inputDialog.kind === 'add-workspace' && inputDialog.mode === 'wsl' && (!inputDialog.distro || !inputDialog.value))
+                || (newSessionAuto && !(autoCli?.settled && autoCli.cli))
                 || (inputDialog.kind === 'new-session' && !!newSessionProfile?.wsl && !sessionClis?.length)
                 || (inputDialog.kind === 'new-session' && (newSessionOther || !!newSessionProfile?.wsl) && newSessionCliMissing !== null)}>
                 {inputDialog.pending ? (inputDialog.kind === 'fan-out' ? 'Starting sessions…' : 'Working…') : inputDialog.kind === 'add-workspace'

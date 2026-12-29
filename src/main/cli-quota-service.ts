@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { defaultFetchCopilotQuota, defaultFetchCodexRateLimits } from './cli-quota-rpc.js'
 export { defaultFetchCopilotQuota, defaultFetchCodexRateLimits } from './cli-quota-rpc.js'
 import { writeFileAtomic } from './atomic-file.js'
+import type { Asked } from './auto-cli.js'
 import { antigravityDataRoot, claudeConfigRoot, codexSessionsRoot, type AgentCliResolution } from './agent-cli.js'
 import {
   parseAntigravityStatusLineQuota,
@@ -67,6 +68,8 @@ export interface CliQuotaServiceDeps {
   skipStartupDeferredRefresh?: boolean
   fetchCopilotQuota?: (resolution: CopilotResolution, env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<unknown>
   fetchCodexRateLimits?: (resolution: AgentCliResolution, env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<unknown>
+  /** Asks the CLI itself. Without it, only the status lines of sessions report the limits of these two. */
+  checkLimits?: (cli: StatusLineCli, resolution: AgentCliResolution, env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<CliQuotaSnapshot>
   readCodexRolloutSeed?: (sessionsRoot: string) => Promise<CliQuotaSnapshot | null>
   createBridge?: (onTelemetry: (event: StatusLineTelemetryEvent) => void) => CliStatuslineBridge
 }
@@ -175,6 +178,9 @@ export class CliQuotaService {
   private readonly contextGenerations: Record<SessionCli, number> = { copilot: 0, claude: 0, codex: 0, antigravity: 0 }
   private readonly refreshing: Partial<Record<SessionCli, boolean>> = {}
   private readonly inFlight = new Map<SessionCli, Promise<void>>()
+  /** The refreshes in flight that ask the CLI for its limits. The others only look whether it is installed. */
+  private readonly asking = new Set<Promise<void>>()
+  private readonly askedAt = new Map<SessionCli, Asked>()
   private readonly activeAbortByCli = new Map<SessionCli, AbortController>()
   private readonly abortControllers = new Set<AbortController>()
   private readonly lastAutoRefreshAt = new Map<SessionCli, number>()
@@ -262,6 +268,15 @@ export class CliQuotaService {
       snapshots,
       tabDiagnostics,
     }
+  }
+
+  /** For Auto: the reading itself, without what `snapshot` adds about the sessions that run now. */
+  reading(cli: SessionCli): CliQuotaSnapshot { return this.snapshots[cli] }
+  asked(cli: SessionCli): Asked | undefined { return this.askedAt.get(cli) }
+
+  /** For Auto, which decides itself when a reading is too old. */
+  async readLimits(cli: SessionCli): Promise<void> {
+    if (this.enabled && !this.closed) await this.refreshOne(cli, false, true, true).catch(() => {})
   }
 
   private decorateSnapshotForRead(
@@ -386,6 +401,7 @@ export class CliQuotaService {
       this.inFlight.clear()
       this.lastAutoRefreshAt.clear()
       this.lastManualRefreshAt.clear()
+      this.askedAt.clear()
       this.noTelemetryTabs.clear()
       for (const cli of SESSION_CLIS) this.refreshing[cli] = false
       this.emitState()
@@ -501,6 +517,7 @@ export class CliQuotaService {
     this.snapshotVersions.copilot++
     this.snapshots.copilot = emptyCliQuotaSnapshot('copilot', this.deps.getCopilotResolution()?.version !== null)
     this.lastAutoRefreshAt.delete('copilot')
+    this.askedAt.delete('copilot')
     this.lastManualRefreshAt.delete('copilot')
     this.emitState()
     if (this.cacheLoaded) this.queuePersist()
@@ -770,9 +787,10 @@ export class CliQuotaService {
     return this.snapshot()
   }
 
-  private refreshOne(cli: SessionCli, manual: boolean, skipAutoCooldown = false): Promise<void> {
+  /** `ask`: run the CLI's own usage command too, which takes it several seconds. The timed refreshes never do. */
+  private refreshOne(cli: SessionCli, manual: boolean, skipAutoCooldown = false, ask = manual): Promise<void> {
     const existing = this.inFlight.get(cli)
-    if (existing) return existing
+    if (existing) return ask && !this.asking.has(existing) ? existing.then(() => this.refreshOne(cli, manual, skipAutoCooldown, ask)) : existing
 
     const nowMs = this.now()
     if (manual) {
@@ -794,8 +812,10 @@ export class CliQuotaService {
       try {
         if (cli === 'copilot') await this.refreshCopilot(gen, ctxGen)
         else if (cli === 'codex') await this.refreshCodex(gen, ctxGen)
+        else if (ask && this.deps.checkLimits) await this.refreshChecked(cli, this.deps.checkLimits, gen, ctxGen)
         else await this.syncInstallState(cli)
       } finally {
+        if (work) this.asking.delete(work)
         if (this.inFlight.get(cli) === work) {
           this.refreshing[cli] = false
           this.inFlight.delete(cli)
@@ -807,7 +827,43 @@ export class CliQuotaService {
       }
     })()
     this.inFlight.set(cli, work)
+    if (ask || cli === 'copilot' || cli === 'codex') this.asking.add(work)
     return work
+  }
+
+  private noteAsked(cli: SessionCli, answered: boolean): void {
+    this.askedAt.set(cli, { at: this.now(), answered })
+  }
+
+  private async refreshChecked(cli: StatusLineCli, check: NonNullable<CliQuotaServiceDeps['checkLimits']>, gen: number, ctxGen: number): Promise<void> {
+    const isStale = (): boolean => this.closed || !this.enabled || gen !== this.generation || ctxGen !== this.contextGenerations[cli]
+    await this.syncInstallState(cli)
+    const resolution = await this.deps.getOtherCliResolution(cli, false).catch(() => null)
+    if (isStale()) return
+    if (!resolution?.version) return this.noteAsked(cli, false)
+    const env = this.baseEnv()
+    const version = this.snapshotVersions[cli]
+    const controller = new AbortController()
+    this.abortControllers.add(controller)
+    try {
+      const snapshot = await check(cli, resolution, env, controller.signal)
+      if (isStale()) return
+      this.noteAsked(cli, true)
+      // A session reported in the meantime, which is as new.
+      if (version !== this.snapshotVersions[cli]) return
+      // Without limits to report, what a session's status line said before still stands.
+      if (!snapshot.windows.length && snapshot.staleReason !== 'signed-out') return
+      this.contextHashes[cli] = this.computeContextHashForOtherCli(cli, env)
+      this.snapshotVersions[cli]++
+      this.snapshots[cli] = snapshot
+      this.queuePersist()
+    } catch (error) {
+      if (isStale()) return
+      this.noteAsked(cli, false)
+      this.diagnostic(`Could not read the limits of ${cli}: ${String(error)}`)
+    } finally {
+      this.abortControllers.delete(controller)
+    }
   }
 
   private async refreshCopilot(gen: number, ctxGen: number): Promise<void> {
@@ -817,6 +873,7 @@ export class CliQuotaService {
       if (!isStale()) {
         this.snapshotVersions.copilot++
         this.snapshots.copilot = emptyCliQuotaSnapshot('copilot', false)
+        this.noteAsked('copilot', false)
       }
       return
     }
@@ -835,6 +892,7 @@ export class CliQuotaService {
         staleReason: 'unsupported',
         error: offline ? 'Copilot offline mode is enabled.' : 'Live quota is only available for GitHub Copilot accounts.',
       }
+      this.noteAsked('copilot', true)
       return
     }
     const controller = new AbortController()
@@ -847,11 +905,13 @@ export class CliQuotaService {
       if (isStale()) return
       this.snapshotVersions.copilot++
       this.snapshots.copilot = parseCopilotQuotaResult(raw, new Date(this.now()).toISOString())
+      this.noteAsked('copilot', true)
       this.queuePersist()
     } catch (error) {
       if (isStale()) return
       const unsupported = error instanceof CopilotRpcError && error.code === -32601
       const staleReason: CliQuotaStaleReason = unsupported ? 'unsupported' : 'error'
+      this.noteAsked('copilot', unsupported)
       this.snapshotVersions.copilot++
       this.snapshots.copilot = {
         ...emptyCliQuotaSnapshot('copilot', true),
@@ -872,8 +932,9 @@ export class CliQuotaService {
     const resolution = await this.deps.getOtherCliResolution('codex', false).catch(() => undefined)
     if (isStale()) return
     // A lookup that could not complete says nothing about whether Codex is installed: keep what is shown.
-    if (resolution === undefined || resolution?.probeFailed) return
+    if (resolution === undefined || resolution?.probeFailed) return this.noteAsked('codex', false)
     if (!resolution || resolution.version === null) {
+      this.noteAsked('codex', false)
       this.snapshotVersions.codex++
       this.snapshots.codex = emptyCliQuotaSnapshot('codex', false)
       return
@@ -895,10 +956,12 @@ export class CliQuotaService {
       if (isStale()) return
       this.snapshotVersions.codex++
       this.snapshots.codex = parseCodexRateLimitsResult(raw, new Date(this.now()).toISOString())
+      this.noteAsked('codex', true)
       this.queuePersist()
     } catch (error) {
       if (isStale()) return
       const unsupported = error instanceof CopilotRpcError && error.code === -32601
+      this.noteAsked('codex', unsupported)
       this.snapshotVersions.codex++
       this.snapshots.codex = {
         ...emptyCliQuotaSnapshot('codex', true),

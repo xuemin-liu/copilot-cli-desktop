@@ -1,5 +1,5 @@
 // Shared with the creation dialog so it describes the very settings used at dispatch.
-import type { SessionCli } from './session-cli.js'
+import { AUTO_CLI, SESSION_CLIS, sessionCliLabel, type CliChoice, type SessionCli } from './session-cli.js'
 import type { WorkspaceProfile } from './types.js'
 
 export function scheduledProfile(profile: WorkspaceProfile, cli: SessionCli): WorkspaceProfile {
@@ -23,7 +23,9 @@ export function scheduledProfile(profile: WorkspaceProfile, cli: SessionCli): Wo
   return { ...profile, otherCli: { [cli]: config } }
 }
 
-export function schedulePermissions(profile: WorkspaceProfile, cli: SessionCli): string {
+/** For Auto, those of every CLI: it can start any of them. */
+export function schedulePermissions(profile: WorkspaceProfile, cli: CliChoice): string {
+  if (cli === AUTO_CLI) return SESSION_CLIS.map(one => sessionCliLabel(one) + ': ' + schedulePermissions(profile, one)).join('; ')
   const effective = scheduledProfile(profile, cli)
   if (cli === 'copilot') return effective.permissionPreset + ' · ' + effective.launch.mode
   const config = effective.otherCli?.[cli]

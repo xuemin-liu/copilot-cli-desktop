@@ -21,6 +21,11 @@ import type {
   DesktopState,
   WorkspaceProfile,
 } from './types.js'
+import { emptyCliQuotaSnapshot } from './cli-quota-types.js'
+import {
+  SESSION_CLIS,
+  type SessionCli,
+} from './session-cli.js'
 import { realPathNative } from './real-path.js'
 import type { AgentSwitchPreview } from './session-agent-switch.js'
 import {
@@ -219,8 +224,8 @@ export function pullRequestGithub(h: Harness, head: () => string) {
       created_at: new Date(Date.now() + 5_000).toISOString(), user: { id: 7 }, head: { repo: { id: 99 } } })
   } }
 }
-export async function automaticReviews(rules: import('./workflow-automations.js').WorkflowAutomations, projectId: string, cli: 'copilot' | 'codex', slots = 1) {
-  await rules.configure(projectId, 'owner/repo', 'opened-pr', ['author'], undefined, undefined, { cli, model: 'model', reasoningEffort: 'high' })
+export async function automaticReviews(rules: import('./workflow-automations.js').WorkflowAutomations, projectId: string, cli: 'copilot' | 'codex' | 'auto', slots = 1) {
+  await rules.configure(projectId, 'owner/repo', 'opened-pr', ['author'], undefined, undefined, cli === 'auto' ? { cli, model: '', reasoningEffort: '' } : { cli, model: 'model', reasoningEffort: 'high' })
   const rule = rules.rules()[0]!
   if (slots !== 1) rules.setLimits(rule.id, rule.revision, '', 3, slots, true)
   await rules.setMode(rule.id, 'automatic', rule.revision, rules.projectLimits(projectId).version, true)
@@ -282,3 +287,13 @@ export async function localReviewBranches(h: Harness, repo: string): Promise<voi
 }
 
 export const CODEX_FORK = '33333333-3333-4333-8333-333333333333'
+
+/** Linux CLIs that report these percentages. One without a percentage reports no limit; the ones in `broken` cannot start. */
+export function linuxLimits(answers: Record<string, (request: Record<string, unknown>) => unknown>, left: Partial<Record<SessionCli, number>>, broken: Partial<Record<SessionCli, string>> = {}) {
+  answers.clis = () => SESSION_CLIS.map(cli => ({ cli, label: cli, version: '9.9.9', error: broken[cli] ?? null }))
+  answers.limits = ({ cli }) => {
+    const remainingPercent = left[cli as SessionCli]
+    return { ...emptyCliQuotaSnapshot(cli as SessionCli, true), source: 'check', staleReason: null, updatedAt: new Date().toISOString(), windows: remainingPercent === undefined ? []
+      : [{ id: 'five_hour', label: '5h', usedPercent: 100 - remainingPercent, remainingPercent, windowMinutes: 300, resetsAt: null }] }
+  }
+}

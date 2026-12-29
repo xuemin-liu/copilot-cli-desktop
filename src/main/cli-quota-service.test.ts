@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import type { AgentCliResolution } from './agent-cli.js'
 import { CliQuotaService, readLatestCodexRolloutSeed } from './cli-quota-service.js'
-import { evaluateCliQuotaSeverity, type CliQuotasState } from './cli-quota-types.js'
+import { emptyCliQuotaSnapshot, evaluateCliQuotaSeverity, type CliQuotaSnapshot, type CliQuotasState } from './cli-quota-types.js'
 import { CliStatuslineBridge } from './cli-statusline-bridge.js'
 import { CopilotRpcError } from './copilot-rpc.js'
 
@@ -1427,5 +1427,52 @@ test('startup persisted cache load does not overwrite a live quota refresh that 
       await startF.catch(() => {})
       await svcF.stop()
     }
+  })
+})
+
+test('Auto and a manual refresh ask the CLI itself, a timed refresh does not, and usage that is off asks nothing', async () => {
+  await withTempDir(async (dir) => {
+    let now = Date.parse('2026-12-29T12:00:00Z')
+    const checks: string[] = []
+    let result: () => Promise<CliQuotaSnapshot> = async () => { throw new Error('Too slow') }
+    const svc = new CliQuotaService({
+      userDataDir: dir, initialEnabled: true, skipStartupDeferredRefresh: true, now: () => now,
+      getCopilotResolution: () => null,
+      getCopilotEnv: async () => ({ env: {}, providerType: 'github', offline: false }),
+      getOtherCliResolution: async (cli) => ({ cli, command: cli, prefixArgs: [], resolvedPath: cli, version: '9.9.9', error: null }),
+      hasOpenRegularTab: () => false,
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+      checkLimits: (cli) => { checks.push(cli); return result() },
+    })
+    const windows = [{ id: 'five_hour', label: '5h', usedPercent: 20, remainingPercent: 80, windowMinutes: 300, resetsAt: null }]
+    const answer = (more: Partial<CliQuotaSnapshot>): CliQuotaSnapshot => ({ ...emptyCliQuotaSnapshot('claude', true), source: 'check', staleReason: null,
+      updatedAt: new Date(now).toISOString(), ...more })
+    await svc.start()
+    try {
+      svc.noteStatusLineTabRestored('claude')
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.deepEqual(checks, [])
+      await svc.readLimits('claude')
+      assert.deepEqual([checks, svc.asked('claude')], [['claude'], { at: now, answered: false }])
+      result = async () => answer({ windows })
+      await Promise.all([svc.readLimits('claude'), svc.readLimits('claude')])
+      assert.equal(checks.length, 2, 'two starts share one check')
+      assert.equal(svc.reading('claude').windows[0]?.remainingPercent, 80)
+      assert.deepEqual(svc.asked('claude'), { at: now, answered: true })
+      // It has nothing to report: the last reading stays, with its own age.
+      result = async () => answer({ staleReason: 'unsupported' })
+      await svc.readLimits('claude')
+      assert.equal(svc.reading('claude').windows.length, 1)
+      result = async () => answer({ staleReason: 'signed-out' })
+      now += 120_000
+      await svc.refresh('claude', { manual: true })
+      assert.equal(checks.length, 4)
+      assert.equal(svc.reading('claude').staleReason, 'signed-out')
+      await svc.setEnabled(false)
+      await svc.readLimits('claude')
+      assert.equal(checks.length, 4)
+      assert.equal(svc.asked('claude'), undefined)
+    } finally { await svc.stop() }
   })
 })

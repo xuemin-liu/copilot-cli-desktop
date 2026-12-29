@@ -28,6 +28,7 @@ import {
 import {
   automaticReviews,
   configure,
+  linuxLimits,
   linuxReviews,
   localReviewBranches,
   passTime,
@@ -305,6 +306,41 @@ test('a WSL schedule keeps its launch receipt when saving the task fails',async(
   const warning=state.taskWarnings?.find(w=>w.tabId===state.tabs.find(t=>t.lastSessionId===SOURCE)?.id)
   assert.match(warning?.message??'',/save/)
   assert.doesNotMatch(warning!.message,/private-write-error/)
+}))
+
+test('an Auto schedule in WSL takes the Linux CLI with the most left, and one slow CLI costs only its own reading', async () => fixture(async (h, directory) => {
+  const { project, asked, answers, start } = await linuxReviews(h, directory)
+  answers['code-pin'] = () => ({ identity: 'a'.repeat(64), head: start })
+  linuxLimits(answers, { copilot: 20, codex: 70, claude: 90 }, { claude: 'Review project trust in Claude Code first' })
+  const limits = answers.limits!
+  answers.limits = request => { if (request.cli === 'antigravity') throw new Error('Too slow'); return limits(request) }
+  assert.equal(await h.scheduleBeforeRestore(project.id, 'auto'), 'Auto chose Codex CLI (70% left)')
+  const requests = (op: string) => asked.filter(item => item.op === op).map(item => item.request)
+  assert.deepEqual(requests('limits').map(item => item.cli).sort(), ['antigravity', 'codex', 'copilot'])
+  // Linux judges the settings the run would have, not the project's own.
+  assert.deepEqual((requests('clis')[0]!.unattended as { codex: object }).codex, { approval: 'on-request' })
+  const { session } = requests('launch')[0]! as { session: { cli: string; automatic: string } }
+  assert.deepEqual([session.cli, session.automatic], ['codex', 'schedule'])
+}))
+
+test('an Auto review rule in WSL tries the next CLI only when the first one is the problem', async () => fixture(async (h, directory) => {
+  const { project, asked, answers, github, rules, start } = await linuxReviews(h, directory)
+  linuxLimits(answers, { copilot: 20, codex: 70, claude: 90 })
+  await automaticReviews(rules, project.id, 'auto')
+  github.open(1)
+  const tried = () => asked.filter(item => item.op === 'rule-preflight').map(item => (item.request.session as { cli: string }).cli)
+  answers['rule-preflight'] = () => ({ problem: 'gh-auth' })
+  await rules.tick()
+  assert.deepEqual(tried(), ['claude'])
+  assert.match(rules.previews()[0]!.refusal!, /gh auth login/)
+  asked.length = 0
+  answers['rule-preflight'] = ({ session }) => (session as { cli: string }).cli === 'claude' ? { problem: 'claude-trust' } : { repository: 'owner/repo', start }
+  await rules.startPreview(rules.previews()[0]!.id)
+  assert.deepEqual(tried(), ['claude', 'codex'])
+  const [preview] = rules.previews()
+  assert.deepEqual([preview!.state, preview!.autoChoice], ['started', 'Auto chose Codex CLI (70% left)'])
+  assert.equal(asked.filter(item => item.op === 'worktree').length, 1)
+  assert.equal(rules.rules()[0]!.launches, 1)
 }))
 
 test('a WSL schedule checks the Linux folder twice and launches without a GitHub read',async()=>fixture(async(h,directory)=>{

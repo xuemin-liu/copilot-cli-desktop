@@ -9,7 +9,7 @@ import { validLinuxRoot, type WslDirectory } from './wsl-location.js'
 import type { FileEmailBytes, FileViewResult, OpenFileResult } from './file-view.js'
 import type { WorkspaceFolderListing } from './workspace-folder.js'
 import type { SessionCli, SessionCliChoice } from './session-cli.js'
-import type { PerCliConfig } from './agent-cli-settings.js'
+import type { OtherCliConfig, PerCliConfig } from './agent-cli-settings.js'
 import type { SessionLaunchConfig } from './session-launch.js'
 import type { PermissionPreset } from './permission-presets.js'
 import type { ResumeMode } from './resume-args.js'
@@ -290,11 +290,14 @@ export type WslRequest =
   | { op: 'reviewer-turn'; turn: LinuxReviewTurn; roundTimeoutMinutes?: number }
   | { op: 'reviewer-close' }
   | { op: 'review-revision'; deliveryBranch?: string; meeting?: boolean }
-  | { op: 'clis' }
+  /** `unattended`: also check that each can start by itself with a prompt in this folder, with these settings. */
+  | { op: 'clis'; unattended?: OtherCliConfig }
   | { op: 'inspect-tools' }
   | { op: 'cli-version'; cli: SessionCli }
   | { op: 'usage'; cursor: import('./wsl-usage.js').UsageCursor | null }
   | { op: 'quota'; cli: 'copilot' | 'codex'; check?: string }
+  /** What one CLI has left of its limits. Asked per CLI, so a slow one never holds back the others. */
+  | { op: 'limits'; cli: SessionCli }
   | { op: 'session-title'; source: LinuxSwitchSource }
   | { op: 'conversation-view'; source: LinuxSwitchSource; project: string }
   | { op: 'antigravity-fork'; sourceId: string; launchId: string }
@@ -385,6 +388,7 @@ interface Responses {
   'cli-version': string | null
   usage: import('./wsl-usage.js').UsagePage | null
   quota: import('./wsl-linux-quota.js').LinuxQuota | null
+  limits: import('./cli-quota-types.js').CliQuotaSnapshot | null
   'session-title': string | null
   'conversation-view': import('./conversation-view.js').ConversationView
   'antigravity-fork': string

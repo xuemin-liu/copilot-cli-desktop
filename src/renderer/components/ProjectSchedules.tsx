@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import type { DesktopState, WorkspaceProfile } from '../../main/types.js'
 import type { ProjectScheduleInput, ScheduleAction } from '../../main/project-schedules.js'
 import { schedulePermissions } from '../../main/project-schedule-policy.js'
-import { SESSION_CLIS, sessionCliLabel, type SessionCli, type SessionCliChoice } from '../../main/session-cli.js'
+import { AUTO_CLI, AUTO_CLI_SCOPE, CLI_CHOICES, cliChoiceLabel, type CliChoice, type SessionCliChoice } from '../../main/session-cli.js'
 import { errorMessage } from '../errors.js'
 
 type Row = NonNullable<DesktopState['projectSchedules']>[number]
@@ -44,7 +44,7 @@ export function ScheduleDialog({ rows, profiles, activeProfileId, paused, paused
   const dialog = useRef<HTMLDialogElement>(null)
   const projects = profiles.filter(p => !p.general)
   const [projectId, setProject] = useState(projects.find(p => p.id === activeProfileId)?.id ?? projects[0]?.id ?? '')
-  const [cli, setCli] = useState<SessionCli>('copilot')
+  const [cli, setCli] = useState<CliChoice>('copilot')
   const [available, setAvailable] = useState<{projectId:string; choices:SessionCliChoice[]}>()
   const choices = available?.projectId === projectId ? available.choices : []
   const [kind, setKind] = useState<ProjectScheduleInput['timing']['kind']>('once')
@@ -56,6 +56,7 @@ export function ScheduleDialog({ rows, profiles, activeProfileId, paused, paused
   const [failure, setFailure] = useState('')
   const [creating, setCreating] = useState(!rows.length)
   const project = projects.find(p => p.id === projectId)
+  const ready = choices.some(c => (cli === AUTO_CLI || c.cli === cli) && !c.error)
   const blocked = (id: string) => paused || pausedProjects.includes(id)
 
   useLayoutEffect(() => {
@@ -100,8 +101,8 @@ export function ScheduleDialog({ rows, profiles, activeProfileId, paused, paused
           {!project && <option value="">Choose a project</option>}
           {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
         </select></label>
-        <label>CLI<select value={cli} onChange={e => setCli(e.target.value as SessionCli)}>
-          {SESSION_CLIS.map(id => <option key={id} value={id}>{sessionCliLabel(id)}{choices.find(c => c.cli === id)?.error ? ' (unavailable)' : ''}</option>)}
+        <label>CLI<select value={cli} onChange={e => setCli(e.target.value as CliChoice)}>
+          {CLI_CHOICES.map(id => <option key={id} value={id}>{cliChoiceLabel(id)}{choices.find(c => c.cli === id)?.error ? ' (unavailable)' : ''}</option>)}
         </select></label>
         <label>Frequency<select value={kind} onChange={e => setKind(e.target.value as typeof kind)}>
           <option value="once">Once</option><option value="every">Interval</option><option value="daily">Daily</option>
@@ -112,21 +113,22 @@ export function ScheduleDialog({ rows, profiles, activeProfileId, paused, paused
       </div>
       <label>Prompt<textarea required rows={4} maxLength={4000} value={text} onChange={e => setText(e.target.value)} placeholder="Check the latest CI run and summarize failures" /></label>
       {project ? <p>{project.wsl ? project.wsl.name + ' · ' + project.wsl.root : project.path} · {schedulePermissions(project, cli)}</p> : <p>Add or select a project first.</p>}
+      {cli === AUTO_CLI && <p>Each run uses the CLI with the most of its limit left at that time. {AUTO_CLI_SCOPE}</p>}
       <p>CLI settings and usage charges apply. Prompts are saved locally and visible in process arguments. Leave out secrets.</p>
       {blocked(projectId) && <p>Automatic work is paused. Resume it under Automation to run schedules.</p>}
       <div className="input-dialog-actions">
         {rows.length > 0 && <button type="button" onClick={() => setCreating(false)}>Cancel</button>}
-        <button type="submit" className="primary-button" disabled={!project || !!error || pending || !text.trim() || !choices.some(c => c.cli === cli && !c.error)}>Create schedule</button>
+        <button type="submit" className="primary-button" disabled={!project || !!error || pending || !text.trim() || !ready}>Create schedule</button>
       </div>
     </form> : <button type="button" className="primary-button" onClick={() => setCreating(true)}>New schedule</button>}
     {[...rows].sort((a, b) => (a.next ?? Infinity) - (b.next ?? Infinity)).map(row => <article key={row.id}>
-      <header><strong>{projects.find(p => p.id === row.projectId)?.name ?? 'Project unavailable'} · {sessionCliLabel(row.cli)}</strong>
+      <header><strong>{projects.find(p => p.id === row.projectId)?.name ?? 'Project unavailable'} · {cliChoiceLabel(row.cli)}</strong>
         <span>{blocked(row.projectId) && row.status === 'active' ? 'Automatic work paused' : row.status}</span></header>
       <div>{row.preview}</div>
       <p>{row.timing.kind === 'every' ? 'Every ' + row.timing.minutes + ' min' : row.timing.kind === 'daily' ? 'Daily at ' + row.timing.time : 'Once'}
         {row.next !== null && row.status === 'active' && ' · Next ' + new Date(row.next).toLocaleString()} · {row.permissions}</p>
       {row.history.length > 0 && <details><summary>{row.history[0]?.result} · History ({row.history.length})</summary>
-        {row.history.map(run => <p key={run.id}>{new Date(run.at).toLocaleString()} · {run.result}</p>)}
+        {row.history.map(run => <p key={run.id}>{new Date(run.at).toLocaleString()} · {run.result}{run.choice && ' · ' + run.choice}</p>)}
       </details>}
       <div className="input-dialog-actions">
         {row.status === 'active' && <button disabled={pending} onClick={() => action(row, 'pause')}>Pause</button>}
