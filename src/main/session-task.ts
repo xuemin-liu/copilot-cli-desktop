@@ -2,6 +2,7 @@ import type { PermissionPreset } from './permission-presets.js'
 import type { SessionActivity } from './session-activity.js'
 import type { SessionLifecycleStatus } from './types.js'
 import { sessionCliLabel, type OtherCli } from './session-cli.js'
+import type { PerCliConfig } from './agent-cli-settings.js'
 import type { Composer } from './terminal-activity.js'
 
 /**
@@ -36,6 +37,15 @@ export interface SessionTaskState {
   typing: boolean
   /** The terminal has bracketed paste on, so a multi-line task arrives as one paste instead of a line at a time. */
   bracketedPaste: boolean
+}
+
+/** Why a session cannot be asked to change files, or undefined when it can. */
+export function fixBlocker(tab: { cli?: OtherCli | undefined; sessionPermissionPreset?: PermissionPreset | null | undefined
+  otherCliConfig?: PerCliConfig | undefined; sideChat?: boolean | undefined; reviewer?: unknown; tempReviewer?: unknown }): string | undefined {
+  const { approval, sandbox } = tab.otherCliConfig ?? {}
+  const readsOnly = tab.sideChat || tab.reviewer || tab.tempReviewer ||
+    (tab.cli ? tab.cli === 'codex' && sandbox === 'read-only' && approval !== 'allow-all' : tab.sessionPermissionPreset === 'read-only')
+  return readsOnly ? 'This session can only read files. Switch to a session that can edit them to ask for a fix.' : undefined
 }
 
 const MAX_TASK_CHARS = 12_000

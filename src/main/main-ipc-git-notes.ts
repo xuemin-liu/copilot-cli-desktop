@@ -24,6 +24,7 @@ import {
   composeNoteQuestionPrompt,
 } from './git-prompt.js'
 import {
+  fixBlocker,
   notesRequestBlocker,
   type NotesRequestPasteReason,
   type SessionTaskSend,
@@ -323,8 +324,8 @@ export function registerGitNoteIpc(): void {
 
   ipcMain.handle('desktop:git-notes-ask', async (event, request: unknown): Promise<GitNoteAskOutcome> => {
     const { asked, notes } = gitDiffContextAt(event, request)
-    const { tabId, question, target, diffHash, staged, wholeFile } = request as GitNoteAskRequest
-    if (!isSessionTabId(tabId) || typeof staged !== 'boolean' || typeof wholeFile !== 'boolean' ||
+    const { tabId, question, target, diffHash, staged, wholeFile, fix } = request as GitNoteAskRequest
+    if (!isSessionTabId(tabId) || typeof staged !== 'boolean' || (fix !== undefined && typeof fix !== 'boolean') || typeof wholeFile !== 'boolean' ||
       typeof diffHash !== 'string' || !/^[0-9a-f]{64}$/.test(diffHash)) throw new Error('Invalid note question request')
     const { profileId, path } = asked
     const senderId = event.sender.id
@@ -336,6 +337,9 @@ export function registerGitNoteIpc(): void {
     const tab = tabsState.tabs.find(t => t.id === tabId && t.workspaceProfileId === profileId)
     const session = managedTabs.get(tabId)?.session
     if (!tab || !session?.acceptsInput) return refuse('Open or resume a session in this workspace first.')
+    // A retry keeps what the first request asked for, and that session has not become read-only since.
+    const readsOnly = fix ? fixBlocker(tab) : undefined
+    if (readsOnly) return refuse(readsOnly)
     const recipientId = tab.lastSessionId
     const detached = toolWindows.forSender(event.sender)?.kind === 'git'
     const manual = target?.kind === 'note' && target.manual === true
@@ -366,7 +370,7 @@ export function registerGitNoteIpc(): void {
         const reason = notesRequestBlocker(read())
         if (reason) return blocked(reason)
       }
-      const created = await notes.createQuestionFromUi({ ...asked, tabId, target, question, diffHash, senderId, recipientId })
+      const created = await notes.createQuestionFromUi({ ...asked, tabId, target, question, diffHash, senderId, recipientId, ...(fix && { fix }) })
       const { note, questionId, repoFolder } = created
       let keep = target.kind === 'retry'
       try {
@@ -385,7 +389,7 @@ export function registerGitNoteIpc(): void {
           return refuse('The session, question or diff changed. Check the selection and retry.')
         }
         const prompt = composeNoteQuestionPrompt({
-          repoName: created.repoName, folder: repoFolder, path, staged, commit: notes.commitId, noteId: note.id, questionId,
+          repoName: created.repoName, folder: repoFolder, path, staged, commit: notes.commitId, fix: created.fix, noteId: note.id, questionId,
           side: note.side, startLine: note.startLine, endLine: note.endLine, title: note.title, noteBody: note.body,
           excerpt: created.excerpt, sensitive: created.sensitive, withheldReason: created.withheldReason,
           question: created.question, wsl: !!tab.wslDistro,

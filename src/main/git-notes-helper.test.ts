@@ -11,7 +11,7 @@ import { promisify } from 'node:util'
 import vm from 'node:vm'
 import { MAX_NOTE_TITLE_CHARS, parseGitNotesRequest } from './git-diff-notes.js'
 import { composeAddDiffNotesPrompt, composeLineQuestionPrompt, composeNoteQuestionPrompt, PROMPT_BUDGET } from './git-prompt.js'
-import { GIT_NOTES_HELPER_PS, GIT_NOTES_HELPER_SH, gitNotesInstructions, handleGitNotesHttpRequest, readBoundedStdin, WSL_GIT_NOTES_GUIDE, type BoundedStdinStream } from './git-notes-helper.js'
+import { GIT_NOTES_HELPER_PS, GIT_NOTES_HELPER_SH, gitNotesInstructions, gitNotesReplyRequest, handleGitNotesHttpRequest, readBoundedStdin, WSL_GIT_NOTES_GUIDE, type BoundedStdinStream } from './git-notes-helper.js'
 import { sessionBrowserAllowed, wslSessionToolsAllowed } from './session-tools-policy.js'
 import { sessionTaskDecision, type SessionTaskState } from './session-task.js'
 import { parseSessionCommand } from './wsl-session-command.js'
@@ -28,6 +28,7 @@ class FakeStdin extends EventEmitter implements BoundedStdinStream {
 
 const TARGET = 'target-' + 'a'.repeat(32)
 const REVIEW = 'review-' + 'b'.repeat(32)
+const FIX_REPLY = { action: 'reply', noteId: 'n-12345678', questionId: 'q-12345678', text: 'Fixed it', fixed: { startLine: 2, endLine: 3, title: 'Short', body: 'Now checks twice' } }
 
 test('readBoundedStdin rejects TTY, enforces 256 KiB cap, times out, and reads valid UTF-8', async () => {
   const tty = new FakeStdin()
@@ -136,6 +137,28 @@ test('a follow-up explains failed verification without including an excerpt or c
   })
   assert.match(prompt, /excerpt withheld.*did not match/)
   assert.doesNotMatch(prompt, /sensitive|unverified text|Refresh the diff|Rescan repositories/)
+})
+
+test('a fix request tells the session to check, fix, test and answer, also for a note on a commit', () => {
+  const input = {
+    repoName: 'demo', folder: '/repo', path: 'src/app.ts', staged: false, noteId: 'n-deadbeef', questionId: 'q-cafebabe', side: 'new' as const,
+    startLine: 10, endLine: 10, noteBody: 'Earlier note', excerpt: '+const a = 1', sensitive: false, withheldReason: null, history: [], question: 'It must be 2', wsl: true,
+  }
+  const prompt = composeNoteQuestionPrompt({ ...input, fix: true })
+  assert.match(prompt, /^Fix a problem that the person found/)
+  // The guides forbid edits for notes and replies, except for a request with this start.
+  for (const guide of [WSL_GIT_NOTES_GUIDE, gitNotesInstructions('win32'), gitNotesInstructions('linux')]) assert.match(guide, /only exception is a request that starts with "Fix a problem that the person found"/)
+  assert.match(prompt, /What the person says is wrong[\s\S]*It must be 2/)
+  assert.match(prompt, /If the code is right, change nothing/)
+  assert.match(prompt, /Do not commit, stage/)
+  assert.doesNotMatch(prompt, /Do NOT edit source files/)
+  const example = JSON.parse(/^ +(\{"action":"reply".*\})$/m.exec(prompt)![1]!) as unknown
+  assert.deepEqual((parseGitNotesRequest(example) as { fixed?: object }).fixed, { startLine: 10, endLine: 14, title: 'Short title', body: 'What this code does now' })
+  const onCommit = composeNoteQuestionPrompt({ ...input, fix: true, commit: 'a'.repeat(40) })
+  assert.match(onCommit, /commit a{12} in/)
+  assert.match(onCommit, /Leave that commit as it is/)
+  assert.doesNotMatch(onCommit, /fixed/)
+  assert.match(composeNoteQuestionPrompt(input), /Do NOT edit source files/)
 })
 
 test('a line question explains truncation without asking the CLI to stage changes', () => {
@@ -365,6 +388,16 @@ test('composeAddDiffNotesPrompt works without a Node process global (sandboxed r
   assert.match(WSL_GIT_NOTES_GUIDE, /up to 50 notes/i)
 })
 
+test('reply in WSL takes text for the IDs, and JSON from stdin or a file', async () => {
+  const reply = (args: string[], stdin: string, file = '') => gitNotesReplyRequest(args, async path => { assert.equal(path, '/tmp/r.json'); return file }, async () => stdin)
+  assert.deepEqual(await reply(['n-12345678', 'q-12345678'], '{"text":"not JSON for the helper"}'), { action: 'reply', noteId: 'n-12345678', questionId: 'q-12345678', text: '{"text":"not JSON for the helper"}' })
+  assert.deepEqual(await reply(['n-12345678'], 'No'), { action: 'reply', noteId: 'n-12345678', text: 'No' })
+  assert.deepEqual(await reply([], '\uFEFF' + JSON.stringify(FIX_REPLY)), FIX_REPLY)
+  assert.deepEqual(await reply(['/tmp/r.json'], '', JSON.stringify(FIX_REPLY)), FIX_REPLY)
+  assert.deepEqual(parseGitNotesRequest(await reply([], JSON.stringify(FIX_REPLY))), FIX_REPLY)
+  await assert.rejects(reply([], '[1]'), /needs a JSON object/)
+})
+
 test('GIT_NOTES_HELPER_PS accepts add payloads without action and preserves UTF-8 responses', { skip: process.platform !== 'win32' }, async () => {
   const execFileAsync = promisify(execFile)
   const dir = await mkdtemp(join(tmpdir(), 'git-notes-ps-'))
@@ -423,6 +456,14 @@ test('GIT_NOTES_HELPER_PS accepts add payloads without action and preserves UTF-
       { action: 'summary', contextId: REVIEW, text: summary }])
     await assert.rejects(run('open'), /ID from targets/)
     assert.equal(received.length, 5)
+    const piped = run('reply')
+    piped.child.stdin!.end(JSON.stringify(FIX_REPLY))
+    await piped
+    assert.deepEqual(received[5], FIX_REPLY)
+    const text = run('reply', FIX_REPLY.noteId, FIX_REPLY.questionId)
+    text.child.stdin!.end('No')
+    await text
+    assert.deepEqual(received[6], { action: 'reply', noteId: FIX_REPLY.noteId, questionId: FIX_REPLY.questionId, text: 'No' })
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()))
     await rm(dir, { recursive: true, force: true })
@@ -462,6 +503,13 @@ test('GIT_NOTES_HELPER_SH asks for one page of a long diff', { skip: process.pla
       { action: 'summary', contextId: REVIEW, text: summary }])
     await assert.rejects(run('open'), /ID from targets/)
     assert.equal(received.length, 5)
+    const piped = run('reply')
+    piped.child.stdin!.end(JSON.stringify(FIX_REPLY))
+    await piped
+    const text = run('reply', FIX_REPLY.noteId, FIX_REPLY.questionId)
+    text.child.stdin!.end('No')
+    await text
+    assert.deepEqual(received.slice(5), [FIX_REPLY, { action: 'reply', noteId: FIX_REPLY.noteId, questionId: FIX_REPLY.questionId, text: 'No' }])
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()))
     await rm(dir, { recursive: true, force: true })

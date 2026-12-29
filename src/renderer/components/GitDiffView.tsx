@@ -104,7 +104,7 @@ export interface DiffCommentsProps {
 export function createNoteDrafts() {
   const listeners = new Set<() => void>()
   const notify = (): void => { for (const listener of listeners) listener() }
-  let asking: string | null = null
+  let asking: { id: string; fix: boolean } | null = null
   const questions = new Map<string, { text: string; sending: boolean; retry?: boolean }>()
   return {
     subscribe(listener: () => void) {
@@ -113,8 +113,9 @@ export function createNoteDrafts() {
     },
     asking: () => asking,
     question: (id: string) => questions.get(id),
-    toggle(id: string) {
-      asking = asking === id ? null : id
+    /** Open the editor of a note, to ask or to say what is wrong. The text stays when the person changes between the two. */
+    toggle(id: string, fix = false) {
+      asking = asking?.id === id && asking.fix === fix ? null : { id, fix }
       notify()
     },
     edit(id: string, text: string) {
@@ -134,7 +135,7 @@ export function createNoteDrafts() {
         const current = questions.get(id)
         if (sent && current === pending) {
           questions.delete(id)
-          if (asking === id) asking = null
+          if (asking?.id === id) asking = null
         } else if (current) {
           questions.set(id, { text: current.text, sending: false, ...(!sent && current === pending && { retry: true }) })
         }
@@ -158,7 +159,9 @@ export interface DiffNotesProps {
   verifyUnavailable?: string | undefined
   refreshUnavailable?: string | undefined
   askUnavailable?: string | undefined
-  onAsk(noteId: string, question: string): Promise<boolean>
+  /** `fix` asks to change the code because of what `question` says. */
+  onAsk(noteId: string, question: string, fix?: boolean): Promise<boolean>
+  fixUnavailable?: string | undefined
   onDeleteNote(noteId: string): void
   onDeleteQuestion(noteId: string, questionId: string): void
 }
@@ -339,7 +342,9 @@ function NoteCard({ note, notes, drafts, lines }: {
   const [reattaching, setReattaching] = useState(false)
   const read = () => drafts.question(note.id)
   const draft = useSyncExternalStore(drafts.subscribe, read, read)
-  const asking = useSyncExternalStore(drafts.subscribe, drafts.asking, drafts.asking) === note.id
+  const editor = useSyncExternalStore(drafts.subscribe, drafts.asking, drafts.asking)
+  const asking = editor?.id === note.id
+  const fixing = asking && editor.fix
   const question = draft?.text ?? ''
   const sending = draft?.sending ?? false
   const busy = sending || notes.busy || note.thread.some(message => message.sending)
@@ -349,13 +354,17 @@ function NoteCard({ note, notes, drafts, lines }: {
   const regenerateReason = notes.verifyUnavailable ?? regenerationBlocker(note) ?? notes.refreshUnavailable
   const unavailable = lines || note.stale || note.unanchored ? 'Select a current line to ask about this code.'
     : notes.canAsk || manual ? undefined : notes.askUnavailable ?? 'Open a docked Copilot session first.'
-  const hint = notes.refreshing ? 'Refreshing diff…' : unavailable ??
+  const fixUnavailable = unavailable ?? notes.fixUnavailable
+  const blocked = fixing ? fixUnavailable : unavailable
+  const hint = notes.refreshing ? 'Refreshing diff…' : blocked ??
     `Enter or ${confirmKey} to ${manual ? 'add to prompt for review in the CLI' : 'confirm and send'}`
   const onToggleAsk = (): void => drafts.toggle(note.id)
+  const onToggleFix = (): void => drafts.toggle(note.id, true)
+  const onClose = fixing ? onToggleFix : onToggleAsk
   const submit = (): void => {
-    if (busy || notes.refreshing || unavailable) return
+    if (busy || notes.refreshing || blocked) return
     void drafts.submit(note.id, async (id, text) => {
-      const accepted = await notes.onAsk(id, text)
+      const accepted = await notes.onAsk(id, text, fixing)
       if (accepted && !manual) keepDiffFocus(card.current)
       return accepted
     })
@@ -384,7 +393,10 @@ function NoteCard({ note, notes, drafts, lines }: {
           )}
           <button type="button" disabled={busy || notes.refreshing || !!unavailable}
             title={unavailable ?? 'Ask a follow-up question about this line'}
-            onClick={onToggleAsk}>{asking ? 'Close' : note.thread.length ? 'Ask follow-up' : 'Ask'}</button>
+            onClick={onToggleAsk}>{asking && !fixing ? 'Close' : note.thread.length ? 'Ask follow-up' : 'Ask'}</button>
+          <button type="button" className="git-diff-note-wrong" disabled={busy || notes.refreshing || !!fixUnavailable}
+            title={fixUnavailable ?? 'Say what is wrong and ask the session to fix the code'}
+            onClick={onToggleFix}>{fixing ? 'Close' : 'This is wrong'}</button>
           <button type="button" disabled={busy || notes.refreshing} title={note.kind === 'question' ? 'Remove this question and its conversation' : 'Remove this AI note and its conversation'}
             onClick={() => notes.onDeleteNote(note.id)}>Remove</button>
         </span>
@@ -400,7 +412,7 @@ function NoteCard({ note, notes, drafts, lines }: {
           {note.thread.map(msg => (
             <span key={msg.id} className={`git-diff-note-msg git-diff-note-msg-${msg.role}`}>
               <span className="git-diff-note-msg-head">
-                <span className="git-diff-note-msg-role">{msg.role === 'user' ? 'You' : 'AI Reply'}</span>
+                <span className="git-diff-note-msg-role">{msg.role === 'user' ? msg.fix ? 'You asked for a fix' : 'You' : 'AI Reply'}</span>
                 {msg.role === 'user' && msg.status === 'pending' && (
                   <>
                     <span className="git-diff-note-pending">
@@ -427,15 +439,16 @@ function NoteCard({ note, notes, drafts, lines }: {
       )}
       {asking && (
         <span className="git-diff-note-ask-form" onMouseDown={event => event.stopPropagation()} onClick={event => event.stopPropagation()}>
-          <DiffEditorInput label={`Ask a question about ${noteRangeLabel(note)}`} placeholder="Ask why this is coded this way…"
+          <DiffEditorInput label={`${fixing ? 'Say what is wrong with' : 'Ask a question about'} ${noteRangeLabel(note)}`}
+            placeholder={fixing ? 'What is wrong, and what should happen instead?' : 'Ask why this is coded this way…'}
             text={question} pending={sending ? manual ? 'paste' : 'send' : null} onEdit={text => drafts.edit(note.id, text)}
             hint={hint}
-            onCancel={() => { if (!busy) onToggleAsk() }} onEnter={submit} onConfirm={submit} />
+            onCancel={() => { if (!busy) onClose() }} onEnter={submit} onConfirm={submit} />
           <span className="git-diff-comment-actions">
-            <button type="button" disabled={busy || notes.refreshing || !question.trim() || !!unavailable}
+            <button type="button" disabled={busy || notes.refreshing || !question.trim() || !!blocked}
               title={hint}
-              onClick={submit}>{sending ? 'Sending…' : manual ? 'Add to prompt' : draft?.retry ? 'Retry' : 'Confirm & Send'}</button>
-            <button type="button" disabled={busy} onClick={onToggleAsk}>Cancel</button>
+              onClick={submit}>{sending ? 'Sending…' : manual ? 'Add to prompt' : draft?.retry ? 'Retry' : fixing ? 'Ask for a fix' : 'Confirm & Send'}</button>
+            <button type="button" disabled={busy} onClick={onClose}>Cancel</button>
           </span>
         </span>
       )}
