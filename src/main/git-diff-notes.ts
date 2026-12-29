@@ -30,6 +30,8 @@ export interface GitDiffNoteMessage {
   diffHash?: string | undefined
   /** View only. An interrupted prepare on disk is always unconfirmed. */
   sending?: boolean | undefined
+  /** View only. The session tab that got this question no longer exists, so no answer can come. */
+  sessionClosed?: true
 }
 
 export interface GitDiffNote {
@@ -65,6 +67,15 @@ export interface GitDiffNotesFileView {
   withheldReason: GitNotesWithheldReason | null
   /** A reply refresh leaves the panel's verification notice unchanged. */
   threadOnly?: true
+  /** No further note fits, in this file or because only conversations are left in the workspace. */
+  full?: 'file' | 'workspace'
+}
+
+export interface GitNoteConversations {
+  repoFolder: string
+  path: string
+  staged: boolean
+  notes: GitDiffNote[]
 }
 
 export interface GitNoteRef {
@@ -139,7 +150,7 @@ export interface GitDiffNoteDraftInput {
 
 export type GitDiffNotesRequest =
   | { action: 'current' }
-  | { action: 'list'; contextId?: string | undefined }
+  | { action: 'list'; contextId?: string | undefined; page?: number | undefined }
   | { action: 'add'; contextId: string; notes: GitDiffNoteDraftInput[] }
   | { action: 'reply'; noteId: string; questionId?: string | undefined; text: string }
   | { action: 'delete'; noteId: string; contextId?: string | undefined }
@@ -159,6 +170,8 @@ export interface GitDiffNotesDeps extends GitNotesReadsDeps {
   /** Who owns a Git tab, whichever window shows it and whether it is hidden. Null once it is closed. */
   tabOwner(profileId: string, toolTabId: string): { ownerId: string | undefined } | null
   canAccessSharedTab(sessionId: string, profileId: string): boolean
+  /** Whether this session tab still exists, running or not. */
+  sessionExists(sessionId: string): boolean
   readRepoStatus(profileId: string, senderId: number, repoId: string): Promise<GitRepoStatusView>
   readRepoDiff(profileId: string, senderId: number, repoId: string, entryId: string, staged: boolean, wholeFile: boolean): Promise<GitNotesDiff>
   resolveRepoFolder(profileId: string, senderId: number, repoId: string): Promise<{ folder: string; name: string } | null>
@@ -216,6 +229,8 @@ interface NotesRequest {
   wholeFile: boolean
   /** Refresh keeps the diff shown at the click. Add notes takes the one that the session read last. */
   diffHash: string | null
+  /** The pages of that diff that the session has read, counted from 1. */
+  pagesRead: Set<number>
   request: GitNoteRefresh | { mode: 'add' }
   reader: GitNotesReader
   expires: number
@@ -252,6 +267,8 @@ interface SessionDiffContext {
   staged: boolean
   wholeFile: boolean
   diffHash: string
+  /** The pages of this diff that the session has read, counted from 1. */
+  pagesRead: Set<number>
 }
 
 interface AuthoritativeDiffSnapshot {
@@ -287,7 +304,7 @@ export async function removeWorkspaceGitDiffNotes(userData: string, profileId: s
   await rm(gitDiffNotesStorePath(userData, profileId), { force: true }).catch(() => undefined)
 }
 
-function fileBucketKey(repoFolder: string, path: string, staged: boolean): string {
+export function fileBucketKey(repoFolder: string, path: string, staged: boolean): string {
   return `${repoFolder}\0${staged ? 'staged' : 'working'}\0${path}`
 }
 
@@ -327,20 +344,9 @@ function rangesOverlap(aStart: number, aEnd: number, bStart: number, bEnd: numbe
   return aStart <= bEnd && bStart <= aEnd
 }
 
-function annotateDiffForCli(
-  lines: readonly NumberedDiffLine[],
-  limit: number,
-  redactedKeys: ReadonlySet<string>,
-  withholdContent: boolean,
-  maxLineChars = Infinity,
-): { text: string | null; truncated: boolean } {
-  if (withholdContent) return { text: null, truncated: false }
-  const bounded = Math.min(lines.length, limit)
-  const out: string[] = []
-  let chars = 0
-  let truncated = lines.length > limit
-  for (let i = 0; i < bounded; i++) {
-    const entry = lines[i]!
+/** The rows of a diff as a session reads them, one for each line. A row never fills more than a page. `cut` collects the rows that are not complete. */
+function annotateRows(lines: readonly NumberedDiffLine[], redactedKeys: ReadonlySet<string>, cut: Set<number>, maxLineChars = MAX_CURRENT_DIFF_CHARS / 2): string[] {
+  return lines.map((entry, index) => {
     let prefix = '        '
     let content = entry.text.replace(CONTROL_CHARS, '')
     if (entry.newLine !== null && entry.oldLine !== null) {
@@ -363,15 +369,34 @@ function annotateDiffForCli(
     } else {
       content = maskSecrets(content).text
     }
-    const row = prefix + (content.length > maxLineChars ? content.slice(0, maxLineChars) + '…' : content)
-    if (chars + row.length + 1 > MAX_CURRENT_DIFF_CHARS) {
-      truncated = true
-      break
-    }
-    out.push(row)
-    chars += row.length + 1
+    if (content.length <= maxLineChars) return prefix + content
+    cut.add(index)
+    return prefix + content.slice(0, maxLineChars) + '…'
+  })
+}
+
+interface DiffPage { from: number; to: number; text: string; cut: boolean }
+
+/** Split a long diff between rows, so that every page fits in one answer. The same diff always gives the same pages. */
+function diffPages(snapshot: AuthoritativeDiffSnapshot): DiffPage[] {
+  const cut = new Set<number>()
+  const rows = annotateRows(snapshot.numberedLines.slice(0, MAX_RENDERED_LINES), snapshot.redactedKeys, cut)
+  const pages: DiffPage[] = []
+  const add = (from: number, to: number): void => {
+    pages.push({ from, to, text: rows.slice(from, to).join('\n'), cut: [...cut].some(row => row >= from && row < to) })
   }
-  return { text: out.join('\n'), truncated }
+  let from = 0
+  let chars = 0
+  rows.forEach((row, index) => {
+    if (chars && chars + row.length + 1 > MAX_CURRENT_DIFF_CHARS) {
+      add(from, index)
+      from = index
+      chars = 0
+    }
+    chars += row.length + 1
+  })
+  add(from, rows.length)
+  return pages
 }
 
 /** Validate untrusted request JSON from Host HTTP or WSL socket before dispatching. */
@@ -390,11 +415,15 @@ export function parseGitNotesRequest(value: unknown): GitDiffNotesRequest {
     return { action: 'current' }
   }
   if (action === 'list') {
-    allow(['action', 'contextId'])
+    allow(['action', 'contextId', 'page'])
     if (obj.contextId !== undefined && (typeof obj.contextId !== 'string' || (!CONTEXT_ID_RE.test(obj.contextId) && !REQUEST_ID_RE.test(obj.contextId)))) {
       throw new Error('Invalid contextId.')
     }
-    return { action: 'list', ...(obj.contextId !== undefined ? { contextId: obj.contextId } : {}) }
+    const { page } = obj
+    if (page !== undefined && (obj.contextId === undefined || typeof page !== 'number' || !Number.isSafeInteger(page) || page < 1 || page > MAX_RENDERED_LINES)) {
+      throw new Error('A page is a number from 1 and needs the ID of its diff.')
+    }
+    return { action: 'list', ...(obj.contextId !== undefined ? { contextId: obj.contextId } : {}), ...(page !== undefined ? { page: page as number } : {}) }
   }
   if (action === 'add') {
     allow(['action', 'contextId', 'notes'])
@@ -932,9 +961,18 @@ export class GitDiffNotesService {
       const notes = (data.buckets[key]?.notes ?? []).map(n => ({ ...this.cloneNote(n), location: locations.get(n.id) }))
       for (const note of leftovers) notes.push({ ...this.cloneNote(note), sourceStaged: !staged, location: 'unavailable' })
       for (const note of notes) {
-        for (const message of note.thread) if (this.sending.has(message.id)) message.sending = true
+        for (const message of note.thread) {
+          if (this.sending.has(message.id)) message.sending = true
+          if (message.role === 'user' && message.status === 'pending' && message.targetSessionId && !this.deps.sessionExists(message.targetSessionId)) {
+            message.sessionClosed = true
+          }
+        }
       }
+      // Reading the notes can have moved them here from the other side.
+      const full = (data.buckets[key]?.notes.length ?? 0) >= MAX_NOTES_PER_FILE ? 'file' as const
+        : this.totalNotes(data) >= MAX_NOTES_PER_WORKSPACE && !this.removable(data, repo.folder, path) ? 'workspace' as const : undefined
       return {
+        ...(full && { full }),
         repoFolder: repo.folder,
         path,
         staged,
@@ -953,6 +991,33 @@ export class GitDiffNotesService {
     if (notes.some(note => (!noteId || note.id === noteId) && this.isSending(note))) {
       throw new Error('Wait for the question to finish sending before removing it.')
     }
+  }
+
+  /** Every file of the workspace with a conversation, for the person to review when the limit is reached. */
+  async listConversations(profileId: string): Promise<GitNoteConversations[]> {
+    return this.enqueue(profileId, async () => Object.values((await this.loadWorkspace(profileId)).buckets)
+      .map(({ repoFolder, path, staged, notes }) => ({ repoFolder, path, staged,
+        notes: notes.filter(n => n.kind || n.thread.length).map(n => this.cliNote(n)) }))
+      .filter(file => file.notes.length > 0))
+  }
+
+  /** Remove exactly the conversations that the person saw. The file or its repository may be gone by now. */
+  async clearConversations(profileId: string, repoFolder: string, path: string, staged: boolean, seen: { noteId: string; revision: number }[]): Promise<void> {
+    if (!Array.isArray(seen) || !seen.length) throw new Error('Invalid conversations.')
+    return this.enqueue(profileId, async () => {
+      const data = await this.loadWorkspace(profileId)
+      const key = fileBucketKey(repoFolder, path, staged)
+      const bucket = data.buckets[key]
+      const shown = bucket?.notes.filter(n => n.kind || n.thread.length) ?? []
+      if (!bucket || shown.length !== seen.length || shown.some((n, i) => seen[i]?.noteId !== n.id || seen[i]?.revision !== (n.revision ?? 0))) {
+        throw new Error('The conversations changed. Review them again before clearing them.')
+      }
+      this.assertRemovable(shown)
+      bucket.notes = bucket.notes.filter(n => !shown.includes(n))
+      if (!bucket.notes.length) delete data.buckets[key]
+      await this.saveWorkspace(profileId, data)
+      this.deps.onChanged?.({ profileId, repoFolder, path, staged })
+    })
   }
 
   /** Renderer UI: delete one note. */
@@ -1088,7 +1153,7 @@ export class GitDiffNotesService {
     const nearby = snapshot.numberedLines.slice(Math.max(0, order - 3), Math.min(order + 4, MAX_RENDERED_LINES))
       .filter(row => row.newLine !== null || row.oldLine !== null)
     const { withheldReason } = snapshot.viewDiff
-    const excerpt = annotateDiffForCli(nearby, nearby.length, snapshot.redactedKeys, !!withheldReason, 320).text
+    const excerpt = withheldReason ? null : annotateRows(nearby, snapshot.redactedKeys, new Set(), 320).join('\n')
     return composeLineQuestionPrompt({ folder: snapshot.repoFolder, path, staged, side, line, excerpt, withheldReason, question })
   }
 
@@ -1126,6 +1191,7 @@ export class GitDiffNotesService {
       const range = (side: DiffNoteSide, start: number, end: number) => snapshot.rows.range(side, start, end)
       const now = new Date().toISOString()
       let note: GitDiffNote | undefined
+      let madeRoom: StoredBucket | null = null
       if (target.kind === 'line') {
         const { withheldReason } = snapshot.viewDiff
         if (withheldReason && withheldReason !== 'sensitive-path') {
@@ -1139,8 +1205,12 @@ export class GitDiffNotesService {
           n.startLine === line && n.endLine === line && snapshot.rows.matches(n))
         note = matches.find(n => n.kind === 'question') ?? matches[0]
         if (!note) {
-          if (bucket.notes.length >= MAX_NOTES_PER_FILE || this.totalNotes(data) >= MAX_NOTES_PER_WORKSPACE) {
-            throw new Error('The notes limit has been reached. Remove a note or question and try again.')
+          if (bucket.notes.length >= MAX_NOTES_PER_FILE) {
+            throw new Error('The notes limit for this file has been reached. Remove a note or question and try again.')
+          }
+          if (this.totalNotes(data) >= MAX_NOTES_PER_WORKSPACE) {
+            madeRoom = this.makeRoom(data, repoFolder, path)
+            if (!madeRoom) throw new Error('The notes limit has been reached. Remove a note or question and try again.')
           }
           const { quote, redacted, anchor } = range(side, line, line)!
           note = {
@@ -1185,6 +1255,7 @@ export class GitDiffNotesService {
         advanceRevision(note)
         note.updatedAt = now
         await this.saveWorkspace(profileId, data)
+        if (madeRoom) this.notifyRoomMade(profileId, [madeRoom])
       }
       const noteId = note.id
       const questionId = message.id
@@ -1277,9 +1348,9 @@ export class GitDiffNotesService {
     return { contextId, mode: 'regenerate', noteId: note.id, side: note.side, startLine: note.startLine, endLine: note.endLine }
   }
 
-  private issueRequest(target: Omit<NotesRequest, 'reader' | 'expires' | 'timer'>): NotesRequest {
+  private issueRequest(target: Omit<NotesRequest, 'reader' | 'expires' | 'timer' | 'pagesRead'>): NotesRequest {
     const ctx: NotesRequest = {
-      ...target, reader: this.reads.hold(target.profileId), expires: Date.now() + REQUEST_TTL,
+      ...target, pagesRead: new Set(), reader: this.reads.hold(target.profileId), expires: Date.now() + REQUEST_TTL,
       timer: setTimeout(() => this.expireRequest(ctx), REQUEST_TTL),
     }
     ctx.timer.unref()
@@ -1350,7 +1421,7 @@ export class GitDiffNotesService {
     throw new Error(ctx.request.mode === 'add' ? NOTES_EXPIRED : REFRESH_EXPIRED)
   }
 
-  private async useRequest(sessionId: string, profileId: string, ownerId: string, id: string, items?: GitDiffNoteDraftInput[]) {
+  private async useRequest(sessionId: string, profileId: string, ownerId: string, id: string, items?: GitDiffNoteDraftInput[], page?: number) {
     const ctx = this.requests.get(id)
     if (!ctx || ctx.sessionId !== sessionId || ctx.profileId !== profileId) {
       throw new Error(id.startsWith('notes-') ? NOTES_EXPIRED : REFRESH_EXPIRED)
@@ -1360,18 +1431,24 @@ export class GitDiffNotesService {
     const snapshot = await ctx.reader.read(repoFolder, (reader, repoId) =>
       this.loadAuthoritativeDiff(profileId, reader, repoId, path, staged, wholeFile))
     this.checkRequest(ctx, ownerId)
-    if (request.mode !== 'add') return this.useRefresh(ctx, request, ownerId, snapshot, items)
+    if (request.mode !== 'add') return this.useRefresh(ctx, request, ownerId, snapshot, items, page)
     // Several batches can take longer than one period. A request nobody uses still ends on time.
     ctx.expires = Date.now() + REQUEST_TTL
     if (!items) {
-      ctx.diffHash = snapshot.diffHash
-      return this.openDiff(ctx, snapshot)
+      if (ctx.diffHash !== snapshot.diffHash) {
+        // What the session read of the earlier diff says nothing about this one.
+        if (page !== undefined && page > 1 && ctx.diffHash !== null) throw new Error(`The diff changed. Read it again from the start with list ${id}.`)
+        ctx.diffHash = snapshot.diffHash
+        ctx.pagesRead.clear()
+      }
+      return this.openDiff(ctx, snapshot, page)
     }
     if (ctx.diffHash === null) throw new Error(`Read the diff with list ${id} before adding notes.`)
     return this.addToDiff(ctx, snapshot, items, `Run list ${id} again before adding notes.`, () => this.checkRequest(ctx, ownerId))
   }
 
-  private async useRefresh(ctx: NotesRequest, request: GitNoteRefresh, ownerId: string, snapshot: AuthoritativeDiffSnapshot, items?: GitDiffNoteDraftInput[]) {
+  private async useRefresh(ctx: NotesRequest, request: GitNoteRefresh, ownerId: string, snapshot: AuthoritativeDiffSnapshot,
+    items?: GitDiffNoteDraftInput[], page?: number) {
     const { id, profileId, path, staged, wholeFile, repoFolder } = ctx
     if (snapshot.repoFolder !== repoFolder || snapshot.diffHash !== ctx.diffHash || snapshot.viewDiff.withheldReason ||
       snapshot.viewDiff.kind !== 'text' || snapshot.viewDiff.truncated) {
@@ -1382,25 +1459,22 @@ export class GitDiffNotesService {
     const view = await this.readReconciled(data, snapshot)
     this.checkRequest(ctx, ownerId)
     const scope = this.refreshScope(id, request, view, snapshot)
-    const annotated = annotateDiffForCli(snapshot.numberedLines, MAX_RENDERED_LINES, snapshot.redactedKeys, false)
-    const visible = annotated.truncated
-      ? new GitNoteRows(snapshot.numberedLines.slice(0, annotated.text ? annotated.text.split('\n').length : 0), snapshot.redactedKeys, false)
-      : snapshot.rows
-    if (scope.mode === 'regenerate' && !visible.range(scope.side, scope.startLine, scope.endLine)) {
-      throw new Error('The range is beyond the Git notes prompt limit. Try the changes-only view.')
-    }
     if (!items) {
+      // Regenerate starts at the page with its range.
+      const first = scope.mode === 'regenerate' ? this.unreadPage(ctx, snapshot, scope) ?? undefined : undefined
       return {
-        open: true, contextId: id, repoFolder, path, staged, wholeFile, refresh: scope, diff: annotated.text,
-        truncated: annotated.truncated, notes: view.target.notes.map(note => this.cliNote(note)),
+        open: true, contextId: id, repoFolder, path, staged, wholeFile, refresh: scope, ...this.readPage(ctx, snapshot, page ?? first),
+        notes: view.target.notes.map(note => this.cliNote(note)),
       }
     }
-    if (scope.mode === 'uncovered') return this.addNotes(data, snapshot, view, items, visible)
+    if (scope.mode === 'uncovered') return this.addNotes(ctx, data, snapshot, view, items, true)
 
     const item = items[0]!
     if (items.length !== 1 || item.side !== scope.side || item.startLine !== scope.startLine || item.endLine !== scope.endLine) {
       throw new Error('Regenerate requires exactly the selected range. Do not add other notes.')
     }
+    const unread = this.unreadPage(ctx, snapshot, item)
+    if (unread) throw new Error(`Read the whole range before explaining it. Run list ${id} ${unread} first.`)
     const note = view.target.notes.find(n => n.id === scope.noteId)!
     const body = maskAndClean(item.body, MAX_NOTE_BODY_CHARS)
     if (!body) throw new Error('An explanation cannot be empty.')
@@ -1410,7 +1484,7 @@ export class GitDiffNotesService {
     note.title = item.title ? maskAndClean(item.title, MAX_NOTE_TITLE_CHARS) : undefined
     note.body = body
     note.updatedAt = now
-    Object.assign(note, visible.range(note.side, note.startLine, note.endLine))
+    Object.assign(note, snapshot.rows.range(note.side, note.startLine, note.endLine))
     advanceRevision(note)
     await this.saveWorkspace(profileId, data)
     this.endRequest(ctx)
@@ -1418,16 +1492,43 @@ export class GitDiffNotesService {
     return { repoFolder, path, staged, regenerated: this.cliNote(note) }
   }
 
+  /** One page of the diff, which then counts as read. A short diff is a single page and says nothing about pages. */
+  private readPage(ctx: { id: string; pagesRead: Set<number> }, snapshot: AuthoritativeDiffSnapshot, page = 1) {
+    if (snapshot.viewDiff.kind !== 'text' || snapshot.viewDiff.withheldReason) return { diff: null, truncated: false }
+    const pages = diffPages(snapshot)
+    const shown = pages[page - 1]
+    if (!shown) throw new Error(`This diff has ${pages.length} page${pages.length === 1 ? '' : 's'}.`)
+    ctx.pagesRead.add(page)
+    return {
+      diff: shown.text, truncated: shown.cut || snapshot.numberedLines.length > MAX_RENDERED_LINES,
+      ...(pages.length > 1 && { page, pages: pages.length }),
+      ...(page < pages.length && { more: `Read the next page with list ${ctx.id} ${page + 1}. Notes can only be added to pages that you have read.` }),
+    }
+  }
+
+  /** The first page of a long diff that this range needs and the session has not read, or null. */
+  private unreadPage(ctx: { pagesRead: Set<number> }, snapshot: AuthoritativeDiffSnapshot, { side, startLine, endLine }: Pick<GitDiffNoteDraftInput, 'side' | 'startLine' | 'endLine'>): number | null {
+    // A sensitive file shows no content on any page.
+    if (snapshot.viewDiff.withheldReason) return null
+    const pages = diffPages(snapshot)
+    if (pages.length === 1) return null
+    const index = pages.findIndex((page, i) => !ctx.pagesRead.has(i + 1) &&
+      snapshot.numberedLines.slice(page.from, page.to).some(row => {
+        const line = side === 'new' ? row.newLine : row.oldLine
+        return line !== null && line >= startLine && line <= endLine
+      }))
+    return index < 0 ? null : index + 1
+  }
+
   /** The diff and its notes, as the session reads them before it adds any. */
-  private async openDiff(ctx: { id: string; path: string; staged: boolean; wholeFile: boolean }, snapshot: AuthoritativeDiffSnapshot) {
+  private async openDiff(ctx: { id: string; path: string; staged: boolean; wholeFile: boolean; pagesRead: Set<number> },
+    snapshot: AuthoritativeDiffSnapshot, page?: number) {
     const { path, staged, wholeFile } = ctx
     const data = await this.loadWorkspace(snapshot.profileId)
     await this.readReconciled(data, snapshot)
     const bucket = data.buckets[fileBucketKey(snapshot.repoFolder, path, staged)]
     const { withheldReason } = snapshot.viewDiff
-    const annotated = snapshot.viewDiff.kind === 'text'
-      ? annotateDiffForCli(snapshot.numberedLines, MAX_RENDERED_LINES, snapshot.redactedKeys, !!withheldReason)
-      : { text: null, truncated: false }
+    const shown = this.readPage(ctx, snapshot, page)
     return {
       open: true,
       contextId: ctx.id,
@@ -1439,14 +1540,14 @@ export class GitDiffNotesService {
       diffKind: snapshot.viewDiff.kind,
       sensitive: withheldReason === 'sensitive-path',
       withheldReason,
-      truncated: annotated.truncated || snapshot.viewDiff.truncated || withheldReason === 'whole-file-truncated',
-      diff: annotated.text,
+      ...shown,
+      truncated: shown.truncated || snapshot.viewDiff.truncated || withheldReason === 'whole-file-truncated',
       notes: (bucket?.notes ?? []).map(n => this.cliNote(n)),
     }
   }
 
   /** `again` tells the session how to read the diff once more when it changed since it was read. */
-  private async addToDiff(ctx: { repoFolder: string; diffHash: string | null }, snapshot: AuthoritativeDiffSnapshot,
+  private async addToDiff(ctx: { id: string; repoFolder: string; diffHash: string | null; pagesRead: Set<number> }, snapshot: AuthoritativeDiffSnapshot,
     items: GitDiffNoteDraftInput[], again: string, check?: () => void) {
     const { withheldReason } = snapshot.viewDiff
     if (withheldReason && withheldReason !== 'sensitive-path') {
@@ -1459,16 +1560,43 @@ export class GitDiffNotesService {
     const data = await this.loadWorkspace(snapshot.profileId)
     const view = await this.readReconciled(data, snapshot)
     check?.()
-    return this.addNotes(data, snapshot, view, items)
+    return this.addNotes(ctx, data, snapshot, view, items)
   }
 
-  private async addNotes(data: StoredWorkspaceNotes, snapshot: AuthoritativeDiffSnapshot, view: ReconciledNotes,
-    items: GitDiffNoteDraftInput[], uncovered?: GitNoteRows) {
+  /** The oldest explanation of another file, which can go when the workspace is full. A conversation never can. */
+  private removable(data: StoredWorkspaceNotes, repoFolder: string, path: string): { bucket: StoredBucket; note: GitDiffNote } | undefined {
+    let oldest: { bucket: StoredBucket; note: GitDiffNote } | undefined
+    for (const bucket of Object.values(data.buckets)) {
+      if (bucket.repoFolder === repoFolder && bucket.path === path) continue
+      for (const note of bucket.notes) {
+        if (!note.kind && !note.thread.length && !this.isSending(note) && (!oldest || note.updatedAt < oldest.note.updatedAt)) oldest = { bucket, note }
+      }
+    }
+    return oldest
+  }
+
+  private makeRoom(data: StoredWorkspaceNotes, repoFolder: string, path: string): StoredBucket | null {
+    const oldest = this.removable(data, repoFolder, path)
+    if (!oldest) return null
+    const { bucket, note } = oldest
+    bucket.notes = bucket.notes.filter(n => n !== note)
+    if (!bucket.notes.length) delete data.buckets[fileBucketKey(bucket.repoFolder, bucket.path, bucket.staged)]
+    return bucket
+  }
+
+  /** Files that lost an explanation show that at once. */
+  private notifyRoomMade(profileId: string, buckets: Iterable<StoredBucket>): void {
+    for (const { repoFolder, path, staged } of new Set(buckets)) this.deps.onChanged?.({ profileId, repoFolder, path, staged })
+  }
+
+  private async addNotes(ctx: { pagesRead: Set<number> }, data: StoredWorkspaceNotes, snapshot: AuthoritativeDiffSnapshot, view: ReconciledNotes,
+    items: GitDiffNoteDraftInput[], uncovered = false) {
     const { profileId, repoFolder, staged, viewDiff: { path } } = snapshot
     const bucket = view.target
     const added: GitDiffNote[] = []
     const replaced: string[] = []
-    const skipped: Array<{ side: DiffNoteSide; startLine: number; endLine: number; reason: string; existingNoteId?: string }> = []
+    const skipped: Array<{ side: DiffNoteSide; startLine: number; endLine: number; reason: string; existingNoteId?: string; page?: number }> = []
+    const madeRoom: StoredBucket[] = []
     let workspaceTotal = this.totalNotes(data)
     const unresolved = [...bucket.notes.filter(n => n.stale || n.unanchored || view.locations.has(n.id)), ...view.leftovers]
       .filter(n => !n.kind)
@@ -1478,8 +1606,10 @@ export class GitDiffNotesService {
       const skip = (reason: string, note?: GitDiffNote): void => {
         skipped.push({ side, startLine, endLine, reason, ...(note && { existingNoteId: note.id }) })
       }
-      const range = (uncovered ?? snapshot.rows).range(side, startLine, endLine)
+      const range = snapshot.rows.range(side, startLine, endLine)
       if (!range) { skip('invalid-line-range'); continue }
+      const unread = this.unreadPage(ctx, snapshot, item)
+      if (unread) { skipped.push({ side, startLine, endLine, reason: 'page-not-read', page: unread }); continue }
       if (uncovered && (side !== 'new' || !range.anchor?.changesOnly)) { skip('not-an-uncovered-addition'); continue }
       const overlap = bucket.notes.find(n => occupiesRange(n, undefined, side, startLine, endLine))
       if (overlap) { skip('already-noted', overlap); continue }
@@ -1490,13 +1620,18 @@ export class GitDiffNotesService {
       const kept = outdated.find(n => n.thread.length > 0 || view.locations.get(n.id) !== 'changed')
       if (kept) { skip('changed-note-reattach-first', kept); continue }
       if (uncovered) {
-        const possible = unresolved.find(n => !outdated.includes(n) && !replaced.includes(n.id) && uncovered.possibleOverlap(n, startLine, endLine))
+        const possible = unresolved.find(n => !outdated.includes(n) && !replaced.includes(n.id) && snapshot.rows.possibleOverlap(n, startLine, endLine))
         if (possible) { skip('possible-match-reattach-first', possible); continue }
       }
-      if (bucket.notes.length - outdated.length >= MAX_NOTES_PER_FILE
-        || workspaceTotal - outdated.length >= MAX_NOTES_PER_WORKSPACE) { skip('limit-reached'); continue }
       const body = maskAndClean(item.body, MAX_NOTE_BODY_CHARS)
       if (!body) { skip('empty-body'); continue }
+      if (bucket.notes.length - outdated.length >= MAX_NOTES_PER_FILE) { skip('limit-reached'); continue }
+      if (workspaceTotal - outdated.length >= MAX_NOTES_PER_WORKSPACE) {
+        const room = this.makeRoom(data, repoFolder, path)
+        if (!room) { skip('limit-reached'); continue }
+        madeRoom.push(room)
+        workspaceTotal--
+      }
       const title = item.title ? maskAndClean(item.title, MAX_NOTE_TITLE_CHARS) : undefined
       const now = new Date().toISOString()
       // Keep what the replaced explanations said, newest last. The oldest make room.
@@ -1517,8 +1652,30 @@ export class GitDiffNotesService {
       data.buckets[fileBucketKey(repoFolder, path, staged)] = bucket
       await this.saveWorkspace(profileId, data)
       this.deps.onChanged?.({ profileId, repoFolder, path, staged })
+      this.notifyRoomMade(profileId, madeRoom)
     }
     return { repoFolder, path, staged, added, skipped, ...(replaced.length ? { replaced } : {}) }
+  }
+
+  /** Read the diff of an ID from `current` once more. The panel may show another file or be hidden by now, so this does without it. */
+  private async readChatDiff<T>(sessionId: string, profileId: string, ownerId: string, contextId: string,
+    use: (ctx: SessionDiffContext, snapshot: AuthoritativeDiffSnapshot, check: () => void) => Promise<T>): Promise<T> {
+    const ctx = this.getSessionContext(sessionId, profileId, ownerId, contextId)
+    if (!ctx) throw new Error('Stale or invalid contextId. Call current again to inspect the open diff.')
+    // The workspace can go or the tab pass to another owner while this waits or reads.
+    const check = (): void => {
+      if (this.getSessionContext(sessionId, profileId, ownerId, ctx.id) !== ctx) throw new Error('Stale or invalid contextId. Call current again.')
+    }
+    return this.enqueue(profileId, async () => {
+      check()
+      const reader = this.reads.hold(profileId)
+      try {
+        const snapshot = await reader.read(ctx.repoFolder, (id, repoId) =>
+          this.loadAuthoritativeDiff(profileId, id, repoId, ctx.path, ctx.staged, ctx.wholeFile))
+        check()
+        return await use(ctx, snapshot, check)
+      } finally { reader.release() }
+    })
   }
 
   /** CLI bridge entry point (shared by Host HTTP `/git-notes` and WSL socket relay). */
@@ -1526,7 +1683,8 @@ export class GitDiffNotesService {
     const request = parseGitNotesRequest(rawRequest)
     if ((request.action === 'list' || request.action === 'add') && request.contextId && REQUEST_ID_RE.test(request.contextId)) {
       const id = request.contextId
-      return this.enqueue(profileId, () => this.useRequest(sessionId, profileId, ownerId, id, request.action === 'add' ? request.notes : undefined))
+      return this.enqueue(profileId, () => request.action === 'add' ? this.useRequest(sessionId, profileId, ownerId, id, request.notes)
+        : this.useRequest(sessionId, profileId, ownerId, id, undefined, request.page))
     }
 
     if (request.action === 'current') {
@@ -1552,10 +1710,19 @@ export class GitDiffNotesService {
           staged: active.staged,
           wholeFile: active.wholeFile,
           diffHash: snapshot.diffHash,
+          pagesRead: new Set(),
         }
         const result = await this.openDiff(ctx, snapshot)
         this.rememberSessionContext(ctx)
         return result
+      })
+    }
+
+    if (request.action === 'list' && request.contextId && request.page !== undefined) {
+      const { page } = request
+      return this.readChatDiff(sessionId, profileId, ownerId, request.contextId, (ctx, snapshot) => {
+        if (snapshot.repoFolder !== ctx.repoFolder || snapshot.diffHash !== ctx.diffHash) throw new Error('The diff changed. Call current again.')
+        return this.openDiff(ctx, snapshot, page)
       })
     }
 
@@ -1586,24 +1753,8 @@ export class GitDiffNotesService {
     }
 
     if (request.action === 'add') {
-      const ctx = this.getSessionContext(sessionId, profileId, ownerId, request.contextId)
-      if (!ctx) {
-        throw new Error('Stale or invalid contextId. Call current again to inspect the open diff.')
-      }
-      // The workspace can go or the tab pass to another owner while this waits or reads.
-      const check = (): void => {
-        if (this.getSessionContext(sessionId, profileId, ownerId, ctx.id) !== ctx) throw new Error('Stale or invalid contextId. Call current again.')
-      }
-      return this.enqueue(profileId, async () => {
-        check()
-        // The panel may show another file or be hidden by now, so read this one without it.
-        const reader = this.reads.hold(profileId)
-        try {
-          const snapshot = await reader.read(ctx.repoFolder, (id, repoId) =>
-            this.loadAuthoritativeDiff(profileId, id, repoId, ctx.path, ctx.staged, ctx.wholeFile))
-          return await this.addToDiff(ctx, snapshot, request.notes, 'Call current again before adding notes.', check)
-        } finally { reader.release() }
-      })
+      return this.readChatDiff(sessionId, profileId, ownerId, request.contextId, (ctx, snapshot, check) =>
+        this.addToDiff(ctx, snapshot, request.notes, 'Call current again before adding notes.', check))
     }
 
     if (request.action === 'reply') {
@@ -1693,6 +1844,9 @@ export class GitDiffNotesService {
       if (!bucket) throw new Error('Note not found on the current diff.')
       const before = bucket.notes.length
       this.assertRemovable(bucket.notes, request.noteId)
+      if (bucket.notes.some(n => n.id === request.noteId && (n.kind || n.thread.length))) {
+        throw new Error('This note has a conversation. Only the person can remove it, in the Git panel.')
+      }
       bucket.notes = bucket.notes.filter(n => n.id !== request.noteId)
       if (bucket.notes.length === before) throw new Error('Note not found on the current diff.')
       if (bucket.notes.length === 0) delete data.buckets[key]

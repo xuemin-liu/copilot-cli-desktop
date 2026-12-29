@@ -1542,6 +1542,10 @@ test('after an Enter the old empty box is not trusted, except after a known loca
     [['/usage', '\r'], 'empty'],
     [['/usage', '\r', '\x1b'], 'empty'],
     [['/clear', '\r'], 'empty'],
+    [['/new', '\r'], 'empty'],
+    [['/cwd /tmp', '\r'], 'empty'],
+    [['/new idea', '\r'], undefined],
+    [['/cwdx /tmp', '\r'], undefined],
     [['/usagee', '\x7f', '\r'], 'empty'],
     [['explain this', '\r'], undefined],
     [['/review-pr 42', '\r'], undefined],
@@ -1565,6 +1569,24 @@ test('after an Enter the old empty box is not trusted, except after a known loca
     screen.output(idle)
     await expectState(screen, 'idle')
     assert.deepEqual(screen.composer, { state: 'empty' }, 'the turn was seen, then ended')
+  }
+})
+
+test('a Copilot prompt after a known local command counts as settled only once its new frame is idle', async t => {
+  const idle = boxFrame(['❯'], ' ← open sidebar · Interactive · Manual Approval · / commands')
+  for (const [command, state] of [['/new', 'empty'], ['/clear', 'empty'], ['/cwd /tmp', 'empty'], ['explain this', null]] as const) {
+    const screen = await shownIn(t, 'copilot', idle)
+    await expectState(screen, 'idle')
+    assert.equal(screen.settledCopilotPrompt, 'empty')
+    for (const char of command + '\r') screen.input(char)
+    assert.equal(screen.settledCopilotPrompt, null, command + ': nothing drawn since')
+    screen.output(idle)
+    await delay(150)
+    assert.equal(screen.settledCopilotPrompt, state, command)
+    assert.equal(screen.idleCopilotPrompt, null, 'other senders still wait')
+    screen.output(boxFrame(['❯'], ' Working · esc to interrupt'))
+    await expectState(screen, 'working')
+    assert.equal(screen.settledCopilotPrompt, null)
   }
 })
 

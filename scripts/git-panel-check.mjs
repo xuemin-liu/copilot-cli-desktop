@@ -311,6 +311,7 @@ if (!process.versions.electron) {
         userData: directory,
         resolveTab: () => ({ ownerId: 'tab-1', detached: false }),
         canAccessSharedTab: () => true,
+        sessionExists: () => true,
         tabOwner: () => ({ ownerId: 'tab-1' }),
         openReads: (profile, reader) => service.subscribe(reader, profile),
         closeReads: (profile, reader) => service.unsubscribe(reader, profile),
@@ -386,14 +387,16 @@ ${point.missing}`)
       window.webContents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, modifiers, ...point })
     }
     const clickByText = async (selector, label) => {
-      // Mark exactly one element, clearing any earlier mark, then click it with native input.
-      const found = await ui(`(() => {
+      // Mark exactly one element, clearing any earlier mark, then click it with native input. It can still be on its way after the last click.
+      const mark = () => ui(`(() => {
         for (const old of document.querySelectorAll('[data-click-target]')) old.removeAttribute('data-click-target');
         const element = [...document.querySelectorAll(${JSON.stringify(selector)})].find(candidate => candidate.innerText.includes(${JSON.stringify(label)}));
         if (!element) return false;
         element.setAttribute('data-click-target', '');
         return true;
       })()`)
+      let found = await mark()
+      for (const end = Date.now() + 5_000; !found && Date.now() < end; found = await mark()) await new Promise(resolve => setTimeout(resolve, 50))
       assert.ok(found, `no ${selector} containing ${label}`)
       await click('[data-click-target]')
     }

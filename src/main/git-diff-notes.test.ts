@@ -11,6 +11,8 @@ import { emptyResult } from './git-process.js'
 import {
   GitDiffNotesService,
   MAX_NOTE_QUOTE_CHARS,
+  MAX_NOTES_PER_WORKSPACE,
+  fileBucketKey,
   MAX_THREAD_MESSAGES,
   gitDiffNotesStorePath,
   parseGitNotesRequest,
@@ -68,6 +70,7 @@ function makeFixture(userData: string) {
     [TAB_SHARED, { senderId: 10, ownerId: undefined, detached: false }],
   ])
   const sharedAccess = new Set<string>(['session-a'])
+  const closedSessions = new Set<string>()
   const changed: GitDiffNotesChangedEvent[] = []
   /** Git reads that main holds itself, by subscriber. */
   const held = new Set<number>()
@@ -81,6 +84,7 @@ function makeFixture(userData: string) {
     },
     tabOwner: (_profileId, toolTabId) => tabs.get(toolTabId) ?? null,
     canAccessSharedTab: (sessionId) => sharedAccess.has(sessionId),
+    sessionExists: (sessionId) => !closedSessions.has(sessionId),
     openReads: async (_profileId, subscriberId) => {
       held.add(subscriberId)
       return { repos: [{ id: 'repo-1', folder: '/repo/demo' }] } as GitProjectView
@@ -148,6 +152,7 @@ function makeFixture(userData: string) {
     deps,
     tabs,
     sharedAccess,
+    closedSessions,
     changed,
     held,
     askInput: () => ({
@@ -2060,4 +2065,191 @@ test('notes asked for in the chat are not saved once their workspace, owner or p
   fx.tabs.get(TAB_A)!.ownerId = 'owner-a'
   fx.select()
   assert.deepEqual((await fx.read()).notes, [])
+})
+
+/** Added lines that need three pages. */
+const longDiff = (last = 'z') => additions(...Array.from({ length: 200 }, (_, i) => i === 199 ? last.repeat(1000) : String(i % 10).repeat(1000)))
+
+type PageResult = { diff: string; page?: number; pages?: number; more?: string; truncated: boolean }
+
+test('a long diff is read in pages, and a note needs every page of its range', async t => {
+  const fx = await notebook(t)
+  fx.setDiff(longDiff())
+  const { contextId } = fx.begin()
+  const chat = (await fx.current()).contextId
+  for (const id of [contextId, chat]) {
+    const page = (number?: number) => fx.cli({ action: 'list', contextId: id, ...(number ? { page: number } : {}) }) as Promise<PageResult>
+    const first = await page(1)
+    assert.deepEqual([first.page, first.pages, first.truncated], [1, 3, false])
+    assert.match(first.more!, new RegExp('list ' + id + ' 2'))
+    const lines = (text: string) => [...text.matchAll(/^new:(\d+) /gm)].map(match => Number(match[1]))
+    const lastRead = lines(first.diff).at(-1)!
+    const next = lastRead + 1
+    // Nothing is guessed on a page that the session has not read, nor on a range that reaches into one.
+    for (const [from, to] of [[next, next], [lastRead, next]]) {
+      const refused = await fx.add(from!, to, id)
+      assert.deepEqual(refused.added, [])
+      assert.deepEqual(refused.skipped, [{ side: 'new', startLine: from, endLine: to, reason: 'page-not-read', page: 2 }])
+    }
+    const second = await page(2)
+    const third = await page(3)
+    assert.equal(third.more, undefined)
+    assert.deepEqual([first, second, third].flatMap(p => lines(p.diff)), Array.from({ length: 200 }, (_, i) => i + 1), 'the pages join without a gap')
+    const added = await fx.add(lastRead, next, id)
+    assert.equal(added.added.length, 1)
+    await fx.service.deleteNoteFromUi(PROFILE, 10, 'repo-1', appPath, false, added.added[0]!.id)
+    await assert.rejects(page(4), /has 3 pages/)
+  }
+  // Reading an edited diff starts over.
+  fx.setDiff(longDiff('y'))
+  await assert.rejects(fx.cli({ action: 'list', contextId, page: 2 }), /Read it again from the start/)
+  await assert.rejects(fx.cli({ action: 'list', contextId: chat, page: 2 }), /Call current again/)
+  await fx.list(contextId)
+  assert.equal((await fx.add(200, 200, contextId)).skipped[0]?.reason, 'page-not-read', 'pages of the earlier diff do not count')
+})
+
+test('a file at its notes limit still says so after it was staged', async t => {
+  const fx = await notebook(t)
+  const text = additions(...Array.from({ length: 100 }, (_, i) => 'line ' + i))
+  fx.setDiff(text)
+  const { contextId } = await fx.current()
+  for (const from of [1, 51]) {
+    await fx.cli({ action: 'add', contextId, notes: Array.from({ length: 50 }, (_, i) => ({ side: 'new', startLine: from + i, endLine: from + i, body: 'Note' })) })
+  }
+  assert.equal((await fx.read()).full, 'file')
+  fx.setWorkingExists(false)
+  fx.setStagedDiff(text)
+  const staged = await fx.read(true)
+  assert.equal(staged.notes.length, 100)
+  assert.equal(staged.full, 'file')
+})
+
+test('a page says when it holds only the start of a very long line', async t => {
+  const fx = await notebook(t)
+  fx.setDiff(additions('const short = 1', 'x'.repeat(60_000) + 'END', ...Array.from({ length: 60 }, () => 'y'.repeat(1000))))
+  const { contextId } = fx.begin()
+  const first = await fx.cli({ action: 'list', contextId }) as PageResult
+  assert.equal(first.truncated, true)
+  assert.doesNotMatch(first.diff, /END/)
+  const last = await fx.cli({ action: 'list', contextId, page: first.pages! }) as PageResult
+  assert.equal(last.truncated, false, 'the other pages are complete')
+})
+
+test('Refresh and Regenerate read a long diff in pages, starting at the range to explain', async t => {
+  const fx = await notebook(t)
+  const text = longDiff()
+  fx.setDiff(text)
+  const { contextId } = fx.begin()
+  await fx.list(contextId)
+  await fx.cli({ action: 'list', contextId, page: 3 })
+  const saved = (await fx.add(200, 200, contextId)).added[0]!
+  const uncovered = (await fx.service.prepareRefresh(10, fx.report, session[0], session[2], { mode: 'uncovered', diffHash: displayedHash(text) })).contextId
+  await fx.list(uncovered)
+  assert.equal((await fx.add(199, 199, uncovered)).skipped[0]?.reason, 'page-not-read')
+  const { contextId: regenerate } = await fx.service.prepareRefresh(10, fx.report, session[0], session[2],
+    { mode: 'regenerate', diffHash: displayedHash(text), noteId: saved.id, revision: saved.revision ?? 0 })
+  await assert.rejects(fx.add(200, 200, regenerate), /Run list refresh-[0-9a-f]{32} 3 first/)
+  assert.equal((await fx.cli({ action: 'list', contextId: regenerate }) as PageResult).page, 3)
+  const result = await fx.cli({ action: 'add', contextId: regenerate, notes: [{ side: 'new', startLine: 200, endLine: 200, body: 'Again' }] }) as { regenerated: GitDiffNote }
+  assert.equal(result.regenerated.body, 'Again')
+})
+
+/** Other files of the workspace that hold this many notes in all, oldest first. */
+async function fillWorkspace(fx: Awaited<ReturnType<typeof notebook>>, count: number, change: (note: GitDiffNote, index: number) => void) {
+  const template = (await fx.add(1)).added[0]!
+  await fx.service.deleteNoteFromUi(PROFILE, 10, 'repo-1', appPath, false, template.id)
+  type Stored = { buckets: Record<string, { repoFolder: string; path: string; staged: boolean; notes: GitDiffNote[] }> }
+  const store = fx.service as unknown as { loadWorkspace(id: string): Promise<Stored>; saveWorkspace(id: string, data: Stored): Promise<void> }
+  const data = await store.loadWorkspace(PROFILE)
+  for (let i = 0; i < count; i++) {
+    const path = `other-${i % 10}.txt`
+    const bucket = data.buckets[fileBucketKey('/repo/demo', path, false)] ??= { repoFolder: '/repo/demo', path, staged: false, notes: [] }
+    const at = new Date(1_700_000_000_000 + i).toISOString()
+    const note: GitDiffNote = { ...template, id: 'n-' + i.toString(16).padStart(16, '0'), createdAt: at, updatedAt: at, thread: [] }
+    change(note, i)
+    bucket.notes.push(note)
+  }
+  await store.saveWorkspace(PROFILE, data)
+  return async () => Object.values((await store.loadWorkspace(PROFILE)).buckets).flatMap(bucket => bucket.notes.map(note => note.id))
+}
+const question = (): GitDiffNote['thread'] => [{ id: 'q-12345678', role: 'user', text: 'Why?', createdAt: '2026-01-01T00:00:00.000Z', status: 'answered' }]
+
+test('at the workspace limit only the oldest explanation of another file makes room, for a note and for a line question', async t => {
+  const fx = await notebook(t)
+  fx.setDiff(additions('one', 'two', 'three'))
+  // The two oldest have a conversation or are questions, so they stay.
+  const ids = await fillWorkspace(fx, MAX_NOTES_PER_WORKSPACE, (note, i) => {
+    if (i === 0) note.thread = question()
+    if (i === 1) note.kind = 'question'
+  })
+  const id = (i: number) => 'n-' + i.toString(16).padStart(16, '0')
+  const mine = (await fx.add(1)).added[0]!
+  const first = await ids()
+  assert.ok(!first.includes(id(2)))
+  for (const kept of [id(0), id(1), id(3), mine.id]) assert.ok(first.includes(kept))
+  const asked = await fx.service.createQuestionFromUi({ ...fx.askInput(), target: { kind: 'line', side: 'new', line: 2, text: '+two' }, question: 'Why?' })
+  asked.release()
+  const second = await ids()
+  assert.ok(!second.includes(id(3)))
+  assert.ok(second.includes(mine.id), 'the file being written keeps its notes')
+  assert.equal(second.length, MAX_NOTES_PER_WORKSPACE)
+})
+
+test('a workspace full of conversations refuses new notes and questions and removes none', async t => {
+  const fx = await notebook(t)
+  fx.setDiff(additions('one', 'two'))
+  const ids = await fillWorkspace(fx, MAX_NOTES_PER_WORKSPACE, note => { note.thread = question() })
+  assert.equal((await fx.read()).full, 'workspace', 'the panel says why')
+  assert.equal((await fx.add(1)).skipped[0]?.reason, 'limit-reached')
+  await assert.rejects(fx.service.createQuestionFromUi({ ...fx.askInput(), target: { kind: 'line', side: 'new', line: 2, text: '+two' }, question: 'Why?' }),
+    /limit has been reached/)
+  assert.equal((await ids()).length, MAX_NOTES_PER_WORKSPACE)
+  // The person reviews one file, also one that Git no longer shows, and clears exactly what they saw.
+  const files = await fx.service.listConversations(PROFILE)
+  assert.deepEqual(files.map(file => file.notes.length), Array<number>(10).fill(50))
+  const { repoFolder, path, staged, notes } = files[3]!
+  const seen = notes.map(note => ({ noteId: note.id, revision: note.revision ?? 0 }))
+  const clear = (list: typeof seen) => fx.service.clearConversations(PROFILE, repoFolder, path, staged, list)
+  await assert.rejects(clear(seen.slice(1)), /Review them again/)
+  await assert.rejects(clear(seen.map((entry, i) => i ? entry : { ...entry, revision: 9 })), /Review them again/)
+  assert.equal((await ids()).length, MAX_NOTES_PER_WORKSPACE)
+  await clear(seen)
+  assert.equal((await ids()).length, MAX_NOTES_PER_WORKSPACE - 50)
+  assert.equal((await fx.read()).full, undefined)
+  assert.equal((await fx.add(1)).added.length, 1)
+})
+
+test('clearing conversations keeps the explanations of that file', async t => {
+  const fx = await notebook(t)
+  fx.setDiff(additions('one', 'two'))
+  const plain = (await fx.add(1)).added[0]!
+  await fx.ask((await fx.add(2)).added[0]!.id)
+  const [file] = await fx.service.listConversations(PROFILE)
+  assert.equal(file!.notes.length, 1)
+  await fx.service.clearConversations(PROFILE, file!.repoFolder, file!.path, file!.staged, file!.notes.map(n => ({ noteId: n.id, revision: n.revision ?? 0 })))
+  assert.deepEqual((await fx.read()).notes.map(n => n.id), [plain.id])
+})
+
+test('a waiting question says when the session that got it is closed', async t => {
+  const fx = await notebook(t)
+  fx.setDiff(additions('one'))
+  await fx.ask((await fx.add(1)).added[0]!.id)
+  assert.equal((await fx.read()).notes[0]!.thread[0]!.sessionClosed, undefined)
+  fx.closedSessions.add(session[0])
+  assert.equal((await fx.read()).notes[0]!.thread[0]!.sessionClosed, true)
+})
+
+test('the helper cannot remove a note with a conversation, and the person still can', async t => {
+  const fx = await notebook(t)
+  fx.setDiff(additions('one', 'two'))
+  const plain = (await fx.add(1)).added[0]!
+  const talked = (await fx.add(2)).added[0]!
+  await fx.ask(talked.id)
+  const { contextId } = await fx.current()
+  for (const extra of [{}, { contextId }]) {
+    await assert.rejects(fx.cli({ action: 'delete', noteId: talked.id, ...extra }), /Only the person can remove it/)
+  }
+  await fx.cli({ action: 'delete', noteId: plain.id })
+  assert.deepEqual((await fx.read()).notes.map(n => n.id), [talked.id])
+  assert.equal(await fx.service.deleteNoteFromUi(PROFILE, 10, 'repo-1', appPath, false, talked.id), true)
 })

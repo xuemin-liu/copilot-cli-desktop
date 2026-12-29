@@ -32,6 +32,7 @@ export async function checkStagedNotes(
     resolveTab: () => ({ ownerId: 'owner', detached: false }),
     tabOwner: () => ({ ownerId: 'owner' }),
     canAccessSharedTab: () => false,
+    sessionExists: () => true,
     resolveRepoFolder: async () => ({ folder, name: 'project' }),
   })
   const request = (value: unknown) => service.handleCliRequest('session', profileId, 'owner', value)

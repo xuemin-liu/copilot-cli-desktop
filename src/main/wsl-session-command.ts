@@ -16,8 +16,10 @@ export function parseSessionCommand(value: unknown): ToolCommand {
       || Object.keys(object).some(key => !keys.includes(key))) throw invalid()
     return object as Record<string, unknown>
   }
-  const tool = fields(value, ['tool']).tool
+  const { tool, caller } = fields(value, ['tool', 'caller'])
   const { kind } = tool as { kind?: unknown } ?? {}
+  // Linux checked only the process of this caller, not its conversation. That is enough for notes and for nothing else.
+  if (caller !== undefined && (caller !== 'process' || kind !== 'git-notes')) throw invalid()
   if (kind === 'desktop') {
     const { command, args, text } = fields(tool, ['kind', 'command', 'args', 'text'])
     if (typeof command !== 'string' || !Array.isArray(args) || args.length > 5

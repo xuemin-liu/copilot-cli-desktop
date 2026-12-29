@@ -368,6 +368,7 @@ and refreshed notes to explain why the code matters first, and for replies to an
   `COPILOT_DESKTOP_GIT_NOTES_HELPER` (`list` with the ID of your request, or `current`), adds focused notes for each
   distinct changed hunk or logical block (up to 50 notes per `add` call, splitting larger diffs across additional calls),
   skips code ranges that already have a current AI note, and leaves source files untouched. Line questions can coexist with AI notes on the same code.
+- **Long diffs are read in pages.** The session is told how many pages there are and can only add notes to pages it has read.
 - **Written for reading without the code.** Each note is asked to say in plain words what behaves differently now, what
   could break or who is affected, and which test or command was run with its result, or “Not tested”. The session that
   made the change knows this best. Another session can only report what it can see.
@@ -403,9 +404,17 @@ and refreshed notes to explain why the code matters first, and for replies to an
   Enter or choose **Confirm & Send**. Ctrl+Enter (Cmd+Enter on Mac) also confirms. Shift+Enter or Alt+Enter starts
   a new line. Esc cancels the question. The same checks apply as for a line question. For other local CLIs and
   detached local Git windows, the AI Note editor offers **Add to prompt** for manual submission.
+- **Keep a draft.** A follow-up you have typed stays on its note while you look at other files.
 - **Waiting for a reply.** A sent question stays pending until the CLI calls the Git notes helper’s `reply` command
   with the thread and question IDs. A reply printed only in the terminal cannot update the panel. If the helper fails,
-  you can ask the same session to retry the helper call or remove the pending question.
+  you can ask the same session to retry the helper call or remove the pending question. If that session's tab is closed,
+  the question says so. Remove it and ask again.
+- **New conversations in WSL.** **Add notes** and **Ask** keep working in the same tab after `/new`, `/clear` or `/cwd`. Browser,
+  terminal and desktop tools still need the original conversation there.
+- **When the limit is reached.** A workspace holds 500 notes and a file 100. A new note then takes the place of the oldest AI
+  note without a conversation in another file. Conversations are never removed for you. If only those are left, the panel
+  says so, and **Review conversations** shows them by file, where you can clear them.
+- **Only you remove a conversation.** The CLI can delete its own explanations when asked, but not a note with questions.
 - **Host and WSL workspaces.** Supported for eligible Host CLI sessions (Copilot, Claude Code, Codex, Antigravity) and
   native WSL Copilot sessions (via the WSL session tools socket relay). Detached Git windows stay disabled for WSL
   sessions.

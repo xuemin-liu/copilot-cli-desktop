@@ -13,6 +13,8 @@ export interface GitNotesBridge {
   gitNotesGet(profileId: string, repoId: string, path: string, staged: boolean, wholeFile?: boolean, threadDiffHash?: string, displayedHash?: string): Promise<import('../main/git-diff-notes.js').GitDiffNotesFileView>
   gitNotesDelete(profileId: string, repoId: string, path: string, staged: boolean, noteId: string): Promise<boolean>
   gitNotesClear(profileId: string, repoId: string, path: string, staged: boolean, selection?: import('../main/git-diff-notes.js').GitNoteClearSelection): Promise<boolean>
+  gitNotesConversations(profileId: string): Promise<import('../main/git-diff-notes.js').GitNoteConversations[]>
+  gitNotesClearConversations(profileId: string, repoFolder: string, path: string, staged: boolean, seen: import('../main/git-diff-notes.js').GitNoteRef[]): Promise<void>
   gitNotesReattach(report: import('../main/git-diff-notes.js').GitDiffContextReport, request: import('../main/git-diff-notes.js').GitNoteReattachment): Promise<void>
   gitNotesDeleteQuestion(profileId: string, repoId: string, path: string, staged: boolean, noteId: string, questionId: string): Promise<boolean>
   gitNotesRequest(report: import('../main/git-diff-notes.js').GitDiffContextReport, tabId: string, refresh?: import('../main/git-note-refresh.js').GitNoteRefreshRequest): Promise<import('../main/git-diff-notes.js').GitNotesRequestOutcome>
@@ -29,6 +31,8 @@ export const gitNotesBridge = ({ ipcRenderer, listen }: DesktopBridgeParts): Git
   gitNotesGet: (profileId, repoId, path, staged, wholeFile, threadDiffHash, displayedHash) => ipcRenderer.invoke('desktop:git-notes-get', profileId, repoId, path, staged, wholeFile, threadDiffHash, displayedHash),
   gitNotesDelete: (profileId, repoId, path, staged, noteId) => ipcRenderer.invoke('desktop:git-notes-delete', profileId, repoId, path, staged, noteId),
   gitNotesClear: (profileId, repoId, path, staged, selection) => ipcRenderer.invoke('desktop:git-notes-clear', profileId, repoId, path, staged, selection),
+  gitNotesConversations: profileId => ipcRenderer.invoke('desktop:git-notes-conversations', profileId),
+  gitNotesClearConversations: (profileId, repoFolder, path, staged, seen) => ipcRenderer.invoke('desktop:git-notes-clear-conversations', profileId, repoFolder, path, staged, seen),
   gitNotesReattach: (report, request) => ipcRenderer.invoke('desktop:git-notes-reattach', report, request),
   gitNotesDeleteQuestion: (profileId, repoId, path, staged, noteId, questionId) => ipcRenderer.invoke('desktop:git-notes-delete-question', profileId, repoId, path, staged, noteId, questionId),
   gitNotesRequest: (report, tabId, refresh) => ipcRenderer.invoke('desktop:git-notes-request', report, tabId, refresh),

@@ -18,7 +18,8 @@ const graphemes = new Intl.Segmenter()
 export type Composer = { state: 'empty' } | { state: 'text'; text: string; cursorAtEnd: boolean; clipped?: true }
 
 /** Commands that only show or change something in the CLI. Everything else that starts with `/` may start a turn. */
-const LOCAL_COMMANDS = new Set(['/usage', '/clear', '/help', '/model', '/status'])
+const LOCAL_COMMANDS = new Set(['/usage', '/clear', '/new', '/help', '/model', '/status'])
+const startsNoTurn = (typed: string | null): boolean => !!typed && (LOCAL_COMMANDS.has(typed.trim()) || /^\/(?:cwd|cd) \S/.test(typed.trim()))
 /** Signs of a running turn in rows joined without the space or the line break where a narrow pane split them: the hint, or
  * the elapsed time before it when the hint itself is cut off. `Ctrl+C to stop` is not one: servers print it. */
 const splitProgress = /(?:esc|ctrl\+c)\s*to\s*interrupt|esc\s*to\s*stop|\((?:\d+[hms]\s*)+[•·]/i
@@ -326,6 +327,12 @@ export class TerminalActivity {
     return this.value === 'idle' ? this.copilotFrame() : null
   }
 
+  /** The same, and also once the screen after a known local command such as `/new` shows the box again. The published activity
+   * waits for the next turn there. */
+  get settledCopilotPrompt(): 'empty' | 'draft' | null {
+    return this.value === null && this.submitted && this.localCommand && this.drawnSinceEnter ? this.copilotFrame() : this.idleCopilotPrompt
+  }
+
   /** Keep the transcript, composer and current controls separate, even on
    * narrow terminals where the sidebar hint is omitted. */
   get copilotInputFrame() {
@@ -562,7 +569,7 @@ export class TerminalActivity {
         // Even when the first idle frame has not arrived, a relay must confirm an empty Enter.
         const trackedEnter = wait !== 'turn' && data === '\r' && this.cli === 'copilot'
         if (idle || trackedEnter || this.submitted === 'redraw' || this.idleBeforeResize || (this.value === null && this.draft) || this.awaitingRedraw) {
-          const command = local || LOCAL_COMMANDS.has(this.typed?.trim() ?? '')
+          const command = local || startsNoTurn(this.typed)
           // An earlier Enter still waiting for its turn is not explained by this command.
           this.localCommand = command && (!this.submitted || this.localCommand)
           this.submitted = trackedEnter && wait === 'redraw' && this.submitted !== 'turn' ? 'redraw' : 'turn'
