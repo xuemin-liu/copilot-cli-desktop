@@ -118,6 +118,11 @@ function fixture() {
     if (action === 'git-questions') {
       fs.writeFileSync(root + '/A.txt', 'Upper\nreturn counter\n')
       fs.writeFileSync(root + '/other.txt', 'Another file\n')
+      for (const name of ['git-note-fixture-a', 'git-note-fixture-b']) {
+        const path = base + '/copilot-home/skills/' + name
+        fs.mkdirSync(path, { recursive: true })
+        fs.writeFileSync(path + '/SKILL.md', '---\nname: ' + name + '\ndescription: Test a Git note follow-up\n---\nReply with a short answer.')
+      }
     }
     git('add', 'A.txt', ...(action === 'git-questions' ? ['other.txt'] : []))
     if (action === 'git-questions') fs.writeFileSync(root + '/other.txt', 'Another file changed\n')
@@ -279,7 +284,7 @@ async function until(check, label, timeout = 30_000) {
   } while (Date.now() < end)
   throw new Error('Timed out waiting for ' + label)
 }
-if (!process.versions.electron) {
+async function runWorkspaceCheck(afterSlash = false) {
   const directory = resolve('test-results/wsl-workspace/run-' + Date.now())
   await mkdir(directory, { recursive: true })
   const env = { ...process.env, DESKTOP_WSL_SMOKE_SECRET: 'should-never-cross', WSLENV: 'DESKTOP_WSL_SMOKE_SECRET/u' }
@@ -297,7 +302,9 @@ if (!process.versions.electron) {
     }
     for (const step of gitPrompts || reviewOnly ? ['open'] : toolsOnly ? ['open', 'restore', 'restricted'] : ['open', 'restore', 'unavailable']) {
       if (step === 'unavailable') linux('move', base, await readFile(join(directory, 'session-id'), 'utf8'))
-      const child = spawn(electron, [fileURLToPath(import.meta.url), name, step, directory, base, model?.port ?? '', phase ?? ''], { env, stdio: 'inherit', windowsHide: true })
+      const args = [fileURLToPath(import.meta.url), name, step, directory, base, model?.port ?? '', phase ?? '']
+      if (afterSlash) args.push('after-slash')
+      const child = spawn(electron, args, { env, stdio: 'inherit', windowsHide: true })
       // Sequential review meetings each start and tear down a private Linux reviewer.
       const timeout = step === 'open' && (reviewOnly || phase === '--meetings') ? 600_000 : model || step === 'open' ? 300_000 : 180_000
       const timer = setTimeout(() => {
@@ -321,9 +328,15 @@ if (!process.versions.electron) {
     }
     if (chatOnly) console.log('PASS: WSL reviewer Chat and direct invitation in ' + name)
     else if (reviewOnly) console.log('PASS: WSL review meetings in ' + name)
+    else if (afterSlash) console.log('PASS: Repeated Git questions after slash completion in ' + name)
     else if (gitPrompts) console.log('PASS: Git diff prompts in ' + name)
     else console.log(toolsOnly ? 'PASS: WSL Copilot session tools in ' + name : 'PASS: WSL workspace, Git, files, terminal, Linux Copilot, restart, restoration and cleanup in ' + name)
   } finally { await model?.close(); linux('cleanup', base) }
+}
+if (!process.versions.electron) {
+  await runWorkspaceCheck()
+  // /new and /clear move away from the launched conversation. Exercise the resumed one in a fresh fixture.
+  if (gitQuestions) await runWorkspaceCheck(true)
 } else {
   const { app, BrowserWindow, dialog } = await import('electron')
   app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
@@ -331,6 +344,7 @@ if (!process.versions.electron) {
   // after --exec in this test process only. Keep the production executable, argv, cwd and Windows env.
   assert.match(temporary, /^\/tmp\/desktop-wsl-\w{6}$/)
   const restricted = phase === 'restricted'
+  const afterSlash = gitQuestions && process.argv[8] === 'after-slash'
   const port = process.argv[6]
   if (port) assert.match(port, /^\d{1,5}$/)
   const provider = port ? ['COPILOT_OFFLINE=true', 'COPILOT_AUTO_UPDATE=false', 'COPILOT_PROVIDER_TYPE=openai',
@@ -956,21 +970,65 @@ if (!process.versions.electron) {
     const { PtySession } = await import('../dist/src/main/pty-session.js')
     const write = PtySession.prototype.write
     const excerpts = []
+    const followUpWrites = []
+    let followUp
     PtySession.prototype.write = function (data, source) {
       if (data.includes('Git panel cursor context')) excerpts.push(data)
+      if (this === followUp) {
+        if (data === '\r') followUpWrites.push('enter')
+        if (data.startsWith('\x1b[200~')) followUpWrites.push('paste')
+      }
       return write.call(this, data, source)
     }
     await click('.workspace-new-session:enabled')
     await click('.input-dialog-actions button[type=submit]:enabled')
     const tab = await until(live, 'Linux Copilot tab', 90_000)
     const output = async () => stripScreen(await ipc('getTabBacklog', tab.id))
+    if (afterSlash) {
+      assert.ok(tab.cliVersion && tab.cliVersion !== WORKFLOW_CLI_VERSION, 'Use a CLI without background workflow polling for this check')
+      await until(async () => (await live())?.screenActivity === 'idle', 'first idle Copilot prompt')
+      await ipc('writeTab', tab.id, 'Prepare the fixture conversation')
+      await until(async () => (await output()).includes('Prepare the fixture conversation'), 'warmup prompt')
+      await ipc('writeTab', tab.id, '\r')
+      await until(async () => (await output()).includes('Fixture prepared.'), 'warmup answer')
+      await ipc('restartTab', tab.id)
+      await until(() => processes().some(p => p.session === '--resume=' + tab.lastSessionId && p.isolated), 'resumed CLI')
+      assert.equal((await until(live, 'resumed tab')).id, tab.id)
+      console.log('Resumed Linux Copilot', tab.cliVersion, 'for Git questions')
+    }
     await click('.session-git-toggle')
     await click('.git-review .primary-button:enabled')
     await click('.git-group[aria-label="Changes"] .git-entry[title^="A.txt"]')
+    if (afterSlash) {
+      const beforeFollowUp = async (session, read) => {
+        const writeKey = key => ipc('writeTab', tab.id, key)
+        // The terminal keeps a rolling backlog. A resize after Add notes can push older output off the front.
+        assert.ok(!/git-note-fixture-b|desktop-side-chat-42/.test(await output()), 'slash markers must be new')
+        await writeKey('/git-note-fixt')
+        await until(async () => (await output()).includes('git-note-fixture-b'), 'fixture slash choices')
+        await writeKey('\x1b[B')
+        await delay(250)
+        await writeKey('\r')
+        await until(async () => (await output()).includes('desktop-side-chat-42'), 'completed slash command')
+        await until(() => session.idleCopilotPrompt === 'empty', 'empty composer after the slash turn')
+        await writeKey('\x1b')
+        // The transient rewind hint can disappear just as the editor opens, starting a new terminal redraw.
+        await until(() => {
+          const frame = session.copilotInputFrame
+          return frame?.empty && !frame.controls.includes('esc again to rewind') && read().draftQuiet
+        }, 'settled composer after Esc')
+        assert.ok(read().awaitingConversation, 'a Down-selected slash command still needs conversation verification after Esc')
+        followUp = session
+      }
+      await checkDiffQuestions(win, tab.id, { beforeFollowUp })
+      assert.deepEqual(followUpWrites, ['paste', 'enter', 'paste', 'enter'])
+      return
+    }
     if (gitQuestions) {
-      return checkDiffQuestions(win, tab.id, [
-        { command: '/new', conversation: true }, { command: '/clear', conversation: true }, { command: '/cwd Nested' },
-      ], () => JSON.parse(linux('conversations', temporary)))
+      return checkDiffQuestions(win, tab.id, {
+        commands: [{ command: '/new', conversation: true }, { command: '/clear', conversation: true }, { command: '/cwd Nested' }],
+        conversations: () => JSON.parse(linux('conversations', temporary)),
+      })
     }
     await click('.git-diff-add')
     await element('.git-diff-cursor')

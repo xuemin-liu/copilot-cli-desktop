@@ -329,6 +329,9 @@ async function handle(request: WslRequest, id: number, checkout?: CheckoutContex
     if (request.op === 'desktop-current' && profileId === 'tools' && relay) {
       return relay.desktopProof().catch(() => 'unavailable')
     }
+    if (request.op === 'git-question-readiness' && profileId === 'tools' && relay) {
+      return Object.keys(request).length === 1 ? relay.gitQuestionReadiness().catch(() => null) : null
+    }
     if (request.op === 'prompt-status' && relay) {
       // Never forward an exception containing Linux event data or filesystem paths.
       try { return await relay.probe(request) } catch { return null }
