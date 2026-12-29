@@ -20,7 +20,7 @@ export function diffQuestionReply(request) {
   }
   // Like a real answer to Explain all changes: list the files, read each one, explain what is open, then save the summary.
   // Asked in the chat, it first picks the repository that Desktop marks as the default.
-  function explainAllReply(chat, content, results) {
+  function explainAllReply(chat, commit, content, results) {
     const done = text => ({ role: 'assistant', content: text })
     const plain = results.map(result => {
       const value = JSON.parse(result)
@@ -33,7 +33,7 @@ export function diffQuestionReply(request) {
       function: { name: windows ? 'powershell' : 'bash', arguments: JSON.stringify({ command, description: 'Explain all test changes in the Git panel' }) } }] })
     if (chat && !results.length) return run(helper + ' targets')
     if (chat && results.length === 1) {
-      const target = plain[0].match(/"targetId":\s*"(target-[0-9a-f]{32})"/)?.[1]
+      const target = plain[0].match(commit ? /"targetId":\s*"(target-[0-9a-f]{32})",\s*"kind":\s*"commit"/ : /"targetId":\s*"(target-[0-9a-f]{32})"/)?.[1]
       return target ? run(helper + ' open ' + target) : done('Explain all failed: ' + plain[0].slice(0, 300))
     }
     if (!chat && !results.length) return run(helper + ' list ' + content.match(/ list (review-[0-9a-f]{32})/)[1])
@@ -48,7 +48,7 @@ export function diffQuestionReply(request) {
         notes: file.ranges.map(range => ({ ...range, title: 'A new test text', body: 'Explained with all changes. Not tested.' })) }), 'add')).join('; '))
     }
     if (later.length === (open.length ? 2 : 0)) {
-      return run(pipe((chat ? 'Asked in the chat' : 'Asked with the button') + ': the test texts changed. Not tested.', 'summary ' + review))
+      return run(pipe((commit ? 'Asked about the last commit' : chat ? 'Asked in the chat' : 'Asked with the button') + ': the test texts changed. Not tested.', 'summary ' + review))
     }
     const saved = later.at(-1).replace(/\s/g, '')
     return done(saved.includes('"saved":true') && saved.includes('"unexplainedChanges":0') ? 'Finished explain-all' : 'Explain all failed: ' + later.at(-1).slice(0, 300))
@@ -58,11 +58,12 @@ export function diffQuestionReply(request) {
   const content = JSON.stringify(messages[index]?.content ?? '')
   const requested = content.match(/ list (notes-[0-9a-f]{32})/)?.[1]
   if (requested) return addNotesReply(requested, messages.slice(index + 1).filter(m => m.role === 'tool').map(m => JSON.stringify(m.content)))
-  const chat = content.includes('Explain all my uncommitted changes in the Git panel')
+  const commit = content.includes('Explain the last commit in the Git panel')
+  const chat = commit || content.includes('Explain all my uncommitted changes in the Git panel')
   if (chat || / list review-[0-9a-f]{32}/.test(content)) {
-    return explainAllReply(chat, content, messages.slice(index + 1).filter(m => m.role === 'tool').map(m => JSON.stringify(m.content)))
+    return explainAllReply(chat, commit, content, messages.slice(index + 1).filter(m => m.role === 'tool').map(m => JSON.stringify(m.content)))
   }
-  const key = content.match(/ask-(?:add|del|context|follow|note|again|next)/g)?.at(-1)
+  const key = content.match(/ask-(?:add|del|context|follow|note|again|next|commit)/g)?.at(-1)
   if (!key && content.includes('Prepare the fixture conversation')) return { role: 'assistant', content: 'Fixture prepared.' }
   if (!key) return
   const done = (text) => ({ role: 'assistant', content: text })
@@ -75,7 +76,8 @@ export function diffQuestionReply(request) {
     !content.includes('COPILOT_DESKTOP_GIT_NOTES_HELPER') || (note && !content.includes('Fixture AI note')) ||
     (key === 'ask-again' && !content.includes('answer-ask-note')) ||
     (key === 'ask-next' && !content.includes('answer-ask-again')) ||
-    (key === 'ask-follow' && !content.includes('answer-ask-add'))) {
+    (key === 'ask-follow' && !content.includes('answer-ask-add')) ||
+    (key === 'ask-commit' && !/, commit [0-9a-f]{12} in /.test(content))) {
     return done('Missing question context for ' + key)
   }
   const windows = process.platform === 'win32'
@@ -88,14 +90,15 @@ export function diffQuestionReply(request) {
 }
 
 /** Real renderer, PTY, Copilot and reply helper. The only model is the loopback fixture above. */
+/** `commitAll` commits every change of the project outside the app. It returns the files that no note could explain before. */
 /** `conversations` lists the IDs that Linux Copilot has stored. The desktop keeps showing the conversation that it launched. */
-export async function checkDiffQuestions(win, tabId, { commands = [], conversations = () => [], beforeFollowUp } = {}) {
+export async function checkDiffQuestions(win, tabId, { commitAll, commands = [], conversations = () => [], beforeFollowUp } = {}) {
   const ui = code => win.webContents.executeJavaScript(code)
   const wait = async (code, label, timeout = 60_000) => {
     for (const end = Date.now() + timeout; Date.now() < end; await delay(100)) {
       if (await ui(code)) return
     }
-    const panel = await ui('document.querySelector(".git-diff-area")?.innerText')
+    const panel = await ui('(document.querySelector(".git-diff-area") ?? document.querySelector(".git-panel"))?.innerText.slice(0, 3000)')
     const reason = await ui('document.querySelector(".git-diff-note-actions button:disabled")?.title')
     const terminal = await ui(`window.copilotDesktop.getTabBacklog(${JSON.stringify(tabId)})`)
     const tail = terminal.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').slice(-650)
@@ -107,12 +110,28 @@ export async function checkDiffQuestions(win, tabId, { commands = [], conversati
     await ui(find(selector) + '.click()')
   }
   const { managedTabs } = await import('../dist/src/main/main-state.js')
-  const { gitNotesReadiness, gitDiffNotes } = await import('../dist/src/main/main-git-notes.js')
+  const { gitNotesReadiness, gitDiffNotes, gitCommitNotes } = await import('../dist/src/main/main-git-notes.js')
   const { notesRequestBlocker } = await import('../dist/src/main/session-task.js')
   await wait(`window.copilotDesktop.getTabBacklog(${JSON.stringify(tabId)}).then(text => text.includes('commands'))`, 'initial Copilot prompt', 90_000)
   const session = managedTabs.get(tabId).session
   const { MEETING_SETTLE_MS, sessionLastOutputAt } = await import('../dist/src/main/main-meeting-delivery.js')
+  // A question can quote an approval prompt. The badge that this can leave stays until a key is pressed. Until then Desktop
+  // only puts a request into the prompt box, and the panel says so.
+  const clearQuotedBadge = async () => {
+    if (session.status !== 'approval-needed') return
+    console.log('Pressing Esc to clear the badge of a quoted approval question')
+    await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tabId)}, '\\x1b')`)
+    await delay(1000)
+  }
   const readiness = () => gitNotesReadiness(tabId, session, () => true, 'inline')
+  const stateNow = () => JSON.stringify({ screen: session.screenDiagnostic, activity: session.activity, status: session.status,
+    composer: session.composer, quietMs: Date.now() - sessionLastOutputAt.get(tabId), readiness: readiness()() })
+  // Ten seconds apart, to tell a slow session from one that Desktop no longer follows.
+  const sessionState = async () => {
+    const first = stateNow()
+    await delay(10_000)
+    return first + '\n10 seconds later: ' + stateNow() + '\n' + plain(await backlog()).slice(-900)
+  }
   const waitForIdle = async (afterSlash = false) => {
     // Read anew each time, as the panel does: the conversation can be another one by then.
     const read = readiness()
@@ -144,7 +163,7 @@ export async function checkDiffQuestions(win, tabId, { commands = [], conversati
     const { projectTools } = await import('../dist/src/main/main.js')
     const profile = await ui('window.copilotDesktop.getState().then(s => s.activeProfileId)')
     const owner = projectTools().gitNotesOwner(tabId, profile)
-    const request = input => gitDiffNotes().handleCliRequest(tabId, profile, owner, input)
+    const request = input => gitCommitNotes().handleCliRequest(tabId, profile, owner, input)
     const { contextId } = await request({ action: 'current' })
     const result = await request({ action: 'add', contextId,
       notes: [{ side: 'new', startLine: 1, body: 'Fixture AI note' }] })
@@ -201,8 +220,10 @@ export async function checkDiffQuestions(win, tabId, { commands = [], conversati
   const { wsl } = await import('../dist/src/main/main.js')
   const [{ repoId, senderId }] = [...service.activeContexts.values()]
   const seen = []
-  const handle = service.handleCliRequest.bind(service)
-  service.handleCliRequest = async (tab, profile, owner, request) => {
+  // What the sessions send arrives here, also when it is about a commit.
+  const requests = gitCommitNotes()
+  const handle = requests.handleCliRequest.bind(requests)
+  requests.handleCliRequest = async (tab, profile, owner, request) => {
     const panel = await ui('!!document.querySelector(".git-panel")?.getBoundingClientRect().width')
     // In WSL the hidden panel has let go of Git by now. This is what used to end the request.
     const panelRead = await wsl.git(profile, senderId, 'status', [profile, repoId])?.then(() => 'open', String)
@@ -224,7 +245,7 @@ export async function checkDiffQuestions(win, tabId, { commands = [], conversati
   assert.deepEqual(seen.map(step => [step.action, step.panel, step.error]), [['list', false, undefined], ['add', false, undefined]])
   assert.ok(seen.every(step => /^notes-[0-9a-f]{32}$/.test(step.id)))
   assert.ok(seen.every(step => step.panelRead === undefined || step.panelRead.includes('git-subscription-missing')), JSON.stringify(seen))
-  service.handleCliRequest = handle
+  requests.handleCliRequest = handle
   await click('.session-git-toggle')
   await wait(entries + '.length > 1', 'file list again')
   await ui(`${entries}[${clicked}].click()`)
@@ -267,7 +288,10 @@ export async function checkDiffQuestions(win, tabId, { commands = [], conversati
     })()`)
     await wait(`!!${answered}.querySelector('.git-diff-note-ask-form button:first-child:enabled')`, 'Ask after ' + command)
     await ui(`${answered}.querySelector('.git-diff-note-ask-form button:first-child').click()`)
-    await wait(answers + ' === ' + (count + 1), 'inline answer after ' + command)
+    const asked = stateNow()
+    await wait(answers + ' === ' + (count + 1), 'inline answer after ' + command).catch(async error => {
+      throw Error(error.message + '\nWhen asked: ' + asked + '\nNow: ' + await sessionState())
+    })
     // Copilot stores a new conversation with its first message.
     for (const end = Date.now() + 30_000; conversation && conversations().every(id => before.includes(id)); await delay(1000)) {
       assert.ok(Date.now() < end, command + ' started no other conversation\n' + plain(await backlog()).slice(-400))
@@ -276,16 +300,12 @@ export async function checkDiffQuestions(win, tabId, { commands = [], conversati
     // This thread quotes an approval question. In a new conversation the badge that this can leave stays until a key is pressed.
     for (const end = Date.now() + 60_000; session.screenActivity !== 'idle' || session.composer?.state !== 'empty'
       || Date.now() - sessionLastOutputAt.get(tabId) < 2000; await delay(200)) {
-      assert.ok(Date.now() < end, 'no idle prompt after the answer to ' + command)
+      if (Date.now() >= end) assert.fail('no idle prompt after the answer to ' + command + ' ' + await sessionState())
     }
-    if (session.status === 'approval-needed') {
-      console.log('Pressing Esc to clear the badge of a quoted approval question')
-      await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tabId)}, '\\x1b')`)
-      await delay(1000)
-    }
+    await clearQuotedBadge()
     await waitForIdle()
     seen.length = 0
-    service.handleCliRequest = async (tab, profile, owner, request) => {
+    requests.handleCliRequest = async (tab, profile, owner, request) => {
       const step = { action: request.action }
       seen.push(step)
       try { return await handle(tab, profile, owner, request) } catch (error) { step.error = String(error); throw error }
@@ -296,7 +316,7 @@ export async function checkDiffQuestions(win, tabId, { commands = [], conversati
       || Date.now() - sessionLastOutputAt.get(tabId) < 2000; await delay(200)) {
       assert.ok(Date.now() < end, 'Add notes after ' + command + ' ' + JSON.stringify(seen) + '\n' + plain(await backlog()).slice(-600))
     }
-    service.handleCliRequest = handle
+    requests.handleCliRequest = handle
     assert.deepEqual(seen, [{ action: 'list' }, { action: 'add' }])
     console.log('Ask and Add notes work after', command)
   }
@@ -308,20 +328,23 @@ export async function checkDiffQuestions(win, tabId, { commands = [], conversati
   const summary = 'document.querySelector(".git-notes-summary-text")?.textContent ?? ""'
   const explainAll = async (label, start, first) => {
     await waitForIdle()
+    await clearQuotedBadge()
+    await waitForIdle()
     seen.length = 0
-    service.handleCliRequest = async (tab, profile, owner, request) => {
+    requests.handleCliRequest = async (tab, profile, owner, request) => {
       const step = { action: request.action }
       seen.push(step)
       try { return await handle(tab, profile, owner, request) } catch (error) { step.error = String(error); throw error }
     }
     await start()
+    const messages = '[...document.querySelectorAll(".git-panel .git-message")].map(node => node.textContent).join(" | ")'
     await click('.session-git-toggle')
     await wait('!document.querySelector(".git-panel")?.getBoundingClientRect().width', 'hidden Git panel')
     for (const end = Date.now() + 120_000; !seen.some(step => step.action === 'summary') || (session.screenActivity ?? session.activity) !== 'idle'
       || Date.now() - sessionLastOutputAt.get(tabId) < 2000; await delay(200)) {
-      assert.ok(Date.now() < end, 'Explain all changes ' + label + ' ' + JSON.stringify(seen) + '\n' + plain(await backlog()).slice(-900))
+      if (Date.now() >= end) assert.fail('Explain all changes ' + label + ' ' + JSON.stringify(seen) + '\nThe panel said: ' + await ui(messages) + '\n' + await sessionState())
     }
-    service.handleCliRequest = handle
+    requests.handleCliRequest = handle
     assert.deepEqual(seen.filter(step => step.error), [])
     assert.deepEqual(seen.slice(0, first.length).map(step => step.action), first)
     assert.ok(!seen.some(step => step.action === 'current'), 'no open diff is needed')
@@ -346,4 +369,36 @@ export async function checkDiffQuestions(win, tabId, { commands = [], conversati
   await ui(binary + '.querySelector("button").click()')
   await wait(`!!document.querySelector('.git-entry-selected[title^="logo.bin"]')`, 'the listed file opens')
   console.log('Files without an explanation are listed with the reason and open with a click')
+
+  // Commit everything. The notes move to the commit. Only a file that could not be read before it was committed is still open.
+  await waitForIdle()
+  const unread = commitAll()
+  await ui('[...document.querySelectorAll(".git-panel [role=tab]")].find(node => /history/i.test(node.textContent)).click()')
+  await wait('document.querySelector(".git-log-subject")?.textContent === "Commit of the notes check"', 'the new commit in History')
+  await click('.git-log-subject')
+  await wait(`!!document.querySelector('.git-commit-details .git-notes-coverage') && ${JSON.stringify(JSON.stringify(unread))} === JSON.stringify([...document.querySelectorAll('.git-commit-details .git-notes-missing li')]
+    .filter(node => node.textContent.includes('not explained')).map(node => node.querySelector('button').textContent))`, 'the earlier notes explain the commit')
+  console.log('The notes came along with the commit:', await ui('document.querySelector(".git-commit-details .git-notes-coverage").textContent'))
+  await ui('[...document.querySelectorAll(".git-commit-file")].find(node => /^a\\.txt$/i.test(node.textContent)).click()')
+  const moved = `[...document.querySelectorAll('.git-commit-details .git-diff-note')].find(node => node.textContent.includes('The answer is 42 higher'))`
+  await wait('!!' + moved, 'a note on the diff of the commit')
+  await ui(`[...${moved}.querySelectorAll('.git-diff-note-actions button')].find(node => /ask|follow/i.test(node.textContent)).click()`)
+  await wait(`!!${moved}.querySelector('.git-diff-note-ask-form textarea')`, 'question editor on the commit')
+  await ui(`(() => {
+    const area = ${moved}.querySelector('.git-diff-note-ask-form textarea')
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(area, 'Please explain ask-commit')
+    area.dispatchEvent(new Event('input', { bubbles: true }))
+  })()`)
+  await wait(`!!${moved}.querySelector('.git-diff-note-ask-form button:first-child:enabled')`, 'Ask on the commit')
+  // The CLI redraws its Git status after the commit. Asked during that, Desktop offers Retry.
+  await waitForIdle()
+  await ui(`${moved}.querySelector('.git-diff-note-ask-form button:first-child').click()`)
+  await wait(`${moved}?.textContent.includes('answer-ask-commit')`, 'inline answer on the commit')
+  console.log('A question about a note of the commit is answered inline')
+  await explainAll('with the button', () => click('.git-commit-details .git-notes-explain-all:enabled'), unread.length ? ['list', 'list', 'add', 'summary'] : ['list', 'summary'])
+  await explainAll('about the last commit', async () => {
+    await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tabId)}, 'Explain the last commit in the Git panel')`)
+    await delay(800)
+    await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tabId)}, '\\r')`)
+  }, ['targets', 'open', 'summary'])
 }

@@ -106,6 +106,12 @@ export function gitDiffReadArgs([profileId, repoId, entryId, staged, wholeFile]:
   return [profileIdArg(profileId), repoIdArg(repoId), entryId, staged, wholeFile === true] as const
 }
 
+export function gitCommitNotesReadArgs([profileId, repoId, oid, path, wholeFile]: unknown[]) {
+  if (typeof path !== 'string' || !path || path.includes('\0') || path.length > 32_767) throw new Error('Invalid file path')
+  if (typeof wholeFile !== 'boolean') throw new Error('Invalid diff view')
+  return [profileIdArg(profileId), repoIdArg(repoId), commitOid(oid), path, wholeFile] as const
+}
+
 export function registerGitIpc(deps: GitIpcDeps): void {
   const watched = new Set<number>()
   const guard = (event: GitIpcEvent, profileId: unknown): GitService => {

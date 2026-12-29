@@ -175,10 +175,12 @@ interface InspectionSource {
   runner: Pick<GitRunner, 'run'>
   root: string
   signal: AbortSignal
+  /** Reads the whole file with its changes, where that is not the one of the working tree or the index. */
+  wholeArgs?: string[]
 }
 
 export async function inspectNotesDiff(
-  view: GitDiffView, { entry, runner, root, signal }: InspectionSource, staged: boolean, wholeFile: boolean,
+  view: GitDiffView, { entry, runner, root, signal, wholeArgs }: InspectionSource, staged: boolean, wholeFile: boolean,
 ): Promise<GitNotesDiff> {
   const withhold = (withheldReason: GitNotesWithheldReason | null): GitNotesDiff => ({ ...view, withheldReason, redactedKeys: [] })
   if (looksSensitivePath(view.path) || (entry.originalPath && looksSensitivePath(entry.originalPath))) return withhold('sensitive-path')
@@ -194,7 +196,7 @@ export async function inspectNotesDiff(
     } else {
       const stop = new AbortController()
       const result = await runner.run({
-        cwd: root, args: diffArgs({ path: view.path, alsoPath: entry.originalPath, staged, wholeFile: true }),
+        cwd: root, args: wholeArgs ?? diffArgs({ path: view.path, alsoPath: entry.originalPath, staged, wholeFile: true }),
         signal: AbortSignal.any([signal, stop.signal]), captureStdout: false, maxStdoutBytes: MAX_INSPECTION_BYTES,
         onOutput(stream, text) {
           if (stream !== 'stdout' || stop.signal.aborted) return

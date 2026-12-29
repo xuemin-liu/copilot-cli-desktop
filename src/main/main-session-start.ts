@@ -61,7 +61,7 @@ import {
 import { lastFocusedWorkspaceTab } from './main-tool-windows.js'
 import { observe } from './main-workspaces.js'
 import { coldCatalogTabs } from './main-session-catalog.js'
-import { gitDiffNotesService } from './main-git-notes.js'
+import { gitNotesStores } from './main-git-notes.js'
 import { assertMainWindowSender } from './main-file-tabs.js'
 import {
   codexStartupUpdateAbort,
@@ -165,7 +165,7 @@ export function activateWorkspace(folder: string | WslLocation, options: { gener
       unrestoredProfileTabs.delete(evicted.id)
       lastFocusedWorkspaceTab.delete(evicted.id)
       observe(projectToolService?.removeProject(evicted.id) ?? Promise.resolve(), `Could not clean up the workspace ${evicted.name}`)
-      observe(gitDiffNotesService ? gitDiffNotesService.removeWorkspace(evicted.id) : removeWorkspaceGitDiffNotes(app.getPath('userData'), evicted.id), `Could not clean up diff notes for ${evicted.name}`)
+      observe(gitNotesStores ? gitNotesStores.removeWorkspace(evicted.id) : removeWorkspaceGitDiffNotes(app.getPath('userData'), evicted.id), `Could not clean up diff notes for ${evicted.name}`)
       void writeAppLog(`The workspace ${evicted.name} (${workspaceLabel(evicted)}) was dropped to make room for ${typeof folder === 'string' ? folder : folder.root}; it had no sessions or tools.`).catch(() => {})
     },
   })

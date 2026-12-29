@@ -31,7 +31,10 @@ import {
 import { activeWorkspaceRegularTabId } from './main-tool-windows.js'
 import {
   assertGitNotesSender,
+  gitCommitNotes,
+  gitDiffContextAt,
   gitDiffNotes,
+  gitNotesAt,
   gitNotesReadiness,
   gitNotesRepo,
   gitNotesRequests,
@@ -147,10 +150,11 @@ export function registerGitNoteIpc(): void {
     }
   })
 
-  // Everything uncommitted in one repository. Nothing has to be selected or open in the panel.
-  ipcMain.handle('desktop:git-notes-explain-all', async (event, profileId: unknown, repoId: unknown, toolTabId: unknown, tabId: unknown): Promise<GitNotesRequestOutcome> => {
+  // Everything uncommitted in one repository, or everything in one commit. Nothing has to be selected or open in the panel.
+  ipcMain.handle('desktop:git-notes-explain-all', async (event, profileId: unknown, repoId: unknown, toolTabId: unknown, tabId: unknown, subject?: unknown): Promise<GitNotesRequestOutcome> => {
     const pid = assertGitNotesSender(event, profileId)
-    const rid = validGitRepoId(repoId)
+    const { repoId: rid, oid } = gitNotesAt(pid, repoId)
+    if (oid !== null && (typeof subject !== 'string' || subject.length > 10_000)) throw new Error('Invalid notes request')
     if (!isSessionTabId(tabId) || typeof toolTabId !== 'string' || !/^[a-f0-9-]{36}$/.test(toolTabId)) throw new Error('Invalid notes request')
     const refused = (message: string): GitNotesRequestOutcome => ({ result: 'refused', message })
     const tab = tabsState.tabs.find(candidate => candidate.id === tabId && candidate.workspaceProfileId === pid)
@@ -175,10 +179,16 @@ export function registerGitNoteIpc(): void {
     gitNotesRequests.add(tabId)
     let revoke: (() => void) | undefined
     try {
-      const prepared = gitDiffNotes().prepareReview({ sessionId: tabId, ownerId, profileId: pid, toolTabId,
-        target: { kind: 'uncommitted', repoFolder: repo.folder, repoName: repo.name } })
+      const about = { repoFolder: repo.folder, repoName: repo.name }
+      const commit = oid === null ? undefined : { oid, subject: subject as string }
+      const notes = commit ? await gitCommitNotes().prepare(pid, event.sender.id, rid, commit.oid) : gitDiffNotes()
+      // Bringing earlier notes along reads Git, so the session can be another one by now.
+      if (commit && (managedTabs.get(tabId)?.session !== session || !projectTools().hasGitNotesBridge(tabId) ||
+        projectTools().gitNotesOwner(tabId, pid) !== ownerId)) return refused('The session changed. Check it and try again.')
+      const prepared = notes.prepareReview({ sessionId: tabId, ownerId, profileId: pid, toolTabId,
+        target: commit ? { kind: 'commit', ...commit, ...about } : { kind: 'uncommitted', ...about } })
       revoke = prepared.revoke
-      const prompt = composeExplainAllPrompt({ reviewId: prepared.contextId, repoName: repo.name, folder: repo.folder, wsl: Boolean(tab.wslDistro) })
+      const prompt = composeExplainAllPrompt({ reviewId: prepared.contextId, repoName: repo.name, folder: repo.folder, commit, wsl: Boolean(tab.wslDistro) })
       if (detached) {
         revoke = undefined
         return { result: 'paste', reason: 'detached', prompt }
@@ -196,11 +206,19 @@ export function registerGitNoteIpc(): void {
     }
   })
 
-  ipcMain.handle('desktop:git-notes-overview', (event, profileId: unknown, repoId: unknown) =>
-    gitDiffNotes().overview(assertGitNotesSender(event, profileId), event.sender.id, validGitRepoId(repoId)))
+  ipcMain.handle('desktop:git-notes-overview', async (event, profileId: unknown, repoId: unknown) => {
+    const pid = assertGitNotesSender(event, profileId)
+    const at = gitNotesAt(pid, repoId)
+    // Opening a commit is the moment when notes from before the commit come along.
+    const notes = at.oid ? await gitCommitNotes().prepare(pid, event.sender.id, at.repoId, at.oid) : at.notes
+    return notes.overview(pid, event.sender.id, at.repoId)
+  })
 
-  ipcMain.handle('desktop:git-notes-clear-summary', (event, profileId: unknown, repoId: unknown) =>
-    gitDiffNotes().clearSummary(assertGitNotesSender(event, profileId), event.sender.id, validGitRepoId(repoId)))
+  ipcMain.handle('desktop:git-notes-clear-summary', (event, profileId: unknown, repoId: unknown) => {
+    const pid = assertGitNotesSender(event, profileId)
+    const at = gitNotesAt(pid, repoId)
+    return at.notes.clearSummary(pid, event.sender.id, at.repoId)
+  })
 
   ipcMain.handle('desktop:git-line-ask', async (event, report: unknown, tabId: unknown, anchor: unknown, question: unknown): Promise<GitLineAskOutcome> => {
     const asked = validGitDiffContext(event, report)
@@ -253,16 +271,20 @@ export function registerGitNoteIpc(): void {
       const target = clearTarget as { profileId?: unknown; toolTabId?: unknown }
       const profileId = assertGitNotesSender(event, target.profileId)
       if (typeof target.toolTabId !== 'string' || !/^[a-f0-9-]{36}$/.test(target.toolTabId)) return
-      gitDiffNotes().reportDiffContext(event.sender.id, null, { profileId, toolTabId: target.toolTabId })
+      gitCommitNotes().reportDiffContext(event.sender.id, null, { profileId, toolTabId: target.toolTabId }, null)
       return
     }
-    gitDiffNotes().reportDiffContext(event.sender.id, validGitDiffContext(event, report))
+    const { asked, oid } = gitDiffContextAt(event, report)
+    gitCommitNotes().reportDiffContext(event.sender.id, asked, asked, oid)
   })
 
-  ipcMain.handle('desktop:git-notes-get', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, wholeFile?: unknown, threadDiffHash?: unknown, displayedHash?: unknown) => {
+  ipcMain.handle('desktop:git-notes-get', async (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, wholeFile?: unknown, threadDiffHash?: unknown, displayedHash?: unknown) => {
     const pid = assertGitNotesSender(event, profileId)
     if (typeof staged !== 'boolean') throw new Error('Invalid diff side')
-    return gitDiffNotes().getFileNotes(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged, wholeFile === true,
+    const at = gitNotesAt(pid, repoId), file = validGitFilePath(path)
+    // The files of a large commit are only counted on request, so its overview may not have brought the earlier notes along.
+    if (at.oid && threadDiffHash === undefined) await gitCommitNotes().prepare(pid, event.sender.id, at.repoId, at.oid, file)
+    return at.notes.getFileNotes(pid, event.sender.id, at.repoId, file, staged, wholeFile === true,
       typeof threadDiffHash === 'string' && /^[0-9a-f]{64}$/.test(threadDiffHash) ? threadDiffHash : undefined,
       typeof displayedHash === 'string' ? displayedHash : undefined)
   })
@@ -270,7 +292,8 @@ export function registerGitNoteIpc(): void {
   ipcMain.handle('desktop:git-notes-delete', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, noteId: unknown) => {
     const pid = assertGitNotesSender(event, profileId)
     if (typeof staged !== 'boolean' || typeof noteId !== 'string') throw new Error('Invalid note request')
-    return gitDiffNotes().deleteNoteFromUi(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged, noteId)
+    const at = gitNotesAt(pid, repoId)
+    return at.notes.deleteNoteFromUi(pid, event.sender.id, at.repoId, validGitFilePath(path), staged, noteId)
   })
 
   ipcMain.handle('desktop:git-notes-reattach', (event, report: unknown, request: unknown) =>
@@ -294,11 +317,12 @@ export function registerGitNoteIpc(): void {
   ipcMain.handle('desktop:git-notes-delete-question', (event, profileId: unknown, repoId: unknown, path: unknown, staged: unknown, noteId: unknown, questionId: unknown) => {
     const pid = assertGitNotesSender(event, profileId)
     if (typeof staged !== 'boolean' || typeof noteId !== 'string' || typeof questionId !== 'string') throw new Error('Invalid question request')
-    return gitDiffNotes().deleteQuestionFromUi(pid, event.sender.id, validGitRepoId(repoId), validGitFilePath(path), staged, noteId, questionId)
+    const at = gitNotesAt(pid, repoId)
+    return at.notes.deleteQuestionFromUi(pid, event.sender.id, at.repoId, validGitFilePath(path), staged, noteId, questionId)
   })
 
   ipcMain.handle('desktop:git-notes-ask', async (event, request: unknown): Promise<GitNoteAskOutcome> => {
-    const asked = validGitDiffContext(event, request)
+    const { asked, notes } = gitDiffContextAt(event, request)
     const { tabId, question, target, diffHash, staged, wholeFile } = request as GitNoteAskRequest
     if (!isSessionTabId(tabId) || typeof staged !== 'boolean' || typeof wholeFile !== 'boolean' ||
       typeof diffHash !== 'string' || !/^[0-9a-f]{64}$/.test(diffHash)) throw new Error('Invalid note question request')
@@ -323,7 +347,6 @@ export function registerGitNoteIpc(): void {
     projectTools().refreshConnections()
     const ownerId = projectTools().gitNotesOwner(tabId, profileId)
     if (!ownerId || !projectTools().hasGitNotesBridge(tabId)) return refuse('This session has no active Git notes bridge.')
-    const notes = gitDiffNotes()
     const sameTab = () => notes.tabShows(tabId, ownerId, senderId, asked, detached)
     const sameOwner = () => ownsActiveSession(event, tabId, profileId) && projectTools().gitNotesOwner(tabId, profileId) === ownerId
     if (!sameTab()) return refuse('This Git tab changed. Check the displayed diff and retry.')
@@ -362,7 +385,7 @@ export function registerGitNoteIpc(): void {
           return refuse('The session, question or diff changed. Check the selection and retry.')
         }
         const prompt = composeNoteQuestionPrompt({
-          repoName: created.repoName, folder: repoFolder, path, staged, noteId: note.id, questionId,
+          repoName: created.repoName, folder: repoFolder, path, staged, commit: notes.commitId, noteId: note.id, questionId,
           side: note.side, startLine: note.startLine, endLine: note.endLine, title: note.title, noteBody: note.body,
           excerpt: created.excerpt, sensitive: created.sensitive, withheldReason: created.withheldReason,
           question: created.question, wsl: !!tab.wslDistro,

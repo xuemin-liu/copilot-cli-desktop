@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdir, readFile, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { writeFileAtomic } from './atomic-file.js'
 import { diffChangeSignature, diffFingerprintText, MAX_RENDERED_LINES, numberDiffLines, type NumberedDiffLine } from './git-diff-lines.js'
 import { agreesWithWhole, coversChangesOnly, GitNoteEvidence, GitNoteRows, type GitNoteFingerprint, type NoteLocation } from './git-note-anchors.js'
@@ -163,6 +163,8 @@ export type GitDiffNotesRequest =
   | { action: 'summary'; contextId: string; text: string }
 
 export interface GitDiffNotesChangedEvent {
+  /** The commit that the note belongs to. Absent for uncommitted changes. */
+  commit?: string
   /** Only a question or reply changed on this already verified display. */
   threadDiffHash?: string | undefined
   profileId: string
@@ -174,6 +176,10 @@ export interface GitDiffNotesChangedEvent {
 
 export interface GitDiffNotesDeps extends GitNotesReadsDeps {
   userData: string
+  /** Set for the notes of one commit, which have a file of their own. The commit is the same in every worktree that shows it. */
+  commit?: { oid: string; reads: GitNotesReads }
+  /** The latest commits of a repository, newest first, for `targets`. */
+  readCommits?(profileId: string, senderId: number, repoId: string, limit: number): Promise<{ oid: string; subject: string }[]>
   resolveTab(profileId: string, toolTabId: string, senderId: number): { ownerId: string | undefined; detached: boolean } | null
   /** Who owns a Git tab, whichever window shows it and whether it is hidden. Null once it is closed. */
   tabOwner(profileId: string, toolTabId: string): { ownerId: string | undefined } | null
@@ -210,6 +216,7 @@ const REVIEW_ID_RE = /^review-[0-9a-f]{32}$/
 const REVIEW_FILE_ID_RE = /^(review-[0-9a-f]{32})\.([1-9]\d{0,3})$/
 const TARGET_ID_RE = /^target-[0-9a-f]{32}$/
 const MAX_TARGETS = 20
+const MAX_RECENT_COMMITS = 10
 /** The helpers give up after 30 seconds. What was not looked at by then is reported as such. */
 const REVIEW_READ_MS = 18_000
 const PANEL_READ_MS = 120_000
@@ -339,9 +346,15 @@ export function gitDiffNotesStorePath(userData: string, profileId: string): stri
   return join(userData, 'git-diff-notes', `${hashText(profileId)}.json`)
 }
 
+/** The notes on commits of a workspace, one file for each commit. */
+export function gitCommitNotesFolder(userData: string, profileId: string): string {
+  return join(userData, 'git-diff-notes', `${hashText(profileId)}-commits`)
+}
+
 /** Unconditional on-disk cleanup when a workspace is removed or evicted before `GitDiffNotesService` is instantiated. */
 export async function removeWorkspaceGitDiffNotes(userData: string, profileId: string): Promise<void> {
   await rm(gitDiffNotesStorePath(userData, profileId), { force: true }).catch(() => undefined)
+  await rm(gitCommitNotesFolder(userData, profileId), { recursive: true, force: true }).catch(() => undefined)
 }
 
 export function fileBucketKey(repoFolder: string, path: string, staged: boolean): string {
@@ -556,13 +569,12 @@ export function parseGitNotesRequest(value: unknown): GitDiffNotesRequest {
 }
 
 export class GitDiffNotesService {
-  private readonly dir: string
   private readonly cache = new Map<string, StoredWorkspaceNotes>()
   private readonly queues = new Map<string, Promise<unknown>>()
   private readonly activeContexts = new Map<string, ActiveDiffContext>()
   private readonly sessionContexts = new Map<string, Map<string, SessionDiffContext>>()
   private readonly requests = new Map<string, NotesRequest>()
-  private readonly reads: GitNotesReads
+  readonly reads: GitNotesReads
   // These guards live only for the duration of an IPC send, including the wait for a paste echo.
   private readonly sending = new Set<string>()
   /** What `targets` offered to a session. It picks one of these and never names a folder itself. */
@@ -570,12 +582,27 @@ export class GitDiffNotesService {
   private contextSeq = 0
 
   constructor(private readonly deps: GitDiffNotesDeps) {
-    this.dir = join(deps.userData, 'git-diff-notes')
-    this.reads = new GitNotesReads(deps)
+    this.reads = deps.commit?.reads ?? new GitNotesReads(deps)
   }
 
   private storePath(profileId: string): string {
-    return gitDiffNotesStorePath(this.deps.userData, profileId)
+    const { userData, commit } = this.deps
+    return commit ? join(gitCommitNotesFolder(userData, profileId), `${commit.oid}.json`) : gitDiffNotesStorePath(userData, profileId)
+  }
+
+  get commitId(): string | undefined { return this.deps.commit?.oid }
+
+  /** What a repository is called in the store. The file of a commit serves every folder that has the commit. */
+  private home(repoFolder: string): string {
+    return this.deps.commit ? 'commit' : repoFolder
+  }
+
+  private bucketKey(repoFolder: string, path: string, staged: boolean): string {
+    return fileBucketKey(this.home(repoFolder), path, staged)
+  }
+
+  private changed(event: GitDiffNotesChangedEvent): void {
+    this.deps.onChanged?.(this.deps.commit ? { ...event, commit: this.deps.commit.oid } : event)
   }
 
   private enqueue<T>(profileId: string, work: () => Promise<T>): Promise<T> {
@@ -650,8 +677,9 @@ export class GitDiffNotesService {
   }
 
   private async saveWorkspace(profileId: string, data: StoredWorkspaceNotes): Promise<void> {
-    await mkdir(this.dir, { recursive: true, mode: 0o700 })
-    await writeFileAtomic(this.storePath(profileId), JSON.stringify(data, null, 2))
+    const path = this.storePath(profileId)
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+    await writeFileAtomic(path, JSON.stringify(data, null, 2))
     this.cache.set(profileId, this.cloneWorkspace(data))
   }
 
@@ -882,8 +910,8 @@ export class GitDiffNotesService {
   private async reconcile(data: StoredWorkspaceNotes, snapshot: AuthoritativeDiffSnapshot): Promise<ReconciledNotes> {
     const { profileId, senderId, repoId, repoFolder, staged, status, viewDiff } = snapshot
     const { path } = viewDiff
-    const key = fileBucketKey(repoFolder, path, staged)
-    const otherKey = fileBucketKey(repoFolder, path, !staged)
+    const key = this.bucketKey(repoFolder, path, staged)
+    const otherKey = this.bucketKey(repoFolder, path, !staged)
     const target = data.buckets[key] ?? { repoFolder, path, staged, notes: [] }
     const other = data.buckets[otherKey]
     const present = !!findEntryOnSide(status, path, !staged)
@@ -1003,8 +1031,8 @@ export class GitDiffNotesService {
       const repo = await this.deps.resolveRepoFolder(profileId, senderId, repoId)
       if (!repo) return { repoFolder: '', path, staged, notes: [], withheldReason: null }
       const data = await this.loadWorkspace(profileId)
-      const other = data.buckets[fileBucketKey(repo.folder, path, !staged)]
-      const key = fileBucketKey(repo.folder, path, staged)
+      const other = data.buckets[this.bucketKey(repo.folder, path, !staged)]
+      const key = this.bucketKey(repo.folder, path, staged)
       const current = data.buckets[key]?.notes
       // A question just verified this diff. Re-reading Git here would put another scan
       // ahead of the helper reply in this queue. Never use this shortcut to prepare a send.
@@ -1076,7 +1104,7 @@ export class GitDiffNotesService {
     if (!Array.isArray(seen) || !seen.length) throw new Error('Invalid conversations.')
     return this.enqueue(profileId, async () => {
       const data = await this.loadWorkspace(profileId)
-      const key = fileBucketKey(repoFolder, path, staged)
+      const key = this.bucketKey(repoFolder, path, staged)
       const bucket = data.buckets[key]
       const shown = bucket?.notes.filter(n => n.kind || n.thread.length) ?? []
       if (!bucket || shown.length !== seen.length || shown.some((n, i) => seen[i]?.noteId !== n.id || seen[i]?.revision !== (n.revision ?? 0))) {
@@ -1086,7 +1114,7 @@ export class GitDiffNotesService {
       bucket.notes = bucket.notes.filter(n => !shown.includes(n))
       if (!bucket.notes.length) delete data.buckets[key]
       await this.saveWorkspace(profileId, data)
-      this.deps.onChanged?.({ profileId, repoFolder, path, staged })
+      this.changed({ profileId, repoFolder, path, staged })
     })
   }
 
@@ -1097,7 +1125,7 @@ export class GitDiffNotesService {
       const repo = await this.deps.resolveRepoFolder(profileId, senderId, repoId)
       if (!repo) return false
       const data = await this.loadWorkspace(profileId)
-      const key = fileBucketKey(repo.folder, path, staged)
+      const key = this.bucketKey(repo.folder, path, staged)
       const bucket = data.buckets[key]
       if (!bucket) return false
       this.assertRemovable(bucket.notes, noteId)
@@ -1106,7 +1134,7 @@ export class GitDiffNotesService {
       if (bucket.notes.length === before) return false
       if (bucket.notes.length === 0) delete data.buckets[key]
       await this.saveWorkspace(profileId, data)
-      this.deps.onChanged?.({ profileId, repoFolder: repo.folder, path, staged })
+      this.changed({ profileId, repoFolder: repo.folder, path, staged })
       return true
     })
   }
@@ -1161,14 +1189,14 @@ export class GitDiffNotesService {
       if (moving) {
         if (target.notes.length >= MAX_NOTES_PER_FILE) throw new Error('The notes limit for this file has been reached.')
         source.splice(source.indexOf(note), 1)
-        if (!source.length) delete data.buckets[fileBucketKey(repoFolder, path, sourceStaged)]
-        data.buckets[fileBucketKey(repoFolder, path, staged)] = target
+        if (!source.length) delete data.buckets[this.bucketKey(repoFolder, path, sourceStaged)]
+        data.buckets[this.bucketKey(repoFolder, path, staged)] = target
         target.notes.push(note)
       }
       Object.assign(note, range, { side, startLine, endLine, stale: false, unanchored: false, updatedAt: new Date().toISOString() })
       advanceRevision(note, true)
       await this.saveWorkspace(profileId, data)
-      this.deps.onChanged?.({ profileId, repoFolder, path, staged })
+      this.changed({ profileId, repoFolder, path, staged })
     })
   }
 
@@ -1179,7 +1207,7 @@ export class GitDiffNotesService {
       if (!repo) return false
       const data = await this.loadWorkspace(profileId)
       const sourceStaged = selection?.leftovers ? !staged : staged
-      const key = fileBucketKey(repo.folder, path, sourceStaged)
+      const key = this.bucketKey(repo.folder, path, sourceStaged)
       const bucket = data.buckets[key]
       if (!bucket) return false
       this.assertRemovable(bucket.notes)
@@ -1197,7 +1225,7 @@ export class GitDiffNotesService {
       }
       delete data.buckets[key]
       await this.saveWorkspace(profileId, data)
-      this.deps.onChanged?.({ profileId, repoFolder: repo.folder, path, staged: sourceStaged })
+      this.changed({ profileId, repoFolder: repo.folder, path, staged: sourceStaged })
       return true
     })
   }
@@ -1255,7 +1283,7 @@ export class GitDiffNotesService {
       const snapshot = await read()
       const { repoFolder, repoName } = snapshot
       const data = await this.loadWorkspace(profileId)
-      const key = fileBucketKey(repoFolder, path, staged)
+      const key = this.bucketKey(repoFolder, path, staged)
       const { target: bucket } = await this.readReconciled(data, snapshot)
       data.buckets[key] = bucket
       const range = (side: DiffNoteSide, start: number, end: number) => snapshot.rows.range(side, start, end)
@@ -1347,7 +1375,7 @@ export class GitDiffNotesService {
         },
         release: () => {
           // Notify once with the final delivery state and the in-flight flag cleared.
-          if (this.sending.delete(questionId)) this.deps.onChanged?.(change)
+          if (this.sending.delete(questionId)) this.changed(change)
         },
       }
     })
@@ -1356,7 +1384,7 @@ export class GitDiffNotesService {
   async markQuestionSubmitted(profileId: string, repoFolder: string, path: string, staged: boolean, noteId: string, questionId: string): Promise<void> {
     await this.enqueue(profileId, async () => {
       const data = await this.loadWorkspace(profileId)
-      const bucket = data.buckets[fileBucketKey(repoFolder, path, staged)]
+      const bucket = data.buckets[this.bucketKey(repoFolder, path, staged)]
       const note = bucket?.notes.find(n => n.id === noteId)
       const msg = note?.thread.find(m => m.id === questionId && m.role === 'user')
       if (!note || !msg || msg.deliveryState === 'submitted') return
@@ -1365,7 +1393,7 @@ export class GitDiffNotesService {
       // Enter was already written. Even if the disk write fails, this session must never offer another send.
       this.cache.set(profileId, this.cloneWorkspace(data))
       await this.saveWorkspace(profileId, data)
-      if (!this.sending.has(questionId)) this.deps.onChanged?.({ profileId, repoFolder, path, staged })
+      if (!this.sending.has(questionId)) this.changed({ profileId, repoFolder, path, staged })
     })
   }
 
@@ -1385,7 +1413,7 @@ export class GitDiffNotesService {
 
   private async deleteQuestionByFolderLocked(profileId: string, repoFolder: string, path: string, staged: boolean, noteId: string, questionId: string): Promise<boolean> {
     const data = await this.loadWorkspace(profileId)
-    const bucket = data.buckets[fileBucketKey(repoFolder, path, staged)]
+    const bucket = data.buckets[this.bucketKey(repoFolder, path, staged)]
     const note = bucket?.notes.find(n => n.id === noteId)
     if (!note) return false
     const before = note.thread.length
@@ -1394,10 +1422,10 @@ export class GitDiffNotesService {
     advanceRevision(note)
     if (note.kind === 'question' && note.thread.length === 0 && bucket) {
       bucket.notes = bucket.notes.filter(n => n.id !== noteId)
-      if (!bucket.notes.length) delete data.buckets[fileBucketKey(repoFolder, path, staged)]
+      if (!bucket.notes.length) delete data.buckets[this.bucketKey(repoFolder, path, staged)]
     } else note.updatedAt = new Date().toISOString()
     await this.saveWorkspace(profileId, data)
-    if (!this.sending.has(questionId)) this.deps.onChanged?.({ profileId, repoFolder, path, staged })
+    if (!this.sending.has(questionId)) this.changed({ profileId, repoFolder, path, staged })
     return true
   }
 
@@ -1566,7 +1594,7 @@ export class GitDiffNotesService {
     advanceRevision(note)
     await this.saveWorkspace(profileId, data)
     this.endRequest(ctx)
-    this.deps.onChanged?.({ profileId, repoFolder, path, staged })
+    this.changed({ profileId, repoFolder, path, staged })
     return { repoFolder, path, staged, regenerated: this.cliNote(note) }
   }
 
@@ -1593,9 +1621,117 @@ export class GitDiffNotesService {
         const targetId = 'target-' + randomBytes(16).toString('hex')
         offered.set(targetId, { kind: 'uncommitted', repoFolder: repo.folder, repoName: repo.name })
         targets.push({ targetId, kind: 'uncommitted', ...about, changedFiles: reviewEntries(status).length + (status.truncated ? '+' : '') })
+        const commits = await this.deps.readCommits?.(profileId, subscriberId, repo.id, repo === first ? MAX_RECENT_COMMITS : 1).catch(() => []) ?? []
+        for (const { oid, subject } of commits) {
+          const commitId = 'target-' + randomBytes(16).toString('hex')
+          offered.set(commitId, { kind: 'commit', oid, subject, repoFolder: repo.folder, repoName: repo.name })
+          targets.push({ targetId: commitId, kind: 'commit', repoName: repo.name, repoFolder: repo.folder, commit: oid.slice(0, 12), subject: maskAndClean(subject, 200) })
+        }
       }
       return { targets, ...(repos.length > listed.length && { moreRepositories: repos.length - listed.length }) }
     } finally { reader.release() }
+  }
+
+  /** What `targets` offered to this session under an ID. */
+  offered(sessionId: string, profileId: string, targetId: string): GitNotesTarget | undefined {
+    const asked = this.targets.get(sessionId)
+    return asked?.profileId === profileId ? asked.offered.get(targetId) : undefined
+  }
+
+  /** Whether an ID, also one of a single file, belongs to a request that was made here. */
+  issuedHere(contextId: string): boolean {
+    return this.requests.has(contextId.replace(/\.\d+$/, ''))
+  }
+
+  async holdsNote(profileId: string, noteId: string): Promise<boolean> {
+    return this.enqueue(profileId, async () => Object.values((await this.loadWorkspace(profileId)).buckets)
+      .some(bucket => bucket.notes.some(note => note.id === noteId)))
+  }
+
+  /**
+   * Give up notes whose code was committed. `take` stores them with the commit before they go here, so a failure in between
+   * leaves them in both places and never in none.
+   */
+  async handOver(profileId: string, senderId: number, repoId: string, repoFolder: string, path: string, staged: boolean,
+    take: (notes: GitDiffNote[]) => Promise<ReadonlySet<string>>): Promise<void> {
+    await this.enqueue(profileId, async () => {
+      const data = await this.loadWorkspace(profileId)
+      const key = this.bucketKey(repoFolder, path, staged)
+      const saved = data.buckets[key]
+      if (!saved?.notes.length) return
+      let done = saved.notes.filter(note => !this.isSending(note))
+      const status = await this.deps.readRepoStatus(profileId, senderId, repoId)
+      // The file can have more changes, and staging may have moved the code to the other side. Only a note whose lines
+      // are proven to be a change on neither side can go.
+      for (const side of [staged, !staged]) {
+        if (!done.length) return
+        if (!findEntryOnSide(status, path, side)) {
+          if (status.truncated) return
+          continue
+        }
+        const evidence = await this.evidence(await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, side, false, status), [], done)
+        done = done.filter(note => evidence.find(note) === null)
+      }
+      if (!done.length) return
+      const taken = await take(done.map(note => this.cloneNote(note)))
+      if (!taken.size) return
+      saved.notes = saved.notes.filter(note => !taken.has(note.id))
+      if (!saved.notes.length) delete data.buckets[key]
+      await this.saveWorkspace(profileId, data)
+      this.changed({ profileId, repoFolder, path, staged })
+    })
+  }
+
+  /** The files of a repository with saved notes, on either side. */
+  async filesWithNotes(profileId: string, repoFolder: string): Promise<{ path: string; staged: boolean }[]> {
+    return this.enqueue(profileId, async () => Object.values((await this.loadWorkspace(profileId)).buckets)
+      .filter(bucket => bucket.repoFolder === repoFolder && bucket.notes.length).map(({ path, staged }) => ({ path, staged })))
+  }
+
+  /** For the notes of a commit: keep those whose code is in exactly one place of the change. Returns the IDs that are stored here now. */
+  async adopt(profileId: string, senderId: number, repoId: string, path: string, notes: GitDiffNote[]): Promise<ReadonlySet<string>> {
+    const snapshot = await this.loadAuthoritativeDiff(profileId, senderId, repoId, path, false, false)
+    const taken = new Set<string>()
+    if (snapshot.viewDiff.kind !== 'text' || snapshot.viewDiff.withheldReason) return taken
+    const { repoFolder } = snapshot
+    // A note on unchanged lines needs the whole file: the same lines can be there again, out of sight.
+    const evidence = await this.evidence(snapshot, [], notes)
+    return this.enqueue(profileId, async () => {
+      const data = await this.loadWorkspace(profileId)
+      const known = new Set(Object.values(data.buckets).flatMap(bucket => bucket.notes.map(note => note.id)))
+      const key = this.bucketKey(repoFolder, path, false)
+      const bucket = data.buckets[key] ??= { repoFolder, path, staged: false, notes: [] }
+      let added = false
+      for (const note of notes) {
+        if (known.has(note.id)) { taken.add(note.id); continue }
+        const startLine = evidence.find(note)
+        if (typeof startLine !== 'number') continue
+        const endLine = startLine + note.endLine - note.startLine
+        const range = snapshot.rows.range(note.side, startLine, endLine)
+        if (!range || bucket.notes.length >= MAX_NOTES_PER_FILE || this.totalNotes(data) >= MAX_NOTES_PER_WORKSPACE ||
+          bucket.notes.some(other => occupiesRange(other, note.kind, note.side, startLine, endLine))) continue
+        const { stale: _stale, unanchored: _unanchored, location: _location, sourceStaged: _side, ...kept } = note
+        bucket.notes.push({ ...kept, ...range, startLine, endLine })
+        taken.add(note.id)
+        added = true
+      }
+      if (added) {
+        await this.saveWorkspace(profileId, data)
+        this.changed({ profileId, repoFolder, path, staged: false })
+      }
+      return taken
+    })
+  }
+
+  /** Start a request that the session chose itself, and answer with its files. */
+  async openReview(input: { sessionId: string; ownerId: string; profileId: string; target: GitNotesTarget }) {
+    const { contextId, revoke } = this.prepareReview({ ...input, toolTabId: '' })
+    try { return await this.listReview(input.sessionId, input.profileId, input.ownerId, contextId) }
+    catch (error) {
+      // The session never got the ID.
+      revoke()
+      throw error
+    }
   }
 
   /** Bind a request to all changes of one repository. The files are listed when the session reads it. */
@@ -1661,10 +1797,10 @@ export class GitDiffNotesService {
     await this.enqueue(profileId, async () => {
       check()
       const data = await this.loadWorkspace(profileId)
-      data.summaries[repoFolder] = { text, savedAt: new Date().toISOString(), ...measured }
+      data.summaries[this.home(repoFolder)] = { text, savedAt: new Date().toISOString(), ...measured }
       await this.saveWorkspace(profileId, data)
     })
-    this.deps.onChanged?.({ profileId, repoFolder })
+    this.changed({ profileId, repoFolder })
     return { saved: true, ...this.reviewFiles(id, files, overview) }
   }
 
@@ -1679,11 +1815,11 @@ export class GitDiffNotesService {
     if (!repo) throw new Error(REPOSITORY_GONE)
     await this.enqueue(profileId, async () => {
       const data = await this.loadWorkspace(profileId)
-      if (!data.summaries[repo.folder]) return
-      delete data.summaries[repo.folder]
+      if (!data.summaries[this.home(repo.folder)]) return
+      delete data.summaries[this.home(repo.folder)]
       await this.saveWorkspace(profileId, data)
     })
-    this.deps.onChanged?.({ profileId, repoFolder: repo.folder })
+    this.changed({ profileId, repoFolder: repo.folder })
   }
 
   /**
@@ -1737,7 +1873,7 @@ export class GitDiffNotesService {
     const moreFiles = Math.max(entries.length, status.truncated ? status.totalEntries : 0) - files.length
     // Binary files and the like always look the same here. Their size and time tell when they may have changed.
     const stamp = moreFiles > 0 || unread ? status.summary.contentStamp : undefined
-    const saved = data.summaries[repoFolder]
+    const saved = data.summaries[this.home(repoFolder)]
     const same = saved?.changes === changes
     const unsure = same ? saved.stamp !== stamp : partial || saved?.partial
     return { changes, ...(partial && { partial }), ...(stamp && { stamp }), overview: {
@@ -1780,7 +1916,7 @@ export class GitDiffNotesService {
     const { path, staged, wholeFile } = ctx
     const data = await this.loadWorkspace(snapshot.profileId)
     await this.readReconciled(data, snapshot)
-    const bucket = data.buckets[fileBucketKey(snapshot.repoFolder, path, staged)]
+    const bucket = data.buckets[this.bucketKey(snapshot.repoFolder, path, staged)]
     const { withheldReason } = snapshot.viewDiff
     const shown = this.readPage(ctx, snapshot, page)
     return {
@@ -1821,7 +1957,7 @@ export class GitDiffNotesService {
   private removable(data: StoredWorkspaceNotes, repoFolder: string, path: string): { bucket: StoredBucket; note: GitDiffNote } | undefined {
     let oldest: { bucket: StoredBucket; note: GitDiffNote } | undefined
     for (const bucket of Object.values(data.buckets)) {
-      if (bucket.repoFolder === repoFolder && bucket.path === path) continue
+      if (this.home(bucket.repoFolder) === this.home(repoFolder) && bucket.path === path) continue
       for (const note of bucket.notes) {
         if (!note.kind && !note.thread.length && !this.isSending(note) && (!oldest || note.updatedAt < oldest.note.updatedAt)) oldest = { bucket, note }
       }
@@ -1834,13 +1970,13 @@ export class GitDiffNotesService {
     if (!oldest) return null
     const { bucket, note } = oldest
     bucket.notes = bucket.notes.filter(n => n !== note)
-    if (!bucket.notes.length) delete data.buckets[fileBucketKey(bucket.repoFolder, bucket.path, bucket.staged)]
+    if (!bucket.notes.length) delete data.buckets[this.bucketKey(bucket.repoFolder, bucket.path, bucket.staged)]
     return bucket
   }
 
   /** Files that lost an explanation show that at once. */
   private notifyRoomMade(profileId: string, buckets: Iterable<StoredBucket>): void {
-    for (const { repoFolder, path, staged } of new Set(buckets)) this.deps.onChanged?.({ profileId, repoFolder, path, staged })
+    for (const { repoFolder, path, staged } of new Set(buckets)) this.changed({ profileId, repoFolder, path, staged })
   }
 
   private async addNotes(ctx: { pagesRead: Set<number> }, data: StoredWorkspaceNotes, snapshot: AuthoritativeDiffSnapshot, view: ReconciledNotes,
@@ -1903,9 +2039,9 @@ export class GitDiffNotesService {
       workspaceTotal += 1 - outdated.length
     }
     if (added.length > 0) {
-      data.buckets[fileBucketKey(repoFolder, path, staged)] = bucket
+      data.buckets[this.bucketKey(repoFolder, path, staged)] = bucket
       await this.saveWorkspace(profileId, data)
-      this.deps.onChanged?.({ profileId, repoFolder, path, staged })
+      this.changed({ profileId, repoFolder, path, staged })
       this.notifyRoomMade(profileId, madeRoom)
     }
     return { repoFolder, path, staged, added, skipped, ...(replaced.length ? { replaced } : {}) }
@@ -1943,16 +2079,9 @@ export class GitDiffNotesService {
 
     if (request.action === 'targets') return this.listTargets(sessionId, profileId)
     if (request.action === 'open') {
-      const asked = this.targets.get(sessionId)
-      const target = asked?.profileId === profileId ? asked.offered.get(request.targetId) : undefined
+      const target = this.offered(sessionId, profileId, request.targetId)
       if (!target) throw new Error('This target is no longer valid. Run targets again.')
-      const { contextId, revoke } = this.prepareReview({ sessionId, ownerId, profileId, toolTabId: '', target })
-      try { return await this.listReview(sessionId, profileId, ownerId, contextId) }
-      catch (error) {
-        // The session never got the ID.
-        revoke()
-        throw error
-      }
+      return this.openReview({ sessionId, ownerId, profileId, target })
     }
     if (request.action === 'summary') return this.saveSummary(sessionId, profileId, ownerId, request.contextId, request.text)
     if ((request.action === 'list' || request.action === 'add') && request.contextId?.startsWith('review-')) {
@@ -2019,7 +2148,7 @@ export class GitDiffNotesService {
           target = { repoFolder: repo.folder, path: active.path, staged: active.staged }
         }
         const data = await this.loadWorkspace(profileId)
-        const bucket = data.buckets[fileBucketKey(target.repoFolder, target.path, target.staged)]
+        const bucket = data.buckets[this.bucketKey(target.repoFolder, target.path, target.staged)]
         return {
           open: true,
           repoFolder: target.repoFolder,
@@ -2086,7 +2215,7 @@ export class GitDiffNotesService {
         advanceRevision(matchedNote)
         matchedNote.updatedAt = now
         await this.saveWorkspace(profileId, data)
-        this.deps.onChanged?.({
+        this.changed({
           profileId,
           repoFolder: matchedBucket.repoFolder,
           path: matchedBucket.path,
@@ -2117,7 +2246,7 @@ export class GitDiffNotesService {
         target = { repoFolder: repo.folder, path: active.path, staged: active.staged }
       }
       const data = await this.loadWorkspace(profileId)
-      const key = fileBucketKey(target.repoFolder, target.path, target.staged)
+      const key = this.bucketKey(target.repoFolder, target.path, target.staged)
       const bucket = data.buckets[key]
       if (!bucket) throw new Error('Note not found on the current diff.')
       const before = bucket.notes.length
@@ -2129,7 +2258,7 @@ export class GitDiffNotesService {
       if (bucket.notes.length === before) throw new Error('Note not found on the current diff.')
       if (bucket.notes.length === 0) delete data.buckets[key]
       await this.saveWorkspace(profileId, data)
-      this.deps.onChanged?.({ profileId, repoFolder: target.repoFolder, path: target.path, staged: target.staged })
+      this.changed({ profileId, repoFolder: target.repoFolder, path: target.path, staged: target.staged })
       return { deleted: true, noteId: request.noteId }
     })
   }

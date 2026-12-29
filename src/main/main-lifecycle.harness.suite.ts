@@ -1044,7 +1044,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           },
           notesRepo(tabId, folder) {
             const tab = tabsState.tabs.find(t => t.id === tabId);
-            const deps = gitDiffNotes().deps;
+            const deps = gitCommitNotes().deps;
             deps.openReads = async () => ({ repos: [{ id: 'repo-1', folder }] });
             deps.closeReads = () => {};
             if (!tab.wslDistro) { gitServiceInstance().repoFolder = () => folder; return; }
@@ -1053,7 +1053,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           },
           setQuestionDiff(text, beforeRead) {
             const entry = { id: 'entry-1', kind: 'changed', path: 'src/a.ts', originalPath: null };
-            const deps = gitDiffNotes().deps;
+            const deps = gitCommitNotes().deps;
             deps.readRepoStatus = async (profileId, senderId, repoId) => {
               await beforeRead?.()
               const summary = await deps.resolveRepoFolder(profileId, senderId, repoId)
@@ -1063,11 +1063,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
                 withheldReason: null, redactedKeys: [] });
           },
           replyToQuestion(tabId, profileId, noteId, questionId) {
-            return gitDiffNotes().handleCliRequest(tabId, profileId, projectTools().gitNotesOwner(tabId, profileId),
+            return gitCommitNotes().handleCliRequest(tabId, profileId, projectTools().gitNotesOwner(tabId, profileId),
               { action: 'reply', noteId, questionId, text: 'A reply from the CLI' });
           },
           gitNotesAction(tabId, profileId, request) {
-            return gitDiffNotes().handleCliRequest(tabId, profileId, projectTools().gitNotesOwner(tabId, profileId) ?? tabId, request)
+            return gitCommitNotes().handleCliRequest(tabId, profileId, projectTools().gitNotesOwner(tabId, profileId) ?? tabId, request)
           },
           async seedNote(tabId, profileId) {
             const send = request => this.gitNotesAction(tabId, profileId, request)

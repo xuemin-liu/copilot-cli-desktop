@@ -12,7 +12,7 @@ import { basename, join, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type test from 'node:test'
 import { shardedTest } from './fixtures/sharded-test.js'
-import { checkStagedNotes, stageNotesFixture, summaryAfter, writeStagingFiles } from './fixtures/git-notes.js'
+import { checkStagedNotes, commitNotes, stageNotesFixture, summaryAfter, writeStagingFiles } from './fixtures/git-notes.js'
 import { createGitFixture, findGitForTests, folderLink, shellPath } from './fixtures/git-fixture.js'
 import { TRASH_NAME } from './host-path.js'
 import type { GitFixture } from './fixtures/git-fixture.js'
@@ -4310,6 +4310,102 @@ shardedTest('staging any kind of file leaves the summary of all changes current,
   writeFileSync(join(h.project, 'empty.py'), 'pass\n')
   await stageAll(true)
   assert.equal(await summary.outdated(), true)
+})
+
+/** Real Git, notes of both kinds, and a commit with a refreshed view after it. */
+async function commitNotesHarness(t: test.TestContext, files: Record<string, string>) {
+  const write = (project: string, changed: Record<string, string>) => {
+    for (const [path, text] of Object.entries(changed)) writeFileSync(join(project, path), text)
+  }
+  const h = await harness(t, (f, project) => {
+    f.plain(project, 'init', '-q')
+    write(project, files)
+    f.plain(project, 'add', '.')
+    f.plain(project, 'commit', '-qm', 'initial files')
+  })
+  const { id } = repoAt(await h.service.subscribe(7, PROFILE), '.')!
+  const notes = commitNotes(h.fixture.root, PROFILE, { id, folder: h.service.repoFolder(7, PROFILE, id) }, {
+    readRepoStatus: (profile, sender, repo) => h.service.getStatus(sender, profile, repo),
+    readRepoDiff: (profile, sender, ...args) => h.service.getNotesDiff(sender, profile, ...args),
+    readCommits: (profile, sender, repo, limit) => h.service.getLog(sender, profile, repo, limit, 0).then(log => log.map(({ hash, subject }) => ({ oid: hash, subject }))),
+    readCommitDetails: (profile, sender, ...args) => h.service.getCommitDetails(sender, profile, ...args),
+    readCommitDiff: (profile, sender, ...args) => h.service.getCommitNotesDiff(sender, profile, ...args),
+    openReads: (profile, sender) => h.service.subscribe(sender, profile),
+    closeReads: (profile, sender) => h.service.unsubscribe(sender, profile),
+  })
+  t.after(() => notes.end())
+  const refresh = async () => { await h.service.rescan(7, PROFILE) }
+  return {
+    h, id, notes, refresh,
+    edit: async (changed: Record<string, string>) => { write(h.project, changed); await refresh() },
+    git: async (...args: string[]) => { h.fixture.plain(h.project, ...args); await refresh() },
+    commit: async (...paths: string[]) => {
+      h.fixture.plain(h.project, 'add', ...paths)
+      h.fixture.plain(h.project, 'commit', '-qm', 'change')
+      await refresh()
+      return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: h.project, encoding: 'utf8' }).trim()
+    },
+  }
+}
+
+shardedTest('notes move to the commit that took their code, also while the file has newer changes', { skip }, async t => {
+  const rows = Array.from({ length: 30 }, (_, i) => 'line ' + (i + 1))
+  const text = (changed: Record<number, string>) => rows.map((row, i) => changed[i + 1] ?? row).join('\n') + '\n'
+  const { notes, edit, git, commit } = await commitNotesHarness(t, { 'later.txt': text({}), 'again.txt': text({}) })
+  await edit({ 'later.txt': text({ 2: 'TWO' }) })
+  await notes.add('later.txt', 2, 2, 'Capitals')
+  const first = await commit('later.txt')
+  await edit({ 'later.txt': text({ 2: 'TWO', 24: 'newer work' }) })
+  await notes.add('later.txt', 24, 24, 'Newer')
+  assert.deepEqual(await notes.committed(first, 'later.txt'), ['Capitals 2-2'])
+  assert.deepEqual(await notes.uncommitted('later.txt'), ['Newer 24-24'])
+
+  // The same line was committed, taken back and written again. It is uncommitted, whether staged or not.
+  await edit({ 'again.txt': text({ 2: 'TWO' }) })
+  const older = await commit('again.txt')
+  await edit({ 'again.txt': text({}) })
+  await commit('again.txt')
+  await edit({ 'again.txt': text({ 2: 'TWO' }) })
+  await notes.add('again.txt', 2, 2, 'Once more')
+  assert.deepEqual(await notes.committed(older, 'again.txt'), [])
+  await git('add', 'again.txt')
+  assert.deepEqual(await notes.committed(older, 'again.txt'), [])
+  assert.deepEqual(await notes.uncommitted('again.txt', true), ['Once more 2-2'])
+})
+
+shardedTest('a note does not move to equal lines that the diff of the commit leaves out or that are there twice', { skip }, async t => {
+  const body = (name: string, first: string) => [`function ${name}() {`, `  ${first}`, '  return null', '}', ...Array.from({ length: 20 }, (_, i) => `// ${name} ${i}`)]
+  const code = (foo: string, bar: string) => [...body('foo', foo), ...body('bar', bar)].join('\n') + '\n'
+  const { notes, edit, commit } = await commitNotesHarness(t, { 'code.ts': code('a()', 'b()'), 'long.txt': 'start\n' })
+  await edit({ 'code.ts': code('a()', 'changed()') })
+  // An unchanged line that both functions have.
+  await notes.add('code.ts', 27, 27, 'Returns nothing')
+  await edit({ 'code.ts': code('changed()', 'b()') })
+  const other = await commit('code.ts')
+  assert.deepEqual(await notes.committed(other, 'code.ts'), [])
+
+  await edit({ 'long.txt': 'start\ntarget\n' })
+  await notes.add('long.txt', 2, 2, 'Target')
+  await edit({ 'long.txt': ['start', 'target', ...Array.from({ length: 4_038 }, (_, i) => 'row ' + i), 'target'].join('\n') + '\n' })
+  const long = await commit('long.txt')
+  assert.deepEqual(await notes.committed(long, 'long.txt'), [])
+})
+
+shardedTest('a file with secrets stays withheld in the commit that renames it', { skip }, async t => {
+  const secret = 'SOME_VALUE=plainsecret\nOTHER=1\nTHIRD=2\n'
+  const { h, id, edit, git, commit } = await commitNotesHarness(t, { '.env': secret, 'plain.txt': 'one\ntwo\nthree\n' })
+  await git('mv', '.env', 'settings.txt')
+  await git('mv', 'plain.txt', 'moved.txt')
+  const status = await h.service.getStatus(7, PROFILE, id)
+  const staged = await h.service.getNotesDiff(7, PROFILE, id, status.staged.find(entry => entry.path === 'settings.txt')!.id, true, false)
+  await edit({ 'new.txt': 'new\n' })
+  const oid = await commit('-A')
+  const read = (path: string) => h.service.getCommitNotesDiff(7, PROFILE, id, oid, path, false)
+  const renamed = await read('settings.txt')
+  // The same as while it was staged. The notes service gives a session no text of such a file.
+  assert.deepEqual([staged.withheldReason, renamed.withheldReason], ['sensitive-path', 'sensitive-path'])
+  assert.equal((await read('moved.txt')).withheldReason, null)
+  assert.equal((await read('new.txt')).withheldReason, null)
 })
 
 shardedTest('Host Git notes verify staged edits beyond the whole-file preview', { skip }, async t => {

@@ -78,6 +78,10 @@ function fixture() {
     const file = base + '/copilot-home/' + process.argv[4] + '.json'
     return process.stdout.write(fs.existsSync(file) ? fs.readFileSync(file) : '')
   }
+  if (action === 'commit-all') {
+    git('add', '-A')
+    return git('commit', '-qm', 'Commit of the notes check')
+  }
   if (action === 'create') {
     try {
       fs.mkdirSync(root)
@@ -1032,6 +1036,11 @@ if (!process.versions.electron) {
     }
     if (gitQuestions) {
       return checkDiffQuestions(win, tab.id, {
+        commitAll: () => {
+          linux('commit-all', temporary)
+          // Uncommitted, a link is not followed. In a commit it is a line of text.
+          return ['outside.txt']
+        },
         commands: [{ command: '/new', conversation: true }, { command: '/clear', conversation: true }, { command: '/cwd Nested' }],
         conversations: () => JSON.parse(linux('conversations', temporary)),
       })

@@ -2,6 +2,7 @@ import { useContext, useEffect, useLayoutEffect, useState } from 'react'
 import type { JSX } from 'react'
 import type { GitLogEntry } from '../../main/git-types.js'
 import { CommitDetails } from './GitCommitDetails.js'
+import type { CommitNotesHost } from './GitCommitNotes.js'
 import { errorMessage } from '../errors.js'
 import { GitRequestContext } from '../git-request.js'
 
@@ -16,9 +17,9 @@ export interface HistoryNavigation {
 }
 
 /** The parent remounts History when the repository or its observed tip changes. */
-export function GitHistory({ profileId, repoId, headOid, history, scope }: {
+export function GitHistory({ profileId, repoId, headOid, history, scope, notes }: {
   profileId: string; repoId: string; headOid: string | null
-  history?: { current: HistoryNavigation | null }; scope?: string
+  history?: { current: HistoryNavigation | null }; scope?: string; notes?: CommitNotesHost
 }): JSX.Element {
   const { isCurrent, readSucceeded, reportError } = useContext(GitRequestContext)
   const [navigation] = useState<HistoryNavigation>(() => history?.current && history.current.scope === scope
@@ -78,7 +79,7 @@ export function GitHistory({ profileId, repoId, headOid, history, scope }: {
               onClick={() => select(selected === entry.hash ? null : entry.hash)}>{entry.subject || '(no subject)'}</button>
             {entry.refs.length > 0 && <span className="git-log-refs">{entry.refs.join(', ')}</span>}
             <span className="git-log-meta"><code>{entry.hash.slice(0, 7)}</code> · {entry.author} · {new Date(entry.date).toLocaleDateString()}</span>
-            {selected === entry.hash && <CommitDetails profileId={profileId} repoId={repoId} entry={entry} navigation={navigation} />}
+            {selected === entry.hash && <CommitDetails profileId={profileId} repoId={repoId} entry={entry} navigation={navigation} notes={notes} />}
           </li>
         ))}
       </ol>}

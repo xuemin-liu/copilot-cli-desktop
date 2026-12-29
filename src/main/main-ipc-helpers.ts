@@ -31,7 +31,7 @@ import {
 import { restoreMainWindow } from './main-window-tray.js'
 import { assertSessionWorkIdle } from './main-app-update.js'
 import { pendingCatalogOpens } from './main-session-catalog.js'
-import { gitDiffNotesService } from './main-git-notes.js'
+import { gitNotesStores } from './main-git-notes.js'
 import {
   projectTools,
   toolWindows,
@@ -210,7 +210,7 @@ export async function assertWslRepairIdle(id: string): Promise<void> {
     throw new Error('Recover unsent input in this workspace before repairing it.')
   }
   await projectTools().assertClosedForRepair(id)
-  await gitDiffNotesService?.flushWorkspace(id)
+  await gitNotesStores?.flushWorkspace(id)
   if (toolWindows.list().some(tool => tool.profileId === id && !tool.window.isDestroyed())) {
     throw new Error('Close detached tools before repairing this workspace.')
   }

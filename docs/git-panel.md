@@ -383,6 +383,16 @@ and refreshed notes to explain why the code matters first, and for replies to an
   limit, is only seen by its size and time, so the summary then says that the files may have changed.
   From the chat, a session that runs in a linked worktree starts with that worktree. One request covers up to 300 files. With
   more than 50 changed files, choose **Check files** to count them.
+- **Explain a commit.** In **History**, select a commit. It has its own **What changed** with a summary, a count and **Explain this
+  commit**. You can also ask in the chat, for example *“explain the last commit in the Git panel”*. The chat can reach the last 10 commits of the
+  repository that the session works in, and the button any commit. Open a file of the commit to read its notes on the diff and to ask about them.
+  - Notes written before the commit move to it, with their conversations, when you open the commit in **History** or a session opens it. A
+    note moves only if the commit contains its lines in exactly one place, no other note of the commit covers them, and they are no longer
+    uncommitted, staged or not. In a file whose changes are longer than 4,000 lines this cannot be told. Others stay under **Changes**.
+    The summary of the uncommitted changes does not move, because it can describe more than one commit.
+  - Notes belong to one commit ID. An amended or rebased commit starts without the notes of the old one.
+  - Each commit has its own notes limits. With more than 200 explained commits in a workspace, those untouched for the longest time lose their
+    notes, but never one with a conversation or one that you opened since Desktop started.
 - **Long diffs are read in pages.** The session is told how many pages there are and can only add notes to pages it has read.
 - **Written for reading without the code.** Each note is asked to say in plain words what behaves differently now, what
   could break or who is affected, and which test or command was run with its result, or “Not tested”. The session that
