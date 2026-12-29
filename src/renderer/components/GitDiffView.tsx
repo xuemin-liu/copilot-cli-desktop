@@ -1,5 +1,5 @@
-import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import type { JSX } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import type { JSX, KeyboardEvent, RefObject } from 'react'
 import type { DiffNoteSide, GitDiffNote, GitLineAnchor } from '../../main/git-diff-notes.js'
 import { regenerationBlocker } from '../../main/git-note-refresh.js'
 import { coverChanges, type GitNotesRange } from '../../main/git-notes-review.js'
@@ -619,9 +619,109 @@ function NotesReading({ rows, items, notes, drafts }: {
   )
 }
 
-export function GitDiffView({ diff, comments, notes, cursor, onCursor, navigation, notesOnly }: {
+export interface DiffScroll {
+  position: { display: string; top: number; left: number; row: { index: number; offset: number } | null } | null
+}
+
+interface ScrollRestore {
+  memory: DiffScroll
+  display: string
+  active: boolean
+  noteLayout: 'pending' | 'ready' | 'unavailable'
+}
+
+function diffRows(pre: HTMLPreElement) {
+  // Whole file wraps the same rows in a content span for change navigation.
+  const first = pre.firstElementChild
+  return first?.classList.contains('git-diff-content') ? first.children : pre.children
+}
+
+function firstVisibleRow(pre: HTMLPreElement) {
+  if (!pre.scrollTop) return null
+  const rows = diffRows(pre)
+  const top = pre.getBoundingClientRect().top
+  // Each row includes its notes. Find the one crossing the top without measuring the entire diff.
+  let low = 0, high = rows.length
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2)
+    if (rows[mid]!.getBoundingClientRect().bottom <= top) low = mid + 1
+    else high = mid
+  }
+  const row = rows[low]
+  return row ? { index: low, offset: top - row.getBoundingClientRect().top } : null
+}
+
+function readViewport(pre: HTMLPreElement) {
+  const { scrollTop, scrollLeft, scrollHeight, scrollWidth, clientHeight, clientWidth } = pre
+  return { scrollTop, scrollLeft, scrollHeight, scrollWidth, clientHeight, clientWidth }
+}
+
+function useDiffScroll(root: RefObject<HTMLPreElement | null>, scroll: ScrollRestore | undefined) {
+  const { memory, display, active, noteLayout } = scroll ?? {}
+  const pending = useRef<{ applied?: ReturnType<typeof readViewport> } | null>(null)
+  const cancel = (): void => { pending.current = null }
+
+  useLayoutEffect(() => {
+    if (!memory || !display) return
+    const pre = root.current
+    if (!pre || memory.position?.display !== display) memory.position = null
+    if (!pre) return
+    pending.current = memory.position ? {} : null
+    const save = (): void => {
+      if (pending.current || !pre.clientHeight || !pre.clientWidth) return
+      memory.position = { display, top: pre.scrollTop, left: pre.scrollLeft, row: firstVisibleRow(pre) }
+    }
+    const moved = (): void => {
+      // A scroll at unchanged dimensions can also come from a scrollbar drag or a programmatic jump.
+      // Compare with the browser's actual (possibly clamped or rounded) offset.
+      const applied = pending.current?.applied
+      if (applied && pre.clientHeight === applied.clientHeight && pre.clientWidth === applied.clientWidth &&
+        pre.scrollHeight === applied.scrollHeight && pre.scrollWidth === applied.scrollWidth &&
+        (pre.scrollTop !== applied.scrollTop || pre.scrollLeft !== applied.scrollLeft)) cancel()
+      save()
+    }
+    // Hiding during a pending action can remove the scroller long after it lost its layout.
+    pre.addEventListener('scroll', moved)
+    return () => {
+      pre.removeEventListener('scroll', moved)
+      save() // A same-task switch can unmount the scroller before the scroll event fires.
+      cancel()
+    }
+  }, [root, memory, display])
+
+  useLayoutEffect(() => {
+    const pre = root.current
+    const target = memory?.position
+    if (!pending.current || !active || !target || !pre?.clientHeight || !pre.clientWidth) return
+    // Use the pixel offset until notes load. The same diff has the same rows, but notes may have
+    // appeared or disappeared above the reader while hidden. A restored editor can also take focus.
+    let top = target.top
+    if (noteLayout === 'ready' && target.row) {
+      const rect = diffRows(pre)[target.row.index]?.getBoundingClientRect()
+      if (rect) {
+        // If the reader was inside a note that disappeared, keep its code line in view.
+        const offset = target.row.offset < rect.height ? target.row.offset : 0
+        top = pre.scrollTop + rect.top - pre.getBoundingClientRect().top + offset
+      }
+    }
+    pre.scrollTo(target.left, top)
+    pending.current = noteLayout === 'pending' ? { applied: readViewport(pre) } : null
+  }, [root, memory, display, active, noteLayout])
+
+  // React capture includes the change toolbar rendered through a portal outside the scroller.
+  if (!memory) return
+  return {
+    onPointerDownCapture: cancel, onWheelCapture: cancel, onClickCapture: cancel,
+    onKeyDownCapture: ({ key }: KeyboardEvent) => {
+      if (key.startsWith('Arrow') || ['Home', 'End', 'PageUp', 'PageDown', ' ', 'Enter'].includes(key)) cancel()
+    },
+  }
+}
+
+export function GitDiffView({ diff, comments, notes, cursor, onCursor, navigation, scroll, notesOnly }: {
   diff: GitDiff; comments?: DiffCommentsProps; notes?: DiffNotesProps; cursor?: DiffCursor | null; onCursor?: (anchor: DiffCursor) => void
   navigation?: ChangeNavigation
+  scroll?: ScrollRestore
   /** Show the notes and fold the code away. */
   notesOnly?: boolean
 }): JSX.Element {
@@ -638,6 +738,7 @@ export function GitDiffView({ diff, comments, notes, cursor, onCursor, navigatio
   const [localDrafts] = useState(createNoteDrafts)
   const noteDrafts = notes?.drafts ?? localDrafts
   const root = useRef<HTMLPreElement>(null)
+  const scrollHandlers = useDiffScroll(root, scroll)
   const { lineCount, shown } = useMemo(() => {
     const lines = diff.kind === 'text' ? diff.text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n') : []
     return { lineCount: lines.length, shown: numberDiffLines(lines.slice(0, MAX_RENDERED_LINES)) }
@@ -696,7 +797,7 @@ export function GitDiffView({ diff, comments, notes, cursor, onCursor, navigatio
     }
   }
   return (
-    <div className="git-diff" role="region" aria-label={`Diff of ${diff.path}`}>
+    <div className="git-diff" role="region" aria-label={`Diff of ${diff.path}`} {...scrollHandlers}>
       <div className="git-diff-stats" aria-hidden={diff.added === null}>
         {diff.added !== null && <span className="git-diff-added">+{diff.added}</span>}
         {diff.deleted !== null && <span className="git-diff-deleted">−{diff.deleted}</span>}
