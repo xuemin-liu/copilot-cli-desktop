@@ -1225,7 +1225,7 @@ test('line submissions keep one pending draft across remounts and never move an 
   assert.doesNotMatch(renderToStaticMarkup(<GitDiffView diff={changed} comments={comments} />), /<textarea/)
   assert.match(renderToStaticMarkup(<CommentRecovery draft={draft} scope="one" diff={changed} />), /My question/)
   assert.match(renderToStaticMarkup(<CommentRecovery draft={draft} scope="two" diff={value} />), /My question/)
-  assert.match(renderToStaticMarkup(<GitDiffView diff={value} comments={comments} />), /Enter to send to Copilot/)
+  assert.match(renderToStaticMarkup(<GitDiffView diff={value} comments={comments} />), /Enter to send it and read the reply in the CLI/)
   await draft.submit(async () => true)
   assert.equal(draft.read(), null)
 })
@@ -1431,7 +1431,7 @@ test('a line Ask retains a failed draft, blocks duplicates and closes only when 
   const comments = { draft, scope: 'one', items: new Map<string, string>(), onChange: () => assert.fail('Ask must not save') }
   const html = renderToStaticMarkup(<GitDiffView diff={original} comments={comments} />)
   assert.match(html, /Save<\/button>.*git-diff-ask" disabled="".*Retry<\/button>.*Add to prompt/)
-  assert.match(html, /Open a docked Copilot session first/)
+  assert.match(html, /Open a docked session first/)
   const ready = renderToStaticMarkup(<GitDiffView diff={original} comments={{ ...comments, onAskLine: async () => true }} />)
   assert.match(ready, /Enter to ask inline/)
   const changed = diff('@@ -1 +1 @@\n-other\n+new')

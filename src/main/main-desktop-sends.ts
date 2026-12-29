@@ -127,6 +127,13 @@ export function sameSessionRecipient(tabId:string,session:PtySession,sessionId:s
   return managedTabs.get(tabId)?.session===session&&tabsState.tabs.find(tab=>tab.id===tabId)?.lastSessionId===sessionId
     &&session.lastSessionId===sessionId&&!session.sessionBindingPending
 }
+/** The first conversation of a process that began without one. Codex and Antigravity get an ID only after the first prompt. */
+export const firstConversations=new WeakMap<PtySession,string>()
+/** Like `sameSessionRecipient`, but a session that had no ID yet may have received its first one since. */
+export function sameConversation(tabId:string,session:PtySession,sessionId:string|null):boolean {
+  const first=firstConversations.get(session)
+  return sameSessionRecipient(tabId,session,sessionId)||(sessionId===null&&first!==undefined&&sameSessionRecipient(tabId,session,first))
+}
 export function sessionTaskAvailability(tabId:string,needsWrite=true):SessionTaskSend {
   if(inputTransitionPending(tabId))return {result:'busy',message:'This session is changing. Wait for it to finish.'}
   const tab=tabsState.tabs.find(t=>t.id===tabId),session=managedTabs.get(tabId)?.session,draft=promptDrafts.get(tabId)

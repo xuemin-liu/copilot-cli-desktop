@@ -23,6 +23,7 @@ export interface CommitNotesHost {
   active: boolean
   busy: boolean
   manual: boolean
+  canPaste: boolean
   drafts: ReturnType<typeof createNoteDrafts>
   targetTitle: string | undefined
   unavailable: string | undefined
@@ -124,8 +125,8 @@ export function useCommitNotes({ profileId, repoId, oid, path, diff, host }: {
   return {
     notes: {
       drafts: host.drafts, items: view?.notes ?? [], refreshing: !view, busy: host.busy,
-      canAsk: !askUnavailable, manual: host.manual, askUnavailable, fixUnavailable: host.fixUnavailable,
-      onAsk: (noteId, question, fix) => ask({ kind: 'note', noteId, manual: host.manual }, question, fix),
+      canAsk: !askUnavailable, manual: host.manual, canPaste: host.canPaste, askUnavailable, fixUnavailable: host.fixUnavailable,
+      onAsk: (noteId, question, fix, paste) => ask({ kind: 'note', noteId, manual: host.manual || !!paste }, question, fix),
       onRetry: (noteId, questionId) => { void ask({ kind: 'retry', noteId, questionId }, '') },
       onDeleteNote: noteId => remove(window.copilotDesktop.gitNotesDelete(profileId, repo, path, false, noteId)),
       onDeleteQuestion: (noteId, questionId) => remove(window.copilotDesktop.gitNotesDeleteQuestion(profileId, repo, path, false, noteId, questionId)),

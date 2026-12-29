@@ -201,6 +201,15 @@ export class PtySession extends EventEmitter {
     this.setStatus('running')
     return true
   }
+  /** The other CLIs replace their prompt box with a real question. An idle box that holds nothing, or only what Desktop typed,
+   * means that the wording came from the conversation. */
+  clearQuotedApproval(): boolean {
+    if (this.statusValue !== 'approval-needed' || !this.options.screenCli || this.options.screenCli === 'copilot'
+      || this.screenActivity !== 'idle') return false
+    this.heuristicBuffer = ''
+    this.setStatus('running')
+    return true
+  }
   confirmEmptyCopilotPrompt(): void { this.screen?.confirmEmptyCopilotPrompt() }
 
   /** Host Copilot's screen, read only to check its prompt box. Its status comes from the event log, never from here. */

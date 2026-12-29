@@ -102,6 +102,7 @@ import {
 } from './main-session-names.js'
 import {
   endDesktopSends,
+  firstConversations,
   wslPromptRecovery,
 } from './main-desktop-sends.js'
 import {
@@ -350,7 +351,11 @@ export function wireSessionEvents(id: string, session: PtySession, awaitingResum
     if (!wiredTab?.cli && desktopConfig.pendingCopilotImports?.length) switchRecipients.add(id)
     if (isForkSessionId(sessionId)) {
       awaitingResumeId = false
-      const draft = otherCliInput.get(id)?.draft ?? promptDrafts.get(id)
+      const other = otherCliInput.get(id)?.draft
+      const draft = other ?? promptDrafts.get(id)
+      // A conversation that the person resumed is another one, not the start of this one.
+      if (other && !other.awaitingConversation && !firstConversations.has(session)
+        && tabsState.tabs.find(candidate => candidate.id === id)?.lastSessionId === null) firstConversations.set(session, sessionId)
       draft?.conversationIdentified()
     }
     const previous = tabsState.tabs.find(candidate => candidate.id === id)?.lastSessionId

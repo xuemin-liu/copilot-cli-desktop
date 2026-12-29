@@ -7,7 +7,10 @@ import {
   createWorkspaceProfile,
   DEFAULT_DESKTOP_CONFIG,
 } from './desktop-config.js'
-import { SESSION_CLIS } from './session-cli.js'
+import {
+  SESSION_CLIS,
+  type OtherCli,
+} from './session-cli.js'
 import { WslReviewIntent } from './wsl-review-intent.js'
 import type {
   GitDiffNotesFileView,
@@ -467,13 +470,17 @@ for (const where of ['host', 'wsl'] as const) {
       test('WSL note Ask retries once in the original thread after ' + cause, async () => fixture(async (h, directory) => {
         const { id, spawn, line, report, draw, read, question, directLine } = await notesPanel(h, directory)
         const noteId = await h.seedNote(id, report.profileId)
-        const send = () => question({ ...line, target: { kind: 'note', noteId }, question: 'Private question 881' })
+        let asked = 0, soonest = Infinity, redrawn = false
+        const send = () => { asked = performance.now(); return question({ ...line, target: { kind: 'note', noteId }, question: 'Private question 881' }) }
         let calls = 0, workflowChecks = 0
         h.simulateLinuxPrompt(id, async () => { workflowChecks++; return linux }, true)
         const relay = (await import('./wsl-desktop-send.js')).WslPromptRelay
         h.simulateLinuxPrompt(id, async request => {
           assert.deepEqual(request, { op: 'git-question-readiness' })
           calls++
+          soonest = Math.min(soonest, performance.now() - asked)
+          // Output after the check makes it worthless, so the question must not wait for a box that is already there.
+          if (calls === 3) setTimeout(() => { if (spawn.written.length === before) { redrawn = true; draw([], '/ commands', transcript) } }, 700)
           return calls === 1 ? null : { ...linux, idle: calls > 2 }
         }, true, relay, '1.0.129')
         const transcript = cause === 'slash completion' ? '' : oldProgress
@@ -496,6 +503,8 @@ for (const where of ['host', 'wsl'] as const) {
         assert.equal((await send()).result, 'refused', 'the lock covers the probe')
         await waitFor(() => spawn.written.length, length => length > before, 'verified question paste')
         const pasted = spawn.written[before]!
+        assert.equal(redrawn, false, 'typed soon after the check')
+        assert.ok(soonest < 900, 'the check starts without waiting for a redraw')
         assert.ok(pasted.startsWith('\x1b[200~') && pasted.includes('Private question 881'))
         draw(pasted.slice(6, -6).replace(/\s+/g, ' ').match(/.{1,70}/g)!.slice(-6), '@ files/sessions', transcript)
         const sent = await pending
@@ -842,6 +851,14 @@ for (const where of ['host', 'wsl'] as const) {
     assert.deepEqual(await outcome, { result: 'pasted', typed: true })
     assert.equal(await h.request('desktop:unsent-input', id), 'also explain the tests')
     assert.equal(spawn.written.length, 1, 'no Enter and no Ctrl+C')
+    const again = await ask()
+    assert.deepEqual([again.result, 'reason' in again && again.reason], ['paste', 'draft'])
+    const log = async () => (await readFile(join(directory, 'logs', 'app.log'), 'utf8').catch(() => '')).split('\n')
+      .filter(line => line.includes('Git notes request not sent ')).map(line => JSON.parse(line.split('not sent ')[1]!))
+    await waitFor(log, entries => entries.length === 2, 'the log says why')
+    const [pasted, refused] = await log()
+    assert.deepEqual([pasted.result, pasted.failed, refused.result], ['pasted', [], 'paste'])
+    assert.ok(refused.failed.includes('draftEmpty'))
     await h.request('desktop:write-tab', id, '\r')
     assert.deepEqual(spawn.written.slice(1), ['\r'], 'the keyboard works again')
   }))
@@ -860,21 +877,28 @@ for (const where of ['host', 'wsl'] as const) {
   }))
 }
 
-for (const cli of ['claude', 'codex', 'antigravity'] as const) test(
-  'WSL ' + cli + ' gets Add notes sent, also after the panel narrowed its screen', async () => fixture(async (h, directory) => {
-  const { capabilities } = configure(h, directory)
-  const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default')
+/** An idle Claude Code, Codex or Antigravity with `src/a.ts` open in its Git panel, which made its screen narrower. */
+async function otherCliPanel(h: Harness, directory: string, where: 'host' | 'wsl', cli: OtherCli, bridge = true) {
+  const { profile, capabilities } = configure(h, directory)
+  const wsl = where === 'wsl'
+  const project = wsl ? createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default') : profile
   project.defaultResumeMode = 'new'
   h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [project], activeProfileId: project.id }, capabilities)
   h.createTestWindow()
-  const id = await h.createWslCli(project.id, cli)
-  const bridge = h.wslTools(id)!
-  h.notesRepo(id, '/home/u/repo')
-  bridge.codexTools(cli === 'codex')
+  if (!wsl) h.mockOtherCliSideChat()
+  h.allowTerminalMcp(!wsl && cli === 'codex')
+  const id = wsl ? await h.createWslCli(project.id, cli)
+    : (await h.request('desktop:create-tab', 'new', project.id, 'Task', { cli })).activeTabId!
+  const folder = wsl ? '/home/u/repo' : 'C:\\work\\repo'
+  const helper = wsl ? h.wslTools(id)! : null
+  h.notesRepo(id, folder)
+  if (bridge) helper?.codexTools(cli === 'codex')
+  else helper?.close()
   const tools = await h.request<any>('desktop:tools-action', project.id, { type: 'add', kind: 'git' })
   const report = { profileId: project.id, toolTabId: tools.projects[0].tabs.at(-1).id, repoId: 'repo-1', path: 'src/a.ts', staged: false, wholeFile: false }
   await h.request('desktop:git-diff-context', report)
-  h.setQuestionDiff('@@ -1,2 +1,2 @@\n-old\n+new\n context')
+  const diff = '@@ -1,2 +1,2 @@\n-old\n+new\n context'
+  h.setQuestionDiff(diff)
   const spawn = h.spawns.at(-1)!
   const screen = { claude: { glyph: '❯', idle: '  ⏸ manual mode on · ? for shortcuts', working: ['· Hatching…', '  ⏸ manual mode on · esc to interrupt'] },
     codex: { glyph: '›', idle: '  ? for shortcuts', working: ['• Working (3s • esc to interrupt)', '  ? for shortcuts'] },
@@ -883,34 +907,129 @@ for (const cli of ['claude', 'codex', 'antigravity'] as const) test(
   // ConPTY lets Claude's full rules wrap into the next row.
   const rule = () => '─'.repeat(cols) + (cli === 'claude' ? '' : '\r\n')
   const draw = (rows: string[], footer = screen.idle, above = '') => spawn.emitData('\x1b[2J\x1b[H' + above + '\r\n' + rule() + [screen.glyph + ' ' + (rows[0] ?? ''),
-    ...rows.slice(1).map(row => '  ' + row), rule() + footer].join('\r\n') + (rows.length ? '\x1b[?25l' : '\x1b[3;3H'))
-  const activity = async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.screenActivity
-  const reach = (wanted: string) => waitFor(activity, value => value === wanted, cli + ' ' + wanted)
+    ...rows.slice(1).map(row => '  ' + row), rule() + footer].join('\r\n') + (rows.length ? '\x1b[?25l' : '\x1b[?25h\x1b[3;3H'))
+  const reach = (wanted: string) => waitFor(async () => (await h.request('desktop:get-state')).tabs.find(t => t.id === id)?.screenActivity,
+    value => value === wanted, cli + ' ' + wanted)
+  const working = async () => { draw([], screen.working[1]!, screen.working[0]!); await reach('working') }
+  /** `above` is what the conversation shows. Desktop waits for a settled screen, and for two seconds after the last Enter. */
+  const idle = async (above = '') => { draw([], undefined, above); await reach('idle'); await pause(2_100); spawn.written.length = 0 }
+  const paste = () => /\x1b\[200~([\s\S]*)\x1b\[201~/.exec(spawn.written.join(''))?.[1]
+  const echo = (rows = 6) => draw(paste()!.replace(/\s+/g, ' ').match(/.{1,70}/g)!.slice(-rows))
+  /** What Desktop typed for `outcome`, or a failure with the refusal. */
+  const typed = async (outcome: Promise<unknown>) => (await Promise.race([outcome.then(early => assert.fail(JSON.stringify(early))),
+    waitFor(paste, value => !!value, 'the request is typed')]))!
   spawn.emitData('\x1b[?1049h\x1b[?2004h')
   await h.request('desktop:resize-tab', id, cols, 40)
   draw([])
   await reach('idle')
   cols = 80
   await h.request('desktop:resize-tab', id, cols, 40)
+  await idle()
+  /** A click in the panel takes the focus from the terminal, and the CLI draws its screen again. */
+  const redraw = () => { spawn.emitData('\x1b[?2026h\x1b[2J'); setTimeout(() => { draw([]); spawn.emitData('\x1b[?2026l') }, 150) }
+  return { id, spawn, report, folder, draw, idle, redraw, working, reach, echo, typed,
+    write: (data: string) => h.request('desktop:write-tab', id, data),
+    approval: async () => { spawn.emitData('\x1b[2J\x1b[HAllow this command?\r\n❯ 1. Yes\r\n2. No'); await reach('approval-needed') },
+    ask: (target: unknown, question: string, fix?: true) => h.request<GitNoteAskOutcome>('desktop:git-notes-ask', { ...report, tabId: id, target, question,
+      diffHash: createHash('sha256').update(['text', '0', diff].join('\0')).digest('hex'), ...(fix && { fix }) }),
+    notes: async () => (await h.request<GitDiffNotesFileView>('desktop:git-notes-get', report.profileId, report.repoId, report.path, false, false)).notes }
+}
+
+const OTHER_CLIS = ['claude', 'codex', 'antigravity'] as const
+for (const cli of OTHER_CLIS) test('WSL ' + cli + ' gets Add notes sent, also after the panel narrowed its screen', async () => fixture(async (h, directory) => {
+  const panel = await otherCliPanel(h, directory, 'wsl', cli)
   for (const rows of [6, 24]) {
-    draw([])
-    await reach('idle')
-    // Desktop waits for a settled screen, and for two seconds after the last Enter.
-    await pause(2_100)
-    spawn.written.length = 0
-    const outcome = h.request<GitNotesRequestOutcome>('desktop:git-notes-request', report, id)
-    const text = await Promise.race([outcome.then(early => assert.fail(JSON.stringify(early))),
-      waitFor(() => /\x1b\[200~([\s\S]*)\x1b\[201~/.exec(spawn.written.join(''))?.[1], value => !!value, 'the request is typed')])
-    assert.ok(text!.includes('/home/u/repo') && text!.includes('src/a.ts'))
-    assert.equal(text!.includes('session_git_notes_read'), cli === 'codex')
-    assert.equal(text!.includes('COPILOT_DESKTOP_GIT_NOTES_HELPER'), cli !== 'codex', 'the shell of Codex cannot reach Desktop')
-    draw(text!.replace(/\s+/g, ' ').match(/.{1,70}/g)!.slice(-rows))
+    await panel.idle()
+    if (rows === 6) panel.redraw()
+    const outcome = h.request<GitNotesRequestOutcome>('desktop:git-notes-request', panel.report, panel.id)
+    const text = await panel.typed(outcome)
+    assert.ok(text.includes(panel.folder) && text.includes('src/a.ts'))
+    assert.equal(text.includes('session_git_notes_read'), cli === 'codex')
+    assert.equal(text.includes('COPILOT_DESKTOP_GIT_NOTES_HELPER'), cli !== 'codex', 'the shell of Codex cannot reach Desktop')
+    panel.echo(rows)
     assert.deepEqual(await outcome, { result: 'sent' })
-    assert.equal(spawn.written.at(-1), '\r')
-    draw([], screen.working[1]!, screen.working[0]!)
-    await reach('working')
+    assert.equal(panel.spawn.written.at(-1), '\r')
+    await panel.working()
   }
 }))
+
+const newLine = { kind: 'line', side: 'new', line: 1, text: '+new' }
+for (const where of ['host', 'wsl'] as const) for (const cli of OTHER_CLIS) {
+  test(`${where} ${cli} answers questions about lines and notes, first thing in a new session`, async () => fixture(async (h, directory) => {
+    const { id, spawn, report, idle, redraw, working, echo, typed, ask, notes, write, approval } = await otherCliPanel(h, directory, where, cli)
+    h.updateSessionId(id, null)
+    // The conversation gets its first ID while the question is still being typed. Its wording looks like an approval.
+    const first = ask(newLine, 'Do you want to continue with the old name?')
+    const text = await typed(first)
+    const [note] = await notes()
+    const question = note!.thread[0]!
+    assert.ok(text.includes(note!.id) && text.includes(question.id))
+    // On this computer Codex gets its Desktop connection only on Windows.
+    assert.equal(text.includes('session_git_notes_write'), cli === 'codex' && (where === 'wsl' || process.platform === 'win32'))
+    h.updateSessionId(id, SOURCE)
+    echo(20)
+    assert.equal((await first).result, 'sent')
+    assert.equal(spawn.written.at(-1), '\r')
+    await working()
+    await h.replyToQuestion(id, report.profileId, note!.id, question.id)
+    // The conversation still shows that wording, which is no approval either.
+    await idle('Do you want to continue with the old name?')
+    const steps: [string, () => Promise<unknown>][] = [
+      ['after an answer', async () => undefined],
+      ['after a recalled prompt', async () => { await write('\x1b[A'); await write('\r'); await working() }],
+      ['after one key answered an approval', async () => { await approval(); await write('1'); await working() }],
+    ]
+    for (const [label, before] of steps) {
+      await before()
+      await idle('Do you want to continue with the old name?')
+      if (label === 'after an answer') redraw()
+      const next = ask({ kind: 'note', noteId: note!.id }, 'And ' + label + '?')
+      await typed(next).catch(error => { throw Error(label + ': ' + error.message) })
+      echo()
+      assert.equal((await next).result, 'sent', label)
+      await working()
+      await h.replyToQuestion(id, report.profileId, note!.id, (await notes())[0]!.thread.at(-1)!.id)
+    }
+    // An explicit switch is another conversation until its ID is known.
+    await write('/resume')
+    await write('\r')
+    await idle()
+    const refused = await ask({ kind: 'note', noteId: note!.id }, 'Which conversation is this?')
+    assert.ok(refused.result === 'refused' && refused.message.includes({ claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' }[cli]), JSON.stringify(refused))
+    assert.deepEqual(spawn.written, [])
+  }))
+
+  test(`${where} ${cli} retries an unsent question after its first ID, but not in another conversation`, async () => fixture(async (h, directory) => {
+    const { id, idle, working, echo, typed, ask, notes, write } = await otherCliPanel(h, directory, where, cli)
+    h.updateSessionId(id, null)
+    const first = ask(newLine, 'Why?')
+    await typed(first)
+    await working()
+    assert.equal((await first).result, 'unconfirmed')
+    const note = (await notes())[0]!
+    const retry = () => ask({ kind: 'retry', noteId: note.id, questionId: note.thread[0]!.id }, '')
+    h.updateSessionId(id, SOURCE)
+    // The person clears what was left in the box.
+    await write('\x03')
+    await idle()
+    h.updateSessionId(id, FORK)
+    await assert.rejects(retry(), /original diff and session/)
+    h.updateSessionId(id, SOURCE)
+    await idle()
+    const again = retry()
+    await typed(again)
+    echo()
+    assert.equal((await again).result, 'sent')
+  }))
+
+  test(`${where} ${cli} without a notes helper still gets a line question in the terminal`, async () => fixture(async (h, directory) => {
+    const { id, report, echo, typed } = await otherCliPanel(h, directory, where, cli, false)
+    const outcome = h.request<GitLineAskOutcome>('desktop:git-line-ask', report, id, { side: 'new', line: 1, order: 2, quote: '+new' }, 'Why change this?')
+    assert.match(await typed(outcome), /Why change this\?/)
+    echo()
+    assert.equal((await outcome).result, 'sent')
+  }))
+}
 
 test('only the owning document can submit Git context to a WSL session', async () => fixture(async (h, directory) => {
   const { profile, capabilities } = configure(h, directory)

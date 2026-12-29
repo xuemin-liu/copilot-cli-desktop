@@ -1,11 +1,12 @@
-// Optional: node scripts/wsl-cli-notes-check.mjs <distribution> <claude|codex> [approval mode], after a build. Set WSL_CHECK_CLI to
+// Optional: node scripts/wsl-cli-notes-check.mjs <distribution|Windows> <claude|codex> [approval mode], after a build. Set WSL_CHECK_CLI to
 // the absolute path of a native Linux Claude Code or Codex, or leave it out to use the installed one.
 // Real Desktop, terminal, CLI, sandbox and notes helper. Only the model is a stand-in on the Linux loopback, so this proves that
 // notes arrive, not how well a model writes them. The CLI runs in a private home without the person's settings or sign-in.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
@@ -14,18 +15,21 @@ import { listWslDistributions, wslLaunch } from '../dist/src/main/wsl-process.js
 const [name, cli, approval = '', workdir, temporary, port] = process.argv.slice(2)
 assert.equal(process.platform, 'win32', 'This check needs Windows and a local WSL distribution.')
 assert.ok(['claude', 'codex'].includes(cli), 'Pass a distribution and claude or codex.')
-const distro = (await listWslDistributions()).find(d => d.name === name)
-assert.ok(distro, 'Choose an installed WSL distribution.')
+const host = name === 'Windows'
+const distro = host ? null : (await listWslDistributions()).find(d => d.name === name)
+assert.ok(host || distro, 'Choose an installed WSL distribution, or Windows.')
 const KEY = 'local-check-only-0123456789abcdef'
 
-// Runs in Linux Node. All writes stay in the private folder.
+// Runs in Linux Node, or here for Windows. All writes stay in the private folder.
 function fixture() {
   const fs = require('node:fs')
   const { execFileSync } = require('node:child_process')
   const [, action, cli, base, program, port, key] = process.argv
-  if (action === 'create') return process.stdout.write(fs.mkdtempSync('/tmp/desktop-cli-notes-'))
-  if (!/^\/tmp\/desktop-cli-notes-[a-zA-Z0-9]{6}$/.test(base) || fs.realpathSync(base) !== base) throw Error('Invalid test directory.')
-  if (action === 'cleanup') return fs.rmSync(base, { recursive: true })
+  const windows = process.platform === 'win32'
+  const parent = windows ? fs.realpathSync.native(require('node:os').tmpdir()).replaceAll('\\', '/') : '/tmp'
+  if (action === 'create') return process.stdout.write(fs.mkdtempSync(parent + '/desktop-cli-notes-').replaceAll('\\', '/'))
+  if (base.slice(0, base.lastIndexOf('/')) !== parent || !/\/desktop-cli-notes-[a-zA-Z0-9]{6}$/.test(base) || fs.lstatSync(base).isSymbolicLink()) throw Error('Invalid test directory.')
+  if (action === 'cleanup') return fs.rmSync(base, { recursive: true, maxRetries: 10, retryDelay: 300 })
   const root = base + '/project'
   const write = (path, text) => { fs.mkdirSync(path.replace(/\/[^/]*$/, ''), { recursive: true }); fs.writeFileSync(path, text) }
   const git = (...args) => execFileSync('git', args, { cwd: root, env: { PATH: process.env.PATH, HOME: base, GIT_CONFIG_NOSYSTEM: '1' } })
@@ -39,13 +43,15 @@ function fixture() {
   write(root + '/a.txt', 'One\nreturn counter + 42\n')
   write(root + '/b.txt', 'Two changed\n')
   const bin = base + '/.local/bin'
-  fs.mkdirSync(bin, { recursive: true })
-  fs.symlinkSync(process.execPath, bin + '/node')
-  const path = program || execFileSync('sh', ['-c', 'command -v ' + cli], { encoding: 'utf8' }).trim()
-  if (!path.startsWith('/') || path.startsWith('/mnt/')) throw Error('Install a native Linux ' + cli + ' or set WSL_CHECK_CLI.')
-  fs.symlinkSync(path, bin + '/' + cli)
+  const path = windows ? '' : program || execFileSync('sh', ['-c', 'command -v ' + cli], { encoding: 'utf8' }).trim()
+  if (!windows) {
+    if (!path.startsWith('/') || path.startsWith('/mnt/')) throw Error('Install a native Linux ' + cli + ' or set WSL_CHECK_CLI.')
+    fs.mkdirSync(bin, { recursive: true })
+    fs.symlinkSync(process.execPath, bin + '/node')
+    fs.symlinkSync(path, bin + '/' + cli)
+  }
   if (cli === 'claude') {
-    write(base + '/.claude.json', JSON.stringify({ hasCompletedOnboarding: true, theme: 'dark', autoUpdates: false,
+    write(base + (windows ? '/.claude' : '') + '/.claude.json', JSON.stringify({ hasCompletedOnboarding: true, theme: 'dark', autoUpdates: false,
       customApiKeyResponses: { approved: [key.slice(-20)], rejected: [] },
       projects: { [root]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } } }))
     // Auto mode asks a real server whether each command is safe.
@@ -53,7 +59,8 @@ function fixture() {
   } else {
     write(base + '/.codex/config.toml', `model = "gpt-5-codex"\nmodel_provider = "check"\ncheck_for_update_on_startup = false\n`
       + `[model_providers.check]\nname = "Check"\nbase_url = "http://127.0.0.1:${port}/v1"\nenv_key = "OPENAI_API_KEY"\nwire_api = "responses"\n`
-      + `[projects."${root}"]\ntrust_level = "trusted"\n`)
+      + [root, root.replaceAll('/', '\\'), root.replaceAll('/', '\\').toLowerCase()].filter((path, at) => windows || !at)
+        .map(path => `[projects.'${path}']\ntrust_level = "trusted"\n`).join(''))
   }
 }
 
@@ -63,9 +70,20 @@ function serveModel() {
   const { appendFileSync } = require('node:fs')
   const cli = process.argv[1]
   const log = process.argv[2]
+  const windows = process.platform === 'win32'
   // Like a real answer: list, read each file, add its notes, then save the summary.
   const next = (prompt, results) => {
     const flat = results.map(text => text.replaceAll('\\', '').replace(/\s/g, ''))
+    const questionId = prompt.match(/\(questionId: `([^`]+)`\)/)?.[1]
+    if (questionId) {
+      const reply = { action: 'reply', noteId: prompt.match(/in thread `([^`]+)`/)[1], questionId }
+      const fix = prompt.includes('What the person says is wrong')
+      if (fix && !flat.length) return { shell: windows && cli === 'codex' ? "(Get-Content a.txt) -replace '\\+ 42', '+ 43' | Set-Content a.txt"
+        : "sed -i 's/+ 42/+ 43/' a.txt && grep -c 'counter + 43' a.txt" }
+      if (flat.length === (fix ? 1 : 0)) return { request: fix ? { ...reply, text: 'Fixed as asked. Not tested.',
+        fixed: { startLine: 2, endLine: 2, title: 'Fixed by the check', body: 'The answer is 43 higher.' } } : { ...reply, text: 'Answered by the check.' } }
+      return { text: 'CHECK-DONE question' }
+    }
     const id = prompt.match(/(?:review|notes)-[0-9a-f]{32}/)[0]
     const note = (startLine, side = 'new') => ({ side, startLine, endLine: startLine, title: 'Explained by the check', body: 'Requested note. Not tested.' })
     const list = contextId => ({ action: 'list', contextId })
@@ -88,27 +106,32 @@ function serveModel() {
   }
   // Claude Code gets the shell command that Copilot uses.
   const command = request => {
-    const helper = 'sh "$COPILOT_DESKTOP_GIT_NOTES_HELPER" '
+    const helper = (windows ? 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File' : 'sh') + ' "$COPILOT_DESKTOP_GIT_NOTES_HELPER" '
     if (request.action === 'list') return helper + 'list ' + request.contextId
     if (request.action === 'summary') return `echo '${request.text}' | ${helper}summary ${request.contextId}`
-    return `echo '${JSON.stringify(request)}' | ${helper}add`
+    return `echo '${JSON.stringify(request)}' | ${helper}${request.action}`
   }
   const textOf = value => typeof value === 'string' ? value : Array.isArray(value) ? value.map(part => part.text ?? '').join('\n') : JSON.stringify(value ?? '')
-  const asks = /(?:review|notes)-[0-9a-f]{32}/
+  const asks = /(?:review|notes)-[0-9a-f]{32}|\(questionId: `/
   let calls = 0
   const claude = body => {
     const messages = body.messages ?? []
     const parts = messages.flatMap(message => (Array.isArray(message.content) ? message.content : [{ type: 'text', text: message.content }]).map(part => ({ ...part, role: message.role })))
-    const at = parts.findLastIndex(part => part.role === 'user' && part.type === 'text' && asks.test(part.text) && /Desktop's Git diff panel/.test(part.text))
+    const at = parts.findLastIndex(part => part.role === 'user' && part.type === 'text' && asks.test(part.text) && /Desktop's Git diff panel|this Git diff in thread/.test(part.text))
     if (at < 0 || !body.tools?.some(tool => tool.name === 'Bash')) return { text: 'Ready.' }
     const answer = next(parts[at].text, parts.slice(at).filter(part => part.type === 'tool_result').map(part => textOf(part.content)))
-    return answer.request ? { tool: { id: 'toolu_check' + ++calls, name: 'Bash', input: { command: command(answer.request), description: 'Explain the test change' } } } : answer
+    return answer.request || answer.shell ? { tool: { id: 'toolu_check' + ++calls, name: 'Bash', input: { command: answer.shell ?? command(answer.request), description: 'Explain the test change' } } } : answer
   }
   const codex = body => {
     const items = body.input ?? []
     const at = items.findLastIndex(item => item.role === 'user' && asks.test(textOf(item.content)))
     if (at < 0) return { text: 'Ready.' }
     const answer = next(textOf(items[at].content), items.slice(at).filter(item => item.type === 'function_call_output').map(item => textOf(item.output?.content ?? item.output)))
+    if (answer.shell) {
+      const tool = (body.tools ?? []).find(entry => ['exec_command', 'shell_command'].includes(entry.name))
+      return tool ? { tool: { name: tool.name, arguments: JSON.stringify({ [tool.name === 'exec_command' ? 'cmd' : 'command']: answer.shell }) } }
+        : { text: 'CHECK-FAILED: Codex offers no shell but ' + JSON.stringify((body.tools ?? []).map(entry => entry.name ?? entry.type)) }
+    }
     if (!answer.request) return answer
     const wanted = 'session_git_notes_' + (answer.request.action === 'list' ? 'read' : 'write')
     for (const tool of body.tools ?? []) {
@@ -130,7 +153,8 @@ function serveModel() {
       if (!answers) return json(url.endsWith('count_tokens') ? { input_tokens: 10 } : { object: 'list', data: [], models: [] })
       let answer
       try { answer = (cli === 'claude' ? claude : codex)(body) } catch (error) { answer = { text: 'CHECK-FAILED: ' + error.stack } }
-      appendFileSync(log, JSON.stringify({ url, answer, tools: (body.tools ?? []).map(tool => tool.name ?? tool.type) }) + '\n')
+      const outputs = (body.input ?? []).filter(item => item.type === 'function_call_output').map(item => textOf(item.output?.content ?? item.output).slice(0, 1500))
+      appendFileSync(log, JSON.stringify({ url, answer, output: outputs.at(-1), tools: (body.tools ?? []).map(tool => tool.name ?? tool.type) }) + '\n')
       const id = 'check' + ++calls
       if (cli === 'claude') {
         const block = answer.tool ? { type: 'tool_use', ...answer.tool } : { type: 'text', text: answer.text }
@@ -163,7 +187,7 @@ function serveModel() {
   process.stdin.on('end', () => process.exit(0))
 }
 
-const node = (code, ...args) => wslLaunch({ ...distro, root: '/' }, 'node', ['-e', '(' + code.toString() + ')()', ...args])
+const node = (code, ...args) => host ? { file: process.execPath, args: ['-e', '(' + code.toString() + ')()', ...args], cwd: tmpdir(), env: process.env } : wslLaunch({ ...distro, root: '/' }, 'node', ['-e', '(' + code.toString() + ')()', ...args])
 const linux = (...args) => {
   const launch = node(fixture, ...args)
   return execFileSync(launch.file, launch.args, { cwd: launch.cwd, env: launch.env, encoding: 'utf8', timeout: 20_000, windowsHide: true })
@@ -187,6 +211,9 @@ if (!process.versions.electron) {
     const timer = setTimeout(() => { console.error('Timed out'); child.kill() }, 240_000)
     try { assert.equal((await once(child, 'exit'))[0], 0) } finally { clearTimeout(timer) }
     console.log(`PASS: Git notes with ${cli}${approval ? ' (' + approval + ')' : ''} in ${name}`)
+  } catch (error) {
+    if (host) console.error('The model saw: ' + (await readFile(base + '/model.log', 'utf8').catch(() => '')).trim().split('\n').slice(-3).join('\n'))
+    throw error
   } finally {
     if (model) { model.stdin.end(); await once(model, 'exit') }
     linux('cleanup', cli, base)
@@ -194,11 +221,14 @@ if (!process.versions.electron) {
 } else {
   const { app, BrowserWindow, dialog } = await import('electron')
   app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
-  assert.match(temporary, /^\/tmp\/desktop-cli-notes-\w{6}$/)
+  assert.match(temporary, /\/desktop-cli-notes-\w{6}$/)
   const root = temporary + '/project'
-  const variables = ['HOME=' + temporary, ...(cli === 'claude'
+  const variables = [...(host ? ['CLAUDE_CONFIG_DIR=' + temporary + '/.claude', 'CODEX_HOME=' + temporary + '/.codex'] : ['HOME=' + temporary]), ...(cli === 'claude'
     ? ['ANTHROPIC_BASE_URL=http://127.0.0.1:' + port, 'ANTHROPIC_API_KEY=' + KEY, 'DISABLE_AUTOUPDATER=1', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1']
     : ['OPENAI_API_KEY=' + KEY])]
+  // The computer's own sign-in must not reach the stand-in.
+  if (host) for (const key of Object.keys(process.env)) if (/^(?:ANTHROPIC|CLAUDE|OPENAI|CODEX)/i.test(key)) delete process.env[key]
+  if (host) for (const variable of variables) process.env[variable.slice(0, variable.indexOf('='))] = variable.slice(variable.indexOf('=') + 1)
   // Only the environment differs from the product's launch.
   const moduleUrl = new URL('../dist/src/main/wsl-process.js', import.meta.url).href
   const isolated = 'data:text/javascript,' + encodeURIComponent(`
@@ -221,16 +251,16 @@ if (!process.versions.electron) {
   process.env.COPILOT_HOME = join(workdir, 'copilot-home')
   process.env.COPILOT_DISABLE_KEYTAR = '1'
   process.env.COPILOT_DESKTOP_MEETING_MCP_PORT = '0'
-  process.env.PATH = join(process.env.SystemRoot, 'System32')
+  if (!host) process.env.PATH = join(process.env.SystemRoot, 'System32')
   await mkdir(process.env.COPILOT_HOME, { recursive: true })
   const { DEFAULT_DESKTOP_CONFIG, writeDesktopConfig, createWorkspaceProfile } = await import('../dist/src/main/desktop-config.js')
   const settings = approval ? { otherCli: { [cli]: { approval, ...(cli === 'codex' ? { sandbox: 'workspace-write' } : {}) } } } : {}
   await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
-    profiles: [{ ...createWorkspaceProfile({ ...distro, root }), manualSessionStart: true, ...settings }],
+    profiles: [{ ...createWorkspaceProfile(host ? root : { ...distro, root }), manualSessionStart: true, ...settings }],
     closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
   dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
 
-  let win, tabId
+  let win, tabId, state = () => ''
   const ui = code => win.webContents.executeJavaScript(code)
   const ipc = (method, ...args) => ui('window.copilotDesktop.' + method + '(...' + JSON.stringify(args) + ')')
   const tab = async () => (await ipc('getState')).tabs.find(entry => entry.id === tabId)
@@ -241,7 +271,7 @@ if (!process.versions.electron) {
       if (value) return value
     }
     const panel = await ui('document.querySelector(".git-panel")?.innerText.slice(0, 1200) ?? ""')
-    throw Error(`Timed out waiting for ${label}\nPanel: ${panel}\nTab: ${JSON.stringify(await tab())}\nTerminal: ${await screen()}`)
+    throw Error(`Timed out waiting for ${label}\nPanel: ${panel}\nSession: ${state()}\nTab: ${JSON.stringify(await tab())}\nTerminal: ${await screen()}`)
   }
   const click = async (selector, label = selector) => {
     await until(() => ui(`!!document.querySelector(${JSON.stringify(selector)})`), label)
@@ -255,21 +285,26 @@ if (!process.versions.electron) {
     win.webContents.setBackgroundThrottling(false)
     win.setContentSize(1360, 900)
     await until(() => ui('!!document.querySelector(".workspace-new-session:enabled")'), 'the workspace')
-    const profile = (await ipc('getState')).profiles.find(entry => entry.wsl?.root === root)
+    const profile = (await ipc('getState')).profiles.find(entry => host ? entry.path && resolve(entry.path) === resolve(root) : entry.wsl?.root === root)
     await ipc('createTab', null, profile.id, null, { cli, worktree: false })
     tabId = (await until(async () => (await ipc('getState')).tabs.find(entry => entry.workspaceProfileId === profile.id && entry.status === 'running'), cli + ' tab', 90_000)).id
     const { managedTabs } = await import('../dist/src/main/main-state.js')
     const { sessionLastOutputAt } = await import('../dist/src/main/main-meeting-delivery.js')
     const session = managedTabs.get(tabId).session
+    state = () => JSON.stringify({ activity: session.screenActivity, composer: session.composer, quietMs: Date.now() - (sessionLastOutputAt.get(tabId) ?? 0) })
     const idle = label => until(() => session.screenActivity !== 'working' && session.composer?.state === 'empty'
       && Date.now() - sessionLastOutputAt.get(tabId) > 2000, 'an idle, empty prompt box ' + label, 40_000)
     await until(async () => (await tab()).gitNotesReady, 'notes for this session')
-    // Claude Code can first ask whether auto mode should be the default. Escape declines.
-    if (cli === 'claude' && await until(async () => session.composer?.state === 'empty' ? 'ready'
-      : /esc\s*to\s*decline/.test(await screen()) && 'asks', 'the first screen of Claude Code') === 'asks') {
-      await delay(1000)
-      await ipc('writeTab', tabId, '\x1b')
-    }
+    // Claude Code can first ask whether auto mode should be the default, also after it showed its prompt box. Escape declines.
+    // One pressed before the question takes keys is lost, so press again while it stands.
+    await until(async () => {
+      if (cli === 'claude' && session.composer?.state !== 'empty' && /esc to decline/.test(session.screen?.currentRows()?.join('\n') ?? '')) {
+        await delay(1000)
+        if (session.composer?.state !== 'empty') await ipc('writeTab', tabId, '\x1b')
+        await delay(1000)
+      }
+      return Date.now() - sessionLastOutputAt.get(tabId) > 3000 && session.composer?.state === 'empty'
+    }, 'the first prompt box')
     await idle('at the start')
     console.log('Started', cli, (await tab()).cliVersion, 'conversation known:', !!session.lastSessionId)
 
@@ -278,7 +313,9 @@ if (!process.versions.electron) {
     const handle = service.handleCliRequest.bind(service)
     const seen = []
     let approvals = 0, asked = false
-    const watch = setInterval(() => { const now = session.status === 'approval-needed'; if (now && !asked) approvals++; asked = now }, 100)
+    const watch = setInterval(() => { const now = session.screenActivity === 'approval-needed'; if (now && !asked) approvals++; asked = now }, 100)
+    // Without its own sandbox on Windows, Codex asks before it changes a file, or refuses with Never prompt. Notes need neither.
+    const asksToEdit = host && cli === 'codex'
     service.handleCliRequest = async (tabOf, of, owner, request) => {
       const step = { action: request.action }
       seen.push(step)
@@ -293,16 +330,41 @@ if (!process.versions.electron) {
       assert.deepEqual(seen.filter(step => step.error), [])
       await idle('after ' + label)
       console.log(label, JSON.stringify(seen.splice(0).map(step => step.action)), 'approvals:', approvals)
-      assert.equal(approvals, 0, 'writing notes asks for no approval')
+      assert.equal(approvals, asksToEdit && label === 'This is wrong' ? 1 : 0, label + ' asks for no approval')
     }
 
     await click('.session-git-toggle')
     await click('.git-group[aria-label="Changes"] .git-entry[title^="a.txt"]')
+    const ask = async (scope, form, open, question) => {
+      await click(scope + ' ' + open, open)
+      await until(() => ui(`!!document.querySelector(${JSON.stringify(scope + ' ' + form + ' textarea')})`), 'the editor for ' + question)
+      await ui(`(() => {
+        const area = document.querySelector(${JSON.stringify(scope + ' ' + form + ' textarea')})
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(area, ${JSON.stringify(question)})
+        area.dispatchEvent(new Event('input', { bubbles: true }))
+      })()`)
+      await click(`${scope} ${form} ${form.includes('comment') ? '.git-diff-ask' : 'button:first-child'}:enabled`, 'send ' + question)
+    }
+    const shows = text => `[...document.querySelectorAll(".git-diff-note")].some(node => node.textContent.includes(${JSON.stringify(text)}))`
+    // The first prompt of the conversation, which Codex has no ID for yet.
+    const added = '.git-diff-row:has(> .git-diff-add)'
+    await ask(added, '.git-diff-comment-editor', '.git-diff-gutter:enabled', 'Do you want to continue with this name?')
+    await answered(shows('Answered by the check.'), 'Ask about a line')
+    console.log('Conversation known:', !!session.lastSessionId)
     await click('.git-diff-add-notes:enabled', 'Add notes')
     await answered('[...document.querySelectorAll(".git-diff-note-body")].some(node => node.textContent.includes("Requested note"))', 'Add notes')
     await click('.git-notes-explain-all:enabled', 'Explain all changes')
     await answered('/^Notes explain all [1-9]/.test(document.querySelector(".git-notes-coverage")?.textContent ?? "") && !!document.querySelector(".git-notes-summary-text")?.textContent.startsWith("Asked with the button")', 'Explain all changes')
     console.log('The panel says:', await ui('document.querySelector(".git-notes-coverage").textContent'))
+    if (asksToEdit && approval === 'never') { clearInterval(watch); console.log('Skipped This is wrong: Codex refuses to change the file'); return }
+    const noted = '.git-diff-lines .git-diff-note:has(.git-diff-note-body)'
+    await ask(noted, '.git-diff-note-ask-form', '.git-diff-note-wrong:enabled', 'It should add 43.')
+    if (asksToEdit) {
+      await until(() => session.screenActivity === 'approval-needed', 'the question of Codex before its edit')
+      await ipc('writeTab', tabId, 'y')
+    }
+    await answered(shows('Fixed by the check'), 'This is wrong')
+    assert.match(await ui('document.querySelector(".git-diff-lines").innerText'), /return counter \+ 43/)
     clearInterval(watch)
   }
   run().then(() => app.quit(), async error => {

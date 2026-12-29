@@ -1149,7 +1149,7 @@ test('line threads coexist with range annotations and use only a current exact m
   await assert.rejects(service.createQuestionFromUi({ ...fx.askInput(), question: '',
     target: { kind: 'retry', noteId: single.note.id, questionId: manual.questionId } }), /original diff and session/)
   await assert.rejects(service.createQuestionFromUi({ ...fx.askInput(), question: 'Manual fallback?',
-    target: { kind: 'note', noteId: inside.note.id, manual: true } }), /require docked Copilot/)
+    target: { kind: 'note', noteId: inside.note.id, manual: true } }), /need a docked Git panel/)
   const remove = (q: typeof first) => service.deleteQuestionFromUi(PROFILE, 10, 'repo-1', 'src/app.ts', false, q.note.id, q.questionId)
   await remove(inside)
   await remove(single)

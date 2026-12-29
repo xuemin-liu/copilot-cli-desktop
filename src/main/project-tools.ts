@@ -2293,12 +2293,13 @@ export class ProjectToolService {
     } else throw new Error('Unknown terminal action')
     return { ok: true }
   }
-  private async serveTerminal(request: IncomingMessage, response: ServerResponse, profileId: string, authorize: () => void, actor: ToolActor, mcp = false): Promise<void> {
+  private async serveTerminal(request: IncomingMessage, response: ServerResponse, profileId: string, authorize: () => void, actor: ToolActor,
+    notes?: (request: unknown) => Promise<unknown>): Promise<void> {
     try {
       if (request.method !== 'POST') { response.writeHead(405); response.end(); return }
-      if (!mcp) authorize()
+      if (!notes) authorize()
       const chunks: Buffer[] = []; let size = 0
-      for await (const chunk of request) { size += chunk.length; if (size > 131072) throw new Error('Request exceeds 128 KiB'); chunks.push(Buffer.from(chunk)) }
+      for await (const chunk of request) { size += chunk.length; if (size > (notes ? 524288 : 131072)) throw new Error(`Request exceeds ${notes ? 512 : 128} KiB`); chunks.push(Buffer.from(chunk)) }
       const run = async (args: unknown) => {
         // Session changes while an HTTP body arrives must revoke the pending operation.
         authorize()
@@ -2307,8 +2308,8 @@ export class ProjectToolService {
         return result
       }
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-      const result = mcp ? await terminalMcpResponse(body, run) : await run(body)
-      if (mcp && result === undefined) { response.writeHead(204); response.end(); return }
+      const result = notes ? await terminalMcpResponse(body, run, notes) : await run(body)
+      if (notes && result === undefined) { response.writeHead(204); response.end(); return }
       response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }); response.end(JSON.stringify(result))
     } catch (error) {
       if (!response.headersSent) response.writeHead(409, { 'content-type': 'application/json', 'cache-control': 'no-store' })
@@ -2320,6 +2321,10 @@ export class ProjectToolService {
       if (!this.options.gitNotesAction) throw new Error('Git diff notes are unavailable.')
       return this.options.gitNotesAction(sessionId, profileId, ownerId, body)
     })
+  }
+  /** Whether this Codex has notes tools. Its shell cannot run the helper without asking, or at all. */
+  codexNotesTools(id: string): boolean {
+    return this.options.session(id)?.cli === 'codex' && this.bridges.get(id)?.terminalMcp === true
   }
   codexTerminalShellOnly(id: string): boolean {
     return this.bridges.get(id)?.terminalMcp === false
@@ -2579,6 +2584,15 @@ export class ProjectToolService {
       if (!constantTimeTokenEqual(request.headers.authorization ?? '', `Bearer ${token}`)) { fail(401, 'Unauthorized'); return }
       this.refreshConnections()
       const mcp = bridge.terminalMcp === true && request.url === '/terminal/mcp'
+      const authorizeNotes = (): string => {
+        this.refreshConnections()
+        const current = this.options.session(sessionId)
+        const ownerId = this.ownerFor(sessionId, profileId)
+        if (this.stopping || !ownerId || this.bridges.get(sessionId) !== bridge || !bridge.connected || !liveSession(current?.status) || !this.bridgeAllowed(current, bridge)) {
+          throw new Error('Git diff notes require a live, eligible session in its owning project.')
+        }
+        return ownerId
+      }
       if (request.url === '/terminal' || mcp) {
         const actor: ToolActor = { ownerId: this.ownerFor(sessionId, profileId), sessionId }
         void this.serveTerminal(request, response, profileId, () => {
@@ -2592,22 +2606,20 @@ export class ProjectToolService {
               : 'Terminal control requires an eligible local session with terminal access.')
           }
           if (this.bridges.get(sessionId) !== bridge || !bridge.connected) throw new Error('Terminal control requires a live session in its owning project.')
-        }, actor, mcp); return
+        }, actor, mcp ? async value => {
+          const ownerId = authorizeNotes()
+          if (!this.options.gitNotesAction) throw new Error('Git diff notes are unavailable.')
+          const result = await this.options.gitNotesAction(sessionId, profileId, ownerId, value)
+          authorizeNotes()
+          return result
+        } : undefined); return
       }
       const session = this.options.session(sessionId)
       if (!this.bridgeAllowed(session)) { fail(403, 'Browser control is unavailable to read-only, side-chat, remote, or reviewer sessions.'); return }
       if (!liveSession(session?.status)) { fail(409, 'CLI session is not running; resume it to use the browser.'); return }
       if (!bridge.connected) { fail(409, 'Browser control requires a live session in its owning project.'); return }
       if (request.url === '/git-notes') {
-        void this.serveGitNotes(request, response, sessionId, profileId, () => {
-          this.refreshConnections()
-          const current = this.options.session(sessionId)
-          const ownerId = this.ownerFor(sessionId, profileId)
-          if (this.stopping || !ownerId || this.bridges.get(sessionId) !== bridge || !bridge.connected || !liveSession(current?.status) || !this.bridgeAllowed(current, bridge)) {
-            throw new Error('Git diff notes require a live, eligible session in its owning project.')
-          }
-          return ownerId
-        })
+        void this.serveGitNotes(request, response, sessionId, profileId, authorizeNotes)
         return
       }
       // Recordings the user added to this session's prompt stay readable after the project's last browser page closes.

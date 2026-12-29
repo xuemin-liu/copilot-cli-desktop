@@ -42,7 +42,8 @@ test('Windows Codex overrides use fresh server names, absolute paths and literal
 
 test('terminal MCP discovers without a grant and never dispatches notifications or unsupported requests', async () => {
   const calls: object[] = []
-  const respond = (input: unknown) => terminalMcpResponse(input, async args => { calls.push(args); return [] })
+  const noted: unknown[] = []
+  const respond = (input: unknown) => terminalMcpResponse(input, async args => { calls.push(args); return [] }, async request => { noted.push(request); return { saved: true } })
   assert.match(JSON.stringify(await respond(rpc('initialize', { protocolVersion: '2025-06-18' }))), /2025-06-18/)
   assert.match(JSON.stringify(await respond(rpc('tools/list'))), /session_terminal/)
   const { method, params } = call({ action: 'write', id: 'own', text: 'oops' })
@@ -58,6 +59,19 @@ test('terminal MCP discovers without a grant and never dispatches notifications 
   await respond(call(read))
   await respond(call({ action: 'interrupt', id: 'pane' }))
   assert.deepEqual(calls, [{ action: 'list' }, read, { action: 'interrupt', id: 'pane' }])
+
+  // The notes tools of WSL, so that Codex needs no shell command that its policy refuses.
+  const notes = (name: string, args: object) => respond(rpc('tools/call', { name: 'session_git_notes_' + name, arguments: args }))
+  assert.match(JSON.stringify(await respond(rpc('tools/list'))), /session_git_notes_read.*session_git_notes_write.*session_git_notes_delete/)
+  assert.match(JSON.stringify(await notes('read', { action: 'guide' })), /Do not run them here.*COPILOT_DESKTOP_GIT_NOTES_HELPER/)
+  for (const [name, args] of [['read', { action: 'add' }], ['write', { action: 'delete', noteId: 'n' }], ['read', { action: 'current', file: 'x' }]] as const) {
+    assert.match(JSON.stringify(await notes(name, args)), /-32602/)
+  }
+  assert.deepEqual(noted, [])
+  const reply = { action: 'reply', noteId: 'n', questionId: 'q', text: 'Done' }
+  assert.match(JSON.stringify(await notes('write', reply)), /saved/)
+  assert.deepEqual(noted, [reply])
+  assert.equal(calls.length, 3)
 })
 
 const powershell = process.platform === 'win32' ? windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe') : process.env.TEST_PWSH
@@ -84,7 +98,7 @@ test('PowerShell relays UTF-8 lines through the adjacent endpoint only, without 
     const result = await terminalMcpResponse(body, async args => {
       if (args.action === 'write') received.push(String(args.text))
       return [{ id: 'pane', title: '测试' }]
-    })
+    }, async () => assert.fail('no notes request'))
     if (!result) response.writeHead(204)
     response.end(JSON.stringify(result))
   })

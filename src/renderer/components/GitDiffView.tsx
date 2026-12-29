@@ -153,7 +153,10 @@ export interface DiffNotesProps {
   /** The items were read for this diff before, and stay in view while they are read again. */
   held?: boolean
   canAsk: boolean
+  /** Questions can only go to the prompt box, for the person to send. */
   manual?: boolean
+  /** The prompt box is offered beside sending, for a CLI whose prompt Desktop may not recognize. */
+  canPaste?: boolean
   busy?: boolean
   onRetry?(noteId: string, questionId: string): void
   onReveal?(note: GitDiffNote): void
@@ -163,7 +166,7 @@ export interface DiffNotesProps {
   refreshUnavailable?: string | undefined
   askUnavailable?: string | undefined
   /** `fix` asks to change the code because of what `question` says. */
-  onAsk(noteId: string, question: string, fix?: boolean): Promise<boolean>
+  onAsk(noteId: string, question: string, fix?: boolean, paste?: boolean): Promise<boolean>
   fixUnavailable?: string | undefined
   onDeleteNote(noteId: string): void
   onDeleteQuestion(noteId: string, questionId: string): void
@@ -356,7 +359,7 @@ function NoteCard({ note, notes, drafts, lines }: {
   const status = note.location ? locationLabel[note.location] : note.stale ? 'Diff changed' : undefined
   const regenerateReason = notes.verifyUnavailable ?? regenerationBlocker(note) ?? notes.refreshUnavailable
   const unavailable = lines || note.stale || note.unanchored ? 'Select a current line to ask about this code.'
-    : notes.canAsk || manual ? undefined : notes.askUnavailable ?? 'Open a docked Copilot session first.'
+    : notes.canAsk || manual ? undefined : notes.askUnavailable ?? 'Open a docked session first.'
   const fixUnavailable = unavailable ?? notes.fixUnavailable
   const blocked = fixing ? fixUnavailable : unavailable
   const hint = notes.refreshing ? 'Refreshing diff…' : blocked ??
@@ -364,10 +367,10 @@ function NoteCard({ note, notes, drafts, lines }: {
   const onToggleAsk = (): void => drafts.toggle(note.id)
   const onToggleFix = (): void => drafts.toggle(note.id, true)
   const onClose = fixing ? onToggleFix : onToggleAsk
-  const submit = (): void => {
+  const submit = (paste = false): void => {
     if (busy || notes.refreshing || blocked) return
     void drafts.submit(note.id, async (id, text) => {
-      const accepted = await notes.onAsk(id, text, fixing)
+      const accepted = await notes.onAsk(id, text, fixing, paste)
       if (accepted && !manual) keepDiffFocus(card.current)
       return accepted
     })
@@ -446,11 +449,13 @@ function NoteCard({ note, notes, drafts, lines }: {
             placeholder={fixing ? 'What is wrong, and what should happen instead?' : 'Ask why this is coded this way…'}
             text={question} pending={sending ? manual ? 'paste' : 'send' : null} onEdit={text => drafts.edit(note.id, text)}
             hint={hint}
-            onCancel={() => { if (!busy) onClose() }} onEnter={submit} onConfirm={submit} />
+            onCancel={() => { if (!busy) onClose() }} onEnter={() => submit()} onConfirm={() => submit()} />
           <span className="git-diff-comment-actions">
             <button type="button" disabled={busy || notes.refreshing || !question.trim() || !!blocked}
               title={hint}
-              onClick={submit}>{sending ? 'Sending…' : manual ? 'Add to prompt' : draft?.retry ? 'Retry' : fixing ? 'Ask for a fix' : 'Confirm & Send'}</button>
+              onClick={() => submit()}>{sending ? 'Sending…' : manual ? 'Add to prompt' : draft?.retry ? 'Retry' : fixing ? 'Ask for a fix' : 'Confirm & Send'}</button>
+            {notes.canPaste && !manual && note.kind !== 'question' && <button type="button" disabled={busy || notes.refreshing || !question.trim() || !!blocked}
+              title="Put this in the CLI prompt without sending" onClick={() => submit(true)}>Add to prompt</button>}
             <button type="button" disabled={busy} onClick={onClose}>Cancel</button>
           </span>
         </span>
@@ -476,7 +481,7 @@ function CommentEditor({ draft, comments, anchor, existing, onSent }: {
     if (!blocked && add) void draft.submit(async value => comments.onChange(key, anchor, value) !== false && add(anchor, value.trim()), 'paste')
   }
   const inline = comments.onAskLine
-  const reason = comments.askUnavailable ?? (!inline ? 'Open a docked Copilot session first.'
+  const reason = comments.askUnavailable ?? (!inline ? 'Open a docked session first.'
     : comments.refreshing ? 'Wait for the diff to refresh.' : !text.trim() ? 'Enter a question first.' : undefined)
   const ask = (): void => {
     if (blocked || !inline || reason) return
@@ -494,9 +499,9 @@ function CommentEditor({ draft, comments, anchor, existing, onSent }: {
     else ask()
   }
   const hint = comments.refreshing ? 'Refreshing diff…'
-    : direct ? 'Enter to send to Copilot and read the reply in the CLI'
+    : direct ? 'Enter to send it and read the reply in the CLI'
       : inline && !comments.askUnavailable ? 'Enter to ask inline'
-        : comments.sendUnavailable ?? reason ?? 'Open a Copilot session to send'
+        : comments.sendUnavailable ?? reason ?? 'Open a session to send'
   return (
     <span className="git-diff-comment-editor">
       <DiffEditorInput label="Comment on this line" placeholder="Ask a question or suggest a change"
@@ -505,7 +510,7 @@ function CommentEditor({ draft, comments, anchor, existing, onSent }: {
       <span className="git-diff-comment-actions">
         <button type="button" disabled={blocked} onClick={save} title={`Save this comment (${confirmKey})`}>Save</button>
         <button type="button" className="git-diff-ask" disabled={blocked || !!reason} onClick={ask}
-          title={reason ?? 'Ask Copilot and read the answer on this line (Enter)'}>{pending === 'ask' ? 'Sending…' : edit.retry ? 'Retry' : 'Ask'}</button>
+          title={reason ?? 'Ask the session and read the answer on this line (Enter)'}>{pending === 'ask' ? 'Sending…' : edit.retry ? 'Retry' : 'Ask'}</button>
         <button type="button" disabled={blocked || !comments.onAddToPrompt} onClick={addToPrompt}
           title={comments.promptUnavailable ?? 'Save this comment and put it in the CLI prompt without sending'}>Add to prompt</button>
         <button type="button" disabled={sending} onClick={draft.cancel} title="Discard the edit (Esc)">Cancel</button>
