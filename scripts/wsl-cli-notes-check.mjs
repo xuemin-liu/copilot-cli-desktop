@@ -298,7 +298,7 @@ if (!process.versions.electron) {
     // Claude Code can first ask whether auto mode should be the default, also after it showed its prompt box. Escape declines.
     // One pressed before the question takes keys is lost, so press again while it stands.
     await until(async () => {
-      if (cli === 'claude' && session.composer?.state !== 'empty' && /esc\s*to\s*decline/.test(await screen())) {
+      if (cli === 'claude' && session.composer?.state !== 'empty' && /esc to decline/.test(session.screen?.currentRows()?.join('\n') ?? '')) {
         await delay(1000)
         if (session.composer?.state !== 'empty') await ipc('writeTab', tabId, '\x1b')
         await delay(1000)
