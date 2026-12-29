@@ -20,7 +20,7 @@ if (!process.versions.electron) {
   const directory = await mkdtemp(join(tmpdir(), 'git-panel-app-'))
   const env = { ...process.env, GIT_PANEL_APP_DIR: directory, GIT_PANEL_APP_ARTIFACTS: artifacts }
   delete env.ELECTRON_RUN_AS_NODE
-  const model = questions && createCheckModelServer({ reply: diffQuestionReply })
+  const model = questions && createCheckModelServer({ reply: diffQuestionReply, delayMs: 500 })
   if (model) {
     await new Promise(accept => model.listen(0, '127.0.0.1', accept))
     Object.assign(env, {

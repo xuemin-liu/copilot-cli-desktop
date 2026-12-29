@@ -137,7 +137,8 @@ async function probePane(key, discovered) {
 }
 
 function serve(reply) {
-  const model = createCheckModelServer({ reply: reply ?? function (request) {
+  // No real model answers at once. A turn shorter than Desktop's 80 ms look at the screen leaves it waiting for that turn.
+  const model = createCheckModelServer({ delayMs: reply ? 500 : 0, reply: reply ?? function (request) {
     const messages = request.messages ?? []
     const index = messages.findLastIndex(m => m.role === 'user')
     const content = JSON.stringify(messages[index]?.content ?? '')
