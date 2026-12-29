@@ -210,6 +210,33 @@ test('a recovery probe follows bounded pages for the same nonce and stops at a t
   for (const call of calls) assert.deepEqual(call, { op: 'prompt-status', ...options })
 })
 
+test('explicit Git readiness verifies timely Linux evidence without updating the workflow sample', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const identity = 'a'.repeat(64)
+  const replies: unknown[] = ['more', { identity, idle: true }, { identity, idle: false }, 'partial',
+    { identity: 'b'.repeat(64), idle: true }, { identity, idle: 'yes' }, { identity, idle: true }, { identity, idle: true }]
+  const calls: unknown[] = []
+  const client = { started: true, target: { name: 'Ubuntu', root: '/project', guid: randomUUID() },
+    call: (async (request: unknown) => { calls.push(request); return replies.shift() }) as WslClient['call'] }
+  const relay = new WslPromptRelay(client, { close() {}, request: async () => ({ ok: false, message: '' }) }, id)
+  const first = relay.gitQuestionReadiness()
+  assert.equal(await relay.gitQuestionReadiness(), null, 'a concurrent click cannot borrow this proof')
+  assert.equal(await first, true)
+  assert.equal(relay.status, null)
+  assert.equal(relay.observedMessages, undefined)
+  assert.equal(await relay.gitQuestionReadiness(), false)
+  for (const reason of ['torn log', 'changed history', 'malformed reply']) assert.equal(await relay.gitQuestionReadiness(), null, reason)
+  const delayed = relay.gitQuestionReadiness()
+  t.mock.timers.tick(3001)
+  assert.equal(await delayed, null)
+  const disconnected = relay.gitQuestionReadiness()
+  client.started = false
+  assert.equal(await disconnected, null)
+  assert.equal(await relay.gitQuestionReadiness(), null)
+  assert.equal(calls.length, 8)
+  for (const call of calls) assert.deepEqual(call, { op: 'git-question-readiness' })
+})
+
 test('late and unanswered checks block input and share a bounded retry window until fresh verification', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   const status: WslPromptStatus = { identity: 'a'.repeat(64), offset: 40, version: null, mode: null, idle: true,

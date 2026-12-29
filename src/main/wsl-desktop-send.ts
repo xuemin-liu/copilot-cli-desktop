@@ -7,6 +7,7 @@ import type { PtySession } from './pty-session.js'
 export const wslPromptRelays = new WeakMap<PtySession, WslPromptRelay>()
 // Git questions can run without meetings. Keep their receipt checks separate from scheduled send eligibility.
 export const wslGitQuestionRelays = new WeakMap<PtySession, WslPromptRelay>()
+export const WSL_PROMPT_FRESH_MS = 6000
 
 function validStatus(s: WslPromptStatus | null): s is WslPromptStatus {
   return !!s && typeof s.identity === 'string' && /^[a-f0-9]{64}$/.test(s.identity)
@@ -38,7 +39,7 @@ export class WslPromptRelay {
   get meeting(): boolean { return !!this.endpoint.meetingActive }
   get status(): WslPromptStatus | null {
     const age = Date.now() - this.checked
-    return this.connected && age >= 0 && age < 6000 ? this.last : null
+    return this.connected && age >= 0 && age < WSL_PROMPT_FRESH_MS ? this.last : null
   }
   /** Wait briefly for a complete, timely answer. No cached evidence authorizes input during a retry. */
   get awaitingRefresh(): boolean {
@@ -52,6 +53,26 @@ export class WslPromptRelay {
     if (!this.identity) return null
     const scope = [this.target.guid, this.identity, profile, this.target.root, this.sessionId]
     return 'wsl:' + createHash('sha256').update(JSON.stringify(scope)).digest('hex')
+  }
+
+  /** A tools-only check for this click. Pin the same history as Git receipts without populating workflow status. */
+  async gitQuestionReadiness(): Promise<boolean | null> {
+    if (this.busy || !this.connected) return null
+    this.busy = true
+    try {
+      const start = Date.now()
+      for (let page = 0; page < 32; page++) {
+        const reply = await this.client.call({ op: 'git-question-readiness' }).catch(() => null)
+        const elapsed = Date.now() - start
+        if (!this.connected || elapsed < 0 || elapsed > 3000) return null
+        if (reply === 'more') continue
+        if (!reply || reply === 'partial' || typeof reply.idle !== 'boolean' || typeof reply.identity !== 'string'
+          || !/^[a-f0-9]{64}$/.test(reply.identity) || (this.identity && reply.identity !== this.identity)) return null
+        this.identity = reply.identity
+        return reply.idle
+      }
+      return null
+    } finally { this.busy = false }
   }
 
   probe(options: Omit<WslProbe, 'op'> & { recover?: false }): Promise<WslPromptStatus | null>
