@@ -17,6 +17,7 @@ import { createGitFixture, findGitForTests, folderLink, shellPath } from './fixt
 import { TRASH_NAME } from './host-path.js'
 import type { GitFixture } from './fixtures/git-fixture.js'
 import { GitCancelledError, GitService, GitStaleError, STATUS_TOO_LARGE_MESSAGE, isIndexLockFailure } from './git-service.js'
+import { diffChangeSignature } from './git-diff-lines.js'
 import { discoverRepos } from './git-discovery.js'
 import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
 import { sessionWorktreeCheck } from './wsl-linux-worktree.js'
@@ -168,7 +169,7 @@ shardedTest('editing a changed file again is pushed as a change, with the file l
   assert.match((await h.service.getDiff(SUBSCRIBER, PROFILE, first.id, after.unstaged[0]!.id, false)).text, /a second, longer edit/)
 
   // An untracked file edited again is news too; a refresh with no edit is not.
-  writeFileSync(join(h.project, 'new.txt'), 'more text\n')
+  writeFileSync(join(h.project, 'new.txt'), 'more text')
   h.service.requestRefresh(PROFILE)
   const third = repoAt(await waitFor(() => h.events.length > baseline + 1 && h.events.at(-1)), '.')!
   assert.notEqual(third.contentStamp, second.contentStamp)
@@ -177,11 +178,18 @@ shardedTest('editing a changed file again is pushed as a change, with the file l
   assert.equal(h.events.length, baseline + 2, 'an unchanged poll pushes nothing')
 
   // Staging moves both files in the list and changes neither.
+  const changes = async (): Promise<string[]> => {
+    const status = await h.service.getStatus(SUBSCRIBER, PROFILE, first.id)
+    const entries = [...status.staged, ...status.unstaged, ...status.untracked].sort((a, b) => a.path < b.path ? -1 : 1)
+    return Promise.all(entries.map(async entry => diffChangeSignature((await h.service.getDiff(SUBSCRIBER, PROFILE, first.id, entry.id, status.staged.includes(entry))).text)))
+  }
+  const unstaged = await changes()
   h.fixture.plain(h.project, 'add', '.')
   h.service.requestRefresh(PROFILE)
   const staged = repoAt(await waitFor(() => h.events.length > baseline + 2 && h.events.at(-1)), '.')!
   assert.equal((await h.service.getStatus(SUBSCRIBER, PROFILE, first.id)).staged.length, 2)
   assert.equal(staged.contentStamp, third.contentStamp)
+  assert.deepEqual(await changes(), unstaged)
 })
 
 shardedTest('a status too large to read says so plainly, and lists nothing to act on', { skip }, async (t) => {
