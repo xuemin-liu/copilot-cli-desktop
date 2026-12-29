@@ -9,6 +9,7 @@ import { parseSafeHttpUrl } from './external-targets.js'
 import { helpListsFlag, otherCliModelSelection, type PerCliConfig } from './agent-cli-settings.js'
 import type { DeliveryTarget } from './deliver-pr.js'
 import type { ReviewRefs } from './pr-review-revision.js'
+import type { ReviewPause } from './pr-review-pause.js'
 import type { PermissionPreset } from './permission-presets.js'
 import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
 import { reviewOriginMatchesPull } from './pr-forge-evidence.js'
@@ -733,6 +734,7 @@ export type TempReviewerSeat = ResolvedReviewer & {
   checkedOutBase: string
   /** For the next brief only. Never used as evidence of approval. */
   priorHead?: string | null
+  explained?: boolean
   needsAttention: boolean
   error: string | null
   keptCheckoutPath: string | null
@@ -780,6 +782,9 @@ export interface TempReviewerGroup {
   refs?: ReviewRefs
   /** A confirmed move invalidates approval, even if a branch moves back. */
   obsolete?: string
+  /** Updated independently of the sticky first observation and of approval evidence. */
+  pause?: ReviewPause
+  recoveredRound?: number
   /** Set while a completed approval is kept although its target branch advanced. `base` stays the reviewed one. */
   retainedReview?: RetainedReview
   /** The last target tip a check accepted. A later tip that does not contain it means rewritten history. */
@@ -816,6 +821,12 @@ export interface TempReviewerGroup {
 
 export function prReviewRoundLimitReached(group: Pick<TempReviewerGroup, 'round' | 'maxRounds'>): boolean {
   return group.maxRounds !== null && group.round >= group.maxRounds
+}
+
+export function isRecoveryReplay(group: TempReviewerGroup, head: string, base: string, summary: string): boolean {
+  const current = group.roundHistory.at(-1)
+  return group.recoveredRound === group.round && current?.round === group.round
+    && current.head === head.trim().toLowerCase() && current.base === base.trim().toLowerCase() && current.summary === summary.trim()
 }
 
 export function prReviewRoundLimitHeading(group: Pick<TempReviewerGroup, 'marker' | 'id' | 'round' | 'head' | 'base'>): string {
@@ -1188,7 +1199,9 @@ export class TempReviewerRegistry {
         && seat.checkedOut === group.head && seat.checkedOutBase === group.base
         && !group.obsolete && !group.baseMovedInGroup && !group.skippedSeatsForHead.has(seat.id) ? group.head : null
     }
+    if (group.obsolete || (group.refs && group.base !== base)) group.recoveredRound = group.round + 1
     delete group.obsolete
+    delete group.pause
     delete group.retainedReview
     delete group.acceptedBase
     group.round += 1
@@ -1197,6 +1210,7 @@ export class TempReviewerRegistry {
     // The revision is broadcast before asynchronous handover, even for an idle tab that stays open.
     for (const seat of group.requiredSeats.values()) {
       delete seat.verification
+      delete seat.explained
       seat.seatReceiptTokenHash = null
     }
     group.roundHistory.push({
@@ -1216,6 +1230,7 @@ export class TempReviewerRegistry {
     if (!group || group.stage === 'ended' || !seat) throw new Error('That reviewer seat is not active')
     seat.generation = randomUUID()
     delete seat.verification
+    delete seat.explained
     seat.lifecycle = 'starting'
     seat.tabId = null
     if (!options?.keepArea) {
@@ -1459,6 +1474,7 @@ export class TempReviewerRegistry {
   }
 
   view(group: TempReviewerGroup, forDisplay = false): TempReviewerGroupView {
+    const paused = group.stage !== 'ended' && group.obsolete
     const seats: TempReviewerSeatView[] = [...group.requiredSeats.values()].map((seat) => {
       const verdict = deriveSeatVerdict(seat)
       return {
@@ -1469,7 +1485,9 @@ export class TempReviewerRegistry {
         tabId: seat.tabId,
         verdict,
         checkedOut: seat.checkedOut || null,
-        needsAttention: seat.needsAttention || verdict === 'failed' || verdict === 'incomplete' || verdict === 'timed-out',
+        ...(paused && seat.explained && { explained: true as const }),
+        needsAttention: paused ? verdict === 'reviewing' && seat.needsAttention
+          : seat.needsAttention || verdict === 'failed' || verdict === 'incomplete' || verdict === 'timed-out',
         error: seat.error,
         keptCheckoutPath: seat.keptCheckoutPath,
         ...(forDisplay && seat.verification ? { verification: {
@@ -1496,6 +1514,10 @@ export class TempReviewerRegistry {
       stage: group.stage,
       outcome: group.outcome,
       seats,
+      ...(paused && { pause: {
+        ...(group.pause ?? { state: 'checking' as const }),
+        atLimit: prReviewRoundLimitReached(group), waitingForSeats: !this.allSeatsSettledForRound(group),
+      } }),
       notice: group.stage === 'ended' ? group.notice : group.obsolete ?? group.notice,
       endedAt: group.endedAt,
       ...(group.hostTabClosedAt !== null ? { hostTabClosedAt: group.hostTabClosedAt } : {}),
@@ -1504,6 +1526,12 @@ export class TempReviewerRegistry {
 
   views(): TempReviewerGroupView[] {
     return [...this.groups.values()].map((group) => this.view(group, true))
+  }
+
+  /** Progress of a merge check wakes the author but cannot disturb a finish checking seat evidence. */
+  waitStateKey(group: TempReviewerGroup): string | null {
+    const settled = this.settledStateKey(group)
+    return group.pause && group.stage === 'active' ? JSON.stringify([settled, group.pause]) : settled
   }
 
   settledStateKey(group: TempReviewerGroup, precomputedView?: TempReviewerGroupView): string | null {
@@ -1647,7 +1675,7 @@ export async function reconcileSeatWithEvidenceLoader(options: {
   onClearTimer?: (seat: TempReviewerSeat) => void
   onBroadcast?: () => void
   loadEvidence: () => Promise<
-    | { supported: true; verified: { verdict: 'approved' | 'findings'; claimedKeys: string[] } | null; obsolete?: string }
+    | { supported: true; verified: { verdict: 'approved' | 'findings'; claimedKeys: string[] } | null; obsolete?: string; explained?: boolean }
     | { supported: false }
   >
 }): Promise<{ ok: boolean; message: string }> {
@@ -1714,7 +1742,9 @@ export async function reconcileSeatWithEvidenceLoader(options: {
       }
       if (group.obsolete) {
         onClearTimer?.(seat)
-        registry.recordSeatOutcome(seat, 'incomplete', { error: group.obsolete })
+        if (loaded.explained) seat.explained = true
+        if (trigger === 'crashed') registry.recordSeatOutcome(seat, 'failed', { error: 'Reviewer session exited with an error.' })
+        else registry.recordSeatOutcome(seat, 'incomplete', { error: null })
         onBroadcast?.()
         return { ok: false, message: group.obsolete }
       }

@@ -57,11 +57,12 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
     return { repoFolder: '', files: reason ? [{ path: 'b.txt', staged: true, changes: 0, explained: 0, missing: [], reason }] : [], moreFiles: 0, summary }
   })
   ipcMain.handle('desktop:git-notes-clear-summary', () => { overview.summary = null })
-  let seeded
+  let seeded, held = null
   ipcMain.handle('desktop:git-diff-context', (event, ...args) => notes.reportDiffContext(event.sender.id, ...args))
   ipcMain.handle('desktop:git-notes-get', async (event, profile, repo, ...args) => {
     seeded ??= seed(directory, profileId, service.repoFolder(event.sender.id, profile, repo))
     await seeded
+    if (held) { held.waiting = true; await held.promise }
     return notes.getFileNotes(profile, event.sender.id, repo, ...args)
   })
   ipcMain.handle('desktop:git-notes-reattach', (event, ...args) => notes.reattachFromUi(event.sender.id, ...args))
@@ -196,6 +197,48 @@ export function registerRefreshCheck({ ipcMain, service, directory, window, prof
     const store = gitDiffNotesStorePath(directory, profileId)
     const saved = JSON.parse(await readFile(store, 'utf8'))
     const { repoFolder } = Object.values(saved.buckets)[0]
+
+    // Reading only the notes, a change in another file leaves the reader where they were, also while the notes are read again.
+    await click('.git-diff-area .git-diff-notes-only')
+    await until('document.querySelectorAll(".git-reading .git-reading-block").length === 2', 'only the notes')
+    window.setContentSize(460, 560)
+    await until('innerHeight === 560', 'a short window')
+    await ui('document.querySelector(".git-reading-block:last-child .git-reading-code summary").click()')
+    await until('!!document.querySelector(".git-reading-code .git-diff-lines")', 'the code of a note')
+    const place = () => ui(`(() => {
+      const area = document.querySelector('.git-reading')
+      return { top: area?.scrollTop, open: !!area?.querySelector('details.git-reading-code[open] .git-diff-lines'), blocks: area?.querySelectorAll('.git-reading-block').length }
+    })()`)
+    await ui('document.querySelector(".git-reading").scrollTop = 120')
+    const before = await place()
+    assert.equal(before.top, 120)
+    let release
+    held = { promise: new Promise(resolve => { release = resolve }), waiting: false }
+    const reading = held
+    await writeFile(join(repoFolder, 'later.txt'), 'Changed meanwhile\n')
+    service.requestRefresh(profileId)
+    for (const end = Date.now() + 30_000; !reading.waiting; await new Promise(resolve => setTimeout(resolve, 100))) {
+      assert.ok(Date.now() < end, 'the notes are read again after a change in another file')
+    }
+    await until('document.querySelector(".git-refresh-notes")?.disabled', 'actions wait for the notes')
+    assert.deepEqual(await place(), before)
+    held = null
+    release()
+    await until('document.querySelector(".git-refresh-notes")?.disabled === false', 'the notes are current again')
+    assert.deepEqual(await place(), before)
+    // The choice is the same in a commit, and changing it there changes it here.
+    await ui('[...document.querySelectorAll(".git-panel [role=tab]")].find(node => /history/i.test(node.textContent)).click()')
+    await until('!!document.querySelector(".git-log-subject")', 'the history')
+    await click('.git-log-subject')
+    await until('!!document.querySelector(".git-commit-file")', 'the files of the commit')
+    await click('.git-commit-file')
+    await until('document.querySelector(".git-commit-details .git-diff-notes-only")?.ariaPressed === "true"', 'only the notes in a commit')
+    await click('.git-commit-details .git-diff-notes-only')
+    await ui('[...document.querySelectorAll(".git-panel [role=tab]")].find(node => /changes/i.test(node.textContent)).click()')
+    await until(`!!document.querySelector('.git-diff-area .git-diff-lines ${thread}') && !document.querySelector('.git-reading')`, 'the code is back in Changes')
+    window.setContentSize(460, 900)
+    await until('innerHeight === 900', 'height restored')
+
     const createdAt = new Date().toISOString()
     for (let file = 1; file <= 5; file++) {
       const path = 'other' + file + '.txt'

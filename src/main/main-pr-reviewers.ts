@@ -23,8 +23,23 @@ import {
   ReviewMoved,
   reviewRefs,
   revisionChange,
+  type ReviewPair,
   type ReviewRefs,
 } from './pr-review-revision.js'
+import {
+  canReviewUpdate,
+  checkedPause,
+  pauseAdvice,
+  pauseNextStep,
+  requiresReviewStop,
+  UNCHECKED_MERGE,
+  type ReviewPause,
+} from './pr-review-pause.js'
+import {
+  blockReviewRound,
+  pauseReview,
+  refreshReviewPause,
+} from './main-review-pause.js'
 import {
   exactLinuxPost,
   linuxVerdict,
@@ -63,6 +78,7 @@ import { killProcessTree } from './process-tree.js'
 import {
   hashSeatReceiptToken,
   hasPrReviewLimitRecord,
+  hasReviewExplanation,
   isVerifiedGitea,
   resolveTrustedForgeEndpoint,
   resolveVerifiedForgeKind,
@@ -74,6 +90,7 @@ import {
   buildReviewerBrief,
   discloseAgentConfigs,
   interactiveSeatsToReconcile,
+  isRecoveryReplay,
   normalizePullUrlKey,
   parseAnyPullRequestInput,
   prReviewAndFixRequest,
@@ -122,6 +139,7 @@ import {
   sameFolderOnDisk,
 } from './git-discovery.js'
 import type { DesktopSessionTab } from './types.js'
+import type { TempReviewerGroupView } from './types.js'
 import { realPathNative } from './real-path.js'
 import { samePath } from './host-path.js'
 import type { WorkspaceProfile } from './types.js'
@@ -311,9 +329,9 @@ export function explicitHttpOriginFromGitOrigin(rawOrigin: string): string | nul
   }
 }
 
-type ReviewSubject = Pick<TempReviewerGroup, 'hostTabId' | 'origin' | 'prNumber' | 'prUrl' | 'repository' | 'projectPath' | 'deliveryTarget' | 'refs'> & { base?: string }
+type ReviewSubject = Pick<TempReviewerGroup, 'hostTabId' | 'origin' | 'prNumber' | 'prUrl' | 'repository' | 'projectPath' | 'deliveryTarget' | 'refs' | 'pause'> & { base?: string }
 
-async function currentOriginTips(subject: ReviewSubject, runner: GitRunner, refs: ReviewRefs) {
+export async function currentOriginTips(subject: ReviewSubject, runner: GitRunner, refs: ReviewRefs) {
   const { projectPath: cwd, origin } = subject
   const result = await runner.run({ cwd, args: ['remote', 'get-url', 'origin'], kind: 'read', disableHooks: true,
     timeoutMs: 30_000, maxStdoutBytes: 64_000 })
@@ -326,12 +344,27 @@ async function currentOriginTips(subject: ReviewSubject, runner: GitRunner, refs
 async function prepareReviewRevision(
   subject: ReviewSubject, runner: GitRunner | null, headInput?: string, baseInput?: string, linux?: WslReviewGuard,
 ) {
+  // This check precedes the last live ref read. Nothing in a background observation admits a round.
+  const checkUpdate = async (pair: ReviewPair): Promise<ReviewPause | undefined> => {
+    if (!subject.base || (pair.base === subject.base && !subject.pause?.conflictSeen)) return
+    if (linux) {
+      const { snapshot, advance } = await refreshLinuxPull(linux, true, true, subject.base, true)
+      const moved = revisionChange(pair, snapshot)
+      if (moved) throw new ReviewMoved(moved, 'advance', { head: snapshot.head, base: snapshot.base })
+      return checkedPause(pair, advance, subject.pause)
+    }
+    if (!runner || (!subject.refs && !subject.deliveryTarget)) return
+    return checkedPause(pair, await inspectTargetAdvance(runner, subject.projectPath, subject.base, pair), subject.pause)
+  }
   if (linux) {
     if (subject.prUrl !== linux.pull.url || !linux.current() || !linux.checked.inspection) throw new Error('The Linux PR changed.')
-    const { snapshot } = await refreshLinuxPull(linux, true)
+    const update = await checkUpdate(linux.pull)
+    const { snapshot } = await refreshLinuxPull(linux, true, true)
+    const moved = revisionChange(linux.pull, snapshot)
+    if (moved) throw new ReviewMoved(moved, 'advance', { head: snapshot.head, base: snapshot.base })
     deliveryTiming?.revision(subject.hostTabId, subject.prNumber, linux.pull, snapshot)
     const refs = reviewRefs(subject, { supported: true, snapshot })
-    return { revisions: linux.pull, configInspection: linux.checked.inspection, refs }
+    return { revisions: linux.pull, configInspection: linux.checked.inspection, refs, update }
   }
   if (!runner) throw new Error('Git is not available.')
   const read = () => loadForgeEvidenceForGroup(subject, { liveBranchTips: true, metadataOnly: true })
@@ -350,6 +383,7 @@ async function prepareReviewRevision(
   const revisions = await resolveGitRevisionsForReview(runner, subject.projectPath, headInput, baseInput)
   if (!revisions.ok) throw new Error(revisions.message)
   const configInspection = await inspectReviewCommitAgentConfigs(runner, subject.projectPath, subject.origin, revisions.head, revisions.base)
+  const update = await checkUpdate(revisions)
   const refs = await confirmReviewRevision(pin, revisions, async () => {
     const live = await read()
     if (live.supported) deliveryTiming?.revision(subject.hostTabId, subject.prNumber, revisions, live.snapshot)
@@ -361,7 +395,7 @@ async function prepareReviewRevision(
       if (named && named[1] !== ref) throw new ReviewMoved('Requested branch does not match the live PR. Check the source and target refs.')
     }
   }
-  return { revisions, configInspection, refs }
+  return { revisions, configInspection, refs, update }
 }
 
 function obsoleteMessage(group: TempReviewerGroup, reason: string | ReviewMoved): string {
@@ -384,14 +418,10 @@ export async function requireCurrentReview(group: TempReviewerGroup): Promise<vo
       if (!runner) throw new Error('Git is not available.')
       return currentOriginTips(group, runner, refs)
     })
-    if (!current() || group.obsolete) throw new Error(group.obsolete ?? 'The review round changed.')
+    if (!current()) throw new Error('The review round changed.')
+    if (group.obsolete) throw new ReviewMoved(group.obsolete)
   } catch (error) {
-    if (error instanceof ReviewMoved && current()) {
-      group.obsolete ??= obsoleteMessage(group, error)
-      tempReviewers.wakeAll()
-      broadcastState()
-      throw new ReviewMoved(group.obsolete)
-    }
+    if (error instanceof ReviewMoved && current()) pauseReview(group, error)
     throw error
   }
 }
@@ -409,6 +439,7 @@ export async function reconcileTempReviewerSeatEvidence(
   const prev = tempGroupVerifyQueues.get(group.id) ?? Promise.resolve()
   let result: MeetingResponse = { ok: false, message: 'Verification skipped.' }
   const next = prev.catch(() => {}).then(async () => {
+    let change: ReviewMoved | undefined
     result = await reconcileSeatWithEvidenceLoader({
       registry: tempReviewers,
       group,
@@ -429,7 +460,10 @@ export async function reconcileTempReviewerSeatEvidence(
         try {
           reviewRefs(group, loaded)
         } catch (error) {
-          if (error instanceof ReviewMoved) return { supported: true, verified: null, obsolete: obsoleteMessage(group, error) }
+          if (error instanceof ReviewMoved) {
+            change = error
+            return { supported: true, verified: null, obsolete: obsoleteMessage(group, error) }
+          }
           throw error
         }
         if (!loaded.supported) return { supported: false }
@@ -448,9 +482,14 @@ export async function reconcileTempReviewerSeatEvidence(
         // The named branch (not the PR's cached base SHA) changed after admission.
         // A later return to the original tip cannot restore this round's approvals.
         const moved = revisionChange(group, loaded.snapshot)
-        return { supported: true, verified, ...(moved && { obsolete: obsoleteMessage(group, moved) }) }
+        const { head, base } = loaded.snapshot
+        if (moved) change = new ReviewMoved(moved, 'advance', { head, base })
+        return { supported: true, verified, ...(moved && { obsolete: obsoleteMessage(group, moved) }),
+          explained: !!(moved || group.obsolete) && !verified && hasReviewExplanation(loaded.snapshot, group, seat) }
       },
     })
+    if (change && group.obsolete && group.round === expectedRound && seat.generation === expectedGeneration
+      && group.requiredSeats.get(seat.id) === seat) pauseReview(group, change)
   })
   tempGroupVerifyQueues.set(group.id, next)
   void next.finally(() => {
@@ -706,7 +745,7 @@ async function runLinuxPullSeat(group: TempReviewerGroup, seat: TempReviewerSeat
     if (group.obsolete) throw new ReviewMoved(group.obsolete)
     const { snapshot, pin } = await refreshLinuxPull(guard, false, true)
     const moved = revisionChange({ head, base }, snapshot)
-    if (moved) throw new ReviewMoved(moved)
+    if (moved) throw new ReviewMoved(moved, 'advance', { head: snapshot.head, base: snapshot.base })
     check()
     client = wsl.reviewer({ ...profile.wsl, root: group.projectPath }, () => {})
     release = holdLinuxReviewer(group, seat)
@@ -740,7 +779,7 @@ async function runLinuxPullSeat(group: TempReviewerGroup, seat: TempReviewerSeat
     const live = await refreshLinuxPull(guard, false, true)
     check()
     const changed = revisionChange({ head, base }, live.snapshot)
-    if (changed) group.obsolete ??= obsoleteMessage(group, changed)
+    if (changed) pauseReview(group, new ReviewMoved(changed, 'advance', { head: live.snapshot.head, base: live.snapshot.base }))
     if (!exactLinuxPost(live.snapshot, remoteId, body)) throw new Error('The PR verdict was changed or removed.')
     const receipt = { kind, remoteId, itemType: 'issue' }
     const verified = verifySeatOutcomeFromSnapshot({ snapshot: live.snapshot, head, base, tag, receipt,
@@ -751,13 +790,13 @@ async function runLinuxPullSeat(group: TempReviewerGroup, seat: TempReviewerSeat
     linuxPosts.set(seat, { body, generation, round, followUps })
     tempReviewers.recordSeatOutcome(seat, kind, { claimedKeys: verified.claimedKeys })
   } catch (error) {
-    if (current() && error instanceof ReviewMoved) group.obsolete ??= obsoleteMessage(group, error)
+    if (current() && error instanceof ReviewMoved) pauseReview(group, error)
     if (current() && !group.obsolete && seat.lifecycle === 'running') {
       // The worker may have refused to publish because a tip changed during the turn.
       await requireCurrentReview(group).catch(() => {})
     }
     if (current()) tempReviewers.revokeSeat(seat, group.obsolete ? 'incomplete' : 'failed',
-      group.obsolete ?? (error instanceof Error ? error.message : 'Linux PR review failed.'))
+      group.obsolete ? null : error instanceof Error ? error.message : 'Linux PR review failed.')
   } finally {
     clearTimeout(timer)
     signal.removeEventListener('abort', stop)
@@ -774,6 +813,8 @@ export async function launchTempReviewerSeat(
   options?: { reuseArea?: boolean },
 ): Promise<void> {
   assertReviewerStopped(seat)
+  const { generation } = seat
+  const { round } = group
   const cancel: TempSeatLaunchControl = { cancelled: false, controller: new AbortController() }
   const linux = linuxPulls.get(group)
   const run = linux ? runLinuxPullSeat(group, seat, profile, linux, cancel)
@@ -792,6 +833,12 @@ export async function launchTempReviewerSeat(
     // Cancelled by whoever is taking the seat over (a round or a Retry): its own cleanup has run, and the seat is
     // theirs to report on, so this is no failure.
     if (cancel.cancelled) return
+    if (error instanceof ReviewMoved && group.obsolete) {
+      if (group.stage === 'ended' || group.round !== round || group.requiredSeats.get(seat.id) !== seat || seat.generation !== generation) return
+      tempReviewers.revokeSeat(seat, 'incomplete')
+      broadcastState()
+      return
+    }
     throw error
   } finally {
     if (tempSeatLaunchesInFlight.get(seat) === entry) tempSeatLaunchesInFlight.delete(seat)
@@ -838,16 +885,19 @@ function rememberMinorDeferral(group: TempReviewerGroup, round: number): { minor
 }
 
 export function tempGroupStatusPayload(group: TempReviewerGroup, hostKey?: string): string {
-  const parsed = JSON.parse(tempReviewers.statusPayload(group)) as Record<string, unknown>
+  void refreshReviewPause(group)
+  const parsed = JSON.parse(tempReviewers.statusPayload(group)) as { group: TempReviewerGroupView }
+  const pause = parsed.group.pause
+  if (pause) Object.assign(pause, { advice: pauseAdvice(pause), nextStep: pauseNextStep(pause) })
   // The author's view of the minor-finding deferral: null while the setting is off.
   const afterRounds = minorDeferralRounds(desktopConfig)
   const minorDeferral = afterRounds === null ? null : { afterRounds, active: minorDeferralActive(afterRounds, group.round) }
   return JSON.stringify({ ...parsed, minorDeferral, rereviewOnTargetAdvance: desktopConfig.rereviewOnTargetAdvance, ...(hostKey ? { hostKey } : {}) })
 }
 
-export async function refreshLinuxPull(guard: WslReviewGuard, metadata = false, handoff = false, advancedFrom?: string) {
+export async function refreshLinuxPull(guard: WslReviewGuard, metadata = false, handoff = false, advancedFrom?: string, checkMerge = false) {
   const result = await (await guard.client()).call({ op: 'pull-check', pull: guard.pull, metadata, handoff,
-    ...(advancedFrom ? { advancedFrom } : {}) })
+    ...(advancedFrom ? { advancedFrom } : {}), ...(checkMerge && { checkMerge: true }) })
   // Status and handoff can observe movement. The worker still checks bound refs, origin and identity.
   const expected = handoff ? { ...guard.pull, head: result.snapshot.head, base: result.snapshot.base } : guard.pull
   if (!validLinuxPull(expected, result, guard.checked.snapshot)) throw new Error('The Linux pull request or account changed.')
@@ -1382,14 +1432,14 @@ export async function startTempReviewersMcp(options: {
 }
 
 export async function waitGroupTempReviewers(group: TempReviewerGroup, waitSeconds: number, signal?: AbortSignal): Promise<MeetingResponse> {
+  void refreshReviewPause(group)
   const isEnded = (): boolean => group.stage === 'ended'
   if (isEnded()) return { ok: true, message: tempGroupStatusPayload(group) }
   const baselineSettledKey = group.lastObservedHostSettledKey
   const deadline = Date.now() + Math.min(60, Math.max(1, waitSeconds)) * 1000
   while (!signal?.aborted) {
     if (isEnded()) return { ok: true, message: tempGroupStatusPayload(group) }
-    const view = tempReviewers.view(group)
-    const settledKey = tempReviewers.settledStateKey(group, view)
+    const settledKey = tempReviewers.waitStateKey(group)
     if (settledKey !== null && settledKey !== baselineSettledKey) {
       group.lastObservedHostSettledKey = settledKey
       return { ok: true, message: tempGroupStatusPayload(group) }
@@ -1422,8 +1472,15 @@ function roundCapacityError(group: TempReviewerGroup): MeetingResponse | null {
   const capacity = reviewerCapacityError(additionalSlotsNeeded)
   if (!capacity) return null
   if (group.prNumber) deliveryTiming?.mark(group.hostTabId, 'pr-wait', { pr: group.prNumber, round: group.round + 1 })
-  return { ok: false, message: `Cannot advance to round ${group.round + 1}. ${capacity}` }
+  blockReviewRound(group, 'capacity')
+  return { ok: false, message: `Cannot advance to round ${group.round + 1}. ${capacity}`, reason: 'Wait for reviewer slots, then verify both branches and try again.' }
 }
+
+function refuseRound(message: string): MeetingResponse {
+  return { ok: false, message, reason: message }
+}
+
+const REPLAY = 'This request matches the current round. No new round started. Check reviewer status or supply a different summary for an intentional repeat.'
 
 export async function advanceGroupTempReviewers(
   group: TempReviewerGroup,
@@ -1433,26 +1490,52 @@ export async function advanceGroupTempReviewers(
   summary: string,
   options?: { force?: boolean; wsl?: WslReviewGuard },
 ): Promise<MeetingResponse> {
-  if (!group.consentGranted) return { ok: false, message: 'Wait until the reviewers have started.' }
-  if (prReviewRoundLimitReached(group)) return { ok: false, message: `The ${group.maxRounds}-round PR review limit has been reached. Record the remaining findings on the PR before finishing at the limit.` }
+  const authorized = () => group.consentGranted && group.stage !== 'ended'
+  if (!authorized()) return refuseRound('Use the original active review after reviewers have started.')
+  if (group.pause && requiresReviewStop(group.pause)) return refuseRound(pauseAdvice(group.pause))
+  if (baseInput && isRecoveryReplay(group, headInput, baseInput, summary)) return refuseRound(REPLAY)
+  if (prReviewRoundLimitReached(group)) return refuseRound(`The ${group.maxRounds}-round PR review limit has been reached. Record the remaining findings on the PR before finishing at the limit.`)
   const previousRound = group.round
-  if (!!options?.wsl !== linuxPulls.has(group)) return { ok: false, message: 'Use the original PR review session.' }
+  if (!!options?.wsl !== linuxPulls.has(group)) return refuseRound('Use the original PR review session.')
   const busy = roundCapacityError(group)
   if (busy) return busy
   const runner = options?.wsl ? null : await meetingGitRunner()
   if (!runner && !options?.wsl) return { ok: false, message: 'Git is not available.' }
   try {
-    const { revisions, configInspection, refs } = await prepareReviewRevision(
+    const { revisions, configInspection, refs, update } = await prepareReviewRevision(
       { ...group, projectPath: checkoutFolder }, runner, headInput, baseInput, options?.wsl)
-    if (!group.consentGranted || group.round !== previousRound) return { ok: false, message: 'The review round changed while preparing this revision.' }
+    if (!authorized() || group.round !== previousRound) {
+      return refuseRound('The review round changed while preparing this revision. Check the current round before trying again.')
+    }
+    if (options?.wsl && !options.wsl.current()) {
+      blockReviewRound(group, 'authorization')
+      return refuseRound('The WSL session ended. Use the original authorized session.')
+    }
+    if (group.pause && requiresReviewStop(group.pause)) return refuseRound(pauseAdvice(group.pause))
+    if (isRecoveryReplay(group, revisions.head, revisions.base, summary)) return refuseRound(REPLAY)
+    if (group.pause?.conflictSeen && (!update || update.state === 'old-git')) {
+      return refuseRound('The author must verify a clean resolution using Git 2.38 or later before starting a fresh round.')
+    }
+    if (update && !canReviewUpdate(update)) {
+      const message = pauseAdvice(update)
+      pauseReview(group, new ReviewMoved(revisionChange(group, revisions) ?? message, 'advance', update.live), update)
+      return refuseRound(message)
+    }
+    // Only an explicit supersession may skip unfinished seats. advanceRound records each skip and blocks approval.
+    if (options?.force !== true && (group.obsolete || update) && !tempReviewers.allSeatsSettledForRound(group)) {
+      return refuseRound('Wait for all reviewers to settle before starting a fresh round on the updated revision.')
+    }
     const issue = reviewerConfigProblem(configInspection, group)
-    if (issue) return { ok: false, message: issue }
+    if (issue) {
+      blockReviewRound(group, 'configuration')
+      return { ok: false, message: issue, reason: 'Check the checkout and CLI startup configuration before requesting a new round.' }
+    }
     // Keep reservation and admission synchronous after the final live read.
     const capacity = roundCapacityError(group)
     if (capacity) return capacity
-    if (options?.wsl && !options.wsl.current()) return { ok: false, message: 'The WSL session ended.' }
     const previous = deliveryTiming && { head: group.head, base: group.base }
     tempReviewers.advanceRound(group.id, revisions.head, revisions.base, summary, options)
+    group.notice = update?.state === 'old-git' ? UNCHECKED_MERGE : null
     deliveryTiming?.begin(group, previous)
     if (refs) group.refs = refs
     if (options?.wsl) linuxPulls.set(group, options.wsl)
@@ -1597,7 +1680,7 @@ export async function advanceGroupTempReviewers(
                 } catch (error) {
                   if (owned()) {
                     clearTempSeatTimer(seat)
-                    tempReviewers.revokeSeat(seat, 'incomplete', error instanceof Error ? error.message : 'Could not verify this revision.')
+                    tempReviewers.revokeSeat(seat, 'incomplete', error instanceof ReviewMoved ? null : error instanceof Error ? error.message : 'Could not verify this revision.')
                   }
                   return 'stale'
                 }
@@ -1643,6 +1726,11 @@ export async function advanceGroupTempReviewers(
 
     return { ok: true, message: tempGroupStatusPayload(group) }
   } catch (error) {
+    if (group.round === previousRound && group.stage === 'active') {
+      if (error instanceof ReviewMoved && (error.action !== 'advance' || (error.live && revisionChange(group, error.live)))) {
+        pauseReview(group, error)
+      } else void refreshReviewPause(group, true)
+    }
     return { ok: false, message: error instanceof Error ? error.message : 'Could not advance review round.' }
   }
 }
@@ -1739,7 +1827,7 @@ async function verifyApprovedReview(group: TempReviewerGroup, options: PrReviewe
   const linux = linuxPulls.has(group)
   const loaded = await loadForgeEvidenceForGroup(group, { liveBranchTips: true, advancedFrom: from })
   requireSameState()
-  reviewRefs(group, loaded)
+  const refs = reviewRefs(group, loaded)
   if (wsl && (!loaded.supported || !loaded.snapshot.sameRepo || loaded.snapshot.merged)) {
     throw new Error('Could not verify this WSL pull request.')
   }
@@ -1751,20 +1839,25 @@ async function verifyApprovedReview(group: TempReviewerGroup, options: PrReviewe
   }
   const { snapshot } = loaded
   const live = { head: snapshot.head, base: snapshot.base }
-  if (live.head !== group.head) throw new ReviewMoved(revisionChange(group, live)!)
+  if (live.head !== group.head) throw new ReviewMoved(revisionChange(group, live)!, 'advance', live)
   const advanced = live.base !== group.base || from !== group.base
   const strict = desktopConfig.rereviewOnTargetAdvance
   if (advanced && strict) {
     const moved = revisionChange(group, live) ?? 'The target branch moved and came back.'
     // An ended run stays usable: the setting is read again at the next check.
     if (ended) throw new RetentionRefused(moved + ' Settings require a fresh review when the target branch advances.', 'setting')
-    throw new ReviewMoved(moved)
+    throw new ReviewMoved(moved, 'advance', live)
   }
   requireLiveApprovals(group, snapshot)
   const runner = linux ? null : await meetingGitRunner()
   if (!linux && !runner) throw new Error('Git is not available.')
   if (advanced) {
     const advance = runner ? await inspectTargetAdvance(runner, group.projectPath, from, live) : loaded.advance
+    // A refused finish can immediately display a conflict or require a restart. Check that its proof still applies.
+    if (!ended && runner && refs && (advance?.merge === 'conflict' || advance?.ancestry === 'rewritten')) {
+      const tips = await currentOriginTips(group, runner, refs).catch(() => null)
+      if (!tips || revisionChange(live, tips)) throw new ReviewMoved(revisionChange(group, live)!, 'advance', live)
+    }
     requireCleanAdvance(advance, from, live)
   }
   if (strict && !ended) await requireCurrentReview(group)
@@ -1792,8 +1885,14 @@ function refuseApproval(group: TempReviewerGroup, error: unknown): MeetingRespon
   }
   let message = retentionAdvice(error, ended)
   if (error instanceof ReviewMoved || error.needs === 'review') {
-    message = group.obsolete ??= ended ? message : obsoleteMessage(group, error instanceof ReviewMoved ? error : error.message)
-    if (ended) group.notice = message
+    if (ended) group.notice = group.obsolete ??= message
+    else if (error instanceof ReviewMoved) pauseReview(group, error)
+    else {
+      const proof = error.causeOfMove
+      pauseReview(group, new ReviewMoved(error.message, 'advance', proof?.live),
+        proof?.state === 'conflict' ? { ...proof, conflictSeen: true } : proof)
+    }
+    message = group.obsolete ?? message
     tempReviewers.wakeAll()
   }
   broadcastState()
@@ -1817,6 +1916,7 @@ async function finishGroupNow(group: TempReviewerGroup, outcome: PrReviewerFinis
       const { round, stage } = group
       try {
         acceptedBase = await verifyApprovedReview(group, options, wslCurrent !== undefined)
+        if (group.round !== round || group.stage !== stage) return { ok: false, message: 'The review state changed. Read the latest verdicts and retry.' }
       } catch (error) {
         // A round or stop that got in first owns the review now. What this check found is about the old one.
         if (group.round !== round || group.stage !== stage) return { ok: false, message: 'The review state changed. Read the latest verdicts and retry.' }

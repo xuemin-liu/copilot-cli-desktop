@@ -60,10 +60,8 @@ import type {
   DesktopState,
   WorkspaceProfile,
 } from './types.js'
-import {
-  browserSessionPaths,
-  protectBrowserSessionsRoot,
-} from './browser-session.js'
+import { browserSessionPaths } from './browser-session.js'
+import { protectBrowserSessionsRoot } from './browser-session-root.js'
 import type {
   PreparedStatusLineSpawn,
   StatusLineBridgeSkipReason,

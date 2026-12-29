@@ -120,6 +120,7 @@ import {
   wslTelemetry,
 } from './main.js'
 import {
+  activityBroadcastMs,
   activityBroadcastTimer,
   automations,
   cliQuotaService,
@@ -155,7 +156,7 @@ export function scheduleActivityBroadcast(): void {
     if (shuttingDown()) return
     syncTabState()
     broadcastState()
-  }, 1_000))
+  }, activityBroadcastMs))
 }
 
 /** Wires a session's lifecycle events to tab state for the given tab id.

@@ -99,6 +99,8 @@ export interface Harness {
   blockSpawnPlan(work: Promise<void>): void
   /** Report a change of a tab's activity line, as its session does when a tool starts or finishes. */
   activityChanged(tabId: string): void
+  /** Use the app's own delay of the activity broadcast from here on. Tests otherwise get a short one. */
+  realActivityDelay(): void
   /** How many times the whole state is sent to the windows from here on. */
   countBroadcasts(): { count: number }
   /** Keep the usage flush that comes before a CLI install or update waiting until `work` settles. */
@@ -286,7 +288,7 @@ export interface Harness {
   waitForReviewerTimeout(groupId: string, exited: boolean): Promise<string>
   startLinuxPrForTest(profileId: string, mode: 'never-sent' | 'turn-failed' | 'active', onClose: () => Promise<'cleanup-error' | void>): Promise<string>
   holdLinuxPrHandover(groupId: string): { locked: Promise<void>; unlock(): void; advance(): Promise<MeetingResponse> }
-  setupTempReviewerForTest(options: { profileId: string; projectPath: string; commit: string; base?: string; cli?: 'claude' | 'codex' | 'copilot' }): Promise<{
+  setupTempReviewerForTest(options: { profileId: string; projectPath: string; commit: string; base?: string; cli?: 'claude' | 'codex' | 'copilot'; secondApproved?: boolean; starting?: boolean }): Promise<{
     groupId: string
     seatId: string
     tabId: string
@@ -365,8 +367,9 @@ export interface Harness {
     fillHiddenSlots(profileId: string, projectPath: string, count: number): string[]
     releaseHiddenSlots(groups: string[]): void
     settleTempRound(groupId: string): Promise<void>
+    reconcileIdleSeat(groupId: string, seatId: string): Promise<MeetingResponse>
     finishTempGroup(groupId: string, outcome?: 'approved' | 'stopped'): Promise<MeetingResponse>
-    advanceTempRound(groupId: string, head: string, base?: string): Promise<{ ok: boolean; message: string }>
+    advanceTempRound(groupId: string, head: string, base?: string, options?: { force: boolean }): Promise<{ ok: boolean; message: string }>
     writeCopilotBrief(groupId: string, nextRound: boolean): Promise<number>
     startUrlOnlyPrOnHost(hostTabId: string | null, profileId: string, projectPath: string, prUrl: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
   }
@@ -639,6 +642,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             kill() { record.stopped = true; for (const fn of exits) fn({ exitCode: 0 }); } };
         }
       `,
+      // The real one starts Windows PowerShell for every fixture. browser-session.test.ts checks the permissions it sets.
+      './browser-session-root.js': `
+        import { mkdir } from 'node:fs/promises';
+        export async function protectBrowserSessionsRoot(root) { await mkdir(root, { recursive: true, mode: 0o700 }); }
+      `,
       // The real module until a test takes wsl.exe away: then no program of this computer's WSL is ever started.
       './wsl-process.js': `
         import * as real from ${JSON.stringify(join(dirname(mainPath), 'wsl-process.js'))};
@@ -788,7 +796,9 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         let quitCleanupForTest, quitWorkForTest, deferredTaskEnter;
         import {
           copilotMaintenance,
+          activityBroadcastMs,
           quitAfterClosePrompt,
+          setActivityBroadcastMs,
           setClosePromptAbort,
           setClosePromptWindow,
           setConfigRecoveryHold,
@@ -984,6 +994,9 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         import { promptForWindowClose } from './main-window-close.js';
         import { maintainCopilotCli } from './main-copilot-cli.js';
         const diagnosticWrites = [];
+        // Many tests wait for a tab's activity to reach the state. A second each time adds up to minutes.
+        const realActivityBroadcastMs = activityBroadcastMs;
+        setActivityBroadcastMs(30);
         let settingsSenderDestroyed = false;
         const originalWriteAppLog = writeAppLog;
         writeAppLog = (...args) => { const work = originalWriteAppLog(...args); diagnosticWrites.push(work); return work; };
@@ -1129,6 +1142,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           countBrowserSnapshots(resource) { const browser = projectTools().resource(resource).browser, state = browser.snapshot, calls = { count: 0 }; Object.defineProperty(browser, 'snapshot', { configurable: true, get() { calls.count++; return state; } }); return calls; },
           recheckFinds(capabilities) { const calls = { count: 0 }; recheckCopilotCapabilities = async () => { calls.count++; setCopilotCapabilities(capabilities); }; return calls; },
           activityChanged(tabId) { managedTabs.get(tabId).session.emit('activity-detail', null); },
+          realActivityDelay() { setActivityBroadcastMs(realActivityBroadcastMs); },
           countBroadcasts() { const original = broadcastState, calls = { count: 0 }; broadcastState = (...args) => { calls.count++; return original(...args); }; return calls; },
           blockSpawnPlan(work) { const original = buildSessionSpawnPlan; buildSessionSpawnPlan = async (...args) => { await work; return original(...args); }; },
           holdDiscovery(tabId, wait) {
@@ -2111,7 +2125,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             return { locked: locked.promise, unlock: gate.resolve, advance: () => advanceGroupTempReviewers(
               group, group.projectPath, group.head, group.base, 'Superseding round', { force: true, wsl: testLinuxPulls.get(group) }) };
           },
-          setupTempReviewerForTest: async ({ profileId, projectPath, commit, base = commit, cli = 'claude' }) => {
+          setupTempReviewerForTest: async ({ profileId, projectPath, commit, base = commit, cli = 'claude', secondApproved = false, starting = false }) => {
             app.isReady = () => true;
             const created = tempReviewers.createGroup({
               hostTabId: null,
@@ -2125,15 +2139,22 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               marker: DEFAULT_PR_MARKER,
               head: commit,
               base,
-              reviewers: [{ id: cli, name: cli, label: 'Claude Code', tag: '[Claude Code]', cli, config: {} }],
+              reviewers: [{ id: cli, name: cli, label: 'Claude Code', tag: '[Claude Code]', cli, config: {} },
+                ...(secondApproved ? [{ id: 'other', name: 'Codex CLI', label: 'Codex CLI', cli: 'codex', config: {} }] : [])],
               ...(base !== commit && { refs: { headRef: 'feature', baseRef: 'main' } }),
               allowAll: false,
               origin: 'https://github.com/owner/repo.git',
             });
             const { group } = created;
             group.consentGranted = true;
-            group.stage = 'active';
+            group.stage = starting ? 'starting' : 'active';
             const seat = group.requiredSeats.get(cli);
+            if (secondApproved) {
+              const other = group.requiredSeats.get('other');
+              other.checkedOut = commit;
+              other.checkedOutBase = base;
+              tempReviewers.recordSeatOutcome(other, 'approved');
+            }
             const store = reviewReservations();
             const runner = await meetingGitRunner();
             const area = planReviewerArea(reviewerAreaBase());
@@ -2489,6 +2510,10 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               for (const id of groups) meetingReviewers.end(id, 'closed');
               broadcastState();
             },
+            reconcileIdleSeat(groupId, seatId) {
+              const group = tempReviewers.group(groupId);
+              return reconcileTempReviewerSeatEvidence(group, group.requiredSeats.get(seatId), 'idle');
+            },
             async settleTempRound(groupId) {
               const group = tempReviewers.group(groupId);
               for (const seat of group.requiredSeats.values()) {
@@ -2500,10 +2525,10 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             finishTempGroup(groupId, outcome = 'approved') {
               return finishTestReviewers(tempReviewers.group(groupId), outcome);
             },
-            advanceTempRound(groupId, head, base) {
+            advanceTempRound(groupId, head, base, options) {
               const group = tempReviewers.group(groupId);
               if (!group) throw new Error('Unknown group');
-              return advanceGroupTempReviewers(group, group.projectPath, head, base, '🤖 Round 2');
+              return advanceGroupTempReviewers(group, group.projectPath, head, base, '🤖 Round 2', options);
             },
             async writeCopilotBrief(groupId, nextRound) {
               const group = tempReviewers.group(groupId);
@@ -2712,7 +2737,10 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           request: (name, ...args) => ipcMain.invoke(name, { senderFrame: { url: shellUrl() }, sender: mainWindow?.webContents }, ...args),
           async cleanup() {
             linuxReviews?.close(); setLinuxReviews(undefined);
-            setWorkflowAttentionReady(false);workflowNotifications.close();workflowResources.close();setWorkflowError('test cleanup'); for(const run of automaticTurns.values())clearTimeout(run.timer);automaticTurns.clear();if(prPostTimer){clearInterval(prPostTimer);prPostTimer=null;}if(reviewQueueTimer){clearInterval(reviewQueueTimer);reviewQueueTimer=null;}setReviewQueue(null);followups?.close();setFollowups(null);prPosts?.close();setPrPosts(null);while(sweeping)await new Promise(r=>setTimeout(r,20));automations?.close();setAutomations(null);workflowStore?.close(); setWorkflowStore(null); clearTimeout(updateQuitTimer); await stopAllSessions();await desktopControl?.dispose();await projectToolService?.dispose();deliveryJournal?.close();setDeliveryJournal(null); setScheduleError('test cleanup');scheduleStore?.close();setScheduleStore(null);keepGoingLoops.clear();for(const timer of desktopSendChecks.values())clearTimeout(timer);desktopSendChecks.clear(); clearTimeout(meetingPumpTimer); await Promise.allSettled(meetingWrites.values()); await configWriteQueue; await quitCleanupForTest; await quitWorkForTest; await Promise.allSettled(diagnosticWrites); },
+            setWorkflowAttentionReady(false);workflowNotifications.close();workflowResources.close();setWorkflowError('test cleanup'); for(const run of automaticTurns.values())clearTimeout(run.timer);automaticTurns.clear();if(prPostTimer){clearInterval(prPostTimer);prPostTimer=null;}if(reviewQueueTimer){clearInterval(reviewQueueTimer);reviewQueueTimer=null;}setReviewQueue(null);followups?.close();setFollowups(null);prPosts?.close();setPrPosts(null);while(sweeping)await new Promise(r=>setTimeout(r,20));automations?.close();setAutomations(null);workflowStore?.close(); setWorkflowStore(null); clearTimeout(updateQuitTimer);
+            // Stopping a session ends the real process tree of its id on Windows. An id that a test made up can be the user's.
+            for (const spawn of spawns) spawn.pid = undefined;
+            await stopAllSessions();if (activityBroadcastTimer) { clearTimeout(activityBroadcastTimer); setActivityBroadcastTimer(null); }await desktopControl?.dispose();await projectToolService?.dispose();deliveryJournal?.close();setDeliveryJournal(null); setScheduleError('test cleanup');scheduleStore?.close();setScheduleStore(null);keepGoingLoops.clear();for(const timer of desktopSendChecks.values())clearTimeout(timer);desktopSendChecks.clear(); clearTimeout(meetingPumpTimer); await Promise.allSettled(meetingWrites.values()); await configWriteQueue; await quitCleanupForTest; await quitWorkForTest; await Promise.allSettled(diagnosticWrites); },
         };
       `
     // Parts of main.ts live in main-*.ts and import shared state back from './main.js'. Build from the real file and
@@ -2727,7 +2755,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
       plugins: [{ name: 'inert-os-boundaries', setup(builder) {
         // The temporary ESM entry is outside node_modules' search path.
         builder.onResolve({ filter: /^(@xterm\/headless|js-yaml|jsonc-parser)$/ }, args => ({ path: import.meta.resolve(args.path), external: true }))
-        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(switch-destination|agent-cli|codex-side-chat|codex-npm-update|antigravity-fork|antigravity-mcp|pr-workflow-skills|browser-debug|background-exec-git|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|wsl-process|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
+        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(switch-destination|agent-cli|codex-side-chat|codex-npm-update|antigravity-fork|antigravity-mcp|pr-workflow-skills|browser-debug|browser-session-root|background-exec-git|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|wsl-process|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
         builder.onLoad({ filter: /.*/, namespace: 'test-boundary' }, (args) => ({ contents: mocks[args.path]!, loader: 'js', resolveDir: dirname(mainPath) }))
         builder.onLoad({ filter: /[\\/]main\.js$/ }, (args) => realpathSync.native(args.path) === entry ? { contents: harnessSource, loader: 'js', resolveDir: dirname(mainPath) } : null)
       } }],
