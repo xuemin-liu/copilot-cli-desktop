@@ -58,10 +58,14 @@ function applies(cli: SessionCli, window: CliQuotaWindow, model: string | undefi
   if (cli === 'codex') {
     // Codex names the limits of single models apart from the plan's own.
     if (id.startsWith('codex:') || !all.some((other) => other.id.startsWith('codex:'))) return true
-    const named = words(window.label)
-    return model !== undefined && words(model).every((word) => named.includes(word))
+    // The label is the limit's name and then its duration. A limit of `gpt-5.3-codex-spark` is none of `gpt-5.3-codex`.
+    return model !== undefined && words(window.label).slice(0, -1).join(' ') === words(model).join(' ')
   }
-  if (cli === 'claude') return !id.startsWith('seven_day_') || (model !== undefined && words(model).includes(id.slice('seven_day_'.length)))
+  if (cli === 'claude') {
+    if (!id.startsWith('seven_day_')) return true
+    const named = model === undefined ? [] : words(model)
+    return id.slice('seven_day_'.length).split('_').every((word) => named.includes(word))
+  }
   const group = model === undefined ? null : /gemini/i.test(model) ? 'gemini-' : /claude|gpt/i.test(model) ? '3p-' : null
   return group === null || !/^(?:gemini|3p)-/.test(id) || id.startsWith(group)
 }

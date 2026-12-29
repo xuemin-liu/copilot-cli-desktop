@@ -338,10 +338,12 @@ function claudeResetTime(text: string, nowMs: number): string | null {
   const clock = Number(hour) % 12 + (half === 'pm' ? 12 : 0)
   const at = (y: number): number | null => zonedTime(y, month, Number(day), clock, Number(minute ?? 0), zone!)
   if (year) return normalizeQuotaTimestamp(at(Number(year)))
-  // These windows last a week at most, so a date that seems long gone belongs to the coming year.
+  // These windows last a week at most. Around New Year the date can belong to the coming year, or still to the old one
+  // where the zone is behind UTC.
   const thisYear = new Date(nowMs).getUTCFullYear()
   const guess = at(thisYear)
-  return normalizeQuotaTimestamp(guess !== null && nowMs - guess > 180 * 86_400_000 ? at(thisYear + 1) : guess)
+  const off = guess === null ? 0 : guess - nowMs
+  return normalizeQuotaTimestamp(Math.abs(off) > 180 * 86_400_000 ? at(thisYear - Math.sign(off)) : guess)
 }
 
 /**
@@ -354,7 +356,8 @@ export function parseClaudeUsageText(text: string, nowIso: string): CliQuotaSnap
     const found = /^\s*Current (session|week)(?: \(([^)]{1,48})\))?: (\d{1,3}(?:\.\d+)?)% used\b/.exec(line)
     if (!found) continue
     const [, kind, scope, used] = found
-    const model = kind === 'week' && scope && scope.toLowerCase() !== 'all models' ? cleanLabel(scope, 48) : null
+    // `Sonnet only` is the limit that the status line calls `seven_day_sonnet`.
+    const model = kind === 'week' && scope && scope.toLowerCase() !== 'all models' ? cleanLabel(scope.replace(/ only$/i, ''), 48) : null
     const id = kind === 'session' ? 'five_hour'
       : model ? 'seven_day_' + model.toLowerCase().replace(/[^a-z0-9]+/g, '_') : 'seven_day'
     if (windows.some((window) => window.id === id)) continue

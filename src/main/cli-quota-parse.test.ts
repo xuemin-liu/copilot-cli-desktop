@@ -207,6 +207,10 @@ test('Claude Code usage text gives its session and weekly limits, and no other p
   ])
   assert.deepEqual([snapshot.source, snapshot.provisional, snapshot.updatedAt], ['check', false, now])
   assert.equal(parseClaudeUsageText('Total cost: $0.00\nUsage: 0 input', now), null)
+  assert.deepEqual(parseClaudeUsageText('Current week (Sonnet only): 95% used', now)!.windows.map((w) => [w.id, w.label]), [['seven_day_sonnet', 'Sonnet weekly']])
+  // It is already 2027 in UTC, but not yet in Chicago.
+  assert.equal(parseClaudeUsageText('Current session: 100% used · resets Dec 31, 11pm (America/Chicago)', '2027-01-01T01:00:00.000Z')!.windows[0]!.resetsAt,
+    '2027-01-01T05:00:00.000Z')
   // A limit counts without a readable reset time.
   for (const reset of ['', ' · resets Foo 5, 10am (America/Chicago)', ' · resets Jan 5, 10am (Nowhere/Land)', ' · resets Jan 5, 13pm (UTC)'])
     assert.deepEqual(parseClaudeUsageText('Current session: 100% used' + reset, now)!.windows.map((w) => [w.remainingPercent, w.resetsAt]), [[0, null]])
