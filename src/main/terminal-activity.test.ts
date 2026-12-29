@@ -927,8 +927,18 @@ test('history Enter before the first recovered classification still waits for a 
 })
 
 test('history Enter during a queued resize keeps the recovered prompt guarded', async t => {
+  // A wider screen can already report 'submitted' before the redrawn prompt is sampled.
+  const waitForSample = async (screen: TerminalActivity) => {
+    const deadline = performance.now() + 5_000
+    while (!screen['disposed'] && (screen['writing'] || screen['queue'].length || screen['timer'] || screen['sampleDue'])) {
+      if (performance.now() >= deadline) assert.fail(`Timed out waiting for a terminal sample (${screen.diagnostic})`)
+      await delay(10)
+    }
+  }
+
   for (const size of [{ cols: 72, rows: 24 }, { cols: 100, rows: 24 }, { cols: 80, rows: 30 }]) {
-    const screen = new TerminalActivity('codex', tooWide, () => {})
+    const changes: (ScreenActivity | null)[] = []
+    const screen = new TerminalActivity('codex', tooWide, () => { changes.push(screen.activity) })
     t.after(() => screen.dispose())
     screen.resize(normal)
     const prompt = redraw + emptyBox.join('\r\n') + '\x1b[2;3H'
@@ -936,15 +946,25 @@ test('history Enter during a queued resize keeps the recovered prompt guarded', 
     await expectState(screen, 'idle')
     screen.input('\x1b[A')
     screen.output('\x1b[2;1H› run tests')
-    await delay(150)
+    await waitForSample(screen)
+    assert.equal(screen.diagnostic, 'idle')
     assert.equal(screen.activity, 'idle')
+    assert.equal(screen.currentRows()?.[1]?.trim(), '› run tests')
+
+    const start = changes.length
     screen.output('\x1b[?25h')
     screen.resize(size)
+    assert.equal(screen.diagnostic, 'updating')
+    assert.equal(screen.activity, null)
+    assert.equal(screen['pendingResizes'], 1)
     screen.input('\r')
     screen.output(prompt)
-    await delay(150)
+    await waitForSample(screen)
     assert.equal(screen.diagnostic, 'submitted')
+    assert.equal(screen.activity, null)
     assert.equal(screen.composer, null)
+    assert.deepEqual(changes.slice(start), [null])
+
     screen.output(redraw + working + '\r\n' + ready)
     await expectState(screen, 'working')
   }
