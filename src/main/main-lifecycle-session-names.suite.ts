@@ -703,6 +703,65 @@ for (const scenario of ['wide', 'filtered', 'narrow', 'another command', 'immedi
   }))
 }
 
+for (const change of ['early wake', 'typing', 'dismissal', 'session switch', 'clock rollback', 'frozen clock']) {
+  test('closing immediately after selection handles ' + change, async t => fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    profile.defaultResumeMode = 'new'
+    h.createTestWindow()
+    const tab = (await h.createMain()).tabs[0]!
+    const spawn = h.spawns[0]!
+    await writeSessionName(directory, tab.lastSessionId!, 'Alpha')
+    await h.refreshNames()
+    const footer = '> \r\n <- open sidebar | / commands\r\n'
+    spawn.emitData(footer)
+    const write = (key: string) => h.request('desktop:write-tab', tab.id, key)
+    await write('/session')
+    await write('\r')
+    spawn.emitData('↑/↓ to navigate · Enter to select · Esc to cancel\r\n')
+    await write('\r')
+    spawn.emitData(footer)
+    h.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Repair login' }))
+    assert.equal(await h.request('desktop:rename-from-history', tab.id), null)
+
+    // Control the draft's quiet time and the retry budget independently. A
+    // heavily loaded runner must not exhaust the budget between callbacks.
+    const draft = h.promptDraft(tab.id)
+    let monotonic = 0
+    t.mock.method(performance, 'now', () => monotonic)
+    let remaining = 20
+    const waits: number[] = []
+    draft.quiet = () => remaining === 0
+    Object.defineProperty(draft, 'remainingQuietMs', { get() {
+      if (!remaining) return 0
+      waits.push(remaining)
+      queueMicrotask(() => {
+        monotonic += remaining
+        if (change === 'typing') draft.note('x')
+        else if (change === 'dismissal') draft.note('\x1b')
+        else if (change === 'session switch' && waits.length === 2) h.updateSessionId(tab.id, FORK)
+        if (change === 'clock rollback') remaining = 2_000
+        else if (change === 'early wake' || change === 'session switch') remaining = [2, 1, 0][waits.length - 1] ?? 0
+      })
+      return remaining
+    } })
+    const closing = h.request('desktop:close-tab', tab.id)
+    const expected = ['/session', '\r', '\r']
+    if (change === 'early wake' || change === 'dismissal') {
+      await waitFor(() => spawn.written, writes => writes.length >= 5, 'rename on close')
+      expected.push('/rename Repair login', '\r')
+      await writeSessionName(directory, tab.lastSessionId!, 'Repair login')
+    }
+    await closing
+    assert.deepEqual(spawn.written, expected)
+    assert.equal(waits[0], 20)
+    if (change === 'early wake') assert.deepEqual(waits, [20, 2, 1])
+    if (change === 'typing' || change === 'dismissal') assert.deepEqual(waits, [20])
+    if (change === 'session switch') assert.deepEqual(waits, [20, 2])
+    if (change === 'clock rollback') assert.deepEqual(waits, [20, 2_000])
+    if (change === 'frozen clock') assert.equal(waits.length, 7, 'six 20 ms waits exhaust the 120 ms budget')
+  }))
+}
+
 for (const panel of ['/session', '/resume']) {
   test('history rename pauses for ' + panel + ' then resumes after dismissal', async () => fixture(async (h, directory) => {
     const { profile } = configure(h, directory)

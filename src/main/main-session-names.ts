@@ -539,14 +539,25 @@ export async function flushSessionName(tabId: string): Promise<void> {
   if (tabsState.tabs.find(tab => tab.id === tabId)?.wslDistro) return
   const held = heldInput.get(tabId)
   if (held) await renameInPrompt.get(held)?.entered
-  // The normal poll waits for quiet after a selection. Closing gets just
-  // the remaining time, then checks the saved name and recipient afresh.
+  // The normal poll waits for quiet after a selection. Closing has no next poll.
   const generated = generatedRenames.get(tabId)
   const draft = promptDrafts.get(tabId)
   if (generated && draft?.sessionSelectionOutput !== undefined) {
-    const wait = draft.remainingQuietMs
-    if (wait) await new Promise(resolve => setTimeout(resolve, wait))
-    if (generatedRenames.get(tabId) !== generated || promptDrafts.get(tabId) !== draft) return
+    const revision = draft.revision
+    let wait = draft.remainingQuietMs
+    // A timer can wake just before the wall-clock quiet threshold. Allow a
+    // few short retries, without extending close indefinitely if the clock
+    // stalls or moves backwards. The send still requires the real prompt.
+    const deadline = performance.now() + wait + 100
+    for (let attempt = 0; wait > 0 && attempt < 8; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, wait))
+      if (generatedRenames.get(tabId) !== generated || promptDrafts.get(tabId) !== draft) return
+      // More input ends this wait. Esc may have dismissed the picker, so
+      // let the usual fresh name and prompt checks below decide whether to send.
+      if (draft.revision !== revision || draft.sessionSelectionOutput === undefined) break
+      wait = draft.remainingQuietMs
+      if (wait > deadline - performance.now()) break
+    }
   }
   await readSessionName(tabId)
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId)

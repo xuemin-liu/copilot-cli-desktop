@@ -385,6 +385,7 @@ export interface Harness {
   pumpMeetingDelivery(): Promise<void>
   /** One pass of the session-name poll, which the app runs every few seconds once ready. */
   refreshNames(): Promise<void>
+  promptDraft(tabId: string): import('./session-name-sync.js').PromptDraft
   createSide(profile: WorkspaceProfile, parentId: string): Promise<DesktopState>
   restore(): Promise<void>
   restoreSaved(): Promise<void>
@@ -2569,6 +2570,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           flushTaskEnter:()=>{const action=deferredTaskEnter;deferredTaskEnter=null;action?.()},
           pumpMeetingDelivery: () => pumpMeetingOutbox(),
           refreshNames: () => refreshSessionNames(),
+          promptDraft: id => promptDrafts.get(id),
           createSide: (profile, parentId) => createSessionTab(profile, 'auto-resume', '${FORK}', [], null, 'Side', { sideChat: true, sideParentTabId: parentId }),
           restore: restoreTabsForProfile,
           restoreSaved: restoreSavedWorkspaceTabs,
