@@ -470,13 +470,17 @@ for (const where of ['host', 'wsl'] as const) {
       test('WSL note Ask retries once in the original thread after ' + cause, async () => fixture(async (h, directory) => {
         const { id, spawn, line, report, draw, read, question, directLine } = await notesPanel(h, directory)
         const noteId = await h.seedNote(id, report.profileId)
-        const send = () => question({ ...line, target: { kind: 'note', noteId }, question: 'Private question 881' })
+        let asked = 0, soonest = Infinity, redrawn = false
+        const send = () => { asked = performance.now(); return question({ ...line, target: { kind: 'note', noteId }, question: 'Private question 881' }) }
         let calls = 0, workflowChecks = 0
         h.simulateLinuxPrompt(id, async () => { workflowChecks++; return linux }, true)
         const relay = (await import('./wsl-desktop-send.js')).WslPromptRelay
         h.simulateLinuxPrompt(id, async request => {
           assert.deepEqual(request, { op: 'git-question-readiness' })
           calls++
+          soonest = Math.min(soonest, performance.now() - asked)
+          // Output after the check makes it worthless, so the question must not wait for a box that is already there.
+          if (calls === 3) setTimeout(() => { if (spawn.written.length === before) { redrawn = true; draw([], '/ commands', transcript) } }, 700)
           return calls === 1 ? null : { ...linux, idle: calls > 2 }
         }, true, relay, '1.0.129')
         const transcript = cause === 'slash completion' ? '' : oldProgress
@@ -499,6 +503,8 @@ for (const where of ['host', 'wsl'] as const) {
         assert.equal((await send()).result, 'refused', 'the lock covers the probe')
         await waitFor(() => spawn.written.length, length => length > before, 'verified question paste')
         const pasted = spawn.written[before]!
+        assert.equal(redrawn, false, 'typed soon after the check')
+        assert.ok(soonest < 900, 'the check starts without waiting for a redraw')
         assert.ok(pasted.startsWith('\x1b[200~') && pasted.includes('Private question 881'))
         draw(pasted.slice(6, -6).replace(/\s+/g, ' ').match(/.{1,70}/g)!.slice(-6), '@ files/sessions', transcript)
         const sent = await pending

@@ -363,7 +363,7 @@ export function registerGitNoteIpc(): void {
     gitNotesRequests.add(tabId)
     try {
       const read = gitNotesReadiness(tabId, session, sameOwner, 'inline')
-      if (!manual) await promptRedrawn(read)
+      if (!manual) await promptRedrawn(session, read)
       const wslAsk = !manual && tab.wslDistro && !tab.cli ? wslNoteAskReadiness(tabId, session, read) : undefined
       if (wslAsk) {
         const refusal = await wslAsk.initial()
