@@ -20,7 +20,7 @@ import { CloseSessionDialog } from './components/CloseSessionDialog.js'
 import { SkillPacksDialog } from './components/SkillPacksDialog.js'
 import { SwitchAgentDialog } from './components/SwitchAgentDialog.js'
 import type { AgentSwitchResult } from '../main/session-agent-switch.js'
-import { DetachedSessionChatDock, SessionChatPanel, SESSION_CHAT_TOOL_ID } from './components/SessionChatPanel.js'
+import { CloseChatDialog, DetachedSessionChatDock, SessionChatPanel, SESSION_CHAT_TOOL_ID } from './components/SessionChatPanel.js'
 import { flushGitDrafts } from './git-drafts.js'
 import { flushTerminalHandoff } from './tool-terminal-handoff.js'
 import { ToolPanelWorkspace } from './components/ToolPanelWorkspace.js'
@@ -203,12 +203,12 @@ export function App(): JSX.Element {
     if (focusComposer) setChatFocus(current => ({ ownerId, count: (current?.ownerId === ownerId ? current.count : 0) + 1 }))
   }
   const focusAfterChatClose = useRef(false)
-  const closeChat = useCallback((): void => {
-    if (!chatOwnerId || !currentChatTab) return
-    const ownerId = chatOwnerId
+  const [chatClose, setChatClose] = useState<{ ownerId: string; chatId: string } | null>(null)
+  const finishChatClose = useCallback((ownerId: string): void => {
+    setChatClose(null)
     focusAfterChatClose.current = true
     setChatTabs(current => closeChatTab(current, ownerId))
-  }, [chatOwnerId, currentChatTab])
+  }, [])
   useLayoutEffect(() => {
     if (currentChatTab || !focusAfterChatClose.current) return
     focusAfterChatClose.current = false
@@ -266,10 +266,24 @@ export function App(): JSX.Element {
     window.addEventListener(TERMINAL_PULL_PREVIEW_MODAL, changed)
     return () => window.removeEventListener(TERMINAL_PULL_PREVIEW_MODAL, changed)
   }, [])
-  const otherModalOpen = Boolean(packTab) || fileTarget !== null || inputDialog !== null || history !== null || closeConfirm !== null || switchSourceId !== null || pullPreviewTab !== null
+  const otherModalOpen = Boolean(packTab) || fileTarget !== null || inputDialog !== null || history !== null || closeConfirm !== null || chatClose !== null || switchSourceId !== null || pullPreviewTab !== null
   /** A main-window dialog is open: the session and Settings shortcuts wait until it closes. The close dialog's ref is set
    * as it opens, before the render that updates `anyModalOpenRef`. */
   const shortcutsBlocked = useCallback(() => anyModalOpenRef.current || closeConfirmRef.current !== null, [])
+  const closeChat = useCallback((): void => {
+    if (!chatOwnerId || !currentChatTab || shortcutsBlocked()) return
+    if (!chat || chat.stage === 'closed') return finishChatClose(chatOwnerId)
+    anyModalOpenRef.current = true
+    setChatClose({ ownerId: chatOwnerId, chatId: chat.id })
+  }, [chatOwnerId, currentChatTab, chat, shortcutsBlocked, finishChatClose])
+  const closingChat = chatClose && currentChatTab && chatClose.ownerId === chatOwnerId && chatClose.chatId === chat?.id
+  useLayoutEffect(() => {
+    if (chatClose && !closingChat) setChatClose(null)
+  }, [chatClose, closingChat])
+  const chatCloseDialog = closingChat && (
+    <CloseChatDialog chat={chat} hasDraft={Boolean(currentChatTab.draft?.text)}
+      onCancel={() => setChatClose(null)} onClose={() => finishChatClose(chatClose.ownerId)} />
+  )
   const previousDockOpen = useRef(dockOpen)
   useLayoutEffect(() => {
     const closing = previousDockOpen.current && !dockOpen
@@ -1037,7 +1051,7 @@ export function App(): JSX.Element {
       onChooseFolder={() => handleOperation(window.copilotDesktop.chooseTabFolder(tab.id))}
       onShowLog={() => showLog(tab.id)} />
     const session = documentTab ? sessionWorkspace(renderSession) : renderSession(true, true)
-    return <div className="session-document">{packDialog}{recent.dialog}{closeDialog}{documentTab && meetingStrip}{documentTools
+    return <div className="session-document">{packDialog}{recent.dialog}{closeDialog}{chatCloseDialog}{documentTab && meetingStrip}{documentTools
       ? <ToolPanelWorkspace desktop={state} tools={tools} act={actOnTools} reportError={setOperationError} open={dockOpen}
           chatTab={chatPanel ? { active: chatSelected, content: chatPanel, select: showChat, close: closeChat } : null}
           onDockLayout={updateStripDock} obscured={anyModalOpen}>{session}</ToolPanelWorkspace>
@@ -1230,6 +1244,7 @@ export function App(): JSX.Element {
           openError={history.openError} onOpen={openFromHistory} onClose={closeHistory} />
       )}
       {closeDialog}
+      {chatCloseDialog}
       {importReview ? (
         <SessionTransferPanel preview={{ mode: 'import', data: importReview.data }} desktop={state}
           dialogProfileId={importReview.profileId} close={(notice, started) => {

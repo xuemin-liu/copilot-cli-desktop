@@ -141,3 +141,12 @@
   color: #ffadb3;
 }
 
+.close-chat-dialog {
+  width: min(480px, calc(100vw - 32px));
+  color: inherit;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.close-chat-dialog::backdrop { background: rgb(4 6 10 / 72%); }
+.close-chat-dialog .input-dialog-actions { flex-wrap: wrap; }
+

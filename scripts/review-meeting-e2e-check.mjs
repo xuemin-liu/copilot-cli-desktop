@@ -355,6 +355,11 @@ if (!process.versions.electron) {
         element.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: ${JSON.stringify(key)}, ...${JSON.stringify(modifiers)} }))
       })()`)
       const closeShortcut = evaluate => press(evaluate, composer, 'w', process.platform === 'darwin' ? { metaKey: true } : { ctrlKey: true })
+      const closePrompt = '.close-chat-dialog[open]'
+      const chooseClose = async (evaluate, label) => {
+        await until('the Chat close prompt', () => evaluate(`!!document.querySelector('${closePrompt}')`))
+        await evaluate(`[...document.querySelectorAll('${closePrompt} button')].find(button => button.textContent === ${JSON.stringify(label)}).click()`)
+      }
       const widenDock = evaluate => press(evaluate, '[role="separator"][aria-label="Resize tools panel"]', 'ArrowLeft')
       const setComposerHeight = (evaluate, height) => evaluate(`document.querySelector(${JSON.stringify(composer)}).style.height = '${height}px'`)
       const dragCorner = async (window, rect, dx, dy, steps = [0.2, 0.4, 0.6, 0.8, 1]) => {
@@ -492,6 +497,11 @@ if (!process.versions.electron) {
       await writeDraft(ui, 'Keep this draft while I check the browser.')
       await press(ui, chatTab, 'Home')
       await until('the browser to show again', browserVisible)
+      await ui(`document.querySelector('[aria-label="Close Chat tab"]').click()`)
+      await until('inactive Chat confirmation to cover the browser', async () => !browserVisible() &&
+        await ui(`document.querySelector('${closePrompt}')?.textContent.includes('unsent message') && document.activeElement.textContent === 'Cancel'`))
+      await chooseClose(ui, 'Cancel')
+      await until('Cancel to restore the browser', browserVisible)
       await press(ui, browserTab, 'End')
       assert.equal(await ui(`document.querySelector(${JSON.stringify(composer)}).value`), 'Keep this draft while I check the browser.')
       await writeDraft(ui, '')
@@ -520,6 +530,7 @@ if (!process.versions.electron) {
       closeSize(shorterComposer.panel.height, tallerComposer.panel.height, 'dock height after shrinking message box')
       assert.equal(shorterComposer.historyScroll, 0, 'resizing preserves the reader’s place')
       await closeShortcut(ui)
+      await chooseClose(ui, 'Keep running')
       await until('closing Chat to restore the Browser tab and focus', async () => browserVisible() && await ui(`!document.querySelector(${JSON.stringify(chatTab)}) && document.activeElement?.matches(${JSON.stringify(browserTab)})`))
       assert.equal((await getState()).sessionChats[0].stage, 'ready', 'closing the Chat tab keeps the chat open')
       await openChat(ui)
@@ -587,6 +598,7 @@ if (!process.versions.electron) {
       assert.ok(await detachedUi(`!!document.querySelector('.session-window .session-chat-toggle[aria-expanded="true"][title] svg[aria-hidden="true"]')`))
       await detachedUi(`window.chatTerminal = document.querySelector('.session-window .xterm')`)
       await closeShortcut(detachedUi)
+      await chooseClose(detachedUi, 'Keep running')
       await until('the detached Chat tab to close and restore terminal focus', () => detachedUi(`!document.querySelector(${JSON.stringify(chatTab)}) && document.activeElement?.matches('.xterm-helper-textarea')`))
       assert.equal(detached.isDestroyed(), false, 'closing Chat keeps the detached session window')
       await openChat(detachedUi)
@@ -600,6 +612,7 @@ if (!process.versions.electron) {
         item.click({ triggeredByAccelerator: true }, detached, detached.webContents)
       }
       await closeDetachedViaMenu(composer)
+      await chooseClose(detachedUi, 'Keep running')
       await until('the menu accelerator to close Chat and restore terminal focus', () => detachedUi(`!document.querySelector(${JSON.stringify(chatTab)}) && document.activeElement?.matches('.xterm-helper-textarea')`)).catch(async error => {
         const layout = await detachedUi(`({ focus: document.activeElement?.className, chat: Boolean(document.querySelector(${JSON.stringify(chatTab)})) })`)
         throw new Error(`${error.message}. Detached layout: ${JSON.stringify(layout)}`)
@@ -670,7 +683,17 @@ if (!process.versions.electron) {
       await sendChat(detachedUi, 'A follow-up from the detached window.')
       await until('the detached follow-up and replies', () => detachedUi(`window.copilotDesktop.getState().then(state =>
         state.sessionChats[0]?.stage === 'ready' && state.sessionChats[0]?.round === 2)`), 30_000)
-      await detachedUi(`[...document.querySelectorAll('.session-chat-panel button')].find(button => button.textContent === 'Stop chat').click()`)
+      await detachedUi(`document.querySelector('[aria-label="Close Chat tab"]').click()`)
+      const { meetingHub } = await import('../dist/src/main/main.js')
+      const stopChat = meetingHub.stopChat
+      try {
+        meetingHub.stopChat = () => { throw new Error('Stop failed for test') }
+        await chooseClose(detachedUi, 'Stop chat and close')
+        await until('stop failure to leave the prompt and conversation available', () => detachedUi(
+          `document.querySelector('${closePrompt} [role="alert"]')?.textContent.includes('Stop failed for test') && !!document.querySelector('${chatTab}')`))
+      } finally { meetingHub.stopChat = stopChat }
+      await chooseClose(detachedUi, 'Stop chat and close')
+      await until('the Chat tab to close after a successful stop', () => detachedUi(`!document.querySelector('${chatTab}')`))
       await until('the chat seats and checkouts to close', async () => {
         const state = await detachedUi('window.copilotDesktop.getState()')
         return !state.tabs.some(tab => tab.tempReviewer?.meetingId === chat.id) && worktrees() === 1 && await leftovers() === 0

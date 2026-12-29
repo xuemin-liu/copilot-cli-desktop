@@ -1779,6 +1779,10 @@ export const meetingOutbox: MeetingOutbox = new MeetingOutbox({
 })
 
 export const meetingHub: MeetingHub = new MeetingHub(meetingRoot, {
+  chatSeatStarting: id => {
+    const group = meetingReviewers.forMeeting(id)
+    return group !== null && [...group.seats.values()].some(seat => seat.lifecycle === 'starting')
+  },
   deliver: (tabId, delivery) => {
     if (GUEST_ID_PATTERN.test(tabId)) { deliverToGuest(tabId, delivery); return }
     meetingOutbox.enqueue(tabId, nativeLocalReviewDelivery(tabId, delivery))
