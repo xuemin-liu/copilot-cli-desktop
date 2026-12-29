@@ -300,19 +300,38 @@ function windowsReleaseRun(run) {
 }
 
 async function waitForRun(api, { repo, tag, commit }, workflow, event, runId, finishBy = api.now() + BUILD_WAIT) {
-  const appearBy = api.now() + 10 * MINUTE
+  const listingWindow = 10 * MINUTE
+  const appearBy = api.now() + listingWindow
+  const trackDispatch = workflow === 'release-unix.yml' && event === 'workflow_dispatch' &&
+    Number.isSafeInteger(runId) && runId > 0
+  const resume = `Run "pnpm release publish ${tag}" again to resume.`
+  let lastSeen = null
   let announced = null
   for (;;) {
     // Listing by ref also tolerates a newly dispatched run taking a moment to appear.
     const runs = await api.listRuns(repo, workflow, tag)
+    const now = api.now()
     if (workflow === 'release.yml' && runs.some(r => r.headSha === commit && windowsReleaseRun(r) && r.event === 'workflow_dispatch')) {
       event = 'workflow_dispatch'
     }
     const candidates = workflow === 'release.yml' ? runs.filter(windowsReleaseRun) : runs
     const run = runId ? candidates.find((r) => r.databaseId === runId) : pickRun(candidates, { event, headSha: commit })
     if (run && (run.event !== event || run.headSha !== commit)) throw new Error(`Wrong event or commit for ${run.url}`)
-    if (!run && api.now() >= appearBy) {
-      throw new Error(`No ${workflow} run (${event}) for ${tag} at ${commit.slice(0, 12)} appeared. Run "pnpm release publish ${tag}" again to resume.`)
+    const url = run && (run.url ?? lastSeen?.url ?? `run ${run.databaseId}`)
+    const detail = run && `${run.status} (${url})`
+    if (!run && lastSeen) {
+      if (now - lastSeen.at >= listingWindow) {
+        throw new Error(`${workflow} run ${runId} for ${tag} disappeared from the listing. Last seen ${lastSeen.detail}. ${resume}`)
+      }
+      if (announced !== 'missing') {
+        say(`${workflow} run ${runId} missing from the listing. Last seen ${lastSeen.detail}.`)
+        announced = 'missing'
+      }
+    } else if (!run && now >= appearBy) {
+      throw new Error(`No ${workflow} run (${event}) for ${tag} at ${commit.slice(0, 12)} appeared. ${resume}`)
+    } else if (run && announced === 'missing') {
+      say(`${workflow} run ${runId} reappeared: ${detail}`)
+      announced = run.status
     }
     if (run && !isActiveRun(run)) {
       if (run.status !== 'completed') throw new Error(`Unexpected status for ${run.url}: ${run.status}`)
@@ -332,11 +351,14 @@ async function waitForRun(api, { repo, tag, commit }, workflow, event, runId, fi
       }
       return run
     }
-    if (api.now() >= finishBy) {
-      throw new Error(`${workflow} for ${tag} is still ${run?.status ?? 'missing'} (${run?.url ?? ''}). Run "pnpm release publish ${tag}" again to resume.`)
+    // Only a validated active dispatch can extend the listing window. Never extend the publication deadline.
+    if (run && trackDispatch) lastSeen = { at: now, url, detail }
+    if (now >= finishBy) {
+      const state = detail ?? (lastSeen ? `missing. Last seen ${lastSeen.detail}` : 'missing')
+      throw new Error(`${workflow} for ${tag} is still ${state}. ${resume}`)
     }
     if (run && announced !== run.status) {
-      say(`waiting for ${workflow}: ${run.status} (${run.url})`)
+      say(`waiting for ${workflow}: ${detail}`)
       announced = run.status
     }
     await api.sleep(MINUTE)
