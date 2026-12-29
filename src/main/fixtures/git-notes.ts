@@ -27,6 +27,7 @@ export function stageNotesFixture(root: string, git: (cwd: string, ...args: stri
 export function writeStagingFiles(root: string): void {
   const files: Record<string, string | Buffer> = {
     'changed.txt': 'one\nTWO\n', 'empty.py': '', 'one-line.txt': 'hello\n', 'no-newline.txt': 'one\ntwo', 'crlf.txt': 'one\r\ntwo\r\n', 'headers.txt': '--- a\n+++ b\n@@ -1 +1 @@\n',
+    'many-lines.txt': 'short line\n'.repeat(5000), 'at-the-line-limit.txt': 'short line\n'.repeat(3996),
     'cut-long-lines.txt': ('x'.repeat(5000) + '\n').repeat(120), 'cut-short-lines.txt': 'short line\n'.repeat(60_000), 'too-large.txt': 'short line\n'.repeat(400_000),
     'image.bin': Buffer.from([0, 1, 2, 3]),
   }

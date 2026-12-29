@@ -4280,7 +4280,7 @@ shardedTest('staging any kind of file leaves the summary of all changes current,
     h.service.requestRefresh(PROFILE)
     const now = await waitFor(() => {
       const last = h.events.length > 0 && repoAt(h.events.at(-1)!, '.')
-      return last && last.stagedCount === 10 && !last.unstagedCount && !last.untrackedCount && (last.contentStamp !== contentStamp) === edited && last
+      return last && last.stagedCount === 12 && !last.unstagedCount && !last.untrackedCount && (last.contentStamp !== contentStamp) === edited && last
     })
     contentStamp = now.contentStamp
   }
@@ -4294,6 +4294,14 @@ shardedTest('staging any kind of file leaves the summary of all changes current,
   assert.equal(await summary.outdated(), false)
   await stageAll(false)
   assert.equal(await summary.outdated(), false)
+  // Edits beyond the lines that the panel shows count as well.
+  const lines = join(h.project, 'many-lines.txt')
+  const before = readFileSync(lines, 'utf8')
+  writeFileSync(lines, before + 'one more\n')
+  await stageAll(true)
+  assert.equal(await summary.outdated(), true)
+  writeFileSync(lines, before)
+  await stageAll(true)
   writeFileSync(join(h.project, 'image.bin'), Buffer.from([0, 1, 2, 3, 4]))
   await stageAll(true)
   assert.equal(await summary.outdated(), null, 'nobody can compare a binary file')
