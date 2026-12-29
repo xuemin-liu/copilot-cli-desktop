@@ -1131,9 +1131,9 @@ test('only Settings can forget saved meeting permissions', async () => fixture(a
   assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), { version: 3, folders: [] })
 }))
 
-test('the meeting strip removes a closed meeting with its runs in one request, refuses anything still open, and keeps the records', async () => fixture(async (h, directory) => {
+test('the meeting strip removes a closed meeting with its runs in one request, refuses anything still open, and keeps the records', async t => fixture(async (h, directory) => {
   const gitExe = await findGitForTests()
-  if (!gitExe) return
+  if (!gitExe) return t.skip('Git unavailable')
   const repo = join(directory, 'strip-repo')
   await mkdir(repo, { recursive: true })
   const plain = (...args: string[]): string => execFileSync(gitExe.path, ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: repo, encoding: 'utf8' })

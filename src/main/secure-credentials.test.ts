@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import {
+  CREDENTIAL_NAMES,
   SecureCredentialStore,
   SENSITIVE_ENVIRONMENT_NAME,
   protectedStorage,
@@ -11,6 +12,9 @@ import {
   withoutSensitiveEnvironment,
   type EncryptionProvider,
 } from './secure-credentials.js'
+
+// A credential in the environment of whoever runs the tests, such as GH_TOKEN, would count as configured.
+for (const name of CREDENTIAL_NAMES) delete process.env[name]
 
 test('on Linux the vault refuses safeStorage\'s fallback key and accepts a real keyring', () => {
   const storage = (backend: string) => ({ isEncryptionAvailable: () => true, getSelectedStorageBackend: () => backend,

@@ -62,6 +62,8 @@ export interface GitServiceOptions {
   onChanged(subscriberId: number, profileId: string, view: GitProjectView): void
   /** Output from a running write, for example a commit hook's messages. */
   onProgress?(subscriberId: number, profileId: string, event: GitProgressEvent): void
+  /** The next refresh waits this many times as long as the last one took. Tests set 0. */
+  refreshGapFactor?: number
   /** How long a write waits for another process's `index.lock` before saying so. */
   lockWaitMs?: number
   lockPollMs?: number
@@ -493,7 +495,7 @@ export class GitService {
   private schedule(project: ProjectRuntime, delay: number): void {
     if (this.isPaused() || project.debounce) return
     // Adaptive spacing: never start the next refresh sooner than three times the last one took.
-    const minGap = Math.min(10_000, project.lastDuration * 3) - (Date.now() - project.lastFinished)
+    const minGap = Math.min(10_000, project.lastDuration * (this.options.refreshGapFactor ?? 3)) - (Date.now() - project.lastFinished)
     project.debounce = setTimeout(() => {
       project.debounce = undefined
       void this.refreshProject(project).catch(() => undefined)

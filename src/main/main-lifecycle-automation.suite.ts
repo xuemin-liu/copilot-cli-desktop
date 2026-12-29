@@ -626,9 +626,9 @@ for(const unverifiedBeforeEnter of [false,true])test(`a rule investigation throu
   }finally{authorized=false;await launch.catch(()=>{})}
 }))
 
-test('concurrent automation runs under one rule isolate single-run cancellation and send Ctrl+C to both on project pause', async () => fixture(async (h, directory) => {
+test('concurrent automation runs under one rule isolate single-run cancellation and send Ctrl+C to both on project pause', async t => fixture(async (h, directory) => {
   const gitExe = await findGitForTests()
-  if (!gitExe) return
+  if (!gitExe) return t.skip('Git unavailable')
   const repo = join(directory, 'auto-repo')
   await mkdir(repo, { recursive: true })
   const plain = (...args: string[]): string => execFileSync(gitExe.path, ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: repo, encoding: 'utf8' })
@@ -735,9 +735,9 @@ test('concurrent automation runs under one rule isolate single-run cancellation 
   runB.stopAuth()
 }))
 
-test('a sweep while a PR review is saving its reservation leaves that review alone, and a failed save forgets it', async () => fixture(async (h, directory) => {
+test('a sweep while a PR review is saving its reservation leaves that review alone, and a failed save forgets it', async t => fixture(async (h, directory) => {
   const gitExe = await findGitForTests()
-  if (!gitExe) return
+  if (!gitExe) return t.skip('Git unavailable')
   const bare = join(directory, 'origin.git')
   const repo = join(directory, 'review-project')
   await mkdir(bare, { recursive: true })

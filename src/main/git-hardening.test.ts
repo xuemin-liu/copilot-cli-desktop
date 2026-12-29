@@ -6,6 +6,7 @@ import test from 'node:test'
 import { createGitFixture, findGitForTests, shellPath } from './fixtures/git-fixture.js'
 import type { GitFixture } from './fixtures/git-fixture.js'
 import { diffArgs, logArgs, statusArgs } from './git-commands.js'
+import type { GitRunResult } from './git-runner.js'
 
 /**
  * A repository is untrusted input. Each case configures something that makes git run a program, then
@@ -20,7 +21,9 @@ interface Case {
   name: string
   setup(fixture: GitFixture, repo: string, marker: string): void
   plain(fixture: GitFixture, repo: string): void
-  hardened(fixture: GitFixture, repo: string): Promise<unknown>
+  hardened(fixture: GitFixture, repo: string): Promise<GitRunResult>
+  /** What the hardened command prints when it reads what the program would have been run for. */
+  output: RegExp
   /** True when a flag is expected to stop the program. False documents a hole the trust gate must cover. */
   blockedByHardening: boolean
 }
@@ -28,6 +31,7 @@ interface Case {
 const cases: Case[] = [
   {
     name: 'core.fsmonitor on status',
+    output: /branch\.head main/,
     blockedByHardening: true,
     setup: (f, repo, marker) => f.plain(repo, 'config', 'core.fsmonitor', `echo x > "${shellPath(marker)}"; echo`),
     plain: (f, repo) => { f.plain(repo, 'status', '--porcelain') },
@@ -35,6 +39,7 @@ const cases: Case[] = [
   },
   {
     name: 'diff.<driver>.textconv on diff',
+    output: /\+changed/,
     blockedByHardening: true,
     setup: (f, repo, marker) => {
       f.plain(repo, 'config', 'diff.evil.textconv', `sh -c 'echo x > "${shellPath(marker)}"; cat' --`)
@@ -46,6 +51,7 @@ const cases: Case[] = [
   },
   {
     name: 'diff.external on diff',
+    output: /\+changed/,
     blockedByHardening: true,
     setup: (f, repo, marker) => {
       writeFileSync(join(repo, 'ext.sh'), `#!/bin/sh\necho x > "${shellPath(marker)}"\n`, { mode: 0o755 })
@@ -57,6 +63,7 @@ const cases: Case[] = [
   },
   {
     name: 'gpg.program through log.showSignature on log',
+    output: /signed/,
     blockedByHardening: true,
     setup: (f, repo, marker) => {
       writeFileSync(join(repo, 'gpg.sh'), `#!/bin/sh\necho x > "${shellPath(marker)}"\nexit 1\n`, { mode: 0o755 })
@@ -73,6 +80,7 @@ const cases: Case[] = [
   },
   {
     name: 'filter.<name>.clean on status (the trust gate\'s job, not a flag\'s)',
+    output: /a\.txt/,
     blockedByHardening: false,
     setup: (f, repo, marker) => {
       f.plain(repo, 'config', 'filter.evil.clean', `sh -c 'echo x > "${shellPath(marker)}"; cat'`)
@@ -99,7 +107,9 @@ for (const item of cases) {
     const marker = join(fixture.root, 'hardened.marker')
     const repo = fixture.repo('hardened')
     item.setup(fixture, repo, marker)
-    await item.hardened(fixture, repo)
+    const result = await item.hardened(fixture, repo)
+    assert.equal(result.exitCode, 0, result.stderr)
+    assert.match(result.stdout.toString(), item.output, 'the hardened command must do its work, or a missing marker proves nothing')
     assert.equal(existsSync(marker), !item.blockedByHardening ? true : false,
       item.blockedByHardening ? 'the hardened runner ran a repository-configured program' : 'git no longer runs clean filters on status; the trust gate may be relaxed for this case')
   })

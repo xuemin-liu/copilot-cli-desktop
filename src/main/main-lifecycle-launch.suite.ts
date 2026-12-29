@@ -325,8 +325,7 @@ test('structured permission events update only the session and resume without re
     await mkdir(sessionDirectory, { recursive: true })
     await writeFile(join(sessionDirectory, 'events.jsonl'), '{"type":"session.permissions_changed","data":{"allowAllPermissionMode":"on","allowAllPermissions":true}}\n')
     harness.spawns[0]!.emitData('\u001b[?25h')
-    await new Promise((resolve) => setTimeout(resolve, 150))
-    const changed = await harness.request('desktop:get-state')
+    const changed = await waitFor(() => harness.request('desktop:get-state'), state => state.tabs[0]?.sessionPermissionMode === 'allow-all', 'the new permission mode')
 
     assert.equal(profile.permissionPreset, 'read-only')
     assert.equal(changed.tabs[0]?.sessionPermissionPreset, 'read-only')

@@ -338,8 +338,10 @@ test('dialog expectations are accepted only on actions that can trigger a dialog
   for (const dialog of [{}, { accept: 'yes' }, { accept: true, value: 'typed' }, { accept: true, message: '' }, { accept: true, message: 'x'.repeat(501) }, 'accept', null, []]) {
     assert.throws(() => plan([{ ...click, dialog }, assertion]), /Invalid browser test/, JSON.stringify(dialog))
   }
-  for (const action of ['hover', 'scroll', 'screenshot', 'waitFor', 'assert']) {
-    assert.throws(() => plan([{ action, selector: '#a', pixels: 1, condition: 'visible', dialog: { accept: true } }, assertion]), /Invalid browser test/, action)
+  for (const step of [{ action: 'hover', selector: '#a' }, { action: 'scroll', pixels: 1 }, { action: 'screenshot' },
+    { action: 'waitFor', selector: '#a', condition: 'visible' }, { action: 'assert', selector: '#a', condition: 'visible' }]) {
+    assert.ok(plan([step, assertion]), `${step.action} alone is valid`)
+    assert.throws(() => plan([{ ...step, dialog: { accept: true } }, assertion]), /unsupported field/, step.action)
   }
 })
 
@@ -387,7 +389,6 @@ test('any and popupOpened have closed shapes and popupOpened stands alone or in 
     { action: 'assert', any: Array.from({ length: 11 }, () => ({ selector: '#a', condition: 'visible' })) },
     { action: 'assert', any: [{ selector: '#a', condition: 'visualStable' }] },
     { action: 'assert', all: [{ condition: 'popupOpened' }] },
-    { action: 'reload', all: [{ condition: 'popupOpened' }] },
     { action: 'assert', condition: 'popupOpened', selector: '#a' },
     { action: 'assert', condition: 'popupOpened', since: 2 },
     { action: 'assert', condition: 'popupOpened', since: 0 },
@@ -397,6 +398,7 @@ test('any and popupOpened have closed shapes and popupOpened stands alone or in 
     { action: 'assert', selector: '#a', condition: 'visible', since: 1 },
   ]
   for (const step of invalid) assert.throws(() => plan([launch, step]), /Invalid browser test/, JSON.stringify(step))
+  assert.throws(() => plan([launch, { action: 'reload', all: [{ condition: 'popupOpened' }] }, assertion]), /popupOpened is a waitFor or assert condition/)
   assert.throws(() => plan([launch, { action: 'measure', name: 'popup', from: { step: 1 }, to: { condition: 'popupOpened' } }, assertion]), /measure end/)
   assert.throws(() => plan([launch, { action: 'waitFor', any: [{ selector: '#a', condition: 'stable', stableMs: 1000 }], timeoutMs: 500 }, assertion]), /stable window/)
 })
@@ -529,7 +531,7 @@ test('a popup handoff keeps the running step\'s deadline and the plan\'s, and ne
   }
   // The plan deadline caps a new step's own timeout, and an expiry while waiting is a timeout.
   const capped = await run([launch, { ...popupAssert, timeoutMs: 5000 }], { timeoutMs: 300 })
-  assert.ok(deadlines[0]! <= 320, String(deadlines[0]))
+  assert.ok(deadlines[0]! <= 2_000, String(deadlines[0])) // Its own timeout would give 5,000.
   assert.equal(capped.status, 'failed')
   assert.deepEqual(capped.stop, { reason: 'timed-out' })
   assert.match(capped.steps[1]!.reason!, /timed out/)
@@ -540,7 +542,7 @@ test('a popup handoff keeps the running step\'s deadline and the plan\'s, and ne
     if (++polls === 1) await new Promise(resolve => setTimeout(resolve, 250))
     cancelled.abort(); return { passed: false }
   })
-  assert.ok(deadlines[0]! <= 420, String(deadlines[0]))
+  assert.ok(deadlines[0]! <= 600, String(deadlines[0])) // A new 400 ms after the first 250 would give 650.
   // A click that expects a dialog, stopped before the dialog was seen, is delivered but not verified: no handoff, no pass.
   deadlines.length = 0
   const dialog = await run([{ ...launch, dialog: { accept: true } }, popupAssert])

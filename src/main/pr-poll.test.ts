@@ -14,7 +14,6 @@ import {
   ghEnterpriseChildEnv,
   gitCredentialHeaders,
   hasPrReviewLimitRecord,
-  hashSeatReceiptToken,
   isVerifiedGitea,
   isItemExplicitApproval,
   resolveTrustedForgeEndpoint,
@@ -1068,13 +1067,15 @@ test('pr-poll.mjs + pr-approve.mjs + Desktop evidence work end-to-end on GitLab 
 
 test('pr-seat-receipt.mjs posts seat-scoped token + metadata to loopback /pr-seat-receipt and rejects errors', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'seat-receipt-'))
-  const received: { body: Record<string, unknown> | null } = { body: null }
+  const received: { path?: string; body: Record<string, unknown> | null } = { body: null }
+  let status = 200, answer = JSON.stringify({ ok: true, message: 'Verified approved on PR (issue:777).' })
   const receiptServer = createServer(async (req, res) => {
     const chunks: Buffer[] = []
     for await (const c of req) chunks.push(c as Buffer)
+    received.path = `${req.method} ${req.url}`
     received.body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
-    res.writeHead(200, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ ok: true, message: 'Verified approved on PR (issue:777).' }))
+    res.writeHead(status, { 'content-type': 'application/json' })
+    res.end(answer)
   })
   const port = await listenServer(receiptServer)
   try {
@@ -1091,15 +1092,25 @@ test('pr-seat-receipt.mjs posts seat-scoped token + metadata to loopback /pr-sea
       head: HEAD_1,
       base: BASE_1,
     }))
-    const res = await runNodeScript(PR_RECEIPT, ['--kind', 'approved', '--id', '777'], {
+    const send = () => runNodeScript(PR_RECEIPT, ['--kind', 'approved', '--id', '777'], {
       env: { COPILOT_DESKTOP_SEAT_RECEIPT: cfgPath },
     })
+    const res = await send()
     assert.equal(res.code, 0, res.stderr)
     assert.match(res.stdout, /Verified approved on PR/)
-    assert.equal(received.body?.remoteId, 777)
-    assert.equal(received.body?.seatId, 'seat-1')
-    assert.equal(received.body?.kind, 'approved')
-    assert.equal(hashSeatReceiptToken(token).length, 64)
+    assert.equal(received.path, 'POST /pr-seat-receipt')
+    assert.deepEqual(received.body, { seatToken: token, groupId: 'grp-1', seatId: 'seat-1', cli: 'claude', generation: 'gen-1',
+      round: 2, head: HEAD_1, base: BASE_1, kind: 'approved', remoteId: 777, itemType: 'any' })
+
+    status = 409; answer = 'This seat already has a result.'
+    const refused = await send()
+    assert.equal(refused.code, 1)
+    assert.match(refused.stderr, /Seat receipt rejected \(409\): This seat already has a result\./)
+
+    status = 200; answer = JSON.stringify({ ok: false, message: 'No matching approval on the PR.' })
+    const unverified = await send()
+    assert.equal(unverified.code, 1, 'an answer that is not ok fails')
+    assert.match(unverified.stdout, /No matching approval on the PR\./)
   } finally {
     await closeServer(receiptServer)
     rmSync(dir, { recursive: true, force: true })

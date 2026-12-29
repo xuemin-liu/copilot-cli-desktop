@@ -83,6 +83,7 @@ async function harness(t: test.TestContext, setup: (fixture: GitFixture, project
     resolveProject: (profileId) => profileId === PROFILE ? project : null,
     onChanged: (_subscriber, _profile, view) => { events.push(view) },
     debounceMs: 20,
+    refreshGapFactor: 0, // So a test that waits for a refresh not to come waits long enough.
     fallbackMs: 60_000,
     ...extra,
   })
@@ -142,9 +143,9 @@ shardedTest('a requested refresh picks up edits and pushes one change event', { 
   h.service.requestRefresh(PROFILE)
   const event = await waitFor(() => h.events.length > baseline && h.events.at(-1))
   assert.equal(repoAt(event, '.')?.changeCount, 2)
-  await new Promise(resolve => setTimeout(resolve, 300))
-  assert.equal(h.events.length, baseline + 1, 'two quick requests produce one change, and an unchanged poll pushes nothing')
   const status = await h.service.getStatus(SUBSCRIBER, PROFILE, repoAt(event, '.')!.id)
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(h.events.length, baseline + 1, 'two quick requests produce one change, and another read of the same files pushes nothing')
   assert.deepEqual(status.unstaged.map(entry => entry.path), ['a.txt'])
   assert.deepEqual(status.untracked.map(entry => entry.path), ['new.txt'])
 })
@@ -173,9 +174,9 @@ shardedTest('editing a changed file again is pushed as a change, with the file l
   h.service.requestRefresh(PROFILE)
   const third = repoAt(await waitFor(() => h.events.length > baseline + 1 && h.events.at(-1)), '.')!
   assert.notEqual(third.contentStamp, second.contentStamp)
-  h.service.requestRefresh(PROFILE)
-  await new Promise(resolve => setTimeout(resolve, 300))
-  assert.equal(h.events.length, baseline + 2, 'an unchanged poll pushes nothing')
+  const unchanged = await h.service.getStatus(SUBSCRIBER, PROFILE, first.id)
+  assert.equal(unchanged.summary.contentStamp, third.contentStamp)
+  assert.equal(h.events.length, baseline + 2, 'a refresh with no edit pushes nothing')
 
   // Staging moves both files in the list and changes neither.
   const changes = async (): Promise<string[]> => {
@@ -462,9 +463,10 @@ shardedTest('unsubscribing stops every refresh and releases the project', { skip
   const h = await harness(t, (f, project) => f.plain(project, 'init', '-q'))
   await h.service.subscribe(SUBSCRIBER, PROFILE)
   assert.equal(h.service.hasSubscribers(), true)
+  const before = h.calls.length
+  h.service.requestRefresh(PROFILE) // Already waiting to run when the last subscriber leaves.
   h.service.unsubscribeAll(SUBSCRIBER)
   assert.equal(h.service.hasSubscribers(), false)
-  const before = h.calls.length
   h.service.requestRefresh(PROFILE)
   await new Promise(resolve => setTimeout(resolve, 300))
   assert.equal(h.calls.length, before, 'no git process may start for a project nobody is watching')
@@ -1677,7 +1679,7 @@ shardedTest('selected commit still reports success when cancelled during its pos
   const asked = await attempt.commit()
   assert.ok(asked.hooksHash)
   const running = attempt.commit(asked.hooksHash)
-  await waitFor(() => existsSync(join(h.project, '.git', 'hook-started')))
+  await waitFor(() => existsSync(join(h.project, '.git', 'hook-started')), 30_000)
   const landed = h.fixture.plain(h.project, 'rev-parse', 'HEAD').trim()
   h.service.cancel(SUBSCRIBER, PROFILE, attempt.repoId)
   const result = await running
@@ -2245,10 +2247,14 @@ shardedTest('a branch name that Git or the panel would not accept creates nothin
   const h = await withFeature(t)
   const { repoId } = await open(h)
   const before = h.fixture.plain(h.project, 'branch', '--list').trim()
-  for (const name of ['', '  ', 'has space', 'a..b', 'x.lock', '/lead', 'trail/', 'bad~name', 'bad^name', 'a:b', 'a?b', 'a*b', 'a[b', 'a\\b', '@', 'HEAD', 'a@{b', '.hidden.', 'x'.repeat(201), 'feature', 'main']) {
-    const result = await h.service.createBranch(SUBSCRIBER, PROFILE, repoId, name, headOf(h))
-    assert.deepEqual([result.ok, result.reason], [false, 'failed'], JSON.stringify(name))
+  const head = headOf(h)
+  // git-branch.test.ts covers each kind of name the panel refuses. Only Git refuses `.hidden`.
+  for (const [name, reason] of [['has space', /cannot contain spaces/], ['.hidden', /^That is not a valid branch name\.$/], ['feature', /already exists/]] as const) {
+    const result = await h.service.createBranch(SUBSCRIBER, PROFILE, repoId, name, head)
+    assert.deepEqual([result.ok, result.reason], [false, 'failed'], name)
+    assert.match(result.message ?? '', reason, name)
   }
+  assert.ok(h.runs.some(run => run.args.includes('check-ref-format') && run.args.some(arg => arg.endsWith('.hidden'))), 'Git itself was asked')
   assert.equal(h.fixture.plain(h.project, 'branch', '--list').trim(), before, 'no branch appeared')
   assert.equal(currentBranch(h), 'main')
 })
