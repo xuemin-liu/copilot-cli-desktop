@@ -781,11 +781,12 @@ test('stop() kills the process and does not report a crash for the expected exit
   assert.ok(!statuses.includes('crashed'))
 })
 
-test('stop() kills the terminal itself when Windows has no process tree to end', { skip: process.platform !== 'win32', timeout: 10_000 }, async () => {
+test('stop() kills the terminal itself when Windows has no process tree to end', { skip: process.platform !== 'win32', timeout: 10_000 }, async (t) => {
+  // The later forced kill looks the same, so its timer never runs: without the fallback this test reaches its time limit.
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   const pty = new FakePty()
   pty.pid = 1 // Refused before any system call, so no process of this computer is ever looked up.
-  // The later forced kill looks the same, so keep it out of reach: without the fallback this test times out.
-  const session = new PtySession({ file: 'copilot', args: [], cwd: 'C:\\work', spawnPty: fakeSpawnPty(pty), forceKillTimeoutMs: 60_000 })
+  const session = new PtySession({ file: 'copilot', args: [], cwd: 'C:\\work', spawnPty: fakeSpawnPty(pty) })
   await session.start()
   await session.stop()
   assert.deepEqual(pty.killed, ['default'])
