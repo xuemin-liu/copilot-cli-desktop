@@ -1,0 +1,49 @@
+# Maintainer checklist
+
+**Before merging**, check the exact revision and the [release policy](README.md#releases).
+Even a documentation change can ship. If the candidate needs manual verification,
+[hold publication](docs/release-recovery.md#stop-publication) first.
+
+## What a green build covers
+
+The change author checks the affected workflows. The maintainer verifies CI and handles
+regressions. The release owner records the candidate, platform results and decision to
+publish or hold. One person can fill all three roles.
+
+| When | Checks and limits |
+| --- | --- |
+| Every change | [CI](.github/workflows/ci.yml) uses the push for same-repository branches and the pull request for forks. All seven build and unit-test jobs (three Windows, two Linux, two macOS) must pass for automatic tagging. Check branch rules separately for merge enforcement. |
+| Once per OS in CI | Type checking includes import, IPC and style checks. Script tests and native file-tab clipboard tests run on each OS. macOS and Linux also build and audit unsigned packages. |
+| Optional CI trials | Windows terminal links and Linux parallel GUI sessions with a pinned Copilot CLI can fail without failing the job. Inspect the individual step results. |
+| Windows release build | Tags, changes to the Windows release workflow on a PR and manual build checks exercise Windows packaging and packaged startup. The release build also runs `smoke` and `cli:smoke`. Both can skip without Copilot. The former checks terminal startup and shutdown. The latter only checks controller state and CLI discovery. |
+| Affected changes | Verify session start, resume, independent fork, restart and stop, paste and focus across pop-outs, crash recovery, migration and worktree cleanup as applicable. Use a disposable workspace, a registered WSL distribution for Linux sessions on Windows, and actual packaged launch on macOS and Linux. Record untested combinations. |
+
+Use the [development commands](README.md#development) and [script list](package.json).
+For example, run `corepack pnpm migration:smoke` for a synthetic transfer and
+`corepack pnpm window-recovery:check` for renderer recovery. Treat unclassified checks as
+manual. Record the commit, OS, CLI version, result and evidence link. Distinguish failed,
+skipped and unavailable checks. Only an executed pass satisfies a release requirement.
+
+## Respond to failures
+
+- For data loss, a broken installer or update, or a severe regression, the release owner
+  [stops publication immediately](docs/release-recovery.md). Preserve the first failure.
+- The author or maintainer investigates a red main within one working day. Pause related
+  merges after two consecutive failures with the same suspected cause. Reproduce on the
+  affected OS and verify a fix or revert before resuming. A passing retry alone leaves
+  the cause open.
+- Give any quarantined check an owner, a reproducer and a review date within seven days.
+  Require equivalent manual evidence or keep the release on hold.
+
+## Weekly review
+
+1. For completed main pushes in the window, count one CI run ID once. Show first-attempt
+   and final passes over the same runs with known success or failure on both attempts.
+   Report rerun recoveries, cancellations, missing results and skips separately.
+2. Compare like CI layouts. Track p90 from run creation to the last required test job
+   finishing on attempt one, plus total runner-minutes. Exclude release jobs.
+3. Review failed updates, crash reports, CLI changes, dependency PRs and optional checks.
+   Record at most three actions with evidence, an owner and a due date. Close prior
+   actions with a link to the fix or test. Keep logs and private profile data out of reports.
+4. Monthly, check Electron and native library compatibility, signing readiness, repeated
+   failures and merge conflicts, old runbooks and unused worktrees with their owners.
