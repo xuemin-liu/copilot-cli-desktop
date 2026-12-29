@@ -204,10 +204,12 @@ test('idle chat survives strip pruning only for its owner until replacement or o
     assert.equal(h.hub.nextForgetAt(), null)
     assert.deepEqual(h.hub.chatViews(host.tabId), closed)
     assert.deepEqual(h.hub.chatViews('another'), [])
+    assert.equal(h.hub.isChat(id), true, 'retained transcripts still require the owner’s Chat controls')
     assert.equal(h.hub.folderOf(id), at(id))
     if (replace) h.hub.startChat(host, 'New')
     else h.hub.closeChatsForOwner(host.tabId)
     assert.equal(h.hub.folderOf(id), null)
+    assert.equal(h.hub.isChat(id), false)
     assert.equal(h.hub.chatViews().length, replace ? 1 : 0)
   }
 })

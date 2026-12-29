@@ -390,7 +390,7 @@ export class MeetingHub {
   }
 
   isChat(id: string): boolean {
-    return this.meetings.get(id)?.chat != null
+    return this.meetings.get(id)?.chat != null || this.idleChats.has(id)
   }
 
   chatViews(ownerTabId?: string): SessionChatView[] {
