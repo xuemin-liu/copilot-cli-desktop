@@ -145,6 +145,8 @@ test('a fix request tells the session to check, fix, test and answer, also for a
   }
   const prompt = composeNoteQuestionPrompt({ ...input, fix: true })
   assert.match(prompt, /^Fix a problem that the person found/)
+  // The guides forbid edits for notes and replies, except for a request with this start.
+  for (const guide of [WSL_GIT_NOTES_GUIDE, gitNotesInstructions('win32'), gitNotesInstructions('linux')]) assert.match(guide, /only exception is a request that starts with "Fix a problem that the person found"/)
   assert.match(prompt, /What the person says is wrong[\s\S]*It must be 2/)
   assert.match(prompt, /If the code is right, change nothing/)
   assert.match(prompt, /Do not commit, stage/)
