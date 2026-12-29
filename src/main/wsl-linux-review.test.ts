@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { folderChanges } from './meeting-folder-changes.js'
 import { repository } from './test/meeting-repository.js'
+import { copilotFixture } from './test/linux-copilot.js'
 import { LinuxReviewSeat, linuxReviewPin } from './wsl-linux-review.js'
 import { linuxReviewPrompt, reviewArgs, runLinuxReview, type ReviewCommand } from './wsl-review-command.js'
 import { EVIDENCE_RULE } from './meeting-messages.js'
@@ -13,15 +14,10 @@ import { LinuxReview } from './wsl-local-review.js'
 
 const linux = { skip: process.platform !== 'linux' }
 const fixture = (code: string): ReviewCommand => ({ cli: 'copilot', program: process.execPath, args: ['-e', code], env: process.env })
-const responder = fixture(String.raw`
-  let input = ''
-  process.stdin.setEncoding('utf8')
-  process.stdin.on('data', chunk => input += chunk)
-  process.stdin.on('end', () => {
-    const data = JSON.parse(input.split('\n').at(-2))
-    if (!data.changes.includes('+staged') || !data.changes.includes('+working') || !data.changes.includes('+included')) process.exit(1)
-    console.log(process.cwd() + '\n' + input.split('Receipt: ').at(-1))
-  })
+const responder = copilotFixture(String.raw`
+  const data = JSON.parse(input.split('\n').at(-2))
+  if (!data.changes.includes('+staged') || !data.changes.includes('+working') || !data.changes.includes('+included')) process.exit(1)
+  return process.cwd()
 `)
 
 test('only posts-only Codex meetings run outside Git and keep the read-only sandbox', linux, async t => {
@@ -69,7 +65,7 @@ test('Linux discovery follows current patches, verified snapshots and source-onl
 })
 
 test('Linux meetings include the trusted post and vote deferral rules only when active', linux, async () => {
-  const echo = fixture("console.log(require('node:fs').readFileSync(0, 'utf8').replace('Receipt: ', ''))")
+  const echo = copilotFixture("return input.split('\\nReceipt: ')[0]")
   for (const kind of ['post', 'vote'] as const) {
     const turn = { mode: 'meeting', kind, round: 6, post: 'Check', replies: '', changes: '', snapshot: '' } as const
     const prompt = (deferral: boolean) => runLinuxReview(echo, '/', { ...turn, deferral }, new AbortController().signal)
@@ -82,7 +78,7 @@ test('Linux meetings include the trusted post and vote deferral rules only when 
 })
 
 test('the Linux Chat prompt describes a read-only question, discussion and pinned HEAD without a vote or PR verdict', linux, async () => {
-  const echo = fixture("console.log(require('node:fs').readFileSync(0, 'utf8').replace('Receipt: ', ''))")
+  const echo = copilotFixture("return input.split('\\nReceipt: ')[0]")
   for (const kind of ['post', 'discussion'] as const) {
     const turn = { mode: 'chat', kind, round: 2, post: 'Why?', replies: '', changes: '', snapshot: '', hostHead: 'b'.repeat(40) } as const
     const prompt = await runLinuxReview(echo, '/', turn, new AbortController().signal)
@@ -100,6 +96,106 @@ test('Linux reviewer arguments are independent of workspace permission presets',
     assert.doesNotMatch(args.join(' '), /allow-all|bypass|danger-full/)
     assert.ok(args.includes({ codex: 'read-only', copilot: '--available-tools=view,glob,grep', claude: '--restricted', antigravity: '--no-server' }[cli]))
   }
+})
+
+test('Copilot takes its only prompt from stdin and reports JSON events without syncing the session', () => {
+  const args = reviewArgs({ id: 'review', cli: 'copilot', model: 'example', reasoningEffort: 'high' })
+  assert.deepEqual(args, [
+    '--no-auto-update', '--no-custom-instructions', '--disable-builtin-mcps', '--available-tools=view,glob,grep',
+    '--sync-session=off', '--stream=off', '--output-format', 'json', '--model', 'example', '--reasoning-effort', 'high',
+  ])
+})
+
+test('Copilot reads the complete UTF-8 patch and only its final answer reaches the host', linux, async () => {
+  const turn = { kind: 'post', round: 1, post: 'Check', replies: '', changes: '+世界\n'.repeat(150_000), snapshot: 'a'.repeat(64) } as const
+  const signal = new AbortController().signal
+  const cli = copilotFixture(String.raw`
+    const turn = JSON.parse(input.split('\n').at(-2))
+    if (turn.changes !== '+世界\n'.repeat(150_000) || !receipt.startsWith('END-')) process.exit(1)
+    return 'Verified'
+  `)
+  // The JSONL user event includes two copies of the input, larger than the normal 2 MiB output limit.
+  assert.equal(await runLinuxReview(cli, '/tmp', turn, signal), 'Verified')
+  const noisy = fixture(String.raw`
+    const input = require('fs').readFileSync(0, 'utf8')
+    console.log(JSON.stringify({ type: 'user.message', data: { content: input } }))
+    process.stderr.write(Buffer.alloc(2 * 1024 * 1024))
+    console.log(JSON.stringify({ type: 'assistant.message', data: { content: 'OK\n' + input.split('\nReceipt: ').at(-1) } }))
+    console.log(JSON.stringify({ type: 'result', exitCode: 0 }))
+  `)
+  await assert.rejects(runLinuxReview(noisy, '/tmp', turn, signal), /Linux reviewer failed/)
+  const pr = { ...turn, mode: 'pr', changes: '', snapshot: '', verification: 'deep' } as const
+  const verdict = '{"verdict":"approved"}'
+  assert.equal(await runLinuxReview(copilotFixture("return '" + verdict + "'"), '/tmp', pr, signal), verdict)
+})
+
+test('Copilot preserves Unicode line and paragraph separators inside JSONL records', linux, async () => {
+  const text = 'first\u2028second\u2029last'
+  const turn = { kind: 'post', round: 1, post: 'Check', replies: '', changes: '+' + text, snapshot: 'a'.repeat(64) } as const
+  const cli = fixture(String.raw`
+    const input = require('fs').readFileSync(0, 'utf8')
+    const receipt = input.split('\nReceipt: ').at(-1)
+    const text = JSON.parse(input.split('\n').at(-2)).changes.slice(1)
+    const events = [
+      { type: 'user.message', data: { content: input } },
+      { type: 'tool.execution_complete', data: { result: { content: text.repeat(12000) } } },
+      { type: 'assistant.message', data: { content: text + '\n' + receipt } },
+      { type: 'result', exitCode: 0 },
+    ]
+    // Include a multi-chunk file read, CRLF records and an unterminated final result.
+    process.stdout.write(events.map(event => JSON.stringify(event)).join('\r\n'))
+  `)
+  assert.equal(await runLinuxReview(cli, '/tmp', turn, new AbortController().signal), text)
+})
+
+test('Copilot can read many files without spending the reply budget on tool results', linux, async () => {
+  const turn = { kind: 'post', round: 1, post: 'Check', replies: '', changes: '', snapshot: 'a'.repeat(64) } as const
+  const run = (files: number, noise = 0) => runLinuxReview(fixture(String.raw`
+    const input = require('fs').readFileSync(0, 'utf8')
+    const receipt = input.split('\nReceipt: ').at(-1)
+    const content = '界'.repeat(6144) + '\n' + receipt
+    const emit = (type, data) => console.log(JSON.stringify({ type, data }))
+    emit('user.message', { content: input })
+    emit('assistant.message', { content: 'Checking files', toolRequests: [{ name: 'view' }] })
+    for (let i = 0; i < ${files}; i++) {
+      emit('tool.execution_complete', { result: { content, detailedContent: content } })
+    }
+    if (${noise}) emit('session.info', { message: 'x'.repeat(${noise}) })
+    emit('assistant.message', { content: 'Verified\n' + receipt })
+    console.log(JSON.stringify({ type: 'result', exitCode: 0 }))
+  `), '/tmp', turn, new AbortController().signal)
+  // Sixty 18 KiB views already produce more than 2 MiB of JSONL on both tested CLIs.
+  assert.equal(await run(60), 'Verified')
+  await assert.rejects(run(60, 2 * 1024 * 1024), /output exceeded the size limit/)
+  await assert.rejects(run(460), /output exceeded the size limit/)
+})
+
+test('Copilot rejects incomplete input, stale receipts and unsuccessful or malformed event streams', linux, async () => {
+  const turn = { kind: 'post', round: 1, post: 'private-text', replies: '', changes: '', snapshot: 'a'.repeat(64) } as const
+  const signal = new AbortController().signal
+  const stale = await runLinuxReview(copilotFixture('return receipt'), '/tmp', turn, signal)
+  const run = (events: string) => runLinuxReview(fixture(String.raw`
+    const input = require('fs').readFileSync(0, 'utf8')
+    const receipt = input.split('\nReceipt: ').at(-1)
+    const user = { type: 'user.message', data: { content: input } }
+    const answer = { type: 'assistant.message', data: { content: 'Answer\n' + receipt } }
+    const result = { type: 'result', exitCode: 0 }
+    for (const event of [${events}]) console.log(JSON.stringify(event))
+  `), '/tmp', turn, signal)
+  await assert.rejects(run('answer, result'), /complete review input/)
+  await assert.rejects(run('user, user, answer, result'), /complete review input/)
+  await assert.rejects(run('{ ...user, data: { content: receipt } }, answer, result'), /complete review input/)
+  await assert.rejects(run('user, answer, { type: "session.error" }, result'), /Linux reviewer failed/)
+  await assert.rejects(run('user, answer, { ...result, exitCode: 1 }'), /Linux reviewer failed/)
+  await assert.rejects(run('user, answer'), /Incomplete/)
+  await assert.rejects(run('user, { ...answer, data: { content: "OK" } }, result'), /Incomplete/)
+  await assert.rejects(run('user, { ...answer, agentId: "child" }, result'), /Incomplete/)
+  await assert.rejects(run('user, { ...answer, isSidechain: true }, result'), /Incomplete/)
+  await assert.rejects(run('user, { ...answer, data: { ...answer.data, toolRequests: [{}] } }, result'), /Incomplete/)
+  await assert.rejects(run('user, { ...answer, data: { content: "Answer\\n' + stale + '" } }, result'), /Incomplete/)
+  await assert.rejects(run('user, answer, result, answer'), /Linux reviewer failed/)
+  await assert.rejects(run('user, console.log("private-text"), result'), error =>
+    error instanceof Error && error.message.includes('Linux reviewer failed') && !error.message.includes('private-text'))
 })
 
 for (const linked of [false, true]) test('Linux private review without a remote, linked host ' + linked, linux, async t => {
@@ -176,8 +272,8 @@ test('a short read, plausible output without a receipt and cancellation cannot c
   const turn = { kind: 'post', round: 1, post: 'Review', replies: '', changes: 'x'.repeat(2_000_000), snapshot: 'a'.repeat(64) } as const
   const controller = new AbortController()
   const run = (code: string) => runLinuxReview(fixture(code), '/tmp', turn, controller.signal)
-  await assert.rejects(run("console.log('OK')"))
-  await assert.rejects(run("process.stdin.resume().on('end', () => console.log('OK'))"), /Incomplete/)
+  await assert.rejects(run("require('fs').closeSync(0); console.log('OK')"), /complete review input/)
+  await assert.rejects(run("process.stdin.resume().on('end', () => console.log('OK'))"), /Linux reviewer failed/)
   const pending = run('setInterval(() => {}, 5000)')
   controller.abort()
   await assert.rejects(pending)

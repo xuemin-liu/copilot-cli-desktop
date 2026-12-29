@@ -11,13 +11,15 @@ import { listWslDistributions, wslLaunch } from '../dist/src/main/wsl-process.js
 import { PR_WORKFLOW_SKILL_NAMES } from '../dist/src/main/bundled-skills.js'
 import { WORKFLOW_CLI_VERSION } from '../dist/src/main/workflow-capabilities.js'
 import { checkHosting, checkMeeting, checkReviewHosting, startMeetingModel } from './wsl-meeting-check.mjs'
+import { localReviewProvider } from './wsl-local-review-check.mjs'
 import { startReviewForge } from './wsl-pr-check.mjs'
 import { checkDiffQuestions, diffQuestionReply } from './git-questions-check.mjs'
 import { checkSessionTools, startToolsModel } from './wsl-session-tools-check.mjs'
 
 const [name, phase, workdir, temporary] = process.argv.slice(2)
 const chatOnly = phase === '--meeting-chat' || process.argv[7] === '--meeting-chat'
-const reviewOnly = chatOnly || phase === '--review-meetings' || process.argv[7] === '--review-meetings'
+const localReview = phase === '--local-review' || process.argv[7] === '--local-review'
+const reviewOnly = localReview || chatOnly || phase === '--review-meetings' || process.argv[7] === '--review-meetings'
 const gitQuestions = phase === '--git-questions' || process.argv[7] === '--git-questions'
 const gitPrompts = gitQuestions || phase === '--git-prompts' || process.argv[7] === '--git-prompts'
 const toolsOnly = gitPrompts || phase === '--tools' || process.argv[7] === '--tools'
@@ -170,6 +172,11 @@ function fixture() {
   if (action === 'review-tree') {
     git('add', 'A.txt', 'a.txt', 'large.txt')
     git('commit', '-q', '-m', 'Linux test tree')
+    if (process.argv[4] === 'local') {
+      fs.appendFileSync(root + '/A.txt', 'Staged 世界\n' + ('x'.repeat(96) + '\n').repeat(1000))
+      git('add', 'A.txt')
+      fs.writeFileSync(root + '/selected.txt', 'Selected 世界\n')
+    }
     return fs.appendFileSync(root + '/A.txt', 'Patch for review\n')
   }
   if (action === 'review-setup') {
@@ -239,7 +246,6 @@ function fixture() {
     return
   }
   if (action === 'notes') return process.stdout.write(fs.readFileSync(base + '/notes'))
-  if (['found', 'pr-reviewed', 'delivered'].includes(action)) return process.stdout.write(String(fs.existsSync(root + '/' + action)))
   if (action === 'hook') return process.stdout.write(String(fs.existsSync(root + '/.git/ran-hook')))
   if (action === 'voted') return process.stdout.write(String(fs.existsSync(root + '/vote')))
   if (action === 'review-result' && /^(-(?:code|mismatch|required|patch|repeat|denied|auto))?$/.test(process.argv[4] ?? '')) {
@@ -305,7 +311,7 @@ async function runWorkspaceCheck(afterSlash = false) {
       model = await startToolsModel(distro, gitQuestions ? diffQuestionReply : undefined)
     }
     if (phase === '--meetings' || reviewOnly) {
-      model = await startMeetingModel(distro)
+      model = await startMeetingModel(distro, localReview ? localReviewProvider : undefined)
     }
     for (const step of gitPrompts || reviewOnly ? ['open'] : toolsOnly ? ['open', 'restore', 'restricted'] : ['open', 'restore', 'unavailable']) {
       if (step === 'unavailable') linux('move', base, await readFile(join(directory, 'session-id'), 'utf8'))
@@ -333,7 +339,8 @@ async function runWorkspaceCheck(afterSlash = false) {
         await until(() => JSON.parse(linux('processes', base)).length === 0, 'Linux session and helper shutdown', 15_000)
       }
     }
-    if (chatOnly) console.log('PASS: WSL reviewer Chat and direct invitation in ' + name)
+    if (localReview) console.log('PASS: WSL local review with native Copilot reviewers in ' + name)
+    else if (chatOnly) console.log('PASS: WSL reviewer Chat and direct invitation in ' + name)
     else if (reviewOnly) console.log('PASS: WSL review meetings in ' + name)
     else if (afterSlash) console.log('PASS: Repeated Git questions after slash completion in ' + name)
     else if (gitPrompts) console.log('PASS: Git diff prompts in ' + name)
@@ -357,7 +364,7 @@ if (!process.versions.electron) {
   const provider = port ? ['COPILOT_OFFLINE=true', 'COPILOT_AUTO_UPDATE=false', 'COPILOT_PROVIDER_TYPE=openai',
     'COPILOT_PROVIDER_BASE_URL=http://127.0.0.1:' + port + '/v1', 'OPENAI_API_KEY=local-check-only', 'COPILOT_MODEL=ui-check-model'] : []
   const { registerHooks } = await import('node:module')
-  if (toolsOnly) provider.push('HOME=' + temporary)
+  if (toolsOnly || localReview) provider.push('HOME=' + temporary)
   const moduleUrl = new URL('../dist/src/main/wsl-process.js', import.meta.url).href
   const isolated = `
     import * as real from ${JSON.stringify(moduleUrl)}
@@ -403,10 +410,13 @@ if (!process.versions.electron) {
   for (const key of ['APPDATA', 'ProgramFiles', 'ProgramW6432']) process.env[key] = workdir
   await mkdir(process.env.COPILOT_HOME, { recursive: true })
   const { DEFAULT_DESKTOP_CONFIG, writeDesktopConfig, createWorkspaceProfile } = await import('../dist/src/main/desktop-config.js')
-  const forge = !toolsOnly && port && phase === 'open' ? await startReviewForge(distro, linux, temporary, location(temporary)) : null
+  const forge = !toolsOnly && !localReview && port && phase === 'open' ? await startReviewForge(distro, linux, temporary, location(temporary)) : null
+  const reviewerEntries = localReview
+    ? [{ id: 'one', cli: 'copilot' }, { id: 'two', cli: 'copilot', model: 'ui-check-model' }]
+    : [{ id: 'fixture', cli: 'codex' }]
   if (phase === 'open' || restricted) await writeDesktopConfig(join(data, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG,
     ...(toolsOnly ? { profiles: [{ ...createWorkspaceProfile({ ...distro, root: location(temporary) }), manualSessionStart: true, permissionPreset: restricted ? 'read-only' : 'default' }] }
-      : port ? { reviewerEntries: [{ id: 'fixture', cli: 'codex' }], reviewerStartPrompt: true } : {}),
+      : port ? { reviewerEntries, reviewerStartPrompt: true } : {}),
     closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false, openFilesOutsideWorkspace: true })
   dialog.showErrorBox = (title, content) => { console.error(title, content); app.exit(1) }
   const question = dialog.showMessageBox.bind(dialog)
@@ -446,6 +456,10 @@ if (!process.versions.electron) {
       return { response: answer(options), checkboxChecked: false }
     }
     if (port && options?.title === 'WSL meeting' && options.detail.includes(temporary)) {
+      if (localReview) {
+        console.error(options.message, options.detail)
+        return { response: 0, checkboxChecked: false }
+      }
       approvals.push(options.message)
       return { response: 1, checkboxChecked: false }
     }
@@ -453,6 +467,7 @@ if (!process.versions.electron) {
   }
   let win
   const ui = code => win.webContents.executeJavaScript(code)
+  const visiblePrompt = () => ui("document.querySelector('.terminal-pane-active .xterm-rows')?.textContent ?? ''")
   const ipc = (method, ...args) => ui('window.copilotDesktop.' + method + '(...' + JSON.stringify(args) + ')')
   const select = selector => 'document.querySelector(' + JSON.stringify(selector) + ')'
   const element = selector => until(() => ui('Boolean(' + select(selector) + ')'), selector)
@@ -606,7 +621,7 @@ if (!process.versions.electron) {
         const repo = (await ipc('gitOpen', id)).repos[0]
         assert.equal((await ipc('gitTrust', id, repo.id, repo.configHash)).repos[0].state, 'ready')
         await ipc('gitClose', id)
-        linux('review-tree', temporary)
+        linux('review-tree', temporary, localReview ? 'local' : '')
       } else {
         await checkFiles(id)
         await checkGit(id)
@@ -647,6 +662,29 @@ if (!process.versions.electron) {
       if (reviewOnly) {
         await until(async () => (await ipc('getTabBacklog', tab.id)).includes('open sidebar'), 'Linux Copilot prompt')
         await delay(1500)
+        if (localReview) {
+          const topic = 'wsl-local-review-check'
+          const view = async () => (await ipc('getState')).meetings?.find(m => m.topic === topic)
+          await ipc('writeTab', tab.id, '/review-and-fix-local ' + topic)
+          await until(async () => (await visiblePrompt()).includes(topic), 'local review request in the rendered Linux prompt')
+          await delay(800)
+          await ipc('writeTab', tab.id, '\r')
+          const host = await until(view, 'WSL review-and-fix-local meeting', 90_000)
+          assert.equal(host.hostDesktopTabId, tab.id)
+          await until(async () => {
+            const state = await ipc('getState')
+            const group = state.tempReviewerGroups?.find(g => g.meetingId === host.id)
+            const failed = group?.seats.find(s => s.needsAttention)
+            if (failed) assert.fail(failed.error ?? 'Linux reviewer failed')
+            return state.meetings?.find(m => m.id === host.id)?.outcome === 'agreed'
+          }, 'agreement by both Linux Copilot reviewers', 120_000)
+          const result = await until(() => linux('tools-result', temporary, 'wsl-local'), 'host verification of delivery and vote')
+          console.log('Verified local review:', JSON.parse(result))
+          await until(async () => (await visiblePrompt()).includes('changes are intact.'), 'host answer')
+          await capture('local-review')
+          app.quit()
+          return
+        }
         if (chatOnly) {
           await checkReviewerChat(tab)
           await checkMeeting(ipc, tab, until, workdir, false, async (meeting, candidate) => {
@@ -731,7 +769,6 @@ if (!process.versions.electron) {
     console.log('Verified two private Chat rounds with committed Linux source.')
   }
   async function checkHostedMeetings(tab) {
-    const visiblePrompt = () => ui("document.querySelector('.terminal-pane-active .xterm-rows')?.textContent ?? ''")
     const review = mode => checkReviewHosting(ipc, tab, until, visiblePrompt, mode)
     const checkRepeat = async () => {
       const before = approvals.length
@@ -755,7 +792,7 @@ if (!process.versions.electron) {
     await review('code')
     await until(() => linux('reviewed-code', temporary) === 'true', 'Linux -RequireCode review')
     assert.match(linux('review-result', temporary, '-code'), /Reviewing Linux commit [0-9a-f]{40}/)
-    await forge.check(ipc, tab, until)
+    await forge.check(ipc, tab, until, visiblePrompt)
     assert.deepEqual(approvals.slice(2), [])
     if (reviewOnly) {
       const setup = approvals.length

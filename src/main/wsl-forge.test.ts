@@ -6,6 +6,7 @@ import { createServer } from 'node:http'
 import { join } from 'node:path'
 import test from 'node:test'
 import { repository } from './test/meeting-repository.js'
+import { copilotFixture } from './test/linux-copilot.js'
 import { linuxForge } from './wsl-forge.js'
 import { linuxGithubPages } from './pr-forge-evidence.js'
 import { LinuxReviewSeat } from './wsl-linux-review.js'
@@ -74,7 +75,6 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
   const reviewer = { id: 'seat', cli: 'copilot' } as const
   async function review(pin: CodePin, hostHead?: string) {
     const script = [
-      "const input = require('fs').readFileSync(0, 'utf8')",
       "const { context, changes } = JSON.parse(input.split('\\n').at(-2))",
       "if (!context.history.includes('only linked') || changes !== '+patch') process.exit(2)",
       "if (context.base && (!context.diff.includes('+fix') || context.diff.includes('target-only'))) process.exit(3)",
@@ -82,10 +82,9 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
       "if (context['file:linked.txt'] && !context['unavailable:deleted.txt']) process.exit(5)",
       "if (context.base && context['file:linked.txt'] && !context['unavailable:icon.png']) process.exit(6)",
       "if (context['file:linked.txt'] && !context['unavailable:../outside']) process.exit(7)",
-      "console.log(context['file:linked.txt'] === 'only linked\\n' ? 'OK' : context.readError ? 'READ [\"linked.txt\",\"deleted.txt\",\"icon.png\",\"../outside\"]' : 'READ [\"linked.txt\"] extra')",
-      "console.log(input.split('Receipt: ').at(-1))",
+      "return context['file:linked.txt'] === 'only linked\\n' ? 'OK' : context.readError ? 'READ [\"linked.txt\",\"deleted.txt\",\"icon.png\",\"../outside\"]' : 'READ [\"linked.txt\"] extra'",
     ].join('\n')
-    const seat = new LinuxReviewSeat(root, repo, async () => ({ cli: 'copilot', program: process.execPath, args: ['-e', script], env: {} }))
+    const seat = new LinuxReviewSeat(root, repo, async () => copilotFixture(script))
     t.after(() => seat.close())
     const dir = await seat.request({ op: 'reviewer-open', code: pin, reviewer, ...(hostHead ? { hostHead } : {}) })
     assert.ok(typeof dir === 'string')
