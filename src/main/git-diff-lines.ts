@@ -75,9 +75,13 @@ export function numberDiffLines(lines: readonly string[]): NumberedDiffLine[] {
 /** The added and deleted lines of a diff with their line numbers, as one string: equal for two diffs of the same change
  * whatever context they carry, so switching to the whole file does not look like the change moved. */
 export function diffChangeSignature(text: string): string {
-  return numberDiffLines(text.replace(/\r\n/g, '\n').split('\n'))
-    .filter(line => line.kind === 'add' || line.kind === 'del')
-    .map(line => `${line.oldLine ?? ''}:${line.newLine ?? ''}:${line.text}`)
+  return changeSignature(numberDiffLines(text.replace(/\r\n/g, '\n').split('\n')))
+}
+
+/** See `diffChangeSignature`. Staging does not change it either, although Git writes other headers for a new file then. */
+export function changeSignature(lines: readonly NumberedDiffLine[]): string {
+  return lines.filter(line => line.kind === 'add' || line.kind === 'del')
+    .map(line => `${line.oldLine ?? ''}:${line.newLine ?? ''}:${line.text.replace(/\r$/, '')}`)
     .join('\n')
 }
 
