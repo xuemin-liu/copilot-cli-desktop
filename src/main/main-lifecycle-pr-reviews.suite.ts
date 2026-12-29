@@ -699,6 +699,10 @@ async function retentionFixture(h: Harness, directory: string) {
   return { repo, profile, view, head, base, clean, cleaner, conflict, resolved, reverted, rewritten, newHead, live, at, approved, setting, helpers }
 }
 
+// These checks launch several real Git processes in sequence. Under concurrent Windows builds even a single
+// process can take seconds. Return as soon as the observed state matches, with a bound for a stuck check.
+const REVIEW_GIT_WAIT_MS = 60_000
+
 test('a target move interrupts both reviewers and a resolution racing round requests advances exactly once', async () => fixture(async (h, directory) => {
   const f = await retentionFixture(h, directory)
   const { groupId, seatId } = await h.setupTempReviewerForTest({
@@ -709,7 +713,7 @@ test('a target move interrupts both reviewers and a resolution racing round requ
   const advance = () => f.helpers.advanceTempRound(groupId, f.resolved, f.conflict)
   f.at({ base: f.conflict, mergeable: null })
   await f.helpers.reconcileIdleSeat(groupId, seatId)
-  const conflict = await waitFor(view, g => g?.pause?.state === 'conflict', 'exact merge despite unknown forge status')
+  const conflict = await waitFor(view, g => g?.pause?.state === 'conflict', 'exact merge despite unknown forge status', REVIEW_GIT_WAIT_MS)
   assert.equal(conflict?.pause?.waitingForSeats, false)
   assert.equal(conflict?.seats[1]?.verdict, 'approved')
   assert.ok(conflict?.seats.every(s => !s.needsAttention))
@@ -717,7 +721,7 @@ test('a target move interrupts both reviewers and a resolution racing round requ
   f.live.items = [{ id: 200, user: { id: 77, login: 'author' }, created_at: new Date().toISOString(),
     body: `Review stopped. This is not a verdict.\n${tag}\nAssigned base ${f.base}, head ${f.head}.` }]
   await action('check-revision')
-  await waitFor(view, g => !!g?.seats[0]?.explained, 'late explanatory comment')
+  await waitFor(view, g => !!g?.seats[0]?.explained, 'late explanatory comment', REVIEW_GIT_WAIT_MS)
   await action('retry')
   await action('dismiss')
   assert.equal((await view())?.seats.length, 2)
@@ -740,7 +744,7 @@ test('a target move interrupts both reviewers and a resolution racing round requ
   assert.deepEqual(status.expectedReviewerTags, conflict!.seats.map(s => s.tag))
   await action('dismiss') // The click was sent by round one, but arrived after the handover.
   await waitFor(view, g => !!g && g.seats.length === 2 && g.seats.every(s => s.checkedOut === f.resolved),
-    'both independent checkouts at the resolution', 20_000)
+    'both independent checkouts at the resolution', REVIEW_GIT_WAIT_MS)
   await f.helpers.settleTempRound(groupId)
   assert.match((await advance()).message, /No new round started.*different summary/)
   assert.equal((await view())?.round, 2)
@@ -753,11 +757,11 @@ test('a stale Retry pauses instead of failing, then a second target move can cle
   const run = await f.approved()
   f.at({ base: f.conflict, mergeable: true })
   await h.request('desktop:temp-reviewer-action', run.groupId, 'retry', 'claude')
-  await waitFor(run.view, g => g?.pause?.state === 'conflict', 'verified conflict on stale Retry')
+  await waitFor(run.view, g => g?.pause?.state === 'conflict', 'verified conflict on stale Retry', REVIEW_GIT_WAIT_MS)
   assert.equal((await run.view())?.seats[0]?.verdict, 'approved')
   f.at({ base: f.reverted, mergeable: false })
   await h.request('desktop:temp-reviewer-action', run.groupId, 'check-revision')
-  await waitFor(run.view, g => g?.pause?.state === 'clean', 'target itself cleared the conflict')
+  await waitFor(run.view, g => g?.pause?.state === 'clean', 'target itself cleared the conflict', REVIEW_GIT_WAIT_MS)
   const advanced = await f.helpers.advanceTempRound(run.groupId, f.head, f.reverted)
   assert.ok(advanced.ok, advanced.message)
   assert.equal(JSON.parse(advanced.message).allApprovedCurrentHead, false)
@@ -791,11 +795,11 @@ test('Check again during a stale merge check coalesces clicks into one fresh rea
       if (base === f.clean) await h.request('desktop:temp-reviewer-action', reviewer.groupId, 'retry', 'claude')
       else await check()
       await waitFor(reviewer.view, g => g?.pause?.live?.base === base && g.pause.state === (base === f.conflict ? 'conflict' : 'clean'),
-        'check the current target', 15_000)
+        'check the current target', REVIEW_GIT_WAIT_MS)
     }
     holdNext = true
     await check()
-    await waitFor(() => heldAt, Boolean, 'hold the last merge check', 15_000)
+    await waitFor(() => heldAt, Boolean, 'hold the last merge check', REVIEW_GIT_WAIT_MS)
     assert.ok(heldAt >= 4)
     f.at({ head: f.resolved })
     await Promise.all([check(), check(), check()])
@@ -804,7 +808,7 @@ test('Check again during a stale merge check coalesces clicks into one fresh rea
     hold.release()
   }
   const clean = await waitFor(reviewer.view, g => g?.pause?.state === 'clean' && g.pause.live?.head === f.resolved,
-    'check the resolution after the stale read', 15_000)
+    'check the resolution after the stale read', REVIEW_GIT_WAIT_MS)
   assert.equal(checks, heldAt + 1)
   assert.equal(clean?.round, 1, 'a recheck cannot start a round')
   await f.helpers.finishTempGroup(reviewer.groupId, 'stopped')
@@ -826,7 +830,7 @@ test('a missing target or unknown merge stays unverified and an older Git cannot
   f.at({ base: f.conflict, mergeable: false })
   const check = async (state: string) => {
     await h.request('desktop:temp-reviewer-action', reviewer.groupId, 'check-revision')
-    await waitFor(reviewer.view, g => g?.pause?.state === state, 'expected pause ' + state, 15_000)
+    await waitFor(reviewer.view, g => g?.pause?.state === state, 'expected pause ' + state, REVIEW_GIT_WAIT_MS)
   }
   await h.request('desktop:temp-reviewer-action', reviewer.groupId, 'retry', 'claude')
   await check('missing')
@@ -902,7 +906,7 @@ test('a second move during admission refuses the old pair, and a rewrite require
   f.helpers.onNextForgeRead(async () => f.at({ base: f.conflict }))
   const changed = await f.helpers.advanceTempRound(run.groupId, f.head, f.clean)
   assert.equal(changed.ok, false)
-  await waitFor(run.view, g => g?.pause?.state === 'conflict' && g.pause.live?.base === f.conflict, 'second target move')
+  await waitFor(run.view, g => g?.pause?.state === 'conflict' && g.pause.live?.base === f.conflict, 'second target move', REVIEW_GIT_WAIT_MS)
   assert.equal((await run.view())?.round, 1)
   await f.helpers.finishTempGroup(run.groupId, 'stopped')
 
