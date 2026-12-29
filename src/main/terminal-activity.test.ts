@@ -1665,6 +1665,32 @@ test('Claude ConPTY rules keep the prompt and footer apart through a turn, with 
   }
 })
 
+test('a Claude turn is seen on an alternate screen that got narrower, as when the Git panel opens', async t => {
+  for (const clear of ['\x1b[2J', '']) {
+    const screen = new TerminalActivity('claude', { cols: 137, rows: 24 }, () => {})
+    t.after(() => screen.dispose())
+    // ConPTY lets a full rule wrap into the next row and clears the end of every row.
+    const frame = (above: string[], footer: string) => {
+      const bar = '─'.repeat(cols)
+      const rows = Array.from({ length: 24 - 4 }, (_, i) => above[i] ?? '')
+      return clear + '\x1b[H' + rows.map(row => row + '\x1b[K\r\n').join('') + bar + '❯\u00a0\x1b[K\r\n' + bar + footer + '\x1b[K\x1b[22;3H'
+    }
+    let cols = 137
+    screen.output('\x1b[?1049h' + frame([], '  ⏸ manual mode on · ? for shortcuts · ← for agents'))
+    await expectState(screen, 'idle')
+    cols = 81
+    screen.resize({ cols, rows: 24 })
+    screen.output(frame([], '  ⏸ manual mode on · ? for shortcuts · ← for agents'))
+    await expectState(screen, 'idle')
+    screen.input('question\r')
+    screen.output(frame(['❯ question', '· Hatching…'], '  ⏸ manual mode on · esc to interrupt · ← for agents'))
+    await expectState(screen, 'working')
+    screen.output(frame(['❯ question', '● done', '✻ Worked for 1s · done 9:51 PM'], '  ⏸ manual mode on · ? for shortcuts'))
+    await expectState(screen, 'idle')
+    assert.equal(screen.composer?.state, 'empty')
+  }
+})
+
 test('Claude names a session in a narrow pane without leading dashes, also below a full-width row', async t => {
   const cols = 60
   const bar = '─'.repeat(cols)

@@ -210,7 +210,13 @@ else
 fi
 physical=$(PATH=/usr/bin:/bin readlink -f -- "$program")
 case "$physical" in /*) ;; *) exit 1 ;; esac
-case "$physical" in /mnt/[a-zA-Z]/*|*.exe|*.cmd|*.bat) echo 'A native Linux executable is required.' >&2; exit 1 ;; esac
+windows=''
+case "$physical" in
+  /mnt/[a-zA-Z]/*|*.cmd|*.bat) windows=1 ;;
+  # The npm package of Claude Code calls its Linux program claude.exe too. An ELF file is no Windows program.
+  *.exe) case "$(PATH=/usr/bin:/bin od -An -N4 -tx1 -- "$physical")" in *7f*45*4c*46*) ;; *) windows=1 ;; esac ;;
+esac
+[ -z "$windows" ] || { echo 'A native Linux executable is required.' >&2; exit 1; }
 filesystem=$(PATH=/usr/bin:/bin stat -f -c %T -- "$physical")
 case "$filesystem" in v9fs|9p|drvfs) echo 'Install the program in Linux storage.' >&2; exit 1 ;; esac
 shift
