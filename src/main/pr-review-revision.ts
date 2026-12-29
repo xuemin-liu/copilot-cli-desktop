@@ -9,12 +9,12 @@ export type ReviewEvidence = { supported: true; snapshot: ForgePullEvidenceSnaps
 
 /** A positive observation of movement is different from an unavailable forge. */
 export class ReviewMoved extends Error {
-  constructor(message: string, readonly action: 'advance' | 'stop' = 'advance') {
+  constructor(message: string, readonly action: 'advance' | 'stop' | 'verify' = 'advance', readonly live?: ReviewPair) {
     super(message)
   }
 
   notice(atLimit: boolean): string {
-    if (this.action === 'stop') return this.message + ' Call pr_reviewers_finish with outcome "stopped".'
+    if (this.action !== 'advance') return this.message + ' Call pr_reviewers_finish with outcome "stopped".'
     return this.message + (atLimit
       ? ' After all seats settle, record the round-limit handoff on the live revision.'
       : ' After all seats settle, check the PR branches and advance the whole group on the live revision.')
@@ -31,10 +31,10 @@ export function reviewRefs(target: ReviewIdentity, evidence: ReviewEvidence): Re
   if (!live.open || live.merged) throw new ReviewMoved('The PR is no longer open.', 'stop')
   if (!live.sameRepo || !pull || pull.number !== target.prNumber || !pull.headRef || !pull.baseRef
     || !pull.baseRepo || pull.headRepo.toLowerCase() !== pull.baseRepo.toLowerCase()) {
-    throw new ReviewMoved('Could not confirm the same-repository PR and its branches. External forks cannot be reviewed here.')
+    throw new ReviewMoved('Could not confirm the same-repository PR and its branches. External forks cannot be reviewed here.', 'verify')
   }
   if (target.refs && (target.refs.headRef !== pull.headRef || target.refs.baseRef !== pull.baseRef)) {
-    throw new ReviewMoved('The PR source or target branch changed. Check the intended branches before restarting review.')
+    throw new ReviewMoved('The PR source or target branch changed. Check the intended branches before restarting review.', 'verify')
   }
   if (target.deliveryTarget && !matchesDeliveryPull(live, target.deliveryTarget, pull.number, live.head, live.base)) {
     throw new Error('The host could not verify the agreed PR author, repository and branches.')
@@ -88,6 +88,7 @@ export async function confirmReviewRevision(
     if (!disagreement && !moved) return refs
     if (attempt === 0) continue
     if (disagreement) throw new Error('Forge and origin disagree. ' + disagreement + ' Refresh both branches before retrying.')
-    throw new ReviewMoved(moved + ' Fetch the branches and use the current pair.')
+    const { head, base } = evidence.snapshot
+    throw new ReviewMoved(moved + ' Fetch the branches and use the current pair.', 'advance', { head, base })
   }
 }

@@ -34,6 +34,8 @@ import {
   type SessionCli,
 } from './session-cli.js'
 import type { TempReviewerSeat } from './pr-temp-reviewers.js'
+import { ReviewMoved } from './pr-review-revision.js'
+import { refreshReviewPause } from './main-review-pause.js'
 import { isValidSessionId } from './session-id.js'
 import type { DesktopState } from './types.js'
 import {
@@ -106,7 +108,7 @@ export function registerReviewIpc(): void {
     return readReviewEvidence(id, head)
   })
 
-  ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, action: unknown, payload?: unknown): Promise<DesktopState> => {
+  ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, action: unknown, payload?: unknown, expectedRound?: unknown): Promise<DesktopState> => {
     assertTrustedIpcSender(event)
     if (typeof groupId !== 'string' || !isValidSessionId(groupId)) throw new Error('Unknown temporary review group')
     const meetingGroup = meetingReviewers.group(groupId)
@@ -133,6 +135,14 @@ export function registerReviewIpc(): void {
       broadcastState()
       return snapshot(windowId)
     }
+    // A click from a superseded strip must not restart or remove a seat in its successor.
+    if (action === 'check-revision' || action === 'dismiss' || action === 'retry') {
+      if (expectedRound !== undefined && expectedRound !== group.round) return snapshot(windowId)
+      if (group.obsolete || action === 'check-revision') {
+        void refreshReviewPause(group, action === 'check-revision')
+        return snapshot(windowId)
+      }
+    }
     if (action === 'dismiss') {
       if (typeof payload !== 'string') throw new Error('Invalid reviewer seat')
       const { removed } = tempReviewers.dismissSeat(groupId, payload)
@@ -156,8 +166,14 @@ export function registerReviewIpc(): void {
       if (group.stage === 'starting' || !group.consentGranted) throw new Error('This run is still starting its reviewers. Retry once it has.')
       if (group.refs || group.deliveryTarget) {
         const { generation, lifecycle } = previous
-        await requireCurrentReview(group)
-        if (group.round !== retryRound || group.stage !== 'active' || !group.consentGranted
+        try {
+          await requireCurrentReview(group)
+        } catch (error) {
+          if (error instanceof ReviewMoved || group.obsolete || group.round !== retryRound) return snapshot(windowId)
+          throw error
+        }
+        if (group.obsolete || group.round !== retryRound) return snapshot(windowId)
+        if (group.stage !== 'active' || !group.consentGranted
           || group.requiredSeats.get(payload) !== previous || previous.generation !== generation || previous.lifecycle !== lifecycle) {
           throw new Error('Reviewer status changed while checking the PR. Read the latest status before retrying.')
         }

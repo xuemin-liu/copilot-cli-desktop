@@ -712,6 +712,44 @@ test('history lists each finished item with its transcript or pull request, and 
   assert.match(flagged, /Meeting K7QF<\/span>.*action failed.*no longer listed.*Dismiss.*<\/li>.*PR #42/s, 'its error, with Dismiss, is on its own row')
 })
 
+test('an interrupted PR review separates the previous verdicts from the next author action', () => {
+  const group = prRun('pr', { notice: 'Internal diagnostic', pause: { state: 'conflict', waitingForSeats: false, atLimit: false } })
+  const seat = group.seats[0]!
+  seat.verdict = 'incomplete'
+  seat.explained = true
+  group.seats.push({ ...seat, id: 'other', label: 'Second reviewer', verdict: 'approved' })
+  const item = { kind: 'run' as const, key: 'group:pr', group }
+  const html = () => renderToStaticMarkup(<RunDetails group={group} peekTabId={null} busy={false} actions={actions} />)
+  const details = html()
+  assert.match(stripItemLabel(item), /paused · merge conflict/)
+  assert.doesNotMatch(stripItemLabel(item), /approved|failed/)
+  assert.equal(stripAttention(item, 0), null)
+  assert.match(details, /Review paused — merge conflict detected/)
+  assert.match(details, /Waiting for the author to push a resolution/)
+  assert.match(details, /Previous revision.*commented · no verdict.*approved/)
+  assert.match(details, /<details[^>]*><summary>Technical details.*Internal diagnostic.*<\/details>/)
+  assert.doesNotMatch(details.split('<details')[0]!, /Internal diagnostic|aaaaaaa|no PR post|>Retry<|>Dismiss</)
+  assert.match(details, />Stop reviewers</)
+  assert.match(details, />Peek</)
+  assert.match(details, />Check again</)
+  group.pause!.state = 'checking'
+  assert.match(html(), /Desktop is checking the updated target/)
+  assert.doesNotMatch(html(), /merge conflict/)
+  group.pause!.state = 'clean'
+  assert.match(html(), /merges cleanly.*fresh round/)
+  group.pause!.atLimit = true
+  assert.match(html(), /round limit reached.*handoff/)
+  assert.doesNotMatch(html(), /controls return|fresh round/)
+  seat.verdict = 'reviewing'
+  seat.needsAttention = true
+  assert.equal(stripAttention(item, 0), 'needs approval')
+  assert.match(html(), /needs approval/)
+  delete group.pause
+  seat.verdict = 'failed'
+  assert.equal(stripAttention(item, 0), '1 failed')
+  assert.match(html(), />Retry<.*>Dismiss</)
+})
+
 test('test evidence is on demand for eligible live and retained PR runs only', () => {
   const details = (group: TempReviewerGroupView) => renderToStaticMarkup(
     <RunDetails group={group} peekTabId={null} busy={false} actions={actions} />,

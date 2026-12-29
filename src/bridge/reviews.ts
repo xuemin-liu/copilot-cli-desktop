@@ -20,8 +20,9 @@ export interface ReviewsBridge {
   readTestEvidence(id: string, head: string): Promise<import('../main/pr-test-evidence.js').TestEvidence | null>
   tempReviewerAction(
     groupId: string,
-    action: 'stop' | 'retry' | 'dismiss' | 'dismiss-ended',
+    action: 'stop' | 'retry' | 'dismiss' | 'dismiss-ended' | 'check-revision',
     payload?: string,
+    expectedRound?: number,
   ): Promise<DesktopState>
   pauseFollowup(id:string):Promise<void>
   automationModels(cli: SessionCli): Promise<CliModelOption[]>
@@ -40,7 +41,7 @@ export const reviewsBridge = ({ ipcRenderer }: DesktopBridgeParts): ReviewsBridg
   startPrReview: (url, consent, profileId, tier) => ipcRenderer.invoke('desktop:pr-review-start', url, consent, profileId, tier),
   cancelTieredReview: (id) => ipcRenderer.invoke('desktop:tiered-review-cancel', id),
   readTestEvidence: (id, head) => ipcRenderer.invoke('desktop:pr-test-evidence', id, head),
-  tempReviewerAction: (groupId, action, payload) => ipcRenderer.invoke('desktop:temp-reviewer-action', groupId, action, payload),
+  tempReviewerAction: (groupId, action, payload, expectedRound) => ipcRenderer.invoke('desktop:temp-reviewer-action', groupId, action, payload, expectedRound),
   pauseFollowup: (id) => ipcRenderer.invoke('desktop:followup-pause', id),
   automationModels: (cli) => ipcRenderer.invoke('desktop:automation-models', cli),
   configureAutomation: (projectId, repository, template, actors, id, delivery, pullReview) => ipcRenderer.invoke('desktop:automation-configure', projectId, repository, template, actors, id, delivery, pullReview),

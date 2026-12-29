@@ -1186,6 +1186,26 @@ export function isItemExplicitApproval(item: ForgeEvidenceItem, head: string, ba
   return true
 }
 
+/** A reviewer may explain why they stopped without submitting a verdict. Only expose the fact of the post. */
+export function hasReviewExplanation(
+  snapshot: ForgePullEvidenceSnapshot, round: { head: string; base: string; marker: string },
+  seat: { tag: string; roundStartedAt: number },
+): boolean {
+  return snapshot.items.some(item => {
+    if (item.kind !== 'issue' && !(item.kind === 'review' && item.state === 'COMMENTED')) return false
+    if (item.createdAtMs === null || item.createdAtMs < Math.floor(seat.roundStartedAt / 1000) * 1000
+      || (item.commitId !== null && item.commitId !== round.head)) return false
+    if (snapshot.actorId !== null && item.userId !== null
+      ? String(item.userId) !== String(snapshot.actorId)
+      : !snapshot.actorLogin || item.user.toLowerCase() !== snapshot.actorLogin.toLowerCase()) return false
+    const lines = item.body.split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith('>'))
+    if (!lines.includes(seat.tag) || lines[0]?.startsWith(round.marker.trim()) || hasAffirmativeFindingLabel(item.body)
+      || /^(?:Approved at\b|Review complete with findings\b)/i.test(lines[0] ?? '')) return false
+    const commits = lines.join('\n').toLowerCase().match(/\b(?:[a-f0-9]{40}|[a-f0-9]{64})\b/g)
+    return !!commits?.includes(round.head) && commits.includes(round.base)
+  })
+}
+
 export function verifySeatOutcomeFromSnapshot(options: {
   snapshot: ForgePullEvidenceSnapshot
   tag: string

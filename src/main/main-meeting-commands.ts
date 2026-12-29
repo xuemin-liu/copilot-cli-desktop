@@ -729,7 +729,7 @@ async function runMeetingCommand(tabId: string, command: Exclude<MeetingCommand,
         if (action === 'status') {
           const group = tempReviewers.latestForHost(tabId)
           if (!group) return { ok: false, message: 'No temporary PR reviewers have been started for this session.' }
-          const settled = tempReviewers.settledStateKey(group)
+          const settled = tempReviewers.waitStateKey(group)
           if (settled !== null) group.lastObservedHostSettledKey = settled
           return { ok: true, message: tempGroupStatusPayload(group) }
         }

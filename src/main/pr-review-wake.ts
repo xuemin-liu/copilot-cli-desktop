@@ -11,6 +11,7 @@ export class PrReviewWake {
   private readonly round: number
   private readonly dismissed: number
   private readonly settled: boolean
+  private readonly pause: string | undefined
   private readonly generations: string
   private attention: Set<string>
   private result: string | null = null
@@ -20,6 +21,7 @@ export class PrReviewWake {
     this.round = group.round
     this.dismissed = group.dismissedReviewerTags.length
     this.settled = registry.allSeatsSettledForRound(group)
+    this.pause = JSON.stringify(group.pause)
     this.generations = this.attempts()
     this.attention = this.attentionEvents()
   }
@@ -35,7 +37,7 @@ export class PrReviewWake {
   }
 
   get needed(): boolean {
-    return !this.settled || this.attention.size > 0 || this.group.skippedSeatsForHead.size > 0
+    return !this.settled || this.group.pause?.state === 'checking' || this.attention.size > 0 || this.group.skippedSeatsForHead.size > 0
   }
   get watching(): boolean { return this.end !== null }
   get ready(): boolean { return this.result !== null }
@@ -48,7 +50,7 @@ export class PrReviewWake {
       this.result = SUPERSEDED
     } else {
       const attention = this.attentionEvents()
-      if (group.stage === 'ended' || group.dismissedReviewerTags.length !== this.dismissed ||
+      if (group.stage === 'ended' || group.dismissedReviewerTags.length !== this.dismissed || JSON.stringify(group.pause) !== this.pause ||
           [...attention].some(event => !this.attention.has(event)) ||
           (this.registry.allSeatsSettledForRound(group) && (!this.settled || this.attempts() !== this.generations))) {
         this.result = PR_WAKE_CHECK
