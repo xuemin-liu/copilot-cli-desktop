@@ -184,17 +184,16 @@ try {
       }
     }
     'reply' {
-      if ($Arg1 -and (Test-Path -LiteralPath $Arg1 -PathType Leaf) -and !$Arg2) {
-        $raw = Read-BoundedFile $Arg1 65536
+      if (!$Arg1 -or ((Test-Path -LiteralPath $Arg1 -PathType Leaf) -and !$Arg2)) {
+        $raw = if ($Arg1) { Read-BoundedFile $Arg1 65536 } else { Read-BoundedStdin 65536 }
         $parsed = $raw | ConvertFrom-Json
         if ($null -eq $parsed -or !($parsed -is [pscustomobject] -or $parsed -is [System.Collections.IDictionary])) {
-          throw 'reply JSON file must contain an object.'
+          throw 'reply needs a JSON object, or NOTE_ID [QUESTION_ID] with text on stdin.'
         }
         if ($parsed -is [System.Collections.IDictionary]) { $parsed['action'] = 'reply' }
         else { $parsed | Add-Member -NotePropertyName action -NotePropertyValue 'reply' -Force }
         $body = $parsed | ConvertTo-Json -Depth 12 -Compress
       } else {
-        if (!$Arg1) { throw 'Use reply NOTE_ID [QUESTION_ID] (text on stdin) or reply JSON_FILE.' }
         $text = Read-BoundedStdin 65536
         $payload = @{ action = 'reply'; noteId = $Arg1; text = $text }
         if ($Arg2) { $payload.questionId = $Arg2 }
@@ -289,11 +288,12 @@ case "$command" in
     fi
     ;;
   reply)
-    if [ -n "$arg1" ] && [ -f "$arg1" ] && [ -z "$arg2" ]; then
+    if [ -z "$arg1" ]; then
+      body=$(read_stdin_bounded)
+    elif [ -f "$arg1" ] && [ -z "$arg2" ]; then
       [ "$(wc -c < "$arg1")" -le 65536 ] || { echo 'Invalid or oversized JSON file.' >&2; exit 1; }
       body=$(cat "$arg1")
     else
-      [ -n "$arg1" ] || { echo 'Use reply NOTE_ID [QUESTION_ID] (text on stdin) or reply JSON_FILE.' >&2; exit 1; }
       text=$(read_stdin_bounded)
       if [ -n "$arg2" ]; then
         body=$(printf '{"action":"reply","noteId":"%s","questionId":"%s","text":"%s"}' "$(printf '%s' "$arg1" | json_escape)" "$(printf '%s' "$arg2" | json_escape)" "$(printf '%s' "$text" | json_escape)")
@@ -362,7 +362,7 @@ When the person asks in the chat and supplies no ID, follow these steps.
    If Desktop reports that the diff changed, call \`current\` again before retrying.
 4. Reply to a user's question on a note:
    Pipe your answer on stdin: ${helper} reply NOTE_ID QUESTION_ID
-   You can also pass a UTF-8 JSON file with \`${helper} reply JSON_FILE\`.${platform === 'win32' ? ' Prefer this for non-ASCII text in Windows PowerShell.' : ''}
+   You can also pipe JSON to \`${helper} reply\`, or pass a UTF-8 JSON file with \`${helper} reply JSON_FILE\`.${platform === 'win32' ? ' Prefer this for non-ASCII text in Windows PowerShell.' : ''}
    \`${EXAMPLE_REPLY_JSON}\`
    After a fix request that changed the code, add "fixed" as that request shows. It moves the note to the new lines.
 5. List or delete (only if explicitly asked):
@@ -393,7 +393,7 @@ When the person asks in the chat and supplies no ID, follow these steps.
 sh "$COPILOT_DESKTOP_GIT_NOTES_HELPER" reply NOTE_ID QUESTION_ID <<'REPLY'
 ${EXAMPLE_REPLY}
 REPLY
-   Or save the reply as a UTF-8 JSON file on Linux storage and pass its absolute path.
+   Or pipe JSON to \`reply\` without IDs, or save it as a UTF-8 JSON file on Linux storage and pass its absolute path.
    ${EXAMPLE_REPLY_JSON}
    sh "$COPILOT_DESKTOP_GIT_NOTES_HELPER" reply /tmp/git-reply.json
    After a fix request that changed the code, add "fixed" as that request shows. It moves the note to the new lines.

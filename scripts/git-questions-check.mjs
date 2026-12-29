@@ -85,8 +85,8 @@ export function diffQuestionReply(request) {
     const [noteId, questionId] = ids.split(' ')
     const reply = JSON.stringify({ action: 'reply', noteId, questionId, text: 'answer-ask-fix', fixed: { startLine: 2, endLine: 2, title: 'The answer is 43 higher', body: 'Fixed note. Not tested.' } })
     const command = process.platform === 'win32'
-      ? `$file = Join-Path '${folder.slice(1, -1).replaceAll('\\\\', '\\')}' '${path}'; (Get-Content $file -Raw).Replace('+ 42', '+ 43') | Set-Content $file -NoNewline; $reply = Join-Path $env:TEMP 'git-fix-reply.json'; '${reply}' | Set-Content $reply; powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_GIT_NOTES_HELPER" reply $reply; Remove-Item $reply`
-      : `cd "$(git rev-parse --show-toplevel)" && sed -i 's/+ 42/+ 43/' '${path}' && reply=$(mktemp) && echo '${reply}' > "$reply" && sh "$COPILOT_DESKTOP_GIT_NOTES_HELPER" reply "$reply"; rm -f "$reply"`
+      ? `$file = Join-Path '${folder.slice(1, -1).replaceAll('\\\\', '\\')}' '${path}'; (Get-Content $file -Raw).Replace('+ 42', '+ 43') | Set-Content $file -NoNewline; '${reply}' | powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_GIT_NOTES_HELPER" reply`
+      : `cd "$(git rev-parse --show-toplevel)" && sed -i 's/+ 42/+ 43/' '${path}' && echo '${reply}' | sh "$COPILOT_DESKTOP_GIT_NOTES_HELPER" reply`
     return { role: 'assistant', content: null, tool_calls: [{ id: 'call_ask-fix', type: 'function',
       function: { name: process.platform === 'win32' ? 'powershell' : 'bash', arguments: JSON.stringify({ command, description: 'Fix the test change and reply in the Git panel' }) } }] }
   }

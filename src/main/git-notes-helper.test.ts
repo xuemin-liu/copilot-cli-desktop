@@ -28,6 +28,7 @@ class FakeStdin extends EventEmitter implements BoundedStdinStream {
 
 const TARGET = 'target-' + 'a'.repeat(32)
 const REVIEW = 'review-' + 'b'.repeat(32)
+const FIX_REPLY = { action: 'reply', noteId: 'n-12345678', questionId: 'q-12345678', text: 'Fixed it', fixed: { startLine: 2, endLine: 3, title: 'Short', body: 'Now checks twice' } }
 
 test('readBoundedStdin rejects TTY, enforces 256 KiB cap, times out, and reads valid UTF-8', async () => {
   const tty = new FakeStdin()
@@ -445,6 +446,14 @@ test('GIT_NOTES_HELPER_PS accepts add payloads without action and preserves UTF-
       { action: 'summary', contextId: REVIEW, text: summary }])
     await assert.rejects(run('open'), /ID from targets/)
     assert.equal(received.length, 5)
+    const piped = run('reply')
+    piped.child.stdin!.end(JSON.stringify(FIX_REPLY))
+    await piped
+    assert.deepEqual(received[5], FIX_REPLY)
+    const text = run('reply', FIX_REPLY.noteId, FIX_REPLY.questionId)
+    text.child.stdin!.end('No')
+    await text
+    assert.deepEqual(received[6], { action: 'reply', noteId: FIX_REPLY.noteId, questionId: FIX_REPLY.questionId, text: 'No' })
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()))
     await rm(dir, { recursive: true, force: true })
@@ -484,6 +493,13 @@ test('GIT_NOTES_HELPER_SH asks for one page of a long diff', { skip: process.pla
       { action: 'summary', contextId: REVIEW, text: summary }])
     await assert.rejects(run('open'), /ID from targets/)
     assert.equal(received.length, 5)
+    const piped = run('reply')
+    piped.child.stdin!.end(JSON.stringify(FIX_REPLY))
+    await piped
+    const text = run('reply', FIX_REPLY.noteId, FIX_REPLY.questionId)
+    text.child.stdin!.end('No')
+    await text
+    assert.deepEqual(received.slice(5), [FIX_REPLY, { action: 'reply', noteId: FIX_REPLY.noteId, questionId: FIX_REPLY.questionId, text: 'No' }])
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()))
     await rm(dir, { recursive: true, force: true })
