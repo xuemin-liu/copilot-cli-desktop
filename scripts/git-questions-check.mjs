@@ -162,7 +162,7 @@ export async function checkDiffQuestions(win, tabId, commitAll, commands = [], c
     const kind = existing ? 'context' : follow ? 'add' : key.slice(4)
     const row = '.git-diff-row:has(> .git-diff-' + kind + ')'
     const scope = row + (existing ? ' .git-diff-note:has(.git-diff-note-body)' : '')
-    await click(scope + (follow ? ' .git-diff-note-actions button:nth-last-child(2):enabled' : ' .git-diff-gutter:enabled'))
+    await click(scope + (follow ? ' .git-diff-note-actions button:has(+ .git-diff-note-wrong):enabled' : ' .git-diff-gutter:enabled'))
     const editor = scope + (follow ? ' .git-diff-note-ask-form' : ' .git-diff-comment-editor')
     await wait('!!' + find(editor + ' textarea'), 'question editor')
     await ui(`(() => {
@@ -251,7 +251,7 @@ export async function checkDiffQuestions(win, tabId, commitAll, commands = [], c
     const answered = `[...document.querySelectorAll('.git-diff-note')].find(node => node.textContent.includes('answer-ask-add'))`
     const answers = `[...${answered}.querySelectorAll('.git-diff-note-msg-assistant')].filter(node => node.textContent.includes('answer-ask-follow')).length`
     const count = await ui(answers)
-    await ui(`${answered}.querySelector('.git-diff-note-actions button:nth-last-child(2)').click()`)
+    await ui(`${answered}.querySelector('.git-diff-note-actions button:has(+ .git-diff-note-wrong)').click()`)
     await wait(`!!${answered}.querySelector('.git-diff-note-ask-form textarea')`, 'question editor after ' + command)
     await ui(`(() => {
       const area = ${answered}.querySelector('.git-diff-note-ask-form textarea')
