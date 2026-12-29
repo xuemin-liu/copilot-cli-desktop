@@ -10,6 +10,7 @@ import {
   dialogOnScreen,
   heldKeysText,
   notesRequestBlocker,
+  notesRequestChecks,
   pasteLanded,
   runNotesRequestSubmit,
 } from './session-task.js'
@@ -226,6 +227,11 @@ test('a notes request says why it cannot be typed now', () => {
     [{ dialogOpen: true }, 'unverified'], [{ bridgeReady: false }, 'unverified'],
   ]
   for (const [patch, reason] of cases) assert.equal(notesRequestBlocker({ ...notesReady, ...patch }), reason, JSON.stringify(patch))
+  assert.deepEqual(notesRequestChecks({
+    ...notesReady, reservedTurn: true, composer: shown('private draft'), activeOwner: false, awaitingConversation: true,
+  }), { reason: 'busy', failed: ['reservedTurn', 'composer', 'activeOwner', 'awaitingConversation'] })
+  assert.deepEqual(notesRequestChecks({ ...notesReady, wslProof: 'idle' }), { reason: null, failed: [] })
+  assert.deepEqual(notesRequestChecks({ ...notesReady, wslProof: 'unavailable' }), { reason: 'unverified', failed: ['wslProof'] })
 })
 
 function notesHarness(ready: Partial<NotesRequestState> = {}, typed = '', fail?: 'paste' | 'enter' | 'release') {
@@ -320,6 +326,7 @@ test('a notes request is not submitted once its session, window or diff changed'
   const changes: Array<Partial<NotesRequestState>> = [
     { activeOwner: false }, { sameRecipient: false }, { bridgeReady: false }, { trustBlocked: true }, { inputTransitionPending: true },
     { reservedTurn: true }, { tabStatus: 'approval-needed' }, { turnRunning: true }, { sessionStatus: 'completed' }, { dialogOpen: true },
+    { wslProof: 'expired' }, { wslProof: 'changed' }, { wslProof: 'active' },
   ]
   for (const patch of changes) {
     const h = notesHarness()

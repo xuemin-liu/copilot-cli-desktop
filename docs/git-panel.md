@@ -329,6 +329,11 @@ comments and commit-message requests for review. Unattended automatic tasks rema
   busy or already contains text, your draft stays in the editor for **Retry**. If the diff changes, copy the draft
   and select the line again. If the panel says **Submission unconfirmed**, check the CLI prompt before retrying.
   A copy may already be there. Retry uses the original question so a late answer can still reach it.
+- **After a WSL slash command.** Let the command finish and close any open menu. If Desktop can see an empty
+  prompt but is unsure which conversation is active, **Ask** checks the running Linux session again. If the
+  check fails, review the reason in the Git panel, return to the original conversation and choose **Retry**.
+  Desktop never repeats the question automatically. The app log records which checks failed without including
+  your question, notes, code or terminal text.
 - **Review a question before sending.** Choose **Add to prompt** in the line editor to save a comment and put it with
   the selected code in the CLI prompt. Press Enter there to send. **Add comments to prompt** includes this comment
   again along with the others saved for the file.
@@ -624,6 +629,8 @@ error and is never opened. This is checked again before every command, not only 
 - After building, run `node scripts/git-panel-app-check.mjs --questions` for local Copilot or
   `node scripts/wsl-workspace-check.mjs Rocky10 --git-questions` for WSL Copilot. Both checks use a local model fixture
   and the real reply helper for added, deleted and context lines and a follow-up. Replace `Rocky10` with your distribution.
+  The WSL check also resumes a conversation and asks again after a slash command. Use a CLI without background
+  workflow polling, such as Copilot CLI 1.0.129, for that regression check.
 - On Windows, `node scripts/wsl-workspace-check.mjs Rocky10 --git-prompts` checks cursor context and **Add to prompt**
   with Linux Copilot and a local model fixture.
 - `pnpm git-panel-app:check` starts the whole app with a real Copilot CLI session and checks the header button,
