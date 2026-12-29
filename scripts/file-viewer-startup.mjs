@@ -1,5 +1,5 @@
 import { copyFile, mkdir, symlink } from 'node:fs/promises'
-import { delimiter, join } from 'node:path'
+import { delimiter, isAbsolute, join } from 'node:path'
 
 export async function fileViewerEnvironment(directory, pass, parent = process.env) {
   const env = { ...parent }
@@ -13,6 +13,22 @@ export async function fileViewerEnvironment(directory, pass, parent = process.en
   await mkdir(bin, { recursive: true })
   if (process.platform === 'win32') await copyFile(process.execPath, join(bin, command + '.exe'))
   else await symlink(process.execPath, join(bin, command))
+  if (process.platform === 'win32' && pass === 'clipboard') {
+    // A failed private probe must not fall through to an installed Copilot or gh.
+    // The plain object is case sensitive, but a spawned Windows process is not.
+    const absolute = name => Object.entries(env).find(([key, value]) =>
+      key.toUpperCase() === name && value && isAbsolute(value))?.[1]
+    const root = absolute('SYSTEMROOT') ?? absolute('WINDIR') ?? 'C:\\Windows'
+    for (const key of Object.keys(env)) {
+      if (/^(PATH|PATHEXT|SYSTEMROOT|ProgramFiles|ProgramW6432|APPDATA|LOCALAPPDATA|SHELL|NODE_OPTIONS|ELECTRON_RUN_AS_NODE)$/i.test(key)) {
+        delete env[key]
+      }
+    }
+    env.SystemRoot = root
+    env.PATH = [bin, join(root, 'System32')].join(delimiter)
+    env.PATHEXT = '.EXE;.COM;.BAT;.CMD'
+    return env
+  }
   const key = Object.keys(env).find(key => key.toUpperCase() === 'PATH') ?? 'PATH'
   env[key] = [bin, env[key]].filter(Boolean).join(delimiter)
   delete env.SHELL // Otherwise the login shell's PATH takes precedence.

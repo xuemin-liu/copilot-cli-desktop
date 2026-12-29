@@ -9,7 +9,7 @@ import { spawn, execFileSync } from 'node:child_process'
 import fileSystem from 'node:fs/promises'
 import { mkdir, readFile, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { fileViewerEnvironment, startFileViewer } from './file-viewer-startup.mjs'
 import { makePdf } from './pdf-fixture.mjs'
@@ -34,7 +34,15 @@ process.stdin.on('data', data => fs.appendFileSync(__dirname + '/' + process.pid
 process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\r\n? for shortcuts')
 `)
     }
-    const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...process.argv.slice(2).filter(arg => arg.startsWith('--asar=')), pass === 'quote' ? join(directory, 'quote') : directory, pass], { env, stdio: 'inherit', windowsHide: true })
+    const flags = process.argv.slice(2).filter(arg => arg.startsWith('--asar='))
+    if (process.platform === 'win32' && pass === 'clipboard') {
+      // Resolve Git in the launcher. The clipboard child's PATH excludes host CLI directories.
+      const { resolveGitExecutable } = await import('../dist/src/main/git-runner.js')
+      const git = await resolveGitExecutable()
+      assert.ok(git && isAbsolute(git.path), 'Could not locate Git for the clipboard fixture')
+      flags.push('--git=' + git.path)
+    }
+    const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...flags, pass === 'quote' ? join(directory, 'quote') : directory, pass], { env, stdio: 'inherit', windowsHide: true })
     const timer = setTimeout(() => child.kill(), 240_000)
     try { assert.equal(await new Promise((done, reject) => { child.once('error', reject); child.once('exit', done) }), 0, `pass ${pass} failed`) }
     finally { clearTimeout(timer) }
@@ -66,7 +74,12 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
       await mkdir(join(workspace, 'folder with spaces'))
       await mkdir(join(workspace, 'worktrees'))
       await mkdir(outside)
-      execFileSync('git', ['init', '-q'], { cwd: workspace, stdio: 'pipe' })
+      let git = 'git'
+      if (process.platform === 'win32' && pass === 'clipboard') {
+        git = process.argv.find(arg => arg.startsWith('--git='))?.slice('--git='.length)
+        assert.ok(git && isAbsolute(git), 'Expected an absolute Git path for the clipboard fixture')
+      }
+      execFileSync(git, ['init', '-q'], { cwd: workspace, stdio: 'pipe' })
       await writeFile(join(workspace, 'src', 'app.ts'), ['// main version', 'export function answer(): number {', '  const value = 42', '  return value', '}', '/* a block', '', '   comment */', ''].join('\n'))
       await writeFile(join(workspace, 'folder with spaces', 'notes.txt'), '\nplain notes\n\n\nsecond line\n' + 'more text\n'.repeat(100))
       await writeFile(join(workspace, 'docs', 'img', 'dot.png'), PNG)
@@ -87,9 +100,9 @@ process.stdout.write('\x1b[?2004h──────\r\n> \r\n──────\
       await writeFile(join(outside, 'secret.txt'), 'outside secret\n')
       await writeFile(join(outside, 'secret.png'), PNG)
       await symlink(outside, join(workspace, 'escape'), 'junction')
-      execFileSync('git', ['add', 'src', 'docs'], { cwd: workspace, stdio: 'pipe' })
-      execFileSync('git', ['-c', 'user.name=File fixture', '-c', 'user.email=file@example.invalid', 'commit', '-qm', 'Fixture'], { cwd: workspace, stdio: 'pipe' })
-      execFileSync('git', ['worktree', 'add', '--detach', worktree], { cwd: workspace, stdio: 'pipe' })
+      execFileSync(git, ['add', 'src', 'docs'], { cwd: workspace, stdio: 'pipe' })
+      execFileSync(git, ['-c', 'user.name=File fixture', '-c', 'user.email=file@example.invalid', 'commit', '-qm', 'Fixture'], { cwd: workspace, stdio: 'pipe' })
+      execFileSync(git, ['worktree', 'add', '--detach', worktree], { cwd: workspace, stdio: 'pipe' })
       await writeFile(join(worktree, 'src', 'app.ts'), '// worktree version\nexport const where = "worktree"\n')
       const profile = createWorkspaceProfile(workspace)
       // Clipboard opens files from the workspace directly. A CLI may never start on CI.
