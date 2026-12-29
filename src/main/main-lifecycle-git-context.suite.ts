@@ -26,6 +26,7 @@ import {
 import {
   checkoutGate,
   configure,
+  passTime,
   pause,
   SOURCE,
   waitFor,
@@ -173,7 +174,7 @@ for (const where of ['host', 'wsl'] as const) {
         assert.equal(outcome.result, aborted ? 'unconfirmed' : 'sent')
         assert.ok(spawn.written[0]?.includes(message))
         assert.deepEqual(spawn.written.slice(1), aborted ? [] : ['\r'])
-        await pause(2100) // Let the draft settle independently of the rule clock.
+        await passTime(2100) // Let the draft settle independently of the rule clock.
       }
 
       if (aborted) await h.request('desktop:activate-tab', id)
@@ -487,7 +488,7 @@ for (const where of ['host', 'wsl'] as const) {
         const slash = cause !== 'transcript'
         if (slash) await slashTurn(h, id, spawn)
         draw([], '/ commands', transcript)
-        await pause(2150)
+        await passTime(2150)
         h.desktopSendTick()
         const before = spawn.written.length
         assert.equal((await directLine()).result, 'refused', 'CLI-only does not use the Ask check')
@@ -547,7 +548,7 @@ for (const where of ['host', 'wsl'] as const) {
         assert.deepEqual(spawn.written, keys)
         draw([], '/ commands')
         await waitFor(activity, value => value === 'idle', 'empty prompt after Esc')
-        await pause(2100)
+        await passTime(2100)
         const outcome = question()
         if (source === 'prompt history') {
           assert.equal((await outcome).result, 'refused', 'a recalled draft still blocks an empty-looking screen')
@@ -586,10 +587,10 @@ for (const where of ['host', 'wsl'] as const) {
       }
       await slashTurn(h, id, spawn)
       draw([], '/ commands')
-      await pause(2150)
+      await passTime(2150)
       await send('Does this allow null?')
       draw([], '/ commands', 'Does this allow null?\r\nAnswer delivered.\r\n')
-      await pause(2150)
+      await passTime(2150)
       assert.equal(await status(), 'approval-needed')
       const before = spawn.written.length
       h.desktopSendTick()
@@ -618,7 +619,7 @@ for (const where of ['host', 'wsl'] as const) {
           return linux
         }, true, (await import('./wsl-desktop-send.js')).WslPromptRelay, '1.0.129')
         draw([], '/ commands', oldProgress)
-        await pause(1700)
+        await passTime(1700)
         const pending = question()
         await waitFor(() => probing, Boolean, 'in-flight check')
         if (change === 'typing') await h.request('desktop:write-tab', id, 'my unsent draft')
@@ -660,7 +661,7 @@ for (const where of ['host', 'wsl'] as const) {
         (await import('./wsl-desktop-send.js')).WslPromptRelay, '1.0.129')
       for (const key of ['/model', '\r']) await h.request('desktop:write-tab', id, key)
       draw([], '↑/↓ to navigate · enter to select')
-      await pause(2150)
+      await passTime(2150)
       const outcome = await question()
       assert.equal(outcome.result, 'refused')
       assert.match(outcome.message, /close.*menu/i)
@@ -678,7 +679,7 @@ for (const where of ['host', 'wsl'] as const) {
           (await import('./wsl-desktop-send.js')).WslPromptRelay, '1.0.129')
         for (const key of [command, '\r', '\x1b']) await h.request('desktop:write-tab', id, key)
         draw([], '/ commands')
-        await pause(2150)
+        await passTime(2150)
         const outcome = await question()
         assert.equal(outcome.result, 'refused')
         assert.match(outcome.message, command === '/resume' ? /selecting/ : /last Enter/)
@@ -713,7 +714,7 @@ for (const where of ['host', 'wsl'] as const) {
       }
       if (repaint === 'queued') await h.request('desktop:write-tab', id, 'a different question\r')
       draw([], '/ commands', 'Why does it say Do you want to proceed?\r\nAnswer delivered.\r\n')
-      await pause(2150)
+      await passTime(2150)
       const tick = async () => { h.desktopSendTick(); await pause(80); return status() }
       if (repaint === 'queued') {
         idle = match = true
@@ -730,7 +731,7 @@ for (const where of ['host', 'wsl'] as const) {
       assert.equal(await tick(), 'running', 'the same question has finished in an empty composer')
       assert.equal(checks, 3)
       draw([], '/ commands', 'Allow this command? [y/n]\r\n')
-      await pause(2150)
+      await passTime(2150)
       assert.equal(await tick(), 'approval-needed')
       assert.equal(checks, 3, 'the one-off check does not enable regular workflow polling')
       assert.deepEqual(spawn.written.slice(1), ['\r'], 'no other input')
@@ -784,7 +785,7 @@ for (const where of ['host', 'wsl'] as const) {
       await h.request('desktop:schedule-create', id, { recipient: control.recipient, text: 'Check CI', kind: 'once', at: Date.now() })
       const afterNotes = spawn.written.length
       const pasted = () => spawn.written.slice(afterNotes).filter(data => data.includes('Copilot CLI Desktop'))
-      await pause(2150)
+      await passTime(2150)
       for (let tick = 0; tick < 3; tick++) { h.desktopSendTick(); await pause(90) }
       if (queued !== 'none') {
         assert.equal(pasted().length, 0, 'the notes receipt cannot cover a queued question')
@@ -912,7 +913,7 @@ async function otherCliPanel(h: Harness, directory: string, where: 'host' | 'wsl
     value => value === wanted, cli + ' ' + wanted)
   const working = async () => { draw([], screen.working[1]!, screen.working[0]!); await reach('working') }
   /** `above` is what the conversation shows. Desktop waits for a settled screen, and for two seconds after the last Enter. */
-  const idle = async (above = '') => { draw([], undefined, above); await reach('idle'); await pause(2_100); spawn.written.length = 0 }
+  const idle = async (above = '') => { draw([], undefined, above); await reach('idle'); await passTime(2_100); spawn.written.length = 0 }
   const paste = () => /\x1b\[200~([\s\S]*)\x1b\[201~/.exec(spawn.written.join(''))?.[1]
   const echo = (rows = 6) => draw(paste()!.replace(/\s+/g, ' ').match(/.{1,70}/g)!.slice(-rows))
   /** What Desktop typed for `outcome`, or a failure with the refusal. */
@@ -1131,7 +1132,7 @@ for (const cli of SESSION_CLIS) for (const [label, answer] of Object.entries(app
     assert.deepEqual(spawn.written.slice(before), answer)
     await redraw('working')
     await redraw('idle')
-    await pause(2_050) // Wait out the ordinary post-submit guard.
+    await passTime(2_050) // Wait out the ordinary post-submit guard.
     if (command === '/resume') assert.throws(() => h.wslAttachmentDraft(id), /intended conversation/)
     else {
       const draft = h.wslAttachmentDraft(id)

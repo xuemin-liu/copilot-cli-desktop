@@ -34,6 +34,7 @@ import {
 import {
   configure,
   configureWsl,
+  passTime,
   pause,
   SOURCE,
   titleGate,
@@ -278,7 +279,7 @@ for (const cli of SESSION_CLIS) for (const choice of ['Enter', 'Down then Enter'
   // Navigation should need no extra input to clear a phantom history entry.
   const extra = navigate ? [] : ['\r', '\x1b\r', '\x03']
   for (const input of extra) await key(input)
-  if (prompt) await pause(2100)
+  if (prompt) await passTime(2100)
   await paste()
   assert.deepEqual(pty.written, [...(navigate ? ['\x1b[B'] : []), '\r', ...extra, '\x1b[200~' + transferPrompt(data) + '\x1b[201~'])
   await assert.rejects(paste(), /changed/)
@@ -348,7 +349,7 @@ for (const { keys, composer, enter } of [
     // Wait for the live xterm buffer, without waiting an entire activity sample.
     for (let i = 0; i < 100 && !h.screenRows(id); i++) await pause(1)
     assert.ok(h.screenRows(id)?.includes('Interactive · Manual Approval · / commands'))
-  } else await pause(2200)
+  } else await passTime(2200)
   if (enter && enter !== 'during loading') {
     const activity = async () => (await h.request('desktop:get-state')).tabs.find(tab => tab.id === id)?.screenActivity
     if (loading) await assert.rejects(paste(), /empty CLI prompt/)
@@ -370,7 +371,7 @@ for (const { keys, composer, enter } of [
     }
     await assert.rejects(paste(), /empty CLI prompt/)
     pty.emitData('\x1b[2J\x1b[H' + prompt + (repaint ? '\x1b[?2026l' : ''))
-    await pause(2200)
+    await passTime(2200)
     if (readOnly) {
       await assert.rejects(paste(), /Could not verify the empty Linux conversation/)
       verified = true

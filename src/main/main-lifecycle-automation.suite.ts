@@ -25,6 +25,7 @@ import {
   automaticReviews,
   configure,
   linuxReviews,
+  passTime,
   pause,
   pullRequestGithub,
   REVIEW_PROMPT,
@@ -77,7 +78,7 @@ test('automatic paste uses production draft gates and rechecks authorization bef
   assert.equal(h.automaticPaste(tab,()=>true).result,'busy')
   assert.deepEqual(spawn.written,['draft'])
   await h.request('desktop:write-tab',tab,'\x03')
-  await pause(2_100)
+  await passTime(2_100)
   let authorized=true
   assert.equal(h.automaticPaste(tab,()=>authorized).result,'sent')
   await h.request('desktop:write-tab',tab,'next person draft')
@@ -611,7 +612,7 @@ for(const unverifiedBeforeEnter of [false,true])test(`a rule investigation throu
     const rules = await h.reviewRules()
     if (!unverifiedBeforeEnter) {
       h.endInvestigation(tabId)
-      await pause(2100) // Allow the last guarded Enter to settle.
+      await passTime(2100) // Allow the last guarded Enter to settle.
     }
     h.sessionActivity(tabId,'idle')
     h.advanceRuleClock(11000)

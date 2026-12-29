@@ -18,12 +18,16 @@ import {
 import {
   configure,
   configureWsl,
+  passTime,
   pause,
   SOURCE,
   titleGate,
   waitFor,
   writeSessionName,
 } from './main-lifecycle.helpers.suite.js'
+
+/** A file saved now by the clock that the app sees, which `passTime` may have moved. */
+const writeAtTestTime = async (file: string, text: string): Promise<void> => { await writeFile(file, text); await utimes(file, new Date(), new Date()) }
 
 test('history rename respects manual edits, automatic adoption, duplicates and the close preview', async () => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
@@ -186,7 +190,7 @@ for (const sent of [false, true]) {
     assert.equal(saved?.renamePending, undefined)
     await h.request('desktop:write-tab', tab.id, '\x03')
     if (sent) {
-      await pause(2_200)
+      await passTime(2_200)
       await h.refreshNames()
       await waitFor(() => spawn.written, keys => keys.at(-1) === '\r', 'delivery to the original chat')
       assert.deepEqual(spawn.written.slice(-2), ['/rename Payroll task', '\r'])
@@ -199,7 +203,7 @@ for (const sent of [false, true]) {
     assert.equal(binding.kind === 'bound' && binding.sessionId, FORK)
     await h.refreshRecords(tab.id)
     assert.equal((await current()).lastSessionId, FORK)
-    await pause(2_200)
+    await passTime(2_200)
     await h.refreshNames()
     assert.equal((await current()).title, 'Other conversation')
     assert.equal((await current()).renamePending, undefined)
@@ -253,7 +257,7 @@ for (const { confirmedFirst, original, closing } of [
     await h.refreshNames()
     assert.equal((await h.request('desktop:get-state')).tabs[0]!.title, 'Repair login')
     await h.request('desktop:write-tab', tab.id, '\x03')
-    await pause(2_200)
+    await passTime(2_200)
     await h.refreshNames()
     await waitFor(() => spawn.written, keys => keys.at(-1) === '\r', 'newer rename submitted')
     assert.deepEqual(spawn.written.slice(-2), ['/rename Repair login', '\r'])
@@ -291,7 +295,7 @@ for (const moved of [false, true]) for (const during of [true, false]) {
     assert.equal(await click, null)
     if (!during) await confirm()
     assert.equal((await h.request('desktop:get-state')).tabs[0]!.title, 'Repair login')
-    await pause(2_200)
+    await passTime(2_200)
     await h.refreshNames()
     await waitFor(() => spawn.written, writes => writes.length >= keys.length + 2, 'new name submitted')
     assert.deepEqual(spawn.written, [...keys, '/rename Repair login', '\r'])
@@ -329,7 +333,7 @@ for (const during of [true, false]) {
       await h.refreshNames()
       assert.equal((await h.request('desktop:get-state')).tabs[0]!.title, 'Repair login')
     }
-    await pause(2_200)
+    await passTime(2_200)
     await h.refreshNames()
     await waitFor(() => spawn.written, writes => writes.length >= keys.length + 2, 'new name submitted')
     assert.deepEqual(spawn.written, [...keys, '/rename Repair login', '\r'])
@@ -364,7 +368,7 @@ for (const timing of ['first read', 'metadata before Enter', 'metadata after Ent
       await h.refreshNames()
       await save('Alpha', 1, Date.now() + 1000)
       await h.refreshNames()
-      await pause(2_200)
+      await passTime(2_200)
     }
     h.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Repair login' }))
     assert.equal(await h.request('desktop:rename-from-history', tab.id), null)
@@ -377,7 +381,7 @@ for (const timing of ['first read', 'metadata before Enter', 'metadata after Ent
       assert.equal(current.title, 'Repair login')
       assert.equal(current.renamePending, true)
     }
-    await pause(2_200)
+    await passTime(2_200)
     await h.refreshNames()
     await waitFor(() => spawn.written, writes => writes.length >= keys.length + 2, 'new name submitted')
     assert.deepEqual(spawn.written, [...keys, '/rename Repair login', '\r'])
@@ -402,7 +406,7 @@ test('history rename survives panel dismissal after a submitted command', async 
   await writeFile(file, 'name: Beta\nuser_named: true\n')
   await h.refreshNames()
   assert.equal((await h.request('desktop:get-state')).tabs[0]!.title, 'Repair login')
-  await pause(2_200)
+  await passTime(2_200)
   await h.refreshNames()
   await waitFor(() => spawn.written, writes => writes.length >= keys.length + 2, 'new name submitted')
   assert.deepEqual(spawn.written, [...keys, '/rename Repair login', '\r'])
@@ -423,7 +427,7 @@ for (const { action, keys, confirmations, firstRead } of [
     const root = join(directory, 'session-state', tab.lastSessionId!)
     await mkdir(root, { recursive: true })
     const file = join(root, 'workspace.yaml')
-    const save = (name: string, count = 0) => writeFile(file, 'name: ' + name + '\nuser_named: true\nsummary_count: ' + count + '\n')
+    const save = (name: string, count = 0) => writeAtTestTime(file, 'name: ' + name + '\nuser_named: true\nsummary_count: ' + count + '\n')
     await save('Alpha')
     if (!firstRead) await h.refreshNames()
     spawn.emitData('> \r\n <- open sidebar | / commands\r\n')
@@ -441,7 +445,7 @@ for (const { action, keys, confirmations, firstRead } of [
       await save(name)
       await h.refreshNames()
     }
-    await pause(2_200)
+    await passTime(2_200)
     await h.request('desktop:write-tab', tab.id, 'draft')
     assert.equal(await click(), null)
     const current = async () => (await h.request('desktop:get-state')).tabs[0]!
@@ -475,7 +479,7 @@ test('a typed rename supersedes a pending sidebar rename even when the poll sees
   assert.equal((await h.request('desktop:get-state')).tabs[0]!.renamePending, undefined)
   await writeFile(file, 'name: Beta\nuser_named: true\n')
   await h.refreshNames()
-  await pause(2_200)
+  await passTime(2_200)
   await h.refreshNames()
   await h.request('desktop:close-tab', tab.id)
   assert.deepEqual(spawn.written, ['/rename Alpha', '\r', '/rename Beta', '\r'])
@@ -491,7 +495,7 @@ for (const edited of [true, false]) {
     const spawn = h.spawns[0]!
     const id = tab.lastSessionId!
     const file = join(directory, 'session-state', id, 'workspace.yaml')
-    const save = (name: string) => writeFile(file, 'name: ' + name + '\nuser_named: true\n')
+    const save = (name: string) => writeAtTestTime(file, 'name: ' + name + '\nuser_named: true\n')
     await writeSessionName(directory, id, 'Initial')
     await h.refreshNames()
     spawn.emitData('> \r\n <- open sidebar | / commands\r\n')
@@ -503,7 +507,7 @@ for (const edited of [true, false]) {
     await save('Gamma')
     await h.refreshNames()
     assert.equal((await current()).title, 'Gamma')
-    await pause(2_200)
+    await passTime(2_200)
     await h.request('desktop:write-tab', tab.id, 'draft')
     h.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Repair login' }))
     assert.equal(await h.request('desktop:rename-from-history', tab.id), null)
@@ -559,7 +563,7 @@ for (const { action, names, sidebar } of [
     if (sidebar) {
       const edit = action === 'newer native change' ? [] : ['/rename Dela', '\x1b[D', 't', '\r']
       if (!edit.length) {
-        await pause(2_200)
+        await passTime(2_200)
         await h.refreshNames()
         assert.equal((await current()).renamePending, undefined)
       }
@@ -574,7 +578,7 @@ for (const { action, names, sidebar } of [
       await typed(['draft'])
       const click = () => h.request<string | null>('desktop:rename-from-history', tab.id)
       assert.match(await click() ?? '', /try again/i)
-      await pause(2_200)
+      await passTime(2_200)
       assert.equal(await click(), null)
       assert.equal((await current()).title, 'Repair login')
       await typed(['\x03'])
@@ -584,7 +588,7 @@ for (const { action, names, sidebar } of [
       assert.equal((await current()).renamePending, undefined)
       keys.push('draft', '\x03')
     }
-    await pause(2_200)
+    await passTime(2_200)
     await h.refreshNames()
     await h.request('desktop:close-tab', tab.id)
     assert.deepEqual(spawn.written, keys)
@@ -627,7 +631,7 @@ for (const scenario of ['return to baseline', 'first metadata update', 'outside 
       assert.match(await click() ?? '', /try again/i)
       await save('Beta')
       await h.refreshNames()
-      await pause(2_200)
+      await passTime(2_200)
       assert.equal(await click(), null)
       await waitFor(() => spawn.written, keys => keys.length >= 4, 'fresh rename')
       assert.deepEqual(spawn.written, ['/rename Beta', '\r', '/rename Repair login', '\r'])
@@ -635,7 +639,7 @@ for (const scenario of ['return to baseline', 'first metadata update', 'outside 
       await save('Beta')
       await save(scenario === 'outside reuse' ? 'Gamma' : 'Alpha')
       await h.refreshNames()
-      await pause(2_200)
+      await passTime(2_200)
       await h.refreshNames()
       await h.request('desktop:write-tab', tab.id, 'draft')
       assert.equal(await click(), null)
@@ -674,7 +678,7 @@ for (const scenario of ['wide', 'filtered', 'narrow', 'another command', 'immedi
     for (const key of navigation) await write(key)
     await write('\r')
     const immediate = scenario === 'immediate close'
-    if (scenario === 'wide') await pause(2_200)
+    if (scenario === 'wide') await passTime(2_200)
     else if (scenario === 'narrow') {
       spawn.emitData('────────\r\n❯ \r\n────────\r\nInteractive · Manual Approval · / commands\r\n')
     } else spawn.emitData(footer)
@@ -684,7 +688,7 @@ for (const scenario of ['wide', 'filtered', 'narrow', 'another command', 'immedi
       await write('\r')
       spawn.emitData(footer)
     }
-    if (!immediate && scenario !== 'wide') await pause(2_200)
+    if (!immediate && scenario !== 'wide') await passTime(2_200)
     if (scenario !== 'arrows after click') assert.equal(await click(), null)
     assert.equal((await h.request('desktop:get-state')).tabs[0]!.title, 'Repair login')
     if (scenario === 'wide') {
@@ -779,12 +783,12 @@ for (const panel of ['/session', '/resume']) {
     await write('\x03')
     await write(panel)
     await write('\r')
-    await pause(2_200)
+    await passTime(2_200)
     await h.refreshNames()
     assert.equal((await h.request('desktop:get-state')).tabs[0]!.title, 'Repair login')
     assert.deepEqual(spawn.written, ['draft', '\x03', panel, '\r'])
     await write('\x1b')
-    await pause(2_200)
+    await passTime(2_200)
     await h.refreshNames()
     await waitFor(() => spawn.written, keys => keys.length >= 7, 'rename after dismissal')
     assert.deepEqual(spawn.written, ['draft', '\x03', panel, '\r', '\x1b', '/rename Repair login', '\r'])
@@ -808,7 +812,7 @@ test('history rename after a recalled prompt finishes exactly once when closed b
   const keys = ['\x1b[A', '\r', 'ordinary prompt', '\r']
   for (const key of keys) await h.request('desktop:write-tab', tab.id, key)
   await h.refreshRecords(tab.id)
-  await pause(2_200)
+  await passTime(2_200)
   h.setCloseSummaryGenerator(async () => ({ source: 'local', text: 'Repair login' }))
   assert.equal(await h.request('desktop:rename-from-history', tab.id), null)
   await h.refreshNames()
@@ -911,7 +915,7 @@ test('WSL names adopt verified Linux metadata, retain a pending manual name acro
   await waitFor(current, live => live.screenActivity === 'idle', 'read-only prompt')
   await h.request('desktop:write-tab', tab.id, '\r')
   pty.emitData(frame())
-  await pause(2200)
+  await passTime(2200)
   await h.refreshNames()
   assert.deepEqual(pty.written, ['\r'])
   idle = true
@@ -937,7 +941,7 @@ test('WSL names adopt verified Linux metadata, retain a pending manual name acro
   // The acknowledged /rename started no turn. A second verified rename can follow its empty redraw.
   idle = false
   await h.request('desktop:rename-tab', tab.id, 'Next')
-  await pause(1650)
+  await passTime(1650)
   await h.refreshNames()
   assert.deepEqual(pty.written, ['\r', '/rename My name', '\r'])
   idle = true
@@ -1076,7 +1080,7 @@ test('renaming a tab types /rename into an idle session at an empty prompt, and 
     // A draft in the prompt box: nothing is typed, since the draft would be sent with the command.
     await harness.request('desktop:write-tab', id, 'half a thought')
     await harness.request('desktop:rename-tab', id, 'Fix login race')
-    await pause(2_200)
+    await passTime(2_200)
     await harness.refreshNames()
     await pause(400)
     assert.deepEqual(spawn.written, ['half a thought'], 'a draft holds the rename back')
@@ -1089,7 +1093,7 @@ test('renaming a tab types /rename into an idle session at an empty prompt, and 
     await harness.refreshNames()
     await pause(400)
     assert.ok(!spawn.written.includes('/rename Fix login race'), 'not right after Enter')
-    await pause(2_000)
+    await passTime(2_000)
     await harness.refreshNames()
     await waitFor(() => spawn.written, (written) => written.at(-1) === '\r' && written.includes('/rename Fix login race'), '/rename typed')
     assert.deepEqual(spawn.written.slice(-3), ['\r', '/rename Fix login race', '\r'])
@@ -1111,7 +1115,7 @@ test('keys pressed while the desktop is typing /rename wait for its Enter, so th
     await harness.refreshNames()
     const spawn = harness.spawns[0]!
     spawn.emitData(' <- open sidebar | / commands\r\n')
-    await pause(2_200)
+    await passTime(2_200)
     await harness.request('desktop:rename-tab', id, 'Race rename')
     await waitFor(() => spawn.written, (written) => written.includes('/rename Race rename'), '/rename typed')
     // The command is on screen and its Enter has not been pressed yet: someone starts typing.
@@ -1121,7 +1125,7 @@ test('keys pressed while the desktop is typing /rename wait for its Enter, so th
     assert.deepEqual(spawn.written, ['/rename Race rename', '\r', ' UNSENT_DRAFT'], 'the rename is sent alone, the keys land in the next prompt')
     // Those keys are now a draft in the prompt box: nothing more is typed over them.
     await harness.request('desktop:rename-tab', id, 'Second rename')
-    await pause(2_200)
+    await passTime(2_200)
     await harness.refreshNames()
     await pause(400)
     assert.deepEqual(spawn.written, ['/rename Race rename', '\r', ' UNSENT_DRAFT'])
