@@ -464,6 +464,7 @@ if (!process.versions.electron) {
   }
   let win
   const ui = code => win.webContents.executeJavaScript(code)
+  const visiblePrompt = () => ui("document.querySelector('.terminal-pane-active .xterm-rows')?.textContent ?? ''")
   const ipc = (method, ...args) => ui('window.copilotDesktop.' + method + '(...' + JSON.stringify(args) + ')')
   const select = selector => 'document.querySelector(' + JSON.stringify(selector) + ')'
   const element = selector => until(() => ui('Boolean(' + select(selector) + ')'), selector)
@@ -662,6 +663,7 @@ if (!process.versions.electron) {
           const topic = 'wsl-local-review-check'
           const view = async () => (await ipc('getState')).meetings?.find(m => m.topic === topic)
           await ipc('writeTab', tab.id, '/review-and-fix-local ' + topic)
+          await until(async () => (await visiblePrompt()).includes(topic), 'local review request in the rendered Linux prompt')
           await delay(800)
           await ipc('writeTab', tab.id, '\r')
           const host = await until(view, 'WSL review-and-fix-local meeting', 90_000)
@@ -675,7 +677,7 @@ if (!process.versions.electron) {
           }, 'agreement by both Linux Copilot reviewers', 120_000)
           const result = await until(() => linux('tools-result', temporary, 'wsl-local'), 'host verification of delivery and vote')
           console.log('Verified local review:', JSON.parse(result))
-          await until(() => ui("document.querySelector('.terminal-pane-active .xterm-rows')?.textContent.includes('changes are intact.')"), 'host answer')
+          await until(async () => (await visiblePrompt()).includes('changes are intact.'), 'host answer')
           await capture('local-review')
           app.quit()
           return
@@ -764,7 +766,6 @@ if (!process.versions.electron) {
     console.log('Verified two private Chat rounds with committed Linux source.')
   }
   async function checkHostedMeetings(tab) {
-    const visiblePrompt = () => ui("document.querySelector('.terminal-pane-active .xterm-rows')?.textContent ?? ''")
     const review = mode => checkReviewHosting(ipc, tab, until, visiblePrompt, mode)
     const checkRepeat = async () => {
       const before = approvals.length
@@ -788,7 +789,7 @@ if (!process.versions.electron) {
     await review('code')
     await until(() => linux('reviewed-code', temporary) === 'true', 'Linux -RequireCode review')
     assert.match(linux('review-result', temporary, '-code'), /Reviewing Linux commit [0-9a-f]{40}/)
-    await forge.check(ipc, tab, until)
+    await forge.check(ipc, tab, until, visiblePrompt)
     assert.deepEqual(approvals.slice(2), [])
     if (reviewOnly) {
       const setup = approvals.length
