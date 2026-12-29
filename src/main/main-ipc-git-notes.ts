@@ -39,6 +39,7 @@ import {
   validGitDiffContext,
   validGitFilePath,
   validGitRepoId,
+  wslNoteAskReadiness,
 } from './main-git-notes.js'
 import { managedTabs } from './main-state.js'
 import { sessionStateOf } from './main-git-runtime.js'
@@ -330,16 +331,34 @@ export function registerGitNoteIpc(): void {
     gitNotesRequests.add(tabId)
     try {
       const read = gitNotesReadiness(tabId, session, sameOwner, 'inline')
-      const reason = manual ? null : notesRequestBlocker(read())
-      if (reason) return blocked(reason)
+      const wslAsk = !manual && tab.wslDistro ? wslNoteAskReadiness(tabId, session, read) : undefined
+      if (wslAsk) {
+        const refusal = await wslAsk.initial()
+        if (refusal) return refuse(refusal)
+        if (!sameTab()) {
+          wslAsk.changed('gitTab')
+          return refuse('This Git tab changed. Check the displayed diff and retry.')
+        }
+      } else if (!manual) {
+        const reason = notesRequestBlocker(read())
+        if (reason) return blocked(reason)
+      }
       const created = await notes.createQuestionFromUi({ ...asked, tabId, target, question, diffHash, senderId, recipientId })
       const { note, questionId, repoFolder } = created
       let keep = target.kind === 'retry'
       try {
-        await created.revalidate()
+        try { await created.revalidate() } catch (error) {
+          wslAsk?.changed('revalidation')
+          throw error
+        }
         projectTools().refreshConnections()
-        if (!sameTab() || !session.acceptsInput || !sameSessionRecipient(tabId, session, recipientId) ||
-          !projectTools().hasGitNotesBridge(tabId) || projectTools().gitNotesOwner(tabId, profileId) !== ownerId || !created.pending()) {
+        const change = !sameTab() ? 'gitTab'
+          : !session.acceptsInput || !sameSessionRecipient(tabId, session, recipientId) ? 'session'
+          : !projectTools().hasGitNotesBridge(tabId) ? 'bridge'
+          : projectTools().gitNotesOwner(tabId, profileId) !== ownerId ? 'owner'
+          : !created.pending() ? 'question' : null
+        if (change) {
+          wslAsk?.changed(change)
           return refuse('The session, question or diff changed. Check the selection and retry.')
         }
         const prompt = composeNoteQuestionPrompt({
@@ -356,8 +375,8 @@ export function registerGitNoteIpc(): void {
         // writePromptPaste records the person's takeover via notePromptInput before waiting for Enter.
         // Once typed, this self-contained question can still be answered if the person browses to another file.
         const outcome = await submitGitNotesRequest(tabId, session, prompt, read,
-          () => created.pending() ? 'same' : 'different', !!tab.wslDistro)
-        if (outcome.result === 'paste') return blocked(outcome.reason)
+          () => created.pending() ? 'same' : 'different', !!tab.wslDistro, wslAsk)
+        if (outcome.result === 'paste') return wslAsk?.refusal ? refuse(wslAsk.refusal) : blocked(outcome.reason)
         keep = true
         if (outcome.typed) keepUnsentInput(tabId, outcome.typed)
         if (outcome.result !== 'sent') {

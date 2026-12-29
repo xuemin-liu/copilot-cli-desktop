@@ -265,8 +265,10 @@ export interface Harness {
   refuseNextDesktopJournalBegin(beforeRefusal: () => void): void
   /** The tab's keep-going loop is due now instead of after its wait. */
   keepGoingDue(tabId:string):void
-  simulateLinuxPrompt(tabId: string, read: (options: { fresh?: boolean; manualDigest?: string }) => Promise<import('./wsl-protocol.js').WslPromptStatus | null>,
-    realScreen?: boolean, Relay?: typeof import('./wsl-desktop-send.js').WslPromptRelay, toolsOnlyVersion?: string): { screen: string; connected: boolean; recipient: string; partial: boolean; expired: boolean }
+  simulateLinuxPrompt(tabId: string, read: (options: { op?: string; fresh?: boolean; manualDigest?: string }) => Promise<import('./wsl-protocol.js').WslPromptStatus | null>,
+    realScreen?: boolean, Relay?: typeof import('./wsl-desktop-send.js').WslPromptRelay, toolsOnlyVersion?: string): {
+      screen: string; connected: boolean; recipient: string; partial: boolean; expired: boolean; root: string
+    }
   /** The tab's desktop send waited its full confirmation time without being recorded. */
   expireDesktopSend(tabId:string):void
   /** Each time the journal acknowledges an answer: how each schedule had ended by then. */
@@ -1927,10 +1929,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             app.isReady = () => true;
             const session = managedTabs.get(tabId).session;
             const tab = tabsState.tabs.find(t => t.id === tabId);
-            const control = { screen: 'empty', connected: true, partial: false, expired: false, recipient: 'wsl:' + 'a'.repeat(64) };
             const location = desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId).wsl;
+            const control = { screen: 'empty', connected: true, partial: false, expired: false, recipient: 'wsl:' + 'a'.repeat(64),
+              root: tab.wslWorktree?.path ?? location.root };
             const relay = {
-              sessionId: tab.lastSessionId, target: tab.wslWorktree ? { ...location, root: tab.wslWorktree.path } : location,
+              sessionId: tab.lastSessionId, target: { ...location, get root() { return control.root } },
               get connected() { return control.connected; },
               get partial() { return control.partial; },
               get awaitingRefresh() { return control.connected && (control.partial || control.expired); },
@@ -1943,7 +1946,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             };
             const relays = toolsOnlyVersion ? wslGitQuestionRelays : wslPromptRelays;
             if (Relay) {
-              const live = new Relay({ started: true, target: relay.target, call: read }, wslMeetings.get(session) ?? {}, tab.lastSessionId);
+              const live = new Relay({ get started() { return control.connected }, target: relay.target, call: read }, wslMeetings.get(session) ?? {}, tab.lastSessionId);
               relays.set(session, live);
               Object.defineProperty(control, 'recipient', { get: () => live.recipient(tab.workspaceProfileId) });
             } else relays.set(session, relay);

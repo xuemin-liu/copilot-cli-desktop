@@ -26,8 +26,10 @@ import type {
 } from './git-types.js'
 import { detectApprovalPrompt } from './approval-heuristic.js'
 import type { PtySession } from './pty-session.js'
+import type { PromptDraft } from './session-name-sync.js'
 import {
   heldKeysText,
+  notesRequestChecks,
   type NotesRequestState,
   pasteLanded,
   runNotesRequestSubmit,
@@ -41,6 +43,7 @@ import {
 import {
   projectTools,
   toolWindows,
+  writeAppLog,
   wsl,
 } from './main.js'
 import {
@@ -81,6 +84,7 @@ import {
 } from './main-tool-windows.js'
 import { quoteTrust } from './main-file-tabs.js'
 import {
+  WSL_PROMPT_FRESH_MS,
   wslGitQuestionRelays,
   type WslPromptRelay,
   wslPromptRelays,
@@ -200,7 +204,7 @@ export function hasActiveReservedTurn(tabId: string): boolean {
 /** Capture the conversation before any async Git reads and recheck the very same one through Enter. */
 export function gitNotesReadiness(
   tabId: string, session: PtySession, isActiveOwner: () => boolean, mode: 'notes' | 'inline' | 'cli-only' = 'notes',
-): (pasted?: string) => NotesRequestState {
+) {
   const question = mode !== 'notes'
   const recipientId = tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId ?? null
   let clearedTranscript = false
@@ -211,15 +215,19 @@ export function gitNotesReadiness(
       ? other?.session === session ? { draft: other.draft, trust: other.trust } : undefined
       : { draft: promptDrafts.get(tabId), trust: quoteTrust.get(session) }
   }
-  return (pasted?: string): NotesRequestState => {
+  return (pasted?: string, proof?: NotesRequestState['wslProof']): NotesRequestState => {
     const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
     const draft = input()?.draft
     const linuxQuestion = question && !!tab?.wslDistro
+    const inline = linuxQuestion && mode === 'inline'
+    const verified = inline && proof === 'idle'
     const sameRecipient = sameSessionRecipient(tabId, session, recipientId)
     // Only rely on the WSL reader's more permissive transcript handling with the Linux idle log guard.
     const status = linuxQuestion ? wslPromptRelays.get(session)?.status : null
-    const composer = linuxQuestion && (status?.idle === false || session.settledCopilotPrompt !== (pasted ? 'draft' : 'empty'))
-      ? null : (status?.idle ? session.wslPasteComposer : null) ?? session.composer
+    const blocked = linuxQuestion && (status?.idle === false || session.settledCopilotPrompt !== (pasted ? 'draft' : 'empty'))
+    // The extra proof requires a fully idle frame. Ordinary questions also accept known local-command redraws.
+    const composer = blocked ? null : verified ? session.wslPasteComposer
+      : (status?.idle ? session.wslPasteComposer : null) ?? session.composer
     const activeOwner = isActiveOwner()
     const turnRunning = tab?.cli || tab?.wslDistro ? session.screenActivity === 'working' || session.screenActivity === 'approval-needed'
       : session.activity !== 'idle' && session.activity !== null
@@ -255,7 +263,8 @@ export function gitNotesReadiness(
       draftQuiet: draft?.quiet() === true,
       beforeFirstEnter: draft?.beforeFirstEnter === true,
       approvalPending: draft?.approvalPending === true,
-      awaitingConversation: draft?.awaitingConversation === true,
+      // This check belongs to one click. Do not clear the draft's guard for other consumers.
+      awaitingConversation: draft?.awaitingConversation === true && (!verified || draft.explicitResumePending),
       approvalEchoPending: question && !!pasted && session.status === 'approval-needed'
         && (clearedTranscript || detectApprovalPrompt(pasted) || session.copilotApprovalEchoPending),
       dialogOpen,
@@ -263,12 +272,131 @@ export function gitNotesReadiness(
       heldInput: heldInput.has(tabId),
       reservedTurn,
       bridgeReady: mode === 'cli-only' || projectTools().hasGitNotesBridge(tabId),
+      ...(proof && { wslProof: proof }),
     }
   }
 }
 
+type AskChecks = ReturnType<typeof notesRequestChecks>
+type AskProof = NonNullable<NotesRequestState['wslProof']>
+type AskChange = 'gitTab' | 'session' | 'bridge' | 'owner' | 'question' | 'revalidation'
+
+function sameWslQuestionRelay(tabId: string, session: PtySession, relay: WslPromptRelay): boolean {
+  const tab = tabsState.tabs.find(t => t.id === tabId)
+  const location = desktopConfig.profiles.find(p => p.id === tab?.workspaceProfileId)?.wsl
+  return !!tab && !tab.cli && !!location && tab.wslDistro === location.name && relay.target.guid === location.guid
+    && relay.target.root === (tab.wslWorktree?.path ?? location.root) && sameSessionRecipient(tabId, session, relay.sessionId)
+    && wslGitQuestionRelays.get(session) === relay && relay.connected && !wslPromptRelays.get(session)?.meeting
+}
+
+/** Check the tools relay only for two ambiguous states. A fresh log cannot retire an unconfirmed Enter. */
+async function verifyWslQuestion(tabId: string, session: PtySession): Promise<(pasted: boolean) => AskProof> {
+  const relay = wslGitQuestionRelays.get(session)
+  const draft = promptDrafts.get(tabId)
+  const output = sessionOutputSequences.get(tabId)
+  if (wslPromptRelays.get(session)?.status?.idle === false) return () => 'active'
+  if (!relay || !draft || output === undefined || relay.busy) return () => 'unavailable'
+  const revision = draft.revision
+  const started = Date.now()
+  // Arrows in a dismissed approval can leave a possible recall. Only the extra Linux check needs that guard.
+  const current = (pasted: boolean) => sameWslQuestionRelay(tabId, session, relay)
+    && wslPromptRelays.get(session)?.status?.idle !== false && promptDrafts.get(tabId) === draft
+    && !draft.explicitResumePending && !draft.panelMayBeOpen && !draft.mayHaveRecalled
+    && (pasted || (draft.revision === revision && sessionOutputSequences.get(tabId) === output))
+  if (!current(false)) return () => 'changed'
+  const idle = await relay.gitQuestionReadiness()
+  return pasted => {
+    if (idle === null) return 'unavailable'
+    if (!idle) return 'active'
+    const age = Date.now() - started
+    if (age < 0 || age >= WSL_PROMPT_FRESH_MS) return 'expired'
+    // The paste itself changes the draft and output. The input hold and matching echo take over then.
+    return current(pasted) ? 'idle' : 'changed'
+  }
+}
+
+/** Only the inline Ask action can request a one-shot Linux check. The reader for other Git actions stays synchronous. */
+export function wslNoteAskReadiness(tabId: string, session: PtySession, read: ReturnType<typeof gitNotesReadiness>) {
+  let proof: Awaited<ReturnType<typeof verifyWslQuestion>> | undefined
+  let latest: NotesRequestState
+  let refusal: string | undefined
+  const sample = (pasted?: string) => latest = read(pasted, proof?.(pasted !== undefined))
+  const outputQuiet = () => {
+    const lastOutput = sessionLastOutputAt.get(tabId)
+    return lastOutput !== undefined && Date.now() - lastOutput >= MEETING_SETTLE_MS
+  }
+  const record = (stage: 'initial' | 'before-paste' | 'changed' | 'pasted', state: NotesRequestState,
+    checks?: AskChecks, initialFailures?: AskChecks['failed'], change?: AskChange) => {
+    const draft = promptDrafts.get(tabId)
+    const relay = wslPromptRelays.get(session)
+    // Explicit allowlist. In particular never spread a state, frame, relay response or composer into the log.
+    const diagnostic = {
+      stage, failed: change ? [...(checks?.failed ?? []), change] : checks?.failed, initialFailures,
+      screen: session.screenDiagnostic, prompt: session.idleCopilotPrompt, settled: session.settledCopilotPrompt,
+      frameEmpty: session.copilotInputFrame?.empty === true, outputQuiet: outputQuiet(),
+      strict: session.composer?.state ?? null, wsl: session.wslPasteComposer?.state ?? null,
+      workflow: !relay ? 'absent' : !relay.connected ? 'disconnected' : relay.status?.idle === true ? 'idle'
+        : relay.status?.idle === false ? 'active' : relay.awaitingRefresh ? 'stale' : 'unknown',
+      tools: wslGitQuestionRelays.get(session)?.connected === true, proof: state.wslProof ?? 'unused',
+      conversation: draft?.explicitResumePending ? 'explicit' : draft?.awaitingConversation ? 'possible' : 'stable',
+      panel: draft?.panelMayBeOpen === true, panelStillPossible: draft?.panelStillPossible === true,
+      dialog: sessionDialogMayBeOpen(tabId), recalled: draft?.mayHaveRecalled === true,
+      approvalVisible: session.copilotApprovalVisible, approvalOutside: session.copilotApprovalOutsidePrompt,
+      approvalPending: state.approvalPending, draftEmpty: state.draftEmpty, draftQuiet: state.draftQuiet,
+      activeOwner: state.activeOwner, sameRecipient: state.sameRecipient, bridgeReady: state.bridgeReady,
+      reservedTurn: state.reservedTurn, turnRunning: state.turnRunning, heldInput: state.heldInput,
+    }
+    void writeAppLog(`WSL Git note Ask ${JSON.stringify(diagnostic)}`).catch(() => {})
+    if (checks?.reason) refusal = wslQuestionRefusal(state, diagnostic.screen, diagnostic.conversation === 'explicit')
+  }
+  return {
+    read: sample,
+    async initial() {
+      const state = sample()
+      const checks = notesRequestChecks(state)
+      const draft = promptDrafts.get(tabId)
+      if (checks.reason === 'unverified' && checks.failed.every(key => key === 'composer' || key === 'awaitingConversation')
+        && draft && !draft.explicitResumePending && session.idleCopilotPrompt === 'empty'
+        && session.wslPasteComposer?.state === 'empty' && session.copilotInputFrame?.empty && outputQuiet()) {
+        proof = await verifyWslQuestion(tabId, session)
+        const verified = sample()
+        record('initial', verified, notesRequestChecks(verified), checks.failed)
+      } else record('initial', state, checks)
+      return refusal
+    },
+    beforePaste(state: NotesRequestState, checks: AskChecks) { record('before-paste', state, checks) },
+    changed(change: AskChange) {
+      const state = sample()
+      record('before-paste', state, notesRequestChecks(state), undefined, change)
+    },
+    withheld(result: 'changed' | 'pasted') { record(result, latest) },
+    get verifiedDraft() { return latest.wslProof === 'idle' ? promptDrafts.get(tabId) : undefined },
+    get refusal() { return refusal },
+  }
+}
+
+function wslQuestionRefusal(state: NotesRequestState, screen: string, explicit: boolean): string {
+  if (!state.activeOwner || !state.sameRecipient || !state.bridgeReady || !state.acceptsInput)
+    return 'Return to the original Copilot session and its docked Git panel, then retry.'
+  if (state.approvalPending || state.tabStatus === 'approval-needed' || state.sessionStatus === 'approval-needed')
+    return 'Review the pending Copilot approval before retrying.'
+  if (state.turnRunning || state.reservedTurn || state.wslProof === 'active')
+    return 'Copilot is still working. Wait for the turn to finish, then retry.'
+  if (state.inputTransitionPending || state.heldInput) return 'Wait for the current input to reach Copilot, then retry.'
+  if (explicit || state.beforeFirstEnter) return 'Finish selecting the Copilot conversation and check the active session before retrying.'
+  if (state.trustBlocked) return 'Review the folder trust prompt in Copilot before retrying.'
+  if (state.dialogOpen) return 'Close the Copilot menu or dialog with Esc, then retry.'
+  if (!state.draftEmpty || state.composer?.state === 'text') return 'Review the existing Copilot draft. Retry when the prompt is empty.'
+  if (screen === 'activity=submitted') return 'Desktop could not confirm the last Enter. Check that Copilot finished the previous command before retrying.'
+  if (state.wslProof === 'unavailable') return 'Desktop could not verify the WSL conversation. Check the session connection and retry.'
+  if (state.wslProof === 'changed' || state.wslProof === 'expired') return 'The WSL prompt changed or the check expired. Check the active conversation and retry.'
+  if (!state.bracketedPaste) return 'Wait for Copilot to enable multiline paste before retrying.'
+  return 'Wait for an idle, empty Copilot prompt and pause typing for a moment, then retry.'
+}
+
 export const wslQuestionEchoes = new WeakMap<PtySession, {
   digest: string; relay: WslPromptRelay; revision: number; output: number; expires: number
+  verifiedDraft: PromptDraft | undefined
 }>()
 
 /** Outside workflow polling, retire a transcript badge only for the exact question that just finished. */
@@ -276,20 +404,20 @@ export async function checkWslGitQuestionEcho(id: string): Promise<void> {
   const session = managedTabs.get(id)?.session
   const draft = promptDrafts.get(id)
   const pending = session && wslQuestionEchoes.get(session)
-  if (!session || !draft || !pending || pending.relay.busy || Date.now() > pending.expires) return
+  if (!session || !draft || !pending || pending.relay.busy || gitNotesRequests.has(id) || Date.now() > pending.expires) return
   const { relay } = pending
   const output = sessionOutputSequences.get(id)
   if (output === undefined || output <= pending.output || Date.now() - (sessionLastOutputAt.get(id) ?? 0) < MEETING_SETTLE_MS) return
   const unchanged = () => {
     const tab = tabsState.tabs.find(t => t.id === id)
-    const location = desktopConfig.profiles.find(p => p.id === tab?.workspaceProfileId)?.wsl
-    return tab?.status === 'approval-needed' && !tab.cli && location && tab.wslDistro === location.name
-      && relay.target.guid === location.guid && relay.target.root === (tab.wslWorktree?.path ?? location.root)
-      && wslGitQuestionRelays.get(session) === relay && relay.connected && sameSessionRecipient(id, session, relay.sessionId)
+    return tab?.status === 'approval-needed' && sameWslQuestionRelay(id, session, relay)
       && wslQuestionEchoes.get(session) === pending && Date.now() <= pending.expires && sessionOutputSequences.get(id) === output
       && promptDrafts.get(id) === draft && draft.revision === pending.revision && draft.empty && draft.quiet()
-      && !draft.beforeFirstEnter && !draft.awaitingConversation && !draft.panelMayBeOpen && !sessionDialogMayBeOpen(id)
-      && !heldInput.has(id) && !inputTransitionPending(id) && !hasActiveReservedTurn(id) && !wslPromptRelays.get(session)?.meeting
+      // An Ask verified on this draft leaves a possible conversation change set for other consumers.
+      // Only the original receipt can clear its badge. Explicit switches still block the check.
+      && (!draft.awaitingConversation || (pending.verifiedDraft === draft && !draft.explicitResumePending))
+      && !draft.beforeFirstEnter && !draft.panelMayBeOpen && !sessionDialogMayBeOpen(id)
+      && !heldInput.has(id) && !inputTransitionPending(id) && !hasActiveReservedTurn(id)
       && quoteTrust.get(session)?.blocked() === false && projectTools().hasGitNotesBridge(id)
       && session.status === 'approval-needed' && session.screenActivity !== 'working' && session.copilotInputFrame?.empty
       && !session.copilotApprovalVisible && !session.copilotApprovalOutsidePrompt
@@ -307,6 +435,7 @@ export async function checkWslGitQuestionEcho(id: string): Promise<void> {
 export async function submitGitNotesRequest(
   tabId: string, session: PtySession, prompt: string, read: ReturnType<typeof gitNotesReadiness>,
   diff: () => 'same' | 'different', wslQuestion = false,
+  ask?: ReturnType<typeof wslNoteAskReadiness>,
 ): Promise<Awaited<ReturnType<typeof runNotesRequestSubmit>>> {
   const type = (data: string): void => {
     quoteTrust.get(session)?.noteInput(data)
@@ -319,7 +448,8 @@ export async function submitGitNotesRequest(
   const holding = (): boolean => heldInput.get(tabId) === held
   let turn: object | undefined
   const outcome = await runNotesRequestSubmit(prompt, {
-    read,
+    read: ask?.read ?? read,
+    ...(ask && { beforePaste: ask.beforePaste }),
     diff,
     beginHold: () => { heldInput.set(tabId, held) },
     holding,
@@ -330,12 +460,13 @@ export async function submitGitNotesRequest(
       writePromptPaste(tabId, session, sequence)
     },
     writeEnter: () => {
+      const verifiedDraft = ask?.verifiedDraft
       type('\r')
       const draft = promptDrafts.get(tabId)
       draft?.commandOpensNoDialog()
       const relay = digest && wslGitQuestionRelays.get(session)
       if (draft && digest && relay) {
-        wslQuestionEchoes.set(session, { digest, relay, revision: draft.revision,
+        wslQuestionEchoes.set(session, { digest, relay, revision: draft.revision, verifiedDraft,
           output: sessionOutputSequences.get(tabId) ?? 0, expires: Date.now() + 5 * 60_000 })
       }
     },
@@ -354,6 +485,7 @@ export async function submitGitNotesRequest(
       return heldKeysText(held)
     },
   })
+  if (outcome.result === 'changed' || outcome.result === 'pasted') ask?.withheld(outcome.result)
   if (outcome.result !== 'sent') noteTurn(turns => turns.sendWithheld(tabId, turn))
   return outcome
 }

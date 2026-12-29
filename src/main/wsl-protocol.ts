@@ -261,6 +261,8 @@ export type WslRequest =
   | { op: 'profile-check'; worktrees: string[] }
   | { op: 'tools'; cli: SessionCli; sessionId: string | null; bundle: WslToolBundle; launchId?: string }
   | { op: 'desktop-current' }
+  /** One explicit inline Ask. No prompt, watcher, nonce or delivery recovery. */
+  | { op: 'git-question-readiness' }
   | { op: 'meeting'; launchId?: string; sessionId: string | null; cli: SessionCli }
   | { op: 'meeting-changes'; localReview?: LocalReview }
   | { op: 'local-pin'; local: LocalReview }
@@ -346,6 +348,7 @@ interface Responses {
   'profile-check': WslProfileCheck
   tools: WslToolFolder
   'desktop-current': WslDesktopProof
+  'git-question-readiness': Pick<WslPromptStatus, 'identity' | 'idle'> | 'partial' | 'more' | null
   meeting: string
   'prompt-status': WslPromptStatus | 'partial' | 'more' | null
   'meeting-changes': string
