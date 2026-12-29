@@ -674,6 +674,11 @@ export function wslHostFor(profile: WorkspaceProfile, tabForLaunch: () => Deskto
 /** A meeting message for a guest: show commands in place of meeting files, and the file to write its reply to. */
 export function deliverToGuest(seatId: string, delivery: MeetingDelivery): void {
   if (delivery.kind === 'add-dir') return
+  const guest = guestMailbox.seat(seatId)
+  if (guest?.managed && guest.wsl && !meetingHub.isChat(delivery.meetingId)) {
+    guestMailbox.enqueue(seatId, { ...delivery, roundTimeoutMinutes: desktopConfig.meetingRoundTimeoutMinutes })
+    return
+  }
   // Kept as the hub wrote it; the mailbox words it for the guest's channel when `next` hands it out.
   guestMailbox.enqueue(seatId, delivery)
 }

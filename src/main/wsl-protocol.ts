@@ -1,4 +1,5 @@
 import type { DeliveryTarget } from './deliver-pr.js'
+import { normalizeMeetingRoundTimeoutMinutes } from './meeting-settings.js'
 import type { TerminalPullDiscovery, TerminalPullPage, TerminalPullPreview } from './terminal-pr-preview-types.js'
 import type { ForgePullEvidenceSnapshot } from './pr-forge-evidence.js'
 import type { PrVerificationMode } from './pr-verification.js'
@@ -60,6 +61,16 @@ export interface PullCheck {
 }
 
 export const MAX_LINUX_REVIEW_STEPS = 12
+
+/** One limit across all source reads. The hub times out first so it can report
+ * missing replies. Retain the old ten-minute window for short rounds, then
+ * allow one minute for a late reply and one more for the worker to respond. */
+export function linuxMeetingBudget(request: Extract<WslRequest, { op: 'reviewer-turn' }>) {
+  if (request.turn.mode !== undefined && request.turn.mode !== 'meeting') return null
+  const roundMinutes = normalizeMeetingRoundTimeoutMinutes(request.roundTimeoutMinutes)
+  const workerMs = (Math.max(10, roundMinutes) + 1) * 60_000
+  return { workerMs, hostMs: workerMs + 60_000 }
+}
 
 export interface LinuxReviewTurn {
   hostHead?: string
@@ -276,7 +287,7 @@ export type WslRequest =
   | { op: 'pull-check'; pull: LinuxPull; inspect?: boolean; metadata?: boolean; handoff?: boolean; advancedFrom?: string; checkMerge?: boolean }
   | { op: 'workflow-pull-check'; pull: LinuxPull }
   | { op: 'pull-publish'; pull: LinuxPull; actor: string; body: string }
-  | { op: 'reviewer-turn'; turn: LinuxReviewTurn }
+  | { op: 'reviewer-turn'; turn: LinuxReviewTurn; roundTimeoutMinutes?: number }
   | { op: 'reviewer-close' }
   | { op: 'review-revision'; deliveryBranch?: string; meeting?: boolean }
   | { op: 'clis' }

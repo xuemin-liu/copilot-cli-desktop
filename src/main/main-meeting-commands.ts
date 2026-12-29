@@ -1048,7 +1048,8 @@ export function meetingStatus(partyId: string): string {
     ? `round ${view.round}, ${view.vote ? 'a close vote ' : ''}past the limit of ${view.maxRounds}`
     : `round ${view.round} of at most ${view.maxRounds}`
   const stage = view.coWork && view.stage === 'reviewing' && !view.vote ? (view.discussing ? 'discussion' : 'working') : view.stage
-  return `${view.coWork ? 'Co-work meeting' : 'Meeting'} ${view.id}: you are the ${current!.role}; ${rounds}, ${stage}${view.vote ? ' (vote)' : ''}; ${view.participants.length} ${view.coWork ? 'attendee(s)' : 'reviewer(s)'}. ${meetingWaitingOn(view, partyId)}`
+  const waiting = meetingWaitingOn(view, partyId, meetingReviewers.forMeeting(view.id))
+  return `${view.coWork ? 'Co-work meeting' : 'Meeting'} ${view.id}: you are the ${current!.role}; ${rounds}, ${stage}${view.vote ? ' (vote)' : ''}; ${view.participants.length} ${view.coWork ? 'attendee(s)' : 'reviewer(s)'}. ${waiting}`
 }
 
 function joinMeetingFromPrompt(tabId: string, request: NonNullable<ReturnType<typeof joinRequest>>, usage: MeetingTurnReader['usage']): void {

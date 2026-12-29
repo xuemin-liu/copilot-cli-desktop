@@ -1513,6 +1513,7 @@ test('a seat that replaces another mid-round gets nothing until the next round',
   const digest = h.to('tab-host').at(-1)!
   assert.equal(digest.kind, 'digest')
   // It was never asked, so it is not reported as silent: one reviewer was asked, and one replied.
+  assert.match(digest.text, /excludes 1 replacement reviewer waiting for the next round/)
   assert.doesNotMatch(digest.text, /No reply in time/)
   assert.doesNotMatch(digest.text, /review late/)
   assert.doesNotMatch(h.files.get(at('K7QF', 'round-1', 'replies.md'))!, /review late/)

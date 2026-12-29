@@ -103,7 +103,7 @@ export class LinuxReview {
  * The worker consumes one complete attachment, so it earns a single full-range page
  * only after stdin, completion, freshness and the outstanding delivery all agree. */
 export async function driveLinuxReviewer(mailbox: GuestMailbox, deps: GuestDeps, guest: GuestSeat, review: LinuxReview | LinuxMeeting,
-  signal: AbortSignal, current: () => boolean, run: (turn: LinuxReviewTurn) => Promise<string>) {
+  signal: AbortSignal, current: () => boolean, run: (turn: LinuxReviewTurn, roundTimeoutMinutes?: number) => Promise<string>) {
   const active = () => !signal.aborted && guest.closed === null && current()
   let changes = '', previous = ''
   while (active()) {
@@ -161,7 +161,8 @@ export async function driveLinuxReviewer(mailbox: GuestMailbox, deps: GuestDeps,
       ...(hostHead ? { hostHead } : {}),
       ...(delivery.deferral ? { deferral: true } : {}),
       ...(chat ? { mode: 'chat', transcript: transcript! }
-        : transcript ? { mode: 'meeting', transcript, earlierPatches, ...(changesRound ? { changesRound } : {}) } : {}) })
+        : transcript ? { mode: 'meeting', transcript, earlierPatches, ...(changesRound ? { changesRound } : {}) } : {}) },
+      delivery.roundTimeoutMinutes)
     if (!pending()) continue
     await validate()
     if (!pending() || mailbox.answer(guest.id) !== delivery) continue

@@ -7,7 +7,8 @@ import { folderChanges } from './meeting-folder-changes.js'
 import { repository } from './test/meeting-repository.js'
 import { copilotFixture } from './test/linux-copilot.js'
 import { LinuxReviewSeat, linuxReviewPin } from './wsl-linux-review.js'
-import { linuxReviewPrompt, reviewArgs, runLinuxReview, type ReviewCommand } from './wsl-review-command.js'
+import { linuxReviewPrompt, linuxReviewReply, reviewArgs, runLinuxReview, type ReviewCommand } from './wsl-review-command.js'
+import { linuxMeetingBudget } from './wsl-protocol.js'
 import { EVIDENCE_RULE } from './meeting-messages.js'
 import { REGRESSION_ATTRIBUTION, REVIEW_DISCOVERY } from './review-guidance.js'
 import { LinuxReview } from './wsl-local-review.js'
@@ -19,6 +20,113 @@ const responder = copilotFixture(String.raw`
   if (!data.changes.includes('+staged') || !data.changes.includes('+working') || !data.changes.includes('+included')) process.exit(1)
   return process.cwd()
 `)
+
+test('Linux review receipts use the complete final line and never count an input echo as a review', () => {
+  const receipt = 'END-11a6b25b-0740-44b5-89b6-a2161f936e4e'
+  const label = 'Receipt: ' + receipt
+  const turn = { kind: 'post', post: 'Review', round: 2, changes: '', replies: '', snapshot: '' } as const
+  for (const mode of [undefined, 'meeting', 'chat', 'pr'] as const) {
+    const prompt = linuxReviewPrompt(mode ? { ...turn, mode } : turn, receipt)
+    const parse = (text: string) => linuxReviewReply(text, receipt, prompt)
+    assert.equal(parse('First\nSecond\n' + receipt + '\n'), 'First\nSecond')
+    assert.equal(parse('READ ["x"]\r\n' + label + '\r\n'), 'READ ["x"]')
+    assert.equal(parse('{"verdict":"findings"}\n' + label), '{"verdict":"findings"}')
+    for (const bad of [prompt, prompt.replaceAll('\n', '\r\n'), prompt.split('\n').slice(-2).join('\n'),
+      prompt.replace(label, receipt), prompt.split('\n').at(-2) + '\n' + receipt,
+      prompt + '\n' + receipt, label + '\n' + label, receipt + '\n' + receipt,
+      'OK\nReceipt: END-old', 'OK\nReceipt:  ' + receipt, 'OK\nreceipt: ' + receipt, 'OK ' + label,
+      'OK\n ' + label, 'OK\n' + receipt + ' extra', label, '\n' + label, '  \n' + receipt, 'OK\n' + label + '\ntrailing']) {
+      assert.throws(() => parse(bad), /Incomplete|Invalid Linux reviewer reply length/)
+    }
+  }
+})
+
+test('meeting and local turns use a bounded late reply window, separate from chat and PR timing', () => {
+  const turn = { kind: 'post', post: 'Review', round: 1, changes: '', replies: '', snapshot: '' } as const
+  for (const [roundTimeoutMinutes, minutes] of [[1, 11], [10, 11], [20, 21], [120, 121], [0, 11], [121, 11], [NaN, 11]] as const) {
+    for (const mode of ['meeting', 'pr', 'chat', undefined] as const) {
+      const request = { op: 'reviewer-turn', turn: mode ? { ...turn, mode } : turn, roundTimeoutMinutes } as const
+      assert.deepEqual(linuxMeetingBudget(request), mode === 'pr' || mode === 'chat' ? null :
+        { workerMs: minutes * 60_000, hostMs: (minutes + 1) * 60_000 })
+    }
+  }
+})
+
+test('20-minute review commands outlive the ten-minute chat and PR limit', linux, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  // Node's mock clock does not advance native AbortSignal.timeout timers.
+  // Put the old CLI limit on the same clock as the worker deadline.
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    const controller = new AbortController()
+    setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), ms)
+    return controller.signal
+  })
+  const cli = copilotFixture("return 'Verified'")
+  const turn = { kind: 'post', round: 1, post: 'Check', replies: '', changes: '', snapshot: '' } as const
+  const signal = new AbortController().signal
+  for (const mode of [undefined, 'meeting', 'chat', 'pr'] as const) {
+    const input = mode ? { ...turn, mode } : turn
+    const budget = linuxMeetingBudget({ op: 'reviewer-turn', turn: input, roundTimeoutMinutes: 20 })
+    const deadline = budget ? performance.now() + budget.workerMs : undefined
+    const reply = runLinuxReview(cli, '/tmp', input, signal, deadline)
+    // Advance after spawn, before the event loop can deliver the child's reply.
+    t.mock.timers.tick(12 * 60_000)
+    if (!mode || mode === 'meeting') assert.equal(await reply, 'Verified')
+    else await assert.rejects(reply, /Linux reviewer command timed out/)
+  }
+})
+
+test('a labelled READ and its follow-up share one Linux worker deadline, then cleanup still works', { ...linux, timeout: 30_000 }, async t => {
+  const repo = await repository()
+  t.after(repo.cleanup)
+  const cli = fixture(String.raw`
+    const input = require('fs').readFileSync(0, 'utf8')
+    const data = JSON.parse(input.split('\n').at(-2))
+    if (data.context.readError) setInterval(() => {}, 5000)
+    else {
+      const emit = event => console.log(JSON.stringify(event))
+      emit({type:'user.message', data:{content:input}})
+      emit({type:'assistant.message', data:{content:'READ ["x"]\n' + input.split('\n').at(-1)}})
+      emit({type:'result', exitCode:0})
+    }
+  `)
+  const seat = new LinuxReviewSeat(repo.folder, repo, async () => cli)
+  t.after(() => seat.close())
+  const path = String(await seat.request({ op: 'reviewer-open', code: null, reviewer: { id: 'one', cli: 'copilot' } }))
+  const limits = t.mock.method(AbortSignal, 'timeout')
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const request = { op: 'reviewer-turn', roundTimeoutMinutes: 20, turn: { mode: 'meeting', kind: 'post', post: 'Check',
+    round: 1, changes: '', replies: '', snapshot: '' } } as const
+  let reached!: (step: number) => void
+  const step = new Promise<number>(resolve => { reached = resolve })
+  const running = seat.request(request, reached)
+  const checked = assert.rejects(running, /Linux reviewer timed out after 21 minutes/)
+  t.mock.timers.tick(12 * 60_000)
+  assert.equal(await Promise.race([step, running]), 1)
+  t.mock.timers.tick(9 * 60_000)
+  await checked
+  assert.ok(!limits.mock.calls.some(call => call.arguments[0] === 600_000), 'meeting lost its deadline on the way to the CLI')
+  t.mock.timers.reset()
+  await seat.close()
+  await assert.rejects(access(path))
+})
+
+test('Antigravity uses the remaining meeting budget without modifying its next invocation', linux, async () => {
+  const command: ReviewCommand = { cli: 'antigravity', program: process.execPath, env: process.env,
+    args: ['-e', String.raw`
+      const input = JSON.parse(require('fs').readFileSync(0, 'utf8')).message.content
+      const response = process.argv[process.argv.indexOf('--print-timeout') + 1] + '\n' + input.split('\n').at(-1)
+      console.log(JSON.stringify({init:{permission_mode:'strict'}}))
+      console.log(JSON.stringify({result:{status:'SUCCESS', num_turns:1, response}}))
+    `, '--', '--print-timeout', '600s'] }
+  const turn = { kind: 'post', post: 'Review', round: 1, changes: '', replies: '', snapshot: '' } as const
+  const signal = new AbortController().signal
+  for (const seconds of [1260, 240]) {
+    const reply = await runLinuxReview(command, '/tmp', turn, signal, performance.now() + seconds * 1000)
+    assert.ok(parseInt(reply) > seconds && parseInt(reply) <= seconds + 30)
+  }
+  assert.equal(await runLinuxReview(command, '/tmp', { ...turn, mode: 'pr' }, signal), '600s')
+})
 
 test('only posts-only Codex meetings run outside Git and keep the read-only sandbox', linux, async t => {
   const repo = await repository()
@@ -64,24 +172,22 @@ test('Linux discovery follows current patches, verified snapshots and source-onl
   assert.doesNotMatch(pr, /run a focused check|temporary reproduction|git merge-base/)
 })
 
-test('Linux meetings include the trusted post and vote deferral rules only when active', linux, async () => {
-  const echo = copilotFixture("return input.split('\\nReceipt: ')[0]")
+test('Linux meetings include the trusted post and vote deferral rules only when active', () => {
   for (const kind of ['post', 'vote'] as const) {
     const turn = { mode: 'meeting', kind, round: 6, post: 'Check', replies: '', changes: '', snapshot: '' } as const
-    const prompt = (deferral: boolean) => runLinuxReview(echo, '/', { ...turn, deferral }, new AbortController().signal)
-    const plain = await prompt(false)
+    const prompt = (deferral: boolean) => linuxReviewPrompt({ ...turn, deferral }, 'END-test')
+    const plain = prompt(false)
     assert.doesNotMatch(plain, /Deferring minor findings is on/)
     assert.match(plain, kind === 'post' ? /For each finding, say what supports it/ : /After OBJECT, name each open item and what supports it/)
     assert.match(plain, /Use source evidence/)
-    assert.match(await prompt(true), kind === 'post' ? /record eligible minor points/ : /you may AGREE/)
+    assert.match(prompt(true), kind === 'post' ? /record eligible minor points/ : /you may AGREE/)
   }
 })
 
-test('the Linux Chat prompt describes a read-only question, discussion and pinned HEAD without a vote or PR verdict', linux, async () => {
-  const echo = copilotFixture("return input.split('\\nReceipt: ')[0]")
+test('the Linux Chat prompt describes a read-only question, discussion and pinned HEAD without a vote or PR verdict', () => {
   for (const kind of ['post', 'discussion'] as const) {
     const turn = { mode: 'chat', kind, round: 2, post: 'Why?', replies: '', changes: '', snapshot: '', hostHead: 'b'.repeat(40) } as const
-    const prompt = await runLinuxReview(echo, '/', turn, new AbortController().signal)
+    const prompt = linuxReviewPrompt(turn, 'END-test')
     assert.match(prompt, /read-only participant in a Desktop session chat/)
     assert.match(prompt, kind === 'post' ? /Answer the question directly/ : /Discuss the other answers/)
     assert.match(prompt, /project HEAD moved/)
@@ -173,7 +279,8 @@ test('Copilot can read many files without spending the reply budget on tool resu
 test('Copilot rejects incomplete input, stale receipts and unsuccessful or malformed event streams', linux, async () => {
   const turn = { kind: 'post', round: 1, post: 'private-text', replies: '', changes: '', snapshot: 'a'.repeat(64) } as const
   const signal = new AbortController().signal
-  const stale = await runLinuxReview(copilotFixture('return receipt'), '/tmp', turn, signal)
+  const stale = 'END-11a6b25b-0740-44b5-89b6-a2161f936e4e'
+  await assert.rejects(runLinuxReview(copilotFixture('return receipt'), '/tmp', turn, signal), /Incomplete/)
   const run = (events: string) => runLinuxReview(fixture(String.raw`
     const input = require('fs').readFileSync(0, 'utf8')
     const receipt = input.split('\nReceipt: ').at(-1)
@@ -234,7 +341,10 @@ for (const linked of [false, true]) test('Linux private review without a remote,
     assert.equal(git(dir, 'rev-parse', 'HEAD').trim(), pin.head)
     assert.equal(git(dir, 'branch', '--show-current'), '')
     assert.equal(await readFile(join(dir, 'login.cfg'), 'utf8'), 'retry = 1\n')
-    assert.equal(await seat.request({ op: 'reviewer-turn', turn }), dir)
+    const limits = t.mock.method(AbortSignal, 'timeout')
+    assert.equal(await seat.request({ op: 'reviewer-turn', turn, roundTimeoutMinutes: 20 }), dir)
+    assert.ok(!limits.mock.calls.some(call => call.arguments[0] === 600_000), 'local review lost its deadline on the way to the CLI')
+    limits.mock.restore()
   }
   assert.equal(dirs.size, 2)
   assert.equal(repo.git('worktree', 'list', '--porcelain'), list)
@@ -253,7 +363,7 @@ for (const linked of [false, true]) test('Linux private review without a remote,
   const dir = String(await cancelled.request({ ...open, local: fresh }))
   const freshChanges = await folderChanges(root, repo, fresh)
   const running = cancelled.request({ op: 'reviewer-turn', turn: { ...turn, snapshot: fresh.snapshot, changes: freshChanges } })
-  const stopped = assert.rejects(running)
+  const stopped = assert.rejects(running, /Linux reviewer stopped/)
   await new Promise(done => setTimeout(done, 100))
   await cancelled.close()
   await stopped

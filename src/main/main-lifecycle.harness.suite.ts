@@ -220,7 +220,7 @@ export interface Harness {
   wslHost(profileId: string, tabId: string, root?: string, intent?: WslReviewIntent): import('./wsl-meeting.js').WslHost
   reviewerTrust(prompt: string, active: boolean): Promise<number>
   startWslReviewer(profileId: string, tabId: string, snapshot?: string, worker?: 'dirty-checkout' | (() => Promise<void>)): Promise<{
-    id: string; close(): void; join(): void; state(): { stage: string; lifecycle: string; tabId: string | null; error: string | null; notice: string | null }
+    id: string; close(): void; join(): void; state(): { stage: string; lifecycle: string; tabId: string | null; error: string | null; notice: string | null; roundTimeoutMinutes?: number }
   }>
   scheduleBeforeRestore(projectId: string, cli: 'codex' | 'copilot', cancel?: boolean): Promise<void>
   runOnceSchedule(projectId:string):Promise<{status:string;history:{result:string;sessionId?:string}[]}>
@@ -1617,11 +1617,12 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           reserveWslRemoval(guid, path) { return wsl.reservations.reserve(guid, path, true); },
           wslFacts: profileId => ({ worktrees: wslSessionWorktrees(profileId), busy: wslFolderActivity(profileId) }),
           async startWslReviewer(profileId, tabId, snapshot, worker) {
-            let openReviewer;
+            let openReviewer, roundTimeoutMinutes;
             if (!snapshot) wsl.reviewer = () => ({
               closed: false,
               async call(request, beforeSend) {
                 beforeSend?.();
+                if (request.op === 'reviewer-turn') roundTimeoutMinutes = request.roundTimeoutMinutes;
                 if (worker && request.op === 'reviewer-open') return '/tmp/copilot-local-review-abcdef';
                 if (worker === 'dirty-checkout' && request.op === 'reviewer-turn') throw new Error('The private Linux checkout was modified.');
                 if (worker && request.op === 'reviewer-close') {
@@ -1652,7 +1653,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               id: group.id, close: () => relay.close(),
               state() {
                 const current = group.seats.get('one') ?? seat;
-                return { stage: group.stage, lifecycle: current.lifecycle, tabId: current.tabId, error: current.error, notice: group.notice };
+                return { stage: group.stage, lifecycle: current.lifecycle, tabId: current.tabId, error: current.error, notice: group.notice, roundTimeoutMinutes };
               },
               join() { openReviewer() },
             };

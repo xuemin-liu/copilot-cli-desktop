@@ -69,7 +69,8 @@ export function localReviewProvider() {
       return { role: 'assistant', content: null, tool_calls: [{ id: 'local-check', type: 'function',
         function: { name: 'bash', arguments: JSON.stringify({ command, mode: 'sync', initial_wait: 120, description: 'Check the disposable local review' }) } }] }
     }
-    const match = /\n(\{.*\})\nReceipt: (END-[\da-f-]{36})\s*$/.exec(text)
+    // Copy the same labelled line that live reviewers return.
+    const match = /\n(\{.*\})\n(Receipt: END-[\da-f-]{36})\s*$/.exec(text)
     if (!match || used.has(match[2])) return
     const turn = JSON.parse(match[1])
     const { changes, snapshot } = turn

@@ -161,6 +161,12 @@ test('messages start with the desktop marker and put model text only below the s
   assert.match(digest, /COPILOT_DESKTOP_MEETING_HELPER" round -File/)
 })
 
+test('a replacement waiting for the next round does not imply a completed zero-reviewer review', () => {
+  const digest = digestMessage({ id: 'K7QF', round: 1, vote: false, folder: 'meeting', late: [], replies: [] })
+  assert.match(digest, /No reviewers remained.*new round/)
+  assert.doesNotMatch(digest, /0 of 0/)
+})
+
 test('only review posts with attached changes ask reviewers to trace the patch', () => {
   const message = { id: 'K7QF', round: 2, folder: 'meeting', topic: 'Review', host: { title: 'host', folder: null },
     post: 'Check', previousReplies: true, joinedLate: false, hasChanges: true }

@@ -57,7 +57,9 @@ for (const cli of ['copilot', 'codex', 'claude', 'antigravity'] as const) test('
   revision = 'e'.repeat(40)
   await h.request('desktop:session-chat-action', tab, { type: 'send', text: 'Second question', round: 1, chatId: first.id })
   await waitFor(chat, result => result?.stage === 'ready' && result.round === 2, 'follow-up Linux answer')
-  const turn = calls.filter(c => c.op === 'reviewer-turn').at(-1)?.turn
+  const request = calls.filter(c => c.op === 'reviewer-turn').at(-1)
+  assert.ok(request && !('roundTimeoutMinutes' in request))
+  const turn = request.turn
   assert.equal(turn?.mode, 'chat')
   assert.equal(turn.hostHead, revision)
   assert.equal(turn.changes, '')
@@ -118,7 +120,7 @@ test('clearing manual grants leaves configured WSL reviewers running before and 
   for (const joined of [false, true]) await fixture(async h => {
     const project = createWorkspaceProfile({ name: 'Ubuntu', guid: '11111111-2222-3333-4444-555555555555', root: '/home/u/repo' }, 'default', 'continue')
     h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [project], activeProfileId: project.id,
-      reviewerEntries: [{ id: 'one', cli: 'copilot' }] }, EMPTY_COPILOT_CAPABILITIES)
+      meetingRoundTimeoutMinutes: 20, reviewerEntries: [{ id: 'one', cli: 'copilot' }] }, EMPTY_COPILOT_CAPABILITIES)
     h.createTestWindow()
     h.windowFor().emit('show')
     h.stubWsl(() => ({ problem: 'origin' }), path => path)
@@ -129,7 +131,7 @@ test('clearing manual grants leaves configured WSL reviewers running before and 
       await waitFor(review.state, s => s.stage === 'starting' && s.lifecycle === 'starting', 'Linux reviewer started')
       if (joined) {
         review.join()
-        await waitFor(review.state, s => s.lifecycle === 'joined', 'Linux reviewer joined')
+        await waitFor(review.state, s => s.lifecycle === 'joined' && s.roundTimeoutMinutes === 20, 'Linux reviewer received round timeout')
       }
       const before = review.state()
       await h.requestSettings('desktop-settings:clear-meeting-permissions')

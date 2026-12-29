@@ -624,7 +624,7 @@ export async function launchLinuxReviewer(group: MeetingReviewerGroup, seat: Mee
   if (error) throw new Error(error)
   guestMailbox.joined(guest)
   void driveLinuxReviewer(guestMailbox, guestDeps, guest, review, signal, current,
-    turn => client.call({ op: 'reviewer-turn', turn })).catch(failed)
+    (turn, roundTimeoutMinutes) => client.call({ op: 'reviewer-turn', turn, ...(roundTimeoutMinutes !== undefined ? { roundTimeoutMinutes } : {}) })).catch(failed)
 }
 
 /** How long a meeting message may wait to be typed into a hidden Copilot reviewer before its seat counts as lost. */

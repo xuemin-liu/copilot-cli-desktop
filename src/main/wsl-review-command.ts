@@ -78,7 +78,8 @@ async function execute(command: ReviewCommand, cwd: string, input: string, signa
     signal.addEventListener('abort', stop, { once: true })
     child.once('close', code => {
       signal.removeEventListener('abort', stop)
-      if (code !== 0 || error || !flushed || signal.aborted) reject(new Error(signal.aborted ? failure : error || failure))
+      if (signal.aborted) reject(new Error(signal.reason?.name === 'TimeoutError' ? 'Linux reviewer command timed out.' : 'Linux reviewer stopped.'))
+      else if (code !== 0 || error || !flushed) reject(new Error(error || failure))
       else if (copilot) {
         const result = copilot.finish(size)
         if (result.error) reject(new Error(result.error))
@@ -228,16 +229,42 @@ export function linuxReviewPrompt(turn: LinuxReviewTurn, receipt: string): strin
       ...(turn.hostHead ? ['The host HEAD has moved. Your checkout and READ remain at context.head. Report that you cannot verify the new commit.'] : []),
       'Use source evidence. You cannot execute checks. Read the topic and earlier posts in transcript and compare patches by round. Report missing context.',
     ] : []),
-    task, 'Return your answer as plain text. Append the receipt below the data on a separate final line.',
+    task, 'Return your answer as plain text. Copy the final Receipt line exactly on its own line after your answer. Do not repeat the input.',
     JSON.stringify(turn), 'Receipt: ' + receipt,
   ].join('\n')
 }
 
-export async function runLinuxReview(command: ReviewCommand, cwd: string, turn: LinuxReviewTurn, signal: AbortSignal): Promise<string> {
+export function linuxReviewReply(text: unknown, receipt: string, prompt: string): string {
+  const answer = typeof text === 'string' ? text.trimEnd() : ''
+  const end = answer.lastIndexOf('\n')
+  const line = answer.slice(end + 1)
+  const labelled = line === 'Receipt: ' + receipt
+  const reply = answer.slice(0, end).trim()
+  // Copying the input would also copy the correctly labelled final line.
+  const dataEnd = prompt.lastIndexOf('\n')
+  const data = prompt.slice(prompt.lastIndexOf('\n', dataEnd - 1) + 1, dataEnd)
+  if (end < 0 || (!labelled && line !== receipt) || reply.includes(receipt) || reply.endsWith(data)) {
+    throw new Error('Incomplete Linux reviewer response. Could not verify the final receipt. Retry for a fresh round.')
+  }
+  if (!reply || reply.length > MAX_MEETING_REPLY_CHARS) throw new Error('Invalid Linux reviewer reply length. Retry the review.')
+  return reply
+}
+
+export async function runLinuxReview(command: ReviewCommand, cwd: string, turn: LinuxReviewTurn, signal: AbortSignal, deadline?: number): Promise<string> {
   const receipt = 'END-' + randomUUID()
   const prompt = linuxReviewPrompt(turn, receipt)
   const input = command.cli === 'antigravity' ? JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n' : prompt
-  const output = await execute(command, cwd, input, AbortSignal.any([signal, AbortSignal.timeout(600_000)]))
+  // A meeting already has a deadline shared with its Git checks and READ
+  // steps. PRs and chats retain a separate ten-minute timeout per invocation.
+  const limit = deadline === undefined ? AbortSignal.any([signal, AbortSignal.timeout(600_000)]) : signal
+  if (deadline !== undefined && command.cli === 'antigravity') {
+    // Keep the CLI watchdog outside the worker deadline for a precise error.
+    const args = [...command.args]
+    const index = args.indexOf('--print-timeout')
+    if (index >= 0) args[index + 1] = Math.max(0, Math.ceil((deadline - performance.now()) / 1000)) + 30 + 's'
+    command = { ...command, args }
+  }
+  const output = await execute(command, cwd, input, limit)
   let text: unknown
   try {
     text = command.cli === 'copilot' ? output.out : answer(command.cli, output.out)
@@ -245,10 +272,5 @@ export async function runLinuxReview(command: ReviewCommand, cwd: string, turn: 
     // Never forward provider output or a JSON parser's excerpt of private data.
     throw new Error(failure)
   }
-  if (typeof text !== 'string' || !text.trimEnd().endsWith('\n' + receipt)) {
-    throw new Error('Incomplete Linux reviewer response. Could not verify the final receipt. Retry for a fresh round.')
-  }
-  const reply = text.trimEnd().slice(0, -receipt.length).trim()
-  if (!reply || reply.length > MAX_MEETING_REPLY_CHARS) throw new Error('Invalid Linux reviewer reply length. Retry the review.')
-  return reply
+  return linuxReviewReply(text, receipt, prompt)
 }

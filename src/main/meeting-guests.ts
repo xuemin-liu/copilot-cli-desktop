@@ -2,7 +2,7 @@ import { localSnapshotId, type LocalReview } from '../../resources/pr-workflows/
 import { LocalReviewDelivery, validLocalReview, type NativeReader, type ReviewRound } from './local-review-delivery.js'
 import { createHash, randomBytes } from 'node:crypto'
 import { join } from 'node:path'
-import { cleanRole, CO_WORK_SCOPE, MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS, MEETING_HELPER_COMMAND, roundPaths } from './meeting-messages.js'
+import { cleanRole, CO_WORK_SCOPE, MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS, MEETING_HELPER_COMMAND, meetingHeaderEnd, roundPaths } from './meeting-messages.js'
 import { GUEST_QUIET_MS, type GuestContact } from './meeting-contact.js'
 import type { MeetingDelivery, MeetingTimers } from './meeting.js'
 import type { GrantOutcome } from './meeting-grants.js'
@@ -1077,7 +1077,27 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       if (seat.closed !== null) return { ok: true, message: mailbox.closing(seat) }
       // Nobody is listening: leave the next message for the call that is.
       if (signal?.aborted) return { ok: true, message: nothingYet() }
-      return { ok: true, message: mailbox.read(seat.id) ?? nothingYet() }
+      const message = mailbox.read(seat.id) ?? nothingYet()
+      // A departure shortens the waiting list without adding a reply. The
+      // digest counts current participants, not the configured reviewer list.
+      if (seat.kind === 'host') {
+        const group = deps.reviewRound?.(seat.meetingId)?.group
+        const missing = group?.configuredSeatIds.flatMap(id => {
+          const reviewer = group.seats.get(id)
+          if (!reviewer) return ['dismissed reviewer']
+          // A retry has no participant in the hub until it joins.
+          const retrying = group.stage === 'active' && reviewer.lifecycle === 'starting'
+          return reviewer.lifecycle === 'left' || reviewer.lifecycle === 'failed' || retrying
+            ? [`${cleanGuestName(reviewer.label) || 'Reviewer'} (${reviewer.lifecycle})`] : []
+        })
+        if (missing?.length) {
+          const status = via === 'mcp' ? 'meeting_status' : 'status'
+          const warning = `\nUnavailable reviewers: ${missing.join(', ')}. Check ${status} for details before counting coverage.`
+          const end = meetingHeaderEnd(message)
+          return { ok: true, message: message.slice(0, end) + warning + message.slice(end) }
+        }
+      }
+      return { ok: true, message }
     }
     case 'reply': {
       const text = typeof fields.text === 'string' ? fields.text : ''
@@ -1437,9 +1457,9 @@ function hostCommandSwaps(via: GuestChannel, wsl: boolean, native = false): Arra
  */
 export function guestMessage(text: string, folder: string, round: number, reply: GuestReplyTarget | null): string {
   const via = reply?.via ?? 'helper'
-  const separator = text.indexOf('\n-----\n')
-  let header = separator === -1 ? text : text.slice(0, separator)
-  const body = separator === -1 ? '' : text.slice(separator)
+  const end = meetingHeaderEnd(text)
+  let header = text.slice(0, end)
+  const body = text.slice(end)
   const swaps: Array<[string, string]> = [[roundPaths(folder, 1).transcript, guestMaterialRef(via, 'transcript', round)]]
   for (let index = round; index >= 1; index--) {
     const paths = roundPaths(folder, index)
