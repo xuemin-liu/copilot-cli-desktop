@@ -185,13 +185,24 @@ test('bridge respects Claude managed/project policy, untrusted workspace, and ag
     await mkdir(claudeHome, { recursive: true })
     await mkdir(agyHome, { recursive: true })
 
+    let trusted = false
     const bridge = new CliStatuslineBridge(userData, () => {}, {
       findNode: async () => process.execPath,
-      claudeTrusted: async () => true,
+      claudeTrusted: async () => trusted,
       managedClaudeSettingsPath: () => managedPath,
     })
     await bridge.start()
     try {
+      // A folder the person has not trusted in Claude gets nothing injected.
+      const resUntrusted = await bridge.prepareSpawn({
+        tabId: 't0', cli: 'claude', cwd, contextKey: 'c1',
+        env: { ...process.env, CLAUDE_CONFIG_DIR: claudeHome },
+        helpText: '--settings', existingArgs: [],
+      })
+      assert.equal(resUntrusted.prepared, null)
+      assert.equal(resUntrusted.skipReason, 'untrusted-workspace')
+      trusted = true
+
       // Managed allowManagedHooksOnly blocks injection.
       await writeFile(managedPath, JSON.stringify({ allowManagedHooksOnly: true }))
       const resManaged = await bridge.prepareSpawn({

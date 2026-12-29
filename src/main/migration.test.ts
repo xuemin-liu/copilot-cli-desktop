@@ -978,6 +978,8 @@ test('project files require a mapping and executable project hooks require Tools
 test('invalid JSONC and dangerous keys fail without changing destination', async (t) => {
   const { target } = await fixture(t)
   assert.throws(() => portableSettings(Buffer.from('{"model":'), []), /Invalid JSON/)
+  for (const key of ['constructor', 'prototype'])
+    assert.throws(() => portableSettings(Buffer.from(`{"footer":{"${key}":{}}}`), []), /Unsupported configuration key/, key)
   const data = archive(fileEntry('copilot/settings.json', 'settings', Buffer.from('{"model":"new"}')))
   await put(join(target.copilot, 'settings.json'), '{broken')
   await assert.rejects(planMigrationImport(data, target, {}, choices), /Invalid JSON/)
@@ -1028,8 +1030,15 @@ test('unsafe Windows paths, secret-store paths and unsupported history are rejec
 })
 
 test('source and destination junctions are refused', async (t) => {
-  const { root, target } = await fixture(t)
+  const { root, source, target } = await fixture(t)
   const outside = join(root, 'outside'); await mkdir(outside)
+  const skills = join(source.copilot, 'skills'), linked = join(skills, 'demo', 'linked')
+  await put(join(skills, 'demo', 'SKILL.md'), 'demo')
+  await symlink(outside, linked, 'junction')
+  await assert.rejects(collectMigration(source, manifest(), new Set(['skills'])), /junction/, 'a link inside a skill')
+  await rm(skills, { recursive: true })
+  await symlink(outside, skills, 'junction')
+  await assert.rejects(collectMigration(source, manifest(), new Set(['skills'])), /junction/, 'the skills folder itself')
   await symlink(outside, join(target.copilot, 'skills'), 'junction')
   await assert.rejects(planMigrationImport(archive(fileEntry('copilot/skills/demo/SKILL.md', 'skills', Buffer.from('new'))), target, {}, choices), /junction/)
   assert.deepEqual(await readdir(outside), [])

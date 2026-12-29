@@ -444,11 +444,11 @@ function wslPrFor(profile: WorkspaceProfile, tabForLaunch: () => DesktopSessionT
         }
         if (!group || tempReviewers.activeForHost(tab.id) !== group || group.projectPath !== project || group.origin !== selected.origin) return failure(closed)
         const result = await advanceGroupTempReviewers(group, group.projectPath, request.head, request.base, request.text, { wsl }).catch(() => null)
-        return result?.ok && current() ? status(group) : failure('Check reviewer status, the round limit and both PR revisions before trying again.')
+        return result?.ok && current() ? status(group) : failure(result?.reason ?? 'Check reviewer status, the round limit and both PR revisions before trying again.')
       }
       if (!group) return failure(closed)
       if (request.action === 'wait') await waitGroupTempReviewers(group, request.seconds, signal)
-      else if (request.action === 'status') group.lastObservedHostSettledKey = tempReviewers.settledStateKey(group)
+      else if (request.action === 'status') group.lastObservedHostSettledKey = tempReviewers.waitStateKey(group)
       else {
         if (!recheck(request, tab.id) && tempReviewers.activeForHost(tab.id) !== group) return failure(closed)
         const result = await finishGroupTempReviewers(group, request.action === 'finish' ? 'approved' : request.action === 'stop' ? 'stopped' : 'round-limit',

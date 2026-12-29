@@ -68,7 +68,7 @@ test('a confirmation is available only during the exact agreed wake, session and
     ['another meeting\'s close', agreedContext({ wake: { meetingId: 'M2', kind: 'agreed', id: 'delivery-1' } })],
     ['another delivery', agreedContext({ wake: { meetingId: 'M1', kind: 'agreed', id: 'delivery-2' } })],
     ['undefined ids', agreedContext({ wake: { meetingId: 'M1', kind: 'agreed' }, journal: { ...journal, deliveryId: undefined } })],
-    ['empty ids', agreedContext({ wake: { meetingId: 'M1', kind: 'agreed', id: '' }, journal: { ...journal, deliveryId: '' } })],
+    ['empty ids', agreedContext({ wake: { meetingId: 'M1', kind: 'agreed', id: '' }, journal: { ...journal, deliveryId: '' }, confirmedDeliveryId: '' })],
     ['expired', agreedContext({ now: FOLLOW_UP_WINDOW_MS })],
   ] as const) assert.equal(confirmations.begin('tab-1', context), null, label)
   assert.equal(confirmations.begin('tab-2', agreedContext()), null, 'another tab cannot request confirmation')

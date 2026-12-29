@@ -150,6 +150,8 @@ export interface DiffNotesProps {
   drafts?: ReturnType<typeof createNoteDrafts>
   items: readonly GitDiffNote[]
   refreshing?: boolean
+  /** The items were read for this diff before, and stay in view while they are read again. */
+  held?: boolean
   canAsk: boolean
   manual?: boolean
   busy?: boolean
@@ -591,7 +593,8 @@ function FoldedCode({ label, rows }: { label: string; rows: NumberedDiffLine[] }
 }
 
 /** The notes in the order of the code, each with its code folded away. A change without an explanation keeps its place. */
-function NotesReading({ rows, items, notes, drafts }: {
+function NotesReading({ root, rows, items, notes, drafts }: {
+  root: RefObject<HTMLElement | null>
   rows: NumberedDiffLine[]
   items: GitDiffNote[]
   notes: DiffNotesProps
@@ -602,11 +605,12 @@ function NotesReading({ rows, items, notes, drafts }: {
     rows.findIndex(row => (side === 'new' ? row.newLine : row.oldLine) === startLine)
   const blocks = [
     ...items.map(note => ({ order: at(note), id: note.id, note, range: note })),
-    ...(notes.refreshing ? [] : missing.map(range => ({ order: at(range), id: `${range.side}:${range.startLine}`, note: null, range }))),
+    ...(notes.refreshing && !notes.held ? [] : missing.map(range => ({ order: at(range), id: `${range.side}:${range.startLine}`, note: null, range }))),
   ].sort((a, b) => a.order - b.order)
   return (
-    <div className="git-reading" role="region" aria-label="Notes without the code">
-      {!items.length && !notes.refreshing && changes > 0 && <p className="git-diff-notice" role="status">No note explains this file yet.</p>}
+    <div ref={root as RefObject<HTMLDivElement | null>} className="git-reading" role="region" aria-label="Notes without the code">
+      {!items.length && (!notes.refreshing || notes.held) && <p className="git-diff-notice" role="status">{changes > 0 ? 'No note explains this file yet.'
+        : 'No changed lines to explain, such as for a renamed file. Turn off Notes only for the details.'}</p>}
       {blocks.map(({ id, note, range }) => note
         ? <div key={id} className="git-reading-block">
           <NoteCard note={note} notes={notes} drafts={drafts} />
@@ -746,7 +750,7 @@ export function GitDiffView({ diff, comments, notes, cursor, onCursor, navigatio
   const dragging = useRef<{ diff: GitDiff; x: number; y: number } | null>(null)
   const captured = useRef(false)
   useEffect(() => {
-    if (!onCursor || !root.current) return
+    if (!onCursor || notesOnly || !root.current) return
     const release = (event: MouseEvent): void => {
       const source = dragging.current
       dragging.current = null
@@ -802,7 +806,7 @@ export function GitDiffView({ diff, comments, notes, cursor, onCursor, navigatio
         {diff.added !== null && <span className="git-diff-added">+{diff.added}</span>}
         {diff.deleted !== null && <span className="git-diff-deleted">−{diff.deleted}</span>}
       </div>
-      {notes && notesOnly ? <NotesReading rows={shown} items={[...anchoredNotes.values()].flat()} notes={notes} drafts={noteDrafts} />
+      {notes && notesOnly ? <NotesReading root={root} rows={shown} items={[...anchoredNotes.values()].flat()} notes={notes} drafts={noteDrafts} />
       : <DiffViewport root={root} rows={shown} navigation={navigation} truncated={cutOff}>
         {shown.map((line, index) => {
           const key = diffCommentKey(line)

@@ -111,7 +111,10 @@ export async function linuxForge(root: string, deps: FolderChangesDeps, request:
       const snapshot = await read(request.metadata === true)
       const result: PullCheck = { pin: { identity, head: snapshot.head, base: snapshot.base, repository: revision.repository },
         snapshot, ...(inspection ? { inspection } : {}),
-        ...(from && (from !== base || snapshot.base !== base) ? { advance: await inspectTargetAdvance(runner, root, from, snapshot) } : {}) }
+        ...(from && (request.checkMerge || from !== base || snapshot.base !== base) ? { advance: await inspectTargetAdvance(runner, root, from, snapshot) } : {}) }
+      if (result.advance && snapshot.pull && revisionChange(snapshot, await originReviewTips(runner, root, origin, snapshot.pull))) {
+        throw new ReviewError('The Linux PR branches moved during the merge check. Verify both tips and try again.')
+      }
       if (Buffer.byteLength(JSON.stringify(result)) > 10 * 1024 * 1024) throw new ReviewError('PR evidence exceeds the Linux review limit.')
       return result
     }

@@ -1288,6 +1288,10 @@ test('Notes only shows the notes in the order of the code, folds the code away a
   assert.match(none, /No note explains this file yet/)
   assert.equal(none.match(/Not explained: /g)!.length, 3)
   assert.doesNotMatch(render([], { refreshing: true }), /Not explained|No note explains/, 'nothing is claimed before the notes are loaded')
+  assert.match(render([first], { refreshing: true, held: true }), /First note.*Not explained: /s, 'what was read before stays in view')
+  const renamed = renderToStaticMarkup(<GitDiffView notesOnly diff={diff('similarity index 100%\nrename from a.ts\nrename to b.ts')} notes={{ items: [], canAsk: true,
+    onAsk: async () => true, onDeleteNote: () => {}, onDeleteQuestion: () => {} }} />)
+  assert.match(renamed, /No changed lines to explain/)
   assert.match(renderToStaticMarkup(<GitDiffView notesOnly diff={diff(text)} />), /git-diff-code/, 'without notes the code stays')
 })
 

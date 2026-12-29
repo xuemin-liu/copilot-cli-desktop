@@ -224,6 +224,8 @@ test('Linux linked delivery, detached meeting history, divergent PR review and v
   base = pull.base
   assert.deepEqual(await advanced(accepted), { ancestry: 'rewritten', merge: 'unknown' }, 'back at the reviewed base after it moved')
   assert.equal(await advanced(pull.base), undefined, 'the reviewed base needs no check')
+  const recheck = await run({ ...handoff, advancedFrom: pull.base, checkMerge: true }) as PullCheck
+  assert.deepEqual(recheck.advance, { ancestry: 'ancestor', merge: 'clean' }, 'a conflict can clear even when the target returns to the original tip')
   base = 'e'.repeat(40)
   assert.deepEqual(await advanced(accepted), { ancestry: 'missing', merge: 'unknown' })
   await assert.rejects(run({ ...handoff, pull: { ...pull, target: { ...target, base: 'other' } } }), /identity/)
