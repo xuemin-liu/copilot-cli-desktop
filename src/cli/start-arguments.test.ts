@@ -1,13 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { START_OPTION_FLAGS, findWorkspaceArgument, flagValue, parseStartArguments } from './start-arguments.js'
+import { parseStartArguments } from './start-arguments.js'
 
-test('start argument helpers share value flags without mistaking values for the workspace', () => {
+test('parseStartArguments does not mistake the value of a flag for the workspace', () => {
   const args = ['--preset', 'full-auto', '--resume-mode', 'continue', 'D:\\work\\project', '--session-id', 'abc']
-  assert.equal(findWorkspaceArgument(args), 'D:\\work\\project')
-  assert.equal(flagValue(args, START_OPTION_FLAGS.preset), 'full-auto')
-  assert.equal(flagValue(args, START_OPTION_FLAGS.resumeMode), 'continue')
-  assert.equal(flagValue(args, START_OPTION_FLAGS.sessionId), 'abc')
   const parsed = parseStartArguments(args)
   assert.equal(parsed.workspace, 'D:\\work\\project')
   assert.equal(parsed.preset, 'full-auto')
@@ -31,7 +27,6 @@ test('parseStartArguments supports --flag=value syntax and defaults when flags a
   assert.equal(parsed.preset, 'read-only')
   assert.equal(parsed.resumeMode, 'auto-resume')
   assert.equal(parsed.sessionId, 'session_01.ok-id')
-  assert.equal(flagValue(['--preset=trusted-directory'], START_OPTION_FLAGS.preset), 'trusted-directory')
 
   const defaults = parseStartArguments([])
   assert.equal(defaults.workspace, undefined)
@@ -39,10 +34,6 @@ test('parseStartArguments supports --flag=value syntax and defaults when flags a
   assert.equal(defaults.resumeMode, 'new')
   assert.equal(defaults.sessionId, null)
   assert.deepEqual(defaults.normalizedOptionArgs, ['--preset', 'default', '--resume-mode', 'new'])
-})
-
-test('findWorkspaceArgument returns undefined when only value flags are present', () => {
-  assert.equal(findWorkspaceArgument(['--preset', 'default', '--session-id', 'abc']), undefined)
 })
 
 test('parseStartArguments rejects unknown flags, missing values, extra positionals, and invalid values', () => {

@@ -7,7 +7,6 @@ import {
   parseCodexRateLimitsResult,
   parseCodexRolloutLine,
   parseCopilotQuotaResult,
-  sanitizeStatusLineTelemetry,
 } from './cli-quota-parse.js'
 import {
   earliestUpcomingQuotaResetMs,
@@ -177,15 +176,4 @@ test('severity thresholds (80/95) and expired-window reset decay work accurately
   assert.equal(formatQuotaReset(PAST_ISO, NOW_MS), 'reset')
   assert.equal(formatQuotaReset(FUTURE_ISO, NOW_MS), 'in 4h')
   assert.equal(earliestUpcomingQuotaResetMs({ claude: expiredSnap }, NOW_MS), null)
-})
-
-test('sanitizeStatusLineTelemetry strips prompt/cwd/transcript fields and keeps only numeric quota', () => {
-  const sanitized = sanitizeStatusLineTelemetry('claude', {
-    cwd: 'C:\\secret\\project',
-    transcript_path: 'C:\\secret\\chat.jsonl',
-    rate_limits: { five_hour: { used_percentage: 42, resets_at: 1796129733 } },
-  })
-  assert.deepEqual(sanitized, {
-    rate_limits: { five_hour: { used_percentage: 42, resets_at: 1796129733 } },
-  })
 })

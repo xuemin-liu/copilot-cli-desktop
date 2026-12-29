@@ -64,9 +64,10 @@ test('WSL selects the raster preview by signature and requires a matching extens
     ['avif', 'image/avif', Buffer.from('\0\0\0\x20ftypavif')],
   ] as const
   await writeFile(join(root, 'guide.md'), '')
-  for (const [format, mime, bytes] of formats) {
+  for (const [index, [format, mime, bytes]] of formats.entries()) {
     const dataUrl = 'data:' + mime + ';base64,' + bytes.toString('base64')
-    for (const [extension] of formats) {
+    // Its own extension, and the one of the next format.
+    for (const extension of [format, formats[(index + 1) % formats.length]![0]]) {
       const name = format + '.' + extension
       await writeFile(join(root, name), bytes)
       const image = await read(root, name)

@@ -27,7 +27,3 @@ test('a link to a line far down draws the lines around it, within the file', () 
   // A line that is not in the file, or not a line number, is no reason to move.
   for (const odd of [0, -4, total + 1, 2.5, Number.NaN]) assert.equal(sourceWindow(total, odd).start, 0, String(odd))
 })
-
-test('the limit can be set, for a caller with other needs', () => {
-  assert.deepEqual(sourceWindow(10, 9, 4), { start: 6, end: 10, note: 'Showing lines 7 to 10 of 10. The file is too long to show all at once; open it in an editor to see the rest.' })
-})

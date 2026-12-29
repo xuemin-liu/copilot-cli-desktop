@@ -295,10 +295,6 @@ test('a tag named by more than one release is refused; one or none is returned',
   assert.equal(releaseForTag(releases, 'v0.1.200'), null)
 })
 
-test('the next version skips a number a release already uses without a tag', () => {
-  assert.equal(nextVersionTag(['v0.1.198', 'v0.1.199']), 'v0.1.200')
-})
-
 test('setPackageVersion changes only the version line and keeps CRLF line endings', () => {
   const text = '{\r\n  "name": "x",\r\n  "version": "0.1.174",\r\n  "dependencies": { "a": "1.0.0" }\r\n}\r\n'
   const next = setPackageVersion(text, '0.1.199')

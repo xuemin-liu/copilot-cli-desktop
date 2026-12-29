@@ -139,7 +139,7 @@ test('a cache move preserves an unmerged checkout, edits, secrets, Git metadata 
   assert.deepEqual(records.slice(1), [{ moved: 'cache' }, { moved: 'node_modules' }])
 })
 
-test('cache selection is bound to the sender, expiring and consumed even on refusal or cancellation', windows, async t => {
+test('cache selection is bound to the sender, expiring and consumed even on refusal or cancellation; removing the worktree or closing the panel cancels an open prompt', windows, async t => {
   const h = await fixture(t)
   if (!h) return
   const ids = await h.select('cache')
@@ -156,6 +156,14 @@ test('cache selection is bound to the sender, expiring and consumed even on refu
   h.state.confirm = async () => false
   assert.equal((await h.move(await h.select('cache'))).reason, 'cancelled')
   assert.equal(h.prompts.length, 1)
+  h.state.confirm = () => h.service.withWorktreeRemoval(h.root, async () => {
+    assert.equal(h.state.locked, false, 'an unanswered prompt does not hold the session guard')
+    await assert.rejects(h.inspect(), /unavailable/)
+    return true
+  })
+  assert.equal((await h.move(await h.select('cache'))).reason, 'cancelled')
+  h.state.confirm = async () => { h.service.unsubscribeAll(1); return true }
+  assert.equal((await h.move(await h.select('cache'))).reason, 'cancelled')
   assert.ok(existsSync(join(h.root, 'cache/deep/data')))
   assert.deepEqual(h.recovered(), [])
 })
@@ -208,21 +216,6 @@ test('links, even zero-byte outside hard links, and process cwd outside the cach
       assert.deepEqual(h.recovered(), [])
     } finally { shell.kill(); await once(shell, 'exit') }
   }
-})
-
-test('worktree removal invalidates an unanswered prompt without waiting on the session guard', windows, async t => {
-  const h = await fixture(t)
-  if (!h) return
-  h.state.confirm = () => h.service.withWorktreeRemoval(h.root, async () => {
-    assert.equal(h.state.locked, false)
-    await assert.rejects(h.inspect(), /unavailable/)
-    return true
-  })
-  assert.equal((await h.move(await h.select('cache'))).reason, 'cancelled')
-  h.state.confirm = async () => { h.service.unsubscribeAll(1); return true }
-  assert.equal((await h.move(await h.select('cache'))).reason, 'cancelled')
-  assert.ok(existsSync(join(h.root, 'cache/deep/data')))
-  assert.deepEqual(h.recovered(), [])
 })
 
 test('after confirmation, inspection is excluded and removal and shutdown drain the session guard', windows, async t => {

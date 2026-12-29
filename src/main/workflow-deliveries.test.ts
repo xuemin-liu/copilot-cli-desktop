@@ -272,22 +272,29 @@ test('restart preserves queued work, blocks uncertain resubmission, and retains 
   } finally { store.close(); await rm(dir, {recursive:true,force:true}) }
 })
 
-test('abrupt exit after committing intent never permits an automatic second submission', async () => {
+test('abrupt exit after committing intent never permits an automatic second submission, of one item or of a batch', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'workflow-crash-'))
   const path = join(dir, 'deliveries.sqlite')
   const moduleUrl = new URL('./workflow-deliveries.js', import.meta.url).href
   try {
-    const script = `import {WorkflowDeliveries} from ${JSON.stringify(moduleUrl)};
+    const script = `import {WorkflowDeliveries,makeDeliveryBatch,deliveryBatchIdentity} from ${JSON.stringify(moduleUrl)};
       const store=new WorkflowDeliveries(process.argv[1]);
       const item=store.enqueue({sessionId:'session',source:'github/1',revision:'r1',scope:'grant',text:'Fix the issue'});
-      store.begin(item.id,()=>true); process.exit(17);`
+      store.begin(item.id,()=>true);
+      const batch=makeDeliveryBatch('${'a'.repeat(40)}',[{source:'github/review/1',version:'${'b'.repeat(64)}'}]);
+      store.begin(store.enqueue({sessionId:'session-batch',scope:'scope',text:'Batch material',batch,...deliveryBatchIdentity(batch)}).id,()=>true);
+      process.exit(17);`
     const result = spawnSync(process.execPath, ['--input-type=module','-e',script,path], { encoding:'utf8', windowsHide:true, timeout:10_000 })
     assert.equal(result.status, 17, result.stderr)
     const restored = new WorkflowDeliveries(path)
     try {
-      const item = restored.list()[0]!
-      assert.equal(item.state, 'uncertain')
-      assert.equal(restored.begin(item.id, () => true), null)
+      const items = restored.list()
+      assert.deepEqual(items.map(item => item.sessionId).sort(), ['session', 'session-batch'])
+      for (const item of items) {
+        assert.equal(item.state, 'uncertain')
+        assert.equal(restored.begin(item.id, () => true), null)
+      }
+      assert.equal(items.find(item => item.sessionId === 'session-batch')!.batch?.members[0]?.source, 'github/review/1')
     } finally { restored.close() }
   } finally { await rm(dir,{recursive:true,force:true}) }
 })
@@ -343,16 +350,4 @@ test('batch replacement is atomic, preserves its reservation, and cannot replay 
     const writer=new DatabaseSync(path)
     try{writer.prepare('UPDATE deliveries SET batch=? WHERE id=?').run('{}',next.id);assert.throws(()=>store.list(),/batch/)}finally{writer.close()}
   }finally{store.close();await rm(dir,{recursive:true,force:true})}
-})
-
-test('a batch committed before abrupt exit restores its membership and uncertain intent',async()=>{
-  const directory=await mkdtemp(join(tmpdir(),'workflow-batch-crash-')),path=join(directory,'journal.sqlite')
-  try{
-    const moduleUrl=new URL('./workflow-deliveries.js',import.meta.url).href
-    const script=`import {WorkflowDeliveries,makeDeliveryBatch,deliveryBatchIdentity} from ${JSON.stringify(moduleUrl)};const journal=new WorkflowDeliveries(process.argv[1]);const batch=makeDeliveryBatch('${'a'.repeat(40)}',[{source:'github/review/1',version:'${'b'.repeat(64)}'}]);const item=journal.enqueue({sessionId:'session',scope:'scope',text:'Batch material',batch,...deliveryBatchIdentity(batch)});journal.begin(item.id,()=>true);process.exit(17);`
-    const result=spawnSync(process.execPath,['--input-type=module','-e',script,path],{encoding:'utf8',windowsHide:true,timeout:10000})
-    assert.equal(result.status,17,result.stderr)
-    const restored=new WorkflowDeliveries(path)
-    try{const item=restored.list()[0]!;assert.equal(item.state,'uncertain');assert.equal(item.batch?.members[0]?.source,'github/review/1');assert.equal(restored.begin(item.id,()=>true),null)}finally{restored.close()}
-  }finally{await rm(directory,{recursive:true,force:true})}
 })

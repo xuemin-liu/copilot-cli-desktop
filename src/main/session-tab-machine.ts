@@ -287,10 +287,6 @@ export function touchTab(state: TabsState, tabId: string, at = Date.now()): Tabs
   }
 }
 
-export function tabsForWorkspace(state: TabsState, workspaceProfileId: string): DesktopSessionTab[] {
-  return state.tabs.filter((tab) => tab.workspaceProfileId === workspaceProfileId)
-}
-
 /**
  * The project the window shows: the active session's own project, so the Git panel, worktree following and new sessions
  * match the session on screen. With no active session the current project stays.

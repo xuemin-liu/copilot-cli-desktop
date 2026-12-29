@@ -57,7 +57,7 @@ test('archives only unchanged Desktop-managed Crew skills and preserves existing
   }
 })
 
-test('provisions every bundled skill across Copilot, Claude, Codex, and Antigravity', async (t) => {
+test('provisions every bundled skill across Copilot, Claude, Codex, and Antigravity, and an edited one no longer counts as installed', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pr-workflow-skills-'))
   t.after(() => rm(root, { recursive: true, force: true }))
 
@@ -69,7 +69,10 @@ test('provisions every bundled skill across Copilot, Claude, Codex, and Antigrav
   }
 
   for (const cli of SESSION_CLIS) {
+    const intact = () => bundledSkillInstalled(cli, BUNDLED_PR_TOOLS, 'review-pr', env, root)
+    assert.equal(await intact(), false, 'not installed yet')
     await provisionPrWorkflowSkillsForCli(cli, BUNDLED_PR_TOOLS, env, root)
+    assert.equal(await intact(), true)
     const { skillsDir } = cliSkillsLocations(cli, env, root)
     for (const skillName of PR_WORKFLOW_SKILL_NAMES) {
       const expected = await readFile(join(BUNDLED_PR_TOOLS, 'skills', skillName, 'SKILL.md'), 'utf8')
@@ -80,6 +83,11 @@ test('provisions every bundled skill across Copilot, Claude, Codex, and Antigrav
       assert.equal(marker.skill, skillName)
       assert.match(marker.sha256, /^[a-f0-9]{64}$/)
     }
+    const installed = join(skillsDir, 'review-pr', 'SKILL.md')
+    await writeFile(installed, '')
+    await provisionPrWorkflowSkillsForCli(cli, BUNDLED_PR_TOOLS, env, root)
+    assert.equal(await readFile(installed, 'utf8'), '', 'provisioning keeps the edit')
+    assert.equal(await intact(), false)
   }
 
   assert.equal(
@@ -87,6 +95,11 @@ test('provisions every bundled skill across Copilot, Claude, Codex, and Antigrav
     join(root, 'gemini-home', 'config', 'skills'),
     'Antigravity uses <gemini>/config/skills',
   )
+  // Without those variables each CLI has its folder in the home folder.
+  assert.deepEqual(SESSION_CLIS.map(cli => [cli, cliSkillsLocations(cli, {}, root).skillsDir]), [
+    ['copilot', join(root, '.copilot', 'skills')], ['claude', join(root, '.claude', 'skills')],
+    ['codex', join(root, '.codex', 'skills')], ['antigravity', join(root, '.gemini', 'config', 'skills')],
+  ])
 })
 
 test('backs up pre-existing unmanaged skills outside skills/, removes stale helper scripts, and preserves later user edits', async (t) => {
@@ -252,23 +265,6 @@ test('allocates suffixed backup paths on repeated unmanaged replacements and sup
   )
   assert.ok((await stat(join(hostHome, '.copilot', 'skills', 'review-and-fix-pr', 'SKILL.md'))).isFile())
   await assert.rejects(stat(join(hostHome, '.claude', 'skills')), { code: 'ENOENT' })
-})
-
-test('a bundled skill that was emptied, edited or removed does not count as installed', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'pr-workflow-skills-intact-'))
-  t.after(() => rm(root, { recursive: true, force: true }))
-  const tools = resolve('resources/pr-workflows'), env = {}
-  for (const cli of SESSION_CLIS) {
-    const intact = () => bundledSkillInstalled(cli, tools, 'review-pr', env, root)
-    assert.equal(await intact(), false, 'not installed yet')
-    await provisionPrWorkflowSkillsForCli(cli, tools, env, root)
-    assert.equal(await intact(), true)
-    const installed = join(cliSkillsLocations(cli, env, root).skillsDir, 'review-pr', 'SKILL.md')
-    await writeFile(installed, '')
-    await provisionPrWorkflowSkillsForCli(cli, tools, env, root)
-    assert.equal(await readFile(installed, 'utf8'), '', 'provisioning keeps the edit')
-    assert.equal(await intact(), false)
-  }
 })
 
 test('every bundled skill ships a SKILL.md and both meeting skills use the correct start options', async () => {

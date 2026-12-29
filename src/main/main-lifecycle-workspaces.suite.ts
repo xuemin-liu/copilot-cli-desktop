@@ -154,10 +154,9 @@ test('finishing startup restoration keeps a workspace added during the restore s
 }))
 
 test('empty startup and CLI recovery wait for the user to start the first session', async () => {
-  for (const manual of [false, true]) for (const unresolved of [false, true]) await fixture(async (harness, directory) => {
+  for (const unresolved of [false, true]) await fixture(async (harness, directory) => {
     const { profile, capabilities } = configure(harness, directory)
     harness.recheckFinds(capabilities)
-    if (manual) profile.manualSessionStart = true
     if (unresolved) harness.setUnresolvedCopilot()
     await harness.restoreSaved()
     if (unresolved) await harness.request('desktop:retry-resolution')

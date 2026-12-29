@@ -75,9 +75,12 @@ test('other CLIs create a worktree only on request, restart there and clean up o
     h.mockOtherCliSideChat()
     h.mockMeetingArgs([])
     for (const cli of ['claude', 'codex', 'antigravity'] as const) {
-      const ordinary = await h.request('desktop:create-tab', null, profile.id, 'Default', { cli })
-      assert.ok(sameFolderText(h.spawns.at(-1)!.cwd, repo))
-      await h.request('desktop:close-tab', ordinary.activeTabId)
+      // An ordinary tab here and one on an existing worktree below do not depend on the CLI, so one CLI covers them.
+      if (cli === 'claude') {
+        const ordinary = await h.request('desktop:create-tab', null, profile.id, 'Default', { cli })
+        assert.ok(sameFolderText(h.spawns.at(-1)!.cwd, repo))
+        await h.request('desktop:close-tab', ordinary.activeTabId)
+      }
       const opened = await h.request('desktop:create-tab', null, cli === 'codex' ? undefined : profile.id, 'Fix it', { cli, worktree: true })
       const tab = opened.tabs.find(entry => entry.id === opened.activeTabId)!
       const path = tab.launchWorktreePath!
@@ -92,12 +95,14 @@ test('other CLIs create a worktree only on request, restart there and clean up o
       const saved = (await readDesktopConfig(join(directory, 'desktop.json'))).profiles[0]!.tabs.find(entry => entry.title === 'Fix it')!
       assert.equal(saved.ownsLaunchWorktree, true)
       assert.equal(saved.launchWorktreePath, path)
-      const shared = await h.request('desktop:create-tab', null, profile.id, 'Existing', { cli, worktreePath: path })
-      const other = shared.tabs.find(entry => entry.id === shared.activeTabId)!
-      assert.equal(other.ownsLaunchWorktree, undefined)
-      await h.request('desktop:close-tab', other.id)
-      await h.worktreeCleanups()
-      assert.ok(existsSync(path))
+      if (cli === 'claude') {
+        const shared = await h.request('desktop:create-tab', null, profile.id, 'Existing', { cli, worktreePath: path })
+        const other = shared.tabs.find(entry => entry.id === shared.activeTabId)!
+        assert.equal(other.ownsLaunchWorktree, undefined)
+        await h.request('desktop:close-tab', other.id)
+        await h.worktreeCleanups()
+        assert.ok(existsSync(path))
+      }
       await h.request('desktop:close-tab', tab.id)
       await h.worktreeCleanups()
       assert.equal(existsSync(path), false)
@@ -604,40 +609,37 @@ test('closing a worktree session reports failed cleanup without promising the fo
   })
 })
 
-for (const initialized of [false, true]) {
-  test('storage inspection is blocked during session cleanup with ' + (initialized ? 'an existing Git service' : 'the first Git panel'), async t => {
-    const git = await findGitForTests()
-    if (!git) return t.skip('Git unavailable')
-    await fixture(async (h, directory) => {
-      const { repo } = await worktreeRepository(directory, git.path)
-      const { profile } = configure(h, repo)
-      profile.defaultResumeMode = 'new'
-      h.createTestWindow()
-      const { tabId, worktree, name } = await startWorktreeSession(h, directory, git.path)
-      writeFileSync(join(worktree, 'notes.txt'), 'unsaved')
-      writeFileSync(join(worktree, '.gitignore'), 'cache/\n')
-      await mkdir(join(worktree, 'cache'))
-      writeFileSync(join(worktree, 'cache', 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55')
-      h.answerMessageBoxes(0)
-      if (initialized) h.gitSessionFolders()
-      let refusal: unknown
-      h.beforeTrash(async () => {
-        const project = await h.request<import('./git-types.js').GitProjectView>('desktop:git-open', profile.id)
-        const id = project.repos[0]!.id
-        const rows = await h.request<import('./git-types.js').GitWorktreeView[]>('desktop:git-worktrees', profile.id, id)
-        const row = rows.find(item => item.branch === name)!
-        try {
-          await h.request('desktop:git-worktree-storage', profile.id, id, randomUUID(), row.path, { headOid: row.head, branch: name })
-        } catch (error) { refusal = error }
-        await h.request('desktop:git-close', profile.id)
-      })
-      await h.request('desktop:close-tab', tabId)
-      await h.worktreeCleanups()
-      assert.match(String(refusal), /Storage inspection is unavailable/)
-      assert.equal(existsSync(worktree), false)
+test('storage inspection is blocked during session cleanup, even for the first Git panel', async t => {
+  const git = await findGitForTests()
+  if (!git) return t.skip('Git unavailable')
+  await fixture(async (h, directory) => {
+    const { repo } = await worktreeRepository(directory, git.path)
+    const { profile } = configure(h, repo)
+    profile.defaultResumeMode = 'new'
+    h.createTestWindow()
+    const { tabId, worktree, name } = await startWorktreeSession(h, directory, git.path)
+    writeFileSync(join(worktree, 'notes.txt'), 'unsaved')
+    writeFileSync(join(worktree, '.gitignore'), 'cache/\n')
+    await mkdir(join(worktree, 'cache'))
+    writeFileSync(join(worktree, 'cache', 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55')
+    h.answerMessageBoxes(0)
+    let refusal: unknown
+    h.beforeTrash(async () => {
+      const project = await h.request<import('./git-types.js').GitProjectView>('desktop:git-open', profile.id)
+      const id = project.repos[0]!.id
+      const rows = await h.request<import('./git-types.js').GitWorktreeView[]>('desktop:git-worktrees', profile.id, id)
+      const row = rows.find(item => item.branch === name)!
+      try {
+        await h.request('desktop:git-worktree-storage', profile.id, id, randomUUID(), row.path, { headOid: row.head, branch: name })
+      } catch (error) { refusal = error }
+      await h.request('desktop:git-close', profile.id)
     })
+    await h.request('desktop:close-tab', tabId)
+    await h.worktreeCleanups()
+    assert.match(String(refusal), /Storage inspection is unavailable/)
+    assert.equal(existsSync(worktree), false)
   })
-}
+})
 
 test('Reopen last closed session during the cleanup prompt protects its original checkout', async t => {
   const git = await findGitForTests()

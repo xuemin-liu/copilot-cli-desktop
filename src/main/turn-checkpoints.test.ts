@@ -139,7 +139,7 @@ test('turning checkpoints off during cleanup cannot recreate a cleared store', a
   assert.equal(existsSync(store.storeDirectory(repo)), false)
 })
 
-test('a turn is snapshotted when its prompt arrives and when the session becomes idle', async (t) => {
+test('a turn is snapshotted when its prompt arrives and when the session becomes idle, so edits in between belong to no turn', async (t) => {
   const made = await rig(t)
   if (!made) return
   const { store, repo, turns, list, errors } = made
@@ -160,25 +160,17 @@ test('a turn is snapshotted when its prompt arrives and when the session becomes
   turns.idle('tab')
   await turns.settled()
   assert.equal((await list()).length, 1)
-  assert.deepEqual(errors, [])
-})
 
-test('edits between turns belong to no turn', async (t) => {
-  const made = await rig(t)
-  if (!made) return
-  const { store, repo, turns, list } = made
-  turns.promptStarted('tab', 'one')
-  turns.idle('tab')
-  await turns.settled()
   writeFileSync(join(repo, 'mine.txt'), 'typed by the person\n')
   turns.promptStarted('tab', 'two')
   await turns.settled()
   writeFileSync(join(repo, 'agent.txt'), 'agent\n')
   turns.idle('tab')
   await turns.settled()
-  const [, second] = await list()
-  assert.equal((await store.fileAt(repo, second!.before!.commit!, 'mine.txt'))?.toString(), 'typed by the person\n', 'already there when the turn started')
-  assert.equal(await store.fileAt(repo, second!.before!.commit!, 'agent.txt'), null)
+  const second = (await list())[1]!
+  assert.equal((await store.fileAt(repo, second.before!.commit!, 'mine.txt'))?.toString(), 'typed by the person\n', 'already there when the turn started')
+  assert.equal(await store.fileAt(repo, second.before!.commit!, 'agent.txt'), null)
+  assert.deepEqual(errors, [])
 })
 
 test('a task the desktop sends starts its turn before the paste, and an aborted send ran no turn', async (t) => {

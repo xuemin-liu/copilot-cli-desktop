@@ -17,7 +17,6 @@ import {
   setTabProcessId,
   setTabSessionId,
   setTabStatus,
-  tabsForWorkspace,
   visibleSessionTabs,
   type NewTabInput,
   type TabsState,
@@ -193,14 +192,6 @@ test('renameTab trims, bounds, and falls back to a default title', () => {
   assert.equal(state.tabs[0]?.title, 'Copilot')
   state = renameTab(state, 'a', 'x'.repeat(200))
   assert.equal(state.tabs[0]?.title.length, 120)
-})
-
-test('tabsForWorkspace filters by workspace profile id', () => {
-  let state: TabsState = EMPTY_TABS_STATE
-  state = createTab(state, { id: 'a', title: 'A', workspaceProfileId: 'ws-1' })
-  state = createTab(state, { id: 'b', title: 'B', workspaceProfileId: 'ws-2' })
-  assert.deepEqual(tabsForWorkspace(state, 'ws-1').map((tab) => tab.id), ['a'])
-  assert.deepEqual(tabsForWorkspace(state, 'ws-2').map((tab) => tab.id), ['b'])
 })
 
 test('reserved reviewer tabs can finish starting above the default while regular tabs are full', () => {

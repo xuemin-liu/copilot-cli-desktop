@@ -14,6 +14,12 @@ export interface PreservedFileResult {
   method: 'moved' | 'copied'
 }
 
+/**
+ * Move an unreadable file aside, or, if the rename fails (for example a
+ * transient share lock), copy it and confirm the copy. Returns the preserved
+ * path only when an independent, verified backup exists; null means the
+ * original must not be replaced.
+ */
 export async function preserveUnreadableFileDetailed(
   filename: string,
   operations: PreserveOperations = { rename, copyFile },
@@ -30,20 +36,6 @@ export async function preserveUnreadableFileDetailed(
   } catch { /* no verified backup */ }
   await rm(preserved, { force: true }).catch(() => undefined)
   return null
-}
-
-/**
- * Move an unreadable file aside, or, if the rename fails (for example a
- * transient share lock), copy it and confirm the copy. Returns the preserved
- * path only when an independent, verified backup exists; null means the
- * original must not be replaced.
- */
-export async function preserveUnreadableFile(
-  filename: string,
-  operations: PreserveOperations = { rename, copyFile },
-  preserved = `${filename}.corrupt-${Date.now()}`,
-): Promise<string | null> {
-  return (await preserveUnreadableFileDetailed(filename, operations, preserved))?.path ?? null
 }
 
 export interface ConfigRecoveryMarkerOptions {

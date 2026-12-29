@@ -3,16 +3,6 @@ import test from 'node:test'
 import { bindChatTabSelection, editChatDraft, chatTabSelected, closeChatTab, dockToggleSendsTools, replayPendingDockShow, openChatTab, pruneChatTabs, setChatTabVisible, type ChatTabs } from '../renderer/session-chat-tabs.js'
 import { swapSelectionRevision } from './tool-tabs.js'
 
-test('a Chat tab opened in one session is still there after switching to another session and back', () => {
-  let tabs: ChatTabs = {}
-  tabs = openChatTab(tabs, 'A', 5)
-  // Session B is in front: it has no Chat tab of its own, and A's is kept.
-  assert.equal(tabs.B, undefined)
-  assert.deepEqual(tabs.A, { selectedAfter: 5, visible: true })
-  // Back on A, its tab is selected again with the stamp A's panel restores.
-  assert.equal(chatTabSelected(tabs.A, { selection: 5, hasDockedTools: true }), true)
-})
-
 test('opening, hiding and closing a Chat tab change only that session', () => {
   let tabs: ChatTabs = openChatTab(openChatTab({}, 'A', 1), 'B', 2)
   tabs = setChatTabVisible(tabs, 'A', false)

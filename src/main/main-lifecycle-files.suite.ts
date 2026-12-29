@@ -22,29 +22,13 @@ import {
   waitFor,
 } from './main-lifecycle.helpers.suite.js'
 
-test('file reveal rejects a syntactically valid but nonexistent session tab', async () => {
-  await fixture(async (harness, directory) => {
-    configure(harness, directory)
-    await assert.rejects(
-      () => harness.request('desktop:reveal-path', 'tab-999', 'C:\\Windows\\notepad.exe'),
-      /Invalid session tab/,
-    )
-  })
-})
-
-test('file reveal rejects paths outside the session workspace', async () => {
+test('file links reveal existing workspace files, report missing targets, and refuse unknown tabs and paths outside', async () => {
   await fixture(async (harness, directory) => {
     configure(harness, directory)
     const state = await harness.createMain()
+    await assert.rejects(() => harness.request('desktop:reveal-path', 'tab-999', 'C:\\Windows\\notepad.exe'), /Invalid session tab/)
     assert.deepEqual(await harness.request('desktop:reveal-path', state.activeTabId, join('..', 'outside.txt')), { ok: false, reason: 'outside-workspace' })
     assert.deepEqual(harness.shellCalls, [])
-  })
-})
-
-test('file links reveal existing workspace files and report missing targets', async () => {
-  await fixture(async (harness, directory) => {
-    configure(harness, directory)
-    const state = await harness.createMain()
     const folder = join(directory, 'folder with spaces')
     const file = join(folder, 'example.txt')
     await mkdir(folder)

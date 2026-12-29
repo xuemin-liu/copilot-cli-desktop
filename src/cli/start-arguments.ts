@@ -94,17 +94,3 @@ export function parseStartArguments(
   ]
   return { workspace, preset, resumeMode, sessionId, normalizedOptionArgs }
 }
-
-export function flagValue(args: readonly string[], name: StartValueFlag): string | undefined {
-  for (let index = 0; index < args.length; index += 1) {
-    const argument = args[index]!
-    if (argument === name) return args[index + 1]
-    if (argument.startsWith(`${name}=`)) return argument.slice(name.length + 1)
-    if (START_VALUE_FLAGS.includes(argument as StartValueFlag)) index += 1
-  }
-  return undefined
-}
-
-export function findWorkspaceArgument(args: readonly string[]): string | undefined {
-  return parseStartArguments(args).workspace
-}

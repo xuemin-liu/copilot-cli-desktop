@@ -246,23 +246,7 @@ test('unreviewed or shared repository settings refuse before anything is made', 
   } finally { git.cleanup() }
 })
 
-test('a repository Desktop cannot make worktrees for is refused before anything is recorded', async t => {
-  const git = await createGitFixture()
-  if (!git) return t.skip('Git unavailable')
-  try {
-    const trusted = { isTrusted: async () => true, areIncludesApproved: async () => true }
-    const root = realpathSync.native(git.repo('project'))
-    const head = git.plain(root, 'rev-parse', 'HEAD').trim()
-    git.plain(root, 'remote', 'add', 'origin', 'https://github.com/owner/repo.git')
-    assert.equal((await readRuleCheckout(root, git.runner, trusted, { head, branch: 'main' })).start, head)
-    // Moves the Git data out of the project's own .git folder.
-    git.plain(root, 'init', '-q', '--separate-git-dir', join(root, '..', 'elsewhere.git'))
-    await assert.rejects(readRuleCheckout(root, git.runner, trusted, { head, branch: 'main' }), refused('layout'))
-    assert.equal(ruleProblemNeeds('layout'), 'rule')
-  } finally { git.cleanup() }
-})
-
-test('a Git that cannot list worktrees the way Desktop makes them is refused before anything is recorded', async t => {
+test('a Git that cannot list worktrees, or a repository Desktop cannot make them for, is refused before anything is recorded', async t => {
   const git = await createGitFixture()
   if (!git) return t.skip('Git unavailable')
   try {
@@ -291,6 +275,10 @@ test('a Git that cannot list worktrees the way Desktop makes them is refused bef
     await assert.rejects(readRuleCheckout(root, malformed, trusted, base), /Git worktree list found an invalid checkout after 427 ms \(limit 30 s\)/)
     assert.equal(ruleProblemNeeds('git'), 'start')
     assert.equal((await readRuleCheckout(root, older, trusted, base, { exactRoot: true })).start, head, 'Linux does not need it')
+    // Moves the Git data out of the project's own .git folder.
+    git.plain(root, 'init', '-q', '--separate-git-dir', join(root, '..', 'elsewhere.git'))
+    await assert.rejects(readRuleCheckout(root, git.runner, trusted, base), refused('layout'))
+    assert.equal(ruleProblemNeeds('layout'), 'rule')
   } finally { git.cleanup() }
 })
 

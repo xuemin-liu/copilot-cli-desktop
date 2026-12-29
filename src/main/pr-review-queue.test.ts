@@ -51,7 +51,7 @@ test('turning the queue on takes no backlog; a new qualifying PR starts once', (
 }))
 
 test('an old PR that the listing missed when the queue was turned on is never taken for a new one', () => fixture(async (h) => {
-  await h.queue.enable('project')
+  assert.equal((await h.queue.enable('project')).repository, 'owner/repo', 'known even with no open PRs')
   // PR 1 was open all along (a page the first listing did not show, say): opened before the queue was on.
   h.open.push(h.pr(1, null, T0 - 86_400_000), h.pr(2))
   await h.queue.tick(); await h.queue.tick()
@@ -133,11 +133,6 @@ test('a changed origin starts nothing until the person asks again', () => fixtur
   await assert.rejects(h.queue.enable('project', 'owner/repo'), /origin is owner\/new/, 'a review of the old repository cannot turn it on')
   await h.queue.enable('project')
   assert.equal(h.queue.views().project!.repository, 'owner/new')
-}))
-
-test('a queue with no open PRs still knows its repository', () => fixture(async (h) => {
-  const state = await h.queue.enable('project')
-  assert.equal(state.repository, 'owner/repo')
 }))
 
 test('a PR asked for before it exists starts when it appears, within the hour', () => fixture(async (h) => {

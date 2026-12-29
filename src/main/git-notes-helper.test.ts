@@ -13,7 +13,6 @@ import { MAX_NOTE_TITLE_CHARS, parseGitNotesRequest } from './git-diff-notes.js'
 import { composeAddDiffNotesPrompt, composeLineQuestionPrompt, composeNoteQuestionPrompt, PROMPT_BUDGET } from './git-prompt.js'
 import { GIT_NOTES_HELPER_PS, GIT_NOTES_HELPER_SH, gitNotesInstructions, gitNotesReplyRequest, handleGitNotesHttpRequest, readBoundedStdin, WSL_GIT_NOTES_GUIDE, type BoundedStdinStream } from './git-notes-helper.js'
 import { sessionBrowserAllowed, wslSessionToolsAllowed } from './session-tools-policy.js'
-import { sessionTaskDecision, type SessionTaskState } from './session-task.js'
 import { parseSessionCommand } from './wsl-session-command.js'
 
 const REQUEST = 'notes-' + 'a'.repeat(32)
@@ -261,29 +260,6 @@ test('Host HTTP /git-notes route enforces POST, authorization, size cap, and pol
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()))
   }
-})
-
-test('reserved-turn collision guard prevents auto-send on an otherwise idle session', () => {
-  const idleState: SessionTaskState = {
-    status: 'running',
-    activity: 'idle',
-    promptVisible: true,
-    preset: 'default',
-    sideChat: false,
-    remote: false,
-    draft: false,
-    recentInput: false,
-    picker: false,
-    dialog: false,
-    typing: false,
-    bracketedPaste: true,
-  }
-  assert.deepEqual(sessionTaskDecision(idleState, false), { result: 'sent' })
-  const reservedTurns = new Set(['tab-1'])
-  const canAutoSend = (tabId: string) => !reservedTurns.has(tabId) && sessionTaskDecision(idleState, false).result === 'sent'
-  assert.equal(canAutoSend('tab-1'), false)
-  reservedTurns.delete('tab-1')
-  assert.equal(canAutoSend('tab-1'), true)
 })
 
 const windowsGuide = '"$env:COPILOT_DESKTOP_GIT_NOTES_GUIDE"'

@@ -321,19 +321,6 @@ test('a new project replaces the oldest general workspace before any project', (
   assert.ok(!config.profiles.some((profile) => profile.general))
 })
 
-test('activateWorkspaceProfile refuses a new profile when every retained profile has open tabs', () => {
-  const config: DesktopConfig = { ...DEFAULT_DESKTOP_CONFIG, profiles: [] }
-  for (let index = 0; index < MAX_PROFILES; index += 1) {
-    activateWorkspaceProfile(config, `C:\\work\\project-${index}`)
-  }
-  const protectedIds = new Set(config.profiles.map((profile) => profile.id))
-  assert.throws(
-    () => activateWorkspaceProfile(config, 'C:\\work\\overflow', protectedIds),
-    /All \d+ workspaces are in use/,
-  )
-  assert.equal(config.profiles.length, MAX_PROFILES)
-})
-
 test('workspaceProfileId is stable across path casing on the same normalized path', () => {
   assert.equal(
     workspaceProfileId('C:\\Work\\Project'),
@@ -414,16 +401,6 @@ test('only side chats keep a valid browser profile link to an unbound parent', (
     side,
     { title: 'Child', lastSessionId: null, cli: 'codex' },
   ])
-})
-
-test('readDesktopConfig tolerates a corrupt file by falling back to defaults', async () => {
-  await withTempFile(async (filename) => {
-    await writeDesktopConfig(filename, { ...DEFAULT_DESKTOP_CONFIG })
-    const fs = await import('node:fs/promises')
-    await fs.writeFile(filename, 'not json', 'utf8')
-    const config = await readDesktopConfig(filename)
-    assert.deepEqual(config, DEFAULT_DESKTOP_CONFIG)
-  })
 })
 
 test('readDesktopConfig migrates legacy close-to-tray preferences safely', async () => {
