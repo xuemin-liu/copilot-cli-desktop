@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { diffFingerprintText } from '../git-diff-lines.js'
+import { GitCommitNotes, type GitCommitNotesDeps } from '../git-commit-notes.js'
 import { GitDiffNotesService, type GitDiffNotesDeps } from '../git-diff-notes.js'
 
 /** Identical staged edits in a small file and beyond the panel's whole-file preview in a large one. */
@@ -49,6 +50,35 @@ export async function summaryAfter(
   const { reviewId } = await request({ action: 'open', targetId: targets[0]!.targetId }) as { reviewId: string }
   await request({ action: 'summary', contextId: reviewId, text: 'What changed' })
   return { outdated: async () => (await service.overview(profileId, 7, repo.id)).summary?.outdated, end: () => service.endSession('session') }
+}
+
+/** Notes on uncommitted changes and on commits, over a real Git service. A session adds them as it does from the chat. */
+export function commitNotes(userData: string, profileId: string, repo: { id: string; folder: string }, reads: Omit<GitCommitNotesDeps,
+  'userData' | 'resolveTab' | 'tabOwner' | 'canAccessSharedTab' | 'sessionExists' | 'sessionFolder' | 'resolveRepoFolder'>) {
+  const deps: GitCommitNotesDeps = {
+    userData, ...reads,
+    resolveTab: () => null, tabOwner: () => null, canAccessSharedTab: () => true, sessionExists: () => true, sessionFolder: () => null,
+    resolveRepoFolder: async () => ({ folder: repo.folder, name: 'project' }),
+  }
+  const working = new GitDiffNotesService(deps)
+  const commits = new GitCommitNotes(deps, working)
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const request = (value: unknown): Promise<any> => commits.handleCliRequest('session', profileId, 'owner', value)
+  const titles = async (notes: GitDiffNotesService, path: string, staged = false) =>
+    (await notes.getFileNotes(profileId, 7, repo.id, path, staged)).notes.map(note => `${note.title} ${note.startLine}-${note.endLine}`)
+  return {
+    async add(path: string, startLine: number, endLine: number, title: string): Promise<void> {
+      const { targets } = await request({ action: 'targets' })
+      const { files } = await request({ action: 'open', targetId: targets.find((target: { kind: string }) => target.kind === 'uncommitted').targetId })
+      const { contextId } = files.find((file: { path: string }) => file.path === path)
+      await request({ action: 'list', contextId })
+      const { added } = await request({ action: 'add', contextId, notes: [{ side: 'new', startLine, endLine, title, body: 'Why' }] })
+      assert.equal(added.length, 1, title)
+    },
+    uncommitted: (path: string, staged = false) => titles(working, path, staged),
+    committed: async (oid: string, path: string) => titles(await commits.prepare(profileId, 7, repo.id, oid, path), path),
+    end: () => commits.endSession('session'),
+  }
 }
 
 export async function checkStagedNotes(

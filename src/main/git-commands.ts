@@ -125,6 +125,12 @@ export function commitDiffTreeArgs(oid: string, firstParent: string | null, path
   return ['--no-literal-pathspecs', ...args, wholeFile ? `--unified=${WHOLE_FILE_CONTEXT}` : '--patch', ...trees, '--', ':(top,literal)' + path, ':(top,exclude,literal)' + path + '/']
 }
 
+/** The renames of a commit, with both names. The other reads of a commit list them as a deleted and an added file. */
+export function commitRenamesArgs(oid: string, firstParent: string): string[] {
+  return ['diff-tree', '-r', '--no-commit-id', '--no-ext-diff', '--no-textconv', '--no-color', '-M', '--diff-filter=R', '--name-status', '-z',
+    commitOid(firstParent), commitOid(oid), '--']
+}
+
 // ---- network ------------------------------------------------------------------------------------------------------------
 
 /** The configured remote names, one per line. */

@@ -116,7 +116,8 @@ export function GitNotesOverview({ profileId, repoId, folder, commit, changeCoun
     return () => clearTimeout(timer)
   }, [automatic, read, refreshKey, reload])
   useEffect(() => window.copilotDesktop.onGitNotesChanged?.(payload => {
-    if (payload.profileId === profileId && payload.repoFolder === folder && payload.commit === commit) setReload({})
+    // All worktrees share the notes of a commit. The event names the folder that saved them first.
+    if (payload.profileId === profileId && payload.commit === commit && (commit || payload.repoFolder === folder)) setReload({})
   }), [profileId, folder, commit])
   const clearSummary = (): void => {
     void window.copilotDesktop.gitNotesClearSummary(profileId, repoId).then(() => {
