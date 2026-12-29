@@ -14,6 +14,7 @@ import { linuxPulls } from './main-wsl-meetings.js'
 import { hasReviewExplanation } from './pr-forge-evidence.js'
 import {
   checkedPause,
+  pauseAdvice,
   requiresReviewStop,
   type ReviewPause,
 } from './pr-review-pause.js'
@@ -31,6 +32,7 @@ import {
 interface Watch {
   round: number
   pending?: Promise<void>
+  checkAgain?: boolean
   nextRead: number
   attempts: number
   timer?: NodeJS.Timeout
@@ -40,15 +42,17 @@ const watches = new WeakMap<TempReviewerGroup, Watch>()
 const delays = [2_000, 10_000, 30_000]
 
 function publish(group: TempReviewerGroup, pause: ReviewPause): void {
+  // A rewrite can be discovered here by a later observation, at admission, or on a refused finish.
+  if (pause.state === 'rewritten') group.obsolete = new ReviewMoved(pauseAdvice(pause), 'verify').notice(false)
   group.pause = group.pause?.conflictSeen ? { ...pause, conflictSeen: true } : pause
   tempReviewers.wakeAll()
   broadcastState()
 }
 
-/** Keep the first refusal for diagnostics. A later observation can replace the live pair, never restore approval. */
+/** Keep the first refusal unless a later observation requires stopping. No observation can restore approval. */
 export function pauseReview(group: TempReviewerGroup, change: ReviewMoved, proof?: ReviewPause): void {
   if (group.stage === 'ended' || (group.pause && requiresReviewStop(group.pause))) return
-  group.obsolete ??= change.notice(prReviewRoundLimitReached(group))
+  if (!group.obsolete || change.action !== 'advance') group.obsolete = change.notice(prReviewRoundLimitReached(group))
   const live = change.live
   const state = change.action === 'stop' ? 'closed' : change.action === 'verify' ? 'retargeted' : 'checking'
   if (!proof && group.pause && state === 'checking' && (!live || (group.pause.live && !revisionChange(group.pause.live, live)))) {
@@ -112,7 +116,12 @@ export function refreshReviewPause(group: TempReviewerGroup, manual = false): Pr
     watch = { round: group.round, nextRead: 0, attempts: 0 }
     watches.set(group, watch)
   }
-  if (watch.pending || (!manual && Date.now() < watch.nextRead)) return watch.pending
+  if (watch.pending) {
+    // A push can land after this read took its snapshot. Remember one explicit recheck even after the burst.
+    if (manual) watch.checkAgain = true
+    return watch.pending
+  }
+  if (!manual && Date.now() < watch.nextRead) return
   clearTimeout(watch.timer)
   const current = () => watches.get(group) === watch && watch.round === group.round && group.stage !== 'ended' && !shuttingDown()
   watch.pending = checkPause(group, current).catch(error => {
@@ -122,6 +131,10 @@ export function refreshReviewPause(group: TempReviewerGroup, manual = false): Pr
   }).finally(() => {
     if (!current()) return
     delete watch.pending
+    if (watch.checkAgain) {
+      delete watch.checkAgain
+      return refreshReviewPause(group, true)
+    }
     const delay = delays[watch.attempts++]
     watch.nextRead = Date.now() + (delay ?? 15_000)
     if (delay) {

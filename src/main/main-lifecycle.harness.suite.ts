@@ -286,7 +286,7 @@ export interface Harness {
   waitForReviewerTimeout(groupId: string, exited: boolean): Promise<string>
   startLinuxPrForTest(profileId: string, mode: 'never-sent' | 'turn-failed' | 'active', onClose: () => Promise<'cleanup-error' | void>): Promise<string>
   holdLinuxPrHandover(groupId: string): { locked: Promise<void>; unlock(): void; advance(): Promise<MeetingResponse> }
-  setupTempReviewerForTest(options: { profileId: string; projectPath: string; commit: string; base?: string; cli?: 'claude' | 'codex' | 'copilot'; secondApproved?: boolean }): Promise<{
+  setupTempReviewerForTest(options: { profileId: string; projectPath: string; commit: string; base?: string; cli?: 'claude' | 'codex' | 'copilot'; secondApproved?: boolean; starting?: boolean }): Promise<{
     groupId: string
     seatId: string
     tabId: string
@@ -367,7 +367,7 @@ export interface Harness {
     settleTempRound(groupId: string): Promise<void>
     reconcileIdleSeat(groupId: string, seatId: string): Promise<MeetingResponse>
     finishTempGroup(groupId: string, outcome?: 'approved' | 'stopped'): Promise<MeetingResponse>
-    advanceTempRound(groupId: string, head: string, base?: string): Promise<{ ok: boolean; message: string }>
+    advanceTempRound(groupId: string, head: string, base?: string, options?: { force: boolean }): Promise<{ ok: boolean; message: string }>
     writeCopilotBrief(groupId: string, nextRound: boolean): Promise<number>
     startUrlOnlyPrOnHost(hostTabId: string | null, profileId: string, projectPath: string, prUrl: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
   }
@@ -2112,7 +2112,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             return { locked: locked.promise, unlock: gate.resolve, advance: () => advanceGroupTempReviewers(
               group, group.projectPath, group.head, group.base, 'Superseding round', { force: true, wsl: testLinuxPulls.get(group) }) };
           },
-          setupTempReviewerForTest: async ({ profileId, projectPath, commit, base = commit, cli = 'claude', secondApproved = false }) => {
+          setupTempReviewerForTest: async ({ profileId, projectPath, commit, base = commit, cli = 'claude', secondApproved = false, starting = false }) => {
             app.isReady = () => true;
             const created = tempReviewers.createGroup({
               hostTabId: null,
@@ -2134,7 +2134,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             });
             const { group } = created;
             group.consentGranted = true;
-            group.stage = 'active';
+            group.stage = starting ? 'starting' : 'active';
             const seat = group.requiredSeats.get(cli);
             if (secondApproved) {
               const other = group.requiredSeats.get('other');
@@ -2512,10 +2512,10 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             finishTempGroup(groupId, outcome = 'approved') {
               return finishTestReviewers(tempReviewers.group(groupId), outcome);
             },
-            advanceTempRound(groupId, head, base) {
+            advanceTempRound(groupId, head, base, options) {
               const group = tempReviewers.group(groupId);
               if (!group) throw new Error('Unknown group');
-              return advanceGroupTempReviewers(group, group.projectPath, head, base, '🤖 Round 2');
+              return advanceGroupTempReviewers(group, group.projectPath, head, base, '🤖 Round 2', options);
             },
             async writeCopilotBrief(groupId, nextRound) {
               const group = tempReviewers.group(groupId);

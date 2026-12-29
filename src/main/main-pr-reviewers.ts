@@ -1490,7 +1490,8 @@ export async function advanceGroupTempReviewers(
   summary: string,
   options?: { force?: boolean; wsl?: WslReviewGuard },
 ): Promise<MeetingResponse> {
-  if (!group.consentGranted || group.stage === 'ended') return refuseRound('Use the original active review after reviewers have started.')
+  const authorized = () => group.consentGranted && group.stage !== 'ended'
+  if (!authorized()) return refuseRound('Use the original active review after reviewers have started.')
   if (group.pause && requiresReviewStop(group.pause)) return refuseRound(pauseAdvice(group.pause))
   if (baseInput && isRecoveryReplay(group, headInput, baseInput, summary)) return refuseRound(REPLAY)
   if (prReviewRoundLimitReached(group)) return refuseRound(`The ${group.maxRounds}-round PR review limit has been reached. Record the remaining findings on the PR before finishing at the limit.`)
@@ -1503,7 +1504,7 @@ export async function advanceGroupTempReviewers(
   try {
     const { revisions, configInspection, refs, update } = await prepareReviewRevision(
       { ...group, projectPath: checkoutFolder }, runner, headInput, baseInput, options?.wsl)
-    if (!group.consentGranted || group.round !== previousRound || group.stage !== 'active') {
+    if (!authorized() || group.round !== previousRound) {
       return refuseRound('The review round changed while preparing this revision. Check the current round before trying again.')
     }
     if (options?.wsl && !options.wsl.current()) {
@@ -1520,7 +1521,8 @@ export async function advanceGroupTempReviewers(
       pauseReview(group, new ReviewMoved(revisionChange(group, revisions) ?? message, 'advance', update.live), update)
       return refuseRound(message)
     }
-    if ((group.obsolete || update) && !tempReviewers.allSeatsSettledForRound(group)) {
+    // Only an explicit supersession may skip unfinished seats. advanceRound records each skip and blocks approval.
+    if (options?.force !== true && (group.obsolete || update) && !tempReviewers.allSeatsSettledForRound(group)) {
       return refuseRound('Wait for all reviewers to settle before starting a fresh round on the updated revision.')
     }
     const issue = reviewerConfigProblem(configInspection, group)
@@ -1890,8 +1892,7 @@ function refuseApproval(group: TempReviewerGroup, error: unknown): MeetingRespon
       pauseReview(group, new ReviewMoved(error.message, 'advance', proof?.live),
         proof?.state === 'conflict' ? { ...proof, conflictSeen: true } : proof)
     }
-    message = !ended && group.pause && requiresReviewStop(group.pause)
-      ? error.message + ' ' + pauseAdvice(group.pause) : group.obsolete ?? message
+    message = group.obsolete ?? message
     tempReviewers.wakeAll()
   }
   broadcastState()
