@@ -356,7 +356,13 @@ export async function checkDiffQuestions(win, tabId, { commitAll, commands = [],
     await wait('!document.querySelector(".git-panel")?.getBoundingClientRect().width', 'hidden Git panel')
     for (const end = Date.now() + 120_000; !seen.some(step => step.action === 'summary') || (session.screenActivity ?? session.activity) !== 'idle'
       || Date.now() - sessionLastOutputAt.get(tabId) < 2000; await delay(200)) {
-      if (Date.now() >= end) assert.fail('Explain all changes ' + label + ' ' + JSON.stringify(seen) + '\nThe panel said: ' + await ui(messages) + '\n' + await sessionState())
+      if (Date.now() >= end) {
+        const state = await sessionState()
+        // The panel only says what became of the request while it is open.
+        await click('.session-git-toggle')
+        await delay(3000)
+        assert.fail('Explain all changes ' + label + ' ' + JSON.stringify(seen) + '\nThe panel said: ' + await ui(messages) + '\n' + state)
+      }
     }
     requests.handleCliRequest = handle
     assert.deepEqual(seen.filter(step => step.error), [])
