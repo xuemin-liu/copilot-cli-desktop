@@ -536,7 +536,8 @@ test('a live join after /resume registers the resumed conversation and delivers 
     + line('assistant.turn_end', { turnId: 'finish' }))
   await harness.refreshRecords(tabId)
   terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
-  await passTime(1600)
+  // In real time: the app's own delivery timer tries again meanwhile, and that must not type anything either.
+  await pause(1600)
   await harness.pumpMeetingDelivery()
   assert.deepEqual(terminal.written, [], 'the earlier conversation could still receive terminal input')
 
