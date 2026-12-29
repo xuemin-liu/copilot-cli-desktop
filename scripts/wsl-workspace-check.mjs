@@ -991,13 +991,16 @@ if (!process.versions.electron) {
     await click('.input-dialog-actions button[type=submit]:enabled')
     const tab = await until(live, 'Linux Copilot tab', 90_000)
     const output = async () => stripScreen(await ipc('getTabBacklog', tab.id))
+    const { managedTabs } = await import('../dist/src/main/main-state.js')
+    // The CLI can draw one line in pieces, with other parts of the screen between them.
+    const shows = async text => (await output()).includes(text) || !!managedTabs.get(tab.id)?.session?.currentScreenRows?.join('\n').includes(text)
     if (afterSlash) {
       assert.ok(tab.cliVersion && tab.cliVersion !== WORKFLOW_CLI_VERSION, 'Use a CLI without background workflow polling for this check')
       await until(async () => (await live())?.screenActivity === 'idle', 'first idle Copilot prompt')
       await ipc('writeTab', tab.id, 'Prepare the fixture conversation')
-      await until(async () => (await output()).includes('Prepare the fixture conversation'), 'warmup prompt')
+      await until(() => shows('Prepare the fixture conversation'), 'warmup prompt')
       await ipc('writeTab', tab.id, '\r')
-      await until(async () => (await output()).includes('Fixture prepared.'), 'warmup answer')
+      await until(() => shows('Fixture prepared.'), 'warmup answer')
       await ipc('restartTab', tab.id)
       await until(() => processes().some(p => p.session === '--resume=' + tab.lastSessionId && p.isolated), 'resumed CLI')
       assert.equal((await until(live, 'resumed tab')).id, tab.id)
@@ -1012,11 +1015,11 @@ if (!process.versions.electron) {
         // The terminal keeps a rolling backlog. A resize after Add notes can push older output off the front.
         assert.ok(!/git-note-fixture-b|desktop-side-chat-42/.test(await output()), 'slash markers must be new')
         await writeKey('/git-note-fixt')
-        await until(async () => (await output()).includes('git-note-fixture-b'), 'fixture slash choices')
+        await until(() => shows('git-note-fixture-b'), 'fixture slash choices')
         await writeKey('\x1b[B')
         await delay(250)
         await writeKey('\r')
-        await until(async () => (await output()).includes('desktop-side-chat-42'), 'completed slash command')
+        await until(() => shows('desktop-side-chat-42'), 'completed slash command')
         await until(() => session.idleCopilotPrompt === 'empty', 'empty composer after the slash turn')
         await writeKey('\x1b')
         // The transient rewind hint can disappear just as the editor opens, starting a new terminal redraw.

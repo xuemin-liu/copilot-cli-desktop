@@ -150,9 +150,9 @@ export async function checkDiffQuestions(win, tabId, { commitAll, commands = [],
     // Read anew each time, as the panel does: the conversation can be another one by then.
     const read = readiness()
     for (const end = Date.now() + 60_000; Date.now() < end; await delay(200)) {
-      // A resumed CLI can repaint its startup notices after the first empty frame.
+      // A resumed or new conversation can still print its notices after the first empty frame. Asked then, Desktop offers Retry.
       const settled = Date.now() - sessionLastOutputAt.get(tabId) >= MEETING_SETTLE_MS
-      if (beforeFollowUp && !settled) continue
+      if (!settled) continue
       if (afterSlash) {
         // Wait for the real prompt and any receipt check. Only the click can verify the conversation.
         if (session.status === 'running' && session.idleCopilotPrompt === 'empty' && read().draftQuiet) return
@@ -161,7 +161,7 @@ export async function checkDiffQuestions(win, tabId, { commitAll, commands = [],
       // Only the UI action itself may retire a stale host badge. Never clear it by polling the submission code here.
       if (session.status === 'approval-needed') {
         if (session.activity === 'idle' && session.composer?.state === 'empty' && !session.copilotApprovalOutsidePrompt
-          && !session.copilotApprovalVisible && settled) return
+          && !session.copilotApprovalVisible) return
       } else if (!notesRequestBlocker(read())) return
     }
     const state = read()
